@@ -77,7 +77,7 @@ fn table_with(c_state: tidb_model::SchemaState) -> TableCommon {
 
 fn stored(
     table: &mut TableCommon,
-    store: &mut dyn tidb_kv::storage::TableStorage,
+    store: &dyn tidb_kv::storage::TableStorage,
     handle: &TableHandle,
 ) -> BTreeMap<i64, Datum> {
     let (_, entry) = table.stored_record(store, handle).unwrap().unwrap();
@@ -103,7 +103,7 @@ fn writes_carry_nonpublic_columns_like_go() {
     let ids = |columns: &[tidb_table::column::Column]| columns.iter().map(|c| c.read().id).collect::<Vec<_>>();
     assert_eq!(ids(table.deletable_columns()), vec![1, 2, 3, 4]);
     assert_eq!(
-        table.meta().read().columns.iter_deref().map(|c| c.read().offset).collect::<Vec<_>>(),
+        table.read_meta().columns.iter_deref().map(|c| c.read().offset).collect::<Vec<_>>(),
         vec![0, 1, 2, 3]
     );
     assert_eq!(table.writable_columns().map(|(offset, _)| offset).collect::<Vec<_>>(), vec![0, 1, 2, 3]);

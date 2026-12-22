@@ -112,7 +112,7 @@ pub(crate) fn build_mview_delta_merge_agg_mappings(
             };
             Ok(Mapping {
                 agg_func: Some(AggFuncDesc {
-                    base: BaseFuncDesc { name: name.to_owned(), args: vec![arg], ret_type },
+                    base: BaseFuncDesc { name: name.into(), args: vec![arg], ret_type },
                     mode: AggFunctionMode::Complete,
                     has_distinct: false,
                     order_by_items: Vec::new(),
@@ -369,7 +369,7 @@ impl TargetTable for SessionTargetTable<'_> {
 
     fn public_col_count(&self) -> usize {
         match self.catalog.get_in(self.database, self.name) {
-            Some(TableEntry::Kv(kv)) => kv.meta().read().columns.len(),
+            Some(TableEntry::Kv(kv)) => kv.read_meta().columns.len(),
             _ => 0,
         }
     }
@@ -382,10 +382,10 @@ impl TargetTable for SessionTargetTable<'_> {
             })
             .map_err(write_error)?;
         if let Some(mlog) = self.mlog {
-            let mut store = crate::statement_store(ctx);
+            let store = crate::statement_store(ctx);
             let mut mlog = mlog.borrow_mut();
             let had_removed_conflict = mlog.take_removed_conflict();
-            mlog.add_record(&mut *store, row, false, had_removed_conflict, true, ctx).map_err(write_error)?;
+            mlog.add_record(&*store, row, false, had_removed_conflict, true, ctx).map_err(write_error)?;
         }
         Ok(())
     }
@@ -403,9 +403,9 @@ impl TargetTable for SessionTargetTable<'_> {
             .with_statement_store(ctx, |table, store| table.update_row_with_old_context(store, &handle, Some(old_row), new_row, ctx))
             .map_err(write_error)?;
         if let Some(mlog) = self.mlog {
-            let mut store = crate::statement_store(ctx);
+            let store = crate::statement_store(ctx);
             mlog.borrow_mut()
-                .update_record(&mut *store, old_row, new_row, &|offset| touched.get(offset).copied().unwrap_or(false), true, ctx)
+                .update_record(&*store, old_row, new_row, &|offset| touched.get(offset).copied().unwrap_or(false), true, ctx)
                 .map_err(write_error)?;
         }
         Ok(())
@@ -418,8 +418,8 @@ impl TargetTable for SessionTargetTable<'_> {
             .with_statement_store(ctx, |table, store| table.delete_row_with_old_context(store, &handle, old_row, ctx))
             .map_err(write_error)?;
         if let Some(mlog) = self.mlog {
-            let mut store = crate::statement_store(ctx);
-            mlog.borrow_mut().remove_record(&mut *store, old_row, ctx).map_err(write_error)?;
+            let store = crate::statement_store(ctx);
+            mlog.borrow_mut().remove_record(&*store, old_row, ctx).map_err(write_error)?;
         }
         Ok(())
     }

@@ -76,6 +76,7 @@ pub enum Item {
     RemoveFile(String),
 }
 
+/// Each script item with the recorded output lines aligned to it.
 pub type AlignedBytes<'a> = Vec<(&'a Item, Vec<Vec<u8>>)>;
 
 /// One mysqltest connection command.

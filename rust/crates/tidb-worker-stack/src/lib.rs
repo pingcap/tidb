@@ -15,15 +15,15 @@
 //! The stack a dedicated worker thread gets when it does what Go runs on a
 //! goroutine: plan or execute SQL, or commit a transaction.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 /// A goroutine's stack grows on demand and keeps its size for the
 /// goroutine's life; a reserved thread stack of this size is that semantics
 /// for a thread (address space, committed only as touched). The default
 /// 2 MB thread stack does not hold a debug build's commit path: the client's
 /// prewrite futures overflowed it and aborted the process.
-
-// Every test binary runs on jemalloc, as the server binary does.
-#[cfg(test)]
-use tidb_jemalloc as _;
 pub const WORKER_STACK_BYTES: usize = 32 * 1024 * 1024;
 
 /// Makes [`WORKER_STACK_BYTES`] the default stack of every thread this
@@ -53,13 +53,14 @@ pub fn install_as_default_thread_stack() {
 // safety net for genuinely deep plans.
 pub const SQL_WORKER_STACK_BYTES: usize = WORKER_STACK_BYTES;
 
-/// A named thread with the SQL worker's stack, for every background worker
-/// that runs a session, a transaction or a catalog reload. Go runs these on
-/// goroutines whose stacks grow; a debug build's commit path alone (the
-/// client's prewrite futures) outgrows the default 2 MB thread stack, which
-/// aborted the whole process from `tidb-binding-maintenance`'s GC commit.
-pub fn sql_worker_thread(name: impl Into<String>) -> std::thread::Builder {
-    std::thread::Builder::new()
+/// A goroutine with the SQL worker's stack, for every background worker that
+/// runs a session, a transaction or a catalog reload: Go runs these on
+/// goroutines. The stack is reserved, not committed: a debug build's commit
+/// path alone (the client's prewrite futures) outgrows 2 MB, which aborted
+/// the whole process from `tidb-binding-maintenance`'s GC commit when these
+/// were threads on the default stack.
+pub fn sql_worker_thread(name: impl Into<String>) -> tidb_goruntime::go::Builder {
+    tidb_goruntime::go::Builder::new()
         .name(name.into())
         .stack_size(SQL_WORKER_STACK_BYTES)
 }

@@ -33,7 +33,7 @@ pub struct BatchPointGetExec {
     /// Go `tblInfo` with its columns and indexes.
     table: std::sync::Arc<TableCommon>,
     /// The snapshot this reader reads (Go's `txn` / `snapshot`).
-    store: Box<dyn tidb_kv::storage::TableStorage>,
+    store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
     /// Go `handles`: a handle plan's list, or the handles `initialize`
     /// resolved from the index.
     handles: Vec<TableHandle>,
@@ -67,7 +67,7 @@ impl BatchPointGetExec {
     pub fn new_by_handles(
         meta: ExecutorMeta,
         table: std::sync::Arc<TableCommon>,
-        store: Box<dyn tidb_kv::storage::TableStorage>,
+        store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
         handles: Vec<TableHandle>,
         output_columns: Vec<HandleOutputColumn>,
         decode_context: tidb_table::tables::RowDecodeContext,
@@ -80,7 +80,7 @@ impl BatchPointGetExec {
     pub(crate) fn new_by_unique_index(
         meta: ExecutorMeta,
         table: std::sync::Arc<TableCommon>,
-        store: Box<dyn tidb_kv::storage::TableStorage>,
+        store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
         index_id: i64,
         index_values: Vec<Vec<Datum>>,
         output_columns: Vec<HandleOutputColumn>,
@@ -92,7 +92,7 @@ impl BatchPointGetExec {
     fn new(
         meta: ExecutorMeta,
         table: std::sync::Arc<TableCommon>,
-        store: Box<dyn tidb_kv::storage::TableStorage>,
+        store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
         handles: Vec<TableHandle>,
         idx: Option<(i64, Vec<Vec<Datum>>)>,
         output_columns: Vec<HandleOutputColumn>,
@@ -181,7 +181,7 @@ impl BatchPointGetExec {
             .map_err(|error| ExecError::unsupported(format!("unique index batch lookup failed: {error:?}")))?;
         let looked_up = self
             .table
-            .lookup_unique_index_keys(&mut *self.store, &keys)
+            .lookup_unique_index_keys(&*self.store, &keys)
             .map_err(|error| ExecError::unsupported(format!("unique index batch lookup failed: {error:?}")))?;
         // Go: a global index's entries for partitions the running DDL hides
         // (`IDsInDDLToIgnore`) name no row.
@@ -256,7 +256,7 @@ impl BatchPointGetExec {
                 // Go: with no row found, repeatable read still locks every
                 // named index key.
                 if let Some(lock) = self.lock.clone().filter(|lock| !lock.read_committed) {
-                    lock.lock(&mut *self.store, &missing_index_keys, false)?;
+                    lock.lock(&*self.store, &missing_index_keys, false)?;
                 }
                 return Ok(());
             }
@@ -273,7 +273,7 @@ impl BatchPointGetExec {
                 let positions: Vec<usize> = (0..self.handles.len()).collect();
                 let mut keys = Self::lock_keys_at(record_keys, &index_keys, &positions);
                 keys.extend(missing_index_keys.iter().cloned());
-                lock.lock(&mut *self.store, &keys, false)?;
+                lock.lock(&*self.store, &keys, false)?;
                 locked_before_read = true;
             }
         }
@@ -281,7 +281,7 @@ impl BatchPointGetExec {
         // layer can schedule regions concurrently.
         let rows = self
             .table
-            .stored_records_batched(&mut *self.store, &self.handles, self.partition_ids.as_deref())
+            .stored_records_batched(&*self.store, &self.handles, self.partition_ids.as_deref())
             .map_err(ExecError::from)?;
         let tidb_table::tables::PointReadValues::Batch { keys: found_keys, values } = &rows else {
             return Err(ExecError::internal("a batch point read answered a single row"));
@@ -315,7 +315,7 @@ impl BatchPointGetExec {
                 }
             }
             let keys = Self::lock_keys_at(&lock_record_keys, &index_keys, &positions);
-            lock.lock(&mut *self.store, &keys, false)?;
+            lock.lock(&*self.store, &keys, false)?;
         }
         self.values = Some(rows);
         self.decoder = Some(tidb_table::tables::PointRowDecoder::new(&self.table));
@@ -340,7 +340,7 @@ impl BatchPointGetExec {
         let Some(index) = self.table.plan_indexes().find(|index| index.read().id == index_id) else {
             return ExecError::internal("a unique-index batch point get lost its index");
         };
-        let tbl = self.table.meta().read().clone();
+        let tbl = self.table.read_meta().clone();
         let idx = index.read().clone();
         let handle_encode = |_: &tidb_kv::Handle| record_key.clone();
         let index_encode = |_: &tidb_logutil_consistency::RecordData| idx_key.clone();

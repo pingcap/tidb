@@ -20,8 +20,6 @@ use super::*;
 use crate::column::Column;
 use tidb_exprctx::context::NoColumns;
 use crate::expression::Expression;
-use crate::scalar_function::ScalarFunction;
-use tidb_ast::CiString;
 use tidb_datatype::{BinaryJSON, Decimal, FieldType, FieldTypeCode as C, FieldTypeFlags, MySqlDuration, MysqlEnum, Time, TimeType};
 use tidb_charset::Collation;
 
@@ -1950,7 +1948,7 @@ fn test_wrap_with_cast_as_json_passes_json_columns_through() {
     let mut json_col = crate::column::Column::new(1, FieldType::new(C::Json));
     json_col
         .ret_type
-        .as_mut()
+        .as_deref_mut()
         .unwrap()
         .set_flag(FieldTypeFlags::NOT_NULL);
     let original = Expression::Column(json_col.clone());

@@ -31,8 +31,6 @@ use tidb_expr::column::Column;
 use tidb_expr::constant::Constant;
 use tidb_exprctx::context::NoColumns;
 use tidb_expr::expression::Expression;
-use tidb_expr::scalar_function::ScalarFunction;
-use tidb_ast::CiString;
 use tidb_datatype::{
     Datum, FieldType, FieldTypeCode, FieldTypeFlags, MAX_DECIMAL_WIDTH, UNSPECIFIED_LENGTH,
 };
@@ -48,7 +46,7 @@ fn col_typed(unique_id: i64, ft: FieldType) -> Expression {
 fn int_const(value: i64) -> Expression {
     let mut constant = Constant::default();
     constant.value = Datum::new_int(value);
-    constant.ret_type = Some(FieldType::new(FieldTypeCode::LongLong));
+    constant.ret_type = Some(tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::LongLong)));
     Expression::Constant(constant)
 }
 
@@ -58,7 +56,7 @@ fn string_const(value: &str) -> Expression {
     let mut ft = FieldType::new(FieldTypeCode::VarString);
     ft.set_charset_name("utf8mb4");
     ft.set_collation_name("utf8mb4_bin");
-    constant.ret_type = Some(ft);
+    constant.ret_type = Some(tidb_datatype::SharedFieldType::new(ft));
     Expression::Constant(constant)
 }
 
@@ -116,7 +114,7 @@ fn group_concat_keeps_a_non_binary_input_collation() {
     sep_type.del_flag(FieldTypeFlags::BINARY);
     let mut separator = Constant::default();
     separator.value = Datum::new_string_datum(" ");
-    separator.ret_type = Some(sep_type);
+    separator.ret_type = Some(tidb_datatype::SharedFieldType::new(sep_type));
 
     let d = BaseFuncDesc::new(
         &NoColumns,
@@ -162,7 +160,7 @@ fn group_concat_keeps_input_collation_with_empty_separator_metadata() {
     let empty_sep = FieldType::new(FieldTypeCode::VarString);
     let mut separator = Constant::default();
     separator.value = Datum::new_string_datum("|");
-    separator.ret_type = Some(empty_sep);
+    separator.ret_type = Some(tidb_datatype::SharedFieldType::new(empty_sep));
 
     let d = BaseFuncDesc::new(
         &NoColumns,
@@ -209,7 +207,7 @@ fn type_infer_4_avg_sum_follows_a_division_argument_through() {
 
     // The partial SUM rides the AVG return type: 51 / 8.
     let avg_ret = avg.ret_type.clone();
-    avg.name = names::SUM.to_owned();
+    avg.name = names::SUM.into();
     avg.type_infer_4_avg_sum(&avg_ret).unwrap();
     assert_eq!(avg.ret_type.flen(), 51);
     assert_eq!(avg.ret_type.decimal(), 8);
@@ -229,7 +227,7 @@ fn type_infer_4_avg_sum_widens_a_decimal_column() {
     let avg_ret = avg.ret_type.clone();
 
     // Go mutates the avg descriptor into the partial sum in place.
-    avg.name = names::SUM.to_owned();
+    avg.name = names::SUM.into();
     avg.type_infer_4_avg_sum(&avg_ret).unwrap();
     // A plain column re-runs typeInfer4Sum: flen + 22, scale preserved.
     assert_eq!(avg.ret_type.flen(), 15 + 22);
@@ -276,7 +274,7 @@ fn type_infer_4_avg_scale() {
         assert_eq!(sum.ret_type.decimal(), scale, "{name}");
 
         let avg_ret = avg.ret_type.clone();
-        avg.name = names::SUM.to_owned();
+        avg.name = names::SUM.into();
         avg.type_infer_4_avg_sum(&avg_ret).unwrap();
         assert_eq!(avg.ret_type.flen(), 62, "{name}");
         assert_eq!(avg.ret_type.decimal(), scale, "{name}");
@@ -321,9 +319,9 @@ fn agg_func_desc_hash64_discriminates_every_field() {
     assert_ne!(hash_of(&first), hash_of(&second));
     second.mode = AggFunctionMode::Complete;
 
-    second.base.name = "whatever".to_owned();
+    second.base.name = "whatever".into();
     assert_ne!(hash_of(&first), hash_of(&second));
-    second.base.name = names::SUM.to_owned();
+    second.base.name = names::SUM.into();
 
     second.base.args = Vec::new();
     assert_ne!(hash_of(&first), hash_of(&second));
@@ -359,9 +357,9 @@ fn agg_func_desc_identity_discriminates_every_field() {
     assert!(!first.equals(&second));
     second.mode = AggFunctionMode::Complete;
 
-    second.base.name = "whatever".to_owned();
+    second.base.name = "whatever".into();
     assert!(!first.equals(&second));
-    second.base.name = names::SUM.to_owned();
+    second.base.name = names::SUM.into();
 
     second.base.args = Vec::new();
     assert!(!first.equals(&second));
@@ -1051,7 +1049,7 @@ fn update_not_null_flag_follows_the_group_by_shape() {
     assert_eq!(d.ret_type().flags() & FieldTypeFlags::NOT_NULL, 0);
 
     let mut d = desc(names::SUM, vec![col(0, FieldTypeCode::Long)]);
-    d.base.name = "median".to_owned();
+    d.base.name = "median".into();
     assert!(d.update_not_null_flag_4_ret_type(false, false).is_err());
 }
 
@@ -1234,7 +1232,7 @@ fn window_func_desc_applies_the_not_null_fixups() {
             .is_none()
     );
     let mut null_const = Constant::default();
-    null_const.ret_type = Some(FieldType::new(FieldTypeCode::LongLong));
+    null_const.ret_type = Some(tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::LongLong)));
     assert!(WindowFuncDesc::new(
         &NoColumns,
         names::LEAD,

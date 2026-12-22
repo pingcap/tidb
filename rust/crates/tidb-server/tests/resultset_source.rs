@@ -26,11 +26,11 @@ use tidb_server_internal_column::TYPE_NEW_DATE;
 
 fn source_column() -> ColumnInfo {
     ColumnInfo {
-        schema: "testSchema".to_owned(),
-        table: "testTable".to_owned(),
-        org_table: "testOrgTable".to_owned(),
-        name: "testName".to_owned(),
-        org_name: "testOrgName".to_owned(),
+        schema: "testSchema".into(),
+        table: "testTable".into(),
+        org_table: "testOrgTable".into(),
+        name: "testName".into(),
+        org_name: "testOrgName".into(),
         column_length: 1,
         charset: 106,
         flag: 0,

@@ -238,7 +238,7 @@ pub(crate) fn unix_timestamp(
 ) -> Result<Datum, EvalError> {
     let fsp = function
         .ret_type
-        .as_ref()
+        .as_deref()
         .expect("getFunction types the signature")
         .decimal() as usize;
     // A temporal argument reaches Go's `GoTime` uncast, and a zero date

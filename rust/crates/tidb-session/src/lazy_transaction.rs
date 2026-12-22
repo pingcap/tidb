@@ -61,13 +61,41 @@ pub type OracleFuture =
     Box<dyn FnOnce(Option<tikv_client::PipelinedTxnOptions>) -> TransactionOpener + Send>;
 
 /// Go `sessiontxn.ConstantFuture(ts)`: the opener of a transaction valid at
-/// `ts` without a timestamp request.
-pub type ConstantFuture = Box<dyn FnOnce(u64) -> TransactionOpener + Send>;
+/// `ts` without a timestamp request -- the autocommit point get's read-only
+/// transaction at `MaxUint64`. Plain data, as Go's is a `uint64`.
+pub struct ConstantFuture {
+    /// What the transaction reads through.
+    pub transactions: Arc<dyn tidb_domain_core::cluster_transactions::ClusterTransactions>,
+    /// The resource group it reads as.
+    pub resource_group: std::borrow::Cow<'static, str>,
+    /// Where the statement's read timestamp is published.
+    pub read_ts: tidb_domain_core::cluster_transactions::StatementReadTs,
+}
+
+impl ConstantFuture {
+    /// Opens the read-only transaction valid at `ts`.
+    fn open(self, ts: u64) -> Box<dyn OpenClusterTransaction> {
+        debug_assert_eq!(ts, u64::MAX, "the only constant start ts is the point get's MaxUint64");
+        self.read_ts.activate_const_start_ts(ts);
+        Box::new(tidb_domain_core::cluster_transactions::MaxTsReadTransaction::new(
+            self.transactions,
+            self.resource_group,
+        ))
+    }
+}
+
+/// The prepared future of a pending transaction (Go `isTxnPrepared`).
+enum Opener {
+    /// An oracle (or other) future.
+    Future(TransactionOpener),
+    /// Go `ConstantFuture`: valid at the timestamp, opening without a wait.
+    Constant(ConstantFuture, u64),
+}
 
 struct Pending {
     /// The prepared future (Go `isTxnPrepared`); `None` until `prepareTxn`
     /// or `forcePrepareConstStartTS` for a transaction entered unprepared.
-    opener: Option<TransactionOpener>,
+    opener: Option<Opener>,
     oracle_future: Option<OracleFuture>,
     constant_future: Option<ConstantFuture>,
     options: SessionTransactionOptions,
@@ -97,6 +125,7 @@ struct Shared {
 }
 
 impl Shared {
+    #[track_caller]
     fn state(&self) -> MutexGuard<'_, Pending> {
         self.state
             .lock()
@@ -122,7 +151,11 @@ impl Shared {
         if let Some(delay) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/injectTSOWaitDelay") {
             tidb_goruntime::proc::sleep(std::time::Duration::from_millis(u64::try_from(delay.int()).unwrap_or(0)));
         }
-        match opener(state.options.clone()) {
+        let opened = match opener {
+            Opener::Future(opener) => opener(state.options.clone()),
+            Opener::Constant(constant, ts) => Ok(constant.open(ts)),
+        };
+        match opened {
             Ok(transaction) => {
                 if let Some(buffer) = &state.buffer {
                     transaction.bind_mutation_buffer(buffer);
@@ -175,10 +208,10 @@ impl Shared {
             // Go `PrepareTSFuture`: the failpoint swaps the future for
             // `txnFailFuture`, whose `Wait` fails.
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockGetTSFail").is_some() {
-                state.opener = Some(Box::new(|_| Err("mock get timestamp fail".to_owned())));
+                state.opener = Some(Opener::Future(Box::new(|_| Err("mock get timestamp fail".to_owned()))));
                 return;
             }
-            state.opener = Some(oracle(pipelined()));
+            state.opener = Some(Opener::Future(oracle(pipelined())));
         }
     }
 
@@ -221,7 +254,7 @@ impl TxnFuturePreparer for Shared {
             return Err("the transaction's start timestamp cannot be a constant".to_owned());
         };
         state.oracle_future = None;
-        state.opener = Some(constant(ts));
+        state.opener = Some(Opener::Constant(constant, ts));
         Ok(())
     }
 }
@@ -239,6 +272,8 @@ pub struct LazyClusterTransaction {
 }
 
 impl LazyClusterTransaction {
+    /// A transaction that opens on first use with `options`, writing into
+    /// `buffer`.
     pub fn new(
         pessimistic: bool,
         options: SessionTransactionOptions,
@@ -251,7 +286,7 @@ impl LazyClusterTransaction {
                 created_at: Instant::now(),
                 statements: std::sync::atomic::AtomicU64::new(0),
                 state: Mutex::new(Pending {
-                    opener: Some(opener),
+                    opener: Some(Opener::Future(opener)),
                     oracle_future: None,
                     constant_future: None,
                     options,
@@ -328,10 +363,10 @@ impl LazyClusterTransaction {
             return self.shared.with_open(|transaction| make(transaction));
         }
         Ok(Box::new(LazySnapshot {
-            inner: Mutex::new(LazySnapshotState {
+            opened: std::sync::OnceLock::new(),
+            pending: Mutex::new(LazySnapshotState {
                 shared: Arc::clone(&self.shared),
                 make: Some(Box::new(make)),
-                opened: None,
                 read_options: None,
                 kv_context: None,
             }),
@@ -597,46 +632,56 @@ type SnapshotMaker =
 struct LazySnapshotState {
     shared: Arc<Shared>,
     make: Option<SnapshotMaker>,
-    opened: Option<Box<dyn ClusterSnapshot>>,
     read_options: Option<tidb_kv::SnapshotReadOptions>,
     kv_context: Option<tidb_kv::StatementKvContextCell>,
 }
 
-impl LazySnapshotState {
-    /// Activates the transaction and builds the statement's snapshot over it.
-    fn open(&mut self) -> Result<&mut dyn ClusterSnapshot, StorageError> {
-        if self.opened.is_none() {
-            let make = self.make.take().ok_or_else(|| {
-                StorageError::Backend("the snapshot was already consumed".to_owned())
-            })?;
-            let snapshot = self
-                .shared
-                .with_open(|transaction| make(transaction))
-                .map_err(StorageError::Backend)?;
-            // Read once, here: the snapshot opens once (`make` is consumed).
-            if let Some(options) = self.read_options.take() {
-                snapshot.set_snapshot_read_options(options);
-            }
-            if let Some(context) = &self.kv_context {
-                snapshot.set_statement_kv_context(context);
-            }
-            self.opened = Some(snapshot);
-        }
-        Ok(self.opened.as_deref_mut().expect("just opened"))
-    }
-}
-
 /// One statement's read handle over a transaction that may still be pending:
-/// the first act that reads opens the transaction.
+/// the first act that reads opens the transaction. Once open, the snapshot
+/// is read with no lock, by any number of readers at once (Go's snapshot
+/// reads take none); the mutex guards only the open and the settings kept
+/// for it.
 struct LazySnapshot {
-    inner: Mutex<LazySnapshotState>,
+    opened: std::sync::OnceLock<Box<dyn ClusterSnapshot>>,
+    pending: Mutex<LazySnapshotState>,
 }
 
 impl LazySnapshot {
-    fn state(&self) -> MutexGuard<'_, LazySnapshotState> {
-        self.inner
+    #[track_caller]
+    fn pending(&self) -> MutexGuard<'_, LazySnapshotState> {
+        self.pending
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// The opened snapshot, opening it (activating the transaction) on the
+    /// first call.
+    fn open(&self) -> Result<&dyn ClusterSnapshot, StorageError> {
+        if let Some(opened) = self.opened.get() {
+            return Ok(&**opened);
+        }
+        let mut pending = self.pending();
+        // Another reader may have opened it while this one waited.
+        if let Some(opened) = self.opened.get() {
+            return Ok(&**opened);
+        }
+        let make = pending.make.take().ok_or_else(|| {
+            StorageError::Backend("the snapshot was already consumed".to_owned())
+        })?;
+        let snapshot = pending
+            .shared
+            .with_open(|transaction| make(transaction))
+            .map_err(StorageError::Backend)?;
+        // Read once, here: the snapshot opens once (`make` is consumed).
+        if let Some(options) = pending.read_options.take() {
+            snapshot.set_snapshot_read_options(options);
+        }
+        if let Some(context) = &pending.kv_context {
+            snapshot.set_statement_kv_context(context);
+        }
+        // Set under the lock, so a setter that takes it next finds it.
+        let _ = self.opened.set(snapshot);
+        Ok(&**self.opened.get().expect("just opened"))
     }
 }
 
@@ -644,42 +689,39 @@ impl fmt::Debug for LazySnapshot {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("LazySnapshot")
-            .field("opened", &self.state().opened.is_some())
+            .field("opened", &self.opened.get().is_some())
             .finish()
     }
 }
 
 impl ClusterSnapshot for LazySnapshot {
     fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
-        let mut state = self.state();
+        let mut pending = self.pending();
         // Kept only for the open still to come.
-        match state.opened.as_mut() {
+        match self.opened.get() {
             Some(opened) => opened.set_snapshot_read_options(options),
-            None => state.read_options = Some(options),
+            None => pending.read_options = Some(options),
         }
     }
 
     fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
-        let mut state = self.state();
-        if let Some(opened) = state.opened.as_mut() {
+        let mut pending = self.pending();
+        if let Some(opened) = self.opened.get() {
             opened.set_statement_kv_context(context);
         }
-        state.kv_context = Some(context.clone());
+        pending.kv_context = Some(context.clone());
     }
 
     fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
-        self.state().open()?.stmt_for_update_ts()
+        self.open()?.stmt_for_update_ts()
     }
 
     fn stmt_read_ts(&self) -> Result<u64, StorageError> {
-        self.state().open()?.stmt_read_ts()
+        self.open()?.stmt_read_ts()
     }
 
     fn point_rpc_counts(&self) -> (u64, u64) {
-        self.state()
-            .opened
-            .as_mut()
-            .map_or((0, 0), |opened| opened.point_rpc_counts())
+        self.opened.get().map_or((0, 0), |opened| opened.point_rpc_counts())
     }
 
     fn lock_keys(
@@ -687,15 +729,15 @@ impl ClusterSnapshot for LazySnapshot {
         lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[Key],
     ) -> Result<(), StorageError> {
-        self.state().open()?.lock_keys(lock_ctx, keys)
+        self.open()?.lock_keys(lock_ctx, keys)
     }
 
     fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
-        self.state().open()?.get(key)
+        self.open()?.get(key)
     }
 
     fn batch_get(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
-        self.state().open()?.batch_get(keys)
+        self.open()?.batch_get(keys)
     }
 
     fn scan(
@@ -704,7 +746,7 @@ impl ClusterSnapshot for LazySnapshot {
         end: &Key,
         limit: Option<usize>,
     ) -> Result<SnapshotPairs, StorageError> {
-        self.state().open()?.scan(start, end, limit)
+        self.open()?.scan(start, end, limit)
     }
 
     fn scan_committed(
@@ -713,18 +755,18 @@ impl ClusterSnapshot for LazySnapshot {
         end: &Key,
         limit: Option<usize>,
     ) -> Result<SnapshotPairs, StorageError> {
-        self.state().open()?.scan_committed(start, end, limit)
+        self.open()?.scan_committed(start, end, limit)
     }
 
     fn get_committed(&self, key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
-        self.state().open()?.get_committed(key)
+        self.open()?.get_committed(key)
     }
 
     fn batch_get_committed(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
-        self.state().open()?.batch_get_committed(keys)
+        self.open()?.batch_get_committed(keys)
     }
 
     fn start_ts(&self) -> u64 {
-        self.state().open().map_or(0, |opened| opened.start_ts())
+        self.open().map_or(0, |opened| opened.start_ts())
     }
 }

@@ -358,7 +358,7 @@ pub fn adjust_nullability_from_grouping_sets(gss: &GroupingSets, schema: &mut Sc
             continue;
         }
         if grouping_ids_slice.iter().any(|one_set_ids| !one_set_ids.has(col.unique_id)) {
-            if let Some(ret_type) = col.ret_type.as_mut() {
+            if let Some(ret_type) = col.ret_type.as_deref_mut() {
                 ret_type.del_flag(FieldTypeFlags::NOT_NULL);
             }
         }
@@ -394,7 +394,6 @@ pub fn restore_gby_expression(exprs: &[Column], idxes: &[usize]) -> Vec<Expressi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_ast::CiString;
     use tidb_datatype::{FieldType, FieldTypeCode};
 
     fn col(unique_id: i64) -> Expression {
@@ -505,7 +504,7 @@ mod tests {
         let rollup_grouping_sets2 = GroupingSets(rollup_grouping_sets[1..].to_vec());
         adjust_nullability_from_grouping_sets(&rollup_grouping_sets2, &mut expand_schema2);
         let not_null = |schema: &Schema, i: usize| {
-            schema.columns[i].ret_type.as_ref().unwrap().has_flag(FieldTypeFlags::NOT_NULL)
+            schema.columns[i].ret_type.as_deref().unwrap().has_flag(FieldTypeFlags::NOT_NULL)
         };
         assert!(not_null(&expand_schema2, 0));
         assert!(!not_null(&expand_schema2, 1));

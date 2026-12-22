@@ -299,6 +299,12 @@ impl AggFunctionMode {
     }
 }
 
+/// Go `IsMaxMinCount` (`aggregation.go:233`).
+#[must_use]
+pub fn is_max_min_count(name: &str) -> bool {
+    name == names::MAX_COUNT || name == names::MIN_COUNT
+}
+
 /// Go `NeedCount` (`aggregation.go:197`): whether the aggregate records a
 /// count in its partial state.
 #[must_use]

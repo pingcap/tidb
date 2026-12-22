@@ -770,8 +770,8 @@ impl ConflictDetector {
             )?
         } else {
             LogicalPlan::Join(
-                existing_non_inner
-                    .ok_or_else(|| PlanError::internal("failed to make join plan"))?,
+                Box::new(existing_non_inner
+                    .ok_or_else(|| PlanError::internal("failed to make join plan"))?),
             )
         };
         let (plan, stats_result) =
@@ -1121,8 +1121,8 @@ fn make_inner_join(
         );
         selection
             .base
-            .set_children(vec![LogicalPlan::Join(existing_join)]);
-        return Ok(LogicalPlan::Selection(selection));
+            .set_children(vec![LogicalPlan::Join(Box::new(existing_join))]);
+        return Ok(LogicalPlan::Selection(Box::new(selection)));
     }
 
     let mut left = node_plan(check_result.node1)?;
@@ -1147,7 +1147,7 @@ fn make_inner_join(
     set_new_join_with_hint(context, &mut join, vertex_hints);
     join.equal_conditions = equal_conditions;
     join.other_conditions = other_conditions;
-    Ok(LogicalPlan::Join(join))
+    Ok(LogicalPlan::Join(Box::new(join)))
 }
 
 /// Go `SetNewJoinWithHint`, ending in `LogicalJoin.SetPreferredJoinType`.
@@ -1254,14 +1254,14 @@ fn align_not_null_with_schema(expression: Expression, schema: &Schema) -> Expres
         };
         let source_not_null = source
             .ret_type
-            .as_ref()
+            .as_deref()
             .is_some_and(|field_type| field_type.has_flag(FieldTypeFlags::NOT_NULL));
         let target_not_null = column
             .ret_type
-            .as_ref()
+            .as_deref()
             .is_some_and(|field_type| field_type.has_flag(FieldTypeFlags::NOT_NULL));
         if source_not_null != target_not_null {
-            if let Some(field_type) = column.ret_type.as_mut() {
+            if let Some(field_type) = column.ret_type.as_deref_mut() {
                 if source_not_null {
                     field_type.add_flags(FieldTypeFlags::NOT_NULL);
                 } else {
@@ -2014,7 +2014,7 @@ fn optimize_join_group(
     projection.base.base.set_schema(Some(original_schema));
     projection.base.base.set_output_names(original_names);
     projection.base.set_children(vec![reordered]);
-    Ok(LogicalPlan::Projection(projection))
+    Ok(LogicalPlan::Projection(Box::new(projection)))
 }
 
 fn optimize_recursive(
@@ -2321,7 +2321,7 @@ pub fn try_annotate_ordered_leading_on_selection(
     selection: &mut LogicalSelection,
     choice: &OrderedLeadingChoice,
 ) -> bool {
-    let snapshot = LogicalPlan::Selection(selection.clone());
+    let snapshot = LogicalPlan::Selection(Box::new(selection.clone()));
     let Some(anchor) = selection
         .base
         .children_mut()
@@ -2339,7 +2339,7 @@ pub fn try_annotate_ordered_leading_on_join(
     join: &mut LogicalJoin,
     choice: &OrderedLeadingChoice,
 ) -> bool {
-    let snapshot = LogicalPlan::Join(join.clone());
+    let snapshot = LogicalPlan::Join(Box::new(join.clone()));
     try_annotate_ordered_leading_anchor(context, &snapshot, join, choice)
 }
 
@@ -2543,7 +2543,6 @@ mod tests {
     use tidb_planner_core_operator_logicalop::BaseLogicalPlan;
     use tidb_planner_core_base::PlanIdAllocator;
     use tidb_planner_property::stats_info::StatsInfo;
-    use tidb_ast::CiString;
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
     use tidb_expr::constant::Constant;
 
@@ -2816,10 +2815,10 @@ mod tests {
     #[test]
     fn cloned_greedy_nodes_isolate_edges_and_share_the_plan() {
         let allocator = PlanIdAllocator::new();
-        let plan = Rc::new(LogicalPlan::TableDual(LogicalTableDual::new(
+        let plan = Rc::new(LogicalPlan::TableDual(Box::new(LogicalTableDual::new(
             BaseLogicalPlan::new(&allocator, LogicalTableDual::TYPE, 0),
             1,
-        )));
+        ))));
         let original = Node {
             bit_set: FastIntSet::new([0]),
             plan: Some(Rc::clone(&plan)),
@@ -3011,7 +3010,7 @@ mod tests {
             };
             let mut join = LogicalJoin::new(join_base, LogicalJoinType::Inner);
             join.equal_conditions.push(equality);
-            LogicalPlan::Join(join)
+            LogicalPlan::Join(Box::new(join))
         };
 
         let inner = eq_join(&allocator, &orders, &customer, 2, 3);
@@ -3065,7 +3064,7 @@ mod tests {
             .set_stats(Some(StatsInfo::new(rows, [(column_id, rows)])));
         let mut data_source = DataSource::new(base, column_id, format!("t{column_id}"));
         data_source.table_stats = Some(StatsInfo::new(rows, [(column_id, rows)]));
-        LogicalPlan::DataSource(data_source)
+        LogicalPlan::DataSource(Box::new(data_source))
     }
 
     #[test]
@@ -3091,7 +3090,7 @@ mod tests {
             unreachable!()
         };
         join.equal_conditions.push(equality);
-        let root = Rc::new(LogicalPlan::Join(join));
+        let root = Rc::new(LogicalPlan::Join(Box::new(join)));
         let group = JoinGroup {
             root: Rc::clone(&root),
             vertexes: vec![Rc::new(left), Rc::new(right)],
@@ -3176,7 +3175,7 @@ mod tests {
                 };
                 let mut join = LogicalJoin::new(join_base, LogicalJoinType::Inner);
                 join.equal_conditions.push(equality);
-                LogicalPlan::Join(join)
+                LogicalPlan::Join(Box::new(join))
             };
         let mut root = leaves[0].clone();
         for i in 1..n {

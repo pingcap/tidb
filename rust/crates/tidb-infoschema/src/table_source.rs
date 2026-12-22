@@ -271,10 +271,11 @@ impl SourceTable {
 
     /// The source table's Go `TableInfo.Name.O`.
     #[must_use]
-    pub fn table_name(&self) -> String {
+    pub fn table_name(&self) -> tidb_ast::Name {
+        // The model's shared name: no copy.
         self.table_info
             .as_ref()
-            .map_or_else(String::new, |info| info.read().name.original().to_owned())
+            .map_or_else(tidb_ast::Name::default, |info| info.read().name.original_name())
     }
 
     /// Sets `TableInfo.ID` on a copy.

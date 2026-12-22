@@ -57,9 +57,13 @@ pub fn get_sync_load_concurrency_by_cpu() -> usize {
 /// `SyncWaitStatsLoad` fail.
 #[derive(Clone, Debug)]
 pub enum SyncLoadOutcome {
+    /// The request never reached a worker.
     TransportError(String),
+    /// A worker loaded the item.
     Item {
+        /// The item.
         item: tidb_model::TableItemID,
+        /// The load's error, when it failed.
         error: Option<String>,
     },
 }
@@ -89,7 +93,7 @@ pub struct StatisticsLoadWorkers {
     _needed_items_receiver: tidb_goruntime::chan::Receiver<NeededItemTask>,
     _timeout_items_receiver: tidb_goruntime::chan::Receiver<NeededItemTask>,
     stop: Option<tidb_goruntime::chan::Sender<()>>,
-    workers: Vec<std::thread::JoinHandle<()>>,
+    workers: Vec<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl StatisticsLoadWorkers {
@@ -126,7 +130,7 @@ impl StatisticsLoadWorkers {
             let timeout_tx = timeout_tx.clone();
             let stopped = stopped.clone();
             workers.push(
-                std::thread::Builder::new()
+                tidb_goruntime::go::Builder::new()
                     .name("stats-sync-load".to_owned())
                     .spawn(move || {
                         worker_loop(needed_rx, timeout_rx, timeout_tx, retry_backoff, stopped)
@@ -204,6 +208,8 @@ impl Drop for StatisticsLoadWorkers {
     }
 }
 
+/// Go `statsSyncLoad`: the synchronous statistics-load requests and the
+/// workers that serve them.
 pub struct SyncLoadService {
     pool: Arc<StatisticsLoadWorkers>,
     loader: Arc<dyn StatisticsItemLoader>,
@@ -248,6 +254,7 @@ impl SyncLoadService {
         )
     }
 
+    /// A service over the worker pool `pool`.
     pub fn with_pool(
         loader: Arc<dyn StatisticsItemLoader>,
         cache: Weak<dyn StatsCache>,
@@ -260,6 +267,7 @@ impl SyncLoadService {
         })
     }
 
+    /// Go `SendLoadRequests`: queues `items` for the workers.
     pub fn request(
         self: &Arc<Self>,
         items: &[tidb_model::StatsLoadItem],
@@ -375,7 +383,7 @@ impl SyncLoadService {
         }
 
         let service = Arc::clone(self);
-        std::thread::spawn(move || {
+        tidb_goruntime::go::spawn(move || {
             let outcome = service.run_flight(item, timeout);
             service.pool.finish_flight(&key, &outcome);
         });

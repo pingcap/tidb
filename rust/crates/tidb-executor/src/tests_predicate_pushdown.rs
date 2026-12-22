@@ -13,85 +13,7 @@
 // limitations under the License.
 
 //! The tests of `tidb_executor_internal_exec::predicate_pushdown` that drive
-//! the executor, and the condition builders the scan tests share.
-
-/// Builders of the retained physical conditions the scan tests offer.
-pub(crate) mod fixtures {
-    use tidb_datatype::{Datum, FieldType, FieldTypeCode};
-    use tidb_expr::expression::{Expression, ScalarFunction};
-
-    /// A scan-output column at `offset`.
-    pub(crate) fn column(offset: usize, field_type: FieldType) -> Expression {
-        column_with_id(offset, offset as i64 + 1, field_type)
-    }
-
-    /// A scan-output column at `offset` with the given plan column id, which
-    /// survives a remap of the offset.
-    pub(crate) fn column_with_id(
-        offset: usize,
-        unique_id: i64,
-        field_type: FieldType,
-    ) -> Expression {
-        let mut column = tidb_expr::column::Column::new(unique_id, field_type);
-        column.index = offset as i64;
-        Expression::Column(column)
-    }
-
-    /// A strict literal.
-    pub(crate) fn literal(value: Datum, field_type: FieldType) -> Expression {
-        Expression::Constant(tidb_expr::constant::Constant::new(value, field_type))
-    }
-
-    /// A call of the builtin `name`.
-    pub(crate) fn call(name: &str, args: Vec<Expression>) -> Expression {
-        tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            name,
-            FieldType::new(FieldTypeCode::LongLong),
-            args,
-        ).unwrap()
-    }
-
-    /// `column OP literal` (or `literal OP column`), `name` one of `eq`,
-    /// `ne`, `lt`, `le`, `gt`, `ge`.
-    pub(crate) fn compare(
-        offset: usize,
-        column_type: FieldType,
-        name: &str,
-        value: Datum,
-        literal_type: FieldType,
-        column_on_left: bool,
-    ) -> Expression {
-        let column = column(offset, column_type);
-        let literal = literal(value, literal_type);
-        call(
-            name,
-            if column_on_left {
-                vec![column, literal]
-            } else {
-                vec![literal, column]
-            },
-        )
-    }
-
-    /// `column IS NULL`, or `column IS NOT NULL` when `negated`.
-    pub(crate) fn is_null(offset: usize, field_type: FieldType, negated: bool) -> Expression {
-        let test = call("isnull", vec![column(offset, field_type)]);
-        if negated {
-            call("not", vec![test])
-        } else {
-            test
-        }
-    }
-
-    /// The scan-output offsets `expression` reads, in traversal order.
-    pub(crate) fn column_offsets(expression: &Expression) -> Vec<usize> {
-        tidb_expr::simple_expr::extract_columns(expression)
-            .into_iter()
-            .map(|column| usize::try_from(column.index).expect("a scan offset"))
-            .collect()
-    }
-}
+//! the executor.
 
 mod tests {
     use std::sync::Arc;
@@ -245,7 +167,7 @@ mod tests {
             if !tidb_expr::infer_pushdown::can_exprs_push_down_tikv(std::slice::from_ref(&condition)) {
                 continue;
             }
-            if tidb_executor_internal_exec::predicate_pushdown::condition_to_pb(&condition, Some(&context), &tidb_datatype::SessionTimeZone::utc()).is_none() {
+            if tidb_executor_internal_exec::predicate_pushdown::condition_to_pb(&condition, Some(&context), tidb_datatype::SessionTimeZone::utc_ref()).is_none() {
                 refused.push(*sql);
             }
         }

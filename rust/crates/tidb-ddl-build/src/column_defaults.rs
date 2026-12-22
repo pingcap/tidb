@@ -379,7 +379,7 @@ pub fn convert_timestamp_default_val_to_utc(
     if time.is_zero() {
         return Ok(stored);
     }
-    time.convert_time_zone(zone, &tidb_datatype::SessionTimeZone::utc())
+    time.convert_time_zone(zone, tidb_datatype::SessionTimeZone::utc_ref())
         .map_err(|_| invalid())?;
     let bytes = Datum::new_time(time).sql_bytes().map_err(|_| invalid())?;
     Ok(Datum::new_collation_string_datum(bytes, field_type.collation()))
@@ -483,6 +483,8 @@ pub fn bit_column_default(
     Ok(Datum::BinaryLiteral(bits))
 }
 
+/// An ENUM or SET column's default `value` as one of the type's elements,
+/// matched under the column's collation.
 pub fn enum_set_column_default(value: &Datum, field_type: &FieldType) -> Option<Datum> {
     let collator = field_type.runtime_collator();
     let datum_collation = field_type.collation();
@@ -610,7 +612,7 @@ use tidb_goruntime::GoString;
             Datum::new_binary_literal(BinaryLiteral::from(vec![0xff])),
             &enum_type,
             "e",
-            &SessionTimeZone::utc(),
+            SessionTimeZone::utc_ref(),
         )
         .expect("the raw ENUM member passes final strict validation");
         assert_eq!(value.sql_bytes().unwrap(), [0xff]);
@@ -627,7 +629,7 @@ use tidb_goruntime::GoString;
             Datum::new_binary_literal(BinaryLiteral::from(vec![0xfe])),
             &set_type,
             "s",
-            &SessionTimeZone::utc(),
+            SessionTimeZone::utc_ref(),
         )
         .expect("the raw SET member passes final strict validation");
         assert_eq!(value.sql_bytes().unwrap(), [0xfe]);
@@ -673,7 +675,7 @@ mod check_column_default_value_tests {
             &FieldType::new(FieldTypeCode::Date),
             "d",
             &ctx,
-            &SessionTimeZone::utc(),
+            SessionTimeZone::utc_ref(),
         )
         .unwrap_err();
         assert_eq!(error.code, 1292, "{error:?}");

@@ -59,7 +59,21 @@ pub fn is_mutable_effects_function(name: &str) -> bool {
             | "sleep"
             | "setvar"
             | "getvar"
+            // The sequence functions advance or observe the position of a
+            // sequence: evaluating one again, or in another place, changes
+            // its result.
+            | "nextval"
+            | "setval"
+            | "lastval"
+            // The advisory lock functions change or observe the lock state
+            // of the session: each call has to be evaluated, in its own place.
+            | "get_lock"
+            | "release_lock"
+            | "release_all_locks"
+            | "is_free_lock"
+            | "is_used_lock"
             | "any_value"
+            | "embed_text"
     )
 }
 

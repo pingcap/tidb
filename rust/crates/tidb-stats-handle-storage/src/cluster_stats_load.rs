@@ -340,69 +340,8 @@ impl ClusterTableStats {
     }
 }
 
-/// Go's load state for one `mysql.stats_histograms` row: an item never
-/// analyzed (and, for a column, holding no counted value) is uninitialized;
-/// otherwise it is resident when its payload was read, evicted when not.
-fn histogram_row_load_status(
-    is_index: bool,
-    stats_ver: i64,
-    histogram: &Histogram,
-    full_load: bool,
-) -> StatsLoadedStatus {
-    let initialized = if is_index {
-        stats_ver != 0
-    } else {
-        stats_ver != 0 || histogram.ndv > 0 || histogram.null_count > 0
-    };
-    if !initialized {
-        StatsLoadedStatus::default()
-    } else if full_load {
-        StatsLoadedStatus::full_load()
-    } else {
-        StatsLoadedStatus::all_evicted()
-    }
-}
-
-/// One `mysql.stats_histograms` row as the metadata-only (`loadAll = false`)
-/// load reads it, for a caller that read the row itself: no buckets, TopN or
-/// sketch, and an index keeps no `tot_col_size` or `correlation`
-/// (`read.go::LoadHistogram`).
-#[allow(clippy::too_many_arguments)]
-#[must_use]
-pub fn histogram_row_item(
-    id: i64,
-    is_index: bool,
-    stats_ver: i64,
-    flag: i64,
-    ndv: i64,
-    null_count: i64,
-    version: u64,
-    tot_col_size: i64,
-    correlation: f64,
-) -> ClusterStatsItem {
-    let histogram = Histogram {
-        id,
-        ndv,
-        null_count,
-        last_update_version: version,
-        tot_col_size: if is_index { 0 } else { tot_col_size },
-        correlation: if is_index { 0.0 } else { correlation },
-        ..Histogram::default()
-    };
-    ClusterStatsItem {
-        id,
-        is_index,
-        stats_ver,
-        flag,
-        load_status: histogram_row_load_status(is_index, stats_ver, &histogram, false),
-        histogram,
-        topn: None,
-        cms: None,
-        fm_sketch: None,
-    }
-}
-
 impl ClusterStatsItem {
+    /// The loaded item as column statistics of `table_info`, when it is a column.
     pub fn to_column(&self, table_id: i64, table_info: &TableInfo) -> Option<Column> {
         let metadata = table_info.find_column_by_id(self.id)?;
         let is_handle = is_handle_column(table_info, &metadata);
@@ -420,6 +359,7 @@ impl ClusterStatsItem {
         })
     }
 
+    /// The loaded item as index statistics of `table_info`, when it is an index.
     pub fn to_index(&self, table_id: i64, table_info: &TableInfo) -> Option<Index> {
         let metadata = table_info.find_index_by_id(self.id)?;
         Some(Index {
@@ -556,7 +496,6 @@ mod tests {
         assert_eq!(table.table_info_update_ts, 55);
         assert!(table.is_pk_handle);
         let column = table.hist_coll.get_column(1).unwrap();
-        let column = column.read().unwrap();
         assert_eq!(column.info.as_ref().unwrap().read().name.lowercase(), "a");
         assert!(column.is_handle);
         assert!(column.is_full_load());

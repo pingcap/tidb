@@ -34,7 +34,7 @@ use std::borrow::Cow;
 
 use flate2::{Decompress, FlushDecompress, Status};
 use md5::{Digest as Md5Digest, Md5};
-use sha1::{Digest, Sha1};
+use sha1::Sha1;
 use sha2::{Sha224, Sha256, Sha384, Sha512};
 use tidb_goruntime::go_hex;
 

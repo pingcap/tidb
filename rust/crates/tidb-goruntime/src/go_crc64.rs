@@ -47,7 +47,6 @@ pub fn update_iso(crc: u64, data: &[u8]) -> u64 {
     update(crc, data, &ISO)
 }
 
-#[inline]
 fn update(crc: u64, data: &[u8], [low, high]: &[SliceTables; 2]) -> u64 {
     let mut crc = !crc;
     // Extend Go's slicing-by-8 loop with two independent halves per iteration.
@@ -67,7 +66,6 @@ fn update(crc: u64, data: &[u8], [low, high]: &[SliceTables; 2]) -> u64 {
     !crc
 }
 
-#[inline]
 fn slice8(word: u64, tables: &SliceTables) -> u64 {
     let [a, b, c, d, e, f, g, h] = word.to_le_bytes();
     tables[7][a as usize]

@@ -259,10 +259,10 @@ impl Session {
     /// and the statement warns. An open transaction follows, as every
     /// statement hands the transaction its group.
     pub(crate) fn rebind_dropped_resource_group(&mut self) {
-        let dropped = self.vars.resource_group.clone();
-        if dropped.is_empty() || dropped == DEFAULT_RESOURCE_GROUP_NAME {
+        if self.vars.resource_group.is_empty() || self.vars.resource_group == DEFAULT_RESOURCE_GROUP_NAME {
             return;
         }
+        let dropped = self.vars.resource_group.clone();
         let Some(bound) = self.rebind_target(&dropped) else { return };
         let target = bound.unwrap_or_else(|| DEFAULT_RESOURCE_GROUP_NAME.to_owned());
         tidb_logutil::bg_logger().info(

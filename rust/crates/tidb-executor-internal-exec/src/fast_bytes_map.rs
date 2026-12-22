@@ -52,4 +52,5 @@ impl Hasher for FastBytesHasher {
     }
 }
 
+/// A map keyed by encoded bytes, hashed with [`FastBytesHasher`].
 pub type FastBytesMap<V> = HashMap<Vec<u8>, V, BuildHasherDefault<FastBytesHasher>>;

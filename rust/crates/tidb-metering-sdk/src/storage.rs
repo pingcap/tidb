@@ -11,8 +11,11 @@ use tidb_gocontext::Context;
 
 /// Go `ObjectStorageProvider`.
 pub trait ObjectStorageProvider: Send + Sync {
+    /// Go `Upload`: writes `data` at `path`.
     fn upload(&self, ctx: &Context, path: &str, data: &[u8]) -> Result<(), String>;
+    /// Go `Download`: reads the object at `path`.
     fn download(&self, ctx: &Context, path: &str) -> Result<Vec<u8>, String>;
+    /// Go `Delete`: removes the object at `path`.
     fn delete(&self, ctx: &Context, path: &str) -> Result<(), String>;
     /// Go `ObjectStorageProvider.Exists`.
     fn exists(&self, ctx: &Context, path: &str) -> Result<bool, String>;
@@ -327,7 +330,7 @@ fn make_cloud_operator(config: &MeteringConfig) -> Result<opendal::Operator, Str
             ))?;
             builder = builder
                 .region(&region)
-                .customized_credential_load(Box::new(provider));
+                .credential_provider(std::sync::Arc::new(provider));
             let endpoint_is_ip = url::Url::parse(&config.endpoint)
                 .ok()
                 .and_then(|url| url.host_str().map(str::to_owned))
@@ -335,7 +338,7 @@ fn make_cloud_operator(config: &MeteringConfig) -> Result<opendal::Operator, Str
             if !credentials.s3_force_path_style && !endpoint_is_ip {
                 builder = builder.enable_virtual_host_style();
             }
-            opendal::Operator::new(builder).map_err(map_error)?.finish()
+            opendal::Operator::new(builder).map_err(map_error)?
         }
         "oss" => {
             if config.bucket.is_empty() {
@@ -358,7 +361,7 @@ fn make_cloud_operator(config: &MeteringConfig) -> Result<opendal::Operator, Str
                 &config.region,
             ));
             provider.start_meter_refresh();
-            let client = reqwest12::Client::builder()
+            let client = reqwest::Client::builder()
                 .pool_max_idle_per_host(0)
                 .build()
                 .map_err(|_| "cannot create OSS HTTP client".to_owned())?;
@@ -367,21 +370,24 @@ fn make_cloud_operator(config: &MeteringConfig) -> Result<opendal::Operator, Str
                 .and_then(|u| u.host_str().map(str::to_owned))
                 .is_some_and(|host| host.parse::<std::net::IpAddr>().is_ok());
             let transport = tidb_oss_sdk::Transport {
-                client,
+                sender: opendal_http_transport_reqwest::ReqwestTransport::new(client),
                 credentials: provider,
                 region: config.region.clone(),
                 bucket: config.bucket.clone(),
                 path_style,
             };
             let mut builder = opendal::services::Oss::default()
-                .allow_anonymous()
+                .skip_signature()
                 .bucket(&config.bucket)
-                .endpoint(&endpoint)
-                .http_client(opendal::raw::HttpClient::with(transport));
+                .endpoint(&endpoint);
             if path_style {
                 builder = builder.addressing_style("path");
             }
-            opendal::Operator::new(builder).map_err(map_error)?.finish()
+            opendal::Operator::new(builder)
+                .map_err(map_error)?
+                .with_context(opendal::OperationContext::new().with_http_transport(
+                    opendal::HttpTransporter::new(transport),
+                ))
         }
         "azure" => {
             if config.bucket.is_empty() {
@@ -403,7 +409,7 @@ fn make_cloud_operator(config: &MeteringConfig) -> Result<opendal::Operator, Str
                     .unwrap_or(&config.endpoint)
                     .into()
             };
-            let mut credential_config = reqsign::AzureStorageConfig::default();
+            let mut credential_config = tidb_azure_sdk::AzureConfig::default();
             if !credentials.account_key.is_empty() {
                 credential_config.account_name = Some(credentials.account_name.clone());
                 credential_config.account_key = Some(credentials.account_key.clone());
@@ -416,22 +422,23 @@ fn make_cloud_operator(config: &MeteringConfig) -> Result<opendal::Operator, Str
                         .to_owned(),
                 );
             }
-            let sas = credential_config.sas_token.clone().unwrap_or_default();
             let provider = Arc::new(tidb_azure_sdk::Credentials::new(credential_config, false)?);
             let transport = tidb_azure_sdk::Transport {
-                client: reqwest12::Client::new(),
+                sender: opendal_http_transport_reqwest::ReqwestTransport::new(reqwest::Client::new()),
                 credentials: provider,
             };
-            use opendal::Configurator;
-            let builder = opendal::services::AzblobConfig {
-                sas_token: Some(sas),
-                ..Default::default()
-            }
-            .into_builder()
-            .container(&config.bucket)
-            .endpoint(&endpoint)
-            .http_client(opendal::raw::HttpClient::with(transport));
-            opendal::Operator::new(builder).map_err(map_error)?.finish()
+            // The transport authenticates every request (the SAS included);
+            // `opendal` signs none and consults no ambient credential chain.
+            let builder = opendal::services::Azblob::default()
+                .skip_signature()
+                .container(&config.bucket)
+            .endpoint(&endpoint);
+            opendal::Operator::new(builder)
+                .map_err(map_error)?
+                .with_context(
+                    opendal::OperationContext::new()
+                        .with_http_transport(opendal::HttpTransporter::new(transport)),
+                )
         }
         "gcs" => return Err("provider GCS  not implemented yet".into()),
         tp => return Err(format!("unsupported provider type: {tp}")),

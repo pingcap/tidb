@@ -82,7 +82,7 @@ impl PointLock {
     /// Go `doLockKeys` for a point read, publishing the lock wait around it.
     pub(crate) fn lock(
         &self,
-        store: &mut dyn tidb_kv::storage::TableStorage,
+        store: &dyn tidb_kv::storage::TableStorage,
         keys: &[tidb_kv::Key],
         only_if_exists: bool,
     ) -> Result<(), ExecError> {

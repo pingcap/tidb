@@ -411,17 +411,6 @@ impl Session {
         replayer::insert_plan_replayer_status(&exec, &info, records);
     }
 
-    /// Go `GetPlanReplayerHandle().CollectPlanReplayerTask()` after a
-    /// capture task is added or removed.
-    fn collect_plan_replayer_task(&self) -> Result<(), DriverError> {
-        match self.plan_replayer_handle() {
-            Some(handle) => handle
-                .collector
-                .collect_plan_replayer_task()
-                .map_err(|error| DriverError::Mysql(tidb_terror::MysqlError::unknown(error.to_string()))),
-            None => Ok(()),
-        }
-    }
 
 }
 
@@ -554,8 +543,16 @@ impl tidb_executor::plan_replayer::PlanReplayerSession for Session {
         Session::exec_restricted_sql(self, source, sql)
     }
 
+    /// Go `GetPlanReplayerHandle().CollectPlanReplayerTask()` after a
+    /// capture task is added or removed.
     fn collect_plan_replayer_task(&self) -> Result<(), DriverError> {
-        Session::collect_plan_replayer_task(self)
+        match self.plan_replayer_handle() {
+            Some(handle) => handle
+                .collector
+                .collect_plan_replayer_task()
+                .map_err(|error| DriverError::Mysql(tidb_terror::MysqlError::unknown(error.to_string()))),
+            None => Ok(()),
+        }
     }
 
     fn parse_plan_replayer_sql(&mut self, sql: &str) -> Result<(), String> {

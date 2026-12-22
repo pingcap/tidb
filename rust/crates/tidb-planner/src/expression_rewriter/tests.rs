@@ -90,7 +90,7 @@ impl Fixture {
     /// A leaf that produces `columns`, standing in for a `DataSource`.
     fn source(&self, columns: Vec<Column>, names: Vec<FieldName>) -> LogicalPlan {
         let base = BaseLogicalPlan::new(&self.plan_ids, DataSource::TYPE, 0);
-        let mut plan = LogicalPlan::DataSource(DataSource::new(base, 1, "t"));
+        let mut plan = LogicalPlan::DataSource(Box::new(DataSource::new(base, 1, "t")));
         set_own_schema(&mut plan, Schema::new(columns), names);
         plan
     }
@@ -241,10 +241,10 @@ fn correlated_inner(f: &Fixture) -> LogicalPlan {
         FieldType::new(FieldTypeCode::Tiny),
         vec![Expression::Column(col(2)), correlated(1)],
     ).unwrap().into_scalar_function().unwrap();
-    let mut plan = LogicalPlan::Selection(LogicalSelection::new(
+    let mut plan = LogicalPlan::Selection(Box::new(LogicalSelection::new(
         base,
         vec![Expression::ScalarFunction(cond)],
-    ));
+    )));
     plan.set_children(vec![f.inner()]);
     plan
 }
@@ -336,7 +336,7 @@ fn no_decorrelate_in_select_applies_only_in_the_field_list() {
 fn exists_strips_a_projection_and_a_sort() {
     let f = Fixture::new();
     let base = BaseLogicalPlan::new(&f.plan_ids, LogicalProjection::TYPE, 0);
-    let mut proj = LogicalPlan::Projection(LogicalProjection::new(base, Vec::new()));
+    let mut proj = LogicalPlan::Projection(Box::new(LogicalProjection::new(base, Vec::new())));
     proj.set_children(vec![f.inner()]);
     let stripped = pop_exists_sub_plan(proj, &f.plan_ids);
     assert!(matches!(stripped, LogicalPlan::DataSource(_)));
@@ -346,7 +346,7 @@ fn exists_strips_a_projection_and_a_sort() {
 fn exists_collapses_a_group_free_aggregation_to_a_one_row_dual() {
     let f = Fixture::new();
     let base = BaseLogicalPlan::new(&f.plan_ids, LogicalAggregation::TYPE, 0);
-    let mut agg = LogicalPlan::Aggregation(LogicalAggregation::new(base, Vec::new(), Vec::new()));
+    let mut agg = LogicalPlan::Aggregation(Box::new(LogicalAggregation::new(base, Vec::new(), Vec::new())));
     agg.set_children(vec![f.inner()]);
     let stripped = pop_exists_sub_plan(agg, &f.plan_ids);
     let LogicalPlan::TableDual(dual) = stripped else {
@@ -360,11 +360,11 @@ fn exists_collapses_a_group_free_aggregation_to_a_one_row_dual() {
 fn exists_keeps_a_grouped_aggregations_child_only() {
     let f = Fixture::new();
     let base = BaseLogicalPlan::new(&f.plan_ids, LogicalAggregation::TYPE, 0);
-    let mut agg = LogicalPlan::Aggregation(LogicalAggregation::new(
+    let mut agg = LogicalPlan::Aggregation(Box::new(LogicalAggregation::new(
         base,
         Vec::new(),
         vec![Expression::Column(col(2))],
-    ));
+    )));
     agg.set_children(vec![f.inner()]);
     let stripped = pop_exists_sub_plan(agg, &f.plan_ids);
     assert!(matches!(stripped, LogicalPlan::DataSource(_)));
@@ -452,7 +452,7 @@ fn incompatible_collations_forbid_the_inner_join_rewrite() {
     // A utf8mb4_general_ci operand against the inner BIGINT's binary
     // collation: Go's `collate.CompatibleCollate` refuses the pair.
     let mut outer_col = col(1);
-    outer_col.ret_type = Some(FieldType::new(tidb_datatype::FieldTypeCode::VarString).with_collation_name("utf8mb4_general_ci"));
+    outer_col.ret_type = Some(tidb_datatype::SharedFieldType::new(FieldType::new(tidb_datatype::FieldTypeCode::VarString).with_collation_name("utf8mb4_general_ci")));
     let lexpr = Expression::Column(outer_col);
     let plan = er
         .handle_in_subquery(f.outer(), &lexpr, f.inner(), false, false, 0, true)
@@ -536,7 +536,7 @@ fn a_left_outer_apply_clears_the_inner_not_null_flags() {
     let schema = plan.schema().expect("schema");
     assert!(!schema.columns[1]
         .ret_type
-        .as_ref()
+        .as_deref()
         .expect("type")
         .has_flag(FieldTypeFlags::NOT_NULL));
 }
@@ -1014,10 +1014,10 @@ fn the_ctx_stack_pops_names_with_expressions() {
 #[test]
 fn a_childless_unary_chain_panics_when_resolving_a_natural_join_name_like_go() {
     let _fixture = Fixture::new();
-    let plan = LogicalPlan::Selection(LogicalSelection::new(
+    let plan = LogicalPlan::Selection(Box::new(LogicalSelection::new(
         tidb_planner_core_operator_logicalop::BaseLogicalPlan::with_id(1, LogicalSelection::TYPE, 0),
         Vec::new(),
-    ));
+    )));
 
     // Go indexes `p.Children()[0]` for the unary wrappers
     // (`expression_rewriter.go:3171`).
@@ -1031,11 +1031,11 @@ fn a_childless_unary_chain_panics_when_resolving_a_natural_join_name_like_go() {
 fn push_last_schema_column_panics_on_an_empty_schema_like_go() {
     let fixture = Fixture::new();
     let mut rewriter = fixture.rewriter(RewriterSessionFlags::default());
-    let mut plan = LogicalPlan::Limit(LogicalLimit::new(
+    let mut plan = LogicalPlan::Limit(Box::new(LogicalLimit::new(
         tidb_planner_core_operator_logicalop::BaseLogicalPlan::with_id(1, LogicalLimit::TYPE, 0),
         0,
         1,
-    ));
+    )));
 
     // Go computes `Schema().Len()-1` and panics indexing `Columns[-1]`.
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

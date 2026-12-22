@@ -23,7 +23,7 @@ use crate::realtikv_fixture::CommitMutations;
 use std::time::Duration;
 
 use tidb_kv::transaction::{BufferMutation, LockWaitTime};
-use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
+use tidb_store_driver_txn::transaction::TikvStorage;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(20);
 /// Distinct per-run prefix so a reused cluster cannot leak state between runs.
@@ -70,7 +70,7 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
     let cluster_id = store.cluster_id();
     assert_ne!(cluster_id, 0);
     let opener =
-        RealOptimisticTransactionOpener::from_process_capabilities(store.clone(), RPC_TIMEOUT)
+        TikvStorage::from_process_capabilities(store.clone(), RPC_TIMEOUT)
             .expect("derive transaction opener without starting another authority");
 
     // Holder locks the contended key at its own for_update_ts.
@@ -204,7 +204,7 @@ fn fair_locking_takes_the_lock_despite_a_newer_committed_version() {
         .expect("runner must provide PESSIMISTIC_LOCK_PD_ADDR");
     let store = crate::realtikv_fixture::connect(&pd_address);
     let cluster_id = store.cluster_id();
-    let opener = RealOptimisticTransactionOpener::from_process_capabilities(store, RPC_TIMEOUT)
+    let opener = TikvStorage::from_process_capabilities(store, RPC_TIMEOUT)
         .expect("derive transaction opener without starting another authority");
 
     // The fair-locking reader opens first, so its `for_update_ts` is older than

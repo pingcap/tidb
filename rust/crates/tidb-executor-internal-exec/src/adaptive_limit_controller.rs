@@ -100,22 +100,41 @@ struct AdmissionBlockStats {
 /// durations with overlapping waits in the same stage counted once.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct AdaptiveLimitSnapshot {
+    /// Go `OutputRows`: the cumulative number of final rows observed by the controller.
     pub output_rows: u64,
+    /// Go `OuterFetched`: the cumulative number of committed IndexJoin outer rows.
     pub outer_fetched: u64,
+    /// Go `OuterConsumed`: the cumulative number of outer rows fully consumed by the join.
     pub outer_consumed: u64,
+    /// Go `OuterReserved`: the number of admitted outer rows not yet committed or aborted.
     pub outer_reserved: u64,
+    /// Go `OuterWindow`: the current logical outer-row admission limit.
     pub outer_window: u64,
+    /// Go `OuterOutstandingAtStop`: captures fetched-but-unconsumed and reserved outer rows when
+    /// the controller stops.
     pub outer_outstanding_at_stop: u64,
+    /// Go `LookupReserved`: the number of admitted handles not yet completed or aborted.
     pub lookup_reserved: u64,
+    /// Go `LookupHandles`: the cumulative number of handles in fully consumed lookup tasks.
     pub lookup_handles: u64,
+    /// Go `LookupRows`: the cumulative number of table rows returned by those lookup tasks.
     pub lookup_rows: u64,
+    /// Go `LookupWindow`: the current logical lookup-handle admission limit.
     pub lookup_window: u64,
+    /// Go `LookupBatchSize`: the current execution-task size in index handles.
     pub lookup_batch_size: u64,
+    /// Go `LookupPhysicalWindow`: lookupWindow rounded to executable whole batches without
+    /// exceeding the configured maximum window.
     pub lookup_physical_window: u64,
+    /// Go `LookupOutstandingAtStop`: captures reserved lookup handles when the controller stops.
     pub lookup_outstanding_at_stop: u64,
+    /// Go `OuterAdmissionBlocked`: the wall-clock time with at least one blocked outer reserver.
     pub outer_admission_blocked: Duration,
+    /// Go `LookupAdmissionBlocked`: the wall-clock time with at least one blocked lookup reserver.
     pub lookup_admission_blocked: Duration,
+    /// Go `HasLookupStage`: reports whether the controller admits outer lookup handles.
     pub has_lookup_stage: bool,
+    /// Go `Stopped`: reports whether the controller rejects future admission.
     pub stopped: bool,
 }
 
@@ -126,16 +145,22 @@ pub struct AdaptiveLimitSnapshot {
 pub struct AdaptiveLimitConfig {
     /// The final-row demand derived from LIMIT offset plus count.
     pub demand_rows: u64,
+    /// Go `InitialOuterWindow`: the starting outer-row admission window.
     pub initial_outer_window: u64,
+    /// Go `MaxOuterWindow`: the upper bound of the outer-row admission window.
     pub max_outer_window: u64,
+    /// Go `InitialLookupWindow`: the starting lookup-handle admission window.
     pub initial_lookup_window: u64,
+    /// Go `MaxLookupWindow`: the upper bound of the lookup-handle admission window.
     pub max_lookup_window: u64,
     /// The starting number of handles assigned to one lookup task.
     pub initial_lookup_batch_size: u64,
+    /// Go `MaxLookupBatchSize`: the upper bound on handles assigned to one lookup task.
     pub max_lookup_batch_size: u64,
     /// Optional floors for lookup growth once an admitted window returns no
     /// rows.
     pub no_output_lookup_batch_size: u64,
+    /// Go `NoOutputLookupWindow`.
     pub no_output_lookup_window: u64,
 }
 

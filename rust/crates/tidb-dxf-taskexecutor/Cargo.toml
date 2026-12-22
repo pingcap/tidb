@@ -15,6 +15,7 @@ workspace = true
 failpoints = ["tidb-failpoint/failpoints"]
 
 [dependencies]
+tidb-worker-stack = { path = "../tidb-worker-stack" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-model = { path = "../tidb-model" }
@@ -41,7 +42,7 @@ tidb-metrics = { path = "../tidb-metrics" }
 tidb-vardef = { path = "../tidb-vardef" }
 
 [dev-dependencies]
-tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-domain-sqlsvrapi = { path = "../tidb-domain-sqlsvrapi" }
 tidb-gomock = { path = "../tidb-gomock" }
@@ -58,6 +59,7 @@ tidb-dxf-scheduler = { path = "../tidb-dxf-scheduler", features = ["failpoints",
 tidb-dxf-storage = { path = "../tidb-dxf-storage", features = ["failpoints"] }
 tidb-dxf-taskexecutor = { path = ".", features = ["failpoints"] }
 tidb-encrypt = { path = "../tidb-encrypt", features = ["testexport"] }
+tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
 tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }

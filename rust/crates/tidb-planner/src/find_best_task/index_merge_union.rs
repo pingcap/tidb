@@ -163,7 +163,7 @@ fn key_columns_match_order_with_cols(
             let full_length = *length < 0
                 || column
                     .ret_type
-                    .as_ref()
+                    .as_deref()
                     .is_some_and(|ty| ty.flen() == *length);
             if full_length && super::dispatch::sort_item_matches_index_column(&item.col, column) {
                 found = true;
@@ -375,6 +375,7 @@ pub(super) fn converge_union_index_merge_path<'a>(
         table_filters,
         expected_cnt: prop.expected_cnt,
         by_items: sort_by_items(ds, &prop.sort_items),
+        partial_by_items: sort_by_items(ds, sort_items),
         access_mv_index,
         mv_covered_conds: Vec::new(),
     })
@@ -461,6 +462,7 @@ pub(super) fn converge_finished_index_merge_path<'a>(
         expected_cnt: prop.expected_cnt,
         partial_expected_cnt: partial_scan_expected_cnt(prop, &path.table_filters),
         by_items: sort_by_items(ds, &prop.sort_items),
+        partial_by_items: sort_by_items(ds, sort_items),
         access_mv_index: path.index_merge_access_mv_index,
         mv_covered_conds: path.index_merge_mv_covered_conds.clone(),
     })
@@ -486,7 +488,12 @@ pub(super) struct ConvergedUnionPath<'a> {
     expected_cnt: f64,
     /// Go `partialScanProp.ExpectedCnt`: the partial scans' expected count.
     partial_expected_cnt: f64,
+    /// The reader's order: Go `prop.SortItems`, empty under an advisory
+    /// match (`matchPropResult = PropNotMatched`, so `KeepOrder` is false).
     by_items: Vec<tidb_expression_aggregation::ByItems>,
+    /// A matched partial's order: Go `convertToIndexMergeScan`'s
+    /// `effectiveProp`, the advisory items under an advisory match.
+    partial_by_items: Vec<tidb_expression_aggregation::ByItems>,
     /// Go `IndexMergeAccessMVIndex`.
     access_mv_index: bool,
     /// Go `IndexMergeMVCoveredConds`.
@@ -539,6 +546,7 @@ pub(super) fn build_converged_union_index_merge_task(
         expected_cnt,
         partial_expected_cnt,
         by_items,
+        partial_by_items,
         access_mv_index,
         mv_covered_conds,
     } = path;
@@ -633,7 +641,7 @@ pub(super) fn build_converged_union_index_merge_task(
             base.base
                 .set_schema(Some(tidb_expr::schema::Schema::new(schema_columns)));
             partial_plans_raw.push(PhysicalPlan::TableScan(
-                tidb_planner_core_operator_physicalop::PhysicalTableScan {
+                tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
                     // Go `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
                     used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
                     handle_idx: Vec::new(),
@@ -643,7 +651,7 @@ pub(super) fn build_converged_union_index_merge_task(
                     is_mpp_or_batch_cop: false,
                     // Go `convertToPartialTableScan`: `ts.ByItems = byItems`
                     // when the order matches.
-                    by_items: if matched.matched() { by_items.clone() } else { Vec::new() },
+                    by_items: if matched.matched() { partial_by_items.clone() } else { Vec::new() },
                     group_by_col_idxs: groups.clone(),
                     grouped_ranges: super::dispatch::grouped_ranges(ranges, &groups)
                         .map_err(PlanError::internal)?,
@@ -681,7 +689,7 @@ pub(super) fn build_converged_union_index_merge_task(
                     ),
                     skip_scan: false,
                     skip_scan_prefix_column_count: 0,
-                },
+                }),
             ));
             let scan = partial_plans_raw
                 .pop()
@@ -725,11 +733,11 @@ pub(super) fn build_converged_union_index_merge_task(
                 );
                 base.set_children(vec![scan]);
                 partial_plans_raw.push(PhysicalPlan::Selection(
-                    tidb_planner_core_operator_physicalop::PhysicalSelection {
+                    tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                         base,
                         conditions: filters,
                         from_data_source: true,
-                    },
+                    }),
                 ));
             }
         } else if is_mv_alternative(partial) {
@@ -752,7 +760,7 @@ pub(super) fn build_converged_union_index_merge_task(
                     matched.matched(),
                     desc,
                     &[],
-                    by_items,
+                    partial_by_items,
                     &mut partial_plans_raw,
                 )?);
             }
@@ -771,7 +779,7 @@ pub(super) fn build_converged_union_index_merge_task(
                 matched.matched(),
                 desc,
                 groups,
-                by_items,
+                partial_by_items,
                 &mut partial_plans_raw,
             )?);
         }
@@ -817,7 +825,7 @@ pub(super) fn build_converged_union_index_merge_task(
                 .unwrap_or_default(),
         )));
         Box::new(PhysicalPlan::TableScan(
-            tidb_planner_core_operator_physicalop::PhysicalTableScan {
+            tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
                 // Go `BuildIndexMergeTableScan`: `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
                 used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
                 handle_idx: Vec::new(),
@@ -838,7 +846,7 @@ pub(super) fn build_converged_union_index_merge_task(
                 store_type: tidb_kv::store_type::StoreType::TiKv,
                 keep_order: false,
                 desc: false,
-                ranges: tidb_ranger::types::Ranges::new(),
+                ranges: tidb_ranger::types::Ranges::new().into(),
                 access_condition: Vec::new(),
                 table_scan_penalty: ds.table_scan_penalty_input(),
                 tikv_pushdown: None,
@@ -860,7 +868,7 @@ pub(super) fn build_converged_union_index_merge_task(
                 )),
                 skip_scan: false,
                 skip_scan_prefix_column_count: 0,
-            },
+            }),
         ))
     });
 
@@ -900,11 +908,11 @@ pub(super) fn build_converged_union_index_merge_task(
         );
         base.set_children(vec![*scan]);
         table_plan = Some(Box::new(PhysicalPlan::Selection(
-            tidb_planner_core_operator_physicalop::PhysicalSelection {
+            tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                 base,
                 conditions: pushed_filters,
                 from_data_source: true,
-            },
+            }),
         )));
     }
 
@@ -1173,7 +1181,7 @@ fn push_index_partial(
     base.base.set_stats(Some(merge_scan_stats(ds, scan_rows, ctx)));
     base.base
         .set_schema(Some(tidb_expr::schema::Schema::new(schema_columns)));
-    partial_plans_raw.push(PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
+    partial_plans_raw.push(PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
         // Go `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
         used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
         range_info: String::new(),
@@ -1213,7 +1221,7 @@ fn push_index_partial(
         pk_is_handle_col: ds.pk_is_handle().then(|| ds.handle_cols.first().cloned()).flatten(),
         skip_scan: false,
         skip_scan_prefix_column_count: 0,
-    }));
+    })));
     let global_partition_filter = super::dispatch::add_selection_condition_for_global_index(
         ctx.allocator,
         ds,
@@ -1255,11 +1263,11 @@ fn push_index_partial(
                 .map(|stats| stats.scale(ratio, ctx.skew_ratio)),
         );
         base.set_children(vec![scan]);
-        partial_plans_raw.push(PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PhysicalSelection {
+        partial_plans_raw.push(PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
             base,
             conditions: pushed,
             from_data_source: true,
-        }));
+        })));
     }
     Ok(remaining)
 }
@@ -1337,7 +1345,7 @@ fn partial_handle_columns(
         if let Some(column) = ds.table_columns.iter().find(|column| {
             column
                 .ret_type
-                .as_ref()
+                .as_deref()
                 .is_some_and(|ty| ty.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY))
         }) {
             return Ok(vec![column.clone()]);
@@ -1436,7 +1444,6 @@ mod tests {
         use tidb_datatype::{Datum, FieldType, FieldTypeCode};
         use tidb_expr::column::Column;
         use tidb_expr::constant::Constant;
-        use tidb_expr::scalar_function::ScalarFunction;
         use tidb_expr::schema::Schema;
 
         let ty = FieldType::new(FieldTypeCode::LongLong);
@@ -1559,7 +1566,7 @@ mod tests {
             let len = info.columns.len();
             info.columns.delete_go(1, len);
         }
-        { let mut indexes = choices.table_indices(); indexes.push(shorter); choices.set_table_indices(indexes); }
+        { let mut indexes = choices.table_indices().to_vec(); indexes.push(shorter); choices.set_table_indices(indexes); }
         choices
             .all_possible_access_paths
             .push(tidb_planner_util::path::AccessPath::index_path(choices.table_indices()[1].clone()));
@@ -1611,7 +1618,7 @@ mod tests {
             .is_empty());
         // Two indexes led by `b` serve the second OR.
         for (id, columns) in [(9, vec!["b"]), (10, vec!["b", "a"])] {
-            { let mut indexes = multiple_or.table_indices(); indexes.push(tidb_model::GoShared::new(tidb_model::IndexInfo {
+            { let mut indexes = multiple_or.table_indices().to_vec(); indexes.push(tidb_model::GoShared::new(tidb_model::IndexInfo {
                 id: id,
                 global: true,
                 columns: (columns
@@ -1654,7 +1661,7 @@ mod tests {
             .base
             .set_stats(Some(tidb_planner_property::stats_info::StatsInfo::new(2.0, [])));
         logical_source.index_merge_hints = vec![Default::default()];
-        let mut logical = tidb_planner_core_operator_logicalop::LogicalPlan::DataSource(logical_source);
+        let mut logical = tidb_planner_core_operator_logicalop::LogicalPlan::DataSource(Box::new(logical_source));
         let rule_context = crate::rule::rule_tests::test_context(&allocator);
         logical
             .recursive_derive_stats_with_context(&[], &rule_context)
@@ -1778,7 +1785,7 @@ mod tests {
                 path.row_estimate = Some(tidb_stats::RowEstimate::new(100.0, 0.0, 0.0));
             }
         }
-        let mut ordinary = tidb_planner_core_operator_logicalop::LogicalPlan::DataSource(ordinary_source);
+        let mut ordinary = tidb_planner_core_operator_logicalop::LogicalPlan::DataSource(Box::new(ordinary_source));
         ordinary
             .recursive_derive_stats_with_context(&[], &rule_context)
             .unwrap();
@@ -1836,13 +1843,13 @@ mod tests {
         table_source.all_conds = table_source.pushed_down_conds.clone();
         table_source.index_merge_hints.clear();
         let detached = tidb_model::GoShared::new(table_source.table_indices()[0].read().clone_like_go());
-        let mut indexes = table_source.table_indices();
+        let mut indexes = table_source.table_indices().to_vec();
         indexes[0] = detached;
         table_source.set_table_indices(indexes);
         table_source.table_indices()[0].write().primary = true;
         table_source.table_indices()[0].write().unique = true;
         table_source.all_possible_access_paths = vec![tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, true, Some(table_source.table_indices()[0].clone()))];
-        let mut table = tidb_planner_core_operator_logicalop::LogicalPlan::DataSource(table_source);
+        let mut table = tidb_planner_core_operator_logicalop::LogicalPlan::DataSource(Box::new(table_source));
         table
             .recursive_derive_stats_with_context(&[], &rule_context)
             .unwrap();
@@ -1905,7 +1912,7 @@ mod tests {
         ds.set_is_common_handle(false);
         ds.common_handle_cols.clear();
         let detached = tidb_model::GoShared::new(ds.table_indices()[0].read().clone_like_go());
-        let mut indexes = ds.table_indices();
+        let mut indexes = ds.table_indices().to_vec();
         indexes[0] = detached;
         ds.set_table_indices(indexes);
         ds.table_indices()[0].write().global = false;
@@ -1964,12 +1971,12 @@ mod tests {
             0,
         );
         scan_base.base.set_schema(Some(Schema::new(vec![non_pk_col])));
-        let mut scan = PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PhysicalTableScan {
+        let mut scan = PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
             base: scan_base,
             table: pruned_pk_ds.table_info.clone(),
             handle_cols: index_merge_table_scan_handle_cols(&pruned_pk_ds, &ctx),
             ..Default::default()
-        });
+        }));
         assert!(
             append_index_merge_scan_columns(&pruned_pk_ds, &ctx, Some(&mut scan)),
             "ordered IndexMerge must append pruned PKIsHandle column"

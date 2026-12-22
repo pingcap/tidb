@@ -29,7 +29,6 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use tidb_goruntime::chan::{Receiver, Sender, bounded};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex};
-use std::thread;
 
 /// The producer's final status, exposed after the last buffer is consumed.
 enum Terminal {
@@ -174,7 +173,7 @@ fn start(job: Job) {
         idle.send(job).expect("idle prefetch worker stopped");
     } else {
         let (sender, receiver) = bounded(1);
-        thread::spawn(move || worker(job, &sender, &receiver));
+        tidb_goruntime::go::spawn_os_thread(move || worker(job, &sender, &receiver));
     }
 }
 

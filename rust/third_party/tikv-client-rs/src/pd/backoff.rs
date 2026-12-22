@@ -109,9 +109,6 @@ impl Backoffer {
         let bo = &mut *reset.0;
         tokio::pin!(context_done);
         // Go creates no timer on immediate success or a non-retryable error.
-        // Pin its optional storage once, then reuse it after the first failure.
-        let timer = None::<tokio::time::Sleep>;
-        tokio::pin!(timer);
         loop {
             let result = f().await;
             bo.attempt = bo.attempt.wrapping_add(1);
@@ -143,14 +140,10 @@ impl Backoffer {
             }
             // Go Timer treats non-positive durations as immediately ready.
             let deadline = Instant::now() + Duration::from_nanos(interval.max(0) as u64);
-            if let Some(timer) = timer.as_mut().as_pin_mut() {
-                timer.reset(deadline);
-            } else {
-                timer.set(Some(tokio::time::sleep_until(deadline)));
-            }
+            let mut timer = crate::go::transport::sleep_until(deadline);
             tokio::select! {
                 error = &mut context_done => return Err(error),
-                _ = timer.as_mut().as_pin_mut().expect("retry timer initialized") => {
+                _ = &mut timer => {
                     let _ = fail::eval("backOffExecute", |_| {
                         BACKOFF_EXECUTED.store(true, Ordering::SeqCst);
                     });
@@ -258,8 +251,8 @@ where
     assert!(interval > 0, "non-positive interval for ticker");
     let interval = Duration::from_nanos(interval as u64);
     let mut next_tick = Instant::now() + interval;
-    let ticker = tokio::time::sleep_until(next_tick);
-    tokio::pin!(ticker, context_done);
+    let mut ticker = crate::go::transport::sleep_until(next_tick);
+    tokio::pin!(context_done);
     let mut last_error = None;
     for _ in 0..max_times {
         let error = match f().await {
@@ -276,7 +269,7 @@ where
         let now = Instant::now();
         let overdue = now.saturating_duration_since(next_tick);
         next_tick = now + interval - duration_remainder(overdue, interval);
-        ticker.as_mut().reset(next_tick);
+        ticker = crate::go::transport::sleep_until(next_tick);
         last_error = Some(error);
     }
     last_error.map_or(Ok(()), Err)

@@ -381,7 +381,6 @@ impl StringSetHash {
         }
     }
 
-    #[inline]
     fn hash(&self, bytes: &[u8]) -> u64 {
         if bytes.len() <= self.full_through {
             return self.state.hash_one(bytes);
@@ -401,7 +400,6 @@ impl StringSetHash {
     }
 }
 
-#[inline]
 fn string_filter_bit(bytes: &[u8]) -> u64 {
     let first = bytes.first().copied().unwrap_or(0);
     1u64 << ((bytes.len() ^ usize::from(first)) % 64)

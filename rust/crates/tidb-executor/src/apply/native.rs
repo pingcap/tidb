@@ -89,6 +89,7 @@ pub struct NestedLoopApplyExec {
     done: bool,
 }
 impl NestedLoopApplyExec {
+    /// Go `executorBuilder.buildApply`'s `NestedLoopApplyExec`.
     pub fn new(
         meta: ExecutorMeta,
         outer: Box<dyn Executor>,
@@ -153,7 +154,7 @@ impl NestedLoopApplyExec {
             let ty = col
                 .column
                 .ret_type
-                .as_ref()
+                .as_deref()
                 .ok_or_else(|| ExecError::internal("Apply correlation has no type"))?;
             let index = usize::try_from(col.column.index)
                 .ok()

@@ -46,6 +46,7 @@ const MV_REFRESH_SHADOW_TABLE_PREFIX: &str = tidb_mviewutil::SHADOW_TABLE_PREFIX
 /// Go master `mvRefreshImportIntoStoreName`.
 const MV_REFRESH_IMPORT_INTO_STORE_NAME: &str = "TiKV";
 
+/// An unknown-code error carrying `message`.
 pub fn plain(message: impl Into<String>) -> DriverError {
     DriverError::Mysql(MysqlError::unknown(message.into()))
 }
@@ -71,10 +72,12 @@ pub fn append_cause_warning<S: MvSession>(session: &mut S, error: &DriverError) 
     session.append_warning(tidb_context::WarningLevel::Warning, cause.code, cause.message);
 }
 
+/// Whether `error` is Go `infoschema.ErrTableNotExists`.
 pub fn is_table_not_exists(error: &DriverError) -> bool {
     matches!(error, DriverError::Mysql(error) if error.equal(&tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS))
 }
 
+/// `datum` as an unsigned integer, when it is a non-negative integer.
 pub fn datum_u64(datum: &Datum) -> Option<u64> {
     match datum {
         Datum::UInt(value) => Some(*value),
@@ -83,6 +86,7 @@ pub fn datum_u64(datum: &Datum) -> Option<u64> {
     }
 }
 
+/// `datum` as a signed integer, when it is an integer in range.
 pub fn datum_i64(datum: &Datum) -> Option<i64> {
     match datum {
         Datum::Int(value) => Some(*value),
@@ -91,6 +95,7 @@ pub fn datum_i64(datum: &Datum) -> Option<i64> {
     }
 }
 
+/// `datum`'s text: a string's bytes or an integer's decimal; empty otherwise.
 pub fn datum_text(datum: &Datum) -> String {
     match datum {
         Datum::String(value) => String::from_utf8_lossy(value.bytes()).into_owned(),
@@ -136,7 +141,9 @@ fn sys_sql_under<S: MvSession>(
 /// Go master `refreshInfoSnapshot`.
 #[derive(Clone, Copy, Default)]
 pub struct RefreshInfoSnapshot {
+    /// Go `lastSuccessReadTSO`.
     pub last_success_read_tso: u64,
+    /// Go `lastSuccessReadTSONull`.
     pub last_success_read_tso_null: bool,
     /// Go `lastSuccessRefreshEndUnixSeconds` (`None` for its NULL).
     pub last_success_refresh_end_unix_seconds: Option<i64>,
@@ -741,6 +748,7 @@ fn init_refresh_session<S: MvSession>(
     Ok(())
 }
 
+/// Sets each `(name, value)` session variable through `SET @@SESSION`.
 pub fn set_session_vars<S: MvSession>(session: &mut S, vars: &[(String, String)]) -> Result<(), DriverError> {
     for (name, value) in vars {
         sys_sql(session, &format!("SET @@SESSION.{name} = %?"), &[SqlArg::String(value.as_bytes())])?;
@@ -797,19 +805,27 @@ impl RefreshSourceSchema for tidb_infoschema::SessionExtendedInfoSchema {
 /// &snapshotIS)`: the FAST refresh's computation read TSO, its planned log
 /// (`plan.MLogTableID`) and the computation snapshot, each replaceable.
 pub struct MvRefreshValidateInputSnapshot {
+    /// The computation's read TSO.
     pub read_tso: u64,
+    /// The planned log's table id (`plan.MLogTableID`).
     pub plan_mlog_table_id: i64,
+    /// The computation snapshot.
     pub snapshot: Box<dyn RefreshSourceSchema>,
 }
 
 /// Go `failpoint.InjectCall("mvRefreshResolveInputSnapshot", readTSO,
 /// mviewID, &snapshotIS)`.
 pub struct MvRefreshResolveInputSnapshot {
+    /// The computation's read TSO.
     pub read_tso: u64,
+    /// The materialized view's id.
     pub mview_id: i64,
+    /// The computation snapshot.
     pub snapshot: Box<dyn RefreshSourceSchema>,
 }
 
+/// Go master `resolveRefreshSources`: each base table of materialized view
+/// `mview_id` with the log id the refresh reads it through.
 pub fn resolve_refresh_sources(
     catalog: &dyn RefreshSourceSchema,
     mview_id: i64,
@@ -1553,6 +1569,7 @@ pub trait MviewRefreshExec: MvSession {
         Ok(())
     }
 
+    /// Go master `refreshCompleteInPlace` once the refresh holds the view's lock.
     #[allow(clippy::too_many_arguments)]
     fn refresh_complete_in_place_locked(
         &mut self,
@@ -2002,7 +2019,6 @@ pub trait MviewRefreshExec: MvSession {
         mview: &tidb_model::table::MaterializedViewInfo,
         expected: RefreshInfoSnapshot,
     ) -> Result<(u64, i64), DriverError> {
-        use crate::stmt_ctx_build::ResetContextOfStmt as _;
         let name = info.name.original().to_owned();
         controller.err()?;
         // Go `domain.GetDomain(e.Ctx()).InfoSchema()`: the domain's latest.
@@ -2254,7 +2270,6 @@ pub trait MviewRefreshExec: MvSession {
     /// not an INSERT / UPDATE / DELETE's, so a truncation in the view's
     /// predicates (`varchar_col != 0`) neither errors nor warns.
     fn refresh_implement_statement_context(&self) -> tidb_sessionctx::StmtContext {
-        use crate::stmt_ctx_build::ResetContextOfStmt as _;
         self.statement_context_ignoring(true, false).with_truncate_level(tidb_exprctx::ErrorLevel::Ignore)
     }
 

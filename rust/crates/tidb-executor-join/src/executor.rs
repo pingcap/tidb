@@ -46,20 +46,35 @@ use tidb_variable::mem_quota::StatementMemory;
 /// conditions. Key types include the equality expression's collation and flags;
 /// they must not be replaced by the unadjusted child types.
 pub struct HashJoinV2Plan {
+    /// Go `HashJoinCtxV2.Concurrency`.
     pub concurrency: usize,
+    /// Go `JoinType`.
     pub join_type: JoinType,
+    /// Go `RightAsBuildSide`.
     pub right_as_build_side: bool,
+    /// The build child's key columns.
     pub build_key_indices: Vec<usize>,
+    /// The probe child's key columns.
     pub probe_key_indices: Vec<usize>,
+    /// The build keys' comparison types.
     pub build_key_types: Vec<FieldType>,
+    /// The probe keys' comparison types.
     pub probe_key_types: Vec<FieldType>,
+    /// Go `LUsed`: the left child's columns the join outputs.
     pub l_used: Vec<usize>,
+    /// Go `RUsed`: the right child's columns the join outputs.
     pub r_used: Vec<usize>,
+    /// Go `LUsedInOtherCondition`.
     pub l_used_in_other_condition: Vec<usize>,
+    /// Go `RUsedInOtherCondition`.
     pub r_used_in_other_condition: Vec<usize>,
+    /// Go `BuildFilter`.
     pub build_filter: Vec<Expression>,
+    /// Go `ProbeFilter`.
     pub probe_filter: Vec<Expression>,
+    /// Go `OtherCondition`.
     pub other_condition: Vec<Expression>,
+    /// Whether filters evaluate column-wise.
     pub vectorized: bool,
 }
 
@@ -123,6 +138,7 @@ impl<C> HashJoinV2Executor<C> {
         self
     }
 
+    /// Go `executorBuilder.buildHashJoinV2`'s executor over `plan`.
     pub fn new(
         meta: ExecutorMeta,
         plan: HashJoinV2Plan,

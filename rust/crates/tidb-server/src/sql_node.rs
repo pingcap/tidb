@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tidb_globalconn::Allocator;
@@ -614,12 +614,12 @@ pub(crate) fn run_expensive_query_handle(
     manager: Arc<dyn tidb_sessmgr::processinfo::SessionManager>,
 ) {
     handle.set_session_manager(manager);
-    std::thread::spawn(move || handle.run());
+    tidb_goruntime::go::spawn(move || handle.run());
 }
 
 struct ServerMemoryLimitRunner {
     exit: mpsc::Sender<()>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl ServerMemoryLimitRunner {
@@ -627,7 +627,7 @@ impl ServerMemoryLimitRunner {
         let (exit, receiver) = mpsc::unbounded();
         let mut handle = tidb_servermemorylimit::new_server_memory_limit_handle(receiver);
         handle.set_session_manager(manager);
-        let thread = std::thread::spawn(move || handle.run());
+        let thread = tidb_goruntime::go::spawn(move || handle.run());
         Self {
             exit,
             thread: Some(thread),
@@ -646,7 +646,7 @@ impl Drop for ServerMemoryLimitRunner {
 
 struct MemoryUsageAlarmRunner {
     exit: tidb_goruntime::chan::Sender<()>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl MemoryUsageAlarmRunner {
@@ -657,7 +657,7 @@ impl MemoryUsageAlarmRunner {
             Arc::new(tidb_memoryusagealarm::TiDBConfigProvider),
         );
         handle.set_session_manager(Some(manager));
-        let thread = std::thread::spawn(move || handle.run());
+        let thread = tidb_goruntime::go::spawn(move || handle.run());
         Self {
             exit,
             thread: Some(thread),
@@ -1137,9 +1137,8 @@ impl Acceptors {
     ) -> Result<JoinHandle<()>, SqlNodeError> {
         let stop = Arc::clone(stop);
         let sender = sender.clone();
-        std::thread::Builder::new()
-            .name("tidb-sql-accept".to_owned())
-            .spawn(move || loop {
+        tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+            .name("tidb-sql-accept".to_owned()), move || loop {
                 let accepted = accept();
                 if stop.load(Ordering::Acquire) {
                     return;
@@ -1688,15 +1687,15 @@ mod tests {
         let workers = vec![
             WorkerHandle {
                 index: 0,
-                join: std::thread::spawn(|| panic!("first worker panic")).into(),
+                join: tidb_goruntime::go::spawn_os_thread(|| panic!("first worker panic")).into(),
             },
             WorkerHandle {
                 index: 1,
-                join: std::thread::spawn(|| {}).into(),
+                join: tidb_goruntime::go::spawn_os_thread(|| {}).into(),
             },
             WorkerHandle {
                 index: 2,
-                join: std::thread::spawn(|| panic!("last worker panic")).into(),
+                join: tidb_goruntime::go::spawn_os_thread(|| panic!("last worker panic")).into(),
             },
         ];
 

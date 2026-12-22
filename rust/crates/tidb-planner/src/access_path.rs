@@ -742,7 +742,7 @@ pub fn apply_table_index_hints(
                 }
                 return Err(tidb_planner_core_base::PlanError::from(
                     tidb_plannererrors::ERR_KEY_DOES_NOT_EXIST
-                        .gen_with_stack_by_args(&[name.into(), (&table.table_name()).into()]),
+                        .gen_with_stack_by_args(&[name.into(), table.table_name().as_str().into()]),
                 ));
             };
             let path = &mut public_paths[position];
@@ -1125,9 +1125,9 @@ mod index_range_collation_tests {
     fn index_range_prefix_comparison_retains_ranger_collation() {
         let collation = Collation::Utf8Mb4GeneralCi;
         let range = Range {
-            collators: vec![collation],
-            low_val: vec![Datum::new_collation_string_datum("A", collation)].into(),
-            high_val: vec![Datum::new_collation_string_datum("a", collation)].into(),
+            collators: tidb_ranger::types::Collators::from_iter([collation]),
+            low_val: tidb_ranger::types::RangeBound::one(Datum::new_collation_string_datum("A", collation)),
+            high_val: tidb_ranger::types::RangeBound::one(Datum::new_collation_string_datum("a", collation)),
             low_exclude: false,
             high_exclude: false,
         };
@@ -1150,7 +1150,7 @@ mod index_range_collation_tests {
         let range = Range {
             low_val: vec![Datum::Int(1), Datum::new_string_datum("A")].into(),
             high_val: vec![Datum::Int(1), Datum::new_string_datum("a")].into(),
-            collators: vec![Collation::Binary, Collation::Utf8Mb4GeneralCi],
+            collators: tidb_ranger::types::Collators::from_iter([Collation::Binary, Collation::Utf8Mb4GeneralCi]),
             low_exclude: false,
             high_exclude: false,
         };

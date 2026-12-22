@@ -520,7 +520,7 @@ pub fn is_col_op_col(sf: &ScalarFunction) -> Option<(&Column, &Column)> {
 /// condition `eq` can use `col`'s collation to establish uniqueness.
 #[must_use]
 pub fn join_key_collation_compatible(eq: &ScalarFunction, col: &Column) -> bool {
-    let Some(tp) = col.ret_type.as_ref() else {
+    let Some(tp) = col.ret_type.as_deref() else {
         return true;
     };
     if !tidb_datatype::new_collation_enabled() || tp.eval_type() != tidb_datatype::EvalType::String {

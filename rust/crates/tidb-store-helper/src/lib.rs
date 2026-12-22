@@ -110,7 +110,9 @@ pub fn get_pd_region_stats(
 /// and `Name.O`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HelperPartition {
+    /// Go `ID`.
     pub id: i64,
+    /// Go `Name`.
     pub name: String,
 }
 
@@ -118,14 +120,18 @@ pub struct HelperPartition {
 /// `Global`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HelperIndex {
+    /// Go `ID`.
     pub id: i64,
+    /// Go `Name`: index name.
     pub name: String,
+    /// Go `Global`: whether the index is global.
     pub global: bool,
 }
 
 /// The facts of a Go `model.TableInfo` the helper reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HelperTable {
+    /// Go `ID`.
     pub id: i64,
     /// Go `TableInfo.Name.O`.
     pub name: String,
@@ -143,6 +149,7 @@ pub struct HelperTable {
 pub struct HelperSchema {
     /// Go `DBInfo.Name.O`.
     pub name: String,
+    /// Go `Tables`.
     pub tables: Vec<HelperTable>,
 }
 
@@ -180,8 +187,11 @@ impl TableInfo {
 /// region key range as upper-case hex.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableInfoWithKeyRange {
+    /// Go `TableInfo`.
     pub table_info: TableInfo,
+    /// Go `StartKey`.
     pub start_key: String,
+    /// Go `EndKey`.
     pub end_key: String,
 }
 
@@ -335,15 +345,20 @@ pub fn get_regions_table_info(
 /// Go `helper.RegionMetric`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RegionMetric {
+    /// Go `FlowBytes`.
     pub flow_bytes: u64,
+    /// Go `MaxHotDegree`.
     pub max_hot_degree: i64,
+    /// Go `Count`.
     pub count: i64,
 }
 
 /// Go `helper.HotRead` / `helper.HotWrite`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotType {
+    /// Go `HotRead`.
     Read,
+    /// Go `HotWrite`.
     Write,
 }
 
@@ -416,7 +431,9 @@ fn is_zero(value: &i64) -> bool {
 /// Go `helper.RegionFrameRange`: the frames at a region's two ends.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegionFrameRange {
+    /// Go `First`: start frame of the region
     pub first: FrameItem,
+    /// Go `Last`: end frame of the region
     pub last: FrameItem,
 }
 
@@ -659,12 +676,19 @@ pub fn find_table_index_of_region(
 /// Go `helper.HotTableIndex`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HotTableIndex {
+    /// Go `RegionID`.
     pub region_id: u64,
+    /// Go `RegionMetric`.
     pub region_metric: RegionMetric,
+    /// Go `DbName`.
     pub db_name: String,
+    /// Go `TableName`.
     pub table_name: String,
+    /// Go `TableID`.
     pub table_id: i64,
+    /// Go `IndexName`.
     pub index_name: String,
+    /// Go `IndexID`.
     pub index_id: i64,
 }
 

@@ -524,7 +524,6 @@ pub fn simple_case_char<const UPPER: bool>(character: char) -> char {
     map_character(character, if UPPER { UPPER_CASE } else { LOWER_CASE })
 }
 
-#[inline]
 fn map_string<const CASE: u8, const RAW_ESCAPES: bool>(value: &str) -> Cow<'_, str> {
     let needs_mapping = |byte: u8| {
         if CASE == UPPER_CASE {

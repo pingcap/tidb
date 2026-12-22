@@ -126,7 +126,7 @@ impl SteppedTestKit {
         let (to_command, command_rx) = bounded::<()>(0);
         let (command_tx, from_command) = bounded::<CommandMsg>(0);
         let break_points = self.break_points.clone();
-        std::thread::spawn(move || {
+        tidb_goruntime::go::spawn_os_thread(move || {
             let notify_tx = command_tx.clone();
             let continue_rx = Mutex::new(command_rx);
             // Go `notifyBreakPointAndWait`.

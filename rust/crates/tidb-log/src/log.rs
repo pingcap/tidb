@@ -187,12 +187,6 @@ impl SugaredLogger {
         self.0.warn(message, fields);
     }
 
-    /// Logs an error message with structured fields.
-    #[track_caller]
-    pub fn errorw(&self, message: &str, fields: &[Field]) {
-        self.0.error(message, fields);
-    }
-
     /// Logs and panics with `message`.
     #[track_caller]
     pub fn panic(&self, message: &str) -> ! {
@@ -934,7 +928,7 @@ impl BufferedSyncer {
             max_size,
         });
         let weak: Weak<Self> = Arc::downgrade(&syncer);
-        std::thread::spawn(move || loop {
+        tidb_goruntime::go::spawn_os_thread(move || loop {
             tidb_goruntime::proc::sleep(interval);
             let Some(syncer) = weak.upgrade() else {
                 break;

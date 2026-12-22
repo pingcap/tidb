@@ -1,5 +1,6 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -9,7 +10,7 @@ use std::sync::Arc;
 
 use crate::kv::{BatchGetter, FlagsOp, GetOption, Getter, KeyFlags};
 use crate::proto::kvrpcpb;
-use crate::request::{EncodeKeyspace, KeyMode, Keyspace, TruncateKeyspace};
+use crate::request::{EncodeKeyspace, KeyMode, Keyspace};
 use crate::BoundRange;
 use crate::Key;
 use crate::KvPair;
@@ -322,6 +323,7 @@ pub struct Buffer {
 }
 
 impl Buffer {
+    #[cfg(test)]
     pub fn new(is_pessimistic: bool) -> Buffer {
         Self::new_with_keyspace(is_pessimistic, Keyspace::Disable)
     }
@@ -388,9 +390,19 @@ impl Buffer {
         self.primary_key = None;
     }
 
-    fn logical_key(&self, key: &Key) -> Vec<u8> {
-        let key = key.clone().truncate_keyspace(self.keyspace);
-        <&[u8]>::from(&key).to_vec()
+    /// The MemDB's key for the physical `key`: its bytes after the keyspace
+    /// prefix, borrowed (client-go's MemDB is keyed by the same bytes it is
+    /// handed; copying the key twice per lookup was an allocation and a free
+    /// per flag read or buffered write).
+    fn logical_key<'k>(&self, key: &'k Key) -> &'k [u8] {
+        let bytes: &[u8] = key.into();
+        match self.keyspace {
+            Keyspace::Enable { .. } => {
+                assert!(bytes.len() >= crate::request::KEYSPACE_PREFIX_LEN);
+                &bytes[crate::request::KEYSPACE_PREFIX_LEN..]
+            }
+            _ => bytes,
+        }
     }
 
     fn physical_key(&self, key: &[u8]) -> Key {
@@ -415,56 +427,9 @@ impl Buffer {
         }
     }
 
-    /// Return the source PipelinedMemDB read precedence as a tri-state:
-    /// `None` means the remote buffer tier is still required, while
-    /// `Some(None)` is a buffered delete or cached remote miss.
-    /// client-go `PipelinedMemDB.get` before its remote read: `Some(value)`
-    /// when the mutable or flushing buffer, or the batch-get cache, holds
-    /// the key; `Some(None)` is a key the cache found absent from the
-    /// buffer (client-go's `ErrNotExist`, which the union store answers
-    /// from the snapshot); `None` is a key to read from the remote buffer.
-    pub(crate) fn pipelined_value(&self, key: &Key) -> Option<Option<Value>> {
-        match self.memdb_value(key) {
-            MutationValue::Determined(value) => Some(value),
-            MutationValue::Undetermined => self
-                .memdb
-                .managed_batch_get_cached_value(&self.logical_key(key)),
-        }
-    }
 
-    /// Whether the mutable or flushing buffer determines `key` (a value or
-    /// the transaction's deletion), as client-go `PipelinedMemDB.GetLocal`.
-    pub(crate) fn pipelined_local_value(&self, key: &Key) -> Option<Option<Value>> {
-        match self.memdb_value(key) {
-            MutationValue::Determined(value) => Some(value),
-            MutationValue::Undetermined => None,
-        }
-    }
 
-    /// Source `PipelinedMemDB.BatchGet` bypasses the point-read cache and
-    /// refreshes every key that is absent from the mutable/flushing buffers.
-    pub(crate) fn pipelined_batch_value(&self, key: &Key) -> Option<Option<Value>> {
-        match self.memdb_value(key) {
-            MutationValue::Determined(value) => Some(value),
-            MutationValue::Undetermined => None,
-        }
-    }
 
-    pub(crate) fn cache_pipelined_batch_get(
-        &self,
-        keys: impl IntoIterator<Item = Key>,
-        values: &BTreeMap<Key, Value>,
-    ) {
-        let keys = keys
-            .into_iter()
-            .map(|key| self.logical_key(&key))
-            .collect::<Vec<_>>();
-        let values = values
-            .iter()
-            .map(|(key, value)| (self.logical_key(key), value.clone()))
-            .collect::<BTreeMap<_, _>>();
-        self.memdb.cache_managed_batch_get(keys, &values);
-    }
 
     fn memdb_flags(&self, key: &Key) -> KeyFlags {
         self.memdb
@@ -481,6 +446,7 @@ impl Buffer {
             .update_flags(&self.logical_key(key), &[FlagsOp::DelPresumeKeyNotExists]);
     }
 
+    #[cfg(test)]
     fn memdb_has_flag(&self, predicate: impl Fn(KeyFlags) -> bool) -> bool {
         let mut iterator = self.memdb.iter_with_flags(None, None);
         while iterator.valid() {
@@ -494,6 +460,7 @@ impl Buffer {
         false
     }
 
+    #[cfg(test)]
     /// Get a value from the buffer.
     /// If the returned value is None, it means the key doesn't exist in buffer yet.
     pub fn get(&self, key: &Key) -> Option<Value> {
@@ -510,6 +477,7 @@ impl Buffer {
 
 
 
+    #[cfg(test)]
     /// Run `f` to fetch entries in `range` from TiKV. Combine them with mutations in local buffer. Returns the results.
     pub async fn scan_and_fetch<F, Fut>(
         &self,
@@ -522,7 +490,7 @@ impl Buffer {
         F: FnOnce(BoundRange, u32) -> Fut,
         Fut: Future<Output = Result<Vec<KvPair>>>,
     {
-        scan_memdb_and_fetch(&self.memdb, self.keyspace, range, limit, reverse, f).await
+        scan_memdb_and_fetch(Some(&self.memdb), self.keyspace, range, limit, reverse, f).await
     }
 
     /// Lock the given key if necessary.
@@ -602,6 +570,7 @@ impl Buffer {
         self.lock_with_returned_value(key, true, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn has_shared_locks(&self) -> bool {
         self.memdb_has_flag(KeyFlags::has_locked_in_share_mode)
     }
@@ -638,6 +607,7 @@ impl Buffer {
         keys
     }
 
+    #[cfg(test)]
     pub(crate) fn presume_key_not_exists_keys(&self) -> BTreeSet<Vec<u8>> {
         let mut keys = BTreeSet::new();
         let mut iterator = self.memdb.iter_with_flags(None, None);
@@ -800,10 +770,12 @@ impl Buffer {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn mutation_flags(&self, key: &Key) -> MutationFlags {
         self.memdb_flags(key).into()
     }
 
+    #[cfg(test)]
     pub(crate) fn constraint_check_keys(&self) -> BTreeSet<Vec<u8>> {
         let mut keys = BTreeSet::new();
         let mut iterator = self.memdb.iter_with_flags(None, None);
@@ -818,29 +790,6 @@ impl Buffer {
         keys
     }
 
-    pub(crate) fn assertion_failure(
-        &self,
-        key: &Key,
-        start_timestamp: u64,
-    ) -> Option<kvrpcpb::AssertionFailed> {
-        let flags = self.memdb_flags(key);
-        if !flags.has_locked() {
-            return None;
-        }
-        let exists = flags.has_locked_value_exists();
-        let assertion = MutationFlags::from(flags).assertion();
-        let failed = match assertion {
-            super::MutationAssertion::Exist => !exists,
-            super::MutationAssertion::NotExist => exists,
-            super::MutationAssertion::None | super::MutationAssertion::Unknown => false,
-        };
-        failed.then(|| kvrpcpb::AssertionFailed {
-            start_ts: start_timestamp,
-            key: <&[u8]>::from(key).to_vec(),
-            assertion: assertion.to_proto() as i32,
-            ..Default::default()
-        })
-    }
 
     pub fn get_write_size(&self) -> usize {
         self.memdb.size()
@@ -868,9 +817,10 @@ enum MutationValue {
 
 /// client-go `KVUnionStore.Iter` drained to `limit` over the physical `range`:
 /// the MemDB's view (its tombstones hide the fetched pairs) over what `f`
-/// fetches, asked for as many more pairs as the MemDB deleted.
+/// fetches, asked for as many more pairs as the MemDB deleted. A reader with
+/// no MemDB (`None`) sees what `f` fetches alone.
 pub(crate) async fn scan_memdb_and_fetch<F, Fut>(
-    memdb: &MemDb,
+    memdb: Option<&MemDb>,
     keyspace: Keyspace,
     range: BoundRange,
     limit: u32,
@@ -881,7 +831,7 @@ where
     F: FnOnce(BoundRange, u32) -> Fut,
     Fut: Future<Output = Result<Vec<KvPair>>>,
 {
-    if memdb.is_managed_pipelined() {
+    if memdb.is_some_and(MemDb::is_managed_pipelined) {
         return Err(crate::Error::StringError(
             "pipelined memdb does not support Iter".to_owned(),
         ));
@@ -890,17 +840,19 @@ where
     // fetch. The owned ART iterator includes tombstones and direct writes
     // made through Transaction::get_mem_buffer().
     let mut local_mutations = Vec::new();
-    let mut iterator = memdb.iter_with_flags(None, None);
-    while iterator.valid() {
-        if iterator.has_value() {
-            let key = Key::from(iterator.key().to_vec()).encode_keyspace(keyspace, KeyMode::Txn);
-            if key_in_range(&key, &range) {
-                local_mutations.push((key, iterator.value().to_vec()));
+    if let Some(memdb) = memdb {
+        let mut iterator = memdb.iter_with_flags(None, None);
+        while iterator.valid() {
+            if iterator.has_value() {
+                let key = Key::from(iterator.key().to_vec()).encode_keyspace(keyspace, KeyMode::Txn);
+                if key_in_range(&key, &range) {
+                    local_mutations.push((key, iterator.value().to_vec()));
+                }
             }
+            iterator
+                .next()
+                .expect("owned MemDB iterator advances deterministically");
         }
-        iterator
-            .next()
-            .expect("owned MemDB iterator advances deterministically");
     }
 
     // fetch from TiKV

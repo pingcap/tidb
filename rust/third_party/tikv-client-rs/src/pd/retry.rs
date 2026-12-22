@@ -10,7 +10,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use futures::FutureExt;
 use tokio::sync::RwLock;
-use tokio::time::sleep;
+use crate::go::transport::sleep;
 
 use crate::async_util::Cancellation;
 use crate::pd::Cluster;
@@ -397,9 +397,16 @@ struct DiscoveryRefresh {
 pub struct RetryClient<Cl = Cluster> {
     // Tuple is the cluster and the time of the cluster's last reconnect.
     cluster: Arc<RwLock<(Cl, Instant)>>,
+    // Cached handle to `Cluster::tso_slot()` (the `Arc` itself never changes;
+    // updates swap the inner `Option<Arc<TsoClient>>` in place). Keeping it
+    // outside `cluster` matches Go's atomic `getTSOClient()` and ensures
+    // `get_timestamp` / `get_timestamp_async` (including eager `Waker::noop`
+    // first-polls from `PdOracle::get_timestamp_async`) never contend with or
+    // hold read permits on the async `cluster` RwLock.
+    tso_slot: std::sync::OnceLock<super::cluster::TsoSlot>,
     connection: Connection,
     reconnect: Arc<DiscoveryRefresh>,
-    discovery_worker: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    discovery_worker: tokio::sync::Mutex<Option<crate::go::Task<()>>>,
     cancellation: Cancellation,
     timeout: Duration,
     initial_keyspace: Option<keyspacepb::KeyspaceMeta>,
@@ -423,6 +430,7 @@ impl<Cl> RetryClient<Cl> {
         let connection = Connection::new(security_mgr);
         RetryClient {
             cluster: Arc::new(RwLock::new((cluster, Instant::now()))),
+            tso_slot: std::sync::OnceLock::new(),
             connection,
             reconnect: Arc::new(DiscoveryRefresh::default()),
             discovery_worker: tokio::sync::Mutex::new(None),
@@ -448,7 +456,9 @@ impl RetryClient<Cluster> {
         cluster: Cluster,
     ) -> RetryClient<Cluster> {
         let connection = cluster.connection().clone();
+        let tso_slot = cluster.tso_slot();
         let mut client = Self::new_with_cluster(security_mgr, timeout, cluster);
+        let _ = client.tso_slot.set(tso_slot);
         client.connection = connection;
         client
     }
@@ -600,7 +610,9 @@ impl RetryClient<Cluster> {
             .into_inner()
             .unwrap()
             .expect("successful PD initialization");
+        let tso_slot = cluster.tso_slot();
         let mut client = Self::new_with_cluster(connection.security_manager(), timeout, cluster);
+        let _ = client.tso_slot.set(tso_slot);
         client.connection = connection;
         client.initial_keyspace = initial_keyspace;
         client.start_discovery().await;
@@ -838,7 +850,7 @@ impl RetryClient<Cluster> {
                 // The refresh may replace and close the very TSO client that
                 // asked for it, which joins the asking task; run it in its own
                 // task so the asker can be abandoned meanwhile.
-                let refresh_task = tokio::spawn(async move {
+                let refresh_task = crate::go::spawn(async move {
                     let (Some(cluster), Some(refresh)) = (cluster.upgrade(), refresh.upgrade())
                     else {
                         return Err(Error::ContextCanceled);
@@ -848,7 +860,7 @@ impl RetryClient<Cluster> {
                 async move {
                     refresh_task
                         .await
-                        .unwrap_or_else(|error| Err(Error::JoinError(error)))
+                        .unwrap_or_else(|error| Err(Error::from(error)))
                 }
                 .boxed()
             }),
@@ -873,7 +885,7 @@ impl RetryClient<Cluster> {
         let rm_connection = self.connection.clone();
         let rm_cancellation = self.cancellation.clone();
         let rm_mode = mode.clone();
-        let worker = tokio::spawn(async move {
+        let worker = crate::go::spawn_background(async move {
             let mut mode_changes = mode.subscribe();
             // pd-client `setServiceMode`: each new service mode resets the
             // resource manager discovery (`resetResourceManagerDiscoveryLocked`).
@@ -903,11 +915,11 @@ impl RetryClient<Cluster> {
                 }
             };
             let observe_mode = async {
-                let mut ticks = tokio::time::interval_at(
+                let mut ticks = crate::go::interval_at(
                     tokio::time::Instant::now() + super::service_discovery::UPDATE_INTERVAL,
                     super::service_discovery::UPDATE_INTERVAL,
                 );
-                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticks.set_missed_tick_behavior(crate::go::MissedTick::Skip);
                 loop {
                     ticks.tick().await;
                     let Some(cluster) = cluster.upgrade() else {
@@ -949,8 +961,8 @@ impl RetryClient<Cluster> {
             let members = async {
                 let period = super::service_discovery::MEMBER_UPDATE_INTERVAL;
                 let mut ticks =
-                    tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    crate::go::interval_at(tokio::time::Instant::now() + period, period);
+                ticks.set_missed_tick_behavior(crate::go::MissedTick::Skip);
                 loop {
                     tokio::select! {
                         _ = ticks.tick() => {},
@@ -975,8 +987,8 @@ impl RetryClient<Cluster> {
             let health = async {
                 let period = super::region_service::HEALTH_CHECK_INTERVAL;
                 let mut ticks =
-                    tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    crate::go::interval_at(tokio::time::Instant::now() + period, period);
+                ticks.set_missed_tick_behavior(crate::go::MissedTick::Skip);
                 loop {
                     ticks.tick().await;
                     let Some(cluster) = cluster.upgrade() else {
@@ -1046,6 +1058,13 @@ impl RetryClient<Cluster> {
         self.cluster.read().await.0.tso_for_test()
     }
 
+    #[cfg(test)]
+    pub(crate) async fn lock_cluster_write_for_test(
+        &self,
+    ) -> tokio::sync::RwLockWriteGuard<'_, (Cluster, Instant)> {
+        self.cluster.write().await
+    }
+
     /// One member update of the current TSO service discovery (what its
     /// check member loop runs), without its retries.
     #[cfg(test)]
@@ -1058,6 +1077,15 @@ impl RetryClient<Cluster> {
             .tso_svc_discovery_for_test()
             .expect("the TSO microservice provides TSO");
         discovery.update_member_for_test().await
+    }
+
+    async fn tso_slot(&self) -> super::cluster::TsoSlot {
+        if let Some(slot) = self.tso_slot.get() {
+            return slot.clone();
+        }
+        let slot = self.cluster.read().await.0.tso_slot();
+        let _ = self.tso_slot.set(slot.clone());
+        slot
     }
 
     pub async fn cluster_id(&self) -> u64 {
@@ -1207,7 +1235,7 @@ impl super::router::ServiceDiscovery for PdServiceDiscovery {
         self.connection.membership.leader_url()
     }
 
-    fn get_client_conns(&self) -> Vec<(String, tonic::transport::Channel)> {
+    fn get_client_conns(&self) -> Vec<(String, crate::go::transport::Channel)> {
         self.connection
             .membership
             .member_urls()
@@ -1571,7 +1599,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
     async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp> {
         let started = Instant::now();
         let stats = pd_stats("get_timestamp");
-        let slot = self.cluster.read().await.0.tso_slot();
+        let slot = self.tso_slot().await;
         let request = super::tso_retry::get_ts_with_retry(
             &self.cancellation,
             super::tso_retry::MAX_TSO_RETRY_TIMES,
@@ -1595,7 +1623,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
     async fn get_timestamp_async(self: Arc<Self>) -> Result<Timestamp> {
         let started = Instant::now();
         let stats = pd_stats("get_timestamp");
-        let slot = self.cluster.read().await.0.tso_slot();
+        let slot = self.tso_slot().await;
         let request = async {
             let first_slot = slot.clone();
             let first = super::tso::get_ts_async(move || first_slot.read().unwrap().clone()).await;
@@ -2214,7 +2242,7 @@ pub(crate) fn spawn_watch_forwarder<S: WatchStream + 'static>(
     cancellation: Cancellation,
 ) -> tokio::sync::mpsc::Receiver<super::metastorage::WatchResponse> {
     let (events, receiver) = tokio::sync::mpsc::channel(100);
-    tokio::spawn(async move {
+    crate::go::spawn(async move {
         let opened = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return,
@@ -2319,7 +2347,7 @@ mod test {
             cancellation.clone(),
         );
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), receiver.recv())
+            crate::go::transport::timeout(Duration::from_millis(50), receiver.recv())
                 .await
                 .is_err(),
             "nothing arrives while the stream is opening"
@@ -2343,7 +2371,7 @@ mod test {
         );
         cancellation.cancel();
         assert!(
-            tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            crate::go::transport::timeout(Duration::from_secs(5), receiver.recv())
                 .await
                 .expect("cancellation ends the watch")
                 .is_none()

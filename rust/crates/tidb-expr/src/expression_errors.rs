@@ -595,19 +595,6 @@ pub fn handle_wrong_value_for_type<C: Columns + ?Sized>(ctx: &C, value: &str, fu
     }
 }
 
-/// Applies this statement's truncate policy to a `GROUP_CONCAT` value
-/// that exceeded `group_concat_max_len`.
-pub fn handle_group_concat_cut<C: Columns + ?Sized>(ctx: &C, message: &str) -> Result<(), EvalError> {
-    match ctx.truncate_level() {
-        ErrorLevel::Ignore => Ok(()),
-        ErrorLevel::Warn => {
-            ctx.append_error_warning(&EvalError::GroupConcatCut(message.to_owned()).to_sql_error());
-            Ok(())
-        }
-        ErrorLevel::Error => Err(EvalError::GroupConcatCut(message.to_owned())),
-    }
-}
-
 /// Go `handleAllowedPacketOverflowed` (`pkg/expression/errors.go:88-96`):
 /// a string builtin whose result would exceed `max_allowed_packet` warns
 /// 1301 and yields NULL -- unless the statement has neither

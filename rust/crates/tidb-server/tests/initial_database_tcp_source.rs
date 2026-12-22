@@ -79,11 +79,11 @@ impl ResultSetSource for Rows {
 
     fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {
         Ok(vec![ResultFieldMetadata {
-            schema: SCHEMA.to_owned(),
-            table: "rows".to_owned(),
-            org_table: "rows".to_owned(),
-            name: "id".to_owned(),
-            org_name: "id".to_owned(),
+            schema: SCHEMA.into(),
+            table: "rows".into(),
+            org_table: "rows".into(),
+            name: "id".into(),
+            org_name: "id".into(),
             empty_org_name: false,
             field_type: ResultFieldTypeMetadata {
                 code: tidb_datatype::FieldTypeCode::LongLong,

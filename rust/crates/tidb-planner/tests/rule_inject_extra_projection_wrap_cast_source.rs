@@ -80,7 +80,7 @@ const HAS_DISTINCTS: [bool; 2] = [true, false];
 fn sum_desc(has_distinct: bool, ret_type: FieldTypeCode) -> AggFuncDesc {
     let mut constant = Constant::default();
     constant.value = Datum::Null;
-    constant.ret_type = Some(FieldType::new(ret_type));
+    constant.ret_type = Some(tidb_datatype::SharedFieldType::new(FieldType::new(ret_type)));
     AggFuncDesc::new(
         &NoColumns,
         AGG_NAMES[0],

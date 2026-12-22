@@ -554,6 +554,18 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
                 }
                 (fast, _) => fast,
             };
+            // Go `Optimize`: `core.RecordFastPlanMaskingPolicyReads`; a plan
+            // it refuses takes the normal planning.
+            let fast = fast.filter(|point| {
+                crate::masking_policy_restrict::record_fast_plan_masking_policy_reads(
+                    catalog,
+                    ctx,
+                    &column_ids,
+                    &ctx.session_zone(),
+                    point,
+                    fast_update_parts.as_ref().map_or(&[][..], |(_, expressions)| &expressions[..]),
+                )
+            });
             if let Some(mut fast) = fast {
                 // Go's `Optimize` returns the fast plan without `optimize`'s
                 // `CheckPrivilege`: `checkFastPlanPrivilege` was its check.
@@ -666,7 +678,7 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
         BuildVisits::Collect(collected) => collected.extend(statement_visits),
         BuildVisits::Check | BuildVisits::Cached | BuildVisits::Discard => {}
     }
-    let mut plan = PhysicalPlan::Dml(PhysicalDmlRoot {
+    let mut plan = PhysicalPlan::Dml(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalDmlRoot {
         base,
         go_operator: operator.to_owned(),
         explain_info: None,
@@ -683,7 +695,7 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
         insert_expressions: None,
         plan_id: plan_ids.current(),
         exec_memo: Default::default(),
-    });
+    }));
     hooks.prepare_plan(&mut plan, ctx)?;
     Ok((plan, scalar_subqueries))
 }
@@ -1478,7 +1490,7 @@ pub fn referring(
             ) else {
                 continue;
             };
-            if let Some(fk) = child.meta().read().foreign_keys.iter_deref().find(|fk| {
+            if let Some(fk) = child.read_meta().foreign_keys.iter_deref().find(|fk| {
                 let fk = fk.read();
                 fk.name.lowercase() == referred.child_fk_name.lowercase()
                     && fk.state == tidb_model::SchemaState::PUBLIC
@@ -1498,7 +1510,7 @@ pub fn referring(
         let TableEntry::Kv(child) = entry else {
             continue;
         };
-        for foreign_key in child.meta().read().foreign_keys.iter_deref() {
+        for foreign_key in child.read_meta().foreign_keys.iter_deref() {
             let key = foreign_key.read();
             if key.state == tidb_model::SchemaState::PUBLIC
                 && key.version >= tidb_model::table::FK_VERSION1

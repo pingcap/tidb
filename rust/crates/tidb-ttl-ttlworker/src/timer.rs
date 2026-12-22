@@ -404,8 +404,4 @@ impl TtlTimerRuntime {
         }
     }
 
-    /// Whether the runtime is resumed (Go's `r.rt != nil`).
-    pub fn is_resumed(&self) -> bool {
-        self.rt.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
-    }
 }

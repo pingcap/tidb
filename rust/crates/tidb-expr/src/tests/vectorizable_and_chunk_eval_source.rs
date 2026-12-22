@@ -24,8 +24,6 @@ use crate::constant::Constant;
 use tidb_exprctx::context::NoColumns;
 use crate::evaluator::EvaluatorSuite;
 use crate::expression::Expression;
-use crate::scalar_function::ScalarFunction;
-use tidb_ast::CiString;
 
 /// GO PORT of `pkg/expression/expression_test.go:196 TestVectorizable`.
 ///

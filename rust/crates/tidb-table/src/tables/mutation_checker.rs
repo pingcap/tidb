@@ -52,7 +52,7 @@ impl TableCommon {
         row_to_remove: Option<&[Datum]>,
         sh: StagingHandle,
     ) -> Result<(), KvTableError> {
-        if self.meta().read().partition.is_some() {
+        if self.read_meta().partition.is_some() {
             // Go: "TODO: Support check for partitions as well".
             return Ok(());
         }
@@ -71,7 +71,7 @@ impl TableCommon {
             .indexes()
             .iter()
             .chain(self.nonpublic_indexes.iter().map(|nonpublic| &nonpublic.index))
-            .filter(|index| !(index.read().primary && self.meta().read().is_common_handle))
+            .filter(|index| !(index.read().primary && self.read_meta().is_common_handle))
             .map(|index| (index.read().id, index))
             .collect();
         if !row_insertion.key.is_empty() {
@@ -129,7 +129,7 @@ impl TableCommon {
             if same_kind && index_handle.encoded() != insertion_handle.encoded() {
                 return Err(KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
                     &crate::tables_errors::ERR_INCONSISTENT_HANDLE.gen_with_stack_by_args(&[
-                        self.meta().read().name.original().to_owned().into(),
+                        self.read_meta().name.original().to_owned().into(),
                         index.read().name.original().to_owned().into(),
                         format!("{index_handle}").into(),
                         format!("{insertion_handle}").into(),
@@ -240,7 +240,7 @@ impl TableCommon {
                 return Err(KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
                     &crate::tables_errors::ERR_INCONSISTENT_INDEXED_VALUE
                         .gen_with_stack_by_args(&[
-                            self.meta().read().name.original().to_owned().into(),
+                            self.read_meta().name.original().to_owned().into(),
                             info.name.original().to_owned().into(),
                             column.name.original().to_owned().into(),
                             decoded_mutation_datum.string().into(),
@@ -256,7 +256,7 @@ impl TableCommon {
     /// Go `tblInfo.Columns[idxCol.Offset]` (which reaches a column a DDL is
     /// adding or changing), at Go's `GetIdxChangingFieldType`.
     fn build_rowcodec_col_info_for_index_columns(&self, index: &Index) -> Vec<tidb_rowcodec::ColumnInfo> {
-        let pk_is_handle = self.meta().read().pk_is_handle;
+        let pk_is_handle = self.read_meta().pk_is_handle;
         let index_id = index.read().id;
         index
             .column_offsets
@@ -283,7 +283,7 @@ impl TableCommon {
 /// depends on the actual encoding rules.
 fn corrupt_mutations(
     physical_table_id: i64,
-    store: &mut dyn TableStorage,
+    store: &dyn TableStorage,
     sh: StagingHandle,
     cmds: &str,
 ) -> Result<(), KvTableError> {
@@ -348,7 +348,7 @@ fn corrupt_mutations(
 /// Go `injectMutationError`.
 pub(super) fn inject_mutation_error(
     physical_table_id: i64,
-    store: &mut dyn TableStorage,
+    store: &dyn TableStorage,
     sh: StagingHandle,
 ) -> Result<(), KvTableError> {
     if let Some(commands) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/corruptMutations") {

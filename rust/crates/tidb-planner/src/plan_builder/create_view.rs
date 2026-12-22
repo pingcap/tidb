@@ -230,7 +230,7 @@ fn resolve_from_plan_name(plan: &LogicalPlan, path: &[tidb_ast::Name]) -> Option
                 (
                     full_schema.columns.get(index)?.clone(),
                     join.full_names.get(index)?.clone(),
-                    Some(join),
+                    Some(&**join),
                 )
             }
             LogicalPlan::Apply(apply) if !apply.join.full_names.is_empty() => {

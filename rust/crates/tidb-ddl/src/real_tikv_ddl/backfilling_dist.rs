@@ -20,12 +20,10 @@ fn plain(message: impl Into<String>) -> Error {
 
 /// The `ddl` fields reached by Go's backfill scheduler and executor.
 pub(crate) struct BackfillDdl<S: StoreClient> {
-    pub opener: Arc<RealOptimisticTransactionOpener<S>>,
+    pub opener: Arc<TikvStorage<S>>,
     pub timeout: Duration,
     pub backfiller: Arc<dyn Fn() -> Arc<dyn IndexBackfiller> + Send + Sync>,
     pub etcd: Option<Arc<tidb_pd_client::EtcdClient>>,
-    /// Go `infosync`'s server infos, which `scheduler.GetLiveExecIDs` reads.
-    pub server_info: Arc<dyn tidb_dxf_scheduler::ServerInfoSource>,
 }
 /// Go `ddl.registerDistTask`'s backfill factories and its
 /// `RegisterCleanerFactory(proto.Backfill, newBackfillCleaner)`.
@@ -1327,7 +1325,7 @@ impl<S: StoreClient> StepExecutor for MergeTempIndexStepExecutor<S> {
 /// Go `checkDuplicateForUniqueIndex`: after the DXF read step, each unique
 /// index's remote duplicates through a duplicate-check backend.
 fn check_duplicate_for_unique_index<S: StoreClient>(
-    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    opener: &Arc<TikvStorage<S>>,
     reorg: &AddIndexReorg,
     job: &Job,
     vardef: &tidb_vardef::VardefSnapshot,
@@ -2105,8 +2103,7 @@ pub(crate) fn resolve_cloud_storage_uri(
 
 /// Go `worker.executeDistTask`, waiting on DXF while forwarding job controls.
 pub(super) fn execute_dist_task<S: StoreClient>(
-    opener: &Arc<RealOptimisticTransactionOpener<S>>,
-    timeout: Duration,
+    opener: &Arc<TikvStorage<S>>,
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     reorg: &AddIndexReorg,
     job: &Job,
@@ -2127,7 +2124,7 @@ pub(super) fn execute_dist_task<S: StoreClient>(
     let manager = tidb_dxf_storage::get_dxf_svc_task_mgr()
         .map_err(|e| ClusterDdlError::backfill(&e))?;
     // Go `lastRequiredSlots, lastBatchSize, lastMaxWriteSpeed`.
-    let mut last = (0, 0, 0);
+    let last;
     let task = match manager.get_task_by_key_with_history(&ctx, &key) {
         Ok(task) => {
             if crate::index::should_auto_pause_existing_kv_disk_full_task(job, &task) {
@@ -2227,7 +2224,7 @@ pub(super) fn execute_dist_task<S: StoreClient>(
 /// loop, while [`crate::index::modify_task_param_loop`] runs beside it.
 #[allow(clippy::too_many_arguments)]
 fn wait_dist_task<S: StoreClient>(
-    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    opener: &Arc<TikvStorage<S>>,
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     reorg: &AddIndexReorg,
     job: &Job,

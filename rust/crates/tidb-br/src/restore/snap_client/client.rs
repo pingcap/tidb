@@ -419,7 +419,7 @@ pub fn set_speed_limit_callbacks(
     rate_limit: u64,
 ) -> (ImporterCallback, ImporterCallback) {
     let (stop_tx, stop_rx) = tidb_goruntime::chan::bounded::<()>(0);
-    let worker: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+    let worker: Arc<Mutex<Option<tidb_goruntime::proc::JoinHandle<()>>>> = Arc::default();
     let (ctx1, pd1, pool1, worker1) = (
         ctx.clone(),
         Arc::clone(&pd_client),
@@ -430,7 +430,7 @@ pub fn set_speed_limit_callbacks(
         set_speed_limit_fn(&ctx1, pd1.as_ref(), &pool1, importer, rate_limit)
             .map_err(|e| errors::annotate(e, "failed to set download speed limit"))?;
         let refresher = SpeedLimitSetter::of(importer);
-        let handle = std::thread::spawn(move || {
+        let handle = tidb_goruntime::go::spawn_os_thread(move || {
             let ticker = tidb_goruntime::chan::tick(Duration::from_secs(180));
             loop {
                 tidb_goruntime::select! {

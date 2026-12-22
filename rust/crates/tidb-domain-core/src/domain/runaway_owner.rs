@@ -81,7 +81,7 @@ pub struct RunawayRuntime {
     /// Go `RunawayManager()`.
     pub manager: Arc<runaway::Manager>,
     exit: Arc<runaway::ExitSignal>,
-    threads: Vec<std::thread::JoinHandle<()>>,
+    threads: Vec<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl RunawayRuntime {

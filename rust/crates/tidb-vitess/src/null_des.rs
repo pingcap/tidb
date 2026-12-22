@@ -86,7 +86,6 @@ const fn make_feistel_boxes() -> [[u32; 64]; 8] {
 
 static FEISTEL: [[u32; 64]; 8] = make_feistel_boxes();
 
-#[inline]
 fn feistel(half: u32) -> u32 {
     let shifted = half.rotate_right(4);
     FEISTEL[7][(half & 63) as usize]
@@ -100,13 +99,11 @@ fn feistel(half: u32) -> u32 {
 }
 
 // Exchange groups of bits separated by a fixed number of positions.
-#[inline]
 fn exchange(block: u64, distance: u32, mask: u64) -> u64 {
     let differing = (block ^ (block >> distance)) & mask;
     block ^ differing ^ (differing << distance)
 }
 
-#[inline]
 fn permute_initial(mut block: u64) -> u64 {
     block = exchange(block, 48, 0x0000_0000_0000_ffff);
     block = exchange(block, 24, 0x0000_0000_ff00_ff00);
@@ -115,7 +112,6 @@ fn permute_initial(mut block: u64) -> u64 {
     exchange(block, 33, 0x0000_0000_5555_5555)
 }
 
-#[inline]
 fn permute_final(mut block: u64) -> u64 {
     block = exchange(block, 33, 0x0000_0000_5555_5555);
     block = exchange(block, 6, 0x00cc_00cc_00cc_00cc);

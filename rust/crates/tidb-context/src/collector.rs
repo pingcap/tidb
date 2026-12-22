@@ -148,18 +148,6 @@ impl WarningCollector {
         }
     }
 
-    /// Resets the buffer in place and returns a handle to it when uniquely
-    /// owned, or allocates a fresh collector if any detached clone still
-    /// observes this handler.
-    #[must_use]
-    pub fn reuse_or_new(&mut self) -> Self {
-        if self.try_reset_in_place() {
-            self.clone()
-        } else {
-            Self::new()
-        }
-    }
-
     fn append(&self, level: WarningLevel, message: impl Into<String>) {
         self.append_owned_warning(Warning {
             level,

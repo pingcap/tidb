@@ -366,7 +366,7 @@ fn func_call_default(
                         .gen_with_stack_by_args(&[column.into()]),
                 ));
             }
-            let [Expr::Column(path)] = args else {
+            let [Expr::TableName(path)] = args else {
                 return Err(MysqlError::from_terror(
                     &tidb_expr::expression_errors::ERR_INCORRECT_PARAMETER_COUNT
                         .gen_with_stack_by_args(&["nextval".into()]),
@@ -388,7 +388,7 @@ fn func_call_default(
             };
             let qualified = Expr::Func {
                 name: name.clone(),
-                args: vec![Expr::Column(path)],
+                args: vec![Expr::TableName(path)],
                 origin_position: *origin_position,
             };
             computed_default(
@@ -707,6 +707,8 @@ pub fn stored_clock_marker_default(
     })
 }
 
+/// Go `table.GetColDefaultValue`'s expression path: the default `expr` of
+/// `column` as a constant, folding clock markers through `clock`.
 pub fn build(
     expr: &Expr,
     column: &str,
@@ -839,7 +841,7 @@ pub(crate) fn system_location_as_session_zone() -> SessionTimeZone {
         tidb_timeutil::TimeZone::Local => SessionTimeZone::Local,
         tidb_timeutil::TimeZone::Named(zone) => SessionTimeZone::Named(zone),
         tidb_timeutil::TimeZone::Fixed { name, offset_secs } => {
-            SessionTimeZone::Fixed { name, offset_secs }
+            SessionTimeZone::Fixed { name: name.into(), offset_secs }
         }
     }
 }
@@ -1078,7 +1080,7 @@ mod tests {
 
     fn fixed_zone(name: &str, offset_secs: i32) -> SessionTimeZone {
         SessionTimeZone::Fixed {
-            name: name.to_owned(),
+            name: name.to_owned().into(),
             offset_secs,
         }
     }
@@ -1146,8 +1148,8 @@ mod tests {
             &stored,
             &field_type,
             COLUMN_INFO_VERSION0,
-            &strict_in(&SessionTimeZone::utc(), &warnings),
-            &SessionTimeZone::utc(),
+            &strict_in(SessionTimeZone::utc_ref(), &warnings),
+            SessionTimeZone::utc_ref(),
             || system_plus_eight.clone(),
         )
         .unwrap();
@@ -1246,8 +1248,8 @@ mod tests {
             &stored,
             &field_type,
             COLUMN_INFO_VERSION0,
-            &strict_in(&SessionTimeZone::utc(), &warnings),
-            &SessionTimeZone::utc(),
+            &strict_in(SessionTimeZone::utc_ref(), &warnings),
+            SessionTimeZone::utc_ref(),
             || system_zone.clone(),
         )
         .unwrap();
@@ -1278,8 +1280,8 @@ mod tests {
             &stored,
             &field_type,
             COLUMN_INFO_VERSION0,
-            &strict_in(&SessionTimeZone::utc(), &warnings),
-            &SessionTimeZone::utc(),
+            &strict_in(SessionTimeZone::utc_ref(), &warnings),
+            SessionTimeZone::utc_ref(),
             || system_zone.clone(),
         )
         .unwrap_err();

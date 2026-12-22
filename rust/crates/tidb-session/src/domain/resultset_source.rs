@@ -125,6 +125,7 @@ pub struct PullTimedResultSetSource<'a, S: ResultSetSource + ?Sized> {
 }
 
 impl<'a, S: ResultSetSource + ?Sized> PullTimedResultSetSource<'a, S> {
+    /// Times the pulls from `inner`.
     pub fn new(inner: &'a mut S) -> Self {
         Self {
             inner,

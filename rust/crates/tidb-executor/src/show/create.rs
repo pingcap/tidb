@@ -180,6 +180,7 @@ pub fn construct_result_of_show_create_table(
     table: &crate::TableCommon,
     ctx: &crate::StmtContext,
     with_allocators: bool,
+    masking_policies: &[tidb_model::MaskingPolicyInfo],
 ) -> Result<String, DriverError> {
     let ansi_quotes = ctx.sql_mode().ansi_quotes;
     // Go `ConstructResultOfShowCreateTable` (`executor/show.go:1073`): the
@@ -330,6 +331,19 @@ pub fn construct_result_of_show_create_table(
             }
         }
         push_column_comment(&mut clause, column);
+        // Go: the column's masking policy, of a non-temporary table.
+        if table.temp_table_type() == tidb_model::TempTableType::NONE {
+            if let Some(policy) = masking_policies
+                .iter()
+                .find(|policy| policy.table_id == table.table_id() && policy.column_id == column.info.read().id)
+            {
+                clause.push_str(&format!(
+                    " /* MASKING POLICY {} {} */",
+                    escape_name(policy.name.original(), ansi_quotes),
+                    policy.status
+                ));
+            }
+        }
         clauses.push(clause);
     }
 
@@ -512,7 +526,7 @@ pub fn construct_result_of_show_create_table(
     // written. `RESTRICT` is the stored form of NO ACTION/SET DEFAULT/no
     // clause, so the three are indistinguishable here -- the one place this
     // engine's collapse of them is visible.
-for foreign_key in table.meta().read().foreign_keys.iter_deref() {
+for foreign_key in table.read_meta().foreign_keys.iter_deref() {
     let foreign_key = foreign_key.read();
         if foreign_key.state != tidb_model::SchemaState::PUBLIC {
             continue;

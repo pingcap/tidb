@@ -100,11 +100,11 @@ fn stmt_fetch_rejects_every_non_eight_byte_packet() {
 
 fn longlong_column(name: &str) -> ColumnInfo {
     ColumnInfo {
-        schema: "sysbench_rs".to_owned(),
-        table: "t".to_owned(),
-        org_table: "t".to_owned(),
-        name: name.to_owned(),
-        org_name: name.to_owned(),
+        schema: "sysbench_rs".into(),
+        table: "t".into(),
+        org_table: "t".into(),
+        name: name.into(),
+        org_name: name.into(),
         column_length: 20,
         charset: 63,
         flag: 0,
@@ -546,11 +546,11 @@ fn the_null_bitmap_reserves_two_low_bits_at_the_seven_column_boundary() {
 
 fn varstring_column(name: &str) -> ColumnInfo {
     ColumnInfo {
-        schema: "sysbench_rs".to_owned(),
-        table: "t".to_owned(),
-        org_table: "t".to_owned(),
-        name: name.to_owned(),
-        org_name: name.to_owned(),
+        schema: "sysbench_rs".into(),
+        table: "t".into(),
+        org_table: "t".into(),
+        name: name.into(),
+        org_name: name.into(),
         column_length: 120,
         charset: 46,
         flag: 0,
@@ -562,11 +562,11 @@ fn varstring_column(name: &str) -> ColumnInfo {
 
 fn newdecimal_column(name: &str) -> ColumnInfo {
     ColumnInfo {
-        schema: "sysbench_rs".to_owned(),
-        table: "t".to_owned(),
-        org_table: "t".to_owned(),
-        name: name.to_owned(),
-        org_name: name.to_owned(),
+        schema: "sysbench_rs".into(),
+        table: "t".into(),
+        org_table: "t".into(),
+        name: name.into(),
+        org_name: name.into(),
         column_length: 22,
         charset: 63,
         flag: 0,
@@ -1330,11 +1330,11 @@ fn a_bound_parameter_consumes_no_bytes_from_the_execute_value_section() {
 #[test]
 fn binary_result_set_stream_accepts_mysql_type_null_columns() {
     let column = ColumnInfo {
-        schema: String::new(),
-        table: String::new(),
-        org_table: String::new(),
-        name: "NULL".to_owned(),
-        org_name: String::new(),
+        schema: Default::default(),
+        table: Default::default(),
+        org_table: Default::default(),
+        name: "NULL".into(),
+        org_name: Default::default(),
         column_length: 0,
         charset: BINARY_DEFAULT_COLLATION_ID,
         flag: 0,

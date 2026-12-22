@@ -19,9 +19,8 @@ use crate::KvTableReader;
 use tidb_kv::cluster_storage::*;
 use tidb_store_driver_txn::cluster_storage::*;
 use tidb_store_driver_txn::cluster_storage_test_util::*;
-use tidb_kv::storage::{StorageError, StorageIterator, TableStorage};
+use tidb_kv::storage::StorageError;
 use std::sync::Arc;
-use tidb_goruntime::sync::Mutex;
 use tidb_kv::Key;
     fn mutation_batch_table() -> tidb_table::tables::TableCommon {
         use tidb_table::tables::TableCommon;
@@ -82,7 +81,7 @@ use tidb_kv::Key;
             [(true, false, 0), (false, false, 1), (true, true, 1)]
         {
             let (mut store, snapshot, buffer) = storage(&[]);
-            let mut table = mutation_batch_table();
+            let table = mutation_batch_table();
             let old = [Datum::Int(1), Datum::Int(10)];
             let new = [Datum::Int(1), Datum::Int(20)];
             let ctx = crate::StmtContext::for_dml(false, true, ignore).with_txn_store(Box::new(store.clone()))
@@ -123,7 +122,7 @@ use tidb_kv::Key;
         use tidb_table::tables::TableHandle;
         use tidb_datatype::Datum;
         let (mut store, snapshot, buffer) = storage(&[]);
-        let mut table = mutation_batch_table();
+        let table = mutation_batch_table();
         let old = [Datum::Int(1), Datum::Null];
         let new = [Datum::Int(2), Datum::Null];
         let ctx = crate::StmtContext::default().with_txn_store(Box::new(store.clone())).with_pessimistic_transaction(true);
@@ -695,7 +694,7 @@ use tidb_kv::Key;
                 assert_eq!(
                     table
                         .get_row_by_handle(
-                            &mut *crate::statement_store(&ctx),
+                            &*crate::statement_store(&ctx),
                             &TableHandle::Int(1),
                             &ctx.session_zone(),
                         )

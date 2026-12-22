@@ -84,7 +84,7 @@ where
     match (local_home(), HOME.get()) {
         (Some(local), _) => spawn_local_home(&local, Box::pin(job)),
         (None, Some(home)) => home(Box::pin(job)),
-        (None, None) => drop(tokio::spawn(job)),
+        (None, None) => drop(crate::go::spawn(job)),
     }
     Task(task)
 }
@@ -107,7 +107,7 @@ impl hyper::rt::Executor<Pin<Box<dyn Future<Output = ()> + Send>>> for Executor 
         match (&self.0, HOME.get()) {
             (Some(local), _) => spawn_local_home(local, future),
             (None, Some(home)) => home(future),
-            (None, None) => drop(tokio::spawn(future)),
+            (None, None) => drop(crate::go::spawn(future)),
         }
     }
 }
@@ -148,7 +148,7 @@ mod tests {
                 drop(tokio::spawn(job));
             },
             gosched: || {},
-            sleep: |wait| Box::pin(tokio::time::sleep(wait)),
+            sleep: |wait| Box::pin(crate::go::transport::sleep(wait)),
         });
         let handle = tokio::runtime::Handle::current();
         let before = LOCAL_SPAWNS.load(Ordering::SeqCst);

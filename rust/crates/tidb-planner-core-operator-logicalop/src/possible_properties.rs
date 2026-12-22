@@ -66,7 +66,7 @@ fn data_source_orders(source: &super::DataSource, inherited_fixed: &[i64]) -> Ve
             if let Some(handle) = source.handle_cols.first().filter(|_| source.pk_is_handle()) {
                 let unsigned = handle
                     .ret_type
-                    .as_ref()
+                    .as_deref()
                     .is_some_and(|field_type| {
                         field_type.has_flag(tidb_datatype::FieldTypeFlags::UNSIGNED)
                     });
@@ -175,13 +175,13 @@ impl OwnedRewrite for Prepare {
             // it cannot fix a column in the input namespace.
             fixed.clear();
         }
-        Descend::Children(vec![fixed; node.children().len()])
+        Descend::Children(crate::fold::Downs::from_elem(fixed, node.children().len()))
     }
 
     fn ascend(
         &mut self,
         mut node: LogicalPlan,
-        children: Vec<Self::Up>,
+        children: crate::fold::Ups<Self::Up>,
     ) -> (LogicalPlan, Self::Up) {
         let first = children.first();
         let info = match &mut node {

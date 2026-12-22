@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use tokio::sync::mpsc;
-use tonic::transport::Channel;
+use crate::go::transport::Channel;
 
 use super::dup_error;
 use crate::async_util::Cancellation;
@@ -121,7 +121,7 @@ impl TsoStreamBuilder {
         };
         let cancelled = tonic::Status::cancelled("context canceled");
         tokio::select! {
-            result = tokio::time::timeout(timeout, transport_ready) => match result {
+            result = crate::go::transport::timeout(timeout, transport_ready) => match result {
                 Ok(Ok(())) => {}
                 Ok(Err(Some(status))) => return Err(Error::GrpcAPI(status)),
                 Ok(Err(None)) | Err(_) => {
@@ -154,8 +154,6 @@ const STREAM_STATE_IDLE: i32 = 0;
 const STREAM_STATE_SENDING: i32 = 1;
 const STREAM_STATE_CLOSING: i32 = 2;
 
-/// Go `invalidStreamID`.
-pub(crate) const INVALID_STREAM_ID: &str = "<invalid>";
 /// Go `maxPendingRequestsInTSOStream`.
 pub(crate) const MAX_PENDING_REQUESTS_IN_TSO_STREAM: usize = 64;
 
@@ -227,6 +225,7 @@ impl TsoStream {
         stream
     }
 
+    #[cfg(test)]
     /// Go `getServerURL`.
     pub(crate) fn server_url(&self) -> &str {
         &self.server_url
@@ -355,14 +354,8 @@ impl TsoStream {
             .map(dup_error)
     }
 
-    /// Go `WaitForClosed`.
-    pub(crate) async fn wait_for_closed(&self) {
-        let handle = self.recv_loop.lock().unwrap().take();
-        if let Some(handle) = handle {
-            let _ = handle.await;
-        }
-    }
 
+    #[cfg(test)]
     /// The stream's internal ctx, cancelled when its receive loop ends.
     pub(crate) fn ctx(&self) -> &Cancellation {
         &self.cancel

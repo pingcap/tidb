@@ -191,7 +191,7 @@ fn plan_columns(
         .map(|(name, column)| {
             (
                 name.names.column.original.to_string(),
-                column.ret_type.clone().unwrap_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Varchar)),
+                column.ret_type.as_deref().map_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Varchar), tidb_datatype::FieldType::clone),
             )
         })
         .collect()
@@ -612,7 +612,7 @@ pub trait ImportIntoExec: ImportIntoSession {
         let (wait_ctx, cancel) = Context::with_cancel(&Context::background());
         let kill = self.sql_killer().get_kill_event_chan();
         let (stop, stopped) = tidb_goruntime::chan::bounded::<()>(0);
-        let watcher = std::thread::spawn(move || {
+        let watcher = tidb_goruntime::go::spawn_os_thread(move || {
             tidb_goruntime::select! {
                 recv(kill) -> _ => cancel.cancel(),
                 recv(stopped) -> _ => {}

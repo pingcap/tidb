@@ -18,6 +18,7 @@
 
 use tidb_sessionctx::StmtContext;
 
+/// Go `NewMetaBuildContextWithSctx`: creates a new MetaBuildContext with the given session context.
 pub fn new_metabuild_context_with_sctx(ctx: &StmtContext) -> tidb_metabuild::Context {
     use tidb_metabuild::{
         with_clustered_index_def_mode, with_enable_auto_increment_in_generated, with_expr_ctx,

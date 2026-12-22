@@ -13,8 +13,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use prost::Message;
-use tokio::task::JoinHandle;
-use tonic::transport::Channel;
+use crate::go::transport::Channel;
 
 use super::cluster::{grpc_error_text, Connection, TsoDiscoveryHooks};
 use super::errs;
@@ -88,7 +87,7 @@ pub(crate) struct TsoServiceDiscovery {
     check_membership: tokio::sync::Notify,
     ctx: Cancellation,
     /// Go `wg`: the check member loop.
-    workers: Mutex<Vec<JoinHandle<()>>>,
+    workers: Mutex<Vec<crate::go::Task<()>>>,
     /// Go `printFallbackLogOnce`.
     print_fallback_log_once: std::sync::Once,
     /// PD's `CheckMemberChanged`, as the owning client implements it.
@@ -172,7 +171,7 @@ impl TsoServiceDiscovery {
         self.workers
             .lock()
             .unwrap()
-            .push(tokio::spawn(Arc::clone(self).start_check_member_loop()));
+            .push(crate::go::spawn_background(Arc::clone(self).start_check_member_loop()));
         Ok(())
     }
 
@@ -191,11 +190,11 @@ impl TsoServiceDiscovery {
     /// Go `startCheckMemberLoop`.
     async fn start_check_member_loop(self: Arc<Self>) {
         let ctx = self.ctx.child();
-        let mut ticker = tokio::time::interval_at(
+        let mut ticker = crate::go::interval_at(
             tokio::time::Instant::now() + MEMBER_UPDATE_INTERVAL,
             MEMBER_UPDATE_INTERVAL,
         );
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.set_missed_tick_behavior(crate::go::MissedTick::Skip);
         loop {
             tokio::select! {
                 _ = self.check_membership.notified() => {}
@@ -414,9 +413,9 @@ impl TsoServiceDiscovery {
                 if urls.is_empty() {
                     return result;
                 }
-                use rand::seq::SliceRandom;
+                use rand::seq::IndexedRandom;
                 let url = urls
-                    .choose(&mut rand::thread_rng())
+                    .choose(&mut rand::rng())
                     .cloned()
                     .unwrap_or_default();
                 return self.update_member_inner(&url).await;
@@ -621,7 +620,7 @@ impl TsoServiceDiscovery {
         request.set_timeout(timeout);
         let mut client = tsopb::tso_client::TsoClient::new(channel);
         let response = tokio::select! {
-            response = tokio::time::timeout(
+            response = crate::go::transport::timeout(
                 timeout,
                 client.find_group_by_keyspace_id(request),
             ) => response,
@@ -726,7 +725,7 @@ impl TsoServiceDiscovery {
         let channel = self.connection.get_or_create_channel(url).await?;
         let mut request = tonic::Request::new(pdpb::GetClusterInfoRequest::default());
         request.set_timeout(timeout);
-        let response = tokio::time::timeout(
+        let response = crate::go::transport::timeout(
             timeout,
             pdpb::pd_client::PdClient::new(channel).get_cluster_info(request),
         )

@@ -158,7 +158,7 @@ impl OwnedRewrite for DeriveTopN<'_, '_> {
         Descend::Children((0..node.children().len()).map(|_| ()).collect())
     }
 
-    fn ascend(&mut self, mut node: LogicalPlan, _child_ups: Vec<()>) -> (LogicalPlan, ()) {
+    fn ascend(&mut self, mut node: LogicalPlan, _child_ups: tidb_planner_core_operator_logicalop::fold::Ups<()>) -> (LogicalPlan, ()) {
         // Go's ONLY override of `DeriveTopN` is `LogicalSelection`'s; every
         // other operator takes the base body, which just recurses.
         let LogicalPlan::Selection(selection) = &node else {
@@ -210,7 +210,7 @@ impl OwnedRewrite for DeriveTopN<'_, '_> {
                 desc: item.desc,
             })
             .collect();
-        let mut topn = LogicalPlan::TopN(derived);
+        let mut topn = LogicalPlan::TopN(Box::new(derived));
         topn.set_children(vec![grand_child]);
         window_node.set_children(vec![topn]);
         node.set_children(vec![window_node]);

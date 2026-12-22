@@ -18,45 +18,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
+use std::sync::atomic::Ordering;
+use tidb_store_driver_txn::transaction::TikvStorage;
 use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
-use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use tidb_store_driver_txn::cluster_storage::MutationBuffer;
-use tidb_kv::storage::StorageError;
 use tidb_kv::Key;
 
 use tidb_domain_core::cluster_transactions::*;
-
-#[derive(Debug)]
-struct BatchCountingSnapshot {
-    get_calls: Arc<AtomicUsize>,
-    batch_get_calls: Arc<AtomicUsize>,
-}
-
-impl ClusterSnapshot for BatchCountingSnapshot {
-    fn get(&self, _key: &Key) -> Result<Option<Vec<u8>>, StorageError> {
-        self.get_calls.fetch_add(1, Ordering::Relaxed);
-        Ok(None)
-    }
-
-    fn batch_get(&self, keys: &[Key]) -> Result<SnapshotPairs, StorageError> {
-        self.batch_get_calls.fetch_add(1, Ordering::Relaxed);
-        Ok(keys
-            .iter()
-            .map(|key| (key.as_bytes().to_vec(), b"value".to_vec()))
-            .collect())
-    }
-
-    fn scan(
-        &self,
-        _start: &Key,
-        _end: &Key,
-        _limit: Option<usize>,
-    ) -> Result<SnapshotPairs, StorageError> {
-        Ok(Vec::new())
-    }
-}
 
 #[test]
 fn session_activation_retains_options_after_timestamp_future_failure() {
@@ -154,7 +122,7 @@ fn session_activation_retains_options_after_timestamp_future_failure() {
         inner: store.get_oracle(),
         fail: fail.clone(),
     }));
-    let opener = RealOptimisticTransactionOpener::from_capabilities(
+    let opener = TikvStorage::from_capabilities(
         (*stack.tikv_store).clone(),
         Duration::from_secs(3),
     )

@@ -25,6 +25,7 @@ use tidb_model::column::ColumnInfo;
 /// Go `ast.CurrentTimestamp`, as a column default stores it.
 pub const CURRENT_TIMESTAMP: &str = "CURRENT_TIMESTAMP";
 
+/// A row-encoding error carrying `detail`.
 pub fn encode_error(detail: impl Into<String>) -> RowEncodeError {
     RowEncodeError(detail.into())
 }
@@ -151,7 +152,7 @@ pub fn origin_default(column: &ColumnInfo, table: &str) -> Result<Datum, RowEnco
                 tidb_datatype::ConversionLocation::UTC,
                 &tidb_context::IGNORE_CONVERSION_WARNINGS,
             ),
-            &tidb_datatype::SessionTimeZone::utc(),
+            tidb_datatype::SessionTimeZone::utc_ref(),
         )
         .ok()
         .filter(|converted| converted.error.is_none())
@@ -169,6 +170,7 @@ pub fn is_time_column(column: &ColumnInfo) -> bool {
     )
 }
 
+/// The error for a default of `column` this path cannot materialise.
 pub fn unmaterialisable(column: &ColumnInfo, table: &str) -> RowEncodeError {
     encode_error(format!(
         "{table}.{} declares a default this path cannot materialise",

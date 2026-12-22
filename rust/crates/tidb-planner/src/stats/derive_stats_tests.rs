@@ -44,7 +44,7 @@ use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalPlan};
 fn column(id: i64) -> Column {
     let mut col = Column::default();
     col.unique_id = id;
-    col.ret_type = Some(FieldType::new(FieldTypeCode::Long));
+    col.ret_type = Some(tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::Long)));
     col
 }
 
@@ -68,7 +68,7 @@ fn stated_source(
 ) -> LogicalPlan {
     let mut source = DataSource::new(base(allocator, "DataSource", Some(schema_of(ids))), 1, "t");
     source.table_stats = Some(StatsInfo::new(row_count, ndvs.iter().copied()));
-    LogicalPlan::DataSource(source)
+    LogicalPlan::DataSource(Box::new(source))
 }
 
 /// Go `initStats` attaches `PseudoTable`'s collection to an unanalyzed
@@ -182,10 +182,10 @@ fn a_selection_scales_its_source_by_gos_flat_factor() {
     // profile is its (pre-scaled) table stats.
     let allocator = PlanIdAllocator::new();
     let source = stated_source(&allocator, &[1, 2], 100.0, &[(1, 10.0), (2, 50.0)]);
-    let mut selection = LogicalPlan::Selection(tidb_planner_core_operator_logicalop::selection::LogicalSelection::new(
+    let mut selection = LogicalPlan::Selection(Box::new(tidb_planner_core_operator_logicalop::selection::LogicalSelection::new(
         base(&allocator, "Selection", None),
         Vec::new(),
-    ));
+    )));
     selection.set_children(vec![source]);
 
     let (stats, _) = derive(&mut selection).expect("a stated chain derives");
@@ -207,7 +207,7 @@ fn the_base_body_adopts_the_single_child_for_a_sort() {
     // unchanged.
     let allocator = PlanIdAllocator::new();
     let source = stated_source(&allocator, &[1], 42.0, &[(1, 7.0)]);
-    let mut sort = LogicalPlan::Sort(LogicalSort::new(base(&allocator, "Sort", None), Vec::new()));
+    let mut sort = LogicalPlan::Sort(Box::new(LogicalSort::new(base(&allocator, "Sort", None), Vec::new())));
     sort.set_children(vec![source]);
 
     let (stats, _) = derive(&mut sort).expect("the base body derives");
@@ -221,12 +221,12 @@ fn a_topn_clamps_to_its_count_like_gos_derive_limit_stats() {
     // the row count caps at the limit and every NDV caps at that count.
     let allocator = PlanIdAllocator::new();
     let source = stated_source(&allocator, &[1], 100.0, &[(1, 50.0)]);
-    let mut topn = LogicalPlan::TopN(LogicalTopN::new(
+    let mut topn = LogicalPlan::TopN(Box::new(LogicalTopN::new(
         base(&allocator, "TopN", None),
         Vec::new(),
         0,
         5,
-    ));
+    )));
     topn.set_children(vec![source]);
 
     let (stats, _) = derive(&mut topn).expect("a top-n derives");
@@ -243,11 +243,11 @@ fn an_unported_override_still_refuses_by_its_go_name() {
     // The scan overrides remain refused: they bottom out in
     // `deriveStatsByFilter` + the ranger, which is access-path work.
     let allocator = PlanIdAllocator::new();
-    let mut scan = LogicalPlan::TableScan(tidb_planner_core_operator_logicalop::table_scan::LogicalTableScan::new(base(
+    let mut scan = LogicalPlan::TableScan(Box::new(tidb_planner_core_operator_logicalop::table_scan::LogicalTableScan::new(base(
         &allocator,
         "TableScan",
         None,
-    )));
+    ))));
     let error = derive(&mut scan).expect_err("an unported override must refuse");
     let rendered = format!("{error:?}");
     assert!(
@@ -270,7 +270,7 @@ fn a_join_reproduces_gos_equal_cond_out_cnt() {
         LogicalJoinType::Inner,
     );
     join.equal_conditions = vec![eq_condition(1, 11)];
-    let mut join = LogicalPlan::Join(join);
+    let mut join = LogicalPlan::Join(Box::new(join));
     join.set_children(vec![left, right]);
 
     let (stats, _) = derive(&mut join).expect("a keyed inner join derives");
@@ -296,7 +296,7 @@ fn an_anti_semi_converted_from_an_outer_join_keeps_the_outer_joins_estimate() {
     );
     join.preserved_side_unscaled = true;
     join.equal_conditions = vec![eq_condition(1, 11)];
-    let mut join = LogicalPlan::Join(join);
+    let mut join = LogicalPlan::Join(Box::new(join));
     join.set_children(vec![left, right]);
 
     let (stats, _) = derive(&mut join).expect("a converted anti-semi derives");
@@ -331,7 +331,7 @@ fn a_join_uses_the_session_group_ndv_skew_ratio() {
             LogicalJoinType::Inner,
         );
         join.equal_conditions = vec![eq_condition(1, 11), eq_condition(2, 12)];
-        let mut plan = LogicalPlan::Join(join);
+        let mut plan = LogicalPlan::Join(Box::new(join));
         plan.set_children(vec![left, right]);
         derive_with_group_ndv_skew_ratio(&mut plan, ratio, &allocator)
             .expect("the keyed join derives")
@@ -363,7 +363,7 @@ fn a_group_by_uses_the_session_group_ndv_skew_ratio() {
             vec![Expression::Column(column(1)), Expression::Column(column(2))],
         );
         aggregation.base.base.set_schema(Some(schema_of(&[100])));
-        let mut plan = LogicalPlan::Aggregation(aggregation);
+        let mut plan = LogicalPlan::Aggregation(Box::new(aggregation));
         plan.set_children(vec![source]);
         derive_with_group_ndv_skew_ratio(&mut plan, ratio, &allocator)
             .expect("the grouped aggregation derives")
@@ -391,7 +391,7 @@ fn a_multi_column_projection_uses_the_session_group_ndv_skew_ratio() {
             base(&allocator, "Projection", Some(schema_of(&[100]))),
             vec![Expression::ScalarFunction(eq_condition(1, 2))],
         );
-        let mut plan = LogicalPlan::Projection(projection);
+        let mut plan = LogicalPlan::Projection(Box::new(projection));
         plan.set_children(vec![source]);
         derive_with_group_ndv_skew_ratio(&mut plan, ratio, &allocator)
             .expect("the projection derives")
@@ -414,7 +414,7 @@ fn a_cartesian_join_multiplies_the_children() {
         base(&allocator, "Join", Some(schema_of(&[1, 11]))),
         LogicalJoinType::Inner,
     );
-    let mut join = LogicalPlan::Join(join);
+    let mut join = LogicalPlan::Join(Box::new(join));
     join.set_children(vec![left, right]);
 
     let (stats, _) = derive(&mut join).expect("a cartesian join derives");
@@ -436,7 +436,7 @@ fn a_lateral_apply_estimates_explicit_keys_like_a_full_join() {
     );
     apply.is_lateral = true;
     apply.join.equal_conditions = vec![eq_condition(1, 11)];
-    let mut plan = LogicalPlan::Apply(apply);
+    let mut plan = LogicalPlan::Apply(Box::new(apply));
     plan.set_children(vec![left, right]);
 
     let (stats, _) = derive(&mut plan).expect("a keyed lateral apply derives");
@@ -456,7 +456,7 @@ fn a_semi_join_takes_the_left_count_under_the_selection_factor() {
         LogicalJoinType::Semi,
     );
     join.equal_conditions = vec![eq_condition(1, 11)];
-    let mut join = LogicalPlan::Join(join);
+    let mut join = LogicalPlan::Join(Box::new(join));
     join.set_children(vec![left, right]);
 
     let (stats, _) = derive(&mut join).expect("a semi join derives");
@@ -474,10 +474,10 @@ fn a_projection_passes_the_count_through() {
     // output expression.
     let allocator = PlanIdAllocator::new();
     let source = stated_source(&allocator, &[1, 2], 64.0, &[(1, 8.0), (2, 16.0)]);
-    let mut projection = LogicalPlan::Projection(LogicalProjection::new(
+    let mut projection = LogicalPlan::Projection(Box::new(LogicalProjection::new(
         base(&allocator, "Projection", Some(schema_of(&[1]))),
         vec![Expression::Column(column(1))],
-    ));
+    )));
     projection.set_children(vec![source]);
 
     let (stats, _) = derive(&mut projection).expect("a projection derives");
@@ -493,7 +493,7 @@ fn depth_costs_no_host_stack() {
     let mut plan = stated_source(&allocator, &[1], 42.0, &[(1, 7.0)]);
     for _ in 0..60_000 {
         let mut sort =
-            LogicalPlan::Sort(LogicalSort::new(base(&allocator, "Sort", None), Vec::new()));
+            LogicalPlan::Sort(Box::new(LogicalSort::new(base(&allocator, "Sort", None), Vec::new())));
         sort.set_children(vec![plan]);
         plan = sort;
     }
@@ -505,7 +505,7 @@ fn depth_costs_no_host_stack() {
     // detach one level at a time so each drop is shallow.
     let mut cursor = plan;
     loop {
-        let dummy = LogicalPlan::TableDual(tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual::default());
+        let dummy = LogicalPlan::TableDual(Box::new(tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual::default()));
         if cursor.children().is_empty() {
             break;
         }
@@ -522,11 +522,11 @@ fn a_source_without_table_stats_refuses_rather_than_guessing() {
     // DeriveStats runs; a bare source here means the builder skipped that,
     // and inventing 10000 rows for it would hide the gap.
     let allocator = PlanIdAllocator::new();
-    let mut source = LogicalPlan::DataSource(DataSource::new(
+    let mut source = LogicalPlan::DataSource(Box::new(DataSource::new(
         base(&allocator, "DataSource", Some(schema_of(&[1]))),
         1,
         "t",
-    ));
+    )));
 
     let error = derive(&mut source).expect_err("a stat-less source refuses");
     assert!(format!("{error:?}").contains("table_stats"));
@@ -894,7 +894,7 @@ fn derive_stats_by_filter_uses_mlog_commit_ts_selectivity() {
         .unwrap()
     };
     source.pushed_down_conds = vec![bound("gt", compose_ts(20)), bound("le", compose_ts(50))];
-    let mut plan = LogicalPlan::DataSource(source);
+    let mut plan = LogicalPlan::DataSource(Box::new(source));
     let estimation = EstimationContext(tidb_exprctx::MLogCommitTSEstimation {
         mlog_table_id: 100,
         retained_lower_tso: compose_ts(10),

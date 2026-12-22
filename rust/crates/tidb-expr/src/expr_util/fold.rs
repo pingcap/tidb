@@ -238,7 +238,7 @@ fn fold_scalar_function(
     };
     let mut ret_type = function.ret_type.clone();
     if !has_null_arg {
-        if let Some(ret_type) = ret_type.as_mut() {
+        if let Some(ret_type) = ret_type.as_deref_mut() {
             if value.is_null() {
                 ret_type.del_flag(FieldTypeFlags::NOT_NULL);
             } else {
@@ -309,7 +309,7 @@ fn fold_partially_const(
 
     let Ok(dummy) = opts
         .builder
-        .new_function(name, function.ret_type.clone(), const_args)
+        .new_function(name, function.ret_type.clone().map(tidb_datatype::SharedFieldType::into_inner), const_args)
     else {
         return (expr.clone(), is_deferred_const);
     };
@@ -465,7 +465,7 @@ fn case_when_handler(
                 if let (Some(decimal), Some(ret_type)) = (
                     function
                         .ret_type
-                        .as_ref()
+                        .as_deref()
                         .map(tidb_datatype::FieldType::decimal),
                     static_type_mut(&mut folded),
                 ) {
@@ -485,7 +485,7 @@ fn case_when_handler(
             if let (Some(decimal), Some(ret_type)) = (
                 function
                     .ret_type
-                    .as_ref()
+                    .as_deref()
                     .map(tidb_datatype::FieldType::decimal),
                 static_type_mut(&mut folded),
             ) {
@@ -528,10 +528,10 @@ fn collation_info_of_mut(
 
 fn static_type_mut(expr: &mut Expression) -> Option<&mut tidb_datatype::FieldType> {
     match expr {
-        Expression::Column(c) => c.ret_type.as_mut(),
-        Expression::Constant(c) => c.ret_type.as_mut(),
-        Expression::CorrelatedColumn(c) => c.column.ret_type.as_mut(),
-        Expression::ScalarFunction(c) => c.ret_type.as_mut(),
-        Expression::ScalarSubQuery(c) => c.constant.ret_type.as_mut(),
+        Expression::Column(c) => c.ret_type.as_deref_mut(),
+        Expression::Constant(c) => c.ret_type.as_deref_mut(),
+        Expression::CorrelatedColumn(c) => c.column.ret_type.as_deref_mut(),
+        Expression::ScalarFunction(c) => c.ret_type.as_deref_mut(),
+        Expression::ScalarSubQuery(c) => c.constant.ret_type.as_deref_mut(),
     }
 }

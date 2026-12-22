@@ -35,7 +35,9 @@ pub mod storage;
 pub mod store_type;
 pub mod mpp_query;
 pub mod staged_writes;
+/// The keys a statement read, for the lock-free read check.
 pub mod keys_read;
+/// The transaction's memory buffer snapshots.
 pub mod mem_buffer;
 pub mod cluster_storage;
 pub mod batch_getter;
@@ -167,7 +169,7 @@ pub use option::{
     TraceContextKey,
 };
 pub use resource_group::{
-    set_decode_table_id_func, ClientRequest, ResourceGroupTagBuilder, ResourceGroupTaggedRequest,
+    resource_group_name_cow, set_decode_table_id_func, ClientRequest, ResourceGroupTagBuilder, ResourceGroupTaggedRequest,
 };
 pub use retry::{
     back_off, back_off_duration, jitter_below, retry_backoff_upper_bound_ms, should_retry_after_failure,

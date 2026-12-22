@@ -174,7 +174,7 @@ fn fold_constant_in_mode_inner(
         Some(Folded::IfNullSecond(second)) => {
             if let Expression::ScalarFunction(function) = expr {
                 let second_type = function.args[1].static_type().cloned();
-                if let (Some(ret_type), Some(second_type)) = (function.ret_type.as_mut(), second_type) {
+                if let (Some(ret_type), Some(second_type)) = (function.ret_type.as_deref_mut(), second_type) {
                     ret_type.set_charset_name(second_type.charset_name());
                     ret_type.set_collation_name(second_type.collation_name());
                 }
@@ -404,7 +404,7 @@ fn special_fold(
             let decimal = expr.static_type().map(tidb_datatype::FieldType::decimal);
             let with_decimal = |folded: Folded| match (folded, decimal) {
                 (Folded::Constant(mut constant, deferred), Some(decimal)) => {
-                    if let Some(field) = constant.ret_type.as_mut() {
+                    if let Some(field) = constant.ret_type.as_deref_mut() {
                         field.set_decimal(decimal);
                     }
                     Folded::Constant(constant, deferred)
@@ -560,7 +560,7 @@ fn fold_value(expr: &mut Expression) -> Option<Datum> {
         let Expression::ScalarFunction(func) = expr else {
             unreachable!("matched as a scalar function above")
         };
-        if let Some(ret_type) = func.ret_type.as_mut() {
+        if let Some(ret_type) = func.ret_type.as_deref_mut() {
             if matches!(value, Datum::Null) {
                 ret_type.del_flag(tidb_datatype::FieldTypeFlags::NOT_NULL);
             } else {
@@ -721,8 +721,8 @@ mod deferred_function_tests {
     use tidb_exprctx::Columns;
     use super::*;
     use tidb_exprctx::context::NoColumns;
-    use crate::expression::{Expression, ScalarFunction};
-    use tidb_ast::CiString;
+    use crate::expression::Expression;
+    
     use tidb_datatype::FieldType;
 
     /// A context whose statement clock the test pins, so NOW() evaluations

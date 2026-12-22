@@ -352,7 +352,7 @@ pub(crate) fn check_bootstrap_schema_deployment<T: tidb_meta::transaction::MetaT
 ///
 /// A table does not build, or the transaction failed.
 pub fn bootstrap_next_gen_schemas<S: tidb_store_driver_txn::transaction::StoreClient>(
-    opener: &tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>,
+    opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
     timeout: std::time::Duration,
 ) -> Result<Vec<Vec<i64>>, String> {
     use tidb_meta::transaction::NextGenBootTableVersion;
@@ -472,7 +472,7 @@ const VERSION280: i64 = 280;
 ///
 /// The table does not build, or the transaction failed.
 pub fn init_bootstrap_dependent_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
-    opener: &tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>,
+    opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
     timeout: std::time::Duration,
     ver: i64,
 ) -> Result<Vec<Vec<i64>>, String> {
@@ -531,7 +531,7 @@ fn masking_policy_tables() -> Result<Vec<TableInfo>, String> {
 ///
 /// A table does not build, or the transaction failed.
 pub fn init_ddl_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
-    opener: &tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>,
+    opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
     timeout: std::time::Duration,
     layout: BootstrapLayout,
 ) -> Result<Vec<Vec<i64>>, String> {
@@ -623,8 +623,6 @@ fn next_gen_boot_table_version(table: &BootstrapTable) -> i64 {
 /// planner derives them when the view is used -- so this is the whole
 /// `TableInfo` the oracle holds, captured with its restored SELECT text.
 struct BootstrapView {
-    /// The database the view lives in, by name.
-    schema: &'static str,
     /// The statement Go executes, which is the job's query text.
     create_sql: &'static str,
     name: &'static str,
@@ -636,7 +634,6 @@ struct BootstrapView {
 
 const BOOTSTRAP_VIEWS: &[BootstrapView] = &[
     BootstrapView {
-        schema: SYSTEM_DB,
         create_sql: tidb_metadef::system_tables_def::CREATE_TI_DBMDLVIEW,
         name: "tidb_mdl_view",
         columns: &[
@@ -652,7 +649,6 @@ const BOOTSTRAP_VIEWS: &[BootstrapView] = &[
         select_stmt: r#"(SELECT `tidb_mdl_info`.`job_id` AS `job_id`,JSON_UNQUOTE(JSON_EXTRACT(CAST(CAST(`job_meta` AS CHAR) AS JSON), _UTF8MB4'$.schema_name')) AS `db_name`,JSON_UNQUOTE(JSON_EXTRACT(CAST(CAST(`job_meta` AS CHAR) AS JSON), _UTF8MB4'$.table_name')) AS `table_name`,JSON_UNQUOTE(JSON_EXTRACT(CAST(CAST(`job_meta` AS CHAR) AS JSON), _UTF8MB4'$.query')) AS `query`,`session_id` AS `session_id`,`cluster_tidb_trx`.`start_time` AS `start_time`,TIDB_DECODE_SQL_DIGESTS(`all_sql_digests`, 4096) AS `SQL_DIGESTS` FROM ((`mysql`.`tidb_ddl_job`) JOIN `mysql`.`tidb_mdl_info`) JOIN `information_schema`.`cluster_tidb_trx` WHERE `tidb_ddl_job`.`job_id`=`tidb_mdl_info`.`job_id` AND CONCAT(_UTF8MB4',', `tidb_mdl_info`.`table_ids`, _UTF8MB4',') REGEXP CONCAT(_UTF8MB4',(', REPLACE(`cluster_tidb_trx`.`related_table_ids`, _UTF8MB4',', _UTF8MB4'|'), _UTF8MB4'),')!=0)"#,
     },
     BootstrapView {
-        schema: SYS_DB,
         create_sql: tidb_metadef::system_tables_def::CREATE_SCHEMA_UNUSED_INDEXES_VIEW,
         name: "schema_unused_indexes",
         columns: &["object_schema", "object_name", "index_name"],

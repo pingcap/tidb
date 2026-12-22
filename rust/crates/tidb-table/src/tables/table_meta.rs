@@ -70,6 +70,7 @@ impl PreparedPointGetDecodeContext {
         }
     }
 
+    /// The session time zone the row decodes in.
     #[must_use]
     pub fn zone(&self) -> &SessionTimeZone {
         &self.zone
@@ -181,6 +182,7 @@ impl RowDecodeContext {
         self
     }
 
+    /// The context generated columns evaluate in.
     pub fn expression(&self) -> &dyn tidb_tblctx::MutateContext {
         self.expression.as_ref()
     }
@@ -274,7 +276,8 @@ impl Index {
     }
 
     /// The shared `IndexInfo`, read.
-    pub fn read(&self) -> tidb_goruntime::sync::RwLockReadGuard<'_, tidb_model::IndexInfo> {
+    #[track_caller]
+    pub fn read(&self) -> tidb_hack::go_plain::GoRef<'_, tidb_model::IndexInfo> {
         self.info.read()
     }
 

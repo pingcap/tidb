@@ -170,6 +170,7 @@ pub fn install_receivers(
     let PhysicalPlan::Shuffle(shuffle) = plan else {
         return Ok(());
     };
+    let shuffle = &mut **shuffle;
     for (tail_id, source_id) in shuffle.tails.iter().zip(&shuffle.data_sources) {
         let tail = find_mut(shuffle.base.children_mut(), *tail_id)
             .ok_or_else(|| PlanError::internal("shuffle tail is absent"))?;
@@ -191,14 +192,14 @@ pub fn install_receivers(
         let mut base =
             BasePhysicalPlan::new(allocator, "ShuffleReceiver", source.query_block_offset());
         base.base.set_schema_shared(source.schema_shared().cloned());
-        base.base.set_stats(source.stats_info().cloned());
+        base.base.set_stats_shared(source.stats_shared().cloned());
         base.set_children_req_props(vec![None]);
         tail.set_children(vec![PhysicalPlan::ShuffleReceiver(
-            PhysicalShuffleReceiverStub {
+            crate::PlanBox::new(PhysicalShuffleReceiverStub {
                 base,
                 data_source: Box::new(source),
                 receiver: Default::default(),
-            },
+            }),
         )]);
     }
     Ok(())

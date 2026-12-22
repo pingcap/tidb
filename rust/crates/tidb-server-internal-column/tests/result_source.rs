@@ -35,11 +35,11 @@ use tidb_server_internal_dump::encode_text_row;
 
 fn source_column(default_value: Option<ColumnDefault>) -> ColumnInfo {
     ColumnInfo {
-        schema: "testSchema".to_owned(),
-        table: "testTable".to_owned(),
-        org_table: "testOrgTable".to_owned(),
-        name: "testName".to_owned(),
-        org_name: "testOrgName".to_owned(),
+        schema: "testSchema".into(),
+        table: "testTable".into(),
+        org_table: "testOrgTable".into(),
+        name: "testName".into(),
+        org_name: "testOrgName".into(),
         column_length: 1,
         charset: 106,
         flag: 0,
@@ -96,7 +96,7 @@ fn test_dump_column_with_default() {
 #[test]
 fn test_column_name_limit() {
     let mut column = source_column(None);
-    column.name = "a".repeat(300);
+    column.name = "a".repeat(300).into();
     let mut got = Vec::new();
     dump_column(&mut got, &column, &ResultEncoder::null());
 

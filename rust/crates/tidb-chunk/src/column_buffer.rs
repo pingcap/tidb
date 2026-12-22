@@ -52,7 +52,6 @@ impl<T> ColumnBuffer<T> {
         }
     }
 
-    #[inline]
     pub(crate) fn set_prefix_end(&mut self, len: usize, value: T) {
         let end = self.start + len;
         self.values[end - 1] = value;
@@ -108,12 +107,10 @@ impl<T> From<Vec<T>> for ColumnBuffer<T> {
 }
 
 impl ColumnBuffer<u8> {
-    #[inline]
     pub(crate) fn bit_is_set(&self, bit: usize) -> bool {
         self.values[self.start + bit / 8] & (1 << (bit & 7)) != 0
     }
 
-    #[inline]
     pub(crate) fn append_set_bit(&mut self, row: usize) {
         let offset = row >> 3;
         let bit = 1 << (row & 7);
@@ -206,7 +203,6 @@ pub(crate) enum OffsetSlice<'a> {
 }
 
 impl<'a> OffsetSlice<'a> {
-    #[inline]
     pub(crate) fn len(self) -> usize {
         match self {
             Self::Words(words) => words.len(),
@@ -214,7 +210,6 @@ impl<'a> OffsetSlice<'a> {
         }
     }
 
-    #[inline]
     pub(crate) fn at(self, index: usize) -> i64 {
         match self {
             Self::Words(words) => words[index],
@@ -222,7 +217,6 @@ impl<'a> OffsetSlice<'a> {
         }
     }
 
-    #[inline]
     pub(crate) fn cell_range(self, row: usize) -> Range<usize> {
         if self.len() == 0 {
             return 0..0;
@@ -230,7 +224,6 @@ impl<'a> OffsetSlice<'a> {
         self.get_cell_range(row).expect("cell offsets")
     }
 
-    #[inline]
     pub(crate) fn get_cell_range(self, row: usize) -> Option<Range<usize>> {
         match self {
             Self::Words(offsets) => {
@@ -255,7 +248,6 @@ impl<'a> OffsetSlice<'a> {
         }
     }
 
-    #[inline]
     pub(crate) fn encode(self, out: &mut Vec<u8>) {
         match self {
             Self::Wire(words) => out.extend_from_slice(words.as_flattened()),
@@ -294,7 +286,6 @@ impl ColumnOffsets {
         self.len() == 0
     }
 
-    #[inline]
     pub(crate) fn as_slice(&self) -> OffsetSlice<'_> {
         match self {
             Self::Owned(offsets) => OffsetSlice::Words(offsets),
@@ -303,7 +294,6 @@ impl ColumnOffsets {
         }
     }
 
-    #[inline]
     pub(crate) fn slice(&self, range: Range<usize>) -> OffsetSlice<'_> {
         match self {
             Self::Owned(offsets) => OffsetSlice::Words(&offsets[range]),
@@ -312,7 +302,6 @@ impl ColumnOffsets {
         }
     }
 
-    #[inline]
     pub(crate) fn at(&self, index: usize) -> i64 {
         match self {
             Self::Owned(offsets) => offsets[index],
@@ -321,7 +310,6 @@ impl ColumnOffsets {
         }
     }
 
-    #[inline]
     pub(crate) fn cell_range(&self, row: usize) -> Range<usize> {
         // An uninitialized variable column exposes a zero-length cell.
         match self {
@@ -365,7 +353,6 @@ impl ColumnOffsets {
     /// Tests for the same validated input range and the same capacity the
     /// decoder would install. Wire offsets are immutable and retain their
     /// order through slicing.
-    #[inline]
     pub(crate) fn matches_wire(&self, input: &[u8]) -> bool {
         matches!(self, Self::Wire { bytes, capacity }
             if *capacity == input.len() / 8
@@ -378,7 +365,6 @@ impl ColumnOffsets {
         *self = Self::Wire { bytes, capacity };
     }
 
-    #[inline]
     pub(crate) fn advance(&mut self, count: usize) {
         match self {
             Self::Owned(offsets) => offsets.advance(count),
@@ -410,7 +396,6 @@ impl ColumnOffsets {
         }
     }
 
-    #[inline]
     pub(crate) fn make_owned(&mut self) -> &mut ColumnBuffer<i64> {
         match self {
             Self::Owned(offsets) => offsets,
@@ -442,7 +427,6 @@ impl ColumnOffsets {
         }
     }
 
-    #[inline]
     pub(crate) fn reconstruct_one(&mut self, end: i64) {
         match self {
             Self::Owned(offsets) => offsets.set_prefix_end(2, end),
@@ -490,12 +474,10 @@ impl ColumnOffsets {
         self.make_owned().push(value);
     }
 
-    #[inline]
     pub(crate) fn go_push(&mut self, value: i64) {
         self.make_owned().compact().go_push(value);
     }
 
-    #[inline]
     pub(crate) fn append_with_delta(&mut self, offsets: OffsetSlice<'_>, delta: i64) {
         let out = self.make_owned().compact();
         match offsets {

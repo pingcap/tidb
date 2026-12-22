@@ -126,7 +126,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }
         let target = InsertTarget {
             database: table.db_name.clone(),
-            table: table.table_name(),
+            table: table.table_name().to_string(),
             columns: Vec::new(),
             generated: Vec::new(),
             offsets: Vec::new(),

@@ -118,13 +118,3 @@ pub fn live_index_choice(candidate: &LiveIndexCandidate, rows: f64) -> LiveIndex
     }
 }
 
-/// Returns the strictly lower-cost candidate, preserving the current task on
-/// equal cost exactly as `compareTaskCost` does before source tie-breakers.
-#[must_use]
-pub fn choose_lower_cost(current: LiveIndexChoice, challenger: LiveIndexChoice) -> LiveIndexChoice {
-    if challenger.cost < current.cost {
-        challenger
-    } else {
-        current
-    }
-}

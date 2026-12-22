@@ -27,7 +27,6 @@ mod key_eq;
 use key_eq::keys_equal;
 
 #[cfg(not(has_min_specialization))]
-#[inline]
 fn keys_equal<T: Eq>(left: &T, right: &T) -> bool {
     left == right
 }
@@ -40,18 +39,17 @@ enum KeyHash {
 
 /// Samples long byte writes so that comparing the candidate key is cheaper
 /// than first hashing the whole key. The fallback hashes entire keys.
-struct KeySample(FoldHasher, Option<usize>);
+struct KeySample<'a>(FoldHasher<'a>, Option<usize>);
 
-impl KeySample {
-    #[inline]
-    fn hash<T: Hash>(key: &T, hasher: RandomState, interior: Option<usize>) -> u64 {
+impl KeySample<'_> {
+    fn hash<T: Hash>(key: &T, hasher: &RandomState, interior: Option<usize>) -> u64 {
         let mut sample = Self(hasher.build_hasher(), interior);
         key.hash(&mut sample);
         sample.finish()
     }
 }
 
-impl Hasher for KeySample {
+impl Hasher for KeySample<'_> {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
         if bytes.len() > 64 {
@@ -160,7 +158,6 @@ where
         }
     }
 
-    #[inline]
     fn find_root_original_value(&mut self, value: T) -> isize {
         let index = self.parent.len() as isize;
         match self.mode {
@@ -168,7 +165,7 @@ where
                 if matches!(self.values.as_slice(), [only] if keys_equal(only, &value)) {
                     return 0;
                 }
-                let sample = KeySample::hash(&value, self.hasher, interior);
+                let sample = KeySample::hash(&value, &self.hasher, interior);
                 match self.index.entry(
                     sample,
                     |&(stored, _)| stored == sample,
@@ -235,7 +232,7 @@ where
         {
             let hash = match mode {
                 KeyHash::Sample(offset) => {
-                    let hash = KeySample::hash(key, self.hasher, offset);
+                    let hash = KeySample::hash(key, &self.hasher, offset);
                     if table.find(hash, |&(stored, _)| stored == hash).is_some() {
                         return false;
                     }

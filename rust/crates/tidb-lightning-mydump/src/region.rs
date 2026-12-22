@@ -24,11 +24,17 @@ pub const MAX_REGION_SIZE: i64 = 256 * 1024 * 1024;
 /// Go `TableRegion`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TableRegion {
+    /// Go `EngineID`.
     pub engine_id: i32,
+    /// Go `DB`.
     pub db: String,
+    /// Go `Table`.
     pub table: String,
+    /// Go `FileMeta`.
     pub file_meta: SourceFileMeta,
+    /// Go `ExtendData`.
     pub extend_data: crate::ExtendColumnData,
+    /// Go `Chunk`.
     pub chunk: Chunk,
 }
 
@@ -137,19 +143,41 @@ pub fn allocate_engine_ids(
 /// Go `DataDivideConfig`.
 #[derive(Clone)]
 pub struct DataDivideConfig {
+    /// Go `ColumnCnt`.
     pub column_cnt: usize,
+    /// Go `EngineDataSize`: limit of engine size, we have a complex algorithm to calculate the best
+    /// engine size, see AllocateEngineIDs.
     pub engine_data_size: i64,
+    /// Go `MaxChunkSize`: max chunk size(inside this file we named it region which collides with
+    /// TiKV region)
     pub max_chunk_size: i64,
+    /// Go `Concurrency`: number of concurrent workers to dive data files
     pub concurrency: usize,
+    /// Go `EngineConcurrency`: number of engine runs concurrently, need this to calculate the best
+    /// engine size for pipelining local-sort and import. todo: remove those 2 params, the algorithm
+    /// seems useless, since we can import concurrently now, the foundation assumption of the
+    /// algorithm is broken.
     pub engine_concurrency: usize,
+    /// Go `BatchImportRatio`: used together with prev param. it is 0.75 nearly all the time, see
+    /// Mydumper.BatchImportRatio. this variable is defined as speed-write-to-TiKV /
+    /// speed-to-do-local-sort
     pub batch_import_ratio: f64,
+    /// Go `Store`: we need it read row-count for parquet, and to read line terminator to split
+    /// large CSV files
     pub store: Arc<dyn Storage>,
+    /// Go `TableMeta`.
     pub table_meta: MDTableMeta,
+    /// Go `SkipParquetRowCount`: whether to skip reading parquet row count
     pub skip_parquet_row_count: bool,
+    /// Go `StrictFormat`: only used when split large CSV files.
     pub strict_format: bool,
+    /// Go `DataCharacterSet`.
     pub data_character_set: String,
+    /// Go `DataInvalidCharReplace`.
     pub data_invalid_char_replace: String,
+    /// Go `ReadBlockSize`.
     pub read_block_size: i64,
+    /// Go `CSV`.
     pub csv: CsvConfig,
 }
 

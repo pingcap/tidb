@@ -92,7 +92,7 @@ impl NotificationClient for EtcdCommandClient {
         );
         match watcher {
             Ok(watcher) => {
-                std::thread::Builder::new()
+                tidb_goruntime::go::Builder::new()
                     .name("ttl-notify-watch".to_owned())
                     .spawn(move || {
                         let _ = done.recv();
@@ -130,7 +130,7 @@ impl NotificationClient for MockClient {
         }
         if !unsent.is_empty() {
             let ctx = ctx.clone();
-            std::thread::Builder::new()
+            tidb_goruntime::go::Builder::new()
                 .name("ttl-mock-notify".to_owned())
                 .spawn(move || {
                     for ch in unsent {

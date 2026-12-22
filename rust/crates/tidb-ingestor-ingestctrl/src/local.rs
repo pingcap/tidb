@@ -388,7 +388,7 @@ impl Backend {
         };
         add_table_split_range();
         let (cancel, cancelled) = tidb_goruntime::chan::bounded::<()>(0);
-        let refresher = std::thread::spawn(move || loop {
+        let refresher = tidb_goruntime::go::spawn_os_thread(move || loop {
             tidb_goruntime::select! {
                 recv(cancelled) -> _ => return,
                 recv(tidb_goruntime::chan::after(std::time::Duration::from_secs(TTL_SECOND) / 5)) -> _ => add_table_split_range(),
@@ -1086,7 +1086,7 @@ struct ForceTableSplitRange<'a> {
     store_ids: Vec<(u64, String)>,
     remove: sst::RemovePartitionRangeRequest,
     cancel: Option<tidb_goruntime::chan::Sender<()>>,
-    refresher: Option<std::thread::JoinHandle<()>>,
+    refresher: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl Drop for ForceTableSplitRange<'_> {

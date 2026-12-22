@@ -173,10 +173,25 @@ pub fn visit_exprs(expr: &mut Expr, f: &mut impl FnMut(&mut Expr) -> bool) {
     tidb_ast::Visitable::accept(expr, &mut walker);
 }
 
-/// [`visit_exprs`] without the mutation, over a scratch clone.
+/// [`visit_exprs`] without the mutation, over the expression in place.
 pub fn walk_exprs(expr: &Expr, f: &mut impl FnMut(&Expr) -> bool) {
-    let mut owned = expr.clone();
-    visit_exprs(&mut owned, &mut |node| f(node));
+    struct Walker<'f, F> {
+        f: &'f mut F,
+    }
+    impl<F: FnMut(&Expr) -> bool> tidb_ast::VisitorRef for Walker<'_, F> {
+        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
+            // As `visit_exprs`: stop at the QueryStmt boundary.
+            if node.is::<tidb_ast::QueryStmt>() {
+                return true;
+            }
+            node.downcast_ref::<Expr>().is_some_and(|expr| (self.f)(expr))
+        }
+        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
+            true
+        }
+    }
+    let mut walker = Walker { f };
+    tidb_ast::Visitable::accept_ref(expr, &mut walker);
 }
 
 /// Whether `expr` IS an aggregate call — Go's `*ast.AggregateFuncExpr` test.
@@ -1292,6 +1307,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         agg_funcs: &[Expr],
         group_by_items: Vec<Expression>,
         markers: &BTreeMap<MarkerKind, Vec<Column>>,
+        arg_clauses: &[super::ClauseCode],
     ) -> Result<(LogicalPlan, Vec<usize>), PlanError> {
         self.opt_flag |= flags::BUILD_KEY_INFO
             | flags::PUSH_DOWN_AGG
@@ -1315,18 +1331,27 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .then(|| self.current_block_expand.clone())
             .flatten();
 
-        let mut descriptors: Vec<AggFuncDesc> = Vec::with_capacity(agg_funcs.len());
-        let mut schema_columns: Vec<Column> = Vec::with_capacity(agg_funcs.len());
-        let mut output_names: Vec<FieldName> = Vec::with_capacity(agg_funcs.len());
+        // The aggregates, then one `firstrow()` per child column (`:366`).
+        let outputs = agg_funcs.len() + schema.columns.len();
+        let mut descriptors: Vec<AggFuncDesc> = Vec::with_capacity(outputs);
+        let mut schema_columns: Vec<Column> = Vec::with_capacity(outputs);
+        let mut output_names: Vec<FieldName> = Vec::with_capacity(outputs);
         let mut agg_index_map: Vec<usize> = Vec::with_capacity(agg_funcs.len());
         let mut all_aggs_first_row = true;
 
-        for agg in agg_funcs {
+        for (agg_index, agg) in agg_funcs.iter().enumerate() {
             let (name, args, distinct, order_by, separator) = decompose_aggregate(agg)?;
             let mut built_args = Vec::with_capacity(args.len() + usize::from(separator.is_some()));
+            // Go: "curClause is left over from an earlier clause here. An
+            // aggregate only used by HAVING or ORDER BY takes the arguments as
+            // that clause does; the output of any other aggregate is a result
+            // of the query block."
+            let arg_clause = arg_clauses.get(agg_index).copied().unwrap_or(super::ClauseCode::FieldList);
             for arg in args {
-                let (next_plan, built) =
-                    self.rewrite_aggregate_operand(plan, arg, &mut schema, &mut names, markers)?;
+                let saved = self.scalar_subquery_clause.replace(arg_clause);
+                let rewritten = self.rewrite_aggregate_operand(plan, arg, &mut schema, &mut names, markers);
+                self.scalar_subquery_clause = saved;
+                let (next_plan, built) = rewritten?;
                 plan = next_plan;
                 built_args.push(built);
             }
@@ -1356,19 +1381,19 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         digits.parse::<usize>().unwrap_or(usize::MAX),
                         digits.to_string(),
                     )),
-                    Expr::ParamMarker {
-                        value: Some(value), ..
-                    } => match value.downcast_ref::<tidb_datatype::Datum>() {
-                        Some(tidb_datatype::Datum::Int(value)) if *value >= 0 => Some((
-                            usize::try_from(*value).unwrap_or(usize::MAX),
-                            "?".to_owned(),
-                        )),
-                        Some(tidb_datatype::Datum::UInt(value)) => Some((
-                            usize::try_from(*value).unwrap_or(usize::MAX),
-                            "?".to_owned(),
-                        )),
-                        _ => None,
-                    },
+                    Expr::ParamMarker { state, .. } => state.read(|state| {
+                        match state.value.as_ref().and_then(|value| value.downcast_ref::<tidb_datatype::Datum>()) {
+                            Some(tidb_datatype::Datum::Int(value)) if *value >= 0 => Some((
+                                usize::try_from(*value).unwrap_or(usize::MAX),
+                                "?".to_owned(),
+                            )),
+                            Some(tidb_datatype::Datum::UInt(value)) => Some((
+                                usize::try_from(*value).unwrap_or(usize::MAX),
+                                "?".to_owned(),
+                            )),
+                            _ => None,
+                        }
+                    }),
                     _ => None,
                 };
                 let resolved = match position {
@@ -1385,13 +1410,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     }
                     None => item.expr.clone(),
                 };
-                let (next_plan, built) = self.rewrite_aggregate_operand(
-                    plan,
-                    &resolved,
-                    &mut schema,
-                    &mut names,
-                    markers,
-                )?;
+                // Go: the aggregate's ORDER BY items are sort keys.
+                let saved = self.scalar_subquery_clause.replace(super::ClauseCode::OrderBy);
+                let rewritten = self.rewrite_aggregate_operand(plan, &resolved, &mut schema, &mut names, markers);
+                self.scalar_subquery_clause = saved;
+                let (next_plan, built) = rewritten?;
                 plan = next_plan;
                 descriptor
                     .order_by_items
@@ -1428,7 +1451,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             )
             .map_err(|error| PlanError::internal(format!("{error}")))?;
             let mut output = column.clone();
-            output.ret_type = Some(descriptor.ret_type().clone());
+            // `firstrow` answers its argument's type: the column's own shared
+            // type, as Go's `RetTp` is the argument's `GetType()`.
+            set_ret_type(&mut output, descriptor.ret_type());
             output.index = schema_columns.len() as i64;
             schema_columns.push(output);
             output_names.push(names.get(index).cloned().unwrap_or_default());
@@ -1451,7 +1476,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 )
                 .map_err(|error| PlanError::internal(format!("{error}")))?;
                 let mut output = column.clone();
-                output.ret_type = Some(descriptor.ret_type().clone());
+                output.ret_type = Some(tidb_datatype::SharedFieldType::new(descriptor.ret_type().clone()));
                 output.index = schema_columns.len() as i64;
                 schema_columns.push(output);
                 output_names.push(full_names.get(index).cloned().unwrap_or_default());
@@ -1468,7 +1493,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 .update_not_null_flag_4_ret_type(has_group_by, all_aggs_first_row)
                 .map_err(|error| PlanError::internal(format!("{error}")))?;
             if let Some(column) = schema_columns.get_mut(index) {
-                column.ret_type = Some(descriptor.ret_type().clone());
+                set_ret_type(column, descriptor.ret_type());
             }
         }
 
@@ -1497,7 +1522,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .base
             .set_schema(Some(Schema::new(schema_columns)));
         aggregation.base.base.set_output_names(output_names);
-        Ok((LogicalPlan::Aggregation(aggregation), agg_index_map))
+        Ok((LogicalPlan::Aggregation(Box::new(aggregation)), agg_index_map))
     }
 
     /// Go `buildDistinct(child, length)` (`logical_plan_builder.go:1966`): a
@@ -1547,7 +1572,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // since the return type of first_row is not always the same as the
             // column arg of first_row." (`:1994`)
             let mut output = column.clone();
-            output.ret_type = Some(descriptor.ret_type().clone());
+            output.ret_type = Some(tidb_datatype::SharedFieldType::new(descriptor.ret_type().clone()));
             columns.push(output);
             descriptors.push(descriptor);
         }
@@ -1562,7 +1587,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         aggregation.base.set_children(vec![child]);
         aggregation.base.base.set_schema(Some(Schema::new(columns)));
         aggregation.base.base.set_output_names_shared(Some(names));
-        Ok(LogicalPlan::Aggregation(aggregation))
+        Ok(LogicalPlan::Aggregation(Box::new(aggregation)))
     }
 
     /// Go `buildSortWithCheck(ctx, p, byItems, aggMapper, windowMapper,
@@ -1655,5 +1680,13 @@ fn agg_desc_error(error: tidb_expression_aggregation::AggDescError) -> PlanError
     match error {
         tidb_expression_aggregation::AggDescError::Expr(eval) => PlanError::eval(eval),
         other => PlanError::from(tidb_terror::MysqlError::unknown(other.to_string())),
+    }
+}
+
+/// Sets `column`'s type to `ret_type`, keeping the shared handle it already
+/// holds when the type is the same (Go shares the `*FieldType`).
+fn set_ret_type(column: &mut Column, ret_type: &tidb_datatype::FieldType) {
+    if column.ret_type.as_deref() != Some(ret_type) {
+        column.ret_type = Some(tidb_datatype::SharedFieldType::new(ret_type.clone()));
     }
 }

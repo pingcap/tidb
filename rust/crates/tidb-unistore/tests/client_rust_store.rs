@@ -17,6 +17,8 @@
 //! embedded store the same way: transactions, region splits answered by the
 //! store's region errors, PD's GC-state calls, and GC lock resolution.
 
+#![recursion_limit = "256"]
+
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 
@@ -65,7 +67,7 @@ async fn scan_keys(store: &KvStore<StorePdClient>) -> Vec<Vec<u8>> {
     keys
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_client_rust_store_runs_transactions_across_region_splits() {
     let (store, cluster) = store().await;
     put_all(
@@ -153,7 +155,7 @@ async fn pds_gc_state_calls_reach_the_embedded_stores_simulator() {
     assert_eq!(stores[0].target, "store1");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn gc_lock_resolution_clears_an_abandoned_lock_through_the_embedded_store() {
     let (store, cluster) = store().await;
     put_all(&store, &[(b"k1", b"1")]).await;

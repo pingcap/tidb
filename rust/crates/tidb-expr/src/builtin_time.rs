@@ -378,7 +378,7 @@ string_class!(
             if let Expression::ScalarFunction(x) = &mut bf.args[0] {
                 // used to adjust FromUnixTime precision #Fixbug35184
                 if x.is_cast() {
-                    if let Some(ret_type) = x.ret_type.as_mut() {
+                    if let Some(ret_type) = x.ret_type.as_deref_mut() {
                         if ret_type.decimal() == 0 && ret_type.code() == FieldTypeCode::NewDecimal
                         {
                             ret_type.set_decimal(6);

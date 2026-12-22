@@ -121,31 +121,35 @@ fn test_masking_policy_reject_folded_dependencies() {
 
     // Go master f4afcbefd2: the stored syntax is checked before function
     // construction can drop a reference (NOT NULL `ifnull`, unsigned `>= 0`),
-    // and nothing is saved, so dropping `b` exposes no dependency. Go also
-    // reads `a` back masked after the drop; Rust applies no stored policy
-    // to query results yet (register: column masking, unported (3)).
+    // and nothing is saved, so dropping `b` exposes no dependency.
     struct Case {
         name: &'static str,
         columns: &'static str,
         values: &'static str,
         valid_expr: &'static str,
-        invalid: &'static [&'static str],
+        original: &'static str,
+        masked: &'static str,
+        invalid: &'static [(&'static str, u16)],
     }
+    use tidb_errno::errcode::{ErrMaskingPolicyExprInvalidColumn as INVALID, ErrUnsupportedDDLOperation as UNSUPPORTED};
     let cases = [
         Case {
             name: "not_null",
             columns: "a varchar(20) not null default '', b varchar(20) not null default ''",
             values: "'secret', 'backup'",
             valid_expr: "mask_full(a)",
+            original: "secret",
+            masked: "XXXXXX",
             invalid: &[
-                "mask_full(ifnull(a,b))",
-                "mask_full(ifnull(t_dependencies.a,t_dependencies.b))",
-                "mask_full(ifnull(test.t_dependencies.a,test.t_dependencies.b))",
-                "if(1,a,b)",
-                "case when 1 then a else b end",
-                "default(b)",
-                "concat(a, default(t_dependencies.b))",
-                "if(1,a,default(b))",
+                ("mask_full(ifnull(a,b))", INVALID),
+                ("mask_full(ifnull(t_dependencies.a,t_dependencies.b))", INVALID),
+                ("mask_full(ifnull(test.t_dependencies.a,test.t_dependencies.b))", INVALID),
+                ("if(1,a,b)", INVALID),
+                ("case when 1 then a else b end", INVALID),
+                // Go fc2f94543c: DEFAULT() is refused as syntax first.
+                ("default(b)", UNSUPPORTED),
+                ("concat(a, default(t_dependencies.b))", UNSUPPORTED),
+                ("if(1,a,default(b))", UNSUPPORTED),
             ],
         },
         Case {
@@ -153,19 +157,23 @@ fn test_masking_policy_reject_folded_dependencies() {
             columns: "a bigint unsigned not null default 0, b bigint unsigned not null default 0",
             values: "7, 9",
             valid_expr: "a",
-            invalid: &["b >= 0", "b >= default(a)", "test.t_dependencies.b >= 0"],
+            original: "7",
+            masked: "7",
+            invalid: &[("b >= 0", INVALID), ("b >= default(a)", UNSUPPORTED), ("test.t_dependencies.b >= 0", INVALID)],
         },
     ];
     let query = "select column_id, column_name, expression, status from mysql.tidb_masking_policy where policy_name='p'";
     for case in &cases {
-        for expr in case.invalid {
+        for &(expr, code) in case.invalid {
             for operation in ["create", "replace", "modify"] {
                 let name = format!("{}/{expr}/{operation}", case.name);
                 tk.must_exec("drop table if exists t_dependencies");
                 tk.must_exec(&format!("create table t_dependencies({})", case.columns));
                 tk.must_exec(&format!("insert into t_dependencies values ({})", case.values));
+                let mut result = case.original;
                 if operation != "create" {
                     tk.must_exec(&format!("create masking policy p on t_dependencies(a) as {}", case.valid_expr));
+                    result = case.masked;
                 }
                 let before = tk.must_query(query).rows().to_vec();
                 let stmt = match operation {
@@ -173,31 +181,35 @@ fn test_masking_policy_reject_folded_dependencies() {
                     "modify" => format!("alter table t_dependencies modify masking policy p set expression={expr}"),
                     _ => format!("create masking policy p on t_dependencies(a) as {expr}"),
                 };
-                tk.must_get_err_code(&stmt, tidb_errno::errcode::ErrMaskingPolicyExprInvalidColumn);
+                tk.must_get_err_code(&stmt, code);
                 assert_eq!(tk.must_query(query).rows(), before, "{name}");
                 // A schema change must not expose a saved dependency on b.
                 tk.must_exec("alter table t_dependencies drop column b");
-                assert_eq!(tk.must_query(query).rows(), before, "{name}");
+                tk.must_query("select a from t_dependencies").check([result]);
                 tk.must_exec("drop table t_dependencies");
             }
         }
     }
 
-    // Go's target references; `default(a)` and `concat(default(t_valid.A),
-    // '-', a)` need DEFAULT() in policies (register), and the masked reads
-    // need the query-time masking (register).
+    // Go's target references.
     tk.must_exec("create table t_valid(a varchar(20) not null default 'redacted', b varchar(20) not null default 'redacted')");
     tk.must_exec("insert into t_valid values ('secret', 'hidden')");
-    for expr in ["mask_full(a)", "mask_full(ifnull(a,a))", "mask_full(test.t_valid.a)", "if(1,a,a)"] {
+    for (expr, result) in [
+        ("mask_full(a)", "XXXXXX"),
+        ("mask_full(ifnull(a,a))", "XXXXXX"),
+        ("mask_full(test.t_valid.a)", "XXXXXX"),
+        ("if(1,a,a)", "secret"),
+    ] {
         tk.must_exec(&format!("create or replace masking policy p_valid on t_valid(a) as {expr}"));
+        tk.must_query("select a from t_valid").check([result]);
         tk.must_exec(&format!("alter table t_valid modify masking policy p_valid set expression={expr}"));
+        tk.must_query("select a from t_valid").check([result]);
     }
-    for expr in ["missing"] {
-        tk.must_get_err_code(
-            &format!("create masking policy p_unknown on t_valid(a) as {expr}"),
-            tidb_errno::errcode::ErrBadField,
-        );
+    for expr in ["default(a)", "concat(default(t_valid.A), '-', a)", "default(t_valid.missing)"] {
+        tk.must_get_err_code(&format!("create or replace masking policy p_valid on t_valid(a) as {expr}"), UNSUPPORTED);
+        tk.must_get_err_code(&format!("alter table t_valid modify masking policy p_valid set expression={expr}"), UNSUPPORTED);
     }
+    tk.must_get_err_code("create masking policy p_unknown on t_valid(a) as missing", tidb_errno::errcode::ErrBadField);
 }
 
 /// Go `TestMaskingPolicyDropMixedCaseDatabase`.
@@ -693,4 +705,188 @@ fn test_masking_policy_single_table_modify_column_failure_is_atomic() {
         tk.must_query("select column_name,expression from mysql.tidb_masking_policy where table_name='t_mod_atomic'").rows(),
         [["a", "MASK_FULL(`a`)"]]
     );
+}
+
+/// Go `TestMaskingPolicyUnsupportedExpressions` (fc2f94543c): DEFAULT() and
+/// sequence functions are refused as syntax by every statement that sets a
+/// policy expression, before anything resolves or evaluates them. One stack
+/// serves every case; each case rebuilds its table and sequence.
+#[test]
+fn test_masking_policy_unsupported_expressions() {
+    use tidb_errno::errcode::ErrUnsupportedDDLOperation as UNSUPPORTED;
+    // (name, existing policy, statement)
+    let operations: [(&str, bool, &str); 4] = [
+        ("create", false, "create masking policy p_masking on t_masking(c) as %s"),
+        ("create_disabled", false, "create masking policy p_masking on t_masking(c) as %s disable"),
+        ("replace", true, "create or replace masking policy p_masking on t_masking(c) as %s"),
+        ("modify", true, "alter table t_masking modify masking policy p_masking set expression=%s"),
+    ];
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = new_tk(&stack, 2400);
+    let mut observer = new_tk(&stack, 2401);
+
+    for (_, existing, sql) in operations {
+        tk.must_exec("drop table if exists t_masking");
+        tk.must_exec("create table t_masking(c bigint, b bigint default 10)");
+        if existing {
+            tk.must_exec("create masking policy p_masking on t_masking(c) as c");
+        }
+        tk.must_exec("begin");
+        tk.must_exec("insert into t_masking(c) values (7)");
+        tk.must_get_err_code(&sql.replace("%s", "default(b)"), UNSUPPORTED);
+        tk.must_exec("rollback");
+        // Go: the DDL's implicit commit happened before the refusal.
+        observer.must_query("select count(*) from test.t_masking").check(["1"]);
+    }
+
+    for (name, sql, alter) in [
+        ("create", "create masking policy p on t(c) as c", false),
+        ("modify", "alter table t modify masking policy p set expression=c+1", true),
+    ] {
+        tk.must_exec("drop table if exists t");
+        tk.must_exec("create table t(c bigint default 10)");
+        if alter {
+            tk.must_exec("create masking policy p on t(c) as c");
+        }
+        const POLICY: &str = "select policy_id, column_id, expression, status, updated_at from mysql.tidb_masking_policy where policy_name='p'";
+        let before = tk.must_query(POLICY).rows().to_vec();
+        let action = if alter {
+            tidb_model::ActionType::ACTION_ALTER_MASKING_POLICY
+        } else {
+            tidb_model::ActionType::ACTION_CREATE_MASKING_POLICY
+        };
+        let injected = Arc::new(AtomicBool::new(false));
+        // Go: "Simulate a persisted job from an older submitter that
+        // accepted DEFAULT()."
+        let hook = tidb_failpoint::enable_call_for_test(&format!("{DDL}beforeRunOneJobStep"), {
+            let injected = Arc::clone(&injected);
+            move |arg| {
+                let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
+                if job.type_ != action {
+                    return;
+                }
+                let Ok(Some(args)) = tidb_model::get_masking_policy_args(job) else { return };
+                let Some(policy) = args.read().policy.clone() else { return };
+                policy.write().expression = "DEFAULT(c)".to_owned();
+                job.fill_args(Some(args.clone()));
+                injected.store(job.encode(true).is_ok(), Ordering::Release);
+            }
+        });
+        tk.must_get_err_code(sql, UNSUPPORTED);
+        drop(hook);
+        assert!(injected.load(Ordering::Acquire), "owner_validation/{name}");
+        assert_eq!(tk.must_query(POLICY).rows(), before, "owner_validation/{name}");
+        tk.must_exec("drop table t");
+    }
+
+    for expr in [
+        "default(c)",
+        "DEFAULT(test.t_masking.c)",
+        "concat(default(t_masking.c), c)",
+        "case when 1 then c else default(c) end",
+        "nextval(s_unsupported)",
+        "NeXtVaL(test.s_unsupported)",
+        "next value for s_unsupported",
+        "ifnull(c, nextval(s_unsupported))",
+        "if(1, c, nextval(s_unsupported))",
+        "setval(s_unsupported, 50)",
+        "LaStVaL(s_unsupported)",
+        "nextval(s_missing)",
+        "`lastval`('s_unsupported')",
+    ] {
+        for (name, existing, sql) in operations {
+            tk.must_exec("drop table if exists t_masking");
+            tk.must_exec("drop sequence if exists s_unsupported");
+            tk.must_exec("create sequence s_unsupported start with 11 nocache");
+            tk.must_exec("create table t_masking(c bigint not null default 10)");
+            tk.must_exec("insert into t_masking values (7)");
+            let mut result = "7";
+            if existing {
+                tk.must_exec("create masking policy p_masking on t_masking(c) as c * 0");
+                result = "0";
+            }
+            let query = "select column_id, column_name, expression, status from mysql.tidb_masking_policy where policy_name='p_masking'";
+            let before = tk.must_query(query).rows().to_vec();
+            tk.must_get_err_code(&sql.replace("%s", expr), UNSUPPORTED);
+            assert_eq!(tk.must_query(query).rows(), before, "{expr}/{name}");
+            tk.must_query("select c from t_masking").check([result]);
+            tk.must_query("select nextval(s_unsupported)").check(["11"]);
+        }
+    }
+
+    for (n, exhausted) in [false, true].into_iter().enumerate() {
+        for (m, (name, existing, sql)) in operations.into_iter().enumerate() {
+            // Go's subtest has its own store: a session that fetched no
+            // sequence value.
+            let mut tk = new_tk(&stack, 2410 + (n * 4 + m) as u64);
+            tk.must_exec("drop table if exists t_masking");
+            tk.must_exec("drop sequence if exists s_default");
+            tk.must_exec("create sequence s_default start with 11 maxvalue 20 nocache");
+            tk.must_exec("create table t_masking(c bigint default next value for s_default)");
+            tk.must_exec("insert into t_masking values (7)");
+            let mut result = "7";
+            if existing {
+                tk.must_exec("create masking policy p_masking on t_masking(c) as c * 0 restrict on (ctas)");
+                result = "0";
+            }
+            if exhausted {
+                tk.must_query("select setval(s_default, 20)").check(["20"]);
+            }
+            let query = "select policy_id, db_name, table_name, table_id, column_name, column_id, expression, status, masking_type, restrict_on, created_at, updated_at, created_by from mysql.tidb_masking_policy where policy_name='p_masking'";
+            let before = tk.must_query(query).rows().to_vec();
+            for expr in ["default(c)", "nextval(s_default)"] {
+                tk.must_get_err_code(&sql.replace("%s", expr), UNSUPPORTED);
+                assert_eq!(tk.must_query(query).rows(), before, "sequence_default/{exhausted}/{name}/{expr}");
+                tk.must_query("select c from t_masking").check([result]);
+            }
+            tk.must_query("select lastval(s_default)").check(["<nil>"]);
+            if exhausted {
+                let error = tk.exec_to_err("select nextval(s_default)").expect("the sequence has run out");
+                assert_eq!(error.message, "Sequence 'test.s_default' has run out", "{name}");
+            } else {
+                tk.must_query("select nextval(s_default)").check(["11"]);
+            }
+        }
+    }
+
+    // Go subtest `supported_defaults_and_literals`.
+    tk.must_exec("drop sequence if exists s_default");
+    tk.must_exec("create sequence s_default start with 11 nocache");
+    tk.must_exec("create table t_default(c bigint default next value for s_default)");
+    tk.must_exec("create masking policy p_default on t_default(c) as c * 0");
+    tk.must_exec("insert into t_default values (default)");
+    tk.must_query("select c from t_default").check(["0"]);
+    tk.must_exec("alter table t_default disable masking policy p_default");
+    tk.must_query("select c from t_default").check(["11"]);
+    tk.must_query("select nextval(s_default)").check(["12"]);
+    tk.must_query("select `lastval`('s_default')").check(["12"]);
+    tk.must_get_err_code("select nextval(s_missing)", tidb_errno::errcode::ErrNoSuchTable);
+    tk.must_exec("create table t_literal(c bigint default 10)");
+    tk.must_exec("insert into t_literal values (default)");
+    tk.must_query("select c, default(c) from t_literal").check(["10 10"]);
+    tk.must_exec("create masking policy p_literal on t_literal(c) as concat('DEFAULT(c) NEXTVAL(s_default)', c)");
+    tk.must_query("select c from t_literal").check(["DEFAULT(c) NEXTVAL(s_default)10"]);
+
+    // Go subtest `expression_default`.
+    tk.must_exec("create table t_expr(c varchar(36) default (uuid()))");
+    tk.must_exec("insert into t_expr values (default)");
+    tk.must_query("select length(c), length(default(c)) from t_expr").check(["36 36"]);
+    tk.must_get_err_code("create masking policy p_expr on t_expr(c) as default(c)", UNSUPPORTED);
+    tk.must_exec("create masking policy p_expr on t_expr(c) as mask_full(c)");
+    tk.must_query("select c from t_expr").check(["X".repeat(36)]);
+
+    // Go subtest `enable_legacy/NEXTVAL(test.s_enable)`: enabling a disabled
+    // policy an older binary stored does not validate its expression again.
+    const LEGACY: &str = "NEXTVAL(test.s_enable)";
+    tk.must_exec("create sequence s_enable start with 11 nocache");
+    tk.must_exec("create table t_enable(c bigint)");
+    tk.must_exec("create masking policy p_enable on t_enable(c) as c disable");
+    // Go: "Simulate a disabled policy persisted by an older binary and
+    // refresh the policy snapshot."
+    tk.must_exec(&format!("update mysql.tidb_masking_policy set expression='{LEGACY}' where policy_name='p_enable'"));
+    tk.must_exec("alter table t_enable disable masking policy p_enable");
+    tk.must_exec("alter table t_enable enable masking policy p_enable");
+    tk.must_query("select expression, status from mysql.tidb_masking_policy where policy_name='p_enable'")
+        .check([format!("{LEGACY} ENABLED")]);
+    tk.must_query("select nextval(s_enable)").check(["11"]);
 }

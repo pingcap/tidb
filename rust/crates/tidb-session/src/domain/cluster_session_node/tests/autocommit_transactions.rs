@@ -441,6 +441,10 @@ fn an_autocommit_update_that_loses_the_race_is_retried_at_a_new_read() {
         .node_conn()
         .execute_write("INSERT INTO t (id, v) VALUES (1, 10)")
         .expect("seed");
+    // A server preloads the masking policies as it publishes the schema (Go
+    // `preloadMaskingPolicies`); this cluster has no policy table to preload
+    // from, so a first scan loads them. Load them before counting.
+    rows(&mut session, "SELECT v FROM t WHERE id = 1");
     let opened_before = cluster.opened.load(Ordering::Acquire);
     let prepared_before = cluster.prepared.load(Ordering::Acquire);
 

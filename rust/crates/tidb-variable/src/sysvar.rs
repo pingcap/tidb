@@ -1431,7 +1431,7 @@ impl SysVarDef {
             TypeFlag::Float => self.check_float(value),
             TypeFlag::Enum => self.check_enum(value),
             TypeFlag::Time => Ok(Validated {
-                value: check_time_system_var(value, &tidb_datatype::SessionTimeZone::utc())?,
+                value: check_time_system_var(value, tidb_datatype::SessionTimeZone::utc_ref())?,
                 truncated: false,
             }),
             TypeFlag::Duration => self.check_duration(value),

@@ -30,7 +30,7 @@ use crate::{DriverError, Session};
 pub(crate) struct SessionTemporaryTables {
     /// The session transaction's store; `None` for a session no node opened,
     /// whose temporary tables keep rows of their own.
-    pub(crate) txn_store: Option<Box<dyn tidb_kv::storage::TableStorage>>,
+    pub(crate) txn_store: Option<std::sync::Arc<dyn tidb_kv::storage::TableStorage>>,
     /// The temporary tables by id and kind.
     pub(crate) kinds: tidb_temptable::interceptor::TemporaryTableKinds,
     /// The same ids, for the commit's filter.
@@ -101,12 +101,12 @@ impl tidb_temptable::TemporaryTableContext for Session {
 impl Session {
     /// Go `sctx.Txn()` for the running statement: a stale read's historical
     /// store while one is active, the session transaction's otherwise.
-    pub(crate) fn transaction_store(&self) -> Option<Box<dyn tidb_kv::storage::TableStorage>> {
+    pub(crate) fn transaction_store(&self) -> Option<std::sync::Arc<dyn tidb_kv::storage::TableStorage>> {
         if let Some((_, read)) = &self.statement_snapshot {
-            return Some(read.store.clone());
+            return Some(std::sync::Arc::from(read.store.clone()));
         }
         if let Some((_, read)) = self.txn_ctx.as_ref().and_then(|ctx| ctx.stale.as_ref()) {
-            return Some(read.store.clone());
+            return Some(std::sync::Arc::from(read.store.clone()));
         }
         self.temporary.txn_store.clone()
     }
@@ -115,7 +115,7 @@ impl Session {
     /// table of the session, temporary ones included, reads and writes
     /// through.
     pub fn set_transaction_store(&mut self, store: Box<dyn tidb_kv::storage::TableStorage>) {
-        self.temporary.txn_store = Some(store);
+        self.temporary.txn_store = Some(std::sync::Arc::from(store));
     }
 
     /// Go `temptable.SessionSnapshotInterceptor(sctx, is)` over `snapshot`.

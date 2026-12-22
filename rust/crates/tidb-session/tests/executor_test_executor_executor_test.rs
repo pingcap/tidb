@@ -239,7 +239,7 @@ fn test_select_var() {
     tk.must_exec("create table t (d int)");
     tk.must_exec("insert into t values(1), (2), (1)");
     // This behavior is different from MySQL.
-    let mut result = tk.must_query("select @a, @a := d+1 from t");
+    let result = tk.must_query("select @a, @a := d+1 from t");
     result.check(["<nil> 2", "2 3", "3 2"]);
     // Test for PR #10658.
     tk.must_exec("select SQL_BIG_RESULT d from t group by d");

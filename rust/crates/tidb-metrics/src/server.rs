@@ -36,15 +36,25 @@ use std::sync::LazyLock;
 
 /// Go `pkg/metrics` label constants (`session.go:265-303`).
 pub mod labels {
+    /// Go `LblType`.
     pub const TYPE: &str = "type";
+    /// Go `LblDb`.
     pub const DB: &str = "db";
+    /// Go `LblResult`.
     pub const RESULT: &str = "result";
+    /// Go `LblSQLType`.
     pub const SQL_TYPE: &str = "sql_type";
+    /// Go `LblInTxn`.
     pub const IN_TXN: &str = "in_txn";
+    /// Go `LblVersion`.
     pub const VERSION: &str = "version";
+    /// Go `LblHash`.
     pub const HASH: &str = "hash";
+    /// Go `LblAddress`.
     pub const ADDRESS: &str = "address";
+    /// Go `LblModule`.
     pub const MODULE: &str = "module";
+    /// Go `LblResourceGroup`.
     pub const RESOURCE_GROUP: &str = "resource_group";
 
     /// Go `metrics.LblOK`.
@@ -86,8 +96,10 @@ pub static PACKET_IO_BYTES: LazyLock<IntCounterVec> = LazyLock::new(|| {
 
 /// Go `metrics.QueryDurationHistogram`: one sample per user statement
 /// (`ExecStmt.FinishExecuteStmt`) and per restricted SQL operation.
-pub static QUERY_DURATION_HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+/// Observed per statement (per command) from every worker: sharded per
+/// thread, exported as Go's histogram vector.
+pub static QUERY_DURATION_HISTOGRAM: LazyLock<tikv_client::metrics::ShardedHistogramVec> = LazyLock::new(|| {
+    register(tikv_client::metrics::ShardedHistogramVec::new(
         HistogramOpts::new(
             "tidb_server_handle_query_duration_seconds",
             "Bucketed histogram of processing time (s) of individual SQL statements.",
@@ -99,8 +111,10 @@ pub static QUERY_DURATION_HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
 
 /// Go `metrics.CommandDurationHistogram`: one sample per handled command
 /// (`clientConn.addQueryMetrics`) and per restricted SQL operation.
-pub static COMMAND_DURATION_HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+/// Observed per statement (per command) from every worker: sharded per
+/// thread, exported as Go's histogram vector.
+pub static COMMAND_DURATION_HISTOGRAM: LazyLock<tikv_client::metrics::ShardedHistogramVec> = LazyLock::new(|| {
+    register(tikv_client::metrics::ShardedHistogramVec::new(
         HistogramOpts::new(
             "tidb_server_handle_command_duration_seconds",
             "Bucketed histogram of processing time (s) of handled commands and restricted SQL operations.",
@@ -249,9 +263,12 @@ pub static HANDSHAKE_ERROR_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
     ))
 });
 
+/// The per-thread histogram the hot per-statement series use.
+pub use tikv_client::metrics::ShardedHistogram;
+
 /// Go `metrics.GetTokenDurationHistogram`.
-pub static GET_TOKEN_DURATION_SECONDS: LazyLock<Histogram> = LazyLock::new(|| {
-    register(Histogram::with_opts(
+pub static GET_TOKEN_DURATION_SECONDS: LazyLock<tikv_client::metrics::ShardedHistogram> = LazyLock::new(|| {
+    register(tikv_client::metrics::ShardedHistogram::with_opts(
         HistogramOpts::new(
             "tidb_server_get_token_duration_seconds",
             "Duration (us) for getting token, it should be small until concurrency limit is reached.",
@@ -327,9 +344,9 @@ pub static SLOW_QUERY_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     ))
 });
 
-/// Go `metrics.MaxProcs`.
-pub static MAXPROCS: LazyLock<IntGauge> = LazyLock::new(|| {
-    register(IntGauge::new(
+/// Go `metrics.MaxProcs`, which `cgmon` sets.
+pub static MAXPROCS: LazyLock<prometheus::Gauge> = LazyLock::new(|| {
+    register(prometheus::Gauge::new(
         "tidb_server_maxprocs",
         "The value of GOMAXPROCS.",
     ))
@@ -456,11 +473,11 @@ pub static RC_CHECK_TS_CONFLICT_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|
     ))
 });
 
-/// Go `metrics.MemoryLimit`.
-pub static MEMORY_QUOTA_BYTES: LazyLock<IntGauge> = LazyLock::new(|| {
-    register(IntGauge::new(
+/// Go `metrics.MemoryLimit`, which `cgmon` sets.
+pub static MEMORY_QUOTA_BYTES: LazyLock<prometheus::Gauge> = LazyLock::new(|| {
+    register(prometheus::Gauge::new(
         "tidb_server_memory_quota_bytes",
-        "Memory quota for the server, read from the configuration.",
+        "The value of memory quota bytes.",
     ))
 });
 
@@ -799,6 +816,7 @@ where
 pub static RESETTABLE_PLAN_CACHE_COUNTER_FORT_TEST: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Go `PlanCacheCounter` (`pkg/metrics`).
 pub static PLAN_CACHE_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
     register_once(
         CounterVec::new(
@@ -857,9 +875,9 @@ pub static PLAN_CACHE_INSTANCE_PLAN_NUM_COUNTER: LazyLock<GaugeVec> = LazyLock::
 });
 
 /// Go `metrics.PlanCacheProcessDuration` (1ms ~ 1.5days exponential buckets).
-pub static PLAN_CACHE_PROCESS_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
+pub static PLAN_CACHE_PROCESS_DURATION: LazyLock<tikv_client::metrics::ShardedHistogramVec> = LazyLock::new(|| {
     register_once(
-        HistogramVec::new(
+        tikv_client::metrics::ShardedHistogramVec::new(
             HistogramOpts::new(
                 "plan_cache_process_duration_seconds",
                 "Bucketed histogram of processing time (s) of plan cache operations.",

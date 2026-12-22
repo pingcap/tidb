@@ -34,11 +34,11 @@ use tidb_server_internal_column::TYPE_TIDB_VECTOR_FLOAT32;
 
 fn source_column() -> ColumnInfo {
     ColumnInfo {
-        schema: "schema".to_owned(),
-        table: "table".to_owned(),
-        org_table: "org_table".to_owned(),
-        name: "name".to_owned(),
-        org_name: "org_name".to_owned(),
+        schema: "schema".into(),
+        table: "table".into(),
+        org_table: "org_table".into(),
+        name: "name".into(),
+        org_name: "org_name".into(),
         column_length: 17,
         charset: BINARY_DEFAULT_COLLATION_ID,
         flag: 0,
@@ -94,11 +94,11 @@ fn skip_metadata_prefix(packet: &[u8]) -> usize {
 #[test]
 fn metadata_limits_only_display_and_original_column_names() {
     let mut column = source_column();
-    column.schema = "s".repeat(300);
-    column.table = "t".repeat(300);
-    column.org_table = "o".repeat(300);
-    column.name = "n".repeat(300);
-    column.org_name = "r".repeat(300);
+    column.schema = "s".repeat(300).into();
+    column.table = "t".repeat(300).into();
+    column.org_table = "o".repeat(300).into();
+    column.name = "n".repeat(300).into();
+    column.org_name = "r".repeat(300).into();
 
     let mut packet = Vec::new();
     dump_column(&mut packet, &column, &ResultEncoder::null());
@@ -128,7 +128,7 @@ fn metadata_name_limit_is_the_exact_source_byte_prefix() {
     // bytes at exactly 256, even though that cuts through the final code
     // point. The protocol field is byte-oriented and must preserve that
     // exact prefix.
-    column.name = "€".repeat(86);
+    column.name = "€".repeat(86).into();
 
     let mut packet = Vec::new();
     dump_column(&mut packet, &column, &ResultEncoder::null());

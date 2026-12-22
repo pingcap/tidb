@@ -98,7 +98,7 @@ impl ChecksumContext {
             db_name: db_name.to_owned(),
             table_name: table.name().to_owned(),
             table_id: table.table_id(),
-            partition_ids: table.meta().read().get_partition_info().map_or_else(Vec::new, |pi| {
+            partition_ids: table.read_meta().get_partition_info().map_or_else(Vec::new, |pi| {
                 pi.read().definitions.map_visible(|definition| definition.id)
             }),
             // `TableCommon::indexes` holds exactly the public ones; indexes a DDL

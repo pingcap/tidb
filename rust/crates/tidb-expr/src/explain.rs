@@ -122,7 +122,7 @@ fn append_expression_text(
                 output.truncate(end);
                 output.push_str(", dual");
             } else if name == "cast" && args.len() == 1 {
-                let result_type = function.ret_type.as_ref()?;
+                let result_type = function.ret_type.as_deref()?;
                 output.push_str(", ");
                 output.push_str(&result_type.source_string());
             }

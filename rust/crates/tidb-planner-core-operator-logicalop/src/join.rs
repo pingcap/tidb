@@ -1385,7 +1385,7 @@ fn derive_not_null(
     }
     let already_not_null = column
         .ret_type
-        .as_ref()
+        .as_deref()
         .is_some_and(|ty| ty.flags() & FieldTypeFlags::NOT_NULL != 0);
     if already_not_null {
         return None;
@@ -1486,9 +1486,6 @@ impl LogicalJoin {
     }
 }
 
-/// Go `LogicalJoin.outerJoinPropConst`'s `expression.PropConstForOuterJoin`
-/// call, with its statement side effect.
-#[must_use]
 /// Go `expression.PropagateConstant(ctx, nil, conditions...)` under the
 /// rule context.
 #[must_use]
@@ -1500,6 +1497,9 @@ pub fn propagate_constant(ctx: &super::plan_context::RuleContext<'_>, conditions
     outcome.conditions
 }
 
+/// Go `LogicalJoin.outerJoinPropConst`'s `expression.PropConstForOuterJoin`
+/// call, with its statement side effect.
+#[must_use]
 pub fn propagate_constant_for_outer_join(
     ctx: &super::plan_context::RuleContext<'_>,
     join_conditions: Vec<Expression>,

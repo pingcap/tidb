@@ -70,7 +70,7 @@ impl NodeDdlSessionPool {
     /// DDL work over a store before a serving node owns its domain. The
     /// domain runs the ordinary SQL executor; its DDL owner is not campaigned.
     pub fn for_store<S: tidb_store_driver_txn::transaction::StoreClient>(
-        opener: tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>,
+        opener: tidb_store_driver_txn::transaction::TikvStorage<S>,
         timeout: std::time::Duration,
         row_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds>,
         mock_storage: bool,
@@ -82,7 +82,7 @@ impl NodeDdlSessionPool {
     /// Go `Domain.Start(ddl.Bootstrap)`: the bootstrap owns the ordinary
     /// DDL scheduler and its system sessions before the serving node starts.
     pub(crate) fn for_bootstrap<S: tidb_store_driver_txn::transaction::StoreClient>(
-        opener: tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>,
+        opener: tidb_store_driver_txn::transaction::TikvStorage<S>,
         timeout: std::time::Duration,
     ) -> Result<Arc<Self>, String> {
         let lease = tidb_domain_core::node_config::parse_file_schema_lease(
@@ -101,7 +101,7 @@ impl NodeDdlSessionPool {
     /// serving domain exists. (Go's filter loads only the system schemas;
     /// this one loads the whole catalog.)
     pub(crate) fn for_global_var_init<S: tidb_store_driver_txn::transaction::StoreClient>(
-        opener: tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>,
+        opener: tidb_store_driver_txn::transaction::TikvStorage<S>,
         timeout: std::time::Duration,
     ) -> Result<Arc<Self>, String> {
         let lease = tidb_domain_core::node_config::parse_file_schema_lease(
@@ -112,7 +112,7 @@ impl NodeDdlSessionPool {
     }
 
     fn for_store_with_mode<S: tidb_store_driver_txn::transaction::StoreClient>(
-        opener: tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>,
+        opener: tidb_store_driver_txn::transaction::TikvStorage<S>,
         timeout: std::time::Duration,
         row_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds>,
         mock_storage: bool,

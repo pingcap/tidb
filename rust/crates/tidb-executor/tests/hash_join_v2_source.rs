@@ -458,7 +458,7 @@ fn native_hash_join_recursive_restore_source() {
     use tidb_executor_join::executor::{HashJoinV2Executor, HashJoinV2Plan};
     use tidb_expr::{
         column::Column,
-        expression::{Constant, Expression, ScalarFunction},
+        expression::{Constant, Expression},
         schema::Schema,
     };
     use tidb_exprctx::NoColumns;
@@ -731,10 +731,10 @@ fn native_hash_bucket_allocation_spill_source() {
     }
     // After merge, another overrun must fall back to cancellation, not ask
     // for a spill of table state that the probe workers already share.
-    tracker.consume(limit);
+    let _ = tracker.consume(limit);
     assert!(memory.check().is_err());
     assert!(!spill.action.is_spill_needed());
-    tracker.consume(-limit);
+    let _ = tracker.consume(-limit);
     exec.release_build_memory();
     spill.close();
     assert!(spill.action.is_finished());
@@ -2231,13 +2231,12 @@ fn check_semi_family(
     empty_output: bool,
     vectorized: bool,
 ) {
-    use tidb_ast::CiString;
     use tidb_datatype::Datum;
     use tidb_executor_join::base_join_probe::JoinFilter;
     use tidb_executor_join::JoinOtherCondition;
     use tidb_expr::{
         column::Column,
-        expression::{Constant, Expression, ScalarFunction},
+        expression::{Constant, Expression},
     };
     use tidb_exprctx::NoColumns;
     let int = FieldType::new(FieldTypeCode::LongLong);
@@ -2534,7 +2533,7 @@ fn native_hash_join_executor_lifecycle_source() {
     use tidb_executor_join::executor::{HashJoinV2Executor, HashJoinV2Plan};
     use tidb_expr::{
         column::Column,
-        expression::{Constant, Expression, ScalarFunction},
+        expression::{Constant, Expression},
         schema::Schema,
     };
     use tidb_exprctx::NoColumns;
@@ -3180,12 +3179,11 @@ fn outer_join_probe_both_build_sides_source() {
 }
 
 fn check_join_other_condition(join_type: JoinType, residual: bool, filtered: bool) {
-    use tidb_ast::CiString;
     use tidb_datatype::Datum;
     use tidb_executor_join::JoinOtherCondition;
     use tidb_expr::{
         column::Column,
-        expression::{Expression, ScalarFunction},
+        expression::Expression,
     };
     use tidb_exprctx::NoColumns;
     let int = FieldType::new(FieldTypeCode::LongLong);

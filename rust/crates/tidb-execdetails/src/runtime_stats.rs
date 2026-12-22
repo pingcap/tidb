@@ -894,7 +894,6 @@ pub struct BasicRuntimeStats {
 impl BasicRuntimeStats {
     /// Resets all counters in place for reuse on the next statement when
     /// uniquely owned.
-    #[inline]
     pub(crate) fn reset_in_place(&self) {
         self.executor_count.store(0, Ordering::Relaxed);
         self.loops.store(0, Ordering::Relaxed);
@@ -1102,7 +1101,6 @@ pub(crate) struct RuntimeStatsCollInner {
 impl RuntimeStatsCollInner {
     const INLINE_ROOT_LIMIT: usize = 8;
 
-    #[inline]
     fn get_root(&self, plan_id: i64) -> Option<&Arc<Mutex<RootRuntimeStats>>> {
         for (id, stats) in &self.fast_roots {
             if *id == plan_id {
@@ -1116,13 +1114,11 @@ impl RuntimeStatsCollInner {
         }
     }
 
-    #[inline]
     fn contains_root(&self, plan_id: i64) -> bool {
         self.fast_roots.iter().any(|(id, _)| *id == plan_id)
             || (!self.root_stats.is_empty() && self.root_stats.contains_key(&plan_id))
     }
 
-    #[inline]
     fn get_or_insert_root(&mut self, plan_id: i64) -> Arc<Mutex<RootRuntimeStats>> {
         for (id, stats) in &self.fast_roots {
             if *id == plan_id {
@@ -2884,6 +2880,12 @@ pub trait ExecutorRuntimeStatsSource: Send + Sync {
     /// Registers one executor for `plan_id` and returns its shared counters.
     fn for_executor(&self, plan_id: i64) -> Option<Arc<dyn ExecutorRuntimeStats>>;
 
+    /// Go `RuntimeStatsColl.GetCopCountAndRows`: the cop tasks and rows
+    /// recorded for `plan_id` so far.
+    fn get_cop_count_and_rows(&self, _plan_id: i64) -> (i32, i64) {
+        (0, 0)
+    }
+
     /// Go `getRuntimeInfo`'s `GetCopStats(explainID)` arm: the rows and
     /// `String()` of the coprocessor stats recorded for `plan_id`, `None`
     /// when no cop task reported for it.
@@ -2965,6 +2967,10 @@ impl ExecutorRuntimeStats for BasicRuntimeStats {
 }
 
 impl ExecutorRuntimeStatsSource for RuntimeStatsColl {
+    fn get_cop_count_and_rows(&self, plan_id: i64) -> (i32, i64) {
+        RuntimeStatsColl::get_cop_count_and_rows(self, plan_id)
+    }
+
     fn record_one_cop_task(
         &self,
         plan_id: i64,

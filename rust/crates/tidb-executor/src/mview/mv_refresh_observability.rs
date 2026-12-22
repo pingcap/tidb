@@ -265,7 +265,7 @@ fn refresh_steps_output(rows: Vec<String>) -> StmtOutput {
         .map(|(column, name)| {
             (
                 name.names.column.original.to_string(),
-                column.ret_type.clone().unwrap_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::String)),
+                column.ret_type.as_deref().map_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::String), tidb_datatype::FieldType::clone),
             )
         })
         .collect();
@@ -279,7 +279,7 @@ fn refresh_steps_output(rows: Vec<String>) -> StmtOutput {
 
 /// Go master `refreshImplementOptions`.
 #[derive(Clone, Copy, Debug, Default)]
-struct ImplementWindow {
+pub struct ImplementWindow {
     last_successful_refresh_read_tso: u64,
     target_refresh_read_tso: u64,
     mlog_retained_lower_tso: u64,
@@ -346,7 +346,6 @@ pub trait MvRefreshObservabilityExec: MvSession {
     /// this session's last statement plan (`StmtCtx.GetPlan()`), outside an
     /// EXPLAIN statement: the operator info keeps its plan ids.
     fn last_statement_analyzed_plan_rows(&mut self) -> Option<Vec<Vec<String>>> {
-        use crate::stmt_ctx_build::ResetContextOfStmt as _;
         let (plan, runtime_stats_coll, statement_memory) = {
             let info = self.process_plan_info();
             let cell = info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

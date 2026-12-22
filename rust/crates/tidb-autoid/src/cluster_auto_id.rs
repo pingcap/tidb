@@ -580,6 +580,7 @@ impl ClusterAutoIdStore {
         Self::over_key(opener, auto_random_id_key_for(db_id, table), timeout)
     }
 
+    /// A store over the meta counter at `counter_key`.
     pub fn over_key(
         opener: Arc<dyn Storage>,
         counter_key: Vec<u8>,

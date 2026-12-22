@@ -44,7 +44,8 @@ pub(crate) struct MvServiceState {
     /// The DDL handler Go's `RegisterMVService` registers on the notifier;
     /// the notifier, also built on first use, takes it from here.
     ddl_handler: (tidb_ddl_notifier::HandlerId, tidb_ddl_notifier::Handler),
-    ddl_notify_tx: Sender<()>,
+    /// Keeps `ddl_notify_rx` connected while the handler's clone comes and goes.
+    _ddl_notify_tx: Sender<()>,
     ddl_notify_rx: Receiver<()>,
     cancel: CancelFunc,
 }
@@ -53,7 +54,7 @@ pub(crate) struct MvServiceState {
 /// `do.ctx` and waiting on `do.wg`).
 pub struct MvServiceGuard {
     cancel: CancelFunc,
-    loops: Vec<std::thread::JoinHandle<()>>,
+    loops: Vec<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl Drop for MvServiceGuard {
@@ -138,7 +139,7 @@ impl Domain {
             );
             register_mv_service_sysvar_hooks(&self.global_vars, &service);
             let ddl_handler = ddl_handler.expect("RegisterMVService registers its DDL handler");
-            MvServiceState { service, ddl_handler, ddl_notify_tx, ddl_notify_rx, cancel }
+            MvServiceState { service, ddl_handler, _ddl_notify_tx: ddl_notify_tx, ddl_notify_rx, cancel }
         })
     }
 
@@ -219,8 +220,8 @@ impl MvServiceState {
 fn spawn_mv_service_loop(
     name: &'static str,
     body: impl FnOnce() + Send + 'static,
-) -> Result<std::thread::JoinHandle<()>, String> {
-    std::thread::Builder::new()
+) -> Result<tidb_goruntime::proc::JoinHandle<()>, String> {
+    tidb_goruntime::go::Builder::new()
         .name(name.to_owned())
         .spawn(move || {
             if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {

@@ -37,7 +37,7 @@ pub trait KvTablePartitionReorg {
     /// finding it. Every source record not rewritten is locked.
     fn reorg_partition_batch(
         &mut self,
-        store: &mut dyn tidb_kv::storage::TableStorage,
+        store: &dyn tidb_kv::storage::TableStorage,
         physical_id: i64,
         start: &[u8],
         end: &[u8],
@@ -50,7 +50,7 @@ pub trait KvTablePartitionReorg {
 impl KvTablePartitionReorg for TableCommon {
     fn reorg_partition_batch(
         &mut self,
-        store: &mut dyn tidb_kv::storage::TableStorage,
+        store: &dyn tidb_kv::storage::TableStorage,
         physical_id: i64,
         start: &[u8],
         end: &[u8],

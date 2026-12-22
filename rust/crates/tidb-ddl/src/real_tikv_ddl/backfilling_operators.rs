@@ -11,7 +11,7 @@ use operator::{
     TunableOperator, WithSink, WithSource,
 };
 use std::sync::atomic::{AtomicI64, AtomicUsize};
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use tidb_ddl_build::table_backfill::IngestRows;
 use tidb_ddl_ingest::backend::BackendCtx;
 use tidb_dxf_execute::Collector;
@@ -39,7 +39,7 @@ fn operator_error(error: PipelineError) -> OperatorError {
 /// job.
 pub struct ScanContext<S: StoreClient> {
     /// Go `store`.
-    pub opener: Arc<RealOptimisticTransactionOpener<S>>,
+    pub opener: Arc<TikvStorage<S>>,
     /// The scan transactions' RPC deadline.
     pub timeout: Duration,
     /// Go `sessPool` and the table codecs.
@@ -61,7 +61,7 @@ impl<S: StoreClient> ScanContext<S> {
     /// of `job`'s table for the indexes `index_ids`, through `backfiller`.
     #[must_use]
     pub fn new(
-        opener: Arc<RealOptimisticTransactionOpener<S>>,
+        opener: Arc<TikvStorage<S>>,
         timeout: Duration,
         backfiller: Arc<dyn IndexBackfiller + Send>,
         job: &tidb_model::Job,
@@ -298,9 +298,8 @@ impl Operator for TableScanTaskSource {
         let physical_id = self.physical_id;
         let (start_key, end_key) = (self.start_key.clone(), self.end_key.clone());
         let cp_op = self.cp_op.clone();
-        let handle = std::thread::Builder::new()
-            .name("table-scan-task-source".to_owned())
-            .spawn(tidb_cpuprofile::labels::inherit(move || {
+        let handle = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+            .name("table-scan-task-source".to_owned()), tidb_cpuprofile::labels::inherit(move || {
                 // Go `defer src.sink.Finish()`.
                 let result = generate_tasks(
                     &ctx,
@@ -1083,9 +1082,8 @@ impl Operator for IndexWriteResultSink {
         let ctx = Arc::clone(&self.ctx);
         let backend_ctx = self.backend_ctx.clone();
         let source = self.source.lock().unwrap().clone().expect("indexWriteResultSink source is required");
-        let handle = std::thread::Builder::new()
-            .name("index-write-result-sink".to_owned())
-            .spawn(tidb_cpuprofile::labels::inherit(move || collect_result(&ctx, backend_ctx.as_ref(), &source)))
+        let handle = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+            .name("index-write-result-sink".to_owned()), tidb_cpuprofile::labels::inherit(move || collect_result(&ctx, backend_ctx.as_ref(), &source)))
             .map_err(|error| OperatorError::new(error.to_string()))?;
         *self.err_group.lock().unwrap() = Some(handle);
         Ok(())
@@ -1241,9 +1239,8 @@ impl Operator for TempIndexScanTaskSource {
         let region_store = self.region_store.clone();
         let physical_id = self.physical_id;
         let (start_key, end_key) = (self.start_key.clone(), self.end_key.clone());
-        let handle = std::thread::Builder::new()
-            .name("temp-index-scan-task-source".to_owned())
-            .spawn(tidb_cpuprofile::labels::inherit(move || {
+        let handle = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+            .name("temp-index-scan-task-source".to_owned()), tidb_cpuprofile::labels::inherit(move || {
                 // Go `defer src.sink.Finish()`.
                 let result =
                     generate_temp_index_tasks(&ctx, &sink, region_store.as_deref(), physical_id, &start_key, &end_key);
@@ -1273,7 +1270,7 @@ impl Operator for TempIndexScanTaskSource {
 /// the reorganization and the index being merged.
 pub struct MergeContext<S: StoreClient> {
     /// Go `store`.
-    pub opener: Arc<RealOptimisticTransactionOpener<S>>,
+    pub opener: Arc<TikvStorage<S>>,
     /// The merge transactions' RPC deadline.
     pub timeout: Duration,
     /// The table codecs that merge a batch.
@@ -1482,9 +1479,8 @@ impl Operator for TempIndexResultSink {
         let ctx = Arc::clone(&self.ctx);
         let collector = Arc::clone(&self.collector);
         let source = self.source.lock().unwrap().clone().expect("tempIndexResultSink source is required");
-        let handle = std::thread::Builder::new()
-            .name("temp-index-result-sink".to_owned())
-            .spawn(tidb_cpuprofile::labels::inherit(move || {
+        let handle = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+            .name("temp-index-result-sink".to_owned()), tidb_cpuprofile::labels::inherit(move || {
                 collect_temp_index_result(&ctx, collector.as_ref(), &source)
             }))
             .map_err(|error| OperatorError::new(error.to_string()))?;

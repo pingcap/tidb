@@ -21,23 +21,18 @@
 //! come from the transcreated `tikv-client` metrics registry (constructed
 //! with Go TiDB's namespace), and the four GC-worker families Go declares in
 //! `pkg/metrics/gc_worker.go` are declared here with their source
-//! definitions. `gather_text` renders the exposition block the status
-//! server appends, and `init_dashboard_series` materializes the same
+//! definitions. They live on the same prometheus default registry as the
+//! server's own families, so `/metrics` renders them in one gather, and
+//! `init_dashboard_series` materializes the same
 //! startup series Go's bootstrap writes. Store-scoped gauges (`store`
 //! label) gain series on first real client activity, exactly like Go's.
 
 use std::sync::LazyLock;
 
-use prometheus013::TextEncoder;
-
-/// `tikv-client` pins prometheus 0.13 while this workspace serves 0.14
-/// through the status server, so this module's families live on their own
-/// 0.13 registry and the block is rendered separately and appended (see
-/// [`gather_text`]).
 /// Initializes the process-wide client-go collectors under Go TiDB's
-/// `tidb`/`tikvclient` namespace and registers them on this crate's
-/// prometheus default registry, so the status server's appended block and
-/// the client's own runtime bumps (`global_metrics()`) address the same
+/// `tidb`/`tikvclient` namespace and registers them on the prometheus
+/// default registry the status server gathers, so `/metrics` and the
+/// client's own runtime bumps (`global_metrics()`) address the same
 /// collectors.
 pub fn init_dashboard_series() {
     if !INITIALIZED.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -50,7 +45,7 @@ pub fn init_dashboard_series() {
 
 static INITIALIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn collector_counter_vec(source: &str) -> Option<prometheus013::CounterVec> {
+fn collector_counter_vec(source: &str) -> Option<prometheus::CounterVec> {
     tikv_client::metrics::global_metrics()
         .collector(source)
         .and_then(|collector| match collector {
@@ -61,7 +56,7 @@ fn collector_counter_vec(source: &str) -> Option<prometheus013::CounterVec> {
         })
 }
 
-fn collector_gauge_vec(source: &str) -> Option<prometheus013::GaugeVec> {
+fn collector_gauge_vec(source: &str) -> Option<prometheus::GaugeVec> {
     tikv_client::metrics::global_metrics()
         .collector(source)
         .and_then(|collector| match collector {
@@ -70,7 +65,7 @@ fn collector_gauge_vec(source: &str) -> Option<prometheus013::GaugeVec> {
         })
 }
 
-fn collector_counter(source: &str) -> Option<prometheus013::Counter> {
+fn collector_counter(source: &str) -> Option<prometheus::Counter> {
     tikv_client::metrics::global_metrics()
         .collector(source)
         .and_then(|collector| match collector {
@@ -80,13 +75,6 @@ fn collector_counter(source: &str) -> Option<prometheus013::Counter> {
 }
 
 /// Renders the `tidb_tikvclient_*` exposition block for the status server.
-#[must_use]
-pub fn gather_text() -> String {
-    TextEncoder::new()
-        .encode_to_string(&prometheus013::default_registry().gather())
-        .unwrap_or_default()
-}
-
 /// Charges one pessimistic-lock acquisition to the client-go registry's
 /// `TiKVPessimisticLockKeysDuration` histogram (Go `LockKeysDetail.TotalTime`
 /// feeding `tidb_tikvclient_pessimistic_lock_keys_duration`, `adapter.go:588`).

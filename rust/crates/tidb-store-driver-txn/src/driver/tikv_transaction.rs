@@ -35,7 +35,7 @@
 
 use std::sync::Arc;
 
-use tikv_client::transaction::{MutationAssertion, MutationOptions, Transaction};
+use tikv_client::transaction::Transaction;
 use crate::transaction::TikvTxn;
 use tikv_client::PdClient;
 use tikv_client::TimestampExt;
@@ -44,7 +44,6 @@ use tidb_kv::batch_getter::GetOptions;
 use crate::driver::mem_buffer::MemBufferDriver;
 use tidb_kv::StagingHandle;
 use crate::driver::tikv_mem_buffer::{TikvMemBufferBackend, TikvMemBufferError};
-use tidb_kv::key_flags::AssertionState;
 use tidb_kv::{AssertionOp, FlagsOp, Key, KeyFlags};
 use crate::driver::mem_buffer::MemBufferBackend;
 
@@ -89,32 +88,14 @@ impl From<tikv_client::Error> for TikvTransactionError {
     }
 }
 
-/// Per-mutation controls carried by one staged key, for callers that set them
-/// through the engine's mutation surface rather than through buffer flags.
-#[must_use]
-pub fn mutation_options_from_flags(flags: KeyFlags) -> MutationOptions {
-    let assertion = match flags.assertion() {
-        AssertionState::Unset => MutationAssertion::None,
-        AssertionState::Exists => MutationAssertion::Exist,
-        AssertionState::NotExists => MutationAssertion::NotExist,
-        AssertionState::Unknown => MutationAssertion::Unknown,
-    };
-    MutationOptions::default()
-        .assertion(assertion)
-        .need_constraint_check_in_prewrite(flags.has_need_constraint_check_in_prewrite())
-}
-
 /// Runs one call on a client transaction under the calling thread's span
-/// (Go's `ctx`), as [`TikvTxn::run`] does.
-pub(crate) fn run_kv_txn<'a, PdC: PdClient, F, T>(
-    kv_txn: &'a mut tikv_client::transaction::SyncTransaction<PdC>,
-    operation: impl FnOnce(&'a mut Transaction<PdC>) -> F,
-) -> tikv_client::Result<T>
-where
-    F: std::future::Future<Output = tikv_client::Result<T>> + 'a,
-{
+/// (Go's `ctx`), as [`TikvTxn::run`] does: Go's synchronous `KVTxn` call.
+pub(crate) fn run_kv_txn<PdC: PdClient, T>(
+    kv_txn: &mut tikv_client::transaction::SyncTransaction<PdC>,
+    operation: impl FnOnce(&mut Transaction<PdC>) -> tikv_client::Result<T>,
+) -> tikv_client::Result<T> {
     let span = tidb_tracing::current_span();
-    kv_txn.block_on(move |transaction| tidb_kv::rpc::trace::with_span_ctx(span, operation(transaction)))
+    kv_txn.run_blocking(move |transaction| tidb_kv::rpc::trace::with_span_ctx_blocking(span, || operation(transaction)))
 }
 
 impl<PdC: PdClient> TikvTxn<PdC> {
@@ -135,13 +116,10 @@ impl<PdC: PdClient> TikvTxn<PdC> {
     /// calling thread's span, under which a traced statement's client spans
     /// (`tikvSnapshot.get`, `tikvTxn.Commit`, ...) report
     /// ([`tidb_kv::rpc::trace::with_span_ctx`]).
-    pub fn run<'a, F, T>(
-        &'a mut self,
-        operation: impl FnOnce(&'a mut Transaction<PdC>) -> F,
-    ) -> tikv_client::Result<T>
-    where
-        F: std::future::Future<Output = tikv_client::Result<T>> + 'a,
-    {
+    pub fn run<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Transaction<PdC>) -> tikv_client::Result<T>,
+    ) -> tikv_client::Result<T> {
         run_kv_txn(&mut self.kv_txn, operation)
     }
 
@@ -182,7 +160,7 @@ impl<PdC: PdClient> TikvTxn<PdC> {
             Err(TikvMemBufferError::NotFound) => {}
             Err(error) => return Err(error.into()),
         }
-        Ok(self.run(|transaction| transaction.get(key.as_bytes().to_vec()))?)
+        Ok(self.run(|transaction| transaction.get_blocking(key.as_bytes().to_vec()))?)
     }
 
     /// Snapshot range read, as Go `Snapshot.Iter`: committed data only, with
@@ -195,7 +173,7 @@ impl<PdC: PdClient> TikvTxn<PdC> {
     ) -> Result<Vec<(Key, Vec<u8>)>, TikvTransactionError> {
         let range = start.as_bytes().to_vec()..end.as_bytes().to_vec();
         Ok(self
-            .run(|transaction| transaction.scan(range, limit))?
+            .run(|transaction| transaction.scan_blocking(range, limit))?
             .map(|pair| (Key::from(Vec::<u8>::from(pair.0)), pair.1))
             .collect())
     }
@@ -257,23 +235,20 @@ impl<PdC: PdClient> TikvTxn<PdC> {
     /// Go `txn.KVTxn.Commit(ctx)`.
     pub fn kv_commit(&mut self) -> Result<Option<u64>, TikvTransactionError> {
         let commit_details = self.commit_details.clone();
+        // client-go's `Commit` runs on the statement's goroutine: the
+        // committer runs synchronously and parks the goroutine on its sends.
         Ok(self
-            .run(move |transaction| async move {
-                match commit_details {
-                    // Go `doCommit`'s `context.WithValue(ctx,
-                    // util.CommitDetailCtxKey, &commitDetail)`.
-                    Some(slot) => {
-                        let context = tikv_client::util::context_with_commit_details(
-                            &tikv_client::trace::current_trace_context(),
-                            slot,
-                        );
-                        // The client's commit state machine is large; keep it
-                        // off the stack of the thread that blocks on it.
-                        tikv_client::trace::with_trace_context(context, Box::pin(transaction.commit()))
-                            .await
-                    }
-                    None => Box::pin(transaction.commit()).await,
+            .run(move |transaction| match commit_details {
+                // Go `doCommit`'s `context.WithValue(ctx,
+                // util.CommitDetailCtxKey, &commitDetail)`.
+                Some(slot) => {
+                    let context = tikv_client::util::context_with_commit_details(
+                        &tikv_client::trace::current_trace_context(),
+                        slot,
+                    );
+                    tikv_client::trace::with_trace_context_blocking(context, || transaction.commit_blocking())
                 }
+                None => transaction.commit_blocking(),
             })?
             .map(|timestamp| timestamp.version()))
     }
@@ -285,7 +260,11 @@ impl<PdC: PdClient> TikvTxn<PdC> {
     /// way client-go does. Callers that do not know which they hold should use
     /// [`Self::kv_finish_without_writes`].
     pub fn kv_rollback(&mut self) -> Result<(), TikvTransactionError> {
-        self.run(|transaction| transaction.rollback())?;
+        // Go `KVTxn.Rollback` with no committer sends nothing.
+        if let Some(result) = self.kv_txn.inner_mut().rollback_without_committer() {
+            return Ok(result?);
+        }
+        self.run(|transaction| transaction.rollback_blocking())?;
         Ok(())
     }
 
@@ -391,7 +370,7 @@ impl<PdC: PdClient> TikvTxn<PdC> {
     /// Reads one key under a statement-time pessimistic lock, as Go
     /// `KVTxn.LockKeys` followed by the read for `SELECT ... FOR UPDATE`.
     pub fn get_for_update(&mut self, key: &Key) -> Result<Option<Vec<u8>>, TikvTransactionError> {
-        Ok(self.run(|transaction| transaction.get_for_update(key.as_bytes().to_vec()))?)
+        Ok(self.run(|transaction| transaction.get_for_update_blocking(key.as_bytes().to_vec()))?)
     }
 
     /// Reads several keys under statement-time pessimistic locks.
@@ -401,7 +380,7 @@ impl<PdC: PdClient> TikvTxn<PdC> {
     ) -> Result<Vec<(Key, Vec<u8>)>, TikvTransactionError> {
         Ok(self
             .run(|transaction| {
-                transaction.batch_get_for_update(keys.iter().map(|key| key.as_bytes().to_vec()))
+                transaction.batch_get_for_update_blocking(keys.iter().map(|key| key.as_bytes().to_vec()))
             })?
             .into_iter()
             .map(|pair| (Key::from(Vec::<u8>::from(pair.0)), pair.1))
@@ -461,20 +440,20 @@ impl<PdC: PdClient> TikvTxn<PdC> {
     /// already holds that are still wanted. This is the facade's
     /// `advance_for_update_ts`.
     pub fn retry_statement_locking(&mut self) -> Result<(), TikvTransactionError> {
-        self.run(|transaction| transaction.retry_aggressive_locking())?;
+        self.run(|transaction| transaction.retry_aggressive_locking_blocking())?;
         Ok(())
     }
 
     /// Rolls the statement back, releasing the locks it took and nothing else.
     /// This is the facade's `release_statement_locks`/`pessimistic_rollback`.
     pub fn cancel_statement_locking(&mut self) -> Result<(), TikvTransactionError> {
-        self.run(|transaction| transaction.cancel_aggressive_locking())?;
+        self.run(|transaction| transaction.cancel_aggressive_locking_blocking())?;
         Ok(())
     }
 
     /// Closes the statement scope, keeping its locks for the transaction.
     pub fn done_statement_locking(&mut self) -> Result<(), TikvTransactionError> {
-        self.run(|transaction| transaction.done_aggressive_locking())?;
+        self.run(|transaction| transaction.done_aggressive_locking_blocking())?;
         Ok(())
     }
 }
@@ -505,40 +484,6 @@ impl<PdC: PdClient> TikvTxn<PdC> {
             .ok()
     }
 
-    /// Returns staged mutation count and encoded bytes without cloning values.
-    pub fn staged_stats(&self) -> (usize, usize) {
-        let memdb = self.kv_txn.inner().get_mem_buffer_readonly();
-        let mut count = 0usize;
-        let mut bytes = 0usize;
-        let mut iterator = memdb.iter(None, None);
-        while iterator.valid() {
-            count += 1;
-            bytes =
-                bytes.saturating_add(iterator.key().len().saturating_add(iterator.value().len()));
-            if iterator.next().is_err() {
-                break;
-            }
-        }
-        (count, bytes)
-    }
-
-    /// Every key this transaction has staged, with its value, in key order.
-    /// An empty value is a deletion tombstone.
-    pub fn staged_entries(&self) -> Vec<(Key, Vec<u8>)> {
-        let memdb = self.kv_txn.inner().get_mem_buffer_readonly();
-        let mut entries = Vec::new();
-        let mut iterator = memdb.iter(None, None);
-        while iterator.valid() {
-            entries.push((
-                Key::from(iterator.key().to_vec()),
-                iterator.value().to_vec(),
-            ));
-            if iterator.next().is_err() {
-                break;
-            }
-        }
-        entries
-    }
 }
 
 /// One statement's pessimistic lock acquisition, as Go builds it.
@@ -585,11 +530,7 @@ impl<PdC: PdClient> TikvTxn<PdC> {
         }
         context.lock_expired = lock_expired;
         let raw: Vec<Vec<u8>> = keys.iter().map(|key| key.as_bytes().to_vec()).collect();
-        self.run(|transaction| {
-            let context = &mut context;
-            let raw = raw.clone();
-            async move { transaction.lock_keys_with_context(context, raw).await }
-        })?;
+        self.run(|transaction| transaction.lock_keys_with_context_blocking(&mut context, raw.clone()))?;
         let values = if return_values {
             keys.iter()
                 .map(|key| {

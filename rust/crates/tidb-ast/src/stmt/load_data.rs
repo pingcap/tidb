@@ -284,10 +284,37 @@ impl crate::Visitable for LoadDataOnDuplicate {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Error => {}
+            Self::Replace => {}
+            Self::Ignore => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for ColumnOrUserVar {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Column(field_0) => {
+                let _ = field_0;
+            }
+            Self::UserVar(field_0) => {
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -318,6 +345,21 @@ impl crate::Visitable for LoadDataOption {
         let _ = value;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { name, value } = self;
+        if let Some(value) = value.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        let _ = name;
+        let _ = value;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for LoadDataFields {
@@ -341,10 +383,44 @@ impl crate::Visitable for LoadDataFields {
         let _ = null_optionally_enclosed;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            terminated,
+            enclosed,
+            optionally_enclosed,
+            escaped,
+            defined_null_by,
+            null_optionally_enclosed,
+        } = self;
+        let _ = terminated;
+        let _ = enclosed;
+        let _ = optionally_enclosed;
+        let _ = escaped;
+        let _ = defined_null_by;
+        let _ = null_optionally_enclosed;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for LoadDataLines {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            starting,
+            terminated,
+        } = self;
+        let _ = starting;
+        let _ = terminated;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -399,6 +475,65 @@ impl crate::Visitable for LoadDataStmt {
         }
         for value in options.iter_mut() {
             if !crate::Visitable::accept(value, visitor) {
+                return false;
+            }
+        }
+        let _ = low_priority;
+        let _ = local;
+        let _ = path;
+        let _ = format;
+        let _ = on_duplicate;
+        let _ = table;
+        let _ = charset;
+        let _ = fields;
+        let _ = lines;
+        let _ = ignore_lines;
+        let _ = columns_and_user_vars;
+        let _ = column_assignments;
+        let _ = options;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            low_priority,
+            local,
+            path,
+            format,
+            on_duplicate,
+            table,
+            charset,
+            fields,
+            lines,
+            ignore_lines,
+            columns_and_user_vars,
+            column_assignments,
+            options,
+        } = self;
+        if !crate::Visitable::accept_ref(on_duplicate, visitor) {
+            return false;
+        }
+        if !crate::Visitable::accept_ref(fields, visitor) {
+            return false;
+        }
+        if !crate::Visitable::accept_ref(lines, visitor) {
+            return false;
+        }
+        for value in columns_and_user_vars.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        for value in column_assignments.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        for value in options.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
                 return false;
             }
         }

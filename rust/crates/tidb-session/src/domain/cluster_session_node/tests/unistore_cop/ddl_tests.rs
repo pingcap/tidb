@@ -761,12 +761,8 @@ fn ddl_after_loaded_statistics_matches_go() {
         let mut snapshot = (*stack.factory.stats().load()).clone();
         let table = snapshot.get(&table_id).unwrap().loaded().unwrap();
         let table = table.copy_as(tidb_stats::CopyIntent::AllDataWritable);
-        for column in table.hist_coll.stable_columns() {
-            column.write().unwrap().drop_unnecessary_data();
-        }
-        for index in table.hist_coll.stable_indices() {
-            index.write().unwrap().evict_all_stats();
-        }
+        table.hist_coll.update_columns(|column| column.drop_unnecessary_data());
+        table.hist_coll.update_indices(|index| index.evict_all_stats());
         snapshot.insert(
             table_id,
             tidb_stats_handle_syncload::stats_watch::TableStatsState::Loaded(Arc::new(table)),
@@ -794,8 +790,6 @@ fn ddl_after_loaded_statistics_matches_go() {
                 .hist_coll
                 .get_column(1)
                 .unwrap()
-                .read()
-                .unwrap()
                 .stats_loaded_status
                 .is_full_load(),
             "column payload must reload after catalog refresh"
@@ -804,8 +798,6 @@ fn ddl_after_loaded_statistics_matches_go() {
             table
                 .hist_coll
                 .get_index(1)
-                .unwrap()
-                .read()
                 .unwrap()
                 .stats_loaded_status
                 .is_full_load(),
@@ -3864,7 +3856,7 @@ fn result_columns_keep_the_names_the_query_wrote() {
             .fields()
             .expect("fields")
             .into_iter()
-            .map(|field| field.name)
+            .map(|field| field.name.to_string())
             .collect();
         let _ = source.next_batch(8);
         columns
@@ -5672,7 +5664,7 @@ fn truncate_table_runs_as_a_persisted_job_like_go() {
 #[test]
 fn a_storage_sessions_tables_carry_the_nodes_coprocessor_client() {
     let (stack, _users) = cop_backed_stack();
-    let mut opened = stack
+    let opened = stack
         .factory
         .open_storage_session(141)
         .expect("storage session");
@@ -6388,7 +6380,6 @@ fn a_sync_load_reads_an_evicted_column_on_the_domains_sessions_as_go() {
     let table = stats.get(table_id).unwrap();
     assert!(!table.column_load_needed(v_column, true).1);
     let column = table.hist_coll.get_column(v_column).unwrap();
-    let column = column.read().unwrap();
     assert!(column.stats_loaded_status.is_full_load());
     // ANALYZE v2 keeps the three values in the TopN, no bucket left over.
     assert_eq!(column.top_n.as_ref().map(|top_n| top_n.num()), Some(3));
@@ -6455,7 +6446,6 @@ fn a_sync_load_fails_under_the_read_failpoints_then_loads() {
         let table = stats.get(table_id).unwrap();
         assert!(!table.column_load_needed(c_column, true).1, "{path}");
         let column = table.hist_coll.get_column(c_column).unwrap();
-        let column = column.read().unwrap();
         assert!(column.histogram.len() + column.top_n.as_ref().map_or(0, |top_n| top_n.num()) > 0);
     }
 }
@@ -6540,7 +6530,6 @@ fn table_sizes_are_read_per_statement_not_from_a_process_cache() {
 #[test]
 fn a_ttl_session_reports_its_last_statements_affected_rows() {
     use tidb_ttl::session::Session as _;
-    use tidb_ttl_ttlworker::SessionVars as _;
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
     let mut session = stack.factory.open_session(session_context(81)).expect("session opens");
@@ -6701,7 +6690,6 @@ fn ttl_job_manager_runs_scheduled_and_triggered_jobs_like_go() {
     let sources: Arc<tidb_goruntime::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sources);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
-        use tikv_client::proto::kvrpcpb;
         if let Some(request) = request.as_any().downcast_ref::<tikv_client::proto::kvrpcpb::PrewriteRequest>() {
             recorded
                 .lock()

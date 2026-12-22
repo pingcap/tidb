@@ -406,7 +406,6 @@ fn query(
     outcome
 }
 
-#[inline]
 fn append_key_array(
     output: &mut ByteRow<'_>,
     row: usize,
@@ -451,7 +450,6 @@ enum PredicateStringCells<'a> {
 }
 
 impl PredicateStringCells<'_> {
-    #[inline]
     fn bytes(&self, row: usize) -> Option<&[u8]> {
         match self {
             Self::Literal(value) => *value,

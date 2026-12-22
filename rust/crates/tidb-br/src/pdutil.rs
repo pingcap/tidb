@@ -321,9 +321,8 @@ impl PdController {
         let this = Arc::clone(self);
         let ctx = ctx.clone();
         let removed_names = removed.clone();
-        std::thread::Builder::new()
-            .name("br-pause-schedulers".into())
-            .spawn(move || {
+        tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+            .name("br-pause-schedulers".into()), move || {
                 let tick = tidb_goruntime::chan::tick(this.ttl_of_pausing() / 3);
                 loop {
                     tidb_goruntime::select! {
@@ -770,7 +769,7 @@ impl LabelRuleClient for pd_http::Client {
 /// deletion (Go `cancel(); <-done`).
 pub struct PausedSchedulers {
     cancel: Option<tidb_gocontext::CancelFunc>,
-    done: Option<std::thread::JoinHandle<()>>,
+    done: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl Drop for PausedSchedulers {
@@ -817,7 +816,7 @@ fn pause_scheduler_by_key_range_with_ttl(
     pd_http_cli: Arc<dyn LabelRuleClient>,
     key_ranges: &[(Vec<u8>, Vec<u8>)],
     ttl: Duration,
-) -> std::result::Result<(Option<std::thread::JoinHandle<()>>, String), String> {
+) -> std::result::Result<(Option<tidb_goruntime::proc::JoinHandle<()>>, String), String> {
     if key_ranges.is_empty() || key_ranges[0].0.is_empty() {
         return Ok((None, String::new()));
     }
@@ -838,9 +837,8 @@ fn pause_scheduler_by_key_range_with_ttl(
     pd_http_cli.set_region_label_rule(&rule)?;
     let id = rule.id.clone();
     let ctx = ctx.clone();
-    let handle = std::thread::Builder::new()
-        .name("br-pause-key-range".into())
-        .spawn(move || {
+    let handle = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+        .name("br-pause-key-range".into()), move || {
             while !ctx.sleep(ttl / 3) {
                 if let Err(err) = pd_http_cli.set_region_label_rule(&rule) {
                     tidb_log::warn(

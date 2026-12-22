@@ -31,122 +31,109 @@ use tidb_planner_core_operator_logicalop::fold::{fold_owned, Descend, OwnedRewri
 use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
 use tidb_planner_core_operator_logicalop::LogicalPlan;
 
+/// Go `replace map[string]*expression.Column`, keyed by `HashCode()`: the
+/// column's cached code, which a column keeps after its unique id changes,
+/// so it is not the unique id.
 type ColumnReplacements = BTreeMap<Vec<u8>, Column>;
 
 fn column_key(column: &Column) -> Vec<u8> {
-    let mut column = column.clone();
-    column.hash_code().to_vec()
+    column.hash_code_bytes()
 }
 
-fn resolve_column(origin: &Column, replace: &ColumnReplacements) -> (Column, bool) {
-    let Some(replacement) = replace.get(&column_key(origin)) else {
-        return (origin.clone(), false);
+/// `replace`'s entry for `column`, looked up without building its key.
+fn replacement_of<'r>(column: &Column, replace: &'r ColumnReplacements) -> Option<&'r Column> {
+    let mut buffer = [0; 9];
+    replace.get(column.hash_code_in(&mut buffer))
+}
+
+/// Go `ResolveColumnAndReplace`: replaces `column` in place, keeping its own
+/// type and IN-operand mark; whether it was replaced.
+fn resolve_column(column: &mut Column, replace: &ColumnReplacements) -> bool {
+    let Some(replacement) = replacement_of(column, replace) else {
+        return false;
     };
-    let mut replacement = replacement.clone();
-    replacement.ret_type.clone_from(&origin.ret_type);
-    replacement.in_operand = origin.in_operand;
-    (replacement, true)
+    let ret_type = column.ret_type.take();
+    let in_operand = column.in_operand;
+    *column = replacement.clone();
+    column.ret_type = ret_type;
+    column.in_operand = in_operand;
+    true
 }
 
-fn resolve_expression(origin: &Expression, replace: &ColumnReplacements) -> (Expression, bool) {
-    match origin {
-        Expression::Column(column) => {
-            let (column, changed) = resolve_column(column, replace);
-            (Expression::Column(column), changed)
-        }
-        Expression::CorrelatedColumn(correlated) => {
-            let mut correlated = correlated.clone();
-            let (column, changed) = resolve_column(&correlated.column, replace);
-            correlated.column = column;
-            (Expression::CorrelatedColumn(correlated), changed)
-        }
-        Expression::ScalarFunction(function) => {
-            let mut function = function.clone();
-            let mut changed = false;
-            function.args = function
-                .args
-                .into_iter()
-                .map(|argument| {
-                    let (argument, argument_changed) = resolve_expression(&argument, replace);
-                    changed |= argument_changed;
-                    argument
-                })
-                .collect();
-            if changed {
-                function.invalidate_cached_arguments();
-            }
-            (Expression::ScalarFunction(function), changed)
-        }
-        Expression::Constant(constant) => (Expression::Constant(constant.clone()), false),
-        Expression::ScalarSubQuery(subquery) => (Expression::ScalarSubQuery(subquery.clone()), false),
+/// Go `ResolveExprAndReplace`, in place; whether anything was replaced.
+fn resolve_expression(expression: &mut Expression, replace: &ColumnReplacements) -> bool {
+    match expression {
+        Expression::Column(column) => resolve_column(column, replace),
+        Expression::CorrelatedColumn(correlated) => resolve_column(&mut correlated.column, replace),
+        Expression::ScalarFunction(function) => resolve_scalar_function(function, replace),
+        Expression::Constant(_) | Expression::ScalarSubQuery(_) => false,
     }
 }
 
-fn resolve_scalar_function(
-    function: ScalarFunction,
-    replace: &ColumnReplacements,
-) -> ScalarFunction {
-    let (Expression::ScalarFunction(function), _) =
-        resolve_expression(&Expression::ScalarFunction(function), replace)
-    else {
-        unreachable!("a scalar function remains a scalar function")
-    };
-    function
+fn resolve_scalar_function(function: &mut ScalarFunction, replace: &ColumnReplacements) -> bool {
+    let mut changed = false;
+    for argument in &mut function.args {
+        changed |= resolve_expression(argument, replace);
+    }
+    if changed {
+        function.invalidate_cached_arguments();
+    }
+    changed
 }
 
 fn replace_operator_expressions(plan: &mut LogicalPlan, replace: &ColumnReplacements) {
     match plan {
         LogicalPlan::Selection(selection) => {
             for expression in &mut selection.conditions {
-                *expression = resolve_expression(expression, replace).0;
+                resolve_expression(expression, replace);
             }
         }
         LogicalPlan::Projection(projection) => {
             for expression in &mut projection.exprs {
-                *expression = resolve_expression(expression, replace).0;
+                resolve_expression(expression, replace);
             }
         }
         LogicalPlan::Join(join) => replace_join_expressions(join, replace),
         LogicalPlan::Apply(apply) => {
             replace_join_expressions(&mut apply.join, replace);
             for correlated in &mut apply.cor_cols {
-                correlated.column = resolve_column(&correlated.column, replace).0;
+                resolve_column(&mut correlated.column, replace);
             }
         }
         LogicalPlan::Aggregation(aggregation) => {
             for function in &mut aggregation.agg_funcs {
                 for argument in &mut function.base.args {
-                    *argument = resolve_expression(argument, replace).0;
+                    resolve_expression(argument, replace);
                 }
                 for item in &mut function.order_by_items {
-                    item.expr = resolve_expression(&item.expr, replace).0;
+                    resolve_expression(&mut item.expr, replace);
                 }
             }
             for expression in &mut aggregation.group_by_items {
-                *expression = resolve_expression(expression, replace).0;
+                resolve_expression(expression, replace);
             }
         }
         LogicalPlan::Sort(sort) => {
             for item in &mut sort.by_items {
-                item.expr = resolve_expression(&item.expr, replace).0;
+                resolve_expression(&mut item.expr, replace);
             }
         }
         LogicalPlan::TopN(topn) => {
             for item in &mut topn.by_items {
-                item.expr = resolve_expression(&item.expr, replace).0;
+                resolve_expression(&mut item.expr, replace);
             }
         }
         LogicalPlan::Window(window) => {
             for descriptor in &mut window.window_func_descs {
                 for argument in &mut descriptor.base.args {
-                    *argument = resolve_expression(argument, replace).0;
+                    resolve_expression(argument, replace);
                 }
             }
             for item in &mut window.partition_by {
-                item.col = resolve_column(&item.col, replace).0;
+                resolve_column(&mut item.col, replace);
             }
             for item in &mut window.order_by {
-                item.col = resolve_column(&item.col, replace).0;
+                resolve_column(&mut item.col, replace);
             }
             if let Some(frame) = &mut window.frame {
                 for bound in [frame.start.as_mut(), frame.end.as_mut()]
@@ -154,10 +141,10 @@ fn replace_operator_expressions(plan: &mut LogicalPlan, replace: &ColumnReplacem
                     .flatten()
                 {
                     for expression in &mut bound.calc_funcs {
-                        *expression = resolve_expression(expression, replace).0;
+                        resolve_expression(expression, replace);
                     }
                     for expression in &mut bound.compare_cols {
-                        *expression = resolve_expression(expression, replace).0;
+                        resolve_expression(expression, replace);
                     }
                 }
             }
@@ -187,7 +174,7 @@ fn replace_operator_expressions(plan: &mut LogicalPlan, replace: &ColumnReplacem
 
 fn replace_join_expressions(join: &mut tidb_planner_core_operator_logicalop::LogicalJoin, replace: &ColumnReplacements) {
     for condition in &mut join.equal_conditions {
-        *condition = resolve_scalar_function(condition.clone(), replace);
+        resolve_scalar_function(condition, replace);
     }
     for expressions in [
         &mut join.left_conditions,
@@ -195,17 +182,24 @@ fn replace_join_expressions(join: &mut tidb_planner_core_operator_logicalop::Log
         &mut join.other_conditions,
     ] {
         for expression in expressions {
-            *expression = resolve_expression(expression, replace).0;
+            resolve_expression(expression, replace);
         }
     }
 }
 
 fn replace_schema_columns(plan: &mut LogicalPlan, replace: &ColumnReplacements) {
-    let Some(mut schema) = plan.base().base.schema().cloned() else {
+    // Copy the shared schema only when one of its columns is replaced.
+    let Some(mut schema) = plan
+        .base()
+        .base
+        .schema()
+        .filter(|schema| schema.columns.iter().any(|column| replacement_of(column, replace).is_some()))
+        .cloned()
+    else {
         return;
     };
     for column in &mut schema.columns {
-        *column = resolve_column(column, replace).0;
+        resolve_column(column, replace);
     }
     plan.base_mut().base.set_schema(Some(schema));
 }
@@ -269,11 +263,11 @@ fn apply_schema(plan: &LogicalPlan, join_type: LogicalJoinType) -> Option<Schema
 
 fn expression_type_mut(expression: &mut Expression) -> Option<&mut tidb_datatype::FieldType> {
     match expression {
-        Expression::Column(column) => column.ret_type.as_mut(),
-        Expression::Constant(constant) => constant.ret_type.as_mut(),
-        Expression::CorrelatedColumn(correlated) => correlated.column.ret_type.as_mut(),
-        Expression::ScalarFunction(function) => function.ret_type.as_mut(),
-        Expression::ScalarSubQuery(subquery) => subquery.constant.ret_type.as_mut(),
+        Expression::Column(column) => column.ret_type.as_deref_mut(),
+        Expression::Constant(constant) => constant.ret_type.as_deref_mut(),
+        Expression::CorrelatedColumn(correlated) => correlated.column.ret_type.as_deref_mut(),
+        Expression::ScalarFunction(function) => function.ret_type.as_deref_mut(),
+        Expression::ScalarSubQuery(subquery) => subquery.constant.ret_type.as_deref_mut(),
     }
 }
 
@@ -377,10 +371,10 @@ impl OwnedRewrite for ProjectionRewrite<'_> {
             ] => can_eliminate,
             LogicalPlan::CTE(_) => unreachable!("CTE stopped above"),
         };
-        Descend::Children(vec![child_flag; node.children().len()])
+        Descend::Children(tidb_planner_core_operator_logicalop::fold::Downs::from_elem(child_flag, node.children().len()))
     }
 
-    fn ascend(&mut self, mut node: LogicalPlan, _child_ups: Vec<()>) -> (LogicalPlan, ()) {
+    fn ascend(&mut self, mut node: LogicalPlan, _child_ups: tidb_planner_core_operator_logicalop::fold::Ups<()>) -> (LogicalPlan, ()) {
         let can_eliminate = self
             .can_eliminate
             .pop()
@@ -396,7 +390,7 @@ impl OwnedRewrite for ProjectionRewrite<'_> {
         replace_operator_expressions(&mut node, &self.replace);
 
         if let LogicalPlan::Projection(projection) = node {
-            let mut projection = merge_adjacent_projections(projection, self.builder);
+            let mut projection = merge_adjacent_projections(*projection, self.builder);
             if can_eliminate && projection.can_be_eliminated_loose() {
                 if let Some(schema) = projection.base.base.schema() {
                     for (column, expression) in schema.columns.iter().zip(projection.exprs.iter()) {
@@ -410,7 +404,7 @@ impl OwnedRewrite for ProjectionRewrite<'_> {
                     return (child, ());
                 }
             }
-            return (LogicalPlan::Projection(projection), ());
+            return (LogicalPlan::Projection(Box::new(projection)), ());
         }
         (node, ())
     }
@@ -477,16 +471,16 @@ mod tests {
     }
 
     fn dual(id: i32, output: i64) -> LogicalPlan {
-        LogicalPlan::TableDual(LogicalTableDual::new(
+        LogicalPlan::TableDual(Box::new(LogicalTableDual::new(
             base(id, LogicalTableDual::TYPE, &[output]),
             1,
-        ))
+        )))
     }
 
     fn projection(id: i32, output: i64, expression: Expression, child: LogicalPlan) -> LogicalPlan {
         let mut base = base(id, LogicalProjection::TYPE, &[output]);
         base.set_children(vec![child]);
-        LogicalPlan::Projection(LogicalProjection::new(base, vec![expression]))
+        LogicalPlan::Projection(Box::new(LogicalProjection::new(base, vec![expression])))
     }
 
     #[test]
@@ -494,11 +488,11 @@ mod tests {
         let child = projection(2, 2, Expression::Column(column(1)), dual(1, 1));
         let mut aggregate_base = base(3, LogicalAggregation::TYPE, &[2]);
         aggregate_base.set_children(vec![child]);
-        let aggregate = LogicalPlan::Aggregation(LogicalAggregation::new(
+        let aggregate = LogicalPlan::Aggregation(Box::new(LogicalAggregation::new(
             aggregate_base,
             Vec::new(),
             vec![Expression::Column(column(2))],
-        ));
+        )));
 
         let LogicalPlan::Aggregation(aggregate) =
             eliminate_projections(aggregate, &crate::rule::rule_tests::TEST_BUILDER)
@@ -524,7 +518,7 @@ mod tests {
         let child = projection(2, 2, Expression::Column(column(1)), dual(1, 1));
         let mut union_base = base(3, LogicalUnionAll::TYPE, &[2]);
         union_base.set_children(vec![child]);
-        let union = LogicalPlan::UnionAll(LogicalUnionAll::new(union_base));
+        let union = LogicalPlan::UnionAll(Box::new(LogicalUnionAll::new(union_base)));
 
         let LogicalPlan::UnionAll(union) =
             eliminate_projections(union, &crate::rule::rule_tests::TEST_BUILDER)
@@ -580,10 +574,10 @@ mod apply_schema_tests {
     use super::apply_schema;
 
     fn childless_join(join_type: LogicalJoinType) -> LogicalPlan {
-        LogicalPlan::Join(LogicalJoin::new(
+        LogicalPlan::Join(Box::new(LogicalJoin::new(
             BaseLogicalPlan::with_id(1, "Join", 0),
             join_type,
-        ))
+        )))
     }
 
     #[test]
@@ -600,16 +594,16 @@ mod apply_schema_tests {
     fn two_schemaless_children_merge_to_no_schema_like_go() {
         let mut base = BaseLogicalPlan::with_id(1, "Join", 0);
         base.set_children(vec![
-            LogicalPlan::TableDual(LogicalTableDual {
+            LogicalPlan::TableDual(Box::new(LogicalTableDual {
                 base: BaseLogicalPlan::with_id(2, "TableDual", 0),
                 row_count: 0,
-            }),
-            LogicalPlan::TableDual(LogicalTableDual {
+            })),
+            LogicalPlan::TableDual(Box::new(LogicalTableDual {
                 base: BaseLogicalPlan::with_id(3, "TableDual", 0),
                 row_count: 0,
-            }),
+            })),
         ]);
-        let plan = LogicalPlan::Join(LogicalJoin::new(base, LogicalJoinType::Inner));
+        let plan = LogicalPlan::Join(Box::new(LogicalJoin::new(base, LogicalJoinType::Inner)));
         // Go indexes both children, then `MergeSchema(nil, nil)` returns nil.
         assert!(apply_schema(&plan, LogicalJoinType::Inner).is_none());
     }

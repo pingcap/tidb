@@ -59,6 +59,10 @@ const SPIN_STEPS: u32 = 7;
 const NONE: usize = usize::MAX;
 /// The select's default case (or its timeout) won.
 const DEFAULT: usize = usize::MAX - 1;
+/// The case of a lone send or receive's sudog (not a select's): queued on
+/// one channel only, with no deadline, so the side that pops it owns it
+/// without the `selected` arbitration (one CAS per hand-off saved).
+const LONE: usize = usize::MAX - 2;
 
 thread_local! {
     static WAITERS: std::cell::RefCell<Vec<Arc<Waiter>>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -91,9 +95,13 @@ impl Waiter {
         Arc::new(Self { selected: AtomicUsize::new(NONE), done: AtomicBool::new(false), waker: UnsafeCell::new(None) })
     }
 
-    /// A waiter from this thread's cache (Go's per-P `sudogcache`), set to
-    /// wake the caller.
+    /// A waiter set to wake the caller: on a goroutine its own (kept across
+    /// its waits, already holding its waker: a goroutine waits on one thing
+    /// at a time), else from this thread's cache (Go's per-P `sudogcache`).
     fn take() -> Arc<Self> {
+        if let Some(waiter) = crate::proc::take_goroutine_waiter() {
+            return waiter;
+        }
         let waiter = WAITERS.with(|cache| cache.borrow_mut().pop()).unwrap_or_else(Self::new);
         crate::proc::with_current_waker(|current| {
             // SAFETY: the waiter is this thread's alone (fresh or cached):
@@ -111,14 +119,20 @@ impl Waiter {
         if Arc::strong_count(&self) != 1 {
             return;
         }
+        // Pairs with the completing side's release of its reference (`Arc`
+        // drops release): its read of `waker` after `done` happens before
+        // the next `take` rewrites it.
+        std::sync::atomic::fence(Ordering::Acquire);
         self.selected.store(NONE, Ordering::Relaxed);
         self.done.store(false, Ordering::Relaxed);
+        // A goroutine's own waiter goes back to it; its waker stays valid.
+        let Some(waiter) = crate::proc::keep_goroutine_waiter(self) else { return };
         // The waker stays: the next wait on this thread is often the same
         // goroutine's, and `will_wake` then skips the clone.
         WAITERS.with(|cache| {
             let mut cache = cache.borrow_mut();
             if cache.len() < 16 {
-                cache.push(self);
+                cache.push(waiter);
             }
         });
     }
@@ -127,14 +141,24 @@ impl Waiter {
         self.selected.compare_exchange(NONE, case, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
 
-    /// Publishes the completion; the caller wakes the returned waker after
-    /// releasing the channel lock.
-    fn complete(&self) -> Option<Waker> {
-        // SAFETY: this side claimed the waiter; the owner does not touch the
-        // waker again until it sees `done`, published after this read.
-        let waker = unsafe { (*self.waker.get()).clone() };
+    /// Publishes the completion of a waiter this side claimed; the caller
+    /// passes the claimed reference to [`wake`] after releasing the channel
+    /// lock.
+    fn complete(self: Arc<Self>) -> Arc<Self> {
         self.done.store(true, Ordering::Release);
-        waker
+        self
+    }
+
+    /// Wakes the owner of a waiter [`Self::complete`]d through `self`.
+    fn wake_owner(&self) {
+        // SAFETY: the owner writes `waker` only in `take`, on a waiter
+        // `recycle` cached, and `recycle` caches it only once this side's
+        // reference is gone (it checks the count, then fences). So reading
+        // it after `done`, through that reference, needs no clone of the
+        // waker (two atomic operations on every hand-off).
+        if let Some(waker) = unsafe { (*self.waker.get()).as_ref() } {
+            waker.wake_by_ref();
+        }
     }
 
     fn is_done(&self) -> bool {
@@ -240,7 +264,7 @@ impl<T> Elem<T> {
 /// selects another case already completed are dropped (Go `dequeue`).
 fn dequeue<T>(queue: &mut VecDeque<Sudog<T>>) -> Option<Sudog<T>> {
     while let Some(sudog) = queue.pop_front() {
-        if sudog.waiter.claim(sudog.case) {
+        if sudog.case == LONE || sudog.waiter.claim(sudog.case) {
             return Some(sudog);
         }
     }
@@ -300,7 +324,7 @@ impl<T> Hchan<T> {
     }
 
     /// Runs `f` on the fields under the lock, then wakes whom it completed.
-    fn with_locked<R>(&self, f: impl FnOnce(&mut State<T>, &mut Option<Waker>) -> R) -> R {
+    fn with_locked<R>(&self, f: impl FnOnce(&mut State<T>, &mut Woken) -> R) -> R {
         let mut woken = None;
         let result = {
             let _guard = lock(&self.lock);
@@ -314,14 +338,14 @@ impl<T> Hchan<T> {
 
 /// Go `chansend` with the channel locked. `Err` gives the value back when
 /// the send must wait (`Ok(Err)`), or fails because every receiver is gone.
-fn send_locked<T>(state: &mut State<T>, value: T, wake: &mut Option<Waker>) -> Result<Result<(), T>, SendError<T>> {
+fn send_locked<T>(state: &mut State<T>, value: T, wake: &mut Woken) -> Result<Result<(), T>, SendError<T>> {
     if state.receivers == 0 {
         return Err(SendError(value));
     }
     if let Some(receiver) = dequeue(&mut state.recvq) {
         // SAFETY: `dequeue` claimed the receiver's waiter for this side.
         unsafe { receiver.elem.put(value) };
-        *wake = receiver.waiter.complete();
+        *wake = Some(receiver.waiter.complete());
         return Ok(Ok(()));
     }
     if state.buf.len() < state.cap {
@@ -333,11 +357,11 @@ fn send_locked<T>(state: &mut State<T>, value: T, wake: &mut Option<Waker>) -> R
 
 /// Go `chanrecv` with the channel locked: `Some(Ok)` a value, `Some(Err)`
 /// closed and drained, `None` the receive must wait.
-fn recv_locked<T>(state: &mut State<T>, wake: &mut Option<Waker>) -> Option<Result<T, RecvError>> {
+fn recv_locked<T>(state: &mut State<T>, wake: &mut Woken) -> Option<Result<T, RecvError>> {
     if let Some(sender) = dequeue(&mut state.sendq) {
         // SAFETY: `dequeue` claimed the sender's waiter for this side.
         let given = unsafe { sender.elem.take() }.expect("a waiting sender holds its value");
-        *wake = sender.waiter.complete();
+        *wake = Some(sender.waiter.complete());
         // A full buffer: take its head and queue the sender's value behind.
         let value = match state.buf.pop_front() {
             Some(head) => {
@@ -357,10 +381,29 @@ fn recv_locked<T>(state: &mut State<T>, wake: &mut Option<Waker>) -> Option<Resu
     None
 }
 
-fn wake(waker: Option<Waker>) {
-    if let Some(waker) = waker {
-        waker.wake();
+/// The waiter a channel operation completed, woken once the channel lock is
+/// released.
+type Woken = Option<Arc<Waiter>>;
+
+fn wake(woken: Woken) {
+    if let Some(waiter) = woken {
+        waiter.wake_owner();
     }
+}
+
+/// Go `gopark` for a lone send or receive whose sudog the caller queued
+/// (under the channel lock, now released): waits until the other side
+/// completes it, charging the wait to `site` when the block profile is on,
+/// and returns the waiter to the cache. Its sudog's slot is the caller's to
+/// read afterwards: the completing side popped the entry and is done with
+/// it once `done` is published.
+fn park_queued(waiter: Arc<Waiter>, site: &'static std::panic::Location<'static>) {
+    let started = crate::block_profile::on().then(crate::proc::nanotime);
+    waiter.wait(None);
+    if let Some(started) = started {
+        crate::block_profile::record(site, started);
+    }
+    waiter.recycle();
 }
 
 /// Go `make(chan T, capacity)`; capacity 0 is unbuffered (a rendezvous).
@@ -407,12 +450,12 @@ impl<T> Drop for Sender<T> {
             let mut wakers = Vec::new();
             if state.closed() {
                 while let Some(receiver) = dequeue(&mut state.recvq) {
-                    wakers.extend(receiver.waiter.complete());
+                    wakers.push(receiver.waiter.complete());
                 }
             }
             wakers
         });
-        wakers.into_iter().for_each(Waker::wake);
+        wakers.iter().for_each(|waiter| waiter.wake_owner());
     }
 }
 
@@ -430,14 +473,33 @@ impl<T> Sender<T> {
     /// Every receiver is gone; the value comes back.
     #[track_caller]
     pub fn send(&self, value: T) -> Result<(), SendError<T>> {
-        let value = match self.chan.with_locked(|state, woken| send_locked(state, value, woken)) {
-            Ok(Ok(())) => return Ok(()),
+        let chan = &*self.chan;
+        let mut woken = None;
+        let guard = lock(&chan.lock);
+        // SAFETY: the lock is held; this is the only reference.
+        let state = unsafe { chan.state_locked() };
+        let value = match send_locked(state, value, &mut woken) {
+            Ok(Ok(())) => {
+                drop(guard);
+                wake(woken);
+                return Ok(());
+            }
             Ok(Err(value)) => value,
             Err(error) => return Err(error),
         };
-        let mut case = SendCase::new(self, value);
-        select_cases(&mut [&mut case], true, DefaultCase::None);
-        case.take()
+        // Go `chansend`'s blocking half: the sudog is queued under the lock
+        // the attempt took, so a lone send locks its channel once (not again
+        // in a select's pass 1 and 2) and skips the select engine.
+        let slot = UnsafeCell::new(Some(value));
+        let waiter = Waiter::take();
+        state.sendq.push_back(Sudog { waiter: Arc::clone(&waiter), case: LONE, elem: Elem::new(&slot) });
+        drop(guard);
+        park_queued(waiter, std::panic::Location::caller());
+        // The value still here: every receiver went away instead.
+        match slot.into_inner() {
+            None => Ok(()),
+            Some(value) => Err(SendError(value)),
+        }
     }
 
     /// Go `select { case ch <- value: case <-time.After(timeout): }`.
@@ -648,14 +710,14 @@ impl<T> Drop for Receiver<T> {
                 return (wakers, VecDeque::new());
             }
             while let Some(sender) = dequeue(&mut state.sendq) {
-                wakers.extend(sender.waiter.complete());
+                wakers.push(sender.waiter.complete());
             }
             (wakers, std::mem::take(&mut state.buf))
         });
         // The buffered values drop outside the lock: their drops may use
         // channels too.
         drop(dropped);
-        wakers.into_iter().for_each(Waker::wake);
+        wakers.iter().for_each(|waiter| waiter.wake_owner());
     }
 }
 
@@ -674,9 +736,23 @@ impl<T> Receiver<T> {
     #[track_caller]
     pub fn recv(&self) -> Result<T, RecvError> {
         if let Flavor::Chan(chan) = &self.flavor {
-            if let Some(result) = chan.with_locked(recv_locked) {
+            let mut woken = None;
+            let guard = lock(&chan.lock);
+            // SAFETY: the lock is held; this is the only reference.
+            let state = unsafe { chan.state_locked() };
+            if let Some(result) = recv_locked(state, &mut woken) {
+                drop(guard);
+                wake(woken);
                 return result;
             }
+            // Go `chanrecv`'s blocking half, as in `Sender::send`.
+            let slot = UnsafeCell::new(None);
+            let waiter = Waiter::take();
+            state.recvq.push_back(Sudog { waiter: Arc::clone(&waiter), case: LONE, elem: Elem::new(&slot) });
+            drop(guard);
+            park_queued(waiter, std::panic::Location::caller());
+            // No value: the channel closed.
+            return slot.into_inner().ok_or(RecvError);
         }
         let mut case = RecvCase::new(self);
         select_cases(&mut [&mut case], true, DefaultCase::None);
@@ -696,15 +772,6 @@ impl<T> Receiver<T> {
             return Err(RecvTimeoutError::Timeout);
         }
         case.take().map_err(|RecvError| RecvTimeoutError::Disconnected)
-    }
-
-    /// [`Self::recv_timeout`] until `deadline`.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::recv_timeout`].
-    pub fn recv_deadline(&self, deadline: Instant) -> Result<T, RecvTimeoutError> {
-        self.recv_timeout(deadline.saturating_duration_since(Instant::now()))
     }
 
     /// Go `select { case v := <-ch: default: }`.
@@ -832,7 +899,7 @@ pub trait SelectCase<'a> {
     /// The case's channel lock, or `None` (a timer).
     fn chan_lock(&self) -> Option<(usize, &'a Mutex<()>)>;
     /// Go pass 1, the channel locked: completes the case if it can now.
-    fn poll_locked(&mut self, wake: &mut Option<Waker>) -> bool;
+    fn poll_locked(&mut self, wake: &mut Woken) -> bool;
     /// Go pass 2, the channel locked: queues the waiter.
     fn enqueue_locked(&mut self, waiter: &Arc<Waiter>, case: usize);
     /// Go pass 3, the channel locked: removes the waiter's entry.
@@ -885,7 +952,7 @@ impl<'a, T> SelectCase<'a> for RecvCase<'a, T> {
         }
     }
 
-    fn poll_locked(&mut self, wake: &mut Option<Waker>) -> bool {
+    fn poll_locked(&mut self, wake: &mut Woken) -> bool {
         match &self.receiver.flavor {
             Flavor::Chan(chan) => {
                 // SAFETY: the engine holds this channel's lock (pass 1).
@@ -954,7 +1021,7 @@ impl<'a, T> SelectCase<'a> for SendCase<'a, T> {
         Some((self.sender.chan.addr(), &self.sender.chan.lock))
     }
 
-    fn poll_locked(&mut self, wake: &mut Option<Waker>) -> bool {
+    fn poll_locked(&mut self, wake: &mut Woken) -> bool {
         let value = self.value.get_mut().take().expect("an unsent value");
         // SAFETY: the engine holds this channel's lock (pass 1).
         match send_locked(unsafe { self.sender.chan.state_locked() }, value, wake) {

@@ -18,7 +18,6 @@
 #![allow(non_snake_case)]
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use tidb_kv::*;
 use tidb_tiflash::ReplicaRead;

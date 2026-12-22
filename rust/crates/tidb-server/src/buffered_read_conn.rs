@@ -53,12 +53,12 @@ pub(crate) struct ReadConnState {
     done: AtomicBool,
     /// Go `deadline`, under Go's `mu`, with the reader's wait.
     deadline: Mutex<Deadline>,
-    /// Wakes a reader blocked in `poll`.
-    wake: UnixStream,
+    /// Wakes a reader blocked in `poll`; a goroutine reader has none.
+    wake: Option<UnixStream>,
     /// The reader is a goroutine: it waits on its worker's reactor and is
     /// woken through `interrupt`, not the wake socket.
     goroutine: bool,
-    interrupt: tokio::sync::Notify,
+    interrupt: tidb_goruntime::notify::Notify,
 }
 
 /// Go `deadline`, and the deadline a reader blocked in `poll` waits for.
@@ -157,7 +157,9 @@ impl ReadConnState {
             return;
         }
         // Non-blocking: a full wake buffer already has a wakeup pending.
-        let _ = (&self.wake).write(&[1]);
+        if let Some(wake) = &self.wake {
+            let _ = (&*wake).write(&[1]);
+        }
     }
 
     pub(crate) fn mark_started(&self) {
@@ -202,7 +204,10 @@ pub(crate) struct BufferedReadConn {
     tls: bool,
     /// The socket `poll` waits on (a handle on the stream's socket).
     socket: ClientSocket,
-    wake: UnixStream,
+    /// The wake socket a reader on a plain thread polls beside the client's
+    /// socket; a goroutine reader is woken through its reactor and has none
+    /// (the pair was two descriptors a connection never used).
+    wake: Option<UnixStream>,
     buf: Box<[u8]>,
     start: usize,
     end: usize,
@@ -215,9 +220,14 @@ impl BufferedReadConn {
     pub(crate) fn new(stream: ClientStream) -> io::Result<Self> {
         let socket = stream.socket_handle()?;
         let goroutine = tidb_goruntime::proc::is_goroutine();
-        let (wake, poke) = UnixStream::pair()?;
-        wake.set_nonblocking(true)?;
-        poke.set_nonblocking(true)?;
+        let (wake, poke) = if goroutine {
+            (None, None)
+        } else {
+            let (wake, poke) = UnixStream::pair()?;
+            wake.set_nonblocking(true)?;
+            poke.set_nonblocking(true)?;
+            (Some(wake), Some(poke))
+        };
         Ok(Self {
             tls: stream.is_tls(),
             stream,
@@ -233,7 +243,7 @@ impl BufferedReadConn {
                 deadline: Mutex::new(Deadline::default()),
                 wake: poke,
                 goroutine,
-                interrupt: tokio::sync::Notify::new(),
+                interrupt: tidb_goruntime::notify::Notify::new(),
             }),
         })
     }
@@ -342,9 +352,10 @@ impl BufferedReadConn {
                 tv_nsec: left.subsec_nanos() as _,
             }
         });
+        let wake = self.wake.as_ref().expect("a reader on a plain thread has a wake socket");
         let mut fds = [
             PollFd::new(&self.socket, PollFlags::IN),
-            PollFd::new(&self.wake, PollFlags::IN),
+            PollFd::new(wake, PollFlags::IN),
         ];
         let polled = poll(&mut fds, timeout.as_ref());
         self.state.end_poll();
@@ -354,7 +365,7 @@ impl BufferedReadConn {
         }
         if !fds[1].revents().is_empty() {
             let mut drain = [0_u8; 64];
-            while matches!((&self.wake).read(&mut drain), Ok(read) if read > 0) {}
+            while matches!((&*wake).read(&mut drain), Ok(read) if read > 0) {}
         }
         Ok(())
     }
@@ -403,9 +414,26 @@ mod tests {
         (BufferedReadConn::new(ClientStream::plain(server)).unwrap(), client)
     }
 
+    /// A goroutine's reader waits on its worker's reactor and is woken
+    /// through it: it opens no wake socket pair (two descriptors for every
+    /// client connection), where a plain thread's reader polls one.
+    #[test]
+    fn a_goroutine_reader_opens_no_wake_socket() {
+        let (plain, _client) = connection();
+        assert!(plain.wake.is_some() && plain.state.wake.is_some());
+        let wakes = tidb_goruntime::proc::spawn(1 << 20, || {
+            let (conn, _client) = connection();
+            (conn.wake.is_some(), conn.state.wake.is_some())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert_eq!(wakes, (false, false));
+    }
+
     fn pending_wakes(conn: &BufferedReadConn) -> usize {
         let mut drain = [0_u8; 64];
-        match (&conn.wake).read(&mut drain) {
+        match conn.wake.as_ref().expect("a plain thread's reader").read(&mut drain) {
             Ok(read) => read,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => 0,
             Err(error) => panic!("{error}"),

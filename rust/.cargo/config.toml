@@ -10,6 +10,14 @@ jobs = 12
 # machine that is often also running a TiUP cluster and a sysbench workload.
 rustflags = ["-Zthreads=8"]
 
+# Frame pointers on Linux (macOS arm64 keeps them by ABI): the CPU profiler
+# walks them from its signal handler, validating every frame as Go's
+# profiler does. libgcc's DWARF unwinder, the alternative, faulted on a
+# goroutine's stack switch and took the server down. A `target` rustflags
+# entry replaces `build.rustflags`, so the frontend flag is repeated.
+[target.'cfg(target_os = "linux")']
+rustflags = ["-Zthreads=8", "-Cforce-frame-pointers=yes"]
+
 [env]
 # The test harness runs each test on a thread with a 2 MiB default stack.
 # The vendored `tikv-client-rs` mock's async lock-resolution future chain
@@ -18,11 +26,3 @@ rustflags = ["-Zthreads=8"]
 # `tidb-txnkv` integration tests abort with `has overflowed its stack`.
 # 32 MiB is the size those tests need; it costs one thread's stack per test.
 RUST_MIN_STACK = "33554432"
-
-# The cargo fork's build-dir GC (`~/.cargo/config.toml` `[build.gc]`) walks
-# the whole shared build directory (~17 GB, `du`) after EVERY invocation:
-# ~1 s on each build, test or check, no-op included (3.5 s -> 2.5 s measured
-# 2026-12-10). Iteration skips it; the gate (gate-scoped.sh) runs it once per
-# gate with CARGO_BUILD_GC_ENABLED=true, so stale outputs are still pruned.
-[build.gc]
-enabled = false

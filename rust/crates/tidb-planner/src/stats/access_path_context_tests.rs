@@ -22,7 +22,6 @@ use tidb_expr::schema::Schema;
 use tidb_planner_property::stats_info::StatsInfo;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_expr::constant::{Constant, ParamMarker};
-use tidb_expr::scalar_function::ScalarFunction;
 
 struct Parameters([i64; 2]);
 
@@ -49,7 +48,7 @@ fn logical_range_derivation_uses_current_statement_parameters() {
     ty.add_flags(tidb_datatype::FieldTypeFlags::PRI_KEY);
     let mut column = tidb_expr::column::Column::new(1, ty.clone());
     column.id = 1;
-    column.ret_type = Some(ty.clone());
+    column.ret_type = Some(tidb_datatype::SharedFieldType::new(ty.clone()));
     let bound = |name: &str, order: i64| {
         let mut value = Constant::new(Datum::Int(99), ty.clone());
         value.param_marker = Some(ParamMarker { order });
@@ -103,7 +102,7 @@ fn logical_range_derivation_uses_current_statement_parameters() {
         let mut context = crate::rule::rule_tests::test_context(&allocator);
         context.eval_context = &parameters;
         let (_, result) = recursive_derive_stats_with_context(
-            LogicalPlan::DataSource(source.clone()),
+            LogicalPlan::DataSource(Box::new(source.clone())),
             vec![],
             &context,
         );
@@ -204,7 +203,7 @@ fn analyzed_derivation_evaluates_parameters_like_literal_predicates() {
             .base
             .base
             .set_schema(Some(Schema::new(columns.to_vec())));
-        recursive_derive_stats_with_context(LogicalPlan::DataSource(source), vec![], &context)
+        recursive_derive_stats_with_context(LogicalPlan::DataSource(Box::new(source)), vec![], &context)
             .1
             .unwrap()
             .0

@@ -30,7 +30,7 @@ use tidb_kv::driver::tikv_store::TikvStore;
 pub(crate) struct LogBackupAdvancer {
     cancel: tidb_gocontext::CancelFunc,
     owner: Arc<dyn tidb_owner::Manager>,
-    loop_thread: Option<std::thread::JoinHandle<()>>,
+    loop_thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl Drop for LogBackupAdvancer {
@@ -90,7 +90,7 @@ pub(crate) fn init_log_backup(
             return Err(err.to_string());
         }
     };
-    let loop_thread = std::thread::Builder::new()
+    let loop_thread = tidb_goruntime::go::Builder::new()
         .name("logBackupAdvancer".into())
         .spawn(run)
         .map_err(|e| e.to_string())?;

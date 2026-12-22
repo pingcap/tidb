@@ -385,7 +385,6 @@ fn utf8_char_width(first: u8) -> Option<usize> {
 }
 
 impl MyDecimal {
-    #[inline]
     pub(crate) fn from_bin_words(
         words: crate::decimal::codec::MyDecimalWords,
         result_frac: i32,
@@ -1977,7 +1976,6 @@ impl MyDecimal {
         Ok(d)
     }
 
-    #[inline]
     fn raw_word_count(bytes: &[u8; MYDECIMAL_STRUCT_SIZE]) -> Result<usize, &'static str> {
         if bytes[3] > 1 {
             return Err("invalid MyDecimal negative flag byte");
@@ -1993,7 +1991,6 @@ impl MyDecimal {
         Ok(words as usize)
     }
 
-    #[inline]
     pub(crate) fn validate_packed(bytes: &[u8; MYDECIMAL_STRUCT_SIZE]) -> Result<(), &'static str> {
         let words = Self::raw_word_count(bytes)?;
         let words = &bytes[4..].as_chunks::<4>().0[..words];
@@ -2005,7 +2002,6 @@ impl MyDecimal {
         Ok(())
     }
 
-    #[inline]
     pub(crate) fn packed_first_word(bytes: &[u8; MYDECIMAL_STRUCT_SIZE]) -> i32 {
         i32::from_ne_bytes(bytes[4..8].try_into().expect("first decimal word"))
     }

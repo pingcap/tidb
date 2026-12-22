@@ -38,7 +38,7 @@ fn rewrite_join(context: &RuleContext<'_>, mut join: tidb_planner_core_operator_
     ) || (join.prefer_join_type & PREFER_REWRITE_SEMI_JOIN == 0
         && !context.enable_semi_join_rewrite)
     {
-        return LogicalPlan::Join(join);
+        return LogicalPlan::Join(Box::new(join));
     }
 
     // Go consumes this hint bit at this rule even when a later applicability
@@ -48,7 +48,7 @@ fn rewrite_join(context: &RuleContext<'_>, mut join: tidb_planner_core_operator_
         if let Some(sink) = context.hint_warning_sink {
             sink.set_hint_warning("SEMI_JOIN_REWRITE() is inapplicable for LeftOuterSemiJoin.");
         }
-        return LogicalPlan::Join(join);
+        return LogicalPlan::Join(Box::new(join));
     }
     if !join.left_conditions.is_empty() || !join.other_conditions.is_empty() {
         if let Some(sink) = context.hint_warning_sink {
@@ -56,7 +56,7 @@ fn rewrite_join(context: &RuleContext<'_>, mut join: tidb_planner_core_operator_
                 "SEMI_JOIN_REWRITE() is inapplicable for SemiJoin with left conditions or other conditions.",
             );
         }
-        return LogicalPlan::Join(join);
+        return LogicalPlan::Join(Box::new(join));
     }
 
     // Go's implementation indexes the right argument as a column below. Keep
@@ -71,13 +71,13 @@ fn rewrite_join(context: &RuleContext<'_>, mut join: tidb_planner_core_operator_
         })
         .collect::<Option<Vec<_>>>()
     else {
-        return LogicalPlan::Join(join);
+        return LogicalPlan::Join(Box::new(join));
     };
 
     let mut children = join.base.take_children();
     if children.len() != 2 {
         join.base.set_children(children);
-        return LogicalPlan::Join(join);
+        return LogicalPlan::Join(Box::new(join));
     }
     let right = children.pop().expect("two join children");
     let left = children.pop().expect("two join children");
@@ -96,7 +96,7 @@ fn rewrite_join(context: &RuleContext<'_>, mut join: tidb_planner_core_operator_
             join.right_conditions.clone(),
         );
         selection.base.set_children(vec![right]);
-        LogicalPlan::Selection(selection)
+        LogicalPlan::Selection(Box::new(selection))
     };
 
     let mut agg_funcs = Vec::with_capacity(join.equal_conditions.len());
@@ -105,13 +105,13 @@ fn rewrite_join(context: &RuleContext<'_>, mut join: tidb_planner_core_operator_
     for inner_column in inner_columns {
         let expression = Expression::Column(inner_column.clone());
         let ret_type = inner_column.ret_type.clone().unwrap_or_else(|| {
-            tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Unspecified)
+            tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Unspecified))
         });
         agg_funcs.push(AggFuncDesc {
             base: BaseFuncDesc::from_parts(
                 AGG_FUNC_FIRST_ROW.to_owned(),
                 vec![expression.clone()],
-                ret_type,
+                ret_type.into_inner(),
             ),
             mode: AggFunctionMode::Complete,
             has_distinct: false,
@@ -151,7 +151,7 @@ fn rewrite_join(context: &RuleContext<'_>, mut join: tidb_planner_core_operator_
     inner_join.internal_prefer_join_order = join.internal_prefer_join_order;
     inner_join
         .base
-        .set_children(vec![left, LogicalPlan::Aggregation(aggregation)]);
+        .set_children(vec![left, LogicalPlan::Aggregation(Box::new(aggregation))]);
     let merged = merge_schema(Some(&left_schema), Some(&aggregation_schema)).unwrap_or_default();
     inner_join.base.base.set_schema(Some(merged));
     inner_join.attach_on_conds(
@@ -181,9 +181,9 @@ fn rewrite_join(context: &RuleContext<'_>, mut join: tidb_planner_core_operator_
     );
     projection
         .base
-        .set_children(vec![LogicalPlan::Join(inner_join)]);
+        .set_children(vec![LogicalPlan::Join(Box::new(inner_join))]);
     projection.base.base.set_schema(Some(left_schema));
-    LogicalPlan::Projection(projection)
+    LogicalPlan::Projection(Box::new(projection))
 }
 
 fn rewrite(context: &RuleContext<'_>, mut plan: LogicalPlan) -> LogicalPlan {
@@ -198,7 +198,7 @@ fn rewrite(context: &RuleContext<'_>, mut plan: LogicalPlan) -> LogicalPlan {
         .collect();
     plan.base_mut().set_children(children);
     match plan {
-        LogicalPlan::Join(join) => rewrite_join(context, join),
+        LogicalPlan::Join(join) => rewrite_join(context, *join),
         other => other,
     }
 }
@@ -222,7 +222,6 @@ impl LogicalOptRule for SemiJoinRewriter {
 mod tests {
     use tidb_goruntime::sync::Mutex;
 
-    use tidb_ast::CiString;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_expr::column::Column;
     use tidb_expr::scalar_function::ScalarFunction;
@@ -238,7 +237,7 @@ mod tests {
         let mut column = Column::default();
         column.id = id;
         column.unique_id = id;
-        column.ret_type = Some(FieldType::new(FieldTypeCode::Long));
+        column.ret_type = Some(tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::Long)));
         column
     }
 
@@ -249,7 +248,7 @@ mod tests {
     fn dual(allocator: &PlanIdAllocator, ids: &[i64]) -> LogicalPlan {
         let mut base = BaseLogicalPlan::new(allocator, LogicalTableDual::TYPE, 0);
         base.base.set_schema(Some(schema(ids)));
-        LogicalPlan::TableDual(LogicalTableDual::new(base, 1))
+        LogicalPlan::TableDual(Box::new(LogicalTableDual::new(base, 1)))
     }
 
     fn equal(left: i64, right: i64) -> ScalarFunction {
@@ -279,7 +278,7 @@ mod tests {
         join.equal_conditions = vec![equal(1, 2)];
         join.base.set_children(vec![left, right]);
         join.base.base.set_schema(Some(schema(&[1])));
-        LogicalPlan::Join(join)
+        LogicalPlan::Join(Box::new(join))
     }
 
     #[test]

@@ -19,11 +19,11 @@
 //! `Meter` owns recorder lifecycle, delta writes and retry batches. The SDK
 //! object-storage provider construction used by Go `NewMeter` uses the native SDK adapter.
 
-/// Go `metering.go`.
-
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
+
+/// Go `metering.go`.
 pub mod metering;
 pub use metering::{Meter, MeteringData, MeteringWriter, register_recorder, unregister_recorder, write_meter_data, set_metering};
 

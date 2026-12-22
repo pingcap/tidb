@@ -1511,8 +1511,8 @@ fn test_parallel_apply() {
     let mut tbls = ["tinner", "thash", "trange"];
     for _ in 0..50 {
         let mut r = TkResult::nil();
-        let op = ops[(rand_intn((ops.len() as i64))) as usize];
-        let agg = agg_funcs[(rand_intn((agg_funcs.len() as i64))) as usize];
+        let op = ops[(rand_intn(ops.len() as i64)) as usize];
+        let agg = agg_funcs[(rand_intn(agg_funcs.len() as i64)) as usize];
         let x = rand_intn(10000);
         for tbl in tbls.clone() {
             let mut q = format!(
@@ -2689,4 +2689,119 @@ partition p2 values less than (10))",
     tk.must_exec("alter table p add unique idx(id) global");
     let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/checkDropGlobalIndex", "return(true)");
     tk.must_exec("alter table p drop index idx");
+}
+
+/// Regression test for advisory-order `IndexMerge` on a dynamically pruned
+/// partitioned table with a common handle: when a parent `TopN` matches a
+/// partial table scan via advisory sort items (`by_items` empty), the partial
+/// scan must not append `_tidb_tid` to its row schema, otherwise
+/// `PartialTableWorker::extract_task_handles` (`need_partition_handle == false`)
+/// slices `[c_str, _tidb_tid]` instead of `(c_int, c_str)` and `TableRowIDScan`
+/// returns zero rows.
+#[test]
+fn index_merge_advisory_topn_dynamic_partition_common_handle() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("set @@tidb_partition_prune_mode = 'dynamic'");
+    tk.must_exec("set @@tidb_enable_index_merge = 1");
+    tk.must_exec("set @@tidb_enable_list_partition = ON");
+    tk.must_exec("drop table if exists im_part_a, im_part_b");
+    tk.must_exec(
+        "create table im_part_a (
+            c_int int,
+            c_str varchar(40),
+            primary key (c_int, c_str),
+            key(c_int),
+            key(c_str(29))
+        ) partition by list (c_int) (
+            partition p0 values in (1, 5, 9),
+            partition p1 values in (2, 6, 10),
+            partition p2 values in (3, 7, 11),
+            partition p3 values in (4, 8, 12)
+        )",
+    );
+    tk.must_exec("create table im_part_b like im_part_a");
+    tk.must_exec(
+        "insert into im_part_a values
+            (2, 'sad chatterjee'),
+            (3, 'stoic moore'),
+            (10, 'beautiful gagarin')",
+    );
+    tk.must_exec("insert into im_part_b select * from im_part_a");
+
+    // Verify the planner chooses IndexMerge with Limit on the TableRangeScan partial.
+    let plan = tk
+        .must_query(
+            "explain select c_str from im_part_b
+             where c_int in (3, 10, 2) or c_str in ('missing_a', 'missing_b', 'missing_c')
+             order by c_str limit 1",
+        )
+        .rows()
+        .iter()
+        .map(|row| row.join(" | "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(plan.contains("IndexMerge"), "expected IndexMerge plan:\n{plan}");
+
+    tk.must_query(
+        "select c_str from im_part_b
+         where c_int in (3, 10, 2) or c_str in ('missing_a', 'missing_b', 'missing_c')
+         order by c_str limit 1",
+    )
+    .check(["beautiful gagarin"]);
+
+    tk.must_query(
+        "select c_int from im_part_b
+         where c_int in (3, 10, 2) or c_str in ('missing_a', 'missing_b', 'missing_c')
+         order by c_int limit 1",
+    )
+    .check(["2"]);
+}
+
+/// Regression test for `PointGet` partition routing on a dynamically pruned
+/// partitioned common-handle table when DNF range detachment collapses to a
+/// single `AND(...)` access condition: binary-collated keys use `point.ranges`
+/// directly (matching Go's `PointGetPlan.PrunePartitions`), and non-binary
+/// collations flatten CNF items before calling
+/// `detach_cond_and_build_range_for_partition_in`.
+#[test]
+fn point_get_partition_route_collapsed_dnf_common_handle() {
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("set @@tidb_partition_prune_mode = 'dynamic'");
+    tk.must_exec("set @@tidb_enable_list_partition = ON");
+
+    for (tbl, collate) in [
+        ("pg_dnf_bin", "utf8_bin"),
+        ("pg_dnf_ci", "utf8_unicode_ci"),
+    ] {
+        tk.must_exec(&format!("drop table if exists {tbl}"));
+        tk.must_exec(&format!(
+            "create table {tbl} (
+                c_int int,
+                c_str varchar(40) character set utf8 collate {collate},
+                primary key (c_int, c_str),
+                key(c_str(23))
+            ) partition by list (c_int) (
+                partition p0 values in (1, 5, 9),
+                partition p1 values in (2, 6, 10)
+            )"
+        ));
+        tk.must_exec(&format!(
+            "insert into {tbl} values (9, 'youthful lumiere'), (1, 'happy hermann')"
+        ));
+        tk.must_query(&format!(
+            "select c_int, c_str from {tbl}
+             where c_int = 9 and c_str = 'youthful lumiere'
+                or c_str = 'epic greider' and c_str in ('tender grothendieck', 'tender haibt')"
+        ))
+        .check(["9 youthful lumiere"]);
+        // Also verify non-matching key routes cleanly without error.
+        tk.must_query(&format!(
+            "select c_int, c_str from {tbl}
+             where c_int = 9 and c_str = 'absent'
+                or c_str = 'epic greider' and c_str in ('tender grothendieck', 'tender haibt')"
+        ))
+        .check(Vec::<&str>::new());
+    }
 }

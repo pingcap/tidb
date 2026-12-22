@@ -543,6 +543,7 @@ pub fn list_column_location_for_ranges(
     Ok(Some(location))
 }
 
+/// Adds `other`'s partitions and groups to `location`.
 pub fn union_list_partition_location(
     location: &mut ListPartitionLocation,
     other: ListPartitionLocation,
@@ -552,6 +553,7 @@ pub fn union_list_partition_location(
     }
 }
 
+/// Keeps in `location` only the partitions and groups `other` also has.
 pub fn intersect_list_partition_location(
     location: &mut ListPartitionLocation,
     other: &ListPartitionLocation,
@@ -998,7 +1000,7 @@ mod tests {
                 let width = range.low_val.len().max(range.high_val.len());
                 Range {
                     collators: field_types.map_or_else(
-                        || vec![tidb_charset::Collation::Binary; width],
+                        || tidb_ranger::types::Collators::from_elem(tidb_charset::Collation::Binary, width),
                         |field_types| {
                             field_types
                                 .iter()
@@ -1116,7 +1118,7 @@ mod tests {
         let explicit = list_column_location_for_ranges(
             // The detacher gives a range its column's collator.
             &[Range {
-                collators: vec![field_type.collation()],
+                collators: tidb_ranger::types::Collators::from_iter([field_type.collation()]),
                 ..interval(
                     Datum::new_string_datum("A"),
                     false,
@@ -1136,7 +1138,7 @@ mod tests {
         let gap = list_column_location_for_ranges(
             // The detacher gives a range its column's collator.
             &[Range {
-                collators: vec![field_type.collation()],
+                collators: tidb_ranger::types::Collators::from_iter([field_type.collation()]),
                 ..interval(
                     Datum::new_string_datum("z"),
                     false,
@@ -1156,10 +1158,10 @@ mod tests {
 
     fn interval(low: Datum, low_exclusive: bool, high: Datum, high_exclusive: bool) -> Range {
         Range {
-            low_val: vec![low].into(),
-            high_val: vec![high].into(),
+            low_val: tidb_ranger::types::RangeBound::one(low),
+            high_val: tidb_ranger::types::RangeBound::one(high),
             // `pruned_ids` gives each test interval its columns' collators.
-            collators: Vec::new(),
+            collators: tidb_ranger::types::Collators::new(),
             low_exclude: low_exclusive,
             high_exclude: high_exclusive,
         }
@@ -1174,7 +1176,7 @@ mod tests {
         Range {
             low_val: low.into(),
             high_val: high.into(),
-            collators: Vec::new(),
+            collators: tidb_ranger::types::Collators::new(),
             low_exclude: low_exclusive,
             high_exclude: high_exclusive,
         }
@@ -1199,11 +1201,11 @@ mod tests {
         // cast leaves it.
         let value_type = match &value {
             Datum::Time(_) => column.ret_type.clone().expect("a typed column"),
-            _ => tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
+            _ => tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)),
         };
         let mut args = vec![
             Expression::Column(column.clone()),
-            Expression::Constant(tidb_expr::constant::Constant::new(value, value_type)),
+            Expression::Constant(tidb_expr::constant::Constant::new(value, value_type.into_inner())),
         ];
         if flipped {
             args.reverse();
@@ -1308,10 +1310,9 @@ mod tests {
 
     #[test]
     fn range_pruning_evaluates_go_supported_partition_functions() {
-        use tidb_ast::CiString;
         use tidb_datatype::{FieldType, FieldTypeCode};
         use tidb_expr::{
-            constant::Constant, expression::Expression, scalar_function::ScalarFunction,
+            constant::Constant, expression::Expression,
         };
 
         let mut spec = range_table();
@@ -1393,9 +1394,8 @@ mod tests {
 
     #[test]
     fn range_pruning_matches_go_monotone_datetime_and_timestamp_cases() {
-        use tidb_ast::CiString;
         use tidb_datatype::{CoreTime, FieldType, FieldTypeCode, Time, TimeType};
-        use tidb_expr::{expression::Expression, scalar_function::ScalarFunction};
+        use tidb_expr::expression::Expression;
 
         let datetime_column = part_column(FieldTypeCode::Datetime);
         let mut datetime_spec =
@@ -1438,7 +1438,7 @@ mod tests {
         let mut timestamp_type = FieldType::new(FieldTypeCode::Timestamp);
         timestamp_type.set_decimal(0);
         let mut timestamp_column = part_column(FieldTypeCode::Timestamp);
-        timestamp_column.ret_type = Some(timestamp_type);
+        timestamp_column.ret_type = Some(tidb_datatype::SharedFieldType::new(timestamp_type));
         let mut timestamp_spec = range_table_with_bounds(vec![
             RangeBound::Value(1_199_145_600),
             RangeBound::Value(1_207_008_000),
@@ -1649,7 +1649,7 @@ use tidb_charset::Collation;
         let column_type =
             FieldType::new(FieldTypeCode::Varchar).with_collation(Collation::Utf8Mb4GeneralCi);
         let mut column = part_column(FieldTypeCode::Varchar);
-        column.ret_type = Some(column_type.clone());
+        column.ret_type = Some(tidb_datatype::SharedFieldType::new(column_type.clone()));
         let less_than = vec![
             vec![Value(string("b", Collation::Utf8Mb4GeneralCi))],
             vec![Value(string("d", Collation::Utf8Mb4GeneralCi))],
@@ -1685,9 +1685,9 @@ use tidb_charset::Collation;
         };
         spec.truncate_definitions(2);
         let range = tidb_ranger::types::Range {
-            low_val: vec![Datum::new_string_datum("B")].into(),
-            high_val: vec![Datum::new_string_datum("B")].into(),
-            collators: vec![Collation::Utf8Mb4Bin],
+            low_val: tidb_ranger::types::RangeBound::one(Datum::new_string_datum("B")),
+            high_val: tidb_ranger::types::RangeBound::one(Datum::new_string_datum("B")),
+            collators: tidb_ranger::types::Collators::from_iter([Collation::Utf8Mb4Bin]),
             low_exclude: false,
             high_exclude: false,
         };
@@ -1745,11 +1745,9 @@ use tidb_charset::Collation;
 
     #[test]
     fn list_point_pruning_evaluates_the_partition_expression() {
-        use tidb_ast::CiString;
         use tidb_datatype::{FieldType, FieldTypeCode};
         use tidb_expr::{
             column::Column, constant::Constant, expression::Expression,
-            scalar_function::ScalarFunction,
         };
 
         let mut spec = list_table();
@@ -1874,11 +1872,9 @@ use tidb_charset::Collation;
 
     #[test]
     fn hash_point_pruning_evaluates_the_partition_expression() {
-        use tidb_ast::CiString;
         use tidb_datatype::{FieldType, FieldTypeCode};
         use tidb_expr::{
             column::Column, constant::Constant, expression::Expression,
-            scalar_function::ScalarFunction,
         };
 
         let mut spec = range_table();
@@ -2283,7 +2279,7 @@ where
         let column_collation = self
             .column
             .ret_type
-            .as_ref()
+            .as_deref()
             .map_or("", tidb_datatype::FieldType::collation_name);
         if expr_collation != column_collation
             && (op_name != "eq" || !tidb_datatype::is_bin_collation(expr_collation))
@@ -2326,7 +2322,7 @@ where
                 failed = true;
                 return true;
             };
-            if let Some(column_type) = self.column.ret_type.as_ref() {
+            if let Some(column_type) = self.column.ret_type.as_deref() {
                 function
                     .collation
                     .set_charset_and_collation(column_type.charset_name(), column_type.collation_name());
@@ -2769,7 +2765,7 @@ pub fn scalar_range_pruned_ids(
         less_than,
         unsigned: column
             .ret_type
-            .as_ref()
+            .as_deref()
             .is_some_and(tidb_datatype::FieldType::is_unsigned),
         column,
         part_fn,

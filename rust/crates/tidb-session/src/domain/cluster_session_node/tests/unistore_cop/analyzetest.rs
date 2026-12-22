@@ -180,12 +180,10 @@ fn test_extract_topn() {
         .unwrap();
     let table = session.node().stats_table(id).expect("analyzed");
     let column = table.hist_coll.get_column(2).expect("b");
-    let column = column.read().unwrap();
     let topn = column.top_n.as_ref().expect("b's TopN");
     assert_eq!(topn.entries().len(), 10);
     assert_eq!(topn.entries()[0].count, 11);
     let index = table.hist_coll.get_index(1).expect("index_b");
-    let index = index.read().unwrap();
     let topn = index.top_n.as_ref().expect("index_b's TopN");
     assert_eq!(topn.entries().len(), 10);
     assert_eq!(topn.entries()[0].count, 11);
@@ -512,7 +510,7 @@ fn test_issue_66918() {
         ["0 2", "1 2"]
     );
     let table = session.node().stats_table(id).expect("analyzed");
-    assert!(table.hist_coll.get_index(1).expect("g_idx").read().unwrap().is_analyzed());
+    assert!(table.hist_coll.get_index(1).expect("g_idx").is_analyzed());
 }
 
 /// Go `TestNULLOnFullSampling` (`pkg/statistics`).

@@ -73,7 +73,7 @@ pub struct TaskRegister {
     second_ttl: i64,
     key: String,
     cur_lease_id: i64,
-    keepalive: Option<(tidb_goruntime::chan::Sender<()>, std::thread::JoinHandle<i64>)>,
+    keepalive: Option<(tidb_goruntime::chan::Sender<()>, tidb_goruntime::proc::JoinHandle<i64>)>,
 }
 
 impl TaskRegister {
@@ -114,9 +114,8 @@ impl TaskRegister {
             (Arc::clone(&self.client), self.key.clone(), self.second_ttl);
         let ttl = Duration::from_secs(u64::try_from(second_ttl).unwrap_or(0));
         let interval = (ttl / 3).max(Duration::from_secs(1));
-        let handle = std::thread::Builder::new()
-            .name("br-task-register".into())
-            .spawn(move || {
+        let handle = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+            .name("br-task-register".into()), move || {
                 keepalive_loop(
                     client.as_ref(),
                     &key,
@@ -274,7 +273,6 @@ fn keepalive_loop(
                     sleep_retry_interval();
                     continue;
                 }
-                need_reput_kv = false;
             }
             // recreate keepalive: the next CONSUMERESP round keeps `lease`.
             break;

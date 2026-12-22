@@ -26,8 +26,7 @@
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_charset::Collation;
 use tidb_stats::histogram::{
-    deep_slice, merge_histograms, value_to_bytes, Bucket, Histogram,
-    HistogramMergeError, OutOfRangeContext, TopNMergeEntry,
+    deep_slice, merge_histograms, value_to_bytes, Bucket, Histogram, OutOfRangeContext, TopNMergeEntry,
 };
 use tidb_stats::row_estimate::default_row_est;
 
@@ -590,28 +589,6 @@ fn source_merge_histogram(buckets: &[IntBucket], total_column_size: i64) -> Hist
     histogram
 }
 
-fn encoded_int(value: i64) -> Datum {
-    let comparable = (value as u64 ^ (1_u64 << 63)).to_be_bytes();
-    let mut encoded = Vec::with_capacity(9);
-    encoded.push(3); // Go codec.intFlag.
-    encoded.extend_from_slice(&comparable);
-    Datum::Bytes(encoded)
-}
-
-fn source_index_merge_histogram(buckets: &[IntBucket], total_column_size: i64) -> Histogram {
-    let mut histogram = Histogram::new(0, 0, 0, 0, &blob(), buckets.len(), total_column_size);
-    for &(lower, upper, count, repeat, ndv) in buckets {
-        histogram.append_bucket_with_ndv(
-            encoded_int(lower),
-            encoded_int(upper),
-            count,
-            repeat,
-            ndv,
-        );
-    }
-    histogram
-}
-
 fn assert_int_buckets(actual: &Histogram, expected: &[IntBucket]) {
     assert_eq!(actual.buckets.len(), expected.len());
     for (index, (bucket, expected)) in actual.buckets.iter().zip(expected).enumerate() {
@@ -620,25 +597,6 @@ fn assert_int_buckets(actual: &Histogram, expected: &[IntBucket]) {
             &int_bucket(expected.0, expected.1, expected.2, expected.3, expected.4),
             "bucket {index}"
         );
-    }
-}
-
-fn assert_index_buckets(actual: &Histogram, expected: &[IntBucket]) {
-    assert_eq!(actual.buckets.len(), expected.len());
-    for (index, (bucket, expected)) in actual.buckets.iter().zip(expected).enumerate() {
-        assert_eq!(
-            bucket.lower_bound,
-            encoded_int(expected.0),
-            "lower bound {index}"
-        );
-        assert_eq!(
-            bucket.upper_bound,
-            encoded_int(expected.1),
-            "upper bound {index}"
-        );
-        assert_eq!(bucket.count, expected.2, "count {index}");
-        assert_eq!(bucket.repeat, expected.3, "repeat {index}");
-        assert_eq!(bucket.ndv, expected.4, "ndv {index}");
     }
 }
 

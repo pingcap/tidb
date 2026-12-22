@@ -791,6 +791,11 @@ fn a_finished_statement_leaves_no_plan_source_on_its_process_row() {
     session.run("INSERT INTO t VALUES (1, 10)").unwrap();
     session.run("SELECT b FROM t WHERE a = 1").unwrap();
     let cell = session.process_plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    assert!(cell.stmt_plan.is_some(), "the statement published its plan");
+    assert!(cell.plan.is_some(), "the process row keeps the published plan (Go `SetProcessInfo`)");
     assert!(cell.plan_source.is_none(), "but no longer holds a source rendering it");
+    // Go's `ExecStmt` (the summary's and the slow log's `LazyInfo`) goes
+    // with the statement: a cached plan the next execution rebuilds in
+    // place must not stay shared with it, or the rebuild copies the plan.
+    assert!(cell.stmt_plan.is_none(), "nor the statement's own plan");
+    assert!(cell.stmt_runtime_stats_coll.is_none(), "nor the statement's runtime statistics");
 }

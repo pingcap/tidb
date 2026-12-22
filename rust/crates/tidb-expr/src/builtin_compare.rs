@@ -583,8 +583,8 @@ fn refine_unsigned_arguments(
     }
     fn column_of(expression: &Expression) -> Option<&FieldType> {
         match expression {
-            Expression::Column(column) => column.ret_type.as_ref(),
-            Expression::CorrelatedColumn(column) => column.column.ret_type.as_ref(),
+            Expression::Column(column) => column.ret_type.as_deref(),
+            Expression::CorrelatedColumn(column) => column.column.ret_type.as_deref(),
             _ => None,
         }
     }
@@ -593,7 +593,7 @@ fn refine_unsigned_arguments(
         (Expression::Constant(constant), column) => (column_of(column), constant, false, mirrored),
         _ => return,
     };
-    let (Some(column), Some(constant_type)) = (column, constant.ret_type.as_ref()) else {
+    let (Some(column), Some(constant_type)) = (column, constant.ret_type.as_deref()) else {
         return;
     };
     let mut empty = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
@@ -970,7 +970,7 @@ mod tests {
                                 format!("mode={mode} {code:?} {shape} {value:?} flip={flip}");
                             if let Some(expected) = expected {
                                 assert_eq!(
-                                    actual.ret_type.as_ref().unwrap().code(),
+                                    actual.ret_type.as_deref().unwrap().code(),
                                     FieldTypeCode::Datetime,
                                     "{case}"
                                 );
@@ -1127,7 +1127,7 @@ mod tests {
                     "{text} {op}"
                 );
                 assert_eq!(
-                    actual.ret_type.as_ref().unwrap().code(),
+                    actual.ret_type.as_deref().unwrap().code(),
                     if unchanged {
                         FieldTypeCode::NewDecimal
                     } else if exceptional {
@@ -1262,7 +1262,7 @@ mod tests {
                                             constant.value,
                                             Datum::Int(i64::from(index == flip))
                                         );
-                                        let field = constant.ret_type.as_ref().unwrap();
+                                        let field = constant.ret_type.as_deref().unwrap();
                                         assert_eq!(field.code(), FieldTypeCode::Tiny);
                                         assert!(field.is_unsigned());
                                     }
@@ -1344,7 +1344,7 @@ mod tests {
                 constant.value.sql_string().unwrap(),
                 "1995-03-13 00:00:00.000000"
             );
-            let target = constant.ret_type.as_ref().unwrap();
+            let target = constant.ret_type.as_deref().unwrap();
             assert_eq!(target.code(), FieldTypeCode::Datetime);
             assert_eq!(target.flen(), 26);
             assert_eq!(target.decimal(), 6);
@@ -1401,7 +1401,7 @@ mod tests {
             panic!("BIGINT operand was not cast: {:?}", comparison.args[1]);
         };
         assert_eq!(cast.func_name.lowercase(), "cast");
-        let target = cast.ret_type.as_ref().unwrap();
+        let target = cast.ret_type.as_deref().unwrap();
         assert_eq!(target.code(), FieldTypeCode::NewDecimal);
         assert_eq!(target.flen(), 20);
         assert_eq!(target.decimal(), 0);
@@ -1445,7 +1445,7 @@ mod tests {
                 else {
                     panic!("folded decimal")
                 };
-                let field_type = constant.ret_type.as_ref().unwrap();
+                let field_type = constant.ret_type.as_deref().unwrap();
                 assert_eq!(field_type.code(), FieldTypeCode::NewDecimal);
                 assert_eq!(field_type.flen(), precision);
                 assert_eq!(field_type.decimal(), 0);
@@ -2239,6 +2239,5 @@ pub fn get_cmp_function(lhs: &Expression, rhs: &Expression) -> CompareFunc {
         EvalType::Datetime | EvalType::Timestamp => CompareFunc::Time,
         EvalType::Json => CompareFunc::Json,
         EvalType::VectorFloat32 => CompareFunc::VectorFloat32,
-        other => panic!("cannot compare with {other:?}"),
     }
 }

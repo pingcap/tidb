@@ -113,6 +113,7 @@ fn response(
 }
 
 /// Go `Server.startStatusHTTP`: DXF endpoints are registered only for SYSTEM.
+#[cfg(test)]
 pub(crate) fn serve(
     path: &str,
     request: &str,

@@ -335,7 +335,7 @@ pub fn adjust_three_stage_single_distinct(
         if index == distinct_pos {
             // Go's middle distinct result is merged by SUM at the final
             // single-partition stage.
-            function.base.name = names::SUM.to_owned();
+            function.base.name = names::SUM.into();
             function.has_distinct = false;
             function.base.args = vec![Expression::Column(middle_schema.columns[index].clone())];
         } else {
@@ -359,7 +359,7 @@ pub fn adjust_three_stage_single_distinct(
 
     Ok(Some(ThreeStageAggSplit {
         partial,
-        middle: PhysicalPlan::HashAgg(middle_hash),
+        middle: PhysicalPlan::HashAgg(crate::PlanBox::new(middle_hash)),
         final_agg: PhysicalPlan::HashAgg(final_hash),
         partition_cols,
     }))
@@ -434,12 +434,12 @@ pub fn adjust_three_stage_multi_distinct_with_group_ndv_skew_ratio(
     });
     expand_base.base.set_stats(expanded_stats.clone());
     expand_base.base.set_schema(Some(expand_schema.clone()));
-    let expand = PhysicalPlan::Expand(PhysicalExpand {
+    let expand = PhysicalPlan::Expand(crate::PlanBox::new(PhysicalExpand {
         base: expand_base,
         grouping_id_col: Some(grouping_id_col.clone()),
         grouping_sets: grouping_sets.clone(),
         ..PhysicalExpand::default()
-    });
+    }));
     // Go clones the final aggregate into the middle one with a new base plan
     // (its plan id) before it builds `proj4Partial`.
     let middle_id = plan_ids.alloc();
@@ -481,7 +481,7 @@ pub fn adjust_three_stage_multi_distinct_with_group_ndv_skew_ratio(
         };
         let argument_type = argument.static_type().cloned();
         let mut null = Constant::new_null();
-        null.ret_type = argument.static_type().cloned();
+        null.ret_type = argument.static_type().cloned().map(tidb_datatype::SharedFieldType::new);
         let condition = builder
             .new_function(
                 "eq",
@@ -521,11 +521,11 @@ pub fn adjust_three_stage_multi_distinct_with_group_ndv_skew_ratio(
     projection_base
         .base
         .set_schema(Some(Schema::new(projection_columns)));
-    let partial_projection = PhysicalPlan::Projection(PhysicalProjection {
+    let partial_projection = PhysicalPlan::Projection(crate::PlanBox::new(PhysicalProjection {
         base: projection_base,
         exprs: projection_exprs,
         ..Default::default()
-    });
+    }));
 
     let mut middle_hash = PhysicalHashAgg {
         base: final_hash.base.clone(),
@@ -564,7 +564,7 @@ pub fn adjust_three_stage_multi_distinct_with_group_ndv_skew_ratio(
 
     for (index, function) in final_hash.agg_funcs.iter_mut().enumerate() {
         if function.has_distinct {
-            function.base.name = names::SUM.to_owned();
+            function.base.name = names::SUM.into();
             function.has_distinct = false;
             function.base.args = vec![Expression::Column(middle_schema.columns[index].clone())];
         } else {
@@ -609,7 +609,7 @@ pub fn adjust_three_stage_multi_distinct_with_group_ndv_skew_ratio(
         expand,
         partial_projection,
         partial: PhysicalPlan::HashAgg(partial_hash),
-        middle: PhysicalPlan::HashAgg(middle_hash),
+        middle: PhysicalPlan::HashAgg(crate::PlanBox::new(middle_hash)),
         final_agg: PhysicalPlan::HashAgg(final_hash),
         partition_cols,
     }))
@@ -781,14 +781,14 @@ pub fn convert_avg_for_mpp(
         }
 
         let mut count = function.clone();
-        count.base.name = names::COUNT.to_owned();
+        count.base.name = names::COUNT.into();
         if count.base.type_infer(&ctx).is_err() {
             return Ok(None);
         }
         let count_column = Column::new(alloc.alloc(), count.base.ret_type.clone());
 
         let mut sum = function.clone();
-        sum.base.name = names::SUM.to_owned();
+        sum.base.name = names::SUM.into();
         if sum
             .base
             .type_infer_4_avg_sum(&function.base.ret_type)
@@ -797,7 +797,7 @@ pub fn convert_avg_for_mpp(
             return Ok(None);
         }
         let mut sum_column = output_column.clone();
-        sum_column.ret_type = Some(sum.base.ret_type.clone());
+        sum_column.ret_type = Some(tidb_datatype::SharedFieldType::new(sum.base.ret_type.clone()));
 
         new_agg_funcs.push(count);
         new_agg_funcs.push(sum);
@@ -824,10 +824,7 @@ pub fn convert_avg_for_mpp(
             .new_function(
                 "div",
                 Some(
-                    output_column
-                        .ret_type
-                        .clone()
-                        .unwrap_or_else(|| function.base.ret_type.clone()),
+                    output_column.ret_type.as_deref().map_or_else(|| function.base.ret_type.clone(), tidb_datatype::FieldType::clone),
                 ),
                 vec![Expression::Column(sum_column), denominator],
             )
@@ -844,7 +841,7 @@ pub fn convert_avg_for_mpp(
         BasePhysicalPlan::new(plan_ids, "Projection", agg.base.base.query_block_offset());
     projection_base
         .base
-        .set_stats(agg.base.base.stats_info().cloned());
+        .set_stats_shared(agg.base.base.stats_shared().cloned());
     projection_base
         .base
         .set_schema(Some(original_schema.clone()));
@@ -1027,7 +1024,7 @@ fn get_distinct_expr(
                         panic!("NewAggFuncDesc FirstRow meets error: {error:?}")
                     });
             let mut new_col = gby_col;
-            new_col.ret_type = Some(first_row.base.ret_type.clone());
+            new_col.ret_type = Some(tidb_datatype::SharedFieldType::new(first_row.base.ret_type.clone()));
             state.partial.agg_funcs.push(first_row);
             state.partial.schema.append([new_col.clone()]);
             if only_add_first_row {
@@ -1055,11 +1052,44 @@ pub fn build_final_mode_aggregation(
     partial_is_cop: bool,
     is_mpp_task: bool,
 ) -> Option<FinalModeSplit> {
+    build_final_mode_aggregation_of(
+        ctx,
+        alloc,
+        AggInfoRef {
+            agg_funcs: &original.agg_funcs,
+            group_by_items: &original.group_by_items,
+            schema: &original.schema,
+        },
+        partial_is_cop,
+        is_mpp_task,
+    )
+}
+
+/// [`AggInfo`] borrowed from the aggregate being split: Go passes the
+/// operator's own slices.
+#[derive(Clone, Copy)]
+pub struct AggInfoRef<'a> {
+    /// Go `AggFuncs`.
+    pub agg_funcs: &'a [AggFuncDesc],
+    /// Go `GroupByItems`.
+    pub group_by_items: &'a [Expression],
+    /// Go `Schema`.
+    pub schema: &'a Schema,
+}
+
+/// [`build_final_mode_aggregation`] over borrowed parts.
+pub fn build_final_mode_aggregation_of(
+    ctx: &impl Columns,
+    alloc: &ColumnIdAllocator,
+    original: AggInfoRef<'_>,
+    partial_is_cop: bool,
+    is_mpp_task: bool,
+) -> Option<FinalModeSplit> {
     let mut first_row_func_map: HashMap<usize, usize> =
         HashMap::with_capacity(original.agg_funcs.len());
     let mut partial = AggInfo {
         agg_funcs: Vec::with_capacity(original.agg_funcs.len()),
-        group_by_items: original.group_by_items.clone(),
+        group_by_items: original.group_by_items.to_vec(),
         schema: Schema::default(),
     };
     let mut partial_cursor = 0usize;
@@ -1206,16 +1236,10 @@ pub fn build_final_mode_aggregation(
                             .and_then(Expression::static_type)
                             .cloned()
                             .unwrap_or_else(|| {
-                                original.schema.columns[i]
-                                    .ret_type
-                                    .clone()
-                                    .unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong))
+                                original.schema.columns[i].ret_type.as_deref().map_or_else(|| FieldType::new(FieldTypeCode::LongLong), tidb_datatype::FieldType::clone)
                             })
                     } else {
-                        original.schema.columns[i]
-                            .ret_type
-                            .clone()
-                            .unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong))
+                        original.schema.columns[i].ret_type.as_deref().map_or_else(|| FieldType::new(FieldTypeCode::LongLong), tidb_datatype::FieldType::clone)
                     };
                 partial
                     .schema
@@ -1227,16 +1251,16 @@ pub fn build_final_mode_aggregation(
             }
             if agg_func.name() == names::AVG {
                 let mut cnt_agg = agg_func.clone();
-                cnt_agg.base.name = names::COUNT.to_owned();
+                cnt_agg.base.name = names::COUNT.into();
                 if cnt_agg.base.type_infer(ctx).is_err() {
                     // must not happen (Go's comment) — one phase.
                     return None;
                 }
                 partial.schema.columns[partial_cursor - 2].ret_type =
-                    Some(cnt_agg.base.ret_type.clone());
+                    Some(tidb_datatype::SharedFieldType::new(cnt_agg.base.ret_type.clone()));
                 // Deep clone, to avoid sharing the arguments.
                 let mut sum_agg = agg_func.clone();
-                sum_agg.base.name = names::SUM.to_owned();
+                sum_agg.base.name = names::SUM.into();
                 if sum_agg
                     .base
                     .type_infer_4_avg_sum(&agg_func.base.ret_type)
@@ -1245,17 +1269,14 @@ pub fn build_final_mode_aggregation(
                     return None;
                 }
                 partial.schema.columns[partial_cursor - 1].ret_type =
-                    Some(sum_agg.base.ret_type.clone());
+                    Some(tidb_datatype::SharedFieldType::new(sum_agg.base.ret_type.clone()));
                 partial.agg_funcs.push(cnt_agg);
                 partial.agg_funcs.push(sum_agg);
             } else if agg_func.name() == names::APPROX_COUNT_DISTINCT
                 || agg_func.name() == names::GROUP_CONCAT
             {
                 let mut new_agg_func = agg_func.clone();
-                new_agg_func.base.ret_type = partial.schema.columns[partial_cursor - 1]
-                    .ret_type
-                    .clone()
-                    .unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong));
+                new_agg_func.base.ret_type = partial.schema.columns[partial_cursor - 1].ret_type.as_deref().map_or_else(|| FieldType::new(FieldTypeCode::LongLong), tidb_datatype::FieldType::clone);
                 partial.agg_funcs.push(new_agg_func);
                 if agg_func.name() == names::GROUP_CONCAT {
                     // Append the trailing separator arg.
@@ -1285,7 +1306,7 @@ pub fn build_final_mode_aggregation(
 
         final_agg.agg_funcs.push(AggFuncDesc {
             base: tidb_expression_aggregation::BaseFuncDesc {
-                name: final_name,
+                name: final_name.into(),
                 args,
                 ret_type: agg_func.base.ret_type.clone(),
             },
@@ -1569,6 +1590,13 @@ fn new_partial_aggregate_with_mode(
     new_partial_aggregate_for_store(ctx, alloc, plan, plan_ids, tidb_kv::store_type::StoreType::TiKv, is_mpp, blacklist, report)
 }
 
+/// Go `containsMaxMinCountAgg` (`base_physical_agg.go:525`).
+fn contains_max_min_count_agg(agg_funcs: &[AggFuncDesc]) -> bool {
+    agg_funcs
+        .iter()
+        .any(|agg_func| tidb_expression_aggregation::is_max_min_count(agg_func.name()))
+}
+
 fn new_partial_aggregate_for_store(
     ctx: &impl Columns,
     alloc: &ColumnIdAllocator,
@@ -1600,18 +1628,23 @@ fn new_partial_aggregate_for_store(
             ))
         }
     };
-    let is_tiflash = store == tidb_kv::store_type::StoreType::TiFlash;
     // Check if this aggregation can push down.
     let can_push = check_agg_can_push_cop(agg_funcs, group_by_items, store, blacklist, report);
     if !can_push {
         return Ok((None, plan));
     }
-    let original = AggInfo {
-        agg_funcs: agg_funcs.clone(),
-        group_by_items: group_by_items.clone(),
-        schema: plan.schema().cloned().unwrap_or_default(),
+    // max_count/min_count currently support only one-stage execution on TiFlash.
+    // Do not split them into partial/final here.
+    if store == tidb_kv::store_type::StoreType::TiFlash && contains_max_min_count_agg(agg_funcs) {
+        return Ok((None, plan));
+    }
+    let no_schema = Schema::default();
+    let original = AggInfoRef {
+        agg_funcs,
+        group_by_items,
+        schema: plan.schema().unwrap_or(&no_schema),
     };
-    let Some(mut split) = build_final_mode_aggregation(ctx, alloc, &original, true, is_mpp) else {
+    let Some(mut split) = build_final_mode_aggregation_of(ctx, alloc, original, true, is_mpp) else {
         return Ok((None, plan));
     };
     // A stream aggregate whose split grew the group-by (a pushed distinct
@@ -1642,28 +1675,30 @@ fn new_partial_aggregate_for_store(
     // Go mutates `p` into the partial half (same plan id, same stats) and
     // Init's a NEW final of the same kind above it, with
     // `ExpectedCnt: math.MaxFloat64` and `p`'s stats.
-    let mut partial = plan.clone();
     let mut final_base =
         crate::BasePhysicalPlan::new(plan_ids, plan.tp(), plan.query_block_offset());
-    final_base.base.set_stats(plan.stats_info().cloned());
+    final_base.base.set_stats_shared(plan.stats_shared().cloned());
     final_base.set_children_req_props(vec![Some(
         tidb_planner_property::PhysicalProperty::default(),
     )]);
     let mut final_plan = match &plan {
-        PhysicalPlan::HashAgg(_) => PhysicalPlan::HashAgg(crate::PhysicalHashAgg {
+        PhysicalPlan::HashAgg(_) => PhysicalPlan::HashAgg(crate::PlanBox::new(crate::PhysicalHashAgg {
             base: final_base,
             agg_funcs: Vec::new(),
             group_by_items: Vec::new(),
             mpp_run_mode: mpp_run_mode.unwrap_or_default(),
             ..Default::default()
-        }),
-        PhysicalPlan::StreamAgg(_) => PhysicalPlan::StreamAgg(crate::PhysicalStreamAgg {
+        })),
+        PhysicalPlan::StreamAgg(_) => PhysicalPlan::StreamAgg(crate::PlanBox::new(crate::PhysicalStreamAgg {
             base: final_base,
             agg_funcs: Vec::new(),
             group_by_items: Vec::new(),
-        }),
+        })),
         _ => unreachable!("the aggregate variant was checked above"),
     };
+    // The partial half is `plan` itself (Go mutates `p`): no other handle
+    // shares it, so the writes below do not copy it.
+    let mut partial = plan;
     match (&mut partial, &mut final_plan) {
         (PhysicalPlan::HashAgg(part), PhysicalPlan::HashAgg(fin)) => {
             part.agg_funcs = split.partial.agg_funcs;
@@ -1830,6 +1865,32 @@ mod tests {
         assert_eq!(split.final_agg.agg_funcs[0].base.args.len(), 2);
     }
 
+    /// Go `NewPartialAggregate`: TiFlash runs max_count/min_count in one
+    /// stage, so the MPP split leaves the aggregate whole; max still splits.
+    #[test]
+    fn tiflash_keeps_max_min_count_in_one_stage() {
+        let input = bigint_col(1);
+        for (name, splits) in [(names::MAX, true), (names::MAX_COUNT, false), (names::MIN_COUNT, false)] {
+            let descriptor = agg(name, &input, false);
+            let output = Column::new(20, descriptor.base.ret_type.clone());
+            let plan_ids = tidb_planner_core_base::PlanIdAllocator::new();
+            let column_ids = ColumnIdAllocator::new();
+            column_ids.alloc();
+            let mut base = crate::BasePhysicalPlan::new(&plan_ids, "HashAgg", 0);
+            base.base.set_schema(Some(Schema::new(vec![output])));
+            let plan = crate::PhysicalPlan::HashAgg(crate::PlanBox::new(crate::PhysicalHashAgg {
+                base,
+                agg_funcs: vec![descriptor],
+                group_by_items: Vec::new(),
+                ..Default::default()
+            }));
+            let (partial, _) =
+                new_partial_aggregate_mpp(&ctx(), &column_ids, plan, &plan_ids, &Default::default(), &|_| {})
+                    .expect("split");
+            assert_eq!(partial.is_some(), splits, "{name}");
+        }
+    }
+
     #[test]
     fn mpp_avg_conversion_exposes_count_sum_and_division_projection() {
         let input = bigint_col(1);
@@ -1843,12 +1904,12 @@ mod tests {
         base.set_children_req_props(vec![Some(
             tidb_planner_property::PhysicalProperty::default(),
         )]);
-        let mut plan = crate::PhysicalPlan::HashAgg(crate::PhysicalHashAgg {
+        let mut plan = crate::PhysicalPlan::HashAgg(crate::PlanBox::new(crate::PhysicalHashAgg {
             base,
             agg_funcs: vec![avg],
             group_by_items: Vec::new(),
             ..Default::default()
-        });
+        }));
 
         let projection = convert_avg_for_mpp(&mut plan, &column_ids, &plan_ids)
             .expect("AVG conversion")

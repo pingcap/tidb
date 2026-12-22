@@ -77,7 +77,6 @@ impl BoundaryColumn {
         })
     }
 
-    #[inline]
     pub(crate) fn append_pair(
         self,
         chunk: &Chunk,
@@ -111,7 +110,6 @@ impl BoundaryColumn {
 }
 
 impl KeyType {
-    #[inline]
     fn append(
         self,
         view: &RawCells<'_>,

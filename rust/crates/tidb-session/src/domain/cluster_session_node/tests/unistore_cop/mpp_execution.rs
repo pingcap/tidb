@@ -2095,7 +2095,7 @@ fn a_tiflash_request_names_no_resource_group_without_resource_control_like_go() 
             }
         }
     })));
-    let mut names = |session: &mut Session, engine: &str, batch_cop: u8| {
+    let names = |session: &mut Session, engine: &str, batch_cop: u8| {
         rows(session, &format!("set @@session.tidb_isolation_read_engines='{engine}'"));
         rows(session, &format!("set @@tidb_allow_batch_cop = {batch_cop}"));
         sent.lock().unwrap().clear();
@@ -2296,7 +2296,7 @@ impl DisaggregatedTiFlash {
         conf.disaggregated_tiflash = true;
         conf.use_auto_scaler = use_auto_scaler;
         tidb_config::config_tree::config::store_global_config(conf);
-        Self(previous)
+        Self(previous.into())
     }
 }
 
@@ -2664,7 +2664,7 @@ fn test_inverted_index() {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .normalized_plan
             .clone();
-        let decoded = String::from_utf8(tidb_plancodec::decode_normalized_plan(normalized).unwrap()).unwrap();
+        let decoded = String::from_utf8(tidb_plancodec::decode_normalized_plan(normalized.as_bytes()).unwrap()).unwrap();
         // Go `getPlanRows`.
         let got: Vec<String> = decoded.replace('\t', " ").split('\n').map(str::to_owned).collect();
         let want: Vec<String> =

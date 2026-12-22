@@ -6,7 +6,6 @@
 //! seam" and "refused before the seam" two different sentences a test can
 //! tell apart.
 
-use tidb_privilege::PrivilegeTypeExt;
 use super::super::*;
 use super::mock_cluster::*;
 use super::mock_seams::*;
@@ -14,7 +13,6 @@ use super::node_fixture::*;
 use crate::domain::configured_user_store::ConfiguredUserStore;
 use crate::domain::session_api::{ConnectionCancellation, ConnectionClose};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use tidb_goruntime::sync::Condvar;
 use tidb_datatype::Datum;
 
@@ -125,7 +123,7 @@ fn usage_workers_stop_before_the_shutdown_delta_flush() {
     });
     let worker_stop = Arc::clone(&stop);
     let worker_events = Arc::clone(&events);
-    let thread = std::thread::spawn(move || {
+    let thread = tidb_goruntime::go::spawn(move || {
         worker_stop.wait(std::time::Duration::from_secs(60));
         worker_events.lock().unwrap().push("stopped");
     });

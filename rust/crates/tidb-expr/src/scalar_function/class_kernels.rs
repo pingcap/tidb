@@ -118,7 +118,7 @@ session_values! {
     /// Go `builtinDatabaseSig`: NULL when no database is selected.
     database => |ctx| string_or_null(ctx.current_database());
     /// Go `builtinVersionSig`: the string `@@version` reports.
-    version => |ctx| Datum::new_string_datum(tidb_mysql::consts::runtime_versions().server_version.into_bytes());
+    version => |_ctx| Datum::new_string_datum(tidb_mysql::consts::runtime_versions().server_version.into_bytes());
     /// Go `builtinTiDBVersionSig`.
     tidb_version => |ctx| Datum::new_string_datum(ctx.tidb_info().into_bytes());
     /// Go `builtinTiDBIsDDLOwnerSig.evalInt`: 1 or 0, never NULL.
@@ -517,9 +517,12 @@ pub(crate) fn is_used_lock(function: &ScalarFunction, values: &[Datum], ctx: &dy
 
 /// Go `builtinGetVar*Sig`: the variable's name is a build-time constant and
 /// its value is converted onto the type the build declared.
-pub(crate) fn getvar(function: &ScalarFunction, ctx: &dyn Columns, _: Row<'_>) -> Result<Datum, EvalError> {
-    let (Some(var), Some(ret_type)) = (function.uservar_name(), function.ret_type.as_ref()) else {
-        return Err(EvalError::Unsupported("GETVAR has no constant variable name"));
+pub(crate) fn getvar(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
+    let Some(ret_type) = function.ret_type.as_deref() else {
+        return Err(EvalError::Unsupported("GETVAR has no result type"));
+    };
+    let Some(var) = uservar_name_at(function, ctx, row)? else {
+        return Ok(Datum::Null);
     };
     let kind = match ret_type.eval_type() {
         EvalType::Int if ret_type.is_unsigned() => "uint",
@@ -532,6 +535,24 @@ pub(crate) fn getvar(function: &ScalarFunction, ctx: &dyn Columns, _: Row<'_>) -
     uservar_as_kind(kind, ctx.get_uservar(&var).unwrap_or(Datum::Null), ctx)
 }
 
+/// Go `b.args[0].EvalString(ctx, row)` of `builtinGetVar*Sig` and
+/// `builtinSetVar*Sig`: the variable the call names, which a name computed
+/// for each row (`GETVAR(c)`, `SETVAR(CONCAT('k', c), 1)`) gives in any
+/// case; `None` for a NULL name.
+fn uservar_name_at(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Option<String>, EvalError> {
+    if let Some(name) = function.uservar_name() {
+        return Ok(Some(name));
+    }
+    let name = function.args[0].eval(ctx, row)?;
+    if name.is_null() {
+        return Ok(None);
+    }
+    let name = name
+        .sql_string()
+        .map_err(|_| EvalError::Unsupported("a user variable name must be text"))?;
+    Ok(Some(tidb_hack::go_to_lower(&name).into()))
+}
+
 /// Go `builtinSetVar*Sig`: `GetSessionVars` first, then the value; a NULL
 /// value is returned without touching the variable, any other is stored
 /// under the lowercased name (`SessionVars.SetUserVarVal`).
@@ -539,9 +560,9 @@ pub(crate) fn setvar(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>)
     let vars = tidb_expropt::SessionVarsPropReader
         .get_session_vars(ctx)
         .map_err(crate::builtin_ext::misc::opt_prop_error)?;
-    let var = function
-        .uservar_name()
-        .ok_or(EvalError::Unsupported("SETVAR has no constant variable name"))?;
+    let Some(var) = uservar_name_at(function, ctx, row)? else {
+        return Ok(Datum::Null);
+    };
     let value = function.args[1].eval(ctx, row)?;
     if !value.is_null() {
         vars.set_user_var_val(&tidb_hack::go_to_lower(&var), value.clone());

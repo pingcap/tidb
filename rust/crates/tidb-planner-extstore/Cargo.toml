@@ -23,7 +23,7 @@ tidb-vardef = { path = "../tidb-vardef" }
 chrono.workspace = true
 
 [dev-dependencies]
-tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-replayer = { path = "../tidb-replayer" }
 http = "1"
 percent-encoding = "2"
@@ -35,6 +35,7 @@ tidb-allocator-stats = { path = "../tidb-allocator-stats", features = ["jemalloc
 tidb-cgroup = { path = "../tidb-cgroup", features = ["failpoints"] }
 tidb-dev-unify = { path = "../tidb-dev-unify" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
+tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }
 tidb-memory = { path = "../tidb-memory", features = ["failpoints", "intest", "jemalloc"] }

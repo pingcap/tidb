@@ -385,6 +385,26 @@ impl crate::Visitable for TraceStmt {
         let _ = statement;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            format,
+            trace_plan,
+            trace_plan_target,
+            statement,
+        } = self;
+        if !crate::Visitable::accept_ref(statement.as_ref(), visitor) {
+            return false;
+        }
+        let _ = format;
+        let _ = trace_plan;
+        let _ = trace_plan_target;
+        let _ = statement;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for ExplainForStmt {
@@ -400,10 +420,32 @@ impl crate::Visitable for ExplainForStmt {
         let _ = connection_id;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            format,
+            connection_id,
+        } = self;
+        let _ = format;
+        let _ = connection_id;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for BinlogStmt {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { value } = self;
+        let _ = value;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -431,6 +473,24 @@ impl crate::Visitable for KillStmt {
         let _ = target;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            query,
+            tidb_extension,
+            target,
+        } = self;
+        if !crate::Visitable::accept_ref(target, visitor) {
+            return false;
+        }
+        let _ = query;
+        let _ = tidb_extension;
+        let _ = target;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for KillTarget {
@@ -444,6 +504,24 @@ impl crate::Visitable for KillTarget {
             }
             Self::Expr(field_0) => {
                 if !crate::Visitable::accept(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::ConnectionId(field_0) => {
+                let _ = field_0;
+            }
+            Self::Expr(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
                     return false;
                 }
                 let _ = field_0;
@@ -474,10 +552,46 @@ impl crate::Visitable for SetConfigStmt {
         let _ = value;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            target,
+            name,
+            value,
+        } = self;
+        if !crate::Visitable::accept_ref(target, visitor) {
+            return false;
+        }
+        if !crate::Visitable::accept_ref(value, visitor) {
+            return false;
+        }
+        let _ = target;
+        let _ = name;
+        let _ = value;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for SetConfigTarget {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Component(field_0) => {
+                let _ = field_0;
+            }
+            Self::Instance(field_0) => {
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -500,6 +614,19 @@ impl crate::Visitable for RecommendIndexOption {
         }
         let Self { name, value } = self;
         if !crate::Visitable::accept(value, visitor) {
+            return false;
+        }
+        let _ = name;
+        let _ = value;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { name, value } = self;
+        if !crate::Visitable::accept_ref(value, visitor) {
             return false;
         }
         let _ = name;
@@ -554,10 +681,68 @@ impl crate::Visitable for RecommendIndexStmt {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Run { sql, options } => {
+                for value in options.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = sql;
+                let _ = options;
+            }
+            Self::ReturnResult { sql, options } => {
+                for value in options.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = sql;
+            }
+            Self::ShowOption => {}
+            Self::Apply(field_0) => {
+                let _ = field_0;
+            }
+            Self::Ignore(field_0) => {
+                let _ = field_0;
+            }
+            Self::Set(field_0) => {
+                for value in field_0.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = field_0;
+            }
+            Self::Status => {}
+            Self::Cancel => {}
+            Self::Unknown(field_0) => {
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for ExtendedStatsType {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Cardinality => {}
+            Self::Dependency => {}
+            Self::Correlation => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -592,6 +777,28 @@ impl crate::Visitable for CreateStatisticsStmt {
         let _ = columns;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            if_not_exists,
+            name,
+            stats_type,
+            table,
+            columns,
+        } = self;
+        if !crate::Visitable::accept_ref(stats_type, visitor) {
+            return false;
+        }
+        let _ = if_not_exists;
+        let _ = name;
+        let _ = stats_type;
+        let _ = table;
+        let _ = columns;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for ServerControlStmt {
@@ -608,10 +815,38 @@ impl crate::Visitable for ServerControlStmt {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Shutdown => {}
+            Self::Restart => {}
+            Self::Help(field_0) => {
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for CalibrateWorkload {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Tpcc => {}
+            Self::OltpReadWrite => {}
+            Self::OltpReadOnly => {}
+            Self::OltpWriteOnly => {}
+            Self::Tpch10 => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -663,6 +898,43 @@ impl crate::Visitable for CalibrateResourceOption {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::StartTime(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::EndTime(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::DurationString(field_0) => {
+                let _ = field_0;
+            }
+            Self::DurationInterval { value, unit } => {
+                if !crate::Visitable::accept_ref(value, visitor) {
+                    return false;
+                }
+                let _ = value;
+                let _ = unit;
+            }
+            Self::Duration(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for CalibrateResourceStmt {
@@ -678,6 +950,26 @@ impl crate::Visitable for CalibrateResourceStmt {
         }
         for value in options.iter_mut() {
             if !crate::Visitable::accept(value, visitor) {
+                return false;
+            }
+        }
+        let _ = workload;
+        let _ = options;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { workload, options } = self;
+        if let Some(value) = workload.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        for value in options.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
                 return false;
             }
         }

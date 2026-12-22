@@ -37,7 +37,7 @@ pub fn convert_column_info(field: &ResultFieldMetadata) -> ColumnInfo {
         code.mysql_type()
     };
     let org_name = if field.empty_org_name {
-        String::new()
+        tidb_ast::Name::default()
     } else {
         field.org_name.clone()
     };
@@ -69,7 +69,7 @@ pub fn convert_column_info_owned(field: ResultFieldMetadata) -> ColumnInfo {
         code.mysql_type()
     };
     let org_name = if field.empty_org_name {
-        String::new()
+        tidb_ast::Name::default()
     } else {
         field.org_name
     };
@@ -212,11 +212,11 @@ use tidb_charset::Collation;
 
     fn field(code: FieldTypeCode) -> ResultFieldMetadata {
         ResultFieldMetadata {
-            schema: "test".to_owned(),
-            table: "alias".to_owned(),
-            org_table: "t".to_owned(),
-            name: "display".to_owned(),
-            org_name: "original".to_owned(),
+            schema: "test".into(),
+            table: "alias".into(),
+            org_table: "t".into(),
+            name: "display".into(),
+            org_name: "original".into(),
             empty_org_name: false,
             field_type: ResultFieldTypeMetadata {
                 code,

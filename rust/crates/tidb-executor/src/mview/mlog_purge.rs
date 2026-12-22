@@ -106,7 +106,7 @@ struct MLogPurgeDeletePlan {
 }
 
 /// What `resolvePurgeMaterializedViewLogMeta` answers.
-struct PurgeTarget {
+pub struct PurgeTarget {
     schema: String,
     base_table: tidb_model::TableInfo,
     mlog_name: String,
@@ -121,7 +121,7 @@ struct PurgeTarget {
 /// What a failed purge leaves for its failed-history fallback (Go's
 /// closure variables).
 #[derive(Default)]
-struct PurgeProgress {
+pub struct PurgeProgress {
     purge_job_id: u64,
     hist_running_inserted: bool,
     total_purge_rows: i64,

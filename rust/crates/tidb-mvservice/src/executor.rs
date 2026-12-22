@@ -288,7 +288,7 @@ impl TaskExecutor {
             self.workers_count.fetch_add(1, Ordering::SeqCst);
             self.workers_wg.add(1);
             let executor = Arc::clone(self);
-            std::thread::Builder::new()
+            tidb_goruntime::go::Builder::new()
                 .name("mvservice-task".to_owned())
                 .spawn(move || executor.worker_loop())
                 .expect("spawn an MV service task worker");
@@ -408,7 +408,7 @@ impl TaskExecutor {
         let timer = MvsTimer::new(timeout);
         let (done_tx, done_rx) = bounded(1);
         let task_name = name.clone();
-        std::thread::Builder::new()
+        tidb_goruntime::go::Builder::new()
             .name("mvservice-task-run".to_owned())
             .spawn(move || {
                 let _ = done_tx.send(safe_execute(&task_name, task));
@@ -440,7 +440,7 @@ impl TaskExecutor {
                     ],
                 );
                 let executor = Arc::clone(self);
-                std::thread::Builder::new()
+                tidb_goruntime::go::Builder::new()
                     .name("mvservice-task-timeout".to_owned())
                     .spawn(move || {
                         let result = done_rx.recv().unwrap_or_else(|_| Err("task result lost".to_owned()));

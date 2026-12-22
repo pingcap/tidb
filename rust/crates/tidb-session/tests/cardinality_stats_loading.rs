@@ -91,9 +91,9 @@ fn subset_index_cardinality_after_async_statistics_load() {
         catalog.load_needed_histograms(&shared.stats_handle()).unwrap();
         let loaded = catalog.table_statistics_in(&shared.stats_handle(), table_id).unwrap();
         for id in column_ids {
-            assert!(loaded.hist_coll.get_column(id).unwrap().read().unwrap().is_full_load());
+            assert!(loaded.hist_coll.get_column(id).unwrap().is_full_load());
         }
-        assert!(loaded.hist_coll.get_index(index_id).unwrap().read().unwrap().is_full_load());
+        assert!(loaded.hist_coll.get_index(index_id).unwrap().is_full_load());
     }
     assert!(!queued(), "domain loading must consume the demand");
     let output: serde_json::Value = serde_json::from_str(include_str!(
@@ -166,8 +166,6 @@ fn datetime_range_overflow_survives_async_statistics_load() {
             .unwrap()
             .hist_coll
             .get_column(column_id)
-            .unwrap()
-            .read()
             .unwrap()
             .is_full_load());
     }

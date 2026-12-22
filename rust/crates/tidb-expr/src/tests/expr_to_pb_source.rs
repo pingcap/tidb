@@ -130,7 +130,7 @@ fn by_item_json(item: &tipb::ByItem) -> Value {
 /// Go `genColumn`.
 fn gen_column(tp: FieldTypeCode, id: i64) -> Column {
     let mut column = Column::default();
-    column.ret_type = Some(FieldType::new(tp));
+    column.ret_type = Some(tidb_datatype::SharedFieldType::new(FieldType::new(tp)));
     column.id = id;
     column.index = id;
     column
@@ -142,7 +142,7 @@ fn col(tp: FieldTypeCode, id: i64) -> Expression {
 
 /// Go `columnCollation`.
 fn column_collation(mut column: Column, chs: &str, coll: &str) -> Expression {
-    let ret_type = column.ret_type.as_mut().expect("genColumn sets the type");
+    let ret_type = column.ret_type.as_deref_mut().expect("genColumn sets the type");
     ret_type.set_charset_name(chs);
     ret_type.set_collation_name(coll);
     Expression::Column(column)
@@ -487,7 +487,7 @@ fn json_function_argument_casts_match_go() {
         let mut column = gen_column(tp, index);
         column.id = index + 1;
         column.unique_id = index + 1;
-        let ret_type = column.ret_type.as_mut().unwrap();
+        let ret_type = column.ret_type.as_deref_mut().unwrap();
         if let Some((chs, coll)) = charset {
             ret_type.set_charset_name(chs);
             ret_type.set_collation_name(coll);

@@ -19,6 +19,8 @@
 //! without a cluster ([`Service::mock_for_test`], Go `MockForTest`) the
 //! process serves itself.
 
+#![recursion_limit = "256"]
+
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
@@ -697,9 +699,8 @@ impl autoid::auto_id_alloc_server::AutoIdAlloc for GrpcService {
 /// (the store's sync client refuses to run inside one).
 async fn run_blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, tonic::Status> {
     let (respond, response) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("autoid-service".into())
-        .spawn(move || {
+    tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+        .name("autoid-service".into()), move || {
             let _ = respond.send(work());
         })
         .map_err(|error| tonic::Status::internal(error.to_string()))?;

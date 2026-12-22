@@ -81,7 +81,6 @@ pub fn encode(dst: &mut [u8], bytes: &[u8]) -> usize {
     len
 }
 
-#[inline]
 fn append_hex(dst: &mut Vec<u8>, bytes: &[u8], first_letter: u8) {
     let start = dst.len();
     let end = start
@@ -91,7 +90,6 @@ fn append_hex(dst: &mut Vec<u8>, bytes: &[u8], first_letter: u8) {
     encode_hex(&mut dst[start..], bytes, first_letter);
 }
 
-#[inline]
 fn encode_hex(dst: &mut [u8], bytes: &[u8], first_letter: u8) {
     let (pairs, _) = dst.as_chunks_mut::<2>();
     let digit = |nibble| {

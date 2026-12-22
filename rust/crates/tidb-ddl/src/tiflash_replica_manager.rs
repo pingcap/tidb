@@ -41,7 +41,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::Duration;
 
 use tidb_log::{Field, Value};
@@ -124,8 +124,11 @@ struct PollState {
 pub struct TiFlashManagementContext {
     /// The latest TiFlash write stores.
     pub tiflash_stores: Vec<pd_http::StoreInfo>,
+    /// Go `TiKVStores`.
     pub tikv_stores: Vec<pd_http::StoreInfo>,
+    /// Go `PollCounter`.
     pub poll_counter: u64,
+    /// Go `Backoff`.
     pub backoff: PollTiFlashBackoffContext,
     /// Tables waiting for a progress update after they became available.
     pub updating_progress_tables: VecDeque<AvailableTableID>,
@@ -153,7 +156,9 @@ impl TiFlashManagementContext {
 /// Go `AvailableTableID`: an available table waiting for its progress.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AvailableTableID {
+    /// Go `ID`.
     pub id: i64,
+    /// Go `IsPartition`.
     pub is_partition: bool,
 }
 
@@ -237,8 +242,11 @@ pub const POLL_TIFLASH_BACKOFF_RATE: TiFlashTick = 1.5;
 /// counts every tick since the element was created.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PollTiFlashBackoffElement {
+    /// Go `Counter`.
     pub counter: i64,
+    /// Go `Threshold`.
     pub threshold: TiFlashTick,
+    /// Go `TotalCounter`.
     pub total_counter: i64,
 }
 
@@ -292,9 +300,14 @@ impl Default for PollTiFlashBackoffElement {
 /// tables.
 #[derive(Debug)]
 pub struct PollTiFlashBackoffContext {
+    /// Go `MinThreshold`.
     pub min_threshold: TiFlashTick,
+    /// Go `MaxThreshold`.
     pub max_threshold: TiFlashTick,
+    /// Go `Capacity`: limits tables a backoff pool can handle, in order to limit handling of big
+    /// tables.
     pub capacity: i64,
+    /// Go `Rate`.
     pub rate: TiFlashTick,
     elements: HashMap<i64, PollTiFlashBackoffElement>,
 }
@@ -399,7 +412,6 @@ struct ReplicaTable {
     id: i64,
     is_partition: bool,
     count: u64,
-    labels: Vec<String>,
     available: bool,
     logical_available: bool,
 }
@@ -421,7 +433,6 @@ fn replica_tables(catalog: &tidb_infoschema::SessionExtendedInfoSchema) -> Vec<R
                     id,
                     is_partition,
                     count: replica.count,
-                    labels: replica.location_labels.iter().cloned().collect(),
                     available,
                     logical_available: replica.available,
                 })
@@ -453,7 +464,7 @@ pub struct TiFlashReplicaPoller {
 impl TiFlashReplicaPoller {
     fn start(mut poll: impl FnMut() + Send + 'static) -> Self {
         let (stop, stopped) = mpsc::unbounded();
-        let worker = std::thread::Builder::new()
+        let worker = tidb_goruntime::go::Builder::new()
             .name("tiflash-replica-poll".to_owned())
             .spawn(move || {
                 // Go `time.After(PollTiFlashInterval)`, read every round.
@@ -1282,7 +1293,7 @@ mod tests {
     struct HttpFixture {
         address: String,
         stop: mpsc::Sender<()>,
-        worker: Option<JoinHandle<()>>,
+        worker: Option<std::thread::JoinHandle<()>>,
         requests: Arc<Mutex<Vec<(String, String)>>>,
     }
 

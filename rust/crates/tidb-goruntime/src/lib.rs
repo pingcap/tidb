@@ -29,22 +29,32 @@ pub mod go_pdqsort;
 pub mod worker_pool;
 pub mod wait_group;
 pub mod goroutine;
+// Maps memory and moves the program's code mapping.
+#[allow(unsafe_code)]
+pub mod huge_text;
 #[allow(unsafe_code)]
 pub mod proc;
 pub mod sync;
 pub mod tenant;
 pub mod deferred_drop;
 mod block_profile;
+mod cgroup;
 mod sched_latency;
 #[allow(unsafe_code)]
 mod golock;
+#[cfg(feature = "lock-count")]
+pub use golock::count as lock_count;
 #[allow(unsafe_code)]
 pub mod chan;
+pub mod go;
+pub mod notify;
 pub mod recovered;
 pub mod thread;
 pub mod time;
 pub mod go_runtime;
 pub mod go_strconv;
 mod go_string;
+#[cfg(test)]
+mod bench_vs_go;
 
 pub use go_string::{append_go_json_string, decode_go_utf8_lossy, go_chars, GoChars, GoString, GoStringSource};

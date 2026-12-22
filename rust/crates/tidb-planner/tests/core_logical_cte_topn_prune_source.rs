@@ -177,7 +177,7 @@ fn topn_prune_columns_refreshes_schema_before_inline_projection_dropping_stale_s
     // child := TableDual{RowCount:1}.Init(...); schema [out1(1), out2(2), sort(3)].
     let mut dual = LogicalTableDual::new(BaseLogicalPlan::new(&allocator, "TableDual", 0), 1);
     dual.base.base.set_schema(Some(schema_of(&[1, 2, 3])));
-    let child = LogicalPlan::TableDual(dual);
+    let child = LogicalPlan::TableDual(Box::new(dual));
 
     // topN := LogicalTopN{ByItems:[{sortCol,false}], Count:1}.Init(...),
     // carrying the STALE four-slot schema [1,2,3,3](:253-260).
@@ -191,7 +191,7 @@ fn topn_prune_columns_refreshes_schema_before_inline_projection_dropping_stale_s
     stale_schema.columns.push(column(3));
     top_n.base.base.set_schema(Some(stale_schema.clone()));
 
-    let mut plan = LogicalPlan::TopN(top_n);
+    let mut plan = LogicalPlan::TopN(Box::new(top_n));
     plan.set_children(vec![child]);
 
     // PruneColumns([out1', out2', sortCol']) :262-274.

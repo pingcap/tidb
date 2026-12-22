@@ -327,7 +327,6 @@ pub(crate) fn split_binary_params<'a, B>(
 ///
 /// UTF-8 preserves the original buffer. Legacy charsets such as GBK may need
 /// to allocate converted bytes. Decode errors retain the source bytes.
-#[inline]
 fn decode_string_input(val: Cow<'_, [u8]>, encoding: Encoding) -> Cow<'_, [u8]> {
     if matches!(encoding, Encoding::Binary) {
         return val;

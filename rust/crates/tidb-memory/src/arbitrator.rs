@@ -292,15 +292,10 @@ impl CancelChannel {
 /// Context & properties of a root pool that the arbitrator can access (Go
 /// `ArbitrationContext`).
 pub struct ArbitrationContext {
-    /// Go `arbitrateHelper`: set at construction and never replaced. A plain
-    /// field: one context is built and dropped per statement, and dropping an
-    /// `ArcSwapOption` walks arc-swap's debt list of every thread in the
-    /// process.
+    /// Go `arbitrateHelper`: a plain field, set at construction. (Go's
+    /// tests overwrite it in place; here they give the entry a context
+    /// without one, [`RootPoolEntry::clear_helper_for_test`].)
     pub(crate) arbitrate_helper: Option<Arc<dyn ArbitrateHelper>>,
-    /// Go's tests writing `arbitrateHelper = nil` in place: the helper reads
-    /// as absent from then on.
-    #[cfg(test)]
-    helper_cleared: AtomicBool,
     pub(crate) cancel_ch: Option<CancelChannel>,
     pub(crate) mem_priority: ArbitrationPriority,
     pub(crate) stopped: AtomicBool,
@@ -319,8 +314,6 @@ impl ArbitrationContext {
     ) -> Arc<ArbitrationContext> {
         Arc::new(ArbitrationContext {
             arbitrate_helper,
-            #[cfg(test)]
-            helper_cleared: AtomicBool::new(false),
             cancel_ch,
             mem_priority,
             stopped: AtomicBool::new(false),
@@ -330,17 +323,7 @@ impl ArbitrationContext {
     }
 
     pub(crate) fn helper(&self) -> Option<Arc<dyn ArbitrateHelper>> {
-        #[cfg(test)]
-        if self.helper_cleared.load(SeqCst) {
-            return None;
-        }
         self.arbitrate_helper.clone()
-    }
-
-    /// Go's tests writing `arbitrateHelper = nil` directly.
-    #[cfg(test)]
-    pub(crate) fn clear_helper(&self) {
-        self.helper_cleared.store(true, SeqCst);
     }
 
     /// Whether the context can be acted on (Go `available`).
@@ -471,6 +454,23 @@ impl RootPoolEntry {
 
     pub(crate) fn load_ctx(&self) -> Option<Arc<ArbitrationContext>> {
         self.ctx.ptr.lock().unwrap().clone()
+    }
+
+    /// Go's tests writing `ctx.arbitrateHelper = nil`: the entry's context
+    /// without its helper.
+    #[cfg(test)]
+    pub(crate) fn clear_helper_for_test(&self) {
+        let mut slot = self.ctx.ptr.lock().unwrap();
+        if let Some(ctx) = slot.take() {
+            *slot = Some(Arc::new(ArbitrationContext {
+                arbitrate_helper: None,
+                cancel_ch: ctx.cancel_ch.clone(),
+                mem_priority: ctx.mem_priority,
+                stopped: AtomicBool::new(ctx.stopped.load(SeqCst)),
+                wait_averse: ctx.wait_averse,
+                prefer_privilege: ctx.prefer_privilege,
+            }));
+        }
     }
 
     pub(crate) fn exec_state(&self) -> EntryExecState {
@@ -1248,7 +1248,9 @@ pub struct MemArbitrator {
     pub(crate) cleanup_fifo: Mutex<WrapList<Arc<RootPoolEntry>>>,
     pub(crate) tasks: Mutex<Tasks>,
     pub(crate) waiting_alloc: AtomicI64,
-    pub(crate) digest_shards: Mutex<Vec<Arc<DigestShard>>>,
+    /// Go `digestProfileCache.shards`: replaced whole by a reset, read by
+    /// every statement without a lock.
+    pub(crate) digest_shards: arc_swap::ArcSwap<Vec<Arc<DigestShard>>>,
     pub(crate) digest_shards_mask: AtomicU64,
     pub(crate) digest_num: AtomicI64,
     pub(crate) digest_limit: AtomicI64,
@@ -1375,7 +1377,7 @@ impl MemArbitrator {
             cleanup_fifo: Mutex::new(cleanup),
             tasks: Mutex::new(tasks),
             waiting_alloc: AtomicI64::new(0),
-            digest_shards: Mutex::new(Vec::new()),
+            digest_shards: arc_swap::ArcSwap::from_pointee(Vec::new()),
             digest_shards_mask: AtomicU64::new(0),
             digest_num: AtomicI64::new(0),
             digest_limit: AtomicI64::new(0),

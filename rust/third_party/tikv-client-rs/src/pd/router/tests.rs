@@ -11,7 +11,7 @@ use futures::{Stream, StreamExt};
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::codegen::{http, Body, BoxFuture, Service, StdError};
-use tonic::transport::Channel;
+use crate::go::transport::Channel;
 
 use super::*;
 use crate::async_util::Cancellation;
@@ -220,9 +220,9 @@ impl Server {
     }
 
     fn channel(&self) -> Channel {
-        Channel::from_shared(self.url.clone())
+        tonic::transport::Channel::from_shared(self.url.clone())
             .unwrap()
-            .connect_lazy()
+            .connect_lazy().into()
     }
 }
 

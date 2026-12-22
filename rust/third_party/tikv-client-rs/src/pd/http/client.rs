@@ -38,15 +38,13 @@ macro_rules! log_request {
 
 /// Go `defaultCallerID`: the default caller ID of the PD HTTP client.
 pub(super) const DEFAULT_CALLER_ID: &str = "pd-http-client";
+#[cfg(test)]
 /// Go `defaultInnerCallerID`: the default caller ID of the inner PD HTTP
 /// client, used to distinguish the requests sent by the inner client via some
 /// internal logic.
 pub(super) const DEFAULT_INNER_CALLER_ID: &str = "pd-http-client-inner";
-pub(super) const HTTP_SCHEME: &str = "http";
-pub(super) const HTTPS_SCHEME: &str = "https";
 pub(super) const NETWORK_ERROR_STATUS: &str = "network error";
 
-pub(super) const DEFAULT_MEMBERS_INFO_UPDATE_INTERVAL: Duration = Duration::from_secs(60);
 pub(super) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 // Header key definition constants.
@@ -119,31 +117,29 @@ impl HttpClient {
     pub async fn do_request(&self, req: HttpRequest) -> Result<HttpResponse> {
         match &self.transport {
             Transport::Custom(transport) => transport.round_trip(req).await,
+            // `reqwest` needs tokio's reactor: inside a runtime whatever the
+            // caller runs on.
             Transport::Reqwest(client) => {
-                let mut builder = client
-                    .request(req.method.clone(), req.url.as_str())
-                    .headers(req.headers.clone());
-                if !req.body.is_empty() {
-                    builder = builder.body(req.body.clone());
-                }
-                let resp = builder
-                    .send()
-                    .await
-                    .map_err(|error| Error::StringError(error.to_string()))?;
-                let status = resp.status();
-                let headers = resp.headers().clone();
-                let body = resp
-                    .bytes()
-                    .await
-                    .map_err(|error| Error::StringError(error.to_string()))?
-                    .to_vec();
-                Ok(HttpResponse {
-                    status_code: status.as_u16(),
-                    status: status.to_string(),
-                    headers,
-                    body,
-                    request: req,
+                crate::go::in_task_runtime(async {
+                    let mut builder = client
+                        .request(req.method.clone(), req.url.as_str())
+                        .headers(req.headers.clone());
+                    if !req.body.is_empty() {
+                        builder = builder.body(req.body.clone());
+                    }
+                    let resp = builder.send().await.map_err(transport_error)?;
+                    let status = resp.status();
+                    let headers = resp.headers().clone();
+                    let body = resp.bytes().await.map_err(transport_error)?.to_vec();
+                    Ok(HttpResponse {
+                        status_code: status.as_u16(),
+                        status: status.to_string(),
+                        headers,
+                        body,
+                        request: req,
+                    })
                 })
+                .await
             }
         }
     }
@@ -634,29 +630,15 @@ fn build_default_http_client(tls_conf: Option<&SecurityManager>) -> Result<reqwe
         let ca = std::fs::read(ca_path)?;
         let certificates = reqwest::Certificate::from_pem_bundle(&ca)
             .map_err(|error| Error::StringError(format!("failed to append ca certs: {error}")))?;
-        builder = builder.tls_built_in_root_certs(false);
-        for certificate in certificates {
-            builder = builder.add_root_certificate(certificate);
-        }
+        builder = builder.tls_certs_only(certificates);
         if let (Some(cert_path), Some(key_path)) = (cert_path, key_path) {
             let certificate = std::fs::read(cert_path)?;
             let key = std::fs::read(key_path)?;
-            let certificate = openssl::x509::X509::from_pem(&certificate).map_err(|error| {
-                Error::StringError(format!("could not load client certificate: {error}"))
-            })?;
-            let key = openssl::pkey::PKey::private_key_from_pem(&key).map_err(|error| {
-                Error::StringError(format!("could not load client private key: {error}"))
-            })?;
-            let identity = openssl::pkcs12::Pkcs12::builder()
-                .name("")
-                .pkey(&key)
-                .cert(&certificate)
-                .build2("")
-                .and_then(|identity| identity.to_der())
-                .map_err(|error| {
-                    Error::StringError(format!("could not build client identity: {error}"))
-                })?;
-            let identity = reqwest::Identity::from_pkcs12_der(&identity, "").map_err(|error| {
+            // rustls reads the PEM certificate chain and key directly.
+            let mut pem = certificate;
+            pem.push(b'\n');
+            pem.extend_from_slice(&key);
+            let identity = reqwest::Identity::from_pem(&pem).map_err(|error| {
                 Error::StringError(format!("could not load client key pair: {error}"))
             })?;
             builder = builder.identity(identity);
@@ -835,6 +817,20 @@ impl Client {
             .await
             .map(|_| ())
     }
+}
+
+
+/// Go `*url.Error`: the request error with its causes (`dial tcp ...:
+/// connect: connection refused`), which reqwest's own message leaves out.
+fn transport_error(error: reqwest::Error) -> Error {
+    let mut message = error.to_string();
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    Error::StringError(message)
 }
 
 #[cfg(test)]

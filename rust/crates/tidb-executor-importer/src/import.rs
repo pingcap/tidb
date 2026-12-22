@@ -8,9 +8,12 @@ use tidb_lightning_mydump::CsvConfig;
 /// Go `config.PostOpLevel`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PostOpLevel {
+    /// Go `OpLevelOff`.
     #[default]
     Off,
+    /// Go `OpLevelOptional`.
     Optional,
+    /// Go `OpLevelRequired`.
     Required,
 }
 
@@ -53,35 +56,71 @@ pub struct Plan {
     pub max_node_cnt: usize,
     /// Go `Restrictive`.
     pub restrictive: bool,
+    /// Go `Path`.
     pub path: String,
+    /// Go `Format`: only effective when data source is file.
     pub format: String,
+    /// Go `DataSourceType`.
     pub data_source_type: String,
+    /// Go `Charset`: the charset of the data file when file is CSV or TSV. it might be nil when
+    /// using LOAD DATA and no charset is specified. for IMPORT INTO, it is always non-nil and
+    /// default to be defaultCharacterSet.
     pub charset: Option<String>,
+    /// Go `FieldNullDef`: used for LOAD DATA and CSV format of IMPORT INTO
     pub field_null_def: Vec<String>,
+    /// Go `FieldsTerminatedBy`.
     pub fields_terminated_by: String,
+    /// Go `FieldsEnclosedBy`.
     pub fields_enclosed_by: String,
+    /// Go `FieldsEscapedBy`.
     pub fields_escaped_by: String,
+    /// Go `LinesStartingBy`.
     pub lines_starting_by: String,
+    /// Go `LinesTerminatedBy`.
     pub lines_terminated_by: String,
+    /// Go `NullValueOptEnclosed`: this is not used in IMPORT INTO
     pub null_value_opt_enclosed: bool,
+    /// Go `IgnoreLines`.
     pub ignore_lines: u64,
+    /// Go `DiskQuota`.
     pub disk_quota: i64,
+    /// Go `Checksum`.
     pub checksum: PostOpLevel,
+    /// Go `ThreadCnt`.
     pub thread_cnt: usize,
+    /// Go `MaxWriteSpeed`.
     pub max_write_speed: i64,
+    /// Go `SplitFile`.
     pub split_file: bool,
+    /// Go `MaxRecordedErrors`.
     pub max_recorded_errors: i64,
+    /// Go `OnDupKey`.
     pub on_dup_key: String,
+    /// Go `Detached`.
     pub detached: bool,
+    /// Go `DisableTiKVImportMode`.
     pub disable_tikv_import_mode: bool,
+    /// Go `MaxEngineSize`.
     pub max_engine_size: i64,
+    /// Go `CloudStorageURI`.
     pub cloud_storage_uri: String,
+    /// Go `DisablePrecheck`.
     pub disable_precheck: bool,
+    /// Go `GroupKey`.
     pub group_key: String,
+    /// Go `InImportInto`: todo: remove it when load data code is reverted.
     pub in_import_into: bool,
+    /// Go `ForceMergeStep`: used in tests to force enable merge-step when using global sort.
     pub force_merge_step: bool,
+    /// Go `ManualRecovery`: see ManualRecovery in proto.ExtraParams
     pub manual_recovery: bool,
+    /// Go `SpecifiedOptionNames`: only initialized for IMPORT INTO, used when format is detected
+    /// automatically
     pub specified_option_names: BTreeSet<String>,
+    /// Go `UseNewCollate`: captures whether the new collation implementation was enabled in the
+    /// submitting keyspace. Import execution may happen in another keyspace, so key and expression
+    /// encoding must use this captured value instead of the executor process default. Nil means old
+    /// metadata and should fall back to the caller-provided default.
     pub use_new_collate: Option<bool>,
 }
 
@@ -286,7 +325,9 @@ mod tests;
 /// Go `ASTArgs`: the column mapping syntax retained for the import workers.
 #[derive(Clone, Debug, Default)]
 pub struct ASTArgs {
+    /// Go `ColumnsAndUserVars`.
     pub columns_and_user_vars: Vec<tidb_ast::ColumnOrUserVar>,
+    /// Go `ColumnAssignments`.
     pub column_assignments: Vec<tidb_ast::Assignment>,
 }
 
@@ -303,7 +344,9 @@ impl ASTArgs {
 /// Go `FieldMapping`.
 #[derive(Clone, Debug)]
 pub struct FieldMapping {
+    /// Go `Column`.
     pub column: Option<tidb_model::GoShared<tidb_model::ColumnInfo>>,
+    /// Go `UserVar`.
     pub user_var: Option<String>,
 }
 
@@ -332,11 +375,25 @@ pub fn table_vis_cols_2_field_mappings(table: &tidb_table::tables::TableCommon) 
 /// Go `LoadDataController`'s table and input-column interpretation.
 #[derive(Clone)]
 pub struct LoadDataController {
+    /// Go `Plan`.
     pub plan: Plan,
+    /// Go `ASTArgs`.
     pub ast_args: ASTArgs,
+    /// Go `Table`.
     pub table: tidb_table::tables::TableCommon,
+    /// Go `FieldMappings`: how input field(or input column) from data file is mapped, either to a
+    /// column or variable. if there's NO column list clause in SQL statement, then it's table's
+    /// columns else it's user defined list.
     pub field_mappings: Vec<FieldMapping>,
+    /// Go `InsertColumns`: the columns stated in the SQL statement to insert. as IMPORT INTO have 2
+    /// place to state columns, in column-vars and in set clause, so it's computed from both
+    /// clauses: - append columns from column-vars to InsertColumns - append columns from left hand
+    /// of set clause to InsertColumns it's similar to InsertValues.InsertColumns. Note: our
+    /// behavior is different with mysql. such as for table t(a,b) - "...(a,a) set a=100" is allowed
+    /// in mysql, but not in tidb - "...(a,b) set b=100" will set b=100 in mysql, but in tidb the
+    /// set is ignored. - ref columns in set clause is allowed in mysql, but not in tidb
     pub insert_columns: Vec<tidb_model::GoShared<tidb_model::ColumnInfo>>,
+    /// Go `ExecuteNodesCnt`: the count of execute nodes.
     pub execute_nodes_cnt: usize,
     /// Go `dataStore`.
     pub data_store: Option<std::sync::Arc<dyn tidb_objstore::storeapi::Storage>>,
@@ -436,7 +493,7 @@ impl LoadDataController {
                         // virtual row ID can still resolve in that later pass.
                         if column.is_none()
                             && (name != tidb_model::column::EXTRA_HANDLE_NAME
-                                || self.table.meta().read().pk_is_handle)
+                                || self.table.read_meta().pk_is_handle)
                         {
                             return Err(missing_column_error(std::mem::take(name)));
                         }
@@ -475,7 +532,7 @@ impl LoadDataController {
                 .collect(),
         );
         let (found, missing) =
-            tidb_model::column::find_cols(&cols, &names, self.table.meta().read().pk_is_handle);
+            tidb_model::column::find_cols(&cols, &names, self.table.read_meta().pk_is_handle);
         let Some(found) = found else {
             return Err(missing_column_error(missing));
         };
@@ -1303,7 +1360,7 @@ impl LoadDataController {
         let target_node_cpu_cnt = tidb_dxf_handle::get_cpu_count_of_node(ctx).map_err(dxf_err)?;
         let factors = tidb_dxf_handle::get_schedule_tune_factors(ctx, &self.plan.keyspace).map_err(dxf_err)?;
         let total_size = self.total_real_size;
-        let table_info = self.table.meta().read().clone();
+        let table_info = self.table.read_meta().clone();
         let num_of_index_gen_kv = super::kv_encode::get_num_of_index_gen_kv(&table_info);
         let mut index_size_ratio = 0.0;
         if num_of_index_gen_kv > 0 {

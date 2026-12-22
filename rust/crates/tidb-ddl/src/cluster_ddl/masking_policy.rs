@@ -170,7 +170,7 @@ fn get_masking_policy_by_id_from_sys_table(
 }
 
 /// Go `getMaskingPoliciesByTableIDFromSysTable`.
-fn get_masking_policies_by_table_id_from_sys_table(
+pub(super) fn get_masking_policies_by_table_id_from_sys_table(
     txn: &JobTxn<'_>,
     table_id: i64,
 ) -> Result<Vec<MaskingPolicyInfo>, MysqlError> {

@@ -14,6 +14,7 @@
 
 //! Go `pkg/util/topsql/reporter/single_target.go`.
 
+#[cfg(test)]
 use tidb_goruntime::proc::GoBlockOn as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -32,11 +33,14 @@ use tidb_topsql_reporter_metrics::{
     TOPSQL_REPORT_RECORD_COUNTER_HISTOGRAM, TOPSQL_REPORT_SQL_COUNT_HISTOGRAM,
 };
 use tokio::sync::mpsc;
-use tonic::transport::{Channel, Endpoint};
+use tikv_client::go::transport::{Channel, Settings};
+use tidb_goruntime::proc::{block_on, WorkerSleep};
 
 use crate::datasink::{DataSink, DataSinkRegisterer, ReportData};
 use crate::reporter::{category, Context};
 
+/// The sink goroutine's stack (reserved, committed as touched).
+const SINK_GOROUTINE_STACK: usize = 2 << 20;
 /// Go `dialTimeout`.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Go `grpcInitialWindowSize`.
@@ -106,9 +110,7 @@ impl SingleTargetDataSink {
             return;
         };
         let ds = Arc::clone(self);
-        let _ = std::thread::Builder::new()
-            .name("topsql-single-target".to_owned())
-            .spawn(move || ds.recover_run(send_task_rx));
+        let _ = tidb_goruntime::proc::go(SINK_GOROUTINE_STACK, move || ds.recover_run(send_task_rx));
     }
 
     fn lock_cur_rpc_addr(&self) -> tidb_goruntime::sync::MutexGuard<'_, String> {
@@ -120,36 +122,28 @@ impl SingleTargetDataSink {
     }
 
     /// Go `recoverRun` will run until SingleTargetDataSink is closed.
-    fn recover_run(self: Arc<Self>, send_task_rx: mpsc::Receiver<SendTask>) {
-        let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
-            return;
-        };
-        let send_task_rx = Arc::new(tokio::sync::Mutex::new(send_task_rx));
-        runtime.go_block_on(async {
-            loop {
-                let (ds, rx) = (Arc::clone(&self), Arc::clone(&send_task_rx));
-                match tokio::spawn(async move { ds.run(&mut *rx.lock().await).await }).await {
-                    Ok(()) => break,
-                    Err(error) => tidb_logutil::bg_logger().error(
-                        "panic in SingleTargetDataSink, rerun",
-                        &[
-                            tidb_log::Field::new("r", tidb_log::Value::Str(error.to_string())),
-                            tidb_logutil::zap_stack(),
-                        ],
-                    ),
-                }
+    fn recover_run(self: Arc<Self>, mut send_task_rx: mpsc::Receiver<SendTask>) {
+        loop {
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| block_on(self.run(&mut send_task_rx))));
+            match run {
+                Ok(()) => break,
+                Err(panic) => tidb_logutil::bg_logger().error(
+                    "panic in SingleTargetDataSink, rerun",
+                    &[
+                        tidb_log::Field::new("r", tidb_log::Value::Str(tidb_goruntime::recovered::sprint(&*panic))),
+                        tidb_logutil::zap_stack(),
+                    ],
+                ),
             }
-        });
+        }
         // Go drops the connection when the run ends.
         self.lock_conn().take();
     }
 
     /// Go `SingleTargetDataSink.run`.
     async fn run(&self, send_task_rx: &mut mpsc::Receiver<SendTask>) {
-        let mut ticker = tokio::time::interval_at(
-            tokio::time::Instant::now() + Duration::from_secs(1),
-            Duration::from_secs(1),
-        );
+        // Go `time.NewTicker(time.Second)`: a slow round drops ticks.
+        let mut next_tick = Instant::now() + Duration::from_secs(1);
         loop {
             let target_rpc_addr;
             tokio::select! {
@@ -159,7 +153,13 @@ impl SingleTargetDataSink {
                     target_rpc_addr = receiver_address();
                     self.do_send(&target_rpc_addr, task).await;
                 }
-                _ = ticker.tick() => target_rpc_addr = receiver_address(),
+                () = WorkerSleep::until(next_tick) => {
+                    let now = Instant::now();
+                    while next_tick <= now {
+                        next_tick += Duration::from_secs(1);
+                    }
+                    target_rpc_addr = receiver_address();
+                }
             }
             if self.try_switch_registration(&target_rpc_addr).is_err() {
                 return;
@@ -209,10 +209,10 @@ impl SingleTargetDataSink {
             return;
         }
         let start = Instant::now();
-        let deadline = tokio::time::Instant::from_std(task.deadline);
-        let result = match tokio::time::timeout_at(deadline, self.send_all(addr, &task.data)).await {
-            Ok(result) => result,
-            Err(_) => Err("context deadline exceeded".to_owned()),
+        let result = tokio::select! {
+            biased;
+            result = self.send_all(addr, &task.data) => result,
+            () = WorkerSleep::until(task.deadline) => Err("context deadline exceeded".to_owned()),
         };
         match result {
             Ok(()) => REPORT_ALL_DURATION_SUCC_HISTOGRAM.observe(start.elapsed().as_secs_f64()),
@@ -283,16 +283,24 @@ impl SingleTargetDataSink {
 
 /// Go `SingleTargetDataSink.dial`.
 async fn dial(target_rpc_addr: &str) -> Result<Channel, String> {
-    let endpoint = Endpoint::from_shared(format!("http://{target_rpc_addr}"))
-        .map_err(|error| error.to_string())?
-        .connect_timeout(DIAL_TIMEOUT)
-        .initial_stream_window_size(GRPC_INITIAL_WINDOW_SIZE)
-        .initial_connection_window_size(GRPC_INITIAL_CONN_WINDOW_SIZE);
-    // Go `grpc.WithBlock()` under a `dialTimeout` context.
-    match tokio::time::timeout(DIAL_TIMEOUT, endpoint.connect()).await {
-        Ok(result) => result.map_err(|error| error.to_string()),
-        Err(_) => Err("context deadline exceeded".to_owned()),
-    }
+    let origin = format!("http://{target_rpc_addr}").parse().map_err(|error: tonic::codegen::http::uri::InvalidUri| error.to_string())?;
+    // Go `grpc.WithBlock()` under a `dialTimeout` context, no keepalive.
+    tidb_grpc_transport::connect(Settings {
+        origin,
+        tls: None,
+        keepalive: Duration::ZERO,
+        keepalive_timeout: Duration::ZERO,
+        stream_window: Some(GRPC_INITIAL_WINDOW_SIZE),
+        connection_window: Some(GRPC_INITIAL_CONN_WINDOW_SIZE),
+        dial_timeout: DIAL_TIMEOUT,
+    })
+    .await
+    .map_err(|error| match error {
+        tikv_client::Error::GrpcAPI(status) if status.code() == tonic::Code::DeadlineExceeded => {
+            "context deadline exceeded".to_owned()
+        }
+        other => other.to_string(),
+    })
 }
 
 /// Go `sendBatchSQLMeta` / `sendBatchPlanMeta` / `sendBatchTopSQLRecord`:

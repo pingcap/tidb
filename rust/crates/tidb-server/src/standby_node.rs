@@ -427,7 +427,7 @@ fn listen_standby(controller: Arc<LoadKeyspaceController>) -> Box<dyn FnOnce() +
     let local = listener.local_addr().ok();
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = Arc::clone(&stop);
-    let _ = std::thread::Builder::new().name("standby-http".to_owned()).spawn(move || {
+    let _ = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new().name("standby-http".to_owned()), move || {
         for stream in listener.incoming() {
             if stopped.load(Ordering::SeqCst) {
                 return;
@@ -435,7 +435,7 @@ fn listen_standby(controller: Arc<LoadKeyspaceController>) -> Box<dyn FnOnce() +
             let Ok(stream) = stream else { continue };
             let controller = Arc::clone(&controller);
             let tls = tls.clone();
-            let _ = std::thread::Builder::new().name("standby-http-conn".to_owned()).spawn(move || {
+            let _ = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new().name("standby-http-conn".to_owned()), move || {
                 let peer = stream.try_clone().ok();
                 match tls {
                     Some(config) => {

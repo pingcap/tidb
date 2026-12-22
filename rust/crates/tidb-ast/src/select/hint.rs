@@ -772,10 +772,43 @@ impl crate::Visitable for IndexHint {
         let _ = indexes;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            kind,
+            scope,
+            indexes,
+        } = self;
+        if !crate::Visitable::accept_ref(kind, visitor) {
+            return false;
+        }
+        if !crate::Visitable::accept_ref(scope, visitor) {
+            return false;
+        }
+        let _ = kind;
+        let _ = scope;
+        let _ = indexes;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for IndexHintKind {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Use => {}
+            Self::Force => {}
+            Self::Ignore => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -801,6 +834,19 @@ impl crate::Visitable for IndexHintScope {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::All => {}
+            Self::Join => {}
+            Self::OrderBy => {}
+            Self::GroupBy => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for Hint {
@@ -814,6 +860,24 @@ impl crate::Visitable for Hint {
             kind,
         } = self;
         if !crate::Visitable::accept(kind, visitor) {
+            return false;
+        }
+        let _ = name;
+        let _ = written_name;
+        let _ = kind;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            name,
+            written_name,
+            kind,
+        } = self;
+        if !crate::Visitable::accept_ref(kind, visitor) {
             return false;
         }
         let _ = name;
@@ -913,10 +977,117 @@ impl crate::Visitable for HintKind {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Nullary { qb_name } => {
+                let _ = qb_name;
+            }
+            Self::Tables { qb_name, tables } => {
+                for value in tables.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = qb_name;
+                let _ = tables;
+            }
+            Self::Leading { qb_name, elements } => {
+                for value in elements.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = qb_name;
+                let _ = elements;
+            }
+            Self::Index {
+                qb_name,
+                table,
+                indexes,
+            } => {
+                if !crate::Visitable::accept_ref(table, visitor) {
+                    return false;
+                }
+                let _ = qb_name;
+                let _ = table;
+                let _ = indexes;
+            }
+            Self::SetVar { var_name, value } => {
+                let _ = var_name;
+                let _ = value;
+            }
+            Self::Bool { qb_name, value } => {
+                let _ = qb_name;
+                let _ = value;
+            }
+            Self::Name { qb_name, name } => {
+                let _ = qb_name;
+                let _ = name;
+            }
+            Self::Keyword { qb_name, value } => {
+                let _ = qb_name;
+                let _ = value;
+            }
+            Self::MemoryQuota { qb_name, bytes } => {
+                let _ = qb_name;
+                let _ = bytes;
+            }
+            Self::TimeRange { from, to } => {
+                let _ = from;
+                let _ = to;
+            }
+            Self::Number { qb_name, value } => {
+                let _ = qb_name;
+                let _ = value;
+            }
+            Self::QbName { qb_name, views } => {
+                for value in views.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = qb_name;
+                let _ = views;
+            }
+            Self::ReadFromStorage { qb_name, groups } => {
+                for value in groups.iter() {
+                    for value in value.1.iter() {
+                        if !crate::Visitable::accept_ref(value, visitor) {
+                            return false;
+                        }
+                    }
+                }
+                let _ = qb_name;
+                let _ = groups;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for HintTable {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            db_name,
+            name,
+            qb_name,
+            partitions,
+        } = self;
+        let _ = db_name;
+        let _ = name;
+        let _ = qb_name;
+        let _ = partitions;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -949,6 +1120,29 @@ impl crate::Visitable for LeadingElement {
             Self::Group(field_0) => {
                 for value in field_0.iter_mut() {
                     if !crate::Visitable::accept(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Table(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::Group(field_0) => {
+                for value in field_0.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
                         return false;
                     }
                 }

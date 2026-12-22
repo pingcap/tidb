@@ -38,7 +38,7 @@ impl PhysicalCalcFoundRows {
     #[must_use]
     pub fn new(allocator: &PlanIdAllocator, data: PhysicalPlan, count: PhysicalPlan) -> PhysicalPlan {
         let mut base = BasePhysicalPlan::new(allocator, Self::TYPE, data.query_block_offset());
-        base.base.set_stats(data.stats_info().cloned());
+        base.base.set_stats_shared(data.stats_shared().cloned());
         base.base.set_output_names_shared(data.base().base.output_names_shared().cloned());
         let root = || PhysicalProperty {
             task_tp: TaskType::Root,
@@ -47,6 +47,6 @@ impl PhysicalCalcFoundRows {
         };
         base.set_children_req_props(vec![Some(root()), Some(root())]);
         base.set_children(vec![data, count]);
-        PhysicalPlan::CalcFoundRows(Self { base })
+        PhysicalPlan::CalcFoundRows(crate::PlanBox::new(Self { base }))
     }
 }

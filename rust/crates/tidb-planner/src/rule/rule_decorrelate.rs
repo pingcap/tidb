@@ -95,7 +95,7 @@ impl DecorrelateSolver {
             return Ok(pruned);
         }
         match plan {
-            LogicalPlan::Apply(apply) => Self::optimize_apply(ctx, apply, group_by_column),
+            LogicalPlan::Apply(apply) => Self::optimize_apply(ctx, *apply, group_by_column),
             plan => Self::optimize_children(ctx, plan, group_by_column),
         }
     }
@@ -249,10 +249,10 @@ impl DecorrelateSolver {
                 }
                 join.from_decorrelated_apply = true;
             }
-            return Self::optimize_children(ctx, LogicalPlan::Join(join), group_by_column);
+            return Self::optimize_children(ctx, LogicalPlan::Join(Box::new(join)), group_by_column);
         }
         if apply.no_decorrelate {
-            return Self::optimize_children(ctx, LogicalPlan::Apply(apply), group_by_column);
+            return Self::optimize_children(ctx, LogicalPlan::Apply(Box::new(apply)), group_by_column);
         }
         let opts = SubstituteOptions::new(ctx.builder);
         let inner = apply.base().children()[1].clone();
@@ -276,7 +276,7 @@ impl DecorrelateSolver {
                     .next()
                     .ok_or_else(|| PlanError::internal("apply has no outer child"))?;
                 apply.base_mut().set_children(vec![outer, child]);
-                return Self::optimize(ctx, LogicalPlan::Apply(apply), group_by_column);
+                return Self::optimize(ctx, LogicalPlan::Apply(Box::new(apply)), group_by_column);
             }
             LogicalPlan::MaxOneRow(max_one_row) => {
                 let max_one_row_child = max_one_row
@@ -293,19 +293,19 @@ impl DecorrelateSolver {
                         .next()
                         .ok_or_else(|| PlanError::internal("apply has no outer child"))?;
                     apply.base_mut().set_children(vec![outer, child]);
-                    return Self::optimize(ctx, LogicalPlan::Apply(apply), group_by_column);
+                    return Self::optimize(ctx, LogicalPlan::Apply(Box::new(apply)), group_by_column);
                 }
             }
             LogicalPlan::Projection(projection) => {
                 if let Some(wrapper) =
-                    Self::pull_up_projection(ctx, &mut apply, &outer_schema, projection)?
+                    Self::pull_up_projection(ctx, &mut apply, &outer_schema, *projection)?
                 {
                     let optimized =
-                        Self::optimize(ctx, LogicalPlan::Apply(apply), group_by_column)?;
+                        Self::optimize(ctx, LogicalPlan::Apply(Box::new(apply)), group_by_column)?;
                     return Ok(match wrapper {
                         Some(mut proj) => {
                             proj.base.set_children(vec![optimized]);
-                            LogicalPlan::Projection(proj)
+                            LogicalPlan::Projection(Box::new(proj))
                         }
                         None => optimized,
                     });
@@ -322,7 +322,7 @@ impl DecorrelateSolver {
                     .next()
                     .ok_or_else(|| PlanError::internal("apply has no outer child"))?;
                 apply.base_mut().set_children(vec![outer, child]);
-                return Self::optimize(ctx, LogicalPlan::Apply(apply), group_by_column);
+                return Self::optimize(ctx, LogicalPlan::Apply(Box::new(apply)), group_by_column);
             }
             LogicalPlan::Limit(mut limit) => {
                 let semi_family = matches!(
@@ -347,7 +347,7 @@ impl DecorrelateSolver {
                         .next()
                         .ok_or_else(|| PlanError::internal("apply has no outer child"))?;
                     apply.base_mut().set_children(vec![outer, child]);
-                    return Self::optimize(ctx, LogicalPlan::Apply(apply), group_by_column);
+                    return Self::optimize(ctx, LogicalPlan::Apply(Box::new(apply)), group_by_column);
                 }
             }
             LogicalPlan::Aggregation(mut aggregation) => {
@@ -355,7 +355,7 @@ impl DecorrelateSolver {
                     PullUpAggregation::NotFired => {}
                     PullUpAggregation::Above => {
                         let optimized =
-                            Self::optimize(ctx, LogicalPlan::Apply(apply), group_by_column)?;
+                            Self::optimize(ctx, LogicalPlan::Apply(Box::new(apply)), group_by_column)?;
                         aggregation.base.set_children(vec![optimized]);
                         return Ok(LogicalPlan::Aggregation(aggregation));
                     }
@@ -376,7 +376,7 @@ impl DecorrelateSolver {
                         if default_values.is_empty() {
                             return Self::optimize(
                                 ctx,
-                                LogicalPlan::Apply(apply),
+                                LogicalPlan::Apply(Box::new(apply)),
                                 group_by_column,
                             );
                         }
@@ -388,7 +388,7 @@ impl DecorrelateSolver {
                                 query_block_offset,
                             );
                             let mut projection =
-                                LogicalPlan::Projection(LogicalProjection::new(base, exprs));
+                                LogicalPlan::Projection(Box::new(LogicalProjection::new(base, exprs)));
                             projection.base_mut().base.set_schema(Some(schema));
                             projection
                         };
@@ -401,7 +401,7 @@ impl DecorrelateSolver {
                             ctx.builder
                                 .new_function(
                                     "ifnull",
-                                    column.ret_type.clone(),
+                                    column.ret_type.clone().map(tidb_datatype::SharedFieldType::into_inner),
                                     vec![
                                         Expression::Column(column.clone()),
                                         Expression::Constant(value.clone()),
@@ -422,7 +422,7 @@ impl DecorrelateSolver {
                             let mut projection = new_projection(exprs, apply_schema.clone());
                             projection
                                 .base_mut()
-                                .set_children(vec![LogicalPlan::Apply(apply)]);
+                                .set_children(vec![LogicalPlan::Apply(Box::new(apply))]);
                             projection
                         } else {
                             // Go :510: materialise the HAVING condition once,
@@ -473,7 +473,7 @@ impl DecorrelateSolver {
                                 new_projection(default_exprs, default_schema.clone());
                             default_projection
                                 .base_mut()
-                                .set_children(vec![LogicalPlan::Apply(apply)]);
+                                .set_children(vec![LogicalPlan::Apply(Box::new(apply))]);
                             let mut exprs = column_exprs(&Schema::new(
                                 default_schema.columns[..apply_schema.len()].to_vec(),
                             ));
@@ -483,22 +483,22 @@ impl DecorrelateSolver {
                                     .ret_type
                                     .clone()
                                     .unwrap_or_else(|| {
-                                        tidb_datatype::FieldType::new(
+                                        tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(
                                             tidb_datatype::FieldTypeCode::LongLong,
-                                        )
+                                        ))
                                     });
                                 ret_type.del_flag(tidb_datatype::FieldTypeFlags::NOT_NULL);
                                 let null_value = Expression::Constant(
                                     tidb_expr::constant::Constant::new(
                                         tidb_datatype::Datum::Null,
-                                        ret_type.clone(),
+                                        ret_type.clone().into_inner(),
                                     ),
                                 );
                                 exprs[index] = ctx
                                     .builder
                                     .new_function(
                                         "if",
-                                        Some(ret_type),
+                                        Some(ret_type.into_inner()),
                                         vec![
                                             Expression::Column(having_col.clone()),
                                             exprs[index].clone(),
@@ -517,7 +517,7 @@ impl DecorrelateSolver {
             }
             _ => {}
         }
-        Self::optimize_children(ctx, LogicalPlan::Apply(apply), group_by_column)
+        Self::optimize_children(ctx, LogicalPlan::Apply(Box::new(apply)), group_by_column)
     }
 
     /// Go `DecorrelateSolver.optimize`'s aggregation arm
@@ -593,7 +593,7 @@ impl DecorrelateSolver {
                 )
                 .map_err(|error| PlanError::internal(error.to_string()))?;
                 let mut carried = column.clone();
-                carried.ret_type = Some(first_row.ret_type().clone());
+                carried.ret_type = Some(tidb_datatype::SharedFieldType::new(first_row.ret_type().clone()));
                 outer_columns.push(carried);
                 new_funcs.push(first_row);
             }
@@ -610,7 +610,7 @@ impl DecorrelateSolver {
             // Go `util.ResetNotNullFlag(apply.Schema(), outerLen, end)`: the
             // NULL-extended inner side can always be NULL.
             for column in &mut apply_schema.columns[outer_schema.len()..] {
-                if let Some(field_type) = column.ret_type.as_mut() {
+                if let Some(field_type) = column.ret_type.as_deref_mut() {
                     let mut cloned = field_type.clone();
                     cloned.del_flag(tidb_datatype::FieldTypeFlags::NOT_NULL);
                     *field_type = cloned;
@@ -633,7 +633,7 @@ impl DecorrelateSolver {
                         }
                         Expression::ScalarFunction(function) => {
                             let mut cloned = function.clone();
-                            if let Some(field_type) = cloned.ret_type.as_mut() {
+                            if let Some(field_type) = cloned.ret_type.as_deref_mut() {
                                 let mut stripped = field_type.clone();
                                 stripped.del_flag(tidb_datatype::FieldTypeFlags::NOT_NULL);
                                 *field_type = stripped;
@@ -686,7 +686,7 @@ impl DecorrelateSolver {
             .set_children(vec![LogicalPlan::Selection(selection)]);
         apply.cor_cols =
             super::super::expression_rewriter::extract_cor_columns_by_schema_4_logical_plan(
-                &mut LogicalPlan::Aggregation(aggregation.clone()),
+                &mut LogicalPlan::Aggregation(Box::new(aggregation.clone())),
                 outer_schema,
             );
         if !apply.cor_cols.is_empty() {
@@ -702,7 +702,7 @@ impl DecorrelateSolver {
             }
             apply.cor_cols =
                 super::super::expression_rewriter::extract_cor_columns_by_schema_4_logical_plan(
-                    &mut LogicalPlan::Aggregation(aggregation.clone()),
+                    &mut LogicalPlan::Aggregation(Box::new(aggregation.clone())),
                     outer_schema,
                 );
             return Ok(PullUpAggregation::NotFired);
@@ -782,7 +782,7 @@ impl DecorrelateSolver {
                 )
                 .map_err(|error| PlanError::internal(error.to_string()))?;
                 let mut carried = inner_column.clone();
-                carried.ret_type = Some(first_row.ret_type().clone());
+                carried.ret_type = Some(tidb_datatype::SharedFieldType::new(first_row.ret_type().clone()));
                 aggregation.agg_funcs.push(first_row);
                 schema.append(std::iter::once(carried));
             }
@@ -1068,10 +1068,9 @@ impl LogicalOptRule for DecorrelateSolver {
         ctx: &RuleContext<'_>,
         plan: LogicalPlan,
     ) -> Result<(LogicalPlan, bool), (LogicalPlan, PlanError)> {
-        let recovery = plan.clone();
         Self::optimize(ctx, plan, &mut BTreeSet::new())
             .map(|plan| (plan, false))
-            .map_err(|error| (recovery, error))
+            .map_err(|error| (LogicalPlan::rule_error_placeholder(), error))
     }
 
     fn name(&self) -> &'static str {

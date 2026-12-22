@@ -189,6 +189,7 @@ pub fn build_refresh_observe_schema() -> (Schema, Vec<FieldName>) {
     fixed_schema("", &[("refresh steps", FieldTypeCode::String, tidb_mysql::consts::MaxBlobWidth as i64)])
 }
 
+/// Go `buildTableRegionsSchema`.
 pub fn build_table_regions_schema() -> (Schema, Vec<FieldName>) {
     use FieldTypeCode::{LongLong, Tiny, Varchar};
     fixed_schema(
@@ -730,10 +731,17 @@ pub fn build_show_schema(s: &ShowStmt, is_view: bool, is_sequence: bool) -> (Sch
             ("Balance_policy", Varchar),
         ]),
         // Go's switch has no case for these; its `names` stay empty.
+        T::MaskingPolicies => untyped(&[
+            "Policy_name",
+            "Column_name",
+            "Expression",
+            "Status",
+            "Function_type",
+            "Restrict_on",
+        ]),
         T::None
         | T::CreateImport
         | T::CreateProcedure
-        | T::MaskingPolicies
         | T::Profile
         | T::TableNextRowId
         | T::ReplicaStatus
@@ -768,11 +776,11 @@ mod tests {
     fn show_collation_types_follow_go_defaults_and_flags() {
         let (schema, names) = build_show_schema(&ShowStmt::new(ShowStmtType::Collation), false, false);
         assert_eq!(names.len(), 7);
-        let id = schema.columns[2].ret_type.as_ref().unwrap();
+        let id = schema.columns[2].ret_type.as_deref().unwrap();
         assert_eq!(id.code(), FieldTypeCode::LongLong);
         assert_eq!(id.flen(), 20);
         assert_eq!(id.flags(), FieldTypeFlags::UNSIGNED | FieldTypeFlags::NOT_NULL);
-        let name = schema.columns[0].ret_type.as_ref().unwrap();
+        let name = schema.columns[0].ret_type.as_deref().unwrap();
         assert_eq!(name.code(), FieldTypeCode::Varchar);
         assert_eq!(name.collation(), Collation::Utf8Mb4Bin);
     }
@@ -783,7 +791,7 @@ mod tests {
         let mut show = ShowStmt::new(ShowStmtType::Warnings);
         let (schema, names) = build_show_schema(&show, false, false);
         assert_eq!(column_names(&names), ["Level", "Code", "Message"]);
-        let code = schema.columns[1].ret_type.as_ref().unwrap();
+        let code = schema.columns[1].ret_type.as_deref().unwrap();
         assert_eq!((code.code(), code.flen(), code.flags()), (FieldTypeCode::Long, 19, FieldTypeFlags::UNSIGNED));
         assert_eq!(names[0].names.table.original, "WARNINGS");
         show.count_warnings_or_errors = true;

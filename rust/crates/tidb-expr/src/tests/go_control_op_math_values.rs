@@ -22,8 +22,6 @@ use super::*;
 use tidb_datatype::{FieldType, FieldTypeCode as C, FieldTypeFlags};
 
 use crate::expression::Expression;
-use crate::scalar_function::ScalarFunction;
-use tidb_ast::CiString;
 
 /// One constant argument typed by its datum kind -- Go `kindToFieldType`
 /// (`evaluator_test.go:33`).

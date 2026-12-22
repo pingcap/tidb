@@ -27,16 +27,22 @@ use std::sync::{Arc, OnceLock};
 use tidb_goruntime::sync::RwLock;
 use tidb_config::tiflash::{get_auto_scaler_type, AutoScalerType};
 
+/// Go `DispatchPolicy`: how MPP tasks are dispatched to TiFlash compute nodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DispatchPolicy {
+    /// Go `DispatchPolicyRR`.
     RoundRobin,
+    /// Go `DispatchPolicyConsistentHash`.
     ConsistentHash,
+    /// Go `DispatchPolicyInvalid`.
     Invalid,
 }
 impl DispatchPolicy {
+    /// Go `GetValidDispatchPolicy`.
     pub const fn valid_names() -> [&'static str; 2] {
         ["consistent_hash", "round_robin"]
     }
+    /// Go `GetDispatchPolicyByStr`.
     pub fn parse(value: &str) -> Result<Self, String> {
         match value {
             "consistent_hash" => Ok(Self::ConsistentHash),
@@ -44,6 +50,7 @@ impl DispatchPolicy {
             _ => Err(format!("unexpected tiflash_compute dispatch policy, expect [consistent_hash round_robin], got {value}")),
         }
     }
+    /// Go `GetDispatchPolicy`: the policy's name.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::RoundRobin => "round_robin",
@@ -53,11 +60,15 @@ impl DispatchPolicy {
     }
 }
 
+/// Go `RecoveryType`: the MPP error a recovery handles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecoveryType(pub u32);
 impl RecoveryType {
+    /// Go `RecoveryTypeNull`: no recovery needed.
     pub const NULL: Self = Self(0);
+    /// Go `RecoveryTypeMemLimit`: recover a memory-limit error.
     pub const MEM_LIMIT: Self = Self(1);
+    /// Go `RecoveryType.toString`.
     pub fn as_str(self) -> Result<&'static str, String> {
         match self {
             Self::NULL => Ok("Null"),
@@ -70,7 +81,9 @@ impl RecoveryType {
 /// Preserve Go's internal-error code across the topology/SQL boundary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TopologyError {
+    /// The MySQL error code.
     pub code: u16,
+    /// The error message.
     pub message: String,
 }
 impl TopologyError {
@@ -114,8 +127,12 @@ impl PartialEq<&str> for TopologyError {
     }
 }
 
+/// Go `TopoFetcher`: fetches the TiFlash compute topology from the
+/// AutoScaler.
 pub trait TopoFetcher: Send + Sync {
+    /// Go `FetchAndGetTopo`: always fetches, then returns the topology.
     fn fetch_and_get_topo(&self) -> Result<Vec<String>, TopologyError>;
+    /// Go `RecoveryAndGetTopo`: recovers `recovery` and fetches the new topology.
     fn recovery_and_get_topo(
         &self,
         recovery: RecoveryType,
@@ -127,12 +144,15 @@ fn global() -> &'static RwLock<Option<Arc<dyn TopoFetcher>>> {
     static GLOBAL: OnceLock<RwLock<Option<Arc<dyn TopoFetcher>>>> = OnceLock::new();
     GLOBAL.get_or_init(Default::default)
 }
+/// Go `GetGlobalTopoFetcher`.
 pub fn global_topo_fetcher() -> Option<Arc<dyn TopoFetcher>> {
     global()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
 }
+/// Go `InitGlobalTopoFetcher`: init globalTopoFetcher if is in disaggregated-tiflash mode. It's not
+/// thread-safe.
 pub fn init_global_topo_fetcher(
     typ: &str,
     address: &str,
@@ -212,12 +232,14 @@ fn url(address: &str, path: &str) -> Result<reqwest::Url, TopologyError> {
     reqwest::Url::parse(&format!("http://{address}/{path}")).map_err(|_| http_error())
 }
 
+/// Go `MockTopoFetcher`: fetches from the local MockAutoScaler.
 pub struct MockTopoFetcher {
     address: String,
     client: Client,
     topology: RwLock<Vec<String>>,
 }
 impl MockTopoFetcher {
+    /// Go `NewMockAutoScalerFetcher`.
     pub fn new(address: &str) -> Result<Self, String> {
         Ok(Self {
             address: address.into(),
@@ -314,6 +336,7 @@ struct CachedTopology {
     nodes: Vec<String>,
     timestamp: i64,
 }
+/// Go `AWSTopoFetcher`: fetches from the AWS AutoScaler.
 pub struct AwsTopoFetcher {
     address: String,
     cluster: String,
@@ -322,6 +345,7 @@ pub struct AwsTopoFetcher {
     topology: RwLock<CachedTopology>,
 }
 impl AwsTopoFetcher {
+    /// Go `NewAWSAutoScalerFetcher`.
     pub fn new(address: &str, cluster: &str, fixed: bool) -> Result<Self, String> {
         Ok(Self {
             address: address.into(),
@@ -443,6 +467,7 @@ impl TopoFetcher for AwsTopoFetcher {
         self.fetch(recovery, original_count)
     }
 }
+/// Go `TestTopoFetcher`: a fixed topology for tests.
 pub struct TestTopoFetcher;
 impl TopoFetcher for TestTopoFetcher {
     fn fetch_and_get_topo(&self) -> Result<Vec<String>, TopologyError> {

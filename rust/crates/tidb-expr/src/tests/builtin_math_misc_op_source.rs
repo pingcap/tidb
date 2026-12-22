@@ -21,8 +21,7 @@ use crate::builtin_registry::verify_args_by_count;
 use crate::expression::Expression;
 use crate::math_fn::conv_valid_prefix;
 use crate::result_type::builtin_return_type;
-use crate::scalar_function::ScalarFunction;
-use tidb_ast::{CiString, QueryStmt, SelectField, Stmt};
+use tidb_ast::{QueryStmt, SelectField, Stmt};
 use tidb_datatype::{FieldType, FieldTypeCode as C, FieldTypeFlags, MySqlDuration, SessionTimeZone, Time};
 use tidb_charset::Collation;
 

@@ -238,18 +238,22 @@ fn count(cluster_info: &[ClusterServer], ty: &str) -> usize {
 /// Go `timePointValue`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TimePointValue {
+    /// Go `tp`.
     pub tp: DateTime<Utc>,
+    /// Go `val`.
     pub val: f64,
 }
 
 /// Go `timeSeriesValues`.
 #[derive(Debug, Default)]
 pub struct TimeSeriesValues {
+    /// Go `vals`.
     pub vals: Vec<TimePointValue>,
     idx: usize,
 }
 
 impl TimeSeriesValues {
+    /// A cursor over `vals` from its first point.
     #[must_use]
     pub fn new(vals: Vec<TimePointValue>) -> Self {
         Self { vals, idx: 0 }
@@ -471,7 +475,7 @@ fn internal_http_get(url: &str) -> Result<MetricsResponse, String> {
         .get(url)
         .send()
         .map_err(|error| error.to_string())?;
-    if response.status() != reqwest::StatusCode::OK {
+    if response.status() != tidb_go_http::StatusCode::OK {
         return Ok(MetricsResponse::Status(response.status().to_string()));
     }
     response.text().map(MetricsResponse::Ok).map_err(|error| error.to_string())

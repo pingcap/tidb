@@ -70,8 +70,8 @@ impl StatementCopStats {
 
     /// Go `StmtCtx.MergeExecDetails(nil, commitDetail)`, which `doCommit`
     /// runs after the commit.
-    pub fn merge_commit_details(&self, commit_details: &tidb_execdetails::exec_details::CommitDetails) {
-        self.exec_details.merge_exec_details(Some(commit_details));
+    pub fn merge_commit_details(&self, commit_details: tidb_execdetails::exec_details::CommitDetails) {
+        self.exec_details.merge_owned_commit_details(commit_details);
     }
 
     /// Go `StmtCtx.CopTasksDetails`: `None` when no cop task reported.
@@ -549,7 +549,6 @@ mod runtime_stats_coll_sink_tests {
     /// time the iterator reports, and render before the cop stats.
     #[test]
     fn close_registers_the_select_result_stats_on_the_root_plan() {
-        use tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource;
         let coll = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
         let sink = RuntimeStatsCollSink::new(Arc::clone(&coll), None);
         let metadata = metadata(vec![5], 7);

@@ -50,6 +50,10 @@ impl ColumnResolver for FoldModeResolver<'_> {
         self.base.masking_sources()
     }
 
+    fn record_masking_state_write(&self, stored: &Expression, shape: &'static str) {
+        self.base.record_masking_state_write(stored, shape);
+    }
+
     fn match_against_plan_ctx(&self) -> Option<&dyn super::MatchAgainstPlanCtx> {
         self.base.match_against_plan_ctx()
     }

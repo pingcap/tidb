@@ -168,6 +168,18 @@ impl MaskingPolicyCache {
         self.lock().loaded || self.factory.is_none()
     }
 
+    /// Go `MaskingPoliciesLoaded` and then `!HasMaskingPolicies`, under one
+    /// lock: the policies are loaded and there are none. A cache with no
+    /// factory loads by marking itself loaded, as
+    /// [`Self::has_masking_policies`] would.
+    pub fn loaded_without_policies(&self) -> bool {
+        let mut state = self.lock();
+        if self.factory.is_none() {
+            state.loaded = true;
+        }
+        state.loaded && state.policies.is_empty()
+    }
+
     /// Go `PreloadMaskingPolicies`: load before the schema is published.
     ///
     /// # Errors
@@ -939,6 +951,42 @@ mod snapshot_tests {
             .is_empty());
         assert!(batches.lock().unwrap().is_empty());
         assert_eq!(closed.load(Ordering::SeqCst), 2);
+    }
+
+    /// The plan cache's one-lock check equals Go's `MaskingPoliciesLoaded`
+    /// followed by `!HasMaskingPolicies`, for a cold cache, a loaded one with
+    /// and without policies, and one with no factory.
+    #[test]
+    fn loaded_without_policies_matches_the_two_calls() {
+        let two_calls = |cache: &MaskingPolicyCache| {
+            cache.masking_policies_loaded()
+                && matches!(cache.has_masking_policies(&Context::background()), Ok(false))
+        };
+        let with_rows = |rows: bool| {
+            MaskingPolicyCache::default().with_factory_and_ts(
+                Some(Arc::new(move || {
+                    struct Session(bool);
+                    impl MaskingPolicySession for Session {
+                        fn exec_restricted_sql(&self, _: u64, _: &str, _: &[i64]) -> Result<Vec<Vec<Datum>>, MysqlError> {
+                            Ok(if self.0 { vec![row(1, "p", "ENABLED")] } else { Vec::new() })
+                        }
+                    }
+                    Ok(Box::new(Session(rows)) as Box<dyn MaskingPolicySession>)
+                })),
+                0,
+            )
+        };
+        for rows in [false, true] {
+            let cold = with_rows(rows);
+            assert!(!cold.loaded_without_policies(), "a cold cache is not known to be empty");
+            assert_eq!(cold.loaded_without_policies(), two_calls(&with_rows(rows)));
+            cold.preload_masking_policies(&Context::background()).unwrap();
+            assert_eq!(cold.loaded_without_policies(), !rows);
+            assert_eq!(cold.loaded_without_policies(), two_calls(&cold));
+        }
+        let no_factory = MaskingPolicyCache::default();
+        assert!(no_factory.loaded_without_policies());
+        assert_eq!(no_factory.loaded_without_policies(), two_calls(&MaskingPolicyCache::default()));
     }
 
     /// Go `TestMaskingPolicyConcurrentReaders` (zzprobe/d01).

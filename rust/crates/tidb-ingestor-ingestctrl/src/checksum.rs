@@ -4,7 +4,7 @@ use crate::{Error, Result};
 use std::collections::BTreeMap;
 use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use tidb_goruntime::sync::Mutex;
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::Duration;
 use tidb_gocontext::Context;
 
@@ -141,7 +141,7 @@ impl GcTtlManager {
         let inner = self.inner.clone();
         let ctx = ctx.clone();
         let _ = inner.update(&ctx, inner.ttl, self.current_ts());
-        let handle = std::thread::spawn(move || {
+        let handle = tidb_goruntime::go::spawn_os_thread(move || {
             let tick = tidb_goruntime::chan::tick(Duration::from_secs_f64(inner.ttl as f64 / 3.0));
             loop {
                 tidb_goruntime::select! {
@@ -1072,7 +1072,7 @@ mod tikv_tests {
             ));
             let error = self
                 .failures
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok();
             Box::new(Response {
                 error,

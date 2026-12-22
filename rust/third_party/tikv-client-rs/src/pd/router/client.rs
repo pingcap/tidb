@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use futures::FutureExt;
 use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
-use tonic::transport::Channel;
+use crate::go::transport::Channel;
 
 use super::request::Request;
 use super::stream::{QueryRegionStream, StreamKind};
@@ -382,11 +382,11 @@ impl Inner {
     /// Go `connectionDaemon`.
     async fn connection_daemon(self: Arc<Self>) {
         let updater_ctx = self.ctx.child();
-        let mut update_ticker = tokio::time::interval_at(
+        let mut update_ticker = crate::go::interval_at(
             tokio::time::Instant::now() + MEMBER_UPDATE_INTERVAL,
             MEMBER_UPDATE_INTERVAL,
         );
-        update_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        update_ticker.set_missed_tick_behavior(crate::go::MissedTick::Skip);
         log::info!("[router] connection daemon is started");
         loop {
             self.update_connection(&updater_ctx).await;

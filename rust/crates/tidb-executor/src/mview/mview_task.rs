@@ -22,11 +22,6 @@
 //! running statement and every later one on that session until the task
 //! drops them -- the same reach a canceled context has.
 
-use super::mview_refresh::MviewRefreshExec as _;
-use super::mlog_purge::MlogPurgeExec as _;
-use super::mview_compare::MviewCompareExec as _;
-use super::mv_refresh_observability::MvRefreshObservabilityExec as _;
-use super::mview_show::MviewShowExec as _;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -197,7 +192,7 @@ pub type MvTaskHeartbeatWriter<S> = Box<dyn Fn(&mut S) -> Result<(), DriverError
 /// waits for it.
 pub struct MvTaskMonitor {
     stop: Option<tidb_goruntime::chan::Sender<()>>,
-    done: Option<std::thread::JoinHandle<()>>,
+    done: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl MvTaskMonitor {
@@ -228,9 +223,8 @@ pub fn start_mv_task_monitor<S: MvSession + Send + 'static>(
 ) -> Result<MvTaskMonitor, DriverError> {
     let (stop, stopped) = tidb_goruntime::chan::unbounded::<()>();
     let mut session = monitor_session;
-    let done = std::thread::Builder::new()
-        .name(monitor_name.clone())
-        .spawn(move || {
+    let done = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+        .name(monitor_name.clone()), move || {
             let poll_interval = interval("github.com/pingcap/tidb/pkg/executor/mockMVTaskMonitorPollInterval", MV_TASK_MONITOR_POLL_INTERVAL);
             let heartbeat_interval = interval("github.com/pingcap/tidb/pkg/executor/mockMVTaskHistHeartbeatInterval", MV_TASK_HIST_HEARTBEAT_INTERVAL);
             let mut next_heartbeat_at = Instant::now() + heartbeat_interval;

@@ -95,6 +95,7 @@ pub fn is_retryable_error(error: &(dyn Error + 'static)) -> bool {
     .iter()
     .any(|part| message.contains(part))
 }
+#[allow(non_upper_case_globals)] // Go's constant names
 fn retryable_mysql_code(code: u16) -> bool {
     use tidb_errno::errcode::*;
     matches!(

@@ -21,7 +21,7 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tidb_tracing::{child_span_from_contxt, span_from_context, Span, TraceContext, Tracer};
+use tidb_tracing::{child_span_from_contxt, span_from_context, TraceContext, Tracer};
 
 const SAMPLE_WINDOW: Duration = Duration::from_millis(100);
 
@@ -36,16 +36,6 @@ fn measure(name: &str, mut operation: impl FnMut()) {
         "{name}: {:?} across {iterations} iterations",
         started.elapsed()
     );
-}
-
-trait NoopLogKv {
-    fn log_kv(&self, key: &str, value: &str);
-}
-
-impl NoopLogKv for Span {
-    fn log_kv(&self, key: &str, value: &str) {
-        black_box((self, key, value));
-    }
 }
 
 fn main() {

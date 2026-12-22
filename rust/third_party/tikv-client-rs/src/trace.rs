@@ -8,7 +8,7 @@ use std::fmt;
 use std::future::Future;
 use std::ops::{BitOr, BitOrAssign};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lazy_static::lazy_static;
@@ -178,6 +178,11 @@ where
     F: Future,
 {
     EXECUTION_DETAILS_TRACE_HANDLER.scope(handler, future)
+}
+
+/// [`with_trace_exec_details`] for the synchronous client-go stack.
+pub fn with_trace_exec_details_blocking<R>(handler: ExecutionDetailsTraceHandler, run: impl FnOnce() -> R) -> R {
+    EXECUTION_DETAILS_TRACE_HANDLER.sync_scope(handler, run)
 }
 
 pub(crate) fn current_execution_details_trace_handler() -> Option<ExecutionDetailsTraceHandler> {
@@ -386,6 +391,17 @@ where
     )
 }
 
+/// [`with_client_spans`] for the synchronous client-go stack.
+pub fn with_client_spans_blocking<R>(handler: ClientSpanHandler, run: impl FnOnce() -> R) -> R {
+    CLIENT_SPAN_SCOPE.sync_scope(
+        ClientSpanScope::Ctx(ClientSpanContext {
+            handler,
+            parent: None,
+        }),
+        run,
+    )
+}
+
 /// The context the current task's client-go code reports under, if any.
 pub fn current_client_span_context() -> Option<ClientSpanContext> {
     CLIENT_SPAN_SCOPE
@@ -452,6 +468,17 @@ pub(crate) fn with_bo_span_slot<F: Future>(
     )
 }
 
+/// [`with_bo_span_slot`] for the synchronous client-go stack: `run` and
+/// everything it calls report under the Backoffer's ctx, also while the
+/// goroutine parks.
+pub(crate) fn with_bo_span_slot_blocking<R>(slot: BoSpanSlot, run: impl FnOnce() -> R) -> R {
+    if slot.is_traced() || client_span_scope_present() {
+        CLIENT_SPAN_SCOPE.sync_scope(ClientSpanScope::Bo(slot), run)
+    } else {
+        run()
+    }
+}
+
 /// Capture the current scope for a future about to be spawned. A Backoffer
 /// ctx is copied, as client-go forks its Backoffer for a goroutine.
 pub(crate) fn inherit_client_spans<F>(future: F) -> impl Future<Output = F::Output>
@@ -505,6 +532,7 @@ impl ClientSpan {
         }
     }
 
+    #[cfg(test)]
     /// Run `future` with this span as its ctx span.
     pub(crate) fn scope<F: Future>(&self, future: F) -> impl Future<Output = F::Output> {
         CLIENT_SPAN_SCOPE.scope(ClientSpanScope::Ctx(self.context()), future)
@@ -531,6 +559,7 @@ pub(crate) fn start_bo_client_span(name: &'static str) -> Option<ClientSpan> {
     }
 }
 
+#[cfg(test)]
 /// A client-go span that becomes the ctx span of the work it encloses:
 /// `span1 := StartSpan(name, ChildOf(ctx span)); ctx = ContextWithSpan(ctx, span1)`.
 pub(crate) fn client_span<F: Future>(
@@ -538,6 +567,21 @@ pub(crate) fn client_span<F: Future>(
     future: F,
 ) -> impl Future<Output = F::Output> {
     client_span_named(move || Cow::Borrowed(name), future)
+}
+
+/// [`client_span`] for the synchronous client-go stack: the span is the ctx
+/// span of `run` and finishes when `run` returns (client-go's
+/// `defer span1.Finish()`).
+pub(crate) fn client_span_blocking<R>(name: &'static str, run: impl FnOnce() -> R) -> R {
+    match current_client_span_context() {
+        None => run(),
+        Some(context) => {
+            let span = ClientSpan::start(&context, Cow::Borrowed(name));
+            let result = CLIENT_SPAN_SCOPE.sync_scope(ClientSpanScope::Ctx(span.context()), run);
+            drop(span);
+            result
+        }
+    }
 }
 
 /// [`client_span`] with a name built only when spans are reported.
@@ -711,6 +755,7 @@ where
         }
         poll
     }
+
 }
 
 /// Polls `future`, dropping it in place once it completes, as
@@ -1170,14 +1215,18 @@ fn default_trace_control(_: &TraceContext) -> TraceControlFlags {
 }
 fn no_op_grpc_trace_injector(_: &mut tonic::metadata::MetadataMap) {}
 
+// The installed handlers, read on every request (Go keeps them in plain
+// package variables). A load takes no lock and writes no shared counter;
+// installing one is rare.
 lazy_static! {
-    static ref TRACE_EVENT_HANDLER: RwLock<TraceEventHandler> = RwLock::new(Arc::new(no_op_event));
-    static ref CATEGORY_ENABLED_HANDLER: RwLock<CategoryEnabledHandler> =
-        RwLock::new(Arc::new(no_categories));
-    static ref TRACE_CONTROL_EXTRACTOR: RwLock<TraceControlExtractor> =
-        RwLock::new(Arc::new(default_trace_control));
-    static ref GRPC_TRACE_METADATA_INJECTOR: RwLock<GrpcTraceMetadataInjector> =
-        RwLock::new(Arc::new(no_op_grpc_trace_injector));
+    static ref TRACE_EVENT_HANDLER: arc_swap::ArcSwap<TraceEventHandler> =
+        arc_swap::ArcSwap::from_pointee(Arc::new(no_op_event));
+    static ref CATEGORY_ENABLED_HANDLER: arc_swap::ArcSwap<CategoryEnabledHandler> =
+        arc_swap::ArcSwap::from_pointee(Arc::new(no_categories));
+    static ref TRACE_CONTROL_EXTRACTOR: arc_swap::ArcSwap<TraceControlExtractor> =
+        arc_swap::ArcSwap::from_pointee(Arc::new(default_trace_control));
+    static ref GRPC_TRACE_METADATA_INJECTOR: arc_swap::ArcSwap<GrpcTraceMetadataInjector> =
+        arc_swap::ArcSwap::from_pointee(Arc::new(no_op_grpc_trace_injector));
 }
 
 use scopes::{ACTIVE_TRACE_CONTEXT, GRPC_OPEN_TRACING_ENABLED};
@@ -1201,17 +1250,32 @@ pub fn with_trace_context_sync<R>(context: TraceContext, run: impl FnOnce() -> R
     ACTIVE_TRACE_CONTEXT.sync_scope(context, run)
 }
 
+/// [`with_trace_context`] for the synchronous client-go stack: `run` and
+/// everything it calls see `context`, also while the goroutine parks on a
+/// future, as Go's `ctx` travels with the call ([`crate::go::TaskLocal`]).
+pub fn with_trace_context_blocking<R>(context: TraceContext, run: impl FnOnce() -> R) -> R {
+    ACTIVE_TRACE_CONTEXT.sync_scope(context, run)
+}
+
 /// Scope a future spawned for one shard of a request to the spawning task's
 /// trace context, as client-go's batch goroutines share the request's `ctx`.
-/// The shard future moves to the heap here, so the scope adds no copy of it
-/// to the spawning task's stack.
+/// A caller with a large shard future boxes it before the wrappers, so the
+/// scope moves a pointer; the spawn then holds the wrapped future in the one
+/// allocation of its goroutine.
 pub(crate) fn inherit_trace_context<F>(future: F) -> impl Future<Output = F::Output>
 where
     F: Future,
 {
-    ACTIVE_TRACE_CONTEXT.scope(current_trace_context(), Box::pin(future))
+    // An empty or absent context reads as none, so a shard of a caller
+    // without one needs no scope (on a new goroutine, a scope is its
+    // task-local table's first allocation).
+    match current_active_trace_context() {
+        Some(context) => futures::future::Either::Left(ACTIVE_TRACE_CONTEXT.scope(context, future)),
+        None => futures::future::Either::Right(future),
+    }
 }
 
+#[cfg(test)]
 #[pin_project::pin_project(project = InheritedShardProj)]
 pub(crate) enum InheritedShardFuture<F: Future> {
     Direct(#[pin] F),
@@ -1219,6 +1283,7 @@ pub(crate) enum InheritedShardFuture<F: Future> {
     Full(#[pin] std::pin::Pin<Box<dyn Future<Output = F::Output> + Send>>),
 }
 
+#[cfg(test)]
 impl<F: Future> Future for InheritedShardFuture<F> {
     type Output = F::Output;
 
@@ -1235,59 +1300,61 @@ impl<F: Future> Future for InheritedShardFuture<F> {
     }
 }
 
+#[cfg(test)]
 /// Scope a spawned shard future to the caller's active trace context,
 /// background RPC cancellation, and client span scope without nested `Either`
 /// copies or an extra `Box::pin` heap allocation on the common path.
 pub(crate) fn inherit_shard_context<F>(future: F) -> InheritedShardFuture<F>
 where
-    F: Future + Send + 'static,
+F: Future + Send + 'static,
 {
-    let trace_ctx = current_active_trace_context();
-    let bg_cancel = crate::async_util::background_rpc_cancellation();
-    let client_span = CLIENT_SPAN_SCOPE
-        .try_with(|scope| match scope {
-            ClientSpanScope::Bo(slot) => ClientSpanScope::Bo(slot.copied()),
-            ClientSpanScope::Ctx(context) => ClientSpanScope::Ctx(context.clone()),
-        })
-        .ok();
-    match (trace_ctx, bg_cancel, client_span) {
-        (None, None, None) => InheritedShardFuture::Direct(future),
-        (Some(ctx), None, None) => {
-            InheritedShardFuture::TraceOnly(ACTIVE_TRACE_CONTEXT.scope(ctx, future))
-        }
-        (trace_ctx, bg_cancel, client_span) => {
-            let scoped: std::pin::Pin<Box<dyn Future<Output = F::Output> + Send>> =
-                match (trace_ctx, bg_cancel, client_span) {
-                    (Some(ctx), Some(owner), Some(span)) => Box::pin(ACTIVE_TRACE_CONTEXT.scope(
-                        ctx,
-                        crate::async_util::with_background_rpc_context(
-                            owner,
-                            CLIENT_SPAN_SCOPE.scope(span, future),
-                        ),
-                    )),
-                    (Some(ctx), Some(owner), None) => Box::pin(ACTIVE_TRACE_CONTEXT.scope(
-                        ctx,
-                        crate::async_util::with_background_rpc_context(owner, future),
-                    )),
-                    (Some(ctx), None, Some(span)) => Box::pin(
-                        ACTIVE_TRACE_CONTEXT.scope(ctx, CLIENT_SPAN_SCOPE.scope(span, future)),
+let trace_ctx = current_active_trace_context();
+let bg_cancel = crate::async_util::background_rpc_cancellation();
+let client_span = CLIENT_SPAN_SCOPE
+    .try_with(|scope| match scope {
+        ClientSpanScope::Bo(slot) => ClientSpanScope::Bo(slot.copied()),
+        ClientSpanScope::Ctx(context) => ClientSpanScope::Ctx(context.clone()),
+    })
+    .ok();
+match (trace_ctx, bg_cancel, client_span) {
+    (None, None, None) => InheritedShardFuture::Direct(future),
+    (Some(ctx), None, None) => {
+        InheritedShardFuture::TraceOnly(ACTIVE_TRACE_CONTEXT.scope(ctx, future))
+    }
+    (trace_ctx, bg_cancel, client_span) => {
+        let scoped: std::pin::Pin<Box<dyn Future<Output = F::Output> + Send>> =
+            match (trace_ctx, bg_cancel, client_span) {
+                (Some(ctx), Some(owner), Some(span)) => Box::pin(ACTIVE_TRACE_CONTEXT.scope(
+                    ctx,
+                    crate::async_util::with_background_rpc_context(
+                        owner,
+                        CLIENT_SPAN_SCOPE.scope(span, future),
                     ),
-                    (None, Some(owner), Some(span)) => Box::pin(
-                        crate::async_util::with_background_rpc_context(
-                            owner,
-                            CLIENT_SPAN_SCOPE.scope(span, future),
-                        ),
+                )),
+                (Some(ctx), Some(owner), None) => Box::pin(ACTIVE_TRACE_CONTEXT.scope(
+                    ctx,
+                    crate::async_util::with_background_rpc_context(owner, future),
+                )),
+                (Some(ctx), None, Some(span)) => Box::pin(
+                    ACTIVE_TRACE_CONTEXT.scope(ctx, CLIENT_SPAN_SCOPE.scope(span, future)),
+                ),
+                (None, Some(owner), Some(span)) => Box::pin(
+                    crate::async_util::with_background_rpc_context(
+                        owner,
+                        CLIENT_SPAN_SCOPE.scope(span, future),
                     ),
-                    (None, Some(owner), None) => {
-                        Box::pin(crate::async_util::with_background_rpc_context(owner, future))
-                    }
-                    (None, None, Some(span)) => Box::pin(CLIENT_SPAN_SCOPE.scope(span, future)),
-                    (None, None, None) | (Some(_), None, None) => unreachable!(),
-                };
-            InheritedShardFuture::Full(scoped)
-        }
+                ),
+                (None, Some(owner), None) => {
+                    Box::pin(crate::async_util::with_background_rpc_context(owner, future))
+                }
+                (None, None, Some(span)) => Box::pin(CLIENT_SPAN_SCOPE.scope(span, future)),
+                (None, None, None) | (Some(_), None, None) => unreachable!(),
+            };
+        InheritedShardFuture::Full(scoped)
     }
 }
+}
+
 
 /// Look at the active trace context without cloning it.
 pub(crate) fn with_active_trace_context<R>(read: impl FnOnce(&TraceContext) -> R) -> Option<R> {
@@ -1308,6 +1375,7 @@ pub fn current_active_trace_context() -> Option<TraceContext> {
 pub fn current_trace_context() -> TraceContext {
     ACTIVE_TRACE_CONTEXT
         .try_with(TraceContext::clone)
+        .ok()
         .unwrap_or_default()
 }
 
@@ -1319,14 +1387,14 @@ static GRPC_TRACE_INJECTOR_CUSTOM: AtomicBool = AtomicBool::new(false);
 /// Replace the event handler; `None` restores the no-op implementation.
 pub fn set_trace_event_handler(handler: Option<TraceEventHandler>) {
     let is_custom = handler.is_some();
-    *TRACE_EVENT_HANDLER.write().unwrap() = handler.unwrap_or_else(|| Arc::new(no_op_event));
+    TRACE_EVENT_HANDLER.store(Arc::new(handler.unwrap_or_else(|| Arc::new(no_op_event))));
     TRACE_EVENT_CUSTOM.store(is_custom, AtomicOrdering::Release);
 }
 
 /// Replace the category predicate; `None` restores the always-disabled implementation.
 pub fn set_category_enabled_handler(handler: Option<CategoryEnabledHandler>) {
     let is_custom = handler.is_some();
-    *CATEGORY_ENABLED_HANDLER.write().unwrap() = handler.unwrap_or_else(|| Arc::new(no_categories));
+    CATEGORY_ENABLED_HANDLER.store(Arc::new(handler.unwrap_or_else(|| Arc::new(no_categories))));
     CATEGORY_ENABLED_CUSTOM.store(is_custom, AtomicOrdering::Release);
 }
 
@@ -1336,8 +1404,7 @@ pub fn trace_event(context: &TraceContext, category: Category, name: &str, field
     if !TRACE_EVENT_CUSTOM.load(AtomicOrdering::Acquire) {
         return;
     }
-    let handler = TRACE_EVENT_HANDLER.read().unwrap().clone();
-    handler(context, category, name, fields);
+    (TRACE_EVENT_HANDLER.load())(context, category, name, fields);
 }
 
 #[inline]
@@ -1345,15 +1412,13 @@ pub fn is_category_enabled(category: Category) -> bool {
     if !CATEGORY_ENABLED_CUSTOM.load(AtomicOrdering::Acquire) {
         return false;
     }
-    let handler = CATEGORY_ENABLED_HANDLER.read().unwrap().clone();
-    handler(category)
+    (CATEGORY_ENABLED_HANDLER.load())(category)
 }
 
 /// Replace the control extractor; `None` restores request-category tracing.
 pub fn set_trace_control_extractor(extractor: Option<TraceControlExtractor>) {
     let is_custom = extractor.is_some();
-    *TRACE_CONTROL_EXTRACTOR.write().unwrap() =
-        extractor.unwrap_or_else(|| Arc::new(default_trace_control));
+    TRACE_CONTROL_EXTRACTOR.store(Arc::new(extractor.unwrap_or_else(|| Arc::new(default_trace_control))));
     TRACE_CONTROL_CUSTOM.store(is_custom, AtomicOrdering::Release);
 }
 
@@ -1362,8 +1427,7 @@ pub fn set_trace_control_extractor(extractor: Option<TraceControlExtractor>) {
 /// global tracer behavior.
 pub fn set_grpc_trace_metadata_injector(injector: Option<GrpcTraceMetadataInjector>) {
     let is_custom = injector.is_some();
-    *GRPC_TRACE_METADATA_INJECTOR.write().unwrap() =
-        injector.unwrap_or_else(|| Arc::new(no_op_grpc_trace_injector));
+    GRPC_TRACE_METADATA_INJECTOR.store(Arc::new(injector.unwrap_or_else(|| Arc::new(no_op_grpc_trace_injector))));
     GRPC_TRACE_INJECTOR_CUSTOM.store(is_custom, AtomicOrdering::Release);
 }
 
@@ -1374,7 +1438,6 @@ where
     GRPC_OPEN_TRACING_ENABLED.scope(enabled, future)
 }
 
-#[inline]
 pub(crate) fn inject_current_grpc_trace_metadata(metadata: &mut tonic::metadata::MetadataMap) {
     if !GRPC_TRACE_INJECTOR_CUSTOM.load(AtomicOrdering::Acquire) {
         return;
@@ -1382,11 +1445,9 @@ pub(crate) fn inject_current_grpc_trace_metadata(metadata: &mut tonic::metadata:
     if GRPC_OPEN_TRACING_ENABLED.try_with(|enabled| *enabled) != Ok(true) {
         return;
     }
-    let injector = GRPC_TRACE_METADATA_INJECTOR.read().unwrap().clone();
-    injector(metadata);
+    (GRPC_TRACE_METADATA_INJECTOR.load())(metadata);
 }
 
-#[inline]
 pub(crate) fn inject_grpc_trace_metadata(
     metadata: &mut tonic::metadata::MetadataMap,
     enabled: bool,
@@ -1394,8 +1455,7 @@ pub(crate) fn inject_grpc_trace_metadata(
     if !enabled || !GRPC_TRACE_INJECTOR_CUSTOM.load(AtomicOrdering::Acquire) {
         return;
     }
-    let injector = GRPC_TRACE_METADATA_INJECTOR.read().unwrap().clone();
-    injector(metadata);
+    (GRPC_TRACE_METADATA_INJECTOR.load())(metadata);
 }
 
 #[inline]
@@ -1403,8 +1463,7 @@ pub fn trace_control_flags(context: &TraceContext) -> TraceControlFlags {
     if !TRACE_CONTROL_CUSTOM.load(AtomicOrdering::Acquire) {
         return default_trace_control(context);
     }
-    let extractor = TRACE_CONTROL_EXTRACTOR.read().unwrap().clone();
-    extractor(context)
+    (TRACE_CONTROL_EXTRACTOR.load())(context)
 }
 
 pub fn immediate_logging_enabled(context: &TraceContext) -> bool {
@@ -2178,7 +2237,7 @@ mod client_span_tests {
         panic!("unexpected request");
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn point_get_reports_a_snapshot_get_beside_its_region_request() {
         let transaction = mock_transaction(mock_pd(default_response));
         let (handler, recorded) = recorder();
@@ -2207,7 +2266,7 @@ mod client_span_tests {
         assert!(recorded.lock().unwrap().is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn batch_get_reports_one_region_request_per_region_task() {
         let transaction = mock_transaction(mock_pd(default_response));
         let (handler, recorded) = recorder();
@@ -2226,7 +2285,7 @@ mod client_span_tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn two_phase_commit_reports_client_go_committer_spans() {
         let mut transaction = mock_transaction(mock_pd(default_response));
         transaction.put(vec![5_u8], b"a".to_vec()).await.unwrap();
@@ -2310,7 +2369,7 @@ mod client_span_tests {
         client_span_testing::render_without_addresses(&recorded)
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_region_error_retry_reports_under_the_finished_on_region_error_span() {
         let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = attempts.clone();
@@ -2346,7 +2405,7 @@ mod client_span_tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn lock_resolution_runs_after_send_req_ctx_on_its_backoffer() {
         let gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = gets.clone();
@@ -2405,7 +2464,7 @@ mod client_span_tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn callback_batch_get_first_attempts_open_no_sender_span() {
         let mut transaction = mock_transaction(mock_pd(default_response));
         transaction.set_enable_async_batch_get(true);
@@ -2419,7 +2478,7 @@ mod client_span_tests {
         assert!(render(&recorded).is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn one_pc_prewrite_reports_under_the_linearizability_timestamp_fetch() {
         let rpc = mock_pd(|request| {
             if request.downcast_ref::<kvrpcpb::PrewriteRequest>().is_some() {

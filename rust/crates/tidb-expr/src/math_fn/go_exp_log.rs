@@ -96,7 +96,6 @@ fn exp_amd64(x: f64) -> f64 {
 
 /// Go `math.Frexp` (src/math/frexp.go), bit-exact: `(frac, exp)` with
 /// `f = frac × 2**exp`, `0.5 <= |frac| < 1`.
-#[inline]
 pub(crate) fn frexp(f: f64) -> (f64, i32) {
     let abs_bits = f.to_bits() & 0x7fff_ffff_ffff_ffff;
     if abs_bits == 0 || abs_bits >= f64::INFINITY.to_bits() {
@@ -105,7 +104,6 @@ pub(crate) fn frexp(f: f64) -> (f64, i32) {
     frexp_finite(f)
 }
 
-#[inline]
 fn frexp_finite(f: f64) -> (f64, i32) {
     // Go `normalize`: scale subnormals into the normal range first.
     const NORMALIZE_SCALE: f64 = 4_503_599_627_370_496.0; // 2**52
@@ -137,7 +135,6 @@ pub(crate) fn go_log(x: f64) -> f64 {
 }
 
 /// The vector signatures check the domain before calling this function.
-#[inline]
 pub(crate) fn log_positive<const FUSED: bool>(x: f64) -> f64 {
     if !x.is_finite() {
         return x;
@@ -146,7 +143,6 @@ pub(crate) fn log_positive<const FUSED: bool>(x: f64) -> f64 {
     log_parts::<FUSED>(fraction, exponent)
 }
 
-#[inline]
 fn log_parts<const FUSED: bool>(mut f1: f64, mut ki: i32) -> f64 {
     use super::mul_add;
     const LN2_HI: f64 = 6.931_471_803_691_238_164_90e-1; /* 3fe62e42 fee00000 */
@@ -184,7 +180,6 @@ fn log_parts<const FUSED: bool>(mut f1: f64, mut ki: i32) -> f64 {
 }
 
 /// Go arm64 `archExp` from math/exp_arm64.s.
-#[inline]
 fn exp_arm64(x: f64) -> f64 {
     const OVERFLOW: f64 = 709.782_712_893_384;
     const UNDERFLOW: f64 = -745.133_219_101_941_1;
@@ -201,12 +196,10 @@ fn exp_arm64(x: f64) -> f64 {
 }
 
 /// For `|x| < 700`, the result is finite and normal.
-#[inline]
 pub(crate) fn exp_arm64_normal(x: f64) -> f64 {
     exp_arm64_in_range::<true>(x)
 }
 
-#[inline]
 fn exp_arm64_in_range<const NORMAL: bool>(x: f64) -> f64 {
     const LN2_HI: f64 = 0.693_147_180_369_123_8;
     const LN2_LO: f64 = 1.908_214_929_270_587_7e-10;
@@ -242,7 +235,6 @@ fn exp_arm64_in_range<const NORMAL: bool>(x: f64) -> f64 {
     }
 }
 
-#[inline]
 pub(crate) fn exp<const FUSED: bool>(x: f64) -> f64 {
     if FUSED { exp_arm64(x) } else { exp_amd64(x) }
 }
@@ -251,7 +243,6 @@ pub(crate) fn go_exp(x: f64) -> f64 {
     exp::<{ super::GO_MATH_FMA }>(x)
 }
 
-#[inline]
 pub(crate) fn log2<const FUSED: bool>(x: f64) -> f64 {
     if !x.is_finite() {
         return super::mul_add::<FUSED>(x, core::f64::consts::LOG2_E, 0.0);
@@ -275,7 +266,6 @@ pub(crate) fn go_log10(x: f64) -> f64 {
     go_log(x) * INV_LN10
 }
 
-#[inline]
 pub(crate) fn log10<const FUSED: bool>(x: f64) -> f64 {
     // go log10.go: `return Log(x) * (1 / Ln10)` — `1 / Ln10` is an UNTYPED
     // constant division, evaluated in arbitrary precision and rounded once
@@ -342,7 +332,6 @@ pub(crate) fn go_pow(x: f64, y: f64) -> f64 {
     pow::<{ super::GO_MATH_FMA }>(x, y)
 }
 
-#[inline]
 pub(crate) fn pow<const FUSED: bool>(x: f64, y: f64) -> f64 {
     if y == 0.0 || x == 1.0 {
         return 1.0;

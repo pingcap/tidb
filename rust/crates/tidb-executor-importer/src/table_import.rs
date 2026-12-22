@@ -210,7 +210,7 @@ impl TableImporter {
     /// Go `NewTableImporterForTest`: a table importer over a test backend
     /// (`NewBackendForTest` over the store helper of `keyspace`).
     pub fn new_for_test(controller: LoadDataController, id: &str, keyspace: Vec<u8>) -> Result<Self, String> {
-        let meta = controller.table.meta().read().clone();
+        let meta = controller.table.read_meta().clone();
         let allocators = PanickingAllocators::new(meta.sep_auto_inc());
         let cfg = tidb_config::config_tree::config::get_global_config();
         let dir = prepare_sort_dir(id, &cfg)?;
@@ -238,7 +238,7 @@ impl TableImporter {
         import_client: Arc<dyn tidb_ingestor_ingestctrl::region_job::ImportClient>,
         keyspace: Vec<u8>,
     ) -> Result<Self, String> {
-        let meta = controller.table.meta().read().clone();
+        let meta = controller.table.read_meta().clone();
         let allocators = PanickingAllocators::new(meta.sep_auto_inc());
         let cfg = tidb_config::config_tree::config::get_global_config();
         let dir = prepare_sort_dir(id, &cfg)?;
@@ -551,7 +551,7 @@ impl LoadDataController {
     fn to_mydump_files(&self) -> Vec<tidb_lightning_mydump::FileInfo> {
         let table_name = tidb_lightning_mydump::FilterTable {
             schema: self.plan.db_name.clone(),
-            name: self.table.meta().read().name.original().to_owned(),
+            name: self.table.read_meta().name.original().to_owned(),
         };
         self.data_files
             .iter()
@@ -565,7 +565,7 @@ impl LoadDataController {
         &self,
         ctx: &Context,
     ) -> Result<std::collections::BTreeMap<i32, Vec<Chunk>>, String> {
-        let meta = self.table.meta().read().clone();
+        let meta = self.table.read_meta().clone();
         let table_meta = tidb_lightning_mydump::MDTableMeta {
             db: self.plan.db_name.clone(),
             name: meta.name.original().to_owned(),
@@ -620,7 +620,7 @@ impl LoadDataController {
         format!(
             "`{}`.`{}`",
             self.plan.db_name.replace('`', "``"),
-            self.table.meta().read().name.original().replace('`', "``")
+            self.table.read_meta().name.original().replace('`', "``")
         )
     }
 
@@ -650,7 +650,7 @@ impl LoadDataController {
                 ..SessionOptions::default()
             },
             path: chunk.path.clone(),
-            table: self.table.meta().read().clone(),
+            table: self.table.read_meta().clone(),
             use_identity_auto_row_id: false,
         };
         TableKVEncoder::new(&cfg, self, allocators).map_err(|e| e.to_string())
@@ -672,7 +672,7 @@ impl TableImporter {
                 ..SessionOptions::default()
             },
             path: String::new(),
-            table: self.controller.table.meta().read().clone(),
+            table: self.controller.table.read_meta().clone(),
             use_identity_auto_row_id: true,
         };
         TableKVEncoder::new_for_dup_resolve(&cfg, &self.controller, self.allocators.clone()).map_err(|e| e.to_string())

@@ -19,14 +19,14 @@
 
 use prost::Message;
 use tidb_proto::tipb;
-use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, StoreClient};
+use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 
 use crate::cluster_analyze::sampling::{native_transport, read_policy};
 use crate::cluster_analyze::AnalyzeError;
 
 /// Go `AnalyzeIndexExec` with its `baseAnalyzeExec`.
 pub(crate) struct AnalyzeIndexExec<'a, S: StoreClient> {
-    pub(crate) opener: &'a RealOptimisticTransactionOpener<S>,
+    pub(crate) opener: &'a TikvStorage<S>,
     /// Go `tableID.GetStatisticsID()`.
     pub(crate) physical_id: i64,
     /// Go `idxInfo.ID`.

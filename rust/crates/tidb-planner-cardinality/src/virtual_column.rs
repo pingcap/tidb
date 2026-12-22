@@ -47,7 +47,7 @@ pub fn virtual_column_base_column(col: &Column) -> Option<Column> {
     let [base] = cols.as_slice() else {
         return None;
     };
-    let base_type = base.ret_type.as_ref()?;
+    let base_type = base.ret_type.as_deref()?;
     if base.virtual_expr.is_some() || !has_restorable_stats_values(base_type) {
         return None;
     }
@@ -68,7 +68,7 @@ fn pads_trailing_spaces(tp: &tidb_datatype::FieldType) -> bool {
 /// can't change how conditions on the virtual column `col` compare: `col` is
 /// the base column, or LOWER or UPPER of it, in a PAD SPACE collation.
 fn keeps_trailing_space_equivalence(col: &Column, base: &Column) -> bool {
-    if !col.ret_type.as_ref().is_some_and(pads_trailing_spaces) {
+    if !col.ret_type.as_deref().is_some_and(pads_trailing_spaces) {
         return false;
     }
     let mut expr = col.virtual_expr.as_deref();
@@ -168,7 +168,7 @@ fn like_ignores_trailing_spaces(args: &[Expression], collation: &str) -> bool {
 /// accepted.
 fn cast_matches_column_value(col: &Column) -> bool {
     let (Some(tp), Some(expr_tp)) = (
-        col.ret_type.as_ref(),
+        col.ret_type.as_deref(),
         col.virtual_expr.as_deref().and_then(Expression::static_type),
     ) else {
         return false;
@@ -267,7 +267,7 @@ pub(crate) fn virtual_column_stats_nodes(
     let str_match_topn = ctx.options.enable_eval_top_n_estimation_for_str_match();
     // The statistics values of c lose their trailing spaces with a PAD SPACE
     // collation.
-    let pads_base = base.ret_type.as_ref().is_some_and(pads_trailing_spaces);
+    let pads_base = base.ret_type.as_deref().is_some_and(pads_trailing_spaces);
     for (i, expr) in exprs.iter().enumerate() {
         let cols = tidb_expr::simple_expr::extract_columns(expr);
         // With TopN estimation of string matches disabled, they keep the
@@ -410,7 +410,7 @@ fn fraction_of_base_points_inner(
     conds: &[Expression],
     base_conds: &[Expression],
 ) -> f64 {
-    let Some(base_type) = base.ret_type.as_ref() else {
+    let Some(base_type) = base.ret_type.as_deref() else {
         return -1.0;
     };
     let location = ctx.evaluate.location();
@@ -530,7 +530,7 @@ fn base_row_count(
     ranges: &[ColumnRange],
 ) -> Result<f64, EstimationError> {
     let stats = coll.histogram_for_estimation(base.unique_id);
-    let stats = stats.as_ref().map(|stats| crate::read(stats));
+    let stats = stats.as_ref().map(|stats| &**stats);
     let estimate = crate::row_count_estimator::get_row_count_by_column_ranges(
         stats.as_deref(),
         ranges,
@@ -576,7 +576,7 @@ fn is_point_condition(expr: &Expression, col: &Column) -> bool {
     };
     let name = function.func_name.lowercase();
     let (_, collation) = function.collation.charset_and_collation();
-    let Some(col_type) = col.ret_type.as_ref() else {
+    let Some(col_type) = col.ret_type.as_deref() else {
         return false;
     };
     if name != "isnull"
@@ -673,7 +673,7 @@ fn virtual_column_leads_index_with_stats(coll: &HistColl, unique_id: i64) -> boo
             && !coll.pseudo
             && coll
                 .index_histogram(index_id)
-                .is_some_and(|index| crate::read(&index).total_row_count() != 0.0)
+                .is_some_and(|index| index.total_row_count() != 0.0)
     })
 }
 
@@ -685,7 +685,7 @@ fn substitute_virtual_columns(cols: &[Column], expr: &Expression) -> Option<Expr
     for col in cols {
         let virtual_expr = col.virtual_expr.as_deref()?.clone();
         let tp = col.ret_type.clone()?;
-        let value = tidb_expr::builtin_cast::build_cast_function(&tidb_expr::builtin::UnfoldedBuildContext, virtual_expr, tp).ok()?;
+        let value = tidb_expr::builtin_cast::build_cast_function(&tidb_expr::builtin::UnfoldedBuildContext, virtual_expr, tp.into_inner()).ok()?;
         values.push(value);
     }
     let builder = tidb_expr::expr_util::builder::RealFunctionBuilder::new(&tidb_exprctx::NoColumns);

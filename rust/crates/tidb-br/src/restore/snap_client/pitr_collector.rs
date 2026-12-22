@@ -232,9 +232,8 @@ impl Inner {
     fn go_persister(self: &Arc<Self>) {
         let (hnd, rx) = tidb_goruntime::chan::bounded::<PersistCall>(2048);
         let this = Arc::downgrade(self);
-        std::thread::Builder::new()
-            .name("pitr-coll-persister".into())
-            .spawn(move || {
+        tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+            .name("pitr-coll-persister".into()), move || {
                 while let Ok(new_call) = rx.recv() {
                     let mut cs = vec![new_call];
                     while let Ok(c) = rx.try_recv() {

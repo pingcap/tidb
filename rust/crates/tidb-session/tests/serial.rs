@@ -18,6 +18,8 @@
 //! never observes them. Each holds `support::testkit`'s serial lock (taken by
 //! `update_global_config` or `serial()`) while it runs.
 
+#![recursion_limit = "256"]
+
 // Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
 
 // Runs on jemalloc, as the server binary does.

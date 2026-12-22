@@ -33,6 +33,16 @@ impl tidb_executor::compiler::CompilerSession for Session {
     }
 
 
+    fn statement_related_table_ids(&self) -> Vec<i64> {
+        self.statement_handles
+            .stmt_related_table_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .copied()
+            .collect()
+    }
+
     fn defer_explain_analyze_render(&mut self, write: tidb_executor::AnalyzedWrite) {
         self.pending_explain_analyze = Some(write);
     }
@@ -115,19 +125,28 @@ impl tidb_executor::compiler::CompilerSession for Session {
     }
 
     fn bind_statement_hints(&mut self, stmt: &Stmt) -> Option<Stmt> {
-        Session::bind_statement_hints(self, stmt)
+        self.bind_statement_hints_with_sql(stmt)
+            .map(|(statement, _)| statement)
     }
 
     fn try_add_extra_limit(&self, stmt: &mut Stmt) {
         Session::try_add_extra_limit(self, stmt);
     }
 
+    /// Go `BindingHandle().ExplorePlansForSQL(sctx, sqlOrDigest, analyze)`
+    /// with the session's current database and connection charset.
     fn explore_plans_for_sql(
         &mut self,
         sql_or_digest: &str,
         analyze: bool,
     ) -> Result<Vec<tidb_bindinfo::binding_auto::BindingPlanInfo>, DriverError> {
-        Session::explore_plans_for_sql(self, sql_or_digest, analyze)
+        let writer = self.global_binding_writer.clone().ok_or_else(|| {
+            DriverError::unsupported("the session's node has no binding handle")
+        })?;
+        let current_db = self.vars.current_db.clone();
+        let (charset, collation) = (self.binding_charset(), self.binding_collation());
+        let redact_log = self.vars.enable_redact_log().to_owned();
+        writer.explore_plans_for_sql(&current_db, &charset, &collation, sql_or_digest, analyze, &redact_log)
     }
 
     fn apply_set_var_hints(&mut self, stmt: &Stmt) -> Result<(), DriverError> {
@@ -248,10 +267,11 @@ impl tidb_planner::optimize::PlanCacheContext for Session {
             _ => self.statement_context(true),
         };
         // Go `generateNewPlan` -> `Optimize`'s `CheckPrivilege` over the
-        // miss's own build.
-        ctx.with_plan_privilege_check_any(Some(tidb_executor::table_privilege::plan_privilege_check_any(
-            self.plan_privilege_check(),
-        )))
+        // miss's own build, and its `CheckTableMode` over the prepared
+        // statement's tables (which also keeps `TryFastPlan` off a table not
+        // in Normal mode). A catalog that cannot be read fails the build.
+        ctx.with_plan_privilege_check_any(Some(self.plan_privilege_check_any()))
+        .with_protected_table_mode(self.protected_table_mode(statement).unwrap_or_default())
     }
 
     fn planning_hooks<'a>(

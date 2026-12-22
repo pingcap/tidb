@@ -361,7 +361,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         dual.base.base.set_schema(Some(dual_schema));
         dual.base.base.set_output_names(dual_names);
         let mut scratch = Self::clause_scratch(value);
-        let (plan, _) = self.lower_scalar_subqueries(LogicalPlan::TableDual(dual), &mut scratch)?;
+        let (plan, _) = self.lower_scalar_subqueries(LogicalPlan::TableDual(Box::new(dual)), &mut scratch)?;
         if !matches!(plan, LogicalPlan::TableDual(_)) {
             return Err(PlanError::internal(
                 "Insert's SET operation or VALUES_LIST doesn't support complex subqueries now",
@@ -371,6 +371,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut markers = BTreeMap::new();
         markers.insert(MarkerKind::Column, plan_schema.columns.clone());
         let rewritten = self.rewrite_scalar(&scratch, &plan_schema, &plan_names, &markers)?;
+        self.check_masking_state_writes(&plan, None)?;
         super::check_not_multi_column_row(&rewritten)?;
         Ok(rewritten)
     }
@@ -468,7 +469,7 @@ pub fn resolve_insert_target(
     };
     Ok(InsertTarget {
         database: table.db_name.clone(),
-        table: table.table_name(),
+        table: table.table_name().to_string(),
         columns,
         generated,
         offsets,

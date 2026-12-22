@@ -144,7 +144,7 @@ fn datum_sql_literal(datum: &Datum) -> Result<String, DriverError> {
 
 /// Go master `compareMaterializedViewOutputWriter`: the OUTPUT table and the
 /// session its rows are written on, in batches that each commit.
-struct CompareOutputWriter<S> {
+pub struct CompareOutputWriter<S> {
     schema: String,
     table: String,
     session: S,
@@ -235,7 +235,6 @@ fn build_compare_materialized_view_output_create_table_sql<S: MvSession>(
     diff_type_column: &str,
 ) -> Result<String, DriverError> {
     use tidb_datatype::FieldTypeFlags as Flags;
-    use crate::stmt_ctx_build::ResetContextOfStmt as _;
     const EXCLUDED: u32 = Flags::PRI_KEY
         | Flags::UNIQUE_KEY
         | Flags::MULTIPLE_KEY
@@ -282,7 +281,7 @@ fn build_compare_materialized_view_output_create_table_sql<S: MvSession>(
         .map_err(plain)?;
     let ctx = ddl.statement_context(false);
     let table_def =
-        crate::show::create::construct_result_of_show_create_table(output_schema, output_table, &common, &ctx, false)?;
+        crate::show::create::construct_result_of_show_create_table(output_schema, output_table, &common, &ctx, false, &[])?;
     let ansi_quotes = ctx.sql_mode().ansi_quotes;
     let escape = |name: &str| crate::show::create::escape_name(name, ansi_quotes);
     let prefix = format!("CREATE TABLE {}", escape(output_table));
@@ -300,7 +299,7 @@ mod tests {
     fn summary_text_as_go() {
         // 2026-01-01 00:00:00 UTC, logical 7.
         let tso = (1_767_225_600_000u64 << 18) + 7;
-        let zone = tidb_datatype::SessionTimeZone::Fixed { name: "+08:00".to_owned(), offset_secs: 8 * 3600 };
+        let zone = tidb_datatype::SessionTimeZone::Fixed { name: ("+08:00".to_owned()).into(), offset_secs: 8 * 3600 };
         assert_eq!(
             format_compare_materialized_view_summary(tso, 3, &zone),
             format!("There are differences result in 3 rows compared to source base tables at timestamp '2026-01-01 08:00:00.000000 +08:00' (TSO: {tso})")
@@ -399,7 +398,7 @@ pub trait MviewCompareExec: MvSession {
             .columns
             .iter()
             .zip(names)
-            .map(|(column, name)| (name.names.column.original.to_string(), column.ret_type.clone().unwrap_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::String))))
+            .map(|(column, name)| (name.names.column.original.to_string(), column.ret_type.as_deref().map_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::String), tidb_datatype::FieldType::clone)))
             .collect();
         let summary = format_compare_materialized_view_summary(last_success_read_tso, diff_rows, &self.vars().session_time_zone());
         Ok(StmtOutput::Rows { columns, rows: vec![vec![Datum::String(tidb_datatype::StringDatum::new(summary, tidb_charset::Collation::Utf8Mb4Bin))]] })

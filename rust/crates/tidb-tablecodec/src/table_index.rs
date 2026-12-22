@@ -187,24 +187,6 @@ impl TableInfo {
             .collect()
     }
 
-    /// Decodes the indexed datums stored by one index entry.
-    pub fn decode_index_values_from_index(
-        &self,
-        use_new_collation: bool,
-        timezone: Option<&SessionTimeZone>,
-        index: &IndexInfo,
-        key: &[u8],
-        value: &[u8],
-    ) -> Result<Vec<Datum>, TableIndexError> {
-        decode_index_values_from_columns(
-            use_new_collation,
-            timezone,
-            &self.index_columns(index)?,
-            key,
-            value,
-        )
-    }
-
     /// Mirrors `TableInfo.HasClusteredIndex`.
     pub const fn has_clustered_index(&self) -> bool {
         self.pk_is_handle || self.is_common_handle
@@ -2376,7 +2358,7 @@ mod source_tests {
             primary: false,
         };
         let encoded_handle = Encoder::new(true)
-            .encode_key_in_timezone(&SessionTimeZone::utc(), &[Datum::Int(42)])
+            .encode_key_in_timezone(SessionTimeZone::utc_ref(), &[Datum::Int(42)])
             .unwrap();
         let handle: Handle = CommonHandle::new(encoded_handle).unwrap().into();
         let indexed_values = vec![Datum::new_collation_string_datum(

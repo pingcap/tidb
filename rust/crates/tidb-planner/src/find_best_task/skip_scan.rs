@@ -50,7 +50,6 @@ pub(super) fn estimate_skip_scan_ndv(ds: &DataSource, sort_items: &[SortItem], g
             let Some(hist) = table.hist_coll.get_column(col.id) else {
                 return 0.0;
             };
-            let hist = hist.read().unwrap_or_else(std::sync::PoisonError::into_inner);
             if !hist.is_stats_initialized() {
                 return 0.0;
             }

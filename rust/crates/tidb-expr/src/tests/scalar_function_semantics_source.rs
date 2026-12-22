@@ -376,7 +376,7 @@ fn test_scalar_function_hash64_equals() {
     assert!(!source.equals(&different_arg));
 
     let mut different_ret_type = source.clone();
-    different_ret_type.ret_type = Some(FieldType::new(FieldTypeCode::Long));
+    different_ret_type.ret_type = Some(tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::Long)));
     assert_ne!(source.hash64(), different_ret_type.hash64());
     assert!(!source.equals(&different_ret_type));
 }

@@ -39,5 +39,15 @@ impl crate::Visitable for RenameColumn {
         let _ = to;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { from, to } = self;
+        let _ = from;
+        let _ = to;
+        visitor.leave(self)
+    }
 }
 // END GENERATED AST VISITOR IMPLEMENTATIONS

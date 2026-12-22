@@ -42,12 +42,15 @@ use tidb_model::table_info::TableInfo;
 #[allow(unused_imports)]
 use tidb_model::TempTableType;
 
+/// A DDL admission result.
 pub type Refusal<T> = Result<T, DdlAdmissionError>;
 
+/// `error` as an admission refusal.
 pub fn refusal(error: MysqlError) -> DdlAdmissionError {
     DdlAdmissionError::from_mysql_error(error)
 }
 
+/// A refusal of `proto` with `message`.
 pub fn coded(
     proto: &'static tidb_terror::TerrorError,
     message: impl Into<String>,
@@ -55,6 +58,7 @@ pub fn coded(
     DdlAdmissionError::from_terror(&proto.gen_with_stack(message.into()))
 }
 
+/// The column a foreign-key part names; an expression part is refused.
 pub fn part_column(part: &IndexPart) -> Refusal<String> {
     match part {
         IndexPart::Column { name, .. } => Ok(name.clone()),
@@ -65,6 +69,7 @@ pub fn part_column(part: &IndexPart) -> Refusal<String> {
     }
 }
 
+/// Go `ErrCannotAddForeign`.
 pub fn cannot_add() -> DdlAdmissionError {
     coded(
         &tidb_infoschema::infoschema_errors::ERR_CANNOT_ADD_FOREIGN,

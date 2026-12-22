@@ -171,19 +171,6 @@ impl SelectResponseSource {
         }
     }
 
-    fn push_result_with_runtime(
-        &mut self,
-        bytes: prost::bytes::Bytes,
-        runtime_stats: ResponseRuntimeStats,
-    ) -> Result<(), ResponseChannelError> {
-        match self {
-            Self::Channel(source) => source.push_result_with_runtime(bytes, runtime_stats),
-            Self::Query(_) => Err(ResponseChannelError::Unsupported(
-                ResponseChannelUnsupported::TransportOwnedResponseMutation,
-            )),
-        }
-    }
-
     fn finish(&mut self) -> Result<(), ResponseChannelError> {
         match self {
             Self::Channel(source) => source.finish(),
@@ -584,6 +571,8 @@ impl SelectResponseIter {
         }
     }
 
+    /// Go `distsql.Select`'s result over `response`, decoding rows of
+    /// `final_field_types`.
     pub fn from_query_response(
         response: Box<dyn QueryResponse + Send>,
         final_field_types: Vec<FieldType>,
@@ -629,26 +618,6 @@ impl SelectResponseIter {
         &mut self,
     ) -> Result<Option<SelectResultRow<Vec<Datum>>>, ResponseChannelError> {
         self.next_row_with_required_rows(1)
-    }
-
-    /// Borrows the field types that decoded a response channel. Chunk-backed
-    /// consumers use this to preserve the source column-aware datum contract
-    /// while formatting directly from a retained chunk row.
-    #[must_use]
-    pub fn field_types_for_channel(&self, channel_index: usize) -> Option<&[FieldType]> {
-        self.channels
-            .iter()
-            .find(|channel| channel.channel_index == channel_index)
-            .map(|channel| channel.field_types.as_ref())
-            .or_else(|| {
-                if channel_index == self.intermediate_output_types.len() {
-                    Some(self.final_field_types.as_ref())
-                } else {
-                    self.intermediate_output_types
-                        .get(channel_index)
-                        .map(Arc::as_ref)
-                }
-            })
     }
 
     /// Returns the immutable field metadata owner for a decoded response
@@ -1000,7 +969,6 @@ impl SelectResponseIter {
         callee_address: &str,
         request_rpc_stats_present: bool,
         backoff_sleep_ns: impl IntoIterator<Item = (String, u64)>,
-        execution_summaries: &[ExecutorExecutionSummary],
     ) {
         self.runtime_stats.update(
             metadata,
@@ -1008,7 +976,6 @@ impl SelectResponseIter {
             callee_address,
             request_rpc_stats_present,
             backoff_sleep_ns,
-            execution_summaries,
         );
     }
 
@@ -1029,14 +996,6 @@ impl SelectResponseIter {
     #[must_use]
     pub const fn result_metadata(&self) -> Option<&SelectResultMetadata> {
         self.result_metadata.as_ref()
-    }
-
-    /// Attaches the metadata created by the source `selectResult`
-    /// constructor to the iterator that owns the returned response lifecycle.
-    #[must_use]
-    pub fn with_result_metadata(mut self, metadata: SelectResultMetadata) -> Self {
-        self.result_metadata = Some(metadata);
-        self
     }
 
     /// Binds plan metadata used to merge each consumed response's execution
@@ -1081,16 +1040,6 @@ impl SelectResponseIter {
         bytes: impl Into<prost::bytes::Bytes>,
     ) -> Result<(), ResponseChannelError> {
         self.source.push_result(bytes.into())
-    }
-
-    /// Appends a response with CopRuntimeStats from the same producer call.
-    pub fn push_response_with_runtime(
-        &mut self,
-        bytes: impl Into<prost::bytes::Bytes>,
-        runtime_stats: ResponseRuntimeStats,
-    ) -> Result<(), ResponseChannelError> {
-        self.source
-            .push_result_with_runtime(bytes.into(), runtime_stats)
     }
 
     /// Marks the owned producer seam complete.
@@ -1181,7 +1130,6 @@ impl SelectResponseIter {
                     .backoff_sleep_ns
                     .iter()
                     .map(|(kind, nanos)| (kind.clone(), *nanos)),
-                &response.execution_summaries,
             );
         }
 

@@ -110,7 +110,7 @@ fn extract<'a>(
     fn visit<'a>(
         expression: &Expression,
         columns: impl Iterator<Item = &'a (tidb_expr::column::Column, i64)> + Clone,
-        result: &mut std::collections::BTreeMap<i64, i64>,
+        result: &mut Col2Len,
     ) {
         match expression {
             Expression::Column(column) => {
@@ -130,11 +130,11 @@ fn extract<'a>(
             _ => {}
         }
     }
-    let mut result = std::collections::BTreeMap::new();
+    let mut result = Col2Len::default();
     for condition in conditions {
         visit(condition, columns.clone(), &mut result);
     }
-    Col2Len::from_pairs(result)
+    result
 }
 
 /// Go `AccessPath.GetCol2LenFromAccessConds`: a table path's access columns
@@ -624,7 +624,6 @@ mod skyline_tests {
         use tidb_datatype::{Datum, FieldType, FieldTypeCode};
         use tidb_expr::{
             column::Column, constant::Constant, expression::Expression,
-            scalar_function::ScalarFunction,
         };
         let ty = FieldType::new(FieldTypeCode::LongLong);
         let a = Column::new(1, ty.clone());
@@ -827,7 +826,7 @@ pub(super) fn build_pruned_range_access_path(
     // The hint and plan-cache state carry over, so the pruned alternative
     // obeys the same constraints as the path it was derived from.
     let mut pruned = original.clone();
-    pruned.ranges = detached.ranges;
+    pruned.ranges = detached.ranges.into();
     pruned.access_conds = detached.access_conds;
     pruned.eq_cond_count = detached.eq_cond_count;
     pruned.eq_or_in_cond_count = detached.eq_or_in_count;
@@ -996,6 +995,6 @@ fn index_has_analyzed_stats(
         return false;
     };
     table.hist_coll.get_index(index.read().id).is_some_and(|stats| {
-        stats.read().unwrap_or_else(std::sync::PoisonError::into_inner).is_analyzed()
+        stats.is_analyzed()
     })
 }

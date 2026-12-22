@@ -195,7 +195,6 @@ impl HuffmanEncoder {
 
         for level in 1..=max_bits {
             levels[level as usize] = LevelInfo {
-                level,
                 last_freq: list[1].freq,
                 next_char_freq: list[2].freq,
                 next_pair_freq: list[0].freq + list[1].freq,
@@ -321,7 +320,6 @@ impl HuffmanEncoder {
 /// go `levelInfo` (huffman_code.go).
 #[derive(Clone, Copy, Default)]
 struct LevelInfo {
-    level: i32,
     last_freq: i32,
     next_char_freq: i32,
     next_pair_freq: i32,

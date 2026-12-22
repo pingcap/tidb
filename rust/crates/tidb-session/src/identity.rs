@@ -47,25 +47,6 @@ impl Session {
         self.privilege_extras.set_auth_plugin(auth_plugin);
     }
 
-    /// Go `buildShow` (`planbuilder.go:3632`) for SHOW STATS_META,
-    /// STATS_HISTOGRAMS, STATS_BUCKETS and STATS_LOCKED: SELECT on the
-    /// `mysql` table the parser names, refused as the `SHOW` command.
-    pub(crate) fn require_show_stats_privilege(&self, table: &str) -> Result<(), DriverError> {
-        if self.has_scoped_privilege("mysql", table, tidb_mysql::SelectPriv) {
-            return Ok(());
-        }
-        let Some((_, user, host)) = self.privilege_context() else {
-            return Ok(());
-        };
-        Err(DriverError::from(
-            tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&[
-                "SHOW".into(),
-                user.to_owned().into(),
-                host.to_owned().into(),
-                table.to_owned().into(),
-            ]),
-        ))
-    }
 
     /// The account table plus this session's authenticated identity -- what
     /// every privilege gate needs, and `None` for a session that is
@@ -81,6 +62,28 @@ impl Session {
         let registry = self.privileges.as_ref()?;
         let (user, host) = self.current_identity()?;
         Some((registry, user, host))
+    }
+
+    /// Go `pm.RequestVerification(activeRoles, db, table, column, priv)`
+    /// for one column: a column-level grant is enough.
+    pub(crate) fn has_column_privilege(
+        &self,
+        database: &str,
+        table: &str,
+        column: &str,
+        privilege: tidb_mysql::PrivilegeType,
+    ) -> bool {
+        let Some((registry, user, host)) = self.privilege_context() else {
+            return true;
+        };
+        tidb_privilege::UserPrivileges {
+            user,
+            host,
+            handle: registry,
+            extension_access_check_funcs: &self.privilege_extras.access_checks,
+            auth_plugin: self.privilege_extras.auth_plugin.as_ref(),
+        }
+        .request_verification(self.active_roles(), database, table, column, privilege)
     }
 
     /// Go `RequestVerification(activeRoles, database, table, "", priv)`:
@@ -181,7 +184,7 @@ impl Session {
     pub(crate) fn statement_privilege_checks(&self) -> tidb_executor::stmt_ctx_build::StatementPrivilegeChecks {
         let identity = self.vars.current_user.as_deref();
         let roles = self.active_roles();
-        let mut cached = self.privilege_extras.checks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cached = self.privilege_extras.checks.write();
         if let Some(cached) = cached.as_ref().filter(|cached| {
             cached.identity.as_deref() == identity
                 && cached.bypassed == self.privilege_bypassed
@@ -338,26 +341,6 @@ impl Session {
         registry.db_is_visible_with_roles(user, host, self.active_roles(), database)
     }
 
-    /// The `ErrDBaccessDenied` (1044) gate Go's `executeUse`,
-    /// `fetchShowTables`, `fetchShowTableStatus` and
-    /// `fetchShowCreateDatabase` all apply BEFORE they look the schema up --
-    /// which is why naming a schema that does not exist reports 1044 and not
-    /// `ErrBadDB` for an account that could not have seen it either way
-    /// (measured: `SHOW TABLES IN nosuchdb` as an unprivileged user is
-    /// 1044).
-    pub(crate) fn require_visible_database(&self, database: &str) -> Result<(), DriverError> {
-        if self.database_is_visible(database) {
-            return Ok(());
-        }
-        let (user, host) = self.current_identity().unwrap_or_default();
-        Err(DriverError::from(
-            tidb_plannererrors::ERR_DBACCESS_DENIED.gen_with_stack_by_args(&[
-                user.to_owned().into(),
-                host.to_owned().into(),
-                database.to_owned().into(),
-            ]),
-        ))
-    }
 
     /// Go `RequestDynamicVerification(activeRoles, name, grantable)`. The
     /// registry's own SUPER fallback is part of this, which is why Go's
@@ -689,6 +672,8 @@ impl Session {
         self.vars.prev_row_count = if self.statement_kind == crate::classify::StatementKind::Select { -1 } else { 0 };
     }
 
+    /// Go `Compile`: preprocesses and plans `stmt` with the privilege check
+    /// EXECUTE makes, returning its executor.
     pub fn compile_statement(
         &mut self,
         stmt: &tidb_ast::Stmt,
@@ -700,7 +685,7 @@ impl Session {
         // Go `ResetContextOfStmt` classifies the statement before `Compile`:
         // one this build refuses (a missing table's 1146) still sets what
         // the next `ROW_COUNT()` reads.
-        self.statement_kind = crate::classify::statement_kind_of(stmt);
+        self.classify_statement(stmt);
         // Go `Compile`'s one preprocessor walk, whose statement and answers
         // the funnel's compile phase takes over (`take_precompiled_preprocess`).
         let mut walked = stmt.clone();
@@ -992,10 +977,9 @@ impl Session {
         });
         let access_checks = self.privilege_extras.access_checks.clone();
         let auth_plugin = self.privilege_extras.auth_plugin.clone();
-        let phases = self
-            .statement_observation
-            .as_ref()
-            .map(|observation| Arc::clone(&observation.phases));
+        // The running statement's observation, read when the check runs: the
+        // check itself is kept across statements ([`Self::plan_privilege_check_any`]).
+        let statement_phases = Arc::clone(&self.privilege_extras.statement_phases);
         let local_temporary_tables: Vec<(String, String)> = self
             .local_temporary_tables
             .iter()
@@ -1003,6 +987,10 @@ impl Session {
             .collect();
         Arc::new(
             move |requests: &[tidb_executor::table_privilege::TablePrivilegeRequest]| {
+                let phases = statement_phases
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
                 if let Some(phases) = &phases {
                     crate::observation::observe_statement_tables_in(
                         phases,
@@ -1063,12 +1051,66 @@ impl Session {
         stmt: &Stmt,
     ) -> Result<tidb_sessionctx::StmtContext, DriverError> {
         Ok(ctx
-            .with_plan_privilege_check_any(Some(
-                tidb_executor::table_privilege::plan_privilege_check_any(
-                    self.plan_privilege_check(),
-                ),
-            ))
+            .with_plan_privilege_check_any(Some(self.plan_privilege_check_any()))
             .with_protected_table_mode(self.protected_table_mode(stmt)?))
+    }
+
+    /// [`Self::plan_privilege_check`] as the statement context stores it,
+    /// kept across statements while every input it captured is unchanged
+    /// (the identity, the registry handle, the active roles, the bypass flag,
+    /// the local temporary tables, and the [`PrivilegeExtras`] fields, whose
+    /// setters drop it), as [`Self::statement_privilege_checks`] is: Go's
+    /// planner reaches the session's one privilege manager. Each statement
+    /// publishes its own observation for the check to file its tables with.
+    pub(crate) fn plan_privilege_check_any(&self) -> Arc<dyn std::any::Any + Send + Sync> {
+        *self
+            .privilege_extras
+            .statement_phases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = self
+            .statement_observation
+            .as_ref()
+            .map(|observation| Arc::clone(&observation.phases));
+        let identity = self.vars.current_user.as_deref();
+        let roles = self.active_roles();
+        let mut cached = self
+            .privilege_extras
+            .plan_check
+            .write();
+        if let Some(cached) = cached.as_ref().filter(|cached| {
+            cached.identity.as_deref() == identity
+                && cached.bypassed == self.privilege_bypassed
+                && cached.roles == roles
+                && match (&cached.registry, &self.privileges) {
+                    (Some(kept), Some(current)) => kept.same_tables(current),
+                    (None, None) => true,
+                    _ => false,
+                }
+                && cached.local_temporary_tables.len() == self.local_temporary_tables.len()
+                && cached
+                    .local_temporary_tables
+                    .iter()
+                    .zip(self.local_temporary_tables.iter())
+                    .all(|((kept_database, kept_table), (database, table, _))| {
+                        kept_database == database && kept_table == table
+                    })
+        }) {
+            return Arc::clone(&cached.check);
+        }
+        let check = tidb_executor::table_privilege::plan_privilege_check_any(self.plan_privilege_check());
+        *cached = Some(CachedPlanPrivilegeCheck {
+            identity: identity.map(str::to_owned),
+            registry: self.privileges.clone(),
+            roles: roles.to_vec(),
+            bypassed: self.privilege_bypassed,
+            local_temporary_tables: self
+                .local_temporary_tables
+                .iter()
+                .map(|(database, table, _)| (database.clone(), table.clone()))
+                .collect(),
+            check: Arc::clone(&check),
+        });
+        check
     }
 
     /// Go `core.CheckTableMode(node)` (`pkg/planner/core/optimizer.go:304`)
@@ -1296,7 +1338,7 @@ impl Session {
     pub fn retain_process_statement(&self, sql: &str) -> Option<process::ProcessStatementGuard> {
         let text = self.statement_text(sql);
         self.process.as_ref().map(|guard| {
-            guard.statement_started(&text, self.vars.current_db.clone(), self.server_status_2_str())
+            guard.statement_started(&text, &self.vars.current_db, self.server_status_2_str_static())
         })
     }
 
@@ -1321,8 +1363,8 @@ impl Session {
             guard.statement_started_with_digest(
                 &text,
                 Some(digest),
-                self.vars.current_db.clone(),
-                self.server_status_2_str(),
+                &self.vars.current_db,
+                self.server_status_2_str_static(),
             )
         })
     }
@@ -1352,6 +1394,7 @@ impl Session {
         self.privileges.clone()
     }
 
+    /// Makes the session check privileges against `registry`.
     pub fn attach_privileges(&mut self, registry: tidb_privilege::PrivilegeRegistry) {
         // Go `CreateSession`: `privileges.NewUserPrivileges(handle,
         // extension.GetExtensions())` keeps the extensions' access checks.
@@ -1753,27 +1796,6 @@ fn dynamic_privilege(
 }
 
 impl Session {
-    /// The session's half of `sequenceOperator.checkReadOnly`: the latest
-    /// schema's read-only databases (`GetLatestISWithoutSessExt`) and the
-    /// replica-writer bypass, for the statement context.
-    pub(crate) fn sequence_read_only_check(&self) -> Option<tidb_sessionctx::SequenceReadOnlyCheck> {
-        // The flags are read when the statement context is built: evaluation
-        // runs under the session's catalog lock.
-        let read_only = self.shared_catalog().lock().ok()?.read_only_stored_schemas();
-        if read_only.is_empty() {
-            return None;
-        }
-        let can_write = self.schema_read_only_write_check();
-        Some(std::sync::Arc::new(move |db: &str| {
-            let Some(name) = read_only.get(&tidb_hack::go_to_lower(&db)) else {
-                return Ok(());
-            };
-            if can_write.as_ref().is_some_and(|check| check(Some(&tidb_hack::go_to_lower(&name)))) {
-                return Ok(());
-            }
-            Err(tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[name.clone().into()]))
-        }))
-    }
 }
 
 /// Go `privilege.ReplicaWriterAdminPriv` (bf712cf67f6): the dynamic
@@ -1936,19 +1958,40 @@ pub(crate) struct PrivilegeExtras {
     /// databases a trusted internal operation may write while read-only
     /// (`WithInternalSchemaReadOnlyBypass`).
     pub(crate) schema_read_only_bypass: Vec<String>,
-    checks: tidb_goruntime::sync::Mutex<Option<CachedPrivilegeChecks>>,
+    checks: tidb_hack::go_plain::GoPlain<Option<CachedPrivilegeChecks>>,
+    /// The plan privilege check last built ([`Session::plan_privilege_check_any`]).
+    plan_check: tidb_hack::go_plain::GoPlain<Option<CachedPlanPrivilegeCheck>>,
+    /// The running statement's observation, which the kept plan privilege
+    /// check files the tables it checked with.
+    pub(crate) statement_phases: Arc<
+        tidb_goruntime::sync::Mutex<
+            Option<Arc<tidb_goruntime::sync::Mutex<tidb_executor::exec_stmt_observation::StatementPhases>>>,
+        >,
+    >,
 }
 
 impl PrivilegeExtras {
     pub(crate) fn set_access_checks(&mut self, checks: Vec<tidb_extension::AccessCheckFunc>) {
         self.access_checks = checks;
-        *self.checks.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self.checks.get_mut() = None;
+        *self.plan_check.get_mut() = None;
     }
 
     pub(crate) fn set_auth_plugin(&mut self, plugin: Option<tidb_privilege::AuthPluginVerification>) {
         self.auth_plugin = plugin;
-        *self.checks.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self.checks.get_mut() = None;
+        *self.plan_check.get_mut() = None;
     }
+}
+
+/// The plan privilege check and the session inputs it captured.
+struct CachedPlanPrivilegeCheck {
+    identity: Option<String>,
+    registry: Option<tidb_privilege::PrivilegeRegistry>,
+    roles: Vec<tidb_privilege::Account>,
+    bypassed: bool,
+    local_temporary_tables: Vec<(String, String)>,
+    check: Arc<dyn std::any::Any + Send + Sync>,
 }
 
 /// The statement privilege checks and the session inputs they captured.

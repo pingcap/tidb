@@ -41,7 +41,7 @@ use tidb_datatype::{Datum, FieldType};
 pub struct Column {
     /// The column's result type (Go `RetType`, a `*types.FieldType`; `None`
     /// mirrors a nil pointer, though a valid column always carries a type).
-    pub ret_type: Option<FieldType>,
+    pub ret_type: Option<tidb_datatype::SharedFieldType>,
 
     /// Go `ID`: distinguishes `ExtraHandleColumn` and indexes histograms; legacy.
     pub id: i64,
@@ -90,6 +90,13 @@ impl Column {
     /// struct literals.)
     #[must_use]
     pub fn new(unique_id: i64, ret_type: FieldType) -> Self {
+        Self::new_shared(unique_id, tidb_datatype::SharedFieldType::new(ret_type))
+    }
+
+    /// [`Self::new`] over a type another holder shares (Go points
+    /// `RetType` at the table column's `FieldType`).
+    #[must_use]
+    pub fn new_shared(unique_id: i64, ret_type: tidb_datatype::SharedFieldType) -> Self {
         Column {
             unique_id,
             ret_type: Some(ret_type),
@@ -105,7 +112,7 @@ impl Column {
             ..tidb_model::ColumnInfo::default()
         };
         if let Some(ret_type) = &self.ret_type {
-            info.field_type = ret_type.clone();
+            info.field_type = ret_type.clone().into_inner();
         }
         info
     }
@@ -114,7 +121,7 @@ impl Column {
     /// returning the column's result type (`None` for a nil `RetType`).
     #[must_use]
     pub fn get_static_type(&self) -> Option<&FieldType> {
-        self.ret_type.as_ref()
+        self.ret_type.as_deref()
     }
 
     /// Go `EqualColumn`: two columns are equal iff they share a `UniqueID`; any
@@ -190,6 +197,19 @@ impl Column {
         out.reserve(9);
         out.push(COLUMN_FLAG);
         encode_int(out, self.unique_id);
+    }
+
+    /// The bytes of [`Self::hash_code`] without `&mut self` or an
+    /// allocation: the cached code (Go `col.hashcode`, kept even after the
+    /// unique id changes), else the code written into `buffer`.
+    #[must_use]
+    pub fn hash_code_in<'a>(&'a self, buffer: &'a mut [u8; 9]) -> &'a [u8] {
+        if !self.hashcode.is_empty() {
+            return &self.hashcode;
+        }
+        buffer[0] = COLUMN_FLAG;
+        buffer[1..].copy_from_slice(&tidb_codec::encode_int_to_cmp_uint(self.unique_id).to_be_bytes());
+        buffer
     }
 
     /// Returns the exact same bytes as [`Self::hash_code`] without cloning `self`.
@@ -291,7 +311,7 @@ impl Column {
     pub fn eval(&self, row: Row<'_>) -> Result<Datum, EvalError> {
         let ret_type = self
             .ret_type
-            .as_ref()
+            .as_deref()
             .ok_or(EvalError::Unsupported("column has no result type"))?;
         let index = usize::try_from(self.index)
             .map_err(|_| EvalError::Unsupported("column index is negative"))?;
@@ -609,9 +629,7 @@ impl CorrelatedColumn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scalar_function::ScalarFunction;
     use chrono::TimeZone;
-    use tidb_ast::CiString;
     use tidb_chunk::chunk::Chunk;
     use tidb_datatype::{
         core_time_from_datetime, parse_bit_str, Decimal, FieldType, FieldTypeCode, MySqlDuration,
@@ -621,7 +639,7 @@ mod tests {
     fn col(unique_id: i64) -> Column {
         Column {
             unique_id,
-            ret_type: Some(FieldType::new(FieldTypeCode::Long)),
+            ret_type: Some(tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::Long))),
             ..Default::default()
         }
     }
@@ -697,20 +715,20 @@ mod tests {
 
         let expr_only = Column {
             unique_id: 12,
-            ret_type: Some(string_type.clone()),
+            ret_type: Some(tidb_datatype::SharedFieldType::new(string_type.clone())),
             virtual_expr: Some(Box::new(virtual_expr.clone())),
             ..Default::default()
         };
         let exact = Column {
             unique_id: 11,
-            ret_type: Some(string_type.clone()),
+            ret_type: Some(tidb_datatype::SharedFieldType::new(string_type.clone())),
             virtual_expr: Some(Box::new(virtual_expr.clone())),
             ..Default::default()
         };
 
         let target = Column {
             unique_id: 11,
-            ret_type: Some(string_type.clone()),
+            ret_type: Some(tidb_datatype::SharedFieldType::new(string_type.clone())),
             virtual_expr: Some(Box::new(virtual_expr.clone())),
             ..Default::default()
         };
@@ -721,7 +739,7 @@ mod tests {
 
         let ambiguous = Column {
             unique_id: 13,
-            ret_type: Some(string_type),
+            ret_type: Some(tidb_datatype::SharedFieldType::new(string_type)),
             virtual_expr: Some(Box::new(virtual_expr)),
             ..Default::default()
         };
@@ -842,7 +860,7 @@ mod tests {
         assert!(!col1.equals(&col2));
 
         col2.id = col1.id;
-        col2.ret_type = Some(FieldType::new(FieldTypeCode::LongLong));
+        col2.ret_type = Some(tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::LongLong)));
         assert_ne!(col1.hash64(), col2.hash64());
         assert!(!col1.equals(&col2));
 

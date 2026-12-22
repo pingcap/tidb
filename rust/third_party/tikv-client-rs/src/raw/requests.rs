@@ -41,7 +41,7 @@ use std::any::Any;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
-use tonic::transport::Channel;
+use crate::go::transport::Channel;
 
 const RAW_KV_REQUEST_BATCH_SIZE: u64 = super::RAW_BATCH_PUT_SIZE;
 const RAW_KV_REQUEST_KEY_BATCH_LIMIT: isize = 512;
@@ -200,7 +200,7 @@ impl Shardable for kvrpcpb::RawBatchGetRequest {
                         .map(move |batch| Ok((batch, region.clone())))
                         .boxed()
                 }
-                Err(error) => stream::iter(Err(error)).boxed(),
+                Err(error) => stream::iter([Err(error)]).boxed(),
             })
             .boxed()
     }
@@ -370,7 +370,7 @@ impl Shardable for kvrpcpb::RawBatchPutRequest {
                 ))
                 .map(move |batch| Ok((batch, region.clone())))
                 .boxed(),
-                Err(e) => stream::iter(Err(e)).boxed(),
+                Err(e) => stream::iter([Err(e)]).boxed(),
             })
             .boxed()
     }
@@ -477,7 +477,7 @@ impl Shardable for kvrpcpb::RawBatchDeleteRequest {
                         .map(move |batch| Ok((batch, region.clone())))
                         .boxed()
                 }
-                Err(e) => stream::iter(Err(e)).boxed(),
+                Err(e) => stream::iter([Err(e)]).boxed(),
             })
             .boxed()
     }

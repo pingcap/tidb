@@ -50,6 +50,7 @@ pub fn init_dashboard_series() {
     LazyLock::force(&AUTOID_CLIENT_CONN_RESET);
 }
 
+/// Go `MetaHistogram` (`pkg/metrics`).
 pub static META_OPERATION_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -61,6 +62,7 @@ pub static META_OPERATION_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     ))
 });
 
+/// Go `AutoIDHistogram` (`pkg/metrics`).
 pub static AUTOID_OPERATION_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(

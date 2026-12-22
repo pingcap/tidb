@@ -24,12 +24,13 @@
 //! before and after the resume) to its own per-tenant table. Sysmon already
 //! reads every worker thread's CPU clock each period; it splits that
 //! period's CPU over the tenants polled in it by their share of the polled
-//! wall time, and what no poll covers (the scheduler itself, tokio's tasks
-//! and I/O driver on the worker) is unattributed. A goroutine suspended on
-//! a wait (a TiKV reply) is not polled, so it is charged nothing while it
-//! waits. Threads shared by every tenant (the I/O runtime, the PD client's
-//! thread) are counted on their own ([`track_shared_thread`]) and charged to
-//! no tenant.
+//! wall time, and what no poll covers (the scheduler itself, its idle
+//! spinning, the socket polls and the transport tasks of
+//! [`crate::proc::spawn_io`], whose connections serve every tenant) is
+//! unattributed. A goroutine suspended on a wait (a TiKV reply) is not
+//! polled, so it is charged nothing while it waits. Threads shared by every
+//! tenant ([`crate::proc::background_runtime`]'s) are counted on their own
+//! ([`track_shared_thread`]) and charged to no tenant.
 //!
 //! A node serving one keyspace never sets a tenant: everything is slot
 //! [`UNTAGGED`], and nothing is scheduled differently.
@@ -101,8 +102,8 @@ static TABLE: LazyLock<Table> = LazyLock::new(|| Table {
     full: AtomicBool::new(false),
 });
 
-/// Worker CPU no poll covered: the scheduler, and tokio's own tasks and I/O
-/// driver on the worker threads.
+/// Worker CPU no poll covered: the scheduler, its idle spinning, socket
+/// polls and transport tasks.
 static UNATTRIBUTED_NS: AtomicU64 = AtomicU64::new(0);
 
 /// The slot of keyspace `name` (whose ID is `keyspace_id`, when the caller
@@ -335,8 +336,8 @@ thread_local! {
 }
 
 /// Counts the calling thread's CPU under `name` from now until it ends, as
-/// CPU shared by every tenant (the I/O runtime's threads, the PD client's
-/// thread): [`shared_thread_cpu`] reports it and no tenant is charged.
+/// CPU shared by every tenant (the background runtime's threads):
+/// [`shared_thread_cpu`] reports it and no tenant is charged.
 pub fn track_shared_thread(name: &str) {
     let Some(from) = crate::proc::ThreadCpu::current().nanos() else { return };
     let id = SHARED_IDS.fetch_add(1, Ordering::Relaxed);
@@ -431,6 +432,32 @@ mod tests {
         assert_eq!(rows[usize::from(first)].name.as_ref(), "ks-a");
         assert_eq!(rows[usize::from(first)].keyspace_id, Some(9_000_001));
         assert_eq!(rows[0].slot, UNTAGGED);
+    }
+
+    /// A finished goroutine's scheduler entry is reused for the next one on
+    /// its worker: it takes the starter's tenant, not the finished one's.
+    /// A transport task, which serves every tenant, works for none.
+    #[test]
+    fn a_new_goroutine_has_its_starters_tenant() {
+        let tenant = register("reused-entry", None);
+        proc::spawn(STACK, move || {
+            let child = || proc::spawn_local(STACK, proc::tenant).unwrap().join().unwrap();
+            for expected in [tenant, UNTAGGED, tenant, UNTAGGED] {
+                proc::set_tenant(expected);
+                assert_eq!(child(), expected, "spawn_local");
+                assert_eq!(proc::go(STACK, proc::tenant).unwrap().join().unwrap(), expected, "go");
+                assert_eq!(proc::spawn(STACK, proc::tenant).unwrap().join().unwrap(), expected, "spawn");
+            }
+            proc::set_tenant(tenant);
+            let (seen, sees) = crate::chan::bounded(1);
+            proc::spawn_io(async move {
+                let _ = seen.try_send(proc::tenant());
+            });
+            assert_eq!(sees.recv().unwrap(), UNTAGGED, "a transport task");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
     }
 
     /// The split: polled time capped by the thread's CPU, by share; the rest

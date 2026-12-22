@@ -2766,6 +2766,133 @@ fn super_read_only_cannot_be_turned_off_under_restricted_read_only() {
     assert_eq!(globals.get("tidb_super_read_only").unwrap(), "OFF");
 }
 
+/// Go `planner.Optimize` -> `allowInReadOnlyMode` (`pkg/planner/optimize.go`):
+/// `tidb_super_read_only` and `tidb_restricted_read_only` block write
+/// statements with error 1836 (`Running in read-only mode`), even for `root`
+/// with `SUPER`, while allowing read-only statements, `SET`/`USE`/`SHOW`/
+/// `PREPARE`/`BEGIN`/`ROLLBACK`, internal SQL, sessions without a privilege
+/// manager, and users explicitly granted `RESTRICTED_REPLICA_WRITER_ADMIN`.
+#[test]
+fn super_and_restricted_read_only_block_writes_like_go() {
+    let registry = tidb_privilege::PrivilegeRegistry::default();
+    let mut root = crate::tests_support::authenticated_session(&registry, "root", "%");
+    let mut root2 = crate::tests_support::session_as(&registry, root.shared_catalog(), "root", "%");
+
+    for sql in [
+        "create database ro_test",
+        "use ro_test",
+        "create table t(id int primary key, v int)",
+        "insert into t values (1, 10)",
+        "create user 'writer'@'%'",
+        "grant all on ro_test.* to 'writer'@'%'",
+        "grant RESTRICTED_REPLICA_WRITER_ADMIN on *.* to 'writer'@'%'",
+        "prepare ins from 'insert into t values (99, 99)'",
+        "prepare sel from 'select id from t'",
+    ] {
+        root.run(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+
+    let mut writer = crate::tests_support::session_as(&registry, root.shared_catalog(), "writer", "%");
+    writer.run("use ro_test").unwrap();
+    root2.run("use ro_test").unwrap();
+
+    // Start an explicit write txn BEFORE read-only mode is enabled, then
+    // enable tidb_super_read_only on another session: COMMIT must fail with
+    // 1836 and roll back the staged write.
+    root2.run("begin").unwrap();
+    root2.run("insert into t values (100, 1000)").unwrap();
+
+    // Enable tidb_super_read_only = ON.
+    root.run("set global tidb_super_read_only = on").unwrap();
+    assert!(root.vars().super_read_only());
+
+    let commit_err = root2
+        .run("commit")
+        .expect_err("non-read-only COMMIT must fail after tidb_super_read_only = ON")
+        .to_mysql_error();
+    assert_eq!(commit_err.code, 1836, "commit_err={commit_err:?}");
+    assert!(
+        commit_err.message.contains("Running in read-only mode"),
+        "commit_err={commit_err:?}"
+    );
+    assert_eq!(row_text(root.run("select id from t order by id")), [["1"]]);
+
+    // A read-only explicit transaction can still COMMIT in read-only mode.
+    root2.run("begin").unwrap();
+    assert_eq!(row_text(root2.run("select id from t order by id")), [["1"]]);
+    root2.run("commit").expect("read-only COMMIT must succeed");
+
+    // Writes (DML, DDL, locking SELECT, prepared write EXECUTE) fail with 1836.
+    for blocked in [
+        "insert into t values (2, 20)",
+        "update t set v = 11 where id = 1",
+        "delete from t where id = 1",
+        "create table t2(id int)",
+        "select * from t for update",
+        "execute ins",
+    ] {
+        let err = root
+            .run(blocked)
+            .expect_err(&format!("expected read-only error for `{blocked}`"))
+            .to_mysql_error();
+        assert_eq!(err.code, 1836, "sql={blocked}, err={err:?}");
+        assert!(
+            err.message.contains("Running in read-only mode"),
+            "sql={blocked}, err={err:?}"
+        );
+    }
+
+    // Read-only statements and explicitly allowed statements succeed.
+    for allowed in [
+        "select * from t",
+        "show tables",
+        "use ro_test",
+        "explain insert into t values (2, 20)",
+        "prepare ins2 from 'insert into t values (3, 30)'",
+        "execute sel",
+        "begin",
+        "rollback",
+    ] {
+        root.run(allowed)
+            .unwrap_or_else(|e| panic!("expected `{allowed}` to succeed in read-only mode: {e:?}"));
+    }
+
+    // Explicit RESTRICTED_REPLICA_WRITER_ADMIN bypasses read-only mode.
+    writer
+        .run("insert into t values (2, 20)")
+        .expect("writer with RESTRICTED_REPLICA_WRITER_ADMIN must bypass read-only mode");
+
+    // In-process session without a privilege manager (Go `pm == nil`) is allowed.
+    let domain = crate::domain::mock_store::domain_of(&root).expect("mock store domain");
+    let mut no_pm = domain.new_session().expect("unprivileged session");
+    no_pm.run("use ro_test").unwrap();
+    no_pm
+        .run("insert into t values (3, 30)")
+        .expect("session without privilege manager must match Go pm == nil");
+
+    // Turning tidb_super_read_only OFF via SET GLOBAL is allowed and restores writes.
+    root.run("set global tidb_super_read_only = off").unwrap();
+    root.run("insert into t values (4, 40)").unwrap();
+
+    // tidb_restricted_read_only = ON also blocks writes (and promotes super_read_only).
+    root.run("set global tidb_restricted_read_only = on").unwrap();
+    let err = root.run("insert into t values (5, 50)").unwrap_err().to_mysql_error();
+    assert_eq!(err.code, 1836);
+    assert!(err.message.contains("Running in read-only mode"));
+
+    root.run("set global tidb_restricted_read_only = off").unwrap();
+    // Super read-only remains ON after restricted is turned OFF, so writes stay blocked.
+    let err = root.run("insert into t values (5, 50)").unwrap_err().to_mysql_error();
+    assert_eq!(err.code, 1836);
+
+    root.run("set global tidb_super_read_only = off").unwrap();
+    root.run("insert into t values (5, 50)").unwrap();
+    assert_eq!(
+        row_text(root.run("select id from t order by id")),
+        [["1"], ["2"], ["3"], ["4"], ["5"]]
+    );
+}
+
 /// Go globalconfigsync.TestStoreGlobalConfig: explicit SET publishes the
 /// validated PD name/value. Cache/startup writes never use this path.
 #[test]

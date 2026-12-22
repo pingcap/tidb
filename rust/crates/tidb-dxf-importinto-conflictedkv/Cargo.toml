@@ -34,7 +34,7 @@ tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-kv = { path = "../tidb-kv" }
 
 [dev-dependencies]
-tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-planner-init = { path = "../tidb-planner-init" }
 tempfile.workspace = true
 tidb-lightning-backend-encode = { path = "../tidb-lightning-backend-encode" }
@@ -60,6 +60,7 @@ tidb-dxf-taskexecutor = { path = "../tidb-dxf-taskexecutor", features = ["failpo
 tidb-encrypt = { path = "../tidb-encrypt", features = ["testexport"] }
 tidb-expression-aggregation = { path = "../tidb-expression-aggregation", features = ["test-util"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
+tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count"] }
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer", features = ["failpoints"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
 tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }

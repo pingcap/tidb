@@ -1550,7 +1550,7 @@ impl HashJoinV2Exec {
             &mut self.hash_table_context.row_tables[worker_id],
         );
         if build_context.memory_tracker.is_none() {
-            self.hash_table_context
+            let _ = self.hash_table_context
                 .memory_tracker
                 .consume(build_context.consumed_memory - consumed_before);
         }

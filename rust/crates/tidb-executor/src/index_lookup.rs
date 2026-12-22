@@ -24,7 +24,6 @@ use self::worker_pool::LookupWorkerPool;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use std::sync::Arc;
-use tidb_goruntime::sync::Mutex;
 
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType};
@@ -101,7 +100,6 @@ struct Shared {
     /// Go `idxPlans[0].ID()` and its cop tasks' count and rows, which the
     /// index usage report reads.
     index_scan_plan_id: isize,
-    index_cop_count_and_rows: Mutex<(u64, u64)>,
     /// Go `memTracker` (`NewTracker(e.ID(), -1)`), which each table task's
     /// tracker hangs under.
     mem_tracker: Arc<tidb_memory::Tracker>,
@@ -389,7 +387,7 @@ impl IndexLookUpExecutor {
         let table = is
             .physical_kv_table_by_id(scan.physical_table_id)
             .ok_or_else(|| internal("the index lookup's table is absent from the catalog"))?;
-        let mut table_info = table.meta().read().clone();
+        let mut table_info = table.read_meta().clone();
         let stored_index = table_info
             .indices
             .iter_deref()
@@ -479,7 +477,7 @@ impl IndexLookUpExecutor {
             && (index.global || (!scan.by_items.is_empty() && !ctx.static_partition_prune()));
         let handle_len = if v.common_handle_cols.is_empty() { 1 } else { v.common_handle_cols.len() };
         let mut index_output_offsets = Vec::new();
-        let mut index_types = Vec::new();
+        let mut index_types: Vec<FieldType> = Vec::new();
         let mut by_items = Vec::new();
         for item in &scan.by_items {
             let tidb_expr::expression::Expression::Column(column) = &item.expr else {
@@ -493,7 +491,7 @@ impl IndexLookUpExecutor {
             index_output_offsets.push(position as u32);
             let mut key = column.clone();
             key.index = by_items.len() as i64;
-            index_types.push(column.ret_type.clone().unwrap_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::Null)));
+            index_types.push(column.ret_type.as_deref().map_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::Null), FieldType::clone));
             by_items.push(tidb_expression_aggregation::ByItems {
                 expr: tidb_expr::expression::Expression::Column(key),
                 desc: item.desc,
@@ -508,7 +506,7 @@ impl IndexLookUpExecutor {
         }
         if is_common_handle {
             index_types.extend(handle_cols.iter().map(|column| {
-                column.ret_type.clone().unwrap_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::Null))
+                column.ret_type.as_deref().map_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::Null), FieldType::clone)
             }));
         } else {
             index_types.push(FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
@@ -548,7 +546,6 @@ impl IndexLookUpExecutor {
             avg_row_size: avg_table_row_size,
             finished: AtomicBool::new(false),
             index_scan_plan_id: index_plans[0].id() as isize,
-            index_cop_count_and_rows: Mutex::new((0, 0)),
             mem_tracker: ctx.statement_memory().operator_tracker(meta.id()),
             // Go `BuildNewBaseExecutorV2(..., e.Schema(), e.getTableRootPlanID())`.
             table_reader_meta: ExecutorMeta::new(
@@ -589,7 +586,7 @@ impl IndexLookUpExecutor {
             partition_table_mode,
             partition_id_map,
             partition_range_map: None,
-            ranges: scan.ranges.clone(),
+            ranges: scan.ranges.to_vec(),
             group_by_col_idxs: scan.group_by_col_idxs.clone(),
             grouped_ranges: scan.grouped_ranges.clone(),
             range_rebuild: crate::driver::physical_builder::correlated_index_range_rebuilder(scan, ctx),
@@ -693,7 +690,6 @@ impl IndexLookUpExecutor {
         self.shared.mem_tracker.attach_to(&self.stmt_mem_tracker);
         // Go `open`'s `e.finished = make(chan struct{})`.
         self.shared.finished.store(false, Ordering::Release);
-        *self.shared.index_cop_count_and_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = (0, 0);
         Ok(())
     }
 
@@ -1143,7 +1139,7 @@ impl IndexWorker {
         for (idx, kv_range) in ranges.into_iter().enumerate() {
             match self.select_result(idx, kv_range, total) {
                 Ok(result) => {
-                    results.push(Box::new(SelectResultExec::new(self.index_meta(), result, Arc::clone(&self.shared))));
+                    results.push(Box::new(SelectResultExec::new(self.index_meta(), result)));
                 }
                 Err(error) => return fail(error),
             }
@@ -1412,10 +1408,6 @@ impl IndexWorker {
         }
         for mut result in results {
             let _ = result.close();
-            let (requests, rows) = result.runtime_stats().get_cop_count_and_rows(self.shared.index_scan_plan_id);
-            let mut count = self.shared.index_cop_count_and_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            count.0 += requests;
-            count.1 += rows;
         }
         outcome
     }
@@ -1693,7 +1685,7 @@ fn get_handle(
             let mut rtp = shared.handle_cols[i]
                 .ret_type
                 .clone()
-                .unwrap_or_else(|| FieldType::new(tidb_datatype::FieldTypeCode::Null));
+                .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(FieldType::new(tidb_datatype::FieldTypeCode::Null)));
             // Go: a version-0 common handle's index entry stores a string
             // column under the binary collation.
             if tidb_datatype::new_collation_enabled()
@@ -2026,18 +2018,15 @@ fn with_reporter(
     })
 }
 
-/// One index select result as an executor, which the merge reads. Closing
-/// it adds its cop tasks of the index scan to the lookup's count (Go
-/// `RuntimeStatsColl.GetCopCountAndRows(idxPlans[0].ID())`).
+/// One index select result as an executor, which the merge reads.
 struct SelectResultExec {
     meta: ExecutorMeta,
     result: tidb_distsql::select_response::SelectResponseIter,
-    shared: Arc<Shared>,
 }
 
 impl SelectResultExec {
-    fn new(meta: ExecutorMeta, result: tidb_distsql::select_response::SelectResponseIter, shared: Arc<Shared>) -> Self {
-        Self { meta, result, shared }
+    fn new(meta: ExecutorMeta, result: tidb_distsql::select_response::SelectResponseIter) -> Self {
+        Self { meta, result }
     }
 }
 
@@ -2059,15 +2048,9 @@ impl Executor for SelectResultExec {
     }
 
     fn close(&mut self) -> Result<(), ExecError> {
-        let closed = self
-            .result
+        self.result
             .close()
-            .map_err(|error| ExecError::from(crate::cop_reader::select_response_error(error)));
-        let (requests, rows) = self.result.runtime_stats().get_cop_count_and_rows(self.shared.index_scan_plan_id);
-        let mut count = self.shared.index_cop_count_and_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        count.0 += requests;
-        count.1 += rows;
-        closed
+            .map_err(|error| ExecError::from(crate::cop_reader::select_response_error(error)))
     }
 
     fn schema(&self) -> &Schema {
@@ -2094,8 +2077,8 @@ impl Executor for SelectResultExec {
 /// Go `indexUsageReporter.reportCopIndexUsageForTable(e.table, e.index.ID,
 /// e.idxPlans[0].ID())`'s source.
 impl tidb_executor_internal_exec::table_access::TableAccess for IndexLookUpExecutor {
-    fn cop_count_and_rows(&self) -> Option<(u64, u64)> {
-        Some(*self.shared.index_cop_count_and_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    fn index_usage_plan_id(&self) -> Option<i64> {
+        Some(self.shared.index_scan_plan_id as i64)
     }
 }
 

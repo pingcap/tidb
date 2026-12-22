@@ -117,19 +117,21 @@ pub fn init_stats(
             }
         },
     };
+    // The table's indexes, listed once for the callback and the loop below.
+    let indices = source.table_indices();
     let mut hist_coll = table.hist_coll.generate_hist_coll_from_column_info(
         table_info,
         &source.table_columns,
         // Go `statistics.PrepareCols4MVIndex`, which the planner injects.
         |_, index_info, _| {
-            let index = source.table_indices().into_iter().find(|index| index.read().id == index_info.id)?;
-            crate::access_path::prepare_cols4_mv_index(source, &index)
+            let index = indices.iter().find(|index| index.read().id == index_info.id)?;
+            crate::access_path::prepare_cols4_mv_index(source, index)
         },
     );
     // Go `fillIndexPath` extends `Idx2ColUniqueIDs` with the integer handle
     // for the paths in `AllPossibleAccessPaths` whose map entry covers every
     // index column; this collection is consumed after path preparation.
-    for index in &source.table_indices() {
+    for index in &indices {
         let has_possible_path = source.all_possible_access_paths.iter().any(|path| {
             path.index_info()
                 .is_some_and(|candidate| candidate.read().id == index.read().id)
@@ -361,9 +363,9 @@ use tidb_charset::Collation;
                 .and_then(|stats| stats.hist_coll())
                 .expect("initStats attaches the collection");
             let range = Range {
-                collators: vec![Collation::Binary],
-                low_val: vec![low].into(),
-                high_val: vec![high].into(),
+                collators: tidb_ranger::types::Collators::from_iter([Collation::Binary]),
+                low_val: tidb_ranger::types::RangeBound::one(low),
+                high_val: tidb_ranger::types::RangeBound::one(high),
                 low_exclude: false,
                 high_exclude: false,
             };

@@ -140,6 +140,7 @@ impl KvConnect for MockKvConnect {
 }
 
 impl MockPdClient {
+    #[cfg(test)]
     pub(crate) fn set_timestamp(&self, timestamp: Timestamp) {
         *self.timestamp.lock().unwrap() = timestamp;
     }
@@ -174,12 +175,14 @@ impl MockPdClient {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn with_regions(regions: Vec<RegionWithLeader>) -> MockPdClient {
         let client = Self::default();
         *client.regions.write().unwrap() = Some(regions);
         client
     }
 
+    #[cfg(test)]
     pub(crate) fn with_client_and_regions(
         kv_client: MockKvClient,
         regions: Vec<RegionWithLeader>,
@@ -251,23 +254,28 @@ impl MockPdClient {
         region
     }
 
+    #[cfg(test)]
     pub(crate) fn epoch_not_match_regions(&self) -> Vec<RegionWithLeader> {
         self.epoch_not_match_regions.lock().unwrap().clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn invalidated_regions(&self) -> Vec<RegionVerId> {
         self.invalidated_regions.lock().unwrap().clone()
     }
 
+    #[cfg(test)]
     /// The reason of each invalidation, in order.
     pub(crate) fn invalidation_reasons(&self) -> Vec<crate::region_cache::InvalidReason> {
         self.invalidation_reasons.lock().unwrap().clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn closed_client_addresses(&self) -> Vec<String> {
         self.closed_client_addresses.lock().unwrap().clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn bucket_updates(&self) -> Vec<(RegionVerId, u64, Vec<Vec<u8>>)> {
         self.bucket_updates.lock().unwrap().clone()
     }
@@ -277,22 +285,27 @@ impl MockPdClient {
         *self.keyspace_meta.lock().unwrap() = Some(meta);
     }
 
+    #[cfg(test)]
     pub(crate) fn loaded_keyspaces(&self) -> Vec<String> {
         self.loaded_keyspaces.lock().unwrap().clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn split_region_keys(&self) -> Vec<Vec<Vec<u8>>> {
         self.split_region_keys.lock().unwrap().clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn set_split_region_ids(&self, region_ids: Vec<u64>) {
         *self.split_region_ids.lock().unwrap() = region_ids;
     }
 
+    #[cfg(test)]
     pub(crate) fn scattered_region_ids(&self) -> Vec<Vec<u64>> {
         self.scattered_region_ids.lock().unwrap().clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn operator_region_ids(&self) -> Vec<u64> {
         self.operator_region_ids.lock().unwrap().clone()
     }
@@ -306,58 +319,62 @@ impl PdClient for MockPdClient {
         Ok(RegionStore::new(region, Arc::new(self.client.clone())))
     }
 
-    async fn map_region_to_store_with_replica(
+    fn map_region_to_store_with_replica(
         &self,
         region: RegionWithLeader,
-        config: crate::ReplicaReadConfig,
-        _selector_state: crate::locate::ReplicaSelectorState,
+        config: &crate::ReplicaReadConfig,
+        _selector_state: &crate::locate::ReplicaSelectorState,
         _is_read_request: bool,
-    ) -> Result<RegionStore> {
-        if config.stale_read
-            || matches!(
-                config.read_type,
-                crate::ReplicaReadType::Follower | crate::ReplicaReadType::Mixed
-            )
-        {
-            let leader_id = region.leader.as_ref().map(|peer| peer.id);
-            if let Some(follower) = region
-                .region
-                .peers
-                .iter()
-                .find(|peer| Some(peer.id) != leader_id)
-                .cloned()
+    ) -> impl std::future::Future<Output = Result<RegionStore>> + Send {
+        async move {
+            if config.stale_read
+                || matches!(
+                    config.read_type,
+                    crate::ReplicaReadType::Follower | crate::ReplicaReadType::Mixed
+                )
             {
-                return Ok(RegionStore::new(region, Arc::new(self.client.clone()))
-                    .with_target_peer(follower)
-                    .with_stale_read(config.stale_read)
-                    .with_busy_threshold(config.busy_threshold_ms));
+                let leader_id = region.leader.as_ref().map(|peer| peer.id);
+                if let Some(follower) = region
+                    .region
+                    .peers
+                    .iter()
+                    .find(|peer| Some(peer.id) != leader_id)
+                    .cloned()
+                {
+                    return Ok(RegionStore::new(region, Arc::new(self.client.clone()))
+                        .with_target_peer(follower)
+                        .with_stale_read(config.stale_read)
+                        .with_busy_threshold(config.busy_threshold_ms));
+                }
             }
+            self.map_region_to_store(region).await
         }
-        self.map_region_to_store(region).await
     }
 
-    async fn region_for_key(&self, key: &Key) -> Result<RegionWithLeader> {
-        let bytes: &[_] = key.into();
-        if let Some(regions) = self.regions.read().unwrap().as_ref() {
-            return regions
-                .iter()
-                .find(|region| {
-                    region.region.start_key.as_slice() <= bytes
-                        && (region.region.end_key.is_empty()
-                            || bytes < region.region.end_key.as_slice())
-                })
-                .cloned()
-                .ok_or_else(|| Error::StringError("mock region not found for key".to_owned()));
-        }
-        let region = if bytes.is_empty() || bytes < &[10][..] {
-            Self::region1()
-        } else if bytes >= &[10][..] && bytes < &[250, 250][..] {
-            Self::region2()
-        } else {
-            Self::region3()
-        };
+    fn region_for_key(&self, key: &Key) -> impl std::future::Future<Output = Result<RegionWithLeader>> + Send {
+        async move {
+            let bytes: &[_] = key.into();
+            if let Some(regions) = self.regions.read().unwrap().as_ref() {
+                return regions
+                    .iter()
+                    .find(|region| {
+                        region.region.start_key.as_slice() <= bytes
+                            && (region.region.end_key.is_empty()
+                                || bytes < region.region.end_key.as_slice())
+                    })
+                    .cloned()
+                    .ok_or_else(|| Error::StringError("mock region not found for key".to_owned()));
+            }
+            let region = if bytes.is_empty() || bytes < &[10][..] {
+                Self::region1()
+            } else if bytes >= &[10][..] && bytes < &[250, 250][..] {
+                Self::region2()
+            } else {
+                Self::region3()
+            };
 
-        Ok(region)
+            Ok(region)
+        }
     }
 
     async fn region_for_end_key(&self, key: &Key) -> Result<RegionWithLeader> {

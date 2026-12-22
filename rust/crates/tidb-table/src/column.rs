@@ -60,7 +60,8 @@ impl Column {
     }
 
     /// The shared `ColumnInfo`, read.
-    pub fn read(&self) -> tidb_goruntime::sync::RwLockReadGuard<'_, tidb_model::ColumnInfo> {
+    #[track_caller]
+    pub fn read(&self) -> tidb_hack::go_plain::GoRef<'_, tidb_model::ColumnInfo> {
         self.info.read()
     }
 

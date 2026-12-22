@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::Duration;
 
 /// Go `CheckpointStorage`.
@@ -159,9 +159,8 @@ impl CheckpointManager {
         });
         let (updater, rx) = mpsc::unbounded();
         let worker = inner.clone();
-        let thread = std::thread::Builder::new()
-            .name("ingest-checkpoint".into())
-            .spawn(move || {
+        let thread = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+            .name("ingest-checkpoint".into()), move || {
                 // Go `updateCheckpointLoop`.
                 if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/ingest/checkpointLoopExit")
                     .is_some()

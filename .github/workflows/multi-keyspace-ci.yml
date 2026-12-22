@@ -1,0 +1,189 @@
+# CI for the multi-tenant branch `multi-keyspace` (siddontang/tidb issue #6),
+# on GitHub-hosted ubuntu-latest runners (4 vCPU, 16 GB RAM).
+#
+#   build       blocking     cargo build --locked -p tidb-server
+#   test        report-only  cargo nextest over the crates whose test build
+#                            does not link tidb-session
+#   two-tenant  report-only  the two-tenant tests, with the nextgen kernel
+#   self-test   report-only  scripts/multi-tenant-sql-client.py --self-test
+#
+# Adapted from upstream's workflow for hparser-integration (pingcap/tidb#74557).
+# This file exists only on this branch, under a name of its own, so the daily
+# merge from upstream never conflicts on it; upstream's workflow triggers only
+# on hparser-integration and does not run here.
+#
+# "Blocking" means: make the `build` check required in the branch protection
+# of `multi-keyspace` (repository settings). The other jobs report their result
+# and never fail the run.
+name: multi-keyspace
+
+on:
+  pull_request:
+    branches: [multi-keyspace]
+    paths: ["rust/**", ".github/workflows/multi-keyspace-ci.yml"]
+  # Pushes to the branch (merged pull requests, the daily merge from upstream)
+  # run the same checks and are the only runs that save the dependency cache.
+  push:
+    branches: [multi-keyspace]
+    paths: ["rust/**", ".github/workflows/multi-keyspace-ci.yml"]
+
+concurrency:
+  group: multi-keyspace-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Many tests assume the developers' time zone; keep it until they are made
+  # zone-independent.
+  TZ: Asia/Shanghai
+
+defaults:
+  run:
+    working-directory: rust
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: System packages
+        # protoc for tidb-proto's build script; cmake and clang for native dependencies.
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev cmake clang
+      - name: Toolchain (pinned by rust/rust-toolchain.toml)
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          # rust/.cargo/config.toml asks for 12 jobs; use what the runner has.
+          echo "CARGO_BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
+      # Caches third-party dependencies only. Saved on pushes to the branch;
+      # pull requests (forks included) restore that cache and never write.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: rust
+          shared-key: build
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Build tidb-server
+        run: cargo build --locked -p tidb-server
+      - name: Disk usage
+        if: always()
+        run: df -h / && du -sh target
+
+  # Report-only: known failures are shown as they are, not excluded.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: System packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev cmake clang
+      - name: Toolchain (pinned by rust/rust-toolchain.toml)
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          echo "CARGO_BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+        with:
+          tool: cargo-nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: rust
+          shared-key: test
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Select packages
+        id: select
+        # Every workspace crate whose test build does not depend on
+        # tidb-session: the parser, lexer, AST, types, model, config and
+        # utility crates. Anything that links tidb-session needs nearly the
+        # whole workspace built and is left to the full suite.
+        run: |
+          python3 -I - >> "$GITHUB_OUTPUT" <<'PY'
+          import json, subprocess
+          meta = json.loads(subprocess.run(
+              ["cargo", "metadata", "--locked", "--format-version", "1"],
+              check=True, capture_output=True).stdout)
+          members = set(meta["workspace_members"])
+          name = {p["id"]: p["name"] for p in meta["packages"]}
+          deps = {n["id"]: [d["pkg"] for d in n["deps"]] for n in meta["resolve"]["nodes"]}
+          def closure(root):
+              seen, todo = {root}, [root]
+              while todo:
+                  for dep in deps[todo.pop()]:
+                      if dep not in seen:
+                          seen.add(dep)
+                          todo.append(dep)
+              return seen
+          heavy = next(i for i in members if name[i] == "tidb-session")
+          light = sorted(name[i] for i in members if heavy not in closure(i))
+          print("packages=" + " ".join("-p " + n for n in light))
+          PY
+      - name: Build tests
+        run: cargo nextest run --locked --cargo-profile gate ${{ steps.select.outputs.packages }} --no-run
+      - name: Run tests
+        run: |
+          # Some tests need more than the default 1024 open files.
+          ulimit -n 8192
+          cargo nextest run --locked --cargo-profile gate ${{ steps.select.outputs.packages }} --no-fail-fast --test-threads num-cpus
+      - name: Disk usage
+        if: always()
+        run: df -h / && du -sh target
+
+  # Report-only. The two-tenant tests return at once on the classic kernel, so
+  # they run only with the nextgen feature; without it they would pass without
+  # checking anything. The command is the one in
+  # rust/docs/multi-keyspace/CONTRIBUTING.md, section 2. They need no cluster.
+  two-tenant:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: System packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev cmake clang
+      - name: Toolchain (pinned by rust/rust-toolchain.toml)
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          echo "CARGO_BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+        with:
+          tool: cargo-nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: rust
+          shared-key: two-tenant
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Build the two-tenant tests (nextgen)
+        run: cargo nextest run --locked -p tidb-session --features tidb-config/nextgen --test serial -E 'test(serial_multi_keyspace_source)' --no-run
+      - name: Run the two-tenant tests (nextgen)
+        run: |
+          ulimit -n 8192
+          cargo nextest run --locked -p tidb-session --features tidb-config/nextgen --test serial -E 'test(serial_multi_keyspace_source)' --no-fail-fast
+      - name: Disk usage
+        if: always()
+        run: df -h / && du -sh target
+
+  # Report-only. The offline checks of the live two-tenant SQL suite; they
+  # replay recorded responses and need no listener, PD or Python packages.
+  self-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: multi-tenant-sql-client.py --self-test
+        run: python3 -I scripts/multi-tenant-sql-client.py --self-test

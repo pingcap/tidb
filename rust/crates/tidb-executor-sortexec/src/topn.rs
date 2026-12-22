@@ -109,8 +109,6 @@ const TOP_N_COMPACTION_FACTOR: usize = 4;
 /// Go `sortexec.TopNExec`: bounded in memory until spill, then using the
 /// statement's executor concurrency for its spill workers.
 pub struct TopNExec<C: Columns> {
-    /// Go `ColumnIdxsUsedByChild`: output projection after ranking full input rows.
-    output_columns: Option<Vec<usize>>,
     meta: ExecutorMeta,
     /// Go `ByItems`.
     by_items: Vec<ByItems>,
@@ -362,14 +360,7 @@ where
         let tracker = memory.operator_tracker(meta.id());
         let disk_tracker = memory.operator_disk_tracker(meta.id());
         let enable_tmp_storage_on_oom = memory.tmp_storage_on_oom();
-        // Go retrieveColumnIdxsUsedByChild: generated-column identities may
-        // be absent after cloning, in which case inline projection is disabled.
-        let output_columns = child
-            .schema()
-            .columns_indices(&meta.schema().columns)
-            .filter(|indexes| !indexes.iter().copied().eq(0..child.schema().len()));
         TopNExec {
-            output_columns,
             meta,
             by_items,
             child,
@@ -402,12 +393,12 @@ where
     /// Resolves Go `TopNExec.Concurrency` for this statement. It affects only
     /// the post-spill worker phase, matching Go's activation boundary.
     #[must_use]
-    #[must_use]
     pub fn with_cop_heap(mut self, cop_heap: bool) -> Self {
         self.cop_heap = cop_heap;
         self
     }
 
+    /// The spill workers' parallelism (at least one).
     pub fn with_parallelism(mut self, parallelism: usize) -> Self {
         self.parallelism = parallelism.max(1);
         self
@@ -1154,12 +1145,10 @@ mod tests {
     use tidb_executor::limit::LimitExec;
     use tidb_vardef::OomAction;
     use crate::SortExec;
-    use tidb_ast::CiString;
     use tidb_datatype::FieldTypeCode;
     use tidb_expr::column::Column;
     use tidb_expr::constant::Constant;
     use tidb_expr::expression::Expression;
-    use tidb_expr::scalar_function::ScalarFunction;
     use tidb_exprctx::NoColumns;
 
     fn long() -> FieldType {

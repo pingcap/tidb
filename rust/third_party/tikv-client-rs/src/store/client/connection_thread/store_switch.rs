@@ -1,7 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use super::*;
-use crate::proto::tikvpb;
+use crate::proto::{kvrpcpb, tikvpb};
 use crate::store::mockserver::{start_mock_tikv_service, MockServer};
 use crate::store::KvConnect;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -84,7 +84,9 @@ fn alternating_stores_reuse_their_streams() {
             assert!(!a.is_idle());
             assert!(homed_client(&first, home).is_none());
             let request = kvrpcpb::GetRequest::default();
-            let pending = dispatch_connection_read(&a, &request, None, None, "").unwrap();
+            let HomedDispatch::Dial(pending) = resolve_connection_read(&a, &request, None, None, "") else {
+                panic!("a retired pool is dialed again");
+            };
             get(&b, 2).await;
             drop(pending);
             get(&a, 1).await;

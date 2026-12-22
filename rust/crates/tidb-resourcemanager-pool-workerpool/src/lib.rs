@@ -515,7 +515,7 @@ where
         let active = Arc::clone(&self.active);
         let running = Arc::clone(&self.running_tasks);
         active.count.fetch_add(1, Ordering::SeqCst);
-        std::thread::spawn(move || {
+        tidb_goruntime::go::spawn_os_thread(move || {
             let _active = ActiveGuard(active);
             let task_receiver = task_channel.receiver();
             let local_cancelled = runtime.local.receiver();
@@ -706,7 +706,7 @@ pub fn set_new_worker_pool_failpoint_hook(hook: Option<NewWorkerPoolFailpointHoo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
     use std::sync::atomic::AtomicI64;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -868,8 +868,8 @@ mod tests {
             .as_nanos() as u64;
         let mut random = rand::rngs::StdRng::seed_from_u64(seed);
         for _ in 0..100 {
-            let wait = random.gen_bool(0.5);
-            let larger = pool.cap() + random.gen_range(0..10) + 2;
+            let wait = random.random_bool(0.5);
+            let larger = pool.cap() + random.random_range(0..10) + 2;
             pool.tune(larger, wait);
             assert_eq!(larger, pool.cap(), "seed: {seed}");
             let smaller = pool.cap() / 2;

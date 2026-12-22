@@ -544,7 +544,7 @@ mod tests {
             }
             fn time_location(&self) -> SessionTimeZone {
                 SessionTimeZone::Fixed {
-                    name: String::new(),
+                    name: "".into(),
                     offset_secs: 19_800,
                 }
             }

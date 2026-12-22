@@ -243,8 +243,8 @@ impl FunctionClass for CastAsStringFunctionClass {
             EvalType::VectorFloat32 => bf.pb_code = ScalarFuncSig::CastVectorFloat32AsString,
             EvalType::String => {
                 let ec = ExprCollation {
-                    charset: self.tp.charset_name().to_owned(),
-                    collation: self.tp.collation_name().to_owned(),
+                    charset: tidb_charset::CharsetName::from(self.tp.charset_name()),
+                    collation: tidb_charset::CharsetName::from(self.tp.collation_name()),
                     ..ExprCollation::default()
                 };
                 let arg = bf.args.remove(0);

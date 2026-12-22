@@ -628,7 +628,6 @@ enum CommonHash {
 }
 
 impl CommonHash {
-    #[inline]
     fn hash(self, state: &DefaultHashBuilder, key: &[u8]) -> u64 {
         if key.len() <= 16 {
             return state.hash_one(key);

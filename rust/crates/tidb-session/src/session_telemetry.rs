@@ -78,14 +78,14 @@ impl tidb_telemetry::Session for Session {
 impl Session {
     /// Go `Compile`'s `Ti: &TelemetryInfo{}`: a statement starts with none.
     pub(crate) fn reset_telemetry_info(&self) {
-        *self.telemetry_info.lock().unwrap_or_else(PoisonError::into_inner) = TelemetryInfo::default();
+        *self.telemetry_info.write() = TelemetryInfo::default();
     }
 
     /// The statement-level half of Go's executor build: `setTelemetryInfo`
     /// for a DDL and the account-lock count of CREATE/ALTER USER.
     pub(crate) fn set_statement_telemetry_info(&self, stmt: &tidb_ast::Stmt) {
         tidb_executor::builder_telemetry::set_telemetry_info(
-            &mut self.telemetry_info.lock().unwrap_or_else(PoisonError::into_inner),
+            &mut self.telemetry_info.write(),
             stmt,
         );
     }
@@ -106,18 +106,10 @@ impl Session {
         StatementTelemetry {
             info: std::sync::Arc::clone(&self.telemetry_info),
             internal: self.vars.restricted_sql,
-            store_batch_size: self.store_batch_size(),
+            store_batch_size: self.vars.store_batch_size(),
         }
     }
 
-    /// Go `SessionVars.StoreBatchSize`.
-    fn store_batch_size(&self) -> i64 {
-        self.vars
-            .system_value(tidb_vardef::tidb_vars::TIDB_STORE_BATCH_SIZE)
-            .ok()
-            .and_then(|value| value.parse::<i64>().ok())
-            .unwrap_or(0)
-    }
 
     /// Go `ExecStmt`'s fair-locking accounting of a finished statement:
     /// `FinishExecuteStmt`'s statement counters, and -- for a statement that
@@ -129,13 +121,9 @@ impl Session {
     ) {
         let (used, effective) = fair_locking_of(observation);
         if used {
-            tidb_metrics::session::TRANSACTION_FAIR_LOCKING_USAGE
-                .with_label_values(&["stmt-used"])
-                .inc();
+            tidb_metrics::session::FAIR_LOCKING_STMT_USED.inc();
             if effective {
-                tidb_metrics::session::TRANSACTION_FAIR_LOCKING_USAGE
-                    .with_label_values(&["stmt-effective"])
-                    .inc();
+                tidb_metrics::session::FAIR_LOCKING_STMT_EFFECTIVE.inc();
             }
         }
         if succeeded && used && self.in_transaction() {
@@ -157,14 +145,10 @@ impl Session {
             effective |= statement_used && statement_effective;
         }
         if used {
-            tidb_metrics::session::TRANSACTION_FAIR_LOCKING_USAGE
-                .with_label_values(&["txn-used"])
-                .inc();
+            tidb_metrics::session::FAIR_LOCKING_TXN_USED.inc();
         }
         if effective {
-            tidb_metrics::session::TRANSACTION_FAIR_LOCKING_USAGE
-                .with_label_values(&["txn-effective"])
-                .inc();
+            tidb_metrics::session::FAIR_LOCKING_TXN_EFFECTIVE.inc();
         }
     }
 
@@ -253,7 +237,7 @@ impl Session {
 /// `updateTelemetryMetric` reads: Go's `s.isInternal()` and
 /// `StoreBatchSize`.
 pub(crate) struct StatementTelemetry {
-    info: std::sync::Arc<tidb_goruntime::sync::Mutex<TelemetryInfo>>,
+    info: std::sync::Arc<tidb_hack::go_plain::GoPlain<TelemetryInfo>>,
     internal: bool,
     store_batch_size: i64,
 }
@@ -264,14 +248,13 @@ impl StatementTelemetry {
         if self.internal {
             return;
         }
-        let ti = self.info.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let cte = &m::TELEMETRY_SQL_CTE_CNT;
+        let ti = self.info.read();
         if ti.use_recursive {
-            cte.with_label_values(&["recurCTE"]).inc();
+            m::TELEMETRY_CTE_USAGE_RECUR_CTE.inc();
         } else if ti.use_non_recursive {
-            cte.with_label_values(&["nonRecurCTE"]).inc();
+            m::TELEMETRY_CTE_USAGE_NON_RECUR_CTE.inc();
         } else {
-            cte.with_label_values(&["notCTE"]).inc();
+            m::TELEMETRY_CTE_USAGE_NOT_CTE.inc();
         }
         if ti.use_index_merge {
             m::TELEMETRY_INDEX_MERGE_USAGE.inc();
@@ -337,14 +320,12 @@ impl StatementTelemetry {
             }
         }
         if let Some(account_lock) = &ti.account_lock_telemetry {
-            let account = &m::TELEMETRY_ACCOUNT_LOCK_CNT;
+            use crate::session_metrics as sm;
             #[expect(clippy::cast_precision_loss, reason = "Go float64(int64)")]
             {
-                account.with_label_values(&["lockUser"]).inc_by(account_lock.lock_user as f64);
-                account.with_label_values(&["unlockUser"]).inc_by(account_lock.unlock_user as f64);
-                account
-                    .with_label_values(&["createOrAlterUser"])
-                    .inc_by(account_lock.create_or_alter_user as f64);
+                sm::TELEMETRY_LOCK_USER_USAGE.inc_by(account_lock.lock_user as f64);
+                sm::TELEMETRY_UNLOCK_USER_USAGE.inc_by(account_lock.unlock_user as f64);
+                sm::TELEMETRY_CREATE_OR_ALTER_USER_USAGE.inc_by(account_lock.create_or_alter_user as f64);
             }
         }
         if ti.use_table_lookup && self.store_batch_size > 0 {
@@ -358,7 +339,7 @@ impl StatementTelemetry {
             return;
         }
         tidb_telemetry::CURRENT_EXECUTE_COUNT.fetch_add(1, Ordering::Relaxed);
-        let ti = self.info.lock().unwrap_or_else(PoisonError::into_inner);
+        let ti = self.info.read();
         if ti.tiflash_push_down {
             tidb_telemetry::CURRENT_TIFLASH_PUSH_DOWN_COUNT.fetch_add(1, Ordering::Relaxed);
         }

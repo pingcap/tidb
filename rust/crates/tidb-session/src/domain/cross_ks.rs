@@ -14,13 +14,13 @@ use tidb_infoschema_issyncer::real_tikv_catalog::{
     note_reload, ReloadedCatalogAt, TransactionMetaSnapshot,
 };
 use tidb_infoschema_isvalidator::{SchemaValidator, Validator as _};
-use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, StoreClient};
+use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 
 /// Go `SessionManager` owns the target pool and all of its background loops.
 pub struct SessionManager<S: StoreClient> {
     resources: Arc<CrossKsSessionResources>,
     pool: Arc<tidb_syssession::AdvancedSessionPool<dyn tidb_dxf_storage::SessionContext>>,
-    opener: RealOptimisticTransactionOpener<S>,
+    opener: TikvStorage<S>,
     /// Go `SessionManager.ddlClient`.
     pub ddl_client: super::cross_ks_ddl::DdlClient<S>,
     workers: Mutex<Option<Workers>>,
@@ -31,7 +31,7 @@ struct Workers {
     info_schema: Option<InfoSchemaSyncer>,
     schema_version: Option<tidb_ddl::schema_sync::SchemaSyncAck>,
     min_job_stop: Option<tidb_goruntime::chan::Sender<()>>,
-    min_job_thread: Option<std::thread::JoinHandle<()>>,
+    min_job_thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl Workers {
@@ -58,7 +58,7 @@ impl Drop for Workers {
 
 /// Go `createSessionManager`'s failed-initialization cleanup.
 struct InitializationGuard<S: StoreClient> {
-    opener: RealOptimisticTransactionOpener<S>,
+    opener: TikvStorage<S>,
     server_info: Arc<ServerInfoSyncer>,
     etcd: Option<Arc<tidb_pd_client::EtcdClient>>,
     registered: bool,
@@ -90,7 +90,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
     /// supplies its scoped etcd handle and its store-owned KV/MPP clients.
     pub fn create_session_manager(
         current_keyspace: &str,
-        opener: RealOptimisticTransactionOpener<S>,
+        opener: TikvStorage<S>,
         etcd: Option<Arc<tidb_pd_client::EtcdClient>>,
         info: tidb_domain_serverinfo::serverinfo::ServerInfo,
         schema_lease: Duration,
@@ -164,7 +164,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
         if let Some(legacy) = legacy_next_gen.get() {
             let _ = catalog.legacy_next_gen_cell().set(*legacy);
         }
-        catalog.install_schema_builder(Box::new(move |loaded, previous| {
+        catalog.install_schema_builder(Box::new(move |loaded, previous, _is_snapshot| {
             tidb_domain_core::cluster_session::cluster_session_catalog_for_cross_ks(
                 loaded,
                 auto_ids.as_ref(),
@@ -269,7 +269,6 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
             pool: pool.clone(),
             server_state,
             min_job_id: min_job_id.clone(),
-            catalog: catalog.clone(),
             etcd,
             ddl_pool,
         };
@@ -282,7 +281,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
             let (stop, stopped) = tidb_goruntime::chan::unbounded();
             workers.min_job_stop = Some(stop);
             let min_job_pool = pool.clone();
-            workers.min_job_thread=Some(std::thread::Builder::new().name("cross-ks-min-job-id".into()).spawn(move || {
+            workers.min_job_thread=Some(tidb_goruntime::proc::spawn_thread(std::thread::Builder::new().name("cross-ks-min-job-id".into()), move || {
             min_job_id.start(&stopped,|previous| {
                 let session=min_job_pool.get().map_err(|error|error.to_string())?;
                 let result=session.with_session_context(|context| -> tidb_syssession::Result<i64> {
@@ -492,7 +491,7 @@ impl StoreFactory {
             )
             .map_err(|error| error.to_string())?;
             client.set_etcd_cli_by_namespace(&tidb_keyspace::make_keyspace_etcd_namespace(&store));
-            let opener = RealOptimisticTransactionOpener::from_capabilities(
+            let opener = TikvStorage::from_capabilities(
                 store.clone(),
                 Duration::from_secs(60),
             )

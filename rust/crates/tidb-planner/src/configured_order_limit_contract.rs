@@ -26,14 +26,3 @@ pub enum ConfiguredOrderDirection {
     Descending,
 }
 
-impl ConfiguredOrderDirection {
-    /// Converts the source descending bit without changing its meaning.
-    #[must_use]
-    pub const fn from_descending(descending: bool) -> Self {
-        if descending {
-            Self::Descending
-        } else {
-            Self::Ascending
-        }
-    }
-}

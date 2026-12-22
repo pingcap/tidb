@@ -37,7 +37,6 @@ fn decode_rune(s: &[u8]) -> (u32, usize) {
     }
 }
 
-#[inline]
 fn simple_escape(code: u8, quote: u8) -> Option<u8> {
     Some(match code {
         b'a' => 7,
@@ -263,7 +262,6 @@ fn unquote_string(mut body: &[u8]) -> Result<Cow<'_, [u8]>, SyntaxError> {
     }
 }
 
-#[inline]
 fn valid_literal_utf8(bytes: &[u8]) -> bool {
     if bytes.len() >= 64 {
         simdutf8::basic::from_utf8(bytes).is_ok()

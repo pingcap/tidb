@@ -683,7 +683,7 @@ fn unflatten_index_scan_range(
     let datum = tidb_tablecodec::unflatten_datum(
         datum.clone(),
         &time_column.field_type,
-        Some(&tidb_datatype::SessionTimeZone::utc()),
+        Some(tidb_datatype::SessionTimeZone::utc_ref()),
     )
     .map_err(|err| err.to_string())?;
     Ok(vec![datum])

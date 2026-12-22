@@ -263,7 +263,7 @@ pub fn split_policy_apply_zone(
         tidb_timeutil::TimeZone::Local => tidb_datatype::SessionTimeZone::Local,
         tidb_timeutil::TimeZone::Named(zone) => tidb_datatype::SessionTimeZone::Named(zone),
         tidb_timeutil::TimeZone::Fixed { name, offset_secs } => {
-            tidb_datatype::SessionTimeZone::Fixed { name, offset_secs }
+            tidb_datatype::SessionTimeZone::Fixed { name: name.into(), offset_secs }
         }
     })
 }
@@ -274,7 +274,7 @@ fn timeutil_location(zone: &tidb_datatype::SessionTimeZone) -> tidb_timeutil::Ti
         tidb_datatype::SessionTimeZone::Local => tidb_timeutil::TimeZone::Local,
         tidb_datatype::SessionTimeZone::Named(zone) => tidb_timeutil::TimeZone::Named(*zone),
         tidb_datatype::SessionTimeZone::Fixed { name, offset_secs } => tidb_timeutil::TimeZone::Fixed {
-            name: name.clone(),
+            name: name.to_string(),
             offset_secs: *offset_secs,
         },
     }

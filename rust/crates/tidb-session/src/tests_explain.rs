@@ -357,6 +357,29 @@ fn process_stats_info_reports_the_get_stats_table_version() {
     assert_eq!(stats_info(&mut session), Some(0));
 }
 
+/// Go reads `StatsInfo(info.Plan)` from the process row's plan. A binary
+/// EXECUTE publishes none (`currentPlan` nil): its row reads no statistics
+/// of its own, and once a text statement left a valid plan the row keeps
+/// that plan (`SetProcessInfo`) and reports that plan's tables.
+#[test]
+fn a_binary_execute_row_reports_the_stats_of_the_plan_it_keeps() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE stats_kept (a BIGINT)").unwrap();
+    session.run("CREATE TABLE stats_binary (a BIGINT PRIMARY KEY)").unwrap();
+    let prepared = session.prepare_stmt("SELECT a FROM stats_binary WHERE a > ?").unwrap();
+    let values = [tidb_param::PreparedValue::SignedLongLong(1)];
+    let row = |session: &Session| session.process_plan_info.lock().unwrap().stats_info.clone();
+    session.execute_prepared_stmt(&prepared, &values).unwrap();
+    assert!(row(&session).is_empty(), "a binary EXECUTE's row has no plan: {:?}", row(&session));
+    session.run("SELECT * FROM stats_kept").unwrap();
+    session.execute_prepared_stmt(&prepared, &values).unwrap();
+    let stats = row(&session);
+    assert!(
+        stats.contains_key("stats_kept") && !stats.contains_key("stats_binary"),
+        "the row keeps the text statement's plan: {stats:?}"
+    );
+}
+
 /// Go `SetProcessInfo` builds `BriefBinaryPlan` before it publishes the
 /// process info: encoding it holds no lock that the statement's RPC
 /// taggers or a processlist reader take.
@@ -365,12 +388,32 @@ fn the_brief_plan_is_encoded_outside_the_process_plan_lock() {
     let session = Session::new();
     let cell = Arc::clone(&session.process_plan_info);
     let probe = Arc::clone(&cell);
-    cell.lock().unwrap().brief_plan_source = Some(tidb_stmtctx::BriefPlanSource(Arc::new(move || {
-        assert!(probe.try_lock().is_ok(), "the process plan cell is locked while the brief plan encodes");
-        "plan".to_owned()
-    })));
+    let encodings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&encodings);
+    {
+        let mut locked = cell.lock().unwrap();
+        locked.brief_binary_plan = tidb_stmtctx::process_plan::BriefPlan::text("start".to_owned());
+        locked.brief_plan_source = Some(tidb_stmtctx::BriefPlanSource::from_fn(move || {
+            assert!(probe.try_lock().is_ok(), "the process plan cell is locked while the brief plan encodes");
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            "plan".to_owned()
+        }));
+    }
     session.materialize_brief_binary_plan_if_pending();
-    assert_eq!(cell.lock().unwrap().brief_binary_plan, "plan");
+    // Go `SetProcessInfo`'s retention check asks for emptiness under the
+    // lock: it must not encode.
+    assert!(!cell.lock().unwrap().brief_binary_plan.is_empty());
+    let published = cell.lock().unwrap().brief_binary_plan.clone();
+    assert_eq!(&*published.get(), "plan");
+    assert_eq!(&*published.get(), "plan");
+    assert_eq!(encodings.load(std::sync::atomic::Ordering::Relaxed), 1, "encoded once, by the first reader");
+
+    // An empty start text stays empty: the re-encoding never runs.
+    let session = Session::new();
+    session.process_plan_info.lock().unwrap().brief_plan_source =
+        Some(tidb_stmtctx::BriefPlanSource::from_fn(|| panic!("an empty brief plan must not re-encode")));
+    session.materialize_brief_binary_plan_if_pending();
+    assert!(session.process_plan_info.lock().unwrap().brief_binary_plan.is_empty());
 }
 
 #[test]
@@ -394,7 +437,7 @@ fn ordinary_execution_publishes_the_brief_binary_plan() {
     session.run("SELECT * FROM src USE INDEX ()").unwrap();
     let select_info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 41)
         .expect("registered process");
-    let select_plan = select_info.brief_binary_plan.clone();
+    let select_plan = select_info.brief_binary_plan.get().to_string();
     let select_rows =
         tidb_plancodec::decode_binary_plan_for_connection(select_plan, "row", true).unwrap();
     assert!(
@@ -418,7 +461,8 @@ fn ordinary_execution_publishes_the_brief_binary_plan() {
     let insert_plan = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 41)
         .expect("registered process")
         .brief_binary_plan
-        .clone();
+        .get()
+        .to_string();
     let insert_rows =
         tidb_plancodec::decode_binary_plan_for_connection(insert_plan, "row", true).unwrap();
     assert!(
@@ -428,41 +472,6 @@ fn ordinary_execution_publishes_the_brief_binary_plan() {
             .is_some_and(|id| id.contains("Insert")),
         "ordinary INSERT must publish its DML physical root: {insert_rows:?}"
     );
-}
-
-/// A planless SET hides the last plan. Binary EXECUTE keeps its bytes.
-#[test]
-fn the_finished_statement_brief_plan_follows_the_published_plan() {
-    let registry = process::ProcessRegistry::default();
-    let mut session = Session::new();
-    let guard = registry.register(
-        41,
-        "root".to_owned(),
-        "127.0.0.1:4000".to_owned(),
-        "test".to_owned(),
-        None,
-    );
-    session.attach_process(41, guard);
-    session.run("CREATE TABLE src (a BIGINT)").unwrap();
-    session.run("INSERT INTO src VALUES (1), (2)").unwrap();
-
-    session.run("SELECT * FROM src WHERE a > 0").unwrap();
-    session.run("SET @lazy_brief = 1").unwrap();
-    assert!(matches!(registry.plan_of(41), tidb_sessmgr::ProcessPlan::Explain));
-
-    session.run("SELECT a FROM src WHERE a > 1").unwrap();
-    let expected = session.process_plan_info.lock().unwrap().brief_binary_plan.clone();
-    assert!(!expected.is_empty());
-    session.set_binary_prepared_execution(true);
-    session.run("SELECT * FROM src").unwrap();
-    session.set_binary_prepared_execution(false);
-    let tidb_sessmgr::ProcessPlan::Plan(kept) = registry.plan_of(41) else {
-        panic!("the binary EXECUTE keeps the last valid plan");
-    };
-    assert_eq!(kept.brief_binary_plan, expected);
-    let info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 41)
-        .expect("registered process");
-    assert_eq!(info.brief_binary_plan, expected);
 }
 
 /// `EXPLAIN <select>` reports the plan this tier would run, in Go's five
@@ -5982,7 +5991,7 @@ fn binary_prepared_execution_keeps_plan_detail_out_of_the_process_list() {
         .unwrap();
     let info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 42)
         .expect("registered process");
-    let kept = tidb_plancodec::decode_binary_plan_for_connection(info.brief_binary_plan.clone(), "row", false)
+    let kept = tidb_plancodec::decode_binary_plan_for_connection(info.brief_binary_plan.get().to_string(), "row", false)
         .unwrap();
     assert_eq!(kept[0][0], "Insert_1", "{kept:?}");
     assert_eq!(info.index_names, ["src:ia"]);
@@ -6010,7 +6019,7 @@ fn the_brief_plan_carries_the_commit_stats_of_an_autocommit_write() {
     session.run("UPDATE brief_commit SET b = 1 WHERE a = 1").unwrap();
     let info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 44).unwrap();
     let rows =
-        tidb_plancodec::decode_binary_plan_for_connection(info.brief_binary_plan.clone(), "row", false)
+        tidb_plancodec::decode_binary_plan_for_connection(info.brief_binary_plan.get().to_string(), "row", false)
             .unwrap();
     let root = rows.iter().find(|row| row[0].starts_with("Update")).unwrap();
     assert!(root[5].contains(", commit_txn: {prewrite:"), "{root:?}");
@@ -6058,7 +6067,7 @@ fn prepared_explain_constants_follow_current_parameters() {
             let info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 43)
                 .unwrap();
             let rows = tidb_plancodec::decode_binary_plan_for_connection(
-                info.brief_binary_plan.clone(),
+                info.brief_binary_plan.get().to_string(),
                 "row",
                 false,
             )
@@ -6139,7 +6148,7 @@ fn prepared_explain_index_probe_strings_match_go() {
             let info = tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 44)
                 .unwrap();
             let rows = tidb_plancodec::decode_binary_plan_for_connection(
-                info.brief_binary_plan.clone(),
+                info.brief_binary_plan.get().to_string(),
                 "row",
                 false,
             )
@@ -6220,7 +6229,7 @@ fn unknown_value_estimates_follow_analyze_and_truncate_lifecycle() {
         };
         let stats = catalog.table_statistics_in(&shared.stats_handle(), table_id).unwrap();
         let column = stats.hist_coll.get_column(column_id);
-        let column = column.as_ref().map(|column| column.read().unwrap());
+        let column = column.as_deref();
         tidb_planner_cardinality::row_count_estimator::get_row_count_by_column_ranges(
             column.as_deref(),
             &[
@@ -6324,7 +6333,7 @@ fn unknown_value_estimates_follow_modify_delta_lifecycle() {
         };
         let stats = catalog.table_statistics_in(&shared.stats_handle(), table_id).unwrap();
         let column = stats.hist_coll.get_column(column_id);
-        let column = column.as_ref().map(|column| column.read().unwrap());
+        let column = column.as_deref();
         tidb_planner_cardinality::row_count_estimator::get_row_count_by_column_ranges(
             column.as_deref(),
             &[
@@ -7691,23 +7700,18 @@ fn set_index_status(
     index_id: i64,
     status: tidb_stats::StatsLoadedStatus,
 ) {
-    statistics
-        .hist_coll
-        .get_index(index_id)
-        .expect("index statistics")
-        .write()
-        .unwrap()
-        .stats_loaded_status = status;
+    assert!(
+        statistics
+            .hist_coll
+            .update_index(index_id, |index| index.stats_loaded_status = status),
+        "index statistics"
+    );
 }
 
 /// Evicts every column and index payload status, as Go's eviction marks them.
 fn evict_all(statistics: &tidb_stats::Table) {
-    for column in statistics.hist_coll.stable_columns() {
-        column.write().unwrap().stats_loaded_status = tidb_stats::StatsLoadedStatus::all_evicted();
-    }
-    for index in statistics.hist_coll.stable_indices() {
-        index.write().unwrap().stats_loaded_status = tidb_stats::StatsLoadedStatus::all_evicted();
-    }
+    statistics.hist_coll.update_columns(|column| column.stats_loaded_status = tidb_stats::StatsLoadedStatus::all_evicted());
+    statistics.hist_coll.update_indices(|index| index.stats_loaded_status = tidb_stats::StatsLoadedStatus::all_evicted());
 }
 
 /// Go `cteProducer.deduplicate`: a `UNION DISTINCT` recursion keeps each
@@ -12100,6 +12104,41 @@ fn table_sample_has_no_access_object() {
         [
             ["Projection", "10000.00", "root", "", "test.ts1.a, test.ts1.b"],
             ["└─TableSample", "1.00", "root", "", ""],
+        ]
+    );
+}
+
+/// Go `rewriteFuncCall`'s `ast.Ifnull` arm: `IFNULL(col, x)` over a NOT NULL
+/// column is the column itself when the IFNULL would have the column's own
+/// type, and stays an IFNULL otherwise. Oracle: Go master 77d801c00b.
+#[test]
+fn ifnull_of_not_null_column_is_the_column() {
+    let mut session = Session::new();
+    session.run("create table t(a int not null, b int)").unwrap();
+    session.run("insert into t values (1, null), (2, 5)").unwrap();
+    assert_eq!(
+        row_text(session.run("explain format='brief' select ifnull(a, null) from t")),
+        [
+            ["TableReader", "10000.00", "root", "", "data:TableFullScan"],
+            ["└─TableFullScan", "10000.00", "cop[tikv]", "table:t", "keep order:false, stats:pseudo"],
+        ]
+    );
+    assert_eq!(
+        row_text(session.run("explain format='brief' select * from t where ifnull(a, null) > 1")),
+        [
+            ["TableReader", "3333.33", "root", "", "data:Selection"],
+            ["└─Selection", "3333.33", "cop[tikv]", "", "gt(test.t.a, 1)"],
+            ["  └─TableFullScan", "10000.00", "cop[tikv]", "table:t", "keep order:false, stats:pseudo"],
+        ]
+    );
+    assert_eq!(row_text(session.run("select ifnull(a, null) from t order by a")), [["1"], ["2"]]);
+    // The IFNULL's type differs from `a`'s: it stays.
+    assert_eq!(
+        row_text(session.run("explain format='brief' select ifnull(a, b) from t")),
+        [
+            ["Projection", "10000.00", "root", "", "ifnull(test.t.a, test.t.b)->Column#5"],
+            ["└─TableReader", "10000.00", "root", "", "data:TableFullScan"],
+            ["  └─TableFullScan", "10000.00", "cop[tikv]", "table:t", "keep order:false, stats:pseudo"],
         ]
     );
 }

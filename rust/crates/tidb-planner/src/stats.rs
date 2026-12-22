@@ -606,7 +606,6 @@ mod analyzed_filter_selectivity_tests {
     use tidb_expr::column::Column;
     use tidb_expr::constant::Constant;
     use tidb_expr::expression::Expression;
-    use tidb_expr::scalar_function::ScalarFunction;
     use tidb_planner_cardinality::row_count_estimator::EstimatorOptions;
     use tidb_planner_property::stats_info::{HistCollExt as _, StatsInfo};
     use tidb_stats::{Bucket, Histogram};
@@ -974,8 +973,7 @@ mod analyzed_filter_selectivity_tests {
         let one_range =
             tidb_planner_cardinality::row_count_estimator::get_row_count_by_column_ranges(
                 hist.histogram(unique_id)
-                    .as_ref()
-                    .map(|stats| stats.read().unwrap())
+                    .as_deref()
                     .as_deref(),
                 &[
                     tidb_planner_cardinality::row_count_estimator::ColumnRange::new(
@@ -1087,8 +1085,7 @@ mod analyzed_filter_selectivity_tests {
         let one_range =
             tidb_planner_cardinality::row_count_estimator::get_row_count_by_column_ranges(
                 hist.histogram(unique_id)
-                    .as_ref()
-                    .map(|stats| stats.read().unwrap())
+                    .as_deref()
                     .as_deref(),
                 &[
                     tidb_planner_cardinality::row_count_estimator::ColumnRange::new(

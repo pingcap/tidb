@@ -406,12 +406,10 @@ pub(super) fn unary(
     unreachable!("fixed-width unary signature")
 }
 
-#[inline]
 fn negate_real(cell: &mut [u8; 8]) {
     *cell = (u64::from_ne_bytes(*cell) ^ (1 << 63)).to_ne_bytes();
 }
 
-#[inline]
 fn negate_int(cell: [u8; 8], unsigned: bool) -> Result<[u8; 8], EvalError> {
     let bits = u64::from_ne_bytes(cell);
     let value = bits as i64;

@@ -22,6 +22,8 @@
 //! The worker reaches the store, PD, TiKV, internal sessions and the rule
 //! services through [`seams`]; the server implements them over the cluster.
 
+#![recursion_limit = "256"]
+
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;

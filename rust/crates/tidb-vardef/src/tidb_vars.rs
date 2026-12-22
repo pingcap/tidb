@@ -113,6 +113,10 @@ pub const TIDB_BATCH_COMMIT: &str = "tidb_batch_commit";
 /// User could change it to a smaller one to avoid breaking the transaction size limitation.
 /// Go `TiDBDMLBatchSize`.
 pub const TIDB_DML_BATCH_SIZE: &str = "tidb_dml_batch_size";
+/// TiDBDMLMaxExecutionTime is the maximum execution time for transactional
+/// DML statements and COMMIT, in milliseconds.
+/// Go `TiDBDMLMaxExecutionTime`.
+pub const TIDB_DML_MAX_EXECUTION_TIME: &str = "tidb_dml_max_execution_time";
 /// Go `TiDBMLogAutoAnalyzeRatio`: automatic analysis of materialized view logs.
 pub const TIDB_MLOG_AUTO_ANALYZE_RATIO: &str = "tidb_mlog_auto_analyze_ratio";
 /// Go `TiDBMLogPurgeBatchSize`: the delete batches of PURGE MATERIALIZED VIEW LOG.
@@ -379,6 +383,7 @@ pub const TIDB_OPT_ENABLE_CORRELATION_ADJUSTMENT: &str = "tidb_opt_enable_correl
 /// Go `TiDBOptEnableSkipScan` (f840673761d): controls whether the optimizer
 /// can use skip index scan.
 pub const TIDB_OPT_ENABLE_SKIP_SCAN: &str = "tidb_opt_enable_skip_scan";
+/// Go `TiDBOptLimitPushDownThreshold`: determines if push Limit or TopN down to TiKV forcibly.
 pub const TIDB_OPT_LIMIT_PUSH_DOWN_THRESHOLD: &str = "tidb_opt_limit_push_down_threshold";
 /// TiDBOptCorrelationThreshold is a guard to enable row count estimation using column order correlation.
 /// Go `TiDBOptCorrelationThreshold`.
@@ -1149,6 +1154,8 @@ pub const TIDB_ANALYZE_PARTITION_CONCURRENCY: &str = "tidb_analyze_partition_con
 pub const TIDB_QUERY_COP_STORE_LIMIT: &str = "tidb_query_cop_store_limit";
 /// Go `TiDBColumnarStorageEnabled`.
 pub const TIDB_COLUMNAR_STORAGE_ENABLED: &str = "tidb_columnar_storage_enabled";
+/// Go `TiDBMergePartitionStatsConcurrency`: deprecated. It is kept for backward compatibility but
+/// no longer affects behavior. Global stats always use the combined merge algorithm.
 pub const TIDB_MERGE_PARTITION_STATS_CONCURRENCY: &str = "tidb_merge_partition_stats_concurrency";
 /// TiDBEnableAsyncMergeGlobalStats indicates whether to enable async merge global stats
 /// Go `TiDBEnableAsyncMergeGlobalStats`.

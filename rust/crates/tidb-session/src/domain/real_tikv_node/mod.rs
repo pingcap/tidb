@@ -22,7 +22,7 @@ use crate::GlobalSysvars;
 use tidb_infoschema_issyncer::catalog_watch::{CatalogReloadError, Syncer, InfoCache};
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_infoschema_issyncer::real_tikv_catalog::reload;
-use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
+use tidb_store_driver_txn::transaction::TikvStorage;
 use tidb_stats_handle::bootstrap::InitialStatsLoad;
 use tidb_stats_handle_syncload::stats_watch::{
     AsyncStatsLoader, SharedStats, StatsReloadError, StatsReloadReadResult, StatsReloader,
@@ -43,6 +43,8 @@ pub use schema_following::{
 };
 
 const PRODUCTION_CONTROL_PLANE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Applies `config`'s account policies to `users` (Go `main.go`
+/// `setGlobalVars`).
 pub fn apply_account_policies(
     config: &NodeConfig,
     users: ConfiguredUserStore,
@@ -157,7 +159,7 @@ fn load_cluster_sysvars_with_read(
 /// The sysvar cache itself is the domain's (`LoadSysVarCacheLoop`, started by
 /// [`tidb_domain_core::cluster_sysvar_seam::SysvarReloader::spawn`]).
 pub fn init_startup_variables_from_cluster<S>(
-    opener: &RealOptimisticTransactionOpener<S>,
+    opener: &TikvStorage<S>,
     start_mode: tidb_ddl::StartMode,
 ) -> Result<(), RunConfiguredNodeError>
 where
@@ -193,7 +195,7 @@ where
 ///
 /// The read failed.
 pub fn init_global_var_from_system_db<S>(
-    opener: &RealOptimisticTransactionOpener<S>,
+    opener: &TikvStorage<S>,
 ) -> Result<(), RunConfiguredNodeError>
 where
     S: StoreClient,
@@ -225,7 +227,7 @@ where
 /// `mysql.global_variables` row; a missing key is turned on and stored. The
 /// process flag follows.
 pub fn init_mdl_variable<S>(
-    opener: &RealOptimisticTransactionOpener<S>,
+    opener: &TikvStorage<S>,
     timeout: Duration,
 ) -> Result<(), RunConfiguredNodeError>
 where
@@ -275,6 +277,7 @@ fn spawn_cluster_sysvar_reloader_with_read(
     .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string())))
 }
 
+/// Go `LoadSysVarCacheLoop`'s fallback tick: a fixed 30 seconds.
 pub fn sysvar_reload_interval(_schema_lease: Duration) -> Duration {
     // Go `LoadSysVarCacheLoop` (pkg/domain/domain.go:1473): the fallback tick
     // is a FIXED 30 seconds, with or without etcd — the watch makes a peer's
@@ -376,7 +379,6 @@ mod tests {
     use tidb_domain_core::node_config::NodeOptions;
     use crate::domain::secure_transport::TransportKind;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tidb_goruntime::sync::Mutex;
     
     
 

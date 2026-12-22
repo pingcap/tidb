@@ -278,8 +278,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     extra = Some(*position);
                     continue;
                 }
-                // Go always prunes `_tidb_commit_ts`.
-                if schema.columns[*position].id == super::EXTRA_COMMIT_TS_ID {
+                // Go always prunes `_tidb_commit_ts` and skips `_tidb_tid`
+                // (attached by SelectLock on partitioned tables).
+                if schema.columns[*position].id == super::EXTRA_COMMIT_TS_ID
+                    || schema.columns[*position].id == tidb_model::column::EXTRA_PHYS_TBL_ID
+                {
                     continue;
                 }
                 let offset = offset_of(*position)?;
@@ -306,7 +309,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             drafts.push(PendingTable {
                 table_id: table.table_id(),
                 database: table.db_name.clone(),
-                table: table.table_name(),
+                table: table.table_name().to_string(),
                 stored_width: table.columns.len(),
                 columns,
                 handle,

@@ -242,6 +242,18 @@ impl<PdC: tikv_client::PdClient> tidb_resourcegroup_runaway::ResourceGroupsContr
             .map_err(|error| error.to_string())
     }
 
+    fn runaway_settings(
+        &self,
+        name: &str,
+    ) -> Result<Option<Option<tidb_proto::resource_manager::RunawaySettings>>, String> {
+        // Go `GetResourceGroup` answers from the controller's cache; only a
+        // miss enters the runtime and waits for the resource manager.
+        match self.controller.cached_resource_group(name, |group| group.runaway_settings.clone()) {
+            Some(cached) => cached.map(Some).map_err(|error| error.to_string()),
+            None => Ok(self.get_resource_group(name)?.map(|group| group.runaway_settings.clone())),
+        }
+    }
+
     fn get_config(&self) -> Arc<tikv_client::pd_resource_group::controller::RUConfig> {
         self.controller.get_config()
     }

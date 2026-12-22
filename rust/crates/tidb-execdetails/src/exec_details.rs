@@ -357,6 +357,17 @@ impl SyncExecDetails {
         }
     }
 
+    /// [`Self::merge_exec_details`] of details the caller hands over: the
+    /// first is kept as it is, as Go keeps its pointer, not copied.
+    pub fn merge_owned_commit_details(&self, commit_details: CommitDetails) {
+        let mut guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
+        let inner = guard.get_or_insert_with(|| Box::new(SyncExecDetailsInner::default()));
+        match &mut inner.exec_details.commit_detail {
+            Some(existing) => existing.merge(&commit_details),
+            None => inner.exec_details.commit_detail = Some(commit_details),
+        }
+    }
+
     /// Go `MergeCopExecDetails`.
     pub fn merge_cop_exec_details(&self, details: Option<&CopExecDetails>, cop_time: Duration) {
         let Some(details) = details else {

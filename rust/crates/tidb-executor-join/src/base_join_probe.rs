@@ -248,6 +248,8 @@ pub struct JoinFilter<'a> {
 }
 
 impl<'a> JoinFilter<'a> {
+    /// A filter evaluating `predicates` over `context`, column-wise when
+    /// `vectorized`.
     pub fn new<C: tidb_exprctx::Columns + Send + Sync + 'a>(
         context: C,
         predicates: Vec<tidb_expr::expression::Expression>,
@@ -266,6 +268,7 @@ impl<'a> JoinFilter<'a> {
         }
     }
 
+    /// Narrows `selected` to the rows of `chunk` the predicates keep.
     pub fn evaluate(
         &self,
         chunk: &Chunk,
@@ -882,24 +885,6 @@ impl BaseJoinProbe {
             .expect("finishCurrentLookupLoop runs with a probe chunk set");
         self.append_probe_row_to_chunk(ctx, joined_chk, &probe_chunk);
         self.current_chunk = Some(probe_chunk);
-    }
-
-    /// Completes the current probe row with no matched build row. This is the
-    /// null-extension arm used by the no-residual outer-join probe; the normal
-    /// `finish_current_lookup_loop` path gets its probe-row multiplicity from
-    /// matched build rows, whereas an unmatched row still has to be copied
-    /// once.
-    pub fn append_unmatched_probe_row<R: BuildRowSource + ?Sized>(
-        &mut self,
-        ctx: &ProbeContext<'_>,
-        rows: &R,
-        joined_chk: &mut Chunk,
-    ) {
-        self.offset_and_length_array.push(OffsetAndLength {
-            offset: self.used_rows[self.current_probe_row],
-            length: 1,
-        });
-        self.finish_current_lookup_loop(ctx, rows, joined_chk);
     }
 
     /// Go `ResetProbe`.

@@ -392,17 +392,17 @@ const fn set_op_name(op: SetOp) -> &'static str {
 impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// Go `PlanBuilder.Build` for a query node: install the node's shared
     /// resolve context before recursively building its query blocks.
-    pub fn build_query_node(
+    pub fn build_query_node<N: std::borrow::Borrow<QueryStmt>>(
         &mut self,
-        node: &tidb_resolve::NodeW<QueryStmt>,
+        node: &tidb_resolve::NodeW<N>,
         is_cte: bool,
     ) -> Result<LogicalPlan, PlanError> {
         self.prepare_query_node(node);
-        self.build_query_stmt(&node.node, is_cte)
+        self.build_query_stmt(node.node.borrow(), is_cte)
     }
 
     /// [`Self::build_query_node`]'s setup before the statement's build.
-    pub(crate) fn prepare_query_node(&mut self, node: &tidb_resolve::NodeW<QueryStmt>) {
+    pub(crate) fn prepare_query_node<N>(&mut self, node: &tidb_resolve::NodeW<N>) {
         self.resolve_ctx = node.get_resolve_context();
         self.add_opt_flag(tidb_planner_core_rule::flags::PRUNE_COLUMNS);
     }
@@ -421,7 +421,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         query: &QueryStmt,
         is_cte: bool,
     ) -> Result<LogicalPlan, PlanError> {
-        let stamped = self.begin_hint_build(query);
+        let stamped = self.begin_hint_build(|| query.clone());
         let owns_hint_build = stamped.is_some();
         let query = stamped.as_ref().unwrap_or(query);
         self.is_cte = is_cte;
@@ -479,7 +479,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 name: go_to_lower(&cte.name),
                 name_original: cte.name.clone(),
                 col_name_list: cte.columns.clone(),
-                definition: Some((*cte.query).clone()),
+                definition: Some(Arc::new((*cte.query).clone())),
                 qb_offset_start: self.next_qb_offset,
                 non_recursive: !with.recursive,
                 is_building: true,
@@ -522,6 +522,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     fn build_cte(&mut self, cte: &Cte, is_recursive: bool, index: usize) -> Result<(), PlanError> {
         let save_building_cte = self.building_cte;
         self.building_cte = true;
+        // Go: "Building the CTE body marks b.isCTE. A body without a FROM
+        // clause never resets it, so the enclosing query would skip AT
+        // RESULT masking."
+        let save_is_cte = self.is_cte;
         let result = if is_recursive {
             // "buildingRecursivePartForCTE likes a stack. ... We need a stack
             // because we need to handle the nested recursive CTE, and
@@ -532,7 +536,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             self.building_recursive_part_for_cte = save_check;
             result
         } else {
-            self.build_query_stmt(&cte.query, true)
+            let definition = self.outer_ctes[index].definition.clone();
+            self.build_query_stmt(definition.as_deref().unwrap_or(&cte.query), true)
                 .and_then(|mut plan| {
                     self.adjust_cte_plan_output_name(&mut plan, index)?;
                     self.outer_ctes[index].seed_lp = Some(Box::new(plan));
@@ -540,6 +545,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 })
         };
         self.building_cte = save_building_cte;
+        self.is_cte = save_is_cte;
         result
     }
 
@@ -835,7 +841,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut columns = seed_schema.columns.clone();
         for column in &mut columns {
             column.unique_id = self.column_ids.alloc();
-            if let Some(ret_type) = column.ret_type.as_mut() {
+            if let Some(ret_type) = column.ret_type.as_deref_mut() {
                 ret_type.del_flag(FieldTypeFlags::NOT_NULL);
             }
             // Go `col.CleanHashCode()`: the cached hash is stale once the
@@ -843,10 +849,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // the rebuild below is that call.
             let mut fresh = Column::new(
                 column.unique_id,
-                column
-                    .ret_type
-                    .clone()
-                    .unwrap_or_else(|| FieldType::new(FieldTypeCode::Unspecified)),
+                column.ret_type.as_deref().map_or_else(|| FieldType::new(FieldTypeCode::Unspecified), tidb_datatype::FieldType::clone),
             );
             fresh.id = column.id;
             fresh.index = column.index;
@@ -894,11 +897,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             let target = res_schema.columns[index]
                 .ret_type
                 .clone()
-                .unwrap_or_else(|| FieldType::new(FieldTypeCode::Unspecified));
+                .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::Unspecified)));
             let source = column
                 .ret_type
                 .clone()
-                .unwrap_or_else(|| FieldType::new(FieldTypeCode::Unspecified));
+                .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::Unspecified)));
             if target.equal(&source) {
                 exprs.push(tidb_expr::expression::Expression::Column(column.clone()));
             } else {
@@ -909,7 +912,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     tidb_expr::wrap_cast::build_cast_function_4_union(
                         &tidb_expr::wrap_cast::ColumnsBuildContext(self.ctx),
                         tidb_expr::expression::Expression::Column(column.clone()),
-                        target,
+                        target.into_inner(),
                     )
                     .map_err(|error| PlanError::internal(format!("{error:?}")))?,
                 );
@@ -922,7 +925,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         );
         projection.base.set_children(vec![recur]);
         projection.base.base.set_schema(Some(res_schema));
-        Ok(LogicalPlan::Projection(projection))
+        Ok(LogicalPlan::Projection(Box::new(projection)))
     }
 
     /// Go `tryBuildCTE(ctx, tn, asName)` (`logical_plan_builder.go:4739`):
@@ -995,7 +998,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 }
                 cte_table.base.base.set_output_names(names);
                 self.handle_helper.push_empty();
-                return Ok(Some(LogicalPlan::CTETable(cte_table)));
+                return Ok(Some(LogicalPlan::CTETable(Box::new(cte_table))));
             }
 
             self.handle_helper.push_empty();
@@ -1158,7 +1161,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             }
         }
         lp.base.base.set_output_names(names);
-        Ok(LogicalPlan::CTE(lp))
+        Ok(LogicalPlan::CTE(Box::new(lp)))
     }
 
     /// Go `computeCTEInlineFlag(cte)` (`logical_plan_builder.go:4875`):
@@ -1217,10 +1220,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     ) -> Result<LogicalPlan, PlanError> {
         let query = cte
             .definition
-            .as_ref()
+            .as_deref()
             .ok_or_else(|| PlanError::internal("an inlined CTE has no recorded body"))?;
         let outer_next_qb_offset = std::mem::replace(&mut self.next_qb_offset, cte.qb_offset_start);
+        // Go: `oldIsCTE := b.isCTE; b.isCTE = true; defer` -- the body
+        // skips masking, and the reference's enclosing query must not.
+        let old_is_cte = std::mem::replace(&mut self.is_cte, true);
         let built = self.build_query_stmt(query, true);
+        self.is_cte = old_is_cte;
         self.next_qb_offset = outer_next_qb_offset;
         let mut plan = built?;
         self.handle_helper.pop_map();
@@ -1292,14 +1299,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             lcte.only_used_as_storage = true;
             let schema = self.get_result_cte_schema(&seed_schema);
             lcte.base.base.set_schema(Some(schema));
-            children.push(LogicalPlan::CTE(lcte));
+            children.push(LogicalPlan::CTE(Box::new(lcte)));
         }
         self.opt_flag |= flags::PUSH_DOWN_SEQUENCE;
         children.push(plan);
         let mut sequence = LogicalSequence::new(self.base(LogicalSequence::TYPE));
         sequence.base.set_children(children);
         sequence.base.base.set_output_names(names);
-        LogicalPlan::Sequence(sequence)
+        LogicalPlan::Sequence(Box::new(sequence))
     }
 
     /// Go `prepareCTECheckForSubQuery()` (`logical_plan_builder.go:7948`):

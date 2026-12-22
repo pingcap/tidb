@@ -319,7 +319,7 @@ pub(crate) fn index_join_path_build(
             let field_type = last_possible_col
                 .ret_type
                 .clone()
-                .unwrap_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
+                .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)));
             let built = tidb_ranger::ranger::build_column_range_in(
                 &col_accesses,
                 &field_type,
@@ -446,7 +446,7 @@ fn index_join_path_tmp_init(
                     )
                     .is_ok_and(|derived| {
                         tidb_datatype::compatible_collate(
-                            idx_col.ret_type.as_ref().map_or("", |ft| ft.collation_name()),
+                            idx_col.ret_type.as_deref().map_or("", |ft| ft.collation_name()),
                             &derived.collation,
                         )
                     });
@@ -464,7 +464,7 @@ fn index_join_path_tmp_init(
 }
 
 fn is_string_column(column: &Column) -> bool {
-    column.ret_type.as_ref().is_some_and(|ft| ft.code().is_string())
+    column.ret_type.as_deref().is_some_and(|ft| ft.code().is_string())
 }
 
 /// Go `indexJoinPathRemoveUselessEQIn`: an EQ/IN column after a gap that is
@@ -626,7 +626,7 @@ fn build_tmp_range(
             let field_type = tmp.cur_not_used_index_cols[j]
                 .ret_type
                 .clone()
-                .unwrap_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
+                .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)));
             let built = tidb_ranger::ranger::build_column_range_in(
                 exprs,
                 &field_type,
@@ -794,7 +794,6 @@ pub(crate) fn index_join_path_count_after_access_4_compare(
         return (count_after_access, false);
     };
     let ndv = hist_coll.get_column(join_key.unique_id).and_then(|column| {
-        let column = column.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         (column.is_stats_initialized() && column.histogram.ndv > 0).then_some(column.histogram.ndv)
     });
     match ndv {

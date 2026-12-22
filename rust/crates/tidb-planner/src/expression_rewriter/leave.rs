@@ -74,11 +74,6 @@ fn literal_text(expr: &Expr, resolver: &impl ColumnResolver) -> Result<String, E
         .map_err(|_| EvalError::Unsupported("invalid UTF-8 in a temporal literal"))
 }
 
-#[cfg(test)]
-pub(crate) fn builtin_cast_result_type(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
-    cast_target(cast_type)
-}
-
 /// A string literal constant, used where Go's builder supplies a default
 /// argument (`TRIM`'s implicit space).
 /// A SQL character-string literal.
@@ -212,6 +207,30 @@ fn class_scalar_function(
         FieldType::new(FieldTypeCode::Unspecified),
         f,
     ))
+}
+
+/// Go `maskingStateWriteFuncArgs`: the functions that keep arguments in
+/// observable state, with the number of those leading arguments and the name
+/// Go's error gives them (`strings.ToUpper(v.FnName.L)`). "SETVAR is what a
+/// user variable assignment is rewritten to, and can also be called by name:
+/// it keeps its value under its name, which is evaluated for every row as
+/// well. GET_LOCK keeps the lock name in the session and in the lock it
+/// holds."
+pub(crate) fn masking_state_write_func_args(name: &str) -> Option<(usize, &'static str)> {
+    [("setvar", 2, "SETVAR"), ("last_insert_id", 1, "LAST_INSERT_ID"), ("get_lock", 1, "GET_LOCK"), ("setval", 2, "SETVAL")]
+        .into_iter()
+        .find(|(function, ..)| name.eq_ignore_ascii_case(function))
+        .map(|(_, count, shape)| (count, shape))
+}
+
+/// Go `funcCallToExpression`'s `checkMaskingStateWrite` over the arguments a
+/// function keeps in observable state.
+fn record_masking_state_writes<R: ColumnResolver>(name: &str, args: &[Expression], resolver: &R) {
+    if let Some((count, shape)) = masking_state_write_func_args(name) {
+        for arg in &args[..count.min(args.len())] {
+            resolver.record_masking_state_write(arg, shape);
+        }
+    }
 }
 
 /// Go `maskingSource` / `setMaskingSource(expr, source, maskingRebuilder(...))`
@@ -440,10 +459,15 @@ fn build_explicit_cast(
 /// collation`. A column (or JSON) argument is wrapped in a cast so its own
 /// type stays untouched; the cast keeps the type of the argument, and with
 /// it its length.
+///
+/// `always_cast` is Go `applyExplicitCollation`, for an argument that
+/// replaced the one of the statement: "The argument may be shared with other
+/// expressions, so it is always wrapped rather than changed."
 fn apply_explicit_collation(
     resolver: &impl ColumnResolver,
     mut arg: Expression,
     collation: tidb_charset::Collation,
+    always_cast: bool,
 ) -> Result<Expression, EvalError> {
     let name = collation.name().to_owned();
     let is_json = arg
@@ -483,8 +507,9 @@ fn apply_explicit_collation(
     // `GROUP BY a COLLATE utf8mb4_bin` group by the cast rather than
     // by `a` under its declared collation. Constants and scalar
     // functions take the collation in place.
-    if matches!(arg, Expression::Column(_)) || is_json {
-        if arg
+    if matches!(arg, Expression::Column(_)) || is_json || always_cast {
+        if matches!(arg, Expression::Column(_))
+            && arg
             .static_type()
             .is_some_and(|ft| matches!(ft.code(), FieldTypeCode::Enum | FieldTypeCode::Set))
         {
@@ -510,6 +535,70 @@ fn apply_explicit_collation(
     }
     tidb_expr::collation_derive::set_explicit_collation(&mut arg, collation);
     Ok(arg)
+}
+
+/// Go `expressionRewriter.deferCollation`: "handles an explicit collation
+/// that is invalid for the charset of arg in a result expression. The charset
+/// that matters is the one of the value a masking policy returns for the
+/// columns of arg, so the expression is kept without the collation and
+/// mismatch is deferred: it is raised when the statement is built unless the
+/// expression was built again for such a value, which validates the collation
+/// for it. [...] It returns nil when the error cannot be deferred."
+fn defer_collation(
+    resolver: &impl ColumnResolver,
+    sources: &tidb_expr::substitute_source::SubstituteSources,
+    node: &Expr,
+    arg: Expression,
+    source: Vec<Expression>,
+    mismatch: EvalError,
+    reapply: impl Fn(&dyn tidb_expr::expr_util::FunctionBuilder, Expression) -> Result<Expression, EvalError>
+        + Send
+        + Sync
+        + 'static,
+) -> Option<Expression> {
+    let columns = tidb_expr::simple_expr::extract_columns(&arg);
+    if columns.is_empty() {
+        return None;
+    }
+    // Go keys the error by `node`, the `SetCollationExpr`: "A statement may
+    // build the same part of it several times and use only one of the
+    // results, as for a CTE: the functions built from one part share key".
+    // The builds here read copies of the statement's tree, so the key is what
+    // the node says and which columns it reads, the same for every build.
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        format!("{node:?}").hash(&mut hasher);
+        for column in &columns {
+            format!("{:?}", column.orig_name).hash(&mut hasher);
+        }
+        hasher.finish()
+    };
+    if let Expression::ScalarFunction(mut function) = arg {
+        if !sources.wrap(&mut function, std::sync::Arc::new(reapply)) {
+            return None;
+        }
+        sources.defer_error(&mut function, key, mismatch);
+        return Some(Expression::ScalarFunction(function));
+    }
+    // Go: "A column has no source: keep it in a cast to its own type."
+    let ret_type = arg.static_type().cloned()?;
+    let Ok(Expression::ScalarFunction(mut kept)) = tidb_expr::builtin_cast::build_cast_function(
+        &tidb_expr::builtin::ResolverBuildContext(resolver),
+        arg,
+        ret_type,
+    ) else {
+        return None;
+    };
+    sources.set(
+        &mut kept,
+        source,
+        std::sync::Arc::new(move |builder, args: Vec<Expression>| {
+            reapply(builder, args.into_iter().next().expect("one argument"))
+        }),
+    );
+    sources.defer_error(&mut kept, key, mismatch);
+    Some(Expression::ScalarFunction(kept))
 }
 
 /// Go `notToExpression`: `op` over `args` through `newFunction` -- which
@@ -1057,8 +1146,8 @@ fn rewrite_json_sum_crc32(
         &tidb_expr::expr_collation::ExprCollation {
             coer: tidb_expr::expr_collation::Coercibility::NUMERIC,
             repe: tidb_expr::expr_collation::Repertoire::ASCII,
-            charset: "binary".to_owned(),
-            collation: "binary".to_owned(),
+            charset: tidb_charset::CharsetName::from("binary"),
+            collation: tidb_charset::CharsetName::from("binary"),
         },
     );
     Ok(node)
@@ -1178,19 +1267,22 @@ fn rewrite_leaf_literal(
     resolver: &impl ColumnResolver,
 ) -> Result<Expression, EvalError> {
     match expr {
-        Expr::ParamMarker {
-            order,
-            in_execute,
-            value,
-            ..
-        } => {
+        Expr::ParamMarker { order, state, .. } => {
             // Go ParamMarkerExpression reads the marker's current Datum at
             // construction; runtime Constant evaluation reads this execution's
             // parameter context. Standalone resolvers can supply an uninstalled
             // marker directly without changing its absolute order.
-            let datum = match (in_execute, value.as_ref().and_then(|value| value.downcast_ref::<Datum>())) {
-                (true, Some(value)) => value.clone(),
-                _ => resolver.param_value(*order)?,
+            let installed = state.read(|state| {
+                state
+                    .value
+                    .as_ref()
+                    .and_then(|value| value.downcast_ref::<Datum>())
+                    .filter(|_| state.in_execute)
+                    .cloned()
+            });
+            let datum = match installed {
+                Some(value) => value,
+                None => resolver.param_value(*order)?,
             };
             let value = tidb_expr::expr_util::ParamMarkerValue {
                 datum,
@@ -1343,7 +1435,7 @@ fn rewrite_leaf_literal(
                     "character introducer requires a literal",
                 ));
             };
-            let field_type = constant.ret_type.as_mut().ok_or(EvalError::Unsupported(
+            let field_type = constant.ret_type.as_deref_mut().ok_or(EvalError::Unsupported(
                 "character-introduced literal has no type",
             ))?;
             field_type.set_charset_name(lower);
@@ -1381,6 +1473,7 @@ fn rewrite_leaf_literal(
         Expr::Assign { name, value } => {
             let name = tidb_hack::go_to_lower(name);
             let value = rewrite_expr_resolved(value, resolver)?;
+            resolver.record_masking_state_write(&value, "user variable assignment");
             let declared = value
                 .static_type()
                 .cloned()
@@ -1399,8 +1492,8 @@ fn rewrite_leaf_literal(
         // literal in the enclosing aggregation. A collation that does not
         // belong to the value's charset is error 1253, which is what makes
         // `SELECT 'a' COLLATE latin1_bin` fail (a bare literal is utf8mb4).
-        Expr::Collate { expr, collation } => {
-            let arg = rewrite_expr_resolved(expr, resolver)?;
+        Expr::Collate { expr: collated, collation } => {
+            let arg = rewrite_expr_resolved(collated, resolver)?;
             let name = collation.to_ascii_lowercase();
             let Some(collation) = tidb_charset::Collation::from_name(&name) else {
                 return Err(EvalError::UnknownCollation(name));
@@ -1410,17 +1503,41 @@ fn rewrite_leaf_literal(
             let source = resolver
                 .masking_sources()
                 .map(|_| tidb_expr::substitute_source::clone_constants(std::slice::from_ref(&arg)));
-            let mut built = apply_explicit_collation(resolver, arg, collation)?;
+            let reapply = move |builder: &dyn tidb_expr::expr_util::FunctionBuilder, arg: Expression| {
+                apply_explicit_collation(
+                    &tidb_expr::column_resolver::ContextResolver(builder.fold_context()),
+                    arg,
+                    collation,
+                    true,
+                )
+            };
+            // Go `deferCollation` needs the argument back when the collation
+            // does not belong to its charset.
+            let kept = resolver.masking_sources().map(|_| arg.clone());
+            let mut built = match apply_explicit_collation(resolver, arg, collation, false) {
+                Ok(built) => built,
+                Err(mismatch @ EvalError::CollationCharsetMismatch { .. }) => {
+                    // Go: "The collation may be valid for what a masking
+                    // policy returns."
+                    let deferred = match (resolver.masking_sources(), kept, source) {
+                        (Some(sources), Some(arg), Some(source)) => defer_collation(
+                            resolver,
+                            sources,
+                            expr,
+                            arg,
+                            source,
+                            mismatch.clone(),
+                            reapply,
+                        ),
+                        _ => None,
+                    };
+                    return deferred.ok_or(mismatch);
+                }
+                Err(error) => return Err(error),
+            };
             // Go: "A masking policy may replace the argument: the collation is
             // then applied again to what the expression becomes."
             if let (Some(sources), Expression::ScalarFunction(function)) = (resolver.masking_sources(), &mut built) {
-                let reapply = move |builder: &dyn tidb_expr::expr_util::FunctionBuilder, arg: Expression| {
-                    apply_explicit_collation(
-                        &tidb_expr::column_resolver::ContextResolver(builder.fold_context()),
-                        arg,
-                        collation,
-                    )
-                };
                 if wraps_cast {
                     // "The cast is built for the length of the original argument."
                     if let Some(source) = source {
@@ -1655,12 +1772,59 @@ fn rewrite_leaf_compound(
 /// owns a clone, so a shared column definition is not touched).
 fn set_expression_ret_type(expression: &mut Expression, ret_type: FieldType) {
     match expression {
-        Expression::Column(column) => column.ret_type = Some(ret_type),
-        Expression::CorrelatedColumn(column) => column.column.ret_type = Some(ret_type),
-        Expression::Constant(constant) => constant.ret_type = Some(ret_type),
-        Expression::ScalarFunction(function) => function.ret_type = Some(ret_type),
-        Expression::ScalarSubQuery(subquery) => subquery.constant.ret_type = Some(ret_type),
+        Expression::Column(column) => column.ret_type = Some(tidb_datatype::SharedFieldType::new(ret_type)),
+        Expression::CorrelatedColumn(column) => column.column.ret_type = Some(tidb_datatype::SharedFieldType::new(ret_type)),
+        Expression::Constant(constant) => constant.ret_type = Some(tidb_datatype::SharedFieldType::new(ret_type)),
+        Expression::ScalarFunction(function) => function.ret_type = Some(tidb_datatype::SharedFieldType::new(ret_type)),
+        Expression::ScalarSubQuery(subquery) => subquery.constant.ret_type = Some(tidb_datatype::SharedFieldType::new(ret_type)),
     }
+}
+
+/// Go `rewriteFuncCall`'s `ast.Ifnull` arm: `IFNULL(col, x)` is `col` when
+/// `col` is NOT NULL and the IFNULL would have `col`'s own type -- "Keep the
+/// IFNULL call when its inferred return type differs from the non-null
+/// column. Replacing it with CAST can change comparison semantics for
+/// mixed-type expressions." Not in a result expression over a masked plan
+/// (Go `!er.preserveMaskingDependencies`): a policy can make the column NULL.
+fn ifnull_of_not_null_column(
+    args: &[Expression],
+    resolver: &impl ColumnResolver,
+) -> Result<Option<Expression>, EvalError> {
+    use tidb_datatype::FieldTypeFlags;
+    let [lhs @ Expression::Column(_), rhs] = args else {
+        return Ok(None);
+    };
+    let (Some(lhs_tp), Some(rhs_tp)) = (lhs.static_type(), rhs.static_type()) else {
+        return Ok(None);
+    };
+    if resolver.masking_sources().is_some()
+        || matches!(lhs_tp.code(), FieldTypeCode::Enum | FieldTypeCode::Set)
+        || !lhs_tp.has_flag(FieldTypeFlags::NOT_NULL)
+    {
+        return Ok(None);
+    }
+    let mut ret_tp = tidb_expr::infer_type_4_control_funcs(
+        &tidb_expr::builtin::ResolverBuildContext(resolver),
+        "ifnull",
+        args,
+    )?;
+    ret_tp.add_flags((lhs_tp.flags() | rhs_tp.flags()) & FieldTypeFlags::NOT_NULL);
+    if lhs_tp.code() == FieldTypeCode::Null && rhs_tp.code() == FieldTypeCode::Null {
+        ret_tp.set_code(FieldTypeCode::Null);
+        ret_tp.set_flen(0);
+        ret_tp.set_decimal(0);
+        tidb_expr::wrap_cast::set_bin_chs_cln_flag(&mut ret_tp);
+    }
+    if lhs_tp.code() != ret_tp.code()
+        || lhs_tp.charset_name() != ret_tp.charset_name()
+        || lhs_tp.collation_name() != ret_tp.collation_name()
+        || lhs_tp.flen() != ret_tp.flen()
+        || lhs_tp.decimal() != ret_tp.decimal()
+        || lhs_tp.flags() != ret_tp.flags()
+    {
+        return Ok(None);
+    }
+    Ok(Some(lhs.clone()))
 }
 
 /// Go `newFunctionImpl` for an already-built argument list: the build-time
@@ -1698,6 +1862,13 @@ fn finish_function_call(
         ));
         return finish_function_call("if", vec![condition, null, value], resolver);
     }
+    // Go `rewriteFuncCall`'s `ast.Ifnull` arm: "when column is not null,
+    // ifnull on such column can be optimized to a cast."
+    if lowered == "ifnull" && rewritten.len() == 2 {
+        if let Some(column) = ifnull_of_not_null_column(&rewritten, resolver)? {
+            return Ok(column);
+        }
+    }
     // Go `newFunctionImpl`: `case ast.Sysdate: if ctx.GetSysdateIsNow() {
     // funcName = ast.Now }`, before the class is looked up.
     let lowered = if lowered == "sysdate"
@@ -1707,6 +1878,16 @@ fn finish_function_call(
     } else {
         lowered
     };
+    // Go `newFunctionImpl`: `case ast.GetVar: return
+    // BuildGetVarFunction(ctx, args[0], retType)`, before the class is
+    // looked up; a call by name has the call's own zero type.
+    if lowered == "getvar" && rewritten.len() == 1 {
+        return tidb_expr::builtin_other::build_get_var_function(
+            &tidb_expr::builtin::ResolverBuildContext(resolver),
+            rewritten.pop().expect("one argument"),
+            FieldType::new(FieldTypeCode::Unspecified),
+        );
+    }
     let Some(class) = tidb_expr::builtin::funcs_or_extension(&lowered) else {
         return Err(tidb_expr::builtin_registry::unresolved_error(
             &lowered,
@@ -1814,6 +1995,15 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
         // An ordinary builtin call: its function class builds the node.
         Expr::Func { name, args, .. } => {
             let lowered = name.to_ascii_lowercase();
+            if lowered == "setval" {
+                // Go `funcCallToExpression`: "View bodies are expanded after
+                // the AST cache check. SETVAL must be replanned to recheck
+                // masking access, even when plan caching is forced."
+                if let Some(ctx) = resolver.comparison_context() {
+                    ctx.set_force_plan_cache(false);
+                    ctx.set_skip_plan_cache("query has 'setval' is un-cacheable");
+                }
+            }
             if lowered == "values" {
                 if let [Expr::Column(path)] = args.as_slice() {
                     if let Some((offset, ret_tp)) = resolver.resolve_values(path) {
@@ -1876,17 +2066,14 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
                 }
             }
             let child_resolver = FoldModeResolver::for_function(resolver, &lowered);
-            // `NEXTVAL(s)` / `LASTVAL(s)` / `SETVAL(s, n)` name a SEQUENCE, but
-            // the grammar has no place for a table name inside an expression,
-            // so the parser produces a COLUMN reference. Go's expression
-            // rewriter special-cases exactly these three
-            // (`pkg/planner/core/expression_rewriter.go` -> `ast.NextVal` and
-            // friends) and reinterprets the reference as a name path; without
-            // that, `select nextval(seq)` fails resolving a column called
-            // `seq`. The path travels as a string constant so the evaluated
+            // The keyword `NEXTVAL(s)` / `LASTVAL(s)` / `SETVAL(s, n)` name a
+            // SEQUENCE (Go `TableNameExpr`, which the rewriter turns into the
+            // name as a string, `case *ast.TableNameExpr`). Any other
+            // argument, as in a quoted `` `lastval`(c) ``, is evaluated to the
+            // name. The path travels as a string constant so the evaluated
             // node needs no resolver of its own.
             if matches!(lowered.as_str(), "nextval" | "lastval" | "setval") {
-                if let Some(Expr::Column(path)) = args.first() {
+                if let Some(Expr::TableName(path)) = args.first() {
                     let mut rewritten = vec![Expression::Constant(tidb_expr::constant::Constant::new(
                         Datum::Bytes(
                             path.join(&tidb_expr::func::SEQUENCE_PATH_SEPARATOR.to_string())
@@ -1897,6 +2084,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
                     for arg in &args[1..] {
                         rewritten.push(rewrite_expr_resolved(arg, &child_resolver)?);
                     }
+                    record_masking_state_writes(&lowered, &rewritten, resolver);
                     let class = tidb_expr::builtin::funcs(&lowered).expect("sequence function class");
                     ensure_single_column(&rewritten.iter().collect::<Vec<_>>())?;
                     return class_function(class, &lowered, rewritten, resolver);
@@ -2014,6 +2202,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
                 .iter()
                 .map(|arg| rewrite_expr_resolved(arg, &child_resolver))
                 .collect::<Result<_, _>>()?;
+            record_masking_state_writes(&lowered, &rewritten, resolver);
             finish_function_call(&lowered, rewritten, resolver)
         }
         // Go builds one `builtinCast*As*Sig` per target type, so the cast
@@ -2869,7 +3058,7 @@ mod tests {
             panic!("integer multiplication operand was not cast to DECIMAL");
         };
         assert_eq!(cast.func_name.lowercase(), "cast");
-        let target = cast.ret_type.as_ref().unwrap();
+        let target = cast.ret_type.as_deref().unwrap();
         assert_eq!(target.code(), FieldTypeCode::NewDecimal);
         assert_eq!(target.flen(), 10);
         assert_eq!(target.decimal(), 0);
@@ -2929,7 +3118,7 @@ mod tests {
         let Expression::ScalarFunction(f) = &lt else {
             panic!("expected a scalar function");
         };
-        let ret = f.ret_type.as_ref().unwrap();
+        let ret = f.ret_type.as_deref().unwrap();
         assert_eq!(ret.code(), FieldTypeCode::LongLong);
         assert_eq!(ret.flen(), 1);
         assert_ne!(ret.flags() & FieldTypeFlags::IS_BOOLEAN, 0);
@@ -2939,27 +3128,27 @@ mod tests {
         let Expression::ScalarFunction(f) = &and else {
             panic!("expected a scalar function");
         };
-        assert_eq!(f.ret_type.as_ref().unwrap().flen(), 1);
+        assert_eq!(f.ret_type.as_deref().unwrap().flen(), 1);
 
         // 1 & 2: bit ops are unsigned LongLong.
         let band = rewrite_expr(&Expr::Binary(BinaryOp::BitAnd, one(), two())).unwrap();
         let Expression::ScalarFunction(f) = &band else {
             panic!("expected a scalar function");
         };
-        assert!(f.ret_type.as_ref().unwrap().is_unsigned());
+        assert!(f.ret_type.as_deref().unwrap().is_unsigned());
 
         // NOT 1: flen 1; ~1: unsigned.
         let not = rewrite_expr(&Expr::Unary(UnaryOp::Not, one())).unwrap();
         let Expression::ScalarFunction(f) = &not else {
             panic!("expected a scalar function");
         };
-        assert_eq!(f.ret_type.as_ref().unwrap().flen(), 1);
+        assert_eq!(f.ret_type.as_deref().unwrap().flen(), 1);
 
         let neg = rewrite_expr(&Expr::Unary(UnaryOp::BitNeg, one())).unwrap();
         let Expression::ScalarFunction(f) = &neg else {
             panic!("expected a scalar function");
         };
-        assert!(f.ret_type.as_ref().unwrap().is_unsigned());
+        assert!(f.ret_type.as_deref().unwrap().is_unsigned());
     }
 
     #[test]
@@ -3035,7 +3224,7 @@ mod literal_tests {
         };
         (
             &constant.value,
-            constant.ret_type.as_ref().expect("a literal has a type"),
+            constant.ret_type.as_deref().expect("a literal has a type"),
         )
     }
 
@@ -3284,7 +3473,7 @@ mod builtin_type_tests {
 
     fn ret_type(sql_expr: &str) -> FieldType {
         match rewrite(sql_expr) {
-            Expression::ScalarFunction(f) => f.ret_type.expect("a builtin call has a result type"),
+            Expression::ScalarFunction(f) => (f.ret_type.expect("a builtin call has a result type")).into_inner(),
             other => panic!("expected a scalar function for {sql_expr}, got {other:?}"),
         }
     }

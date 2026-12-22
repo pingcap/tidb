@@ -25,7 +25,7 @@ impl RealTiKvSessionTimeZone {
                 tidb_datatype::SessionTimeZone::Named(zone)
             }
             tidb_timeutil::TimeZone::Fixed { name, offset_secs } => {
-                tidb_datatype::SessionTimeZone::Fixed { name, offset_secs }
+                tidb_datatype::SessionTimeZone::Fixed { name: name.into(), offset_secs }
             }
         };
         Self { zone }
@@ -44,6 +44,7 @@ impl RealTiKvSessionTimeZone {
     }
 }
 
+/// `error` as the SQL error a session reports.
 #[cfg(test)]
 pub fn time_zone_sql_error(
     error: tidb_terror::TerrorError,

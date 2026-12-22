@@ -27,6 +27,7 @@ use crate::Key;
 /// not the statement's; the copy taken at the statement's start is.
 #[derive(Debug, Default)]
 pub struct MemBufferSnapshot {
+    /// The staged pairs.
     pub entries: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 

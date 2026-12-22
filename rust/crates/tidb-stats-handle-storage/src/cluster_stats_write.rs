@@ -41,8 +41,7 @@
 
 use std::ops::Range;
 
-use tidb_datatype::{Datum, FieldType, FieldTypeCode, Time, UNSPECIFIED_LENGTH};
-use tidb_model::table_info::TableInfo;
+use tidb_datatype::{Datum, FieldType, FieldTypeCode, UNSPECIFIED_LENGTH};
 use tidb_sqlescape::{must_escape_sql, must_escape_sql_text, SqlArg};
 
 use crate::cluster_stats_load::ClusterStatsItem;
@@ -257,50 +256,6 @@ pub enum InsertTableStatsStatement {
     },
 }
 
-pub fn signed_value(value: Option<&Datum>) -> Option<i64> {
-    match value {
-        Some(Datum::Int(value)) => Some(*value),
-        Some(Datum::UInt(value)) => i64::try_from(*value).ok(),
-        _ => None,
-    }
-}
-
-pub fn unsigned_value(value: Option<&Datum>) -> Option<u64> {
-    match value {
-        Some(Datum::UInt(value)) => Some(*value),
-        Some(Datum::Int(value)) => u64::try_from(*value).ok(),
-        _ => None,
-    }
-}
-
-pub fn predicate_time_value(
-    table: &TableInfo,
-    column: &str,
-    value: Option<Time>,
-) -> Result<Datum, StatsWriteError> {
-    let Some(value) = value else {
-        return Ok(Datum::Null);
-    };
-    // Pinned SaveColumnStatsUsageForTable binds the Time string through
-    // CONVERT_TZ. That builtin returns SQL NULL for an incomplete date.
-    if value.invalid_zero() {
-        return Ok(Datum::Null);
-    }
-    let field_type = table
-        .find_public_column_by_name(column)
-        .ok_or_else(|| StatsWriteError::MissingTable(format!("mysql.column_stats_usage.{column}")))?
-        .read()
-        .field_type
-        .clone();
-    Datum::Time(value)
-        .convert_to_in_context(&field_type, &tidb_datatype::ConversionContext::strict(), &tidb_datatype::SessionTimeZone::utc())
-        .map_err(|error| StatsWriteError::PredicateTime(format!("{value:?}: {error}")))
-        .and_then(|converted| match converted.error {
-            None => Ok(converted.value),
-            Some(error) => Err(StatsWriteError::PredicateTime(format!("{value:?}: {}", error.message()))),
-        })
-}
-
 fn loaded_topn_batches(table_id: i64, item: &ClusterStatsItem) -> Vec<Range<usize>> {
     const PREFIX: &str =
         "insert into mysql.stats_top_n (table_id, is_index, hist_id, value, count) values ";
@@ -403,7 +358,7 @@ pub fn convert_bound_to_blob(bound: &Datum) -> Result<Datum, StatsWriteError> {
     }
     let blob = FieldType::new(FieldTypeCode::Blob).with_flen(UNSPECIFIED_LENGTH);
     bound
-        .convert_to_in_context(&blob, &tidb_datatype::ConversionContext::strict(), &tidb_datatype::SessionTimeZone::utc())
+        .convert_to_in_context(&blob, &tidb_datatype::ConversionContext::strict(), tidb_datatype::SessionTimeZone::utc_ref())
         .map_err(|error| StatsWriteError::Bound(error.to_string()))
         .and_then(|converted| match converted.error {
             None => Ok(converted.value),

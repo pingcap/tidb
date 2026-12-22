@@ -17,7 +17,7 @@ mod opener;
 pub use super::client::{
     TikvTxn, SnapshotGetResult,
 };
-pub use opener::{RealOptimisticTransactionOpener, StoreClient};
+pub use opener::{TikvStorage, StoreClient};
 
 /// Which faster-than-2PC commit protocols a transaction may attempt.
 ///

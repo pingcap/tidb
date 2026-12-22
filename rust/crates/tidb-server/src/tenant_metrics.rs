@@ -22,9 +22,10 @@
 //!   resource-group controller reported for that CPU (reported only:
 //!   charged to no resource group);
 //! - `tidb_server_goroutine_unattributed_cpu_seconds_total`: worker CPU no
-//!   goroutine's poll covered (the scheduler, tokio's tasks and I/O driver);
+//!   goroutine's poll covered (the scheduler, its idle spinning, and the
+//!   transport tasks and socket polls the workers run for every tenant);
 //! - `tidb_server_shared_thread_cpu_seconds_total{thread}`: threads every
-//!   tenant shares (`tidb-io`, `pd-client`), charged to no tenant.
+//!   tenant shares (`tidb-background`), charged to no tenant.
 
 use prometheus::core::{Collector, Desc};
 use prometheus::proto::MetricFamily;
@@ -63,7 +64,7 @@ fn shared_threads() -> CounterVec {
     CounterVec::new(
         Opts::new(
             "tidb_server_shared_thread_cpu_seconds_total",
-            "CPU of the threads every keyspace shares (I/O runtime, PD client), charged to no keyspace.",
+            "CPU of the threads every keyspace shares (the background runtime), charged to no keyspace.",
         ),
         &["thread"],
     )

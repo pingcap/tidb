@@ -120,11 +120,17 @@ impl MvIndexFilters for NoMvIndexFilters {
 /// `findPrefixOfIndexByCol` and `getMaskAndRanges` read.
 #[derive(Clone, Copy, Debug)]
 pub struct CachedPath<'a> {
+    /// Go `IdxCols` with `IdxColLens`.
     pub idx_cols: &'a [(Column, i64)],
+    /// Go `Ranges`.
     pub ranges: &'a [Range],
+    /// Go `AccessConds`.
     pub access_conds: &'a [Expression],
+    /// Go `TableFilters`.
     pub table_filters: &'a [Expression],
+    /// Go `IsDNFCond`.
     pub is_dnf_cond: bool,
+    /// Go `MinAccessCondsForDNFCond`.
     pub min_access_conds_for_dnf_cond: i64,
     /// Go `AccessPath.IsCommonHandlePath`.
     pub is_common_handle_path: bool,
@@ -198,7 +204,7 @@ pub fn selectivity(
         };
         let ndv = coll
             .histogram_for_estimation(column.unique_id)
-            .map_or(0, |stats| crate::read(&stats).histogram.ndv);
+            .map_or(0, |stats| stats.histogram.ndv);
         ret *= if ndv > 0 {
             1.0 / ndv as f64
         } else {
@@ -226,7 +232,7 @@ pub fn selectivity(
         // stats:partial[<json col>:...]."
         if column
             .ret_type
-            .as_ref()
+            .as_deref()
             .is_some_and(|ft| ft.eval_type() == tidb_datatype::EvalType::Json)
         {
             continue;
@@ -250,14 +256,14 @@ pub fn selectivity(
             }
             continue;
         }
-        let Some(field_type) = column.ret_type.as_ref() else {
+        let Some(field_type) = column.ret_type.as_deref() else {
             continue;
         };
         let (mask, ranges) = column_mask_and_ranges(ctx, &remained, column, field_type)?;
         ctx.record_used_item(column.id, false);
         let is_handle = column_is_handle(coll, column);
         let column_stats = coll.histogram_for_estimation(column.unique_id);
-        let column_stats = column_stats.as_ref().map(|stats| crate::read(stats));
+        let column_stats = column_stats.as_ref().map(|stats| &**stats);
         let estimate = get_row_count_by_column_ranges(
             column_stats.as_deref(),
             &ranges,
@@ -327,7 +333,7 @@ pub fn selectivity(
             && (coll.pseudo
                 || coll
                     .index_histogram(index_id)
-                    .is_none_or(|index| crate::read(&index).total_row_count() == 0.0))
+                    .is_none_or(|index| index.total_row_count() == 0.0))
         {
             continue;
         }
@@ -764,7 +770,7 @@ fn covered_mask(exprs: &[Expression], access: &[Expression]) -> i64 {
 /// Go `planutil.IndexColumnLength`: the prefix length for range building; an
 /// explicit length covering the entire column is an unspecified length.
 fn index_column_length(length: i64, column: &Column) -> i64 {
-    let full = column.ret_type.as_ref().map(|ty| i64::from(ty.flen()));
+    let full = column.ret_type.as_deref().map(|ty| i64::from(ty.flen()));
     if length != tidb_ranger::checker::UNSPECIFIED_LENGTH && Some(length) == full {
         return tidb_ranger::checker::UNSPECIFIED_LENGTH;
     }
@@ -819,7 +825,7 @@ pub fn get_row_count_by_index_ranges(
     let valid_columns = index_columns
         .iter()
         .map(|column| column.unique_id)
-        .collect::<Vec<_>>();
+        .collect::<smallvec::SmallVec<[_; 4]>>();
     let main = pins.pin(coll, index_id, Some(&valid_columns));
     let mut recursive_handles = Vec::new();
     for id in coll.index_columns(index_id) {
@@ -843,7 +849,7 @@ pub fn get_row_count_by_index_ranges(
     let virtual_columns = index_columns
         .iter()
         .map(|column| column.virtual_expr.is_some())
-        .collect::<Vec<_>>();
+        .collect::<smallvec::SmallVec<[_; 4]>>();
     let record_position = |position: usize| {
         if let Some(column) = index_columns.get(position) {
             record_column(column.id);
@@ -890,8 +896,8 @@ pub fn adjust_row_count_for_appended_handle_columns(
                 break;
             }
             col_ranges.push(Range {
-                low_val: vec![ran.low_val[dim].clone()].into(),
-                high_val: vec![ran.high_val[dim].clone()].into(),
+                low_val: tidb_ranger::types::RangeBound::one(ran.low_val[dim].clone()),
+                high_val: tidb_ranger::types::RangeBound::one(ran.high_val[dim].clone()),
                 collators: ran.collators.get(dim).cloned().into_iter().collect(),
                 // The exclusion flags of a multi-column range apply to its
                 // last dimension.
@@ -915,11 +921,11 @@ pub fn adjust_row_count_for_appended_handle_columns(
             })
             .collect::<Vec<_>>();
         // Go reads the collator each range carries for the dimension.
-        let Some(collation) = ranges[0].collators.get(dim).cloned().or_else(|| col.ret_type.as_ref().map(|ft| ft.collation())) else {
+        let Some(collation) = ranges[0].collators.get(dim).cloned().or_else(|| col.ret_type.as_deref().map(|ft| ft.collation())) else {
             continue;
         };
         let is_handle = coll.column(col.unique_id).is_some_and(|stats| stats.is_handle);
-        let stats = crate::read(&column_stats);
+        let stats = &*column_stats;
         let Ok(count) = get_row_count_by_column_ranges(
             Some(&stats),
             &column_ranges,
@@ -995,7 +1001,7 @@ pub fn get_selectivity_by_filter(
     let [column] = columns.as_slice() else {
         return Ok(None);
     };
-    let Some(field_type) = column.ret_type.as_ref() else {
+    let Some(field_type) = column.ret_type.as_deref() else {
         return Ok(None);
     };
     // For a "new collation" string column the stats hold sort keys, so the
@@ -1149,7 +1155,7 @@ fn new_sort_key_like_matcher(
         Expression::Column(arg) if arg.unique_id == column.unique_id => {}
         _ => return None,
     }
-    let column_collation = column.ret_type.as_ref()?.collation_name();
+    let column_collation = column.ret_type.as_deref()?.collation_name();
     if function.collation.charset_and_collation().1 != column_collation {
         return None;
     }
@@ -1253,8 +1259,8 @@ enum AvailableStats {
 
 /// [`AvailableStats`] read-locked.
 enum AvailableStatsGuard<'a> {
-    Column(tidb_goruntime::sync::RwLockReadGuard<'a, tidb_stats::column::Column>),
-    Index(tidb_goruntime::sync::RwLockReadGuard<'a, tidb_stats::index::Index>),
+    Column(&'a tidb_stats::column::Column),
+    Index(&'a tidb_stats::index::Index),
 }
 
 /// The parts of the available statistics a filter selectivity reads.
@@ -1267,8 +1273,8 @@ struct FilterStats<'a> {
 impl AvailableStats {
     fn read(&self) -> AvailableStatsGuard<'_> {
         match self {
-            Self::Column(column) => AvailableStatsGuard::Column(crate::read(column)),
-            Self::Index(index) => AvailableStatsGuard::Index(crate::read(index)),
+            Self::Column(column) => AvailableStatsGuard::Column(&**column),
+            Self::Index(index) => AvailableStatsGuard::Index(&**index),
         }
     }
 }
@@ -1318,7 +1324,7 @@ fn find_available_stats_for_col(coll: &HistColl, unique_id: i64) -> Option<Avail
         }
         let index = coll
             .index_histogram(index_id)
-            .filter(|index| crate::read(index).total_row_count() != 0.0)?;
+            .filter(|index| index.total_row_count() != 0.0)?;
         Some(AvailableStats::Index(index))
     })
 }
@@ -1369,7 +1375,7 @@ use tidb_charset::Collation;
 
     fn range(low: Vec<Datum>, high: Vec<Datum>) -> Range {
         Range {
-            collators: vec![Collation::Binary; low.len()],
+            collators: tidb_ranger::types::Collators::from_elem(Collation::Binary, low.len()),
             low_val: low.into(),
             high_val: high.into(),
             low_exclude: false,

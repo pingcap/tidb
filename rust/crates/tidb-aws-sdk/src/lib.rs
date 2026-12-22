@@ -33,25 +33,61 @@ impl ProfileCredentials {
         )
     }
 }
-#[async_trait::async_trait]
-impl reqsign::AwsCredentialLoad for ProfileCredentials {
+impl std::fmt::Debug for ProfileCredentials {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ProfileCredentials")
+    }
+}
+
+impl reqsign_core::ProvideCredential for ProfileCredentials {
+    type Credential = AwsCredential;
+
     /// Go `aws.CredentialsProvider.Retrieve`.
-    async fn load_credential(
+    async fn provide_credential(
         &self,
-        _client: reqwest12::Client,
-    ) -> anyhow::Result<Option<reqsign::AwsCredential>> {
-        let credentials = self
-            .0
-            .provide_credentials()
-            .await
-            .map_err(|_| anyhow::anyhow!("cannot load S3 profile credentials"))?;
-        Ok(Some(reqsign::AwsCredential {
+        _ctx: &reqsign_core::Context,
+    ) -> reqsign_core::Result<Option<AwsCredential>> {
+        let credentials = self.0.provide_credentials().await.map_err(|_| {
+            reqsign_core::Error::credential_invalid("cannot load S3 profile credentials")
+        })?;
+        Ok(Some(AwsCredential {
             access_key_id: credentials.access_key_id().to_owned(),
             secret_access_key: credentials.secret_access_key().to_owned(),
             session_token: credentials.session_token().map(str::to_owned),
-            expires_in: credentials.expiry().map(chrono::DateTime::from),
+            expires_in: credentials.expiry().and_then(|expiry| {
+                let seconds = expiry.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+                reqsign_core::time::Timestamp::from_second(i64::try_from(seconds).ok()?).ok()
+            }),
         }))
     }
+}
+
+/// The AWS credentials requests are signed with.
+pub type AwsCredential = reqsign_aws_v4::Credential;
+
+/// Go `config.LoadDefaultConfig`'s `BaseEndpoint`: `AWS_ENDPOINT_URL`, else
+/// the profile's `endpoint_url`.
+pub async fn configured_endpoint_url() -> Option<String> {
+    aws_config::default_provider::endpoint_url::endpoint_url_provider(
+        &aws_config::provider_config::ProviderConfig::default(),
+    )
+    .await
+}
+
+/// One AWS credential source shared by everything that signs for a storage
+/// (`opendal` and the hand-made requests), so all sign with the same source.
+pub type SharedAwsCredentials =
+    std::sync::Arc<dyn reqsign_core::ProvideCredentialDyn<Credential = AwsCredential>>;
+
+/// The signing context reqsign's providers and signers run in: HTTP through
+/// `client`, files through Tokio, the process environment, and RustCrypto.
+#[must_use]
+pub fn signing_context(client: reqwest::Client) -> reqsign_core::Context {
+    reqsign_core::Context::new()
+        .with_http_send(reqsign_http_send_reqwest::ReqwestHttpSend::new(client))
+        .with_file_read(reqsign_file_read_tokio::TokioFileRead)
+        .with_env(reqsign_core::OsEnv)
+        .with_crypto(reqsign_crypto_rustcrypto::RustCryptoProvider::new())
 }
 
 impl ProfileCredentials {

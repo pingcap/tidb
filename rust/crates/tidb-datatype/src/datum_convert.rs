@@ -65,7 +65,7 @@ impl Datum {
         target: &FieldType,
         flags: ConversionFlags,
     ) -> Result<Converted<Self>, DatumValueError> {
-        self.convert_to_in(target, flags, &SessionTimeZone::utc())
+        self.convert_to_in(target, flags, SessionTimeZone::utc_ref())
     }
 
     /// Go `Datum.ConvertTo(ctx, target)` with the statement's own
@@ -1942,7 +1942,7 @@ mod tests {
         );
         let field = FieldType::new(FieldTypeCode::Datetime).with_decimal(3);
         let parsed = Datum::new_string_datum("150101.a")
-            .convert_to_in_context(&field, &ctx, &SessionTimeZone::utc())
+            .convert_to_in_context(&field, &ctx, SessionTimeZone::utc_ref())
             .unwrap();
         assert_eq!(
             parsed.value.sql_string().unwrap(),
@@ -1955,7 +1955,7 @@ mod tests {
             "Truncated incorrect datetime value: '150101.a'"
         );
         let overflow = Datum::UInt(u64::MAX)
-            .convert_to_in_context(&field, &ctx, &SessionTimeZone::utc())
+            .convert_to_in_context(&field, &ctx, SessionTimeZone::utc_ref())
             .unwrap();
         assert_eq!(overflow.value.sql_string().unwrap(), "0000-00-00");
         assert_eq!(
@@ -2007,7 +2007,7 @@ mod tests {
             .convert_to_in_context(
                 &FieldType::new(FieldTypeCode::Timestamp),
                 &crate::ConversionContext::strict(),
-                &SessionTimeZone::utc(),
+                SessionTimeZone::utc_ref(),
             )
             .unwrap();
         assert_eq!(result.value.sql_string().unwrap(), "1960-01-01 12:34:56");
@@ -2167,7 +2167,7 @@ mod tests {
     fn session_now_lands_on_the_zones_own_calendar_day() {
         let at = |name: &str, offset_secs: i32| {
             session_now(&SessionTimeZone::Fixed {
-                name: name.to_owned(),
+                name: name.to_owned().into(),
                 offset_secs,
             })
             .date_naive()
@@ -2180,7 +2180,7 @@ mod tests {
         let year = FieldType::new(FieldTypeCode::Year);
         let time = Datum::new_duration(MySqlDuration::new(0, 20, 12, 0, 0).unwrap());
         let zone = SessionTimeZone::Fixed {
-            name: "+05:30".to_owned(),
+            name: "+05:30".into(),
             offset_secs: 5 * 3600 + 1800,
         };
 

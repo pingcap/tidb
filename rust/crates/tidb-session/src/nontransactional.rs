@@ -355,6 +355,7 @@ impl Session {
             shard_column_info.as_ref(),
             &table_sources,
         )?;
+        self.check_masked_shard_column(&table_name, shard_column_info.as_ref())?;
 
         let max_chunk_size = self.max_chunk_size_for_non_transactional_dml();
         if stmt.dry_run == BatchDmlDryRun::Query {
@@ -474,17 +475,13 @@ impl Session {
         if self.session_bool("tidb_enable_batch_dml", false)
             && dml_batch_size > 0
             && (self.session_bool("tidb_batch_delete", false)
-                || self.session_bool("tidb_batch_insert", false))
+                || self.vars.batch_insert())
         {
             return Err(plain_error(
                 "can't run non-transactional DML with batch-dml",
             ));
         }
-        if self
-            .vars
-            .system_value("tidb_read_consistency")
-            .is_ok_and(|value| value.eq_ignore_ascii_case("weak"))
-        {
+        if self.vars.read_consistency_is_weak() {
             return Err(plain_error(
                 "can't run non-transactional under weak read consistency",
             ));
@@ -509,17 +506,13 @@ impl Session {
             BatchDml::Delete(delete) => {
                 check_read_clauses(delete.limit.is_some(), !delete.order_by.is_empty())?;
                 // Go `session_metrics.NonTransactionalDeleteCount.Inc()`.
-                tidb_metrics::session::NON_TRANSACTIONAL_DML_COUNT
-                    .with_label_values(&["delete"])
-                    .inc();
+                crate::session_metrics::NON_TRANSACTIONAL_DELETE_COUNT.inc();
                 Ok(())
             }
             BatchDml::Update(update) => {
                 check_read_clauses(update.limit.is_some(), !update.order_by.is_empty())?;
                 // Go `session_metrics.NonTransactionalUpdateCount.Inc()`.
-                tidb_metrics::session::NON_TRANSACTIONAL_DML_COUNT
-                    .with_label_values(&["update"])
-                    .inc();
+                crate::session_metrics::NON_TRANSACTIONAL_UPDATE_COUNT.inc();
                 Ok(())
             }
             BatchDml::Insert(insert) => {
@@ -538,12 +531,55 @@ impl Session {
                 }
                 check_read_clauses(select.limit.is_some(), !select.order_by.is_empty())?;
                 // Go `session_metrics.NonTransactionalInsertCount.Inc()`.
-                tidb_metrics::session::NON_TRANSACTIONAL_DML_COUNT
-                    .with_label_values(&["insert"])
-                    .inc();
+                crate::session_metrics::NON_TRANSACTIONAL_INSERT_COUNT.inc();
                 Ok(())
             }
         }
+    }
+
+    /// Go `HandleNonTransactionalDML`: "The shard boundaries are read by a
+    /// SELECT of this session and then used as predicates on the stored
+    /// values. Masked boundaries would match other rows, or none, while every
+    /// job still reports success. A user who cannot select the shard column
+    /// must not learn from this check that it has a policy: the boundary
+    /// SELECT reports the privilege error."
+    fn check_masked_shard_column(
+        &mut self,
+        table_name: &TableSource,
+        shard_column_info: Option<&ShardColumnInfo>,
+    ) -> Result<(), DriverError> {
+        let Some(shard_column) = shard_column_info else {
+            return Ok(());
+        };
+        let schema = if table_name.schema.is_empty() {
+            self.current_database().to_owned()
+        } else {
+            table_name.schema.clone()
+        };
+        let column = lower(&shard_column.name);
+        if !self.has_column_privilege(&lower(&schema), &lower(&table_name.name), &column, tidb_mysql::SelectPriv) {
+            return Ok(());
+        }
+        let tbl_info = self.non_transactional_table(&schema, &table_name.name)?.meta();
+        let Some(col_info) = tbl_info
+            .read()
+            .columns
+            .iter_deref()
+            .find(|col| col.read().name.lowercase() == column)
+        else {
+            return Ok(());
+        };
+        let ctx = tidb_executor::stmt_ctx_build::ResetContextOfStmt::statement_context(self, false);
+        let unmasked = self.with_catalog_mut(|catalog| {
+            tidb_planner::can_read_unmasked_column(catalog, &ctx, &tbl_info, &col_info)
+                .map_err(tidb_executor::driver::planner_error_to_driver)
+        })?;
+        if unmasked {
+            return Ok(());
+        }
+        Err(DriverError::Mysql(tidb_terror::MysqlError::unknown(format!(
+            "Non-transactional DML, shard column {column} is masked for the current user by a masking policy. Please specify another shard column"
+        ))))
     }
 
     /// Go `checkConstraintWithShardColumn`: in an UPDATE (or an INSERT's ON

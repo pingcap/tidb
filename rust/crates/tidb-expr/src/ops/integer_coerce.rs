@@ -254,7 +254,6 @@ pub(super) fn integer_add(a: Integer, b: Integer) -> Result<Datum, EvalError> {
 /// `true` when `a - b` overflows the result type. `a`/`b` are the operands
 /// reinterpreted as `i64` (Go passes the raw `int64` bits), and
 /// `force_signed` is `NO_UNSIGNED_SUBTRACTION`.
-#[inline]
 pub(crate) fn minus_overflows(
     lhs_unsigned: bool,
     rhs_unsigned: bool,

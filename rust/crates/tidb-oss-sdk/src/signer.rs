@@ -1,6 +1,6 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go OSS SDK `signer.SignerV4`, used by `ossstore.NewOSSStorage`.
-use hmac::Mac;
+use hmac::{KeyInit as _, Mac};
 use sha2::Digest;
 /// Go `signer.escapePath`: URI encoding retains separators; query encoding does not.
 fn escape(value: &str, separator: bool) -> String {
@@ -23,7 +23,7 @@ pub fn sign(
     bucket: &str,
     key: &str,
     region: &str,
-    cred: &reqsign::AliyunCredential,
+    cred: &crate::credentials::Credential,
     expires: Option<std::time::Duration>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<(), ()> {
@@ -149,7 +149,7 @@ pub fn sign(
 mod tests {
     use super::*;
     /// Go `SignerV4.Sign`: deterministic credentials and request test fixture.
-    fn fixture(token: bool) -> (url::Url, http::HeaderMap, reqsign::AliyunCredential) {
+    fn fixture(token: bool) -> (url::Url, http::HeaderMap, crate::credentials::Credential) {
         let mut url = url::Url::parse("http://bucket.oss-cn-hangzhou.aliyuncs.com").unwrap();
         url.query_pairs_mut().extend_pairs([
             ("param1", "value1"),
@@ -169,7 +169,7 @@ mod tests {
         ] {
             headers.insert(name, value.parse().unwrap());
         }
-        let cred = reqsign::AliyunCredential {
+        let cred = crate::credentials::Credential {
             access_key_id: "ak".into(),
             access_key_secret: "sk".into(),
             security_token: token.then(|| "token".into()),

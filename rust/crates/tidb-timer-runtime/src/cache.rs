@@ -456,7 +456,6 @@ impl TimersCache {
         self.resort_with_index(timer_id, self.items[timer_id].sort_index, None);
     }
 
-    #[inline]
     fn resort_with_index(
         &mut self,
         timer_id: &str,
@@ -538,7 +537,6 @@ impl TimersCache {
             .map(|index| start + index)
     }
 
-    #[inline]
     fn resort_at(
         &mut self,
         timer_id: &str,

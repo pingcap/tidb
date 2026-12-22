@@ -39,6 +39,7 @@ pub const ENABLE_ADAPTIVE_LIMIT_SCAN: &str = "tidb_enable_adaptive_limit_scan";
 pub const ANALYZE_SAMPLED_NDV_THRESHOLD: &str = "tidb_analyze_sampled_ndv_threshold";
 /// System variable controlling pessimistic fair locking.
 pub const PESSIMISTIC_TRANSACTION_FAIR_LOCKING: &str = "tidb_pessimistic_txn_fair_locking";
+/// Go `TiDBRedactLog`.
 pub const REDACT_LOG: &str = "tidb_redact_log";
 
 /// Source facts used to select a dynamic system-variable initial value.

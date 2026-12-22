@@ -155,6 +155,8 @@ const DISALLOWED_FUNCTIONS: &[&str] = &[
     "version",
 ];
 
+/// Whether `name` may not appear in a generated column (Go
+/// `expression.IllegalFunctions4GeneratedColumns`).
 pub fn is_disallowed_generated_function(name: &str) -> bool {
     DISALLOWED_FUNCTIONS
         .iter()

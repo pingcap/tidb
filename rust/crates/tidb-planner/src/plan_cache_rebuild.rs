@@ -30,7 +30,7 @@
 
 use std::fmt;
 use tidb_planner_core_operator_physicalop::range_rebuild::{
-    PointConstantsRebuild, PointRangeRebuild,
+    PointConstantsRebuild, PointKeyConstant, PointRangeRebuild,
 };
 use tidb_sessionctx::StmtContext;
 
@@ -449,7 +449,7 @@ fn bind_plan_expressions(
     plan: &mut PhysicalPlan,
     context: &CachedPlanRebuildContext<'_>,
 ) -> Result<(), PlanCacheRebuildError> {
-    match plan {
+    match &mut *plan {
         PhysicalPlan::ShuffleReceiver(_) => {}
         PhysicalPlan::ExchangeReceiver(_) => {}
         PhysicalPlan::Shuffle(shuffle) => {
@@ -491,13 +491,7 @@ fn bind_plan_expressions(
                 bind_conditions(level, context)?;
             }
         }
-        PhysicalPlan::IndexJoin(join)
-        | PhysicalPlan::IndexHashJoin(
-            tidb_planner_core_operator_physicalop::PhysicalIndexHashJoin {
-                physical_index_join: join,
-                ..
-            },
-        ) => {
+        index_join_node @ (PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_)) => { let Some(join) = index_join_node.index_join_mut() else { unreachable!("an index join arm") };
             bind_conditions(&mut join.left_conditions, context)?;
             bind_conditions(&mut join.right_conditions, context)?;
             bind_conditions(&mut join.other_conditions, context)?;
@@ -520,16 +514,16 @@ fn bind_plan_expressions(
                 bind_expression(&mut item.expr, context)?;
             }
         }
-        PhysicalPlan::HashAgg(aggregation) => bind_aggregate_expressions(
+        PhysicalPlan::HashAgg(aggregation) => { let aggregation = &mut **aggregation; bind_aggregate_expressions(
             &mut aggregation.agg_funcs,
             &mut aggregation.group_by_items,
             context,
-        )?,
-        PhysicalPlan::StreamAgg(aggregation) => bind_aggregate_expressions(
+        )? },
+        PhysicalPlan::StreamAgg(aggregation) => { let aggregation = &mut **aggregation; bind_aggregate_expressions(
             &mut aggregation.agg_funcs,
             &mut aggregation.group_by_items,
             context,
-        )?,
+        )? },
         // Go `rebuildRange` rebuilds an Update or Delete through its
         // `SelectPlan` only (below): the assignments are evaluated when the
         // update runs, reading this execute's parameters (`Constant.Eval`),
@@ -601,15 +595,16 @@ fn rebuild_table_scan(
     context: &CachedPlanRebuildContext<'_>,
 ) -> Result<(), PlanCacheRebuildError> {
     let plan_id = scan.base.base.id();
+    // Read through Go's shared pointer: the rebuild only reads the table's
+    // metadata, which every execute would otherwise copy whole.
     let table = scan
         .table
-        .as_ref()
+        .clone()
         .ok_or(PlanCacheRebuildError::InvalidMetadata {
             plan_id,
             detail: "table scan has no table",
-        })?
-        .read()
-        .clone();
+        })?;
+    let table = table.read();
     bind_conditions(&mut scan.access_condition, context)?;
     let schema_columns = scan
         .base
@@ -642,7 +637,7 @@ fn rebuild_table_scan(
                 // In 'hasPrefix' function from 'util/ranger/ranger.go' file,
                 // we use 'columnLength == types.UnspecifiedLength' to check whether we have prefix index.
                 if col_info.length != tidb_datatype::UNSPECIFIED_LENGTH
-                    && Some(col_info.length) == pk_col.ret_type.as_ref().map(|ty| ty.flen())
+                    && Some(col_info.length) == pk_col.ret_type.as_deref().map(|ty| ty.flen())
                 {
                     pk_cols_len.push(tidb_datatype::UNSPECIFIED_LENGTH);
                 } else {
@@ -657,7 +652,7 @@ fn rebuild_table_scan(
                     "fail to build ranges, cannot get the primary key column".to_owned(),
                 ));
             }
-            scan.ranges = tidb_ranger::points::full_range();
+            scan.ranges = tidb_ranger::points::full_range().into();
         } else {
             let result = tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
                 &scan.access_condition,
@@ -679,7 +674,7 @@ fn rebuild_table_scan(
             ) {
                 return Err(PlanCacheRebuildError::UnsafeRange { plan_id });
             }
-            scan.ranges = result.ranges;
+            scan.ranges = result.ranges.into();
         }
     } else {
         let pk_col = table
@@ -721,14 +716,14 @@ fn rebuild_table_scan(
             ) {
                 return Err(PlanCacheRebuildError::UnsafeRange { plan_id });
             }
-            scan.ranges = result.ranges;
+            scan.ranges = result.ranges.into();
         } else {
             if !scan.access_condition.is_empty() {
                 return Err(PlanCacheRebuildError::RangeBuild(
                     "fail to build ranges, cannot get the primary key column".to_owned(),
                 ));
             }
-            scan.ranges = tidb_ranger::points::full_int_range(false);
+            scan.ranges = tidb_ranger::points::full_int_range(false).into();
         }
     }
     // Rebuild GroupedRanges if GroupByColIdxs is set
@@ -746,7 +741,7 @@ fn rebuild_index_scan(
     if scan.idx_cols.is_empty() {
         // the original range is already a full-range.
         if has_full_range(&scan.ranges, false) {
-            scan.ranges = tidb_ranger::points::full_range();
+            scan.ranges = tidb_ranger::points::full_range().into();
             return Ok(());
         }
         return Err(PlanCacheRebuildError::RangeBuild(
@@ -776,7 +771,7 @@ fn rebuild_index_scan(
             plan_id: scan.base.base.id(),
         });
     }
-    scan.ranges = result.ranges;
+    scan.ranges = result.ranges.into();
     // Rebuild GroupedRanges if GroupByColIdxs is set
     scan.grouped_ranges =
         crate::find_best_task::dispatch::grouped_ranges(&scan.ranges, &scan.group_by_col_idxs)
@@ -795,8 +790,7 @@ fn rebuild_point_ranges(
     if let PointRangeRebuild::Constants(constants) = rebuild {
         // A batch may read fewer distinct keys than it planned; Go keeps the
         // repeats in the plan and its executor reads each key once.
-        *ranges = rebuild_point_constants(constants, plan_id, context)?;
-        return Ok(());
+        return rebuild_point_constants_into(constants, plan_id, context, ranges);
     }
     let original = ranges.clone();
     let rebuilt = match rebuild {
@@ -935,14 +929,14 @@ fn update_inner_scan_ranges(
 ) -> bool {
     match plan {
         PhysicalPlan::TableScan(scan) => {
-            scan.ranges = ranges.clone();
+            scan.ranges = ranges.clone().into();
             if let Some(range_info) = range_info {
                 scan.range_info = range_info.to_owned();
             }
             true
         }
         PhysicalPlan::IndexScan(scan) => {
-            scan.ranges = ranges.clone();
+            scan.ranges = ranges.clone().into();
             if let Some(range_info) = range_info {
                 scan.range_info = range_info.to_owned();
             }
@@ -1018,7 +1012,7 @@ pub fn rebuild_ranges_for_cached_plan(
     context: &CachedPlanRebuildContext<'_>,
 ) -> Result<(), PlanCacheRebuildError> {
     bind_plan_expressions(plan, context)?;
-    match plan {
+    match &mut *plan {
         PhysicalPlan::CTE(cte) => {
             rebuild_ranges_for_cached_plan(cte.seed_plan.as_mut(), context)?;
             if let Some(recursive) = cte.recur_plan.as_deref_mut() {
@@ -1048,13 +1042,7 @@ pub fn rebuild_ranges_for_cached_plan(
                 bind_subtree_expressions(table_plan, context)?;
             }
         }
-        PhysicalPlan::IndexJoin(join)
-        | PhysicalPlan::IndexHashJoin(
-            tidb_planner_core_operator_physicalop::PhysicalIndexHashJoin {
-                physical_index_join: join,
-                ..
-            },
-        ) => {
+        index_join_node @ (PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_)) => { let Some(join) = index_join_node.index_join_mut() else { unreachable!("an index join arm") };
             let plan_id = join.base.base.id();
             if let Some(rebuild) = join.range_rebuild.as_mut() {
                 // Go `rebuildRange`: `updateRange(innerPlan, x.Ranges.Range(),
@@ -1082,7 +1070,7 @@ pub fn rebuild_ranges_for_cached_plan(
                 }
             }
         }
-        PhysicalPlan::PointGet(point) => {
+        PhysicalPlan::PointGet(point) => { let point = &mut **point;
             let plan_id = point.base.base.id();
             let Some(rebuild) = point.range_rebuild.as_mut() else {
                 return Ok(());
@@ -1096,7 +1084,7 @@ pub fn rebuild_ranges_for_cached_plan(
                 &mut None,
             )?;
         }
-        PhysicalPlan::BatchPointGet(batch) => {
+        PhysicalPlan::BatchPointGet(batch) => { let batch = &mut **batch;
             let plan_id = batch.base.base.id();
             let expected_count = batch.ranges.len();
             let Some(rebuild) = batch.range_rebuild.as_mut() else {
@@ -1195,6 +1183,80 @@ impl RebuildPlanForCache for PhysicalPlan {
 
 /// Go `convertConstant2Datum` over every parameter part, giving the
 /// closed point ranges this execution reads.
+/// Go `rebuildRange`'s `PointGetPlan` case: the key the execute's
+/// parameters name, written over the plan's own ranges (Go sets `x.Handle`
+/// / `x.IndexValues` in place). The ranges are only ever this rebuild's
+/// output, so a plan whose ranges already have the constants' shape is
+/// rewritten without building any; a batch that may drop repeated keys is
+/// built afresh.
+fn rebuild_point_constants_into(
+    constants: &PointConstantsRebuild,
+    plan_id: i32,
+    context: &CachedPlanRebuildContext<'_>,
+    ranges: &mut Ranges,
+) -> Result<(), PlanCacheRebuildError> {
+    let in_place = !(constants.handle_batch && constants.rows.len() > 1)
+        && ranges.len() == constants.rows.len()
+        && ranges.iter().zip(&constants.rows).all(|(range, row)| {
+            range.low_val.len() == row.len() && range.high_val.len() == row.len() && range.collators.len() == row.len()
+        });
+    if !in_place {
+        *ranges = rebuild_point_constants(constants, plan_id, context)?;
+        return Ok(());
+    }
+    for (range, row) in ranges.iter_mut().zip(&constants.rows) {
+        check_point_row(row, constants, plan_id)?;
+        for (column, (part, field_type)) in row.iter().zip(&constants.field_types).enumerate() {
+            let value = point_key_part(part, field_type, constants, row.len(), context)?;
+            range.high_val[column] = value.clone();
+            range.low_val[column] = value;
+        }
+        range.collators.fill(tidb_charset::Collation::Binary);
+        range.low_exclude = false;
+        range.high_exclude = false;
+    }
+    Ok(())
+}
+
+fn check_point_row(
+    row: &[PointKeyConstant],
+    constants: &PointConstantsRebuild,
+    plan_id: i32,
+) -> Result<(), PlanCacheRebuildError> {
+    if row.len() != constants.field_types.len() {
+        return Err(PlanCacheRebuildError::InvalidMetadata {
+            plan_id,
+            detail: "point key constants and their column types must be aligned",
+        });
+    }
+    Ok(())
+}
+
+/// One column of a point key: the plan's constant, or the parameter its
+/// marker names converted to the column's type (a batch's unsigned handle
+/// read as the signed handle it encodes).
+fn point_key_part(
+    part: &PointKeyConstant,
+    field_type: &tidb_parser_types::field_type::FieldType,
+    constants: &PointConstantsRebuild,
+    row_len: usize,
+    context: &CachedPlanRebuildContext<'_>,
+) -> Result<Datum, PlanCacheRebuildError> {
+    let Some(order) = part.marker else {
+        return Ok(part.value.clone());
+    };
+    let parameter = context
+        .parameters
+        .get(order)
+        .ok_or(PlanCacheRebuildError::MissingParameter(order as i64))?;
+    let value = crate::point_get_value::point_get_value(field_type, parameter)
+        .ok_or(PlanCacheRebuildError::ConstantChanged)?;
+    Ok(match (constants.handle_batch, value) {
+        (true, Datum::UInt(handle)) if row_len == 1 => Datum::Int(handle as i64),
+        (_, value) => value,
+    })
+}
+
 fn rebuild_point_constants(
     constants: &PointConstantsRebuild,
     plan_id: i32,
@@ -1202,28 +1264,10 @@ fn rebuild_point_constants(
 ) -> Result<Ranges, PlanCacheRebuildError> {
     let mut keys: Vec<Vec<Datum>> = Vec::with_capacity(constants.rows.len());
     for row in &constants.rows {
-        if row.len() != constants.field_types.len() {
-            return Err(PlanCacheRebuildError::InvalidMetadata {
-                plan_id,
-                detail: "point key constants and their column types must be aligned",
-            });
-        }
+        check_point_row(row, constants, plan_id)?;
         let mut key = Vec::with_capacity(row.len());
         for (part, field_type) in row.iter().zip(&constants.field_types) {
-            let Some(order) = part.marker else {
-                key.push(part.value.clone());
-                continue;
-            };
-            let parameter = context
-                .parameters
-                .get(order)
-                .ok_or(PlanCacheRebuildError::MissingParameter(order as i64))?;
-            let value = crate::point_get_value::point_get_value(field_type, parameter)
-                .ok_or(PlanCacheRebuildError::ConstantChanged)?;
-            key.push(match (constants.handle_batch, value) {
-                (true, Datum::UInt(handle)) if row.len() == 1 => Datum::Int(handle as i64),
-                (_, value) => value,
-            });
+            key.push(point_key_part(part, field_type, constants, row.len(), context)?);
         }
         if constants.handle_batch && keys.contains(&key) {
             continue;
@@ -1233,7 +1277,7 @@ fn rebuild_point_constants(
     Ok(keys
         .into_iter()
         .map(|values| tidb_ranger::types::Range {
-            collators: vec![tidb_charset::Collation::Binary; values.len()],
+            collators: tidb_ranger::types::Collators::from_elem(tidb_charset::Collation::Binary, values.len()),
             low_val: values.clone().into(),
             high_val: values.into(),
             low_exclude: false,

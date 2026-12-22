@@ -42,7 +42,6 @@ use tidb_model::index::IndexInfo;
 use tidb_model::table_info::TableInfo;
 use tidb_model::SchemaState;
 
-use tidb_infoschema::cluster_catalog::PagedMetaSnapshot;
 
 
 use tidb_stats_handle_storage::cluster_stats_load::{ClusterStatsItem, ClusterTableStats};
@@ -162,9 +161,6 @@ fn report_from_analyzed(
     }
 }
 
-/// Go `IndexInfo.IsColumnarIndex`: a vector, inverted or full-text index,
-/// which ANALYZE skips with a warning.
-#[must_use]
 /// Go's `indexStateAnalyzable`: for an index in state public, we can always
 /// analyze it for internal analyze session; for an index in state
 /// WriteReorg, we can only analyze it under `EnableDDLAnalyzeExecOpt`.
@@ -174,6 +170,9 @@ pub fn index_state_analyzable(index: &IndexInfo, enable_ddl_analyze_exec_opt: bo
         || (index.state == SchemaState::WRITE_REORGANIZATION && enable_ddl_analyze_exec_opt)
 }
 
+/// Go `IndexInfo.IsColumnarIndex`: a vector, inverted or full-text index,
+/// which ANALYZE skips with a warning.
+#[must_use]
 pub fn is_columnar_index(index: &IndexInfo) -> bool {
     index.vector_info.is_some() || index.inverted_info.is_some() || index.full_text_info.is_some()
 }
@@ -183,7 +182,7 @@ pub fn is_columnar_index(index: &IndexInfo) -> bool {
 /// multi-valued one. The keys are summarized by the store through
 /// `AnalyzeIndexReq` (Go `analyzeIndexPushdown`).
 pub(crate) fn analyze_independent_index_with_progress<S>(
-    opener: &tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>,
+    opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
     physical_id: i64,
     index: &IndexInfo,
     statement: &AnalyzeStatement,
@@ -608,7 +607,7 @@ mod tests {
         for (hours, expected) in [(0, 10), (5, 15), (-8, 2)] {
             let context = crate::StmtContext::for_query().with_time_zone(
                 tidb_datatype::SessionTimeZone::Fixed {
-                    name: String::new(),
+                    name: String::new().into(),
                     offset_secs: hours * 3600,
                 },
             );

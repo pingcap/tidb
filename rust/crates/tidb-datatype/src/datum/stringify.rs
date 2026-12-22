@@ -424,7 +424,6 @@ pub fn is_printable(value: &[u8]) -> bool {
         || simdutf8::basic::from_utf8(value).is_ok_and(|text| !text.chars().any(char::is_control))
 }
 
-#[inline]
 fn truncate_diagnostic_bytes(value: Cow<'_, [u8]>) -> Cow<'_, [u8]> {
     const MAX_LEN: usize = 64;
     if value.len() <= MAX_LEN {

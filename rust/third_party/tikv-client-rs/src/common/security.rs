@@ -7,13 +7,18 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use regex::Regex;
-use tonic::transport::Channel;
+use tonic::transport::Channel as TonicChannel;
 use tonic::transport::ClientTlsConfig;
 use tonic::transport::Identity;
 use tonic::transport::{Certificate, Endpoint};
 
+use crate::go::transport::Channel;
 use crate::internal_err;
 use crate::Result;
+
+/// grpc-go's `minConnectTimeout`: how long one dial may take when the caller
+/// sets no deadline of its own.
+pub(crate) const GRPC_MIN_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 lazy_static::lazy_static! {
     static ref SCHEME_REG: Regex = Regex::new(r"^\s*(https?://)").unwrap();
@@ -81,18 +86,34 @@ impl SecurityManager {
         })
     }
 
-    pub(crate) fn tls_configured(&self) -> bool {
+    pub fn tls_configured(&self) -> bool {
         self.ca_path.is_some()
     }
 
     /// The CA, certificate and private-key PEM paths, for HTTP clients that
     /// build their own TLS connector from the same configuration.
-    pub(crate) fn tls_paths(&self) -> (Option<&Path>, Option<&Path>, Option<&Path>) {
+    pub fn tls_paths(&self) -> (Option<&Path>, Option<&Path>, Option<&Path>) {
         (
             self.ca_path.as_deref(),
             self.cert_path.as_deref(),
             self.key_path.as_deref(),
         )
+    }
+
+    pub(crate) async fn store_origin(
+        &self,
+        address: &str,
+    ) -> Result<(tonic::codegen::http::Uri, Option<crate::go::transport::Tls>)> {
+        let address = SCHEME_REG.replace(address, "");
+        if self.tls_configured() {
+            let (ca, identity) = self.load_tls_materials().await?;
+            Ok((
+                format!("https://{address}").parse()?,
+                Some(crate::go::transport::Tls { ca, identity }),
+            ))
+        } else {
+            Ok((format!("http://{address}").parse()?, None))
+        }
     }
 
     /// Connect to gRPC server using TLS connection. If TLS is not configured, use normal connection.
@@ -177,6 +198,19 @@ impl SecurityManager {
     where
         Factory: FnOnce(Channel) -> Client,
     {
+        if let Some(transport) = crate::go::transport::shared() {
+            let settings = self
+                .transport_settings(
+                    addr,
+                    keepalive_time,
+                    keepalive_timeout,
+                    initial_stream_window_size,
+                    initial_connection_window_size,
+                    connect_timeout.unwrap_or(GRPC_MIN_CONNECT_TIMEOUT),
+                )
+                .await?;
+            return Ok(factory((transport.connect)(settings).await?));
+        }
         let mut channel = self
             .channel_endpoint(
                 addr,
@@ -189,8 +223,31 @@ impl SecurityManager {
         if let Some(connect_timeout) = connect_timeout {
             channel = channel.connect_timeout(connect_timeout);
         }
-        let channel = channel.executor(crate::go::LocalExecutor);
-        Ok(factory(channel.connect().await?))
+        let channel = channel.executor(crate::go::LocalExecutor).connect().await?;
+        Ok(factory(channel.into()))
+    }
+
+    /// The embedder's settings for a connection to `addr`: its origin and
+    /// TLS material, keepalive, flow-control windows and dial deadline.
+    pub(crate) async fn transport_settings(
+        &self,
+        addr: &str,
+        keepalive_time: Duration,
+        keepalive_timeout: Duration,
+        initial_stream_window_size: Option<u32>,
+        initial_connection_window_size: Option<u32>,
+        dial_timeout: Duration,
+    ) -> Result<crate::go::transport::Settings> {
+        let (origin, tls) = self.store_origin(addr).await?;
+        Ok(crate::go::transport::Settings {
+            origin,
+            tls,
+            keepalive: keepalive_time,
+            keepalive_timeout,
+            stream_window: initial_stream_window_size,
+            connection_window: initial_connection_window_size,
+            dial_timeout,
+        })
     }
 
     /// Build the same verified transport settings without initiating I/O.
@@ -262,7 +319,7 @@ impl SecurityManager {
         let cert_path = self.cert_path.clone();
         let key_path = self.key_path.clone();
 
-        let materials = tokio::task::spawn_blocking(move || -> Result<_> {
+        let read = move || -> Result<_> {
             let identity = match (cert_path, key_path) {
                 (Some(cert), Some(key)) => Some((
                     load_pem_file("certificate", &cert)?,
@@ -271,9 +328,14 @@ impl SecurityManager {
                 _ => None,
             };
             Ok((load_pem_file("ca", &ca_path)?, identity))
-        })
-        .await??;
-        Ok(materials)
+        };
+        // An embedder's goroutine reads the files in place, as Go's
+        // `ToTLSConfig` does; the standalone client keeps them off its
+        // runtime's workers.
+        if crate::go::transport::shared().is_some() {
+            return read();
+        }
+        tokio::runtime::Handle::current().spawn_blocking(read).await?
     }
 
     async fn default_channel(
@@ -302,7 +364,7 @@ impl SecurityManager {
         initial_stream_window_size: Option<u32>,
         initial_connection_window_size: Option<u32>,
     ) -> Result<Endpoint> {
-        let endpoint = Channel::from_shared(addr)?
+        let endpoint = TonicChannel::from_shared(addr)?
             .tcp_nodelay(true)
             .http2_keep_alive_interval(keepalive_time)
             .keep_alive_timeout(keepalive_timeout)

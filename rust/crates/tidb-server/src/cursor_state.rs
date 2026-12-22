@@ -687,7 +687,7 @@ mod tests {
         assert_eq!(current.value(), 0);
         let fields = vec![FieldType::new(FieldTypeCode::LongLong)];
         let source = CountingRows {
-            current_tso: current,
+            current_tso: current.clone(),
             start_ts: 876543210,
             fields: select_fields(&[("v".to_owned(), fields[0].clone())]),
             rows: (0..4).map(|value| vec![Datum::Int(value)]).collect(),

@@ -92,6 +92,26 @@ impl crate::Visitable for GrantRoleStmt {
         let _ = users;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { roles, users } = self;
+        for value in roles.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        for value in users.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        let _ = roles;
+        let _ = users;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for RevokeRoleStmt {
@@ -107,6 +127,26 @@ impl crate::Visitable for RevokeRoleStmt {
         }
         for value in users.iter_mut() {
             if !crate::Visitable::accept(value, visitor) {
+                return false;
+            }
+        }
+        let _ = roles;
+        let _ = users;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { roles, users } = self;
+        for value in roles.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        for value in users.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
                 return false;
             }
         }

@@ -101,6 +101,21 @@ fn with_retry_joins_errors() {
     assert_eq!(new_aggressive_pd_backoff_strategy().remaining_attempts(), r["remaining"].as_i64().unwrap() as i32);
 }
 
+#[test]
+fn backoff_does_not_overflow_on_many_retries() {
+    let mut bo = new_backoff_retry_all_error_strategy(1800, Duration::from_millis(500), Duration::from_secs(2));
+    let err = errors::errorf("pd returns error during batch scattering");
+    for i in 0..100 {
+        let d = bo.next_backoff(&err);
+        if i == 0 {
+            assert_eq!(d, Duration::from_secs(1));
+        } else {
+            assert_eq!(d, Duration::from_secs(2));
+        }
+    }
+    assert_eq!(bo.remaining_attempts(), 1700);
+}
+
 /// Go `HandleBackupError`, one error context through every case.
 #[test]
 fn handle_backup_error_matches_go() {

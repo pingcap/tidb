@@ -17,9 +17,8 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use prost::Message;
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::task::JoinHandle;
 use tonic::codegen::http::uri::PathAndQuery;
-use tonic::transport::Channel;
+use crate::go::transport::Channel;
 use tonic::Request as TonicRequest;
 use tonic_prost::ProstCodec;
 
@@ -590,7 +589,7 @@ pub(crate) struct StoreRuntime<PdC: PdClient = PdRpcClient> {
     compatible_loader: AsyncMutex<Option<Arc<dyn SafePointKv>>>,
     compatible_mode: AtomicBool,
     cancellation: Cancellation,
-    tasks: AsyncMutex<Vec<JoinHandle<()>>>,
+    tasks: AsyncMutex<Vec<crate::go::Task<()>>>,
     closed: AtomicBool,
     endpoints: Vec<String>,
     security: Arc<SecurityManager>,
@@ -675,12 +674,12 @@ impl<PdC: PdClient> StoreRuntime<PdC> {
     async fn start_workers(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         let cancellation = self.cancellation.clone();
-        let safe_point_task = tokio::spawn(async move {
+        let safe_point_task = crate::go::spawn_background(async move {
             let mut delay = POLL_TXN_SAFE_POINT_INTERVAL;
             loop {
                 tokio::select! {
                     _ = cancellation.cancelled() => return,
-                    _ = tokio::time::sleep(delay) => {}
+                    _ = crate::go::transport::sleep(delay) => {}
                 }
                 let Some(runtime) = Weak::upgrade(&weak) else {
                     return;
@@ -698,11 +697,11 @@ impl<PdC: PdClient> StoreRuntime<PdC> {
 
         let weak = Arc::downgrade(self);
         let cancellation = self.cancellation.clone();
-        let safe_ts_task = tokio::spawn(async move {
+        let safe_ts_task = crate::go::spawn_background(async move {
             loop {
                 tokio::select! {
                     _ = cancellation.cancelled() => return,
-                    _ = tokio::time::sleep(SAFE_TS_UPDATE_INTERVAL) => {}
+                    _ = crate::go::transport::sleep(SAFE_TS_UPDATE_INTERVAL) => {}
                 }
                 let Some(runtime) = Weak::upgrade(&weak) else {
                     return;
@@ -1426,7 +1425,7 @@ impl<PdC: PdClient> KvStore<PdC> {
         mut request: Req,
         region: &crate::region::RegionVerId,
         timeout: Duration,
-    ) -> Result<(Req::Response, Option<String>)>
+    ) -> Result<(Req::Response, Option<crate::store::StoreAddr>)>
     where
         Req: crate::request::KvRequest + crate::request::RegionPinned,
         Req::Response: crate::store::HasRegionError,
@@ -1453,7 +1452,7 @@ impl<PdC: PdClient> KvStore<PdC> {
         timeout: Duration,
         stats: Option<Arc<crate::RegionRequestRuntimeStats>>,
         predicted_read_bytes: u64,
-    ) -> Result<(Req::Response, Option<String>)>
+    ) -> Result<(Req::Response, Option<crate::store::StoreAddr>)>
     where
         Req: crate::request::KvRequest + crate::request::RegionPinned,
         Req::Response: crate::store::HasRegionError,
@@ -1469,6 +1468,32 @@ impl<PdC: PdClient> KvStore<PdC> {
             predicted_read_bytes,
         )
         .await
+    }
+
+    /// [`Self::send_req_ctx_with_stats`] on the caller's goroutine.
+    pub fn send_req_ctx_with_stats_blocking<Req>(
+        &self,
+        backoffer: Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>>,
+        mut request: Req,
+        region: &crate::region::RegionVerId,
+        timeout: Duration,
+        stats: Option<Arc<crate::RegionRequestRuntimeStats>>,
+        predicted_read_bytes: u64,
+    ) -> Result<(Req::Response, Option<crate::store::StoreAddr>)>
+    where
+        Req: crate::request::KvRequest + crate::request::RegionPinned,
+        Req::Response: crate::store::HasRegionError,
+    {
+        request.pin_region(region);
+        crate::region_request::send_req_ctx_with_stats_blocking(
+            self.pd_client(),
+            self.inner.keyspace(),
+            request,
+            backoffer,
+            timeout,
+            stats,
+            predicted_read_bytes,
+        )
     }
 
     /// client-go `KVStore.GetTiKVClient().SendRequest(ctx, addr, req,
@@ -1548,22 +1573,31 @@ impl<PdC: PdClient> KvStore<PdC> {
                 .await?;
         let trace_context = crate::trace::current_trace_context();
         let ru_details = crate::util::ru_details_from_context(&trace_context).cloned();
-        let selected = PdClient::resource_control(self.pd_client().as_ref())
-            .or_else(crate::resource_control::global_controller)
-            .and_then(|controller| {
-                crate::resource_control::select(
-                    &controller,
-                    &*request,
-                    0,
-                    crate::kv::AccessLocationType::Unknown,
-                    0,
-                )
-            });
+        let controller = PdClient::resource_control(self.pd_client().as_ref())
+            .or_else(|| crate::resource_control::global_controller().map(|handle| (*handle).clone()));
+        let selected = controller.as_ref().and_then(|controller| {
+            crate::resource_control::select(
+                controller,
+                &*request,
+                0,
+                crate::kv::AccessLocationType::Unknown,
+                0,
+            )
+            .map(crate::resource_control::SelectedResourceControl::into_owned_name)
+        });
         if let Some(selected) = &selected {
-            let admitted = selected
+            let admitted = match selected
                 .controller
-                .on_request_wait(&selected.resource_group_name, selected.request)
-                .await?;
+                .try_on_request_wait_sync(&selected.resource_group_name, selected.request)
+            {
+                Some(res) => res?,
+                None => {
+                    selected
+                        .controller
+                        .on_request_wait(&selected.resource_group_name, selected.request)
+                        .await?
+                }
+            };
             request.set_resource_control_penalty(admitted.penalty);
             request.set_resource_control_priority_if_unset(admitted.priority);
             if let Some(ru_details) = &ru_details {
@@ -1682,7 +1716,7 @@ impl<PdC: PdClient> KvStore<PdC> {
         let pd = self.inner.pd_client();
         let mut region_ids = Vec::with_capacity(pending.len());
         let retry_budget = (pending.len() as u64).saturating_mul(20_000).min(120_000);
-        let mut retry = Backoffer::new(Cancellation::default(), retry_budget);
+        let mut retry = Backoffer::new(Cancellation::background(), retry_budget);
         while !pending.is_empty() {
             pending.sort();
             pending.dedup();
@@ -1889,12 +1923,12 @@ impl<PdC: PdClient> KvStore<PdC> {
                 ))
                 .into());
             }
-            tokio::time::sleep(delay).await;
+            crate::go::transport::sleep(delay).await;
         }
     }
 
     pub async fn check_region_in_scattering(&self, region_id: u64) -> Result<bool> {
-        let mut retry = Backoffer::new(Cancellation::default(), 20_000);
+        let mut retry = Backoffer::new(Cancellation::background(), 20_000);
         loop {
             match self.inner.pd_client().get_operator(region_id).await {
                 Ok(response) => {
@@ -2039,7 +2073,7 @@ impl Pool for Spool {
         // can accept the task. Its size and duration tune only idle-worker
         // retention; neither limits active work nor delays execution. Tokio
         // owns worker reuse, so a detached task is the equivalent boundary.
-        tokio::spawn(async move { task() });
+        crate::go::spawn(async move { task() });
     }
 }
 
@@ -3228,7 +3262,7 @@ mod tests {
     /// client-go's coprocessor resolves a lock it meets with
     /// `store.GetLockResolver().ResolveLocksWithOpts`: an abandoned lock past
     /// its TTL is rolled back, and the read then sees no value.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn the_stores_lock_resolver_rolls_back_an_expired_lock() {
         let (_client, cluster, pd) =
             crate::mock::mocktikv::new_tikv_and_pd_client("", None).unwrap();
@@ -3363,7 +3397,7 @@ mod tests {
     /// client-go checks the store's txn safe point after a snapshot read
     /// returns (`KVSnapshot.Get`: `s.get(...)`, then `s.store.CheckVisibility`),
     /// so a read below the safe point is sent and then aborted by GC.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_store_transaction_checks_visibility_after_its_read() {
         let (_client, cluster, pd) =
             crate::mock::mocktikv::new_tikv_and_pd_client("", None).unwrap();
@@ -3393,7 +3427,7 @@ mod tests {
         transaction.rollback().await.unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_store_over_any_pd_client_runs_transactions_and_store_requests() {
         // client-go `NewTestTiKVStore` builds a KVStore over a mock PD client,
         // a mock TiKV client and a mock safe-point KV; this is the same store

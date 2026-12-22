@@ -508,6 +508,7 @@ impl std::fmt::Debug for CopReadTaskRuntime {
 }
 
 impl CopReadTaskRuntime {
+    #[cfg(test)]
     pub(super) fn request_metadata(&self) -> &KvRequestMetadata {
         &self.metadata
     }
@@ -516,6 +517,7 @@ impl CopReadTaskRuntime {
         Arc::clone(&self.metadata)
     }
 
+    #[cfg(test)]
     pub(super) fn prepare_for_transport(
         metadata: &KvRequestMetadata,
         topology: &[RegionTaskTopology],

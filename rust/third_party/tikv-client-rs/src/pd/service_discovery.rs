@@ -7,7 +7,8 @@ pub use super::service_mode::ServiceModeDiscovery;
 use crate::proto::{keyspacepb, pdpb};
 use std::sync::{Arc, Mutex};
 use std::{future::Future, time::Duration};
-use tonic::{transport::Channel, Request, Status};
+use crate::go::transport::Channel;
+use tonic::{Request, Status};
 
 #[derive(Clone, PartialEq, prost::Message)]
 struct HealthCheckRequest {
@@ -24,9 +25,9 @@ struct HealthCheckResponse {
 /// Shared wire exchange for PD and TiKV health. Callers retain their distinct
 /// status policy: PD accepts only SERVING; TiKV also models UNKNOWN separately.
 /// Readiness, response and server metadata all consume the same caller budget.
-pub async fn health_check(channel: Channel, timeout: Duration) -> Result<i32, Status> {
-    tokio::time::timeout(timeout, async {
-        let mut client = tonic::client::Grpc::new(channel);
+pub async fn health_check(channel: impl Into<crate::go::transport::Channel>, timeout: Duration) -> Result<i32, Status> {
+    crate::go::transport::timeout(timeout, async {
+        let mut client = tonic::client::Grpc::new(channel.into());
         client
             .ready()
             .await
@@ -71,7 +72,9 @@ pub fn pick_service_url(urls: &[String], tls: bool) -> Option<String> {
 /// Go grpcutil creates nonblocking connections and applies caller dial options.
 /// Invoke this inside the discovery cache's factory so all consumers reuse the
 /// resulting configured channel; its connection runs as a PD client
-/// goroutine ([`super::home`]).
+/// goroutine ([`super::home`]). This is tonic's own connection, for a client
+/// with no embedder transport or with dial options, which configure a tonic
+/// endpoint ([`super::cluster::Connection::new_channel`]).
 pub fn lazy_channel(
     endpoint: tonic::transport::Endpoint,
     options: &super::opt::Options,
@@ -82,6 +85,7 @@ pub fn lazy_channel(
         .fold(endpoint, |endpoint, configure| configure(endpoint))
         .executor(super::home::Executor::current())
         .connect_lazy()
+        .into()
 }
 
 /// Cached connections belong to discovery and are shared by all PD consumers.
@@ -138,7 +142,7 @@ impl ChannelCache {
                 return Ok(channel.clone());
             }
         }
-        let candidate = tokio::time::timeout(Duration::from_secs(3), connect())
+        let candidate = crate::go::transport::timeout(Duration::from_secs(3), connect())
             .await
             .map_err(|_| Status::deadline_exceeded("PD channel dial timed out"))??;
         // Recheck close and concurrent publication after dialing.
@@ -380,6 +384,7 @@ impl PdMembership {
         self.state.read().unwrap().member_urls.clone()
     }
 
+    #[cfg(test)]
     /// Go `GetServiceURLs`.
     pub(crate) fn sorted_urls(&self) -> Vec<String> {
         self.state.read().unwrap().sorted_urls.clone()

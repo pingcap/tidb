@@ -81,10 +81,10 @@ pub fn constant_propagation(ctx: &RuleContext<'_>, root: LogicalPlan) -> Logical
                     continue;
                 }
                 let query_block_offset = plan.base().base.query_block_offset();
-                let mut selection = LogicalPlan::Selection(LogicalSelection::new(
+                let mut selection = LogicalPlan::Selection(Box::new(LogicalSelection::new(
                     BaseLogicalPlan::new(ctx.allocator, LogicalSelection::TYPE, query_block_offset),
                     predicates,
-                ));
+                )));
                 selection.set_children(vec![plan]);
                 done.push(selection);
             }

@@ -203,6 +203,7 @@ impl SelectedLockKeys {
         }
     }
 
+    /// Adds `keys` to the statement's locked keys, locked with `wait`.
     pub fn extend(&self, keys: BTreeSet<Vec<u8>>, wait: LockWaitTime) {
         if !keys.is_empty() {
             self.state

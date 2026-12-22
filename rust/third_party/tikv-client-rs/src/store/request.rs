@@ -8,7 +8,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use prost::Message;
 use tonic::metadata::MetadataValue;
-use tonic::transport::Channel;
+use crate::go::transport::Channel;
 use tonic::IntoRequest;
 
 use crate::proto::coprocessor;
@@ -57,7 +57,24 @@ pub fn get_default_request_origin() -> kvrpcpb::RequestOrigin {
         .unwrap_or(kvrpcpb::RequestOrigin::Unknown)
 }
 
-fn fill_default_request_origin(context: &mut kvrpcpb::Context) {
+/// `request`'s TiKV context edited where it is (made when absent), then its
+/// default request origin filled, as [`Request::attach_context`] does: the
+/// context is not cloned out of the request to be written back. `false`: the
+/// request takes no context.
+pub(crate) fn edit_request_context<R: Request + ?Sized>(
+    request: &mut R,
+    edit: impl FnOnce(&mut kvrpcpb::Context),
+) -> bool {
+    let Some(slot) = request.tikv_context_mut() else {
+        return false;
+    };
+    let context = slot.get_or_insert_with(Default::default);
+    edit(context);
+    fill_default_request_origin(context);
+    true
+}
+
+pub(super) fn fill_default_request_origin(context: &mut kvrpcpb::Context) {
     if context.request_origin == kvrpcpb::RequestOrigin::Unknown as i32 {
         context.request_origin = get_default_request_origin() as i32;
     }
@@ -114,7 +131,7 @@ macro_rules! streaming_response {
                 let Some(stream) = self.stream.as_mut() else {
                     return Ok(None);
                 };
-                let mut response = tokio::time::timeout(self.timeout, stream.message())
+                let mut response = crate::go::transport::timeout(self.timeout, stream.message())
                     .await
                     .map_err(|_| {
                         Error::GrpcAPI(tonic::Status::deadline_exceeded(
@@ -1744,7 +1761,7 @@ impl Request for CoprocessorStreamRequest {
             .await
             .map_err(Error::from)?
             .into_inner();
-        let first = tokio::time::timeout(timeout, stream.message())
+        let first = crate::go::transport::timeout(timeout, stream.message())
             .await
             .map_err(|_| {
                 Error::GrpcAPI(tonic::Status::deadline_exceeded(
@@ -1903,7 +1920,7 @@ impl Request for BatchCoprocessorStreamRequest {
             .await
             .map_err(Error::from)?
             .into_inner();
-        let first = tokio::time::timeout(timeout, stream.message())
+        let first = crate::go::transport::timeout(timeout, stream.message())
             .await
             .map_err(|_| {
                 Error::GrpcAPI(tonic::Status::deadline_exceeded(
@@ -2050,7 +2067,7 @@ impl Request for MppStreamRequest {
             .await
             .map_err(Error::from)?
             .into_inner();
-        let first = tokio::time::timeout(timeout, stream.message())
+        let first = crate::go::transport::timeout(timeout, stream.message())
             .await
             .map_err(|_| {
                 Error::GrpcAPI(tonic::Status::deadline_exceeded(

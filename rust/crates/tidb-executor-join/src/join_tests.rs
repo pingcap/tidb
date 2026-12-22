@@ -13,11 +13,9 @@
 // limitations under the License.
 
 use super::*;
-use tidb_ast::CiString;
 use tidb_datatype::{Decimal, FieldTypeCode};
 use tidb_expr::column::Column;
 use tidb_expr::constant::Constant;
-use tidb_expr::scalar_function::ScalarFunction;
 pub(super) use tidb_exprctx::NoColumns;
 
 const CHUNK: usize = 1024;
@@ -1271,5 +1269,65 @@ fn index_join_inner_result_cleanup() {
             }
         }
         assert_eq!(inner.close_count, 1, "{mode}");
+    }
+}
+
+#[test]
+fn nested_loop_cross_join_streams_bounded_chunks_within_quota() {
+    // Small build side (10 rows) x large probe side (500 rows) = 5,000 output
+    // rows under a 64 KiB quota: materializing both sides or the whole output
+    // in one chunk exceeds the quota, while streaming chunk-by-chunk stays well
+    // within it and never exceeds `req.required_rows()`.
+    let memory = tidb_variable::mem_quota::StatementMemory::new(
+        64 * 1024,
+        tidb_vardef::OomAction::Cancel,
+        1,
+    );
+    let mut join = join_with_memory(
+        JoinKind::Inner,
+        Vec::new(),
+        fixture(500, 17),
+        fixture(10, 5),
+        2,
+        memory,
+    );
+    assert!(!join.is_hash_join());
+    join.open().unwrap();
+    let mut chunk = join.new_chunk();
+    let mut total_rows = 0usize;
+    let mut chunks = 0usize;
+    loop {
+        join.next(&mut chunk).unwrap();
+        if chunk.num_rows() == 0 {
+            break;
+        }
+        assert!(
+            chunk.num_rows() <= chunk.required_rows(),
+            "chunk overflowed required_rows: {} > {}",
+            chunk.num_rows(),
+            chunk.required_rows()
+        );
+        total_rows += chunk.num_rows();
+        chunks += 1;
+    }
+    join.close().unwrap();
+    assert_eq!(total_rows, 5_000);
+    assert!(chunks > 1, "expected multiple streamed chunks, got {chunks}");
+
+    // Preserved-side build (e.g. Left join with `use_outer_to_build = true`)
+    // must match the default orientation row-for-row as a multiset.
+    for kind in [JoinKind::Left, JoinKind::Right, JoinKind::Semi, JoinKind::AntiSemi] {
+        let left = fixture(25, 7);
+        let right = fixture(30, 7);
+        let mut default_join = join_of(kind, vec![gt_residual(0, 0, 2)], left.clone(), right.clone(), 2);
+        let mut preserved_build = join_of(kind, vec![gt_residual(0, 0, 2)], left, right, 2);
+        preserved_build.set_hash_build_is_left(kind != JoinKind::Right);
+        assert!(!default_join.is_hash_join());
+        assert!(!preserved_build.is_hash_join());
+        let mut expected = run(&mut default_join);
+        let mut actual = run(&mut preserved_build);
+        expected.sort();
+        actual.sort();
+        assert_eq!(actual, expected, "{kind:?}");
     }
 }

@@ -76,6 +76,7 @@ pub struct WindowTrackers {
     pub stmt_tracker: Option<Arc<tidb_memory::Tracker>>,
 }
 
+/// Go `executorBuilder.buildWindow`.
 pub fn build<C: Columns + Send + 'static>(
     meta: ExecutorMeta,
     ctx: C,

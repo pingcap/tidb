@@ -295,7 +295,9 @@ pub trait StatementTagger: Send + Sync {
 /// A tagger of a statement known only by its SQL digest (a DDL job's or a
 /// prefetch's): its tag carries the keyspace and that digest.
 pub struct SqlDigestTagger {
+    /// The keyspace the tag names.
     pub keyspace_name: Option<&'static [u8]>,
+    /// The statement's SQL digest.
     pub sql_digest: Vec<u8>,
 }
 
@@ -347,8 +349,6 @@ pub struct StatementKvContext {
     pub killed: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
     /// Go `newLockCtx`: transaction lifetime expiration shared with the session.
     pub lock_expired: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
-    /// Go `StatementContext.GetLockWaitStartTime`, retained through statement retries.
-    pub lock_wait_start: Option<std::time::SystemTime>,
     /// Go `newLockCtx.MaxExecutionDeadline`, for SELECT statements only.
     pub max_execution_deadline: Option<std::time::SystemTime>,
     /// Go `ctx.Value(util.RUDetailsCtxKey)`.
@@ -440,12 +440,24 @@ impl StatementKvContext {
     }
 }
 
+
 /// A session's current [`StatementKvContext`], shared with the transactions
 /// and snapshots its statements use: the session publishes each statement's
 /// values as Go derives that statement's ctx, and a call reads the values in
 /// force when it is made, as a Go call reads the ctx it is passed.
 #[derive(Clone, Default)]
-pub struct StatementKvContextCell(std::sync::Arc<tidb_goruntime::sync::Mutex<StatementKvContext>>);
+pub struct StatementKvContextCell(std::sync::Arc<StatementKvShared>);
+
+/// [`StatementKvContextCell`]'s one allocation: the statement's values,
+/// which its session goroutine writes, and Go's
+/// `StatementContext.lockWaitStartTime` (`atomic.Int64`, Unix nanos, 0
+/// unset), which a statement's concurrent lockers (a UNION's children) read
+/// and set, so it is atomic as in Go.
+#[derive(Default)]
+struct StatementKvShared {
+    context: tidb_hack::go_plain::GoPlain<StatementKvContext>,
+    lock_wait_start: std::sync::atomic::AtomicI64,
+}
 
 impl StatementKvContextCell {
     /// The address of the shared state: equal for two handles on one state.
@@ -456,29 +468,43 @@ impl StatementKvContextCell {
 
     /// Installs the values of the statement that now runs.
     pub fn publish(&self, context: StatementKvContext) {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = context;
+        *self.0.context.write() = context;
     }
 
     /// Changes the values in force in place.
     pub fn update(&self, f: impl FnOnce(&mut StatementKvContext)) {
-        f(&mut self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        f(&mut self.0.context.write());
     }
 
     /// Reads the values in force without copying them.
     pub fn with<R>(&self, f: impl FnOnce(&StatementKvContext) -> R) -> R {
-        f(&self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+        self.0.context.with(f)
     }
 
     /// The values of the statement in force.
     #[must_use]
     pub fn get(&self) -> StatementKvContext {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.0.context.cloned()
+    }
+
+    /// Go `StatementContext.GetLockWaitStartTime`: the statement's first
+    /// lock wait start, set by the first caller.
+    #[must_use]
+    pub fn lock_wait_start_time(&self) -> std::time::SystemTime {
+        use std::sync::atomic::Ordering;
+        let mut start = self.0.lock_wait_start.load(Ordering::SeqCst);
+        if start == 0 {
+            start = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |elapsed| i64::try_from(elapsed.as_nanos()).unwrap_or(i64::MAX).max(1));
+            self.0.lock_wait_start.store(start, Ordering::SeqCst);
+        }
+        std::time::UNIX_EPOCH + std::time::Duration::from_nanos(start.unsigned_abs())
+    }
+
+    /// Go's statement reset of `lockWaitStartTime`.
+    pub fn reset_lock_wait_start(&self) {
+        self.0.lock_wait_start.store(0, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

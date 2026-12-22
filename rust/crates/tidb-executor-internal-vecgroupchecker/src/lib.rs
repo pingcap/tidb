@@ -845,7 +845,7 @@ use tidb_exprctx::NoColumns;
 
     #[test]
     fn arithmetic_grouping_preserves_go_scalar_and_batch_error_order() {
-        use tidb_expr::{constant::Constant, scalar_function::ScalarFunction};
+        use tidb_expr::constant::Constant;
         let mut mismatches = Vec::new();
         for code in [
             FieldTypeCode::LongLong,
@@ -940,7 +940,7 @@ use tidb_exprctx::NoColumns;
     #[test]
     fn integer_division_matches_go_values_diagnostics_and_warnings() {
         use tidb_datatype::FieldTypeFlags;
-        use tidb_expr::scalar_function::{try_eval_numeric_batch, ScalarFunction};
+        use tidb_expr::scalar_function::try_eval_numeric_batch;
         let max = "9".repeat(81);
         let cases = [
             (
@@ -1074,7 +1074,7 @@ use tidb_exprctx::NoColumns;
 
     #[test]
     fn arithmetic_constant_warnings_follow_batch_evaluation() {
-        use tidb_expr::{constant::Constant, scalar_function::ScalarFunction};
+        use tidb_expr::constant::Constant;
         for name in ["plus", "minus", "mul"] {
             for vectorized in [false, true] {
                 let field = FieldType::new(FieldTypeCode::LongLong);
@@ -1639,7 +1639,7 @@ use tidb_exprctx::ErrorLevel;
         for zone in [
             SessionTimeZone::utc(),
             SessionTimeZone::Fixed {
-                name: "+08:00".to_owned(),
+                name: "+08:00".into(),
                 offset_secs: 8 * 3600,
             },
         ] {
@@ -1884,7 +1884,7 @@ use tidb_exprctx::ErrorLevel;
         ];
         let ctx = tidb_sessionctx::StmtContext::default().with_time_zone(
             tidb_datatype::SessionTimeZone::Fixed {
-                name: "+08:00".to_owned(),
+                name: "+08:00".into(),
                 offset_secs: 8 * 3600,
             },
         );

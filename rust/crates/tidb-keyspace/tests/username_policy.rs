@@ -1,9 +1,9 @@
 //! Go `pkg/keyspace/keyspace_test.go`.
 
-/// Go `TestUsernamePolicy`.
-
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
+
+/// Go `TestUsernamePolicy`.
 #[test]
 fn test_username_policy() {
     tidb_config::config_tree::config::update_global(|config| config.keyspace_name = "ks".into());

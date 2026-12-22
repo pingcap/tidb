@@ -1670,7 +1670,7 @@ impl tidb_exprctx::Columns for EvalContext {
             TimeZone::Local => tidb_datatype::SessionTimeZone::Local,
             TimeZone::Named(zone) => tidb_datatype::SessionTimeZone::Named(*zone),
             TimeZone::Fixed { name, offset_secs } => tidb_datatype::SessionTimeZone::Fixed {
-                name: name.clone(),
+                name: name.clone().into(),
                 offset_secs: *offset_secs,
             },
         }

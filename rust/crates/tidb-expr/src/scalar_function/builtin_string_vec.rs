@@ -1165,7 +1165,6 @@ fn write_search_results<const START: bool>(
     }
 }
 
-#[inline]
 fn index_string_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     match needle {
         [_, _] => index_short_bytes(hay, needle.first_chunk::<2>().unwrap()),
@@ -1176,7 +1175,6 @@ fn index_string_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     }
 }
 
-#[inline]
 fn index_short_bytes<const N: usize>(hay: &[u8], needle: &[u8; N]) -> Option<usize> {
     if hay.first_chunk::<N>()? == needle {
         Some(0)
@@ -1208,7 +1206,6 @@ fn search_length<const BINARY: bool>(bytes: &[u8], has_start: bool) -> usize {
     }
 }
 
-#[inline]
 fn search_position<const BINARY: bool, const CI: bool>(
     hay: &[u8],
     needle_len: usize,
@@ -1392,7 +1389,6 @@ enum StringCells<'a> {
 }
 
 impl StringCells<'_> {
-    #[inline]
     fn is_null(&self, row: usize) -> bool {
         match self {
             Self::Literal(bytes) => bytes.is_none(),
@@ -1400,7 +1396,6 @@ impl StringCells<'_> {
         }
     }
 
-    #[inline]
     fn bytes(&self, row: usize) -> Option<&[u8]> {
         match self {
             Self::Literal(bytes) => *bytes,
@@ -1566,7 +1561,6 @@ fn insert<const UTF8: bool>(
     })
 }
 
-#[inline]
 fn insert_row<const UTF8: bool>(
     source: &[u8],
     position: i64,
@@ -2230,7 +2224,6 @@ fn pad_nullable_binary_rows(
         .unwrap();
 }
 
-#[inline]
 fn pad_byte_string(
     source: &[u8],
     width: usize,
@@ -2363,7 +2356,6 @@ fn go_rune_slice_prefix(text: &str, width: usize) -> Result<(&[u8], usize), Eval
 
 /// Copy a whole pattern once and double from initialized bytes, stopping at
 /// the exact byte width of the padding.
-#[inline]
 fn write_padded(output: &mut ByteRow<'_>, source: &[u8], pattern: &[u8], fill: usize, left: bool) {
     output.reserve(source.len() + fill);
     if !left {

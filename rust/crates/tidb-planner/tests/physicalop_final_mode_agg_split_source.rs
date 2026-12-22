@@ -261,10 +261,10 @@ fn build_final_mode_aggregation_max_min_count_schema_two_column_partial() {
 
     assert_eq!(split.partial.schema.columns.len(), 2);
     assert_eq!(
-        split.partial.schema.columns[0].ret_type.as_ref().unwrap().code(),
+        split.partial.schema.columns[0].ret_type.as_deref().unwrap().code(),
         FieldTypeCode::LongLong
     );
-    let value_type = split.partial.schema.columns[1].ret_type.as_ref().unwrap();
+    let value_type = split.partial.schema.columns[1].ret_type.as_deref().unwrap();
     assert_eq!(value_type.code(), FieldTypeCode::String);
     assert_eq!(value_type.collation_name(), "utf8mb4_general_ci");
     assert_eq!(split.final_agg.agg_funcs[0].base.args.len(), 2);

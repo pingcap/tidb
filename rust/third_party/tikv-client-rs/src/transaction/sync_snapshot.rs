@@ -191,12 +191,12 @@ impl<PdC: PdClient> SyncSnapshot<PdC> {
 
     /// Set the transaction and replica-read scope for subsequent snapshot
     /// Get and BatchGet timestamp validation.
-    pub fn set_read_replica_scope(&mut self, scope: impl Into<String>) {
+    pub fn set_read_replica_scope(&mut self, scope: impl AsRef<str>) {
         self.inner.set_read_replica_scope(scope);
     }
 
     /// Alias for [`Self::set_read_replica_scope`].
-    pub fn set_txn_scope(&mut self, scope: impl Into<String>) {
+    pub fn set_txn_scope(&mut self, scope: impl AsRef<str>) {
         self.inner.set_txn_scope(scope);
     }
 
@@ -470,7 +470,7 @@ mod tests {
             Keyspace::Disable,
         );
         let runtime = Arc::new(
-            tokio::runtime::Builder::new_current_thread()
+            tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .unwrap(),
@@ -529,7 +529,7 @@ mod tests {
         );
         transaction.set_snapshot_scan_batch_size(3);
         let runtime = Arc::new(
-            tokio::runtime::Builder::new_current_thread()
+            tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .unwrap(),

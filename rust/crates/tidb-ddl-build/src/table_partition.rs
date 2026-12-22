@@ -1154,6 +1154,7 @@ pub fn partition_definition_placement(
     })
 }
 
+/// A partition definition's COMMENT option, checked for length.
 pub fn partition_definition_comment(
     definition: &PartitionDefinition,
     ctx: &tidb_metabuild::Context,

@@ -179,9 +179,9 @@ pub enum ExplainTask {
     /// Execution in a coprocessor task.
     Cop {
         /// Coprocessor request kind, such as `cop` or `mpp`.
-        request: String,
+        request: &'static str,
         /// Storage engine serving the request.
-        store: String,
+        store: &'static str,
     },
 }
 
@@ -202,7 +202,7 @@ pub struct ExplainOperator {
     /// Numeric plan-node identifier.
     pub id: i32,
     /// Suffix appended to the displayed operator identifier.
-    pub label: String,
+    pub label: &'static str,
     /// Optimizer-estimated output row count.
     pub estimated_rows: Option<f64>,
     /// Cost from the statement's physical-plan cost model; absent for logical nodes.
@@ -244,7 +244,7 @@ impl ExplainOperator {
         Self {
             operator: operator.into(),
             id,
-            label: String::new(),
+            label: "",
             estimated_rows: None,
             estimated_cost: None,
             cost_formula: None,

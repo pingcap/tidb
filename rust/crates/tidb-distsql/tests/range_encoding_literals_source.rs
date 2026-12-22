@@ -46,7 +46,7 @@ fn range(
     high_exclude: bool,
 ) -> Range {
     Range {
-        collators: vec![tidb_charset::Collation::Binary; low.len()],
+        collators: tidb_ranger::types::Collators::from_elem(tidb_charset::Collation::Binary, low.len()),
         low_val: low.into(),
         high_val: high.into(),
         low_exclude,
@@ -164,14 +164,14 @@ fn index_ranges_to_kv_ranges_charges_go_key_capacities() {
     let text = Datum::new_collation_string_datum("abcdefghij", tidb_charset::Collation::Utf8Mb4GeneralCi);
     let strings = [
         Range {
-            collators: vec![tidb_charset::Collation::Utf8Mb4GeneralCi, tidb_charset::Collation::Binary],
+            collators: tidb_ranger::types::Collators::from_iter([tidb_charset::Collation::Utf8Mb4GeneralCi, tidb_charset::Collation::Binary]),
             low_val: vec![text.clone(), datum(7)].into(),
             high_val: vec![text.clone(), datum(7)].into(),
             low_exclude: false,
             high_exclude: false,
         },
         Range {
-            collators: vec![tidb_charset::Collation::Utf8Mb4GeneralCi, tidb_charset::Collation::Binary],
+            collators: tidb_ranger::types::Collators::from_iter([tidb_charset::Collation::Utf8Mb4GeneralCi, tidb_charset::Collation::Binary]),
             low_val: vec![text.clone(), datum(8)].into(),
             high_val: vec![text, datum(9)].into(),
             low_exclude: false,
@@ -183,9 +183,9 @@ fn index_ranges_to_kv_ranges_charges_go_key_capacities() {
     // reallocates to exactly its groups.
     let text = Datum::new_collation_string_datum("abcdefghij", tidb_charset::Collation::Utf8Mb4GeneralCi);
     let lone = Range {
-        collators: vec![tidb_charset::Collation::Utf8Mb4GeneralCi],
-        low_val: vec![text.clone()].into(),
-        high_val: vec![text].into(),
+        collators: tidb_ranger::types::Collators::from_iter([tidb_charset::Collation::Utf8Mb4GeneralCi]),
+        low_val: tidb_ranger::types::RangeBound::one(text.clone()),
+        high_val: tidb_ranger::types::RangeBound::one(text),
         low_exclude: false,
         high_exclude: true,
     };

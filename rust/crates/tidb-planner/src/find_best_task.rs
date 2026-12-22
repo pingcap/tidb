@@ -871,7 +871,7 @@ pub(crate) fn project_one_join(
     // `GetMergeJoin` reads `RetType.GetType()` on every key of BOTH sides
     // (`physical_merge_join.go:57-66`).
     let is_enum_or_set = |col: &tidb_expr::column::Column| {
-        col.ret_type.as_ref().is_some_and(|ty| {
+        col.ret_type.as_deref().is_some_and(|ty| {
             matches!(
                 ty.code(),
                 tidb_datatype::FieldTypeCode::Enum | tidb_datatype::FieldTypeCode::Set
@@ -884,7 +884,7 @@ pub(crate) fn project_one_join(
         .iter()
         .zip(&right_key_cols)
         .map(
-            |(left, right)| match (left.ret_type.as_ref(), right.ret_type.as_ref()) {
+            |(left, right)| match (left.ret_type.as_deref(), right.ret_type.as_deref()) {
                 (Some(left), Some(right)) => {
                     left.eval_type() == tidb_datatype::EvalType::String
                         && right.eval_type() == tidb_datatype::EvalType::String
@@ -904,9 +904,6 @@ pub(crate) fn project_one_join(
             .unwrap_or_default()
     };
     let children = node.children();
-    let ids = |cols: &[tidb_expr::column::Column]| -> Vec<i64> {
-        cols.iter().map(|col| col.unique_id).collect()
-    };
     Ok(LogicalJoin {
         join_type: join.join_type,
         left_keys: left_key_cols.clone(),

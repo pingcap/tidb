@@ -473,6 +473,8 @@ impl AnalyzePlan {
                 .count()
     }
 
+    /// The sample-collector slot the index at `index_position` reads: its own
+    /// slot, or the column's when the index is a single plain column.
     pub fn index_slot(&self, index_position: usize) -> usize {
         let index = &self.indexes[index_position];
         if !index.needs_own_slot() {

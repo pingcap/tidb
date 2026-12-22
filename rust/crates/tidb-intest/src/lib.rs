@@ -139,14 +139,6 @@ pub fn assert_no_error(error: Option<&dyn fmt::Display>) {
     }
 }
 
-/// Asserts that no error is present, with a caller-formatted message.
-#[track_caller]
-pub fn assert_no_error_with_message(error: Option<&dyn fmt::Display>, message: impl Into<String>) {
-    if assertions_enabled() {
-        do_assert_no_error(error, Some(message.into()));
-    }
-}
-
 fn do_assert_no_error(error: Option<&dyn fmt::Display>, message: Option<String>) {
     if let Some(error) = error {
         assertion_panic(&format!("error is not nil: {error}"), message);

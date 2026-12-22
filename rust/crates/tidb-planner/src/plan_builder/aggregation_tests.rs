@@ -487,7 +487,7 @@ fn test_the_agg_marker_round_trips_through_build_aggregation() {
 
     let markers = BTreeMap::new();
     let (aggregated, agg_index_map) = builder
-        .build_aggregation(plan, &aggs, Vec::new(), &markers)
+        .build_aggregation(plan, &aggs, Vec::new(), &markers, &[])
         .expect("the aggregation builds");
     // Both extracted aggregates land on ONE output column, which is Go's
     // combine step; the map is what recovers that.
@@ -716,7 +716,7 @@ fn test_rollup_makes_the_grouping_columns_nullable() {
         .expect("the grouping column is in the Expand's schema");
     let flags = grouping_column
         .ret_type
-        .as_ref()
+        .as_deref()
         .expect("the column is typed")
         .flags();
     assert_eq!(
@@ -1794,7 +1794,7 @@ fn insert_generated_columns_are_expressions_over_the_whole_row() {
             false,
             &names,
             &types,
-            &SessionTimeZone::utc(),
+            SessionTimeZone::utc_ref(),
         )
         .unwrap(),
     );
@@ -1850,11 +1850,11 @@ fn test_get_insert_col_expr_deep_copies_value_expr_field_type() {
     ).unwrap() else {
         panic!("physical INSERT");
     };
-    let expressions = plan.insert_expressions.as_mut().unwrap();
+    let expressions = std::sync::Arc::get_mut(plan.insert_expressions.as_mut().unwrap()).unwrap();
     let Expression::Constant(constant) = expressions.lists[0][0].as_mut().unwrap() else {
         panic!("literal expression");
     };
-    *constant.ret_type.as_mut().unwrap() = FieldType::new(FieldTypeCode::String);
+    *constant.ret_type.as_deref_mut().unwrap() = FieldType::new(FieldTypeCode::String);
     let Expr::Value(value) = &insert.rows[0][0] else {
         panic!("original ValueExpr");
     };

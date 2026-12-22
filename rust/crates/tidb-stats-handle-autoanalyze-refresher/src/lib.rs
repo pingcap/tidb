@@ -105,7 +105,7 @@ impl Worker {
             state.running_jobs.insert(table_id);
         }
         let state = Arc::clone(&self.state);
-        std::thread::spawn(move || {
+        tidb_goruntime::go::spawn_os_thread(move || {
             let _ = catch_unwind(AssertUnwindSafe(|| Box::new(job).analyze()));
             let (lock, stopped) = &*state;
             let mut state = lock

@@ -64,7 +64,6 @@ thread_local! {
     };
 }
 
-#[inline]
 fn copy_string(bytes: &[u8]) -> GoString {
     if let Some(snapshot) = GoString::try_inline_snapshot(bytes) {
         return snapshot;
@@ -152,7 +151,6 @@ struct GatheredBytes {
 }
 
 impl FrozenBytes {
-    #[inline]
     fn bytes(&self) -> &bytes::Bytes {
         match self {
             Self::Raw { bytes, .. } | Self::RelocatedRaw(bytes) => bytes,
@@ -173,7 +171,6 @@ impl FrozenBytes {
 }
 
 impl Backing {
-    #[inline]
     fn writable_vec(
         &mut self,
         json_layouts: &mut OnceLock<Box<JsonLayoutCache>>,
@@ -492,7 +489,6 @@ impl SharedBytes {
         }
     }
 
-    #[inline]
     pub(crate) fn retain_for_slices(&mut self) {
         if let Backing::Owned(bytes) = &mut self.backing {
             self.backing = Backing::Retained {
@@ -503,7 +499,6 @@ impl SharedBytes {
     }
 
     /// Interprets a cell as arbitrary Go string bytes.
-    #[inline]
     pub(crate) fn get_string(&self, range: Range<usize>) -> GoString {
         assert!(range.start <= range.end && range.end <= self.len);
         if range.is_empty() {
@@ -525,7 +520,6 @@ impl SharedBytes {
 
     /// Takes a string datum snapshot without wrapping an already retained
     /// vector in another reference-counted allocation.
-    #[inline]
     pub(crate) fn write_string_datum(
         &self,
         range: Range<usize>,
@@ -608,7 +602,6 @@ impl SharedBytes {
         self.retained_slice(range).map(RetainedBytes::into_bytes)
     }
 
-    #[inline]
     pub(crate) fn retained_vector(
         &self,
         range: Range<usize>,
@@ -626,7 +619,6 @@ impl SharedBytes {
     /// Retains an immutable wire cell using its native alignment or the
     /// existing vector column owner.
     #[cfg(target_endian = "little")]
-    #[inline]
     pub(crate) fn retained_small_vector(
         &self,
         range: Range<usize>,
@@ -740,7 +732,6 @@ impl SharedBytes {
     /// The visible bytes. An owned or frozen backing answers with a plain
     /// slice, inlined into the cell accessors that call this per row; only a
     /// shared backing takes its read guard, out of line.
-    #[inline]
     pub(crate) fn read(&self) -> SharedBytesRead<'_> {
         match self.try_borrow() {
             Some(bytes) => SharedBytesRead::Owned(bytes),
@@ -748,7 +739,6 @@ impl SharedBytes {
         }
     }
 
-    #[inline]
     pub(crate) fn try_borrow(&self) -> Option<&[u8]> {
         let bytes = match &self.backing {
             Backing::Owned(bytes) => bytes.as_slice(),
@@ -808,7 +798,6 @@ impl SharedBytes {
         }
     }
 
-    #[inline]
     pub(crate) fn reset(&mut self) {
         self.preserve_relocated_tail(0);
         if let Some(layouts) = self.json_layouts.get_mut() {
@@ -922,7 +911,6 @@ impl SharedBytes {
         self.json_layouts.take();
     }
 
-    #[inline]
     pub(crate) fn reconstruct_one(&mut self, range: Range<usize>) {
         assert!(range.end <= self.len);
         let len = range.len();
@@ -1007,7 +995,6 @@ impl SharedBytes {
     }
 
     /// Go `data = append(data, source...)` ([`Self::extend_from_slice`]).
-    #[inline]
     pub(crate) fn go_extend_from_slice(&mut self, source: &[u8]) {
         self.extend_from_slice(source);
     }
@@ -1051,7 +1038,6 @@ impl SharedBytes {
         self.len = len;
     }
 
-    #[inline]
     pub(crate) fn extend_from_slice(&mut self, source: &[u8]) {
         if source.is_empty() {
             return;
@@ -1083,7 +1069,6 @@ impl SharedBytes {
         self.extend_from_slice_slow(source, old_len, new_len);
     }
 
-    #[inline]
     fn append_to_vec(bytes: &mut Vec<u8>, old_len: usize, new_len: usize, source: &[u8]) {
         if let Some(destination) = bytes.get_mut(old_len..new_len) {
             let width = source.len();
@@ -1156,7 +1141,6 @@ impl SharedBytes {
         }
     }
 
-    #[inline]
     fn copy_ends<const WIDTH: usize>(destination: &mut [u8], source: &[u8]) {
         // Two fixed-size copies cover widths from WIDTH to twice WIDTH.
         let tail = source.len() - WIDTH;
@@ -1289,7 +1273,6 @@ impl SharedBytes {
 
     /// Go's `append(dst, src[begin:end]...)`, retaining the plain `Vec` fast
     /// path while still detaching a shallow alias before it writes itself.
-    #[inline]
     pub(crate) fn extend_from_range(&mut self, source: &Self, range: Range<usize>) {
         assert!(range.start <= range.end, "invalid SharedBytes source range");
         assert!(
@@ -1364,7 +1347,6 @@ impl SharedBytes {
     /// buffer with room after a reset, or plain growth -- copy `N` bytes as
     /// one store instead of a runtime-length copy call per cell; every other
     /// shape takes the general path.
-    #[inline]
     pub(crate) fn extend_from_array<const N: usize>(&mut self, source: &[u8; N]) {
         if self.start == 0 {
             if let Backing::Owned(bytes) = &mut self.backing {
@@ -1378,7 +1360,6 @@ impl SharedBytes {
         self.extend_from_slice(source);
     }
 
-    #[inline]
     pub(crate) fn try_append_prefixed<const N: usize>(
         &mut self,
         prefix: &[u8; N],
@@ -1565,7 +1546,6 @@ impl SharedBytes {
         self.len = len;
     }
 
-    #[inline]
     fn materialize_deferred_tail(&mut self) {
         if matches!(&self.backing, Backing::Retained { tail: Some(_), .. }) {
             self.backing.writable_vec(&mut self.json_layouts);
@@ -1574,7 +1554,6 @@ impl SharedBytes {
         }
     }
 
-    #[inline]
     fn discard_deferred_tail(&mut self) {
         if self.has_deferred_tail() {
             self.copy_visible_bytes();
@@ -1588,7 +1567,6 @@ impl SharedBytes {
         *self = Self::from_vec(bytes);
     }
 
-    #[inline]
     fn has_deferred_tail(&self) -> bool {
         matches!(&self.backing, Backing::Frozen(bytes) if bytes.has_deferred_tail())
     }

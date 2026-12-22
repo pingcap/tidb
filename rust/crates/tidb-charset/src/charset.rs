@@ -23,6 +23,7 @@ use tidb_goruntime::sync::RwLock;
 
 use tidb_mysql::to_lowercase as go_simple_lowercase;
 
+/// Serializes the tests that change the process-wide charset registry.
 #[cfg(test)]
 pub static REGISTRY_TEST_LOCK: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
 
@@ -104,6 +105,24 @@ impl PartialEq for CharsetName {
 }
 
 impl Eq for CharsetName {}
+
+impl PartialEq<str> for CharsetName {
+    fn eq(&self, other: &str) -> bool {
+        &**self == other
+    }
+}
+
+impl PartialEq<&str> for CharsetName {
+    fn eq(&self, other: &&str) -> bool {
+        &**self == *other
+    }
+}
+
+impl PartialEq<String> for CharsetName {
+    fn eq(&self, other: &String) -> bool {
+        &**self == other.as_str()
+    }
+}
 
 impl std::hash::Hash for CharsetName {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {

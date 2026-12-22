@@ -101,11 +101,11 @@ fn collation_info_mut(expr: &mut Expression) -> &mut CollationInfo {
 /// The result type of any expression node, mutably.
 fn ret_type_mut(expr: &mut Expression) -> Option<&mut FieldType> {
     match expr {
-        Expression::Column(c) => c.ret_type.as_mut(),
-        Expression::Constant(c) => c.ret_type.as_mut(),
-        Expression::CorrelatedColumn(c) => c.column.ret_type.as_mut(),
-        Expression::ScalarFunction(f) => f.ret_type.as_mut(),
-        Expression::ScalarSubQuery(s) => s.constant.ret_type.as_mut(),
+        Expression::Column(c) => c.ret_type.as_deref_mut(),
+        Expression::Constant(c) => c.ret_type.as_deref_mut(),
+        Expression::CorrelatedColumn(c) => c.column.ret_type.as_deref_mut(),
+        Expression::ScalarFunction(f) => f.ret_type.as_deref_mut(),
+        Expression::ScalarSubQuery(s) => s.constant.ret_type.as_deref_mut(),
     }
 }
 
@@ -169,7 +169,7 @@ pub(crate) fn info_metadata_value(name: &str, arg: &Expression) -> Option<Datum>
 /// a literal is ASCII unless it is a string holding a byte >= 0x80.
 pub fn init_constant_repertoire(c: &mut crate::constant::Constant) {
     c.collation.set_repertoire(Repertoire::ASCII);
-    if c.ret_type.as_ref().is_some_and(|tp| tp.eval_type() == EvalType::String)
+    if c.ret_type.as_deref().is_some_and(|tp| tp.eval_type() == EvalType::String)
         && c.value.go_bytes().iter().any(|b| *b >= 0x80)
     {
         c.collation.set_repertoire(Repertoire::UNICODE);
@@ -204,15 +204,16 @@ pub fn repertoire_of(expr: &Expression) -> Repertoire {
 /// Go reads `arg.GetType(ctx).GetCharset()/GetCollate()` but SUBSTITUTES
 /// `utf8mb4`/`utf8mb4_bin` for a JSON argument and `binary`/`binary` for a BIT
 /// one, so neither drags its storage charset into the result.
-fn arg_charset_collation(expr: &Expression) -> (String, String) {
+fn arg_charset_collation(expr: &Expression) -> (tidb_charset::CharsetName, tidb_charset::CharsetName) {
+    use tidb_charset::CharsetName;
     let ft = ret_type_of(expr);
     if ft.eval_type() == EvalType::Json {
-        return (CHARSET_UTF8MB4.to_owned(), COLLATION_UTF8MB4.to_owned());
+        return (CharsetName::from(CHARSET_UTF8MB4), CharsetName::from(COLLATION_UTF8MB4));
     }
     if is_type_bit(&ft) {
-        return (CHARSET_BIN.to_owned(), COLLATION_BIN.to_owned());
+        return (CharsetName::from(CHARSET_BIN), CharsetName::from(COLLATION_BIN));
     }
-    (ft.charset_name().to_owned(), ft.collation_name().to_owned())
+    (CharsetName::from(ft.charset_name()), CharsetName::from(ft.collation_name()))
 }
 
 /// Go `GetDisplayName`: the spelling a user sees in an error. This crate's
@@ -278,8 +279,8 @@ pub fn infer_collation(exprs: &[Expression]) -> Option<ExprCollation> {
         return Some(ExprCollation {
             coer: Coercibility::IGNORABLE,
             repe: Repertoire::UNICODE,
-            charset: CHARSET_UTF8MB4.to_owned(),
-            collation: COLLATION_UTF8MB4.to_owned(),
+            charset: tidb_charset::CharsetName::from(CHARSET_UTF8MB4),
+            collation: tidb_charset::CharsetName::from(COLLATION_UTF8MB4),
         });
     };
 
@@ -352,8 +353,8 @@ pub fn infer_collation(exprs: &[Expression]) -> Option<ExprCollation> {
             // Cannot apply conversion: wait for an explicit COLLATE clause.
             repertoire = merge(repertoire);
             coercibility = Coercibility::NONE;
-            dst_charset = CHARSET_BIN.to_owned();
-            dst_collation = COLLATION_BIN.to_owned();
+            dst_charset = tidb_charset::CharsetName::from(CHARSET_BIN);
+            dst_collation = tidb_charset::CharsetName::from(COLLATION_BIN);
             unknown_cs = true;
         } else {
             // Same charset: the lower coercibility wins; a tie between two
@@ -370,7 +371,7 @@ pub fn infer_collation(exprs: &[Expression]) -> Option<ExprCollation> {
                     dst_collation = arg_collation;
                 } else {
                     coercibility = Coercibility::NONE;
-                    dst_collation = get_bin_collation(&arg_charset).to_owned();
+                    dst_collation = tidb_charset::CharsetName::from(get_bin_collation(&arg_charset));
                     dst_charset = arg_charset;
                 }
             } else if coercibility > arg_coer {
@@ -389,8 +390,8 @@ pub fn infer_collation(exprs: &[Expression]) -> Option<ExprCollation> {
     Some(ExprCollation {
         coer: coercibility,
         repe: repertoire,
-        charset: dst_charset,
-        collation: dst_collation,
+        charset: tidb_charset::CharsetName::from(dst_charset),
+        collation: tidb_charset::CharsetName::from(dst_collation),
     })
 }
 
@@ -422,8 +423,8 @@ pub(crate) fn check_and_derive_collation_from_exprs_with_connection(
     }
     if eval_type == EvalType::String && ec.coer == Coercibility::NUMERIC {
         let (chs, coll) = connection;
-        ec.charset = chs.to_owned();
-        ec.collation = coll.to_owned();
+        ec.charset = tidb_charset::CharsetName::from(chs);
+        ec.collation = tidb_charset::CharsetName::from(coll);
         ec.coer = Coercibility::COERCIBLE;
         ec.repe = Repertoire::ASCII;
     }
@@ -442,7 +443,7 @@ fn safe_convert(ec: &ExprCollation, args: &[Expression]) -> bool {
     let encoding = tidb_charset::find_encoding_take_utf8_as_noop(&ec.charset);
     for arg in args {
         let field_type = ret_type_of(arg);
-        if field_type.charset_name() == ec.charset {
+        if ec.charset == field_type.charset_name() {
             continue;
         }
         let is_binary_str = field_type.collation_name() == COLLATION_BIN
@@ -493,14 +494,14 @@ fn fix_string_type_for_max_length(
         _ => false,
     };
     if should_change_to_bin {
-        ec.collation = match ec.collation.as_str() {
+        ec.collation = tidb_charset::CharsetName::from(match &*ec.collation {
             "utf8_general_ci" | "utf8_unicode_ci" => "utf8_bin",
             "utf8mb4_general_ci" | "utf8mb4_unicode_ci" | "utf8mb4_0900_ai_ci" => "utf8mb4_bin",
             "gbk_chinese_ci" => "gbk_bin",
             "gb18030_chinese_ci" => "gb18030_bin",
             other => other,
         }
-        .to_owned();
+        );
     }
     ec
 }
@@ -701,8 +702,8 @@ pub(crate) fn derive_collation_with_arg_tps(
             Ok(ExprCollation {
                 coer: coercibility_of(&args[1]),
                 repe: repertoire_of(&args[1]),
-                charset: charset.to_owned(),
-                collation: collation.to_owned(),
+                charset: tidb_charset::CharsetName::from(charset),
+                collation: tidb_charset::CharsetName::from(collation),
             })
         }
         "cast" if args.len() == 1 => {
@@ -717,8 +718,8 @@ pub(crate) fn derive_collation_with_arg_tps(
             Ok(ExprCollation {
                 coer: coercibility_of(&args[0]),
                 repe: repertoire_of(&args[0]),
-                charset: charset.to_owned(),
-                collation: collation.to_owned(),
+                charset: tidb_charset::CharsetName::from(charset),
+                collation: tidb_charset::CharsetName::from(collation),
             })
         }
         "in" if !args.is_empty() => {
@@ -744,8 +745,8 @@ pub(crate) fn derive_collation_with_arg_tps(
         | "current_resource_group" => Ok(ExprCollation {
             coer: Coercibility::SYSCONST,
             repe: Repertoire::UNICODE,
-            charset: CHARSET_UTF8MB4.to_owned(),
-            collation: COLLATION_UTF8MB4.to_owned(),
+            charset: tidb_charset::CharsetName::from(CHARSET_UTF8MB4),
+            collation: tidb_charset::CharsetName::from(COLLATION_UTF8MB4),
         }),
         // Pure-ASCII producers: the connection charset with ASCII repertoire.
         "format" | "space" | "to_base64" | "uuid" | "hex" | "md5" | "sha" | "sha2"
@@ -754,16 +755,16 @@ pub(crate) fn derive_collation_with_arg_tps(
             Ok(ExprCollation {
                 coer: Coercibility::COERCIBLE,
                 repe: Repertoire::ASCII,
-                charset: chs.to_owned(),
-                collation: coll.to_owned(),
+                charset: tidb_charset::CharsetName::from(chs),
+                collation: tidb_charset::CharsetName::from(coll),
             })
         }
         // JSON functions always return utf8mb4/utf8mb4_bin.
         "json_pretty" | "json_quote" => Ok(ExprCollation {
             coer: Coercibility::COERCIBLE,
             repe: Repertoire::UNICODE,
-            charset: CHARSET_UTF8MB4.to_owned(),
-            collation: COLLATION_UTF8MB4.to_owned(),
+            charset: tidb_charset::CharsetName::from(CHARSET_UTF8MB4),
+            collation: tidb_charset::CharsetName::from(COLLATION_UTF8MB4),
         }),
         _ => Ok(default_collation(ret_type, connection)),
     }
@@ -775,13 +776,13 @@ fn default_collation(ret_type: EvalType, connection: (&str, &str)) -> ExprCollat
     let mut ec = ExprCollation {
         coer: Coercibility::NUMERIC,
         repe: Repertoire::ASCII,
-        charset: CHARSET_BIN.to_owned(),
-        collation: COLLATION_BIN.to_owned(),
+        charset: tidb_charset::CharsetName::from(CHARSET_BIN),
+        collation: tidb_charset::CharsetName::from(COLLATION_BIN),
     };
     if ret_type == EvalType::String {
         let (chs, coll) = connection;
-        ec.charset = chs.to_owned();
-        ec.collation = coll.to_owned();
+        ec.charset = tidb_charset::CharsetName::from(chs);
+        ec.collation = tidb_charset::CharsetName::from(coll);
         ec.coer = Coercibility::COERCIBLE;
         if ec.charset != CHARSET_ASCII {
             ec.repe = Repertoire::UNICODE;

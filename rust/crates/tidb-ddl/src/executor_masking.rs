@@ -107,15 +107,11 @@ struct MaskingPolicyColumnVisitor {
 
 impl tidb_ast::Visitor for MaskingPolicyColumnVisitor {
     fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
-        match node.downcast_ref::<Expr>() {
-            // Simple-expression binding falls back to the source table
-            // without checking the database qualifier. Match that lookup
-            // without changing the AST.
-            Some(Expr::Column(path)) => self.names.push(path.iter().rev().take(2).rev().cloned().collect()),
-            // DefaultExpr does not visit its name and uses strict field-name
-            // lookup.
-            Some(Expr::Default(Some(path))) => self.names.push(path.clone()),
-            _ => {}
+        // Simple-expression binding falls back to the source table without
+        // checking the database qualifier. Match that lookup without
+        // changing the AST.
+        if let Some(Expr::Column(path)) = node.downcast_ref::<Expr>() {
+            self.names.push(path.iter().rev().take(2).rev().cloned().collect());
         }
         false
     }
@@ -154,6 +150,10 @@ pub(crate) fn validate_masking_policy_expression(
     zone: tidb_datatype::SessionTimeZone,
     current_db: &str,
 ) -> Result<(), MysqlError> {
+    // Go `parseAndCheckMaskingPolicySyntax` (fc2f94543c): unsupported
+    // syntax is rejected before expression construction can resolve
+    // DEFAULT() or access a sequence.
+    tidb_meta_masking::check_expression_syntax(expr).map_err(|error| MysqlError::from_terror(&error))?;
     let invalid_column = || {
         MysqlError::from_terror(
             &tidb_meta::meta_errors::ERR_MASKING_POLICY_EXPR_INVALID_COLUMN

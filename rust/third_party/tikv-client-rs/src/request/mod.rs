@@ -9,6 +9,7 @@ pub use self::keyspace::EncodeKeyspace;
 pub use self::keyspace::KeyMode;
 pub use self::keyspace::Keyspace;
 pub use self::keyspace::TruncateKeyspace;
+pub(crate) use self::keyspace::KEYSPACE_PREFIX_LEN;
 pub use self::keyspace::{
     api_v1_excluded_prefixes, api_v2_prefixes, build_keyspace_name, decode_api_key,
     is_decode_error, parse_keyspace_id, ApiV1Codec, ApiV2Codec, DEFAULT_KEYSPACE_ID,
@@ -160,7 +161,7 @@ mod test {
     use std::time::Duration;
 
     use async_trait::async_trait;
-    use tonic::transport::Channel;
+    use crate::go::transport::Channel;
 
     use super::*;
     use crate::mock::MockKvClient;
@@ -438,13 +439,15 @@ mod test {
                 }
             }
 
-            async fn region_for_key(&self, _: &Key) -> Result<RegionWithLeader> {
-                let store_id = if self.invalidated.load(Ordering::SeqCst) {
-                    42
-                } else {
-                    41
-                };
-                Ok(Self::region(store_id))
+            fn region_for_key(&self, _: &Key) -> impl std::future::Future<Output = Result<RegionWithLeader>> + Send {
+                async move {
+                    let store_id = if self.invalidated.load(Ordering::SeqCst) {
+                        42
+                    } else {
+                        41
+                    };
+                    Ok(Self::region(store_id))
+                }
             }
 
             async fn region_for_id(&self, id: RegionId) -> Result<RegionWithLeader> {
@@ -663,9 +666,11 @@ mod test {
                 Ok(RegionStore::new(region, Arc::new(self.client.clone())))
             }
 
-            async fn region_for_key(&self, _: &Key) -> Result<RegionWithLeader> {
-                self.region_lookup_count.fetch_add(1, Ordering::SeqCst);
-                Ok(Self::region())
+            fn region_for_key(&self, _: &Key) -> impl std::future::Future<Output = Result<RegionWithLeader>> + Send {
+                async move {
+                    self.region_lookup_count.fetch_add(1, Ordering::SeqCst);
+                    Ok(Self::region())
+                }
             }
 
             async fn region_for_id(&self, id: RegionId) -> Result<RegionWithLeader> {

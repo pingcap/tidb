@@ -239,33 +239,6 @@ pub fn construct_capped_read_only_dag_req_with_conditions(
     )
 }
 
-/// A TiKV list DAG with a global partial aggregation above the complete
-/// Selection. Aggregate functions are already resolved TiPB expressions; an
-/// empty slice is rejected rather than silently changing the output schema.
-pub fn construct_aggregate_read_only_dag_req_with_conditions(
-    context: &DagRequestContext,
-    scan: TiKvScanPlan<'_>,
-    conditions: &[Expr],
-    aggregate_functions: &[Expr],
-    streamed: bool,
-    output_offsets: &[u32],
-) -> Result<DagRequest, DagRequestBuildError> {
-    construct_dag_req_inner(
-        context,
-        &[scan],
-        if conditions.is_empty() {
-            SelectionSource::None
-        } else {
-            SelectionSource::Conditions(conditions)
-        },
-        Some(output_offsets),
-        Some(aggregate_functions),
-        None,
-        streamed,
-        None,
-    )
-}
-
 /// A TiKV list DAG with a grouped partial aggregation above the complete
 /// Selection. TiKV's output schema is aggregate functions first, followed by
 /// the group-key expressions in source order.
@@ -624,7 +597,6 @@ pub fn column_into_pb(column: ScanColumnInfo) -> ColumnInfo {
     column_pb_fields(column, elems)
 }
 
-#[inline]
 pub(crate) fn column_pb_fields(column: ScanColumnInfo, elems: Vec<String>) -> ColumnInfo {
     ColumnInfo {
         column_id: Some(column.column_id),

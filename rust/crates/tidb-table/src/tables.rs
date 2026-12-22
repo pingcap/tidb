@@ -37,7 +37,9 @@
 //! backend still needs.
 
 pub mod auto_increment;
+/// Go `AUTO_RANDOM` ID allocation.
 pub mod auto_random;
+/// Go `cachedTable`: a table whose rows are cached under a read lease.
 pub mod cache;
 pub mod index_entries;
 pub mod mutation_checker;
@@ -480,6 +482,25 @@ impl std::ops::DerefMut for TableAllocator {
     }
 }
 
+/// A loaded table's per-version derived data that statements read on every
+/// plan: each field is built from the table's columns on first use, so a
+/// statement shares it instead of rebuilding it. The whole struct is dropped
+/// by [`TableCommon::reset_columns_cache`], the one point every column change
+/// passes, so no field can go stale on its own. New per-table data a
+/// statement derives from the columns belongs here.
+#[derive(Clone, Debug, Default)]
+struct TableDerived {
+    /// The visible columns as `(name, type)` (a point read's scope).
+    visible_column_list: OnceLock<Arc<[(String, tidb_datatype::FieldType)]>>,
+    /// The public columns' types as shared handles (a plan column's type,
+    /// Go `Column.RetType` = `&col.FieldType`).
+    public_column_types: OnceLock<Arc<[tidb_datatype::SharedFieldType]>>,
+    /// A new-format row's decoder columns and handle column ids, for
+    /// [`PointRowDecoder`] (Go's `NewRowDecoder` inputs, read from the
+    /// columns once per table rather than once per read).
+    point_v2: OnceLock<Arc<(Vec<tidb_rowcodec::ColumnInfo>, Vec<i64>)>>,
+}
+
 /// A table whose rows live as TiKV-format bytes in a sorted key/value map.
 #[derive(Clone, Debug)]
 pub struct TableCommon {
@@ -534,6 +555,10 @@ pub struct TableCommon {
     /// [`Self::public_columns`] of the columns that are not hidden, rebuilt
     /// by [`Self::reset_columns_cache`].
     visible_offsets: std::borrow::Cow<'static, [usize]>,
+    /// What every statement reads off this table, built once on first use
+    /// and dropped whole by [`Self::reset_columns_cache`] (see
+    /// [`TableDerived`]).
+    derived: TableDerived,
     /// Go `writableColumns`, the `WritableCols()` cache: the offsets in
     /// [`Self::columns`] of the columns DML writes (every state but
     /// delete-only and delete-reorganization), rebuilt by
@@ -645,9 +670,13 @@ pub struct TableCommon {
 /// Go point readers retain encoded values until Next decodes them. The batch
 /// owns the storage result once; duplicate handles borrow the same bytes.
 pub enum PointReadValues {
+    /// One point read's value.
     Single(Option<Vec<u8>>),
+    /// A batch point read's values.
     Batch {
+        /// Each handle's record key, `None` for a skipped handle.
         keys: Vec<Option<Key>>,
+        /// The values the batch read, by key.
         values: std::collections::HashMap<Key, Vec<u8>>,
     },
 }
@@ -656,11 +685,12 @@ pub enum PointReadValues {
 /// like Go NewRowDecoder. Mixed old/new rows initialize each path at most once.
 pub struct PointRowDecoder {
     ordinary_columns: bool,
-    v2: Option<(Vec<tidb_rowcodec::ColumnInfo>, Vec<i64>)>,
+    v2: Option<Arc<(Vec<tidb_rowcodec::ColumnInfo>, Vec<i64>)>>,
     general: Option<RowDecoder>,
 }
 
 impl PointRowDecoder {
+    /// A decoder for `table`'s rows.
     pub fn new(table: &TableCommon) -> Self {
         Self {
             ordinary_columns: !table
@@ -672,6 +702,7 @@ impl PointRowDecoder {
         }
     }
 
+    /// Decodes the point-read row `entry` of `handle`.
     pub fn decode(
         &mut self,
         table: &TableCommon,
@@ -680,7 +711,7 @@ impl PointRowDecoder {
         context: &RowDecodeContext,
     ) -> Result<Vec<Datum>, KvTableError> {
         if tidb_rowcodec::is_new_format(entry) && self.ordinary_columns {
-            let (columns, handle_column_ids) = self.v2.get_or_insert_with(|| {
+            let v2 = self.v2.get_or_insert_with(|| Arc::clone(table.derived.point_v2.get_or_init(|| {
                 let columns = table
                     .public_columns
                     .iter()
@@ -708,8 +739,9 @@ impl PointRowDecoder {
                     )
                     .filter_map(|offset| table.public_columns.get(offset).map(|column| column.read().id))
                     .collect();
-                (columns, ids)
-            });
+                Arc::new((columns, ids))
+            })));
+            let (columns, handle_column_ids) = &**v2;
             let codec_handle = match handle {
                 TableHandle::Int(value) => tidb_rowcodec::Handle::Int(*value),
                 TableHandle::Common(encoded) => {
@@ -769,6 +801,7 @@ impl PointRowDecoder {
 }
 
 impl PointReadValues {
+    /// The value of the handle at `index`.
     pub fn get(&self, index: usize) -> Option<&[u8]> {
         match self {
             Self::Single(value) => (index == 0).then_some(value.as_deref()).flatten(),
@@ -780,6 +813,7 @@ impl PointReadValues {
         }
     }
 
+    /// Whether no value was read.
     #[cfg(any(test, feature = "test-util"))]
     pub fn is_empty(&self) -> bool {
         match self {
@@ -790,7 +824,7 @@ impl PointReadValues {
 }
 
 fn read_stored_record_one(
-    store: &mut dyn TableStorage,
+    store: &dyn TableStorage,
     physical_id: i64,
     handle: &TableHandle,
 ) -> Result<Option<(Key, Vec<u8>)>, KvTableError> {
@@ -802,7 +836,7 @@ fn read_stored_record_one(
 }
 
 fn read_stored_record_key(
-    store: &mut dyn TableStorage,
+    store: &dyn TableStorage,
     key: Key,
 ) -> Result<Option<(Key, Vec<u8>)>, KvTableError> {
     match store.get(&key) {
@@ -813,7 +847,7 @@ fn read_stored_record_key(
 }
 
 fn read_stored_record(
-    store: &mut dyn TableStorage,
+    store: &dyn TableStorage,
     physical_ids: Vec<i64>,
     handle: &TableHandle,
 ) -> Result<Option<(Key, Vec<u8>)>, KvTableError> {
@@ -830,7 +864,9 @@ fn read_stored_record(
 /// Go's duplicate-check path retains both instead of reading the same key again.
 #[derive(Debug)]
 pub struct RowConflict {
+    /// The conflicting row's handle.
     pub handle: TableHandle,
+    /// The constraint error the conflict reports.
     pub error: KvTableError,
     /// Whether the candidate's own record key collided (Go's
     /// `toBeCheckedRow.handleKey`) rather than one of its unique keys; REPLACE
@@ -1008,6 +1044,7 @@ impl TableCommon {
     /// Go `ResetColumnsCache`: the column lists derived from
     /// [`Self::columns`].
     pub fn reset_columns_cache(&mut self) {
+        self.derived = TableDerived::default();
         self.hidden_offsets.clear();
         let visible_offsets = reset_offsets(&mut self.visible_offsets, self.columns.len());
         let writable_offsets = reset_offsets(&mut self.writable_offsets, self.columns.len());
@@ -1128,6 +1165,7 @@ impl TableCommon {
         self.columns.len() != self.public_columns.len()
     }
 
+    /// The table's indexes, writable.
     pub fn indexes_mut(&mut self) -> &mut Vec<Index> {
         std::sync::Arc::make_mut(&mut self.indexes)
     }
@@ -1202,6 +1240,7 @@ impl TableCommon {
             std::borrow::Cow::Borrowed,
         );
         table.visible_offsets = offsets.clone();
+        table.derived = TableDerived::default();
         table.writable_offsets = offsets;
         table.pk_handle_offset = pk_handle_offset;
         table
@@ -1251,6 +1290,7 @@ impl TableCommon {
             columns,
             hidden_offsets: Vec::new(),
             visible_offsets: std::borrow::Cow::Borrowed(&[]),
+            derived: TableDerived::default(),
             writable_offsets: std::borrow::Cow::Borrowed(&[]),
             mv_key_part_sources: std::collections::BTreeMap::new(),
             keys_read: None,
@@ -1391,7 +1431,7 @@ impl TableCommon {
     /// # Errors
     ///
     /// [`KvTableError::Storage`] when the backend refuses a scan.
-    pub fn partition_row_counts(&self, store: &mut dyn TableStorage) -> Result<Vec<(String, usize)>, KvTableError> {
+    pub fn partition_row_counts(&self, store: &dyn TableStorage) -> Result<Vec<(String, usize)>, KvTableError> {
         if self.partition.is_none() {
             return Ok(Vec::new());
         }
@@ -1416,28 +1456,6 @@ impl TableCommon {
             counts.push((definition.name.original().to_owned(), rows));
         }
         Ok(counts)
-    }
-
-    /// Reads the record count for one physical table ID, including a single
-    /// partition's keyspace. Stats-meta rows are keyed by these IDs.
-    pub fn stats_row_count_for_physical_id(
-        &self,
-        store: &mut dyn TableStorage,
-        physical_table_id: i64,
-    ) -> Result<i64, KvTableError> {
-        let (low, high) = get_table_handle_key_range(physical_table_id);
-        let mut upper = high;
-        upper.push(0);
-        let mut iterator = store
-            .iter(Some(&Key::from_bytes(low)), Some(&Key::from_bytes(upper)))
-            .map_err(KvTableError::from)?;
-        let mut rows = 0i64;
-        while iterator.valid() {
-            rows += 1;
-            iterator.next().map_err(KvTableError::from)?;
-        }
-        iterator.close();
-        Ok(rows)
     }
 
     /// The physical table id `row`'s record key is written under: the
@@ -1687,7 +1705,7 @@ impl TableCommon {
     /// path tests count.
     pub fn stored_record(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
     ) -> Result<Option<(Key, Vec<u8>)>, KvTableError> {
         if self.read_partitions.is_none() && self.partition.is_none() {
@@ -1735,7 +1753,7 @@ impl TableCommon {
     /// [`TableCommon::stored_record`] without the bytes.
     fn stored_record_key(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
     ) -> Result<Option<Key>, KvTableError> {
         Ok(self.stored_record(store, handle)?.map(|(key, _)| key))
@@ -1750,7 +1768,7 @@ impl TableCommon {
     /// row is absent yields `None`, Go's point get that finds nothing.
     pub fn stored_records_batched(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handles: &[TableHandle],
         physical_ids: Option<&[i64]>,
     ) -> Result<PointReadValues, KvTableError> {
@@ -1826,6 +1844,7 @@ impl TableCommon {
         }
     }
 
+    /// The `_tidb_rowid` allocator (the auto-ID one when they are shared).
     pub fn row_id_allocator(&self) -> &AutoIdAllocator {
         self.row_id.as_ref().unwrap_or_else(|| self.auto_id())
     }
@@ -1879,7 +1898,7 @@ impl TableCommon {
     /// carries a statement budget.
     pub fn scan_iterator(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         low: &Key,
         high: &Key,
         descending: bool,
@@ -2482,8 +2501,7 @@ impl TableCommon {
                     if let Some(reserved) = reserved {
                         let (base, max) = self.alloc_handle_ids(ctx, reserve_auto_id)?;
                         reserved
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .write()
                             .reset(base, max);
                     }
                 }
@@ -2491,8 +2509,7 @@ impl TableCommon {
                 // reserved auto ID."
                 if let Some(reserved) = reserved {
                     let consumed = reserved
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .write()
                         .consume();
                     if let Some(row_id) = consumed {
                         return Ok(TableHandle::Int(row_id));
@@ -2738,7 +2755,7 @@ impl TableCommon {
     }
 
     /// Borrows the table metadata without retaining a separate shared handle.
-    pub fn read_meta(&self) -> tidb_goruntime::sync::RwLockReadGuard<'_, tidb_model::TableInfo> {
+    pub fn read_meta(&self) -> tidb_hack::go_plain::GoRef<'_, tidb_model::TableInfo> {
         self.meta.read()
     }
 
@@ -2786,7 +2803,7 @@ impl TableCommon {
     /// Removes the index's physical key ranges without evaluating rows. Go's
     /// delete-range worker has the same key ownership; this existing direct
     /// DDL path stages deletion in its transaction, pending durable GC jobs.
-    pub fn drop_index(&mut self, store: &mut dyn TableStorage, name: &str) -> Result<bool, KvTableError> {
+    pub fn drop_index(&mut self, store: &dyn TableStorage, name: &str) -> Result<bool, KvTableError> {
         let Some(position) = self
             .indexes
             .iter()
@@ -2848,6 +2865,30 @@ impl TableCommon {
     #[must_use]
     pub fn visible_columns(&self) -> Vec<(usize, &crate::column::Column)> {
         self.visible_offsets.iter().map(|offset| (*offset, &self.public_columns[*offset])).collect()
+    }
+
+    /// [`Self::visible_columns`] as shared `(name, type)` pairs.
+    pub fn visible_column_list(&self) -> Arc<[(String, tidb_datatype::FieldType)]> {
+        Arc::clone(self.derived.visible_column_list.get_or_init(|| {
+            self.visible_offsets
+                .iter()
+                .map(|offset| {
+                    let column = self.public_columns[*offset].read();
+                    (column.name.original().to_owned(), column.field_type.clone())
+                })
+                .collect()
+        }))
+    }
+
+    /// The public columns' types as shared handles, in
+    /// [`Self::shared_columns`] order.
+    pub fn public_column_types(&self) -> Arc<[tidb_datatype::SharedFieldType]> {
+        Arc::clone(self.derived.public_column_types.get_or_init(|| {
+            self.public_columns
+                .iter()
+                .map(|column| tidb_datatype::SharedFieldType::new(column.read().field_type.clone()))
+                .collect()
+        }))
     }
 
     /// The offsets of [`Self::visible_columns`].
@@ -3073,7 +3114,7 @@ impl TableCommon {
     /// prefix.
     pub fn row_conflicts(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         row: &[Datum],
         ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<Vec<RowConflict>, KvTableError> {
@@ -3085,7 +3126,7 @@ impl TableCommon {
     /// explicitly supplied heap ID.
     pub fn row_conflicts_with_row_id(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
         ctx: &dyn tidb_exprctx::Columns,
@@ -3095,7 +3136,7 @@ impl TableCommon {
 
     fn row_conflicts_reported_as(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
         ctx: &dyn tidb_exprctx::Columns,
@@ -3111,7 +3152,7 @@ impl TableCommon {
             row_id.map(TableHandle::Int)
         };
         if let Some(handle) = candidate_handle {
-            if read_stored_record_one(&mut *store, physical_id, &handle)?.is_some() {
+            if read_stored_record_one(&*store, physical_id, &handle)?.is_some() {
                 // Go `getKeysNeedCheckOneRow`: a common handle reports its
                 // columns' row values through `dataToStrings`, an integer
                 // handle its value.
@@ -3245,7 +3286,7 @@ impl TableCommon {
     /// checks then read. Returns the entries found.
     pub fn prefetch_unique_indices(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         rows: &[(&[Datum], Option<i64>)],
         ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<std::collections::HashMap<Key, Vec<u8>>, KvTableError> {
@@ -3271,7 +3312,7 @@ impl TableCommon {
     /// reads next.
     pub fn prefetch_conflicted_old_rows(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         rows: &[(&[Datum], Option<i64>)],
         values: &std::collections::HashMap<Key, Vec<u8>>,
         ctx: &dyn tidb_exprctx::Columns,
@@ -3326,7 +3367,7 @@ impl TableCommon {
     /// explicit transaction falls back rather than hiding a duplicate.
     pub fn all_clustered_insert_keys_absent(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         rows: &[Vec<Datum>],
         ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<Option<bool>, KvTableError> {
@@ -3646,6 +3687,7 @@ impl TableCommon {
         self.partial_index_conditions.contains_key(&index_id)
     }
 
+    /// Whether `row` satisfies `index`'s partial-index condition.
     pub fn index_condition_holds(
         &self,
         index: &Index,
@@ -3747,6 +3789,7 @@ impl TableCommon {
         self.mv_key_part_sources.insert(index_id, source);
     }
 
+    /// The indexes the planner may use: the visible ones.
     pub fn plan_indexes(&self) -> impl Iterator<Item = &Index> {
         self.indexes.iter().filter(|index| !index.read().invisible)
     }
@@ -3797,7 +3840,7 @@ impl TableCommon {
     /// (`pkg/kv/union_store.go`); this tier gives each table its own
     /// [`tidb_kv::storage::TableStorage`], so the whole key set is readable
     /// directly.
-    pub fn stored_keys(&self, store: &mut dyn TableStorage) -> Result<Vec<Vec<u8>>, KvTableError> {
+    pub fn stored_keys(&self, store: &dyn TableStorage) -> Result<Vec<Vec<u8>>, KvTableError> {
         // Every key of the table lies under one of its physical ids' `t{id}`
         // prefixes: the logical id (records, global indexes) and each
         // partition's. A store shared with other tables is read range by
@@ -3828,7 +3871,7 @@ impl TableCommon {
     /// exactly the bytes a TiKV-backed table would store.
     pub fn insert_row(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         row: &[Datum],
         ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<TableHandle, KvTableError> {
@@ -3849,7 +3892,7 @@ impl TableCommon {
     /// draw from it. Ignored when the table declares no shard bits.
     pub fn insert_row_with_row_id(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
         reserve_auto_id: u64,
@@ -3870,7 +3913,7 @@ impl TableCommon {
     /// key retains its own absence check and duplicate diagnostic.
     pub fn insert_row_with_row_id_checked(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
         reserve_auto_id: u64,
@@ -3902,9 +3945,9 @@ impl TableCommon {
     /// (see [`tidb_kv::storage::TableStorage::attach_txn_staging`]).
     fn with_txn_staging<T>(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         ctx: &dyn tidb_tblctx::MutateContext,
-        write: impl FnOnce(&Self, &mut dyn TableStorage) -> Result<T, KvTableError>,
+        write: impl FnOnce(&Self, &dyn TableStorage) -> Result<T, KvTableError>,
     ) -> Result<T, KvTableError> {
         // Go `addTemporaryTable` + `checkTempTableSize` before the write, and
         // `defer handleTempTableSize(tmpTable, txn.Size(), txn)` after it.
@@ -3924,14 +3967,14 @@ impl TableCommon {
         let txn_size_before = store.size_bytes();
         let optimistic = ctx.optimistic_transaction();
         let result = if !optimistic && !ctx.pessimistic_transaction() {
-            write(self, &mut *store)
+            write(self, &*store)
         } else {
             store.attach_txn_staging(Some(TxnStaging {
                 writes: ctx.staged_writes_handle(),
                 table_id: self.table_id,
                 optimistic,
             }));
-            let result = write(self, &mut *store);
+            let result = write(self, &*store);
             store.attach_txn_staging(None);
             result
         };
@@ -3946,7 +3989,7 @@ impl TableCommon {
     /// The bytes `key` holds in this table's store, if any: COMMIT's check
     /// of a key an INSERT presumed absent.
     #[must_use]
-    pub fn stored_raw_value(&self, store: &mut dyn TableStorage, key: &[u8]) -> Option<Vec<u8>> {
+    pub fn stored_raw_value(&self, store: &dyn TableStorage, key: &[u8]) -> Option<Vec<u8>> {
         store
             .get(&Key::from_bytes(key.to_vec()))
             .ok()
@@ -3959,7 +4002,7 @@ impl TableCommon {
     /// insert path chooses record and index duplicate checking together.
     pub fn insert_row_with_row_id_checked_without_primary_duplicate_check(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
         reserve_auto_id: u64,
@@ -3994,7 +4037,7 @@ impl TableCommon {
     /// (`tidb_syssession::system_row_write`) write through this.
     pub fn add_record_with_record_id(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         row: &[Datum],
         record_id: Option<i64>,
         lazy_dup_check: bool,
@@ -4023,7 +4066,7 @@ impl TableCommon {
     /// its indexes are written (and, with the mutation checker on, checked).
     fn insert_row_in(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
         reserve_auto_id: u64,
@@ -4055,7 +4098,7 @@ impl TableCommon {
 
     fn add_record_staged(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         row: &[Datum],
         row_id: Option<i64>,
         reserve_auto_id: u64,
@@ -4230,7 +4273,7 @@ impl TableCommon {
     /// it is deliberately the crudest possible one: a raw `Delete` against
     /// the storage seam, exactly what a lost region replica or a half-applied
     /// index backfill leaves behind.
-    pub fn delete_raw_key_for_test(&mut self, store: &mut dyn TableStorage, key: &[u8]) -> Result<(), KvTableError> {
+    pub fn delete_raw_key_for_test(&mut self, store: &dyn TableStorage, key: &[u8]) -> Result<(), KvTableError> {
         store
             .delete(Key::from_bytes(key.to_vec()))
             .map_err(KvTableError::from)
@@ -4240,7 +4283,7 @@ impl TableCommon {
     /// single read a point-get plan performs.
     pub fn get_row_by_handle_with_context(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         context: &RowDecodeContext,
     ) -> Result<Option<Vec<Datum>>, KvTableError> {
@@ -4267,7 +4310,7 @@ impl TableCommon {
     /// The row stored under `handle`, decoded, or `None` when absent.
     pub fn read_row(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         context: &RowDecodeContext,
     ) -> Result<Option<Vec<Datum>>, KvTableError> {
@@ -4277,6 +4320,7 @@ impl TableCommon {
         Ok(Some(self.decode_row_entry(handle, &entry, context)?))
     }
 
+    /// Decodes the record value `entry` of `handle`.
     pub fn decode_row_entry(
         &self,
         handle: &TableHandle,
@@ -4291,7 +4335,7 @@ impl TableCommon {
     /// change).
     pub fn update_row_with_context(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         row: &[Datum],
         ctx: &dyn tidb_tblctx::MutateContext,
@@ -4304,7 +4348,7 @@ impl TableCommon {
     /// staged writes and table statistics, as Go's table mutation context does.
     pub fn update_row_with_old_context(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         old_row: Option<&[Datum]>,
         row: &[Datum],
@@ -4317,7 +4361,7 @@ impl TableCommon {
     /// Go `UpdateRecord`'s staging, as [`Self::insert_row_in`]'s.
     fn update_row_in(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         old_row: Option<&[Datum]>,
         row: &[Datum],
@@ -4334,7 +4378,7 @@ impl TableCommon {
 
     fn update_record_staged(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         old_row: Option<&[Datum]>,
         row: &[Datum],
@@ -4583,11 +4627,9 @@ impl TableCommon {
         // when the update changes a partitioning column -- into a different
         // partition. Both are the same move, because both change the record
         // KEY, so the old key is removed whenever the new one differs from it
-        // and there is no "did the partition change" branch.
-        let key = Key::from_bytes(encode_row_key_with_handle(
-            new_physical_id,
-            &new_handle.record_handle(),
-        ));
+        // and there is no "did the partition change" branch. It is the
+        // destination key encoded above.
+        let key = destination_key;
         let record_assertion = if old_key.as_ref().is_some_and(|old_key| *old_key != key)
             // Go `updateRecordForceAssertNotExist`: "Assert the key doesn't
             // exist while it actually exists", on a client connection.
@@ -4644,7 +4686,7 @@ impl TableCommon {
     /// Removes the row stored under `handle` using the statement's write policy.
     pub fn delete_row_with_context(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         ctx: &dyn tidb_tblctx::MutateContext,
     ) -> Result<(), KvTableError> {
@@ -4654,7 +4696,7 @@ impl TableCommon {
 
     fn delete_row_in(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         ctx: &dyn tidb_tblctx::MutateContext,
     ) -> Result<(), KvTableError> {
@@ -4669,7 +4711,7 @@ impl TableCommon {
 
     fn delete_row_staged(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         ctx: &dyn tidb_tblctx::MutateContext,
         sh: tidb_kv::storage::StagingHandle,
@@ -4711,7 +4753,7 @@ impl TableCommon {
     /// no second storage read is needed.
     pub fn delete_row_with_old_context(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         old_row: &[Datum],
         ctx: &dyn tidb_tblctx::MutateContext,
@@ -4722,7 +4764,7 @@ impl TableCommon {
 
     fn delete_old_row_in(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         old_row: &[Datum],
         ctx: &dyn tidb_tblctx::MutateContext,
@@ -4738,7 +4780,7 @@ impl TableCommon {
 
     fn delete_old_row_staged(
         &self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         handle: &TableHandle,
         old_row: &[Datum],
         ctx: &dyn tidb_tblctx::MutateContext,
@@ -4988,7 +5030,7 @@ pub fn hypo_table(
     database: &str,
     table: &TableCommon,
 ) -> Option<TableCommon> {
-    let (info, _) = hypo.table_info_for(database, &table.meta().read());
+    let (info, _) = hypo.table_info_for(database, &table.read_meta());
     crate::table_from_meta::table_from_meta(&info?, &crate::table_from_meta::AutoIdSource::Unavailable).ok()
 }
 
@@ -5002,7 +5044,7 @@ pub fn hypo_kv_indexes(
     database: &str,
     table: &TableCommon,
 ) -> Vec<Index> {
-    let (info, indexes) = hypo.table_info_for(database, &table.meta().read());
+    let (info, indexes) = hypo.table_info_for(database, &table.read_meta());
     let hypo_table = info.and_then(|info| {
         crate::table_from_meta::table_from_meta(&info, &crate::table_from_meta::AutoIdSource::Unavailable).ok()
     });

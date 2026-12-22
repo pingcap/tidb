@@ -78,6 +78,18 @@ impl crate::Visitable for AdminDdlJobControlKind {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Cancel => {}
+            Self::Pause => {}
+            Self::Resume => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for AdminDdlJobControlStmt {
@@ -87,6 +99,19 @@ impl crate::Visitable for AdminDdlJobControlStmt {
         }
         let Self { kind, job_ids } = self;
         if !crate::Visitable::accept(kind, visitor) {
+            return false;
+        }
+        let _ = kind;
+        let _ = job_ids;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { kind, job_ids } = self;
+        if !crate::Visitable::accept_ref(kind, visitor) {
             return false;
         }
         let _ = kind;

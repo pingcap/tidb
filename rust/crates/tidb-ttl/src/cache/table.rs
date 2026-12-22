@@ -1531,7 +1531,7 @@ fn to_session_time_zone(zone: &tidb_timeutil::TimeZone) -> SessionTimeZone {
         tidb_timeutil::TimeZone::Local => SessionTimeZone::Local,
         tidb_timeutil::TimeZone::Named(zone) => SessionTimeZone::Named(*zone),
         tidb_timeutil::TimeZone::Fixed { name, offset_secs } => SessionTimeZone::Fixed {
-            name: name.clone(),
+            name: name.clone().into(),
             offset_secs: *offset_secs,
         },
     }

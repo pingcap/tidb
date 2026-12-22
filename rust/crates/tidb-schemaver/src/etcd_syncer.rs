@@ -407,7 +407,7 @@ impl Session {
         let closed = Arc::new(AtomicBool::new(false));
         let keepalive_closed = Arc::clone(&closed);
         let keepalive_etcd = Arc::clone(&etcd);
-        std::thread::Builder::new()
+        tidb_goruntime::go::Builder::new()
             .name("ddl-syncer-keepalive".to_owned())
             .spawn(move || {
                 let etcd = keepalive_etcd;
@@ -541,7 +541,7 @@ impl GlobalVerWatcher {
                         deleted: false,
                     });
                 }
-                std::thread::Builder::new()
+                tidb_goruntime::go::Builder::new()
                     .name("ddl-global-ver-watch".to_owned())
                     .spawn(move || {
                         loop {

@@ -91,7 +91,7 @@ fn default_chunk_materializes_duration_with_field_fsp() {
 #[test]
 fn select_iterator_uses_the_statement_zone_for_default_timestamps() {
     let session_zone = SessionTimeZone::Fixed {
-        name: "+08:00".to_owned(),
+        name: "+08:00".into(),
         offset_secs: 8 * 60 * 60,
     };
     let mut timestamp = parse_datetime("2026-08-12 14:30:00", &session_zone, true, false)

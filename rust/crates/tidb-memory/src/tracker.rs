@@ -20,9 +20,11 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock, Weak};
 
-// Go's zero-value `sync.Mutex` costs nothing to create or drop; parking_lot's
-// is the same, where std's allocates a pthread mutex on first lock (macOS).
-use parking_lot::{Mutex, MutexGuard};
+// Go's `sync.Mutex` costs nothing to create or drop and suspends the calling
+// goroutine on contention rather than OS-blocking its worker thread; actions
+// (such as parallel HashAgg spill wait) and memory arbitration can suspend
+// while a tracker mutex is held.
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 
 use super::action::ArcAction;
 use super::{
@@ -31,8 +33,9 @@ use super::{
 };
 use tidb_sqlkiller::{KillSignal, SqlKiller};
 
+#[track_caller]
 fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock()
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Go `Tracker.Killer`, a pointer that is nil until a session sets it: the
@@ -636,7 +639,7 @@ impl Tracker {
     }
 
     fn can_clear_orphan_subtree(self: &Arc<Self>) -> bool {
-        let children = self.children.lock();
+        let children = lock_unpoison(&self.children);
         let mut child_weak_refs = 0usize;
         for list in children.values() {
             for child in list {
@@ -644,7 +647,7 @@ impl Tracker {
                     return false;
                 }
                 if child.has_parent.load(SeqCst)
-                    && std::ptr::eq(child.parent.lock().as_ptr(), Arc::as_ptr(self))
+                    && std::ptr::eq(lock_unpoison(&child.parent).as_ptr(), Arc::as_ptr(self))
                 {
                     child_weak_refs += 1;
                 }
@@ -661,7 +664,7 @@ impl Tracker {
 
     fn try_clear_orphan_children(self: &Arc<Self>) -> bool {
         let dropped = {
-            let mut children = self.children.lock();
+            let mut children = lock_unpoison(&self.children);
             let mut child_weak_refs = 0usize;
             for list in children.values() {
                 for child in list {
@@ -669,7 +672,7 @@ impl Tracker {
                         return false;
                     }
                     if child.has_parent.load(SeqCst)
-                        && std::ptr::eq(child.parent.lock().as_ptr(), Arc::as_ptr(self))
+                        && std::ptr::eq(lock_unpoison(&child.parent).as_ptr(), Arc::as_ptr(self))
                     {
                         child_weak_refs += 1;
                     }
@@ -778,7 +781,7 @@ impl Tracker {
             0
         };
         let helper = Arc::new(TrackerArbitrationHelper {
-            killer: Arc::clone(&killer),
+            killer,
             heap_inuse: AtomicI64::new(0),
         });
         let context = ArbitrationContext::new(
@@ -826,6 +829,12 @@ impl Tracker {
     /// Releases this statement's arbitrator budget before the tracker leaves
     /// the session tree.
     pub fn detach_mem_arbitrator(&self, exception: bool) -> bool {
+        // Go `if m := t.MemArbitrator; m == nil { return false }`: the flag
+        // is set with the registration, under its lock, by the statement's
+        // own setup; without one there is nothing to take or finish.
+        if !self.has_arbitration.load(SeqCst) {
+            return false;
+        }
         let registration = {
             let mut active = lock_unpoison(&self.arbitration);
             let registration = active.take();
@@ -963,9 +972,7 @@ impl Tracker {
         if let Some(old) = self.get_parent() {
             old.remove(self);
         }
-        parent
-            .children
-            .lock()
+        lock_unpoison(&parent.children)
             .entry(self.label())
             .or_default()
             .push(Arc::clone(self));
@@ -996,7 +1003,7 @@ impl Tracker {
         let label = old_child.label();
         let mut found = false;
         {
-            let mut children = self.children.lock();
+            let mut children = lock_unpoison(&self.children);
             if let Some(list) = children.get_mut(&label) {
                 if let Some(i) = list.iter().position(|c| Arc::ptr_eq(c, old_child)) {
                     // Go deletes the emptied label; the list is kept here (every
@@ -1034,7 +1041,7 @@ impl Tracker {
         new_child.set_parent(Some(self));
 
         {
-            let mut children = self.children.lock();
+            let mut children = lock_unpoison(&self.children);
             if let Some(list) = children.get_mut(&old_child.label()) {
                 if let Some(i) = list.iter().position(|c| Arc::ptr_eq(c, old_child)) {
                     new_consumed -= old_child.bytes_consumed();
@@ -1259,15 +1266,14 @@ impl Tracker {
         if self.label() == label {
             return Some(Arc::clone(self));
         }
-        self.children
-            .lock()
+        lock_unpoison(&self.children)
             .get(&label)
             .and_then(|list| list.first().cloned())
     }
 
     /// Go `SearchTrackerConsumedMoreThanNBytes`.
     pub fn search_tracker_consumed_more_than_n_bytes(&self, limit: i64) -> Vec<Arc<Tracker>> {
-        let children = self.children.lock();
+        let children = lock_unpoison(&self.children);
         let mut res = Vec::new();
         for list in children.values() {
             for tracker in list {
@@ -1297,7 +1303,7 @@ impl Tracker {
             "{indent}  \"consumed\": {}",
             format_bytes(self.bytes_consumed())
         );
-        let children = self.children.lock();
+        let children = lock_unpoison(&self.children);
         let mut labels: Vec<i64> = children.keys().copied().collect();
         labels.sort_unstable();
         let deeper = format!("{indent}  ");
@@ -1362,19 +1368,19 @@ impl Tracker {
         self.detach();
         // Lowering the usage never checks the killer.
         let _ = self.replace_bytes_used(0);
-        self.children.lock().clear();
+        lock_unpoison(&self.children).clear();
     }
 
     fn get_parent(&self) -> Option<Arc<Tracker>> {
         if self.has_parent.load(SeqCst) {
-            self.parent.lock().upgrade()
+            lock_unpoison(&self.parent).upgrade()
         } else {
             None
         }
     }
 
     fn set_parent(&self, parent: Option<&Arc<Tracker>>) {
-        let mut current = self.parent.lock();
+        let mut current = lock_unpoison(&self.parent);
         *current = parent.map(Arc::downgrade).unwrap_or_default();
         self.has_parent.store(parent.is_some(), SeqCst);
     }
@@ -1386,8 +1392,7 @@ impl Tracker {
 
     /// Children snapshot (Go `GetChildrenForTest`).
     pub fn get_children_for_test(&self) -> Vec<Arc<Tracker>> {
-        self.children
-            .lock()
+        lock_unpoison(&self.children)
             .values()
             .flat_map(|list| list.iter().cloned())
             .collect()
@@ -1408,7 +1413,7 @@ fn count_child_mem(t: &Arc<Tracker>, family: &str, map: &mut HashMap<String, i64
         format!("{family} <- [{}]", t.label())
     };
     *map.entry(name.clone()).or_insert(0) += t.bytes_consumed();
-    let children = t.children.lock();
+    let children = lock_unpoison(&t.children);
     for list in children.values() {
         for child in list {
             count_child_mem(child, &name, map);
@@ -1563,10 +1568,10 @@ mod tests {
 
     impl ActionOnExceed for BlockingAction {
         fn action(&self, _tracker: &Arc<Tracker>) {
-            if let Some(entered) = self.entered.lock().take() {
+            if let Some(entered) = lock_unpoison(&self.entered).take() {
                 entered.send(()).unwrap();
             }
-            self.release.lock().recv().unwrap();
+            lock_unpoison(&self.release).recv().unwrap();
         }
 
         fn set_fallback(&self, action: Option<ArcAction>) {
@@ -2499,5 +2504,98 @@ mod tests {
         assert!(tracker3.get_fallback_for_test(false).is_none());
         tracker3.unbind_actions();
         assert!(tracker3.get_fallback_for_test(false).is_none());
+    }
+
+    /// Regression test: two goroutines sharing a worker thread both exceed the
+    /// tracker soft limit while the first suspends inside its OOM action (e.g.
+    /// parallel HashAgg `wait_for_the_end_of_spill` on a `tidb_goruntime::sync::Condvar`).
+    /// `ActionSlot`'s mutex must suspend the second goroutine rather than
+    /// OS-blocking the worker thread, otherwise the first goroutine can never
+    /// resume after `notify_all()` to release the lock.
+    #[test]
+    fn same_worker_goroutines_do_not_deadlock_on_suspending_action() {
+        struct SuspendingSpillAction {
+            base: BaseOomAction,
+            in_spilling: tidb_goruntime::sync::Mutex<bool>,
+            done_cv: tidb_goruntime::sync::Condvar,
+            entered: mpsc::Sender<()>,
+        }
+
+        impl ActionOnExceed for SuspendingSpillAction {
+            fn action(&self, _tracker: &Arc<Tracker>) {
+                let mut spilling = self.in_spilling.lock().unwrap();
+                if *spilling {
+                    let _ = self.entered.send(());
+                    while *spilling {
+                        spilling = self.done_cv.wait(spilling).unwrap();
+                    }
+                }
+            }
+            fn set_fallback(&self, action: Option<ArcAction>) {
+                self.base.set_fallback(action);
+            }
+            fn get_fallback(&self) -> Option<ArcAction> {
+                self.base.get_fallback()
+            }
+            fn get_priority(&self) -> i64 {
+                DEF_SPILL_PRIORITY
+            }
+            fn set_finished(&self) {
+                self.base.set_finished();
+            }
+            fn is_finished(&self) -> bool {
+                self.base.is_finished()
+            }
+        }
+
+        let tracker = Tracker::new(1, 10);
+        let (entered_tx, entered_rx) = mpsc::unbounded();
+        let action = Arc::new(SuspendingSpillAction {
+            base: BaseOomAction::default(),
+            in_spilling: tidb_goruntime::sync::Mutex::new(true),
+            done_cv: tidb_goruntime::sync::Condvar::new(),
+            entered: entered_tx,
+        });
+        tracker.fallback_old_and_set_new_action_for_soft_limit(Arc::clone(&action) as ArcAction);
+
+        let (done_tx, done_rx) = mpsc::unbounded();
+        let t1 = Arc::clone(&tracker);
+        let d1 = done_tx.clone();
+        let _parent = tidb_goruntime::proc::spawn(1024 * 1024, move || {
+            let t2 = Arc::clone(&t1);
+            let d2 = done_tx;
+            // `proc::go` places the child goroutine on the same worker, matching
+            // `cop_iterator::spawn_cop_worker`.
+            let _sibling = tidb_goruntime::proc::go(1024 * 1024, move || {
+                t2.consume(9).unwrap();
+                let _ = d2.send(2usize);
+            })
+            .expect("spawn sibling goroutine");
+            t1.consume(9).unwrap();
+            let _ = d1.send(1usize);
+        })
+        .expect("spawn parent goroutine");
+
+        // Wait until one goroutine enters the action and suspends on `done_cv`.
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first goroutine must enter suspending action");
+        // Give the sibling goroutine on the same worker time to hit `ActionSlot::try_action`.
+        std::thread::sleep(Duration::from_millis(100));
+
+        // Finish spilling and wake the suspended goroutine.
+        {
+            let mut spilling = action.in_spilling.lock().unwrap();
+            *spilling = false;
+            action.done_cv.notify_all();
+        }
+
+        let first = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first goroutine deadlocked waiting on ActionSlot");
+        let second = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second goroutine deadlocked waiting on ActionSlot");
+        assert_ne!(first, second);
     }
 }

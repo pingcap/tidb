@@ -26,7 +26,6 @@
 //! what the previous optimized statement left, exactly as Go's slow log does.
 
 use std::sync::Arc;
-use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Go `RewritePhaseInfo`.
@@ -83,9 +82,10 @@ struct State {
 }
 
 /// A session's [`PhaseDurations`], shared with every statement context and
-/// snapshot the session's statements use.
+/// snapshot the session's statements use. Go keeps them as plain
+/// `SessionVars` fields its session goroutine writes; so does this.
 #[derive(Clone, Debug, Default)]
-pub struct SessionPhaseDurations(Arc<Mutex<State>>);
+pub struct SessionPhaseDurations(Arc<tidb_hack::go_plain::GoPlain<State>>);
 
 impl SessionPhaseDurations {
     /// The address of the shared state: equal for two handles on one state.
@@ -94,10 +94,8 @@ impl SessionPhaseDurations {
         std::sync::Arc::as_ptr(&self.0) as *const () as usize
     }
 
-    fn state(&self) -> tidb_goruntime::sync::MutexGuard<'_, State> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn state(&self) -> tidb_hack::go_plain::GoMut<'_, State> {
+        self.0.write()
     }
 
     /// The values in force.

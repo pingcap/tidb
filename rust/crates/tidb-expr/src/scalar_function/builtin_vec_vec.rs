@@ -149,14 +149,12 @@ pub(super) fn eval(
     })
 }
 
-#[inline]
 fn decoded(bytes: &[u8]) -> VectorFloat32Ref<'_> {
     VectorFloat32Ref::from_encoded(bytes)
         .unwrap_or_else(|error| panic!("invalid VectorFloat32 chunk cell: {error}"))
 }
 
 /// Go: a NaN distance is NULL.
-#[inline]
 fn write_distance(cell: &mut [u8; 8], present: &mut u8, bit: u8, distance: f64) {
     if distance.is_nan() {
         *present &= !bit;

@@ -31,7 +31,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Duration as ChronoDuration, Local, SecondsFormat, TimeZone, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Local, SecondsFormat, Utc};
 use tidb_datatype::EXPLAIN_FORMAT_ROW;
 use tidb_log::{Field, Value};
 
@@ -790,8 +790,9 @@ pub fn record_goroutine_profile_for_benchmark(record_dir: &Path) -> io::Result<(
 
 /// Go `getPlanString`.
 fn get_plan_string(info: &ProcessInfo) -> String {
+    let brief_binary_plan = info.brief_binary_plan.get();
     let rows = decode_binary_plan_for_connection(
-        info.brief_binary_plan.as_bytes(),
+        brief_binary_plan.as_bytes(),
         EXPLAIN_FORMAT_ROW,
         true,
     )

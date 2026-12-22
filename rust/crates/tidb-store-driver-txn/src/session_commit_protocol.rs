@@ -28,7 +28,9 @@ use tidb_vardef::global_sysvar_initial::{
 /// interruptible request (`Backoffer.CheckKilled`).
 #[derive(Clone)]
 pub struct KvKillSignal {
+    /// Go `KVVars.Killed`.
     pub killed: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    /// Go `KVVars.KillSignalHandler`.
     pub handler: std::sync::Arc<dyn tikv_client::kv::KillSignalHandler>,
 }
 
@@ -80,10 +82,12 @@ pub struct SessionTransactionOptions {
     /// Go `SessionVars.KVVars` (`txn.SetVars`): `tidb_backoff_lock_fast`
     /// and `tidb_backoff_weight`, which scale the client's backoffs.
     pub backoff_lock_fast: i32,
+    /// Go `KVVars.BackOffWeight`.
     pub backoff_weight: i32,
     /// Go `KVVars.DisableTxnFile` (`!tidb_enable_txn_file`) and
     /// `KVVars.TxnFileMinMutationSize` (`tidb_txn_file_min_mutation_size`).
     pub disable_txn_file: bool,
+    /// Go `KVVars.TxnFileMinMutationSize`.
     pub txn_file_min_mutation_size: u64,
     /// Go `SessionVars.KVVars`' kill half (`Killed`, `KillSignalHandler`).
     /// `None` for a transaction no SQL session owns.
@@ -191,14 +195,11 @@ impl SessionTransactionOptions {
         // Go `NewTiKVTxn`'s `txn.SetKVFilter(TiDBKVFilter{})`, which
         // `session.doCommit` replaces with `temporaryTableKVFilter` for a
         // transaction that may hold temporary rows.
-        static DEFAULT_TIDB_KV_FILTER: std::sync::LazyLock<
-            std::sync::Arc<dyn tikv_client::KvFilter>,
-        > = std::sync::LazyLock::new(|| std::sync::Arc::new(TiDBKVFilter));
         match self.temporary_tables {
             Some(tables) => transaction.set_kv_filter(std::sync::Arc::new(
                 TemporaryTableKVFilter { tables },
             )),
-            None => transaction.set_kv_filter(std::sync::Arc::clone(&DEFAULT_TIDB_KV_FILTER)),
+            None => transaction.set_kv_filter(default_tidb_kv_filter()),
         }
         transaction.set_commit_protocol(self.commit_protocol);
         transaction.set_assertion_level(self.assertion_level);
@@ -509,4 +510,11 @@ mod tests {
             "OFF"
         );
     }
+}
+
+/// Go's stateless `TiDBKVFilter{}`, shared by every transaction.
+pub(crate) fn default_tidb_kv_filter() -> std::sync::Arc<dyn tikv_client::KvFilter> {
+    static DEFAULT_TIDB_KV_FILTER: std::sync::LazyLock<std::sync::Arc<dyn tikv_client::KvFilter>> =
+        std::sync::LazyLock::new(|| std::sync::Arc::new(TiDBKVFilter));
+    std::sync::Arc::clone(&DEFAULT_TIDB_KV_FILTER)
 }

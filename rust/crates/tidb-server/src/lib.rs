@@ -24,6 +24,8 @@
 //! `CLIENT_SSL` only when material is available, upgrades an `SSLRequest`,
 //! then reads the handshake response from the encrypted stream.
 
+#![recursion_limit = "256"]
+
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
@@ -51,6 +53,7 @@ pub mod binary_params;
 pub mod prepared_statement;
 pub mod error_packet;
 pub mod command;
+/// Result-set packets: column definitions, rows and EOF.
 pub mod resultset;
 pub mod resultset_stream;
 pub mod server_errors;
@@ -435,7 +438,7 @@ fn initialize_temp_dir(config: &NodeConfig) -> Result<(), RunConfiguredNodeError
 static SYSTEM_TIME_JUMP_BACKWARD_COUNT: AtomicU64 = AtomicU64::new(0);
 
 fn start_system_time_monitor() {
-    let _ = std::thread::spawn(|| {
+    let _ = tidb_goruntime::go::spawn(|| {
         tidb_systimemon::start_monitor(SystemTime::now, || {
             SYSTEM_TIME_JUMP_BACKWARD_COUNT.fetch_add(1, Ordering::Relaxed);
             tidb_metrics::server::TIME_JUMP_BACK_TOTAL.inc();
@@ -457,7 +460,7 @@ fn install_server_boot_gauges() {
     let parallelism = std::thread::available_parallelism()
         .map(|count| count.get())
         .unwrap_or(1);
-    tidb_metrics::server::MAXPROCS.set(parallelism as i64);
+    tidb_metrics::server::MAXPROCS.set(parallelism as f64);
     // Go `util`'s `init` sets the gauge with `gogcValue`.
     tidb_util::gogc::get_gogc();
     let config = tidb_config::config_tree::config::get_global_config();

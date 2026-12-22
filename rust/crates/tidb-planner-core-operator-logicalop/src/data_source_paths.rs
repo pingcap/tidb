@@ -55,7 +55,7 @@ pub fn split_correlated_access_conditions(
             let Expression::Column(column) = column else {
                 continue;
             };
-            if column.ret_type.as_ref().is_some_and(|tp| {
+            if column.ret_type.as_deref().is_some_and(|tp| {
                 tp.eval_type() == tidb_datatype::EvalType::String
                     && !tidb_datatype::compatible_collate(
                         fun.collation.charset_and_collation().1,
@@ -98,7 +98,7 @@ pub fn split_correlated_access_conditions(
                 // fallback can discard this column and the remaining suffix,
                 // so keep their predicates.
                 reserve_suffix = reserve_suffix
-                    || columns[i].ret_type.as_ref().is_some_and(|tp| {
+                    || columns[i].ret_type.as_deref().is_some_and(|tp| {
                         tp.code() == tidb_datatype::FieldTypeCode::Timestamp
                     });
                 reserved[j] = reserve_suffix;
@@ -260,9 +260,9 @@ mod tests {
 
     fn range(low: Datum, high: Datum) -> Range {
         Range {
-            collators: vec![tidb_charset::Collation::Binary; 1],
-            low_val: vec![low].into(),
-            high_val: vec![high].into(),
+            collators: tidb_ranger::types::Collators::from_elem(tidb_charset::Collation::Binary, 1),
+            low_val: tidb_ranger::types::RangeBound::one(low),
+            high_val: tidb_ranger::types::RangeBound::one(high),
             low_exclude: false,
             high_exclude: false,
         }

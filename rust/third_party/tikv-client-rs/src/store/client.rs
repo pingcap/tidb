@@ -11,12 +11,14 @@ use futures::Stream;
 use tokio::sync::Notify;
 use tonic::codec::CompressionEncoding;
 use tonic::metadata::MetadataValue;
-use tonic::transport::Channel;
+use crate::go::transport::Channel;
 use tonic::IntoRequest;
 use tonic::Request as TonicRequest;
 
-use super::batch::{BatchCommandsDispatcher, BatchCommandsWorker, BatchRequestStageMetrics};
-use super::BatchCommandRequest;
+use super::batch::{
+    BatchCommandEntry, BatchCommandSubmission, BatchCommandsDispatcher, BatchCommandsWorker,
+    BatchRequestStageMetrics,
+};
 use super::Request;
 use super::ResourceControlPatch;
 use crate::proto::debugpb::debug_client::DebugClient;
@@ -194,7 +196,7 @@ impl TikvConnect {
         let mut debug_clients = Vec::with_capacity(connection_count);
         let mut channels = Vec::with_capacity(connection_count);
         for _ in 0..connection_count {
-            let (client, debug_client, channel) = self
+            let channel = self
                 .security_mgr
                 .connect_with_http2_settings_and_timeout(
                     address,
@@ -203,36 +205,37 @@ impl TikvConnect {
                     self.grpc_initial_stream_window_size,
                     self.grpc_initial_connection_window_size,
                     Some(self.dial_timeout),
-                    |channel| {
-                        let debug_client = DebugClient::new(channel.clone())
-                            .max_decoding_message_size(self.grpc_max_decoding_message_size)
-                            .accept_compressed(CompressionEncoding::Gzip);
-                        let debug_client = if self.send_gzip_requests {
-                            debug_client.send_compressed(CompressionEncoding::Gzip)
-                        } else {
-                            debug_client
-                        };
-                        let client = TikvClient::new(channel.clone())
-                            .max_decoding_message_size(self.grpc_max_decoding_message_size)
-                            .accept_compressed(CompressionEncoding::Gzip);
-                        let client = if self.send_gzip_requests {
-                            client.send_compressed(CompressionEncoding::Gzip)
-                        } else {
-                            client
-                        };
-                        (client, debug_client, channel)
-                    },
+                    |channel| channel,
                 )
                 .await?;
+            let debug_client = DebugClient::new(channel.clone())
+                .max_decoding_message_size(self.grpc_max_decoding_message_size)
+                .accept_compressed(CompressionEncoding::Gzip);
+            let debug_client = if self.send_gzip_requests {
+                debug_client.send_compressed(CompressionEncoding::Gzip)
+            } else {
+                debug_client
+            };
+            let client = TikvClient::new(channel.clone())
+                .max_decoding_message_size(self.grpc_max_decoding_message_size)
+                .accept_compressed(CompressionEncoding::Gzip);
+            let client = if self.send_gzip_requests {
+                client.send_compressed(CompressionEncoding::Gzip)
+            } else {
+                client
+            };
             clients.push(client);
             debug_clients.push(debug_client);
             channels.push(channel);
         }
-        Ok(
-            KvRpcClient::new_with_debug_clients(clients, debug_clients, self.timeout)
-                .with_channels(channels)
-                .with_open_tracing(self.open_tracing_enable),
-        )
+        let mut client = KvRpcClient::new_with_debug_clients(clients, debug_clients, self.timeout)
+            .with_channels(channels)
+            .with_open_tracing(self.open_tracing_enable);
+        client.stream_settings = Some(StreamSettings {
+            max_decoding_message_size: self.grpc_max_decoding_message_size,
+            send_gzip: self.send_gzip_requests,
+        });
+        Ok(client)
     }
 
     /// client-go `NewRPCClient` with the options `config` carries: timeouts,
@@ -362,6 +365,11 @@ impl KvConnect for TikvConnect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tonic::transport::Channel;
+
+    async fn test_client(uri: String) -> TikvClient<crate::go::transport::Channel> {
+        TikvClient::new(Channel::from_shared(uri).unwrap().connect().await.unwrap().into())
+    }
     use serial_test::serial;
     use std::convert::Infallible;
     use std::sync::atomic::AtomicUsize;
@@ -506,7 +514,7 @@ mod tests {
     async fn a_pool_resolves_a_stores_metrics_once() {
         let client = KvRpcClient::new(
             vec![TikvClient::new(
-                Channel::from_static("http://127.0.0.1:1").connect_lazy(),
+                Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
             )],
             Duration::from_secs(1),
         );
@@ -521,14 +529,23 @@ mod tests {
             ..Default::default()
         };
         let first = client.store_metrics(&request(7));
-        assert!(Arc::ptr_eq(&first, &client.store_metrics(&request(7))));
-        assert!(Arc::ptr_eq(
-            &first,
-            &client.clone().store_metrics(&request(7))
-        ));
+        assert!(matches!(first, StoreMetricsRef::Pinned(_)));
+        assert!(std::ptr::eq(&*first, &*client.store_metrics(&request(7))));
+        let cloned = client.clone();
+        assert!(std::ptr::eq(&*first, &*cloned.store_metrics(&request(7))));
         let other = client.store_metrics(&request(8));
-        assert!(!Arc::ptr_eq(&first, &other));
+        assert!(!std::ptr::eq(&*first, &*other));
         assert_eq!(other.rpc.store_id(), 8);
+        // client-go's cache of the last other store, replaced when a request
+        // names yet another one; the first store stays pinned.
+        let StoreMetricsRef::Shared(other) = other else {
+            panic!("a second store's observers are not the pinned ones");
+        };
+        let StoreMetricsRef::Shared(again) = client.store_metrics(&request(8)) else {
+            panic!("a second store's observers are not the pinned ones");
+        };
+        assert!(Arc::ptr_eq(&other, &again));
+        assert!(std::ptr::eq(&*first, &*client.store_metrics(&request(7))));
     }
 
     #[tokio::test]
@@ -551,7 +568,7 @@ mod tests {
             .connect()
             .await
             .unwrap();
-        let client = KvRpcClient::new(vec![TikvClient::new(channel)], Duration::from_secs(1))
+        let client = KvRpcClient::new(vec![TikvClient::new(channel.into())], Duration::from_secs(1))
             .with_open_tracing(true);
 
         client
@@ -688,9 +705,7 @@ mod tests {
             Ok(())
         })));
         let rpc = KvRpcClient::new(
-            vec![TikvClient::connect(format!("http://{address}"))
-                .await
-                .unwrap()],
+            vec![test_client(format!("http://{address}")).await],
             Duration::from_secs(1),
         );
         rpc.dispatch_with_forwarded_host(
@@ -728,9 +743,7 @@ mod tests {
         })));
         let client = KvClient::with_connection_info(
             KvRpcClient::new(
-                vec![TikvClient::connect(format!("http://{address}"))
-                    .await
-                    .unwrap()],
+                vec![test_client(format!("http://{address}")).await],
                 Duration::from_secs(1),
             ),
             "store-stream".to_owned(),
@@ -810,9 +823,7 @@ mod tests {
         })));
         let rpc = KvClient::with_connection_info(
             KvRpcClient::new(
-                vec![TikvClient::connect(format!("http://{address}"))
-                    .await
-                    .unwrap()],
+                vec![test_client(format!("http://{address}")).await],
                 Duration::from_secs(1),
             ),
             "store-a".to_owned(),
@@ -868,7 +879,7 @@ mod tests {
     async fn source_worker_clones_share_connection_identity_assigned_after_creation() {
         let client = KvRpcClient::new(
             vec![TikvClient::new(
-                Channel::from_static("http://127.0.0.1:1").connect_lazy(),
+                Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
             )],
             Duration::from_secs(1),
         );
@@ -897,7 +908,7 @@ mod tests {
         for batch in [false, true] {
             let client = KvRpcClient::new(
                 vec![TikvClient::new(
-                    Channel::from_static("http://127.0.0.1:1").connect_lazy(),
+                    Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
                 )],
                 Duration::from_secs(1),
             );
@@ -958,9 +969,7 @@ mod tests {
         })));
         let client = KvRpcClient::new(
             vec![
-                TikvClient::connect(format!("http://{}", server.addr().unwrap()))
-                    .await
-                    .unwrap(),
+                test_client(format!("http://{}", server.addr().unwrap())).await,
             ],
             Duration::from_secs(5),
         )
@@ -991,7 +1000,7 @@ mod tests {
     #[tokio::test]
     async fn source_test_conn() {
         let clients = (0..3)
-            .map(|_| TikvClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy()))
+            .map(|_| TikvClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy().into()))
             .collect();
         let client = KvRpcClient::new(clients, Duration::from_secs(2));
         assert_eq!(
@@ -1034,16 +1043,12 @@ mod tests {
         let mut config = crate::config::TiKvClient::default();
         config.max_batch_size = 8;
         let client = KvRpcClient::new(
-            vec![TikvClient::connect(format!("http://{address}"))
-                .await
-                .unwrap()],
+            vec![test_client(format!("http://{address}")).await],
             Duration::from_secs(1),
         )
         .with_batch_worker(&config);
         let other_client = KvRpcClient::new(
-            vec![TikvClient::connect(format!("http://{address}"))
-                .await
-                .unwrap()],
+            vec![test_client(format!("http://{address}")).await],
             Duration::from_secs(1),
         )
         .with_batch_worker(&config);
@@ -1178,9 +1183,7 @@ mod tests {
         })));
         let address = server.addr().unwrap();
         let client = KvRpcClient::new(
-            vec![TikvClient::connect(format!("http://{address}"))
-                .await
-                .unwrap()],
+            vec![test_client(format!("http://{address}")).await],
             Duration::from_secs(1),
         )
         .with_batch_worker(&crate::config::TiKvClient::default());
@@ -1244,9 +1247,7 @@ mod tests {
         })));
         let address = server.addr().unwrap();
         let client = KvRpcClient::new(
-            vec![TikvClient::connect(format!("http://{address}"))
-                .await
-                .unwrap()],
+            vec![test_client(format!("http://{address}")).await],
             Duration::from_secs(1),
         )
         .with_batch_worker(&crate::config::TiKvClient::default());
@@ -1364,8 +1365,8 @@ mod tests {
             .await
             .unwrap();
         let client = KvRpcClient::new_with_debug_clients(
-            vec![TikvClient::new(channel.clone())],
-            vec![DebugClient::new(channel)],
+            vec![TikvClient::new(channel.clone().into())],
+            vec![DebugClient::new(channel.into())],
             Duration::from_secs(1),
         );
 
@@ -1502,6 +1503,24 @@ pub trait KvClient {
         }
     }
 
+    /// client-go `Client.SendRequest` on the caller's goroutine (Part F of
+    /// the go-shaped hot path plan). The default waits for
+    /// [`Self::dispatch_patched`] under `ctx`; the TiKV transport queues a
+    /// batched request and parks on its reply.
+    fn send_request_blocking(
+        &self,
+        ctx: &crate::context::Context,
+        req: &dyn Request,
+        patch: Option<&ResourceControlPatch>,
+        timeout: Option<Duration>,
+        forwarded_host: &str,
+    ) -> Result<Box<dyn Any>>
+    where
+        Self: Sync,
+    {
+        wait_for(ctx, ctx.scope(self.dispatch_patched(req, patch, timeout, forwarded_host)))
+    }
+
     /// Installs the source `ClientEventListener` for this concrete transport.
     /// Test/custom clients may retain the default no-op behavior.
     fn set_event_listener(&self, _listener: Arc<dyn ClientEventListener>) {}
@@ -1531,6 +1550,12 @@ pub trait KvClient {
     fn is_idle(&self) -> bool {
         false
     }
+
+    /// Neither [`Self::is_idle`] nor [`Self::is_closed`]; a client may answer
+    /// from one read of its connection.
+    fn is_live(&self) -> bool {
+        !self.is_idle() && !self.is_closed()
+    }
 }
 
 /// Receives store health information attached to BatchCommands responses.
@@ -1542,6 +1567,26 @@ pub trait ClientEventListener: Send + Sync {
 
 /// This client handles requests for a single TiKV node. It converts the data
 /// types and abstractions of the client program into the grpc data types.
+/// BatchCommands streams opened on the embedder's connections directly
+/// ([`KvRpcClient::open_raw_batch_commands_on`]).
+static RAW_BATCH_STREAMS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many BatchCommands streams this process opened as raw streams on the
+/// embedder's connections, for an embedder's tests: the other kind goes
+/// through tonic's body and codec.
+#[doc(hidden)]
+#[must_use]
+pub fn raw_batch_streams_opened() -> usize {
+    RAW_BATCH_STREAMS.load(Ordering::Relaxed)
+}
+
+/// What [`KvRpcClient::stream_settings`] keeps.
+#[derive(Clone, Copy, Debug)]
+struct StreamSettings {
+    max_decoding_message_size: usize,
+    send_gzip: bool,
+}
+
 #[derive(Clone)]
 pub struct KvRpcClient {
     read_connector: Option<Arc<TikvConnect>>,
@@ -1549,6 +1594,10 @@ pub struct KvRpcClient {
     /// The pool's channels, for client-go's `waitConnReady`; absent for a
     /// pool built from clients alone.
     channels: Option<Arc<[Channel]>>,
+    /// The message limit and compression its generated clients were built
+    /// with, which a BatchCommands stream opened on a channel takes too;
+    /// absent for a pool built from clients alone.
+    stream_settings: Option<StreamSettings>,
     debug_clients: Option<Arc<[DebugClient<Channel>]>>,
     connection_states: Arc<[AtomicU8]>,
     next_client: Arc<AtomicUsize>,
@@ -1557,9 +1606,31 @@ pub struct KvRpcClient {
     event_listener: Arc<RwLock<Option<Arc<dyn ClientEventListener>>>>,
     connection: Arc<arc_swap::ArcSwapOption<ConnectionInfo>>,
     open_tracing_enable: bool,
-    /// client-go `connPool.metrics`: the observers of the store the last
-    /// request named, replaced when a request names another store.
+    /// client-go `connPool.metrics`, a cache of the observers of the store
+    /// a request names. The first store named keeps its observers here for
+    /// the pool's life, so a request to it borrows them (Go loads a pointer;
+    /// a shared `Arc` would be a reference count every sender writes).
+    pinned_store_metrics: Arc<std::sync::OnceLock<StoreMetrics>>,
+    /// The observers of the store the last request named when it is not the
+    /// pinned one, replaced when a request names yet another store.
     store_metrics: Arc<arc_swap::ArcSwapOption<StoreMetrics>>,
+}
+
+/// The observers [`KvRpcClient::store_metrics`] found for a request.
+enum StoreMetricsRef<'a> {
+    Pinned(&'a StoreMetrics),
+    Shared(Arc<StoreMetrics>),
+}
+
+impl std::ops::Deref for StoreMetricsRef<'_> {
+    type Target = StoreMetrics;
+
+    fn deref(&self) -> &StoreMetrics {
+        match self {
+            StoreMetricsRef::Pinned(metrics) => metrics,
+            StoreMetricsRef::Shared(metrics) => metrics,
+        }
+    }
 }
 
 /// client-go `storeMetrics`: one store's send-request and BatchCommands
@@ -1635,6 +1706,7 @@ impl KvRpcClient {
 }
 
 impl KvRpcClient {
+    #[cfg(test)]
     pub(crate) fn new(rpc_clients: Vec<TikvClient<Channel>>, timeout: Duration) -> Self {
         Self::new_inner(rpc_clients, None, timeout)
     }
@@ -1669,6 +1741,7 @@ impl KvRpcClient {
             read_connector: None,
             rpc_clients: rpc_clients.into(),
             channels: None,
+            stream_settings: None,
             debug_clients,
             connection_states,
             next_client: Arc::new(AtomicUsize::new(0)),
@@ -1676,6 +1749,7 @@ impl KvRpcClient {
             batch_worker: None,
             event_listener: Arc::new(RwLock::new(None)),
             connection: Arc::new(arc_swap::ArcSwapOption::empty()),
+            pinned_store_metrics: Arc::new(std::sync::OnceLock::new()),
             store_metrics: Arc::new(arc_swap::ArcSwapOption::empty()),
             open_tracing_enable: false,
         }
@@ -1742,19 +1816,31 @@ impl KvRpcClient {
     /// `request` names. The pool is selected by address, so a request may
     /// name another store than the last one; its observers then replace the
     /// cached ones.
-    fn store_metrics(&self, request: &dyn Request) -> Arc<StoreMetrics> {
+    fn store_metrics(&self, request: &dyn Request) -> StoreMetricsRef<'_> {
         let store_id = request
             .tikv_context()
             .and_then(|context| context.peer.as_ref())
             .map_or(0, |peer| peer.store_id);
+        let pinned = self
+            .pinned_store_metrics
+            .get_or_init(|| StoreMetrics::new(store_id));
+        if pinned.rpc.store_id() == store_id {
+            return StoreMetricsRef::Pinned(pinned);
+        }
+        self.other_store_metrics(store_id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn other_store_metrics(&self, store_id: u64) -> StoreMetricsRef<'_> {
         if let Some(metrics) = self.store_metrics.load_full() {
             if metrics.rpc.store_id() == store_id {
-                return metrics;
+                return StoreMetricsRef::Shared(metrics);
             }
         }
         let metrics = Arc::new(StoreMetrics::new(store_id));
         self.store_metrics.store(Some(Arc::clone(&metrics)));
-        metrics
+        StoreMetricsRef::Shared(metrics)
     }
 
     pub(crate) fn batch_metric_target(&self) -> String {
@@ -1765,7 +1851,6 @@ impl KvRpcClient {
             .unwrap_or_default()
     }
 
-    #[inline]
     pub(crate) fn batch_metric_target_eq(&self, expected: &str) -> bool {
         self.connection
             .load()
@@ -1902,6 +1987,130 @@ impl KvRpcClient {
         result
     }
 
+    /// [`Self::open_batch_commands_on`] for frames the batch loop has already
+    /// encoded ([`super::batch::EncodedBatchCommandsRequest`], whose bytes are
+    /// the generated message's): tonic writes them as they are, through a
+    /// codec over the encoded type, so a frame is encoded once, at submit. On
+    /// a pool built from clients alone (a test's) each frame is decoded into
+    /// the generated message for the generated client.
+    pub(crate) async fn open_encoded_batch_commands_on<S>(
+        &self,
+        connection_index: usize,
+        forwarded_host: &str,
+        requests: S,
+    ) -> Result<tonic::codec::Streaming<crate::proto::tikvpb::BatchCommandsResponse>>
+    where
+        S: Stream<Item = super::batch::EncodedBatchCommandsRequest> + Send + 'static,
+    {
+        let channel = self.channels.as_ref().and_then(|channels| channels.get(connection_index).cloned());
+        let (Some(channel), Some(settings)) = (channel, self.stream_settings) else {
+            return self
+                .open_batch_commands_on(connection_index, forwarded_host, futures::StreamExt::map(requests, |request| request.decode_typed()))
+                .await;
+        };
+        assert!(
+            connection_index < self.rpc_clients.len(),
+            "batch connection index must belong to this pool"
+        );
+        self.set_connection_state(connection_index, GrpcConnectionState::Connecting);
+        let result = async {
+            // The settings `TikvConnect` gives the generated client of this
+            // connection.
+            let mut grpc = tonic::client::Grpc::new(channel)
+                .max_decoding_message_size(settings.max_decoding_message_size)
+                .accept_compressed(CompressionEncoding::Gzip);
+            if settings.send_gzip {
+                grpc = grpc.send_compressed(CompressionEncoding::Gzip);
+            }
+            let mut request = Self::batch_commands_request(requests, forwarded_host, connection_index)?;
+            crate::trace::inject_grpc_trace_metadata(request.metadata_mut(), self.open_tracing_enable);
+            request
+                .extensions_mut()
+                .insert(tonic::GrpcMethod::new("tikvpb.Tikv", "BatchCommands"));
+            grpc.ready()
+                .await
+                .map_err(|error| {
+                    let error: tonic::codegen::StdError = error.into();
+                    tonic::Status::unknown(format!("Service was not ready: {error}"))
+                })?;
+            let codec = tonic_prost::ProstCodec::<
+                super::batch::EncodedBatchCommandsRequest,
+                crate::proto::tikvpb::BatchCommandsResponse,
+            >::default();
+            let path = tonic::codegen::http::uri::PathAndQuery::from_static("/tikvpb.Tikv/BatchCommands");
+            grpc.streaming(request, path, codec)
+                .await
+                .map(|response| response.into_inner())
+                .map_err(crate::Error::from)
+        }
+        .await;
+        self.set_connection_state(
+            connection_index,
+            if result.is_ok() {
+                GrpcConnectionState::Ready
+            } else {
+                GrpcConnectionState::TransientFailure
+            },
+        );
+        result
+    }
+
+    /// [`Self::open_batch_commands_on`] on a raw stream of the embedder's own
+    /// HTTP/2 connection ([`crate::go::grpc_stream`]), when the pooled
+    /// channel opens them and requests go uncompressed: the batch loop then
+    /// writes and reads the stream itself. `None` keeps tonic's stream.
+    pub(crate) fn open_raw_batch_commands_on(
+        &self,
+        connection_index: usize,
+        forwarded_host: &str,
+    ) -> Option<
+        impl std::future::Future<
+                Output = Result<(
+                    crate::go::grpc_stream::GrpcWriter,
+                    crate::go::grpc_stream::GrpcReader<crate::proto::tikvpb::BatchCommandsResponse>,
+                )>,
+            > + Send
+            + 'static,
+    > {
+        // The pool's own settings: a per-worker pool has no connector of its
+        // own, and those pools carry the requests of a server that is not
+        // saturated.
+        let settings = self.stream_settings?;
+        if settings.send_gzip {
+            return None;
+        }
+        let open = Arc::clone(self.channels.as_ref()?.get(connection_index)?.raw_streams()?);
+        RAW_BATCH_STREAMS.fetch_add(1, Ordering::Relaxed);
+        let max_message_size = settings.max_decoding_message_size;
+        let request = Self::batch_commands_request((), forwarded_host, connection_index);
+        let client = self.clone();
+        Some(async move {
+            let mut request = request?;
+            crate::trace::inject_grpc_trace_metadata(request.metadata_mut(), client.open_tracing_enable);
+            let mut headers = request.into_parts().0.into_headers();
+            crate::go::grpc_stream::grpc_request_headers(&mut headers);
+            let mut http_request = tonic::codegen::http::Request::post("/tikvpb.Tikv/BatchCommands")
+                .body(())
+                .expect("a static path is a valid request");
+            *http_request.headers_mut() = headers;
+            client.set_connection_state(connection_index, GrpcConnectionState::Connecting);
+            let opened = open(http_request).await;
+            client.set_connection_state(
+                connection_index,
+                if opened.is_ok() {
+                    GrpcConnectionState::Ready
+                } else {
+                    GrpcConnectionState::TransientFailure
+                },
+            );
+            let raw = opened.map_err(crate::Error::from)?;
+            Ok((
+                crate::go::grpc_stream::GrpcWriter::new(raw.send),
+                crate::go::grpc_stream::GrpcReader::new(raw.response, max_message_size),
+            ))
+        })
+    }
+
     /// Dispatches a source request through a forwarding store. This is the
     /// transport counterpart to client-go's `Request.ForwardedHost`; callers
     /// that own a request wrapper can select a forwarded target without
@@ -1933,21 +2142,21 @@ impl KvRpcClient {
         timeout: Option<Duration>,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
-        if let Some(owner) = crate::async_util::background_rpc_cancellation() {
-            if owner.is_cancelled() {
-                return Err(Error::ContextCanceled);
-            }
-            return Box::pin(async move {
-                let dispatch = self.dispatch_without_bg_cancel(request, patch, timeout, forwarded_host);
-                tokio::select! {
-                    _ = owner.cancelled() => Err(Error::ContextCanceled),
-                    result = dispatch => result,
-                }
-            })
-            .await;
+        // client-go `sendBatchRequest` selects on the store ctx's `Done()`
+        // beside the response, without allocating: the dispatch is built
+        // once and awaited alone or against the owner's cancellation.
+        let owner = crate::async_util::background_rpc_cancellation();
+        if owner.as_ref().is_some_and(crate::async_util::Cancellation::is_cancelled) {
+            return Err(Error::ContextCanceled);
         }
-        self.dispatch_without_bg_cancel(request, patch, timeout, forwarded_host)
-            .await
+        let dispatch = self.dispatch_without_bg_cancel(request, patch, timeout, forwarded_host);
+        let Some(owner) = owner else {
+            return dispatch.await;
+        };
+        tokio::select! {
+            _ = owner.cancelled() => Err(Error::ContextCanceled),
+            result = dispatch => result,
+        }
     }
 
     async fn dispatch_without_bg_cancel(
@@ -1957,25 +2166,46 @@ impl KvRpcClient {
         timeout: Option<Duration>,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
-        if let Some((key, mut request)) = resolve_lock_collapse_request(request) {
-            if let Some(patch) = patch {
-                request.apply_resource_control_patch(patch);
+        // Only a ResolveLock request can collapse; its copy and its future
+        // stay out of every other request's frame.
+        if request.as_any().is::<kvrpcpb::ResolveLockRequest>() {
+            if let Some(collapsed) = self.collapsed_resolve_lock(request, patch, timeout, forwarded_host) {
+                return collapsed.await;
             }
-            return Box::pin(self.dispatch_collapsed_resolve_lock(
-                key,
-                request,
-                timeout.unwrap_or(self.timeout),
-                forwarded_host,
-            ))
-            .await;
         }
-        if let Some(send) =
-            connection_thread::dispatch_connection_read(self, request, patch, timeout, forwarded_host)
-        {
-            return send.await;
-        }
-        self.dispatch_uncollapsed(request, patch, timeout, forwarded_host)
+        let (homed, timeout) =
+            match connection_thread::resolve_connection_read(self, request, patch, timeout, forwarded_host) {
+                connection_thread::HomedDispatch::Hit(client, timeout) => (Some(client), Some(timeout)),
+                connection_thread::HomedDispatch::Dial(send) => return send.await,
+                connection_thread::HomedDispatch::Bypass => (None, timeout),
+            };
+        homed
+            .as_deref()
+            .unwrap_or(self)
+            .dispatch_uncollapsed(request, patch, timeout, forwarded_host)
             .await
+    }
+
+    /// client-go `reqCollapse.tryCollapseRequest`: the shared flight of a
+    /// collapsible ResolveLock request, `None` for any other.
+    #[inline(never)]
+    fn collapsed_resolve_lock<'a>(
+        &'a self,
+        request: &dyn Request,
+        patch: Option<&ResourceControlPatch>,
+        timeout: Option<Duration>,
+        forwarded_host: &'a str,
+    ) -> Option<futures::future::BoxFuture<'a, Result<Box<dyn Any>>>> {
+        let (key, mut request) = resolve_lock_collapse_request(request)?;
+        if let Some(patch) = patch {
+            request.apply_resource_control_patch(patch);
+        }
+        Some(Box::pin(self.dispatch_collapsed_resolve_lock(
+            key,
+            request,
+            timeout.unwrap_or(self.timeout),
+            forwarded_host,
+        )))
     }
 
     async fn dispatch_collapsed_resolve_lock(
@@ -2002,7 +2232,7 @@ impl KvRpcClient {
             let forwarded_host = forwarded_host.to_owned();
             let collapser = RESOLVE_LOCK_COLLAPSER.clone();
             let spawned_flight = flight.clone();
-            tokio::spawn(async move {
+            crate::go::transport::spawn(async move {
                 let result = client
                     .dispatch_uncollapsed(&request, None, Some(READ_TIMEOUT_SHORT), &forwarded_host)
                     .await
@@ -2029,7 +2259,7 @@ impl KvRpcClient {
             });
         }
 
-        let result = tokio::time::timeout(caller_timeout, flight.wait())
+        let result = crate::go::transport::timeout(caller_timeout, flight.wait())
             .await
             .map_err(|_| {
                 crate::Error::GrpcAPI(tonic::Status::deadline_exceeded(
@@ -2076,7 +2306,7 @@ impl KvRpcClient {
         &self,
         request: &crate::proto::debugpb::GetRegionPropertiesRequest,
         timeout: Option<Duration>,
-        store_metrics: Arc<StoreMetrics>,
+        store_metrics: &StoreMetrics,
         started_at: crate::util::monotonic::Instant,
     ) -> Result<Box<dyn Any>> {
         let index = self.next_client_index();
@@ -2130,7 +2360,7 @@ impl KvRpcClient {
         request: &dyn Request,
         timeout: Option<Duration>,
         forwarded_host: &str,
-        store_metrics: Arc<StoreMetrics>,
+        store_metrics: &StoreMetrics,
         started_at: crate::util::monotonic::Instant,
     ) -> Result<Box<dyn Any>> {
         let index = self.next_client_index();
@@ -2166,6 +2396,12 @@ impl KvRpcClient {
         result
     }
 
+    // The hot path of every batched request: submit, wait for the reply,
+    // account. Everything else (a closed pool, a full queue, a timeout, a
+    // stopped worker, the unary transport) lives in functions of its own:
+    // inlined here, each such branch kept its temporaries (128-byte errors,
+    // 700-byte batch entries, whole inner futures) as separate slots of this
+    // poll function's stack frame, 22 KB that every KV request walked.
     async fn send_request(
         &self,
         request: &dyn Request,
@@ -2173,116 +2409,317 @@ impl KvRpcClient {
         timeout: Option<Duration>,
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
-        if let Some(connection) = self.connection.load().as_deref() {
-            if connection.is_closed() {
-                return Err(self.wrap_connection_error(crate::Error::GrpcAPI(
-                    tonic::Status::unavailable("TiKV connection pool is closed"),
-                )));
-            }
+        if self.connection_pool_is_closed() {
+            return Err(self.connection_pool_closed_error());
         }
         let store_metrics = self.store_metrics(request);
         let started_at = crate::util::monotonic::Instant::now();
-        if let Some(debug_req) = request
-            .as_any()
-            .downcast_ref::<crate::proto::debugpb::GetRegionPropertiesRequest>()
-        {
-            return Box::pin(self.send_debug_region_properties(
-                debug_req,
+        if request.as_any().is::<crate::proto::debugpb::GetRegionPropertiesRequest>() {
+            return Box::pin(self.send_debug_region_properties_request(
+                request,
                 timeout,
-                store_metrics,
+                &store_metrics,
                 started_at,
             ))
             .await;
         }
-        // Submit synchronously before any `.await` so `BatchCommandRequest` is
+        // Submit synchronously before any `.await` so the encoded request is
         // never captured inside `send_request`'s async Future state machine.
-        let batch_submit = self.batch_worker.as_ref().and_then(|worker| {
-            BatchCommandRequest::from_store_request(request, patch).map(|batch_request| {
-                (
-                    worker,
-                    worker.try_submit_with_stage_metrics(
-                        batch_request,
-                        request.batch_priority(),
-                        forwarded_host,
-                        Arc::clone(&store_metrics.batch_stage),
-                    ),
-                )
-            })
-        });
-        if let Some((worker, submit_result)) = batch_submit {
-            let timeout = timeout.unwrap_or(self.timeout);
-            // client-go `sendBatchRequest`'s `time.NewTimer(timeout)`: a Go
-            // timer, not the runtime's wheel (see `go::timer`).
-            let deadline = started_at + timeout;
-            let mut submission = match submit_result {
-                Ok(submission) => submission,
-                Err((entry, submission)) => {
-                    let wait_until = tokio::time::Instant::now() + deadline.saturating_duration_since(crate::util::monotonic::Instant::now());
-                    match Box::pin(worker.submit_entry_until(entry, submission, wait_until)).await {
-                        Ok(submission) => submission,
-                        Err(error) => {
-                            store_metrics
-                                .rpc
-                                .observe(request, None, started_at.elapsed());
-                            return Err(self.wrap_connection_error(error));
-                        }
-                    }
+        let Some(submit_result) = self.submit_batch(request, patch, forwarded_host, &store_metrics) else {
+            return Box::pin(self.send_unpatched_unary_request(
+                request,
+                patch,
+                timeout,
+                forwarded_host,
+                &store_metrics,
+                started_at,
+            ))
+            .await;
+        };
+        let timeout = timeout.unwrap_or(self.timeout);
+        // client-go `sendBatchRequest`'s `time.NewTimer(timeout)`: a Go
+        // timer, not the runtime's wheel (see `go::timer`).
+        let deadline = started_at + timeout;
+        let mut submission = match submit_result {
+            Ok(submission) => submission,
+            Err(waiting) => {
+                match Box::pin(self.submit_batch_when_room(waiting, deadline)).await {
+                    Ok(submission) => submission,
+                    Err(error) => return Err(self.batch_submit_failed(request, &store_metrics, started_at, error)),
                 }
-            };
-            let response = match crate::go::timer::timeout_at(deadline, submission.recv()).await {
-                None => {
-                    submission.cancellation.cancel();
-                    let error = crate::Error::GrpcAPI(tonic::Status::deadline_exceeded(
-                        submission.timeout_reason(timeout, crate::util::monotonic::Instant::now()),
-                    ));
-                    submission.complete_with_error(&error);
-                    Err(error)
-                }
-                Some(Err(_)) => {
-                    submission.cancellation.cancel();
-                    let error = crate::Error::StringError(
-                        "BatchCommands worker stopped before responding".to_owned(),
-                    );
-                    submission.complete_with_error(&error);
-                    Err(error)
-                }
-                Some(Ok(result)) => result,
             }
-            .map_err(|error| self.wrap_connection_error(error));
-            return match response {
-                Ok(mut response) => {
-                    store_metrics.rpc.observe(
-                        request,
-                        Some(response.as_ref()),
-                        started_at.elapsed(),
-                    );
-                    crate::trace::trace_exec_details_response(started_at, response.as_ref());
-                    request.decode_transport_response(response.as_mut())?;
-                    Ok(response)
-                }
-                Err(error) => {
-                    store_metrics
-                        .rpc
-                        .observe(request, None, started_at.elapsed());
-                    Err(error)
+        };
+        let response = crate::go::timer::timeout_at(deadline, submission.recv()).await;
+        self.finish_batch_response(request, response, &mut submission, &store_metrics, started_at, timeout)
+    }
+
+    /// client-go `RPCClient.SendRequest` on the caller's goroutine (Part F1
+    /// of the go-shaped hot path plan): a batched request is queued and the
+    /// goroutine parks on its reply until the timeout or `ctx` ends, as
+    /// client-go's `sendBatchRequest` selects on the entry's response, its
+    /// timer and `ctx.Done()`. A collapsible ResolveLock, a request under a
+    /// client span, a pool still dialling, the unary and debug transports and
+    /// a full queue take the async path, waited for the same way.
+    pub(crate) fn send_request_blocking(
+        &self,
+        ctx: &crate::context::Context,
+        request: &dyn Request,
+        patch: Option<&ResourceControlPatch>,
+        timeout: Option<Duration>,
+        forwarded_host: &str,
+    ) -> Result<Box<dyn Any>> {
+        if let Some(error) = ctx.err() {
+            return Err(error);
+        }
+        if request.as_any().is::<kvrpcpb::ResolveLockRequest>()
+            || crate::trace::current_client_span_context().is_some()
+        {
+            return self.send_request_bridged(ctx, request, patch, timeout, forwarded_host);
+        }
+        match connection_thread::resolve_connection_read(self, request, patch, timeout, forwarded_host) {
+            connection_thread::HomedDispatch::Hit(client, timeout) => {
+                client.send_batch_blocking(ctx, request, patch, Some(timeout), forwarded_host)
+            }
+            connection_thread::HomedDispatch::Dial(send) => wait_for(ctx, send),
+            connection_thread::HomedDispatch::Bypass => {
+                self.send_batch_blocking(ctx, request, patch, timeout, forwarded_host)
+            }
+        }
+    }
+
+    /// [`Self::send_request_blocking`]'s batch hot path.
+    fn send_batch_blocking(
+        &self,
+        ctx: &crate::context::Context,
+        request: &dyn Request,
+        patch: Option<&ResourceControlPatch>,
+        timeout: Option<Duration>,
+        forwarded_host: &str,
+    ) -> Result<Box<dyn Any>> {
+        if self.connection_pool_is_closed() {
+            return Err(self.connection_pool_closed_error());
+        }
+        if request.as_any().is::<crate::proto::debugpb::GetRegionPropertiesRequest>() {
+            return self.send_request_bridged(ctx, request, patch, timeout, forwarded_host);
+        }
+        let store_metrics = self.store_metrics(request);
+        let started_at = crate::util::monotonic::Instant::now();
+        let Some(submit_result) = self.submit_batch(request, patch, forwarded_host, &store_metrics) else {
+            return wait_for(
+                ctx,
+                self.send_unpatched_unary_request(request, patch, timeout, forwarded_host, &store_metrics, started_at),
+            );
+        };
+        let timeout = timeout.unwrap_or(self.timeout);
+        let deadline = started_at + timeout;
+        let mut submission = match submit_result {
+            Ok(submission) => submission,
+            Err(waiting) => match wait_for(ctx, async {
+                Ok(self.submit_batch_when_room(waiting, deadline).await)
+            })? {
+                Ok(submission) => submission,
+                Err(error) => return Err(self.batch_submit_failed(request, &store_metrics, started_at, error)),
+            },
+        };
+        let rpc_deadline = crate::go::rpc_deadline();
+        let response = crate::go::block_on(async {
+            let scoped_deadline = async {
+                match rpc_deadline {
+                    Some(at) => crate::go::transport::sleep_until(tokio::time::Instant::from_std(at)).await,
+                    None => std::future::pending().await,
                 }
             };
+            tokio::select! {
+                biased;
+                response = crate::go::timer::timeout_at(deadline, submission.recv()) => Some(response),
+                () = ctx.done() => None,
+                () = scoped_deadline => None,
+            }
+        });
+        let Some(response) = response else {
+            // client-go `sendBatchRequest` on `ctx.Done()`: the entry is
+            // canceled and the context's error returned.
+            submission.cancellation.cancel();
+            let error = ctx.err().unwrap_or(if rpc_deadline.is_some() {
+                crate::Error::ContextDeadlineExceeded
+            } else {
+                crate::Error::ContextCanceled
+            });
+            submission.complete_with_error(&error);
+            store_metrics.rpc.observe(request, None, started_at.elapsed());
+            return Err(error);
+        };
+        self.finish_batch_response(request, response, &mut submission, &store_metrics, started_at, timeout)
+    }
+
+    /// The async dispatch of `request`, waited for on the caller's goroutine
+    /// under `ctx`'s scopes.
+    #[cold]
+    #[inline(never)]
+    fn send_request_bridged(
+        &self,
+        ctx: &crate::context::Context,
+        request: &dyn Request,
+        patch: Option<&ResourceControlPatch>,
+        timeout: Option<Duration>,
+        forwarded_host: &str,
+    ) -> Result<Box<dyn Any>> {
+        wait_for(ctx, ctx.scope(self.dispatch_patched_inner(request, patch, timeout, forwarded_host)))
+    }
+
+    fn connection_pool_is_closed(&self) -> bool {
+        self.connection.load().as_deref().is_some_and(ConnectionInfo::is_closed)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn connection_pool_closed_error(&self) -> crate::Error {
+        self.wrap_connection_error(crate::Error::GrpcAPI(tonic::Status::unavailable(
+            "TiKV connection pool is closed",
+        )))
+    }
+
+    #[inline(never)]
+    async fn send_debug_region_properties_request(
+        &self,
+        request: &dyn Request,
+        timeout: Option<Duration>,
+        store_metrics: &StoreMetrics,
+        started_at: crate::util::monotonic::Instant,
+    ) -> Result<Box<dyn Any>> {
+        let debug_req = request
+            .as_any()
+            .downcast_ref::<crate::proto::debugpb::GetRegionPropertiesRequest>()
+            .expect("the caller checked the request's type");
+        self.send_debug_region_properties(debug_req, timeout, store_metrics, started_at).await
+    }
+
+    /// client-go `sendBatchRequest`'s non-blocking send into `batchCommandsCh`:
+    /// the request's batch copy queued, when it is a batch command and the
+    /// store has a batch worker. `Err` carries the entry a full queue did not
+    /// take.
+    #[inline(never)]
+    fn submit_batch(
+        &self,
+        request: &dyn Request,
+        patch: Option<&ResourceControlPatch>,
+        forwarded_host: &str,
+        store_metrics: &StoreMetrics,
+    ) -> Option<std::result::Result<BatchCommandSubmission, BatchSubmitWaiting>> {
+        let worker = self.batch_worker.as_ref()?;
+        let batch_request = super::command::EncodedBatchCommand::from_store_request(request, patch)?;
+        Some(worker.try_submit_with_stage_metrics(
+            batch_request,
+            request.batch_priority(),
+            forwarded_host,
+            Arc::clone(&store_metrics.batch_stage),
+        ))
+    }
+
+    /// The queue was full: wait for room until the request's deadline.
+    #[inline(never)]
+    async fn submit_batch_when_room(
+        &self,
+        (entry, submission): BatchSubmitWaiting,
+        deadline: crate::util::monotonic::Instant,
+    ) -> Result<BatchCommandSubmission> {
+        let worker = self.batch_worker.as_ref().expect("the entry came from this client's batch worker");
+        let wait_until = tokio::time::Instant::now()
+            + deadline.saturating_duration_since(crate::util::monotonic::Instant::now());
+        worker.submit_entry_until(entry, submission, wait_until).await
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn batch_submit_failed(
+        &self,
+        request: &dyn Request,
+        store_metrics: &StoreMetrics,
+        started_at: crate::util::monotonic::Instant,
+        error: crate::Error,
+    ) -> crate::Error {
+        store_metrics.rpc.observe(request, None, started_at.elapsed());
+        self.wrap_connection_error(error)
+    }
+
+    /// What the wait for a batched request's reply ended with: its metrics,
+    /// its execution-detail trace and its decoded response, or the timeout
+    /// or stopped-worker error.
+    #[inline(never)]
+    fn finish_batch_response(
+        &self,
+        request: &dyn Request,
+        response: Option<std::result::Result<Result<super::command::BatchResponsePayload>, BatchReplyDropped>>,
+        submission: &mut BatchCommandSubmission,
+        store_metrics: &StoreMetrics,
+        started_at: crate::util::monotonic::Instant,
+        timeout: Duration,
+    ) -> Result<Box<dyn Any>> {
+        match response {
+            Some(Ok(Ok(mut response))) => {
+                store_metrics.rpc.observe(request, Some(response.as_ref()), started_at.elapsed());
+                crate::trace::trace_exec_details_response(started_at, response.as_ref());
+                request.decode_transport_response(response.as_mut())?;
+                Ok(response)
+            }
+            failed => Err(self.batch_response_failed(request, failed, submission, store_metrics, started_at, timeout)),
         }
-        // The unary transport sends the request as given: its patched copy.
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn batch_response_failed(
+        &self,
+        request: &dyn Request,
+        response: Option<std::result::Result<Result<super::command::BatchResponsePayload>, BatchReplyDropped>>,
+        submission: &mut BatchCommandSubmission,
+        store_metrics: &StoreMetrics,
+        started_at: crate::util::monotonic::Instant,
+        timeout: Duration,
+    ) -> crate::Error {
+        let error = match response {
+            None => {
+                submission.cancellation.cancel();
+                let error = crate::Error::GrpcAPI(tonic::Status::deadline_exceeded(
+                    submission.timeout_reason(timeout, crate::util::monotonic::Instant::now()),
+                ));
+                submission.complete_with_error(&error);
+                error
+            }
+            Some(Err(_)) => {
+                submission.cancellation.cancel();
+                let error = crate::Error::StringError(
+                    "BatchCommands worker stopped before responding".to_owned(),
+                );
+                submission.complete_with_error(&error);
+                error
+            }
+            Some(Ok(Err(error))) => error,
+            Some(Ok(Ok(_))) => unreachable!("a response is not a failure"),
+        };
+        let error = self.wrap_connection_error(error);
+        store_metrics.rpc.observe(request, None, started_at.elapsed());
+        error
+    }
+
+    /// The unary transport sends the request as given: its patched copy.
+    #[inline(never)]
+    async fn send_unpatched_unary_request(
+        &self,
+        request: &dyn Request,
+        patch: Option<&ResourceControlPatch>,
+        timeout: Option<Duration>,
+        forwarded_host: &str,
+        store_metrics: &StoreMetrics,
+        started_at: crate::util::monotonic::Instant,
+    ) -> Result<Box<dyn Any>> {
         let patched = patch.and_then(|patch| {
             let mut owned = request.clone_request()?;
             owned.apply_resource_control_patch(patch);
             Some(owned)
         });
         let request = patched.as_deref().unwrap_or(request);
-        Box::pin(self.send_unary_request(
-            request,
-            timeout,
-            forwarded_host,
-            store_metrics,
-            started_at,
-        ))
-        .await
+        self.send_unary_request(request, timeout, forwarded_host, store_metrics, started_at).await
     }
 
     fn set_connection_state(&self, index: usize, state: GrpcConnectionState) {
@@ -2329,6 +2766,11 @@ impl KvRpcClient {
         }
     }
 }
+
+/// A batch entry a full queue did not take, with its submission.
+type BatchSubmitWaiting = (Box<BatchCommandEntry>, BatchCommandSubmission);
+/// The batch worker dropped the reply's sender.
+type BatchReplyDropped = tokio::sync::oneshot::error::RecvError;
 
 #[async_trait]
 impl KvClient for KvRpcClient {
@@ -2377,6 +2819,17 @@ impl KvClient for KvRpcClient {
         self.dispatch_patched_inner(request, patch, timeout, forwarded_host).await
     }
 
+    fn send_request_blocking(
+        &self,
+        ctx: &crate::context::Context,
+        request: &dyn Request,
+        patch: Option<&ResourceControlPatch>,
+        timeout: Option<Duration>,
+        forwarded_host: &str,
+    ) -> Result<Box<dyn Any>> {
+        KvRpcClient::send_request_blocking(self, ctx, request, patch, timeout, forwarded_host)
+    }
+
     fn set_event_listener(&self, listener: Arc<dyn ClientEventListener>) {
         KvRpcClient::set_event_listener(self, listener);
     }
@@ -2409,6 +2862,15 @@ impl KvClient for KvRpcClient {
             .is_some_and(|connection| connection.idle.load(Ordering::Acquire))
     }
 
+    /// Neither idle nor closed, from one load of the connection (every
+    /// request's homed-client and cached-client checks ask both).
+    fn is_live(&self) -> bool {
+        self.connection
+            .load()
+            .as_deref()
+            .is_none_or(|connection| !connection.idle.load(Ordering::Acquire) && !connection.is_closed())
+    }
+
     fn close(&self) {
         let connection = self.connection.load_full();
         if let Some(connection) = connection.as_ref() {
@@ -2427,4 +2889,19 @@ impl KvClient for KvRpcClient {
             );
         }
     }
+}
+
+/// Waits on the caller's goroutine for `send` or the end of `ctx`
+/// (`ContextCanceled` / `ContextDeadlineExceeded`).
+fn wait_for<T>(
+    ctx: &crate::context::Context,
+    send: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    crate::go::block_on_within_deadline(async {
+        tokio::select! {
+            biased;
+            result = send => result,
+            () = ctx.done() => Err(ctx.err().unwrap_or(crate::Error::ContextCanceled)),
+        }
+    })
 }

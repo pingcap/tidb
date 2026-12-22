@@ -95,7 +95,7 @@ impl BackupSender for MainBackupSender {
     ) {
         let ctx = ctx.clone();
         let runtime = Arc::clone(&self.runtime);
-        std::thread::spawn(move || {
+        tidb_goruntime::go::spawn_os_thread(move || {
             let res = start_backup(
                 &ctx,
                 &runtime,
@@ -149,7 +149,7 @@ pub static TIMEOUT_ONE_RESPONSE: Mutex<Duration> = Mutex::new(Duration::from_sec
 /// within the timeout.
 struct TimeoutRecv {
     refresh: Option<Sender<()>>,
-    worker: Option<std::thread::JoinHandle<()>>,
+    worker: Option<tidb_goruntime::proc::JoinHandle<()>>,
     cancel: tidb_gocontext::CancelCauseFunc,
 }
 
@@ -177,7 +177,7 @@ fn start_timeout_recv(ctx: &Context, timeout: Duration, store_id: u64) -> (Conte
     let (tx, rx) = tidb_goruntime::chan::bounded::<()>(0);
     let parent = ctx.clone();
     let cancel_w = cancel.clone();
-    let worker = std::thread::spawn(move || loop {
+    let worker = tidb_goruntime::go::spawn_os_thread(move || loop {
         select! {
             recv(parent.done()) -> _ => return,
             recv(rx) -> r => if r.is_err() { return },
@@ -406,7 +406,7 @@ pub fn observe_store_changes_async(
     pd: Arc<dyn PdClient>,
 ) {
     let ctx = ctx.clone();
-    std::thread::spawn(move || {
+    tidb_goruntime::go::spawn_os_thread(move || {
         let send_all = std::cell::Cell::new(false);
         let new_join: std::cell::RefCell<std::collections::BTreeSet<u64>> = Default::default();
         let cb = Callback {

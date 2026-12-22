@@ -51,6 +51,16 @@ impl GlobalBindingSource {
             Self::Domain(slot) => Some(slot.get().map(|handle| handle.cache())),
         }
     }
+
+    /// [`Self::cache`] holds no binding (or is Go's nil handle), read in
+    /// place; `None` for a session that reads storage itself.
+    fn is_empty(&self) -> Option<bool> {
+        match self {
+            Self::Storage => None,
+            Self::Cache(cache) => Some(cache.is_empty()),
+            Self::Domain(slot) => Some(slot.get().is_none_or(|handle| handle.cache_is_empty())),
+        }
+    }
 }
 
 impl Session {
@@ -78,19 +88,6 @@ impl Session {
         }
     }
 
-    /// Go `bindingOperator`'s `callWithSCtx(sPool, true, ...)`: the
-    /// operation runs on a session of the node's binding pool.
-    pub(crate) fn with_global_binding_storage(
-        &mut self,
-        operation: &mut dyn FnMut(
-            &dyn tidb_bindinfo::binding_operator::BindingOperatorSession,
-        ) -> Result<u64, DriverError>,
-    ) -> Result<u64, DriverError> {
-        let writer = self.global_binding_writer.clone().ok_or_else(|| {
-            DriverError::unsupported("the session's node has no binding handle")
-        })?;
-        writer.execute(operation)
-    }
 
     /// Go `planner.optimize`'s binding step: replaces the statement's hints
     /// with the matched binding's and records the match for
@@ -103,10 +100,6 @@ impl Session {
         tidb_planner::optimize::bind_sql_binding(self, stmt)
     }
 
-    pub(crate) fn bind_statement_hints(&mut self, stmt: &Stmt) -> Option<Stmt> {
-        self.bind_statement_hints_with_sql(stmt)
-            .map(|(statement, _)| statement)
-    }
 
     /// Applies the binding selected for this EXECUTE and returns its exact
     /// `BindSQL`, which Go includes in the prepared-plan cache key. A miss
@@ -184,33 +177,7 @@ impl Session {
         self.statement_keys_read.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Go `BindingHandle().ExplorePlansForSQL(sctx, sqlOrDigest, analyze)`
-    /// with the session's current database and connection charset.
-    pub(crate) fn explore_plans_for_sql(
-        &mut self,
-        sql_or_digest: &str,
-        analyze: bool,
-    ) -> Result<Vec<tidb_bindinfo::binding_auto::BindingPlanInfo>, DriverError> {
-        let writer = self.global_binding_writer.clone().ok_or_else(|| {
-            DriverError::unsupported("the session's node has no binding handle")
-        })?;
-        let current_db = self.vars.current_db.clone();
-        let (charset, collation) = (self.binding_charset(), self.binding_collation());
-        let redact_log = self.vars.enable_redact_log().to_owned();
-        writer.explore_plans_for_sql(&current_db, &charset, &collation, sql_or_digest, analyze, &redact_log)
-    }
 
-    /// Go stores `types.NewTime(FromGoTime(now.In(tz)), TypeTimestamp, 3)`,
-    /// which prints with three fractional digits.
-    pub(crate) fn binding_timestamp(&self) -> String {
-        let zone = self.session_time_zone();
-        let (seconds, nanos, offset) = self.statement_clock(&zone);
-        let at = chrono::DateTime::from_timestamp(seconds, nanos)
-            .unwrap_or_else(chrono::Utc::now)
-            .naive_utc()
-            + chrono::Duration::seconds(i64::from(offset));
-        at.format("%Y-%m-%d %H:%M:%S%.3f").to_string()
-    }
 
     /// Go `SessionVars.GetCharsetInfo`'s first half.
     pub(crate) fn binding_charset(&self) -> String {
@@ -219,42 +186,6 @@ impl Session {
             .unwrap_or_else(|_| "utf8mb4".to_owned())
     }
 
-    /// Go `prepareHints`: `ParseHintsSet` re-parses the stored `BindSQL`, and
-    /// a binding whose hints all vanish there while the hint parser warned
-    /// fails with that warning (`hintsStr == "" && len(warns) > 0`) -- so a
-    /// binding Go restores as `WRITE_SLOW_LOG(@`q` )`, which re-parses as no
-    /// hint, is refused with the 1064 at that text's EOF.
-    pub(crate) fn escalate_vanished_binding_hints(
-        &self,
-        bind_sql: &str,
-    ) -> Result<(), DriverError> {
-        let reparsed = tidb_parser::parse_with_connection_and_warnings(
-            bind_sql,
-            &self.binding_charset(),
-            &self.binding_collation(),
-        )
-        .map_err(|error| {
-            DriverError::from(tidb_util::misc::syntax_error(
-                error.compatibility_message(bind_sql),
-            ))
-        })?;
-        let Some(warning) = reparsed.warnings.into_iter().next() else {
-            return Ok(());
-        };
-        if !binding::collect_hints(&reparsed.statement)
-            .restore()
-            .is_empty()
-        {
-            return Ok(());
-        }
-        let message = warning.body().to_owned();
-        Err(DriverError::from(
-            (warning
-                .terror
-                .unwrap_or(&tidb_parser::parser_errors::ERR_WARN_OPTIMIZER_HINT_UNSUPPORTED_HINT))
-            .gen_with_stack(message),
-        ))
-    }
 
     /// Go `SessionVars.GetCharsetInfo`'s second half.
     pub(crate) fn binding_collation(&self) -> String {
@@ -348,6 +279,10 @@ impl binding::BindingMatchContext for Session {
         self.global_binding_source.cache()
     }
 
+    fn global_bindings_empty(&self) -> Option<bool> {
+        self.global_binding_source.is_empty()
+    }
+
     fn load_global_bindings(&mut self) -> Result<binding::SessionBindings, DriverError> {
         Session::load_global_bindings(self)
     }
@@ -371,7 +306,7 @@ impl binding::BindingMatchContext for Session {
 
 impl tidb_planner::optimize::PlannerBindingContext for Session {
     fn use_plan_baselines(&self) -> bool {
-        self.session_bool("tidb_use_plan_baselines", true)
+        self.vars.use_plan_baselines()
     }
 
     fn set_binding_match_duration(&mut self, elapsed: std::time::Duration) {

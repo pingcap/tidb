@@ -224,6 +224,12 @@ fn timestamp_hook_value(override_value: Option<&str>) -> String {
 pub struct CurrentTso(Arc<std::sync::atomic::AtomicU64>);
 
 impl CurrentTso {
+    /// The shared cell's address: equal for clones of one handle.
+    #[must_use]
+    pub fn identity(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
     /// Publishes the timestamp of the transaction that just opened.
     pub fn publish(&self, tso: u64) {
         self.0.store(tso, std::sync::atomic::Ordering::Release);
@@ -393,68 +399,36 @@ impl LastTxnInfo {
     }
 }
 
-/// Lazy representation of Go `SessionVars.PrevStmt` (`fmt.Stringer`),
-/// avoiding per-statement SQL + parameter formatting unless actually read
-/// (by slow log or error reporting).
-#[derive(Debug, Default)]
-pub struct PrevStmtText {
-    present: bool,
-    text: String,
-    redact_mode: String,
-    params: Option<std::sync::Arc<[tidb_datatype::Datum]>>,
-    render: Option<fn(&str, &str, Option<&[tidb_datatype::Datum]>) -> String>,
-    rendered: std::sync::OnceLock<String>,
+/// A statement's log text, rendered when first read (Go's `fmt.Stringer`
+/// values such as `FormatSQL(...)`).
+pub trait StatementText: Send + Sync + std::fmt::Debug {
+    /// The rendered text.
+    fn text(&self) -> &str;
 }
 
-impl Clone for PrevStmtText {
-    fn clone(&self) -> Self {
-        let rendered = std::sync::OnceLock::new();
-        if let Some(val) = self.rendered.get() {
-            let _ = rendered.set(val.clone());
-        }
-        Self {
-            present: self.present,
-            text: self.text.clone(),
-            redact_mode: self.redact_mode.clone(),
-            params: self.params.clone(),
-            render: self.render,
-            rendered,
-        }
-    }
+/// Go `SessionVars.PrevStmt` (`fmt.Stringer`): the previous statement's text,
+/// shared with the statement that produced it and rendered only when a slow
+/// log or an error reads it.
+#[derive(Clone, Debug, Default)]
+pub struct PrevStmtText {
+    ready: Option<String>,
+    lazy: Option<std::sync::Arc<dyn StatementText>>,
 }
 
 impl PrevStmtText {
-    /// Stores an already-formatted previous statement text (or clears it).
-    pub fn set_ready(&mut self, value: Option<String>) {
-        self.rendered = std::sync::OnceLock::new();
-        self.params = None;
-        self.render = None;
-        self.redact_mode.clear();
-        match value {
-            Some(s) => {
-                self.text = s;
-                self.present = true;
-            }
-            None => {
-                self.text.clear();
-                self.present = false;
-            }
-        }
+
+    /// Stores the previous statement's shared, lazily rendered text.
+    pub fn set_lazy(&mut self, text: std::sync::Arc<dyn StatementText>) {
+        self.ready = None;
+        self.lazy = Some(text);
     }
 
-    /// Returns the rendered previous statement text, formatting lazily on first read.
+    /// Returns the previous statement text, rendering it on first read.
     #[must_use]
     pub fn as_deref(&self) -> Option<&str> {
-        if !self.present {
-            return None;
-        }
-        if let Some(render) = self.render {
-            let rendered = self
-                .rendered
-                .get_or_init(|| render(&self.text, &self.redact_mode, self.params.as_deref()));
-            Some(rendered.as_str())
-        } else {
-            Some(self.text.as_str())
+        match &self.lazy {
+            Some(text) => Some(text.text()),
+            None => self.ready.as_deref(),
         }
     }
 }
@@ -517,6 +491,27 @@ pub struct SessionVars {
     /// Go `SessionVars.DMLMaxExecutionTime`: the timeout for transactional
     /// DML statements and COMMIT, in milliseconds; zero disables it.
     dml_max_execution_time: u64,
+    /// Go `SessionVars.EnableSharedLockUpgrade`, maintained by
+    /// `tidb_enable_shared_lock_upgrade`'s `SetSession`.
+    enable_shared_lock_upgrade: bool,
+    /// Go `SessionVars.RcWriteCheckTS`, maintained by
+    /// `tidb_rc_write_check_ts`'s `SetSession`.
+    rc_write_check_ts: bool,
+    /// Go `SessionVars.GuaranteeLinearizability`, maintained by
+    /// `tidb_guarantee_linearizability`'s `SetSession`.
+    guarantee_linearizability: bool,
+    /// Go `SessionVars.EnableReuseChunk`, maintained by
+    /// `tidb_enable_reuse_chunk`'s `SetSession`.
+    enable_reuse_chunk: bool,
+    /// Go `SessionVars.EnableExternalTSRead`, maintained by
+    /// `tidb_enable_external_ts_read`'s `SetSession`.
+    enable_external_ts_read: bool,
+    /// Go `SessionVars.StoreBatchSize`, maintained by
+    /// `tidb_store_batch_size`'s `SetSession`.
+    store_batch_size: i64,
+    /// Go `SessionVars.ConstraintCheckInPlacePessimistic`, maintained by
+    /// `tidb_constraint_check_in_place_pessimistic`'s `SetSession`.
+    constraint_check_in_place_pessimistic: bool,
     /// Go `SessionVars.InNonTransactionalDML`: a non-transactional DML and
     /// its internal statements are running.
     pub in_non_transactional_dml: bool,
@@ -911,6 +906,26 @@ pub struct SessionVars {
     pub(crate) limit_push_down_threshold: u64,
     /// Go `SessionVars.ReadStaleness`, maintained by `tidb_read_staleness`'s `SetSession`.
     pub(crate) read_staleness: i64,
+    /// Go `SessionVars.TxnMode`, maintained by `tidb_txn_mode`'s `SetSession`.
+    pub(crate) txn_mode: tidb_vardef::txn_mode::SessionTxnMode,
+    /// Go `SessionVars.RetryLimit`, maintained by `tidb_retry_limit`'s `SetSession`.
+    pub(crate) retry_limit: i64,
+    /// Go `SessionVars.BatchInsert`, maintained by `tidb_batch_insert`'s `SetSession`.
+    pub(crate) batch_insert: bool,
+    /// Go `SessionVars.lowResolutionTSO`, maintained by `tidb_low_resolution_tso`'s `SetSession`.
+    pub(crate) low_resolution_tso: bool,
+    /// Go `SessionVars.ReadConsistency == ReadConsistencyWeak`, maintained by `tidb_read_consistency`'s `SetSession`.
+    pub(crate) read_consistency_weak: bool,
+    /// Go `SessionVars.PlanCacheStrategy == TiDBPlanCacheStrategyHintOnly`, maintained by `tidb_plan_cache_strategy`'s `SetSession`.
+    pub(crate) plan_cache_strategy_hint_only: bool,
+    /// Go `SessionVars.UsePlanBaselines`, maintained by `tidb_use_plan_baselines`'s `SetSession`.
+    pub(crate) use_plan_baselines: bool,
+    /// Go `SessionVars.ForeignKeyCheckInSharedLock`, maintained by `tidb_foreign_key_check_in_shared_lock`'s `SetSession`.
+    pub(crate) foreign_key_check_in_shared_lock: bool,
+    /// Go `SessionVars.AssertionLevel`, maintained by `tidb_txn_assertion_level`'s `SetSession`.
+    pub(crate) assertion_level: crate::varsutil::AssertionLevel,
+    /// Go `SessionVars.IdleTransactionTimeout` (seconds, 0 unset), maintained by `tidb_idle_transaction_timeout`'s `SetSession`.
+    pub(crate) idle_transaction_timeout: i64,
     /// Go `SessionVars.IndexLookUpPushDownPolicy`, maintained by `tidb_index_lookup_pushdown_policy`'s `SetSession`.
     pub(crate) index_lookup_push_down_policy: String,
     /// Go `SessionVars.TiDBOptJoinReorderThroughProj`, maintained by `tidb_opt_join_reorder_through_proj`'s `SetSession`.
@@ -1028,7 +1043,7 @@ fn resolve_session_time_zone_value(written: &str) -> tidb_datatype::SessionTimeZ
             Ok(tidb_timeutil::TimeZone::Named(zone)) => return SessionTimeZone::Named(zone),
             Ok(tidb_timeutil::TimeZone::Fixed { offset_secs, .. }) => {
                 return SessionTimeZone::Fixed {
-                    name: written.to_owned(),
+                    name: written.to_owned().into(),
                     offset_secs,
                 };
             }
@@ -1043,7 +1058,7 @@ fn resolve_session_time_zone_value(written: &str) -> tidb_datatype::SessionTimeZ
         tidb_timeutil::TimeZone::Local => SessionTimeZone::Local,
         tidb_timeutil::TimeZone::Named(zone) => SessionTimeZone::Named(zone),
         tidb_timeutil::TimeZone::Fixed { name, offset_secs } => {
-            SessionTimeZone::Fixed { name, offset_secs }
+            SessionTimeZone::Fixed { name: name.into(), offset_secs }
         }
     }
 }
@@ -1227,6 +1242,15 @@ impl Default for SessionVars {
             max_keys_read: 0,
             max_execution_time: 0,
             dml_max_execution_time: 0,
+            enable_shared_lock_upgrade: tidb_vardef::defaults::DEF_TIDB_ENABLE_SHARED_LOCK_UPGRADE,
+            rc_write_check_ts: crate::vars_typed::registry_opt_on("tidb_rc_write_check_ts"),
+            guarantee_linearizability: crate::vars_typed::registry_opt_on("tidb_guarantee_linearizability"),
+            enable_reuse_chunk: crate::vars_typed::registry_opt_on("tidb_enable_reuse_chunk"),
+            enable_external_ts_read: crate::vars_typed::registry_opt_on("tidb_enable_external_ts_read"),
+            store_batch_size: crate::vars_typed::registry_store_batch_size(),
+            constraint_check_in_place_pessimistic: crate::vars_typed::registry_opt_on(
+                "tidb_constraint_check_in_place_pessimistic",
+            ),
             in_non_transactional_dml: false,
             time_zone: resolve_session_time_zone_value("SYSTEM"),
             snapshot_ts: 0,
@@ -1259,6 +1283,16 @@ impl Default for SessionVars {
             replica_read: tidb_kv::ReplicaReadType::Leader,
             analyze_store_batch_size: tidb_vardef::defaults::DEF_TIDB_ANALYZE_STORE_BATCH_SIZE,
             query_cop_store_limit: tidb_vardef::defaults::DEF_TIDB_QUERY_COP_STORE_LIMIT,
+            txn_mode: crate::vars_typed::registry_txn_mode(),
+            retry_limit: crate::vars_typed::registry_retry_limit(),
+            batch_insert: crate::vars_typed::registry_batch_insert(),
+            low_resolution_tso: crate::vars_typed::registry_low_resolution_tso(),
+            read_consistency_weak: crate::vars_typed::registry_read_consistency_weak(),
+            plan_cache_strategy_hint_only: crate::vars_typed::registry_plan_cache_strategy_hint_only(),
+            use_plan_baselines: crate::vars_typed::registry_use_plan_baselines(),
+            foreign_key_check_in_shared_lock: crate::vars_typed::registry_foreign_key_check_in_shared_lock(),
+            assertion_level: crate::vars_typed::registry_assertion_level(),
+            idle_transaction_timeout: crate::vars_typed::registry_idle_transaction_timeout(),
             generation: 0,
             optimizer_fix_control: OptimizerFixControl::default(),
             session_resolved: ResolvedGlobals::default(),
@@ -1275,6 +1309,15 @@ impl Default for SessionVars {
 /// Go `variable.PreparedStmtCount`: the prepared statements every session of
 /// this process holds, which `max_prepared_stmt_count` bounds.
 pub static PREPARED_STMT_COUNT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// An isolation level's name, without a copy for Go's four levels
+/// (`ast.ReadCommitted` and its siblings): a transaction keeps it.
+fn static_isolation_name(level: &str) -> Cow<'static, str> {
+    ["REPEATABLE-READ", "READ-COMMITTED", "READ-UNCOMMITTED", "SERIALIZABLE"]
+        .into_iter()
+        .find(|name| *name == level)
+        .map_or_else(|| Cow::Owned(level.to_owned()), Cow::Borrowed)
+}
 
 impl SessionVars {
     /// Returns this session's cached statement-context pool (Go
@@ -1377,7 +1420,7 @@ impl SessionVars {
     /// entered now runs at -- a `SET TRANSACTION ISOLATION LEVEL` level
     /// (just set inside a transaction, or waiting outside one), else
     /// `transaction_isolation`.
-    pub fn isolation_level_for_new_txn(&self, in_txn: bool) -> String {
+    pub fn isolation_level_for_new_txn(&self, in_txn: bool) -> Cow<'static, str> {
         let (state, value) = &self.txn_isolation_level_one_shot;
         let pending = if in_txn {
             TxnIsolationLevelOneShotState::Set
@@ -1385,11 +1428,11 @@ impl SessionVars {
             TxnIsolationLevelOneShotState::Use
         };
         if *state == pending && !value.is_empty() {
-            return value.clone();
+            return static_isolation_name(value);
         }
         static IDX: crate::sysvar::StaticSysVarIndex =
             crate::sysvar::StaticSysVarIndex::new("transaction_isolation");
-        self.system_value_at(IDX.get()).map(Cow::into_owned).unwrap_or_default()
+        self.system_value_at(IDX.get()).map_or(Cow::Borrowed(""), |value| static_isolation_name(&value))
     }
 
     /// The `SET TRANSACTION ISOLATION LEVEL` level Go `IsIsolation` adopts
@@ -1699,6 +1742,49 @@ impl SessionVars {
         self.dml_max_execution_time
     }
 
+    /// Go `SessionVars.EnableSharedLockUpgrade`: whether a statement's
+    /// shared locks may be upgraded to exclusive ones (`newLockCtx`).
+    #[must_use]
+    pub const fn enable_shared_lock_upgrade(&self) -> bool {
+        self.enable_shared_lock_upgrade
+    }
+
+    /// Go `SessionVars.RcWriteCheckTS`.
+    #[must_use]
+    pub const fn rc_write_check_ts(&self) -> bool {
+        self.rc_write_check_ts
+    }
+
+    /// Go `SessionVars.GuaranteeLinearizability`.
+    #[must_use]
+    pub const fn guarantee_linearizability(&self) -> bool {
+        self.guarantee_linearizability
+    }
+
+    /// Go `SessionVars.EnableReuseChunk`.
+    #[must_use]
+    pub const fn enable_reuse_chunk(&self) -> bool {
+        self.enable_reuse_chunk
+    }
+
+    /// Go `SessionVars.EnableExternalTSRead`.
+    #[must_use]
+    pub const fn enable_external_ts_read(&self) -> bool {
+        self.enable_external_ts_read
+    }
+
+    /// Go `SessionVars.StoreBatchSize`.
+    #[must_use]
+    pub const fn store_batch_size(&self) -> i64 {
+        self.store_batch_size
+    }
+
+    /// Go `SessionVars.ConstraintCheckInPlacePessimistic`.
+    #[must_use]
+    pub const fn constraint_check_in_place_pessimistic(&self) -> bool {
+        self.constraint_check_in_place_pessimistic
+    }
+
     /// Go `SessionVars.TimeZone`, resolved from `SET time_zone` and retained
     /// until the next mutation or session-image reseed.
     #[must_use]
@@ -1876,14 +1962,7 @@ impl SessionVars {
     /// `tidb_low_resolution_tso`.
     #[must_use]
     pub fn use_low_resolution_tso(&self) -> bool {
-        !self.restricted_sql
-            && self.connection_id.is_some_and(|id| id > 0)
-            && {
-                static IDX: crate::sysvar::StaticSysVarIndex =
-                    crate::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_LOW_RESOLUTION_TSO);
-                self.system_value_at(IDX.get())
-                    .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
-            }
+        !self.restricted_sql && self.low_resolution_tso && self.connection_id.is_some_and(|id| id > 0)
     }
 
     #[must_use]
@@ -1891,15 +1970,10 @@ impl SessionVars {
         self.bulk_dml_enabled
     }
 
-    /// Go `SessionVars.BatchInsert`, set by `tidb_batch_insert`. Read from
-    /// the table rather than cached: only a failed autocommit commit asks.
+    /// Go `SessionVars.BatchInsert`, set by `tidb_batch_insert`.
     #[must_use]
-    pub fn batch_insert(&self) -> bool {
-        static IDX: crate::sysvar::StaticSysVarIndex =
-            crate::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_BATCH_INSERT);
-        self.system_value_at(IDX.get())
-            .map(|value| value.eq_ignore_ascii_case("ON") || value == "1")
-            .unwrap_or(tidb_vardef::defaults::DEF_BATCH_INSERT)
+    pub const fn batch_insert(&self) -> bool {
+        self.batch_insert
     }
 
     /// Go `SessionVars.EnableLazyCursorFetch`, set by
@@ -2097,6 +2171,18 @@ impl SessionVars {
     #[must_use]
     pub fn enable_noop_variables(&self) -> bool {
         self.globals().enable_noop_variables()
+    }
+
+    /// Go `vardef.RestrictedReadOnly` (`tidb_restricted_read_only`).
+    #[must_use]
+    pub fn restricted_read_only(&self) -> bool {
+        self.globals().restricted_read_only()
+    }
+
+    /// Go `vardef.VarTiDBSuperReadOnly` (`tidb_super_read_only`).
+    #[must_use]
+    pub fn super_read_only(&self) -> bool {
+        self.globals().super_read_only()
     }
 
     /// Go's typed `tidb_enable_instance_plan_cache` global switch.
@@ -3100,6 +3186,42 @@ impl SessionVars {
         Ok(())
     }
 
+    /// Go `tidb_enable_shared_lock_upgrade`'s `SetSession`.
+    pub(crate) fn set_session_tidb_enable_shared_lock_upgrade(&mut self, value: &str) -> Result<(), VarError> {
+        self.enable_shared_lock_upgrade = tidb_vardef::option_values::tidb_opt_on(value);
+        Ok(())
+    }
+
+    /// Go `tidb_rc_write_check_ts`'s `SetSession`.
+    pub(crate) fn set_session_tidb_rc_write_check_ts(&mut self, value: &str) -> Result<(), VarError> {
+        self.rc_write_check_ts = tidb_vardef::option_values::tidb_opt_on(value);
+        Ok(())
+    }
+
+    /// Go `tidb_guarantee_linearizability`'s `SetSession`.
+    pub(crate) fn set_session_tidb_guarantee_linearizability(&mut self, value: &str) -> Result<(), VarError> {
+        self.guarantee_linearizability = tidb_vardef::option_values::tidb_opt_on(value);
+        Ok(())
+    }
+
+    /// Go `tidb_enable_reuse_chunk`'s `SetSession`.
+    pub(crate) fn set_session_tidb_enable_reuse_chunk(&mut self, value: &str) -> Result<(), VarError> {
+        self.enable_reuse_chunk = tidb_vardef::option_values::tidb_opt_on(value);
+        Ok(())
+    }
+
+    /// Go `tidb_enable_external_ts_read`'s `SetSession`.
+    pub(crate) fn set_session_tidb_enable_external_ts_read(&mut self, value: &str) -> Result<(), VarError> {
+        self.enable_external_ts_read = tidb_vardef::option_values::tidb_opt_on(value);
+        Ok(())
+    }
+
+    /// Go `tidb_store_batch_size`'s `SetSession`.
+    pub(crate) fn set_session_tidb_store_batch_size(&mut self, value: &str) -> Result<(), VarError> {
+        self.store_batch_size = crate::vars_typed::parse_store_batch_size(value);
+        Ok(())
+    }
+
     /// Go `max_execution_time`'s `SetSession`.
     pub(crate) fn set_session_max_execution_time(&mut self, value: &str) -> Result<(), VarError> {
         self.max_execution_time = value.parse::<u64>().expect("max_execution_time validation stores unsigned decimal milliseconds");
@@ -3173,9 +3295,11 @@ impl SessionVars {
     /// Go `tidb_constraint_check_in_place_pessimistic`'s `SetSession`.
     pub(crate) fn set_session_tidb_constraint_check_in_place_pessimistic(&mut self, value: &str) -> Result<(), VarError> {
         // Go counts every lazy setting.
-        if !tidb_vardef::option_values::tidb_opt_on(value) {
+        let on = tidb_vardef::option_values::tidb_opt_on(value);
+        if !on {
             tidb_metrics::session::LAZY_PESSIMISTIC_UNIQUE_CHECK_SET_COUNT.inc();
         }
+        self.constraint_check_in_place_pessimistic = on;
         Ok(())
     }
 
@@ -3339,6 +3463,84 @@ mod initial_value_tests {
         let next_gen = tidb_config_kerneltype::is_next_gen();
         assert_eq!(initial("tidb_pessimistic_txn_fair_locking"), if next_gen { "OFF" } else { "ON" });
         assert_eq!(initial("tidb_txn_assertion_level"), if next_gen { "STRICT" } else { "FAST" });
+    }
+}
+
+#[cfg(test)]
+mod typed_session_field_tests {
+    use super::SessionVars;
+    use tidb_vardef::txn_mode::SessionTxnMode;
+
+    /// Go keeps `TxnMode`, `RetryLimit`, `BatchInsert`, `lowResolutionTSO`,
+    /// `ReadConsistency` and `PlanCacheStrategy` as typed fields their
+    /// `SetSession` hooks write: a `SET` changes them,
+    /// and a statement-scoped value restored afterwards brings them back.
+    #[test]
+    fn typed_fields_follow_set_and_restore() {
+        let mut vars = SessionVars::new();
+        vars.connection_id = Some(1);
+        assert_eq!(vars.txn_mode(), SessionTxnMode::Pessimistic);
+        assert_eq!(vars.retry_limit(), 10);
+        assert!(!vars.batch_insert());
+        assert!(!vars.use_low_resolution_tso());
+        assert!(!vars.read_consistency_is_weak());
+        assert!(!vars.plan_cache_strategy_is_hint_only());
+        assert!(vars.use_plan_baselines());
+        assert!(!vars.foreign_key_check_in_shared_lock());
+        assert_eq!(vars.idle_transaction_timeout(), 0);
+
+        let saved = [
+            vars.snapshot_system("tidb_use_plan_baselines"),
+            vars.snapshot_system("tidb_foreign_key_check_in_shared_lock"),
+            vars.snapshot_system("tidb_txn_assertion_level"),
+            vars.snapshot_system("tidb_idle_transaction_timeout"),
+            vars.snapshot_system("tidb_read_consistency"),
+            vars.snapshot_system("tidb_plan_cache_strategy"),
+            vars.snapshot_system("tidb_txn_mode"),
+            vars.snapshot_system("tidb_retry_limit"),
+            vars.snapshot_system("tidb_batch_insert"),
+            vars.snapshot_system("tidb_low_resolution_tso"),
+        ];
+        vars.set_system("tidb_txn_mode", "OPTIMISTIC".to_owned()).unwrap();
+        vars.set_system("tidb_retry_limit", "3".to_owned()).unwrap();
+        vars.set_system("tidb_batch_insert", "1".to_owned()).unwrap();
+        vars.set_system("tidb_low_resolution_tso", "ON".to_owned()).unwrap();
+        vars.set_system("tidb_read_consistency", "weak".to_owned()).unwrap();
+        vars.set_system("tidb_plan_cache_strategy", "hint_only".to_owned()).unwrap();
+        assert!(vars.read_consistency_is_weak());
+        assert!(vars.plan_cache_strategy_is_hint_only());
+        let default_assertion = vars.assertion_level();
+        vars.set_system("tidb_use_plan_baselines", "OFF".to_owned()).unwrap();
+        vars.set_system("tidb_foreign_key_check_in_shared_lock", "1".to_owned()).unwrap();
+        vars.set_system("tidb_txn_assertion_level", "STRICT".to_owned()).unwrap();
+        vars.set_system("tidb_idle_transaction_timeout", "30".to_owned()).unwrap();
+        assert!(!vars.use_plan_baselines());
+        assert!(vars.foreign_key_check_in_shared_lock());
+        assert_eq!(vars.assertion_level(), crate::varsutil::AssertionLevel::Strict);
+        assert_eq!(vars.idle_transaction_timeout(), 30);
+        assert_eq!(vars.txn_mode(), SessionTxnMode::Optimistic);
+        assert_eq!(vars.retry_limit(), 3);
+        assert!(vars.batch_insert());
+        assert!(vars.use_low_resolution_tso());
+        // `AllowEmptyAll`: the empty mode is optimistic.
+        vars.set_system("tidb_txn_mode", "pessimistic".to_owned()).unwrap();
+        assert_eq!(vars.txn_mode(), SessionTxnMode::Pessimistic);
+        vars.set_system("tidb_txn_mode", String::new()).unwrap();
+        assert_eq!(vars.txn_mode(), SessionTxnMode::Optimistic);
+
+        for snapshot in saved {
+            vars.restore_system(snapshot);
+        }
+        assert_eq!(vars.txn_mode(), SessionTxnMode::Pessimistic);
+        assert_eq!(vars.retry_limit(), 10);
+        assert!(!vars.batch_insert());
+        assert!(!vars.use_low_resolution_tso());
+        assert!(!vars.read_consistency_is_weak());
+        assert!(!vars.plan_cache_strategy_is_hint_only());
+        assert!(vars.use_plan_baselines());
+        assert!(!vars.foreign_key_check_in_shared_lock());
+        assert_eq!(vars.assertion_level(), default_assertion);
+        assert_eq!(vars.idle_transaction_timeout(), 0);
     }
 }
 

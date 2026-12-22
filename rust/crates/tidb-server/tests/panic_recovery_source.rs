@@ -108,9 +108,9 @@ impl ResultSetSource for PanickingRows {
 
     fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, tidb_terror::MysqlError> {
         Ok(vec![ResultFieldMetadata {
-            schema: String::new(),
-            table: String::new(),
-            org_table: String::new(),
+            schema: Default::default(),
+            table: Default::default(),
+            org_table: Default::default(),
             name: "value".into(),
             org_name: "value".into(),
             empty_org_name: false,

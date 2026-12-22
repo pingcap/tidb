@@ -195,8 +195,7 @@ pub(crate) fn add_table_partitions_job<S: MetaSnapshot>(
 }
 
 /// Go `executor.DropTablePartition` before `doDDLJob2`.
-pub(crate) fn drop_table_partition_job<S: MetaSnapshot>(
-    snapshot: &mut S,
+pub(crate) fn drop_table_partition_job(
     catalog: &SessionExtendedInfoSchema,
     schema: &String,
     table: &String,
@@ -266,8 +265,7 @@ pub(crate) fn drop_table_partition_job<S: MetaSnapshot>(
 }
 
 /// Go `executor.TruncateTablePartition` before `doDDLJob2`.
-pub(crate) fn truncate_table_partition_job<S: MetaSnapshot>(
-    snapshot: &mut S,
+pub(crate) fn truncate_table_partition_job(
     catalog: &SessionExtendedInfoSchema,
     schema: &String,
     table: &String,

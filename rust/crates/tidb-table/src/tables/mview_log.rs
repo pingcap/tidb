@@ -127,8 +127,8 @@ pub fn wrap_table_with_materialized_view_log(
     mlog: TableCommon,
     source_stmt: MLogSourceStmt,
 ) -> Result<MLogTable, KvTableError> {
-    let base_meta = base.meta().read().clone();
-    let mlog_meta = mlog.meta().read().clone();
+    let base_meta = base.read_meta().clone();
+    let mlog_meta = mlog.read_meta().clone();
     let mlog_id = base_meta.materialized_view_base.as_ref().map_or(0, |info| info.read().mlog_id);
     if mlog_id == 0 {
         return Err(error("wrap table with mlog: base table has no mlog info".to_owned()));
@@ -180,7 +180,7 @@ impl MLogTable {
     /// The MLog row could not be written.
     pub fn add_record(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         row: &[Datum],
         is_update: bool,
         had_removed_conflict: bool,
@@ -211,7 +211,7 @@ impl MLogTable {
     /// An MLog row could not be written.
     pub fn update_record(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         old: &[Datum],
         new: &[Datum],
         touched: &dyn Fn(usize) -> bool,
@@ -232,7 +232,7 @@ impl MLogTable {
     /// The MLog row could not be written.
     pub fn remove_record(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         row: &[Datum],
         ctx: &dyn tidb_tblctx::MutateContext,
     ) -> Result<(), KvTableError> {
@@ -254,7 +254,7 @@ impl MLogTable {
     /// duplicate check and the MLog's own row ids.
     fn write_mlog_row(
         &mut self,
-        store: &mut dyn TableStorage,
+        store: &dyn TableStorage,
         base_row: &[Datum],
         dml_type: MLogDMLType,
         old_new: i64,
@@ -282,7 +282,7 @@ impl MLogTable {
         // range for the caller."
         let reserved = ctx.get_reserved_row_id_alloc();
         let saved = reserved.map(|alloc| {
-            let mut alloc = alloc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut alloc = alloc.write();
             let current = alloc.current();
             alloc.reset(0, 0);
             current
@@ -293,8 +293,7 @@ impl MLogTable {
             .map(|_| ());
         if let (Some(alloc), Some((base, max))) = (reserved, saved) {
             alloc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .write()
                 .reset(base, max);
         }
         added

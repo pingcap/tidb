@@ -146,12 +146,6 @@ impl ExplainExec {
         }
     }
 
-    /// Returns the target plan ID used by runtime-statistics registration.
-    #[must_use]
-    pub fn target_plan_id(&self) -> i32 {
-        self.plan.id()
-    }
-
     /// Opens the analyze child when this is an EXPLAIN ANALYZE request.
     pub fn open(&mut self) -> Result<(), ExplainError> {
         if self.options.analyze {

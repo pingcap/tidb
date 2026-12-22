@@ -216,10 +216,7 @@ fn wrong_number_of_columns() -> PlanError {
 /// Go `*expression.Column.RetType`, which is never nil for a column a builder
 /// produced. The `Unspecified` fallback is Go's zero `types.FieldType`.
 fn ret_type_of(column: &Column) -> FieldType {
-    column
-        .ret_type
-        .clone()
-        .unwrap_or_else(|| FieldType::new(FieldTypeCode::Unspecified))
+    column.ret_type.as_deref().map_or_else(|| FieldType::new(FieldTypeCode::Unspecified), tidb_datatype::FieldType::clone)
 }
 
 fn schema_len(plan: &LogicalPlan) -> usize {
@@ -335,7 +332,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         tidb_expr::wrap_cast::build_cast_function_4_union(
                             &tidb_expr::wrap_cast::ColumnsBuildContext(self.ctx),
                             Expression::Column(src_col.clone()),
-                            dst_type,
+                            dst_type.into_inner(),
                         )
                         .map_err(|error| PlanError::internal(format!("{error:?}")))?,
                     );
@@ -348,7 +345,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // nullable joined type.
             let mut proj_columns = union_cols.clone();
             for (column, expr) in proj_columns.iter_mut().zip(&exprs) {
-                column.ret_type = expr.static_type().cloned();
+                column.ret_type = expr.static_type().cloned().map(tidb_datatype::SharedFieldType::new);
             }
             let mut projection = LogicalProjection::new(self.base(LogicalProjection::TYPE), exprs);
             projection.base.set_children(vec![child]);
@@ -356,7 +353,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 .base
                 .base
                 .set_schema(Some(Schema::new(proj_columns)));
-            projected.push(LogicalPlan::Projection(projection));
+            projected.push(LogicalPlan::Projection(Box::new(projection)));
         }
 
         Ok((projected, Schema::new(union_cols), names))
@@ -383,7 +380,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         union.base.set_children(children);
         union.base.base.set_schema(Some(schema));
         union.base.base.set_output_names(names);
-        Ok(Some(LogicalPlan::UnionAll(union)))
+        Ok(Some(LogicalPlan::UnionAll(Box::new(union))))
     }
 
     /// Go `buildUnion(ctx, selects, afterSetOpts)`
@@ -490,9 +487,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             };
             let same_code = left_col
                 .ret_type
-                .as_ref()
+                .as_deref()
                 .map(FieldType::code)
-                .zip(right_col.ret_type.as_ref().map(FieldType::code))
+                .zip(right_col.ret_type.as_deref().map(FieldType::code))
                 .is_some_and(|(left, right)| left == right);
             if !same_code || is_col_op_col(&sf).is_none() {
                 join.other_conditions.push(Expression::ScalarFunction(sf));
@@ -504,7 +501,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         join.base.set_children(vec![left_plan, right_plan]);
         join.base.base.set_schema_shared(Some(left_schema));
         join.base.base.set_output_names_shared(Some(left_names));
-        Ok(LogicalPlan::Join(join))
+        Ok(LogicalPlan::Join(Box::new(join)))
     }
 
     /// Go `buildIntersect(ctx, selects)` (`logical_plan_builder.go:2234`):
@@ -733,6 +730,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if old_len != schema_len(&set_opr_plan) {
             set_opr_plan = self.build_set_opr_trim_projection(set_opr_plan, old_len);
         }
+        // Go's `checkMaskingStateWrite` of the set operation's own clauses.
+        self.check_masking_state_writes(&set_opr_plan, None)?;
         if self.building_set_opr_operands == 1
             && !self.is_cte
             && !self.building_cte
@@ -743,7 +742,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // use original values. For CTEs and derived tables, we skip
             // masking here because they should preserve original values for
             // correct outer filtering/joining."
-            set_opr_plan = self.build_final_projection_with_masking(set_opr_plan, old_len)?;
+            set_opr_plan = self.build_final_projection_with_masking(set_opr_plan, old_len, None)?;
         }
         Ok(self.try_to_build_sequence(current_layer_ctes, set_opr_plan))
     }
@@ -776,7 +775,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .base
             .set_schema(Some(Schema::new(kept_columns)));
         projection.base.base.set_output_names(kept_names);
-        LogicalPlan::Projection(projection)
+        LogicalPlan::Projection(Box::new(projection))
     }
 }
 

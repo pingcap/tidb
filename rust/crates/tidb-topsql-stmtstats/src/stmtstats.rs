@@ -151,8 +151,35 @@ impl StatementStatsItem {
 ///
 /// Go's map of `*StatementStatsItem` pointers is a map of owned values here, so
 /// the aliasing Go's `Merge` doc warns about cannot arise.
+///
+/// Every statement looks its digests up here: a `hashbrown` map with a
+/// randomly seeded foldhash hasher, looked up by the borrowed digests
+/// ([`DigestRef`]) so a statement whose entry exists allocates no key.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct StatementStatsMap(pub HashMap<SqlPlanDigest, StatementStatsItem>);
+pub struct StatementStatsMap(pub StatementStatsTable);
+
+/// The table behind [`StatementStatsMap`].
+pub type StatementStatsTable = hashbrown::HashMap<SqlPlanDigest, StatementStatsItem, foldhash::quality::RandomState>;
+
+/// A [`SqlPlanDigest`] borrowed from a statement's digests: hashes and
+/// compares as the owned key does (`Vec<u8>` and `[u8]` hash alike).
+#[derive(Hash)]
+struct DigestRef<'a> {
+    sql_digest: &'a [u8],
+    plan_digest: &'a [u8],
+}
+
+impl hashbrown::Equivalent<SqlPlanDigest> for DigestRef<'_> {
+    fn equivalent(&self, key: &SqlPlanDigest) -> bool {
+        self.sql_digest == key.sql_digest.as_bytes() && self.plan_digest == key.plan_digest.as_bytes()
+    }
+}
+
+impl From<&DigestRef<'_>> for SqlPlanDigest {
+    fn from(digest: &DigestRef<'_>) -> Self {
+        new_sql_plan_digest(digest.sql_digest, digest.plan_digest)
+    }
+}
 
 impl StatementStatsMap {
     /// An empty map, Go's `StatementStatsMap{}`.
@@ -188,14 +215,18 @@ impl StatementStatsMap {
         sql_digest: &[u8],
         plan_digest: &[u8],
     ) -> &mut StatementStatsItem {
-        self.0
-            .entry(new_sql_plan_digest(sql_digest, plan_digest))
-            .or_default()
+        // Two lookups by the borrowed digests (foldhash is cheap) rather
+        // than one by an owned key allocated for every statement.
+        let digest = DigestRef { sql_digest, plan_digest };
+        if !self.0.contains_key(&digest) {
+            self.0.insert(SqlPlanDigest::from(&digest), StatementStatsItem::default());
+        }
+        self.0.get_mut(&digest).expect("the entry was just found or inserted")
     }
 }
 
 impl Deref for StatementStatsMap {
-    type Target = HashMap<SqlPlanDigest, StatementStatsItem>;
+    type Target = StatementStatsTable;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -570,6 +601,25 @@ impl StatementStats {
 
 #[cfg(test)]
 mod tests {
+    /// The borrowed-digest lookup hashes and compares as the owned key: an
+    /// entry inserted under an owned key (as `merge` inserts) is the entry
+    /// `get_or_create_statement_stats_item` finds, and a second call finds
+    /// the first's.
+    #[test]
+    fn a_statement_finds_its_entry_by_borrowed_digests() {
+        let mut map = StatementStatsMap::new();
+        map.insert(new_sql_plan_digest(b"sql-a", b"plan-a"), StatementStatsItem { exec_count: 7, ..StatementStatsItem::default() });
+        assert_eq!(map.get_or_create_statement_stats_item(b"sql-a", b"plan-a").exec_count, 7);
+        map.get_or_create_statement_stats_item(b"sql-b", b"").exec_count += 1;
+        map.get_or_create_statement_stats_item(b"sql-b", b"").exec_count += 1;
+        assert_eq!(map.len(), 2);
+        assert_eq!(map[&new_sql_plan_digest(b"sql-b", b"")].exec_count, 2);
+        // The split between the two digests is part of the key.
+        map.get_or_create_statement_stats_item(b"sql-", b"bplan");
+        map.get_or_create_statement_stats_item(b"sql-b", b"plan");
+        assert_eq!(map.len(), 4);
+    }
+
     use super::super::rustats::RuIncrement;
     use super::super::test_support::{
         assert_in_delta, exec_begin, exec_finish, global_test_guard, ru_key, sql_plan_digest,
@@ -637,7 +687,7 @@ mod tests {
         let kv = || KvStatementStatsItem {
             kv_exec_count: HashMap::from([("KV-1".to_owned(), 1), ("KV-2".to_owned(), 2)]),
         };
-        let mut m1 = StatementStatsMap(HashMap::from([
+        let mut m1 = StatementStatsMap(StatementStatsTable::from_iter([
             (
                 sql_plan_digest("SQL-1", ""),
                 StatementStatsItem {
@@ -657,7 +707,7 @@ mod tests {
                 },
             ),
         ]));
-        let m2 = StatementStatsMap(HashMap::from([
+        let m2 = StatementStatsMap(StatementStatsTable::from_iter([
             (
                 sql_plan_digest("SQL-2", ""),
                 StatementStatsItem {

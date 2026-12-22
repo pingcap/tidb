@@ -195,7 +195,12 @@ pub enum ReorgResult {
     Progress(i64),
     /// Go `executeDistTask`: DXF paused for storage disk full; persist the
     /// system pause before the owning multi-schema job promotes its proxy.
-    AutoPaused { task_id:i64, error:Option<std::sync::Arc<dyn std::error::Error+Send+Sync>> },
+    AutoPaused {
+        /// The paused DXF task.
+        task_id: i64,
+        /// The error the task paused on.
+        error: Option<std::sync::Arc<dyn std::error::Error + Send + Sync>>,
+    },
     /// It failed with this error, having counted this many rows.
     Failed {
         /// The error code.

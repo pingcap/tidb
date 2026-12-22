@@ -89,7 +89,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             distinct: false,
             args: vec![Expr::Int("1".into())],
         };
-        let (count, _) = self.build_aggregation(count, &[count_agg], Vec::new(), &BTreeMap::new())?;
+        let (count, _) = self.build_aggregation(count, &[count_agg], Vec::new(), &BTreeMap::new(), &[])?;
         // buildAggregation also exposes FIRST_ROW expressions for its input
         // columns. Retain only COUNT, allowing normal column pruning to
         // discard those inputs.
@@ -110,7 +110,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         projection.base.set_children(vec![count]);
         projection.base.base.set_schema(Some(Schema::new(vec![count_column])));
         projection.base.base.set_output_names(names);
-        self.found_rows_plan = Some(LogicalPlan::Projection(projection));
+        self.found_rows_plan = Some(LogicalPlan::Projection(Box::new(projection)));
         Ok(plan)
     }
 

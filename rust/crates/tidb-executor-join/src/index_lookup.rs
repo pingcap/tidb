@@ -31,7 +31,9 @@ use tidb_memory::Tracker;
 /// no bounds; otherwise it aligns 1:1 with `keys`.
 #[derive(Clone, Default)]
 pub struct IndexJoinProbes {
+    /// The deduped lookup keys.
     pub keys: Vec<Vec<Datum>>,
+    /// Each key's bound values, when the decision carries bounds.
     pub bound_values: Vec<Vec<Datum>>,
     /// Go `BuildExecutorForIndexJoin`'s `memTracker`: the inner worker's
     /// tracker, which the reader charges with the ranges it builds for these

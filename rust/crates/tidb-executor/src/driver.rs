@@ -33,9 +33,8 @@ use tidb_driver_error::ExecError;
 use tidb_table::tables::TableHandle;
 use tidb_variable::mem_quota;
 use std::sync::Arc;
-use tidb_ast::{QueryStmt, Stmt, Visitable, Visitor};
-use tidb_datatype::{Datum, FieldType, FieldTypeCode};
-use tidb_expr::column::Column;
+use tidb_ast::{QueryStmt, Stmt};
+use tidb_datatype::{Datum, FieldType};
 use tidb_expr::expression::Expression;
 use tidb_expr::column_resolver::ColumnResolver;
 
@@ -79,7 +78,7 @@ pub fn query_visit_info(
     planner_bridge::query_visit_info(&planner_bridge::driver_hooks(catalog), query, catalog, current_db, ctx)
 }
 mod record_set;
-pub use record_set::RecordSet;
+pub use record_set::{RecordSet, ResultColumns};
 pub(crate) mod physical_builder;
 pub use tidb_planner::plan_cache;
 pub(crate) mod planner_bridge;
@@ -91,7 +90,6 @@ pub(crate) mod write_cast;
 // Re-exported flat, so every caller inside this module keeps naming these as
 // `driver::…` exactly as before the split.
 pub(crate) use access::*;
-pub(crate) use point_get_plan::*;
 use tidb_infoschema::*;
 pub(crate) use tidb_planner::catalog_ctx::PlannerCatalogContext;
 pub use dml::*;
@@ -201,9 +199,9 @@ fn validate_query_sequence_names(
         error: Option<DriverError>,
     }
 
-    impl Visitor for SequenceNameValidator<'_> {
-        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
-            let Some(expr) = node.downcast_mut::<tidb_ast::Expr>() else {
+    impl tidb_ast::VisitorRef for SequenceNameValidator<'_> {
+        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
+            let Some(expr) = node.downcast_ref::<tidb_ast::Expr>() else {
                 return self.error.is_some();
             };
             let (tidb_ast::Expr::Func { name, args, .. }
@@ -211,13 +209,13 @@ fn validate_query_sequence_names(
             else {
                 return self.error.is_some();
             };
-            if !matches!(
-                name.to_ascii_lowercase().as_str(),
-                "nextval" | "lastval" | "setval"
-            ) {
+            if !["nextval", "lastval", "setval"]
+                .iter()
+                .any(|function| name.eq_ignore_ascii_case(function))
+            {
                 return self.error.is_some();
             }
-            let Some(tidb_ast::Expr::Column(path)) = args.first() else {
+            let Some(tidb_ast::Expr::TableName(path)) = args.first() else {
                 return self.error.is_some();
             };
             if let Err(error) = self.ctx.validate_sequence_path(path) {
@@ -227,14 +225,13 @@ fn validate_query_sequence_names(
             false
         }
 
-        fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
+        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
             self.error.is_none()
         }
     }
 
-    let mut query = query.clone();
     let mut validator = SequenceNameValidator { ctx, error: None };
-    query.accept(&mut validator);
+    tidb_ast::Visitable::accept_ref(query, &mut validator);
     validator.error.map_or(Ok(()), Err)
 }
 
@@ -279,12 +276,14 @@ pub fn end_held_optimize_region() {
 /// an EXECUTE holds it ([`hold_optimize_region`]).
 pub(crate) fn start_optimize_region() -> OptimizeRegion {
     let held = HELD_OPTIMIZE_REGION.with(|held| held.borrow().is_some());
-    OptimizeRegion((!held).then(|| tidb_tracing::start_thread_region("planner.Optimize")))
+    OptimizeRegion { _region: (!held).then(|| tidb_tracing::start_thread_region("planner.Optimize")) }
 }
 
 /// See [`start_optimize_region`].
 #[must_use = "the region ends when it drops"]
-pub(crate) struct OptimizeRegion(Option<tidb_tracing::ThreadRegion>);
+pub(crate) struct OptimizeRegion {
+    _region: Option<tidb_tracing::ThreadRegion>,
+}
 
 impl OptimizeRegion {
     /// Go `Region.End`.
@@ -1021,74 +1020,6 @@ fn estimate_dml_child_chunk_init_cap(fields: &[FieldType], max_chunk_size: usize
     max_chunk_size.min(max_init_cap).min(by_width).max(1)
 }
 
-#[cfg(test)]
-mod dml_batch_tests {
-    use super::*;
-    use tidb_executor_internal_exec::ExecutorMeta;
-    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-    use tidb_expr::schema::Schema;
-    struct Source {
-        meta: ExecutorMeta,
-        nexts: Arc<AtomicUsize>,
-        closes: Arc<AtomicUsize>,
-        fail_next: bool,
-    }
-    impl Executor for Source {
-        fn open(&mut self) -> Result<(), ExecError> {
-            Ok(())
-        }
-        fn next(&mut self, req: &mut tidb_chunk::chunk::Chunk) -> Result<(), ExecError> {
-            req.reset();
-            let n = self.nexts.fetch_add(1, SeqCst);
-            if self.fail_next {
-                return Err(ExecError::internal("read failed"));
-            }
-            if n < 100 {
-                req.append_bytes(0, &[b'x'; 4096]);
-            }
-            Ok(())
-        }
-        fn close(&mut self) -> Result<(), ExecError> {
-            self.closes.fetch_add(1, SeqCst);
-            Ok(())
-        }
-        fn schema(&self) -> &Schema {
-            self.meta.schema()
-        }
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
-        }
-        fn init_cap(&self) -> usize {
-            1
-        }
-        fn max_chunk_size(&self) -> usize {
-            1
-        }
-        fn new_chunk(&self) -> tidb_chunk::chunk::Chunk {
-            self.meta.new_chunk()
-        }
-    }
-    fn source(
-        fail_next: bool,
-    ) -> (
-        Box<dyn Executor>,
-        Arc<AtomicUsize>,
-        Arc<AtomicUsize>,
-        Vec<FieldType>,
-    ) {
-        let ft = FieldType::new(FieldTypeCode::VarString);
-        let nexts = Arc::new(AtomicUsize::new(0));
-        let closes = Arc::new(AtomicUsize::new(0));
-        let exec = Source {
-            meta: ExecutorMeta::new(Schema::new(vec![Column::new(1, ft.clone())]), 1, 1, 1),
-            nexts: nexts.clone(),
-            closes: closes.clone(),
-            fail_next,
-        };
-        (Box::new(exec), nexts, closes, vec![ft])
-    }
-}
-
 fn next_executor(
     exec: &mut dyn Executor,
     req: &mut tidb_chunk::chunk::Chunk,
@@ -1103,7 +1034,7 @@ fn next_executor(
 
 #[cfg(test)]
 mod limit_bound_tests {
-    use super::eval_limit_bound;
+    use tidb_planner::point_get_plan::eval_limit_bound;
     use tidb_ast::Expr;
     use tidb_datatype::Datum;
 
@@ -1112,8 +1043,7 @@ mod limit_bound_tests {
         let marker = Expr::ParamMarker {
             offset: 0,
             order: 0,
-            in_execute: true,
-            value: Some(tidb_ast::ParamValue::new(Datum::Int(7))),
+            state: tidb_ast::ParamSlot::bound(tidb_ast::ParamValue::new(Datum::Int(7))),
             projection_offset: 0,
         };
         assert_eq!(eval_limit_bound(&marker).unwrap(), 7);
@@ -1124,16 +1054,14 @@ mod limit_bound_tests {
         let unbound = Expr::ParamMarker {
             offset: 0,
             order: 0,
-            in_execute: false,
-            value: None,
+            state: tidb_ast::ParamSlot::default(),
             projection_offset: 0,
         };
         assert!(eval_limit_bound(&unbound).is_err());
         let negative = Expr::ParamMarker {
             offset: 0,
             order: 0,
-            in_execute: true,
-            value: Some(tidb_ast::ParamValue::new(Datum::Int(-1))),
+            state: tidb_ast::ParamSlot::bound(tidb_ast::ParamValue::new(Datum::Int(-1))),
             projection_offset: 0,
         };
         assert!(eval_limit_bound(&negative).is_err());

@@ -381,7 +381,7 @@ impl CommandClient for EtcdCommandClient {
             Ok(watcher) => {
                 // Go's goroutine: the channel closes when the context ends,
                 // which is when the watcher (and the sender it owns) drops.
-                std::thread::Builder::new()
+                tidb_goruntime::go::Builder::new()
                     .name("ttl-cmd-watch".to_owned())
                     .spawn(move || {
                         let _ = done.recv();
@@ -525,7 +525,7 @@ impl CommandClient for MockClient {
         drop(state);
         let client = self.clone();
         let done = ctx.done();
-        std::thread::Builder::new()
+        tidb_goruntime::go::Builder::new()
             .name("ttl-mock-cmd-watch".to_owned())
             .spawn(move || {
                 let _ = done.recv();

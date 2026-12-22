@@ -2548,14 +2548,14 @@ fn refresh_schema_version_scenario(scenario: &'static str) {
             }
         },
     );
-    let mut reload_failure = (scenario != "mlog" && scenario != "mlog_then_unrelated")
+    let reload_failure = (scenario != "mlog" && scenario != "mlog_then_unrelated")
         .then(|| tidb_failpoint::enable_for_test(RELOAD_FAILURE, "return(true)"));
     match scenario {
         "current" | "empty_versions" | "unrelated" | "unrelated_fast" | "unrelated_empty_versions" | "schema_cache_miss" => {
             // "Unrelated DDL and empty versions do not force a synchronous reload."
             must_exec(&mut tk, refresh_sql);
             assert_eq!(reload_lock_attempts.load(Ordering::Acquire), 0, "{scenario}: unaffected refresh must skip the reload mutex");
-            reload_failure = None;
+            drop(reload_failure);
         }
         "mlog" | "mlog_then_unrelated" => {
             let err = exec_to_err(&mut tk, refresh_sql);
@@ -2570,18 +2570,17 @@ fn refresh_schema_version_scenario(scenario: &'static str) {
             assert_eq!(reload_lock_attempts.load(Ordering::Acquire), 0, "{scenario}: a table load failure must not trigger a schema reload");
             tidb_failpoint::disable(LOAD_FAILURE);
             must_exec(&mut tk, refresh_sql);
-            reload_failure = None;
+            drop(reload_failure);
         }
         _ => {
             let err = exec_to_err(&mut tk, refresh_sql);
             assert!(err.contains("mock reload failed"), "{scenario}: {err}");
-            reload_failure = None;
+            drop(reload_failure);
             // "Both the reload mutex and the MV advisory lock must be released."
             must_exec(&mut tk, refresh_sql);
             assert!(catalog.get_latest().schema_meta_version() > old_is.schema_meta_version(), "{scenario}");
         }
     }
-    drop(reload_failure);
     assert_eq!(answer(&mut tk, "select * from mv_schema order by a"), r#"RS:[["1","10","1"],["2","20","1"]]"#, "{scenario}");
     if scenario == "source_oop" {
         assert_eq!(answer(&mut tk, "select * from mv_child order by a"), r#"RS:[["1","10","1"],["2","20","1"]]"#, "{scenario}");

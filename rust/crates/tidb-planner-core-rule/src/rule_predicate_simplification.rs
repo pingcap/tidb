@@ -137,7 +137,7 @@ fn rebuild(ctx: &RuleContext<'_>, original: &Expression, args: Vec<Expression>) 
     ctx.builder
         .new_function(
             function.func_name.lowercase(),
-            function.ret_type.clone(),
+            function.ret_type.clone().map(tidb_datatype::SharedFieldType::into_inner),
             args,
         )
         .unwrap_or_else(|_| original.clone())
@@ -240,7 +240,7 @@ fn update_in(
     }
     match ctx.builder.new_function(
         in_function.func_name.lowercase(),
-        in_function.ret_type.clone(),
+        in_function.ret_type.clone().map(tidb_datatype::SharedFieldType::into_inner),
         values,
     ) {
         Ok(updated) => (updated, special),
@@ -441,7 +441,7 @@ fn is_unsatisfiable(ctx: &RuleContext<'_>, left: &Expression, right: &Expression
     }
     let Ok(comparison) = ctx.builder.new_function(
         other.func_name.lowercase(),
-        other.ret_type.clone(),
+        other.ret_type.clone().map(tidb_datatype::SharedFieldType::into_inner),
         vec![
             Expression::Constant(equal_constant.clone()),
             Expression::Constant(other_constant.clone()),
@@ -746,9 +746,7 @@ pub fn predicate_simplification(ctx: &RuleContext<'_>, mut plan: LogicalPlan) ->
 
 #[cfg(test)]
 mod tests {
-    use tidb_ast::CiString;
     use tidb_expr::expr_util::builder::{FunctionBuilder, RealFunctionBuilder};
-    use tidb_expr::scalar_function::ScalarFunction;
     use tidb_exprctx::NoColumns;
 
     use super::*;

@@ -148,8 +148,8 @@ pub fn disable_parse_json_flag_4_expr(expr: &mut Expression) {
         return;
     }
     let ret_type = match expr {
-        Expression::Constant(c) => c.ret_type.as_mut(),
-        Expression::ScalarFunction(c) => c.ret_type.as_mut(),
+        Expression::Constant(c) => c.ret_type.as_deref_mut(),
+        Expression::ScalarFunction(c) => c.ret_type.as_deref_mut(),
         _ => None,
     };
     if let Some(ret_type) = ret_type {
@@ -550,7 +550,6 @@ pub fn is_const_null(expr: &Expression) -> bool {
 mod mutable_constant_tests {
     use super::*;
     use crate::constant::{Constant, ParamMarker};
-    use crate::expression::ScalarFunction;
     use tidb_datatype::{FieldType, FieldTypeCode};
 
     struct Strict;

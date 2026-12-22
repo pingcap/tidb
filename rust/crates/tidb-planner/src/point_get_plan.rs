@@ -32,9 +32,13 @@ use tidb_driver_error::DriverError;
 use tidb_table::tables::{TableCommon, TableHandle};
 use tidb_hack::GoCaseCompare;
 
+/// The output of a fast point-get plan: which table columns it returns and
+/// under what names.
 #[derive(Clone, Debug)]
 pub struct FastPointOutput {
+    /// The returned columns' offsets in the table.
     pub offsets: Vec<usize>,
+    /// The returned columns' names and types.
     pub columns: Vec<(String, FieldType)>,
     /// The table's visible name (its alias when it has one): every output
     /// column's `TableAsName`.
@@ -131,7 +135,7 @@ fn closed_point_ranges(keys: &[Vec<Datum>]) -> tidb_ranger::types::Ranges {
         .map(|values| tidb_ranger::types::Range {
             low_val: values.clone().into(),
             high_val: values.clone().into(),
-            collators: vec![tidb_charset::Collation::Binary; values.len()],
+            collators: tidb_ranger::types::Collators::from_elem(tidb_charset::Collation::Binary, values.len()),
             low_exclude: false,
             high_exclude: false,
         })
@@ -410,7 +414,7 @@ fn build_masking_exprs_for_point_get(
         // metadata, including integer width, string length/charset and temporal
         // precision. Scalar real expressions produce float64 datums even for
         // FLOAT columns."
-        let (Some(masked_type), Some(col_type)) = (masked.static_type(), col.ret_type.as_ref()) else {
+        let (Some(masked_type), Some(col_type)) = (masked.static_type(), col.ret_type.as_deref()) else {
             return Err(());
         };
         let not_null = tidb_datatype::FieldTypeFlags::NOT_NULL;
@@ -494,7 +498,7 @@ fn build_fast_point_physical_plan(
     if !table_ref.partitions.is_empty() && table.partition().is_none() {
         return Ok(None);
     }
-    let columns = entry.column_list();
+    let columns = entry.shared_column_list();
     let visible = table_ref.alias.as_deref().unwrap_or(name);
     // Go master `tryPointGetPlan` declines a table `CheckMViewReadable`
     // refuses, and an UPDATE / DELETE target `CheckMViewUpdatable` refuses;
@@ -515,7 +519,7 @@ fn build_fast_point_physical_plan(
     // decline a table with any generated or non-public column -- an
     // expression index's hidden column included; the ordinary planner builds
     // its point read.
-    if table.meta().read().columns.iter_deref().any(|column| {
+    if table.read_meta().columns.iter_deref().any(|column| {
         let column = column.read();
         column.is_generated() || column.state != tidb_model::SchemaState::PUBLIC
     }) {
@@ -541,7 +545,7 @@ fn build_fast_point_physical_plan(
     let schema = fast_point_schema(table, &output);
     // Go `buildSchemaFromFields`' names, which the point plan carries as its
     // `OutputNames` (the result set's field origins).
-    let names = fast_point_output_names(table, &output, database, table.meta().read().name.original());
+    let names = fast_point_output_names(table, &output, database, table.read_meta().name.original());
 
     let mut batch = try_where_in_2_batch_point_get(select, table, columns, &scope.zone, Some(ctx))?;
     if batch.as_ref().is_some_and(|batch| !batch.ignores_hints()) {
@@ -659,7 +663,7 @@ fn build_fast_point_physical_plan(
             base.base.set_schema(Some(schema));
             base.base.set_output_names(names);
             return Ok(Some(tidb_planner_core_operator_physicalop::PhysicalPlan::TableDual(
-                tidb_planner_core_operator_physicalop::PhysicalTableDual::new(base, 0),
+                tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableDual::new(base, 0)),
             )));
         }
         let mut base =
@@ -673,7 +677,7 @@ fn build_fast_point_physical_plan(
             base.base.set_output_names(names);
         let ranges = closed_point_ranges(&batch.key_values);
         return Ok(Some(tidb_planner_core_operator_physicalop::PhysicalPlan::BatchPointGet(
-            tidb_planner_core_operator_physicalop::BatchPointGetPlan {
+            tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::BatchPointGetPlan {
                 masking_exprs: None,
                 base,
                 table_id: table.table_id(),
@@ -690,7 +694,7 @@ fn build_fast_point_physical_plan(
                 desc: false,
                 lock: select_lock.is_some(),
                 select_lock,
-            },
+            }),
         )));
     }
 
@@ -723,7 +727,7 @@ fn build_fast_point_physical_plan(
             base.base.set_schema(Some(schema));
             base.base.set_output_names(names);
             return Ok(Some(tidb_planner_core_operator_physicalop::PhysicalPlan::TableDual(
-                tidb_planner_core_operator_physicalop::PhysicalTableDual::new(base, 0),
+                tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableDual::new(base, 0)),
             )));
         }
         return Ok(None);
@@ -789,7 +793,7 @@ fn build_fast_point_physical_plan(
         .has_parameters()
         .then_some(tidb_planner_core_operator_physicalop::range_rebuild::PointRangeRebuild::Constants(constants));
     Ok(Some(tidb_planner_core_operator_physicalop::PhysicalPlan::PointGet(
-        tidb_planner_core_operator_physicalop::PointGetPlan {
+        tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PointGetPlan {
             masking_exprs: None,
             base,
             table_id: table.table_id(),
@@ -809,7 +813,7 @@ fn build_fast_point_physical_plan(
             lock: select_lock.is_some(),
             select_lock,
             exec_memo: Default::default(),
-        },
+        }),
     )))
 }
 
@@ -899,11 +903,20 @@ pub fn point_get_column_path(path: &[tidb_ast::Name]) -> &[tidb_ast::Name] {
     &path[path.len().saturating_sub(2)..]
 }
 
+/// The output a fast point-get of `select` returns, when its fields are
+/// plain columns of the scope's table.
 pub fn fast_point_output(select: &tidb_ast::SelectStmt, scope: &FromScope) -> Option<FastPointOutput> {
     let resolver = ScopeResolver { scope };
-    let mut offsets = Vec::new();
-    let mut columns = Vec::new();
-    for (field_index, field) in select.fields.fields().iter().enumerate() {
+    let fields = select.fields.fields();
+    let width = fields.len()
+        + fields
+            .iter()
+            .filter(|field| matches!(field, SelectField::Wildcard(_)))
+            .count()
+            * scope.width();
+    let mut offsets = Vec::with_capacity(width);
+    let mut columns = Vec::with_capacity(width);
+    for (field_index, field) in fields.iter().enumerate() {
         match field {
             SelectField::Expr {
                 expr: expr @ tidb_ast::Expr::Column(path),
@@ -939,7 +952,7 @@ pub fn fast_point_output(select: &tidb_ast::SelectStmt, scope: &FromScope) -> Op
                 if qualifier.last().is_none() {
                     for (offset, name, field_type) in scope.star_columns() {
                         offsets.push(offset);
-                        columns.push((name, field_type));
+                        columns.push((name.clone(), field_type.clone()));
                     }
                     continue;
                 }
@@ -984,6 +997,7 @@ fn point_get_consumes_where(
     )
 }
 
+/// Whether the point-get key consumes the whole `where_clause`.
 pub fn point_get_predicate_is_consumed(
     where_clause: Option<&tidb_ast::Expr>,
     table: &TableCommon,
@@ -1209,6 +1223,8 @@ fn batch_key_value(
     }
 }
 
+/// Go `tryWhereIn2BatchPointGet`: a batch point-get plan for `select` over
+/// `table`, when its predicate is an IN over a unique key.
 pub fn try_batch_point_get_stmt(
     select: &PointPlanStmt<'_>,
     table: &TableCommon,
@@ -1635,18 +1651,20 @@ fn point_equal_pairs_visiting(
             // every other shape must resolve to a constant exactly as
             // [`get_name_value_pairs`] demands — anything needing evaluation
             // against a row is not a point-get key.
-            let (value, marker) = if let Expr::ParamMarker {
-                order,
-                in_execute,
-                value,
-                ..
-            } = unparenthesized(value_expr)
-            {
-                let value = value.as_ref().and_then(|value| value.downcast_ref::<Datum>());
-                let datum = match (params.get(*order), in_execute, value) {
-                    (Some(datum), _, _) => datum.clone(),
-                    (None, true, Some(datum)) => datum.clone(),
-                    _ => return false,
+            let (value, marker) = if let Expr::ParamMarker { order, state, .. } = unparenthesized(value_expr) {
+                let datum = match params.get(*order) {
+                    Some(datum) => datum.clone(),
+                    None => match state.read(|state| {
+                        state
+                            .value
+                            .as_ref()
+                            .and_then(|value| value.downcast_ref::<Datum>())
+                            .filter(|_| state.in_execute)
+                            .cloned()
+                    }) {
+                        Some(datum) => datum,
+                        None => return false,
+                    },
                 };
                 (datum, Some(*order))
             } else {
@@ -2066,15 +2084,15 @@ pub fn eval_limit_bound(expr: &tidb_ast::Expr) -> Result<u64, DriverError> {
         tidb_ast::Expr::Int(text) => text
             .parse::<u64>()
             .map_err(|_| DriverError::unsupported("LIMIT bound must be a non-negative integer")),
-        tidb_ast::Expr::ParamMarker {
-            value: Some(value), ..
-        } => match value.downcast_ref::<Datum>() {
-            Some(Datum::Int(value)) if *value >= 0 => Ok(*value as u64),
-            Some(Datum::UInt(value)) => Ok(*value),
-            _ => Err(DriverError::unsupported(
-                "LIMIT bound must be an integer literal",
-            )),
-        },
+        tidb_ast::Expr::ParamMarker { state, .. } => state.read(|state| {
+            match state.value.as_ref().and_then(|value| value.downcast_ref::<Datum>()) {
+                Some(Datum::Int(value)) if *value >= 0 => Ok(*value as u64),
+                Some(Datum::UInt(value)) => Ok(*value),
+                _ => Err(DriverError::unsupported(
+                    "LIMIT bound must be an integer literal",
+                )),
+            }
+        }),
         _ => Err(DriverError::unsupported(
             "LIMIT bound must be an integer literal",
         )),

@@ -694,7 +694,7 @@ mod session_vars {
         assert_eq!(
             vars.session_time_zone(),
             tidb_datatype::SessionTimeZone::Fixed {
-                name: "+10:00".to_owned(),
+                name: "+10:00".into(),
                 offset_secs: 10 * 60 * 60,
             }
         );
@@ -709,7 +709,7 @@ mod session_vars {
         assert_eq!(
             vars.session_time_zone(),
             tidb_datatype::SessionTimeZone::Fixed {
-                name: "+10:00".to_owned(),
+                name: "+10:00".into(),
                 offset_secs: 10 * 60 * 60,
             }
         );

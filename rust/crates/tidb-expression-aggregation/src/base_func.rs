@@ -117,8 +117,9 @@ impl std::error::Error for AggDescError {}
 /// narrowings.
 #[derive(Clone, Debug)]
 pub struct BaseFuncDesc {
-    /// Go `Name`, always lower-cased by [`BaseFuncDesc::new`].
-    pub name: String,
+    /// Go `Name`, always lower-cased by [`BaseFuncDesc::new`]; an
+    /// aggregate name is short, so it is stored inline.
+    pub name: tidb_ast::Name,
     /// Go `Args`. `TypeInfer` REWRITES entries in place for the aggregates
     /// that wrap their arguments in casts.
     pub args: Vec<Expression>,
@@ -171,7 +172,7 @@ impl BaseFuncDesc {
         args: Vec<Expression>,
     ) -> Result<Self, AggDescError> {
         let mut desc = BaseFuncDesc {
-            name: name.to_ascii_lowercase(),
+            name: lowercase_name(name),
             args,
             // Go leaves `RetTp` nil until `TypeInfer` assigns it; the
             // `Unspecified` type is the value-typed equivalent and is
@@ -186,9 +187,9 @@ impl BaseFuncDesc {
     /// literally in `NewAggFuncDescForWindowFunc` (`descriptor.go:60`) and
     /// `PBExprToAggFuncDesc` (`agg_to_pb.go:214`).
     #[must_use]
-    pub fn from_parts(name: String, args: Vec<Expression>, ret_type: FieldType) -> Self {
+    pub fn from_parts(name: impl Into<tidb_ast::Name>, args: Vec<Expression>, ret_type: FieldType) -> Self {
         BaseFuncDesc {
-            name,
+            name: name.into(),
             args,
             ret_type,
         }
@@ -417,7 +418,7 @@ impl BaseFuncDesc {
     /// stay MySQL-compatible.
     pub fn type_infer_4_avg_sum(&mut self, avg_ret_type: &FieldType) -> Result<(), AggDescError> {
         if self.name != names::SUM {
-            return Err(AggDescError::ExpectSumFunc(self.name.clone()));
+            return Err(AggDescError::ExpectSumFunc(self.name.to_string()));
         }
         // A plain column needs no scale upgrade; a computed argument (e.g.
         // `avg(a/b)`) does, because `avg` already widened the scale by 4.
@@ -499,15 +500,15 @@ impl BaseFuncDesc {
         if ec.charset.is_empty() || ec.collation.is_empty() {
             let (conn_charset, conn_collation) = wrap_cast::connection_charset(ctx);
             if ec.charset.is_empty() {
-                ec.charset.clone_from(&conn_charset);
+                ec.charset = tidb_charset::CharsetName::from(conn_charset.as_str());
             }
             if ec.collation.is_empty() {
                 if ec.charset == conn_charset {
-                    ec.collation = conn_collation;
+                    ec.collation = tidb_charset::CharsetName::from(conn_collation);
                 } else if let Some(coll) = default_collation_for_charset(&ec.charset) {
-                    ec.collation = coll;
+                    ec.collation = tidb_charset::CharsetName::from(coll);
                 } else {
-                    ec.collation = conn_collation;
+                    ec.collation = tidb_charset::CharsetName::from(conn_collation);
                 }
             }
         }
@@ -839,4 +840,14 @@ pub fn approx_percentile_percent(
         }
         _ => return Err(AggDescError::ApproxPercentileInvalidArgument),
     })
+}
+
+/// `name` ASCII-lower-cased without a heap copy when it is already lower
+/// case and short (every aggregate name).
+fn lowercase_name(name: &str) -> tidb_ast::Name {
+    if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        tidb_ast::Name::from(name.to_ascii_lowercase())
+    } else {
+        tidb_ast::Name::from(name)
+    }
 }

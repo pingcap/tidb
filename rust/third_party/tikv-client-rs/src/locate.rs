@@ -16,7 +16,7 @@ use arc_swap::ArcSwapOption;
 use crate::retry::RetryConfig;
 
 use crate::kv::ReplicaReadType;
-use rand::seq::SliceRandom;
+use rand::seq::IndexedRandom;
 
 pub(crate) const SLOW_SCORE_THRESHOLD: u64 = 80;
 const SLOW_SCORE_INITIAL: u64 = 1;
@@ -35,6 +35,7 @@ const TIKV_SLOW_SCORE_ACTIVE_UPDATE_INTERVAL: Duration = Duration::from_secs(15)
 pub(crate) enum AccessMode {
     TiKvOnly = 0,
     TiFlashOnly = 1,
+    #[cfg(test)]
     NumAccessMode = 2,
 }
 
@@ -43,6 +44,7 @@ impl fmt::Display for AccessMode {
         match self {
             Self::TiKvOnly => formatter.write_str("TiKvOnly"),
             Self::TiFlashOnly => formatter.write_str("TiFlashOnly"),
+            #[cfg(test)]
             Self::NumAccessMode => write!(formatter, "{}", *self as u8),
         }
     }
@@ -81,6 +83,7 @@ impl CountSlidingWindow {
         self.average
     }
 
+    #[cfg(test)]
     pub(crate) const fn sum(&self) -> u64 {
         self.sum
     }
@@ -494,6 +497,39 @@ pub struct ReplicaCandidate {
 /// Per-request state kept by client-go's `replicaSelector`. It is distinct
 /// from the stable user configuration: retry-plan clones retain it for one
 /// logical request, while the next user request starts empty.
+/// A request's [`ReplicaSelectorState`], allocated only once a send
+/// records something in it (a retry, a busy or exhausted replica). A plan
+/// and each of its region shards start with none: client-go builds its
+/// `replicaSelector` per `SendReqCtx`, and a request answered cleanly the
+/// first time never writes to it, so it no longer pays an allocation and a
+/// free (and the copy of six sets) per plan and per shard.
+#[derive(Clone, Debug, Default)]
+#[doc(hidden)]
+pub struct ReplicaSelectorSlot(Option<Box<ReplicaSelectorState>>);
+
+impl ReplicaSelectorSlot {
+    /// Forgets every recorded attempt: a new selector.
+    pub(crate) fn reset(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl std::ops::Deref for ReplicaSelectorSlot {
+    type Target = ReplicaSelectorState;
+
+    fn deref(&self) -> &ReplicaSelectorState {
+        static EMPTY: std::sync::LazyLock<ReplicaSelectorState> =
+            std::sync::LazyLock::new(ReplicaSelectorState::default);
+        self.0.as_deref().unwrap_or(&EMPTY)
+    }
+}
+
+impl std::ops::DerefMut for ReplicaSelectorSlot {
+    fn deref_mut(&mut self) -> &mut ReplicaSelectorState {
+        self.0.get_or_insert_with(Box::default)
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 #[doc(hidden)]
 pub struct ReplicaSelectorState {
@@ -868,7 +904,7 @@ impl MixedReplicaSelection {
     /// deliberately randomizes only candidates with the same highest score.
     pub fn choose(self, replicas: &[ReplicaCandidate]) -> Option<ReplicaCandidate> {
         let (_, tied) = self.highest_scored(replicas);
-        tied.choose(&mut rand::thread_rng()).copied().copied()
+        tied.choose(&mut rand::rng()).copied().copied()
     }
 
     fn score(self, replica: &ReplicaCandidate) -> Option<u8> {

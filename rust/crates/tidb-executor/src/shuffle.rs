@@ -74,6 +74,7 @@ impl Default for Inbox {
 pub struct InboxHandle(Arc<Mutex<Inbox>>);
 
 impl InboxHandle {
+    /// An empty inbox.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -146,6 +147,7 @@ impl Default for FinishState {
 pub struct FinishFlag(Arc<Mutex<FinishState>>);
 
 impl FinishFlag {
+    /// A flag not yet set.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -1317,12 +1319,12 @@ use tidb_charset::Collation;
         };
         let stub = PhysicalShuffleReceiverStub {
             base: Default::default(),
-            data_source: Box::new(PhysicalPlan::TableDual(PhysicalTableDual::default())),
+            data_source: Box::new(PhysicalPlan::TableDual(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableDual::default()))),
             receiver: Default::default(),
         };
         assert!(crate::driver::physical_builder::build_shuffle_receiver_stub(&stub).is_err());
         assert_eq!(
-            PhysicalPlan::ShuffleReceiver(stub.clone()).memory_usage(),
+            PhysicalPlan::ShuffleReceiver(tidb_planner_core_operator_physicalop::PlanBox::new(stub.clone())).memory_usage(),
             stub.base.go_schema_producer_memory_usage() + 24 + stub.data_source.memory_usage(),
         );
         let first_inbox = InboxHandle::new();

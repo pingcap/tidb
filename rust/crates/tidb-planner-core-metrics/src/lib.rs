@@ -27,7 +27,7 @@ use tidb_jemalloc as _;
 use std::sync::LazyLock;
 
 use prometheus::{
-    Counter, Gauge, Histogram,
+    Counter, Gauge,
 };
 
 const LBL_PREPARED: &str = "prepared";
@@ -60,9 +60,9 @@ struct Children {
     instance_plan_num: Gauge,
     instance_memory: Gauge,
     instance_evict: Gauge,
-    session_lookup: Histogram,
-    instance_lookup: Histogram,
-    instance_clone: Histogram,
+    session_lookup: tidb_metrics::server::ShardedHistogram,
+    instance_lookup: tidb_metrics::server::ShardedHistogram,
+    instance_clone: tidb_metrics::server::ShardedHistogram,
 }
 
 static CHILDREN: LazyLock<Children> = LazyLock::new(|| Children {
@@ -155,7 +155,7 @@ pub fn get_plan_cache_instance_evict() -> &'static Gauge {
 }
 
 /// Go `GetPlanCacheLookupDuration`.
-pub fn get_plan_cache_lookup_duration(instance_plan_cache: bool) -> &'static Histogram {
+pub fn get_plan_cache_lookup_duration(instance_plan_cache: bool) -> &'static tidb_metrics::server::ShardedHistogram {
     if instance_plan_cache {
         &CHILDREN.instance_lookup
     } else {
@@ -164,7 +164,7 @@ pub fn get_plan_cache_lookup_duration(instance_plan_cache: bool) -> &'static His
 }
 
 /// Go `GetPlanCacheCloneDuration`.
-pub fn get_plan_cache_clone_duration() -> &'static Histogram {
+pub fn get_plan_cache_clone_duration() -> &'static tidb_metrics::server::ShardedHistogram {
     &CHILDREN.instance_clone
 }
 

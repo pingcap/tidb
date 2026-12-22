@@ -27,7 +27,7 @@ tidb-timeutil = { path = "../tidb-timeutil" }
 tidb-vardef = { path = "../tidb-vardef" }
 
 [dev-dependencies]
-tidb-jemalloc = { path = "../tidb-jemalloc" }
+tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-planner-init = { path = "../tidb-planner-init" }
 hex = "0.4"
 serde_json = { workspace = true }
@@ -50,6 +50,7 @@ tidb-dxf-taskexecutor = { path = "../tidb-dxf-taskexecutor", features = ["failpo
 tidb-encrypt = { path = "../tidb-encrypt", features = ["testexport"] }
 tidb-expression-aggregation = { path = "../tidb-expression-aggregation", features = ["test-util"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
+tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count"] }
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer", features = ["failpoints"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
 tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }

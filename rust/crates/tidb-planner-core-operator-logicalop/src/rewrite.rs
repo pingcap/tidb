@@ -65,8 +65,9 @@ fn effective_schema(node: &LogicalPlan) -> std::sync::Arc<Schema> {
     node.schema_shared().cloned().unwrap_or_default()
 }
 
-/// The schemas of `node`'s children, in child order.
-fn child_schemas(node: &LogicalPlan) -> Vec<std::sync::Arc<Schema>> {
+/// The schemas of `node`'s children, in child order (inline for the one or
+/// two children almost every node has).
+fn child_schemas(node: &LogicalPlan) -> smallvec::SmallVec<[std::sync::Arc<Schema>; 2]> {
     node.children().iter().map(effective_schema).collect()
 }
 
@@ -133,7 +134,9 @@ fn used_column_schema(node: &LogicalPlan) -> Option<&Schema> {
         LogicalPlan::Limit(_)
         | LogicalPlan::TopN(_)
         | LogicalPlan::Sort(_)
-        | LogicalPlan::MaxOneRow(_) => node
+        | LogicalPlan::MaxOneRow(_)
+        | LogicalPlan::UnionScan(_)
+        | LogicalPlan::Lock(_) => node
             .children()
             .first()
             .map_or_else(|| node.schema(), used_column_schema),
@@ -177,7 +180,7 @@ pub fn get_proj(
         .collect();
     let output_names = child.output_names_shared().cloned();
     let query_block_offset = child.base().base.query_block_offset();
-    let owned = std::mem::replace(child, LogicalPlan::TableDual(LogicalTableDual::default()));
+    let owned = std::mem::replace(child, LogicalPlan::TableDual(Box::new(LogicalTableDual::default())));
     let mut projection = LogicalProjection::new(
         BaseLogicalPlan::new(ctx.allocator, "Projection", query_block_offset),
         expressions,
@@ -185,7 +188,7 @@ pub fn get_proj(
     projection.base.base.set_schema_shared(Some(schema));
     projection.base.base.set_output_names_shared(output_names);
     projection.base.set_children(vec![owned]);
-    *child = LogicalPlan::Projection(projection);
+    *child = LogicalPlan::Projection(Box::new(projection));
     Ok(())
 }
 
@@ -414,6 +417,11 @@ fn adjust_key_form(
     for (left_expression, right_expression) in extracted {
         let keep_as_other =
             is_mutable_effects_expr(&left_expression) || is_mutable_effects_expr(&right_expression);
+        if let (Some(left), Some(right)) =
+            (extract_cast_source_column(&left_expression), extract_cast_source_column(&right_expression))
+        {
+            append_implicit_join_key_conversion_warning(ctx, left, right);
+        }
         let mut left_key = if left_projection {
             append_expr(ctx, &mut join.base.children_mut()[0], left_expression)?
         } else {
@@ -432,6 +440,14 @@ fn adjust_key_form(
         };
 
         let mut equality = build_join_equality(ctx, left_key.clone(), right_key.clone())?;
+        // Go `updateEQCond`: an equality the comparison had to cast is not
+        // `col = col`.
+        if tidb_expr::expr_util::extract::is_col_op_col(&equality).is_none()
+            && (is_cast_wrapped_join_key(&equality.args[0], &left_key)
+                || is_cast_wrapped_join_key(&equality.args[1], &right_key))
+        {
+            append_implicit_join_key_conversion_warning(ctx, &left_key, &right_key);
+        }
         if !matches!(equality.args.first(), Some(Expression::Column(_))) {
             if !left_projection {
                 get_proj(ctx, &mut join.base.children_mut()[0])?;
@@ -474,6 +490,52 @@ fn adjust_key_form(
         }
     }
     Ok(())
+}
+
+/// Go `isCastWrappedJoinKey`: `expr` is `cast(original)`.
+fn is_cast_wrapped_join_key(expr: &Expression, original: &tidb_expr::column::Column) -> bool {
+    // Go `Column.EqualColumn`: the same unique ID.
+    extract_cast_source_column(expr).is_some_and(|column| column.unique_id == original.unique_id)
+}
+
+/// Go `extractCastSourceColumn`: the column `cast(column)` converts.
+fn extract_cast_source_column(expr: &Expression) -> Option<&tidb_expr::column::Column> {
+    let Expression::ScalarFunction(function) = expr else {
+        return None;
+    };
+    if function.func_name.lowercase() != "cast" {
+        return None;
+    }
+    match function.get_args().first() {
+        Some(Expression::Column(column)) => Some(column),
+        _ => None,
+    }
+}
+
+/// Go `LogicalJoin.appendImplicitJoinKeyConversionWarning`: the planner's
+/// advice that a converted join key may make indexes unusable.
+fn append_implicit_join_key_conversion_warning(
+    ctx: &RuleContext<'_>,
+    left: &tidb_expr::column::Column,
+    right: &tidb_expr::column::Column,
+) {
+    // Go `Column.StringWithCtx(evalCtx, errors.RedactLogDisable)`.
+    let text = |column: &tidb_expr::column::Column| {
+        if column.orig_name.is_empty() {
+            format!("Column#{}", column.unique_id)
+        } else {
+            column.orig_name.to_string()
+        }
+    };
+    // Go `StmtCtx.AppendWarning`: the planner's advice.
+    ctx.eval_context.append_advice_warning(
+        1105, // Go `errors.NewNoStackErrorf`: ErrUnknown.
+        &format!(
+            "Implicit type or collation conversion on join keys ({} = {}) may make indexes unusable",
+            text(left),
+            text(right)
+        ),
+    );
 }
 
 fn update_join_equal_conditions_in_plan(
@@ -536,9 +598,6 @@ struct PredicatePushDown<'a, 'ctx> {
     ctx: &'a RuleContext<'ctx>,
     failure: RewriteFailure,
     stash: Vec<PendingPredicates>,
-    /// The predicates above each CTE reference, keyed by storage id:
-    /// the deferred seed predicate pushdown's input.
-    cte_table_preds: Vec<(i32, Vec<Expression>)>,
 }
 
 impl OwnedRewrite for PredicatePushDown<'_, '_> {
@@ -567,7 +626,7 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                 self.stash.push(PendingPredicates::Selection(cannot_push));
                 let mut down = can_push;
                 down.extend(predicates);
-                Descend::Children(vec![down])
+                Descend::Children(crate::fold::Downs::from_iter([down]))
             }
             // Go `LogicalProjection.PredicatePushDown` (`logical_projection.go:82`).
             LogicalPlan::Projection(op) => {
@@ -579,13 +638,13 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                     // `BaseLogicalPlan.PredicatePushDown(nil)`: nothing goes
                     // down and every predicate stays above.
                     self.stash.push(PendingPredicates::AddSelection(predicates));
-                    return Descend::Children(vec![Vec::new()]);
+                    return Descend::Children(crate::fold::Downs::from_iter([Vec::new()]));
                 }
                 let opts = SubstituteOptions::new(self.ctx.builder);
                 let (can_push, cannot_push) =
                     op.break_down_predicates(&predicates, &own_schema, &opts);
                 self.stash.push(PendingPredicates::AttachBelow(cannot_push));
-                Descend::Children(vec![can_push])
+                Descend::Children(crate::fold::Downs::from_iter([can_push]))
             }
             // Go `LogicalJoin.PredicatePushDown` (`logical_join.go:171`).
             LogicalPlan::Join(op) => {
@@ -635,7 +694,7 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                     }
                 }
                 self.stash.push(PendingPredicates::AddSelection(split.ret));
-                Descend::Children(vec![split.left_cond, split.right_cond])
+                Descend::Children(crate::fold::Downs::from_iter([split.left_cond, split.right_cond]))
             }
             // Go method promotion: `LogicalApply` embeds `LogicalJoin`, so
             // `LogicalJoin.PredicatePushDown` wins over the embedded
@@ -688,7 +747,7 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                     }
                 }
                 self.stash.push(PendingPredicates::AddSelection(split.ret));
-                Descend::Children(vec![split.left_cond, split.right_cond])
+                Descend::Children(crate::fold::Downs::from_iter([split.left_cond, split.right_cond]))
             }
             // Go `LogicalAggregation.PredicatePushDown`
             // (`logical_aggregation.go:113`).
@@ -696,14 +755,14 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                 let opts = SubstituteOptions::new(self.ctx.builder);
                 let (to_push, ret) = op.split_cond_for_aggregation(&own_schema, &predicates, &opts);
                 self.stash.push(PendingPredicates::AddSelection(ret));
-                Descend::Children(vec![to_push])
+                Descend::Children(crate::fold::Downs::from_iter([to_push]))
             }
             // Go `LogicalWindow.PredicatePushDown` (`logical_window.go:112`).
             LogicalPlan::Window(op) => {
                 let (can_push, cannot_push) = op.predicate_push_down(&predicates);
                 self.stash
                     .push(PendingPredicates::AddSelection(cannot_push));
-                Descend::Children(vec![can_push])
+                Descend::Children(crate::fold::Downs::from_iter([can_push]))
             }
             // Go `LogicalUnionScan.PredicatePushDown`
             // (`logical_union_scan.go:70`).
@@ -717,7 +776,7 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                 op.conditions = split.without_virtual_column.clone();
                 self.stash
                     .push(PendingPredicates::PassThrough(split.with_virtual_column));
-                Descend::Children(vec![split.without_virtual_column])
+                Descend::Children(crate::fold::Downs::from_iter([split.without_virtual_column]))
             }
             // Go `LogicalUnionAll.PredicatePushDown`
             // (`logical_union_all.go:66`): every branch gets the whole set and
@@ -726,7 +785,7 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                 self.stash.push(PendingPredicates::AddSelection(
                     LogicalUnionAll::predicate_push_down_local(),
                 ));
-                Descend::Children(vec![predicates; child_count])
+                Descend::Children(crate::fold::Downs::from_elem(predicates, child_count))
             }
             // Go `LogicalLimit.PredicatePushDown` (`logical_limit.go:73`) and
             // `LogicalMaxOneRow.PredicatePushDown`
@@ -735,25 +794,25 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                 self.stash.push(PendingPredicates::AddSelection(
                     LogicalLimit::predicate_push_down(predicates),
                 ));
-                Descend::Children(vec![Vec::new()])
+                Descend::Children(crate::fold::Downs::from_iter([Vec::new()]))
             }
             LogicalPlan::MaxOneRow(_) => {
                 self.stash.push(PendingPredicates::AddSelection(
                     LogicalMaxOneRow::predicate_push_down(predicates),
                 ));
-                Descend::Children(vec![Vec::new()])
+                Descend::Children(crate::fold::Downs::from_iter([Vec::new()]))
             }
             // Go `LogicalExpand.PredicatePushDown` (`logical_expand.go:75`).
             LogicalPlan::Expand(op) => {
                 let retained = op.predicate_push_down(predicates);
                 self.stash.push(PendingPredicates::AddSelection(retained));
-                Descend::Children(vec![Vec::new()])
+                Descend::Children(crate::fold::Downs::from_iter([Vec::new()]))
             }
             // Go `LogicalSequence.PredicatePushDown` (`logical_sequence.go:60`):
             // only the LAST child, which is the main query, sees them.
             LogicalPlan::Sequence(_) => {
                 self.stash.push(PendingPredicates::PassThrough(Vec::new()));
-                let mut downs = vec![Vec::new(); child_count];
+                let mut downs: crate::fold::Downs<_> = crate::fold::Downs::from_elem(Vec::new(), child_count);
                 if let Some(index) = super::LogicalSequence::predicate_push_down_child(child_count)
                 {
                     if let Some(slot) = downs.get_mut(index) {
@@ -889,7 +948,7 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                     self.stash.pop();
                     return Descend::Stop(predicates);
                 }
-                let mut downs = vec![Vec::new(); child_count];
+                let mut downs: crate::fold::Downs<_> = crate::fold::Downs::from_elem(Vec::new(), child_count);
                 downs[0] = predicates;
                 Descend::Children(downs)
             }
@@ -899,7 +958,7 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
     fn ascend(
         &mut self,
         mut node: LogicalPlan,
-        child_ups: Vec<Self::Up>,
+        child_ups: crate::fold::Ups<Self::Up>,
     ) -> (LogicalPlan, Self::Up) {
         let Some(pending) = self.stash.pop() else {
             return (node, Vec::new());
@@ -995,7 +1054,6 @@ pub fn predicate_push_down(
         ctx,
         failure: RewriteFailure::default(),
         stash: Vec::new(),
-        cte_table_preds: Vec::new(),
     };
     let (plan, remaining) = fold_owned(&mut rewrite, plan, predicates);
     (plan, remaining, rewrite.failure.take())
@@ -1032,21 +1090,18 @@ struct PruneColumns<'a, 'ctx> {
     stash: Vec<PendingColumns>,
 }
 
-impl OwnedRewrite for PruneColumns<'_, '_> {
-    type Down = Vec<Column>;
-    type Up = ();
-
+impl PruneColumns<'_, '_> {
     #[allow(clippy::too_many_lines)]
-    fn descend(
+    fn descend_with_schema(
         &mut self,
         node: &mut LogicalPlan,
         parent_used_cols: Vec<Column>,
-    ) -> Descend<Self::Down, Self::Up> {
+        own_schema: &mut std::sync::Arc<Schema>,
+    ) -> Descend<Vec<Column>, ()> {
         let child_count = node.children().len();
         let child_is_table_dual =
             matches!(node.children().first(), Some(LogicalPlan::TableDual(_)));
         let schemas = child_schemas(node);
-        let mut own_schema = effective_schema(node);
         let empty = Schema::default();
         // Go `LogicalApply.PruneColumns` (`logical_apply.go:112`) drops a
         // scalar subquery's left outer apply whose inner columns nothing
@@ -1078,7 +1133,7 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
             // Go `LogicalSelection.PruneColumns` (`logical_selection.go:127`).
             LogicalPlan::Selection(op) => {
                 self.stash.push(PendingColumns::Nothing);
-                Descend::Children(vec![op.child_used_cols(&parent_used_cols)])
+                Descend::Children(crate::fold::Downs::from_iter([op.child_used_cols(&parent_used_cols)]))
             }
             // Go `LogicalProjection.PruneColumns` (`logical_projection.go:105`).
             LogicalPlan::Projection(op) => {
@@ -1088,7 +1143,7 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
                 // returns `p, nil` there, so the dual is not pruned either.
                 if !op.exprs.is_empty()
                     && child_is_table_dual
-                    && op.all_outputs_pruned(&parent_used_cols, &own_schema)
+                    && op.all_outputs_pruned(&parent_used_cols, &**own_schema)
                 {
                     let zero = Expression::Constant(Constant::new_zero());
                     let ret_type = zero.static_type().cloned().unwrap_or_else(|| {
@@ -1097,20 +1152,20 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
                     op.exprs.truncate(1);
                     op.exprs[0] = zero;
                     let column = Column::new(self.ctx.column_allocator.alloc(), ret_type);
-                    std::sync::Arc::make_mut(&mut own_schema).columns.truncate(1);
-                    std::sync::Arc::make_mut(&mut own_schema).columns[0] = column;
-                    set_own_schema(node, own_schema);
+                    std::sync::Arc::make_mut(own_schema).columns.truncate(1);
+                    std::sync::Arc::make_mut(own_schema).columns[0] = column;
+                    
                     return Descend::Stop(());
                 }
                 let (child_used, emptied) =
-                    op.prune_columns_local(&parent_used_cols, std::sync::Arc::make_mut(&mut own_schema));
-                set_own_schema(node, own_schema);
+                    op.prune_columns_local(&parent_used_cols, std::sync::Arc::make_mut(own_schema));
+                
                 self.stash.push(if emptied {
                     PendingColumns::ProjectionEmptied
                 } else {
                     PendingColumns::Nothing
                 });
-                Descend::Children(vec![child_used])
+                Descend::Children(crate::fold::Downs::from_iter([child_used]))
             }
             // Go `LogicalJoin.PruneColumns` (`logical_join.go:339`).
             LogicalPlan::Join(op) => {
@@ -1127,7 +1182,7 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
                 );
                 self.stash
                     .push(PendingColumns::MergeSchema(parent_used_cols));
-                Descend::Children(vec![left, right])
+                Descend::Children(crate::fold::Downs::from_iter([left, right]))
             }
             // Go `LogicalApply.PruneColumns` (`logical_apply.go:118`).
             LogicalPlan::Apply(op) => {
@@ -1139,82 +1194,91 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
                 let _outer_count = op.widen_outer_used_cols(&mut left);
                 self.stash
                     .push(PendingColumns::MergeSchema(parent_used_cols));
-                Descend::Children(vec![left, right])
+                Descend::Children(crate::fold::Downs::from_iter([left, right]))
             }
             // Go `LogicalAggregation.PruneColumns` (`logical_aggregation.go:113`).
             LogicalPlan::Aggregation(op) => {
-                let child_used = op.prune_columns_local(&parent_used_cols, std::sync::Arc::make_mut(&mut own_schema));
+                let child_used = op.prune_columns_local(&parent_used_cols, std::sync::Arc::make_mut(own_schema));
                 // The local helper marks its repair output; Go allocates it
                 // from the statement's plan-column sequence at this point.
-                for column in &mut std::sync::Arc::make_mut(&mut own_schema).columns {
+                for column in &mut std::sync::Arc::make_mut(own_schema).columns {
                     if column.unique_id == i64::MIN {
                         column.unique_id = self.ctx.column_allocator.alloc();
                     }
                 }
-                set_own_schema(node, own_schema);
+                
                 self.stash.push(PendingColumns::Nothing);
-                Descend::Children(vec![child_used])
+                Descend::Children(crate::fold::Downs::from_iter([child_used]))
             }
             // Go `LogicalSort.PruneColumns` (`logical_sort.go:66`).
             LogicalPlan::Sort(op) => {
                 self.stash.push(PendingColumns::Nothing);
-                Descend::Children(vec![op.prune_columns_local(&parent_used_cols)])
+                Descend::Children(crate::fold::Downs::from_iter([op.prune_columns_local(&parent_used_cols)]))
             }
             // Go `LogicalTopN.PruneColumns` (`logical_top_n.go:79`).
             LogicalPlan::TopN(op) => {
                 let child_used = op.prune_columns_local(&parent_used_cols);
                 self.stash
                     .push(PendingColumns::RebuildWithOwnColumns(parent_used_cols));
-                Descend::Children(vec![child_used])
+                Descend::Children(crate::fold::Downs::from_iter([child_used]))
             }
             // Go `LogicalLimit.PruneColumns` (`logical_limit.go:85`), whose
             // schema is rebuilt from the pruned child on the way up.
             LogicalPlan::Limit(_) => {
                 self.stash
                     .push(PendingColumns::RebuildFromChild(parent_used_cols.clone()));
-                Descend::Children(vec![parent_used_cols])
+                Descend::Children(crate::fold::Downs::from_iter([parent_used_cols]))
             }
             // Go `LogicalWindow.PruneColumns` (`logical_window.go:352`).
             LogicalPlan::Window(op) => {
-                let window_columns = op.get_window_result_columns(&own_schema).to_vec();
-                let child_used = op.prune_columns_local(&parent_used_cols, &own_schema);
+                let window_columns = op.get_window_result_columns(&**own_schema).to_vec();
+                let child_used = op.prune_columns_local(&parent_used_cols, &**own_schema);
                 self.stash
                     .push(PendingColumns::RebuildWithOwnColumns(window_columns));
-                Descend::Children(vec![child_used])
+                Descend::Children(crate::fold::Downs::from_iter([child_used]))
             }
             // Go `LogicalExpand.PruneColumns` (`logical_expand.go:95`).
             LogicalPlan::Expand(op) => {
                 let widened = op.prune_columns_local(&parent_used_cols);
-                LogicalExpand::prune_schema(std::sync::Arc::make_mut(&mut own_schema), &widened);
-                set_own_schema(node, own_schema);
+                LogicalExpand::prune_schema(std::sync::Arc::make_mut(own_schema), &widened);
+                
                 self.stash.push(PendingColumns::Nothing);
-                Descend::Children(vec![widened])
+                Descend::Children(crate::fold::Downs::from_iter([widened]))
             }
             // Go `LogicalUnionScan.PruneColumns` (`logical_union_scan.go:88`).
+            // Go's `LogicalUnionScan.Schema()` dynamically delegates to its
+            // child, so use the child's live schema (which may have gained
+            // `_tidb_tid` from `buildSelectLock` after `UnionScan` was built).
             LogicalPlan::UnionScan(op) => {
-                let child_used = op.prune_columns_local(&parent_used_cols, &own_schema);
+                let child_schema = op
+                    .base
+                    .children()
+                    .first()
+                    .and_then(used_column_schema)
+                    .unwrap_or(&**own_schema);
+                let child_used = op.prune_columns_local(&parent_used_cols, child_schema);
                 self.stash
                     .push(PendingColumns::RebuildFromChild(parent_used_cols));
-                Descend::Children(vec![child_used])
+                Descend::Children(crate::fold::Downs::from_iter([child_used]))
             }
             // Go `LogicalLock.PruneColumns` (`logical_lock.go:76`).
             LogicalPlan::Lock(op) => {
                 self.stash.push(PendingColumns::Nothing);
-                Descend::Children(vec![op.prune_columns_local(&parent_used_cols)])
+                Descend::Children(crate::fold::Downs::from_iter([op.prune_columns_local(&parent_used_cols)]))
             }
             // Go `LogicalUnionAll.PruneColumns` (`logical_union_all.go:59`).
             LogicalPlan::UnionAll(_) | LogicalPlan::PartitionUnionAll(_) => {
                 let pruning =
-                    LogicalUnionAll::prune_columns_local(&parent_used_cols, std::sync::Arc::make_mut(&mut own_schema));
-                set_own_schema(node, own_schema);
+                    LogicalUnionAll::prune_columns_local(&parent_used_cols, std::sync::Arc::make_mut(own_schema));
+                
                 self.stash
                     .push(PendingColumns::RepairUnionChildren(pruning.has_been_used));
-                Descend::Children(vec![pruning.child_used_cols; child_count])
+                Descend::Children(crate::fold::Downs::from_elem(pruning.child_used_cols, child_count))
             }
             // Go `LogicalMemTable.PruneColumns` (`logical_mem_table.go:80`).
             LogicalPlan::MemTable(op) => {
-                let pruned = op.prune_columns(std::sync::Arc::make_mut(&mut own_schema), &parent_used_cols);
-                set_own_schema(node, own_schema);
+                let pruned = op.prune_columns(std::sync::Arc::make_mut(own_schema), &parent_used_cols);
+                
                 // Go deletes the output name with each pruned column, which
                 // keeps the names aligned for the extractor's `findColumn`.
                 if !pruned.is_empty() {
@@ -1230,8 +1294,8 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
             }
             // Go `LogicalTableDual.PruneColumns` (`logical_table_dual.go:80`).
             LogicalPlan::TableDual(_) => {
-                LogicalTableDual::prune_columns(std::sync::Arc::make_mut(&mut own_schema), &parent_used_cols);
-                set_own_schema(node, own_schema);
+                LogicalTableDual::prune_columns(std::sync::Arc::make_mut(own_schema), &parent_used_cols);
+                
                 Descend::Stop(())
             }
             // Go `DataSource.PruneColumns` (`logical_datasource.go:200`).
@@ -1241,8 +1305,8 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
             // the local half reports the emptied case and the repair is the
             // catalogue-owning batch's.
             LogicalPlan::DataSource(op) => {
-                op.prune_columns_local(&parent_used_cols, std::sync::Arc::make_mut(&mut own_schema));
-                set_own_schema(node, own_schema);
+                op.prune_columns_local(&parent_used_cols, std::sync::Arc::make_mut(own_schema));
+                
                 if let LogicalPlan::DataSource(op) = &mut *node {
                     op.refresh_single_scan_of_index_paths(self.ctx.opt_prefix_index_single_scan);
                 }
@@ -1255,7 +1319,7 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
             // only the last child is pruned.
             LogicalPlan::Sequence(_) => {
                 self.stash.push(PendingColumns::Nothing);
-                let mut downs: Vec<Vec<Column>> = schemas
+                let mut downs: crate::fold::Downs<Vec<Column>> = schemas
                     .iter()
                     .map(|schema| schema.columns.clone())
                     .collect();
@@ -1281,17 +1345,63 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
                     return Descend::Stop(());
                 }
                 self.stash.push(PendingColumns::Nothing);
-                let mut downs = vec![Vec::new(); child_count];
+                let mut downs: crate::fold::Downs<_> = crate::fold::Downs::from_elem(Vec::new(), child_count);
                 downs[0] = parent_used_cols;
                 Descend::Children(downs)
             }
         }
     }
+}
+
+impl OwnedRewrite for PruneColumns<'_, '_> {
+    type Down = Vec<Column>;
+    type Up = ();
+
+    fn descend(
+        &mut self,
+        node: &mut LogicalPlan,
+        parent_used_cols: Vec<Column>,
+    ) -> Descend<Self::Down, Self::Up> {
+        // The node's own schema handle is taken out for the whole descent so
+        // pruning changes it in place (Go changes `p.Schema()` itself);
+        // copying it per node was a schema copy per node per pass. Only the
+        // passed handle is read below, never the node's.
+        // Operators whose arms prune through the passed handle give theirs
+        // up for the descent; the others change their own schema through
+        // `self` and keep it, and the passed handle is a clone written back
+        // only when an arm changed it.
+        let had_schema = node.schema_shared().is_some();
+        let takes = matches!(
+            node,
+            LogicalPlan::Projection(_)
+                | LogicalPlan::Aggregation(_)
+                | LogicalPlan::Window(_)
+                | LogicalPlan::UnionScan(_)
+                | LogicalPlan::UnionAll(_)
+                | LogicalPlan::PartitionUnionAll(_)
+                | LogicalPlan::MemTable(_)
+                | LogicalPlan::TableDual(_)
+        );
+        let (mut own_schema, original) = if takes {
+            (node.base_mut().base.take_schema_shared().unwrap_or_default(), None)
+        } else {
+            let own = effective_schema(node);
+            (std::sync::Arc::clone(&own), Some(own))
+        };
+        let descend = self.descend_with_schema(node, parent_used_cols, &mut own_schema);
+        // A `Reenter` replaced the node by its child, whose own schema
+        // stayed in place; the taken one belonged to the dropped node.
+        let changed = original.as_ref().is_none_or(|original| !std::sync::Arc::ptr_eq(original, &own_schema));
+        if had_schema && changed && !matches!(descend, Descend::Reenter(_)) {
+            node.base_mut().base.set_schema_shared(Some(own_schema));
+        }
+        descend
+    }
 
     fn ascend(
         &mut self,
         mut node: LogicalPlan,
-        _child_ups: Vec<Self::Up>,
+        _child_ups: crate::fold::Ups<Self::Up>,
     ) -> (LogicalPlan, Self::Up) {
         let Some(pending) = self.stash.pop() else {
             return (node, ());
@@ -1445,7 +1555,7 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
                         );
                         projection.base.base.set_schema(Some(schema.clone()));
                         projection.base.set_children(vec![child]);
-                        LogicalPlan::Projection(projection)
+                        LogicalPlan::Projection(Box::new(projection))
                     })
                     .collect();
                 node.set_children(children);
@@ -1525,11 +1635,11 @@ impl PushDownTopN<'_> {
                 Some(inner_topn) => PendingTopN::Reattach(inner_topn),
                 None => PendingTopN::Nothing,
             });
-            return Descend::Children(vec![None; child_count]);
+            return Descend::Children(crate::fold::Downs::from_elem(None, child_count));
         };
         let Some(topn) = topn else {
             self.stash.push(PendingTopN::Nothing);
-            return Descend::Children(vec![None; child_count]);
+            return Descend::Children(crate::fold::Downs::from_elem(None, child_count));
         };
         let topn = *topn;
         let children = op.base.children();
@@ -1552,7 +1662,7 @@ impl PushDownTopN<'_> {
             if child_count == 0 {
                 return Descend::Stop(());
             }
-            return Descend::Children(vec![None; child_count]);
+            return Descend::Children(crate::fold::Downs::from_elem(None, child_count));
         }
         let inner_idx = 1 - outer_idx;
         let (left_keys, right_keys, _is_null_eq, has_null_eq) = op.get_join_keys();
@@ -1587,7 +1697,7 @@ impl PushDownTopN<'_> {
         if child_count == 0 {
             return Descend::Stop(());
         }
-        let mut downs: Vec<Option<Box<LogicalTopN>>> = vec![None; child_count];
+        let mut downs: crate::fold::Downs<Option<Box<LogicalTopN>>> = crate::fold::Downs::from_elem(None, child_count);
         if let Some(slot) = downs.get_mut(outer_idx) {
             *slot = Some(Box::new(pushed));
         }
@@ -1617,7 +1727,7 @@ impl OwnedRewrite for PushDownTopN<'_> {
                 match topn {
                     None => {
                         self.stash.push(PendingTopN::Nothing);
-                        Descend::Children(vec![None])
+                        Descend::Children(crate::fold::Downs::from_iter([None]))
                     }
                     Some(mut incoming) => {
                         if incoming.is_limit() {
@@ -1628,7 +1738,7 @@ impl OwnedRewrite for PushDownTopN<'_> {
                         // through the child instead of being reattached to an
                         // untouched subtree.
                         self.stash.push(PendingTopN::ReplaceWithChild(None));
-                        Descend::Children(vec![Some(incoming)])
+                        Descend::Children(crate::fold::Downs::from_iter([Some(incoming)]))
                     }
                 }
             }
@@ -1641,7 +1751,7 @@ impl OwnedRewrite for PushDownTopN<'_> {
                 // Go returns the CONVERTED-and-pushed CHILD in every case —
                 // the limit operator itself never survives.
                 self.stash.push(PendingTopN::ReplaceWithChild(topn));
-                Descend::Children(vec![Some(Box::new(converted)); child_count.max(1)])
+                Descend::Children(crate::fold::Downs::from_elem(Some(Box::new(converted)), child_count.max(1)))
             }
             // Go `LogicalUnionAll.PushDownTopN` (`logical_union_all.go:159`): a
             // COPY that keeps `count + offset` rows enters each branch, and the
@@ -1662,7 +1772,7 @@ impl OwnedRewrite for PushDownTopN<'_> {
                 }
                 None => {
                     self.stash.push(PendingTopN::Nothing);
-                    Descend::Children(vec![None; child_count])
+                    Descend::Children(crate::fold::Downs::from_elem(None, child_count))
                 }
             },
             // Go `LogicalLock.PushDownTopN` (`logical_lock.go:96`): a lock TiDB
@@ -1671,11 +1781,11 @@ impl OwnedRewrite for PushDownTopN<'_> {
                 let pushes = super::LogicalLock::pushes_topn_into_child(topn.is_some());
                 if pushes {
                     self.stash.push(PendingTopN::Nothing);
-                    Descend::Children(vec![topn])
+                    Descend::Children(crate::fold::Downs::from_iter([topn]))
                 } else {
                     self.stash
                         .push(topn.map_or(PendingTopN::Nothing, PendingTopN::Reattach));
-                    Descend::Children(vec![None])
+                    Descend::Children(crate::fold::Downs::from_iter([None]))
                 }
             }
             // Go `LogicalMemTable.PushDownTopN` (`logical_mem_table.go:114`):
@@ -1689,7 +1799,7 @@ impl OwnedRewrite for PushDownTopN<'_> {
                 self.stash
                     .push(topn.map_or(PendingTopN::Nothing, PendingTopN::Reattach));
                 // Ascend must run to re-attach above this leaf.
-                Descend::Children(Vec::new())
+                Descend::Children(crate::fold::Downs::new())
             }
             // Go `LogicalCTE.PushDownTopN` (`logical_cte.go:139`): a TopN never
             // enters a CTE.
@@ -1697,7 +1807,7 @@ impl OwnedRewrite for PushDownTopN<'_> {
                 self.stash
                     .push(topn.map_or(PendingTopN::Nothing, PendingTopN::Reattach));
                 // Ascend must run to re-attach above this node.
-                Descend::Children(Vec::new())
+                Descend::Children(crate::fold::Downs::new())
             }
             // Go's base body, `pushDownTopNForBaseLogicalPlan`
             // (`logical_plans_misc.go:110`): every child is rewritten with NO
@@ -1710,7 +1820,7 @@ impl OwnedRewrite for PushDownTopN<'_> {
             LogicalPlan::Projection(op) => {
                 let Some(incoming) = topn else {
                     self.stash.push(PendingTopN::Nothing);
-                    return Descend::Children(vec![None; child_count.max(1)]);
+                    return Descend::Children(crate::fold::Downs::from_elem(None, child_count.max(1)));
                 };
                 // A source-less correlated SELECT can have a zero-column
                 // Selection over TableDual. Keep the limit above its output
@@ -1734,7 +1844,7 @@ impl OwnedRewrite for PushDownTopN<'_> {
                         .any(tidb_expr::expr_util::predicates::has_assign_set_var_func)
                 {
                     self.stash.push(PendingTopN::Reattach(incoming));
-                    return Descend::Children(vec![None; child_count]);
+                    return Descend::Children(crate::fold::Downs::from_elem(None, child_count));
                 }
                 // Go passes the projection's OWN `p.Schema()` to
                 // `ColumnSubstitute` (`logical_projection.go:196`); a nil
@@ -1762,7 +1872,7 @@ impl OwnedRewrite for PushDownTopN<'_> {
                     // 'order by rand()', stop pushing down."
                     if !tidb_expr::expr_util::predicates::is_immutable_func(&substituted) {
                         self.stash.push(PendingTopN::Reattach(incoming));
-                        return Descend::Children(vec![None; child_count]);
+                        return Descend::Children(crate::fold::Downs::from_elem(None, child_count));
                     }
                     substituted_items.push(substituted);
                 }
@@ -1780,7 +1890,7 @@ impl OwnedRewrite for PushDownTopN<'_> {
                 });
                 if blocked_by_projection {
                     self.stash.push(PendingTopN::Reattach(incoming));
-                    return Descend::Children(vec![None; child_count]);
+                    return Descend::Children(crate::fold::Downs::from_elem(None, child_count));
                 }
                 // Drop meaningless constant sort items.
                 let mut pushed = *incoming;
@@ -1797,7 +1907,7 @@ impl OwnedRewrite for PushDownTopN<'_> {
                     })
                     .collect();
                 self.stash.push(PendingTopN::Nothing);
-                Descend::Children(vec![Some(Box::new(pushed)); child_count])
+                Descend::Children(crate::fold::Downs::from_elem(Some(Box::new(pushed)), child_count))
             }
             // Go `LogicalJoin.PushDownTopN` (`logical_join.go:428`): a TopN
             // over an OUTER join descends into the PRESERVED side — the other
@@ -1830,7 +1940,7 @@ impl OwnedRewrite for PushDownTopN<'_> {
                     .push(topn.map_or(PendingTopN::Nothing, PendingTopN::Reattach));
                 // An EMPTY Children vector still parks the node, so ascend
                 // runs and re-attaches the TopN above a leaf.
-                Descend::Children(vec![None; child_count])
+                Descend::Children(crate::fold::Downs::from_elem(None, child_count))
             }
         }
     }
@@ -1838,7 +1948,7 @@ impl OwnedRewrite for PushDownTopN<'_> {
     fn ascend(
         &mut self,
         mut node: LogicalPlan,
-        _child_ups: Vec<Self::Up>,
+        _child_ups: crate::fold::Ups<Self::Up>,
     ) -> (LogicalPlan, Self::Up) {
         match self.stash.pop() {
             Some(PendingTopN::Reattach(topn)) => (topn.attach_child(node, self.allocator), ()),
@@ -1853,7 +1963,7 @@ impl OwnedRewrite for PushDownTopN<'_> {
                     by_items,
                 );
                 sort.base.set_children(vec![node]);
-                (LogicalPlan::Sort(sort), ())
+                (LogicalPlan::Sort(Box::new(sort)), ())
             }
             // Go bodies that return the child: swap this operator out for its
             // single child, optionally with a TopN re-attached above it.
@@ -1870,13 +1980,6 @@ impl OwnedRewrite for PushDownTopN<'_> {
     }
 }
 
-/// Test convenience: the rule body.
-#[cfg(test)]
-#[must_use]
-pub(crate) fn push_down_topn(plan: LogicalPlan, topn: Option<LogicalTopN>) -> LogicalPlan {
-    let allocator = tidb_planner_core_base::PlanIdAllocator::new();
-    push_down_topn_with_builder(&tidb_expr::expr_util::builder::RealFunctionBuilder::new(&tidb_exprctx::NoColumns), &allocator, plan, topn)
-}
 
 /// Go `base.LogicalPlan.PushDownTopN(topN)` over a whole tree, Go rule #21's
 /// body.
@@ -1913,13 +2016,21 @@ impl OwnedRewrite for BuildKeyInfo<'_> {
     type Up = ();
 
     fn descend(&mut self, node: &mut LogicalPlan, (): ()) -> Descend<(), ()> {
-        Descend::Children(vec![(); node.children().len()])
+        Descend::Children(crate::fold::Downs::from_elem((), node.children().len()))
     }
 
-    fn ascend(&mut self, mut node: LogicalPlan, _child_ups: Vec<()>) -> (LogicalPlan, ()) {
+    fn ascend(&mut self, mut node: LogicalPlan, _child_ups: crate::fold::Ups<()>) -> (LogicalPlan, ()) {
         let child_schemas = child_schemas(&node);
-        let mut self_schema = effective_schema(&node);
+        // The node's own handle, taken out so the key update is in place (Go
+        // writes `p.Schema().Keys`); the builders never read the node's own
+        // schema, only the one passed here.
+        let own = node.base_mut().base.take_schema_shared();
+        let had_schema = own.is_some();
+        let mut self_schema = own.unwrap_or_default();
         node.build_key_info(std::sync::Arc::make_mut(&mut self_schema), &child_schemas);
+        if had_schema {
+            node.base_mut().base.set_schema_shared(Some(self_schema));
+        }
         if let (Some(allocator), LogicalPlan::Projection(projection)) =
             (self.column_allocator, &node)
         {
@@ -1929,7 +2040,6 @@ impl OwnedRewrite for BuildKeyInfo<'_> {
                 }
             }
         }
-        set_own_schema(&mut node, self_schema);
         (node, ())
     }
 }
@@ -2126,7 +2236,7 @@ impl OwnedRewrite for DeriveStatsFold<'_> {
     /// schemas, so the memo travels UP the fold instead — otherwise asking a
     /// 60k-deep schema-less chain for its schema would recurse the host
     /// stack.
-    type Up = (StatsInfo, bool, Schema);
+    type Up = (StatsInfo, bool, std::sync::Arc<Schema>);
 
     fn descend(
         &mut self,
@@ -2136,49 +2246,50 @@ impl OwnedRewrite for DeriveStatsFold<'_> {
         if self.failure.is_failed() {
             // Dead walk: the fold pads missing downs with Default, and every
             // ascend below short-circuits.
-            return Descend::Children(Vec::new());
+            return Descend::Children(crate::fold::Downs::new());
         }
         // Go: `cumColGroups := p.self.ExtractColGroups(colGroups)`, handed to
         // EVERY child.
         let cum = if self.memo { Vec::new() } else { node.extract_col_groups(&down) };
-        Descend::Children(vec![cum; node.children().len()])
+        Descend::Children(crate::fold::Downs::from_elem(cum, node.children().len()))
     }
 
     fn ascend(
         &mut self,
         mut node: LogicalPlan,
-        child_ups: Vec<Self::Up>,
+        child_ups: crate::fold::Ups<Self::Up>,
     ) -> (LogicalPlan, Self::Up) {
         let dead = || {
             (
                 StatsInfo::new(0.0, std::iter::empty()),
                 true,
-                Schema::default(),
+                std::sync::Arc::default(),
             )
         };
         if self.failure.is_failed() {
             return (node, dead());
         }
-        let child_stats: Vec<StatsInfo> = child_ups
-            .iter()
-            .map(|(stats, _, _)| stats.clone())
-            .collect();
-        let reloads: Vec<bool> = if self.memo {
-            Vec::new()
-        } else {
-            child_ups.iter().map(|(_, reload, _)| *reload).collect()
-        };
-        let child_schemas: Vec<Schema> = child_ups
-            .iter()
-            .map(|(_, _, schema)| schema.clone())
-            .collect();
+        // The children's reports are moved apart, not copied (inline for
+        // the one or two children almost every node has).
+        let mut child_stats: smallvec::SmallVec<[StatsInfo; 2]> = smallvec::SmallVec::with_capacity(child_ups.len());
+        let mut reloads: smallvec::SmallVec<[bool; 2]> = smallvec::SmallVec::new();
+        let mut child_schemas: smallvec::SmallVec<[std::sync::Arc<Schema>; 2]> = smallvec::SmallVec::with_capacity(child_ups.len());
+        for (stats, reload, schema) in child_ups {
+            child_stats.push(stats);
+            if !self.memo {
+                reloads.push(reload);
+            }
+            child_schemas.push(schema);
+        }
         // Go `p.self.Schema()`, memoised: own schema, else the single
         // child's, carried up by the fold rather than recomputed by a
         // recursive walk.
-        let self_schema = schema_producer::materialized_schema(
-            node.base().base.schema(),
-            &child_schemas.iter().collect::<Vec<_>>(),
-        );
+        // Shared, not copied: the node's own handle, else its single child's.
+        let self_schema: std::sync::Arc<Schema> = match (node.schema_shared(), child_schemas.as_slice()) {
+            (Some(own), _) => std::sync::Arc::clone(own),
+            (None, [only]) => std::sync::Arc::clone(only),
+            (None, _) => std::sync::Arc::default(),
+        };
 
         let source_had_stats = node.base().base.stats_info().is_some();
         let outcome = match &mut node {

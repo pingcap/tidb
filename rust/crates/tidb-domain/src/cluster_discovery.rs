@@ -26,7 +26,7 @@ pub struct PdClusterDiscovery {
     /// `store.GetPDClient()`).
     store: TikvStore,
     timeout: std::time::Duration,
-    http: reqwest::blocking::Client,
+    http: tidb_go_http::Client,
     scheme: &'static str,
 }
 
@@ -72,7 +72,7 @@ impl PdClusterDiscovery {
         urls
     }
 
-    fn get(&self, address: &str, path: &str) -> Result<reqwest::blocking::Response, String> {
+    fn get(&self, address: &str, path: &str) -> Result<tidb_go_http::Response, String> {
         self.http
             .get(format!("{}://{address}{path}", self.scheme))
             .header("PD-Allow-follower-handle", "true")
@@ -137,7 +137,7 @@ impl ClusterDiscovery for PdClusterDiscovery {
                     continue;
                 }
             };
-            if response.status() != reqwest::StatusCode::OK {
+            if response.status() != tidb_go_http::StatusCode::OK {
                 continue;
             }
             match response.json::<Option<Vec<Microservice>>>() {

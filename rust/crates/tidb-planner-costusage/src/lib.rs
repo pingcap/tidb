@@ -30,24 +30,21 @@ pub const COST_FLAG_TRACE: u64 = 1 << 2;
 /// A factor name and its source cost-model value.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CostVer2Factor {
-    name: String,
+    name: &'static str,
     value: f64,
 }
 
 impl CostVer2Factor {
-    /// Creates a factor with a caller-owned name and value.
+    /// Creates a factor with its (Go-constant) name and value.
     #[must_use]
-    pub fn new(name: impl Into<String>, value: f64) -> Self {
-        Self {
-            name: name.into(),
-            value,
-        }
+    pub const fn new(name: &'static str, value: f64) -> Self {
+        Self { name, value }
     }
 
     /// Returns the factor name.
     #[must_use]
-    pub fn name(&self) -> &str {
-        &self.name
+    pub const fn name(&self) -> &'static str {
+        self.name
     }
 
     /// Returns the factor value.
@@ -71,7 +68,7 @@ impl std::fmt::Display for CostVer2Factor {
 /// The trace accumulated by one cost expression.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CostTrace {
-    factor_costs: HashMap<String, f64>,
+    factor_costs: HashMap<&'static str, f64>,
     formula: String,
 }
 
@@ -89,7 +86,7 @@ impl CostTrace {
     }
 
     /// Returns factor costs keyed by source factor name.
-    pub const fn factor_costs(&self) -> &HashMap<String, f64> {
+    pub const fn factor_costs(&self) -> &HashMap<&'static str, f64> {
         &self.factor_costs
     }
 }
@@ -182,7 +179,7 @@ where
 {
     let trace = trace_cost(options).then(|| {
         let mut trace = CostTrace::new();
-        trace.factor_costs.insert(factor.name.clone(), cost);
+        trace.factor_costs.insert(factor.name, cost);
         trace.formula = lazy_formula();
         trace
     });
@@ -202,7 +199,7 @@ pub fn sum_cost_ver2(costs: &[CostVer2]) -> CostVer2 {
             for (factor, factor_cost) in &trace.factor_costs {
                 *result_trace
                     .factor_costs
-                    .entry(factor.clone())
+                    .entry(*factor)
                     .or_insert(0.0) += factor_cost;
             }
             if !trace.formula.is_empty() {
@@ -225,7 +222,7 @@ pub fn div_cost_ver2(cost: &CostVer2, denominator: f64) -> CostVer2 {
         for (factor, factor_cost) in &source.factor_costs {
             trace
                 .factor_costs
-                .insert(factor.clone(), factor_cost / denominator);
+                .insert(*factor, factor_cost / denominator);
         }
         trace.formula = format!(
             "({})/{}",
@@ -247,7 +244,7 @@ pub fn mul_cost_ver2(cost: &CostVer2, scale: f64) -> CostVer2 {
         for (factor, factor_cost) in &source.factor_costs {
             trace
                 .factor_costs
-                .insert(factor.clone(), factor_cost * scale);
+                .insert(*factor, factor_cost * scale);
         }
         trace.formula = format!("({})*{}", source.formula, format_float_fixed_two(scale));
         trace

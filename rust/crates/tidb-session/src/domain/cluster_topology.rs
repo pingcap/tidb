@@ -16,17 +16,20 @@
 
 use std::sync::Arc;
 use tidb_goruntime::chan as mpsc;
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::Duration;
 use tidb_domain::cluster_topology::ClusterTopology;
 use crate::GlobalSysvars;
 
+/// Go `Domain.closestReplicaReadCheckLoop`: keeps `tidb_replica_read`'s
+/// closest-replica check current with the cluster's zones.
 pub struct ReplicaReadChecker {
     stop: mpsc::Sender<()>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl ReplicaReadChecker {
+    /// Starts the check over `topology`, publishing into `globals` every minute.
     pub fn start(
         topology: Arc<ClusterTopology>,
         globals: GlobalSysvars,
@@ -40,7 +43,7 @@ impl ReplicaReadChecker {
         interval: Duration,
     ) -> std::io::Result<Self> {
         let (stop, stopped) = mpsc::unbounded();
-        let worker = std::thread::Builder::new()
+        let worker = tidb_goruntime::go::Builder::new()
             .name("closest-replica-read".into())
             .spawn(move || loop {
                 let setting = globals.get("tidb_replica_read").unwrap_or_default();

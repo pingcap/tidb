@@ -347,7 +347,6 @@ fn cmp_my_decimal(l: Row<'_>, l_col: usize, r: Row<'_>, r_col: usize) -> Orderin
         .unwrap_or_else(|| l.get_my_decimal(l_col).compare(&r.get_my_decimal(r_col)))
 }
 
-#[inline]
 fn owned_column(row: Row<'_>, col: usize) -> Option<&Column> {
     row.chunk().expect("empty Row has no Chunk").column_slots()[col].owned_column()
 }
@@ -367,13 +366,11 @@ fn cmp_my_decimal_column(left: &Column, l_row: usize, right: &Column, r_row: usi
     })
 }
 
-#[inline]
 fn decimal_cell(data: &[u8], row: usize) -> &[u8; MYDECIMAL_STRUCT_SIZE] {
     let start = row * MYDECIMAL_STRUCT_SIZE;
     data[start..start + MYDECIMAL_STRUCT_SIZE].try_into().expect("fixed element")
 }
 
-#[inline]
 fn cmp_decimal_cells(left: &[u8; MYDECIMAL_STRUCT_SIZE], right: &[u8; MYDECIMAL_STRUCT_SIZE]) -> Ordering {
     MyDecimal::compare_packed(left, right).expect("chunk decimal cell holds a valid MyDecimal")
 }
@@ -453,7 +450,6 @@ fn cmp_bit_column(left: &Column, l_row: usize, right: &Column, r_row: usize) -> 
     })
 }
 
-#[inline]
 fn compare_bit_bytes(left: &[u8], right: &[u8]) -> Ordering {
     if left.len() == right.len() {
         compare_bytes(left, right)
@@ -559,7 +555,6 @@ fn cmp_aliased_vector_float32(
     left_value.compare(&right.read().get_vector_float32(right_row))
 }
 
-#[inline]
 fn cmp_vectors_in_one_column(column: &Column, left_row: usize, right_row: usize) -> Ordering {
     let bitmap = &*column.null_bitmap;
     let is_null = |row: usize| bitmap[row / 8] & (1 << (row & 7)) == 0;
@@ -589,7 +584,6 @@ fn try_cmp_vectors_in_distinct_columns(
     Some(cmp_vector_bytes(left_bytes, right_bytes))
 }
 
-#[inline]
 fn cmp_vector_column(left: &Column, left_row: usize, right: &Column, right_row: usize) -> Ordering {
     if std::ptr::eq(left, right) {
         return cmp_vectors_in_one_column(left, left_row, right_row);
@@ -609,13 +603,11 @@ fn cmp_shared_vector_column(
         .compare(&right.get_vector_float32(right_row))
 }
 
-#[inline]
 fn cmp_vector_bytes(left: &[u8], right: &[u8]) -> Ordering {
     VectorFloat32Ref::compare_encoded(left, right)
         .unwrap_or_else(|error| panic!("invalid VectorFloat32 chunk cell: {error}"))
 }
 
-#[inline]
 fn vector_view(bytes: &[u8]) -> VectorFloat32Ref<'_> {
     VectorFloat32Ref::from_encoded(bytes)
         .unwrap_or_else(|error| panic!("invalid VectorFloat32 chunk cell: {error}"))
@@ -691,7 +683,6 @@ fn search_name_value_bound<const UPPER: bool>(
     })
 }
 
-#[inline]
 fn search_bound<const UPPER: bool>(
     rows: usize,
     compare: impl Fn(usize) -> Ordering,
@@ -720,7 +711,6 @@ fn search_bound<const UPPER: bool>(
     (high, high_order == Ordering::Equal)
 }
 
-#[inline]
 fn compare_bytes(left: &[u8], right: &[u8]) -> Ordering {
     if let ([left], [right]) = (left, right) {
         return left.cmp(right);
@@ -731,7 +721,6 @@ fn compare_bytes(left: &[u8], right: &[u8]) -> Ordering {
     left.cmp(right)
 }
 
-#[inline]
 fn compare_cell_bytes(column: &Column, row: usize, target: &[u8]) -> Ordering {
     let data = column.data.read();
     compare_bytes(&data[column.var_byte_range(row)], target)
@@ -767,7 +756,6 @@ pub fn compare(row: Row<'_>, col_idx: usize, ad: &Datum) -> Ordering {
     }
 }
 
-#[inline]
 fn compare_column_datum(column: &Column, row: usize, ad: &Datum) -> Ordering {
     match ad {
         Datum::Null => {

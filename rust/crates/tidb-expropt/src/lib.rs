@@ -71,12 +71,11 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 
 use tidb_exprctx::{
-    OptionalEvalPropKey, OptionalEvalPropKeySet, OptionalEvalPropProvider, OPT_PROPS_CNT,
+    OptionalEvalPropKey, OptionalEvalPropKeySet, OPT_PROPS_CNT,
 };
 
 mod advisory_lock;

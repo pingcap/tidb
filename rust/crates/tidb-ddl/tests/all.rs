@@ -14,6 +14,8 @@
 
 //! `tidb-ddl`'s source tests, one binary.
 
+#![recursion_limit = "256"]
+
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 

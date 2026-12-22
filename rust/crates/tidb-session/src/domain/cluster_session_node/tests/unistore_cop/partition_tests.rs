@@ -3451,7 +3451,7 @@ fn dropped_partitions_leave_the_global_indexes_like_go() {
 fn multi_table_update_tracks_rows_by_partition_after_exchange() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = stack.factory.open_session(session_context(941)).unwrap();
-    let mut update = |tk: &mut Session, sql: &str| {
+    let update = |tk: &mut Session, sql: &str| {
         let affected = tk
             .node_conn()
             .execute_write(sql)

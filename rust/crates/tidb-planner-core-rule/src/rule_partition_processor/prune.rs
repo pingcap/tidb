@@ -393,7 +393,7 @@ pub fn partition_indices(
     let partition = table.partition().ok_or_else(|| {
         tidb_planner_core_base::PlanError::internal("partition processor received an unpartitioned table")
     })?;
-    let pi = table.meta().read().get_partition_info().ok_or_else(|| {
+    let pi = table.read_meta().get_partition_info().ok_or_else(|| {
         tidb_planner_core_base::PlanError::internal("partition processor received an unpartitioned table")
     })?;
     let pi = pi.read();
@@ -436,7 +436,7 @@ mod list_columns_pruning_tests {
     use tidb_table::partition_routing::{PartitionKind, PartitionExpr};
     use tidb_ast::CiString;
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
-    use tidb_expr::{column::Column, constant::Constant, scalar_function::ScalarFunction};
+    use tidb_expr::{column::Column, constant::Constant};
 
 
     /// The pruning context of a test statement.

@@ -1232,7 +1232,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// reports `None` exactly as Go's `default: return 0, false, false` does.
     fn frame_offset_uint(&self, offset: &Expr) -> Option<(u64, bool)> {
         // `getUintFromNode`'s `if !v.InExecute { return 0, false, true }`.
-        if matches!(offset, Expr::ParamMarker { in_execute: false, .. }) {
+        if matches!(offset, Expr::ParamMarker { state, .. } if !state.in_execute()) {
             return Some((0, false));
         }
         let expr = self
@@ -1470,6 +1470,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// Any argument's build error.
     pub fn build_args_for_window_func(
         &mut self,
+        plan: &LogicalPlan,
         args: &[Expr],
         schema: &Schema,
         names: &[FieldName],
@@ -1478,7 +1479,18 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         self.opt_flag |= flags::ELIMINATE_PROJECTION;
         let mut built = Vec::with_capacity(args.len());
         for arg in args {
-            let expr = self.rewrite_scalar(arg, schema, names, markers)?;
+            // Go `b.rewrite(ctx, arg, p, aggMap, true)` under
+            // `enterScalarSubqueryClause(fieldList)`: a subquery is planned
+            // against `p`, and the plan it returns is dropped with the rest
+            // of this check.
+            let expr = if has_subquery(arg) {
+                let saved = self.scalar_subquery_clause.replace(ClauseCode::FieldList);
+                let rewritten = self.rewrite_window_operand(plan.clone(), arg, markers);
+                self.scalar_subquery_clause = saved;
+                rewritten?.1
+            } else {
+                self.rewrite_scalar(arg, schema, names, markers)?
+            };
             if matches!(expr, Expression::Column(_) | Expression::Constant(_)) {
                 built.push(expr);
                 continue;
@@ -1506,6 +1518,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// error.
     pub fn check_window_func_args(
         &mut self,
+        plan: &LogicalPlan,
         window_funcs: &[WindowFuncCall],
         schema: &Schema,
         names: &[FieldName],
@@ -1518,7 +1531,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         .gen_with_stack_by_args(&["group_concat as window function".into()]),
                 ));
             }
-            let args = self.build_args_for_window_func(&func.args, schema, names, markers)?;
+            let args = self.build_args_for_window_func(plan, &func.args, schema, names, markers)?;
             let desc = WindowFuncDesc::new(self.ctx, &func.name, args, param_marker_in_prepare(&func.args))
                 .map_err(|error| PlanError::internal(error.to_string()))?;
             if desc.is_none() {
@@ -1696,7 +1709,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 
         let mut new_args = Vec::with_capacity(args.len());
         for arg in args {
-            let (lowered_plan, built) = self.rewrite_window_operand(plan, arg, markers)?;
+            // Go: "curClause may be HAVING here, but a window function is a
+            // result."
+            let saved = self.scalar_subquery_clause.replace(ClauseCode::FieldList);
+            let rewritten = self.rewrite_window_operand(plan, arg, markers);
+            self.scalar_subquery_clause = saved;
+            let (lowered_plan, built) = rewritten?;
             plan = lowered_plan;
             match &built {
                 Expression::Constant(_) => {
@@ -1730,7 +1748,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         projection.base.base.set_schema(Some(proj_schema));
         projection.base.base.set_output_names(proj_names);
         Ok((
-            LogicalPlan::Projection(projection),
+            LogicalPlan::Projection(Box::new(projection)),
             partition_by,
             order_by,
             new_args,
@@ -1834,7 +1852,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 .base
                 .set_schema(Some(Schema::new(schema_columns)));
             window.base.base.set_output_names(output_names);
-            plan = LogicalPlan::Window(window);
+            plan = LogicalPlan::Window(Box::new(window));
         }
         Ok((plan, window_columns))
     }
@@ -1882,7 +1900,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let (schema, names) = snapshot_schema_and_names(&plan);
         // `:4550` "we need to check the func args first before we check the
         // window spec".
-        self.check_window_func_args(&window_funcs, &schema, &names, markers)?;
+        self.check_window_func_args(&plan, &window_funcs, &schema, &names, markers)?;
         let (arena, groups) = self.group_window_funcs(&window_funcs)?;
         let (plan, columns) =
             self.build_window_functions(plan, &window_funcs, &arena, &groups, markers)?;
@@ -1987,19 +2005,19 @@ fn window_item_position(expr: &Expr) -> Option<(usize, String)> {
                 digits.to_string(),
             ))
         }
-        Expr::ParamMarker {
-            value: Some(value), ..
-        } => match value.downcast_ref::<tidb_datatype::Datum>() {
-            Some(tidb_datatype::Datum::Int(value)) => Some((
-                usize::try_from(*value).unwrap_or(usize::MAX),
-                "?".to_owned(),
-            )),
-            Some(tidb_datatype::Datum::UInt(value)) => Some((
-                usize::try_from(*value).unwrap_or(usize::MAX),
-                "?".to_owned(),
-            )),
-            _ => None,
-        },
+        Expr::ParamMarker { state, .. } => state.read(|state| {
+            match state.value.as_ref().and_then(|value| value.downcast_ref::<tidb_datatype::Datum>()) {
+                Some(tidb_datatype::Datum::Int(value)) => Some((
+                    usize::try_from(*value).unwrap_or(usize::MAX),
+                    "?".to_owned(),
+                )),
+                Some(tidb_datatype::Datum::UInt(value)) => Some((
+                    usize::try_from(*value).unwrap_or(usize::MAX),
+                    "?".to_owned(),
+                )),
+                _ => None,
+            }
+        }),
         _ => None,
     }
 }
@@ -2025,12 +2043,35 @@ fn param_marker_in_prepare(args: &[Expr]) -> bool {
     let mut in_prepare_stmt = false;
     for arg in args {
         walk_exprs(arg, &mut |node| {
-            if let Expr::ParamMarker { in_execute, .. } = node {
-                in_prepare_stmt = !in_execute;
+            if let Expr::ParamMarker { state, .. } = node {
+                in_prepare_stmt = !state.in_execute();
                 return true;
             }
             false
         });
     }
     in_prepare_stmt
+}
+
+/// Whether `expr` holds a subquery anywhere, which only a rewrite with a plan
+/// (Go `planCtx`) can build.
+fn has_subquery(expr: &Expr) -> bool {
+    struct Finder(bool);
+    impl tidb_ast::VisitorRef for Finder {
+        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
+            if let Some(expr) = node.downcast_ref::<Expr>() {
+                self.0 |= matches!(
+                    expr,
+                    Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } | Expr::CompareSubquery { .. }
+                );
+            }
+            self.0
+        }
+        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
+            !self.0
+        }
+    }
+    let mut finder = Finder(false);
+    tidb_ast::Visitable::accept_ref(expr, &mut finder);
+    finder.0
 }

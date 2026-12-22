@@ -3,21 +3,19 @@
 
 use std::sync::Arc;
 use std::time::Duration;
-use tidb_ddl_build::session_context::DdlSessionContext as _;
 use tidb_domain_core::sys_session::DxfSessionPool;
 use tidb_gocontext::Context;
 use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
 use tidb_model::{AlterTableModeTarget, Job, JobArgsValue};
-use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, StoreClient};
+use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 
 /// Go `ddlClient` and its `jobsubmit.SubmitOptions` dependencies.
 pub struct DdlClient<S: StoreClient> {
-    pub(crate) opener: RealOptimisticTransactionOpener<S>,
+    pub(crate) opener: TikvStorage<S>,
     pub(crate) meta_store: Arc<dyn tidb_meta::MetaStore>,
     pub(crate) pool: Arc<DxfSessionPool>,
     pub(crate) server_state: Arc<dyn tidb_ddl_serverstate::Syncer>,
     pub(crate) min_job_id: Arc<tidb_ddl_systable::MinJobIdRefresher>,
-    pub(crate) catalog: Arc<tidb_infoschema_issyncer::catalog_watch::InfoCache>,
     pub(crate) etcd: Option<Arc<tidb_pd_client::EtcdClient>>,
     /// Go `SubmitOptions.SessPool`: the target's DDL session pool.
     pub(crate) ddl_pool: Arc<crate::ddl_session_pool::CrossKsDdlSessionPool>,

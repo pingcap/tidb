@@ -5,7 +5,8 @@
 use crate::proto::pdpb;
 use std::{future::Future, sync::Arc, time::Duration};
 use tokio::sync::{watch, Mutex};
-use tonic::{transport::Channel, Request, Status};
+use crate::go::transport::Channel;
+use tonic::{Request, Status};
 
 /// Accepted mode facts and serialized observations for one PD client lifetime.
 /// Group lookups borrow snapshots and never hold the observation lock.
@@ -47,7 +48,7 @@ impl ServiceModeDiscovery {
         F: Fn(String) -> Fut,
         Fut: Future<Output = Result<Channel, Status>>,
     {
-        tokio::time::timeout(timeout, async {
+        crate::go::transport::timeout(timeout, async {
             let _observation = self.observation.lock().await;
             let channel = dial(leader.to_owned()).await?;
             let mut request = Request::new(pdpb::GetClusterInfoRequest::default());

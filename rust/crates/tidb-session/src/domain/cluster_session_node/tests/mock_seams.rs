@@ -19,9 +19,6 @@ use tidb_ddl::real_tikv_ddl::ClusterDdlReport;
 pub(super) trait DeprecatedTables {
     fn tables(&self) -> Vec<tidb_model::table_info::TableInfo>;
     fn with_tables<R>(&mut self, edit: impl FnOnce(&mut Vec<tidb_model::table_info::TableInfo>) -> R) -> R;
-    /// The tables as pointers this database alone holds, to write through:
-    /// a mock catalog is a copy of the one before it.
-    fn tables_mut(&mut self) -> Vec<tidb_model::GoShared<tidb_model::table_info::TableInfo>>;
 }
 
 impl DeprecatedTables for tidb_model::db::DBInfo {
@@ -39,10 +36,6 @@ impl DeprecatedTables for tidb_model::db::DBInfo {
         result
     }
 
-    fn tables_mut(&mut self) -> Vec<tidb_model::GoShared<tidb_model::table_info::TableInfo>> {
-        self.deprecated_tables = self.tables().into();
-        self.deprecated_tables.iter_deref().collect()
-    }
 }
 
 
@@ -60,12 +53,6 @@ impl DeprecatedTables for tidb_model::GoShared<tidb_model::db::DBInfo> {
         result
     }
 
-    fn tables_mut(&mut self) -> Vec<tidb_model::GoShared<tidb_model::table_info::TableInfo>> {
-        let mut copy = self.read().clone();
-        let tables = copy.tables_mut();
-        *self = tidb_model::GoShared::new(copy);
-        tables
-    }
 }
 
 /// The DDL executor of a node without a cluster: it refuses every DDL, so a
@@ -73,14 +60,13 @@ impl DeprecatedTables for tidb_model::GoShared<tidb_model::db::DBInfo> {
 /// cluster (`unistore_cop`), where the executor, the job queue and the
 /// schema loader are the real ones.
 pub(super) struct MockDdl {
-    pub(super) catalog: Arc<InfoCache>,
     /// How many times Go's `DDL.Stop` reached this executor.
     pub(super) stops: std::sync::atomic::AtomicUsize,
 }
 
 impl MockDdl {
-    pub(super) fn new(catalog: Arc<InfoCache>) -> Self {
-        Self { catalog, stops: std::sync::atomic::AtomicUsize::new(0) }
+    pub(super) fn new() -> Self {
+        Self { stops: std::sync::atomic::AtomicUsize::new(0) }
     }
 }
 

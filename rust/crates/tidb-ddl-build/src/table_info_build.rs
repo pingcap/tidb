@@ -201,6 +201,7 @@ impl fmt::Display for DdlAdmissionError {
 
 impl std::error::Error for DdlAdmissionError {}
 
+/// A DDL admission result.
 pub type Refusal<T> = Result<T, DdlAdmissionError>;
 
 /// Go `BuildTableInfoFromAST` under `metabuild.NewNonStrictContext()`
@@ -1331,6 +1332,7 @@ pub fn build_index_condition(
     Ok(())
 }
 
+/// Go `BuildTableInfo`'s check constraints: appends `checks` to `table`.
 pub fn append_check_constraints(
     table: &mut TableInfo,
     checks: &[crate::check_constraint::CheckConstraintInput],

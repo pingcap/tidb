@@ -159,7 +159,6 @@ fn validated_large_bytes_len(input: &[u8], reverse: bool) -> Result<usize, Codec
     Ok((terminal + 1) * (GROUP_SIZE + 1))
 }
 
-#[inline]
 fn validate_terminal_padding(
     group: &[u8; GROUP_SIZE + 1],
     reverse: bool,
@@ -228,7 +227,6 @@ fn collect_byte_groups(full: &[[u8; GROUP_SIZE + 1]], tail: &[u8]) -> Vec<u8> {
 }
 
 /// Decodes one ascending value for an immediate consumer.
-#[inline]
 pub(crate) fn with_decoded_bytes<'a>(
     input: &'a [u8],
     consume: impl FnOnce(&[u8]),
@@ -257,7 +255,6 @@ pub(crate) fn with_decoded_bytes<'a>(
     Ok(remain)
 }
 
-#[inline]
 fn decoded_group(group: &[u8; GROUP_SIZE + 1], reverse: bool) -> [u8; GROUP_SIZE] {
     let bytes = *group.first_chunk().unwrap();
     if reverse {

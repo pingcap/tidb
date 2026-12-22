@@ -20,7 +20,9 @@ use crate::{BoundRange, Key, KvPair, Result, Value, ValueEntry};
 /// rest. Both halves are shared, so readers clone the store and read through
 /// `&self`.
 pub struct UnionStore<PdC: PdClient = PdRpcClient> {
-    memdb: Arc<MemDb>,
+    /// The transaction's buffer; none for a reader that buffers no writes,
+    /// which reads its snapshot alone (client-go `KVSnapshot`).
+    memdb: Option<Arc<MemDb>>,
     snapshot: Arc<KvSnapshot<PdC>>,
     keyspace: Keyspace,
 }
@@ -28,7 +30,7 @@ pub struct UnionStore<PdC: PdClient = PdRpcClient> {
 impl<PdC: PdClient> Clone for UnionStore<PdC> {
     fn clone(&self) -> Self {
         Self {
-            memdb: Arc::clone(&self.memdb),
+            memdb: self.memdb.clone(),
             snapshot: Arc::clone(&self.snapshot),
             keyspace: self.keyspace,
         }
@@ -39,15 +41,25 @@ impl<PdC: PdClient> UnionStore<PdC> {
     /// client-go `NewUnionStore`.
     pub(crate) fn new(memdb: Arc<MemDb>, snapshot: Arc<KvSnapshot<PdC>>, keyspace: Keyspace) -> Self {
         Self {
-            memdb,
+            memdb: Some(memdb),
             snapshot,
             keyspace,
         }
     }
 
-    /// client-go `KVUnionStore.GetMemBuffer`.
-    pub fn get_mem_buffer(&self) -> &Arc<MemDb> {
-        &self.memdb
+    /// `snapshot` read alone, as by a reader that buffers no writes
+    /// (client-go `KVStore.GetSnapshot`): no MemDB to build or consult.
+    pub(crate) fn over_snapshot(snapshot: Arc<KvSnapshot<PdC>>, keyspace: Keyspace) -> Self {
+        Self {
+            memdb: None,
+            snapshot,
+            keyspace,
+        }
+    }
+
+    /// client-go `KVUnionStore.GetMemBuffer`: none for a snapshot reader.
+    pub fn get_mem_buffer(&self) -> Option<&Arc<MemDb>> {
+        self.memdb.as_ref()
     }
 
     /// The snapshot the store reads through.
@@ -62,7 +74,10 @@ impl<PdC: PdClient> UnionStore<PdC> {
     /// The MemDB's answer for the logical `key`: `None` when it holds none,
     /// else its value (`Some(None)` for a deletion).
     fn buffered(&self, key: &Key) -> Result<Option<Option<Value>>> {
-        match self.memdb.get(<&[u8]>::from(key)) {
+        let Some(memdb) = &self.memdb else {
+            return Ok(None);
+        };
+        match memdb.get(<&[u8]>::from(key)) {
             Ok(value) => Ok(Some((!value.is_empty()).then_some(value))),
             Err(StaticError::NotExist) => Ok(None),
             Err(error) => Err(error.into()),
@@ -71,15 +86,25 @@ impl<PdC: PdClient> UnionStore<PdC> {
 
     /// client-go `KVUnionStore.Get`.
     #[inline]
-    pub async fn get(&self, key: impl Into<Key>) -> Result<Option<Value>> {
-        self.get_key(key.into()).await
+    pub async fn get(&self, key: impl Into<Key>) -> Result<Option<Value>>
+    where
+        PdC: 'static,
+    {
+        let key = key.into();
+        crate::go::run_sync(move || self.get_blocking(key))
     }
 
-    async fn get_key(&self, key: Key) -> Result<Option<Value>> {
+    /// client-go `KVUnionStore.Get` on the caller's goroutine: the buffer,
+    /// then [`KvSnapshot::get_blocking`].
+    pub fn get_blocking(&self, key: impl Into<Key>) -> Result<Option<Value>>
+    where
+        PdC: 'static,
+    {
+        let key = key.into();
         if let Some(value) = self.buffered(&key)? {
             return Ok(value);
         }
-        self.snapshot.get(key).await
+        Ok(self.snapshot.get_blocking(key, &[])?.map(|entry| entry.value))
     }
 
     /// client-go `KVUnionStore.Get` with `GetOption`s: the buffer never
@@ -89,19 +114,28 @@ impl<PdC: PdClient> UnionStore<PdC> {
         &self,
         key: impl Into<Key>,
         options: &[GetOption],
-    ) -> Result<Option<ValueEntry>> {
-        self.get_with_options_key(key.into(), options).await
+    ) -> Result<Option<ValueEntry>>
+    where
+        PdC: 'static,
+    {
+        let key = key.into();
+        crate::go::run_sync(move || self.get_with_options_blocking(key, options))
     }
 
-    async fn get_with_options_key(
+    /// [`Self::get_with_options`] on the caller's goroutine.
+    pub fn get_with_options_blocking(
         &self,
-        key: Key,
+        key: impl Into<Key>,
         options: &[GetOption],
-    ) -> Result<Option<ValueEntry>> {
+    ) -> Result<Option<ValueEntry>>
+    where
+        PdC: 'static,
+    {
+        let key = key.into();
         if let Some(value) = self.buffered(&key)? {
             return Ok(value.map(|value| ValueEntry::new(value, 0)));
         }
-        self.snapshot.get_with_options(key, options).await
+        self.snapshot.get_blocking(key, options)
     }
 
     /// client-go `KVTxn.BatchGet` over `BufferBatchGetter`: the MemDB's
@@ -109,7 +143,10 @@ impl<PdC: PdClient> UnionStore<PdC> {
     pub async fn batch_get(
         &self,
         keys: impl IntoIterator<Item = impl Into<Key>>,
-    ) -> Result<Vec<KvPair>> {
+    ) -> Result<Vec<KvPair>>
+    where
+        PdC: 'static,
+    {
         Ok(self
             .batch_get_with_options(keys, &[])
             .await?
@@ -123,23 +160,46 @@ impl<PdC: PdClient> UnionStore<PdC> {
         &self,
         keys: impl IntoIterator<Item = impl Into<Key>>,
         options: &[GetOption],
-    ) -> Result<BTreeMap<Key, ValueEntry>> {
+    ) -> Result<BTreeMap<Key, ValueEntry>>
+    where
+        PdC: 'static,
+    {
         let keys = keys.into_iter().map(Into::into).collect::<Vec<Key>>();
-        let raw_keys = keys.iter().map(|key| Vec::from(key.clone())).collect::<Vec<_>>();
-        let buffered = self.memdb.batch_get(&raw_keys)?;
+        crate::go::run_sync(move || self.batch_get_with_options_blocking(keys, options))
+    }
+
+    /// client-go `KVUnionStore.BatchGet` on the caller's goroutine.
+    pub fn batch_get_with_options_blocking(
+        &self,
+        keys: impl IntoIterator<Item = impl Into<Key>>,
+        options: &[GetOption],
+    ) -> Result<BTreeMap<Key, ValueEntry>>
+    where
+        PdC: 'static,
+    {
+        let keys = keys.into_iter().map(Into::into).collect::<Vec<Key>>();
         let mut entries = BTreeMap::new();
-        let mut missing = Vec::new();
-        for key in keys {
-            match buffered.get(<&[u8]>::from(&key)) {
-                Some(value) if value.is_empty() => {}
-                Some(value) => {
-                    entries.insert(key, ValueEntry::new(value.clone(), 0));
+        // A snapshot reader (no MemDB) asks the snapshot for every key.
+        let missing = match &self.memdb {
+            None => keys,
+            Some(memdb) => {
+                let raw_keys = keys.iter().map(|key| Vec::from(key.clone())).collect::<Vec<_>>();
+                let buffered = memdb.batch_get(&raw_keys)?;
+                let mut missing = Vec::new();
+                for key in keys {
+                    match buffered.get(<&[u8]>::from(&key)) {
+                        Some(value) if value.is_empty() => {}
+                        Some(value) => {
+                            entries.insert(key, ValueEntry::new(value.clone(), 0));
+                        }
+                        None => missing.push(key),
+                    }
                 }
-                None => missing.push(key),
+                missing
             }
-        }
+        };
         if !missing.is_empty() {
-            entries.extend(self.snapshot.batch_get_with_options(missing, options).await?);
+            entries.extend(self.snapshot.batch_get_with_options_blocking(missing, options)?);
         }
         Ok(entries)
     }
@@ -154,6 +214,12 @@ impl<PdC: PdClient> UnionStore<PdC> {
         self.scan_with(range, limit, false, reverse).await
     }
 
+    /// [`Self::scan`] on the caller's goroutine: the snapshot half is the
+    /// shared request plan, waited for here.
+    pub fn scan_blocking(&self, range: impl Into<BoundRange>, limit: u32, reverse: bool) -> Result<Vec<KvPair>> {
+        crate::go::block_on(self.scan_with(range, limit, false, reverse))
+    }
+
     /// [`Self::scan`], the snapshot half reading keys only when `key_only`.
     pub(crate) async fn scan_with(
         &self,
@@ -165,7 +231,7 @@ impl<PdC: PdClient> UnionStore<PdC> {
         let keyspace = self.keyspace;
         let range = range.into().encode_keyspace(keyspace, KeyMode::Txn);
         let snapshot = &self.snapshot;
-        let pairs = scan_memdb_and_fetch(&self.memdb, keyspace, range, limit, reverse, |range, limit| {
+        let pairs = scan_memdb_and_fetch(self.memdb.as_deref(), keyspace, range, limit, reverse, |range, limit| {
             snapshot.scan_physical(range, limit, key_only, reverse)
         })
         .await?;

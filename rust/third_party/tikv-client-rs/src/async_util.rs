@@ -26,6 +26,22 @@ pub(crate) fn with_rpc_cancellation<T>(
     RPC_CANCELLATION.scope(cancellation, future)
 }
 
+/// `Box::pin(make())`, with the future built in this function's own frame.
+///
+/// Written inline, `Box::pin(self.cold_path(..))` first builds the (often
+/// multi-KB) future as a temporary of the caller's frame and then moves it
+/// to the heap; that temporary stays a slot of the caller's poll frame, on
+/// the stack under everything the caller awaits, even when the cold path
+/// never runs. Built here, it is on the stack only while it is boxed.
+#[inline(never)]
+pub(crate) fn box_built<F, M>(make: M) -> std::pin::Pin<Box<F>>
+where
+    F: std::future::Future,
+    M: FnOnce() -> F,
+{
+    Box::pin(make())
+}
+
 /// The operation-owned cancellation scope of the current background RPC.
 /// Injected transports use this instead of inheriting a foreground statement.
 pub fn background_rpc_cancellation() -> Option<Cancellation> {
@@ -43,6 +59,11 @@ pub fn with_background_rpc_context<T>(
     future: impl std::future::Future<Output = T>,
 ) -> impl std::future::Future<Output = T> {
     BACKGROUND_RPC_CANCELLATION.scope(cancellation, future)
+}
+
+/// [`with_background_rpc_context`] for synchronous client-go work.
+pub(crate) fn with_background_rpc_context_blocking<T>(cancellation: Cancellation, run: impl FnOnce() -> T) -> T {
+    BACKGROUND_RPC_CANCELLATION.sync_scope(cancellation, run)
 }
 
 // Capture before spawning: Tokio task locals are not inherited by child tasks.
@@ -204,59 +225,272 @@ pub enum RunLoopError {
     Cancelled,
 }
 
-#[derive(Clone)]
-pub struct Cancellation {
-    inner: Arc<CancellationInner>,
-    parent: Option<Arc<Cancellation>>,
+/// A cancellation scope's waiters. A child scope (a request's, a forked
+/// Backoffer's) has one list, as Go's `cancelCtx` has one `done` channel:
+/// one goroutine waits on it, from whichever worker it runs on. A root
+/// scope (the store's background scope, which every request in flight
+/// waits on) grows one list per thread shard on the second thread's first
+/// wait, so the workers stop sharing one `Notify` mutex. A cancel sets the
+/// flag, then wakes the first list and every shard; a waiter registers, then
+/// checks the flag. The SeqCst fences on both sides make a cancel that does
+/// not see the shards one whose flag the waiter sees.
+#[derive(Default)]
+struct ShardedNotify {
+    first: Notify,
+    /// The thread token of the first waiter (0: none yet).
+    owner: std::sync::atomic::AtomicUsize,
+    shards: std::sync::OnceLock<Box<[CachePadded<Notify>; NOTIFY_SHARDS]>>,
 }
 
+const NOTIFY_SHARDS: usize = 8;
+
+#[repr(align(64))]
+#[derive(Default)]
+struct CachePadded<T>(T);
+
+impl ShardedNotify {
+    fn waiters(&self, sharded: bool) -> &Notify {
+        if !sharded {
+            return &self.first;
+        }
+        let me = thread_token();
+        // A read first: the owner is set once, and a compare-exchange that
+        // fails still takes the line from the threads that read it.
+        let owner = match self.owner.load(Ordering::Relaxed) {
+            0 => self.owner.compare_exchange(0, me, Ordering::Relaxed, Ordering::Relaxed).unwrap_or_else(|owner| owner),
+            owner => owner,
+        };
+        if owner == me {
+            &self.first
+        } else {
+            &self.shards.get_or_init(|| Box::new(std::array::from_fn(|_| CachePadded::default())))[me % NOTIFY_SHARDS].0
+        }
+    }
+
+    fn notify_waiters(&self) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.first.notify_waiters();
+        if let Some(shards) = self.shards.get() {
+            for shard in shards.iter() {
+                shard.0.notify_waiters();
+            }
+        }
+    }
+}
+
+/// This thread's token: picks its waiter and child-set shards.
+fn thread_token() -> usize {
+    thread_local! {
+        static TOKEN: usize = {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        };
+    }
+    TOKEN.with(|token| *token)
+}
+
+/// A scope's live children, Go `cancelCtx.children`: a cancel reaches them
+/// through it. A child scope keeps one list; a root scope one per thread
+/// shard, so the store's background scope, the parent of every request's
+/// scope, is not one lock for every request.
+#[derive(Default)]
+struct ChildSet {
+    first: std::sync::Mutex<ChildSlab>,
+    shards: std::sync::OnceLock<Box<[CachePadded<std::sync::Mutex<ChildSlab>>; NOTIFY_SHARDS]>>,
+}
+
+/// [`ChildSet`]'s unsharded list, as a registration's shard.
+const FIRST_CHILDREN: usize = NOTIFY_SHARDS;
+
+#[derive(Default)]
+struct ChildSlab {
+    slots: Vec<Option<std::sync::Weak<CancellationInner>>>,
+    free: Vec<usize>,
+}
+
+impl ChildSet {
+    fn slab(&self, shard: usize) -> Option<&std::sync::Mutex<ChildSlab>> {
+        if shard == FIRST_CHILDREN {
+            return Some(&self.first);
+        }
+        self.shards.get().map(|shards| &shards[shard].0)
+    }
+
+    fn insert(&self, child: std::sync::Weak<CancellationInner>, sharded: bool) -> (usize, usize) {
+        let shard = if sharded { thread_token() % NOTIFY_SHARDS } else { FIRST_CHILDREN };
+        let slab = if sharded {
+            &self.shards.get_or_init(|| Box::new(std::array::from_fn(|_| CachePadded::default())))[shard].0
+        } else {
+            &self.first
+        };
+        let mut slab = slab.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = match slab.free.pop() {
+            Some(key) => {
+                slab.slots[key] = Some(child);
+                key
+            }
+            None => {
+                slab.slots.push(Some(child));
+                slab.slots.len() - 1
+            }
+        };
+        (shard, key)
+    }
+
+    /// Removes the child at `slot` if it is still `child` (a cancel may have
+    /// taken it, and the slot may hold a later child).
+    fn remove(&self, (shard, key): (usize, usize), child: *const CancellationInner) {
+        let Some(slab) = self.slab(shard) else {
+            return;
+        };
+        let mut slab = slab.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slab.slots.get(key).and_then(Option::as_ref).is_some_and(|slot| std::ptr::eq(slot.as_ptr(), child)) {
+            slab.slots[key] = None;
+            slab.free.push(key);
+        }
+    }
+
+    fn take_all(&self) -> Vec<std::sync::Weak<CancellationInner>> {
+        let mut children = Vec::new();
+        let shards = self.shards.get().into_iter().flat_map(|shards| shards.iter().map(|shard| &shard.0));
+        {
+            for shard in std::iter::once(&self.first).chain(shards) {
+                let mut slab = shard.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let ChildSlab { slots, free } = &mut *slab;
+                for (key, slot) in slots.iter_mut().enumerate() {
+                    if let Some(child) = slot.take() {
+                        children.push(child);
+                        free.push(key);
+                    }
+                }
+            }
+        }
+        children
+    }
+}
+
+/// One scope of a cancellation tree: a single shared allocation that also
+/// holds its parent, so a child costs one allocation and a clone one
+/// reference.
+/// Go's `context.Context` as the client uses it: cancellation and a
+/// deadline. [`Cancellation::background`] is Go's `context.Background()`:
+/// never cancelled, no deadline, nothing allocated or counted, and a child
+/// of it is a fresh root (Go's `propagateCancel` registers nothing with a
+/// parent whose `Done()` is nil). [`Cancellation::default`] is a root that
+/// can be cancelled (Go's `context.WithCancel(context.Background())`).
+#[derive(Clone)]
+pub struct Cancellation {
+    inner: Option<Arc<CancellationInner>>,
+}
+
+///
+/// A cancel travels down the tree as Go's `context` does
+/// (`propagateCancel`): a child joins its parent's [`ChildSet`] when it is
+/// made, a cancel wakes its scope's own waiters and cancels its children, and
+/// a waiter waits on its own scope only. (Waiters used to register on every
+/// ancestor too, each wait on the store's background scope among them.)
 #[derive(Default)]
 struct CancellationInner {
     cancelled: AtomicBool,
-    notify: Notify,
-    /// Go `context.WithDeadline`'s own deadline.
+    /// A root a long-lived owner shares ([`Cancellation::default`]: the
+    /// store's background scope, a pool's): its waiters and children are
+    /// sharded per thread. A child scope (one goroutine's) is not.
+    sharded: bool,
+    notify: ShardedNotify,
+    /// Go `ctx.Deadline()`: the earliest of this scope's own deadline
+    /// (`context.WithDeadline`) and its parents', fixed when it is created.
     deadline: Option<std::time::Instant>,
+    parent: Option<Cancellation>,
+    children: ChildSet,
+    /// Where this scope sits in its parent's [`ChildSet`].
+    registration: std::sync::OnceLock<(usize, usize)>,
     // Reproduce cancellation between the state check and suspending a waiter.
     #[cfg(test)]
     before_wait: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
+impl CancellationInner {
+    fn cancel(&self) {
+        if self.cancelled.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.notify.notify_waiters();
+        for child in self.children.take_all() {
+            if let Some(child) = child.upgrade() {
+                child.cancel();
+            }
+        }
+    }
+}
+
+impl Drop for CancellationInner {
+    fn drop(&mut self) {
+        if let (Some(parent), Some(&registration)) = (&self.parent, self.registration.get()) {
+            if let Some(parent) = &parent.inner {
+                parent.children.remove(registration, self as *const Self);
+            }
+        }
+    }
+}
+
 impl Cancellation {
+    /// Go `context.Background()`.
+    #[must_use]
+    pub const fn background() -> Self {
+        Self { inner: None }
+    }
+
     /// Creates a child cancellation handle. Cancelling the parent interrupts
     /// the child, while cancelling the child leaves the parent unaffected.
     pub fn child(&self) -> Self {
-        Self {
-            inner: Arc::new(CancellationInner::default()),
-            parent: Some(Arc::new(self.clone())),
-        }
+        self.new_child(self.deadline())
     }
 
     /// Go `context.WithDeadline(parent, deadline)`: a child scope that also
     /// ends once `deadline` passes.
     pub fn with_deadline(&self, deadline: std::time::Instant) -> Self {
-        Self {
-            inner: Arc::new(CancellationInner {
-                deadline: Some(deadline),
-                ..CancellationInner::default()
-            }),
-            parent: Some(Arc::new(self.clone())),
+        self.new_child(Some(self.deadline().map_or(deadline, |parent| parent.min(deadline))))
+    }
+
+    /// Go `propagateCancel`: the child joins its parent's set, then reads the
+    /// parent's flag. A cancel that took the set before the child joined set
+    /// the flag before that, so the child sees it and cancels itself; one
+    /// that took the set after finds the child there. A child of
+    /// [`Self::background`] joins nothing.
+    fn new_child(&self, deadline: Option<std::time::Instant>) -> Self {
+        let inner = Arc::new(CancellationInner {
+            cancelled: AtomicBool::new(false),
+            sharded: false,
+            notify: ShardedNotify::default(),
+            deadline,
+            parent: self.inner.is_some().then(|| self.clone()),
+            children: ChildSet::default(),
+            registration: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            before_wait: Mutex::new(None),
+        });
+        if let Some(parent) = &self.inner {
+            let registration = parent.children.insert(Arc::downgrade(&inner), parent.sharded);
+            let _ = inner.registration.set(registration);
+            if parent.cancelled.load(Ordering::SeqCst) {
+                inner.cancel();
+            }
         }
+        Self { inner: Some(inner) }
     }
 
     /// Go `ctx.Deadline()`: the earliest deadline of this scope and its
     /// parents.
     pub fn deadline(&self) -> Option<std::time::Instant> {
-        let parent = self.parent.as_ref().and_then(|parent| parent.deadline());
-        match (self.inner.deadline, parent) {
-            (Some(own), Some(parent)) => Some(own.min(parent)),
-            (own, parent) => own.or(parent),
-        }
+        self.inner.as_ref().and_then(|inner| inner.deadline)
     }
 
-    /// Cancels current and future waits.
+    /// Cancels current and future waits. [`Self::background`] has no cancel
+    /// (Go's has no `CancelFunc`): nothing happens.
     pub fn cancel(&self) {
-        self.inner.cancelled.store(true, Ordering::Release);
-        self.inner.notify.notify_waiters();
+        if let Some(inner) = &self.inner {
+            inner.cancel();
+        }
     }
 
     /// Returns whether the scope ended: cancelled, or past its deadline.
@@ -267,6 +501,7 @@ impl Cancellation {
     /// Go `ctx.Err()`: `ContextCanceled` once cancelled, else
     /// `ContextDeadlineExceeded` once past the deadline.
     pub fn err(&self) -> Option<crate::Error> {
+        self.inner.as_ref()?;
         if self.is_cancel_requested() {
             Some(crate::Error::ContextCanceled)
         } else if self
@@ -280,21 +515,32 @@ impl Cancellation {
     }
 
     fn is_cancel_requested(&self) -> bool {
-        self.inner.cancelled.load(Ordering::Acquire)
-            || self
-                .parent
-                .as_ref()
-                .is_some_and(|parent| parent.is_cancel_requested())
+        let mut scope = self;
+        loop {
+            let Some(inner) = &scope.inner else {
+                return false;
+            };
+            if inner.cancelled.load(Ordering::Acquire) {
+                return true;
+            }
+            match &inner.parent {
+                Some(parent) => scope = parent,
+                None => return false,
+            }
+        }
     }
 
     /// Waits for this scope or any parent to be cancelled or to pass its
-    /// deadline.
+    /// deadline ([`Self::background`]: never, Go's nil `Done()`).
     pub async fn cancelled(&self) {
+        if self.inner.is_none() {
+            return std::future::pending().await;
+        }
         match self.deadline() {
             Some(deadline) => {
                 tokio::select! {
                     _ = self.cancel_requested() => {}
-                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
+                    _ = crate::go::transport::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
                 }
             }
             None => self.cancel_requested().await,
@@ -302,32 +548,29 @@ impl Cancellation {
     }
 
     async fn cancel_requested(&self) {
+        let Some(inner) = &self.inner else {
+            return std::future::pending().await;
+        };
         loop {
             // notify_waiters does not retain a permit for a future waiter.
             // Register before checking state so cancellation cannot fall into
             // the gap between the check and suspending this task.
-            let notified = self.inner.notify.notified();
+            let notified = inner.notify.waiters(inner.sharded).notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            std::sync::atomic::fence(Ordering::SeqCst);
             if self.is_cancel_requested() {
                 return;
             }
             #[cfg(test)]
             {
-                let before_wait = self.inner.before_wait.lock().unwrap().take();
+                let before_wait = inner.before_wait.lock().unwrap().take();
                 if let Some(before_wait) = before_wait {
                     before_wait();
                 }
             }
-            if let Some(parent) = &self.parent {
-                let parent_cancelled = Box::pin(parent.cancel_requested());
-                tokio::select! {
-                    _ = &mut notified => {}
-                    _ = parent_cancelled => {}
-                }
-            } else {
-                notified.await;
-            }
+            // An ancestor's cancel cancels this scope too, which wakes it.
+            notified.await;
         }
     }
 }
@@ -335,8 +578,11 @@ impl Cancellation {
 impl Default for Cancellation {
     fn default() -> Self {
         Self {
-            inner: Arc::new(CancellationInner::default()),
-            parent: None,
+            inner: Some(Arc::new({
+                let mut root = CancellationInner::default();
+                root.sharded = true;
+                root
+            })),
         }
     }
 }
@@ -484,15 +730,141 @@ impl Executor for RunLoop {
 
 #[cfg(test)]
 mod tests {
+    /// Go `propagateCancel`: a cancel reaches a waiter on a grandchild
+    /// through the scopes between, the waiter registered on its own scope
+    /// only.
+    #[tokio::test]
+    async fn a_root_cancel_wakes_a_grandchild_waiter() {
+        let root = Cancellation::default();
+        let grandchild = root.child().child();
+        let waiter = tokio::spawn({
+            let grandchild = grandchild.clone();
+            async move { grandchild.cancelled().await }
+        });
+        tokio::task::yield_now().await;
+        root.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter).await.unwrap().unwrap();
+        assert!(grandchild.is_cancelled());
+    }
+
+    /// Children made while their parent is being cancelled, from many
+    /// threads: every one ends cancelled, whether the cancel found it in the
+    /// parent's set or it saw the parent's flag after joining.
+    #[test]
+    fn children_made_during_a_cancel_end_cancelled() {
+        for _ in 0..50 {
+            let parent = Cancellation::default();
+            let children = std::sync::Mutex::new(Vec::new());
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        for _ in 0..50 {
+                            let child = parent.child();
+                            children.lock().unwrap().push(child);
+                        }
+                    });
+                }
+                scope.spawn(|| parent.cancel());
+            });
+            assert!(children.into_inner().unwrap().iter().all(|child| child.inner.as_ref().unwrap().cancelled.load(Ordering::SeqCst)));
+        }
+    }
+
+    /// A dropped child leaves its parent's set, and its slot is reused: a
+    /// long-lived scope does not grow with the requests made under it.
+    #[test]
+    fn dropped_children_leave_the_parents_set() {
+        let parent = Cancellation::default();
+        for _ in 0..10_000 {
+            drop(parent.child().child());
+        }
+        let live: usize = parent
+            .inner
+            .as_ref()
+            .unwrap()
+            .children
+            .shards
+            .get()
+            .map_or(0, |shards| shards.iter().map(|shard| shard.0.lock().unwrap().slots.len()).sum());
+        assert!(live <= NOTIFY_SHARDS, "slots: {live}");
+        let kept = parent.child();
+        parent.cancel();
+        assert!(kept.inner.as_ref().unwrap().cancelled.load(Ordering::SeqCst));
+    }
+
+    /// Waiters on many threads (so on several of the scope's waiter shards),
+    /// some registered before and some after a child was made, are all woken
+    /// by one cancel of the root.
+    #[test]
+    fn a_cancel_wakes_waiters_on_every_thread() {
+        let root = super::Cancellation::default();
+        let child = root.child();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let waiters: Vec<_> = (0..24)
+            .map(|index| {
+                let scope = if index % 2 == 0 { root.clone() } else { child.clone() };
+                let ready = ready_tx.clone();
+                std::thread::spawn(move || {
+                    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
+                        let _ = ready.send(());
+                        tokio::time::timeout(std::time::Duration::from_secs(10), scope.cancelled())
+                            .await
+                            .expect("woken by the cancel");
+                    });
+                })
+            })
+            .collect();
+        for _ in 0..24 {
+            ready_rx.recv().unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        root.cancel();
+        for waiter in waiters {
+            waiter.join().unwrap();
+        }
+        assert!(child.is_cancelled());
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
+
+    /// Go's `cancelCtx` has one `done` channel and one children map. A child
+    /// scope, one goroutine's, keeps one waiter list and one child list
+    /// whichever threads wait on it or make its children (a goroutine
+    /// resumes on any worker); only a root shards them.
+    #[test]
+    fn a_child_scope_keeps_one_waiter_list_and_one_child_list() {
+        let root = Cancellation::default();
+        let child = root.child();
+        let grandchildren: Vec<_> = std::thread::scope(|scope| {
+            (0..4)
+                .map(|_| {
+                    scope
+                        .spawn(|| {
+                            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                                let _ = tokio::time::timeout(Duration::from_millis(1), child.cancelled()).await;
+                            });
+                            child.child()
+                        })
+                        .join()
+                        .unwrap()
+                })
+                .collect()
+        });
+        let inner = child.inner.as_ref().unwrap();
+        assert!(inner.notify.shards.get().is_none(), "a child's waiters sharded");
+        assert!(inner.children.shards.get().is_none(), "a child's children sharded");
+        assert_eq!(inner.children.first.lock().unwrap().slots.len(), 4);
+        root.cancel();
+        assert!(grandchildren.iter().all(Cancellation::is_cancelled));
+    }
 
     #[tokio::test]
     async fn cancellation_cannot_be_lost_between_check_and_wait() {
         let cancellation = Cancellation::default();
         let cancel_at_registration = cancellation.clone();
-        *cancellation.inner.before_wait.lock().unwrap() = Some(Box::new(move || {
+        *cancellation.inner.as_ref().unwrap().before_wait.lock().unwrap() = Some(Box::new(move || {
             cancel_at_registration.cancel();
         }));
         tokio::time::timeout(Duration::from_millis(100), cancellation.cancelled())

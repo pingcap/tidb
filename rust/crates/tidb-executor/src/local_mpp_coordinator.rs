@@ -122,6 +122,8 @@ pub(crate) const DC_LABEL_KEY: &str = "zone";
 #[derive(Clone, Debug, Default)]
 struct TiFlashStoreInfo {
     zone: String,
+    // Go logs it as `dispatchStoreIDs`; the Rust coordinator does not.
+    #[cfg_attr(not(test), allow(dead_code))]
     store_id: u64,
 }
 
@@ -617,7 +619,7 @@ pub struct LocalMppCoordinator {
     resp_rx: Option<Receiver<MppResponse>>,
     reports: Arc<CoordinatorReports>,
     /// Go `wgDoneChan`: the dispatching thread.
-    dispatch_all: Option<std::thread::JoinHandle<()>>,
+    dispatch_all: Option<tidb_goruntime::proc::JoinHandle<()>>,
     node_cnt: usize,
     memory: StatementMemory,
     start_ts: u64,
@@ -663,7 +665,7 @@ impl LocalMppCoordinator {
             reports: Arc::new(CoordinatorReports::default()),
             dispatch_all: None,
             node_cnt: 0,
-            memory: crate::remote_scan::pushdown_statement_context(ctx).memory,
+            memory: ctx.statement_memory(),
             start_ts,
             mpp_query_id,
             gather_id,
@@ -761,7 +763,7 @@ impl LocalMppCoordinator {
             let rpc_interceptor = statement.rpc_interceptor.clone();
             // Go: `_, allowTiFlashFallback := AllowFallbackToTiKV[kv.TiFlash]`.
             let need_trigger_fallback = statement.allow_tiflash_fallback;
-            std::thread::spawn(move || {
+            tidb_goruntime::go::spawn_os_thread(move || {
                 dispatch_all(
                     &client,
                     &mpp_ctx,
@@ -1406,25 +1408,25 @@ mod tests {
     }
 
     fn reader(table_plan_id: i32) -> PhysicalPlan {
-        PhysicalPlan::TableReader(PhysicalTableReader {
+        PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableReader {
             base: base(10, Vec::new()),
             table_plan: Some(Box::new(selection(table_plan_id, Vec::new()))),
             ..PhysicalTableReader::default()
-        })
+        }))
     }
 
     fn selection(id: i32, children: Vec<PhysicalPlan>) -> PhysicalPlan {
-        PhysicalPlan::Selection(PhysicalSelection {
+        PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalSelection {
             base: base(id, children),
             ..PhysicalSelection::default()
-        })
+        }))
     }
 
     fn limit(child: PhysicalPlan) -> PhysicalPlan {
-        PhysicalPlan::Limit(PhysicalLimit {
+        PhysicalPlan::Limit(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalLimit {
             base: base(20, vec![child]),
             ..PhysicalLimit::default()
-        })
+        }))
     }
 
     /// Go `needReportExecutionSummary`: true if there is a limit operator in

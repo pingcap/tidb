@@ -341,7 +341,6 @@ pub fn parse_clock(layout: &str, value: &str) -> Result<ParsedClock, String> {
     Ok(clock)
 }
 
-#[inline]
 fn decimal_pair(tens: u8, ones: u8) -> Option<i32> {
     let tens = tens.wrapping_sub(b'0');
     let ones = ones.wrapping_sub(b'0');

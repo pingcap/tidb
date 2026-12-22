@@ -28,7 +28,7 @@ use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
 
 use tidb_timer::error::TimerError;
-use tidb_timer::go_time::{GoTime, MINUTE, SECOND};
+use tidb_timer::go_time::{MINUTE, SECOND};
 use tidb_timer::hook::{Hook, PreSchedEventResult, TimerShedEvent};
 use tidb_timer::store::{Context, OptionalVal, TimerStore, TimerUpdate};
 use tidb_timer::timer::{EventExtra, SchedEventStatus, TimerRecord};
@@ -698,7 +698,3 @@ pub fn new_rendezvous_resp_channel() -> (
     bounded(0)
 }
 
-/// Helper mirroring Go's `time.Now()` default for a worker's `nowFunc`.
-pub fn now_go_time() -> GoTime {
-    GoTime::now()
-}

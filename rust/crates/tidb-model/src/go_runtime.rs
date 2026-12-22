@@ -20,8 +20,8 @@
 //! migrate away from Rust-only deep ownership.
 
 use std::ops::ControlFlow;
-use std::sync::{Arc, TryLockError};
-use tidb_goruntime::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::Arc;
+use tidb_hack::go_plain::{GoMut, GoPlain, GoRef};
 
 pub(crate) use tidb_goruntime::go_runtime::{
     go_64_next_slice_capacity_for_element, go_64_slice_decode_capacity,
@@ -88,7 +88,7 @@ impl Default for GoTime {
     }
 }
 
-/// A concurrency-safe Go pointer whose clones retain pointee identity.
+/// A Go pointer whose clones retain pointee identity.
 ///
 /// Go metadata clone methods deliberately mix deep-cloned and shallow-shared
 /// pointers. Rust owned values cannot express the latter. This handle makes
@@ -99,7 +99,7 @@ impl Default for GoTime {
 /// implementation to copy fields without re-entering this same handle. Model
 /// clone implementations that need other shared values snapshot them in a
 /// fixed source-field order.
-pub struct GoShared<T>(Arc<RwLock<T>>);
+pub struct GoShared<T>(Arc<GoPlain<T>>);
 
 impl<T: Default> Default for GoShared<T> {
     /// A new pointer to the zero value (Go `new(T)`).
@@ -112,22 +112,19 @@ impl<T> GoShared<T> {
     /// Allocates a new Go pointer.
     #[must_use]
     pub fn new(value: T) -> Self {
-        Self(Arc::new(RwLock::new(value)))
+        Self(Arc::new(GoPlain::new(value)))
     }
 
-    /// Reads the pointee. Go mutexes do not poison after a panic, so recover
-    /// the inner guard when Rust's lock reports poisoning.
-    pub fn read(&self) -> RwLockReadGuard<'_, T> {
-        self.0
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    /// Reads the pointee in place (Go `*p`).
+    #[inline]
+    pub fn read(&self) -> GoRef<'_, T> {
+        self.0.read()
     }
 
-    /// Mutates the pointee through every shallow alias.
-    pub fn write(&self) -> RwLockWriteGuard<'_, T> {
-        self.0
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    /// Mutates the pointee through every shallow alias (Go `p.f = v`).
+    #[inline]
+    pub fn write(&self) -> GoMut<'_, T> {
+        self.0.write()
     }
 
     /// Reports Go pointer identity.
@@ -370,7 +367,8 @@ impl<T> GoSharedPointerSlice<T> {
     }
 
     /// Visits pointees in slice order, retaining only the handles the visitor
-    /// clones. The visitor must not re-enter the backing array or pointee.
+    /// clones. The visitor must not write the backing array or a pointee
+    /// (Go: a write during the range is a data race).
     pub fn visit_deref<B>(
         &self,
         visit: impl FnMut(&GoShared<T>, &T) -> ControlFlow<B>,
@@ -378,34 +376,20 @@ impl<T> GoSharedPointerSlice<T> {
         self.visit_deref_from(0, visit)
     }
 
-    /// Visits pointees starting at `start`, with the same locking rules as
-    /// [`Self::visit_deref`]. The start may be any index through the slice length.
+    /// Visits pointees starting at `start` (any index through the slice
+    /// length), in slice order (Go's `for _, p := range s[start:]`).
     pub fn visit_deref_from<B>(
         &self,
         start: usize,
         mut visit: impl FnMut(&GoShared<T>, &T) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
-        let mut next = start;
         self.0.with_visible(|handles| {
             for handle in &handles[start..] {
                 let handle = handle.as_ref().expect("nil pointer in Go slice");
-                // A writer can hold this pointee while editing the backing
-                // array. Release the array guard before waiting for a pointee.
-                let value = match handle.0.try_read() {
-                    Ok(value) => value,
-                    Err(TryLockError::Poisoned(error)) => error.into_inner(),
-                    Err(TryLockError::WouldBlock) => break,
-                };
-                next += 1;
-                visit(handle, &value)?;
+                visit(handle, &handle.read())?;
             }
             ControlFlow::Continue(())
-        })?;
-        for index in next..self.len() {
-            let handle = self.get(index).expect("nil pointer in Go slice");
-            visit(&handle, &handle.read())?;
-        }
-        ControlFlow::Continue(())
+        })
     }
 
     /// Finds the first matching pointee in slice order.
@@ -576,39 +560,6 @@ mod tests {
         assert_eq!(pointer.read().id, 7);
         pointer.write().id = 8;
         assert_eq!(alias.read().id, 8);
-    }
-
-    #[test]
-    fn pointer_slice_scan_releases_backing_before_waiting_for_a_pointee() {
-        let contended = GoShared::new(Item { id: 2 });
-        let slice = GoSharedPointerSlice::from_handles(vec![
-            Some(GoShared::new(Item { id: 1 })),
-            Some(contended.clone()),
-        ]);
-        let guard = contended.write();
-        let (visiting, started) = tidb_goruntime::chan::unbounded();
-        let (updated, changed) = tidb_goruntime::chan::unbounded();
-        let timeout = std::time::Duration::from_secs(2);
-        tidb_goruntime::thread::scope(|scope| {
-            let scanner = scope.spawn(|| {
-                slice.find_deref(|item| {
-                    if item.id == 1 {
-                        visiting.send(()).unwrap();
-                    }
-                    item.id == 2
-                })
-            });
-            let started = started.recv_timeout(timeout);
-            scope.spawn(|| {
-                slice.set(0, Some(GoShared::new(Item { id: 3 })));
-                updated.send(()).unwrap();
-            });
-            let changed = changed.recv_timeout(timeout);
-            drop(guard);
-            started.unwrap();
-            changed.unwrap();
-            assert!(scanner.join().unwrap().unwrap().ptr_eq(&contended));
-        });
     }
 
     #[test]

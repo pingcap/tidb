@@ -355,7 +355,7 @@ pub use user::{
     UserSpec,
 };
 pub use util::{back_quote, push_name_path, redact_url, INVALID_URL_PLACEHOLDER, REDACTED_VALUE};
-pub use visitor::{Visitable, Visitor};
+pub use visitor::{Visitable, Visitor, VisitorRef};
 
 /// Parser payload for an optional `BINARY` modifier.
 ///
@@ -637,6 +637,45 @@ impl crate::Visitable for Stmt {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Query(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::Dml(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::Ddl(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::Admin(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::Session(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for TransactionMode {
@@ -651,10 +690,37 @@ impl crate::Visitable for TransactionMode {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Default => {}
+            Self::Optimistic => {}
+            Self::Pessimistic => {}
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for PrepareSource {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Sql(field_0) => {
+                let _ = field_0;
+            }
+            Self::Var(field_0) => {
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }

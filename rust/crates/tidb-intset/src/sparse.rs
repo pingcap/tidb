@@ -566,7 +566,6 @@ impl SparseSet {
 
 // Each nonempty slice is one contiguous part of its deque. Seek past long
 // disjoint prefixes, then visit only blocks where the two ranges overlap.
-#[inline]
 fn subtract_blocks(blocks: &mut [Block], masks: &[Block]) -> (usize, bool) {
     let left_start = blocks[0].start;
     let right_start = masks[0].start;

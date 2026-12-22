@@ -54,22 +54,26 @@ impl AsyncWrite for Connection {
     }
 }
 
-pub(crate) async fn serve(
-    listener: tokio::net::TcpListener,
+/// Go `http.Server.Serve` and `grpc.Server.Serve` on one listener: an accept
+/// goroutine, and a goroutine per connection (its TLS handshake, then HTTP/1
+/// or HTTP/2 with hyper; HTTP/2 streams are goroutines too). Runs on the
+/// calling goroutine until `stop` turns true; `interrupt` wakes the accept
+/// wait for it. Stopping ends every connection and incomplete handshake.
+pub(crate) fn serve(
+    listener: std::net::TcpListener,
     tls: Option<tokio_rustls::TlsAcceptor>,
     router: axum::Router,
     config: tidb_config::config_tree::big_sections::Status,
+    stop: tokio::sync::watch::Receiver<bool>,
+    interrupt: &tidb_goruntime::notify::Notify,
 ) -> io::Result<()> {
-    use futures::StreamExt;
-    let mut incoming = std::pin::pin!(incoming(listener, tls));
-    let mut connections = tokio::task::JoinSet::new();
-    let mut builder =
-        hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+    use std::os::fd::AsRawFd;
+    let mut builder = hyper_util::server::conn::auto::Builder::new(tidb_go_http::rt::GoExecutor);
     // net/http serves a complete request even if its client closes the write half.
     builder.http1().half_close(true).max_buf_size(1 << 20);
     builder
         .http2()
-        .timer(hyper_util::rt::TokioTimer::new())
+        .timer(tidb_go_http::rt::GoTimer)
         .keep_alive_interval(std::time::Duration::from_secs(
             config.grpc_keep_alive_time as u64,
         ))
@@ -78,22 +82,67 @@ pub(crate) async fn serve(
         ))
         .max_concurrent_streams(config.grpc_concurrent_streams as u32)
         .initial_stream_window_size(config.grpc_initial_window_size as u32);
+    listener.set_nonblocking(true)?;
+    let fd = tidb_goruntime::proc::Fd::new(listener.as_raw_fd());
     loop {
-        tokio::select! {
-            next = incoming.next() => {
-                let Some(socket) = next else { return Ok(()); };
-                let socket = socket?;
-                let builder = builder.clone();
-                let peer = socket.1.clone();
-                let service = hyper_util::service::TowerToHyperService::new(router.clone().layer(axum::Extension(peer)));
-                connections.spawn(async move {
-                    let _ = builder.serve_connection(hyper_util::rt::TokioIo::new(socket), service).await;
-                });
-            }
-            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+        if *stop.borrow() {
+            return Ok(());
+        }
+        let (socket, addr) = match fd.wait_io(tidb_goruntime::proc::Interest::Read, None, Some(interrupt), || listener.accept()) {
+            Ok(accepted) => accepted,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let (builder, router, tls, mut stop) = (builder.clone(), router.clone(), tls.clone(), stop.clone());
+        let started = tidb_goruntime::proc::go(CONNECTION_STACK, move || {
+            tidb_goruntime::proc::block_on(async move {
+                tokio::select! {
+                    biased;
+                    _ = stop.wait_for(|stopped| *stopped) => {}
+                    () = serve_connection(socket, addr, tls, builder, router) => {}
+                }
+            });
+        });
+        if let Err(error) = started {
+            eprintln!("status listener cannot start a connection goroutine: {error}");
         }
     }
 }
+
+/// One accepted connection: Go `req.RemoteAddr`, `StatusConnContext`'s TLS
+/// state, then the connection served until it ends.
+async fn serve_connection(
+    socket: std::net::TcpStream,
+    addr: std::net::SocketAddr,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+    builder: hyper_util::server::conn::auto::Builder<tidb_go_http::rt::GoExecutor>,
+    router: axum::Router,
+) {
+    let Ok(socket) = tidb_goruntime::proc::TcpStream::from_std(socket) else {
+        return;
+    };
+    let mut peer = crate::user_admin_handler::StatusPeer { remote_addr: addr.to_string(), ..Default::default() };
+    let connection = match tls {
+        // A bad TLS client ends only its own connection.
+        Some(tls) => match tls.accept(socket).await {
+            Ok(socket) => {
+                peer.tls = true;
+                peer.client_common_name = client_cert_common_name(socket.get_ref().1.peer_certificates());
+                Connection(Box::new(socket), peer)
+            }
+            Err(_) => return,
+        },
+        None => Connection(Box::new(socket), peer),
+    };
+    let service = hyper_util::service::TowerToHyperService::new(
+        router.layer(axum::Extension(connection.1.clone())),
+    );
+    let _ = builder.serve_connection(hyper_util::rt::TokioIo::new(connection), service).await;
+}
+
+/// A connection goroutine's stack (reserved, committed as touched): the
+/// HTTP handlers run on it.
+const CONNECTION_STACK: usize = 8 << 20;
 
 /// Go `clientCertCommonName`: the verified leaf certificate's subject CN.
 fn client_cert_common_name(certificates: Option<&[CertificateDer<'_>]>) -> String {
@@ -102,41 +151,6 @@ fn client_cert_common_name(certificates: Option<&[CertificateDer<'_>]>) -> Strin
         .and_then(|leaf| x509_parser::parse_x509_certificate(leaf.as_ref()).ok())
         .and_then(|(_, cert)| cert.subject().iter_common_name().next().and_then(|cn| cn.as_str().ok().map(str::to_owned)))
         .unwrap_or_default()
-}
-
-pub(crate) fn incoming(
-    listener: tokio::net::TcpListener,
-    tls: Option<tokio_rustls::TlsAcceptor>,
-) -> impl futures::Stream<Item = io::Result<Connection>> {
-    async_stream::stream! {
-        let mut handshakes = tokio::task::JoinSet::new();
-        loop {
-            tokio::select! {
-                accepted = listener.accept() => {
-                    match accepted {
-                        Ok((socket, addr)) => {
-                            // Go `req.RemoteAddr` and `StatusConnContext`'s TLS state.
-                            let mut peer = crate::user_admin_handler::StatusPeer { remote_addr: addr.to_string(), ..Default::default() };
-                            if let Some(tls) = tls.clone() {
-                                handshakes.spawn(async move {
-                                    tls.accept(socket).await.map(|socket| {
-                                        peer.tls = true;
-                                        peer.client_common_name = client_cert_common_name(socket.get_ref().1.peer_certificates());
-                                        Connection(Box::new(socket), peer)
-                                    })
-                                });
-                            } else { yield Ok(Connection(Box::new(socket), peer)); }
-                        }
-                        Err(error) => { yield Err(error); break; }
-                    }
-                }
-                Some(done) = handshakes.join_next(), if !handshakes.is_empty() => {
-                    // A bad TLS client cannot terminate the listener or block other handshakes.
-                    if let Ok(Ok(socket)) = done { yield Ok(socket); }
-                }
-            }
-        }
-    }
 }
 
 pub(crate) fn tls_acceptor(

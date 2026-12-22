@@ -296,7 +296,7 @@ fn handle_string(handle: &tidb_table::tables::TableHandle) -> String {
 /// Go `newErrFoundConflictRecords`: the error for a duplicated data or
 /// index KV.
 fn new_err_found_conflict_records(key: &[u8], value: Vec<u8>, tbl: &tidb_table::tables::TableCommon) -> Error {
-    let table_name = tbl.meta().read().name.original().to_owned();
+    let table_name = tbl.read_meta().name.original().to_owned();
     if tidb_tablecodec::is_record_key(key) {
         // For a data KV.
         let handle = match tidb_tablecodec::table_key::decode_row_key(key) {
@@ -342,7 +342,7 @@ fn new_err_found_index_conflict_records(
     tbl: &tidb_table::tables::TableCommon,
     index: &tidb_table::tables::Index,
 ) -> Error {
-    let table_name = tbl.meta().read().name.original().to_owned();
+    let table_name = tbl.read_meta().name.original().to_owned();
     let index_name = format!("{table_name}.{}", index.read().name.original());
     let values = match tbl.gen_index_value_from_index(index, key, value) {
         Ok(values) => values,

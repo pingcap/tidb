@@ -250,9 +250,9 @@ impl WithForeignKeyTrigger {
         rows: &mut [ToBeCheckedRow],
         ctx: &crate::StmtContext,
     ) -> Result<(), DriverError> {
-        let mut store = crate::statement_store(ctx);
+        let store = crate::statement_store(ctx);
         for fkc in self.checks_of(database, table) {
-            fkc.check_rows(catalog, &mut *store, rows, ctx)?;
+            fkc.check_rows(catalog, &*store, rows, ctx)?;
         }
         Ok(())
     }
@@ -571,9 +571,9 @@ impl FKCheckExec {
         ctx: &crate::StmtContext,
         start: Instant,
     ) -> Result<(), DriverError> {
-        let mut store = crate::statement_store(ctx);
-        self.check_keys(&mut *store)?;
-        self.check_index_keys(catalog, &mut *store)?;
+        let store = crate::statement_store(ctx);
+        self.check_keys(&*store)?;
+        self.check_index_keys(catalog, &*store)?;
         if let Some(stats) = &mut self.stats {
             stats.check = start.elapsed();
         }
@@ -666,7 +666,7 @@ impl FKCheckExec {
     }
 
     /// Go `checkKeys`.
-    fn check_keys(&mut self, store: &mut dyn tidb_kv::storage::TableStorage) -> Result<(), DriverError> {
+    fn check_keys(&mut self, store: &dyn tidb_kv::storage::TableStorage) -> Result<(), DriverError> {
         if self.to_be_checked_keys.is_empty() {
             return Ok(());
         }
@@ -700,7 +700,7 @@ impl FKCheckExec {
     fn check_index_keys(
         &mut self,
         catalog: &SessionExtendedInfoSchema,
-        store: &mut dyn tidb_kv::storage::TableStorage,
+        store: &dyn tidb_kv::storage::TableStorage,
     ) -> Result<(), DriverError> {
         for index in 0..self.to_be_checked_prefix_keys.len() {
             let key = self.to_be_checked_prefix_keys[index].clone();
@@ -713,7 +713,7 @@ impl FKCheckExec {
     fn check_prefix_key(
         &mut self,
         catalog: &SessionExtendedInfoSchema,
-        store: &mut dyn tidb_kv::storage::TableStorage,
+        store: &dyn tidb_kv::storage::TableStorage,
         key: &Key,
     ) -> Result<(), DriverError> {
         let found = get_index_key_value_in_table(store, key)?;
@@ -768,7 +768,7 @@ impl FKCheckExec {
     fn check_rows(
         &mut self,
         catalog: &SessionExtendedInfoSchema,
-        store: &mut dyn tidb_kv::storage::TableStorage,
+        store: &dyn tidb_kv::storage::TableStorage,
         rows: &mut [ToBeCheckedRow],
         ctx: &crate::StmtContext,
     ) -> Result<(), DriverError> {
@@ -786,7 +786,7 @@ impl FKCheckExec {
     fn check_rows_inner(
         &mut self,
         catalog: &SessionExtendedInfoSchema,
-        store: &mut dyn tidb_kv::storage::TableStorage,
+        store: &dyn tidb_kv::storage::TableStorage,
         rows: &mut [ToBeCheckedRow],
         ctx: &crate::StmtContext,
     ) -> Result<(), DriverError> {
@@ -861,7 +861,7 @@ fn append_warning(error: DriverError, ctx: &crate::StmtContext) {
 /// Go `prefetchKeys`: one `BatchGet` over the keys, whose answers the
 /// following `Get`s read (`txn.BatchGet` fills the snapshot cache they hit).
 fn prefetch_keys(
-    store: &mut dyn tidb_kv::storage::TableStorage,
+    store: &dyn tidb_kv::storage::TableStorage,
     keys: &[Key],
 ) -> Result<HashMap<Key, Vec<u8>>, DriverError> {
     store.batch_get(keys).map_err(DriverError::from)
@@ -871,7 +871,7 @@ fn prefetch_keys(
 /// transaction holds -- its own writes over its snapshot, a key it deleted
 /// hidden -- which is what the transaction's iterator yields.
 fn get_index_key_value_in_table(
-    store: &mut dyn tidb_kv::storage::TableStorage,
+    store: &dyn tidb_kv::storage::TableStorage,
     key: &Key,
 ) -> Result<Option<(Key, Vec<u8>)>, DriverError> {
     let upper = key.prefix_next();

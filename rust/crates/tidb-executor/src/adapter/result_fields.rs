@@ -54,16 +54,16 @@ pub struct ResultFieldTypeMetadata {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResultFieldMetadata {
     /// Database/schema display name.
-    pub schema: String,
+    pub schema: tidb_ast::Name,
     /// Table alias display name.
-    pub table: String,
+    pub table: tidb_ast::Name,
     /// Original table name. An unresolved table is represented by an empty
     /// string, matching Go's `ResultField.Table == nil` branch.
-    pub org_table: String,
+    pub org_table: tidb_ast::Name,
     /// Display name, including a SELECT-list alias when present.
-    pub name: String,
+    pub name: tidb_ast::Name,
     /// Original column name from the underlying `ColumnInfo`.
-    pub org_name: String,
+    pub org_name: tidb_ast::Name,
     /// Go's expression-only `EmptyOrgName` bit.
     pub empty_org_name: bool,
     /// Resolved field type metadata.
@@ -103,11 +103,11 @@ impl AdaptedResultField {
     /// protocol column conversion leaf.
     pub fn as_result_field(&self) -> ResultFieldMetadata {
         ResultFieldMetadata {
-            schema: self.database.original.to_string(),
-            table: self.table.original.to_string(),
-            org_table: self.original_table.original.to_string(),
-            name: self.column_as_name.original.to_string(),
-            org_name: self.column_name.original.to_string(),
+            schema: self.database.original.clone(),
+            table: self.table.original.clone(),
+            org_table: self.original_table.original.clone(),
+            name: self.column_as_name.original.clone(),
+            org_name: self.column_name.original.clone(),
             empty_org_name: self.empty_org_name,
             field_type: self.field_type.clone(),
         }
@@ -172,20 +172,20 @@ pub fn col_names_to_result_field_metadata<'a, 'n>(
         .zip(display_names)
         .map(|((field_type, name), display)| {
             let schema = if name.database.lower.is_empty() && !name.table.lower.is_empty() {
-                default_db.to_owned()
+                tidb_ast::Name::from(default_db)
             } else {
-                name.database.original.to_string()
+                name.database.original.clone()
             };
             let (org_name, empty_org_name) = if name.original_column.lower.is_empty() {
-                (name.column.original.to_string(), true)
+                (name.column.original.clone(), true)
             } else {
-                (name.original_column.original.to_string(), false)
+                (name.original_column.original.clone(), false)
             };
             ResultFieldMetadata {
                 schema,
-                table: name.table.original.to_string(),
-                org_table: name.original_table.original.to_string(),
-                name: display.to_owned(),
+                table: name.table.original.clone(),
+                org_table: name.original_table.original.clone(),
+                name: tidb_ast::Name::from(display),
                 org_name,
                 empty_org_name,
                 field_type: field_type.clone(),
@@ -248,7 +248,7 @@ mod direct_metadata_tests {
             .zip(display)
             .map(|(field, name)| {
                 let mut field = field.as_result_field();
-                name.clone_into(&mut field.name);
+                field.name = name.into();
                 field
             })
             .collect();

@@ -39,11 +39,11 @@ pub(crate) struct RpcContext {
     pub(crate) meta: Option<metapb::Region>,
     pub(crate) peer: Option<metapb::Peer>,
     pub(crate) access_index: usize,
-    pub(crate) address: String,
+    pub(crate) address: crate::store::StoreAddr,
     pub(crate) access_mode: AccessMode,
     pub(crate) endpoint_type: Option<EndpointType>,
     pub(crate) proxy_store_id: Option<u64>,
-    pub(crate) proxy_address: Option<String>,
+    pub(crate) proxy_address: Option<crate::store::StoreAddr>,
 }
 
 impl RpcContext {
@@ -65,7 +65,7 @@ impl RpcContext {
             peer: store.target_peer.clone(),
             access_index: store.access_index,
             address: if forwarded {
-                store.forwarded_host.clone()
+                store.forwarded_host.as_str().into()
             } else {
                 store.target.clone()
             },
@@ -134,6 +134,7 @@ pub(crate) fn rpc_context_backoff_string(context: Option<&RpcContext>) -> String
     context.map_or_else(|| "<nil>".to_owned(), RpcContext::to_backoff_reason_string)
 }
 
+#[cfg(test)]
 pub(crate) fn backoff_error_with_rpc_context(
     reason: impl fmt::Display,
     context: Option<&RpcContext>,
@@ -165,6 +166,7 @@ pub(crate) fn request_error_message(error: Option<&Error>) -> String {
     cause.to_string()
 }
 
+#[cfg(test)]
 pub(crate) fn region_request_sender_string(
     rpc_error: Option<&Error>,
     replica_selector: Option<&str>,
@@ -443,7 +445,9 @@ impl fmt::Display for ReplicaAccessStats {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct RegionRequestRuntimeStatsInner {
-    rpc_stats: Vec<RpcRuntimeStats>,
+    /// client-go `RPCStatsList`: "in most cases, only one kind of rpc
+    /// request is sent at a time" -- held inline, no allocation for it.
+    rpc_stats: smallvec::SmallVec<[RpcRuntimeStats; 1]>,
     errors: RequestErrorStats,
     replica_access: ReplicaAccessStatsInner,
 }
@@ -526,7 +530,7 @@ impl RegionRequestRuntimeStats {
             .lock()
             .expect("region request stats lock poisoned")
             .rpc_stats
-            .clone()
+            .to_vec()
     }
 
     pub fn record_error(&self, error: impl Into<String>) {
@@ -795,7 +799,7 @@ mod tests {
 
         let wrapped = Error::Connection {
             source: Box::new(Error::StringError("root cause".to_owned())),
-            address: "tikv-1".to_owned(),
+            address: "tikv-1".into(),
             version: 7,
         };
         assert_eq!(request_error_message(Some(&wrapped)), "root cause");
@@ -822,7 +826,7 @@ mod tests {
                 ..Default::default()
             }),
             access_index: 4,
-            address: "tikv-1".to_owned(),
+            address: "tikv-1".into(),
             access_mode: AccessMode::TiKvOnly,
             endpoint_type: Some(EndpointType::TiKv),
             proxy_store_id: None,
@@ -868,11 +872,11 @@ mod tests {
             meta: None,
             peer: None,
             access_index: 0,
-            address: "tikv-1".to_owned(),
+            address: "tikv-1".into(),
             access_mode: AccessMode::TiKvOnly,
             endpoint_type: Some(EndpointType::TiKv),
             proxy_store_id: Some(2),
-            proxy_address: Some("tikv-2".to_owned()),
+            proxy_address: Some("tikv-2".into()),
         };
         let suffix = ", proxy store id: 2, proxy addr: tikv-2";
         assert!(with_proxy.to_string().ends_with(suffix));
@@ -1152,7 +1156,7 @@ pub async fn send_req_ctx<PdC, Req>(
     request: Req,
     backoffer: std::sync::Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>>,
     timeout: Duration,
-) -> crate::Result<(Req::Response, Option<String>)>
+) -> crate::Result<(Req::Response, Option<crate::store::StoreAddr>)>
 where
     PdC: crate::pd::PdClient,
     Req: crate::request::KvRequest + crate::request::Shardable<Shard = ()>,
@@ -1171,7 +1175,7 @@ pub async fn send_req_ctx_with_stats<PdC, Req>(
     timeout: Duration,
     stats: Option<std::sync::Arc<RegionRequestRuntimeStats>>,
     predicted_read_bytes: u64,
-) -> crate::Result<(Req::Response, Option<String>)>
+) -> crate::Result<(Req::Response, Option<crate::store::StoreAddr>)>
 where
     PdC: crate::pd::PdClient,
     Req: crate::request::KvRequest + crate::request::Shardable<Shard = ()>,
@@ -1213,6 +1217,65 @@ where
         .plan();
     // This sender owns the plan and backoffer for the lifetime of the call.
     let (mut responses, address) = Box::pin(plan.execute_once_with_target()).await?;
+    let response = match (responses.pop(), responses.is_empty()) {
+        (Some(response), true) => response?,
+        _ => {
+            return Err(Error::StringError(
+                "a region request answered other than once".to_owned(),
+            ))
+        }
+    };
+    Ok((response, address))
+}
+
+/// [`send_req_ctx_with_stats`] on the caller's goroutine (Part F of the
+/// go-shaped hot path plan): client-go's `SendReqCtx` loop, its sends
+/// synchronous ([`crate::request::plan::RetryableMultiRegion::execute_once_with_target_blocking`]).
+pub fn send_req_ctx_with_stats_blocking<PdC, Req>(
+    pd_client: std::sync::Arc<PdC>,
+    keyspace: crate::request::Keyspace,
+    mut request: Req,
+    backoffer: std::sync::Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>>,
+    timeout: Duration,
+    stats: Option<std::sync::Arc<RegionRequestRuntimeStats>>,
+    predicted_read_bytes: u64,
+) -> crate::Result<(Req::Response, Option<crate::store::StoreAddr>)>
+where
+    PdC: crate::pd::PdClient,
+    Req: crate::request::KvRequest + crate::request::Shardable<Shard = ()>,
+    Req::Response: crate::store::HasRegionError,
+{
+    #[cfg(any(test, feature = "failpoints"))]
+    if let Some(injected) = failpoint_send_req_result(crate::store::Request::label(&request)) {
+        return injected.map(|response| (response, None));
+    }
+    let (cancellation, caller_interceptor) = {
+        let backoffer = crate::go::block_on(backoffer.lock());
+        (
+            backoffer.cancellation().clone(),
+            backoffer.rpc_interceptor().cloned(),
+        )
+    };
+    if crate::store::Request::max_execution_duration_ms(&request) == 0 {
+        crate::store::Request::set_max_execution_duration_ms(
+            &mut request,
+            u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+        );
+    }
+    let mut builder = crate::request::PlanBuilder::new(pd_client, keyspace, request)
+        .request_timeout(timeout)
+        .region_request_runtime_stats(stats)
+        .predicted_read_bytes(predicted_read_bytes);
+    if let Some(interceptors) = caller_interceptor {
+        builder = builder.rpc_interceptor(interceptors);
+    }
+    let plan = builder
+        .retry_region_request(crate::request::plan::SenderBackoffer::new(
+            backoffer,
+            cancellation,
+        ))
+        .plan();
+    let (mut responses, address) = plan.execute_once_with_target_blocking()?;
     let response = match (responses.pop(), responses.is_empty()) {
         (Some(response), true) => response?,
         _ => {
@@ -1791,5 +1854,50 @@ mod send_req_tests {
         .unwrap();
         assert_eq!(target, None, "short-circuiting interceptor did not reach transport");
         assert_eq!(sent.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn the_sender_retries_batch_connection_errors() {
+        for message in [
+            "no available connections",
+            "batch client closed",
+            "BatchCommands stream request channel closed",
+            "BatchCommands response stream closed",
+        ] {
+            let sent = Arc::new(AtomicUsize::new(0));
+            let counter = sent.clone();
+            let pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+                move |_request: &dyn Any| {
+                    let attempt = counter.fetch_add(1, AtomicOrdering::SeqCst);
+                    if attempt == 0 {
+                        Err(crate::Error::Connection {
+                            source: Box::new(crate::Error::StringError(message.to_owned())),
+                            address: "store-1:20160".to_owned(),
+                            version: 1,
+                        })
+                    } else {
+                        Ok(Box::new(coprocessor::Response {
+                            data: b"recovered".to_vec().into(),
+                            ..Default::default()
+                        }) as Box<dyn Any>)
+                    }
+                },
+            )));
+            let backoffer = Arc::new(tokio::sync::Mutex::new(
+                crate::retry::RetryBackoffer::new(crate::async_util::Cancellation::default(), 1_000),
+            ));
+            let response = send_req(
+                pd,
+                Keyspace::Disable,
+                request_to_region1(0),
+                Arc::clone(&backoffer),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("expected retry on {message:?}, got {err}"));
+            assert_eq!(&response.data[..], b"recovered", "{message}");
+            assert_eq!(sent.load(AtomicOrdering::SeqCst), 2, "{message}");
+            assert!(backoffer.lock().await.total_sleep_ms() > 0, "{message}");
+        }
     }
 }

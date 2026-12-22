@@ -40,6 +40,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             &[String],
         ) -> Result<Vec<FkTriggerNode>, PlanError>,
     ) -> Result<PhysicalPlan, PlanError> {
+        self.in_insert_stmt = true;
         self.add_opt_flag(tidb_planner_core_rule::flags::PRUNE_COLUMNS);
         let target = self.resolve_insert_target(insert)?;
         self.table_info_2_schema_and_names(&target);
@@ -74,16 +75,16 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .and_then(PhysicalPlan::schema)
             .zip(insert_select.as_ref());
         let expressions = self.build_insert_expressions(insert, &target, select)?;
-        Ok(PhysicalPlan::Dml(PhysicalDmlRoot {
+        Ok(PhysicalPlan::Dml(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalDmlRoot {
             base,
             go_operator: "Insert".to_owned(),
             select_plan,
             insert_select,
             fk_triggers,
-            insert_expressions: Some(expressions),
+            insert_expressions: Some(std::sync::Arc::new(expressions)),
             plan_id,
             ..Default::default()
-        }))
+        })))
     }
 
     /// Go `PlanBuilder.buildSelectPlanOfInsert`: extend the AST temporarily,

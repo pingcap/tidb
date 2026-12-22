@@ -39,7 +39,6 @@ pub(super) const GET_SCHEDULE_CONFIG_NAME: &str = "GetScheduleConfig";
 pub(super) const SET_SCHEDULE_CONFIG_NAME: &str = "SetScheduleConfig";
 pub(super) const GET_CLUSTER_VERSION_NAME: &str = "GetClusterVersion";
 pub(super) const GET_CLUSTER_NAME: &str = "GetCluster";
-pub(super) const GET_CLUSTER_STATUS_NAME: &str = "GetClusterStatus";
 pub(super) const GET_STATUS_NAME: &str = "GetStatus";
 pub(super) const GET_REPLICATE_CONFIG_NAME: &str = "GetReplicateConfig";
 pub(super) const GET_SCHEDULERS_NAME: &str = "GetSchedulers";

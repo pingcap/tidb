@@ -122,6 +122,7 @@ pub fn init_dashboard_series() {
     let _ = ARBITRATOR_WORK_MODE.with_label_values(&["disable"]);
 }
 
+/// Go `GlobalMemArbitrationDuration` (`pkg/metrics`).
 pub static MEMORY_ARBITRATION_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(

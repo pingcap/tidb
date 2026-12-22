@@ -39,14 +39,15 @@ fn snapshot(collectors: Vec<(&str, Box<dyn Collector>)>) -> Value {
         let f = &families[0];
         let metrics: Vec<Value> = f.get_metric().iter().map(|m| {
             let mut value = json!({"label": m.get_label().iter().map(|l| json!({"name":l.get_name(),"value":l.get_value()})).collect::<Vec<_>>()});
-            if m.has_histogram() {
-                let h=m.get_histogram();
-                value["histogram"]=json!({"sample_count":h.get_sample_count(),"sample_sum":h.get_sample_sum(),"bucket":h.get_bucket().iter().map(|b| json!({"cumulative_count":b.get_cumulative_count(),"upper_bound":b.get_upper_bound()})).collect::<Vec<_>>()});
-            } else if m.has_counter() {
-                value["counter"]=json!({"value":m.get_counter().get_value()});
-            } else if m.has_gauge() {
-                value["gauge"]=json!({"value":m.get_gauge().get_value()});
-            } else { panic!("unexpected metric type for {name}"); }
+            match f.get_field_type() {
+                prometheus::proto::MetricType::HISTOGRAM => {
+                    let h=m.get_histogram();
+                    value["histogram"]=json!({"sample_count":h.get_sample_count(),"sample_sum":h.get_sample_sum(),"bucket":h.get_bucket().iter().map(|b| json!({"cumulative_count":b.get_cumulative_count(),"upper_bound":b.get_upper_bound()})).collect::<Vec<_>>()});
+                }
+                prometheus::proto::MetricType::COUNTER => value["counter"]=json!({"value":m.get_counter().get_value()}),
+                prometheus::proto::MetricType::GAUGE => value["gauge"]=json!({"value":m.get_gauge().get_value()}),
+                _ => panic!("unexpected metric type for {name}"),
+            }
             value
         }).collect();
         result.insert(name.into(), json!({"name":f.get_name(),"help":f.get_help(),"type":f.get_field_type() as i32,"metric":metrics}));

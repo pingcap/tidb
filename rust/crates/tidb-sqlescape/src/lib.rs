@@ -191,7 +191,6 @@ const ESCAPE_CODES: [u8; 256] = {
     codes
 };
 
-#[inline]
 fn escape_bytes_backslash(buffer: &mut Vec<u8>, value: &[u8]) {
     if value.len() >= 128 {
         escape_long(buffer, value);
@@ -200,7 +199,6 @@ fn escape_bytes_backslash(buffer: &mut Vec<u8>, value: &[u8]) {
     }
 }
 
-#[inline]
 fn may_need_escape(block: &[u8; 16]) -> bool {
     block.iter().fold(false, |found, &b| {
         found | (b < b' ') | (b == b'\'') | (b == b'"') | (b == b'\\')
@@ -232,7 +230,6 @@ fn escape_long(buffer: &mut Vec<u8>, value: &[u8]) {
     escape_scalar(buffer, tail);
 }
 
-#[inline]
 fn escape_scalar(buffer: &mut Vec<u8>, value: &[u8]) {
     if value.len() <= 4 {
         for &byte in value {
@@ -263,7 +260,6 @@ fn escape_scalar(buffer: &mut Vec<u8>, value: &[u8]) {
 
 // Each byte needs at most two output slots. For a literal the next input
 // overwrites the unused second slot, so both cases share one bounds check.
-#[inline]
 fn write_escaped(output: &mut [u8], value: &[u8]) -> usize {
     let mut position = 0;
     for &byte in value {
@@ -448,7 +444,6 @@ fn go_value_string(argument: &SqlArg<'_>) -> String {
     }
 }
 
-#[inline]
 fn append_string_argument(buffer: &mut Vec<u8>, value: &[u8]) {
     buffer.push(b'\'');
     escape_bytes_backslash(buffer, value);

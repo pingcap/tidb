@@ -432,57 +432,66 @@ pub type JoinChildStatsAndSchema<'a> = (
 #[derive(Clone, Debug)]
 pub enum LogicalPlan {
     /// Go `logicalop.LogicalSelection`.
-    Selection(LogicalSelection),
+    Selection(Box<LogicalSelection>),
     /// Go `logicalop.LogicalProjection`.
-    Projection(LogicalProjection),
+    Projection(Box<LogicalProjection>),
     /// Go `logicalop.LogicalJoin`.
-    Join(LogicalJoin),
+    Join(Box<LogicalJoin>),
     /// Go `logicalop.LogicalApply`, which EMBEDS the above.
-    Apply(LogicalApply),
+    Apply(Box<LogicalApply>),
     /// Go `logicalop.LogicalAggregation`.
-    Aggregation(LogicalAggregation),
+    Aggregation(Box<LogicalAggregation>),
     /// Go `logicalop.LogicalSort`.
-    Sort(LogicalSort),
+    Sort(Box<LogicalSort>),
     /// Go `logicalop.LogicalLimit`.
-    Limit(LogicalLimit),
+    Limit(Box<LogicalLimit>),
     /// Go `logicalop.LogicalTopN`.
-    TopN(LogicalTopN),
+    TopN(Box<LogicalTopN>),
     /// Go `logicalop.LogicalUnionAll`.
-    UnionAll(LogicalUnionAll),
+    UnionAll(Box<LogicalUnionAll>),
     /// Go `logicalop.LogicalPartitionUnionAll`, which EMBEDS the above.
-    PartitionUnionAll(LogicalPartitionUnionAll),
+    PartitionUnionAll(Box<LogicalPartitionUnionAll>),
     /// Go `logicalop.LogicalWindow`.
-    Window(LogicalWindow),
+    Window(Box<LogicalWindow>),
     /// Go `logicalop.LogicalCTE`.
-    CTE(LogicalCTE),
+    CTE(Box<LogicalCTE>),
     /// Go `logicalop.LogicalCTETable`.
-    CTETable(LogicalCTETable),
+    CTETable(Box<LogicalCTETable>),
     /// Go `logicalop.LogicalMaxOneRow`.
-    MaxOneRow(LogicalMaxOneRow),
+    MaxOneRow(Box<LogicalMaxOneRow>),
     /// Go `logicalop.LogicalLock`.
-    Lock(LogicalLock),
+    Lock(Box<LogicalLock>),
     /// Go `logicalop.LogicalSequence`.
-    Sequence(LogicalSequence),
+    Sequence(Box<LogicalSequence>),
     /// Go `logicalop.LogicalUnionScan`.
-    UnionScan(LogicalUnionScan),
+    UnionScan(Box<LogicalUnionScan>),
     /// Go `logicalop.TiKVSingleGather`.
-    TiKVSingleGather(TiKVSingleGather),
+    TiKVSingleGather(Box<TiKVSingleGather>),
     /// Go `logicalop.LogicalTableScan`.
-    TableScan(LogicalTableScan),
+    TableScan(Box<LogicalTableScan>),
     /// Go `logicalop.LogicalIndexScan`.
-    IndexScan(LogicalIndexScan),
+    IndexScan(Box<LogicalIndexScan>),
     /// Go `logicalop.DataSource`.
-    DataSource(DataSource),
+    DataSource(Box<DataSource>),
     /// Go `logicalop.LogicalTableDual`.
-    TableDual(LogicalTableDual),
+    TableDual(Box<LogicalTableDual>),
     /// Go `logicalop.LogicalExpand`.
-    Expand(LogicalExpand),
+    Expand(Box<LogicalExpand>),
     /// Go `logicalop.LogicalMemTable`.
-    MemTable(LogicalMemTable),
+    MemTable(Box<LogicalMemTable>),
     /// Go `logicalop.LogicalShow`.
-    Show(LogicalShow),
+    Show(Box<LogicalShow>),
     /// Go `logicalop.LogicalShowDDLJobs`.
-    ShowDDLJobs(LogicalShowDDLJobs),
+    ShowDDLJobs(Box<LogicalShowDDLJobs>),
+}
+
+impl LogicalPlan {
+    /// The plan a rule hands back with its error when its body consumed the
+    /// tree (see [`crate::plan_context::LogicalOptRule`]): Go returns `nil`.
+    #[must_use]
+    pub fn rule_error_placeholder() -> Self {
+        Self::TableDual(Box::new(LogicalTableDual::default()))
+    }
 }
 
 impl LogicalPlan {
@@ -595,8 +604,14 @@ impl LogicalPlan {
 
     /// Go `Plan.StatsInfo()`.
     #[must_use]
-    pub const fn stats_info(&self) -> Option<&StatsInfo> {
+    pub fn stats_info(&self) -> Option<&StatsInfo> {
         self.base().base.stats_info()
+    }
+
+    /// [`Self::stats_info`] as the shared handle (Go's stats pointer).
+    #[must_use]
+    pub fn stats_shared(&self) -> Option<&tidb_hack::shared::Shared<StatsInfo>> {
+        self.base().base.stats_shared()
     }
 
     /// Go `SetStats(s)`.
@@ -881,7 +896,7 @@ impl LogicalPlan {
     }
 
     /// Go `PushDownTopN(topN)` (`<4th>`), dispatched by
-    /// [`rewrite::push_down_topn`].
+    /// [`rewrite::push_down_topn_with_builder`].
     ///
     /// Go's parameter is a `base.LogicalPlan` that every body immediately
     /// asserts to a `*LogicalTopN`; the assertion is in the type here.
@@ -1016,7 +1031,7 @@ impl LogicalPlan {
         col_groups: &[Vec<Column>],
         data_source_stats: &dyn rewrite::DataSourceStatsDeriver,
     ) -> Result<(StatsInfo, bool), PlanError> {
-        let plan = std::mem::replace(self, Self::TableDual(LogicalTableDual::default()));
+        let plan = std::mem::replace(self, Self::TableDual(Box::new(LogicalTableDual::default())));
         let (plan, result) =
             rewrite::recursive_derive_stats(plan, col_groups.to_vec(), 0, data_source_stats);
         *self = plan;
@@ -1029,7 +1044,7 @@ impl LogicalPlan {
         col_groups: &[Vec<Column>],
         context: &crate::plan_context::RuleContext<'_>,
     ) -> Result<(StatsInfo, bool), PlanError> {
-        let plan = std::mem::replace(self, Self::TableDual(LogicalTableDual::default()));
+        let plan = std::mem::replace(self, Self::TableDual(Box::new(LogicalTableDual::default())));
         let (plan, result) =
             rewrite::recursive_derive_stats_with_context(plan, col_groups.to_vec(), context);
         *self = plan;
@@ -1042,7 +1057,7 @@ impl LogicalPlan {
         &mut self,
         context: &crate::plan_context::RuleContext<'_>,
     ) -> Result<(StatsInfo, bool), PlanError> {
-        let plan = std::mem::replace(self, Self::TableDual(LogicalTableDual::default()));
+        let plan = std::mem::replace(self, Self::TableDual(Box::new(LogicalTableDual::default())));
         let (plan, result) = rewrite::memo_derive_stats_with_context(plan, context);
         *self = plan;
         result
@@ -1061,7 +1076,7 @@ impl LogicalPlan {
         &mut self,
         child_stats: &[StatsInfo],
         self_schema: &Schema,
-        _child_schema: &[Schema],
+        _child_schema: &[std::sync::Arc<Schema>],
         reloads: &[bool],
     ) -> Result<(StatsInfo, bool), PlanError> {
         let reload = reloads.iter().any(|one| *one);
@@ -1404,32 +1419,32 @@ impl LogicalPlan {
     #[must_use]
     pub fn clone_shallow(&self) -> Self {
         match self {
-            Self::Selection(op) => Self::Selection(op.clone_shallow()),
-            Self::Projection(op) => Self::Projection(op.clone_shallow()),
-            Self::Join(op) => Self::Join(op.clone_shallow()),
-            Self::Apply(op) => Self::Apply(op.clone_shallow()),
-            Self::Aggregation(op) => Self::Aggregation(op.clone_shallow()),
-            Self::Sort(op) => Self::Sort(op.clone_shallow()),
-            Self::Limit(op) => Self::Limit(op.clone_shallow()),
-            Self::TopN(op) => Self::TopN(op.clone_shallow()),
-            Self::UnionAll(op) => Self::UnionAll(op.clone_shallow()),
-            Self::PartitionUnionAll(op) => Self::PartitionUnionAll(op.clone_shallow()),
-            Self::Window(op) => Self::Window(op.clone_shallow()),
-            Self::MaxOneRow(op) => Self::MaxOneRow(op.clone_shallow()),
-            Self::Lock(op) => Self::Lock(op.clone_shallow()),
-            Self::Sequence(op) => Self::Sequence(op.clone_shallow()),
-            Self::UnionScan(op) => Self::UnionScan(op.clone_shallow()),
-            Self::TiKVSingleGather(op) => Self::TiKVSingleGather(op.clone_shallow()),
-            Self::TableScan(op) => Self::TableScan(op.clone_shallow()),
-            Self::IndexScan(op) => Self::IndexScan(op.clone_shallow()),
-            Self::CTE(op) => Self::CTE(op.clone_shallow()),
-            Self::CTETable(op) => Self::CTETable(op.clone_shallow()),
-            Self::DataSource(op) => Self::DataSource(op.clone_shallow()),
-            Self::TableDual(op) => Self::TableDual(op.clone_shallow()),
-            Self::Expand(op) => Self::Expand(op.clone_shallow()),
-            Self::MemTable(op) => Self::MemTable(op.clone_shallow()),
-            Self::Show(op) => Self::Show(op.clone_shallow()),
-            Self::ShowDDLJobs(op) => Self::ShowDDLJobs(op.clone_shallow()),
+            Self::Selection(op) => Self::Selection(Box::new(op.clone_shallow())),
+            Self::Projection(op) => Self::Projection(Box::new(op.clone_shallow())),
+            Self::Join(op) => Self::Join(Box::new(op.clone_shallow())),
+            Self::Apply(op) => Self::Apply(Box::new(op.clone_shallow())),
+            Self::Aggregation(op) => Self::Aggregation(Box::new(op.clone_shallow())),
+            Self::Sort(op) => Self::Sort(Box::new(op.clone_shallow())),
+            Self::Limit(op) => Self::Limit(Box::new(op.clone_shallow())),
+            Self::TopN(op) => Self::TopN(Box::new(op.clone_shallow())),
+            Self::UnionAll(op) => Self::UnionAll(Box::new(op.clone_shallow())),
+            Self::PartitionUnionAll(op) => Self::PartitionUnionAll(Box::new(op.clone_shallow())),
+            Self::Window(op) => Self::Window(Box::new(op.clone_shallow())),
+            Self::MaxOneRow(op) => Self::MaxOneRow(Box::new(op.clone_shallow())),
+            Self::Lock(op) => Self::Lock(Box::new(op.clone_shallow())),
+            Self::Sequence(op) => Self::Sequence(Box::new(op.clone_shallow())),
+            Self::UnionScan(op) => Self::UnionScan(Box::new(op.clone_shallow())),
+            Self::TiKVSingleGather(op) => Self::TiKVSingleGather(Box::new(op.clone_shallow())),
+            Self::TableScan(op) => Self::TableScan(Box::new(op.clone_shallow())),
+            Self::IndexScan(op) => Self::IndexScan(Box::new(op.clone_shallow())),
+            Self::CTE(op) => Self::CTE(Box::new(op.clone_shallow())),
+            Self::CTETable(op) => Self::CTETable(Box::new(op.clone_shallow())),
+            Self::DataSource(op) => Self::DataSource(Box::new(op.clone_shallow())),
+            Self::TableDual(op) => Self::TableDual(Box::new(op.clone_shallow())),
+            Self::Expand(op) => Self::Expand(Box::new(op.clone_shallow())),
+            Self::MemTable(op) => Self::MemTable(Box::new(op.clone_shallow())),
+            Self::Show(op) => Self::Show(Box::new(op.clone_shallow())),
+            Self::ShowDDLJobs(op) => Self::ShowDDLJobs(Box::new(op.clone_shallow())),
         }
     }
 

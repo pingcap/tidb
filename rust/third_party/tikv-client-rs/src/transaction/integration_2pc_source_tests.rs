@@ -1844,11 +1844,14 @@ fn source_go_integration_tests_2pc_test_TestAggressiveLockingResetTTLManager() {
             crate::kv::LOCK_ALWAYS_WAIT,
             SystemTime::now(),
         );
-        let mut lock = Box::pin(
-            transaction.lock_keys_with_context(&mut context, [key.clone()]),
-        );
+        // Go runs the waiting LockKeys on a goroutine of its own.
+        let lock_key = key.clone();
+        let mut lock = tokio::spawn(async move {
+            let result = transaction.lock_keys_with_context(&mut context, [lock_key]).await;
+            (transaction, context, result)
+        });
         tokio::select! {
-            result = &mut lock => panic!("blocked lock completed early: {result:?}"),
+            result = &mut lock => panic!("blocked lock completed early: {:?}", result.map(|(_, _, result)| result)),
             _ = tokio::time::sleep(Duration::from_millis(100)) => {}
         }
         blocker.put(key.clone(), b"v1".to_vec()).await.unwrap();
@@ -1857,11 +1860,11 @@ fn source_go_integration_tests_2pc_test_TestAggressiveLockingResetTTLManager() {
             .unwrap()
             .unwrap()
             .version();
-        tokio::time::timeout(Duration::from_secs(1), &mut lock)
+        let (mut transaction, context, result) = tokio::time::timeout(Duration::from_secs(1), &mut lock)
             .await
             .expect("aggressive lock did not resume after blocker commit")
             .unwrap();
-        drop(lock);
+        result.unwrap();
         assert_eq!(context.max_locked_with_conflict_ts, blocker_commit_ts);
         assert!(blocker_commit_ts > transaction.start_timestamp().version());
         assert!(transaction.is_heartbeat_started.load(Ordering::Acquire));
@@ -2457,12 +2460,14 @@ fn source_go_integration_tests_2pc_test_TestPessimisticLockPrimary() {
             200,
             SystemTime::now(),
         );
-        let mut blocked_lock = Box::pin(blocked.lock_keys_with_context(
-            &mut blocked_context,
-            [k1.clone(), k2.clone()],
-        ));
+        // Go runs the waiting LockKeys on a goroutine of its own.
+        let blocked_keys = [k1.clone(), k2.clone()];
+        let mut blocked_lock = tokio::spawn(async move {
+            let result = blocked.lock_keys_with_context(&mut blocked_context, blocked_keys).await;
+            (blocked, result)
+        });
         tokio::select! {
-            result = &mut blocked_lock => panic!("primary-blocked lock completed early: {result:?}"),
+            result = &mut blocked_lock => panic!("primary-blocked lock completed early: {:?}", result.map(|(_, result)| result)),
             _ = tokio::time::sleep(Duration::from_millis(50)) => {}
         }
 
@@ -2486,12 +2491,12 @@ fn source_go_integration_tests_2pc_test_TestPessimisticLockPrimary() {
                 .start_ts,
             third.start_timestamp().version()
         );
-        let error = tokio::time::timeout(Duration::from_secs(1), &mut blocked_lock)
+        let (mut blocked, result) = tokio::time::timeout(Duration::from_secs(1), &mut blocked_lock)
             .await
             .expect("primary-blocked lock did not respect its wait deadline")
-            .unwrap_err();
+            .unwrap();
+        let error = result.unwrap_err();
         assert!(crate::error::is_lock_wait_timeout(&error), "{error:?}");
-        drop(blocked_lock);
         blocked.rollback().await.unwrap();
         third.rollback().await.unwrap();
         holder.rollback().await.unwrap();

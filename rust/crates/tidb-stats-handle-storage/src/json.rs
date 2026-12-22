@@ -238,9 +238,6 @@ pub fn gen_json_table_from_stats(
 ) -> Result<JsonTable, LoadStatsError> {
     let mut columns = BTreeMap::new();
     for column in table.hist_coll.stable_columns() {
-        let column = column
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let name = column
             .info
             .as_ref()
@@ -263,9 +260,6 @@ pub fn gen_json_table_from_stats(
     }
     let mut indices = BTreeMap::new();
     for index in table.hist_coll.stable_indices() {
-        let index = index
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let name = index
             .info
             .as_ref()
@@ -487,7 +481,7 @@ fn column_from_json(
                             tidb_datatype::ConversionLocation::UTC,
                             &tidb_context::IGNORE_CONVERSION_WARNINGS,
                         ),
-                        &SessionTimeZone::utc(),
+                        SessionTimeZone::utc_ref(),
                     )
                     .map_err(|error| {
                         LoadStatsError::Convert(format!("column `{}`: {error:?}", column.name.original()))
@@ -570,7 +564,7 @@ pub fn statistics_table_from_json(
     physical_id: i64,
     json: &JsonTable,
 ) -> Result<Table, LoadStatsError> {
-    table_stats_from_json(&table.meta().read(), physical_id, json)
+    table_stats_from_json(&table.read_meta(), physical_id, json)
 }
 
 /// Match wide dumps with one metadata scan. Keep dump-key order and the
@@ -724,10 +718,10 @@ mod tests {
         let restored = table_stats_from_json(&schema, 42, &json).unwrap();
         assert_eq!(restored.hist_coll.column_count(), 2);
         assert_eq!(restored.hist_coll.stats_version, 2);
-        assert!(restored.hist_coll.get_column(1).unwrap().read().unwrap().is_handle);
+        assert!(restored.hist_coll.get_column(1).unwrap().is_handle);
         let duplicate = restored.hist_coll.get_column(2).unwrap();
         let last = schema.columns.iter_deref().nth(2).unwrap();
-        assert!(duplicate.read().unwrap().info.as_ref().unwrap().ptr_eq(&last));
+        assert!(duplicate.info.as_ref().unwrap().ptr_eq(&last));
 
         let dumped = json.columns.as_mut().unwrap();
         dumped.get_mut("key").unwrap().as_mut().unwrap().histogram = Some(JsonHistogram {
@@ -863,7 +857,7 @@ mod tests {
         let table = table_stats_from_json(&schema, 41, &json).unwrap();
         let index = table.hist_coll.get_index(2).unwrap();
         assert_eq!(
-            index.read().unwrap().fm_sketch,
+            index.fm_sketch,
             fmsketch_from_json(Some(&sketch))
         );
         let dumped = gen_json_table_from_stats("test", "t", &table, None).unwrap();
@@ -1014,9 +1008,8 @@ mod tests {
         assert_eq!(stats.hist_coll.stats_version, 2);
         assert!(stats.is_pk_handle);
         let handle = stats.hist_coll.get_column(1).expect("handle stats");
-        assert!(handle.read().unwrap().is_handle);
+        assert!(handle.is_handle);
         let hidden = stats.hist_coll.get_column(2).expect("hidden stats");
-        let hidden = hidden.read().unwrap();
         assert_eq!(hidden.physical_id, 99);
         assert!(hidden.stats_loaded_status.is_full_load());
         assert_eq!(
@@ -1076,7 +1069,6 @@ mod tests {
         assert!(!stats.is_initialized());
         assert!(!stats.hist_coll.pseudo);
         let index = stats.hist_coll.get_index(7).expect("placeholder index");
-        let index = index.read().unwrap();
         assert_eq!(index.total_row_count(), 0.0);
         assert_eq!(index.stats_loaded_status, tidb_stats::StatsLoadedStatus::default());
         assert!(!stats

@@ -35,29 +35,7 @@ impl Session {
         self.privilege_change_notifier = Some(notifier);
     }
 
-    /// Go `executeFlush`'s `NotifyUpdateAllUsersPrivilege`: the domain
-    /// reloads this node and announces the change so every peer reloads
-    /// too; a session without a domain reloads its own registry.
-    pub(crate) fn flush_privileges(&mut self) -> Result<(), DriverError> {
-        match &self.privilege_change_notifier {
-            Some(notify) => notify(),
-            None => self.reload_privileges_from_tables(),
-        }
-    }
 
-    /// Go `NotifyUpdatePrivilege(users)` from an account executor: once the
-    /// statement's system session commits ([`Session::with_account_service`]),
-    /// or at once for an executor that writes no system session.
-    pub(crate) fn notify_update_privilege(&mut self, users: Vec<String>) -> Result<(), DriverError> {
-        if self.account_sql.is_some() {
-            self.pending_privilege_users.get_or_insert_with(Vec::new).extend(users);
-            return Ok(());
-        }
-        match self.domain_services.as_ref() {
-            Some(services) => services.accounts.notify_update_privilege(&users),
-            None => Ok(()),
-        }
-    }
 
     pub(crate) fn reload_privileges_from_tables(&mut self) -> Result<(), DriverError> {
         let Some(registry) = self.privileges.clone() else {

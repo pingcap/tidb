@@ -72,7 +72,7 @@ use tidb_store_driver_txn::cluster_table_storage::{
     PreparedStatementSnapshot, SessionTransaction, StatementSnapshot,
 };
 use tidb_store_driver_error::pessimistic_lock_error::LockSqlError;
-use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
+use tidb_store_driver_txn::transaction::TikvStorage;
 use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_store_driver_txn::cluster_storage::MutationBuffer;
@@ -155,6 +155,15 @@ fn add_table_name_in_table_id_field(
 /// implementation is [`RealClusterTransactions`]; the tests drive the same
 /// lifecycle against an in-memory committed store.
 pub trait ClusterTransactions: Send + Sync {
+    /// This store's handle for one session, which its statements open their
+    /// snapshots and transactions through: Go's session holds the store
+    /// pointer, so taking it costs nothing; a session-owned handle keeps each
+    /// statement's count off the node-wide one every core shares. `None`
+    /// shares this one.
+    fn for_session(&self) -> Option<Arc<dyn ClusterTransactions>> {
+        None
+    }
+
     /// Go `IngestConcurrencyHandler`'s metadata transaction. `None` reads;
     /// `Some` persists a value, with retry on the write transaction.
     fn ingest_parameter(&self, _param: tidb_ingestor_ingestctrl::rate_limiter_param::IngestParam, _value: Option<f64>) -> Result<Option<f64>, String> {
@@ -185,6 +194,8 @@ pub trait ClusterTransactions: Send + Sync {
         let timestamp = self.fresh_timestamp();
         Box::new(move || timestamp)
     }
+    /// Go `kv.Storage.GetOracle().GetExternalTimestamp`; unavailable without a
+    /// store.
     fn external_timestamp(&self, _value: Option<u64>) -> Result<u64, String> {
         Err("external timestamp is unavailable from this storage owner".into())
     }
@@ -618,7 +629,7 @@ pub trait TxnFuturePreparer: Send + Sync {
 /// ([`ClusterTransactions::open_max_ts_snapshot`]).
 pub struct MaxTsReadTransaction {
     transactions: Arc<dyn ClusterTransactions>,
-    resource_group: Mutex<String>,
+    resource_group: Mutex<std::borrow::Cow<'static, str>>,
     opened_at: std::time::Instant,
     statements: std::sync::atomic::AtomicU64,
 }
@@ -626,10 +637,10 @@ pub struct MaxTsReadTransaction {
 impl MaxTsReadTransaction {
     /// The transaction, reading through `transactions` as `resource_group`.
     #[must_use]
-    pub fn new(transactions: Arc<dyn ClusterTransactions>, resource_group: &str) -> Self {
+    pub fn new(transactions: Arc<dyn ClusterTransactions>, resource_group: std::borrow::Cow<'static, str>) -> Self {
         Self {
             transactions,
-            resource_group: Mutex::new(resource_group.to_owned()),
+            resource_group: Mutex::new(resource_group),
             opened_at: std::time::Instant::now(),
             statements: std::sync::atomic::AtomicU64::new(0),
         }
@@ -660,7 +671,8 @@ impl OpenClusterTransaction for MaxTsReadTransaction {
     }
 
     fn set_resource_group_name(&self, name: &str) -> Result<(), String> {
-        name.clone_into(&mut self.resource_group.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        *self.resource_group.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            tidb_kv::resource_group_name_cow(name);
         Ok(())
     }
 
@@ -705,7 +717,7 @@ impl OpenClusterTransaction for MaxTsReadTransaction {
 /// takes a fresh timestamp and is correct doing so.
 ///
 /// A statement that read at the max-ts shortcut records `u64::MAX`, which is
-/// not a timestamp; [`RealOptimisticTransactionOpener::begin_at`] refuses it,
+/// not a timestamp; [`TikvStorage::begin_at`] refuses it,
 /// so such a statement fails closed instead of publishing anywhere.
 #[derive(Clone, Debug, Default)]
 pub struct StatementReadTs {
@@ -717,6 +729,7 @@ pub struct StatementReadTs {
 }
 
 impl StatementReadTs {
+    /// A statement read TS drawn from `current_tso`.
     pub fn new(current_tso: tidb_exprctx::CurrentTso) -> Self {
         Self {
             value: Arc::default(),
@@ -744,6 +757,7 @@ impl StatementReadTs {
         }
     }
 
+    /// Reports the read TS to the process `observer` as it is taken.
     pub fn with_observer(
         mut self,
         observer: Option<tidb_sessmgr::ProcessTransactionObserver>,
@@ -786,18 +800,18 @@ pub struct RealClusterTransactions<S = tikv_client::PdRpcClient>
 where
     S: StoreClient,
 {
-    opener: Arc<RealOptimisticTransactionOpener<S>>,
+    opener: Arc<TikvStorage<S>>,
     timeout: Duration,
     /// The opener stamped with each resource group already seen. Go keeps
     /// the group name on the request context; the Rust opener carries it,
     /// so every statement used to clone the whole opener for its group. A
     /// session's group rarely changes, so the stamped clone is kept and
     /// shared. Bounded by the number of distinct groups this node serves.
-    group_openers: Arc<Mutex<Vec<GroupOpener<S>>>>,
+    group_openers: Arc<arc_swap::ArcSwap<Vec<GroupOpener<S>>>>,
 }
 
 /// One resource group's stamped opener; see `RealClusterTransactions::group_openers`.
-type GroupOpener<S> = (Arc<str>, Arc<RealOptimisticTransactionOpener<S>>);
+type GroupOpener<S> = (Arc<str>, Arc<TikvStorage<S>>);
 
 struct RealPendingSnapshot<S>(PreparedStatementSnapshot<S>)
 where
@@ -821,27 +835,28 @@ where
 {
     /// Binds the tier to an already-connected authority's write capability.
     #[must_use]
-    pub fn new(opener: RealOptimisticTransactionOpener<S>, timeout: Duration) -> Self {
+    pub fn new(opener: TikvStorage<S>, timeout: Duration) -> Self {
         Self {
             opener: Arc::new(opener),
             timeout,
-            group_openers: Arc::new(Mutex::new(Vec::new())),
+            group_openers: Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
         }
     }
 
     fn opener_for_resource_group(
         &self,
         resource_group: &str,
-    ) -> Arc<RealOptimisticTransactionOpener<S>> {
-        let mut cached = self
-            .group_openers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((_, opener)) = cached
-            .iter()
-            .find(|(name, _)| name.as_ref() == resource_group)
-        {
-            return Arc::clone(opener);
+    ) -> Arc<TikvStorage<S>> {
+        // Read by every statement without a lock; a new group's opener is
+        // published copy-on-write (groups are few and long-lived).
+        let find = |cached: &[GroupOpener<S>]| {
+            cached
+                .iter()
+                .find(|(name, _)| name.as_ref() == resource_group)
+                .map(|(_, opener)| Arc::clone(opener))
+        };
+        if let Some(opener) = find(&self.group_openers.load()) {
+            return opener;
         }
         let name = Arc::<str>::from(resource_group);
         let opener = Arc::new(
@@ -850,8 +865,21 @@ where
                 .clone()
                 .with_resource_group_name(Arc::clone(&name)),
         );
-        cached.push((name, Arc::clone(&opener)));
-        opener
+        let mut published = Arc::clone(&opener);
+        self.group_openers.rcu(|cached| {
+            // A racing statement may have published this group first: every
+            // statement of the group then shares that opener.
+            if let Some(existing) = find(cached) {
+                published = existing;
+                return Arc::clone(cached);
+            }
+            published = Arc::clone(&opener);
+            let mut next = Vec::with_capacity(cached.len() + 1);
+            next.extend(cached.iter().cloned());
+            next.push((Arc::clone(&name), Arc::clone(&opener)));
+            Arc::new(next)
+        });
+        published
     }
 }
 
@@ -862,7 +890,7 @@ struct PendingSessionTransaction<S>
 where
     S: StoreClient,
 {
-    opener: Arc<RealOptimisticTransactionOpener<S>>,
+    opener: Arc<TikvStorage<S>>,
     start_ts: StartTsFuture,
     timeout: Duration,
     pessimistic: bool,
@@ -956,6 +984,14 @@ impl<S> ClusterTransactions for RealClusterTransactions<S>
 where
     S: StoreClient,
 {
+    fn for_session(&self) -> Option<Arc<dyn ClusterTransactions>> {
+        Some(Arc::new(Self {
+            opener: Arc::new(TikvStorage::clone(&self.opener)),
+            timeout: self.timeout,
+            group_openers: Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
+        }))
+    }
+
     /// Go `kv.Storage.GetCodec().GetKeyspaceID` from the opened store.
     fn keyspace_id(&self) -> u32 {
         self.opener.store().store().keyspace().context_keyspace_id().unwrap_or(u32::MAX)
@@ -1535,7 +1571,7 @@ impl fmt::Debug for ClusterKvStorage {
 impl tidb_kv::storage::KvStorage for ClusterKvStorage {
     fn run_in_new_txn(
         &self,
-        f: &mut dyn FnMut(u64, &mut dyn tidb_kv::storage::TableStorage) -> Result<(), StorageError>,
+        f: &mut dyn FnMut(u64, &dyn tidb_kv::storage::TableStorage) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
         // Go's internal transactions run in the default resource group.
         let snapshot = self.0.open_snapshot("default").map_err(StorageError::Backend)?;
@@ -1549,7 +1585,7 @@ impl tidb_kv::storage::KvStorage for ClusterKvStorage {
     fn run_in_new_write_txn(
         &self,
         source_type: &str,
-        f: &mut dyn FnMut(u64, &mut dyn tidb_kv::storage::TableStorage) -> Result<(), StorageError>,
+        f: &mut dyn FnMut(u64, &dyn tidb_kv::storage::TableStorage) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
         let context = tidb_kv::RunInNewTxnContext {
             request_source: Some(tidb_kv::RequestSource {
@@ -1589,6 +1625,7 @@ impl std::error::Error for ClusterWriteTxnError {}
 
 impl tidb_kv::NewTxnError for ClusterWriteTxnError {
     /// Go `kv.IsTxnRetryableError`.
+    #[allow(non_upper_case_globals)] // Go's constant names
     fn is_retryable(&self) -> bool {
         use tidb_errno::errcode::{ErrTxnRetryable, ErrWriteConflict, ErrWriteConflictInTiDB};
         match &self.0 {
@@ -1741,6 +1778,7 @@ impl std::error::Error for ClusterNewTxnError {}
 
 impl tidb_kv::NewTxnError for ClusterNewTxnError {
     /// Go `kv.IsTxnRetryableError`.
+    #[allow(non_upper_case_globals)] // Go's constant names
     fn is_retryable(&self) -> bool {
         use tidb_errno::errcode::{ErrTxnRetryable, ErrWriteConflict, ErrWriteConflictInTiDB};
         matches!(self.0.code, ErrTxnRetryable | ErrWriteConflict | ErrWriteConflictInTiDB)
@@ -1845,7 +1883,7 @@ mod cluster_new_txn_tests {
 /// Go `kv.Storage` (a `tikv.KVStore` with PD) as the DXF owner's daemons
 /// read it.
 struct RealDaemonStore<S: StoreClient> {
-    opener: Arc<RealOptimisticTransactionOpener<S>>,
+    opener: Arc<TikvStorage<S>>,
     keyspace: String,
 }
 
@@ -1865,7 +1903,7 @@ impl<S: StoreClient> tidb_dxf_scheduler::DaemonStore for RealDaemonStore<S> {
 
 /// Go `StorageWithPD.GetPDClient()` as the DXF owner's daemons call it.
 struct RealDaemonPdClient<S: StoreClient> {
-    opener: Arc<RealOptimisticTransactionOpener<S>>,
+    opener: Arc<TikvStorage<S>>,
 }
 
 impl<S: StoreClient> tidb_dxf_scheduler::DaemonPdClient for RealDaemonPdClient<S> {

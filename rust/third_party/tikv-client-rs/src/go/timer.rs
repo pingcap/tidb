@@ -134,7 +134,7 @@ impl Timers {
 
 impl Timers {
     fn forget_stopped(&self, count: usize) {
-        let _ = self.stopped.fetch_update(
+        let _ = self.stopped.try_update(
             std::sync::atomic::Ordering::Relaxed,
             std::sync::atomic::Ordering::Relaxed,
             |stopped| Some(stopped.saturating_sub(count)),
@@ -152,6 +152,13 @@ fn armed_len() -> usize {
 /// output, or `None` once `deadline` passes first. The timer is stopped as
 /// the result arrives.
 pub async fn timeout_at<F: Future>(deadline: Instant, future: F) -> Option<F::Output> {
+    if let Some(transport) = super::transport::shared() {
+        return tokio::select! {
+            biased;
+            output = future => Some(output),
+            () = (transport.sleep)(deadline.saturating_duration_since(Instant::now())) => None,
+        };
+    }
     let mut future = std::pin::pin!(future);
     let mut sleep = std::pin::pin!(sleep_until(deadline));
     std::future::poll_fn(|cx| {

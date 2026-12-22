@@ -395,7 +395,6 @@ pub(crate) fn substring_slice<'a>(
     units.slice(range.start, range.end)
 }
 
-#[inline]
 pub(crate) fn substring_range(
     pos: i64,
     length: Option<i64>,
@@ -2371,7 +2370,6 @@ pub(crate) fn trim_range(
 }
 
 /// Go's space cutset consists of one ASCII byte.
-#[inline]
 pub(crate) fn trim_space_range(
     value: &[u8],
     direction: tidb_ast::TrimDirection,

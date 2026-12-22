@@ -88,7 +88,7 @@ fn initialize_temp_dir_locked(lock: &mut Option<TempDirLock>) -> io::Result<()> 
 
     let entries = fs::read_dir(&temp_dir)?.collect::<Result<Vec<_>, _>>()?;
     if entries.len() > 2 {
-        std::thread::spawn(move || {
+        tidb_goruntime::go::spawn_os_thread(move || {
             for entry in entries {
                 let name = entry.file_name();
                 if name == LOCK_FILE || name == RECORD_DIR {

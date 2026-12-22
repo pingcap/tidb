@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tonic::transport::Channel;
+use crate::go::transport::Channel;
 use tonic::IntoRequest;
 use tonic::Request;
 
@@ -506,7 +506,7 @@ impl Cluster {
                     Ok(response)
                 }
             };
-            tokio::time::timeout_at(deadline, request)
+            crate::go::transport::timeout_at(deadline, request)
                 .await
                 .map_err(|_| {
                     Error::GrpcAPI(tonic::Status::deadline_exceeded(
@@ -1833,6 +1833,7 @@ impl Connection {
         self.security_mgr.tls_configured()
     }
 
+    #[cfg(test)]
     pub async fn connect_cluster(
         &self,
         endpoints: &[String],
@@ -1953,6 +1954,7 @@ impl Connection {
     }
 
     // Re-establish connection with PD leader in asynchronous fashion.
+    #[cfg(test)]
     pub async fn reconnect(&self, cluster: &mut Cluster, timeout: Duration) -> Result<()> {
         let leader = self.prepare_reconnect(cluster, timeout).await?;
         cluster.install_leader(leader)?;
@@ -2133,14 +2135,30 @@ impl Connection {
         &self,
         endpoint: &str,
     ) -> std::result::Result<Channel, tonic::Status> {
+        let (keepalive, keepalive_timeout) = (Duration::from_secs(10), Duration::from_secs(3));
+        // On the embedder's HTTP/2 driver when it supplies one: its timers and
+        // sockets are the goroutine runtime's, like the TiKV connections'.
+        // Dial options configure a tonic endpoint, so a client given any keeps
+        // tonic's own connection.
+        if let Some(transport) = crate::go::transport::shared()
+            .filter(|_| self.options.grpc_dial_options.is_empty())
+        {
+            return self
+                .security_mgr
+                .transport_settings(
+                    endpoint,
+                    keepalive,
+                    keepalive_timeout,
+                    None,
+                    None,
+                    crate::common::security::GRPC_MIN_CONNECT_TIMEOUT,
+                )
+                .await
+                .map(transport.connect_lazy)
+                .map_err(|error| tonic::Status::invalid_argument(error.to_string()));
+        }
         self.security_mgr
-            .channel_endpoint(
-                endpoint,
-                Duration::from_secs(10),
-                Duration::from_secs(3),
-                None,
-                None,
-            )
+            .channel_endpoint(endpoint, keepalive, keepalive_timeout, None, None)
             .await
             .map(|endpoint| super::service_discovery::lazy_channel(endpoint, &self.options))
             .map_err(|error| tonic::Status::invalid_argument(error.to_string()))
@@ -2210,7 +2228,7 @@ impl Connection {
         // Go's membership RPC context bounds dialing and the response. A
         // stalled probe must return so the retry owner can make progress.
         let deadline = tokio::time::Instant::now() + timeout;
-        tokio::time::timeout_at(deadline, self.connect_member(addr, deadline))
+        crate::go::transport::timeout_at(deadline, self.connect_member(addr, deadline))
             .await
             .map_err(|_| {
                 Error::GrpcAPI(tonic::Status::deadline_exceeded(

@@ -43,7 +43,7 @@ struct Shared {
     warnings: Mutex<Vec<tidb_context::SqlWarn>>,
     row_id_shard: OnceLock<u64>,
     /// Go `StaticMutateContext.reservedRowIDAlloc`.
-    reserved_row_id_alloc: tidb_goruntime::sync::Mutex<tidb_stmtctx::ReservedRowIdAlloc>,
+    reserved_row_id_alloc: tidb_hack::go_plain::GoPlain<tidb_stmtctx::ReservedRowIdAlloc>,
 }
 
 /// A statement context with no session behind it.
@@ -475,7 +475,7 @@ impl MutateContext for StaticMutateContext {
             .get_or_init(|| u64::from(tidb_fastrand::uint32()))
     }
 
-    fn get_reserved_row_id_alloc(&self) -> Option<&tidb_goruntime::sync::Mutex<tidb_stmtctx::ReservedRowIdAlloc>> {
+    fn get_reserved_row_id_alloc(&self) -> Option<&tidb_hack::go_plain::GoPlain<tidb_stmtctx::ReservedRowIdAlloc>> {
         Some(&self.shared.reserved_row_id_alloc)
     }
 

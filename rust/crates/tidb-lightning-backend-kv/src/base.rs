@@ -191,7 +191,7 @@ impl BaseKVEncoder {
     /// Go `TableMeta()`.
     #[must_use]
     pub fn table_meta(&self) -> tidb_model::TableInfo {
-        self.table.meta().read().clone()
+        self.table.read_meta().clone()
     }
 
     /// Go `Record2KV`: `AddRecord` with `DupKeyCheckSkip`, then every pair
@@ -312,7 +312,7 @@ impl BaseKVEncoder {
     /// Go `IsAutoRandomCol`.
     #[must_use]
     pub fn is_auto_random_col(&self, col: &ColumnInfo) -> bool {
-        self.table.meta().read().contains_auto_random_bits() && col.id == self.auto_random_col_id
+        self.table.read_meta().contains_auto_random_bits() && col.id == self.auto_random_col_id
     }
 
     /// Go `EvalGeneratedColumns`: every generated column, in offset order,

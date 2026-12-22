@@ -355,6 +355,7 @@ pub(crate) struct BatchStreamMetricLabels {
 }
 
 impl BatchStreamMetricLabels {
+    #[cfg(test)]
     pub(crate) fn new(target: String, connection_index: usize, forwarded: bool) -> Self {
         Self {
             connection_index,
@@ -444,6 +445,7 @@ pub(crate) struct BatchPendingResponses {
 }
 
 impl BatchPendingResponses {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self::with_connections(4)
     }
@@ -461,6 +463,7 @@ impl BatchPendingResponses {
         }
     }
 
+    #[cfg(test)]
     /// Number of published entries not yet retired by a response or an
     /// explicit send/stream failure. This is client-go's batch-client `sent`
     /// counter expressed without its transient negative-value race.
@@ -566,6 +569,7 @@ impl BatchPendingResponses {
         by_connection
     }
 
+    #[cfg(test)]
     pub(crate) fn register(
         &self,
         id: u64,
@@ -583,6 +587,7 @@ impl BatchPendingResponses {
         receiver
     }
 
+    #[cfg(test)]
     /// Publication with the caller-owned batch timing state.
     pub(crate) fn register_sender_with_telemetry(
         &self,
@@ -705,6 +710,7 @@ impl BatchPendingResponses {
         true
     }
 
+    #[cfg(test)]
     /// Marks every group entry sent after the outbound stream accepts its
     /// protobuf envelope.
     pub(crate) fn mark_sent(&self, ids: &[u64], now: crate::util::monotonic::Instant) {
@@ -729,6 +735,7 @@ impl BatchPendingResponses {
         }
     }
 
+    #[cfg(test)]
     fn take_any(&self, id: u64) -> Option<BatchPendingResponse> {
         {
             let mut entries = self.unassigned.lock().unwrap();
@@ -862,6 +869,7 @@ impl BatchPendingResponses {
         }
     }
 
+    #[cfg(test)]
     /// Completes an entry exactly once. A dropped receiver is a cancelled
     /// request, not an outdated response.
     pub(crate) fn complete(
@@ -872,6 +880,7 @@ impl BatchPendingResponses {
         self.complete_result(id, Ok(response))
     }
 
+    #[cfg(test)]
     /// The response conversion can fail for one item while the batch stream
     /// remains usable, so each ID is retired with its own result.
     pub(crate) fn complete_result(
@@ -882,6 +891,7 @@ impl BatchPendingResponses {
         self.complete_result_observed(id, response, |_| {}, |_, _| {})
     }
 
+    #[cfg(test)]
     /// [`Self::complete_result`], first showing the retired entry to
     /// `observe` (client-go's receive loop logs on `entry.ctx` there).
     /// `cancelled` sees the entry and, for a successful response, the
@@ -944,6 +954,7 @@ impl BatchPendingResponses {
         Self::retire_failed_entries(retired, error)
     }
 
+    #[cfg(test)]
     /// Retires only IDs from the failed send. This cannot become a generic
     /// fail-all: a send may be ambiguous and a later TiKV response is then
     /// correctly treated as outdated.
@@ -1025,6 +1036,7 @@ impl BatchPendingResponses {
         Self::retire_failed_entries(retired, error)
     }
 
+    #[cfg(test)]
     /// Retires only the requests assigned to a failed direct or forwarding
     /// stream. Other forwarding hosts can still return responses.
     pub(crate) fn fail_for_host<F>(&self, forwarded_host: &str, error: F) -> usize
@@ -1108,21 +1120,39 @@ pub(crate) struct PendingBatchRequestStats {
 
 impl BatchCommandRequest {
     /// Converts an already-contextualized physical request into precisely the
-    /// subset client-go admits through `ToBatchCommandsRequest`.
+    /// subset client-go admits through `ToBatchCommandsRequest`: the typed
+    /// copy the batch path made before it encoded at submit
+    /// ([`EncodedBatchCommand::from_store_request`]), kept to prove the two
+    /// write the same bytes.
+    #[cfg(test)]
     pub(crate) fn from_store_request(
         request: &dyn super::Request,
         patch: Option<&super::ResourceControlPatch>,
     ) -> Option<Self> {
         let request = request.as_any();
+        // client-go `ToBatchCommandsRequest` switches on the request's type
+        // once; here the type is read once and each arm's copy is made in a
+        // function of its own. Inlined, the arms' copies each kept a stack
+        // slot in the caller (29 requests of 300-630 bytes: 15 KB of stack
+        // in every dispatch, most of the page faults of a client goroutine
+        // on a new stack).
+        let type_id = std::any::Any::type_id(request);
         macro_rules! contextual_request_variant {
             ($($variant:ident($type:ty)),+ $(,)?) => {
-                $(if let Some(request) = request.downcast_ref::<$type>() {
-                    let mut request = request.clone();
-                    if let Some(patch) = patch {
-                        super::Request::apply_resource_control_patch(&mut request, patch);
+                $(if type_id == std::any::TypeId::of::<$type>() {
+                    #[inline(never)]
+                    fn convert(
+                        request: &$type,
+                        patch: Option<&super::ResourceControlPatch>,
+                    ) -> BatchCommandRequest {
+                        let mut request = request.clone();
+                        if let Some(patch) = patch {
+                            super::Request::apply_resource_control_patch(&mut request, patch);
+                        }
+                        super::request::fill_context_default_request_origin(&mut request.context);
+                        BatchCommandRequest::$variant(request)
                     }
-                    super::request::fill_context_default_request_origin(&mut request.context);
-                    return Some(Self::$variant(request));
+                    return request.downcast_ref::<$type>().map(|request| convert(request, patch));
                 })+
             };
         }
@@ -1169,6 +1199,7 @@ impl BatchCommandRequest {
         None
     }
 
+    #[cfg(test)]
     /// The source `CmdType` paired with this concrete request payload.
     pub const fn command_type(&self) -> CommandType {
         match self {
@@ -1939,4 +1970,215 @@ mod tests {
         );
         assert!(pending.take_for_connection(1, 2).is_some());
     }
+}
+
+/// One `BatchCommandsRequest.requests` element, encoded when it is submitted:
+/// client-go's `ToBatchCommandsRequest` wraps the caller's request pointer,
+/// so the batch loop never copies it, and neither does this encoding, which
+/// is written from the caller's borrowed request. The bytes are the whole
+/// repeated field (key 1, length, the `Request` message, whose one `cmd`
+/// field is the command's own encoding).
+pub struct EncodedBatchCommand {
+    framed: Vec<u8>,
+    store_id: u64,
+}
+
+impl std::fmt::Debug for EncodedBatchCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncodedBatchCommand")
+            .field("len", &self.framed.len())
+            .field("store_id", &self.store_id)
+            .finish()
+    }
+}
+
+impl From<BatchCommandRequest> for EncodedBatchCommand {
+    /// An owned typed command (the loop's own empty requests, tests).
+    fn from(request: BatchCommandRequest) -> Self {
+        let store_id = request.store_id();
+        let element = request.into_proto();
+        let mut framed = Vec::with_capacity(prost::encoding::message::encoded_len(1, &element));
+        prost::encoding::message::encode(1, &element, &mut framed);
+        Self { framed, store_id }
+    }
+}
+
+impl EncodedBatchCommand {
+    /// The store the request's context names, which labels its stage metrics.
+    pub(crate) fn store_id(&self) -> u64 {
+        self.store_id
+    }
+
+    /// The encoded repeated-field bytes.
+    pub(crate) fn framed(&self) -> &[u8] {
+        &self.framed
+    }
+
+    /// client-go `ToBatchCommandsRequest` over `request`, with the
+    /// resource-control interceptor's `patch` and the default request origin
+    /// applied to what is sent (client-go's `tikvrpc.Request` carries them in
+    /// the same context): `None` when the command has no batch form.
+    pub(crate) fn from_store_request(
+        request: &dyn super::Request,
+        patch: Option<&super::ResourceControlPatch>,
+    ) -> Option<Self> {
+        let any = request.as_any();
+        let type_id = std::any::Any::type_id(any);
+        macro_rules! contextual {
+            ($($tag:literal => $type:ty),+ $(,)?) => {
+                $(if type_id == std::any::TypeId::of::<$type>() {
+                    #[inline(never)]
+                    fn encode(
+                        request: &$type,
+                        patch: Option<&super::ResourceControlPatch>,
+                    ) -> EncodedBatchCommand {
+                        encode_contextual($tag, request, request.context.as_ref(), patch, |request, patch| {
+                            let mut owned = request.clone();
+                            if let Some(patch) = patch {
+                                super::Request::apply_resource_control_patch(&mut owned, patch);
+                            }
+                            super::request::fill_context_default_request_origin(&mut owned.context);
+                            owned
+                        })
+                    }
+                    return any.downcast_ref::<$type>().map(|request| encode(request, patch));
+                })+
+            };
+        }
+        contextual!(
+            1 => kvrpcpb::GetRequest,
+            2 => kvrpcpb::ScanRequest,
+            3 => kvrpcpb::PrewriteRequest,
+            4 => kvrpcpb::CommitRequest,
+            6 => kvrpcpb::CleanupRequest,
+            7 => kvrpcpb::BatchGetRequest,
+            8 => kvrpcpb::BatchRollbackRequest,
+            9 => kvrpcpb::ScanLockRequest,
+            10 => kvrpcpb::ResolveLockRequest,
+            11 => kvrpcpb::GcRequest,
+            12 => kvrpcpb::DeleteRangeRequest,
+            13 => kvrpcpb::RawGetRequest,
+            14 => kvrpcpb::RawBatchGetRequest,
+            15 => kvrpcpb::RawPutRequest,
+            16 => kvrpcpb::RawBatchPutRequest,
+            17 => kvrpcpb::RawDeleteRequest,
+            18 => kvrpcpb::RawBatchDeleteRequest,
+            19 => kvrpcpb::RawScanRequest,
+            20 => kvrpcpb::RawDeleteRangeRequest,
+            22 => coprocessor::Request,
+            23 => kvrpcpb::PessimisticLockRequest,
+            24 => kvrpcpb::PessimisticRollbackRequest,
+            25 => kvrpcpb::CheckTxnStatusRequest,
+            26 => kvrpcpb::TxnHeartBeatRequest,
+            33 => kvrpcpb::CheckSecondaryLocksRequest,
+            35 => kvrpcpb::FlashbackToVersionRequest,
+            36 => kvrpcpb::PrepareFlashbackToVersionRequest,
+            37 => kvrpcpb::FlushRequest,
+            38 => kvrpcpb::BufferBatchGetRequest
+        );
+        macro_rules! plain {
+            ($($tag:literal => $type:ty),+ $(,)?) => {
+                $(if let Some(request) = any.downcast_ref::<$type>() {
+                    return Some(EncodedBatchCommand { framed: encode_element($tag, request), store_id: 0 });
+                })+
+            };
+        }
+        plain!(
+            255 => tikvpb::BatchCommandsEmptyRequest,
+            39 => kvrpcpb::GetHealthFeedbackRequest,
+            40 => kvrpcpb::BroadcastTxnStatusRequest
+        );
+        None
+    }
+}
+
+/// The repeated-field bytes of the `Request` element whose `cmd` is field
+/// `tag` holding `message`.
+fn encode_element<M: prost::Message>(tag: u32, message: &M) -> Vec<u8> {
+    use prost::encoding::{encode_key, encode_varint, encoded_len_varint, key_len, WireType};
+    let payload_len = message.encoded_len();
+    let element_len = key_len(tag) + encoded_len_varint(payload_len as u64) + payload_len;
+    let mut framed =
+        Vec::with_capacity(key_len(1) + encoded_len_varint(element_len as u64) + element_len);
+    encode_key(1, WireType::LengthDelimited, &mut framed);
+    encode_varint(element_len as u64, &mut framed);
+    encode_key(tag, WireType::LengthDelimited, &mut framed);
+    encode_varint(payload_len as u64, &mut framed);
+    message.encode_raw(&mut framed);
+    framed
+}
+
+/// [`encode_element`] of a request whose `context` (field 1) TiKV receives
+/// with the resource-control `patch` and the default request origin applied.
+/// A context they leave unchanged is written as the request holds it; a
+/// changed one is the request's only context: the context alone is copied
+/// and patched, written as field 1, and followed by the request's own
+/// encoding without its context field (TiKV's rust-protobuf replaces a
+/// repeated singular message rather than merging it, so a second context
+/// field would lose the first). When the request's encoding does not start
+/// with its context field, `owned` makes the patched copy and it is encoded.
+fn encode_contextual<M: prost::Message>(
+    tag: u32,
+    request: &M,
+    context: Option<&kvrpcpb::Context>,
+    patch: Option<&super::ResourceControlPatch>,
+    owned: impl FnOnce(&M, Option<&super::ResourceControlPatch>) -> M,
+) -> EncodedBatchCommand {
+    use prost::encoding::{encode_key, encode_varint, encoded_len_varint, key_len, WireType};
+    let store_id = context
+        .and_then(|context| context.peer.as_ref())
+        .map_or(0, |peer| peer.store_id);
+    let origin_unset = |context: &kvrpcpb::Context| {
+        context.request_origin == kvrpcpb::RequestOrigin::Unknown as i32
+            && super::request::get_default_request_origin() != kvrpcpb::RequestOrigin::Unknown
+    };
+    let rewrite = patch.is_some() || context.is_none_or(origin_unset);
+    if !rewrite {
+        return EncodedBatchCommand { framed: encode_element(tag, request), store_id };
+    }
+    let mut sent = context.cloned().unwrap_or_default();
+    if let Some(patch) = patch {
+        let resource_control = sent
+            .resource_control_context
+            .get_or_insert_with(kvrpcpb::ResourceControlContext::default);
+        resource_control.penalty = patch.penalty.clone().map(Box::new);
+        if resource_control.override_priority == 0 {
+            resource_control.override_priority = patch.priority;
+        }
+    }
+    super::request::fill_default_request_origin(&mut sent);
+    let old_context_len = context.map_or(0, prost::Message::encoded_len);
+    let old_field_len = context.map_or(0, |_| {
+        key_len(1) + encoded_len_varint(old_context_len as u64) + old_context_len
+    });
+    let full_len = request.encoded_len();
+    let new_field_len = prost::encoding::message::encoded_len(1, &sent);
+    let payload_len = new_field_len + full_len - old_field_len;
+    let element_len = key_len(tag) + encoded_len_varint(payload_len as u64) + payload_len;
+    let mut framed = Vec::with_capacity(
+        key_len(1) + encoded_len_varint(element_len as u64) + element_len + old_field_len,
+    );
+    encode_key(1, WireType::LengthDelimited, &mut framed);
+    encode_varint(element_len as u64, &mut framed);
+    encode_key(tag, WireType::LengthDelimited, &mut framed);
+    encode_varint(payload_len as u64, &mut framed);
+    prost::encoding::message::encode(1, &sent, &mut framed);
+    let start = framed.len();
+    request.encode_raw(&mut framed);
+    if context.is_some() {
+        // Field 1, length-delimited, is the single key byte 0x0a.
+        let mut written = &framed[start..];
+        let leads_with_context = written.first() == Some(&0x0a) && {
+            written = &written[1..];
+            prost::encoding::decode_varint(&mut written).ok() == Some(old_context_len as u64)
+        };
+        if !leads_with_context {
+            return EncodedBatchCommand {
+                framed: encode_element(tag, &owned(request, patch)),
+                store_id,
+            };
+        }
+        framed.drain(start..start + old_field_len);
+    }
+    EncodedBatchCommand { framed, store_id }
 }

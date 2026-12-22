@@ -22,6 +22,7 @@ struct LoginStorage(Weak<Domain>);
 
 /// Go's login-failure accounting (`FAILED_LOGIN_ATTEMPTS` / `PASSWORD_LOCK_TIME`), run on the domain's internal sessions.
 pub trait DomainLoginPolicy {
+    /// Lets `users` record login failures through this domain's sessions.
     fn attach_login_storage(self: &Arc<Self>, users: &ConfiguredUserStore);
 }
 

@@ -244,7 +244,7 @@ fn add_column_after_an_expression_index_reads_as_contiguous() {
 #[test]
 fn a_hidden_column_between_visible_ones_keeps_every_write_in_place() {
     let mut session = Session::new();
-    let mut run = |session: &mut Session, sql: &str| {
+    let run = |session: &mut Session, sql: &str| {
         session.run(sql).unwrap_or_else(|error| {
             panic!("{sql}: {}", error.to_mysql_error().message)
         });

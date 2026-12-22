@@ -36,6 +36,11 @@ impl Expr {
     pub(crate) fn format_into(&self, out: &mut String) {
         match self {
             Self::Column(path) => push_name_path(out, path),
+            // Go `TableNameExpr.Format`: the lowercase names, quoted.
+            Self::TableName(path) => {
+                let lower: Vec<String> = path.iter().map(|part| identifier_to_lower(part.as_str())).collect();
+                push_name_path(out, &lower);
+            }
             Self::ParamMarker { .. } => panic!("Format is not implemented for parameter markers"),
             Self::Int(value) => out.push_str(&normalize_int(value)),
             Self::Decimal(value) => out.push_str(&normalize_decimal(value)),
@@ -375,6 +380,8 @@ impl Expr {
     pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
         match self {
             Expr::Column(path) => restore_path_with_context(path, out, context),
+            // Go `TableNameExpr.Restore` -> `TableName.Restore`.
+            Expr::TableName(path) => push_name_path(out, path),
             Expr::ParamMarker { .. } => out.push('?'),
             // Integer literals restore as their decimal value, so leading
             // zeros are dropped (`0000` -> `0`, `01` -> `1`).
@@ -558,8 +565,15 @@ impl Expr {
                     return;
                 }
                 // Go `FuncCallExpr.Restore`: `WriteKeyWord(FnName.O)`, which
-                // changes the case only under a keyword-case flag.
-                out.push_str(&write_key_word(context, name));
+                // changes the case only under a keyword-case flag. "The
+                // keyword syntax [of SETVAL] requires a table name and a
+                // numeric literal. Generic calls must stay quoted when
+                // restoring view definitions."
+                if name.eq_ignore_ascii_case("setval") && !matches!(args.first(), None | Some(Expr::TableName(_))) {
+                    out.push_str(&back_quote(name));
+                } else {
+                    out.push_str(&write_key_word(context, name));
+                }
                 out.push('(');
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {

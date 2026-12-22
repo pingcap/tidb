@@ -40,7 +40,7 @@ pub fn set_advisor_hypo_index(
         ));
     };
     // Go: each column's offset in `tInfo.Cols()`, the public columns.
-    let public = table.meta().read().cols();
+    let public = table.read_meta().cols();
     let mut parts = Vec::with_capacity(columns.len());
     for column in columns {
         let Some(offset) = public

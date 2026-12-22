@@ -186,8 +186,7 @@ fn flag() {
         Expr::ParamMarker {
             offset: 0,
             order: 0,
-            in_execute: false,
-            value: None,
+            state: tidb_ast::ParamSlot::default(),
             projection_offset: 0,
         },
     );

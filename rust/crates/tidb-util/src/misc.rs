@@ -85,7 +85,9 @@ pub trait SequenceTable: std::fmt::Debug + Send + Sync {
 /// Go `util.GetSequenceByName` over a statement's infoschema: the
 /// sequences its `NEXTVAL` / `LASTVAL` / `SETVAL` resolve by name.
 pub trait SequenceSchema: std::fmt::Debug + Send + Sync {
-    /// The session's current database, lowercase: the schema of a bare name.
+    /// The session's current database as the session holds it: the schema
+    /// of a bare name, lowercased where a name is resolved (Go
+    /// `strings.ToLower(ctx.CurrentDB())` in the sequence builtins).
     fn current_db(&self) -> &str;
 
     /// Go `infoschema.GetSequenceByName`: the sequence `schema.sequence`
@@ -115,7 +117,7 @@ impl dyn SequenceSchema + '_ {
     pub fn key<S: AsRef<str>>(&self, path: &[S]) -> (String, String) {
         use tidb_hack::GoToLower;
         match path {
-            [name] => (self.current_db().to_string(), name.go_to_lower()),
+            [name] => (self.current_db().go_to_lower(), name.go_to_lower()),
             [database, name] => (database.go_to_lower(), name.go_to_lower()),
             [] => (String::new(), String::new()),
             [leading @ .., name] => (
@@ -271,7 +273,6 @@ fn column_is_handle(column: &ColumnInfo, pk_is_handle: bool) -> bool {
         || column.id == tidb_model::column::EXTRA_HANDLE_ID
 }
 
-#[inline]
 fn column_proto_fields(c: &ColumnInfo, for_index: bool, is_tiflash_store: bool) -> tipb::ColumnInfo {
     let field_type = &c.field_type;
     let code = if for_index {
@@ -558,9 +559,7 @@ fn try_encode_short_column_labels(
     }
 }
 
-#[inline]
 fn copy_short_label(output: &mut [u8], bytes: &[u8]) {
-    #[inline]
     fn copy_ends<const WIDTH: usize>(output: &mut [u8], bytes: &[u8]) {
         *output.first_chunk_mut::<WIDTH>().expect("label width") =
             *bytes.first_chunk::<WIDTH>().expect("label width");

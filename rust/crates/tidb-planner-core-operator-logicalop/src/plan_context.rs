@@ -319,6 +319,11 @@ pub trait UsedStatsRecorder {
 /// PlanError))` is the by-value form of the same guarantee, and rules are
 /// required to return a STRUCTURALLY VALID plan on that arm — the tree as it
 /// stood when the failure was recorded, fully rebuilt, never a fragment.
+///
+/// Go's `logicalOptimize` itself returns `nil, err` on a rule error, and so
+/// do its callers here: a rule whose body consumes the tree may hand back
+/// [`LogicalPlan::rule_error_placeholder`] instead of copying the whole plan
+/// up front to have something to return.
 pub trait LogicalOptRule {
     /// Go `Optimize(ctx, lp) (base.LogicalPlan, bool, error)`. The `bool` is
     /// Go's `planChanged`.
@@ -427,7 +432,7 @@ pub fn conds_to_table_dual(
     let make_dual = || {
         let mut base = BaseLogicalPlan::new(ctx.allocator, "TableDual", query_block_offset);
         base.base.set_schema(schema.cloned());
-        Some(LogicalPlan::TableDual(LogicalTableDual::new(base, 0)))
+        Some(LogicalPlan::TableDual(Box::new(LogicalTableDual::new(base, 0))))
     };
     if conds.iter().any(is_const_null) {
         return if over_optimized { None } else { make_dual() };
@@ -477,7 +482,7 @@ pub fn add_selection(
         return dual;
     }
     let base = BaseLogicalPlan::new(ctx.allocator, "Selection", query_block_offset);
-    let mut selection = LogicalPlan::Selection(LogicalSelection::new(base, conditions));
+    let mut selection = LogicalPlan::Selection(Box::new(LogicalSelection::new(base, conditions)));
     selection.set_children(vec![child]);
     selection
 }

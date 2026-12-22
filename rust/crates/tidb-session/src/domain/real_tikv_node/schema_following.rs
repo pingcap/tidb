@@ -134,6 +134,43 @@ pub(crate) fn current_stats_targets(catalog: &InfoCache) -> Result<Vec<tidb_stat
     stats_targets(&current)
 }
 
+/// [`current_stats_targets`] reused while the published catalog is at the
+/// same schema version: the targets are a function of the schema, so a
+/// reload pass between DDLs reads no table metadata. Go's
+/// `StatsCacheImpl.Update` reads only the in-memory infoschema too.
+///
+/// Keyed by the versions, not the image's address: an infoschema V2 reader
+/// gets its own image (its own table pins) on every
+/// [`InfoCache::get_latest`], so an address key missed on every pass and
+/// re-read every table's metadata each statistics lease.
+#[derive(Default)]
+pub(crate) struct StatsTargetsMemo {
+    version: Option<(u64, i64)>,
+    targets: Arc<Vec<tidb_stats_handle_syncload::real_tikv_stats::StatsTarget>>,
+}
+
+impl StatsTargetsMemo {
+    pub(crate) fn get(
+        &mut self,
+        catalog: &InfoCache,
+    ) -> Result<Arc<Vec<tidb_stats_handle_syncload::real_tikv_stats::StatsTarget>>, String> {
+        self.get_for(&catalog.get_latest())
+    }
+
+    /// [`Self::get`] for the catalog image `current`.
+    fn get_for(
+        &mut self,
+        current: &SessionExtendedInfoSchema,
+    ) -> Result<Arc<Vec<tidb_stats_handle_syncload::real_tikv_stats::StatsTarget>>, String> {
+        let version = (current.schema_version(), current.schema_meta_version());
+        if self.version != Some(version) {
+            self.targets = Arc::new(stats_targets(current)?);
+            self.version = Some(version);
+        }
+        Ok(Arc::clone(&self.targets))
+    }
+}
+
 /// Go starts `loadStatsWorker` for a zero lease using its three-second
 /// fallback, but returns from `UpdateTableStatsLoop` before starting
 /// `asyncLoadHistogram`. Only a positive lease owns that second ticker.
@@ -200,8 +237,10 @@ pub fn spawn_node_stats(
         let async_pool = Arc::clone(&session_pool);
         let (loader, init) = AsyncStatsLoader::spawn_waiting_for_init(
             async_interval,
-            Box::new(move || {
-                let targets = match current_stats_targets(&async_catalog) {
+            Box::new({
+                let mut memo = StatsTargetsMemo::default();
+                move || {
+                let targets = match memo.get(&async_catalog) {
                     Ok(targets) => targets,
                     Err(error) => {
                         tidb_stats_handle_logutil::stats_err_verbose_sample_logger().warn("Load histograms failed", &[crate::domain::zap_error(error)]);
@@ -220,7 +259,7 @@ pub fn spawn_node_stats(
                     tidb_stats_handle_logutil::stats_err_verbose_sample_logger()
                         .warn("Load histograms failed", &[crate::domain::zap_error(error)]);
                 }
-            }),
+            }}),
         )?;
         (loader, Some(init))
     } else {
@@ -231,9 +270,11 @@ pub fn spawn_node_stats(
     let reloader = StatsReloader::spawn_with_initial_pass_notify(
         Arc::clone(&shared),
         reload_interval,
-        Box::new(move || {
+        Box::new({
+        let mut memo = StatsTargetsMemo::default();
+        move || {
             let shared = &published;
-            let targets = current_stats_targets(&update_catalog)?;
+            let targets = memo.get(&update_catalog)?;
             if first_pass {
                 first_pass = false;
                 // Go `Domain.initStats`' log lines.
@@ -306,7 +347,7 @@ pub fn spawn_node_stats(
                 Ok(false) => Ok(StatsReloadReadResult::Unchanged),
                 Err(error) => Err(error.to_string()),
             }
-        }),
+        }}),
         async_init,
     )?;
     Ok((reloader, async_loader))
@@ -326,7 +367,7 @@ pub fn spawn_node_stats(
 pub fn spawn_catalog_reloader<S>(
     startup: SessionExtendedInfoSchema,
     startup_lease_grant_ts: u64,
-    transaction_opener: RealOptimisticTransactionOpener<S>,
+    transaction_opener: TikvStorage<S>,
     schema_lease: Duration,
     row_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds>,
 ) -> Result<(Arc<InfoCache>, Syncer, Arc<SchemaValidator>), CatalogReloadError>
@@ -441,6 +482,44 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(22, vec![202])]
         );
+    }
+
+    /// A reload pass reuses the targets while the published image is the
+    /// same one, and a DDL publication still reaches the next pass (the
+    /// memo must not keep the first image's targets).
+    #[test]
+    fn statistics_reload_targets_memo_follows_the_published_image() {
+        let shared = InfoCache::new(catalog(11, 101));
+        let mut memo = StatsTargetsMemo::default();
+        let first = memo.get(&shared).unwrap();
+        assert!(Arc::ptr_eq(&first, &memo.get(&shared).unwrap()));
+        assert_eq!(first.iter().map(|target| target.physical_id).collect::<Vec<_>>(), [11]);
+
+        shared.upsert(catalog(22, 202));
+        let next = memo.get(&shared).unwrap();
+        assert!(!Arc::ptr_eq(&first, &next));
+        assert_eq!(
+            next.iter()
+                .map(|target| (target.physical_id, target.column_types.keys().copied().collect::<Vec<_>>()))
+                .collect::<Vec<_>>(),
+            [(22, vec![202])]
+        );
+    }
+
+    /// An infoschema V2 reader gets its own image of the same schema on
+    /// every `get_latest`; the memo still reuses the targets until the
+    /// schema version moves (an address key re-read every table each lease).
+    #[test]
+    fn statistics_reload_targets_memo_reuses_targets_across_images_of_one_version() {
+        let schema = catalog(11, 101);
+        let mut memo = StatsTargetsMemo::default();
+        // Two images alive at once, at two addresses (as two readers hold).
+        let (one, other) = (Box::new(schema.clone()), Box::new(schema.clone()));
+        let first = memo.get_for(&one).unwrap();
+        let again = memo.get_for(&other).unwrap();
+        assert!(Arc::ptr_eq(&first, &again), "a second image of the same version re-read the targets");
+        let next = memo.get_for(&catalog(22, 202)).unwrap();
+        assert_eq!(next.iter().map(|target| target.physical_id).collect::<Vec<_>>(), [22]);
     }
 
     #[test]

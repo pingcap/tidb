@@ -107,12 +107,12 @@ fn source_histcoll_stable_order_and_early_stop_match() {
     let column_ids: Vec<i64> = coll
         .stable_columns()
         .iter()
-        .map(|column| column.read().unwrap().histogram.id)
+        .map(|column| column.histogram.id)
         .collect();
     let index_ids: Vec<i64> = coll
         .stable_indices()
         .iter()
-        .map(|index| index.read().unwrap().histogram.id)
+        .map(|index| index.histogram.id)
         .collect();
     assert_eq!(column_ids, [2, 5, 9]);
     assert_eq!(index_ids, [2, 5, 9]);
@@ -160,19 +160,11 @@ fn test_copy_as_preserves_all_five_go_intents() {
     let copied = original.copy_as(CopyIntent::AllDataWritable);
     copied
         .hist_coll
-        .get_column(2)
-        .unwrap()
-        .write()
-        .unwrap()
-        .histogram
-        .buckets[0]
-        .count = 999;
+        .update_column(2, |column| column.histogram.buckets[0].count = 999);
     assert_eq!(
         original
             .hist_coll
             .get_column(2)
-            .unwrap()
-            .read()
             .unwrap()
             .histogram
             .buckets[0]
@@ -196,20 +188,16 @@ fn source_delete_updates_data_and_existence_maps() {
 #[test]
 fn source_table_memory_aggregates_components_and_tracking() {
     let table = table();
-    {
-        let column = table.hist_coll.get_column(2).unwrap();
-        let mut column = column.write().unwrap();
+    table.hist_coll.update_column(2, |column| {
         let mut top_n = TopN::new(1);
         top_n.append(&[1], 1);
         column.top_n = Some(top_n);
-    }
-    {
-        let index = table.hist_coll.get_index(3).unwrap();
-        let mut index = index.write().unwrap();
+    });
+    table.hist_coll.update_index(3, |index| {
         let mut top_n = TopN::new(1);
         top_n.append(&[2], 1);
         index.top_n = Some(top_n);
-    }
+    });
 
     let usage = table.memory_usage();
     assert_eq!(usage.table_id, 1);
@@ -309,7 +297,6 @@ fn source_pseudo_table_filters_schema_and_optionally_fills_histograms() {
     assert_eq!(filled.hist_coll.column_count(), 1);
     assert_eq!(filled.hist_coll.index_count(), 1);
     let pk = filled.hist_coll.get_column(1).unwrap();
-    let pk = pk.read().unwrap();
     assert!(pk.is_handle);
     assert_eq!(pk.physical_id, 42);
     assert_eq!(pk.histogram.id, 1);
@@ -317,8 +304,6 @@ fn source_pseudo_table_filters_schema_and_optionally_fills_histograms() {
         filled
             .hist_coll
             .get_index(4)
-            .unwrap()
-            .read()
             .unwrap()
             .physical_id,
         42
@@ -400,24 +385,12 @@ fn source_get_stats_info_preserves_alias_or_deep_copy_contract() {
     assert!(table.stats_info(999, false, false).is_none());
     assert!(table.stats_info(999, true, true).is_none());
 
+    // Go `needCopy == false`: the cache item itself.
     let shared = table.stats_info(2, false, false).unwrap();
-    shared.with_components_mut(|histogram, cmsketch, top_n, fm_sketch| {
-        histogram.ndv = 55;
-        *cmsketch = None;
-        *top_n = None;
-        *fm_sketch = None;
-    });
-    assert_eq!(
-        table
-            .hist_coll
-            .get_column(2)
-            .unwrap()
-            .read()
-            .unwrap()
-            .histogram
-            .ndv,
-        55
-    );
+    let tidb_stats::StatsInfo::SharedColumn(alias) = &shared else {
+        panic!("an uncopied stats info aliases the cache item");
+    };
+    assert!(std::sync::Arc::ptr_eq(alias, &table.hist_coll.get_column(2).unwrap()));
 
     let copied = table.stats_info(3, true, true).unwrap();
     copied.with_components_mut(|histogram, _, _, _| histogram.ndv = 77);
@@ -426,8 +399,6 @@ fn source_get_stats_info_preserves_alias_or_deep_copy_contract() {
         table
             .hist_coll
             .get_index(3)
-            .unwrap()
-            .read()
             .unwrap()
             .histogram
             .ndv,
@@ -485,12 +456,10 @@ fn source_bootstrap_pre_scalar_and_drop_evicted_match() {
     coll.set_column(1, col);
     coll.set_index(1, index(1, 2, false, StatsLoadedStatus::all_evicted()));
     coll.set_all_indices_full_load_for_bootstrap();
-    assert!(coll.get_index(1).unwrap().read().unwrap().is_full_load());
+    assert!(coll.get_index(1).unwrap().is_full_load());
     coll.calculate_pre_scalar_counts();
     assert_eq!(
         coll.get_column(1)
-            .unwrap()
-            .read()
             .unwrap()
             .histogram
             .buckets[1]
@@ -499,7 +468,7 @@ fn source_bootstrap_pre_scalar_and_drop_evicted_match() {
     );
     coll.drop_evicted();
     let col = coll.get_column(1).unwrap();
-    assert_eq!(col.read().unwrap().evicted_status(), ALL_EVICTED);
+    assert_eq!(col.evicted_status(), ALL_EVICTED);
 }
 
 #[test]
@@ -522,11 +491,7 @@ fn source_load_needed_truth_tables_match() {
 
     table
         .hist_coll
-        .get_column(2)
-        .unwrap()
-        .write()
-        .unwrap()
-        .stats_loaded_status = StatsLoadedStatus::all_evicted();
+        .update_column(2, |column| column.stats_loaded_status = StatsLoadedStatus::all_evicted());
     assert!(table.column_load_needed(2, true).1);
     assert!(!table.column_load_needed(2, false).1);
 
@@ -540,11 +505,7 @@ fn source_load_needed_truth_tables_match() {
     assert!(table.index_load_needed(30).1);
     table
         .hist_coll
-        .get_index(3)
-        .unwrap()
-        .write()
-        .unwrap()
-        .stats_loaded_status = StatsLoadedStatus::all_evicted();
+        .update_index(3, |index| index.stats_loaded_status = StatsLoadedStatus::all_evicted());
     assert!(table.index_load_needed(3).1);
 }
 
@@ -579,16 +540,12 @@ fn source_health_outdated_analysis_and_mv_scaling_match() {
         table
             .index_starting_with_column("c3")
             .unwrap()
-            .read()
-            .unwrap()
             .item_id(),
         3
     );
     assert_eq!(
         table
             .column_by_name("c2")
-            .unwrap()
-            .read()
             .unwrap()
             .item_id(),
         2

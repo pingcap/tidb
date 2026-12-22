@@ -76,6 +76,8 @@
 //! physical receipt; it must not re-enumerate access, join, or aggregation
 //! alternatives. EXPLAIN derives metadata from the same physical tree.
 
+#![recursion_limit = "256"]
+
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
@@ -133,6 +135,7 @@ pub mod plan_builder;
 mod masking_policy_expr_cache;
 mod masking_policy_projection;
 mod masking_policy_restrict;
+pub use masking_policy_restrict::can_read_unmasked_column;
 pub mod plan_cache_lru;
 pub mod plan_cache;
 pub mod plan_cache_instance;

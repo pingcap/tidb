@@ -470,7 +470,7 @@ impl RpcWorker {
                                 reply,
                             } => {
                                 let mut client = client.clone();
-                                tokio::spawn(async move {
+                                crate::go::spawn(async move {
                                     let result = Walker::new(filter, settings, fetch_errors)
                                         .walk(&mut client)
                                         .await;

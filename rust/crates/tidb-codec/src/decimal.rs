@@ -111,7 +111,6 @@ pub fn decode_decimal(input: &[u8]) -> Result<(&[u8], Decimal, u8, u8), CodecErr
 }
 
 /// Decodes a framed decimal in the same representation Go appends to chunks.
-#[inline]
 pub(crate) fn decode_packed_decimal(input: &[u8]) -> Result<(&[u8], MyDecimal, u8), CodecError> {
     let (payload, precision, scale) = decimal_header(input)?;
     let (value, consumed, warning) =
@@ -126,7 +125,6 @@ pub(crate) fn decode_packed_decimal(input: &[u8]) -> Result<(&[u8], MyDecimal, u
 }
 
 /// The prologue of Go `DecodeDecimal`, which both decoders share.
-#[inline]
 fn decimal_header(input: &[u8]) -> Result<(&[u8], u8, u8), CodecError> {
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/util/codec/errorInDecodeDecimal").is_some_and(|value| value.bool()) {
         return Err(CodecError::InvalidEncoding("gofail error"));

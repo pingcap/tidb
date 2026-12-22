@@ -9,7 +9,7 @@
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use async_trait::async_trait;
-use rand::Rng;
+use rand::RngExt;
 
 use super::dispatcher::{TsoDispatcher, TsoServiceProvider};
 use super::request::Request;
@@ -160,6 +160,7 @@ impl Cli {
         self.core.schedule_update_tso_connection_ctxs();
     }
 
+    #[cfg(test)]
     /// Go `getLeaderURL`.
     pub(crate) fn leader_url(&self) -> String {
         self.core.leader_url()
@@ -254,11 +255,6 @@ impl Cli {
     }
 
     #[cfg(test)]
-    pub(crate) fn dispatcher_for_test(&self) -> Option<Arc<TsoDispatcher>> {
-        self.dispatcher.get().cloned()
-    }
-
-    #[cfg(test)]
     pub(crate) fn connection_urls_for_test(&self) -> Vec<String> {
         self.core.con_ctx_mgr.urls()
     }
@@ -286,7 +282,7 @@ where
         let mut last: Option<(Arc<Cli>, Option<Error>)> = None;
         for attempt in 0..DISPATCH_RETRY_COUNT {
             if attempt > 0 {
-                tokio::time::sleep(DISPATCH_RETRY_DELAY).await;
+                crate::go::transport::sleep(DISPATCH_RETRY_DELAY).await;
             }
             // The client may be created or switched meanwhile.
             let Some(client) = current() else {
@@ -376,7 +372,7 @@ impl CliCore {
     }
 
     /// Go `getTSOLeaderClientConn`.
-    async fn get_tso_leader_client_conn(&self) -> (Option<tonic::transport::Channel>, String) {
+    async fn get_tso_leader_client_conn(&self) -> (Option<crate::go::transport::Channel>, String) {
         let url = self.leader_url();
         if url.is_empty() {
             log::error!("[tso] the tso leader should exist");
@@ -395,20 +391,20 @@ impl CliCore {
         }
     }
 
-    async fn health_serving(&self, channel: tonic::transport::Channel) -> bool {
+    async fn health_serving(&self, channel: crate::go::transport::Channel) -> bool {
         crate::pd::service_discovery::health_check(channel, self.timeout)
             .await
             .is_ok_and(|status| status == HEALTH_SERVING)
     }
 
     /// Go `backupClientConn`: a random healthy backup endpoint.
-    async fn backup_client_conn(&self) -> Option<(tonic::transport::Channel, String)> {
+    async fn backup_client_conn(&self) -> Option<(crate::go::transport::Channel, String)> {
         let urls = self.svc_discovery.get_backup_urls();
         if urls.is_empty() {
             return None;
         }
         for _ in 0..urls.len() {
-            let url = urls[rand::thread_rng().gen_range(0..urls.len())].clone();
+            let url = urls[rand::rng().random_range(0..urls.len())].clone();
             let Ok(channel) = self.svc_discovery.get_or_create_grpc_conn(&url).await else {
                 continue;
             };
@@ -437,13 +433,13 @@ impl CliCore {
     async fn connection_ctxs_updater(self: Arc<Self>) {
         log::info!("[tso] start tso connection contexts updater");
         let ctx = self.ctx.child();
-        let mut ticker: Option<tokio::time::Interval> = None;
+        let mut ticker: Option<crate::go::Interval> = None;
         let new_ticker = || {
-            let mut ticker = tokio::time::interval_at(
+            let mut ticker = crate::go::interval_at(
                 tokio::time::Instant::now() + MEMBER_UPDATE_INTERVAL,
                 MEMBER_UPDATE_INTERVAL,
             );
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.set_missed_tick_behavior(crate::go::MissedTick::Skip);
             ticker
         };
         if self.option.get_enable_tso_follower_proxy() {
@@ -503,7 +499,7 @@ impl CliCore {
                             None => Ok(()),
                         };
                     }
-                    _ = tokio::time::sleep(RETRY_INTERVAL) => {}
+                    _ = crate::go::transport::sleep(RETRY_INTERVAL) => {}
                 }
             }
             self.svc_discovery.schedule_check_member_changed();
@@ -649,7 +645,7 @@ impl CliCore {
             }
             tokio::select! {
                 _ = ctx.cancelled() => break,
-                _ = tokio::time::sleep(CHECK_LEADER_INTERVAL) => {
+                _ = crate::go::transport::sleep(CHECK_LEADER_INTERVAL) => {
                     (channel, current) = self.get_tso_leader_client_conn().await;
                 }
             }

@@ -158,6 +158,7 @@ pub struct SharedHashTableSlots {
 }
 
 impl SharedHashTableSlots {
+    /// The bucket array as a borrowed view.
     pub fn as_slots(&self) -> HashTableSlots<'_> {
         HashTableSlots {
             slots: &self.slots,
@@ -266,6 +267,7 @@ impl HashTableSlots<'_> {
         self.build_segments_with_mode(segments, tag_helper, true);
     }
 
+    /// [`Self::build_segments`], linking rows with atomics when `concurrent`.
     pub fn build_segments_with_mode(
         &self,
         segments: &mut [RowTableSegment],
@@ -362,6 +364,7 @@ impl SubTable {
         }
     }
 
+    /// The sub-table's bucket array, shared.
     pub fn shared_slots(&self) -> SharedHashTableSlots {
         SharedHashTableSlots {
             slots: Arc::clone(&self.hash_table),
@@ -602,14 +605,6 @@ impl HashTableV2 {
     pub fn mark_build_row_matched(&self, address: usize) {
         let (segment, row) = self.row_location(address);
         segment.mark_row_used(row);
-    }
-
-    /// Reports whether a build row has already been matched.
-    #[must_use]
-    #[inline]
-    pub fn is_build_row_matched(&self, address: usize) -> bool {
-        let (segment, row) = self.row_location(address);
-        segment.is_row_used(row)
     }
 
     /// `getPartitionMemoryUsage`, zero for a partition that was never built.

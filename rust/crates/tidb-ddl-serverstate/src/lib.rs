@@ -617,9 +617,8 @@ impl Syncer for EtcdSyncer {
         let path = self.path.clone();
         let context = context.clone();
         let watcher_slot = Arc::clone(&self.watcher);
-        let _ = std::thread::Builder::new()
-            .name("ddl-state-rewatch".to_owned())
-            .spawn(move || {
+        let _ = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+            .name("ddl-state-rewatch".to_owned()), move || {
                 let watcher = Self::make_watch(&client, path, context);
                 if let Ok(watcher) = watcher {
                     *watcher_slot

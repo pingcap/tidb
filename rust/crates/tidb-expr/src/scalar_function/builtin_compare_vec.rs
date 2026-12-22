@@ -419,7 +419,6 @@ impl<'a> PackedValues<'a> {
         }
     }
 
-    #[inline]
     fn compare(self, other: Self, left: usize, right: usize, collator: Collator) -> Ordering {
         use crate::coerce::{Integer, integer_cmp};
         let integer = |cell, unsigned| {
@@ -463,7 +462,6 @@ impl<'a> PackedValues<'a> {
 
 /// Go cmp.Compare orders NaN before every numeric value, and equates NaNs
 /// with each other and positive zero with negative zero.
-#[inline]
 fn compare_real(a: f64, b: f64) -> Ordering {
     a.partial_cmp(&b)
         .unwrap_or_else(|| b.is_nan().cmp(&a.is_nan()))
@@ -510,6 +508,7 @@ pub(super) fn in_list(
                 } else {
                     cache.contains(
                         &vec_eval::value(left, physical, domain, first.static_type()),
+                        domain,
                         collator,
                         unsigned,
                     )?

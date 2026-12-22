@@ -136,7 +136,7 @@ impl PeerService {
             tidb_timeutil::TimeZone::Local => SessionTimeZone::Local,
             tidb_timeutil::TimeZone::Named(zone) => SessionTimeZone::Named(zone),
             tidb_timeutil::TimeZone::Fixed { name, offset_secs } => {
-                SessionTimeZone::Fixed { name, offset_secs }
+                SessionTimeZone::Fixed { name: name.into(), offset_secs }
             }
         };
         // Go `core.NewPBPlanBuilder(sctx, is, req.Ranges).Build(executors)`.
@@ -244,9 +244,8 @@ impl PeerService {
     ) -> Result<coprocessor::Response, tonic::Status> {
         let service = self.clone();
         let (respond, response) = tokio::sync::oneshot::channel();
-        std::thread::Builder::new()
-            .name("peer-coprocessor".into())
-            .spawn(move || {
+        tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+            .name("peer-coprocessor".into()), move || {
                 let _ = respond.send(service.handle(request));
             })
             .map_err(|error| tonic::Status::internal(error.to_string()))?;
@@ -363,7 +362,7 @@ mod tests {
     /// A peer coprocessor service on a local port, stopped when dropped.
     struct ServedPeer(
         Option<tokio::sync::oneshot::Sender<()>>,
-        Option<std::thread::JoinHandle<()>>,
+        Option<tidb_goruntime::proc::JoinHandle<()>>,
     );
     impl Drop for ServedPeer {
         fn drop(&mut self) {
@@ -376,7 +375,7 @@ mod tests {
     fn serve_peer<S: tikvpb::tikv_server::Tikv>(service: S) -> (std::net::SocketAddr, ServedPeer) {
         let (ready, receive) = tidb_goruntime::chan::unbounded();
         let (stop, done) = tokio::sync::oneshot::channel();
-        let worker = std::thread::spawn(move || {
+        let worker = tidb_goruntime::go::spawn_os_thread(move || {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -523,7 +522,7 @@ mod tests {
         use tidb_stmtsummary::v2::stmtsummary::{
             global_stmt_summary, set_global_stmt_summary, StmtSummary,
         };
-        let config = tidb_config::config_tree::config::get_global_config();
+        let config = tidb_config::config_tree::config::retain_global_config();
         let previous = global_stmt_summary();
         let summary = StmtSummary::new_stmt_summary_4_test(64);
         set_global_stmt_summary(Some(summary.clone()));
@@ -635,7 +634,7 @@ mod tests {
                     .local_cluster_table_rows(
                         "CLUSTER_TIDB_TRX",
                         Some(&processes),
-                        &SessionTimeZone::utc(),
+                        SessionTimeZone::utc_ref(),
                     )
                     .unwrap();
                 vec![vec![rows[0][4].clone()]]
@@ -1164,7 +1163,7 @@ mod tests {
             .local_cluster_table_rows(
                 "CLUSTER_TIDB_TRX",
                 Some(&processes),
-                &SessionTimeZone::utc(),
+                SessionTimeZone::utc_ref(),
             )
             .unwrap();
         assert_eq!(rows[0][4], Datum::Null);
@@ -1636,7 +1635,7 @@ mod tests {
                 &columns,
                 Some(("diagnostic_alice", "127.0.0.1")),
                 &tidb_sessionctx::StmtContext::for_query(),
-                &SessionTimeZone::utc(),
+                SessionTimeZone::utc_ref(),
                 1,
             )?;
             assert!(rows.warnings.is_empty(), "{:?}", rows.warnings);
@@ -1849,7 +1848,7 @@ mod tests {
                     &columns,
                     Some(("summary_alice", "127.0.0.1")),
                     &tidb_sessionctx::StmtContext::for_query(),
-                    &SessionTimeZone::utc(),
+                    SessionTimeZone::utc_ref(),
                     2,
                 )
                 .unwrap();
@@ -1896,7 +1895,7 @@ mod tests {
                             &[digest, text],
                             None,
                             &tidb_sessionctx::StmtContext::for_query(),
-                            &SessionTimeZone::utc(),
+                            SessionTimeZone::utc_ref(),
                             2,
                             Some(&[value, "00".into()].into_iter().collect()),
                         )
@@ -1975,7 +1974,7 @@ mod tests {
                 &columns,
                 Some(("summary_alice", "127.0.0.1")),
                 &tidb_sessionctx::StmtContext::for_query(),
-                &SessionTimeZone::utc(),
+                SessionTimeZone::utc_ref(),
                 1,
             )
         };
@@ -2045,7 +2044,7 @@ mod tests {
         // publishes tidb_stmt_summary_max_stmt_count's default into the
         // process-global summary, as a new Go domain does.
         let mut session = Session::new();
-        let config = tidb_config::config_tree::config::get_global_config();
+        let config = tidb_config::config_tree::config::retain_global_config();
         let previous = global_stmt_summary();
         let summary = StmtSummary::new_stmt_summary_4_test(1);
         set_global_stmt_summary(Some(summary.clone()));
@@ -2103,7 +2102,7 @@ mod tests {
                 .local_cluster_table_rows(
                     "CLUSTER_STATEMENTS_SUMMARY_EVICTED",
                     None,
-                    &SessionTimeZone::utc()
+                    SessionTimeZone::utc_ref()
                 )
                 .unwrap(),
             Vec::<Vec<Datum>>::new()
@@ -2346,7 +2345,7 @@ mod tests {
                 &columns,
                 Some(("bob", "127.0.0.1")),
                 &context,
-                &SessionTimeZone::utc(),
+                SessionTimeZone::utc_ref(),
                 2,
             )
             .unwrap();
@@ -2366,7 +2365,7 @@ mod tests {
             Some(target.clone()),
         );
         outbound
-            .kill(&[info], global_id, true, &context, &SessionTimeZone::utc())
+            .kill(&[info], global_id, true, &context, SessionTimeZone::utc_ref())
             .unwrap();
         assert_eq!(target.queries.load(Ordering::SeqCst), 2);
         drop(outbound);
@@ -2626,7 +2625,7 @@ mod tests {
         let service = Recorder(inner, captured.clone());
         let (ready, receive) = tidb_goruntime::chan::unbounded();
         let (stop, done) = tokio::sync::oneshot::channel();
-        let worker = std::thread::spawn(move || {
+        let worker = tidb_goruntime::go::spawn_os_thread(move || {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -2650,7 +2649,7 @@ mod tests {
         });
         struct StopPeer(
             Option<tokio::sync::oneshot::Sender<()>>,
-            Option<std::thread::JoinHandle<()>>,
+            Option<tidb_goruntime::proc::JoinHandle<()>>,
         );
         impl Drop for StopPeer {
             fn drop(&mut self) {

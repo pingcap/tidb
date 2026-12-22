@@ -84,7 +84,7 @@ fn discounted_handle_prefix(source: &DataSource, interesting: &HashSet<i64>) -> 
     if source.pk_is_handle() {
         if let Some(col) = source.table_columns.iter().find(|col| {
             col.ret_type
-                .as_ref()
+                .as_deref()
                 .is_some_and(|ty| ty.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY))
         }) {
             key.push(col.id);
@@ -622,9 +622,8 @@ mod tests {
 
     #[test]
     fn effective_key_and_handle_redundancy_share_the_range_layout() {
-        use tidb_ast::CiString;
         use tidb_expr::{
-            constant::Constant, expression::Expression, scalar_function::ScalarFunction,
+            constant::Constant, expression::Expression,
             schema::Schema,
         };
         let mut source = source();
@@ -645,7 +644,7 @@ mod tests {
             .collect();
         std::sync::Arc::make_mut(&mut source.table_columns)[2]
             .ret_type
-            .as_mut()
+            .as_deref_mut()
             .unwrap()
             .add_flags(tidb_datatype::FieldTypeFlags::PRI_KEY);
         source

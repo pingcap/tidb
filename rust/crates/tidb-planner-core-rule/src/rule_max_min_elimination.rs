@@ -135,14 +135,14 @@ fn clone_subplan(ctx: &RuleContext<'_>, plan: &LogicalPlan) -> Option<LogicalPla
         LogicalPlan::Selection(selection) => {
             // Go `cloneSubPlans` indexes `p.Children()[0]` unconditionally.
             let child = clone_subplan(ctx, &selection.base.children()[0])?;
-            let mut cloned = LogicalPlan::Selection(LogicalSelection::new(
+            let mut cloned = LogicalPlan::Selection(Box::new(LogicalSelection::new(
                 BaseLogicalPlan::new(
                     ctx.allocator,
                     LogicalSelection::TYPE,
                     selection.base.base.query_block_offset(),
                 ),
                 selection.conditions.clone(),
-            ));
+            )));
             cloned.set_children(vec![child]);
             Some(cloned)
         }
@@ -191,30 +191,30 @@ fn eliminate_single(
                             "cannot build max/min not-null predicate: {error:?}"
                         ))
                     })?;
-            let mut selection = LogicalPlan::Selection(LogicalSelection::new(
+            let mut selection = LogicalPlan::Selection(Box::new(LogicalSelection::new(
                 BaseLogicalPlan::new(
                     ctx.allocator,
                     LogicalSelection::TYPE,
                     aggregation.base.base.query_block_offset(),
                 ),
                 vec![predicate],
-            ));
+            )));
             selection.set_children(vec![child]);
             child = selection;
         }
-        let mut sort = LogicalPlan::Sort(LogicalSort::new(
+        let mut sort = LogicalPlan::Sort(Box::new(LogicalSort::new(
             BaseLogicalPlan::new(
                 ctx.allocator,
                 LogicalSort::TYPE,
                 aggregation.base.base.query_block_offset(),
             ),
             vec![ByItems::new(argument, function.name() == AGG_FUNC_MAX)],
-        ));
+        )));
         sort.set_children(vec![child]);
         child = sort;
     }
 
-    let mut limit = LogicalPlan::Limit(LogicalLimit::new(
+    let mut limit = LogicalPlan::Limit(Box::new(LogicalLimit::new(
         BaseLogicalPlan::new(
             ctx.allocator,
             LogicalLimit::TYPE,
@@ -222,7 +222,7 @@ fn eliminate_single(
         ),
         0,
         1,
-    ));
+    )));
     limit.set_children(vec![child]);
     aggregation.base.set_children(vec![limit]);
     Ok(aggregation)
@@ -248,7 +248,7 @@ fn split_aggregations(
     let mut split = Vec::with_capacity(aggregation.agg_funcs.len());
     for (offset, function) in aggregation.agg_funcs.iter().enumerate() {
         let output = schema.columns[offset].clone();
-        let mut new_aggregation = LogicalPlan::Aggregation(LogicalAggregation::new(
+        let mut new_aggregation = LogicalPlan::Aggregation(Box::new(LogicalAggregation::new(
             {
                 let mut base = BaseLogicalPlan::new(
                     ctx.allocator,
@@ -261,13 +261,13 @@ fn split_aggregations(
             },
             vec![function.clone()],
             Vec::new(),
-        ));
+        )));
         new_aggregation.set_children(vec![clone_subplan(ctx, child)?]);
         let new_aggregation = new_aggregation.prune_columns(ctx, &[output]).ok()?;
         let LogicalPlan::Aggregation(new_aggregation) = new_aggregation else {
             return None;
         };
-        split.push(new_aggregation);
+        split.push(*new_aggregation);
     }
     Some(split)
 }
@@ -280,13 +280,13 @@ fn compose_by_inner_join(
         .first()
         .expect("compose requires at least one aggregation");
     let query_block_offset = first.base.base.query_block_offset();
-    let mut plan = LogicalPlan::Aggregation(aggregations.remove(0));
+    let mut plan = LogicalPlan::Aggregation(Box::new(aggregations.remove(0)));
     for aggregation in aggregations {
-        let right = LogicalPlan::Aggregation(aggregation);
+        let right = LogicalPlan::Aggregation(Box::new(aggregation));
         let schema = merge_schema(plan.schema(), right.schema());
         let mut base = BaseLogicalPlan::new(ctx.allocator, LogicalJoin::TYPE, query_block_offset);
         base.base.set_schema(schema);
-        let mut join = LogicalPlan::Join(LogicalJoin::new(base, LogicalJoinType::Inner));
+        let mut join = LogicalPlan::Join(Box::new(LogicalJoin::new(base, LogicalJoinType::Inner)));
         join.set_children(vec![plan, right]);
         plan = join;
     }
@@ -325,7 +325,7 @@ fn eliminate(ctx: &RuleContext<'_>, mut plan: LogicalPlan) -> Result<LogicalPlan
         return Ok(LogicalPlan::Aggregation(aggregation));
     }
     if aggregation.agg_funcs.len() == 1 {
-        return eliminate_single(ctx, aggregation).map(LogicalPlan::Aggregation);
+        return eliminate_single(ctx, *aggregation).map(|aggregation| LogicalPlan::Aggregation(Box::new(aggregation)));
     }
     let Some(split) = split_aggregations(ctx, &aggregation) else {
         return Ok(LogicalPlan::Aggregation(aggregation));
@@ -348,10 +348,9 @@ impl LogicalOptRule for MaxMinEliminator {
         ctx: &RuleContext<'_>,
         plan: LogicalPlan,
     ) -> Result<(LogicalPlan, bool), (LogicalPlan, PlanError)> {
-        let recovery = plan.clone();
         eliminate(ctx, plan)
             .map(|plan| (plan, false))
-            .map_err(|error| (recovery, error))
+            .map_err(|error| (LogicalPlan::rule_error_placeholder(), error))
     }
 
     fn name(&self) -> &'static str {
@@ -391,7 +390,7 @@ mod tests {
         let mut base = BaseLogicalPlan::new(allocator, LogicalAggregation::TYPE, 0);
         base.base.set_schema(Some(Schema::new(outputs)));
         let mut plan =
-            LogicalPlan::Aggregation(LogicalAggregation::new(base, functions, Vec::new()));
+            LogicalPlan::Aggregation(Box::new(LogicalAggregation::new(base, functions, Vec::new())));
         if let Some(child) = child {
             plan.set_children(vec![child]);
         }
@@ -401,7 +400,7 @@ mod tests {
     fn max(column: Column) -> AggFuncDesc {
         AggFuncDesc {
             base: BaseFuncDesc {
-                name: AGG_FUNC_MAX.to_owned(),
+                name: AGG_FUNC_MAX.into(),
                 args: vec![Expression::Column(column)],
                 ret_type: FieldType::new(FieldTypeCode::Long),
             },
@@ -483,7 +482,7 @@ mod tests {
             ).unwrap();
         assert!(check_column_can_use_index(
             &test_context(&allocator),
-            &LogicalPlan::DataSource(source.clone()),
+            &LogicalPlan::DataSource(Box::new(source.clone())),
             &handle,
             vec![condition.clone()]
         ));
@@ -502,7 +501,7 @@ mod tests {
         assert!(
             !check_column_can_use_index(
                 &quota_context,
-                &LogicalPlan::DataSource(source.clone()),
+                &LogicalPlan::DataSource(Box::new(source.clone())),
                 &handle,
                 vec![condition.clone()],
             ),
@@ -515,7 +514,7 @@ mod tests {
         assert!(
             !check_column_can_use_index(
                 &test_context(&allocator),
-                &LogicalPlan::DataSource(source.clone()),
+                &LogicalPlan::DataSource(Box::new(source.clone())),
                 &handle,
                 vec![condition.clone()]
             ),
@@ -524,7 +523,7 @@ mod tests {
         source.all_possible_access_paths = vec![index, table];
         assert!(check_column_can_use_index(
             &test_context(&allocator),
-            &LogicalPlan::DataSource(source),
+            &LogicalPlan::DataSource(Box::new(source)),
             &handle,
             vec![condition]
         ));
@@ -549,10 +548,10 @@ mod tests {
         source_base
             .base
             .set_schema(Some(Schema::new(vec![argument.clone()])));
-        let source = LogicalPlan::DataSource(DataSource {
+        let source = LogicalPlan::DataSource(Box::new(DataSource {
             base: source_base,
             ..DataSource::default()
-        });
+        }));
         let plan = aggregation(&allocator, vec![max(argument)], Some(source));
 
         let (plan, changed) = MaxMinEliminator

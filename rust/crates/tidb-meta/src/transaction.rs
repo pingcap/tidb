@@ -229,14 +229,6 @@ impl MemoryTransaction {
         self
     }
 
-    /// Injects a persistent prefix-scan error at a zero-based call.
-    #[must_use]
-    pub fn with_scan_error(mut self, call: usize, message: impl Into<String>) -> Self {
-        self.scan_error = Some((call, message.into()));
-        self.scan_calls = 0;
-        self
-    }
-
     /// Records each Go `RequestSourceInternal`/`InternalTxnMeta` snapshot mark.
     #[must_use]
     pub fn with_internal_meta_mark_counter(

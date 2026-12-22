@@ -56,7 +56,6 @@ use tidb_kv::Key;
 /// assert.
 #[derive(Debug, Default)]
 pub(super) struct MockCluster {
-    pub(super) advisory_locks: tidb_sessionctx::advisory_lock_state::LocalAdvisoryLockService,
     pub(super) committed: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
     /// The committed rows as each publication left them, by commit
     /// timestamp, after the rows before the first one at timestamp 0: what
@@ -348,7 +347,7 @@ impl ClusterSnapshot for MockSnapshot {
         } else if self
             .cluster
             .retry_pessimistic_locks
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
                 remaining.checked_sub(1)
             })
             .is_ok()
@@ -531,7 +530,7 @@ impl ClusterTransactions for MockTransactions {
             cluster: Arc::clone(&self.0),
             // The shortcut's marker, not a timestamp. A statement that took it
             // and then tried to write must fail closed, exactly as
-            // `RealOptimisticTransactionOpener::begin_at` makes it.
+            // `TikvStorage::begin_at` makes it.
             start_ts: u64::MAX,
         }))
     }
@@ -761,7 +760,7 @@ impl OpenClusterTransaction for MockSessionTransaction {
         if self
             .cluster
             .retry_pessimistic_locks
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
                 remaining.checked_sub(1)
             })
             .is_ok()

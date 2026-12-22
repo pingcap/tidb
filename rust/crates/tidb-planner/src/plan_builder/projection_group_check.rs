@@ -37,7 +37,7 @@ pub(super) fn check(
     fields: &[ProjectionField],
     order_by_range: Option<(usize, usize)>,
 ) -> Result<(), PlanError> {
-    let plan = LogicalPlan::Projection(projection.clone());
+    let plan = LogicalPlan::Projection(Box::new(projection.clone()));
     let fds = plan.extract_fd();
     if !fds.has_agg_built {
         return Ok(());

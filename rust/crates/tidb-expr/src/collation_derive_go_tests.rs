@@ -203,8 +203,8 @@ fn collation(
     ExprCollation {
         coer,
         repe,
-        charset: charset.to_owned(),
-        collation: collation.to_owned(),
+        charset: tidb_charset::CharsetName::from(charset),
+        collation: tidb_charset::CharsetName::from(collation),
     }
 }
 

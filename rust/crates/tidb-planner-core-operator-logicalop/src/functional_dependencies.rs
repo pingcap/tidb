@@ -683,7 +683,6 @@ impl LogicalPlan {
 
 #[cfg(test)]
 mod tests {
-    use tidb_ast::CiString;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode, BaseFuncDesc};
     use tidb_expr::column::{Column, CorrelatedColumn};
@@ -720,7 +719,7 @@ mod tests {
     fn aggregate(name: &str, args: Vec<Expression>) -> AggFuncDesc {
         AggFuncDesc {
             base: BaseFuncDesc {
-                name: name.to_owned(),
+                name: name.into(),
                 args,
                 ret_type: FieldType::new(FieldTypeCode::LongLong),
             },
@@ -753,7 +752,7 @@ mod tests {
             .collect();
         source.set_pk_is_handle(true);
         source.base.base.set_schema(Some(schema(ids)));
-        LogicalPlan::DataSource(source)
+        LogicalPlan::DataSource(Box::new(source))
     }
 
     fn keyless_data_source(ids: &[i64]) -> LogicalPlan {
@@ -761,7 +760,7 @@ mod tests {
         source.table_columns = std::sync::Arc::new(ids.iter().copied().map(column).collect());
         source.columns = ids.iter().map(|_| tidb_model::GoShared::new(tidb_model::ColumnInfo::default())).collect();
         source.base.base.set_schema(Some(schema(ids)));
-        LogicalPlan::DataSource(source)
+        LogicalPlan::DataSource(Box::new(source))
     }
 
     fn nullable_unique_source(with_not_null_filter: bool) -> LogicalPlan {
@@ -828,7 +827,7 @@ mod tests {
             )));
         }
         source.base.base.set_schema(Some(schema(&[1, 2, 3])));
-        LogicalPlan::DataSource(source)
+        LogicalPlan::DataSource(Box::new(source))
     }
 
     #[test]
@@ -848,7 +847,7 @@ mod tests {
             ],
         ).unwrap().into_scalar_function().unwrap());
 
-        let fd = LogicalPlan::Join(join).extract_fd();
+        let fd = LogicalPlan::Join(Box::new(join)).extract_fd();
         assert!(fd.closure_of_equivalence(&FastIntSet::new([1])).has(10));
         assert!(fd.in_closure(&FastIntSet::new([10]), &FastIntSet::new([2])));
     }
@@ -875,7 +874,7 @@ mod tests {
             ],
         )));
 
-        let fd = LogicalPlan::Join(join).extract_fd();
+        let fd = LogicalPlan::Join(Box::new(join)).extract_fd();
         assert!(!fd.closure_of_equivalence(&FastIntSet::new([1])).has(10));
         assert!(fd.constant_cols().has(2));
     }
@@ -900,7 +899,7 @@ mod tests {
         projection.base.set_children(vec![child]);
         projection.base.base.set_schema(Some(schema(&[1, 5, 6])));
 
-        let fd = LogicalPlan::Projection(projection).extract_fd();
+        let fd = LogicalPlan::Projection(Box::new(projection)).extract_fd();
         assert!(fd.in_closure(&FastIntSet::new([2]), &FastIntSet::new([5])));
         assert!(fd.in_closure(&FastIntSet::new([1]), &FastIntSet::new([5])));
         assert!(fd.constant_cols().has(6));
@@ -939,7 +938,7 @@ mod tests {
         projection.base.set_children(vec![child]);
         projection.base.base.set_schema(Some(schema(&[5])));
 
-        let fd = LogicalPlan::Projection(projection).extract_fd();
+        let fd = LogicalPlan::Projection(Box::new(projection)).extract_fd();
         assert!(fd.in_closure(&FastIntSet::new([2, 10]), &FastIntSet::new([5])));
         assert!(!fd.in_closure(&FastIntSet::new([2]), &FastIntSet::new([5])));
     }
@@ -1034,7 +1033,7 @@ mod tests {
         aggregation.base.set_children(vec![child]);
         aggregation.base.base.set_schema(Some(schema(&[5, 2])));
 
-        let fd = LogicalPlan::Aggregation(aggregation).extract_fd();
+        let fd = LogicalPlan::Aggregation(Box::new(aggregation)).extract_fd();
         assert_eq!(fd.group_by_cols().to_string(), "(2)");
         assert!(fd.in_closure(&FastIntSet::new([2]), &FastIntSet::new([5])));
         assert!(fd.has_agg_built());
@@ -1061,7 +1060,7 @@ mod tests {
         aggregation.base.set_children(vec![child]);
         aggregation.base.base.set_schema(Some(schema(&[5])));
 
-        let fd = LogicalPlan::Aggregation(aggregation).extract_fd();
+        let fd = LogicalPlan::Aggregation(Box::new(aggregation)).extract_fd();
         let (extended, present) = fd.group_by_cols().next(0);
         assert!(present, "scalar group-by extended column");
         assert!(fd.in_closure(&FastIntSet::new([2, 10]), &FastIntSet::new([extended])));
@@ -1088,10 +1087,10 @@ mod tests {
         projection.fd_expression_ids_registered = true;
         projection
             .base
-            .set_children(vec![LogicalPlan::Aggregation(aggregation)]);
+            .set_children(vec![LogicalPlan::Aggregation(Box::new(aggregation))]);
         projection.base.base.set_schema(Some(schema(&[6])));
 
-        let fd = LogicalPlan::Projection(projection).extract_fd();
+        let fd = LogicalPlan::Projection(Box::new(projection)).extract_fd();
         assert!(fd.group_by_cols().has(6));
         assert!(fd.in_closure(&FastIntSet::new([2, 3]), &FastIntSet::new([6])));
     }
@@ -1115,10 +1114,10 @@ mod tests {
             LogicalProjection::new(BaseLogicalPlan::default(), vec![scalar_group_by]);
         projection
             .base
-            .set_children(vec![LogicalPlan::Aggregation(aggregation)]);
+            .set_children(vec![LogicalPlan::Aggregation(Box::new(aggregation))]);
         projection.base.base.set_schema(Some(schema(&[6])));
 
-        let fd = LogicalPlan::Projection(projection).extract_fd();
+        let fd = LogicalPlan::Projection(Box::new(projection)).extract_fd();
         assert!(!fd.group_by_cols().has(6));
         assert!(fd.in_closure(fd.group_by_cols(), &FastIntSet::new([6])));
     }
@@ -1136,13 +1135,13 @@ mod tests {
             );
             selection.base.set_children(vec![child]);
             selection.base.base.set_schema(Some(schema(&[1, 2])));
-            LogicalPlan::Selection(selection)
+            LogicalPlan::Selection(Box::new(selection))
         };
         let mut union = LogicalUnionAll::default();
         union.base.set_children(vec![selected(), selected()]);
         union.base.base.set_schema(Some(schema(&[1, 2])));
 
-        let fd = LogicalPlan::UnionAll(union).extract_fd();
+        let fd = LogicalPlan::UnionAll(Box::new(union)).extract_fd();
         assert_eq!(
             fd.closure_of_equivalence(&FastIntSet::new([1])).to_string(),
             "(1,2)"
@@ -1159,7 +1158,7 @@ mod tests {
         join.base.set_children(vec![left, right]);
         join.base.base.set_schema(Some(schema(&[1, 2, 10, 11])));
 
-        let fd = LogicalPlan::Join(join).extract_fd();
+        let fd = LogicalPlan::Join(Box::new(join)).extract_fd();
         assert!(fd.in_closure(&FastIntSet::new([10]), &FastIntSet::new([11])));
         assert!(fd.in_closure(&FastIntSet::new([1, 10]), &FastIntSet::new([2, 11])));
         assert!(!fd.not_null_cols().has(10));
@@ -1184,7 +1183,7 @@ mod tests {
             vec![Expression::Column(column(1)), Expression::Column(column(2))],
         )));
 
-        let fd = LogicalPlan::Join(join).extract_fd();
+        let fd = LogicalPlan::Join(Box::new(join)).extract_fd();
         assert!(!fd.in_closure(&FastIntSet::new([1, 2]), &FastIntSet::new([10])));
     }
 
@@ -1203,7 +1202,7 @@ mod tests {
             .base
             .set_schema(Some(schema(&[1, 2, 10, 11])));
 
-        let fd = LogicalPlan::Apply(apply).extract_fd();
+        let fd = LogicalPlan::Apply(Box::new(apply)).extract_fd();
         assert!(fd.closure_of_equivalence(&FastIntSet::new([1])).has(10));
     }
 
@@ -1222,7 +1221,7 @@ mod tests {
             .base
             .set_schema(Some(schema(&[1, 2, 10, 11])));
 
-        let mut fd = LogicalPlan::Apply(apply).extract_fd();
+        let mut fd = LogicalPlan::Apply(Box::new(apply)).extract_fd();
         assert!(!fd.closure_of_equivalence(&FastIntSet::new([1])).has(10));
         fd.make_not_null(FastIntSet::new([10]));
         assert!(fd.closure_of_equivalence(&FastIntSet::new([1])).has(10));

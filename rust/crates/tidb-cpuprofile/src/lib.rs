@@ -33,7 +33,7 @@ use std::collections::HashMap;
 use tidb_goruntime::chan::{Receiver, Sender, TrySendError};
 use std::sync::{Arc, LazyLock};
 use tidb_goruntime::sync::{Condvar, Mutex};
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, SystemTime};
 
 use prost::Message as _;
@@ -147,9 +147,8 @@ impl ParallelCpuProfiler {
             }
             state.started = true;
         }
-        let worker = std::thread::Builder::new()
-            .name("cpu-profiler".to_owned())
-            .spawn(move || self.profiling_loop())
+        let worker = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+            .name("cpu-profiler".to_owned()), move || self.profiling_loop())
             .map_err(|error| error.to_string())?;
         *self.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(worker);
         tidb_logutil::bg_logger().info("parallel cpu profiler started", &[]);
@@ -470,5 +469,47 @@ mod tests {
         assert!(label_values(&merged, "sql").iter().any(|value| value == "keep"));
         worker.join().unwrap();
         stop_cpu_profiler();
+    }
+
+    /// A profile taken while goroutines keep switching stacks: a SIGPROF that
+    /// lands mid-switch must not take the process down. libgcc's unwinder
+    /// computed a garbage return address there and faulted reading it
+    /// (`uw_frame_state_for`); the stack is now read through validated
+    /// loads, which stop at such a frame.
+    #[test]
+    fn profiling_goroutines_mid_stack_switch_does_not_crash() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let _ = start_cpu_profiler();
+        let stop = Arc::new(AtomicBool::new(false));
+        let workers: Vec<_> = (0..16)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                tidb_goruntime::proc::spawn(256 * 1024, move || {
+                    let mut switches = 0_u64;
+                    while !stop.load(Relaxed) {
+                        tidb_goruntime::proc::yield_now();
+                        switches += 1;
+                    }
+                    switches
+                })
+                .unwrap()
+            })
+            .collect();
+        let profile = pprof_api::profile_http_handler("3").expect("a CPU profile");
+        stop.store(true, Relaxed);
+        for worker in workers {
+            assert!(worker.join().unwrap() > 0);
+        }
+        assert!(!profile.is_empty());
+        stop_cpu_profiler();
+    }
+
+    /// pprof's address check before its pipe exists (fd -1) answers like
+    /// read(2) on a bad fd: it opens the pipe and goes on.
+    #[test]
+    fn address_validation_before_its_pipe_exists() {
+        let on_stack = 7_u64;
+        assert!(pprof::validate(std::ptr::addr_of!(on_stack).cast()));
+        assert!(!pprof::validate(std::ptr::null()));
     }
 }

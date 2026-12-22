@@ -354,7 +354,7 @@ impl CheckpointAdvancer {
     fn spawn_log_backup_config_updater(self: &Arc<Self>, ctx: &Context) {
         let this = Arc::clone(self);
         let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        tidb_goruntime::go::spawn(move || {
             this.refresh_log_backup_flush_interval(&ctx);
             let ticker = tidb_goruntime::chan::tick(LOG_BACKUP_CONFIG_REFRESH_INTERVAL);
             loop {
@@ -576,7 +576,7 @@ impl CheckpointAdvancer {
         };
         let this = Arc::clone(self);
         let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        tidb_goruntime::go::spawn(move || {
             let category = || Field::new("category", Value::Str("log backup advancer".into()));
             loop {
                 tidb_goruntime::select! {
@@ -592,7 +592,7 @@ impl CheckpointAdvancer {
                                 tidb_log::warn("listen task meet error, would reopen.", &[Field::new("error", Value::Str(err.to_string()))]);
                                 let (this, ctx) = (Arc::clone(&this), ctx.clone());
                                 let backoff = this.config().get_backoff_time();
-                                std::thread::spawn(move || {
+                                tidb_goruntime::go::spawn(move || {
                                     if !ctx.sleep(backoff) {
                                         this.start_task_listener(&ctx);
                                     }
@@ -741,7 +741,7 @@ impl CheckpointAdvancer {
         tidb_log::info("Subscription handler spawned.", &[Field::new("category", Value::Str("log backup subscription manager".into()))]);
         let this = Arc::clone(self);
         let ctx = ctx.clone();
-        std::thread::spawn(move || loop {
+        tidb_goruntime::go::spawn(move || loop {
             tidb_goruntime::select! {
                 recv(ctx.done()) -> _ => return,
                 recv(es) -> event => {
@@ -1050,7 +1050,7 @@ impl CheckpointAdvancer {
     /// Go `asyncResolveLocksForRanges`: off the tick's thread.
     fn async_resolve_locks_for_ranges(self: &Arc<Self>, targets: Vec<Valued>, checkpoint_to_resolve: Checkpoint, plan: ResolveLockPlan) {
         let this = Arc::clone(self);
-        std::thread::spawn(move || {
+        tidb_goruntime::go::spawn(move || {
             tidb_failpoint::inject("github.com/pingcap/tidb/br/pkg/streamhelper/AsyncResolveLocks", |_| {});
             let ctx = Context::background();
             let worker_pool = WorkerPool::new(DEFAULT_MAX_CONCURRENCY_ADVANCE, "advancer resolve locks");
@@ -1158,7 +1158,7 @@ impl super::daemon::Interface for Arc<CheckpointAdvancer> {
         self.spawn_subscription_handler(ctx);
         self.spawn_log_backup_config_updater(ctx);
         let (this, ctx) = (Arc::clone(self), ctx.clone());
-        std::thread::spawn(move || {
+        tidb_goruntime::go::spawn(move || {
             let _ = ctx.done().recv();
             this.on_stop();
         });

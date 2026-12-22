@@ -13,6 +13,7 @@
 // limitations under the License.
 
 //! Go's shared status HTTP/gRPC listener, with one joined shutdown owner.
+#[cfg(test)]
 use tidb_goruntime::proc::GoBlockOn as _;
 use crate::sql_node::ConnectionTracker;
 #[cfg(test)]
@@ -23,9 +24,14 @@ use std::sync::Arc;
 /// Owns the status socket, connections and runtime until node shutdown.
 pub struct StatusServer {
     local_addr: std::net::SocketAddr,
-    stop: Option<tokio::sync::oneshot::Sender<()>>,
-    worker: Option<std::thread::JoinHandle<()>>,
+    stop: tokio::sync::watch::Sender<bool>,
+    interrupt: Arc<tidb_goruntime::notify::Notify>,
+    worker: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
+
+/// The accept goroutine's stack (reserved, committed as touched).
+const STATUS_ACCEPT_STACK: usize = 1 << 20;
+
 impl StatusServer {
     /// The address actually bound by this server.
     #[must_use]
@@ -62,9 +68,8 @@ pub fn init_mpp_coordinator_server_addr(status_host: &str, status_port: u16) {
 
 impl Drop for StatusServer {
     fn drop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
+        let _ = self.stop.send(true);
+        self.interrupt.notify_one();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -237,7 +242,10 @@ pub type StatsDump = Arc<dyn Fn(&str, &str, StatsDumpRequest) -> Result<String, 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatsDumpRequest {
     /// Go `StatsHandler`: the latest statistics, `dumpPartitionStats`.
-    Latest { dump_partition_stats: bool },
+    Latest {
+        /// Go `dumpPartitionStats`.
+        dump_partition_stats: bool,
+    },
 }
 
 /// Bind HTTP and generated gRPC routes on Go's shared status port.
@@ -254,23 +262,16 @@ pub fn start_status_listener_with_routes(
     let listener = TcpListener::bind((host, port))?;
     listener.set_nonblocking(true)?;
     let local_addr = listener.local_addr()?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?;
-    let listener = {
-        let _entered = runtime.enter();
-        tokio::net::TcpListener::from_std(listener)?
-    };
-    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let interrupt = Arc::new(tidb_goruntime::notify::Notify::new());
+    let accept_interrupt = Arc::clone(&interrupt);
     let global = tidb_config::config_tree::config::get_global_config();
     let config = global.status.clone();
     // Go `NewRPCServer`: the diagnostics service searches the configured log file.
     let diagnostics = tidb_sysutil::DiagnosticsServer::new(global.log.file.filename.clone());
-    let worker = std::thread::Builder::new()
-        .name("tidb-status".into())
-        .spawn(move || {
-            runtime.go_block_on(async move {
+    // Go `go s.startHTTPServer()`: the accept loop is a goroutine.
+    let worker = tidb_goruntime::proc::go(STATUS_ACCEPT_STACK, move || {
+            {
                 let max_send = config.grpc_max_send_msg_size.max(0) as usize;
                 let mut grpc = tonic::service::Routes::new(
                     tidb_proto::diagnosticspb::diagnostics_server::DiagnosticsServer::new(
@@ -307,19 +308,17 @@ pub fn start_status_listener_with_routes(
                     );
                     async move { http_response(request, tracker, version, git_hash, routes).await }
                 });
-                // Go closes HTTP and stops gRPC immediately. The transport owns
-                // every connection and incomplete TLS handshake until shutdown.
-                tokio::select! {
-                result = crate::status_transport::serve(listener, tls, router, config) => {
-                    if let Err(error) = result { eprintln!("status listener failed: {error}"); }
+                // Go closes HTTP and stops gRPC immediately. The transport ends
+                // every connection and incomplete TLS handshake on stop.
+                if let Err(error) = crate::status_transport::serve(listener, tls, router, config, stopped, &accept_interrupt) {
+                    eprintln!("status listener failed: {error}");
                 }
-                _ = stopped => {}
-                }
-            });
+            }
         })?;
     Ok(StatusServer {
         local_addr,
-        stop: Some(stop),
+        stop,
+        interrupt,
         worker: Some(worker),
     })
 }
@@ -456,7 +455,7 @@ fn traceevent_response(body: &str) -> axum::response::Response {
         Err(error) => return http_error(400, &format!("validate config failed: {error}")),
     };
     let (chunks_tx, chunks_rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(16);
-    std::thread::spawn(move || {
+    tidb_goruntime::go::spawn_os_thread(move || {
         let _release = release;
         loop {
             match events_rx.recv_timeout(std::time::Duration::from_millis(200)) {
@@ -806,7 +805,7 @@ fn debug_zip_response(path: &str, request: &str) -> Option<axum::response::Respo
         Err(error) => return Some(serve_error(500, &format!("Could not enable CPU profiling: {error}"))),
     };
     // Dump config: Go `json.MarshalIndent(config.GetGlobalConfig(), "", " ")`.
-    let config = match serde_json::to_string(tidb_config::config_tree::config::get_global_config().as_ref()) {
+    let config = match serde_json::to_string(&*tidb_config::config_tree::config::get_global_config()) {
         Ok(compact) => write_data(&compact),
         Err(error) => return Some(serve_error(500, &format!("get config info fail{error}"))),
     };
@@ -1004,7 +1003,7 @@ fn handle_download_file(file: &DownloadFile, is_forwarded: bool, routes: &Status
                 continue;
             }
         };
-        if response.status() != reqwest::StatusCode::OK {
+        if response.status() != tidb_go_http::StatusCode::OK {
             log(
                 "can't find file in remote server",
                 vec![
@@ -1047,6 +1046,7 @@ pub(crate) fn write_data(compact: &str) -> String {
     tidb_stringutil::go_json_indent(&tidb_stringutil::go_json_html_escape(compact), "", " ")
 }
 
+#[cfg(test)]
 fn route_response(
     path: &str,
     request: &str,
@@ -1148,7 +1148,6 @@ fn route_response_with_context(
         let mut body = prometheus::TextEncoder::new()
             .encode_to_string(&prometheus::gather())
             .expect("registered metrics encode as Prometheus text");
-        body.push_str(&tidb_metrics::client_go_metrics::gather_text());
         // rust-prometheus omits registered vectors without children; Go exposes
         // their HELP/TYPE headers. Both client and server use their shared owners.
         for (name, help) in crate::server_metrics::family_catalog() {
@@ -2150,7 +2149,7 @@ fn value_response(path: &str) -> Option<Result<String, String>> {
         let values = tidb_tablecodec::decode_table_row_to_map(
             &value_data,
             &columns,
-            Some(&tidb_datatype::SessionTimeZone::utc()),
+            Some(tidb_datatype::SessionTimeZone::utc_ref()),
         )
         .map_err(|error| error.to_string())?;
         let value = values.get(&col_id).cloned().unwrap_or(tidb_datatype::Datum::Null);
@@ -2162,7 +2161,7 @@ fn value_response(path: &str) -> Option<Result<String, String>> {
 /// The input offset Go's `base64.CorruptInputError` reports.
 fn base64_error_offset(error: &base64::DecodeError) -> usize {
     match error {
-        base64::DecodeError::InvalidByte(offset, _) | base64::DecodeError::InvalidLastSymbol(offset, _) => *offset,
+        base64::DecodeError::InvalidByte(offset, _) | base64::DecodeError::InvalidLastSymbol { offset, .. } => *offset,
         base64::DecodeError::InvalidLength(length) => *length,
         base64::DecodeError::InvalidPadding => 0,
     }
@@ -2956,7 +2955,7 @@ mod schema_route_tests {
         assert!(config.starts_with("{\n \""), "{config}");
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&config).unwrap(),
-            serde_json::to_value(tidb_config::config_tree::config::get_global_config().as_ref()).unwrap()
+            serde_json::to_value(&*tidb_config::config_tree::config::get_global_config()).unwrap()
         );
         assert_eq!(String::from_utf8(files[2].1.clone()).unwrap(), tidb_printer::get_tidb_info());
     }

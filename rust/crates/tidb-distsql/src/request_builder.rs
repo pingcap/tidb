@@ -505,12 +505,6 @@ impl RequestBuilder {
         self
     }
 
-    /// Clears a tagger, matching Go's ability to pass a nil tag builder.
-    pub fn clear_resource_group_tagger(&mut self) -> &mut Self {
-        self.request.resource_group_tagger = None;
-        self
-    }
-
     /// Attach Go's request adjuster; it runs after region tasks are built.
     pub fn set_closest_replica_read_adjuster(
         &mut self,
@@ -942,7 +936,7 @@ pub fn split_ranges_across_int64_boundary(
     if !(unsigned(crossing.low_val.first()) == Some(boundary) && crossing.low_exclude) {
         signed.push(Range {
             low_val: crossing.low_val.clone(),
-            high_val: vec![Datum::UInt(boundary)].into(),
+            high_val: tidb_ranger::types::RangeBound::one(Datum::UInt(boundary)),
             collators: crossing.collators.clone(),
             low_exclude: crossing.low_exclude,
             high_exclude: false,
@@ -953,7 +947,7 @@ pub fn split_ranges_across_int64_boundary(
     // `MaxInt64 + 1`, for the same reason.
     if !(unsigned(crossing.high_val.first()) == Some(boundary + 1) && crossing.high_exclude) {
         unsigned_half.push(Range {
-            low_val: vec![Datum::UInt(boundary + 1)].into(),
+            low_val: tidb_ranger::types::RangeBound::one(Datum::UInt(boundary + 1)),
             high_val: crossing.high_val.clone(),
             collators: crossing.collators.clone(),
             low_exclude: false,
@@ -1011,9 +1005,9 @@ mod tests {
     #[test]
     fn sticky_range_error_blocks_guarded_request_family_mutations() {
         let invalid = Range {
-            low_val: vec![Datum::new_string_datum("not an integer")].into(),
-            high_val: vec![Datum::new_string_datum("not an integer")].into(),
-            collators: vec![tidb_charset::Collation::Binary],
+            low_val: tidb_ranger::types::RangeBound::one(Datum::new_string_datum("not an integer")),
+            high_val: tidb_ranger::types::RangeBound::one(Datum::new_string_datum("not an integer")),
+            collators: tidb_ranger::types::Collators::from_iter([tidb_charset::Collation::Binary]),
             ..Range::default()
         };
         let mut builder = RequestBuilder::new();
@@ -1047,9 +1041,9 @@ mod int64_boundary_split_tests {
 
     fn range(low: u64, high: u64) -> Range {
         Range {
-            low_val: vec![Datum::UInt(low)].into(),
-            high_val: vec![Datum::UInt(high)].into(),
-            collators: vec![tidb_charset::Collation::Binary],
+            low_val: tidb_ranger::types::RangeBound::one(Datum::UInt(low)),
+            high_val: tidb_ranger::types::RangeBound::one(Datum::UInt(high)),
+            collators: tidb_ranger::types::Collators::from_iter([tidb_charset::Collation::Binary]),
             low_exclude: false,
             high_exclude: false,
         }
@@ -1070,9 +1064,9 @@ mod int64_boundary_split_tests {
         // Go detects a non-unsigned handle by the leading bound's KIND and
         // returns the ranges untouched.
         let input = vec![Range {
-            low_val: vec![Datum::Int(1)].into(),
-            high_val: vec![Datum::Int(9)].into(),
-            collators: vec![tidb_charset::Collation::Binary],
+            low_val: tidb_ranger::types::RangeBound::one(Datum::Int(1)),
+            high_val: tidb_ranger::types::RangeBound::one(Datum::Int(9)),
+            collators: tidb_ranger::types::Collators::from_iter([tidb_charset::Collation::Binary]),
             low_exclude: false,
             high_exclude: false,
         }];

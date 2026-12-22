@@ -176,136 +176,182 @@ impl<PdC: PdClient> std::fmt::Debug for TikvStore<PdC> {
     }
 }
 
-/// The process's I/O runtime ([`IoRuntime`]), the stand-in for Go's one
-/// goroutine scheduler for the clients: the batch-commands send and receive
-/// loops of every store connection, PD, and timestamps, for every keyspace
-/// the process opens. Work that grows with a query runs on
-/// [`crate::rpc::query_worker_runtime`]. It lives in a static and is never
-/// dropped, so a store or transaction released on one of its threads never
-/// drops the runtime it runs on, and a store's background work stops with the
-/// store itself (client-rust's tasks hold it weakly). Its size is
-/// [`store_runtime_workers`]. A store is given it when it is built
-/// ([`TikvStore::connect_with_io`]) and hands it on to the clients built over
-/// the store ([`TikvStore::io_runtime`]).
-pub fn process_io_runtime() -> Result<IoRuntime, String> {
-    static RUNTIME: OnceLock<Result<IoRuntime, String>> = OnceLock::new();
-    RUNTIME
-        .get_or_init(|| {
-            install_goroutine_waits();
-            // `IoRuntime::new`'s runtime, with its threads' CPU counted as
-            // shared by every tenant (`tidb_goruntime::tenant`).
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(store_runtime_workers().max(1))
-                .thread_name("tidb-io")
-                .on_thread_start(|| tidb_goruntime::tenant::track_shared_thread("tidb-io"))
-                .enable_all()
-                .build()
-                .map(|runtime| IoRuntime::from_runtime(Arc::new(runtime)))
-                .map_err(|error| error.to_string())
-        })
-        .clone()
-}
-
 /// A client goroutine's stack ([`tikv_client::go`]): its futures live on the
 /// heap; this is reserved address space, committed as touched.
 const CLIENT_GOROUTINE_STACK_BYTES: usize = 1024 * 1024;
 
-/// The PD client's home (`tikv_client::pd_home`): a dedicated goroutine
-/// thread. The TSO dispatcher, its streams' receive loops and PD's gRPC
-/// connections then hand a request and its response to each other on one
-/// thread, as Go's scheduler runs a woken goroutine on the waker's P,
-/// instead of waking one store runtime thread per hand-off.
-fn pd_client_home(job: tikv_client::pd_home::Job) {
-    static HOME: OnceLock<tidb_goruntime::proc::Dedicated> = OnceLock::new();
-    HOME.get_or_init(|| tidb_goruntime::proc::Dedicated::start("pd-client").expect("pd-client thread")).spawn(job);
+/// The process's I/O runtime handle ([`IoRuntime`]) for the existing callers
+/// that take one: [`store_runtime`], wrapped. It is not a second pool. The
+/// TiKV sockets, HTTP/2 connections and batch loops run on the Go scheduler
+/// (one shared poller), and this runtime only hosts PD, store discovery,
+/// SDKs and other Tokio clients, for every keyspace the process opens. It
+/// lives in a static and is never dropped, so a store or transaction
+/// released on one of its threads never drops the runtime it runs on. A
+/// store is given it when it is built ([`TikvStore::connect_with_io`]) and
+/// hands it on to the clients built over the store ([`TikvStore::io_runtime`]).
+pub fn process_io_runtime() -> Result<IoRuntime, String> {
+    static RUNTIME: OnceLock<Result<IoRuntime, String>> = OnceLock::new();
+    RUNTIME.get_or_init(|| store_runtime().map(IoRuntime::from_runtime)).clone()
 }
 
-/// Synchronous waits suspend the calling goroutine. Keep multi-keyspace
-/// clients on their store runtimes, including the per-reactor TSO path.
-fn install_goroutine_waits() {
-    scopes::install();
-    tikv_client::set_blocking_bridge(tikv_client::BlockingBridge {
-        applies: tidb_goruntime::proc::is_goroutine,
-        run: |handle, future| tidb_goruntime::proc::block_on_in(handle, future),
-    });
-    tikv_client::connection_thread::set_local_reactor(local_reactor);
-    // A store pool per goroutine thread: a caller's request and its
-    // response stay on its own thread (`proc::spawn_connection`
-    // packs connections onto a few workers, whose pools batch them).
-    tikv_client::connection_thread::set_pool_per_thread(1);
-    // client-go's goroutines on a request's path (2PC batch fan-out,
-    // the asynchronous secondary commit) start as goroutines beside
-    // their caller (`proc::go`), entered into the store runtime as
-    // the caller is: their RPCs take the caller's worker transport
-    // and the session callbacks they run park a goroutine.
-    tikv_client::go::set_spawner(tikv_client::go::Spawner {
-        applies: tidb_goruntime::proc::is_goroutine,
-        spawn: |job| {
-            let started = tidb_goruntime::proc::go(CLIENT_GOROUTINE_STACK_BYTES, move || match store_runtime() {
-                Ok(runtime) => tidb_goruntime::proc::block_on_in(runtime.handle(), job),
-                Err(_) => tidb_goruntime::proc::block_on(job),
-            });
-            if let Err(error) = started {
-                panic!("start a client goroutine: {error}");
-            }
-        },
-        // A loop beside the transport its worker's runtime drives
-        // (the batch send loop of a pool dialed on that worker).
-        spawn_local: |job| {
-            if let Err(error) =
-                tidb_goruntime::proc::spawn_local(CLIENT_GOROUTINE_STACK_BYTES, move || {
-                    tidb_goruntime::proc::block_on(job);
-                })
-            {
-                panic!("start a client goroutine: {error}");
-            }
-        },
-        gosched: tidb_goruntime::proc::yield_now,
-        sleep: tidb_goruntime::proc::sleep_on_worker,
-    });
-    tikv_client::pd_home::set_home(pd_client_home);
-}
-
-fn local_reactor() -> Option<tokio::runtime::Handle> {
-    if tidb_keyspace::is_multi_keyspace_mode() {
-        return None;
-    }
-    tidb_goruntime::proc::worker_reactor()
-}
-
-/// The runtime of [`process_io_runtime`], for APIs that take a runtime.
+/// Background runtime for store discovery, SDKs and other Tokio clients.
+/// The TiKV socket, HTTP/2 connection and batch loops use the Go scheduler.
+/// The first call installs the client's hooks, the request scopes first, so
+/// they are in place before any client starts.
 pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
-    process_io_runtime().map(|io| Arc::clone(io.runtime()))
+    static RUNTIME: OnceLock<Result<Arc<tokio::runtime::Runtime>, String>> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            // A request's scopes (trace context, interceptors, RU, the
+            // background cancellation) belong to the running goroutine,
+            // resolved on every visit: a synchronous wait can switch stacks
+            // within one poll.
+            scopes::install();
+            warn_ignored_io_runtime_workers();
+            // The client's synchronous reads and writes wait in place on a
+            // goroutine, in no tokio runtime: the client's waits use the
+            // goroutine timers, the tasks it starts go to its task runtime,
+            // and the few operations that need tokio's reactor enter it
+            // themselves (`tikv_client::go::in_task_runtime`). Entering here
+            // counted on the runtime's handle, which every connection
+            // shares, for each call and again whenever a worker switched
+            // between a goroutine inside the runtime and one outside it.
+            // The client's clock is the goroutine runtime's (refused if the
+            // client read its clock already: the server installs it first).
+            tikv_client::util::monotonic::set_nanotime_source(tidb_goruntime::proc::nanotime);
+            tikv_client::set_blocking_bridge(tikv_client::BlockingBridge {
+                applies: tidb_goruntime::proc::is_goroutine,
+                // Generic I/O futures can use Tokio timers and tasks. The scheduler
+                // restores their runtime on resume, including parks inside a poll.
+                run_in: |handle, future| tidb_goruntime::proc::block_on_in(handle, future),
+                run: |future| tidb_goruntime::proc::block_on(future),
+            });
+            // The client's synchronous scopes (Go's ctx values) live on the
+            // goroutine that carries the call, not on the worker's thread.
+            tidb_goruntime::goroutine_local! {
+                static CLIENT_SCOPES: std::cell::RefCell<Option<Box<dyn std::any::Any>>> =
+                    std::cell::RefCell::new(None);
+            }
+            tikv_client::go::set_goroutine_local_slot(tikv_client::go::GoroutineLocalSlot {
+                with: |f| CLIENT_SCOPES.with(|slot| f(&mut slot.borrow_mut())),
+            });
+            tidb_grpc_transport::install();
+            // Batch requests from the same SQL worker together. The pool
+            // is local to the caller, while all sockets share one poller.
+            tikv_client::connection_thread::set_pool_per_thread(1);
+            // TEMPORARY (this sync only; multi-keyspace step 3 revisits it):
+            // a multi-keyspace process keeps each store's shared pool and
+            // opens no per-worker pools. See `set_worker_pools_gate`.
+            tikv_client::connection_thread::set_worker_pools_gate(|| !tidb_keyspace::is_multi_keyspace_mode());
+            // No local reactor hook is installed, so the per-reactor TSO
+            // path stays off in both modes.
+            // While the workers are saturated their requests share one
+            // batch queue per store, as Go's goroutines always do.
+            tikv_client::connection_thread::set_saturation_signal(tidb_goruntime::proc::saturated);
+            // Keep session callbacks on goroutine stacks. Only Send transport
+            // futures are eligible for stealing after their first poll.
+            tikv_client::go::set_spawner(tikv_client::go::Spawner {
+                applies: tidb_goruntime::proc::is_goroutine,
+                spawn: |job| {
+                    let started = tidb_goruntime::proc::go(CLIENT_GOROUTINE_STACK_BYTES, move || {
+                        tidb_goruntime::proc::block_on(job);
+                    });
+                    if let Err(error) = started {
+                        panic!("start a client goroutine: {error}");
+                    }
+                },
+                spawn_local: |job| {
+                    if let Err(error) =
+                        tidb_goruntime::proc::spawn_local(CLIENT_GOROUTINE_STACK_BYTES, move || {
+                            tidb_goruntime::proc::block_on(job);
+                        })
+                    {
+                        panic!("start a client goroutine: {error}");
+                    }
+                },
+                gosched: tidb_goruntime::proc::yield_now,
+                sleep: tidb_goruntime::proc::sleep_on_worker,
+            });
+            // pd-client's goroutines (its TSO dispatcher and streams, the
+            // router, its gRPC connections) are transport tasks of the
+            // workers, as Go's goroutines share the Ps with everything
+            // else: a request readies the dispatcher on the caller's own
+            // worker and a reply is handled where its socket is polled. On
+            // tokio's threads each request and each reply woke a sleeping
+            // thread (3-5 of a write transaction's voluntary context
+            // switches came from those two threads).
+            // They need no tokio runtime: PD's connections are this
+            // transport's (their timers are the workers'), and what they
+            // spawn are goroutines.
+            tikv_client::pd_home::set_home(|job| tidb_goruntime::proc::spawn_io_shared(job));
+            let runtime = tidb_goruntime::proc::background_runtime().map_err(|error| error.to_string())?;
+            tikv_client::go::set_task_runtime(|| {
+                tidb_goruntime::proc::background_runtime().expect("the store runtime").handle().clone()
+            });
+            Ok(runtime)
+        })
+        .clone()
 }
 
-/// The environment variable that sizes [`process_io_runtime`].
+/// The environment variable that used to size a dedicated I/O runtime. That
+/// runtime is gone: TiKV I/O runs on the Go scheduler, and
+/// [`store_runtime`] is the goroutine runtime's fixed background runtime.
+/// The variable is ignored, with a warning when it is set.
 pub const STORE_RUNTIME_WORKERS_ENV: &str = "TIDB_IO_RUNTIME_WORKERS";
 
-/// The workers of [`process_io_runtime`]: [`STORE_RUNTIME_WORKERS_ENV`] when it is
-/// a positive number, read once as Go reads `GOMAXPROCS`, else
-/// [`default_io_runtime_workers`] of `GOMAXPROCS` ([`crate::rpc::go_max_procs`]).
-#[must_use]
-pub fn store_runtime_workers() -> usize {
-    static WORKERS: OnceLock<usize> = OnceLock::new();
-    *WORKERS.get_or_init(|| {
-        parse_store_runtime_workers(std::env::var(STORE_RUNTIME_WORKERS_ENV).ok().as_deref())
-            .unwrap_or_else(|| default_io_runtime_workers(crate::rpc::go_max_procs()))
-    })
+fn warn_ignored_io_runtime_workers() {
+    if let Ok(value) = std::env::var(STORE_RUNTIME_WORKERS_ENV) {
+        tidb_logutil::bg_logger().warn(
+            "TIDB_IO_RUNTIME_WORKERS is ignored: TiKV I/O runs on the goroutine scheduler",
+            &[tidb_log::Field::new("value", tidb_log::Value::Str(value))],
+        );
+    }
 }
 
-/// One I/O worker for each 8 CPUs, at least one. The I/O runtime's threads
-/// move bytes only. On a node of 8 hardware threads (4 for the SQL node), one
-/// worker gave the most TPS and TPS per core on `point_select` and
-/// `read_only` at 16 and 64 clients, against 2, 4 and 8 workers (the thread
-/// architecture design's step 2a gate, 2026-12-11). The rule for larger
-/// machines is a proposal until it is measured there.
-#[must_use]
-pub fn default_io_runtime_workers(cpus: usize) -> usize {
-    cpus.div_ceil(8).max(1)
+/// Go pdhttp's `defaultTimeout`.
+const PD_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// PD's HTTP API over [`tidb_go_http`] (Go pdhttp's default client).
+struct GoHttpTransport(tidb_go_http::Client);
+
+fn pd_http_transport(tls: Option<&tikv_client::SecurityManager>) -> Result<GoHttpTransport, String> {
+    let builder = tidb_go_http::ClientBuilder::new().timeout(PD_HTTP_TIMEOUT);
+    let builder = match tls.filter(|tls| tls.tls_configured()) {
+        Some(tls) => {
+            let (ca, cert, key) = tls.tls_paths();
+            let ca = std::fs::read(ca.ok_or("TLS is not configured")?).map_err(|error| error.to_string())?;
+            let identity = match (cert, key) {
+                (Some(cert), Some(key)) => Some((
+                    std::fs::read(cert).map_err(|error| error.to_string())?,
+                    std::fs::read(key).map_err(|error| error.to_string())?,
+                )),
+                _ => None,
+            };
+            builder.cluster_tls(ca, identity)
+        }
+        None => builder.proxy_from_environment()?,
+    };
+    builder.build().map(GoHttpTransport)
 }
 
-fn parse_store_runtime_workers(value: Option<&str>) -> Option<usize> {
-    value?.trim().parse().ok().filter(|workers: &usize| *workers > 0)
+#[async_trait::async_trait]
+impl pd_http::RoundTripper for GoHttpTransport {
+    async fn round_trip(&self, request: pd_http::HttpRequest) -> tikv_client::Result<pd_http::HttpResponse> {
+        let response = self
+            .0
+            .execute(request.method.clone(), &request.url, request.headers.clone(), request.body.clone().into(), None)
+            .await
+            .map_err(|error| tikv_client::Error::StringError(error.to_string()))?;
+        let (status, headers) = (response.status(), response.headers().clone());
+        let body = response.bytes().map_err(|error| tikv_client::Error::StringError(error.to_string()))?;
+        Ok(pd_http::HttpResponse {
+            status_code: status.as_u16(),
+            status: status.to_string(),
+            headers,
+            body: body.to_vec(),
+            request,
+        })
+    }
 }
 
 impl TikvStore {
@@ -359,10 +405,11 @@ impl TikvStore {
         .map_err(|error| error.to_string())?;
         let store = io.block_on(KvStore::new_with_connected_pd(Arc::new(pd), group_addrs, config))
             .map_err(|error| error.to_string())?;
-        let mut opts = Vec::new();
-        if let Some(tls_config) = tls_config {
-            opts.push(pd_http::with_tls_config(Arc::new(tls_config)));
-        }
+        // Go pdhttp's default `&http.Client{Timeout: defaultTimeout}` (a bare
+        // TLS transport with the cluster CA, else `DefaultTransport`), as a
+        // goroutine client: no tokio runtime behind PD's HTTP API.
+        let http = pd_http_transport(tls_config.as_ref())?;
+        let opts = vec![pd_http::with_http_client(pd_http::HttpClient::with_transport(Arc::new(http)))];
         let pd_http_client = pd_http::new_client_with_service_discovery(
             "tikv-driver",
             store.pd_client().get_service_discovery(),
@@ -621,6 +668,7 @@ impl<PdC: PdClient> TikvStore<PdC> {
     /// The calling thread's span is the operation's Go `ctx` span: under a
     /// traced statement the client spans it opens report under it
     /// ([`crate::rpc::trace::with_span_ctx`]).
+    #[inline(never)]
     pub fn block_on<F>(&self, operation: F) -> F::Output
     where
         F: std::future::Future + Send,
@@ -628,6 +676,21 @@ impl<PdC: PdClient> TikvStore<PdC> {
     {
         let span = tidb_tracing::current_span();
         self.io.block_on(crate::rpc::trace::with_span_ctx(span, operation))
+    }
+
+    /// [`Self::block_on`] for an operation that is the client's own (a call
+    /// into `tikv_client`): on a goroutine it is polled in place in no
+    /// tokio runtime, which the client does not need.
+    #[inline(always)]
+    pub fn block_on_client<F>(&self, operation: F) -> F::Output
+    where
+        F: std::future::Future + Send,
+        F::Output: Send,
+    {
+        if tidb_goruntime::proc::is_goroutine() {
+            return block_on_goroutine(operation);
+        }
+        self.block_on(operation)
     }
 
     /// client-go `KVStore.CheckVisibility`.
@@ -741,7 +804,7 @@ impl<PdC: PdClient> TikvStore<PdC> {
     /// timestamp, refreshed every `tidb_low_resolution_tso_update_interval`.
     pub fn get_low_resolution_timestamp_async(&self) -> StoreTimestampFuture {
         let option = tikv_client::oracle::OracleOption {
-            txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.to_owned(),
+            txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.into(),
         };
         let _runtime = self.io.handle().enter();
         StoreTimestampFuture {
@@ -765,7 +828,7 @@ impl<PdC: PdClient> TikvStore<PdC> {
     /// store's oracle, waited for by [`StoreTimestampFuture::wait`].
     pub fn get_timestamp_async(&self) -> StoreTimestampFuture {
         let option = tikv_client::oracle::OracleOption {
-            txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.to_owned(),
+            txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.into(),
         };
         // The request is handed to the TSO dispatcher here; a retry's timer
         // belongs to the store runtime.
@@ -846,6 +909,14 @@ pub fn new_pd_http_client_with_mock_service_discovery(
     pd_http::new_client_with_service_discovery(source, sd, opts).map_err(|error| error.to_string())
 }
 
+/// [`TikvStore::block_on_client`] on a goroutine: its own frame, so the
+/// caller's holds only one of the two waits' futures.
+#[inline(never)]
+fn block_on_goroutine<F: std::future::Future>(operation: F) -> F::Output {
+    let span = tidb_tracing::current_span();
+    tidb_goruntime::proc::block_on(crate::rpc::trace::with_span_ctx(span, operation))
+}
+
 /// The lock waits of an API-v2 store's keyspace among `entries` (every
 /// keyspace's, as a TiKV answers), their keys decoded by `codec`; every
 /// entry for an API-v1 store (`None`).
@@ -901,7 +972,7 @@ mod goroutine_wait_tests {
     use tikv_client::IoRuntime;
 
     fn io() -> IoRuntime {
-        super::install_goroutine_waits();
+        super::store_runtime().unwrap();
         IoRuntime::new(2, "io-goroutine-test").unwrap()
     }
 
@@ -952,6 +1023,39 @@ mod goroutine_wait_tests {
             .unwrap();
             assert_eq!(finished.recv_timeout(Duration::from_secs(5)), Ok(7), "{name} parked the worker");
         }
+    }
+}
+
+#[cfg(test)]
+mod goroutine_scope_tests {
+    use std::time::Duration;
+
+    /// Go's `ctx` is the call's: a goroutine that parks inside a scoped
+    /// client future (the synchronous client-go stack under a shard's or a
+    /// commit's trace scope) keeps that scope to itself. A tokio task-local
+    /// left it in the worker thread's slot, where the next goroutine on that
+    /// worker read it as its own and every commit wrapped another layer
+    /// around it.
+    #[test]
+    fn a_parked_goroutine_keeps_its_client_scope_from_the_workers_other_goroutines() {
+        super::store_runtime().unwrap();
+        let seen = tidb_goruntime::proc::spawn(1 << 20, || {
+            let reader = tidb_goruntime::proc::spawn_local(1 << 20, || {
+                tidb_goruntime::proc::sleep(Duration::from_millis(20));
+                tikv_client::trace::current_trace_context().trace_id().map(<[u8]>::to_vec)
+            })
+            .unwrap();
+            let scoped = tikv_client::trace::TraceContext::new().with_trace_id(b"scoped".to_vec());
+            let inside = tidb_goruntime::proc::block_on(tikv_client::trace::with_trace_context(scoped, async {
+                tidb_goruntime::proc::sleep(Duration::from_millis(100));
+                tikv_client::trace::current_trace_context().trace_id().map(<[u8]>::to_vec)
+            }));
+            (reader.join().unwrap(), inside)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert_eq!(seen, (None, Some(b"scoped".to_vec())));
     }
 }
 
@@ -1007,32 +1111,6 @@ mod keyspace_lock_tests {
         assert!(acquired.load(Ordering::SeqCst));
         let locks = KEYSPACE_LOCKS.lock().unwrap();
         assert!(!locks.contains_key("ks_a") && !locks.contains_key("ks_b"));
-    }
-}
-
-#[cfg(test)]
-mod store_runtime_workers_tests {
-    use super::{default_io_runtime_workers, parse_store_runtime_workers};
-
-    /// A positive count sizes the transport runtime; anything else leaves
-    /// it at one worker for each `GOMAXPROCS`.
-    #[test]
-    fn only_a_positive_count_sizes_the_transport_runtime() {
-        assert_eq!(parse_store_runtime_workers(Some("2")), Some(2));
-        assert_eq!(parse_store_runtime_workers(Some(" 4 ")), Some(4));
-        assert_eq!(parse_store_runtime_workers(Some("0")), None);
-        assert_eq!(parse_store_runtime_workers(Some("-1")), None);
-        assert_eq!(parse_store_runtime_workers(Some("many")), None);
-        assert_eq!(parse_store_runtime_workers(None), None);
-    }
-
-    #[test]
-    fn the_default_is_one_io_worker_for_each_eight_cpus() {
-        assert_eq!(default_io_runtime_workers(0), 1);
-        assert_eq!(default_io_runtime_workers(1), 1);
-        assert_eq!(default_io_runtime_workers(8), 1);
-        assert_eq!(default_io_runtime_workers(12), 2);
-        assert_eq!(default_io_runtime_workers(64), 8);
     }
 }
 

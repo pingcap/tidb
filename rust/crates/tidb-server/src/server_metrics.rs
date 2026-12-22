@@ -56,8 +56,11 @@ fn register<C: prometheus::core::Collector + Clone + 'static>(
 
 /// Go `pkg/server/metrics` disconnect bindings, as label values.
 pub mod disconnect {
+    /// Go `DisconnectNormal`.
     pub const NORMAL: &str = super::labels::OK;
+    /// Go `DisconnectByClientWithError`.
     pub const BY_CLIENT_WITH_ERROR: &str = super::labels::ERROR;
+    /// Go `DisconnectErrorUndetermined`.
     pub const UNDETERMINED: &str = "undetermined";
 }
 
@@ -251,10 +254,10 @@ mod tests {
         CRITICAL_ERROR_TOTAL.inc();
         PREPARED_STMTS.set(0);
         TOKENS.set(0);
-        MEMORY_QUOTA_BYTES.set(0);
+        MEMORY_QUOTA_BYTES.set(0.0);
         INTERNAL_SESSIONS.set(0);
         ACTIVE_USERS.set(0);
-        MAXPROCS.set(1);
+        MAXPROCS.set(1.0);
         GOGC.set(100);
         READ_FROM_TABLECACHE_TOTAL.inc();
         SLOW_QUERY_TOTAL.with_label_values(&["general"]).inc();

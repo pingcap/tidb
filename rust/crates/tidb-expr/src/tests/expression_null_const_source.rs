@@ -30,9 +30,7 @@ use crate::constant::{Constant, ParamMarker};
 use tidb_exprctx::context::NoColumns;
 use crate::expr_util::{FunctionBuilder, RealFunctionBuilder};
 use crate::expression::{ConstLevel, Expression};
-use crate::scalar_function::ScalarFunction;
 use crate::schema::Schema;
-use tidb_ast::CiString;
 
 fn int_type() -> FieldType {
     FieldType::new(FieldTypeCode::LongLong)

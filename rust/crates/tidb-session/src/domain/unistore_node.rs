@@ -157,7 +157,7 @@ mod transaction_buffer_tests {
         assert_eq!(error.code, 1062, "{error:?}");
         assert_eq!(buffer.native_owner(), None);
         assert!(buffer.is_empty());
-        let mut reader = opener.begin().unwrap();
+        let reader = opener.begin().unwrap();
         assert_eq!(
             reader.snapshot_get(key.as_bytes(), &call).unwrap().value,
             Some(b"original".to_vec())
@@ -237,7 +237,7 @@ mod transaction_buffer_tests {
                 vec![BufferMutation::set(key.clone(), b"value").unwrap()],
             )
             .unwrap();
-        let mut reader = opener.begin().unwrap();
+        let reader = opener.begin().unwrap();
         let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), IN_PROCESS_TIMEOUT).0;
         assert_eq!(
             reader.snapshot_get(&key, &call).unwrap().value,
@@ -263,9 +263,13 @@ pub struct UnistoreClusterStack {
     /// pass may be using (Go's `Domain.Close` cancels the routine's context
     /// first).
     pub _tiflash_replica_poll: tidb_ddl::tiflash_replica_manager::TiFlashReplicaPoller,
+    /// The stack's domain.
     pub factory: Arc<tidb_domain_core::domain::Domain>,
+    /// The schema version the stack bootstrapped to.
     pub schema_version: i64,
+    /// The node's statistics cache.
     pub stats: Arc<tidb_stats_handle_syncload::stats_watch::SharedStats>,
+    /// Go `updateStatsWorker` and its siblings.
     pub _stats_maintenance:
         Option<tidb_domain_core::domain::stats_maintenance::StatsMaintenanceWorker>,
     /// The `engine=tiflash` stores `mockstore.WithMockTiFlash` added,
@@ -278,14 +282,19 @@ pub struct UnistoreClusterStack {
     pub mock_region_manager: Arc<tidb_unistore_tikv::region_manager::MockRegionManager>,
     // Guards, dropped in declaration order: reload threads first, then the
     // store they read from.
+    /// Go `Domain.loadSchemaInLoop`.
     pub _reloader: tidb_infoschema_issyncer::catalog_watch::Syncer,
+    /// Go `LoadSysVarCacheLoop`.
     pub _sysvar_reloader: tidb_domain_core::cluster_sysvar_seam::SysvarReloader,
     /// Go `LoadPrivilegeLoop`'s loop (`None` under `skip-grant-table`).
     pub _privilege_reloader: Option<tidb_domain_core::cluster_privileges::PrivilegeReloader>,
+    /// Go `loadStatsWorker`.
     pub _stats_reloader: tidb_stats_handle_syncload::stats_watch::StatsReloader,
+    /// Go `globalBindHandleWorkerLoop`.
     pub _binding_reloader: tidb_bindinfo::cluster_binding_seam::BindingReloader,
     /// Go `mdlCheckLoop` over the node's `MemSyncer`.
     pub _schema_sync_ack: tidb_ddl::schema_sync::SchemaSyncAck,
+    /// Go `asyncLoadHistogram`.
     pub _async_stats_loader: tidb_stats_handle_syncload::stats_watch::AsyncStatsLoader,
     /// See [`InProcessStack::rpc`].
     pub rpc: tidb_unistore::rpc::RpcClient,
@@ -303,13 +312,8 @@ pub struct EmbeddedResourceGroups {
     controller: Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController>,
 }
 
-impl EmbeddedResourceGroups {
-    /// Go `dom.ResourceGroupsController()`: the store's controller.
-    #[must_use]
-    pub fn controller(&self) -> &Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController> {
-        &self.controller
-    }
-}
+#[path = "unistore_node_keyspace.rs"]
+mod multi_keyspace;
 
 impl Drop for EmbeddedResourceGroups {
     fn drop(&mut self) {

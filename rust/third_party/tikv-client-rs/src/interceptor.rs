@@ -25,6 +25,11 @@ pub type RpcDispatchResult = Result<Box<dyn Any>>;
 /// once, or called multiple times by an interceptor.
 pub type RpcNext<'a> = Arc<dyn Fn() -> BoxFuture<'a, RpcDispatchResult> + Send + Sync + 'a>;
 
+/// The remaining RPC dispatch of a synchronous chain (Part F of the
+/// go-shaped hot path plan): client-go's `RPCInterceptorFunc`, a plain
+/// function the interceptor calls on the caller's goroutine.
+pub type RpcNextBlocking<'a> = &'a (dyn Fn() -> RpcDispatchResult + Sync + 'a);
+
 /// A decorator for an RPC sent to TiKV.
 ///
 /// Implementations normally call `next` once and perform work before and after
@@ -68,21 +73,45 @@ pub trait RpcInterceptor: Send + Sync + RpcInterceptorAny {
         request: &'a dyn Request,
         next: RpcNext<'a>,
     ) -> BoxFuture<'a, RpcDispatchResult>;
+
+    /// Whether [`Self::wrap_blocking`] does what [`Self::wrap`] does. An
+    /// interceptor that bounds `next` in time (a deadline around the async
+    /// call) cannot bound a synchronous one, so the default is `false` and
+    /// such a send keeps the async attempt.
+    fn supports_blocking(&self) -> bool {
+        false
+    }
+
+    /// [`Self::wrap`] on the caller's goroutine around a synchronous `next`
+    /// (client-go's `Wrap(next RPCInterceptorFunc)`). The default runs the
+    /// async wrap around it, waited for.
+    fn wrap_blocking(&self, target: &str, request: &dyn Request, next: RpcNextBlocking<'_>) -> RpcDispatchResult {
+        crate::go::block_on(self.wrap(
+            target,
+            request,
+            Arc::new(move || Box::pin(async move { next() }) as BoxFuture<'_, RpcDispatchResult>),
+        ))
+    }
 }
 
 /// Shared interceptor handle accepted by transaction configuration methods.
 pub type RpcInterceptorHandle = Arc<dyn RpcInterceptor>;
 
-type RpcInterceptorFn = dyn for<'a> Fn(&'a str, &'a dyn Request, RpcNext<'a>) -> BoxFuture<'a, RpcDispatchResult>
-    + Send
-    + Sync;
 
-struct FunctionRpcInterceptor {
-    name: String,
-    function: Arc<RpcInterceptorFn>,
+/// One allocation: the name is borrowed when static and the function is
+/// held inline (the handle's `Arc` already shares it).
+struct FunctionRpcInterceptor<F> {
+    name: std::borrow::Cow<'static, str>,
+    function: F,
 }
 
-impl RpcInterceptor for FunctionRpcInterceptor {
+impl<F> RpcInterceptor for FunctionRpcInterceptor<F>
+where
+    F: for<'a> Fn(&'a str, &'a dyn Request, RpcNext<'a>) -> BoxFuture<'a, RpcDispatchResult>
+        + Send
+        + Sync
+        + 'static,
+{
     fn name(&self) -> &str {
         &self.name
     }
@@ -116,7 +145,7 @@ impl RpcInterceptor for FunctionRpcInterceptor {
 ///     }) as BoxFuture<'_, RpcDispatchResult>
 /// });
 /// ```
-pub fn new_rpc_interceptor<F>(name: impl Into<String>, function: F) -> RpcInterceptorHandle
+pub fn new_rpc_interceptor<F>(name: impl Into<std::borrow::Cow<'static, str>>, function: F) -> RpcInterceptorHandle
 where
     F: for<'a> Fn(&'a str, &'a dyn Request, RpcNext<'a>) -> BoxFuture<'a, RpcDispatchResult>
         + Send
@@ -125,17 +154,25 @@ where
 {
     Arc::new(FunctionRpcInterceptor {
         name: name.into(),
-        function: Arc::new(function),
+        function,
     })
 }
 
-struct ConditionalRpcInterceptor<P> {
+struct ConditionalRpcInterceptor<P, F> {
     name: &'static str,
     is_passthrough: P,
-    function: Arc<RpcInterceptorFn>,
+    /// Held inline: the interceptor is already one allocation.
+    function: F,
 }
 
-impl<P: Fn() -> bool + Send + Sync + 'static> RpcInterceptor for ConditionalRpcInterceptor<P> {
+impl<P, F> RpcInterceptor for ConditionalRpcInterceptor<P, F>
+where
+    P: Fn() -> bool + Send + Sync + 'static,
+    F: for<'a> Fn(&'a str, &'a dyn Request, RpcNext<'a>) -> BoxFuture<'a, RpcDispatchResult>
+        + Send
+        + Sync
+        + 'static,
+{
     fn name(&self) -> &str {
         self.name
     }
@@ -175,7 +212,7 @@ where
     Arc::new(ConditionalRpcInterceptor {
         name,
         is_passthrough,
-        function: Arc::new(function),
+        function,
     })
 }
 
@@ -215,7 +252,12 @@ pub fn get_rpc_interceptor_from_ctx(
 /// reference-count increment.
 #[derive(Clone, Default)]
 pub struct RpcInterceptorChain {
-    interceptors: Arc<Vec<RpcInterceptorHandle>>,
+    /// Shared by clones (a transaction and its snapshot each hold the
+    /// chain) and copied on a change; `None` is the empty chain.
+    /// A lone interceptor -- a read's own call slot, the common chain -- is
+    /// held inline; a longer list is one allocation, built at its exact
+    /// length by each link.
+    interceptors: Links,
     /// A snapshot read's per-RPC accounting, run by the sender around the
     /// transport call (inside every linked interceptor); not an interceptor,
     /// so it neither counts in [`Self::len`] nor stops the chain being a
@@ -227,25 +269,43 @@ pub struct RpcInterceptorChain {
     prewrite_ambiguity: Option<crate::transaction::PrewriteAmbiguityHook>,
 }
 
+/// [`RpcInterceptorChain`]'s linked interceptors, in link order.
+#[derive(Clone, Default)]
+enum Links {
+    #[default]
+    None,
+    One(RpcInterceptorHandle),
+    Many(Arc<[RpcInterceptorHandle]>),
+}
+
 impl RpcInterceptorChain {
     /// Create an empty chain.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// The linked interceptors, in link order.
+    fn interceptors(&self) -> &[RpcInterceptorHandle] {
+        match &self.interceptors {
+            Links::None => &[],
+            Links::One(interceptor) => std::slice::from_ref(interceptor),
+            Links::Many(interceptors) => interceptors,
+        }
+    }
+
     /// Number of linked interceptors.
     pub fn len(&self) -> usize {
-        self.interceptors.len()
+        self.interceptors().len()
     }
 
     /// Whether this chain has no interceptors.
     pub fn is_empty(&self) -> bool {
-        self.interceptors.is_empty()
+        self.interceptors().is_empty()
     }
 
     /// Whether every linked interceptor is currently a pass-through no-op.
     pub fn is_passthrough(&self) -> bool {
-        self.interceptors.iter().all(|interceptor| interceptor.is_passthrough())
+        self.interceptors().iter().all(|interceptor| interceptor.is_passthrough())
     }
 
     pub(crate) fn set_snapshot_read(&mut self, hook: crate::transaction::SnapshotReadHook) {
@@ -265,34 +325,46 @@ impl RpcInterceptorChain {
     }
 
     /// Link an interceptor, replacing a prior interceptor with the same name.
-    /// Room for `additional` more interceptors without reallocating.
-    pub(crate) fn reserve(&mut self, additional: usize) {
-        Arc::make_mut(&mut self.interceptors).reserve(additional);
-    }
-
     pub fn link(&mut self, interceptor: RpcInterceptorHandle) -> &mut Self {
         if let Some(chain) = interceptor.as_any().downcast_ref::<RpcInterceptorChain>() {
-            for interceptor in chain.interceptors.iter().cloned() {
+            for interceptor in chain.interceptors().iter().cloned() {
                 self.link(interceptor);
             }
             return self;
         }
-        let interceptors = Arc::make_mut(&mut self.interceptors);
-        if let Some(index) = interceptors
-            .iter()
-            .position(|existing| existing.name() == interceptor.name())
-        {
-            interceptors.remove(index);
+        // A same-named interceptor is replaced: it leaves its place and the
+        // new one goes last.
+        let current = self.interceptors();
+        if current.is_empty() {
+            self.interceptors = Links::One(interceptor);
+            return self;
         }
-        interceptors.push(interceptor);
+        let next: Arc<[RpcInterceptorHandle]> =
+            if current.iter().any(|existing| existing.name() == interceptor.name()) {
+                let name = interceptor.name().to_owned();
+                current
+                    .iter()
+                    .filter(|existing| existing.name() != name)
+                    .cloned()
+                    .chain(std::iter::once(interceptor))
+                    .collect::<Vec<_>>()
+                    .into()
+            } else {
+                // Exact-size: `Arc::from_iter` allocates the list once.
+                current.iter().cloned().chain(std::iter::once(interceptor)).collect()
+            };
+        self.interceptors = match next.len() {
+            1 => Links::One(Arc::clone(&next[0])),
+            _ => Links::Many(next),
+        };
         self
     }
 
     /// Whether every interceptor of `other` is already linked here (the same
     /// handle), so linking `other` would change nothing.
     pub(crate) fn contains_all(&self, other: &Self) -> bool {
-        other.interceptors.iter().all(|wanted| {
-            self.interceptors
+        other.interceptors().iter().all(|wanted| {
+            self.interceptors()
                 .iter()
                 .any(|existing| Arc::ptr_eq(existing, wanted))
         })
@@ -317,7 +389,7 @@ impl RpcInterceptorChain {
     /// The linked interceptors' names, in execution order.
     #[cfg(test)]
     pub(crate) fn names(&self) -> Vec<String> {
-        self.interceptors
+        self.interceptors()
             .iter()
             .map(|interceptor| interceptor.name().to_owned())
             .collect()
@@ -329,7 +401,45 @@ impl RpcInterceptorChain {
         request: &'a dyn Request,
         next: RpcNext<'a>,
     ) -> BoxFuture<'a, RpcDispatchResult> {
-        Self::dispatch_from(&self.interceptors, target, request, next)
+        Self::dispatch_from(self.interceptors(), target, request, next)
+    }
+
+    fn dispatch_from_blocking(
+        interceptors: &[RpcInterceptorHandle],
+        target: &str,
+        request: &dyn Request,
+        next: RpcNextBlocking<'_>,
+    ) -> RpcDispatchResult {
+        match interceptors.split_first() {
+            None => next(),
+            // A pass-through interceptor's wrap is a no-op.
+            Some((interceptor, remaining)) if interceptor.is_passthrough() => {
+                Self::dispatch_from_blocking(remaining, target, request, next)
+            }
+            Some((interceptor, remaining)) => {
+                let downstream = || Self::dispatch_from_blocking(remaining, target, request, next);
+                interceptor.wrap_blocking(target, request, &downstream)
+            }
+        }
+    }
+
+    /// [`Self::dispatch`] on the caller's goroutine, for a chain whose
+    /// every interceptor [`RpcInterceptor::supports_blocking`].
+    pub(crate) fn dispatch_blocking(
+        &self,
+        target: &str,
+        request: &dyn Request,
+        next: RpcNextBlocking<'_>,
+    ) -> RpcDispatchResult {
+        Self::dispatch_from_blocking(self.interceptors(), target, request, next)
+    }
+
+    /// Whether every linked interceptor that is not a pass-through supports
+    /// the synchronous wrap.
+    pub(crate) fn supports_blocking(&self) -> bool {
+        self.interceptors()
+            .iter()
+            .all(|interceptor| interceptor.is_passthrough() || interceptor.supports_blocking())
     }
 }
 
@@ -353,6 +463,14 @@ impl RpcInterceptor for RpcInterceptorChain {
         next: RpcNext<'a>,
     ) -> BoxFuture<'a, RpcDispatchResult> {
         self.dispatch(target, request, next)
+    }
+
+    fn supports_blocking(&self) -> bool {
+        RpcInterceptorChain::supports_blocking(self)
+    }
+
+    fn wrap_blocking(&self, target: &str, request: &dyn Request, next: RpcNextBlocking<'_>) -> RpcDispatchResult {
+        self.dispatch_blocking(target, request, next)
     }
 }
 
@@ -470,7 +588,7 @@ mod tests {
     impl Request for TestRequest {
         async fn dispatch(
             &self,
-            _: &crate::proto::tikvpb::tikv_client::TikvClient<tonic::transport::Channel>,
+            _: &crate::proto::tikvpb::tikv_client::TikvClient<crate::go::transport::Channel>,
             _: std::time::Duration,
         ) -> Result<Box<dyn Any>> {
             unreachable!("interceptor unit test does not use transport dispatch")

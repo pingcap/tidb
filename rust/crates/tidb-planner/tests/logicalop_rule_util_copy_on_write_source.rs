@@ -17,11 +17,9 @@
 
 use std::collections::BTreeMap;
 
-use tidb_ast::CiString;
 use tidb_datatype::{FieldType, FieldTypeCode};
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
-use tidb_expr::scalar_function::ScalarFunction;
 use tidb_expr::schema::Schema;
 use tidb_planner_core_rule_util::{replace_column_of_expr, resolve_expr_and_replace};
 

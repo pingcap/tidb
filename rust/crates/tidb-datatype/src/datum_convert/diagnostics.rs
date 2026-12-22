@@ -70,7 +70,7 @@ mod tests {
                         .with_flen(4)
                         .with_decimal(2),
                     &context,
-                    &SessionTimeZone::utc(),
+                    SessionTimeZone::utc_ref(),
                 )
                 .unwrap();
             let error = result.error.unwrap().to_sql_error();
@@ -100,7 +100,7 @@ mod tests {
                         .with_flen(20)
                         .with_decimal(2),
                     &context,
-                    &SessionTimeZone::utc(),
+                    SessionTimeZone::utc_ref(),
                 )
                 .unwrap();
             assert!(result.error.is_none());
@@ -120,7 +120,7 @@ mod tests {
         ] {
             let input = Datum::new_vector_float32(crate::VectorFloat32::parse("[1]").unwrap());
             let result = input
-                .convert_to_in_context(&FieldType::new(code), &context, &SessionTimeZone::utc())
+                .convert_to_in_context(&FieldType::new(code), &context, SessionTimeZone::utc_ref())
                 .unwrap();
             assert!(input
                 .convert_to(&FieldType::new(code), crate::STRICT_FLAGS)
@@ -161,7 +161,7 @@ mod tests {
                     .convert_to_in_context(
                         &FieldType::new(FieldTypeCode::Year),
                         &context,
-                        &SessionTimeZone::utc(),
+                        SessionTimeZone::utc_ref(),
                     )
                     .unwrap();
                 assert_eq!(
@@ -193,7 +193,7 @@ mod tests {
                 let context = ConversionContext::new(flags, ConversionLocation::UTC, &warnings);
                 let input = Datum::Json(crate::BinaryJSON::parse(r#""1tail""#).unwrap());
                 let result = input
-                    .convert_to_in_context(&field, &context, &SessionTimeZone::utc())
+                    .convert_to_in_context(&field, &context, SessionTimeZone::utc_ref())
                     .unwrap();
                 assert_eq!(
                     result.value.sql_string().unwrap(),
@@ -216,7 +216,7 @@ mod tests {
             let context =
                 ConversionContext::new(crate::STRICT_FLAGS, ConversionLocation::UTC, &warnings);
             let result = Datum::new_string_datum("bad")
-                .convert_to_in_context(&field, &context, &SessionTimeZone::utc())
+                .convert_to_in_context(&field, &context, SessionTimeZone::utc_ref())
                 .unwrap();
             assert_eq!(result.value.sql_string().unwrap(), "");
             assert_eq!(result.error.unwrap().to_sql_error().code, 1265);
@@ -235,7 +235,7 @@ mod tests {
                 .convert_to_in_context(
                     &FieldType::new(FieldTypeCode::Bit).with_flen(8),
                     &context,
-                    &SessionTimeZone::utc(),
+                    SessionTimeZone::utc_ref(),
                 )
                 .unwrap();
             assert_eq!(
@@ -295,7 +295,7 @@ mod tests {
                 .convert_to_in_context(
                     &FieldType::new(code).with_flen(8),
                     &context,
-                    &SessionTimeZone::utc(),
+                    SessionTimeZone::utc_ref(),
                 )
                 .unwrap();
             assert_eq!(converted.value, expected);
@@ -336,7 +336,7 @@ mod tests {
             let warnings = Warnings::default();
             let context = ConversionContext::new(flags, ConversionLocation::UTC, &warnings);
             let converted = Datum::new_bytes_datum([b'a', b'b', 0xff, b'c'])
-                .convert_to_in_context(&field, &context, &SessionTimeZone::utc())
+                .convert_to_in_context(&field, &context, SessionTimeZone::utc_ref())
                 .unwrap();
             assert_eq!(converted.value.as_raw_bytes(), Some(b"ab".as_slice()));
             assert_eq!(
@@ -357,7 +357,7 @@ mod tests {
         let context =
             ConversionContext::new(crate::STRICT_FLAGS, ConversionLocation::UTC, &warnings);
         let converted = Datum::new_string_datum("ab中")
-            .convert_to_in_context(&field, &context, &SessionTimeZone::utc())
+            .convert_to_in_context(&field, &context, SessionTimeZone::utc_ref())
             .unwrap();
         assert_eq!(converted.value.as_raw_bytes(), Some(b"ab?".as_slice()));
         assert_eq!(
@@ -387,7 +387,7 @@ mod tests {
                         .convert_to_in_context(
                             &FieldType::new(code),
                             &context,
-                            &SessionTimeZone::utc(),
+                            SessionTimeZone::utc_ref(),
                         )
                         .unwrap();
                     let message =
@@ -425,7 +425,7 @@ mod tests {
                 .convert_to_in_context(
                     &FieldType::new(FieldTypeCode::Tiny).with_unsigned(unsigned),
                     &context,
-                    &SessionTimeZone::utc(),
+                    SessionTimeZone::utc_ref(),
                 )
                 .unwrap();
             assert_eq!(
@@ -450,7 +450,7 @@ mod tests {
                     .with_flen(3)
                     .with_decimal(1),
                 &context,
-                &SessionTimeZone::utc(),
+                SessionTimeZone::utc_ref(),
             )
             .unwrap();
         assert_eq!(result.value.sql_string().unwrap(), "99.9");
@@ -475,7 +475,7 @@ mod tests {
                 let warnings = Warnings::default();
                 let context = ConversionContext::new(flags, ConversionLocation::UTC, &warnings);
                 let result = input
-                    .convert_to_in_context(&field, &context, &SessionTimeZone::utc())
+                    .convert_to_in_context(&field, &context, SessionTimeZone::utc_ref())
                     .unwrap();
                 let expected = match (unsigned, mode == 0) {
                     (true, true) => Datum::UInt(u64::MAX),
@@ -496,7 +496,7 @@ mod tests {
                 let warnings = Warnings::default();
                 let context = ConversionContext::new(flags, ConversionLocation::UTC, &warnings);
                 let result = input
-                    .convert_to_in_context(&field, &context, &SessionTimeZone::utc())
+                    .convert_to_in_context(&field, &context, SessionTimeZone::utc_ref())
                     .unwrap();
                 assert_eq!(
                     result.value,
@@ -518,12 +518,12 @@ mod tests {
         let warnings = Warnings::default();
         let context = ConversionContext::new(flags, ConversionLocation::UTC, &warnings);
         let result = Datum::Bit(BinaryLiteral::from(vec![0, 65]))
-            .convert_to_in_context(&field, &context, &SessionTimeZone::utc())
+            .convert_to_in_context(&field, &context, SessionTimeZone::utc_ref())
             .unwrap();
         assert_eq!(result.value.sql_string().unwrap(), "65");
         assert!(result.error.is_none());
         let result = Datum::new_binary_literal(BinaryLiteral::from(vec![65]))
-            .convert_to_in_context(&field, &context, &SessionTimeZone::utc())
+            .convert_to_in_context(&field, &context, SessionTimeZone::utc_ref())
             .unwrap();
         assert_eq!(result.value.sql_string().unwrap(), "A");
     }
@@ -553,7 +553,7 @@ mod tests {
             let warnings = Warnings::default();
             let context = ConversionContext::new(flags, ConversionLocation::UTC, &warnings);
             let converted = Datum::new_string_datum(row.input)
-                .convert_to_in_context(&target, &context, &SessionTimeZone::utc())
+                .convert_to_in_context(&target, &context, SessionTimeZone::utc_ref())
                 .unwrap_or_else(|error| panic!("{case}: {error}"));
             assert_eq!(
                 converted.value.sql_string().unwrap(),
@@ -779,7 +779,7 @@ mod tests {
             );
             let target = FieldType::new(FieldTypeCode::from_mysql_type(code)).with_unsigned(true);
             let converted = Datum::new_string_datum(input)
-                .convert_to_in_context(&target, &context, &SessionTimeZone::utc())
+                .convert_to_in_context(&target, &context, SessionTimeZone::utc_ref())
                 .unwrap();
             assert_eq!(
                 converted.value,

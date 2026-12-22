@@ -58,7 +58,7 @@ pub fn assert_go_dag_zone_contract(
     mut stamp: impl FnMut(&SessionTimeZone) -> (String, i64),
 ) {
     let fixed = |name: &str, offset_secs: i32| SessionTimeZone::Fixed {
-        name: name.to_owned(),
+        name: name.to_owned().into(),
         offset_secs,
     };
     let rows: Vec<(SessionTimeZone, (String, i64))> = vec![

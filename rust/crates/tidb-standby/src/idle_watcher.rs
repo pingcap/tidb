@@ -62,7 +62,7 @@ impl LoadKeyspaceController {
         }
         self.on_conn_active();
         let controller = Arc::clone(self);
-        let _ = std::thread::Builder::new().name("standby-idle-watcher".to_owned()).spawn(move || loop {
+        let _ = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new().name("standby-idle-watcher".to_owned()), move || loop {
             tidb_goruntime::proc::sleep(Duration::from_secs(10));
             controller.check_idle(svr.as_ref(), max_idle_secs);
         });

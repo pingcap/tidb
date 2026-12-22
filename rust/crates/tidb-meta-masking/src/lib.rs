@@ -18,6 +18,9 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+mod expression;
+pub use expression::check_expression_syntax;
+
 use tidb_ast::{CiString, MaskingPolicyRestrictOps};
 use tidb_datatype::Datum;
 use tidb_model::{MaskingPolicyInfo, MaskingPolicyStatus, MaskingPolicyType, SchemaState};

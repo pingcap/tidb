@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex};
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::{Domain, UsageWorkerStop};
@@ -40,6 +40,7 @@ pub struct StatsMaintenanceWorker {
 }
 
 impl StatsMaintenanceWorker {
+    /// Starts the worker for `factory` under `stats_lease`.
     pub fn start(
         factory: &Arc<Domain>,
         stats_lease: StatsLease,
@@ -179,6 +180,7 @@ impl StatsMaintenanceWorker {
         })
     }
 
+    /// Stops the worker and joins it.
     pub fn shutdown(&mut self) {
         *self
             .stop

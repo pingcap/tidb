@@ -34,7 +34,7 @@ use tidb_timer::go_time::GoTime;
 use tidb_timer::mem_store::new_mem_timer_watch_event_notifier;
 use crate::notifier::new_etcd_timer_watch_event_notifier;
 use tidb_timer::store::{
-    Cond, Context, TimerCond, TimerStore, TimerStoreCore, TimerUpdate, TimerWatchEventNotifier,
+    Cond, Context, TimerStore, TimerStoreCore, TimerUpdate, TimerWatchEventNotifier,
     WatchTimerChan, WatchTimerEventType,
 };
 use tidb_timer::timer::{
@@ -717,11 +717,3 @@ pub fn new_table_timer_store<C: SessionContext + ?Sized + 'static>(
     )))
 }
 
-/// Convenience for callers building an id condition, mirroring the shape
-/// `store.go` uses internally.
-pub fn timer_id_cond(timer_id: &str) -> TimerCond {
-    TimerCond {
-        id: tidb_timer::store::OptionalVal::new(timer_id.to_string()),
-        ..Default::default()
-    }
-}

@@ -50,7 +50,6 @@ fn invalid_dates(ctx: &dyn Columns, left: Time, right: Time) -> Result<(), EvalE
     error
 }
 
-#[inline]
 fn project(
     ctx: &dyn Columns,
     left: [u8; 8],

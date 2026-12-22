@@ -46,7 +46,7 @@ struct GroupMetrics {
     name: String,
     fast_counters: RefCell<[Option<(prometheus::IntCounter, prometheus::IntCounter)>; 32]>,
     counters: RefCell<HashMap<u8, (prometheus::IntCounter, prometheus::IntCounter)>>,
-    durations: RefCell<Vec<(&'static str, prometheus::Histogram)>>,
+    durations: RefCell<Vec<(&'static str, tikv_client::metrics::ShardedHistogram)>>,
 }
 
 fn group_metrics(name: &str) -> Rc<GroupMetrics> {
@@ -125,8 +125,6 @@ fn note_resource_group_move(previous: &str, current: &str) {
 /// Each connection dispatch runs synchronously on one worker. A scope guard
 /// includes early returns and rejected commands without counting idle time.
 pub(crate) struct CommandMetrics {
-    ok: prometheus::IntCounter,
-    error: prometheus::IntCounter,
     pub(crate) skip: bool,
     pub(crate) sql_type: &'static str,
     /// Go `SessionVars.InMultiStmts` of a COM_QUERY: the duration covers the
@@ -166,20 +164,16 @@ impl CommandMetrics {
                 QUERIES.with_label_values(&[&label, "Error", resource_group]),
             )
         };
-        let (ok, error) = if (code as usize) < 32 {
-            let mut fast = group.fast_counters.borrow_mut();
-            fast[code as usize].get_or_insert_with(build_pair).clone()
+        // Resolved into the group's cache here and counted from it when the
+        // command ends (Go `QueryTotalCounter.WithLabelValues(...).Inc()`):
+        // the command holds no counter handles of its own, whose clone and
+        // drop wrote reference counts every connection shares.
+        if (code as usize) < 32 {
+            group.fast_counters.borrow_mut()[code as usize].get_or_insert_with(build_pair);
         } else {
-            group
-                .counters
-                .borrow_mut()
-                .entry(code)
-                .or_insert_with(build_pair)
-                .clone()
-        };
+            group.counters.borrow_mut().entry(code).or_insert_with(build_pair);
+        }
         Self {
-            ok,
-            error,
             skip: false,
             sql_type: "general",
             multi_statement: false,
@@ -199,8 +193,6 @@ impl CommandMetrics {
             let failed = COMMAND_FAILED.get();
             let mut rebound = Self::start(self.code, current);
             COMMAND_FAILED.set(failed);
-            self.ok = rebound.ok.clone();
-            self.error = rebound.error.clone();
             self.group = Rc::clone(&rebound.group);
             rebound.skip = true;
         }
@@ -231,10 +223,16 @@ impl Drop for CommandMetrics {
                 hist.observe(elapsed);
                 durations.push((sql_type, hist));
             }
-            if COMMAND_FAILED.get() {
-                self.error.inc();
-            } else {
-                self.ok.inc();
+            let failed = COMMAND_FAILED.get();
+            let count = |(ok, error): &(prometheus::IntCounter, prometheus::IntCounter)| {
+                if failed { error.inc() } else { ok.inc() }
+            };
+            if (self.code as usize) < 32 {
+                if let Some(pair) = &self.group.fast_counters.borrow()[self.code as usize] {
+                    count(pair);
+                }
+            } else if let Some(pair) = self.group.counters.borrow().get(&self.code) {
+                count(pair);
             }
         }
     }

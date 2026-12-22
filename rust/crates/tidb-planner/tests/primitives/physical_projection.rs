@@ -23,10 +23,10 @@ use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, PhysicalPlan, Phys
 fn projection_identity_and_stream_count_live_on_the_physical_tree() {
     let mut base = BasePhysicalPlan::with_id(1, "Projection", 4);
     base.tiflash_fine_grained_shuffle_stream_count = 8;
-    let plan = PhysicalPlan::Projection(PhysicalProjection {
+    let plan = PhysicalPlan::Projection(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalProjection {
         base,
         ..PhysicalProjection::default()
-    });
+    }));
     assert_eq!(plan.tp(), "Projection");
     assert_eq!(plan.query_block_offset(), 4);
     assert_eq!(plan.base().tiflash_fine_grained_shuffle_stream_count, 8);

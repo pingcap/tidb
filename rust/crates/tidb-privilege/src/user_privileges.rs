@@ -133,14 +133,24 @@ impl UserPrivileges<'_> {
                 }
             }
         }
-        self.handle.has_priv_mask_with_roles(
+        (self.handle.has_priv_mask_with_roles(
             self.user,
             self.host,
             active_roles,
             db,
             table,
             privilege.0,
-        ) && self.auth_plugin.is_none_or(|p| {
+        ) || !column.is_empty()
+            && self.handle.has_column_priv_mask_with_roles(
+                self.user,
+                self.host,
+                active_roles,
+                db,
+                table,
+                column,
+                privilege.0,
+            ))
+            && self.auth_plugin.is_none_or(|p| {
             p.verify_static(
                 self.user,
                 self.host,
@@ -157,7 +167,9 @@ impl UserPrivileges<'_> {
 /// Go `authenticateWithPlugin`'s two bound authorization closures.
 #[derive(Clone, Debug)]
 pub struct AuthPluginVerification {
+    /// The account's authentication plugin.
     pub plugin: tidb_extension::AuthPlugin,
+    /// The connection's TLS state.
     pub conn_state: Option<tidb_variable::vars::TlsConnectionState>,
 }
 

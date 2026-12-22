@@ -47,13 +47,13 @@ impl ReorgSessionVars {
                             tidb_datatype::SessionTimeZone::Local
                         }
                         Ok(tidb_timeutil::TimeZone::Fixed { name, offset_secs }) => {
-                            tidb_datatype::SessionTimeZone::Fixed { name, offset_secs }
+                            tidb_datatype::SessionTimeZone::Fixed { name: name.into(), offset_secs }
                         }
                         Err(_) => utc,
                     }
                 } else {
                     tidb_datatype::SessionTimeZone::Fixed {
-                        name,
+                        name: name.into(),
                         offset_secs: location.offset as i32,
                     }
                 }

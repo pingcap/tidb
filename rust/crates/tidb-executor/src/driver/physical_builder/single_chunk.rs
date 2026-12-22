@@ -45,13 +45,13 @@ mod tests {
     use tidb_exprctx::ZonedNoColumns;
     use tidb_kv::store_type::StoreType;
     use tidb_planner_core_operator_physicalop::{
-        BasePhysicalPlan, PhysicalTableReader, physical_table_reader::ReadReqType,
+        BasePhysicalPlan, PhysicalTableReader, PlanBox, physical_table_reader::ReadReqType,
     };
 
     #[test]
     fn grouped_first_row_requires_a_plain_column_and_a_tikv_reader() {
         let reader = |store_type| {
-            PhysicalPlan::TableReader(PhysicalTableReader {
+            PhysicalPlan::TableReader(PlanBox::new(PhysicalTableReader {
                 base: BasePhysicalPlan::with_id(2, "TableReader", 0),
                 table_plan: None,
                 store_type,
@@ -59,7 +59,8 @@ mod tests {
                 read_req_type: ReadReqType::Cop,
                 plan_part_info: None,
                 table_scan_and_partition_infos: Vec::new(),
-            })
+                exec_memo: Default::default(),
+            }))
         };
         let tikv = reader(StoreType::TiKv);
         let ty = FieldType::new(FieldTypeCode::LongLong);

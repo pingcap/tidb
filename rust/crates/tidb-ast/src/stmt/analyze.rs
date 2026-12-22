@@ -229,6 +229,33 @@ impl crate::Visitable for AnalyzeTableStmt {
         let _ = options;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            tables,
+            partitions,
+            no_write_to_binlog,
+            target,
+            options,
+        } = self;
+        if !crate::Visitable::accept_ref(target, visitor) {
+            return false;
+        }
+        for value in options.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        let _ = tables;
+        let _ = partitions;
+        let _ = no_write_to_binlog;
+        let _ = target;
+        let _ = options;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for AnalyzeTarget {
@@ -256,10 +283,46 @@ impl crate::Visitable for AnalyzeTarget {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Default => {}
+            Self::Index(field_0) => {
+                let _ = field_0;
+            }
+            Self::AllColumns => {}
+            Self::PredicateColumns => {}
+            Self::Columns(field_0) => {
+                let _ = field_0;
+            }
+            Self::Histogram { operation, columns } => {
+                if !crate::Visitable::accept_ref(operation, visitor) {
+                    return false;
+                }
+                let _ = operation;
+                let _ = columns;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for HistogramOperation {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Update => {}
+            Self::Drop => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -284,10 +347,39 @@ impl crate::Visitable for AnalyzeOption {
         let _ = kind;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { value, kind } = self;
+        if !crate::Visitable::accept_ref(kind, visitor) {
+            return false;
+        }
+        let _ = value;
+        let _ = kind;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for AnalyzeOptionKind {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::TopN => {}
+            Self::Buckets => {}
+            Self::CmSketchDepth => {}
+            Self::CmSketchWidth => {}
+            Self::Samples => {}
+            Self::SampleRate => {}
+            Self::NdvRate => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }

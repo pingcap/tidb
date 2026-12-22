@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Go `store/driver/txn`'s transaction over the vendored client-rust engine:
-//! `tikvStore.Begin` (`RealOptimisticTransactionOpener`), the transaction
+//! `tikvStore.Begin` (`TikvStorage`), the transaction
 //! facade (`client`) and the commit-protocol choice. The `pkg/kv` contracts
 //! and client-go-level outcomes it reports through stay in
 //! `tidb_kv::transaction`.
@@ -22,7 +22,7 @@ mod call_interceptor;
 mod coordinator;
 
 pub use coordinator::{
-    CommitProtocol, ProductionTransaction, RealOptimisticTransactionOpener, TikvTxn,
+    CommitProtocol, ProductionTransaction, TikvStorage, TikvTxn,
     SnapshotGetResult, StoreClient,
 };
 

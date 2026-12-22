@@ -141,11 +141,14 @@ pub enum CteProducerStatus {
 /// Go `property.SortItem` for operators that evaluate the ordering column.
 #[derive(Clone, Debug)]
 pub struct ColumnSortItem {
+    /// Go `Col`.
     pub col: tidb_expr::column::Column,
+    /// Go `Desc`.
     pub desc: bool,
 }
 
 impl ColumnSortItem {
+    /// A sort item on `col`, descending when `desc`.
     #[must_use]
     pub const fn new(col: tidb_expr::column::Column, desc: bool) -> Self {
         Self { col, desc }
@@ -291,18 +294,23 @@ impl IndexJoinRuntimeProp {
             table_range_scan,
         }
     }
+    /// Go `IndexJoinRuntimeProp.OtherConditions`.
     pub fn other_conditions(&self) -> &[tidb_expr::expression::Expression] {
         &self.other_conditions
     }
+    /// Go `IndexJoinRuntimeProp.OuterJoinKeys`.
     pub fn outer_join_keys(&self) -> &[tidb_expr::column::Column] {
         &self.outer_join_keys
     }
+    /// Go `IndexJoinRuntimeProp.InnerJoinKeys`.
     pub fn inner_join_keys(&self) -> &[tidb_expr::column::Column] {
         &self.inner_join_keys
     }
+    /// Go `IndexJoinRuntimeProp.AvgInnerRowCnt`.
     pub fn avg_inner_row_count(&self) -> f64 {
         self.avg_inner_row_count
     }
+    /// Go `IndexJoinRuntimeProp.TableRangeScan`.
     pub fn table_range_scan(&self) -> bool {
         self.table_range_scan
     }
@@ -310,15 +318,20 @@ impl IndexJoinRuntimeProp {
     /// The index-join suffix of Go PhysicalProperty.HashCode.
     pub fn hash_code(&self) -> Vec<u8> {
         let mut code = Vec::new();
+        self.write_hash_code(&mut code);
+        code
+    }
+
+    /// [`Self::hash_code`] appended to `code`.
+    pub fn write_hash_code(&self, code: &mut Vec<u8>) {
         for expression in &self.other_conditions {
-            expression.write_hash_code(&mut code);
+            expression.write_hash_code(code);
         }
         for column in self.outer_join_keys.iter().chain(&self.inner_join_keys) {
-            encode_column_id(&mut code, column.unique_id);
+            encode_column_id(code, column.unique_id);
         }
-        tidb_codec::encode_float(&mut code, self.avg_inner_row_count);
-        encode_bool(&mut code, self.table_range_scan);
-        code
+        tidb_codec::encode_float(code, self.avg_inner_row_count);
+        encode_bool(code, self.table_range_scan);
     }
     /// Go `IndexJoinRuntimeProp.CloneEssentialFields`.
     pub fn clone_essential_fields(&self) -> Self {
@@ -447,14 +460,14 @@ pub fn interpret_vector_search_expr(expr: &tidb_expr::expression::Expression) ->
     for arg in function.get_args() {
         match arg {
             Expression::Column(value) => {
-                if !is_vector(value.ret_type.as_ref()) {
+                if !is_vector(value.ret_type.as_deref()) {
                     return None;
                 }
                 column = Some(value);
                 columns += 1;
             }
             Expression::Constant(value) => {
-                if !is_vector(value.ret_type.as_ref()) {
+                if !is_vector(value.ret_type.as_deref()) {
                     return None;
                 }
                 constant = Some(value);
@@ -924,16 +937,23 @@ impl PhysicalProperty {
     /// Go `HashCode`, with every source field included in the same order.
     pub fn hash_code(&self) -> Vec<u8> {
         let mut code = Vec::new();
-        encode_bool(&mut code, self.can_add_enforcer);
-        tidb_codec::encode_int(&mut code, i64::from(self.task_tp.raw()));
-        tidb_codec::encode_float(&mut code, self.expected_cnt);
-        encode_sort_items(&mut code, &self.sort_items);
+        self.write_hash_code(&mut code);
+        code
+    }
+
+    /// [`Self::hash_code`] appended to `code` (a caller's reused buffer).
+    pub fn write_hash_code(&self, code: &mut Vec<u8>) {
+        let code = code;
+        encode_bool(code, self.can_add_enforcer);
+        tidb_codec::encode_int(code, i64::from(self.task_tp.raw()));
+        tidb_codec::encode_float(code, self.expected_cnt);
+        encode_sort_items(code, &self.sort_items);
         if self.task_tp == TaskType::Mpp {
-            tidb_codec::encode_int(&mut code, i64::from(self.mpp_partition_tp.raw()));
+            tidb_codec::encode_int(code, i64::from(self.mpp_partition_tp.raw()));
             for column in &self.mpp_partition_cols {
-                encode_column_id(&mut code, column.col.unique_id);
+                encode_column_id(code, column.col.unique_id);
                 tidb_codec::encode_int(
-                    &mut code,
+                    code,
                     if column.collate_id < 0 {
                         i64::from(column.collate_id)
                     } else {
@@ -942,36 +962,35 @@ impl PhysicalProperty {
                 );
             }
             if let Some(vector) = &self.vector_prop.search_info {
-                encode_column_id(&mut code, vector.column.unique_id);
-                tidb_codec::encode_int(&mut code, i64::from(vector.fn_pb_code));
+                encode_column_id(code, vector.column.unique_id);
+                tidb_codec::encode_int(code, i64::from(vector.fn_pb_code));
             }
         }
-        tidb_codec::encode_int(&mut code, self.cte_producer_status as i64);
+        tidb_codec::encode_int(code, self.cte_producer_status as i64);
         if let Some(index_join) = &self.index_join_prop {
-            code.extend_from_slice(&index_join.hash_code());
+            index_join.write_hash_code(code);
         }
-        encode_bool(&mut code, self.no_cop_push_down);
+        encode_bool(code, self.no_cop_push_down);
         if let Some(partial) = &self.partial_order_info {
-            tidb_codec::encode_int(&mut code, 1);
-            encode_sort_items(&mut code, &partial.sort_items);
+            tidb_codec::encode_int(code, 1);
+            encode_sort_items(code, &partial.sort_items);
         } else {
-            tidb_codec::encode_int(&mut code, 0);
+            tidb_codec::encode_int(code, 0);
         }
-        encode_sort_items(&mut code, &self.advisory_sort_items);
+        encode_sort_items(code, &self.advisory_sort_items);
         if let Some(skip) = &self.skip_scan_info {
-            tidb_codec::encode_int(&mut code, 1);
-            tidb_codec::encode_int(&mut code, self.sort_items.len() as i64);
+            tidb_codec::encode_int(code, 1);
+            tidb_codec::encode_int(code, self.sort_items.len() as i64);
             match &skip.target_col {
-                None => tidb_codec::encode_int(&mut code, 0),
+                None => tidb_codec::encode_int(code, 0),
                 Some(target) => {
-                    tidb_codec::encode_int(&mut code, 1);
-                    encode_column_id(&mut code, target.unique_id);
+                    tidb_codec::encode_int(code, 1);
+                    encode_column_id(code, target.unique_id);
                 }
             }
         } else {
-            tidb_codec::encode_int(&mut code, 0);
+            tidb_codec::encode_int(code, 0);
         }
-        code
     }
 
     /// Go `PhysicalProperty.MemoryUsage` (`physical_property.go:747`): the

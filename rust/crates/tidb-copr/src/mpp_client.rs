@@ -2131,7 +2131,7 @@ mod mpp_read_batch_tests {
     /// TiFlash without the autoscaler); an application rejection never does.
     #[test]
     fn compute_cache_batch_dispatch_policy_and_application_errors() {
-        let config = tidb_config::config_tree::config::get_global_config();
+        let config = tidb_config::config_tree::config::retain_global_config();
         struct Restore(Arc<tidb_config::config_tree::config::Config>);
         impl Drop for Restore {
             fn drop(&mut self) {

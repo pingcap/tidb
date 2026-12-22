@@ -650,9 +650,10 @@ pub fn logical_column_types(plan: &LogicalPlan) -> Vec<tidb_datatype::FieldType>
                 .columns
                 .iter()
                 .map(|column| {
-                    column.ret_type.clone().unwrap_or_else(|| {
-                        tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)
-                    })
+                    column.ret_type.as_deref().map_or_else(
+                        || tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
+                        tidb_datatype::FieldType::clone,
+                    )
                 })
                 .collect()
         })
@@ -810,6 +811,20 @@ pub fn insert_plan(
             },
         )?;
         ctx.set_block_as_names(builder.statement_block_as_names());
+        // Go `buildInsert`: "The assignments are evaluated on the existing
+        // row" -- `recordMaskingPolicyRowRead` over the target table.
+        if !insert.on_duplicate.is_empty() {
+            let target = builder.resolve_insert_target(insert)?;
+            if let Some((_, tbl_info)) = catalog.table_info_by_name(&target.database, &target.table) {
+                crate::masking_policy_restrict::record_masking_policy_row_read(
+                    catalog,
+                    ctx,
+                    &column_ids,
+                    &ctx.session_zone(),
+                    &tbl_info,
+                )?;
+            }
+        }
         Ok((
             built,
             (std::mem::take(&mut builder.visit_info), std::mem::take(&mut builder.table_mode_check_tables)),

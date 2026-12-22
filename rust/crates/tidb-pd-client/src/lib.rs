@@ -8,6 +8,7 @@
 use tidb_jemalloc as _;
 
 mod etcd;
+mod etcd_rpc;
 mod model;
 pub mod rm_client;
 mod security;

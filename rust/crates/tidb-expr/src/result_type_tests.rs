@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use tidb_datatype::Datum;
 use crate::wrap_cast::MAX_BLOB_WIDTH;
 use crate::constant::Constant;
 
@@ -189,7 +190,6 @@ fn temporal_casts_keep_native_result_types() {
 mod round_truncate_type_source_tests {
     use super::*;
     use crate::column::Column;
-    use crate::scalar_function::ScalarFunction;
     use tidb_chunk::chunk::Chunk;
 
     fn column(code: FieldTypeCode, flen: i64, decimal: i64) -> Expression {
@@ -277,7 +277,6 @@ mod round_truncate_type_source_tests {
 mod ceil_floor_type_source_tests {
     use super::*;
     use crate::column::Column;
-    use crate::scalar_function::ScalarFunction;
     use tidb_chunk::chunk::Chunk;
 
     fn decimal(flen: i64, scale: i64) -> Expression {

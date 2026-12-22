@@ -93,11 +93,6 @@ impl EnumParseError {
         &self.context
     }
 
-    /// Returns the exact context bytes, including invalid UTF-8.
-    pub fn context_bytes(&self) -> &[u8] {
-        self.context.as_bytes()
-    }
-
     /// Returns the exact wrapped Go error bytes. Rust [`fmt::Display`] can
     /// represent only UTF-8 and is therefore a lossy convenience when the
     /// source context contains invalid bytes.

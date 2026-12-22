@@ -127,12 +127,39 @@ impl Visitor for VariableBinder<'_> {
     }
 }
 
+/// Whether [`Session::bind_variables`] would rewrite `stmt`: it replaces
+/// every `@@var` read, and nothing else, over the same walk.
+pub(crate) fn binds_system_variables(stmt: &mut Stmt) -> bool {
+    struct Finder(bool);
+    impl Visitor for Finder {
+        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
+            if node.downcast_mut::<tidb_ast::Expr>().is_some_and(|expr| matches!(expr, tidb_ast::Expr::SysVar { .. })) {
+                self.0 = true;
+            }
+            self.0
+        }
+
+        fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
+            !self.0
+        }
+    }
+    let mut finder = Finder(false);
+    match stmt {
+        Stmt::Query(query) => {
+            query.accept(&mut finder);
+        }
+        Stmt::Dml(dml) => {
+            dml.accept(&mut finder);
+        }
+        _ => {}
+    }
+    finder.0
+}
+
 /// Maps a variable error onto the driver error the wire layer renders.
 pub(crate) fn var_error(error: VarError) -> DriverError {
     DriverError::from(error)
 }
-
-pub(crate) use tidb_datatype::datum_text::sysvar_datum_text as datum_text;
 
 impl Session {
     /// Go session.SetGlobalSysVar notifies after validation/hooks and before
@@ -220,6 +247,11 @@ impl Session {
     /// connection's `SET RESOURCE GROUP` selection is used.
     #[must_use]
     pub fn statement_resource_group<'a>(&'a self, stmt: &Stmt) -> Cow<'a, str> {
+        // A statement without hints runs in the session's group; only hints
+        // are parsed for a `RESOURCE_GROUP` one.
+        if statement_hints(stmt).is_none_or(|hints| hints.is_empty()) {
+            return Cow::Borrowed(&self.vars.resource_group);
+        }
         let stmt_hints = parse_statement_hints_without_catalog(stmt, &self.vars.current_db);
         if stmt_hints.has_resource_group && self.resource_group_hint_rejection().is_none() {
             // Go `ExecuteStmt`: a hinted group that does not exist falls back
@@ -302,14 +334,29 @@ impl Session {
         } else {
             self.active_resource_group.as_str()
         };
-        let priority = self.lock_catalog().ok().and_then(|catalog| {
-            catalog.resource_group(group).and_then(|info| info.settings.as_ref()).map(|settings| settings.priority)
-        });
-        match priority {
+        // The group's `PRIORITY` changes only with the schema: every
+        // statement asks, so the answer is kept per (schema version, group).
+        let Ok(catalog) = self.lock_catalog() else {
+            return Priority::Normal;
+        };
+        let version = catalog.schema_meta_version();
+        let mut memo = self.statement_handles.goroutine_priority.borrow_mut();
+        if let Some((kept_version, kept_group, priority)) = memo.as_ref() {
+            if *kept_version == version && kept_group == group {
+                return *priority;
+            }
+        }
+        let priority = match catalog
+            .resource_group(group)
+            .and_then(|info| info.settings.as_ref())
+            .map(|settings| settings.priority)
+        {
             Some(1) => Priority::Low,
             Some(16) => Priority::High,
             _ => Priority::Normal,
-        }
+        };
+        *memo = Some((version, group.to_owned(), priority));
+        priority
     }
 
     fn resolve_statement_resource_group(&mut self, stmt: &Stmt) {
@@ -555,7 +602,7 @@ impl Session {
         // `gorun`).
         if let tidb_ast::Expr::Column(path) = bound {
             if let [word] = path.as_slice() {
-                return Ok(Datum::new_string_datum(word.as_str().clone()));
+                return Ok(Datum::new_string_datum(word.as_str()));
             }
         }
         // Go SetExecutor evaluates constants directly, without allocating a
@@ -1032,8 +1079,10 @@ pub(crate) fn parse_statement_hints_without_catalog(
     stmt: &Stmt,
     current_database: &str,
 ) -> tidb_hint::StmtHints {
-    let empty = tidb_ast::HintList::default();
-    let hints = statement_hints(stmt).unwrap_or(&empty);
+    let Some(hints) = statement_hints(stmt).filter(|hints| !hints.is_empty()) else {
+        // Go `ParseStmtHints` of no hints: the defaults.
+        return tidb_hint::StmtHints::default();
+    };
     let mut set_var_checker = set_var_hint_checker;
     let mut hypo_index_checker = |_database: &str, _table: &str, _column: &str| {
         Err("hypothetical-index metadata is unavailable in this hint consumer".to_owned())

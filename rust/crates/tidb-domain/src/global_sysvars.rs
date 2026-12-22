@@ -141,6 +141,8 @@ struct AtomicGlobalSettings {
     enable_check_constraint: std::sync::atomic::AtomicBool,
     resource_control_enabled: std::sync::atomic::AtomicBool,
     resource_control_strict_mode: std::sync::atomic::AtomicBool,
+    restricted_read_only: std::sync::atomic::AtomicBool,
+    super_read_only: std::sync::atomic::AtomicBool,
     enable_instance_plan_cache: std::sync::atomic::AtomicBool,
     prepared_plan_cache_memory_monitor: std::sync::atomic::AtomicBool,
     /// `f64::to_bits` of the guard ratio.
@@ -164,6 +166,8 @@ impl Default for AtomicGlobalSettings {
             resource_control_strict_mode: std::sync::atomic::AtomicBool::new(
                 tidb_vardef::defaults::DEF_TIDB_RESOURCE_CONTROL_STRICT_MODE,
             ),
+            restricted_read_only: std::sync::atomic::AtomicBool::new(false),
+            super_read_only: std::sync::atomic::AtomicBool::new(false),
             enable_instance_plan_cache: std::sync::atomic::AtomicBool::new(false),
             prepared_plan_cache_memory_monitor: std::sync::atomic::AtomicBool::new(true),
             prepared_plan_cache_memory_guard_ratio: std::sync::atomic::AtomicU64::new(
@@ -398,6 +402,18 @@ impl tidb_variable::GlobalVarAccessor for GlobalSysvars {
         GlobalSysvars::resource_control_strict_mode(self)
     }
 
+    fn restricted_read_only(&self) -> bool {
+        self.atomic_settings
+            .restricted_read_only
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn super_read_only(&self) -> bool {
+        self.atomic_settings
+            .super_read_only
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn enable_instance_plan_cache(&self) -> bool {
         self.atomic_settings
             .enable_instance_plan_cache
@@ -558,7 +574,6 @@ impl GlobalSysvars {
         }
     }
 
-    #[inline]
     fn run_get_global_hook_at(&self, index: usize, name: &str) -> Option<String> {
         let word = index >> 6;
         if word < self.get_global_hook_bits.len()
@@ -930,6 +945,11 @@ impl GlobalSysvars {
         let rc_strict = effective(tidb_vardef::tidb_vars::TIDB_RESOURCE_CONTROL_STRICT_MODE);
         let resource_control_strict_mode =
             rc_strict.eq_ignore_ascii_case("on") || rc_strict == "1";
+        let restricted_ro = effective(tidb_vardef::tidb_vars::TIDB_RESTRICTED_READ_ONLY);
+        let restricted_read_only =
+            restricted_ro.eq_ignore_ascii_case("on") || restricted_ro == "1";
+        let super_ro = effective(tidb_vardef::tidb_vars::TIDB_SUPER_READ_ONLY);
+        let super_read_only = super_ro.eq_ignore_ascii_case("on") || super_ro == "1";
         let inst_pc = effective("tidb_enable_instance_plan_cache");
         let enable_instance_plan_cache =
             inst_pc.eq_ignore_ascii_case("on") || inst_pc == "1";
@@ -963,6 +983,12 @@ impl GlobalSysvars {
         self.atomic_settings
             .resource_control_strict_mode
             .store(resource_control_strict_mode, ord);
+        self.atomic_settings
+            .restricted_read_only
+            .store(restricted_read_only, ord);
+        self.atomic_settings
+            .super_read_only
+            .store(super_read_only, ord);
         self.atomic_settings
             .enable_instance_plan_cache
             .store(enable_instance_plan_cache, ord);
@@ -1092,7 +1118,7 @@ impl GlobalSysvars {
         // Go `validateScope` (`variable.go:265`): `SET GLOBAL` is admitted by
         // `sv.HasGlobalScope() || sv.HasInstanceScope()`, so `SET GLOBAL
         // tidb_general_log = 1` is legal and lands in the instance tier.
-        self.set_with_time_zone(name, value, &tidb_datatype::SessionTimeZone::utc())
+        self.set_with_time_zone(name, value, tidb_datatype::SessionTimeZone::utc_ref())
     }
 
     /// `SET GLOBAL` with the issuing session's time zone.

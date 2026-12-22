@@ -76,6 +76,19 @@ impl crate::Visitable for AdminAlterDdlJobOption {
         let _ = value;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { name, value } = self;
+        if !crate::Visitable::accept_ref(value, visitor) {
+            return false;
+        }
+        let _ = name;
+        let _ = value;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for AdminAlterDdlJobsStmt {
@@ -89,6 +102,24 @@ impl crate::Visitable for AdminAlterDdlJobsStmt {
         } = self;
         for value in options.iter_mut() {
             if !crate::Visitable::accept(value, visitor) {
+                return false;
+            }
+        }
+        let _ = job_number;
+        let _ = options;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            job_number,
+            options,
+        } = self;
+        for value in options.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
                 return false;
             }
         }

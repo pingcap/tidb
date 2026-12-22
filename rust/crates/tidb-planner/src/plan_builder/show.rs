@@ -386,7 +386,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let show_columns = schema.columns.clone();
         p.base.base.set_schema(Some(schema));
         p.base.base.set_output_names(names);
-        let mut np = LogicalPlan::Show(p);
+        let mut np = LogicalPlan::Show(Box::new(p));
         let mut stacked = false;
         // Go: "If we have ShowPredicateExtractor, we do not buildSelection
         // with Pattern"; the pattern tests the first output column.
@@ -423,7 +423,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 vec![ByItems::new(Expression::Column(order_by), false)],
             );
             sort.base.set_children(vec![np]);
-            np = LogicalPlan::Sort(sort);
+            np = LogicalPlan::Sort(Box::new(sort));
         }
         Ok(Plan::Logical(np))
     }
@@ -446,7 +446,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }
         p.base.base.set_schema(Some(schema));
         p.base.base.set_output_names(names);
-        let plan = LogicalPlan::ShowDDLJobs(p);
+        let plan = LogicalPlan::ShowDDLJobs(Box::new(p));
         match where_clause {
             Some(where_clause) => self.build_selection(plan, where_clause, &BTreeMap::new()),
             None => Ok(plan),
@@ -473,6 +473,6 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         projection.base.set_children(vec![plan]);
         projection.base.base.set_schema(Some(Schema::new(projected)));
         projection.base.base.set_output_names(names);
-        Ok(LogicalPlan::Projection(projection))
+        Ok(LogicalPlan::Projection(Box::new(projection)))
     }
 }

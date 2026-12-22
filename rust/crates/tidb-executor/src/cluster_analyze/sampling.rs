@@ -83,7 +83,6 @@ pub fn encode_columns_request(
     }
 }
 
-#[inline]
 fn analyze_column_descriptor(
     column: &PushdownScanColumn,
 ) -> Result<tidb_planner_core_operator_logicalop::tikv_scan_spec::ScanColumnInfo, AnalyzeError> {
@@ -117,7 +116,6 @@ fn is_scalar_column(column: &PushdownScanColumn) -> bool {
     column.origin_default.is_none() && column.field_type.with_elems_visible(<[_]>::is_empty)
 }
 
-#[inline]
 fn encode_columns_in_one_pass(
     mut request: tipb::AnalyzeReq,
     columns: &[PushdownScanColumn],
@@ -289,7 +287,6 @@ fn encode_single_labeled_column(
 const SCALAR_COLUMN_BOOL_FIELDS_SIZE: usize = 2 * 3;
 const SCALAR_COLUMN_WIRE_CAPACITY: usize = 2 + 6 * (1 + 10) + SCALAR_COLUMN_BOOL_FIELDS_SIZE;
 
-#[inline]
 fn scalar_column_wire(
     fields: crate::cop_reader::ColumnProtoScalars,
     scratch: &mut [u8; SCALAR_COLUMN_WIRE_CAPACITY],
@@ -311,7 +308,6 @@ fn scalar_column_wire(
     &scratch[..2 + length]
 }
 
-#[inline]
 fn write_column_varint(output: &mut [u8], key: u8, value: u64) -> &mut [u8] {
     if value < 128 {
         output[..2].copy_from_slice(&[key, value as u8]);
@@ -746,7 +742,7 @@ pub(crate) fn adaptive_anlayze_dist_sql_concurrency(
 
 pub(crate) struct SamplingCancellation {
     done: tidb_goruntime::chan::Sender<()>,
-    worker: Option<std::thread::JoinHandle<()>>,
+    worker: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl SamplingCancellation {
@@ -756,9 +752,8 @@ impl SamplingCancellation {
     ) -> Result<Self, AnalyzeError> {
         let killed = killer.get_kill_event_chan();
         let (done, finished) = tidb_goruntime::chan::bounded(1);
-        let worker = std::thread::Builder::new()
-            .name("analyze-cancel".to_owned())
-            .spawn(tidb_cpuprofile::labels::inherit(move || {
+        let worker = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+            .name("analyze-cancel".to_owned()), tidb_cpuprofile::labels::inherit(move || {
                 tidb_goruntime::select! {
                     recv(killed) -> _ => cancellation.cancel(),
                     recv(finished) -> _ => {},
@@ -782,7 +777,7 @@ impl Drop for SamplingCancellation {
 }
 
 pub(crate) fn analyze_table<S>(
-    opener: &tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>,
+    opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
     table: &TableInfo,
     physical_id: i64,
     statement: &super::AnalyzeStatement,
@@ -894,7 +889,7 @@ where
 /// count and FM sketch from its keys.
 #[allow(clippy::too_many_arguments)]
 fn handle_ndv_for_special_indexes<S>(
-    opener: &tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>,
+    opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
     table: &TableInfo,
     physical_id: i64,
     special_indexes: &[(usize, &crate::analyze::AnalyzedIndex)],
@@ -1088,7 +1083,7 @@ fn set_analyze_store_batch(
 /// Uses the process-owned region cache and lock recovery; only sampled
 /// collector responses cross the TiKV boundary.
 pub(super) fn collect_regions<S>(
-    opener: &tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>,
+    opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
     schema: &SamplingSchema,
     plan: &AnalyzePlan,
     request: EncodedColumnRequest,
@@ -1556,7 +1551,7 @@ mod tests {
             tidb_codec::encode_value(&[Datum::UInt(u64::MAX)]).unwrap(),
         )];
         let handle = schema
-            .decode_handle(&mut row, &tidb_datatype::SessionTimeZone::utc())
+            .decode_handle(&mut row, tidb_datatype::SessionTimeZone::utc_ref())
             .unwrap();
         assert_eq!(handle.encoded(), tidb_kv::IntHandle::new(-1).encoded());
         assert_eq!(row, vec![Datum::UInt(u64::MAX)]);
@@ -1609,7 +1604,7 @@ mod tests {
 /// coprocessor client (`copr.CopClient` over the `KVStore`): here the node's
 /// client-rust store, which the opener carries.
 pub(crate) fn native_transport<S: tidb_store_driver_txn::transaction::StoreClient>(
-    opener: &tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener<S>,
+    opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
     timeout: std::time::Duration,
 ) -> Result<
     tidb_copr::cop_paging::NativeCopTransport<dyn tidb_copr::cop_store::NativeCopStore>,

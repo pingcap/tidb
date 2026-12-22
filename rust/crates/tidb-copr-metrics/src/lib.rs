@@ -47,14 +47,17 @@ pub fn copr_cache_metric_snapshot() -> CoprCacheMetricSnapshot {
     }
 }
 
+/// Counts a coprocessor cache eviction.
 pub fn record_evict() {
     EVICT.fetch_add(1, Relaxed);
 }
 
+/// Counts a coprocessor cache hit.
 pub fn record_hit() {
     HIT.fetch_add(1, Relaxed);
 }
 
+/// Counts a coprocessor cache miss.
 pub fn record_miss() {
     MISS.fetch_add(1, Relaxed);
 }

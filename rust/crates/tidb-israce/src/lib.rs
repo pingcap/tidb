@@ -14,9 +14,9 @@
 
 //! Build-time race-instrumentation status.
 
-/// Whether this build uses the source-equivalent race configuration.
-
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
+
+/// Whether this build uses the source-equivalent race configuration.
 pub const RACE_ENABLED: bool = cfg!(feature = "race");

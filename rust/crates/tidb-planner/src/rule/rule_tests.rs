@@ -25,7 +25,6 @@
 use tidb_planner_core_base::PlanCacheMarker;
 use std::cell::RefCell;
 
-use tidb_ast::CiString;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_expression_aggregation::ByItems;
 use tidb_expr::column::Column;
@@ -39,7 +38,6 @@ use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_base::PlanIdAllocator;
 
 use tidb_planner_core_operator_logicalop::aggregation::{LogicalAggregation, AGG_FUNC_COUNT, AGG_FUNC_FIRST_ROW};
-use tidb_planner_core_operator_logicalop::apply::LogicalApply;
 use tidb_planner_core_operator_logicalop::data_source::DataSource;
 use tidb_planner_core_operator_logicalop::fold::{fold_owned, Descend, OwnedRewrite};
 use tidb_planner_core_operator_logicalop::join::LogicalJoin;
@@ -124,7 +122,7 @@ fn column(id: i64) -> Column {
     let mut col = Column::default();
     col.unique_id = id;
     col.id = id;
-    col.ret_type = Some(int_type());
+    col.ret_type = Some(tidb_datatype::SharedFieldType::new(int_type()));
     col
 }
 
@@ -205,7 +203,7 @@ fn base(allocator: &PlanIdAllocator, tp: &str, schema: Option<Schema>) -> BaseLo
 
 fn data_source(allocator: &PlanIdAllocator, ids: &[i64]) -> LogicalPlan {
     let source = DataSource::new(base(allocator, "DataSource", Some(schema_of(ids))), 1, "t");
-    LogicalPlan::DataSource(source)
+    LogicalPlan::DataSource(Box::new(source))
 }
 
 fn selection_over(
@@ -213,10 +211,10 @@ fn selection_over(
     conditions: Vec<Expression>,
     child: LogicalPlan,
 ) -> LogicalPlan {
-    let mut node = LogicalPlan::Selection(LogicalSelection::new(
+    let mut node = LogicalPlan::Selection(Box::new(LogicalSelection::new(
         base(allocator, "Selection", None),
         conditions,
-    ));
+    )));
     node.set_children(vec![child]);
     node
 }
@@ -246,10 +244,10 @@ impl OwnedRewrite for CountingRewrite {
     type Up = usize;
 
     fn descend(&mut self, node: &mut LogicalPlan, depth: usize) -> Descend<usize, usize> {
-        Descend::Children(vec![depth + 1; node.children().len()])
+        Descend::Children(tidb_planner_core_operator_logicalop::fold::Downs::from_elem(depth + 1, node.children().len()))
     }
 
-    fn ascend(&mut self, node: LogicalPlan, child_ups: Vec<usize>) -> (LogicalPlan, usize) {
+    fn ascend(&mut self, node: LogicalPlan, child_ups: tidb_planner_core_operator_logicalop::fold::Ups<usize>) -> (LogicalPlan, usize) {
         self.seen += 1;
         let deepest = child_ups.into_iter().max().unwrap_or(0);
         (node, deepest + 1)
@@ -266,10 +264,10 @@ impl OwnedRewrite for DropSelections {
     type Up = ();
 
     fn descend(&mut self, node: &mut LogicalPlan, (): ()) -> Descend<(), ()> {
-        Descend::Children(vec![(); node.children().len()])
+        Descend::Children(tidb_planner_core_operator_logicalop::fold::Downs::from_elem((), node.children().len()))
     }
 
-    fn ascend(&mut self, mut node: LogicalPlan, _ups: Vec<()>) -> (LogicalPlan, ()) {
+    fn ascend(&mut self, mut node: LogicalPlan, _ups: tidb_planner_core_operator_logicalop::fold::Ups<()>) -> (LogicalPlan, ()) {
         if matches!(node, LogicalPlan::Selection(_)) {
             let mut children = node.base_mut().take_children();
             if !children.is_empty() {
@@ -333,7 +331,7 @@ fn fold_owned_stop_leaves_the_children_untouched() {
         fn descend(&mut self, _node: &mut LogicalPlan, (): ()) -> Descend<(), usize> {
             Descend::Stop(99)
         }
-        fn ascend(&mut self, node: LogicalPlan, _ups: Vec<usize>) -> (LogicalPlan, usize) {
+        fn ascend(&mut self, node: LogicalPlan, _ups: tidb_planner_core_operator_logicalop::fold::Ups<usize>) -> (LogicalPlan, usize) {
             (node, 0)
         }
     }
@@ -408,12 +406,12 @@ fn logical_optimize_runs_the_ported_rules_in_order_and_reports_the_rest() {
     // A Selection over a DataSource, with a TopN above.
     let source = data_source(&allocator, &[1, 2]);
     let filtered = selection_over(&allocator, vec![eq_const(1, 7)], source);
-    let mut topn = LogicalPlan::TopN(LogicalTopN::new(
+    let mut topn = LogicalPlan::TopN(Box::new(LogicalTopN::new(
         base(&allocator, "TopN", None),
         Vec::new(),
         0,
         5,
-    ));
+    )));
     topn.set_children(vec![filtered]);
 
     let flag = flags::PRUNE_COLUMNS
@@ -458,14 +456,14 @@ fn aggregation_elimination_requires_the_complete_strong_unique_key() {
     let ctx = test_context(&allocator);
     let mut source_schema = schema_of(&[1, 2, 3]);
     source_schema.pk_or_uk = vec![vec![column(1), column(2)]];
-    let source = LogicalPlan::DataSource(DataSource::new(
+    let source = LogicalPlan::DataSource(Box::new(DataSource::new(
         base(&allocator, "DataSource", Some(source_schema)),
         1,
         "t",
-    ));
+    )));
     let count = tidb_expression_aggregation::AggFuncDesc {
         base: tidb_expression_aggregation::BaseFuncDesc {
-            name: AGG_FUNC_COUNT.to_owned(),
+            name: AGG_FUNC_COUNT.into(),
             args: vec![col_expr(3)],
             ret_type: int_type(),
         },
@@ -474,11 +472,11 @@ fn aggregation_elimination_requires_the_complete_strong_unique_key() {
         order_by_items: Vec::new(),
         grouping_id: 0,
     };
-    let mut aggregation = LogicalPlan::Aggregation(LogicalAggregation::new(
+    let mut aggregation = LogicalPlan::Aggregation(Box::new(LogicalAggregation::new(
         base(&allocator, "Aggregation", Some(schema_of(&[9]))),
         vec![count],
         vec![col_expr(1), col_expr(2)],
-    ));
+    )));
     aggregation.set_children(vec![source]);
 
     let outcome = logical_optimize(&ctx, flags::ELIMINATE_AGG, aggregation)
@@ -488,14 +486,14 @@ fn aggregation_elimination_requires_the_complete_strong_unique_key() {
 
     let mut incomplete_schema = schema_of(&[1, 2, 3]);
     incomplete_schema.pk_or_uk = vec![vec![column(1), column(2)]];
-    let source = LogicalPlan::DataSource(DataSource::new(
+    let source = LogicalPlan::DataSource(Box::new(DataSource::new(
         base(&allocator, "DataSource", Some(incomplete_schema)),
         1,
         "t",
-    ));
+    )));
     let count = tidb_expression_aggregation::AggFuncDesc {
         base: tidb_expression_aggregation::BaseFuncDesc {
-            name: AGG_FUNC_COUNT.to_owned(),
+            name: AGG_FUNC_COUNT.into(),
             args: vec![col_expr(3)],
             ret_type: int_type(),
         },
@@ -504,11 +502,11 @@ fn aggregation_elimination_requires_the_complete_strong_unique_key() {
         order_by_items: Vec::new(),
         grouping_id: 0,
     };
-    let mut aggregation = LogicalPlan::Aggregation(LogicalAggregation::new(
+    let mut aggregation = LogicalPlan::Aggregation(Box::new(LogicalAggregation::new(
         base(&allocator, "Aggregation", Some(schema_of(&[9]))),
         vec![count],
         vec![col_expr(1)],
-    ));
+    )));
     aggregation.set_children(vec![source]);
     let outcome = logical_optimize(&ctx, flags::ELIMINATE_AGG, aggregation)
         .expect("an ineligible aggregation remains intact");
@@ -596,10 +594,10 @@ fn add_selection_collapses_a_constant_false_filter_to_a_table_dual() {
 fn add_selection_leaves_an_already_empty_dual_alone() {
     let allocator = PlanIdAllocator::new();
     let ctx = test_context(&allocator);
-    let dual = LogicalPlan::TableDual(tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual::new(
+    let dual = LogicalPlan::TableDual(Box::new(tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual::new(
         base(&allocator, "TableDual", Some(schema_of(&[1]))),
         0,
-    ));
+    )));
     let id = dual.id();
     let out = add_selection(&ctx, dual, vec![eq_const(1, 7)], 0);
     assert_eq!(out.id(), id);
@@ -666,10 +664,10 @@ fn predicate_push_down_moves_a_selection_below_a_projection() {
     let projection = unary(
         &allocator,
         "Projection",
-        LogicalPlan::Projection(LogicalProjection::new(
+        LogicalPlan::Projection(Box::new(LogicalProjection::new(
             base(&allocator, "Projection", Some(schema_of(&[1]))),
             vec![col_expr(1)],
-        )),
+        ))),
         source,
     );
     let root = selection_over(&allocator, vec![eq_const(1, 7)], projection);
@@ -703,7 +701,7 @@ fn predicate_push_down_does_not_cross_a_limit() {
     let limit = unary(
         &allocator,
         "Limit",
-        LogicalPlan::Limit(LogicalLimit::new(base(&allocator, "Limit", None), 0, 10)),
+        LogicalPlan::Limit(Box::new(LogicalLimit::new(base(&allocator, "Limit", None), 0, 10))),
         source,
     );
     let root = selection_over(&allocator, vec![eq_const(1, 7)], limit);
@@ -734,16 +732,16 @@ fn predicate_push_down_attaches_a_projection_leftover_below_the_projection() {
     let limit = unary(
         &allocator,
         "Limit",
-        LogicalPlan::Limit(LogicalLimit::new(base(&allocator, "Limit", None), 0, 10)),
+        LogicalPlan::Limit(Box::new(LogicalLimit::new(base(&allocator, "Limit", None), 0, 10))),
         source,
     );
     let projection = unary(
         &allocator,
         "Projection",
-        LogicalPlan::Projection(LogicalProjection::new(
+        LogicalPlan::Projection(Box::new(LogicalProjection::new(
             base(&allocator, "Projection", Some(schema_of(&[1]))),
             vec![col_expr(1)],
-        )),
+        ))),
         limit,
     );
     let root = selection_over(&allocator, vec![eq_const(1, 7)], projection);
@@ -774,7 +772,7 @@ fn predicate_push_down_collapses_a_constant_false_selection_to_a_dual() {
     let limit = unary(
         &allocator,
         "Limit",
-        LogicalPlan::Limit(LogicalLimit::new(base(&allocator, "Limit", None), 0, 10)),
+        LogicalPlan::Limit(Box::new(LogicalLimit::new(base(&allocator, "Limit", None), 0, 10))),
         source,
     );
     let root = selection_over(&allocator, vec![const_false()], limit);
@@ -793,7 +791,7 @@ fn predicate_push_down_splits_an_inner_join_condition_by_side() {
         LogicalJoinType::Inner,
     );
     join.other_conditions = vec![eq_cols(1, 3)];
-    let mut join = LogicalPlan::Join(join);
+    let mut join = LogicalPlan::Join(Box::new(join));
     join.set_children(vec![left, right]);
     // WHERE left.a > 7 AND right.c > 9
     let gt_const = |id: i64, value: i64| {
@@ -839,20 +837,20 @@ fn predicate_push_down_drops_not_is_null_for_a_not_null_child_column() {
     let mut left_schema = schema_of(&[1]);
     left_schema.columns[0]
         .ret_type
-        .as_mut()
+        .as_deref_mut()
         .unwrap()
         .add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
     let left_column = left_schema.columns[0].clone();
-    let left = LogicalPlan::DataSource(DataSource::new(
+    let left = LogicalPlan::DataSource(Box::new(DataSource::new(
         base(&allocator, "DataSource", Some(left_schema)),
         1,
         "t",
-    ));
+    )));
     let right = data_source(&allocator, &[2]);
-    let mut join = LogicalPlan::Join(LogicalJoin::new(
+    let mut join = LogicalPlan::Join(Box::new(LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1, 2]))),
         LogicalJoinType::Inner,
-    ));
+    )));
     join.set_children(vec![left, right]);
     let is_null = tidb_expr::new_function_base(
         &tidb_exprctx::NoColumns,
@@ -890,7 +888,7 @@ fn predicate_push_down_propagates_a_constant_across_an_inner_join_key() {
         LogicalJoinType::Inner,
     );
     join.other_conditions = vec![eq_cols(1, 2)];
-    let mut join = LogicalPlan::Join(join);
+    let mut join = LogicalPlan::Join(Box::new(join));
     join.set_children(vec![left, right]);
     let root = selection_over(&allocator, vec![eq_const(2, 7)], join);
 
@@ -938,7 +936,7 @@ fn predicate_push_down_derives_an_inner_filter_for_a_left_outer_join() {
         LogicalJoinType::LeftOuter,
     );
     join.other_conditions = vec![eq_cols(1, 2)];
-    let mut join = LogicalPlan::Join(join);
+    let mut join = LogicalPlan::Join(Box::new(join));
     join.set_children(vec![left, right]);
     let root = selection_over(&allocator, vec![gt_const(1, 7)], join);
 
@@ -980,7 +978,7 @@ fn predicate_push_down_turns_a_null_rejected_left_outer_join_into_an_inner_join(
         LogicalJoinType::LeftOuter,
     );
     join.other_conditions = vec![eq_cols(1, 2)];
-    let mut join = LogicalPlan::Join(join);
+    let mut join = LogicalPlan::Join(Box::new(join));
     join.set_children(vec![left, right]);
     // `gt(col2, 7)` reads only the inner (right) side, so it null-rejects it.
     let root = selection_over(&allocator, vec![gt_const(2, 7)], join);
@@ -1003,16 +1001,16 @@ fn constant_propagation_pulls_a_projected_child_predicate_above_an_inner_join() 
     let ctx = test_context(&allocator);
     let source = data_source(&allocator, &[1]);
     let selection = selection_over(&allocator, vec![eq_const(1, 7)], source);
-    let mut projection = LogicalPlan::Projection(LogicalProjection::new(
+    let mut projection = LogicalPlan::Projection(Box::new(LogicalProjection::new(
         base(&allocator, "Projection", Some(schema_of(&[10]))),
         vec![col_expr(1)],
-    ));
+    )));
     projection.set_children(vec![selection]);
     let right = data_source(&allocator, &[20]);
-    let mut join = LogicalPlan::Join(LogicalJoin::new(
+    let mut join = LogicalPlan::Join(Box::new(LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[10, 20]))),
         LogicalJoinType::Inner,
-    ));
+    )));
     join.set_children(vec![projection, right]);
 
     let out = tidb_planner_core_rule::rule_constant_propagation::constant_propagation(&ctx, join);
@@ -1037,15 +1035,15 @@ fn constant_propagation_keeps_go_preorder_for_nested_joins() {
         vec![eq_const(1, 7)],
         data_source(&allocator, &[1]),
     );
-    let mut inner = LogicalPlan::Join(LogicalJoin::new(
+    let mut inner = LogicalPlan::Join(Box::new(LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1, 2]))),
         LogicalJoinType::Inner,
-    ));
+    )));
     inner.set_children(vec![selected, data_source(&allocator, &[2])]);
-    let mut outer = LogicalPlan::Join(LogicalJoin::new(
+    let mut outer = LogicalPlan::Join(Box::new(LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1, 2, 3]))),
         LogicalJoinType::Inner,
-    ));
+    )));
     outer.set_children(vec![inner, data_source(&allocator, &[3])]);
 
     let out = tidb_planner_core_rule::rule_constant_propagation::constant_propagation(&ctx, outer);
@@ -1068,7 +1066,7 @@ fn predicate_push_down_does_not_synthesize_a_transitive_join_key() {
         LogicalJoinType::Inner,
     );
     lower_join.other_conditions = vec![eq_cols(1, 2)];
-    let mut lower_join = LogicalPlan::Join(lower_join);
+    let mut lower_join = LogicalPlan::Join(Box::new(lower_join));
     lower_join.set_children(vec![
         data_source(&allocator, &[1]),
         data_source(&allocator, &[2]),
@@ -1079,7 +1077,7 @@ fn predicate_push_down_does_not_synthesize_a_transitive_join_key() {
         LogicalJoinType::Inner,
     );
     upper_join.other_conditions = vec![eq_cols(1, 3)];
-    let mut root = LogicalPlan::Join(upper_join);
+    let mut root = LogicalPlan::Join(Box::new(upper_join));
     root.set_children(vec![lower_join, data_source(&allocator, &[3])]);
 
     let out = push(&ctx, root);
@@ -1180,7 +1178,7 @@ fn predicate_push_down_keeps_an_aggregate_filter_above_a_non_group_by_column() {
     // `first_row(a)` for the group-by column and `count(b)` for column 9.
     let desc = |name: &str, arg: i64| tidb_expression_aggregation::AggFuncDesc {
         base: tidb_expression_aggregation::BaseFuncDesc {
-            name: name.to_owned(),
+            name: name.into(),
             args: vec![col_expr(arg)],
             ret_type: int_type(),
         },
@@ -1194,7 +1192,7 @@ fn predicate_push_down_keeps_an_aggregate_filter_above_a_non_group_by_column() {
         vec![desc(AGG_FUNC_FIRST_ROW, 1), desc(AGG_FUNC_COUNT, 2)],
         vec![col_expr(1)],
     );
-    let mut agg = LogicalPlan::Aggregation(agg);
+    let mut agg = LogicalPlan::Aggregation(Box::new(agg));
     agg.set_children(vec![source]);
     // `a` IS a group-by column and so may be pushed; column 9 is the aggregate
     // output and may not.
@@ -1227,7 +1225,7 @@ fn logical_fn(name: &str, args: Vec<Expression>) -> Expression {
 fn grouped_count_over_source(allocator: &PlanIdAllocator) -> LogicalPlan {
     let desc = |name: &str, arg: i64| tidb_expression_aggregation::AggFuncDesc {
         base: tidb_expression_aggregation::BaseFuncDesc {
-            name: name.to_owned(),
+            name: name.into(),
             args: vec![col_expr(arg)],
             ret_type: int_type(),
         },
@@ -1236,11 +1234,11 @@ fn grouped_count_over_source(allocator: &PlanIdAllocator) -> LogicalPlan {
         order_by_items: Vec::new(),
         grouping_id: 0,
     };
-    let mut agg = LogicalPlan::Aggregation(LogicalAggregation::new(
+    let mut agg = LogicalPlan::Aggregation(Box::new(LogicalAggregation::new(
         base(allocator, "Aggregation", Some(schema_of(&[1, 9]))),
         vec![desc(AGG_FUNC_FIRST_ROW, 1), desc(AGG_FUNC_COUNT, 2)],
         vec![col_expr(1)],
-    ));
+    )));
     agg.set_children(vec![data_source(allocator, &[1, 2])]);
     agg
 }
@@ -1375,7 +1373,7 @@ fn partition_processor_puts_union_scan_inside_each_partition_branch() {
     ctx.plan_cache_marker = Some(&marker);
 
     let (plan, changed) = PartitionProcessor
-        .optimize(&ctx, LogicalPlan::UnionScan(union_scan))
+        .optimize(&ctx, LogicalPlan::UnionScan(Box::new(union_scan)))
         .expect("static partition rewrite");
     assert!(!changed);
     let LogicalPlan::PartitionUnionAll(union) = &plan else {
@@ -1470,17 +1468,17 @@ fn partition_processor_normalizes_both_condition_lists_and_folds_false() {
 fn column_pruning_zero_column_schema_exemptions_match_go() {
     let allocator = PlanIdAllocator::new();
 
-    let empty_child = LogicalPlan::TableDual(tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual::new(
+    let empty_child = LogicalPlan::TableDual(Box::new(tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual::new(
         base(&allocator, "TableDual", Some(Schema::default())),
         1,
-    ));
+    )));
     let inherited = selection_over(&allocator, Vec::new(), empty_child);
     assert!(no_unexpected_zero_column_schema(&inherited));
 
-    let dual = LogicalPlan::TableDual(tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual::new(
+    let dual = LogicalPlan::TableDual(Box::new(tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual::new(
         base(&allocator, "TableDual", Some(Schema::default())),
         1,
-    ));
+    )));
     assert!(no_unexpected_zero_column_schema(&dual));
 
     let own_empty_schema = data_source(&allocator, &[]);
@@ -1561,7 +1559,7 @@ fn column_pruning_projects_condition_only_columns_below_a_partition_union() {
 
     let (plan, failure) = tidb_planner_core_operator_logicalop::rewrite::prune_columns(
         &ctx,
-        LogicalPlan::PartitionUnionAll(union),
+        LogicalPlan::PartitionUnionAll(Box::new(union)),
         vec![column(1), column(3)],
     );
     assert!(failure.is_none());
@@ -1604,7 +1602,7 @@ fn column_pruning_repairs_an_aggregate_that_lost_every_function() {
     let source = data_source(&allocator, &[1, 2]);
     let count_desc = tidb_expression_aggregation::AggFuncDesc {
         base: tidb_expression_aggregation::BaseFuncDesc {
-            name: AGG_FUNC_COUNT.to_owned(),
+            name: AGG_FUNC_COUNT.into(),
             args: vec![col_expr(2)],
             ret_type: int_type(),
         },
@@ -1613,11 +1611,11 @@ fn column_pruning_repairs_an_aggregate_that_lost_every_function() {
         order_by_items: Vec::new(),
         grouping_id: 0,
     };
-    let mut agg = LogicalPlan::Aggregation(LogicalAggregation::new(
+    let mut agg = LogicalPlan::Aggregation(Box::new(LogicalAggregation::new(
         base(&allocator, "Aggregation", Some(schema_of(&[9]))),
         vec![count_desc],
         vec![col_expr(1)],
-    ));
+    )));
     agg.set_children(vec![source]);
 
     // The parent uses nothing, so the single `count` output is pruned and Go's
@@ -1644,7 +1642,7 @@ fn column_pruning_splits_a_join_used_set_by_side() {
         LogicalJoinType::Inner,
     );
     join.other_conditions = vec![eq_cols(2, 4)];
-    let mut join = LogicalPlan::Join(join);
+    let mut join = LogicalPlan::Join(Box::new(join));
     join.set_children(vec![left, right]);
 
     let (plan, failure) = tidb_planner_core_operator_logicalop::rewrite::prune_columns(&ctx, join, vec![column(1)]);
@@ -1688,15 +1686,15 @@ fn topn_push_down_absorbs_a_sort_below_a_topn() {
     let sort = unary(
         &allocator,
         "Sort",
-        LogicalPlan::Sort(LogicalSort::new(base(&allocator, "Sort", None), Vec::new())),
+        LogicalPlan::Sort(Box::new(LogicalSort::new(base(&allocator, "Sort", None), Vec::new()))),
         source,
     );
-    let mut topn = LogicalPlan::TopN(LogicalTopN::new(
+    let mut topn = LogicalPlan::TopN(Box::new(LogicalTopN::new(
         base(&allocator, "TopN", None),
         Vec::new(),
         0,
         5,
-    ));
+    )));
     topn.set_children(vec![sort]);
 
     let out = push_down_topn(topn, None);
@@ -1714,25 +1712,25 @@ fn topn_keeps_travelling_after_it_absorbs_a_sort() {
     // from reaching a double-read DataSource.
     let allocator = PlanIdAllocator::new();
     let source = data_source(&allocator, &[1]);
-    let mut projection = LogicalPlan::Projection(LogicalProjection::new(
+    let mut projection = LogicalPlan::Projection(Box::new(LogicalProjection::new(
         base(&allocator, "Projection", Some(schema_of(&[1]))),
         vec![Expression::Column(column(1))],
-    ));
+    )));
     projection.set_children(vec![source]);
     let sort = unary(
         &allocator,
         "Sort",
-        LogicalPlan::Sort(LogicalSort::new(
+        LogicalPlan::Sort(Box::new(LogicalSort::new(
             base(&allocator, "Sort", None),
             vec![ByItems::new(Expression::Column(column(1)), false)],
-        )),
+        ))),
         projection,
     );
-    let mut limit = LogicalPlan::Limit(LogicalLimit::new(
+    let mut limit = LogicalPlan::Limit(Box::new(LogicalLimit::new(
         base(&allocator, "Limit", Some(schema_of(&[1]))),
         0,
         3,
-    ));
+    )));
     limit.set_children(vec![sort]);
 
     let out = push_down_topn(limit, None);
@@ -1752,10 +1750,10 @@ fn topn_push_down_substitutes_projection_columns() {
     // `ColumnSubstitute` back to `topN.ByItems` before descending.
     let allocator = PlanIdAllocator::new();
     let source = data_source(&allocator, &[1]);
-    let mut projection = LogicalPlan::Projection(LogicalProjection::new(
+    let mut projection = LogicalPlan::Projection(Box::new(LogicalProjection::new(
         base(&allocator, "Projection", Some(schema_of(&[2]))),
         vec![Expression::Column(column(1))],
-    ));
+    )));
     projection.set_children(vec![source]);
     let topn = LogicalTopN::new(
         base(&allocator, "TopN", Some(schema_of(&[2]))),
@@ -1789,17 +1787,17 @@ fn topn_push_down_leaves_a_join_alone() {
     let allocator = PlanIdAllocator::new();
     let left = data_source(&allocator, &[1]);
     let right = data_source(&allocator, &[2]);
-    let mut join = LogicalPlan::Join(LogicalJoin::new(
+    let mut join = LogicalPlan::Join(Box::new(LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1, 2]))),
         LogicalJoinType::LeftOuter,
-    ));
+    )));
     join.set_children(vec![left, right]);
-    let mut topn = LogicalPlan::TopN(LogicalTopN::new(
+    let mut topn = LogicalPlan::TopN(Box::new(LogicalTopN::new(
         base(&allocator, "TopN", None),
         Vec::new(),
         0,
         5,
-    ));
+    )));
     topn.set_children(vec![join]);
 
     let out = push_down_topn(topn, None);
@@ -1831,24 +1829,24 @@ fn topn_push_down_enters_a_left_join_whose_inner_side_is_unique() {
         1,
         "t",
     );
-    let left = LogicalPlan::DataSource(left);
+    let left = LogicalPlan::DataSource(Box::new(left));
     let right = DataSource::new(base(&allocator, "DataSource", Some(right_schema)), 1, "t");
-    let right = LogicalPlan::DataSource(right);
-    let mut join = LogicalPlan::Join(LogicalJoin::new(
+    let right = LogicalPlan::DataSource(Box::new(right));
+    let mut join = LogicalPlan::Join(Box::new(LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1, 2]))),
         LogicalJoinType::LeftOuter,
-    ));
+    )));
     join.set_children(vec![left, right]);
     let join_ref = match &mut join {
         LogicalPlan::Join(op) => op,
         _ => unreachable!(),
     };
     join_ref.equal_conditions.push(eq_scalar(1, 2));
-    let mut topn = LogicalPlan::Limit(LogicalLimit::new(
+    let mut topn = LogicalPlan::Limit(Box::new(LogicalLimit::new(
         base(&allocator, "Limit", Some(schema_of(&[1, 2]))),
         0,
         5,
-    ));
+    )));
     topn.set_children(vec![join]);
 
     let out = push_down_topn(topn, None);
@@ -1892,21 +1890,21 @@ fn topn_push_down_keeps_the_limit_above_a_left_join_with_a_wide_inner_side() {
     let allocator = PlanIdAllocator::new();
     let left = data_source(&allocator, &[1]);
     let right = data_source(&allocator, &[2]);
-    let mut join = LogicalPlan::Join(LogicalJoin::new(
+    let mut join = LogicalPlan::Join(Box::new(LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1, 2]))),
         LogicalJoinType::LeftOuter,
-    ));
+    )));
     join.set_children(vec![left, right]);
     let join_ref = match &mut join {
         LogicalPlan::Join(op) => op,
         _ => unreachable!(),
     };
     join_ref.equal_conditions.push(eq_scalar(1, 2));
-    let mut limit = LogicalPlan::Limit(LogicalLimit::new(
+    let mut limit = LogicalPlan::Limit(Box::new(LogicalLimit::new(
         base(&allocator, "Limit", Some(schema_of(&[1, 2]))),
         3,
         5,
-    ));
+    )));
     limit.set_children(vec![join]);
 
     let out = push_down_topn(limit, None);
@@ -1942,18 +1940,18 @@ fn topn_push_down_over_an_inner_join_takes_the_base_body() {
     right_schema.pk_or_uk = vec![vec![column(2)]];
     let left = data_source(&allocator, &[1]);
     let right = DataSource::new(base(&allocator, "DataSource", Some(right_schema)), 1, "t");
-    let right = LogicalPlan::DataSource(right);
-    let mut join = LogicalPlan::Join(LogicalJoin::new(
+    let right = LogicalPlan::DataSource(Box::new(right));
+    let mut join = LogicalPlan::Join(Box::new(LogicalJoin::new(
         base(&allocator, "Join", Some(schema_of(&[1, 2]))),
         LogicalJoinType::Inner,
-    ));
+    )));
     join.set_children(vec![left, right]);
-    let mut topn = LogicalPlan::TopN(LogicalTopN::new(
+    let mut topn = LogicalPlan::TopN(Box::new(LogicalTopN::new(
         base(&allocator, "TopN", None),
         Vec::new(),
         0,
         5,
-    ));
+    )));
     topn.set_children(vec![join]);
 
     let out = push_down_topn(topn, None);
@@ -1993,13 +1991,13 @@ fn build_key_info_portal_runs_bottom_up_over_the_whole_tree() {
                 info
             }),
     ];
-    let source = LogicalPlan::DataSource(source);
+    let source = LogicalPlan::DataSource(Box::new(source));
 
-    let mut limit = LogicalPlan::Limit(LogicalLimit::new(
+    let mut limit = LogicalPlan::Limit(Box::new(LogicalLimit::new(
         base(&allocator, "Limit", Some(schema_of(&[1, 2]))),
         0,
         1,
-    ));
+    )));
     limit.set_children(vec![source]);
 
     let out = tidb_planner_core_operator_logicalop::rewrite::build_key_info_portal(limit);
@@ -2027,7 +2025,7 @@ fn predicate_push_down_returns_the_predicates_unpushed_at_a_leaf() {
     let leaf = LogicalPlan::DataSource({ let mut fixture = tidb_planner_core_operator_logicalop::data_source::DataSource {
         base,
         ..tidb_planner_core_operator_logicalop::data_source::DataSource::default()
-    }; fixture.set_table_id(1); fixture });
+    }; fixture.set_table_id(1); Box::new(fixture) });
     let (rest, root) = leaf
         .predicate_push_down(&ctx, Vec::new())
         .map_err(|(_, error)| error)

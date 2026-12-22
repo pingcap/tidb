@@ -458,7 +458,7 @@ pub(crate) fn tiflash_replica_rows(catalog: &SessionExtendedInfoSchema, visibili
             continue;
         };
         let fallback = f64::from(replica.available);
-        let progress = if let Some(pi) = table.meta().read().get_partition_info() {
+        let progress = if let Some(pi) = table.read_meta().get_partition_info() {
             let ids = pi.read().definitions.map_visible(|definition| definition.id);
             if ids.is_empty() {
                 fallback
@@ -541,7 +541,7 @@ fn key_column_usage_rows(catalog: &SessionExtendedInfoSchema, visibility: &Schem
                 ));
             }
         }
-for foreign_key in table.meta().read().foreign_keys.iter_deref() {
+for foreign_key in table.read_meta().foreign_keys.iter_deref() {
     let foreign_key = foreign_key.read();
             if foreign_key.state != tidb_model::SchemaState::PUBLIC {
                 continue;
@@ -743,7 +743,7 @@ fn table_constraints_rows(catalog: &SessionExtendedInfoSchema, visibility: &Sche
                 constraint_type,
             ));
         }
-for foreign_key in table.meta().read().foreign_keys.iter_deref() {
+for foreign_key in table.read_meta().foreign_keys.iter_deref() {
     let foreign_key = foreign_key.read();
             if foreign_key.state != tidb_model::SchemaState::PUBLIC {
                 continue;
@@ -768,7 +768,7 @@ fn referential_constraints_rows(
         let Some(TableEntry::Kv(table)) = catalog.table_in(&schema, &table_name) else {
             continue;
         };
-for foreign_key in table.meta().read().foreign_keys.iter_deref() {
+for foreign_key in table.read_meta().foreign_keys.iter_deref() {
     let foreign_key = foreign_key.read();
             if foreign_key.state != tidb_model::SchemaState::PUBLIC {
                 continue;
@@ -1674,7 +1674,7 @@ fn tables_rows(
                 false,
                 true,
                 false,
-                &tidb_datatype::SessionTimeZone::utc(),
+                tidb_datatype::SessionTimeZone::utc_ref(),
             )
             .map(|parsed| tidb_datatype::Datum::Time(parsed.time))
             .unwrap_or(tidb_datatype::Datum::Null)

@@ -384,6 +384,46 @@ fn last_insert_id_function_and_wire_value_are_one_publication() {
     );
 }
 
+/// Go `session.LastInsertID()` returns `StmtCtx.LastInsertID` whenever it is
+/// non-zero, regardless of statement kind (including `UPDATE ... SET x =
+/// LAST_INSERT_ID(...)` via plain SQL or prepared statements, matching JDBC
+/// `StatementRegressionTest.testBustedGGKWithPSExecute`).
+#[test]
+fn update_last_insert_id_arg_sets_wire_statement_insert_id() {
+    let mut session = Session::new();
+    session
+        .run("CREATE TABLE seq (name VARCHAR(32) NOT NULL PRIMARY KEY, next_val BIGINT NOT NULL)")
+        .unwrap();
+    session
+        .run("INSERT INTO seq VALUES ('test-sequence', 1234)")
+        .unwrap();
+
+    session
+        .run("UPDATE seq SET next_val = LAST_INSERT_ID(next_val + 4) WHERE name = 'test-sequence'")
+        .unwrap();
+    assert_eq!(session.statement_insert_id(), 1238, "wire: plain UPDATE");
+    assert_eq!(session_scalar(&mut session, "SELECT LAST_INSERT_ID()"), "1238");
+
+    session
+        .run("PREPARE p FROM 'UPDATE seq SET next_val = LAST_INSERT_ID(next_val + ?) WHERE name = ?'")
+        .unwrap();
+    session.run("SET @inc = 6, @name = 'test-sequence'").unwrap();
+    session.run("EXECUTE p USING @inc, @name").unwrap();
+    assert_eq!(session.statement_insert_id(), 1244, "wire: prepared UPDATE");
+    assert_eq!(session_scalar(&mut session, "SELECT LAST_INSERT_ID()"), "1244");
+
+    // Explicit AUTO_INCREMENT value still wins on the wire when LAST_INSERT_ID(0)
+    // sets LastInsertID = 0 (Go `if StmtCtx.LastInsertID > 0 { return ... } return InsertID`).
+    session
+        .run("CREATE TABLE w2 (id BIGINT AUTO_INCREMENT PRIMARY KEY, v BIGINT)")
+        .unwrap();
+    session
+        .run("INSERT INTO w2 VALUES (50, LAST_INSERT_ID(0))")
+        .unwrap();
+    assert_eq!(session.statement_insert_id(), 50);
+    assert_eq!(session_scalar(&mut session, "SELECT LAST_INSERT_ID()"), "0");
+}
+
 /// Go `getLastStmtInConn`'s pprof label normalizes a query with
 /// `errors.RedactLogEnable`, pingcap/errors' constant `"ON"`: the literals
 /// are replaced whatever `tidb_redact_log` says.

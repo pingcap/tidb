@@ -73,6 +73,7 @@ pub struct HashAggExecBuild {
     pub has_distinct: bool,
     /// Go `HashAggPartialConcurrency()` and `HashAggFinalConcurrency()`.
     pub partial_concurrency: usize,
+    /// Go `HashAggFinalConcurrency()`.
     pub final_concurrency: usize,
     /// Go `TrackAggregateMemoryUsage`.
     pub track_aggregate_memory_usage: bool,
@@ -111,7 +112,6 @@ pub struct HashAggExec<C: Columns + Send + Sync + 'static> {
     /// `None` while the parallel path's fetcher owns it
     /// ([`ParallelExec::child_back`]).
     child: Option<Box<dyn Executor>>,
-    child_schema: Schema,
     child_field_types: Vec<FieldType>,
     ctx: Arc<C>,
     memory: StatementMemory,
@@ -168,7 +168,6 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
     /// Go `buildHashAggFromChildExec`'s executor.
     #[must_use]
     pub fn new(meta: ExecutorMeta, child: Box<dyn Executor>, ctx: C, memory: StatementMemory, build: HashAggExecBuild) -> Self {
-        let child_schema = child.schema().clone();
         let child_field_types = child.ret_field_types().to_vec();
         // Go leaves `childResult` and `tmpChkForSpill` nil until
         // `initForUnparallelExec` takes them from the pool; a parallel
@@ -179,7 +178,6 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         Self {
             meta,
             child: Some(child),
-            child_schema,
             child_field_types,
             ctx: Arc::new(ctx),
             memory,
@@ -187,7 +185,8 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             final_agg_funcs: Arc::new(build.final_agg_funcs),
             group_by_items: Arc::new(build.group_by_items),
             default_val: build.default_val,
-            is_child_return_empty: true,
+            // As in Go, only parallel initialization assumes an empty child.
+            is_child_return_empty: false,
             is_unparallel_exec: build.is_unparallel_exec,
             has_distinct: build.has_distinct,
             partial_concurrency: build.partial_concurrency,
@@ -362,7 +361,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                 sz += r.bytes() as i64;
                 partial_results_map.push(r);
             }
-            let mut base = BaseHashAggWorker::new(finish_rx.clone(), Arc::clone(&self.partial_agg_funcs), max_chunk_size, Arc::clone(&self.mem_tracker));
+            let mut base = BaseHashAggWorker::new(finish_rx.clone(), Arc::clone(&self.partial_agg_funcs), Arc::clone(&self.mem_tracker));
             base.stats = stats.as_mut().map(HashAggRuntimeStats::partial_worker);
             // Go `e.NewChunkWithCapacity(e.Children(0).RetFieldTypes(), 0,
             // e.MaxChunkSize())`: the executor's `AllocPool`.
@@ -404,7 +403,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
 
         let mut final_workers = Vec::with_capacity(final_concurrency);
         for (_, receiver) in &partial_output {
-            let mut base = BaseHashAggWorker::new(finish_rx.clone(), Arc::clone(&self.final_agg_funcs), max_chunk_size, Arc::clone(&self.mem_tracker));
+            let mut base = BaseHashAggWorker::new(finish_rx.clone(), Arc::clone(&self.final_agg_funcs), Arc::clone(&self.mem_tracker));
             base.stats = stats.as_mut().map(HashAggRuntimeStats::final_worker);
             let partial_result_map = new_agg_partial_result_mapper();
             // There is a bucket in the empty mapper.

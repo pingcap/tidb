@@ -480,7 +480,14 @@ impl BuilderParts<'_> {
                 tidb_mysql::to_lowercase(view),
             ));
         }
-        build(&mut builder)
+        let built = build(&mut builder)?;
+        // Go `PlanBuilder.Build`: "An expression that is invalid for its
+        // original column, and was not built for the value of a masking
+        // policy instead."
+        if let Some(pending) = builder.masking_sources.as_ref().and_then(|sources| sources.pending_error()) {
+            return Err(PlanError::from(pending));
+        }
+        Ok(built)
     }
 }
 
@@ -747,12 +754,13 @@ pub fn build_logical_plan(
 ) -> Result<(LogicalPlan, Option<LogicalPlan>, u64, Vec<VisitInfo>, Vec<(String, tidb_model::TableMode)>), PlanError> {
     let ctx = parts.ctx;
     parts.build(Some(query), building_view, |builder| {
-        let node = tidb_resolve::NodeW::new(query.clone());
+        // The statement's AST, borrowed: Go's builder reads the node in place.
+        let node = tidb_resolve::NodeW::new(query);
         // Go `PlanBuilder.Build`: SQL_CALC_FOUND_ROWS in views created before
         // native support was ignored; keep ignoring it there, otherwise a
         // view's count can replace the outer query's total.
         builder.found_rows_stmt_ctx = Some(ctx.clone());
-        let plan = match &node.node {
+        let plan = match node.node {
             tidb_ast::QueryStmt::Select(select)
                 if builder.should_calc_found_rows(select) && builder.building_view_stack.is_empty() =>
             {
@@ -1035,7 +1043,18 @@ pub fn optimize_query_stmt(
                 &fast_plan_privilege,
             )?,
         };
-        if let Some(plan) = fast {
+        // Go `Optimize`: `core.RecordFastPlanMaskingPolicyReads`; a plan it
+        // refuses takes the normal planning.
+        if let Some(plan) = fast.filter(|plan| {
+            crate::masking_policy_restrict::record_fast_plan_masking_policy_reads(
+                catalog,
+                ctx,
+                parts.column_ids,
+                &ctx.session_zone(),
+                plan,
+                &[],
+            )
+        }) {
             return Ok(plan);
         }
     }
@@ -1046,8 +1065,10 @@ pub fn optimize_query_stmt(
     // Go `optimize` -> `buildLogicalPlan` -> `PlanBuilder.Build`, past
     // `TryFastPlan`: the statement's one build, whose visit infos
     // `CheckPrivilege` reads before the optimizer runs.
-    let (_, physical) = optimize_query(parts, query, BuildVisits::Check, QueryBuild::Statement)
+    let (logical, physical) = optimize_query(parts, query, BuildVisits::Check, QueryBuild::Statement)
         .map_err(planner_error_to_driver)?;
+    // Go's collector frees the logical plan after the response is written.
+    tidb_goruntime::deferred_drop::defer_drop(logical);
     // Go `buildSelectInto` optimizes the target query (whose own
     // `CheckPrivilege` ran above) and only then appends FILE, which the
     // statement's `CheckPrivilege` checks.
@@ -1352,17 +1373,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         if hints.ignore_plan_cache {
             return false;
         }
-        // Compared, not kept: `get_system` would copy the value into a
-        // `String` for every statement that consults the plan cache.
-        let hint_only = self
-            .get_session_vars()
-            .system_value(tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY)
-            .is_ok_and(|strategy| {
-                strategy.eq_ignore_ascii_case(
-                    tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY_HINT_ONLY,
-                )
-            });
-        !hint_only || hints.use_plan_cache
+        !self.get_session_vars().plan_cache_strategy_is_hint_only() || hints.use_plan_cache
     }
 
     /// Why Go's prepared plan cache refuses this EXECUTE, as its warning
@@ -1382,14 +1393,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
             effective,
             self.get_session_vars().current_db.as_str(),
         );
-        let hint_only = self
-            .get_session_vars()
-            .system_value(tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY)
-            .is_ok_and(|strategy| {
-                strategy.eq_ignore_ascii_case(
-                    tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY_HINT_ONLY,
-                )
-            });
+        let hint_only = self.get_session_vars().plan_cache_strategy_is_hint_only();
         if hint_only && !hints.use_plan_cache {
             return Some("plan cache strategy is hint_only and use_plan_cache hint is absent");
         }
@@ -1914,14 +1918,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
     /// Go `getPlanFromNonPreparedPlanCache`'s strategy gate: `hint_only`
     /// admits only a statement carrying `use_plan_cache()`.
     fn non_prepared_hint_only_refuses(&self, statement: &Stmt) -> bool {
-        let hint_only = self
-            .get_session_vars()
-            .system_value(tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY)
-            .is_ok_and(|strategy| {
-                strategy.eq_ignore_ascii_case(
-                    tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY_HINT_ONLY,
-                )
-            });
+        let hint_only = self.get_session_vars().plan_cache_strategy_is_hint_only();
         hint_only && !tidb_hint::contain_table_hint_in_stmt_node(statement, "use_plan_cache")
     }
 
@@ -1947,14 +1944,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         if hints.ignore_plan_cache {
             return false;
         }
-        let hint_only = self
-            .get_session_vars()
-            .system_value(tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY)
-            .is_ok_and(|strategy| {
-                strategy.eq_ignore_ascii_case(
-                    tidb_vardef::tidb_vars::TIDB_PLAN_CACHE_STRATEGY_HINT_ONLY,
-                )
-            });
+        let hint_only = self.get_session_vars().plan_cache_strategy_is_hint_only();
         !hint_only || hints.use_plan_cache
     }
 }
@@ -1973,7 +1963,7 @@ pub fn gen_brief_plan(
     let (mut physical, scalar_subqueries) =
         crate::statement_plan::optimize_query_stmt(hooks, query, catalog, current_db, ctx)?;
     hooks.prepare_plan(&mut physical, ctx)?;
-    let (_, digest) = crate::flat_plan::normalize_flat_plan(ctx, &physical, catalog);
+    let digest = crate::flat_plan::normalize_flat_plan(ctx, &physical, catalog).1.to_string();
     let hints = crate::plan_hint::gen_hints_from_physical_plan(
         &physical,
         &crate::flat_plan::CatalogHints(catalog),
@@ -2035,7 +2025,7 @@ pub fn calculate_plan_digest(
     let (mut physical, _) =
         crate::statement_plan::optimize_query_stmt(hooks, query, catalog, current_db, ctx)?;
     hooks.prepare_plan(&mut physical, ctx)?;
-    Ok(crate::flat_plan::normalize_flat_plan(ctx, &physical, catalog).1)
+    Ok(crate::flat_plan::normalize_flat_plan(ctx, &physical, catalog).1.to_string())
 }
 
 /// Go `recordRelevantOptVarsAndFixes` (`pkg/planner/optimize.go`): the

@@ -237,7 +237,7 @@ pub(crate) fn handle_binary_literal(
     explicit_cast: bool,
 ) -> Expression {
     let arg_tp = crate::wrap_cast::type_of(&expr);
-    let (arg_chs, dst_chs) = (arg_tp.charset_name(), ec.charset.as_str());
+    let (arg_chs, dst_chs) = (arg_tp.charset_name(), &*ec.charset);
     match func_prop(func_name) {
         FuncProp::None => expr,
         FuncProp::BinAware => {
@@ -280,19 +280,6 @@ pub fn to_binary(value: &Datum, arg_charset: &str) -> Result<Datum, EvalError> {
         return Err(EvalError::Unsupported("invalid character string"));
     }
     Ok(Datum::new_bytes_datum(encoded))
-}
-
-/// [`to_binary`] driven by the datum's OWN collation rather than a static
-/// argument type, for the value-only evaluator that has no field types.
-pub fn to_binary_by_collation(value: &Datum) -> Result<Datum, EvalError> {
-    let Some(collation) = value.collation() else {
-        return Ok(value.clone());
-    };
-    let charset = collation.charset().name();
-    if is_legacy_charset(charset) {
-        return Ok(value.clone());
-    }
-    to_binary(value, charset)
 }
 
 /// Go `maxBytesToShow`: how much of an undecodable value the 3854 message

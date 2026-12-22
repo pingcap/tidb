@@ -953,6 +953,63 @@ async fn interceptor_settles_through_go_on_response() {
     assert_eq!(settled.wait_duration, Duration::ZERO);
 }
 
+/// Go `IsBackgroundRequest` over the cached groups (the synchronous hook):
+/// a group's own background settings decide when it has them, otherwise
+/// the default group's; a group not yet cached answers false and starts
+/// its fetch.
+#[tokio::test]
+#[serial]
+async fn cached_background_requests_follow_the_group_then_the_default() {
+    use crate::proto::resource_manager::BackgroundSettings;
+    let mock_provider = new_mock_resource_group_provider();
+    let controller = new_controller(&mock_provider, NULL_KEYSPACE_ID, vec![]).await;
+    controller.start();
+    let mut default_group = ru_group(DEFAULT_RESOURCE_GROUP_NAME, 1000000, 0);
+    default_group.background_settings = Some(BackgroundSettings {
+        job_types: vec!["br".to_owned()],
+        ..BackgroundSettings::default()
+    });
+    let mut own = ru_group("own-settings", 1000000, 0);
+    own.background_settings = Some(BackgroundSettings {
+        job_types: vec!["ddl".to_owned()],
+        ..BackgroundSettings::default()
+    });
+    let plain = ru_group("plain", 1000000, 0);
+    mock_provider.on_get_resource_group(DEFAULT_RESOURCE_GROUP_NAME, Some(default_group));
+    mock_provider.on_get_resource_group("own-settings", Some(own));
+    mock_provider.on_get_resource_group("plain", Some(plain));
+    for name in [DEFAULT_RESOURCE_GROUP_NAME, "own-settings", "plain"] {
+        controller.try_get_resource_group_controller(name, false).await.unwrap();
+    }
+    // Its own settings decide; the default's are not consulted.
+    assert!(controller.is_background_request_cached("own-settings", "internal_ddl"));
+    assert!(!controller.is_background_request_cached("own-settings", "internal_br"));
+    // No settings of its own: the default group's.
+    assert!(controller.is_background_request_cached("plain", "internal_br"));
+    assert!(!controller.is_background_request_cached("plain", "internal_ddl"));
+    // Not cached: false (and the fetch starts).
+    assert!(!controller.is_background_request_cached("not-cached", "internal_br"));
+    // Changed metadata is read again: a default without settings decides
+    // false, and settings added to a group decide for it.
+    controller
+        .load_group_controller(DEFAULT_RESOURCE_GROUP_NAME)
+        .unwrap()
+        .modify_meta(Arc::new(ru_group(DEFAULT_RESOURCE_GROUP_NAME, 1000000, 0)));
+    assert!(!controller.is_background_request_cached("plain", "internal_br"));
+    let mut plain_now = ru_group("plain", 1000000, 0);
+    plain_now.background_settings = Some(BackgroundSettings {
+        job_types: vec!["ddl".to_owned()],
+        ..BackgroundSettings::default()
+    });
+    controller.load_group_controller("plain").unwrap().modify_meta(Arc::new(plain_now));
+    assert!(controller.is_background_request_cached("plain", "internal_ddl"));
+    controller
+        .load_group_controller("plain")
+        .unwrap()
+        .modify_meta(Arc::new(ru_group("plain", 1000000, 0)));
+    assert!(!controller.is_background_request_cached("plain", "internal_ddl"));
+}
+
 /// Not in Go (multi-keyspace node): a keyspace's SQL CPU source is reported
 /// every state update at `cpu_ms_cost` request units per millisecond and is
 /// report-only: no group's consumption (what PD aggregates as RU and SQL CPU)

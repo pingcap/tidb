@@ -84,7 +84,7 @@ pub(crate) struct TableRegionSampler {
     /// Go `table`, one per physical table.
     tables: Vec<TableCommon>,
     /// Go `GetSnapshot(startTS)`, one per physical table.
-    stores: Vec<Box<dyn tidb_kv::storage::TableStorage>>,
+    stores: Vec<std::sync::Arc<dyn tidb_kv::storage::TableStorage>>,
     /// Go `isDesc`.
     is_desc: bool,
     /// Go `buildSampleColAndDecodeColMap`'s decode columns.
@@ -103,7 +103,7 @@ impl TableRegionSampler {
         region_store: Arc<dyn RegionStore>,
         physical_ids: Vec<i64>,
         tables: Vec<TableCommon>,
-        stores: Vec<Box<dyn tidb_kv::storage::TableStorage>>,
+        stores: Vec<std::sync::Arc<dyn tidb_kv::storage::TableStorage>>,
         output_columns: Vec<SampleOutputColumn>,
         decode_context: RowDecodeContext,
         is_desc: bool,
@@ -166,7 +166,7 @@ impl TableRegionSampler {
                 return Err(ExecError::internal("a sampled range names no physical table"));
             };
             let sampled = table
-                .first_snapshot_row_in_range(&mut **store, &range.start, &range.end, &self.decode_context)
+                .first_snapshot_row_in_range(&**store, &range.start, &range.end, &self.decode_context)
                 .map_err(|error| ExecError::internal(format!("table bytes failed to decode: {error:?}")))?;
             let Some((handle, row)) = sampled else {
                 continue;

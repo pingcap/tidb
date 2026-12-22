@@ -40,21 +40,21 @@ impl MemBuf {
 /// writes with `DupKeyCheckSkip`), deletes are refused, and every set is
 /// kept.
 impl TableStorage for MemBuf {
-    fn get(&mut self, _key: &Key) -> Result<Vec<u8>, StorageError> {
+    fn get(&self, _key: &Key) -> Result<Vec<u8>, StorageError> {
         Err(StorageError::NotFound)
     }
 
-    fn get_local(&mut self, _key: &Key) -> Result<Vec<u8>, StorageError> {
+    fn get_local(&self, _key: &Key) -> Result<Vec<u8>, StorageError> {
         Err(StorageError::NotFound)
     }
 
-    fn set(&mut self, key: Key, value: Vec<u8>) -> Result<(), StorageError> {
+    fn set(&self, key: Key, value: Vec<u8>) -> Result<(), StorageError> {
         self.push(key, value);
         Ok(())
     }
 
     fn set_with_assertion(
-        &mut self,
+        &self,
         key: Key,
         value: Vec<u8>,
         _assertion: AssertionOp,
@@ -64,7 +64,7 @@ impl TableStorage for MemBuf {
     }
 
     fn set_with_flags(
-        &mut self,
+        &self,
         key: Key,
         value: Vec<u8>,
         _flags: &[tidb_kv::FlagsOp],
@@ -75,17 +75,17 @@ impl TableStorage for MemBuf {
     }
 
     /// Go `MemBuf.Delete`: "unsupported operation".
-    fn delete(&mut self, _key: Key) -> Result<(), StorageError> {
+    fn delete(&self, _key: Key) -> Result<(), StorageError> {
         Err(StorageError::Backend("unsupported operation".into()))
     }
 
-    fn delete_with_assertion(&mut self, _key: Key, _assertion: AssertionOp) -> Result<(), StorageError> {
+    fn delete_with_assertion(&self, _key: Key, _assertion: AssertionOp) -> Result<(), StorageError> {
         Err(StorageError::Backend("unsupported operation".into()))
     }
 
     /// Go `transaction.Iter`: an iterator that is never valid.
     fn iter(
-        &mut self,
+        &self,
         start: Option<&Key>,
         upper_bound: Option<&Key>,
     ) -> Result<Box<dyn StorageIterator>, StorageError> {
@@ -96,7 +96,7 @@ impl TableStorage for MemBuf {
         self.pairs.lock().unwrap_or_else(PoisonError::into_inner).len()
     }
 
-    fn clear(&mut self) {
+    fn clear(&self) {
         self.take();
     }
 
@@ -171,7 +171,7 @@ fn session_zone(zone: tidb_timeutil::TimeZone) -> SessionTimeZone {
         tidb_timeutil::TimeZone::Local => SessionTimeZone::Local,
         tidb_timeutil::TimeZone::Named(zone) => SessionTimeZone::Named(zone),
         tidb_timeutil::TimeZone::Fixed { name, offset_secs } => {
-            SessionTimeZone::Fixed { name, offset_secs }
+            SessionTimeZone::Fixed { name: name.into(), offset_secs }
         }
     }
 }

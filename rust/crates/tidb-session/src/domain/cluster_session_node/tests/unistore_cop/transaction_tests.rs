@@ -2714,7 +2714,7 @@ fn the_pessimistic_lock_cache_keeps_only_successful_statements_values() {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     })));
-    let mut reads_of = |session: &mut Session, sql: &str| {
+    let reads_of = |session: &mut Session, sql: &str| {
         reads.store(0, std::sync::atomic::Ordering::SeqCst);
         let result = displayed(rows(session, sql));
         (result, reads.load(std::sync::atomic::Ordering::SeqCst))
@@ -5087,7 +5087,6 @@ fn a_non_point_pessimistic_update_retries_after_a_conflict_found_by_its_lock() {
 
 #[test]
 fn a_step_session_statement_commits_with_its_step_as_go() {
-    use tidb_ddl_build::session_pool::DdlSessionPool;
     use tidb_store_driver_txn::cluster_storage::MutationBuffer;
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(184)).unwrap();

@@ -22,7 +22,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
+use tidb_store_driver_txn::transaction::TikvStorage;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_pd_client::ClusterSecurity;
 use tidb_kv::driver::tikv_store::TikvStore;
@@ -37,7 +37,7 @@ pub const IN_PROCESS_TIMEOUT: Duration = Duration::from_secs(20);
 /// The embedded write stack: one store, its region plane, its TSO, and the
 /// generic transaction opener over all three. Every unistore surface --
 /// bootstrap, reads and writes alike -- derives from this one build.
-pub type InProcessOpener = RealOptimisticTransactionOpener<tidb_unistore::mock::StorePdClient>;
+pub type InProcessOpener = TikvStorage<tidb_unistore::mock::StorePdClient>;
 
 /// The transaction half of [`InProcessStack`], for tests that open
 /// transactions over the embedded store.
@@ -104,7 +104,7 @@ pub fn in_process_stack_from_image_for_keyspace(
     // on TiKV (`session_commit_protocol`) -- and the shared-oracle store can
     // answer both, exactly as Go's unistore does under its mock PD.
     let transaction_opener =
-        RealOptimisticTransactionOpener::from_capabilities(tikv_store.clone(), IN_PROCESS_TIMEOUT)
+        TikvStorage::from_capabilities(tikv_store.clone(), IN_PROCESS_TIMEOUT)
             .map_err(|error| SqlQueryError::unknown(error.to_string()))?
             .with_commit_protocol(tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol());
     Ok(InProcessStack {

@@ -19,7 +19,7 @@
 //! it stops the loop and waits for it.
 
 use std::sync::Arc;
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::Duration;
 
 use tidb_dxf::NodeResource;
@@ -39,7 +39,8 @@ pub struct DistTaskLoop {
     exit: Option<tidb_goruntime::chan::Sender<()>>,
     manager_cancel: CancelFunc,
     handle: Option<JoinHandle<()>>,
-    metering: Option<MeteringLoop>,
+    /// Joined when the loop is dropped.
+    _metering: Option<MeteringLoop>,
 }
 
 impl Drop for DistTaskLoop {
@@ -72,7 +73,7 @@ impl MeteringLoop {
         tidb_dxf_metering::set_metering(meter.clone());
         let Some(meter) = meter else {return Ok(None)};
         let (ctx, cancel) = Context::with_cancel(&Context::background());
-        let handle = std::thread::Builder::new().name("dxfMeteringFlushLoop".into()).spawn(move || {
+        let handle = tidb_goruntime::go::Builder::new().name("dxfMeteringFlushLoop".into()).spawn(move || {
             struct Reset;
             impl Drop for Reset {fn drop(&mut self) {tidb_dxf_metering::set_metering(None);}}
             let _reset = Reset;
@@ -145,7 +146,7 @@ impl Domain {
         tidb_dxf_storage::set_task_manager(Some(Arc::clone(&task_manager)));
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/domain/MockDisableDistTask").is_some() {
             let (_, manager_cancel) = Context::with_cancel(&Context::background());
-            return Ok(DistTaskLoop { exit: None, manager_cancel, handle: None, metering: None });
+            return Ok(DistTaskLoop { exit: None, manager_cancel, handle: None, _metering: None });
         }
 
         if tidb_config_kerneltype::is_next_gen() && self.store_keyspace() != "SYSTEM" {
@@ -153,7 +154,7 @@ impl Domain {
             tidb_dxf_storage::set_dxf_svc_task_mgr(Arc::new(TaskManager::new(pool)));
             tidb_logutil::bg_logger().info("skip running DXF in user keyspace", &[]);
             let (_,manager_cancel)=Context::with_cancel(&Context::background());
-            return Ok(DistTaskLoop {exit:None,manager_cancel,handle:None,metering:None});
+            return Ok(DistTaskLoop {exit:None,manager_cancel,handle:None,_metering:None});
         }
         let metering = if tidb_config_kerneltype::is_next_gen() {
             MeteringLoop::start(&tidb_config::config_tree::config::get_global_config().metering_storage_uri)?
@@ -211,7 +212,7 @@ impl Domain {
         if let Err(error) = self.transactions.initialize_ingest_parameters() {
             tidb_logutil::bg_logger().error("initialize global max batch split ranges failed", &[str_field("error", error)]);
         }
-        Ok(DistTaskLoop { exit: Some(exit_tx), manager_cancel, handle: Some(handle), metering })
+        Ok(DistTaskLoop { exit: Some(exit_tx), manager_cancel, handle: Some(handle), _metering: metering })
     }
 
     /// Go `distTaskFrameworkLoop`.

@@ -11,8 +11,7 @@ use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use prost::Message;
-use tokio::task::JoinHandle;
-use tonic::transport::Channel;
+use crate::go::transport::Channel;
 
 use super::errs;
 use super::router_service_discovery::GetOrCreateConn;
@@ -48,7 +47,7 @@ pub(crate) struct ResourceManagerDiscovery {
     on_leader_changed: Arc<dyn Fn() + Send + Sync>,
     update_service_url: tokio::sync::Notify,
     service: Mutex<Service>,
-    worker: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    worker: tokio::sync::Mutex<Option<crate::go::Task<()>>>,
 }
 
 impl ResourceManagerDiscovery {
@@ -88,7 +87,7 @@ impl ResourceManagerDiscovery {
         {
             return;
         }
-        *self.worker.lock().await = Some(tokio::spawn(Arc::clone(self).init_and_update_loop()));
+        *self.worker.lock().await = Some(crate::go::spawn_background(Arc::clone(self).init_and_update_loop()));
     }
 
     /// Go `initAndUpdateLoop`.
@@ -214,11 +213,11 @@ impl ResourceManagerDiscovery {
     /// every second; on request, rediscover (at most once per
     /// `serviceURLRetryInterval`).
     async fn update_service_url_loop(&self, mut revision: i64) {
-        let mut ticker = tokio::time::interval_at(
+        let mut ticker = crate::go::interval_at(
             tokio::time::Instant::now() + INIT_RETRY_INTERVAL,
             INIT_RETRY_INTERVAL,
         );
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.set_missed_tick_behavior(crate::go::MissedTick::Delay);
         let mut last_update_time: Option<Instant> = None;
         loop {
             tokio::select! {
@@ -247,7 +246,7 @@ impl ResourceManagerDiscovery {
                                     log::info!("[resource-manager] exit update service URL loop due to context canceled");
                                     return;
                                 }
-                                _ = tokio::time::sleep(wait) => {}
+                                _ = crate::go::transport::sleep(wait) => {}
                             }
                         }
                     }
@@ -336,7 +335,7 @@ mod tests {
             Box::pin(async move { Ok(response) })
         });
         let connect: GetOrCreateConn = Arc::new(|url| {
-            Box::pin(async move { Ok(Channel::from_shared(url).unwrap().connect_lazy()) })
+            Box::pin(async move { Ok(tonic::transport::Channel::from_shared(url).unwrap().connect_lazy().into()) })
         });
         let leader_changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let changes = leader_changes.clone();
@@ -355,7 +354,7 @@ mod tests {
             if !discovery.get_service_url().is_empty() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            crate::go::transport::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(discovery.get_service_url(), "http://127.0.0.1:3");
         assert!(discovery.get_conn().is_some());

@@ -223,7 +223,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
             self.shared
                 .memory
                 .stmt_tracker()
-                .consume(self.worker_ranges_bytes);
+                .consume(self.worker_ranges_bytes)?;
             // Go `joinChkResourceCh[i]`.
             let (resource_tx, resource_rx) = tidb_goruntime::chan::bounded(held);
             for _ in 0..held {

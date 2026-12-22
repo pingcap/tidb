@@ -22,7 +22,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use tidb_goruntime::sync::Mutex;
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use prometheus::{Gauge, Opts};
@@ -60,8 +60,11 @@ pub fn get_cpu_usage() -> (f64, bool) {
     )
 }
 
-/// Installs the scheduler CPU count established by startup configuration,
-/// automaxprocs, and the optional affinity list.
+/// Go `main`'s GOMAXPROCS, which `GetCPUCount` reports: `setGlobalVars`
+/// calls automaxprocs' `maxprocs.Set` and then
+/// `runtime.GOMAXPROCS(int(cfg.Performance.MaxProcs))` (0 leaves it), and
+/// `setCPUAffinity` lowers it to the affinity list. The goroutine workers
+/// are that many, as Go's Ps are.
 #[doc(hidden)]
 pub fn install_cpu_count(configured: usize, affinity_count: usize) {
     let mut count = if configured > 0 {
@@ -72,19 +75,30 @@ pub fn install_cpu_count(configured: usize, affinity_count: usize) {
     {
         environment
     } else {
-        tidb_cgroup::cpu_quota_to_gomaxprocs(1)
+        tidb_cgroup::get_cpu_period_and_quota()
             .ok()
-            .and_then(|(value, status)| {
-                (status != tidb_cgroup::CpuQuotaStatus::Undefined && value > 0)
-                    .then_some(value as usize)
-            })
+            .and_then(|(period, quota)| cpu_quota_to_gomaxprocs(period, quota))
             .or_else(|| tidb_cgroup::logical_cpu_count().ok())
             .unwrap_or(1)
     };
     if affinity_count > 0 && affinity_count < count {
         count = affinity_count;
     }
+    tidb_goruntime::proc::set_gomaxprocs(count);
     CPU_COUNT.store(count, Ordering::Relaxed);
+}
+
+/// `go.uber.org/automaxprocs` v1.6.0 `CPUQuotaToGOMAXPROCS(1,
+/// DefaultRoundFunc)`, which `maxprocs.Set` uses: the cgroup's CPU quota
+/// rounded DOWN, at least 1; `None` when no quota is defined. A pod limited
+/// to 14.23 CPUs runs 14 Ps. (TiDB's own `cgroup.CPUQuotaToGOMAXPROCS` and
+/// the Go runtime's default round up; `main` overrides both with this.)
+fn cpu_quota_to_gomaxprocs(period: i64, quota: i64) -> Option<usize> {
+    if period <= 0 || quota <= 0 {
+        return None;
+    }
+    // Both are positive, so the division is the floor.
+    Some(usize::try_from(quota / period).unwrap_or(usize::MAX).max(1))
 }
 
 /// Returns the scheduler parallelism visible to the current process.
@@ -156,7 +170,7 @@ impl Observer {
         if state.stopped {
             return;
         }
-        let thread = std::thread::spawn(move || observe_loop(receiver, keepalive, observation));
+        let thread = tidb_goruntime::go::spawn(move || observe_loop(receiver, keepalive, observation));
         state.threads.push(ObserverThread { stop, thread });
     }
 
@@ -296,4 +310,23 @@ fn get_cpu_time() -> io::Result<(i64, i64)> {
         io::ErrorKind::Unsupported,
         "process CPU time is unavailable on this platform",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cpu_quota_to_gomaxprocs;
+
+    /// automaxprocs `TestCPUQuotaToGOMAXPROCS` (`DefaultRoundFunc`, minimum
+    /// 1): the quota rounds down, never below the minimum, and no quota is
+    /// undefined.
+    #[test]
+    fn a_cpu_quota_rounds_down_to_gomaxprocs() {
+        // `cpu.max` of the 16-core test pod: `1423000 100000`.
+        assert_eq!(cpu_quota_to_gomaxprocs(100_000, 1_423_000), Some(14));
+        assert_eq!(cpu_quota_to_gomaxprocs(100_000, 1_600_000), Some(16));
+        assert_eq!(cpu_quota_to_gomaxprocs(100_000, 250_000), Some(2));
+        assert_eq!(cpu_quota_to_gomaxprocs(100_000, 50_000), Some(1), "the minimum");
+        assert_eq!(cpu_quota_to_gomaxprocs(100_000, -1), None, "no quota");
+        assert_eq!(cpu_quota_to_gomaxprocs(0, 100_000), None, "no period");
+    }
 }

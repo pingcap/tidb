@@ -234,7 +234,6 @@ impl Predicate {
 }
 
 impl Class {
-    #[inline]
     fn contains(&self, ch: char) -> bool {
         let ch = ch as u32;
         if ch <= u32::from(u8::MAX) {

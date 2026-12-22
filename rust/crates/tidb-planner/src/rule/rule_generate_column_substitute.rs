@@ -64,7 +64,7 @@ pub(crate) fn collect_generate_column(
                 continue;
             };
             let (Some(column_type), Some(generated_type)) =
-                (column.ret_type.as_ref(), generated.static_type())
+                (column.ret_type.as_deref(), generated.static_type())
             else {
                 continue;
             };
@@ -316,10 +316,10 @@ mod tests {
     fn a_childless_selection_panics_when_substituting_like_go() {
         let allocator = PlanIdAllocator::default();
         let ctx = test_context(&allocator);
-        let mut plan = LogicalPlan::Selection(LogicalSelection::new(
+        let mut plan = LogicalPlan::Selection(Box::new(LogicalSelection::new(
             BaseLogicalPlan::with_id(1, LogicalSelection::TYPE, 0),
             Vec::new(),
-        ));
+        )));
         // Go passes `x.Schema()`, whose base body indexes `children[0]`.
         assert!(catch_unwind(AssertUnwindSafe(|| {
             substitute_plan(&mut plan, &[], &ctx)
@@ -331,10 +331,10 @@ mod tests {
     fn a_childless_projection_panics_when_substituting_like_go() {
         let allocator = PlanIdAllocator::default();
         let ctx = test_context(&allocator);
-        let mut plan = LogicalPlan::Projection(LogicalProjection::new(
+        let mut plan = LogicalPlan::Projection(Box::new(LogicalProjection::new(
             BaseLogicalPlan::with_id(1, LogicalProjection::TYPE, 0),
             Vec::new(),
-        ));
+        )));
         // Go indexes `x.Children()[0].Schema()` explicitly.
         assert!(catch_unwind(AssertUnwindSafe(|| {
             substitute_plan(&mut plan, &[], &ctx)
@@ -346,10 +346,10 @@ mod tests {
     fn a_childless_sort_panics_when_substituting_like_go() {
         let allocator = PlanIdAllocator::default();
         let ctx = test_context(&allocator);
-        let mut plan = LogicalPlan::Sort(LogicalSort::new(
+        let mut plan = LogicalPlan::Sort(Box::new(LogicalSort::new(
             BaseLogicalPlan::with_id(1, LogicalSort::TYPE, 0),
             Vec::new(),
-        ));
+        )));
         assert!(catch_unwind(AssertUnwindSafe(|| {
             substitute_plan(&mut plan, &[], &ctx)
         }))
@@ -363,7 +363,7 @@ mod tests {
         let mut base = BaseLogicalPlan::with_id(1, LogicalAggregation::TYPE, 0);
         base.base.set_schema(Some(schema_of(9)));
         let mut plan =
-            LogicalPlan::Aggregation(LogicalAggregation::new(base, Vec::new(), Vec::new()));
+            LogicalPlan::Aggregation(Box::new(LogicalAggregation::new(base, Vec::new(), Vec::new())));
         // Go reads the aggregation's OWN producer schema here; a childless
         // aggregation substitutes without panicking.
         substitute_plan(&mut plan, &[], &ctx);

@@ -880,12 +880,6 @@ impl GoAny {
         Self(Some(Box::new(value)))
     }
 
-    /// Stores an already object-safe dynamic value.
-    #[must_use]
-    pub fn from_boxed(value: Box<dyn GoAnyValue>) -> Self {
-        Self(Some(value))
-    }
-
     /// Whether the interface itself is nil. A typed nil dynamic value is
     /// deliberately non-nil here.
     #[must_use]

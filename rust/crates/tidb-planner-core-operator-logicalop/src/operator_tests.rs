@@ -115,7 +115,7 @@ fn one() -> Expression {
 fn agg(name: &str, args: Vec<Expression>) -> AggFuncDesc {
     AggFuncDesc {
         base: BaseFuncDesc {
-            name: name.to_owned(),
+            name: name.into(),
             args,
             ret_type: tiny(),
         },
@@ -195,9 +195,9 @@ fn inline_projection_drops_unused_columns() {
 #[test]
 fn inline_projection_keeps_the_narrowest_column_when_nothing_is_used() {
     let mut narrow = Column::new(9, FieldType::new(FieldTypeCode::Tiny));
-    narrow.ret_type.as_mut().unwrap().set_flen(1);
+    narrow.ret_type.as_deref_mut().unwrap().set_flen(1);
     let mut wide = Column::new(10, FieldType::new(FieldTypeCode::LongLong));
-    wide.ret_type.as_mut().unwrap().set_flen(20);
+    wide.ret_type.as_deref_mut().unwrap().set_flen(20);
     let mut output = Schema::new(vec![wide, narrow]);
     schema_producer::inline_projection(&mut output, &[]);
     assert_eq!(
@@ -1295,7 +1295,7 @@ fn data_source_unique_index_keys_keep_nullability_and_pruning_semantics() {
     for column in &mut output.columns {
         column
             .ret_type
-            .as_mut()
+            .as_deref_mut()
             .unwrap()
             .add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
     }
@@ -1380,28 +1380,28 @@ fn data_source_possible_properties_respect_the_store_hint() {
 #[test]
 fn enum_dispatch_reaches_every_ported_operator() {
     let plans = [
-        LogicalPlan::Selection(LogicalSelection::new(
+        LogicalPlan::Selection(Box::new(LogicalSelection::new(
             BaseLogicalPlan::with_id(1, LogicalSelection::TYPE, 0),
             vec![eq(col_expr(1), one())],
-        )),
-        LogicalPlan::Projection(LogicalProjection::new(
+        ))),
+        LogicalPlan::Projection(Box::new(LogicalProjection::new(
             BaseLogicalPlan::with_id(2, LogicalProjection::TYPE, 0),
             vec![col_expr(1)],
-        )),
-        LogicalPlan::Join(LogicalJoin::new(
+        ))),
+        LogicalPlan::Join(Box::new(LogicalJoin::new(
             BaseLogicalPlan::with_id(3, LogicalJoin::TYPE, 0),
             LogicalJoinType::Inner,
-        )),
-        LogicalPlan::Aggregation(LogicalAggregation::new(
+        ))),
+        LogicalPlan::Aggregation(Box::new(LogicalAggregation::new(
             BaseLogicalPlan::with_id(4, LogicalAggregation::TYPE, 0),
             vec![],
             vec![col_expr(1)],
-        )),
-        LogicalPlan::DataSource(DataSource::new(
+        ))),
+        LogicalPlan::DataSource(Box::new(DataSource::new(
             BaseLogicalPlan::with_id(5, DataSource::TYPE, 0),
             7,
             "t",
-        )),
+        ))),
     ];
     for plan in &plans {
         assert!(plan.extract_correlated_cols().is_empty());
@@ -1417,14 +1417,14 @@ fn enum_dispatch_reaches_every_ported_operator() {
 #[test]
 fn clone_shallow_keeps_operator_state_and_drops_children() {
     let mut base = BaseLogicalPlan::with_id(2, LogicalJoin::TYPE, 3);
-    base.set_children(vec![LogicalPlan::TableDual(super::LogicalTableDual {
+    base.set_children(vec![LogicalPlan::TableDual(Box::new(super::LogicalTableDual {
         base: BaseLogicalPlan::with_id(1, "TableDual", 0),
         row_count: 1,
-    })]);
+    }))]);
     let mut join = LogicalJoin::new(base, LogicalJoinType::AntiSemi);
     join.straight_join = true;
     join.equal_cond_out_cnt = 12.5;
-    let plan = LogicalPlan::Join(join);
+    let plan = LogicalPlan::Join(Box::new(join));
     let shallow = plan.clone_shallow();
     assert!(shallow.children().is_empty());
     assert_eq!(shallow.id(), 2);
@@ -1445,11 +1445,11 @@ fn clone_shallow_keeps_operator_state_and_drops_children() {
 fn enum_build_key_info_inherits_max_one_row_from_one_child() {
     let mut child_base = BaseLogicalPlan::with_id(1, LogicalAggregation::TYPE, 0);
     child_base.set_max_one_row(true);
-    let child = LogicalPlan::Aggregation(LogicalAggregation::new(child_base, vec![], vec![]));
+    let child = LogicalPlan::Aggregation(Box::new(LogicalAggregation::new(child_base, vec![], vec![])));
 
     let mut base = BaseLogicalPlan::with_id(2, LogicalProjection::TYPE, 0);
     base.set_children(vec![child]);
-    let mut plan = LogicalPlan::Projection(LogicalProjection::new(base, vec![col_expr(1)]));
+    let mut plan = LogicalPlan::Projection(Box::new(LogicalProjection::new(base, vec![col_expr(1)])));
     let mut output = schema(&[100]);
     plan.build_key_info(&mut output, &[std::sync::Arc::new(schema(&[1]))]);
     assert!(plan.max_one_row());
@@ -1559,7 +1559,7 @@ fn sort_extracts_correlated_cols_from_every_by_item() {
     );
     assert_eq!(sort.extract_correlated_cols().len(), 1);
     // The enum dispatches to it.
-    assert_eq!(LogicalPlan::Sort(sort).extract_correlated_cols().len(), 1);
+    assert_eq!(LogicalPlan::Sort(Box::new(sort)).extract_correlated_cols().len(), 1);
 }
 
 /// Go `LogicalSort.PushDownTopN` (`logical_sort.go:84`)'s three outcomes.
@@ -1658,10 +1658,10 @@ fn limit_converts_to_a_topn_that_is_still_a_limit() {
 fn topn_attach_child_folds_into_a_table_dual() {
     let allocator = PlanIdAllocator::new();
     let dual = |rows: usize| {
-        LogicalPlan::TableDual(super::LogicalTableDual {
+        LogicalPlan::TableDual(Box::new(super::LogicalTableDual {
             base: BaseLogicalPlan::with_id(1, "TableDual", 0),
             row_count: rows,
-        })
+        }))
     };
     let topn = LogicalTopN::new(
         BaseLogicalPlan::with_id(2, LogicalTopN::TYPE, 0),
@@ -1705,19 +1705,19 @@ fn topn_attach_child_degrades_to_a_limit_without_by_items() {
     );
     topn.partition_by = vec![tidb_planner_property::SortItem::from_unique_id(8, true)];
     topn.prefer_limit_to_cop = true;
-    let child = LogicalPlan::TableDual(super::LogicalTableDual {
+    let child = LogicalPlan::TableDual(Box::new(super::LogicalTableDual {
         base: BaseLogicalPlan::with_id(1, "TableDual", 0),
         row_count: 1,
-    });
+    }));
     // A dual would be absorbed, so use a selection to reach the limit branch.
-    let child = LogicalPlan::Selection(LogicalSelection::new(
+    let child = LogicalPlan::Selection(Box::new(LogicalSelection::new(
         {
             let mut base = BaseLogicalPlan::with_id(3, LogicalSelection::TYPE, 0);
             base.set_children(vec![child]);
             base
         },
         vec![],
-    ));
+    )));
     let LogicalPlan::Limit(limit) = topn.attach_child(child, &allocator) else {
         panic!("a TopN with no ByItems must become a Limit");
     };
@@ -1741,10 +1741,10 @@ fn topn_attach_child_keeps_a_real_topn() {
         4,
     );
     assert!(!topn.is_limit());
-    let child = LogicalPlan::Selection(LogicalSelection::new(
+    let child = LogicalPlan::Selection(Box::new(LogicalSelection::new(
         BaseLogicalPlan::with_id(3, LogicalSelection::TYPE, 0),
         vec![],
-    ));
+    )));
     let attached = topn.attach_child(child, &allocator);
     assert!(matches!(attached, LogicalPlan::TopN(_)));
     assert_eq!(attached.children().len(), 1);
@@ -1776,12 +1776,12 @@ fn topn_explain_info_reports_every_list_it_carries() {
 /// `LogicalTopN` reaches every enum dispatch the keystone requires.
 #[test]
 fn topn_is_wired_into_the_enum_dispatches() {
-    let mut plan = LogicalPlan::TopN(LogicalTopN::new(
+    let mut plan = LogicalPlan::TopN(Box::new(LogicalTopN::new(
         BaseLogicalPlan::with_id(1, LogicalTopN::TYPE, 0),
         vec![by(col_expr(1), false)],
         0,
         1,
-    ));
+    )));
     let mut output = schema(&[1]);
     plan.build_key_info(&mut output, &[std::sync::Arc::new(schema(&[1]))]);
     assert!(plan.max_one_row());
@@ -1942,7 +1942,7 @@ fn partition_union_all_embeds_the_union_and_is_wired_into_the_enum() {
         LogicalPartitionUnionAll::TYPE,
         1,
     ));
-    let plan = LogicalPlan::PartitionUnionAll(partition);
+    let plan = LogicalPlan::PartitionUnionAll(Box::new(partition));
     assert_eq!(plan.id(), 7);
     assert_eq!(plan.tp(), LogicalPartitionUnionAll::TYPE);
     assert_eq!(plan.query_block_offset(), 1);
@@ -1955,11 +1955,11 @@ fn partition_union_all_embeds_the_union_and_is_wired_into_the_enum() {
         LogicalPlan::PartitionUnionAll(_)
     ));
 
-    let plan = LogicalPlan::UnionAll(LogicalUnionAll::new(BaseLogicalPlan::with_id(
+    let plan = LogicalPlan::UnionAll(Box::new(LogicalUnionAll::new(BaseLogicalPlan::with_id(
         8,
         LogicalUnionAll::TYPE,
         0,
-    )));
+    ))));
     assert_eq!(plan.tp(), LogicalUnionAll::TYPE);
     assert!(matches!(plan.clone_shallow(), LogicalPlan::UnionAll(_)));
 }
@@ -2017,14 +2017,14 @@ fn apply_hides_the_correlated_cols_its_outer_child_resolves() {
     let mut outer_base = BaseLogicalPlan::with_id(3, LogicalSelection::TYPE, 0);
     outer_base.base.set_schema(Some(outer));
     base.set_children(vec![
-        LogicalPlan::Selection(LogicalSelection::new(outer_base, vec![])),
-        LogicalPlan::Selection(LogicalSelection::new(
+        LogicalPlan::Selection(Box::new(LogicalSelection::new(outer_base, vec![]))),
+        LogicalPlan::Selection(Box::new(LogicalSelection::new(
             BaseLogicalPlan::with_id(4, LogicalSelection::TYPE, 0),
             vec![],
-        )),
+        ))),
     ]);
     la.join.base = base;
-    let plan = LogicalPlan::Apply(la);
+    let plan = LogicalPlan::Apply(Box::new(la));
     assert_eq!(plan.extract_correlated_cols().len(), 1);
     // A two-child operator, so the join accessor answers.
     assert!(plan.get_join_child_stats_and_schema().is_some());
@@ -2240,35 +2240,35 @@ fn find_child_full_schema_sees_through_on_clause_selections() {
         LogicalJoinType::Inner,
     );
     join.full_schema = Some(schema(&[1, 2, 3]));
-    let wrapped = LogicalPlan::Selection(LogicalSelection::new(
+    let wrapped = LogicalPlan::Selection(Box::new(LogicalSelection::new(
         {
             let mut base = BaseLogicalPlan::with_id(2, LogicalSelection::TYPE, 0);
-            base.set_children(vec![LogicalPlan::Join(join)]);
+            base.set_children(vec![LogicalPlan::Join(Box::new(join))]);
             base
         },
         vec![],
-    ));
+    )));
     assert_eq!(find_child_full_schema(&wrapped).unwrap().len(), 3);
 
     // A selection over something that is not a join has no full schema.
-    let plain = LogicalPlan::Selection(LogicalSelection::new(
+    let plain = LogicalPlan::Selection(Box::new(LogicalSelection::new(
         {
             let mut base = BaseLogicalPlan::with_id(3, LogicalSelection::TYPE, 0);
-            base.set_children(vec![LogicalPlan::TableDual(super::LogicalTableDual {
+            base.set_children(vec![LogicalPlan::TableDual(Box::new(super::LogicalTableDual {
                 base: BaseLogicalPlan::with_id(4, "TableDual", 0),
                 row_count: 1,
-            })]);
+            }))]);
             base
         },
         vec![],
-    ));
+    )));
     assert!(find_child_full_schema(&plain).is_none());
     // A childless selection stops rather than looping.
     assert!(
-        find_child_full_schema(&LogicalPlan::Selection(LogicalSelection::new(
+        find_child_full_schema(&LogicalPlan::Selection(Box::new(LogicalSelection::new(
             BaseLogicalPlan::with_id(5, LogicalSelection::TYPE, 0),
             vec![]
-        )))
+        ))))
         .is_none()
     );
 }
@@ -2292,7 +2292,7 @@ fn apply_widens_the_outer_used_set_by_its_correlated_cols() {
 fn window_desc(args: Vec<Expression>) -> tidb_expression_aggregation::WindowFuncDesc {
     tidb_expression_aggregation::WindowFuncDesc {
         base: BaseFuncDesc {
-            name: "row_number".to_owned(),
+            name: "row_number".into(),
             args,
             ret_type: tiny(),
         },
@@ -2452,7 +2452,7 @@ fn window_extracts_correlated_cols_from_args_and_frame_calc_funcs() {
             .collect::<Vec<_>>(),
         vec![1, 2, 4]
     );
-    assert_eq!(LogicalPlan::Window(w).extract_correlated_cols().len(), 3);
+    assert_eq!(LogicalPlan::Window(Box::new(w)).extract_correlated_cols().len(), 3);
 }
 
 /// Go `EqualPartitionBy` is a SET test and `EqualOrderBy` is a SEQUENCE test
@@ -2670,7 +2670,7 @@ fn window_refuses_duration_against_datetime_on_tiflash() {
 /// `LogicalWindow` reaches every enum dispatch.
 #[test]
 fn window_is_wired_into_the_enum_dispatches() {
-    let plan = LogicalPlan::Window(window(1));
+    let plan = LogicalPlan::Window(Box::new(window(1)));
     assert_eq!(plan.tp(), LogicalWindow::TYPE);
     assert!(plan.pull_up_constant_predicates().is_empty());
     assert!(plan.extract_col_groups(&[]).is_empty());
@@ -2705,10 +2705,10 @@ fn cor_expr(unique_id: i64) -> Expression {
 #[test]
 fn cte_records_no_predicate_for_a_recursive_or_inner_cte() {
     let dual = || {
-        Box::new(LogicalPlan::TableDual(super::LogicalTableDual {
+        Box::new(LogicalPlan::TableDual(Box::new(super::LogicalTableDual {
             base: BaseLogicalPlan::with_id(9, "TableDual", 0),
             row_count: 1,
-        }))
+        })))
     };
     let recursive = cte(cte_class(|c| c.recursive_part_logical_plan = Some(dual())));
     assert!(matches!(
@@ -2920,17 +2920,17 @@ fn cte_tiflash_comes_from_non_nil_children_or_else_the_seed() {
 /// `coreusage.ExtractCorrelatedCols4LogicalPlan`.
 #[test]
 fn cte_extracts_correlated_cols_from_the_seed_subtree() {
-    let seed = LogicalPlan::Selection(LogicalSelection::new(
+    let seed = LogicalPlan::Selection(Box::new(LogicalSelection::new(
         {
             let mut base = BaseLogicalPlan::with_id(8, LogicalSelection::TYPE, 0);
-            base.set_children(vec![LogicalPlan::Selection(LogicalSelection::new(
+            base.set_children(vec![LogicalPlan::Selection(Box::new(LogicalSelection::new(
                 BaseLogicalPlan::with_id(9, LogicalSelection::TYPE, 0),
                 vec![eq(cor_expr(2), one())],
-            ))]);
+            )))]);
             base
         },
         vec![eq(cor_expr(1), one())],
-    ));
+    )));
     // The walk reaches BOTH levels.
     assert_eq!(extract_correlated_cols_for_plan(&seed).len(), 2);
 
@@ -2938,17 +2938,17 @@ fn cte_extracts_correlated_cols_from_the_seed_subtree() {
         class.seed_part_logical_plan = Some(Box::new(seed));
     }));
     assert_eq!(c.extract_correlated_cols().len(), 2);
-    assert_eq!(LogicalPlan::CTE(c).extract_correlated_cols().len(), 2);
+    assert_eq!(LogicalPlan::CTE(Box::new(c)).extract_correlated_cols().len(), 2);
 }
 
 /// Go `logicalop.GetHasTiFlash` (`logical_plans_misc.go:128`).
 #[test]
 fn get_has_tiflash_reads_the_bit_prepare_possible_properties_left() {
     assert!(!get_has_tiflash(None));
-    let mut plan = LogicalPlan::Selection(LogicalSelection::new(
+    let mut plan = LogicalPlan::Selection(Box::new(LogicalSelection::new(
         BaseLogicalPlan::with_id(1, LogicalSelection::TYPE, 0),
         vec![],
-    ));
+    )));
     assert!(!get_has_tiflash(Some(&plan)));
     plan.base_mut().set_has_tiflash(true);
     assert!(get_has_tiflash(Some(&plan)));
@@ -2959,7 +2959,7 @@ fn get_has_tiflash_reads_the_bit_prepare_possible_properties_left() {
 #[test]
 fn cte_shallow_clone_shares_the_class() {
     let class = cte_class(|_| {});
-    let plan = LogicalPlan::CTE(cte(std::sync::Arc::clone(&class)));
+    let plan = LogicalPlan::CTE(Box::new(cte(std::sync::Arc::clone(&class))));
     let LogicalPlan::CTE(cloned) = plan.clone_shallow() else {
         panic!("the variant is preserved");
     };
@@ -2990,13 +2990,13 @@ fn max_one_row_makes_every_child_column_nullable() {
     let child = Schema::new(vec![Column::new(1, not_null)]);
     assert!(child.columns[0]
         .ret_type
-        .as_ref()
+        .as_deref()
         .unwrap()
         .has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL));
     let relaxed = LogicalMaxOneRow::schema(&child);
     assert!(!relaxed.columns[0]
         .ret_type
-        .as_ref()
+        .as_deref()
         .unwrap()
         .has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL));
 }
@@ -3245,29 +3245,29 @@ fn tikv_single_gather_is_transparent_to_order_and_names_its_index() {
 #[test]
 fn the_small_operators_are_wired_into_the_enum() {
     for plan in [
-        LogicalPlan::MaxOneRow(LogicalMaxOneRow::new(BaseLogicalPlan::with_id(
+        LogicalPlan::MaxOneRow(Box::new(LogicalMaxOneRow::new(BaseLogicalPlan::with_id(
             1,
             LogicalMaxOneRow::TYPE,
             0,
-        ))),
-        LogicalPlan::Lock(LogicalLock::new(
+        )))),
+        LogicalPlan::Lock(Box::new(LogicalLock::new(
             BaseLogicalPlan::with_id(2, LogicalLock::TYPE, 0),
             crate::lock::SelectLockInfo { lock_type: SelectLockType::ForUpdate, ..Default::default() },
-        )),
-        LogicalPlan::Sequence(LogicalSequence::new(BaseLogicalPlan::with_id(
+        ))),
+        LogicalPlan::Sequence(Box::new(LogicalSequence::new(BaseLogicalPlan::with_id(
             3,
             LogicalSequence::TYPE,
             0,
-        ))),
-        LogicalPlan::UnionScan(LogicalUnionScan::new(
+        )))),
+        LogicalPlan::UnionScan(Box::new(LogicalUnionScan::new(
             BaseLogicalPlan::with_id(4, LogicalUnionScan::TYPE, 0),
             vec![],
-        )),
-        LogicalPlan::TiKVSingleGather(TiKVSingleGather::new(BaseLogicalPlan::with_id(
+        ))),
+        LogicalPlan::TiKVSingleGather(Box::new(TiKVSingleGather::new(BaseLogicalPlan::with_id(
             5,
             TiKVSingleGather::TYPE,
             0,
-        ))),
+        )))),
     ] {
         assert!(plan.extract_correlated_cols().is_empty());
         assert!(plan.pull_up_constant_predicates().is_empty());
@@ -3480,11 +3480,11 @@ fn expand_build_key_info_drops_every_key() {
     let mut self_schema = schema(&[1, 2]);
     self_schema.set_keys(vec![vec![column(1)]]);
     self_schema.set_unique_keys(vec![vec![column(2)]]);
-    let mut plan = LogicalPlan::Expand(expand(&[1]));
-    plan.set_children(vec![LogicalPlan::TableDual(LogicalTableDual::new(
+    let mut plan = LogicalPlan::Expand(Box::new(expand(&[1])));
+    plan.set_children(vec![LogicalPlan::TableDual(Box::new(LogicalTableDual::new(
         BaseLogicalPlan::with_id(2, LogicalTableDual::TYPE, 0),
         1,
-    ))]);
+    )))]);
     plan.build_key_info(&mut self_schema, &[std::sync::Arc::new(child.clone())]);
     assert!(self_schema.pk_or_uk.is_empty());
     assert!(self_schema.nullable_uk.is_empty());
@@ -3599,7 +3599,7 @@ fn expand_extracts_correlated_cols_only_once_levels_exist() {
     expand.level_exprs = Some(vec![vec![cor_expr(4)]]);
     assert_eq!(expand.extract_correlated_cols().len(), 1);
     assert_eq!(
-        LogicalPlan::Expand(expand).extract_correlated_cols().len(),
+        LogicalPlan::Expand(Box::new(expand)).extract_correlated_cols().len(),
         1
     );
 }
@@ -3692,7 +3692,7 @@ fn table_dual_explains_and_hashes_its_row_count() {
     assert_ne!(one_row.hash_code(3), empty.hash_code(3));
     assert_eq!(one_row.hash_code(3).len(), 12);
     assert_eq!(
-        LogicalPlan::TableDual(one_row.clone()).explain_info(),
+        LogicalPlan::TableDual(Box::new(one_row.clone())).explain_info(),
         "rowcount:1"
     );
 }
@@ -3702,10 +3702,10 @@ fn table_dual_explains_and_hashes_its_row_count() {
 #[test]
 fn table_dual_marks_max_one_row_only_for_one_row() {
     for (row_count, expected) in [(0, false), (1, true)] {
-        let mut plan = LogicalPlan::TableDual(LogicalTableDual::new(
+        let mut plan = LogicalPlan::TableDual(Box::new(LogicalTableDual::new(
             BaseLogicalPlan::with_id(1, LogicalTableDual::TYPE, 0),
             row_count,
-        ));
+        )));
         let mut self_schema = schema(&[1]);
         plan.build_key_info(&mut self_schema, &[]);
         assert_eq!(plan.max_one_row(), expected);
@@ -3831,7 +3831,7 @@ fn mem_table_prunes_only_the_listed_tables_and_keeps_one_column() {
 /// (`logical_mem_table.go:153`).
 #[test]
 fn mem_table_pushes_hints_only_for_a_limit_or_a_slow_log_time_order() {
-    let mut slow = mem_table(TABLE_SLOW_QUERY);
+    let slow = mem_table(TABLE_SLOW_QUERY);
     // The table's own `Time` column, matched BY ID.
     set_table_columns(&slow, &[(42, SLOW_LOG_TIME_STR)]);
 
@@ -3883,11 +3883,11 @@ fn mem_table_pushes_hints_only_for_a_limit_or_a_slow_log_time_order() {
     assert!(!slow.is_slow_log_topn_by_time(&by_other));
     assert_eq!(slow.push_down_topn(&by_other), MemTableTopNHints::default());
     // Nor is the same order on a non-slow-log table.
-    let mut summary = mem_table("STATEMENTS_SUMMARY");
+    let summary = mem_table("STATEMENTS_SUMMARY");
     set_table_columns(&summary, &[(42, SLOW_LOG_TIME_STR)]);
     assert!(!summary.is_slow_log_topn_by_time(&by_time));
     // The cluster-wide slow log is the OTHER table this applies to.
-    let mut cluster = mem_table(CLUSTER_TABLE_SLOW_LOG);
+    let cluster = mem_table(CLUSTER_TABLE_SLOW_LOG);
     set_table_columns(&cluster, &[(42, SLOW_LOG_TIME_STR)]);
     assert!(cluster.is_slow_log_topn_by_time(&by_time));
 }
@@ -4109,13 +4109,13 @@ fn both_show_operators_derive_the_same_fake_stats() {
 #[test]
 fn the_last_operators_are_wired_into_the_enum() {
     let plans = [
-        LogicalPlan::Expand(expand(&[1])),
-        LogicalPlan::MemTable(mem_table(TABLE_SLOW_QUERY)),
-        LogicalPlan::Show(show(false)),
-        LogicalPlan::ShowDDLJobs(LogicalShowDDLJobs::new(
+        LogicalPlan::Expand(Box::new(expand(&[1]))),
+        LogicalPlan::MemTable(Box::new(mem_table(TABLE_SLOW_QUERY))),
+        LogicalPlan::Show(Box::new(show(false))),
+        LogicalPlan::ShowDDLJobs(Box::new(LogicalShowDDLJobs::new(
             BaseLogicalPlan::with_id(1, LogicalShowDDLJobs::TYPE, 0),
             3,
-        )),
+        ))),
     ];
     for plan in &plans {
         assert_eq!(plan.id(), 1);
@@ -4139,10 +4139,10 @@ fn the_last_operators_are_wired_into_the_enum() {
 /// `p.Children()[0]` unconditionally for the left-side outer join types.
 #[test]
 fn join_extract_col_groups_panics_on_a_childless_left_outer_join_like_go() {
-    let join = LogicalPlan::Join(LogicalJoin::new(
+    let join = LogicalPlan::Join(Box::new(LogicalJoin::new(
         BaseLogicalPlan::with_id(1, LogicalJoin::TYPE, 0),
         LogicalJoinType::LeftOuter,
-    ));
+    )));
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         join.extract_col_groups(&[vec![column(1)]])
     }))
@@ -4154,11 +4154,11 @@ fn join_extract_col_groups_panics_on_a_childless_left_outer_join_like_go() {
 #[test]
 fn join_extract_col_groups_panics_on_a_single_child_right_outer_join_like_go() {
     let mut base = BaseLogicalPlan::with_id(1, LogicalJoin::TYPE, 0);
-    base.set_children(vec![LogicalPlan::TableDual(super::LogicalTableDual {
+    base.set_children(vec![LogicalPlan::TableDual(Box::new(super::LogicalTableDual {
         base: BaseLogicalPlan::with_id(2, "TableDual", 0),
         row_count: 1,
-    })]);
-    let join = LogicalPlan::Join(LogicalJoin::new(base, LogicalJoinType::RightOuter));
+    }))]);
+    let join = LogicalPlan::Join(Box::new(LogicalJoin::new(base, LogicalJoinType::RightOuter)));
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         join.extract_col_groups(&[vec![column(1)]])
     }))
@@ -4170,10 +4170,10 @@ fn join_extract_col_groups_panics_on_a_single_child_right_outer_join_like_go() {
 /// `la.Children()[0]` for the left-side outer join types.
 #[test]
 fn apply_extract_col_groups_panics_on_a_childless_apply_like_go() {
-    let apply = LogicalPlan::Apply(LogicalApply::new(
+    let apply = LogicalPlan::Apply(Box::new(LogicalApply::new(
         BaseLogicalPlan::with_id(1, LogicalApply::TYPE, 0),
         LogicalJoinType::LeftOuter,
-    ));
+    )));
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         apply.extract_col_groups(&[vec![column(1)]])
     }))
@@ -4184,10 +4184,10 @@ fn apply_extract_col_groups_panics_on_a_childless_apply_like_go() {
 /// `len(colGroups) == 0` first, so empty groups never reach the child index.
 #[test]
 fn window_extract_col_groups_only_indexes_the_child_for_non_empty_groups() {
-    let window = LogicalPlan::Window(LogicalWindow::new(
+    let window = LogicalPlan::Window(Box::new(LogicalWindow::new(
         BaseLogicalPlan::with_id(1, LogicalWindow::TYPE, 0),
         Vec::new(),
-    ));
+    )));
     assert!(window.extract_col_groups(&[]).is_empty());
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         window.extract_col_groups(&[vec![column(1)]])
@@ -4208,7 +4208,7 @@ fn first_row_columns_panics_when_the_schema_outgrows_the_aggs_like_go() {
     );
     let schema = schema(&[9, 10]);
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        aggregation.get_agg_funcs_cols_for_first_row(&schema);
+        let _ = aggregation.get_agg_funcs_cols_for_first_row(&schema);
     }))
     .is_err());
 }
@@ -4222,7 +4222,7 @@ fn first_row_columns_panics_on_an_argument_less_firstrow_like_go() {
     );
     let schema = schema(&[9]);
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        aggregation.get_agg_funcs_cols_for_first_row(&schema);
+        let _ = aggregation.get_agg_funcs_cols_for_first_row(&schema);
     }))
     .is_err());
 }
@@ -4285,8 +4285,8 @@ fn possible_properties_take_the_session_tiflash_and_mpp_switches() {
         let mut window = LogicalWindow::default();
         window
             .base
-            .set_children(vec![LogicalPlan::DataSource(source.clone())]);
-        LogicalPlan::Window(window)
+            .set_children(vec![LogicalPlan::DataSource(Box::new(source.clone()))]);
+        LogicalPlan::Window(Box::new(window))
     };
     let has_tiflash = |plan: LogicalPlan, isolation: bool, mpp: bool| {
         let (plan, info) = crate::prepare_possible_properties(plan, isolation, mpp);

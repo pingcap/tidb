@@ -16,11 +16,12 @@
 //! domain share, and the session TTL. Go's functions in that package live
 //! with their callers' ports.
 
-/// Go `DDLOwnerKey`: the ddl owner path that is saved to etcd.
-
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
+
+/// Go `DDLOwnerKey`: the ddl owner path that is saved to etcd.
+/// Go `DDLOwnerKey`: the ddl owner path that is saved to etcd.
 pub const DDL_OWNER_KEY: &str = "/tidb/ddl/fg/owner";
 /// Go `DDLAllSchemaVersions`: the path on etcd that is used to store all
 /// servers current schema versions.

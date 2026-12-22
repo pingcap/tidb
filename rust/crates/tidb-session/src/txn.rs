@@ -32,15 +32,17 @@ use tidb_store_driver_txn::cluster_storage::BufferCheckpoint;
 use tidb_driver_error::DriverError;
 use tidb_infoschema::SessionExtendedInfoSchema;
 
-use crate::{txn_mode_for_begin, PESSIMISTIC_TXN_MODE};
+use crate::txn_mode_for_begin;
 use crate::{Session, SessionTxnMode};
 
 /// A persisted schema image and the storage authority's retained timestamp guard.
 pub struct HistoricalRead {
+    /// The schema at the read timestamp.
     pub catalog: SessionExtendedInfoSchema,
     /// Go's stale-read `sctx.Txn()`: the store the historical catalog's
     /// tables read through.
     pub store: Box<dyn tidb_kv::storage::TableStorage>,
+    /// Keeps the read timestamp from GC while the read is in use.
     pub timestamp_hold: std::sync::Arc<dyn Send + Sync>,
 }
 
@@ -70,13 +72,13 @@ pub type SnapshotSchemaProvider =
 /// its reads go through the statement's snapshot.
 pub(crate) struct TxnCtx {
     /// Go `TransactionContext.LockExpire`, shared with the client TTL manager.
-    lock_expire: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    pub(crate) lock_expire: std::sync::Arc<std::sync::atomic::AtomicU32>,
     /// The mode the transaction opened in, resolved from the `BEGIN` keyword
     /// and `@@tidb_txn_mode` exactly as Go resolves it (`TxnCtx.IsPessimistic`).
     mode: SessionTxnMode,
     /// Go `TxnCtx.Isolation`: a later `SET SESSION` affects the next
     /// transaction, not this one's provider or missing-key lock policy.
-    isolation: String,
+    isolation: std::borrow::Cow<'static, str>,
     /// Go `StalenessTxnContextProvider`: the as-of timestamp, which is also
     /// the transaction's `StartTS`, and the historical schema and timestamp
     /// hold every statement of the transaction reads (`TxnCtx.InfoSchema`).
@@ -92,6 +94,10 @@ pub(crate) struct TxnCtx {
     /// `READ ONLY AS OF`, `tidb_read_staleness`, `tidb_txn_read_ts`), not a
     /// `tidb_snapshot` read.
     pub(crate) is_staleness: bool,
+    /// Go `TxnCtx.RedactDiagnostics`: a statement of the transaction read a
+    /// masked column, so the data values in the diagnostics of every later
+    /// one are redacted until the transaction ends.
+    pub(crate) redact_diagnostics: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl TxnCtx {
@@ -123,6 +129,9 @@ pub trait TxnManagerOps {
     ) -> Result<Option<BufferCheckpoint>, DriverError>;
     /// Go `RollbackMemDBToCheckpoint`.
     fn rollback_to_checkpoint(&mut self, checkpoint: &BufferCheckpoint);
+    /// Go `txn.Valid()` in `executeRollback`: whether the open transaction
+    /// is active, whether it is pessimistic and when it was created.
+    fn valid_txn(&self) -> Option<(bool, std::time::Instant)>;
 }
 
 /// The driver error `error` was rendered from, when its client-visible code
@@ -369,9 +378,7 @@ impl Session {
 
     /// Go SessionVars.ConstraintCheckInPlacePessimistic, read live per statement.
     pub fn pessimistic_constraint_check_in_place(&self) -> bool {
-        self.vars
-            .system_value("tidb_constraint_check_in_place_pessimistic")
-            .is_ok_and(|value| value.eq_ignore_ascii_case("on") || value == "1")
+        self.vars.constraint_check_in_place_pessimistic()
     }
 
     /// The mode the open transaction runs in, if one is open (Go
@@ -381,22 +388,22 @@ impl Session {
         self.txn_ctx.as_ref().map(|txn| txn.mode)
     }
 
-    /// Whether locking reads must acquire only existing keys after reading.
-    /// This is Go's IsIsolation(ReadCommitted) decision, retained by the
-    /// open transaction. Before a lazy transaction starts, use its setting.
-    /// Go `SessionVars.IsIsolation(ast.ReadCommitted)` for the transaction
-    /// in force (or, before one starts, the session's setting).
-    #[must_use]
     /// Go `TxnCtx.Isolation` of the open transaction, else
     /// `IsolationLevelForNewTxn`: the level `newProviderWithRequest` picks a
     /// pessimistic provider by.
-    pub fn isolation_for_provider(&self) -> String {
+    pub fn isolation_for_provider(&self) -> std::borrow::Cow<'static, str> {
         self.txn_ctx.as_ref().map_or_else(
             || self.vars.isolation_level_for_new_txn(self.in_transaction()),
             |txn| txn.isolation.clone(),
         )
     }
 
+    /// Whether locking reads must acquire only existing keys after reading.
+    /// This is Go's IsIsolation(ReadCommitted) decision, retained by the
+    /// open transaction. Before a lazy transaction starts, use its setting.
+    /// Go `SessionVars.IsIsolation(ast.ReadCommitted)` for the transaction
+    /// in force (or, before one starts, the session's setting).
+    #[must_use]
     pub fn is_read_committed(&self) -> bool {
         self.read_committed_locking()
     }
@@ -423,13 +430,6 @@ impl Session {
         }
     }
 
-    /// The transaction mode a statement will use, including autocommit.
-    ///
-    /// Go's `optimizeDupKeyCheckForNormalInsert` asks the transaction returned
-    /// by `Txn(true)`, so an autocommit statement still observes the session's
-    /// `@@tidb_txn_mode` default before that implicit transaction is materialized.
-    /// Explicit `BEGIN <mode>` continues to win over the variable.
-    #[must_use]
     /// Go `TxnCtx.IsPessimistic` for the running statement: an explicit or
     /// `autocommit = 0` pessimistic transaction, or the autocommit
     /// statement's implicit transaction when `decideTxnMode` chose
@@ -450,7 +450,7 @@ impl Session {
             && self.is_autocommit()
             && !self.vars.restricted_sql
             && crate::txn_mode::decide_txn_mode(crate::txn_mode::StatementTxnModeInputs {
-                txn_mode_var: &self.vars.system_value("tidb_txn_mode").unwrap_or_default(),
+                txn_mode_var: self.vars.txn_mode().as_str(),
                 retrying: false,
                 autocommit: true,
                 pessimistic_auto_commit: tidb_config::config_tree::config::get_global_config()
@@ -494,6 +494,13 @@ impl Session {
         self.autocommit_pessimistic_statement = pessimistic;
     }
 
+    /// The transaction mode a statement will use, including autocommit.
+    ///
+    /// Go's `optimizeDupKeyCheckForNormalInsert` asks the transaction returned
+    /// by `Txn(true)`, so an autocommit statement still observes the session's
+    /// `@@tidb_txn_mode` default before that implicit transaction is materialized.
+    /// Explicit `BEGIN <mode>` continues to win over the variable.
+    #[must_use]
     pub fn statement_txn_mode(&self) -> SessionTxnMode {
         self.txn_mode()
             .unwrap_or_else(|| self.resolve_begin_txn_mode(tidb_ast::TransactionMode::Default))
@@ -518,6 +525,7 @@ impl Session {
             savepoints: tidb_variable::savepoints::SavepointStack::default(),
             begin_stmt,
             is_staleness: false,
+            redact_diagnostics: Default::default(),
         });
     }
 
@@ -635,9 +643,7 @@ impl Session {
 
     /// Go `SessionVars.ForeignKeyCheckInSharedLock`.
     pub(crate) fn foreign_key_check_in_shared_lock(&self) -> bool {
-        self.vars
-            .system_value(tidb_vardef::tidb_vars::TIDB_FOREIGN_KEY_CHECK_IN_SHARED_LOCK)
-            .is_ok_and(|value| value == "ON")
+        self.vars.foreign_key_check_in_shared_lock()
     }
 
     /// Go `staleread.IsStmtStaleness`.
@@ -674,10 +680,7 @@ impl Session {
     pub(crate) fn guarantee_linearizability(&self) -> bool {
         let begin_stmt = self.txn_ctx.as_ref().and_then(|ctx| ctx.begin_stmt);
         if begin_stmt == Some(true)
-            || !self
-                .vars
-                .system_value(tidb_vardef::tidb_vars::TIDB_GUARANTEE_LINEARIZABILITY)
-                .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
+            || !self.vars.guarantee_linearizability()
         {
             return false;
         }
@@ -839,6 +842,7 @@ impl Session {
         self.stale_timestamp_provider = Some(provider);
     }
 
+    /// The provider of the schema at a snapshot timestamp (`tidb_snapshot`).
     pub fn set_snapshot_schema_provider(
         &mut self,
         provider: std::sync::Arc<SnapshotSchemaProvider>,
@@ -856,6 +860,7 @@ impl Session {
         self.txn_ctx.as_ref().is_some_and(|txn| txn.is_staleness)
     }
 
+    /// The timestamp a historical read (`tidb_snapshot` or a stale read) reads at.
     pub fn historical_read_ts(&self) -> Option<u64> {
         self.statement_snapshot
             .as_ref()
@@ -896,18 +901,19 @@ impl Session {
         self.txn_ctx = Some(TxnCtx {
             lock_expire: Default::default(),
             mode: SessionTxnMode::Optimistic,
-            isolation: String::new(),
+            isolation: std::borrow::Cow::Borrowed(""),
             stale: Some((ts, read)),
             savepoints: tidb_variable::savepoints::SavepointStack::default(),
             begin_stmt: Some(false),
             is_staleness,
+            redact_diagnostics: Default::default(),
         });
         self.current_tso().publish(ts);
         if let Some(observer) = self.transaction_observer() {
             observer.activated(ts);
         }
         if let Some(process) = &self.process {
-            process.registry().transaction_started(process.id(), ts);
+            process.transaction_started(ts);
         }
         // Go `StalenessTxnContextProvider.activateStaleTxn`:
         // `SetSystemVar(TiDBSnapshot, "")`, so `SnapshotTS` and
@@ -946,11 +952,7 @@ impl Session {
 
     /// Go `newProviderWithRequest`: `BEGIN <mode>` wins over `@@tidb_txn_mode`.
     fn resolve_begin_txn_mode(&self, mode: tidb_ast::TransactionMode) -> SessionTxnMode {
-        let variable = self
-            .vars
-            .get_system("tidb_txn_mode")
-            .unwrap_or_else(|_| PESSIMISTIC_TXN_MODE.to_owned());
-        txn_mode_for_begin(mode, &variable)
+        txn_mode_for_begin(mode, self.vars.txn_mode().as_str())
     }
 
     /// Applies `BEGIN`/`START TRANSACTION`, `COMMIT`, `ROLLBACK` or a
@@ -1250,8 +1252,11 @@ impl Session {
             // its `TemporaryTables` begin empty. The previous transaction's
             // stay until here, because its COMMIT reads them
             // (`commitTxnWithTemporaryData`) after the scope reset above.
-            self.txn_temporary_tables = std::sync::Arc::default();
-            self.txn_cached_tables = std::sync::Arc::default();
+            // A map no other handle reaches any more (the previous
+            // transaction's statement contexts went back to the session's
+            // pool, which releases them) is emptied in place.
+            empty_unshared(&mut self.txn_temporary_tables, std::collections::HashMap::clear);
+            empty_unshared(&mut self.txn_cached_tables, std::collections::BTreeMap::clear);
             self.reset_transaction_scope();
         }
     }
@@ -1290,6 +1295,7 @@ impl Session {
         server_status_2_str_static(self.server_status_in_trans(), self.is_autocommit())
     }
 
+    /// Go `ServerStatus2Str`: the processlist state text.
     #[must_use]
     pub fn server_status_2_str(&self) -> String {
         self.server_status_2_str_static().to_owned()
@@ -1298,13 +1304,31 @@ impl Session {
     /// Go `ServerStatusInTrans` as it will read once the statement's executor
     /// is built: a `BEGIN` transaction, or the pending one once the build
     /// activated it (published to `CurrentTso`).
-    pub(crate) fn server_status_in_trans_after_build(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+    pub(crate) fn server_status_in_trans_after_build(&self) -> InTransAfterBuild {
         let (has_txn, begin) = self
             .txn_ctx
             .as_ref()
             .map_or((false, false), |txn| (true, txn.begin_stmt.is_some()));
-        let current_tso = self.current_tso();
-        move || has_txn && (begin || current_tso.value() != 0)
+        InTransAfterBuild {
+            has_txn,
+            begin,
+            current_tso: self.current_tso().clone(),
+        }
+    }
+}
+
+/// [`Session::server_status_in_trans_after_build`]: whether the session is
+/// in a transaction once the statement's executor is built (a lazily opened
+/// snapshot sets the shared TSO).
+pub(crate) struct InTransAfterBuild {
+    has_txn: bool,
+    begin: bool,
+    current_tso: tidb_exprctx::CurrentTso,
+}
+
+impl InTransAfterBuild {
+    pub(crate) fn get(&self) -> bool {
+        self.has_txn && (self.begin || self.current_tso.value() != 0)
     }
 }
 
@@ -1381,6 +1405,15 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
 
     fn rollback_txn(&mut self, txn: &mut (dyn TxnManagerOps + 'a)) -> Result<(), DriverError> {
         self.leave_txn_ctx_for_rollback();
+        // Go `executeRollback`: a valid transaction's duration under the
+        // `rollback` label (`RollbackTxn` itself observes nothing).
+        if let Some((pessimistic, created)) = txn.valid_txn() {
+            let mode = if pessimistic { "pessimistic" } else { "optimistic" };
+            let scope = if self.vars().restricted_sql { "internal" } else { "general" };
+            tidb_metrics::session::TRANSACTION_DURATION
+                .with_label_values(&[mode, "rollback", scope])
+                .observe(created.elapsed().as_secs_f64());
+        }
         txn.rollback_txn(self)
     }
 
@@ -1459,4 +1492,16 @@ pub(crate) fn need_mock_auto_rand_id_retry() -> bool {
 /// Go `decreaseMockAutoRandIDRetryCount`.
 pub(crate) fn decrease_mock_auto_rand_id_retry_count() {
     MOCK_AUTO_RAND_ID_RETRY_COUNT.fetch_add(-1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Empties a shared map that no other handle reaches, or replaces it with a
+/// new empty one: either way the holder sees an empty map no one else does.
+fn empty_unshared<T: Default>(
+    map: &mut std::sync::Arc<tidb_goruntime::sync::Mutex<T>>,
+    clear: impl FnOnce(&mut T),
+) {
+    match std::sync::Arc::get_mut(map).map(tidb_goruntime::sync::Mutex::get_mut) {
+        Some(Ok(inner)) => clear(inner),
+        _ => *map = std::sync::Arc::default(),
+    }
 }

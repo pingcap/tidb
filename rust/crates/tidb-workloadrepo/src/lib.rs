@@ -14,6 +14,8 @@
 
 //! Go `pkg/util/workloadrepo`: the cluster workload-repository worker.
 
+#![recursion_limit = "256"]
+
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
@@ -25,7 +27,7 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, LocalResult, NaiveDate, Offset, TimeZone};
@@ -516,9 +518,8 @@ impl Worker {
         STMT_SUMMARY_BY_DIGEST_MAP.set_history_enabled(false);
 
         let worker = Arc::clone(self);
-        let thread = std::thread::Builder::new()
-            .name("workloadrepo-prestart".to_owned())
-            .spawn(move || worker.run_repository(owner, store, stop))
+        let thread = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+            .name("workloadrepo-prestart".to_owned()), move || worker.run_repository(owner, store, stop))
             .map_err(|error| error.to_string())?;
         state.threads.push(thread);
         Ok(())

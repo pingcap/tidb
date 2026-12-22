@@ -284,7 +284,7 @@ impl OwnedRewrite for AggregationEliminate<'_, '_> {
         }
     }
 
-    fn ascend(&mut self, mut node: LogicalPlan, child_ups: Vec<bool>) -> (LogicalPlan, bool) {
+    fn ascend(&mut self, mut node: LogicalPlan, child_ups: tidb_planner_core_operator_logicalop::fold::Ups<bool>) -> (LogicalPlan, bool) {
         let child_changed = child_ups.into_iter().any(|changed| changed);
 
         if let LogicalPlan::Apply(apply) = &mut node {
@@ -345,7 +345,7 @@ impl OwnedRewrite for AggregationEliminate<'_, '_> {
         base.base.set_output_names(output_names);
         base.set_children(children);
         (
-            LogicalPlan::Projection(LogicalProjection::new(base, expressions)),
+            LogicalPlan::Projection(Box::new(LogicalProjection::new(base, expressions))),
             // Go returns the children's `planChanged` value here; replacing
             // the aggregation itself does not set it.
             child_changed,

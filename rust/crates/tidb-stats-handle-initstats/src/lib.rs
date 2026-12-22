@@ -22,7 +22,7 @@ use std::error::Error;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use tidb_goruntime::sync::Mutex;
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::Duration;
 
 use tidb_goruntime::chan::{bounded, Receiver, Sender};
@@ -145,7 +145,7 @@ impl RangeWorker {
         let mut workers = self.workers.lock().expect("worker list lock poisoned");
         for _ in 0..self.concurrency {
             let inner = Arc::clone(&self.inner);
-            workers.push(std::thread::spawn(move || load_stats(inner)));
+            workers.push(tidb_goruntime::go::spawn_os_thread(move || load_stats(inner)));
         }
     }
 

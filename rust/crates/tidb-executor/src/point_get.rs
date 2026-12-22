@@ -37,7 +37,7 @@ pub(crate) fn is_common_handle_read(table: &TableCommon, index_id: i64) -> bool 
 /// Go `tblInfo.GetPartitionInfo().IDsInDDLToIgnore()`; empty for an
 /// unpartitioned table.
 pub(crate) fn ids_in_ddl_to_ignore(table: &TableCommon) -> Vec<i64> {
-    match table.meta().read().get_partition_info() {
+    match table.read_meta().get_partition_info() {
         Some(partition) => partition.read().ids_in_ddl_to_ignore().snapshot(),
         None => Vec::new(),
     }
@@ -45,7 +45,7 @@ pub(crate) fn ids_in_ddl_to_ignore(table: &TableCommon) -> Vec<i64> {
 
 /// Go `idxInfo.Global`.
 pub(crate) fn index_is_global(table: &TableCommon, index_id: i64) -> bool {
-    table.meta().read().find_index_by_id(index_id).is_some_and(|index| index.read().global)
+    table.read_meta().find_index_by_id(index_id).is_some_and(|index| index.read().global)
 }
 
 /// Go `matchPartitionNames(pid, partitionNames, pi)` for a global index
@@ -109,8 +109,10 @@ pub struct PointGetExecutor {
     meta: ExecutorMeta,
     /// Go `tblInfo` with its columns and indexes.
     table: std::sync::Arc<TableCommon>,
-    /// The snapshot this reader reads (Go's `txn` / `snapshot`).
-    store: Box<dyn tidb_kv::storage::TableStorage>,
+    /// The snapshot this reader reads (Go's `txn` / `snapshot`); `None`
+    /// (as the statement's other loans below) while the executor is kept
+    /// between executions ([`Executor::kept_for_reuse`]).
+    store: Option<std::sync::Arc<dyn tidb_kv::storage::TableStorage>>,
     /// Go `handle`, set by a handle plan.
     handle: Option<TableHandle>,
     /// Go `idxInfo`'s id and `idxVals`, set by a unique-index plan.
@@ -124,7 +126,7 @@ pub struct PointGetExecutor {
     /// The plan's output columns (Go `Schema()` / `columns`).
     output_columns: std::sync::Arc<[HandleOutputColumn]>,
     /// The statement's row-decode flags and time zone (Go `rowDecoder`'s).
-    decode_context: tidb_table::tables::RowDecodeContext,
+    decode_context: Option<tidb_table::tables::RowDecodeContext>,
     /// Compiled output slots for the direct Row V2 path.
     projection: Option<std::sync::Arc<tidb_table::tables::PreparedPointGetRowDecoder>>,
     /// Go `done`.
@@ -132,6 +134,53 @@ pub struct PointGetExecutor {
     produced: tidb_executor_internal_exec::RowCount,
     /// Go `MaskingExprs`.
     masking: Option<PointMasking>,
+}
+
+/// What the builder hands a kept point-get tree for its next execution
+/// ([`Executor::recreated`]), one part per layer it built.
+pub(crate) struct PointGetRecreate {
+    /// The statement-kill check over the reader (the builder's `meter`).
+    pub(crate) killer: Option<KillerCheckRecreate>,
+    /// The snapshot stats the reader registers at `Close`, when the
+    /// statement collects runtime stats.
+    pub(crate) registration: Option<crate::runtime_stats_groups::PointSnapshotRegistration>,
+    /// Go `Recreated`'s `Init(p)` of the reader itself.
+    pub(crate) point: Option<PointGetInit>,
+}
+
+impl PointGetRecreate {
+    /// Whether every layer took its part.
+    pub(crate) fn all_taken(&self) -> bool {
+        self.killer.is_none() && self.registration.is_none() && self.point.is_none()
+    }
+}
+
+/// The statement-kill check's per-execution state.
+pub(crate) struct KillerCheckRecreate {
+    pub(crate) memory: crate::StatementMemory,
+    pub(crate) runtime_stats: Option<std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStats>>,
+    pub(crate) top_profiling: Option<std::sync::Arc<dyn tidb_sessionctx::StatementHooks>>,
+}
+
+/// Go `PointGetExecutor.Init(p)` plus `InitSnapshotWithSessCtx`: what the
+/// rebound plan and the statement give the kept reader.
+pub(crate) struct PointGetInit {
+    /// The table the plan reads, as the statement's catalog has it; a
+    /// reader kept over another one is not reused.
+    pub(crate) table: std::sync::Arc<TableCommon>,
+    pub(crate) alloc_pool: Option<std::sync::Arc<dyn tidb_chunk::alloc::Allocator>>,
+    pub(crate) store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
+    pub(crate) handle: Option<TableHandle>,
+    pub(crate) idx: Option<(i64, Vec<Datum>)>,
+    pub(crate) lock: Option<PointLock>,
+    pub(crate) consistency_report: Option<crate::admin_check::ReportContext>,
+    pub(crate) decode_context: tidb_table::tables::RowDecodeContext,
+    pub(crate) masking: Option<PointMasking>,
+}
+
+/// A kept point get runs only once recreated.
+fn released() -> ExecError {
+    ExecError::internal("a kept point get runs before it is recreated")
 }
 
 /// Go `PointGetExecutor.MaskingExprs` / `BatchPointGetExec.MaskingExprs`,
@@ -164,7 +213,7 @@ pub(crate) fn apply_masking_exprs(
     let field_types: Vec<tidb_datatype::FieldType> = schema
         .columns
         .iter()
-        .map(|col| col.ret_type.clone().unwrap_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Null)))
+        .map(|col| col.ret_type.as_deref().map_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Null), tidb_datatype::FieldType::clone))
         .collect();
     let mut masked = Chunk::new_chunk_with_capacity(&field_types, req.num_rows());
     for row_idx in 0..req.num_rows() {
@@ -184,7 +233,7 @@ impl PointGetExecutor {
     pub(crate) fn new_by_handle(
         meta: ExecutorMeta,
         table: std::sync::Arc<TableCommon>,
-        store: Box<dyn tidb_kv::storage::TableStorage>,
+        store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
         handle: TableHandle,
         output: PointOutput,
         decode_context: tidb_table::tables::RowDecodeContext,
@@ -197,7 +246,7 @@ impl PointGetExecutor {
     pub(crate) fn new_by_unique_index(
         meta: ExecutorMeta,
         table: std::sync::Arc<TableCommon>,
-        store: Box<dyn tidb_kv::storage::TableStorage>,
+        store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
         index_id: i64,
         index_values: Vec<Datum>,
         output: PointOutput,
@@ -210,7 +259,7 @@ impl PointGetExecutor {
     fn new(
         meta: ExecutorMeta,
         table: std::sync::Arc<TableCommon>,
-        store: Box<dyn tidb_kv::storage::TableStorage>,
+        store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
         handle: Option<TableHandle>,
         idx: Option<(i64, Vec<Datum>)>,
         output: PointOutput,
@@ -220,14 +269,14 @@ impl PointGetExecutor {
         Self {
             meta,
             table,
-            store,
+            store: Some(store),
             handle,
             idx,
             partition_names: None,
             lock: None,
             consistency_report: None,
             output_columns,
-            decode_context,
+            decode_context: Some(decode_context),
             projection,
             done: false,
             produced: tidb_executor_internal_exec::RowCount::default(),
@@ -265,12 +314,6 @@ impl PointGetExecutor {
         self
     }
 
-    /// The live count of rows this executor produced.
-    #[must_use]
-    pub fn produced_rows(&self) -> tidb_executor_internal_exec::RowCount {
-        self.produced.clone()
-    }
-
     /// Go `Next`'s unique-index half: the handle the entry names, with the
     /// index key it was read under (none for a clustered PRIMARY), or no row.
     fn handle_from_index(
@@ -278,7 +321,7 @@ impl PointGetExecutor {
         index_id: i64,
         index_values: &[Datum],
     ) -> Result<Option<(TableHandle, Option<Vec<u8>>)>, ExecError> {
-        let zone = self.decode_context.zone().clone();
+        let zone = self.decode_context.as_ref().ok_or_else(released)?.zone().clone();
         if is_common_handle_read(&self.table, index_id) {
             // Go `EncodeUniqueIndexValuesForKey`: a NULL value names no row.
             if index_values.iter().any(Datum::is_null) {
@@ -310,7 +353,7 @@ impl PointGetExecutor {
         if !ignored.is_empty() && self.lock.as_ref().is_some_and(|lock| !lock.read_committed) {
             let snapshot = self
                 .table
-                .lookup_unique_with_partition(&mut *self.store, index_id, index_values, &zone)
+                .lookup_unique_with_partition(self.store.as_deref().ok_or_else(released)?, index_id, index_values, &zone)
                 .map_err(|error| ExecError::unsupported(format!("unique index lookup failed: {error:?}")))?;
             if snapshot.is_some_and(|(_, partition)| partition.is_some_and(|pid| ignored.contains(&pid))) {
                 return Ok(None);
@@ -320,12 +363,12 @@ impl PointGetExecutor {
         // (`lockKeyIfNeeded`) and reads it from the lock cache; read
         // committed locks it only if it exists (`lockKeyIfExists`).
         if let (Some(lock), Some(keys)) = (self.lock.clone(), idx_keys.as_ref()) {
-            lock.lock(&mut *self.store, keys, lock.read_committed)?;
+            lock.lock(self.store.as_deref().ok_or_else(released)?, keys, lock.read_committed)?;
         }
         let idx_key = idx_keys.and_then(|keys| keys.into_iter().next()).map(|key| key.as_bytes().to_vec());
         let found = self
             .table
-            .lookup_unique_with_partition(&mut *self.store, index_id, index_values, &zone)
+            .lookup_unique_with_partition(self.store.as_deref().ok_or_else(released)?, index_id, index_values, &zone)
             .map_err(|error| ExecError::unsupported(format!("unique index lookup failed: {error:?}")))?;
         if found.is_some() {
             // Go: "The injection is used to simulate following scenario: 1.
@@ -368,7 +411,7 @@ impl PointGetExecutor {
         let Some(index) = self.table.plan_indexes().find(|index| index.read().id == index_id) else {
             return ExecError::internal("a unique-index point get lost its index");
         };
-        let tbl = self.table.meta().read().clone();
+        let tbl = self.table.read_meta().clone();
         let idx = index.read().clone();
         let handle_encode = |_: &tidb_kv::Handle| record_key.clone();
         let index_encode = |_: &tidb_logutil_consistency::RecordData| idx_key.clone();
@@ -422,11 +465,11 @@ impl PointGetExecutor {
         // only if it exists (`lockKeyIfExists`).
         let record_keys = self.table.record_lock_keys(std::slice::from_ref(&handle), None);
         if let (Some(lock), Some(keys)) = (self.lock.clone(), record_keys.as_ref()) {
-            lock.lock(&mut *self.store, keys, lock.read_committed)?;
+            lock.lock(self.store.as_deref().ok_or_else(released)?, keys, lock.read_committed)?;
         }
         let value = self
             .table
-            .stored_record(&mut *self.store, &handle)
+            .stored_record(self.store.as_deref().ok_or_else(released)?, &handle)
             .map_err(ExecError::from)?
             .map(|(_, bytes)| bytes);
         let Some(value) = value else {
@@ -450,10 +493,11 @@ impl PointGetExecutor {
                 return Ok(());
             }
         }
+        let decode_context = self.decode_context.as_ref().ok_or_else(released)?;
         let row = tidb_table::tables::PointRowDecoder::new(&self.table)
-            .decode(&self.table, &handle, &value, &self.decode_context)
+            .decode(&self.table, &handle, &value, decode_context)
             .map_err(ExecError::from)?;
-        append_point_row(&self.table, &self.output_columns, None, &self.decode_context, req, &handle, &row, &value)?;
+        append_point_row(&self.table, &self.output_columns, None, decode_context, req, &handle, &row, &value)?;
         self.produced.set(self.produced.get() + 1);
         Ok(())
     }
@@ -504,6 +548,52 @@ impl Executor for PointGetExecutor {
 
     fn table_access(&mut self) -> Option<&mut dyn tidb_executor_internal_exec::table_access::TableAccess> {
         Some(self)
+    }
+
+    /// Go `PointGetExecutor.Recreated` -> `Init(p)`: the rebound plan's
+    /// handle or index values, its lock, the statement's decoder flags and
+    /// snapshot; what the plan alone derives (the output columns and their
+    /// decoder) is kept.
+    fn recreated(&mut self, recreate: &mut tidb_executor_internal_exec::Recreate<'_>) -> bool {
+        let Some(parts) = recreate.builder.downcast_mut::<PointGetRecreate>() else {
+            return false;
+        };
+        let Some(init) = parts.point.take() else {
+            return false;
+        };
+        let PointGetInit { table, alloc_pool, store, handle, idx, lock, consistency_report, decode_context, masking } = init;
+        let same_key_kind = match (&self.idx, &idx) {
+            (Some((kept, _)), Some((index_id, _))) => kept == index_id,
+            (None, None) => self.handle.is_some() && handle.is_some(),
+            _ => false,
+        };
+        if !same_key_kind || !std::sync::Arc::ptr_eq(&self.table, &table) || self.partition_names.is_some() {
+            return false;
+        }
+        self.meta.set_alloc_pool(alloc_pool);
+        self.store = Some(store);
+        self.handle = handle;
+        self.idx = idx;
+        self.lock = lock;
+        self.consistency_report = consistency_report;
+        self.decode_context = Some(decode_context);
+        self.masking = masking;
+        self.done = false;
+        self.produced.set(0);
+        true
+    }
+
+    fn kept_for_reuse(&mut self) -> bool {
+        if self.partition_names.is_some() {
+            return false;
+        }
+        self.meta.set_alloc_pool(None);
+        self.store = None;
+        self.lock = None;
+        self.consistency_report = None;
+        self.decode_context = None;
+        self.masking = None;
+        true
     }
 }
 

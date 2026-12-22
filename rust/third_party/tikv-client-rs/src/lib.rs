@@ -5,7 +5,7 @@
 // tables, and compatibility probes. Nightly Clippy changes frequently add
 // style-only diagnostics for those stable interfaces; keep this explicit
 // baseline so `-D warnings` still rejects every unclassified lint category.
-#![allow(dead_code)]
+
 #![allow(
     clippy::almost_complete_range,
     clippy::await_holding_lock,
@@ -206,6 +206,7 @@ mod close_inherited_pipes {
 
 pub mod async_util;
 pub mod backoff;
+pub mod context;
 pub mod error;
 pub mod go;
 pub mod interceptor;
@@ -248,6 +249,8 @@ mod resource_control;
 mod stats;
 mod store;
 pub use store::connection_thread;
+#[doc(hidden)]
+pub use store::raw_batch_streams_opened;
 pub use pd::home as pd_home;
 mod timestamp;
 pub mod util;
@@ -297,7 +300,7 @@ pub use crate::interceptor::{
     chain_rpc_interceptors, get_rpc_interceptor_from_ctx, new_rpc_interceptor,
     new_rpc_interceptor_with_passthrough, with_rpc_interceptor, MockInterceptorManager,
     RpcDispatchResult,
-    RpcInterceptor, RpcInterceptorChain, RpcInterceptorHandle, RpcNext,
+    RpcInterceptor, RpcInterceptorChain, RpcInterceptorHandle, RpcNext, RpcNextBlocking,
 };
 #[doc(inline)]
 pub use crate::kv::codec;
@@ -399,6 +402,7 @@ pub use crate::resource_control::{
 #[doc(inline)]
 pub use crate::store::CommandType;
 pub use crate::store::EndpointType;
+pub use crate::store::StoreAddr;
 #[doc(inline)]
 pub use crate::timestamp::Timestamp;
 #[doc(inline)]

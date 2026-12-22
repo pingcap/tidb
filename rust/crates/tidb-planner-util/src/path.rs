@@ -57,7 +57,7 @@ pub struct AccessPath {
     /// `MaxCountAfterAccess` skyline bounds, adjusted together.
     pub row_estimate: Option<tidb_stats::RowEstimate>,
     /// Go `Ranges`, set by `fillIndexPath` or `deriveTablePathStats`.
-    pub ranges: tidb_ranger::types::Ranges,
+    pub ranges: tidb_ranger::types::SharedRanges,
     /// Go `AccessConds`.
     pub access_conds: Vec<Expression>,
     /// Go `EqCondCount`.

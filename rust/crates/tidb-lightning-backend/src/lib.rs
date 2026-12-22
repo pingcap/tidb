@@ -23,8 +23,11 @@ const ENGINE_NAMESPACE: Uuid = Uuid::from_u128(0xd68d_6abe_c59e_45d6_ade8_e2b0_c
 /// reaches (a `*errors.Error` keeps its identity through the backend).
 #[derive(Clone, Debug)]
 pub struct Error {
+    /// The error text.
     pub message: String,
+    /// Go `common.IsRetryableError`.
     pub retryable: bool,
+    /// The error it was raised from (Go `errors.Cause`).
     pub cause: Option<std::sync::Arc<dyn std::error::Error + Send + Sync>>,
 }
 
@@ -78,16 +81,22 @@ pub fn make_uuid(table_name: &str, engine_id: i64) -> (String, Uuid) {
 /// Go `importdef.TableInfo`: the target table an engine belongs to.
 #[derive(Clone, Debug, Default)]
 pub struct TableInfo {
+    /// Go `ID`.
     pub id: i64,
+    /// Go `Name`.
     pub name: String,
 }
 
 /// Go `LocalEngineConfig`.
 #[derive(Clone, Debug, Default)]
 pub struct LocalEngineConfig {
+    /// Go `Compact`: compact small SSTs before ingest into pebble
     pub compact: bool,
+    /// Go `CompactThreshold`: raw kvs size threshold to trigger compact
     pub compact_threshold: i64,
+    /// Go `CompactConcurrency`: compact routine concurrency
     pub compact_concurrency: usize,
+    /// Go `BlockSize`: blocksize
     pub block_size: usize,
 }
 
@@ -95,17 +104,25 @@ pub struct LocalEngineConfig {
 /// external storage.
 #[derive(Clone)]
 pub struct ExternalEngineConfig {
+    /// Go `StorageURI`'s opened storage.
     pub ext_store: std::sync::Arc<dyn tidb_objstore::storeapi::Storage>,
+    /// Go `DataFiles`.
     pub data_files: Vec<String>,
+    /// Go `StatFiles`.
     pub stat_files: Vec<String>,
+    /// Go `StartKey`.
     pub start_key: Vec<u8>,
+    /// Go `EndKey`.
     pub end_key: Vec<u8>,
+    /// Go `JobKeys`.
     pub job_keys: Vec<Vec<u8>>,
+    /// Go `SplitKeys`.
     pub split_keys: Vec<Vec<u8>>,
     /// Go `TotalFileSize`: can be an estimated value.
     pub total_file_size: i64,
     /// Go `TotalKVCount`: can be an estimated value.
     pub total_kv_count: i64,
+    /// Go `CheckHotspot`.
     pub check_hotspot: bool,
     /// Go `MemCapacity`: the memory capacity for the whole subtask.
     pub mem_capacity: i64,
@@ -129,10 +146,14 @@ impl std::fmt::Debug for ExternalEngineConfig {
 /// Go `EngineConfig`.
 #[derive(Clone, Debug, Default)]
 pub struct EngineConfig {
+    /// Go `TableInfo`: the corresponding tidb table info
     pub table_info: TableInfo,
+    /// Go `Local`: local backend specified configuration
     pub local: LocalEngineConfig,
     /// Go `External`: the engine is a global-sort engine.
     pub external: Option<ExternalEngineConfig>,
+    /// Go `KeepSortDir`: indicates whether to keep the temporary sort directory when opening the
+    /// engine, instead of removing it.
     pub keep_sort_dir: bool,
     /// Go `TS`: the commit TS of the ingested data, allocated at close when 0.
     pub ts: u64,
@@ -152,6 +173,7 @@ pub struct LocalWriterConfig {
 /// Go `common.ChunkFlushStatus`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ChunkFlushStatus {
+    /// Go `Flushed`.
     pub flushed: bool,
 }
 

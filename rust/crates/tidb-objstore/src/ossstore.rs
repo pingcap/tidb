@@ -23,7 +23,7 @@ use tidb_goruntime::proc::GoBlockOn as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use opendal::raw::{HttpBody, HttpClient, HttpFetch};
+use opendal::{HttpBody, HttpTransport};
 use tidb_gocontext::Context;
 use tidb_proto::backup::S3;
 
@@ -40,7 +40,7 @@ const NO_SUCH_KEY: &str = "NoSuchKey";
 /// The OSS SDK V4 signer under `opendal`'s OSS service: Go's `client`
 /// upload options (the storage class on an upload) and its signature.
 struct Transport {
-    client: reqwest12::Client,
+    sender: opendal_http_transport_reqwest::ReqwestTransport,
     credentials: Arc<tidb_oss_sdk::credentials::Credentials>,
     region: String,
     bucket: String,
@@ -48,7 +48,7 @@ struct Transport {
     class: String,
 }
 
-impl HttpFetch for Transport {
+impl HttpTransport for Transport {
     async fn fetch(&self, mut req: http::Request<opendal::Buffer>) -> opendal::Result<http::Response<HttpBody>> {
         let error = || opendal::Error::new(opendal::ErrorKind::Unexpected, "OSS request signing failed");
         let mut url = url::Url::parse(&req.uri().to_string()).map_err(|_| error())?;
@@ -82,7 +82,7 @@ impl HttpFetch for Transport {
         )
         .map_err(|_| error())?;
         *req.uri_mut() = url.as_str().parse().map_err(|_| error())?;
-        HttpClient::with(self.client.clone()).fetch(req).await
+        self.sender.fetch(req).await
     }
 }
 
@@ -90,7 +90,7 @@ impl HttpFetch for Transport {
 /// (`PresignObject`) and the cross-bucket `CopyObject`, and the credentials'
 /// lifecycle (`OSSStore.Close`).
 pub(crate) struct OssClient {
-    http: reqwest12::Client,
+    http: reqwest::Client,
     credentials: Arc<tidb_oss_sdk::credentials::Credentials>,
     /// The detected bucket region.
     region: String,
@@ -115,7 +115,7 @@ impl OssClient {
         Ok(target)
     }
 
-    async fn credential(&self) -> Result<reqsign::AliyunCredential> {
+    async fn credential(&self) -> Result<tidb_oss_sdk::credentials::Credential> {
         self.credentials
             .load()
             .await
@@ -207,7 +207,7 @@ fn run_ctx<T>(ctx: &Context, future: impl std::future::Future<Output = Result<T>
 /// A signed GET of `target` (`key` names the object, empty for a bucket
 /// request): its status and body.
 async fn signed_get(
-    http: &reqwest12::Client,
+    http: &reqwest::Client,
     credentials: &tidb_oss_sdk::credentials::Credentials,
     mut target: url::Url,
     bucket: &str,
@@ -358,7 +358,7 @@ pub(crate) fn new_oss_storage(ctx: &Context, s3: &S3, opts: &Options) -> Result<
         endpoint.clone()
     };
     let transport = Transport {
-        client: http.clone(),
+        sender: opendal_http_transport_reqwest::ReqwestTransport::new(http.clone()),
         credentials: Arc::clone(&credentials),
         region: detected.clone(),
         bucket: bucket.to_owned(),
@@ -367,7 +367,7 @@ pub(crate) fn new_oss_storage(ctx: &Context, s3: &S3, opts: &Options) -> Result<
     };
     let op = {
         let _guard = RUNTIME.enter();
-        let mut builder = opendal::services::Oss::default().allow_anonymous().bucket(bucket).endpoint(&data_endpoint);
+        let mut builder = opendal::services::Oss::default().skip_signature().bucket(bucket).endpoint(&data_endpoint);
         if path_style {
             builder = builder.addressing_style("path");
         }
@@ -379,8 +379,7 @@ pub(crate) fn new_oss_storage(ctx: &Context, s3: &S3, opts: &Options) -> Result<
         }
         opendal::Operator::new(builder)
             .map_err(|e| cloud::native_error(&e))?
-            .layer(opendal::layers::HttpClientLayer::new(HttpClient::with(transport)))
-            .finish()
+            .with_context(opendal::OperationContext::new().with_http_transport(opendal::HttpTransporter::new(transport)))
     };
     probe.region = detected;
     probe.endpoint = endpoint;
@@ -421,10 +420,9 @@ mod tests {
         let op = {
             let _guard = super::RUNTIME.enter();
             opendal::Operator::new(
-                opendal::services::Oss::default().allow_anonymous().bucket(&s3.bucket).endpoint("http://127.0.0.1:1"),
+                opendal::services::Oss::default().skip_signature().bucket(&s3.bucket).endpoint("http://127.0.0.1:1"),
             )
             .unwrap()
-            .finish()
         };
         let prefix = crate::storeapi::Prefix::new(&s3.prefix).as_str().to_owned();
         super::CloudStorage {

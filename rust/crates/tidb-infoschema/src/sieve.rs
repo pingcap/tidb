@@ -2,37 +2,55 @@
 //! Go `pkg/infoschema/sieve.go`: byte-accounted SIEVE with a stable clock hand.
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use tidb_goruntime::sync::Mutex;
+use tidb_goruntime::sync::RwLock;
 
 /// Go `sieveStatusHook`; callbacks run under the cache lock.
 pub trait SieveStatusHook: std::fmt::Debug + Send + Sync {
+    /// A lookup found its entry.
     fn on_hit(&self) {}
+    /// A lookup missed.
     fn on_miss(&self) {}
+    /// An entry was evicted.
     fn on_evict(&self) {}
+    /// The cache's size and entry count changed.
     fn on_update(&self, _size: u64, _count: u64) {}
+    /// The cache's capacity changed.
     fn on_update_limit(&self, _limit: u64) {}
 }
 impl SieveStatusHook for () {}
 
-/// Go `sieveStatusHookImpl`, pkg/infoschema/metrics.go.
+/// Go `sieveStatusHookImpl`, pkg/infoschema/metrics.go: the cache counters
+/// bound once (`newSieveStatusHookImpl`), not resolved per lookup.
 #[derive(Debug)]
-pub(crate) struct MetricsHook;
+pub(crate) struct MetricsHook {
+    evict: tidb_metrics::Counter,
+    hit: tidb_metrics::Counter,
+    miss: tidb_metrics::Counter,
+}
+
+impl MetricsHook {
+    /// Go `newSieveStatusHookImpl`.
+    pub(crate) fn new() -> Self {
+        let counter = &tidb_metrics::domain::INFOSCHEMA_V2_CACHE_COUNTER;
+        Self {
+            evict: counter.with_label_values(&["evict"]),
+            hit: counter.with_label_values(&["hit"]),
+            miss: counter.with_label_values(&["miss"]),
+        }
+    }
+}
+
 impl SieveStatusHook for MetricsHook {
     fn on_hit(&self) {
-        tidb_metrics::domain::INFOSCHEMA_V2_CACHE_COUNTER
-            .with_label_values(&["hit"])
-            .inc();
+        self.hit.inc();
     }
     fn on_miss(&self) {
-        tidb_metrics::domain::INFOSCHEMA_V2_CACHE_COUNTER
-            .with_label_values(&["miss"])
-            .inc();
+        self.miss.inc();
     }
     fn on_evict(&self) {
-        tidb_metrics::domain::INFOSCHEMA_V2_CACHE_COUNTER
-            .with_label_values(&["evict"])
-            .inc();
+        self.evict.inc();
     }
     fn on_update(&self, size: u64, count: u64) {
         tidb_metrics::domain::INFOSCHEMA_V2_CACHE_SIZE.set(size as f64);
@@ -46,15 +64,20 @@ impl SieveStatusHook for MetricsHook {
 /// Go `sieveStatusHook` observations, kept with the cache under its mutex.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Status {
+    /// Lookups that found their entry.
     pub hits: u64,
+    /// Lookups that missed.
     pub misses: u64,
+    /// Entries evicted.
     pub evictions: u64,
 }
 
 #[derive(Debug)]
 struct Entry<K, V> {
     value: V,
-    visited: bool,
+    /// Set by a lookup under the shared lock, cleared by the clock hand
+    /// under the exclusive one.
+    visited: AtomicBool,
     size: u64,
     prev: Option<K>,
     next: Option<K>,
@@ -68,36 +91,47 @@ struct State<K, V> {
     hand: Option<K>,
     size: u64,
     capacity: u64,
-    status: Status,
+    /// [`Status::hits`] and [`Status::misses`], counted under the shared lock.
+    hits: AtomicU64,
+    misses: AtomicU64,
+    evictions: u64,
     hook: Arc<dyn SieveStatusHook>,
 }
 
 /// Go `Sieve`. Values own their allocations; outstanding readers may retain an
 /// Arc after eviction, just as Go callers can retain a returned table.Table.
+///
+/// Go guards the cache with one mutex, which every table lookup of every
+/// statement takes only to mark its entry visited. Here a lookup holds the
+/// lock shared and marks the entry with an atomic store; whatever moves the
+/// clock hand or changes the entries (set, evict, remove) holds it
+/// exclusively and reads the same marks, so the SIEVE policy is unchanged.
 #[derive(Debug)]
-pub struct Sieve<K, V>(Mutex<State<K, V>>);
+pub struct Sieve<K, V>(RwLock<State<K, V>>);
 
 impl<K: Clone + Eq + Hash, V: Clone> Sieve<K, V> {
     /// Go `newSieve`.
     pub fn new(capacity: u64) -> Self {
-        Self(Mutex::new(State {
+        Self(RwLock::new(State {
             items: HashMap::new(),
             head: None,
             tail: None,
             hand: None,
             size: 0,
             capacity,
-            status: Status::default(),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            evictions: 0,
             hook: Arc::new(()),
         }))
     }
     /// Go `Sieve.SetStatusHook`.
     pub fn set_status_hook(&self, hook: Arc<dyn SieveStatusHook>) {
-        self.0.lock().unwrap().hook = hook;
+        self.0.write().unwrap().hook = hook;
     }
     /// Go `Sieve.SetCapacity`.
     pub fn set_capacity(&self, capacity: u64) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.0.write().unwrap();
         state.capacity = capacity;
         state.hook.on_update_limit(capacity);
     }
@@ -105,7 +139,7 @@ impl<K: Clone + Eq + Hash, V: Clone> Sieve<K, V> {
     pub fn set_capacity_and_wait_evict(&self, capacity: u64) {
         self.set_capacity(capacity);
         loop {
-            let mut s = self.0.lock().unwrap();
+            let mut s = self.0.write().unwrap();
             if s.size <= s.capacity {
                 break;
             }
@@ -119,15 +153,15 @@ impl<K: Clone + Eq + Hash, V: Clone> Sieve<K, V> {
     }
     /// Go `Sieve.Capacity`.
     pub fn capacity(&self) -> u64 {
-        self.0.lock().unwrap().capacity
+        self.0.read().unwrap().capacity
     }
     /// Go `Sieve.Set`; like Go, eviction precedes insertion and is bounded to
     /// ten entries. Replacing an existing value retains its original charge.
     pub fn set(&self, key: K, value: V, size: u64) {
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.0.write().unwrap();
         if let Some(e) = s.items.get_mut(&key) {
             e.value = value;
-            e.visited = true;
+            *e.visited.get_mut() = true;
             return;
         }
         for _ in 0..10 {
@@ -148,7 +182,7 @@ impl<K: Clone + Eq + Hash, V: Clone> Sieve<K, V> {
             key,
             Entry {
                 value,
-                visited: false,
+                visited: AtomicBool::new(false),
                 size,
                 prev: None,
                 next,
@@ -161,22 +195,25 @@ impl<K: Clone + Eq + Hash, V: Clone> Sieve<K, V> {
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/skipGet").is_some() {
             return None;
         }
-        let mut s = self.0.lock().unwrap();
-        if let Some(e) = s.items.get_mut(key) {
-            e.visited = true;
-            let value = e.value.clone();
-            s.status.hits += 1;
+        let s = self.0.read().unwrap();
+        if let Some(e) = s.items.get(key) {
+            // A store only when the bit changes: a hot entry's line stays
+            // shared between the threads that read it.
+            if !e.visited.load(Ordering::Relaxed) {
+                e.visited.store(true, Ordering::Relaxed);
+            }
+            s.hits.fetch_add(1, Ordering::Relaxed);
             s.hook.on_hit();
-            Some(value)
+            Some(e.value.clone())
         } else {
-            s.status.misses += 1;
+            s.misses.fetch_add(1, Ordering::Relaxed);
             s.hook.on_miss();
             None
         }
     }
     /// Go `Sieve.Remove`.
     pub fn remove(&self, key: &K) -> bool {
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.0.write().unwrap();
         if s.hand.as_ref() == Some(key) {
             s.hand = s.items.get(key).and_then(|e| e.prev.clone());
         }
@@ -184,12 +221,12 @@ impl<K: Clone + Eq + Hash, V: Clone> Sieve<K, V> {
     }
     /// Go `Sieve.Contains`.
     pub fn contains(&self, key: &K) -> bool {
-        self.0.lock().unwrap().items.contains_key(key)
+        self.0.read().unwrap().items.contains_key(key)
     }
     /// Go `Sieve.Peek`.
     pub fn peek(&self, key: &K) -> Option<V> {
         self.0
-            .lock()
+            .read()
             .unwrap()
             .items
             .get(key)
@@ -197,18 +234,19 @@ impl<K: Clone + Eq + Hash, V: Clone> Sieve<K, V> {
     }
     /// Go `Sieve.Size`.
     pub fn size(&self) -> u64 {
-        self.0.lock().unwrap().size
+        self.0.read().unwrap().size
     }
     /// Go `Sieve.Len`.
     pub fn len(&self) -> usize {
-        self.0.lock().unwrap().items.len()
+        self.0.read().unwrap().items.len()
     }
+    /// Whether the cache holds no entry.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
     /// Go `Sieve.Purge` / `Close`; no detached worker survives this cache.
     pub fn purge(&self) {
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.0.write().unwrap();
         s.items.clear();
         s.head = None;
         s.tail = None;
@@ -218,7 +256,12 @@ impl<K: Clone + Eq + Hash, V: Clone> Sieve<K, V> {
     }
     /// Go `sieveStatusHook` counters.
     pub fn status(&self) -> Status {
-        self.0.lock().unwrap().status
+        let s = self.0.read().unwrap();
+        Status {
+            hits: s.hits.load(Ordering::Relaxed),
+            misses: s.misses.load(Ordering::Relaxed),
+            evictions: s.evictions,
+        }
     }
 }
 
@@ -251,15 +294,15 @@ impl<K: Clone + Eq + Hash, V> State<K, V> {
             .expect("nonempty SIEVE");
         loop {
             let e = self.items.get_mut(&key).unwrap();
-            if !e.visited {
+            if !*e.visited.get_mut() {
                 break;
             }
-            e.visited = false;
+            *e.visited.get_mut() = false;
             key = e.prev.clone().or_else(|| self.tail.clone()).unwrap();
         }
         self.hand = self.items[&key].prev.clone();
         self.remove_entry(&key);
-        self.status.evictions += 1;
+        self.evictions += 1;
         self.hook.on_evict();
     }
 }
@@ -267,6 +310,43 @@ impl<K: Clone + Eq + Hash, V> State<K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A lookup marks its entry visited, so the clock hand passes over it
+    /// once: of the two oldest entries, the one looked up survives the next
+    /// eviction and the other goes.
+    #[test]
+    fn a_looked_up_entry_survives_the_next_eviction() {
+        let cache = Sieve::new(3 * 64);
+        for i in 1..=3 {
+            cache.set(i, i, 64);
+        }
+        assert_eq!(cache.get(&1), Some(1));
+        cache.set(4, 4, 64);
+        cache.set(5, 5, 64);
+        assert!(cache.contains(&1), "visited: passed over");
+        assert!(!cache.contains(&2), "not visited: evicted");
+        assert_eq!(cache.status().evictions, 1);
+    }
+
+    /// Lookups from many threads at once hold the cache shared: every hit
+    /// and miss is counted.
+    #[test]
+    fn concurrent_lookups_count_every_hit_and_miss() {
+        let cache = Sieve::new(1 << 20);
+        for i in 0..8 {
+            cache.set(i, i, 64);
+        }
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for i in 0..1000 {
+                        let _ = cache.get(&(i % 10));
+                    }
+                });
+            }
+        });
+        let status = cache.status();
+        assert_eq!((status.hits, status.misses), (8 * 800, 8 * 200));
+    }
     /// Go `TestGetAndSet`, pkg/infoschema/sieve_test.go.
     #[test]
     fn test_get_and_set() {

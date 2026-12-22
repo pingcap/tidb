@@ -130,7 +130,6 @@ fn unary(
     }
 }
 
-#[inline]
 fn outside_unit_interval(value: f64) -> bool {
     value < -1.0 || value > 1.0
 }
@@ -142,7 +141,6 @@ fn warn_invalid_log(ctx: &dyn Columns) {
     );
 }
 
-#[inline]
 fn logarithm(
     ctx: &dyn Columns,
     argument: f64,

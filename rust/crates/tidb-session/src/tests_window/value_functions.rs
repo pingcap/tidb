@@ -901,3 +901,25 @@ fn window_lead_unsigned_offset_wraps_before_partition_check() {
         );
     }
 }
+
+/// Go `buildArgs4WindowFunc` rewrites a window function's arguments with the
+/// plan, so a subquery among them builds (an uncorrelated one is evaluated,
+/// a correlated one becomes an Apply). Oracle: Go master 77d801c00b.
+#[test]
+fn window_function_argument_subquery() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE w (a INT, b INT)").unwrap();
+    session.run("INSERT INTO w VALUES (1,2),(3,4)").unwrap();
+    assert_eq!(
+        row_text(session.run("SELECT a, SUM((SELECT MAX(b) FROM w)) OVER () FROM w ORDER BY a")),
+        [["1", "8"], ["3", "8"]]
+    );
+    assert_eq!(
+        row_text(session.run("SELECT a, LAG((SELECT MIN(a) FROM w), 1) OVER (ORDER BY a) FROM w ORDER BY a")),
+        [["1", "NULL"], ["3", "1"]]
+    );
+    assert_eq!(
+        row_text(session.run("SELECT a, MAX((SELECT b FROM w i WHERE i.a = w.a)) OVER (ORDER BY a) FROM w ORDER BY a")),
+        [["1", "2"], ["3", "4"]]
+    );
+}

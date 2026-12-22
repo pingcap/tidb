@@ -23,22 +23,24 @@ use std::time::Duration;
 use tidb_store_driver_txn::meta_txn::MetaTxnStorage;
 use tidb_meta::transaction::Mutator;
 use tidb_model::Job;
-use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, StoreClient};
+use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 use tidb_kv::{NewTxnStorage, NewTxnTransaction};
 
 /// Go `ddl.batchNumHistoryJobs`, the history read's page size.
 const BATCH_NUM_HISTORY_JOBS: i32 = 128;
 
+/// Go `ddl`'s job history reader over the cluster's meta and job tables.
 pub struct ClusterDdlJobHistoryStore<S: StoreClient> {
-    opener: Arc<RealOptimisticTransactionOpener<S>>,
+    opener: Arc<TikvStorage<S>>,
     timeout: Duration,
     /// Go `ddl.sessPool`'s sessions, which the job table is selected on.
     sess_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
 }
 
 impl<S: StoreClient> ClusterDdlJobHistoryStore<S> {
+    /// A store over `opener`'s transactions and `sess_pool`'s sessions.
     pub fn new(
-        opener: Arc<RealOptimisticTransactionOpener<S>>,
+        opener: Arc<TikvStorage<S>>,
         timeout: Duration,
         sess_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
     ) -> Self {

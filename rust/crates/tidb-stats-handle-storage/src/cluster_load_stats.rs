@@ -226,22 +226,12 @@ fn loaded_table(
     })
 }
 
-/// The stored statistics items of one statistics table: its columns, then
-/// its indexes, as the storage writers take them.
-#[must_use]
-pub fn stats_items_from_table(table: &Table) -> (Vec<ClusterStatsItem>, Vec<ClusterStatsItem>) {
-    (loaded_columns(table), loaded_indexes(table))
-}
-
 fn loaded_columns(table: &Table) -> Vec<ClusterStatsItem> {
     table
         .hist_coll
         .stable_columns()
         .into_iter()
         .map(|column| {
-            let column = column
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             ClusterStatsItem {
                 id: column.histogram.id,
                 is_index: false,
@@ -263,9 +253,6 @@ fn loaded_indexes(table: &Table) -> Vec<ClusterStatsItem> {
         .stable_indices()
         .into_iter()
         .map(|index| {
-            let index = index
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             ClusterStatsItem {
                 id: index.histogram.id,
                 is_index: true,

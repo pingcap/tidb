@@ -36,7 +36,7 @@ const DEL_BACK_LOG: usize = 128;
 /// (Go `delRange.wait`).
 pub struct DelRangeEmulator {
     wake: tidb_goruntime::sync::Mutex<Option<Sender<()>>>,
-    worker: tidb_goruntime::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    worker: tidb_goruntime::sync::Mutex<Option<tidb_goruntime::proc::JoinHandle<()>>>,
 }
 
 impl DelRangeEmulator {
@@ -65,7 +65,7 @@ impl DelRangeEmulator {
 
 /// Go `delRange.start` for a store without delete-range support.
 pub fn start_del_range_emulator<S>(
-    opener: Arc<RealOptimisticTransactionOpener<S>>,
+    opener: Arc<TikvStorage<S>>,
     timeout: Duration,
     sess_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
 ) -> Result<DelRangeEmulator, String>
@@ -73,9 +73,8 @@ where
     S: StoreClient,
 {
     let (wake, woken) = bounded(DEL_BACK_LOG);
-    let worker = std::thread::Builder::new()
-        .name("ddl-del-range-emulator".to_owned())
-        .spawn(move || run_emulator(&opener, timeout, sess_pool.as_ref(), &woken))
+    let worker = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+        .name("ddl-del-range-emulator".to_owned()), move || run_emulator(&opener, timeout, sess_pool.as_ref(), &woken))
         .map_err(|error| error.to_string())?;
     Ok(DelRangeEmulator {
         wake: tidb_goruntime::sync::Mutex::new(Some(wake)),
@@ -84,7 +83,7 @@ where
 }
 
 fn run_emulator<S>(
-    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    opener: &Arc<TikvStorage<S>>,
     timeout: Duration,
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     woken: &Receiver<()>,
@@ -126,7 +125,7 @@ fn log_error(message: &str, error: &dyn std::fmt::Display) {
 /// Go `delRange.doDelRangeWork`: every recorded range, worked off in turn,
 /// on one session of the pool.
 pub fn do_del_range_work<S>(
-    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    opener: &Arc<TikvStorage<S>>,
     timeout: Duration,
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
 ) -> Result<(), ClusterDdlError>
@@ -158,7 +157,7 @@ where
 
 /// Go `delRange.doTask`.
 fn do_task<S>(
-    opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    opener: &Arc<TikvStorage<S>>,
     timeout: Duration,
     sctx: &tidb_ddl_session::DdlSession,
     task: &crate::ddl_delete_range::DelRangeTask,

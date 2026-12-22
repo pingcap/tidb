@@ -2480,32 +2480,6 @@ pub struct MemTableScanRead {
     pub query_time_range: tidb_planner_core_operator_logicalop::mem_table::QueryTimeRange,
 }
 
-/// Every memory-table scan in `plan`, CTE bodies included.
-#[must_use]
-pub fn mem_table_scan_reads(plan: &PhysicalPlan) -> Vec<MemTableScanRead> {
-    fn visit(plan: &PhysicalPlan, out: &mut Vec<MemTableScanRead>) {
-        if let PhysicalPlan::MemTable(scan) = plan {
-            out.push(MemTableScanRead {
-                table: scan.table.read().name.original().to_ascii_uppercase(),
-                extractor: extractor_of(scan).cloned(),
-                query_time_range: scan.query_time_range.clone(),
-            });
-        }
-        if let PhysicalPlan::CTE(cte) = plan {
-            visit(&cte.seed_plan, out);
-            if let Some(recursive) = &cte.recur_plan {
-                visit(recursive, out);
-            }
-        }
-        for child in plan.children() {
-            visit(child, out);
-        }
-    }
-    let mut reads = Vec::new();
-    visit(plan, &mut reads);
-    reads
-}
-
 /// Each `table` scan's routing needs, from its `ClusterTableExtractor`. A
 /// shared materialization must satisfy their union, self joins included.
 #[must_use]
@@ -2515,22 +2489,6 @@ pub fn cluster_table_filters(plan: &PhysicalPlan, table: &str) -> Vec<ClusterTab
     extractors
         .into_iter()
         .map(ClusterTableFilter::of)
-        .collect()
-}
-
-/// Each `CLUSTER_LOG` scan's extractor in `plan`.
-#[must_use]
-pub fn cluster_log_extractors(plan: &PhysicalPlan) -> Vec<ClusterLogTableExtractor> {
-    let mut extractors = Vec::new();
-    mem_table_extractors(plan, "CLUSTER_LOG", &mut extractors);
-    extractors
-        .into_iter()
-        .map(|extractor| {
-            extractor
-                .and_then(MemTableExtractor::as_cluster_log_table)
-                .cloned()
-                .unwrap_or_default()
-        })
         .collect()
 }
 

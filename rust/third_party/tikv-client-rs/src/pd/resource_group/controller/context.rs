@@ -132,7 +132,7 @@ impl Context {
         let expired = async {
             match self.deadline {
                 Some(deadline) => {
-                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await
+                    crate::go::transport::sleep_until(tokio::time::Instant::from_std(deadline)).await
                 }
                 None => std::future::pending::<()>().await,
             }

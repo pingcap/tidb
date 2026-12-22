@@ -23,6 +23,7 @@ use tidb_jemalloc as _;
 
 mod eval_type;
 pub mod parser_types_errors;
+/// Go `parser/types.FieldType`.
 pub mod field_type;
 
 #[cfg(test)]

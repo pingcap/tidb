@@ -145,7 +145,7 @@ use tidb_ast::Expr;
 
 
 use ops::{
-    effective_div_precision_increment, eval_binary, eval_binary_with_div_precision, eval_unary,
+    effective_div_precision_increment, eval_binary, eval_unary,
 };
 
 /// Evaluates a constant expression, or returns why it is out of scope.
@@ -394,20 +394,6 @@ pub fn date_add_interval(
 /// values without round-tripping them through literal AST nodes.
 pub fn concat_values(values: &[Datum]) -> Result<Datum, EvalError> {
     string_fn::concat(values)
-}
-
-/// Applies a binary operator with the current session's explicit
-/// `div_precision_increment`. Every table-backed scalar, grouped, and window
-/// division path calls this rather than relying on [`apply_binary`]'s
-/// context-free default.
-pub fn apply_binary_with_div_precision(
-    op: tidb_ast::BinaryOp,
-    l: Datum,
-    r: Datum,
-    div_precision_increment: u32,
-    ctx: &dyn tidb_exprctx::context::Columns,
-) -> Result<Datum, EvalError> {
-    eval_binary_with_div_precision(op, l, r, div_precision_increment, ctx)
 }
 
 /// Applies a unary operator to an already-evaluated operand.

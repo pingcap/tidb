@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use prometheus::Histogram;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
-use tokio::time::{Instant, Sleep};
+use tokio::time::Instant;
+#[cfg(test)]
+use tokio::time::Sleep;
 
 use crate::async_util::Cancellation;
 use crate::{Error, Result};
@@ -111,7 +113,7 @@ impl<T> Controller<T> {
         &mut self,
         ctx: &Cancellation,
         requests: &mut impl RequestReceiver<T>,
-        mut timer: Pin<&mut Sleep>,
+        mut timer: Pin<&mut (impl std::future::Future<Output = ()> + ?Sized)>,
     ) -> Result<()> {
         while self.requests.len() < self.max_batch_size {
             tokio::select! {
@@ -278,7 +280,7 @@ impl<T> Fetching<'_, T> {
             return Ok(());
         }
         if controller.requests.len() < controller.best_batch_size {
-            let timer = tokio::time::sleep(max_batch_wait);
+            let timer = crate::go::transport::sleep(max_batch_wait);
             tokio::pin!(timer);
             while controller.requests.len() < controller.best_batch_size {
                 tokio::select! {

@@ -147,6 +147,11 @@ impl<'a> UpdateRecords<'a> {
         // place).
         if let TableEntry::Kv(kv) = entry {
             for (value, column) in new.iter_mut().zip(kv.columns()) {
+                // Only a NULL can be a bad NULL: the column's metadata (read
+                // under its lock) is needed for that value alone.
+                if !value.is_null() {
+                    continue;
+                }
                 let column = column.read();
                 crate::bad_null::handle_bad_null(value, &column.field_type, column.name.original(), level, ctx)?;
             }
@@ -216,15 +221,15 @@ impl<'a> UpdateRecords<'a> {
                 catalog.get_in(database, name),
                 Some(TableEntry::Kv(kv)) if kv.handle_columns_changed(old, new)
             );
-            let mut store = crate::statement_store(ctx);
+            let store = crate::statement_store(ctx);
             let mut mlog = mlog.borrow_mut();
             let logged = if handle_changed {
-                mlog.remove_record(&mut *store, old, ctx).and_then(|()| {
+                mlog.remove_record(&*store, old, ctx).and_then(|()| {
                     let had_removed_conflict = mlog.take_removed_conflict();
-                    mlog.add_record(&mut *store, new, true, had_removed_conflict, false, ctx)
+                    mlog.add_record(&*store, new, true, had_removed_conflict, false, ctx)
                 })
             } else {
-                mlog.update_record(&mut *store, old, new, &|offset| old.get(offset) != new.get(offset), false, ctx)
+                mlog.update_record(&*store, old, new, &|offset| old.get(offset) != new.get(offset), false, ctx)
             };
             logged.map_err(kv_write_error)?;
         }

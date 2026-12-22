@@ -42,10 +42,6 @@ fn longlong() -> FieldType {
     FieldType::new(FieldTypeCode::LongLong)
 }
 
-fn null_longlong() -> Expression {
-    Expression::Constant(crate::constant::Constant::new(Datum::Null, longlong()))
-}
-
 fn one() -> Expression {
     Expression::Constant(crate::constant::Constant::new(Datum::Int(1), longlong()))
 }
@@ -210,7 +206,7 @@ fn evaluate_expr_with_null_folds_a_column_against_a_literal() {
     assert_eq!(constant.value, Datum::Null);
     // The comparison's declared result type rides along (flattened by the
     // fold into the constant, exactly Go's `retType := x.RetType.Clone()`).
-    let ret_type = constant.ret_type.as_ref().expect("a typed constant");
+    let ret_type = constant.ret_type.as_deref().expect("a typed constant");
     assert_eq!(ret_type.flen(), 1);
     assert_ne!(
         ret_type.flags() & FieldTypeFlags::IS_BOOLEAN,

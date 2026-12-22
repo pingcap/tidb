@@ -470,7 +470,7 @@ impl MemArbitrator {
         *self.control_mu.lock().unwrap() = Some(finish_rx);
 
         let m = Arc::clone(self);
-        std::thread::spawn(move || {
+        tidb_goruntime::go::spawn(move || {
             let ticker = tidb_goruntime::chan::tick(duration);
             while m.control_running.load(SeqCst) {
                 tidb_goruntime::select! {

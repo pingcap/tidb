@@ -194,7 +194,6 @@ impl CoreTime {
     }
 
     /// Go's calcDaynr with the narrower bounds of packed calendar fields.
-    #[inline]
     const fn day_number(self) -> i32 {
         const MONTH_OFFSET: [i32; 16] = {
             let mut result = [0; 16];
@@ -857,7 +856,6 @@ fn time_diff_internal(
     }
 }
 
-#[inline]
 fn timestamp_diff(interval: TimestampInterval, start: CoreTime, end: CoreTime) -> i64 {
     use TimestampInterval::*;
     let clock = |time: CoreTime| {

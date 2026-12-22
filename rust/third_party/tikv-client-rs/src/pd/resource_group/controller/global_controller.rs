@@ -24,7 +24,7 @@ use super::context::{CancelFunc, Context, ContextError};
 use super::group_controller::{new_group_cost_controller, GroupCostController};
 use super::limiter::NotifyMsg;
 use super::model::{
-    equal_ru, new_kv_calculator, new_sql_calculator, RequestInfo, ResourceCalculator, ResponseInfo,
+    equal_ru, RequestInfo, ResponseInfo,
 };
 use super::util::{duration_nanos, go_duration_string};
 use crate::pd::errs::{self, ClientGetResourceGroupError};
@@ -225,7 +225,6 @@ pub struct ResourceGroupsController {
 
     loop_ctx: Mutex<Option<(Context, CancelFunc)>>,
 
-    pub(crate) calculators: Vec<Box<dyn ResourceCalculator>>,
 
     /// Signals that a resource group is low on tokens.
     pub(crate) low_token_notify_chan: mpsc::Sender<NotifyMsg>,
@@ -249,7 +248,7 @@ pub struct ResourceGroupsController {
     /// The SQL CPU source's reading at the last report (milliseconds).
     sql_cpu_reported: Mutex<f64>,
 
-    wg: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    wg: tokio::sync::Mutex<Option<crate::go::Task<()>>>,
     self_ref: Weak<ResourceGroupsController>,
 }
 
@@ -320,16 +319,16 @@ enum LoopEvent {
     TokenBucketUpdate(Option<Arc<GroupCostController>>),
 }
 
-fn new_ticker(period: Duration) -> tokio::time::Interval {
-    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+fn new_ticker(period: Duration) -> crate::go::Interval {
+    let mut ticker = crate::go::interval_at(tokio::time::Instant::now() + period, period);
     // Go's ticker delivers one late tick and keeps its original phase.
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.set_missed_tick_behavior(crate::go::MissedTick::Skip);
     ticker
 }
 
 async fn sleep_until_opt(deadline: Option<Instant>) {
     match deadline {
-        Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
+        Some(deadline) => crate::go::transport::sleep_until(tokio::time::Instant::from_std(deadline)).await,
         None => std::future::pending::<()>().await,
     }
 }
@@ -380,10 +379,6 @@ impl ResourceGroupsController {
                 NEXT_CONTROLLER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             },
             groups_generation: std::sync::atomic::AtomicU64::new(1),
-            calculators: vec![
-                Box::new(new_kv_calculator(ru_config.clone())),
-                Box::new(new_sql_calculator(ru_config.clone())),
-            ],
             ru_config: ArcSwap::new(ru_config),
             keyspace_id,
             loop_ctx: Mutex::new(None),
@@ -457,7 +452,7 @@ impl ResourceGroupsController {
         let (loop_ctx, cancel) = Context::with_cancel(&Context::background());
         *lock(&self.loop_ctx) = Some((loop_ctx.clone(), cancel));
         let this = self.clone();
-        let handle = tokio::spawn(async move { this.main_loop(loop_ctx, receivers).await });
+        let handle = crate::go::spawn_background(async move { this.main_loop(loop_ctx, receivers).await });
         if let Ok(mut wg) = self.wg.try_lock() {
             *wg = Some(handle);
         }
@@ -668,7 +663,7 @@ impl ResourceGroupsController {
                 LoopEvent::TokenBucketUpdate(gc) => {
                     if let Some(gc) = gc {
                         let ctx = ctx.clone();
-                        tokio::spawn(async move { gc.handle_token_bucket_update_event(ctx).await });
+                        crate::go::spawn(async move { gc.handle_token_bucket_update_event(ctx).await });
                     }
                 }
             }
@@ -873,6 +868,24 @@ impl ResourceGroupsController {
                 cached.3 = found.clone();
             }
             found
+        })
+    }
+
+    /// client-go `GetResourceGroup` when the group is in the local cache
+    /// (`tryGetResourceGroupController`'s first branch), with its meta read
+    /// in place: no count is taken on the controller or its meta, which
+    /// every connection shares. `None` when the cache has no such group and
+    /// the resource manager must be asked ([`Self::get_resource_group`]).
+    pub fn cached_resource_group<R>(
+        &self,
+        resource_group_name: &str,
+        f: impl FnOnce(&ResourceGroup) -> R,
+    ) -> Option<crate::Result<R>> {
+        self.with_group_controller(resource_group_name, |gc| {
+            if gc.tombstone.load(Ordering::SeqCst) {
+                return Err(new_resource_group_not_exist_err(resource_group_name));
+            }
+            Ok(f(&gc.meta.load()))
         })
     }
 
@@ -1183,7 +1196,7 @@ impl ResourceGroupsController {
         let provider = self.provider.clone();
         let token_response_chan = self.token_response_chan.clone();
         let ctx = ctx.clone();
-        tokio::spawn(async move {
+        crate::go::spawn(async move {
             log_controller_trace!(
                 now:% = crate::logutil::zap_time(sent_at),
                 req:% = crate::logutil::go_json_protobuf_slice(Some(req.requests.as_slice())),
@@ -1284,6 +1297,12 @@ impl ResourceGroupsController {
         resource_group_name: &str,
         request_resource: &str,
     ) -> bool {
+        // A cached group answers in place (`tryGetResourceGroupController`'s
+        // first branch): no count on its controller or meta, which every
+        // connection shares. Only a miss asks the resource manager.
+        if let Ok(cached) = self.background_request_from_cache(resource_group_name, request_resource) {
+            return cached;
+        }
         let Ok(gc) = self
             .try_get_resource_group_controller(resource_group_name, false)
             .await
@@ -1326,45 +1345,71 @@ impl ResourceGroupsController {
         resource_group_name: &str,
         request_resource: &str,
     ) -> bool {
-        let Some(gc) = self.cached_untombstoned(resource_group_name) else {
-            return false;
-        };
-        let meta = gc.get_meta();
-        if meta.background_settings.is_some() {
-            return background_job_types_contain(
-                meta.background_settings.as_ref(),
-                request_resource,
-            );
-        }
-        let Some(default_gc) = self.cached_untombstoned(DEFAULT_RESOURCE_GROUP_NAME) else {
-            return false;
-        };
-        let default_meta = default_gc.get_meta();
-        background_job_types_contain(default_meta.background_settings.as_ref(), request_resource)
-    }
-
-    fn cached_untombstoned(&self, name: &str) -> Option<Arc<GroupCostController>> {
-        match self.load_group_controller(name) {
-            Some(gc) if gc.tombstone.load(Ordering::SeqCst) => None,
-            Some(gc) => Some(gc),
-            None => {
-                self.prefetch_resource_group(name);
-                None
+        match self.background_request_from_cache(resource_group_name, request_resource) {
+            Ok(answer) => answer,
+            Err(missing) => {
+                self.prefetch_resource_group(missing);
+                false
             }
         }
     }
 
+    /// `is_background_request` from the local cache alone: `Err` names the
+    /// group (the request's, or the default one it falls back to) that the
+    /// cache lacks. The group's controller and metadata are borrowed, not
+    /// cloned: every request of every session asks, and an `Arc` clone
+    /// writes the line they all share.
+    fn background_request_from_cache<'a>(
+        &self,
+        resource_group_name: &'a str,
+        request_resource: &str,
+    ) -> std::result::Result<bool, &'a str> {
+        // `None`: not cached; `Some(None)`: tombstoned.
+        let own = self.with_group_controller(resource_group_name, |gc| {
+            (!gc.tombstone.load(Ordering::SeqCst)).then(|| {
+                // No settings: the default group decides, without a load.
+                gc.has_background_settings.load(Ordering::Acquire).then(|| {
+                    gc.with_meta(|meta| {
+                        meta.background_settings.is_some().then(|| {
+                            background_job_types_contain(meta.background_settings.as_ref(), request_resource)
+                        })
+                    })
+                }).flatten()
+            })
+        });
+        match own {
+            None => return Err(resource_group_name),
+            Some(None) => return Ok(false),
+            Some(Some(Some(decided))) => return Ok(decided),
+            Some(Some(None)) => {}
+        }
+        let default = self.with_group_controller(DEFAULT_RESOURCE_GROUP_NAME, |gc| {
+            (!gc.tombstone.load(Ordering::SeqCst)).then(|| {
+                gc.has_background_settings.load(Ordering::Acquire)
+                    && gc.with_meta(|meta| {
+                        background_job_types_contain(meta.background_settings.as_ref(), request_resource)
+                    })
+            })
+        });
+        match default {
+            None => Err(DEFAULT_RESOURCE_GROUP_NAME),
+            Some(answer) => Ok(answer.unwrap_or(false)),
+        }
+    }
+
     fn prefetch_resource_group(&self, name: &str) {
-        let (Some(this), Ok(runtime)) = (
+        // A goroutine runs in no tokio runtime: the fetch goes to the
+        // client's task runtime then.
+        let (Some(this), true) = (
             self.self_ref.upgrade(),
-            tokio::runtime::Handle::try_current(),
+            tokio::runtime::Handle::try_current().is_ok() || crate::go::has_task_runtime(),
         ) else {
             return;
         };
         let name = name.to_owned();
-        runtime.spawn(async move {
+        drop(crate::go::spawn(async move {
             let _ = this.try_get_resource_group_controller(&name, false).await;
-        });
+        }));
     }
 
     /// The meta setting of the given resource group.
@@ -1633,12 +1678,7 @@ impl crate::resource_control::ResourceGroupController for ResourceGroupsControll
         resource_group_name: &str,
         request: crate::resource_control::RequestInfo,
     ) -> Option<crate::Result<crate::resource_control::RequestWaitResult>> {
-        let name = if resource_group_name.is_empty() {
-            DEFAULT_RESOURCE_GROUP_NAME
-        } else {
-            resource_group_name
-        };
-        self.with_group_controller(name, |gc| gc.try_on_request_wait_sync(&request))
+        self.with_group_controller(resource_group_name, |gc| gc.try_on_request_wait_sync(&request))
             .flatten()
             .map(|res| {
                 res.map(|(consumption, penalty, wait_duration, priority)| {

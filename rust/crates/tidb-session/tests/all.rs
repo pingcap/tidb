@@ -14,6 +14,8 @@
 
 //! All topology-independent `tidb-session` integration tests in one process.
 
+#![recursion_limit = "256"]
+
 // Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
 
 // Runs on jemalloc, as the server binary does.

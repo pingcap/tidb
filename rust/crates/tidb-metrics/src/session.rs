@@ -75,6 +75,21 @@ pub static TRANSACTION_FAIR_LOCKING_USAGE: LazyLock<CounterVec> = LazyLock::new(
     ))
 });
 
+/// The four fair-locking series, resolved once (Go `InitMetricsVars` keeps
+/// `FairLockingUsageStmtUsed` and its siblings): every statement that locks
+/// counts one, and a label lookup takes the vector's lock each time.
+pub static FAIR_LOCKING_STMT_USED: LazyLock<Counter> =
+    LazyLock::new(|| TRANSACTION_FAIR_LOCKING_USAGE.with_label_values(&["stmt-used"]));
+/// See [`FAIR_LOCKING_STMT_USED`].
+pub static FAIR_LOCKING_STMT_EFFECTIVE: LazyLock<Counter> =
+    LazyLock::new(|| TRANSACTION_FAIR_LOCKING_USAGE.with_label_values(&["stmt-effective"]));
+/// See [`FAIR_LOCKING_STMT_USED`].
+pub static FAIR_LOCKING_TXN_USED: LazyLock<Counter> =
+    LazyLock::new(|| TRANSACTION_FAIR_LOCKING_USAGE.with_label_values(&["txn-used"]));
+/// See [`FAIR_LOCKING_STMT_USED`].
+pub static FAIR_LOCKING_TXN_EFFECTIVE: LazyLock<Counter> =
+    LazyLock::new(|| TRANSACTION_FAIR_LOCKING_USAGE.with_label_values(&["txn-effective"]));
+
 /// Go `NonTransactionalDMLCount` (`pkg/metrics/session.go`).
 pub static NON_TRANSACTIONAL_DML_COUNT: LazyLock<CounterVec> = LazyLock::new(|| {
     register(CounterVec::new(
@@ -111,19 +126,21 @@ pub static TXN_STATE_ENTERING_COUNT: LazyLock<CounterVec> = LazyLock::new(|| {
 /// `LblInternal` for internal sessions and `LblGeneral` otherwise. The
 /// session tier has no internal-session doors yet, so every current caller
 /// passes `false`.
-static SESSION_PARSE_GENERAL: LazyLock<prometheus::Histogram> =
+static SESSION_PARSE_GENERAL: LazyLock<tikv_client::metrics::ShardedHistogram> =
     LazyLock::new(|| SESSION_PARSE.with_label_values(&["general"]));
-static SESSION_PARSE_INTERNAL: LazyLock<prometheus::Histogram> =
+static SESSION_PARSE_INTERNAL: LazyLock<tikv_client::metrics::ShardedHistogram> =
     LazyLock::new(|| SESSION_PARSE.with_label_values(&["internal"]));
-static SESSION_COMPILE_GENERAL: LazyLock<prometheus::Histogram> =
+static SESSION_COMPILE_GENERAL: LazyLock<tikv_client::metrics::ShardedHistogram> =
     LazyLock::new(|| SESSION_COMPILE.with_label_values(&["general"]));
-static SESSION_COMPILE_INTERNAL: LazyLock<prometheus::Histogram> =
+static SESSION_COMPILE_INTERNAL: LazyLock<tikv_client::metrics::ShardedHistogram> =
     LazyLock::new(|| SESSION_COMPILE.with_label_values(&["internal"]));
-static SESSION_EXECUTE_GENERAL: LazyLock<prometheus::Histogram> =
+static SESSION_EXECUTE_GENERAL: LazyLock<tikv_client::metrics::ShardedHistogram> =
     LazyLock::new(|| SESSION_EXECUTE.with_label_values(&["general"]));
-static SESSION_EXECUTE_INTERNAL: LazyLock<prometheus::Histogram> =
+static SESSION_EXECUTE_INTERNAL: LazyLock<tikv_client::metrics::ShardedHistogram> =
     LazyLock::new(|| SESSION_EXECUTE.with_label_values(&["internal"]));
 
+/// Observes one parse's seconds in Go `SessionExecuteParseDuration`, under the
+/// internal or general label.
 pub fn observe_parse_duration(seconds: f64, internal: bool) {
     if internal {
         SESSION_PARSE_INTERNAL.observe(seconds);
@@ -192,8 +209,9 @@ pub fn init_dashboard_series() {
     LazyLock::force(&STATEMENT_SHARED_LOCK_KEYS_COUNT);
 }
 
-pub static SESSION_PARSE: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+/// Go `SessionExecuteParseDuration` (`pkg/metrics`).
+pub static SESSION_PARSE: LazyLock<tikv_client::metrics::ShardedHistogramVec> = LazyLock::new(|| {
+    register(tikv_client::metrics::ShardedHistogramVec::new(
         HistogramOpts::new(
             "tidb_session_parse_duration_seconds",
             "Bucketed histogram of processing time (s) in parse SQL.",
@@ -203,8 +221,9 @@ pub static SESSION_PARSE: LazyLock<HistogramVec> = LazyLock::new(|| {
     ))
 });
 
-pub static SESSION_COMPILE: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+/// Go `SessionExecuteCompileDuration` (`pkg/metrics`).
+pub static SESSION_COMPILE: LazyLock<tikv_client::metrics::ShardedHistogramVec> = LazyLock::new(|| {
+    register(tikv_client::metrics::ShardedHistogramVec::new(
         HistogramOpts::new(
             "tidb_session_compile_duration_seconds",
             "Bucketed histogram of processing time (s) in query optimize.",
@@ -214,8 +233,9 @@ pub static SESSION_COMPILE: LazyLock<HistogramVec> = LazyLock::new(|| {
     ))
 });
 
-pub static SESSION_EXECUTE: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+/// Go `SessionExecuteRunDuration` (`pkg/metrics`).
+pub static SESSION_EXECUTE: LazyLock<tikv_client::metrics::ShardedHistogramVec> = LazyLock::new(|| {
+    register(tikv_client::metrics::ShardedHistogramVec::new(
         HistogramOpts::new(
             "tidb_session_execute_duration_seconds",
             "Bucketed histogram of processing time (s) in running executor.",
@@ -225,6 +245,7 @@ pub static SESSION_EXECUTE: LazyLock<HistogramVec> = LazyLock::new(|| {
     ))
 });
 
+/// Go `SessionRetry` (`pkg/metrics`).
 pub static SESSION_RETRY: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -236,28 +257,35 @@ pub static SESSION_RETRY: LazyLock<HistogramVec> = LazyLock::new(|| {
     ))
 });
 
-pub static STATEMENT_LOCK_KEYS_COUNT: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+/// Go `StatementLockKeysCount` (`pkg/metrics`).
+///
+/// Observed by every statement that locks, from every worker: sharded per
+/// thread (`tikv_client::metrics::ShardedHistogram`), exported as Go's
+/// label-less histogram.
+pub static STATEMENT_LOCK_KEYS_COUNT: LazyLock<tikv_client::metrics::ShardedHistogram> = LazyLock::new(|| {
+    register(tikv_client::metrics::ShardedHistogram::with_opts(
         HistogramOpts::new(
             "tidb_session_statement_lock_keys_count",
             "Keys locking for a single statement",
         )
         .buckets(prometheus::exponential_buckets(1.0, 2.0, 21).expect("valid buckets")),
-        &[],
     ))
 });
 
-pub static STATEMENT_PESSIMISTIC_RETRY_COUNT: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+/// Go `StatementPessimisticRetryCount` (`pkg/metrics`).
+///
+/// Sharded per thread, as [`STATEMENT_LOCK_KEYS_COUNT`].
+pub static STATEMENT_PESSIMISTIC_RETRY_COUNT: LazyLock<tikv_client::metrics::ShardedHistogram> = LazyLock::new(|| {
+    register(tikv_client::metrics::ShardedHistogram::with_opts(
         HistogramOpts::new(
             "tidb_session_statement_pessimistic_retry_count",
             "Bucketed histogram of statement pessimistic retry count",
         )
         .buckets(prometheus::exponential_buckets(1.0, 2.0, 16).expect("valid buckets")),
-        &[],
     ))
 });
 
+/// Go `StatementSharedLockKeysCount` (`pkg/metrics`).
 pub static STATEMENT_SHARED_LOCK_KEYS_COUNT: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -269,6 +297,7 @@ pub static STATEMENT_SHARED_LOCK_KEYS_COUNT: LazyLock<HistogramVec> = LazyLock::
     ))
 });
 
+/// Go `TransactionDuration` (`pkg/metrics`).
 pub static TRANSACTION_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -280,6 +309,7 @@ pub static TRANSACTION_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     ))
 });
 
+/// Go `StatementPerTransaction` (`pkg/metrics`).
 pub static STATEMENT_PER_TRANSACTION: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -291,6 +321,7 @@ pub static STATEMENT_PER_TRANSACTION: LazyLock<HistogramVec> = LazyLock::new(|| 
     ))
 });
 
+/// Go `TxnDurationHistogram` (`pkg/metrics`).
 pub static TXN_STATE_SECONDS: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(

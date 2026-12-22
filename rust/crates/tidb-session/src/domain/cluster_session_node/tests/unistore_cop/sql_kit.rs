@@ -110,5 +110,5 @@ pub(super) fn fields(tk: &mut Session, sql: &str) -> Vec<tidb_executor::adapter:
 
 /// The result set's column names as the wire would carry them.
 pub(super) fn field_names(tk: &mut Session, sql: &str) -> Vec<String> {
-    fields(tk, sql).into_iter().map(|field| field.name).collect()
+    fields(tk, sql).into_iter().map(|field| field.name.to_string()).collect()
 }

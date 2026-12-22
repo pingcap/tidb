@@ -168,10 +168,10 @@ fn validate_min_max_value_types(output_tp: &FieldType, added_tp: &FieldType, rem
 /// Go `Expression.GetType`.
 fn expression_type(expr: &Expression) -> Option<&FieldType> {
     match expr {
-        Expression::Column(column) => column.ret_type.as_ref(),
-        Expression::Constant(constant) => constant.ret_type.as_ref(),
-        Expression::CorrelatedColumn(column) => column.column.ret_type.as_ref(),
-        Expression::ScalarFunction(function) => function.ret_type.as_ref(),
+        Expression::Column(column) => column.ret_type.as_deref(),
+        Expression::Constant(constant) => constant.ret_type.as_deref(),
+        Expression::CorrelatedColumn(column) => column.column.ret_type.as_deref(),
+        Expression::ScalarFunction(function) => function.ret_type.as_deref(),
         Expression::ScalarSubQuery(subquery) => subquery.ret_type(),
     }
 }

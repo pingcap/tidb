@@ -14,6 +14,8 @@
 
 //! Go `pkg/store/driver/txn`: the TiKV transaction (`tikvTxn`) a session statement locks, stages and commits through.
 
+#![recursion_limit = "256"]
+
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;

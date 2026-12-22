@@ -686,7 +686,7 @@ fn table_from_meta_impl(
                     column.generated_stored,
                     names,
                     types,
-                    &tidb_datatype::SessionTimeZone::utc(),
+                    tidb_datatype::SessionTimeZone::utc_ref(),
                 )
                 .map_err(|error| {
                     format!("its generated column {name} cannot be built: {error:?}")
@@ -769,7 +769,7 @@ fn table_from_meta_impl(
         .collect::<Vec<_>>();
     if !constraints.is_empty() || table.max_constraint_id < 0 {
         kv_table
-            .set_check_constraint_infos(constraints, &tidb_datatype::SessionTimeZone::utc(), b'\\')
+            .set_check_constraint_infos(constraints, tidb_datatype::SessionTimeZone::utc_ref(), b'\\')
             .map_err(|error| format!("its check constraints cannot be built: {error:?}"))?;
     }
     // The AUTO_INCREMENT column and the counter that feeds it. Both halves
@@ -886,7 +886,7 @@ fn table_from_meta_impl(
                         index.id,
                         index.name.original(),
                         &condition,
-                        &tidb_datatype::SessionTimeZone::utc(),
+                        tidb_datatype::SessionTimeZone::utc_ref(),
                         b'\\',
                     )
                     .map_err(|error| {
@@ -921,7 +921,7 @@ fn table_from_meta_impl(
                     index.id,
                     index.name.original(),
                     &condition,
-                    &tidb_datatype::SessionTimeZone::utc(),
+                    tidb_datatype::SessionTimeZone::utc_ref(),
                     b'\\',
                 )
                 .map_err(|error| {
@@ -1295,10 +1295,25 @@ mod tests {
                 assert!(runtime.info.ptr_eq(&stored));
             }
 
+            // The shared `(name, type)` list is built once, is cloned with
+            // the table, and follows a column change.
+            let names = table.visible_column_list();
+            assert!(Arc::ptr_eq(&names, &table.visible_column_list()));
+            for ((name, _), stored) in names.iter().zip(meta.columns.iter_deref()) {
+                assert_eq!(name, stored.read().name.original());
+            }
             let mut copy = table.clone();
+            assert_eq!(copy.visible_column_list().len(), width);
+            assert_eq!(copy.public_column_types().len(), width);
             copy.columns_mut().pop();
             assert!(copy.visible_offsets().iter().copied().eq(0..width - 1));
             assert_eq!(table.visible_offsets().len(), width);
+            assert_eq!(copy.visible_column_list().len(), width - 1);
+            assert_eq!(table.visible_column_list().len(), width);
+            let types = table.public_column_types();
+            assert!(Arc::ptr_eq(&types, &table.public_column_types()));
+            assert_eq!(types.len(), width);
+            assert_eq!(copy.public_column_types().len(), width - 1);
         }
     }
 
@@ -1320,8 +1335,8 @@ mod tests {
         };
         let stored_column = meta.columns.iter_deref().nth(1).unwrap();
         let table = table_from_owned_meta(meta, &AutoIdSource::Unavailable).unwrap();
-        assert_eq!(table.meta().read().state, SchemaState::WRITE_ONLY);
-        assert_eq!(table.meta().read().name.lowercase(), "été");
+        assert_eq!(table.read_meta().state, SchemaState::WRITE_ONLY);
+        assert_eq!(table.read_meta().name.lowercase(), "été");
         assert_eq!(table.columns().len(), 1);
         assert_eq!(table.writable_columns().count(), 2);
         assert!(table.deletable_columns()[1].info.ptr_eq(&stored_column));

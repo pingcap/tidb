@@ -24,39 +24,12 @@ use crate::error::{Error, Result};
 /// Go `storage.ScopeReadWrite`, the scope `opendal`'s GCS service asks for.
 const GCS_SCOPE: &str = "https://www.googleapis.com/auth/devstorage.read_write";
 
-/// Where a GCS storage's tokens come from: a service account or external
-/// account (`reqsign`'s loader), or an `authorized_user` refresh token, which
-/// Go's `google.CredentialsFromJSON` also accepts and `reqsign` does not.
-pub(crate) enum GcsToken {
-    Reqsign(reqsign::GoogleTokenLoader),
-    AuthorizedUser(AuthorizedUser, reqwest12::Client),
-}
-
-impl GcsToken {
-    pub(crate) async fn load(&self) -> anyhow::Result<Option<reqsign::GoogleToken>> {
-        match self {
-            Self::Reqsign(loader) => loader.load().await,
-            Self::AuthorizedUser(user, http) => reqsign::GoogleTokenLoad::load(user, http.clone()).await,
-        }
-    }
-}
-
-/// One token source handed to `opendal` and to [`GcsClient`], so both send
-/// the same tokens.
-pub(crate) struct SharedTokenLoader(pub Arc<GcsToken>);
-
-impl std::fmt::Debug for SharedTokenLoader {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SharedTokenLoader")
-    }
-}
-
-#[async_trait::async_trait]
-impl reqsign::GoogleTokenLoad for SharedTokenLoader {
-    async fn load(&self, _client: reqwest12::Client) -> anyhow::Result<Option<reqsign::GoogleToken>> {
-        self.0.load().await
-    }
-}
+/// Where a GCS storage's tokens come from, one source shared by `opendal`
+/// and [`GcsClient`]: a service account or external account, the
+/// environment's or the well-known credentials, the VM metadata, or an
+/// `authorized_user` refresh token (Go `google.CredentialsFromJSON`).
+pub(crate) type GcsToken =
+    Arc<dyn reqsign_core::ProvideCredentialDyn<Credential = reqsign_google::Credential>>;
 
 /// An `authorized_user` credentials file (`gcloud auth application-default
 /// login`): an OAuth2 refresh token exchanged at `token_uri`.
@@ -67,6 +40,9 @@ pub(crate) struct AuthorizedUser {
     refresh_token: String,
     #[serde(default)]
     token_uri: String,
+    /// The client the grant is sent with.
+    #[serde(skip)]
+    http: Option<reqwest::Client>,
 }
 
 impl std::fmt::Debug for AuthorizedUser {
@@ -76,12 +52,18 @@ impl std::fmt::Debug for AuthorizedUser {
     }
 }
 
-#[async_trait::async_trait]
-impl reqsign::GoogleTokenLoad for AuthorizedUser {
+impl reqsign_core::ProvideCredential for AuthorizedUser {
+    type Credential = reqsign_google::Credential;
+
     /// Go `google.credentialsFile.tokenSource` for `authorized_user`: the
     /// OAuth2 refresh-token grant.
-    async fn load(&self, client: reqwest12::Client) -> anyhow::Result<Option<reqsign::GoogleToken>> {
+    async fn provide_credential(
+        &self,
+        _ctx: &reqsign_core::Context,
+    ) -> reqsign_core::Result<Option<reqsign_google::Credential>> {
+        let failed = |message: &str| reqsign_core::Error::credential_invalid(message.to_owned());
         let endpoint = if self.token_uri.is_empty() { "https://oauth2.googleapis.com/token" } else { &self.token_uri };
+        let client = self.http.clone().unwrap_or_default();
         let response = client
             .post(endpoint)
             .form(&[
@@ -92,19 +74,23 @@ impl reqsign::GoogleTokenLoad for AuthorizedUser {
             ])
             .send()
             .await
-            .map_err(|_| anyhow::anyhow!("GCS credential refresh failed"))?;
+            .map_err(|_| failed("GCS credential refresh failed"))?;
         if !response.status().is_success() {
-            return Err(anyhow::anyhow!("GCS credential refresh: HTTP {}", response.status().as_u16()));
+            return Err(failed(&format!("GCS credential refresh: HTTP {}", response.status().as_u16())));
         }
         #[derive(serde::Deserialize)]
         struct Token {
             access_token: String,
-            expires_in: usize,
+            expires_in: i64,
         }
-        let bytes = response.bytes().await.map_err(|_| anyhow::anyhow!("invalid GCS credential response"))?;
-        let token: Token =
-            serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid GCS credential response"))?;
-        Ok(Some(reqsign::GoogleToken::new(&token.access_token, token.expires_in, GCS_SCOPE)))
+        let bytes = response.bytes().await.map_err(|_| failed("invalid GCS credential response"))?;
+        let token: Token = serde_json::from_slice(&bytes).map_err(|_| failed("invalid GCS credential response"))?;
+        let expires_at = reqsign_core::time::Timestamp::now()
+            .checked_add(std::time::Duration::from_secs(u64::try_from(token.expires_in).unwrap_or(0)));
+        Ok(Some(reqsign_google::Credential::with_token(reqsign_google::Token {
+            access_token: token.access_token,
+            expires_at,
+        })))
     }
 }
 
@@ -115,8 +101,8 @@ impl reqsign::GoogleTokenLoad for AuthorizedUser {
 pub(crate) fn token_loader(
     credentials_blob: &str,
     no_credentials: bool,
-    http: &reqwest12::Client,
-) -> Result<Option<Arc<GcsToken>>> {
+    http: &reqwest::Client,
+) -> Result<Option<GcsToken>> {
     if no_credentials && credentials_blob.is_empty() {
         return Ok(None);
     }
@@ -124,36 +110,40 @@ pub(crate) fn token_loader(
         let value: serde_json::Value =
             serde_json::from_str(credentials_blob).map_err(|_| Error::other("invalid GCS credentials JSON"))?;
         if value["type"] == "authorized_user" {
-            let user: AuthorizedUser = serde_json::from_value(value)
+            let mut user: AuthorizedUser = serde_json::from_value(value)
                 .map_err(|_| Error::other("invalid GCS authorized_user credentials"))?;
-            return Ok(Some(Arc::new(GcsToken::AuthorizedUser(user, http.clone()))));
+            user.http = Some(http.clone());
+            return Ok(Some(Arc::new(user)));
         }
+        return Ok(Some(Arc::new(
+            reqsign_google::StaticCredentialProvider::new(credentials_blob).with_scope(GCS_SCOPE),
+        )));
     }
-    let mut credentials = reqsign::GoogleCredentialLoader::default();
-    if !credentials_blob.is_empty() {
-        use base64::Engine as _;
-        credentials = credentials.with_content(&base64::engine::general_purpose::STANDARD.encode(credentials_blob));
+    // Go `google.FindDefaultCredentials`: without an environment or a
+    // well-known credentials file, only Compute Engine's metadata server
+    // remains.
+    let in_env = std::env::var("GOOGLE_APPLICATION_CREDENTIALS").is_ok_and(|path| !path.is_empty());
+    let well_known = std::env::var_os("HOME").is_some_and(|home| {
+        std::path::Path::new(&home).join(".config/gcloud/application_default_credentials.json").is_file()
+    });
+    if !in_env && !well_known && !on_gce(http) {
+        return Err(crate::berrors::annotate(
+            crate::berrors::ERR_STORAGE_INVALID_CONFIG,
+            "google: could not find default credentials. See https://cloud.google.com/docs/authentication/external/set-up-adc for more information Or you should provide '--gcs.credentials-file'",
+        ));
     }
-    let mut loader = reqsign::GoogleTokenLoader::new(GCS_SCOPE, http.clone());
-    match credentials.load() {
-        Ok(Some(credential)) => loader = loader.with_credentials(credential),
-        // Go `google.FindDefaultCredentials`: without an explicit, an
-        // environment or a well-known credentials file, only Compute
-        // Engine's metadata server remains.
-        _ if credentials_blob.is_empty() && !on_gce(http) => {
-            return Err(crate::berrors::annotate(
-                crate::berrors::ERR_STORAGE_INVALID_CONFIG,
-                "google: could not find default credentials. See https://cloud.google.com/docs/authentication/external/set-up-adc for more information Or you should provide '--gcs.credentials-file'",
-            ));
-        }
-        _ => {}
-    }
-    Ok(Some(Arc::new(GcsToken::Reqsign(loader))))
+    Ok(Some(Arc::new(
+        reqsign_google::DefaultCredentialProvider::builder()
+            .env(reqsign_google::EnvCredentialProvider::new().with_scope(GCS_SCOPE))
+            .well_known(reqsign_google::WellKnownCredentialProvider::new().with_scope(GCS_SCOPE))
+            .vm_metadata(reqsign_google::VmMetadataCredentialProvider::new().with_scope(GCS_SCOPE))
+            .build(),
+    )))
 }
 
 /// Go `metadata.OnGCE`, bounded: the metadata server (`GCE_METADATA_HOST`,
 /// else `169.254.169.254`) answers with `Metadata-Flavor: Google`.
-fn on_gce(http: &reqwest12::Client) -> bool {
+fn on_gce(http: &reqwest::Client) -> bool {
     let endpoint = std::env::var("GCE_METADATA_HOST")
         .map(|host| format!("http://{host}/"))
         .unwrap_or_else(|_| "http://169.254.169.254/".to_owned());
@@ -172,8 +162,10 @@ fn on_gce(http: &reqwest12::Client) -> bool {
 }
 
 pub(crate) struct GcsClient {
-    pub http: reqwest12::Client,
-    pub token: Option<Arc<GcsToken>>,
+    pub http: reqwest::Client,
+    /// What tokens load and requests sign through.
+    pub ctx: reqsign_core::Context,
+    pub token: Option<GcsToken>,
     /// The JSON API's base, `opendal`'s endpoint.
     pub endpoint: String,
 }
@@ -226,14 +218,22 @@ impl GcsClient {
                 .body(b"{}".to_vec())
                 .map_err(|_| Error::other("invalid GCS rewrite request"))?;
             if let Some(loader) = &self.token {
-                let token = loader.load().await.map_err(|_| Error::other("cannot load the GCS token"))?;
+                use reqsign_core::{ProvideCredential as _, SignRequest as _};
+                let token = loader
+                    .provide_credential(&self.ctx)
+                    .await
+                    .map_err(|_| Error::other("cannot load the GCS token"))?;
                 if let Some(token) = token {
-                    reqsign::GoogleSigner::new("storage")
-                        .sign(&mut req, &token)
+                    let (mut parts, body) = req.into_parts();
+                    reqsign_google::RequestSigner::new("storage")
+                        .with_scope(GCS_SCOPE)
+                        .sign_request(&self.ctx, &mut parts, Some(&token), None)
+                        .await
                         .map_err(|_| Error::other("cannot sign the GCS request"))?;
+                    req = http::Request::from_parts(parts, body);
                 }
             }
-            let req = reqwest12::Request::try_from(req).map_err(|_| Error::other("invalid GCS rewrite request"))?;
+            let req = reqwest::Request::try_from(req).map_err(|_| Error::other("invalid GCS rewrite request"))?;
             let resp = self.http.execute(req).await.map_err(|e| Error::other(format!("GCS rewrite: {}", e.without_url())))?;
             let status = resp.status();
             let body = resp.bytes().await.unwrap_or_default();

@@ -66,7 +66,7 @@ pub fn physical_table_ids(catalog: &SessionExtendedInfoSchema) -> Vec<i64> {
                 continue;
             };
             ids.push(table.table_id());
-            if let Some(pi) = table.meta().read().get_partition_info() {
+            if let Some(pi) = table.read_meta().get_partition_info() {
                 ids.extend(pi.read().definitions.map_visible(|definition| definition.id));
             }
         }
@@ -173,7 +173,7 @@ impl SizeStats<'_> {
     fn estimate_data_length(&self, table: &TableCommon) -> StorageEstimate {
         let mut rows = self.table_rows(table.table_id());
         let (mut data, mut index) = self.data_and_index_length(table, table.table_id(), rows);
-        if let Some(pi) = table.meta().read().get_partition_info() {
+        if let Some(pi) = table.read_meta().get_partition_info() {
             rows = 0;
             data = 0;
             for id in pi.read().definitions.map_visible(|definition| definition.id) {

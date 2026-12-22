@@ -67,7 +67,6 @@ pub fn string_column(arg: &Expression) -> Option<(usize, &FieldType)> {
     Some((usize::try_from(column.index).ok()?, field))
 }
 
-#[inline]
 fn slice_int_column(arg: &Expression, row: Row<'_>) -> Option<usize> {
     let Expression::Column(column) = arg else {
         return None;
@@ -83,14 +82,12 @@ fn slice_int_column(arg: &Expression, row: Row<'_>) -> Option<usize> {
     (index < row.len()).then_some(index)
 }
 
-#[inline]
 fn binary_substring_slice(bytes: &[u8], pos: i64, length: Option<i64>) -> StringSlice {
     let size = bytes.len();
     let range = crate::string_fn::substring_range(pos, length, || size);
     StringSlice::Input(range.start.min(size)..range.end.min(size))
 }
 
-#[inline]
 fn binary_substring_columns(
     bytes: &[u8],
     row: Row<'_>,
@@ -307,7 +304,7 @@ fn truncate_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Column
     crate::math_fn::round_or_truncate_with_result_decimal(
         values,
         false,
-        function.ret_type.as_ref().map(FieldType::decimal),
+        function.ret_type.as_deref().map(FieldType::decimal),
         ctx,
     )
 }
@@ -1604,7 +1601,7 @@ impl PbBuiltin {
                     Kernel::Round => crate::math_fn::round_or_truncate_with_result_decimal(
                         &values,
                         true,
-                        function.ret_type.as_ref().map(FieldType::decimal),
+                        function.ret_type.as_deref().map(FieldType::decimal),
                         ctx,
                     ),
                     Kernel::String { operation, binary } => {
@@ -2120,7 +2117,7 @@ impl PbBuiltin {
                 let mut has_null = cache.is_some_and(|cache| cache.has_null);
                 let candidates: Vec<_> = if let Some(cache) = cache.filter(|cache| !cache.is_empty()) {
                     let collator = tidb_datatype::get_collator(function.derived_collation().name());
-                    if cache.contains(&left, collator, crate::wrap_cast::type_of(first).is_unsigned())? { return Ok(Datum::Int(1)); }
+                    if cache.contains(&left, domain, collator, crate::wrap_cast::type_of(first).is_unsigned())? { return Ok(Datum::Int(1)); }
                     cache.non_const_args.iter().map(|index| &args[*index]).collect()
                 } else { args[1..].iter().collect() };
                 for candidate in candidates {
@@ -2179,7 +2176,7 @@ impl PbBuiltin {
                     .map_err(|_| EvalError::Unsupported("invalid date interval unit"))?;
                 function.eval_date_arithmetic(unit, subtract, ctx, row)
             }
-            Kernel::Cast { source, target, in_union } => {
+            Kernel::Cast { source, target, .. } => {
                 if args.len() != 1 {
                     return Err(EvalError::Unsupported("protobuf cast arity"));
                 }
@@ -2365,7 +2362,7 @@ mod tests {
             domain => panic!("no literal for {domain:?}"),
         };
         let constant = Expression::Constant(Constant::new(value, FieldType::new(code)));
-        crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, &tidb_datatype::SessionTimeZone::utc())
+        crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, tidb_datatype::SessionTimeZone::utc_ref())
             .expr_to_pb(&constant)
             .unwrap()
     }
@@ -2404,7 +2401,7 @@ mod tests {
                 Datum::new_string_datum(value),
                 FieldType::new(FieldTypeCode::VarString),
             ));
-            crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, &tidb_datatype::SessionTimeZone::utc())
+            crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, tidb_datatype::SessionTimeZone::utc_ref())
             .expr_to_pb(&constant)
             .unwrap()
         };

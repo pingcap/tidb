@@ -184,7 +184,7 @@ fn fixture(
     let opens = Arc::new(AtomicUsize::new(0));
     let closes = Arc::new(AtomicUsize::new(0));
     let mut workers = Vec::new();
-    for id in 0..4 {
+    for _ in 0..4 {
         let correlation = CorrelatedColumn::new(column.clone());
         let inner = Inner {
             meta: ExecutorMeta::new(schema.clone(), 3, 1, 1),

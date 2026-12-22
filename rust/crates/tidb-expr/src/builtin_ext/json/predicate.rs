@@ -150,7 +150,6 @@ pub(super) fn json_contains_path(
     Ok(Datum::Int(contains))
 }
 
-#[inline]
 pub(crate) fn contains_path_mode(bytes: &[u8]) -> Result<bool, EvalError> {
     if bytes.eq_ignore_ascii_case(b"one") {
         Ok(true)

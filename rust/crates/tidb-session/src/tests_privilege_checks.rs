@@ -525,7 +525,6 @@ fn delete_join_requires_select_on_every_joined_table() {
         assert_eq!(error_of(&mut user, query).0, 1142, "{query}");
         user.run("rollback").unwrap();
     }
-    let mut user = session_as(&registry, root.shared_catalog(), "delete_join", "localhost");
     root.run("grant select on delete_priv_b.* to 'delete_join'@'localhost'").unwrap();
     let mut user_with_b = session_as(&registry, root.shared_catalog(), "delete_join", "localhost");
     user_with_b.run("begin").unwrap();
@@ -537,7 +536,7 @@ fn delete_join_requires_select_on_every_joined_table() {
     root.run("revoke select on delete_priv_a.* from 'delete_join'@'localhost'").unwrap();
     // Keep DELETE-only access for unqualified single-table forms, without the
     // fast path.
-    user = session_as(&registry, root.shared_catalog(), "delete_join", "localhost");
+    let mut user = session_as(&registry, root.shared_catalog(), "delete_join", "localhost");
     user.run("set tidb_opt_fix_control='52592:ON'").unwrap();
     for query in [
         "delete from delete_priv_a.t",
@@ -656,4 +655,36 @@ fn statement_privilege_checks_are_reused_until_an_input_changes() {
     assert!(select(&with_role), "the active role grants SELECT");
     u1.run("set role none").unwrap();
     assert!(!select(&u1.statement_privilege_checks()));
+}
+
+/// The plan privilege check is kept across statements while its inputs are
+/// unchanged, and rebuilt when one changes (SET ROLE, a local temporary
+/// table); a kept check answers with the session's current grants.
+#[test]
+fn the_plan_privilege_check_is_reused_until_an_input_changes() {
+    let (registry, mut root) = setup();
+    for sql in [
+        "create table t (a int)",
+        "create user u1",
+        "create role r1",
+        "grant select on test.t to r1",
+        "grant r1 to u1",
+        "grant create temporary tables on test.* to u1",
+    ] {
+        root.run(sql).unwrap();
+    }
+    let mut u1 = session_as(&registry, root.shared_catalog(), "u1", "%");
+    let first = u1.plan_privilege_check_any();
+    let again = u1.plan_privilege_check_any();
+    assert!(std::sync::Arc::ptr_eq(&first, &again));
+    assert!(u1.run("select * from test.t").is_err(), "r1 is not active");
+    u1.run("set role all").unwrap();
+    let with_role = u1.plan_privilege_check_any();
+    assert!(!std::sync::Arc::ptr_eq(&first, &with_role));
+    u1.run("select * from test.t").unwrap();
+    u1.run("create temporary table test.tmp (a int)").unwrap();
+    let with_temporary = u1.plan_privilege_check_any();
+    assert!(!std::sync::Arc::ptr_eq(&with_role, &with_temporary));
+    u1.run("set role none").unwrap();
+    assert!(u1.run("select * from test.t").is_err(), "the role is no longer active");
 }

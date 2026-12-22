@@ -1175,6 +1175,7 @@ pub struct ClusterTablesRetriever {
 }
 
 impl ClusterTablesRetriever {
+    /// A retriever answering for the session `viewer` describes.
     pub fn new(viewer: ViewerState) -> Self {
         Self { viewer }
     }

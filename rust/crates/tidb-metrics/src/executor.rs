@@ -23,7 +23,7 @@
 //! Copyright note: metric names, help strings, and label schemas are
 //! transcribed from the Apache-2.0-licensed pingcap/tidb source tree.
 
-use prometheus::{CounterVec, GaugeVec, HistogramOpts, HistogramVec, Opts};
+use prometheus::{Counter, CounterVec, GaugeVec, HistogramOpts, HistogramVec, Opts};
 use std::sync::LazyLock;
 
 fn register<C: prometheus::core::Collector + Clone + 'static>(
@@ -46,6 +46,27 @@ pub static AFFECTED_ROWS: LazyLock<CounterVec> = LazyLock::new(|| {
         &["sql_type"],
     ))
 });
+
+/// Go `AffectedRowsCounterInsert`, bound in `InitExecutorMetrics`.
+pub static AFFECTED_ROWS_COUNTER_INSERT: LazyLock<Counter> = LazyLock::new(|| AFFECTED_ROWS.with_label_values(&["Insert"]));
+/// Go `AffectedRowsCounterUpdate`, bound in `InitExecutorMetrics`.
+pub static AFFECTED_ROWS_COUNTER_UPDATE: LazyLock<Counter> = LazyLock::new(|| AFFECTED_ROWS.with_label_values(&["Update"]));
+/// Go `AffectedRowsCounterDelete`, bound in `InitExecutorMetrics`.
+pub static AFFECTED_ROWS_COUNTER_DELETE: LazyLock<Counter> = LazyLock::new(|| AFFECTED_ROWS.with_label_values(&["Delete"]));
+/// Go `AffectedRowsCounterReplace`, bound in `InitExecutorMetrics`.
+pub static AFFECTED_ROWS_COUNTER_REPLACE: LazyLock<Counter> = LazyLock::new(|| AFFECTED_ROWS.with_label_values(&["Replace"]));
+/// Go `AffectedRowsCounterNTDMLUpdate`, bound in `InitExecutorMetrics`.
+pub static AFFECTED_ROWS_COUNTER_NTDML_UPDATE: LazyLock<Counter> = LazyLock::new(|| AFFECTED_ROWS.with_label_values(&["NTDML-Update"]));
+/// Go `AffectedRowsCounterNTDMLDelete`, bound in `InitExecutorMetrics`.
+pub static AFFECTED_ROWS_COUNTER_NTDML_DELETE: LazyLock<Counter> = LazyLock::new(|| AFFECTED_ROWS.with_label_values(&["NTDML-Delete"]));
+/// Go `AffectedRowsCounterNTDMLInsert`, bound in `InitExecutorMetrics`.
+pub static AFFECTED_ROWS_COUNTER_NTDML_INSERT: LazyLock<Counter> = LazyLock::new(|| AFFECTED_ROWS.with_label_values(&["NTDML-Insert"]));
+/// Go `AffectedRowsCounterNTDMLReplace`, bound in `InitExecutorMetrics`.
+pub static AFFECTED_ROWS_COUNTER_NTDML_REPLACE: LazyLock<Counter> = LazyLock::new(|| AFFECTED_ROWS.with_label_values(&["NTDML-Replace"]));
+/// Go `AffectedRowsCounterPurgeMLog`, bound in `InitExecutorMetrics`.
+pub static AFFECTED_ROWS_COUNTER_PURGE_MLOG: LazyLock<Counter> = LazyLock::new(|| AFFECTED_ROWS.with_label_values(&["PurgeMLog"]));
+/// Go `AffectedRowsCounterRefreshMV`, bound in `InitExecutorMetrics`.
+pub static AFFECTED_ROWS_COUNTER_REFRESH_MV: LazyLock<Counter> = LazyLock::new(|| AFFECTED_ROWS.with_label_values(&["RefreshMV"]));
 
 /// Go `ExecutorCounter` (`pkg/metrics`).
 pub static EXPENSIVE_TOTAL: LazyLock<CounterVec> = LazyLock::new(|| {
@@ -103,16 +124,16 @@ pub static NETWORK_TRANSMISSION: LazyLock<CounterVec> = LazyLock::new(|| {
 });
 
 /// Go `StmtNodeCounter` (`pkg/metrics`).
-pub static STATEMENT_TOTAL: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+pub static STATEMENT_TOTAL: LazyLock<tikv_client::metrics::ShardedCounterVec> = LazyLock::new(|| {
+    register(tikv_client::metrics::ShardedCounterVec::new(
         Opts::new("tidb_executor_statement_total", "Counter of StmtNode."),
         &["db", "resource_group", "type"],
     ))
 });
 
 /// Go `DbStmtNodeCounter`.
-pub static DB_STATEMENT_TOTAL: LazyLock<CounterVec> = LazyLock::new(|| {
-    register(CounterVec::new(
+pub static DB_STATEMENT_TOTAL: LazyLock<tikv_client::metrics::ShardedCounterVec> = LazyLock::new(|| {
+    register(tikv_client::metrics::ShardedCounterVec::new(
         Opts::new("tidb_executor_statement_db_total", "Counter of StmtNode by Database."),
         &["db", "type"],
     ))
@@ -130,6 +151,7 @@ pub fn init_dashboard_series() {
     let _ = STATEMENT_TOTAL.with_label_values(&["", "default", "AnalyzeTable"]);
 }
 
+/// Go `IndexLookUpExecutorDuration` (`pkg/metrics`).
 pub static INDEX_LOOKUP_EXECUTE_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -141,6 +163,7 @@ pub static INDEX_LOOKUP_EXECUTE_DURATION: LazyLock<HistogramVec> = LazyLock::new
     ))
 });
 
+/// Go `IndexLookUpExecutorRowNumber` (`pkg/metrics`).
 pub static INDEX_LOOKUP_ROW_NUMBER: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -152,6 +175,7 @@ pub static INDEX_LOOKUP_ROW_NUMBER: LazyLock<HistogramVec> = LazyLock::new(|| {
     ))
 });
 
+/// Go `MppCoordinatorLatency` (`pkg/metrics`).
 pub static MPP_COORDINATOR_LATENCY: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(
@@ -163,6 +187,7 @@ pub static MPP_COORDINATOR_LATENCY: LazyLock<HistogramVec> = LazyLock::new(|| {
     ))
 });
 
+/// Go `OngoingTxnDurationHistogram` (`pkg/metrics`).
 pub static ONGOING_TXN_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     register(HistogramVec::new(
         HistogramOpts::new(

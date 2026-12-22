@@ -14,11 +14,8 @@
 
 use tidb_kv::staged_writes::{StagedKey, StagedWrites};
 use super::*;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_tablecodec::table_key::{get_table_handle_key_range, RecordHandle};
 use tidb_datatype::{FieldType, FieldTypeCode};
-use tidb_expr::column::Column;
-use tidb_expr::schema::Schema;
 
 fn long() -> FieldType {
     FieldType::new(FieldTypeCode::LongLong)
@@ -34,7 +31,7 @@ fn auto_id_owner_separates_hidden_handles_from_single_point_values() {
         let handle = table
             .handle_of_row(
                 &[Datum::Int(expected as i64), Datum::Null],
-                &SessionTimeZone::utc(),
+                SessionTimeZone::utc_ref(),
                 0,
                 None,
             )
@@ -121,7 +118,7 @@ fn writable_check_constraints_guard_insert_and_update() {
         .add_check_constraint(
             "positive_a",
             &expression,
-            &tidb_datatype::SessionTimeZone::utc(),
+            tidb_datatype::SessionTimeZone::utc_ref(),
         )
         .expect("persisted CHECK expression builds");
 
@@ -443,7 +440,7 @@ fn column_and_index_mutators_keep_the_table_info_in_step() {
         assert_eq!((part.read().name.original(), part.read().offset), ("z", 3));
     }
     assert!(table.drop_index(&mut store, "iz").unwrap());
-    assert!(table.meta().read().find_index_by_id(9).is_none());
+    assert!(table.read_meta().find_index_by_id(9).is_none());
 
     table.set_common_handle_offsets(vec![1]);
     let meta = table.meta();
@@ -711,7 +708,7 @@ fn row_conflicts_only_include_matching_partial_indexes() {
     );
     let condition = tidb_model::generated_expr::parse_expression("a > 0").unwrap();
     table
-        .add_partial_index_condition(1, "unique_s", &condition, &SessionTimeZone::utc(), b'\\')
+        .add_partial_index_condition(1, "unique_s", &condition, SessionTimeZone::utc_ref(), b'\\')
         .unwrap();
     table
         .insert_row(&mut store, &[Datum::Int(1), Datum::Bytes(b"same".to_vec())],

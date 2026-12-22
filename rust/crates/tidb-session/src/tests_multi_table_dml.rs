@@ -1221,6 +1221,16 @@ fn multi_statement_admission_follows_capability_then_sysvar() {
         .unwrap();
     assert_eq!(split, vec!["SELECT 1;".to_owned(), "SELECT 2".to_owned()]);
 
+    // Executable comments (`/*!...*/`, `/*T!...*/`) emit live statements, so
+    // a dumpling/mysqldump schema batch starting with one must be split into
+    // two statements rather than misclassified as a sole statement.
+    let split = session
+        .split_statements("/*!40101 SET NAMES binary*/; CREATE TABLE t (a INT);", true)
+        .unwrap();
+    assert_eq!(split.len(), 2);
+    assert!(split[0].contains("SET NAMES binary"), "{split:?}");
+    assert!(split[1].contains("CREATE TABLE t"), "{split:?}");
+
     // Without it, the sysvar's default (OFF) refuses with Go's 8130.
     let error = session
         .split_statements("SELECT 1; SELECT 2", false)
@@ -1955,5 +1965,304 @@ fn an_update_reports_its_read_before_its_set_list_like_go() {
     assert_eq!(
         error(&mut session, "update v set b = 1 where a = 1"),
         (1288, "The target table v of the UPDATE is not updatable".to_owned())
+    );
+}
+
+/// Go `buildAdminCheckTable` (`pkg/planner/core/planbuilder.go:2024`):
+/// views and sequences have no secondary indexes (`tbl.Indices()` is empty),
+/// so `ADMIN CHECK TABLE <view|seq>` succeeds as a no-op while
+/// `ADMIN CHECK INDEX <view|seq> <idx>` reports `secondary index <idx> does not exist`.
+#[test]
+fn admin_check_table_on_view_and_sequence_matches_go() {
+    let mut session = Session::new();
+    session.run("create table t_chk (a int primary key, b int)").unwrap();
+    session.run("insert into t_chk values (1, 10)").unwrap();
+    session.run("create view v_chk as select * from t_chk").unwrap();
+    session.run("create sequence seq_chk").unwrap();
+
+    session.run("admin check table v_chk").unwrap();
+    session.run("admin check table seq_chk").unwrap();
+
+    let err = session
+        .run("admin check index v_chk idx_missing")
+        .unwrap_err()
+        .to_mysql_error();
+    assert_eq!(err.code, 1105);
+    assert_eq!(err.message, "secondary index idx_missing does not exist");
+
+    let err = session
+        .run("admin check index seq_chk idx_missing")
+        .unwrap_err()
+        .to_mysql_error();
+    assert_eq!(err.code, 1105);
+    assert_eq!(err.message, "secondary index idx_missing does not exist");
+
+    // Range form (`buildCheckIndexSchema`): reports `index <lower> not found`.
+    let err = session
+        .run("admin check index v_chk idx_missing (1, 10)")
+        .unwrap_err()
+        .to_mysql_error();
+    assert_eq!(err.code, 1105);
+    assert_eq!(err.message, "index idx_missing not found");
+}
+
+/// Partitioned tables under `SELECT ... FOR UPDATE` / multi-table DML carry
+/// `EXTRA_PHYS_TBL_ID` (`_tidb_tid`) in their read schema. Multi-table
+/// `DELETE` (`delete_pruning.rs`) and `UPDATE` (`update_build.rs`) must skip
+/// `_tidb_tid` alongside `EXTRA_HANDLE_ID` and `EXTRA_COMMIT_TS_ID` instead of
+/// failing with `a multi-table DELETE plan carries no table layout` or
+/// `an updated column is not in its table`.
+#[test]
+fn multi_table_delete_and_update_on_partitioned_tables_skip_extra_phys_tbl_id() {
+    let mut session = Session::new();
+    for mode in ["dynamic", "static"] {
+        session
+            .run(&format!("set @@session.tidb_partition_prune_mode = '{mode}'"))
+            .unwrap();
+        session.run("drop table if exists mp1, mp2").unwrap();
+        session
+            .run(
+                "create table mp1 (c_int int, c_str varchar(40), v int, primary key (c_int)) \
+                 partition by hash (c_int) partitions 4",
+            )
+            .unwrap();
+        session
+            .run(
+                "create table mp2 (c_int int, c_str varchar(40), v int, primary key (c_int)) \
+                 partition by hash (c_int) partitions 4",
+            )
+            .unwrap();
+        session
+            .run("insert into mp1 values (0, 'a', 10), (1, 'b', 20), (4, 'c', 30)")
+            .unwrap();
+        session
+            .run("insert into mp2 values (0, 'x', 100), (1, 'y', 200), (4, 'z', 300)")
+            .unwrap();
+
+        // Pessimistic transaction attaches SelectLock and EXTRA_PHYS_TBL_ID
+        // (`_tidb_tid`) to partitioned read schemas.
+        session.run("begin pessimistic").unwrap();
+
+        // Multi-table UPDATE across multiple partitions (BUG-42).
+        session
+            .run(
+                "update mp1, mp2 set mp1.v = 111, mp2.v = 888 \
+                 where mp1.c_int = mp2.c_int and mp1.c_int in (0, 1)",
+            )
+            .unwrap();
+        assert_eq!(
+            column(&mut session, "select c_int, v from mp1 order by c_int"),
+            ["0|111", "1|111", "4|30"]
+        );
+
+        // Multi-table UPDATE with explicit partition selection.
+        session
+            .run(
+                "update mp1 partition (p0), mp2 partition (p0) \
+                 set mp2.v = 999 where mp1.c_int = mp2.c_int and mp1.c_int = 0",
+            )
+            .unwrap();
+        assert_eq!(
+            column(&mut session, "select c_int, v from mp2 order by c_int"),
+            ["0|999", "1|888", "4|300"]
+        );
+
+        // Multi-table DELETE with explicit partition selection (BUG-41).
+        session
+            .run(
+                "delete mp1, mp2 from mp1 partition (p0), mp2 partition (p0) \
+                 where mp1.c_int = mp2.c_int and mp1.c_int = 0",
+            )
+            .unwrap();
+        assert_eq!(
+            column(&mut session, "select c_int from mp1 order by c_int"),
+            ["1", "4"]
+        );
+        assert_eq!(
+            column(&mut session, "select c_int from mp2 order by c_int"),
+            ["1", "4"]
+        );
+
+        // Multi-table DELETE with INL_HASH_JOIN hint across partitioned tables.
+        session
+            .run(
+                "delete /*+ INL_HASH_JOIN(mp1, mp2) */ mp1, mp2 from mp1, mp2 \
+                 where mp1.c_int = mp2.c_int and mp1.c_int = 1",
+            )
+            .unwrap();
+        session.run("commit").unwrap();
+        assert_eq!(column(&mut session, "select c_int from mp1"), ["4"]);
+        assert_eq!(column(&mut session, "select c_int from mp2"), ["4"]);
+        session.run("admin check table mp1").unwrap();
+        session.run("admin check table mp2").unwrap();
+    }
+}
+
+/// Go `updateRecord` (`pkg/executor/write.go:126-152`) compares every column
+/// under binary collation and treats any common-handle column change as a
+/// handle change even when collation-encoded handle bytes match (e.g. `'ABC'`
+/// -> `'abc'` under `_ci` collations), because secondary index values embed
+/// restored common-handle data. Skipping untouched secondary indexes leaves
+/// stale restored handle bytes and causes `ADMIN CHECK TABLE` to fail with
+/// `Error 8223: data inconsistency`.
+#[test]
+fn clustered_common_handle_case_only_update_rewrites_secondary_index_restored_handle() {
+    let mut session = Session::new();
+    session
+        .run("set @@session.tidb_enable_clustered_index = 1")
+        .unwrap();
+    session
+        .run(
+            "create table t_ci_pk ( \
+               c_int int, \
+               c_u int, \
+               c_str varchar(40) collate utf8_unicode_ci, \
+               primary key (c_str), \
+               key idx_int (c_int), \
+               unique key idx_u (c_u) \
+             )",
+        )
+        .unwrap();
+    session
+        .run("insert into t_ci_pk values (1, 100, 'ABC'), (2, 200, 'XYZ')")
+        .unwrap();
+    session
+        .run("update t_ci_pk set c_str = 'abc' where c_int = 1")
+        .unwrap();
+    session.run("admin check table t_ci_pk").unwrap();
+    assert_eq!(
+        column(&mut session, "select c_int, c_str from t_ci_pk use index (idx_int) order by c_int"),
+        ["1|abc", "2|XYZ"]
+    );
+    assert_eq!(
+        column(&mut session, "select c_u, c_str from t_ci_pk use index (idx_u) order by c_u"),
+        ["100|abc", "200|XYZ"]
+    );
+}
+
+/// Regression test for partitioned common-handle `IndexJoin`/`IndexHashJoin`
+/// with range-only join predicates (zero equality join keys, so `probes.keys[i]`
+/// is empty). `build_partitioned_table_reader_kv_ranges_for_index_join` must
+/// not index `probes.keys[i][0]` when `is_common_handle == true`.
+#[test]
+fn partitioned_common_handle_index_join_range_only_probe_does_not_panic() {
+    let mut session = Session::new();
+    session
+        .run("set @@session.tidb_enable_clustered_index = 1")
+        .unwrap();
+    session
+        .run("set @@session.tidb_partition_prune_mode = 'dynamic'")
+        .unwrap();
+    session
+        .run(
+            "create table pch_t1 (c_int int, c_str varchar(40), primary key (c_int, c_str)) \
+             partition by hash (c_int) partitions 4",
+        )
+        .unwrap();
+    session
+        .run("create table pch_t2 (c_int int, c_str varchar(40), primary key (c_int))")
+        .unwrap();
+    session
+        .run("insert into pch_t1 values (2, 'a'), (2, 'c'), (3, 'b')")
+        .unwrap();
+    session
+        .run("insert into pch_t2 values (1, 'b'), (2, 'd')")
+        .unwrap();
+
+    assert_eq!(
+        column(
+            &mut session,
+            "select /*+ INL_HASH_JOIN(pch_t1, pch_t2) */ \
+               pch_t1.c_int, pch_t1.c_str, pch_t2.c_int, pch_t2.c_str \
+             from pch_t1 right join pch_t2 on pch_t1.c_str <= pch_t2.c_str \
+             where pch_t1.c_int = 2 \
+             order by pch_t1.c_str, pch_t2.c_int",
+        ),
+        ["2|a|1|b", "2|a|2|d", "2|c|2|d"]
+    );
+    assert_eq!(
+        column(
+            &mut session,
+            "select /*+ INL_JOIN(pch_t1, pch_t2) */ \
+               pch_t1.c_int, pch_t1.c_str, pch_t2.c_int, pch_t2.c_str \
+             from pch_t1 join pch_t2 on pch_t1.c_str <= pch_t2.c_str \
+             where pch_t1.c_int = 2 \
+             order by pch_t1.c_str, pch_t2.c_int",
+        ),
+        ["2|a|1|b", "2|a|2|d", "2|c|2|d"]
+    );
+}
+
+/// Go `fillIndexPath` (`DataSource::handle_cols_to_append`) appends the
+/// clustered common-handle columns after the declared columns of a non-unique
+/// secondary index when none of them already appear in the index.
+/// `build_index_join_probe_key_domains` must append the same common-handle
+/// column types so probing the appended handle suffix in `IndexJoin` does not
+/// fail with `an index-join lookup key exceeds its retained object`.
+#[test]
+fn common_handle_secondary_index_join_probes_appended_handle_columns() {
+    let mut session = Session::new();
+    session
+        .run("set @@session.tidb_enable_clustered_index = 1")
+        .unwrap();
+    session
+        .run(
+            "create table chs_t1 ( \
+               c_int int, \
+               c_str varchar(40), \
+               c_datetime datetime, \
+               primary key (c_int, c_str), \
+               key idx_dt (c_datetime) \
+             )",
+        )
+        .unwrap();
+    session
+        .run(
+            "create table chs_t2 ( \
+               c_int int, \
+               c_str varchar(40), \
+               c_datetime datetime, \
+               unique key (c_int, c_str), \
+               key idx_dt (c_datetime) \
+             )",
+        )
+        .unwrap();
+    session
+        .run(
+            "insert into chs_t1 values \
+               (1, 'a', '2020-06-23 22:20:53'), \
+               (2, 'b', '2020-06-23 22:20:53'), \
+               (3, 'c', '2020-06-28 22:05:52')",
+        )
+        .unwrap();
+    session
+        .run(
+            "insert into chs_t2 values \
+               (1, 'x', '2020-06-28 22:05:52'), \
+               (2, 'y', '2020-06-23 22:20:53')",
+        )
+        .unwrap();
+
+    assert_eq!(
+        column(
+            &mut session,
+            "select /*+ INL_JOIN(chs_t1, chs_t2) */ chs_t1.c_int, chs_t1.c_str, chs_t2.c_str \
+             from chs_t1, chs_t2 \
+             where chs_t1.c_datetime = '2020-06-23 22:20:53' \
+               and chs_t2.c_datetime in ('2020-06-28 22:05:52') \
+               and chs_t1.c_int = chs_t2.c_int",
+        ),
+        ["1|a|x"]
+    );
+    assert_eq!(
+        column(
+            &mut session,
+            "select /*+ INL_HASH_JOIN(chs_t1, chs_t2) */ chs_t1.c_int, chs_t1.c_str, chs_t2.c_str \
+             from chs_t1, chs_t2 \
+             where chs_t1.c_datetime = '2020-06-23 22:20:53' \
+               and chs_t2.c_datetime in ('2020-06-28 22:05:52') \
+               and chs_t1.c_int = chs_t2.c_int",
+        ),
+        ["1|a|x"]
     );
 }

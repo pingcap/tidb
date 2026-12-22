@@ -1736,7 +1736,7 @@ let worker = std::thread::spawn(move || {
     assert_eq!(rx.recv().unwrap(), 1);
     assert_eq!(rx.recv().unwrap(), 0);
     rx.recv().unwrap();
-let tk1 = worker.join().unwrap();
+worker.join().unwrap();
 
 }
 
@@ -2228,8 +2228,8 @@ fn test_issue40114() {
     tk2.must_exec("use test");
     tk.must_exec("create table t (id int primary key, v int)");
     tk.must_exec("insert into t values (1, 1), (2, 2)");
-    let two_pc_request_batch_size_limit = tidb_failpoint::enable_for_test("tikvclient/twoPCRequestBatchSizeLimit", "return");
-    let before_async_pessimistic_rollback = tidb_failpoint::enable_for_test("tikvclient/beforeAsyncPessimisticRollback", "return(\"skip\")");
+    let _two_pc_request_batch_size_limit = tidb_failpoint::enable_for_test("tikvclient/twoPCRequestBatchSizeLimit", "return");
+    let _before_async_pessimistic_rollback = tidb_failpoint::enable_for_test("tikvclient/beforeAsyncPessimisticRollback", "return(\"skip\")");
     
     tk.must_exec("set @@innodb_lock_wait_timeout = 1");
     tk.must_exec("begin pessimistic");
@@ -2267,8 +2267,8 @@ fn test_issue42937() {
     tk.must_exec("insert into t values (1, 10), (2, 20), (3, 30), (4, 40)");
     tk.must_exec("create table t2 (id int primary key, v int)");
     tk.must_exec("insert into t2 values (1, 1), (2, 2)");
-    let before_async_pessimistic_rollback = tidb_failpoint::enable_for_test("tikvclient/beforeAsyncPessimisticRollback", "return(\"skip\")");
-    let two_pc_request_batch_size_limit = tidb_failpoint::enable_for_test("tikvclient/twoPCRequestBatchSizeLimit", "return");
+    let _before_async_pessimistic_rollback = tidb_failpoint::enable_for_test("tikvclient/beforeAsyncPessimisticRollback", "return(\"skip\")");
+    let _two_pc_request_batch_size_limit = tidb_failpoint::enable_for_test("tikvclient/twoPCRequestBatchSizeLimit", "return");
     
     tk.must_exec("begin pessimistic");
     tk2.must_exec("begin pessimistic");
@@ -2282,7 +2282,7 @@ fn test_issue42937() {
     let mut tk = ch.recv().unwrap();
     tk.check("select id, v from t order by id", &["1 10", "2 20", "3 31", "4 41"]);
     tk.must_exec("update t set v = 0 where id = 1");
-    let before_commit = tidb_failpoint::enable_for_test("tikvclient/beforeCommit", "1*return(\"delay(500)\")");
+    let _before_commit = tidb_failpoint::enable_for_test("tikvclient/beforeCommit", "1*return(\"delay(500)\")");
     
     let ch = must_exec_async(tk, "commit");
     must_timeout(&ch, 100);
@@ -2300,7 +2300,7 @@ fn test_issue42937() {
 pub(super) struct ConfigRestore(std::sync::Arc<tidb_config::config_tree::config::Config>);
 impl ConfigRestore {
     /// Go `config.RestoreFunc`.
-    pub(super) fn new() -> Self { Self(tidb_config::config_tree::config::get_global_config()) }
+    pub(super) fn new() -> Self { Self(tidb_config::config_tree::config::retain_global_config()) }
 }
 impl Drop for ConfigRestore {
     /// Go `config.StoreGlobalConfig`.

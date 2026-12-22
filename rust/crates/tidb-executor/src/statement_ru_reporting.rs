@@ -86,6 +86,9 @@ pub(crate) enum StatementRuOperator {
     RangeScan,
     PointLookup,
     Write,
+    // Go classifies its `*plannercore.Analyze` plan here; ANALYZE does not
+    // run through the Rust physical plan walk.
+    #[allow(dead_code)]
     Analyze,
     Frontend,
     CopTransport,

@@ -280,7 +280,7 @@ impl Pool {
 
     fn spawn(&self, function: Task) {
         let workers = Arc::clone(&self.workers);
-        std::thread::spawn(move || {
+        tidb_goruntime::go::spawn_os_thread(move || {
             if let Err(panic) = catch_unwind(AssertUnwindSafe(function)) {
                 tracing::error!(?panic, "recover panic");
             }

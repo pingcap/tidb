@@ -358,7 +358,6 @@ pub fn decode_column_value(
     decode_column_value_with_backing(data, field_type, timezone, None)
 }
 
-#[inline]
 fn decode_column_value_with_backing(
     data: &[u8],
     field_type: &FieldType,
@@ -506,7 +505,6 @@ pub fn decode_table_row_into_map(
     decode_legacy_row_into_map(bytes, columns, timezone, result, None)
 }
 
-#[inline]
 fn decode_legacy_row_into_map(
     bytes: &[u8],
     columns: &BTreeMap<i64, FieldType>,

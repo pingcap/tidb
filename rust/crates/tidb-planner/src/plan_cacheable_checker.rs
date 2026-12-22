@@ -52,6 +52,12 @@ const UNCACHEABLE_FUNCTIONS: &[&str] = &[
     "row_count",
     "version",
     "like",
+    // Go: "SETVAR called by name is a user variable assignment, which is not
+    // cached either. Its masking policy check depends on the session
+    // planning it, and so do those of GET_LOCK and SETVAL."
+    "setvar",
+    "get_lock",
+    "setval",
     "json_object",
     "json_array",
     "coalesce",
@@ -108,13 +114,21 @@ fn cacheable_dml_kind(dml: &tidb_ast::DmlStmt) -> bool {
 /// Session and infoschema state read by Go's `IsASTCacheable` visitor.
 #[derive(Clone, Copy)]
 pub struct CacheableContext<'a> {
+    /// The statement's schema.
     pub catalog: &'a SessionExtendedInfoSchema,
+    /// The current database.
     pub current_database: &'a str,
+    /// Go `tidb_enable_plan_cache_for_param_limit`.
     pub enable_param_limit: bool,
+    /// Go `tidb_enable_plan_cache_for_subquery`.
     pub enable_subquery: bool,
+    /// Whether partitions prune dynamically (`tidb_partition_prune_mode`).
     pub dynamic_partition_prune: bool,
+    /// Whether partitioned tables are uncacheable.
     pub disable_partition_cache: bool,
+    /// Go `tidb_enable_plan_cache_for_generated_columns`.
     pub enable_generated_columns: bool,
+    /// Go `MaxNumParam`: the most parameters a cacheable statement may have.
     pub max_num_param: usize,
 }
 
@@ -1309,8 +1323,7 @@ impl Walk<'_> {
         *expr = Expr::ParamMarker {
             offset: 0,
             order: self.params.len() - 1,
-            in_execute: false,
-            value: None,
+            state: tidb_ast::ParamSlot::default(),
             projection_offset: 0,
         };
         Ok(())

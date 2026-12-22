@@ -35,7 +35,7 @@ use tidb_domain::ru_stats::{
 };
 use tidb_store_driver_txn::meta_txn::{MetaTxnError, MetaTxnStorage};
 use tidb_meta::transaction::Mutator;
-use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, StoreClient};
+use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 use tidb_kv::{
     run_in_new_txn, NewTxnStorage, NewTxnTransaction, RequestSource, RunInNewTxnContext,
     INTERNAL_TXN_OTHERS,
@@ -52,7 +52,7 @@ pub(super) struct ClusterRuStatsDeps<S: StoreClient> {
     /// The store whose PD client reads the resource manager, within the
     /// store's keyspace (Go `store.GetPDClient()`).
     pd: tidb_kv::driver::tikv_store::TikvStore,
-    opener: Arc<RealOptimisticTransactionOpener<S>>,
+    opener: Arc<TikvStorage<S>>,
     pool: Arc<crate::sys_session::DomainSysSessionPool>,
     timeout: Duration,
 }
@@ -63,7 +63,7 @@ where
 {
     pub(super) fn new(
         pd: tidb_kv::driver::tikv_store::TikvStore,
-        opener: Arc<RealOptimisticTransactionOpener<S>>,
+        opener: Arc<TikvStorage<S>>,
         pool: Arc<crate::sys_session::DomainSysSessionPool>,
         timeout: Duration,
     ) -> Self {
@@ -303,7 +303,7 @@ fn domain_to_meta(stats: &RuStats) -> tidb_meta::transaction::RuStats {
 /// that shutdown interrupts.
 pub(super) struct RuStatsWriterWorker {
     stop: Arc<UsageWorkerStop>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl RuStatsWriterWorker {

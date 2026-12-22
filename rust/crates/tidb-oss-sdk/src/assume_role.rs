@@ -1,7 +1,7 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go credentials-go `RAMRoleARNCredentialsProvider` and Meter `CredentialCache.callAssumeRole`.
 use base64::Engine;
-use hmac::Mac;
+use hmac::{KeyInit as _, Mac};
 use std::collections::BTreeMap;
 
 pub(crate) struct Role {

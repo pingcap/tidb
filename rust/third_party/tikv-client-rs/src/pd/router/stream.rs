@@ -9,7 +9,7 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use futures::FutureExt;
 use tokio::sync::{mpsc, Mutex};
-use tonic::transport::Channel;
+use crate::go::transport::Channel;
 
 use crate::async_util::Cancellation;
 use crate::proto::{pdpb, routerpb};

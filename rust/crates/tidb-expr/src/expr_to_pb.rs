@@ -52,12 +52,12 @@ impl<'a> PbConverter<'a> {
                 let parameter_type = (self.bind_values && constant.param_marker.is_some())
                     .then(|| tidb_datatype::infer_param_type_from_datum(&value));
                 self.con_or_cor_col_to_pb_expr(
-                    parameter_type.as_ref().or(constant.ret_type.as_ref())?,
+                    parameter_type.as_ref().or(constant.ret_type.as_deref())?,
                     &value,
                 )
             }
             Expression::CorrelatedColumn(column) if self.bind_values => {
-                self.con_or_cor_col_to_pb_expr(column.column.ret_type.as_ref()?, &column.eval())
+                self.con_or_cor_col_to_pb_expr(column.column.ret_type.as_deref()?, &column.eval())
             }
             Expression::Column(column) => self.column_to_pb_expr(column, true),
             Expression::ScalarFunction(function) => self.scalar_func_to_pb_expr(expr, function),
@@ -349,12 +349,12 @@ pub fn con_or_cor_col_to_pb_expr(
             let field_type = if constant.param_marker.is_some() {
                 tidb_datatype::infer_param_type_from_datum(&value)
             } else {
-                constant
+                (constant
                     .ret_type
                     .clone()
                     .ok_or(crate::EvalError::Unsupported(
                         "deferred aggregate constant has no result type",
-                    ))?
+                    ))?).into_inner()
             };
             *constant = Constant::new(value, field_type);
         }
@@ -367,7 +367,7 @@ pub fn con_or_cor_col_to_pb_expr(
                     .ok_or(crate::EvalError::Unsupported(
                         "correlated aggregate column has no result type",
                     ))?;
-            *expression = Expression::Constant(Constant::new(column.eval(), field_type));
+            *expression = Expression::Constant(Constant::new(column.eval(), field_type.into_inner()));
         }
         Expression::ScalarFunction(function) => {
             for argument in &mut function.args {

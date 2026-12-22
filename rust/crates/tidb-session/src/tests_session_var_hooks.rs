@@ -972,9 +972,9 @@ fn plan_cache_memory_globals_are_typed_once_per_global_publication() {
 fn session_plan_cache_capacity_follows_set() {
     let mut session = Session::new();
     assert_eq!(session.session_plan_cache_capacity(), 100);
-    session.run("SET SESSION tidb_session_plan_cache_size = 7");
+    session.run("SET SESSION tidb_session_plan_cache_size = 7").unwrap();
     assert_eq!(session.session_plan_cache_capacity(), 7);
-    session.run("SET SESSION tidb_session_plan_cache_size = 9");
+    session.run("SET SESSION tidb_session_plan_cache_size = 9").unwrap();
     assert_eq!(session.session_plan_cache_capacity(), 9);
 }
 

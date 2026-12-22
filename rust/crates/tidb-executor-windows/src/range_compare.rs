@@ -72,7 +72,6 @@ impl RangeComparison {
         }
     }
 
-    #[inline]
     pub(crate) fn compare(
         &self,
         ctx: &AggFuncUpdateContext,
@@ -84,7 +83,6 @@ impl RangeComparison {
         self.compare_tracked(ctx, lhs, rhs, lhs_row, rhs_row, &mut true)
     }
 
-    #[inline]
     pub(crate) fn compare_tracked(
         &self,
         ctx: &AggFuncUpdateContext,
@@ -182,7 +180,7 @@ impl IntegerOperand {
         let Expression::Column(column) = expression else {
             return None;
         };
-        let ty = column.ret_type.as_ref()?;
+        let ty = column.ret_type.as_deref()?;
         let unsigned = match ty.code() {
             FieldTypeCode::Tiny
             | FieldTypeCode::Short
@@ -209,7 +207,7 @@ impl IntegerOperand {
         if literal.deferred_expr.is_some() || literal.param_marker.is_some() {
             return None;
         }
-        let ty = literal.ret_type.as_ref()?;
+        let ty = literal.ret_type.as_deref()?;
         if ty.code() != FieldTypeCode::LongLong || ty.is_unsigned() {
             return None;
         }
@@ -223,7 +221,7 @@ impl IntegerOperand {
         if column.static_type()?.code() != FieldTypeCode::LongLong {
             return None;
         }
-        let result = function.ret_type.as_ref()?;
+        let result = function.ret_type.as_deref()?;
         if result.code() != FieldTypeCode::LongLong || result.is_unsigned() != operand.unsigned {
             return None;
         }
@@ -237,7 +235,6 @@ impl IntegerOperand {
 
     /// Outer None requests regular evaluation, including its overflow errors.
     /// Inner None is a SQL NULL candidate or bound.
-    #[inline]
     fn read(&self, ctx: &AggFuncUpdateContext, row: Row<'_>) -> Option<Option<i64>> {
         let chunk = row.chunk().filter(|chunk| self.index < chunk.num_cols())?;
         let column = chunk.column(self.index);
@@ -279,13 +276,12 @@ fn column_index(
     let Expression::Column(column) = expression else {
         return None;
     };
-    if !supported(column.ret_type.as_ref()?.code()) {
+    if !supported(column.ret_type.as_deref()?.code()) {
         return None;
     }
     usize::try_from(column.index).ok()
 }
 
-#[inline]
 fn read_fixed<T>(
     row: Row<'_>,
     index: usize,
@@ -320,11 +316,11 @@ impl DecimalOperand {
         let [column, literal] = function.args.as_slice() else {
             return None;
         };
-        if !decimal(function.ret_type.as_ref()?.code()) {
+        if !decimal(function.ret_type.as_deref()?.code()) {
             return None;
         }
         let literal = fixed_literal(literal)?;
-        let literal_type = literal.ret_type.as_ref()?;
+        let literal_type = literal.ret_type.as_deref()?;
         let offset = match &literal.value {
             Datum::Int(n)
                 if literal_type.code() == FieldTypeCode::LongLong
@@ -355,7 +351,6 @@ impl DecimalOperand {
         })
     }
 
-    #[inline]
     fn read(&self, row: Row<'_>) -> Option<Option<MyDecimal>> {
         read_fixed(
             row,
@@ -372,7 +367,6 @@ impl DecimalOperand {
     }
 }
 
-#[inline]
 fn compare_decimal(left: MyDecimal, right: MyDecimal) -> i64 {
     if left.is_negative() != right.is_negative()
         && left.to_i128_scaled().is_some_and(|(value, _)| value == 0)
@@ -423,7 +417,7 @@ impl TimeOperand {
             return None;
         }
         let amount = fixed_literal(amount)?;
-        let amount_type = amount.ret_type.as_ref()?;
+        let amount_type = amount.ret_type.as_deref()?;
         if amount_type.code() != FieldTypeCode::LongLong || amount_type.is_unsigned() {
             return None;
         }
@@ -439,7 +433,7 @@ impl TimeOperand {
             "SubDateDatetimeInt" => -seconds,
             _ => return None,
         };
-        let ty = function.ret_type.as_ref()?;
+        let ty = function.ret_type.as_deref()?;
         let fsp = ty.decimal();
         if ty.code() != FieldTypeCode::Datetime || !(0..=6).contains(&fsp) {
             return None;
@@ -454,7 +448,6 @@ impl TimeOperand {
         })
     }
 
-    #[inline]
     fn read(&self, row: Row<'_>) -> Option<Option<u64>> {
         read_fixed(row, self.index, 8, |column, index| {
             let raw = column.get_uint64(index);
@@ -469,7 +462,6 @@ impl TimeOperand {
 }
 
 impl TimeOffset {
-    #[inline]
     fn shift(&self, time: Time) -> Option<u64> {
         let core = time.core_time();
         let (year, month, day) = (core.year(), core.month(), core.day());

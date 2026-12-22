@@ -47,6 +47,7 @@ pub trait DomainSessions {
         buffer: MutationBuffer,
     ) -> Result<Session, SqlQueryError>;
 
+    /// Opens a session in `context` on this domain.
     fn open_session(&self, context: SessionContext) -> Result<Session, SqlQueryError>;
 
     /// [`Self::open_session`] over the given transactions and buffer.
@@ -245,6 +246,7 @@ impl DomainSessions for Domain {
         transactions: Arc<dyn ClusterTransactions>,
         buffer: MutationBuffer,
     ) -> Result<Session, SqlQueryError> {
+        let transactions = transactions.for_session().unwrap_or(transactions);
         // The connection's own snapshot slot and staged writes: one session,
         // one transaction, exactly as Go's session owns one `kv.Transaction`.
         // Go's `GetSnapshotWithStmtReadTS` beside the for-update snapshot:
@@ -302,19 +304,14 @@ impl DomainSessions for Domain {
                 loaded.skipped_tables().to_vec(),
             ),
             commit_hooks: Box::new({
-                let bindings = self.binding_handle_slot();
-                let schema_validator = self.schema_validator.clone();
-                let schema_pins = Arc::clone(&self.schema_pins);
-                move |session, schema_version| {
-                    Box::new(NodeCommitHooks {
-                        bindings: bindings.clone(),
-                        schema_validator: schema_validator.clone(),
-                        schema_version,
-                        catalog: session.shared_catalog(),
-                        schema_pins: Arc::clone(&schema_pins),
-                        connection_id,
-                    })
-                }
+                let shared = Arc::new(super::NodeCommitShared {
+                    bindings: self.binding_handle_slot(),
+                    schema_validator: self.schema_validator.clone(),
+                    schema_pins: Arc::clone(&self.schema_pins),
+                    connection_id,
+                    catalog: std::sync::OnceLock::new(),
+                });
+                move |session, schema_version| NodeCommitHooks::boxed(&shared, schema_version, || session.shared_catalog())
             }),
             buffer: buffer.clone(),
             connection_id: connection_id,
@@ -1719,6 +1716,10 @@ struct NodeLatestInfoSchema {
 impl crate::LatestInfoSchema for NodeLatestInfoSchema {
     fn latest(&self) -> Arc<tidb_infoschema::SessionExtendedInfoSchema> {
         self.catalog.get_latest()
+    }
+
+    fn latest_index_schema(&self) -> Arc<tidb_infoschema::table_source::LatestIndexSchema> {
+        self.catalog.latest_index_schema()
     }
 
     fn table_from_meta(

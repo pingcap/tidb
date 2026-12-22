@@ -909,7 +909,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
     pub fn build_max_one_row(&self, child: LogicalPlan) -> LogicalPlan {
         let offset = child.base().base.query_block_offset();
         let base = BaseLogicalPlan::new(self.env.plan_ids, LogicalMaxOneRow::TYPE, offset);
-        let mut plan = LogicalPlan::MaxOneRow(LogicalMaxOneRow::new(base));
+        let mut plan = LogicalPlan::MaxOneRow(Box::new(LogicalMaxOneRow::new(base)));
         plan.set_children(vec![child]);
         plan
     }
@@ -952,9 +952,9 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         agg.prefer_agg_to_cop = self.env.hints.prefer_agg_to_cop;
         let mut schema = child_schema;
         for (i, col) in schema.columns.iter_mut().enumerate() {
-            col.ret_type = Some(agg.agg_funcs[i].ret_type().clone());
+            col.ret_type = Some(tidb_datatype::SharedFieldType::new(agg.agg_funcs[i].ret_type().clone()));
         }
-        let mut plan = LogicalPlan::Aggregation(agg);
+        let mut plan = LogicalPlan::Aggregation(Box::new(agg));
         plan.set_children(vec![child]);
         set_own_schema(&mut plan, schema, child_names);
         Ok(plan)
@@ -1001,7 +1001,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         if tp == LogicalJoinType::LeftOuter {
             // Go `util.ResetNotNullFlag(ap.Schema(), outerLen, ap.Schema().Len())`.
             for col in &mut schema.columns[outer_len..] {
-                if let Some(ty) = col.ret_type.as_mut() {
+                if let Some(ty) = col.ret_type.as_deref_mut() {
                     let mut cloned = ty.clone();
                     cloned.del_flag(FieldTypeFlags::NOT_NULL);
                     *ty = cloned;
@@ -1014,7 +1014,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         let mut apply = LogicalApply::new(base, tp);
         apply.cor_cols = extract_cor_columns_by_schema_4_logical_plan(&mut inner, &outer_schema);
         apply.no_decorrelate = mark_no_decorrelate;
-        let mut plan = LogicalPlan::Apply(apply);
+        let mut plan = LogicalPlan::Apply(Box::new(apply));
         plan.set_children(vec![outer, inner]);
         set_own_schema(&mut plan, schema, names);
         Ok(plan)
@@ -1106,7 +1106,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
             schema.append([self.env.new_plan_column(tiny())]);
             names.push(FieldName::default());
         }
-        let mut plan = LogicalPlan::Join(join);
+        let mut plan = LogicalPlan::Join(Box::new(join));
         plan.set_children(vec![outer, inner]);
         set_own_schema(&mut plan, schema, names);
         Ok(plan)
@@ -1163,12 +1163,12 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
             }
         };
         join.base.base.set_tp(LogicalApply::TYPE);
-        Ok(LogicalPlan::Apply(LogicalApply {
-            join,
+        Ok(LogicalPlan::Apply(Box::new(LogicalApply {
+            join: *join,
             cor_cols,
             no_decorrelate: mark_no_decorrelate,
             is_lateral: false,
-        }))
+        })))
     }
 
     // ***** expression_rewriter.go: the subquery handlers *****
@@ -1396,7 +1396,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
             tiny(),
             vec![lexpr.clone(), Expression::Column(col_max_or_min.clone())],
         )?;
-        let mut plan4_agg = LogicalPlan::Aggregation(agg);
+        let mut plan4_agg = LogicalPlan::Aggregation(Box::new(agg));
         plan4_agg.set_children(vec![np]);
         set_own_schema(
             &mut plan4_agg,
@@ -1538,7 +1538,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         names.push(FieldName::default());
 
         let base = self.env.base(LogicalProjection::TYPE);
-        let mut proj = LogicalPlan::Projection(LogicalProjection::new(base, exprs));
+        let mut proj = LogicalPlan::Projection(Box::new(LogicalProjection::new(base, exprs)));
         proj.set_children(vec![join]);
         set_own_schema(&mut proj, proj_schema, names);
         Ok(proj)
@@ -1642,7 +1642,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         let mut agg = LogicalAggregation::new(base, vec![max_func, count_func], Vec::new());
         agg.prefer_agg_type = self.env.hints.prefer_agg_type;
         agg.prefer_agg_to_cop = self.env.hints.prefer_agg_to_cop;
-        let mut plan = LogicalPlan::Aggregation(agg);
+        let mut plan = LogicalPlan::Aggregation(Box::new(agg));
         plan.set_children(vec![np]);
         set_own_schema(
             &mut plan,
@@ -1790,7 +1790,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         // the rewrite can change the result. See TestCollateSubQuery.
         let mut rhs_collation = np_schema.columns[0]
             .ret_type
-            .as_ref()
+            .as_deref()
             .map_or_else(String::new, |ty| ty.collation_name().to_owned());
         if l_len > 1 {
             // Preserve the row-level check: the former RHS ROW used the connection collation.
@@ -1941,10 +1941,10 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
                         let ret_type = rhs.static_type().cloned().unwrap_or_else(tiny);
                         let proj_col = self.env.new_plan_column(ret_type);
                         let base = self.env.base(LogicalProjection::TYPE);
-                        let mut proj = LogicalPlan::Projection(LogicalProjection::new(
+                        let mut proj = LogicalPlan::Projection(Box::new(LogicalProjection::new(
                             base,
                             vec![rhs.clone()],
-                        ));
+                        )));
                         proj.set_children(vec![distinct_child]);
                         set_own_schema(
                             &mut proj,
@@ -2007,7 +2007,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
                 self.env.ctx,
             );
         }
-        let mut plan = LogicalPlan::Join(join);
+        let mut plan = LogicalPlan::Join(Box::new(join));
         plan.set_children(vec![outer, agg]);
         set_own_schema(&mut plan, schema, names);
         Ok(plan)
@@ -2247,7 +2247,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
     fn build_limit_one(&self, child: LogicalPlan) -> LogicalPlan {
         let offset = child.base().base.query_block_offset();
         let base = BaseLogicalPlan::new(self.env.plan_ids, LogicalLimit::TYPE, offset);
-        let mut plan = LogicalPlan::Limit(LogicalLimit::new(base, 0, 1));
+        let mut plan = LogicalPlan::Limit(Box::new(LogicalLimit::new(base, 0, 1)));
         plan.set_children(vec![child]);
         plan
     }
@@ -2356,7 +2356,7 @@ pub fn pop_exists_sub_plan(mut plan: LogicalPlan, plan_ids: &PlanIdAllocator) ->
                 if agg.group_by_items.is_empty() {
                     let offset = agg.base.base.query_block_offset();
                     let base = BaseLogicalPlan::new(plan_ids, LogicalTableDual::TYPE, offset);
-                    return LogicalPlan::TableDual(LogicalTableDual { base, row_count: 1 });
+                    return LogicalPlan::TableDual(Box::new(LogicalTableDual { base, row_count: 1 }));
                 }
                 match take_first_child(&mut plan) {
                     Some(child) => plan = child,

@@ -32,11 +32,17 @@ pub fn get_latest_version_from_stats_table(
     table_id: i64,
     opt_objective_determinate: bool,
 ) -> u64 {
-    let Some(statistics) =
-        handle.table_statistics(table_id, || catalog.statistics_schema(table_id))
-    else {
-        return 0;
-    };
+    // Read in place: every execute of a cached plan checks this.
+    handle
+        .with_table_statistics(table_id, || catalog.statistics_schema(table_id), |statistics| {
+            handle.latest_version_of(table_id, opt_objective_determinate, statistics, |statistics| {
+                latest_version_of(statistics, opt_objective_determinate)
+            })
+        })
+        .unwrap_or(0)
+}
+
+fn latest_version_of(statistics: &tidb_stats::Table, opt_objective_determinate: bool) -> u64 {
     let realtime_row_count = if opt_objective_determinate {
         statistics.hist_coll.analyze_row_count().max(0.0) as i64
     } else {
@@ -70,11 +76,12 @@ pub struct PlanCacheStmtInfo {
 }
 
 impl PlanCacheStmtInfo {
+    /// What Go's `GeneratePlanCacheStmtWithAST` visitor records about `stmt`.
     pub fn of(stmt: &tidb_ast::Stmt) -> Self {
         struct Processor(PlanCacheStmtInfo);
 
-        impl tidb_ast::Visitor for Processor {
-            fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
+        impl tidb_ast::VisitorRef for Processor {
+            fn enter(&mut self, node: &dyn std::any::Any) -> bool {
                 if node.is::<tidb_ast::Limit>() {
                     self.0.has_limit = true;
                 } else if let Some(expr) = node.downcast_ref::<tidb_ast::Expr>() {
@@ -91,14 +98,14 @@ impl PlanCacheStmtInfo {
                 false
             }
 
-            fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
+            fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
                 true
             }
         }
 
-        let mut statement = stmt.clone();
+        
         let mut processor = Processor(Self::default());
-        tidb_ast::Visitable::accept(&mut statement, &mut processor);
+        tidb_ast::Visitable::accept_ref(stmt, &mut processor);
         processor.0
     }
 }
@@ -131,12 +138,10 @@ impl CachedEnvHash {
         Self(std::sync::atomic::AtomicU64::new(0))
     }
 
-    #[inline]
     fn load(&self) -> u64 {
         self.0.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    #[inline]
     fn store(&self, val: u64) {
         self.0.store(val, std::sync::atomic::Ordering::Relaxed);
     }
@@ -162,6 +167,7 @@ impl PartialEq for CachedEnvHash {
 
 impl Eq for CachedEnvHash {}
 
+/// The session state Go's `NewPlanCacheKey` hashes into a prepared plan's key.
 #[derive(Clone, Debug, Eq)]
 pub struct PreparedPlanCacheEnvironment {
     cached_hash: CachedEnvHash,
@@ -187,6 +193,9 @@ pub struct PreparedPlanCacheEnvironment {
     isolation_read_engines: String,
     sql_select_limit: String,
     in_transaction: bool,
+    in_restricted_sql: bool,
+    restricted_read_only: bool,
+    super_read_only: bool,
     pessimistic_transaction: bool,
     /// Go `NewPlanCacheKey` includes SharedLockPromotion.
     shared_lock_promotion: bool,
@@ -248,6 +257,9 @@ impl PreparedPlanCacheEnvironment {
             isolation_read_engines,
             sql_select_limit,
             in_transaction,
+            in_restricted_sql,
+            restricted_read_only,
+            super_read_only,
             pessimistic_transaction,
             shared_lock_promotion,
             repeatable_read,
@@ -276,6 +288,9 @@ impl PreparedPlanCacheEnvironment {
         isolation_read_engines.hash(&mut h);
         sql_select_limit.hash(&mut h);
         in_transaction.hash(&mut h);
+        in_restricted_sql.hash(&mut h);
+        restricted_read_only.hash(&mut h);
+        super_read_only.hash(&mut h);
         pessimistic_transaction.hash(&mut h);
         shared_lock_promotion.hash(&mut h);
         repeatable_read.hash(&mut h);
@@ -291,7 +306,6 @@ impl PreparedPlanCacheEnvironment {
         h.finish() | 1
     }
 
-    #[inline]
     fn env_hash(&self) -> u64 {
         let cached = self.cached_hash.load();
         if cached != 0 {
@@ -337,6 +351,9 @@ impl PartialEq for PreparedPlanCacheEnvironment {
             isolation_read_engines,
             sql_select_limit,
             in_transaction,
+            in_restricted_sql,
+            restricted_read_only,
+            super_read_only,
             pessimistic_transaction,
             shared_lock_promotion,
             repeatable_read,
@@ -364,6 +381,9 @@ impl PartialEq for PreparedPlanCacheEnvironment {
             && *isolation_read_engines == other.isolation_read_engines
             && *sql_select_limit == other.sql_select_limit
             && *in_transaction == other.in_transaction
+            && *in_restricted_sql == other.in_restricted_sql
+            && *restricted_read_only == other.restricted_read_only
+            && *super_read_only == other.super_read_only
             && *pessimistic_transaction == other.pessimistic_transaction
             && *shared_lock_promotion == other.shared_lock_promotion
             && *repeatable_read == other.repeatable_read
@@ -386,6 +406,7 @@ impl Default for PreparedPlanCacheEnvironment {
 }
 
 impl PreparedPlanCacheEnvironment {
+    /// The environment's memory in bytes.
     pub fn memory_usage(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.user_identity.capacity()
@@ -439,6 +460,9 @@ impl PreparedPlanCacheEnvironment {
             isolation_read_engines: String::new(),
             sql_select_limit: String::new(),
             in_transaction: false,
+            in_restricted_sql: false,
+            restricted_read_only: false,
+            super_read_only: false,
             pessimistic_transaction: false,
             shared_lock_promotion: false,
             repeatable_read: false,
@@ -453,6 +477,23 @@ impl PreparedPlanCacheEnvironment {
             enable_subquery: true,
             stats_hash_objective: StatsHashObjective::default(),
         }
+    }
+
+    /// Go NewPlanCacheKey includes InRestrictedSQL, RestrictedReadOnly, and
+    /// VarTiDBSuperReadOnly so plans built under different read-only states
+    /// never share a cache entry.
+    #[must_use]
+    pub const fn with_read_only_mode(
+        mut self,
+        in_restricted_sql: bool,
+        restricted_read_only: bool,
+        super_read_only: bool,
+    ) -> Self {
+        self.in_restricted_sql = in_restricted_sql;
+        self.restricted_read_only = restricted_read_only;
+        self.super_read_only = super_read_only;
+        self.cached_hash = CachedEnvHash::empty();
+        self
     }
 
     /// Go NewPlanCacheKey includes ForeignKeyChecks because it changes the
@@ -595,6 +636,8 @@ impl PreparedPlanCacheEnvironment {
         }
     }
 
+    /// The cacheability checks' context for a statement of `parameter_count`
+    /// parameters.
     pub const fn plan_cacheability(
         &self,
         parameter_count: usize,
@@ -606,6 +649,7 @@ impl PreparedPlanCacheEnvironment {
         }
     }
 
+    /// Whether the key includes the tables' statistics versions.
     pub const fn hashes_fresh_statistics(&self) -> bool {
         self.invalidate_on_fresh_stats && !self.skip_stats_on_binding
     }
@@ -976,9 +1020,9 @@ pub fn statement_contains_sequence_functions(stmt: &tidb_ast::Stmt) -> bool {
         found: bool,
     }
 
-    impl tidb_ast::Visitor for SequenceFunctionMarker {
-        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
-            let Some(expr) = node.downcast_mut::<tidb_ast::Expr>() else {
+    impl tidb_ast::VisitorRef for SequenceFunctionMarker {
+        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
+            let Some(expr) = node.downcast_ref::<tidb_ast::Expr>() else {
                 return self.found;
             };
             let (tidb_ast::Expr::Func { name, .. } | tidb_ast::Expr::GenericFuncCall { name, .. }) =
@@ -993,14 +1037,14 @@ pub fn statement_contains_sequence_functions(stmt: &tidb_ast::Stmt) -> bool {
             self.found
         }
 
-        fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
+        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
             true
         }
     }
 
     let mut marker = SequenceFunctionMarker { found: false };
-    let mut statement = stmt.clone();
-    tidb_ast::Visitable::accept(&mut statement, &mut marker);
+    
+    tidb_ast::Visitable::accept_ref(stmt, &mut marker);
     marker.found
 }
 
@@ -1011,8 +1055,8 @@ pub fn prepared_limit_parameter_orders(stmt: &tidb_ast::Stmt) -> Vec<usize> {
         orders: Vec<usize>,
     }
 
-    impl tidb_ast::Visitor for LimitMarkerCollector {
-        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
+    impl tidb_ast::VisitorRef for LimitMarkerCollector {
+        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
             let Some(limit) = node.downcast_ref::<tidb_ast::Limit>() else {
                 return false;
             };
@@ -1024,98 +1068,61 @@ pub fn prepared_limit_parameter_orders(stmt: &tidb_ast::Stmt) -> Vec<usize> {
             false
         }
 
-        fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
+        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
             true
         }
     }
 
-    let mut statement = stmt.clone();
+    
     let mut collector = LimitMarkerCollector { orders: Vec::new() };
-    tidb_ast::Visitable::accept(&mut statement, &mut collector);
+    tidb_ast::Visitable::accept_ref(stmt, &mut collector);
     collector.orders.sort_unstable();
     collector.orders.dedup();
     collector.orders
 }
 
 /// Go `planCacheStmtProcessor`'s table names of a query, pinned to
-/// `current_database`.
+/// `current_database`. Walks the entire AST via `tidb_ast::Visitor` so tables
+/// referenced inside `WHERE`/`SELECT`/`HAVING`/`ON`/`ORDER BY` subqueries and
+/// `WITH` CTEs are included alongside top-level `FROM` tables.
 pub fn collect_prepared_table_names(
     query: &tidb_ast::QueryStmt,
     current_database: &str,
     names: &mut Vec<(String, String)>,
 ) {
-    fn collect_query(
-        query: &tidb_ast::QueryStmt,
-        current_database: &str,
-        names: &mut Vec<(String, String)>,
-    ) {
-        match query {
-            tidb_ast::QueryStmt::Select(select) => {
-                collect_join(&select.from, current_database, names);
+    struct Collector<'a> {
+        current_database: &'a str,
+        names: &'a mut Vec<(String, String)>,
+    }
+
+    impl tidb_ast::Visitor for Collector<'_> {
+        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
+            let Some(table_ref) = node.downcast_ref::<tidb_ast::TableRef>() else {
+                return false;
+            };
+            if let Ok((database, table)) =
+                tidb_infoschema::split_table_path(&table_ref.name, self.current_database)
+            {
+                let item = (database.to_owned(), table.to_owned());
+                if !self.names.contains(&item) {
+                    self.names.push(item);
+                }
             }
-            tidb_ast::QueryStmt::SetOpr(set) => collect_set(set, current_database, names),
+            false
+        }
+
+        fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
+            true
         }
     }
 
-    fn collect_set(
-        set: &tidb_ast::SetOprStmt,
-        current_database: &str,
-        names: &mut Vec<(String, String)>,
-    ) {
-        for term in &set.terms {
-            match &term.body {
-                tidb_ast::SetOprTermBody::Select(select) => {
-                    collect_join(&select.from, current_database, names);
-                }
-                tidb_ast::SetOprTermBody::Nested(set) => {
-                    collect_set(set, current_database, names);
-                }
-            }
-        }
-    }
-
-    fn collect(
-        node: &tidb_ast::JoinNode,
-        current_database: &str,
-        names: &mut Vec<(String, String)>,
-    ) {
-        match node {
-            tidb_ast::JoinNode::Table(table) => {
-                if let Ok((database, name)) =
-                    tidb_infoschema::split_table_path(&table.name, current_database)
-                {
-                    let item = (database.to_owned(), name.to_owned());
-                    if !names.iter().any(|present| present == &item) {
-                        names.push(item);
-                    }
-                }
-            }
-            tidb_ast::JoinNode::Join(join) => {
-                collect(&join.left, current_database, names);
-                if let Some(right) = &join.right {
-                    collect(right, current_database, names);
-                }
-            }
-            tidb_ast::JoinNode::Derived { subquery, .. } => {
-                collect_query(subquery, current_database, names);
-            }
-        }
-    }
-
-    fn collect_join(
-        from: &Option<tidb_ast::Join>,
-        current_database: &str,
-        names: &mut Vec<(String, String)>,
-    ) {
-        if let Some(from) = from {
-            collect(&from.left, current_database, names);
-            if let Some(right) = &from.right {
-                collect(right, current_database, names);
-            }
-        }
-    }
-
-    collect_query(query, current_database, names);
+    let mut query = query.clone();
+    let mut collector = Collector {
+        current_database,
+        names,
+    };
+    use tidb_ast::Visitable as _;
+    query.accept(&mut collector);
 }
 
 /// Whether a DML statement is one the plan cache serves (INSERT, UPDATE,
@@ -1206,6 +1213,7 @@ pub fn generate_plan_cache_stmt_with_ast(
         stmt_info: PlanCacheStmtInfo::of(stmt),
         statement: stmt.clone(),
         last_limit_values: tidb_goruntime::sync::Mutex::default(),
+        resolved_tables: tidb_goruntime::sync::Mutex::default(),
         cache_key: crate::plan_cache::statement_key(current_database, &stmt.restore()),
         table_names,
         contains_sequence_functions: statement_contains_sequence_functions(stmt),
@@ -1220,6 +1228,9 @@ pub struct PreparedPlanCacheEnvironmentCache {
     vars_generation: u64,
     blacklist_generation: u64,
     in_transaction: bool,
+    in_restricted_sql: bool,
+    restricted_read_only: bool,
+    super_read_only: bool,
     pessimistic_transaction: bool,
     autocommit: bool,
     environment: Option<std::sync::Arc<PreparedPlanCacheEnvironment>>,
@@ -1284,6 +1295,8 @@ pub fn plan_cache_dirty_tables<S: PlanCacheSessionContext + ?Sized>(session: &S)
     }
 }
 
+/// The session's plan-cache environment, `None` when the statement may not
+/// use the cache (stale and external-TS reads).
 pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
     session: &S,
 ) -> Option<std::sync::Arc<PreparedPlanCacheEnvironment>> {
@@ -1296,12 +1309,18 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
     let vars_generation = session.get_session_vars().generation();
     let blacklist_generation = session.pushdown_blacklist_generation();
     let in_transaction = session.txn_active();
+    let in_restricted_sql = session.get_session_vars().restricted_sql;
+    let restricted_read_only = session.get_session_vars().restricted_read_only();
+    let super_read_only = session.get_session_vars().super_read_only();
     let autocommit = session.is_autocommit_txn();
     let pessimistic_transaction = session.txn_is_pessimistic();
     if let Some(cached) = session.plan_cache_environment_memo().borrow().as_ref() {
         if cached.vars_generation == vars_generation
             && cached.blacklist_generation == blacklist_generation
             && cached.in_transaction == in_transaction
+            && cached.in_restricted_sql == in_restricted_sql
+            && cached.restricted_read_only == restricted_read_only
+            && cached.super_read_only == super_read_only
             && cached.autocommit == autocommit
             && cached.pessimistic_transaction == pessimistic_transaction
         {
@@ -1336,6 +1355,7 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
                     .to_owned(),
             )
             .with_pessimistic_transaction(pessimistic_transaction)
+            .with_read_only_mode(in_restricted_sql, restricted_read_only, super_read_only)
             .with_repeatable_read(
                 session.get_session_vars().isolation_level_for_new_txn(in_transaction) == "REPEATABLE-READ",
             )
@@ -1409,6 +1429,9 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
         vars_generation,
         blacklist_generation,
         in_transaction,
+        in_restricted_sql,
+        restricted_read_only,
+        super_read_only,
         pessimistic_transaction,
         autocommit,
         environment: environment.clone(),
@@ -1416,6 +1439,8 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
     environment
 }
 
+/// [`prepared_plan_cache_environment`] under the binding `binding_sql` the
+/// statement matched.
 pub fn prepared_plan_cache_environment_for_binding<S: PlanCacheSessionContext + ?Sized>(
     session: &S,
     binding_sql: Option<&str>,
@@ -1457,5 +1482,22 @@ mod cached_env_hash_tests {
             .with_enable_alternative_logical_plans(base.enable_alternative_logical_plans);
         assert_eq!(base, restored);
         assert_eq!(h_default, restored.env_hash());
+    }
+
+    #[test]
+    fn with_read_only_mode_invalidates_cached_env_hash() {
+        let base = PreparedPlanCacheEnvironment::default();
+        let h_default = base.env_hash();
+        for (restricted_sql, restricted_ro, super_ro) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let toggled = base
+                .clone()
+                .with_read_only_mode(restricted_sql, restricted_ro, super_ro);
+            assert_ne!(base, toggled);
+            assert_ne!(h_default, toggled.env_hash());
+        }
     }
 }

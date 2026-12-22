@@ -15,7 +15,6 @@ pub fn enable_failpoints() {
     FAILPOINTS_ENABLED.store(true, Ordering::Release);
 }
 
-#[inline]
 pub(crate) fn failpoints_enabled() -> bool {
     cfg!(test) || FAILPOINTS_ENABLED.load(Ordering::Relaxed)
 }
@@ -44,9 +43,21 @@ pub async fn eval_failpoint_async<R>(
     }
     let name = format!("{FAILPOINT_PREFIX}{name}");
     while fail::list().iter().any(|(point, actions)| *point == name && actions == "pause") {
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        crate::go::transport::sleep(std::time::Duration::from_millis(1)).await;
     }
     Ok(fail::eval(&name, action))
+}
+
+/// [`eval_failpoint_async`] on the caller's goroutine: a disabled
+/// failpoint (every production run) answers without a wait.
+pub fn eval_failpoint_blocking<R>(
+    name: &str,
+    action: impl FnOnce(Option<String>) -> R,
+) -> Result<Option<R>, FailpointsDisabled> {
+    if !FAILPOINTS_ENABLED.load(Ordering::Acquire) {
+        return Err(FailpointsDisabled);
+    }
+    crate::go::block_on(eval_failpoint_async(name, action))
 }
 
 /// A failpoint's value as client-go's `EvalFailpoint` returns it.

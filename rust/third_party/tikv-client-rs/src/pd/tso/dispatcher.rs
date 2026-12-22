@@ -256,14 +256,14 @@ impl TsoDispatcher {
                             self.cancel_collected_requests(controller, permit, Error::ContextCanceled);
                             break 'tso_batch_loop;
                         }
-                        _ = tokio::time::sleep_until(stream_loop_deadline) => {
+                        _ = crate::go::transport::sleep_until(stream_loop_deadline) => {
                             let error = errs::client_create_tso_stream(errs::RETRY_TIMEOUT_ERR);
                             log::warn!(error:% = error; "[tso] create tso stream error");
                             svc_discovery.schedule_check_member_changed();
                             self.cancel_collected_requests(controller, permit, error.with_stack().into());
                             continue 'tso_batch_loop;
                         }
-                        _ = tokio::time::sleep(RETRY_INTERVAL) => continue 'stream_choosing_loop,
+                        _ = crate::go::transport::sleep(RETRY_INTERVAL) => continue 'stream_choosing_loop,
                     }
                 };
                 if connection.ctx.is_cancelled() {
@@ -299,7 +299,7 @@ impl TsoDispatcher {
                 let remaining_batch_time =
                     goal_batch_time.saturating_sub(current_batch_start_time.elapsed());
                 if !remaining_batch_time.is_zero() {
-                    let timer = tokio::time::sleep(remaining_batch_time);
+                    let timer = crate::go::transport::sleep(remaining_batch_time);
                     tokio::pin!(timer);
                     if let Err(error) = controller
                         .fetch_requests_with_timer(&ctx, &mut *request_rx, timer)

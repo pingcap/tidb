@@ -159,7 +159,7 @@ impl Session {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .plan_digest
-            .clone();
+            .to_string();
         if digest.is_empty() {
             return Err(unknown("no plan digest"));
         }

@@ -83,7 +83,7 @@ impl OwnedRewrite for EliminateUnionAllDual<'_, '_> {
                 let schema = node.schema().cloned();
                 let mut base = BaseLogicalPlan::new(self.ctx.allocator, LogicalTableDual::TYPE, 0);
                 base.base.set_schema(schema);
-                *node = LogicalPlan::TableDual(LogicalTableDual::new(base, 0));
+                *node = LogicalPlan::TableDual(Box::new(LogicalTableDual::new(base, 0)));
                 return Descend::Stop(true);
             }
             node.set_children(retained);
@@ -91,7 +91,7 @@ impl OwnedRewrite for EliminateUnionAllDual<'_, '_> {
         Descend::Children((0..node.children().len()).map(|_| ()).collect())
     }
 
-    fn ascend(&mut self, node: LogicalPlan, child_ups: Vec<bool>) -> (LogicalPlan, bool) {
+    fn ascend(&mut self, node: LogicalPlan, child_ups: tidb_planner_core_operator_logicalop::fold::Ups<bool>) -> (LogicalPlan, bool) {
         // Go: `flag := false; ...; flag = flag || changed`.
         let changed = child_ups.into_iter().any(|changed| changed);
         (node, changed)

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 
 use futures::prelude::*;
-use tonic::transport::Channel;
+use crate::go::transport::Channel;
 
 use super::dispatcher::DISPATCHER_CHECK_RPC_CONCURRENCY_INTERVAL;
 use super::*;
@@ -725,9 +725,9 @@ impl ServiceDiscovery for FixedDiscovery {
 fn fixed_discovery(server: &Server) -> Arc<FixedDiscovery> {
     Arc::new(FixedDiscovery {
         url: server.service.endpoint.clone(),
-        channel: Channel::from_shared(server.service.endpoint.clone())
+        channel: tonic::transport::Channel::from_shared(server.service.endpoint.clone())
             .unwrap()
-            .connect_lazy(),
+            .connect_lazy().into(),
         schedules: AtomicUsize::new(0),
     })
 }
@@ -850,7 +850,7 @@ fn concurrency_dispatcher() -> (
         options: options.clone(),
         discovery: Arc::new(FixedDiscovery {
             url: "http://127.0.0.1:1".to_owned(),
-            channel: Channel::from_static("http://127.0.0.1:1").connect_lazy(),
+            channel: tonic::transport::Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
             schedules: AtomicUsize::new(0),
         }),
         manager: crate::pd::connectionctx::Manager::new(),
@@ -901,9 +901,9 @@ impl PairDiscovery {
             leader_url: leader.service.endpoint.clone(),
             follower_url: follower.service.endpoint.clone(),
             leader_channel: StdMutex::new(leader_channel),
-            follower_channel: Channel::from_shared(follower.service.endpoint.clone())
+            follower_channel: tonic::transport::Channel::from_shared(follower.service.endpoint.clone())
                 .unwrap()
-                .connect_lazy(),
+                .connect_lazy().into(),
         })
     }
 
@@ -949,7 +949,7 @@ impl ServiceDiscovery for PairDiscovery {
 /// A channel to a port nothing listens on: building a stream fails with
 /// `Unavailable`.
 fn dead_channel() -> Channel {
-    Channel::from_static("http://127.0.0.1:1").connect_lazy()
+    tonic::transport::Channel::from_static("http://127.0.0.1:1").connect_lazy().into()
 }
 
 async fn pair_cli(discovery: Arc<PairDiscovery>, forwarding: bool, timeout: Duration) -> Arc<Cli> {
@@ -2682,7 +2682,7 @@ async fn source_channel_batch_close_rejects_inflight_publication() {
             Ok(
                 tonic::transport::Channel::from_shared(pd.service.endpoint.clone())
                     .unwrap()
-                    .connect_lazy(),
+                    .connect_lazy().into(),
             )
         })
         .await;
@@ -2710,6 +2710,7 @@ async fn source_channel_batch_concurrent_dials_publish_one_winner() {
                 .unwrap()
                 .connect()
                 .await
+                .map(Channel::from)
                 .map_err(|e| tonic::Status::unavailable(e.to_string()))
         }
     };
@@ -3392,9 +3393,9 @@ async fn tso_failure_batch_forwards_after_network_failures_and_recovers() {
     wait_for_streams(&cli, &[follower.service.endpoint.clone()]).await;
     // The leader becomes reachable again: checkLeader switches back.
     discovery.set_leader_channel(
-        Channel::from_shared(leader.service.endpoint.clone())
+        tonic::transport::Channel::from_shared(leader.service.endpoint.clone())
             .unwrap()
-            .connect_lazy(),
+            .connect_lazy().into(),
     );
     wait_for_streams(&cli, &[leader.service.endpoint.clone()]).await;
     let recovered = format!(
@@ -3436,9 +3437,9 @@ async fn tso_failure_batch_error_codes_and_disabled_policy() {
         (
             true,
             "silent",
-            Channel::from_shared(silent_url.clone())
+            tonic::transport::Channel::from_shared(silent_url.clone())
                 .unwrap()
-                .connect_lazy(),
+                .connect_lazy().into(),
             true,
         ),
         (false, "dead", dead_channel(), false),
@@ -4542,5 +4543,68 @@ fn tso_client_goroutines_run_on_the_pd_home() {
         }
         cli.close().await;
     });
+    drop(server);
+}
+
+#[tokio::test]
+async fn async_timestamp_poll_during_cluster_write_does_not_deadlock_cluster_lock() {
+    use futures::FutureExt;
+
+    let server = Server::start(Reply::Timestamp).await;
+    let client = Arc::new(
+        RetryClient::connect(
+            &[server.service.endpoint.clone()],
+            Arc::new(SecurityManager::default()),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap(),
+    );
+
+    // Hold cluster.write() as refresh_timestamp_cached / refresh_cluster does.
+    let write_guard = client.lock_cluster_write_for_test().await;
+
+    // Mirror PdOracle::get_timestamp_async: eagerly poll get_timestamp_async once
+    // with Waker::noop() and hold the future without polling it again yet.
+    let mut pending_ts = Box::pin(client.clone().get_timestamp_async());
+    let mut noop_cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let first_poll = pending_ts.poll_unpin(&mut noop_cx);
+
+    // Release the first write guard. If the noop-polled future parked on
+    // cluster.read().await, tokio's RwLock semaphore assigns a read permit to it
+    // and wakes Waker::noop(), holding that permit until pending_ts is polled
+    // again or dropped.
+    drop(write_guard);
+
+    // A subsequent cluster.write() (next periodic discovery tick) must not
+    // deadlock waiting on the unpolled async timestamp future, nor block other
+    // cluster readers / TSO callers behind it.
+    let writer = {
+        let client = Arc::clone(&client);
+        tokio::spawn(async move {
+            let _guard = client.lock_cluster_write_for_test().await;
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), writer)
+        .await
+        .expect("subsequent cluster.write() deadlocked behind noop-polled get_timestamp_async")
+        .unwrap();
+
+    let ts_other = tokio::time::timeout(Duration::from_secs(2), client.clone().get_timestamp())
+        .await
+        .expect("subsequent get_timestamp() deadlocked")
+        .unwrap();
+    assert!(ts_other.physical > 0);
+
+    let ts_first = match first_poll {
+        std::task::Poll::Ready(result) => result.unwrap(),
+        std::task::Poll::Pending => tokio::time::timeout(Duration::from_secs(2), pending_ts)
+            .await
+            .expect("original get_timestamp_async() timed out")
+            .unwrap(),
+    };
+    assert!(ts_first.physical > 0);
+
+    client.close().await;
     drop(server);
 }

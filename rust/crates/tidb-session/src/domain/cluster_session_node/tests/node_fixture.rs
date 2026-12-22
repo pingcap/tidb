@@ -287,13 +287,6 @@ impl MockNode {
     }
 }
 
-/// A detached copy of one registry's rows, since
-/// [`PrivilegeRegistry::replace_from`] empties its source.
-pub(super) fn clone_registry(source: &PrivilegeRegistry) -> PrivilegeRegistry {
-    let image = tidb_privilege::load::cluster_image_from_registry(source);
-    tidb_privilege::load::registry_from_cluster(&image).registry
-}
-
 /// The node IS its committed store as far as an assertion is concerned, so
 /// a test that only cares about rows and timestamps reads them directly.
 impl std::ops::Deref for MockNode {
@@ -315,7 +308,7 @@ impl MockNode {
         let catalog = Arc::new(InfoCache::new(loaded));
         Self {
             cluster: Arc::new(MockCluster::default()),
-            ddl: Arc::new(MockDdl::new(Arc::clone(&catalog))),
+            ddl: Arc::new(MockDdl::new()),
             accounts: Arc::new(MockAccountWriter::new()),
             sysvars: Arc::new(MockSysvarWriter::new()),
             catalog,
@@ -546,7 +539,16 @@ pub(super) fn session_context_with_identity(
     connection_id: u64,
     identity: crate::domain::configured_user_store::AuthenticatedIdentity,
 ) -> SessionContext {
-    let peer_addr: SocketAddr = "127.0.0.1:4000".parse().expect("peer address");
+    session_context_with_identity_from(connection_id, identity, "127.0.0.1")
+}
+
+/// [`session_context_with_identity`] of a client connecting from `host`.
+pub(super) fn session_context_with_identity_from(
+    connection_id: u64,
+    identity: crate::domain::configured_user_store::AuthenticatedIdentity,
+    host: &str,
+) -> SessionContext {
+    let peer_addr: SocketAddr = format!("{host}:4000").parse().expect("peer address");
     SessionContext {
         connection_id,
         peer_addr: peer_addr.into(),

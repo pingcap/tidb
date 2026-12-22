@@ -276,6 +276,50 @@ pub fn process_plan_info_with_brief(
 }
 
 /// [`process_plan_info_with_brief`] over the tree the process info keeps.
+/// A statement's plan renderings over one context, rendered when a reader
+/// asks: the encodings (Go `LazyInfo`) and the brief binary plan. Over the
+/// statement's own context (its runtime statistics included) it serves the
+/// summary, the slow log and the brief plan's re-encoding when the statement
+/// ends (Go `SetProcessInfo(..., ComSleep, ...)`); over a context without
+/// runtime statistics, the brief plan the process list shows while the
+/// statement runs.
+struct StatementPlanRenderer {
+    /// The statement's context, without its process-plan cell and its
+    /// handles into the session's observation: the process row keeps a
+    /// renderer past the statement, and the session's next statement resets
+    /// that observation in place.
+    ctx: crate::StmtContext,
+    plan: std::sync::Arc<PhysicalPlan>,
+    catalog: SessionExtendedInfoSchema,
+    brief: std::sync::OnceLock<std::sync::Arc<str>>,
+}
+
+impl tidb_stmtctx::PlanRenderer for StatementPlanRenderer {
+    fn encodings(&self) -> Option<(String, String)> {
+        Some(plan_encodings(&self.ctx, &self.plan, &self.catalog))
+    }
+
+    fn brief(&self, _: bool) -> std::sync::Arc<str> {
+        std::sync::Arc::clone(self.brief.get_or_init(|| brief_binary_plan(&self.ctx, &self.plan, &self.catalog).into()))
+    }
+
+    fn brief_rendered(&self, _: bool) -> Option<std::sync::Arc<str>> {
+        self.brief.get().cloned()
+    }
+
+    /// The summary reads the hints while the statement publishes, and the
+    /// session drops the process row's source right after (see
+    /// `publish_statement_observation`), so the context this renderer holds
+    /// is released before the next statement takes its pooled one.
+    fn hints(&self) -> Vec<tidb_ast::Hint> {
+        tidb_planner::plan_hint::gen_hints_from_physical_plan(
+            &self.plan,
+            &CatalogHints(&self.catalog),
+            &self.ctx.block_as_names(),
+        )
+    }
+}
+
 fn process_plan_info_over(
     statement_context: &crate::StmtContext,
     stored: std::sync::Arc<PhysicalPlan>,
@@ -284,20 +328,20 @@ fn process_plan_info_over(
 ) -> crate::ProcessPlanInfo {
     let physical: &PhysicalPlan = &stored;
     // The summary and the slow log render the encodings when they sample or
-    // write the plan (Go `LazyInfo`), after the statement ran.
-    let plan_source = {
-        let ctx = statement_context.clone().without_process_plan_info();
-        let catalog = catalog.clone();
-        let plan = std::sync::Arc::clone(&stored);
-        crate::PlanSource(std::sync::Arc::new(move || {
-            Some(plan_encodings(&ctx, &plan, &catalog))
-        }))
-    };
-    let (normalized_plan, plan_digest) = match statement_context.cached_plan_digest() {
+    // write the plan (Go `LazyInfo`), after the statement ran; the process
+    // list renders the brief plan when read. One renderer serves them all.
+    let renderer: std::sync::Arc<dyn tidb_stmtctx::PlanRenderer> = std::sync::Arc::new(StatementPlanRenderer {
+        ctx: statement_context.clone().without_process_plan_info().without_statement_handles(),
+        plan: std::sync::Arc::clone(&stored),
+        catalog: catalog.clone(),
+        brief: std::sync::OnceLock::new(),
+    });
+    let plan_source = crate::PlanSource(std::sync::Arc::clone(&renderer));
+    let facts = match statement_context.cached_plan_digest() {
         Some(cached) => cached
-            .get_or_init(|| normalize_flat_plan(statement_context, physical, catalog))
+            .get_or_init(|| plan_facts(statement_context, physical, catalog))
             .clone(),
-        None => normalize_flat_plan(statement_context, physical, catalog),
+        None => plan_facts(statement_context, physical, catalog),
     };
     let fast_candidate = match physical {
         PhysicalPlan::Projection(projection) => {
@@ -305,36 +349,44 @@ fn process_plan_info_over(
         }
         _ => physical,
     };
+    let runtime_stats_coll = statement_context
+        .executor_runtime_stats_source()
+        .map(|source| crate::StoredPlan::new(std::sync::Arc::new(std::sync::Arc::clone(source))));
     let mut info = crate::ProcessPlanInfo {
         // The process list reads the brief binary plan while the statement
-        // runs (Go `SetProcessInfo` before `ExecStmt.Exec`).
-        brief_binary_plan: if with_brief {
-            brief_binary_plan(statement_context, physical, catalog)
+        // runs (Go `SetProcessInfo` encodes it before `ExecStmt.Exec`). It
+        // is rendered when first read, from a context without runtime
+        // statistics: what Go encodes before any executor ran. A physical
+        // plan always has a root, so the encoding is never empty.
+        // Go `GetBriefBinaryPlan`: none for a statement that reads a masked
+        // column, whose plan holds original values.
+        // Its own renderer over a context without runtime statistics: the
+        // process list keeps this text until the next statement publishes,
+        // and a renderer over the statement's own (pooled) context would keep
+        // the session from reusing that context.
+        brief_binary_plan: if with_brief && !statement_context.reads_masked_column() {
+            tidb_stmtctx::process_plan::BriefPlan::pending(tidb_stmtctx::BriefPlanSource::new(
+                std::sync::Arc::new(StatementPlanRenderer {
+                    ctx: statement_context
+                        .clone()
+                        .without_process_plan_info()
+                        .without_statement_handles()
+                        .with_executor_runtime_stats_source(None),
+                    plan: std::sync::Arc::clone(&stored),
+                    catalog: catalog.clone(),
+                    brief: std::sync::OnceLock::new(),
+                }),
+                false,
+            ))
         } else {
-            String::new()
+            Default::default()
         },
-        brief_plan_source: with_brief.then(|| {
-            let ctx = statement_context.clone().without_process_plan_info();
-            let catalog = catalog.clone();
-            let plan = std::sync::Arc::clone(&stored);
-            tidb_stmtctx::BriefPlanSource(std::sync::Arc::new(move || {
-                brief_binary_plan(&ctx, &plan, &catalog)
-            }))
-        }),
-        normalized_plan,
-        plan_digest,
-        plan_hints: Some({
-            let block_as_names = statement_context.block_as_names();
-            let catalog = catalog.clone();
-            let plan = std::sync::Arc::clone(&stored);
-            tidb_stmtctx::PlanHintsSource(std::sync::Arc::new(move || {
-                tidb_planner::plan_hint::gen_hints_from_physical_plan(
-                    &plan,
-                    &CatalogHints(&catalog),
-                    &block_as_names,
-                )
-            }))
-        }),
+        brief_plan_source: with_brief
+            .then(|| tidb_stmtctx::BriefPlanSource::new(std::sync::Arc::clone(&renderer), true)),
+        normalized_plan: facts.normalized_plan,
+        plan_digest: facts.plan_digest,
+        table_ids: facts.table_ids,
+        index_names: facts.index_names,
         is_fast_plan: matches!(
             fast_candidate,
             PhysicalPlan::PointGet(_) | PhysicalPlan::TableDual(_)
@@ -343,30 +395,70 @@ fn process_plan_info_over(
         // its process info publishes no plan.
         stmt_plan: Some(crate::StoredPlan::new(std::sync::Arc::clone(&stored))),
         plan: with_brief.then(|| crate::StoredPlan::new(std::sync::Arc::clone(&stored))),
-        // Go `SetProcessInfo`'s `RuntimeStatsColl: sc.RuntimeStatsColl`.
-        runtime_stats_coll: statement_context
-            .executor_runtime_stats_source()
-            .filter(|_| with_brief)
-            .map(|source| crate::StoredPlan::new(std::sync::Arc::new(std::sync::Arc::clone(source)))),
-        stmt_runtime_stats_coll: statement_context
-            .executor_runtime_stats_source()
-            .map(|source| crate::StoredPlan::new(std::sync::Arc::new(std::sync::Arc::clone(source)))),
+        // Go `SetProcessInfo`'s `RuntimeStatsColl: sc.RuntimeStatsColl`: the
+        // one collection, stored once and shared by both readers.
+        runtime_stats_coll: runtime_stats_coll.clone().filter(|_| with_brief),
+        stmt_runtime_stats_coll: runtime_stats_coll,
         statement_memory: Some(crate::StoredPlan::new(std::sync::Arc::new(statement_context.statement_memory()))),
         plan_source: Some(plan_source),
         in_execute: statement_context.in_execute(),
         ..crate::ProcessPlanInfo::default()
     };
-    collect_executor_process_fields(
-        physical,
-        catalog,
-        &mut info.table_ids,
-        &mut info.index_names,
-    );
-    collect_stats_info(physical, statement_context, catalog, &mut info.stats_info);
+    // Go `SetProcessInfo`: `RedactPlanValues`, and `PlanExplainRows =
+    // GetExplainRowsForPlan(p)` -- the row format rendered by this session,
+    // whose plan rendering redacts the values (`PlanRedactLog`).
+    if with_brief && statement_context.reads_masked_column() {
+        info.redact_plan_values = true;
+        let ctx = statement_context
+            .clone()
+            .without_process_plan_info()
+            .with_executor_runtime_stats_source(None);
+        info.plan_explain_rows = explain_connection_plan(physical, catalog, &ctx, ExplainFormat::Row)
+            .ok()
+            .map(|(_, rows)| {
+                std::sync::Arc::new(
+                    rows.iter()
+                        .map(|row| {
+                            row.iter()
+                                .map(|value| match value {
+                                    Datum::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+                                    Datum::Null => String::new(),
+                                    other => format!("{other:?}"),
+                                })
+                                .collect()
+                        })
+                        .collect(),
+                )
+            });
+    }
+    // Go evaluates `StatsInfo(info.Plan)` on the process row's plan, which
+    // a binary EXECUTE does not publish (`currentPlan` nil): only a row with
+    // its own plan reads its tables' statistics.
+    if with_brief {
+        collect_stats_info(physical, statement_context, catalog, &mut info.stats_info);
+    }
     info
 }
 
 
+
+/// The facts of `physical` its every execution publishes the same
+/// ([`tidb_stmtctx::process_plan::CachedPlanFacts`]).
+fn plan_facts(
+    statement_context: &crate::StmtContext,
+    physical: &PhysicalPlan,
+    catalog: &SessionExtendedInfoSchema,
+) -> tidb_stmtctx::process_plan::CachedPlanFacts {
+    let (normalized_plan, plan_digest) = normalize_flat_plan(statement_context, physical, catalog);
+    let (mut table_ids, mut index_names) = (smallvec::SmallVec::new(), smallvec::SmallVec::new());
+    collect_executor_process_fields(physical, catalog, &mut table_ids, &mut index_names);
+    tidb_stmtctx::process_plan::CachedPlanFacts {
+        normalized_plan,
+        plan_digest,
+        table_ids: tidb_stmtctx::process_plan::CachedPlanFacts::table_ids_of(&table_ids),
+        index_names: tidb_stmtctx::process_plan::CachedPlanFacts::index_names_of(index_names),
+    }
+}
 
 /// Go `ExplainExec.executeAnalyzeExec`'s `RegisterStats(targetPlan.ID(),
 /// ruRuntimeStats)`: the statement's RU, registered on the analyzed plan

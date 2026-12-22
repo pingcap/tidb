@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::Duration;
 
 use prost::Message as _;
@@ -105,7 +105,7 @@ impl SqlCpuCollector {
         let collector = Arc::clone(&self.collector);
         let updater = Arc::clone(&self.updater);
         let cancel = Arc::clone(&self.cancel);
-        self.worker = std::thread::Builder::new()
+        self.worker = tidb_goruntime::go::Builder::new()
             .name("topsql-cpu-collector".to_owned())
             .spawn(move || collect_sql_cpu_loop(collector.as_ref(), &updater, &cancel))
             .ok();

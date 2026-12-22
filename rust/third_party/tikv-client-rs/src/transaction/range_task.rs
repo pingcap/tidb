@@ -122,7 +122,13 @@ impl<PdC: PdClient, H: RangeTaskHandler> Runner<PdC, H> {
         self.failed_regions.load(Ordering::Acquire)
     }
 
+    /// Runs the task's workers (a `JoinSet` and a progress interval) inside
+    /// a runtime, whatever the caller runs on.
     pub async fn run_on_range(&self, start_key: Vec<u8>, end_key: Vec<u8>) -> Result<()> {
+        crate::go::in_task_runtime(self.run_on_range_in_runtime(start_key, end_key)).await
+    }
+
+    async fn run_on_range_in_runtime(&self, start_key: Vec<u8>, end_key: Vec<u8>) -> Result<()> {
         crate::stats::reset_range_task_completed(&self.name);
         let _metric_reset = RangeTaskMetricReset {
             name: self.name.clone(),
@@ -174,8 +180,8 @@ impl<PdC: PdClient, H: RangeTaskHandler> Runner<PdC, H> {
         }
 
         let started_at = Instant::now();
-        let mut progress_ticker = tokio::time::interval(self.stat_log_interval);
-        progress_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut progress_ticker = crate::go::interval(self.stat_log_interval);
+        progress_ticker.set_missed_tick_behavior(crate::go::MissedTick::Skip);
         // Tokio's first interval tick is immediate, unlike Go's `NewTicker`.
         progress_ticker.tick().await;
         let mut stop_producer = stop.subscribe();
@@ -452,8 +458,11 @@ mod tests {
             self.inner.map_region_to_store(region).await
         }
 
-        async fn region_for_key(&self, key: &crate::Key) -> Result<RegionWithLeader> {
-            self.inner.region_for_key(key).await
+        fn region_for_key(
+            &self,
+            key: &crate::Key,
+        ) -> impl std::future::Future<Output = Result<RegionWithLeader>> + Send {
+            self.inner.region_for_key(key)
         }
 
         async fn region_for_id(&self, id: crate::region::RegionId) -> Result<RegionWithLeader> {

@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use tidb_goruntime::sync::{Mutex, RwLock};
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use std::time::Duration;
 
 use tidb_dxf::{NodeResource, TaskBase, TASK_STATE_PAUSING, TASK_STATE_REVERTING, TASK_STATE_RUNNING};
@@ -123,7 +123,7 @@ impl Manager {
     /// loop, false)`: the loop runs again after a panic.
     fn spawn_loop(self: &Arc<Self>, name: &'static str, f: fn(&Arc<Self>)) {
         let manager = Arc::clone(self);
-        let handle = std::thread::Builder::new()
+        let handle = tidb_goruntime::go::Builder::new()
             .name(format!("dxf-executor-{name}"))
             .spawn(move || loop {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&manager))) {
@@ -466,9 +466,13 @@ impl Manager {
             ],
         );
         let manager = Arc::clone(self);
-        let handle = std::thread::Builder::new()
-            .name(format!("dxf-task-executor-{task_id}"))
-            .spawn(move || {
+        // A job runs backfill and ingest, whose TiKV import client still blocks
+        // on tokio: an OS thread until those clients run on goroutines.
+        let thread = std::thread::Builder::new()
+            .stack_size(tidb_worker_stack::WORKER_STACK_BYTES)
+            .name(format!("dxf-task-executor-{task_id}"));
+        // Joined by the manager's goroutine: the handle is goroutine-aware.
+        let handle = tidb_goruntime::proc::spawn_thread(thread, move || {
                 run_with_log(|| executor.run());
                 executor.close();
                 release_fn();

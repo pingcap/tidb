@@ -30,19 +30,29 @@ pub trait Parser {
 /// Go `parsedef.Row`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Row {
+    /// Go `RowID`: the row id of the row. as objects of this struct is reused, this RowID is
+    /// increased when reading next row.
     pub row_id: i64,
+    /// Go `Row`.
     pub row: Vec<Datum>,
+    /// Go `Length`.
     pub length: usize,
 }
 
 /// Go `mydump.Chunk`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Chunk {
+    /// Go `Offset`.
     pub offset: i64,
+    /// Go `EndOffset`.
     pub end_offset: i64,
+    /// Go `RealOffset`.
     pub real_offset: i64,
+    /// Go `Columns`.
     pub columns: Vec<String>,
+    /// Go `PrevRowIDMax`.
     pub prev_row_id_max: i64,
+    /// Go `RowIDMax`.
     pub row_id_max: i64,
 }
 

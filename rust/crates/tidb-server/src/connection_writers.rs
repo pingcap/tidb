@@ -48,7 +48,6 @@ pub(crate) fn write_affected_rows_ok<O: ConnectionPacketOutput + ?Sized>(
     status: WireStatus,
     warnings: u16,
     protocol_41: bool,
-    info: &[u8],
 ) -> Result<(), MysqlConnectionError> {
     write_affected_rows_ok_with_info(
         output,
@@ -63,7 +62,6 @@ pub(crate) fn write_affected_rows_ok<O: ConnectionPacketOutput + ?Sized>(
 }
 
 /// Writes an OK packet with the Go-compatible length-encoded info string.
-#[inline]
 fn push_lenenc_u64_buf(buf: &mut [u8], pos: &mut usize, value: u64) {
     if value < 251 {
         buf[*pos] = value as u8;
@@ -139,11 +137,11 @@ pub(crate) fn prepared_statement_id(payload: &[u8]) -> Result<u32, &'static str>
 
 pub(crate) fn prepared_parameter_column() -> ColumnInfo {
     ColumnInfo {
-        schema: String::new(),
-        table: String::new(),
-        org_table: String::new(),
-        name: "?".to_owned(),
-        org_name: String::new(),
+        schema: Default::default(),
+        table: Default::default(),
+        org_table: Default::default(),
+        name: "?".into(),
+        org_name: Default::default(),
         column_length: 20,
         charset: BINARY_DEFAULT_COLLATION_ID,
         flag: 0,
@@ -679,7 +677,7 @@ mod tests {
         if crate::isolate_process_globals() {
             return;
         }
-        let _restore = ConfigRestore(Some(get_global_config()));
+        let _restore = ConfigRestore(Some(get_global_config().into()));
         let mut config = (*get_global_config()).clone();
         config.error_message_extensions = vec![ErrorMessageExtension {
             pattern: "^Access denied$".to_owned(),

@@ -142,7 +142,7 @@ struct Job<T> {
 pub(crate) struct DbWriter {
     db_ch: Option<mpsc::Sender<Job<DbEntry>>>,
     lock_ch: Option<mpsc::Sender<Job<LockEntry>>>,
-    workers: Vec<std::thread::JoinHandle<()>>,
+    workers: Vec<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
 impl<T> std::fmt::Debug for Job<T> {
@@ -157,9 +157,8 @@ impl DbWriter {
     pub(crate) fn open(engine: Arc<RwLock<MemEngine>>, lock_store: Arc<MemStore>) -> Self {
         let (db_ch, db_rx) = mpsc::unbounded::<Job<DbEntry>>();
         let (lock_ch, lock_rx) = mpsc::unbounded::<Job<LockEntry>>();
-        let db_worker = std::thread::Builder::new()
-            .name("unistore-write-db".to_owned())
-            .spawn(move || {
+        let db_worker = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+            .name("unistore-write-db".to_owned()), move || {
                 // Go `writeDBWorker.run` / `updateBatchGroup`.
                 while let Some(mut group) = drain(&db_rx) {
                     {
@@ -174,9 +173,8 @@ impl DbWriter {
                 }
             })
             .expect("spawn the unistore db writer");
-        let lock_worker = std::thread::Builder::new()
-            .name("unistore-write-lock".to_owned())
-            .spawn(move || {
+        let lock_worker = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
+            .name("unistore-write-lock".to_owned()), move || {
                 // Go `writeLockWorker.run`: one hint over the group.
                 while let Some(group) = drain(&lock_rx) {
                     let mut results = Vec::with_capacity(group.len());

@@ -15,7 +15,7 @@
 //! Go Domain.globalConfigSyncerKeeper and its process lifetime.
 
 use std::sync::Arc;
-use std::thread::JoinHandle;
+use tidb_goruntime::proc::JoinHandle;
 use tidb_domain_globalconfigsync::{GlobalConfigStore, GlobalConfigSyncer};
 use tidb_proto::pdpb::GlobalConfigItem;
 
@@ -39,6 +39,8 @@ pub struct GlobalConfigKeeper {
 }
 
 impl GlobalConfigKeeper {
+    /// Go `Domain.globalConfigSyncerKeeper`: starts the syncer, watching PD's
+    /// global config when `pd` is a cluster.
     pub fn start(
         pd: Option<tidb_kv::driver::tikv_store::TikvStore>,
     ) -> std::io::Result<Self> {
@@ -48,7 +50,7 @@ impl GlobalConfigKeeper {
     fn with_store(pd: Option<Arc<dyn GlobalConfigStore>>) -> std::io::Result<Self> {
         let (syncer, notifications) = GlobalConfigSyncer::new(pd);
         let running = Arc::clone(&syncer);
-        let worker = std::thread::Builder::new()
+        let worker = tidb_goruntime::go::Builder::new()
             .name("global-config-syncer".into())
             .spawn(move || {
                 while let Some(item) = notifications.recv() {
@@ -68,6 +70,7 @@ impl GlobalConfigKeeper {
         })
     }
 
+    /// The syncer sessions publish their global config through.
     pub fn syncer(&self) -> Arc<GlobalConfigSyncer> {
         Arc::clone(&self.syncer)
     }

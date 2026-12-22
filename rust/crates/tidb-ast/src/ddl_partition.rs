@@ -854,10 +854,168 @@ impl crate::Visitable for AlterPartitionAction {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Repartition(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::SetAttributes {
+                partition,
+                attributes,
+            } => {
+                let _ = partition;
+                let _ = attributes;
+            }
+            Self::SetAffinityPolicy {
+                partition,
+                policy,
+                no_backslash_escapes,
+            } => {
+                let _ = partition;
+                let _ = policy;
+                let _ = no_backslash_escapes;
+            }
+            Self::SetOptions { partition, options } => {
+                for option in options.iter() {
+                    if !crate::Visitable::accept_ref(option, visitor) {
+                        return false;
+                    }
+                }
+                let _ = partition;
+                let _ = options;
+            }
+            Self::Add {
+                if_not_exists,
+                no_write_to_binlog,
+                spec,
+            } => {
+                if !crate::Visitable::accept_ref(spec, visitor) {
+                    return false;
+                }
+                let _ = if_not_exists;
+                let _ = no_write_to_binlog;
+                let _ = spec;
+            }
+            Self::Exchange {
+                partition,
+                table,
+                with_validation,
+            } => {
+                let _ = partition;
+                let _ = table;
+                let _ = with_validation;
+            }
+            Self::Drop { if_exists, names } => {
+                let _ = if_exists;
+                let _ = names;
+            }
+            Self::Reorganize {
+                no_write_to_binlog,
+                names,
+                definitions,
+            } => {
+                for value in definitions.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = no_write_to_binlog;
+                let _ = names;
+                let _ = definitions;
+            }
+            Self::Coalesce {
+                no_write_to_binlog,
+                count,
+            } => {
+                let _ = no_write_to_binlog;
+                let _ = count;
+            }
+            Self::Truncate { all, names } => {
+                let _ = all;
+                let _ = names;
+            }
+            Self::Check { all, names } => {
+                let _ = all;
+                let _ = names;
+            }
+            Self::ImportTablespace { all, names } => {
+                let _ = all;
+                let _ = names;
+            }
+            Self::DiscardTablespace { all, names } => {
+                let _ = all;
+                let _ = names;
+            }
+            Self::RemovePartitioning => {}
+            Self::FirstPartitionLessThan { expr, if_exists } => {
+                if !crate::Visitable::accept_ref(expr, visitor) {
+                    return false;
+                }
+                let _ = expr;
+                let _ = if_exists;
+            }
+            Self::LastPartitionLessThan {
+                expr,
+                no_write_to_binlog,
+            } => {
+                if !crate::Visitable::accept_ref(expr, visitor) {
+                    return false;
+                }
+                let _ = expr;
+                let _ = no_write_to_binlog;
+            }
+            Self::SplitMaxValuePartition { expr } => {
+                if !crate::Visitable::accept_ref(expr, visitor) {
+                    return false;
+                }
+                let _ = expr;
+            }
+            Self::MergeFirstPartitionLessThan { expr } => {
+                if !crate::Visitable::accept_ref(expr, visitor) {
+                    return false;
+                }
+                let _ = expr;
+            }
+            Self::Maintain {
+                operation,
+                no_write_to_binlog,
+                all,
+                names,
+            } => {
+                if !crate::Visitable::accept_ref(operation, visitor) {
+                    return false;
+                }
+                let _ = operation;
+                let _ = no_write_to_binlog;
+                let _ = all;
+                let _ = names;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for PartitionMaintenanceOp {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Rebuild => {}
+            Self::Optimize => {}
+            Self::Repair => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -882,6 +1040,26 @@ impl crate::Visitable for AddPartitionSpec {
             Self::Definitions(field_0) => {
                 for value in field_0.iter_mut() {
                     if !crate::Visitable::accept(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = field_0;
+            }
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Count(field_0) => {
+                let _ = field_0;
+            }
+            Self::Definitions(field_0) => {
+                for value in field_0.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
                         return false;
                     }
                 }
@@ -932,6 +1110,46 @@ impl crate::Visitable for PartitionMethod {
         let _ = interval;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            kind,
+            linear,
+            expr,
+            columns,
+            key_algorithm,
+            unit,
+            limit,
+            count,
+            interval,
+        } = self;
+        if !crate::Visitable::accept_ref(kind, visitor) {
+            return false;
+        }
+        if let Some(value) = expr.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if let Some(value) = interval.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        let _ = kind;
+        let _ = linear;
+        let _ = expr;
+        let _ = columns;
+        let _ = key_algorithm;
+        let _ = unit;
+        let _ = limit;
+        let _ = count;
+        let _ = interval;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for PartitionInterval {
@@ -957,6 +1175,40 @@ impl crate::Visitable for PartitionInterval {
         }
         if let Some(value) = last_range_end.as_mut() {
             if !crate::Visitable::accept(value, visitor) {
+                return false;
+            }
+        }
+        let _ = expr;
+        let _ = unit;
+        let _ = first_range_end;
+        let _ = last_range_end;
+        let _ = null_partition;
+        let _ = maxvalue_partition;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            expr,
+            unit,
+            first_range_end,
+            last_range_end,
+            null_partition,
+            maxvalue_partition,
+        } = self;
+        if !crate::Visitable::accept_ref(expr, visitor) {
+            return false;
+        }
+        if let Some(value) = first_range_end.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        if let Some(value) = last_range_end.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
                 return false;
             }
         }
@@ -1005,10 +1257,55 @@ impl crate::Visitable for TablePartitioning {
         let _ = update_indexes;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            method,
+            subpartition,
+            definitions,
+            update_indexes,
+        } = self;
+        if !crate::Visitable::accept_ref(method, visitor) {
+            return false;
+        }
+        if let Some(value) = subpartition.as_ref() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        for value in definitions.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        for value in update_indexes.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        let _ = method;
+        let _ = subpartition;
+        let _ = definitions;
+        let _ = update_indexes;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for PartitionIndexUpdate {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { name, global } = self;
+        let _ = name;
+        let _ = global;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
         if visitor.enter(self) {
             return visitor.leave(self);
         }
@@ -1049,6 +1346,36 @@ impl crate::Visitable for PartitionDefinition {
         let _ = sub_partitions;
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self {
+            name,
+            clause,
+            options,
+            sub_partitions,
+        } = self;
+        if !crate::Visitable::accept_ref(clause, visitor) {
+            return false;
+        }
+        for value in options.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        for value in sub_partitions.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
+                return false;
+            }
+        }
+        let _ = name;
+        let _ = clause;
+        let _ = options;
+        let _ = sub_partitions;
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for SubPartitionDefinition {
@@ -1059,6 +1386,21 @@ impl crate::Visitable for SubPartitionDefinition {
         let Self { name, options } = self;
         for value in options.iter_mut() {
             if !crate::Visitable::accept(value, visitor) {
+                return false;
+            }
+        }
+        let _ = name;
+        let _ = options;
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        let Self { name, options } = self;
+        for value in options.iter() {
+            if !crate::Visitable::accept_ref(value, visitor) {
                 return false;
             }
         }
@@ -1098,6 +1440,36 @@ impl crate::Visitable for PartitionDefinitionClause {
         }
         visitor.leave(self)
     }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::None => {}
+            Self::LessThan(field_0) => {
+                for value in field_0.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = field_0;
+            }
+            Self::In(field_0) => {
+                for value in field_0.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = field_0;
+            }
+            Self::Default => {}
+            Self::History { current } => {
+                let _ = current;
+            }
+        }
+        visitor.leave(self)
+    }
 }
 
 impl crate::Visitable for PartitionValue {
@@ -1115,6 +1487,31 @@ impl crate::Visitable for PartitionValue {
             Self::Tuple(field_0) => {
                 for value in field_0.iter_mut() {
                     if !crate::Visitable::accept(value, visitor) {
+                        return false;
+                    }
+                }
+                let _ = field_0;
+            }
+            Self::Default => {}
+            Self::MaxValue => {}
+        }
+        visitor.leave(self)
+    }
+
+    fn accept_ref<V: crate::VisitorRef>(&self, visitor: &mut V) -> bool {
+        if visitor.enter(self) {
+            return visitor.leave(self);
+        }
+        match self {
+            Self::Expr(field_0) => {
+                if !crate::Visitable::accept_ref(field_0, visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::Tuple(field_0) => {
+                for value in field_0.iter() {
+                    if !crate::Visitable::accept_ref(value, visitor) {
                         return false;
                     }
                 }

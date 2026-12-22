@@ -1240,7 +1240,6 @@ fn persisted_errors_keep_the_same_codes_as_direct_ddl() {
     ];
     for (error, code) in cases {
         let mut store = bootstrapped();
-        let catalog = load_info_schema(&mut store).unwrap();
         let mut job = Job::default();
         job.id = 990;
         job.type_ = ActionType::ACTION_CREATE_SCHEMA;
@@ -3399,7 +3398,7 @@ fn parsed_binary_enum_default_reaches_the_shared_normalizer_losslessly() {
         value,
         &field_type,
         &column.name,
-        &tidb_datatype::SessionTimeZone::utc(),
+        tidb_datatype::SessionTimeZone::utc_ref(),
     )
     .expect("the parsed raw member passes final strict validation");
     assert_eq!(value.sql_bytes().unwrap(), [0xff]);
@@ -3560,7 +3559,7 @@ fn cluster_create_persists_a_literal_timestamp_in_utc_from_the_session_zone() {
         .with_strict(true)
         .with_date_modes(tidb_datatype::DateModes::TIDB_DEFAULT_SQL_MODE)
         .with_time_zone(tidb_datatype::SessionTimeZone::Fixed {
-            name: "+08:00".to_owned(),
+            name: ("+08:00".to_owned()).into(),
             offset_secs: 8 * 60 * 60,
         });
     let sql = "CREATE TABLE u6.t (a TIMESTAMP DEFAULT '2020-01-02 08:00:00')";
@@ -3598,7 +3597,7 @@ fn cluster_create_folds_a_timestamp_expression_in_the_session_zone() {
 
     assert_eq!(
         stored(tidb_datatype::SessionTimeZone::Fixed {
-            name: "+02:00".to_owned(),
+            name: ("+02:00".to_owned()).into(),
             offset_secs: 2 * 60 * 60,
         }),
         b"2024-01-01 11:00:00"

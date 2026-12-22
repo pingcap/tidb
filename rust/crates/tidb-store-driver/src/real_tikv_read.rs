@@ -80,7 +80,7 @@ impl RealTiKvSessionTransportFactory for ProductionReadSessionFactory {
 
 /// Write capability re-exported so the server never depends on `tidb-kv`
 /// directly; the dependency direction stays server -> exec -> txnkv.
-use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
+use tidb_store_driver_txn::transaction::TikvStorage;
 
 /// Why the process authority could not be built.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -106,7 +106,7 @@ impl std::error::Error for ProcessAuthorityError {}
 /// The unique process authority over the node's store.
 pub struct ProductionReadProcessAuthority {
     factory: Option<Arc<ProductionReadSessionFactory>>,
-    transaction_opener: Option<RealOptimisticTransactionOpener>,
+    transaction_opener: Option<TikvStorage>,
     copr_cache: Option<CoprCache>,
     tikv_store: TikvStore,
 }
@@ -140,7 +140,7 @@ impl ProductionReadProcessAuthority {
     where
         I: IntoIterator<Item = E>,
         E: Into<String>,
-        F: FnOnce(&RealOptimisticTransactionOpener) -> Result<(), String>,
+        F: FnOnce(&TikvStorage) -> Result<(), String>,
     {
         let pd_endpoints: Vec<String> = pd_endpoints.into_iter().map(Into::into).collect();
         let security = tidb_pd_client::ClusterSecurity::plaintext();
@@ -156,7 +156,7 @@ impl ProductionReadProcessAuthority {
         startup: F,
     ) -> Result<Self, ProcessAuthorityError>
     where
-        F: FnOnce(&RealOptimisticTransactionOpener) -> Result<(), String>,
+        F: FnOnce(&TikvStorage) -> Result<(), String>,
     {
         let copr_cache = configured_coprocessor_cache(
             &tidb_config::tikvcfg::get_global_config()
@@ -171,7 +171,7 @@ impl ProductionReadProcessAuthority {
         // Go's `tikvStore.Begin` over the node's one `KVStore`: transactions
         // share its region cache, sender, lock resolver and txn safe point.
         let transaction_opener =
-            RealOptimisticTransactionOpener::from_process_capabilities(tikv_store.clone(), timeout)
+            TikvStorage::from_process_capabilities(tikv_store.clone(), timeout)
                 .map_err(|error| ProcessAuthorityError::Transport(error.to_string()))?
                 // `@@tidb_enable_async_commit` / `@@tidb_enable_1pc`, resolved once for
                 // the node exactly as `@@tidb_pessimistic_txn_fair_locking` is.
@@ -209,7 +209,7 @@ impl ProductionReadProcessAuthority {
     /// Cloneable write capability over the same store; it reconnects
     /// nothing.
     #[must_use]
-    pub fn transaction_opener(&self) -> RealOptimisticTransactionOpener {
+    pub fn transaction_opener(&self) -> TikvStorage {
         self.transaction_opener
             .as_ref()
             .expect("production process authority is closed")

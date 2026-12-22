@@ -237,7 +237,6 @@ impl RowOrder {
 }
 
 // The extra bit preserves every u64 value and gives NULL its own rank.
-#[inline]
 fn integer_rank(cells: &RawCells<'_>, row: usize, sign_bit: u64, desc: bool) -> u128 {
     let rank = if cells.is_null(row) {
         0

@@ -94,7 +94,6 @@ impl Level6 {
         (&data[self.history_start..end], start - self.history_start)
     }
 
-    #[inline]
     fn insert_long(&mut self, hash: usize, offset: i32) {
         let entry = &mut self.long[hash];
         *entry = LongEntry {
@@ -103,7 +102,6 @@ impl Level6 {
         };
     }
 
-    #[inline]
     fn insert_both(&mut self, short: usize, long: usize, pos: usize) {
         let offset = self.cursor + pos as i32;
         self.short[short] = offset;
@@ -300,22 +298,18 @@ impl Level6 {
     }
 }
 
-#[inline]
 fn load64(bytes: &[u8], index: usize) -> u64 {
     u64::from_le_bytes(bytes[index..][..8].try_into().unwrap())
 }
 
-#[inline]
 fn load32(bytes: &[u8], index: usize) -> u32 {
     u32::from_le_bytes(bytes[index..][..4].try_into().unwrap())
 }
 
-#[inline]
 fn hash_short(word: u64) -> usize {
     ((word as u32).wrapping_mul(2_654_435_761) >> (32 - TABLE_BITS)) as usize
 }
 
-#[inline]
 fn hash_long(word: u64) -> usize {
     ((word << 8).wrapping_mul(58_295_818_150_454_627) >> (64 - TABLE_BITS)) as usize
 }

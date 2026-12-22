@@ -25,10 +25,15 @@ use tidb_variable::connection_info::ConnectionInfo;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ConnEventTp {
+    /// Go `ConnConnected`.
     Connected,
+    /// Go `ConnHandshakeAccepted`.
     HandshakeAccepted,
+    /// Go `ConnHandshakeRejected`.
     HandshakeRejected,
+    /// Go `ConnReset`.
     Reset,
+    /// Go `ConnDisconnected`.
     Disconnected,
 }
 /// Go `ConnEventInfo`.
@@ -47,7 +52,9 @@ pub struct ConnEventInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum StmtEventTp {
+    /// Go `StmtError`.
     Error,
+    /// Go `StmtSuccess`.
     Success,
 }
 
@@ -85,6 +92,7 @@ pub trait StmtEventInfo {
 
 pub type ConnectionEventFunc = Arc<dyn Fn(ConnEventTp, &ConnEventInfo) + Send + Sync>;
 pub type StmtEventFunc = Arc<dyn Fn(StmtEventTp, &dyn StmtEventInfo) + Send + Sync>;
+/// Builds a connection's session handler, if the extension has one.
 pub type SessionHandlerFactory = Arc<dyn Fn() -> Option<SessionHandler> + Send + Sync>;
 /// Go `SessionHandler`: a factory constructs these callbacks for each connection.
 #[derive(Clone, Default)]

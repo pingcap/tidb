@@ -73,7 +73,7 @@ impl fmt::Display for PlanCodecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Base64(base64::DecodeError::InvalidByte(offset, _))
-            | Self::Base64(base64::DecodeError::InvalidLastSymbol(offset, _)) => {
+            | Self::Base64(base64::DecodeError::InvalidLastSymbol { offset, .. }) => {
                 write!(f, "illegal base64 data at input byte {offset}")
             }
             Self::Base64(base64::DecodeError::InvalidLength(length)) => {
@@ -268,19 +268,27 @@ pub fn compress(input: &[u8]) -> String {
     if input.is_empty() {
         return "AA==".to_owned();
     }
-    let mut encoder = SnappyEncoder::new();
-    let mut small = [0; 128];
-    if input.len() <= 64 {
-        // Snappy's maximum block length at 64 bytes fits in this buffer.
-        let n = encoder
-            .compress(input, &mut small)
-            .expect("checked Snappy capacity");
-        return STANDARD.encode_to_string(&small[..n]);
+    // The encoder owns a hash table of up to 32 KB that it allocates on
+    // creation; one per thread is reused across every plan this thread
+    // encodes.
+    thread_local! {
+        static ENCODER: std::cell::RefCell<SnappyEncoder> = std::cell::RefCell::new(SnappyEncoder::new());
     }
-    let compressed = encoder
-        .compress_vec(input)
-        .expect("a byte slice always fits a Snappy block");
-    STANDARD.encode_to_string(compressed)
+    let mut small = [0; 128];
+    ENCODER.with(|encoder| {
+        let mut encoder = encoder.borrow_mut();
+        if input.len() <= 64 {
+            // Snappy's maximum block length at 64 bytes fits in this buffer.
+            let n = encoder
+                .compress(input, &mut small)
+                .expect("checked Snappy capacity");
+            return STANDARD.encode_to_string(&small[..n]);
+        }
+        let compressed = encoder
+            .compress_vec(input)
+            .expect("a byte slice always fits a Snappy block");
+        STANDARD.encode_to_string(compressed)
+    })
 }
 
 /// Standard-base64 decodes and Snappy-decompresses a block.

@@ -20,7 +20,17 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use tokio::runtime::{Handle, Runtime};
 
-/// Parallelism captured for the fixed query runtime and cop task admission.
+/// Tokio context for APIs that start background clients. The caller
+/// polls RPCs in place and the shared netpoller drives TiKV connections.
+/// It is the goroutine runtime's one background runtime, the same one
+/// [`crate::driver::tikv_store::store_runtime`] returns: no second pool.
+pub fn execution_runtime() -> Result<&'static Runtime, String> {
+    static RUNTIME: OnceLock<Result<Arc<Runtime>, String>> = OnceLock::new();
+    RUNTIME.get_or_init(|| tidb_goruntime::proc::background_runtime().map_err(|err| err.to_string()))
+        .as_deref().map_err(Clone::clone)
+}
+
+/// Parallelism captured for cop task admission.
 /// Go stores `runtime.GOMAXPROCS(0)` in `copr.Store.numcpu` at store creation;
 /// neither a new iterator nor an RPC needs to query the OS again.
 #[must_use]
@@ -28,27 +38,10 @@ pub fn go_max_procs() -> usize {
     tidb_goruntime::proc::gomaxprocs()
 }
 
-/// The runtime for query-scaled work: one worker per available core, the
-/// way Go's `copIteratorWorker` goroutines spread over `GOMAXPROCS`. It is
-/// distinct from the transport runtime
-/// ([`crate::driver::tikv_store::process_io_runtime`]) so a TiKV response
-/// completing on a transport worker hands the coprocessor task over once (a
-/// remote wake of one parked worker) instead of racing an idle sibling for
-/// it, and the response decoding of every session does not serialise on the
-/// transport's few threads.
+/// Goroutine callers run coprocessor workers on the Go scheduler. Other
+/// callers use the same background runtime as the rest of the client.
 pub fn query_worker_runtime() -> Result<&'static Runtime, String> {
-    static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
-    RUNTIME
-        .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(go_max_procs())
-                .thread_name("tikv-query-worker")
-                .enable_all()
-                .build()
-                .map_err(|error| error.to_string())
-        })
-        .as_ref()
-        .map_err(Clone::clone)
+    execution_runtime()
 }
 
 struct ThreadWake(std::thread::Thread);

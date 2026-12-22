@@ -141,7 +141,7 @@ impl RealTiKV {
     /// Go `store` as the DDL's transactions open on it.
     pub(crate) fn transaction_opener(
         &self,
-    ) -> std::sync::Arc<tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener> {
+    ) -> std::sync::Arc<tidb_store_driver_txn::transaction::TikvStorage> {
         std::sync::Arc::new(self.authority.transaction_opener())
     }
 
@@ -285,15 +285,6 @@ impl Tk {
     pub(crate) fn check(&mut self, sql: &str, expected: &[&str]) {
         // Go Result.Check compares fmt.Sprintf("%s", row), whose cells are joined by spaces.
         let actual: Vec<String> = self.must_query(sql).iter().map(|row| row.join(" ")).collect();
-        assert_eq!(actual, expected, "{sql}");
-    }
-
-    /// Go `testkit.Result.Sort().Check(testkit.Rows(...))`.
-    #[track_caller]
-    pub(crate) fn check_sorted(&mut self, sql: &str, expected: &[&str]) {
-        let mut actual = self.must_query(sql);
-        actual.sort();
-        let actual: Vec<String> = actual.iter().map(|row| row.join(" ")).collect();
         assert_eq!(actual, expected, "{sql}");
     }
 

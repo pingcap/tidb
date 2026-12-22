@@ -56,13 +56,38 @@ impl PartialEq for StoredPlan {
 /// published without its encodings: renders `(encoded, binary)` only when a
 /// consumer (the statement summary's sample, the slow log) needs them.
 #[derive(Clone)]
-pub struct PlanSource(pub Arc<dyn Fn() -> Option<(String, String)> + Send + Sync>);
+pub struct PlanSource(pub Arc<dyn PlanRenderer>);
+
+/// One statement's plan renderings: the encodings (Go `LazyInfo`), the brief
+/// binary plan and the plan hints. The process info's lazy sources share one
+/// renderer per statement, which renders only what a reader asks for.
+pub trait PlanRenderer: Send + Sync {
+    /// The `(encoded, binary)` plans, `None` when the plan cannot be rendered.
+    fn encodings(&self) -> Option<(String, String)>;
+    /// The brief binary plan, rendered once: without runtime statistics
+    /// (what Go encodes before any executor ran) or with them (Go's
+    /// re-encoding when the statement ends), as the caller asks a renderer
+    /// that can render both.
+    fn brief(&self, with_runtime_stats: bool) -> Arc<str>;
+    /// The brief binary plan if it was rendered already.
+    fn brief_rendered(&self, with_runtime_stats: bool) -> Option<Arc<str>>;
+    /// Go `GenHintsFromFlatPlan` over the plan.
+    fn hints(&self) -> Vec<tidb_ast::Hint>;
+}
 
 impl PlanSource {
+    /// Go `GenHintsFromFlatPlan` over the plan, for the statement summary's
+    /// `PLAN_HINT` (Go `getEncodedPlan` through `LazyInfo`): rendered when
+    /// the summary samples the plan, not as every statement starts.
+    #[must_use]
+    pub fn hints(&self) -> Vec<tidb_ast::Hint> {
+        self.0.hints()
+    }
+
     /// The `(encoded, binary)` plans, empty when the plan cannot be rendered.
     #[must_use]
     pub fn render(&self) -> (String, String) {
-        (self.0)().unwrap_or_default()
+        self.0.encodings().unwrap_or_default()
     }
 }
 
@@ -82,7 +107,46 @@ impl PartialEq for PlanSource {
 /// once the statement ended: re-encodes the published plan's brief binary
 /// plan with the runtime stats and memory its execution left.
 #[derive(Clone)]
-pub struct BriefPlanSource(pub Arc<dyn Fn() -> String + Send + Sync>);
+pub struct BriefPlanSource {
+    renderer: Arc<dyn PlanRenderer>,
+    with_runtime_stats: bool,
+}
+
+impl BriefPlanSource {
+    /// `renderer`'s brief binary plan, with or without runtime statistics.
+    #[must_use]
+    pub fn new(renderer: Arc<dyn PlanRenderer>, with_runtime_stats: bool) -> Self {
+        Self { renderer, with_runtime_stats }
+    }
+
+    /// A brief plan rendered by `render`, once (tests).
+    pub fn from_fn(render: impl Fn() -> String + Send + Sync + 'static) -> Self {
+        struct Fn<F>(F, std::sync::OnceLock<Arc<str>>);
+        impl<F: std::ops::Fn() -> String + Send + Sync> PlanRenderer for Fn<F> {
+            fn encodings(&self) -> Option<(String, String)> {
+                None
+            }
+            fn brief(&self, _: bool) -> Arc<str> {
+                Arc::clone(self.1.get_or_init(|| (self.0)().into()))
+            }
+            fn brief_rendered(&self, _: bool) -> Option<Arc<str>> {
+                self.1.get().cloned()
+            }
+            fn hints(&self) -> Vec<tidb_ast::Hint> {
+                Vec::new()
+            }
+        }
+        Self::new(Arc::new(Fn(render, std::sync::OnceLock::new())), false)
+    }
+
+    fn render(&self) -> Arc<str> {
+        self.renderer.brief(self.with_runtime_stats)
+    }
+
+    fn rendered(&self) -> Option<Arc<str>> {
+        self.renderer.brief_rendered(self.with_runtime_stats)
+    }
+}
 
 impl std::fmt::Debug for BriefPlanSource {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -92,38 +156,210 @@ impl std::fmt::Debug for BriefPlanSource {
 
 impl PartialEq for BriefPlanSource {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.renderer, &other.renderer) && self.with_runtime_stats == other.with_runtime_stats
     }
 }
 
-/// Go `GenHintsFromFlatPlan` over a statement's retained plan, run when the
-/// statement summary samples the plan (Go `getEncodedPlan` through
-/// `LazyInfo`), not as every statement starts.
-#[derive(Clone)]
-pub struct PlanHintsSource(pub Arc<dyn Fn() -> Vec<tidb_ast::Hint> + Send + Sync>);
+/// Go `ProcessInfo.BriefBinaryPlan`: the encoded text, or -- for the
+/// re-encoding Go's `SetProcessInfo(..., ComSleep, ...)` makes when a
+/// statement ends -- the render itself, run (once) by the first reader. A
+/// finished statement's plan and runtime stats no longer change, so the text
+/// a reader gets is the one Go stored.
+#[derive(Clone, Default)]
+pub struct BriefPlan(BriefPlanState);
 
-impl std::fmt::Debug for PlanHintsSource {
+#[derive(Clone, Default)]
+enum BriefPlanState {
+    #[default]
+    Empty,
+    Text(Arc<str>),
+    Pending(BriefPlanSource),
+}
+
+impl BriefPlan {
+    /// The encoded text.
+    #[must_use]
+    pub fn text(text: String) -> Self {
+        if text.is_empty() {
+            return Self::default();
+        }
+        Self(BriefPlanState::Text(text.into()))
+    }
+
+    /// The text `source` encodes, rendered when first read. `source` must
+    /// encode a non-empty text: [`Self::is_empty`] never renders it.
+    #[must_use]
+    pub fn pending(source: BriefPlanSource) -> Self {
+        Self(BriefPlanState::Pending(source))
+    }
+
+    /// The re-encoding `source` makes when first read, replacing `self`
+    /// (the text published when the statement started). Both encode the
+    /// same plan -- the runtime stats only add to it -- so an empty start
+    /// text stays empty, and a pending one is non-empty without rendering:
+    /// [`Self::is_empty`] never encodes (callers ask it under the process
+    /// plan lock).
+    #[must_use]
+    pub fn re_encoded(&self, source: BriefPlanSource) -> Self {
+        if self.is_empty() {
+            return Self::default();
+        }
+        Self(BriefPlanState::Pending(source))
+    }
+
+    /// The encoded text, rendering a pending one now (call it outside any
+    /// lock its owner shares with the statement).
+    #[must_use]
+    pub fn get(&self) -> Arc<str> {
+        match &self.0 {
+            BriefPlanState::Empty => Arc::from(""),
+            BriefPlanState::Text(text) => Arc::clone(text),
+            BriefPlanState::Pending(pending) => pending.render(),
+        }
+    }
+
+    /// Whether the encoded text is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        match &self.0 {
+            BriefPlanState::Empty => true,
+            BriefPlanState::Text(text) => text.is_empty(),
+            BriefPlanState::Pending(pending) => pending.rendered().is_some_and(|text| text.is_empty()),
+        }
+    }
+}
+
+impl std::fmt::Debug for BriefPlan {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("PlanHintsSource")
+        match &self.0 {
+            BriefPlanState::Pending(pending) if pending.rendered().is_none() => formatter.write_str("BriefPlan(pending)"),
+            _ => formatter.debug_tuple("BriefPlan").field(&self.get()).finish(),
+        }
     }
 }
 
-impl PartialEq for PlanHintsSource {
+impl PartialEq for BriefPlan {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        self.get() == other.get()
+    }
+}
+
+impl PartialEq<&str> for BriefPlan {
+    fn eq(&self, other: &&str) -> bool {
+        &*self.get() == *other
+    }
+}
+
+/// Go `StatementContext.GetUsedStatsInfo(false)` as the slow log reads it
+/// after the statement ran: the statement's own map, shared rather than
+/// copied when the process info is published (only a slow statement's log
+/// reads it).
+#[derive(Clone, Default)]
+pub struct UsedStatsSource(
+    Option<std::sync::Arc<tidb_goruntime::sync::Mutex<BTreeMap<i64, crate::used_stats::SharedUsedStatsInfo>>>>,
+);
+
+impl UsedStatsSource {
+    /// The statement's used-statistics map.
+    #[must_use]
+    pub fn new(
+        map: std::sync::Arc<tidb_goruntime::sync::Mutex<BTreeMap<i64, crate::used_stats::SharedUsedStatsInfo>>>,
+    ) -> Self {
+        Self(Some(map))
+    }
+
+    /// The entries as they stand, keyed by physical table id.
+    #[must_use]
+    pub fn snapshot(&self) -> BTreeMap<i64, crate::used_stats::UsedStatsInfoForTable> {
+        let Some(map) = &self.0 else {
+            return BTreeMap::new();
+        };
+        map.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(id, entry)| (*id, entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()))
+            .collect()
+    }
+}
+
+impl std::fmt::Debug for UsedStatsSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.snapshot().fmt(formatter)
+    }
+}
+
+impl PartialEq for UsedStatsSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.snapshot() == other.snapshot()
+    }
+}
+
+/// What every execution of a cached plan publishes the same: Go
+/// `GetPlanDigest`'s normalized text and digest, and `StmtCtx.TableIDs` and
+/// `IndexNames`, which depend only on the physical plan and the schema the
+/// plan was built against (a schema change replans). The plan's first
+/// execution builds them, beside the cached plan; later executions share
+/// them instead of rebuilding and copying them per statement.
+#[derive(Clone, Debug, Default)]
+pub struct CachedPlanFacts {
+    /// Go `GetPlanDigest`'s normalized plan.
+    pub normalized_plan: Arc<str>,
+    /// The plan digest.
+    pub plan_digest: Arc<str>,
+    /// Go `StmtCtx.TableIDs`.
+    pub table_ids: Arc<[i64]>,
+    /// Go `StmtCtx.IndexNames`.
+    pub index_names: Arc<[String]>,
+}
+
+impl CachedPlanFacts {
+    /// `ids` shared, in one allocation; an empty list is the one shared
+    /// empty slice, so a plan that reads no table by ID allocates nothing.
+    #[must_use]
+    pub fn table_ids_of(ids: &[i64]) -> Arc<[i64]> {
+        static EMPTY: std::sync::LazyLock<Arc<[i64]>> = std::sync::LazyLock::new(|| Arc::from([]));
+        if ids.is_empty() { Arc::clone(&EMPTY) } else { Arc::from(ids) }
+    }
+
+    /// `names` moved into a shared slice allocated once at its length (no
+    /// list built first and copied); an empty list is the one shared empty
+    /// slice.
+    #[must_use]
+    pub fn index_names_of<I>(names: I) -> Arc<[String]>
+    where
+        I: IntoIterator<Item = String>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        static EMPTY: std::sync::LazyLock<Arc<[String]>> = std::sync::LazyLock::new(|| Arc::from([]));
+        let names = names.into_iter();
+        if names.len() == 0 {
+            return Arc::clone(&EMPTY);
+        }
+        tidb_hack::shared::shared_slice(names)
     }
 }
 
 /// The plan facts a statement publishes for its process-list row and its
 /// statement-summary entry.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProcessPlanInfo {
     /// Go `ProcessInfo.BriefBinaryPlan`.
-    pub brief_binary_plan: String,
+    pub brief_binary_plan: BriefPlan,
     /// Re-encodes [`Self::brief_binary_plan`] when the statement ends.
     pub brief_plan_source: Option<BriefPlanSource>,
     /// [`Self::brief_binary_plan`] of the previous statement.
-    pub previous_brief_binary_plan: String,
+    pub previous_brief_binary_plan: BriefPlan,
+    /// Go `ProcessInfo.RedactPlanValues`: the plan reads a masked column, so
+    /// it holds original values; `EXPLAIN FOR CONNECTION` shows
+    /// [`Self::plan_explain_rows`] instead of rendering it.
+    pub redact_plan_values: bool,
+    /// Go `ProcessInfo.PlanExplainRows`: the row-format rows the owning
+    /// session rendered without those values.
+    pub plan_explain_rows: Option<std::sync::Arc<Vec<Vec<String>>>>,
+    /// [`Self::redact_plan_values`] of the previous statement.
+    pub previous_redact_plan_values: bool,
+    /// [`Self::plan_explain_rows`] of the previous statement.
+    pub previous_plan_explain_rows: Option<std::sync::Arc<Vec<Vec<String>>>>,
     /// Go's `ProcessInfo.Plan` is an `Execute` plan: the statement is a text
     /// `EXECUTE`.
     pub in_execute: bool,
@@ -135,24 +371,25 @@ pub struct ProcessPlanInfo {
 
     /// Go `StatementContext.GetPlanDigest` normalized text: the select plan with
     /// constants and statistics removed (empty without a physical select plan).
-    pub normalized_plan: String,
+    pub normalized_plan: Arc<str>,
     /// Go `StatementContext.GetPlanDigest` digest: the sha256 of [`Self::normalized_plan`]
     /// in lowercase hex, empty when there is no normalized plan.
-    pub plan_digest: String,
-    /// Go `GenHintsFromFlatPlan` over the retained plan: the hints that
-    /// reproduce it, for the statement summary's `PLAN_HINT`.
-    pub plan_hints: Option<PlanHintsSource>,
+    pub plan_digest: Arc<str>,
     /// Go executor `IsFastPlan` (one optional projection over PointGet/TableDual).
     pub is_fast_plan: bool,
-    /// Go `StmtCtx.TableIDs`.
-    pub table_ids: Vec<i64>,
-    /// Go `StmtCtx.IndexNames`.
-    pub index_names: Vec<String>,
+    /// Go `StmtCtx.TableIDs` (shared with the cached plan's facts).
+    pub table_ids: Arc<[i64]>,
+    /// Go `StmtCtx.IndexNames` (shared with the cached plan's facts).
+    pub index_names: Arc<[String]>,
     /// Go `StmtCtx.IsDDLJobInQueue`: the statement's DDL job is queued and
     /// the session waits for it.
     pub is_ddl_job_in_queue: bool,
-    /// Go `physicalop.GetStatsInfo(ProcessInfo.Plan)`.
+    /// Go `physicalop.GetStatsInfo(ProcessInfo.Plan)`: empty for a row
+    /// without a plan (a binary EXECUTE's is nil).
     pub stats_info: std::collections::HashMap<String, u64>,
+    /// [`Self::stats_info`] of the last valid plan, which a row without a
+    /// plan of its own keeps ([`Self::previous_plan`]).
+    pub previous_stats_info: std::collections::HashMap<String, u64>,
     /// Go `ProcessInfo.MaxExecutionTime` as `ExecStmt.Exec` publishes it:
     /// the statement's `max_execution_time` in milliseconds, zero outside a
     /// SELECT.
@@ -191,7 +428,7 @@ pub struct ProcessPlanInfo {
     pub previous_explain: bool,
     /// Go `StatementContext.GetUsedStatsInfo(false)`: the statistics planning used,
     /// keyed by physical table id, for the slow log's `Stats`.
-    pub used_stats: BTreeMap<i64, crate::used_stats::UsedStatsInfoForTable>,
+    pub used_stats: UsedStatsSource,
     /// Go `StmtCtx.IsSyncStatsFailed`.
     pub is_sync_stats_failed: bool,
     /// Go `StmtCtx.IsTiFlash` as the planner set it (`buildDataSource`);
@@ -204,6 +441,177 @@ pub struct ProcessPlanInfo {
     /// Go `ProcessInfo.RunawayChecker`'s `CheckRuleKillAction`, set once the
     /// statement's checker is derived.
     pub runaway_rule_kill_action: Option<RunawayRuleKillAction>,
+}
+
+thread_local! {
+    // The empty shared values a default row starts with, one per thread:
+    // `Arc::<str>::default()` (and `<[T]>`) clones one process-wide static,
+    // whose count every core then writes for every statement's rows.
+    static EMPTY_TABLE_IDS: Arc<[i64]> = Arc::from(Vec::new());
+    static EMPTY_INDEX_NAMES: Arc<[String]> = Arc::from(Vec::new());
+}
+
+/// What a statement start evicts from the process row (the plans and
+/// renders of two statements back) and what a finished statement leaves
+/// (its own plan and runtime statistics): held until the connection has
+/// flushed the response, as Go's collector frees them off the request path.
+#[derive(Default)]
+pub struct EvictedPlans {
+    plans: Vec<StoredPlan>,
+    briefs: Vec<BriefPlan>,
+    explain_rows: Vec<Arc<Vec<Vec<String>>>>,
+}
+
+impl EvictedPlans {
+    /// Holds `plan` until [`Self::clear`].
+    pub fn push(&mut self, plan: Option<StoredPlan>) {
+        self.plans.extend(plan);
+    }
+
+    /// Frees everything held.
+    pub fn clear(&mut self) {
+        self.plans.clear();
+        self.briefs.clear();
+        self.explain_rows.clear();
+    }
+
+    fn push_brief(&mut self, brief: BriefPlan) {
+        if !matches!(brief.0, BriefPlanState::Empty) {
+            self.briefs.push(brief);
+        }
+    }
+}
+
+impl ProcessPlanInfo {
+    /// Go `SetProcessInfo` as a statement starts, in place: a statement
+    /// that published a plan (or an EXPLAIN marker) becomes the previous
+    /// one, a planless one keeps the last valid plan, and everything of the
+    /// current statement goes back to its default. What leaves the row goes
+    /// to `evicted`.
+    pub fn begin_statement(&mut self, evicted: &mut EvictedPlans) {
+        // Destructured so a new field cannot be left out of the reset.
+        let Self {
+            brief_binary_plan,
+            brief_plan_source,
+            previous_brief_binary_plan,
+            redact_plan_values,
+            plan_explain_rows,
+            previous_redact_plan_values,
+            previous_plan_explain_rows,
+            in_execute,
+            previous_in_execute,
+            plan_retained,
+            normalized_plan,
+            plan_digest,
+            is_fast_plan,
+            table_ids,
+            index_names,
+            is_ddl_job_in_queue,
+            stats_info,
+            previous_stats_info,
+            max_execution_time,
+            execution_started,
+            plan,
+            stmt_plan,
+            previous_plan,
+            runtime_stats_coll,
+            previous_runtime_stats_coll,
+            stmt_runtime_stats_coll,
+            statement_memory,
+            explain_marker,
+            previous_explain,
+            used_stats,
+            is_sync_stats_failed,
+            is_tiflash,
+            plan_source,
+            runaway_rule_kill_action,
+        } = self;
+        if plan.is_some() || *explain_marker {
+            evicted.push(std::mem::replace(previous_plan, plan.take()));
+            evicted.push(std::mem::replace(previous_runtime_stats_coll, runtime_stats_coll.take()));
+            *previous_explain = *explain_marker;
+            evicted.push_brief(std::mem::replace(previous_brief_binary_plan, std::mem::take(brief_binary_plan)));
+            *previous_in_execute = *in_execute;
+            *previous_redact_plan_values = *redact_plan_values;
+            evicted.explain_rows.extend(std::mem::replace(previous_plan_explain_rows, plan_explain_rows.take()));
+            std::mem::swap(previous_stats_info, stats_info);
+        }
+        evicted.push(plan.take());
+        evicted.push(runtime_stats_coll.take());
+        evicted.push(stmt_plan.take());
+        evicted.push(stmt_runtime_stats_coll.take());
+        evicted.push(statement_memory.take());
+        evicted.push_brief(std::mem::take(brief_binary_plan));
+        evicted.explain_rows.extend(plan_explain_rows.take());
+        stats_info.clear();
+        *brief_plan_source = None;
+        *redact_plan_values = false;
+        *in_execute = false;
+        *plan_retained = false;
+        if !normalized_plan.is_empty() {
+            *normalized_plan = tidb_hack::shared::empty_str();
+        }
+        if !plan_digest.is_empty() {
+            *plan_digest = tidb_hack::shared::empty_str();
+        }
+        *is_fast_plan = false;
+        if !table_ids.is_empty() {
+            *table_ids = EMPTY_TABLE_IDS.with(Arc::clone);
+        }
+        if !index_names.is_empty() {
+            *index_names = EMPTY_INDEX_NAMES.with(Arc::clone);
+        }
+        *is_ddl_job_in_queue = false;
+        *max_execution_time = 0;
+        *execution_started = None;
+        *explain_marker = false;
+        *used_stats = Default::default();
+        *is_sync_stats_failed = false;
+        *is_tiflash = false;
+        *plan_source = None;
+        *runaway_rule_kill_action = None;
+    }
+}
+
+impl Default for ProcessPlanInfo {
+    fn default() -> Self {
+        Self {
+            brief_binary_plan: Default::default(),
+            brief_plan_source: Default::default(),
+            previous_brief_binary_plan: Default::default(),
+            redact_plan_values: Default::default(),
+            plan_explain_rows: Default::default(),
+            previous_redact_plan_values: Default::default(),
+            previous_plan_explain_rows: Default::default(),
+            in_execute: Default::default(),
+            previous_in_execute: Default::default(),
+            plan_retained: Default::default(),
+            normalized_plan: tidb_hack::shared::empty_str(),
+            plan_digest: tidb_hack::shared::empty_str(),
+            is_fast_plan: Default::default(),
+            table_ids: EMPTY_TABLE_IDS.with(Arc::clone),
+            index_names: EMPTY_INDEX_NAMES.with(Arc::clone),
+            is_ddl_job_in_queue: Default::default(),
+            stats_info: Default::default(),
+            previous_stats_info: Default::default(),
+            max_execution_time: Default::default(),
+            execution_started: Default::default(),
+            plan: Default::default(),
+            stmt_plan: Default::default(),
+            previous_plan: Default::default(),
+            runtime_stats_coll: Default::default(),
+            previous_runtime_stats_coll: Default::default(),
+            stmt_runtime_stats_coll: Default::default(),
+            statement_memory: Default::default(),
+            explain_marker: Default::default(),
+            previous_explain: Default::default(),
+            used_stats: Default::default(),
+            is_sync_stats_failed: Default::default(),
+            is_tiflash: Default::default(),
+            plan_source: Default::default(),
+            runaway_rule_kill_action: Default::default(),
+        }
+    }
 }
 
 /// Go `RunawayChecker.CheckRuleKillAction` as the process list calls it: the
@@ -220,5 +628,81 @@ impl std::fmt::Debug for RunawayRuleKillAction {
 impl PartialEq for RunawayRuleKillAction {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[cfg(test)]
+mod begin_statement_tests {
+    use super::*;
+
+    fn stored(value: u64) -> (StoredPlan, std::sync::Weak<u64>) {
+        let plan = Arc::new(value);
+        let watch = Arc::downgrade(&plan);
+        (StoredPlan::new(plan), watch)
+    }
+
+    /// Go `SetProcessInfo`: a statement that published a plan becomes the
+    /// previous one (its plan, render, stats and flags), the one before it
+    /// leaves the row, and every current field returns to its default; the
+    /// evicted values live until the response is flushed.
+    #[test]
+    fn a_statement_start_rotates_a_published_plan_in_place() {
+        let mut info = ProcessPlanInfo::default();
+        let (current, current_watch) = stored(1);
+        let (older, older_watch) = stored(2);
+        let (own, own_watch) = stored(3);
+        info.plan = Some(current);
+        info.previous_plan = Some(older);
+        info.stmt_plan = Some(own);
+        info.brief_binary_plan = BriefPlan::text("brief".to_owned());
+        info.in_execute = true;
+        info.redact_plan_values = true;
+        info.plan_explain_rows = Some(Arc::new(vec![vec!["row".to_owned()]]));
+        info.stats_info.insert("t".to_owned(), 7);
+        info.previous_stats_info.insert("old".to_owned(), 1);
+        info.normalized_plan = "plan".into();
+        info.plan_digest = "digest".into();
+        info.table_ids = Arc::from(vec![5]);
+        info.execution_started = Some((std::time::Instant::now(), chrono::Utc::now()));
+        info.max_execution_time = 9;
+
+        let mut evicted = EvictedPlans::default();
+        info.begin_statement(&mut evicted);
+
+        assert_eq!(info.previous_plan.as_ref().and_then(StoredPlan::get::<u64>).as_deref(), Some(&1));
+        assert!(info.plan.is_none() && info.stmt_plan.is_none());
+        assert!(info.brief_binary_plan.is_empty() && !info.previous_brief_binary_plan.is_empty());
+        assert!(info.previous_in_execute && info.previous_redact_plan_values);
+        assert!(!info.in_execute && !info.redact_plan_values);
+        assert_eq!(info.previous_plan_explain_rows.as_deref(), Some(&vec![vec!["row".to_owned()]]));
+        assert!(info.plan_explain_rows.is_none());
+        assert_eq!(info.previous_stats_info.get("t"), Some(&7));
+        assert!(info.stats_info.is_empty());
+        assert!(info.normalized_plan.is_empty() && info.plan_digest.is_empty() && info.table_ids.is_empty());
+        assert!(info.execution_started.is_none() && info.max_execution_time == 0);
+        assert!(current_watch.upgrade().is_some());
+        assert!(older_watch.upgrade().is_some() && own_watch.upgrade().is_some(), "freed before the response");
+        evicted.clear();
+        assert!(older_watch.upgrade().is_none() && own_watch.upgrade().is_none());
+        assert!(current_watch.upgrade().is_some(), "the previous plan stays on the row");
+    }
+
+    /// A planless statement (a binary EXECUTE, a failure before planning)
+    /// keeps the last valid plan as the previous one.
+    #[test]
+    fn a_planless_statement_keeps_the_last_valid_plan() {
+        let mut info = ProcessPlanInfo::default();
+        let (older, older_watch) = stored(2);
+        info.previous_plan = Some(older);
+        info.previous_stats_info.insert("old".to_owned(), 1);
+        info.previous_in_execute = true;
+        info.stats_info.insert("t".to_owned(), 7);
+        let mut evicted = EvictedPlans::default();
+        info.begin_statement(&mut evicted);
+        evicted.clear();
+        assert!(older_watch.upgrade().is_some());
+        assert_eq!(info.previous_stats_info.get("old"), Some(&1));
+        assert!(info.previous_in_execute);
+        assert!(info.stats_info.is_empty());
     }
 }

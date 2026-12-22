@@ -35,7 +35,7 @@ fn assertion_failed_key(error: &(dyn std::error::Error + 'static)) -> Option<Vec
         .find_map(|e| e.downcast_ref::<tikv_client::error::AssertionFailedError>())
         .map(|failed| failed.assertion_failed.key.clone())
 }
-use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
+use tidb_store_driver_txn::transaction::TikvStorage;
 
 use crate::realtikv_fixture::{connect, route, send, timestamp};
 
@@ -125,7 +125,7 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
     let fixture_store = connect(&pd_address);
     let cluster_id = fixture_store.cluster_id();
     assert_ne!(cluster_id, 0);
-    let opener = RealOptimisticTransactionOpener::from_process_capabilities(
+    let opener = TikvStorage::from_process_capabilities(
         fixture_store.clone(),
         RPC_TIMEOUT,
     )
@@ -284,7 +284,6 @@ fn normal_optimistic_2pc_commits_two_regions_and_cleans_conflict() {
 
     let missing_update_key = b"c28-stage-b-missing".to_vec();
     let missing_update = opener.begin().expect("allocate missing UPDATE transaction");
-    let missing_update_start_ts = missing_update.start_ts();
     let missing_update = missing_update
         .commit_mutations(
             vec![BufferMutation::put_existing(

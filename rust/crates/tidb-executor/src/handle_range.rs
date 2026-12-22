@@ -147,8 +147,8 @@ fn materialize_open_bounds(range: &Range, unsigned: bool) -> Range {
         }
     };
     Range {
-        low_val: vec![datum(low)].into(),
-        high_val: vec![datum(high)].into(),
+        low_val: tidb_ranger::types::RangeBound::one(datum(low)),
+        high_val: tidb_ranger::types::RangeBound::one(datum(high)),
         collators: range.collators.clone(),
         low_exclude: low_exclusive,
         high_exclude: high_exclusive,
@@ -199,15 +199,6 @@ pub fn record_key_ranges(
     }
 }
 
-/// The two VALUE-ordered halves of [`record_key_ranges]: an unsigned handle
-/// whose domain wraps the int64 boundary yields `[signed_half, unsigned_half]
-/// -- each half's intervals ascend in ENCODED-key order -- while every other
-/// shape is one non-empty half. An ORDERED reader consumes the halves in list
-/// order (a descending reader reverses the pair, Go's `firstPart /
-/// `secondPart choice), because the two halves cannot form one ascending
-/// range list an ordered coprocessor request could carry. An UNORDERED reader
-/// never calls this: its single request carries Go's merged wire order,
-/// which only [`record_key_ranges] assembles.
 /// Go `TableHandleRangesToKVRanges` for a common handle
 /// (`CommonHandleRangesToKVRanges(dctx, tids, ranges)`): every physical
 /// table's record keys, encoded as Go's read path encodes them -- the session
@@ -226,6 +217,15 @@ fn common_handle_record_key_ranges(
     Ok(key_ranges)
 }
 
+/// The two VALUE-ordered halves of [`record_key_ranges]: an unsigned handle
+/// whose domain wraps the int64 boundary yields `[signed_half, unsigned_half]
+/// -- each half's intervals ascend in ENCODED-key order -- while every other
+/// shape is one non-empty half. An ORDERED reader consumes the halves in list
+/// order (a descending reader reverses the pair, Go's `firstPart /
+/// `secondPart choice), because the two halves cannot form one ascending
+/// range list an ordered coprocessor request could carry. An UNORDERED reader
+/// never calls this: its single request carries Go's merged wire order,
+/// which only [`record_key_ranges] assembles.
 pub fn record_key_range_value_halves(
     table: &TableCommon,
     ranges: &[Range],

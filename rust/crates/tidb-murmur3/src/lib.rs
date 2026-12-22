@@ -15,15 +15,15 @@
 //! Native owner of `github.com/twmb/murmur3`'s `Sum32`, the MurmurHash3 TiDB
 //! partitions rows with.
 
+// Every test binary runs on jemalloc, as the server binary does.
+#[cfg(test)]
+use tidb_jemalloc as _;
+
 /// `github.com/twmb/murmur3.Sum32`: MurmurHash3 x86 32-bit with seed 0.
 ///
 /// The executor's shuffle and the MPP exchange partition rows with it, and the
 /// assignment must agree with Go bit for bit -- a different hash silently
 /// reshuffles which worker a row lands on.
-
-// Every test binary runs on jemalloc, as the server binary does.
-#[cfg(test)]
-use tidb_jemalloc as _;
 #[must_use]
 pub fn sum32(data: &[u8]) -> u32 {
     const C1: u32 = 0xcc9e_2d51;

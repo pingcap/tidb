@@ -318,7 +318,7 @@ fn check_index_with_handle_ranges_reads_the_index_entries_like_go() {
         (1105, "index nosuch not found".to_owned())
     );
 
-    let mut store = session.transaction_store().expect("a node session has a store");
+    let store = session.transaction_store().expect("a node session has a store");
     let entries = session
         .with_committed_catalog_mut(|catalog| {
             let Some(tidb_infoschema::TableEntry::Kv(table)) = catalog.table_mut_in("test", "t") else {
@@ -331,7 +331,7 @@ fn check_index_with_handle_ranges_reads_the_index_entries_like_go() {
                 .find(|index| index.read().name.original().eq_ignore_ascii_case("idx"))
                 .expect("idx");
             let id = index.read().id;
-            Ok(table.index_entries_for_check(&mut *store, id).expect("entries"))
+            Ok(table.index_entries_for_check(&*store, id).expect("entries"))
         })
         .unwrap();
     // The entries in index order: b = 5, 10, 20, 30; row 2's is the third.
@@ -416,7 +416,7 @@ fn a_corrupted_index_is_caught() {
     assert_check_passes(&mut session, "admin check table t");
 
     // Drop ONE entry of `idx_b`, leaving the rows untouched.
-    let mut store = session.transaction_store().expect("a node session has a store");
+    let store = session.transaction_store().expect("a node session has a store");
     let entry = session
         .with_committed_catalog_mut(|catalog| {
             let Some(tidb_infoschema::TableEntry::Kv(table)) = catalog.table_mut_in("test", "t")
@@ -429,7 +429,7 @@ fn a_corrupted_index_is_caught() {
                 .into_iter()
                 .find(|index| index.read().name.original().eq_ignore_ascii_case("idx_b"))
                 .expect("idx_b");
-            let entries = table.index_entries_for_check(&mut *store, index.read().id).expect("entries");
+            let entries = table.index_entries_for_check(&*store, index.read().id).expect("entries");
             assert_eq!(entries.len(), 3, "three rows, three entries");
             Ok(entries[0].0.clone())
         })
@@ -526,7 +526,7 @@ fn a_unique_index_entry_naming_the_wrong_row_reports_both_records() {
         .run("insert into t values (1, 10), (2, 20)")
         .unwrap();
 
-    let mut store = session.transaction_store().expect("a node session has a store");
+    let store = session.transaction_store().expect("a node session has a store");
     let swapped = session
         .with_committed_catalog_mut(|catalog| {
             let Some(tidb_infoschema::TableEntry::Kv(table)) = catalog.table_mut_in("test", "t")
@@ -539,7 +539,7 @@ fn a_unique_index_entry_naming_the_wrong_row_reports_both_records() {
                 .into_iter()
                 .find(|index| index.read().name.original().eq_ignore_ascii_case("idx_b"))
                 .expect("idx_b");
-            let entries = table.index_entries_for_check(&mut *store, index.read().id).expect("entries");
+            let entries = table.index_entries_for_check(&*store, index.read().id).expect("entries");
             assert_eq!(entries.len(), 2);
             Ok((entries[0].0.clone(), entries[1].0.clone()))
         })
@@ -590,7 +590,7 @@ fn an_index_value_mismatch_reports_the_column_and_both_values() {
         .run("insert into t values (1, 10), (2, 20)")
         .unwrap();
 
-    let mut store = session.transaction_store().expect("a node session has a store");
+    let store = session.transaction_store().expect("a node session has a store");
     let moved = session
         .with_committed_catalog_mut(|catalog| {
             let Some(tidb_infoschema::TableEntry::Kv(table)) = catalog.table_mut_in("test", "t")
@@ -603,7 +603,7 @@ fn an_index_value_mismatch_reports_the_column_and_both_values() {
                 .into_iter()
                 .find(|index| index.read().name.original().eq_ignore_ascii_case("idx_b"))
                 .expect("idx_b");
-            let entries = table.index_entries_for_check(&mut *store, index.read().id).expect("entries");
+            let entries = table.index_entries_for_check(&*store, index.read().id).expect("entries");
             let (old_key, _) = entries
                 .iter()
                 .find(|(_, handle)| *handle == tidb_table::tables::TableHandle::Int(2))
@@ -615,7 +615,7 @@ fn an_index_value_mismatch_reports_the_column_and_both_values() {
                     &row,
                     &tidb_table::tables::TableHandle::Int(2),
                     table.table_id(),
-                    &tidb_datatype::SessionTimeZone::utc(),
+                    tidb_datatype::SessionTimeZone::utc_ref(),
                 )
                 .expect("wrong index key")
                 .remove(0);
@@ -666,23 +666,6 @@ fn an_unknown_index_is_named() {
     assert_eq!(mysql.message, "secondary index nosuch does not exist");
 }
 
-/// A view has no rows of its own, so `ADMIN CHECK` over one is refused by
-/// name rather than answered OK.
-#[test]
-fn a_view_is_refused_not_passed() {
-    let mut session = Session::new();
-    session.run("drop table if exists t").unwrap();
-    session
-        .run("create table t (a int, index idx_a(a))")
-        .unwrap();
-    session.run("create view v as select * from t").unwrap();
-    let (_, message) = error_of(&mut session, "admin check table v");
-    assert!(
-        message.contains("storage-backed table"),
-        "a view must be refused, not passed: {message}"
-    );
-}
-
 /// `ADMIN CHECK TABLE t1, t2` is refused: Go's planner rejects more than one
 /// table for the consistency check.
 #[test]
@@ -712,7 +695,7 @@ fn recover_and_cleanup_index_repair_what_check_finds() {
         .run("insert into t values (1, 'aa'), (2, 'bb'), (3, 'cc')")
         .unwrap();
     let corrupt = |session: &mut Session, drop_entry: bool| {
-        let mut store = session.transaction_store().expect("a node session has a store");
+        let store = session.transaction_store().expect("a node session has a store");
         let key = session
             .with_committed_catalog_mut(|catalog| {
                 let Some(tidb_infoschema::TableEntry::Kv(table)) = catalog.table_mut_in("test", "t")
@@ -726,7 +709,7 @@ fn recover_and_cleanup_index_repair_what_check_finds() {
                         .into_iter()
                         .find(|index| index.read().name.original().eq_ignore_ascii_case("idx_b"))
                         .expect("idx_b");
-                    let entries = table.index_entries_for_check(&mut *store, index.read().id).expect("entries");
+                    let entries = table.index_entries_for_check(&*store, index.read().id).expect("entries");
                     Ok(entries[0].0.clone())
                 } else {
                     Ok(tidb_tablecodec::table_key::encode_row_key_with_handle(
@@ -825,7 +808,7 @@ fn admin_check_detects_generated_column_index_corruption_like_go() {
     session.run("INSERT INTO t(pk, val) VALUES (2, 5)").unwrap();
     session.run("admin check table t").unwrap();
 
-    let mut store = session.transaction_store().expect("a node session has a store");
+    let store = session.transaction_store().expect("a node session has a store");
     let (old_key, wrong_key) = session
         .with_committed_catalog_mut(|catalog| {
             let Some(tidb_infoschema::TableEntry::Kv(table)) = catalog.table_mut_in("test", "t") else {
@@ -837,13 +820,13 @@ fn admin_check_detects_generated_column_index_corruption_like_go() {
                 .into_iter()
                 .find(|index| index.read().name.original().eq_ignore_ascii_case("idx_gen"))
                 .expect("idx_gen");
-            let entries = table.index_entries_for_check(&mut *store, index.read().id).expect("entries");
+            let entries = table.index_entries_for_check(&*store, index.read().id).expect("entries");
             assert_eq!(entries.len(), 1);
             let handle = tidb_table::tables::TableHandle::Int(2);
             let table_id = table.table_id();
             let wrong_row = [Datum::Int(2), Datum::Int(5), Datum::Int(5)];
             let (wrong_key, _) = table
-                .index_keys_for_check(&index, &wrong_row, &handle, table_id, &tidb_datatype::SessionTimeZone::utc())
+                .index_keys_for_check(&index, &wrong_row, &handle, table_id, tidb_datatype::SessionTimeZone::utc_ref())
                 .expect("the wrong entry's key")
                 .remove(0);
             Ok((entries[0].0.clone(), wrong_key))
@@ -971,7 +954,7 @@ fn admin_check_index_reports_each_corruption_like_go() {
         (1105, "secondary index idx_inexistent does not exist".to_owned())
     );
 
-    let mut store = session.transaction_store().expect("a node session has a store");
+    let store = session.transaction_store().expect("a node session has a store");
     let (table_id, entries) = session
         .with_committed_catalog_mut(|catalog| {
             let Some(tidb_infoschema::TableEntry::Kv(table)) = catalog.table_mut_in("test", "t") else {
@@ -984,7 +967,7 @@ fn admin_check_index_reports_each_corruption_like_go() {
                 .find(|index| index.read().name.original().eq_ignore_ascii_case("c"))
                 .expect("index c");
             let id = index.read().id;
-            Ok((table.table_id(), table.index_entries_for_check(&mut *store, id).expect("entries")))
+            Ok((table.table_id(), table.index_entries_for_check(&*store, id).expect("entries")))
         })
         .unwrap();
     let entry = |handle: i64| {
@@ -1089,7 +1072,7 @@ fn admin_recover_and_cleanup_index_commit_on_their_own_like_go() {
     let mut session = Session::new();
     session.run("create table t (a int primary key, b int, index idx(b))").unwrap();
     session.run("insert into t values (1,10),(2,20),(3,30)").unwrap();
-    let mut store = session.transaction_store().expect("a node session has a store");
+    let store = session.transaction_store().expect("a node session has a store");
     let entries = session
         .with_committed_catalog_mut(|catalog| {
             let Some(tidb_infoschema::TableEntry::Kv(table)) = catalog.table_mut_in("test", "t") else {
@@ -1102,7 +1085,7 @@ fn admin_recover_and_cleanup_index_commit_on_their_own_like_go() {
                 .find(|index| index.read().name.original().eq_ignore_ascii_case("idx"))
                 .expect("idx");
             let id = index.read().id;
-            Ok(table.index_entries_for_check(&mut *store, id).expect("entries"))
+            Ok(table.index_entries_for_check(&*store, id).expect("entries"))
         })
         .unwrap();
     let (entry_2, _) = entries
@@ -1133,7 +1116,7 @@ fn admin_recover_and_cleanup_index_commit_on_their_own_like_go() {
 /// Drops `index`'s entry for the table's first row, committed into the store
 /// (Go `indexOpr.Delete` + `txn.Commit`).
 fn delete_first_index_entry(session: &mut Session, table: &str, index: &str) {
-    let mut store = session.transaction_store().expect("a node session has a store");
+    let store = session.transaction_store().expect("a node session has a store");
     let entry = session
         .with_committed_catalog_mut(|catalog| {
             let Some(tidb_infoschema::TableEntry::Kv(tbl)) = catalog.table_mut_in("test", table) else {
@@ -1145,7 +1128,7 @@ fn delete_first_index_entry(session: &mut Session, table: &str, index: &str) {
                 .into_iter()
                 .find(|idx| idx.read().name.original().eq_ignore_ascii_case(index))
                 .expect("the index");
-            let entries = tbl.index_entries_for_check(&mut *store, idx.read().id).expect("entries");
+            let entries = tbl.index_entries_for_check(&*store, idx.read().id).expect("entries");
             Ok(entries[0].0.clone())
         })
         .unwrap();

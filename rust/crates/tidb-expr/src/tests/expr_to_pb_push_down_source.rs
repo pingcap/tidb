@@ -46,7 +46,7 @@ impl tidb_exprctx::Columns for MockContext {
 /// Go `genColumn`.
 fn gen_column(tp: FieldTypeCode, id: i64) -> Column {
     let mut column = Column::default();
-    column.ret_type = Some(FieldType::new(tp));
+    column.ret_type = Some(tidb_datatype::SharedFieldType::new(FieldType::new(tp)));
     column.id = id;
     column.index = id;
     column
@@ -54,7 +54,7 @@ fn gen_column(tp: FieldTypeCode, id: i64) -> Column {
 
 /// Go `column.RetType`.
 fn ret_type(column: &mut Column) -> &mut FieldType {
-    column.ret_type.as_mut().expect("genColumn sets the type")
+    column.ret_type.as_deref_mut().expect("genColumn sets the type")
 }
 
 fn col(column: &Column) -> Expression {

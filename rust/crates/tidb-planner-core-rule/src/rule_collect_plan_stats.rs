@@ -215,11 +215,6 @@ struct InterestingColumnPruner {
     kept_index_ids: HashMap<i64, HashSet<i64>>,
 }
 
-/// Recompute Go's asked-group NDVs after attaching a loaded table histogram.
-pub fn refresh_source_group_ndvs(source: &mut DataSource) {
-    refresh_source_group_ndvs_with_scale_ratio(source, tidb_planner_cardinality::derive_stats::DEF_SCALE_NDV_SKEW_RATIO);
-}
-
 /// Refresh loaded group profiles with the statement's NDV scale blend.
 pub fn refresh_source_group_ndvs_with_scale_ratio(source: &mut DataSource, ratio: f64) {
     InterestingColumnPruner::refresh_group_ndvs(source, ratio);
@@ -447,7 +442,7 @@ impl OwnedRewrite for InterestingColumnPruner {
                     }
                 }
                 down.asked_col_groups = child_groups;
-                Descend::Children(vec![down; node.children().len()])
+                Descend::Children(tidb_planner_core_operator_logicalop::fold::Downs::from_elem(down, node.children().len()))
             }
             LogicalPlan::TableScan(scan) => {
                 if let Some(source) = scan.source.as_deref_mut() {
@@ -462,7 +457,7 @@ impl OwnedRewrite for InterestingColumnPruner {
                     }
                 }
                 down.asked_col_groups = child_groups;
-                Descend::Children(vec![down; node.children().len()])
+                Descend::Children(tidb_planner_core_operator_logicalop::fold::Downs::from_elem(down, node.children().len()))
             }
             LogicalPlan::CTE(cte) => {
                 if let Some(class) = &cte.cte {
@@ -478,16 +473,16 @@ impl OwnedRewrite for InterestingColumnPruner {
                     }
                 }
                 down.asked_col_groups = child_groups;
-                Descend::Children(vec![down; node.children().len()])
+                Descend::Children(tidb_planner_core_operator_logicalop::fold::Downs::from_elem(down, node.children().len()))
             }
             _ => {
                 down.asked_col_groups = child_groups;
-                Descend::Children(vec![down; node.children().len()])
+                Descend::Children(tidb_planner_core_operator_logicalop::fold::Downs::from_elem(down, node.children().len()))
             }
         }
     }
 
-    fn ascend(&mut self, node: LogicalPlan, _children: Vec<Self::Up>) -> (LogicalPlan, Self::Up) {
+    fn ascend(&mut self, node: LogicalPlan, _children: tidb_planner_core_operator_logicalop::fold::Ups<Self::Up>) -> (LogicalPlan, Self::Up) {
         (node, ())
     }
 }
@@ -826,7 +821,6 @@ fn collect_column_stats_usage_with_options(
 mod tests {
     use std::cell::{Cell, RefCell};
 
-    use tidb_ast::CiString;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_expr::column::Column;
     use tidb_expr::expression::{Expression, ScalarFunction};
@@ -918,7 +912,7 @@ mod tests {
             }
             source.base.base.set_schema(Some(schema));
         }
-        LogicalPlan::DataSource(source)
+        LogicalPlan::DataSource(Box::new(source))
     }
 
     fn item(table_id: i64, id: i64) -> TableItemID {
@@ -938,16 +932,16 @@ mod tests {
         };
         source.pushed_down_conds = vec![Expression::ScalarFunction(eq(1, 1))];
 
-        let mut projection = LogicalPlan::Projection(LogicalProjection {
+        let mut projection = LogicalPlan::Projection(Box::new(LogicalProjection {
             base: base(2, LogicalProjection::TYPE, &[10]),
             exprs: vec![Expression::Column(column(2))],
             ..LogicalProjection::default()
-        });
+        }));
         projection.set_children(vec![child]);
-        let mut selection = LogicalPlan::Selection(LogicalSelection::new(
+        let mut selection = LogicalPlan::Selection(Box::new(LogicalSelection::new(
             base(3, LogicalSelection::TYPE, &[10]),
             vec![Expression::ScalarFunction(eq(10, 10))],
-        ));
+        )));
         selection.set_children(vec![projection]);
 
         let (_, usage) = collect_column_stats_usage(selection, -1);
@@ -961,11 +955,11 @@ mod tests {
     fn join_conditions_request_metadata_from_both_tables() {
         let left = source(1, 7, &[(11, 1)]);
         let right = source(2, 8, &[(21, 2)]);
-        let mut join = LogicalPlan::Join(LogicalJoin {
+        let mut join = LogicalPlan::Join(Box::new(LogicalJoin {
             base: base(3, LogicalJoin::TYPE, &[1, 2]),
             equal_conditions: vec![eq(1, 2)],
             ..LogicalJoin::default()
-        });
+        }));
         join.set_children(vec![left, right]);
 
         let (_, usage) = collect_column_stats_usage(join, -1);
@@ -978,11 +972,11 @@ mod tests {
     fn join_column_groups_reach_each_data_source_when_index_pruning_is_disabled() {
         let left = source(1, 7, &[(11, 1), (12, 2)]);
         let right = source(2, 8, &[(21, 3), (22, 4)]);
-        let mut join = LogicalPlan::Join(LogicalJoin {
+        let mut join = LogicalPlan::Join(Box::new(LogicalJoin {
             base: base(3, LogicalJoin::TYPE, &[1, 2, 3, 4]),
             equal_conditions: vec![eq(1, 3), eq(2, 4)],
             ..LogicalJoin::default()
-        });
+        }));
         join.set_children(vec![left, right]);
 
         let allocator = PlanIdAllocator::new();
@@ -1038,11 +1032,11 @@ mod tests {
         };
         system_source.db_name = "mysql".to_owned();
         let ordinary = source(2, 8, &[(21, 3), (22, 4)]);
-        let mut join = LogicalPlan::Join(LogicalJoin {
+        let mut join = LogicalPlan::Join(Box::new(LogicalJoin {
             base: base(3, LogicalJoin::TYPE, &[1, 2, 3, 4]),
             equal_conditions: vec![eq(1, 3), eq(2, 4)],
             ..LogicalJoin::default()
-        });
+        }));
         join.set_children(vec![system, ordinary]);
 
         let (plan, _) = collect_column_stats_usage(join, -1);

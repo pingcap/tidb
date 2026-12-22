@@ -152,16 +152,15 @@ pub fn bound_parameter_values(
 ) -> Result<Option<std::sync::Arc<[Datum]>>, DriverError> {
     let mut values = Vec::new();
     walk_markers(stmt, &mut |expr| {
-        let tidb_ast::Expr::ParamMarker { order, value, .. } = expr else {
+        let tidb_ast::Expr::ParamMarker { order, state, .. } = expr else {
             unreachable!()
         };
         if values.len() <= *order {
             values.resize_with(*order + 1, || None);
         }
-        values[*order] = value
-            .as_ref()
-            .and_then(|value| value.downcast_ref::<Datum>())
-            .cloned();
+        values[*order] = state.read(|state| {
+            state.value.as_ref().and_then(|value| value.downcast_ref::<Datum>()).cloned()
+        });
     });
     if values.is_empty() {
         return Ok(None);
@@ -175,9 +174,9 @@ pub fn bound_parameter_values(
         ))
 }
 
-/// Rebinds markers on the complete statement retained by a cached DML root.
-/// SELECT and DML cache entries use this same complete-statement operation;
-/// marker nodes remain present so their physical roots can rebuild
+/// Binds markers on a statement bound once, by walking it. A statement
+/// every execution binds again keeps its markers in a [`PlanCacheParams`]
+/// instead; marker nodes remain present so their physical roots can rebuild
 /// parameter-derived ranges on every execution.
 pub fn bind_prepared_statement_in_place(
     stmt: &mut Stmt,
@@ -212,19 +211,12 @@ fn install_marker_values<T: tidb_ast::Visitable>(
 ) -> Result<(), DriverError> {
     let mut failure = None;
     walk_markers(node, &mut |expr| {
-        let tidb_ast::Expr::ParamMarker {
-            order,
-            in_execute,
-            value,
-            ..
-        } = expr
-        else {
+        let tidb_ast::Expr::ParamMarker { order, state, .. } = expr else {
             return;
         };
         match values.get(*order) {
             Some(parameter) => {
-                *value = Some(tidb_ast::ParamValue::new(parameter.clone()));
-                *in_execute = true;
+                state.write(|state| set_marker_value(state, parameter));
                 *bound += 1;
             }
             None => {
@@ -237,6 +229,80 @@ fn install_marker_values<T: tidb_ast::Visitable>(
     match failure {
         Some(error) => Err(error),
         None => Ok(()),
+    }
+}
+
+/// Go `SetParameterValuesIntoSCtx` for one marker: `param.Datum = val` (the
+/// marker's own value, set in place unless a plan still holds the previous
+/// one) and `param.InExecute = true`.
+fn set_marker_value(state: &mut tidb_ast::ParamState, parameter: &Datum) {
+    match state.value.as_mut().and_then(tidb_ast::ParamValue::downcast_mut::<Datum>) {
+        Some(datum) => datum.clone_from(parameter),
+        None => state.value = Some(tidb_ast::ParamValue::new(parameter.clone())),
+    }
+    state.in_execute = true;
+}
+
+/// Go `PlanCacheStmt.Params`: a statement's parameter markers in marker
+/// order, which `SetParameterValuesIntoSCtx` sets for each execution
+/// without walking the statement.
+///
+/// The table is collected once from the tree that every execution binds
+/// again ([`Self::collect`]) and shares each marker's state with it. A copy
+/// of that tree owns its markers' states (a clone never shares them), so a
+/// holder that copies a tree collects a table from its own copy.
+#[derive(Debug, Default)]
+pub struct PlanCacheParams(Vec<(usize, tidb_ast::ParamCell)>);
+
+impl PlanCacheParams {
+    /// Go `ParamMarkerExtractor` over `stmt`, its markers sorted by order:
+    /// the one walk; each marker's state is shared with the table from now
+    /// on.
+    #[must_use]
+    pub fn collect(stmt: &mut Stmt) -> Self {
+        let mut params = Vec::new();
+        walk_markers(stmt, &mut |expr| {
+            if let tidb_ast::Expr::ParamMarker { order, state, .. } = expr {
+                params.push((*order, state.share()));
+            }
+        });
+        params.sort_by_key(|(order, _)| *order);
+        Self(params)
+    }
+
+    /// Go `SetParameterValuesIntoSCtx`: each marker takes this execution's
+    /// value, with [`bind_prepared_statement_in_place`]'s outcome (a value
+    /// count that does not match the markers is 8112).
+    ///
+    /// # Errors
+    ///
+    /// 8112 when `values` does not match the markers.
+    pub fn bind(&self, values: &[Datum]) -> Result<(), DriverError> {
+        let mut failure = None;
+        let mut bound = 0usize;
+        for (order, cell) in &self.0 {
+            debug_assert!(std::sync::Arc::strong_count(cell) > 1, "a marker table outlived its statement");
+            match values.get(*order) {
+                Some(parameter) => {
+                    set_marker_value(&mut cell.write(), parameter);
+                    bound += 1;
+                }
+                None => {
+                    failure = Some(DriverError::from(
+                        tidb_plannererrors::ERR_WRONG_PARAM_COUNT.gen_with_stack_by_args(&[]),
+                    ));
+                }
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        if bound != values.len() {
+            return Err(DriverError::from(
+                tidb_plannererrors::ERR_WRONG_PARAM_COUNT.gen_with_stack_by_args(&[]),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -260,8 +326,24 @@ pub fn parsed_parameter_count(stmt: &Stmt) -> usize {
     counted
 }
 
+#[cfg(any(test, feature = "test-util"))]
+thread_local! {
+    static MARKER_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many statements this thread walked for their parameter markers (a
+/// statement every execution binds again is walked once, not at every
+/// execution). A test hook: production builds keep no count.
+#[cfg(any(test, feature = "test-util"))]
+#[must_use]
+pub fn marker_walks() -> u64 {
+    MARKER_WALKS.with(std::cell::Cell::get)
+}
+
 /// Walks a statement's expressions, applying `visit` to every marker.
 fn walk_markers<T: tidb_ast::Visitable>(node: &mut T, visit: &mut dyn FnMut(&mut tidb_ast::Expr)) {
+    #[cfg(any(test, feature = "test-util"))]
+    MARKER_WALKS.with(|walks| walks.set(walks.get() + 1));
     struct MarkerVisitor<'a> {
         visit: &'a mut dyn FnMut(&mut tidb_ast::Expr),
     }
@@ -349,6 +431,44 @@ mod tests {
             let checked = super::check_bind(&orders, &values).map_err(|error| format!("{error:?}"));
             let bound = super::bind_statement(stmt.clone(), &values).map(|_| ()).map_err(|error| format!("{error:?}"));
             assert_eq!(checked, bound, "{values:?}");
+        }
+    }
+
+    /// Go `PlanCacheStmt.Params` points at one statement's markers. A copy
+    /// of a statement owns its markers' values: two copies with tables of
+    /// their own keep the values each was bound with, a copy taken after a
+    /// bind keeps that bind's values when the original is bound again, and
+    /// a table binds with no walk, failing as a walk's bind does.
+    #[test]
+    fn copies_of_a_bound_statement_keep_their_own_values() {
+        let values_of = |stmt: &mut tidb_ast::Stmt| super::bound_parameter_values(stmt).unwrap().unwrap().to_vec();
+        let ints = |values: [i64; 4]| values.map(Datum::Int).to_vec();
+        let mut first =
+            tidb_parser::parse("SELECT c FROM t WHERE id = ? AND k IN (?, (SELECT ? FROM u)) LIMIT ?").unwrap();
+        let first_params = super::PlanCacheParams::collect(&mut first);
+        let mut second = first.clone();
+        let second_params = super::PlanCacheParams::collect(&mut second);
+        let walks = super::marker_walks();
+        first_params.bind(&ints([1, 2, 3, 4])).unwrap();
+        second_params.bind(&ints([5, 6, 7, 8])).unwrap();
+        let mut copy = first.clone();
+        first_params.bind(&ints([9, 10, 11, 12])).unwrap();
+        assert_eq!(super::marker_walks(), walks, "a table binds without walking its statement");
+        assert_eq!(values_of(&mut first), ints([9, 10, 11, 12]));
+        assert_eq!(values_of(&mut second), ints([5, 6, 7, 8]));
+        assert_eq!(values_of(&mut copy), ints([1, 2, 3, 4]));
+        let mut rebound = first.clone();
+        super::bind_prepared_statement_in_place(&mut rebound, &ints([1, 2, 3, 4])).unwrap();
+        assert_eq!(copy, rebound, "markers compare by value");
+        assert_ne!(copy, first);
+        let copy_params = super::PlanCacheParams::collect(&mut copy);
+        copy_params.bind(&ints([13, 14, 15, 16])).unwrap();
+        assert_eq!(values_of(&mut copy), ints([13, 14, 15, 16]));
+        assert_eq!(values_of(&mut first), ints([9, 10, 11, 12]));
+        for values in [ints([1, 2, 3, 4])[..2].to_vec(), [ints([1, 2, 3, 4]), vec![Datum::Int(5)]].concat()] {
+            let walked = super::bind_prepared_statement_in_place(&mut first.clone(), &values).map_err(|error| format!("{error:?}"));
+            assert!(walked.is_err(), "{values:?}");
+            assert_eq!(first_params.bind(&values).map_err(|error| format!("{error:?}")), walked, "{values:?}");
         }
     }
 
@@ -471,6 +591,9 @@ mod tests {
 #[derive(Debug)]
 pub struct CachedPlan {
     statement: tidb_ast::Stmt,
+    /// [`Self::statement`]'s markers, once a bind collected them: every
+    /// later bind of this copy sets them through it.
+    params: Option<PlanCacheParams>,
     /// Shared with the process list of the execution that ran it; the next
     /// execution rebuilds it in place, copying it only if that execution's
     /// tree is still read ([`PhysicalPlan::make_unique`]).
@@ -478,7 +601,7 @@ pub struct CachedPlan {
     generation: u64,
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest`, shared by every
     /// execution of this entry.
-    digest: std::sync::Arc<std::sync::OnceLock<(String, String)>>,
+    digest: std::sync::Arc<std::sync::OnceLock<tidb_stmtctx::process_plan::CachedPlanFacts>>,
     /// Go `PlanCacheStmt.PointGet.ColumnInfos`: the result's column
     /// descriptions as the connection writes them, kept by the first
     /// execution and reused by every later one of this entry. A new plan
@@ -489,36 +612,48 @@ pub struct CachedPlan {
     /// preprocesses a prepared statement once, and again only when the
     /// schema changed). A new plan starts empty.
     preprocessed: std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>,
+    /// Go `PlanCacheValue.maskingPolicyChecks`: the planning statement's
+    /// `StmtCtx.MaskingPolicyChecks`, checked again by each reuse.
+    masking_policy_checks: std::sync::Arc<[tidb_stmtctx::masking_diagnostics::MaskingPolicyCheck]>,
 }
 
 impl CachedPlan {
+    /// Go `NewPlanCacheValue`'s `slices.Clone(StmtCtx.MaskingPolicyChecks)`.
+    #[must_use]
+    pub fn with_masking_policy_checks(
+        mut self,
+        checks: Vec<tidb_stmtctx::masking_diagnostics::MaskingPolicyCheck>,
+    ) -> Self {
+        self.masking_policy_checks = checks.into();
+        self
+    }
+
     /// An entry `generateNewPlan` just planned, not yet rebuilt.
     #[must_use]
     pub fn new(statement: tidb_ast::Stmt, physical: PhysicalPlan) -> Self {
         Self {
             statement,
+            params: None,
             physical: std::sync::Arc::new(physical),
             generation: 0,
             digest: std::sync::Arc::default(),
             column_infos: std::sync::Arc::default(),
             preprocessed: std::sync::Arc::default(),
+            masking_policy_checks: std::sync::Arc::from([]),
         }
-    }
-
-    /// The cached plan itself.
-    pub fn physical_mut(&mut self) -> &mut PhysicalPlan {
-        PhysicalPlan::make_unique(&mut self.physical)
     }
 
     /// A copy an execution owns, sharing the entry's digest.
     pub fn clone_for_execution(&self) -> Self {
         Self {
             statement: self.statement.clone(),
+            params: None,
             physical: std::sync::Arc::new(self.physical.deep_clone()),
             generation: self.generation,
             digest: std::sync::Arc::clone(&self.digest),
             column_infos: std::sync::Arc::clone(&self.column_infos),
             preprocessed: std::sync::Arc::clone(&self.preprocessed),
+            masking_policy_checks: std::sync::Arc::clone(&self.masking_policy_checks),
         }
     }
 
@@ -538,7 +673,9 @@ impl CachedPlan {
         values: &[tidb_datatype::Datum],
         ctx: Option<&StmtContext>,
     ) -> Result<u64, crate::plan_cache_rebuild::CachedPlanBindFailure> {
-        bind_prepared_statement_in_place(&mut self.statement, values)
+        self.params
+            .get_or_insert_with(|| PlanCacheParams::collect(&mut self.statement))
+            .bind(values)
             .map_err(|_| crate::plan_cache_rebuild::CachedPlanBindFailure::unbound())?;
         // Rebuild through the current execute parameters, never the datum
         // cached when the marker-bearing expression was first planned.
@@ -576,7 +713,7 @@ impl CachedPlan {
     }
 
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest`, once computed.
-    pub fn digest(&self) -> std::sync::Arc<std::sync::OnceLock<(String, String)>> {
+    pub fn digest(&self) -> std::sync::Arc<std::sync::OnceLock<tidb_stmtctx::process_plan::CachedPlanFacts>> {
         std::sync::Arc::clone(&self.digest)
     }
 
@@ -608,11 +745,13 @@ pub fn cached_query_plan(
     Ok(Some((
         CachedPlan {
             statement: tidb_ast::Stmt::Query(tidb_ast::NodeBox::new(query.clone())),
+            params: None,
             physical: std::sync::Arc::new(physical),
             generation: 0,
             digest: std::sync::Arc::default(),
             column_infos: std::sync::Arc::default(),
             preprocessed: std::sync::Arc::default(),
+            masking_policy_checks: std::sync::Arc::from([]),
         },
         cacheable,
     )))
@@ -950,6 +1089,11 @@ impl SessionPlanCache {
 
     /// Select the Domain cache for this statement; the session LRU remains separate.
     pub fn select_instance(&self, owner: &PlanCacheInvalidation, enabled: bool) {
+        // Off and nothing selected: the selection stays empty (the usual
+        // statement, with `tidb_enable_instance_plan_cache` at its default).
+        if !enabled && !self.has_instance.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         if enabled {
             owner.start_maintenance();
         }
@@ -1224,16 +1368,17 @@ pub fn dirty_statement_tables(
             continue;
         };
         // Go `tableHasDirtyContent`: a partitioned table is dirty when any
-        // partition is; its own id is not consulted.
-        let is_dirty = match table.meta().read().get_partition_info() {
-            Some(pi) => pi
-                .read()
-                .definitions
-                .map_visible(|definition| definition.id)
-                .iter()
-                .any(|id| dirty.contains(id)),
-            None => dirty.contains(&table.table_id()),
-        };
+        // partition is; this engine's `StagedWrites` also records partition
+        // writes under the logical table id (mirroring `build_data_source`).
+        let table_id = table.table_id();
+        let is_dirty = dirty.contains(&table_id)
+            || table.read_meta().get_partition_info().is_some_and(|pi| {
+                pi.read()
+                    .definitions
+                    .map_visible(|definition| definition.id)
+                    .iter()
+                    .any(|id| dirty.contains(id))
+            });
         if is_dirty {
             ids.push(table.table_id());
         }
@@ -1272,7 +1417,7 @@ pub fn plan_cache_snapshot_versions(
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
     keys: &[tidb_infoschema::CatalogTableKey],
 ) -> Option<Vec<(i64, u64)>> {
-    if keys.is_empty() {
+    if keys.is_empty() || !masking_policies_absent(catalog) {
         return None;
     }
     let mut versions = Vec::with_capacity(keys.len());
@@ -1292,6 +1437,14 @@ pub fn plan_cache_snapshot_versions(
     Some(versions)
 }
 
+/// Go `planCacheSnapshotVersions`: "Policy DDL changes the global schema
+/// version without changing the table revision. Keep that version in the key
+/// when policies exist. Deriving a cache key must not load policy metadata,
+/// so cold policy state also falls back to the global version."
+fn masking_policies_absent(catalog: &tidb_infoschema::SessionExtendedInfoSchema) -> bool {
+    catalog.masking_policies_loaded_without_policies()
+}
+
 /// Go `planCachePreprocess`'s temporary-table refusal: no table is temporary.
 #[must_use]
 pub fn tables_cacheable(
@@ -1308,7 +1461,9 @@ pub struct PlanCacheStmt {
     /// Go `PlanCacheStmt.StmtDB`: the database the statement's names were
     /// pinned to.
     pub current_database: String,
-    /// The tables the statement reads, folded.
+    /// The tables the statement reads, folded: the names it writes, and the
+    /// tables its PREPARE build resolved (Go `PlanCacheStmt.tbls`, from
+    /// `StmtCtx.RelatedTableIDs`, a view's base tables included).
     pub table_keys: Vec<tidb_infoschema::CatalogTableKey>,
     /// The tables whose statistics versions key a cache entry (Go
     /// `PlanCacheStmt.tables`), when `tidb_plan_cache_invalidation_on_fresh_stats`
@@ -1336,6 +1491,12 @@ pub struct PlanCacheStmt {
     /// Go `PlanCacheStmt.exactDecimalParamOffsets`: the parameters whose
     /// DECIMAL precision and scale a cached plan requires exactly.
     pub exact_decimal_param_offsets: Vec<usize>,
+    /// Go `PlanCacheStmt.tbls`: [`Self::table_keys`] resolved, kept for the
+    /// catalog image they were resolved in (Go re-resolves them only when the
+    /// schema version moves).
+    pub resolved_tables: tidb_goruntime::sync::Mutex<
+        Option<(tidb_infoschema::CatalogImage, Vec<Option<std::sync::Arc<tidb_infoschema::TableEntry>>>)>,
+    >,
 }
 
 /// What [`PlanCacheStmt::get_plan_from_plan_cache`] hands an execution: the
@@ -1354,6 +1515,10 @@ pub struct PlanFromCache {
     pub schema_version: u64,
     /// The warnings a cache miss's planning raised.
     pub planning_warnings: Vec<tidb_context::SqlWarn>,
+    /// Go `StmtCtx.ReadsMaskedColumn` as the lookup's planning or
+    /// `checkCachedMaskingPolicyAccess` left it, for the statement context
+    /// the execution resets (Go plans and runs under one `StmtCtx`).
+    pub reads_masked_column: bool,
 }
 
 impl PlanCacheStmt {
@@ -1455,14 +1620,29 @@ impl PlanCacheStmt {
             environment.hashes_fresh_statistics() && self.stats_table_keys == self.table_keys;
         let mut all_kv_tables = !self.table_keys.is_empty();
 
-        for key in &self.table_keys {
-            match catalog.get_by_key(key) {
+        let mut resolved = self.resolved_tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let image = catalog.name_resolution_image();
+        let current = matches!(
+            (&*resolved, image),
+            (Some((kept, entries)), Some(image)) if std::sync::Arc::ptr_eq(kept, image) && entries.len() == self.table_keys.len()
+        );
+        if !current {
+            *resolved = image.map(|image| {
+                (std::sync::Arc::clone(image), self.table_keys.iter().map(|key| catalog.table_handle_by_key(key)).collect())
+            });
+        }
+        let entries = resolved.as_ref().map(|(_, entries)| entries);
+        for (position, key) in self.table_keys.iter().enumerate() {
+            let entry = match entries {
+                Some(entries) => entries[position].as_deref(),
+                None => catalog.get_by_key(key),
+            };
+            match entry {
                 Some(tidb_infoschema::TableEntry::Kv(table)) => {
                     if table.temp_table_type() != tidb_model::TempTableType::NONE {
                         return Ok(None);
                     }
-                    let info = table.meta();
-                    let info = info.read();
+                    let info = table.read_meta();
                     if info.is_view() {
                         all_kv_tables = false;
                     }
@@ -1489,15 +1669,14 @@ impl PlanCacheStmt {
                         }
                     }
                     if !dirty_ids.is_empty() {
-                        let is_dirty = match info.get_partition_info() {
-                            Some(pi) => pi
-                                .read()
-                                .definitions
-                                .map_visible(|definition| definition.id)
-                                .iter()
-                                .any(|id| dirty_ids.contains(id)),
-                            None => dirty_ids.contains(&table_id),
-                        };
+                        let is_dirty = dirty_ids.contains(&table_id)
+                            || info.get_partition_info().is_some_and(|pi| {
+                                pi.read()
+                                    .definitions
+                                    .map_visible(|definition| definition.id)
+                                    .iter()
+                                    .any(|id| dirty_ids.contains(id))
+                            });
                         if is_dirty {
                             if dirty_heap.is_empty() && dirty_len < dirty_stack.len() {
                                 dirty_stack[dirty_len] = table_id;
@@ -1517,6 +1696,9 @@ impl PlanCacheStmt {
             }
         }
 
+        // The resolved tables were only needed for the walk above; the rest
+        // of the lookup (planning on a miss included) runs without the lock.
+        drop(resolved);
         let relate_version: &[(i64, u64)] = if relate_heap.is_empty() {
             let slice = &mut relate_stack[..relate_len];
             if slice.len() > 1 {
@@ -1605,7 +1787,7 @@ impl PlanCacheStmt {
         // Go `planCachePreprocess` (40c5806c3f6): a read-only statement at
         // repeatable read keys its entry by its tables' revisions.
         let snapshot_version: Option<&[(i64, u64)]> =
-            (environment.repeatable_read() && self.read_only && all_kv_tables)
+            (environment.repeatable_read() && self.read_only && all_kv_tables && masking_policies_absent(catalog))
                 .then_some(relate_version);
         // The execution checks the catalog it planned against; only the key
         // drops the schema version.
@@ -1660,9 +1842,14 @@ impl PlanCacheStmt {
                 let Ok(mut guard) = plan.lock() else {
                     return Ok(None);
                 };
-                // An INSERT's expressions are the statement's, not the entry's.
-                if let PhysicalPlan::Dml(root) = guard.physical_mut() {
-                    root.insert_expressions = None;
+                // Go `adjustCachedPlan`: `checkCachedMaskingPolicyAccess`.
+                let checks = std::sync::Arc::clone(&guard.masking_policy_checks);
+                if !checks.is_empty() {
+                    let Some(ctx) = ctx else {
+                        return Ok(None);
+                    };
+                    crate::masking_policy_restrict::check_cached_masking_policy_access(catalog, ctx, &checks)
+                        .map_err(crate::optimize::planner_error_to_driver)?;
                 }
                 let generation = guard.bind(values, ctx);
                 drop(guard);
@@ -1689,9 +1876,10 @@ impl PlanCacheStmt {
                 let Ok(bound) = bind_prepared_statement(statement, values) else {
                     return Ok(None);
                 };
-                let Some((mut plan, cacheable)) = generate_new_plan(bound, &ctx)? else {
+                let Some((plan, cacheable)) = generate_new_plan(bound, &ctx)? else {
                     return Ok(None);
                 };
+                let mut plan = plan.with_masking_policy_checks(ctx.masking_policy_checks());
                 // A rejected cache candidate still executes its plan once;
                 // a view expanded while planning can fall back to the noop.
                 let cacheable = cacheable && admitted && !ctx.ignore_calc_found_rows();
@@ -1726,6 +1914,7 @@ impl PlanCacheStmt {
             } else {
                 ctx.map_or_else(Vec::new, StmtContext::take_warnings)
             },
+            reads_masked_column: ctx.is_some_and(StmtContext::reads_masked_column),
         }))
     }
 }
@@ -1851,6 +2040,8 @@ pub struct PlanCacheExecution {
     cached_plan: Arc<tidb_goruntime::sync::Mutex<CachedPlan>>,
     generation: u64,
     planning_warnings: tidb_goruntime::sync::Mutex<Vec<tidb_context::SqlWarn>>,
+    /// See [`PlanFromCache::reads_masked_column`].
+    reads_masked_column: bool,
 }
 
 impl PlanCacheStmt {
@@ -1859,6 +2050,20 @@ impl PlanCacheStmt {
     #[must_use]
     pub fn with_exact_decimal_param_offsets(mut self, offsets: &[usize]) -> Self {
         self.exact_decimal_param_offsets = offsets.to_vec();
+        self
+    }
+
+    /// Go `GeneratePlanCacheStmtWithAST`'s `tbls`: the tables PREPARE's
+    /// build resolved (`StmtCtx.RelatedTableIDs`), which the statement's
+    /// names alone miss for a view's base tables. Their schema versions and
+    /// dirtiness key the cache entry.
+    #[must_use]
+    pub fn with_related_tables(mut self, keys: impl IntoIterator<Item = tidb_infoschema::CatalogTableKey>) -> Self {
+        for key in keys {
+            if !self.table_keys.contains(&key) {
+                self.table_keys.push(key);
+            }
+        }
         self
     }
 
@@ -2055,6 +2260,7 @@ impl PlanCacheStmt {
             cached_plan: found.cached_plan,
             generation: found.generation,
             planning_warnings: tidb_goruntime::sync::Mutex::new(found.planning_warnings),
+            reads_masked_column: found.reads_masked_column,
         }))
     }
 }
@@ -2067,6 +2273,13 @@ impl PlanCacheExecution {
     }
 
     /// Takes warnings produced by this execution's cache-miss planning once.
+    /// See [`PlanFromCache::reads_masked_column`].
+    #[must_use]
+    pub fn reads_masked_column(&self) -> bool {
+        self.reads_masked_column
+    }
+
+    /// Takes the warnings planning the cached plan raised, which EXECUTE reports.
     pub fn take_planning_warnings(&self) -> Vec<tidb_context::SqlWarn> {
         std::mem::take(
             &mut *self
@@ -2112,7 +2325,7 @@ impl PlanCacheExecution {
 
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest` of the cached plan.
     #[must_use]
-    pub fn plan_digest_cell(&self) -> Arc<std::sync::OnceLock<(String, String)>> {
+    pub fn plan_digest_cell(&self) -> Arc<std::sync::OnceLock<tidb_stmtctx::process_plan::CachedPlanFacts>> {
         self.cached_plan
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
