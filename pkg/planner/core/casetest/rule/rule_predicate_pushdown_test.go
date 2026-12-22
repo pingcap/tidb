@@ -268,6 +268,18 @@ func testNestedInnerJoinPredicatePropagation(t *testing.T) {
 			"select straight_join t3.a from t1 join t2 on t1.a = t2.a join t3 on t2.a = t3.a "+
 			"join "+wide+" on t3.a = w1.c1 where t1.a = 1").Rows()), "\n")
 		require.Contains(t, plan, "eq(test.t3.a, 1)")
+		// JSON compares an integer with a float within an epsilon but two floats
+		// exactly, so 1.0 = 1 and 1 = 1.000000005 while 1.0 <> 1.000000005, and a
+		// borrowed j1.j = j2.j would let the solver derive j3.j <> j3.j. A hash join
+		// matches JSON keys without the epsilon, so a merge join exposes the rows.
+		tk.MustExec("create table j1 (j json)")
+		tk.MustExec("create table j2 (j json)")
+		tk.MustExec("create table j3 (j json)")
+		tk.MustExec("insert into j1 values ('1.0')")
+		tk.MustExec("insert into j2 values ('1')")
+		tk.MustExec("insert into j3 values ('1.000000005')")
+		tk.MustQuery("select /*+ merge_join(j1, j2, j3) */ straight_join count(*) from j1 join j2 on j1.j = j2.j " +
+			"join j3 on j2.j = j3.j and j1.j <> j3.j").Check(testkit.Rows("1"))
 		runPredicatePushdownTestDataWithResult(t, tk, cascades, "TestNestedInnerJoinPredicatePropagation")
 	})
 }

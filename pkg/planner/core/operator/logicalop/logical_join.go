@@ -395,8 +395,10 @@ func appendRegionConditions(
 
 // appendSafeConditions keeps the comparisons the constant solver can use: a
 // column-to-column equality, or a column compared against a constant. Empty-aware
-// equalities from IN are excluded because they do not imply plain equality, and
-// mutable expressions are excluded because the solver may copy what it borrows.
+// equalities from IN are excluded because they do not imply plain equality,
+// mutable expressions because the solver may copy what it borrows, and equalities
+// on types without transitive equality because the solver treats equal columns as
+// interchangeable.
 func appendSafeConditions(
 	evalCtx expression.EvalContext,
 	conditions, candidates []expression.Expression,
@@ -408,7 +410,8 @@ func appendSafeConditions(
 			continue
 		}
 		if left, right, isColOpCol := expression.IsColOpCol(sf); isColOpCol {
-			if sf.FuncName.L == ast.EQ && schema.Contains(left) && schema.Contains(right) {
+			if sf.FuncName.L == ast.EQ && schema.Contains(left) && schema.Contains(right) &&
+				hasTransitiveEquality(left) && hasTransitiveEquality(right) {
 				conditions = append(conditions, sf)
 			}
 			continue
@@ -428,6 +431,14 @@ func appendSafeConditions(
 		}
 	}
 	return conditions
+}
+
+// hasTransitiveEquality reports whether equality on the column's type is
+// transitive. JSON equality is not: it compares an integer with a float within
+// an epsilon but two floats exactly, so 1.0 = 1 and 1 = 1.000000005 while
+// 1.0 <> 1.000000005.
+func hasTransitiveEquality(column *expression.Column) bool {
+	return column.GetStaticType().GetType() != mysql.TypeJSON
 }
 
 // removeBorrowedConditions drops the conditions borrowed from the region so this
