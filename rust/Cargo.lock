@@ -5140,6 +5140,7 @@ dependencies = [
 name = "tidb-charset"
 version = "0.0.0"
 dependencies = [
+ "arc-swap",
  "encoding_rs",
  "simdutf8",
  "tidb-dev-unify",
