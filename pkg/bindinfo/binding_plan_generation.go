@@ -602,7 +602,6 @@ var explorableFixes = map[uint64]string{
 	fixcontrol.Fix44855: "OFF",
 	fixcontrol.Fix45132: "1000",
 	fixcontrol.Fix52869: "OFF",
-	fixcontrol.Fix72585: "ON",
 }
 
 // restoreExploredSettings saves everything plan generation may change on the session and returns
@@ -650,7 +649,7 @@ func adjustVar(varName string, varVal any) (newVarVal any, err error) {
 // adjustFix returns the new value of the fix-control for plan generation.
 func adjustFix(fixID uint64, fixVal string) (newFixVal string, err error) {
 	switch fixID {
-	case fixcontrol.Fix44855, fixcontrol.Fix52869, fixcontrol.Fix72585: // flip the switch
+	case fixcontrol.Fix44855, fixcontrol.Fix52869: // flip the switch
 		fixVal = strings.ToUpper(strings.TrimSpace(fixVal))
 		if fixVal == vardef.Off {
 			return vardef.On, nil

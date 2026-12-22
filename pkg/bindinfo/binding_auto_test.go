@@ -93,7 +93,7 @@ func TestExplainExploreBasic(t *testing.T) {
 	check(`explain explore      SELECT  a FROM test.t WHERE b= 1`, 2)
 	require.GreaterOrEqual(t, len(tk.MustQuery(`explain explore "23109784b802bcef5398dd81d3b1c5b79200c257c101a5b9f90758206f3d09ed"`).Rows()), 1)
 
-	// A statement the ORDER BY trim applies to records fix-control 72585, which plan generation must support.
+	// A statement the ORDER BY trim applies to records fix-control 72585, which plan generation leaves at the value of its session.
 	tk.MustExec(`create table t_trim (id int primary key, c int)`)
 	tk.MustQuery(`explain explore select id from t_trim order by id, c limit 1`)
 
