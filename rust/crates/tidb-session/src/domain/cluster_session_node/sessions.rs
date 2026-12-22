@@ -292,7 +292,7 @@ impl DomainSessions for Domain {
             cross_ks_store: None,
             txn: TxnManager::new(
                 transactions,
-                Arc::new(NodeSchemaPins(Arc::clone(&self.schema_pins))),
+                Arc::new(NodeSchemaPins::new(Arc::clone(&self.schema_pins))),
                 connection_id,
                 buffer.clone(),
             ),

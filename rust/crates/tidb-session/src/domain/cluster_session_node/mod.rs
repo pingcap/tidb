@@ -618,12 +618,28 @@ impl SimpleExecRegions {
     }
 }
 
-/// The node's [`crate::txn_manager::SchemaPins`]: its MDL registry.
-struct NodeSchemaPins(Arc<tidb_ddl::schema_sync::SchemaPinRegistry>);
+/// The node's [`crate::txn_manager::SchemaPins`]: its MDL registry, and the
+/// session's own slot in it. Every statement pins the schema; with the slot
+/// kept, a pin takes no read of the registry every connection shares.
+struct NodeSchemaPins {
+    registry: Arc<tidb_ddl::schema_sync::SchemaPinRegistry>,
+    slot: std::sync::OnceLock<(u64, Arc<tidb_ddl::schema_sync::ConnPinSlot>)>,
+}
+
+impl NodeSchemaPins {
+    fn new(registry: Arc<tidb_ddl::schema_sync::SchemaPinRegistry>) -> Self {
+        Self { registry, slot: std::sync::OnceLock::new() }
+    }
+}
 
 impl crate::txn_manager::SchemaPins for NodeSchemaPins {
     fn hold(&self, connection_id: u64, version: i64) -> Box<dyn Send> {
-        Box::new(self.0.hold(connection_id, version))
+        let (kept_id, slot) = self.slot.get_or_init(|| (connection_id, self.registry.connection(connection_id)));
+        if *kept_id == connection_id {
+            Box::new(tidb_ddl::schema_sync::SchemaPinGuard::hold(slot, version))
+        } else {
+            Box::new(self.registry.hold(connection_id, version))
+        }
     }
 }
 
@@ -3975,5 +3991,25 @@ fn redact_query_error(error: SqlQueryError) -> SqlQueryError {
         Redacted::Keep => error,
         Redacted::Message(message) => SqlQueryError { message, ..error },
         Redacted::Hidden => SqlQueryError::unknown(MASKING_DIAGNOSTIC_HIDDEN),
+    }
+}
+
+#[cfg(test)]
+mod schema_pin_tests {
+    use super::NodeSchemaPins;
+    use crate::txn_manager::SchemaPins;
+    use std::sync::Arc;
+
+    /// Every statement pins the schema: once a session holds its slot, a pin
+    /// and its release take the slot's lock alone, not a read of the
+    /// registry every connection shares.
+    #[test]
+    fn a_session_pins_its_schema_without_the_shared_registry() {
+        let registry = Arc::new(tidb_ddl::schema_sync::SchemaPinRegistry::default());
+        let pins = NodeSchemaPins::new(Arc::clone(&registry));
+        drop(pins.hold(7, 1));
+        let before = tidb_goruntime::lock_count::thread_locks();
+        drop(pins.hold(7, 2));
+        assert_eq!(tidb_goruntime::lock_count::thread_locks() - before, 2, "the slot's hold and release");
     }
 }

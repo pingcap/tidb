@@ -205,9 +205,7 @@ impl SchemaPinRegistry {
     /// Registers one unit of live work at `version`; released by dropping
     /// the guard.
     pub fn hold(self: &Arc<Self>, connection_id: u64, version: i64) -> SchemaPinGuard {
-        let slot = self.connection(connection_id);
-        slot.hold(version);
-        SchemaPinGuard { slot }
+        SchemaPinGuard::hold(&self.connection(connection_id), version)
     }
 
     /// Go `GetRelatedTableForMDL().Load(tableID)`: the version this
@@ -261,6 +259,17 @@ impl SchemaPinRegistry {
 #[derive(Debug)]
 pub struct SchemaPinGuard {
     slot: Arc<ConnPinSlot>,
+}
+
+impl SchemaPinGuard {
+    /// Registers one unit of live work at `version` in `slot`, a connection's
+    /// own ([`SchemaPinRegistry::connection`]): a connection that keeps its
+    /// slot pins each statement without a lookup in the node-wide registry.
+    #[must_use]
+    pub fn hold(slot: &Arc<ConnPinSlot>, version: i64) -> Self {
+        slot.hold(version);
+        Self { slot: Arc::clone(slot) }
+    }
 }
 
 impl Drop for SchemaPinGuard {

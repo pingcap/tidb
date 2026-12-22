@@ -77,7 +77,7 @@ pub(crate) fn create_cross_ks_session_over(
         cross_ks_store: Some(target.clone()),
         txn: TxnManager::new(
             transactions.clone(),
-            Arc::new(NodeSchemaPins(target.schema_pins.clone())),
+            Arc::new(NodeSchemaPins::new(target.schema_pins.clone())),
             connection_id,
             buffer.clone(),
         ),
