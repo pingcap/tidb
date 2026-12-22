@@ -3059,7 +3059,7 @@ func overwritePartialTableScanSchema(ds *logicalop.DataSource, ts *physicalop.Ph
 // convertToIndexScan converts the DataSource to index scan with idx.
 func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalProperty,
 	candidate *candidatePath, accessesCommitTS bool) (task base.Task, err error) {
-	if candidate.path.IsSingleScan && accessesCommitTS {
+	if candidate.path.IsSingleScan && accessesCommitTS && !ds.CanDeferRowVersion() {
 		return base.InvalidTask, nil
 	}
 	if candidate.path.Index.MVIndex {

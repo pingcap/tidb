@@ -368,9 +368,12 @@ func TestTiFlashExtraColumnPrune(t *testing.T) {
 		tk.MustHavePlan(indexLookUpSQL, "IndexLookUp")
 		tk.MustNotHavePlan(indexLookUpSQL, "IndexReader")
 
+		tk.MustExec("begin pessimistic")
+		tk.MustHavePlan("select a from t_commit_ts where b = 1 for update", "IndexReader")
+		tk.MustHavePlan(indexLookUpSQL+" for update", "IndexLookUp")
+
 		// IndexMerge can fetch an internal row version from the table probe.
 		// An explicit reference rules it out only for the referenced table alias.
-		tk.MustExec("begin pessimistic")
 		const hint = "/*+ use_index_merge(t_commit_ts, idx_b, idx_c) */ "
 		const from = "from t_commit_ts where b = 1 or c = 1"
 		tk.MustNotHavePlan("select _tidb_commit_ts "+from, "IndexMerge")

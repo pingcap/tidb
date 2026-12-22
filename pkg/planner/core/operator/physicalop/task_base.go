@@ -575,7 +575,7 @@ func (t *CopTask) convertToRootTaskImpl(ctx base.PlanContext) (rt *RootTask) {
 		p := PhysicalIndexReader{IndexPlan: t.IndexPlan}.Init(ctx, t.IndexPlan.QueryBlockOffset())
 		p.PlanPartInfo = t.PhysPlanPartInfo
 		p.SetStats(t.IndexPlan.StatsInfo())
-		newTask.SetPlan(p)
+		newTask.SetPlan(p.deferLockRowVersion())
 	} else {
 		tp := t.TablePlan
 		for len(tp.Children()) > 0 {

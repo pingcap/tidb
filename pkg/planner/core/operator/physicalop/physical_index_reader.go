@@ -15,7 +15,11 @@
 package physicalop
 
 import (
+	"slices"
+
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/planner/cardinality"
 	"github.com/pingcap/tidb/pkg/planner/core/access"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
@@ -50,6 +54,28 @@ func (p PhysicalIndexReader) Init(ctx base.PlanContext, offset int) *PhysicalInd
 	p.BasePhysicalPlan = NewBasePhysicalPlan(ctx, plancodec.TypeIndexReader, &p, offset)
 	p.SetSchema(nil)
 	return &p
+}
+
+// An index-only SELECT FOR UPDATE has no table version. Keep the column
+// layout for joins and SelectLock, which skips NULL versions but still locks.
+func (p *PhysicalIndexReader) deferLockRowVersion() base.PhysicalPlan {
+	if !kv.EnableExpectedRowVersion {
+		return p
+	}
+	i := slices.IndexFunc(p.OutputColumns, func(c *expression.Column) bool { return c.ID == model.ExtraCommitTSID })
+	if i < 0 {
+		return p
+	}
+	schema := p.Schema()
+	p.OutputColumns = slices.Delete(p.OutputColumns, i, i+1)
+	p.PhysicalSchemaProducer.SetSchema(expression.NewSchema(slices.Clone(p.OutputColumns)...))
+
+	exprs := expression.Column2Exprs(schema.Columns)
+	exprs[i] = expression.NewNullWithFieldType(schema.Columns[i].RetType)
+	proj := PhysicalProjection{Exprs: exprs}.Init(p.SCtx(), p.StatsInfo(), p.QueryBlockOffset(), nil)
+	proj.SetSchema(schema)
+	proj.SetChildren(p)
+	return proj
 }
 
 // Clone implements op.PhysicalPlan interface.

@@ -1730,9 +1730,9 @@ func (b *PlanBuilder) buildSelectLock(src base.LogicalPlan, lock *ast.SelectLock
 		TblID2Handle:       b.handleHelper.tailMap(),
 		TblID2PhysTblIDCol: tblID2PhysTblIDCol,
 	}.Init(b.ctx)
-	if kv.EnableExpectedRowVersion {
+	if kv.EnableExpectedRowVersion && b.ctx.GetSessionVars().PessimisticLockEligible() {
 		selectLock.RowVersionCols = make(map[int64]logicalop.LockRowSource)
-		b.collectLockRowSources(src, selectLock.RowVersionCols)
+		b.collectLockRowSources(src, selectLock)
 	}
 	selectLock.SetChildren(src)
 	return selectLock, nil
@@ -1740,7 +1740,7 @@ func (b *PlanBuilder) buildSelectLock(src base.LogicalPlan, lock *ast.SelectLock
 
 // Use the handle column's unique ID so a self join keeps the partition and
 // version of each alias paired with its own physical record key.
-func (b *PlanBuilder) collectLockRowSources(p base.LogicalPlan, sources map[int64]logicalop.LockRowSource) {
+func (b *PlanBuilder) collectLockRowSources(p base.LogicalPlan, lock *logicalop.LogicalLock) {
 	if ds, ok := p.(*logicalop.DataSource); ok {
 		if ds.HandleCols == nil || ds.TableInfo.TempTableType != model.TempTableNone {
 			return
@@ -1756,12 +1756,13 @@ func (b *PlanBuilder) collectLockRowSources(p base.LogicalPlan, sources map[int6
 		}
 		if source.Version != nil {
 			b.markInternalRowVersion(source.Version)
-			sources[ds.HandleCols.GetCol(0).UniqueID] = source
+			ds.AllowIndexOnlyLock = b.ctx.GetSessionVars().StmtCtx.InSelectStmt && isForUpdateReadSelectLock(lock.Lock)
+			lock.RowVersionCols[ds.HandleCols.GetCol(0).UniqueID] = source
 		}
 		return
 	}
 	for _, child := range p.Children() {
-		b.collectLockRowSources(child, sources)
+		b.collectLockRowSources(child, lock)
 	}
 }
 

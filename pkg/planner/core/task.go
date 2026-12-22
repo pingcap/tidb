@@ -1523,6 +1523,10 @@ func attach2Task4PhysicalProjection(pp base.PhysicalPlan, tasks ...base.Task) ba
 			if !cop.IndexPlanFinished {
 				// when index plan is not finished, and index plan can not supply the columns the proj needed.
 				if !canPushToIndexPlan(cop.IndexPlan, expression.ExtractColumnsFromExpressions(p.Exprs, nil)) {
+					if cop.TablePlan == nil {
+						// An index-only lock read supplies its optional row version at the root.
+						return base.InvalidTask
+					}
 					// finish index plan and push down projection to table plan.
 					cop.FinishIndexPlan()
 				}

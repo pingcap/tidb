@@ -2156,12 +2156,12 @@ partition p2 values less than (11))`)
 		require.Error(t, err) // Write conflict
 	}
 
+	const covering = "select id from pt use index (k) where k = 5 for update"
 	optimisticIndexReader := func() {
 		tk.MustExec("set @@tidb_txn_mode = 'optimistic'")
 		tk2.MustExec("set @@tidb_txn_mode = 'optimistic'")
 		tk.MustExec("begin")
-		// This is not index reader actually.
-		tk.MustQuery("select k from pt where k = 5 for update").Check(testkit.Rows("5"))
+		tk.MustQuery(covering).Check(testkit.Rows("5"))
 		tk2.MustExec("update pt set c = c + 1 where k = 5")
 		_, err := tk.Exec("commit")
 		require.Error(t, err)
@@ -2203,8 +2203,8 @@ partition p2 values less than (11))`)
 		tk.MustExec("set @@tidb_txn_mode = 'pessimistic'")
 		tk2.MustExec("set @@tidb_txn_mode = 'pessimistic'")
 		tk.MustExec("begin")
-		// This is not index reader actually.
-		tk.MustQuery("select k from pt where k = 5 for update").Check(testkit.Rows("5"))
+		tk.MustHavePlan(covering, "IndexReader")
+		tk.MustQuery(covering).Check(testkit.Rows("5"))
 		ch := make(chan int, 2)
 		go func() {
 			tk2.MustExec("update pt set c = c + 1 where k = 5")

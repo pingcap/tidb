@@ -1158,7 +1158,7 @@ func TestExpectedRowVersionCommit(t *testing.T) {
 		tk.MustExec(fmt.Sprintf("insert into rv_commit values (1,%d)", value))
 		return tk
 	}
-	for _, mode := range []string{"single", "retry-current", "retry-stale", "missing", "batch-stale"} {
+	for _, mode := range []string{"single", "covering", "retry-current", "retry-stale", "missing", "batch-stale"} {
 		t.Run(mode, func(t *testing.T) {
 			tk := reset(t, 10)
 			tk.MustExec("set session transaction isolation level read committed")
@@ -1180,7 +1180,11 @@ func TestExpectedRowVersionCommit(t *testing.T) {
 			if mode == "batch-stale" {
 				sql = "update rv_commit set v=v+1 where id in (1,2)"
 			}
-			if retry {
+			if mode == "covering" {
+				tk.MustQuery("select id from rv_commit where v=20 for update").Check(testkit.Rows("1"))
+				require.Equal(t, 1, trace.locks)
+				require.Empty(t, tk.Session().GetSessionVars().TxnCtx.RowVersions.Savepoint())
+			} else if retry {
 				want := "20"
 				if mode == "retry-stale" {
 					want = "10"
