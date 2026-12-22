@@ -10,6 +10,7 @@ description = "Session lifecycle and state authority for the TiDB Rust rewrite."
 autotests = false
 
 [dependencies]
+foldhash.workspace = true
 tidb-executor-importer = { path = "../tidb-executor-importer" }
 tidb-planner-core-base = { path = "../tidb-planner-core-base" }
 tidb-go-net = { path = "../tidb-go-net" }
@@ -192,8 +193,6 @@ rand = "0.10"
 base64.workspace = true
 uuid = { version = "1", features = ["v4"] }
 openssl = "0.10.81"
-rustix = { workspace = true, features = ["net"] }
-x509-parser = { version = "=0.18.1", default-features = false }
 sha1.workspace = true
 sha2.workspace = true
 subtle.workspace = true

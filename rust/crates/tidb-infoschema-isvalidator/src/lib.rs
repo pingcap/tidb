@@ -66,7 +66,6 @@
 use tidb_jemalloc as _;
 
 use std::collections::BTreeMap;
-use tidb_goruntime::sync::RwLock;
 use std::time::Duration;
 
 use tidb_vardef::defaults::DEF_TIDB_MAX_DELTA_SCHEMA_COUNT;
@@ -175,8 +174,6 @@ struct ValidatorState {
     /// Go `deltaSchemaInfos`: the history of changes, ordered by ascending
     /// schema version.
     delta_schema_infos: std::collections::VecDeque<DeltaSchemaInfo>,
-    /// boundary: Go `vardef.IsMDLEnabled()`.
-    mdl_enabled: bool,
 }
 
 impl ValidatorState {
@@ -263,11 +260,17 @@ impl ValidatorState {
 /// Go `validator`: the schema validator behind `validatorapi.Validator`.
 #[derive(Debug)]
 pub struct SchemaValidator {
-    state: RwLock<ValidatorState>,
+    /// Every statement's commit-time check reads it; leases and DDL write
+    /// it. Readers take their thread's shard, not a reader count every
+    /// core shares (Go's `RWMutex.RLock` writes one).
+    state: tidb_goruntime::sync::ShardedRwLock<ValidatorState>,
+    /// Go `vardef.IsMDLEnabled()` as the last commit's check read it: every
+    /// commit stores it, so it is a flag beside the state, not a write of it.
+    mdl_enabled: std::sync::atomic::AtomicBool,
     /// The values of the keyspace whose schema this validator follows
     /// (`tidb_max_delta_schema_count`, multi-keyspace design §6.3): the
     /// process's until its domain hands it its own.
-    vardef: RwLock<std::sync::Arc<tidb_vardef::VardefSnapshot>>,
+    vardef: tidb_goruntime::sync::RwLock<std::sync::Arc<tidb_vardef::VardefSnapshot>>,
 }
 
 impl SchemaValidator {
@@ -276,7 +279,7 @@ impl SchemaValidator {
     pub fn new(lease: Duration) -> Self {
         debug_assert!(!lease.is_zero(), "lease should be greater than 0");
         Self {
-            state: RwLock::new(ValidatorState {
+            state: tidb_goruntime::sync::ShardedRwLock::new(ValidatorState {
                 is_started: true,
                 lease,
                 latest_schema_ver: 0,
@@ -285,9 +288,9 @@ impl SchemaValidator {
                 delta_schema_infos: std::collections::VecDeque::with_capacity(
                     usize::try_from(DEF_TIDB_MAX_DELTA_SCHEMA_COUNT).unwrap_or_default(),
                 ),
-                mdl_enabled: false,
             }),
-            vardef: RwLock::new(tidb_vardef::snapshot::process()),
+            mdl_enabled: std::sync::atomic::AtomicBool::new(false),
+            vardef: tidb_goruntime::sync::RwLock::new(tidb_vardef::snapshot::process()),
         }
     }
 
@@ -316,14 +319,14 @@ impl SchemaValidator {
     /// waits for the transaction instead, so [`Validator::check`] skips the
     /// delta scan unless the caller asks for it.
     pub fn set_mdl_enabled(&self, enabled: bool) {
-        self.write().mdl_enabled = enabled;
+        self.mdl_enabled.store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
-    fn read(&self) -> tidb_goruntime::sync::RwLockReadGuard<'_, ValidatorState> {
+    fn read(&self) -> tidb_goruntime::sync::ShardedRwLockReadGuard<'_, ValidatorState> {
         self.state.read().expect("schema validator state")
     }
 
-    fn write(&self) -> tidb_goruntime::sync::RwLockWriteGuard<'_, ValidatorState> {
+    fn write(&self) -> tidb_goruntime::sync::ShardedRwLockWriteGuard<'_, ValidatorState> {
         self.state.write().expect("schema validator state")
     }
 }
@@ -430,7 +433,7 @@ impl Validator for SchemaValidator {
             // `need_check_schema_by_delta` is false exactly when MDL was on,
             // and the MDL read covers MDL being switched mid-transaction in
             // either direction.
-            if (need_check_schema_by_delta || !state.mdl_enabled)
+            if (need_check_schema_by_delta || !self.mdl_enabled.load(std::sync::atomic::Ordering::Relaxed))
                 && state.is_related_tables_changed(schema_ver, related_physical_table_ids)
             {
                 return (None, Result::Fail);

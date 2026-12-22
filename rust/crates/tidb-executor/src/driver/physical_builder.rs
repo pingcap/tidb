@@ -199,14 +199,15 @@ impl DmlExec {
         if rows == 0 {
             return;
         }
+        // Walked in place: the indexes are the table's, which every session
+        // shares, and a handle cloned per index would count on their lines.
         let mut factor = 1_usize;
-        for index in table.indices.iter_deref() {
-            let index = index.read();
-            if index.is_columnar_index() || (table.is_common_handle && index.primary) {
-                continue;
+        let _ = table.indices.visit_deref(|_, index| {
+            if !(index.is_columnar_index() || (table.is_common_handle && index.primary)) {
+                factor += 1;
             }
-            factor += 1;
-        }
+            std::ops::ControlFlow::<()>::Continue(())
+        });
         write.lock().unwrap().cpu_work += rows as f64 * factor as f64;
     }
 
@@ -7032,8 +7033,8 @@ fn build_with_state(
             let mut keys = join_key_offsets(
                 &join.left_join_keys,
                 &join.right_join_keys,
-                &plan_schema_owned(left)?,
-                &plan_schema_owned(right)?,
+                &*plan_schema(left)?,
+                &*plan_schema(right)?,
             )?;
             // Go `MergeJoinExec.CompareFuncs = v.CompareFuncs`.
             for (key, compare) in keys.iter_mut().zip(&join.compare_funcs) {
@@ -7838,7 +7839,7 @@ fn union_scan_source(
     // reader is a dummy (`setDummy`); its schema may not hold the commit
     // timestamp.
     if table.cache_status() == tidb_model::TableCacheStatusType::ENABLE {
-        validate_cached_table_schema(&plan_schema_owned(plan)?)?;
+        validate_cached_table_schema(&*plan_schema(plan)?)?;
     }
     let cache_table = cached_table_data(&table, ctx, true);
     // Go `getSnapIter`: the session's temporary table data, when it has any,

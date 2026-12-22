@@ -356,9 +356,10 @@ pub static MAXPROCS: LazyLock<prometheus::Gauge> = LazyLock::new(|| {
 pub static GOGC: LazyLock<IntGauge> =
     LazyLock::new(|| register(IntGauge::new("tidb_server_gogc", "The value of GOGC")));
 
-/// Go `metrics.ConnIdleDurationHistogram`.
-pub static CONN_IDLE_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+/// Go `metrics.ConnIdleDurationHistogram`: observed at every command from
+/// every worker, so sharded per thread and exported as Go's vector.
+pub static CONN_IDLE_DURATION: LazyLock<tikv_client::metrics::ShardedHistogramVec> = LazyLock::new(|| {
+    register(tikv_client::metrics::ShardedHistogramVec::new(
         HistogramOpts::new(
             "tidb_server_conn_idle_duration_seconds",
             "Bucketed histogram of connection idle time (s).",
@@ -816,10 +817,11 @@ where
 pub static RESETTABLE_PLAN_CACHE_COUNTER_FORT_TEST: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Go `PlanCacheCounter` (`pkg/metrics`).
-pub static PLAN_CACHE_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
+/// Go `PlanCacheCounter` (`pkg/metrics`): counted at every cached
+/// execution from every worker, so sharded per thread.
+pub static PLAN_CACHE_COUNTER: LazyLock<tikv_client::metrics::ShardedCounterVec> = LazyLock::new(|| {
     register_once(
-        CounterVec::new(
+        tikv_client::metrics::ShardedCounterVec::new(
             Opts::new("plan_cache_total", "Counter of query using plan cache.")
                 .namespace("tidb")
                 .subsystem("server"),

@@ -1188,7 +1188,9 @@ impl ReaderPins {
 /// without unsafe lifetime extension; random hash order avoids sorted-name chains.
 #[derive(Debug)]
 pub(crate) struct BorrowCache<T> {
-    root: std::sync::OnceLock<Box<BorrowNode<T>>>,
+    /// One tree per value of the hash's top bits: a lookup walks one of
+    /// them, six levels (cold cache lines) shallower than a single tree.
+    roots: [std::sync::OnceLock<Box<BorrowNode<T>>>; BORROW_ROOTS],
     /// Randomly seeded, as the catalog's own maps (foldhash): every name
     /// lookup of every statement hashes here, and SipHash cost 0.06% of CPU
     /// at 256 threads on the testbed.
@@ -1202,10 +1204,13 @@ struct BorrowNode<T> {
     left: std::sync::OnceLock<Box<BorrowNode<T>>>,
     right: std::sync::OnceLock<Box<BorrowNode<T>>>,
 }
+/// [`BorrowCache`]'s trees, selected by the hash's top six bits.
+const BORROW_ROOTS: usize = 64;
+
 impl<T> Default for BorrowCache<T> {
     fn default() -> Self {
         Self {
-            root: Default::default(),
+            roots: std::array::from_fn(|_| std::sync::OnceLock::new()),
             hash: Default::default(),
         }
     }
@@ -1218,6 +1223,9 @@ impl<T> BorrowCache<T> {
         table.hash(&mut hasher);
         hasher.finish()
     }
+    fn root(&self, hash: u64) -> &std::sync::OnceLock<Box<BorrowNode<T>>> {
+        &self.roots[(hash >> (64 - BORROW_ROOTS.trailing_zeros())) as usize]
+    }
     fn hash(&self, key: &crate::CatalogTableKey) -> u64 {
         self.hash_parts(&key.database, &key.table)
     }
@@ -1227,7 +1235,7 @@ impl<T> BorrowCache<T> {
     }
     pub fn get_by_strs(&self, database: &str, table: &str) -> Option<(&crate::CatalogTableKey, &T)> {
         let hash = self.hash_parts(database, table);
-        let mut cell = &self.root;
+        let mut cell = self.root(hash);
         loop {
             let node = cell.get()?;
             match (hash, database, table).cmp(&(
@@ -1244,7 +1252,7 @@ impl<T> BorrowCache<T> {
     pub fn insert(&self, key: crate::CatalogTableKey, value: T) -> (&crate::CatalogTableKey, &T) {
         let hash = self.hash(&key);
         let mut value = Some(value);
-        let mut cell = &self.root;
+        let mut cell = self.root(hash);
         loop {
             let node = cell.get_or_init(|| {
                 Box::new(BorrowNode {
@@ -1265,6 +1273,42 @@ impl<T> BorrowCache<T> {
                 std::cmp::Ordering::Greater => cell = &node.right,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod borrow_cache_tests {
+    use crate::CatalogTableKey;
+
+    fn key(database: &str, table: &str) -> CatalogTableKey {
+        CatalogTableKey { database: database.to_owned(), table: table.to_owned() }
+    }
+
+    /// Every inserted name is found at the address its first insert
+    /// published, from any thread, and an absent one is not.
+    #[test]
+    fn names_are_found_where_first_inserted() {
+        let cache = super::BorrowCache::<usize>::default();
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let cache = &cache;
+                scope.spawn(move || {
+                    for i in 0..500 {
+                        let (_, value) = cache.insert(key("db", &format!("t{i}")), i * 10 + worker);
+                        assert_eq!(*value / 10, i);
+                    }
+                });
+            }
+        });
+        for i in 0..500 {
+            let (found, value) = cache.get_by_strs("db", &format!("t{i}")).expect("inserted");
+            assert_eq!(found, &key("db", &format!("t{i}")));
+            assert_eq!(*value / 10, i);
+            let again = cache.insert(key("db", &format!("t{i}")), usize::MAX).1;
+            assert!(std::ptr::eq(again, value), "a second insert returns the first value");
+        }
+        assert!(cache.get_by_strs("db", "t500").is_none());
+        assert!(cache.get_by_strs("other", "t1").is_none());
     }
 }
 

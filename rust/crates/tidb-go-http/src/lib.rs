@@ -340,7 +340,17 @@ impl Client {
             Ok(request)
         };
         let request = build()?;
-        let response = match self.idle(&key) {
+        // Go `Transport.getConn` takes a kept-alive connection the previous
+        // response gave back, waiting for it if its connection goroutine has
+        // not yet marked it ready (`queueForIdleConn`); one that closed
+        // instead is replaced by a dial.
+        let mut idle = self.idle(&key);
+        if let Some(sender) = &mut idle {
+            if sender.ready().await.is_err() {
+                idle = None;
+            }
+        }
+        let response = match idle {
             Some(mut sender) => {
                 match sender.send_request(request).await {
                     Ok(response) => (sender, response),
@@ -393,7 +403,10 @@ impl Client {
         let mut idle = self.0.idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let senders = idle.get_mut(key)?;
         while let Some((sender, since)) = senders.pop() {
-            if since.elapsed() < IDLE_TIMEOUT && !sender.is_closed() && sender.is_ready() {
+            // Not yet ready is fine: the previous response's end may still
+            // be on its way through the connection's task, which the caller
+            // waits for.
+            if since.elapsed() < IDLE_TIMEOUT && !sender.is_closed() {
                 return Some(sender);
             }
         }

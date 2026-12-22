@@ -245,7 +245,28 @@ impl BasePlan {
         if ignore_suffix {
             self.tp.clone()
         } else {
-            format!("{}_{}", self.tp, self.id)
+            // `{tp}_{id}` without the formatting machinery: every DAG built
+            // for a cop read names each of its executors this way.
+            let mut digits = [0u8; 11];
+            let mut at = digits.len();
+            let mut id = i64::from(self.id).unsigned_abs();
+            loop {
+                at -= 1;
+                digits[at] = b'0' + (id % 10) as u8;
+                id /= 10;
+                if id == 0 {
+                    break;
+                }
+            }
+            if self.id < 0 {
+                at -= 1;
+                digits[at] = b'-';
+            }
+            let mut text = String::with_capacity(self.tp.len() + 1 + digits.len() - at);
+            text.push_str(&self.tp);
+            text.push('_');
+            text.push_str(std::str::from_utf8(&digits[at..]).expect("ASCII digits"));
+            text
         }
     }
 
@@ -418,6 +439,7 @@ pub enum PlanErrorKind {
 impl PlanError {
     /// An expression error that must retain its typed client-facing identity.
     #[must_use]
+    #[cold]
     pub fn eval(error: EvalError) -> Self {
         Self {
             message: format!("{error:?}"),
@@ -427,6 +449,7 @@ impl PlanError {
 
     /// Go `plannererrors.ErrInternal.GenWithStack(msg)`.
     #[must_use]
+    #[cold]
     pub fn internal(message: impl Into<String>) -> Self {
         Self {
             kind: PlanErrorKind::Internal,
@@ -437,6 +460,7 @@ impl PlanError {
     /// A subquery evaluated during planning needs memory-table rows the
     /// session has not retrieved; see [`PlanErrorKind::MemTableRetrievalNeeded`].
     #[must_use]
+    #[cold]
     pub fn mem_table_retrieval_needed() -> Self {
         Self {
             message: "a memory table was read without its rows being retrieved".to_owned(),
@@ -464,6 +488,7 @@ impl PlanError {
 }
 
 impl From<tidb_terror::MysqlError> for PlanError {
+    #[cold]
     fn from(error: tidb_terror::MysqlError) -> Self {
         Self {
             message: error.message.clone(),
@@ -473,6 +498,7 @@ impl From<tidb_terror::MysqlError> for PlanError {
 }
 
 impl From<tidb_terror::TerrorError> for PlanError {
+    #[cold]
     fn from(error: tidb_terror::TerrorError) -> Self {
         tidb_terror::MysqlError::from_terror(&error).into()
     }
@@ -569,6 +595,17 @@ pub fn possible_properties_equal(
 mod tests {
     use super::*;
 
+    /// The hand-built `{tp}_{id}` is exactly Go's `fmt.Sprintf("%s_%d")`.
+    #[test]
+    fn explain_id_spells_type_and_id() {
+        let mut plan = BasePlan::new(&PlanIdAllocator::new(), "TableRangeScan", 0);
+        for id in [0, 1, 9, 10, 42, 999_999, i32::MAX, -1, -10, i32::MIN] {
+            plan.set_id(id);
+            assert_eq!(plan.explain_id(false), format!("TableRangeScan_{id}"));
+        }
+        assert_eq!(plan.explain_id(true), "TableRangeScan");
+    }
+
     #[test]
     fn plan_id_allocator_matches_go_add_one() {
         let alloc = PlanIdAllocator::new();
@@ -663,6 +700,7 @@ mod tests {
 /// message and the executor lifts the error as `Exec(Eval(..))`, losing the
 /// typed variant the plan-time resolution path produces.
 impl From<EvalError> for PlanError {
+    #[cold]
     fn from(error: EvalError) -> Self {
         match error {
             EvalError::UnknownColumnInClause(column, clause) => Self::from(

@@ -114,10 +114,10 @@ thread_local! {
     static RESOLVED_OBSERVERS: std::cell::RefCell<ResolvedSeries<crate::metrics::ClientGoObserver>> =
         std::cell::RefCell::default();
     static RESOLVED_STATIC_INT_COUNTERS: std::cell::RefCell<
-        std::collections::HashMap<(usize, &'static str), prometheus::IntCounter>,
+        crate::util::fx_hash::FxHashMap<(usize, &'static str), prometheus::IntCounter>,
     > = std::cell::RefCell::default();
     static RESOLVED_STATIC_HISTOGRAMS: std::cell::RefCell<
-        std::collections::HashMap<(usize, &'static str), crate::metrics::ShardedHistogram>,
+        crate::util::fx_hash::FxHashMap<(usize, &'static str), crate::metrics::ShardedHistogram>,
     > = std::cell::RefCell::default();
 }
 
@@ -1166,7 +1166,7 @@ struct RpcMetrics {
     commit: crate::metrics::ClientGoObserver,
     pessimistic_lock: crate::metrics::ClientGoObserver,
     other: arc_swap::ArcSwap<
-        std::collections::HashMap<(&'static str, bool, bool), crate::metrics::ClientGoObserver>,
+        crate::util::fx_hash::FxHashMap<(&'static str, bool, bool), crate::metrics::ClientGoObserver>,
     >,
 }
 
@@ -1182,7 +1182,7 @@ impl RpcMetrics {
             prewrite: common(crate::store::CommandType::Prewrite),
             commit: common(crate::store::CommandType::Commit),
             pessimistic_lock: common(crate::store::CommandType::PessimisticLock),
-            other: arc_swap::ArcSwap::from_pointee(std::collections::HashMap::new()),
+            other: arc_swap::ArcSwap::from_pointee(crate::util::fx_hash::FxHashMap::default()),
             vec,
             store,
             source,
@@ -1264,7 +1264,7 @@ pub(crate) struct StoreRpcMetrics {
     /// client-go `rpcLatHist`.
     send_request: RpcMetrics,
     /// client-go `rpcSrcLatSum`, by request source.
-    by_source: arc_swap::ArcSwap<std::collections::HashMap<String, Arc<RpcMetrics>>>,
+    by_source: arc_swap::ArcSwap<crate::util::fx_hash::FxHashMap<String, Arc<RpcMetrics>>>,
     /// Fast caches for the two hottest request sources to avoid ArcSwap+HashMap lookup.
     source_empty: std::sync::OnceLock<Arc<RpcMetrics>>,
     source_external_oltp: std::sync::OnceLock<Arc<RpcMetrics>>,
@@ -1279,7 +1279,7 @@ impl StoreRpcMetrics {
         Self {
             store_id,
             send_request: RpcMetrics::new(&TIKV_SEND_REQUEST_DURATION, store.clone(), None),
-            by_source: arc_swap::ArcSwap::from_pointee(std::collections::HashMap::new()),
+            by_source: arc_swap::ArcSwap::from_pointee(crate::util::fx_hash::FxHashMap::default()),
             source_empty: std::sync::OnceLock::new(),
             source_external_oltp: std::sync::OnceLock::new(),
             net_latency_external: TIKV_RPC_NET_LATENCY.with_label_values(&[&store, "false"]),
@@ -1362,7 +1362,7 @@ impl StoreRpcMetrics {
             Some(source.to_owned()),
         ));
         self.by_source.rcu(|by_source| {
-            let mut by_source = std::collections::HashMap::clone(by_source);
+            let mut by_source = crate::util::fx_hash::FxHashMap::clone(by_source);
             by_source
                 .entry(source.to_owned())
                 .or_insert_with(|| Arc::clone(&metrics));

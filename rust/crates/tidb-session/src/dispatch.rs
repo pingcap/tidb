@@ -261,14 +261,15 @@ fn update_schema_if_necessary(
             false,
         ));
     };
-    let new_info = new_table.meta();
-    let old_info = old_table.meta();
-    let (new_id, new_revision) = { let info = new_info.read(); (info.id, info.revision) };
-    let (old_id, old_revision) = { let info = old_info.read(); (info.id, info.revision) };
+    // Read in place: the tables are the images every session shares.
+    let (new_id, new_revision) = { let info = new_table.read_meta(); (info.id, info.revision) };
+    let (old_id, old_revision) = { let info = old_table.read_meta(); (info.id, info.revision) };
     if new_id == old_id && new_revision == old_revision {
         // The same table: Go's overlay would hold what the image holds.
         return Ok((new_id, domain_schema_ver, false));
     }
+    let new_info = new_table.meta();
+    let old_info = old_table.meta();
     let mut entry = entry;
     if new_revision != old_revision && !pessimistic_read_consistency {
         let old = old_info.read();
@@ -1255,17 +1256,20 @@ impl Session {
         self.mdl_statement_tables.write().clear();
         let schema_version = self.lock_catalog()?.schema_version();
         if let Some(names) = kept.and_then(|kept| kept.get(schema_version)) {
-            return self.record_mdl_related_tables(template, &names);
+            self.record_mdl_related_tables(template, &names)?;
+        } else {
+            let mut stmt = template.clone();
+            let names = tidb_planner::preprocess::preprocess(&mut stmt, &*self)
+                .map_err(tidb_executor::driver::planner_error_to_driver)?
+                .table_names
+                .share();
+            if let Some(kept) = kept {
+                kept.set(schema_version, std::sync::Arc::clone(&names));
+            }
+            self.record_mdl_related_tables(&stmt, &names)?;
         }
-        let mut stmt = template.clone();
-        let names = tidb_planner::preprocess::preprocess(&mut stmt, &*self)
-            .map_err(tidb_executor::driver::planner_error_to_driver)?
-            .table_names
-            .share();
-        if let Some(kept) = kept {
-            kept.set(schema_version, std::sync::Arc::clone(&names));
-        }
-        self.record_mdl_related_tables(&stmt, &names)
+        self.mdl_tables_recorded_by_plan_cache = true;
+        Ok(())
     }
 
     /// Returns whether a table changed since the transaction began was
@@ -1297,16 +1301,18 @@ impl Session {
     /// `tryLockMDLAndUpdateSchemaIfNecessary` does with the table it just
     /// resolved (see [`Self::implicit_mlog_of`]).
     fn record_mdl_named_tables(&mut self, names: &[(String, String)], implicit_mlogs: bool) -> Result<bool, DriverError> {
-        let Some(sink) = self.mdl_related_tables.clone() else {
+        // Borrowed, not cloned: the latest schema is the node's, shared by
+        // every session, so a count on it would bounce between cores.
+        let Some(sink) = self.mdl_related_tables.as_ref() else {
             return Ok(false);
         };
         let version = self.cluster_schema_version_now();
-        let current_db = self.current_database().to_owned();
+        let current_db = self.current_database();
         // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s early returns: no MDL,
         // a `tidb_snapshot` schema, a staleness transaction.
         let latest_info_schema = self
             .latest_info_schema
-            .clone()
+            .as_ref()
             .filter(|_| tidb_vardef::is_mdl_enabled(false))
             .filter(|_| self.snapshot_schema.is_none() && !self.is_staleness_txn());
         let pessimistic_read_consistency = self.statement_is_pessimistic() && self.is_read_committed();
@@ -1321,8 +1327,9 @@ impl Session {
         let mut mlogs = Vec::new();
         let mode = self.mdl_statement_locks;
         for (db, table) in names {
-            let db = if db.is_empty() { &current_db } else { db };
-            match catalog.related_table_id_for_mdl(db, table) {
+            let db = if db.is_empty() { current_db } else { db };
+            let related = self.statement_handles.mdl_name_ids.borrow_mut().resolve(&catalog, db, table);
+            match related {
                 Some(Some(table_id)) => {
                     // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s
                     // internal-session skips (fd418040e3b).
@@ -1670,9 +1677,13 @@ impl Session {
         dml_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
     ) -> Result<PendingExecution, DriverError> {
         // A statement locks nothing until its preprocessing decides it does
-        // (`record_mdl_related_tables`).
-        self.mdl_statement_locks = crate::MdlStatementLocks::Off;
-        self.mdl_statement_tables.write().clear();
+        // (`record_mdl_related_tables`), unless a cached EXECUTE recorded its
+        // tables already (`update_prepared_tables_for_plan_cache`).
+        let mdl_recorded = std::mem::take(&mut self.mdl_tables_recorded_by_plan_cache);
+        if !mdl_recorded {
+            self.mdl_statement_locks = crate::MdlStatementLocks::Off;
+            self.mdl_statement_tables.write().clear();
+        }
         // Go `ResetContextOfStmt`'s new `StmtCtx`: no related tables yet.
         self.statement_handles.stmt_related_table_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         // Go `ResetContextOfStmt`'s `PreserveFoundRows`, by the statement it
@@ -1717,19 +1728,18 @@ impl Session {
         self.record_preprocess_effects(&mut scan);
         // An execution of a prepared statement preprocesses its EXECUTE,
         // which reads no variable under a SELECT.
-        // Most statements read no user variable: they share one empty set.
-        static NO_READONLY_USER_VARS: std::sync::OnceLock<std::sync::Arc<std::collections::HashSet<String>>> =
-            std::sync::OnceLock::new();
+        // Most statements read no user variable: an empty set left by the
+        // previous statement stays (no reference count is written).
         let readonly_user_vars = if prepared.is_none() {
             std::mem::take(&mut scan.readonly_user_vars)
         } else {
             std::collections::HashSet::new()
         };
-        self.readonly_user_vars = if readonly_user_vars.is_empty() {
-            std::sync::Arc::clone(NO_READONLY_USER_VARS.get_or_init(std::sync::Arc::default))
-        } else {
-            std::sync::Arc::new(readonly_user_vars)
-        };
+        if !readonly_user_vars.is_empty() {
+            self.readonly_user_vars = std::sync::Arc::new(readonly_user_vars);
+        } else if !self.readonly_user_vars.is_empty() {
+            self.readonly_user_vars = std::sync::Arc::default();
+        }
         self.validate_statement_in_txn(&stmt, self.server_status_in_trans())?;
         self.validate_statement_read_only_in_staleness(&stmt)?;
         self.check_explain_target_for_update_ts(&stmt)?;
@@ -1742,7 +1752,9 @@ impl Session {
             // not the active transaction or its write buffer.
             return self.run_snapshot_statement_in_transaction(self.vars.snapshot_ts(), stmt);
         }
-        self.record_mdl_related_tables(&stmt, &scan.table_names)?;
+        if !mdl_recorded {
+            self.record_mdl_related_tables(&stmt, &scan.table_names)?;
+        }
         // Go `resolveExecuteStmt`: an EXECUTE of a statement PREPAREd as a
         // stale read reads where its evaluator says.
         if prepared.is_some() {

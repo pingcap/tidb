@@ -54,6 +54,9 @@
 use tidb_kv::store_type::StoreType;
 use std::any::Any;
 use std::collections::HashMap;
+
+/// A statement's per-plan-ID records, read on every cop response: foldhash.
+type PlanMap<V> = HashMap<i64, V, foldhash::fast::RandomState>;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
 use std::sync::Arc;
@@ -1085,15 +1088,18 @@ pub(crate) struct RuntimeStatsCollInner {
     /// keep `RootRuntimeStats.basic == None`.
     spare_basics: Vec<Arc<BasicRuntimeStats>>,
     /// Go `RuntimeStatsColl.rootStats` (overflow map when >8 root operators exist).
-    root_stats: HashMap<i64, Arc<Mutex<RootRuntimeStats>>>,
+    root_stats: PlanMap<Arc<Mutex<RootRuntimeStats>>>,
     /// Go `RuntimeStatsColl.copStats`.
-    cop_stats: HashMap<i64, Arc<Mutex<CopRuntimeStats>>>,
+    cop_stats: PlanMap<Arc<Mutex<CopRuntimeStats>>>,
+    /// Uniquely-owned cop stats recycled by `reset()`: a statement's cop
+    /// reads fill these instead of allocating.
+    spare_cops: Vec<Arc<Mutex<CopRuntimeStats>>>,
     /// Go `RuntimeStatsColl.analyzeScanBytes`.
-    analyze_scan_bytes: HashMap<i64, f64>,
+    analyze_scan_bytes: PlanMap<f64>,
     /// Go `RuntimeStatsColl.tiFlashExecutionUnits`.
-    pub(crate) tiflash_execution_units: HashMap<i64, crate::tiflash_execution_units::TiFlashExecutionUnits>,
+    pub(crate) tiflash_execution_units: PlanMap<crate::tiflash_execution_units::TiFlashExecutionUnits>,
     /// Go `RuntimeStatsColl.copResponseSummaryExpected`.
-    cop_response_summary_expected: HashMap<i64, CopResponseSummaryExpectation>,
+    cop_response_summary_expected: PlanMap<CopResponseSummaryExpectation>,
     /// Go `RuntimeStatsColl.stmtCopStats`.
     stmt_cop_stats: StmtCopRuntimeStats,
 }
@@ -1162,6 +1168,29 @@ impl RuntimeStatsCollInner {
                     }
                     spare_roots.push(stats);
                 }
+            }
+        }
+    }
+
+    /// A cop record holding `value`, from the spares when there is one.
+    fn new_cop(spare: &mut Vec<Arc<Mutex<CopRuntimeStats>>>, value: CopRuntimeStats) -> Arc<Mutex<CopRuntimeStats>> {
+        match spare.pop() {
+            Some(mut kept) => {
+                match Arc::get_mut(&mut kept) {
+                    Some(mutex) => *mutex.get_mut().expect("CopRuntimeStats mutex poisoned") = value,
+                    None => return Arc::new(Mutex::new(value)),
+                }
+                kept
+            }
+            None => Arc::new(Mutex::new(value)),
+        }
+    }
+
+    /// Empties the cop records, keeping the ones nothing else holds.
+    fn reset_cops(&mut self) {
+        for (_, mut stats) in self.cop_stats.drain() {
+            if self.spare_cops.len() < Self::INLINE_ROOT_LIMIT && Arc::get_mut(&mut stats).is_some() {
+                self.spare_cops.push(stats);
             }
         }
     }
@@ -1313,7 +1342,7 @@ impl RuntimeStatsColl {
         let mut inner = self.inner.lock().expect("RuntimeStatsColl mutex poisoned");
         inner.reset_roots();
         if !inner.cop_stats.is_empty() {
-            inner.cop_stats.clear();
+            inner.reset_cops();
         }
         if !inner.tiflash_execution_units.is_empty() {
             inner.tiflash_execution_units.clear();
@@ -1686,23 +1715,24 @@ impl RuntimeStatsColl {
                     if override_id.is_none_or(|id| id == plan_id) {
                         cop_val.record_summary_evidence(summary);
                         cop_val.stats.merge_exec_summary(summary);
-                        inner.cop_stats.insert(plan_id, Arc::new(Mutex::new(cop_val)));
+                        let cop = RuntimeStatsCollInner::new_cop(&mut inner.spare_cops, cop_val);
+                        inner.cop_stats.insert(plan_id, cop);
                         inner.stmt_cop_stats.merge_exec_summary(summary);
                         return;
                     }
-                    inner.cop_stats.insert(plan_id, Arc::new(Mutex::new(cop_val)));
+                    let cop = RuntimeStatsCollInner::new_cop(&mut inner.spare_cops, cop_val);
+                    inner.cop_stats.insert(plan_id, cop);
                     plan_id = override_id.unwrap();
                 } else {
-                    inner.cop_stats.insert(plan_id, Arc::new(Mutex::new(cop_val)));
+                    let cop = RuntimeStatsCollInner::new_cop(&mut inner.spare_cops, cop_val);
+                    inner.cop_stats.insert(plan_id, cop);
                     return;
                 }
             }
             if let Some(summary) = summary {
+                let spare = &mut inner.spare_cops;
                 let entry = inner.cop_stats.entry(plan_id).or_insert_with(|| {
-                    Arc::new(Mutex::new(CopRuntimeStats {
-                        store_type,
-                        ..CopRuntimeStats::default()
-                    }))
+                    RuntimeStatsCollInner::new_cop(spare, CopRuntimeStats { store_type, ..CopRuntimeStats::default() })
                 });
                 let mut cop = entry.lock().expect("CopRuntimeStats mutex poisoned");
                 cop.record_summary_evidence(summary);
@@ -1739,11 +1769,10 @@ impl RuntimeStatsColl {
             } else if plan_id > 0 {
                 let resolved_id = get_plan_id_from_execution_summary(summary)
                     .unwrap_or_else(|| plan_id as i64);
-                let entry = inner.cop_stats.entry(resolved_id).or_insert_with(|| {
-                    Arc::new(Mutex::new(CopRuntimeStats {
-                        store_type,
-                        ..CopRuntimeStats::default()
-                    }))
+                let state = &mut *inner;
+                let spare = &mut state.spare_cops;
+                let entry = state.cop_stats.entry(resolved_id).or_insert_with(|| {
+                    RuntimeStatsCollInner::new_cop(spare, CopRuntimeStats { store_type, ..CopRuntimeStats::default() })
                 });
                 let mut cop = entry.lock().expect("CopRuntimeStats mutex poisoned");
                 cop.record_summary_evidence(summary);

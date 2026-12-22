@@ -638,12 +638,28 @@ impl SimpleExecRegions {
     }
 }
 
-/// The node's [`crate::txn_manager::SchemaPins`]: its MDL registry.
-struct NodeSchemaPins(Arc<tidb_ddl::schema_sync::SchemaPinRegistry>);
+/// The node's [`crate::txn_manager::SchemaPins`]: its MDL registry, and the
+/// session's own slot in it. Every statement pins the schema; with the slot
+/// kept, a pin takes no read of the registry every connection shares.
+struct NodeSchemaPins {
+    registry: Arc<tidb_ddl::schema_sync::SchemaPinRegistry>,
+    slot: std::sync::OnceLock<(u64, Arc<tidb_ddl::schema_sync::ConnPinSlot>)>,
+}
+
+impl NodeSchemaPins {
+    fn new(registry: Arc<tidb_ddl::schema_sync::SchemaPinRegistry>) -> Self {
+        Self { registry, slot: std::sync::OnceLock::new() }
+    }
+}
 
 impl crate::txn_manager::SchemaPins for NodeSchemaPins {
     fn hold(&self, connection_id: u64, version: i64) -> Box<dyn Send> {
-        Box::new(self.0.hold(connection_id, version))
+        let (kept_id, slot) = self.slot.get_or_init(|| (connection_id, self.registry.connection(connection_id)));
+        if *kept_id == connection_id {
+            Box::new(tidb_ddl::schema_sync::SchemaPinGuard::hold(slot, version))
+        } else {
+            Box::new(self.registry.hold(connection_id, version))
+        }
     }
 }
 
@@ -665,6 +681,10 @@ pub(crate) struct NodeCommitShared {
     /// tables the transaction skipped MDL on are kept (fd418040e3b).
     pub(crate) schema_pins: Arc<tidb_ddl::schema_sync::SchemaPinRegistry>,
     pub(crate) connection_id: u64,
+    /// This connection's slot in `schema_pins`, kept once first read: a
+    /// commit and each autocommit read's end ask it, with no lookup in the
+    /// registry every connection shares.
+    pub(crate) pin_slot: std::sync::OnceLock<Arc<tidb_ddl::schema_sync::ConnPinSlot>>,
     /// The session's catalog (Go `GetTxnInfoSchema`'s owner), taken from the
     /// session at its first statement: a node session keeps one catalog for
     /// its life, so the statements' hooks share it instead of each cloning
@@ -734,7 +754,10 @@ impl CommitHooks for NodeCommitHooks {
     }
 
     fn skipped_mdl_tables(&self) -> Vec<(i64, bool)> {
-        self.shared.schema_pins.skipped_mdl_tables(self.shared.connection_id)
+        self.shared
+            .pin_slot
+            .get_or_init(|| self.shared.schema_pins.connection(self.shared.connection_id))
+            .skipped_mdl_tables()
     }
 
     fn binding_records_changed(&self, buffer: &MutationBuffer) -> bool {
@@ -949,8 +972,8 @@ impl<'s> ClusterServerSession<'s> {
         // Go `SetOptionsOnTxnActive` reads the session values when the
         // transaction activates, so a pending one follows each statement's.
         if let Some(transaction) = self.node.txn.explicit() {
-            transaction
-                .set_activation_options(TxnManager::statement_transaction_options(&self.session));
+            let session = &self.session;
+            transaction.set_activation_options(&mut || TxnManager::statement_transaction_options(session));
         }
         Ok(())
     }
@@ -2358,8 +2381,8 @@ impl<'s> ClusterServerSession<'s> {
         // execution will use, not the state preceding the statement refresh.
         let params = crate::domain::pipeline_session::prepared_parameters(values);
         let sql = Arc::clone(statement.sql());
-        let prepared_ast = statement.prepared_ast().cloned();
-        let snapshot_ts_evaluator = prepared_ast.as_ref().and_then(crate::PreparedAst::snapshot_ts_evaluator);
+        let prepared_ast = statement.prepared_ast();
+        let snapshot_ts_evaluator = prepared_ast.and_then(crate::PreparedAst::snapshot_ts_evaluator);
         self.session.set_executing_snapshot_ts_evaluator(snapshot_ts_evaluator);
         let retained = statement.template();
         let (effective_template, binding_sql) = retained.map_or((None, None), |template| {
@@ -2372,8 +2395,6 @@ impl<'s> ClusterServerSession<'s> {
         // `Optimize` planned it: a cached plan when it binds, a rebuilt one
         // when the compile boundary succeeds (counted once, however many
         // attempts the statement takes).
-        let mut stmt_node_count =
-            effective.and_then(|template| self.session.stmt_node_count(template));
         let compiles = self.session.successful_compiles();
         // Plan-cache validation must see the current schema before the read
         // policy is declared. Rebuilding only inside the statement lifecycle
@@ -2385,6 +2406,8 @@ impl<'s> ClusterServerSession<'s> {
             .lock_catalog()
             .map_err(map_error)?
             .schema_version();
+        // The statement's resource group, resolved once for both its
+        // statement count and its context.
         let resource_group = match effective {
             Some(template) => self.session.statement_resource_group(template).into_owned(),
             None => self
@@ -2392,6 +2415,11 @@ impl<'s> ClusterServerSession<'s> {
                 .statement_resource_group_sql(statement.sql())
                 .map_err(map_error)?,
         };
+        let mut stmt_node_count = effective.and_then(|template| {
+            // An EXECUTE counts its prepared statement, whose group is its own.
+            let same = !matches!(template, Stmt::Session(session) if matches!(&**session, tidb_ast::SessionStmt::Execute { .. }));
+            self.session.stmt_node_count_in_group(template, same.then_some(resource_group.as_str()))
+        });
         self.prepare_statement_context(
             &resource_group,
             effective.is_some_and(|stmt| matches!(stmt, Stmt::Query(_))),
@@ -2421,7 +2449,7 @@ impl<'s> ClusterServerSession<'s> {
                     .begin_prepared_routed_statement_observation_with_digest(
                         &sql,
                         template,
-                        prepared_ast.as_ref().map(crate::PreparedAst::shared_statement),
+                        prepared_ast.map(crate::PreparedAst::shared_statement),
                         statement.normalized_sql(),
                         statement.sql_digest(),
                     );
@@ -2435,13 +2463,12 @@ impl<'s> ClusterServerSession<'s> {
             self.session.reset_context_of_prepared_stmt(
                 &sql,
                 template,
-                prepared_ast.as_ref().map(crate::PreparedAst::shared_statement),
+                prepared_ast.map(crate::PreparedAst::shared_statement),
             );
             self.session.set_binary_prepared_execution(false);
             // Go `GetPlanFromPlanCache` step 3, before the lookups below.
             // The kept names are the retained statement's, not a binding's.
             let kept = prepared_ast
-                .as_ref()
                 .filter(|prepared| std::ptr::eq(prepared.statement(), template))
                 .map(crate::PreparedAst::table_names);
             self.session
@@ -2470,14 +2497,14 @@ impl<'s> ClusterServerSession<'s> {
         let select_candidate = if !cache_allowed {
             None
         } else {
-            statement.select_plan()
+            statement.select_plan_ref()
         };
         let fast_select = select_candidate.is_some();
         // A cacheable prepared DML is looked up inside the statement
         // lifecycle below, as a SELECT is: a miss's `Optimize` evaluates an
         // uncorrelated subquery against the statement's snapshot (Go reads
         // it through the provider `ExecuteStmt` started before `Compile`).
-        let dml_candidate = cache_allowed.then(|| statement.dml_plan()).flatten();
+        let dml_candidate = cache_allowed.then(|| statement.dml_plan_ref()).flatten();
         let direct_dml = dml_candidate.is_some();
         let direct = fast_select || direct_dml;
         // A retained SELECT a cached plan may serve only needs its values
@@ -2488,7 +2515,7 @@ impl<'s> ClusterServerSession<'s> {
             && matches!(effective_template, Some(std::borrow::Cow::Borrowed(_)))
             && prepared_ast.is_some();
         if checked_unbound {
-            if let Some(prepared) = &prepared_ast {
+            if let Some(prepared) = prepared_ast {
                 if let Err(error) = tidb_executor::check_bind(prepared.marker_orders(), &params) {
                     generate_new_plan_error = Some(tidb_executor::compiler::GenerateNewPlanError {
                         error,
@@ -2549,7 +2576,6 @@ impl<'s> ClusterServerSession<'s> {
                             &params,
                             failure.clone(),
                             prepared_ast
-                                .as_ref()
                                 .expect("a cached plan retains its definition"),
                         );
                     }
@@ -2568,7 +2594,6 @@ impl<'s> ClusterServerSession<'s> {
                                     &params,
                                     failure,
                                     prepared_ast
-                                        .as_ref()
                                         .expect("a cached plan retains its definition"),
                                 );
                             }
@@ -2580,7 +2605,6 @@ impl<'s> ClusterServerSession<'s> {
                         session.open_prepared_record_set_for(
                             cached,
                             prepared_ast
-                                .as_ref()
                                 .expect("cached SELECT retains its definition"),
                         )
                     } else {
@@ -2597,7 +2621,6 @@ impl<'s> ClusterServerSession<'s> {
                         session.open_bound_record_set_for(
                             bound,
                             prepared_ast
-                                .as_ref()
                                 .expect("prepared query retains its definition"),
                         )
                     }
@@ -2612,7 +2635,7 @@ impl<'s> ClusterServerSession<'s> {
                     session.close_context_of_prepared_stmt();
                 }
                 opened.map_err(|error| {
-                    map_error(prepared_ast.as_ref().map_or_else(
+                    map_error(prepared_ast.map_or_else(
                         || error.clone(),
                         |prepared| prepared.schema_change_error(schema_version, error.clone()),
                     ))
@@ -2620,7 +2643,7 @@ impl<'s> ClusterServerSession<'s> {
             });
             telemetry.update_telemetry_metric();
             let result = result?;
-            if let Some(prepared) = &prepared_ast {
+            if let Some(prepared) = prepared_ast {
                 prepared.set_schema_version(schema_version);
             }
             telemetry.count_executed_statement();
@@ -2642,7 +2665,6 @@ impl<'s> ClusterServerSession<'s> {
                         &params,
                         failure.clone(),
                         prepared_ast
-                            .as_ref()
                             .expect("a cached plan retains its definition"),
                     )
                     .map_err(map_error);
@@ -2650,7 +2672,6 @@ impl<'s> ClusterServerSession<'s> {
             if let Some(plan) = &dml_candidate {
                 let template = effective.expect("cacheable prepared DML retains a statement");
                 let prepared = prepared_ast
-                    .as_ref()
                     .expect("direct prepared DML has its retained definition");
                 match session.get_plan_from_plan_cache(plan, &params, template, binding_sql.as_deref()) {
                     Ok(Some(cached)) => {
@@ -2675,7 +2696,6 @@ impl<'s> ClusterServerSession<'s> {
                     .run_parsed_bound_owned_for(
                         bound,
                         prepared_ast
-                            .as_ref()
                             .expect("a retained template has its prepared definition"),
                     )
                     .map_err(map_error)
@@ -2686,7 +2706,7 @@ impl<'s> ClusterServerSession<'s> {
             }
         });
         let attempt = attempt.map_err(|error| {
-            if let Some(prepared) = &prepared_ast {
+            if let Some(prepared) = prepared_ast {
                 let driver_error = crate::DriverError::Mysql(
                     tidb_terror::MysqlError::from_parts(
                         error.code,
@@ -2703,7 +2723,7 @@ impl<'s> ClusterServerSession<'s> {
             error
         });
         if attempt.is_ok() {
-            if let Some(prepared) = &prepared_ast {
+            if let Some(prepared) = prepared_ast {
                 prepared.set_schema_version(schema_version);
             }
         }
@@ -3995,5 +4015,25 @@ fn redact_query_error(error: SqlQueryError) -> SqlQueryError {
         Redacted::Keep => error,
         Redacted::Message(message) => SqlQueryError { message, ..error },
         Redacted::Hidden => SqlQueryError::unknown(MASKING_DIAGNOSTIC_HIDDEN),
+    }
+}
+
+#[cfg(test)]
+mod schema_pin_tests {
+    use super::NodeSchemaPins;
+    use crate::txn_manager::SchemaPins;
+    use std::sync::Arc;
+
+    /// Every statement pins the schema: once a session holds its slot, a pin
+    /// and its release take the slot's lock alone, not a read of the
+    /// registry every connection shares.
+    #[test]
+    fn a_session_pins_its_schema_without_the_shared_registry() {
+        let registry = Arc::new(tidb_ddl::schema_sync::SchemaPinRegistry::default());
+        let pins = NodeSchemaPins::new(Arc::clone(&registry));
+        drop(pins.hold(7, 1));
+        let before = tidb_goruntime::lock_count::thread_locks();
+        drop(pins.hold(7, 2));
+        assert_eq!(tidb_goruntime::lock_count::thread_locks() - before, 2, "the slot's hold and release");
     }
 }

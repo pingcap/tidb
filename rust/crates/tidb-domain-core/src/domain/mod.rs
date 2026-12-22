@@ -884,8 +884,10 @@ pub struct Domain {
     resource_group_runtime_state:
         tidb_goruntime::sync::RwLock<Option<tidb_sessionctx::ResourceGroupRuntimeState>>,
     /// Go `Domain.GetRUVersion`: this domain's controller's RU version,
-    /// which its statements read.
-    ru_version_provider: tidb_goruntime::sync::RwLock<Option<tidb_sessionctx::RuVersionProvider>>,
+    /// read several times per statement. Publish the provider atomically
+    /// so point reads need no domain lock. The outer Arc holds the sized
+    /// handle to the controller's trait object.
+    ru_version_provider: arc_swap::ArcSwapOption<tidb_sessionctx::RuVersionProvider>,
     /// Go `ttlJobManager`.
     ttl_job_manager: std::sync::OnceLock<Arc<tidb_ttl_ttlworker::JobManager>>,
     /// Go master `mvService`, built on first use.
@@ -1283,7 +1285,7 @@ impl Domain {
             extract_task_handle: std::sync::OnceLock::new(),
             runaway: std::sync::OnceLock::new(),
             resource_group_runtime_state: tidb_goruntime::sync::RwLock::new(None),
-            ru_version_provider: tidb_goruntime::sync::RwLock::new(None),
+            ru_version_provider: arc_swap::ArcSwapOption::empty(),
             ttl_job_manager: std::sync::OnceLock::new(),
             mv_service: std::sync::OnceLock::new(),
             signing_cert_loop: std::sync::OnceLock::new(),
@@ -2099,19 +2101,13 @@ impl Domain {
     /// it, never another domain's: PD's controller config may give each
     /// keyspace its own RU version.
     pub fn install_ru_version_provider(&self, provider: tidb_sessionctx::RuVersionProvider) {
-        *self
-            .ru_version_provider
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(provider);
+        self.ru_version_provider.store(Some(Arc::new(provider)));
     }
 
     /// Go `Domain.GetRUVersion`'s source; `None` for a domain without a
     /// controller.
     pub fn ru_version_provider(&self) -> Option<tidb_sessionctx::RuVersionProvider> {
-        self.ru_version_provider
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.ru_version_provider.load().as_deref().cloned()
     }
 
     /// Installs the domain's info syncer, once.

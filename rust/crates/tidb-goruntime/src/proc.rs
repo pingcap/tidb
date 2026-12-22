@@ -709,10 +709,22 @@ impl Timers {
         (first != 0).then(|| std::time::Duration::from_nanos(first.saturating_sub(nanotime())))
     }
 
-    fn fire(&self) {
-        while self.remaining() == Some(std::time::Duration::ZERO) {
+    /// Wakes the due timers. `recent` is a clock reading taken just now
+    /// (0 for none): a worker turn passes the one it read after the
+    /// goroutine it ran, instead of reading the clock again (Go's
+    /// `checkTimers` takes one `now` for the turn too).
+    fn fire(&self, recent: u64) {
+        if self.first.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let now = if recent != 0 { recent } else { nanotime() };
+        loop {
+            let first = self.first.load(Ordering::Acquire);
+            if first == 0 || first > now {
+                return;
+            }
             let mut queue = self.queue.lock();
-            let Some(waker) = queue.pop_due(nanotime()) else {
+            let Some(waker) = queue.pop_due(now) else {
                 return;
             };
             self.update(&queue);
@@ -1569,8 +1581,16 @@ pub enum Priority {
 const CLASSES: usize = 3;
 /// Every this many picks, a worker scans the classes from the lowest.
 const STARVATION_PICK: u32 = 16;
-/// Poll periodically under saturation even when there is no idle worker.
-const RUN_SLICE_NS: u64 = 100_000;
+/// Poll periodically under saturation even when there is no idle worker:
+/// Go's sysmon backstop, which polls the network when nothing has for
+/// 10 ms. A busy Go P never polls on its own; replies reach it through the
+/// Ps that run out of work (here the idle workers' polls of a busy worker's
+/// sockets, [`THIEF_POLL_AFTER_NS`]). At 100 us a busy worker made about
+/// 15 `epoll_wait` calls per write transaction (Go: under 1); 10 ms measured
+/// on the testbed at 256 threads, alternating against 100 us: write_only
+/// +5.1%, read_write +3.3% with p95 121 -> 104 ms, read_only even, point
+/// select -1.4% (within its noise).
+const RUN_SLICE_NS: u64 = 10_000_000;
 
 /// How long an idle worker spins for work before parking, by default
 /// (`TIDB_GOROUTINE_IDLE_SPIN_US` for a measurement; zero parks at once). A
@@ -2522,20 +2542,24 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
     let parking = &shared.thread.get().unwrap().parking;
     let mut last_poll = nanotime();
     let mut io_turn = true;
+    // The clock as the last goroutine's run ended, read once for this turn's
+    // timers, netpoll slice and thief check (0: none, read afresh).
+    let mut recent = 0u64;
     loop {
         if parking.pending.load(Ordering::Relaxed) {
             // Acquire work from every wake coalesced before this turn.
             parking.pending.swap(false, Ordering::SeqCst);
         }
         sched.drain_inject();
-        shared.timers.fire();
+        shared.timers.fire(recent);
         if shared.net.waiting() {
-            let now = nanotime();
+            let now = if recent != 0 { recent } else { nanotime() };
             if now.saturating_sub(last_poll) >= net_slice_ns() {
                 shared.net.poll(Some(std::time::Duration::ZERO), parking);
                 last_poll = now;
             }
         }
+        recent = 0;
 
         // Alternate under load so neither a hot transport nor an always
         // runnable statement can starve the other; the goroutines that were
@@ -2571,13 +2595,13 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
             io_turn = g.is_some();
             if let Some(g) = g {
                 sched.note_pick();
-                run_g(sched, g, current);
+                recent = run_g(sched, g, current);
             } else if let Some(task) = runnable {
                 reconcile_entered(&[]);
                 task.run();
             }
             if shared.runq_len.load(Ordering::Relaxed) != 0 || !shared.io.is_empty() {
-                shared.wake_thief(nanotime());
+                shared.wake_thief(if recent != 0 { recent } else { nanotime() });
             }
             continue;
         }
@@ -2617,8 +2641,8 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
     }
 }
 
-/// Go `execute`: one poll of a goroutine.
-fn run_g(sched: &LocalSched, g: Arc<G>, current: &Cell<*const Running>) {
+/// Go `execute`: one poll of a goroutine. Returns the clock as it ended.
+fn run_g(sched: &LocalSched, g: Arc<G>, current: &Cell<*const Running>) -> u64 {
     g.set_state(G_RUNNING);
     if crate::sched_latency::on() {
         let woken_at = g.woken_at.swap(0, Ordering::Acquire);
@@ -2634,7 +2658,7 @@ fn run_g(sched: &LocalSched, g: Arc<G>, current: &Cell<*const Running>) {
     // SAFETY: on the owning worker thread; the poll does not reach these
     // fields (a wake only moves `state` and the entry's `Arc`).
     let (task, waker) = unsafe { (&mut *g.task.get(), &*g.waker.get()) };
-    let (Some(task), Some(waker)) = (task.as_mut(), waker.as_ref()) else { return };
+    let (Some(task), Some(waker)) = (task.as_mut(), waker.as_ref()) else { return 0 };
     let mut cx = Context::from_waker(waker);
     sched.polling.set(true);
     let long = g.long_poll.expected();
@@ -2666,6 +2690,7 @@ fn run_g(sched: &LocalSched, g: Arc<G>, current: &Cell<*const Running>) {
         }
         Poll::Pending => g.set_state(G_IDLE),
     }
+    ended
 }
 
 /// Calls `f` with the waker of the caller: the running goroutine's, or the
@@ -3315,6 +3340,11 @@ fn sysmon(workers: &[Arc<Shared>]) {
         if ticks % 1000 == 0 {
             crate::block_profile::dump();
             crate::sched_latency::dump();
+            let (zero, waiting) = netpoll::take_poll_counts();
+            if crate::sched_latency::on() {
+                // Over the last 1000 sysmon ticks (10 s).
+                eprintln!("goroutine-netpoll zero_time={zero} waiting={waiting}");
+            }
         }
         let tenants = crate::tenant::len();
         for (index, ((shared, seen), charge)) in workers.iter().zip(&mut seen).zip(&mut charges).enumerate() {
@@ -3346,7 +3376,7 @@ fn sysmon(workers: &[Arc<Shared>]) {
                 // A mobile HTTP/2 task may have armed a timer here before
                 // this goroutine occupied the worker. Its wake can be
                 // processed elsewhere, even if this worker cannot yield.
-                shared.timers.fire();
+                shared.timers.fire(0);
             }
             // Go sysmon: "poll network if not polled for more than 10ms".
             // A worker held by one long poll does not reach its selector;
@@ -3544,6 +3574,32 @@ where
     Ok(handle)
 }
 
+/// [`go`] for a goroutine nobody joins (Go's `go f()` with nothing
+/// waiting on it): no result slot is built and handed back. A panic ends
+/// the goroutine, after the panic hook reported it, as it does for a
+/// [`JoinHandle`] that was dropped.
+#[track_caller]
+pub fn go_detached<F>(stack_bytes: usize, f: F) -> std::io::Result<()>
+where
+    F: FnOnce() + Send + 'static,
+{
+    if !is_goroutine() {
+        return spawn(stack_bytes, f).map(drop);
+    }
+    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let _ = catch_unwind(AssertUnwindSafe(f));
+    });
+    let spawned_at = Location::caller();
+    let priority = priority() as u8;
+    WORKER.with(|worker| {
+        let shared = &worker.get().expect("a goroutine runs on a worker").shared;
+        let mut runq = shared.runq.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        runq.push_back(Unstarted { job, stack_bytes, spawned_at, priority, tenant: tenant(), queued_at: nanotime() });
+        shared.runq_len.store(runq.len(), Ordering::Release);
+    });
+    Ok(())
+}
+
 /// Go `go f()` from a goroutine, for a helper that works with it (a
 /// connection's read loop): it runs on the caller's worker, so their
 /// hand-offs never cross threads.
@@ -3569,6 +3625,25 @@ where
         sched.push(G::new(task, priority() as u8, tenant(), sched));
     });
     Ok(handle)
+}
+
+/// [`spawn_local`] for a goroutine nobody joins: no result slot. A panic
+/// ends the goroutine, as a dropped [`JoinHandle`]'s does.
+#[track_caller]
+pub fn spawn_local_detached<F>(stack_bytes: usize, f: F) -> std::io::Result<()>
+where
+    F: FnOnce() + 'static,
+{
+    assert!(is_goroutine(), "spawn_local outside a goroutine");
+    let job = move || {
+        let _ = catch_unwind(AssertUnwindSafe(f));
+    };
+    let task = task(job, stack_bytes, Location::caller())?;
+    SCHED.with(|sched| {
+        let sched = sched.get().expect("a goroutine runs on a worker");
+        sched.push(G::new(task, priority() as u8, tenant(), sched));
+    });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3857,6 +3932,34 @@ mod tests {
         .join()
         .unwrap();
         assert!(threads.len() > 1, "four 30 ms helpers ran on one worker");
+    }
+
+    /// Go `go f()` with nothing joining it: a detached goroutine (from
+    /// another goroutine, or kept on the caller's worker) runs, and its panic
+    /// ends only itself.
+    #[test]
+    fn detached_goroutines_run_and_contain_their_panics() {
+        let ran = spawn(STACK, || {
+            let (sent, received) = std::sync::mpsc::channel();
+            go_detached(STACK, || panic!("a detached goroutine panics")).unwrap();
+            let remote = sent.clone();
+            go_detached(STACK, move || remote.send(1).unwrap()).unwrap();
+            spawn_local_detached(STACK, || panic!("a detached local goroutine panics")).unwrap();
+            spawn_local_detached(STACK, move || sent.send(2).unwrap()).unwrap();
+            let mut ran = Vec::new();
+            while ran.len() < 2 {
+                match received.try_recv() {
+                    Ok(value) => ran.push(value),
+                    Err(_) => yield_now(),
+                }
+            }
+            ran.sort_unstable();
+            ran
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert_eq!(ran, vec![1, 2]);
     }
 
     /// Go's per-P stack cache: goroutines started one after another on a
@@ -4745,8 +4848,9 @@ mod tests {
         .unwrap();
         let mut sorted = delays.clone();
         sorted.sort();
-        // A slice, the poll in progress and the two queued ahead: ~3 ms.
-        assert!(sorted[sorted.len() / 2] < Duration::from_millis(8), "readable socket noticed after {delays:?}");
+        // A slice, the poll in progress and the two queued ahead.
+        let bound = Duration::from_nanos(RUN_SLICE_NS) + Duration::from_millis(8);
+        assert!(sorted[sorted.len() / 2] < bound, "readable socket noticed after {delays:?}");
     }
 
     /// Goroutines in the same runtime switch on one worker without leaving

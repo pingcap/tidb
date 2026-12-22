@@ -37,7 +37,6 @@ tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-resolve = { path = "../tidb-resolve" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tikv-client.workspace = true
-reqwest = { workspace = true, features = ["blocking", "json"] }
 tidb-fixcontrol = { path = "../tidb-fixcontrol" }
 prometheus = { version = "0.14", default-features = false }
 toml.workspace = true

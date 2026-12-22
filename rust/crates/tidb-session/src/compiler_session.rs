@@ -52,7 +52,7 @@ impl tidb_executor::compiler::CompilerSession for Session {
 
 
 
-    fn staged_dirty_table_ids(&self) -> Vec<i64> {
+    fn staged_dirty_table_ids(&self) -> tidb_kv::staged_writes::DirtyTableIds {
         self.staged_writes.dirty_table_ids()
     }
 
@@ -173,7 +173,7 @@ impl tidb_planner::plan_cache_utils::PlanCacheSessionContext for Session {
     fn txn_active(&self) -> bool {
         tidb_executor::stmt_ctx_build::StmtCtxSession::in_transaction(self)
     }
-    fn txn_dirty_table_ids(&self) -> Vec<i64> {
+    fn txn_dirty_table_ids(&self) -> tidb_kv::staged_writes::DirtyTableIds {
         tidb_executor::compiler::CompilerSession::staged_dirty_table_ids(self)
     }
     fn effective_read_ts(&self) -> Option<u64> {

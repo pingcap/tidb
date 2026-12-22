@@ -44,7 +44,7 @@ pub struct LockContext {
     /// Allows pessimistic locks acquired in shared mode to be upgraded to
     /// exclusive locks when those keys are locked again.
     pub allow_shared_lock_upgrade: bool,
-    values: Mutex<HashMap<Vec<u8>, ReturnedValue>>,
+    values: Mutex<crate::util::fx_hash::FxHashMap<Vec<u8>, ReturnedValue>>,
     pub max_locked_with_conflict_ts: u64,
     pub lock_expired: Option<Arc<AtomicU32>>,
     /// client-go `LockCtx.Stats`: the details of the latest `LockKeys`
@@ -68,7 +68,7 @@ impl Default for LockContext {
             lock_only_if_exists: false,
             in_share_mode: false,
             allow_shared_lock_upgrade: false,
-            values: Mutex::new(HashMap::new()),
+            values: Mutex::new(Default::default()),
             max_locked_with_conflict_ts: 0,
             lock_expired: None,
             stats: None,

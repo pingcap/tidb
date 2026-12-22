@@ -50,6 +50,7 @@ impl FieldType {
             decimal: self.decimal,
             collation: self.collation,
             charset_name: self.charset_name.clone(),
+            named_charset: self.named_charset,
             collation_name: self.collation_name.clone(),
             elems: copy_members(&self.elems),
             elems_is_binary_literal: copy_members(&self.elems_is_binary_literal),

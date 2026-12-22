@@ -70,6 +70,7 @@ impl Eq for ErrorCause {}
 /// A Go error raised as the statement's failure: its code, SQLSTATE,
 /// message and identity.
 impl From<tidb_terror::MysqlError> for SqlQueryError {
+    #[cold]
     fn from(error: tidb_terror::MysqlError) -> Self {
         Self {
             identity: error.identity,
@@ -111,6 +112,7 @@ pub fn mysql_error_of(error: Box<dyn std::error::Error + Send + Sync>) -> tidb_t
 
 /// A Go error that reached the wire layer as its SQL triple and identity.
 impl From<tidb_mysql::errors::SqlError> for SqlQueryError {
+    #[cold]
     fn from(error: tidb_mysql::errors::SqlError) -> Self {
         Self::from(tidb_terror::MysqlError::from_sql_error(error))
     }

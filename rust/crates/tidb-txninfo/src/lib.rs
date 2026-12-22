@@ -150,17 +150,24 @@ fn fnv1a_digest(sql_digests: &[String]) -> u64 {
     hash
 }
 
+fn duration_nanos(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
 /// Go TrxHistoryRecorder: one synchronized policy and cache per process.
 #[derive(Debug)]
 pub struct TransactionHistoryRecorder {
     state: tidb_goruntime::sync::Mutex<HistoryState>,
     /// The recorders [`Self::fork`] made, which follow this one's settings.
     forks: tidb_goruntime::sync::Mutex<Vec<std::sync::Weak<TransactionHistoryRecorder>>>,
+    /// Go `minDuration`, in nanoseconds: every transaction's end compares
+    /// against it, and only one at least this long takes the process-wide
+    /// lock to record (Go reads it under the lock, so every end took it).
+    min_duration_nanos: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Debug)]
 struct HistoryState {
-    min_duration: std::time::Duration,
     summaries: TransactionSummaryCache,
 }
 
@@ -168,8 +175,8 @@ impl TransactionHistoryRecorder {
     /// Creates a recorder; Go's unconfigured recorder has capacity zero.
     pub fn new(capacity: usize, min_duration: std::time::Duration) -> Self {
         Self {
+            min_duration_nanos: std::sync::atomic::AtomicU64::new(duration_nanos(min_duration)),
             state: tidb_goruntime::sync::Mutex::new(HistoryState {
-                min_duration,
                 summaries: TransactionSummaryCache::new(capacity),
             }),
             forks: tidb_goruntime::sync::Mutex::new(Vec::new()),
@@ -183,7 +190,8 @@ impl TransactionHistoryRecorder {
     pub fn fork(&self) -> std::sync::Arc<Self> {
         let (capacity, min_duration) = {
             let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            (state.summaries.capacity(), state.min_duration)
+            let nanos = self.min_duration_nanos.load(std::sync::atomic::Ordering::Relaxed);
+            (state.summaries.capacity(), std::time::Duration::from_nanos(nanos))
         };
         let fork = std::sync::Arc::new(Self::new(capacity, min_duration));
         let mut forks = self.forks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -218,25 +226,20 @@ impl TransactionHistoryRecorder {
         now: std::time::SystemTime,
     ) {
         let start = tikv_client::oracle::get_time_from_ts(start_ts);
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let min_duration = std::time::Duration::from_nanos(self.min_duration_nanos.load(std::sync::atomic::Ordering::Relaxed));
         // Go compares a signed duration, so a future TSO fails even at zero.
-        if now
-            .duration_since(start)
-            .is_ok_and(|duration| duration >= state.min_duration)
-        {
-            state.summaries.on_transaction_end(digests);
+        if now.duration_since(start).is_ok_and(|duration| duration >= min_duration) {
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .summaries
+                .on_transaction_end(digests);
         }
     }
 
     /// Changes duration admission without discarding retained history.
     pub fn set_min_duration(&self, duration: std::time::Duration) {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .min_duration = duration;
+        self.min_duration_nanos.store(duration_nanos(duration), std::sync::atomic::Ordering::Relaxed);
         self.each_fork(|fork| fork.set_min_duration(duration));
     }
 
@@ -314,3 +317,31 @@ mod fork_tests {
     }
 }
 
+#[cfg(test)]
+mod recorder_tests {
+    use super::TransactionHistoryRecorder;
+    use std::time::{Duration, SystemTime};
+
+    fn ts_at(time: SystemTime) -> u64 {
+        let millis = u64::try_from(time.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis()).unwrap();
+        millis << 18
+    }
+
+    /// Every transaction's end is compared with the minimum duration: a
+    /// shorter one takes no lock (the recorder is the process's), a longer
+    /// one is recorded.
+    #[test]
+    fn a_short_transaction_end_takes_no_lock() {
+        let recorder = TransactionHistoryRecorder::new(8, Duration::from_secs(1));
+        let now = SystemTime::now();
+        let before = tidb_goruntime::lock_count::thread_locks();
+        recorder.on_transaction_end_at(ts_at(now - Duration::from_millis(5)), vec!["a".to_owned()], now);
+        assert_eq!(tidb_goruntime::lock_count::thread_locks() - before, 0);
+        assert!(recorder.rows().is_empty());
+        recorder.on_transaction_end_at(ts_at(now - Duration::from_secs(3)), vec!["b".to_owned()], now);
+        assert_eq!(recorder.rows().len(), 1);
+        recorder.set_min_duration(Duration::from_secs(10));
+        recorder.on_transaction_end_at(ts_at(now - Duration::from_secs(3)), vec!["c".to_owned()], now);
+        assert_eq!(recorder.rows().len(), 1);
+    }
+}

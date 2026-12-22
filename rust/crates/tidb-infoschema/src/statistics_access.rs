@@ -26,7 +26,7 @@ impl SessionExtendedInfoSchema {
     #[must_use]
     pub fn statistics_schema(&self, table_id: i64) -> Option<Arc<tidb_stats::PseudoStatsTable>> {
         let schemas = self.statistics_schemas.get_or_init(|| {
-                let mut schemas = HashMap::new();
+                let mut schemas = HashMap::default();
                 // The shared schema's tables and the session's LOCAL
                 // temporary ones, which Go's `TableByID` finds too.
                 let entries = self

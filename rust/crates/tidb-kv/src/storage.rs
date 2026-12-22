@@ -118,6 +118,7 @@ pub fn scanner_iterator_invalid() -> StorageError {
 }
 
 impl From<crate::MemStorageError> for StorageError {
+    #[cold]
     fn from(error: crate::MemStorageError) -> Self {
         match error {
             crate::MemStorageError::NotFound => StorageError::NotFound,

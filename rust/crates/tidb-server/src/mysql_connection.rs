@@ -299,14 +299,15 @@ enum AppendParamError {
 
 struct PreparedStatementRegistry {
     next_id: Option<u32>,
-    statements: HashMap<u32, ConnectionPreparedStatement>,
+    /// Every EXECUTE looks its statement up by ID: foldhash, not SipHash.
+    statements: HashMap<u32, ConnectionPreparedStatement, foldhash::fast::RandomState>,
 }
 
 impl Default for PreparedStatementRegistry {
     fn default() -> Self {
         Self {
             next_id: Some(1),
-            statements: HashMap::new(),
+            statements: HashMap::default(),
         }
     }
 }
@@ -2681,11 +2682,11 @@ fn run_connection_commands<S: QuerySession>(
         // connection sat idle since the previous command, labeled by the
         // session's IN-TRANS status read as "0"/"1".
         {
-            static IDLE_NOT_IN_TXN: std::sync::LazyLock<prometheus::Histogram> =
+            static IDLE_NOT_IN_TXN: std::sync::LazyLock<tikv_client::metrics::ShardedHistogram> =
                 std::sync::LazyLock::new(|| {
                     tidb_metrics::server::CONN_IDLE_DURATION.with_label_values(&["0"])
                 });
-            static IDLE_IN_TXN: std::sync::LazyLock<prometheus::Histogram> =
+            static IDLE_IN_TXN: std::sync::LazyLock<tikv_client::metrics::ShardedHistogram> =
                 std::sync::LazyLock::new(|| {
                     tidb_metrics::server::CONN_IDLE_DURATION.with_label_values(&["1"])
                 });

@@ -70,26 +70,36 @@ pub(crate) fn observe_statement_tables_in<'a>(
     phases: &tidb_goruntime::sync::Mutex<StatementPhases>,
     names: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) {
-    let mut tables = Vec::new();
+    // Written over the previous statement's list in place: a statement on
+    // the same tables as the last one allocates nothing.
+    let mut phases = phases.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tables = &mut phases.tables;
+    let mut kept = 0;
     for (db, table) in names {
         if db.is_empty() && table.is_empty() {
             continue;
         }
         // Go `GetDBTableInfo` makes an entry for a pair its map has not seen.
-        if !tables
-            .iter()
-            .any(|entry: &tidb_stmtsummary::statement_summary::TableEntry| entry.db == db && entry.table == table)
-        {
-            tables.push(tidb_stmtsummary::statement_summary::TableEntry {
+        if tables[..kept].iter().any(|entry| entry.db == db && entry.table == table) {
+            continue;
+        }
+        match tables.get_mut(kept) {
+            Some(entry) => {
+                if entry.db != db {
+                    db.clone_into(&mut entry.db);
+                }
+                if entry.table != table {
+                    table.clone_into(&mut entry.table);
+                }
+            }
+            None => tables.push(tidb_stmtsummary::statement_summary::TableEntry {
                 db: db.to_owned(),
                 table: table.to_owned(),
-            });
+            }),
         }
+        kept += 1;
     }
-    phases
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .tables = tables;
+    tables.truncate(kept);
 }
 
 impl Session {
@@ -242,10 +252,11 @@ impl Session {
             hooks.ru_version = self.domain_ru_version();
             hooks.statement_started = observation.started;
             keep_arc(&mut hooks.ru_details, &observation.ru_details);
-            let user = self.top_ru_user();
-            match (&hooks.user, &user) {
+            // Compared before it is cloned: the kept user is usually this one.
+            let user = self.vars.current_user.as_ref().filter(|identity| identity.contains('@'));
+            match (&hooks.user, user) {
                 (Some(current), Some(user)) if Arc::ptr_eq(current, user) => {}
-                _ => hooks.user = user,
+                _ => hooks.user = user.cloned(),
             }
             match (&hooks.process, &self.process) {
                 (Some(updater), Some(process)) if process.updates(updater) => {}
@@ -305,7 +316,15 @@ impl Session {
         if !tidb_vardef::ENABLE_RESOURCE_CONTROL.load(std::sync::atomic::Ordering::SeqCst) {
             return None;
         }
-        let manager = self.domain_services()?.domain.upgrade()?.runaway_manager()?;
+        let manager = match self.statement_handles.runaway_manager.get() {
+            Some(manager) => Arc::clone(manager),
+            None => {
+                let node = self.domain_services()?.domain.upgrade()?.runaway_manager()?;
+                let manager: Arc<dyn tidb_kv::RunawayCheckerDeriver> = Arc::new(SessionRunawayManager(node));
+                let _ = self.statement_handles.runaway_manager.set(Arc::clone(&manager));
+                manager
+            }
+        };
         Some(tidb_sessionctx::RunawayDeriver {
             manager,
             original_sql: Arc::clone(original_sql),
@@ -339,9 +358,9 @@ impl Session {
                 pending.exec_details,
             ),
             None => {
-                let (normalized, digest) = normalize_statement_digest(&text);
+                let (normalized, digest) = self.statement_handles.recent_digests.borrow_mut().digest(&text);
                 (
-                    Arc::<str>::from(normalized),
+                    normalized,
                     digest,
                     Arc::new(tikv_client::RuDetails::new()),
                     Arc::default(),
@@ -385,7 +404,7 @@ impl Session {
             digest.shared_str(),
             self.runaway_deriver(&text, start_time),
         );
-        match Arc::get_mut(&mut self.statement_runaway) {
+        match tidb_hack::shared::unique_mut(&mut self.statement_runaway) {
             Some(slot) => *slot = runaway,
             None => self.statement_runaway = Arc::new(runaway),
         }
@@ -489,23 +508,43 @@ impl Session {
         // A tagger holds nothing but these values (the plan digest is read
         // from the session's cell when a request is tagged), so the one the
         // previous statement with the same digest published serves again.
-        let tagger: Arc<dyn tidb_kv::StatementTagger> = {
-            let mut taggers = self.statement_handles.statement_taggers.borrow_mut();
-            let slot = &mut taggers[usize::from(plan.is_some())];
-            match slot {
-                Some(tagger) if Arc::ptr_eq(&tagger.keyspace, &keyspace) && tagger.sql_digest.as_ref() == sql_digest => {
-                    Arc::clone(tagger) as Arc<dyn tidb_kv::StatementTagger>
-                }
-                _ => {
+        // The ring keeps each tagger also as the KV context's handle type,
+        // which the context borrows: no count is taken unless it changes.
+        let mut taggers = self.statement_handles.statement_taggers.borrow_mut();
+        let tagger: &Arc<dyn tidb_kv::StatementTagger> = {
+            const KEPT: usize = 8;
+            let kept = &mut taggers[usize::from(plan.is_some())];
+            // Each kept tagger is filed under its digest's leading bytes, so
+            // a miss is decided without following the tagger's pointer.
+            let prefix = sql_digest.map_or(0, |digest| {
+                let bytes = digest.as_bytes();
+                let mut head = [0u8; 8];
+                let n = bytes.len().min(8);
+                head[..n].copy_from_slice(&bytes[..n]);
+                u64::from_ne_bytes(head)
+            });
+            let index = match kept.iter().rposition(|(kept_prefix, tagger, _)| {
+                *kept_prefix == prefix
+                    && Arc::ptr_eq(&tagger.keyspace, &keyspace)
+                    && tagger.sql_digest.as_ref() == sql_digest
+                    && tagger.plan.as_ref().map(std::sync::Weak::as_ptr) == plan.map(Arc::as_ptr)
+            }) {
+                Some(index) => index,
+                None => {
                     let tagger = Arc::new(SessionStatementTagger {
                         keyspace: Arc::clone(&keyspace),
                         sql_digest: sql_digest.cloned(),
                         plan: plan.map(Arc::downgrade),
                     });
-                    *slot = Some(Arc::clone(&tagger));
-                    tagger
+                    if kept.len() == KEPT {
+                        kept.remove(0);
+                    }
+                    let shared = Arc::clone(&tagger) as Arc<dyn tidb_kv::StatementTagger>;
+                    kept.push((prefix, tagger, shared));
+                    kept.len() - 1
                 }
-            }
+            };
+            &kept[index].2
         };
         // Go `setRequestSource` sets the open transaction's type for a user
         // session only; an internal one's reaches its own transactions at
@@ -548,8 +587,8 @@ impl Session {
             keep_or_set(context_ru, Some(ru_details));
             keep_or_set(context_exec, Some(exec_details));
             *txn_start_ts = None;
-            keep_or_set(resource_group_tagger, Some(&tagger));
-            keep_or_set(pessimistic_lock_resource_group_tagger, Some(&tagger));
+            keep_or_set(resource_group_tagger, Some(tagger));
+            keep_or_set(pessimistic_lock_resource_group_tagger, Some(tagger));
             keep_or_set(commit_details, Some(&self.statement_commit_details));
             match (user_source, request_source_type.as_ref()) {
                 (true, Some(current)) if current == source_type => {}
@@ -623,8 +662,7 @@ impl Session {
         let (normalized, digest) = match prepared {
             Some((norm, dig)) if text.as_ref() == &**sql => (Arc::clone(norm), dig.clone()),
             _ => {
-                let (normalized, digest) = normalize_statement_digest(&text);
-                (Arc::<str>::from(normalized), digest)
+                self.statement_handles.recent_digests.borrow_mut().digest(&text)
             }
         };
         self.publish_kv_context(&ru_details, &exec_details, &normalized, &digest, None);
@@ -990,6 +1028,9 @@ impl Session {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.release_statement_hooks_phases();
+        // The statement's RU v2 metrics stay the session's last ones (moved,
+        // not counted: the observation ends here).
+        self.last_ruv2_metrics = Some(observation.ruv2_metrics);
         self.statement_handles.spent_observation = Some(crate::SpentObservation {
             phases: observation.phases,
             cop_stats: observation.cop_stats,
@@ -1012,7 +1053,6 @@ impl Session {
                 affected_rows,
             ));
         }
-        self.last_ruv2_metrics = Some(Arc::clone(&observation.ruv2_metrics));
         // Go `doCommit`: `StmtCtx.MergeExecDetails(nil, commitDetail)` once
         // the commit (with its retries) returned.
         if let Some(commit_details) = self
@@ -1798,7 +1838,7 @@ fn keep_or_set<T: ?Sized>(slot: &mut Option<Arc<T>>, value: Option<&Arc<T>>) {
 /// (Go resets its cached `StmtCtx`), else in a new one.
 fn reset_or_new<T>(previous: Option<&mut Arc<T>>, value: T) -> Arc<T> {
     match previous {
-        Some(previous) => match Arc::get_mut(previous) {
+        Some(previous) => match tidb_hack::shared::unique_mut(previous) {
             Some(slot) => {
                 *slot = value;
                 Arc::clone(previous)
@@ -1838,5 +1878,30 @@ mod printable_ascii_tests {
             }
         }
         assert!(super::is_printable_ascii(b""));
+    }
+}
+
+/// The node's runaway manager as one session holds it: the per-statement
+/// deriver clones this handle (a line the session owns), and the checker
+/// is derived through the node's manager.
+struct SessionRunawayManager(Arc<tidb_resourcegroup_runaway::Manager>);
+
+impl tidb_kv::RunawayCheckerDeriver for SessionRunawayManager {
+    fn derive_checker(
+        &self,
+        resource_group_name: &str,
+        original_sql: &str,
+        sql_digest: &str,
+        plan_digest: &str,
+        start_time: std::time::SystemTime,
+    ) -> Option<Arc<dyn tidb_kv::RunawayChecker>> {
+        tidb_kv::RunawayCheckerDeriver::derive_checker(
+            &*self.0,
+            resource_group_name,
+            original_sql,
+            sql_digest,
+            plan_digest,
+            start_time,
+        )
     }
 }

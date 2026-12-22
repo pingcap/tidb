@@ -1021,7 +1021,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         // The variables as parsed for this variable-table generation, not a
         // lookup by name per statement.
         let statement_vars = self.statement_vars();
-        tidb_stmtsummary::v2::stmtsummary::add(&StmtExecInfo {
+        let info = StmtExecInfo {
             // The record borrows the statement's text; a summary entry
             // copies what it keeps only when its digest is first seen.
             schema_name: tidb_hack::go_to_lower_cow(&self.session_vars().current_db),
@@ -1105,7 +1105,14 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
                 plan_source,
                 rendered_plan: std::sync::OnceLock::new(),
             },
-        });
+        };
+        tidb_stmtsummary::v2::stmtsummary::add(&info);
+        // The summary only read the context: the statement's table list
+        // goes back, for the next statement to rewrite in place.
+        let StmtExecInfo { stmt_ctx, .. } = info;
+        if let Ok(ctx) = Arc::try_unwrap(stmt_ctx) {
+            phases.tables = ctx.tables;
+        }
     }
 }
 
@@ -1199,6 +1206,11 @@ pub trait PlanReplayerCapture: crate::sessionctx::SessionContext + crate::plan_r
         if vars.restricted_sql || !(vars.enable_plan_replayer_capture() || continues) {
             return;
         }
+        // Go `checkPlanReplayerCaptureTask` returns on no tasks: with no
+        // collector holding any, the domain's collector is not reached.
+        if !continues && !tidb_domain::plan_replayer::any_capture_tasks() {
+            return;
+        }
         let Some(tasks) = self.plan_replayer_capture_tasks() else {
             return;
         };
@@ -1282,19 +1294,29 @@ pub fn decode_hex_digest(hex: &str) -> Vec<u8> {
 /// (a plan digest is 32 of them); returns how many it wrote, `buf.len()`
 /// when the text may hold more.
 pub fn decode_hex_digest_into(hex: &str, buf: &mut [u8]) -> usize {
-    const fn nibble(byte: u8) -> Option<u8> {
-        match byte {
-            b'0'..=b'9' => Some(byte - b'0'),
-            b'a'..=b'f' => Some(byte - b'a' + 10),
-            b'A'..=b'F' => Some(byte - b'A' + 10),
-            _ => None,
+    // A byte's nibble value, or `INVALID`: one load per character, run once
+    // or twice per statement over a 64-character digest.
+    const INVALID: u8 = 0xff;
+    const NIBBLE: [u8; 256] = {
+        let mut table = [INVALID; 256];
+        let mut byte = 0;
+        while byte < 256 {
+            table[byte] = match byte as u8 {
+                b @ b'0'..=b'9' => b - b'0',
+                b @ b'a'..=b'f' => b - b'a' + 10,
+                b @ b'A'..=b'F' => b - b'A' + 10,
+                _ => INVALID,
+            };
+            byte += 1;
         }
-    }
+        table
+    };
     let mut len = 0;
     for pair in hex.as_bytes().chunks_exact(2) {
-        let (Some(high), Some(low)) = (nibble(pair[0]), nibble(pair[1])) else {
+        let (high, low) = (NIBBLE[usize::from(pair[0])], NIBBLE[usize::from(pair[1])]);
+        if high == INVALID || low == INVALID {
             break;
-        };
+        }
         if len == buf.len() {
             return len;
         }

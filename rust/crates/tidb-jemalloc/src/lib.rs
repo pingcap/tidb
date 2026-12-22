@@ -30,6 +30,35 @@ static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemall
 #[global_allocator]
 static GLOBAL_ALLOCATOR: counting::Counting = counting::Counting;
 
+/// jemalloc's options (jemalloc reads `malloc_conf`; the
+/// `_RJEM_MALLOC_CONF` environment variable still overrides them): heap and
+/// allocator metadata on transparent huge pages, which a `madvise`-mode
+/// kernel gives only to ranges that ask. A statement touches state spread
+/// over the heaps of hundreds of sessions; on the testbed pod (THP
+/// `madvise`, 14 CPUs, sysbench at 256 threads) one server binary did
+/// read-only 4,469 -> 4,579 TPS and write-only 9,375 -> 9,990 TPS with it.
+/// Per-CPU arenas on top gave read-only 4,686 but write-only only 9,629, so
+/// they stay off. Larger thread caches (up to 1000 small and 100 large
+/// objects a bin, twice the default fill), as statements free on other
+/// threads than they allocated on: alternating runs against the default
+/// sizes measured them neutral (write-only 9,605 against 9,706 and 9,526,
+/// read-only 4,828 and 4,689 against 4,712 and 4,683). A background purging
+/// thread (with or without longer decay) cost both (write-only 9,308 and
+/// 9,182 against 9,760), so purging stays inline.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+mod malloc_conf {
+    /// A C `const char *`, as jemalloc declares it.
+    #[used]
+    #[unsafe(export_name = "_rjem_malloc_conf")]
+    static MALLOC_CONF: Option<&std::ffi::c_char> =
+        // SAFETY: a pointer to the first byte of a static NUL-terminated string.
+        Some(unsafe {
+            &*c"thp:always,metadata_thp:always,tcache_nslots_small_max:1000,lg_tcache_nslots_mul:2,tcache_nslots_large:100"
+                .as_ptr()
+        });
+}
+
 #[cfg(feature = "count-allocations")]
 pub use counting::{exchange_thread_counts, thread_allocated_bytes, thread_allocations, trace_sites};
 

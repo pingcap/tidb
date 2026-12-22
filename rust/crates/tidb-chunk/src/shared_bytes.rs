@@ -87,7 +87,7 @@ fn copy_string_buffered(bytes: &[u8]) -> GoString {
             if Arc::strong_count(buffer) != 1 {
                 return None;
             }
-            let destination = Arc::get_mut(buffer)?;
+            let destination = tidb_hack::shared::unique_mut(buffer)?;
             destination[..bytes.len()].copy_from_slice(bytes);
             Some(Arc::clone(buffer))
         })
@@ -183,7 +183,7 @@ impl Backing {
                 if Arc::strong_count(owner) != 1 {
                     *owner = Arc::new(copy_backing(owner));
                 }
-                let bytes = Arc::get_mut(owner)?;
+                let bytes = tidb_hack::shared::unique_mut(owner)?;
                 if let Some(old) = tail.take() {
                     if let Some(unwritten) = old.get(bytes.len()..) {
                         bytes.extend_from_slice(unwritten);
@@ -465,7 +465,7 @@ impl SharedBytes {
                     self.json_layouts.take();
                     return;
                 }
-                if let Some(owner) = Arc::get_mut(owner) {
+                if let Some(owner) = tidb_hack::shared::unique_mut(owner) {
                     self.start = 0;
                     self.len = bytes.len();
                     self.json_layouts = OnceLock::new();
@@ -1056,7 +1056,7 @@ impl SharedBytes {
             // directly to its vector, including after a reset.
             if let Backing::Retained { bytes: owner, tail } = &mut self.backing {
                 clear_retained_json_bytes(&mut self.json_layouts);
-                if let Some(bytes) = Arc::get_mut(owner) {
+                if let Some(bytes) = tidb_hack::shared::unique_mut(owner) {
                     Self::append_to_vec(bytes, old_len, new_len, source);
                     if tail.as_ref().is_some_and(|old| new_len >= old.len()) {
                         *tail = None;
@@ -1218,7 +1218,7 @@ impl SharedBytes {
                     prefix.extend_from_slice(&owner[..self.len]);
                     *owner = Arc::new(prefix);
                 }
-                let Some(bytes) = Arc::get_mut(owner) else {
+                let Some(bytes) = tidb_hack::shared::unique_mut(owner) else {
                     return false;
                 };
                 *tail = None;
@@ -1371,7 +1371,7 @@ impl SharedBytes {
         let (bytes, tail) = match &mut self.backing {
             Backing::Owned(bytes) => (bytes, None),
             Backing::Retained { bytes, tail } => {
-                let Some(bytes) = Arc::get_mut(bytes) else {
+                let Some(bytes) = tidb_hack::shared::unique_mut(bytes) else {
                     return false;
                 };
                 (bytes, Some(tail))

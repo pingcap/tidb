@@ -24,7 +24,8 @@ pub(crate) struct ColumnDefaultMeta {
     pub(crate) default_value: Option<tidb_table::column_default::ColumnDefault>,
     pub(crate) not_null: bool,
     pub(crate) no_default_value: bool,
-    pub(crate) name: String,
+    /// The column's name, shared with its `ColumnInfo` (no copy per write).
+    pub(crate) name: tidb_ast::CiString,
     pub(crate) field_type: tidb_datatype::FieldType,
     pub(crate) column_info_version: u64,
     pub(crate) generated: bool,
@@ -57,7 +58,7 @@ pub(crate) fn column_metadata(table: &TableEntry) -> Vec<ColumnDefaultMeta> {
                 default_value: None,
                 not_null: false,
                 no_default_value: false,
-                name: name.clone(),
+                name: tidb_ast::CiString::new(name.as_str()),
                 field_type: field_type.clone(),
                 column_info_version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
                 generated: false,
@@ -85,7 +86,7 @@ pub(crate) fn kv_column_metadata(column: &tidb_table::column::Column) -> ColumnD
         default_value: column.default_value.clone(),
         not_null: info.field_type.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL),
         no_default_value: info.field_type.has_flag(tidb_datatype::FieldTypeFlags::NO_DEFAULT_VALUE),
-        name: info.name.original().to_owned(),
+        name: info.name.clone(),
         field_type: info.field_type.clone(),
         column_info_version: info.version,
         generated: column.generated.is_some(),
@@ -125,7 +126,7 @@ impl PreparedOnUpdateNow {
                 continue;
             }
             let value =
-                tidb_table::column_default::on_update_current_timestamp(&meta.name, &meta.field_type)?;
+                tidb_table::column_default::on_update_current_timestamp(meta.name.original(), &meta.field_type)?;
             columns.push((offset, value, meta.clone()));
         }
         Ok(Self { columns })
@@ -202,7 +203,7 @@ pub(crate) fn materialize_column_default(
         tidb_table::column_default::check_no_default_value_for_insert(
             meta.default_value.as_ref(),
             &meta.field_type,
-            &meta.name,
+            meta.name.original(),
             meta.not_null,
             meta.no_default_value,
             ctx,
@@ -211,7 +212,7 @@ pub(crate) fn materialize_column_default(
     tidb_table::column_default::get_col_default_value(
         meta.default_value.as_ref(),
         &meta.field_type,
-        &meta.name,
+        meta.name.original(),
         meta.column_info_version,
         meta.not_null,
         ctx,
@@ -280,7 +281,7 @@ mod source_tests {
             default_value,
             not_null: field_type.has_flag(FieldTypeFlags::NOT_NULL),
             no_default_value: field_type.has_flag(FieldTypeFlags::NO_DEFAULT_VALUE),
-            name: "a".to_owned(),
+            name: tidb_ast::CiString::new("a"),
             field_type: field_type.clone(),
             column_info_version: tidb_model::column::COLUMN_INFO_VERSION2,
             generated: false,

@@ -85,11 +85,11 @@ struct ConnPins {
     /// The catalog version of the OUTERMOST live hold.
     version: i64,
     /// Go `GetRelatedTableForMDL`: table id -> version at first use.
-    tables: HashMap<i64, i64>,
+    tables: HashMap<i64, i64, foldhash::fast::RandomState>,
     /// Go `TransactionContext.skippedMDLTables` (fd418040e3b): table IDs
     /// whose MDL lock the transaction skipped -> whether a read-only access
     /// skipped it.
-    skipped: HashMap<i64, bool>,
+    skipped: HashMap<i64, bool, foldhash::fast::RandomState>,
 }
 
 /// One connection's pins, under a lock of its own ([`SchemaPinRegistry`]).
@@ -124,9 +124,10 @@ impl ConnPinSlot {
         entry.count = entry.count.saturating_sub(1);
         if entry.count == 0 {
             // Go `TransactionContext.Cleanup` (`session.go:451`): the
-            // related-table map dies with the transaction.
-            entry.tables = HashMap::new();
-            entry.skipped = HashMap::new();
+            // related-table map dies with the transaction. Emptied in
+            // place: the next transaction fills the same tables again.
+            entry.tables.clear();
+            entry.skipped.clear();
         }
     }
 
@@ -157,7 +158,9 @@ impl ConnPinSlot {
         }
     }
 
-    fn skipped_mdl_tables(&self) -> Vec<(i64, bool)> {
+    /// Go `GetSkippedMDLTableIDs` for this connection's live transaction.
+    #[must_use]
+    pub fn skipped_mdl_tables(&self) -> Vec<(i64, bool)> {
         let entry = self.lock();
         if entry.count == 0 {
             return Vec::new();
@@ -205,9 +208,7 @@ impl SchemaPinRegistry {
     /// Registers one unit of live work at `version`; released by dropping
     /// the guard.
     pub fn hold(self: &Arc<Self>, connection_id: u64, version: i64) -> SchemaPinGuard {
-        let slot = self.connection(connection_id);
-        slot.hold(version);
-        SchemaPinGuard { slot }
+        SchemaPinGuard::hold(&self.connection(connection_id), version)
     }
 
     /// Go `GetRelatedTableForMDL().Load(tableID)`: the version this
@@ -261,6 +262,17 @@ impl SchemaPinRegistry {
 #[derive(Debug)]
 pub struct SchemaPinGuard {
     slot: Arc<ConnPinSlot>,
+}
+
+impl SchemaPinGuard {
+    /// Registers one unit of live work at `version` in `slot`, a connection's
+    /// own ([`SchemaPinRegistry::connection`]): a connection that keeps its
+    /// slot pins each statement without a lookup in the node-wide registry.
+    #[must_use]
+    pub fn hold(slot: &Arc<ConnPinSlot>, version: i64) -> Self {
+        slot.hold(version);
+        Self { slot: Arc::clone(slot) }
+    }
 }
 
 impl Drop for SchemaPinGuard {

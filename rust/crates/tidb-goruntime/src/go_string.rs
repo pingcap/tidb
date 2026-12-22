@@ -353,7 +353,7 @@ impl GoString {
     pub fn can_overwrite(&mut self, len: usize) -> bool {
         match &mut self.0 {
             GoStringBacking::Copy(bytes, range) => {
-                range.len() == len && range.start == 0 && bytes.len() == len && Arc::get_mut(bytes).is_some()
+                range.len() == len && range.start == 0 && bytes.len() == len && tidb_hack::shared::unique_mut(bytes).is_some()
             }
             _ => false,
         }
@@ -369,7 +369,7 @@ impl GoString {
         let GoStringBacking::Copy(bytes, _) = &mut self.0 else {
             return false;
         };
-        match Arc::get_mut(bytes) {
+        match tidb_hack::shared::unique_mut(bytes) {
             Some(buffer) => {
                 buffer.copy_from_slice(source);
                 true

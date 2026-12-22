@@ -529,7 +529,8 @@ impl StatementLifecycle<'_> {
         // Go `txnManager.OnStmtStart`'s event, before the provider's.
         if let Some(node) = node.filter(|_| !retry && self.txn.provider().is_some()) {
             let sql = String::from_utf8_lossy(node.original_text());
-            self.txn.events_mut().on_stmt_start(&sql, self.session.vars.enable_redact_log());
+            let shared = self.session.statement_observation.as_ref().map(|observation| &observation.text);
+            self.txn.events_mut().on_stmt_start(&sql, shared, self.session.vars.enable_redact_log());
         }
         let Some((provider, transactions)) = self.txn.provider_and_transactions() else {
             return Ok(());

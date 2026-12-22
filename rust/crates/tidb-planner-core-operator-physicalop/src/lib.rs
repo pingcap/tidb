@@ -156,7 +156,7 @@ impl<T> std::ops::Deref for PlanBox<T> {
 
 impl<T: Clone> std::ops::DerefMut for PlanBox<T> {
     fn deref_mut(&mut self) -> &mut T {
-        std::sync::Arc::make_mut(&mut self.0)
+        tidb_hack::shared::make_mut(&mut self.0)
     }
 }
 
@@ -6604,10 +6604,10 @@ impl PhysicalPlan {
 
     /// The plan behind `plan`, deep-cloned first when it is shared.
     pub fn make_unique(plan: &mut std::sync::Arc<Self>) -> &mut Self {
-        if std::sync::Arc::get_mut(plan).is_none() {
+        if tidb_hack::shared::unique_mut(plan).is_none() {
             *plan = std::sync::Arc::new(plan.deep_clone());
         }
-        std::sync::Arc::get_mut(plan).expect("a fresh copy is unique")
+        tidb_hack::shared::unique_mut(plan).expect("a fresh copy is unique")
     }
 
     /// A deep copy of this subtree, built without recursion; see

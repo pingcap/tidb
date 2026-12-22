@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 use tidb_goruntime::chan as mpsc;
-use tidb_goruntime::sync::{Mutex, RwLock};
+use tidb_goruntime::sync::Mutex;
 use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -71,7 +71,9 @@ struct StoredBindings {
     // Serialize the entire read/publication, preventing an older reload from
     // overwriting the image reloaded after a successful local commit.
     refresh: Mutex<()>,
-    record_range: RwLock<Option<(tidb_kv::Key, tidb_kv::Key)>>,
+    /// Every commit asks whether it wrote bindings; a reload rewrites the
+    /// range. Readers take their thread's shard, not a count every core shares.
+    record_range: tidb_goruntime::sync::ShardedRwLock<Option<(tidb_kv::Key, tidb_kv::Key)>>,
 }
 
 impl ClusterBindings for StoredBindings {
@@ -182,7 +184,7 @@ pub fn start_binding_cache(
         sessions,
         cache: SharedBindingCache::default(),
         refresh: Mutex::new(()),
-        record_range: RwLock::new(None),
+        record_range: tidb_goruntime::sync::ShardedRwLock::new(None),
     });
     // Go `InitBindingHandle`'s `LoadFromStorageToCache(true, false)`.
     bindings.reload(true)?;
@@ -333,7 +335,7 @@ mod tests {
             owner: owner.clone(),
             sessions: pool.clone(),
             refresh: Mutex::new(()),
-            record_range: RwLock::new(None),
+            record_range: tidb_goruntime::sync::ShardedRwLock::new(None),
         };
         bindings.gc().unwrap();
         assert_eq!(pool.0.load(Ordering::SeqCst), 0);

@@ -66,7 +66,6 @@ impl DelRangeEmulator {
 /// Go `delRange.start` for a store without delete-range support.
 pub fn start_del_range_emulator<S>(
     opener: Arc<TikvStorage<S>>,
-    timeout: Duration,
     sess_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
 ) -> Result<DelRangeEmulator, String>
 where
@@ -74,7 +73,7 @@ where
 {
     let (wake, woken) = bounded(DEL_BACK_LOG);
     let worker = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
-        .name("ddl-del-range-emulator".to_owned()), move || run_emulator(&opener, timeout, sess_pool.as_ref(), &woken))
+        .name("ddl-del-range-emulator".to_owned()), move || run_emulator(&opener, sess_pool.as_ref(), &woken))
         .map_err(|error| error.to_string())?;
     Ok(DelRangeEmulator {
         wake: tidb_goruntime::sync::Mutex::new(Some(wake)),
@@ -84,7 +83,6 @@ where
 
 fn run_emulator<S>(
     opener: &Arc<TikvStorage<S>>,
-    timeout: Duration,
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     woken: &Receiver<()>,
 ) where
@@ -95,7 +93,7 @@ fn run_emulator<S>(
             continue;
         }
         // Go `terror.Log(errors.Trace(err))`.
-        if let Err(error) = do_del_range_work(opener, timeout, sess_pool) {
+        if let Err(error) = do_del_range_work(opener, sess_pool) {
             tidb_log::error(
                 "encountered error",
                 &[
@@ -126,7 +124,6 @@ fn log_error(message: &str, error: &dyn std::fmt::Display) {
 /// on one session of the pool.
 pub fn do_del_range_work<S>(
     opener: &Arc<TikvStorage<S>>,
-    timeout: Duration,
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
 ) -> Result<(), ClusterDdlError>
 where
@@ -147,7 +144,7 @@ where
             DdlPlanError::from_mysql_error(error)
         })?;
     for r in &ranges {
-        if let Err(error) = do_task(opener, timeout, &sctx, r) {
+        if let Err(error) = do_task(opener, &sctx, r) {
             log_error("delRange emulator do task failed", &error);
             return Err(error);
         }
@@ -158,7 +155,6 @@ where
 /// Go `delRange.doTask`.
 fn do_task<S>(
     opener: &Arc<TikvStorage<S>>,
-    timeout: Duration,
     sctx: &tidb_ddl_session::DdlSession,
     task: &crate::ddl_delete_range::DelRangeTask,
 ) -> Result<(), ClusterDdlError>
@@ -168,7 +164,7 @@ where
     let mut old_start_key = task.start_key.clone();
     loop {
         // One transaction deletes up to `delBatchSize` keys.
-        let next_start_key = reorg_transaction(opener, timeout, &crate::job_ctx::internal_ddl_source(), |meta, _, _, _| {
+        let next_start_key = reorg_transaction(opener, &crate::job_ctx::internal_ddl_source(), |meta, _, _, _| {
             let pairs = meta
                 .scan_page(&old_start_key, &task.end_key, DEL_BATCH_SIZE)
                 .map_err(DdlPlanError::from)?;

@@ -145,7 +145,7 @@ fn statements_stay_within_their_stack_budgets_on_a_goroutine() {
 #[test]
 fn statements_stay_within_their_lock_budgets() {
     tidb_logutil::set_level("info").unwrap();
-    let budgets = if tidb_config_kerneltype::is_next_gen() { [u64::MAX; 9] } else { LOCK_BUDGETS };
+    let budgets = if tidb_config_kerneltype::is_next_gen() { [u64::MAX; 10] } else { LOCK_BUDGETS };
     let mut session = Session::new();
     session
         .run("create table t (id int primary key, c1 int, c2 int, c3 int, c4 int, c5 int, key k2 (c2))")
@@ -203,6 +203,16 @@ fn statements_stay_within_their_lock_budgets() {
             session.execute_prepared_stmt(&prepared, &values).unwrap();
         });
     }
+    // A cached EXECUTE inside a transaction records its tables' metadata
+    // locks once, as Go's `GetPlanFromPlanCache` does, not again in the
+    // compile funnel (the budget is tight: a second recording is 5 locks).
+    let prepared = session.prepare_stmt("update t set c1 = c1 + 1 where id = ?").unwrap();
+    let values = [tidb_param::PreparedValue::SignedLongLong(3)];
+    check(&mut session, "begin; prepared: update t set c1 = c1 + 1 where id = ?; commit", budgets[9], &mut |session| {
+        session.run("begin").unwrap();
+        session.execute_prepared_stmt(&prepared, &values).unwrap();
+        session.run("commit").unwrap();
+    });
     eprintln!("{report}");
     assert!(!over, "a statement exceeds its lock budget:\n{report}");
 }
@@ -279,7 +289,7 @@ fn a_pessimistic_update_on_a_goroutine_locks_through_the_synchronous_chain() {
 /// Measured 2026-12-21 (181, 470, 523, 332, 346, 391, 1184, 168 and 303
 /// locks), with 2% of room. The NextGen build takes other paths and only
 /// prints.
-const LOCK_BUDGETS: [u64; 9] = [185, 480, 534, 339, 353, 399, 1208, 172, 310];
+const LOCK_BUDGETS: [u64; 10] = [171, 468, 519, 328, 343, 388, 1180, 160, 300, 391];
 
 /// The locks of a statement by the source line that takes them (not run by
 /// default):
@@ -302,17 +312,30 @@ fn lock_sites_of_a_statement() {
         session.run(&format!("insert into t values ({id}, {id}, {}, {id}, {id}, {id})", id % 7)).unwrap();
     }
     let sql = std::env::var("TRACE_SQL").unwrap_or_else(|_| "select c1 from t where id = 3".to_owned());
-    let prepared = std::env::var_os("TRACE_PREPARED").map(|_| session.prepare_stmt(&sql).unwrap());
     let values: Vec<tidb_param::PreparedValue> = std::env::var("TRACE_PARAMS")
         .unwrap_or_else(|_| "3".to_owned())
         .split(',')
         .map(|param| tidb_param::PreparedValue::SignedLongLong(param.trim().parse().unwrap()))
         .collect();
-    let run = |session: &mut Session| match &prepared {
-        Some(prepared) => drop(session.execute_prepared_stmt(prepared, &values).unwrap()),
-        None => {
-            for statement in sql.split(';').filter(|stmt| !stmt.trim().is_empty()) {
-                session.run(statement).unwrap();
+    // With `TRACE_PREPARED`, each statement but `BEGIN`/`COMMIT`/`ROLLBACK`
+    // (text, as sysbench sends them) is prepared and binds as many values
+    // as it has markers.
+    let prepare = std::env::var_os("TRACE_PREPARED").is_some();
+    let statements: Vec<_> = sql
+        .split(';')
+        .map(str::trim)
+        .filter(|stmt| !stmt.is_empty())
+        .map(|stmt| {
+            let control = ["begin", "commit", "rollback"].contains(&stmt.to_ascii_lowercase().as_str());
+            let prepared = (prepare && !control).then(|| session.prepare_stmt(stmt).unwrap());
+            (stmt.to_owned(), prepared, stmt.matches('?').count())
+        })
+        .collect();
+    let run = |session: &mut Session| {
+        for (stmt, prepared, bound) in &statements {
+            match prepared {
+                Some(prepared) => drop(session.execute_prepared_stmt(prepared, &values[..*bound]).unwrap()),
+                None => drop(session.run(stmt).unwrap()),
             }
         }
     };
@@ -541,15 +564,33 @@ fn allocation_sites_of_a_statement() {
     }
     // `TRACE_PREPARED=1`: the binary protocol's cached execution of `sql`,
     // its `?`s bound to `TRACE_PARAMS` (comma-separated integers, default 3).
-    let prepared = std::env::var("TRACE_PREPARED").is_ok().then(|| session.prepare_stmt(&sql).unwrap());
+    // `sql` may hold several statements (`begin; update ...; commit`): a run
+    // is all of them, one transaction, its DML prepared and `BEGIN`/`COMMIT`
+    // sent as text, as sysbench sends them.
     let params: Vec<tidb_param::PreparedValue> = std::env::var("TRACE_PARAMS")
         .unwrap_or_else(|_| "3".to_owned())
         .split(',')
         .map(|param| tidb_param::PreparedValue::SignedLongLong(param.trim().parse().unwrap()))
         .collect();
-    let run = |session: &mut Session| match &prepared {
-        Some(prepared) => drop(session.execute_prepared_stmt(prepared, &params).unwrap()),
-        None => drop(session.run(&sql).unwrap()),
+    let prepare = std::env::var("TRACE_PREPARED").is_ok();
+    let statements: Vec<_> = sql
+        .split(';')
+        .map(str::trim)
+        .filter(|stmt| !stmt.is_empty())
+        .map(|stmt| {
+            let control = ["begin", "commit", "rollback"].contains(&stmt.to_ascii_lowercase().as_str());
+            let prepared = (prepare && !control).then(|| session.prepare_stmt(stmt).unwrap());
+            let bound = stmt.matches('?').count();
+            (stmt.to_owned(), prepared, bound)
+        })
+        .collect();
+    let run = |session: &mut Session| {
+        for (stmt, prepared, bound) in &statements {
+            match prepared {
+                Some(prepared) => drop(session.execute_prepared_stmt(prepared, &params[..*bound]).unwrap()),
+                None => drop(session.run(stmt).unwrap()),
+            }
+        }
     };
     const RUNS: usize = 10;
     for _ in 0..5 {
@@ -670,5 +711,178 @@ fn goroutines_parking_in_reads_hold_no_runtime_guard() {
         .collect::<Vec<_>>();
     for reader in readers {
         reader.join().unwrap();
+    }
+}
+
+/// Wall time per statement of the sysbench OLTP statement shapes, prepared,
+/// on a goroutine over the in-process store: the local yardstick for generic
+/// per-statement work (`STMT_LOOPS` iterations, default 20000; run it with
+/// the `bench` profile, which optimizes as a release build does).
+#[test]
+#[ignore = "benchmark: prints microseconds per statement shape"]
+fn sysbench_statement_shapes_cost() {
+    tidb_goruntime::go::spawn(sysbench_statement_shapes_cost_on_a_goroutine).join().unwrap();
+}
+
+fn sysbench_statement_shapes_cost_on_a_goroutine() {
+    use tidb_param::PreparedValue::{SignedLongLong as Int, String as Str};
+    tidb_logutil::set_level("info").unwrap();
+    let mut session = Session::new();
+    session
+        .run("create table sbtest1 (id int not null auto_increment, k int not null default 0, c char(120) not null default '', pad char(60) not null default '', primary key (id), key k_1 (k))")
+        .unwrap();
+    const ROWS: i64 = 1000;
+    for first in (1..=ROWS).step_by(100) {
+        let values: Vec<String> =
+            (first..first + 100).map(|id| format!("({id}, {}, '{:0>119}', '{:0>59}')", id * 7 % ROWS, id, id)).collect();
+        session.run(&format!("insert into sbtest1 values {}", values.join(","))).unwrap();
+    }
+    let loops: usize = std::env::var("STMT_LOOPS").ok().and_then(|loops| loops.parse().ok()).unwrap_or(20_000);
+    let shapes: [(&str, &str); 9] = [
+        ("point", "select c from sbtest1 where id = ?"),
+        ("simple_range", "select c from sbtest1 where id between ? and ?"),
+        ("sum_range", "select sum(k) from sbtest1 where id between ? and ?"),
+        ("order_range", "select c from sbtest1 where id between ? and ? order by c"),
+        ("distinct_range", "select distinct c from sbtest1 where id between ? and ? order by c"),
+        ("update_index", "update sbtest1 set k = k + 1 where id = ?"),
+        ("update_non_index", "update sbtest1 set c = ? where id = ?"),
+        ("delete", "delete from sbtest1 where id = ?"),
+        ("insert", "insert into sbtest1 (id, k, c, pad) values (?, ?, ?, ?)"),
+    ];
+    let prepared: Vec<_> = shapes.iter().map(|(_, sql)| session.prepare_stmt(sql).unwrap()).collect();
+    let pad = || Str(vec![b'7'; 59]);
+    let c = || Str(vec![b'3'; 119]);
+    let params = |shape: usize, i: usize| -> Vec<tidb_param::PreparedValue> {
+        let id = (i as i64 * 37) % (ROWS - 100) + 1;
+        match shape {
+            0 | 5 => vec![Int(id)],
+            1..=4 => vec![Int(id), Int(id + 99)],
+            6 => vec![c(), Int(id)],
+            // The delete and the insert move one row out and back, as
+            // sysbench's write transaction does.
+            7 => vec![Int(ROWS)],
+            _ => vec![Int(ROWS), Int(id), c(), pad()],
+        }
+    };
+    let only = std::env::var("STMT_ONLY").ok();
+    let mut report = String::new();
+    for (shape, (name, _)) in shapes.iter().enumerate() {
+        let run = |session: &mut Session, i: usize| {
+            if shape == 7 {
+                drop(session.execute_prepared_stmt(&prepared[7], &params(7, i)).unwrap());
+                drop(session.execute_prepared_stmt(&prepared[8], &params(8, i)).unwrap());
+            } else {
+                drop(session.execute_prepared_stmt(&prepared[shape], &params(shape, i)).unwrap());
+            }
+        };
+        if shape == 8 {
+            continue; // timed with the delete it pairs with
+        }
+        // `STMT_ONLY=name,name`: only these shapes (`write` for the write
+        // transaction), as for a profile of one.
+        if only.as_ref().is_some_and(|only| !only.split(',').any(|only| only == *name)) {
+            continue;
+        }
+        let loops = if (1..=4).contains(&shape) { loops / 10 } else { loops };
+        for i in 0..loops / 10 {
+            run(&mut session, i);
+        }
+        let started = std::time::Instant::now();
+        for i in 0..loops {
+            run(&mut session, i);
+        }
+        let us = started.elapsed().as_secs_f64() * 1e6 / loops as f64;
+        let name = if shape == 7 { "delete+insert" } else { name };
+        report.push_str(&format!("{us:>9.2} us  {name}\n"));
+    }
+    // sysbench's write transaction: BEGIN, two updates, delete + insert, COMMIT.
+    if only.as_ref().is_some_and(|only| !only.split(',').any(|only| only == "write")) {
+        eprint!("{report}");
+        return;
+    }
+    let started = std::time::Instant::now();
+    for i in 0..loops / 4 {
+        session.run("begin").unwrap();
+        drop(session.execute_prepared_stmt(&prepared[5], &params(5, i)).unwrap());
+        drop(session.execute_prepared_stmt(&prepared[6], &params(6, i)).unwrap());
+        drop(session.execute_prepared_stmt(&prepared[7], &params(7, i)).unwrap());
+        drop(session.execute_prepared_stmt(&prepared[8], &params(8, i)).unwrap());
+        session.run("commit").unwrap();
+    }
+    let us = started.elapsed().as_secs_f64() * 1e6 / (loops / 4) as f64;
+    report.push_str(&format!("{us:>9.2} us  write transaction\n"));
+    eprint!("{report}");
+}
+
+/// The locks two sessions' statements share (not run by default): the
+/// sessions run `TRACE_SQL` (as [`lock_sites_of_a_statement`] does, with
+/// `TRACE_PREPARED` and `TRACE_PARAMS`) on one domain, and the lock
+/// addresses both took are listed by the source line that took them. A
+/// shared lock's count is a line every core writes, the costly kind on a
+/// busy server. Both sessions run on this thread, so a lock sharded by thread
+/// (`ShardedRwLock`) shows here although threads do not share its shards.
+///
+///     TRACE_SQL='select c1 from t where id = ?' TRACE_PREPARED=1 cargo nextest run -p tidb-session --lib \
+///         --cargo-profile gate --run-ignored only -E 'test(shared_lock_sites_of_a_statement)' --no-capture
+#[test]
+#[ignore = "diagnostic: lists the locks two sessions' statements share"]
+fn shared_lock_sites_of_a_statement() {
+    tidb_logutil::set_level("info").unwrap();
+    let mut first = Session::new();
+    first.run("create table t (id int primary key, c1 int, c2 int, c3 int, c4 int, c5 int, key k2 (c2))").unwrap();
+    for id in 1..=20 {
+        first.run(&format!("insert into t values ({id}, {id}, {}, {id}, {id}, {id})", id % 7)).unwrap();
+    }
+    let domain = crate::domain::mock_store::domain_of(&first).expect("a mock store session");
+    let mut second = domain.new_session().expect("a second session");
+    second.run("use test").unwrap();
+    let sql = std::env::var("TRACE_SQL").unwrap_or_else(|_| "select c1 from t where id = 3".to_owned());
+    let values: Vec<tidb_param::PreparedValue> = std::env::var("TRACE_PARAMS")
+        .unwrap_or_else(|_| "3".to_owned())
+        .split(',')
+        .map(|param| tidb_param::PreparedValue::SignedLongLong(param.trim().parse().unwrap()))
+        .collect();
+    let prepare = std::env::var_os("TRACE_PREPARED").is_some();
+    let statements = |session: &mut Session| -> Vec<(String, Option<_>, usize)> {
+        sql.split(';')
+            .map(str::trim)
+            .filter(|stmt| !stmt.is_empty())
+            .map(|stmt| {
+                let control = ["begin", "commit", "rollback"].contains(&stmt.to_ascii_lowercase().as_str());
+                let prepared = (prepare && !control).then(|| session.prepare_stmt(stmt).unwrap());
+                (stmt.to_owned(), prepared, stmt.matches('?').count())
+            })
+            .collect()
+    };
+    let run = |session: &mut Session, statements: &[(String, Option<_>, usize)]| {
+        for (stmt, prepared, bound) in statements {
+            match prepared {
+                Some(prepared) => drop(session.execute_prepared_stmt(prepared, &values[..*bound]).unwrap()),
+                None => drop(session.run(stmt).unwrap()),
+            }
+        }
+    };
+    let first_statements = statements(&mut first);
+    let second_statements = statements(&mut second);
+    for _ in 0..3 {
+        run(&mut first, &first_statements);
+        run(&mut second, &second_statements);
+    }
+    let ((), first_locks) = tidb_goruntime::lock_count::addresses(|| run(&mut first, &first_statements));
+    let ((), second_locks) = tidb_goruntime::lock_count::addresses(|| run(&mut second, &second_statements));
+    let mut shared: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for (lock, site) in &first_locks {
+        if second_locks.contains_key(lock) {
+            *shared.entry(site.as_str()).or_default() += 1;
+        }
+    }
+    eprintln!(
+        "{} shared of {} locks the first session took, {} the second: {sql}",
+        shared.values().sum::<usize>(),
+        first_locks.len(),
+        second_locks.len()
+    );
+    for (site, count) in shared {
+        eprintln!("{count:6} {site}");
     }
 }

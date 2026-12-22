@@ -23,7 +23,6 @@ tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-driver-error = { path = "../tidb-driver-error" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-go-rand = { path = "../tidb-go-rand" }
-tidb-ast = { path = "../tidb-ast" }
 tidb-chunk = { path = "../tidb-chunk" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-expr = { path = "../tidb-expr" }

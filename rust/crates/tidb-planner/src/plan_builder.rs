@@ -262,6 +262,7 @@ pub const EXTRA_HANDLE_NAME: &str = "_tidb_rowid";
 pub const EXTRA_COMMIT_TS_NAME: &str = "_tidb_commit_ts";
 
 impl From<RewriteError> for PlanError {
+    #[cold]
     fn from(error: RewriteError) -> Self {
         match error {
             // The rewriter's own typed errors keep the MySQL identity Go

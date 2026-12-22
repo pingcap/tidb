@@ -64,6 +64,21 @@ pub(super) struct Netpoll {
     waiting: AtomicUsize,
     /// When the selector was last polled ([`super::nanotime`]).
     polled_at: std::sync::atomic::AtomicU64,
+    /// Polls of this selector that could not wait, and polls that could
+    /// (each one `epoll_wait`); sysmon prints them with the scheduling
+    /// latencies (`TIDB_GOROUTINE_SCHED_LATENCY`).
+    zero_polls: std::sync::atomic::AtomicU64,
+    waiting_polls: std::sync::atomic::AtomicU64,
+}
+
+/// Every worker's poll counts since the last call: (zero-time, waiting).
+pub(super) fn take_poll_counts() -> (u64, u64) {
+    super::workers().shared.iter().fold((0, 0), |(zero, waiting), worker| {
+        (
+            zero + worker.net.zero_polls.swap(0, Ordering::Relaxed),
+            waiting + worker.net.waiting_polls.swap(0, Ordering::Relaxed),
+        )
+    })
 }
 
 /// Worker `owner`'s selector.
@@ -106,6 +121,8 @@ impl Netpoll {
             next: AtomicUsize::new(2),
             waiting: AtomicUsize::new(0),
             polled_at: std::sync::atomic::AtomicU64::new(0),
+            zero_polls: std::sync::atomic::AtomicU64::new(0),
+            waiting_polls: std::sync::atomic::AtomicU64::new(0),
             driver: Mutex::new(Driver {
                 poll,
                 events: Events::with_capacity(256),
@@ -222,6 +239,11 @@ impl Netpoll {
             }
         }
         self.polled_at.store(super::nanotime(), Ordering::Relaxed);
+        if wait == Some(std::time::Duration::ZERO) {
+            self.zero_polls.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.waiting_polls.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 

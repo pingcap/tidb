@@ -134,7 +134,6 @@ mod transaction_buffer_tests {
 
         let transaction = SessionTransaction::begin(
             Arc::new(opener.clone()),
-            IN_PROCESS_TIMEOUT,
             tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
         )
         .unwrap();
@@ -179,7 +178,6 @@ mod transaction_buffer_tests {
         let (_pd, opener) = in_process_write_stack().unwrap();
         let mut transaction = SessionTransaction::begin(
             Arc::new(opener),
-            IN_PROCESS_TIMEOUT,
             tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
         )
         .unwrap();
@@ -212,7 +210,6 @@ mod transaction_buffer_tests {
         let (_pd, opener) = in_process_write_stack().unwrap();
         let transaction = SessionTransaction::begin_pessimistic(
             Arc::new(opener.clone()),
-            IN_PROCESS_TIMEOUT,
             tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
         )
         .unwrap();

@@ -17,7 +17,6 @@ workspace = true
 aws-config = "1"
 aws-credential-types = "1"
 aws-types = "1"
-anyhow = "1"
 chrono.workspace = true
 reqsign-core = "4"
 reqsign-aws-v4 = "4"

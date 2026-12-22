@@ -62,6 +62,7 @@ impl ExecError {
     /// [`ExecError::Internal`] from either a fixed message or one built per
     /// call.
     #[must_use]
+    #[cold]
     pub fn internal(message: impl Into<Cow<'static, str>>) -> Self {
         ExecError::Internal(message.into())
     }
@@ -69,6 +70,7 @@ impl ExecError {
     /// [`ExecError::Unsupported`] from either a fixed reason or one built per
     /// call.
     #[must_use]
+    #[cold]
     pub fn unsupported(reason: impl Into<Cow<'static, str>>) -> Self {
         ExecError::Unsupported(reason.into())
     }
@@ -77,12 +79,14 @@ impl ExecError {
 /// A Go `*terror.Error` the executor raises (`return ErrX`,
 /// `ErrX.GenWithStackByArgs(...)`).
 impl From<tidb_terror::TerrorError> for ExecError {
+    #[cold]
     fn from(error: tidb_terror::TerrorError) -> Self {
         ExecError::Mysql(crate::MysqlError::from_terror(&error))
     }
 }
 
 impl From<EvalError> for ExecError {
+    #[cold]
     fn from(err: EvalError) -> Self {
         ExecError::Eval(err)
     }

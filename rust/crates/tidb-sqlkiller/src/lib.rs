@@ -34,7 +34,7 @@ use tidb_jemalloc as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, PoisonError};
 use tidb_goruntime::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use tidb_mysql::errors::FormatArg;
@@ -133,10 +133,11 @@ pub struct SqlKiller {
     last_check_time: AtomicU64,
 }
 
-/// The monotonic origin `SqlKiller::last_check_time` counts from.
-fn check_time_base() -> Instant {
-    static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    *BASE.get_or_init(Instant::now)
+/// The monotonic origin `SqlKiller::last_check_time` counts from
+/// ([`tidb_goruntime::proc::nanotime`]).
+fn check_time_base() -> u64 {
+    static BASE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BASE.get_or_init(tidb_goruntime::proc::nanotime)
 }
 
 impl SqlKiller {
@@ -355,13 +356,18 @@ impl SqlKiller {
         #[cfg(feature = "failpoints")]
         self.inject_random_panic();
 
-        if let Some(fn_alive) = self.alive_probe() {
+        // The probe is fetched (a lock and a count) only when a check is
+        // due, once a second, not at every call: the flag says whether one
+        // is installed.
+        if self.has_alive_probe.load(SeqCst) {
             let check_dur = if intest::in_test() {
                 Duration::from_millis(1)
             } else {
                 Duration::from_secs(1)
             };
-            let now = Instant::now().saturating_duration_since(check_time_base()).as_nanos() as u64 + 1;
+            // The runtime's clock (a counter read, not a clock_gettime):
+            // every memory consume reaches this check.
+            let now = tidb_goruntime::proc::nanotime().saturating_sub(check_time_base()) + 1;
             let last = self.last_check_time.load(SeqCst);
             let should_check = if last == 0 {
                 self.last_check_time.store(now, SeqCst);
@@ -372,7 +378,7 @@ impl SqlKiller {
             } else {
                 false
             };
-            if should_check && !fn_alive() {
+            if should_check && self.alive_probe().is_some_and(|fn_alive| !fn_alive()) {
                 self.send_kill_signal(KillSignal::QueryInterrupted);
             }
         }

@@ -144,6 +144,7 @@ impl std::error::Error for StorageError {
 }
 
 impl From<tidb_sqlexec::SqlExecError> for StorageError {
+    #[cold]
     fn from(error: tidb_sqlexec::SqlExecError) -> Self {
         let error = match error.downcast::<Self>() {
             Ok(error) => return *error,

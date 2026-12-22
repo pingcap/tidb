@@ -822,6 +822,17 @@ impl PlanReplayerDumpTaskStatus {
     }
 }
 
+/// How many collectors hold capture tasks: every user statement asks
+/// whether there are any (Go `checkPlanReplayerCaptureTask`), and with none
+/// it answers here instead of reaching its domain's collector.
+static COLLECTORS_WITH_TASKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether any collector holds a plan replayer capture task.
+#[must_use]
+pub fn any_capture_tasks() -> bool {
+    COLLECTORS_WITH_TASKS.load(std::sync::atomic::Ordering::Acquire) != 0
+}
+
 /// Go `planReplayerTaskCollectorHandle` (`plan_replayer.go:242`): the set of
 /// capture tasks that still need dumping.
 pub struct PlanReplayerTaskCollectorHandle<E> {
@@ -831,6 +842,14 @@ pub struct PlanReplayerTaskCollectorHandle<E> {
     /// Go's `sctx`, used only for the two queries. Go also carries a `ctx`,
     /// which is the request context and has no Rust counterpart here.
     pub sctx: E,
+}
+
+impl<E> Drop for PlanReplayerTaskCollectorHandle<E> {
+    fn drop(&mut self) {
+        if *self.has_tasks.get_mut() {
+            COLLECTORS_WITH_TASKS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
 }
 
 impl<E: SqlExecutor> PlanReplayerTaskCollectorHandle<E> {
@@ -896,8 +915,22 @@ impl<E: SqlExecutor> PlanReplayerTaskCollectorHandle<E> {
             .tasks
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = new_set;
-        self.has_tasks
-            .store(non_empty, std::sync::atomic::Ordering::Release);
+        self.set_has_tasks(non_empty);
+    }
+
+    /// Records whether this collector holds tasks, and counts the change in
+    /// [`COLLECTORS_WITH_TASKS`]. Two racing updates can leave the flag
+    /// behind the set (as Go's own check races the update); the count always
+    /// matches the flags, and a caller that sees tasks reads the set.
+    fn set_has_tasks(&self, has_tasks: bool) {
+        use std::sync::atomic::Ordering;
+        if self.has_tasks.swap(has_tasks, Ordering::AcqRel) != has_tasks {
+            if has_tasks {
+                COLLECTORS_WITH_TASKS.fetch_add(1, Ordering::AcqRel);
+            } else {
+                COLLECTORS_WITH_TASKS.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
     }
 
     /// Go `removeTask` (`plan_replayer.go:297`).
@@ -907,8 +940,7 @@ impl<E: SqlExecutor> PlanReplayerTaskCollectorHandle<E> {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.remove(task_key);
-        self.has_tasks
-            .store(!guard.is_empty(), std::sync::atomic::Ordering::Release);
+        self.set_has_tasks(!guard.is_empty());
     }
 
     /// Go `collectAllPlanReplayerTask` (`plan_replayer.go:303`).
@@ -1830,6 +1862,26 @@ mod tests {
         });
         empty.collect_plan_replayer_task().unwrap();
         assert!(empty.get_tasks().is_empty());
+    }
+
+    /// The process-wide answer follows each collector's tasks: set up,
+    /// removed, and dropped while holding some.
+    #[test]
+    fn any_capture_tasks_counts_collectors_holding_tasks() {
+        use std::sync::atomic::Ordering;
+        let count = || super::COLLECTORS_WITH_TASKS.load(Ordering::Acquire);
+        let before = count();
+        let handle = PlanReplayerTaskCollectorHandle::new(MockExec::default());
+        handle.setup_tasks(vec![task_key("a", "p"), task_key("b", "p")]);
+        assert_eq!(count(), before + 1);
+        assert!(super::any_capture_tasks());
+        handle.setup_tasks(vec![task_key("c", "p")]);
+        assert_eq!(count(), before + 1, "still one collector");
+        handle.remove_task(&task_key("c", "p"));
+        assert_eq!(count(), before);
+        handle.setup_tasks(vec![task_key("d", "p")]);
+        drop(handle);
+        assert_eq!(count(), before, "a dropped collector holds none");
     }
 
     /// WRITTEN. Go `collectAllPlanReplayerTask` reads each row's

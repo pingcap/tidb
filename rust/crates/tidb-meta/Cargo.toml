@@ -17,6 +17,7 @@ nextgen = ["tidb-config/nextgen"]
 workspace = true
 
 [dependencies]
+tidb-config = { path = "../tidb-config" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 memchr = "2"
 tidb-gocontext = { path = "../tidb-gocontext" }
@@ -35,7 +36,6 @@ regex.workspace = true
 chrono.workspace = true
 tidb-ast = { path = "../tidb-ast" }
 tidb-codec = { path = "../tidb-codec" }
-tidb-config = { path = "../tidb-config" }
 tidb-dxf = { path = "../tidb-dxf" }
 tidb-metadef = { path = "../tidb-metadef" }
 tidb-model = { path = "../tidb-model" }

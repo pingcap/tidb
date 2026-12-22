@@ -107,7 +107,8 @@ pub fn new_sample(
     }
 }
 
-type IndexUsage = HashMap<GlobalIndexId, Sample>;
+/// Updated on every index read: foldhash, not SipHash.
+type IndexUsage = HashMap<GlobalIndexId, Sample, foldhash::fast::RandomState>;
 
 fn index_usage_pool() -> &'static Mutex<Vec<IndexUsage>> {
     static POOL: OnceLock<Mutex<Vec<IndexUsage>>> = OnceLock::new();
@@ -267,7 +268,7 @@ impl SessionIndexUsageCollector {
 
 /// Go `StmtIndexUsageCollector`.
 pub struct StmtIndexUsageCollector {
-    recorded_index: Mutex<HashSet<GlobalIndexId>>,
+    recorded_index: Mutex<HashSet<GlobalIndexId, foldhash::fast::RandomState>>,
     session_collector: Arc<Mutex<SessionIndexUsageCollector>>,
 }
 
@@ -275,7 +276,7 @@ impl StmtIndexUsageCollector {
     /// Go `NewStmtIndexUsageCollector`.
     pub fn new(session_collector: Arc<Mutex<SessionIndexUsageCollector>>) -> Self {
         Self {
-            recorded_index: Mutex::new(HashSet::new()),
+            recorded_index: Mutex::new(HashSet::default()),
             session_collector,
         }
     }
@@ -291,6 +292,20 @@ impl StmtIndexUsageCollector {
             .lock()
             .expect("session index usage lock poisoned")
             .update(table_id, index_id, sample);
+    }
+
+    /// The session collector this statement's samples go to.
+    #[must_use]
+    pub fn session_collector(&self) -> &Arc<Mutex<SessionIndexUsageCollector>> {
+        &self.session_collector
+    }
+
+    /// [`Self::reset`] on a collector nothing else holds: no lock taken.
+    pub fn reset_unshared(&mut self) {
+        self.recorded_index
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     /// Go `StmtIndexUsageCollector.Reset`.

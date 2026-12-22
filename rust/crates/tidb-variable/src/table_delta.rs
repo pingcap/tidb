@@ -17,6 +17,9 @@
 //! accumulates the same map per session.
 
 use std::collections::HashMap;
+
+/// A transaction's deltas by table, updated on every row write: foldhash.
+pub type TableDeltas = HashMap<i64, TableDelta, foldhash::fast::RandomState>;
 use tidb_goruntime::sync::Mutex;
 use std::time::SystemTime;
 
@@ -49,7 +52,7 @@ impl TableDelta {
 /// Go `TableDeltaMap`.
 #[derive(Default)]
 pub struct TableDeltaMap {
-    delta: Mutex<HashMap<i64, TableDelta>>,
+    delta: Mutex<TableDeltas>,
 }
 
 impl TableDeltaMap {
@@ -67,7 +70,7 @@ impl TableDeltaMap {
     }
 
     /// Go `TableDeltaMap.GetDeltaAndReset`.
-    pub fn get_delta_and_reset(&self) -> HashMap<i64, TableDelta> {
+    pub fn get_delta_and_reset(&self) -> TableDeltas {
         std::mem::take(&mut *self.delta.lock().expect("table delta lock poisoned"))
     }
 
@@ -81,7 +84,7 @@ impl TableDeltaMap {
     }
 
     /// Go `TableDeltaMap.Merge`.
-    pub fn merge(&self, incoming: HashMap<i64, TableDelta>) {
+    pub fn merge(&self, incoming: TableDeltas) {
         if incoming.is_empty() {
             return;
         }
@@ -92,7 +95,7 @@ impl TableDeltaMap {
     }
 
     /// Go `TransactionContext.GetCurrentSavepoint`'s table-delta clone.
-    pub fn snapshot(&self) -> HashMap<i64, TableDelta> {
+    pub fn snapshot(&self) -> TableDeltas {
         self.delta
             .lock()
             .expect("table delta lock poisoned")
@@ -100,7 +103,7 @@ impl TableDeltaMap {
     }
 
     /// Go `TransactionContext.RestoreBySavepoint`'s table-delta restore.
-    pub fn restore(&self, snapshot: HashMap<i64, TableDelta>) {
+    pub fn restore(&self, snapshot: TableDeltas) {
         *self.delta.lock().expect("table delta lock poisoned") = snapshot;
     }
 }

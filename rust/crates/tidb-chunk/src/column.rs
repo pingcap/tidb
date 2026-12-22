@@ -234,6 +234,22 @@ impl Column {
         self.elem_buf.is_some()
     }
 
+    /// The cells of a variable-width column with owned storage, borrowed
+    /// for repeated reads (a sort's comparisons): its bytes, offsets and
+    /// null bitmap resolved once. `None` for a fixed-width column or one
+    /// whose storage is shared.
+    #[must_use]
+    pub fn var_cells_view(&self) -> Option<VarCellsView<'_>> {
+        if self.is_fixed() {
+            return None;
+        }
+        Some(VarCellsView {
+            data: self.data.try_borrow()?,
+            offsets: self.offsets.as_slice(),
+            nulls: &self.null_bitmap[..],
+        })
+    }
+
     /// Go `typeSize`: the fixed element size, or [`VAR_ELEM_LEN`] for var-length.
     #[must_use]
     pub fn type_size(&self) -> i64 {
@@ -3038,6 +3054,31 @@ impl RawCells<'_> {
         } else {
             self.column.data.cached_json_layout(range)
         }
+    }
+}
+
+
+/// A variable-width column's cells borrowed once ([`Column::var_cells_view`]).
+#[derive(Clone, Copy)]
+pub struct VarCellsView<'a> {
+    data: &'a [u8],
+    offsets: crate::column_buffer::OffsetSlice<'a>,
+    nulls: &'a [u8],
+}
+
+impl<'a> VarCellsView<'a> {
+    /// Go `IsNull`.
+    #[inline]
+    #[must_use]
+    pub fn is_null(&self, row: usize) -> bool {
+        self.nulls[row / 8] & (1 << (row & 7)) == 0
+    }
+
+    /// The bytes of row `row`'s cell.
+    #[inline]
+    #[must_use]
+    pub fn cell(&self, row: usize) -> &'a [u8] {
+        &self.data[self.offsets.cell_range(row)]
     }
 }
 

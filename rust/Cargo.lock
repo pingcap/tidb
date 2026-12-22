@@ -4788,7 +4788,6 @@ dependencies = [
 name = "tidb-aws-sdk"
 version = "0.0.0"
 dependencies = [
- "anyhow",
  "aws-config",
  "aws-credential-types",
  "aws-types",
@@ -4844,7 +4843,6 @@ name = "tidb-bindinfo"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "prometheus",
  "rand",
  "tidb-allocator-stats",
  "tidb-ast",
@@ -4943,7 +4941,6 @@ dependencies = [
  "memchr",
  "prost",
  "regex",
- "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -5143,6 +5140,7 @@ dependencies = [
 name = "tidb-charset"
 version = "0.0.0"
 dependencies = [
+ "arc-swap",
  "encoding_rs",
  "simdutf8",
  "tidb-dev-unify",
@@ -5186,6 +5184,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-go-rand",
  "tidb-goruntime",
+ "tidb-hack",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -5582,8 +5581,8 @@ dependencies = [
  "base64",
  "chrono",
  "chrono-tz",
+ "foldhash 0.2.0",
  "hex",
- "reqwest",
  "serde",
  "serde_json",
  "tidb-allocator-stats",
@@ -5595,7 +5594,6 @@ dependencies = [
  "tidb-cgroup",
  "tidb-charset",
  "tidb-chunk",
- "tidb-codec",
  "tidb-config",
  "tidb-config-kerneltype",
  "tidb-context",
@@ -6909,7 +6907,6 @@ dependencies = [
  "chrono-tz",
  "getrandom 0.4.3",
  "prometheus",
- "reqwest",
  "serde",
  "serde_json",
  "tidb-allocator-stats",
@@ -8317,6 +8314,7 @@ dependencies = [
 name = "tidb-execdetails"
 version = "0.0.0"
 dependencies = [
+ "foldhash 0.2.0",
  "prost",
  "tidb-allocator-stats",
  "tidb-cgroup",
@@ -8557,8 +8555,6 @@ dependencies = [
  "tidb-tracing",
  "tidb-txninfo",
  "tidb-unistore",
- "tidb-unistore-cophandler",
- "tidb-unistore-tikv",
  "tidb-util",
  "tidb-util-config",
  "tidb-util-regionsplit",
@@ -9110,7 +9106,6 @@ name = "tidb-executor-sortexec"
 version = "0.0.0"
 dependencies = [
  "tidb-allocator-stats",
- "tidb-ast",
  "tidb-breakpoint",
  "tidb-build-tags",
  "tidb-cgroup",
@@ -10178,6 +10173,7 @@ dependencies = [
  "tidb-unistore",
  "tidb-util",
  "tidb-variable",
+ "tidb-zeropool",
 ]
 
 [[package]]
@@ -10284,7 +10280,6 @@ dependencies = [
 name = "tidb-infoschema-perfschema"
 version = "0.0.0"
 dependencies = [
- "reqwest",
  "tidb-allocator-stats",
  "tidb-ast",
  "tidb-cgroup",
@@ -10673,6 +10668,7 @@ dependencies = [
  "base64",
  "bytes",
  "chrono",
+ "foldhash 0.2.0",
  "futures",
  "h2",
  "hashbrown 0.17.1",
@@ -10680,7 +10676,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "prost",
- "reqwest",
  "rustls",
  "rustls-pemfile",
  "serde",
@@ -11630,7 +11625,6 @@ dependencies = [
 name = "tidb-objstore"
 version = "0.0.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "base64",
  "chrono",
@@ -11644,7 +11638,6 @@ dependencies = [
  "prost",
  "quick-xml",
  "reqsign-aws-v4",
- "reqsign-azure-storage",
  "reqsign-core",
  "reqsign-google",
  "reqwest",
@@ -11977,6 +11970,7 @@ name = "tidb-planner"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "foldhash 0.2.0",
  "prost",
  "regex",
  "serde",
@@ -13044,6 +13038,7 @@ version = "0.0.0"
 dependencies = [
  "base64",
  "chrono",
+ "foldhash 0.2.0",
  "openssl",
  "serde",
  "serde_json",
@@ -13447,7 +13442,6 @@ name = "tidb-resourcemanager"
 version = "0.0.0"
 dependencies = [
  "getrandom 0.4.3",
- "prometheus",
  "tidb-allocator-stats",
  "tidb-breakpoint",
  "tidb-build-tags",
@@ -13803,6 +13797,7 @@ dependencies = [
 name = "tidb-sem-v2"
 version = "0.0.0"
 dependencies = [
+ "arc-swap",
  "serde",
  "serde_json",
  "tempfile",
@@ -13865,6 +13860,7 @@ dependencies = [
  "ctrlc",
  "difftest-result-tests",
  "flate2",
+ "foldhash 0.2.0",
  "futures",
  "hyper-util",
  "nix",
@@ -14160,13 +14156,13 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "ctrlc",
+ "foldhash 0.2.0",
  "futures",
  "nix",
  "openssl",
  "prometheus",
  "prost",
  "rand",
- "rustix",
  "serde",
  "serde_json",
  "sha1",
@@ -14394,7 +14390,6 @@ dependencies = [
  "tokio",
  "toml",
  "uuid",
- "x509-parser",
 ]
 
 [[package]]
@@ -14941,6 +14936,7 @@ dependencies = [
 name = "tidb-stats-handle"
 version = "0.0.0"
 dependencies = [
+ "foldhash 0.2.0",
  "tidb-allocator-stats",
  "tidb-breakpoint",
  "tidb-build-tags",
@@ -15840,6 +15836,7 @@ name = "tidb-stats-handle-usage-indexusage"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "foldhash 0.2.0",
  "tidb-allocator-stats",
  "tidb-cgroup",
  "tidb-dev-unify",
@@ -16131,6 +16128,7 @@ name = "tidb-store-driver-txn"
 version = "0.0.0"
 dependencies = [
  "arc-swap",
+ "foldhash 0.2.0",
  "futures",
  "reqwest",
  "tidb-allocator-stats",
@@ -17005,6 +17003,7 @@ dependencies = [
 name = "tidb-topsql-reporter"
 version = "0.0.0"
 dependencies = [
+ "foldhash 0.2.0",
  "futures",
  "prometheus",
  "prost",
@@ -17711,6 +17710,7 @@ name = "tidb-variable"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "foldhash 0.2.0",
  "memchr",
  "serde_json",
  "simdutf8",

@@ -846,7 +846,87 @@ scheduling applies to every KV wait.
   (d) dropped: warnings are drained on every `Next` (6 locks per
   statement), but a cursor fetch's EOF reports the count so far (Go reads
   `sc.WarningCount()` live), so draining only at EOF would change it.
-  (e) measure oltp_read_only and oltp_read_write (first measured with g46).
+  (e) done: g46 read_only 4,349/4,364 TPS against Go's 3,412-3,444 (3,614
+  against ~4,620 us/txn); read_write 2,682/2,742 against 2,309-2,319.
+  Read stages against Go (us/txn, Go without its runtime column): glue 923
+  against ~448, table reader 668 against 491 (open 228 against 99: a
+  synchronous region walk, b7fdb1d82a; the cluster id read per transport);
+  sort comparisons ~67 (80303c58a4); start-ts registry lock (692f06cb7c).
+  The per-statement glue (~41 us point select, ~58 read_only, against Go's
+  ~28) is the common gap: a flat tail of Arc clones and lock pairs.
+- [ ] G4 (2026-12-22) goal: G3's 1.5x Go on every workload WITHOUT PGO, by
+  generic code changes (no workload-specific settings). Normal-build state
+  (g53nofp/g52): point select ~141k (1.59x), write_only ~9.8k (1.28x),
+  read_only ~4.78k (1.39x), read_write ~2.9k (1.25x). Build settings
+  measured and kept as they are: opt-level 2 is 2-6% slower on every
+  workload, frame pointers cost 1-2%, inline-threshold 500 no gain, huge
+  text already on. What PGO's 35-45% CPU cut points at is layout and
+  inlining, not one function: even untouched C (memcmp, malloc) ran ~40%
+  faster per transaction under it. In the normal build, refcount and lock
+  atomics are the largest generic pool: Arc/atomic leaves 164 us and drop
+  glue 146 us of a write transaction's ~1,290 us user CPU (Arc drops 31,
+  Option drops 28, lock guards 26; golock acquire/release ~46), with
+  shared singletons cloned per request (PD client, KV clients, lock
+  resolver, store handles) the costliest because their counts bounce
+  between cores. Done so far: SipHash/byte-wise FNV maps on hot paths
+  moved to foldhash/FxHash, FieldType's resolved charset kept with its
+  name, HashAgg groups' results in place and its spill check one flag,
+  lock_keys reads a key's flags once, one clock reading per scheduler
+  turn, store health/token handles as references.
+  State at g56 (f305f87728, 2026-12-22): point select ~137k (1.54x),
+  write_only ~10.3k (1.34x), read_only ~4.6-4.9k (1.38-1.42x), read_write
+  ~3.09k (1.34x); g55 and g56 each beat their predecessor in every
+  alternating pair (+0.5..1.5%). Measured and ruled out since: jemalloc
+  percpu/decay/16 arenas, lld --icf=all (.text 142.9 -> 141.1 MB, mixed),
+  non-PIE (a cdylib dependency cannot link static). Contention is not the
+  cost: perf profiles of write_only at 4 and 256 sysbench threads give the
+  same per-stage CPU per transaction (glue 327/313 us, executor 163/155,
+  kv send 207/195). Against Go's stages per write transaction every stage
+  is 1.2-6x ahead except session/txn glue (313 against 241 us): with glue
+  at 1.5x Go the write gap closes. Same RPC counts as Go per transaction
+  (2 TSO, ~3 pessimistic locks, ~4.7 prewrite and ~4.7 commit RPCs).
+  Next, structural (each its own commit series, one gate and A/B):
+  (1) one bound statement: execute_general, StatementLifecycle,
+  plan_and_execute and the compile funnel each re-read session state (the
+  catalog lock ~7x per statement); bind it once as Go's ExecStmt does.
+  (2) the statement context references the session's handles instead of
+  copying ~40 of them in and out per statement. (3) flatten the
+  transaction driver (ClusterTableStorage, SwappableSnapshot,
+  SessionTransaction, SessionSnapshot, TikvTxn: 53 against Go's ~18 us per
+  write transaction). (4) the client's five pessimistic-lock layers (~25
+  against client-go's ~8 us). (5) the port's 60 s transaction deadline
+  (Go has none; client-go bounds each RPC with ReadTimeoutShort), which
+  keeps the RPC interceptor off its pass-through path.
+- [x] G3 (2026-12-22) goal: every sysbench workload at least 1.5x Go's TPS.
+  Met with a profile-guided build (scripts/pgo-build.sh; profile from the
+  four workloads): g51 with the profile ran point select 182.9k (2.07x),
+  write_only 14,227 (1.86x), read_only 6,941 (2.02x), read_write 4,660
+  (2.01x), against 138.6k / 9,594 / 4,699 / 2,983 without it. Same queries
+  per transaction, no errors. x86-64-v3 on top of the profile measured
+  neutral (point select +1%, read_only +2%, write_only -3%, read_write
+  -2%, within run noise), so builds stay portable. The head at 7424321659
+  built by scripts/pgo-build.sh with that older profile (g53p) held it:
+  point select 182.1k (2.06x), write_only 14,452 (1.89x), read_only 6,984
+  (2.04x), read_write 4,562 (1.97x). The notes below are the
+  state before PGO.
+  Earlier text: goal: every sysbench workload at least 1.5x Go's TPS
+  (Go: point select 88.5k, write_only ~7,650, read_only ~3,430, read_write
+  ~2,314). g51 (bacd15815a + THP): point select 138.6k (1.57x), read_only
+  4,699 (1.37x), read_write 2,983 (1.29x), write_only 9,594 (1.25x).
+  Done: shared-count writes per statement (make_mut/unique_mut by loads,
+  buffer reads in place, lazy activation options; 3aff1d2c63), lock-free
+  reads of process-wide state (masking policies, standby controller,
+  installed oracle, safe point, plan replayer tasks, runaway manager),
+  sharded per-statement counters, per-thread statement context ids,
+  histogram shards in their own lines, jemalloc THP and larger tcaches
+  (malloc_conf in tidb-jemalloc). Refcount traffic was 13% of read-only CPU
+  and locks 6.7%. In flight: PGO (profile from the four workloads) and
+  x86-64-v3 on top, built on tc-tidb-1. Left: (b) above; the table reader's
+  open (196 against Go's 99 us/txn: DAG to_pb + encode ~9 us per reader,
+  not cacheable because to_pb reads the statement context); the
+  multi-shard fan-out runs every shard on a spawned goroutine (client-go
+  too); ~14 histogram observes per statement (Go's metrics stage is
+  larger).
 
 ## Surprises & Discoveries
 

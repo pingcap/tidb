@@ -428,7 +428,13 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         self.shared.with_open(|_| Ok(()))
     }
 
-    fn set_activation_options(&self, options: SessionTransactionOptions) {
+    fn set_activation_options(&self, options: &mut dyn FnMut() -> SessionTransactionOptions) {
+        // Built only for a transaction still to activate: once it is open,
+        // every later statement's values would be dropped unread.
+        if self.shared.state().open.is_some() {
+            return;
+        }
+        let options = options();
         let mut state = self.shared.state();
         if state.open.is_none() {
             state.options = options;

@@ -77,7 +77,7 @@ pub(crate) fn create_cross_ks_session_over(
         cross_ks_store: Some(target.clone()),
         txn: TxnManager::new(
             transactions.clone(),
-            Arc::new(NodeSchemaPins(target.schema_pins.clone())),
+            Arc::new(NodeSchemaPins::new(target.schema_pins.clone())),
             connection_id,
             buffer.clone(),
         ),
@@ -95,6 +95,7 @@ pub(crate) fn create_cross_ks_session_over(
                 schema_pins: target.schema_pins.clone(),
                 connection_id,
                 catalog: std::sync::OnceLock::new(),
+                pin_slot: std::sync::OnceLock::new(),
             });
             move |session, schema_version| NodeCommitHooks::boxed(&shared, schema_version, || session.shared_catalog())
         }),

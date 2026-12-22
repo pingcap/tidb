@@ -37,7 +37,6 @@ regex.workspace = true
 memchr = "2"
 serde.workspace = true
 uuid = { version = "1", features = ["v4"] }
-reqwest = { workspace = true, features = ["blocking"] }
 tikv-client.workspace = true
 tidb-kv = { path = "../tidb-kv" }
 tidb-distsql = { path = "../tidb-distsql" }

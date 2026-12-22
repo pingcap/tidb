@@ -193,19 +193,16 @@ pub fn tidb_release_version() -> String {
 
 /// Go `globalSem`. Go uses an `atomic.Pointer` because the tests swap it
 /// repeatedly; the normal path only writes it at startup.
-static GLOBAL_SEM: RwLock<Option<Arc<SemImpl>>> = RwLock::new(None);
+/// Every statement asks whether SEM is on: a load writes no shared count (an
+/// `RwLock` read wrote its reader count, one line every core shared).
+static GLOBAL_SEM: arc_swap::ArcSwapOption<SemImpl> = arc_swap::ArcSwapOption::const_empty();
 
 fn load_global_sem() -> Option<Arc<SemImpl>> {
-    GLOBAL_SEM
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+    GLOBAL_SEM.load_full()
 }
 
 fn store_global_sem(sem: Option<Arc<SemImpl>>) {
-    *GLOBAL_SEM
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = sem;
+    GLOBAL_SEM.store(sem);
 }
 
 /// Go `restrictedVariableAttr`.

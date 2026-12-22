@@ -75,7 +75,8 @@ pub fn classify_transaction_control_stmt(statement: &Stmt) -> Option<Transaction
     let Stmt::Session(session) = statement else {
         return None;
     };
-    match session.clone().into_inner() {
+    // Matched in place: a BEGIN or COMMIT copies no node.
+    match &**session {
         SessionStmt::Begin(begin) => {
             if begin.as_of.is_some() {
                 // `START TRANSACTION READ ONLY AS OF TIMESTAMP <expr>` pins a
@@ -85,7 +86,7 @@ pub fn classify_transaction_control_stmt(statement: &Stmt) -> Option<Transaction
                     "START TRANSACTION ... AS OF TIMESTAMP",
                 ))
             } else {
-                Some(TransactionControl::Begin { mode: begin.mode })
+                Some(TransactionControl::Begin { mode: begin.mode.clone() })
             }
         }
         // Go's executor never reads the completion type: `COMMIT AND CHAIN`
@@ -97,9 +98,9 @@ pub fn classify_transaction_control_stmt(statement: &Stmt) -> Option<Transaction
         SessionStmt::Rollback {
             savepoint: Some(name),
             ..
-        } => Some(TransactionControl::RollbackToSavepoint(name)),
-        SessionStmt::Savepoint(name) => Some(TransactionControl::Savepoint(*name)),
-        SessionStmt::ReleaseSavepoint(name) => Some(TransactionControl::ReleaseSavepoint(*name)),
+        } => Some(TransactionControl::RollbackToSavepoint(name.clone())),
+        SessionStmt::Savepoint(name) => Some(TransactionControl::Savepoint((**name).clone())),
+        SessionStmt::ReleaseSavepoint(name) => Some(TransactionControl::ReleaseSavepoint((**name).clone())),
         // Every other session statement is not this node's transaction
         // control; the query path admits or rejects them.
         _ => None,

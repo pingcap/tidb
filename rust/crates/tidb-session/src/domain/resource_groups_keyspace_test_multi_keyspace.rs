@@ -190,3 +190,38 @@ fn each_keyspace_reads_its_own_resource_groups_controller() {
     assert_eq!(has_limited_burst(&b), Some(false));
     runtime.block_on(unlimited.stop()).unwrap();
 }
+
+/// Existing sessions see a replacement in their own domain. A statement
+/// that already holds a provider keeps it until the statement finishes.
+#[test]
+fn replacing_a_domains_ru_version_provider_leaves_other_domains_alone() {
+    use tidb_executor::stmt_ctx_build::StmtCtxSession as _;
+    use tidb_pd_client::rm_client::RuVersion;
+
+    struct Fixed(RuVersion);
+    impl tidb_topsql_stmtstats::RuVersionProvider for Fixed {
+        fn get_ru_version(&self) -> RuVersion {
+            self.0
+        }
+    }
+
+    let a = crate::domain::mock_store::MockStoreDomain::create().unwrap();
+    let b = crate::domain::mock_store::MockStoreDomain::create().unwrap();
+    let first = a.new_session().unwrap();
+    let second = b.new_session().unwrap();
+    a.factory()
+        .install_ru_version_provider(Arc::new(Fixed(RuVersion(1))));
+    b.factory()
+        .install_ru_version_provider(Arc::new(Fixed(RuVersion(2))));
+    let held = first.ru_version_provider().unwrap();
+    assert_eq!(first.domain_ru_version(), RuVersion(1));
+    assert_eq!(second.domain_ru_version(), RuVersion(2));
+
+    b.factory()
+        .install_ru_version_provider(Arc::new(Fixed(RuVersion(1))));
+    a.factory()
+        .install_ru_version_provider(Arc::new(Fixed(RuVersion(2))));
+    assert_eq!(held.get_ru_version(), RuVersion(1));
+    assert_eq!(first.domain_ru_version(), RuVersion(2));
+    assert_eq!(second.domain_ru_version(), RuVersion(1));
+}

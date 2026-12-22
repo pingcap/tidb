@@ -887,9 +887,15 @@ pub struct Session {
     /// the planner records them on [`Self::mdl_related_tables`], and how an
     /// internal session skips some of them (fd418040e3b).
     mdl_statement_locks: MdlStatementLocks,
+    /// Whether this statement's tables went through the metadata-lock
+    /// recording already, by a cached EXECUTE in a transaction (Go
+    /// `GetPlanFromPlanCache` step 3): the compile funnel then records them
+    /// no second time, as Go's cached execution records them once.
+    mdl_tables_recorded_by_plan_cache: bool,
     /// The tables the running statement has already locked: Go's
     /// `GetRelatedTableForMDL().Load(id)` check, so each is recorded once.
-    mdl_statement_tables: std::sync::Arc<tidb_hack::go_plain::GoPlain<std::collections::HashSet<i64>>>,
+    /// Inserted into by every statement: foldhash, not SipHash.
+    mdl_statement_tables: std::sync::Arc<tidb_hack::go_plain::GoPlain<std::collections::HashSet<i64, foldhash::fast::RandomState>>>,
     /// Go `ExecuteStmt(ctx, ...)`'s `ctx`: the running statement's context,
     /// which a materialized view task's context derives from (Go
     /// `newMVTaskCancelController(kctx)`); a connection's statements run
@@ -1318,6 +1324,7 @@ impl Session {
             ),
             mdl_related_tables: None,
             mdl_statement_locks: MdlStatementLocks::Off,
+            mdl_tables_recorded_by_plan_cache: false,
             mdl_statement_tables: std::sync::Arc::default(),
             exec_ctx: tidb_gocontext::Context::background(),
             refresh_plan_input: None,
@@ -1394,7 +1401,7 @@ impl Session {
     }
 
     fn reset_mpp_query_info(&mut self) {
-        if let Some(info) = Arc::get_mut(&mut self.mpp_query_info) {
+        if let Some(info) = tidb_hack::shared::unique_mut(&mut self.mpp_query_info) {
             info.reset();
         } else {
             // A retained, closed record set must not share the next query's state.
@@ -2036,14 +2043,14 @@ impl Session {
     #[must_use]
     pub fn table_delta_savepoint(
         &self,
-    ) -> std::collections::HashMap<i64, tidb_variable::table_delta::TableDelta> {
+    ) -> tidb_variable::table_delta::TableDeltas {
         self.transaction_table_delta.snapshot()
     }
 
     /// Restores Go's table-delta part of one transaction savepoint.
     pub fn restore_table_delta_savepoint(
         &self,
-        savepoint: std::collections::HashMap<i64, tidb_variable::table_delta::TableDelta>,
+        savepoint: tidb_variable::table_delta::TableDeltas,
     ) {
         self.transaction_table_delta.restore(savepoint);
     }
@@ -3317,10 +3324,11 @@ impl Session {
         if std::mem::take(&mut self.retrying_statement) {
             return Ok(());
         }
+        self.mdl_tables_recorded_by_plan_cache = false;
         // Go `ResetContextOfStmt`'s new `StmtCtx`, once per statement (an
         // EXECUTE's included) and before `Compile`. Reuse in place when the
         // preceding statement's `StmtContext` has already dropped.
-        if let Some(shared) = Arc::get_mut(&mut self.stmt_ctx_shared) {
+        if let Some(shared) = tidb_hack::shared::unique_mut(&mut self.stmt_ctx_shared) {
             shared.reset_in_place();
         } else {
             self.stmt_ctx_shared = Arc::default();
@@ -4375,6 +4383,11 @@ impl Session {
         decision.read_only = false;
         decision.in_dml_stmt = false;
         decision.phases = None;
+        // Go `UsePipelinedDmlOrWarn` returns before any warning when bulk DML
+        // is off: no statement context is built for a plain BEGIN.
+        if !decision.bulk_dml_enabled {
+            return;
+        }
         let ctx = tidb_executor::stmt_ctx_build::ResetContextOfStmt::statement_context(self, false);
         if let Ok(catalog) = self.lock_catalog() {
             let _ = tidb_sessionctx::SessionTxnFuture::use_pipelined_dml_or_warn(&decision, &ctx, &*catalog);
@@ -4464,6 +4477,17 @@ impl PipelinedDmlDecision {
 /// callbacks over them, built once rather than per statement (Go's
 /// `StmtCtx` reaches them through the session).
 pub(crate) struct StatementHandles {
+    /// The last few statement texts digested (a text statement's
+    /// normalized form and digest, a pure function of the text): BEGIN and
+    /// COMMIT repeat on every transaction.
+    recent_digests: std::cell::RefCell<RecentDigests>,
+    /// The table IDs the session's statements named for MDL, valid while
+    /// the catalog image they were resolved in is unchanged.
+    pub(crate) mdl_name_ids: std::cell::RefCell<MdlNameIds>,
+    /// The resource group and goroutine priority the statement last
+    /// published (`publish_statement_resource_group`): its second
+    /// publication, after its hints, is skipped when neither changed.
+    published_resource_group: std::cell::RefCell<(String, tidb_goruntime::proc::Priority)>,
     /// Go `SetOptionsOnTxnActive`'s values read off the session variables,
     /// kept for the variable-table generation (and restricted flag) they
     /// were read at.
@@ -4478,6 +4502,12 @@ pub(crate) struct StatementHandles {
     /// same catalog image reuses (Go reads the session's infoschema in
     /// place).
     pub(crate) sequence_snapshot_cache: std::cell::RefCell<Option<std::sync::Arc<tidb_infoschema::SequenceSnapshot>>>,
+    /// The domain's runaway manager, which the domain starts once and never
+    /// replaces: each statement's runaway deriver takes it from here, not by
+    /// upgrading the domain (a count every session writes).
+    /// The node's runaway manager behind this session's own handle: each
+    /// statement's deriver counts on the session's line, not the node's.
+    pub(crate) runaway_manager: std::cell::OnceCell<std::sync::Arc<dyn tidb_kv::RunawayCheckerDeriver>>,
     /// Go `dom.DDL().OwnerManager()`, which `ADMIN SHOW DDL` and a reader
     /// sent to the DDL owner ask for the owner (`getDDLOwner`).
     ddl_owner_manager: Option<std::sync::Arc<dyn tidb_owner::Manager>>,
@@ -4502,7 +4532,11 @@ pub(crate) struct StatementHandles {
     /// [`Session::statement_goroutine_priority`]'s answer for a schema
     /// version and resource group.
     pub(crate) goroutine_priority: std::cell::RefCell<Option<(i64, String, tidb_goruntime::proc::Priority)>>,
-    pub(crate) statement_taggers: std::cell::RefCell<[Option<Arc<crate::observation::SessionStatementTagger>>; 2]>,
+    /// The last few statements' taggers, by plan kind: a transaction's
+    /// statements alternate digests, so one slot would miss every time.
+    pub(crate) statement_taggers: std::cell::RefCell<
+        [Vec<(u64, Arc<crate::observation::SessionStatementTagger>, Arc<dyn tidb_kv::StatementTagger>)>; 2],
+    >,
     /// The last statement's observation hooks, reset in place for the next
     /// statement once nothing holds them ([`Session::statement_hooks`]).
     pub(crate) statement_hooks: std::cell::RefCell<Option<Arc<crate::observation::SessionStatementHooks>>>,
@@ -4542,16 +4576,76 @@ pub(crate) struct StatementHandles {
     pub(crate) statement_chunk_pool_allocator: std::cell::RefCell<Option<(usize, std::sync::Arc<tidb_chunk::alloc::ReuseHookAllocator>)>>,
 }
 
+/// [`StatementHandles::mdl_name_ids`]: `(database, table) -> Go
+/// GetRelatedTableForMDL id` under one catalog image
+/// (`SessionExtendedInfoSchema::name_lookup_key`).
+#[derive(Default)]
+pub(crate) struct MdlNameIds {
+    key: Option<(Arc<dyn std::any::Any + Send + Sync>, usize, usize)>,
+    entries: Vec<(Box<str>, Box<str>, Option<Option<i64>>)>,
+}
+
+impl MdlNameIds {
+    /// `catalog.related_table_id_for_mdl(database, table)`, resolved once
+    /// per name while `catalog` is the image the kept answers came from.
+    pub(crate) fn resolve(
+        &mut self,
+        catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+        database: &str,
+        table: &str,
+    ) -> Option<Option<i64>> {
+        if !self.key.as_ref().is_some_and(|key| catalog.has_name_lookup_key(key)) {
+            self.key = Some(catalog.name_lookup_key());
+            self.entries.clear();
+        }
+        if let Some((_, _, id)) = self.entries.iter().find(|(db, name, _)| **db == *database && **name == *table) {
+            return *id;
+        }
+        let id = catalog.related_table_id_for_mdl(database, table);
+        if self.entries.len() < 16 {
+            self.entries.push((database.into(), table.into(), id));
+        }
+        id
+    }
+}
+
+/// [`StatementHandles::recent_digests`]: a few texts with their normalized
+/// form and digest, replaced round-robin.
+#[derive(Default)]
+pub(crate) struct RecentDigests {
+    entries: [Option<(Box<str>, Arc<str>, tidb_parser::Digest)>; 4],
+    next: usize,
+}
+
+impl RecentDigests {
+    /// `text`'s normalized form and digest, computed once while it stays
+    /// among the recent texts.
+    pub(crate) fn digest(&mut self, text: &str) -> (Arc<str>, tidb_parser::Digest) {
+        if let Some((_, normalized, digest)) = self.entries.iter().flatten().find(|(kept, _, _)| &**kept == text) {
+            return (Arc::clone(normalized), digest.clone());
+        }
+        let (normalized, digest) = normalize_statement_digest(text);
+        let normalized: Arc<str> = normalized.into();
+        self.entries[self.next] = Some((text.into(), Arc::clone(&normalized), digest.clone()));
+        self.next = (self.next + 1) % self.entries.len();
+        (normalized, digest)
+    }
+}
+
 impl Default for StatementHandles {
     fn default() -> Self {
         let stmt_related_table_ids: std::sync::Arc<tidb_goruntime::sync::Mutex<std::collections::BTreeSet<i64>>> =
             std::sync::Arc::default();
         let ids = std::sync::Arc::clone(&stmt_related_table_ids);
         Self {
+            recent_digests: Default::default(),
+            mdl_name_ids: Default::default(),
+            published_resource_group: std::cell::RefCell::new((String::new(), tidb_goruntime::proc::Priority::Normal)),
             txn_options_from_vars: Default::default(),
             pipelined_dml_decision: Default::default(),
             kv_kill_signal: Default::default(),
             sequence_snapshot_cache: std::cell::RefCell::new(None),
+            runaway_manager: std::cell::OnceCell::new(),
             ddl_owner_manager: None,
             ddl_owner_info: Self::owner_info(None),
             stmt_related_table_ids,

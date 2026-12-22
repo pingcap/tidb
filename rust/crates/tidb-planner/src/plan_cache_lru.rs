@@ -24,30 +24,16 @@
 use std::{
     borrow::Borrow,
     collections::HashMap,
-    hash::{BuildHasherDefault, Hash, Hasher},
+    hash::Hash,
 };
 
-#[derive(Default)]
-struct PlanCacheFnvHasher(u64);
+/// The buckets' hasher: foldhash folds the key 8 bytes per step, where the
+/// byte-at-a-time FNV it replaced ran one multiply per key byte (the
+/// statement text and every environment field, on every EXECUTE). Fixed
+/// seed: the buckets live in one process and no input is adversarial.
+type PlanCacheHasher = foldhash::fast::FixedState;
 
-impl Hasher for PlanCacheFnvHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = if self.0 == 0 { 0xcbf29ce484222325 } else { self.0 };
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        self.0 = h;
-    }
-}
-
-type PlanCacheBuckets<K> = HashMap<K, Vec<[u8; 8]>, BuildHasherDefault<PlanCacheFnvHasher>>;
+type PlanCacheBuckets<K> = HashMap<K, Vec<[u8; 8]>, PlanCacheHasher>;
 use tidb_kvcache::SimpleLruCache;
 
 /// Go `PlanCacheValue`: one cached plan plus the parameter-type signature the

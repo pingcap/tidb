@@ -126,6 +126,10 @@ impl ActiveGroups {
 
 /// Go `Manager`: detects and records runaway queries.
 pub struct Manager {
+    /// This manager, for the checkers it creates (which hold it): every
+    /// statement asks for a checker through `&self`, and only one that gets
+    /// a checker takes a count on the manager.
+    this: std::sync::Weak<Manager>,
     /// Go `exit`, the domain's.
     exit: Arc<ExitSignal>,
     /// Go `queryLock`: makes "is the record in the watch list" and "add it"
@@ -211,7 +215,8 @@ impl Manager {
             });
         }
         let runaway_syncer = Syncer::new(Arc::clone(&pool), Arc::clone(&info_cache));
-        Arc::new(Self {
+        Arc::new_cyclic(|this| Self {
+            this: this.clone(),
             exit,
             query_lock: Mutex::new(()),
             watch_list,
@@ -600,7 +605,7 @@ impl Manager {
     /// Go `DeriveChecker`: the statement's checker, `None` when its group
     /// has neither runaway settings nor active watches, or it has no plan.
     pub fn derive_checker(
-        self: &Arc<Self>,
+        &self,
         resource_group_name: &str,
         original_sql: &str,
         sql_digest: &str,
@@ -613,7 +618,7 @@ impl Manager {
     /// [`Self::derive_checker`] whose start time is read only for a checker
     /// it creates.
     fn derive_checker_at(
-        self: &Arc<Self>,
+        &self,
         resource_group_name: &str,
         original_sql: &str,
         sql_digest: &str,
@@ -643,7 +648,7 @@ impl Manager {
         }
         tidb_metrics::server::TIDB_SERVER_QUERY_RUNAWAY_CHECK.with_label_values(&[resource_group_name, "hit", ""]).inc();
         Some(Arc::new(Checker::new(
-            Arc::clone(self),
+            self.this.upgrade()?,
             resource_group_name,
             runaway_settings,
             original_sql,
@@ -656,7 +661,7 @@ impl Manager {
 
 impl tidb_kv::RunawayCheckerDeriver for Manager {
     fn derive_checker(
-        self: Arc<Self>,
+        &self,
         resource_group_name: &str,
         original_sql: &str,
         sql_digest: &str,

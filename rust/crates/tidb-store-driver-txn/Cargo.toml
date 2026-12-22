@@ -12,6 +12,7 @@ description = "Go `pkg/store/driver/txn`: the TiKV transaction (`tikvTxn`) a ses
 workspace = true
 
 [dependencies]
+foldhash.workspace = true
 tidb-hack = { path = "../tidb-hack" }
 tidb-go-http = { path = "../tidb-go-http" }
 tidb-go-httpproxy = { path = "../tidb-go-httpproxy" }

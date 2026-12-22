@@ -45,30 +45,45 @@ pub fn new_lock_ctx(
     lock_wait: LockWaitTime,
     in_shared_mode: bool,
 ) -> tidb_kv::LockCtx {
-    let kv = kv_context.map(tidb_kv::StatementKvContextCell::get).unwrap_or_default();
     // Go `StmtCtx.GetLockWaitStartTime()`; a lock with no statement context
     // starts waiting now.
     let wait_start = kv_context.map_or_else(std::time::SystemTime::now, tidb_kv::StatementKvContextCell::lock_wait_start_time);
     let mut lock_ctx = tidb_kv::LockCtx::new(for_update_ts, lock_wait.lock_wait_time(), wait_start);
-    lock_ctx.killed = kv.killed.clone();
-    lock_ctx.lock_expired = kv.lock_expired.clone();
     lock_ctx.in_share_mode = in_shared_mode;
-    lock_ctx.allow_shared_lock_upgrade = kv.allow_shared_lock_upgrade;
-    lock_ctx.max_execution_deadline = kv.max_execution_deadline;
-    if let Some(tagger) = kv.pessimistic_lock_resource_group_tagger.clone() {
-        lock_ctx.resource_group_tagger = Some(Arc::new(
-            move |request: &tikv_client::proto::kvrpcpb::PessimisticLockRequest| {
-                request
-                    .mutations
-                    .first()
-                    .map_or_else(Vec::new, |mutation| tagger.pessimistic_lock_tag(&mutation.key))
-            },
-        ));
+    // The statement's values are read in place, not copied per lock.
+    let mut fill = |kv: &tidb_kv::StatementKvContext| {
+        // A named keyspace must follow the lock even if its callback runs on another worker.
+        thread_local! {
+            static ON_DEADLOCK: tikv_client::kv::DeadlockHandler =
+                Arc::new(|detail| tidb_deadlockhistory::recording::record_deadlock("", detail));
+        }
+        lock_ctx.on_deadlock = Some(if kv.keyspace_name.is_empty() {
+            ON_DEADLOCK.with(Arc::clone)
+        } else {
+            let keyspace = kv.keyspace_name.clone();
+            Arc::new(move |detail: &tikv_client::DeadlockError| {
+                tidb_deadlockhistory::recording::record_deadlock(&keyspace, detail);
+            })
+        });
+        lock_ctx.killed = kv.killed.clone();
+        lock_ctx.lock_expired = kv.lock_expired.clone();
+        lock_ctx.allow_shared_lock_upgrade = kv.allow_shared_lock_upgrade;
+        lock_ctx.max_execution_deadline = kv.max_execution_deadline;
+        if let Some(tagger) = kv.pessimistic_lock_resource_group_tagger.clone() {
+            lock_ctx.resource_group_tagger = Some(Arc::new(
+                move |request: &tikv_client::proto::kvrpcpb::PessimisticLockRequest| {
+                    request
+                        .mutations
+                        .first()
+                        .map_or_else(Vec::new, |mutation| tagger.pessimistic_lock_tag(&mutation.key))
+                },
+            ));
+        }
+    };
+    match kv_context {
+        Some(cell) => cell.with(&mut fill),
+        None => fill(&tidb_kv::StatementKvContext::default()),
     }
-    let keyspace = kv.keyspace_name;
-    lock_ctx.on_deadlock = Some(Arc::new(move |detail: &tikv_client::DeadlockError| {
-        tidb_deadlockhistory::recording::record_deadlock(&keyspace, detail);
-    }));
     lock_ctx
 }
 

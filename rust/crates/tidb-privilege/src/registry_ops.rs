@@ -168,7 +168,7 @@ impl PrivilegeRegistry {
         }
     }
 
-    pub(super) fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<(String, String), UserRecord>> {
+    pub(super) fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, AccountMap<UserRecord>> {
         self.users
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -240,7 +240,7 @@ impl PrivilegeRegistry {
             })
     }
 
-    fn lock_dynamic(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<(String, String), DynamicPrivs>> {
+    fn lock_dynamic(&self) -> tidb_goruntime::sync::MutexGuard<'_, AccountMap<DynamicPrivs>> {
         self.dynamic_privs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2280,7 +2280,7 @@ tidb_goruntime::goroutine_local! {
 /// A reader's hold on one consistent privilege image (see
 /// [`PrivilegeRegistry::read_view`]).
 pub(crate) struct PrivilegeReadView<'a> {
-    _guard: Option<tidb_goruntime::sync::RwLockReadGuard<'a, ()>>,
+    _guard: Option<tidb_goruntime::sync::ShardedRwLockReadGuard<'a, ()>>,
 }
 
 impl Drop for PrivilegeReadView<'_> {

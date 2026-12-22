@@ -172,7 +172,6 @@ impl<S: StoreClient> DdlClient<S> {
             Arc::new(self.opener.clone()),
             self.ddl_pool.as_ref(),
             specs,
-            tikv_client::tikv::READ_TIMEOUT_SHORT,
             |_| None::<fn()>,
         )
         .map_err(|error| error.to_string())

@@ -582,6 +582,12 @@ mod tests {
                 assert_eq!(child(), expected, "spawn_local");
                 assert_eq!(proc::go(STACK, proc::tenant).unwrap().join().unwrap(), expected, "go");
                 assert_eq!(proc::spawn(STACK, proc::tenant).unwrap().join().unwrap(), expected, "spawn");
+                let (seen, sees) = crate::chan::bounded(1);
+                proc::go_detached(STACK, move || { let _ = seen.try_send(proc::tenant()); }).unwrap();
+                assert_eq!(sees.recv().unwrap(), expected, "go_detached");
+                let (seen, sees) = crate::chan::bounded(1);
+                proc::spawn_local_detached(STACK, move || { let _ = seen.try_send(proc::tenant()); }).unwrap();
+                assert_eq!(sees.recv().unwrap(), expected, "spawn_local_detached");
             }
             proc::set_tenant(tenant);
             let (seen, sees) = crate::chan::bounded(1);

@@ -231,6 +231,10 @@ struct ColumnPrivRecord {
     privs: u64,
 }
 
+/// The account tables by (user, host): read by every privilege check, so
+/// hashed with foldhash rather than std's SipHash (in-process keys).
+pub(crate) type AccountMap<V> = HashMap<(String, String), V, foldhash::fast::FixedState>;
+
 /// The server's account/global-privilege registry, shared by every session
 /// of one TiDB instance -- Go's single `privilege.Manager` per `Domain`.
 #[derive(Clone)]
@@ -240,7 +244,7 @@ pub struct PrivilegeRegistry(Arc<RegistryTables>);
 /// clone, as Go's sessions share one `*privileges.Handle`, so a clone is one
 /// reference count rather than one per table.
 pub struct RegistryTables {
-    users: Arc<Mutex<HashMap<(String, String), UserRecord>>>,
+    users: Arc<Mutex<AccountMap<UserRecord>>>,
     global_priv: Arc<Mutex<Vec<crate::loaded::LoadedGlobalPriv>>>,
     /// Go `mysql.DB` rows: one bitmask per `(user, host, database)`, keyed
     /// by the database's exact written name (matching Go's case-sensitive
@@ -258,7 +262,7 @@ pub struct RegistryTables {
     /// Go `mysql.global_grants` rows: the DYNAMIC privileges of each
     /// account. An account with none has no entry here at all, which is what
     /// keeps `SHOW GRANTS` from printing an empty dynamic line.
-    dynamic_privs: Arc<Mutex<HashMap<(String, String), DynamicPrivs>>>,
+    dynamic_privs: Arc<Mutex<AccountMap<DynamicPrivs>>>,
     /// Go `mysql.role_edges` / `MySQLPrivilege.roleGraph`, keyed by the
     /// GRANTEE (`TO_USER`/`TO_HOST`) so "which roles does this account hold"
     /// -- the question every reader asks -- is one lookup. The `BTreeSet`
@@ -280,7 +284,9 @@ pub struct RegistryTables {
     /// one consistent image. Here a reload holds this gate's write side for
     /// its whole swap of the separate tables, and every reader that combines
     /// tables holds the read side ([`PrivilegeRegistry::read_view`]).
-    reload_gate: Arc<tidb_goruntime::sync::RwLock<()>>,
+    /// Every statement's privilege check reads under it (a reader locks its
+    /// thread's shard, no count every core shares); a reload takes all.
+    reload_gate: Arc<tidb_goruntime::sync::ShardedRwLock<()>>,
     /// Go `Handle`: what the published tables were loaded from.
     handle: Arc<crate::handle::HandleState>,
 }
@@ -382,11 +388,11 @@ impl PrivilegeRegistry {
             db_privs: Arc::new(Mutex::new(HashMap::new())),
             table_privs: Arc::new(Mutex::new(HashMap::new())),
             column_privs: Arc::new(Mutex::new(Vec::new())),
-            dynamic_privs: Arc::new(Mutex::new(HashMap::new())),
+            dynamic_privs: Arc::new(Mutex::new(AccountMap::default())),
             role_edges: Arc::new(Mutex::new(HashMap::new())),
             default_roles: Arc::new(Mutex::new(HashMap::new())),
             clock,
-            reload_gate: Arc::new(tidb_goruntime::sync::RwLock::new(())),
+            reload_gate: Arc::new(tidb_goruntime::sync::ShardedRwLock::new(())),
             handle: Arc::default(),
         }))
     }

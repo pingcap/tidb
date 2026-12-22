@@ -431,6 +431,12 @@ impl Buffer {
 
 
 
+    /// The key's flags in one lookup (client-go `MemBuffer.GetFlags`), for
+    /// callers that test several of them.
+    pub(crate) fn flags(&self, key: &Key) -> KeyFlags {
+        self.memdb_flags(key)
+    }
+
     fn memdb_flags(&self, key: &Key) -> KeyFlags {
         self.memdb
             .get_flags_readonly(&self.logical_key(key))
@@ -575,20 +581,18 @@ impl Buffer {
         self.memdb_has_flag(KeyFlags::has_locked_in_share_mode)
     }
 
+    #[cfg(test)]
     pub(crate) fn is_shared_locked(&self, key: &Key) -> bool {
         self.memdb_flags(key).has_locked_in_share_mode()
     }
 
+    #[cfg(test)]
     pub(crate) fn is_locked(&self, key: &Key) -> bool {
         self.memdb_flags(key).has_locked()
     }
 
     pub(crate) fn needs_check_exists(&self, key: &Key) -> bool {
         self.memdb_flags(key).has_need_check_exists()
-    }
-
-    pub(crate) fn locked_value_exists(&self, key: &Key) -> bool {
-        self.memdb_flags(key).has_locked_value_exists()
     }
 
     pub(crate) fn pessimistic_lock_keys(&self) -> BTreeSet<Vec<u8>> {

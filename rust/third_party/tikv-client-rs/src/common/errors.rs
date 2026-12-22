@@ -267,6 +267,7 @@ impl Error {
 // Preserve client-go's terminal error identity across the native retry boundary.
 // TiDB dispatches SQL error codes by type, never by the displayed message.
 impl From<crate::retry::RetryError> for Error {
+    #[cold]
     fn from(error: crate::retry::RetryError) -> Self {
         use crate::retry::{RetryError, RetryTerminal};
         match error {
@@ -286,12 +287,14 @@ impl From<crate::retry::RetryError> for Error {
 }
 
 impl From<ProtoRegionError> for Error {
+    #[cold]
     fn from(e: ProtoRegionError) -> Error {
         Error::RegionError(Box::new(e))
     }
 }
 
 impl From<ProtoKeyError> for Error {
+    #[cold]
     fn from(mut error: ProtoKeyError) -> Error {
         crate::redact::redact_key_error_if_necessary(&mut error);
         if let Some(shared_lock_lost) = error.shared_lock_lost.take() {

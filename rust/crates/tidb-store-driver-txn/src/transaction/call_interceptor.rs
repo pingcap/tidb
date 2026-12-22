@@ -50,9 +50,27 @@ pub(crate) struct ScanPage {
 pub(crate) struct CallSlot(Arc<CallSlotState>);
 
 /// What [`CallSlot`]'s handles share: one allocation per transaction.
+/// The bound call with what every RPC asks of it, found once when it is
+/// bound: its deadline and its RPC interceptor are fixed when the context
+/// is made, and walking its value chain per RPC was the slot's cost.
+#[derive(Clone)]
+struct BoundCall {
+    context: tidb_gocontext::Context,
+    deadline: Option<std::time::Instant>,
+    interceptor: Option<tikv_client::RpcInterceptorHandle>,
+}
+
+impl BoundCall {
+    /// Go `time.Until(ctx.Deadline())`, `Duration::MAX` with no deadline.
+    fn remaining(&self) -> Duration {
+        self.deadline
+            .map_or(Duration::MAX, |deadline| deadline.saturating_duration_since(std::time::Instant::now()))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct CallSlotState {
-    call: Mutex<Option<tidb_gocontext::Context>>,
+    call: Mutex<Option<BoundCall>>,
     pages: Mutex<Option<Vec<ScanPage>>>,
     capturing_pages: AtomicBool,
 }
@@ -68,7 +86,12 @@ impl std::ops::Deref for CallSlot {
 impl CallSlot {
     /// Binds the RPCs that follow to `call`.
     pub(crate) fn set(&self, call: &tidb_gocontext::Context) {
-        *self.call.lock().unwrap_or_else(PoisonError::into_inner) = Some(call.clone());
+        let bound = BoundCall {
+            context: call.clone(),
+            deadline: call.deadline(),
+            interceptor: tidb_kv::rpc::get_rpc_interceptor_from_ctx(call).cloned(),
+        };
+        *self.call.lock().unwrap_or_else(PoisonError::into_inner) = Some(bound);
     }
 
     /// Starts (`true`) or stops recording scan pages, returning what was
@@ -173,13 +196,10 @@ impl RpcInterceptor for CallSlotState {
         let Some(call) = guard.as_ref() else {
             return true;
         };
-        if call.err().is_some() || tidb_kv::rpc::time_until_deadline(call) != Duration::MAX {
+        if call.deadline.is_some() || call.context.err().is_some() {
             return false;
         }
-        match tidb_kv::rpc::get_rpc_interceptor_from_ctx(call) {
-            None => true,
-            Some(interceptor) => interceptor.is_passthrough(),
-        }
+        call.interceptor.as_ref().is_none_or(|interceptor| interceptor.is_passthrough())
     }
 
     fn wrap<'a>(
@@ -197,7 +217,7 @@ impl RpcInterceptor for CallSlotState {
             let result = match call {
                 None => next().await,
                 Some(call) => {
-                    if let Some(err) = call.err() {
+                    if let Some(err) = call.context.err() {
                         return Err(match err {
                             tidb_gocontext::CtxError::DeadlineExceeded => deadline_exceeded(),
                             tidb_gocontext::CtxError::Canceled => {
@@ -205,14 +225,14 @@ impl RpcInterceptor for CallSlotState {
                             }
                         });
                     }
-                    let remaining = tidb_kv::rpc::time_until_deadline(&call);
+                    let remaining = call.remaining();
                     if remaining.is_zero() {
                         return Err(deadline_exceeded());
                     }
                     // Go `txn.SetOption(kv.RPCInterceptor, ...)`: the
                     // statement's interceptor (TopSQL's KV execution
                     // counter) runs around the send.
-                    match tidb_kv::rpc::get_rpc_interceptor_from_ctx(&call)
+                    match call.interceptor.as_ref()
                         .filter(|interceptor| !interceptor.is_passthrough())
                     {
                         None => {
@@ -248,7 +268,8 @@ impl RpcInterceptor for CallSlotState {
     fn supports_blocking(&self) -> bool {
         let guard = self.call.lock().unwrap_or_else(PoisonError::into_inner);
         guard.as_ref().is_none_or(|call| {
-            tidb_kv::rpc::get_rpc_interceptor_from_ctx(call)
+            call.interceptor
+                .as_ref()
                 .is_none_or(|interceptor| interceptor.is_passthrough() || interceptor.supports_blocking())
         })
     }
@@ -266,13 +287,13 @@ impl RpcInterceptor for CallSlotState {
         let result = match call {
             None => next(),
             Some(call) => {
-                if let Some(err) = call.err() {
+                if let Some(err) = call.context.err() {
                     return Err(match err {
                         tidb_gocontext::CtxError::DeadlineExceeded => deadline_exceeded(),
                         tidb_gocontext::CtxError::Canceled => tikv_client::Error::ContextCanceled,
                     });
                 }
-                let remaining = tidb_kv::rpc::time_until_deadline(&call);
+                let remaining = call.remaining();
                 if remaining.is_zero() {
                     return Err(deadline_exceeded());
                 }
@@ -290,7 +311,7 @@ impl RpcInterceptor for CallSlotState {
                     }
                     _ => next(),
                 };
-                match tidb_kv::rpc::get_rpc_interceptor_from_ctx(&call)
+                match call.interceptor.as_ref()
                     .filter(|interceptor| !interceptor.is_passthrough())
                 {
                     None => bounded(),

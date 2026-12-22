@@ -81,7 +81,7 @@ impl TsItem {
             timestamp_sec: self.timestamp,
             cpu_time_ms: self.cpu_time_ms,
             stmt_exec_count: self.stmt_stats.exec_count,
-            stmt_kv_exec_count: self.stmt_stats.kv_stats_item.kv_exec_count.clone(),
+            stmt_kv_exec_count: self.stmt_stats.kv_stats_item.kv_exec_count.iter().map(|(target, count)| (target.clone(), *count)).collect(),
             stmt_duration_sum_ns: self.stmt_stats.sum_duration_ns,
             stmt_duration_count: self.stmt_stats.duration_count,
             stmt_network_in_bytes: self.stmt_stats.network_in_bytes,
@@ -492,7 +492,8 @@ pub type PlanBinaryCompressFunc<'a> = &'a dyn Fn(&[u8]) -> String;
 /// with `take` swapping under the lock.
 #[derive(Debug, Default)]
 pub struct NormalizedSqlMap {
-    data: Mutex<HashMap<Vec<u8>, SqlMeta>>,
+    /// Locked by every statement's registration: foldhash, not SipHash.
+    data: Mutex<HashMap<Vec<u8>, SqlMeta, foldhash::fast::RandomState>>,
     length: AtomicI64,
 }
 
@@ -574,7 +575,8 @@ impl NormalizedSqlMap {
 /// Go `normalizedPlanMap`: a wrapped map used to register normalized plans.
 #[derive(Debug, Default)]
 pub struct NormalizedPlanMap {
-    data: Mutex<HashMap<Vec<u8>, PlanMeta>>,
+    /// Locked by every statement's registration: foldhash, not SipHash.
+    data: Mutex<HashMap<Vec<u8>, PlanMeta, foldhash::fast::RandomState>>,
     length: AtomicI64,
 }
 

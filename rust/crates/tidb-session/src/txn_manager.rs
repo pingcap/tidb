@@ -1438,10 +1438,51 @@ pub(crate) struct TxnEvents {
     stmt_started: bool,
 }
 
+/// A transaction event's text: a fixed name, or a statement's SQL shared
+/// with the statement's observation (no copy per statement) or owned.
+#[derive(Debug, Clone)]
+pub(crate) enum EventText {
+    Static(&'static str),
+    Shared(std::sync::Arc<str>),
+    Owned(String),
+}
+
+impl std::ops::Deref for EventText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            Self::Static(text) => text,
+            Self::Shared(text) => text,
+            Self::Owned(text) => text,
+        }
+    }
+}
+
+impl PartialEq for EventText {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for EventText {}
+
+impl From<&'static str> for EventText {
+    fn from(text: &'static str) -> Self {
+        Self::Static(text)
+    }
+}
+
+impl From<String> for EventText {
+    fn from(text: String) -> Self {
+        Self::Owned(text)
+    }
+}
+
 /// Go `event`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TxnEvent {
-    event: std::borrow::Cow<'static, str>,
+    event: EventText,
     duration: std::time::Duration,
     /// Go `redactMode`: the `tidb_redact_log` mode the event's SQL is
     /// normalized with when logged; empty when it is already final.
@@ -1484,7 +1525,7 @@ impl TxnEvent {
     /// The `event` field Go's `MarshalLogObject` writes.
     pub(crate) fn logged_event(&self) -> String {
         if self.redact_mode.is_empty() {
-            self.event.clone().into_owned()
+            self.event.to_string()
         } else {
             normalize_for_redact(&self.event, &self.redact_mode)
         }
@@ -1511,7 +1552,7 @@ impl TxnEvents {
     }
 
     /// Go `recordEvent`.
-    fn record_event(&mut self, name: std::borrow::Cow<'static, str>) -> &mut TxnEvent {
+    fn record_event(&mut self, name: EventText) -> &mut TxnEvent {
         if self.enter_txn_instant.is_none() {
             self.reset_events();
         }
@@ -1536,12 +1577,18 @@ impl TxnEvents {
     /// Go `OnStmtStart`'s event: the statement's original text, whose
     /// redaction (`tidb_redact_log` = `mode`) waits for the log while the
     /// transaction's budget holds it.
-    pub(crate) fn on_stmt_start(&mut self, sql: &str, mode: &str) {
+    /// `shared` is the statement's SQL as its observation holds it: the
+    /// event shares it when it is the same text.
+    pub(crate) fn on_stmt_start(&mut self, sql: &str, shared: Option<&std::sync::Arc<str>>, mode: &str) {
         if std::mem::replace(&mut self.stmt_started, true) {
             return;
         }
         let deferred_sql_bytes = self.deferred_sql_bytes;
-        let event = self.record_event(sql.to_owned().into());
+        let text = match shared {
+            Some(shared) if **shared == *sql => EventText::Shared(std::sync::Arc::clone(shared)),
+            _ => EventText::Owned(sql.to_owned()),
+        };
+        let event = self.record_event(text);
         if mode.is_empty() || mode == tidb_vardef::tidb_vars::OFF {
             return;
         }

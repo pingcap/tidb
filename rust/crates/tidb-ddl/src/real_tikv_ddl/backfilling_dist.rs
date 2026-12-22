@@ -68,7 +68,6 @@ fn get_tbl_info<S: StoreClient>(
 ) -> Result<tidb_model::TableInfo, Error> {
     reorg_transaction(
         &ddl.opener,
-        ddl.timeout,
         &crate::job_ctx::internal_ddl_source(),
         |meta, _, _, _| {
             let raw = meta
@@ -255,7 +254,6 @@ fn generate_read_index_plan<S: StoreClient>(
     for id in &reorg.physical_ids {
         let range = reorg_transaction(
             &ddl.opener,
-            ddl.timeout,
             &crate::job_ctx::backfill_request_source(crate::job_ctx::JobKey::new(ddl.opener.keyspace_id(), reorg.job_id)),
             |_, snapshot, buffer, _| {
                 Ok((

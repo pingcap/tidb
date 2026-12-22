@@ -523,7 +523,7 @@ impl MutationBuffer {
         owner: u64,
         adopt: impl FnOnce(&tikv_client::transaction::unionstore::MemDb) -> Option<NativeMemDb>,
     ) {
-        let state = self.state();
+        let state = self.owned_state();
         if state
             .memdb
             .bound
@@ -694,7 +694,7 @@ impl MutationBuffer {
 
     /// Go `MemBuffer.InspectStage(h, f)`.
     pub fn inspect_stage(&self, handle: usize, inspect: &mut dyn FnMut(&Key, tidb_kv::KeyFlags, &[u8])) {
-        self.state().memdb.read(|buffer| {
+        self.owned_state().memdb.read(|buffer| {
             buffer.inspect_stage(handle, |key, flags, value| {
                 inspect(
                     &Key::from(key.to_vec()),
@@ -731,7 +731,7 @@ impl MutationBuffer {
     ///
     /// The flush's failure (a key error the flush met is the statement's).
     pub fn may_flush(&self) -> Result<(), StorageError> {
-        let state = self.state();
+        let state = self.owned_state();
         if !state.memdb.read(|buffer| buffer.is_managed_pipelined()) {
             return Ok(());
         }
@@ -795,7 +795,7 @@ impl MutationBuffer {
     /// Ends a statement scope after its delta has been consumed. Outer SQL
     /// savepoints remain active; completed transaction scopes are already gone.
     pub fn release(&self, checkpoint: BufferCheckpoint) {
-        let state = self.state();
+        let state = self.owned_state();
         if self.detach_finished(&state) {
             return;
         }
@@ -828,7 +828,7 @@ impl MutationBuffer {
     /// Each staged key that has a value, read in place in the MemDB
     /// (no copy of the keys).
     pub fn for_each_staged_key(&self, mut visit: impl FnMut(&[u8])) {
-        let state = self.state();
+        let state = self.owned_state();
         let mut iter = state.memdb.iter_with_flags(None, None);
         while iter.valid() {
             if iter.has_value() {
@@ -896,7 +896,7 @@ impl MutationBuffer {
     /// Go `txn.SetMemoryFootprintChangeHook`: `hook` hears the
     /// authoritative MemDB's footprint each time it changes.
     pub fn set_memory_footprint_change_hook(&self, hook: Arc<dyn Fn(u64) + Send + Sync>) {
-        let state = self.state();
+        let state = self.owned_state();
         state
             .memdb
             .write(|buffer| buffer.set_memory_footprint_change_hook(Arc::clone(&hook)));
@@ -922,14 +922,15 @@ impl MutationBuffer {
     /// native owner (only this boundary may detach it, as the cleanup also
     /// runs after that owner is consumed), and the local one is replaced.
     pub fn reset(&self) {
-        if !self.state().memdb.is_untouched() {
+        let untouched = self.state().memdb.is_untouched();
+        if !untouched {
             self.store_state(Arc::default());
         }
         self.idx_name_cache.clear();
     }
     /// Rolls back through native staging while retaining the checkpoint for another retry.
     pub fn restore(&self, checkpoint: BufferCheckpoint) {
-        let state = self.state();
+        let state = self.owned_state();
         if self.detach_finished(&state) {
             return;
         }
@@ -965,8 +966,18 @@ impl MutationBuffer {
         self.read_state().memdb.read(|db| db.get_flags_readonly(key).ok())
     }
 
+    /// The binding, read in place (no count taken): what every accessor
+    /// uses. A caller that rebinds the buffer takes [`Self::owned_state`]
+    /// instead, since rebinding under this guard would deadlock.
     #[track_caller]
-    fn state(&self) -> Arc<BufferState> {
+    fn state(&self) -> tidb_goruntime::sync::RwLockReadGuard<'_, Arc<BufferState>> {
+        self.state.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The binding as an owned count, for a caller that may rebind the
+    /// buffer while it holds the old binding.
+    #[track_caller]
+    fn owned_state(&self) -> Arc<BufferState> {
         Arc::clone(&self.state.read().unwrap_or_else(PoisonError::into_inner))
     }
 
@@ -1194,6 +1205,16 @@ impl SwappableSnapshot {
             .is_some()
     }
 
+    /// Runs `f` on the bound snapshot under the slot's read lock, with no
+    /// handle taken: for the setters and counters that neither wait nor
+    /// reach this slot again (a read or lock that can park takes
+    /// [`Self::bound`]'s handle instead).
+    fn with_bound(&self, f: impl FnOnce(&dyn ClusterSnapshot)) {
+        if let Some(snapshot) = self.bound.read().unwrap_or_else(std::sync::PoisonError::into_inner).as_deref() {
+            f(snapshot);
+        }
+    }
+
     /// The bound snapshot, if any.
     #[track_caller]
     fn bound(&self) -> Option<Arc<dyn ClusterSnapshot>> {
@@ -1214,15 +1235,11 @@ impl SwappableSnapshot {
 
 impl ClusterSnapshot for SwappableSnapshot {
     fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
-        if let Some(snapshot) = self.bound() {
-            snapshot.set_snapshot_read_options(options);
-        }
+        self.with_bound(|snapshot| snapshot.set_snapshot_read_options(options));
     }
 
     fn set_check_ts_in_write_stmt(&self, check_ts: bool) {
-        if let Some(snapshot) = self.bound() {
-            snapshot.set_check_ts_in_write_stmt(check_ts);
-        }
+        self.with_bound(|snapshot| snapshot.set_check_ts_in_write_stmt(check_ts));
     }
 
     fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {
@@ -1237,14 +1254,13 @@ impl ClusterSnapshot for SwappableSnapshot {
     }
 
     fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
-        if let Some(snapshot) = self.bound() {
-            snapshot.set_statement_kv_context(context);
-        }
+        self.with_bound(|snapshot| snapshot.set_statement_kv_context(context));
     }
 
     fn point_rpc_counts(&self) -> (u64, u64) {
-        self.snapshot()
-            .map_or((0, 0), |snapshot| snapshot.point_rpc_counts())
+        let mut counts = (0, 0);
+        self.with_bound(|snapshot| counts = snapshot.point_rpc_counts());
+        counts
     }
 
     fn lock_keys(
@@ -1535,7 +1551,7 @@ impl ClusterTableStorage {
     /// reads through while a statement has it bound.
     #[must_use]
     pub fn with_read_view_slot(mut self, slot: Arc<SwappableSnapshot>) -> Self {
-        Arc::make_mut(&mut self.shared).read_view_slot = Some(slot);
+        tidb_hack::shared::make_mut(&mut self.shared).read_view_slot = Some(slot);
         self
     }
 
@@ -1572,7 +1588,7 @@ impl ClusterTableStorage {
     /// TiFlash for.
     #[must_use]
     pub fn with_mpp_client(mut self, mpp: Arc<dyn tidb_kv::MppClient>) -> Self {
-        Arc::make_mut(&mut self.shared).mpp_client = Some(mpp);
+        tidb_hack::shared::make_mut(&mut self.shared).mpp_client = Some(mpp);
         self
     }
 
@@ -1585,14 +1601,14 @@ impl ClusterTableStorage {
     /// the executor's remote scan for how the two are merged.
     #[must_use]
     pub fn with_client(mut self, client: Arc<dyn tidb_kv::Client>) -> Self {
-        Arc::make_mut(&mut self.shared).client = Some(client);
+        tidb_hack::shared::make_mut(&mut self.shared).client = Some(client);
         self
     }
 
     /// Gives this session's tables the node's storage (Go `sctx.GetStore()`).
     #[must_use]
     pub fn with_kv_storage(mut self, storage: Arc<dyn tidb_kv::storage::KvStorage>) -> Self {
-        Arc::make_mut(&mut self.shared).kv_storage = Some(storage);
+        tidb_hack::shared::make_mut(&mut self.shared).kv_storage = Some(storage);
         self
     }
 
@@ -2719,9 +2735,9 @@ mod tests {
         ));
         assert!(buffer.state().memdb.is_untouched());
 
-        let before = buffer.state();
+        let before = buffer.owned_state();
         buffer.reset();
-        assert!(Arc::ptr_eq(&before, &buffer.state()));
+        assert!(Arc::ptr_eq(&before, &buffer.owned_state()));
         assert!(buffer.state().memdb.is_untouched());
 
         buffer

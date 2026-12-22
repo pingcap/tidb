@@ -12,6 +12,7 @@ description = "Go pkg/ddl's worker side: the owner-stepped DDL job scheduler, th
 workspace = true
 
 [dependencies]
+foldhash.workspace = true
 tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 tidb-ddl-util = { path = "../tidb-ddl-util" }
 tidb-ddl-ingest = { path = "../tidb-ddl-ingest" }
@@ -114,7 +115,6 @@ tidb-vardef = { path = "../tidb-vardef" }
 tidb-ddl-label = { path = "../tidb-ddl-label" }
 tidb-ddl-pdjournal = { path = "../tidb-ddl-pdjournal" }
 tidb-ddl-resourcegroup = { path = "../tidb-ddl-resourcegroup" }
-tidb-codec = { path = "../tidb-codec" }
 tidb-ddl-notifier = { path = "../tidb-ddl-notifier" }
 tidb-intest = { path = "../tidb-intest" }
 tidb-metadef = { path = "../tidb-metadef" }
@@ -124,7 +124,6 @@ tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-placement = { path = "../tidb-placement" }
 chrono.workspace = true
 tokio = { workspace = true }
-reqwest = { workspace = true, features = ["blocking"] }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-go-rand = { path = "../tidb-go-rand" }
 [dev-dependencies]

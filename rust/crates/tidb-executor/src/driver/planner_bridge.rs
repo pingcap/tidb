@@ -205,7 +205,7 @@ fn default_evaluator_using<'a>(
         })?;
         let meta = super::dml::column_metadata(entry)
             .into_iter()
-            .find(|meta| meta.name.go_lower_eq(column))
+            .find(|meta| meta.name.original().go_lower_eq(column))
             .ok_or_else(|| {
                 // Go `ErrUnknownColumn.GenWithStackByArgs(colName, "field_list")`.
                 tidb_exprctx::EvalError::UnknownColumnInClause(column.go_to_lower(), "field_list")

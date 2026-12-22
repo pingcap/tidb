@@ -46,6 +46,28 @@ use tidb_spill_storage::SpillStorage;
 
 static NEXT_STATEMENT_CONTEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// A fresh statement context ID. IDs only need to be unique (they key the
+/// expression caches), so each thread takes them from a block of its own:
+/// one write to the process-wide counter per block, not one per statement
+/// from every worker.
+fn next_statement_context_id() -> u64 {
+    const BLOCK: u64 = 1024;
+    thread_local! {
+        /// The next ID of this thread's block and the block's end.
+        static BLOCK_IDS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    }
+    BLOCK_IDS.with(|ids| {
+        let (next, end) = ids.get();
+        if next < end {
+            ids.set((next + 1, end));
+            return next;
+        }
+        let start = NEXT_STATEMENT_CONTEXT_ID.fetch_add(BLOCK, Ordering::Relaxed);
+        ids.set((start + 1, start + BLOCK));
+        start
+    })
+}
+
 use tidb_variable::session_vars::DdlReorgVars;
 
 /// Go `privilege.Manager.RequestVerificationWithUser`, as the planner asks it
@@ -1374,7 +1396,7 @@ impl std::ops::Deref for StmtContext {
 impl std::ops::DerefMut for StmtContext {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        Arc::make_mut(&mut self.0)
+        tidb_hack::shared::make_mut(&mut self.0)
     }
 }
 
@@ -3258,16 +3280,16 @@ impl StmtContextData {
         // The session's own handles (user, connection, roles, column-usage
         // updater) stay for its next statement, which sets the same ones
         // again without a count written (`keep_or_set`).
+        // So do the checks and recorders the session caches across statements
+        // (privilege checks, the sequence read-only check, the MDL recorder,
+        // the sequence snapshot, the pipelined-DML decision): the next
+        // statement's reset replaces each with the session's current one,
+        // usually the same object, whose count line its clone just loaded,
+        // where a release here would touch it cold after the statement ran.
         self.table_lock_context = None;
         self.selected_lock_keys = None;
         self.statement_clock = None;
-        self.dynamic_privilege = None;
-        self.schema_read_only_write = None;
-        self.sequence_read_only_check = None;
-        self.view_definer_privilege = None;
-        self.session_privilege = None;
         self.plan_privilege_check = None;
-        self.mdl_related_table = None;
         self.locked_tables = None;
         self.protected_table_mode = None;
         self.user_vars = None;
@@ -3275,15 +3297,10 @@ impl StmtContextData {
         self.txn_store = None;
         self.for_update_store = None;
         self.txn_plan_advisor = None;
-        self.tiflash_cluster_info = None;
-        self.query_cop_store_limiter = None;
-        self.latest_info_schema = None;
         self.hypo_indexes = None;
         self.hypo_tiflash_replicas = None;
         self.optimizer_cost_env = None;
         self.cached_plan_digest = None;
-        self.sequences = None;
-        self.index_usage_collector = None;
         self.executor_runtime_stats_source = None;
         self.explain_target_memory = None;
         self.ruv2_metrics = None;
@@ -3354,6 +3371,23 @@ impl StmtContextData {
     }
 }
 
+impl StmtContextData {
+    /// [`Self::with_latest_info_schema`] over the statement's latest schema
+    /// (none clears it): a reused context keeps the one it holds when it is
+    /// the same image, so the node's shared image takes no count per
+    /// statement.
+    pub fn with_latest_schema<T>(&mut self, schema: Option<Arc<T>>) -> &mut Self
+    where
+        T: tidb_infoschema_context::MetaOnlyInfoSchema + Send + Sync + 'static,
+    {
+        match (&self.latest_info_schema, schema) {
+            (Some(kept), Some(schema)) if std::ptr::addr_eq(Arc::as_ptr(&kept.schema), Arc::as_ptr(&schema)) => {}
+            (_, schema) => self.latest_info_schema = schema.map(LatestInfoSchema::new),
+        }
+        self
+    }
+}
+
 macro_rules! context_configuration {
     ($(
         $(#[$attr:meta])*
@@ -3363,7 +3397,7 @@ macro_rules! context_configuration {
             $(
                 $(#[$attr])*
                 pub fn $name(mut $this $(, $arg: $ty)*) -> Self {
-                    let _ = Arc::make_mut(&mut $this.0).$name($($arg),*);
+                    let _ = tidb_hack::shared::make_mut(&mut $this.0).$name($($arg),*);
                     $this
                 }
             )*
@@ -3397,7 +3431,7 @@ macro_rules! stmt_vars_configuration {
             $(
                 $(#[$attr])*
                 pub fn $name(mut $this $(, $arg: $ty)*) -> Self {
-                    let _ = Arc::make_mut(&mut Arc::make_mut(&mut $this.0).vars).$name($($arg),*);
+                    let _ = tidb_hack::shared::make_mut(&mut tidb_hack::shared::make_mut(&mut $this.0).vars).$name($($arg),*);
                     $this
                 }
             )*
@@ -3407,7 +3441,7 @@ macro_rules! stmt_vars_configuration {
             $(
                 $(#[$attr])*
                 pub fn $name(&mut $this $(, $arg: $ty)*) -> &mut Self {
-                    let _ = Arc::make_mut(&mut $this.vars).$name($($arg),*);
+                    let _ = tidb_hack::shared::make_mut(&mut $this.vars).$name($($arg),*);
                     $this
                 }
             )*
@@ -3548,6 +3582,32 @@ context_configuration! {
         self
     }
 
+    /// Go `NewStmtIndexUsageCollector(session)` for this statement: a
+    /// reused context resets the collector it kept for the same session
+    /// (Go `StmtIndexUsageCollector.Reset`) instead of allocating another.
+    #[must_use]
+    pub fn with_index_usage_collector_of(
+        mut self,
+        session: Option<
+            &Arc<tidb_goruntime::sync::Mutex<tidb_stats_handle_usage_indexusage::SessionIndexUsageCollector>>,
+        >,
+    ) -> Self {
+        let Some(session) = session else {
+            self.index_usage_collector.take();
+            return self;
+        };
+        if let Some(kept) = self.index_usage_collector.as_mut().and_then(tidb_hack::shared::unique_mut) {
+            if Arc::ptr_eq(kept.session_collector(), session) {
+                kept.reset_unshared();
+                return self;
+            }
+        }
+        self.index_usage_collector = Some(Arc::new(
+            tidb_stats_handle_usage_indexusage::StmtIndexUsageCollector::new(Arc::clone(session)),
+        ));
+        self
+    }
+
     /// Renders runtime memory and disk from `memory`, the explained plan's
     /// own statement (see [`Self::explain_statement_memory`]).
     #[must_use]
@@ -3664,6 +3724,8 @@ context_configuration! {
         self
     }
 
+
+
     /// Attaches the session's hypothetical indexes and TiFlash replicas.
     #[must_use]
     pub fn with_hypo_state(
@@ -3767,7 +3829,7 @@ context_configuration! {
         mut self,
         context: Option<tidb_kv::StatementKvContextCell>,
     ) -> Self {
-        Arc::make_mut(&mut self.handles).statement_kv_context = context;
+        tidb_hack::shared::make_mut(&mut self.handles).statement_kv_context = context;
         self
     }
 
@@ -3787,7 +3849,7 @@ context_configuration! {
         mut self,
         durations: tidb_variable::phase_durations::SessionPhaseDurations,
     ) -> Self {
-        Arc::make_mut(&mut self.handles).phase_durations = durations;
+        tidb_hack::shared::make_mut(&mut self.handles).phase_durations = durations;
         self
     }
 
@@ -3804,7 +3866,7 @@ context_configuration! {
     /// `StatsStmtCtx::with_stats_handle`).
     #[must_use]
     pub fn with_stats_handle_any(mut self, handle: Arc<dyn std::any::Any + Send + Sync>) -> Self {
-        Arc::make_mut(&mut self.handles).stats_handle = Some(handle);
+        tidb_hack::shared::make_mut(&mut self.handles).stats_handle = Some(handle);
         self
     }
 
@@ -3881,6 +3943,21 @@ context_configuration! {
         self
     }
 
+    /// The statement's limiter for `limit` (Go `NewQueryCopStoreLimiter`):
+    /// a reused context empties the one it kept, when nothing else holds it
+    /// and its limit is the same, instead of allocating another.
+    #[must_use]
+    pub fn with_query_cop_store_limit(mut self, limit: isize) -> Self {
+        if let Some(kept) = self.query_cop_store_limiter.as_mut().and_then(tidb_hack::shared::unique_mut) {
+            if limit > 0 && kept.limit() == limit as usize {
+                kept.reset_unshared();
+                return self;
+            }
+        }
+        self.query_cop_store_limiter = tidb_kv::new_query_cop_store_limiter(limit);
+        self
+    }
+
     /// Sets Go's process-wide CHECK-constraint DDL switch for this statement.
     #[must_use]
     pub fn with_enable_check_constraint(mut self, enabled: bool) -> Self {
@@ -3935,10 +4012,10 @@ context_configuration! {
     pub fn with_tiflash_fine_grained_shuffle(
         mut self,
         session: TiFlashFineGrainedShuffleSession,
-        cluster: Option<Arc<dyn TiFlashClusterInfo>>,
+        cluster: Option<&Arc<dyn TiFlashClusterInfo>>,
     ) -> Self {
         self.tiflash_fine_grained_shuffle = session;
-        self.tiflash_cluster_info = cluster;
+        keep_or_set(&mut self.tiflash_cluster_info, cluster);
         self
     }
 
@@ -4086,7 +4163,7 @@ context_configuration! {
     /// per-statement generators).
     #[must_use]
     pub fn with_rand_session(mut self, rand_session: Arc<MysqlRng>) -> Self {
-        Arc::make_mut(&mut self.handles).rand_session = Some(rand_session);
+        tidb_hack::shared::make_mut(&mut self.handles).rand_session = Some(rand_session);
         self
     }
 
@@ -4935,6 +5012,10 @@ statement_context_fields! {
         connection_info: None,
         active_roles: None,
         column_stats_usage: None,
+        tiflash_cluster_info: None,
+        index_usage_collector: None,
+        query_cop_store_limiter: None,
+        latest_info_schema: None,
     },
     fields{
             enable_redact_log: std::borrow::Cow::Borrowed(tidb_vardef::defaults::DEF_TIDB_REDACT_LOG),
@@ -4946,7 +5027,7 @@ statement_context_fields! {
             allow_tiflash_fallback: session.allow_tiflash_fallback,
             client_error_count: 0,
             client_warning_count: 0,
-            context_id: NEXT_STATEMENT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed),
+            context_id: next_statement_context_id(),
             in_explain_stmt: false,
             in_explain_analyze_stmt: false,
             explain_format: None,
@@ -5015,10 +5096,8 @@ statement_context_fields! {
             rc_check_ts: false,
             txn_plan_advisor: None,
             tiflash_fine_grained_shuffle: TiFlashFineGrainedShuffleSession::default(),
-            tiflash_cluster_info: None,
             weak_consistency: false,
             row_encoding_config: tidb_tblctx::RowEncodingConfig::default(),
-            query_cop_store_limiter: None,
             pessimistic_lazy_dup_check: false,
             pessimistic_transaction: false,
             in_transaction: false,
@@ -5041,7 +5120,6 @@ statement_context_fields! {
             mlog_commit_ts_estimation: None,
             index_lookup_push_down_session:
                 IndexLookupPushDownSession::default(),
-            latest_info_schema: None,
             hypo_indexes: None,
             hypo_tiflash_replicas: None,
             optimizer_cost_env: None,
@@ -5079,7 +5157,6 @@ statement_context_fields! {
             max_execution_time_ms: 0,
             dml_max_execution_time_ms: 0,
             dml_timeout_exempt: DmlTimeoutExempt::default(),
-            index_usage_collector: None,
             executor_runtime_stats_source: None,
             explain_target_memory: None,
             ruv2_metrics: None,
@@ -5128,7 +5205,7 @@ impl StmtContext {
     /// Statement effects keep their existing shared owners, as for with_* calls.
     #[must_use]
     pub fn configure(mut self, configure: impl FnOnce(&mut StmtContextData)) -> Self {
-        configure(Arc::make_mut(&mut self.0));
+        configure(tidb_hack::shared::make_mut(&mut self.0));
         self
     }
 
@@ -5344,7 +5421,7 @@ impl StmtContext {
         valid: bool,
         allocator: Option<Arc<dyn tidb_chunk::alloc::Allocator>>,
     ) -> Self {
-        let data = Arc::make_mut(&mut self.0);
+        let data = tidb_hack::shared::make_mut(&mut self.0);
         data.chunk_alloc_valid = Arc::new(tidb_hack::go_plain::GoPlain::new(valid));
         data.chunk_allocator = allocator.filter(|_| valid);
         self
@@ -5360,7 +5437,7 @@ impl StmtContext {
         valid: Arc<tidb_hack::go_plain::GoPlain<bool>>,
         allocator: Option<Arc<dyn tidb_chunk::alloc::Allocator>>,
     ) -> Self {
-        let data = Arc::make_mut(&mut self.0);
+        let data = tidb_hack::shared::make_mut(&mut self.0);
         data.chunk_alloc_valid = valid;
         data.chunk_allocator = allocator;
         self
@@ -5384,7 +5461,7 @@ impl StmtContext {
         mut self,
         slot: Option<Arc<tidb_hack::go_plain::GoPlain<Option<tidb_chunk::chunk::Chunk>>>>,
     ) -> Self {
-        Arc::make_mut(&mut self.0).result_write_chunk = slot;
+        tidb_hack::shared::make_mut(&mut self.0).result_write_chunk = slot;
         self
     }
 
@@ -7588,7 +7665,7 @@ impl StmtContext {
     /// Attaches Go `SessionVars.IsolationReadEngines` to physical planning.
     #[must_use]
     pub fn with_isolation_read_engines(mut self, engines: String) -> Self {
-        Arc::make_mut(&mut self.scope).isolation_read_engines = (engines).into();
+        tidb_hack::shared::make_mut(&mut self.scope).isolation_read_engines = (engines).into();
         self
     }
 
@@ -7707,7 +7784,7 @@ impl StmtContext {
     /// statement creates.
     #[must_use]
     pub fn with_resource_group_name(mut self, name: impl Into<String>) -> Self {
-        Arc::make_mut(&mut self.scope).resource_group_name = name.into().into();
+        tidb_hack::shared::make_mut(&mut self.scope).resource_group_name = name.into().into();
         self
     }
 
@@ -7859,7 +7936,7 @@ impl StmtContext {
             .runaway
             .checker
             .get_or_init(|| {
-                Arc::clone(&deriver.manager).derive_checker(
+                deriver.manager.derive_checker(
                     &self.scope.resource_group_name,
                     &deriver.original_sql,
                     &self.runaway.sql_digest,
@@ -8041,7 +8118,7 @@ impl StmtContext {
         charset: impl Into<String>,
         collation: impl Into<String>,
     ) -> Self {
-        let scope = Arc::make_mut(&mut self.scope);
+        let scope = tidb_hack::shared::make_mut(&mut self.scope);
         scope.connection_charset = charset.into().into();
         scope.connection_collation = collation.into().into();
         self
@@ -8119,7 +8196,7 @@ impl StmtContext {
             ErrorLevel::Warn
         };
         let mut context = Self::new(level, truncate, strict, ignore_err, memory, session);
-        Arc::make_mut(&mut context.0).set_strict_sql_mode(strict_sql_mode);
+        tidb_hack::shared::make_mut(&mut context.0).set_strict_sql_mode(strict_sql_mode);
         context
     }
 
@@ -8569,7 +8646,7 @@ impl StmtContext {
         let store = self.txn_store.as_ref()?;
         let view = store.statement_read_view()?;
         let mut ctx = self.clone();
-        let data = Arc::make_mut(&mut ctx.0);
+        let data = tidb_hack::shared::make_mut(&mut ctx.0);
         data.for_update_store = data.txn_store.replace(Arc::from(view));
         Some(ctx)
     }
@@ -8581,7 +8658,7 @@ impl StmtContext {
     pub fn for_update_view(&self) -> Option<Self> {
         let store = self.for_update_store.clone()?;
         let mut ctx = self.clone();
-        let data = Arc::make_mut(&mut ctx.0);
+        let data = tidb_hack::shared::make_mut(&mut ctx.0);
         data.txn_store = Some(store);
         data.for_update_store = None;
         Some(ctx)
@@ -9696,7 +9773,7 @@ mod tests {
             }
             impl tidb_kv::RunawayCheckerDeriver for Deriving {
                 fn derive_checker(
-                    self: Arc<Self>,
+                    &self,
                     group: &str,
                     _: &str,
                     sql_digest: &str,
@@ -10566,4 +10643,50 @@ fn build_statement_default_vars() -> Arc<StmtVars> {
             enable_tikv_short_circuit_expression: tidb_vardef::defaults::DEF_TIDB_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION,
                         parser_config: tidb_parser::ParserConfig::default(),
 })
+}
+
+#[cfg(test)]
+mod cop_store_limiter_reuse_tests {
+    use super::StmtContext;
+
+    /// A statement given the same limit reuses its context's limiter,
+    /// emptied as a new one; a different limit or a shared one gets another.
+    #[test]
+    fn a_reused_context_empties_its_limiter() {
+        let ctx = StmtContext::default().with_query_cop_store_limit(3);
+        let first = ctx.query_cop_store_limiter().unwrap();
+        assert!(first.get_store_limiter(7).is_some());
+        assert!(format!("{first:?}").contains("stores: 1"));
+        let first_ptr = std::sync::Arc::as_ptr(&first);
+        drop(first);
+        let ctx = ctx.with_query_cop_store_limit(3);
+        let second = ctx.query_cop_store_limiter().unwrap();
+        assert_eq!(std::sync::Arc::as_ptr(&second), first_ptr);
+        assert!(format!("{second:?}").contains("stores: 0"));
+        // Still held by `second`: the next statement gets its own.
+        let ctx = ctx.with_query_cop_store_limit(3);
+        assert_ne!(std::sync::Arc::as_ptr(&ctx.query_cop_store_limiter().unwrap()), first_ptr);
+        drop(second);
+        let ctx = ctx.with_query_cop_store_limit(4);
+        assert_eq!(ctx.query_cop_store_limiter().unwrap().limit(), 4);
+        assert!(ctx.with_query_cop_store_limit(0).query_cop_store_limiter().is_none());
+    }
+}
+
+#[cfg(test)]
+mod context_id_tests {
+    /// IDs taken from per-thread blocks are unique across threads, also
+    /// past a block's end.
+    #[test]
+    fn statement_context_ids_are_unique_across_threads() {
+        let ids: Vec<Vec<u64>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| (0..3000).map(|_| super::next_statement_context_id()).collect::<Vec<_>>()))
+                .collect();
+            workers.into_iter().map(|worker| worker.join().unwrap()).collect()
+        });
+        let all: std::collections::HashSet<u64> = ids.iter().flatten().copied().collect();
+        assert_eq!(all.len(), 8 * 3000);
+        assert!(!all.contains(&0));
+    }
 }

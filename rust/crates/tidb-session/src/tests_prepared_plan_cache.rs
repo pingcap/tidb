@@ -3667,3 +3667,42 @@ fn a_prepared_statement_resolves_its_tables_again_after_ddl() {
     session.run("ALTER TABLE resolved_again ADD COLUMN w BIGINT DEFAULT 7").unwrap();
     assert_eq!(rows(&mut session), vec![vec![Datum::Int(1), Datum::Int(99), Datum::Int(7)]]);
 }
+
+/// BEGIN and COMMIT repeat on every transaction: their normalized text and
+/// digest (a pure function of the text) are computed once while they stay
+/// among the session's recent texts.
+#[test]
+fn repeated_transaction_control_texts_are_digested_once() {
+    let mut session = Session::new();
+    session.run("create table t (id int primary key, c int)").unwrap();
+    for _ in 0..2 {
+        session.run("begin").unwrap();
+        session.run("commit").unwrap();
+    }
+    tidb_sessmgr::STATEMENT_DIGEST_CALLS.with(|count| count.set(0));
+    for _ in 0..10 {
+        session.run("begin").unwrap();
+        session.run("commit").unwrap();
+    }
+    assert_eq!(tidb_sessmgr::STATEMENT_DIGEST_CALLS.with(|count| count.get()), 0);
+}
+
+/// The session's memo of MDL table IDs by name answers from the catalog
+/// image it resolved in: once a DDL gives the name a new table, the next
+/// statement resolves the new ID.
+#[test]
+fn mdl_name_ids_follow_the_catalog() {
+    let mut session = Session::new();
+    session.run("create table mdl_memo_t (a int)").unwrap();
+    let resolve = |session: &Session| {
+        let catalog = session.lock_catalog().unwrap();
+        session.statement_handles.mdl_name_ids.borrow_mut().resolve(&catalog, "test", "mdl_memo_t")
+    };
+    let first = resolve(&session).expect("the table exists").expect("a stored table");
+    assert_eq!(resolve(&session), Some(Some(first)), "an unchanged image answers from the memo");
+    session.run("drop table mdl_memo_t").unwrap();
+    assert_eq!(resolve(&session), None, "a dropped table resolves to nothing");
+    session.run("create table mdl_memo_t (a int)").unwrap();
+    let second = resolve(&session).expect("the table exists again").expect("a stored table");
+    assert_ne!(first, second, "the recreated table has a new ID");
+}

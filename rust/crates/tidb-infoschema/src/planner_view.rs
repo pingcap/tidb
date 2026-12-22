@@ -22,6 +22,10 @@ use crate::*;
 use tidb_sessionctx::{SessionPrivilegeCheck, ViewDefinerPrivilegeCheck};
 use tidb_variable::MdlRelatedTableRecorder;
 
+/// The planner image's maps by (database, table): read on every name
+/// resolution, so hashed with foldhash rather than std's SipHash.
+type KeyMap<V> = HashMap<CatalogTableKey, V, foldhash::fast::FixedState>;
+
 
 /// An owned snapshot of the catalog fields Go's logical [`PlanBuilder`]
 /// reads. The executor catalog owns storage handles and mutable row state;
@@ -38,7 +42,7 @@ pub struct PlannerCatalog {
     hypo_tiflash_replicas: Option<Arc<tidb_variable::hypo_index::HypoTiFlashReplicas>>,
     /// The table ids the open transaction has staged writes under, which Go
     /// reads through `Context.HasDirtyContent` (`tableHasDirtyContent`).
-    dirty_tables: Vec<i64>,
+    dirty_tables: tidb_kv::staged_writes::DirtyTableIds,
     /// Go's privilege manager as the planner sees it (`pm.RequestVerificationWithUser`).
     privilege_verifier: Option<DefinerVerifier>,
     /// The statement's metadata-lock map, which `buildDataSource` fills.
@@ -94,8 +98,8 @@ impl PlannerCatalog {
     /// statement inside an open transaction can see a table as dirty; an
     /// autocommit statement starts from a clean one.
     #[must_use]
-    pub fn with_dirty_tables(mut self, dirty_tables: Vec<i64>) -> Self {
-        self.dirty_tables = dirty_tables;
+    pub fn with_dirty_tables(mut self, dirty_tables: impl Into<tidb_kv::staged_writes::DirtyTableIds>) -> Self {
+        self.dirty_tables = dirty_tables.into();
         self
     }
 
@@ -241,16 +245,16 @@ impl std::ops::Deref for PlannerSchemaView {
 #[derive(Debug, Default)]
 pub struct PlannerSchemaImage {
     databases: std::collections::HashSet<String>,
-    tables: HashMap<CatalogTableKey, crate::table_source::SourceTable>,
+    tables: KeyMap<crate::table_source::SourceTable>,
     /// The memory schemas' tables (`information_schema`, `metrics_schema`,
     /// `performance_schema`'s virtual tables): DDL never changes them, so
     /// every schema version that shares their databases shares this map
     /// rather than converting hundreds of tables again.
-    memory: Arc<HashMap<CatalogTableKey, crate::table_source::SourceTable>>,
-    views: HashMap<CatalogTableKey, crate::table_source::SourceView>,
+    memory: Arc<KeyMap<crate::table_source::SourceTable>>,
+    views: KeyMap<crate::table_source::SourceView>,
     /// The sequences (Go `TableInfo.IsSequence()`), which a FROM reads as a
     /// one-row dual and so carry no planner table.
-    sequences: HashMap<CatalogTableKey, (String, i64)>,
+    sequences: KeyMap<(String, i64)>,
     /// The same image with the session's local temporary tables detached
     /// (Go `temptable.DetachLocalTemporaryTableInfoSchema`), present only
     /// while one is attached.
@@ -299,7 +303,7 @@ impl PlannerSchemaImage {
 #[derive(Debug, Default)]
 pub(crate) struct MemorySchemaPart {
     databases: Vec<Arc<crate::Database>>,
-    tables: Arc<HashMap<CatalogTableKey, crate::table_source::SourceTable>>,
+    tables: Arc<KeyMap<crate::table_source::SourceTable>>,
 }
 
 #[derive(Debug)]
@@ -678,7 +682,7 @@ impl SessionExtendedInfoSchema {
             schema_meta_version: self.metadata_version(),
             hypo_indexes: None,
             hypo_tiflash_replicas: None,
-            dirty_tables: Vec::new(),
+            dirty_tables: tidb_kv::staged_writes::DirtyTableIds::new(),
             privilege_verifier: None,
             mdl_related_table: None,
             related_table_ids: None,
@@ -731,7 +735,7 @@ impl SessionExtendedInfoSchema {
     /// The memory schemas' tables, converted once per set of memory
     /// databases: a schema version that shares them (every DDL leaves them
     /// alone) shares the map instead of converting them again.
-    fn memory_planner_tables(&self) -> Arc<HashMap<CatalogTableKey, crate::table_source::SourceTable>> {
+    fn memory_planner_tables(&self) -> Arc<KeyMap<crate::table_source::SourceTable>> {
         use crate::table_source::SourceTable;
 
         let is_memory_database = |name: &str| {
@@ -785,7 +789,7 @@ impl SessionExtendedInfoSchema {
                 .binary_search(&key)
                 .map_or(0, |index| index as i64)
         };
-        let mut tables = HashMap::new();
+        let mut tables = HashMap::default();
         for (database_key, database) in &memory_databases {
             let resolve_db_info = database.info.clone();
             for (entry_name, entry) in &database.tables {
@@ -851,9 +855,9 @@ impl SessionExtendedInfoSchema {
 
         let databases = self.schema.databases.keys().cloned().collect();
         let memory = self.memory_planner_tables();
-        let mut tables = HashMap::new();
-        let mut views = HashMap::new();
-        let mut sequences = HashMap::new();
+        let mut tables = HashMap::default();
+        let mut views = HashMap::default();
+        let mut sequences = HashMap::default();
         for (database_key, database) in self.schema.databases.iter() {
             let resolve_db_info = database.info.clone();
             for (entry_name, entry) in &database.tables {

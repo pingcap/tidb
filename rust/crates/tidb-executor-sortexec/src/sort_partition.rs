@@ -466,6 +466,19 @@ impl SortPartition {
                     .then(|| chunks.iter().map(|chunk| chunk.column(column)).collect())
             })
             .collect();
+        // A string key whose every chunk column has owned storage compares
+        // through cells borrowed once (bytes, offsets and null bitmap): a
+        // comparison is two slice reads and the collation, where the
+        // column comparator re-resolves the storage for each cell.
+        let string_views: Vec<Option<(tidb_datatype::Collator, Vec<tidb_chunk::column::VarCellsView<'_>>)>> = by_items
+            .iter()
+            .zip(&column_views)
+            .map(|(item, columns)| {
+                let collator = tidb_chunk::compare::string_key_collator(item.expr.as_column()?.get_static_type()?)?;
+                let views = columns.as_ref()?.iter().map(|column| column.var_cells_view()).collect::<Option<Vec<_>>>()?;
+                Some((collator, views))
+            })
+            .collect();
         let mut sort_err: Option<ExecError> = None;
         let mut compare_count = 0u64;
         // Go `sortPartition.sortNoLock`: `slices.SortFunc(savedRows,
@@ -499,6 +512,22 @@ impl SortPartition {
                 }
                 let result = (|| {
                     for (index, item) in by_items.iter().enumerate() {
+                        if let Some((collator, views)) = &string_views[index] {
+                            let mut ordering = tidb_chunk::compare::compare_var_cells(
+                                *collator,
+                                &views[left_chunk],
+                                left_row,
+                                &views[right_chunk],
+                                right_row,
+                            );
+                            if item.desc {
+                                ordering = ordering.reverse();
+                            }
+                            if ordering != Ordering::Equal {
+                                return Ok(ordering);
+                            }
+                            continue;
+                        }
                         let ordering = match (&compare_funcs[index], &column_views[index]) {
                             (Some(compare), Some(columns)) => {
                                 let mut ordering = compare(

@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::OnceLock;
-use tidb_goruntime::sync::RwLock;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_mysql::to_lowercase as go_simple_lowercase;
 
@@ -215,7 +215,7 @@ impl Charset {
                 .get(usize::from(slot.load(AtomicOrdering::Acquire)))
                 .copied();
         }
-        let guard = state.data.read().expect("charset registry lock poisoned");
+        let guard = state.data.load();
         let collation = guard.collations_by_id.get(&id)?;
         Self::from_name(&collation.charset_name)
     }
@@ -495,6 +495,7 @@ pub(crate) struct CaseRange {
 
 include!("charset_data.rs");
 
+#[derive(Clone)]
 struct Registry {
     supported: HashMap<String, CharsetInfo>,
     known: HashMap<String, CharsetInfo>,
@@ -621,7 +622,13 @@ fn charset_tag(name: &str) -> u8 {
 }
 
 struct RegistryState {
-    data: RwLock<Registry>,
+    /// The registry as of its last change. Every statement reads it (a
+    /// column's charset or collation by ID or name), so a reader loads the
+    /// current image without writing a shared count, as Go reads its maps;
+    /// the rare writers (bootstrap, the new-collation switch, tests) copy,
+    /// change and store it under `writer`.
+    data: arc_swap::ArcSwap<Registry>,
+    writer: Mutex<()>,
     charset_ids: [AtomicU8; CHARSET_ID_SLOTS],
     builtin_widths: [AtomicUsize; CHARSET_TAGS.len()],
     // A built-in default can be the legacy default (0), new default (1),
@@ -673,14 +680,26 @@ fn registry_state() -> &'static RegistryState {
             builtin_defaults,
             changed_collation_names: Default::default(),
             builtin_widths,
-            data: RwLock::new(registry),
+            data: arc_swap::ArcSwap::from_pointee(registry),
+            writer: Mutex::new(()),
             charset_ids,
         }
     })
 }
 
-fn registry() -> &'static RwLock<Registry> {
+fn registry() -> &'static arc_swap::ArcSwap<Registry> {
     &registry_state().data
+}
+
+impl RegistryState {
+    /// Changes the registry: a copy, changed by `change`, replaces it.
+    fn update<R>(&self, change: impl FnOnce(&mut Registry) -> R) -> R {
+        let _writer = self.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut next = Registry::clone(&self.data.load());
+        let result = change(&mut next);
+        self.data.store(std::sync::Arc::new(next));
+        result
+    }
 }
 
 // Go initializes this to enabled in `pkg/util/collate.init`; bootstrap later
@@ -702,13 +721,14 @@ pub fn set_new_collation_enabled_for_test(enabled: bool) {
 
 fn set_new_collation_defaults(enabled: bool) {
     let state = registry_state();
-    let mut guard = state.data.write().expect("charset registry lock poisoned");
-    apply_new_collation_defaults(&mut guard, enabled);
-    for tag in [Charset::Gbk, Charset::Gb18030] {
-        if guard.supported.contains_key(tag.name()) {
-            state.builtin_defaults[tag as usize].store(u8::from(enabled), AtomicOrdering::Release);
+    state.update(|registry| {
+        apply_new_collation_defaults(registry, enabled);
+        for tag in [Charset::Gbk, Charset::Gb18030] {
+            if registry.supported.contains_key(tag.name()) {
+                state.builtin_defaults[tag as usize].store(u8::from(enabled), AtomicOrdering::Release);
+            }
         }
-    }
+    });
 }
 
 /// Source `collate.switchDefaultCollation`: the Chinese charsets' default
@@ -774,7 +794,7 @@ fn utf8_alias(name: &str) -> &str {
 
 /// Returns all supported charsets sorted by name.
 pub fn get_supported_charsets() -> Vec<CharsetInfo> {
-    let guard = registry().read().expect("charset registry lock poisoned");
+    let guard = registry().load();
     let mut result: Vec<_> = guard.supported.values().cloned().collect();
     result.sort_by(|left, right| left.name.cmp(&right.name));
     result
@@ -783,8 +803,7 @@ pub fn get_supported_charsets() -> Vec<CharsetInfo> {
 /// Returns the source-ordered supported collation list.
 pub fn get_supported_collations() -> Vec<CollationInfo> {
     registry()
-        .read()
-        .expect("charset registry lock poisoned")
+        .load()
         .supported_collations
         .clone()
 }
@@ -900,7 +919,7 @@ fn with_charset_info<T>(
     } else {
         lookup_name(charset)
     };
-    let guard = registry().read().expect("charset registry lock poisoned");
+    let guard = registry().load();
     if let Some(info) = guard.supported.get(canonical.as_ref()) {
         return Ok(read(info));
     }
@@ -916,8 +935,7 @@ pub fn get_charset_info_by_id(id: i32) -> (String, String, Option<CharsetError>)
         return ("utf8mb4".to_owned(), "utf8mb4_bin".to_owned(), None);
     }
     if let Some(collation) = registry()
-        .read()
-        .expect("charset registry lock poisoned")
+        .load()
         .collations_by_id
         .get(&id)
         .cloned()
@@ -965,8 +983,7 @@ pub fn get_collation_id_by_name(name: &str) -> Option<i32> {
 fn with_collation_by_name<T>(name: &str, read: impl FnOnce(&CollationInfo) -> T) -> Option<T> {
     let name = lookup_name(name);
     registry()
-        .read()
-        .expect("charset registry lock poisoned")
+        .load()
         .collations_by_name
         .get(utf8_alias(&name))
         .map(read)
@@ -1007,8 +1024,7 @@ pub fn is_new_collation_supported(name: &str) -> bool {
 /// Looks up any registered collation ID.
 pub fn get_collation_by_id(id: i32) -> Result<CollationInfo, CharsetError> {
     registry()
-        .read()
-        .expect("charset registry lock poisoned")
+        .load()
         .collations_by_id
         .get(&id)
         .cloned()
@@ -1018,31 +1034,31 @@ pub fn get_collation_by_id(id: i32) -> Result<CollationInfo, CharsetError> {
 /// Adds a custom supported charset.
 pub fn add_charset(charset: CharsetInfo) {
     let state = registry_state();
-    let mut guard = state.data.write().expect("charset registry lock poisoned");
-    state.set_builtin_charset(&charset.name, charset.maxlen, Some(&charset.default_collation));
-    guard.supported.insert(charset.name.clone(), charset);
+    state.update(|registry| {
+        state.set_builtin_charset(&charset.name, charset.maxlen, Some(&charset.default_collation));
+        registry.supported.insert(charset.name.clone(), charset);
+    });
 }
 
 /// Removes a custom supported charset.
 pub fn remove_charset(name: &str) {
     let state = registry_state();
-    let mut guard = state.data.write().expect("charset registry lock poisoned");
-    guard.supported.remove(name);
-    state.set_builtin_charset(name, usize::MAX, None);
-    // Preserve both the source's name comparison and its range-over-original-
-    // length mutation behavior exactly.
-    let original_len = guard.supported_collations.len();
-    let mut bounds_panic = None;
-    for index in 0..original_len {
-        if index >= guard.supported_collations.len() {
-            bounds_panic = Some((index, guard.supported_collations.len()));
-            break;
+    let bounds_panic = state.update(|registry| {
+        registry.supported.remove(name);
+        state.set_builtin_charset(name, usize::MAX, None);
+        // Preserve both the source's name comparison and its range-over-original-
+        // length mutation behavior exactly.
+        let original_len = registry.supported_collations.len();
+        for index in 0..original_len {
+            if index >= registry.supported_collations.len() {
+                return Some((index, registry.supported_collations.len()));
+            }
+            if registry.supported_collations[index].name == name {
+                registry.supported_collations.remove(index);
+            }
         }
-        if guard.supported_collations[index].name == name {
-            guard.supported_collations.remove(index);
-        }
-    }
-    drop(guard);
+        None
+    });
     if let Some((index, len)) = bounds_panic {
         panic!("runtime error: index out of range [{index}] with length {len}");
     }
@@ -1053,33 +1069,46 @@ pub fn add_collation(collation: CollationInfo) {
     let state = registry_state();
     let slot = state.charset_ids.get(collation.id as usize);
     let tag = charset_tag(&collation.charset_name);
-    let mut registry = state.data.write().expect("charset registry lock poisoned");
-    if let Some(builtin) = exact_new_collation(&collation.name) {
-        let bit = 1 << builtin as usize;
-        if builtin.id() == collation.id && builtin.charset().name() == collation.charset_name {
-            state.changed_collation_names.fetch_and(!bit, AtomicOrdering::Release);
-        } else {
-            state.changed_collation_names.fetch_or(bit, AtomicOrdering::Release);
+    state.update(|registry| {
+        if let Some(builtin) = exact_new_collation(&collation.name) {
+            let bit = 1 << builtin as usize;
+            if builtin.id() == collation.id && builtin.charset().name() == collation.charset_name {
+                state.changed_collation_names.fetch_and(!bit, AtomicOrdering::Release);
+            } else {
+                state.changed_collation_names.fetch_or(bit, AtomicOrdering::Release);
+            }
         }
-    }
-    registry.add_collation(collation);
-    if let Some(slot) = slot {
-        slot.store(tag, AtomicOrdering::Release);
-    }
+        registry.add_collation(collation);
+        if let Some(slot) = slot {
+            slot.store(tag, AtomicOrdering::Release);
+        }
+    });
 }
 
 /// Appends a collation to the supported list.
 pub fn add_supported_collation(collation: CollationInfo) {
-    registry()
-        .write()
-        .expect("charset registry lock poisoned")
-        .supported_collations
-        .push(collation);
+    registry_state().update(|registry| registry.supported_collations.push(collation));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every statement looks columns' charsets and collations up: the
+    /// lookups take no lock (a shared reader count every core would write),
+    /// as Go reads its charset maps.
+    #[test]
+    fn charset_and_collation_lookups_take_no_lock() {
+        let _ = get_collation_by_id(46);
+        let before = tidb_goruntime::lock_count::thread_locks();
+        for _ in 0..10 {
+            let _ = get_charset_info_by_id(45);
+            let _ = get_collation_id_by_name("utf8mb4_general_ci");
+            let _ = get_collation_by_id(63);
+            let _ = get_charset_info("utf8mb4");
+        }
+        assert_eq!(tidb_goruntime::lock_count::thread_locks() - before, 0);
+    }
 
     #[test]
     fn enabled_registry_defaults_and_full_inventory() {

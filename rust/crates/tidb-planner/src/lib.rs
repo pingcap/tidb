@@ -87,7 +87,6 @@ pub mod util;
 pub mod access_path;
 pub mod import_into;
 pub mod cascades;
-pub mod configured_order_limit_contract;
 pub mod common_plans;
 pub mod explain;
 pub mod expression_rewriter;

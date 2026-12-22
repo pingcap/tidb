@@ -105,8 +105,9 @@ pub fn check_bind(orders: &[usize], values: &[Datum]) -> Result<(), DriverError>
     let mut bound = 0usize;
     for &order in orders {
         match values.get(order) {
-            Some(value) => match datum_to_literal(value) {
-                Ok(_) => bound += 1,
+            // The literal itself is not needed: only whether one exists.
+            Some(value) => match datum_literal_check(value) {
+                Ok(()) => bound += 1,
                 Err(error) => failure = Some(error),
             },
             None => {
@@ -404,6 +405,27 @@ fn bind_statement_markers<N: tidb_ast::Visitable>(
 /// Counts the markers without changing them.
 fn count_statement_markers(stmt: &mut Stmt, counted: &mut usize) {
     walk_markers(stmt, &mut |_| *counted += 1);
+}
+
+#[cfg(test)]
+mod literal_check_tests {
+    use super::*;
+
+    /// The check answers exactly as building the literal does.
+    #[test]
+    fn literal_check_matches_literal_building() {
+        let values = [
+            Datum::Null,
+            Datum::Int(-3),
+            Datum::UInt(7),
+            Datum::Real(1.5),
+            Datum::Bytes(vec![0xff, 0x00]),
+            Datum::Duration(Default::default()),
+        ];
+        for value in &values {
+            assert_eq!(datum_literal_check(value).is_ok(), datum_to_literal(value).is_ok(), "{value:?}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -821,6 +843,24 @@ fn hex_digits(bytes: &[u8]) -> tidb_ast::Name {
         digits.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     digits.finish()
+}
+
+/// [`datum_to_literal`]'s outcome without building the literal.
+fn datum_literal_check(value: &Datum) -> Result<(), DriverError> {
+    match value {
+        Datum::Null
+        | Datum::Int(_)
+        | Datum::UInt(_)
+        | Datum::Real(_)
+        | Datum::Decimal(_)
+        | Datum::String(_)
+        | Datum::Bytes(_)
+        | Datum::BinaryLiteral(_)
+        | Datum::Bit(_) => Ok(()),
+        _ => Err(DriverError::unsupported(
+            "this subquery result kind is not supported yet",
+        )),
+    }
 }
 
 fn datum_to_literal(value: &Datum) -> Result<tidb_ast::Expr, DriverError> {
@@ -1842,14 +1882,19 @@ impl PlanCacheStmt {
                 let Ok(mut guard) = plan.lock() else {
                     return Ok(None);
                 };
-                // Go `adjustCachedPlan`: `checkCachedMaskingPolicyAccess`.
-                let checks = std::sync::Arc::clone(&guard.masking_policy_checks);
-                if !checks.is_empty() {
+                // Go `adjustCachedPlan`: `checkCachedMaskingPolicyAccess`,
+                // read under the entry's lock (the entry is shared by every
+                // session: no count is taken on its checks).
+                if !guard.masking_policy_checks.is_empty() {
                     let Some(ctx) = ctx else {
                         return Ok(None);
                     };
-                    crate::masking_policy_restrict::check_cached_masking_policy_access(catalog, ctx, &checks)
-                        .map_err(crate::optimize::planner_error_to_driver)?;
+                    crate::masking_policy_restrict::check_cached_masking_policy_access(
+                        catalog,
+                        ctx,
+                        &guard.masking_policy_checks,
+                    )
+                    .map_err(crate::optimize::planner_error_to_driver)?;
                 }
                 let generation = guard.bind(values, ctx);
                 drop(guard);

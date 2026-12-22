@@ -536,3 +536,18 @@ fn restricted_hint() {
     // A hint not listed in restricted_hints is allowed.
     assert!(sem.is_restricted_hint("use_index").is_ok());
 }
+
+/// Every statement asks whether SEM restricts it: with SEM off, the question
+/// takes no lock (a shared reader count every core would write), as Go's
+/// `atomic.Pointer` load takes none.
+#[test]
+fn checks_with_sem_off_take_no_lock() {
+    store_global_sem(None);
+    let before = tidb_goruntime::lock_count::thread_locks();
+    for _ in 0..10 {
+        assert!(!is_invisible_schema("mysql"));
+        assert!(!is_invisible_table("mysql", "user"));
+        assert!(!is_invisible_sys_var("tidb_config"));
+    }
+    assert_eq!(tidb_goruntime::lock_count::thread_locks() - before, 0);
+}

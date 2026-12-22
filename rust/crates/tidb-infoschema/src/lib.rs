@@ -485,7 +485,7 @@ pub struct SessionExtendedInfoSchema {
     /// The `TableInfo` facts a statistics cache miss reads, by table /
     /// partition id; the statistics themselves live in the domain's
     /// `StatsHandle`, not in this image.
-    statistics_schemas: Arc<tidb_goruntime::sync::OnceLock<HashMap<i64, Arc<tidb_stats::PseudoStatsTable>>>>,
+    statistics_schemas: Arc<tidb_goruntime::sync::OnceLock<HashMap<i64, Arc<tidb_stats::PseudoStatsTable>, foldhash::fast::FixedState>>>,
     /// Go `mdlPolicySchemas`: for a table a transaction's image took from a
     /// newer schema under a new table or column ID (`UpdateTableInfo` after
     /// TRUNCATE TABLE, EXCHANGE PARTITION or a column-rewriting MODIFY
@@ -2069,6 +2069,28 @@ impl SessionExtendedInfoSchema {
             TableEntry::Kv(table) => Some(table.table_id()),
             _ => None,
         }
+    }
+
+    /// What a name lookup in this image depends on: the planner-view cell
+    /// every mutator replaces, kept alive by the caller so its address
+    /// cannot be reused, and the counts of the session's temporary and MDL
+    /// tables, which resolve first. Two images with equal keys resolve every
+    /// name alike.
+    #[must_use]
+    pub fn name_lookup_key(&self) -> (Arc<dyn std::any::Any + Send + Sync>, usize, usize) {
+        (
+            Arc::clone(&self.planner_view) as Arc<dyn std::any::Any + Send + Sync>,
+            self.local_temporary.len(),
+            self.mdl_tables.len(),
+        )
+    }
+
+    /// Whether `key` ([`Self::name_lookup_key`]) is still this image's.
+    #[must_use]
+    pub fn has_name_lookup_key(&self, key: &(Arc<dyn std::any::Any + Send + Sync>, usize, usize)) -> bool {
+        std::ptr::addr_eq(Arc::as_ptr(&key.0), Arc::as_ptr(&self.planner_view))
+            && key.1 == self.local_temporary.len()
+            && key.2 == self.mdl_tables.len()
     }
 
     /// Go `preprocessor.tableByName` then `tryLockMDLAndUpdateSchemaIfNecessary`

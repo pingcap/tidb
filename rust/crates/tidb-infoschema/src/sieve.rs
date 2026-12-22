@@ -4,7 +4,31 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use tidb_goruntime::sync::RwLock;
+
+/// A count kept per thread shard, summed when read.
+struct ThreadCounter(tidb_zeropool::ThreadShards<AtomicU64>);
+
+impl Default for ThreadCounter {
+    fn default() -> Self {
+        Self(tidb_zeropool::ThreadShards::new(|| AtomicU64::new(0)))
+    }
+}
+
+impl ThreadCounter {
+    fn add_one(&self) {
+        self.0.local().fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn sum(&self) -> u64 {
+        self.0.iter().map(|count| count.load(Ordering::Relaxed)).sum()
+    }
+}
+
+impl std::fmt::Debug for ThreadCounter {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_tuple("ThreadCounter").field(&self.sum()).finish()
+    }
+}
 
 /// Go `sieveStatusHook`; callbacks run under the cache lock.
 pub trait SieveStatusHook: std::fmt::Debug + Send + Sync {
@@ -25,9 +49,9 @@ impl SieveStatusHook for () {}
 /// bound once (`newSieveStatusHookImpl`), not resolved per lookup.
 #[derive(Debug)]
 pub(crate) struct MetricsHook {
-    evict: tidb_metrics::Counter,
-    hit: tidb_metrics::Counter,
-    miss: tidb_metrics::Counter,
+    evict: tidb_metrics::ShardedCounter,
+    hit: tidb_metrics::ShardedCounter,
+    miss: tidb_metrics::ShardedCounter,
 }
 
 impl MetricsHook {
@@ -85,15 +109,18 @@ struct Entry<K, V> {
 
 #[derive(Debug)]
 struct State<K, V> {
-    items: HashMap<K, Entry<K, V>>,
+    /// Looked up on every table read by name: foldhash, not SipHash.
+    items: HashMap<K, Entry<K, V>, foldhash::quality::RandomState>,
     head: Option<K>,
     tail: Option<K>,
     hand: Option<K>,
     size: u64,
     capacity: u64,
-    /// [`Status::hits`] and [`Status::misses`], counted under the shared lock.
-    hits: AtomicU64,
-    misses: AtomicU64,
+    /// [`Status::hits`] and [`Status::misses`], counted under the shared lock
+    /// in the counting thread's own shard (summed by [`Sieve::status`]): every
+    /// table lookup of every statement counts one.
+    hits: ThreadCounter,
+    misses: ThreadCounter,
     evictions: u64,
     hook: Arc<dyn SieveStatusHook>,
 }
@@ -107,20 +134,20 @@ struct State<K, V> {
 /// clock hand or changes the entries (set, evict, remove) holds it
 /// exclusively and reads the same marks, so the SIEVE policy is unchanged.
 #[derive(Debug)]
-pub struct Sieve<K, V>(RwLock<State<K, V>>);
+pub struct Sieve<K, V>(tidb_goruntime::sync::ShardedRwLock<State<K, V>>);
 
 impl<K: Clone + Eq + Hash, V: Clone> Sieve<K, V> {
     /// Go `newSieve`.
     pub fn new(capacity: u64) -> Self {
-        Self(RwLock::new(State {
-            items: HashMap::new(),
+        Self(tidb_goruntime::sync::ShardedRwLock::new(State {
+            items: HashMap::default(),
             head: None,
             tail: None,
             hand: None,
             size: 0,
             capacity,
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
+            hits: ThreadCounter::default(),
+            misses: ThreadCounter::default(),
             evictions: 0,
             hook: Arc::new(()),
         }))
@@ -202,11 +229,11 @@ impl<K: Clone + Eq + Hash, V: Clone> Sieve<K, V> {
             if !e.visited.load(Ordering::Relaxed) {
                 e.visited.store(true, Ordering::Relaxed);
             }
-            s.hits.fetch_add(1, Ordering::Relaxed);
+            s.hits.add_one();
             s.hook.on_hit();
             Some(e.value.clone())
         } else {
-            s.misses.fetch_add(1, Ordering::Relaxed);
+            s.misses.add_one();
             s.hook.on_miss();
             None
         }
@@ -258,8 +285,8 @@ impl<K: Clone + Eq + Hash, V: Clone> Sieve<K, V> {
     pub fn status(&self) -> Status {
         let s = self.0.read().unwrap();
         Status {
-            hits: s.hits.load(Ordering::Relaxed),
-            misses: s.misses.load(Ordering::Relaxed),
+            hits: s.hits.sum(),
+            misses: s.misses.sum(),
             evictions: s.evictions,
         }
     }

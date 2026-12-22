@@ -77,7 +77,7 @@ pub trait CompilerSession: crate::admin::AdminExec + tidb_planner::optimize::Pla
 /// Whether the statement reads a pinned snapshot (`tidb_snapshot`).
 
     /// The tables the open transaction has staged writes to.
-    fn staged_dirty_table_ids(&self) -> Vec<i64>;
+    fn staged_dirty_table_ids(&self) -> tidb_kv::staged_writes::DirtyTableIds;
 
     /// The memo of the prepared plan cache's key environment.
     fn prepared_plan_cache_environment_cache(

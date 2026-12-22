@@ -160,7 +160,6 @@ pub(crate) struct StorageClassIntervalRecalculator<S: StoreClient> {
     pub(crate) submitter: JobSubmitter,
     pub(crate) ddl_job_done_ch_map: Arc<DdlJobDoneChMap>,
     pub(crate) opener: Arc<TikvStorage<S>>,
-    pub(crate) timeout: Duration,
     /// Go `executor.ctx`: ends with the DDL, not with this owner term.
     pub(crate) executor_ctx: tidb_gocontext::Context,
     /// The jobs submitted by this owner that have not finished, by table ID.
@@ -189,7 +188,6 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
         submitter: JobSubmitter,
         ddl_job_done_ch_map: Arc<DdlJobDoneChMap>,
         opener: Arc<TikvStorage<S>>,
-        timeout: Duration,
         executor_ctx: tidb_gocontext::Context,
     ) -> Self {
         Self {
@@ -197,7 +195,6 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
             submitter,
             ddl_job_done_ch_map,
             opener,
-            timeout,
             executor_ctx,
             pending_jobs: HashMap::new(),
         }
@@ -245,7 +242,7 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
 
     /// Go `isJobInHistory`.
     fn is_job_in_history(&self, job_id: i64) -> Result<bool, String> {
-        crate::real_tikv_ddl::load_history_persisted_ddl_job(Arc::clone(&self.opener), job_id, self.timeout)
+        crate::real_tikv_ddl::load_history_persisted_ddl_job(Arc::clone(&self.opener), job_id)
             .map(|job| job.is_some())
             .map_err(|error| error.to_string())
     }

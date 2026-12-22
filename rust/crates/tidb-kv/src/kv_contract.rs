@@ -604,6 +604,18 @@ impl fmt::Debug for QueryCopStoreLimiter {
 }
 
 impl QueryCopStoreLimiter {
+    /// The per-store request limit.
+    #[must_use]
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Empties a limiter nothing else holds, as a new one for the next
+    /// statement (no lock taken).
+    pub fn reset_unshared(&mut self) {
+        self.stores.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
+
     /// Returns the query-scoped limiter for a TiKV store. Store ID zero is not
     /// a concrete store and therefore has no limiter.
     #[must_use]
@@ -780,7 +792,7 @@ pub trait RunawayCheckerDeriver: Send + Sync {
     /// Go `DeriveChecker(resourceGroupName, originalSQL, sqlDigest,
     /// planDigest, startTime)`.
     fn derive_checker(
-        self: Arc<Self>,
+        &self,
         resource_group_name: &str,
         original_sql: &str,
         sql_digest: &str,

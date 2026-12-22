@@ -565,7 +565,7 @@ fn resolve_insert_target(
             default_value: None,
             not_null: false,
             no_default_value: false,
-            name: tidb_model::column::EXTRA_HANDLE_NAME.to_owned(),
+            name: tidb_ast::CiString::new(tidb_model::column::EXTRA_HANDLE_NAME),
             field_type: FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
             column_info_version: 0,
             generated: false,
@@ -1181,7 +1181,7 @@ fn run_insert_rows(
                 let value = match cast(
                     value,
                     &column_meta[offset].field_type,
-                    column_meta[offset].name.as_str(),
+                    column_meta[offset].name.original(),
                     load_first_row + row_base + new_rows.len(),
                     ctx,
                     lenient,
@@ -1289,7 +1289,7 @@ fn run_insert_rows(
                 if !cast_done[offset] {
                     let (field_type, name) = (
                         &column_meta[offset].field_type,
-                        column_meta[offset].name.as_str(),
+                        column_meta[offset].name.original(),
                     );
                     row[offset] = cast_value_for_column(
                         std::mem::replace(&mut row[offset], Datum::Null),
@@ -2395,12 +2395,13 @@ pub(crate) fn wrap_table_with_mlog_if_exists(
     let Some(TableEntry::Kv(kv)) = catalog.get_in(database, name) else {
         return Ok(None);
     };
-    let (mlog_id, partitioned, table_name, table_id) = {
+    // The name is copied only for the error that reports it: a table with
+    // no materialized view log (every write's case) allocates nothing.
+    let (mlog_id, partitioned, table_id) = {
         let meta = kv.read_meta();
         (
             meta.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id),
             meta.get_partition_info().is_some(),
-            meta.name.original().to_owned(),
             meta.id,
         )
     };
@@ -2413,6 +2414,7 @@ pub(crate) fn wrap_table_with_mlog_if_exists(
             .into());
     }
     let Some((_, mlog)) = catalog.table_by_id(mlog_id) else {
+        let table_name = kv.read_meta().name.original().to_owned();
         return Err(kv_write_error(tidb_table::tables::KvTableError::Encode(format!(
             "cannot get materialized view log table id={mlog_id} (base={table_name} id={table_id})"
         ))));
@@ -3499,7 +3501,7 @@ impl UpdateRowEvaluator<'_> {
             new_row[*offset] = handle_update_error(
                 value,
                 &self.stored_meta[*offset].field_type,
-                &self.stored_meta[*offset].name,
+                self.stored_meta[*offset].name.original(),
                 row_index,
                 self.ctx,
             )?;

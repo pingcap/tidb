@@ -27,6 +27,11 @@ use tidb_stats_handle_syncload::sync_load::{StatisticsItemLoader, StatisticsLoad
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// The statistics version last computed per (table, variant), with the
+/// statistics object it was read from.
+type LatestVersions =
+    HashMap<(i64, bool), (std::sync::Weak<tidb_stats::Table>, u64), foldhash::quality::RandomState>;
+
 pub mod bootstrap;
 pub mod catalog_statistics;
 /// The statistics sources a handle reads.
@@ -43,7 +48,9 @@ pub use source::{StatisticsSource, StatisticsView};
 pub struct StatsHandle {
     /// Go `Handle`'s statistics view over the domain's canonical cache, when
     /// a cluster node installed one; it answers instead of `values`.
-    pub view: tidb_goruntime::sync::RwLock<Option<Arc<StatisticsView>>>,
+    /// Read by every statement that plans with statistics; set once. A
+    /// reader locks its thread's shard, not a count every core shares.
+    pub view: tidb_goruntime::sync::ShardedRwLock<Option<Arc<StatisticsView>>>,
     /// The tables' statistics when no view is installed.
     pub values: tidb_goruntime::sync::RwLock<HashMap<i64, Arc<tidb_stats::Table>>>,
     /// The storage loader of one item's statistics.
@@ -53,7 +60,9 @@ pub struct StatsHandle {
     /// Each table's latest histogram version (see [`Self::latest_version_of`])
     /// with the statistics object it was read from (weakly: an evicted or
     /// replaced table's contents are freed as before).
-    latest_versions: tidb_goruntime::sync::Mutex<HashMap<(i64, bool), (std::sync::Weak<tidb_stats::Table>, u64)>>,
+    /// Read by every statement that checks a cached plan's statistics, so
+    /// a hit reads its thread's shard; only a changed table writes.
+    latest_versions: tidb_goruntime::sync::ShardedRwLock<LatestVersions>,
 }
 
 impl std::fmt::Debug for StatsHandle {
@@ -156,14 +165,19 @@ impl StatsHandle {
         statistics: &Arc<tidb_stats::Table>,
         version: impl FnOnce(&tidb_stats::Table) -> u64,
     ) -> u64 {
-        let mut kept = self.latest_versions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((table, known)) = kept.get(&(table_id, variant)) {
-            if std::ptr::eq(table.as_ptr(), Arc::as_ptr(statistics)) {
-                return *known;
+        {
+            let kept = self.latest_versions.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((table, known)) = kept.get(&(table_id, variant)) {
+                if std::ptr::eq(table.as_ptr(), Arc::as_ptr(statistics)) {
+                    return *known;
+                }
             }
         }
         let computed = version(statistics);
-        kept.insert((table_id, variant), (Arc::downgrade(statistics), computed));
+        self.latest_versions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((table_id, variant), (Arc::downgrade(statistics), computed));
         computed
     }
 

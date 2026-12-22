@@ -50,8 +50,8 @@ const LBL_CLONE: &str = " instance-plan-cache-clone";
 struct Children {
     pseudo_nodata: Counter,
     pseudo_outdate: Counter,
-    prepared_hit: Counter,
-    non_prepared_hit: Counter,
+    prepared_hit: tidb_metrics::ShardedCounter,
+    non_prepared_hit: tidb_metrics::ShardedCounter,
     prepared_miss: Counter,
     non_prepared_miss: Counter,
     non_prepared_unsupported: Counter,
@@ -109,7 +109,7 @@ pub fn inc_plan_cache_hit(is_non_prepared: bool) {
 }
 
 /// Go `GetPlanCacheHitCounter`.
-pub fn get_plan_cache_hit_counter(is_non_prepared: bool) -> &'static Counter {
+pub fn get_plan_cache_hit_counter(is_non_prepared: bool) -> &'static tidb_metrics::ShardedCounter {
     if is_non_prepared {
         &CHILDREN.non_prepared_hit
     } else {

@@ -157,7 +157,7 @@ impl<'a> UpdateRecords<'a> {
             }
         } else {
             for (value, column) in new.iter_mut().zip(super::stored_column_metadata(entry)) {
-                crate::bad_null::handle_bad_null(value, &column.field_type, &column.name, level, ctx)?;
+                crate::bad_null::handle_bad_null(value, &column.field_type, column.name.original(), level, ctx)?;
             }
         }
         // Go `updateRecord`'s `checkRowForExchangePartition`, and

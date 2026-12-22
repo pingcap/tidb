@@ -1637,14 +1637,17 @@ impl std::ops::Deref for StoreMetricsRef<'_> {
 /// request-stage observers, resolved once for the store.
 struct StoreMetrics {
     rpc: crate::stats::StoreRpcMetrics,
-    batch_stage: Arc<BatchRequestStageMetrics>,
+    batch_stage: &'static BatchRequestStageMetrics,
 }
 
 impl StoreMetrics {
     fn new(store_id: u64) -> Self {
         Self {
             rpc: crate::stats::StoreRpcMetrics::new(store_id),
-            batch_stage: Arc::new(BatchRequestStageMetrics::new(store_id)),
+            // Resolved once per store and kept for the process (client-go keeps
+            // its store metrics for the store's life): a request takes a
+            // reference, no count every session's requests write.
+            batch_stage: BatchRequestStageMetrics::of_store(store_id),
         }
     }
 }
@@ -2612,7 +2615,7 @@ impl KvRpcClient {
             batch_request,
             request.batch_priority(),
             forwarded_host,
-            Arc::clone(&store_metrics.batch_stage),
+            store_metrics.batch_stage,
         ))
     }
 
