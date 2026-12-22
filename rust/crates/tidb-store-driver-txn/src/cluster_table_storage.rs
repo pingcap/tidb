@@ -1575,13 +1575,16 @@ impl<S: StoreClient> SessionSnapshot<S> {
         read_ts: u64,
         call: &tidb_gocontext::Context,
     ) -> Result<StatementReader<S>, StorageError> {
-        let options = self.settings().read_options.clone();
+        // The statement's settings are read in place under their own lock
+        // (taken before the transaction's, never after it): no copy per read.
+        let settings = self.settings();
         let locking = self.locking.load(std::sync::atomic::Ordering::Acquire);
         let mut state = self
             .shared.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.set_snapshot_read_options(&options);
+        state.set_snapshot_read_options(&settings.read_options);
+        drop(settings);
         match &mut *state {
             SessionTransactionState::Optimistic(transaction) => Ok(StatementReader {
                 snapshot: transaction.snapshot_at(read_ts, call).map_err(classify)?,
@@ -1612,12 +1615,13 @@ impl<S: StoreClient> SessionSnapshot<S> {
         read_ts: u64,
         call: &tidb_gocontext::Context,
     ) -> Result<tikv_client::transaction::SyncTransaction<S>, StorageError> {
-        let options = self.settings().read_options.clone();
+        let settings = self.settings();
         let mut state = self
             .shared.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.set_snapshot_read_options(&options);
+        state.set_snapshot_read_options(&settings.read_options);
+        drop(settings);
         match &mut *state {
             SessionTransactionState::Optimistic(transaction)
             | SessionTransactionState::Pessimistic { transaction, .. } => {
