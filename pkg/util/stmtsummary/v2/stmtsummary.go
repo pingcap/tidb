@@ -365,7 +365,11 @@ func (s *StmtSummary) Add(info *stmtsummary.StmtExecInfo) {
 	// wrong grouping mode.
 	userForKey := ""
 	if s.optGroupByUser.Load() {
-		userForKey = info.User
+		if len(info.AuthAccount) > 0 {
+			userForKey = info.AuthAccount
+		} else {
+			userForKey = info.User
+		}
 	}
 	k.Init(info.SchemaName, info.Digest, info.PrevSQLDigest, info.PlanDigest, info.ResourceGroupName, userForKey)
 	var record *lockedStmtRecord
@@ -722,6 +726,7 @@ func (e *stmtEvicted) count() int {
 func newEvictedAggregateRecord() *StmtRecord {
 	return &StmtRecord{
 		AuthUsers:    make(map[string]struct{}),
+		AuthAccounts: make(map[string]struct{}),
 		MinLatency:   time.Duration(math.MaxInt64),
 		BackoffTypes: make(map[string]int),
 		FirstSeen:    time.Now(),
@@ -759,8 +764,8 @@ func (*mockStmtStorage) sync() error {
 	return nil
 }
 
-// cloneRecordForLog returns a shallow copy of r with its two mutable maps
-// (AuthUsers, BackoffTypes) cloned, so the async logger can marshal the
+// cloneRecordForLog returns a shallow copy of r with its mutable maps
+// (AuthUsers, AuthAccounts, BackoffTypes) cloned, so the async logger can marshal the
 // snapshot without racing with further updates on the retained StmtRecord.
 // Called with r's lock held (see onEvict).
 func cloneRecordForLog(r *StmtRecord) *StmtRecord {
@@ -769,6 +774,12 @@ func cloneRecordForLog(r *StmtRecord) *StmtRecord {
 		c.AuthUsers = make(map[string]struct{}, len(r.AuthUsers))
 		for u := range r.AuthUsers {
 			c.AuthUsers[u] = struct{}{}
+		}
+	}
+	if len(r.AuthAccounts) > 0 {
+		c.AuthAccounts = make(map[string]struct{}, len(r.AuthAccounts))
+		for a := range r.AuthAccounts {
+			c.AuthAccounts[a] = struct{}{}
 		}
 	}
 	if len(r.BackoffTypes) > 0 {

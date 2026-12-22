@@ -2381,9 +2381,10 @@ func shouldSkipSlowLogForInternalMVMaintenance(sessVars *variable.SessionVars) b
 // SummaryStmt collects statements for information_schema.statements_summary
 func (a *ExecStmt) SummaryStmt(succ bool, statementRUTotal ...float64) {
 	sessVars := a.Ctx.GetSessionVars()
-	var userString string
+	var userString, authAccount string
 	if sessVars.User != nil {
 		userString = sessVars.User.Username
+		authAccount = stmtsummary.AuthAccountKey(sessVars.User)
 	}
 
 	// Internal SQLs must also be recorded to keep the consistency of `PrevStmt` and `PrevStmtDigest`.
@@ -2463,6 +2464,7 @@ func (a *ExecStmt) SummaryStmt(succ bool, statementRUTotal ...float64) {
 	stmtExecInfo.PrevSQLDigest = prevSQLDigest
 	stmtExecInfo.PlanDigest = planDigest
 	stmtExecInfo.User = userString
+	stmtExecInfo.AuthAccount = authAccount
 	stmtExecInfo.TotalLatency = costTime
 	stmtExecInfo.ParseLatency = sessVars.DurationParse
 	stmtExecInfo.CompileLatency = sessVars.DurationCompile

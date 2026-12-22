@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
@@ -128,6 +129,7 @@ type StmtRecord struct {
 	SumBackoffTimes      int64               `json:"sum_backoff_times"`
 	BackoffTypes         map[string]int      `json:"backoff_types"`
 	AuthUsers            map[string]struct{} `json:"auth_users"`
+	AuthAccounts         map[string]struct{} `json:"auth_accounts,omitempty"`
 	// Other
 	SumMem               int64         `json:"sum_mem"`
 	MaxMem               int64         `json:"max_mem"`
@@ -238,6 +240,7 @@ func NewStmtRecord(info *stmtsummary.StmtExecInfo) *StmtRecord {
 		MinLatency:        info.TotalLatency,
 		BackoffTypes:      make(map[string]int),
 		AuthUsers:         make(map[string]struct{}),
+		AuthAccounts:      make(map[string]struct{}),
 		MinResultRows:     math.MaxInt64,
 		Prepared:          info.Prepared,
 		FirstSeen:         info.StartTime,
@@ -254,6 +257,16 @@ func (r *StmtRecord) Add(info *stmtsummary.StmtExecInfo) {
 	// Add user to auth users set
 	if len(info.User) > 0 {
 		r.AuthUsers[info.User] = struct{}{}
+	}
+	account := info.AuthAccount
+	if len(account) == 0 && len(info.User) > 0 {
+		account = stmtsummary.AuthAccountKey(&auth.UserIdentity{Username: info.User})
+	}
+	if len(account) > 0 {
+		if r.AuthAccounts == nil {
+			r.AuthAccounts = make(map[string]struct{})
+		}
+		r.AuthAccounts[account] = struct{}{}
 	}
 	r.ExecCount++
 	if !info.Succeed {
@@ -481,6 +494,14 @@ func (r *StmtRecord) Merge(other *StmtRecord) {
 	// User
 	for user := range other.AuthUsers {
 		r.AuthUsers[user] = struct{}{}
+	}
+	if len(other.AuthAccounts) > 0 {
+		if r.AuthAccounts == nil {
+			r.AuthAccounts = make(map[string]struct{}, len(other.AuthAccounts))
+		}
+		for account := range other.AuthAccounts {
+			r.AuthAccounts[account] = struct{}{}
+		}
 	}
 	// ExecCount and SumWarnings
 	r.ExecCount += other.ExecCount
