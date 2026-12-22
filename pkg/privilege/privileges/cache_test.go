@@ -23,9 +23,11 @@ import (
 
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/privilege/privileges"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/stretchr/testify/require"
 )
@@ -161,13 +163,13 @@ func TestLoadColumnsPrivTable(t *testing.T) {
 	se := tk.Session()
 	require.NoError(t, p.LoadColumnsPrivTable(se.GetSQLExecutor()))
 	columnsPriv := p.ColumnsPriv()
-	require.Equal(t, `%`, columnsPriv[0].Host)
+	require.Equal(t, `127.0.0.1`, columnsPriv[0].Host)
 	require.Equal(t, "db", columnsPriv[0].DB)
 	require.Equal(t, "user", columnsPriv[0].User)
 	require.Equal(t, "table", columnsPriv[0].TableName)
 	require.Equal(t, "column", columnsPriv[0].ColumnName)
-	require.Equal(t, mysql.InsertPriv|mysql.UpdatePriv, columnsPriv[0].ColumnPriv)
-	require.Equal(t, mysql.SelectPriv, columnsPriv[1].ColumnPriv)
+	require.Equal(t, mysql.SelectPriv, columnsPriv[0].ColumnPriv)
+	require.Equal(t, mysql.InsertPriv|mysql.UpdatePriv, columnsPriv[1].ColumnPriv)
 }
 
 func TestMatchColumns(t *testing.T) {
@@ -184,7 +186,7 @@ func TestMatchColumns(t *testing.T) {
 	require.NoError(t, p.LoadColumnsPrivTable(se.GetSQLExecutor()))
 	col := p.MatchColumns("user", "%", "db", "table", "c1")
 	require.NotNil(t, col)
-	col = p.MatchColumns("user", "%", "db", "table", "*")
+	col = p.MatchColumns("user", "%", "db", "table", privilege.AnyColumn)
 	require.NotNil(t, col)
 
 	p = privileges.NewMySQLPrivilege()
@@ -197,7 +199,7 @@ func TestMatchColumns(t *testing.T) {
 	require.NotNil(t, col)
 	col = p.MatchColumns("user", "%", "db", "table", "c2")
 	require.NotNil(t, col)
-	col = p.MatchColumns("user", "%", "db", "table", "*")
+	col = p.MatchColumns("user", "%", "db", "table", privilege.AnyColumn)
 	require.Nil(t, col)
 }
 
@@ -586,4 +588,81 @@ func TestDBIsVisible(t *testing.T) {
 	isVisible = p.DBIsVisible("testvisdb9", "%", "visdb")
 	require.True(t, isVisible)
 	tk.MustExec("delete from mysql.user")
+}
+
+// A column-level grant on one column must not satisfy a check on another column of the same table.
+// mysql.tables_priv.Column_priv only summarises "some column of this table has this privilege",
+// so it must not be used to grant access to an arbitrary column.
+func TestColumnPrivNotGrantedByTableColumnPrivSummary(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use mysql;")
+	tk.MustExec("delete from tables_priv")
+	tk.MustExec("delete from columns_priv")
+	tk.MustExec(`INSERT INTO mysql.tables_priv VALUES ("%", "db", "user", "table", "grantor", "2017-01-04 16:33:42.235831", "", "Select")`)
+	tk.MustExec(`INSERT INTO mysql.columns_priv VALUES ("%", "db", "user", "table", "c1", "2017-01-04 16:33:42.235831", "Select")`)
+
+	p := privileges.NewMySQLPrivilege()
+	se := tk.Session()
+	require.NoError(t, p.LoadTablesPrivTable(se.GetSQLExecutor()))
+	require.NoError(t, p.LoadColumnsPrivTable(se.GetSQLExecutor()))
+
+	require.True(t, p.RequestVerification(nil, "user", "%", "db", "table", "c1", mysql.SelectPriv))
+	require.False(t, p.RequestVerification(nil, "user", "%", "db", "table", "c2", mysql.SelectPriv))
+}
+
+// This test case aims to make sure that no memory leak happens during building
+// privilege cache. When loading privilege table into cache, if we forget to 'clone'
+// a string from a chunk row into cache record, inconsistency between privilege
+// table and cache happens.
+func TestColumnPrivilegeCacheCorrectness(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("create database column_priv_test")
+	tk.MustExec("use column_priv_test")
+	tk.MustExec("set global tidb_accelerate_user_creation_update = on")
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/privilege/privileges/forceResetChunkForLoadTable", "return(true)")
+
+	const colNum = 512
+	colNames := make([]string, 0, colNum)
+	for i := range colNum {
+		colNames = append(colNames, fmt.Sprintf("c%d", i))
+	}
+	var sb strings.Builder
+	sb.WriteString("create table t(")
+	for i := range colNum {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteString(fmt.Sprintf("%s int", colNames[i]))
+	}
+	sb.WriteString(")")
+	tk.MustExec(sb.String())
+
+	const userNum = 3
+	userNames := make([]string, 0, userNum)
+	for i := range userNum {
+		userName := fmt.Sprintf("u%d", i)
+		userNames = append(userNames, userName)
+		tk.MustExec(fmt.Sprintf("create user %s", userName))
+	}
+	for i := range userNum {
+		for j := range colNum {
+			tk.MustExec(fmt.Sprintf("grant select(%s) on t to %s", colNames[j], userNames[i]))
+		}
+	}
+	tk.MustQuery("select count(*) from mysql.columns_priv").Check(testkit.Rows(fmt.Sprintf("%d", colNum*userNum)))
+
+	tk.MustExec("set global tidb_accelerate_user_creation_update = off")
+	tk.MustExec("flush privileges")
+
+	for i := range userNum {
+		res1 := tk.MustQuery(fmt.Sprintf("select count(*) from mysql.columns_priv where user = '%s'", userNames[i]))
+		res2 := tk.MustQuery(fmt.Sprintf("select count(*) from information_schema.column_privileges where grantee = \"'%s'@'%%'\"", userNames[i]))
+
+		require.Equal(t, fmt.Sprintf("%d", colNum), res1.Rows()[0][0])
+		require.Equal(t, res1.Rows()[0][0], res2.Rows()[0][0])
+	}
 }
