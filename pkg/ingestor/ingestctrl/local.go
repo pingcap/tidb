@@ -1776,31 +1776,6 @@ func (local *Ingestor) switchModeBySplitKeys(
 	return done, nil
 }
 
-func openLocalWriter(cfg *backend.LocalWriterConfig, engine *Engine, tikvCodec tikvclient.Codec, cacheSize int64, kvBuffer *membuf.Buffer) (*Writer, error) {
-	// pre-allocate a long enough buffer to avoid a lot of runtime.growslice
-	// this can help save about 3% of CPU.
-	var preAllocWriteBatch []common.KvPair
-	if !cfg.Local.IsKVSorted {
-		preAllocWriteBatch = make([]common.KvPair, units.MiB)
-		// we want to keep the cacheSize as the whole limit of this local writer, but the
-		// main memory usage comes from two member: kvBuffer and writeBatch, so we split
-		// ~10% to writeBatch for !IsKVSorted, which means we estimate the average length
-		// of KV pairs are 9 times than the size of common.KvPair (9*72B = 648B).
-		cacheSize = cacheSize * 9 / 10
-	}
-	w := &Writer{
-		engine:             engine,
-		memtableSizeLimit:  cacheSize,
-		kvBuffer:           kvBuffer,
-		isKVSorted:         cfg.Local.IsKVSorted,
-		isWriteBatchSorted: true,
-		tikvCodec:          tikvCodec,
-		writeBatch:         preAllocWriteBatch,
-	}
-	engine.localWriters.Store(w, nil)
-	return w, nil
-}
-
 // return the smallest []byte that is bigger than current bytes.
 // special case when key is empty, empty bytes means infinity in our context, so directly return itself.
 func nextKey(key []byte) []byte {
