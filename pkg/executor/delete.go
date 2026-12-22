@@ -80,11 +80,7 @@ func (e *DeleteExec) deleteOneRow(tbl table.Table, colInfo *physicalop.TblColPos
 	if err := observeDMLRow(e.Ctx(), tbl, handle, row[:end], commitTS); err != nil {
 		return err
 	}
-	err = e.removeRow(e.Ctx(), tbl, handle, row[:end], colInfo)
-	if err != nil {
-		return err
-	}
-	return nil
+	return e.removeRow(e.Ctx(), tbl, handle, row[:end], colInfo)
 }
 
 func (e *DeleteExec) deleteSingleTableByChunk(ctx context.Context) error {
@@ -205,25 +201,26 @@ func (e *DeleteExec) composeTblRowMap(tblRowMap tableRowMapType, colPosInfos []p
 		if err != nil {
 			return err
 		}
-		if info.RowVersionOrdinal > 0 && !joinedRow[info.RowVersionOrdinal-1].IsNull() {
-			if err := observeDMLRow(e.Ctx(), e.tblID2Table[info.TblID], handle, joinedRow[info.Start:info.End], joinedRow[info.RowVersionOrdinal-1].GetUint64()); err != nil {
-				return err
-			}
-		}
+		tbl, oldRow := e.tblID2Table[info.TblID], joinedRow[info.Start:info.End]
 		// After EXCHANGE PARTITION, _tidb_rowid is only unique within a partition.
-		if pt, ok := e.tblID2Table[info.TblID].(table.PartitionedTable); ok && !pt.Meta().HasClusteredIndex() {
-			p, err := pt.GetPartitionByRow(e.Ctx().GetExprCtx().GetEvalCtx(), joinedRow[info.Start:info.End])
+		if pt, ok := tbl.(table.PartitionedTable); ok && !pt.Meta().HasClusteredIndex() {
+			p, err := pt.GetPartitionByRow(e.Ctx().GetExprCtx().GetEvalCtx(), oldRow)
 			if err != nil {
 				return err
 			}
 			handle = kv.NewPartitionHandle(p.GetPhysicalID(), handle)
+		}
+		if n := info.RowVersionOrdinal; n > 0 && !joinedRow[n-1].IsNull() {
+			if err := observeDMLRow(e.Ctx(), tbl, handle, oldRow, joinedRow[n-1].GetUint64()); err != nil {
+				return err
+			}
 		}
 		// tblRowMap[info.TblID][handle] hold the row datas binding to this table and this handle.
 		row, exist := tblRowMap[info.TblID].Get(handle)
 		if !exist {
 			row = handleInfoPair{handleVal: make([]types.Datum, info.End-info.Start), posInfo: &info}
 		}
-		for i, d := range joinedRow[info.Start:info.End] {
+		for i, d := range oldRow {
 			d.Copy(&row.handleVal[i])
 		}
 		memDelta := tblRowMap[info.TblID].Set(handle, row)

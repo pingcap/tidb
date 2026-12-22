@@ -1745,9 +1745,13 @@ func (b *PlanBuilder) buildSelectLock(src base.LogicalPlan, lock *ast.SelectLock
 		TblID2Handle:       b.handleHelper.tailMap(),
 		TblID2PhysTblIDCol: tblID2PhysTblIDCol,
 	}.Init(b.ctx)
-	if len(b.rowVersionSources) > 0 && b.ctx.GetSessionVars().PessimisticLockEligible() {
+	vars := b.ctx.GetSessionVars()
+	if len(b.rowVersionSources) > 0 && vars.PessimisticLockEligible() {
 		selectLock.RowVersionCols = make(map[int64]logicalop.LockRowSource)
-		for _, handles := range selectLock.TblID2Handle {
+		for tblID, handles := range selectLock.TblID2Handle {
+			if _, target := vars.StmtCtx.LockTableIDs[tblID]; len(lock.Tables) > 0 && !target {
+				continue
+			}
 			for _, h := range handles {
 				id := h.GetCol(0).UniqueID
 				ds := b.rowVersionSources[id]
@@ -1756,7 +1760,8 @@ func (b *PlanBuilder) buildSelectLock(src base.LogicalPlan, lock *ast.SelectLock
 				}
 				version := ds.TblColsByID[model.ExtraCommitTSID]
 				b.markInternalRowVersion(version)
-				ds.AllowIndexOnlyLock = b.ctx.GetSessionVars().StmtCtx.InSelectStmt && isForUpdateReadSelectLock(lock)
+				// Eligible locking reads include FOR SHARE promoted to FOR UPDATE.
+				ds.AllowIndexOnlyLock = vars.StmtCtx.InSelectStmt
 				selectLock.RowVersionCols[id] = logicalop.LockRowSource{Version: version, Partition: ds.TblColsByID[model.ExtraPhysTblID]}
 				// SelectLock observes this alias before locking. UPDATE/DELETE
 				// must not register the same input again.

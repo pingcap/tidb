@@ -74,7 +74,8 @@ func (p *PhysicalLock) MemoryUsage() (sum int64) {
 		return
 	}
 
-	sum = p.BasePhysicalPlan.MemoryUsage() + size.SizeOfPointer + size.SizeOfMap*2
+	sum = p.BasePhysicalPlan.MemoryUsage() + size.SizeOfPointer + size.SizeOfMap*3
+	sum += int64(len(p.RowVersionCols)) * (size.SizeOfInt64 + 2*size.SizeOfPointer)
 	if p.Lock != nil {
 		sum += int64(unsafe.Sizeof(ast.SelectLockInfo{}))
 	}

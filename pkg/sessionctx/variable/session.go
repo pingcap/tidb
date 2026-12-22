@@ -185,7 +185,7 @@ type TransactionContext struct {
 
 // TxnCtxNeedToRestore stores transaction variables which need to be restored when rolling back to a savepoint.
 type TxnCtxNeedToRestore struct {
-	savedRowVersions map[string]uint64
+	restoreRowVersions func()
 	// TableDeltaMap is used in the schema validator for DDL changes in one table not to block others.
 	// It's also used in the statistics updating.
 	// Note: for the partitioned table, it stores all the partition IDs.
@@ -206,8 +206,7 @@ type TxnCtxNeedToRestore struct {
 type RowVersions interface {
 	kv.RowVersionObserver
 	FinishStatement(commit bool, participates func([]byte) bool)
-	Savepoint() map[string]uint64
-	Restore(saved map[string]uint64)
+	Checkpoint() func()
 }
 
 // TxnCtxNoNeedToRestore stores transaction variables which do not need to restored when rolling back to a savepoint.
@@ -492,12 +491,12 @@ func (tc *TransactionContext) GetCurrentSavepoint() TxnCtxNeedToRestore {
 	for k, v := range tc.TableDeltaMap {
 		tableDeltaMap[k] = v.Clone()
 	}
-	var versions map[string]uint64
+	var restore func()
 	if tc.RowVersions != nil {
-		versions = tc.RowVersions.Savepoint()
+		restore = tc.RowVersions.Checkpoint()
 	}
 	return TxnCtxNeedToRestore{
-		savedRowVersions:     versions,
+		restoreRowVersions:   restore,
 		TableDeltaMap:        tableDeltaMap,
 		pessimisticLockCache: maps.Clone(tc.pessimisticLockCache),
 		CachedTables:         maps.Clone(tc.CachedTables),
@@ -507,8 +506,8 @@ func (tc *TransactionContext) GetCurrentSavepoint() TxnCtxNeedToRestore {
 
 // RestoreBySavepoint restores TransactionContext to the specify savepoint.
 func (tc *TransactionContext) RestoreBySavepoint(savepoint TxnCtxNeedToRestore) {
-	if tc.RowVersions != nil {
-		tc.RowVersions.Restore(savepoint.savedRowVersions)
+	if savepoint.restoreRowVersions != nil {
+		savepoint.restoreRowVersions()
 	}
 	tc.TableDeltaMap = savepoint.TableDeltaMap
 	tc.pessimisticLockCache = maps.Clone(savepoint.pessimisticLockCache)
@@ -546,7 +545,7 @@ func (tc *TransactionContext) ReleaseSavepoint(name string) bool {
 	name = strings.ToLower(name)
 	for i, sp := range tc.Savepoints {
 		if sp.Name == name {
-			tc.Savepoints = tc.Savepoints[:i]
+			tc.Savepoints = slices.Delete(tc.Savepoints, i, len(tc.Savepoints))
 			return true
 		}
 	}
@@ -559,23 +558,21 @@ func (tc *TransactionContext) RollbackToSavepoint(name string) *SavepointRecord 
 	for idx, sp := range tc.Savepoints {
 		if name == sp.Name {
 			tc.RestoreBySavepoint(sp.TxnCtxSavepoint)
-			tc.Savepoints = tc.Savepoints[:idx+1]
+			tc.Savepoints = slices.Delete(tc.Savepoints, idx+1, len(tc.Savepoints))
 			return &tc.Savepoints[idx]
 		}
 	}
 	return nil
 }
 
-// FlushStmtPessimisticLockCache merges the current statement pessimistic lock cache into transaction pessimistic lock
-// cache. The caller may need to clear the stmt cache itself.
+// FlushStmtPessimisticLockCache transfers the first successful statement's cache
+// to the transaction and merges later entries into it.
 func (tc *TransactionContext) FlushStmtPessimisticLockCache() {
-	if tc.CurrentStmtPessimisticLockCache == nil {
-		return
-	}
 	if tc.pessimisticLockCache == nil {
-		tc.pessimisticLockCache = make(map[string]kv.ValueEntry)
+		tc.pessimisticLockCache = tc.CurrentStmtPessimisticLockCache
+	} else {
+		maps.Copy(tc.pessimisticLockCache, tc.CurrentStmtPessimisticLockCache)
 	}
-	maps.Copy(tc.pessimisticLockCache, tc.CurrentStmtPessimisticLockCache)
 	tc.CurrentStmtPessimisticLockCache = nil
 }
 

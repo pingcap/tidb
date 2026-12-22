@@ -6625,7 +6625,11 @@ func (b *PlanBuilder) buildUpdate(ctx context.Context, update *ast.UpdateStmt) (
 		for i := range updt.TblColPosInfos {
 			info := &updt.TblColPosInfos[i]
 			if ds := b.rowVersionSources[info.HandleCols.GetCol(0).UniqueID]; ds != nil {
-				info.RowVersionOrdinal = updt.SelectPlan.Schema().ColumnIndex(ds.TblColsByID[model.ExtraCommitTSID]) + 1
+				idx := updt.SelectPlan.Schema().ColumnIndex(ds.TblColsByID[model.ExtraCommitTSID])
+				if idx < 0 {
+					return nil, errors.New("update input lost table row version")
+				}
+				info.RowVersionOrdinal = idx + 1
 			}
 		}
 	}
@@ -7105,9 +7109,13 @@ func (b *PlanBuilder) buildDelete(ctx context.Context, ds *ast.DeleteStmt) (base
 			info := &del.TblColPosInfos[i]
 			if source := b.rowVersionSources[info.HandleCols.GetCol(0).UniqueID]; source != nil {
 				version := source.TblColsByID[model.ExtraCommitTSID]
+				idx := p.Schema().ColumnIndex(version)
+				if idx < 0 || idx >= len(preProjNames) {
+					return nil, errors.New("delete input lost table row version")
+				}
 				b.markInternalRowVersion(version)
 				finalProjCols = append(finalProjCols, version)
-				finalProjNames = append(finalProjNames, preProjNames[p.Schema().ColumnIndex(version)])
+				finalProjNames = append(finalProjNames, preProjNames[idx])
 				info.RowVersionOrdinal = len(finalProjCols)
 			}
 		}

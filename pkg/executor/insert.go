@@ -130,12 +130,13 @@ func prefetchUniqueIndices(ctx context.Context, txn kv.Transaction, rows []toBeC
 	r, ctx := tracing.StartRegionEx(ctx, "prefetchUniqueIndices")
 	defer r.End()
 
-	nKeys := 0
+	nKeys, hasRows := 0, false
 	for _, r := range rows {
 		if r.ignored {
 			continue
 		}
 		if r.handleKey != nil {
+			hasRows = true
 			nKeys++
 		}
 		nKeys += len(r.uniqueKeys)
@@ -151,6 +152,9 @@ func prefetchUniqueIndices(ctx context.Context, txn kv.Transaction, rows []toBeC
 		for _, k := range r.uniqueKeys {
 			batchKeys = append(batchKeys, k.newKey)
 		}
+	}
+	if !hasRows {
+		return txn.BatchGet(ctx, batchKeys)
 	}
 	return prefetchRowInputs(ctx, txn, batchKeys)
 }

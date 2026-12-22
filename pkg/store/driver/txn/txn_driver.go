@@ -55,6 +55,12 @@ func (v *RowVersions) Observe(key []byte, commitTS uint64) error {
 	return extractKeyErr(v.RowVersions.Observe(key, commitTS))
 }
 
+// Checkpoint returns the rollback action for the current SQL savepoint.
+func (v *RowVersions) Checkpoint() func() {
+	pos := v.Savepoint()
+	return func() { v.Restore(pos) }
+}
+
 type tikvTxn struct {
 	*tikv.KVTxn
 	idxNameCache        map[int64]*model.TableInfo

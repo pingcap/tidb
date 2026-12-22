@@ -295,7 +295,9 @@ func observeDMLRow(sctx sessionctx.Context, t table.Table, h kv.Handle, oldRow [
 		return nil
 	}
 	id := t.Meta().ID
-	if pt, ok := t.(table.PartitionedTable); ok {
+	if ph, ok := h.(kv.PartitionHandle); ok {
+		id = ph.PartitionID
+	} else if pt, ok := t.(table.PartitionedTable); ok {
 		part, err := pt.GetPartitionedTable().GetPartitionByRow(sctx.GetExprCtx().GetEvalCtx(), oldRow)
 		if err != nil {
 			// EXCHANGE WITHOUT VALIDATION can leave a row with no writable

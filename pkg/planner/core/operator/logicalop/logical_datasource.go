@@ -129,7 +129,7 @@ type DataSource struct {
 	IsForUpdateRead bool `hash64-equals:"true"`
 	// InternalRowVersion is true when only the transaction needs _tidb_commit_ts.
 	InternalRowVersion bool
-	// AllowIndexOnlyLock distinguishes SELECT FOR UPDATE from locks taken by DML.
+	// AllowIndexOnlyLock distinguishes locking reads from locks taken by DML.
 	AllowIndexOnlyLock bool
 
 	// contain unique index and the first field is tidb_shard(),
