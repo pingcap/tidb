@@ -29,6 +29,8 @@ func TestNeedEnforceExchangerWithHashByEquivalence(t *testing.T) {
 		MPPPartitionColumns []*MPPPartitionColumn
 		HashCol             []*MPPPartitionColumn
 		expected            bool
+		// offsets of the MPPPartitionColumns that each HashCol is equivalent to.
+		offsets [][]int
 	}{
 		// One MPPPartitionColumn is equivalent
 		{
@@ -45,6 +47,7 @@ func TestNeedEnforceExchangerWithHashByEquivalence(t *testing.T) {
 				{Col: &expression.Column{UniqueID: 9}},
 			},
 			expected: false,
+			offsets:  [][]int{{0}},
 		},
 		// Two MPPPartitionColumns are equivalent
 		{
@@ -62,6 +65,7 @@ func TestNeedEnforceExchangerWithHashByEquivalence(t *testing.T) {
 				{Col: &expression.Column{UniqueID: 13}},
 			},
 			expected: false,
+			offsets:  [][]int{{0}, {1}},
 		},
 		// One MPPPartitionColumn is not equivalent， the other is equivalent
 		{
@@ -130,6 +134,25 @@ func TestNeedEnforceExchangerWithHashByEquivalence(t *testing.T) {
 				{Col: &expression.Column{UniqueID: 5}},
 			},
 			expected: false,
+			offsets:  [][]int{{0}, {1}, {1}},
+		},
+		// The hash columns are a permutation of the MPPPartitionColumns
+		{
+			// (2,4,5)==(2,4,5)
+			fd: buildFD2(),
+			// MPPPartitionColumns: [1,2,4]
+			MPPPartitionColumns: []*MPPPartitionColumn{
+				{Col: &expression.Column{UniqueID: 1}},
+				{Col: &expression.Column{UniqueID: 2}},
+				{Col: &expression.Column{UniqueID: 4}},
+			},
+			// HashCol: [5,1]
+			HashCol: []*MPPPartitionColumn{
+				{Col: &expression.Column{UniqueID: 5}},
+				{Col: &expression.Column{UniqueID: 1}},
+			},
+			expected: false,
+			offsets:  [][]int{{1, 2}, {0}},
 		},
 	} {
 		prop := &PhysicalProperty{
@@ -137,6 +160,7 @@ func TestNeedEnforceExchangerWithHashByEquivalence(t *testing.T) {
 		}
 		t.Log(testcase.fd.String())
 		require.Equal(t, testcase.expected, prop.NeedMPPExchangeByEquivalence(testcase.HashCol, testcase.fd))
+		require.Equal(t, testcase.offsets, prop.MatchPartitionColsByEquivalence(testcase.HashCol, testcase.fd))
 	}
 }
 

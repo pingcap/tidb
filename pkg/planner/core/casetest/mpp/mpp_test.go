@@ -16,6 +16,7 @@ package mpp
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -948,28 +949,76 @@ func TestMPPProjectionWithCompositeShuffleJoin(t *testing.T) {
 		 group by l.a,l.b order by count(*)) x join
 		(select r.c,r.d,r.c+100 z from rk join r on r.d=rk.k
 		 group by r.c,r.d order by count(*)) y on x.a=y.c and x.b=y.d`
-	tk.MustQuery("explain " + query)
-	explain := tk.Session().GetSessionVars().StmtCtx.GetPlan().(*core.Explain)
-	for _, op := range core.FlattenPhysicalPlan(explain.TargetPlan, false).Main {
-		join, ok := op.Origin.(*physicalop.PhysicalHashJoin)
-		// Only the upper join has two equalities. The other joins each have one.
-		if !ok || len(join.EqualConditions) != 2 {
-			continue
+	const (
+		hashAB = "[name: test.l.a, collate: binary], [name: test.l.b, collate: binary]"
+		hashCD = "[name: test.r.c, collate: binary], [name: test.r.d, collate: binary]"
+	)
+	checkUpperJoin := func(query string, joinType string, wantHashCols ...string) {
+		tk.MustQuery("explain " + query)
+		explain := tk.Session().GetSessionVars().StmtCtx.GetPlan().(*core.Explain)
+		for _, op := range core.FlattenPhysicalPlan(explain.TargetPlan, false).Main {
+			join, ok := op.Origin.(*physicalop.PhysicalHashJoin)
+			// The plan is flattened from top to bottom, so the first join is the upper one.
+			if !ok {
+				continue
+			}
+			require.GreaterOrEqual(t, len(join.EqualConditions), 2, query)
+			require.Equal(t, joinType, join.JoinType.String(), query)
+			require.True(t, join.MppShuffleJoin, query)
+			for i, want := range wantHashCols {
+				receiver, ok := join.Children()[i].(*physicalop.PhysicalExchangeReceiver)
+				if want == "" {
+					require.False(t, ok, "child %d should reuse the distribution of the lower join: %s", i, query)
+					continue
+				}
+				require.True(t, ok, "child %d should be repartitioned: %s", i, query)
+				sender := receiver.GetExchangeSender()
+				require.Equal(t, property.HashType.ToExchangeType(), sender.ExchangeType, query)
+				require.Equal(t, want, string(property.ExplainColumnList(tk.Session().GetExprCtx().GetEvalCtx(), sender.HashCols)), query)
+			}
+			return
 		}
-		require.True(t, join.MppShuffleJoin)
-		for i, want := range []string{
-			"[name: test.l.a, collate: binary], [name: test.l.b, collate: binary]",
-			"[name: test.r.c, collate: binary], [name: test.r.d, collate: binary]",
-		} {
-			child := join.Children()[i]
-			require.IsType(t, &physicalop.PhysicalExchangeReceiver{}, child)
-			sender := child.(*physicalop.PhysicalExchangeReceiver).GetExchangeSender()
-			require.Equal(t, property.HashType.ToExchangeType(), sender.ExchangeType)
-			require.Equal(t, want, string(property.ExplainColumnList(tk.Session().GetExprCtx().GetEvalCtx(), sender.HashCols)))
-		}
-		return
+		t.Fatalf("missing upper shuffle join: %s", query)
 	}
-	t.Fatal("missing upper shuffle join on both equalities")
+	checkUpperJoin(query, "inner join", hashAB, hashCD)
+
+	// issue:74873, no projection separates the upper join from the lower joins,
+	// so the upper join can reuse their distributions. It may do so only when both
+	// of them come from the same equality.
+	const (
+		joinQuery = `select /*+ shuffle_join(x,y) */ x.*,y.* from
+			(select /*+ shuffle_join(l,lk) */ * from l left join lk on l.%s=lk.k) x %s
+			(select /*+ shuffle_join(r,rk) */ * from r left join rk on r.%s=rk.k) y
+			on x.a=y.c and x.b=y.d`
+		semiJoinQuery = `select x.* from
+			(select /*+ shuffle_join(l,lk) */ * from l left join lk on l.%s=lk.k) x where %s
+			(select /*+ shuffle_join(r,rk) */ 1 from r left join rk on r.%s=rk.k
+			 where x.a=r.c and x.b=r.d and ifnull(x.k,0)<=ifnull(rk.k,0))`
+	)
+	for _, tc := range []struct {
+		query    string
+		join     string
+		joinType string
+	}{
+		{joinQuery, "straight_join", "inner join"},
+		{joinQuery, "left join", "left outer join"},
+		{joinQuery, "right join", "right outer join"},
+		{semiJoinQuery, "exists", "semi join"},
+		{semiJoinQuery, "not exists", "anti semi join"},
+	} {
+		checkUpperJoin(fmt.Sprintf(tc.query, "a", tc.join, "d"), tc.joinType, hashAB, hashCD)
+		checkUpperJoin(fmt.Sprintf(tc.query, "b", tc.join, "c"), tc.joinType, hashAB, hashCD)
+		checkUpperJoin(fmt.Sprintf(tc.query, "a", tc.join, "c"), tc.joinType, "", "")
+		checkUpperJoin(fmt.Sprintf(tc.query, "b", tc.join, "d"), tc.joinType, "", "")
+	}
+
+	// The lower joins partition on the same two equalities of the upper join but in
+	// different orders, (l.a, l.b) and (r.d, r.c), so the hash values are different.
+	checkUpperJoin(`select /*+ shuffle_join(x,y) */ x.*,y.* from
+		(select /*+ shuffle_join(l,lk) */ * from l left join lk on l.a=lk.k and l.b=lk.k) x straight_join
+		(select /*+ shuffle_join(r,rk) */ * from r left join rk on r.d=rk.k and r.c=rk.k) y
+		on x.a=y.c and x.b=y.d and x.k=y.k`, "inner join",
+		hashAB+", [name: test.lk.k, collate: binary]", hashCD+", [name: test.rk.k, collate: binary]")
 }
 
 func TestMPPJoinWithRemoveUselessExchange(t *testing.T) {
