@@ -1222,4 +1222,11 @@ var MySQLErrName = map[uint16]*mysql.ErrMessage{
 	ErrUserPrefixMismatch:                 mysql.Message("User name prefix does not match the assigned keyspace.", nil),
 	ErrMVAdvisoryLockConflict:             mysql.Message("materialized view advisory lock conflict: %s", nil),
 	ErrMVRefreshLogBaselineChanged:        mysql.Message("refresh materialized view %s.%s fast: input log baseline has changed; run COMPLETE refresh to rebuild it", nil),
+
+	ErrAffinityTableGroupExists:       mysql.Message("Affinity table group '%-.192s' already exists", nil),
+	ErrAffinityTableGroupNotExists:    mysql.Message("Unknown affinity table group '%-.192s'", nil),
+	ErrAffinityTableGroupUnavailable:  mysql.Message("Affinity table groups are unavailable: %s", nil),
+	ErrInvalidAffinityTableGroup:      mysql.Message("Invalid affinity table group: %s", nil),
+	ErrAffinityTableGroupIDBudget:     mysql.Message("Cannot reserve %d physical IDs for the affinity table group: the current global ID is %d, and fewer than %d IDs would remain", nil),
+	ErrAffinityTableGroupInconsistent: mysql.Message("Affinity table group conflicts with PD: %s", nil),
 }

@@ -3580,6 +3580,13 @@ var defaultSysVars = []*SysVar{
 	}, GetGlobal: func(ctx context.Context, vars *SessionVars) (string, error) {
 		return BoolToOnOff(vardef.IgnoreInlistPlanDigest.Load()), nil
 	}},
+	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBEnableAffinityTableGroup, Value: BoolToOnOff(vardef.DefTiDBEnableAffinityTableGroup), Type: vardef.TypeBool, SetGlobal: func(_ context.Context, _ *SessionVars, s string) error {
+		// The session checks the cluster capability on the explicit SET GLOBAL path.
+		vardef.EnableAffinityTableGroup.Store(TiDBOptOn(s))
+		return nil
+	}, GetGlobal: func(context.Context, *SessionVars) (string, error) {
+		return BoolToOnOff(vardef.EnableAffinityTableGroup.Load()), nil
+	}},
 	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBTTLJobEnable, Value: BoolToOnOff(vardef.DefTiDBTTLJobEnable), Type: vardef.TypeBool, SetGlobal: func(ctx context.Context, vars *SessionVars, s string) error {
 		vardef.EnableTTLJob.Store(TiDBOptOn(s))
 		return nil

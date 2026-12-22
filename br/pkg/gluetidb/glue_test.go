@@ -31,6 +31,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestInfoSchemaFilterLoadsAffinityTableGroups(t *testing.T) {
+	filter := NewInfoSchemaFilter(func(ast.CIStr) bool { return false })
+	for _, tp := range []model.ActionType{model.ActionCreateAffinityTableGroup, model.ActionDropAffinityTableGroup} {
+		require.False(t, filter.SkipLoadDiff(&model.SchemaDiff{Type: tp, SchemaID: 100}, nil))
+	}
+	require.True(t, filter.SkipLoadDiff(&model.SchemaDiff{Type: model.ActionCreateTable, SchemaID: 100}, nil))
+}
+
 func TestTheSessionIsoation(t *testing.T) {
 	req := require.New(t)
 	store, dom := session.CreateStoreAndBootstrap(t)

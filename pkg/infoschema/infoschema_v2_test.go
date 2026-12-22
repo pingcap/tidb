@@ -16,6 +16,7 @@ package infoschema
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -178,6 +179,74 @@ func TestV2Basic(t *testing.T) {
 	}
 
 	// TODO: support FindTableByPartitionID.
+}
+
+func TestAffinityTableGroupLoading(t *testing.T) {
+	r := internal.CreateAutoIDRequirement(t)
+	defer func() { require.NoError(t, r.Store().Close()) }()
+	g1 := &model.AffinityTableGroupInfo{ID: 10, Name: ast.NewCIStr("G1"), Partitions: 2, MemberSlots: 4, StartID: 11, State: model.StatePublic}
+	g2 := &model.AffinityTableGroupInfo{ID: 20, Name: ast.NewCIStr("g2"), Partitions: 2, MemberSlots: 4, StartID: 21, State: model.StatePublic}
+
+	for _, enableV2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("v2=%v", enableV2), func(t *testing.T) {
+			txn, err := r.Store().Begin()
+			require.NoError(t, err)
+			defer func() { require.NoError(t, txn.Rollback()) }()
+			m := meta.NewMutator(txn)
+			require.NoError(t, m.CreateAffinityTableGroup(g1))
+			data := NewData()
+			builder := NewBuilder(r, 0, nil, data, enableV2).WithAffinityTableGroups([]*model.AffinityTableGroupInfo{g1})
+			require.NoError(t, builder.InitWithDBInfos(nil, nil, nil, nil, 1))
+			full := builder.Build(math.MaxUint64)
+
+			prev, ver := full, int64(1)
+			applyDiff := func(tp model.ActionType, id int64) InfoSchema {
+				ver++
+				b := NewBuilder(r, 0, nil, data, enableV2)
+				require.NoError(t, b.InitWithOldInfoSchema(prev))
+				_, err := b.ApplyDiff(m, &model.SchemaDiff{Version: ver, Type: tp, SchemaID: id})
+				require.NoError(t, err)
+				prev = b.Build(math.MaxUint64)
+				return prev
+			}
+
+			require.NoError(t, m.CreateAffinityTableGroup(g2))
+			created := applyDiff(model.ActionCreateAffinityTableGroup, g2.ID)
+			require.Len(t, created.AllAffinityTableGroups(), 2)
+			got, ok := created.AffinityTableGroupByName(ast.NewCIStr("G2"))
+			require.True(t, ok)
+			require.Equal(t, g2, got)
+
+			// A delete-only group stays visible with its state.
+			deleteOnly := *g1
+			deleteOnly.State = model.StateDeleteOnly
+			require.NoError(t, m.UpdateAffinityTableGroup(&deleteOnly))
+			dropping := applyDiff(model.ActionDropAffinityTableGroup, g1.ID)
+			got, ok = dropping.AffinityTableGroupByName(g1.Name)
+			require.True(t, ok)
+			require.Equal(t, model.StateDeleteOnly, got.State)
+
+			require.NoError(t, m.DropAffinityTableGroup(g1.ID))
+			dropped := applyDiff(model.ActionDropAffinityTableGroup, g1.ID)
+			_, ok = dropped.AffinityTableGroupByName(g1.Name)
+			require.False(t, ok)
+			require.Len(t, dropped.AllAffinityTableGroups(), 1)
+
+			// Unrelated diffs keep the groups, and published schemas never change.
+			require.NoError(t, m.CreateDatabase(&model.DBInfo{ID: 30 + ver, Name: ast.NewCIStr("d"), State: model.StatePublic}))
+			unrelated := applyDiff(model.ActionCreateSchema, 30+ver)
+			require.Len(t, unrelated.AllAffinityTableGroups(), 1)
+			require.Len(t, full.AllAffinityTableGroups(), 1)
+			require.Len(t, created.AllAffinityTableGroups(), 2)
+			got, ok = full.AffinityTableGroupByName(g1.Name)
+			require.True(t, ok)
+			require.Equal(t, model.StatePublic, got.State)
+
+			forTables, err := BuildForTables(created, ver, math.MaxUint64)
+			require.NoError(t, err)
+			require.Len(t, forTables.AllAffinityTableGroups(), 2)
+		})
+	}
 }
 
 func TestMisc(t *testing.T) {

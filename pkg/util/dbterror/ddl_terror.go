@@ -557,6 +557,15 @@ var (
 	ErrForbiddenDDL = ClassDDL.NewStd(mysql.ErrForbiddenDDL)
 	// ErrAccessSystemDBRejected is returned when access system database is rejected.
 	ErrAccessSystemDBRejected = ClassDDL.NewStd(mysql.ErrAccessSysDBRejected)
+
+	// ErrAffinityTableGroupUnavailable is returned when affinity table groups cannot be used in this cluster.
+	ErrAffinityTableGroupUnavailable = ClassDDL.NewStd(mysql.ErrAffinityTableGroupUnavailable)
+	// ErrInvalidAffinityTableGroup is returned when the definition of an affinity table group is invalid.
+	ErrInvalidAffinityTableGroup = ClassDDL.NewStd(mysql.ErrInvalidAffinityTableGroup)
+	// ErrAffinityTableGroupIDBudget is returned when reserving the physical IDs of a group leaves too few global IDs.
+	ErrAffinityTableGroupIDBudget = ClassDDL.NewStd(mysql.ErrAffinityTableGroupIDBudget)
+	// ErrAffinityTableGroupInconsistent is returned when PD holds unexpected state for an affinity table group.
+	ErrAffinityTableGroupInconsistent = ClassDDL.NewStd(mysql.ErrAffinityTableGroupInconsistent)
 )
 
 // ReorgRetryableErrCodes are the error codes that are retryable for reorganization.

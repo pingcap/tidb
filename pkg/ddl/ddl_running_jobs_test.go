@@ -55,6 +55,9 @@ func checkInvariants(t *testing.T, j *runningJobs) {
 		for _, v := range checkingObj.resourceGroups {
 			require.Greater(t, v, 0)
 		}
+		for _, v := range checkingObj.affinityTableGroups {
+			require.Greater(t, v, 0)
+		}
 	}
 }
 
@@ -218,6 +221,22 @@ func TestSchemaPolicyAndResourceGroup(t *testing.T) {
 	}
 	runnable = j.checkRunnable(0, failedInvolves)
 	require.False(t, runnable)
+
+	// Affinity table groups only conflict with the same name, running or pending.
+	group0 := []model.InvolvingSchemaInfo{{AffinityTableGroup: "g0"}}
+	group1 := []model.InvolvingSchemaInfo{{AffinityTableGroup: "g1"}}
+	require.True(t, j.checkRunnable(5, group0))
+	j.addRunning(5, group0)
+	checkInvariants(t, j)
+	require.False(t, j.checkRunnable(0, group0))
+	require.True(t, j.checkRunnable(0, group1))
+	j.addPending(group1)
+	require.False(t, j.checkRunnable(0, group1))
+	j.resetAllPending()
+	j.removeRunning(5, group0)
+	checkInvariants(t, j)
+	require.Empty(t, j.exclusive.affinityTableGroups)
+	require.True(t, j.checkRunnable(0, group0))
 }
 
 func TestExclusiveShared(t *testing.T) {
