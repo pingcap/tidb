@@ -251,10 +251,11 @@ impl Session {
             hooks.restricted_sql = self.vars.restricted_sql;
             hooks.statement_started = observation.started;
             keep_arc(&mut hooks.ru_details, &observation.ru_details);
-            let user = self.top_ru_user();
-            match (&hooks.user, &user) {
+            // Compared before it is cloned: the kept user is usually this one.
+            let user = self.vars.current_user.as_ref().filter(|identity| identity.contains('@'));
+            match (&hooks.user, user) {
                 (Some(current), Some(user)) if Arc::ptr_eq(current, user) => {}
-                _ => hooks.user = user,
+                _ => hooks.user = user.cloned(),
             }
             match (&hooks.process, &self.process) {
                 (Some(updater), Some(process)) if process.updates(updater) => {}
