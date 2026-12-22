@@ -4299,7 +4299,7 @@ func collectVisitInfoFromGrantStmt(sctx base.PlanContext, vi []visitInfo, stmt *
 }
 
 func genAuthErrForGrantStmt(sctx base.PlanContext, dbName string) error {
-	if !strings.EqualFold(dbName, metadef.PerformanceSchemaName.L) {
+	if !strings.EqualFold(dbName, metadef.PerformanceSchemaName.L) && !strings.EqualFold(dbName, metadef.InformationSchemaName.L) {
 		return nil
 	}
 	user := sctx.GetSessionVars().User
