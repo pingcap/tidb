@@ -472,3 +472,38 @@ func TestStartShutdownMarksUnhealthyBeforeStarterCallback(t *testing.T) {
 		require.Fail(t, "starter shutdown callback was not called")
 	}
 }
+
+func TestNewConnAuthSalt(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	cfg := util.NewTestConfig()
+	cfg.Port, cfg.Status.StatusPort = 0, 0
+	cfg.Status.ReportStatus = false
+	svr, err := NewServer(cfg, NewTiDBDriver(store))
+	require.NoError(t, err)
+	svr.SetDomain(dom)
+	t.Cleanup(svr.Close)
+
+	const numConns = 256
+	seen := make(map[string]struct{}, numConns)
+	var byteCounts [256]int
+	for range numConns {
+		serverConn, peerConn := net.Pipe()
+		cc := svr.newConn(serverConn)
+		require.Len(t, cc.salt, authSaltLength)
+		for _, b := range cc.salt {
+			// The salt must be 7-bit and contain neither NUL nor '$', matching MySQL.
+			require.NotZero(t, b)
+			require.NotEqual(t, byte('$'), b)
+			require.Less(t, b, byte(0x80))
+			byteCounts[b]++
+		}
+		seen[string(cc.salt)] = struct{}{}
+		require.NoError(t, cc.Close())
+		require.NoError(t, peerConn.Close())
+	}
+	require.Len(t, seen, numConns, "auth salts must not repeat")
+	// Bytes are drawn uniformly from crypto/rand and masked to 7 bits, so 127
+	// must show up in 256*20 bytes (miss probability ~(127/128)^5120 ≈ 4e-18).
+	// The previous fastrand-based salt could only produce values 1..126.
+	require.NotZero(t, byteCounts[0x7f])
+}

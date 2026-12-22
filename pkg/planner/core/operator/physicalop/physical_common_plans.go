@@ -79,6 +79,8 @@ type Insert struct {
 	OnDuplicate        []*expression.Assignment
 	Schema4OnDuplicate *expression.Schema `plan-cache-clone:"shallow"`
 	Names4OnDuplicate  types.NameSlice    `plan-cache-clone:"shallow"`
+	// OnDuplicateExpressionReuseEnabled records whether this INSERT used expression reuse.
+	OnDuplicateExpressionReuseEnabled bool
 
 	GenCols InsertGeneratedColumns
 
@@ -112,7 +114,7 @@ func (p *Insert) MemoryUsage() (sum int64) {
 
 	sum = p.SimpleSchemaProducer.MemoryUsage() + size.SizeOfInterface + size.SizeOfSlice*7 + int64(cap(p.TableColNames)+
 		cap(p.Columns)+cap(p.OnDuplicate)+cap(p.Names4OnDuplicate)+cap(p.FKChecks))*size.SizeOfPointer +
-		p.GenCols.MemoryUsage() + size.SizeOfInterface + size.SizeOfBool*4 + size.SizeOfInt
+		p.GenCols.MemoryUsage() + size.SizeOfInterface + size.SizeOfBool*5 + size.SizeOfInt
 	if p.TableSchema != nil {
 		sum += p.TableSchema.MemoryUsage()
 	}
@@ -373,38 +375,94 @@ func (p *Insert) ResolveIndices() (err error) {
 	if err != nil {
 		return err
 	}
+	var tableResolveMemo, onDupResolveMemo map[expression.Expression]expression.Expression
+	if p.OnDuplicateExpressionReuseEnabled {
+		tableResolveMemo = make(map[expression.Expression]expression.Expression)
+		onDupResolveMemo = make(map[expression.Expression]expression.Expression)
+	}
 	for _, asgn := range p.OnDuplicate {
-		newCol, err := asgn.Col.ResolveIndices(p.TableSchema)
+		newCol, err := resolveExprIndicesWithMemo(asgn.Col, p.TableSchema, tableResolveMemo)
 		if err != nil {
 			return err
 		}
 		asgn.Col = newCol.(*expression.Column)
 		// Once the asgn.lazyErr exists, asgn.Expr here is nil.
 		if asgn.Expr != nil {
-			asgn.Expr, err = asgn.Expr.ResolveIndices(p.Schema4OnDuplicate)
+			asgn.Expr, err = resolveExprIndicesWithMemo(asgn.Expr, p.Schema4OnDuplicate, onDupResolveMemo)
 			if err != nil {
 				return err
 			}
 		}
 	}
 	for i, expr := range p.GenCols.Exprs {
-		p.GenCols.Exprs[i], err = expr.ResolveIndices(p.TableSchema)
+		p.GenCols.Exprs[i], err = resolveExprIndicesWithMemo(expr, p.TableSchema, tableResolveMemo)
 		if err != nil {
 			return err
 		}
 	}
 	for _, asgn := range p.GenCols.OnDuplicates {
-		newCol, err := asgn.Col.ResolveIndices(p.TableSchema)
+		newCol, err := resolveExprIndicesWithMemo(asgn.Col, p.TableSchema, tableResolveMemo)
 		if err != nil {
 			return err
 		}
 		asgn.Col = newCol.(*expression.Column)
-		asgn.Expr, err = asgn.Expr.ResolveIndices(p.Schema4OnDuplicate)
+		asgn.Expr, err = resolveExprIndicesWithMemo(asgn.Expr, p.Schema4OnDuplicate, onDupResolveMemo)
 		if err != nil {
 			return err
 		}
 	}
 	return
+}
+
+// INSERT evaluates the resolved expressions without rewriting them. Keep unchanged
+// subtrees and copy only the path to a column whose position differs in this schema.
+// When ODKU reuse is enabled, memo also preserves sharing along copied paths.
+func resolveExprIndicesWithMemo(expr expression.Expression, schema *expression.Schema, memo map[expression.Expression]expression.Expression) (expression.Expression, error) {
+	if expr == nil {
+		return nil, nil
+	}
+	if resolved, ok := memo[expr]; ok {
+		return resolved, nil
+	}
+	resolved := expr
+	switch x := expr.(type) {
+	case *expression.Column:
+		idx := schema.ColumnIndex(x)
+		if idx < 0 {
+			return x.ResolveIndices(schema)
+		}
+		if idx != x.Index {
+			col := x.Clone().(*expression.Column)
+			col.Index = idx
+			resolved = col
+		}
+	case *expression.ScalarFunction:
+		sf := x
+		for i, arg := range x.GetArgs() {
+			newArg, err := resolveExprIndicesWithMemo(arg, schema, memo)
+			if err != nil {
+				return nil, err
+			}
+			if newArg == arg {
+				continue
+			}
+			if sf == x {
+				sf = x.CloneWithArgs(x.GetArgs()).(*expression.ScalarFunction)
+			}
+			sf.GetArgs()[i] = newArg
+		}
+		resolved = sf
+	default:
+		var err error
+		resolved, err = expr.ResolveIndices(schema)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if memo != nil {
+		memo[expr] = resolved
+	}
+	return resolved, nil
 }
 
 // IsDefaultExprSameColumn - DEFAULT or col = DEFAULT(col)

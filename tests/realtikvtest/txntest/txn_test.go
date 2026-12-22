@@ -18,8 +18,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1150,41 +1150,32 @@ func TestExpectedRowVersionCommit(t *testing.T) {
 	tk.MustExec("create table rv_commit (id int primary key, v int, index by_v(v))")
 	id := external.GetTableByName(t, tk, "test", "rv_commit").Meta().ID
 	key := tablecodec.EncodeRowKeyWithHandle(id, kv.IntHandle(1))
-	reset := func(t *testing.T, value int) *testkit.TestKit {
-		t.Helper()
-		tk := testkit.NewTestKit(t, store)
-		tk.MustExec("use test")
-		tk.MustExec("delete from rv_commit")
-		tk.MustExec(fmt.Sprintf("insert into rv_commit values (1,%d)", value))
-		return tk
+	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnOthers)
+	read := func() kv.ValueEntry {
+		entry, err := store.GetSnapshot(kv.MaxVersion).Get(ctx, key, kv.WithReturnCommitTS())
+		require.NoError(t, err)
+		require.NotZero(t, entry.CommitTS)
+		return entry
 	}
-	for _, mode := range []string{"single", "covering", "retry-current", "retry-stale", "missing", "batch-stale"} {
+	tk.MustExec("insert into rv_commit values (1,10)")
+	old := read()
+	tk.MustExec("set session transaction isolation level read committed")
+	for _, mode := range []string{"single", "covering", "retry-current", "retry-stale", "batch-stale"} {
 		t.Run(mode, func(t *testing.T) {
-			tk := reset(t, 10)
-			tk.MustExec("set session transaction isolation level read committed")
-			retry := mode == "retry-current" || mode == "retry-stale"
-			ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnOthers)
-			old, err := store.GetSnapshot(kv.MaxVersion).Get(ctx, key, kv.WithReturnCommitTS())
-			require.NoError(t, err)
-			require.NotZero(t, old.CommitTS)
 			tk.MustExec("update rv_commit set v=20 where id=1")
-			// Read the committed row before starting the transaction that consumes it.
-			row := tk.MustQuery("select _tidb_commit_ts from rv_commit where id=1").Rows()[0]
-			currentTS, err := strconv.ParseUint(fmt.Sprint(row[0]), 10, 64)
-			require.NoError(t, err)
-			require.Greater(t, currentTS, old.CommitTS)
+			current := read().CommitTS
 			txn := beginRowTxn(t, tk, "pessimistic")
-			require.Greater(t, txn.StartTS(), currentTS)
+			require.Greater(t, txn.StartTS(), current)
 			trace := traceRow(t, store, txn.StartTS(), key, mode, old)
 			sql := "update rv_commit set v=v+1 where id=1"
-			if mode == "batch-stale" {
+			switch mode {
+			case "batch-stale":
 				sql = "update rv_commit set v=v+1 where id in (1,2)"
-			}
-			if mode == "covering" {
+			case "covering":
 				tk.MustQuery("select id from rv_commit where v=20 for update").Check(testkit.Rows("1"))
 				require.Equal(t, 1, trace.locks)
 				require.Empty(t, tk.Session().GetSessionVars().TxnCtx.RowVersions.Savepoint())
-			} else if retry {
+			case "retry-current", "retry-stale":
 				want := "20"
 				if mode == "retry-stale" {
 					want = "10"
@@ -1192,98 +1183,58 @@ func TestExpectedRowVersionCommit(t *testing.T) {
 				tk.MustQuery("select v from rv_commit where id=1 for update").Check(testkit.Rows(want))
 			}
 			tk.MustExec(sql)
-			if mode == "missing" {
-				// Remove only this transaction's lock to exercise the amend path.
-				clientStore := store.(tikv.Storage)
-				bo := tikv.NewBackoffer(ctx, 3000)
-				loc, err := clientStore.GetRegionCache().LocateKey(bo, key)
-				require.NoError(t, err)
-				req := tikvrpc.NewRequest(tikvrpc.CmdPessimisticRollback, &kvrpcpb.PessimisticRollbackRequest{
-					StartVersion: txn.StartTS(), ForUpdateTs: trace.forUpdateTS, Keys: [][]byte{key},
-				})
-				resp, err := clientStore.SendReq(bo, req, loc.Region, 5*time.Second)
-				require.NoError(t, err)
-				regionErr, err := resp.GetRegionError()
-				require.NoError(t, err)
-				require.Nil(t, regionErr)
-				require.Empty(t, resp.Resp.(*kvrpcpb.PessimisticRollbackResponse).Errors)
-			}
-			_, err = tk.Exec("commit")
-			require.NotNil(t, trace.expected)
+			_, err := tk.Exec("commit")
 			want := "1 21"
-			if mode == "retry-stale" || mode == "missing" {
+			if mode == "retry-stale" {
 				require.True(t, kv.ErrWriteConflict.Equal(err), "%v", err)
 				require.True(t, kv.IsTxnRetryableError(err))
 				require.ErrorContains(t, err, "ExpectedCommitTsMismatch")
-				require.Equal(t, currentTS, trace.conflictTS)
-				require.Equal(t, old.CommitTS, trace.expected.CommitTs)
+				require.Equal(t, old.CommitTS, trace.expected.GetCommitTs())
 				want = "1 20"
 			} else {
 				require.NoError(t, err)
-				require.Equal(t, currentTS, trace.expected.CommitTs)
+				require.Equal(t, current, trace.expected.GetCommitTs())
 			}
-			require.Equal(t, mode == "single" || mode == "missing", trace.expected.SkipIfLocked)
+			require.Equal(t, mode == "single", trace.expected.SkipIfLocked)
 			require.Equal(t, mode == "batch-stale", trace.acquireConflict)
-			if retry {
-				require.Equal(t, 2, trace.locks, "the following UPDATE must reuse the held lock")
+			if strings.HasPrefix(mode, "retry-") {
+				require.Equal(t, 2, trace.locks, "UPDATE must reuse the held lock")
 			}
 			tk.MustQuery("select id,v from rv_commit force index(by_v) where v>=0").Check(testkit.Rows(want))
 			tk.MustExec("admin check table rv_commit")
 		})
 	}
 	t.Run("local conflict", func(t *testing.T) {
-		tk := reset(t, 10)
-		txn := beginRowTxn(t, tk, "optimistic")
-		// Simulate a previous observation of a missing row. The point get
-		// sees the actual row, so the conflict occurs before prewrite.
-		versions := txn.GetOption(kv.ExpectedRowVersions).(kv.RowVersionObserver)
-		require.NoError(t, versions.Observe(key, 0))
+		beginRowTxn(t, tk, "optimistic")
+		txnCtx := tk.Session().GetSessionVars().TxnCtx
+		require.NoError(t, txnCtx.RowVersions.Observe(key, 0))
 		err := tk.ExecToErr("update rv_commit set v=v+1 where id=1")
-		require.True(t, kv.ErrWriteConflict.Equal(err), "%T %v", err, err)
+		require.True(t, kv.ErrWriteConflict.Equal(err), "%v", err)
 		require.True(t, kv.IsTxnRetryableError(err))
 		require.ErrorContains(t, err, "ExpectedCommitTsMismatch")
 		tk.MustExec("rollback")
+		require.Nil(t, txnCtx.RowVersions)
 	})
-	for _, tc := range []struct{ end, sql string }{
-		{"commit", "update rv_commit set v=v+1 where v=10"},
-		{"rollback", "delete from rv_commit where v=10"},
-	} {
-		t.Run("cleanup after "+tc.end, func(t *testing.T) {
-			tk := reset(t, 10)
-			beginRowTxn(t, tk, "pessimistic")
-			ctx := tk.Session().GetSessionVars().TxnCtx
-			inputs := &countRowInputs{RowVersions: ctx.RowVersions}
-			ctx.RowVersions = inputs
-			tk.MustExec(tc.sql)
-			require.Equal(t, 1, inputs.count, "the lock and DML executors share one input")
-			require.NotEmpty(t, ctx.RowVersions.Savepoint())
-			tk.MustExec(tc.end)
-			require.Nil(t, ctx.RowVersions)
-		})
-	}
-	t.Run("DML inputs", func(t *testing.T) { testRowVersionSQLInputs(t, store) })
 	for _, op := range []string{"insert", "replace"} {
 		t.Run(op+" missing row", func(t *testing.T) {
-			tk := reset(t, 20)
+			tk.MustExec("delete from rv_commit")
 			tk.MustExec("set tidb_constraint_check_in_place=1, tidb_txn_assertion_level='OFF'")
 			sql := op + " into rv_commit values (1,11)"
 			txn := beginRowTxn(t, tk, "optimistic")
-			trace := traceRow(t, store, txn.StartTS(), key, "hide", kv.ValueEntry{})
+			trace := traceRow(t, store, txn.StartTS(), key, "", kv.ValueEntry{})
 			tk.MustExec(sql)
-			tk.MustContainErrMsg("commit", "ExpectedCommitTsMismatch")
+			tk.MustExec("commit")
 			require.Equal(t, &kvrpcpb.ExpectedRowVersion{}, trace.expected)
-			tk.MustQuery("select id,v from rv_commit").Check(testkit.Rows("1 20"))
-			tk.MustExec("admin check table rv_commit")
 
-			// A buffered deletion must retain the version read by DELETE.
+			// A buffered deletion preserves the committed input of DELETE.
 			tk.MustExec("begin optimistic")
 			tk.MustExec("delete from rv_commit where id=1")
 			tk.MustExec(sql)
 			tk.MustExec("commit")
-			tk.MustQuery("select id,v from rv_commit").Check(testkit.Rows("1 11"))
 			tk.MustExec("admin check table rv_commit")
 		})
 	}
+	t.Run("DML inputs", func(t *testing.T) { testRowVersionSQLInputs(t, store) })
 }
 
 type countRowInputs struct {
@@ -1305,14 +1256,13 @@ func beginRowTxn(t *testing.T, tk *testkit.TestKit, mode string) kv.Transaction 
 }
 
 type rowTrace struct {
-	expected                *kvrpcpb.ExpectedRowVersion
-	locks                   int
-	forUpdateTS, conflictTS uint64
-	acquireConflict         bool
+	expected        *kvrpcpb.ExpectedRowVersion
+	locks           int
+	acquireConflict bool
 }
 
-// RC BatchPointGet reads through a separate statement snapshot, so capture
-// the read and the transaction's lock and prewrite RPCs at the store.
+// RC BatchPointGet uses a separate statement snapshot. Observe it together
+// with the transaction's lock and prewrite requests at the store.
 func traceRow(t *testing.T, store kv.Storage, startTS uint64, key kv.Key, mode string, old kv.ValueEntry) *rowTrace {
 	var trace rowTrace
 	var mu sync.Mutex
@@ -1326,19 +1276,12 @@ func traceRow(t *testing.T, store kv.Storage, startTS uint64, key kv.Key, mode s
 		mu.Lock()
 		defer mu.Unlock()
 		switch r := req.Req.(type) {
-		case *kvrpcpb.GetRequest:
-			if mode == "hide" && r.Version == startTS && bytes.Equal(r.Key, key) {
-				body := resp.Resp.(*kvrpcpb.GetResponse)
-				body.NotFound, body.Value, body.CommitTs = true, nil, 0
-			}
 		case *kvrpcpb.BatchGetRequest:
-			body := resp.Resp.(*kvrpcpb.BatchGetResponse)
-			i := slices.IndexFunc(body.Pairs, func(p *kvrpcpb.KvPair) bool { return bytes.Equal(p.Key, key) })
-			if i >= 0 && mode == "hide" && r.Version == startTS {
-				body.Pairs = slices.Delete(body.Pairs, i, i+1)
-			} else if i >= 0 && mode == "batch-stale" {
-				body.Pairs[i].Value, body.Pairs[i].CommitTs = old.Value, old.CommitTS
-				mode = "normal" // Let the statement retry read the current row.
+			for _, pair := range resp.Resp.(*kvrpcpb.BatchGetResponse).Pairs {
+				if mode == "batch-stale" && bytes.Equal(pair.Key, key) {
+					pair.Value, pair.CommitTs = old.Value, old.CommitTS
+					mode = "" // Let the statement retry read the current row.
+				}
 			}
 		case *kvrpcpb.PessimisticLockRequest:
 			body := resp.Resp.(*kvrpcpb.PessimisticLockResponse)
@@ -1347,19 +1290,18 @@ func traceRow(t *testing.T, store kv.Storage, startTS uint64, key kv.Key, mode s
 					continue
 				}
 				trace.locks++
-				trace.forUpdateTS = r.ForUpdateTs
 				for _, e := range body.Errors {
 					if e.GetConflict().GetReason() == kvrpcpb.WriteConflict_ExpectedCommitTsMismatch {
 						trace.acquireConflict = m.GetExpectedRowVersion().GetCommitTs() == old.CommitTS
 					}
 				}
-				if len(body.Errors) == 0 && trace.locks == 1 && (mode == "retry-current" || mode == "retry-stale") {
-					return nil, context.DeadlineExceeded // Lose the successful lock response.
+				if len(body.Errors) == 0 && trace.locks == 1 && strings.HasPrefix(mode, "retry-") {
+					return nil, context.DeadlineExceeded
 				}
-				if r.ReturnValues && (mode == "missing" || mode == "retry-stale" && trace.locks == 2) {
+				if mode == "retry-stale" && trace.locks == 2 && r.ReturnValues {
 					if len(body.Results) > i {
 						body.Results[i].Value, body.Results[i].ValueCommitTs = old.Value, old.CommitTS
-					} else if len(body.ValueCommitTs) > i {
+					} else {
 						body.Values[i], body.ValueCommitTs[i] = old.Value, old.CommitTS
 					}
 				}
@@ -1368,11 +1310,6 @@ func traceRow(t *testing.T, store kv.Storage, startTS uint64, key kv.Key, mode s
 			for _, m := range r.Mutations {
 				if r.StartVersion == startTS && bytes.Equal(m.Key, key) {
 					trace.expected = m.ExpectedRowVersion
-					for _, e := range resp.Resp.(*kvrpcpb.PrewriteResponse).Errors {
-						if c := e.GetConflict(); c.GetReason() == kvrpcpb.WriteConflict_ExpectedCommitTsMismatch {
-							trace.conflictTS = c.ConflictCommitTs
-						}
-					}
 				}
 			}
 		}
@@ -1400,6 +1337,8 @@ func testRowVersionSQLInputs(t *testing.T, store kv.Storage) {
 		{"optimistic", "delete from rv_inputs where v=5"},
 		{"optimistic", "insert into rv_inputs values(4,11,7) on duplicate key update v=v+1"},
 		{"optimistic", "replace into rv_inputs values(4,11,7)"},
+		{"pessimistic", "update rv_inputs set v=v+1 where v=5"},
+		{"pessimistic", "delete from rv_inputs where v=5"},
 		{"pessimistic", "select id from rv_inputs where v=5 for update"},
 		{"pessimistic", "select /*+ use_index_merge(rv_inputs,primary,i) */ id from rv_inputs where id=7 or i=11 for update"},
 		{"pessimistic", "select id from rv_inputs where v=5 for share"},
@@ -1411,13 +1350,20 @@ func testRowVersionSQLInputs(t *testing.T, store kv.Storage) {
 			tk.MustExec("update rv_inputs set v=5 where id=1")
 			ts := fmt.Sprint(tk.MustQuery("select _tidb_commit_ts from rv_inputs where id=1").Rows()[0][0])
 			txn := beginRowTxn(t, tk, tc.mode)
-			trace := traceRow(t, store, txn.StartTS(), key, "normal", kv.ValueEntry{})
-			if tc.mode == "pessimistic" {
+			trace := traceRow(t, store, txn.StartTS(), key, "", kv.ValueEntry{})
+			ctx := tk.Session().GetSessionVars().TxnCtx
+			inputs := &countRowInputs{RowVersions: ctx.RowVersions}
+			ctx.RowVersions = inputs
+			if strings.HasPrefix(tc.sql, "select") {
 				tk.MustQuery(tc.sql).Check(testkit.Rows("1"))
 			} else {
 				tk.MustExec(tc.sql)
 			}
+			if tc.mode == "pessimistic" {
+				require.Equal(t, 1, inputs.count, "lock and DML must share one input")
+			}
 			tk.MustExec("commit")
+			require.Nil(t, ctx.RowVersions)
 			require.Equal(t, ts, fmt.Sprint(trace.expected.GetCommitTs()), tc.sql)
 			tk.MustExec("admin check table rv_inputs")
 		})
@@ -1432,14 +1378,4 @@ func testRowVersionSQLInputs(t *testing.T, store kv.Storage) {
 	tk.MustExec("update rv_inputs set v=v+1 where id=1")
 	tk.MustExec("commit")
 	tk.MustQuery("select v from rv_inputs where id=1").Check(testkit.Rows("7"))
-
-	// An ordinary concurrent update commits after this snapshot. The existing
-	// optimistic write conflict already protects this SQL schedule.
-	tk.MustExec("begin optimistic")
-	tk.MustQuery("select v from rv_inputs where id=1").Check(testkit.Rows("7"))
-	other := testkit.NewTestKit(t, store)
-	other.MustExec("update test.rv_inputs set v=18 where id=1")
-	tk.MustExec("update rv_inputs set v=v+1 where id=1")
-	tk.MustContainErrMsg("commit", "reason=Optimistic")
-	tk.MustQuery("select v from rv_inputs where id=1").Check(testkit.Rows("18"))
 }

@@ -241,7 +241,7 @@ func (txn *tikvTxn) SetOption(opt int, val any) {
 	switch opt {
 	case kv.ExpectedRowVersions:
 		txn.rowVersions = val.(*RowVersions)
-		txn.SetRowVersions(&txn.rowVersions.RowVersions)
+		txn.SetRowVersions(&txn.rowVersions.RowVersions, tablecodec.IsRecordKey)
 	case kv.SchemaChecker:
 		txn.SetSchemaLeaseChecker(val.(tikv.SchemaLeaseChecker))
 	case kv.IsolationLevel:
@@ -487,9 +487,6 @@ func (txn *tikvTxn) assertCommitterNotWorking() {
 
 // TiDBKVFilter is the filter specific to TiDB to filter out KV pairs that needn't be committed.
 type TiDBKVFilter struct{}
-
-// IsRowKey limits lock history to table records, including absent rows.
-func (TiDBKVFilter) IsRowKey(key []byte) bool { return tablecodec.IsRecordKey(key) }
 
 // IsUnnecessaryKeyValue defines which kinds of KV pairs from TiDB needn't be committed.
 func (f TiDBKVFilter) IsUnnecessaryKeyValue(key, value []byte, flags tikvstore.KeyFlags) (bool, error) {
