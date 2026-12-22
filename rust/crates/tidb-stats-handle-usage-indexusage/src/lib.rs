@@ -107,7 +107,8 @@ pub fn new_sample(
     }
 }
 
-type IndexUsage = HashMap<GlobalIndexId, Sample>;
+/// Updated on every index read: foldhash, not SipHash.
+type IndexUsage = HashMap<GlobalIndexId, Sample, foldhash::fast::RandomState>;
 
 fn index_usage_pool() -> &'static Mutex<Vec<IndexUsage>> {
     static POOL: OnceLock<Mutex<Vec<IndexUsage>>> = OnceLock::new();
@@ -267,7 +268,7 @@ impl SessionIndexUsageCollector {
 
 /// Go `StmtIndexUsageCollector`.
 pub struct StmtIndexUsageCollector {
-    recorded_index: Mutex<HashSet<GlobalIndexId>>,
+    recorded_index: Mutex<HashSet<GlobalIndexId, foldhash::fast::RandomState>>,
     session_collector: Arc<Mutex<SessionIndexUsageCollector>>,
 }
 
@@ -275,7 +276,7 @@ impl StmtIndexUsageCollector {
     /// Go `NewStmtIndexUsageCollector`.
     pub fn new(session_collector: Arc<Mutex<SessionIndexUsageCollector>>) -> Self {
         Self {
-            recorded_index: Mutex::new(HashSet::new()),
+            recorded_index: Mutex::new(HashSet::default()),
             session_collector,
         }
     }

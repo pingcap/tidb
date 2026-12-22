@@ -15770,6 +15770,7 @@ name = "tidb-stats-handle-usage-indexusage"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "foldhash 0.2.0",
  "tidb-allocator-stats",
  "tidb-cgroup",
  "tidb-dev-unify",
