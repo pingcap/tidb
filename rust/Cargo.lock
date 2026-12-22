@@ -10111,6 +10111,7 @@ dependencies = [
  "tidb-unistore",
  "tidb-util",
  "tidb-variable",
+ "tidb-zeropool",
 ]
 
 [[package]]
