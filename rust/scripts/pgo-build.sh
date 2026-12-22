@@ -25,9 +25,14 @@ profdata_tool() {
   rustup component add llvm-tools-preview >/dev/null 2>&1 || true
   echo "$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-profdata"
 }
-build() { # TARGET_DIR RUSTFLAGS
-  RUSTFLAGS="${RUSTFLAGS:-} $2" CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
-    cargo build --release --locked --target-dir "$1" -p tidb-server --bin tidb-server
+build() { # TARGET_DIR FLAG
+  # The flag joins .cargo/config.toml's rustflags (frame pointers, which the CPU
+  # profiler walks, and the parallel frontend) as one more `cfg(all())` table, which
+  # cargo merges with them; a RUSTFLAGS variable would replace them all instead.
+  [ -z "${RUSTFLAGS:-}" ] || { echo "unset RUSTFLAGS: it replaces the configured rustflags" >&2; exit 2; }
+  CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release --locked \
+    --config "target.'cfg(all())'.rustflags = [\"$2\"]" \
+    --target-dir "$1" -p tidb-server --bin tidb-server
   echo "built $1/release/tidb-server ($toolchain)"
 }
 case "${1:-}" in
