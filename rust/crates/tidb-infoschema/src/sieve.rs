@@ -109,7 +109,8 @@ struct Entry<K, V> {
 
 #[derive(Debug)]
 struct State<K, V> {
-    items: HashMap<K, Entry<K, V>>,
+    /// Looked up on every table read by name: foldhash, not SipHash.
+    items: HashMap<K, Entry<K, V>, foldhash::quality::RandomState>,
     head: Option<K>,
     tail: Option<K>,
     hand: Option<K>,
@@ -139,7 +140,7 @@ impl<K: Clone + Eq + Hash, V: Clone> Sieve<K, V> {
     /// Go `newSieve`.
     pub fn new(capacity: u64) -> Self {
         Self(tidb_goruntime::sync::ShardedRwLock::new(State {
-            items: HashMap::new(),
+            items: HashMap::default(),
             head: None,
             tail: None,
             hand: None,
