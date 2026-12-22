@@ -346,14 +346,15 @@ fn update_schema_if_necessary(
             false,
         ));
     };
-    let new_info = new_table.meta();
-    let old_info = old_table.meta();
-    let (new_id, new_revision) = { let info = new_info.read(); (info.id, info.revision) };
-    let (old_id, old_revision) = { let info = old_info.read(); (info.id, info.revision) };
+    // Read in place: the tables are the images every session shares.
+    let (new_id, new_revision) = { let info = new_table.read_meta(); (info.id, info.revision) };
+    let (old_id, old_revision) = { let info = old_table.read_meta(); (info.id, info.revision) };
     if new_id == old_id && new_revision == old_revision {
         // The same table: Go's overlay would hold what the image holds.
         return Ok((new_id, domain_schema_ver, false));
     }
+    let new_info = new_table.meta();
+    let old_info = old_table.meta();
     let mut entry = entry;
     if new_revision != old_revision && !pessimistic_read_consistency {
         let old = old_info.read();

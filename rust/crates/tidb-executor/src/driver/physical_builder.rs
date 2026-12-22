@@ -199,14 +199,15 @@ impl DmlExec {
         if rows == 0 {
             return;
         }
+        // Walked in place: the indexes are the table's, which every session
+        // shares, and a handle cloned per index would count on their lines.
         let mut factor = 1_usize;
-        for index in table.indices.iter_deref() {
-            let index = index.read();
-            if index.is_columnar_index() || (table.is_common_handle && index.primary) {
-                continue;
+        let _ = table.indices.visit_deref(|_, index| {
+            if !(index.is_columnar_index() || (table.is_common_handle && index.primary)) {
+                factor += 1;
             }
-            factor += 1;
-        }
+            std::ops::ControlFlow::<()>::Continue(())
+        });
         write.lock().unwrap().cpu_work += rows as f64 * factor as f64;
     }
 

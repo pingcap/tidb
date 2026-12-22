@@ -599,12 +599,12 @@ fn rebuild_table_scan(
     // metadata, which every execute would otherwise copy whole.
     let table = scan
         .table
-        .clone()
+        .as_ref()
         .ok_or(PlanCacheRebuildError::InvalidMetadata {
             plan_id,
             detail: "table scan has no table",
-        })?;
-    let table = table.read();
+        })?
+        .read();
     bind_conditions(&mut scan.access_condition, context)?;
     let schema_columns = scan
         .base
