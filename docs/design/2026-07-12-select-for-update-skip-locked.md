@@ -332,7 +332,11 @@ unsafe-for-SBR warning.
 
 ### Compatibility Tests
 
-- Old-TiKV behavior: statement fails with a clear error (never waits silently).
+- Old-TiKV behavior: the version check rejects the statement before a lock request
+  is sent. With the check bypassed (mock RPC), the client-go backstop turns the
+  legacy-shaped response into an error; the old TiKV may have waited before
+  responding, which is why the backstop alone is not enough (see the downgrade
+  note above).
 - Interoperation with fair locking (other statements in the same txn), RC read
   consistency, plan cache (lock type is part of the plan), prepared statements.
 
