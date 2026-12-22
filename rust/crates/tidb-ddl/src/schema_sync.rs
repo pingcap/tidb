@@ -157,7 +157,9 @@ impl ConnPinSlot {
         }
     }
 
-    fn skipped_mdl_tables(&self) -> Vec<(i64, bool)> {
+    /// Go `GetSkippedMDLTableIDs` for this connection's live transaction.
+    #[must_use]
+    pub fn skipped_mdl_tables(&self) -> Vec<(i64, bool)> {
         let entry = self.lock();
         if entry.count == 0 {
             return Vec::new();

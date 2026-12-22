@@ -309,6 +309,7 @@ impl DomainSessions for Domain {
                     schema_pins: Arc::clone(&self.schema_pins),
                     connection_id,
                     catalog: std::sync::OnceLock::new(),
+                    pin_slot: std::sync::OnceLock::new(),
                 });
                 move |session, schema_version| NodeCommitHooks::boxed(&shared, schema_version, || session.shared_catalog())
             }),

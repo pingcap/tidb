@@ -661,6 +661,10 @@ pub(crate) struct NodeCommitShared {
     /// tables the transaction skipped MDL on are kept (fd418040e3b).
     pub(crate) schema_pins: Arc<tidb_ddl::schema_sync::SchemaPinRegistry>,
     pub(crate) connection_id: u64,
+    /// This connection's slot in `schema_pins`, kept once first read: a
+    /// commit and each autocommit read's end ask it, with no lookup in the
+    /// registry every connection shares.
+    pub(crate) pin_slot: std::sync::OnceLock<Arc<tidb_ddl::schema_sync::ConnPinSlot>>,
     /// The session's catalog (Go `GetTxnInfoSchema`'s owner), taken from the
     /// session at its first statement: a node session keeps one catalog for
     /// its life, so the statements' hooks share it instead of each cloning
@@ -730,7 +734,10 @@ impl CommitHooks for NodeCommitHooks {
     }
 
     fn skipped_mdl_tables(&self) -> Vec<(i64, bool)> {
-        self.shared.schema_pins.skipped_mdl_tables(self.shared.connection_id)
+        self.shared
+            .pin_slot
+            .get_or_init(|| self.shared.schema_pins.connection(self.shared.connection_id))
+            .skipped_mdl_tables()
     }
 
     fn binding_records_changed(&self, buffer: &MutationBuffer) -> bool {
