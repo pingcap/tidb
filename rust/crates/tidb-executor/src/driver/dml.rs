@@ -2395,12 +2395,13 @@ pub(crate) fn wrap_table_with_mlog_if_exists(
     let Some(TableEntry::Kv(kv)) = catalog.get_in(database, name) else {
         return Ok(None);
     };
-    let (mlog_id, partitioned, table_name, table_id) = {
+    // The name is copied only for the error that reports it: a table with
+    // no materialized view log (every write's case) allocates nothing.
+    let (mlog_id, partitioned, table_id) = {
         let meta = kv.read_meta();
         (
             meta.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id),
             meta.get_partition_info().is_some(),
-            meta.name.original().to_owned(),
             meta.id,
         )
     };
@@ -2413,6 +2414,7 @@ pub(crate) fn wrap_table_with_mlog_if_exists(
             .into());
     }
     let Some((_, mlog)) = catalog.table_by_id(mlog_id) else {
+        let table_name = kv.read_meta().name.original().to_owned();
         return Err(kv_write_error(tidb_table::tables::KvTableError::Encode(format!(
             "cannot get materialized view log table id={mlog_id} (base={table_name} id={table_id})"
         ))));
