@@ -29,7 +29,6 @@
 package format
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"slices"
@@ -298,8 +297,6 @@ type RestoreFlags uint64
 const (
 	RestoreStringSingleQuotes RestoreFlags = 1 << iota
 	RestoreStringDoubleQuotes
-	// Temporary shim removed in final commit of this series.
-	RestoreStringEscapeBackslash
 
 	RestoreKeyWordUppercase
 	RestoreKeyWordLowercase
@@ -620,30 +617,4 @@ func (c *CTERestorer) RestoreCTEFunc() func() {
 			c.CTENames = c.CTENames[:l]
 		}
 	}
-}
-
-// Temporary compatibility shims removed in the final commit of this series.
-var tempReplace = map[rune]string{
-	'\000': "\\0",
-	'\'':   "''",
-	'\n':   "\\n",
-	'\r':   "\\r",
-}
-
-// OutputFormat is temporarily retained until all callers migrate in subsequent commits.
-func OutputFormat(s string) string {
-	var buf bytes.Buffer
-	for _, old := range s {
-		if newVal, ok := tempReplace[old]; ok {
-			buf.WriteString(newVal)
-			continue
-		}
-		buf.WriteRune(old)
-	}
-	return buf.String()
-}
-
-// HasStringEscapeBackslashFlag is temporarily retained until all callers migrate in subsequent commits.
-func (rf RestoreFlags) HasStringEscapeBackslashFlag() bool {
-	return rf.has(RestoreStringEscapeBackslash)
 }

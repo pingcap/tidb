@@ -247,9 +247,3 @@ func MustFormatSQL(w *strings.Builder, sql string, args ...any) {
 		panic(err)
 	}
 }
-
-// EscapeString is temporarily retained until all callers migrate in subsequent commits.
-func EscapeString(s string) string {
-	quoted := format.QuoteString(s)
-	return quoted[1 : len(quoted)-1]
-}

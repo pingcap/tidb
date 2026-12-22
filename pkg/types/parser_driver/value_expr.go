@@ -361,8 +361,3 @@ func (n *ParamMarkerExpr) AcceptInPlace(v ast.InPlaceVisitor) bool {
 func (n *ParamMarkerExpr) SetOrder(order int) {
 	n.Order = order
 }
-
-// WrapInSingleQuotes is temporarily retained until all callers migrate in subsequent commits.
-func WrapInSingleQuotes(inStr string) string {
-	return format.QuoteString(inStr)
-}
