@@ -240,7 +240,11 @@ func indexColumnsLen(cols []*model.ColumnInfo, idxCols []*model.IndexColumn, col
 
 // checkIndexColumn will be run for all non-columnar indexes.
 func checkIndexColumn(col *model.ColumnInfo, indexColumnLen int, suppressTooLongKeyErr bool) error {
+<<<<<<< HEAD
 	if col.FieldType.GetType() == mysql.TypeNull || (col.GetFlen() == 0 && (types.IsTypeChar(col.FieldType.GetType()) || types.IsTypeVarchar(col.FieldType.GetType()))) {
+=======
+	if col.GetFlen() == 0 && (types.IsTypeChar(col.FieldType.GetType()) || types.IsTypeVarchar(col.FieldType.GetType())) {
+>>>>>>> 351445e66b3 (*: Support building FULLTEXT index (#60720))
 		if col.Hidden {
 			return errors.Trace(dbterror.ErrWrongKeyColumnFunctionalIndex.GenWithStackByArgs(col.GeneratedExprString))
 		}
@@ -561,6 +565,7 @@ func buildInvertedInfoWithCheck(indexPartSpecifications []*ast.IndexPartSpecific
 	return model.FieldTypeToInvertedIndexInfo(colInfo.FieldType, colInfo.ID), nil
 }
 
+<<<<<<< HEAD
 func checkFullTextSupportedInStarter() error {
 	if !deploymode.IsStarter() {
 		return dbterror.ErrUnsupportedAddColumnarIndex.FastGen("FULLTEXT index is only supported in starter deployment mode")
@@ -573,6 +578,10 @@ func buildFullTextInfoWithCheck(indexPartSpecifications []*ast.IndexPartSpecific
 	if err := checkFullTextSupportedInStarter(); err != nil {
 		return nil, err
 	}
+=======
+func buildFullTextInfoWithCheck(indexPartSpecifications []*ast.IndexPartSpecification, indexOption *ast.IndexOption,
+	tblInfo *model.TableInfo) (*model.FullTextIndexInfo, error) {
+>>>>>>> 351445e66b3 (*: Support building FULLTEXT index (#60720))
 	if len(indexPartSpecifications) != 1 {
 		return nil, dbterror.ErrUnsupportedAddColumnarIndex.FastGen("FULLTEXT index only support one column")
 	}

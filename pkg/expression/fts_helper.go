@@ -15,8 +15,11 @@
 package expression
 
 import (
+<<<<<<< HEAD
 	"slices"
 
+=======
+>>>>>>> 351445e66b3 (*: Support building FULLTEXT index (#60720))
 	"github.com/pingcap/tidb/pkg/parser/ast"
 )
 
@@ -34,8 +37,15 @@ func ContainsFullTextSearchFn(expr Expression) bool {
 		if x.FuncName.L == ast.FTSMatchWord {
 			return true
 		}
+<<<<<<< HEAD
 		if slices.ContainsFunc(x.GetArgs(), ContainsFullTextSearchFn) {
 			return true
+=======
+		for _, arg := range x.GetArgs() {
+			if ContainsFullTextSearchFn(arg) {
+				return true
+			}
+>>>>>>> 351445e66b3 (*: Support building FULLTEXT index (#60720))
 		}
 	}
 	return false

@@ -452,6 +452,7 @@ func scalarExprSupportedByFlash(ctx EvalContext, function *ScalarFunction) bool 
 		return true
 	case ast.FTSMatchWord:
 		return true
+<<<<<<< HEAD
 	case ast.FTSMysqlMatchAgainst:
 		// The tipb pushdown protocol (see distsql_builtin.go) does not
 		// serialize the FTS modifier; TiFlash defaults to natural-language
@@ -464,6 +465,8 @@ func scalarExprSupportedByFlash(ctx EvalContext, function *ScalarFunction) bool 
 		// path that builds an FTSMysqlMatchAgainst around the planner.
 		sig, ok := function.Function.(*builtinFtsMysqlMatchAgainstSig)
 		return ok && !sig.modifier.IsBooleanMode() && !sig.modifier.WithQueryExpansion()
+=======
+>>>>>>> 351445e66b3 (*: Support building FULLTEXT index (#60720))
 	case ast.Grouping: // grouping function for grouping sets identification.
 		return true
 	}

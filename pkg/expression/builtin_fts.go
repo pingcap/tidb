@@ -16,9 +16,12 @@ package expression
 
 import (
 	"github.com/pingcap/errors"
+<<<<<<< HEAD
 	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/expression/expropt"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+=======
+>>>>>>> 351445e66b3 (*: Support building FULLTEXT index (#60720))
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tipb/go-tipb"
@@ -26,23 +29,33 @@ import (
 
 var (
 	_ functionClass = &ftsMatchWordFunctionClass{}
+<<<<<<< HEAD
 	_ functionClass = &ftsMysqlMatchAgainstFunctionClass{}
+=======
+>>>>>>> 351445e66b3 (*: Support building FULLTEXT index (#60720))
 )
 
 var (
 	_ builtinFunc = &builtinFtsMatchWordSig{}
+<<<<<<< HEAD
 	_ builtinFunc = &builtinFtsMysqlMatchAgainstSig{}
+=======
+>>>>>>> 351445e66b3 (*: Support building FULLTEXT index (#60720))
 )
 
 type ftsMatchWordFunctionClass struct {
 	baseFunctionClass
+<<<<<<< HEAD
 	expropt.SessionVarsPropReader
+=======
+>>>>>>> 351445e66b3 (*: Support building FULLTEXT index (#60720))
 }
 
 type builtinFtsMatchWordSig struct {
 	baseBuiltinFunc
 }
 
+<<<<<<< HEAD
 type ftsMysqlMatchAgainstFunctionClass struct {
 	baseFunctionClass
 }
@@ -52,12 +65,15 @@ type builtinFtsMysqlMatchAgainstSig struct {
 	modifier ast.FulltextSearchModifier
 }
 
+=======
+>>>>>>> 351445e66b3 (*: Support building FULLTEXT index (#60720))
 func (b *builtinFtsMatchWordSig) Clone() builtinFunc {
 	newSig := &builtinFtsMatchWordSig{}
 	newSig.cloneFrom(&b.baseBuiltinFunc)
 	return newSig
 }
 
+<<<<<<< HEAD
 func (b *builtinFtsMysqlMatchAgainstSig) Clone() builtinFunc {
 	newSig := &builtinFtsMysqlMatchAgainstSig{}
 	newSig.cloneFrom(&b.baseBuiltinFunc)
@@ -80,13 +96,18 @@ func SetFTSMysqlMatchAgainstModifier(sf *ScalarFunction, modifier ast.FulltextSe
 	return nil
 }
 
+=======
+>>>>>>> 351445e66b3 (*: Support building FULLTEXT index (#60720))
 func (c *ftsMatchWordFunctionClass) getFunction(ctx BuildContext, args []Expression) (builtinFunc, error) {
 	if err := c.verifyArgs(args); err != nil {
 		return nil, err
 	}
+<<<<<<< HEAD
 	if !deploymode.IsStarter() {
 		return nil, ErrNotSupportedYet.GenWithStackByArgs("FTS_MATCH_WORD() is only supported in starter deployment mode")
 	}
+=======
+>>>>>>> 351445e66b3 (*: Support building FULLTEXT index (#60720))
 
 	argAgainst := args[0]
 	argAgainstConstant, ok := argAgainst.(*Constant)
@@ -112,12 +133,15 @@ func (c *ftsMatchWordFunctionClass) getFunction(ctx BuildContext, args []Express
 		return nil, err
 	}
 
+<<<<<<< HEAD
 	sessionVars, err := c.GetSessionVars(ctx.GetEvalCtx())
 	if err != nil {
 		return nil, err
 	}
 	sessionVars.StmtCtx.FTSFunctionIsUsed = true
 
+=======
+>>>>>>> 351445e66b3 (*: Support building FULLTEXT index (#60720))
 	sig := &builtinFtsMatchWordSig{bf}
 	sig.setPbCode(tipb.ScalarFuncSig_FTSMatchWord)
 	return sig, nil
@@ -127,6 +151,7 @@ func (b *builtinFtsMatchWordSig) evalReal(ctx EvalContext, row chunk.Row) (float
 	// Reject executing match against in TiDB side.
 	return 0, false, errors.Errorf("cannot use 'FTS_MATCH_WORD()' outside of fulltext index")
 }
+<<<<<<< HEAD
 
 func (c *ftsMysqlMatchAgainstFunctionClass) getFunction(ctx BuildContext, args []Expression) (builtinFunc, error) {
 	if err := c.verifyArgs(args); err != nil {
@@ -177,3 +202,5 @@ func (b *builtinFtsMysqlMatchAgainstSig) evalReal(ctx EvalContext, row chunk.Row
 	}
 	return 0, false, errors.Errorf("cannot use 'MATCH ... AGAINST' outside of fulltext index")
 }
+=======
+>>>>>>> 351445e66b3 (*: Support building FULLTEXT index (#60720))

@@ -66,7 +66,10 @@ go_library(
         "expression.go",
         "extension.go",
         "fts_helper.go",
+<<<<<<< HEAD
         "fts_to_like.go",
+=======
+>>>>>>> 351445e66b3 (*: Support building FULLTEXT index (#60720))
         "function_traits.go",
         "grouping_sets.go",
         "helper.go",

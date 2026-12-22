@@ -2248,8 +2248,15 @@ func checkIndexInModifiableColumns(columns []*model.ColumnInfo, idxInfo *model.I
 			// if the type is still prefixable and larger than old prefix length.
 			prefixLength = ic.Length
 		}
+<<<<<<< HEAD
 		if err := checkIndexColumn(col, prefixLength, false); err != nil {
 			return err
+=======
+		if columnarIndexType == model.ColumnarIndexTypeNA {
+			if err := checkIndexColumn(col, prefixLength, false); err != nil {
+				return err
+			}
+>>>>>>> 351445e66b3 (*: Support building FULLTEXT index (#60720))
 		}
 	}
 	return nil

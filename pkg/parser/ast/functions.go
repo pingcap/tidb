@@ -371,12 +371,17 @@ const (
 	VecFromText             = "vec_from_text"
 	VecAsText               = "vec_as_text"
 
+<<<<<<< HEAD
 	// embedding functions (TiDB extension)
 	EmbedText = "embed_text"
 
 	// FTS functions (tidb extension)
 	FTSMatchWord         = "fts_match_word"
 	FTSMysqlMatchAgainst = "match_against"
+=======
+	// FTS functions (tidb extension)
+	FTSMatchWord = "fts_match_word"
+>>>>>>> 351445e66b3 (*: Support building FULLTEXT index (#60720))
 
 	// TiDB internal function.
 	TiDBDecodeKey       = "tidb_decode_key"
