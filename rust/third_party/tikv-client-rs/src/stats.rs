@@ -1166,7 +1166,7 @@ struct RpcMetrics {
     commit: crate::metrics::ClientGoObserver,
     pessimistic_lock: crate::metrics::ClientGoObserver,
     other: arc_swap::ArcSwap<
-        std::collections::HashMap<(&'static str, bool, bool), crate::metrics::ClientGoObserver>,
+        crate::util::fx_hash::FxHashMap<(&'static str, bool, bool), crate::metrics::ClientGoObserver>,
     >,
 }
 
@@ -1182,7 +1182,7 @@ impl RpcMetrics {
             prewrite: common(crate::store::CommandType::Prewrite),
             commit: common(crate::store::CommandType::Commit),
             pessimistic_lock: common(crate::store::CommandType::PessimisticLock),
-            other: arc_swap::ArcSwap::from_pointee(std::collections::HashMap::new()),
+            other: arc_swap::ArcSwap::from_pointee(crate::util::fx_hash::FxHashMap::default()),
             vec,
             store,
             source,

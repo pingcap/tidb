@@ -3101,7 +3101,7 @@ impl BatchCommandsBuilder {
         limit: usize,
     ) -> (
         Option<BatchCommandGroup>,
-        HashMap<String, BatchCommandGroup>,
+        crate::util::fx_hash::FxHashMap<String, BatchCommandGroup>,
     ) {
         let mut normal_count = 0;
         let estimated = self.entries.len().min(limit.max(1));
@@ -3114,7 +3114,8 @@ impl BatchCommandsBuilder {
             },
             entries: Vec::with_capacity(estimated),
         };
-        let mut forwarded = HashMap::new();
+        // Built per batch: no random keys read, FxHash for the rare forward.
+        let mut forwarded = crate::util::fx_hash::FxHashMap::default();
         let selected_at = (!self.entries.is_empty()).then(Instant::now);
 
         while (normal_count < limit && !self.entries.is_empty()) || self.has_high_priority_task() {
