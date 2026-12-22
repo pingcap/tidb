@@ -73,6 +73,8 @@ const (
 	mscEdgeReleaseBeforeClaim
 	// DROP FOREIGN KEY fk must precede DROP INDEX ip so owner FK checks pass.
 	mscEdgeDropForeignKeyBeforeIndex
+	// Charset options retain statement order, and CONVERT TO follows column renames.
+	mscEdgeCharsetOrder
 )
 
 // An mscEdge orders sub-jobs from -> to. The owner advances them to their last
@@ -367,10 +369,13 @@ func (p *multiSchemaPlanner) buildGraph() error {
 	writers := make(map[mscObjKey]*mscNode)
 	claims := make(map[mscNameSlot]*mscNode)
 	releases := make(map[mscNameSlot]*mscNode)
-	var dropForeignKeys []int
+	var dropForeignKeys, renameColumns []int
 	for _, n := range p.nodes {
-		if n.spec.Tp == ast.AlterTableDropForeignKey {
+		switch n.spec.Tp {
+		case ast.AlterTableDropForeignKey:
 			dropForeignKeys = append(dropForeignKeys, n.id)
+		case ast.AlterTableRenameColumn:
+			renameColumns = append(renameColumns, n.id)
 		}
 		for _, key := range n.writes {
 			if writers[key] != nil {
@@ -388,7 +393,22 @@ func (p *multiSchemaPlanner) buildGraph() error {
 			releases[slot] = n
 		}
 	}
+	var prevCharset *mscNode
 	for _, n := range p.nodes {
+		if n.spec.Tp == ast.AlterTableOption && slices.ContainsFunc(n.spec.Options, func(opt *ast.TableOption) bool {
+			return opt.Tp == ast.TableOptionCharset || opt.Tp == ast.TableOptionCollate
+		}) {
+			if prevCharset != nil {
+				p.edges = append(p.edges, mscEdge{prevCharset.id, n.id, mscEdgeCharsetOrder})
+			}
+			prevCharset = n
+			// A rename publishes a column definition built with the old charset.
+			if NeedToOverwriteColCharset(n.spec.Options) {
+				for _, id := range renameColumns {
+					p.edges = append(p.edges, mscEdge{id, n.id, mscEdgeCharsetOrder})
+				}
+			}
+		}
 		// The atomic commit batch checks for remaining foreign keys when it starts dropping an index.
 		if n.spec.Tp == ast.AlterTableDropIndex || n.spec.Tp == ast.AlterTableDropPrimaryKey {
 			for _, id := range dropForeignKeys {
@@ -562,7 +582,7 @@ func (p *multiSchemaPlanner) checkCapabilities() error {
 	for _, edge := range p.edges {
 		from, to := p.nodes[edge.from].spec, p.nodes[edge.to].spec
 		switch edge.kind {
-		case mscEdgeDropForeignKeyBeforeIndex:
+		case mscEdgeDropForeignKeyBeforeIndex, mscEdgeCharsetOrder:
 			continue
 		case mscEdgeReleaseBeforeClaim:
 			slot := p.nodes[edge.to].nameClaims[0]
@@ -655,16 +675,9 @@ type mscReady []*mscNode
 func (r mscReady) Len() int { return len(r) }
 
 func (n *mscNode) sortPriority() int {
-	switch n.spec.Tp {
-	case ast.AlterTableRenameColumn:
+	if n.spec.Tp == ast.AlterTableRenameColumn {
 		// Consumers may merge with indexes still waiting for new columns.
 		return 1
-	case ast.AlterTableOption:
-		// A rename publishes a column definition built with the old charset.
-		// CONVERT TO must overwrite it after publication.
-		if NeedToOverwriteColCharset(n.spec.Options) {
-			return 2
-		}
 	}
 	return 0
 }
@@ -688,7 +701,7 @@ func (r *mscReady) Pop() any {
 }
 
 func (p *multiSchemaPlanner) topoSort() ([]*mscNode, error) {
-	if len(p.edges) == 0 && !slices.ContainsFunc(p.nodes, func(n *mscNode) bool { return n.sortPriority() != 0 }) {
+	if len(p.edges) == 0 {
 		return p.nodes, nil
 	}
 	inDegree := make([]int, len(p.nodes))
@@ -815,6 +828,13 @@ func (b *multiSchemaBuildCtx) collect(w *JobWrapper) error {
 		cp := col.Clone()
 		cp.ID, cp.Offset, cp.State = dst.ID, dst.Offset, model.StatePublic
 		t.Columns[dst.Offset] = cp
+	case model.ActionModifyColumn:
+		arg := w.JobArgs.(*model.ModifyColumnArgs)
+		if dst := model.FindColumnInfo(t.Columns, p.projectedColumnName(arg.OldColumnName).L); dst != nil {
+			cp := arg.Column.Clone()
+			cp.ID, cp.Offset, cp.State, cp.Name = dst.ID, dst.Offset, dst.State, dst.Name
+			t.Columns[dst.Offset] = cp
+		}
 	case model.ActionAddForeignKey:
 		t.ForeignKeys = append(t.ForeignKeys, w.JobArgs.(*model.AddForeignKeyArgs).FkInfo)
 	case model.ActionDropForeignKey:

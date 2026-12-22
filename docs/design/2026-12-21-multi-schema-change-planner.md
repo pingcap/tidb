@@ -55,7 +55,7 @@ ALTER TABLE specs
        2. buildGraph()        : conflict checks + directed dependency edges (DAG)
        3. checkCapabilities() : statement-level allow-list + edge-level gating
   -> multiSchemaPlanner.execute(...)
-       4. topoSort()          : Kahn sort with priorities for renames and charset conversion
+       4. topoSort()          : Kahn sort with lower priority for column renames
           multiSchemaBuildCtx : translate renamed names back to owner-visible names
           validate()          : unified column-limit, FK, and MV coverage checks
           mergeAddIndex()     : preserve ordering before dependent rename sub-jobs
@@ -74,12 +74,13 @@ Binding proceeds in three ordered passes aligned with MySQL semantics:
 
 ### Stage 2: Dependency Graph and Conflict Detection (`buildGraph`)
 
-From each node's read/write sets and name slot claims/releases, `buildGraph` detects write-write conflicts, duplicate name claims, and stale references to dropped/renamed names, and derives four kinds of directed edges:
+From each node's read/write sets and name slot claims/releases, `buildGraph` detects write-write conflicts, duplicate name claims, and stale references to dropped/renamed names, and derives five kinds of directed edges:
 
 - **`mscEdgeCreateBeforeUse` (`producer -> consumer`)**: A newly added column must run before any `AFTER`, secondary index, or nonclustered primary key that consumes it.
 - **`mscEdgeUseBeforeRename` (`consumer -> renamer`)**: Because the DDL owner backfills indexes before the atomic commit batch publishes a column rename, any index or `AFTER` referencing a renamed column must execute before `RENAME COLUMN`.
 - **`mscEdgeReleaseBeforeClaim` (`releaser -> claimer`)**: Captures reuse of a released name slot. Currently rejected in `checkCapabilities` and reserved for future atomic replacement primitives (such as nonclustered primary key or same-name secondary index replacement).
 - **`mscEdgeDropForeignKeyBeforeIndex` (`DROP FOREIGN KEY -> DROP INDEX`)** orders each foreign key drop before every index or primary key drop so the owner checks only the remaining constraints.
+- **`mscEdgeCharsetOrder`** chains charset and collation clauses in statement order so the last clause determines the table default. Every `RENAME COLUMN` also precedes each `CONVERT TO CHARACTER SET` because a rename publishes a definition built with the old charset.
 
 ### Stage 3: Capability Gating (`checkCapabilities`)
 
@@ -90,7 +91,8 @@ Capability checks are split into two granularities so unrelated clauses are not 
 
 ### Stage 4: Topological Compilation and Validation (`execute`)
 
-- **Topological sort (`topoSort`)** returns the original order directly when there are no edges and every node has ordinary priority. Otherwise, Kahn's algorithm uses `sortPriority` to choose among ready nodes, breaking ties by statement order. Ordinary clauses run first so indexes backfill using the original names. Column renames run next, followed by `CONVERT TO CHARACTER SET` so the conversion applies to the renamed column definitions. Default-only charset changes keep ordinary priority.
+- **Topological sort (`topoSort`)** returns the original order directly when there are no edges. Otherwise, Kahn's algorithm uses `sortPriority` to defer ready column renames behind other ready clauses so indexes can backfill using the original names. Statement order breaks ties.
+- **Column projection (`collect`)** applies the definition from each `ActionModifyColumn` to the projected table so later clauses see updated attributes such as nullability. The projected column keeps its ID, offset, state, and final name.
 - **Owner-name translation (`multiSchemaBuildCtx`)**: Translates projected column names back to pre-rename names using `resolvePreRenameColumn`, `resolvePreRenamePosition`, and `resolvePreRenameIndexParts` without mutating the original AST, and tracks newly added index names so anonymous expression indexes cannot collide.
 - **Order-preserving `mergeAddIndex`**: Merges multiple `ActionAddIndex` sub-jobs into a single backfill job; when a dependent `ActionModifyColumn` (`RENAME COLUMN`) follows, the merged job is placed before it rather than appended to the end.
 - **Submission-time validation (`validate`)**: Refreshes `projectedTable.Indices` against the latest `baseTable` at submission (pruning concurrently dropped indexes and syncing both `State` and `Invisible` for retained indexes), normalizes full-width char prefix lengths via `normalizeIndexColumnLength`, and validates column limits, foreign keys (including incoming parent-table FK projections), and materialized-view `MIN`/`MAX` covering indexes in one place.

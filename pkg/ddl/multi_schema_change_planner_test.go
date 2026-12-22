@@ -99,6 +99,21 @@ func TestMultiSchemaPlannerGraph(t *testing.T) {
 		&model.ColumnInfo{ID: 2, Name: ast.NewCIStr("c"), Offset: 1, State: model.StatePublic},
 		&model.ColumnInfo{ID: 3, Name: ast.NewCIStr("_V$_ix_0"), Offset: 2, State: model.StatePublic, Hidden: true},
 	)
+	for _, tc := range []struct{ sql, name string }{
+		{"modify column c int", "c"},
+		{"change column c x int", "x"},
+		{"rename column c to x", "x"},
+	} {
+		p := bind(tc.sql)
+		col := &model.ColumnInfo{Name: ast.NewCIStr("c"), Comment: "updated"}
+		args := &model.ModifyColumnArgs{OldColumnName: ast.NewCIStr("c"), Column: col}
+		w := NewJobWrapperWithArgs(&model.Job{Type: model.ActionModifyColumn}, args, false)
+		require.NoError(t, newMultiSchemaBuildCtx(p).collect(w))
+		want := orig.Columns[1].Clone()
+		want.Name, want.Comment = ast.NewCIStr(tc.name), "updated"
+		require.Equal(t, want, p.projectedTable.Columns[1], tc.sql)
+		require.NotSame(t, col, p.projectedTable.Columns[1])
+	}
 	for _, prefix := range []string{"drop column ", "drop column if exists "} {
 		require.Equal(t, orig.Columns, bind(prefix+"missing").projectedTable.Columns)
 		require.Nil(t, model.FindColumnInfo(bind(prefix+"c").projectedTable.Columns, "c"))

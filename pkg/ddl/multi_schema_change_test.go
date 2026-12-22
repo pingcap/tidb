@@ -1599,6 +1599,23 @@ func forEachMultiSchemaReorgMode(tk *testkit.TestKit, run func()) {
 }
 
 func TestMultiSchemaChangeColumnDependencies(t *testing.T) {
+	for _, tc := range []struct{ suffix, column string }{
+		{"", "a"},
+		{", rename column a to b", "b"},
+	} {
+		t.Run("charset option order "+tc.column, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+			tk.MustExec("use test")
+			tk.MustExec("create table t(a varchar(10)) charset utf8mb4 collate utf8mb4_bin")
+			tk.MustExec("alter table t convert to character set utf8mb4 collate utf8mb4_general_ci, " +
+				"default character set utf8mb4 collate utf8mb4_unicode_ci" + tc.suffix)
+			tk.MustQuery("select column_name, collation_name from information_schema.columns where table_schema='test' and table_name='t'").
+				Check(testkit.Rows(tc.column + " utf8mb4_general_ci"))
+			tk.MustQuery("select table_collation from information_schema.tables where table_schema='test' and table_name='t'").
+				Check(testkit.Rows("utf8mb4_unicode_ci"))
+		})
+	}
+
 	t.Run("rename after convert", func(t *testing.T) {
 		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
 		tk.MustExec("use test")
@@ -1739,6 +1756,18 @@ func TestMultiSchemaChangePrimaryKeyDependency(t *testing.T) {
 }
 
 func TestMultiSchemaChangeIndexDependencies(t *testing.T) {
+	t.Run("nullable unique index can become invisible", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		tk.MustExec("create table t(a int not null, unique index ua(a))")
+		tk.MustExec("alter table t modify column a int null, alter index ua invisible")
+		tk.MustQuery("select is_nullable from information_schema.columns where table_schema='test' and table_name='t' and column_name='a'").
+			Check(testkit.Rows("YES"))
+		tk.MustQuery("select is_visible from information_schema.statistics where table_schema='test' and table_name='t' and index_name='ua'").
+			Check(testkit.Rows("NO"))
+		tk.MustExec("admin check table t")
+	})
+
 	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
 	tk.MustExec("use test")
 	tk.MustExec("create table t(a int, index ia(a))")
