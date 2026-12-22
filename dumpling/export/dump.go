@@ -42,7 +42,6 @@ import (
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/codec"
-	"github.com/pingcap/tidb/pkg/util/collate"
 	pd "github.com/tikv/pd/client"
 	"github.com/tikv/pd/client/pkg/caller"
 	gatomic "go.uber.org/atomic"
@@ -69,7 +68,6 @@ type Dumper struct {
 	dbHandle *sql.DB
 
 	tidbPDClientForGC             pd.Client
-	newCollationEnabled           *bool
 	tidbUseKeyspaceGC             bool
 	tidbKeyspaceName              string
 	tidbKeyspaceID                uint32
@@ -704,13 +702,8 @@ func buildColumnProjection(
 		return columnProjection{}, nil
 	}
 
-	var projection columnProjection
-	if conf.ServerInfo.ServerType == version.ServerTypeTiDB && conf.ServerInfo.ServerVersion != nil &&
-		conf.ServerInfo.ServerVersion.Compare(*tableSampleVersion) >= 0 {
-		projection.pkCollations = make(map[string]string)
-	}
 	sourceColumns, needExplicitFields, err := getWritableColumnNames(
-		tctx, conn, dbName, table.Name, conf.includeStoredGeneratedColumns(), projection.pkCollations)
+		tctx, conn, dbName, table.Name, conf.includeStoredGeneratedColumns())
 	if err != nil {
 		return columnProjection{}, err
 	}
@@ -725,7 +718,9 @@ func buildColumnProjection(
 
 	sourceFields := columnNamesToSelectFields(sourceColumns)
 	selectedFields := columnNamesToSelectFields(selectedColumns)
-	projection.selectField = strings.Join(selectedFields, ",")
+	projection := columnProjection{
+		selectField: strings.Join(selectedFields, ","),
+	}
 	if !needExplicitFields && len(sourceColumns) == len(selectedColumns) && !conf.CompleteInsert {
 		projection.selectField = "*"
 	}
@@ -1193,11 +1188,7 @@ func (d *Dumper) concurrentDumpTiDBTables(tctx *tcontext.Context, conn *BaseConn
 	if d.conf.ServerInfo.ServerVersion.Compare(*tableSampleVersion) >= 0 {
 		tctx.L().Debug("dumping TiDB tables with TABLESAMPLE",
 			zap.String("database", db), zap.String("table", tbl))
-		var pkColTypes []string
-		handleColNames, pkColTypes, err = selectTiDBRowKeyFields(tctx, conn, meta, nil)
-		if err == nil {
-			handleVals, err = d.selectTiDBTableSample(tctx, conn, meta, handleColNames, pkColTypes)
-		}
+		handleColNames, handleVals, err = selectTiDBTableSample(tctx, conn, meta)
 	} else {
 		// for TiDB v3.0+, we can use table region decode in TiDB directly
 		tctx.L().Debug("dumping TiDB tables with TABLE REGIONS",
@@ -1232,7 +1223,7 @@ func (d *Dumper) concurrentDumpTiDBPartitionTablesWithTableSample(tctx *tcontext
 	for i, partition := range d.conf.Partitions {
 		tctx.L().Debug("dumping TiDB tables with TABLESAMPLE",
 			zap.String("database", db), zap.String("table", tbl), zap.String("partition", partition))
-		handleVals, err := d.selectTiDBTableSample(tctx, conn, meta, pkFields, pkColTypes, partition)
+		handleVals, err := selectTiDBTableSampleForPartition(tctx, conn, meta, pkFields, pkColTypes, partition)
 		if err != nil {
 			return err
 		}
@@ -1315,127 +1306,89 @@ func (d *Dumper) L() log.Logger {
 	return d.tctx.L()
 }
 
-type samplePrefixCollator struct {
-	collate.Collator
-	previous string
-}
-
-// samplePrefixCollators returns collators for key columns that can precede a range bound.
-func (d *Dumper) samplePrefixCollators(tctx *tcontext.Context, conn *BaseConn, pkFields []string, pkCollations map[string]string) ([]samplePrefixCollator, error) {
-	if len(pkFields) < 2 || len(pkCollations) == 0 {
-		return nil, nil
-	}
-	var collators []samplePrefixCollator
-	for i, field := range pkFields[:len(pkFields)-1] {
-		name := pkCollations[field]
-		if name == "" {
-			continue
-		}
-		if d.newCollationEnabled == nil {
-			// Probe the source once without requiring SELECT on mysql.tidb.
-			const query = "SELECT _utf8mb4'A' COLLATE utf8mb4_general_ci = _utf8mb4'a'"
-			var enabled bool
-			err := conn.QuerySQL(tctx, func(rows *sql.Rows) error {
-				return rows.Scan(&enabled)
-			}, func() {}, query)
-			if err != nil {
-				return nil, errors.Trace(err)
-			}
-			d.newCollationEnabled = &enabled
-		}
-		if !*d.newCollationEnabled {
-			return nil, nil
-		}
-		if _, err := collate.GetCollationByName(name); err != nil {
-			return nil, errors.Trace(err)
-		}
-		if collators == nil {
-			collators = make([]samplePrefixCollator, len(pkFields))
-		}
-		collators[i].Collator = collate.GetCollatorWithCollate(true, name)
-	}
-	return collators, nil
-}
-
-func (d *Dumper) selectTiDBTableSample(tctx *tcontext.Context, conn *BaseConn, meta TableMeta, pkFields, pkColTypes []string, partitions ...string) ([][]string, error) {
-	var pkCollations map[string]string
-	if tm, ok := meta.(*tableMeta); ok {
-		pkCollations = tm.pkCollations
-	}
-	collators, err := d.samplePrefixCollators(tctx, conn, pkFields, pkCollations)
+func selectTiDBTableSample(tctx *tcontext.Context, conn *BaseConn, meta TableMeta, partitions ...string) (pkFields []string, pkVals [][]string, err error) {
+	pkFields, pkColTypes, err := selectTiDBRowKeyFields(tctx, conn, meta, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, errors.Trace(err)
 	}
-	query := buildTiDBTableSampleQuery(pkFields, pkCollations, meta.DatabaseName(), meta.TableName(), partitions...)
-	pkValNum := len(pkFields)
-	var iter SQLRowIter
-	rowRec := MakeRowReceiver(pkColTypes)
-	pkKinds := columnKinds(pkColTypes)
-	var (
-		rawRow []sql.RawBytes
-		valBuf []byte
-	)
 
-	var pkVals [][]string
-	err = conn.QuerySQL(tctx, func(rows *sql.Rows) error {
-		if iter == nil {
-			iter = &rowIter{
-				rows: rows,
-				args: make([]any, pkValNum),
-			}
+	pkVals, err = selectTiDBTableSampleForPartition(tctx, conn, meta, pkFields, pkColTypes, partitions...)
+	return pkFields, pkVals, err
+}
+
+// Only text columns before the last key need collation-aware prefix comparisons.
+func sampleWeightColumns(pkColTypes []string) []int {
+	var cols []int
+	for i := 0; i+1 < len(pkColTypes); i++ {
+		switch strings.ToUpper(pkColTypes[i]) {
+		case "CHAR", "NCHAR", "VARCHAR", "NVARCHAR", "CHARACTER", "VAR_STRING",
+			"TEXT", "TINYTEXT", "MEDIUMTEXT", "LONGTEXT":
+			cols = append(cols, i)
 		}
-		if err := iter.Decode(rowRec); err != nil {
+	}
+	return cols
+}
+
+func selectTiDBTableSampleForPartition(tctx *tcontext.Context, conn *BaseConn, meta TableMeta, pkFields, pkColTypes []string, partitions ...string) ([][]string, error) {
+	weightCols := sampleWeightColumns(pkColTypes)
+	query := buildTiDBTableSampleQueryWithWeights(pkFields, weightCols, meta.DatabaseName(), meta.TableName(), partitions...)
+	pkKinds := columnKinds(pkColTypes)
+	rawRow := make([]sql.RawBytes, len(pkFields))
+	// Scan into strings so empty weights are valid, but unexpected NULLs fail the scan.
+	weights := make([]string, len(weightCols))
+	prevWeights := make([]string, len(weightCols))
+	args := make([]any, len(rawRow)+len(weights))
+	for i := range rawRow {
+		args[i] = &rawRow[i]
+	}
+	for i := range weights {
+		args[len(rawRow)+i] = &weights[i]
+	}
+
+	var valBuf []byte
+	var pkVals [][]string
+	err := conn.QuerySQL(tctx, func(rows *sql.Rows) error {
+		if err := rows.Scan(args...); err != nil {
 			return errors.Trace(err)
 		}
-		rawRow = rowRec.appendRawBytes(rawRow[:0])
-		pkValRow := make([]string, 0, pkValNum)
+		pkValRow := make([]string, len(rawRow))
 		for i, raw := range rawRow {
-			if collators != nil && collators[i].Collator != nil {
-				c := &collators[i]
-				value := string(raw)
-				// Reuse one literal so buildBetweenClause can constrain the remaining columns.
-				if len(pkVals) > 0 && c.Compare(c.previous, value) == 0 {
-					pkValRow = append(pkValRow, pkVals[len(pkVals)-1][i])
-					continue
-				}
-				c.previous = value
-			}
-			if pkCollations[pkFields[i]] != "" {
-				// An ASCII literal keeps the bound independent of the writer's client charset.
-				pkValRow = append(pkValRow, fmt.Sprintf("_utf8mb4 x'%x'", raw))
-				continue
-			}
 			valBuf = sqlfile.AppendValue(valBuf[:0], raw, raw == nil, pkKinds[i], true)
-			pkValRow = append(pkValRow, string(valBuf))
+			pkValRow[i] = string(valBuf)
 		}
+		// buildBetweenClause compares SQL literals. Reuse a literal only while the
+		// preceding key columns and this column's source collation weight agree.
+		if len(pkVals) > 0 {
+			prev := pkVals[len(pkVals)-1]
+			for j, col := range weightCols {
+				if weights[j] != prevWeights[j] || !slices.Equal(prev[:col], pkValRow[:col]) {
+					break
+				}
+				pkValRow[col] = prev[col]
+			}
+		}
+		copy(prevWeights, weights)
 		pkVals = append(pkVals, pkValRow)
 		return nil
 	}, func() {
-		if iter != nil {
-			_ = iter.Close()
-			iter = nil
-		}
-		rowRec = MakeRowReceiver(pkColTypes)
 		pkVals = pkVals[:0]
 	}, query)
-	if err == nil && iter != nil && iter.Error() != nil {
-		err = iter.Error()
-	}
-
 	return pkVals, err
 }
 
-func buildTiDBTableSampleQuery(pkFields []string, pkCollations map[string]string, dbName, tblName string, partitions ...string) string {
-	fields := make([]string, len(pkFields))
+func buildTiDBTableSampleQuery(pkFields []string, dbName, tblName string, partitions ...string) string {
+	return buildTiDBTableSampleQueryWithWeights(pkFields, nil, dbName, tblName, partitions...)
+}
+
+func buildTiDBTableSampleQueryWithWeights(pkFields []string, weightCols []int, dbName, tblName string, partitions ...string) string {
+	fields := make([]string, len(pkFields), len(pkFields)+len(weightCols))
 	for i, field := range pkFields {
 		fields[i] = fmt.Sprintf("`%s`", escapeString(field))
 	}
 	orderBy := strings.Join(fields, ",")
-	// Return UTF-8 bytes regardless of character_set_results, but sort by the original keys.
-	for i, field := range pkFields {
-		if pkCollations[field] != "" {
-			fields[i] = fmt.Sprintf("CAST(CONVERT(%s USING utf8mb4) AS BINARY)", fields[i])
-		}
+	// HEX transports TiDB's binary sort keys independently of character_set_results.
+	for _, col := range weightCols {
+		fields = append(fields, fmt.Sprintf("HEX(WEIGHT_STRING(%s))", fields[col]))
 	}
 	partitionClause := ""
 	if len(partitions) > 0 {
@@ -1652,7 +1605,6 @@ func dumpTableMeta(tctx *tcontext.Context, conf *Config, conn *BaseConn, db stri
 		table:            tbl,
 		colTypes:         projection.selectedTypes,
 		sourceColTypes:   projection.sourceTypes,
-		pkCollations:     projection.pkCollations,
 		selectedField:    projection.selectField,
 		hasImplicitRowID: hasImplicitRowID,
 		specCmts:         getSpecialComments(conf.ServerInfo.ServerType),
