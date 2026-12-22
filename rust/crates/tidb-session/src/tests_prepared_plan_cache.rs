@@ -3667,3 +3667,22 @@ fn a_prepared_statement_resolves_its_tables_again_after_ddl() {
     session.run("ALTER TABLE resolved_again ADD COLUMN w BIGINT DEFAULT 7").unwrap();
     assert_eq!(rows(&mut session), vec![vec![Datum::Int(1), Datum::Int(99), Datum::Int(7)]]);
 }
+
+/// BEGIN and COMMIT repeat on every transaction: their normalized text and
+/// digest (a pure function of the text) are computed once while they stay
+/// among the session's recent texts.
+#[test]
+fn repeated_transaction_control_texts_are_digested_once() {
+    let mut session = Session::new();
+    session.run("create table t (id int primary key, c int)").unwrap();
+    for _ in 0..2 {
+        session.run("begin").unwrap();
+        session.run("commit").unwrap();
+    }
+    tidb_sessmgr::STATEMENT_DIGEST_CALLS.with(|count| count.set(0));
+    for _ in 0..10 {
+        session.run("begin").unwrap();
+        session.run("commit").unwrap();
+    }
+    assert_eq!(tidb_sessmgr::STATEMENT_DIGEST_CALLS.with(|count| count.get()), 0);
+}
