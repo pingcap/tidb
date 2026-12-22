@@ -815,6 +815,26 @@ func (er *expressionRewriter) Enter(inNode ast.Node) bool {
 	return er.enterWithoutOnDuplicateMemo(inNode)
 }
 
+// checkAlternativePlanSafety runs before folding or scalar subquery evaluation
+// can hide a non-repeatable function behind a constant. Rebuilding even an
+// unrelated part of the query would rewrite the entire statement again.
+func (er *expressionRewriter) checkAlternativePlanSafety(node ast.Node) {
+	if er.planCtx == nil || er.planCtx.builder == nil || er.planCtx.builder.ctx == nil {
+		return
+	}
+	vars := er.planCtx.builder.ctx.GetSessionVars()
+	if !vars.EnableAlternativeLogicalPlans || vars.StmtCtx.SkipAlternativeLogicalPlans {
+		return
+	}
+	switch v := node.(type) {
+	case *ast.FuncCallExpr:
+		vars.StmtCtx.SkipAlternativeLogicalPlans = !expression.IsFunctionSafeToReuse(v.FnName.L)
+	case *ast.VariableExpr:
+		// Both reads and assignments depend on user variable state.
+		vars.StmtCtx.SkipAlternativeLogicalPlans = !v.IsSystem
+	}
+}
+
 func (er *expressionRewriter) enterWithoutOnDuplicateMemo(inNode ast.Node) bool {
 	enterWithPlanCtx := func(fn func(*exprRewriterPlanCtx) bool) bool {
 		planCtx, err := er.requirePlanCtx(inNode, "")
@@ -942,9 +962,11 @@ func (er *expressionRewriter) enterWithoutOnDuplicateMemo(inNode ast.Node) bool 
 	case *ast.VariableExpr:
 		er.asScalar = true
 		er.enterMaskingStateWrite(v, 1)
+		er.checkAlternativePlanSafety(v)
 	case *ast.FuncCallExpr:
 		er.asScalar = true
 		er.enterMaskingStateWrite(v, 1)
+		er.checkAlternativePlanSafety(v)
 		if _, ok := expression.DisableFoldFunctions[v.FnName.L]; ok {
 			er.disableFoldCounter++
 		}
@@ -1039,24 +1061,6 @@ func (er *expressionRewriter) inDirectMatchBooleanContext() bool {
 		}
 	}
 	return true
-}
-
-// matchHasLikeFallbackRescue reports whether matchAgainstToBuiltin is being
-// invoked in a position where the alt-rounds driver will discard the produced
-// plan and rebuild via the fts-like-fallback round. It is used by the modifier
-// guard in matchAgainstToBuiltin to allow native emission of a non-default
-// modifier when round 1's plan is destined for discard anyway. The rescue
-// conditions mirror the ones in matchAgainstToExpression that trigger
-// MarkNonViableFTSMatch — alternative logical plans enabled AND a direct
-// boolean predicate context.
-func (er *expressionRewriter) matchHasLikeFallbackRescue() bool {
-	if er.planCtx == nil || er.planCtx.builder == nil || er.planCtx.builder.ctx == nil {
-		return false
-	}
-	if !er.planCtx.builder.ctx.GetSessionVars().EnableAlternativeLogicalPlans {
-		return false
-	}
-	return er.inDirectMatchBooleanContext()
 }
 
 func (er *expressionRewriter) buildSemiApplyFromEqualSubq(np base.LogicalPlan, planCtx *exprRewriterPlanCtx, l, r expression.Expression, not, markNoDecorrelate bool) {
@@ -3335,18 +3339,6 @@ func (er *expressionRewriter) matchAgainstToExpression(v *ast.MatchAgainst) {
 		return
 	}
 
-	// Default behavior (Alt-disabled or Alt-enabled round 1) is to emit the
-	// native FTSMysqlMatchAgainst builtin. The alternative-rounds driver flips
-	// AlternativeLogicalPlanFTSLikeFallback to true and re-runs the build
-	// only when round 1 reported a direct-boolean-context MATCH that the
-	// native builtin cannot serve (no FTS index on a TiFlash replica /
-	// modifier not pushdown-supported). In that second pass the rewriter
-	// emits ILIKE for direct-boolean-context MATCH only — scoring contexts
-	// (SELECT field list / ORDER BY) and scalar predicate positions
-	// (IS NULL, comparisons, CASE, arithmetic) need the float relevance
-	// score, so they keep using the native builtin and will error at
-	// execution if no FTS index exists there.
-	//
 	// "Direct boolean context" requires that every ancestor up to the
 	// WHERE/HAVING/ON root is AND/OR/NOT/parens — see inDirectMatchBooleanContext.
 	// Limiting the LIKE rewrite to that subset preserves the 0/1-vs-float
@@ -3354,13 +3346,8 @@ func (er *expressionRewriter) matchAgainstToExpression(v *ast.MatchAgainst) {
 	// etc. would silently produce wrong rows if the LIKE rewrite's integer
 	// result were substituted for the native float score.
 	//
-	// Round 1 also has to record viability before committing to native: if
-	// any boolean-context MATCH is non-viable, the resulting plan would
-	// fail at execution. The rewriter records that on the planBuilder so the
-	// round driver can invalidate the plan and trigger the fallback round.
-	// Round 1 additionally records that a direct-boolean-context MATCH was
-	// seen so the driver runs the LIKE round for cost competition even when
-	// round 1's native plan is executable.
+	// Keep the first plan executable. A later expression, possibly in a
+	// view, may prevent the optimizer from rebuilding the statement.
 	useLikeFallback := false
 	if er.planCtx != nil && er.planCtx.builder != nil && er.planCtx.builder.ctx != nil {
 		sessVars := er.planCtx.builder.ctx.GetSessionVars()
@@ -3369,14 +3356,10 @@ func (er *expressionRewriter) matchAgainstToExpression(v *ast.MatchAgainst) {
 				// fts-like-fallback round: boolean-context MATCH rewrites to ILIKE.
 				useLikeFallback = true
 			} else if sessVars.EnableAlternativeLogicalPlans {
-				// Round 1 (native). Mark the build so the driver runs the LIKE
-				// round and cost-compares its plan against round 1's. If this
-				// MATCH cannot run natively, also mark the build as non-viable
-				// so the driver discards round 1's plan; the rewrite continues
-				// with the native builtin to keep round 1 internally consistent.
 				er.planCtx.builder.MarkPredicateMatch()
 				if !er.ftsNativeViable(v.Modifier, numCols, stackLen) {
 					er.planCtx.builder.MarkNonViableFTSMatch()
+					useLikeFallback = true
 				}
 			}
 		}
@@ -3476,16 +3459,9 @@ func tableHasPublicFTSIndexOnColumn(tblInfo *model.TableInfo, columnNameL string
 // builtin scalar function which can be pushed down to TiFlash for execution
 // against a fulltext index.
 func (er *expressionRewriter) matchAgainstToBuiltin(v *ast.MatchAgainst, numCols, stackLen int) {
-	// Reject non-default modifiers when native is the final plan. The tipb
-	// pushdown protocol (see expression/distsql_builtin.go for the explicit
-	// note) does not serialize the FTS modifier, so TiFlash would silently
-	// execute Boolean-mode / query-expansion searches as natural-language
-	// mode. Until the modifier rides through pushdown, refuse to emit
-	// native here unless the alt-rounds driver is expected to discard this
-	// emission and rebuild via the fts-like-fallback round (which handles
-	// Boolean mode correctly via ILIKE; query expansion still errors there
-	// with a specific message).
-	if !ftsModifierAllowsNativePushdown(v.Modifier) && !er.matchHasLikeFallbackRescue() {
+	// TiFlash would treat other modifiers as natural-language mode because
+	// the pushdown protocol does not carry the modifier.
+	if !ftsModifierAllowsNativePushdown(v.Modifier) {
 		er.err = expression.ErrNotSupportedYet.GenWithStackByArgs(
 			"MATCH...AGAINST with this modifier on the native FTS path (modifier is not carried through pushdown to TiFlash)")
 		return
@@ -3540,14 +3516,7 @@ func (er *expressionRewriter) matchAgainstToLike(v *ast.MatchAgainst, numCols, s
 		er.sctx.SetSkipPlanCache("MATCH...AGAINST LIKE fallback bakes a mutable search string into plan constants")
 	}
 
-	// Reject non-string matched columns before any value-based branch so the
-	// column-type error always wins. In current architecture round 1's
-	// matchAgainstToBuiltin → getFunction (builtin_fts.go) already rejects
-	// non-string columns before round 2 (this function) can run, but keep
-	// the check here too as defense in depth: the LIKE fallback's own NULL
-	// fast-path and strict-subset validator below should never accept a
-	// non-string column, regardless of any future code path that might
-	// reach this function around round 1.
+	// Check the column types before the NULL fast path and search string validation.
 	columns := make([]expression.Expression, numCols)
 	for i := range numCols {
 		col := er.ctxStack[stackLen-numCols-1+i]
