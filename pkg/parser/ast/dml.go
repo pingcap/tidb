@@ -974,20 +974,11 @@ type GroupByClause struct {
 	node
 	Items  []*ByItem
 	Rollup bool
-	// RollupStandardSyntax is set when Rollup was written as `GROUP BY ROLLUP (...)`
-	// instead of `GROUP BY ... WITH ROLLUP`. Both are semantically equivalent;
-	// it only makes Restore keep the original form.
-	RollupStandardSyntax bool
 }
 
 // Restore implements Node interface.
 func (n *GroupByClause) Restore(ctx *format.RestoreCtx) error {
-	standardRollup := n.Rollup && n.RollupStandardSyntax
 	ctx.WriteKeyWord("GROUP BY ")
-	if standardRollup {
-		ctx.WriteKeyWord("ROLLUP")
-		ctx.WritePlain("(")
-	}
 	for i, v := range n.Items {
 		if i != 0 {
 			ctx.WritePlain(",")
@@ -996,9 +987,7 @@ func (n *GroupByClause) Restore(ctx *format.RestoreCtx) error {
 			return errors.Annotatef(err, "An error occurred while restore GroupByClause.Items[%d]", i)
 		}
 	}
-	if standardRollup {
-		ctx.WritePlain(")")
-	} else if n.Rollup {
+	if n.Rollup {
 		ctx.WriteKeyWord(" WITH ROLLUP")
 	}
 	return nil

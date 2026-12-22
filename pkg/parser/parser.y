@@ -7828,6 +7828,8 @@ GroupByClause:
 	{
 		// MySQL 9.x standard syntax, equivalent to `GROUP BY ... WITH ROLLUP`.
 		// Like MySQL, the list takes no ASC/DESC and must be the whole GROUP BY.
+		// Like MySQL, it is restored as `WITH ROLLUP`, so the view definitions and
+		// bindings stored from it stay readable by TiDB versions without this syntax.
 		exprs := $5.([]ast.ExprNode)
 		items := make([]*ast.ByItem, 0, len(exprs))
 		for _, expr := range exprs {
@@ -7838,7 +7840,7 @@ GroupByClause:
 			}
 			items = append(items, &ast.ByItem{Expr: expr, NullOrder: true})
 		}
-		$$ = &ast.GroupByClause{Items: items, Rollup: true, RollupStandardSyntax: true}
+		$$ = &ast.GroupByClause{Items: items, Rollup: true}
 	}
 
 HavingClause:
