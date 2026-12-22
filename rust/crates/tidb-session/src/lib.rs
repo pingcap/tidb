@@ -4362,6 +4362,11 @@ impl Session {
         decision.read_only = false;
         decision.in_dml_stmt = false;
         decision.phases = None;
+        // Go `UsePipelinedDmlOrWarn` returns before any warning when bulk DML
+        // is off: no statement context is built for a plain BEGIN.
+        if !decision.bulk_dml_enabled {
+            return;
+        }
         let ctx = tidb_executor::stmt_ctx_build::ResetContextOfStmt::statement_context(self, false);
         if let Ok(catalog) = self.lock_catalog() {
             let _ = tidb_sessionctx::SessionTxnFuture::use_pipelined_dml_or_warn(&decision, &ctx, &*catalog);
