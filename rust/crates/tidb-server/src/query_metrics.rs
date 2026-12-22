@@ -21,7 +21,7 @@ use std::sync::LazyLock;
 
 tidb_goruntime::goroutine_local! {
     static COMMAND_FAILED: Cell<bool> = const { Cell::new(false) };
-    static GROUPS: RefCell<HashMap<String, Rc<GroupMetrics>>> = RefCell::default();
+    static GROUPS: RefCell<HashMap<String, Rc<GroupMetrics>, foldhash::fast::FixedState>> = RefCell::default();
     /// The resource group the CURRENT connection last ran a command in, on
     /// the worker serving that connection. Go `clientConn` moves
     /// `ConnGauge` between groups when a statement switches groups
@@ -45,7 +45,7 @@ static QUERIES: LazyLock<IntCounterVec> = LazyLock::new(|| {
 struct GroupMetrics {
     name: String,
     fast_counters: RefCell<[Option<(prometheus::IntCounter, prometheus::IntCounter)>; 32]>,
-    counters: RefCell<HashMap<u8, (prometheus::IntCounter, prometheus::IntCounter)>>,
+    counters: RefCell<HashMap<u8, (prometheus::IntCounter, prometheus::IntCounter), foldhash::fast::FixedState>>,
     durations: RefCell<Vec<(&'static str, tikv_client::metrics::ShardedHistogram)>>,
 }
 

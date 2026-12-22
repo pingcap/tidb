@@ -12973,6 +12973,7 @@ version = "0.0.0"
 dependencies = [
  "base64",
  "chrono",
+ "foldhash 0.2.0",
  "openssl",
  "serde",
  "serde_json",
@@ -13793,6 +13794,7 @@ dependencies = [
  "ctrlc",
  "difftest-result-tests",
  "flate2",
+ "foldhash 0.2.0",
  "futures",
  "hyper-util",
  "nix",
