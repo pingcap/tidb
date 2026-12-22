@@ -1537,7 +1537,8 @@ func TestPurgeMaterializedViewLogNextUnixSecondsOnlyUpdatesForInternalSQL(t *tes
 		mlogID,
 	)).Check(testkit.Rows(strconv.FormatInt(wantNextUnixSeconds, 10)))
 
-	info.PurgeNext = "CAST(DATE_ADD('2030-01-01', INTERVAL CAST('1\\2' AS UNSIGNED) DAY) AS DATETIME)"
+	// Persisted schedule expressions use canonical backslash escaping, so '1\2' under NO_BACKSLASH_ESCAPES is stored as '1\\2'.
+	info.PurgeNext = "CAST(DATE_ADD('2030-01-01', INTERVAL CAST('1\\\\2' AS UNSIGNED) DAY) AS DATETIME)"
 	info.PurgeScheduleSQLMode = mysql.ModeNoBackslashEscapes
 	tk.MustExec(fmt.Sprintf("update mysql.tidb_mlog_purge_info set NEXT_PURGE_UNIX_SECONDS = null where MLOG_ID = %d", mlogID))
 	mustExecMViewPurgeInternal(t, tk, "purge materialized view log on t_purge_internal_next")

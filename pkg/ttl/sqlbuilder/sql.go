@@ -29,7 +29,6 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/ttl/cache"
 	"github.com/pingcap/tidb/pkg/types"
-	"github.com/pingcap/tidb/pkg/util/sqlescape"
 )
 
 func writeHex(in io.Writer, d types.Datum) error {
@@ -49,7 +48,7 @@ func writeDatum(restoreCtx *format.RestoreCtx, d types.Datum, ft *types.FieldTyp
 		if mysql.HasBinaryFlag(ft.GetFlag()) {
 			return writeHex(restoreCtx.In, d)
 		}
-		_, err := fmt.Fprintf(restoreCtx.In, "'%s'", sqlescape.EscapeString(d.GetString()))
+		_, err := restoreCtx.In.WriteString(format.QuoteString(d.GetString()))
 		return err
 	}
 	expr := ast.NewValueExpr(d.GetValue(), ft.GetCharset(), ft.GetCollate())
@@ -133,7 +132,7 @@ func (b *SQLBuilder) writeSelectColumns(cols []*model.ColumnInfo) error {
 	}
 	if par := b.tbl.PartitionDef; par != nil {
 		b.restoreCtx.WritePlain(" PARTITION(")
-		b.restoreCtx.WriteName(par.Name.O)
+		b.sb.WriteString(format.QuoteIdent(par.Name.O))
 		b.restoreCtx.WritePlain(")")
 	}
 	b.state = writeSelOrDel
@@ -146,7 +145,7 @@ func (b *SQLBuilder) writeForceIndex(indexName string) error {
 		return errors.Errorf("invalid state for FORCE INDEX: %v", b.state)
 	}
 	b.restoreCtx.WritePlain(" FORCE INDEX(")
-	b.restoreCtx.WriteName(indexName)
+	b.sb.WriteString(format.QuoteIdent(indexName))
 	b.restoreCtx.WritePlain(")")
 	return nil
 }
@@ -170,7 +169,7 @@ func (b *SQLBuilder) WriteDelete() error {
 	}
 	if par := b.tbl.PartitionDef; par != nil {
 		b.restoreCtx.WritePlain(" PARTITION(")
-		b.restoreCtx.WriteName(par.Name.O)
+		b.sb.WriteString(format.QuoteIdent(par.Name.O))
 		b.restoreCtx.WritePlain(")")
 	}
 	b.state = writeSelOrDel
@@ -221,7 +220,7 @@ func (b *SQLBuilder) WriteExpireCondition(expire time.Time) error {
 		// the global time zone by the scan worker; write that wall-clock value as
 		// a DATETIME constant so executing this SQL in UTC does not shift it.
 		b.restoreCtx.WriteKeyWord("CAST(")
-		b.restoreCtx.WriteString(expire.Format(time.DateTime))
+		b.sb.WriteString(format.QuoteString(expire.Format(time.DateTime)))
 		b.restoreCtx.WriteKeyWord(" AS DATETIME)")
 	}
 	b.hasWriteExpireCond = true
@@ -291,7 +290,7 @@ func (b *SQLBuilder) writeTblName() error {
 }
 
 func (b *SQLBuilder) writeColName(col *model.ColumnInfo) {
-	b.restoreCtx.WriteName(col.Name.O)
+	b.sb.WriteString(format.QuoteIdent(col.Name.O))
 }
 
 func (b *SQLBuilder) writeColNames(cols []*model.ColumnInfo, writeBrackets bool) {

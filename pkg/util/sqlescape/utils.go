@@ -12,6 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Package sqlescape formats internal SQL statements from a printf-like template
+// and typed arguments (for example, when calling ExecRestrictedSQL or
+// ExecuteInternal).
+//
+// Placeholder %n formats a string identifier with format.QuoteIdent (always
+// backticks). Placeholder %? formats values by type, delegating string, JSON,
+// and []byte arguments to format.AppendQuotedString(..., true) (canonical
+// backslash escaping, matching internal sessions where NO_BACKSLASH_ESCAPES is
+// stripped). Do not wrap %n or %? in extra quotes, and do not splice raw SQL
+// expressions containing '%' into the template alongside arguments.
+//
+// For formatting a single raw token (or when ANSI_QUOTES or toggleable
+// NO_BACKSLASH_ESCAPES is required), use pkg/parser/format directly. For
+// formatting an AST node, use ast.Node.Restore.
 package sqlescape
 
 import (
@@ -23,75 +37,9 @@ import (
 	"time"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/util/hack"
 )
-
-func reserveBuffer(buf []byte, appendSize int) []byte {
-	newSize := len(buf) + appendSize
-	if cap(buf) < newSize {
-		newBuf := make([]byte, len(buf)*2+appendSize)
-		copy(newBuf, buf)
-		buf = newBuf
-	}
-	return buf[:newSize]
-}
-
-// escapeBytesBackslash will escape []byte into the buffer, with backslash.
-func escapeBytesBackslash(buf []byte, v []byte) []byte {
-	pos := len(buf)
-	buf = reserveBuffer(buf, len(v)*2)
-
-	for _, c := range v {
-		switch c {
-		case '\x00':
-			buf[pos] = '\\'
-			buf[pos+1] = '0'
-			pos += 2
-		case '\n':
-			buf[pos] = '\\'
-			buf[pos+1] = 'n'
-			pos += 2
-		case '\r':
-			buf[pos] = '\\'
-			buf[pos+1] = 'r'
-			pos += 2
-		case '\x1a':
-			buf[pos] = '\\'
-			buf[pos+1] = 'Z'
-			pos += 2
-		case '\'':
-			buf[pos] = '\\'
-			buf[pos+1] = '\''
-			pos += 2
-		case '"':
-			buf[pos] = '\\'
-			buf[pos+1] = '"'
-			pos += 2
-		case '\\':
-			buf[pos] = '\\'
-			buf[pos+1] = '\\'
-			pos += 2
-		default:
-			buf[pos] = c
-			pos++
-		}
-	}
-
-	return buf[:pos]
-}
-
-// EscapeString is used by session/bootstrap.go, which has some
-// dynamic query building cases not well handled by this package.
-// For normal usage, please use EscapeSQL instead!
-func EscapeString(s string) string {
-	buf := make([]byte, 0, len(s))
-	return string(escapeStringBackslash(buf, s))
-}
-
-// escapeStringBackslash will escape string into the buffer, with backslash.
-func escapeStringBackslash(buf []byte, v string) []byte {
-	return escapeBytesBackslash(buf, hack.Slice(v))
-}
 
 // escapeSQL is the internal impl of EscapeSQL and FormatSQL.
 func escapeSQL(sql string, args ...any) ([]byte, error) {
@@ -122,9 +70,7 @@ func escapeSQL(sql string, args ...any) ([]byte, error) {
 			if !ok {
 				return nil, errors.Errorf("expect a string identifier, got %v", arg)
 			}
-			buf = append(buf, '`')
-			buf = append(buf, strings.ReplaceAll(v, "`", "``")...)
-			buf = append(buf, '`')
+			buf = append(buf, format.QuoteIdent(v)...)
 			i++ // skip specifier
 		case '?':
 			if argPos >= len(args) {
@@ -172,16 +118,13 @@ func escapeSQL(sql string, args ...any) ([]byte, error) {
 						buf = append(buf, '\'')
 					}
 				case json.RawMessage:
-					buf = append(buf, '\'')
-					buf = escapeBytesBackslash(buf, v)
-					buf = append(buf, '\'')
+					buf = format.AppendQuotedString(buf, v, true)
 				case []byte:
 					if v == nil {
 						buf = append(buf, "NULL"...)
 					} else {
-						buf = append(buf, "_binary'"...)
-						buf = escapeBytesBackslash(buf, v)
-						buf = append(buf, '\'')
+						buf = append(buf, "_binary"...)
+						buf = format.AppendQuotedString(buf, v, true)
 					}
 				case string:
 					buf = appendSQLArgString(buf, v)
@@ -190,9 +133,7 @@ func escapeSQL(sql string, args ...any) ([]byte, error) {
 						if i > 0 {
 							buf = append(buf, ',')
 						}
-						buf = append(buf, '\'')
-						buf = escapeStringBackslash(buf, k)
-						buf = append(buf, '\'')
+						buf = format.AppendQuotedString(buf, hack.Slice(k), true)
 					}
 				case []float32:
 					for i, k := range v {
@@ -249,28 +190,33 @@ func appendSQLArgBool(buf []byte, v bool) []byte {
 }
 
 func appendSQLArgString(buf []byte, s string) []byte {
-	buf = append(buf, '\'')
-	buf = escapeStringBackslash(buf, s)
-	buf = append(buf, '\'')
-	return buf
+	return format.AppendQuotedString(buf, hack.Slice(s), true)
 }
 
-// EscapeSQL will escape input arguments into the sql string, doing necessary processing.
-// It works like printf() in c, there are following format specifiers:
-// 1. %?: automatic conversion by the type of arguments. E.g. []string -> ('s1','s2'..)
-// 2. %%: output %
-// 3. %n: for identifiers, for example ("use %n", db)
-// But it does not prevent you from doing:
-/*
-	EscapeSQL("select '%?", ";SQL injection!;") => "select '';SQL injection!;'".
-*/
-// It is still your responsibility to write safe SQL.
+// EscapeSQL formats typed arguments into a SQL template and returns the SQL
+// string or a formatting error. Use this for internal SQL when the template or
+// argument types are dynamic and formatting errors should be handled rather
+// than panicked on.
+//
+// Supported format specifiers:
+//  1. %?: automatic conversion by argument type (e.g. []string -> 's1','s2',
+//     string -> single-quoted literal with canonical backslash escaping).
+//  2. %%: literal '%'.
+//  3. %n: backtick-quoted SQL identifier (e.g. EscapeSQL("USE %n", db)).
+//
+// Do not wrap specifiers in quotes, and do not splice raw SQL expressions
+// containing '%' into the template alongside arguments:
+//
+//	EscapeSQL("select '%?", ";SQL injection!;") => "select '';SQL injection!;'".
+//
+// It is still the caller's responsibility to write safe SQL.
 func EscapeSQL(sql string, args ...any) (string, error) {
 	str, err := escapeSQL(sql, args...)
 	return string(str), err
 }
 
-// MustEscapeSQL is a helper around EscapeSQL. The error returned from escapeSQL can be avoided statically if you do not pass interface{}.
+// MustEscapeSQL is like EscapeSQL but panics on formatting errors. Use this
+// for static internal SQL templates with statically known argument types.
 func MustEscapeSQL(sql string, args ...any) string {
 	r, err := EscapeSQL(sql, args...)
 	if err != nil {
@@ -279,7 +225,9 @@ func MustEscapeSQL(sql string, args ...any) string {
 	return r
 }
 
-// FormatSQL is the io.Writer version of EscapeSQL. Please refer to EscapeSQL for details.
+// FormatSQL is the io.Writer variant of EscapeSQL. Use this when streaming or
+// writing a formatted internal SQL statement into an io.Writer and handling
+// formatting or write errors.
 func FormatSQL(w io.Writer, sql string, args ...any) error {
 	buf, err := escapeSQL(sql, args...)
 	if err != nil {
@@ -289,11 +237,19 @@ func FormatSQL(w io.Writer, sql string, args ...any) error {
 	return err
 }
 
-// MustFormatSQL is a helper around FormatSQL, like MustEscapeSQL. But it asks that the writer must be strings.Builder,
-// which will not return error when w.Write(...).
+// MustFormatSQL is like MustEscapeSQL for writing into a *strings.Builder
+// (whose Write never returns an error). Use this for static internal SQL
+// templates with statically known argument types when building SQL directly
+// into an existing strings.Builder.
 func MustFormatSQL(w *strings.Builder, sql string, args ...any) {
 	err := FormatSQL(w, sql, args...)
 	if err != nil {
 		panic(err)
 	}
+}
+
+// EscapeString is temporarily retained until all callers migrate in subsequent commits.
+func EscapeString(s string) string {
+	quoted := format.QuoteString(s)
+	return quoted[1 : len(quoted)-1]
 }

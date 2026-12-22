@@ -190,9 +190,9 @@ func TestTiFlashSystemTableQueryEscaping(t *testing.T) {
 	require.NoError(t, failpoint.Enable(fpName, fpExpr))
 	defer func() { require.NoError(t, failpoint.Disable(fpName)) }()
 
-	expectedSQL := `SELECT * FROM system.dt_tables WHERE tidb_database IN ('test\'\x1a or 1=1 -- ') AND tidb_table IN ('t\'\x1a or 1=1 -- ') LIMIT 0, 1024`
+	expectedSQL := `SELECT * FROM system.dt_tables WHERE tidb_database IN ('test''\x1a or 1=1 -- ') AND tidb_table IN ('t''\x1a or 1=1 -- ') LIMIT 0, 1024`
 	if keyspace.GetKeyspaceNameBySettings() != "" {
-		expectedSQL = fmt.Sprintf(`SELECT * FROM system.dt_tables WHERE keyspace_id=%d AND tidb_database IN ('test\'\x1a or 1=1 -- ') AND tidb_table IN ('t\'\x1a or 1=1 -- ') LIMIT 0, 1024`, systemKeyspaceID)
+		expectedSQL = fmt.Sprintf(`SELECT * FROM system.dt_tables WHERE keyspace_id=%d AND tidb_database IN ('test''\x1a or 1=1 -- ') AND tidb_table IN ('t''\x1a or 1=1 -- ') LIMIT 0, 1024`, systemKeyspaceID)
 	}
 	called := false
 	mocker := newGetTiFlashSystemTableRequestMocker(t)
