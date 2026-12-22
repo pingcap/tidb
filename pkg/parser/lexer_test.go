@@ -533,6 +533,9 @@ func TestSQLModeANSIQuotes(t *testing.T) {
 		{`'string''string'`, stringLit, "string'string"},
 		{`"identifier"'and'`, identifier, "identifier"},
 		{`'string'"identifier"`, stringLit, "string"},
+		{`"a\b"`, identifier, `a\b`},
+		{`"a\\b"`, identifier, `a\\b`},
+		{`"""\"`, identifier, `"\`},
 	}
 	scanner := NewScanner("")
 	scanner.SetSQLMode(mysql.ModeANSIQuotes)
