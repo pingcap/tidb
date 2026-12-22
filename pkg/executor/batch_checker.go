@@ -165,7 +165,8 @@ func getKeysNeedCheckOneRow(ctx sessionctx.Context, t table.Table, row []types.D
 	if len(writable) > publicLen {
 		// An explicit _tidb_rowid follows the public columns in row. Keep it
 		// separate from the non-public values AddRecord writes at those offsets.
-		probeRow = make([]types.Datum, len(writable))
+		// Writable columns retain metadata offsets across gaps left by dropping columns.
+		probeRow = make([]types.Datum, len(t.Meta().Columns))
 		copy(probeRow, row[:publicLen])
 		for _, col := range writable {
 			if col.State == model.StatePublic {

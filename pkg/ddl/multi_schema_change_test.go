@@ -1599,6 +1599,14 @@ func forEachMultiSchemaReorgMode(tk *testkit.TestKit, run func()) {
 }
 
 func TestMultiSchemaChangeColumnDependencies(t *testing.T) {
+	t.Run("rename after convert", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		tk.MustExec("create table t(a varchar(10) character set latin1)")
+		tk.MustExec("alter table t convert to character set utf8mb4, rename column a to b")
+		tk.MustQuery("select character_set_name from information_schema.columns where table_schema='test' and table_name='t' and column_name='b'").Check(testkit.Rows("utf8mb4"))
+	})
+
 	t.Run("convert after rename", func(t *testing.T) {
 		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
 		tk.MustExec("use test")
@@ -1809,6 +1817,9 @@ func TestMultiSchemaChangeDependencyErrors(t *testing.T) {
 	for _, extra := range []string{"add d int as (c+1)", "add index ie((c+1))", "add index ip(c) where a>0", "add index ih(c) using hypo"} {
 		tk.MustGetErrCode("alter table t add c int,"+extra, errno.ErrUnsupportedDDLOperation)
 	}
+	for _, action := range []string{"modify column b int", "change column b b2 int"} {
+		tk.MustGetErrCode("alter table t rename column a to a2, add index idx(a2), "+action+" after a", errno.ErrBadField)
+	}
 	tk.MustGetErrCode("alter table t add d int after c,add c int", errno.ErrBadField)
 	tk.MustGetErrCode("alter table t drop b,add c int after b,add index ic(c)", errno.ErrBadField)
 	tk.MustGetErrCode("alter table t rename column b to x,add index ix(x),add index ib(b)", errno.ErrKeyColumnDoesNotExits)
@@ -1857,9 +1868,9 @@ func cancelMultiSchemaBackfill(t *testing.T, store kv.Storage, tk *testkit.TestK
 func TestMultiSchemaChangeDependencyRollback(t *testing.T) {
 	t.Run("global index", testMultiSchemaGlobalIndexRollback)
 
-	for _, phase2 := range []bool{false, true} {
+	for _, cancelDuringCommit := range []bool{false, true} {
 		name := "invisible implicit primary key"
-		if phase2 {
+		if cancelDuringCommit {
 			name = "cancel staged column"
 		}
 		t.Run(name, func(t *testing.T) {
@@ -1870,7 +1881,7 @@ func TestMultiSchemaChangeDependencyRollback(t *testing.T) {
 			rows := tk.MustQuery("select tidb_table_id from information_schema.tables where table_schema='test' and table_name='t'").Rows()
 			id, err := strconv.ParseInt(rows[0][0].(string), 10, 64)
 			require.NoError(t, err)
-			if phase2 {
+			if cancelDuringCommit {
 				const fp = "github.com/pingcap/tidb/pkg/ddl/beforeBatchedMultiSchemaParentJobUpdate"
 				testfailpoint.EnableCall(t, fp, func(parent, proxy *model.Job) {
 					if proxy.Type == model.ActionAddColumn && parent.MultiSchemaInfo.SubJobs[proxy.MultiSchemaInfo.Seq].SchemaState == model.StateWriteReorganization {
@@ -1965,6 +1976,30 @@ func runMultiSchemaWithDML(t *testing.T, store kv.Storage, tk *testkit.TestKit, 
 }
 
 func TestMultiSchemaChangeDependencyDML(t *testing.T) {
+	t.Run("sparse writable columns", func(t *testing.T) {
+		store, dom := testkit.CreateMockStoreAndDomain(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t(id int primary key, a int, b int, c int)")
+		rows := tk.MustQuery("select tidb_table_id from information_schema.tables where table_schema='test' and table_name='t'").Rows()
+		id, err := strconv.ParseInt(rows[0][0].(string), 10, 64)
+		require.NoError(t, err)
+		tbl := testGetTable(t, dom, id)
+		cols := tbl.Meta().Columns
+		// Leave a gap before the write-only column in the duplicate probe row.
+		cols[2].State, cols[3].State = model.StateDeleteOnly, model.StateWriteOnly
+		resetColumns := tbl.(interface{ ResetColumnsCache() }).ResetColumnsCache
+		resetColumns()
+		defer func() {
+			cols[2].State, cols[3].State = model.StatePublic, model.StatePublic
+			resetColumns()
+		}()
+		tk.MustExec("insert ignore into t(id,a) values(1,10),(1,20)")
+		tk.MustExec("replace into t(id,a) values(2,30)")
+		tk.MustExec("insert into t(id,a) values(3,40) on duplicate key update a=50")
+		tk.MustQuery("select id,a from t order by id").Check(testkit.Rows("1 10", "2 30", "3 40"))
+	})
+
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -1979,7 +2014,7 @@ func TestMultiSchemaChangeDependencyDML(t *testing.T) {
 	other.MustExec("use test")
 	afterBackfill := func(t *testing.T, alter string, dml []string) {
 		t.Helper()
-		// Commit after backfill, before Phase 2 publishes the column and index together.
+		// Commit after backfill, before the atomic commit batch publishes the column and index together.
 		var once sync.Once
 		done := make(chan error, 1)
 		const fp = "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep"

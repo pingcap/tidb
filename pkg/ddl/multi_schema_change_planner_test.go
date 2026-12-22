@@ -195,7 +195,9 @@ func TestMultiSchemaPlannerRefreshedMView(t *testing.T) {
 			specs := alter.(*ast.AlterTableStmt).Specs
 			require.NoError(t, planner.prepare(specs))
 			arg := &model.IndexArg{IndexName: ast.NewCIStr("j"), IndexPartSpecifications: specs[1].Constraint.Keys}
+			arg.IndexOption = &ast.IndexOption{Global: true}
 			planner.projectIndex(arg, false)
+			require.True(t, planner.projectedTable.FindIndexByName("j").Global)
 			require.Equal(t, tc.wantLength, planner.projectedTable.FindIndexByName("j").Columns[0].Length)
 			err = planner.validate(info, is, nil, ast.NewCIStr("test"), tbl)
 			if tc.wantLength > 0 {

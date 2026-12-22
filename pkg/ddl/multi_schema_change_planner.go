@@ -389,7 +389,7 @@ func (p *multiSchemaPlanner) buildGraph() error {
 		}
 	}
 	for _, n := range p.nodes {
-		// Phase 2 checks for remaining foreign keys when it starts dropping an index.
+		// The atomic commit batch checks for remaining foreign keys when it starts dropping an index.
 		if n.spec.Tp == ast.AlterTableDropIndex || n.spec.Tp == ast.AlterTableDropPrimaryKey {
 			for _, id := range dropForeignKeys {
 				p.edges = append(p.edges, mscEdge{id, n.id, mscEdgeDropForeignKeyBeforeIndex})
@@ -428,7 +428,8 @@ func (p *multiSchemaPlanner) buildGraph() error {
 		}) {
 			return dbterror.ErrOperateSameColumn.GenWithStackByArgs(name.L)
 		}
-		if n.spec.Tp == ast.AlterTableAddColumns {
+		switch n.spec.Tp {
+		case ast.AlterTableAddColumns, ast.AlterTableModifyColumn, ast.AlterTableChangeColumn:
 			return infoschema.ErrColumnNotExists.GenWithStackByArgs(name, p.origTable.Name)
 		}
 		return dbterror.ErrKeyColumnDoesNotExits.GenWithStackByArgs(name)
@@ -687,7 +688,7 @@ func (r *mscReady) Pop() any {
 }
 
 func (p *multiSchemaPlanner) topoSort() ([]*mscNode, error) {
-	if len(p.edges) == 0 {
+	if len(p.edges) == 0 && !slices.ContainsFunc(p.nodes, func(n *mscNode) bool { return n.sortPriority() != 0 }) {
 		return p.nodes, nil
 	}
 	inDegree := make([]int, len(p.nodes))
@@ -839,7 +840,8 @@ func (p *multiSchemaPlanner) projectIndex(arg *model.IndexArg, primary bool) {
 		return
 	}
 	t := p.projectedTable
-	idx := &model.IndexInfo{Name: arg.IndexName, State: model.StatePublic, Unique: arg.Unique, Primary: primary, Global: arg.Global, ConditionExprString: arg.ConditionString}
+	idx := &model.IndexInfo{Name: arg.IndexName, State: model.StatePublic, Unique: arg.Unique, Primary: primary, ConditionExprString: arg.ConditionString}
+	idx.Global = arg.Global || (arg.IndexOption != nil && arg.IndexOption.Global)
 	idx.Invisible = arg.IndexOption != nil && arg.IndexOption.Visibility == ast.IndexVisibilityInvisible
 	for _, part := range arg.IndexPartSpecifications {
 		name := p.projectedColumnName(part.Column.Name)

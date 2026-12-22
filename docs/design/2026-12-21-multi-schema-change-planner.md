@@ -14,7 +14,7 @@
     * [Stage 1: Three-Step Binding and Target Projection (`bindSpecs`)](#stage-1-three-step-binding-and-target-projection-bindspecs)
     * [Stage 2: Dependency Graph and Conflict Detection (`buildGraph`)](#stage-2-dependency-graph-and-conflict-detection-buildgraph)
     * [Stage 3: Capability Gating (`checkCapabilities`)](#stage-3-capability-gating-checkcapabilities)
-    * [Stage 4: Two-Phase Compilation and Validation (`execute`)](#stage-4-two-phase-compilation-and-validation-execute)
+    * [Stage 4: Topological Compilation and Validation (`execute`)](#stage-4-topological-compilation-and-validation-execute)
     * [DDL Owner Execution and Atomic Publication](#ddl-owner-execution-and-atomic-publication)
 * [Supported Scope and Boundaries](#supported-scope-and-boundaries)
     * [Supported Dependencies](#supported-dependencies)
@@ -59,7 +59,7 @@ ALTER TABLE specs
           multiSchemaBuildCtx : translate renamed names back to owner-visible names
           validate()          : unified column-limit, FK, and MV coverage checks
           mergeAddIndex()     : preserve ordering before dependent rename sub-jobs
-  -> DDL Owner (Phase 1 backfill -> Phase 2 atomic publish -> Phase 3 drop cleanup)
+  -> DDL Owner (revertible staging -> atomic commit batch -> post-commit cleanup)
 ```
 
 ### Stage 1: Three-Step Binding and Target Projection (`bindSpecs`)
@@ -74,11 +74,12 @@ Binding proceeds in three ordered passes aligned with MySQL semantics:
 
 ### Stage 2: Dependency Graph and Conflict Detection (`buildGraph`)
 
-From each node's read/write sets and name slot claims/releases, `buildGraph` detects write-write conflicts, duplicate name claims, and stale references to dropped/renamed names, and derives three kinds of directed edges:
+From each node's read/write sets and name slot claims/releases, `buildGraph` detects write-write conflicts, duplicate name claims, and stale references to dropped/renamed names, and derives four kinds of directed edges:
 
 - **`mscEdgeCreateBeforeUse` (`producer -> consumer`)**: A newly added column must run before any `AFTER`, secondary index, or nonclustered primary key that consumes it.
-- **`mscEdgeUseBeforeRename` (`consumer -> renamer`)**: Because the DDL owner backfills indexes before Phase 2 publishes a column rename, any index or `AFTER` referencing a renamed column must execute before `RENAME COLUMN`.
+- **`mscEdgeUseBeforeRename` (`consumer -> renamer`)**: Because the DDL owner backfills indexes before the atomic commit batch publishes a column rename, any index or `AFTER` referencing a renamed column must execute before `RENAME COLUMN`.
 - **`mscEdgeReleaseBeforeClaim` (`releaser -> claimer`)**: Captures reuse of a released name slot. Currently rejected in `checkCapabilities` and reserved for future atomic replacement primitives (such as nonclustered primary key or same-name secondary index replacement).
+- **`mscEdgeDropForeignKeyBeforeIndex` (`DROP FOREIGN KEY -> DROP INDEX`)** orders each foreign key drop before every index or primary key drop so the owner checks only the remaining constraints.
 
 ### Stage 3: Capability Gating (`checkCapabilities`)
 
@@ -87,20 +88,20 @@ Capability checks are split into two granularities so unrelated clauses are not 
 - **Statement-level allow-list (`checkSpecCapability`)**: Rejects unsupported clauses before compilation (e.g., partition management, `TTL`, `PLACEMENT`, `USING HYPO`, masking policies, `AFFINITY_POLICY`, combined `READ WRITE` / `READ ONLY`), ensuring every allowed builder collects jobs exclusively through `e.submitOrCollect(bctx, ctx, w)` with zero standalone job escapes.
 - **Edge-level gating**: Validates only the endpoints of each dependency edge. Unrelated clauses (such as `MODIFY COLUMN u BIGINT` alongside `ADD COLUMN c INT, ADD INDEX ic(c)`) remain allowed.
 
-### Stage 4: Two-Phase Compilation and Validation (`execute`)
+### Stage 4: Topological Compilation and Validation (`execute`)
 
-- **Topological sort (`topoSort`)** preserves statement order when there are no edges. Otherwise, Kahn's algorithm uses `sortPriority` to choose among ready nodes, breaking ties by statement order. Ordinary clauses run first so indexes backfill using the original names. Column renames run next, followed by `CONVERT TO CHARACTER SET` so the conversion applies to the renamed column definitions. Default-only charset changes keep ordinary priority.
+- **Topological sort (`topoSort`)** returns the original order directly when there are no edges and every node has ordinary priority. Otherwise, Kahn's algorithm uses `sortPriority` to choose among ready nodes, breaking ties by statement order. Ordinary clauses run first so indexes backfill using the original names. Column renames run next, followed by `CONVERT TO CHARACTER SET` so the conversion applies to the renamed column definitions. Default-only charset changes keep ordinary priority.
 - **Owner-name translation (`multiSchemaBuildCtx`)**: Translates projected column names back to pre-rename names using `resolvePreRenameColumn`, `resolvePreRenamePosition`, and `resolvePreRenameIndexParts` without mutating the original AST, and tracks newly added index names so anonymous expression indexes cannot collide.
 - **Order-preserving `mergeAddIndex`**: Merges multiple `ActionAddIndex` sub-jobs into a single backfill job; when a dependent `ActionModifyColumn` (`RENAME COLUMN`) follows, the merged job is placed before it rather than appended to the end.
 - **Submission-time validation (`validate`)**: Refreshes `projectedTable.Indices` against the latest `baseTable` at submission (pruning concurrently dropped indexes and syncing both `State` and `Invisible` for retained indexes), normalizes full-width char prefix lengths via `normalizeIndexColumnLength`, and validates column limits, foreign keys (including incoming parent-table FK projections), and materialized-view `MIN`/`MAX` covering indexes in one place.
 
 ### DDL Owner Execution and Atomic Publication
 
-The DDL owner state machine requires only minimal targeted updates and zero persisted format changes:
+The owner executes the ordered sub-jobs in three stages without changing the persisted job format.
 
-- **Phase 1 (Backfill)**: New columns advance to `StateWriteReorganization`, then dependent indexes/PKs backfill using pre-rename column names. `checkPKColumns` accepts `StateWriteReorganization` columns that are explicitly declared `NOT NULL`. `moveAndUpdateHiddenColumnsToPublic` only transitions non-public hidden expression columns to `StatePublic`, preventing an added ordinary column in a mixed expression index from becoming `StatePublic` early. Any failure or cancellation rolls back sub-jobs in reverse order.
-- **Phase 2 (Atomic Publish)**: Transitions all new columns, indexes, and `RENAME COLUMN` sub-jobs to `StatePublic` in a single KV transaction. `adjustTableInfoAfterModifyColumn` copies the latest key flags, including `NotNullFlag` for primary keys, and refreshes index column names.
-- **Phase 3 (Drop Cleanup)**: Advances `DROP` sub-jobs to `StateNone`.
+- **Revertible staging** advances new columns to `StateWriteReorganization`, then dependent indexes/PKs backfill using pre-rename column names. `checkPKColumns` accepts `StateWriteReorganization` columns that are explicitly declared `NOT NULL`. `moveAndUpdateHiddenColumnsToPublic` only transitions non-public hidden expression columns to `StatePublic`, preventing an added ordinary column in a mixed expression index from becoming `StatePublic` early. `onCreateForeignKey` stages foreign keys at `StateWriteReorganization` and identifies each by name at publication. On cancellation, `cancelAddForeignKey` lets reverse-order rollback remove a staged foreign key before its supporting index. `discardRevertibleSubJobFailure` discards failed step writes while preserving rollback decisions and the snapshot reset needed to retry a missing reorganization handle.
+- **The atomic commit batch** transitions all new columns, indexes, and `RENAME COLUMN` sub-jobs to `StatePublic` in a single KV transaction. `adjustTableInfoAfterModifyColumn` copies the latest key flags, including `NotNullFlag` for primary keys, and refreshes index column names. `dropForeignKey` defers removal until this batch. When an index drop starts, `checkDropIndex` verifies that remaining foreign keys still have supporting indexes.
+- **Post-commit cleanup** advances `DROP` sub-jobs to `StateNone`. `onDropIndex` records each dropped index’s `IsGlobal` flag so delete-range GC targets the correct key space.
 
 ## Supported Scope and Boundaries
 
@@ -111,6 +112,8 @@ The DDL owner state machine requires only minimal targeted updates and zero pers
 - **New `NOT NULL` column + nonclustered `PRIMARY KEY` / `GLOBAL PRIMARY KEY`** (either clause order); nullable new key columns return error 1171.
 - **Chained `ADD COLUMN ... AFTER`** in statement order (forward `AFTER` references return `ErrBadField`, matching MySQL).
 - **`RENAME COLUMN` + local secondary index / `AFTER`** (either clause order).
+- **`DROP FOREIGN KEY` + `DROP INDEX`** on its supporting index in either clause order.
+- **Foreign key supporting-index replacement** with `DROP INDEX` + `ADD INDEX` under a different name, provided the replacement covers the foreign key.
 - **Coexistence with unrelated clauses**, e.g. `MODIFY COLUMN` on an unrelated column in the same statement.
 
 ### Unsupported Dependencies and Future Extensions
@@ -134,7 +137,7 @@ Additionally, combining `READ WRITE` / `READ ONLY` with other clauses when table
 ### Rolling Upgrade Compatibility
 
 - **Old submitter -> New owner**: 100% compatible (no persisted job format changes).
-- **New submitter -> Old owner**: Plain `ADD COLUMN + secondary index` and chained `AFTER` work on an old owner; new-column nonclustered `PRIMARY KEY` fails closed on an old owner; `RENAME COLUMN + index` relies on `adjustTableInfoAfterModifyColumn` preserving `UNI`/`MUL` flags, and mixed expression indexes on a new column rely on `moveAndUpdateHiddenColumnsToPublic` keeping the added column non-public until Phase 2—both should only be used after all DDL owners are upgraded. The same restriction applies to `DROP FOREIGN KEY` with `DROP INDEX` on its supporting index. The new owner defers FK removal until Phase 2, so a failed backfill leaves both objects intact.
+- **New submitter -> Old owner**: Plain `ADD COLUMN + secondary index` and chained `AFTER` work on an old owner; new-column nonclustered `PRIMARY KEY` fails closed on an old owner; `RENAME COLUMN + index` relies on `adjustTableInfoAfterModifyColumn` preserving `UNI`/`MUL` flags, and mixed expression indexes on a new column rely on `moveAndUpdateHiddenColumnsToPublic` keeping the added column non-public until the atomic commit batch—both should only be used after all DDL owners are upgraded. The same restriction applies to `DROP FOREIGN KEY` with `DROP INDEX` on its supporting index. The new owner defers FK removal until the atomic commit batch, so a failed backfill leaves both objects intact.
 
 ## Test Design
 

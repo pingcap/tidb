@@ -2574,8 +2574,8 @@ func checkDropIndex(sctx sessionctx.Context, infoCache *infoschema.InfoCache, t 
 			return nil, nil, false, errors.Trace(err)
 		}
 
-		// An earlier DROP FOREIGN KEY only takes effect in Phase 2. Check
-		// its supporting index when the drop actually starts, not on cancellation.
+		// The atomic commit batch applies earlier DROP FOREIGN KEY clauses.
+		// Check the supporting index when its drop starts, skipping cancellation.
 		if job.MultiSchemaInfo == nil || job.IsRollingback() || (!job.MultiSchemaInfo.Revertible && !job.IsCancelling()) {
 			if err := checkIndexNeededInForeignKeyInOwner(infoCache, job, job.SchemaName, tblInfo, indexInfo); err != nil {
 				return nil, nil, false, errors.Trace(err)
