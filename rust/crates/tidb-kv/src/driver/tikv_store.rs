@@ -219,8 +219,9 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
             // futures are eligible for stealing after their first poll.
             tikv_client::go::set_spawner(tikv_client::go::Spawner {
                 applies: tidb_goruntime::proc::is_goroutine,
+                // Nobody joins a client goroutine: no result slot is built.
                 spawn: |job| {
-                    let started = tidb_goruntime::proc::go(CLIENT_GOROUTINE_STACK_BYTES, move || {
+                    let started = tidb_goruntime::proc::go_detached(CLIENT_GOROUTINE_STACK_BYTES, move || {
                         tidb_goruntime::proc::block_on(job);
                     });
                     if let Err(error) = started {
@@ -229,7 +230,7 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
                 },
                 spawn_local: |job| {
                     if let Err(error) =
-                        tidb_goruntime::proc::spawn_local(CLIENT_GOROUTINE_STACK_BYTES, move || {
+                        tidb_goruntime::proc::spawn_local_detached(CLIENT_GOROUTINE_STACK_BYTES, move || {
                             tidb_goruntime::proc::block_on(job);
                         })
                     {

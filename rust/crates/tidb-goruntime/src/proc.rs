@@ -3364,6 +3364,32 @@ where
     Ok(handle)
 }
 
+/// [`go`] for a goroutine nobody joins (Go's `go f()` with nothing
+/// waiting on it): no result slot is built and handed back. A panic ends
+/// the goroutine, after the panic hook reported it, as it does for a
+/// [`JoinHandle`] that was dropped.
+#[track_caller]
+pub fn go_detached<F>(stack_bytes: usize, f: F) -> std::io::Result<()>
+where
+    F: FnOnce() + Send + 'static,
+{
+    if !is_goroutine() {
+        return spawn(stack_bytes, f).map(drop);
+    }
+    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let _ = catch_unwind(AssertUnwindSafe(f));
+    });
+    let spawned_at = Location::caller();
+    let priority = priority() as u8;
+    WORKER.with(|worker| {
+        let shared = &worker.get().expect("a goroutine runs on a worker").shared;
+        let mut runq = shared.runq.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        runq.push_back(Unstarted { job, stack_bytes, spawned_at, priority, queued_at: nanotime() });
+        shared.runq_len.store(runq.len(), Ordering::Release);
+    });
+    Ok(())
+}
+
 /// Go `go f()` from a goroutine, for a helper that works with it (a
 /// connection's read loop): it runs on the caller's worker, so their
 /// hand-offs never cross threads.
@@ -3389,6 +3415,25 @@ where
         sched.push(G::new(task, priority() as u8, sched));
     });
     Ok(handle)
+}
+
+/// [`spawn_local`] for a goroutine nobody joins: no result slot. A panic
+/// ends the goroutine, as a dropped [`JoinHandle`]'s does.
+#[track_caller]
+pub fn spawn_local_detached<F>(stack_bytes: usize, f: F) -> std::io::Result<()>
+where
+    F: FnOnce() + 'static,
+{
+    assert!(is_goroutine(), "spawn_local outside a goroutine");
+    let job = move || {
+        let _ = catch_unwind(AssertUnwindSafe(f));
+    };
+    let task = task(job, stack_bytes, Location::caller())?;
+    SCHED.with(|sched| {
+        let sched = sched.get().expect("a goroutine runs on a worker");
+        sched.push(G::new(task, priority() as u8, sched));
+    });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3677,6 +3722,34 @@ mod tests {
         .join()
         .unwrap();
         assert!(threads.len() > 1, "four 30 ms helpers ran on one worker");
+    }
+
+    /// Go `go f()` with nothing joining it: a detached goroutine (from
+    /// another goroutine, or kept on the caller's worker) runs, and its panic
+    /// ends only itself.
+    #[test]
+    fn detached_goroutines_run_and_contain_their_panics() {
+        let ran = spawn(STACK, || {
+            let (sent, received) = std::sync::mpsc::channel();
+            go_detached(STACK, || panic!("a detached goroutine panics")).unwrap();
+            let remote = sent.clone();
+            go_detached(STACK, move || remote.send(1).unwrap()).unwrap();
+            spawn_local_detached(STACK, || panic!("a detached local goroutine panics")).unwrap();
+            spawn_local_detached(STACK, move || sent.send(2).unwrap()).unwrap();
+            let mut ran = Vec::new();
+            while ran.len() < 2 {
+                match received.try_recv() {
+                    Ok(value) => ran.push(value),
+                    Err(_) => yield_now(),
+                }
+            }
+            ran.sort_unstable();
+            ran
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert_eq!(ran, vec![1, 2]);
     }
 
     /// Go's per-P stack cache: goroutines started one after another on a
