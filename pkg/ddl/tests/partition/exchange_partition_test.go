@@ -20,6 +20,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/external"
 	"github.com/stretchr/testify/require"
@@ -310,4 +311,167 @@ func assertMaxForeignKeyAndConstraintID(t *testing.T, tk *testkit.TestKit, name 
 	meta := external.GetTableByName(t, tk, "test", name).Meta()
 	require.Equal(t, fkID, meta.MaxForeignKeyID, name)
 	require.Equal(t, constraintID, meta.MaxConstraintID, name)
+}
+
+func TestIssue74269ExchangePartitionOriginDefault(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	newKit := func(t *testing.T) *testkit.TestKit {
+		t.Helper()
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set @@tidb_enable_exchange_partition = 1")
+		return tk
+	}
+
+	t.Run("added nullable columns with defaults vs created table", func(t *testing.T) {
+		tk := newKit(t)
+		tk.MustExec(`CREATE TABLE orders_2024 (id INT PRIMARY KEY, amount INT)`)
+		tk.MustExec(`INSERT INTO orders_2024 VALUES (1, 10), (2, 20)`)
+		tk.MustExec(`ALTER TABLE orders_2024 ADD COLUMN status INT DEFAULT 5`)
+		tk.MustExec(`ALTER TABLE orders_2024 ADD COLUMN note VARCHAR(10) DEFAULT 'new'`)
+		tk.MustExec(`CREATE TABLE orders (id INT PRIMARY KEY, amount INT, status INT DEFAULT 5, note VARCHAR(10) DEFAULT 'new')
+			PARTITION BY RANGE (id) (PARTITION p2024 VALUES LESS THAN (1000), PARTITION pmax VALUES LESS THAN (MAXVALUE))`)
+
+		tk.MustGetErrCode(`ALTER TABLE orders EXCHANGE PARTITION p2024 WITH TABLE orders_2024`, errno.ErrPartitionExchangeDifferentOption)
+		tk.MustGetErrCode(`ALTER TABLE orders EXCHANGE PARTITION p2024 WITH TABLE orders_2024 WITHOUT VALIDATION`, errno.ErrPartitionExchangeDifferentOption)
+		tk.MustQuery(`SELECT * FROM orders_2024 ORDER BY id`).Check(testkit.Rows("1 10 5 new", "2 20 5 new"))
+		tk.MustQuery(`SELECT COUNT(*) FROM orders`).Check(testkit.Rows("0"))
+	})
+
+	t.Run("added not null columns vs created table", func(t *testing.T) {
+		tk := newKit(t)
+		tk.MustExec(`CREATE TABLE t_nn1 (id INT PRIMARY KEY)`)
+		tk.MustExec(`INSERT INTO t_nn1 VALUES (1)`)
+		tk.MustExec(`ALTER TABLE t_nn1 ADD COLUMN flag INT NOT NULL DEFAULT 1`)
+		tk.MustExec(`CREATE TABLE pt_nn1 (id INT PRIMARY KEY, flag INT NOT NULL DEFAULT 1)
+			PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN (MAXVALUE))`)
+		tk.MustGetErrCode(`ALTER TABLE pt_nn1 EXCHANGE PARTITION p0 WITH TABLE t_nn1`, errno.ErrPartitionExchangeDifferentOption)
+		tk.MustGetErrCode(`ALTER TABLE pt_nn1 EXCHANGE PARTITION p0 WITH TABLE t_nn1 WITHOUT VALIDATION`, errno.ErrPartitionExchangeDifferentOption)
+		tk.MustQuery(`SELECT id, flag FROM t_nn1`).Check(testkit.Rows("1 1"))
+
+		// Implicit zero origin default on ADD COLUMN flag2 INT NOT NULL vs nil on CREATE TABLE.
+		tk.MustExec(`CREATE TABLE t_nn2 (id INT PRIMARY KEY)`)
+		tk.MustExec(`INSERT INTO t_nn2 VALUES (1)`)
+		tk.MustExec(`ALTER TABLE t_nn2 ADD COLUMN flag2 INT NOT NULL`)
+		tk.MustExec(`CREATE TABLE pt_nn2 (id INT PRIMARY KEY, flag2 INT NOT NULL)
+			PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN (MAXVALUE))`)
+		tk.MustGetErrCode(`ALTER TABLE pt_nn2 EXCHANGE PARTITION p0 WITH TABLE t_nn2`, errno.ErrPartitionExchangeDifferentOption)
+		tk.MustGetErrCode(`ALTER TABLE pt_nn2 EXCHANGE PARTITION p0 WITH TABLE t_nn2 WITHOUT VALIDATION`, errno.ErrPartitionExchangeDifferentOption)
+		tk.MustQuery(`SELECT id, flag2 FROM t_nn2`).Check(testkit.Rows("1 0"))
+	})
+
+	t.Run("reverse direction added column on partitioned table", func(t *testing.T) {
+		tk := newKit(t)
+		tk.MustExec(`CREATE TABLE pt_rev (id INT PRIMARY KEY)
+			PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN (MAXVALUE))`)
+		tk.MustExec(`INSERT INTO pt_rev VALUES (1)`)
+		tk.MustExec(`ALTER TABLE pt_rev ADD COLUMN c INT DEFAULT 5`)
+		tk.MustExec(`CREATE TABLE nt_rev (id INT PRIMARY KEY, c INT DEFAULT 5)`)
+
+		tk.MustGetErrCode(`ALTER TABLE pt_rev EXCHANGE PARTITION p0 WITH TABLE nt_rev`, errno.ErrPartitionExchangeDifferentOption)
+		tk.MustQuery(`SELECT id, c FROM pt_rev`).Check(testkit.Rows("1 5"))
+	})
+
+	t.Run("different origin defaults with identical current default", func(t *testing.T) {
+		tk := newKit(t)
+		tk.MustExec(`CREATE TABLE pt_diff (id INT PRIMARY KEY)
+			PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN (MAXVALUE))`)
+		tk.MustExec(`CREATE TABLE nt_diff (id INT PRIMARY KEY)`)
+		tk.MustExec(`INSERT INTO nt_diff VALUES (1)`)
+		tk.MustExec(`ALTER TABLE pt_diff ADD COLUMN c INT DEFAULT 9`)
+		tk.MustExec(`ALTER TABLE nt_diff ADD COLUMN c INT DEFAULT 5`)
+		tk.MustExec(`ALTER TABLE pt_diff ALTER COLUMN c SET DEFAULT 7`)
+		tk.MustExec(`ALTER TABLE nt_diff ALTER COLUMN c SET DEFAULT 7`)
+
+		tk.MustGetErrCode(`ALTER TABLE pt_diff EXCHANGE PARTITION p0 WITH TABLE nt_diff`, errno.ErrPartitionExchangeDifferentOption)
+		tk.MustQuery(`SELECT id, c FROM nt_diff`).Check(testkit.Rows("1 5"))
+	})
+
+	t.Run("bit column added vs created", func(t *testing.T) {
+		tk := newKit(t)
+		tk.MustExec(`CREATE TABLE nt_bit (id INT PRIMARY KEY)`)
+		tk.MustExec(`INSERT INTO nt_bit VALUES (1)`)
+		tk.MustExec(`ALTER TABLE nt_bit ADD COLUMN b BIT(8) DEFAULT b'1'`)
+		tk.MustExec(`CREATE TABLE pt_bit (id INT PRIMARY KEY, b BIT(8) DEFAULT b'1')
+			PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN (MAXVALUE))`)
+
+		tk.MustGetErrCode(`ALTER TABLE pt_bit EXCHANGE PARTITION p0 WITH TABLE nt_bit`, errno.ErrPartitionExchangeDifferentOption)
+		tk.MustQuery(`SELECT id, hex(b) FROM nt_bit`).Check(testkit.Rows("1 1"))
+	})
+
+	t.Run("varchar ci collation different case origin default", func(t *testing.T) {
+		tk := newKit(t)
+		tk.MustExec(`CREATE TABLE pt_ci (id INT PRIMARY KEY)
+			PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN (MAXVALUE))`)
+		tk.MustExec(`CREATE TABLE nt_ci (id INT PRIMARY KEY)`)
+		tk.MustExec(`INSERT INTO nt_ci VALUES (1)`)
+		tk.MustExec(`ALTER TABLE pt_ci ADD COLUMN s VARCHAR(10) COLLATE utf8mb4_general_ci DEFAULT 'A'`)
+		tk.MustExec(`ALTER TABLE nt_ci ADD COLUMN s VARCHAR(10) COLLATE utf8mb4_general_ci DEFAULT 'a'`)
+
+		tk.MustGetErrCode(`ALTER TABLE pt_ci EXCHANGE PARTITION p0 WITH TABLE nt_ci`, errno.ErrPartitionExchangeDifferentOption)
+		tk.MustQuery(`SELECT id, s FROM nt_ci`).Check(testkit.Rows("1 a"))
+	})
+
+	t.Run("unnormalized decimal origin default rejected", func(t *testing.T) {
+		tk := newKit(t)
+		tk.MustExec(`CREATE TABLE pt_dec (id INT PRIMARY KEY)
+			PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN (MAXVALUE))`)
+		tk.MustExec(`CREATE TABLE nt_dec (id INT PRIMARY KEY)`)
+		tk.MustExec(`INSERT INTO nt_dec VALUES (1)`)
+		tk.MustExec(`ALTER TABLE pt_dec ADD COLUMN d DECIMAL(10, 2) DEFAULT 1`)
+		tk.MustExec(`ALTER TABLE nt_dec ADD COLUMN d DECIMAL(10, 2) DEFAULT 1.00`)
+		tk.MustGetErrCode(`ALTER TABLE pt_dec EXCHANGE PARTITION p0 WITH TABLE nt_dec`, errno.ErrPartitionExchangeDifferentOption)
+		tk.MustQuery(`SELECT id, d FROM nt_dec`).Check(testkit.Rows("1 1.00"))
+	})
+
+	t.Run("compatible cases succeed", func(t *testing.T) {
+		tk := newKit(t)
+
+		// Matching ADD COLUMN origin defaults.
+		tk.MustExec(`CREATE TABLE pt_same (id INT PRIMARY KEY)
+			PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN (MAXVALUE))`)
+		tk.MustExec(`CREATE TABLE nt_same (id INT PRIMARY KEY)`)
+		tk.MustExec(`INSERT INTO nt_same VALUES (1)`)
+		tk.MustExec(`ALTER TABLE pt_same ADD COLUMN status INT DEFAULT 5`)
+		tk.MustExec(`ALTER TABLE nt_same ADD COLUMN status INT DEFAULT 5`)
+		tk.MustExec(`ALTER TABLE pt_same EXCHANGE PARTITION p0 WITH TABLE nt_same`)
+		tk.MustQuery(`SELECT id, status FROM pt_same`).Check(testkit.Rows("1 5"))
+
+		// Normalized INT origin defaults ("5" vs "'05'").
+		tk.MustExec(`CREATE TABLE pt_int_norm (id INT PRIMARY KEY)
+			PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN (MAXVALUE))`)
+		tk.MustExec(`CREATE TABLE nt_int_norm (id INT PRIMARY KEY)`)
+		tk.MustExec(`INSERT INTO nt_int_norm VALUES (1)`)
+		tk.MustExec(`ALTER TABLE pt_int_norm ADD COLUMN n INT DEFAULT 5`)
+		tk.MustExec(`ALTER TABLE nt_int_norm ADD COLUMN n INT DEFAULT '05'`)
+		tk.MustExec(`ALTER TABLE pt_int_norm EXCHANGE PARTITION p0 WITH TABLE nt_int_norm`)
+		tk.MustQuery(`SELECT id, n FROM pt_int_norm`).Check(testkit.Rows("1 5"))
+
+		// CREATE TABLE ... LIKE preserves origin defaults.
+		tk.MustExec(`CREATE TABLE pt_like (id INT PRIMARY KEY)
+			PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN (MAXVALUE))`)
+		tk.MustExec(`INSERT INTO pt_like VALUES (1)`)
+		tk.MustExec(`ALTER TABLE pt_like ADD COLUMN status INT DEFAULT 5`)
+		tk.MustExec(`CREATE TABLE nt_like LIKE pt_like`)
+		tk.MustExec(`ALTER TABLE nt_like REMOVE PARTITIONING`)
+		tk.MustExec(`ALTER TABLE pt_like EXCHANGE PARTITION p0 WITH TABLE nt_like`)
+		tk.MustQuery(`SELECT id, status FROM nt_like`).Check(testkit.Rows("1 5"))
+
+		// Different current DEFAULT values on created tables (both OriginDefaultValue == nil).
+		tk.MustExec(`CREATE TABLE pt_cur (id INT PRIMARY KEY, c INT DEFAULT 1)
+			PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN (MAXVALUE))`)
+		tk.MustExec(`CREATE TABLE nt_cur (id INT PRIMARY KEY, c INT DEFAULT 2)`)
+		tk.MustExec(`INSERT INTO nt_cur VALUES (1, 10)`)
+		tk.MustExec(`ALTER TABLE pt_cur EXCHANGE PARTITION p0 WITH TABLE nt_cur`)
+		tk.MustQuery(`SELECT id, c FROM pt_cur`).Check(testkit.Rows("1 10"))
+
+		// Nullable ADD COLUMN with no default (OriginDefaultValue == nil) vs CREATE TABLE with DEFAULT 5 (OriginDefaultValue == nil).
+		tk.MustExec(`CREATE TABLE pt_null (id INT PRIMARY KEY, c INT DEFAULT 5)
+			PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN (MAXVALUE))`)
+		tk.MustExec(`CREATE TABLE nt_null (id INT PRIMARY KEY)`)
+		tk.MustExec(`INSERT INTO nt_null VALUES (1)`)
+		tk.MustExec(`ALTER TABLE nt_null ADD COLUMN c INT`)
+		tk.MustExec(`ALTER TABLE pt_null EXCHANGE PARTITION p0 WITH TABLE nt_null`)
+		tk.MustQuery(`SELECT id, c FROM pt_null`).Check(testkit.Rows("1 <nil>"))
+	})
 }

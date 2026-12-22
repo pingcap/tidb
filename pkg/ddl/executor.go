@@ -23,6 +23,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -3613,6 +3614,37 @@ func checkTiFlashReplicaCompatible(source *model.TiFlashReplicaInfo, target *mod
 	return true
 }
 
+// checkColumnOriginDefaultCompatible checks whether two columns have identical
+// stored origin default metadata. It intentionally uses strict equality rather
+// than decoding and comparing semantic values (consistent with other strict
+// metadata checks in checkTableDefCompatible). If we want to relax this in the
+// future for equivalent literal forms (e.g., DECIMAL "1" vs "1.00" or BIT
+// leading zeros), normalize the origin default when the DDL writes the schema
+// instead of relaxing the check here.
+func checkColumnOriginDefaultCompatible(sourceCol, targetCol *model.ColumnInfo) bool {
+	sourceVal := sourceCol.GetOriginDefaultValue()
+	targetVal := targetCol.GetOriginDefaultValue()
+	if sourceVal == nil && targetVal == nil {
+		return true
+	}
+	if sourceVal == nil || targetVal == nil {
+		return false
+	}
+	// For TIMESTAMP columns, Version 0 interprets OriginDefaultValue in the system
+	// timezone whereas Version >= 1 stores it in UTC.
+	if sourceCol.GetType() == mysql.TypeTimestamp &&
+		(sourceCol.Version == model.ColumnInfoVersion0) != (targetCol.Version == model.ColumnInfoVersion0) {
+		return false
+	}
+	if sStr, ok := sourceVal.(string); ok {
+		if tStr, ok := targetVal.(string); ok {
+			return sStr == tStr
+		}
+		return false
+	}
+	return reflect.DeepEqual(sourceVal, targetVal)
+}
+
 func checkTableDefCompatible(source *model.TableInfo, target *model.TableInfo) error {
 	// check temp table
 	if target.TempTableType != model.TempTableNone {
@@ -3654,6 +3686,9 @@ func checkTableDefCompatible(source *model.TableInfo, target *model.TableInfo) e
 		}
 		if sourceCol.ID != targetCol.ID {
 			return dbterror.ErrPartitionExchangeDifferentOption.GenWithStackByArgs(fmt.Sprintf("column: %s", sourceCol.Name))
+		}
+		if !checkColumnOriginDefaultCompatible(sourceCol, targetCol) {
+			return dbterror.ErrPartitionExchangeDifferentOption.GenWithStackByArgs(fmt.Sprintf("origin default of column: %s", sourceCol.Name))
 		}
 	}
 	if len(source.Indices) != len(target.Indices) {
