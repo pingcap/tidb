@@ -4501,7 +4501,9 @@ pub(crate) struct StatementHandles {
     /// [`Session::statement_goroutine_priority`]'s answer for a schema
     /// version and resource group.
     pub(crate) goroutine_priority: std::cell::RefCell<Option<(i64, String, tidb_goruntime::proc::Priority)>>,
-    pub(crate) statement_taggers: std::cell::RefCell<[Option<Arc<crate::observation::SessionStatementTagger>>; 2]>,
+    /// The last few statements' taggers, by plan kind: a transaction's
+    /// statements alternate digests, so one slot would miss every time.
+    pub(crate) statement_taggers: std::cell::RefCell<[Vec<Arc<crate::observation::SessionStatementTagger>>; 2]>,
     /// The last statement's observation hooks, reset in place for the next
     /// statement once nothing holds them ([`Session::statement_hooks`]).
     pub(crate) statement_hooks: std::cell::RefCell<Option<Arc<crate::observation::SessionStatementHooks>>>,

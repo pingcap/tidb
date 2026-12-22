@@ -505,19 +505,28 @@ impl Session {
         // from the session's cell when a request is tagged), so the one the
         // previous statement with the same digest published serves again.
         let tagger: Arc<dyn tidb_kv::StatementTagger> = {
+            const KEPT: usize = 8;
             let mut taggers = self.statement_handles.statement_taggers.borrow_mut();
-            let slot = &mut taggers[usize::from(plan.is_some())];
-            match slot {
-                Some(tagger) if tagger.keyspace_name == keyspace_name && tagger.sql_digest.as_ref() == sql_digest => {
-                    Arc::clone(tagger) as Arc<dyn tidb_kv::StatementTagger>
-                }
-                _ => {
+            let kept = &mut taggers[usize::from(plan.is_some())];
+            match kept
+                .iter()
+                .find(|tagger| {
+                    tagger.keyspace_name == keyspace_name
+                        && tagger.sql_digest.as_ref() == sql_digest
+                        && tagger.plan.as_ref().map(std::sync::Weak::as_ptr) == plan.map(Arc::as_ptr)
+                })
+            {
+                Some(tagger) => Arc::clone(tagger) as Arc<dyn tidb_kv::StatementTagger>,
+                None => {
                     let tagger = Arc::new(SessionStatementTagger {
                         keyspace_name,
                         sql_digest: sql_digest.cloned(),
                         plan: plan.map(Arc::downgrade),
                     });
-                    *slot = Some(Arc::clone(&tagger));
+                    if kept.len() == KEPT {
+                        kept.remove(0);
+                    }
+                    kept.push(Arc::clone(&tagger));
                     tagger
                 }
             }
