@@ -42,8 +42,13 @@ func (t *TxStructure) HSet(key []byte, field []byte, value []byte) error {
 
 // HGet gets the value of a hash field.
 func (t *TxStructure) HGet(key []byte, field []byte) ([]byte, error) {
+	return t.HGetWithContext(context.TODO(), key, field)
+}
+
+// HGetWithContext gets the value of a hash field using the caller's context.
+func (t *TxStructure) HGetWithContext(ctx context.Context, key []byte, field []byte) ([]byte, error) {
 	dataKey := t.encodeHashDataKey(key, field)
-	value, err := kv.GetValue(context.TODO(), t.reader, dataKey)
+	value, err := kv.GetValue(ctx, t.reader, dataKey)
 	if kv.ErrNotExist.Equal(err) {
 		err = nil
 	}
@@ -339,7 +344,7 @@ func (i *ReverseHashIterator) Next() error {
 	if err != nil {
 		return errors.Trace(err)
 	}
-	if !i.iter.Key().HasPrefix(i.prefix) {
+	if !i.iter.Valid() || !i.iter.Key().HasPrefix(i.prefix) {
 		i.done = true
 		return nil
 	}
@@ -372,15 +377,21 @@ func (*ReverseHashIterator) Close() {}
 
 // NewHashReverseIter creates a reverse hash iterator.
 func NewHashReverseIter(t *TxStructure, key []byte) (*ReverseHashIterator, error) {
-	return newHashReverseIter(t, key, nil)
+	return newHashReverseIter(t, key, nil, nil)
+}
+
+// NewHashReverseIterWithLowerBound creates a reverse hash iterator with an inclusive lower field bound.
+// A nil lowerBoundField leaves the scan unbounded.
+func NewHashReverseIterWithLowerBound(t *TxStructure, key, lowerBoundField []byte) (*ReverseHashIterator, error) {
+	return newHashReverseIter(t, key, nil, lowerBoundField)
 }
 
 // NewHashReverseIterBeginWithField creates a reverse hash iterator, begin with field.
 func NewHashReverseIterBeginWithField(t *TxStructure, key []byte, field []byte) (*ReverseHashIterator, error) {
-	return newHashReverseIter(t, key, field)
+	return newHashReverseIter(t, key, field, nil)
 }
 
-func newHashReverseIter(t *TxStructure, key []byte, field []byte) (*ReverseHashIterator, error) {
+func newHashReverseIter(t *TxStructure, key, field, lowerBoundField []byte) (*ReverseHashIterator, error) {
 	var iterStart kv.Key
 	dataPrefix := t.hashDataKeyPrefix(key)
 	if len(field) == 0 {
@@ -389,7 +400,11 @@ func newHashReverseIter(t *TxStructure, key []byte, field []byte) (*ReverseHashI
 		iterStart = t.encodeHashDataKey(key, field).PrefixNext()
 	}
 
-	it, err := t.reader.IterReverse(iterStart, nil)
+	var lowerBound kv.Key
+	if len(lowerBoundField) > 0 {
+		lowerBound = t.encodeHashDataKey(key, lowerBoundField)
+	}
+	it, err := t.reader.IterReverse(iterStart, lowerBound)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}

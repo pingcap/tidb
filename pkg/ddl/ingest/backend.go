@@ -66,8 +66,9 @@ type BackendCtx interface {
 
 	CheckpointOperator
 
-	// GetLocalBackend exposes ingestctrl.Backend. It's only used in global sort based
-	// ingest.
+	// GetLocalBackend exposes the underlying ingestctrl.Backend when available.
+	// It is used by DDL ingest flows for local-engine operations (e.g. external import,
+	// runtime write-speed tuning, engine cleanup).
 	GetLocalBackend() *ingestctrl.Backend
 	// CollectRemoteDuplicateRows collects duplicate entry error for given index as
 	// the supplement of Ingest.
@@ -75,7 +76,8 @@ type BackendCtx interface {
 	// CollectRemoteDuplicateRows is only used in global sort based ingest.
 	CollectRemoteDuplicateRows(indexID int64, tbl table.Table) error
 
-	GetDiskUsage() uint64
+	// GetDiskUsage returns backend disk usage and estimated buffered output in bytes.
+	GetDiskUsage() (diskSize, memSize uint64)
 	Close()
 }
 
@@ -345,10 +347,10 @@ func (bc *litBackendCtx) GetLocalBackend() *ingestctrl.Backend {
 	return bc.backend
 }
 
-// GetDiskUsage returns current disk usage of underlying backend.
-func (bc *litBackendCtx) GetDiskUsage() uint64 {
-	_, _, bcDiskUsed, _ := ingestctrl.CheckDiskQuota(bc.backend, math.MaxInt64)
-	return uint64(bcDiskUsed)
+// GetDiskUsage returns backend disk usage and estimated buffered output in bytes.
+func (bc *litBackendCtx) GetDiskUsage() (diskSize, memSize uint64) {
+	_, _, bcDiskUsed, bcMemUsed := ingestctrl.CheckDiskQuota(bc.backend, math.MaxInt64)
+	return uint64(bcDiskUsed), uint64(bcMemUsed)
 }
 
 // Close closes underlying backend and remove it from disk root.

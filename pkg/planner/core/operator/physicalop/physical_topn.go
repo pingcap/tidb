@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/costusage"
 	"github.com/pingcap/tidb/pkg/planner/util/utilfuncp"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
 	"github.com/pingcap/tidb/pkg/util/size"
 	"github.com/pingcap/tipb/go-tipb"
@@ -146,7 +147,7 @@ func (p *PhysicalTopN) ExplainInfo() string {
 		}
 		buffer = util.ExplainByItems(p.SCtx().GetExprCtx().GetEvalCtx(), buffer, p.ByItems)
 	}
-	switch p.SCtx().GetSessionVars().EnableRedactLog {
+	switch p.SCtx().GetSessionVars().PlanRedactLog() {
 	case perrors.RedactLogDisable:
 		fmt.Fprintf(buffer, ", offset:%v, count:%v", p.Offset, p.Count)
 		if p.PrefixCol != nil {
@@ -394,6 +395,7 @@ func getPhysTopN(lt *logicalop.LogicalTopN, prop *property.PhysicalProperty) []b
 // The actual check of whether PartialOrderInfo can pass through Projection
 // is done in LogicalProjection.TryToGetChildProp during physical optimization.
 func canUsePartialOrder4TopN(lt *logicalop.LogicalTopN) bool {
+	lt.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptPartialOrderedIndexForTopN)
 	if !lt.SCtx().GetSessionVars().IsPartialOrderedIndexForTopNEnabled() {
 		return false
 	}

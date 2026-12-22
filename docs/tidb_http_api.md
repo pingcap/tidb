@@ -27,6 +27,9 @@ listener entirely. Normal-mode HTTP API availability is unchanged.
 
 ## HTTP endpoints
 
+The normal status listener routes HTTP/1.1 requests, including PATCH, to the HTTP
+API handlers. Each endpoint determines which methods and parameters it accepts.
+
 1. Get the current status of TiDB, including the connections, version, and `git_hash`.
 
     ```shell
@@ -638,15 +641,17 @@ timezone.*
      curl http://{TiDBIP}:10080/stats/dump/{db}/{table}
      ```
 
-30. Get statistics data of specific table and timestamp.
+30. Download a plan replayer file.
 
      ```shell
-     curl http://{TiDBIP}:10080/stats/dump/{db}/{table}/{yyyyMMddHHmmss}
+     curl http://{TiDBIP}:10080/plan_replayer/dump/{filename} --output plan_replayer.zip
      ```
 
-     ```shell
-     curl http://{TiDBIP}:10080/stats/dump/{db}/{table}/{yyyy-MM-dd HH:mm:ss}
-     ```
+     Method: `GET`. `{filename}` is the file token that `PLAN REPLAYER DUMP` returns, or a `token` value in `mysql.plan_replayer_status`.
+
+     The response is the ZIP file. If this TiDB instance does not have the file, it requests the file from the other TiDB instances. If no instance has the file, the API returns HTTP 404.
+
+     TiDB returns the file as it is stored and does not add statistics to it. A `capture_replayer_*` file from an older TiDB version can have no statistics, if `tidb_enable_historical_stats_for_capture` was `ON` when TiDB captured it. TiDB writes a warning to its log for each request for a `capture_replayer_*` file.
 
 31. Resume the binlog writing when Pump is recovered.
 
@@ -796,6 +801,108 @@ timezone.*
      ```
 
      `can_disable` is true only when `table_count` is 0. `tidb_columnar_storage_enabled` is always present as `ON` or `OFF` on HTTP 200; if the sysvar cannot be read, the API returns HTTP 5xx instead of omitting the field. `columnar_store_type` is this TiDB's `cse.columnar-store-type` (`tiflash`, `columnar`, or `both`). `reloaded` reports whether this request synced schema first. If schema reload fails, the API also returns HTTP 5xx instead of an empty success body. Old kernels do not serve this endpoint.
+
+## Internal user admin APIs (mTLS only)
+
+These APIs manage database accounts through the status port. They are
+registered whenever the normal status server is running; they are not available
+in diagnostic mode.
+
+The APIs only work when both `security.cluster-ssl-ca` and
+`security.cluster-verify-cn` are configured. With that configuration, the status
+port only accepts TLS connections that present a client certificate signed by
+the cluster CA whose Common Name is listed in `cluster-verify-cn`; a connection
+without a valid certificate fails during the TLS handshake, before any HTTP
+handling, so it gets no HTTP response and produces no audit event. If either
+option is not configured, requests reach the handler and are rejected with
+HTTP 403.
+
+All APIs operate only on the account `'<username>'@'%'`; accounts of the same
+user name with other hosts are not touched. Each request that reaches the
+handler, including rejected ones, emits an audit event to the registered extension statement-event
+listeners, with session alias `status-api`, the client certificate Common Name
+as the user, and the SQL text with the password replaced by `******`.
+
+Errors are returned as plain text with the HTTP status code listed below. Other
+methods return HTTP 405.
+
+1. Create a user
+
+    `POST /internal/v1/users` with body `{"username": "...", "password": "..."}`.
+    Returns HTTP 201, HTTP 400 if `username` or `password` is missing or the
+    password does not satisfy the password validation policy, or HTTP 409 if the
+    user already exists.
+
+    ```shell
+    curl --cacert ca.pem --cert client.pem --key client-key.pem \
+      -X POST "https://{TiDBIP}:10080/internal/v1/users" \
+      -H 'Content-Type: application/json' \
+      -d '{"username":"tmp_user","password":"Passw0rd!"}'
+    ```
+    ```json
+    {
+     "status": "success",
+     "username": "tmp_user",
+     "created_at": "2026-12-02T20:00:00Z"
+    }
+    ```
+
+1. Reset the password of a user
+
+    `POST /internal/v1/users/{username}/reset-password` with body
+    `{"new_password": "..."}`. The password is set to `new_password`. Returns
+    HTTP 200, HTTP 400 if `new_password` is missing, or HTTP 404 if the user does
+    not exist.
+
+    ```shell
+    curl --cacert ca.pem --cert client.pem --key client-key.pem \
+      -X POST "https://{TiDBIP}:10080/internal/v1/users/tmp_user/reset-password" \
+      -H 'Content-Type: application/json' \
+      -d '{"new_password":"N3w-Passw0rd!"}'
+    ```
+    ```json
+    {
+     "status": "success",
+     "message": "Password reset done."
+    }
+    ```
+
+1. Grant roles to a user
+
+    `POST /internal/v1/users/{username}/roles` with body `{"roles": [...]}` or
+    `{"role": "..."}`. A role is `name` (host `%`) or `name@host`. Returns HTTP
+    200, HTTP 400 if the role list is empty or a role is malformed, or HTTP 404
+    if the user does not exist.
+
+    Roles are granted one by one, and each grant emits its own audit event. The
+    request is not atomic: if a grant fails (for example, the role does not
+    exist), the API returns HTTP 500 and the roles granted before it remain
+    granted.
+
+    ```shell
+    curl --cacert ca.pem --cert client.pem --key client-key.pem \
+      -X POST "https://{TiDBIP}:10080/internal/v1/users/tmp_user/roles" \
+      -H 'Content-Type: application/json' \
+      -d '{"roles":["diagnoser_role"]}'
+    ```
+    ```json
+    {
+     "status": "success",
+     "message": "Roles granted to user."
+    }
+    ```
+
+1. Delete a user
+
+    `DELETE /internal/v1/users/{username}`. Returns HTTP 204, also when the user
+    does not exist. Returns HTTP 409 if the whole cluster has at most one account
+    that is not locked (this check applies even when the account being deleted
+    is itself locked), or if another delete request holds the delete lock.
+
+    ```shell
+    curl --cacert ca.pem --cert client.pem --key client-key.pem \
+      -X DELETE "https://{TiDBIP}:10080/internal/v1/users/tmp_user"
+    ```
 
 ## Standby activation
 
@@ -1366,3 +1473,74 @@ Example `POST` response with `detail=1`:
   ]
 }
 ```
+
+
+## Active jobs across keyspaces
+
+`POST /keyspaces/jobs/active` counts DDL jobs in the queue and active IMPORT INTO
+jobs in a batch of user keyspaces. It is available only on a NextGen TiDB server
+running in the `SYSTEM` keyspace. Classic TiDB, user-keyspace servers, and
+diagnostic mode do not expose this endpoint.
+
+Send a JSON object with these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `keyspaces` | Required array of 1 to 1,000 valid user-keyspace names. Duplicates count toward the limit and are checked once, in first-occurrence order. `SYSTEM` is not accepted. |
+| `concurrency` | Optional integer limiting simultaneous keyspace checks per request. Defaults to 1. Values below 1 become 1; values above four times the process's usable CPU count become that limit. |
+
+```shell
+curl -X POST 'http://{TiDBIP}:10080/keyspaces/jobs/active' \
+  -H 'Content-Type: application/json' \
+  -d '{"keyspaces":["tenant_a","tenant_b"],"concurrency":2}'
+```
+
+Example HTTP 200 response:
+
+```json
+{
+  "keyspaces": [
+    {"keyspace": "tenant_a", "ddl_jobs": 2, "import_jobs": 1},
+    {"keyspace": "tenant_b", "error": "failed to check keyspace"}
+  ]
+}
+```
+
+Each successful result includes both counts, including zeros. An unsuccessful
+result contains `error` and omits both counts; successful results from other
+keyspaces are preserved. Results follow the input order after deduplication.
+The JSON request body can be up to 256 KiB, including whitespace. Split larger
+bodies or lists longer than 1,000 entries across requests. Oversized or
+malformed requests return HTTP 400 before any keyspace is checked. Methods
+other than POST that reach the HTTP status router return HTTP 405.
+
+Only one active-jobs request can check keyspaces at a time in a TiDB process.
+An overlapping valid request returns HTTP 429 before checking any keyspaces.
+Retry with backoff after the active request's checks finish. This limit remains
+in effect until all of that request's checks finish, including initialization
+that outlives its deadline. The limit is released before writing the response,
+so a slow client receiving results does not block later polls. Use smaller
+batches when cold keyspaces take too long to check, and avoid overlapping polls
+to the same server.
+
+DDL counts include every row in `mysql.tidb_ddl_job`. A job counts until DDL
+removes it from the queue during finalization, including while a job marked
+`done` awaits schema synchronization. IMPORT INTO counts include pending and
+running jobs in each user keyspace's import-job table. Pausing an underlying
+DXF task keeps its import job active. Finished, failed, and cancelled imports are
+excluded. Counts are observations made during the request, not a cluster-wide
+atomic snapshot.
+
+PD keyspace lookups, SQL queries, waits for another caller to open or close a
+runtime, and storage-open retry delays honor request cancellation. They share
+one two-minute timeout across the batch, subject to any earlier request deadline.
+Individual runtime and session initialization operations and teardown can take longer.
+The handler returns the borrowed session to the pool on success and discards it
+if a query fails, including during result-set cleanup. It then releases its
+runtime holder and closes the runtime immediately if that was the last holder,
+without waiting for idle eviction. Teardown is part of the request's work: the
+response and admission of other polls wait until cleanup finishes, even if the
+request is cancelled or its deadline expires. A runtime still held by DXF remains
+available to that task and follows its holder's release policy. Cold checks and
+DXF startup for the same keyspace still serialize store opening and teardown;
+different keyspace names can proceed independently.

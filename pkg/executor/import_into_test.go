@@ -22,17 +22,24 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/ngaut/pools"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
-	"github.com/pingcap/tidb/pkg/dxf/importinto"
+	"github.com/pingcap/tidb/pkg/dxf/importinto/taskkey"
 	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/executor/importer"
+	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/objstore/s3like"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -47,13 +54,20 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/types"
+	tidbutil "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
+	"github.com/pingcap/tidb/pkg/util/etcd"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	semv1 "github.com/pingcap/tidb/pkg/util/sem"
 	semv2 "github.com/pingcap/tidb/pkg/util/sem/v2"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/tikv"
 	tikvutil "github.com/tikv/client-go/v2/util"
+	pdgc "github.com/tikv/pd/client/clients/gc"
+	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.etcd.io/etcd/tests/v3/integration"
+	"go.uber.org/atomic"
 )
 
 var (
@@ -101,6 +115,93 @@ func TestSecurityEnhancedMode(t *testing.T) {
 			tk.MustMatchErrMsg("IMPORT INTO test.t FROM '/file.csv'", `(?i).*Feature 'IMPORT INTO .*from.*' is not supported when security enhanced mode is enabled`)
 		})
 	}
+}
+
+func TestImportIntoEndpointDomains(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("create table test.t (id int)")
+	// An unknown option stops accepted sources before any storage access.
+	checkSource := func(t *testing.T, uri string, allowed bool) {
+		t.Helper()
+		sql := "IMPORT INTO test.t FROM '" + uri + "' WITH unknown_option=1"
+		if allowed {
+			require.ErrorIs(t, tk.QueryToErr(sql), exeerrors.ErrUnknownOption, objstore.RedactURL(uri))
+		} else {
+			err := tk.ExecToErr(sql)
+			require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem, objstore.RedactURL(uri))
+			require.ErrorContains(t, err, "endpoint")
+			require.NotContains(t, err.Error(), "secret-value")
+		}
+	}
+	const source = "s3://bucket/data.csv?access-key=ak&secret-access-key=secret-value&endpoint="
+	const custom = "https://bucket.region.example.com"
+	checkSource(t, source+custom, true)
+	for version, fns := range semTestPatternFns {
+		t.Run(version, func(t *testing.T) {
+			fns[0](t, tk)
+			t.Cleanup(func() { fns[1](t, tk) })
+			checkSource(t, "gs://bucket/data.csv", true)
+			checkSource(t, source, true)
+			err := tk.ExecToErr("IMPORT INTO test.t FROM 's3://bucket/%zz?secret-access-key=secret-value'")
+			require.ErrorIs(t, err, exeerrors.ErrLoadDataInvalidURI)
+			require.NotContains(t, err.Error(), "secret-value")
+			const malformed = "gs://bucket/data.csv?region=%zz&secret-access-key=secret-value"
+			t.Run("malformed source query", func(t *testing.T) {
+				err := tk.ExecToErr("IMPORT INTO test.t FROM '" + malformed + "'")
+				require.ErrorIs(t, err, exeerrors.ErrLoadDataInvalidURI)
+				require.NotContains(t, err.Error(), "secret-value")
+			})
+			for _, endpoint := range []string{
+				"https://s3.us-east-1.amazonaws.com", "https://s3.cn-north-1.amazonaws.com.cn",
+				"https://storage.googleapis.com", "https://account.blob.core.windows.net",
+				"https://ks3-cn-beijing.ksyuncs.com", "https://tos-cn-beijing.ivolces.com",
+				"https://tos-cn-shanghai.volces.com", "https://oss-cn-hangzhou.aliyuncs.com",
+				"https://cos.ap-beijing.myqcloud.com", "https://cos.ap-beijing.tencentcos.cn",
+				"http%3A%2F%2FS3.AMAZONAWS.COM%3A8080%2F",
+			} {
+				checkSource(t, source+endpoint, true)
+			}
+			for _, endpoint := range []string{
+				custom, "http://127.0.0.1", "http://[::1]", "https://amazonaws.com",
+				"https://s3.amazonaws.com.example.org", "https://fakeamazonaws.com",
+				"https://s3.amazonaws.com@other.example.org", "https://other.example.org/s3.amazonaws.com",
+				"https://s3.amazonaws.com&ENDPOINT=http://localhost",
+				"https://s3.amazonaws.com&endpoint=http://localhost", "https://%25zz",
+				"https://user:secret-value@s3.amazonaws.com", "file://s3.amazonaws.com",
+			} {
+				checkSource(t, source+endpoint, false)
+			}
+			checkSource(t, "gcs://bucket/data.csv?EndPoint="+custom, false)
+			checkSource(t, "azblob://bucket/data.csv?%65ndpoint="+custom, false)
+			if kerneltype.IsClassic() {
+				t.Run("malformed sort query", func(t *testing.T) {
+					err := tk.QueryToErr("IMPORT INTO test.t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='" + malformed + "'")
+					require.ErrorIs(t, err, exeerrors.ErrInvalidOptionVal)
+					require.NotContains(t, err.Error(), "secret-value")
+				})
+				err := tk.QueryToErr("IMPORT INTO test.t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='s3://sort?endpoint=" + custom + "'")
+				require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem)
+				require.ErrorContains(t, err, "endpoint")
+			}
+		})
+	}
+
+	t.Run("SEM v2 additional domains", func(t *testing.T) {
+		var cfg semv2.Config
+		require.NoError(t, json.Unmarshal([]byte(`{
+			"tidb_version": "v0.0.0",
+			"cloud_storage_domains": ["*.internal.example", "*.Example.COM"]
+		}`), &cfg))
+		require.NoError(t, semv2.EnableBy(&cfg))
+		t.Cleanup(semv2.Disable)
+		checkSource(t, source+custom, true)
+		checkSource(t, source+"https://storage.internal.example:8443", true)
+		checkSource(t, source+"https://s3.amazonaws.com", true)
+		checkSource(t, source+"https://example.com", false)
+		checkSource(t, source+"https://notexample.com", false)
+		checkSource(t, source+"https://storage.example.com.other.org", false)
+	})
 }
 
 func TestClassicS3ExternalID(t *testing.T) {
@@ -177,7 +278,7 @@ func TestNextGenS3ExternalID(t *testing.T) {
 				t.Cleanup(func() {
 					fns[1](t, tk)
 				})
-				for _, schema := range []string{"s3", "oss"} {
+				for _, schema := range []string{"s3", "ks3", "oss", "tos"} {
 					tk.MustMatchErrMsg(fmt.Sprintf("IMPORT INTO test.t FROM '%s://bucket?EXTERNAL-ID=abc'", schema), `(?i).*Feature 'IMPORT INTO .*external.*' is not supported when security enhanced mode is enabled`)
 				}
 			})
@@ -192,9 +293,10 @@ func TestNextGenS3ExternalID(t *testing.T) {
 				t.Cleanup(func() {
 					fns[1](t, tk)
 				})
-				for _, schema := range []string{"s3", "oss"} {
+				for _, schema := range []string{"s3", "ks3", "oss", "tos"} {
 					tk.MustMatchErrMsg(fmt.Sprintf("IMPORT INTO test.t FROM '%s://bucket'", schema), `(?i).*Feature 'IMPORT INTO .*without access key/secret access key or role ARN' is not supported when security enhanced mode is enabled`)
 				}
+				tk.MustMatchErrMsg("IMPORT INTO test.t FROM 'tos://bucket?role-arn=arn'", `(?i).*Feature 'IMPORT INTO from TOS with role ARN' is not supported when security enhanced mode is enabled`)
 			})
 		}
 	})
@@ -221,10 +323,18 @@ func TestNextGenS3ExternalID(t *testing.T) {
 					require.NoError(t, err)
 					require.Contains(t, u.Query(), s3like.S3ExternalID)
 					require.Equal(t, "aaa", u.Query().Get(s3like.S3ExternalID))
+					require.Equal(t, "s+k", u.Query().Get(s3like.S3SecretAccessKey))
+					if u.Scheme == "tos" {
+						backend, err := objstore.ParseBackend(plan.Path, nil)
+						require.NoError(t, err)
+						s, err := objstore.New(context.Background(), backend, nil)
+						require.NoError(t, err)
+						s.Close()
+					}
 					panic("FAIL IT, AS WE CANNOT RUN IT HERE")
 				})
-				for _, schema := range []string{"s3", "oss"} {
-					err := tk.QueryToErr(fmt.Sprintf("IMPORT INTO test.t FROM '%s://bucket?access-key=ak&secret-access-key=sk'", schema))
+				for _, schema := range []string{"s3", "ks3", "oss", "tos"} {
+					err := tk.QueryToErr(fmt.Sprintf("IMPORT INTO test.t FROM '%s://bucket?region=cn-beijing&access-key=ak&secret-access-key=s+k'", schema))
 					require.ErrorContains(t, err, "FAIL IT, AS WE CANNOT RUN IT HERE")
 				}
 			})
@@ -273,7 +383,7 @@ func TestNextGenS3ExternalID(t *testing.T) {
 				t.Cleanup(func() {
 					fns[1](t, tk)
 				})
-				for _, schema := range []string{"s3", "oss"} {
+				for _, schema := range []string{"s3", "ks3", "oss", "tos"} {
 					for _, query := range []string{
 						"access-key=ak&secret-access-key=sk",
 						"EXTERNAL_ID=&access-key=ak&secret-access-key=sk",
@@ -287,6 +397,9 @@ func TestNextGenS3ExternalID(t *testing.T) {
 						fmt.Sprintf("IMPORT INTO test.t FROM '%s://bucket?external-id=allowed'", schema),
 						`(?i).*Feature 'IMPORT INTO .*without access key/secret access key or role ARN' is not supported when security enhanced mode is enabled`)
 				}
+				tk.MustMatchErrMsg(
+					"IMPORT INTO test.t FROM 'tos://bucket?external-id=allowed&role-arn=arn'",
+					`(?i).*Feature 'IMPORT INTO from TOS with role ARN' is not supported when security enhanced mode is enabled`)
 				for _, tc := range []struct {
 					name  string
 					param string
@@ -302,7 +415,7 @@ func TestNextGenS3ExternalID(t *testing.T) {
 							require.Equal(t, []string{tc.value}, u.Query()[tc.param])
 							panic("FAIL IT, AS WE CANNOT RUN IT HERE")
 						})
-						for _, schema := range []string{"s3", "oss"} {
+						for _, schema := range []string{"s3", "ks3", "oss", "tos"} {
 							err := tk.QueryToErr(fmt.Sprintf("IMPORT INTO test.t FROM '%s://bucket?%s=%s&access-key=ak&secret-access-key=sk'", schema, tc.param, tc.value))
 							require.ErrorContains(t, err, "FAIL IT, AS WE CANNOT RUN IT HERE")
 						}
@@ -361,7 +474,7 @@ func TestCancelImportJobWithoutDXFTask(t *testing.T) {
 	require.NoError(t, manager.InitMeta(ctx, ":4000", ""))
 
 	assertNoDXFTask := func(jobID int64) {
-		taskKey := importinto.TaskKey(jobID)
+		taskKey := taskkey.ForJob(jobID)
 		tk.MustQuery("select count(1) from mysql.tidb_global_task where task_key = ?", taskKey).
 			Check(testkit.Rows("0"))
 		tk.MustQuery("select count(1) from mysql.tidb_global_task_history where task_key = ?", taskKey).
@@ -531,6 +644,17 @@ func TestImportIntoValidateColAssignmentsWithEncodeCtx(t *testing.T) {
 }
 
 func TestImportIntoChildSessionInheritsMaintenanceFlag(t *testing.T) {
+	t.Run("ReadOnlyEntry", func(t *testing.T) {
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return")
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockModifySchemaReadOnlyDDL", "return")
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("create database ro_import")
+		tk.MustExec("create table ro_import.t(a int)")
+		tk.MustExec("alter database ro_import read only = 1")
+		tk.MustGetErrCode("import into ro_import.t from ''", 3989)
+		tk.MustGetErrCode("import into ro_import.t from select 1 with disable_precheck", 3989)
+	})
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -611,6 +735,13 @@ func TestImportQueryRouting(t *testing.T) {
 	vardef.CloudStorageURI.Store("s3://query-sort")
 	tk.MustExec("insert into query_route_dst values (1)")
 	require.ErrorContains(t, tk.ExecToErr(sql), "target table is not empty")
+	// Only the owner daemon creates the query snapshot's GC barrier.
+	gcStates := store.(kv.StorageWithPD).GetPDClient().GetGCStatesClient(uint32(store.GetCodec().GetKeyspaceID()))
+	state, err := gcStates.GetGCState(context.Background(), pdgc.ExcludeGCBarriers(false))
+	require.NoError(t, err)
+	barriers, err := state.GetGCBarriers()
+	require.NoError(t, err)
+	require.Empty(t, barriers)
 }
 
 type importPlanKeyspaceStore struct {
@@ -671,4 +802,457 @@ func TestNewImportPlanMatchesResolvedInput(t *testing.T) {
 			require.EqualError(t, directErr, sqlErr.Error())
 		})
 	}
+}
+
+func TestSubmitImportTaskNextgen(t *testing.T) {
+	if kerneltype.IsClassic() {
+		t.Skip("This test is only for nextgen")
+	}
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/domain/MockDisableDistTask", "return(true)")
+
+	integration.BeforeTestExternal(t)
+	cluster := integration.NewClusterV3(t, &integration.ClusterConfig{Size: 10})
+	defer cluster.Terminate(t)
+	keyspaceIDs := map[string]uint32{
+		keyspace.System: 1,
+		"ks":            2,
+	}
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/domain/crossks/injectETCDCli",
+		func(cliP **clientv3.Client, ks string) {
+			id, ok := keyspaceIDs[ks]
+			require.True(t, ok)
+			// one client per ks
+			*cliP = cluster.Client(int(id - 1))
+			// we will close the client.
+			cluster.TakeClient(int(id - 1))
+			codec, err := tikv.NewCodecV2(tikv.ModeTxn, &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id}, Name: ks})
+			require.NoError(t, err)
+			etcd.SetEtcdCliByNamespace(*cliP, keyspace.MakeKeyspaceEtcdNamespace(codec))
+		},
+	)
+	sysKSStore, _ := testkit.CreateMockStoreAndDomainForKS(t, keyspace.System)
+	sysKSTK := testkit.NewTestKit(t, sysKSStore)
+	// in uni-store, Store instances are completely isolated, even they have the
+	// same keyspace name, so we store them here and mock the GetStore
+	// TODO use a shared storage for all Store instances.
+	storeMap := make(map[string]kv.Storage, 4)
+	storeMap[keyspace.System] = sysKSStore
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/domain/crossks/beforeGetStore",
+		func(fnP *func(string) (store kv.Storage, err error)) {
+			*fnP = func(ks string) (store kv.Storage, err error) {
+				return storeMap[ks], nil
+			}
+		},
+	)
+	userKSStore, _ := testkit.CreateMockStoreAndDomainForKS(t, "ks")
+	storeMap["ks"] = userKSStore
+	userKSTK := testkit.NewTestKit(t, userKSStore)
+
+	ctx := tikvutil.WithInternalSourceType(context.Background(), kv.InternalDistTask)
+
+	manuallyInitFn := func(t *testing.T, currKSStore, sysKSStore kv.Storage) *storage.TaskManager {
+		t.Helper()
+		// as we have disabled the dist task in domain, we need init the task manager
+		// and framework meta manually.
+		getPoolFn := func(store kv.Storage) tidbutil.SessionPool {
+			pool := pools.NewResourcePool(func() (pools.Resource, error) {
+				return testkit.NewTestKit(t, store).Session(), nil
+			}, 1, 1, time.Second)
+			t.Cleanup(func() {
+				pool.Close()
+			})
+			return pool
+		}
+		taskMgr := storage.NewTaskManager(getPoolFn(currKSStore))
+		storage.SetTaskManager(taskMgr)
+		sysKSTaskMgr := taskMgr
+		if kv.IsUserKS(currKSStore) {
+			sysKSTaskMgr = storage.NewTaskManager(getPoolFn(sysKSStore))
+			storage.SetDXFSvcTaskMgr(sysKSTaskMgr)
+		}
+		require.NoError(t, sysKSTaskMgr.InitMeta(ctx, "tidb", "dxf_service"))
+		return sysKSTaskMgr
+	}
+	setupUserKeyspaceImportJob := func(t *testing.T) (int64, *storage.TaskManager) {
+		t.Helper()
+		sysKSTK.MustExec("delete from mysql.tidb_import_jobs")
+		sysKSTK.MustExec("delete from mysql.tidb_global_task")
+		sysKSTK.MustExec("delete from mysql.tidb_global_task_history")
+		userKSTK.MustExec("delete from mysql.tidb_import_jobs")
+		userKSTK.MustExec("delete from mysql.tidb_global_task")
+		userKSTK.MustExec("delete from mysql.tidb_global_task_history")
+		config.UpdateGlobal(func(conf *config.Config) {
+			conf.KeyspaceName = "ks"
+		})
+		sysKSTaskMgr := manuallyInitFn(t, userKSStore, sysKSStore)
+
+		conn := userKSTK.Session().GetSQLExecutor()
+		jobID, err := importer.CreateJob(ctx, conn, "test", "t", 1,
+			userKSTK.Session().GetSessionVars().User.String(), "", &importer.ImportParameters{}, 123)
+		require.NoError(t, err)
+		return jobID, sysKSTaskMgr
+	}
+
+	t.Run("submit task in system keyspace", func(t *testing.T) {
+		config.UpdateGlobal(func(conf *config.Config) {
+			conf.KeyspaceName = keyspace.System
+		})
+		manuallyInitFn(t, sysKSStore, sysKSStore)
+		jobID, task, err := executor.SubmitImportTask(ctx, &importer.Plan{
+			TableInfo:  &model.TableInfo{},
+			Parameters: &importer.ImportParameters{},
+		}, "import into t from '/path/to/file'")
+		require.NoError(t, err)
+		// both inside system keyspace
+		sysKSTK.MustQuery("select count(1) from mysql.tidb_import_jobs where id = ?", jobID).Check(testkit.Rows("1"))
+		sysKSTK.MustQuery("select count(1) from mysql.tidb_global_task where id = ?", task.ID).Check(testkit.Rows("1"))
+		// user keyspace should not have the job
+		userKSTK.MustQuery("select count(1) from mysql.tidb_import_jobs where id = ?", jobID).Check(testkit.Rows("0"))
+		userKSTK.MustQuery("select count(1) from mysql.tidb_global_task where id = ?", task.ID).Check(testkit.Rows("0"))
+	})
+
+	t.Run("submit task in user keyspace", func(t *testing.T) {
+		sysKSTK.MustExec("delete from mysql.tidb_import_jobs")
+		userKSTK.MustExec("delete from mysql.tidb_global_task")
+		config.UpdateGlobal(func(conf *config.Config) {
+			conf.KeyspaceName = "ks"
+		})
+		manuallyInitFn(t, userKSStore, sysKSStore)
+		jobID, task, err := executor.SubmitImportTask(ctx, &importer.Plan{
+			TableInfo:  &model.TableInfo{},
+			Parameters: &importer.ImportParameters{},
+		}, "import into t from '/path/to/file'")
+		require.NoError(t, err)
+		// job created in user keyspace, task created in system keyspace
+		userKSTK.MustQuery("select count(1) from mysql.tidb_import_jobs where id = ?", jobID).Check(testkit.Rows("1"))
+		sysKSTK.MustQuery("select count(1) from mysql.tidb_global_task where id = ?", task.ID).Check(testkit.Rows("1"))
+		// the reverse is not true.
+		sysKSTK.MustQuery("select count(1) from mysql.tidb_import_jobs where id = ?", jobID).Check(testkit.Rows("0"))
+		userKSTK.MustQuery("select count(1) from mysql.tidb_global_task where id = ?", task.ID).Check(testkit.Rows("0"))
+	})
+
+	t.Run("cancel dangling user keyspace job without DXF task", func(t *testing.T) {
+		jobID, _ := setupUserKeyspaceImportJob(t)
+		sysKSTK.MustQuery("select count(1) from mysql.tidb_global_task where task_key = ?", taskkey.ForJob(jobID)).
+			Check(testkit.Rows("0"))
+
+		userKSTK.MustExec(fmt.Sprintf("cancel import job %d", jobID))
+
+		userKSTK.MustQuery("select status, error_message from mysql.tidb_import_jobs where id = ?", jobID).
+			Check(testkit.Rows("cancelled cancelled by user"))
+		sysKSTK.MustQuery("select count(1) from mysql.tidb_global_task where task_key = ?", taskkey.ForJob(jobID)).
+			Check(testkit.Rows("0"))
+	})
+
+	t.Run("cancel user keyspace job with an archived reverted DXF task", func(t *testing.T) {
+		jobID, sysKSTaskMgr := setupUserKeyspaceImportJob(t)
+		taskID, err := sysKSTaskMgr.CreateTask(ctx, taskkey.ForJob(jobID), proto.ImportInto, "", 1, "", 0, proto.ExtraParams{}, nil)
+		require.NoError(t, err)
+		// This is a synthetic state, not a normal real-world scheduler outcome:
+		// onReverting calls importScheduler.OnDone to fail or cancel the job before
+		// RevertedTask marks the DXF task reverted. Bypassing OnDone here isolates
+		// the check that an existing terminal task is not treated as a missing task.
+		require.NoError(t, sysKSTaskMgr.RevertTask(ctx, taskID, proto.TaskStatePending, fmt.Errorf("already reverted")))
+		require.NoError(t, sysKSTaskMgr.RevertedTask(ctx, taskID))
+		task, err := sysKSTaskMgr.GetTaskByID(ctx, taskID)
+		require.NoError(t, err)
+		require.NoError(t, sysKSTaskMgr.TransferTasks2History(ctx, []*proto.Task{task}))
+		sysKSTK.MustQuery("select count(1) from mysql.tidb_global_task where id = ?", taskID).
+			Check(testkit.Rows("0"))
+		sysKSTK.MustQuery("select state from mysql.tidb_global_task_history where id = ?", taskID).
+			Check(testkit.Rows(string(proto.TaskStateReverted)))
+
+		userKSTK.MustExec(fmt.Sprintf("cancel import job %d", jobID))
+
+		userKSTK.MustQuery("select status from mysql.tidb_import_jobs where id = ?", jobID).
+			Check(testkit.Rows("pending"))
+		sysKSTK.MustQuery("select state from mysql.tidb_global_task_history where id = ?", taskID).
+			Check(testkit.Rows(string(proto.TaskStateReverted)))
+	})
+
+	t.Run("cancel pending user keyspace job when task is created after lookup miss", func(t *testing.T) {
+		jobID, sysKSTaskMgr := setupUserKeyspaceImportJob(t)
+		sysKSTK.MustQuery("select count(1) from mysql.tidb_global_task where task_key = ?", taskkey.ForJob(jobID)).
+			Check(testkit.Rows("0"))
+
+		var lateTaskID atomic.Int64
+		callbackErrCh := make(chan error, 1)
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/afterCancelImportTaskProbeMiss",
+			func(probeMissJobID int64) {
+				if probeMissJobID != jobID {
+					callbackErrCh <- fmt.Errorf("unexpected job ID %d", probeMissJobID)
+					return
+				}
+				taskID, err := sysKSTaskMgr.CreateTask(ctx, taskkey.ForJob(jobID), proto.ImportInto, "", 1, "", 0, proto.ExtraParams{}, nil)
+				if err != nil {
+					callbackErrCh <- err
+					return
+				}
+				lateTaskID.Store(taskID)
+			},
+		)
+
+		cancelErrCh := make(chan error, 1)
+		go func() {
+			_, err := userKSTK.Exec(fmt.Sprintf("cancel import job %d", jobID))
+			cancelErrCh <- err
+		}()
+
+		select {
+		case err := <-cancelErrCh:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			if taskID := lateTaskID.Load(); taskID != 0 {
+				require.NoError(t, sysKSTaskMgr.FailTask(ctx, taskID, proto.TaskStatePending, fmt.Errorf("unblock timed out cancel")))
+				<-cancelErrCh
+			}
+			require.FailNow(t, "cancel import waited for a task created after the cancel-by-key miss")
+		}
+		select {
+		case err := <-callbackErrCh:
+			require.NoError(t, err)
+		default:
+		}
+
+		userKSTK.MustQuery("select status, error_message from mysql.tidb_import_jobs where id = ?", jobID).
+			Check(testkit.Rows("cancelled cancelled by user"))
+		sysKSTK.MustQuery("select state from mysql.tidb_global_task where task_key = ?", taskkey.ForJob(jobID)).
+			Check(testkit.Rows(string(proto.TaskStatePending)))
+	})
+
+	t.Run("submit global-sort task uses async prepare mode", func(t *testing.T) {
+		originalMode := deploymode.Get()
+		t.Cleanup(func() {
+			require.NoError(t, deploymode.Set(originalMode))
+		})
+		require.NoError(t, deploymode.Set(deploymode.Premium))
+		sysKSTK.MustExec("delete from mysql.tidb_import_jobs")
+		sysKSTK.MustExec("delete from mysql.tidb_global_task")
+		config.UpdateGlobal(func(conf *config.Config) {
+			conf.KeyspaceName = keyspace.System
+		})
+		manuallyInitFn(t, sysKSStore, sysKSStore)
+
+		jobID, task, err := executor.SubmitImportTask(ctx, &importer.Plan{
+			TableInfo:       &model.TableInfo{},
+			Parameters:      &importer.ImportParameters{},
+			ThreadCnt:       16,
+			MaxNodeCnt:      8,
+			CloudStorageURI: "local:///tmp/prepare-mode-sort",
+		}, "import into t from 's3://bucket/test.csv'")
+		require.NoError(t, err)
+		sysKSTK.MustQuery("select count(1) from mysql.tidb_import_jobs where id = ?", jobID).Check(testkit.Rows("1"))
+		sysKSTK.MustQuery(
+			"select concurrency, max_node_count, json_extract(extra_params, '$.prepare_mode') "+
+				"from mysql.tidb_global_task where id = ?",
+			task.ID,
+		).Check(testkit.Rows("1 1 1"))
+	})
+
+	t.Run("submit global-sort task in Starter uses synchronous prepare", func(t *testing.T) {
+		originalMode := deploymode.Get()
+		t.Cleanup(func() {
+			require.NoError(t, deploymode.Set(originalMode))
+		})
+		require.NoError(t, deploymode.Set(deploymode.Starter))
+		sysKSTK.MustExec("delete from mysql.tidb_import_jobs")
+		sysKSTK.MustExec("delete from mysql.tidb_global_task")
+		config.UpdateGlobal(func(conf *config.Config) {
+			conf.KeyspaceName = keyspace.System
+		})
+		manuallyInitFn(t, sysKSStore, sysKSStore)
+
+		jobID, task, err := executor.SubmitImportTask(ctx, &importer.Plan{
+			TableInfo:       &model.TableInfo{},
+			Parameters:      &importer.ImportParameters{},
+			ThreadCnt:       4,
+			MaxNodeCnt:      2,
+			CloudStorageURI: "local:///tmp/prepare-mode-sort-starter",
+		}, "import into t from 's3://bucket/test.csv'")
+		require.NoError(t, err)
+		sysKSTK.MustQuery("select count(1) from mysql.tidb_import_jobs where id = ?", jobID).Check(testkit.Rows("1"))
+		sysKSTK.MustQuery(
+			"select concurrency, max_node_count, json_extract(extra_params, '$.prepare_mode') is null "+
+				"from mysql.tidb_global_task where id = ?",
+			task.ID,
+		).Check(testkit.Rows("4 2 1"))
+	})
+}
+
+// maintenanceImportOpenSpy observes child side effects at the import admission boundary.
+type maintenanceImportOpenSpy struct {
+	exec.BaseExecutor
+	opened bool
+}
+
+func (s *maintenanceImportOpenSpy) Open(context.Context) error {
+	s.opened = true
+	return nil
+}
+
+func TestMaintenanceMode(t *testing.T) {
+	const ddlUnavailableMessage = "[executor:8277]During the maintenance window, DDL is currently unavailable. It will be available after maintenance finishes"
+	const importUnavailableMessage = "[executor:8277]During the maintenance window, IMPORT INTO is currently unavailable. It will be available after maintenance finishes"
+	t.Cleanup(config.RestoreFunc())
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.MaintenanceMode = true
+	})
+	// Startup's restricted DDL must work even when user job admission is disabled.
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	if kerneltype.IsClassic() {
+		// Bypass config validation to verify the runtime guards are NextGen-only.
+		tk.MustExec("create table maintenance_classic (a int)")
+		tk.MustExec("alter table maintenance_classic add column b int")
+		tk.MustExec("drop table maintenance_classic")
+		sctx := mock.NewContext()
+		child := &maintenanceImportOpenSpy{BaseExecutor: exec.NewBaseExecutor(sctx, nil, 0)}
+		importExec := &executor.ImportIntoExec{BaseExecutor: exec.NewBaseExecutor(sctx, nil, 0, child)}
+		require.NoError(t, importExec.Open(context.Background()))
+		require.True(t, child.opened)
+		return
+	}
+	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnOthers)
+	for _, sql := range []string{
+		"create table test.starter_target (a int)",
+		"create table test.starter_source (a int)",
+		"alter table test.starter_source add column upgrade_column int",
+		"alter table test.starter_source drop column upgrade_column",
+	} {
+		rs, err := tk.Session().ExecuteInternal(ctx, sql)
+		require.NoError(t, err)
+		require.Nil(t, rs)
+	}
+
+	t.Run("user DDL", func(t *testing.T) {
+		for _, sql := range []string{
+			"create table starter_rejected (a int)",
+			"alter table starter_target add column b int",
+			"alter table starter_target add column b int, add column c int",
+			"drop table starter_target",
+			"create database starter_rejected_db",
+			"create global temporary table starter_global_temp (a int) on commit delete rows",
+		} {
+			require.ErrorContains(t, tk.ExecToErr(sql), ddlUnavailableMessage)
+			tk.MustGetErrCode(sql, 8277)
+		}
+		require.ErrorContains(t, tk.ExecToErr("explain analyze alter table starter_target add column b int"), ddlUnavailableMessage)
+		tk.MustQuery("show tables like 'starter_rejected'").Check(testkit.Rows())
+		tk.MustQuery("select count(*) from information_schema.columns where table_schema = 'test' and table_name = 'starter_target'").Check(testkit.Rows("1"))
+		tk.MustExec("prepare starter_ddl from 'create table starter_prepared (a int)'")
+		require.ErrorContains(t, tk.ExecToErr("execute starter_ddl"), ddlUnavailableMessage)
+		tk.MustExec("deallocate prepare starter_ddl")
+		id, _, _, err := tk.Session().PrepareStmt("create table starter_binary_prepared (a int)")
+		require.NoError(t, err)
+		_, err = tk.Session().ExecutePreparedStmt(context.Background(), id, nil)
+		require.ErrorContains(t, err, ddlUnavailableMessage)
+		require.NoError(t, tk.Session().DropPreparedStmt(id))
+		tk.MustQuery("show tables like 'starter_prepared'").Check(testkit.Rows())
+		tk.MustQuery("show tables like 'starter_binary_prepared'").Check(testkit.Rows())
+	})
+
+	t.Run("local temporary DDL and DML", func(t *testing.T) {
+		tk.MustExec("create temporary table starter_temp (a int)")
+		tk.MustExec("insert into starter_temp values (1)")
+		tk.MustQuery("select * from starter_temp").Check(testkit.Rows("1"))
+		tk.MustExec("drop temporary table starter_temp")
+		tk.MustExec("insert into starter_source values (1)")
+		tk.MustExec("update starter_source set a = 2")
+		tk.MustQuery("select * from starter_source").Check(testkit.Rows("2"))
+		tk.MustExec("delete from starter_source")
+	})
+
+	for _, closeSession := range []bool{false, true} {
+		t.Run(fmt.Sprintf("release existing table locks/close=%t", closeSession), func(t *testing.T) {
+			t.Cleanup(config.RestoreFunc())
+			config.UpdateGlobal(func(conf *config.Config) {
+				conf.EnableTableLock = true
+				conf.DelayCleanTableLock = 0
+				conf.MaintenanceMode = false
+			})
+			lockTK := testkit.NewTestKit(t, store)
+			closed := false
+			t.Cleanup(func() {
+				config.UpdateGlobal(func(conf *config.Config) {
+					conf.MaintenanceMode = false
+				})
+				if !closed {
+					lockTK.Session().Close()
+				}
+			})
+			lockTK.MustExec("use test")
+			lockTK.MustExec("lock tables starter_target write")
+			require.Len(t, lockTK.Session().GetAllTableLocks(), 1)
+			require.ErrorContains(t, tk.ExecToErr("insert into starter_target values (1)"), "Table 'starter_target' was locked")
+			config.UpdateGlobal(func(conf *config.Config) {
+				conf.MaintenanceMode = true
+			})
+			require.ErrorContains(t, lockTK.ExecToErr("lock tables starter_source write"), ddlUnavailableMessage)
+			require.Len(t, lockTK.Session().GetAllTableLocks(), 1)
+			if closeSession {
+				lockTK.Session().Close()
+				closed = true
+			} else {
+				lockTK.MustExec("unlock tables")
+			}
+			require.Empty(t, lockTK.Session().GetAllTableLocks())
+			tk.MustExec("insert into starter_target values (1)")
+			tk.MustExec("delete from starter_target")
+		})
+	}
+
+	t.Run("rejected table lock preserves session state", func(t *testing.T) {
+		t.Cleanup(config.RestoreFunc())
+		config.UpdateGlobal(func(conf *config.Config) {
+			conf.EnableTableLock = true
+		})
+		lockTK := testkit.NewTestKit(t, store)
+		lockTK.MustExec("use test")
+		require.ErrorContains(t, lockTK.ExecToErr("lock tables starter_target write"), ddlUnavailableMessage)
+		require.Empty(t, lockTK.Session().GetAllTableLocks())
+		lockTK.MustExec("create temporary table starter_lock_temp (a int)")
+		lockTK.MustExec("insert into starter_lock_temp values (1)")
+		lockTK.MustQuery("select * from starter_lock_temp").Check(testkit.Rows("1"))
+		lockTK.MustExec("drop temporary table starter_lock_temp")
+		lockTK.MustExec("unlock tables")
+	})
+
+	t.Run("IMPORT INTO", func(t *testing.T) {
+		// NextGen permits FROM SELECT only for materialized view maintenance.
+		vars := tk.Session().GetSessionVars()
+		vars.InMViewMaintenance = true
+		defer func() { vars.InMViewMaintenance = false }()
+		for _, sql := range []string{
+			"import into starter_target from 's3://bucket/disabled.csv'",
+			"import into starter_target from 's3://bucket/disabled.csv' with detached",
+			"import into starter_target from select * from starter_source with disable_precheck",
+			"explain analyze import into starter_target from select * from starter_source with disable_precheck",
+		} {
+			require.ErrorContains(t, tk.ExecToErr(sql), importUnavailableMessage)
+			tk.MustGetErrCode(sql, 8277)
+		}
+		require.NotEmpty(t, tk.MustQuery("explain import into starter_target from select * from starter_source").Rows())
+		tk.MustQuery("show import jobs").Check(testkit.Rows())
+		tk.MustQuery("select count(*) from mysql.tidb_global_task").Check(testkit.Rows("0"))
+		tk.MustQuery("select count(*) from mysql.tidb_global_task_history").Check(testkit.Rows("0"))
+	})
+
+	t.Run("import admission precedes child Open", func(t *testing.T) {
+		sctx := mock.NewContext()
+		child := &maintenanceImportOpenSpy{BaseExecutor: exec.NewBaseExecutor(sctx, nil, 0)}
+		importExec := &executor.ImportIntoExec{BaseExecutor: exec.NewBaseExecutor(sctx, nil, 0, child)}
+		require.ErrorContains(t, importExec.Open(context.Background()), importUnavailableMessage)
+		require.False(t, child.opened)
+		sctx.GetSessionVars().InRestrictedSQL = true
+		require.NoError(t, importExec.Open(context.Background()))
+		require.True(t, child.opened)
+	})
+
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.MaintenanceMode = false
+	})
+	tk.MustExec("create table starter_enabled (a int)")
+	tk.MustExec("alter table starter_enabled add column b int")
+	tk.MustExec("drop table starter_enabled")
 }

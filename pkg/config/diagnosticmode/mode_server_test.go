@@ -42,6 +42,18 @@ func TestTiDBServerGoroutinesInDiagnosticMode(t *testing.T) {
 	if !intest.InTest {
 		t.Skip("diagnosticmode.SetForTest requires the intest build tag")
 	}
+	const sqlListener = "github.com/pingcap/tidb/pkg/server.(*Server).startNetworkListener"
+	const httpListener = "github.com/pingcap/tidb/pkg/server.(*Server).startDiagnosticHTTP.func1"
+	listenersStarted := func(dump []byte) bool {
+		return bytes.Contains(dump, []byte(sqlListener)) && bytes.Contains(dump, []byte(httpListener))
+	}
+	t.Run("listener readiness", func(t *testing.T) {
+		// A newly launched HTTP goroutine can still be at the wrapper entry.
+		pendingHTTP := []byte(sqlListener + "\ngithub.com/pingcap/tidb/pkg/util.(*WaitGroupWrapper).RunWithRecover.func1+0x0")
+		require.False(t, listenersStarted(pendingHTTP))
+		require.False(t, listenersStarted([]byte(httpListener)))
+		require.True(t, listenersStarted([]byte(sqlListener+"\n"+httpListener)))
+	})
 	testsetup.SetupForCommonTest()
 	restoreMode := diagnosticmode.SetForTest(false)
 	t.Cleanup(restoreMode)
@@ -59,16 +71,17 @@ func TestTiDBServerGoroutinesInDiagnosticMode(t *testing.T) {
 	var buf bytes.Buffer
 	goroutineProfile := pprof.Lookup("goroutine")
 	require.NotNil(t, goroutineProfile)
-	// RunInGoTestChan closes after launching the listener, but the goroutine
-	// may not have entered startNetworkListener yet. Wait for that frame before
-	// using the snapshot to check the diagnostic startup behavior.
+	// RunInGoTestChan closes after launching the listeners, but either goroutine
+	// may not have entered its worker yet. In particular, diagnostic HTTP can
+	// still be at the generic RunWithRecover wrapper entry. Wait for both worker
+	// frames before checking the snapshot against the diagnostic allowlist.
 	require.Eventually(t, func() bool {
 		buf.Reset()
 		if err := goroutineProfile.WriteTo(&buf, 1); err != nil {
 			return false
 		}
-		return bytes.Contains(buf.Bytes(), []byte("github.com/pingcap/tidb/pkg/server.(*Server).startNetworkListener"))
-	}, 10*time.Second, 10*time.Millisecond, "network listener did not appear in the goroutine profile")
+		return listenersStarted(buf.Bytes())
+	}, 10*time.Second, 10*time.Millisecond, "SQL and diagnostic HTTP listeners did not appear in the goroutine profile")
 
 	dump := buf.String()
 	require.Contains(t, dump, "goroutine ")
@@ -113,7 +126,7 @@ func assertDiagnosticGoroutineAllowlist(t *testing.T, dump []byte) {
 		"LoadSysVarCacheLoop",
 		"LoadBindingLoop",
 		"LoadStatsDiagnostic",
-		"(*statsSyncLoad).SubLoadWorker",
+		"syncload.(*Loader).SubLoadWorker",
 
 		// SQL listener and the diagnostic HTTP allowlist.
 		"server.(*Server).Run",
@@ -139,9 +152,10 @@ func assertDiagnosticGoroutineAllowlist(t *testing.T, dump []byte) {
 		require.Equal(t, "@", marker)
 		require.Positive(t, count)
 		checked += count
-		if !hasFrames {
-			// debug=1 suppresses runtime.goexit even when it is the only frame.
-			// Resolve the raw PCs so no other frameless stack escapes the allowlist.
+		if !hasFrames || isRuntimeGoexitGroup(groupHeader) {
+			// A goroutine can be sampled after its user function has returned,
+			// in runtime.goexit or runtime.goexit1. debug=1 hides runtime.goexit.
+			// Resolve every raw PC so only runtime exit stacks bypass the allowlist.
 			require.True(t, isRuntimeGoexitGroup(groupHeader), "goroutine group has no frames: %s", group)
 			continue
 		}
@@ -177,7 +191,7 @@ func isRuntimeGoexitGroup(header []byte) bool {
 		// expanding a stack containing known frames.
 		frames := runtime.CallersFrames([]uintptr{uintptr(pc)})
 		frame, more := frames.Next()
-		if frame.Function != "runtime.goexit" || more {
+		if (frame.Function != "runtime.goexit" && frame.Function != "runtime.goexit1") || more {
 			return false
 		}
 	}
