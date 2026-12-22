@@ -1,0 +1,628 @@
+# Issue #73437. Compare the same NOT IN predicates with and without alternative plans.
+# Sort results in the tester to avoid adding a Sort to the plan.
+set @old_alternatives = @@session.tidb_opt_enable_alternative_logical_plans;
+set @old_in_to_join = @@session.tidb_opt_insubq_to_join_and_agg;
+set @old_naaj = @@session.tidb_enable_null_aware_anti_join;
+set tidb_opt_insubq_to_join_and_agg = on;
+set tidb_enable_null_aware_anti_join = on;
+
+drop table if exists files, batches, entries, t, s, words;
+create table files (id int primary key, state int not null, key(state));
+create table batches (id int primary key, file_id int not null, key(file_id));
+create table entries (batch_id int not null, txn_type int not null, key(batch_id, txn_type));
+insert into files values (1,1), (2,1), (3,1), (4,2);
+insert into batches values (10,1), (20,2), (40,4);
+insert into entries values (10,0), (10,1), (10,1), (20,2), (40,2);
+
+create table t (id int primary key, g int not null, k int);
+create table s (id int primary key, g int not null, k int, key(k));
+insert into t values (1,1,1), (2,1,null), (3,2,3), (4,2,4);
+insert into s values (1,1,1), (2,2,null);
+
+# TestNotInThreeTableJoin
+# Batch 10 starts with type 0 in index order. Apply the type filter before Limit 1 to find either match.
+# File 2 has only type 2, file 3 has no batch and only the state predicate excludes file 4.
+set tidb_opt_enable_alternative_logical_plans = off;
+explain format = 'plan_tree'
+select f.id from files f
+where f.state = 1 and f.id not in (
+    select f2.id from files f2
+    join batches b on b.file_id = f2.id
+    join entries e on e.batch_id = b.id
+    where e.txn_type = 1
+) limit 1000;
+-- sorted_result
+select f.id from files f
+where f.state = 1 and f.id not in (
+    select f2.id from files f2
+    join batches b on b.file_id = f2.id
+    join entries e on e.batch_id = b.id
+    where e.txn_type = 1
+) limit 1000;
+-- sorted_result
+select count(*) as cnt from (
+    select f.id from files f
+    where f.state = 1 and f.id not in (
+        select f2.id from files f2
+        join batches b on b.file_id = f2.id
+        join entries e on e.batch_id = b.id
+        where e.txn_type = 1
+    ) limit 1
+) eligible;
+set tidb_opt_enable_alternative_logical_plans = on;
+# The outer file ID must reach batches.file_id. Keep the outer Limit above Apply.
+explain format = 'plan_tree'
+select f.id from files f
+where f.state = 1 and f.id not in (
+    select f2.id from files f2
+    join batches b on b.file_id = f2.id
+    join entries e on e.batch_id = b.id
+    where e.txn_type = 1
+) limit 1000;
+-- sorted_result
+select f.id from files f
+where f.state = 1 and f.id not in (
+    select f2.id from files f2
+    join batches b on b.file_id = f2.id
+    join entries e on e.batch_id = b.id
+    where e.txn_type = 1
+) limit 1000;
+# A tighter outer Limit counts one surviving file, regardless of duplicates.
+explain format = 'plan_tree'
+select count(*) as cnt from (
+    select f.id from files f
+    where f.state = 1 and f.id not in (
+        select f2.id from files f2
+        join batches b on b.file_id = f2.id
+        join entries e on e.batch_id = b.id
+        where e.txn_type = 1
+    ) limit 1
+) eligible;
+-- sorted_result
+select count(*) as cnt from (
+    select f.id from files f
+    where f.state = 1 and f.id not in (
+        select f2.id from files f2
+        join batches b on b.file_id = f2.id
+        join entries e on e.batch_id = b.id
+        where e.txn_type = 1
+    ) limit 1
+) eligible;
+
+# TestNotInIndexedKeys
+# A single table can also use an ordinary index join. Keep the inner filter when probing by key.
+set tidb_opt_enable_alternative_logical_plans = off;
+-- sorted_result
+select id from files where id not in (select file_id from batches);
+explain format = 'plan_tree'
+select f.id from files f where f.state = 1 and f.id not in (select file_id from batches);
+-- sorted_result
+select f.id from files f where f.state = 1 and f.id not in (select file_id from batches);
+-- sorted_result
+select id from files where state = 1 and id not in (select file_id from batches where id > 10);
+-- sorted_result
+select f.id from files f
+where f.state = 1 and f.id not in (
+    select b.file_id from batches b join entries e on e.batch_id = b.id
+    where e.txn_type = 1
+);
+-- sorted_result
+select f.id from files f
+where f.state = 1 and f.id not in (
+    select b.file_id from batches b join entries e on e.batch_id = b.id
+    where e.txn_type = 9
+);
+set tidb_opt_enable_alternative_logical_plans = on;
+explain format = 'plan_tree'
+select id from files where id not in (select file_id from batches);
+-- sorted_result
+select id from files where id not in (select file_id from batches);
+explain format = 'plan_tree'
+select f.id from files f where f.state = 1 and f.id not in (select file_id from batches);
+-- sorted_result
+select f.id from files f where f.state = 1 and f.id not in (select file_id from batches);
+# Only the batch for file 2 passes the inner filter among files in state 1.
+explain format = 'plan_tree'
+select id from files where state = 1 and id not in (select file_id from batches where id > 10);
+-- sorted_result
+select id from files where state = 1 and id not in (select file_id from batches where id > 10);
+explain format = 'plan_tree'
+select f.id from files f
+where f.state = 1 and f.id not in (
+    select b.file_id from batches b join entries e on e.batch_id = b.id
+    where e.txn_type = 1
+);
+-- sorted_result
+select f.id from files f
+where f.state = 1 and f.id not in (
+    select b.file_id from batches b join entries e on e.batch_id = b.id
+    where e.txn_type = 1
+);
+# No transaction has type 9, so all three candidate files survive.
+explain format = 'plan_tree'
+select f.id from files f
+where f.state = 1 and f.id not in (
+    select b.file_id from batches b join entries e on e.batch_id = b.id
+    where e.txn_type = 9
+);
+-- sorted_result
+select f.id from files f
+where f.state = 1 and f.id not in (
+    select b.file_id from batches b join entries e on e.batch_id = b.id
+    where e.txn_type = 9
+);
+
+# TestNotInWithoutInToJoin
+# The IN-to-inner-join setting must not disable correlation of NOT IN.
+set tidb_opt_insubq_to_join_and_agg = off;
+set tidb_opt_enable_alternative_logical_plans = off;
+-- sorted_result
+select f.id from files f
+where f.state = 1 and f.id not in (
+    select f2.id from files f2
+    join batches b on b.file_id = f2.id
+    join entries e on e.batch_id = b.id
+    where e.txn_type = 1
+) limit 1000;
+set tidb_opt_enable_alternative_logical_plans = on;
+explain format = 'plan_tree'
+select f.id from files f
+where f.state = 1 and f.id not in (
+    select f2.id from files f2
+    join batches b on b.file_id = f2.id
+    join entries e on e.batch_id = b.id
+    where e.txn_type = 1
+) limit 1000;
+-- sorted_result
+select f.id from files f
+where f.state = 1 and f.id not in (
+    select f2.id from files f2
+    join batches b on b.file_id = f2.id
+    join entries e on e.batch_id = b.id
+    where e.txn_type = 1
+) limit 1000;
+set tidb_opt_insubq_to_join_and_agg = on;
+
+# TestNotInFilteredProbeCost
+# Raise join costs only for this comparison. Apply must still enforce the batch ID filter.
+set @old_hash_cost = @@session.tidb_opt_hash_join_cost_factor;
+set @old_merge_cost = @@session.tidb_opt_merge_join_cost_factor;
+set @old_index_cost = @@session.tidb_opt_index_join_cost_factor;
+set tidb_opt_hash_join_cost_factor = 1000;
+set tidb_opt_merge_join_cost_factor = 1000;
+set tidb_opt_index_join_cost_factor = 1000;
+set tidb_opt_enable_alternative_logical_plans = off;
+explain format = 'plan_tree'
+select id from files where state = 1 and id not in (select file_id from batches where id > 10);
+-- sorted_result
+select id from files where state = 1 and id not in (select file_id from batches where id > 10);
+set tidb_opt_enable_alternative_logical_plans = on;
+explain format = 'plan_tree'
+select id from files where state = 1 and id not in (select file_id from batches where id > 10);
+-- sorted_result
+select id from files where state = 1 and id not in (select file_id from batches where id > 10);
+set tidb_opt_hash_join_cost_factor = @old_hash_cost;
+set tidb_opt_merge_join_cost_factor = @old_merge_cost;
+set tidb_opt_index_join_cost_factor = @old_index_cost;
+
+# TestNotInNullableKeys
+# A comparison that yields UNKNOWN must not be lost when pushing a predicate into the subquery.
+set tidb_opt_enable_alternative_logical_plans = off;
+explain format = 'plan_tree'
+select id from t where id not in (select k from s);
+-- sorted_result
+select id from t where id not in (select k from s);
+-- sorted_result
+select id from t where k not in (select id from s);
+-- sorted_result
+select id from t where k not in (select k from s);
+-- sorted_result
+select id from t where k not in (select id from s where g = 9);
+-- sorted_result
+select id from t where id not in (select s.id from t x left join s on s.id = x.id);
+-- sorted_result
+select t.id from t left join s on t.id = s.id where s.id not in (select id from s where g = 1);
+-- sorted_result
+select id from t where id not in (select k from s where g = 1);
+set tidb_opt_enable_alternative_logical_plans = on;
+# An inner NULL rules out every non-matching key.
+explain format = 'plan_tree'
+select id from t where id not in (select k from s);
+-- sorted_result
+select id from t where id not in (select k from s);
+# A NULL outer key cannot pass against a non-empty set.
+explain format = 'plan_tree'
+select id from t where k not in (select id from s);
+-- sorted_result
+select id from t where k not in (select id from s);
+explain format = 'plan_tree'
+select id from t where k not in (select k from s);
+-- sorted_result
+select id from t where k not in (select k from s);
+# Even the outer NULL passes against an empty set.
+explain format = 'plan_tree'
+select id from t where k not in (select id from s where g = 9);
+-- sorted_result
+select id from t where k not in (select id from s where g = 9);
+# An outer join can make a primary key nullable on either side of NOT IN.
+explain format = 'plan_tree'
+select id from t where id not in (select s.id from t x left join s on s.id = x.id);
+-- sorted_result
+select id from t where id not in (select s.id from t x left join s on s.id = x.id);
+explain format = 'plan_tree'
+select t.id from t left join s on t.id = s.id where s.id not in (select id from s where g = 1);
+-- sorted_result
+select t.id from t left join s on t.id = s.id where s.id not in (select id from s where g = 1);
+# The selected values happen to be non-NULL, but the projected column is nullable.
+explain format = 'plan_tree'
+select id from t where id not in (select k from s where g = 1);
+-- sorted_result
+select id from t where id not in (select k from s where g = 1);
+
+# TestNotInDuplicateAndNull
+# Repeating key 1 does not change the effect of the NULL in the same set.
+insert into s values (5,1,1);
+set tidb_opt_enable_alternative_logical_plans = off;
+-- sorted_result
+select id from t where id not in (select k from s);
+set tidb_opt_enable_alternative_logical_plans = on;
+explain format = 'plan_tree'
+select id from t where id not in (select k from s);
+-- sorted_result
+select id from t where id not in (select k from s);
+delete from s where id = 5;
+
+# TestNotInWithoutNullAwareAntiJoin
+# With null-aware hash joins disabled the equality must still preserve UNKNOWN.
+set tidb_enable_null_aware_anti_join = off;
+set tidb_opt_enable_alternative_logical_plans = off;
+explain format = 'plan_tree'
+select id from t where id not in (select k from s);
+-- sorted_result
+select id from t where id not in (select k from s);
+-- sorted_result
+select id from t where k not in (select id from s);
+set tidb_opt_enable_alternative_logical_plans = on;
+explain format = 'plan_tree'
+select id from t where id not in (select k from s);
+-- sorted_result
+select id from t where id not in (select k from s);
+explain format = 'plan_tree'
+select id from t where k not in (select id from s);
+-- sorted_result
+select id from t where k not in (select id from s);
+set tidb_enable_null_aware_anti_join = on;
+
+# TestNotInScalarAndRowComparisons
+# Scalar NOT IN must produce a value for every row. In particular, UNKNOWN is visible to the caller.
+set tidb_opt_enable_alternative_logical_plans = off;
+-- sorted_result
+select id, id not in (select id from s) as unmatched from t;
+-- sorted_result
+select id, id not in (select k from s) as unmatched from t;
+-- sorted_result
+select id from t where id = 1 or id not in (select id from s);
+-- sorted_result
+select id, case when id not in (select id from s) then 'keep' else 'skip' end as decision from t;
+-- sorted_result
+select id from t where (id, g) not in (select id, g from s);
+set tidb_opt_enable_alternative_logical_plans = on;
+explain format = 'plan_tree'
+select id, id not in (select id from s) as unmatched from t;
+-- sorted_result
+select id, id not in (select id from s) as unmatched from t;
+explain format = 'plan_tree'
+select id, id not in (select k from s) as unmatched from t;
+-- sorted_result
+select id, id not in (select k from s) as unmatched from t;
+# Row 1 must survive even though it matches the subquery.
+explain format = 'plan_tree'
+select id from t where id = 1 or id not in (select id from s);
+-- sorted_result
+select id from t where id = 1 or id not in (select id from s);
+explain format = 'plan_tree'
+select id, case when id not in (select id from s) then 'keep' else 'skip' end as decision from t;
+-- sorted_result
+select id, case when id not in (select id from s) then 'keep' else 'skip' end as decision from t;
+# The two rows with id = 2 have different g values. Compare both columns.
+explain format = 'plan_tree'
+select id from t where (id, g) not in (select id, g from s);
+-- sorted_result
+select id from t where (id, g) not in (select id, g from s);
+
+# TestNotInCorrelatedAndLimited
+# Group 2 contains IDs 2 and 3. LIMIT 1 keeps only 2 in the subquery, so outer ID 3 survives.
+insert into s values (3,2,null);
+set tidb_opt_enable_alternative_logical_plans = off;
+explain format = 'plan_tree'
+select id from t where id not in (select id from s where s.g = t.g);
+-- sorted_result
+select id from t where id not in (select id from s where s.g = t.g);
+explain format = 'plan_tree'
+select id from t where id not in (select id from s where s.g = t.g order by id limit 1);
+-- sorted_result
+select id from t where id not in (select id from s where s.g = t.g order by id limit 1);
+-- sorted_result
+select id from t where id not in (select id from s order by id limit 1);
+-- sorted_result
+select id from t where id not in (select id from s order by id limit 1 offset 1);
+set tidb_opt_enable_alternative_logical_plans = on;
+explain format = 'plan_tree'
+select id from t where id not in (select id from s where s.g = t.g);
+-- sorted_result
+select id from t where id not in (select id from s where s.g = t.g);
+# An already correlated subquery with a limit can use the existing Apply path.
+explain format = 'plan_tree'
+select id from t where id not in (select id from s where s.g = t.g order by id limit 1);
+-- sorted_result
+select id from t where id not in (select id from s where s.g = t.g order by id limit 1);
+explain format = 'plan_tree'
+select id from t where id not in (select id from s order by id limit 1);
+-- sorted_result
+select id from t where id not in (select id from s order by id limit 1);
+# Only the second key is excluded. Pushing equality below the offset would lose it.
+explain format = 'plan_tree'
+select id from t where id not in (select id from s order by id limit 1 offset 1);
+-- sorted_result
+select id from t where id not in (select id from s order by id limit 1 offset 1);
+delete from s where id = 3;
+
+# TestNotInInnerPlan
+# Preserve the subquery result before evaluating NOT IN.
+set tidb_opt_enable_alternative_logical_plans = off;
+-- sorted_result
+select id from t where id not in (select max(id) from s);
+-- sorted_result
+select id from t where id not in (select max(x.id) from t x group by x.g);
+-- sorted_result
+select id from t where id not in (select id + 1 from s);
+-- sorted_result
+select id from t where id not in (select cast(id as char) from s);
+-- sorted_result
+select id from t where id not in (
+    select x.id from s x left join t y on y.id = x.id and y.g = x.g
+    where y.id is null
+);
+-- sorted_result
+select id from t where id not in (
+    select id from (select id, row_number() over (order by id desc) as rn from s) ranked
+    where rn = 1
+);
+-- sorted_result
+select id from t where id not in (select id from s where rand() < 0);
+set tidb_opt_enable_alternative_logical_plans = on;
+explain format = 'plan_tree'
+select id from t where id not in (select max(id) from s);
+-- sorted_result
+select id from t where id not in (select max(id) from s);
+# The group maxima are 2 and 4. Filtering by the outer key first would exclude all four rows.
+explain format = 'plan_tree'
+select id from t where id not in (select max(x.id) from t x group by x.g);
+-- sorted_result
+select id from t where id not in (select max(x.id) from t x group by x.g);
+explain format = 'plan_tree'
+select id from t where id not in (select id + 1 from s);
+-- sorted_result
+select id from t where id not in (select id + 1 from s);
+explain format = 'plan_tree'
+select id from t where id not in (select cast(id as char) from s);
+-- sorted_result
+select id from t where id not in (select cast(id as char) from s);
+# The projected key is non-NULL. Only the unmatched left row contributes to the set.
+explain format = 'plan_tree'
+select id from t where id not in (
+    select x.id from s x left join t y on y.id = x.id and y.g = x.g
+    where y.id is null
+);
+-- sorted_result
+select id from t where id not in (
+    select x.id from s x left join t y on y.id = x.id and y.g = x.g
+    where y.id is null
+);
+# Rank the full set before comparing the highest key.
+explain format = 'plan_tree'
+select id from t where id not in (
+    select id from (select id, row_number() over (order by id desc) as rn from s) ranked
+    where rn = 1
+);
+-- sorted_result
+select id from t where id not in (
+    select id from (select id, row_number() over (order by id desc) as rn from s) ranked
+    where rn = 1
+);
+# The predicate is volatile but always false.
+explain format = 'plan_tree'
+select id from t where id not in (select id from s where rand() < 0);
+-- sorted_result
+select id from t where id not in (select id from s where rand() < 0);
+
+# TestNotInDifferentCollations
+# The binary collation wins the comparison. Probing the case-insensitive key could also match 'A' to 'a'.
+create table words (
+    id int primary key,
+    bin_key varchar(8) character set utf8mb4 collate utf8mb4_bin not null,
+    ci_key varchar(8) character set utf8mb4 collate utf8mb4_general_ci not null,
+    key(ci_key)
+);
+insert into words values (1,'A','a'), (2,'b','b'), (3,'z','y');
+set tidb_opt_enable_alternative_logical_plans = off;
+-- sorted_result
+select id from words where bin_key not in (select ci_key from words);
+set tidb_opt_enable_alternative_logical_plans = on;
+explain format = 'plan_tree'
+select id from words where bin_key not in (select ci_key from words);
+-- sorted_result
+select id from words where bin_key not in (select ci_key from words);
+
+# TestNotInMixedSubqueries
+# One predicate can request the correlate round for the statement. Check each sibling independently.
+set tidb_opt_enable_alternative_logical_plans = off;
+-- sorted_result
+select id from t where id not in (select id from s) and id not in (select k from s);
+-- sorted_result
+select f.id from files f
+where f.state = 1 and f.id not in (
+    select b.file_id from batches b join entries e on e.batch_id = b.id
+    where e.txn_type = 1
+)
+and f.id not in (select k from s);
+-- sorted_result
+select f.id from files f
+where f.state = 1 and f.id not in (
+    select b.file_id from batches b join entries e on e.batch_id = b.id
+    where e.txn_type = 1
+)
+and f.id not in (select id from s order by id limit 1 offset 1);
+-- sorted_result
+select f.id from files f
+where f.state = 1 and f.id in (
+    select b.file_id from batches b join entries e on e.batch_id = b.id
+)
+and f.id not in (select k from s);
+-- sorted_result
+select f.id from files f
+where f.state = 1 and f.id not in (
+    select b.file_id from batches b join entries e on e.batch_id = b.id
+    where e.txn_type = 1
+)
+and f.id not in (
+    select b.file_id from batches b join entries e on e.batch_id = b.id
+    where e.txn_type = 2
+);
+-- sorted_result
+select f.id, f.id not in (select id from s) as unmatched
+from files f
+where f.state = 1 and f.id not in (
+    select b.file_id from batches b join entries e on e.batch_id = b.id
+    where e.txn_type = 1
+);
+set tidb_opt_enable_alternative_logical_plans = on;
+# The first anti join leaves rows 3 and 4. The NULL in the second set rules out both.
+explain format = 'plan_tree'
+select id from t where id not in (select id from s) and id not in (select k from s);
+-- sorted_result
+select id from t where id not in (select id from s) and id not in (select k from s);
+# Keep the NULL-aware join alongside the correlated file lookup.
+explain format = 'plan_tree'
+select f.id from files f
+where f.state = 1 and f.id not in (
+    select b.file_id from batches b join entries e on e.batch_id = b.id
+    where e.txn_type = 1
+)
+and f.id not in (select k from s);
+-- sorted_result
+select f.id from files f
+where f.state = 1 and f.id not in (
+    select b.file_id from batches b join entries e on e.batch_id = b.id
+    where e.txn_type = 1
+)
+and f.id not in (select k from s);
+# The limited set contains only 2, so file 3 survives.
+explain format = 'plan_tree'
+select f.id from files f
+where f.state = 1 and f.id not in (
+    select b.file_id from batches b join entries e on e.batch_id = b.id
+    where e.txn_type = 1
+)
+and f.id not in (select id from s order by id limit 1 offset 1);
+-- sorted_result
+select f.id from files f
+where f.state = 1 and f.id not in (
+    select b.file_id from batches b join entries e on e.batch_id = b.id
+    where e.txn_type = 1
+)
+and f.id not in (select id from s order by id limit 1 offset 1);
+# A positive IN can request the round but cannot make a nullable NOT IN eligible.
+explain format = 'plan_tree'
+select f.id from files f
+where f.state = 1 and f.id in (
+    select b.file_id from batches b join entries e on e.batch_id = b.id
+)
+and f.id not in (select k from s);
+-- sorted_result
+select f.id from files f
+where f.state = 1 and f.id in (
+    select b.file_id from batches b join entries e on e.batch_id = b.id
+)
+and f.id not in (select k from s);
+# Both anti joins can probe by file ID. Only the file with no batch survives.
+explain format = 'plan_tree'
+select f.id from files f
+where f.state = 1 and f.id not in (
+    select b.file_id from batches b join entries e on e.batch_id = b.id
+    where e.txn_type = 1
+)
+and f.id not in (
+    select b.file_id from batches b join entries e on e.batch_id = b.id
+    where e.txn_type = 2
+);
+-- sorted_result
+select f.id from files f
+where f.state = 1 and f.id not in (
+    select b.file_id from batches b join entries e on e.batch_id = b.id
+    where e.txn_type = 1
+)
+and f.id not in (
+    select b.file_id from batches b join entries e on e.batch_id = b.id
+    where e.txn_type = 2
+);
+# The scalar NOT IN must return a value for each surviving file.
+explain format = 'plan_tree'
+select f.id, f.id not in (select id from s) as unmatched
+from files f
+where f.state = 1 and f.id not in (
+    select b.file_id from batches b join entries e on e.batch_id = b.id
+    where e.txn_type = 1
+);
+-- sorted_result
+select f.id, f.id not in (select id from s) as unmatched
+from files f
+where f.state = 1 and f.id not in (
+    select b.file_id from batches b join entries e on e.batch_id = b.id
+    where e.txn_type = 1
+);
+
+# TestNotInWithoutProbeIndexes
+# Without a selective outer predicate or secondary indexes, the original join plan can still win.
+alter table batches drop index file_id;
+alter table entries drop index batch_id;
+set tidb_opt_enable_alternative_logical_plans = off;
+explain format = 'plan_tree'
+select f.id from files f
+where f.id not in (
+    select f2.id from files f2
+    join batches b on b.file_id = f2.id
+    join entries e on e.batch_id = b.id
+    where e.txn_type = 1
+);
+-- sorted_result
+select f.id from files f
+where f.id not in (
+    select f2.id from files f2
+    join batches b on b.file_id = f2.id
+    join entries e on e.batch_id = b.id
+    where e.txn_type = 1
+);
+set tidb_opt_enable_alternative_logical_plans = on;
+# Without the state filter, file 4 also survives.
+explain format = 'plan_tree'
+select f.id from files f
+where f.id not in (
+    select f2.id from files f2
+    join batches b on b.file_id = f2.id
+    join entries e on e.batch_id = b.id
+    where e.txn_type = 1
+);
+-- sorted_result
+select f.id from files f
+where f.id not in (
+    select f2.id from files f2
+    join batches b on b.file_id = f2.id
+    join entries e on e.batch_id = b.id
+    where e.txn_type = 1
+);
+
+drop table files, batches, entries, t, s, words;
+set tidb_enable_null_aware_anti_join = @old_naaj;
+set tidb_opt_insubq_to_join_and_agg = @old_in_to_join;
+set tidb_opt_enable_alternative_logical_plans = @old_alternatives;
