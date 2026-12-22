@@ -2598,19 +2598,26 @@ func (*preprocessor) resolveCreateTableStmt(node *ast.CreateTableStmt) {
 }
 
 func (p *preprocessor) resolveAlterTableStmt(node *ast.AlterTableStmt) {
+	resolveReference := func(cons *ast.Constraint) {
+		if cons == nil || cons.Refer == nil {
+			return
+		}
+		if cons.Refer.Table != nil && cons.Refer.Table.Schema.L == "" && node.Table.Schema.L != "" {
+			cons.Refer.Table.Schema = ast.NewCIStr(node.Table.Schema.L)
+		}
+		if cons.Tp == ast.ConstraintForeignKey {
+			// when foreign_key_checks is off, should ignore err when refer table is not exists.
+			p.flag |= inCreateOrDropTable
+		}
+	}
 	for _, spec := range node.Specs {
 		if spec.Tp == ast.AlterTableRenameTable {
 			p.flag |= inCreateOrDropTable
-			break
-		}
-		if spec.Tp == ast.AlterTableAddConstraint && spec.Constraint.Refer != nil {
-			table := spec.Constraint.Refer.Table
-			if table.Schema.L == "" && node.Table.Schema.L != "" {
-				table.Schema = ast.NewCIStr(node.Table.Schema.L)
-			}
-			if spec.Constraint.Tp == ast.ConstraintForeignKey {
-				// when foreign_key_checks is off, should ignore err when refer table is not exists.
-				p.flag |= inCreateOrDropTable
+		} else if spec.Tp == ast.AlterTableAddConstraint {
+			resolveReference(spec.Constraint)
+		} else if spec.Tp == ast.AlterTableAddColumns {
+			for _, cons := range spec.NewConstraints {
+				resolveReference(cons)
 			}
 		}
 	}
