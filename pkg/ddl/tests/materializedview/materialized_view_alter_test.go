@@ -440,6 +440,13 @@ func TestAlterTableWithMaterializedViewDependencies(t *testing.T) {
 	showCreate = tk.MustQuery("show create table t").Rows()[0][1].(string)
 	require.Contains(t, showCreate, "`B` int(11)")
 
+	showCreate = tk.MustQuery("show create table `$mlog$t`").Rows()[0][1].(string)
+	require.Contains(t, showCreate, "`b` int(11)")
+
+	tk.MustExec("insert into t values (3, 30)")
+	tk.MustExec("refresh materialized view mv_where fast")
+	tk.MustQuery("select a, cnt from mv_where order by a").Check(testkit.Rows("1 1", "3 1"))
+
 	err = tk.ExecToErr("alter table t modify column b bigint not null")
 	require.ErrorContains(t, err, "does not support modifying columns used in WHERE clause")
 	err = tk.ExecToErr("alter table t change column a a2 bigint")
