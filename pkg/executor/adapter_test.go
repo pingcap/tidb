@@ -505,6 +505,8 @@ func TestWriteSlowLog(t *testing.T) {
 	// tidb_slow_log_threshold is 300ms and tidb_slow_log_rules is empty
 	checkWriteSlowLog(false)
 
+	originalThreshold := fmt.Sprint(tk.MustQuery("select @@tidb_slow_log_threshold").Rows()[0][0])
+	defer tk.MustExec("set tidb_slow_log_threshold = " + originalThreshold)
 	tk.MustExec("set tidb_slow_log_threshold=0;")
 	checkWriteSlowLog(true)
 
@@ -523,13 +525,15 @@ func TestWriteSlowLog(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, rs)
 		recorded.TakeAll()
-		killer := &tk.Session().GetSessionVars().SQLKiller
+		vars := tk.Session().GetSessionVars()
+		killer := &vars.SQLKiller
 		killer.SendKillSignal(sqlkiller.QueryMemoryExceeded)
 		err = rs.Next(context.Background(), rs.NewChunk(nil))
 		killer.Reset()
 		require.True(t, exeerrors.ErrMemoryExceedForQuery.Equal(err), err)
 		require.NoError(t, rs.Close())
-		entries := recorded.All()
+		// At threshold zero the global logger also records background DDL queries.
+		entries := recorded.FilterMessageSnippet(fmt.Sprintf("# Conn_ID: %d\n", vars.ConnectionID)).All()
 		require.Len(t, entries, 1)
 		require.Contains(t, entries[0].Message, "Succ: false")
 	})
