@@ -1173,6 +1173,9 @@ func generateCSVConfig(
 		csvConfig.AllowEmptyLine = true
 		csvConfig.QuotedNullIsText = !nullValueOptEnclosed
 		csvConfig.UnescapedQuote = true
+	} else {
+		// for import into; each row is consumed before the next ReadRow
+		csvConfig.ReuseRecordBuffer = true
 	}
 	return csvConfig
 }
