@@ -685,10 +685,22 @@ impl Timers {
         (first != 0).then(|| std::time::Duration::from_nanos(first.saturating_sub(nanotime())))
     }
 
-    fn fire(&self) {
-        while self.remaining() == Some(std::time::Duration::ZERO) {
+    /// Wakes the due timers. `recent` is a clock reading taken just now
+    /// (0 for none): a worker turn passes the one it read after the
+    /// goroutine it ran, instead of reading the clock again (Go's
+    /// `checkTimers` takes one `now` for the turn too).
+    fn fire(&self, recent: u64) {
+        if self.first.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let now = if recent != 0 { recent } else { nanotime() };
+        loop {
+            let first = self.first.load(Ordering::Acquire);
+            if first == 0 || first > now {
+                return;
+            }
             let mut queue = self.queue.lock();
-            let Some(waker) = queue.pop_due(nanotime()) else {
+            let Some(waker) = queue.pop_due(now) else {
                 return;
             };
             self.update(&queue);
@@ -2477,20 +2489,24 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
     let parking = &shared.thread.get().unwrap().parking;
     let mut last_poll = nanotime();
     let mut io_turn = true;
+    // The clock as the last goroutine's run ended, read once for this turn's
+    // timers, netpoll slice and thief check (0: none, read afresh).
+    let mut recent = 0u64;
     loop {
         if parking.pending.load(Ordering::Relaxed) {
             // Acquire work from every wake coalesced before this turn.
             parking.pending.swap(false, Ordering::SeqCst);
         }
         sched.drain_inject();
-        shared.timers.fire();
+        shared.timers.fire(recent);
         if shared.net.waiting() {
-            let now = nanotime();
+            let now = if recent != 0 { recent } else { nanotime() };
             if now.saturating_sub(last_poll) >= net_slice_ns() {
                 shared.net.poll(Some(std::time::Duration::ZERO), parking);
                 last_poll = now;
             }
         }
+        recent = 0;
 
         // Alternate under load so neither a hot transport nor an always
         // runnable statement can starve the other; the goroutines that were
@@ -2526,13 +2542,13 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
             io_turn = g.is_some();
             if let Some(g) = g {
                 sched.note_pick();
-                run_g(sched, g, current);
+                recent = run_g(sched, g, current);
             } else if let Some(task) = runnable {
                 reconcile_entered(&[]);
                 task.run();
             }
             if shared.runq_len.load(Ordering::Relaxed) != 0 || !shared.io.is_empty() {
-                shared.wake_thief(nanotime());
+                shared.wake_thief(if recent != 0 { recent } else { nanotime() });
             }
             continue;
         }
@@ -2570,8 +2586,8 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
     }
 }
 
-/// Go `execute`: one poll of a goroutine.
-fn run_g(sched: &LocalSched, g: Arc<G>, current: &Cell<*const Running>) {
+/// Go `execute`: one poll of a goroutine. Returns the clock as it ended.
+fn run_g(sched: &LocalSched, g: Arc<G>, current: &Cell<*const Running>) -> u64 {
     g.set_state(G_RUNNING);
     if crate::sched_latency::on() {
         let woken_at = g.woken_at.swap(0, Ordering::Acquire);
@@ -2587,12 +2603,13 @@ fn run_g(sched: &LocalSched, g: Arc<G>, current: &Cell<*const Running>) {
     // SAFETY: on the owning worker thread; the poll does not reach these
     // fields (a wake only moves `state` and the entry's `Arc`).
     let (task, waker) = unsafe { (&mut *g.task.get(), &*g.waker.get()) };
-    let (Some(task), Some(waker)) = (task.as_mut(), waker.as_ref()) else { return };
+    let (Some(task), Some(waker)) = (task.as_mut(), waker.as_ref()) else { return 0 };
     let mut cx = Context::from_waker(waker);
     sched.polling.set(true);
     let started = nanotime();
     let polled = task.resume(&mut cx, current);
-    g.note_run(nanotime().saturating_sub(started));
+    let ended = nanotime();
+    g.note_run(ended.saturating_sub(started));
     sched.polling.set(false);
     match polled {
         Poll::Ready(()) => {
@@ -2617,6 +2634,7 @@ fn run_g(sched: &LocalSched, g: Arc<G>, current: &Cell<*const Running>) {
         }
         Poll::Pending => g.set_state(G_IDLE),
     }
+    ended
 }
 
 /// Calls `f` with the waker of the caller: the running goroutine's, or the
@@ -3141,7 +3159,7 @@ fn sysmon(workers: &[Arc<Shared>]) {
                 // A mobile HTTP/2 task may have armed a timer here before
                 // this goroutine occupied the worker. Its wake can be
                 // processed elsewhere, even if this worker cannot yield.
-                shared.timers.fire();
+                shared.timers.fire(0);
             }
             // Go sysmon: "poll network if not polled for more than 10ms".
             // A worker held by one long poll does not reach its selector;
