@@ -814,6 +814,23 @@ func TestMaterializedViewSchemaInferenceWithReadStaleness(t *testing.T) {
 		Check(testkit.Rows("$mlog$t_stale v bigint", "mv_stale lo bigint", "t_stale v bigint"))
 }
 
+func TestMaterializedViewSchemaInferenceWithIsolationReadEngines(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (k int not null, v int not null, index(k))")
+	tk.MustExec("create materialized view log on t (k, v)")
+	tk.MustExec("create materialized view mv (k, lo, cnt) as select k, min(v), count(1) from t group by k")
+
+	// The table has no TiFlash replica. Only schema inference can ignore the read restrictions.
+	tk.MustExec("set tidb_isolation_read_engines = 'tiflash'")
+	tk.MustExec("set tidb_mview_maintain_isolation_read_engines = 'tiflash'")
+	tk.MustExec("alter table t modify column v bigint not null")
+	require.ErrorContains(t, tk.ExecToErr("select * from t"), "No access path")
+	tk.MustQuery("select table_name, column_name, data_type from information_schema.columns where table_schema = 'test' and table_name in ('t', '$mlog$t', 'mv') and column_name in ('v', 'lo') order by table_name").
+		Check(testkit.Rows("$mlog$t v bigint", "mv lo bigint", "t v bigint"))
+}
+
 func TestMaterializedViewCompositeIndexWideningRollback(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := newMViewTestKit(t, store)

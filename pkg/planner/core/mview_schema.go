@@ -19,6 +19,7 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -63,8 +64,15 @@ func InferMaterializedViewSchema(
 	); err != nil {
 		return nil, err
 	}
-	savedBlockNames := sctx.GetSessionVars().PlannerSelectBlockAsName.Load()
-	defer sctx.GetSessionVars().PlannerSelectBlockAsName.Store(savedBlockNames)
+	vars := sctx.GetSessionVars()
+	savedBlockNames := vars.PlannerSelectBlockAsName.Load()
+	defer vars.PlannerSelectBlockAsName.Store(savedBlockNames)
+	// Inference never reads rows, so the caller's engine restrictions must not
+	// eliminate all access paths while building the logical plan.
+	savedEngines := vars.IsolationReadEngines
+	vars.IsolationReadEngines = map[kv.StoreType]struct{}{kv.TiKV: {}, kv.TiFlash: {}, kv.TiDB: {}}
+	defer func() { vars.IsolationReadEngines = savedEngines }()
+
 	builder, _ := NewPlanBuilder(planBuilderOptUseProvidedInfoSchemaAsIs{}).Init(sctx.GetPlanCtx(), planIS, hint.NewQBHintHandler(nil))
 	p, err := builder.Build(ctx, node)
 	if err != nil {
