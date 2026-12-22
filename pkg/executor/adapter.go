@@ -414,6 +414,9 @@ type ExecStmt struct {
 
 	StmtNode ast.StmtNode
 
+	// EXECUTE keeps its wrapper in StmtNode even after the plan is unwrapped.
+	preparedSensitiveStmt ast.SensitiveStmtNode
+
 	Ctx sessionctx.Context
 
 	// LowerPriority represents whether to lower the execution priority of a query.
@@ -908,6 +911,14 @@ func (a *ExecStmt) inheritContextFromExecuteStmt() {
 	}
 }
 
+func (a *ExecStmt) sensitiveStmt() ast.SensitiveStmtNode {
+	if a.preparedSensitiveStmt != nil {
+		return a.preparedSensitiveStmt
+	}
+	stmt, _ := a.StmtNode.(ast.SensitiveStmtNode)
+	return stmt
+}
+
 func (a *ExecStmt) getSQLForProcessInfo() string {
 	sql := a.Text()
 	if simple, ok := a.Plan.(*plannercore.Simple); ok && simple.Statement != nil {
@@ -915,7 +926,7 @@ func (a *ExecStmt) getSQLForProcessInfo() string {
 			// Use SecureText to avoid leak password information.
 			sql = ss.SecureText()
 		}
-	} else if sn, ok2 := a.StmtNode.(ast.SensitiveStmtNode); ok2 {
+	} else if sn := a.sensitiveStmt(); sn != nil {
 		// such as import into statement
 		sql = sn.SecureText()
 	}
@@ -2497,7 +2508,7 @@ func (a *ExecStmt) SummaryStmt(succ bool, statementRUTotal ...float64) {
 // GetOriginalSQL returns the in-memory statement summary sample. Log redaction
 // applies at persistence time, but sensitive statements must never retain secrets.
 func (a *ExecStmt) GetOriginalSQL() string {
-	if sensitiveStmt, ok := a.StmtNode.(ast.SensitiveStmtNode); ok {
+	if sensitiveStmt := a.sensitiveStmt(); sensitiveStmt != nil {
 		return sensitiveStmt.SecureText()
 	}
 	sessVars := a.Ctx.GetSessionVars()
@@ -2555,7 +2566,7 @@ func (a *ExecStmt) GetTextToLog(keepHint bool) string {
 		} else {
 			sql, _ = sessVars.StmtCtx.SQLDigest()
 		}
-	} else if sensitiveStmt, ok := a.StmtNode.(ast.SensitiveStmtNode); ok {
+	} else if sensitiveStmt := a.sensitiveStmt(); sensitiveStmt != nil {
 		sql = sensitiveStmt.SecureText()
 	} else {
 		sql = redact.String(rmode, sessVars.StmtCtx.OriginalSQL+sessVars.PlanCacheParams.String())
@@ -2602,7 +2613,7 @@ func (a *ExecStmt) updatePrevStmt() {
 	if rmode == errors.RedactLogEnable {
 		sql, _ := sessVars.StmtCtx.SQLDigest()
 		sessVars.PrevStmt.SetText(sql)
-	} else if sensitiveStmt, ok := a.StmtNode.(ast.SensitiveStmtNode); ok {
+	} else if sensitiveStmt := a.sensitiveStmt(); sensitiveStmt != nil {
 		sql := sensitiveStmt.SecureText()
 		sessVars.PrevStmt.SetText(sql)
 	} else {

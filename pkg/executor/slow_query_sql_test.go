@@ -102,6 +102,13 @@ func TestSlowQuerySensitiveQuery(t *testing.T) {
 			"create user {user_sensitive@% password = ***};",
 			"set password for user user_sensitive@%;",
 		))
+
+	tk.MustExec(`prepare stmt from "alter user 'user_sensitive'@'%' identified by 'alter_secret'"`)
+	tk.MustExec("execute stmt")
+	const secureSQL = "alter user {user_sensitive@% password = ***}"
+	require.Equal(t, secureSQL, tk.Session().GetSessionVars().PrevStmt.String())
+	tk.MustQuery("select query from information_schema.slow_query where prepared = 1").
+		Check(testkit.Rows(secureSQL + ";"))
 }
 
 func TestSlowQueryNonPrepared(t *testing.T) {
