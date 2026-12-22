@@ -1337,17 +1337,20 @@ impl Session {
         self.mdl_statement_tables.write().clear();
         let schema_version = self.lock_catalog()?.schema_version();
         if let Some(names) = kept.and_then(|kept| kept.get(schema_version)) {
-            return self.record_mdl_related_tables(template, &names);
+            self.record_mdl_related_tables(template, &names)?;
+        } else {
+            let mut stmt = template.clone();
+            let names = tidb_planner::preprocess::preprocess(&mut stmt, &*self)
+                .map_err(tidb_executor::driver::planner_error_to_driver)?
+                .table_names
+                .share();
+            if let Some(kept) = kept {
+                kept.set(schema_version, std::sync::Arc::clone(&names));
+            }
+            self.record_mdl_related_tables(&stmt, &names)?;
         }
-        let mut stmt = template.clone();
-        let names = tidb_planner::preprocess::preprocess(&mut stmt, &*self)
-            .map_err(tidb_executor::driver::planner_error_to_driver)?
-            .table_names
-            .share();
-        if let Some(kept) = kept {
-            kept.set(schema_version, std::sync::Arc::clone(&names));
-        }
-        self.record_mdl_related_tables(&stmt, &names)
+        self.mdl_tables_recorded_by_plan_cache = true;
+        Ok(())
     }
 
     /// Returns whether a table changed since the transaction began was
@@ -1775,9 +1778,13 @@ impl Session {
         dml_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
     ) -> Result<PendingExecution, DriverError> {
         // A statement locks nothing until its preprocessing decides it does
-        // (`record_mdl_related_tables`).
-        self.mdl_statement_locks = crate::MdlStatementLocks::Off;
-        self.mdl_statement_tables.write().clear();
+        // (`record_mdl_related_tables`), unless a cached EXECUTE recorded its
+        // tables already (`update_prepared_tables_for_plan_cache`).
+        let mdl_recorded = std::mem::take(&mut self.mdl_tables_recorded_by_plan_cache);
+        if !mdl_recorded {
+            self.mdl_statement_locks = crate::MdlStatementLocks::Off;
+            self.mdl_statement_tables.write().clear();
+        }
         // Go `ResetContextOfStmt`'s new `StmtCtx`: no related tables yet.
         self.statement_handles.stmt_related_table_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         // Go `ResetContextOfStmt`'s `PreserveFoundRows`, by the statement it
@@ -1846,7 +1853,9 @@ impl Session {
             // not the active transaction or its write buffer.
             return self.run_snapshot_statement_in_transaction(self.vars.snapshot_ts(), stmt);
         }
-        self.record_mdl_related_tables(&stmt, &scan.table_names)?;
+        if !mdl_recorded {
+            self.record_mdl_related_tables(&stmt, &scan.table_names)?;
+        }
         // Go `resolveExecuteStmt`: an EXECUTE of a statement PREPAREd as a
         // stale read reads where its evaluator says.
         if prepared.is_some() {

@@ -145,7 +145,7 @@ fn statements_stay_within_their_stack_budgets_on_a_goroutine() {
 #[test]
 fn statements_stay_within_their_lock_budgets() {
     tidb_logutil::set_level("info").unwrap();
-    let budgets = if tidb_config_kerneltype::is_next_gen() { [u64::MAX; 9] } else { LOCK_BUDGETS };
+    let budgets = if tidb_config_kerneltype::is_next_gen() { [u64::MAX; 10] } else { LOCK_BUDGETS };
     let mut session = Session::new();
     session
         .run("create table t (id int primary key, c1 int, c2 int, c3 int, c4 int, c5 int, key k2 (c2))")
@@ -203,6 +203,16 @@ fn statements_stay_within_their_lock_budgets() {
             session.execute_prepared_stmt(&prepared, &values).unwrap();
         });
     }
+    // A cached EXECUTE inside a transaction records its tables' metadata
+    // locks once, as Go's `GetPlanFromPlanCache` does, not again in the
+    // compile funnel (the budget is tight: a second recording is 5 locks).
+    let prepared = session.prepare_stmt("update t set c1 = c1 + 1 where id = ?").unwrap();
+    let values = [tidb_param::PreparedValue::SignedLongLong(3)];
+    check(&mut session, "begin; prepared: update t set c1 = c1 + 1 where id = ?; commit", budgets[9], &mut |session| {
+        session.run("begin").unwrap();
+        session.execute_prepared_stmt(&prepared, &values).unwrap();
+        session.run("commit").unwrap();
+    });
     eprintln!("{report}");
     assert!(!over, "a statement exceeds its lock budget:\n{report}");
 }
@@ -279,7 +289,7 @@ fn a_pessimistic_update_on_a_goroutine_locks_through_the_synchronous_chain() {
 /// Measured 2026-12-21 (181, 470, 523, 332, 346, 391, 1184, 168 and 303
 /// locks), with 2% of room. The NextGen build takes other paths and only
 /// prints.
-const LOCK_BUDGETS: [u64; 9] = [185, 480, 534, 339, 353, 399, 1208, 172, 310];
+const LOCK_BUDGETS: [u64; 10] = [185, 480, 534, 339, 353, 399, 1208, 172, 310, 398];
 
 /// The locks of a statement by the source line that takes them (not run by
 /// default):
@@ -302,17 +312,30 @@ fn lock_sites_of_a_statement() {
         session.run(&format!("insert into t values ({id}, {id}, {}, {id}, {id}, {id})", id % 7)).unwrap();
     }
     let sql = std::env::var("TRACE_SQL").unwrap_or_else(|_| "select c1 from t where id = 3".to_owned());
-    let prepared = std::env::var_os("TRACE_PREPARED").map(|_| session.prepare_stmt(&sql).unwrap());
     let values: Vec<tidb_param::PreparedValue> = std::env::var("TRACE_PARAMS")
         .unwrap_or_else(|_| "3".to_owned())
         .split(',')
         .map(|param| tidb_param::PreparedValue::SignedLongLong(param.trim().parse().unwrap()))
         .collect();
-    let run = |session: &mut Session| match &prepared {
-        Some(prepared) => drop(session.execute_prepared_stmt(prepared, &values).unwrap()),
-        None => {
-            for statement in sql.split(';').filter(|stmt| !stmt.trim().is_empty()) {
-                session.run(statement).unwrap();
+    // With `TRACE_PREPARED`, each statement but `BEGIN`/`COMMIT`/`ROLLBACK`
+    // (text, as sysbench sends them) is prepared and binds as many values
+    // as it has markers.
+    let prepare = std::env::var_os("TRACE_PREPARED").is_some();
+    let statements: Vec<_> = sql
+        .split(';')
+        .map(str::trim)
+        .filter(|stmt| !stmt.is_empty())
+        .map(|stmt| {
+            let control = ["begin", "commit", "rollback"].contains(&stmt.to_ascii_lowercase().as_str());
+            let prepared = (prepare && !control).then(|| session.prepare_stmt(stmt).unwrap());
+            (stmt.to_owned(), prepared, stmt.matches('?').count())
+        })
+        .collect();
+    let run = |session: &mut Session| {
+        for (stmt, prepared, bound) in &statements {
+            match prepared {
+                Some(prepared) => drop(session.execute_prepared_stmt(prepared, &values[..*bound]).unwrap()),
+                None => drop(session.run(stmt).unwrap()),
             }
         }
     };

@@ -887,6 +887,11 @@ pub struct Session {
     /// the planner records them on [`Self::mdl_related_tables`], and how an
     /// internal session skips some of them (fd418040e3b).
     mdl_statement_locks: MdlStatementLocks,
+    /// Whether this statement's tables went through the metadata-lock
+    /// recording already, by a cached EXECUTE in a transaction (Go
+    /// `GetPlanFromPlanCache` step 3): the compile funnel then records them
+    /// no second time, as Go's cached execution records them once.
+    mdl_tables_recorded_by_plan_cache: bool,
     /// The tables the running statement has already locked: Go's
     /// `GetRelatedTableForMDL().Load(id)` check, so each is recorded once.
     mdl_statement_tables: std::sync::Arc<tidb_hack::go_plain::GoPlain<std::collections::HashSet<i64>>>,
@@ -1315,6 +1320,7 @@ impl Session {
             ),
             mdl_related_tables: None,
             mdl_statement_locks: MdlStatementLocks::Off,
+            mdl_tables_recorded_by_plan_cache: false,
             mdl_statement_tables: std::sync::Arc::default(),
             exec_ctx: tidb_gocontext::Context::background(),
             refresh_plan_input: None,
@@ -3311,6 +3317,7 @@ impl Session {
         if std::mem::take(&mut self.retrying_statement) {
             return Ok(());
         }
+        self.mdl_tables_recorded_by_plan_cache = false;
         // Go `ResetContextOfStmt`'s new `StmtCtx`, once per statement (an
         // EXECUTE's included) and before `Compile`. Reuse in place when the
         // preceding statement's `StmtContext` has already dropped.
