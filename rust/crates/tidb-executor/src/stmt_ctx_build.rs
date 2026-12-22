@@ -1780,14 +1780,16 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// `tidb_dml_max_execution_time`: the DML that can commit incrementally.
     fn dml_timeout_exempt(&self) -> tidb_sessionctx::DmlTimeoutExempt {
         let vars = self.session_vars();
-        let snapshot = self.statement_var_snapshot();
+        let (dml_batch_size, batch_commit, batch_delete) = self.read_statement_vars(|snapshot| {
+            (snapshot.extra.dml_batch_size, snapshot.extra.batch_commit, snapshot.extra.batch_delete)
+        });
         let batch_dml = tidb_vardef::ENABLE_BATCH_DML.load(std::sync::atomic::Ordering::Relaxed)
-            && snapshot.extra.dml_batch_size > 0
+            && dml_batch_size > 0
             && !self.in_transaction();
         tidb_sessionctx::DmlTimeoutExempt {
-            all: vars.in_non_transactional_dml || snapshot.extra.batch_commit,
+            all: vars.in_non_transactional_dml || batch_commit,
             batch_insert: batch_dml && vars.batch_insert(),
-            batch_delete: batch_dml && snapshot.extra.batch_delete,
+            batch_delete: batch_dml && batch_delete,
         }
     }
 
@@ -2411,7 +2413,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// `foreign_key_checks` the safe fallback for an unreadable value is OFF:
     /// dropping AUTO_INCREMENT is the destructive direction.
     fn allow_remove_auto_inc(&self) -> bool {
-        self.statement_var_snapshot().extra.allow_remove_auto_inc
+        self.read_statement_vars(|snapshot| snapshot.extra.allow_remove_auto_inc)
     }
 
     /// Go `vardef.EnableCheckConstraint`, which is a process-wide atomic that
@@ -2429,30 +2431,29 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// `tidb_row_format_version` (1 off, 2 on), and the checksum
     /// `IsRowLevelChecksumEnabled` (the flag, format 2, not internal SQL).
     fn row_encoding_config(&self) -> tidb_tblctx::RowEncodingConfig {
-        let snapshot = self.statement_var_snapshot();
-        row_encoding_config_from(self.session_vars(), &snapshot)
+        self.read_statement_vars(|snapshot| row_encoding_config_from(self.session_vars(), snapshot))
     }
 
     /// Go `SessionVars.LockUnchangedKeys` (`tidb_lock_unchanged_keys`).
     fn lock_unchanged_keys(&self) -> bool {
-        self.statement_var_snapshot().extra.lock_unchanged_keys
+        self.read_statement_vars(|snapshot| snapshot.extra.lock_unchanged_keys)
     }
 
     /// Whether `tidb_placement_mode` is `IGNORE`.
     fn placement_mode_ignore(&self) -> bool {
-        self.statement_var_snapshot().extra.placement_mode_ignore
+        self.read_statement_vars(|snapshot| snapshot.extra.placement_mode_ignore)
     }
 
     /// Go `SessionVars.EnableClusteredIndex`, fed to `BuildTableInfo` through
     /// `metabuild.WithClusteredIndexDefMode` (`pkg/ddl/metabuild.go`).
     fn clustered_index_mode(&self) -> tidb_vardef::modes::ClusteredIndexDefMode {
-        self.statement_var_snapshot().extra.clustered_index_def_mode
+        self.read_statement_vars(|snapshot| snapshot.extra.clustered_index_def_mode)
     }
 
     /// Go `SessionVars.AutoIncrementIncrement` / `AutoIncrementOffset`, which
     /// put an allocated id on the `offset + k * increment` progression.
     fn auto_increment_step(&self) -> (u64, u64) {
-        self.statement_var_snapshot().extra.auto_increment_step
+        self.read_statement_vars(|snapshot| snapshot.extra.auto_increment_step)
     }
 
     /// Go `ResetContextOfStmt`'s `Prev*` promotion, run at the statement
