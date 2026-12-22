@@ -66,6 +66,7 @@ enum Command {
 
 /// One joined runtime and generation-bound channel cache per process.
 pub struct AutoIdClient {
+    keyspace_id: u32,
     sender: Option<tokio::sync::mpsc::UnboundedSender<Command>>,
     /// The worker, started by the first allocation: only `AUTO_ID_CACHE 1`
     /// tables allocate through the service, so most servers never start it.
@@ -237,8 +238,14 @@ async fn bounded<T>(
 impl AutoIdClient {
     /// Starts the process owner without dialing until the first allocation.
     pub fn new(leader: Arc<dyn AutoIdLeader>, security: ClusterSecurity) -> Result<Self, Error> {
+        Self::for_keyspace(leader, security, u32::MAX)
+    }
+
+    /// Bind the client to the same store codec as the AutoID service.
+    pub fn for_keyspace(leader: Arc<dyn AutoIdLeader>, security: ClusterSecurity, keyspace_id: u32) -> Result<Self, Error> {
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         Ok(Self {
+            keyspace_id,
             sender: Some(sender),
             worker: Mutex::new(Worker::NotStarted(leader, security, receiver)),
         })
@@ -312,6 +319,10 @@ impl Drop for AutoIdClient {
     }
 }
 impl AutoIdServiceRpc for AutoIdClient {
+    fn keyspace_id(&self) -> u32 {
+        self.keyspace_id
+    }
+
     fn alloc_auto_id(
         &self,
         call: &AutoIdCall,
