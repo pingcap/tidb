@@ -284,7 +284,9 @@ pub struct RegistryTables {
     /// one consistent image. Here a reload holds this gate's write side for
     /// its whole swap of the separate tables, and every reader that combines
     /// tables holds the read side ([`PrivilegeRegistry::read_view`]).
-    reload_gate: Arc<tidb_goruntime::sync::RwLock<()>>,
+    /// Every statement's privilege check reads under it (a reader locks its
+    /// thread's shard, no count every core shares); a reload takes all.
+    reload_gate: Arc<tidb_goruntime::sync::ShardedRwLock<()>>,
     /// Go `Handle`: what the published tables were loaded from.
     handle: Arc<crate::handle::HandleState>,
 }
@@ -390,7 +392,7 @@ impl PrivilegeRegistry {
             role_edges: Arc::new(Mutex::new(HashMap::new())),
             default_roles: Arc::new(Mutex::new(HashMap::new())),
             clock,
-            reload_gate: Arc::new(tidb_goruntime::sync::RwLock::new(())),
+            reload_gate: Arc::new(tidb_goruntime::sync::ShardedRwLock::new(())),
             handle: Arc::default(),
         }))
     }

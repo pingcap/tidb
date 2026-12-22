@@ -2280,7 +2280,7 @@ tidb_goruntime::goroutine_local! {
 /// A reader's hold on one consistent privilege image (see
 /// [`PrivilegeRegistry::read_view`]).
 pub(crate) struct PrivilegeReadView<'a> {
-    _guard: Option<tidb_goruntime::sync::RwLockReadGuard<'a, ()>>,
+    _guard: Option<tidb_goruntime::sync::ShardedRwLockReadGuard<'a, ()>>,
 }
 
 impl Drop for PrivilegeReadView<'_> {
