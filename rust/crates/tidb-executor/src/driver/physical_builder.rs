@@ -8297,6 +8297,8 @@ pub(super) fn open_query(
     let physical: &PhysicalPlan = shared;
     let (root, keep) = if short_point_get {
         build_short_point_get(physical, catalog, ctx)?
+    } else if matches!(physical, PhysicalPlan::PointGet(_)) && ctx.is_prepared_execution() && !ctx.is_staleness() {
+        build_txn_point_get(physical, catalog, ctx)?
     } else {
         (build(physical, catalog, ctx)?, None)
     };
@@ -8342,6 +8344,40 @@ fn build_short_point_get(
     }
     let read_ctx = ctx.statement_read_view();
     let read = read_ctx.as_ref().unwrap_or(ctx);
+    build_kept_point_get(plan, point, catalog, ctx, read)
+}
+
+/// A prepared point get inside a transaction, which Go builds anew every
+/// execution (its `ExecStmt.PointGet` is autocommit's): the tree the
+/// previous execution of the cached plan kept, recreated for this one over
+/// the transaction's snapshot -- the same parts `build` derives from the
+/// plan and `ctx` -- or a new tree, kept when it closes. A locking read
+/// builds the lock around the reader, which is never kept.
+fn build_txn_point_get(
+    plan: &PhysicalPlan,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+) -> Result<(Box<dyn Executor>, Option<Arc<PointGetMemo>>), DriverError> {
+    let PhysicalPlan::PointGet(point) = plan else {
+        return Ok((build(plan, catalog, ctx)?, None));
+    };
+    if point.select_lock.is_some() {
+        return Ok((build(plan, catalog, ctx)?, None));
+    }
+    // Go `buildPointGet`'s `b.getSnapshot()`.
+    get_snapshot_ts(ctx)?;
+    build_kept_point_get(plan, point, catalog, ctx, ctx)
+}
+
+/// The kept tree of `point`'s cached plan recreated over `read`, or a new
+/// tree and the memo to keep it in (an unpartitioned table's reader).
+fn build_kept_point_get(
+    plan: &PhysicalPlan,
+    point: &PointGetPlan,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+    read: &crate::StmtContext,
+) -> Result<(Box<dyn Executor>, Option<Arc<PointGetMemo>>), DriverError> {
     let memo = match catalog.physical_kv_table_by_id(point.table_id) {
         Some(table) if table.read_meta().get_partition_info().is_none() => {
             let table = table_with_plan_index(table, point.index_id, read)?;
