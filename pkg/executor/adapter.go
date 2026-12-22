@@ -63,11 +63,13 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/sessiontxn/staleread"
+	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/types"
 	util2 "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/breakpoint"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
+	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
 	"github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/pingcap/tidb/pkg/util/intest"
@@ -1235,6 +1237,10 @@ func (a *ExecStmt) runPessimisticSelectForUpdate(ctx context.Context, e exec.Exe
 		if req.NumRows() == 0 {
 			// The returned record set only drains buffered rows; execution ends here.
 			a.recordStatementRURootEOF()
+			if proj, ok := e.(*ProjectionExec); ok && proj.calculateNoDelay {
+				a.logAudit()
+				return nil, nil
+			}
 			return &chunkRowRecordSet{rows: rows, e: e, execStmt: a}, nil
 		}
 		iter := chunk.NewIterator4Chunk(req)
@@ -1295,9 +1301,12 @@ func (a *ExecStmt) handlePessimisticDML(ctx context.Context, e exec.Executor) (e
 	if err != nil {
 		return err
 	}
-	txnCtx := sctx.GetSessionVars().TxnCtx
+	vars := sctx.GetSessionVars()
+	txnCtx := vars.TxnCtx
 	defer func() {
-		if err != nil && !sctx.GetSessionVars().ConstraintCheckInPlacePessimistic && sctx.GetSessionVars().InTxn() {
+		if err != nil && vars.InTxn() && !plannererrors.ErrNotSupportedYet.Equal(err) &&
+			!exeerrors.ErrDeadlock.Equal(err) && !kv.ErrSharedLockLost.Equal(err) &&
+			(txnCtx.UsedDeferredConstraintCheck.Load() || getPessimisticLazyCheckMode(vars) == table.DupKeyCheckInPrewrite) {
 			// If it's not a retryable error, rollback current transaction instead of rolling back current statement like
 			// in normal transactions, because we cannot locate and rollback the statement that leads to the lock error.
 			// This is too strict, but since the feature is not for everyone, it's the easiest way to guarantee safety.

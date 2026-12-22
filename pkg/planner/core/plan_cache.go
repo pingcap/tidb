@@ -180,7 +180,8 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 			p.readOnlyDefaultDB = stmt.StmtDB
 		})
 		if err != nil {
-			if !schemaChanged || infoschema.ErrSchemaInReadOnlyMode.Equal(err) || plannererrors.ErrNotSupportedYet.Equal(err) {
+			if !schemaChanged || infoschema.ErrSchemaInReadOnlyMode.Equal(err) ||
+				plannererrors.ErrNotSupportedYet.Equal(err) || expression.ErrFunctionsNoopImpl.Equal(err) {
 				return err
 			}
 			return plannererrors.ErrSchemaChanged.GenWithStack("Schema change caused error: %s", err.Error())

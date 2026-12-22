@@ -1473,7 +1473,7 @@ func (er *expressionRewriter) handleExistSubquery(ctx context.Context, planCtx *
 		semiJoinRewrite = false
 	}
 
-	if b.disableSubQueryPreprocessing || len(coreusage.ExtractCorrelatedCols4LogicalPlan(np)) > 0 || requiresSubqueryExecution(np) {
+	if b.disableSubQueryPreprocessing || len(coreusage.ExtractCorrelatedCols4LogicalPlan(np)) > 0 || b.requiresSubqueryExecution(np) {
 		planCtx.plan, er.err = b.buildSemiApply(planCtx.plan, np, nil, er.asScalar, v.Not, semiJoinRewrite, noDecorrelate)
 		if er.err != nil || !er.asScalar {
 			return true
@@ -1878,7 +1878,7 @@ func (er *expressionRewriter) handleScalarSubquery(ctx context.Context, planCtx 
 	correlatedColumn := coreusage.ExtractCorColumnsBySchema4LogicalPlan(np, planCtx.plan.Schema())
 	noDecorrelate := isNoDecorrelate(planCtx, correlatedColumn, hintFlags, handlingScalarSubquery)
 
-	if planCtx.builder.disableSubQueryPreprocessing || len(coreusage.ExtractCorrelatedCols4LogicalPlan(np)) > 0 || requiresSubqueryExecution(np) {
+	if planCtx.builder.disableSubQueryPreprocessing || len(coreusage.ExtractCorrelatedCols4LogicalPlan(np)) > 0 || planCtx.builder.requiresSubqueryExecution(np) {
 		planCtx.plan = planCtx.builder.buildApplyWithJoinType(planCtx.plan, np, base.LeftOuterJoin, noDecorrelate)
 		if np.Schema().Len() > 1 {
 			newCols := make([]expression.Expression, 0, np.Schema().Len())
@@ -1983,17 +1983,19 @@ func (er *expressionRewriter) handleScalarSubquery(ctx context.Context, planCtx 
 	return true
 }
 
-// CTE consumers depend on their producer, and locking reads must run with the executing transaction.
-func requiresSubqueryExecution(p base.LogicalPlan) bool {
+// CTE consumers depend on their producer. Keep locking reads in the outer query
+// block when there is one. SET and INSERT VALUES need the subquery value during
+// rewriting because they have no outer query plan to execute an Apply.
+func (b *PlanBuilder) requiresSubqueryExecution(p base.LogicalPlan) bool {
 	switch x := p.(type) {
 	case *logicalop.LogicalCTE:
 		return true
 	case *logicalop.LogicalLock:
-		if x.SCtx().GetSessionVars().UseSelectForShare(x.Lock) {
+		if len(b.qbOffset) > 0 && b.ctx.GetSessionVars().UseSelectForShare(x.Lock) {
 			return true
 		}
 	}
-	return slices.ContainsFunc(p.Children(), requiresSubqueryExecution)
+	return slices.ContainsFunc(p.Children(), b.requiresSubqueryExecution)
 }
 
 func initConstantRepertoire(ctx expression.EvalContext, c *expression.Constant) {

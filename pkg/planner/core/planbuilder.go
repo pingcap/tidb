@@ -852,6 +852,9 @@ func (b *PlanBuilder) enterScalarSubqueryClause(clause clauseCode) func() {
 }
 
 func (b *PlanBuilder) buildDo(ctx context.Context, v *ast.DoStmt) (base.Plan, error) {
+	// DO has a projection that can execute locking subqueries as Apply.
+	b.pushSelectOffset(0)
+	defer b.popSelectOffset()
 	defer b.enterMaskedValueContext()()
 	var p base.LogicalPlan
 	dual := logicalop.LogicalTableDual{RowCount: 1}.Init(b.ctx, b.getSelectOffset())
@@ -1738,6 +1741,16 @@ func removeGlobalIndexPaths(paths []*util.AccessPath) []*util.AccessPath {
 }
 
 func (b *PlanBuilder) buildSelectLock(src base.LogicalPlan, lock *ast.SelectLockInfo) (*logicalop.LogicalLock, error) {
+	// View bodies are absent from the prepared AST. Recheck their lock mode
+	// on every execution, even when plan caching is forced.
+	if len(b.buildingViewStack) > 0 && lock.IsForShare() {
+		vars := b.ctx.GetSessionVars()
+		vars.StmtCtx.SetForcePlanCache(false)
+		vars.StmtCtx.SetSkipPlanCache("FOR SHARE in a view")
+		if err := checkForShareMode(vars); err != nil {
+			return nil, err
+		}
+	}
 	var tblID2PhysTblIDCol map[int64]*expression.Column
 	if len(b.partitionedTable) > 0 {
 		tblID2PhysTblIDCol = make(map[int64]*expression.Column)

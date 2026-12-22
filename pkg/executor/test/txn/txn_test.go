@@ -824,7 +824,7 @@ func TestNativeSharedLockExecution(t *testing.T) {
 		tk := testkit.NewTestKit(t, store)
 		tk.MustExec("use test")
 		tk.MustExec("set tidb_enable_select_for_share=on")
-		t.Cleanup(func() { tk.MustExec("rollback") })
+		t.Cleanup(tk.Session().Close)
 		return tk
 	}
 	admin := newSession(t)
@@ -854,12 +854,68 @@ func TestNativeSharedLockExecution(t *testing.T) {
 			require.True(t, flags.HasLocked())
 			require.False(t, flags.HasLockedInShareMode())
 			tk.MustContainErrMsg("insert into t values (1,40,400)", "[kv:1062]Duplicate entry '1'")
+			require.True(t, tk.Session().GetSessionVars().InTxn())
 			tk.MustExec("rollback")
 		}
 		// The next transaction can defer checks again.
 		tk.MustExec("begin pessimistic")
 		tk.MustExec("insert into t values (3,30,300)")
+		require.True(t, tk.Session().GetSessionVars().TxnCtx.UsedDeferredConstraintCheck.Load())
 		require.Nil(t, tk.Session().GetSessionVars().StmtCtx.GetExecDetails().LockKeysDetail)
+		tk.MustExec("set tidb_enable_select_for_share=on")
+		tk.MustQuery("select id from t where id=1 for share").Check(testkit.Rows("1"))
+		tk.MustGetErrCode("select id from t where id=3 for share", mysql.ErrNotSupportedYet)
+		tk.MustGetErrCode("set @present=exists(select id from t where v=300 for share)", mysql.ErrNotSupportedYet)
+	})
+
+	t.Run("non-key update does not defer checks", func(t *testing.T) {
+		tk := newSession(t)
+		tk.MustExec("create table plain (id int primary key clustered, v int)")
+		tk.MustExec("insert into plain values (1,10)")
+		tk.MustExec("set tidb_enable_select_for_share=off, tidb_constraint_check_in_place_pessimistic=off")
+		tk.MustExec("begin pessimistic")
+		tk.MustExec("update plain set v=11 where id=1")
+		require.False(t, tk.Session().GetSessionVars().TxnCtx.UsedDeferredConstraintCheck.Load())
+		tk.MustExec("set tidb_enable_select_for_share=on, tidb_constraint_check_in_place_pessimistic=on")
+		tk.MustGetErrCode("insert into plain values (1,12)", mysql.ErrDupEntry)
+		require.True(t, tk.Session().GetSessionVars().InTxn())
+		tk.MustExec("commit")
+		admin.MustQuery("select v from plain where id=1").Check(testkit.Rows("11"))
+	})
+
+	t.Run("INSERT SELECT preserves deferred read refusal", func(t *testing.T) {
+		tk := newSession(t)
+		tk.MustExec("create table sink (v int)")
+		tk.MustExec("set tidb_enable_select_for_share=off, tidb_constraint_check_in_place_pessimistic=off")
+		tk.MustExec("begin pessimistic")
+		tk.MustExec("insert into t values (3,30,300)")
+		tk.MustExec("set tidb_enable_select_for_share=on, tidb_constraint_check_in_place_pessimistic=on")
+		tk.MustGetErrCode("insert into sink(v) select v from t where id=3 for share", mysql.ErrNotSupportedYet)
+	})
+
+	t.Run("cascade preserves deferred checks", func(t *testing.T) {
+		tk := newSession(t)
+		tk.MustExec("create table parent (id int primary key clustered)")
+		tk.MustExec("create table child (pid int primary key clustered, foreign key (pid) references parent(id) on update cascade)")
+		tk.MustExec("insert into parent values (1)")
+		tk.MustExec("insert into child values (1)")
+		tk.MustExec("set tidb_enable_select_for_share=off, tidb_constraint_check_in_place_pessimistic=off")
+		tk.MustExec("begin pessimistic")
+		tk.MustExec("update parent set id=11 where id=1")
+		tk.MustQuery("select pid from child").Check(testkit.Rows("11"))
+		tk.MustExec("set tidb_enable_select_for_share=on")
+		require.True(t, tk.Session().GetSessionVars().TxnCtx.UsedDeferredConstraintCheck.Load())
+		tk.MustGetErrCode("select pid from child where pid=11 for share", mysql.ErrNotSupportedYet)
+	})
+
+	t.Run("deferred duplicate before enabling shared reads", func(t *testing.T) {
+		tk := newSession(t)
+		tk.MustExec("set tidb_enable_select_for_share=off, tidb_constraint_check_in_place_pessimistic=off")
+		tk.MustExec("begin pessimistic")
+		tk.MustExec("insert into t values (1,11,110),(3,30,300)")
+		tk.MustExec("set tidb_enable_select_for_share=on")
+		tk.MustGetErrCode("delete from t where id=1", errno.ErrLazyUniquenessCheckFailure)
+		require.False(t, tk.Session().GetSessionVars().InTxn())
 	})
 
 	t.Run("lock mode after optimization", func(t *testing.T) {
@@ -882,6 +938,91 @@ func TestNativeSharedLockExecution(t *testing.T) {
 		}
 	})
 
+	admin.MustExec("create table dst (id int primary key, v int)")
+	for _, tc := range []struct{ sql, query, result string }{
+		{"set @x=1+(select u from t where id=1 for share)", "select @x", "11"},
+		{"set @y=(select u from t where id=1 for share)+(select u from t where id=2 for share)", "select @y", "30"},
+		{"insert into dst values (3, 1+(select u from t where id=1 for share))", "select * from dst", "3 11"},
+		{"insert into dst set id=3, v=(select u from t where id=1 for share)", "select * from dst", "3 10"},
+		{"insert into dst values (3, exists(select id from t where v=100 for share))", "select * from dst", "3 1"},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			tk := newSession(t)
+			tk.MustExec("begin pessimistic")
+			tk.MustExec(tc.sql)
+			require.NotNil(t, tk.Session().GetSessionVars().StmtCtx.GetExecDetails().SharedLockKeysDetail)
+			tk.MustQuery(tc.query).Check(testkit.Rows(tc.result))
+			tk.MustExec("rollback")
+			tk.MustExec("begin optimistic")
+			tk.MustGetErrCode(tc.sql, mysql.ErrNotSupportedYet)
+		})
+	}
+
+	t.Run("scan-backed EXISTS locks its witness", func(t *testing.T) {
+		tk, peer := newSession(t), newSession(t)
+		tk.MustExec("begin pessimistic")
+		tk.MustExec("set @present=exists(select id from t where v=100 for share)")
+		tk.MustQuery("select @present").Check(testkit.Rows("1"))
+		peer.MustExec("begin pessimistic")
+		peer.MustGetErrCode("select * from t where id=1 for update nowait", errno.ErrLockAcquireFailAndNoWaitSet)
+	})
+
+	t.Run("forced cache re-evaluates locking values", func(t *testing.T) {
+		tk, peer := newSession(t), newSession(t)
+		tk.MustExec("set tidb_enable_prepared_plan_cache=on, tidb_enable_plan_cache_for_subquery=on, tidb_opt_fix_control='49736:ON'")
+		tk.MustExec("prepare i from 'insert into dst values (3,(select v from t where id=2 for share))'")
+		tk.MustExec("begin pessimistic")
+		tk.MustExec("execute i")
+		tk.MustQuery("select v from dst").Check(testkit.Rows("200"))
+		tk.MustExec("rollback")
+		peer.MustExec("update t set v=201 where id=2")
+		tk.MustExec("begin pessimistic")
+		tk.MustExec("execute i")
+		tk.MustQuery("select v from dst").Check(testkit.Rows("201"))
+		peer.MustExec("begin pessimistic")
+		peer.MustGetErrCode("select * from t where id=2 for update nowait", errno.ErrLockAcquireFailAndNoWaitSet)
+	})
+
+	t.Run("forced cache after partition miss", func(t *testing.T) {
+		tk, peer := newSession(t), newSession(t)
+		tk.MustExec("set tidb_enable_prepared_plan_cache=on, tidb_enable_plan_cache_for_subquery=on, tidb_opt_fix_control='49736:ON', tidb_partition_prune_mode='dynamic'")
+		tk.MustExec("create table src (id int primary key clustered, v int) partition by range(id) (partition p0 values less than (10), partition p1 values less than (20))")
+		tk.MustExec("insert into src values (1,100),(11,110)")
+		tk.MustExec("analyze table src")
+		tk.MustExec("prepare i from 'insert into dst values (3,(select v from src where id=? for share))'")
+		tk.MustExec("set @k=20")
+		tk.MustExec("begin pessimistic")
+		tk.MustExec("execute i using @k")
+		tk.MustQuery("select v from dst").Check(testkit.Rows("<nil>"))
+		tk.MustExec("rollback")
+		tk.MustExec("set @k=1")
+		tk.MustExec("begin pessimistic")
+		tk.MustExec("execute i using @k")
+		tk.MustQuery("select v from dst").Check(testkit.Rows("100"))
+		peer.MustExec("begin pessimistic")
+		peer.MustGetErrCode("select * from src where id=1 for update nowait", errno.ErrLockAcquireFailAndNoWaitSet)
+	})
+
+	t.Run("DO defers locking until execution", func(t *testing.T) {
+		tk := newSession(t)
+		tk.MustExec("begin optimistic")
+		tk.MustExec("prepare d from 'do (select v from t where id=1 for share)'")
+		tk.MustGetErrCode("execute d", mysql.ErrNotSupportedYet)
+		tk.MustExec("rollback")
+
+		peer := newSession(t)
+		for _, sql := range []string{"do ((select v from t where id=1 for share))", "execute d"} {
+			tk.MustExec("begin pessimistic")
+			rs, err := tk.Exec(sql)
+			require.NoError(t, err)
+			require.Nil(t, rs)
+			peer.MustExec("begin pessimistic")
+			peer.MustGetErrCode("select * from t where id=1 for update nowait", errno.ErrLockAcquireFailAndNoWaitSet)
+			peer.MustExec("rollback")
+			tk.MustExec("rollback")
+		}
+	})
+
 	t.Run("SET locking subquery", func(t *testing.T) {
 		tk := newSession(t)
 		const sql = "set @x=(select v from t where id=1 for share)"
@@ -900,14 +1041,47 @@ func TestNativeSharedLockExecution(t *testing.T) {
 		admin.MustQuery("select id from t where id=3").Check(testkit.Rows())
 	})
 
+	admin.MustExec("create view vw as select (select v from t where id=1 for share) as val")
+	t.Run("disabled share errors", func(t *testing.T) {
+		tk := newSession(t)
+		tk.MustExec("prepare s from 'select id from t for share'")
+		tk.MustExec("set tidb_enable_select_for_share=off, tidb_enable_noop_functions=off")
+		tk.MustGetErrCode("select * from vw", mysql.ErrNotSupportedYet)
+		tk.MustExec("alter table dst add index(v)")
+		tk.MustGetErrCode("execute s", mysql.ErrNotSupportedYet)
+	})
+
+	t.Run("noop view preserves outer FOR UPDATE", func(t *testing.T) {
+		tk, peer := newSession(t), newSession(t)
+		tk.MustExec("set tidb_enable_select_for_share=off, tidb_enable_shared_lock_promotion=off, tidb_enable_noop_functions=on")
+		tk.MustExec("insert into dst values (1,100)")
+		tk.MustExec("begin pessimistic")
+		tk.MustQuery("select d.id,vw.val from dst d cross join vw where d.id=1 for update of d").Check(testkit.Rows("1 100"))
+		peer.MustExec("begin pessimistic")
+		peer.MustGetErrCode("select * from dst where id=1 for update nowait", errno.ErrLockAcquireFailAndNoWaitSet)
+	})
+
 	t.Run("optimistic validation", func(t *testing.T) {
 		tk := newSession(t)
 		tk.MustExec("begin optimistic")
-		for _, sql := range []string{"select * from t where id=1 for share", "select * from t limit 0 for share", "select (select id from t where id=1 for share)"} {
+		for _, sql := range []string{
+			"select * from t where id=1 for share", "select * from t limit 0 for share",
+			"select (select id from t where id=1 for share)", "select * from vw",
+		} {
 			tk.MustExec("explain " + sql)
 			tk.MustGetErrCode("explain analyze "+sql, mysql.ErrNotSupportedYet)
 			tk.MustGetErrCode(sql, mysql.ErrNotSupportedYet)
 		}
+		tk.MustExec("set tidb_enable_prepared_plan_cache=ON")
+		tk.MustExec("prepare v from 'select * from vw'")
+		for range 2 {
+			tk.MustGetErrCode("execute v", mysql.ErrNotSupportedYet)
+		}
+		tk.MustExec("prepare s from 'select (select id from t where id=1 for share)'")
+		tk.MustGetErrCode("execute s", mysql.ErrNotSupportedYet)
+		tk.MustExec("set tidb_enable_select_for_share=off, tidb_enable_noop_functions=on")
+		tk.MustQuery("select * from vw").Check(testkit.Rows("100"))
+		require.True(t, tk.Session().GetSessionVars().StmtCtx.ForShareLockEnabledByNoop)
 	})
 
 	t.Run("cached privileges and mode hints", func(t *testing.T) {
@@ -957,6 +1131,51 @@ func TestNativeSharedLockExecution(t *testing.T) {
 		tk.MustExec("begin pessimistic")
 		tk.MustGetErrCode("execute s using @id", mysql.ErrTableaccessDenied)
 	})
+
+	for _, tc := range []struct {
+		code int
+		view bool
+	}{
+		{errno.ErrLockDeadlock, false}, {errno.ErrSharedLockLost, false},
+		{errno.ErrLockDeadlock, true}, {errno.ErrSharedLockLost, true},
+	} {
+		t.Run(fmt.Sprintf("upgrade error %d view=%t", tc.code, tc.view), func(t *testing.T) {
+			tk := newSession(t)
+			tk.MustExec("set tidb_constraint_check_in_place_pessimistic=off, tidb_enable_select_for_share=off")
+			tk.MustExec("begin pessimistic")
+			tk.MustExec("insert into t values (3,30,300)")
+			require.True(t, tk.Session().GetSessionVars().TxnCtx.UsedDeferredConstraintCheck.Load())
+			tk.MustExec("set tidb_enable_select_for_share=on")
+			tk.MustQuery("select id from t where id=1 for share").Check(testkit.Rows("1"))
+			txn, err := tk.Session().Txn(true)
+			require.NoError(t, err)
+			txn.SetOption(kv.RPCInterceptor, interceptor.NewRPCInterceptor("upgrade", func(next interceptor.RPCInterceptorFunc) interceptor.RPCInterceptorFunc {
+				return func(target string, req *tikvrpc.Request) (*tikvrpc.Response, error) {
+					if req.Type != tikvrpc.CmdPessimisticLock {
+						return next(target, req)
+					}
+					key := req.PessimisticLock().Mutations[0].Key
+					keyErr := &kvrpcpb.KeyError{}
+					if tc.code == errno.ErrLockDeadlock {
+						keyErr.LockUpgradeConflict = &kvrpcpb.LockUpgradeConflict{
+							Key: key, StartTs: txn.StartTS(), OwnerStartTs: txn.StartTS() + 1,
+							Reason: kvrpcpb.LockUpgradeConflict_SecondUpgrader,
+						}
+					} else {
+						keyErr.SharedLockLost = &kvrpcpb.SharedLockLost{Key: key, StartTs: txn.StartTS()}
+					}
+					return &tikvrpc.Response{Resp: &kvrpcpb.PessimisticLockResponse{Errors: []*kvrpcpb.KeyError{keyErr}}}, nil
+				}
+			}))
+			sql := "update t set v=v+1 where id=1"
+			if tc.view {
+				tk.MustExec("set tidb_enable_select_for_share=off, tidb_enable_shared_lock_promotion=on")
+				sql = "select * from vw"
+			}
+			tk.MustGetErrCode(sql, tc.code)
+			require.False(t, tk.Session().GetSessionVars().InTxn())
+		})
+	}
 
 	t.Run("upgrade deadlock history", func(t *testing.T) {
 		deadlockhistory.GlobalDeadlockHistory.Resize(2)

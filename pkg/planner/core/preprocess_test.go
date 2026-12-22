@@ -670,7 +670,9 @@ func testSelectLockModes(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
+	tk.MustExec("drop table if exists t")
 	tk.MustExec("create table t (id int primary key)")
+	defer tk.MustExec("drop table t")
 	for _, noop := range []string{"OFF", "ON", "WARN"} {
 		tk.MustExec("set session tidb_enable_noop_functions = " + noop)
 		for _, suffix := range []string{"for update skip locked", "for share skip locked"} {

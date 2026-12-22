@@ -120,6 +120,7 @@ type executorBuilder struct {
 	inDeleteStmt                  bool
 	inInsertStmt                  bool
 	inSelectLockStmt              bool
+	evalSubqueryFirstRow          bool
 	inMViewDeltaMergeStmt         bool
 	inMViewCompleteDeltaApplyStmt bool
 
@@ -843,7 +844,7 @@ func validateNativeSelectForShareTxnMode(sctx sessionctx.Context, e exec.Executo
 			return nil
 		}
 	}
-	if !vars.PessimisticLockEligible() {
+	if !vars.PessimisticLockEligible(nil) {
 		return nil
 	}
 	if vars.TxnCtx == nil || !vars.TxnCtx.IsPessimistic || !(vars.IsIsolation(ast.ReadCommitted) || vars.IsIsolation(ast.RepeatableRead)) {
@@ -865,7 +866,7 @@ func (b *executorBuilder) buildSelectLock(v *physicalop.PhysicalLock) exec.Execu
 	if b.err != nil {
 		return nil
 	}
-	if !b.sctx.GetSessionVars().PessimisticLockEligible() {
+	if !b.sctx.GetSessionVars().PessimisticLockEligible(v.Lock) {
 		// Locking of rows for update using SELECT FOR UPDATE only applies when autocommit
 		// is disabled (either by beginning transaction with START TRANSACTION or by setting
 		// autocommit to 0. If autocommit is enabled, the rows matching the specification are not locked.
@@ -877,6 +878,7 @@ func (b *executorBuilder) buildSelectLock(v *physicalop.PhysicalLock) exec.Execu
 	e := &SelectLockExec{
 		BaseExecutor:       exec.NewBaseExecutor(b.sctx, v.Schema(), v.ID(), src),
 		Lock:               v.Lock,
+		lockOnFetch:        b.evalSubqueryFirstRow && b.sctx.GetSessionVars().UseSelectForShare(v.Lock),
 		tblID2Handle:       v.TblID2Handle,
 		tblID2PhysTblIDCol: v.TblID2PhysTblIDCol,
 	}
