@@ -170,10 +170,10 @@ func (e *GrantExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 	// Create internal session to start internal transaction.
 	isCommit := false
 	internalSession, err := e.GetSysSession()
-	internalSession.GetSessionVars().User = e.Ctx().GetSessionVars().User
 	if err != nil {
 		return err
 	}
+	internalSession.GetSessionVars().User = e.Ctx().GetSessionVars().User
 	defer func() {
 		if !isCommit {
 			_, err := internalSession.GetSQLExecutor().ExecuteInternal(internalCtx, "rollback")
@@ -199,7 +199,7 @@ func (e *GrantExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 			user.User.Username = e.Ctx().GetSessionVars().User.AuthUsername
 			user.User.Hostname = e.Ctx().GetSessionVars().User.AuthHostname
 		}
-		exists, err := userExistsWithRetryVariants(ctx, e.Ctx(), &user.User.Username, user.User.Hostname)
+		exists, _, _, err := userExistsInternalWithRetryVariants(internalCtx, internalSession.GetSQLExecutor(), &user.User.Username, user.User.Hostname)
 		if err != nil {
 			return err
 		}

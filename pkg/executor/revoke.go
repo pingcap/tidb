@@ -103,7 +103,7 @@ func (e *RevokeExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 		}
 
 		// Check if user exists.
-		exists, err := userExistsWithRetryVariants(ctx, e.Ctx(), &user.User.Username, user.User.Hostname)
+		exists, _, _, err := userExistsInternalWithRetryVariants(internalCtx, internalSession.GetSQLExecutor(), &user.User.Username, user.User.Hostname)
 		if err != nil {
 			return err
 		}
