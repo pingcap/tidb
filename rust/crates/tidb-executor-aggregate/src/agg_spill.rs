@@ -591,7 +591,7 @@ impl ParallelHashAggSpillHelper {
         restored_data: &mut tidb_executor_aggfuncs::agg_func::AggPartialResultMapper,
         partial_results_restored: &mut [Vec<Option<tidb_executor_aggfuncs::agg_func::PartialResult>>],
     ) -> Result<i64, ExecError> {
-        let key = GoString::from(chunk.get_row(row_pos).get_bytes(agg_func_num).to_vec());
+        let key = GoString::from(chunk.get_row(row_pos).get_bytes(agg_func_num).as_ref());
         let mut total_mem_delta = 0;
         if let Some(prs) = restored_data.get_mut(&key) {
             // The key has appeared before: merge.

@@ -1815,7 +1815,7 @@ mod tests {
 
         fn go_json_projection(&self) -> Result<GoJsonProjection, GoAnyJsonError> {
             Ok(GoJsonProjection::Value(GoJsonValue::String(
-                GoString::from_bytes(self.0.to_vec()),
+                GoString::from(&self.0[..]),
             )))
         }
 

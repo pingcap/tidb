@@ -236,7 +236,7 @@ fn string_as_time(
             if nulls[i] {
                 continue;
             }
-            let text = tidb_goruntime::GoString::from_bytes(result.get_bytes(i).as_ref().to_vec())
+            let text = tidb_goruntime::GoString::from(result.get_bytes(i).as_ref())
                 .to_utf8_lossy_go();
             let text = crate::builtin_ext::time_conversion_for_gl(as_date, &text, ctx)?;
             if j == 0 || (greatest && text > values[i]) || (!greatest && text < values[i]) {

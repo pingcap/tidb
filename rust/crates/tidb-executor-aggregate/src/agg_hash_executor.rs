@@ -780,7 +780,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                         sel.push(j);
                         continue;
                     }
-                    let key = GoString::from(key_bytes.to_vec());
+                    let key = GoString::from(key_bytes);
                     all_mem_delta += self.group_set.insert(key.clone());
                     self.group_keys.push(key.clone());
                     owned_key = Some(key);
@@ -861,7 +861,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         let (partial_results, delta_bytes, inserted) =
             partial_result_map.get_or_insert_with_borrowed(
                 key_bytes,
-                || owned_key.take().unwrap_or_else(|| GoString::from(key_bytes.to_vec())),
+                || owned_key.take().unwrap_or_else(|| GoString::from(key_bytes)),
                 || {
                     let mut partial_results = GroupPartialResults::with_capacity(partial_agg_funcs.len());
                     for af in partial_agg_funcs.iter() {

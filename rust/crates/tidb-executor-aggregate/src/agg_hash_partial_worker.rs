@@ -376,7 +376,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
             let mut alloc_delta = 0i64;
             let (partial_results, map_delta, inserted) = mapper.get_or_insert_with_borrowed(
                 key_bytes,
-                || GoString::from(key_bytes.to_vec()),
+                || GoString::from(key_bytes),
                 || {
                     let mut results = GroupPartialResults::with_capacity(self.partial_result_num_in_row);
                     for af in self.base.agg_funcs.iter() {

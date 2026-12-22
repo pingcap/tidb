@@ -67,7 +67,7 @@ pub(super) fn eval(
 
 /// Go `strings.ToLower(buf0.GetString(i))`.
 fn variable_name(column: &Column, row: usize) -> String {
-    tidb_goruntime::GoString::from_bytes(column.get_bytes(row).as_ref().to_vec())
+    tidb_goruntime::GoString::from(column.get_bytes(row).as_ref())
         .to_utf8_lossy_go()
         .to_lowercase()
 }

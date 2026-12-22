@@ -81,7 +81,7 @@ pub(crate) fn get_real_json_value(value: &Datum, ft: &FieldType) -> Result<RealJ
             }
             Some(opaque(result_buf))
         }
-        Datum::String(text) => Some(InterfaceValue::String(GoString::from(text.bytes().to_vec()))),
+        Datum::String(text) => Some(InterfaceValue::String(GoString::from(text.bytes()))),
         Datum::Int(v) => Some(InterfaceValue::Int64(*v)),
         Datum::UInt(v) => Some(InterfaceValue::Uint64(*v)),
         Datum::Float32(v) => Some(InterfaceValue::Float64(f64::from(*v as f32))),
