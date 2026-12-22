@@ -514,11 +514,17 @@ impl TableReaderExecutor {
             None,
             Some(net_data_size),
         )?;
-        let table = reader.table_info()?;
+        // The scan's table: its ID and partition info, read in place (its
+        // metadata is not copied, nor locked while partitions are pruned).
+        let (table_id, partition_info) = {
+            let table = reader.scanned_table_info()?;
+            let table = table.read();
+            (table.id, table.get_partition_info())
+        };
         // Go `ts.IsPartition()`: a statically pruned scan reads its partition.
-        let is_partition = reader.physical_table_id != table.id;
+        let is_partition = reader.physical_table_id != table_id;
         if !ctx.static_partition_prune() && !is_partition {
-            if let Some(pi) = table.get_partition_info() {
+            if let Some(pi) = partition_info {
                 let info = v.plan_part_info.as_ref().ok_or_else(|| {
                     ExecError::Internal("a partitioned table reader has no partition info".into())
                 })?;
@@ -526,7 +532,7 @@ impl TableReaderExecutor {
                     info.partition_names.iter().map(|name| name.original.to_string()).collect();
                 let idx_arr = crate::driver::planner_bridge::partition_pruning(
                     is,
-                    table.id,
+                    table_id,
                     &info.pruning_conds,
                     &partition_names,
                     &info.columns,
@@ -547,19 +553,16 @@ impl TableReaderExecutor {
         Ok(Some(reader))
     }
 
-    /// The scan's table metadata.
-    fn table_info(&self) -> Result<tidb_model::TableInfo, ExecError> {
+    /// The scan's table metadata (shared, not copied).
+    fn scanned_table_info(&self) -> Result<tidb_model::GoShared<tidb_model::TableInfo>, ExecError> {
         let mut table_scans = Vec::new();
         crate::mpp_gather::get_table_scans(&self.table_plan, &mut table_scans);
         let [ts] = table_scans[..] else {
             return Err(ExecError::Internal("TableReader should only contain 1 table scan".into()));
         };
-        Ok(ts
-            .table
-            .as_ref()
-            .ok_or_else(|| ExecError::Internal("the table reader's scan has no table".into()))?
-            .read()
-            .clone())
+        ts.table
+            .clone()
+            .ok_or_else(|| ExecError::Internal("the table reader's scan has no table".into()))
     }
 
     /// Go's `TableReaderExecutor` over `table_plan` (a reader's
