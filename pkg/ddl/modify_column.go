@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"reflect"
 	"strings"
 
@@ -540,6 +541,25 @@ type mvColumnChange struct {
 	newCol *model.ColumnInfo
 }
 
+func (change *mvColumnChange) sameTypeIgnoring(flags uint) bool {
+	oldType, newType := change.oldCol.FieldType, change.newCol.FieldType
+	oldType.DelFlag(flags)
+	newType.DelFlag(flags)
+	return oldType.Equals(&newType)
+}
+
+func (change *mvColumnChange) nullabilityChanged() bool {
+	return mysql.HasNotNullFlag(change.oldCol.GetFlag()) != mysql.HasNotNullFlag(change.newCol.GetFlag())
+}
+
+func (change *mvColumnChange) isPredicateWidening() bool {
+	oldCol, newCol := change.oldCol, change.newCol
+	if isIntegerTypeWidening(oldCol, newCol) {
+		return mysql.HasUnsignedFlag(oldCol.GetFlag()) == mysql.HasUnsignedFlag(newCol.GetFlag())
+	}
+	return oldCol.GetType() == mysql.TypeVarchar && isStringLengthExtension(oldCol, newCol)
+}
+
 func buildMaterializedViewRelatedTableInfoForModifyColumn(
 	ctx context.Context,
 	sctx sessionctx.Context,
@@ -613,6 +633,9 @@ func buildMaterializedViewRelatedTableInfoForModifyColumn(
 				}
 				if !tracked {
 					continue
+				}
+				if err := checkMaterializedViewLogColumnSupportedForOp(op+" on base table with materialized view log", newCol); err != nil {
+					return err
 				}
 				if isNullToNotNullChange(oldCol, newCol) {
 					return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("%s on base table with materialized view log does not support changing tracked columns from NULL to NOT NULL", op)
@@ -889,7 +912,7 @@ func (c *mvExprChangeChecker) checkColumn(name *ast.ColumnName, groupKey bool) (
 	c.affected = true
 	oldCol, newCol := change.oldCol, change.newCol
 	comparisonChanged := oldCol.GetCharset() != newCol.GetCharset() || oldCol.GetCollate() != newCol.GetCollate()
-	if groupKey && (comparisonChanged || mysql.HasNotNullFlag(oldCol.GetFlag()) != mysql.HasNotNullFlag(newCol.GetFlag())) {
+	if groupKey && (comparisonChanged || change.nullabilityChanged()) {
 		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("%s on base table with materialized view dependencies does not support changing charset/collation/nullability of group keys", c.op)
 	}
 	if comparisonChanged {
@@ -897,10 +920,7 @@ func (c *mvExprChangeChecker) checkColumn(name *ast.ColumnName, groupKey bool) (
 	}
 	// MV definitions cannot reference DEFAULT(column), so changing a default
 	// does not affect expressions evaluated on existing rows.
-	oldType, newType := oldCol.FieldType, newCol.FieldType
-	oldType.DelFlag(mysql.NoDefaultValueFlag)
-	newType.DelFlag(mysql.NoDefaultValueFlag)
-	sameType := oldType.Equals(&newType)
+	sameType := change.sameTypeIgnoring(mysql.NoDefaultValueFlag)
 	// A virtual column is recomputed on read. Even with the same expression,
 	// widening its type can expose values that were truncated in the MV.
 	if (oldCol.IsVirtualGenerated() || newCol.IsVirtualGenerated()) &&
@@ -916,6 +936,19 @@ func (c *mvExprChangeChecker) checkColumn(name *ast.ColumnName, groupKey bool) (
 func (c *mvExprChangeChecker) checkExpr(expr ast.ExprNode) error {
 	switch e := unwrapParentheses(expr).(type) {
 	case nil, ast.ValueExpr:
+		return nil
+	case *ast.IsNullExpr:
+		col, ok := unwrapParentheses(e.Expr).(*ast.ColumnNameExpr)
+		if !ok {
+			return c.checkUnsupportedExpr(expr)
+		}
+		change, err := c.checkColumn(col.Name, false)
+		if err != nil || change == nil {
+			return err
+		}
+		if change.nullabilityChanged() || !change.isPredicateWidening() {
+			return c.unsupportedChange(change)
+		}
 		return nil
 	case *ast.AggregateFuncExpr:
 		switch strings.ToLower(e.F) {
@@ -945,13 +978,39 @@ func (c *mvExprChangeChecker) checkExpr(expr ast.ExprNode) error {
 	return c.checkUnsupportedExpr(expr)
 }
 
+func mvComparisonLiteralType(expr ast.ExprNode) (types.EvalType, bool) {
+	unary, hasSign := expr.(*ast.UnaryOperationExpr)
+	if hasSign {
+		if unary.Op != opcode.Plus && unary.Op != opcode.Minus {
+			return 0, false
+		}
+		expr = unwrapParentheses(unary.V)
+	}
+	lit, ok := expr.(ast.ValueExpr)
+	if !ok {
+		return 0, false
+	}
+	// TiDB promotes overflowing integer negation to DECIMAL.
+	negate := hasSign && unary.Op == opcode.Minus
+	switch v := lit.GetValue().(type) {
+	case int64:
+		return types.ETInt, !negate || v != math.MinInt64
+	case uint64:
+		return types.ETInt, !negate || v <= -math.MinInt64
+	case string:
+		return types.ETString, !hasSign
+	default:
+		return 0, false
+	}
+}
+
 func (c *mvExprChangeChecker) checkComparison(expr *ast.BinaryOperationExpr) error {
 	left, right := unwrapParentheses(expr.L), unwrapParentheses(expr.R)
-	if _, ok := left.(ast.ValueExpr); ok {
+	if _, ok := right.(*ast.ColumnNameExpr); ok {
 		left, right = right, left
 	}
 	col, isCol := left.(*ast.ColumnNameExpr)
-	lit, isLit := right.(ast.ValueExpr)
+	litType, isLit := mvComparisonLiteralType(right)
 	if !isCol || !isLit {
 		return c.checkUnsupportedExpr(expr)
 	}
@@ -961,15 +1020,15 @@ func (c *mvExprChangeChecker) checkComparison(expr *ast.BinaryOperationExpr) err
 	}
 
 	oldCol, newCol := change.oldCol, change.newCol
-	switch lit.GetValue().(type) {
-	case int64, uint64:
-		if isIntegerTypeWidening(oldCol, newCol) && mysql.HasUnsignedFlag(oldCol.GetFlag()) == mysql.HasUnsignedFlag(newCol.GetFlag()) {
-			return nil
-		}
-	case string:
-		if oldCol.GetType() == mysql.TypeVarchar && isStringLengthExtension(oldCol, newCol) {
-			return nil
-		}
+	matchesLiteral := (litType == types.ETInt && mysql.IsIntegerType(oldCol.GetType())) ||
+		(litType == types.ETString && oldCol.GetType() == mysql.TypeVarchar)
+	if !matchesLiteral {
+		return c.unsupportedChange(change)
+	}
+	// Only these comparisons can drop NOT NULL without widening the column.
+	dropsNotNull := mysql.HasNotNullFlag(oldCol.GetFlag()) && !mysql.HasNotNullFlag(newCol.GetFlag())
+	if change.isPredicateWidening() || (dropsNotNull && change.sameTypeIgnoring(mysql.NotNullFlag|mysql.NoDefaultValueFlag)) {
+		return nil
 	}
 	return c.unsupportedChange(change)
 }

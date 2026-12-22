@@ -457,6 +457,15 @@ func TestAlterTableWithMaterializedViewDependencies(t *testing.T) {
 		require.Contains(t, showCreate, "`a` bigint", tableName)
 	}
 	tk.MustQuery("select a, cnt from mv_change_ok order by a").Check(testkit.Rows("1 1", "2 1"))
+
+	tk.MustExec("create table t_blob (k int not null, v varbinary(12), logged varbinary(12), untracked varbinary(12))")
+	tk.MustExec("create materialized view log on t_blob (k, v, logged)")
+	tk.MustExec("create materialized view mv_blob (k, n, cnt) as select k, count(v), count(1) from t_blob group by k")
+	err = tk.ExecToErr("alter table t_blob modify column v blob")
+	require.ErrorContains(t, err, "does not support BLOB column v")
+	err = tk.ExecToErr("alter table t_blob change column logged logged blob")
+	require.ErrorContains(t, err, "does not support BLOB column logged")
+	tk.MustExec("alter table t_blob modify column untracked blob")
 }
 
 func TestMaterializedViewDDLProtectsGroupKeyIndex(t *testing.T) {
@@ -832,7 +841,7 @@ func TestMaterializedViewModifyColumnExpressions(t *testing.T) {
 	tk.MustExec("create table t (k int not null, f int, v datetime(0) not null)")
 	tk.MustExec("create materialized view log on t (k, f, v)")
 	tk.MustExec("insert into t values (1, 1, '2026-01-01 00:00:00')")
-	const query = "select k, count(1) from t where (0 < f or not (f = 0)) and length(v) = 19 group by k"
+	const query = "select k, count(1) from t where (f >= +1 or not (-1 < f)) and length(v) = 19 group by k"
 	tk.MustExec("create materialized view mv (k, cnt) as " + query)
 	// The unsupported expression on v must not prevent widening f.
 	tk.MustExec("alter table t modify column f bigint")
@@ -841,9 +850,23 @@ func TestMaterializedViewModifyColumnExpressions(t *testing.T) {
 	err := tk.ExecToErr("alter table t modify column v datetime(6) not null default '2026-01-01 00:00:00'")
 	require.ErrorContains(t, err, "materialized view expression")
 	tk.MustQuery("select length(v) from t").Check(testkit.Rows("19"))
+	tk.MustExec("insert into t (k, f) values (1, -2147483649), (1, 0)")
 	tk.MustExec("refresh materialized view mv fast")
-	tk.MustQuery(query).Check(testkit.Rows("1 1"))
-	tk.MustQuery("select * from mv").Check(testkit.Rows("1 1"))
+	tk.MustQuery(query).Check(testkit.Rows("1 2"))
+	tk.MustQuery("select * from mv").Check(testkit.Rows("1 2"))
+
+	tk.MustExec("create table t_pred (k int not null, i int not null, s varchar(8) not null, a int, b varchar(8))")
+	tk.MustExec("create materialized view log on t_pred (k, i, s, a, b)")
+	tk.MustExec("insert into t_pred values (1, 1, 'x', null, 'y')")
+	const predQuery = "select k, count(1) from t_pred where i > 0 and s = 'x' and a is null and b is not null group by k"
+	tk.MustExec("create materialized view mv_pred (k, cnt) as " + predQuery)
+	tk.MustExec("alter table t_pred modify column i int null, modify column s varchar(8) null")
+	tk.MustExec("alter table t_pred modify column a bigint, modify column b varchar(16)")
+	tk.MustExec(`insert into t_pred values (1, null, 'x', null, 'y'), (1, 1, null, null, 'y'),
+		(1, 1, 'x', 2147483648, 'y'), (1, 1, 'x', null, null), (1, 1, 'x', null, 'longer than 8')`)
+	tk.MustExec("refresh materialized view mv_pred fast")
+	tk.MustQuery(predQuery).Check(testkit.Rows("1 2"))
+	tk.MustQuery("select * from mv_pred").Check(testkit.Rows("1 2"))
 
 	tk.MustExec(`create table t_gen (
 		v int, ts datetime(6), g int as (v + 1) virtual,
@@ -893,6 +916,31 @@ func TestMaterializedViewBaseTypeChangeRejected(t *testing.T) {
 			name: "implicit_cast", column: "int", columns: "k, cnt",
 			selectSQL: "select k, count(1) from t_reject where v > '0' group by k",
 			alter:     "v bigint", wantErr: "materialized view expression",
+		},
+		{
+			name: "signed_string", column: "varchar(10)", columns: "k, cnt",
+			selectSQL: "select k, count(1) from t_reject where v > -'1' group by k",
+			alter:     "v varchar(20)", wantErr: "materialized view expression",
+		},
+		{
+			name: "implicit_cast_relaxation", column: "int not null", columns: "k, cnt",
+			selectSQL: "select k, count(1) from t_reject where v > '0' group by k",
+			alter:     "v int", wantErr: "materialized view expression",
+		},
+		{
+			name: "is_null_relaxation", column: "int not null", columns: "k, cnt",
+			selectSQL: "select k, count(1) from t_reject where v is null group by k",
+			alter:     "v int", wantErr: "materialized view expression",
+		},
+		{
+			name: "is_not_null_widen_and_relax", column: "varchar(8) not null", columns: "k, cnt",
+			selectSQL: "select k, count(1) from t_reject where v = 'x' and v is not null group by k",
+			alter:     "v varchar(16)", wantErr: "materialized view expression",
+		},
+		{
+			name: "scalar_relaxation", column: "int not null", columns: "k, cnt",
+			selectSQL: "select k, count(1) from t_reject where v > 0 and abs(v) > 0 group by k",
+			alter:     "v int", wantErr: "materialized view expression",
 		},
 		{
 			name: "filtered_group_key", column: "int not null", columns: "v, cnt",
