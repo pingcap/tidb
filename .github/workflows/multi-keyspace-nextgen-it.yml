@@ -236,11 +236,15 @@ jobs:
             echo "::warning::no memory cgroup; tidb-server runs without a memory cap"
             capped=
           fi
+          # The server signs requests with this shard's RustFS identity.
+          # Keep credentials out of the SQL text, logs and process arguments.
+          AWS_ACCESS_KEY_ID="$IT_S3_ID" AWS_SECRET_ACCESS_KEY="$IT_S3_SECRET" \
           sh -c '[ -z "$1" ] || echo $$ | sudo tee "$1/cgroup.procs" > /dev/null; shift; exec "$@"' sh "$capped" \
             "$TIDB_SERVER" -P 4000 -status 10080 -config "$RUNNER_TEMP/it-config.toml" \
             -store tikv -path 127.0.0.1:2379 -keyspace-name SYSTEM --tidb-service-scope dxf_service \
             > tidb-server.log 2>&1 &
           pid=$!
+          unset IT_S3_ID IT_S3_SECRET
           for i in $(seq 1 900); do
             if (exec 3<>/dev/tcp/127.0.0.1/4000) 2>/dev/null; then break; fi
             kill -0 $pid 2>/dev/null || { echo "::error::tidb-server exited before it accepted connections"; exit 2; }
@@ -252,6 +256,10 @@ jobs:
           # and EXPLAIN output (tidb_redact_log defaults to ON).
           mysql -h127.0.0.1 -P4000 -uroot -e "SET GLOBAL tidb_redact_log = OFF" \
             || { echo "::error::could not turn tidb_redact_log off"; exit 2; }
+          # NextGen needs global sort for fast ADD INDEX and MODIFY COLUMN.
+          mysql -h127.0.0.1 -P4000 -uroot -e \
+            "SET GLOBAL tidb_cloud_storage_uri = 's3://next-gen-test/ddl?endpoint=http%3A%2F%2F127.0.0.1%3A9000&region=us-east-1&force-path-style=true'" \
+            || { echo "::error::could not configure global sort on RustFS"; exit 2; }
           if [ -n "${IT_SETUP_SQL:-}" ]; then
             echo "setup SQL: $IT_SETUP_SQL"
             mysql -h127.0.0.1 -P4000 -uroot -e "$IT_SETUP_SQL" || { echo "::error::setup SQL failed"; exit 2; }
@@ -295,6 +303,8 @@ jobs:
           # Generate a fresh S3 identity for this shard. Only the local test configs use it.
           id=$(openssl rand -hex 10)
           secret=$(openssl rand -hex 20)
+          echo "::add-mask::$id"
+          echo "::add-mask::$secret"
           for cfg in "$rt"/configs/next-gen/{tikv,tikv-worker}.toml; do
             sed -i -e "s/^s3-key-id = .*/s3-key-id = \"$id\"/" \
                    -e "s/^s3-secret-key = .*/s3-secret-key = \"$secret\"/" "$cfg"
@@ -319,7 +329,7 @@ jobs:
             done ) &
           ln -sfn "$GITHUB_WORKSPACE/bin" bin
           set -o pipefail
-          timeout --signal=INT 65m \
+          IT_S3_ID="$id" IT_S3_SECRET="$secret" timeout --signal=INT 65m \
             "$rt/scripts/next-gen/bootstrap-test-with-cluster.sh" "$RUNNER_TEMP/run-it.sh" 2>&1 | tee "$RUNNER_TEMP/cluster.out"
       - name: Results
         if: always()
