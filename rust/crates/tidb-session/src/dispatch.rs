@@ -1410,7 +1410,8 @@ impl Session {
         let mode = self.mdl_statement_locks;
         for (db, table) in names {
             let db = if db.is_empty() { current_db } else { db };
-            match catalog.related_table_id_for_mdl(db, table) {
+            let related = self.statement_handles.mdl_name_ids.borrow_mut().resolve(&catalog, db, table);
+            match related {
                 Some(Some(table_id)) => {
                     // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s
                     // internal-session skips (fd418040e3b).

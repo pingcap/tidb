@@ -4461,6 +4461,9 @@ pub(crate) struct StatementHandles {
     /// normalized form and digest, a pure function of the text): BEGIN and
     /// COMMIT repeat on every transaction.
     recent_digests: std::cell::RefCell<RecentDigests>,
+    /// The table IDs the session's statements named for MDL, valid while
+    /// the catalog image they were resolved in is unchanged.
+    pub(crate) mdl_name_ids: std::cell::RefCell<MdlNameIds>,
     /// The resource group and goroutine priority the statement last
     /// published (`publish_statement_resource_group`): its second
     /// publication, after its hints, is skipped when neither changed.
@@ -4551,6 +4554,39 @@ pub(crate) struct StatementHandles {
     pub(crate) statement_chunk_pool_allocator: std::cell::RefCell<Option<(usize, std::sync::Arc<tidb_chunk::alloc::ReuseHookAllocator>)>>,
 }
 
+/// [`StatementHandles::mdl_name_ids`]: `(database, table) -> Go
+/// GetRelatedTableForMDL id` under one catalog image
+/// (`SessionExtendedInfoSchema::name_lookup_key`).
+#[derive(Default)]
+pub(crate) struct MdlNameIds {
+    key: Option<(Arc<dyn std::any::Any + Send + Sync>, usize, usize)>,
+    entries: Vec<(Box<str>, Box<str>, Option<Option<i64>>)>,
+}
+
+impl MdlNameIds {
+    /// `catalog.related_table_id_for_mdl(database, table)`, resolved once
+    /// per name while `catalog` is the image the kept answers came from.
+    pub(crate) fn resolve(
+        &mut self,
+        catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+        database: &str,
+        table: &str,
+    ) -> Option<Option<i64>> {
+        if !self.key.as_ref().is_some_and(|key| catalog.has_name_lookup_key(key)) {
+            self.key = Some(catalog.name_lookup_key());
+            self.entries.clear();
+        }
+        if let Some((_, _, id)) = self.entries.iter().find(|(db, name, _)| **db == *database && **name == *table) {
+            return *id;
+        }
+        let id = catalog.related_table_id_for_mdl(database, table);
+        if self.entries.len() < 16 {
+            self.entries.push((database.into(), table.into(), id));
+        }
+        id
+    }
+}
+
 /// [`StatementHandles::recent_digests`]: a few texts with their normalized
 /// form and digest, replaced round-robin.
 #[derive(Default)]
@@ -4581,6 +4617,7 @@ impl Default for StatementHandles {
         let ids = std::sync::Arc::clone(&stmt_related_table_ids);
         Self {
             recent_digests: Default::default(),
+            mdl_name_ids: Default::default(),
             published_resource_group: std::cell::RefCell::new((String::new(), tidb_goruntime::proc::Priority::Normal)),
             txn_options_from_vars: Default::default(),
             pipelined_dml_decision: Default::default(),

@@ -2070,6 +2070,28 @@ impl SessionExtendedInfoSchema {
         }
     }
 
+    /// What a name lookup in this image depends on: the planner-view cell
+    /// every mutator replaces, kept alive by the caller so its address
+    /// cannot be reused, and the counts of the session's temporary and MDL
+    /// tables, which resolve first. Two images with equal keys resolve every
+    /// name alike.
+    #[must_use]
+    pub fn name_lookup_key(&self) -> (Arc<dyn std::any::Any + Send + Sync>, usize, usize) {
+        (
+            Arc::clone(&self.planner_view) as Arc<dyn std::any::Any + Send + Sync>,
+            self.local_temporary.len(),
+            self.mdl_tables.len(),
+        )
+    }
+
+    /// Whether `key` ([`Self::name_lookup_key`]) is still this image's.
+    #[must_use]
+    pub fn has_name_lookup_key(&self, key: &(Arc<dyn std::any::Any + Send + Sync>, usize, usize)) -> bool {
+        std::ptr::addr_eq(Arc::as_ptr(&key.0), Arc::as_ptr(&self.planner_view))
+            && key.1 == self.local_temporary.len()
+            && key.2 == self.mdl_tables.len()
+    }
+
     /// Go `preprocessor.tableByName` then `tryLockMDLAndUpdateSchemaIfNecessary`
     /// for one name the statement writes: the id it locks, `Some(None)` for
     /// an object with no TiKV table id (a memory table, a sequence, a view

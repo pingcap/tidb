@@ -3686,3 +3686,23 @@ fn repeated_transaction_control_texts_are_digested_once() {
     }
     assert_eq!(tidb_sessmgr::STATEMENT_DIGEST_CALLS.with(|count| count.get()), 0);
 }
+
+/// The session's memo of MDL table IDs by name answers from the catalog
+/// image it resolved in: once a DDL gives the name a new table, the next
+/// statement resolves the new ID.
+#[test]
+fn mdl_name_ids_follow_the_catalog() {
+    let mut session = Session::new();
+    session.run("create table mdl_memo_t (a int)").unwrap();
+    let resolve = |session: &Session| {
+        let catalog = session.lock_catalog().unwrap();
+        session.statement_handles.mdl_name_ids.borrow_mut().resolve(&catalog, "test", "mdl_memo_t")
+    };
+    let first = resolve(&session).expect("the table exists").expect("a stored table");
+    assert_eq!(resolve(&session), Some(Some(first)), "an unchanged image answers from the memo");
+    session.run("drop table mdl_memo_t").unwrap();
+    assert_eq!(resolve(&session), None, "a dropped table resolves to nothing");
+    session.run("create table mdl_memo_t (a int)").unwrap();
+    let second = resolve(&session).expect("the table exists again").expect("a stored table");
+    assert_ne!(first, second, "the recreated table has a new ID");
+}
