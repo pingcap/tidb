@@ -2477,14 +2477,14 @@ impl<'s> ClusterServerSession<'s> {
         let select_candidate = if !cache_allowed {
             None
         } else {
-            statement.select_plan()
+            statement.select_plan_ref()
         };
         let fast_select = select_candidate.is_some();
         // A cacheable prepared DML is looked up inside the statement
         // lifecycle below, as a SELECT is: a miss's `Optimize` evaluates an
         // uncorrelated subquery against the statement's snapshot (Go reads
         // it through the provider `ExecuteStmt` started before `Compile`).
-        let dml_candidate = cache_allowed.then(|| statement.dml_plan()).flatten();
+        let dml_candidate = cache_allowed.then(|| statement.dml_plan_ref()).flatten();
         let direct_dml = dml_candidate.is_some();
         let direct = fast_select || direct_dml;
         // A retained SELECT a cached plan may serve only needs its values

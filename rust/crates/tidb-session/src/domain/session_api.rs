@@ -444,6 +444,18 @@ impl PreparedGeneral {
             .and_then(crate::PreparedAst::select_plan)
     }
 
+    /// [`Self::select_plan`], borrowed: an execution reads it in place.
+    #[must_use]
+    pub fn select_plan_ref(&self) -> Option<&std::sync::Arc<tidb_executor::PlanCacheStmt>> {
+        self.prepared_ast()?.select_plan_ref()
+    }
+
+    /// [`Self::dml_plan`], borrowed: an execution reads it in place.
+    #[must_use]
+    pub fn dml_plan_ref(&self) -> Option<&std::sync::Arc<tidb_executor::PlanCacheStmt>> {
+        self.prepared_ast()?.dml_plan_ref()
+    }
+
     /// The immutable prepared DML plan.
     #[must_use]
     pub fn dml_plan(&self) -> Option<std::sync::Arc<tidb_executor::PlanCacheStmt>> {

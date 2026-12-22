@@ -224,6 +224,18 @@ impl PreparedAst {
         self.select_plan.clone()
     }
 
+    /// [`Self::select_plan`], borrowed: an execution reads it in place.
+    #[must_use]
+    pub fn select_plan_ref(&self) -> Option<&Arc<PlanCacheStmt>> {
+        self.select_plan.as_ref()
+    }
+
+    /// [`Self::dml_plan`], borrowed: an execution reads it in place.
+    #[must_use]
+    pub fn dml_plan_ref(&self) -> Option<&Arc<PlanCacheStmt>> {
+        self.dml_plan.as_ref()
+    }
+
     /// Clones the retained tree and installs this execution's values on its
     /// parameter markers, matching Go's immutable prepared definition plus
     /// per-execution marker state.
