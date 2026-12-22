@@ -14870,6 +14870,7 @@ dependencies = [
 name = "tidb-stats-handle"
 version = "0.0.0"
 dependencies = [
+ "foldhash 0.2.0",
  "tidb-allocator-stats",
  "tidb-breakpoint",
  "tidb-build-tags",
@@ -16060,6 +16061,7 @@ name = "tidb-store-driver-txn"
 version = "0.0.0"
 dependencies = [
  "arc-swap",
+ "foldhash 0.2.0",
  "futures",
  "reqwest",
  "tidb-allocator-stats",
