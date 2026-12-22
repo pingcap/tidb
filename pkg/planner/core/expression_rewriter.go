@@ -2043,7 +2043,8 @@ func (er *expressionRewriter) handleInSubquery(ctx context.Context, planCtx *exp
 		filterMarker := asScalar && !markInOperand
 		if len(corCols) == 0 && !v.Not && !filterMarker {
 			sessVars.RecordRelevantOptVar(vardef.TiDBOptEnableAlternativeLogicalPlans)
-			preferCorrelate = sessVars.EnableCorrelateSubquery && canCorrelateInInner(np)
+			preferCorrelate = sessVars.EnableCorrelateSubquery &&
+				!hasOuterScalarAggregation(outer) && canCorrelateInInner(np)
 		} else if len(corCols) == 0 && lLen == 1 && (filterMarker || (v.Not && !asScalar)) {
 			evalCtx := er.sctx.GetEvalCtx()
 			lhs, rhs := lexpr.GetType(evalCtx), np.Schema().Columns[0].GetType(evalCtx)

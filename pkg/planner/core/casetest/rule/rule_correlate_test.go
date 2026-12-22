@@ -163,6 +163,25 @@ func TestCorrelateNotInOuterAggregation(t *testing.T) {
 	require.True(t, tk.Session().GetSessionVars().StmtCtx.AlternativeLogicalPlanPreferCorrelate)
 }
 
+func TestCorrelateInOuterAggregation(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("create table u (a bigint not null, key(a))")
+	tk.MustExec("insert into u values (0)")
+	tk.MustExec("set tidb_enable_parallel_apply = off")
+
+	// The INs under OR request the correlate round for the whole statement.
+	// The outer IN must still probe the zero produced by COUNT on empty input.
+	const derived = ` from (select count(*) as c from u where a = 42
+		and (a in (select a from u) or a in (select a from u where a < 1))) d`
+	for _, mode := range []string{"off", "on"} {
+		tk.MustExec("set tidb_opt_enable_alternative_logical_plans = " + mode)
+		tk.MustQuery("select c, c in (select a from u)" + derived).Check(testkit.Rows("0 1"))
+		require.Equal(t, mode == "on", tk.Session().GetSessionVars().StmtCtx.AlternativeLogicalPlanPreferCorrelate)
+		tk.MustQuery("select c" + derived + " where c in (select a from u)").Check(testkit.Rows("0"))
+	}
+}
+
 func TestCorrelateInVolatileSubquery(t *testing.T) {
 	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
 	tk.MustExec("use test")
