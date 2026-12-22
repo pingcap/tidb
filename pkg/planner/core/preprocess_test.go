@@ -617,12 +617,18 @@ func TestPreprocessCTEConsumerCountIsIdempotent(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("create table t (a int)")
+	tk.MustExec("create sequence s")
 
 	testCases := []struct {
 		name          string
 		sql           string
 		consumerCount int
 	}{
+		{
+			name:          "sequence argument is not a consumer",
+			sql:           "with s as (select 1 as n) select s.n, nextval(s) from s",
+			consumerCount: 1,
+		},
 		{
 			name:          "single consumer",
 			sql:           "with cte as (select * from t) select * from cte",
@@ -661,4 +667,65 @@ func TestPreprocessDeleteFromWithAlias(t *testing.T) {
 	tk.MustExec(" create table t2(id int);")
 	tk.MustExec("delete tt1 from t1 tt1,(select max(id) id from t2)tt2 where tt1.id<=tt2.id;")
 	tk.MustExec("create global binding for delete tt1 from t1 tt1,(select max(id) id from t2)tt2 where tt1.id<=tt2.id using delete /*+ MAX_EXECUTION_TIME(10)*/ tt1 from t1 tt1,(select max(id) id from t2)tt2 where tt1.id<=tt2.id;")
+}
+
+func TestPreprocessSequenceWithCTE(t *testing.T) {
+	// Regression for https://github.com/pingcap/tidb/issues/74684.
+	store := testkit.CreateMockStore(t)
+	for _, cache := range []string{"OFF", "ON"} {
+		t.Run(cache, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("set tidb_enable_prepared_plan_cache = " + cache)
+			tk.MustExec("create database seq_a")
+			tk.MustExec("create database seq_b")
+			defer tk.MustExec("drop database seq_a")
+			defer tk.MustExec("drop database seq_b")
+			tk.MustExec("use seq_a")
+			tk.MustExec("create sequence s start with 1")
+			tk.MustExec("create sequence seq_b.s start with 101")
+			tk.MustExec("prepare p_plain from 'select nextval(s)'")
+			tk.MustExec("prepare p_cte from 'with s as (select 1 as n) select nextval(s)'")
+			tk.MustExec("prepare p_both from 'with s as (select 1 as n) select s.n, nextval(s) from s'")
+			tk.MustExec("prepare p_next from 'with s as (select 1 as n) select next value for s'")
+			tk.MustExec("prepare p_qualified from 'with s as (select 1 as n) select nextval(seq_a.s)'")
+			tk.MustExec("prepare p_last from 'with s as (select 1 as n) select lastval(s)'")
+			tk.MustExec("prepare p_set from 'with s as (select 1 as n) select setval(s, 200)'")
+
+			tk.MustExec("use seq_b")
+			tk.MustQuery("execute p_plain").Check(testkit.Rows("1"))
+			tk.MustQuery("execute p_cte").Check(testkit.Rows("2"))
+			tk.MustQuery("execute p_cte").Check(testkit.Rows("3"))
+			if cache == "ON" {
+				tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+			}
+			// A schema version change forces planCachePreprocess to revisit the AST.
+			tk.MustExec("create table unrelated (a int)")
+			tk.MustQuery("execute p_cte").Check(testkit.Rows("4"))
+			tk.MustQuery("execute p_both").Check(testkit.Rows("1 5"))
+			tk.MustQuery("execute p_next").Check(testkit.Rows("6"))
+			tk.MustQuery("execute p_qualified").Check(testkit.Rows("7"))
+			tk.MustQuery("select nextval(seq_b.s)").Check(testkit.Rows("101"))
+			tk.MustQuery("execute p_last").Check(testkit.Rows("7"))
+			tk.MustQuery("execute p_set").Check(testkit.Rows("200"))
+			tk.MustQuery("select nextval(seq_a.s), nextval(seq_b.s)").Check(testkit.Rows("201 102"))
+		})
+	}
+}
+
+func TestPreprocessSequenceArguments(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("create database seq_a")
+	tk.MustExec("use seq_a")
+	tk.MustExec("create sequence s")
+	tk.MustQuery("with s as (select 'seq_a.s' as n) select `nextval`((select n from s))").Check(testkit.Rows("1"))
+	tk.MustGetErrCode("select `nextval`()", mysql.ErrWrongParamcountToNativeFct)
+
+	tk.MustExec("create table t (a bigint default nextval(s))")
+	tk.MustExec("insert into t values ()")
+	tk.MustQuery("select a from t").Check(testkit.Rows("2"))
+	tk.MustQuery("select `nextval`((select 'seq_a.s' from t))").Check(testkit.Rows("3"))
+	tk.MustExec("drop sequence s")
+	tk.MustExec("create table s (n int)")
+	tk.MustGetErrCode("prepare p from 'with s as (select 1 as n) select nextval(s)'", mysql.ErrWrongObject)
 }
