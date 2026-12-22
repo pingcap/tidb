@@ -4297,7 +4297,10 @@ func (er *expressionRewriter) evalFieldDefaultValue(field *types.FieldName, tblI
 			RetType: types.NewFieldType(col.GetType()),
 		}
 	default:
-		// for other columns, just use what it is
+		// GetColDefaultValue can evaluate NEXTVAL() through a rewriter without a plan context.
+		if er.planCtx != nil && col.DefaultIsExpr {
+			er.planCtx.builder.ctx.GetSessionVars().StmtCtx.SkipAlternativeLogicalPlans = true
+		}
 		d, err := table.GetColDefaultValue(er.sctx, col)
 		if err != nil {
 			er.err = err

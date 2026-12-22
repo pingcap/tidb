@@ -207,6 +207,13 @@ func TestCorrelateInVolatileSubquery(t *testing.T) {
 	tk.MustQuery("select 42 where 1 in (select 1) and (select @n := @n + 1) = 1").Check(testkit.Rows("42"))
 	tk.MustQuery("select @n").Check(testkit.Rows("1"))
 
+	tk.MustExec("create sequence s_def start with 1 nocache")
+	tk.MustExec("create table t_def (a bigint default next value for s_def)")
+	tk.MustExec("insert into t_def values (99)")
+	tk.MustQuery("select 42 where 1 in (select 1) and (select default(a) from t_def) = 1").Check(testkit.Rows("42"))
+	tk.MustQuery("select lastval(s_def)").Check(testkit.Rows("1"))
+	tk.MustQuery("select nextval(s_def)").Check(testkit.Rows("2"))
+
 	tk.MustQuery("select get_lock('alt_plan', 1)").Check(testkit.Rows("1"))
 	tk.MustQuery("select get_lock('alt_plan', 1)").Check(testkit.Rows("1"))
 	tk.MustQuery("select (select release_lock('alt_plan')) from t join s using (a) order by a limit 1").Check(testkit.Rows("1"))
