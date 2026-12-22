@@ -16937,6 +16937,7 @@ dependencies = [
 name = "tidb-topsql-reporter"
 version = "0.0.0"
 dependencies = [
+ "foldhash 0.2.0",
  "futures",
  "prometheus",
  "prost",

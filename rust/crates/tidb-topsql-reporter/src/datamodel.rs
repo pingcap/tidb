@@ -492,7 +492,8 @@ pub type PlanBinaryCompressFunc<'a> = &'a dyn Fn(&[u8]) -> String;
 /// with `take` swapping under the lock.
 #[derive(Debug, Default)]
 pub struct NormalizedSqlMap {
-    data: Mutex<HashMap<Vec<u8>, SqlMeta>>,
+    /// Locked by every statement's registration: foldhash, not SipHash.
+    data: Mutex<HashMap<Vec<u8>, SqlMeta, foldhash::fast::RandomState>>,
     length: AtomicI64,
 }
 
@@ -574,7 +575,8 @@ impl NormalizedSqlMap {
 /// Go `normalizedPlanMap`: a wrapped map used to register normalized plans.
 #[derive(Debug, Default)]
 pub struct NormalizedPlanMap {
-    data: Mutex<HashMap<Vec<u8>, PlanMeta>>,
+    /// Locked by every statement's registration: foldhash, not SipHash.
+    data: Mutex<HashMap<Vec<u8>, PlanMeta, foldhash::fast::RandomState>>,
     length: AtomicI64,
 }
 

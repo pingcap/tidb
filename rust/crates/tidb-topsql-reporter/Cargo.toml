@@ -11,6 +11,7 @@ description = "TiDB util/topsql/reporter: Go pkg/util/topsql/reporter (Rust rewr
 workspace = true
 
 [dependencies]
+foldhash.workspace = true
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-grpc-transport = { path = "../tidb-grpc-transport" }
 tikv-client.workspace = true
