@@ -65,17 +65,8 @@ impl MockStoreDomain {
     }
 }
 
-impl MockStoreDomain {
-    /// Go `dom.InfoSyncer()`: the PD managers this store's sessions and DDL
-    /// use (design §6.2), which a test replaces with its own.
-    ///
-    /// # Panics
-    ///
-    /// Never: every mock store's domain has one.
-    pub fn info_syncer(&self) -> Arc<tidb_domain_infosync::info_syncer::InfoSyncer> {
-        Arc::clone(self.stack.factory.info_syncer().expect("a mock store's domain has an info syncer"))
-    }
-}
+#[path = "mock_store_keyspace.rs"]
+mod multi_keyspace;
 
 impl MockStoreDomain {
     /// Boots a fresh store with Go testkit's settings: a 500ms schema lease
@@ -155,15 +146,6 @@ impl MockStoreDomain {
     /// wire-protocol test serves its connections from.
     pub fn create_with_users(users: Arc<ConfiguredUserStore>) -> Result<Arc<Self>, String> {
         Self::boot(testkit_config()?, users, 0)
-    }
-
-    /// Go `dom.ResourceGroupsController()`: the controller this store's
-    /// requests are charged to.
-    #[must_use]
-    pub fn resource_groups_controller(
-        &self,
-    ) -> Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController> {
-        Arc::clone(self.stack._resource_groups.controller())
     }
 
     /// The session factory of this domain's node: Go's server, which opens

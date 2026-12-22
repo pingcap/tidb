@@ -284,16 +284,6 @@ impl Session {
         slot.clone().map(|hooks| hooks as Arc<dyn tidb_sessionctx::StatementHooks>)
     }
 
-    /// Go `domain.GetDomain(sctx).GetRUVersion()`: the RU version of the
-    /// session's own domain's controller (its keyspace's), or the
-    /// process-bound one where the domain has none.
-    pub(crate) fn domain_ru_version(&self) -> tidb_pd_client::rm_client::RuVersion {
-        self.domain_services()
-            .and_then(|services| services.domain.upgrade())
-            .and_then(|domain| domain.ru_version_provider())
-            .map_or_else(tidb_topsql_stmtstats::bound_ru_version, |provider| provider.get_ru_version())
-    }
-
     pub(crate) fn current_statement_observation_identity(
         &self,
         sql: &str,

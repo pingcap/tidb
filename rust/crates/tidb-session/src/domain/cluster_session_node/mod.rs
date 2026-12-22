@@ -226,6 +226,7 @@ use crate::statement_lifecycle::{ReadStatement, StatementLifecycle};
 use crate::txn_manager::{CommitHooks, CommitTxnRegions, TxnManager};
 #[cfg(test)]
 use tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome;
+mod node_conn_keyspace;
 mod node_services;
 pub use node_services::{node_services, NodeServices};
 mod non_transactional_dml;
@@ -477,20 +478,6 @@ impl Session {
 impl NodeConn {
     /// Go `session.GetStore().GetCodec().GetKeyspaceID`.
     pub(crate) fn keyspace_id(&self) -> u32 { self.transactions.keyspace_id() }
-    /// The keyspace this connection acts for (design §6.1): a cross-keyspace
-    /// target store's, else its domain's, else its own store's. `None` only
-    /// over an API-V1 store.
-    pub(crate) fn keyspace_context(&self) -> Option<Arc<tidb_keyspace::KeyspaceContext>> {
-        if let Some(target) = &self.cross_ks_store {
-            return tidb_keyspace::KeyspaceContext::of_store(&target.keyspace, target.transactions.keyspace_id())
-                .map(Arc::new);
-        }
-        if let Some(domain) = &self.domain {
-            return domain.keyspace_context().cloned();
-        }
-        tidb_keyspace::KeyspaceContext::of_store(&self.transactions.store_keyspace(), self.transactions.keyspace_id())
-            .map(Arc::new)
-    }
     /// Go `session.GetLatestInfoSchema`.
     pub(crate) fn latest_info_schema(&self) -> Arc<SessionExtendedInfoSchema> {self.catalog.get_latest()}
     /// Go `domain.GetDomain(sctx)`.

@@ -1528,6 +1528,7 @@ pub mod import_query;
 mod load_data;
 pub mod stats_statement_service;
 mod admission;
+mod session_keyspace;
 mod dispatch;
 mod gcutil;
 mod mview_session;
@@ -1630,17 +1631,6 @@ impl tikv_client::kv::KillSignalHandler for SqlKillerSignalHandler {
 }
 
 impl Session {
-    /// The keyspace this session acts for (design §6.1): its domain's
-    /// runtime identity, or the process's configured keyspace for a session
-    /// whose domain bound none. Its slow-log and statement-summary keyspace,
-    /// resource-group tags, username policy and IMPORT INTO keys read it.
-    #[must_use]
-    pub fn keyspace_context(&self) -> Arc<tidb_keyspace::KeyspaceContext> {
-        self.keyspace
-            .clone()
-            .unwrap_or_else(|| Arc::new(tidb_keyspace::KeyspaceContext::unbound()))
-    }
-
     /// The session's SQL killer (Go `SessionVars.SQLKiller`), where the
     /// connection installs its liveness probe.
     #[must_use]
