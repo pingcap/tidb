@@ -1077,6 +1077,13 @@ func adjustTableInfoAfterModifyColumn(
 	// We need the latest column's offset and state. This information can be obtained from the store.
 	newCol.Offset = oldCol.Offset
 	newCol.State = oldCol.State
+	// An earlier subjob may have published or dropped an index since submission.
+	keyFlags := mysql.PriKeyFlag | mysql.UniqueKeyFlag | mysql.MultipleKeyFlag
+	if mysql.HasPriKeyFlag(oldCol.GetFlag()) {
+		// A concurrent ADD PRIMARY KEY may have made the column NOT NULL.
+		keyFlags |= mysql.NotNullFlag
+	}
+	newCol.SetFlag(newCol.GetFlag()&^keyFlags | oldCol.GetFlag()&keyFlags)
 	if err := preserveOriginDefaultValue(newCol, oldCol); err != nil {
 		return err
 	}

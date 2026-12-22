@@ -101,6 +101,9 @@ type LogicalJoin struct {
 
 	// PreferCorrelate marks an IN or NOT IN join for conversion to a correlated Apply.
 	PreferCorrelate bool
+	// CanTreatUnknownAsFalse allows CorrelateSolver to treat an IN result of
+	// UNKNOWN as FALSE when doing so preserves the rows that pass the filter.
+	CanTreatUnknownAsFalse bool
 
 	// EqualCondOutCnt indicates the estimated count of joined rows after evaluating `EqualConditions`.
 	EqualCondOutCnt float64
