@@ -1229,6 +1229,12 @@ func buildBetweenClause(buf *bytes.Buffer, quotaCols []string, low []string, up 
 		singleBetween(true)
 		return
 	}
+	// Different SQL literals can compare equal under the column collation even
+	// after getCommonLength removes identical prefixes. For ('A', 1) and ('a', 3)
+	// under utf8mb4_general_ci, the endpoint branches alone match id >= 1 OR id < 3,
+	// overlapping neighboring chunks. Add the opposite full bound to each branch
+	// so both require 1 <= id < 3. Keeping these comparisons in SQL lets the source
+	// apply its collation without normalizing sampled values in Dumpling.
 	buf.WriteByte('(')
 	singleBetween(false)
 	buf.WriteString(")or(")
