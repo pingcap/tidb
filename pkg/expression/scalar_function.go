@@ -492,8 +492,8 @@ func newFunctionImpl(ctx BuildContext, fold int, funcName string, retType *types
 	if err != nil {
 		return nil, err
 	}
-	// A stored geometry starts with a version byte that MySQL's bytes lack: a function that does
-	// not return a geometry gets its geometry arguments as MySQL's bytes.
+	// Functions such as HEX and LENGTH read a geometry argument as its bare value (geocodec),
+	// without the stored version byte.
 	if geometryArgs != nil && f.getRetTp().GetType() != mysql.TypeGeometry {
 		wrapped, err := WrapGeometryArgs(ctx, funcName, geometryArgs)
 		if err != nil {
