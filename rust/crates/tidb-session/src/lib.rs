@@ -894,7 +894,8 @@ pub struct Session {
     mdl_tables_recorded_by_plan_cache: bool,
     /// The tables the running statement has already locked: Go's
     /// `GetRelatedTableForMDL().Load(id)` check, so each is recorded once.
-    mdl_statement_tables: std::sync::Arc<tidb_hack::go_plain::GoPlain<std::collections::HashSet<i64>>>,
+    /// Inserted into by every statement: foldhash, not SipHash.
+    mdl_statement_tables: std::sync::Arc<tidb_hack::go_plain::GoPlain<std::collections::HashSet<i64, foldhash::fast::RandomState>>>,
     /// Go `ExecuteStmt(ctx, ...)`'s `ctx`: the running statement's context,
     /// which a materialized view task's context derives from (Go
     /// `newMVTaskCancelController(kctx)`); a connection's statements run
