@@ -15,6 +15,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Package format provides formatting helpers and the RestoreCtx used by
+// ast.Node.Restore.
+//
+// Choose the SQL formatting entry point by input and purpose:
+//   - AST node: call node.Restore(ctx) (see ast.Node.Restore). RestoreCtx.WriteString
+//     and RestoreCtx.WriteName are for ast.Node.Restore implementations only.
+//   - Raw string or []byte formatted as a single SQL token: use QuoteIdent /
+//     QuoteIdentWithANSIQuotes for identifiers and QuoteString / AppendQuotedString
+//     for string literals.
+//   - Internal SQL built from a template and typed arguments: use package
+//     sqlescape (EscapeSQL, MustEscapeSQL, FormatSQL, MustFormatSQL).
 package format
 
 import (
@@ -45,11 +56,94 @@ type indentFormatter struct {
 	state       int
 }
 
-var replace = map[rune]string{
-	'\000': "\\0",
-	'\'':   "''",
-	'\n':   "\\n",
-	'\r':   "\\r",
+// QuoteIdent quotes name as a backtick-delimited SQL identifier and doubles
+// embedded backticks. Backslashes are left untouched because '\' is an ordinary
+// character in SQL identifiers.
+//
+// Use this for internal SQL, persisted metadata, INFORMATION_SCHEMA, and SQL
+// data export (INSERT), where backtick quoting is always expected regardless of
+// ANSI_QUOTES. For SHOW CREATE * / SHOW GRANTS output that must honor
+// ANSI_QUOTES, use QuoteIdentWithANSIQuotes instead.
+func QuoteIdent(name string) string {
+	return quoteIdentWithQuote(name, '`', "``")
+}
+
+// QuoteIdentWithANSIQuotes quotes name as a SQL identifier using double quotes
+// (doubling '"') when ansiQuotes is true, or backticks (doubling '`')
+// otherwise. Backslashes are left untouched.
+//
+// Use this for user-facing SHOW CREATE * / SHOW GRANTS output that must switch
+// identifier quoting according to the session's ANSI_QUOTES SQL mode. For
+// contexts that always use backticks, use QuoteIdent.
+func QuoteIdentWithANSIQuotes(name string, ansiQuotes bool) string {
+	if ansiQuotes {
+		return quoteIdentWithQuote(name, '"', `""`)
+	}
+	return quoteIdentWithQuote(name, '`', "``")
+}
+
+func quoteIdentWithQuote(name string, quote byte, escaped string) string {
+	var b strings.Builder
+	b.Grow(len(name) + 2)
+	b.WriteByte(quote)
+	last := 0
+	for i := range len(name) {
+		if name[i] == quote {
+			b.WriteString(name[last:i])
+			b.WriteString(escaped)
+			last = i + 1
+		}
+	}
+	b.WriteString(name[last:])
+	b.WriteByte(quote)
+	return b.String()
+}
+
+// QuoteString quotes s as a single-quoted SQL string literal using canonical
+// backslash escaping ('\0', '\n', '\r', '\x1a' as '\Z', '\', and doubling
+// single quotes).
+//
+// Use this when formatting a raw Go string as a single SQL literal token, such
+// as in SHOW CREATE *, INFORMATION_SCHEMA, persisted metadata, or single-token
+// SQL fragments. For multi-argument internal SQL templates use package
+// sqlescape; for []byte hot paths or toggleable backslash escaping use
+// AppendQuotedString.
+func QuoteString(s string) string {
+	buf := make([]byte, 0, len(s)+2)
+	return string(AppendQuotedString(buf, []byte(s), true))
+}
+
+var backslashEscape = [256]byte{
+	0:      '0',
+	'\n':   'n',
+	'\r':   'r',
+	'\x1a': 'Z',
+	'\\':   '\\',
+}
+
+// AppendQuotedString appends s as a single-quoted SQL string literal to dst.
+// When escapeBackslash is true, '\0', '\n', '\r', '\x1a' (as '\Z'), and '\'
+// are backslash-escaped and single quotes are doubled. When false, only single
+// quotes are doubled and backslashes are kept as-is.
+//
+// Use this on hot paths that append directly to a []byte buffer or when
+// backslash escaping must be toggled, specifically data-row SQL export
+// (Dumpling sqlfile) and TiDB-backend INSERT encoding (Lightning) under
+// NO_BACKSLASH_ESCAPES / --escape-backslash=false. For single Go strings that
+// always use canonical backslash escaping, use QuoteString.
+func AppendQuotedString(dst, s []byte, escapeBackslash bool) []byte {
+	dst = slices.Grow(dst, len(s)+2)
+	dst = append(dst, '\'')
+	for _, c := range s {
+		if c == '\'' {
+			dst = append(dst, '\'', '\'')
+		} else if escapeBackslash && backslashEscape[c] != 0 {
+			dst = append(dst, '\\', backslashEscape[c])
+		} else {
+			dst = append(dst, c)
+		}
+	}
+	return append(dst, '\'')
 }
 
 // IndentFormatter returns a new Formatter which interprets %i and %u in the
@@ -192,20 +286,6 @@ func (f *flatFormatter) Format(format string, args ...any) (n int, errno error) 
 	return (*indentFormatter)(f).format(true, format, args...)
 }
 
-// OutputFormat output escape character with backslash.
-func OutputFormat(s string) string {
-	var buf bytes.Buffer
-	for _, old := range s {
-		if newVal, ok := replace[old]; ok {
-			buf.WriteString(newVal)
-			continue
-		}
-		buf.WriteRune(old)
-	}
-
-	return buf.String()
-}
-
 // RestoreFlags mark the Restore format
 type RestoreFlags uint64
 
@@ -218,6 +298,7 @@ type RestoreFlags uint64
 const (
 	RestoreStringSingleQuotes RestoreFlags = 1 << iota
 	RestoreStringDoubleQuotes
+	// Temporary shim removed in final commit of this series.
 	RestoreStringEscapeBackslash
 
 	RestoreKeyWordUppercase
@@ -278,11 +359,6 @@ func (rf RestoreFlags) HasStringSingleQuotesFlag() bool {
 // HasStringDoubleQuotesFlag returns a boolean indicating whether `rf` has `RestoreStringDoubleQuotes` flag.
 func (rf RestoreFlags) HasStringDoubleQuotesFlag() bool {
 	return rf.has(RestoreStringDoubleQuotes)
-}
-
-// HasStringEscapeBackslashFlag returns a boolean indicating whether `rf` has `RestoreStringEscapeBackslash` flag.
-func (rf RestoreFlags) HasStringEscapeBackslashFlag() bool {
-	return rf.has(RestoreStringEscapeBackslash)
 }
 
 // HasKeyWordUppercaseFlag returns a boolean indicating whether `rf` has `RestoreKeyWordUppercase` flag.
@@ -382,7 +458,14 @@ type RestoreWriter interface {
 	io.StringWriter
 }
 
-// RestoreCtx is `Restore` context to hold flags and writer.
+// RestoreCtx holds flags and output state for ast.Node.Restore.
+//
+// Quoted string literals emitted via RestoreCtx always escape backslashes, so
+// callers that re-parse or execute restored SQL must not enable
+// NO_BACKSLASH_ESCAPES. WriteString and WriteName are for ast.Node.Restore
+// implementations only; general callers should use QuoteIdent /
+// QuoteIdentWithANSIQuotes, QuoteString / AppendQuotedString, or package
+// sqlescape.
 type RestoreCtx struct {
 	Flags     RestoreFlags
 	In        RestoreWriter
@@ -455,18 +538,19 @@ func (ctx *RestoreCtx) WriteKeyWordWithSpecialComments(featureID string, keyWord
 	})
 }
 
-// WriteString writes the string into writer
-// `str` may be wrapped in quotes and escaped according to RestoreFlags.
+// WriteString writes str into writer, wrapped in quotes and escaped according to RestoreFlags.
+// When either RestoreStringSingleQuotes or RestoreStringDoubleQuotes is set, backslashes are
+// always escaped. This method is intended for ast.Node.Restore implementations; general callers
+// should use QuoteString or AppendQuotedString.
 func (ctx *RestoreCtx) WriteString(str string) {
-	if ctx.Flags.HasStringEscapeBackslashFlag() {
-		str = strings.ReplaceAll(str, `\`, `\\`)
-	}
 	quotes := ""
 	switch {
 	case ctx.Flags.HasStringSingleQuotesFlag():
+		str = strings.ReplaceAll(str, `\`, `\\`)
 		str = strings.ReplaceAll(str, `'`, `''`)
 		quotes = `'`
 	case ctx.Flags.HasStringDoubleQuotesFlag():
+		str = strings.ReplaceAll(str, `\`, `\\`)
 		str = strings.ReplaceAll(str, `"`, `""`)
 		quotes = `"`
 	}
@@ -475,8 +559,9 @@ func (ctx *RestoreCtx) WriteString(str string) {
 	ctx.In.WriteString(quotes)
 }
 
-// WriteName writes the name into writer
-// `name` maybe wrapped in quotes and escaped according to RestoreFlags.
+// WriteName writes name into writer, wrapped in quotes and escaped according to RestoreFlags.
+// This method is intended for ast.Node.Restore implementations; general callers should use
+// QuoteIdent or QuoteIdentWithANSIQuotes.
 func (ctx *RestoreCtx) WriteName(name string) {
 	switch {
 	case ctx.Flags.HasNameUppercaseFlag():
@@ -535,4 +620,30 @@ func (c *CTERestorer) RestoreCTEFunc() func() {
 			c.CTENames = c.CTENames[:l]
 		}
 	}
+}
+
+// Temporary compatibility shims removed in the final commit of this series.
+var tempReplace = map[rune]string{
+	'\000': "\\0",
+	'\'':   "''",
+	'\n':   "\\n",
+	'\r':   "\\r",
+}
+
+// OutputFormat is temporarily retained until all callers migrate in subsequent commits.
+func OutputFormat(s string) string {
+	var buf bytes.Buffer
+	for _, old := range s {
+		if newVal, ok := tempReplace[old]; ok {
+			buf.WriteString(newVal)
+			continue
+		}
+		buf.WriteRune(old)
+	}
+	return buf.String()
+}
+
+// HasStringEscapeBackslashFlag is temporarily retained until all callers migrate in subsequent commits.
+func (rf RestoreFlags) HasStringEscapeBackslashFlag() bool {
+	return rf.has(RestoreStringEscapeBackslash)
 }

@@ -16,11 +16,13 @@ package types_test
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/charset"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	// import parser_driver
 	_ "github.com/pingcap/tidb/pkg/parser/test_driver"
@@ -118,6 +120,13 @@ func TestFieldType(t *testing.T) {
 	require.Equal(t, "enum('a\\nb','a''	\\r\\nb','a\\rb')", ft.String())
 	require.True(t, HasCharset(ft))
 
+	ft = NewFieldType(mysql.TypeEnum)
+	ft.SetElems([]string{"a\\b", "\\N", "a\\'b", "a\\", "a\x00b"})
+	require.Equal(t, "enum('a\\\\b','\\\\N','a\\\\''b','a\\\\','a\\0b')", ft.CompactStr())
+	require.Equal(t, "enum('a\\\\b','\\\\N','a\\\\''b','a\\\\','a\\0b')", ft.InfoSchemaStr())
+	require.Equal(t, "enum('a\\\\b','\\\\N','a\\\\''b','a\\\\','a\\0b')", ft.String())
+	require.True(t, HasCharset(ft))
+
 	ft = NewFieldType(mysql.TypeSet)
 	ft.SetElems([]string{"a", "b"})
 	require.Equal(t, "set('a','b')", ft.String())
@@ -136,6 +145,13 @@ func TestFieldType(t *testing.T) {
 	ft = NewFieldType(mysql.TypeSet)
 	ft.SetElems([]string{"a'\nb", "a'b\tc"})
 	require.Equal(t, "set('a''\\nb','a''b	c')", ft.String())
+	require.True(t, HasCharset(ft))
+
+	ft = NewFieldType(mysql.TypeSet)
+	ft.SetElems([]string{"a\\b", "\\N", "a\\'b", "a\\", "a\x00b"})
+	require.Equal(t, "set('a\\\\b','\\\\N','a\\\\''b','a\\\\','a\\0b')", ft.CompactStr())
+	require.Equal(t, "set('a\\\\b','\\\\N','a\\\\''b','a\\\\','a\\0b')", ft.InfoSchemaStr())
+	require.Equal(t, "set('a\\\\b','\\\\N','a\\\\''b','a\\\\','a\\0b')", ft.String())
 	require.True(t, HasCharset(ft))
 
 	ft = NewFieldType(mysql.TypeTimestamp)
@@ -419,4 +435,50 @@ func TestGeometryFieldType(t *testing.T) {
 	ft.SetType(mysql.TypeBlob)
 	ft.SetType(mysql.TypeGeometry)
 	require.Equal(t, GeomGeometry, ft.GetGeometryType())
+}
+
+func TestEnumSetRestore(t *testing.T) {
+	elems := []string{"plain", "h\\i", "\\N", "a'b", "a\\'b", "a\\", `a\"b`}
+	p := parser.New()
+
+	for _, tc := range []struct {
+		tp       byte
+		typeName string
+	}{
+		{mysql.TypeEnum, "ENUM"},
+		{mysql.TypeSet, "SET"},
+	} {
+		ft := NewFieldType(tc.tp)
+		ft.SetElems(elems)
+
+		for _, fc := range []struct {
+			name     string
+			flags    format.RestoreFlags
+			expected string
+		}{
+			{
+				name:     "default flags",
+				flags:    format.DefaultRestoreFlags,
+				expected: tc.typeName + `('plain','h\\i','\\N','a''b','a\\''b','a\\','a\\"b')`,
+			},
+			{
+				name:     "double-quoted string flags",
+				flags:    format.RestoreStringDoubleQuotes | format.RestoreKeyWordUppercase | format.RestoreNameBackQuotes,
+				expected: tc.typeName + `("plain","h\\i","\\N","a'b","a\\'b","a\\","a\\""b")`,
+			},
+		} {
+			t.Run(tc.typeName+"/"+fc.name, func(t *testing.T) {
+				var sb strings.Builder
+				require.NoError(t, ft.Restore(format.NewRestoreCtx(fc.flags, &sb)))
+				require.Equal(t, fc.expected, sb.String())
+
+				stmt, err := p.ParseOneStmt("CREATE TABLE t (c "+sb.String()+")", "", "")
+				require.NoError(t, err)
+				createStmt, ok := stmt.(*ast.CreateTableStmt)
+				require.True(t, ok)
+				reparsed := createStmt.Cols[0].Tp
+				require.Equal(t, elems, reparsed.GetElems())
+			})
+		}
+	}
 }
