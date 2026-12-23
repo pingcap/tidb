@@ -783,6 +783,7 @@ func f(storeId int64, minTS, maxTS uint64, cf string, defaultTS uint64) *backupp
 				MinTs:                 minTS,
 				MaxTs:                 maxTS,
 				Cf:                    cf,
+				Type:                  backuppb.FileType_Put,
 				MinBeginTsInDefaultCf: defaultTS,
 			},
 		},
@@ -2361,6 +2362,7 @@ func fi(minTS, maxTS uint64, cf string, defaultTS uint64) *backuppb.DataFileInfo
 		MinTs:                 minTS,
 		MaxTs:                 maxTS,
 		Cf:                    cf,
+		Type:                  backuppb.FileType_Put,
 		MinBeginTsInDefaultCf: defaultTS,
 	}
 }
@@ -2406,6 +2408,10 @@ func mf(id int64, filess [][]*backuppb.DataFileInfo) *backuppb.Metadata {
 }
 
 func TestCalculateShiftTS(t *testing.T) {
+	t.Run("cross-store truncation boundary", testShiftTSTruncateBoundary)
+	t.Run("metadata type contract", testShiftTSMetadataTypes)
+	t.Run("tagged delete pullback", testShiftTSTaggedNames)
+
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	s, err := objstore.NewLocalStorage(tmpDir)
@@ -2555,6 +2561,270 @@ func TestCalculateShiftTS(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Both truncations operate on the same storage and metadata names.
+// revive:disable-next-line:function-length
+func testShiftTSTruncateBoundary(t *testing.T) {
+	ctx := context.Background()
+	s, err := objstore.NewLocalStorage(t.TempDir())
+	require.NoError(t, err)
+
+	const (
+		until, begin         = uint64(100), uint64(90)
+		deleteMin, deleteMax = uint64(50), uint64(110)
+		flushTS              = uint64(120)
+		mixedLog             = "mixed.log"
+		valueLog             = "value.log"
+	)
+	physicalDelete := fi(deleteMin, deleteMax, WriteCF, deleteMin)
+	physicalDelete.Type = backuppb.FileType_Delete
+	put := fi(until, until, WriteCF, begin)
+	writeMeta := mf(1, [][]*backuppb.DataFileInfo{
+		{fi(80, begin-1, DefaultCF, 0)},
+		{physicalDelete, put},
+	})
+	defaultFile := fi(begin, begin, DefaultCF, 0)
+	valueMeta := mf(2, [][]*backuppb.DataFileInfo{{defaultFile}})
+	writeMeta.FileGroups[0].Path = "history.log"
+	writeMeta.FileGroups[1].Path = mixedLog
+	valueMeta.FileGroups[0].Path = valueLog
+
+	const format = "%016X%016X-d%016Xl%016Xu%016Xp%016X.meta"
+	tagged := fmt.Sprintf(format, flushTS, uint64(1), deleteMin,
+		writeMeta.MinTs, writeMeta.MaxTs, uint64(1))
+	writePath := path.Join(GetStreamBackupMetaPrefix(), tagged)
+	valuePath := path.Join(GetStreamBackupMetaPrefix(), "store2.meta")
+	for name, meta := range map[string]*backuppb.Metadata{
+		writePath: writeMeta, valuePath: valueMeta,
+	} {
+		data, err := meta.Marshal()
+		require.NoError(t, err)
+		require.NoError(t, s.WriteFile(ctx, name, data))
+		for _, group := range meta.FileGroups {
+			require.NoError(t, s.WriteFile(ctx, group.Path, []byte(group.Path)))
+		}
+	}
+
+	metas := StreamMetadataSet{
+		Helper: NewMetadataHelper(), MetadataDownloadBatchSize: 2,
+	}
+	shift, err := metas.LoadUntilAndCalculateShiftTS(ctx, s, until)
+	require.NoError(t, err)
+	require.Equal(t, begin, shift)
+	notDeleted, err := metas.RemoveDataFilesAndUpdateMetadataInBatch(
+		ctx, shift, s, func(int64) {},
+	)
+	require.NoError(t, err)
+	require.Empty(t, notDeleted)
+	exists, err := s.FileExists(ctx, "history.log")
+	require.NoError(t, err)
+	require.False(t, exists)
+	checkLog := func(name string) {
+		t.Helper()
+		data, err := s.ReadFile(ctx, name)
+		require.NoError(t, err)
+		require.Equal(t, name, string(data))
+	}
+	checkLog(mixedLog)
+	checkLog(valueLog)
+
+	// The partial truncation rewrites the metadata under the same tagged name.
+	data, err := s.ReadFile(ctx, writePath)
+	require.NoError(t, err)
+	var rewritten backuppb.Metadata
+	require.NoError(t, rewritten.Unmarshal(data))
+	require.Equal(t, deleteMin, rewritten.MinTs)
+	require.Equal(t, deleteMax, rewritten.MaxTs)
+	require.Equal(t, writeMeta.FileGroups[1:], rewritten.FileGroups)
+	shift, err = metas.LoadUntilAndCalculateShiftTS(ctx, s, until)
+	require.NoError(t, err)
+	require.Equal(t, begin, shift)
+
+	// The Put no longer overlaps, but the Delete and the original filename do.
+	const advancedUntil = uint64(105)
+	shift, err = metas.LoadUntilAndCalculateShiftTS(ctx, s, advancedUntil)
+	require.NoError(t, err)
+	require.Equal(t, advancedUntil, shift)
+	notDeleted, err = metas.RemoveDataFilesAndUpdateMetadataInBatch(
+		ctx, advancedUntil, s, func(int64) {},
+	)
+	require.NoError(t, err)
+	require.Empty(t, notDeleted)
+	exists, err = s.FileExists(ctx, valueLog)
+	require.NoError(t, err)
+	require.False(t, exists)
+	checkLog(mixedLog)
+}
+
+// The parser and file-type subtests share the same write-CF fixture.
+// revive:disable-next-line:function-length,cognitive-complexity
+func testShiftTSMetadataTypes(t *testing.T) {
+	const begin, commit = uint64(1<<60 + 19), uint64(1<<60 + 30)
+	// A logical MVCC Delete is carried as a value in a physical Put file.
+	writeValue := RawWriteCFValue{t: WriteTypeDelete, startTs: begin}
+	logicalDelete := writeValue.EncodeTo()
+	event := NewEventIterator(EncodeKVEntry([]byte("key"), logicalDelete))
+	require.True(t, event.Valid())
+	event.Next()
+	require.NoError(t, event.GetError())
+	var value RawWriteCFValue
+	require.NoError(t, value.ParseFrom(event.Value()))
+	require.True(t, value.IsDelete())
+
+	put := fi(commit, commit, WriteCF, value.startTs)
+	put.Path = "logical-delete.log"
+	physicalDelete := fi(begin-5, commit, WriteCF, begin-5)
+	physicalDelete.Path = "physical-delete.log"
+	physicalDelete.Type = backuppb.FileType_Delete
+	unknown := fi(commit, commit, WriteCF, begin-1)
+	unknown.Path = "unknown.log"
+	const unknownType = backuppb.FileType(99)
+	unknown.Type = unknownType
+
+	helper := NewMetadataHelper()
+	explicitFiles := []*backuppb.DataFileInfo{physicalDelete, put}
+	unknownFiles := []*backuppb.DataFileInfo{physicalDelete, put, unknown}
+	for _, tc := range []struct {
+		name    string
+		parse   func([]byte) (*backuppb.Metadata, error)
+		version backuppb.MetaVersion
+	}{
+		{"V1 soft", helper.ParseToMetadata, backuppb.MetaVersion_V1},
+		{"V1 hard", helper.ParseToMetadataHard, backuppb.MetaVersion_V1},
+		{"V2", helper.ParseToMetadata, backuppb.MetaVersion_V2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, tcFiles := range []struct {
+				name  string
+				files []*backuppb.DataFileInfo
+				want  uint64
+			}{
+				{"explicit Put", explicitFiles, begin},
+				{"unknown nonzero type", unknownFiles, begin - 1},
+			} {
+				t.Run(tcFiles.name, func(t *testing.T) {
+					checkParsedMetadataShiftTS(
+						t, tc.parse, tc.version, tcFiles.files,
+						commit, tcFiles.want,
+					)
+				})
+			}
+		})
+	}
+}
+
+// Keep the metadata round-trip and shift assertion in one check.
+// revive:disable-next-line:function-length,argument-limit
+func checkParsedMetadataShiftTS(
+	t *testing.T,
+	parse func([]byte) (*backuppb.Metadata, error),
+	version backuppb.MetaVersion,
+	wantFiles []*backuppb.DataFileInfo,
+	commit, wantShift uint64,
+) {
+	t.Helper()
+	meta := mf(1, [][]*backuppb.DataFileInfo{wantFiles})
+	if version == backuppb.MetaVersion_V1 {
+		meta.MetaVersion = version
+		meta.Files = wantFiles
+		meta.FileGroups = nil
+	}
+	raw, err := meta.Marshal()
+	require.NoError(t, err)
+	parsed, err := parse(raw)
+	require.NoError(t, err)
+	files := make([]*backuppb.DataFileInfo, 0, len(wantFiles))
+	for _, group := range parsed.FileGroups {
+		files = append(files, group.DataFilesInfo...)
+	}
+	require.Equal(t, wantFiles, files)
+	shift, found := UpdateShiftTSFromMetadata(parsed, commit, commit)
+	require.True(t, found)
+	require.Equal(t, wantShift, shift)
+}
+
+// The checks for each pullback case share one tagged metadata fixture.
+// revive:disable-next-line:cognitive-complexity
+func testShiftTSTaggedNames(t *testing.T) {
+	ctx := context.Background()
+	const (
+		second = uint64(1000 << 18)
+		hour   = 3600 * second
+		baseTS = uint64(1 << 60)
+	)
+	var samples = []struct {
+		name            string
+		until, low, max uint64
+	}{
+		{"pullback-170h", baseTS, baseTS - 170*hour, baseTS + 24*hour},
+		{"pullback-588h", baseTS, baseTS - 588*hour, baseTS + 48*hour},
+	}
+	for _, sample := range samples {
+		t.Run(sample.name, func(t *testing.T) {
+			s, err := objstore.NewLocalStorage(t.TempDir())
+			require.NoError(t, err)
+			begin, commit := sample.until-120*second, sample.until+10*second
+			del := fi(sample.low, sample.max, WriteCF, sample.low)
+			del.Type = backuppb.FileType_Delete
+			put := fi(commit, commit, WriteCF, begin)
+			meta := mf(1, [][]*backuppb.DataFileInfo{{del, put}})
+			const format = "%016X%016X-d%016Xl%016Xu%016Xp%016X.meta"
+			tagged := fmt.Sprintf(format, sample.max+second, uint64(1),
+				sample.low, meta.MinTs, meta.MaxTs, uint64(1))
+			filename := path.Join(GetStreamBackupMetaPrefix(), tagged)
+			raw, err := meta.Marshal()
+			require.NoError(t, err)
+			require.NoError(t, s.WriteFile(ctx, filename, raw))
+			metas := StreamMetadataSet{
+				Helper: NewMetadataHelper(), MetadataDownloadBatchSize: 2,
+			}
+			t.Run("parsed body", func(t *testing.T) {
+				shift, found := UpdateShiftTS(
+					filename, meta, sample.until, commit,
+				)
+				require.True(t, found)
+				require.Equal(t, begin, shift)
+			})
+			t.Run("truncate scan", func(t *testing.T) {
+				shift, err := metas.LoadUntilAndCalculateShiftTS(
+					ctx, s, sample.until,
+				)
+				require.NoError(t, err)
+				require.Equal(t, begin, shift)
+			})
+			t.Run("nil metadata does not trust coarse filename",
+				func(t *testing.T) {
+					shift, found := UpdateShiftTS(
+						filename, nil, sample.until, commit,
+					)
+					require.False(t, found)
+					require.Zero(t, shift)
+				})
+			t.Run("out of window", func(t *testing.T) {
+				start, restore := sample.max+1, sample.max+second
+				shift, found := UpdateShiftTS(filename, nil, start, restore)
+				require.False(t, found)
+				require.Zero(t, shift)
+				shift, found = UpdateShiftTS(filename, meta, start, restore)
+				require.False(t, found)
+				require.Zero(t, shift)
+			})
+		})
+	}
+	t.Run("missing body", func(t *testing.T) {
+		for _, filename := range []string{
+			"legacy.meta",
+			fmt.Sprintf("%032X-d%016Xl%016Xu%016Xp%016X.meta", 1, 0, 10, 20, 1),
+			fmt.Sprintf("%032X-d%016Xl%016Xu%016Xp%016X.meta", 1, 5, 10, 20, 3),
+		} {
+			require.NotPanics(t, func() {
+				shift, found := UpdateShiftTS(filename, nil, 10, 20)
+				require.False(t, found, filename)
+				require.Zero(t, shift, filename)
+			})
+		}
+	})
 }
 
 func TestBasicMigration(t *testing.T) {

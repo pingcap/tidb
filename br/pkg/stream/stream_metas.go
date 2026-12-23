@@ -149,7 +149,7 @@ func (ms *StreamMetadataSet) LoadUntilAndCalculateShiftTS(
 			}
 			// filter out the metadatas whose ts-range is overlap with [until, +inf)
 			// and calculate their minimum begin-default-ts
-			ts, ok := UpdateShiftTS(filename, m, until, mathutil.MaxUint)
+			ts, ok := UpdateShiftTSFromMetadata(m, until, mathutil.MaxUint)
 			if ok {
 				metadataMap.Lock()
 				if ts < metadataMap.shiftUntilTS {
@@ -301,20 +301,27 @@ func TryParseTaggedBackupMetaFileNameWrapper(filename string) (backupmetas.Parse
 	return backupmetas.TryParseTaggedBackupMetaFileName(baseName)
 }
 
+// UpdateShiftTS uses a tagged filename only to fast-reject empty or
+// non-overlapping metadata. It computes the exact shift-ts from a non-nil m.
 func UpdateShiftTS(filename string, m *pb.Metadata, startTS, restoreTS uint64) (uint64, bool) {
 	parsedName, err := TryParseTaggedBackupMetaFileNameWrapper(filename)
 	if err == nil {
-		ts, status := parsedName.CalculateShiftTS(startTS, restoreTS)
-		switch status {
-		case backupmetas.ShiftTSFound:
-			return ts, true
-		case backupmetas.ShiftTSNotFound:
+		if parsedName.IsEmpty() {
 			return 0, false
 		}
+		_, status := parsedName.CalculateShiftTS(startTS, restoreTS)
+		if status == backupmetas.ShiftTSNotFound {
+			return 0, false
+		}
+	}
+	if m == nil {
+		return 0, false
 	}
 	return UpdateShiftTSFromMetadata(m, startTS, restoreTS)
 }
 
+// UpdateShiftTSFromMetadata finds the earliest default CF start timestamp
+// required by the overlapping files in m.
 func UpdateShiftTSFromMetadata(m *pb.Metadata, startTS uint64, restoreTS uint64) (uint64, bool) {
 	var (
 		minBeginTS uint64
@@ -327,6 +334,9 @@ func UpdateShiftTSFromMetadata(m *pb.Metadata, startTS uint64, restoreTS uint64)
 	for _, ds := range m.FileGroups {
 		for _, d := range ds.DataFilesInfo {
 			if d.Cf == consts.DefaultCF || d.MinBeginTsInDefaultCf == 0 {
+				continue
+			}
+			if d.Cf == consts.WriteCF && d.Type == pb.FileType_Delete {
 				continue
 			}
 			if d.MinTs > restoreTS || d.MaxTs < startTS {
