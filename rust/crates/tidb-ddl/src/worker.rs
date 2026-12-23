@@ -879,7 +879,14 @@ fn detect_and_update_classic_compatibility(
 
 use tidb_ddl_util::DDL_OWNER_KEY;
 const ADDING_DDL_JOB_NOTIFY_KEY: &[u8] = tidb_ddl_util::ADDING_DDL_JOB_NOTIFY_KEY.as_bytes();
-const DDL_SCHEDULER_INTERVAL: Duration = Duration::from_secs(1);
+/// Go `schedulerLoopRetryInterval`.
+const SCHEDULER_LOOP_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Go `dispatchLoopWaitingDuration` (job_scheduler.go). Its `init`: "In test
+/// the wait duration can be reduced to make test case run faster".
+fn dispatch_loop_waiting_duration() -> Duration {
+    Duration::from_millis(if tidb_intest::in_test() { 50 } else { 1000 })
+}
 
 /// Go `WaitTimeWhenErrorOccurred` (job_worker.go): how long a job waits
 /// before retrying a step that failed, in nanoseconds.
@@ -1242,7 +1249,7 @@ where
         schema_ver: Arc<crate::SchemaVersionManager>,
         submitter: Option<crate::job_submitter::JobSubmitter>,
     ) {
-        must_reload_schemas(schema_sync.as_ref(), &stopped, DDL_SCHEDULER_INTERVAL);
+        must_reload_schemas(schema_sync.as_ref(), &stopped, SCHEDULER_LOOP_RETRY_INTERVAL);
         if stop.load(Ordering::Acquire) {
             return;
         }
@@ -1525,7 +1532,7 @@ where
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let (guard, _) = condvar
-                    .wait_timeout_while(guard, DDL_SCHEDULER_INTERVAL, |generation| {
+                    .wait_timeout_while(guard, dispatch_loop_waiting_duration(), |generation| {
                         !stop.load(Ordering::Acquire) && *generation == observed
                     })
                     .unwrap_or_else(std::sync::PoisonError::into_inner);

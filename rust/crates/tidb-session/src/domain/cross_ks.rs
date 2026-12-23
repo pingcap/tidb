@@ -255,7 +255,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
             validator,
             reloader.waker(),
             reloader.stats_source(),
-            tidb_ddl::schema_sync::MDL_CHECK_LOOK_DURATION,
+            tidb_ddl::schema_sync::mdl_check_look_duration(),
         )?);
         workers.info_schema = Some(reloader);
         let ddl_client = super::cross_ks_ddl::DdlClient {

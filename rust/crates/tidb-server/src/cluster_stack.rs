@@ -1154,7 +1154,7 @@ fn new_cluster_domain(
                 validator,
                 waker,
                 stats,
-                tidb_ddl::schema_sync::MDL_CHECK_LOOK_DURATION,
+                tidb_ddl::schema_sync::mdl_check_look_duration(),
             )
             .map_err(|error| {
                 RunConfiguredNodeError::Engine(SqlQueryError::unknown(format!(

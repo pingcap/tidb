@@ -386,7 +386,12 @@ fn log_blocking_transaction(catalog: &InfoCache, print_log: bool, job: &MdlJob, 
 /// job's next step, so the tick bounds how long every DDL in the cluster
 /// waits on this node; a tick of `schema_lease / 2` (22.5 s at the default
 /// lease) made each step of every other node's DDL wait up to that long.
-pub const MDL_CHECK_LOOK_DURATION: Duration = Duration::from_millis(50);
+///
+/// Go's `init`: "In test we can set duration lower to make test faster."
+#[must_use]
+pub fn mdl_check_look_duration() -> Duration {
+    Duration::from_millis(if tidb_intest::in_test() { 2 } else { 50 })
+}
 
 /// Go refreshes `tidb_mdl_info` after a schema reload. An empty or stale
 /// snapshot result can race the owner's MDL row write, so retry that read at
@@ -408,7 +413,7 @@ pub struct SchemaSyncAck {
 impl SchemaSyncAck {
     /// Starts the ack loop.
     ///
-    /// `tick` is Go's `MDLCheckLoop` cadence ([`MDL_CHECK_LOOK_DURATION`];
+    /// `tick` is Go's `MDLCheckLoop` cadence ([`mdl_check_look_duration`];
     /// a caller may only slow it down); each tick costs an atomic load, and
     /// the loop only touches TiKV when the loaded version moved or an ack is
     /// still owed. Session, watch, monotonic-write, and owner-wait behavior
@@ -520,7 +525,7 @@ impl SchemaSyncAck {
         };
 
         let stop_seen = Arc::clone(&stop);
-        let tick = tick.max(MDL_CHECK_LOOK_DURATION);
+        let tick = tick.max(mdl_check_look_duration());
         let ack_syncer = Arc::clone(&syncer);
         let ack_context = syncer_context.clone();
         let thread = match tidb_worker_stack::sql_worker_thread("schema-sync-ack").spawn(move || {
