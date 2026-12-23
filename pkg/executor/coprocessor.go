@@ -183,12 +183,23 @@ func (h *CoprocessorDAGHandler) buildDAGExecutor(ctx context.Context, req *copro
 				Username: dagReq.User.UserName,
 				Hostname: dagReq.User.UserHost,
 			}
-			authName, authHost, success := pm.MatchIdentity(ctx, dagReq.User.UserName, dagReq.User.UserHost, false)
-			if success && pm.GetAuthWithoutVerification(authName, authHost) {
-				h.sctx.GetSessionVars().User.AuthUsername = authName
-				h.sctx.GetSessionVars().User.AuthHostname = authHost
-				h.sctx.GetSessionVars().ActiveRoles = pm.GetDefaultRoles(ctx, authName, authHost)
+			// Cluster requests built by TiDB carry the authenticated account's
+			// identity. Load the user before doing the exact lookup because the
+			// destination privilege cache may be cold. Keep host-pattern matching
+			// for legacy requests that carry the client host instead.
+			matchedName, matchedHost, matched := pm.MatchIdentity(ctx, dagReq.User.UserName, dagReq.User.UserHost, false)
+			authName, authHost := dagReq.User.UserName, dagReq.User.UserHost
+			success := pm.GetAuthWithoutVerification(authName, authHost)
+			if !success && matched {
+				authName, authHost = matchedName, matchedHost
+				success = pm.GetAuthWithoutVerification(authName, authHost)
 			}
+			if !success {
+				return nil, errors.Errorf("cannot resolve identity %s@%s for cluster request", dagReq.User.UserName, dagReq.User.UserHost)
+			}
+			h.sctx.GetSessionVars().User.AuthUsername = authName
+			h.sctx.GetSessionVars().User.AuthHostname = authHost
+			h.sctx.GetSessionVars().ActiveRoles = pm.GetDefaultRoles(ctx, authName, authHost)
 		}
 	}
 
