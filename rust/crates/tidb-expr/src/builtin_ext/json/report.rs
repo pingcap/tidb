@@ -111,11 +111,47 @@ fn prepare_json_schema(value: &Datum) -> Result<Option<PreparedJsonSchema>, Eval
             required: "object".to_owned(),
         }));
     }
-    jsonschema::draft201909::meta::validate(&schema).map_err(invalid_json_schema)?;
+    jsonschema::draft201909::meta::validate(&schema).map_err(|error| {
+        invalid_json_schema(numeric_keyword_error(&error).unwrap_or_else(|| error.to_string()))
+    })?;
     Ok(Some(PreparedJsonSchema {
         schema,
         validator: std::sync::OnceLock::new(),
     }))
+}
+
+/// Go's Schema.UnmarshalJSON wraps numeric type errors at each enclosing
+/// keyword, omitting property names and array positions from the message.
+fn numeric_keyword_error(error: &jsonschema::error::ValidationError<'_>) -> Option<String> {
+    let kind = match error.instance().as_ref() {
+        Json::Bool(_) => "bool",
+        Json::String(_) => "string",
+        Json::Array(_) => "array",
+        Json::Object(_) => "object",
+        Json::Null | Json::Number(_) => return None,
+    };
+    let mut path = error.instance_path().as_str().strip_prefix('/')?.split('/');
+    let mut message = String::new();
+    while let Some(keyword) = path.next() {
+        let ty = match keyword {
+            "properties" | "allOf" | "anyOf" | "oneOf" => {
+                path.next()?;
+                message.push_str(&format!("error unmarshaling {keyword} from json: "));
+                continue;
+            }
+            "minimum" => "Minimum",
+            "maximum" => "Maximum",
+            "exclusiveMinimum" => "ExclusiveMinimum",
+            "exclusiveMaximum" => "ExclusiveMaximum",
+            "multipleOf" => "MultipleOf",
+            _ => return None,
+        };
+        return Some(format!(
+            "{message}error unmarshaling {keyword} from json: \
+             json: cannot unmarshal {kind} into Go value of type jsonschema.{ty}"
+        ));
+    }
+    None
 }
 
 fn build_json_schema(schema: &Json) -> Result<jsonschema::Validator, EvalError> {
