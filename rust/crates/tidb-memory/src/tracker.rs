@@ -2502,7 +2502,7 @@ mod tests {
             let t2 = Arc::clone(&t1);
             let d2 = done_tx;
             // `proc::go` places the child goroutine on the same worker, matching
-            // `cop_iterator::spawn_cop_worker`.
+            // a cop iterator's workers.
             let _sibling = tidb_goruntime::proc::go(1024 * 1024, move || {
                 t2.consume(9).unwrap();
                 let _ = d2.send(2usize);

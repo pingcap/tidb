@@ -363,8 +363,6 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
             exceeds_bound: BTreeMap::new(),
             kv_client_stats: None,
         };
-        // Go's `copIteratorWorker`s run on the query worker runtime.
-        tidb_kv::rpc::query_worker_runtime()?;
         Ok(Some(super::CopIterator::new(
             source,
             Some(super::cop_iterator::start_concurrent::<NativeCopResponse<S>>),
@@ -530,9 +528,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         }))
     }
 
-    /// Prepares one coprocessor RPC attempt before network I/O so both
-    /// synchronous (`Response::next`) and asynchronous (`CopTaskSource::next_async`)
-    /// callers execute the exact same Go `handleTaskOnce` logic.
+    /// Go `handleTaskOnce` up to the send.
     fn prepare_dispatch(
         &mut self,
         logical_task_id: u64,
@@ -795,69 +791,6 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
                     return Some(self.fail("unexpected warning event".to_owned()));
                 }
                 None => return None,
-            }
-        }
-    }
-
-    async fn dispatch_async(
-        &mut self,
-        logical_task_id: u64,
-        attempt_id: u64,
-    ) -> Result<(), NativeCopError> {
-        let state = Box::new(self.prepare_dispatch(logical_task_id, attempt_id)?);
-        let sent = {
-            let store = Arc::clone(&self.shared.store);
-            let async_future = store.send_prepared_async(
-                &state.backoffer,
-                state.prepared.request(),
-                &state.context,
-                state.region,
-                state.rpc_timeout,
-                &self.shared.kv_context,
-                Some(Arc::clone(&state.req_stats)),
-                state.predicted_read_bytes,
-            );
-            match async_future {
-                Some(future) => {
-                    tidb_kv::rpc::trace::with_span_ctx(self.shared.trace_parent.clone(), future)
-                        .await
-                }
-                None => {
-                    let _ctx = self
-                        .shared.trace_parent
-                        .clone()
-                        .map(|span| tidb_tracing::with_thread_span(Some(span)));
-                    store.send_prepared(
-                        &state.backoffer,
-                        state.prepared.request(),
-                        &state.context,
-                        state.region,
-                        state.rpc_timeout,
-                        &self.shared.kv_context,
-                        Some(Arc::clone(&state.req_stats)),
-                        state.predicted_read_bytes,
-                    )
-                }
-            }
-        };
-        self.finish_dispatch(*state, sent)
-    }
-
-    async fn next_async_inner(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
-        loop {
-            if let Some(ready) = self.try_next_ready_inner() {
-                return ready;
-            }
-            let logical_task_id = self.logical_order[self.logical_index];
-            let Some(&attempt_id) = self.active_attempts.get(&logical_task_id) else {
-                return self.fail("open logical task has no active attempt".to_owned());
-            };
-            if let Err(error) = self.dispatch_async(logical_task_id, attempt_id).await {
-                self.closed = true;
-                if self.shared.cancellation.is_cancelled() {
-                    return Err(QueryResponseError::Cancelled);
-                }
-                return Err(error.into());
             }
         }
     }
@@ -1224,47 +1157,10 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
 impl<S: NativeCopStore + ?Sized> tidb_kv::Response for NativeCopResponse<S> {
     fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
         loop {
-            if self.closed {
-                return Ok(None);
+            if let Some(ready) = self.try_next_ready_inner() {
+                return ready;
             }
-            let Some(&logical_task_id) = self.logical_order.get(self.logical_index) else {
-                self.closed = true;
-                return Ok(None);
-            };
-            let event = self.runtime.next_response(logical_task_id).map(|(event, charge)| {
-                self.response_charge += charge;
-                event
-            });
-            match event {
-                Some(ResponseChannelEvent::Result(data)) => {
-                    self.check_visibility()?;
-                    return Ok(Some(QueryResultSubset {
-                        data,
-                        runtime: None,
-                    }));
-                }
-                Some(ResponseChannelEvent::ResultWithRuntime {
-                    result,
-                    runtime_stats,
-                }) => {
-                    self.check_visibility()?;
-                    return Ok(Some(QueryResultSubset {
-                        data: result,
-                        runtime: Some(runtime_stats),
-                    }));
-                }
-                Some(ResponseChannelEvent::Closed) => {
-                    self.active_attempts.remove(&logical_task_id);
-                    self.backoffers.remove(&logical_task_id);
-                    self.logical_index += 1;
-                    continue;
-                }
-                Some(ResponseChannelEvent::Error(message)) => return self.fail(message),
-                Some(ResponseChannelEvent::Warning(_)) => {
-                    return self.fail("unexpected warning event".to_owned());
-                }
-                None => {}
-            }
+            let logical_task_id = self.logical_order[self.logical_index];
             let Some(&attempt_id) = self.active_attempts.get(&logical_task_id) else {
                 return self.fail("open logical task has no active attempt".to_owned());
             };
@@ -1345,22 +1241,10 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
 }
 
 impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopTaskSource for NativeCopResponse<S> {
-    fn try_next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
-        tidb_kv::Response::next(self)
-    }
-
     fn try_next_ready(
         &mut self,
     ) -> Option<Result<Option<QueryResultSubset>, QueryResponseError>> {
         self.try_next_ready_inner()
-    }
-
-    fn next_async(&mut self) -> super::cop_iterator::CopNextFuture<'_> {
-        Box::pin(self.next_async_inner())
-    }
-
-    fn needs_waker(&self) -> bool {
-        false
     }
 
     fn mem_tracker(&self) -> Option<Arc<tidb_memory::Tracker>> {
@@ -1394,8 +1278,6 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopTaskSource for NativeCo
     }
 
     fn use_task_worker(&mut self) {}
-
-    fn set_waker(&mut self, _waker: std::task::Waker) {}
 }
 
 impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopWorkerSource for NativeCopResponse<S> {

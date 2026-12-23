@@ -36,12 +36,6 @@ pub fn go_max_procs() -> usize {
     tidb_goruntime::proc::gomaxprocs()
 }
 
-/// Goroutine callers run coprocessor workers on the Go scheduler. Other
-/// callers use the same background runtime as the rest of the client.
-pub fn query_worker_runtime() -> Result<&'static Runtime, String> {
-    execution_runtime()
-}
-
 struct ThreadWake(std::thread::Thread);
 
 impl Wake for ThreadWake {

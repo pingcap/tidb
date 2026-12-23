@@ -742,7 +742,9 @@ fn sysbench_statement_shapes_cost_on_a_goroutine() {
         session.run(&format!("insert into sbtest1 values {}", values.join(","))).unwrap();
     }
     let loops: usize = std::env::var("STMT_LOOPS").ok().and_then(|loops| loops.parse().ok()).unwrap_or(20_000);
-    let shapes: [(&str, &str); 9] = [
+    let random_points = format!("select id, k, c, pad from sbtest1 where k in ({})", ["?"; 10].join(", "));
+    let random_ranges = format!("select count(k) from sbtest1 where {}", ["k between ? and ?"; 10].join(" or "));
+    let shapes: [(&str, &str); 11] = [
         ("point", "select c from sbtest1 where id = ?"),
         ("simple_range", "select c from sbtest1 where id between ? and ?"),
         ("sum_range", "select sum(k) from sbtest1 where id between ? and ?"),
@@ -752,6 +754,8 @@ fn sysbench_statement_shapes_cost_on_a_goroutine() {
         ("update_non_index", "update sbtest1 set c = ? where id = ?"),
         ("delete", "delete from sbtest1 where id = ?"),
         ("insert", "insert into sbtest1 (id, k, c, pad) values (?, ?, ?, ?)"),
+        ("random_points", &random_points),
+        ("random_ranges", &random_ranges),
     ];
     let prepared: Vec<_> = shapes.iter().map(|(_, sql)| session.prepare_stmt(sql).unwrap()).collect();
     let pad = || Str(vec![b'7'; 59]);
@@ -765,7 +769,10 @@ fn sysbench_statement_shapes_cost_on_a_goroutine() {
             // The delete and the insert move one row out and back, as
             // sysbench's write transaction does.
             7 => vec![Int(ROWS)],
-            _ => vec![Int(ROWS), Int(id), c(), pad()],
+            8 => vec![Int(ROWS), Int(id), c(), pad()],
+            9 => (0..10).map(|point| Int((id + point * 91) % ROWS)).collect(),
+            // sysbench's `--delta` of 5.
+            _ => (0..10).map(|range| (id + range * 91) % ROWS).flat_map(|k| [Int(k), Int(k + 5)]).collect(),
         }
     };
     let only = std::env::var("STMT_ONLY").ok();
@@ -787,7 +794,7 @@ fn sysbench_statement_shapes_cost_on_a_goroutine() {
         if only.as_ref().is_some_and(|only| !only.split(',').any(|only| only == *name)) {
             continue;
         }
-        let loops = if (1..=4).contains(&shape) { loops / 10 } else { loops };
+        let loops = if matches!(shape, 1..=4 | 9..) { loops / 10 } else { loops };
         for i in 0..loops / 10 {
             run(&mut session, i);
         }
