@@ -81,6 +81,8 @@ struct ErrorText {
     template: Cow<'static, str>,
 }
 
+// The generators are cold: the compiler then keeps every failure branch that
+// ends in one, and the arguments it formats, out of the statement's hot code.
 impl TerrorError {
     fn prototype(
         identity: TerrorIdentity,
@@ -164,6 +166,7 @@ impl TerrorError {
     }
 
     /// Generates a contextual message while retaining the prototype identity.
+    #[cold]
     pub fn generate(&self, message: impl Into<String>) -> Self {
         let text = Arc::new(ErrorText {
             rfc_code: self.text.rfc_code.clone(),
@@ -173,6 +176,7 @@ impl TerrorError {
     }
 
     /// Source `Wrap`: a copy of the error with `err` as its cause.
+    #[cold]
     #[must_use]
     pub fn wrap(&self, err: Arc<dyn Error + Send + Sync>) -> Self {
         let mut new_err = self.clone();
@@ -181,6 +185,7 @@ impl TerrorError {
     }
 
     /// Source `GenWithStack`, using Rust's native captured backtrace.
+    #[cold]
     pub fn gen_with_stack(&self, message: impl Into<String>) -> Self {
         let mut generated = self.generate(message);
         generated.stack = Some(Arc::new(StackTrace::capture()));
@@ -189,6 +194,7 @@ impl TerrorError {
 
     /// Source `GenWithStackByArgs`: formats the prototype's catalog message,
     /// applying its precision and redaction rules before capturing a stack.
+    #[cold]
     pub fn gen_with_stack_by_args(&self, arguments: &[FormatArg]) -> Self {
         let mut generated = self.fast_gen_by_args(arguments);
         generated.stack = Some(Arc::new(StackTrace::capture()));
@@ -197,11 +203,13 @@ impl TerrorError {
 
     /// Source `FastGenByArgs`: formats the prototype's catalog message like
     /// [`Self::gen_with_stack_by_args`], without capturing a stack.
+    #[cold]
     pub fn fast_gen_by_args(&self, arguments: &[FormatArg]) -> Self {
         self.format_with_text(Arc::clone(&self.text), arguments)
     }
 
     /// Source `FastGen` formatting over the shared Go-format authority.
+    #[cold]
     pub fn fast_gen(&self, format: &str, arguments: &[FormatArg]) -> Self {
         if std::ptr::eq(format, self.text.template.as_ref()) {
             return self.fast_gen_by_args(arguments);
