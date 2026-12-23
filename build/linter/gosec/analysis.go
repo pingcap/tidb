@@ -17,17 +17,17 @@ package gosec
 import (
 	"fmt"
 	"go/token"
-	"go/types"
 	"io"
 	"log"
 	"strconv"
 
 	"github.com/golangci/golangci-lint/v2/pkg/result"
-	"github.com/golangci/gosec"
-	"github.com/golangci/gosec/rules"
 	"github.com/pingcap/tidb/build/linter/util"
+	"github.com/securego/gosec/v2"
+	"github.com/securego/gosec/v2/issue"
+	"github.com/securego/gosec/v2/rules"
 	"golang.org/x/tools/go/analysis"
-	"golang.org/x/tools/go/loader"
+	"golang.org/x/tools/go/packages"
 )
 
 // Name is the name of the analyzer.
@@ -45,37 +45,33 @@ func init() {
 	util.SkipAnalyzer(Analyzer)
 }
 
+// enabledRules are the rules the previous github.com/golangci/gosec based
+// analyzer ran, minus G304 and G404, whose securego/gosec versions match far
+// more calls, plus G405 from newer gosec versions. Other newer rules are not
+// enabled yet.
+var enabledRules = []string{
+	"G102", "G106", "G202", "G203", "G204", "G301", "G302", "G303", "G305",
+	"G401", "G402", "G403", "G405", "G501", "G502", "G503", "G504", "G505",
+}
+
 func run(pass *analysis.Pass) (any, error) {
-	gasConfig := gosec.NewConfig()
-	enabledRules := rules.Generate(func(id string) bool {
-		if id == "G104" || id == "G103" || id == "G101" || id == "G201" {
-			return true
-		}
-		return false
-	})
 	logger := log.New(io.Discard, "", 0)
-	analyzer := gosec.NewAnalyzer(gasConfig, logger)
-	analyzer.LoadRules(enabledRules.Builders())
+	analyzer := gosec.NewAnalyzer(gosec.NewConfig(), true, false, false, 1, logger)
+	analyzer.LoadRules(rules.Generate(false, rules.NewRuleFilter(false, enabledRules...)).RulesInfo())
 
-	var createdPkgs []*loader.PackageInfo
-	createdPkgs = append(createdPkgs, util.MakeFakeLoaderPackageInfo(pass))
-	allPkgs := make(map[*types.Package]*loader.PackageInfo)
-	for _, pkg := range createdPkgs {
-		allPkgs[pkg.Pkg] = pkg
+	pkg := &packages.Package{
+		Fset:      pass.Fset,
+		Syntax:    pass.Files,
+		Types:     pass.Pkg,
+		TypesInfo: pass.TypesInfo,
 	}
-	prog := &loader.Program{
-		Fset:        pass.Fset,
-		Imported:    nil,         // not used without .Created in any linter
-		Created:     createdPkgs, // all initial packages
-		AllPackages: allPkgs,     // all initial packages and their depndencies
-	}
+	analyzer.CheckRules(pkg)
 
-	analyzer.ProcessProgram(prog)
-	issues, _ := analyzer.Report()
+	issues, _, _ := analyzer.Report()
 	if len(issues) == 0 {
 		return nil, nil
 	}
-	severity, confidence := gosec.Low, gosec.Low
+	severity, confidence := issue.Low, issue.Low
 	issues = filterIssues(issues, severity, confidence)
 	for _, i := range issues {
 		fileContent, tf, err := util.ReadFile(pass.Fset, i.File)
@@ -98,11 +94,11 @@ func run(pass *analysis.Pass) (any, error) {
 	return nil, nil
 }
 
-func filterIssues(issues []*gosec.Issue, severity, confidence gosec.Score) []*gosec.Issue {
-	res := make([]*gosec.Issue, 0)
-	for _, issue := range issues {
-		if issue.Severity >= severity && issue.Confidence >= confidence {
-			res = append(res, issue)
+func filterIssues(issues []*issue.Issue, severity, confidence issue.Score) []*issue.Issue {
+	res := make([]*issue.Issue, 0)
+	for _, i := range issues {
+		if i.Severity >= severity && i.Confidence >= confidence {
+			res = append(res, i)
 		}
 	}
 	return res
