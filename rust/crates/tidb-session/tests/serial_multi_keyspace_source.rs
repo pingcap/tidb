@@ -282,6 +282,13 @@ fn refusal(session: &mut Session, sql: &str) -> Option<(u16, String)> {
     })
 }
 
+/// How many DDL jobs wait in the queue. The TiFlash replica poller's own are
+/// left out: it adds one whenever it finds a replica available, on its clock.
+fn queued_jobs(session: &mut Session) -> String {
+    let poller = tidb_model::ActionType::ACTION_UPDATE_TI_FLASH_REPLICA_STATUS.0;
+    row_text(session.run(&format!("select count(*) from mysql.tidb_ddl_job where type != {poller}")))[0][0].clone()
+}
+
 /// A multi-keyspace node refuses BR (and its job listings) and PLAN
 /// REPLAYER with `ER_NOT_SUPPORTED_YET` (1235) before they reach the
 /// process-wide BRIE node or external storage (design §10 phase 2, until
@@ -541,7 +548,7 @@ fn a_multi_keyspace_node_writes_no_inherited_tiflash_rules() {
         assert!(message.ends_with("TIFLASH REPLICA on a multi-keyspace node'"), "{sql}: {message}");
     }
     assert_eq!(tiflash.calls(), tiflash_calls, "no TiFlash manager call in multi-keyspace mode");
-    assert_eq!(row_text(a.run("select count(*) from mysql.tidb_ddl_job")), [["0"]]);
+    assert_eq!(queued_jobs(&mut a), "0");
 
     tidb_keyspace::set_multi_keyspace_mode(false);
 }
@@ -826,7 +833,7 @@ fn a_multi_keyspace_node_makes_no_affinity_call() {
     assert_eq!(physical_id(&mut session, "kept", None), id);
     assert_eq!(row_text(session.run("select a from kept")), [["1"]]);
     assert_eq!(row_text(session.run("show tables")), [["kept"]]);
-    assert_eq!(row_text(session.run("select count(*) from mysql.tidb_ddl_job")), [["0"]]);
+    assert_eq!(queued_jobs(&mut session), "0");
     assert_eq!(affinity.calls(), calls, "no affinity call in multi-keyspace mode");
 
     tidb_keyspace::set_multi_keyspace_mode(false);
@@ -906,7 +913,7 @@ fn a_resumed_add_partition_writes_no_tiflash_progress_on_a_multi_keyspace_node()
         )),
         [["p0,p1"]]
     );
-    assert_eq!(row_text(session.run("select count(*) from mysql.tidb_ddl_job")), [["0"]]);
+    assert_eq!(queued_jobs(&mut session), "0");
 
     tidb_keyspace::set_multi_keyspace_mode(false);
     for id in adding.into_iter().chain([p1]) {
@@ -963,7 +970,7 @@ fn a_resumed_columnar_index_does_not_poll_progress_on_a_multi_keyspace_node() {
         )),
         [["0"]]
     );
-    assert_eq!(row_text(session.run("select count(*) from mysql.tidb_ddl_job")), [["0"]]);
+    assert_eq!(queued_jobs(&mut session), "0");
     tidb_keyspace::set_multi_keyspace_mode(false);
 }
 
@@ -983,7 +990,7 @@ fn a_multi_keyspace_node_refuses_flashback_cluster() {
         .expect("FLASHBACK CLUSTER ran");
     assert_eq!(code, 1235, "{message}");
     assert!(message.ends_with("FLASHBACK CLUSTER on a multi-keyspace node'"), "{message}");
-    assert_eq!(row_text(session.run("select count(*) from mysql.tidb_ddl_job")), [["0"]]);
+    assert_eq!(queued_jobs(&mut session), "0");
     tidb_keyspace::set_multi_keyspace_mode(false);
 }
 
