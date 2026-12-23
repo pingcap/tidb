@@ -223,6 +223,17 @@ field (as `WakeUpModeForceLock` does today).
   on (for example by a later `UPDATE` of a row read by an earlier `FOR UPDATE`), and
   releasing it would allow a lost update. `LockKeys` already reports such keys
   (`ReturnedValue.AlreadyLocked`), so the caller can exclude them.
+- **The async rollback must not hit a later lock on the same key.** TiKV's
+  pessimistic rollback removes a lock of the transaction whose `for_update_ts` is
+  not larger than the one in the rollback request. Under RR a point get reuses the
+  previous `for_update_ts`, so a later statement can lock the same key again with
+  the same `for_update_ts` while the rollback RPC is still in flight; the late
+  rollback would then remove a lock that the transaction believes it holds. After a
+  statement that called `PessimisticRollbackKeys`, TiDB therefore fetches a new
+  `for_update_ts` for the next statement — the guard that already exists after a
+  `NOWAIT` lock error, which does not apply here because the skip-locked statement
+  succeeds. Any later lock then carries a larger `for_update_ts` than the rollback
+  request and is left alone.
 - **The primary is never released while other locks refer to it.** A unique-index
   read as the first locking statement makes the index key the primary (index keys
   sort before row keys). If the row key is then skipped, releasing the index key
@@ -293,6 +304,9 @@ Executor:
   row is still dropped from the result, but the earlier lock is kept. A partner key
   that is the transaction's primary is kept as well unless it is the only lock
   (see the client-go section).
+- A statement that rolled back a partner key marks the transaction so that the next
+  statement fetches a new `for_update_ts` instead of reusing the previous one (see
+  the client-go section).
 - The pessimistic-retry loop is unchanged: skip-locked statements produce no
   lock-wait errors; `WriteConflict` retries recompute the skip set.
 
@@ -364,7 +378,9 @@ unsafe-for-SBR warning.
   locking disjoint rows), RR + RC, clustered and nonclustered PK, unique-index
   PointGet/BatchPointGet including index-lock rollback verification, a partner key
   locked by an earlier statement of the same transaction staying locked when the
-  other key of the pair is skipped, snapshot-read
+  other key of the pair is skipped, a repeated unique-index read under RR whose
+  index lock survives the delayed rollback of the previous statement (rollback RPC
+  held back by a failpoint), snapshot-read
   visibility of skipped rows, write-conflict retry recomputing the skip set, sysvar
   and FOR SHARE matrices, the error in optimistic transactions, the no-lock
   behavior of autocommit statements, EXPLAIN output.
