@@ -4852,11 +4852,7 @@ func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStm
 	if ld.Select == nil {
 		u, err := objstore.ParseRawURL(ld.Path)
 		if err != nil {
-<<<<<<< HEAD
-			return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(ImportIntoDataSource, err.Error())
-=======
-			return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(importdef.ImportIntoDataSource, "invalid storage URL")
->>>>>>> 7ceca5227df (importinto: restrict storage endpoints under SEM (#75042))
+			return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(ImportIntoDataSource, "invalid storage URL")
 		}
 		importFromServer = objstore.IsLocal(u)
 		if semv1.IsEnabled() {
@@ -4864,24 +4860,19 @@ func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStm
 				return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("IMPORT INTO from server disk")
 			}
 		}
-<<<<<<< HEAD
-		// a nextgen cluster might be shared by multiple tenants, and they might
-		// share the same AWS role to access import-into source data bucket, this
-		// external ID can be used to restrict the access only to the current tenant.
-		// when SEM enabled, we need set it.
-=======
 		if !importFromServer {
 			allowed, err := sem.IsAllowedCloudStorageEndpoint(u)
 			if err != nil {
-				return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(importdef.ImportIntoDataSource, "invalid storage URL query")
+				return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(ImportIntoDataSource, "invalid storage URL query")
 			}
 			if !allowed {
 				return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("IMPORT INTO with a storage endpoint outside the allowed domains")
 			}
 		}
-		// A NextGen cluster might be shared by multiple tenants that use the
-		// same AWS role. The external ID restricts access to the intended tenant.
->>>>>>> 7ceca5227df (importinto: restrict storage endpoints under SEM (#75042))
+		// a nextgen cluster might be shared by multiple tenants, and they might
+		// share the same AWS role to access import-into source data bucket, this
+		// external ID can be used to restrict the access only to the current tenant.
+		// when SEM enabled, we need set it.
 		if kerneltype.IsNextGen() && sem.IsEnabled() && objstore.IsS3Like(u) {
 			if err := checkNextGenS3PathWithSem(u); err != nil {
 				return nil, err

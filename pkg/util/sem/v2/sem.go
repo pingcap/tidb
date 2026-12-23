@@ -161,12 +161,7 @@ type semImpl struct {
 	restrictedPrivileges      map[string]struct{}
 	restrictedStatusVariables map[string]struct{}
 	restrictedSQL             func(ast.StmtNode) bool
-<<<<<<< HEAD
-=======
-	// restrictedHints is the set of lower-case hint names to strip.
-	restrictedHints     map[string]struct{}
-	cloudStorageDomains []string
->>>>>>> 7ceca5227df (importinto: restrict storage endpoints under SEM (#75042))
+	cloudStorageDomains       []string
 }
 
 type restrictedVariableAttr struct {
@@ -329,17 +324,10 @@ func buildSEMFromConfig(cfg *Config) *semImpl {
 		sem.restrictedPrivileges[priv] = struct{}{}
 	}
 
-<<<<<<< HEAD
-=======
 	for _, pattern := range cfg.CloudStorageDomains {
 		sem.cloudStorageDomains = append(sem.cloudStorageDomains, strings.ToLower(pattern))
 	}
 
-	for _, h := range cfg.RestrictedHints {
-		sem.restrictedHints[strings.ToLower(h)] = struct{}{}
-	}
-
->>>>>>> 7ceca5227df (importinto: restrict storage endpoints under SEM (#75042))
 	sem.restrictedSQL = buildSEMSqlValidateFunction(&cfg.RestrictedSQL)
 
 	return sem
