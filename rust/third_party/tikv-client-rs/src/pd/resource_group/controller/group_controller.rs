@@ -70,7 +70,7 @@ pub(crate) struct GroupCostController {
     pub(crate) calculators: Vec<Box<dyn ResourceCalculator>>,
 
     pub(crate) metrics: GroupMetricsCollection,
-    pub(crate) mu: Mutex<GroupCostMu>,
+    pub(crate) mu: GroupCost,
 
     /// Fast path: one token limit with an unlimited burst.
     pub(crate) burstable: AtomicBool,
@@ -94,7 +94,36 @@ pub(crate) struct GroupCostController {
     self_ref: std::sync::Weak<GroupCostController>,
 }
 
-/// Go `groupCostController.mu`.
+/// What a group's requests consumed, counted apart by thread: Go's one
+/// `groupCostController.mu` is a lock every request of every session takes
+/// twice. A thread's part is what Go's `mu` guards, for the requests that ran
+/// there; a store's penalty is what the thread's requests consumed on the
+/// other stores since its last request to that one, so the parts' penalties
+/// add up to the group's.
+#[derive(Default)]
+pub(crate) struct GroupCost {
+    parts: [crate::async_util::CachePadded<Mutex<GroupCostMu>>; GROUP_COST_PARTS],
+}
+
+const GROUP_COST_PARTS: usize = 32;
+
+impl GroupCost {
+    /// The calling thread's part.
+    fn mine(&self) -> MutexGuard<'_, GroupCostMu> {
+        lock(&self.parts[crate::async_util::thread_token() % GROUP_COST_PARTS].0)
+    }
+
+    /// Go `mu.consumption`: the parts' sum.
+    pub(crate) fn consumption(&self) -> Consumption {
+        let mut total = Consumption::default();
+        for part in &self.parts {
+            add(Some(&mut total), Some(&lock(&part.0).consumption));
+        }
+        total
+    }
+}
+
+/// One thread's part of Go `groupCostController.mu`.
 #[derive(Default)]
 pub(crate) struct GroupCostMu {
     pub(crate) consumption: Consumption,
@@ -314,7 +343,7 @@ pub(crate) fn new_group_cost_controller(
         has_background_settings: AtomicBool::new(group.background_settings.is_some()),
         meta: arc_swap::ArcSwap::new(group),
         metrics,
-        mu: Mutex::new(GroupCostMu::default()),
+        mu: GroupCost::default(),
         burstable: AtomicBool::new(burstable),
         is_throttled: AtomicBool::new(false),
         low_ru_notify_chan,
@@ -428,11 +457,14 @@ impl GroupCostController {
         let new_time = Instant::now();
         let mut run = lock(&self.run);
         {
-            let mut mu = lock(&self.mu);
+            let before = self.mu.consumption();
+            let mut trickled = before.clone();
             for calc in &self.calculators {
-                calc.trickle(&mut mu.consumption);
+                calc.trickle(&mut trickled);
             }
-            run.consumption = mu.consumption.clone();
+            sub(Some(&mut trickled), Some(&before));
+            add(Some(&mut self.mu.mine().consumption), Some(&trickled));
+            run.consumption = self.mu.consumption();
         }
         log_controller_trace!(
             name = self.name.as_str(),
@@ -806,7 +838,7 @@ impl GroupCostController {
             self.metrics.observe_paging_request(bytes_for_est);
         }
         let penalty = {
-            let mut mu = lock(&self.mu);
+            let mut mu = self.mu.mine();
             let mu = &mut *mu;
             add(Some(&mut mu.consumption), Some(reported_delta.as_ref()));
             let mut penalty = Consumption::default();
@@ -843,7 +875,7 @@ impl GroupCostController {
         let reported_delta =
             reported_request_consumption(&self.calculators, info, &delta).into_owned();
 
-        add(Some(&mut lock(&self.mu).consumption), Some(&reported_delta));
+        add(Some(&mut self.mu.mine().consumption), Some(&reported_delta));
 
         /// A dropped admission is Go's cancelled context: it fails as
         /// "others" and its consumption is taken back.
@@ -857,7 +889,7 @@ impl GroupCostController {
                 if self.pending {
                     self.gc.metrics.failed_request_counter_with_others.inc();
                     sub(
-                        Some(&mut lock(&self.gc.mu).consumption),
+                        Some(&mut self.gc.mu.mine().consumption),
                         Some(self.reported_delta),
                     );
                 }
@@ -884,7 +916,7 @@ impl GroupCostController {
                 } else {
                     self.metrics.failed_request_counter_with_others.inc();
                 }
-                sub(Some(&mut lock(&self.mu).consumption), Some(&reported_delta));
+                sub(Some(&mut self.mu.mine().consumption), Some(&reported_delta));
                 if fail::eval("triggerUpdate", |_| ()).is_some() {
                     let _ = self.low_ru_notify_chan.send(NotifyMsg::default()).await;
                 }
@@ -902,7 +934,7 @@ impl GroupCostController {
         }
 
         let penalty = {
-            let mut mu = lock(&self.mu);
+            let mut mu = self.mu.mine();
             let mu = &mut *mu;
             // The penalty of the store.
             let mut penalty = Consumption::default();
@@ -1044,7 +1076,7 @@ impl GroupCostController {
         reported_delta: &Consumption,
         count: &Consumption,
     ) {
-        let mut mu = lock(&self.mu);
+        let mut mu = self.mu.mine();
         let mu = &mut *mu;
         add(Some(&mut mu.consumption), Some(reported_delta));
         add(mu.store_counter.get_mut(&req.store_id()), Some(count));
@@ -1052,11 +1084,11 @@ impl GroupCostController {
     }
 
     pub(crate) fn add_ru_consumption(&self, consumption: Option<&Consumption>) {
-        add(Some(&mut lock(&self.mu).consumption), consumption);
+        add(Some(&mut self.mu.mine().consumption), consumption);
     }
 
     pub(crate) fn add_ruv2_consumption(&self, tikv_ruv2: f64, tidb_ruv2: f64, tiflash_ruv2: f64) {
-        let mut mu = lock(&self.mu);
+        let mut mu = self.mu.mine();
         mu.consumption.tikv_r_u_v2 += tikv_ruv2;
         mu.consumption.tidb_r_u_v2 += tidb_ruv2;
         mu.consumption.tiflash_r_u_v2 += tiflash_ruv2;

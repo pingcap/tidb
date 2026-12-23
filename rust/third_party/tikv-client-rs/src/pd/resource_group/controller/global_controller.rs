@@ -1068,9 +1068,7 @@ impl ResourceGroupsController {
     /// Drops stale groups whose consumption stayed unchanged.
     pub(crate) fn clean_up_resource_group(&self) {
         for (resource_group_name, gc) in self.snapshot_groups() {
-            let Ok(mu) = gc.mu.lock();
-            let latest_consumption = mu.consumption.clone();
-            drop(mu);
+            let latest_consumption = gc.mu.consumption();
             let Ok(run) = gc.run.lock();
             let unchanged = equal_ru(&latest_consumption, &run.consumption);
             drop(run);

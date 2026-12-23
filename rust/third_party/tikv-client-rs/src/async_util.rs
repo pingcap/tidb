@@ -247,7 +247,7 @@ const NOTIFY_SHARDS: usize = 8;
 
 #[repr(align(64))]
 #[derive(Default)]
-struct CachePadded<T>(T);
+pub(crate) struct CachePadded<T>(pub(crate) T);
 
 impl ShardedNotify {
     fn waiters(&self, sharded: bool) -> &Notify {
@@ -279,8 +279,8 @@ impl ShardedNotify {
     }
 }
 
-/// This thread's token: picks its waiter and child-set shards.
-fn thread_token() -> usize {
+/// This thread's token: picks its shard of what threads update apart.
+pub(crate) fn thread_token() -> usize {
     thread_local! {
         static TOKEN: usize = {
             static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);

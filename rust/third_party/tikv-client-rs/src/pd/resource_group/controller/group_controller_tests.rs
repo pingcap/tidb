@@ -603,7 +603,7 @@ async fn source_go_resource_group_controller_group_controller_test_TestPagingPre
         "limiter should be refunded the excess pre-charged tokens",
     );
 
-    let net_rru = gc.mu.lock().unwrap().consumption.r_r_u;
+    let net_rru = gc.mu.consumption().r_r_u;
     assert_in_delta(
         base_read_cost() + actual_cost,
         net_rru,
@@ -1529,4 +1529,52 @@ fn closed_notify_channels_drop_notifications() {
     // without blocking like Go's unbuffered channels nobody reads.
     let sender = closed_channel::<NotifyMsg>();
     assert!(sender.try_send(NotifyMsg::default()).is_err());
+}
+
+/// Every thread counts its requests apart: the group's consumption is all of
+/// them, and each thread's request to a store carries as penalty what that
+/// thread's requests consumed on the other stores since its last one there.
+#[test]
+#[serial]
+fn threads_count_a_groups_consumption_and_penalties_apart() {
+    let gc = create_test_group_cost_controller();
+    gc.burstable.store(true, Ordering::SeqCst);
+    let request = |store_id| {
+        TestRequestInfo {
+            store_id,
+            ..TestRequestInfo::default()
+        }
+    };
+    let response = TestResponseInfo {
+        read_bytes: 1 << 20,
+        succeed: true,
+        ..TestResponseInfo::default()
+    };
+    let run = |gc: &GroupCostController, store_id| {
+        let request = request(store_id);
+        let (_, penalty, _, _) = futures::executor::block_on(gc.on_request_wait_impl(&Context::todo(), &request)).unwrap();
+        gc.on_response_impl(&request, &response).unwrap();
+        penalty.r_r_u
+    };
+    let one = {
+        let alone = create_test_group_cost_controller();
+        alone.burstable.store(true, Ordering::SeqCst);
+        run(&alone, 1);
+        alone.mu.consumption().r_r_u
+    };
+    assert!(one > 0.0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                assert_eq!(run(&gc, 1), 0.0, "the first request to a store");
+                assert_eq!(run(&gc, 2), 0.0, "the first request to a store");
+                assert_in_delta(one, run(&gc, 1), 1e-6, "store 2's request since");
+                assert_in_delta(one, run(&gc, 2), 1e-6, "store 1's request since");
+                assert_eq!(run(&gc, 2), 0.0, "nothing ran elsewhere since");
+            });
+        }
+    });
+    assert_in_delta(20.0 * one, gc.mu.consumption().r_r_u, 1e-6, "every thread's requests");
+    gc.update_run_state();
+    assert_in_delta(20.0 * one, gc.run.lock().unwrap().consumption.r_r_u, 1e-6, "the reported state");
 }

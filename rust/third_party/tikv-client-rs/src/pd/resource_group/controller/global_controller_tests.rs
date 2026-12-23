@@ -113,7 +113,7 @@ async fn source_go_resource_group_controller_global_controller_test_TestControll
     assert_eq!(*c2.get_meta(), test_resource_group);
 
     // Report RU consumption.
-    let mut total_consumption = c2.mu.lock().unwrap().consumption.clone();
+    let mut total_consumption = c2.mu.consumption();
     let delta = Consumption {
         r_r_u: 1.0,
         w_r_u: 2.0,
@@ -129,13 +129,13 @@ async fn source_go_resource_group_controller_global_controller_test_TestControll
     };
     controller.report_consumption("test-group", &delta);
     super::model::add(Some(&mut total_consumption), Some(&delta));
-    assert_eq!(c2.mu.lock().unwrap().consumption, total_consumption);
+    assert_eq!(c2.mu.consumption(), total_consumption);
 
     controller.report_ruv2_consumption("test-group", 3.0, 4.0, 5.0);
     total_consumption.tikv_r_u_v2 += 3.0;
     total_consumption.tidb_r_u_v2 += 4.0;
     total_consumption.tiflash_r_u_v2 += 5.0;
-    assert_eq!(c2.mu.lock().unwrap().consumption, total_consumption);
+    assert_eq!(c2.mu.consumption(), total_consumption);
 
     // Reports for an unknown group are ignored.
     controller.report_consumption("unknown-name", &delta);
