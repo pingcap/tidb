@@ -55,11 +55,11 @@ fn metadata(ranges: Vec<KeyRange>) -> KvRequestMetadata {
     metadata
 }
 
-fn topology(region_id: u64, start: &str, end: &str) -> RegionTaskTopology {
+fn topology(region_id: u64, start: &str, end: &str) -> RegionTaskTopology<'static> {
     RegionTaskTopology {
         region_id,
-        start_key: start.as_bytes().to_vec(),
-        end_key: end.as_bytes().to_vec(),
+        start_key: start.as_bytes().to_vec().into(),
+        end_key: end.as_bytes().to_vec().into(),
         ..RegionTaskTopology::default()
     }
 }
@@ -344,7 +344,7 @@ fn max_keys_read_is_one_statement_budget_across_tasks() {
 fn malformed_stale_outside_and_nonmonotonic_topology_fails_closed() {
     let metadata = metadata(vec![range("a", "z")]);
     let mut stale_bucket = topology(1, "m", "z");
-    stale_bucket.bucket_keys = vec![b"b".to_vec()];
+    stale_bucket.bucket_keys = vec![b"b".into()];
     stale_bucket.buckets_version = 3;
     assert_eq!(
         prepare(&metadata, &[stale_bucket], None)
@@ -414,7 +414,7 @@ fn embedded_response_errors_precede_cache_ema_paging_and_attempt_mutation() {
 fn a_response_with_newer_buckets_is_served_and_asks_for_a_bucket_refresh() {
     let metadata = metadata(vec![range("a", "z")]);
     let mut topology = topology(1, "a", "z");
-    topology.bucket_keys = vec![b"m".to_vec()];
+    topology.bucket_keys = vec![b"m".into()];
     topology.buckets_version = 7;
     let mut runtime = prepare(&metadata, &[topology], None).unwrap();
     let accepted = runtime
@@ -440,7 +440,7 @@ fn a_response_with_newer_buckets_is_served_and_asks_for_a_bucket_refresh() {
 fn response_errors_invalid_hits_and_attempt_mismatches_fail_closed() {
     let metadata = metadata(vec![range("a", "z")]);
     let mut topology = topology(1, "a", "z");
-    topology.bucket_keys = vec![b"m".to_vec()];
+    topology.bucket_keys = vec![b"m".into()];
     topology.buckets_version = 7;
     let mut runtime = prepare(&metadata, &[topology], None).unwrap();
 

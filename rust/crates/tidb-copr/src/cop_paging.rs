@@ -608,7 +608,7 @@ impl BatchBucketVersionUpdate {
     }
 
     /// Applies the returned version and raw keys to the matching topology entry.
-    pub fn apply(&self, topology: &mut [RegionTaskTopology]) -> bool {
+    pub fn apply<'a>(&'a self, topology: &mut [RegionTaskTopology<'a>]) -> bool {
         let Some(region) = topology
             .iter_mut()
             .find(|region| region.region_id == self.region_id)
@@ -616,7 +616,7 @@ impl BatchBucketVersionUpdate {
             return false;
         };
         region.buckets_version = self.latest_version;
-        region.bucket_keys.clone_from(&self.keys);
+        region.bucket_keys = self.keys.iter().map(|key| key.into()).collect();
         true
     }
 }

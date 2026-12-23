@@ -77,7 +77,7 @@ mod tests {
             assert!(tasks.iter().all(|t| t.region_id == 1));
 
             // A bucket may split a range before the next partition begins.
-            topology[0].bucket_keys = vec![range(space, 7, 6, 7).start_key.as_slice().to_vec()];
+            topology[0].bucket_keys = vec![range(space, 7, 6, 7).start_key.as_slice().to_vec().into()];
             let tasks = build_region_tasks(&metadata, &topology).unwrap();
             assert_eq!(tasks.len(), 3);
             assert_eq!(tasks[0].ranges.to_ranges(), [ranges[0].clone(), range(space, 7, 5, 6)]);

@@ -8159,39 +8159,34 @@ fn result_columns(
     schema: &Schema,
     output_names: &[tidb_datatype::FieldName],
 ) -> super::record_set::ResultColumns {
-    let expression_names = select
-        .fields
-        .fields()
-        .iter()
-        .enumerate()
-        .filter_map(|(index, field)| match field {
-            tidb_ast::SelectField::Expr { expr, alias } => {
-                Some(alias.as_deref().map(str::to_owned).unwrap_or_else(|| {
-                    super::default_field_display_name(&select.fields, index, expr)
-                }))
-            }
+    let fields = select.fields.fields();
+    // Without a wildcard each expression names its own column. A wildcard's
+    // name is not in the AST: it belongs to the relation the `*` expands to.
+    // Go reads it from the logical plan's `OutputNames` captured before
+    // optimization (`planner/optimize.go:525`), because projection
+    // elimination can leave the physical root without the naming projection.
+    let expressions = fields.iter().filter(|field| matches!(field, tidb_ast::SelectField::Expr { .. })).count();
+    let mut expression_names = (expressions == schema.len()).then(|| {
+        fields.iter().enumerate().filter_map(|(index, field)| match field {
+            tidb_ast::SelectField::Expr { expr, alias } => Some(match alias {
+                Some(alias) => alias.to_string(),
+                None => super::default_field_display_name(&select.fields, index, expr),
+            }),
             tidb_ast::SelectField::Wildcard(_) => None,
         })
-        .collect::<Vec<_>>();
+    });
     schema
         .columns
         .iter()
         .enumerate()
         .map(|(index, column)| {
-            let name = if expression_names.len() == schema.len() {
-                expression_names[index].clone()
-            } else {
-                // A wildcard's name is not in the AST: it belongs to the
-                // relation the `*` expands to. Go reads it from the logical
-                // plan's `OutputNames` captured before optimization
-                // (`planner/optimize.go:525`), because projection elimination
-                // can leave the physical root without the naming projection.
+            let name = expression_names.as_mut().and_then(Iterator::next).unwrap_or_else(|| {
                 output_names
                     .get(index)
                     .map(|field| field.names.column.original.to_string())
                     .filter(|name| !name.is_empty())
                     .unwrap_or_else(|| schema_column_name(column, index))
-            };
+            });
             let field_type = column
                 .ret_type
                 .as_deref()

@@ -1648,8 +1648,8 @@ fn validate_topology(topology: &[RegionTaskTopology]) -> Result<(), CopReadTaskE
         if !region.end_key.is_empty() && region.start_key >= region.end_key {
             return Err(CopReadTaskError::InvalidTopology);
         }
-        if previous_start.is_some_and(|start| start >= region.start_key.as_slice())
-            || previous_end.is_some_and(|end| end.is_empty() || end > region.start_key.as_slice())
+        if previous_start.is_some_and(|start| start >= &*region.start_key)
+            || previous_end.is_some_and(|end| end.is_empty() || end > &*region.start_key)
         {
             return Err(CopReadTaskError::InvalidTopology);
         }
@@ -1670,9 +1670,9 @@ fn bucket_keys_are_current(region: &RegionTaskTopology) -> bool {
         return false;
     }
     region.bucket_keys.iter().enumerate().all(|(index, key)| {
-        key.as_slice() > region.start_key.as_slice()
-            && (region.end_key.is_empty() || key.as_slice() < region.end_key.as_slice())
-            && (index == 0 || region.bucket_keys[index - 1].as_slice() < key.as_slice())
+        **key > *region.start_key
+            && (region.end_key.is_empty() || **key < *region.end_key)
+            && (index == 0 || region.bucket_keys[index - 1] < *key)
     })
 }
 
@@ -1687,8 +1687,8 @@ mod tests {
         let topology: Vec<_> = (0..64)
             .map(|i| RegionTaskTopology {
                 region_id: i + 1,
-                start_key: key(i),
-                end_key: key(i + 1),
+                start_key: key(i).into(),
+                end_key: key(i + 1).into(),
                 ..Default::default()
             })
             .collect();
@@ -1767,8 +1767,8 @@ mod tests {
                     store_id: 1,
                     ..Default::default()
                 }),
-                start_key: key(i),
-                end_key: key(i + 1),
+                start_key: key(i).into(),
+                end_key: key(i + 1).into(),
                 store_batch_eligible: true,
                 ..Default::default()
             })
@@ -1883,8 +1883,8 @@ mod tests {
         let topology: Vec<_> = (0..64)
             .map(|i| RegionTaskTopology {
                 region_id: i + 1,
-                start_key: key(i),
-                end_key: key(i + 1),
+                start_key: key(i).into(),
+                end_key: key(i + 1).into(),
                 ..Default::default()
             })
             .collect();
@@ -1946,8 +1946,8 @@ mod tests {
             let topology: Vec<_> = (0..count)
                 .map(|i| RegionTaskTopology {
                     region_id: i + 1,
-                    start_key: key(i),
-                    end_key: key(i + 1),
+                    start_key: key(i).into(),
+                    end_key: key(i + 1).into(),
                     ..Default::default()
                 })
                 .collect();

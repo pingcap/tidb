@@ -70,7 +70,7 @@ fn request(keys: &[&str], hints: Option<Vec<usize>>) -> TransportRequest {
     transport_request(builder.build().expect("built request"))
 }
 
-fn topology(boundaries: &[&str]) -> Vec<RegionTaskTopology> {
+fn topology(boundaries: &[&str]) -> Vec<RegionTaskTopology<'static>> {
     boundaries
         .windows(2)
         .enumerate()
@@ -81,14 +81,14 @@ fn topology(boundaries: &[&str]) -> Vec<RegionTaskTopology> {
                 store_id: 1,
                 ..Default::default()
             }),
-            start_key: boundary[0].as_bytes().to_vec(),
-            end_key: boundary[1].as_bytes().to_vec(),
+            start_key: boundary[0].as_bytes().to_vec().into(),
+            end_key: boundary[1].as_bytes().to_vec().into(),
             ..Default::default()
         })
         .collect()
 }
 
-fn bucket_region(region_id: u64, bucket_version: u64, boundaries: &[&str]) -> RegionTaskTopology {
+fn bucket_region(region_id: u64, bucket_version: u64, boundaries: &[&str]) -> RegionTaskTopology<'static> {
     assert!(boundaries.len() >= 2);
     bucket_region_with_raw(
         region_id,
@@ -105,7 +105,7 @@ fn bucket_region_with_raw(
     start: &str,
     end: &str,
     raw_bucket_keys: &[&str],
-) -> RegionTaskTopology {
+) -> RegionTaskTopology<'static> {
     RegionTaskTopology {
         region_id,
         peer: Some(RegionTaskPeer {
@@ -113,11 +113,11 @@ fn bucket_region_with_raw(
             store_id: 1,
             ..Default::default()
         }),
-        start_key: start.as_bytes().to_vec(),
-        end_key: end.as_bytes().to_vec(),
+        start_key: start.as_bytes().to_vec().into(),
+        end_key: end.as_bytes().to_vec().into(),
         bucket_keys: raw_bucket_keys
             .iter()
-            .map(|key| key.as_bytes().to_vec())
+            .map(|key| key.as_bytes().to_vec().into())
             .collect(),
         buckets_version: bucket_version,
         ..Default::default()

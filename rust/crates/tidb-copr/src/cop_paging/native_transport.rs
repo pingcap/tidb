@@ -155,24 +155,24 @@ impl From<NativeCopError> for QueryResponseError {
 /// bucket-less task still met "Request range exceeds bound".
 const MAX_EXCEEDS_BOUND_RETRIES: u32 = 3;
 
-/// Go `buildCopTasks`' locations: the regions covering `ranges`, as task
-/// topology.
+/// Go `buildCopTasks`' locations: the regions covering `ranges`.
 fn locate<'a, S: NativeCopStore + ?Sized>(
     store: &S,
     ranges: impl Iterator<Item = &'a tidb_kv::KeyRange> + Send,
     kv_context: &tidb_kv::StatementKvContext,
-) -> Result<Vec<RegionTaskTopology>, tikv_client::Error> {
+) -> Result<Vec<tikv_client::RegionWithLeader>, tikv_client::Error> {
     let mut bounds = ranges.map(|range| (range.start_key.as_slice(), range.end_key.as_slice()));
-    Ok(store
-        .locate(&mut bounds, kv_context)?
-        .iter()
-        .map(region_topology)
-        .collect())
+    store.locate(&mut bounds, kv_context)
+}
+
+/// Located regions as [`region_topology`] sees each.
+fn topology(regions: &[tikv_client::RegionWithLeader]) -> Vec<RegionTaskTopology<'_>> {
+    regions.iter().map(region_topology).collect()
 }
 
 /// Go `buildCopTasks`' view of one located region: its epoch, bounds and the
 /// leader peer the first send goes to.
-fn region_topology(region: &tikv_client::RegionWithLeader) -> RegionTaskTopology {
+fn region_topology(region: &tikv_client::RegionWithLeader) -> RegionTaskTopology<'_> {
     let epoch = region.region.region_epoch.clone().unwrap_or_default();
     let peer = region
         .leader
@@ -197,7 +197,7 @@ fn region_topology(region: &tikv_client::RegionWithLeader) -> RegionTaskTopology
                         && (region.region.end_key.is_empty()
                             || key.as_slice() < region.region.end_key.as_slice())
                 })
-                .cloned()
+                .map(Into::into)
                 .collect();
             (keys, buckets.version)
         },
@@ -210,8 +210,8 @@ fn region_topology(region: &tikv_client::RegionWithLeader) -> RegionTaskTopology
         }),
         store_batch_eligible: region.leader.is_some(),
         peer,
-        start_key: region.region.start_key.clone(),
-        end_key: region.region.end_key.clone(),
+        start_key: region.region.start_key.as_slice().into(),
+        end_key: region.region.end_key.as_slice().into(),
         bucket_keys,
         buckets_version,
     }
@@ -293,7 +293,7 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
         let kv_context = request.kv_context().with_txn_start_ts(metadata.start_ts);
         let build_cop_tasks = tidb_tracing::start_thread_region("copr.buildCopTasks");
         let build_started = std::time::Instant::now();
-        let topology =
+        let regions =
             locate(self.store.as_ref(), ranges.iter(), &kv_context).map_err(|error| error.to_string())?;
         let cache = match self.config.shared_cache.clone() {
             Some(cache) => Some(cache),
@@ -303,7 +303,7 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
         let keep_order = metadata.keep_order;
         let runtime = CopReadTaskRuntime::prepare_for_transport_owned(
             coordinator_metadata,
-            &topology,
+            &topology(&regions),
             cache,
             self.config.read_engine_generation,
             self.config.seed_read_bytes,
@@ -905,8 +905,8 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         self.shared.store.backoff_region_miss(backoffer, error)?;
         self.check_active()?;
         let ranges = self.runtime.retry_ranges_from(&failed)?;
-        let topology = locate(self.shared.store.as_ref(), ranges.iter(), &self.shared.kv_context)?;
-        let replacement = self.runtime.rebuild_region_attempts(failed, &topology)?;
+        let regions = locate(self.shared.store.as_ref(), ranges.iter(), &self.shared.kv_context)?;
+        let replacement = self.runtime.rebuild_region_attempts(failed, &topology(&regions))?;
         if replacement.logical_task_ids.len() != replacement.active_attempt_ids.len()
             || replacement.logical_task_ids.first() != Some(&logical_task_id)
         {
@@ -972,13 +972,11 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         self.check_active()?;
         let ranges = self.runtime.retry_ranges_from(&failed)?;
         // Go `buildCopTasks` with `skipBuckets`: split by region only.
-        let topology: Vec<_> = locate(self.shared.store.as_ref(), ranges.iter(), &self.shared.kv_context)?
-            .into_iter()
-            .map(|mut region| {
-                region.bucket_keys.clear();
-                region
-            })
-            .collect();
+        let regions = locate(self.shared.store.as_ref(), ranges.iter(), &self.shared.kv_context)?;
+        let mut topology = topology(&regions);
+        for region in &mut topology {
+            region.bucket_keys.clear();
+        }
         let replacement = self.runtime.rebuild_region_attempts(failed, &topology)?;
         if replacement.logical_task_ids.len() != replacement.active_attempt_ids.len()
             || replacement.logical_task_ids.first() != Some(&logical_task_id)
@@ -1120,8 +1118,8 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             match remain.cause {
                 BatchedRemainCause::RegionError(error) => {
                     self.shared.store.backoff_region_miss(backoffer, error)?;
-                    let topology = locate(self.shared.store.as_ref(), remain.task.ranges.iter(), &self.shared.kv_context)?;
-                    tasks.extend(self.runtime.child_retry_tasks(&remain.task, &topology)?);
+                    let regions = locate(self.shared.store.as_ref(), remain.task.ranges.iter(), &self.shared.kv_context)?;
+                    tasks.extend(self.runtime.child_retry_tasks(&remain.task, &topology(&regions))?);
                 }
                 BatchedRemainCause::Locked(lock) => {
                     self.handle_lock_err(backoffer, lock_hints, context, &lock)?;
@@ -1594,8 +1592,8 @@ mod lock_hint_tests {
                     store_id: 1,
                     ..Default::default()
                 }),
-                start_key: key(i),
-                end_key: key(i + 1),
+                start_key: key(i).into(),
+                end_key: key(i + 1).into(),
                 store_batch_eligible: true,
                 ..Default::default()
             })
@@ -1875,8 +1873,8 @@ mod pre_charge_hint_tests {
             region_id: 1,
             region_epoch: Some(RegionTaskEpoch::default()),
             peer: Some(RegionTaskPeer { id: 1, store_id: 1, ..Default::default() }),
-            start_key: b"a".to_vec(),
-            end_key: b"z".to_vec(),
+            start_key: b"a".into(),
+            end_key: b"z".into(),
             ..Default::default()
         }];
         let mut metadata = KvRequestMetadata::default();
