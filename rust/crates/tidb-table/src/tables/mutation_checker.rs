@@ -205,7 +205,7 @@ impl TableCommon {
                 &row_col_infos,
             )
             .map_err(|error| KvTableError::Decode(format!("{error:?}")))?;
-            let mut index_data = Vec::with_capacity(decoded_index_values.len());
+            let mut index_data = smallvec::SmallVec::<[Datum; 4]>::with_capacity(decoded_index_values.len());
             for (position, encoded) in decoded_index_values.iter().enumerate() {
                 let offset = index.column_offsets[position];
                 let field_type = self.columns[offset].read().field_type.array_type();
@@ -221,7 +221,7 @@ impl TableCommon {
                 row_to_insert
             };
             if let Some(input) = input {
-                self.compare_index_data(use_new_collate, &index_data, input, index)?;
+                self.compare_index_data(use_new_collate, index_data, input, index)?;
             }
         }
         Ok(())
@@ -231,16 +231,15 @@ impl TableCommon {
     fn compare_index_data(
         &self,
         use_new_collate: bool,
-        index_data: &[Datum],
+        index_data: impl IntoIterator<Item = Datum>,
         input: &[Datum],
         index: &Index,
     ) -> Result<(), KvTableError> {
         let info = index.read();
-        for (position, decoded) in index_data.iter().enumerate() {
+        for (position, mut decoded_mutation_datum) in index_data.into_iter().enumerate() {
             let offset = index.column_offsets[position];
             let column = self.columns[offset].read();
             let length = info.columns.get(position).map_or(tidb_datatype::UNSPECIFIED_LENGTH, |column| column.read().length);
-            let mut decoded_mutation_datum = decoded.clone();
             let Some(mut expected_datum) = input.get(offset).cloned() else {
                 continue;
             };
@@ -272,7 +271,7 @@ impl TableCommon {
     /// Go `BuildRowcodecColInfoForIndexColumns`: each key part's column,
     /// Go `tblInfo.Columns[idxCol.Offset]` (which reaches a column a DDL is
     /// adding or changing), at Go's `GetIdxChangingFieldType`.
-    fn build_rowcodec_col_info_for_index_columns(&self, index: &Index) -> Vec<tidb_rowcodec::ColumnInfo> {
+    fn build_rowcodec_col_info_for_index_columns(&self, index: &Index) -> smallvec::SmallVec<[tidb_rowcodec::ColumnInfo; 4]> {
         let pk_is_handle = self.read_meta().pk_is_handle;
         let index_id = index.read().id;
         index
