@@ -653,6 +653,7 @@ impl StmtSummary {
             &info.resource_group_name,
             user_for_key,
         );
+        k.append_keyspace(&info.keyspace_name);
         let record = {
             let mut window = guard.lock().expect("window contents lock poisoned");
             let existing = window.lru.get(&k).map(Arc::clone);

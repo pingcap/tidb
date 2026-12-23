@@ -198,6 +198,11 @@ pub trait GcSessionFactory: Send + Sync {
 
 /// The `infosync` calls of `doGCPlacementRules` and `doGCLabelRules`.
 pub trait GcRuleClient: Send + Sync {
+    /// The info syncer of the keyspace GC cleans up, whose PD client the
+    /// affinity groups' cleanup uses; `None` for the process's.
+    fn info_syncer(&self) -> Option<std::sync::Arc<tidb_domain_infosync::info_syncer::InfoSyncer>> {
+        None
+    }
     /// Go `infosync.DeleteTiFlashPlacementRules`.
     fn delete_tiflash_placement_rules(&self, physical_table_ids: &[i64]) -> GcResult<()>;
     /// Go `infosync.PutRuleBundlesWithDefaultRetry`.

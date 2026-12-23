@@ -373,17 +373,12 @@ pub fn delete_table_affinity_groups_with_timeout(
     delete_table_affinity_groups(codec, table, partition_defs)
 }
 
-/// Go `deleteTableAffinityGroups`. A multi-keyspace node deletes none: the
-/// groups are named by bare table IDs, which another tenant on this node may
-/// also use (multi-keyspace design §10 phase 2).
+/// Go `deleteTableAffinityGroups`.
 fn delete_table_affinity_groups(
     codec: &dyn LabelCodec,
     table: &TableInfo,
     partition_defs: Option<&[PartitionDefinition]>,
 ) -> Result<(), String> {
-    if tidb_keyspace::is_multi_keyspace_mode() {
-        return Ok(());
-    }
     let groups = build_affinity_group_definitions(codec, table, partition_defs)?;
     tidb_domain_affinity::delete_groups_with_retry(&collect_affinity_group_ids(&groups))
         .map_err(|error| error.to_string())
@@ -618,10 +613,6 @@ fn check_gc_affinity_topology() -> (GcAffinityTopology, Option<String>) {
 /// keeps the groups for GC so RECOVER and FLASHBACK retain them and their
 /// balance policies within the GC window.
 pub(crate) fn cleanup_retired_affinity_groups_for_mixed_cluster(codec: &dyn LabelCodec, job: &tidb_model::Job) {
-    // As `delete_table_affinity_groups`, none on a multi-keyspace node.
-    if tidb_keyspace::is_multi_keyspace_mode() {
-        return;
-    }
     cleanup_retired_affinity_groups_with_check(codec, job, check_gc_affinity_topology);
 }
 

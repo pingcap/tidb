@@ -41,6 +41,8 @@ pub struct DistTaskLoop {
     handle: Option<JoinHandle<()>>,
     /// Joined when the loop is dropped.
     _metering: Option<MeteringLoop>,
+    /// A multi-keyspace node's runtime: its own task managers.
+    _keyspace: Option<tidb_dxf_storage::KeyspaceManagers>,
 }
 
 impl Drop for DistTaskLoop {
@@ -143,10 +145,13 @@ impl Domain {
     /// node's resource is unknown.
     pub fn init_dist_task_loop(self: &Arc<Self>) -> Result<DistTaskLoop, String> {
         let task_manager = Arc::new(TaskManager::new(self.dxf_session_pool()));
+        if tidb_keyspace::is_multi_keyspace_mode() {
+            return self.bind_keyspace_task_managers(task_manager);
+        }
         tidb_dxf_storage::set_task_manager(Some(Arc::clone(&task_manager)));
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/domain/MockDisableDistTask").is_some() {
             let (_, manager_cancel) = Context::with_cancel(&Context::background());
-            return Ok(DistTaskLoop { exit: None, manager_cancel, handle: None, _metering: None });
+            return Ok(DistTaskLoop { exit: None, manager_cancel, handle: None, _metering: None, _keyspace: None });
         }
 
         if tidb_config_kerneltype::is_next_gen() && self.store_keyspace() != "SYSTEM" {
@@ -154,7 +159,7 @@ impl Domain {
             tidb_dxf_storage::set_dxf_svc_task_mgr(Arc::new(TaskManager::new(pool)));
             tidb_logutil::bg_logger().info("skip running DXF in user keyspace", &[]);
             let (_,manager_cancel)=Context::with_cancel(&Context::background());
-            return Ok(DistTaskLoop {exit:None,manager_cancel,handle:None,_metering:None});
+            return Ok(DistTaskLoop {exit:None,manager_cancel,handle:None,_metering:None,_keyspace:None});
         }
         let metering = if tidb_config_kerneltype::is_next_gen() {
             MeteringLoop::start(&tidb_config::config_tree::config::get_global_config().metering_storage_uri)?
@@ -212,7 +217,18 @@ impl Domain {
         if let Err(error) = self.transactions.initialize_ingest_parameters() {
             tidb_logutil::bg_logger().error("initialize global max batch split ranges failed", &[str_field("error", error)]);
         }
-        Ok(DistTaskLoop { exit: Some(exit_tx), manager_cancel, handle: Some(handle), _metering: metering })
+        Ok(DistTaskLoop { exit: Some(exit_tx), manager_cancel, handle: Some(handle), _metering: metering, _keyspace: None })
+    }
+
+    /// [`Self::init_dist_task_loop`] on a multi-keyspace node: DXF runs in
+    /// the SYSTEM keyspace, and this runtime keeps the managers its
+    /// statements and DDL steps submit through.
+    fn bind_keyspace_task_managers(self: &Arc<Self>, own: Arc<TaskManager>) -> Result<DistTaskLoop, String> {
+        let service = Arc::new(TaskManager::new(self.get_ks_sess_pool(tidb_keyspace::SYSTEM)?));
+        let managers = tidb_dxf_storage::KeyspaceManagers::bind(self.vardef(), own, service)
+            .map_err(|error| error.to_string())?;
+        let (_, manager_cancel) = Context::with_cancel(&Context::background());
+        Ok(DistTaskLoop { exit: None, manager_cancel, handle: None, _metering: None, _keyspace: Some(managers) })
     }
 
     /// Go `distTaskFrameworkLoop`.

@@ -69,7 +69,7 @@ pub(crate) fn paging_size_bytes(ctx: &crate::StmtContext) -> u64 {
     use std::sync::atomic::Ordering::SeqCst;
     ctx.paging_size_bytes_or_init(|| {
         // The statement's keyspace's budget (multi-keyspace design §6.3).
-        let bytes = tidb_vardef::snapshot::current().paging_size_bytes().load(SeqCst);
+        let bytes = ctx.vardef().paging_size_bytes().load(SeqCst);
         if bytes > 0
             && (!tidb_vardef::ENABLE_RESOURCE_CONTROL.load(SeqCst)
                 || !resource_group_allows_paging_size_bytes(ctx, ctx.resource_group_name()))

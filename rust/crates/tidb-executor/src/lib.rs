@@ -49,6 +49,8 @@ use tidb_jemalloc as _;
 
 pub mod executor_errors;
 pub mod multi_keyspace;
+mod region_keyspace;
+mod cluster_log_keyspace;
 mod expression_codec_fn;
 pub mod inspection_profile;
 pub mod admin_errors;
@@ -75,6 +77,8 @@ mod statement_ru_reporting;
 mod statement_ru_result;
 mod runtime_stats_groups;
 pub mod table_privilege;
+pub mod tenant_storage;
+mod tiflash_system_table_keyspace;
 pub mod compiler;
 pub mod blacklist;
 pub mod index_advisor;
