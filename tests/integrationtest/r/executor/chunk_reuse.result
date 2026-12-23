@@ -333,3 +333,66 @@ select @@last_sql_use_alloc;
 @@last_sql_use_alloc
 0
 set tidb_enable_clustered_index = default;
+set session tidb_enable_reuse_chunk = ON;
+drop table if exists t_subq_ips, t_subq_over;
+create table t_subq_ips (id int primary key, ip varchar(128));
+insert into t_subq_ips values
+(1, '127.0.0.1'), (2, '192.168.1.1'), (3, '::ffff:192.168.1.1'),
+(4, '::1'), (5, '2001:db8::1'), (6, NULL), (7, 'fe80::1');
+create table t_subq_over (
+id int primary key,
+s1 varchar(64), s2 varchar(64), s3 varchar(64), s4 varchar(64), s5 varchar(64)
+);
+insert into t_subq_over values
+(1, 'OVERWRITE_11111111111111111111', 'OVERWRITE_22222222222222222222', 'OVERWRITE_33333333333333333333', 'OVERWRITE_44444444444444444444', 'OVERWRITE_55555555555555555555'),
+(2, 'OVERWRITE_AAAAAAAAAAAAAAAAAAAA', 'OVERWRITE_BBBBBBBBBBBBBBBBBBBB', 'OVERWRITE_CCCCCCCCCCCCCCCCCCCC', 'OVERWRITE_DDDDDDDDDDDDDDDDDDDD', 'OVERWRITE_EEEEEEEEEEEEEEEEEEEE');
+set @v_str = (
+select group_concat(concat(id, ':', ifnull(inet6_ntoa(inet6_aton(ip)), 'NULL')) order by id separator ',')
+from t_subq_ips
+);
+select s1, s2, s3, s4, s5 from t_subq_over;
+s1	s2	s3	s4	s5
+OVERWRITE_11111111111111111111	OVERWRITE_22222222222222222222	OVERWRITE_33333333333333333333	OVERWRITE_44444444444444444444	OVERWRITE_55555555555555555555
+OVERWRITE_AAAAAAAAAAAAAAAAAAAA	OVERWRITE_BBBBBBBBBBBBBBBBBBBB	OVERWRITE_CCCCCCCCCCCCCCCCCCCC	OVERWRITE_DDDDDDDDDDDDDDDDDDDD	OVERWRITE_EEEEEEEEEEEEEEEEEEEE
+select @v_str;
+@v_str
+1:127.0.0.1,2:192.168.1.1,3:::ffff:192.168.1.1,4:::1,5:2001:db8::1,6:NULL,7:fe80::1
+set @v_lim_str = (
+select group_concat(ip order by id separator ',')
+from t_subq_ips
+group by id % 1
+limit 1
+);
+select s1, s2, s3, s4, s5 from t_subq_over;
+s1	s2	s3	s4	s5
+OVERWRITE_11111111111111111111	OVERWRITE_22222222222222222222	OVERWRITE_33333333333333333333	OVERWRITE_44444444444444444444	OVERWRITE_55555555555555555555
+OVERWRITE_AAAAAAAAAAAAAAAAAAAA	OVERWRITE_BBBBBBBBBBBBBBBBBBBB	OVERWRITE_CCCCCCCCCCCCCCCCCCCC	OVERWRITE_DDDDDDDDDDDDDDDDDDDD	OVERWRITE_EEEEEEEEEEEEEEEEEEEE
+select @v_lim_str;
+@v_lim_str
+127.0.0.1,192.168.1.1,::ffff:192.168.1.1,::1,2001:db8::1,fe80::1
+set @v_json = (
+select json_object('ips', group_concat(ip order by id separator ','))
+from t_subq_ips
+);
+select s1, s2, s3, s4, s5 from t_subq_over;
+s1	s2	s3	s4	s5
+OVERWRITE_11111111111111111111	OVERWRITE_22222222222222222222	OVERWRITE_33333333333333333333	OVERWRITE_44444444444444444444	OVERWRITE_55555555555555555555
+OVERWRITE_AAAAAAAAAAAAAAAAAAAA	OVERWRITE_BBBBBBBBBBBBBBBBBBBB	OVERWRITE_CCCCCCCCCCCCCCCCCCCC	OVERWRITE_DDDDDDDDDDDDDDDDDDDD	OVERWRITE_EEEEEEEEEEEEEEEEEEEE
+select @v_json;
+@v_json
+{"ips": "127.0.0.1,192.168.1.1,::ffff:192.168.1.1,::1,2001:db8::1,fe80::1"}
+set @v_lim_json = (
+select json_object('ips', group_concat(ip order by id separator ','))
+from t_subq_ips
+group by id % 1
+limit 1
+);
+select s1, s2, s3, s4, s5 from t_subq_over;
+s1	s2	s3	s4	s5
+OVERWRITE_11111111111111111111	OVERWRITE_22222222222222222222	OVERWRITE_33333333333333333333	OVERWRITE_44444444444444444444	OVERWRITE_55555555555555555555
+OVERWRITE_AAAAAAAAAAAAAAAAAAAA	OVERWRITE_BBBBBBBBBBBBBBBBBBBB	OVERWRITE_CCCCCCCCCCCCCCCCCCCC	OVERWRITE_DDDDDDDDDDDDDDDDDDDD	OVERWRITE_EEEEEEEEEEEEEEEEEEEE
+select @v_lim_json;
+@v_lim_json
+{"ips": "127.0.0.1,192.168.1.1,::ffff:192.168.1.1,::1,2001:db8::1,fe80::1"}
+drop table t_subq_ips, t_subq_over;
+set session tidb_enable_reuse_chunk = default;
