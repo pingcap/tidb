@@ -423,18 +423,24 @@ impl MdlStatementLocks {
     /// do not take MDL on the DDL framework tables (recording a write's
     /// skip), and an internal read-only statement skips the tables it has
     /// not locked already.
-    pub(crate) fn skips_lock(self, ddl_system_table: bool, already_locked: bool, record_skipped: impl FnOnce(bool)) -> bool {
+    pub(crate) fn skips_lock(
+        self,
+        ddl_system_table: impl FnOnce() -> bool,
+        already_locked: bool,
+        record_skipped: impl FnOnce(bool),
+    ) -> bool {
         match self {
             Self::Off => true,
-            Self::Lock { internal: true, read_only } if ddl_system_table => {
-                if !read_only {
+            Self::Lock { internal: true, read_only } => {
+                let skips = ddl_system_table();
+                if skips && !read_only {
                     record_skipped(false);
                 }
-                true
+                skips
             }
-            Self::Lock { .. } => false,
+            Self::Lock { internal: false, .. } => false,
             Self::InternalReadOnlySkip => {
-                if !ddl_system_table && !already_locked {
+                if !already_locked && !ddl_system_table() {
                     record_skipped(true);
                 }
                 true
@@ -1887,7 +1893,7 @@ impl Session {
         Some(std::sync::Arc::new(move |table_id: i64| {
             // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s internal-session
             // skips (fd418040e3b); the DDL framework tables have reserved IDs.
-            if mode.skips_lock(is_ddl_system_table_id(table_id), sink.related_table(table_id).is_some(), |read_only| {
+            if mode.skips_lock(|| is_ddl_system_table_id(table_id), sink.related_table(table_id).is_some(), |read_only| {
                 sink.record_skipped(table_id, read_only);
             }) {
                 return;

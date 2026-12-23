@@ -244,7 +244,9 @@ pub struct PrivilegeRegistry(Arc<RegistryTables>);
 /// clone, as Go's sessions share one `*privileges.Handle`, so a clone is one
 /// reference count rather than one per table.
 pub struct RegistryTables {
-    users: Arc<Mutex<AccountMap<UserRecord>>>,
+    /// Read by every statement's privilege check, written by account DDL and
+    /// reloads.
+    users: Arc<tidb_goruntime::sync::ShardedRwLock<AccountMap<UserRecord>>>,
     global_priv: Arc<Mutex<Vec<crate::loaded::LoadedGlobalPriv>>>,
     /// Go `mysql.DB` rows: one bitmask per `(user, host, database)`, keyed
     /// by the database's exact written name (matching Go's case-sensitive
@@ -383,7 +385,7 @@ impl PrivilegeRegistry {
             })
             .collect();
         Self(Arc::new(RegistryTables {
-            users: Arc::new(Mutex::new(users)),
+            users: Arc::new(tidb_goruntime::sync::ShardedRwLock::new(users)),
             global_priv: Arc::new(Mutex::new(Vec::new())),
             db_privs: Arc::new(Mutex::new(HashMap::new())),
             table_privs: Arc::new(Mutex::new(HashMap::new())),

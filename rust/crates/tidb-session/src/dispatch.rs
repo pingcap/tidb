@@ -1413,9 +1413,10 @@ impl Session {
                 Some(Some(table_id)) => {
                     // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s
                     // internal-session skips (fd418040e3b).
+                    let bound = sink.related_table(table_id);
                     if mode.skips_lock(
-                        crate::is_ddl_system_table(&tidb_hack::go_to_lower_cow(db), &tidb_hack::go_to_lower_cow(table)),
-                        sink.related_table(table_id).is_some(),
+                        || crate::is_ddl_system_table(&tidb_hack::go_to_lower_cow(db), &tidb_hack::go_to_lower_cow(table)),
+                        bound.is_some(),
                         |read_only| sink.record_skipped(table_id, read_only),
                     ) {
                         continue;
@@ -1428,7 +1429,7 @@ impl Session {
                         continue;
                     }
                     let (table_id, version) = match &latest_info_schema {
-                        Some(latest) if sink.related_table(table_id).is_none() => {
+                        Some(latest) if bound.is_none() => {
                             let (id, version, changed) = update_schema_if_necessary(
                                 &mut catalog,
                                 latest.as_ref(),
@@ -1442,7 +1443,10 @@ impl Session {
                         }
                         _ => (table_id, version),
                     };
-                    sink.record_table(table_id, version);
+                    // The first use wins.
+                    if bound.is_none() {
+                        sink.record_table(table_id, version);
+                    }
                     if let Some(process) = &self.process {
                         process.transaction_related_table(table_id);
                     }

@@ -224,7 +224,7 @@ struct TransactionEntry {
     mem_buffer_keys: u64,
     mem_buffer_bytes: i64,
     all_sql_digests: Vec<Arc<str>>,
-    related_table_ids: std::collections::HashSet<i64>,
+    related_table_ids: RelatedTableIds,
 }
 
 /// Go `ProcessInfo.ToRowForShow`: without `FULL`, `Info` is truncated with
@@ -273,7 +273,7 @@ struct ProcessEntry {
     /// Go `TxnCtx`'s related tables recorded before the transaction is
     /// active: `PrepareTxnCtx` creates the context before the statement
     /// plans, so the tables it plans join the transaction it activates.
-    pending_related_table_ids: std::collections::HashSet<i64>,
+    pending_related_table_ids: RelatedTableIds,
     external_transaction_owner: bool,
     transaction_history: Arc<tidb_txninfo::TransactionHistoryRecorder>,
     process_plan_info: Option<Arc<Mutex<tidb_stmtctx::ProcessPlanInfo>>>,
@@ -300,6 +300,10 @@ struct ProcessEntry {
 }
 
 type SharedProcessEntry = Arc<Mutex<ProcessEntry>>;
+
+/// The tables a transaction read or wrote: every statement of every
+/// transaction adds its own.
+type RelatedTableIds = std::collections::HashSet<i64, foldhash::fast::RandomState>;
 
 fn transaction_state_of(entry: &SharedProcessEntry, state: &'static str) {
     let mut entry = entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -693,7 +697,7 @@ impl ProcessRegistry {
             oom_alarm_variables_info: OOMAlarmVariablesInfo::default(),
             kill,
             transaction: None,
-            pending_related_table_ids: std::collections::HashSet::new(),
+            pending_related_table_ids: RelatedTableIds::default(),
             external_transaction_owner: false,
             transaction_history: Arc::clone(&self.transaction_history),
             process_plan_info: None,

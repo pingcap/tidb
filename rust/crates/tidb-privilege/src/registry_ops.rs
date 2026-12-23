@@ -168,9 +168,15 @@ impl PrivilegeRegistry {
         }
     }
 
-    pub(super) fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, AccountMap<UserRecord>> {
+    pub(super) fn lock(&self) -> tidb_goruntime::sync::ShardedRwLockWriteGuard<'_, AccountMap<UserRecord>> {
         self.users
-            .lock()
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn read_users(&self) -> tidb_goruntime::sync::ShardedRwLockReadGuard<'_, AccountMap<UserRecord>> {
+        self.users
+            .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
@@ -1321,7 +1327,7 @@ impl PrivilegeRegistry {
         mask: u64,
     ) -> bool {
         if self
-            .lock()
+            .read_users()
             .get(&(user, host) as &dyn AccountRef)
             .is_some_and(|record| record.privs & mask != 0)
         {
