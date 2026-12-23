@@ -261,6 +261,63 @@ func TestLoadDataMissingDefaults(t *testing.T) {
 	tk.MustQuery("select id,a,b='',d,seq from missing_defaults").Check(testkit.Rows("1 0 1 0000-00-00 1"))
 }
 
+func TestLoadDataBinaryCharset(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tests := []struct {
+		name, charset, binary, text, textHex string
+	}{
+		{"latin1_jpeg", "latin1", "\xff\xd8\xff\xe0", "\xe9", "C3A9"},
+		{"latin1_invalid", "latin1", "\xa9J\x8f\xe5\xcc\xb1", "\xe9", "C3A9"},
+		{"gbk_text", "gbk", "\xd6\xd0\xce\xc4", "\xd6\xd0\xce\xc4", "E4B8ADE69687"},
+		{"gbk_png", "gbk", "\x89PNG\x1a", "\xd6\xd0\xce\xc4", "E4B8ADE69687"},
+		{"gb18030", "gb18030", "\x81\x30\x81\x30", "\x81\x30\x81\x30", "C280"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			ctx := tk.Session().(sessionctx.Context)
+			tk.MustExec("drop database if exists load_binary_charset")
+			tk.MustExec("create database load_binary_charset character set " + tt.charset)
+			tk.MustExec("use load_binary_charset")
+			tk.MustExec(`create table t (id int primary key, img blob, sig varbinary(8),
+				fixed binary(8), bits bit(16), txt varchar(32) character set utf8mb4 collate utf8mb4_bin)`)
+			for _, charsetClause := range []string{"character set " + tt.charset, ""} {
+				for _, reordered := range []bool{false, true} {
+					data := fmt.Sprintf("1\t%s\t%s\t%s\t\xff\xfe\t%s\n", tt.binary, tt.binary, tt.binary, tt.text)
+					columns := ""
+					if reordered {
+						data = fmt.Sprintf("%s\t\xff\xfe\t%s\t%s\t%s\t1\n", tt.text, tt.binary, tt.binary, tt.binary)
+						columns = "(@text,bits,fixed,sig,img,id) set txt=@text"
+					}
+					ctx.SetValue(executor.LoadDataReaderBuilderKey, executor.LoadDataReaderBuilder{
+						Build: func(string) (io.ReadCloser, error) { return mydump.NewStringReader(data), nil },
+						Wg:    &sync.WaitGroup{},
+					})
+					tk.MustExec("load data local infile '/tmp/binary_charset.csv' into table t " + charsetClause + " " + columns)
+					message := tk.Session().LastMessage()
+					tk.MustQuery("select hex(img),hex(sig),hex(fixed),hex(bits),hex(txt) from t").Check(testkit.Rows(
+						fmt.Sprintf("%X %X %X FFFE %s", tt.binary, tt.binary, tt.binary+string(make([]byte, 8-len(tt.binary))), tt.textHex)))
+					require.Equal(t, "Records: 1  Deleted: 0  Skipped: 0  Warnings: 0", message)
+					tk.MustExec("delete from t")
+				}
+			}
+			tk.MustExec("drop database load_binary_charset")
+		})
+	}
+	t.Run("generated_column", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec(`create table binary_generated (id int, g int as (id+1), img blob,
+			txt varchar(10) character set utf8mb4)`)
+		checkCases([]testCase{{
+			data:        []byte("1\tignored\t\x8f\t\xe9\n"),
+			expected:    []string{"1|2|8F|C3A9"},
+			expectedMsg: "Records: 1  Deleted: 0  Skipped: 0  Warnings: 0",
+		}}, "load data local infile '/tmp/binary_charset.csv' into table binary_generated character set latin1",
+			t, tk, tk.Session().(sessionctx.Context), "select id,g,hex(img),hex(txt) from binary_generated", "delete from binary_generated")
+	})
+}
+
 func TestLoadData(t *testing.T) {
 	trivialMsg := "Records: 1  Deleted: 0  Skipped: 0  Warnings: 0"
 	store := testkit.CreateMockStore(t)

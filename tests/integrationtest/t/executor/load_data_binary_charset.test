@@ -1,0 +1,28 @@
+create table binary_source (id int primary key, raw_value blob, bit_value blob, text_value blob);
+create table binary_target (id int primary key, img blob, sig varbinary(8), fixed binary(8), bits bit(16), txt varchar(32) character set utf8mb4 collate utf8mb4_bin);
+
+insert into binary_source values (1,0xffd8ffe0,0xe9,0xe9),(2,0xa94a8fe5ccb1,0xfffe,0xe9);
+select id,raw_value,raw_value,raw_value,bit_value,text_value from binary_source order by id into outfile 'load_data_binary_charset.csv';
+load data local infile 'load_data_binary_charset.csv' into table binary_target character set latin1;
+show warnings;
+select id,hex(img),hex(sig),hex(fixed),hex(bits),hex(txt) from binary_target order by id;
+--remove_file load_data_binary_charset.csv
+truncate table binary_source;
+truncate table binary_target;
+
+insert into binary_source values (1,0xd6d0cec4,0xe9,0xd6d0cec4),(2,0x89504e471a,0xfffe,0xd6d0cec4);
+select text_value,bit_value,raw_value,raw_value,raw_value,id from binary_source order by id into outfile 'load_data_binary_charset.csv';
+load data local infile 'load_data_binary_charset.csv' into table binary_target character set gbk (@txt,bits,fixed,sig,img,id) set txt=@txt;
+show warnings;
+select id,hex(img),hex(sig),hex(fixed),hex(bits),hex(txt) from binary_target order by id;
+--remove_file load_data_binary_charset.csv
+truncate table binary_source;
+truncate table binary_target;
+
+insert into binary_source values (1,0x81308130,0xfffe,0x81308130);
+select id,raw_value,raw_value,raw_value,bit_value,text_value from binary_source order by id into outfile 'load_data_binary_charset.csv';
+load data local infile 'load_data_binary_charset.csv' into table binary_target character set gb18030;
+show warnings;
+select id,hex(img),hex(sig),hex(fixed),hex(bits),hex(txt) from binary_target order by id;
+--remove_file load_data_binary_charset.csv
+drop table binary_source,binary_target;

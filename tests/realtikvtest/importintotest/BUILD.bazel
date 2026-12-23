@@ -39,6 +39,7 @@ go_test(
         "//pkg/dxf/framework/testutil",
         "//pkg/dxf/importinto",
         "//pkg/dxf/importinto/taskkey",
+        "//pkg/executor",
         "//pkg/executor/importer",
         "//pkg/importinto/jobstats",
         "//pkg/importsdk",

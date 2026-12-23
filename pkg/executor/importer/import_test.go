@@ -975,6 +975,7 @@ func TestParseFileType(t *testing.T) {
 			nil,
 			&config.CSVConfig{},
 			nil,
+			nil,
 			LoadDataReaderInfo{
 				Opener: func(context.Context) (io.ReadSeekCloser, error) {
 					return os.Open(filePath)
@@ -984,6 +985,68 @@ func TestParseFileType(t *testing.T) {
 		require.True(t, exeerrors.ErrLoadDataUnsupportedFormat.Equal(err))
 		require.False(t, exeerrors.ErrLoadDataWrongFormatConfig.Equal(err))
 	})
+}
+
+func TestCSVParserBinaryCharset(t *testing.T) {
+	ctx := context.Background()
+	node, err := parser.New().ParseOneStmt(`create table t (id int, img blob, sig varbinary(8),
+		fixed binary(8), bits bit(16), txt varchar(32) character set utf8mb4 collate utf8mb4_bin)`, "", "")
+	require.NoError(t, err)
+	tblInfo, err := ddl.MockTableInfo(mock.NewContext(), node.(*ast.CreateTableStmt), 1)
+	require.NoError(t, err)
+	tblInfo.State = model.StatePublic
+	tbl := tables.MockTableFromMeta(tblInfo)
+	for _, tc := range []struct {
+		charset, raw, text, decoded string
+	}{
+		{"latin1", "\xa9J\x8f\xe5\xcc\xb1", "\xe9", "é"},
+		{"gbk", "\x89PNG\x1a", "\xd6\xd0\xce\xc4", "中文"},
+		{"gb18030", "\x81\x30\x81\x30", "\x81\x30\x81\x30", "\u0080"},
+	} {
+		for _, reordered := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/reordered=%t", tc.charset, reordered), func(t *testing.T) {
+				columns := ""
+				data := fmt.Sprintf("1,%s,%s,%s,\xff\xfe,%s\n", tc.raw, tc.raw, tc.raw, tc.text)
+				expected := []string{"1", tc.raw, tc.raw, tc.raw, "\xff\xfe", tc.decoded}
+				binary := []bool{false, true, true, true, true, false}
+				if reordered {
+					columns = "(@text,bits,fixed,sig,img,id)"
+					data = fmt.Sprintf("%s,\xff\xfe,%s,%s,%s,1\n", tc.text, tc.raw, tc.raw, tc.raw)
+					expected = []string{tc.decoded, "\xff\xfe", tc.raw, tc.raw, tc.raw, "1"}
+				}
+				args, err := ASTArgsFromStmt("import into t " + columns + " from '/tmp/binary.csv'")
+				require.NoError(t, err)
+				ctrl, err := NewLoadDataController(&Plan{
+					Format: DataFormatCSV, Charset: &tc.charset, InImportInto: true,
+					LineFieldsInfo: newDefaultLineFieldsInfo(),
+				}, tbl, args)
+				require.NoError(t, err)
+				ctrl.dataStore = &trackingStorage{reader: newTrackingReader(data)}
+				chunk := &Chunk{Path: "binary.csv", Type: mydump.SourceTypeCSV, FileSize: int64(len(data))}
+				sampler, err := newKVSizeSampler(ctrl.buildKVSizeSampleConfig(), tbl,
+					&trackingStorage{reader: newTrackingReader(data)}, nil, zap.NewNop())
+				require.NoError(t, err)
+				for name, getParser := range map[string]func(context.Context, *Chunk) (mydump.Parser, error){
+					"import": ctrl.getParser, "sampler": sampler.getParser,
+				} {
+					t.Run(name, func(t *testing.T) {
+						p, err := getParser(ctx, chunk)
+						require.NoError(t, err)
+						defer p.Close()
+						require.NoError(t, p.ReadRow())
+						row := p.LastRow().Row
+						require.Len(t, row, len(expected))
+						for i := range expected {
+							require.Equal(t, expected[i], row[i].GetString())
+							if binary[i] {
+								require.Equal(t, "binary", row[i].Collation())
+							}
+						}
+					})
+				}
+			})
+		}
+	}
 }
 
 func TestGetDefMaxEngineSize(t *testing.T) {

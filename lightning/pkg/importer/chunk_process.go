@@ -40,6 +40,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/objstore/compressedio"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/store/driver/txn"
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/tablecodec"
@@ -132,11 +133,62 @@ func openParser(
 		}
 		parser.SetRowID(chunk.Chunk.PrevRowIDMax)
 	}
+	if csvParser, ok := parser.(*mydump.CSVParser); ok {
+		hasHeader := cfg.Mydumper.CSV.Header && chunk.Chunk.Offset == 0
+		if err := configureCSVBinaryColumns(csvParser, tblInfo, chunk.ColumnPermutation, hasHeader); err != nil {
+			_ = parser.Close()
+			return nil, err
+		}
+	}
 	if len(chunk.ColumnPermutation) > 0 {
 		parser.SetColumns(getColumnNames(tblInfo, chunk.ColumnPermutation))
 	}
 
 	return parser, nil
+}
+
+// Configure binary fields before reading data, since charset conversion can lose
+// bytes that the encoder cannot recover. Headers themselves are still decoded.
+func configureCSVBinaryColumns(parser *mydump.CSVParser, tableInfo *model.TableInfo, permutation []int, hasHeader bool) error {
+	if tableInfo == nil {
+		return nil
+	}
+	if hasHeader {
+		if err := parser.ReadColumns(); err != nil && errors.Cause(err) != io.EOF {
+			return err
+		}
+	}
+	binaryColumns := make([]bool, len(tableInfo.Columns))
+	columns := parser.Columns()
+	if len(columns) > len(binaryColumns) {
+		binaryColumns = make([]bool, len(columns))
+	}
+	for i, col := range tableInfo.Columns {
+		if !types.IsBinaryStr(&col.FieldType) && col.GetType() != mysql.TypeBit {
+			continue
+		}
+		pos := i
+		if len(permutation) > 0 {
+			// Checkpoint permutations preserve gaps for ignored source fields.
+			pos = permutation[i]
+		} else if len(columns) > 0 {
+			pos = -1
+			for j, name := range columns {
+				if name == col.Name.L {
+					pos = j
+					break
+				}
+			}
+		}
+		if pos >= 0 {
+			if pos >= len(binaryColumns) {
+				binaryColumns = append(binaryColumns, make([]bool, pos-len(binaryColumns)+1)...)
+			}
+			binaryColumns[pos] = true
+		}
+	}
+	parser.SetBinaryColumns(binaryColumns)
+	return nil
 }
 
 func getColumnNames(tableInfo *model.TableInfo, permutation []int) []string {

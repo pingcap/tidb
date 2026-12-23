@@ -134,3 +134,36 @@ func (cc *CharsetConvertor) Encode(src string) (string, error) {
 	// Do the conversion then.
 	return cc.encoder.String(src)
 }
+
+// unescapeBinary preserves source bytes, including invalid character sequences.
+func (cc *CharsetConvertor) unescapeBinary(input string, escChar byte) string {
+	if cc == nil || (cc.sourceCharacterSet != config.GBK && cc.sourceCharacterSet != config.GB18030) {
+		return unescapeByChar(input, escChar)
+	}
+	if strings.IndexByte(input, escChar) < 0 {
+		return input
+	}
+
+	enc := charset.FindEncoding(cc.sourceCharacterSet.String())
+	var result strings.Builder
+	result.Grow(len(input))
+	for len(input) > 0 {
+		if input[0] == escChar && len(input) > 1 {
+			result.WriteByte(escapedCharToByte(input[1]))
+			input = input[2:]
+			continue
+		}
+		// A GBK/GB18030 character can contain a backslash as its second byte.
+		// Only interpret escapes between characters, not inside them.
+		charEncoding := enc
+		if cc.sourceCharacterSet == config.GB18030 && len(input) < 4 {
+			// GB18030.MbLen requires four bytes for a four-byte prefix. A shorter
+			// suffix can only contain complete characters with GBK byte boundaries.
+			charEncoding = charset.EncodingGBKImpl
+		}
+		size := max(1, charEncoding.MbLen(input))
+		result.WriteString(input[:size])
+		input = input[size:]
+	}
+	return result.String()
+}

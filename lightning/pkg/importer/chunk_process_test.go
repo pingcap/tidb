@@ -819,6 +819,88 @@ func TestCompressChunkRestore(t *testing.T) {
 	require.Equal(t, io.EOF, errors.Cause(err))
 }
 
+func TestCSVBinaryColumns(t *testing.T) {
+	ctx := context.Background()
+	core, err := newTableInfo(`create table t (id int, img blob, sig varbinary(8), bits bit(16),
+		txt varchar(32) character set utf8mb4 collate utf8mb4_bin)`, 1)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name                                       string
+		header, schemaMatch, resume, gzip, reorder bool
+	}{
+		{"headerless", false, true, false, false, false},
+		{"header", true, true, false, false, true},
+		{"resume", true, true, true, false, true},
+		{"compressed_resume", true, true, true, true, true},
+		{"skip_header", true, false, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.NewConfig()
+			cfg.Mydumper.DataCharacterSet = "latin1"
+			cfg.Mydumper.CSV.Header = tc.header
+			cfg.Mydumper.CSV.HeaderSchemaMatch = tc.schemaMatch
+			cfg.Mydumper.CSV.FieldsTerminatedBy = ","
+			cfg.Mydumper.CSV.LinesTerminatedBy = "\n"
+			row := "1,\xe9\x8f,\xe9\x8f,\xff\xfe,\xe9\n"
+			header := "id,img,sig,bits,txt\n"
+			want := []string{"1", "\xe9\x8f", "\xe9\x8f", "\xff\xfe", "é"}
+			binary := []bool{false, true, true, true, false}
+			if tc.reorder {
+				header = "txt,ignored,bits,sig,img,id\n"
+				row = "\xe9,skip,\xff\xfe,\xe9\x8f,\xe9\x8f,1\n"
+				want = []string{"é", "skip", "\xff\xfe", "\xe9\x8f", "\xe9\x8f", "1"}
+				binary = []bool{false, false, true, true, true, false}
+			}
+			if !tc.header {
+				header = ""
+			}
+			content := header + row + row
+			dir := t.TempDir()
+			store, err := objstore.NewLocalStorage(dir)
+			require.NoError(t, err)
+			chunk := &checkpoints.ChunkCheckpoint{
+				FileMeta: mydump.SourceFileMeta{Path: "binary.csv", Type: mydump.SourceTypeCSV, FileSize: int64(len(content))},
+			}
+			if tc.gzip {
+				chunk.FileMeta.Path += ".gz"
+				chunk.FileMeta.Compression = mydump.CompressionGZ
+				file, err := os.Create(filepath.Join(dir, chunk.FileMeta.Path))
+				require.NoError(t, err)
+				writer := gzip.NewWriter(file)
+				_, err = writer.Write([]byte(content))
+				require.NoError(t, err)
+				require.NoError(t, writer.Close())
+				require.NoError(t, file.Close())
+			} else {
+				require.NoError(t, store.WriteFile(ctx, chunk.FileMeta.Path, []byte(content)))
+			}
+			rows := 2
+			if tc.resume {
+				chunk.Chunk.Offset = int64(len(header) + len(row))
+				chunk.Chunk.PrevRowIDMax = 1
+				// The ignored field at position 1 must not shift binary-column positions.
+				chunk.ColumnPermutation = []int{5, 4, 3, 2, 0, -1}
+				rows = 1
+			}
+			p, err := openParser(ctx, cfg, chunk, worker.NewPool(ctx, 1, "io"), store, core)
+			require.NoError(t, err)
+			defer p.Close()
+			for range rows {
+				require.NoError(t, p.ReadRow())
+				got := p.LastRow().Row
+				require.Len(t, got, len(want))
+				for i := range want {
+					require.Equal(t, want[i], got[i].GetString())
+					if binary[i] {
+						require.Equal(t, "binary", got[i].Collation())
+					}
+				}
+			}
+			require.ErrorIs(t, p.ReadRow(), io.EOF)
+		})
+	}
+}
+
 func TestGetColumnsNames(t *testing.T) {
 	p := parser.New()
 	p.SetSQLMode(mysql.ModeANSIQuotes)

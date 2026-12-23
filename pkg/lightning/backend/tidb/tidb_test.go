@@ -369,6 +369,61 @@ func TestFetchRemoteTableModels_4_0(t *testing.T) {
 	}, tableInfos)
 }
 
+func TestFetchRemoteTableModelsBinaryColumns(t *testing.T) {
+	s := createMysqlSuite(t)
+	defer s.TearDownTest(t)
+	cases := []struct {
+		columnType string
+		tp         byte
+		binary     bool
+	}{
+		{columnType: "binary(8)", tp: mysql.TypeString, binary: true},
+		{columnType: "varbinary(8)", tp: mysql.TypeVarchar, binary: true},
+		{columnType: "tinyblob", tp: mysql.TypeTinyBlob, binary: true},
+		{columnType: "blob", tp: mysql.TypeBlob, binary: true},
+		{columnType: "mediumblob", tp: mysql.TypeMediumBlob, binary: true},
+		{columnType: "longblob", tp: mysql.TypeLongBlob, binary: true},
+		{columnType: "bit(8)", tp: mysql.TypeBit},
+		{columnType: "bit(64)", tp: mysql.TypeBit},
+		{columnType: "char(8)"},
+		{columnType: "varchar(8)"},
+		{columnType: "tinytext"},
+		{columnType: "text"},
+		{columnType: "mediumtext"},
+		{columnType: "longtext"},
+		{columnType: "enum('blob','binary','bit')"},
+		{columnType: "set('blob','binary','bit')"},
+		{columnType: "bigint(20) unsigned"},
+	}
+	rows := sqlmock.NewRows([]string{"table_name", "column_name", "column_type", "generation_expression", "extra"})
+	for i, tc := range cases {
+		rows.AddRow("t", fmt.Sprintf("c%d", i), tc.columnType, "", "")
+	}
+	s.mockDB.ExpectBegin()
+	s.mockDB.ExpectQuery("\\QSELECT table_name, column_name, column_type, generation_expression, extra FROM information_schema.columns WHERE table_schema = ? AND table_name IN (?) ORDER BY table_name, ordinal_position;\\E").
+		WithArgs("test", "t").WillReturnRows(rows)
+	s.mockDB.ExpectQuery("SHOW TABLE `test`.`t` NEXT_ROW_ID").
+		WillReturnRows(sqlmock.NewRows([]string{"DB_NAME", "TABLE_NAME", "COLUMN_NAME", "NEXT_GLOBAL_ROW_ID", "ID_TYPE"}).
+			AddRow("test", "t", "_tidb_rowid", int64(1), "_TIDB_ROWID"))
+	s.mockDB.ExpectCommit()
+
+	tableInfos, err := tidb.NewTargetInfoGetter(s.dbHandle).FetchRemoteTableModels(context.Background(), "test", []string{"t"})
+	require.NoError(t, err)
+	require.Len(t, tableInfos["t"].Columns, len(cases))
+	for i, tc := range cases {
+		t.Run(tc.columnType, func(t *testing.T) {
+			ft := &tableInfos["t"].Columns[i].FieldType
+			require.Equal(t, tc.binary, types.IsBinaryStr(ft))
+			require.Equal(t, tc.tp == mysql.TypeBit, ft.GetType() == mysql.TypeBit)
+			if tc.binary || tc.tp == mysql.TypeBit {
+				require.Equal(t, tc.tp, ft.GetType())
+				require.Equal(t, charset.CharsetBin, ft.GetCharset())
+				require.Equal(t, charset.CollationBin, ft.GetCollate())
+			}
+		})
+	}
+}
+
 func TestFetchRemoteTableModels_4_x_auto_increment(t *testing.T) {
 	s := createMysqlSuite(t)
 	defer s.TearDownTest(t)
@@ -893,6 +948,83 @@ func TestEncodeRowForRecord(t *testing.T) {
 		types.NewBinaryLiteralDatum(types.NewBinaryLiteralFromUint(0xabcdef, 6)),
 	}, []int{0, -1, -1, -1, -1, -1, -1, -1, 1, 2, 3, -1, -1, -1})
 	require.Equal(t, row, "(5, \"test test\", \x00\x00\x00\xab\xcd\xef)")
+}
+
+func TestWriteRowsBinaryColumns(t *testing.T) {
+	const binaryValue = "\xe9\x00\n'\\\x1a"
+	const bitValue = "\xff\x00"
+	for _, tc := range []struct {
+		name string
+		mode mysql.SQLMode
+		sql  string
+	}{
+		{name: "escaped", sql: "('中文','\xe9\\0\\n''\\\\\\Z','\xff\\0')"},
+		{name: "no_backslash_escapes", mode: mysql.ModeNoBackslashEscapes, sql: "('中文','\xe9\x00\n''\\\x1a','\xff\x00')"},
+	} {
+		for _, prepStmt := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/prepared=%v", tc.name, prepStmt), func(t *testing.T) {
+				s := createMysqlSuite(t)
+				defer s.TearDownTest(t)
+				ctx := context.Background()
+				cfg := config.NewConfig()
+				cfg.Conflict.Strategy = config.ReplaceOnDup
+				cfg.TikvImporter.LogicalImportPrepStmt = prepStmt
+				be := tidb.NewTiDBBackend(ctx, s.dbHandle, cfg, errormanager.New(nil, cfg, log.L()))
+				defer be.Close()
+				encoder, err := s.encBuilder.NewEncoder(ctx, &encode.EncodingConfig{
+					SessionOptions: encode.SessionOptions{SQLMode: tc.mode, LogicalImportPrepStmt: prepStmt},
+					Table:          s.tbl,
+					Logger:         log.L(),
+				})
+				require.NoError(t, err)
+				defer encoder.Close()
+				dataRows := s.encBuilder.MakeEmptyRows()
+				dataChecksum := verification.MakeKVChecksum(0, 0, 0)
+				indexRows := s.encBuilder.MakeEmptyRows()
+				indexChecksum := verification.MakeKVChecksum(0, 0, 0)
+				for _, rowCase := range []struct {
+					values []types.Datum
+					sql    string
+				}{
+					{
+						values: []types.Datum{
+							types.NewStringDatum("中文"),
+							types.NewCollationStringDatum(binaryValue, charset.CollationBin),
+							types.NewCollationStringDatum(bitValue, charset.CollationBin),
+						},
+						sql: tc.sql,
+					},
+					{
+						values: []types.Datum{types.NewStringDatum("NULL"), types.NewCollationStringDatum("", charset.CollationBin), {}},
+						sql:    "('NULL','',NULL)",
+					},
+				} {
+					row, err := encoder.Encode(rowCase.values, 1, []int{-1, -1, -1, -1, -1, -1, -1, -1, 0, 1, 2, -1, -1, -1}, 0)
+					require.NoError(t, err)
+					require.Equal(t, rowCase.sql, fmt.Sprint(row))
+					row.ClassifyAndAppend(&dataRows, &dataChecksum, &indexRows, &indexChecksum)
+				}
+				if prepStmt {
+					s.mockDB.ExpectPrepare("\\QREPLACE INTO `foo`.`bar`(`c8`,`c9`,`c10`) VALUES(?,?,?),(?,?,?)\\E").
+						ExpectExec().WithArgs("中文", binaryValue, bitValue, "NULL", "", nil).
+						WillReturnResult(sqlmock.NewResult(1, 2))
+				} else {
+					// Assert the full byte representation above; regexp cannot contain invalid UTF-8.
+					s.mockDB.ExpectExec("\\QREPLACE INTO `foo`.`bar`(`c8`,`c9`,`c10`) VALUES\\E").
+						WillReturnResult(sqlmock.NewResult(1, 2))
+				}
+				engine, err := backend.MakeEngineManager(be).OpenEngine(ctx, &backend.EngineConfig{}, "`foo`.`bar`", 1)
+				require.NoError(t, err)
+				writerCfg := &backend.LocalWriterConfig{}
+				writerCfg.TiDB.TableName = "`foo`.`bar`"
+				writer, err := engine.LocalWriter(ctx, writerCfg)
+				require.NoError(t, err)
+				require.NoError(t, writer.AppendRows(ctx, []string{"c8", "c9", "c10"}, dataRows))
+				_, err = writer.Close(ctx)
+				require.NoError(t, err)
+			})
+		}
+	}
 }
 
 // TestLogicalImportBatch tests that each INSERT statement is limited by both

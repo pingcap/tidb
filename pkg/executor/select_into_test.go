@@ -112,6 +112,33 @@ func TestSelectIntoOutfileTypes(t *testing.T) {
 `, outfile, t)
 }
 
+func TestSelectIntoOutfileBinaryCharset(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	for _, tc := range []struct {
+		charset, hex, fields, expected string
+	}{
+		{"gbk", "815C6EFF", "", "\\\x81\\\\n\xff\n"},
+		{"gb18030", "815C6EFF", "", "\\\x81\\\\n\xff\n"},
+		{"gbk", "81815C", "", "\x81\x81\\\\\n"},
+		{"gbk", "CCB100", "", "\xcc\xb1\\0\n"},
+		{"gbk", "8100", "", "\\\x81\\0\n"},
+		{"gb18030", "81308130", "", "\x81\x30\x81\x30\n"},
+		{"gb18030", "813081", "", "\\\x81\x30\\\x81\n"},
+		{"utf8mb4", "815C6EFF", "", "\x81\\\\n\xff\n"},
+		{"latin1", "815C6EFF", "", "\x81\\\\n\xff\n"},
+		{"gbk", "81", `FIELDS ENCLOSED BY '\\'`, "\\\x81\\\n"},
+		{"gbk", "81", `FIELDS TERMINATED BY '\\'`, "\x81\n"},
+	} {
+		t.Run(tc.charset+"/"+tc.hex, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec(fmt.Sprintf("SET character_set_client='%s'", tc.charset))
+			outfile := filepath.Join(t.TempDir(), "binary.csv")
+			tk.MustExec(fmt.Sprintf("SELECT x'%s' INTO OUTFILE %q %s", tc.hex, outfile, tc.fields))
+			cmpAndRm(tc.expected, outfile, t)
+		})
+	}
+}
+
 func TestSelectIntoOutfileVector(t *testing.T) {
 	enclosedFile := randomSelectFilePath("TestSelectIntoOutfileVectorEnclosed")
 	escapedFile := randomSelectFilePath("TestSelectIntoOutfileVectorEscaped")

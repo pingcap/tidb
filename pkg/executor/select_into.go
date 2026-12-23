@@ -26,9 +26,12 @@ import (
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/lightning/importdef"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/hack"
 )
 
 // SelectIntoExec represents a SelectInto executor.
@@ -46,6 +49,8 @@ type SelectIntoExec struct {
 	dstFile   *os.File
 	chk       *chunk.Chunk
 	started   bool
+	// Binary values need the client charset's multibyte escape rules on export.
+	binaryEscapeEncoding charset.Encoding
 }
 
 // Open implements the Executor Open interface.
@@ -67,6 +72,13 @@ func (s *SelectIntoExec) Open(ctx context.Context) error {
 	s.lineBuf = make([]byte, 0, 1024)
 	s.fieldBuf = make([]byte, 0, 64)
 	s.escapeBuf = make([]byte, 0, 64)
+	s.binaryEscapeEncoding = nil
+	if s.FieldsEscapedBy == `\` {
+		clientCharset, _ := s.Ctx().GetSessionVars().GetSystemVar(vardef.CharacterSetClient)
+		if clientCharset == charset.CharsetGBK || clientCharset == charset.CharsetGB18030 {
+			s.binaryEscapeEncoding = charset.FindEncoding(clientCharset)
+		}
+	}
 	return s.BaseExecutor.Open(ctx)
 }
 
@@ -92,14 +104,30 @@ func (*SelectIntoExec) considerEncloseOpt(et types.EvalType) bool {
 		et == types.ETJson || et == types.ETVectorFloat32
 }
 
-func (s *SelectIntoExec) escapeField(f []byte, enclosure string, escapeLineTerminator, doubleEnclosure bool) []byte {
+func (s *SelectIntoExec) escapeField(f []byte, enclosure string, escapeLineTerminator, doubleEnclosure bool, binaryEncoding charset.Encoding) []byte {
 	hasEscape := len(s.FieldsEscapedBy) > 0
 	if !hasEscape && !doubleEnclosure {
 		return f
 	}
 	s.escapeBuf = s.escapeBuf[:0]
-	for _, b := range f {
+	input := string(hack.String(f))
+	nextCharacter := 0
+	for i, b := range f {
 		escape := false
+		if binaryEncoding != nil && i == nextCharacter {
+			enc := binaryEncoding
+			if len(f)-i < 4 {
+				// GB18030's four-byte length check needs a complete prefix.
+				enc = charset.EncodingGBKImpl
+			}
+			size := enc.MbLen(input[i:])
+			nextCharacter = i + max(1, size)
+			// LOAD DATA recognizes complete multibyte characters before escapes.
+			// Escape the lead as well as a trailing backslash so the escaped tail
+			// cannot be mistaken for part of an unescaped character. Invalid leads
+			// also need protection from an escape inserted before the next byte.
+			escape = (size == 2 && f[i+1] == '\\') || (size == 0 && b >= 0x81 && b <= 0xfe)
+		}
 		switch {
 		case doubleEnclosure && b == enclosure[0]:
 			// LOAD DATA reads a doubled enclosure as one literal byte.
@@ -243,7 +271,12 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 						enclosure = ""
 					}
 				}
-				s.lineBuf = append(s.lineBuf, s.escapeField(s.fieldBuf, enclosure, escapeLineTerminator, doubleEnclosure)...)
+				var binaryEncoding charset.Encoding
+				if (types.IsBinaryStr(typeInfo) || isBit) &&
+					!(s.enclosed && enclosure == s.FieldsEscapedBy) && !(!s.enclosed && escapeIsTerminator) {
+					binaryEncoding = s.binaryEscapeEncoding
+				}
+				s.lineBuf = append(s.lineBuf, s.escapeField(s.fieldBuf, enclosure, escapeLineTerminator, doubleEnclosure, binaryEncoding)...)
 			} else {
 				s.lineBuf = append(s.lineBuf, s.fieldBuf...)
 			}
