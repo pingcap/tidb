@@ -866,6 +866,24 @@ fn test_distinct_builds_an_aggregation_grouping_by_the_select_list() {
 // ***** ONLY_FULL_GROUP_BY refusals match Go's error codes *****
 
 #[test]
+fn group_by_error_names_auxiliary_order_by_column() {
+    for (sql, column) in [
+        ("SELECT b FROM t GROUP BY b ORDER BY c", "test.t.c"),
+        ("SELECT b FROM t AS x GROUP BY b ORDER BY x.c", "test.x.c"),
+    ] {
+        let harness = Harness::new();
+        let mut builder = harness.builder();
+        builder.new_only_full_group_by_check = true;
+        let Err(error) = builder.build_select(&parse_select(sql)) else {
+            panic!("{sql} should have been refused");
+        };
+        let message = error.message();
+        assert!(message.contains("Expression #2 of SELECT list"), "{message}");
+        assert!(message.contains(column), "{message}");
+    }
+}
+
+#[test]
 fn test_only_full_group_by_refuses_an_ungrouped_column() {
     // Go 1055 `ErrFieldNotInGroupBy`.
     let message = build_err("SELECT b, c FROM t GROUP BY b");

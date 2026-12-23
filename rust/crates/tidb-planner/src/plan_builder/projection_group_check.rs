@@ -45,7 +45,8 @@ pub(super) fn check(
     let ungrouped = fds.group_by_cols.equals(&FastIntSet::new([0]));
     let closure = fds.closure_of_strict(&fds.group_by_cols);
     for (offset, expr) in projection.exprs.iter().take(fields.len()).enumerate() {
-        if ungrouped && order_by_range.is_some_and(|(from, to)| (from..to).contains(&offset)) {
+        let in_order_by = order_by_range.is_some_and(|(from, to)| (from..to).contains(&offset));
+        if ungrouped && in_order_by {
             continue;
         }
         let item = match expr {
@@ -86,7 +87,15 @@ pub(super) fn check(
                     .position(|c| c.unique_id == column.unique_id)
             })
             .and_then(|index| plan.output_names().get(index))
-            .map(|name| name.display_name())
+            // Auxiliary ORDER BY fields are hidden from the result, but
+            // Go uses their qualified names (including table aliases) here.
+            .map(|name| {
+                if in_order_by && name.hidden {
+                    tidb_datatype::FieldName::new(name.names.clone()).display_name()
+                } else {
+                    name.display_name()
+                }
+            })
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| column.orig_name.clone());
         return Err(if ungrouped {
