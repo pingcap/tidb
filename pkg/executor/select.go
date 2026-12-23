@@ -657,7 +657,9 @@ func init() {
 		if chk.NumRows() == 0 {
 			return nil, nil
 		}
-		row := chk.GetRow(0).GetDatumRow(exec.RetTypes(executor))
+		// Copy row 0 into an unpooled chunk before building Datums, since chk (or columns
+		// swapped into it by child executors) may be recycled by the session chunk allocator.
+		row := chk.GetRow(0).CopyConstruct().GetDatumRow(exec.RetTypes(executor))
 		return row, err
 	}
 }
