@@ -30,6 +30,13 @@ import (
 func PartitionPruning(ctx base.PlanContext, tbl table.PartitionedTable,
 	conds []expression.Expression, partitionNames []ast.CIStr,
 	columns []*expression.Column, names types.NameSlice) ([]int, error) {
+	// Use the same lossless-cast normalization as access-range construction,
+	// without modifying the caller's condition slice.
+	normalized := make([]expression.Expression, len(conds))
+	for i, cond := range conds {
+		normalized[i] = expression.EliminateNoPrecisionLossCast(ctx.GetExprCtx(), cond)
+	}
+	conds = normalized
 	s := rule.PartitionProcessor{}
 	pi := tbl.Meta().Partition
 	switch pi.Type {
