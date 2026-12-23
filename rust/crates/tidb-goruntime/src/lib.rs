@@ -29,6 +29,9 @@ pub mod go_pdqsort;
 pub mod worker_pool;
 pub mod wait_group;
 pub mod goroutine;
+// Asks the kernel for a larger descriptor table.
+#[allow(unsafe_code)]
+pub mod fd_table;
 // Maps memory and moves the program's code mapping.
 #[allow(unsafe_code)]
 pub mod huge_text;
