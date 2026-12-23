@@ -811,6 +811,13 @@ impl TableReaderExecutor {
             Some(owner) => Some(owner().map_err(|error| ExecError::Internal(error.into()))?),
             None => None,
         };
+        // Only buildKVReq combines partitions. Ordered partition merges
+        // and TiFlash send a separate scan or a partition-table request.
+        let dag = if self.store_type == tidb_kv::store_type::StoreType::TiKv && self.by_items.is_empty() {
+            dag.for_table_partitions(self.partitions.as_ref().map_or(1, Vec::len), statement.request.dist_sql_concurrency)
+        } else {
+            dag
+        };
         // Keep hints aligned with their ranges when building the envelope.
         let key_ranges = Arc::new(
             if !key_range_hints.is_empty() && key_range_hints.len() == key_ranges.len() {

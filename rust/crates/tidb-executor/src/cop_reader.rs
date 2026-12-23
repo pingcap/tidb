@@ -212,6 +212,7 @@ pub(crate) enum TableReadDag<'a> {
     /// Go `SetDAGRequestWithRowCountUpperBound`: the DAG over key ranges
     /// proven to return at most this many rows.
     WithRowCountUpperBound(Box<TableReadDag<'a>>, u64),
+    PartitionLimit(Box<TableReadDag<'a>>, u64),
 }
 
 impl From<tidb_proto::tipb::DagRequest> for TableReadDag<'_> {
@@ -227,6 +228,26 @@ impl<'a> From<std::borrow::Cow<'a, tidb_proto::tipb::DagRequest>> for TableReadD
 }
 
 impl TableReadDag<'_> {
+    /// Go buildKVReq calls SetPartitionKeyRanges before SetDAGRequest
+    /// and caps concurrency in SetFromSessionVars. Our table reader flattens
+    /// the ranges and applies session defaults first. Keep the count local
+    /// to this request, since a prepared DAG can be reused after pruning.
+    pub(crate) fn for_table_partitions(self, count: usize, cap: u64) -> Self {
+        if count <= 1 {
+            return self;
+        }
+        let small = match &self {
+            Self::Protobuf(dag) => tidb_distsql::scan_limit_with_minimal_concurrency(dag).is_some(),
+            Self::Prepared(dag) => dag.envelope.executors.len() == 2 && dag.envelope.small_limit_concurrency().is_some(),
+            _ => false,
+        };
+        if small {
+            Self::PartitionLimit(Box::new(self), (count as u64).min(cap.max(1)))
+        } else {
+            self
+        }
+    }
+
     /// Go `SetDAGRequestWithRowCountUpperBound` in place of `SetDAGRequest`
     /// when `bound` is set.
     pub(crate) fn with_row_count_upper_bound(self, bound: Option<u64>) -> Self {
@@ -244,6 +265,10 @@ impl TableReadDag<'_> {
             Self::Prepared(dag) => {
                 builder.set_dag_request_bytes(&dag.envelope, dag.data.clone());
             }
+            Self::PartitionLimit(dag, concurrency) => {
+                dag.attach(builder);
+                builder.set_concurrency(concurrency);
+            }
             Self::WithRowCountUpperBound(dag, bound) => match *dag {
                 Self::Protobuf(dag) => {
                     builder.set_dag_request_bytes_with_row_count_upper_bound(
@@ -255,7 +280,7 @@ impl TableReadDag<'_> {
                 Self::Prepared(dag) => {
                     builder.set_dag_request_bytes_with_row_count_upper_bound(&dag.envelope, dag.data.clone(), bound);
                 }
-                Self::WithRowCountUpperBound(..) => unreachable!("a row count bound is set once"),
+                Self::WithRowCountUpperBound(..) | Self::PartitionLimit(..) => unreachable!("a scan has one concurrency bound"),
             },
         }
     }
@@ -635,6 +660,37 @@ mod tests {
         );
         let _ = open_table_read(&client, &statement, read);
         assert_eq!(*client.0.lock().unwrap(), [(4_194_304, tidb_tiflash::ReplicaRead::ClosestReplicas)]);
+    }
+
+    /// Go TestIssue54969: a combined Scan -> Limit request uses the
+    /// number of selected partitions, capped by the session setting.
+    #[test]
+    fn small_limit_uses_the_selected_partition_count() {
+        use tidb_proto::tipb::{DagRequest, ExecType};
+        for (limit, partitions, cap, expected) in [
+            (100, 7, 15, 7),
+            (100, 7, 3, 3),
+            (100, 2, 15, 2),
+            (100, 1, 15, 1),
+            (100_000, 7, 15, 15),
+        ] {
+            let dag = DagRequest {
+                executors: vec![
+                    crate::dag_request::go_executor(ExecType::TypeTableScan),
+                    crate::dag_request::limit_to_pb(limit),
+                ],
+                ..Default::default()
+            };
+            let prepared = PreparedTableReadDag::new(&dag).unwrap();
+            for read in [TableReadDag::Prepared(&prepared), dag.into()] {
+                let mut builder = RequestBuilder::new();
+                builder.set_start_ts(7).set_concurrency(cap).set_non_partitioned_key_ranges(vec![]);
+                read.for_table_partitions(partitions, cap).attach(&mut builder);
+                let request = builder.build().unwrap();
+                assert_eq!(request.concurrency, expected);
+                assert_eq!(request.data.as_ref().unwrap(), &prepared.data);
+            }
+        }
     }
 
     #[test]
