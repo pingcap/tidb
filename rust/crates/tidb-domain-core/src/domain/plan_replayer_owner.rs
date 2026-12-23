@@ -176,6 +176,9 @@ impl PlanReplayerRuntime {
     /// Go `SetupPlanReplayerHandle` + `StartPlanReplayerHandle` +
     /// `SetupDumpFileGCChecker` + `DumpFileGcCheckerLoop`.
     pub(super) fn start(domain: &Arc<Domain>, dumper: SharedDumper) -> Self {
+        // Its threads read their keyspace's variables and external storage.
+        let _keyspace = tidb_vardef::snapshot::enter(domain.vardef());
+        let in_keyspace = tidb_vardef::snapshot::inherit::<Box<dyn FnOnce() + Send>, ()>;
         let sql = PooledSql(domain.advanced_sys_session_pool());
         let handle = Arc::new(PlanReplayerHandle::new(PlanReplayerTaskCollectorHandle::new(sql.clone()), 16));
         let stop = Arc::new(UsageWorkerStop {
@@ -189,7 +192,7 @@ impl PlanReplayerRuntime {
             let stop = Arc::clone(&stop);
             threads.push(
                 tidb_worker_stack::sql_worker_thread("plan-replayer-collect")
-                    .spawn(move || {
+                    .spawn(in_keyspace(Box::new(move || {
                         while !stop.wait(PLAN_REPLAYER_HANDLE_LEASE) {
                             if let Err(error) = handle.collector.collect_plan_replayer_task() {
                                 tidb_logutil::bg_logger().warn(
@@ -198,7 +201,7 @@ impl PlanReplayerRuntime {
                                 );
                             }
                         }
-                    })
+                    })))
                     .expect("plan replayer collector spawns"),
             );
         }
@@ -215,7 +218,7 @@ impl PlanReplayerRuntime {
                     PlanReplayerTaskDumpWorker::new(sql.clone(), dumper.clone(), handle.dump_handle.get_task_status());
                 threads.push(
                     tidb_worker_stack::sql_worker_thread(format!("plan-replayer-dump-{index}"))
-                        .spawn(move || loop {
+                        .spawn(in_keyspace(Box::new(move || loop {
                             if *stop.stopped.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
                                 return;
                             }
@@ -230,7 +233,7 @@ impl PlanReplayerRuntime {
                                 Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => {}
                                 Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected) => return,
                             }
-                        })
+                        })))
                         .expect("plan replayer dump worker spawns"),
                 );
             }
@@ -257,12 +260,12 @@ impl PlanReplayerRuntime {
             if !lease.is_zero() {
                 threads.push(
                     tidb_worker_stack::sql_worker_thread("dump-file-gc")
-                        .spawn(move || {
+                        .spawn(in_keyspace(Box::new(move || {
                             while !stop.wait(lease) {
                                 let retention = chrono::Duration::nanoseconds(tidb_vardef::plan_replayer_file_retention_time());
                                 checker.gc_dump_files(&storage, chrono::Utc::now(), retention, chrono::Duration::days(7));
                             }
-                        })
+                        })))
                         .expect("dump file gc checker spawns"),
                 );
             }

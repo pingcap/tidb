@@ -771,7 +771,7 @@ operator listener exists, Op means node config.
 | MV service, workload repository, runaway, RU writer, telemetry | RT | — | Isolated per domain. | `keyspace_runtime.rs` | — |
 | IMPORT INTO | TS + SYSTEM storage (DXF) | SQL | Isolated: import store per runtime, job table in the tenant's storage, tasks in SYSTEM under the keyspace's name. The data source brings its own credentials (§7). Refused (1235): sources on the server's disk or with the server's cloud identity, and `tidb_enable_dist_task = OFF`, whose tasks only this node could run. | `tidb-dxf-importinto/src/lib.rs`; `tidb-executor/src/tenant_storage.rs` | — |
 | BACKUP and RESTORE | TS + RT | SQL | Isolated: each runtime has its own job queue, one running job and node (store, domain, sessions). A tenant's RESTORE changes neither the process configuration nor TiKV's import mode, and pauses PD's schedulers only on the key range it writes. The storage brings its own credentials (§7). BR's summary log line is the process's: jobs that run at once share its counters. | `tidb-executor/src/brie/keyspace.rs`; `tidb-br/src/task/restore.rs` (`shares_cluster`) | — |
-| PLAN REPLAYER, external storage | P | — | Shared; refused in multi-keyspace mode. | `tidb-executor/src/plan_replayer.rs` | 3f |
+| PLAN REPLAYER, external storage | RT | — | Isolated: each runtime opens its own storage, the directory or cloud prefix that ends in its keyspace's name, and its dump and capture workers run in its scope. A dump leaves the server's configuration out. The status port's download route has no tenant: the file's random name is the ticket. | `tidb-planner-extstore/src/keyspaces.rs` | — |
 | INFORMATION_SCHEMA, PERFORMANCE_SCHEMA, SYS | RT + P | — | Isolated (§6.8): table definitions, catalog rows, processlist, `TIDB_TRX` and index usage are per runtime; the process-wide diagnostics are keyed by keyspace or filtered to the session's; `CLUSTER_*` tables read this node only; `ATTRIBUTES` lists the session keyspace's label rules. Refused (1235): `CLUSTER_LOG`, the profile tables. Empty: `CLIENT_ERRORS_SUMMARY_*`, `MEMORY_USAGE_OPS_HISTORY`. | `tidb-executor/src/memtable_reader.rs` (`ViewerState::keyspace`) | Rest: §6.8 |
 | METRICS_SCHEMA | P | — | Refused (1235) in multi-keyspace mode, and with it the metric-backed summaries and inspections: `PROMETHEUS_STATE` belongs to the last-opened runtime, and metrics carry no keyspace label. | `tidb-executor/src/driver/physical_builder.rs` (metric scan) | Metrics labels (§5.5); not done in 3b |
 | Instance plan cache, stats, binding and schema caches | RT | Cfg (limits) | Isolated, but each runtime gets the full process quota, so memory grows with the number of tenants. | `tidb-session/src/domain/cluster_session_node/node_services.rs:37` | Phase 5 |
@@ -1800,6 +1800,16 @@ sessions and DDL steps enter. Code below the session tiers looks the service
 up there; a thread without a scope, or one whose runtime retired, gets an
 error. Serial tests: `two_keyspaces_keep_their_own_import_jobs`,
 `two_keyspaces_run_ddl_with_colliding_ids_at_once`.
+
+**TiCDC changefeeds.** TiCDC is a process of its own, whose changefeeds each
+belong to one keyspace and read that keyspace's data from storage. The server
+only has to find them: IMPORT INTO and RESTORE stop while a changefeed would
+miss their rows. TiCDC keeps them in the cluster's etcd without a keyspace
+prefix (`/tidb/cdc/<cluster>/<keyspace>/changefeed/…`), so a tenant's own client
+finds none and the cluster's client finds every tenant's. The check reads
+through `tidb-cdcutil/src/keyspace_etcd.rs`, which shows the statement's
+keyspace's changefeeds only. Go's NextGen server reads under the tenant's prefix
+and finds none. Test: `a_keyspace_sees_its_own_changefeeds_only`.
 
 ## 7. Isolation and security
 

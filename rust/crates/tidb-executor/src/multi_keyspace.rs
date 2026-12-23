@@ -16,11 +16,7 @@
 //! keyspace (`rust/docs/design/2026-11-24-multi-keyspace-server.md`, §10
 //! phase 2, "unsupported operations are rejected").
 //!
-//! PLAN REPLAYER reaches a process-wide singleton that belongs to whichever
-//! keyspace installed it last: the global external storage (phase 3f moves
-//! it into each keyspace runtime, as it did with IMPORT INTO's store, the
-//! DXF task managers and the BRIE node and jobs). It checks here first.
-//! So do the DDL statements whose effect PD keeps by bare object IDs
+//! They check here first: the DDL whose effect PD keeps by bare object IDs
 //! (TiFlash replicas, FLASHBACK CLUSTER's schedule limits) or that live in
 //! the AutoID service (`AUTO_ID_CACHE=1`), and the statements that read or
 //! change PD's cluster-wide schedulers and affinity groups by keyspace-less

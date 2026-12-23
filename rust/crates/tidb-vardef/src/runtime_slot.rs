@@ -88,6 +88,14 @@ impl<T: ?Sized + 'static> RuntimeSlot<T> {
         let entry = live.get(&key(&scope))?.upgrade()?;
         Some(Arc::clone(&entry.service))
     }
+
+    /// The services of every open runtime, for a caller that acts for the
+    /// process (the status port).
+    #[must_use]
+    pub fn all(&self) -> Vec<Arc<T>> {
+        let live = self.live.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        live.values().filter_map(Weak::upgrade).map(|entry| Arc::clone(&entry.service)).collect()
+    }
 }
 
 impl<T: ?Sized + 'static> Default for RuntimeSlot<T> {
@@ -124,6 +132,7 @@ mod tests {
         let second = SLOT.bind(b.clone(), "b".into()).unwrap();
         assert_eq!(current(), None);
         assert!(SLOT.bind(a.clone(), "again".into()).is_err());
+        assert_eq!(SLOT.all().len(), 2);
 
         let _a = snapshot::enter(a.clone());
         assert_eq!(current().as_deref(), Some("a"));

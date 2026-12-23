@@ -11,6 +11,7 @@ pub struct MockTenant {
     // Before the store: a runtime retires its services first.
     _import_store: Option<tidb_vardef::runtime_slot::Bound<dyn tidb_dxf_importinto::ImportStore>>,
     _managers: tidb_dxf_storage::KeyspaceManagers,
+    _ext_storage: tidb_vardef::runtime_slot::Bound<tidb_planner_extstore::keyspaces::KeyspaceStorage>,
     store: Arc<MockStoreDomain>,
 }
 
@@ -24,8 +25,8 @@ impl std::ops::Deref for MockTenant {
 
 impl MockTenant {
     /// Keyspace `keyspace` with its own scope (`VardefSnapshot`), its DXF
-    /// task managers over its own store and `system`'s, and
-    /// `import_store`.
+    /// task managers over its own store and `system`'s, its external
+    /// storage, and `import_store`.
     ///
     /// # Errors
     ///
@@ -45,8 +46,9 @@ impl MockTenant {
         let scope = store.stack.factory.vardef();
         let managers = tidb_dxf_storage::KeyspaceManagers::bind(scope.clone(), manager(&store), manager(system))
             .map_err(|error| error.to_string())?;
+        let ext_storage = tidb_planner_extstore::keyspaces::bind_keyspace_storage(scope.clone(), keyspace)?;
         let import_store = import_store.map(|own| tidb_dxf_importinto::bind_import_store(scope, own)).transpose()?;
-        Ok(Self { _import_store: import_store, _managers: managers, store })
+        Ok(Self { _import_store: import_store, _managers: managers, _ext_storage: ext_storage, store })
     }
 
     /// The scope this keyspace's statements enter.

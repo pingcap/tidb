@@ -189,6 +189,10 @@ impl KeyspaceRuntime {
             let bound = tidb_dxf_importinto::bind_import_store(stack.factory.vardef(), import_store)
                 .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
             stack.workers.push(Box::new(bound));
+            let keyspace = authority.tikv_store().get_keyspace();
+            let storage = tidb_planner_extstore::keyspaces::bind_keyspace_storage(stack.factory.vardef(), &keyspace)
+                .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+            stack.workers.push(Box::new(storage));
             crate::cluster_boot::bind_brie_node(&mut stack, &authority)?;
         } else {
             tidb_dxf_importinto::set_import_store(Some(import_store));
