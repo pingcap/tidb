@@ -600,12 +600,13 @@ func TestRequestVerificationNoActiveRolesFastPath(t *testing.T) {
 	root := testkit.NewTestKit(t, store)
 	root.MustExec(`CREATE DATABASE IF NOT EXISTS db_fast`)
 	root.MustExec(`CREATE TABLE db_fast.t1 (id INT PRIMARY KEY, c INT)`)
-	root.MustExec(`CREATE USER 'u_global'@'%', 'u_db'@'%', 'u_tbl'@'%', 'u_col'@'%'`)
+	root.MustExec(`CREATE USER 'u_global'@'%', 'u_db'@'%', 'u_tbl'@'%', 'u_col'@'%', 'u_wild'@'%'`)
 	root.MustExec(`GRANT SELECT ON *.* TO 'u_global'@'%'`)
 	root.MustExec("GRANT SELECT ON `db\\_fa%`.* TO 'u_db'@'%'")
 	root.MustExec(`GRANT SELECT ON db_fast.t1 TO 'u_tbl'@'%'`)
 	root.MustExec(`GRANT SELECT (c) ON db_fast.t1 TO 'u_col'@'%'`)
 	root.MustExec(`GRANT BACKUP_ADMIN ON *.* TO 'u_tbl'@'%'`)
+	root.MustExec("GRANT SELECT ON `_`.* TO 'u_wild'@'%'")
 
 	for _, tc := range []struct {
 		user, col string
@@ -631,4 +632,11 @@ func TestRequestVerificationNoActiveRolesFastPath(t *testing.T) {
 			_ = pm.HasExplicitlyGrantedDynamicPrivilege(nil, "BACKUP_ADMIN", false)
 		}), tc.user)
 	}
+
+	// Preserve non-ASCII upper-case wildcard matching (e.g. U+0131 'ı' -> 'I' matches '_').
+	wildTk := testkit.NewTestKit(t, store)
+	require.NoError(t, wildTk.Session().Auth(&auth.UserIdentity{Username: "u_wild", Hostname: "%"}, nil, nil, nil))
+	wildPM := privilege.GetPrivilegeManager(wildTk.Session())
+	require.True(t, wildPM.RequestVerification(nil, "\u0131", "t1", "", mysql.SelectPriv))
+	require.False(t, wildPM.RequestVerification(nil, "ab", "t1", "", mysql.SelectPriv))
 }

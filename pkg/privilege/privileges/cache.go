@@ -1216,7 +1216,7 @@ func (p *MySQLPrivilege) decodeDBTableRow(userList map[string]struct{}) func(chu
 			switch {
 			case f.ColumnAsName.L == "db":
 				value.DB = strings.Clone(row.GetString(i))
-				value.dbPatChars, value.dbPatTypes = stringutil.CompilePatternBinary(strings.ToLower(value.DB), '\\')
+				value.dbPatChars, value.dbPatTypes = stringutil.CompilePatternBinary(strings.ToUpper(value.DB), '\\')
 			case f.Column.GetType() == mysql.TypeEnum:
 				if row.GetEnum(i).String() != "Y" {
 					continue
@@ -1423,8 +1423,28 @@ func (record *baseRecord) fullyMatch(user, host string) bool {
 }
 
 func (record *dbRecord) match(user, host, db string) bool {
-	return record.baseRecord.match(user, host) &&
-		patternMatch(strings.ToLower(db), record.dbPatChars, record.dbPatTypes)
+	if !record.baseRecord.match(user, host) {
+		return false
+	}
+	if len(db) <= 64 {
+		var buf [64]byte
+		ascii := true
+		for i := range len(db) {
+			c := db[i]
+			if c >= 0x80 {
+				ascii = false
+				break
+			}
+			if c >= 'a' && c <= 'z' {
+				c -= 'a' - 'A'
+			}
+			buf[i] = c
+		}
+		if ascii {
+			return patternMatch(string(hack.String(buf[:len(db)])), record.dbPatChars, record.dbPatTypes)
+		}
+	}
+	return patternMatch(strings.ToUpper(db), record.dbPatChars, record.dbPatTypes)
 }
 
 func (record *tablesPrivRecord) match(user, host, db, table string) bool {
