@@ -1028,6 +1028,8 @@ func TestGeometryBinaryBoundary(t *testing.T) {
 	}
 	tk.MustQuery("SELECT id FROM g WHERE g IN (SELECT g FROM g2) ORDER BY id").Check(testkit.Rows("1", "4", "5"))
 	tk.MustQuery("SELECT id FROM g2 WHERE g = (SELECT g FROM g WHERE id = 1) ORDER BY id").Check(testkit.Rows("3"))
+	tk.MustQuery("SELECT id, g = ALL (SELECT g FROM g2 WHERE id IN (1, 4)), g <> ANY (SELECT g FROM g2 WHERE id IN (1, 4)) FROM g2 WHERE id IN (1, 3) ORDER BY id").Check(
+		testkit.Rows("1 1 0", "3 0 1"))
 	require.Equal(t, []string{"<nil>", storedPoint0, storedLine0, storedPoint4326},
 		geometryRows(tk, "SELECT g FROM g UNION SELECT g FROM g2 ORDER BY g"))
 	tk.MustExec("INSERT INTO g2 (id, g) SELECT id + 10, g FROM g2 WHERE g IS NOT NULL UNION ALL SELECT id + 20, g FROM g WHERE id = 1")
