@@ -18,7 +18,7 @@ use tidb_stmtctx::ProcessPlanInfo;
 use tidb_kv::keys_read::KeysReadBudget;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use tidb_goruntime::sync::Mutex;
 
@@ -532,83 +532,6 @@ pub trait TiFlashClusterInfo: Send + Sync {
 /// context. Changing a cloned context detaches only its configuration;
 /// statement effects (warnings, memory, locks and counters) retain their
 /// existing shared owners.
-/// Go `stmtctx.ReferenceCountIsFrozen`: indicates the current `StmtCtx` is
-/// resetting and refuses concurrent observer access.
-pub const REFERENCE_COUNT_IS_FROZEN: i32 = -1;
-/// Go `stmtctx.ReferenceCountNoReference`: indicates the current `StmtCtx` has
-/// no active external observers.
-pub const REFERENCE_COUNT_NO_REFERENCE: i32 = 0;
-
-/// Go `stmtctx.ReferenceCount` (`pkg/sessionctx/stmtctx/stmtctx.go:95-127`):
-/// coordinates `SessionVars.InitStatementContext`'s reuse freeze with external
-/// readers such as `SHOW PROCESSLIST` or `EXPLAIN FOR CONNECTION`.
-#[derive(Debug, Default)]
-pub struct ReferenceCount(AtomicI32);
-
-impl ReferenceCount {
-    /// Increments the active reader count unless frozen (Go `ReferenceCount.TryIncrease`): increments the observer reference count
-    /// unless the statement context is currently frozen for reset.
-    pub fn try_increase(&self) -> bool {
-        let mut ref_cnt = self.0.load(Ordering::Acquire);
-        while ref_cnt != REFERENCE_COUNT_IS_FROZEN {
-            match self.0.compare_exchange_weak(
-                ref_cnt,
-                ref_cnt + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => ref_cnt = actual,
-            }
-        }
-        false
-    }
-
-    /// Decrements the active reader count (Go `ReferenceCount.Decrease`): releases one observer reference.
-    pub fn decrease(&self) {
-        let mut ref_cnt = self.0.load(Ordering::Acquire);
-        loop {
-            match self.0.compare_exchange_weak(
-                ref_cnt,
-                ref_cnt - 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return,
-                Err(actual) => ref_cnt = actual,
-            }
-        }
-    }
-
-    /// Go `ReferenceCount.TryFreeze`: transitions `0 -> -1` before resetting a
-    /// cached statement context slot.
-    pub fn try_freeze(&self) -> bool {
-        self.0.load(Ordering::Acquire) == REFERENCE_COUNT_NO_REFERENCE
-            && self
-                .0
-                .compare_exchange(
-                    REFERENCE_COUNT_NO_REFERENCE,
-                    REFERENCE_COUNT_IS_FROZEN,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-    }
-
-    /// Go `ReferenceCount.UnFreeze`: clears the freeze after reset completes.
-    pub fn unfreeze(&self) {
-        self.0.store(REFERENCE_COUNT_NO_REFERENCE, Ordering::Release);
-    }
-}
-
-struct FreezeGuard<'a>(&'a ReferenceCount);
-
-impl Drop for FreezeGuard<'_> {
-    fn drop(&mut self) {
-        self.0.unfreeze();
-    }
-}
-
 /// How many free contexts a session keeps: Go's `cachedStmtCtx[2]`, one for
 /// the running statement while the process list holds the previous one's.
 const FREE_STMT_CTXS: usize = 2;
@@ -637,7 +560,6 @@ impl Default for CachedStmtCtxSlots {
 
 #[derive(Default)]
 struct CachedStmtCtxPool {
-    ref_count: ReferenceCount,
     slots: Mutex<CachedStmtCtxSlots>,
     /// Go `StmtCtx.RuntimeStatsColl`: the collection the current (or last)
     /// statement took.
@@ -661,6 +583,8 @@ impl CachedStmtCtxPool {
 
 /// Per-session `StmtContext` cache: Go's `SessionVars.cachedStmtCtx[2]` and
 /// `SessionVars.RefCountOfStmtCtx` (`pkg/sessionctx/variable/session.go:2076-2091`).
+/// Go's count keeps a statement from resetting a context a reader looks at;
+/// here the reader's own handle does.
 ///
 /// Go alternates between its two, so that the process list can still read the
 /// previous statement's. Here whoever reads a context holds it, so a
@@ -714,13 +638,6 @@ impl CachedStmtCtx {
         coll
     }
 
-    /// Go `SessionVars.RefCountOfStmtCtx`, allowing observers to block reuse
-    /// reset while inspecting the active statement context.
-    #[must_use]
-    pub fn ref_count(&self) -> &ReferenceCount {
-        &self.pool.ref_count
-    }
-
     /// Initializes the statement memory and disk trackers backed by the two
     /// `cachedStmtCtx[2]` slots (Go `StatementContext.InitMemTracker` and
     /// `InitDiskTracker`, `pkg/sessionctx/stmtctx/stmtctx.go:428-434, 1078-1088`).
@@ -729,22 +646,13 @@ impl CachedStmtCtx {
     /// observing the preceding statement's tracker while the next statement
     /// re-initializes the other slot in place via [`tidb_memory::Tracker::init_in_place`].
     /// Falls back to fresh [`tidb_memory::Tracker::new`] allocations whenever
-    /// `RefCountOfStmtCtx.TryFreeze()` fails or any observer/cursor/child still
-    /// holds a reference to that slot's tracker.
+    /// any observer/cursor/child still holds a reference to that slot's tracker.
     #[must_use]
     pub fn init_statement_trackers(
         &self,
         label: i64,
         bytes_limit: i64,
     ) -> (Arc<tidb_memory::Tracker>, Arc<tidb_memory::Tracker>) {
-        if !self.pool.ref_count.try_freeze() {
-            return (
-                tidb_memory::Tracker::new(label, bytes_limit),
-                tidb_memory::Tracker::new(label, bytes_limit),
-            );
-        }
-        let _freeze = FreezeGuard(&self.pool.ref_count);
-
         let mut slots = self
             .pool
             .slots
@@ -773,8 +681,7 @@ impl CachedStmtCtx {
 
     /// Acquires a query `StmtContext` from the session's cache
     /// (Go `SessionVars.InitStatementContext`), falling back to a fresh
-    /// allocation when `RefCountOfStmtCtx.TryFreeze()` fails or the target slot
-    /// is still held by an earlier statement.
+    /// allocation when every kept context is still held by an earlier statement.
     #[must_use]
     pub fn acquire_for_query(
         &self,
@@ -843,23 +750,7 @@ impl CachedStmtCtx {
         memory: StatementMemory,
         mut session: StmtContextSessionState,
     ) -> StmtContext {
-        let handles = StatementHandles::of_session(&mut session);
-        if !self.pool.ref_count.try_freeze() {
-            return Self::build_fresh(
-                division_by_zero,
-                truncate,
-                strict,
-                ignore_err,
-                strict_sql_mode,
-                statement_class,
-                memory,
-                session,
-                RecycleTarget(None),
-                handles,
-            );
-        }
-        let _freeze = FreezeGuard(&self.pool.ref_count);
-
+        let handles = session.statement_handles.take().map(Arc::new);
         let recycled = self
             .pool
             .slots
@@ -1311,27 +1202,20 @@ pub struct StmtContext(Arc<StmtContextData>, Option<Arc<StatementHandles>>);
 /// them ([`StmtContext::for_deferred_rendering`]), so the session resets
 /// them in place for its next statement.
 #[derive(Clone, Default)]
-struct StatementHandles {
+pub struct StatementHandles {
     /// The session-owned publication cell for the plan-derived fields Go
     /// stores on `ProcessInfo`. The lazy plan sources the cell keeps hold a
     /// context without it, so neither owns the other.
-    process_plan_info: Option<Arc<Mutex<ProcessPlanInfo>>>,
+    pub process_plan_info: Option<Arc<Mutex<ProcessPlanInfo>>>,
     /// The session's observation of this statement ([`StatementHooks`]).
-    statement_hooks: Option<Arc<dyn StatementHooks>>,
+    pub statement_hooks: Option<Arc<dyn StatementHooks>>,
     /// Go `StmtCtx.ExecDetails`/`RuntimeStatsColl` as the consumer of every
     /// coprocessor response this statement reads; `None` unless the
     /// statement collects execution info.
-    cop_response_sink: Option<Arc<dyn tidb_distsql::select_response::CopResponseSink>>,
+    pub cop_response_sink: Option<Arc<dyn tidb_distsql::select_response::CopResponseSink>>,
     /// Go `session.PrepareTSFuture`'s session half; `None` is a context with
     /// no session transaction.
-    session_txn_future: Option<Arc<dyn SessionTxnFuture>>,
-}
-
-impl StatementHandles {
-    fn of_session(session: &mut StmtContextSessionState) -> Option<Arc<Self>> {
-        let session_txn_future = Some(session.session_txn_future.take()?);
-        Some(Arc::new(Self { session_txn_future, ..Self::default() }))
-    }
+    pub session_txn_future: Option<Arc<dyn SessionTxnFuture>>,
 }
 
 impl StmtContext {
@@ -1695,9 +1579,9 @@ pub struct StmtContextSessionState {
     /// statement locks nothing (no metadata-lock gate, or Go's autocommit
     /// read-only exemption).
     pub mdl_related_table: Option<MdlRelatedTableRecorder>,
-    /// Go `session.PrepareTSFuture`'s session half; `None` is a context with
-    /// no session transaction.
-    pub session_txn_future: Option<Arc<dyn SessionTxnFuture>>,
+    /// The handles into the session's observation of the statement; `None`
+    /// is a context no session observes.
+    pub statement_handles: Option<StatementHandles>,
     /// Go `TableLockReadContext`: the table locks this session holds, which
     /// a foreign-key cascade's `CheckTableLock` reads; `None` with table
     /// locks disabled (`enable-table-lock`).
@@ -1778,7 +1662,7 @@ impl Default for StmtContextSessionState {
             view_definer_privilege: None,
             session_privilege: None,
             mdl_related_table: None,
-            session_txn_future: None,
+            statement_handles: None,
             locked_tables: None,
             ddl_sql_mode: tidb_mysql::get_sql_mode(tidb_mysql::DefaultSQLMode)
                 .map_or(0, |mode| mode.0),
@@ -5202,7 +5086,7 @@ impl StmtContext {
         memory: StatementMemory,
         mut session: StmtContextSessionState,
     ) -> Self {
-        let handles = StatementHandles::of_session(&mut session);
+        let handles = session.statement_handles.take().map(Arc::new);
         Self(
             Arc::new(StmtContext::build_data(
                 ReusableStmtCells::new(),
@@ -7211,18 +7095,9 @@ impl StmtContext {
         self
     }
 
-    /// Installs the session's observation of this statement.
-    #[must_use]
-    pub fn with_statement_hooks(mut self, hooks: Option<Arc<dyn StatementHooks>>) -> Self {
-        if hooks.is_some() || self.1.is_some() {
-            self.handles_mut().statement_hooks = hooks;
-        }
-        self
-    }
-
     /// Installs the current session's process-plan publication cell.
-    #[must_use]
-    pub fn with_process_plan_info_sink(mut self, sink: Arc<Mutex<ProcessPlanInfo>>) -> Self {
+    #[cfg(test)]
+    fn with_process_plan_info_sink(mut self, sink: Arc<Mutex<ProcessPlanInfo>>) -> Self {
         self.handles_mut().process_plan_info = Some(sink);
         self
     }
@@ -10289,7 +10164,7 @@ mod tests {
     }
 
     #[test]
-    fn cached_stmt_ctx_falls_back_when_reference_count_held_or_slot_in_use() {
+    fn cached_stmt_ctx_falls_back_when_a_context_is_in_use() {
         let cache = CachedStmtCtx::new();
 
         let c0 = cache.acquire_for_query(StatementMemory::default(), StmtContextSessionState::default());
@@ -10298,16 +10173,6 @@ mod tests {
         let ptr1 = Arc::as_ptr(&c1.0);
         drop(c1);
         drop(c0);
-
-        assert!(cache.ref_count().try_increase());
-        let observed = cache.acquire_for_query(
-            StatementMemory::default(),
-            StmtContextSessionState::default(),
-        );
-        assert_ne!(Arc::as_ptr(&observed.0), ptr0);
-        assert_ne!(Arc::as_ptr(&observed.0), ptr1);
-        cache.ref_count().decrease();
-        drop(observed);
 
         let live0 = cache.acquire_for_query(StatementMemory::default(), StmtContextSessionState::default());
         assert_eq!(Arc::as_ptr(&live0.0), ptr0);
@@ -10417,13 +10282,6 @@ mod tests {
         drop(disk2);
         drop(mem4);
         drop(disk4);
-
-        // Frozen ref_count falls back to fresh allocations without mutating slots.
-        assert!(cache.ref_count().try_increase());
-        let (mem_obs, disk_obs) = cache.init_statement_trackers(tidb_memory::LABEL_FOR_SQL_TEXT, -1);
-        assert_ne!(Arc::as_ptr(&mem_obs), ptr_mem1);
-        assert_ne!(Arc::as_ptr(&disk_obs), ptr_disk1);
-        cache.ref_count().decrease();
     }
 }
 

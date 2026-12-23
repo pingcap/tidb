@@ -2006,7 +2006,12 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             view_definer_privilege: privilege_checks.view_definer,
             session_privilege: privilege_checks.session,
             mdl_related_table: self.mdl_related_table_recorder(),
-            session_txn_future: self.session_txn_future(),
+            statement_handles: Some(tidb_sessionctx::StatementHandles {
+                process_plan_info: Some(Arc::clone(self.process_plan_info_ref())),
+                statement_hooks: self.statement_hooks(),
+                cop_response_sink,
+                session_txn_future: self.session_txn_future(),
+            }),
             locked_tables: self.locked_tables(),
             ddl_sql_mode: sql_mode.0,
         };
@@ -2142,10 +2147,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 self.read_latest_index_schema(&mut |schema| {
                     let _ = ctx.with_latest_schema(schema);
                 });
-            })
-            .with_process_plan_info_sink(Arc::clone(self.process_plan_info_ref()))
-            .with_statement_hooks(self.statement_hooks())
-            .with_cop_response_sink(cop_response_sink);
+            });
         // Go `ResetContextOfStmt`'s `default` branch for a `DoStmt`,
         // which Rust runs as a projection query:
         // `WithIgnoreTruncateErr(true)`, so a truncation in its
