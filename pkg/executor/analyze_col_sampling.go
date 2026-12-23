@@ -145,7 +145,16 @@ func (e *AnalyzeColumnsExec) markPartialIndexSamples(samples statistics.Weighted
 			continue
 		}
 		if schema == nil {
-			schema = expression.NewSchema(e.schemaForVirtualColEval.Columns[:len(e.colsInfo)]...)
+			// A sample row holds the analyzed columns only, in the order of e.colsInfo, while the
+			// columns of the schema keep the index they have among all the columns of the table.
+			// Evaluate on copies that point at the sample positions.
+			evalCols := make([]*expression.Column, 0, len(e.colsInfo))
+			for pos, col := range e.schemaForVirtualColEval.Columns[:len(e.colsInfo)] {
+				evalCol := *col
+				evalCol.Index = pos
+				evalCols = append(evalCols, &evalCol)
+			}
+			schema = expression.NewSchema(evalCols...)
 			names = make(types.NameSlice, 0, len(e.colsInfo))
 			for _, col := range e.colsInfo {
 				names = append(names, &types.FieldName{ColName: col.Name})
@@ -860,7 +869,7 @@ workLoop:
 				// must not take part in its statistics: they would fill the histogram
 				// with keys the index does not have.
 				inIndex := e.partialIndexSamples[task.slicePos-colLen]
-				sampleInIndexCnt := 0
+				sampleInIndexCnt, sampleNullKeyCnt := 0, 0
 			indexSampleCollectLoop:
 				for i, row := range task.rootRowCollector.Base().Samples {
 					if inIndex != nil {
@@ -870,6 +879,7 @@ workLoop:
 						sampleInIndexCnt++
 					}
 					if len(idx.Columns) == 1 && row.Columns[idx.Columns[0].Offset].IsNull() {
+						sampleNullKeyCnt++
 						continue
 					}
 					b := make([]byte, 0, 8)
@@ -918,9 +928,20 @@ workLoop:
 					// The rows of the index are the share of the table that the samples
 					// show the condition accepts. NullCount comes from a scan of the index,
 					// so it already counts the rows of the index only and is not scaled.
-					// The share is an estimate, so the difference may fall below zero.
-					inIndexRows := int64(float64(task.rootRowCollector.Base().Count) * float64(sampleInIndexCnt) / float64(sampleNum))
-					collector.Count = max(inIndexRows-collector.NullCount, 0)
+					tableRows := float64(task.rootRowCollector.Base().Count)
+					if len(idx.Columns) == 1 {
+						// The samples with a NULL key are set apart above, so the others give
+						// the rows with a key directly. Subtracting the exact NULL count from
+						// an estimate of all the rows of the index could leave fewer rows than
+						// the samples that have a key, or none.
+						collector.Count = int64(tableRows * float64(sampleInIndexCnt-sampleNullKeyCnt) / float64(sampleNum))
+					} else {
+						collector.Count = int64(tableRows*float64(sampleInIndexCnt)/float64(sampleNum)) - collector.NullCount
+					}
+					// Each sample with a key is a row of the index, and so is each distinct
+					// key that the scan of the index found, even when no sample has it:
+					// without rows the histogram would be saved with no distinct value.
+					collector.Count = max(collector.Count, int64(len(sampleItems)), collector.FMSketch.NDV())
 				}
 			}
 			releaseCollectorMemory := func() {

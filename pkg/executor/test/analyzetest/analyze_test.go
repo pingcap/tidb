@@ -2115,6 +2115,26 @@ func TestAnalyzePartialIndex(t *testing.T) {
 	tk.MustExec("insert into tc select * from t")
 	tk.MustExec("analyze table tc columns a with 5 topn, 20 buckets")
 	require.Equal(t, "2000", indexStatsRows("tc", "iac"))
+
+	// A column that is not analyzed sits before the column of the condition, so the position of
+	// that column in the samples is not its offset in the table.
+	tk.MustExec("create table tm(id int primary key, j json, a int, b int, index iam(a) where b is not null)")
+	tk.MustExec("insert into tm select id, json_object('v', id), a, b from t")
+	tk.MustExec("analyze table tm with 5 topn, 20 buckets")
+	require.Equal(t, "1000", indexStatsRows("tm", "iam"))
+	// The same with a column left out of the column list: the samples hold a and c only.
+	tk.MustExec("create table tl(id int primary key, a int, b int, c int, index ial(a) where c is not null)")
+	tk.MustExec("insert into tl select id, a, 1, b from t")
+	tk.MustExec("analyze table tl columns a, c with 5 topn, 20 buckets")
+	require.Equal(t, "1000", indexStatsRows("tl", "ial"))
+
+	// One row of 2000 is in the index and 1 row in 100 is sampled. Whether or not the sample
+	// has that row, the index is not saved as empty: its distinct key comes from the index.
+	tk.MustExec("create table tz(id int primary key, a int, b int, index iaz(a) where b is not null)")
+	tk.MustExec("insert into tz select id, a, if(id = 1000, 1, null) from t")
+	tk.MustExec("analyze table tz with 0.01 samplerate")
+	tk.MustQuery("select distinct_count, null_count from mysql.stats_histograms h, information_schema.tables tb " +
+		"where h.is_index = 1 and h.table_id = tb.tidb_table_id and tb.table_name = 'tz'").Check(testkit.Rows("1 0"))
 }
 
 func TestAnalyzePartitionVerify(t *testing.T) {

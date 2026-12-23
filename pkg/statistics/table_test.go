@@ -134,4 +134,22 @@ func TestScaledRealtimeCountOfPartialIndex(t *testing.T) {
 	realtimeCnt, modifyCnt = coll.GetScaledRealtimeAndModifyCnt(idx)
 	require.Equal(t, int64(1500), realtimeCnt)
 	require.Equal(t, int64(300), modifyCnt)
+
+	// The table has shrunk to 100 rows and only the partial index is loaded: the index can't
+	// have more rows than the table. An MV index can, it has an entry for each array element.
+	shrunk := NewHistColl(1, 100, 40, 1, 1)
+	shrunk.SetIdx(1, idx)
+	realtimeCnt, modifyCnt = shrunk.GetScaledRealtimeAndModifyCnt(idx)
+	require.Equal(t, int64(100), realtimeCnt)
+	require.Equal(t, int64(40), modifyCnt)
+	mvIdx := &Index{
+		Histogram:         *newHist(2, 1000),
+		Info:              &model.IndexInfo{ID: 2, MVIndex: true},
+		StatsVer:          Version2,
+		StatsLoadedStatus: NewStatsFullLoadStatus(),
+	}
+	shrunk.SetIdx(2, mvIdx)
+	realtimeCnt, modifyCnt = shrunk.GetScaledRealtimeAndModifyCnt(mvIdx)
+	require.Equal(t, int64(1000), realtimeCnt)
+	require.Equal(t, int64(400), modifyCnt)
 }

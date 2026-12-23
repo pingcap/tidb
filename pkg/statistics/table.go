@@ -780,6 +780,12 @@ func (coll *HistColl) GetScaledRealtimeAndModifyCnt(idxStats *Index) (realtimeCn
 		return coll.RealtimeCount, coll.ModifyCount
 	}
 	scale := idxTotalRowCount / analyzeRowCount
+	if !idxStats.Info.MVIndex {
+		// A partial index has at most one entry for each row of the table. The scale exceeds 1
+		// only when the row count used above is too small, for example when the table has
+		// shrunk since it was analyzed and no statistics that count its rows are loaded.
+		scale = min(scale, 1)
+	}
 	return int64(float64(coll.RealtimeCount) * scale), int64(float64(coll.ModifyCount) * scale)
 }
 
