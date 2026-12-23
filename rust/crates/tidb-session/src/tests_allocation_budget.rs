@@ -145,7 +145,7 @@ fn statements_stay_within_their_stack_budgets_on_a_goroutine() {
 #[test]
 fn statements_stay_within_their_lock_budgets() {
     tidb_logutil::set_level("info").unwrap();
-    let budgets = if tidb_config_kerneltype::is_next_gen() { [u64::MAX; 10] } else { LOCK_BUDGETS };
+    let budgets = if tidb_config_kerneltype::is_next_gen() { NEXTGEN_LOCK_BUDGETS } else { LOCK_BUDGETS };
     let mut session = Session::new();
     session
         .run("create table t (id int primary key, c1 int, c2 int, c3 int, c4 int, c5 int, key k2 (c2))")
@@ -286,10 +286,13 @@ fn a_pessimistic_update_on_a_goroutine_locks_through_the_synchronous_chain() {
 /// `statements_stay_within_their_lock_budgets` runs them. They only move
 /// down: lower one when a change lowers its statement's count.
 ///
-/// Measured 2026-12-21 (181, 470, 523, 332, 346, 391, 1184, 168 and 303
-/// locks), with 2% of room. The NextGen build takes other paths and only
-/// prints.
-const LOCK_BUDGETS: [u64; 10] = [171, 468, 519, 328, 343, 388, 1180, 160, 300, 391];
+/// Measured 2026-12-23 (154, 422, 480, 304, 318, 374, 1043, 152, 286 and
+/// 338 locks), with 2% of room.
+const LOCK_BUDGETS: [u64; 10] = [157, 430, 490, 310, 324, 381, 1064, 155, 292, 345];
+
+/// [`LOCK_BUDGETS`] on the NextGen kernel (measured 2026-12-23: 158, 438,
+/// 492, 344, 358, 413, 1077, 156, 318 and 344 locks).
+const NEXTGEN_LOCK_BUDGETS: [u64; 10] = [161, 447, 502, 351, 365, 421, 1099, 159, 324, 351];
 
 /// The locks of a statement by the source line that takes them (not run by
 /// default):
@@ -408,31 +411,25 @@ fn stack_chain_of_a_statement_on_a_goroutine() {
 /// `statements_stay_within_their_stack_budgets` runs them. They only move
 /// down: lower one when a change lowers its statement's use.
 ///
-/// Measured 2026-12-21 on a goroutine, as connections run (the synchronous
-/// client-go stack and request plans: the writes fell from ~120 to ~74-94
-/// KB; the lock attempt's frames are on the stack since the call deadline
-/// became the goroutine's), on aarch64 macOS under the gate profile (45.5,
-/// 137.3, 140.8, 76.3, 76.3, 153.5, 93.7, 44.8 and 73.8 KB), with ~3% of room for the NextGen build (the three that did
-/// not fall keep their earlier budgets). Frame layout is the compiler's for
-/// one target, so other targets only print. The index reads (95.3 and
-/// 140.8 KB, 2026-12-21) fell when a transaction with nothing to roll back
-/// stopped running the committer's rollback future.
+/// Measured 2026-12-23 on a goroutine, as connections run, on aarch64 macOS
+/// under the gate profile (44.5, 92.7, 138.2, 58.8, 58.8, 63.5, 65.9, 43.7
+/// and 56.8 KB), with ~3% of room. Frame layout is the compiler's for one
+/// target, so other targets only print.
 fn stack_budgets() -> [usize; 9] {
     if tidb_config_kerneltype::is_next_gen() { NEXTGEN_STACK_BUDGETS } else { STACK_BUDGETS }
 }
 
 const STACK_BUDGETS: [usize; 9] = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-    [46_900, 97_300, 143_700, 78_600, 78_600, 158_100, 96_500, 46_100, 76_000]
+    [45_800, 95_500, 142_400, 60_600, 60_600, 65_400, 67_900, 45_000, 58_500]
 } else {
     [usize::MAX; 9]
 };
 
 /// [`STACK_BUDGETS`] on the NextGen kernel, whose autocommit DML is
-/// pessimistic (each update takes its row lock): measured 2026-12-21 with
-/// the synchronous lock attempt (45.0, 100.4, 146.0, 96.8, 96.8, 78.0, 96.7,
-/// 44.0 and 92.1 KB), ~3% of room.
+/// pessimistic (each update takes its row lock): measured 2026-12-23 (42.5,
+/// 94.7, 140.3, 62.0, 62.0, 63.6, 62.1, 41.6 and 59.4 KB), ~3% of room.
 const NEXTGEN_STACK_BUDGETS: [usize; 9] = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-    [46_900, 151_000, 151_000, 99_700, 99_700, 158_100, 99_700, 46_100, 94_900]
+    [43_800, 97_600, 144_500, 63_900, 63_900, 65_500, 64_000, 42_800, 61_100]
 } else {
     [usize::MAX; 9]
 };
@@ -462,11 +459,11 @@ fn statements_stay_within_their_allocation_budgets() {
     let next_gen = tidb_config_kerneltype::is_next_gen();
     let budget = |classic: (u64, u64), nextgen: (u64, u64)| if next_gen { nextgen } else { classic };
     let cases: [(&str, (u64, u64)); 5] = [
-        ("select c1 from t where id = 3", budget((249, 27_800), (317, 43_400))),
-        ("select * from t where id = 3", budget((302, 44_700), (370, 60_600))),
-        ("select c1 from t where c2 = 3", budget((1010, 220_400), (1086, 246_600))),
-        ("select count(*) from t where c2 between 1 and 4", budget((1631, 368_100), (1738, 398_800))),
-        ("select * from w where id = 1", budget((790, 198_700), (833, 215_800))),
+        ("select c1 from t where id = 3", budget((219, 26_800), (224, 26_800))),
+        ("select * from t where id = 3", budget((272, 42_800), (277, 42_800))),
+        ("select c1 from t where c2 = 3", budget((974, 218_300), (995, 218_800))),
+        ("select count(*) from t where c2 between 1 and 4", budget((1579, 357_500), (1621, 359_300))),
+        ("select * from w where id = 1", budget((745, 187_200), (750, 187_200))),
     ];
     let mut report = String::new();
     let mut over = false;
@@ -483,12 +480,12 @@ fn statements_stay_within_their_allocation_budgets() {
         (
             "select c1 from t where id = ?",
             &[tidb_param::PreparedValue::SignedLongLong(3)],
-            budget((112, 10_500), (208, 29_600)),
+            budget((102, 10_100), (107, 10_200)),
         ),
         (
             "update t set c1 = c1 + 1 where id = ?",
             &[tidb_param::PreparedValue::SignedLongLong(4)],
-            budget((394, 56_000), (768, 171_600)),
+            budget((366, 53_800), (483, 65_000)),
         ),
         (
             // A re-executed range read rebuilds its cached plan in place (Go
@@ -496,7 +493,7 @@ fn statements_stay_within_their_allocation_budgets() {
             // kept may share the tree, or the rebuild copies it.
             "select c1 from t where id between ? and ?",
             &[tidb_param::PreparedValue::SignedLongLong(3), tidb_param::PreparedValue::SignedLongLong(12)],
-            budget((600, 133_800), (725, 200_000)),
+            budget((572, 129_800), (594, 131_000)),
         ),
     ];
     for (sql, values, (budget, byte_budget)) in prepared_cases {
@@ -526,7 +523,7 @@ fn statements_stay_within_their_allocation_budgets() {
         insert(&mut session);
     }
     let (count, bytes) = measure(20, || insert(&mut session));
-    let (budget, byte_budget) = budget((387, 52_900), (620, 104_000));
+    let (budget, byte_budget) = budget((358, 50_600), (487, 62_300));
     check(count, bytes, budget, byte_budget, &format!("prepared: {sql}"));
     eprintln!("{report}");
     assert!(!over, "a statement exceeds its allocation budget:\n{report}");
