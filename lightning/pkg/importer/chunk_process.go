@@ -182,7 +182,9 @@ func configureCSVBinaryColumns(parser *mydump.CSVParser, tableInfo *model.TableI
 		}
 		if pos >= 0 {
 			if pos >= len(binaryColumns) {
-				binaryColumns = append(binaryColumns, make([]bool, pos-len(binaryColumns)+1)...)
+				expanded := make([]bool, pos+1)
+				copy(expanded, binaryColumns)
+				binaryColumns = expanded
 			}
 			binaryColumns[pos] = true
 		}
