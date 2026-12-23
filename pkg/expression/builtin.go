@@ -1014,7 +1014,8 @@ var funcs = map[string]functionClass{
 	ast.EmbedText:               &embedTextFunctionClass{baseFunctionClass{ast.EmbedText, 2, 3}},
 
 	// fts functions
-	ast.FTSMatchWord:         &ftsMatchWordFunctionClass{baseFunctionClass: baseFunctionClass{ast.FTSMatchWord, 2, -1}},
+	ast.FTSMatchWord:         &ftsMatchFunctionClass{baseFunctionClass: baseFunctionClass{ast.FTSMatchWord, 2, -1}},
+	ast.FTSMatchPhrase:       &ftsMatchFunctionClass{baseFunctionClass: baseFunctionClass{ast.FTSMatchPhrase, 2, -1}},
 	ast.FTSScore:             &ftsScoreFunctionClass{baseFunctionClass{ast.FTSScore, 0, 0}},
 	ast.FTSMysqlMatchAgainst: &ftsMysqlMatchAgainstFunctionClass{baseFunctionClass{ast.FTSMysqlMatchAgainst, 2, -1}},
 

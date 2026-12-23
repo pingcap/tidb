@@ -236,8 +236,9 @@ var AllowedPartition4UnaryOpMap = map[opcode.Op]struct{}{
 // inequalFunctions stores functions which cannot be propagated from column equal condition.
 var inequalFunctions = map[string]struct{}{
 	// Equal column values can have different full-text analyzers and index coverage.
-	ast.FTSMatchWord: {},
-	ast.IsNull:       {},
+	ast.FTSMatchWord:   {},
+	ast.FTSMatchPhrase: {},
+	ast.IsNull:         {},
 }
 
 // mutableEffectsFunctions stores functions which are mutable or have side effects, specifically,

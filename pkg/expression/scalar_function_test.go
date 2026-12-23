@@ -258,6 +258,53 @@ func TestFTSMatchWordParserArgument(t *testing.T) {
 	_, err = NewFTSParserArg([]string{"not a parser"})
 	require.Error(t, err)
 
+	t.Run("phrase options survive cloning and determine scoring identity", func(t *testing.T) {
+		_, err := NewFunction(ctx, ast.FTSMatchPhrase, standard.RetType,
+			NewStrConst("go go"), column, NewStrConst(`|{"last_as_prefix":true}`))
+		require.Error(t, err)
+		_, err = NewFunction(ctx, ast.FTSMatchWord, standard.RetType,
+			NewStrConst("go go"), column, NewStrConst(`|{"slop":2}`))
+		require.Error(t, err)
+
+		phrase := func(slop uint32) (*ScalarFunction, tipb.Expr) {
+			t.Helper()
+			arg, err := NewFTSMatchPhraseArg([]string{"STANDARD"}, slop)
+			require.NoError(t, err)
+			fn, err := NewFunction(ctx, ast.FTSMatchPhrase, types.NewFieldType(mysql.TypeDouble),
+				NewStrConst("go go"), column, arg)
+			require.NoError(t, err)
+			match := fn.Clone().(*ScalarFunction)
+			require.True(t, fn.Equals(match))
+			info := InterpretFullTextSearchExpr(match)
+			require.NotNil(t, info)
+			pb, err := FTSQueryExpressionToPB(ctx, &mock.Client{}, match, map[*ScalarFunction]*QueryClause{match: info.Clause})
+			require.NoError(t, err)
+			require.Equal(t, tipb.ScalarFuncSig_FTSMatchPhrase, pb.Sig)
+			require.Len(t, pb.Children, 2)
+			clause, err := DecodeFTSQueryClause(pb)
+			require.NoError(t, err)
+			require.Equal(t, slop, clause.Slop)
+			require.NotContains(t, string(pb.Val), "word_options")
+			require.Equal(t, "STANDARD_V1", clause.Fields[0].IndexField)
+			return match, pb
+		}
+		exact, exactPB := phrase(0)
+		loose, loosePB := phrase(2)
+		require.NotContains(t, string(exactPB.Val), "slop")
+		require.JSONEq(t, `{"version":1,"score_mode":"inherit","query":"go go","slop":2,
+			"fields":[{"col_id":11,"index_field":"STANDARD_V1"}]}`, string(loosePB.Val))
+		require.False(t, exact.Equals(loose))
+		require.NotEqual(t, exact.HashCode(), loose.HashCode())
+		require.NotEqual(t, hash64(exact), hash64(loose))
+		require.False(t, FTSQueryPBMatchesScoringExpr(&exactPB, loosePB))
+		require.True(t, FTSQueryPBMatchesScoringExpr(&loosePB, loosePB))
+		wordPB := exactPB
+		wordPB.Sig = tipb.ScalarFuncSig_FTSMatchWord
+		require.False(t, FTSQueryPBMatchesScoringExpr(&exactPB, wordPB))
+		both := tipb.Expr{Sig: tipb.ScalarFuncSig_LogicalAnd, Children: []*tipb.Expr{&wordPB, &loosePB}}
+		require.False(t, FTSQueryPBMatchesScoringExpr(&both, wordPB))
+	})
+
 	t.Run("word options survive cloning and affect scoring identity", func(t *testing.T) {
 		options := FTSWordOptions{Operator: "AND", Distance: 1, LastAsPrefix: true}
 		arg, err := NewFTSMatchWordArg([]string{"STANDARD"}, options)

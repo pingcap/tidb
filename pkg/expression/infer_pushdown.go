@@ -450,7 +450,7 @@ func scalarExprSupportedByFlash(ctx EvalContext, function *ScalarFunction) bool 
 		return true
 	case ast.VecDims, ast.VecL1Distance, ast.VecL2Distance, ast.VecNegativeInnerProduct, ast.VecCosineDistance, ast.VecL2Norm, ast.VecAsText:
 		return true
-	case ast.FTSMatchWord:
+	case ast.FTSMatchWord, ast.FTSMatchPhrase:
 		return true
 	case ast.FTSMysqlMatchAgainst:
 		// The tipb pushdown protocol (see distsql_builtin.go) does not

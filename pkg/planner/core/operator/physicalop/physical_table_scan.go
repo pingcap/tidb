@@ -673,20 +673,6 @@ func (p *PhysicalTableScan) explainFullTextIndex(idx *ColumnarIndexExtra, normal
 		return ""
 	}
 
-	queryText := ftsQueryInfo.QueryText
-	columnNames := ftsQueryInfo.ColumnNames
-	compoundMatchExpr := false
-	if len(ftsQueryInfo.MatchExpr) > 0 {
-		if clause, err := expression.DecodeFTSQueryClause(ftsQueryInfo.MatchExpr[0]); err == nil && clause.Query != nil && len(clause.Fields) > 0 {
-			queryText = fmt.Sprint(clause.Query)
-			columnNames = ftsExplainFields(p, clause, normalized, redactMode)
-		} else {
-			queryText = formatFTSMatchExprForExplain(p, ftsQueryInfo.MatchExpr[0], normalized, redactMode)
-			columnNames = nil
-			compoundMatchExpr = true
-		}
-	}
-
 	ftsIndexBuffer := &strings.Builder{}
 	ftsIndexBuffer.Grow(128)
 	if ftsQueryInfo.TopK != nil && *ftsQueryInfo.TopK < ^uint32(0) {
@@ -698,18 +684,20 @@ func (p *PhysicalTableScan) explainFullTextIndex(idx *ColumnarIndexExtra, normal
 		}
 		ftsIndexBuffer.WriteString(" ")
 	}
-	if normalized && !compoundMatchExpr {
-		ftsIndexBuffer.WriteString("?")
+	if len(ftsQueryInfo.MatchExpr) > 0 {
+		// Format a single leaf the same way as one in a boolean expression
+		// so the phrase options remain visible in either plan.
+		ftsIndexBuffer.WriteString(formatFTSMatchExprForExplain(p, ftsQueryInfo.MatchExpr[0], normalized, redactMode))
 	} else {
-		if compoundMatchExpr {
-			ftsIndexBuffer.WriteString(queryText)
+		if normalized {
+			ftsIndexBuffer.WriteString("?")
 		} else {
-			redact.WriteRedact(ftsIndexBuffer, queryText, redactMode)
+			redact.WriteRedact(ftsIndexBuffer, ftsQueryInfo.QueryText, redactMode)
 		}
-	}
-	if len(columnNames) > 0 {
-		ftsIndexBuffer.WriteString(" IN ")
-		ftsIndexBuffer.WriteString(strings.Join(columnNames, ", "))
+		if len(ftsQueryInfo.ColumnNames) > 0 {
+			ftsIndexBuffer.WriteString(" IN ")
+			ftsIndexBuffer.WriteString(strings.Join(ftsQueryInfo.ColumnNames, ", "))
+		}
 	}
 	cols := p.Schema().Columns
 	if len(cols) > 0 && ftsQueryInfo.QueryType == tipb.FTSQueryType_FTSQueryTypeWithScore &&
@@ -723,23 +711,26 @@ func (p *PhysicalTableScan) explainFullTextIndex(idx *ColumnarIndexExtra, normal
 func formatFTSMatchExprForExplain(p *PhysicalTableScan, expr tipb.Expr, normalized bool, redactMode string) string {
 	var result string
 	switch expr.Sig {
-	case tipb.ScalarFuncSig_FTSMatchWord, tipb.ScalarFuncSig_FTSMatchPrefix:
+	case tipb.ScalarFuncSig_FTSMatchWord, tipb.ScalarFuncSig_FTSMatchPrefix, tipb.ScalarFuncSig_FTSMatchPhrase:
 		clause, err := expression.DecodeFTSQueryClause(expr)
 		if err != nil {
 			return "<invalid>"
 		}
-		query := fmt.Sprint(clause.Query)
 		if normalized {
-			query = "?"
-		} else {
-			var buffer strings.Builder
-			redact.WriteRedact(&buffer, query, redactMode)
-			query = buffer.String()
+			redactMode = errors.RedactLogEnable
 		}
-		fields := ftsExplainFields(p, clause, normalized, redactMode)
-		result = query
+		var query strings.Builder
+		redact.WriteRedact(&query, fmt.Sprint(clause.Query), redactMode)
+		phrase := expr.Sig == tipb.ScalarFuncSig_FTSMatchPhrase
+		fields := ftsExplainFields(p, clause, phrase, redactMode)
+		result = query.String()
 		if len(fields) > 0 {
 			result += " IN " + strings.Join(fields, ", ")
+		}
+		if phrase {
+			var slop strings.Builder
+			redact.WriteRedact(&slop, strconv.FormatUint(uint64(clause.Slop), 10), redactMode)
+			result = "PHRASE(" + result + ", slop=" + slop.String() + ")"
 		}
 	case tipb.ScalarFuncSig_LogicalAnd, tipb.ScalarFuncSig_LogicalOr:
 		operator := " AND "
@@ -768,14 +759,15 @@ func formatFTSMatchExprForExplain(p *PhysicalTableScan, expr tipb.Expr, normaliz
 
 // Use the bound analyzer of each field, including implicit selections. Keep
 // the compact rendering for queries that use the legacy wire format.
-func ftsExplainFields(p *PhysicalTableScan, clause expression.QueryClause, normalized bool, redactMode string) []string {
-	if normalized {
-		redactMode = errors.RedactLogEnable
-	}
+func ftsExplainFields(p *PhysicalTableScan, clause expression.QueryClause, phrase bool, redactMode string) []string {
 	options := clause.WordOptions
 	fields := make([]string, len(clause.Fields))
 	for i, field := range clause.Fields {
 		fields[i] = ftsExplainColumnName(p, field.ColID)
+		if phrase {
+			fields[i] += " WITH PARSER " + ast.GetFullTextParserTypeByName(field.IndexField).SQLName()
+			continue
+		}
 		if options == (expression.FTSWordOptions{}) {
 			continue
 		}

@@ -619,6 +619,46 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		}, clause.Fields)
 	})
 
+	t.Run("phrase requires positions for each selected analyzer", func(t *testing.T) {
+		for _, positions := range []bool{true, false} {
+			ds, path, col := newDataSource()
+			path.Index.FullTextInfo = &ast.FullTextIndexInfo{IndexFields: []ast.FullTextIndexFieldInfo{
+				{ColumnID: col.ID, IndexFieldOption: ast.FullTextIndexFieldOption{
+					AnalyzerType: ast.FullTextParserTypeMultilingualV1, EnableBM25: true,
+				}},
+				{ColumnID: col.ID, IndexFieldOption: ast.FullTextIndexFieldOption{
+					AnalyzerType: ast.FullTextParserTypeJapaneseV1, EnableBM25: positions,
+				}},
+			}}
+			column := ds.Schema().Columns[0]
+			arg, err := expression.NewFTSMatchPhraseArg([]string{"", "JAPANESE"}, 2)
+			require.NoError(t, err)
+			match := expression.NewFunctionInternal(ds.SCtx().GetExprCtx(), ast.FTSMatchPhrase,
+				types.NewFieldType(mysql.TypeDouble), expression.NewStrConst("東京 都"), column, column, arg)
+			ds.AllConds = []expression.Expression{match}
+			ds.PushedDownConds = ds.AllConds
+			err = resolveFTS(ds)
+			if !positions {
+				require.ErrorContains(t, err, "requires indexed positions")
+				continue
+			}
+			require.NoError(t, err)
+			require.NotNil(t, ds.FTSQueryInfo())
+			info := ds.FTSQueryInfo()
+			require.Equal(t, tipb.ScalarFuncSig_FTSMatchPhrase, info.QueryFunc)
+			require.Len(t, info.MatchExpr, 1)
+			require.Equal(t, tipb.ScalarFuncSig_FTSMatchPhrase, info.MatchExpr[0].Sig)
+			require.Len(t, info.MatchExpr[0].Children, 3)
+			clause, err := expression.DecodeFTSQueryClause(info.MatchExpr[0])
+			require.NoError(t, err)
+			require.Equal(t, uint32(2), clause.Slop)
+			require.Equal(t, []expression.QueryField{
+				{ColID: col.ID, IndexField: "MULTILINGUAL_V1"},
+				{ColID: col.ID, IndexField: "JAPANESE_V1"},
+			}, clause.Fields)
+		}
+	})
+
 	t.Run("match word supports explicit and implicit exact text fields", func(t *testing.T) {
 		for _, parser := range []string{"EXACT", ""} {
 			ds, _, _, body := newMultiColumnFTSDataSource("STANDARD", parser)
