@@ -34,6 +34,7 @@ import (
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/parser/charset"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/table"
@@ -1139,7 +1140,16 @@ func (b *Builder) reloadLoadableFunctions() error {
 
 	exec := sctx.GetSQLExecutor()
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnProcedure)
-	rs, err := exec.ExecuteInternal(ctx, "SELECT name, ret, dl FROM mysql.func WHERE type = 'function'")
+	funcTable, err := sessIS.TableInfoByName(pmodel.NewCIStr(mysql.SystemDB), pmodel.NewCIStr("func"))
+	if err != nil {
+		return nil
+	}
+	// Before the EE upgrade adds allow_parallel, all existing functions are serial.
+	query := "SELECT name, ret, dl, allow_parallel FROM mysql.func WHERE type = 'function'"
+	if funcTable.FindPublicColumnByName("allow_parallel") == nil {
+		query = "SELECT name, ret, dl, 0 FROM mysql.func WHERE type = 'function'"
+	}
+	rs, err := exec.ExecuteInternal(ctx, query)
 	if err != nil {
 		logutil.BgLogger().Error("failed to execute query for loadable functions", zap.Error(err))
 		return nil
@@ -1158,18 +1168,22 @@ func (b *Builder) reloadLoadableFunctions() error {
 		return nil
 	}
 
-	dbFuncs := make(map[string]struct{}, len(chunkRows))
+	// Discard stale definitions during the sweep even if loading a replacement
+	// failed. The old parallel declaration may no longer be safe.
+	loadedFuncs := make(map[string]struct{}, len(chunkRows))
 	for _, row := range chunkRows {
 		name := row.GetString(0)
 		lowerName := strings.ToLower(name)
-		dbFuncs[lowerName] = struct{}{}
-		if expression.HasLoadableFunction(lowerName) {
+		ret := expression.CastUDFArgTypeIntToEvalType(int(row.GetInt64(1)))
+		dl := row.GetString(2)
+		allowParallel := row.GetInt64(3) == 1
+		// A node can miss the intermediate DROP during a DROP/CREATE pair.
+		// Never reuse a stale parallel declaration for the new function.
+		if expression.LoadableFunctionMatches(lowerName, dl, ret, allowParallel) {
+			loadedFuncs[lowerName] = struct{}{}
 			continue
 		}
-
-		ret := row.GetInt64(1)
-		dl := row.GetString(2)
-		funcDef, err := expression.LoadUDF(dl, lowerName, expression.CastUDFArgTypeIntToEvalType(int(ret)))
+		funcDef, err := expression.LoadUDF(dl, lowerName, ret)
 		if err != nil {
 			logutil.BgLogger().Error("failed to load UDF expression",
 				zap.String("soName", dl),
@@ -1178,20 +1192,20 @@ func (b *Builder) reloadLoadableFunctions() error {
 			continue
 		}
 
-		exist, err := expression.CreateLoadableFunction(funcDef)
-		if err != nil || exist {
+		funcDef.AllowParallel = allowParallel
+		if err := expression.ReplaceLoadableFunction(funcDef); err != nil {
 			logutil.BgLogger().Error(
-				"failed to create loadable function",
+				"failed to replace loadable function",
 				zap.String("name", lowerName),
-				zap.Bool("exist", exist),
 				zap.Error(err))
 			funcDef.Drop()
 			continue
 		}
+		loadedFuncs[lowerName] = struct{}{}
 	}
 
 	for _, name := range expression.LoadableFunctionNames() {
-		if _, ok := dbFuncs[name]; ok {
+		if _, ok := loadedFuncs[name]; ok {
 			continue
 		}
 		if def, ok := expression.RemoveLoadableFunction(name); ok {

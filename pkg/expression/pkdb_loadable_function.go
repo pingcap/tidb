@@ -88,6 +88,34 @@ long long mock_udf_ll(UDF_INIT *initid, UDF_ARGS *args, unsigned char *is_null, 
   return *((long long*)args->args[0]) + 1;
 }
 
+bool mock_udf_stateful_init(UDF_INIT *initid, UDF_ARGS *args, char *message) {
+  __sync_add_and_fetch(&mock_udf_ll_init_calls, 1);
+  (void)args;
+  if (message != NULL) {
+    message[0] = 0;
+  }
+  initid->ptr = calloc(1, sizeof(long long));
+  return initid->ptr == NULL;
+}
+
+void mock_udf_stateful_deinit(UDF_INIT *initid) {
+  __sync_add_and_fetch(&mock_udf_ll_deinit_calls, 1);
+  free(initid->ptr);
+  initid->ptr = NULL;
+}
+
+long long mock_udf_stateful(UDF_INIT *initid, UDF_ARGS *args, unsigned char *is_null, unsigned char *error) {
+  __sync_add_and_fetch(&mock_udf_ll_calls, 1);
+  (void)args;
+  if (is_null != NULL) {
+    *is_null = 0;
+  }
+  if (error != NULL) {
+    *error = 0;
+  }
+  return ++(*((long long*)initid->ptr));
+}
+
 bool mock_udf_init_fail(UDF_INIT *initid, UDF_ARGS *args, char *message) {
   (void)initid;
   (void)args;
@@ -102,6 +130,9 @@ bool mock_udf_init_fail(UDF_INIT *initid, UDF_ARGS *args, char *message) {
 void* mock_udf_ll_ptr() { return (void*)mock_udf_ll; }
 void* mock_udf_ll_init_ptr() { return (void*)mock_udf_ll_init; }
 void* mock_udf_ll_deinit_ptr() { return (void*)mock_udf_ll_deinit; }
+void* mock_udf_stateful_ptr() { return (void*)mock_udf_stateful; }
+void* mock_udf_stateful_init_ptr() { return (void*)mock_udf_stateful_init; }
+void* mock_udf_stateful_deinit_ptr() { return (void*)mock_udf_stateful_deinit; }
 void* mock_udf_init_fail_ptr() { return (void*)mock_udf_init_fail; }
 
 void mock_udf_reset_counts() {
@@ -187,14 +218,18 @@ var (
 
 // LoadableFunctionDef is the definition for a loadable function.
 type LoadableFunctionDef struct {
+	// AllowParallel is the opt-in declaration persisted in mysql.func.
+	AllowParallel bool
 	// name is the function's name.
 	name string
 	// evalTp is the type of the return value.
 	evalTp types.EvalType
 	// soName is the name of the shared object file.
 	soName string
-	// soHandle is the handle of the shared object file.
-	soHandle unsafe.Pointer
+	// Keep the original cache entry even after Drop so a lazy clone cannot
+	// acquire a different library with the same name and use stale symbols.
+	soHandle *soHandleRef
+	dropOnce sync.Once
 	// fn is the loadable function pointer to the symbol in the shared object file.
 	fn unsafe.Pointer
 	// fnInit is the initialization function pointer to the symbol.
@@ -213,17 +248,17 @@ func LoadUDF(soName, funcName string, funcRetType types.EvalType) (def *Loadable
 		logutil.BgLogger().Info("lance test hook nil")
 	}
 
-	handle, err := acquireSoHandle(soName)
+	entry, err := acquireSoHandle(soName)
 	if err != nil {
 		return nil, err
 	}
 	defer func() {
 		if errRet != nil {
-			releaseSoHandle(soName, handle)
+			releaseSoHandle(soName, entry)
 		}
 	}()
 
-	fn, fnInit, fnDeinit, err := loadSymbols(handle, funcName)
+	fn, fnInit, fnDeinit, err := loadSymbols(entry.handle, funcName)
 	if err != nil {
 		return nil, err
 	}
@@ -232,7 +267,7 @@ func LoadUDF(soName, funcName string, funcRetType types.EvalType) (def *Loadable
 		name:     funcName,
 		evalTp:   funcRetType,
 		soName:   soName,
-		soHandle: handle,
+		soHandle: entry,
 		fn:       fn,
 		fnInit:   fnInit,
 		fnDeinit: fnDeinit,
@@ -271,16 +306,26 @@ func MockLoadUDFForTest(soName, funcName string, funcRetType types.EvalType) (*L
 	}
 	switch funcRetType {
 	case types.ETInt:
-		def.fn = C.mock_udf_ll_ptr()
+		if strings.Contains(funcName, "stateful") {
+			def.fn = C.mock_udf_stateful_ptr()
+			def.fnInit = C.mock_udf_stateful_init_ptr()
+			def.fnDeinit = C.mock_udf_stateful_deinit_ptr()
+		} else {
+			def.fn = C.mock_udf_ll_ptr()
+		}
 	default:
 		return nil, errors.Errorf("unsupported mock UDF return type: %v", funcRetType)
 	}
-	if strings.Contains(funcName, "init_fail") {
-		def.fnInit = C.mock_udf_init_fail_ptr()
-	} else {
-		def.fnInit = C.mock_udf_ll_init_ptr()
+	if def.fnInit == nil {
+		if strings.Contains(funcName, "init_fail") {
+			def.fnInit = C.mock_udf_init_fail_ptr()
+		} else {
+			def.fnInit = C.mock_udf_ll_init_ptr()
+		}
 	}
-	def.fnDeinit = C.mock_udf_ll_deinit_ptr()
+	if def.fnDeinit == nil {
+		def.fnDeinit = C.mock_udf_ll_deinit_ptr()
+	}
 	return def, nil
 }
 
@@ -301,47 +346,49 @@ func validateSoName(soName string) error {
 	return nil
 }
 
-func acquireSoHandle(soName string) (handle unsafe.Pointer, errRet error) {
+func acquireSoHandle(soName string) (*soHandleRef, error) {
 	if err := validateSoName(soName); err != nil {
 		return nil, err
 	}
 	udfSoHandleCache.mu.Lock()
+	defer udfSoHandleCache.mu.Unlock()
 	if entry, ok := udfSoHandleCache.handles[soName]; ok {
 		entry.refs++
-		handle = entry.handle
-		udfSoHandleCache.mu.Unlock()
-		return handle, nil
+		return entry, nil
 	}
-	handle, errRet = loadSoHandle(soName)
-	if errRet != nil {
-		udfSoHandleCache.mu.Unlock()
-		return nil, errRet
+	handle, err := loadSoHandle(soName)
+	if err != nil {
+		return nil, err
 	}
-	udfSoHandleCache.handles[soName] = &soHandleRef{handle: handle, refs: 1}
-	udfSoHandleCache.mu.Unlock()
-	return handle, nil
+	entry := &soHandleRef{handle: handle, refs: 1}
+	udfSoHandleCache.handles[soName] = entry
+	return entry, nil
 }
 
-func releaseSoHandle(soName string, handle unsafe.Pointer) {
-	if handle == nil {
-		return
+// retainSoHandle pins the exact library that supplied the definition's symbols.
+func (d *LoadableFunctionDef) retainSoHandle() error {
+	if d.soHandle == nil { // In-process mock symbols.
+		return nil
 	}
-	var toClose unsafe.Pointer
 	udfSoHandleCache.mu.Lock()
-	entry, ok := udfSoHandleCache.handles[soName]
-	if !ok {
-		udfSoHandleCache.mu.Unlock()
-		logutil.BgLogger().Warn("UDF handle cache miss on release", zap.String("soName", soName))
-		return
+	defer udfSoHandleCache.mu.Unlock()
+	if udfSoHandleCache.handles[d.soName] != d.soHandle {
+		return errCantInitializeUdf.FastGenByArgs(d.name, "shared library has been unloaded")
 	}
+	d.soHandle.refs++
+	return nil
+}
+
+func releaseSoHandle(soName string, entry *soHandleRef) {
+	udfSoHandleCache.mu.Lock()
 	entry.refs--
-	if entry.refs <= 0 {
+	closeHandle := entry.refs == 0
+	if closeHandle {
 		delete(udfSoHandleCache.handles, soName)
-		toClose = entry.handle
 	}
 	udfSoHandleCache.mu.Unlock()
-	if toClose != nil {
-		udfDlclose(toClose)
+	if closeHandle {
+		udfDlclose(entry.handle)
 	}
 }
 
@@ -399,10 +446,11 @@ func loadSymbol(handle unsafe.Pointer, funcName string) (fn unsafe.Pointer, errM
 
 // Drop releases the shared object handle.
 func (d *LoadableFunctionDef) Drop() {
-	if d.soHandle != nil {
-		releaseSoHandle(d.soName, d.soHandle)
-		d.soHandle = nil
-	}
+	d.dropOnce.Do(func() {
+		if d.soHandle != nil {
+			releaseSoHandle(d.soName, d.soHandle)
+		}
+	})
 }
 
 // ValidateLoadableFunctionDef validates whether the loadable function definition
@@ -482,6 +530,9 @@ func (c *loadableFuncClass) getFunction(
 	if err := sig.initRuntime(ctx.GetEvalCtx()); err != nil {
 		return nil, err
 	}
+	// Clones share the planned return type. Only the original initialization
+	// may update it, as worker runtimes can initialize concurrently.
+	sig.applyInitToReturnType()
 	if err := sig.registerCleanup(ctx.GetEvalCtx()); err != nil {
 		sig.cleanupRuntime()
 		return nil, err
@@ -508,7 +559,7 @@ type udfConstArg struct {
 type udfRuntime struct {
 	ptrUDFInit        *C.UDF_INIT
 	ptrUDFArgs        *C.UDF_ARGS
-	soHandle          unsafe.Pointer
+	soHandle          *soHandleRef
 	argTypes          []types.EvalType
 	constArgs         []udfConstArg
 	resultBuf         unsafe.Pointer
@@ -556,15 +607,10 @@ func (b *loadableFuncSig) initRuntime(ctx EvalContext) (errRet error) {
 	}
 	b.runtime.cleaned = false
 
-	if intest.InTest {
-		if hook := loadUDFHookForTest.Load(); hook == nil {
-			soHandle, err := acquireSoHandle(b.def.soName)
-			if err != nil {
-				return err
-			}
-			b.runtime.soHandle = soHandle
-		}
+	if err := b.def.retainSoHandle(); err != nil {
+		return err
 	}
+	b.runtime.soHandle = b.def.soHandle
 
 	defer func() {
 		if errRet != nil && b.runtime.soHandle != nil {
@@ -624,7 +670,6 @@ func (b *loadableFuncSig) initRuntime(ctx EvalContext) (errRet error) {
 		return err
 	}
 
-	b.applyInitToReturnType()
 	b.runtime.initialized = true
 	return nil
 }
@@ -1186,6 +1231,22 @@ func CreateLoadableFunction(def *LoadableFunctionDef) (exist bool, err error) {
 	return exist, err
 }
 
+// ReplaceLoadableFunction atomically publishes def and releases the old registry
+// reference. On failure the caller still owns def.
+func ReplaceLoadableFunction(def *LoadableFunctionDef) error {
+	class, err := createFuncClassFromDef(def)
+	if err != nil {
+		return err
+	}
+	if previous, loaded := loadableFuncs.Swap(strings.ToLower(def.name), class); loaded {
+		old := previous.(*loadableFuncClass).funcDef
+		if old != nil && old != def {
+			old.Drop()
+		}
+	}
+	return nil
+}
+
 // DropLoadableFunction removes a loadable function. It's only the reverse
 // function of CreateLoadableFunction. Note that the so library resource is
 // acquired in LoadUDF and should call LoadableFunctionDef.Drop to release.
@@ -1216,6 +1277,20 @@ func LoadableFunctionNames() []string {
 		return true
 	})
 	return names
+}
+
+// LoadableFunctionMatches checks whether the registry matches the persisted definition.
+func LoadableFunctionMatches(name, soName string, ret types.EvalType, allowParallel bool) bool {
+	value, ok := loadableFuncs.Load(strings.ToLower(name))
+	if !ok {
+		return false
+	}
+	def := value.(*loadableFuncClass).funcDef
+	return def.soName == soName && def.evalTp == ret && def.AllowParallel == allowParallel
+}
+
+func (b *loadableFuncSig) allowsParallel() bool {
+	return b.def != nil && b.def.AllowParallel
 }
 
 // HasLoadableFunction checks if a loadable function with the given name exists.

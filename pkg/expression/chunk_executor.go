@@ -28,47 +28,78 @@ import (
 
 // Vectorizable checks whether a list of expressions can employ vectorized execution.
 func Vectorizable(exprs []Expression) bool {
-	for _, expr := range exprs {
-		if HasGetSetVarFunc(expr) {
-			return false
-		}
+	return vectorizable(exprs, false)
+}
+
+// vectorizable checks the expression restrictions shared by the normal and
+// split-UDF projection paths. When splitLoadable is true, loadable UDFs are
+// handled separately by the caller, either serially or with private runtimes.
+func vectorizable(exprs []Expression, splitLoadable bool) bool {
+	if slices.ContainsFunc(exprs, HasGetSetVarFunc) {
+		return false
 	}
 	// Stored functions reuse session-scoped routine / transaction state while evaluating rows,
 	// so they must not be driven by parallel projection workers.
 	if slices.ContainsFunc(exprs, HasStoredFunc) {
 		return false
 	}
-	return checkSequenceFunction(exprs)
+	// Loadable functions keep mutable C runtime state in the expression and the
+	// default evaluator is shared by all Projection workers. Split these
+	// expressions before deciding whether to clone or serialize them.
+	if !splitLoadable && slices.ContainsFunc(exprs, HasLoadableFunc) {
+		return false
+	}
+	return checkSequenceFunction(exprs, splitLoadable)
+}
+
+// ParallelizableWithSerialLoadableFunctions reports whether a Projection may
+// keep its regular expressions on parallel workers while evaluating every
+// top-level expression containing a loadable UDF on the ordered Next path.
+// Loadable UDFs are deliberately omitted from the rejection list: they are
+// never evaluated by the parallel workers in this mode.
+func ParallelizableWithSerialLoadableFunctions(exprs []Expression) bool {
+	return vectorizable(exprs, true)
 }
 
 // checkSequenceFunction indicates whether the exprs can be evaluated as a vector.
-// When two or more of this three(nextval, lastval, setval) exists in exprs list and one of them is nextval, it should be eval row by row.
-func checkSequenceFunction(exprs []Expression) bool {
+// Sequence functions that can observe or change each other's state must be
+// evaluated row by row to preserve the expression order.
+func checkSequenceFunction(exprs []Expression, splitLoadable bool) bool {
 	var (
 		nextval int
 		lastval int
 		setval  int
 	)
 	for _, expr := range exprs {
-		scalaFunc, ok := expr.(*ScalarFunction)
-		if !ok {
-			continue
-		}
-		switch scalaFunc.FuncName.L {
-		case ast.NextVal:
-			nextval++
-		case ast.LastVal:
-			lastval++
-		case ast.SetVal:
-			setval++
-		}
+		countSequenceFunctions(expr, &nextval, &lastval, &setval)
 	}
 	// case1: nextval && other sequence function.
 	// case2: more than one nextval.
-	if (nextval > 0 && (lastval > 0 || setval > 0)) || (nextval > 1) {
+	// case3: more than one setval, or any setval in a split UDF projection.
+	// A single SETVAL can succeed for the first row and return NULL for later
+	// rows, so a split projection must keep it out of the parallel workers.
+	if (nextval > 0 && (lastval > 0 || setval > 0)) || nextval > 1 || setval > 1 || (splitLoadable && setval > 0) {
 		return false
 	}
 	return true
+}
+
+func countSequenceFunctions(expr Expression, nextval, lastval, setval *int) {
+	scalarFunc, ok := expr.(*ScalarFunction)
+	if !ok {
+		return
+	}
+	switch scalarFunc.FuncName.L {
+	case ast.NextVal:
+		(*nextval)++
+	case ast.LastVal:
+		(*lastval)++
+	case ast.SetVal:
+		(*setval)++
+	}
+	for _, arg := range scalarFunc.GetArgs() {
+		countSequenceFunctions(arg, nextval, lastval, setval)
+	}
 }
 
 // HasGetSetVarFunc checks whether an expression contains SetVar/GetVar function.
@@ -107,6 +138,18 @@ func HasStoredFunc(expr Expression) bool {
 		return true
 	}
 	return slices.ContainsFunc(scalaFunc.GetArgs(), HasStoredFunc)
+}
+
+// HasLoadableFunc checks whether an expression contains a loadable function.
+func HasLoadableFunc(expr Expression) bool {
+	scalaFunc, ok := expr.(*ScalarFunction)
+	if !ok {
+		return false
+	}
+	if _, ok := scalaFunc.Function.(*loadableFuncSig); ok {
+		return true
+	}
+	return slices.ContainsFunc(scalaFunc.GetArgs(), HasLoadableFunc)
 }
 
 // HasAssignSetVarFunc checks whether an expression contains SetVar function and assign a value

@@ -146,6 +146,7 @@ go_library(
         "//pkg/expression",
         "//pkg/expression/aggregation",
         "//pkg/expression/exprctx",
+        "//pkg/expression/expropt",
         "//pkg/expression/sessionexpr",
         "//pkg/extension",
         "//pkg/extension/enterprise/audit",

@@ -21,6 +21,14 @@ func TestLoadableFunctionVisitorCover(t *testing.T) {
 func TestFunctionRestore(t *testing.T) {
 	testCases := []NodeRestoreTestCase{
 		{
+			"create function myfunc returns string soname 'myfunc.so' allow parallel",
+			"CREATE FUNCTION `myfunc` RETURNS STRING SONAME 'myfunc.so' ALLOW PARALLEL",
+		},
+		{
+			"create function myfunc returns string soname 'myfunc.so' disallow parallel",
+			"CREATE FUNCTION `myfunc` RETURNS STRING SONAME 'myfunc.so' DISALLOW PARALLEL",
+		},
+		{
 			"CREATE FUNCTION `myfunc` RETURNS INTEGER SONAME 'myfunc.so'",
 			"CREATE FUNCTION `myfunc` RETURNS INTEGER SONAME 'myfunc.so'",
 		},

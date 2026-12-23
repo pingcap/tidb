@@ -344,6 +344,7 @@ type likeEscapeSpec struct {
 	aggregate                  "AGGREGATE"
 	ago                        "AGO"
 	algorithm                  "ALGORITHM"
+	allow                      "ALLOW"
 	always                     "ALWAYS"
 	any                        "ANY"
 	apply                      "APPLY"
@@ -443,6 +444,7 @@ type likeEscapeSpec struct {
 	directory                  "DIRECTORY"
 	disable                    "DISABLE"
 	disabled                   "DISABLED"
+	disallow                   "DISALLOW"
 	discard                    "DISCARD"
 	disk                       "DISK"
 	do                         "DO"
@@ -589,6 +591,7 @@ type likeEscapeSpec struct {
 	pageChecksum               "PAGE_CHECKSUM"
 	pageCompressed             "PAGE_COMPRESSED"
 	pageCompressionLevel       "PAGE_COMPRESSION_LEVEL"
+	parallel                   "PARALLEL"
 	parser                     "PARSER"
 	partial                    "PARTIAL"
 	partitioning               "PARTITIONING"
@@ -1359,6 +1362,7 @@ type likeEscapeSpec struct {
 	LimitOption                            "Limit option could be integer or parameter marker."
 	Lines                                  "Lines clause"
 	LinesTerminated                        "Lines terminated by"
+	LoadableFunctionParallelOpt            "Optional parallel evaluation clause for scalar UDFs"
 	LoadableFunctionReturnType             "Return type of loadable function"
 	LoadDataSetSpecOpt                     "Optional load data specification"
 	LoadDataOptionListOpt                  "Optional load data option list"
@@ -7348,6 +7352,7 @@ UnReservedKeyword:
 |	"PROCESSLIST"
 |	"SQL_NO_CACHE"
 |	"DISABLE"
+|	"DISALLOW"
 |	"DISABLED"
 |	"ENABLE"
 |	"ENABLED"
@@ -7400,6 +7405,7 @@ UnReservedKeyword:
 |	"ROUTINE" %prec lowerThanFunction
 |	"EVENT"
 |	"ALGORITHM"
+|	"ALLOW"
 |	"DEFINER"
 |	"INVOKER"
 |	"MERGE"
@@ -7442,6 +7448,7 @@ UnReservedKeyword:
 |	"NODEGROUP"
 |	"SYSTEM_TIME"
 |	"PARTIAL"
+|	"PARALLEL"
 |	"SIMPLE"
 |	"REMOVE"
 |	"PARTITIONING"
@@ -17799,7 +17806,7 @@ CreateStoredFunctionStmt:
 		x.FunctionInfo.RetType = $7.(*types.FieldType)
 		$$ = x
 	}
-|	CreateFunctionStmtPrefix Identifier "RETURNS" LoadableFunctionReturnType LoadableFunctionSoname
+|	CreateFunctionStmtPrefix Identifier "RETURNS" LoadableFunctionReturnType LoadableFunctionSoname LoadableFunctionParallelOpt
 	{
 		prefix := $1.(*createFunctionPrefix)
 		if prefix.orReplace {
@@ -17818,6 +17825,7 @@ CreateStoredFunctionStmt:
 		x.FunctionInfo.IsLoadable = true
 		x.FunctionInfo.LoadableReturnType = $4.(types.EvalType)
 		x.FunctionInfo.SoName = $5
+		x.FunctionInfo.AllowParallel = $6.(*bool)
 		parser.inProcedure = false
 		$$ = x
 	}
@@ -17991,6 +17999,22 @@ LoadableFunctionReturnType:
 |	"STRING"
 	{
 		$$ = types.ETString
+	}
+
+LoadableFunctionParallelOpt:
+	/* empty */
+	{
+		$$ = (*bool)(nil)
+	}
+|	"ALLOW" "PARALLEL"
+	{
+		allowParallel := true
+		$$ = &allowParallel
+	}
+|	"DISALLOW" "PARALLEL"
+	{
+		allowParallel := false
+		$$ = &allowParallel
 	}
 
 LoadableFunctionSoname:

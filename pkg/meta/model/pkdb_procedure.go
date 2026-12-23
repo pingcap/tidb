@@ -46,7 +46,8 @@ type ProcedureInfo struct {
 
 // LoadableFunctionInfo contains metadata for creating a loadable function.
 type LoadableFunctionInfo struct {
-	Name       pmodel.CIStr   `json:"name"`
-	SoName     string         `json:"so_name"`
-	ReturnType types.EvalType `json:"return_type"`
+	AllowParallel bool           `json:"allow_parallel,omitempty"`
+	Name          pmodel.CIStr   `json:"name"`
+	SoName        string         `json:"so_name"`
+	ReturnType    types.EvalType `json:"return_type"`
 }

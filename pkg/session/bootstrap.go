@@ -857,6 +857,7 @@ const (
 		ret tinyint NOT NULL DEFAULT '0',
 		dl char(128) NOT NULL DEFAULT '',
 		type enum('function','aggregate') NOT NULL,
+		allow_parallel tinyint NOT NULL DEFAULT 0,
 		PRIMARY KEY (name)
 	) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='User defined functions'`
 
@@ -1071,6 +1072,8 @@ const (
 	// eeversion18 adds mysql.tidb_privilege_integrity for privilege records and
 	// mysql.tidb_code_integrity for SM crypto software self-check baselines.
 	eeversion18 = 18
+	// eeversion19 persists the parallel evaluation policy for loadable UDFs.
+	eeversion19 = 19
 )
 
 const (
@@ -1520,7 +1523,7 @@ var currentBootstrapVersion int64 = version243
 
 // currentEEBootstrapVersion is defined as a variable, so we can modify its value for testing.
 // please make sure this is the largest version
-var currentEEBootstrapVersion int64 = eeversion18
+var currentEEBootstrapVersion int64 = eeversion19
 
 // DDL owner key's expired time is ManagerSessionTTL seconds, we should wait the time and give more time to have a chance to finish it.
 var internalSQLTimeout = owner.ManagerSessionTTL + 15
@@ -1726,6 +1729,7 @@ var (
 		upgradeToEEVer16,
 		upgradeToEEVer17,
 		upgradeToEEVer18,
+		upgradeToEEVer19,
 	}
 )
 
@@ -3851,6 +3855,13 @@ func upgradeToEEVer18(s sessiontypes.Session, ver int64) {
 	}
 	doReentrantDDL(s, CreatePrivilegeIntegrityTable)
 	doReentrantDDL(s, CreateSMCodeIntegrityTable)
+}
+
+func upgradeToEEVer19(s sessiontypes.Session, ver int64) {
+	if ver >= eeversion19 {
+		return
+	}
+	doReentrantDDL(s, "ALTER TABLE mysql.func ADD COLUMN IF NOT EXISTS allow_parallel tinyint NOT NULL DEFAULT 0")
 }
 
 func upgradeToVer243(s sessiontypes.Session, ver int64) {

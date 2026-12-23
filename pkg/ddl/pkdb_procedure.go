@@ -219,9 +219,10 @@ func (e *executor) CreateProcedure(ctx sessionctx.Context, stmt *ast.CreateProce
 		}
 
 		funcInfo := &model.LoadableFunctionInfo{
-			Name:       stmt.ProcedureName.Name,
-			ReturnType: stmt.FunctionInfo.LoadableReturnType,
-			SoName:     stmt.FunctionInfo.SoName,
+			Name:          stmt.ProcedureName.Name,
+			ReturnType:    stmt.FunctionInfo.LoadableReturnType,
+			SoName:        stmt.FunctionInfo.SoName,
+			AllowParallel: stmt.FunctionInfo.AllowParallel != nil && *stmt.FunctionInfo.AllowParallel,
 		}
 		job := &model.Job{
 			Version:        model.GetJobVerInUse(),
@@ -985,13 +986,14 @@ func (w *worker) onCreateLoadableFunction(
 
 	_, err = w.sess.Execute(
 		internalCtx,
-		"INSERT INTO %n.%n (name, ret, dl, type) VALUES (%?, %?, %?, 'function')",
+		"INSERT INTO %n.%n (name, ret, dl, type, allow_parallel) VALUES (%?, %?, %?, 'function', %?)",
 		"create-loadable-function-insert",
 		mysql.SystemDB,
 		"func",
 		funcInfo.Name.L,
 		expression.CastEvalTypeToUDFArgTypeInt(funcInfo.ReturnType),
 		funcInfo.SoName,
+		funcInfo.AllowParallel,
 	)
 	if err != nil {
 		return ver, errors.Trace(err)
@@ -1065,7 +1067,7 @@ func (w *worker) onDropLoadableFunction(jobCtx *jobContext, job *model.Job, args
 	internalCtx := kv.WithInternalSourceType(jobCtx.stepCtx, kv.InternalTxnProcedure)
 	existsRows, err := w.sess.Execute(
 		internalCtx,
-		"SELECT ret, dl, type FROM %n.%n WHERE name=%? LIMIT 1",
+		"SELECT ret, dl, type, allow_parallel FROM %n.%n WHERE name=%? LIMIT 1",
 		"drop-loadable-function-check-exists",
 		mysql.SystemDB,
 		"func",
@@ -1093,13 +1095,14 @@ func (w *worker) onDropLoadableFunction(jobCtx *jobContext, job *model.Job, args
 			// restore mysql.func so UDF visibility can still be driven by infoschema reload.
 			_, _ = w.sess.Execute(
 				internalCtx,
-				"INSERT IGNORE INTO %n.%n (name, ret, dl, type) VALUES (%?, %?, %?, 'function')",
+				"INSERT IGNORE INTO %n.%n (name, ret, dl, type, allow_parallel) VALUES (%?, %?, %?, 'function', %?)",
 				"drop-loadable-function-restore-on-error",
 				mysql.SystemDB,
 				"func",
 				args.Name.L,
 				ret,
 				dl,
+				existsRows[0].GetInt64(3),
 			)
 		}
 	}()

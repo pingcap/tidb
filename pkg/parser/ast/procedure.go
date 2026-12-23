@@ -546,6 +546,7 @@ type CreateProcedureInfo struct {
 		Aggregate          bool
 		LoadableReturnType types.EvalType
 		SoName             string
+		AllowParallel      *bool // nil preserves an omitted clause (defaults to DISALLOW).
 	}
 }
 
@@ -583,6 +584,13 @@ func (n *CreateProcedureInfo) Restore(ctx *format.RestoreCtx) error {
 		}
 		ctx.WriteKeyWord(" SONAME ")
 		ctx.WriteString(n.FunctionInfo.SoName)
+		if allow := n.FunctionInfo.AllowParallel; allow != nil {
+			if *allow {
+				ctx.WriteKeyWord(" ALLOW PARALLEL")
+			} else {
+				ctx.WriteKeyWord(" DISALLOW PARALLEL")
+			}
+		}
 		return nil
 	}
 	if n.FunctionInfo.RetType != nil {

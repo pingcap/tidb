@@ -62,7 +62,14 @@ func loadableFunctionUnsupportedErr() error {
 //
 // In non-cgo builds it's kept as an opaque placeholder so dependent code (e.g. DDL
 // worker / infoschema reload) can compile, but it cannot be used to execute a UDF.
-type LoadableFunctionDef struct{}
+type LoadableFunctionDef struct {
+	AllowParallel bool
+}
+
+// LoadableFunctionMatches always returns false without cgo.
+func LoadableFunctionMatches(string, string, types.EvalType, bool) bool { return false }
+
+func (*loadableFuncSig) allowsParallel() bool { return false }
 
 // Drop releases the shared object handle. In non-cgo builds it's a no-op.
 func (d *LoadableFunctionDef) Drop() {}
@@ -91,6 +98,11 @@ func CreateLoadableFunction(def *LoadableFunctionDef) (exist bool, err error) {
 	logLoadableFunctionUnsupported()
 	_ = def
 	return false, loadableFunctionUnsupportedErr()
+}
+
+// ReplaceLoadableFunction is unsupported without cgo.
+func ReplaceLoadableFunction(*LoadableFunctionDef) error {
+	return loadableFunctionUnsupportedErr()
 }
 
 // DropLoadableFunction removes a loadable function.
@@ -142,9 +154,9 @@ func (c *loadableFuncClass) getFunction(ctx BuildContext, args []Expression) (bu
 // loadableFuncSig is a stub type that only exists so other expression code can
 // compile (e.g. constant folding checks).
 //
-// It embeds builtinFunc purely to satisfy the interface at compile time.
+// Embed the base implementation so expression walkers can inspect arguments.
 type loadableFuncSig struct {
-	builtinFunc
+	baseBuiltinFunc
 }
 
 // CastEvalTypeToUDFArgTypeInt casts the EvalType to an int of MySQL's Item_result enum.

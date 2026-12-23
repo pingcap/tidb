@@ -6,6 +6,31 @@ This directory contains integration tests for TiDB loadable functions (UDF) crea
 CREATE FUNCTION ... RETURNS ... SONAME 'xxx.so';
 ```
 
+## Parallel evaluation in Projection
+
+A loadable scalar UDF defaults to `DISALLOW PARALLEL`. Only declare
+`ALLOW PARALLEL` for thread-safe functions whose results are independent of
+call order and worker-local state. Workers can evaluate rows that a parent
+operator such as LIMIT never consumes. TiDB trusts the declaration and cannot
+verify these properties for a shared library.
+
+```sql
+CREATE FUNCTION plus_one RETURNS INTEGER SONAME 'udf_plus_one.so' ALLOW PARALLEL;
+CREATE FUNCTION word_count RETURNS INTEGER SONAME 'udf_word_count.so' DISALLOW PARALLEL;
+SELECT name, allow_parallel FROM mysql.func;
+```
+
+A parallel Projection uses its existing workers for UDF evaluation only
+when every loadable UDF in that Projection,
+including nested calls, declares `ALLOW PARALLEL`. Each worker initializes
+its own UDF state. Otherwise all loadable UDFs in that Projection run serially.
+This restriction does not serialize calls across sessions.
+
+Check `LoadableUDFConcurrency` in `EXPLAIN ANALYZE` for the configured UDF
+concurrency on a parallel Projection. Other restrictions on Projection
+parallelism still apply. Existing functions retain serial execution after
+upgrade. To change the declaration, drop and recreate the function.
+
 ## Layout
 
 - `run-tests.sh`: build UDF shared objects, start a standalone `tidb-server`, run SQL tests via `mysql_tester`.

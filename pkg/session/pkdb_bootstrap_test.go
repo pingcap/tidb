@@ -182,3 +182,23 @@ func TestUpgradeCreatesSMCodeIntegrityTable(t *testing.T) {
 	require.NoError(t, rows.Next(context.Background(), chk))
 	require.Equal(t, 1, chk.NumRows())
 }
+
+func TestUpgradeLoadableFunctionParallelPolicy(t *testing.T) {
+	store, dom := CreateStoreAndBootstrap(t)
+	defer func() { require.NoError(t, store.Close()) }()
+	defer dom.Close()
+	se := CreateSessionAndSetID(t, store)
+	defer se.Close()
+	MustExec(t, se, "alter table mysql.func drop column allow_parallel")
+	MustExec(t, se, "insert into mysql.func (name,ret,dl,type) values ('legacy_udf',2,'legacy.so','function')")
+	MustExec(t, se, "commit")
+	upgradeToEEVer19(se, eeversion18)
+	upgradeToEEVer19(se, eeversion18)
+	rows := MustExecToRecodeSet(t, se, "select allow_parallel from mysql.func where name='legacy_udf'")
+	defer rows.Close()
+	chk := rows.NewChunk(nil)
+	require.NoError(t, rows.Next(context.Background(), chk))
+	require.Equal(t, 1, chk.NumRows())
+	require.False(t, chk.GetRow(0).IsNull(0))
+	require.Zero(t, chk.GetRow(0).GetInt64(0))
+}
