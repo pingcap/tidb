@@ -17,7 +17,8 @@
 //! a detached request.
 
 use std::sync::Arc;
-use tidb_goruntime::sync::{Mutex, MutexGuard};
+
+use crate::SharedList;
 
 const MAX_WARNING_COUNT: usize = u16::MAX as usize;
 
@@ -73,7 +74,7 @@ pub struct Warning {
 /// appended by a detached request remain visible to its owning session.
 #[derive(Clone, Debug, Default)]
 pub struct WarningCollector {
-    warnings: Arc<Mutex<Vec<Warning>>>,
+    warnings: Arc<SharedList<Warning>>,
 }
 
 impl WarningCollector {
@@ -101,7 +102,7 @@ impl WarningCollector {
     /// Returns a stable snapshot of all warnings currently collected.
     #[must_use]
     pub fn warnings(&self) -> Vec<Warning> {
-        self.lock().clone()
+        self.warnings.with(|warnings| warnings.clone())
     }
 
     /// Removes and returns every warning collected so far, leaving the shared
@@ -112,13 +113,13 @@ impl WarningCollector {
     /// appends into the same buffer the next drain reads.
     #[must_use]
     pub fn take(&self) -> Vec<Warning> {
-        std::mem::take(&mut *self.lock())
+        self.warnings.take()
     }
 
     /// Returns the number of currently collected warnings.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.lock().len()
+        self.warnings.len()
     }
 
     /// Reports whether no warnings have been collected.
@@ -137,11 +138,8 @@ impl WarningCollector {
     /// sole owner (`Arc::get_mut`), returning `false` if any detached clone
     /// still shares the handler.
     pub fn try_reset_in_place(&mut self) -> bool {
-        if let Some(mutex) = Arc::get_mut(&mut self.warnings) {
-            mutex
-                .get_mut()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
+        if let Some(warnings) = Arc::get_mut(&mut self.warnings) {
+            warnings.clear();
             true
         } else {
             false
@@ -169,16 +167,11 @@ impl WarningCollector {
 
     /// Appends an already-classified warning without losing its code namespace.
     pub fn append_owned_warning(&self, warning: Warning) {
-        let mut warnings = self.lock();
-        if warnings.len() < MAX_WARNING_COUNT {
-            warnings.push(warning);
-        }
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Vec<Warning>> {
-        self.warnings
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.warnings.with(|warnings| {
+            if warnings.len() < MAX_WARNING_COUNT {
+                warnings.push(warning);
+            }
+        });
     }
 }
 

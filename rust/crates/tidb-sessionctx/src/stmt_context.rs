@@ -23,6 +23,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use tidb_goruntime::sync::Mutex;
 
 use tidb_datatype::Datum;
+use tidb_context::SharedList;
 use tidb_context::WarningLevel;
 use tidb_context::WarningCollector;
 use tidb_kv::ReplicaReadType;
@@ -399,7 +400,7 @@ struct StatementRangeFallback {
 }
 
 struct PlannerWarningAppender {
-    warnings: Arc<Mutex<Vec<SqlWarn>>>,
+    warnings: Arc<SharedList<SqlWarn>>,
 }
 
 impl tidb_context::WarnAppender for PlannerWarningAppender {
@@ -414,10 +415,7 @@ impl tidb_context::WarnAppender for PlannerWarningAppender {
 
 impl PlannerWarningAppender {
     fn append(&self, level: WarningLevel, err: tidb_context::WarnErr) {
-        self.warnings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(SqlWarn::new(level, err));
+        self.warnings.push(SqlWarn::new(level, err));
     }
 }
 
@@ -1027,14 +1025,6 @@ fn reset_atomic_bool(slot: &mut Arc<AtomicBool>) {
     reset_arc(slot, |b| *b.get_mut() = false);
 }
 
-fn reset_mutex_vec<T>(slot: &mut Arc<Mutex<Vec<T>>>) {
-    reset_arc(slot, |m| {
-        m.get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-    });
-}
-
 fn reset_plain_bool(slot: &mut Arc<tidb_hack::go_plain::GoPlain<bool>>) {
     reset_arc(slot, |b| *b.get_mut() = false);
 }
@@ -1045,7 +1035,7 @@ fn reset_plain_option<T>(slot: &mut Arc<tidb_hack::go_plain::GoPlain<Option<T>>>
 
 struct ReusableStmtCells {
     cells: Arc<StmtCells>,
-    warnings: Arc<Mutex<Vec<SqlWarn>>>,
+    warnings: Arc<SharedList<SqlWarn>>,
     used_stats_info: Arc<Mutex<BTreeMap<i64, tidb_stmtctx::used_stats::SharedUsedStatsInfo>>>,
     statement_priority: Arc<std::sync::atomic::AtomicU8>,
     stmt_safe_ts: Arc<std::sync::OnceLock<u64>>,
@@ -1085,7 +1075,7 @@ impl ReusableStmtCells {
 struct StmtCells {
     /// Go `StmtCtx.ExtraWarnHandler`: diagnostics retained for slow-log
     /// output, but deliberately excluded from SHOW WARNINGS and OK counts.
-    extra_warnings: Mutex<Vec<SqlWarn>>,
+    extra_warnings: SharedList<SqlWarn>,
     /// Go's `StatementContext.LastMessage`, which UPDATE publishes for the
     /// OK packet's length-encoded info field.
     message: Mutex<String>,
@@ -1109,7 +1099,7 @@ struct StmtCells {
     /// the same reporting contract lives here: while the cop depth is open,
     /// warnings accumulate deduplicated in this buffer instead of the row
     /// buffer, and [`StmtContext::take_warnings`] appends them once.
-    cop_batch_warnings: Mutex<Vec<SqlWarn>>,
+    cop_batch_warnings: SharedList<SqlWarn>,
     /// How many coprocessor-equivalent evaluations are open on this thread.
     /// An atomic so parallel agg workers sharing the context stay `Sync`.
     cop_eval_depth: AtomicU32,
@@ -1245,7 +1235,7 @@ impl StmtCells {
 
     /// Every cell back to its new value, in place.
     fn reset(&mut self) {
-        self.extra_warnings.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        self.extra_warnings.clear();
         reset_in(&mut self.message, |m| {
             m.get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1256,7 +1246,7 @@ impl StmtCells {
             let _ = lock.take();
         });
         reset_in(&mut self.show_retrieval, |s| s.clear());
-        self.cop_batch_warnings.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        self.cop_batch_warnings.clear();
         reset_in(&mut self.cop_eval_depth, |d| *d.get_mut() = 0);
         self.index_force.set(false);
         reset_in(&mut self.rand_seeded, |m| {
@@ -2733,7 +2723,7 @@ pub struct StmtContextData {
     /// `IF EXISTS` that swallowed an error files it as a `Note`, which
     /// `SHOW WARNINGS` prints in its `Level` column. Without the level here
     /// every executor-tier note would arrive at the session as a `Warning`.
-    warnings: Arc<Mutex<Vec<SqlWarn>>>,
+    warnings: Arc<SharedList<SqlWarn>>,
     /// The statement's per-statement cells, in one allocation: context
     /// clones share them, and a reused context resets them in place.
     cells: Arc<StmtCells>,
@@ -3221,7 +3211,7 @@ impl StmtContextData {
             None => self.cells = Arc::new(StmtCells::new()),
         }
 
-        reset_mutex_vec(&mut self.warnings);
+        reset_arc(&mut self.warnings, SharedList::clear);
         reset_arc(&mut self.used_stats_info, |m| {
             m.get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -6386,10 +6376,7 @@ impl StmtContext {
             warnings: self.warning_count(),
             extra_warnings: self
                 .cells
-                .extra_warnings
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .len(),
+                .extra_warnings.len(),
             tracker: self.cells.range_fallback.get().map(|state| state.tracker.save()),
             skip_plan_cache_reason: self
                 .cells
@@ -6408,10 +6395,7 @@ impl StmtContext {
     pub fn restore_logical_plan_build_ctx(&self, saved: &LogicalPlanBuildState) {
         self.truncate_warnings(saved.warnings);
         self.0.shared().set_ignore_calc_found_rows(saved.ignore_calc_found_rows);
-        self.cells.extra_warnings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .truncate(saved.extra_warnings);
+        self.cells.extra_warnings.truncate(saved.extra_warnings);
         if let (Some(state), Some(tracker)) = (self.cells.range_fallback.get(), &saved.tracker) {
             let (use_cache, cache_type, unqualified, force, always_warn) = tracker.clone();
             state
@@ -8446,25 +8430,17 @@ impl StmtContext {
     /// ordinary statement warning path.
     #[must_use]
     pub fn take_extra_warnings(&self) -> Vec<SqlWarn> {
-        std::mem::take(
-            &mut *self
-                .cells
-                .extra_warnings
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        self.cells.extra_warnings.take()
     }
 
     /// Records one optimizer warning even when physical-plan enumeration
     /// revisits the same logical operator through several candidates.
     pub fn append_warning_once_parts(&self, code: u16, message: &str) {
-        if self
-            .warnings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .any(|warning| warning.code() == code && warning.message() == message)
-        {
+        let recorded = !self.warnings.is_empty()
+            && self.warnings.with(|warnings| {
+                warnings.iter().any(|warning| warning.code() == code && warning.message() == message)
+            });
+        if recorded {
             return;
         }
         self.append_warning(code, message);
@@ -8722,37 +8698,23 @@ impl StmtContext {
     /// `warnCnt` bookmark in `doDupRowUpdate` (`pkg/executor/insert.go:479`).
     #[must_use]
     pub fn warning_count(&self) -> usize {
-        self.warnings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
+        self.warnings.len()
     }
 
     /// Go `StatementContext.TruncateWarnings`: drops the warnings recorded
     /// after the first `start`, for work that is redone from that point.
     pub fn truncate_warnings(&self, start: usize) {
-        self.warnings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .truncate(start);
+        self.warnings.truncate(start);
     }
 
     /// Removes and returns the warnings recorded after the first `start`.
     pub fn split_off_warnings(&self, start: usize) -> Vec<SqlWarn> {
-        let mut warnings = self
-            .warnings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let start = start.min(warnings.len());
-        warnings.split_off(start)
+        self.warnings.split_off(start)
     }
 
     /// Appends warnings taken off with [`Self::split_off_warnings`].
     pub fn extend_warnings(&self, extra: Vec<SqlWarn>) {
-        self.warnings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend(extra);
+        self.warnings.extend(extra);
     }
 
     /// Publishes the statement's human-readable info string for the protocol
@@ -8828,12 +8790,7 @@ impl StmtContext {
     /// Drains local diagnostics without consuming the shared coprocessor sinks.
     #[must_use]
     pub fn take_local_warnings(&self) -> Vec<SqlWarn> {
-        std::mem::take(
-            &mut *self
-                .warnings
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        self.warnings.take()
     }
 
     /// Drains local and coprocessor warnings for statement delivery.
@@ -8849,13 +8806,7 @@ impl StmtContext {
         // The coprocessor-equivalent batch next: these are the warnings a
         // pushed filter raised inside a source, reported TiKV-style (one entry
         // per DISTINCT message; see the field's doc).
-        for warning in std::mem::take(
-            &mut *self
-                .cells
-                .cop_batch_warnings
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        ) {
+        for warning in self.cells.cop_batch_warnings.take() {
             if warnings.len() >= MAX_WARNING_COUNT {
                 break;
             }
@@ -8942,21 +8893,18 @@ impl StmtContext {
         // installs: `redactMaskingWarning`.
         let warning = if self.redact_diagnostics() { redact_masking_warning(warning, false) } else { warning };
         if self.cells.cop_eval_depth.load(Ordering::Relaxed) > 0 {
-            let mut batch = self
-                .cells
-                .cop_batch_warnings
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             // TiKV's EvalWarnings keeps the FIRST of every equal (code,
             // message) pair and drops the rest, so a cast that fails once per
             // row of a whole scan reports once.
-            if batch.len() < MAX_WARNING_COUNT
-                && !batch.iter().any(|seen| {
-                    seen.code() == warning.code() && seen.message() == warning.message()
-                })
-            {
-                batch.push(warning);
-            }
+            self.cells.cop_batch_warnings.with(|batch| {
+                if batch.len() < MAX_WARNING_COUNT
+                    && !batch.iter().any(|seen| {
+                        seen.code() == warning.code() && seen.message() == warning.message()
+                    })
+                {
+                    batch.push(warning);
+                }
+            });
             return;
         }
         // Go keeps ONE warning buffer in order of occurrence, and a constant
@@ -8965,31 +8913,18 @@ impl StmtContext {
         // only when drained, so an executor warning appended first would
         // overtake it: move the stash in ahead of every later append.
         let folded = tidb_context::fold_warnings::take_fold_warnings();
-        let mut warnings = self
-            .warnings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for fold_warning in folded {
-            if warnings.len() >= MAX_WARNING_COUNT {
-                break;
-            }
-            warnings.push(fold_warning);
-        }
-        if warnings.len() >= MAX_WARNING_COUNT {
-            return;
-        }
-        warnings.push(warning);
+        self.warnings.with(|warnings| {
+            let room = MAX_WARNING_COUNT.saturating_sub(warnings.len());
+            warnings.extend(folded.into_iter().chain([warning]).take(room));
+        });
     }
 
     fn append_extra_leveled(&self, level: WarningLevel, code: u16, message: &str) {
-        let mut warnings = self
-            .cells
-            .extra_warnings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if warnings.len() < MAX_WARNING_COUNT {
-            warnings.push(SqlWarn::with_code(level, code, message));
-        }
+        self.cells.extra_warnings.with(|warnings| {
+            if warnings.len() < MAX_WARNING_COUNT {
+                warnings.push(SqlWarn::with_code(level, code, message));
+            }
+        });
     }
 }
 
@@ -9628,19 +9563,11 @@ impl Columns for StmtContext {
     }
 
     fn truncate_warnings(&self, bookmark: usize) {
-        self.warnings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .truncate(bookmark);
+        self.warnings.truncate(bookmark);
     }
 
     fn take_warnings_since(&self, bookmark: usize) -> Vec<SqlWarn> {
-        let mut warnings = self
-            .warnings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let taken = warnings.drain(bookmark..).collect();
-        taken
+        self.warnings.split_off(bookmark)
     }
 
     /// The same three mode bits the WRITE path reads from

@@ -27,11 +27,13 @@
 use tidb_jemalloc as _;
 
 mod collector;
+mod shared_list;
 pub mod fold_warnings;
 mod plancache;
 mod warn;
 
 pub use collector::{Warning, WarningClass, WarningCollector, WarningLevel};
+pub use shared_list::SharedList;
 
 pub use plancache::{PlanCacheTracker, PlanCacheType, RangeFallbackHandler};
 pub use warn::{
