@@ -41,6 +41,7 @@ import (
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1954,6 +1955,60 @@ func TestPointGetWithSelectLock(t *testing.T) {
 	tk.MustExec("set @@tidb_isolation_read_engines='tidb,tiflash';")
 	for _, sql := range sqls {
 		tk.MustQuery(sql)
+	}
+}
+
+// TestForUpdateWithColumnarCommonHandlePrefix checks that a single-column
+// columnar index cannot turn a primary key prefix into a point lookup.
+func TestForUpdateWithColumnarCommonHandlePrefix(t *testing.T) {
+	for _, indexType := range []string{"fulltext", "vector"} {
+		t.Run(indexType, func(t *testing.T) {
+			if indexType == "fulltext" && kerneltype.IsNextGen() {
+				setStarterDeployModeForFTSTest(t)
+			}
+			store, dom := testkit.CreateMockStoreAndDomain(t)
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("set sql_mode = 'STRICT_TRANS_TABLES'")
+			tk.MustExec("set tidb_isolation_read_engines = 'tikv,tiflash,tidb'")
+			tk.MustExec("create table docs (tenant int, id int, body text, embedding vector(2), primary key (tenant, id) clustered)")
+			tk.MustExec("insert into docs values (1, 10, 'hello', '[1,2]'), (1, 20, 'world', '[2,3]'), (2, 30, 'hello', '[3,4]')")
+			tk.MustExec("create table refs (doc_id int)")
+			tk.MustExec("insert into refs values (10)")
+
+			// Mock the columnar index and its replica so the same locking reads run on both kernels.
+			tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("docs"))
+			require.NoError(t, err)
+			meta := tbl.Meta()
+			meta.TiFlashReplica = &model.TiFlashReplicaInfo{Count: 1, Available: true}
+			idx := &model.IndexInfo{ID: meta.MaxIndexID + 1, Name: ast.NewCIStr("columnar_idx"), State: model.StatePublic}
+			if indexType == "fulltext" {
+				idx.Columns = []*model.IndexColumn{{Name: ast.NewCIStr("body"), Offset: 2, Length: types.UnspecifiedLength}}
+				idx.FullTextInfo = &model.FullTextIndexInfo{ParserType: model.FullTextParserTypeStandardV1}
+			} else {
+				idx.Columns = []*model.IndexColumn{{Name: ast.NewCIStr("embedding"), Offset: 3, Length: types.UnspecifiedLength}}
+				idx.VectorInfo = &model.VectorIndexInfo{Kind: model.VectorIndexKindHNSW, Dimension: 2, DistanceMetric: model.DistanceMetricCosine}
+			}
+			meta.Indices = append(meta.Indices, idx)
+
+			tk.MustExec("begin")
+			tk.MustQuery("select id from docs where tenant = 1 for update").Sort().Check(testkit.Rows("10", "20"))
+			tk.MustQuery("select id from docs where tenant = 1 and id = 10 for update").Check(testkit.Rows("10"))
+			tk.MustQuery("select d.body from refs r left join docs d on d.tenant = 1 and d.id = r.doc_id for update").Check(testkit.Rows("hello"))
+			tk.MustExec("rollback")
+
+			if indexType == "fulltext" && kerneltype.IsNextGen() {
+				// A real text predicate still needs TiFlash, even with a complete primary key.
+				tk.MustExec("set sql_mode = ''")
+				tk.MustExec("begin")
+				for _, cond := range []string{"tenant = 1", "tenant = 1 and id = 10"} {
+					plan := tk.MustQuery("explain format='brief' select id from docs where " + cond + " and fts_match_word('hello', body) for update")
+					plan.CheckContain("mpp[tiflash]")
+					plan.CheckContain("ftsIndex:")
+				}
+				tk.MustExec("rollback")
+			}
+		})
 	}
 }
 

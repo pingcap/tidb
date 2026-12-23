@@ -25,7 +25,6 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/cost"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/util"
-	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"go.uber.org/zap"
 )
@@ -486,7 +485,7 @@ func buildIntoAccessPath(
 	// comparing the row count just for estimation here.
 	pathsForEstimate := make([]*util.AccessPath, 0, len(allAlternativePaths))
 	for _, oneORBranch := range allAlternativePaths {
-		pathsWithMinRowCount := slices.MinFunc(oneORBranch, cmpAlternatives(ds.SCtx().GetSessionVars()))
+		pathsWithMinRowCount := slices.MinFunc(oneORBranch, cmpAlternatives(ds))
 		pathsForEstimate = append(pathsForEstimate, pathsWithMinRowCount...)
 	}
 	possiblePath.CountAfterAccess = estimateCountAfterAccessForIndexMergeOR(ds, pathsForEstimate)
@@ -494,19 +493,15 @@ func buildIntoAccessPath(
 	return possiblePath
 }
 
-func cmpAlternatives(sessionVars *variable.SessionVars) func(lhs, rhs []*util.AccessPath) int {
+func cmpAlternatives(ds *logicalop.DataSource) func(lhs, rhs []*util.AccessPath) int {
+	tc := ds.SCtx().GetSessionVars().StmtCtx.TypeCtx()
 	allPointOrEmptyRange := func(paths []*util.AccessPath) bool {
-		// Prefer the path with empty range or all point ranges.
+		// Prefer empty ranges and complete points on a table or unique index.
 		for _, path := range paths {
-			// 1. It's not empty range.
-			if len(path.Ranges) > 0 &&
-				// 2-1. It's not point range on table path.
-				((path.IsTablePath() &&
-					!path.OnlyPointRange(sessionVars.StmtCtx.TypeCtx())) ||
-					// 2-2. It's not point range on unique index.
-					(!path.IsTablePath() &&
-						len(path.Ranges) > 0 &&
-						!(path.OnlyPointRange(sessionVars.StmtCtx.TypeCtx()) && path.Index.Unique))) {
+			if len(path.Ranges) == 0 {
+				continue
+			}
+			if !path.OnlyPointRange(tc, ds.TableInfo) || (!path.IsTablePath() && !path.Index.Unique) {
 				return false
 			}
 		}
