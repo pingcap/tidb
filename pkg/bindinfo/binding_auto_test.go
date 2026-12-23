@@ -187,7 +187,14 @@ func TestCheckBindingPrivileges(t *testing.T) {
 	}
 }
 
-func TestExplainExplorePrivilegeGuard(t *testing.T) {
+func TestExplainExploreBindings(t *testing.T) {
+	t.Run("PrivilegeGuard", testExplainExplorePrivilegeGuard)
+	t.Run("StaleBinding", testExplainExploreStaleBinding)
+	t.Run("WildcardMetadata", testExplainExploreWildcardMetadata)
+	t.Run("WildcardPrivileges", testExplainExploreWildcardPrivileges)
+}
+
+func testExplainExplorePrivilegeGuard(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -249,7 +256,7 @@ func TestExplainExplorePrivilegeGuard(t *testing.T) {
 	}
 }
 
-func TestExplainExploreStaleBinding(t *testing.T) {
+func testExplainExploreStaleBinding(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -306,7 +313,7 @@ func (p *exploreCountingSessionPool) Get() (pools.Resource, error) {
 	return p.mockSessionPool.Get()
 }
 
-func TestExplainExploreWildcardMetadata(t *testing.T) {
+func testExplainExploreWildcardMetadata(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -339,7 +346,7 @@ func TestExplainExploreWildcardMetadata(t *testing.T) {
 	}
 }
 
-func TestExplainExploreWildcardPrivileges(t *testing.T) {
+func testExplainExploreWildcardPrivileges(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
