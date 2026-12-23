@@ -904,6 +904,13 @@ pub fn set_wait_time_when_error_occurred(dur: Duration) {
     WAIT_TIME_WHEN_ERROR_OCCURRED.store(i64::try_from(dur.as_nanos()).unwrap_or(i64::MAX), Ordering::Relaxed);
 }
 
+/// The `ddl.SetWaitTimeWhenErrorOccurred` of Go's ddl `main_test.go`s, for
+/// the shared mock stores: a failed step is retried soon, unless the test
+/// already chose its own wait.
+pub fn shorten_wait_time_when_error_occurred_for_test() {
+    let _ = WAIT_TIME_WHEN_ERROR_OCCURRED.compare_exchange(1_000_000_000, 10_000_000, Ordering::Relaxed, Ordering::Relaxed);
+}
+
 /// Go `generalWorkerCnt`.
 const GENERAL_WORKER_CNT: usize = 10;
 /// Go `reorgWorkerCnt`.

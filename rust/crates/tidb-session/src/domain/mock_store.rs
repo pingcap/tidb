@@ -216,6 +216,7 @@ impl MockStoreDomain {
 /// histogram an ANALYZE or `h.Update` reads (`columnStatsFromStorage`'s
 /// `lease > 0` condition), and no background worker reloads statistics.
 fn testkit_config() -> Result<NodeConfig, String> {
+    tidb_ddl::worker::shorten_wait_time_when_error_occurred_for_test();
     // Go `teststore.NewMockStoreWithoutBootstrap`: a NextGen mock store runs in
     // the SYSTEM keyspace with the DXF service scope, so its node registers
     // as a `dxf_service` node.

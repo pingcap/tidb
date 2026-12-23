@@ -82,12 +82,13 @@ impl TestKit {
 
     /// Go `createTiFlashContext` (`pkg/ddl/tests/tiflash`): a store with two
     /// TiFlash stores (`tiflash0`, `tiflash1`), a `MockTiFlash` that knows
-    /// them installed as infosync's (`infosync.SetMockTiFlash`), and
-    /// `PollTiFlashInterval` at one second.
+    /// them installed as infosync's (`infosync.SetMockTiFlash`), and a short
+    /// `PollTiFlashInterval`. Go's is one second because its tests sleep for
+    /// their rounds; these count them (`wait_poll_rounds_for_test`).
     #[must_use]
     pub fn new_with_tiflash_context() -> (Self, std::sync::Arc<tidb_domain_infosync::tiflash_manager::MockTiFlash>) {
-        tidb_ddl::tiflash_replica_manager::set_poll_tiflash_interval(std::time::Duration::from_millis(1000));
-        tidb_ddl::tiflash_replica_manager::PULL_TIFLASH_PD_TICK.store(60, std::sync::atomic::Ordering::SeqCst);
+        tidb_ddl::tiflash_replica_manager::set_poll_tiflash_interval(std::time::Duration::from_millis(50));
+        tidb_ddl::tiflash_replica_manager::PULL_TIFLASH_PD_TICK.store(60 * 20, std::sync::atomic::Ordering::SeqCst);
         let tiflash = std::sync::Arc::new(tidb_domain_infosync::tiflash_manager::MockTiFlash::new());
         let tk = Self::new_with_mock_tiflash(2);
         for (store_id, address) in tk.session.mock_tiflash_stores_for_test() {

@@ -455,6 +455,23 @@ fn replica_tables(catalog: &tidb_infoschema::SessionExtendedInfoSchema) -> Vec<R
     tables
 }
 
+/// Rounds the process's pollers have finished.
+static POLL_ROUNDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Go tests' `time.Sleep(ddl.PollTiFlashInterval * rounds)`: returns once
+/// `rounds` poll rounds that began after the call have finished, however long
+/// a loaded machine takes over them.
+pub fn wait_poll_rounds_for_test(rounds: u32) {
+    use std::sync::atomic::Ordering::SeqCst;
+    // One more: the round running now began before the call.
+    let target = POLL_ROUNDS.load(SeqCst) + u64::from(rounds) + 1;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while POLL_ROUNDS.load(SeqCst) < target {
+        assert!(std::time::Instant::now() < deadline, "the TiFlash replica poller stopped polling");
+        tidb_goruntime::proc::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Node-owned worker, stopped and joined before DDL and PD are shut down.
 #[must_use = "retain the poller until node shutdown; dropping it stops the worker"]
 pub struct TiFlashReplicaPoller {
@@ -474,6 +491,7 @@ impl TiFlashReplicaPoller {
                     Err(mpsc::RecvTimeoutError::Timeout)
                 ) {
                     poll();
+                    POLL_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
             })
             .expect("the TiFlash replica poller starts");

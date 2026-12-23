@@ -81,8 +81,8 @@ impl MetaSnapshot for MetaStore {
     fn scan_prefix(&mut self, prefix: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
         Ok(self
             .pairs
-            .iter()
-            .filter(|(key, _)| key.starts_with(prefix))
+            .range(prefix.to_vec()..)
+            .take_while(|(key, _)| key.starts_with(prefix))
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect())
     }
