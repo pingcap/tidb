@@ -738,14 +738,38 @@ func (w *worker) HandleJobDone(d *ddlCtx, job *model.Job, t *meta.Meta) error {
 	return nil
 }
 
-func (w *worker) HandleDDLJobTable(d *ddlCtx, job *model.Job) (int64, error) {
+func (w *worker) waitBeforeRetry(d *ddlCtx, job *model.Job, waitErr error, panicked bool) {
+	// Do not hold the global schema version lock during the retry sleep.
+	d.unlockSchemaVersion(job.ID)
+	waitTime := GetWaitTimeWhenErrorOccurred()
+	w.jobLogger(job).Info("run DDL job failed, sleeps a while then retries it.",
+		zap.Duration("waitTime", waitTime), zap.Error(waitErr), zap.Bool("panicked", panicked))
+	// wait a while to retry again. If we don't wait here, DDL will retry this job immediately,
+	// which may act like a deadlock.
+	var doneCh <-chan struct{}
+	if w.ctx != nil {
+		doneCh = w.ctx.Done()
+	}
+	select {
+	case <-time.After(waitTime):
+	case <-doneCh:
+	}
+}
+
+func (w *worker) HandleDDLJobTable(d *ddlCtx, job *model.Job) (retVer int64, retErr error) {
 	var (
 		err       error
 		schemaVer int64
 		runJobErr error
+		panicked  bool
 	)
 	defer func() {
-		w.unlockSeqNum(err)
+		if retErr != nil && panicked && !dbterror.ErrNotOwner.Equal(retErr) {
+			w.waitBeforeRetry(d, job, retErr, true)
+		}
+	}()
+	defer func() {
+		w.unlockSeqNum(retErr)
 	}()
 
 	err = w.sess.Begin()
@@ -791,7 +815,9 @@ func (w *worker) HandleDDLJobTable(d *ddlCtx, job *model.Job) (int64, error) {
 
 	// If running job meets error, we will save this error in job Error
 	// and retry later if the job is not cancelled.
-	schemaVer, runJobErr = w.runDDLJob(d, t, job)
+	entrySchemaState := job.SchemaState
+	entryRawArgs := job.RawArgs
+	schemaVer, panicked, runJobErr = w.runDDLJobWithPanic(d, t, job)
 
 	d.mu.RLock()
 	d.mu.hook.OnJobRunAfter(job)
@@ -804,7 +830,15 @@ func (w *worker) HandleDDLJobTable(d *ddlCtx, job *model.Job) (int64, error) {
 		return 0, err
 	}
 
-	if runJobErr != nil && !job.IsRollingback() && !job.IsRollbackDone() {
+	if panicked {
+		// Discard any partial uncommitted KV writes and in-memory job mutations
+		// made before the panic while preserving State/ErrorCount/Error set by countForPanic.
+		w.sess.Reset()
+		schemaVer = 0
+		job.SchemaState = entrySchemaState
+		job.RawArgs = entryRawArgs
+		job.Args = nil
+	} else if runJobErr != nil && !job.IsRollingback() && !job.IsRollbackDone() {
 		// If the running job meets an error
 		// and the job state is rolling back, it means that we have already handled this error.
 		// Some DDL jobs (such as adding indexes) may need to update the table info and the schema version,
@@ -823,7 +857,7 @@ func (w *worker) HandleDDLJobTable(d *ddlCtx, job *model.Job) (int64, error) {
 		d.unlockSchemaVersion(job.ID)
 		return 0, err
 	}
-	err = w.updateDDLJob(job, runJobErr != nil)
+	err = w.updateDDLJob(job, runJobErr != nil || panicked)
 	if err = w.handleUpdateJobError(t, job, err); err != nil {
 		w.sess.Rollback()
 		d.unlockSchemaVersion(job.ID)
@@ -839,13 +873,11 @@ func (w *worker) HandleDDLJobTable(d *ddlCtx, job *model.Job) (int64, error) {
 	}
 	w.registerSync(job)
 
-	// If error is non-retryable, we can ignore the sleep.
-	if runJobErr != nil && errorIsRetryable(runJobErr, job) {
-		w.jobLogger(job).Info("run DDL job failed, sleeps a while then retries it.",
-			zap.Duration("waitTime", GetWaitTimeWhenErrorOccurred()), zap.Error(runJobErr))
-		// wait a while to retry again. If we don't wait here, DDL will retry this job immediately,
-		// which may act like a deadlock.
-		time.Sleep(GetWaitTimeWhenErrorOccurred())
+	// If error is non-retryable, we can ignore the sleep unless the job panicked
+	// and must retry.
+	if panicked || (runJobErr != nil && errorIsRetryable(runJobErr, job)) {
+		w.unlockSeqNum(nil)
+		w.waitBeforeRetry(d, job, runJobErr, panicked)
 	}
 
 	return schemaVer, nil
@@ -921,10 +953,14 @@ func chooseLeaseTime(t, max time.Duration) time.Duration {
 }
 
 // countForPanic records the error count for DDL job.
-func (w *worker) countForPanic(job *model.Job) {
-	// If run DDL job panic, just cancel the DDL jobs.
-	if job.State == model.JobStateRollingback {
-		job.State = model.JobStateCancelled
+func (w *worker) countForPanic(job *model.Job, entryState model.JobState) {
+	// Keep an already-persisted rollback job in JobStateRollingback so a
+	// transient panic does not abandon non-public schema cleanup on the first
+	// failure. If a running or cancelling step panicked after mutating
+	// job.State to JobStateRollingback in memory before commit, move to
+	// JobStateCancelling to re-enter rollback conversion cleanly.
+	if entryState == model.JobStateRollingback {
+		job.State = model.JobStateRollingback
 	} else {
 		job.State = model.JobStateCancelling
 	}
@@ -985,9 +1021,16 @@ func (w *worker) processJobPausingRequest(d *ddlCtx, job *model.Job) (isRunnable
 
 // runDDLJob runs a DDL job. It returns the current schema version in this transaction and the error.
 func (w *worker) runDDLJob(d *ddlCtx, t *meta.Meta, job *model.Job) (ver int64, err error) {
+	ver, _, err = w.runDDLJobWithPanic(d, t, job)
+	return ver, err
+}
+
+func (w *worker) runDDLJobWithPanic(d *ddlCtx, t *meta.Meta, job *model.Job) (ver int64, panicked bool, err error) {
+	entryState := job.State
 	defer tidbutil.Recover(metrics.LabelDDLWorker, fmt.Sprintf("%s runDDLJob", w),
 		func() {
-			w.countForPanic(job)
+			panicked = true
+			w.countForPanic(job, entryState)
 		}, false)
 
 	// Mock for run ddl job panic.
@@ -1005,18 +1048,19 @@ func (w *worker) runDDLJob(d *ddlCtx, t *meta.Meta, job *model.Job) (ver int64, 
 	}()
 	if job.IsFinished() {
 		w.jobLogger(job).Debug("finish DDL job", zap.String("category", "ddl"), zap.String("job", job.String()))
-		return ver, err
+		return ver, false, err
 	}
 
 	// The cause of this job state is that the job is cancelled by client.
 	if job.IsCancelling() {
 		w.jobLogger(job).Debug("cancel DDL job", zap.String("job", job.String()))
-		return convertJob2RollbackJob(w, d, t, job)
+		ver, err = convertJob2RollbackJob(w, d, t, job)
+		return ver, false, err
 	}
 
 	isRunnable, err := w.processJobPausingRequest(d, job)
 	if !isRunnable {
-		return ver, err
+		return ver, false, err
 	}
 
 	// It would be better to do the positive check, but no idea to list all valid states here now.
@@ -1163,7 +1207,7 @@ func (w *worker) runDDLJob(d *ddlCtx, t *meta.Meta, job *model.Job) (ver int64, 
 	if err != nil {
 		err = w.countForError(err, job)
 	}
-	return ver, err
+	return ver, false, err
 }
 
 func loadDDLVars(w *worker) error {

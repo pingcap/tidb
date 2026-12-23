@@ -16,8 +16,10 @@ package ddl
 
 import (
 	"context"
+	"errors"
 	"time"
 
+	"github.com/ngaut/pools"
 	"github.com/pingcap/tidb/pkg/ddl/copr"
 	"github.com/pingcap/tidb/pkg/ddl/internal/session"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -166,4 +168,15 @@ func RunStockDropIndexForTest(dIntf DDL, t *meta.Meta, job *model.Job) (int64, e
 func InsertDeleteRangeForTest(ctx context.Context, sctx sessionctx.Context, job *model.Job) error {
 	var ea elementIDAlloc
 	return insertJobIntoDeleteRangeTable(ctx, sctx, job, &ea)
+}
+
+// CountForPanicForTest invokes worker.countForPanic directly in tests.
+func CountForPanicForTest(job *model.Job, entryState model.JobState) {
+	resPool := pools.NewResourcePool(func() (pools.Resource, error) {
+		return nil, errors.New("test session pool unavailable")
+	}, 1, 1, 0)
+	pool := session.NewSessionPool(resPool, nil)
+	pool.Close()
+	w := &worker{id: 1, tp: generalWorker, logCtx: context.Background(), sessPool: pool}
+	w.countForPanic(job, entryState)
 }
