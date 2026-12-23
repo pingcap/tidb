@@ -23,6 +23,7 @@ import (
 
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/privilege/privileges"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
@@ -592,4 +593,42 @@ func TestDBIsVisible(t *testing.T) {
 	isVisible = p.DBIsVisible("testvisdb9", "%", "visdb")
 	require.True(t, isVisible)
 	tk.MustExec("delete from mysql.user")
+}
+
+func TestRequestVerificationNoActiveRolesFastPath(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	root := testkit.NewTestKit(t, store)
+	root.MustExec(`CREATE DATABASE IF NOT EXISTS db_fast`)
+	root.MustExec(`CREATE TABLE db_fast.t1 (id INT PRIMARY KEY, c INT)`)
+	root.MustExec(`CREATE USER 'u_global'@'%', 'u_db'@'%', 'u_tbl'@'%', 'u_col'@'%'`)
+	root.MustExec(`GRANT SELECT ON *.* TO 'u_global'@'%'`)
+	root.MustExec("GRANT SELECT ON `db\\_fa%`.* TO 'u_db'@'%'")
+	root.MustExec(`GRANT SELECT ON db_fast.t1 TO 'u_tbl'@'%'`)
+	root.MustExec(`GRANT SELECT (c) ON db_fast.t1 TO 'u_col'@'%'`)
+	root.MustExec(`GRANT BACKUP_ADMIN ON *.* TO 'u_tbl'@'%'`)
+
+	for _, tc := range []struct {
+		user, col string
+		allow     bool
+		dynAllow  bool
+	}{
+		{"u_global", "", true, false},
+		{"u_db", "", true, false},
+		{"u_tbl", "", true, true},
+		{"u_col", "c", true, false},
+		{"u_col", "id", false, false},
+	} {
+		tk := testkit.NewTestKit(t, store)
+		require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: tc.user, Hostname: "%"}, nil, nil, nil))
+		pm := privilege.GetPrivilegeManager(tk.Session())
+		require.Equal(t, tc.allow, pm.RequestVerification(nil, "db_fast", "t1", tc.col, mysql.SelectPriv), tc.user)
+		require.Equal(t, tc.allow, pm.RequestVerification(nil, "DB_FAST", "T1", tc.col, mysql.SelectPriv), tc.user)
+		require.Equal(t, tc.dynAllow, pm.HasExplicitlyGrantedDynamicPrivilege(nil, "BACKUP_ADMIN", false), tc.user)
+		require.Equal(t, 0.0, testing.AllocsPerRun(50, func() {
+			_ = pm.RequestVerification(nil, "db_fast", "t1", tc.col, mysql.SelectPriv)
+		}), tc.user)
+		require.Equal(t, 0.0, testing.AllocsPerRun(50, func() {
+			_ = pm.HasExplicitlyGrantedDynamicPrivilege(nil, "BACKUP_ADMIN", false)
+		}), tc.user)
+	}
 }
