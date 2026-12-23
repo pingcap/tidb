@@ -98,23 +98,54 @@ pub struct Client<PdC: PdClient = PdRpcClient> {
     enable_async_commit: bool,
     enable_one_pc: bool,
     /// The store this client's snapshots share (client-go `KVSnapshot.store`).
-    snapshot_store: Arc<crate::transaction::kv_snapshot::SnapshotStore<PdC>>,
+    snapshot_stores: Arc<SnapshotStores<PdC>>,
+}
+
+/// client-go `KVSnapshot.store` for a client's snapshots, one handle per
+/// thread: every statement of every session opens a snapshot, and with one
+/// handle each would write its count, its validator's and its visibility
+/// check's, lines every thread of the process shares.
+struct SnapshotStores<PdC: PdClient> {
+    threads: Box<[crate::async_util::CachePadded<ThreadSnapshotStore<PdC>>]>,
+}
+
+struct ThreadSnapshotStore<PdC: PdClient> {
+    store: Arc<crate::transaction::kv_snapshot::SnapshotStore<PdC>>,
+    /// The owning `KvStore`'s txn safe point, which its transactions check
+    /// after each snapshot read (client-go `KVStore.CheckVisibility`), as
+    /// the check its snapshots share.
+    visibility: RwLock<Option<Arc<dyn crate::SnapshotVisibilityValidator>>>,
+}
+
+const SNAPSHOT_STORE_THREADS: usize = 32;
+
+impl<PdC: PdClient> SnapshotStores<PdC> {
+    /// The calling thread's handle.
+    fn mine(&self) -> &ThreadSnapshotStore<PdC> {
+        &self.threads[crate::async_util::thread_token() % SNAPSHOT_STORE_THREADS].0
+    }
 }
 
 /// The store a client's snapshots share, built once with the client.
-fn snapshot_store<PdC: PdClient>(
+fn snapshot_stores<PdC: PdClient>(
     pd: &Arc<PdC>,
     keyspace: Keyspace,
     keyspace_name: &Option<String>,
     read_timestamp_validator: &Arc<PdReadTimestampValidator>,
     lock_resolver_context: &ResolveLocksContext,
-) -> Arc<crate::transaction::kv_snapshot::SnapshotStore<PdC>> {
-    Arc::new(crate::transaction::kv_snapshot::SnapshotStore {
-        rpc: Arc::clone(pd),
-        keyspace,
-        keyspace_name: keyspace_name.clone(),
-        lock_resolver_context: lock_resolver_context.clone(),
-        read_timestamp_validator: Some(Arc::clone(read_timestamp_validator) as Arc<dyn ReadTimestampValidator>),
+) -> Arc<SnapshotStores<PdC>> {
+    let store = || ThreadSnapshotStore {
+        store: Arc::new(crate::transaction::kv_snapshot::SnapshotStore {
+            rpc: Arc::clone(pd),
+            keyspace,
+            keyspace_name: keyspace_name.clone(),
+            lock_resolver_context: lock_resolver_context.clone(),
+            read_timestamp_validator: Some(Arc::new(ThreadReadTimestampValidator(Arc::clone(read_timestamp_validator)))),
+        }),
+        visibility: RwLock::new(None),
+    };
+    Arc::new(SnapshotStores {
+        threads: (0..SNAPSHOT_STORE_THREADS).map(|_| crate::async_util::CachePadded(store())).collect(),
     })
 }
 
@@ -130,7 +161,7 @@ impl<PdC: PdClient> Clone for Client<PdC> {
             enable_async_batch_get: self.enable_async_batch_get,
             enable_async_commit: self.enable_async_commit,
             enable_one_pc: self.enable_one_pc,
-            snapshot_store: Arc::clone(&self.snapshot_store),
+            snapshot_stores: Arc::clone(&self.snapshot_stores),
         }
     }
 }
@@ -143,10 +174,30 @@ struct PdReadTimestampValidator {
     /// client-go validates read timestamps with `store.oracle`, which
     /// `SetOracle` replaces.
     store_oracle: crate::oracle::StoreOracle,
-    /// The owning `KvStore`'s txn safe point, which its transactions check
-    /// after each snapshot read (client-go `KVStore.CheckVisibility`), as
-    /// the check its snapshots share.
-    safe_point: RwLock<Option<Arc<dyn crate::SnapshotVisibilityValidator>>>,
+}
+
+/// One thread's handle of the client's [`PdReadTimestampValidator`].
+struct ThreadReadTimestampValidator(Arc<PdReadTimestampValidator>);
+
+#[async_trait]
+impl ReadTimestampValidator for ThreadReadTimestampValidator {
+    async fn validate_read_timestamp(
+        &self,
+        read_timestamp: u64,
+        is_stale_read: bool,
+        option: &OracleOption,
+    ) -> std::result::Result<(), OracleError> {
+        self.0.validate_read_timestamp(read_timestamp, is_stale_read, option).await
+    }
+
+    fn validate_read_timestamp_cached(
+        &self,
+        read_timestamp: u64,
+        is_stale_read: bool,
+        option: &OracleOption,
+    ) -> Option<std::result::Result<(), OracleError>> {
+        self.0.validate_read_timestamp_cached(read_timestamp, is_stale_read, option)
+    }
 }
 
 /// client-go `KVStore.CheckVisibility` as a snapshot's post-read check.
@@ -216,7 +267,6 @@ async fn store_oracle_parts<PdC: PdClient>(
     let read_timestamp_validator = Arc::new(PdReadTimestampValidator {
         oracle: pd_oracle,
         store_oracle: store_oracle.clone(),
-        safe_point: RwLock::new(None),
     });
     let mut lock_resolver_context = ResolveLocksContext::default();
     lock_resolver_context.set_store_oracle(store_oracle);
@@ -295,7 +345,7 @@ impl Client {
             None => (Keyspace::Disable, None),
         };
         Ok(Client {
-            snapshot_store: snapshot_store(&pd, keyspace, &keyspace_name, &read_timestamp_validator, &lock_resolver_context),
+            snapshot_stores: snapshot_stores(&pd, keyspace, &keyspace_name, &read_timestamp_validator, &lock_resolver_context),
             pd,
             read_timestamp_validator,
             keyspace,
@@ -327,7 +377,7 @@ impl Client {
         let pd = Arc::new(PdRpcClient::connect(&pd_endpoints, config.clone(), true).await?);
         let (read_timestamp_validator, lock_resolver_context) = store_oracle_parts(&pd).await?;
         Ok(Client {
-            snapshot_store: snapshot_store(&pd, Keyspace::ApiV2NoPrefix, &None, &read_timestamp_validator, &lock_resolver_context),
+            snapshot_stores: snapshot_stores(&pd, Keyspace::ApiV2NoPrefix, &None, &read_timestamp_validator, &lock_resolver_context),
             pd,
             read_timestamp_validator,
             keyspace: Keyspace::ApiV2NoPrefix,
@@ -358,7 +408,7 @@ impl<PdC: PdClient> Client<PdC> {
             None => (Keyspace::Disable, None),
         };
         Ok(Client {
-            snapshot_store: snapshot_store(&pd, keyspace, &keyspace_name, &read_timestamp_validator, &lock_resolver_context),
+            snapshot_stores: snapshot_stores(&pd, keyspace, &keyspace_name, &read_timestamp_validator, &lock_resolver_context),
             pd,
             read_timestamp_validator,
             keyspace,
@@ -839,7 +889,7 @@ impl<PdC: PdClient> Client<PdC> {
             options.with_config_commit_defaults(self.enable_async_commit, self.enable_one_pc);
         Transaction::new_with_store_state(
             timestamp,
-            Arc::clone(&self.snapshot_store),
+            Arc::clone(&self.snapshot_stores.mine().store),
             options,
             self.latches.clone(),
             self.store_visibility(),
@@ -851,7 +901,7 @@ impl<PdC: PdClient> Client<PdC> {
     /// with the store's lock resolver, read-timestamp validation and txn
     /// safe point, as [`Self::begin_with_options`] gives a transaction.
     pub fn kv_snapshot(&self, timestamp: Timestamp) -> KvSnapshot<PdC> {
-        KvSnapshot::over_store(timestamp, Arc::clone(&self.snapshot_store), self.store_visibility())
+        KvSnapshot::over_store(timestamp, Arc::clone(&self.snapshot_stores.mine().store), self.store_visibility())
     }
 
     /// client-go `KVStore.CheckVisibility` as a snapshot's post-read check:
@@ -859,13 +909,7 @@ impl<PdC: PdClient> Client<PdC> {
     /// (`KVSnapshot.Get` / `BatchGet`, `Scanner.Next`), not before it is sent,
     /// so a GC that overtakes a slow read still aborts it.
     fn store_visibility(&self) -> Option<Arc<dyn crate::SnapshotVisibilityValidator>> {
-        let safe_point = self
-            .read_timestamp_validator
-            .safe_point
-            .read()
-            .expect("read timestamp validator lock poisoned")
-            .clone()?;
-        Some(safe_point)
+        self.snapshot_stores.mine().visibility.read().expect("visibility lock poisoned").clone()
     }
 
     /// Returns the injected or production PD/routing client shared by this
@@ -891,11 +935,10 @@ impl<PdC: PdClient> Client<PdC> {
     }
 
     pub(crate) fn attach_safe_point_cache(&self, cache: Arc<crate::tikv::TxnSafePointCache>) {
-        *self
-            .read_timestamp_validator
-            .safe_point
-            .write()
-            .expect("read timestamp validator lock poisoned") = Some(Arc::new(StoreVisibility(cache)));
+        for thread in &self.snapshot_stores.threads {
+            *thread.0.visibility.write().expect("visibility lock poisoned") =
+                Some(Arc::new(StoreVisibility(Arc::clone(&cache))));
+        }
     }
 
     fn plan<Req: KvRequest>(&self, request: Req) -> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
