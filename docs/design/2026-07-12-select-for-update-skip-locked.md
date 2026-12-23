@@ -516,6 +516,8 @@ The table and the lock CF are compacted after the load.
 the rows still required, and a transaction without a primary tries candidate keys
 one by one. "After" adds the lock limit and the primary selected by TiKV.
 
+![Rows per second and lock RPCs per transaction against the number of workers, before and after](./imgs/skip-locked-queue-benchmark.png)
+
 `LIMIT 1`, hold time 10 ms (rows per second, lock RPCs and statement retries per
 transaction):
 
