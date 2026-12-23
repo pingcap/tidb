@@ -241,6 +241,13 @@ func TestConstantPropagationSemantics(t *testing.T) {
 			tk.MustQuery("select l.k,r.v from l left join r on " + expr + "=r.y where l.k=1").Check(testkit.Rows("1 <nil>"))
 		}
 	})
+	t.Run("folded year keeps integer comparison", func(t *testing.T) {
+		tk := newKit(t)
+		for _, expr := range []string{"ifnull(y,0)", "if(y>0,y,0)", "case when y>0 then y else 0 end"} {
+			tk.MustQuery("select y,l.k from r left join l on " + expr + "=1 where y=2001").Check(testkit.Rows("2001 <nil>"))
+			tk.MustQuery("select y from r where y=2001 and 1=" + expr).Check(testkit.Rows())
+		}
+	})
 	t.Run("year parameter", func(t *testing.T) {
 		tk := newKit(t)
 		tk.MustExec("create table nums(k int, y year, key iy(y))")
@@ -279,6 +286,29 @@ func TestConstantPropagationSemantics(t *testing.T) {
 		tk.MustQuery("explain format='brief' " + q).CheckContain("Point_Get")
 		tk.MustQuery(q).Check(testkit.Rows("0", "1", "0", "<nil>"))
 	})
+	tk.MustExec("create table nested(k int, p int, x decimal(14,6) primary key)")
+	tk.MustExec("insert nested values (1,6,0.333333),(1,6,0.333330)")
+	tk.MustExec("create table inputs(d decimal(10,2))")
+	tk.MustExec("insert inputs values (1.01),(null)")
+	for _, fn := range []string{"round", "truncate"} {
+		t.Run("nested "+fn+" across propagation rounds", func(t *testing.T) {
+			tk := newKit(t)
+			tk.MustExec("set div_precision_increment=4, tidb_enable_null_aware_anti_join=on")
+			// k is known one round before p. The outer scale must remain six until p is bound.
+			const filter = "k=1 and p=k+5"
+			expr := fn + "(" + fn + "(1.01,k)/3,p)"
+			query := "select x from nested where " + filter + " and x=" + expr
+			tk.MustQuery(query).Check(testkit.Rows("0.333333"))
+			tk.MustQuery("explain format='brief' " + query).CheckContain("Point_Get")
+			query = "select x from nested where " + filter + " and x>=" + expr
+			tk.MustQuery(query).Check(testkit.Rows("0.333333"))
+			tk.MustQuery("explain format='brief' " + query).CheckContain("TableRangeScan")
+			subquery := "select " + fn + "(" + fn + "(d,k)/3,p) from inputs where " + filter
+			query = "select x, x in (" + subquery + ") from nested order by x"
+			tk.MustQuery(query).Check(testkit.Rows("0.333330 <nil>", "0.333333 1"))
+			tk.MustQuery("explain format='brief' " + query).CheckContain("equal:[")
+		})
+	}
 	t.Run("literal scale preserves join key", func(t *testing.T) {
 		tk := newKit(t)
 		tk.MustExec("set tidb_enable_null_aware_anti_join=on")

@@ -558,11 +558,11 @@ func ColumnSubstituteAll(ctx BuildContext, expr Expression, schema *Schema, newE
 	return hasFail, resExpr
 }
 
-// ColumnSubstituteImpl tries to substitute column expr using newExprs,
-// the newFunctionInternal is only called if its child is substituted
-// @return bool means whether the expr has changed.
-// @return bool means whether the expr should change (has the dependency in schema, while the corresponding expr has some compatibility), but finally fallback.
-// @return Expression, the original expr or the changed expr, it depends on the first @return bool.
+// ColumnSubstituteImpl replaces columns in schema with the corresponding newExprs.
+// It reports whether the expression changed, whether any substitution failed,
+// and the resulting expression. When fail1Return is false, both flags can be
+// true. Constant propagation uses the failure flag to retry skipped subtrees
+// when more bindings become available.
 func ColumnSubstituteImpl(ctx BuildContext, expr Expression, schema *Schema, newExprs []Expression, fail1Return bool) (bool, bool, Expression) {
 	return columnSubstituteImpl(ctx, expr, schema, newExprs, fail1Return, nil)
 }
@@ -725,9 +725,9 @@ func columnSubstituteImpl(ctx BuildContext, expr Expression, schema *Schema, new
 				}
 				e.SetCoercibility(v.Coercibility())
 				e.GetType(ctx.GetEvalCtx()).SetFlag(flag)
-				return true, false, e
+				return true, hasFail, e
 			}
-			return false, false, v
+			return false, hasFail, v
 		}
 		// cowExprRef is a copy-on-write util, args array allocation happens only
 		// when expr in args is changed
@@ -807,8 +807,26 @@ func columnSubstituteImpl(ctx BuildContext, expr Expression, schema *Schema, new
 			if err != nil {
 				return true, true, v
 			}
+			if ctx.IsConstantPropagateCheck() {
+				tp := newFunc.GetType(ctx.GetEvalCtx())
+				// Folding can expose a YEAR branch of an integer expression such as
+				// IFNULL(y, 0). Keep integer semantics before a parent comparison
+				// can reinterpret a two-digit literal as a year.
+				if tp.GetType() == mysql.TypeYear && v.RetType.GetType() != mysql.TypeYear && v.RetType.EvalType() == types.ETInt {
+					newFunc = BuildCastFunction(ctx, newFunc, v.RetType.DeepCopy())
+				}
+				// With dynamic digits, ROUND and TRUNCATE infer their scale from
+				// the input. Keep the original subtree if a partial substitution
+				// would change the cap used when digits is bound in a later round.
+				if (v.FuncName.L == ast.Round || v.FuncName.L == ast.Truncate) && len(v.GetArgs()) == 2 && v.RetType.EvalType() == types.ETDecimal {
+					if _, fixed := refExprArr.Result()[1].(*Constant); !fixed && tp.GetDecimal() != v.RetType.GetDecimal() {
+						return false, true, v
+					}
+				}
+			}
 			return true, hasFail, newFunc
 		}
+		return false, hasFail, v
 	}
 	return false, false, expr
 }

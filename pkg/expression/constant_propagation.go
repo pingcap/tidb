@@ -408,34 +408,47 @@ func (s *propConstSolver) Clear() {
 	propConstSolverPool.Put(s)
 }
 
-// propagateConstantEQ propagates expressions like 'column = constant' by substituting the constant for column, the
-// procedure repeats multiple times. An example runs as following:
-// a = d & b * 2 = c & c = d + 2 & b = 1 & a = 4, we pick eq cond b = 1 and a = 4
-// d = 4 & 2 = c & c = d + 2 & b = 1 & a = 4, we propagate b = 1 and a = 4 and pick eq cond c = 2 and d = 4
-// d = 4 & 2 = c & false & b = 1 & a = 4, we propagate c = 2 and d = 4, and do constant folding: c = d + 2 will be folded as false.
-func (s *propConstSolver) propagateConstantEQ() {
+// propagateConstantEQ substitutes known constants until no new equality is found.
+// For outer joins, the visited bitmap starts with the WHERE predicates, but
+// only the following ON predicates can be rewritten.
+func (s *basePropConstSolver) propagateConstantEQ(conditions []Expression, offset int, pick func([]bool) map[int]*Constant) {
 	intest.Assert(len(s.eqMapper) == 0 && s.eqMapper != nil)
-	visited := make([]bool, len(s.conditions))
+	visited := make([]bool, offset+len(conditions))
 	cols := make([]*Column, 0, 4)
 	cons := make([]Expression, 0, 4)
 	for range MaxPropagateColsCnt {
-		mapper := s.pickNewEQConds(visited)
+		mapper := pick(visited)
 		if len(mapper) == 0 {
 			return
 		}
+		// A subtree may have rejected a partial substitution in an earlier
+		// round. Retry it with all safe bindings once more columns are known.
+		previous := NewSchema(cols...)
 		cols = slices.Grow(cols, len(mapper))
 		cons = slices.Grow(cons, len(mapper))
 		for id, con := range mapper {
+			if idx := previous.ColumnIndex(s.columns[id]); idx >= 0 {
+				// A literal can supersede a parameter for the same column.
+				cons[idx] = con
+				continue
+			}
 			cols = append(cols, s.columns[id])
 			cons = append(cons, con)
 		}
-		for i, cond := range s.conditions {
-			if !visited[i] {
-				s.conditions[i] = ColumnSubstitute(s.ctx, cond, NewSchema(cols...), cons)
+		schema := NewSchema(cols...)
+		retry := false
+		for i, cond := range conditions {
+			if !visited[i+offset] {
+				_, failed, rewritten := ColumnSubstituteImpl(s.ctx, cond, schema, cons, false)
+				conditions[i] = rewritten
+				retry = retry || failed
 			}
 		}
-		cols = cols[:0]
-		cons = cons[:0]
+		// After a complete substitution, only new bindings are needed next round.
+		if !retry {
+			cols = cols[:0]
+			cons = cons[:0]
+		}
 	}
 }
 
@@ -642,7 +655,7 @@ func (s *propConstSolver) solve(keepJoinKey bool, conditions []Expression) []Exp
 		)
 		return conditions
 	}
-	s.propagateConstantEQ()
+	s.propagateConstantEQ(s.conditions, 0, s.pickNewEQConds)
 	s.propagateColumnEQ()
 	s.conditions = propagateConstantDNF(s.ctx, s.vaildExprFunc, s.conditions...)
 	s.conditions = append(s.conditions, joinKeys...)
@@ -859,31 +872,6 @@ func (s *propOuterJoinConstSolver) pickNewEQConds(visited []bool) map[int]*Const
 	return retMapper
 }
 
-// propagateConstantEQ propagates expressions like `outerCol = const` by substituting `outerCol` in *JOIN* condition
-// with `const`, the procedure repeats multiple times.
-func (s *propOuterJoinConstSolver) propagateConstantEQ() {
-	clear(s.eqMapper)
-	lenFilters := len(s.filterConds)
-	visited := make([]bool, lenFilters+len(s.joinConds))
-	for range MaxPropagateColsCnt {
-		mapper := s.pickNewEQConds(visited)
-		if len(mapper) == 0 {
-			return
-		}
-		cols := make([]*Column, 0, len(mapper))
-		cons := make([]Expression, 0, len(mapper))
-		for id, con := range mapper {
-			cols = append(cols, s.columns[id])
-			cons = append(cons, con)
-		}
-		for i, cond := range s.joinConds {
-			if !visited[i+lenFilters] {
-				s.joinConds[i] = ColumnSubstitute(s.ctx, cond, NewSchema(cols...), cons)
-			}
-		}
-	}
-}
-
 func (s *propOuterJoinConstSolver) colsFromOuterAndInner(col1, col2 *Column) (*Column, *Column) {
 	if s.outerSchema.Contains(col1) && s.innerSchema.Contains(col2) {
 		return col1, col2
@@ -1036,7 +1024,7 @@ func (s *propOuterJoinConstSolver) solve(keepJoinKey bool, joinConds, filterCond
 		)
 		return joinConds, filterConds
 	}
-	s.propagateConstantEQ()
+	s.propagateConstantEQ(s.joinConds, len(s.filterConds), s.pickNewEQConds)
 	s.propagateColumnEQ()
 	s.joinConds = propagateConstantDNF(s.ctx, s.vaildExprFunc, s.joinConds...)
 	s.joinConds = RemoveDupExprs(append(s.joinConds, joinKeys...))
