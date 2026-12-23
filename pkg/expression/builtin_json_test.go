@@ -1546,6 +1546,10 @@ func TestJSONSchemaValid(t *testing.T) {
 		{[]any{`{"not": {"properties": {"a": {"$ref": "#"}}, "required": ["a"]}}`, `{"a": {}}`}, 0},
 		{[]any{`{"items": {"$ref": "#"}, "type": "array"}`, `[[], [[]]]`}, 1},
 		{[]any{`{"items": {"$ref": "#"}, "type": "array"}`, `[[], [1]]`}, 0},
+		{[]any{`{"$ref": "http://json-schema.org/draft-07/schema#"}`, `{"not": {"minLength": 1}}`}, 1},
+		{[]any{`{"$ref": "http://json-schema.org/draft-07/schema#"}`, `{"not": {"minLength": "x"}}`}, 0},
+		// not a keyword here
+		{[]any{`{"properties": {"$recursiveRef": {"const": 1}}}`, `{"$recursiveRef": 1}`}, 1},
 		// not recursive, but the same subschema is used more than once
 		{[]any{`{"allOf": [{"$ref": "#/$defs/a"}, {"$ref": "#/$defs/a"}], "$defs": {"a": {"type": "object"}}}`, `{}`}, 1},
 
@@ -1632,11 +1636,18 @@ func TestJSONSchemaValidInvalidSchema(t *testing.T) {
 		{`{"if": {"$ref": "#"}, "else": true}`, "an object without circular references is required"},
 		{`{"anyOf": [{"$ref": "#"}, {"type": "string"}]}`, "an object without circular references is required"},
 		{`{"dependentSchemas": {"a": {"$ref": "#"}}}`, "an object without circular references is required"},
-		{`{"not": {"$recursiveRef": "#"}}`, "an object without circular references is required"},
 		{`{"not": {"$ref": "#/$defs/a"}, "$defs": {"a": {"$ref": "#/$defs/a"}}}`, "an object without circular references is required"},
 		{`{"properties": {"a": {"not": {"$ref": "#/properties/a"}}}}`, "an object without circular references is required"},
 		{`{"$schema": "http://json-schema.org/draft-07/schema#", "dependencies": {"a": {"$ref": "#"}}}`, "an object without circular references is required"},
-		{`{"$schema": "https://json-schema.org/draft/2020-12/schema", "not": {"$dynamicRef": "#"}}`, "an object without circular references is required"},
+
+		// references for which the target can change during validation
+		{`{"$recursiveRef": "#"}`, "an object without $recursiveRef or $dynamicRef is required"},
+		{`{"properties": {"a": {"$recursiveRef": "#"}}}`, "an object without $recursiveRef or $dynamicRef is required"},
+		{`{"$schema": "https://json-schema.org/draft/2020-12/schema", "items": {"$dynamicRef": "#"}}`, "an object without $recursiveRef or $dynamicRef is required"},
+		{`{"$id": "http://x/a", "$recursiveAnchor": true, "not": {"$ref": "b#/$defs/x"}, "$defs": {"b": {"$id": "b", "$recursiveAnchor": true, "type": "object", "$defs": {"x": {"$recursiveRef": "#"}}}}}`, "an object without $recursiveRef or $dynamicRef is required"},
+		{`{"$schema": "https://json-schema.org/draft/2020-12/schema", "$id": "http://x/e", "$dynamicRef": "s#n", "$defs": {"x": {"$dynamicAnchor": "n", "minLength": 9223372036854775808}, "s": {"$id": "s", "$dynamicAnchor": "n"}}}`, "an object without $recursiveRef or $dynamicRef is required"},
+		{`{"$ref": "https://json-schema.org/draft/2019-09/schema"}`, "an object without $recursiveRef or $dynamicRef is required"},
+		{`{"$ref": "https://json-schema.org/draft/2020-12/schema"}`, "an object without $recursiveRef or $dynamicRef is required"},
 
 		// integers that don't fit in an int64
 		{`{"minLength": 9223372036854775808}`, "(minLength is out of range)"},

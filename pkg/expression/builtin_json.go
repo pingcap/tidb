@@ -2138,15 +2138,16 @@ func (c *jsonSchemaChecker) visit(s *jsonschema.Schema) error {
 		return nil
 	}
 	c.visited[s] = false
+	if s.RecursiveRef != nil || s.DynamicRef != nil {
+		// The target of these can change during validation, so it can't be checked here.
+		return types.ErrInvalidJSONType.GenWithStackByArgs(1, ast.JSONSchemaValid, "object without $recursiveRef or $dynamicRef")
+	}
 	if err := c.checkIntegers(s); err != nil {
 		return err
 	}
 
 	// Subschemas that are applied to the same value.
-	same := []*jsonschema.Schema{s.Ref, s.RecursiveRef, s.Not, s.If, s.Then, s.Else}
-	if s.DynamicRef != nil {
-		same = append(same, s.DynamicRef.Ref)
-	}
+	same := []*jsonschema.Schema{s.Ref, s.Not, s.If, s.Then, s.Else}
 	same = slices.Concat(same, s.AllOf, s.AnyOf, s.OneOf)
 	for _, dep := range s.Dependencies {
 		if sub, ok := dep.(*jsonschema.Schema); ok {

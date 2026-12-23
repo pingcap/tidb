@@ -502,6 +502,8 @@ SELECT JSON_SCHEMA_VALID('{"$ref": "#"}', '{}');
 -- error 3853
 SELECT JSON_SCHEMA_VALID('{"not": {"$ref": "#"}}', '{}');
 -- error 3853
+SELECT JSON_SCHEMA_VALID('{"properties": {"a": {"$recursiveRef": "#"}}}', '{}');
+-- error 3853
 SELECT JSON_SCHEMA_VALID('{"minLength": 9223372036854775808}', '"x"');
 
 # TestIssue54494
