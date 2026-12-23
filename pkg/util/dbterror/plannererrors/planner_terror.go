@@ -15,55 +15,9 @@
 package plannererrors
 
 import (
-	"github.com/pingcap/errors"
 	mysql "github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 )
-
-// A stale definition and a definer privilege denial both report ErrViewInvalid.
-// Keep the distinction internal while preserving the SQL error and its message.
-type staleViewError struct{ error }
-
-func (e staleViewError) Cause() error  { return e.error }
-func (e staleViewError) Unwrap() error { return e.error }
-
-// NewStaleViewError reports a view whose definition no longer matches the schema.
-func NewStaleViewError(db, view string) error {
-	return staleViewError{ErrViewInvalid.GenWithStackByArgs(db, view)}
-}
-
-// IsMissingSchemaObject recognizes missing tables, partitions, indexes and columns, including
-// those referenced through a stale view definition.
-func IsMissingSchemaObject(err error) bool {
-	for ; err != nil; err = errors.Unwrap(err) {
-		switch e := err.(type) {
-		case staleViewError:
-			return true
-		case *errors.Error:
-			// Schema and planner errors can have different classes for the same code.
-			switch e.Code() {
-			case mysql.ErrKeyDoesNotExist, mysql.ErrNoSuchTable, mysql.ErrBadTable, mysql.ErrBadField, mysql.ErrUnknownPartition:
-				return true
-			}
-			return false
-		}
-	}
-	return false
-}
-
-// IsStaleBindingError identifies build errors that can be skipped for stored
-// bindings after privilege checks. Schema changes can invalidate partition
-// references, column resolution, GROUP BY dependencies or SELECT * expansion.
-func IsStaleBindingError(err error) bool {
-	// Subquery arity errors can originate in either the expression or planner class.
-	if e, ok := errors.Cause(err).(*errors.Error); ok && e.Code() == mysql.ErrOperandColumns {
-		return true
-	}
-	return IsMissingSchemaObject(err) || ErrPartitionClauseOnNonpartitioned.Equal(err) ||
-		ErrAmbiguous.Equal(err) || ErrFieldNotInGroupBy.Equal(err) ||
-		dbterror.ErrViewWrongList.Equal(err) || ErrDupFieldName.Equal(err) ||
-		ErrWrongNumberOfColumnsInSelect.Equal(err) || ErrWrongValueCountOnRow.Equal(err)
-}
 
 // error definitions.
 var (

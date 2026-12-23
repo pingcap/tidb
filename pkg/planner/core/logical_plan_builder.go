@@ -861,12 +861,6 @@ func setTiFlashLMFilterColumns(ds *logicalop.DataSource, hintInfo *h.PlanHints) 
 	slices.Sort(ds.TiFlashLMFilterColumnIDs)
 }
 
-// Binding exploration must finish checking privileges before skipping a stale
-// definition, including privileges on sibling views and their definers.
-func (b *PlanBuilder) shouldContinuePrivilegeCheck(err error) bool {
-	return b.checkStaleViewPrivileges && plannererrors.IsStaleBindingError(err)
-}
-
 func (b *PlanBuilder) buildJoin(ctx context.Context, joinNode *ast.Join) (base.LogicalPlan, error) {
 	// We will construct a "Join" node for some statements like "INSERT",
 	// "DELETE", "UPDATE", "REPLACE". For this scenario "joinNode.Right" is nil
@@ -909,12 +903,6 @@ func (b *PlanBuilder) buildJoin(ctx context.Context, joinNode *ast.Join) (base.L
 
 	leftPlan, err := b.buildResultSetNode(ctx, joinNode.Left, false)
 	if err != nil {
-		if b.shouldContinuePrivilegeCheck(err) {
-			_, rightErr := b.buildResultSetNode(ctx, joinNode.Right, false)
-			if rightErr != nil && !plannererrors.IsStaleBindingError(rightErr) {
-				return nil, rightErr
-			}
-		}
 		return nil, err
 	}
 
@@ -2340,7 +2328,6 @@ func (b *PlanBuilder) buildSetOpr(ctx context.Context, setOpr *ast.SetOprStmt) (
 	selectPlans := make([]base.LogicalPlan, 0, len(setOpr.SelectList.Selects))
 	afterSetOprs := make([]*ast.SetOprType, 0, len(setOpr.SelectList.Selects))
 	selects := setOpr.SelectList.Selects
-	var staleErr error
 	for i := 0; i < len(selects); i++ {
 		intersects := []ast.Node{selects[i]}
 		for i+1 < len(selects) {
@@ -2369,19 +2356,10 @@ func (b *PlanBuilder) buildSetOpr(ctx context.Context, setOpr *ast.SetOprStmt) (
 		}
 		selectPlan, afterSetOpr, err := b.buildIntersect(ctx, intersects)
 		if err != nil {
-			if !b.shouldContinuePrivilegeCheck(err) {
-				return nil, err
-			}
-			if staleErr == nil {
-				staleErr = err
-			}
-			continue
+			return nil, err
 		}
 		selectPlans = append(selectPlans, selectPlan)
 		afterSetOprs = append(afterSetOprs, afterSetOpr)
-	}
-	if staleErr != nil {
-		return nil, staleErr
 	}
 	setOprPlan, err := b.buildExcept(ctx, selectPlans, afterSetOprs)
 	if err != nil {
@@ -2482,11 +2460,14 @@ func (b *PlanBuilder) buildIntersect(ctx context.Context, selects []ast.Node) (b
 		afterSetOperator = x.AfterSetOperator
 		leftPlan, err = b.buildSetOpr(ctx, &ast.SetOprStmt{SelectList: x, With: x.With, Limit: x.Limit, OrderBy: x.OrderBy})
 	}
-	if err != nil && !b.shouldContinuePrivilegeCheck(err) {
+	if err != nil {
 		return nil, nil, err
 	}
+	if len(selects) == 1 {
+		return leftPlan, afterSetOperator, nil
+	}
 
-	staleErr := err
+	columnNums := leftPlan.Schema().Len()
 	for i := 1; i < len(selects); i++ {
 		var rightPlan base.LogicalPlan
 		switch x := selects[i].(type) {
@@ -2503,29 +2484,16 @@ func (b *PlanBuilder) buildIntersect(ctx context.Context, selects []ast.Node) (b
 			}
 			rightPlan, err = b.buildSetOpr(ctx, &ast.SetOprStmt{SelectList: x, With: x.With, Limit: x.Limit, OrderBy: x.OrderBy})
 		}
-		if err == nil && staleErr == nil && rightPlan.Schema().Len() != leftPlan.Schema().Len() {
-			err = plannererrors.ErrWrongNumberOfColumnsInSelect.GenWithStackByArgs()
-		}
 		if err != nil {
-			if !b.shouldContinuePrivilegeCheck(err) {
-				return nil, nil, err
-			}
-			if staleErr == nil {
-				staleErr = err
-			}
+			return nil, nil, err
 		}
-		// After a failed operand only collect privileges. There is no complete
-		// left plan to use for the semi-join.
-		if staleErr != nil {
-			continue
+		if rightPlan.Schema().Len() != columnNums {
+			return nil, nil, plannererrors.ErrWrongNumberOfColumnsInSelect.GenWithStackByArgs()
 		}
 		leftPlan, err = b.buildSemiJoinForSetOperator(leftPlan, rightPlan, base.SemiJoin)
 		if err != nil {
 			return nil, nil, err
 		}
-	}
-	if staleErr != nil {
-		return nil, nil, staleErr
 	}
 	return leftPlan, afterSetOperator, nil
 }
@@ -5279,10 +5247,6 @@ func (b *PlanBuilder) buildDataSourceFromCTEMerge(ctx context.Context, cte *ast.
 	return p, nil
 }
 
-func canUseHypoIndexes(vars *variable.SessionVars) bool {
-	return vars.StmtCtx.InExplainStmt && !(vars.InExplainExplore && vars.StmtCtx.InExplainAnalyzeStmt)
-}
-
 func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, asName *ast.CIStr) (base.LogicalPlan, error) {
 	b.optFlag |= rule.FlagPredicateSimplification
 	dbName := tn.Schema
@@ -5317,7 +5281,7 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 		}
 	}
 	tableInfo := tbl.Meta()
-	if canUseHypoIndexes(sessionVars) {
+	if sessionVars.StmtCtx.InExplainStmt {
 		hypoTblInfo, _ := sessionVars.GetHypoIndexTableInfo(dbName.L, tableInfo)
 		if hypoTblInfo != tableInfo {
 			tbl, err = table.TableFromMeta(tbl.Allocators(nil), hypoTblInfo)
@@ -6030,18 +5994,10 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName ast.CI
 			terror.ErrorNotEqual(err, plannererrors.ErrMixOfGroupFuncAndFields) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrViewNoExplain) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrNotSupportedYet) {
-			if plannererrors.IsStaleBindingError(err) {
-				err = plannererrors.NewStaleViewError(dbName.O, tableInfo.Name.O)
-			} else {
-				err = plannererrors.ErrViewInvalid.GenWithStackByArgs(dbName.O, tableInfo.Name.O)
-			}
+			err = plannererrors.ErrViewInvalid.GenWithStackByArgs(dbName.O, tableInfo.Name.O)
 		}
 		failpoint.Inject("BuildDataSourceFailed", func() {})
-		// Binding exploration may skip this error. Finish the normal nested-view,
-		// definer and SHOW VIEW checks before returning it.
-		if !b.shouldContinuePrivilegeCheck(err) {
-			return nil, err
-		}
+		return nil, err
 	}
 	pm := privilege.GetPrivilegeManager(b.ctx)
 	if viewDepth != 0 &&
@@ -6065,12 +6021,9 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName ast.CI
 	if b.ctx.GetSessionVars().StmtCtx.InExplainStmt {
 		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.ShowViewPriv, dbName.L, tableInfo.Name.L, "", plannererrors.ErrViewNoExplain)
 	}
-	if err != nil {
-		return nil, err
-	}
 
 	if len(tableInfo.Columns) != selectLogicalPlan.Schema().Len() {
-		return nil, plannererrors.NewStaleViewError(dbName.O, tableInfo.Name.O)
+		return nil, plannererrors.ErrViewInvalid.GenWithStackByArgs(dbName.O, tableInfo.Name.O)
 	}
 
 	return b.buildProjUponView(ctx, dbName, tableInfo, selectLogicalPlan)
@@ -6089,7 +6042,7 @@ func (b *PlanBuilder) buildProjUponView(_ context.Context, dbName ast.CIStr, tab
 		for _, info := range columnInfo {
 			idx := expression.FindFieldNameIdxByColName(selectLogicalPlan.OutputNames(), info.Name.L)
 			if idx == -1 {
-				return nil, plannererrors.NewStaleViewError(dbName.O, tableInfo.Name.O)
+				return nil, plannererrors.ErrViewInvalid.GenWithStackByArgs(dbName.O, tableInfo.Name.O)
 			}
 			cols = append(cols, selectLogicalPlan.Schema().Columns[idx])
 			outputNamesOfUnderlyingSelect = append(outputNamesOfUnderlyingSelect, selectLogicalPlan.OutputNames()[idx])
@@ -6953,20 +6906,8 @@ func (b *PlanBuilder) buildDelete(ctx context.Context, ds *ast.DeleteStmt) (base
 		}
 	}
 
-	firstVisit := len(b.visitInfo)
 	p, err := b.buildResultSetNode(ctx, ds.TableRefs.TableRefs, false)
 	if err != nil {
-		// A stale partition can end the build before the single-table DELETE
-		// below replaces its provisional SELECT privilege. Keep prior CTE visits.
-		if b.shouldContinuePrivilegeCheck(err) && ds.Where == nil && ds.Order == nil && len(b.visitInfo) == firstVisit+1 {
-			v := &b.visitInfo[firstVisit]
-			if target, _ := getSingleTableNameAndAlias(ds.TableRefs); target != nil && v.privilege == mysql.SelectPriv && v.table == target.Name.L {
-				v.privilege = mysql.DeletePriv
-				if user := b.ctx.GetSessionVars().User; user != nil {
-					v.err = plannererrors.ErrTableaccessDenied.FastGenByArgs("DELETE", user.AuthUsername, user.AuthHostname, v.table)
-				}
-			}
-		}
 		return nil, err
 	}
 	oldSchema := p.Schema()
@@ -8225,10 +8166,10 @@ func (b *PlanBuilder) buildCte(ctx context.Context, cte *ast.CommonTableExpressi
 		saveCheck := b.buildingRecursivePartForCTE
 		b.buildingRecursivePartForCTE = false
 		err = b.buildRecursiveCTE(ctx, cte.Query.Query)
-		b.buildingRecursivePartForCTE = saveCheck
 		if err != nil {
 			return nil, err
 		}
+		b.buildingRecursivePartForCTE = saveCheck
 	} else {
 		p, err = b.buildResultSetNode(ctx, cte.Query.Query, true)
 		if err != nil {

@@ -15,6 +15,8 @@
 package bindinfo
 
 import (
+	"context"
+	stderrors "errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -22,18 +24,14 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
-	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
-	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
-	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
-	"github.com/pingcap/tidb/pkg/util/hint"
+	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	utilparser "github.com/pingcap/tidb/pkg/util/parser"
-	"go.uber.org/zap"
 )
 
 // CalculatePlanDigest is used to get the plan digest of this SQL.
@@ -108,7 +106,7 @@ func (ba *bindingAuto) ExplorePlansForSQL(stmtSCtx base.PlanContext, sqlOrDigest
 		return nil, err
 	}
 
-	generatedPlans, err := ba.planGenerator.Generate(stmtSCtx, currentDB, sqlOrDigest, charset, collation, stmtSCtx.GetSessionVars().EnableRedactLog, analyze)
+	generatedPlans, err := ba.planGenerator.Generate(stmtSCtx, currentDB, sqlOrDigest, charset, collation, stmtSCtx.GetSessionVars().EnableRedactLog)
 	if err != nil {
 		return nil, err
 	}
@@ -166,200 +164,6 @@ func callWithExploreSCtx(pool util.DestroyableSessionPool, stmtSCtx base.PlanCon
 	})
 }
 
-func (ba *bindingAuto) checkSQLPrivileges(stmtSCtx base.PlanContext, db string, stmt ast.StmtNode) error {
-	return callWithExploreSCtx(ba.sPool, stmtSCtx, func(sctx sessionctx.Context) error {
-		vars := sctx.GetSessionVars()
-		vars.CurrentDB = db
-		err := CheckBindingPrivileges(sctx, stmt)
-		if !plannererrors.ErrKeyDoesNotExist.Equal(err) || !stmtSCtx.GetSessionVars().UsePlanBaselines {
-			return err
-		}
-
-		// A matching binding can make an invisible index usable. Retry the caller's
-		// SQL with that setting, keeping its own index names and privilege checks.
-		// The first build may have rewritten the AST.
-		charset, collation := stmtSCtx.GetSessionVars().GetCharsetInfo()
-		retry, parseErr := parser.New().ParseOneStmt(stmt.OriginalText(), charset, collation)
-		if parseErr != nil {
-			return parseErr
-		}
-		binding, matched, _ := MatchSQLBinding(sctx, retry)
-		if !matched || binding.Hint == nil {
-			return err
-		}
-		for _, h := range binding.Hint.GetStmtHints() {
-			setVar, ok := h.HintData.(ast.HintSetVar)
-			if !ok || !strings.EqualFold(setVar.VarName, vardef.TiDBOptUseInvisibleIndexes) {
-				continue
-			}
-			// As in normal optimization, the binding overrides a conflicting SET_VAR.
-			for _, callerHint := range hint.ExtractTableHintsFromStmtNode(retry, nil) {
-				if v, ok := callerHint.HintData.(ast.HintSetVar); ok && strings.EqualFold(v.VarName, setVar.VarName) {
-					callerHint.HintData = setVar
-					return CheckBindingPrivileges(sctx, retry)
-				}
-			}
-			old, setErr := vars.SetSystemVarWithOldStateAsRet(setVar.VarName, setVar.Value)
-			if setErr != nil {
-				return err
-			}
-			vars.StmtCtx.AddSetVarHintRestore(setVar.VarName, old)
-			return CheckBindingPrivileges(sctx, retry)
-		}
-		return err
-	})
-}
-
-// Templates and stale bindings may have no plan to collect privileges from.
-// Check access even for missing tables, and SHOW VIEW for concrete views.
-func checkBindingTablePrivileges(sctx base.PlanContext, defaultDB string, stmt ast.StmtNode) error {
-	pm := privilege.GetPrivilegeManager(sctx)
-	if pm == nil {
-		return nil
-	}
-	vars := sctx.GetSessionVars()
-	collector := templateTableCollector{defaultDB: ast.NewCIStr(defaultDB)}
-	ast.Walk(stmt, &collector)
-	// A session-local temporary table must not hide a view in a stored binding.
-	is := sctx.GetLatestISWithoutSessExt()
-	for _, table := range collector.tables {
-		db := collector.tableDB(table)
-		for _, priv := range collector.privileges(stmt, table) {
-			if pm.RequestVerification(vars.ActiveRoles, db.L, table.Name.L, "", priv) {
-				continue
-			}
-			if user := vars.User; user != nil {
-				// Match the planner's denial even for mixed-case table names.
-				return plannererrors.ErrTableaccessDenied.GenWithStackByArgs(strings.ToUpper(priv.String()), user.AuthUsername, user.AuthHostname, table.Name.L)
-			}
-			return plannererrors.ErrPrivilegeCheckFail.GenWithStackByArgs(priv.String())
-		}
-		info, err := is.TableInfoByName(db, table.Name)
-		if err != nil {
-			if plannererrors.IsMissingSchemaObject(err) {
-				continue
-			}
-			return err
-		}
-		if info.IsView() && !pm.RequestVerification(vars.ActiveRoles, db.L, table.Name.L, "", mysql.ShowViewPriv) {
-			return plannererrors.ErrViewNoExplain
-		}
-	}
-	return nil
-}
-
-// templateTableCollector excludes wildcard schemas and unqualified references
-// to visible CTEs without changing table collection for binding matching.
-type templateTableCollector struct {
-	defaultDB    ast.CIStr
-	tables       []*ast.TableName
-	outerTables  map[*ast.TableName]string
-	lockTargets  []*ast.TableName
-	seqWrites    []*ast.TableName
-	ctes         []string
-	scopeOffsets []int
-}
-
-func (c *templateTableCollector) tableDB(table *ast.TableName) ast.CIStr {
-	if table.Schema.L == "" {
-		return c.defaultDB
-	}
-	return table.Schema
-}
-
-// An INSERT destination can also appear as a read in a nested SELECT. Only
-// the outer table occurrence is a write target, even when names are identical.
-func (c *templateTableCollector) privileges(stmt ast.StmtNode, table *ast.TableName) []mysql.PrivilegeType {
-	if slices.Contains(c.seqWrites, table) {
-		return []mysql.PrivilegeType{mysql.InsertPriv}
-	}
-	read := []mysql.PrivilegeType{mysql.SelectPriv}
-	alias, outer := c.outerTables[table]
-	if !outer {
-		return read
-	}
-	switch node := stmt.(type) {
-	case *ast.InsertStmt:
-		if node.IsReplace {
-			return []mysql.PrivilegeType{mysql.InsertPriv, mysql.DeletePriv}
-		}
-		if node.OnDuplicate != nil {
-			return []mysql.PrivilegeType{mysql.InsertPriv, mysql.UpdatePriv}
-		}
-		return []mysql.PrivilegeType{mysql.InsertPriv}
-	case *ast.DeleteStmt:
-		if node.Tables != nil && !slices.ContainsFunc(node.Tables.Tables, func(target *ast.TableName) bool {
-			if alias != "" {
-				return target.Schema.L == "" && target.Name.L == alias
-			}
-			return target.Name.L == table.Name.L && c.tableDB(target).L == c.tableDB(table).L
-		}) {
-			return read
-		}
-		if node.Where == nil && node.Order == nil && node.TableRefs.TableRefs.Right == nil {
-			return []mysql.PrivilegeType{mysql.DeletePriv}
-		}
-		return []mysql.PrivilegeType{mysql.SelectPriv, mysql.DeletePriv}
-	}
-	return read
-}
-
-func (c *templateTableCollector) Enter(n ast.Node) bool {
-	switch node := n.(type) {
-	case *ast.FuncCallExpr:
-		// NEXTVAL and SETVAL require INSERT on the sequence. LASTVAL is a read.
-		if (node.FnName.L == ast.NextVal || node.FnName.L == ast.SetVal) && len(node.Args) > 0 {
-			if seq, ok := node.Args[0].(*ast.TableNameExpr); ok {
-				c.seqWrites = append(c.seqWrites, seq.Name)
-			}
-		}
-	case *ast.DeleteTableList:
-		// These names reference FROM entries and may be aliases.
-		return true
-	case *ast.TableSource:
-		if table, ok := node.Source.(*ast.TableName); ok && len(c.scopeOffsets) == 0 {
-			if c.outerTables == nil {
-				c.outerTables = make(map[*ast.TableName]string)
-			}
-			c.outerTables[table] = node.AsName.L
-		}
-	case *ast.SelectStmt, *ast.SetOprStmt, *ast.SetOprSelectList:
-		c.scopeOffsets = append(c.scopeOffsets, len(c.ctes))
-		if sel, ok := node.(*ast.SelectStmt); ok && sel.LockInfo != nil {
-			// OF targets refer to FROM entries, possibly by alias. Match the
-			// nodes by identity so a real table with the same name is still checked.
-			c.lockTargets = append(c.lockTargets, sel.LockInfo.Tables...)
-		}
-	case *ast.CommonTableExpression:
-		// Only recursive CTEs are visible inside their own definition.
-		if node.IsRecursive {
-			c.ctes = append(c.ctes, node.Name.L)
-		}
-	case *ast.TableName:
-		if node.Schema.L == "*" || slices.Contains(c.lockTargets, node) ||
-			(node.Schema.L == "" && slices.Contains(c.ctes, node.Name.L)) {
-			return true
-		}
-		c.tables = append(c.tables, node)
-		return true
-	}
-	return false
-}
-
-func (c *templateTableCollector) Leave(n ast.Node) bool {
-	switch node := n.(type) {
-	case *ast.CommonTableExpression:
-		if !node.IsRecursive {
-			c.ctes = append(c.ctes, node.Name.L)
-		}
-	case *ast.SelectStmt, *ast.SetOprStmt, *ast.SetOprSelectList:
-		last := len(c.scopeOffsets) - 1
-		c.ctes = c.ctes[:c.scopeOffsets[last]]
-		c.scopeOffsets = c.scopeOffsets[:last]
-	}
-	return true
-}
-
 // runToGetExecInfo runs these plans to get their execution info.
 func (ba *bindingAuto) runToGetExecInfo(stmtSCtx base.PlanContext, plans []*BindingPlanInfo) error {
 	// TODO: support setting timeout
@@ -372,10 +176,7 @@ func (ba *bindingAuto) runToGetExecInfo(stmtSCtx base.PlanContext, plans []*Bind
 
 		if err := callWithExploreSCtx(ba.sPool, stmtSCtx, func(sctx sessionctx.Context) error {
 			vars := sctx.GetSessionVars()
-			defer func(db string, usePlanBaselines bool) {
-				vars.CurrentDB = db
-				vars.UsePlanBaselines = usePlanBaselines
-			}(vars.CurrentDB, vars.UsePlanBaselines)
+			defer func(usePlanBaselines bool) { vars.UsePlanBaselines = usePlanBaselines }(vars.UsePlanBaselines)
 			vars.CurrentDB = plan.Binding.Db
 			vars.UsePlanBaselines = false
 			_, _, err := execRows(sctx, plan.BindSQL)
@@ -418,7 +219,11 @@ func (ba *bindingAuto) getBindingPlanInfo(stmtSCtx base.PlanContext, currentDB, 
 		}
 		db := utilparser.GetDefaultDB(stmtNode, currentDB)
 		sqlOrDigest, _ = NormalizeStmtForBinding(stmtNode, db, false)
-		if err := ba.checkSQLPrivileges(stmtSCtx, currentDB, stmtNode); err != nil {
+		// The caller's SQL must be valid and authorized even if there is no history.
+		if err := callWithExploreSCtx(ba.sPool, stmtSCtx, func(sctx sessionctx.Context) error {
+			sctx.GetSessionVars().CurrentDB = currentDB
+			return CheckBindingPrivileges(sctx, stmtNode)
+		}); err != nil {
 			return nil, err
 		}
 		whereCond = "where original_sql = %?"
@@ -435,59 +240,42 @@ func (ba *bindingAuto) getBindingPlanInfo(stmtSCtx base.PlanContext, currentDB, 
 		if binding.Status == StatusDeleted {
 			continue
 		}
-		// A digest can identify SQL outside the caller's privileges. Check each binding
-		// before retrieving its plan or execution statistics, even if its digest is stored.
+		// A digest can match multiple bindings. Only expose candidates that the
+		// caller can EXPLAIN, even when a plan digest is already stored.
 		stmt, err := parser.New().ParseOneStmt(binding.BindSQL, binding.Charset, binding.Collation)
-		if err != nil {
-			// Preserve skipping malformed bindings without exposing their SQL before authorization.
-			bindingLogger().Warn("failed to parse stored binding while exploring plans")
-			continue
+		if err != nil || isCrossDBBinding(stmt) {
+			continue // A wildcard template has no concrete target to authorize.
 		}
-		isTemplate := isCrossDBBinding(stmt)
-		var hintErr error
+		visible := false
 		if err := callWithExploreSCtx(ba.sPool, stmtSCtx, func(sctx sessionctx.Context) error {
 			sctx.GetSessionVars().CurrentDB = binding.Db
-			if isTemplate {
-				if err := checkBindingTablePrivileges(stmtSCtx, binding.Db, stmt); err != nil {
+			err := CheckBindingPrivileges(sctx, stmt)
+			if err == nil {
+				err = prepareHints(sctx, binding)
+			}
+			if err != nil {
+				// Filter binding errors here so pool and cleanup failures still propagate.
+				if stderrors.Is(err, context.Canceled) || stderrors.Is(err, context.DeadlineExceeded) ||
+					exeerrors.ErrQueryInterrupted.Equal(err) || exeerrors.ErrMaxExecTimeExceeded.Equal(err) {
 					return err
 				}
-			} else if err := CheckBindingPrivileges(sctx, stmt); err != nil {
-				return err
-			}
-			hintErr = prepareHints(sctx, binding)
-			if hintErr != nil {
 				return nil
 			}
-			if !isTemplate && binding.PlanDigest == "" {
+			if binding.PlanDigest == "" {
 				binding.PlanDigest = getBindingPlanDigest(sctx, binding.Db, binding.BindSQL)
 			}
+			visible = true
 			return nil
 		}); err != nil {
-			if isTemplate || !plannererrors.IsStaleBindingError(err) {
-				return nil, err
-			}
-			// A failed build may never reach the planner's privilege checks.
-			if err := checkBindingTablePrivileges(stmtSCtx, binding.Db, stmt); err != nil {
-				return nil, err
-			}
-			bindingLogger().Warn("skipping historical binding that no longer matches the schema")
-			continue
+			return nil, err
 		}
-		if hintErr != nil {
-			bindingLogger().Warn("failed to prepare historical binding while exploring plans")
-			continue
-		}
-		if isTemplate {
-			// A stored digest does not identify an authorized instantiation of the template.
-			// Return binding metadata without looking up a concrete plan or execution statistics.
-			bindingPlans = append(bindingPlans, &BindingPlanInfo{Binding: binding})
+		if !visible {
 			continue
 		}
 
 		pInfo, err := ba.getPlanExecInfo(binding.PlanDigest)
 		if err != nil {
-			bindingLogger().Error("get plan execution info failed", zap.String("plan_digest", binding.PlanDigest), zap.Error(err))
-			continue
+			return nil, err
 		}
 		autoBinding := &BindingPlanInfo{Binding: binding}
 		if pInfo != nil && pInfo.ExecCount > 0 { // pInfo could be nil when stmt_stats' data is incomplete.

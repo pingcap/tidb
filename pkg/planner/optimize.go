@@ -199,7 +199,6 @@ func Optimize(ctx context.Context, sctx sessionctx.Context, node *resolve.NodeW,
 				oldV, err := sessVars.SetSystemVarWithOldStateAsRet(name, val)
 				if err != nil {
 					sessVars.StmtCtx.AppendWarning(err)
-					continue
 				}
 				sessVars.StmtCtx.AddSetVarHintRestore(name, oldV)
 			}
@@ -263,7 +262,6 @@ func optimizeNoCache(ctx context.Context, sctx sessionctx.Context, node *resolve
 		oldV, err := sessVars.SetSystemVarWithOldStateAsRet(name, val)
 		if err != nil {
 			sessVars.StmtCtx.AppendWarning(err)
-			continue
 		}
 		sessVars.StmtCtx.AddSetVarHintRestore(name, oldV)
 	}
@@ -332,7 +330,6 @@ func optimizeNoCache(ctx context.Context, sctx sessionctx.Context, node *resolve
 				oldV, err := sessVars.SetSystemVarWithOldStateAsRet(name, val)
 				if err != nil {
 					sessVars.StmtCtx.AppendWarning(err)
-					continue
 				}
 				sessVars.StmtCtx.AddSetVarHintRestore(name, oldV)
 			}
@@ -1064,7 +1061,7 @@ func queryPlanCost(sctx sessionctx.Context, stmt ast.StmtNode) (float64, error) 
 	return core.GetPlanCost(pp, property.RootTaskType, costusage.NewDefaultPlanCostOption())
 }
 
-func checkBindingPrivileges(sctx sessionctx.Context, stmt ast.StmtNode) (retErr error) {
+func checkBindingPrivileges(sctx sessionctx.Context, stmt ast.StmtNode) error {
 	ctx := context.Background()
 	nodeW := resolve.NewNodeW(stmt)
 	ret := &core.PreprocessorReturn{}
@@ -1074,58 +1071,18 @@ func checkBindingPrivileges(sctx sessionctx.Context, stmt ast.StmtNode) (retErr 
 		core.WithPreprocessorReturn(ret), core.InitTxnContextProvider); err != nil {
 		return err
 	}
-	// SET_VAR can make an otherwise invisible index available to USE INDEX.
-	// This build has no executor to restore statement hints on the pooled session.
-	vars := sctx.GetSessionVars()
-	sc := vars.StmtCtx
-	originalHints := sc.StmtHints
-	defer func() { sc.StmtHints = originalHints }()
-	tableHints := hint.ExtractTableHintsFromStmtNode(stmt, sc)
-	stmtHints, _, warns := hint.ParseStmtHints(tableHints, setVarHintChecker,
-		hypoIndexChecker(ctx, ret.InfoSchema), vars.CurrentDB, byte(kv.ReplicaReadFollower))
-	sc.StmtHints = stmtHints
-	for _, warn := range warns {
-		sc.AppendWarning(warn)
-	}
-	type savedVar struct{ name, value string }
-	savedVars := make([]savedVar, 0, len(stmtHints.SetVars))
-	defer func() {
-		// Undo successful assignments in reverse order, even if one restore fails.
-		for i := len(savedVars) - 1; i >= 0; i-- {
-			v := savedVars[i]
-			if err := vars.SetSystemVar(v.name, v.value); err != nil && retErr == nil {
-				retErr = err
-			}
-		}
-	}()
-	for name, val := range stmtHints.SetVars {
-		old, err := vars.SetSystemVarWithOldStateAsRet(name, val)
-		if err != nil {
-			sc.AppendWarning(err)
-			continue
-		}
-		savedVars = append(savedVars, savedVar{name, old})
-	}
-	hintProcessor := hint.NewQBHintHandler(sc)
+	hintProcessor := hint.NewQBHintHandler(sctx.GetSessionVars().StmtCtx)
 	ast.Walk(stmt, hintProcessor)
-	builder := planBuilderPool.Get().(*core.PlanBuilder)
-	defer planBuilderPool.Put(builder.ResetForReuse())
-	builder.Init(sctx.GetPlanCtx(), ret.InfoSchema, hintProcessor)
-	core.PlanBuilderOptNoExecution{}.Apply(builder)
-	core.PlanBuilderOptCheckStaleViewPrivileges{}.Apply(builder)
+	builder, _ := core.NewPlanBuilder(core.PlanBuilderOptNoExecution{}).Init(sctx.GetPlanCtx(), ret.InfoSchema, hintProcessor)
 	// Building also applies SEM and view-definer checks using the caller's manager.
-	_, buildErr := buildLogicalPlan(ctx, sctx.GetPlanCtx(), nodeW, builder)
-	if buildErr != nil && !plannererrors.IsStaleBindingError(buildErr) {
-		return buildErr
+	if _, err := buildLogicalPlan(ctx, sctx.GetPlanCtx(), nodeW, builder); err != nil {
+		return err
 	}
-	// A privilege denial must take precedence over a skippable schema error.
 	if pm := privilege.GetPrivilegeManager(sctx); pm != nil {
 		visitInfo := core.VisitInfo4PrivCheck(ctx, ret.InfoSchema, stmt, builder.GetVisitInfo())
-		if err := core.CheckPrivilege(sctx.GetSessionVars().ActiveRoles, pm, visitInfo); err != nil {
-			return err
-		}
+		return core.CheckPrivilege(sctx.GetSessionVars().ActiveRoles, pm, visitInfo)
 	}
-	return buildErr
+	return nil
 }
 
 func calculatePlanDigestFunc(sctx sessionctx.Context, stmt ast.StmtNode) (planDigest string, err error) {
@@ -1204,13 +1161,6 @@ func genBriefPlanWithSCtx(sctx sessionctx.Context, stmt ast.StmtNode) (planDiges
 	sctx.GetSessionVars().StmtCtx.IgnoreExplainIDSuffix = true // ignore operatorID to make the output simpler
 	plan := core.ExplainFlatPlanInRowFormat(flat, types.ExplainFormatBrief, false, nil)
 	hints := core.GenHintsFromFlatPlan(flat)
-	// The generated hint comment comes before the original one. Keep SET_VAR
-	// in the first comment so the generated plan can use the same indexes.
-	for _, h := range hint.ExtractTableHintsFromStmtNode(stmt, nil) {
-		if h.HintName.L == "set_var" {
-			hints = append(hints, h)
-		}
-	}
 
 	return digest.String(), hint.RestoreOptimizerHints(hints), plan, nil
 }

@@ -368,8 +368,6 @@ type PlanBuilder struct {
 	// disableSubQueryPreprocessing indicates whether to pre-process uncorrelated sub-queries in rewriting stage.
 	disableSubQueryPreprocessing bool
 
-	checkStaleViewPrivileges bool
-
 	// noDecorrelate indicates whether decorrelation should be disabled for correlated aggregates in subqueries
 	noDecorrelate bool
 
@@ -559,15 +557,6 @@ type PlanBuilderOptNoExecution struct{}
 // Apply implements the interface PlanBuilderOpt.
 func (PlanBuilderOptNoExecution) Apply(builder *PlanBuilder) {
 	builder.disableSubQueryPreprocessing = true
-}
-
-// PlanBuilderOptCheckStaleViewPrivileges keeps collecting view privileges when
-// a missing schema object would let binding exploration skip the plan.
-type PlanBuilderOptCheckStaleViewPrivileges struct{}
-
-// Apply implements the interface PlanBuilderOpt.
-func (PlanBuilderOptCheckStaleViewPrivileges) Apply(builder *PlanBuilder) {
-	builder.checkStaleViewPrivileges = true
 }
 
 // PlanBuilderOptAllowCastArray means the plan builder should allow build cast(... as ... array).
@@ -1545,10 +1534,8 @@ func getPossibleAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, in
 		}
 	}
 
-	// EXPLAIN EXPLORE ANALYZE executes each candidate as a regular SELECT.
-	// A hypothetical path would receive execution statistics from a different plan.
-	allowHypo := canUseHypoIndexes(ctx.GetSessionVars())
-	if allowHypo {
+	// consider hypo-indexes
+	if ctx.GetSessionVars().StmtCtx.InExplainStmt {
 		_, hypoIndexes := ctx.GetSessionVars().GetHypoIndexTableInfo(dbName.L, tblInfo)
 		for _, index := range hypoIndexes {
 			publicPaths = append(publicPaths, &util.AccessPath{Index: index})
@@ -1557,7 +1544,7 @@ func getPossibleAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, in
 	if len(ctx.GetSessionVars().StmtCtx.HintedHypoIndexes) > 0 { // statement-level hypo-indexes from hints
 		if !ctx.GetSessionVars().StmtCtx.InExplainStmt {
 			ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackError("can only use HYPO_INDEX hint in explain-statements"))
-		} else if allowHypo {
+		} else {
 			hintedHypoIndexes := ctx.GetSessionVars().StmtCtx.HintedHypoIndexes
 			originalTableName := tblInfo.Name.L
 			if hintedHypoIndexes[dbName.L] != nil && hintedHypoIndexes[dbName.L][originalTableName] != nil {
