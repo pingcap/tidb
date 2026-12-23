@@ -21,6 +21,7 @@
 //! ([`tikv_client::go::grpc_stream`]). TiKV, PD and etcd connections all go
 //! through it, so none needs a tokio runtime.
 
+mod early_response;
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +30,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
+use early_response::Unsent;
 use hyper::{header, Request, Response, Uri};
 use rustls::pki_types::ServerName;
 use tidb_goruntime::proc::{self, TcpStream, WorkerSleep};
@@ -248,7 +250,7 @@ impl tonic::codegen::Body for H2Body {
 
 /// Writes a request body to its stream: data as it comes, then trailers or
 /// the end of the stream.
-async fn send_body(mut body: Body, mut send: h2::SendStream<Bytes>) -> Result<(), Status> {
+async fn send_body(mut body: Body, mut send: h2::SendStream<Bytes>) -> Result<(), Unsent> {
     use tonic::codegen::Body as _;
     // grpc-go writes a unary request with Last set. Tonic reports the end
     // on the next poll. Put END_STREAM on the data itself when possible:
@@ -260,20 +262,24 @@ async fn send_body(mut body: Body, mut send: h2::SendStream<Bytes>) -> Result<()
         // Flush even on Pending: a streaming caller may need a response
         // before it can produce its next message.
         if end || !data.is_empty() {
-            send.send_data(std::mem::take(&mut data), end).map_err(unavailable)?;
+            send.send_data(std::mem::take(&mut data), end)
+                .map_err(|error| Unsent::refused(error, &mut send))?;
         }
         match std::task::ready!(next) {
             Some(Ok(frame)) => match frame.into_data() {
                 Ok(chunk) => data = chunk,
                 Err(frame) => {
                     if let Ok(trailers) = frame.into_trailers() {
-                        return Poll::Ready(send.send_trailers(trailers).map_err(unavailable));
+                        return Poll::Ready(
+                            send.send_trailers(trailers)
+                                .map_err(|error| Unsent::refused(error, &mut send)),
+                        );
                     }
                 }
             },
             Some(Err(error)) => {
                 send.send_reset(h2::Reason::CANCEL);
-                return Poll::Ready(Err(Status::from_error(error.into())));
+                return Poll::Ready(Err(Unsent::Body(Status::from_error(error.into()))));
             }
             None => return Poll::Ready(Ok(())),
         }
@@ -333,9 +339,17 @@ impl Slot {
                 biased;
                 result = &mut writing, if !written => {
                     written = true;
-                    result?;
+                    match result {
+                        Ok(()) => {}
+                        Err(Unsent::Body(status)) => return Err(status),
+                        Err(Unsent::Refused(error)) => {
+                            break early_response::answer(error, response).await?;
+                        }
+                    }
                 }
-                response = &mut response => break response,
+                response = &mut response => {
+                    break response.map_err(|error| Status::from_error(error.into()))?;
+                }
             }
         };
         if !written {
@@ -343,7 +357,6 @@ impl Slot {
                 let _ = writing.await;
             });
         }
-        let response = response.map_err(|error| Status::from_error(error.into()))?;
         Ok(response.map(|recv| Body::new(H2Body { recv, data_done: false })))
     }
 
