@@ -426,7 +426,7 @@ static TIKV_UNSAFE_DESTROY_RANGE_FAILURES: ClientCounterVec =
     ClientCounterVec("TiKVUnsafeDestroyRangeFailuresCounterVec");
 
 struct ResolvedTikvCmdMetrics {
-    counter: prometheus::IntCounter,
+    counter: crate::metrics::ShardedCounter,
     duration: crate::metrics::ShardedHistogram,
     failed_duration: crate::metrics::ShardedHistogram,
     failed_counter: prometheus::IntCounter,
@@ -486,7 +486,7 @@ impl RequestStats {
     pub fn new(
         cmd: &'static str,
         duration: &'static crate::metrics::ShardedHistogramVec,
-        counter: &'static IntCounterVec,
+        counter: &'static crate::metrics::ShardedCounterVec,
         failed_duration: &'static crate::metrics::ShardedHistogramVec,
         failed_counter: &'static IntCounterVec,
     ) -> Self {
@@ -505,18 +505,12 @@ impl RequestStats {
         // Kept for [`Self::done`], which only tests call.
         #[cfg_attr(not(test), allow(unused_variables))] start: Instant,
         duration: &'static crate::metrics::ShardedHistogramVec,
-        counter: &'static IntCounterVec,
+        counter: &'static crate::metrics::ShardedCounterVec,
         failed_duration: &'static crate::metrics::ShardedHistogramVec,
         failed_counter: &'static IntCounterVec,
     ) -> Self {
-        let key = (counter as *const IntCounterVec as usize, cmd);
-        RESOLVED_STATIC_INT_COUNTERS.with(|cache| {
-            cache
-                .borrow_mut()
-                .entry(key)
-                .or_insert_with(|| counter.with_label_values(&[cmd]))
-                .inc();
-        });
+        // A command without resolved metrics: few of those are sent.
+        counter.with_label_values(&[cmd]).inc();
         RequestStats {
             #[cfg(test)]
             start,
@@ -1733,12 +1727,15 @@ lazy_static::lazy_static! {
         "tikv_request_duration_seconds",
         "Bucketed histogram of TiKV requests duration",
     );
-    static ref TIKV_REQUEST_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
-        "tikv_request_total",
-        "Total number of requests sent to TiKV",
-        &["type"]
-    )
-    .unwrap();
+    static ref TIKV_REQUEST_COUNTER_VEC: crate::metrics::ShardedCounterVec = {
+        let vec = crate::metrics::ShardedCounterVec::new(
+            prometheus::Opts::new("tikv_request_total", "Total number of requests sent to TiKV"),
+            &["type"],
+        )
+        .expect("a valid counter");
+        prometheus::register(Box::new(vec.clone())).expect("registered once");
+        vec
+    };
     static ref TIKV_FAILED_REQUEST_DURATION_HISTOGRAM_VEC: crate::metrics::ShardedHistogramVec = register_sharded_histogram_vec(
         "tikv_failed_request_duration_seconds",
         "Bucketed histogram of failed TiKV requests duration",

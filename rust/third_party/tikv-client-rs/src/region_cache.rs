@@ -710,7 +710,7 @@ struct CachedStore {
     liveness: AtomicU8,
     health_check_running: AtomicBool,
     unreachable_since: StdMutex<Option<Instant>>,
-    load_stats: StdMutex<StoreLoadStats>,
+    load_stats: StoreLoadStats,
     replica_flows: [AtomicU64; 2],
     /// client-go `Store.tokenCount`: the store's in-flight requests under
     /// the store limit.
@@ -762,24 +762,43 @@ impl std::fmt::Display for StoreResolveState {
 }
 
 /// TiKV queue estimate, decayed using elapsed monotonic time.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// client-go `Store.loadStats`: the queue delay a store last reported, less
+/// the time since, which is the time left until the store has worked it off.
+/// Every request reads it, so it is one word that only a changed report
+/// writes.
+#[derive(Debug)]
 #[doc(hidden)]
 pub struct StoreLoadStats {
-    estimated_wait: Duration,
-    updated_at: Option<Instant>,
+    created: Instant,
+    /// When the reported queue is worked off, in nanoseconds since `created`.
+    busy_until: AtomicU64,
+}
+
+impl Default for StoreLoadStats {
+    fn default() -> Self {
+        Self { created: Instant::now(), busy_until: AtomicU64::new(0) }
+    }
 }
 
 impl StoreLoadStats {
-    pub fn update(&mut self, estimated_wait: Duration, now: Instant) {
-        self.estimated_wait = estimated_wait;
-        self.updated_at = Some(now);
+    fn since_created(&self, now: Instant) -> u64 {
+        u64::try_from(now.saturating_duration_since(self.created).as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    pub fn update(&self, estimated_wait: Duration, now: Instant) {
+        let wait = u64::try_from(estimated_wait.as_nanos()).unwrap_or(u64::MAX);
+        let busy_until = self.since_created(now).saturating_add(wait);
+        // An idle store that stays idle: nothing to write.
+        if wait != 0 || self.busy_until.load(Ordering::Relaxed) > busy_until {
+            self.busy_until.store(busy_until, Ordering::Relaxed);
+        }
     }
 
     pub fn estimated_wait(&self, now: Instant) -> Duration {
-        self.updated_at.map_or(Duration::ZERO, |updated_at| {
-            self.estimated_wait
-                .saturating_sub(now.saturating_duration_since(updated_at))
-        })
+        match self.busy_until.load(Ordering::Relaxed) {
+            0 => Duration::ZERO,
+            busy_until => Duration::from_nanos(busy_until.saturating_sub(self.since_created(now))),
+        }
     }
 }
 
@@ -993,7 +1012,7 @@ impl CachedStore {
             liveness: AtomicU8::new(StoreLiveness::Reachable as u8),
             health_check_running: AtomicBool::new(false),
             unreachable_since: StdMutex::new(None),
-            load_stats: StdMutex::new(StoreLoadStats::default()),
+            load_stats: StoreLoadStats::default(),
             replica_flows: std::array::from_fn(|_| AtomicU64::new(0)),
             token_count: Box::leak(Box::new(AtomicI64::new(0))),
         }
@@ -1066,16 +1085,13 @@ impl CachedStore {
     }
 
     fn update_server_load(&self, estimated_wait_ms: u32, now: Instant) {
-        self.load_stats
-            .lock()
-            .unwrap()
-            .update(Duration::from_millis(u64::from(estimated_wait_ms)), now);
+        self.load_stats.update(Duration::from_millis(u64::from(estimated_wait_ms)), now);
     }
 
     /// client-go's optimistic estimate subtracts elapsed wall time from the
     /// last TiKV-provided server queue delay.
     fn estimated_wait(&self, now: Instant) -> Duration {
-        self.load_stats.lock().unwrap().estimated_wait(now)
+        self.load_stats.estimated_wait(now)
     }
 
     fn update_liveness_metric(&self) {
