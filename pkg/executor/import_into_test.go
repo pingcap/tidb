@@ -16,6 +16,7 @@ package executor_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"strings"
@@ -30,6 +31,7 @@ import (
 	"github.com/pingcap/tidb/pkg/executor/importer"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/objstore/s3like"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -299,25 +301,11 @@ func TestNextGenS3ExternalID(t *testing.T) {
 					require.NoError(t, err)
 					require.Contains(t, u.Query(), s3like.S3ExternalID)
 					require.Equal(t, "aaa", u.Query().Get(s3like.S3ExternalID))
-<<<<<<< HEAD
+					require.Equal(t, "s+k", u.Query().Get(s3like.S3SecretAccessKey))
 					panic("FAIL IT, AS WE CANNOT RUN IT HERE")
 				})
 				for _, schema := range []string{"s3", "oss"} {
-					err := tk.QueryToErr(fmt.Sprintf("IMPORT INTO test.t FROM '%s://bucket?access-key=ak&secret-access-key=sk'", schema))
-=======
-					require.Equal(t, "s+k", u.Query().Get(s3like.S3SecretAccessKey))
-					if u.Scheme == "tos" {
-						backend, err := objstore.ParseBackend(plan.Path, nil)
-						require.NoError(t, err)
-						s, err := objstore.New(context.Background(), backend, nil)
-						require.NoError(t, err)
-						s.Close()
-					}
-					panic("FAIL IT, AS WE CANNOT RUN IT HERE")
-				})
-				for _, schema := range []string{"s3", "ks3", "oss", "tos"} {
-					err := tk.QueryToErr(fmt.Sprintf("IMPORT INTO test.t FROM '%s://bucket?region=cn-beijing&access-key=ak&secret-access-key=s+k'", schema))
->>>>>>> 7ceca5227df (importinto: restrict storage endpoints under SEM (#75042))
+					err := tk.QueryToErr(fmt.Sprintf("IMPORT INTO test.t FROM '%s://bucket?access-key=ak&secret-access-key=s+k'", schema))
 					require.ErrorContains(t, err, "FAIL IT, AS WE CANNOT RUN IT HERE")
 				}
 			})

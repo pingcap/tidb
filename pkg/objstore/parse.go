@@ -231,18 +231,7 @@ func ParseQuery(u *url.URL) (url.Values, error) {
 // serialization.
 //
 // All of the URL's query parameters will be removed after calling this method.
-<<<<<<< HEAD
 func ExtractQueryParameters(u *url.URL, options any) {
-=======
-// It returns an error, leaving the options unchanged, if the query cannot be
-// decoded.
-func ExtractQueryParameters(u *url.URL, options any) error {
-	values, err := ParseQuery(u)
-	if err != nil {
-		return err
-	}
-
->>>>>>> 7ceca5227df (importinto: restrict storage endpoints under SEM (#75042))
 	type field struct {
 		index int
 		kind  reflect.Kind
