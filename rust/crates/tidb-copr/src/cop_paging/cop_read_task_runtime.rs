@@ -1279,18 +1279,6 @@ impl CopReadTaskRuntime {
             // Go handleBatchCopResponse consumes a merge acknowledgement
             // by task ID. Its samples are already in the parent's data.
             if batch.data_merged_into_response {
-                if !parent_answered
-                    || !self.metadata.allow_batch_task_data_merge
-                    || !batch.data.is_empty()
-                    || batch.region_error.is_some()
-                    || batch.locked.is_some()
-                    || !batch.other_error.is_empty()
-                {
-                    return Err(CopReadTaskError::OtherError(format!(
-                        "invalid merge acknowledgement for task {}",
-                        batch.task_id
-                    )));
-                }
                 merged_details.extend(batch.exec_details_v2);
                 continue;
             }
