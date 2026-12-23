@@ -335,7 +335,7 @@ fn a_worker_reuses_its_batch_connection_without_a_local_reactor() {
                     .await
                     .unwrap()
                     .with_connection_info(address, 1);
-                for key in [1, 2] {
+                let get = async |key| {
                     let get = GetRequest {
                         key: vec![key],
                         ..Default::default()
@@ -347,6 +347,16 @@ fn a_worker_reuses_its_batch_connection_without_a_local_reactor() {
                         .downcast::<GetResponse>()
                         .unwrap();
                     assert_eq!(reply.value, get.key);
+                };
+                // The first Get starts the dial of the worker's pool and is
+                // served on the store's own connection meanwhile.
+                get(1).await;
+                assert_eq!(tikv_client::raw_batch_streams_opened(), 1);
+                while tikv_client::raw_batch_streams_opened() == 1 {
+                    get(2).await;
+                }
+                for key in [3, 4] {
+                    get(key).await;
                 }
                 client.close();
             },
@@ -358,11 +368,12 @@ fn a_worker_reuses_its_batch_connection_without_a_local_reactor() {
     .join()
     .unwrap();
     stop.send(()).unwrap();
-    // One store connection plus one worker connection for both Gets.
+    // One store connection plus one worker connection, kept for every Get
+    // after its dial.
     assert_eq!(peer.join().unwrap(), 2);
-    // The worker's pool writes its batch stream on the connection
-    // itself (a raw stream), not through tonic's.
-    assert_eq!(tikv_client::raw_batch_streams_opened(), 1);
+    // Each writes its batch stream on the connection itself (a raw stream),
+    // not through tonic's.
+    assert_eq!(tikv_client::raw_batch_streams_opened(), 2);
 }
 
 #[test]
