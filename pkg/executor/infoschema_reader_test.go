@@ -565,6 +565,12 @@ func TestTiFlashSystemTableQueryEscaping(t *testing.T) {
 	defer func() { require.NoError(t, failpoint.Disable(fpName)) }()
 
 	expectedSQL := `SELECT * FROM system.dt_tables WHERE tidb_database IN ('test\'\x1a or 1=1 -- ') AND tidb_table IN ('t\'\x1a or 1=1 -- ') LIMIT 0, 1024`
+<<<<<<< HEAD
+=======
+	if keyspace.GetKeyspaceNameBySettings() != "" {
+		expectedSQL = fmt.Sprintf(`SELECT * FROM system.dt_tables WHERE keyspace_id=%d AND tidb_database IN ('test\'\x1a or 1=1 -- ') AND tidb_table IN ('t\'\x1a or 1=1 -- ') LIMIT 0, 1024`, systemKeyspaceID)
+	}
+>>>>>>> 0ed06d820b4 (executor, planner: escape predicate values in TiFlash system table queries (#75204))
 	called := false
 	mocker := newGetTiFlashSystemTableRequestMocker(t)
 	mocker.MockQuery(expectedSQL, func(req *kvrpcpb.TiFlashSystemTableRequest) (*kvrpcpb.TiFlashSystemTableResponse, error) {
