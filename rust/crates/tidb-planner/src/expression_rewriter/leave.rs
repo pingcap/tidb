@@ -1179,7 +1179,7 @@ fn prepare_in_string_hash_sets(expr: &mut Expression) {
 /// planner walks an arbitrarily nested expression. Anything that shrinks
 /// these frames therefore moves this tier toward Go rather than merely
 /// tuning it.
-fn rewrite_leaf(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expression, EvalError> {
+pub(crate) fn rewrite_leaf(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expression, EvalError> {
     match expr {
         Expr::Paren(inner) => rewrite_expr_resolved(inner, resolver),
         Expr::Binary(op, lhs, rhs) => {
@@ -1217,19 +1217,7 @@ fn rewrite_leaf(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expressio
             let built = binary_expression(*op, left, right, resolver)?;
             Ok(built)
         }
-        Expr::Int(_)
-        | Expr::Float(_)
-        | Expr::Bool(_)
-        | Expr::Null
-        | Expr::Value(_)
-        | Expr::ParamMarker { .. }
-        | Expr::String(_)
-        | Expr::RawString(_)
-        | Expr::Decimal(_)
-        | Expr::Hex(_)
-        | Expr::Bit(_)
-        | Expr::CharsetBinary { .. }
-        | Expr::CharsetString { .. } => {
+        _ if expr.is_literal_or_marker() => {
             // Go `expressionRewriter.Leave`'s `*driver.ValueExpr` arm and
             // `toParamMarker`: `initConstantRepertoire` on the built constant.
             let mut literal = rewrite_leaf_literal(expr, resolver)?;

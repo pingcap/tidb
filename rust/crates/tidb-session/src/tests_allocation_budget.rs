@@ -93,8 +93,8 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("insert into t values (100, 1, 1, 1, 1, 1) on duplicate key update c1 = c1 + 1", &[])],
         cost: [
-            cost(698, 137805, 270, 64448, "BatchGet 1, Prewrite 1, TSO 1"),
-            cost(832, 150058, 310, 64032, "BatchGet 1, PessimisticLock 1, Prewrite 1, TSO 1"),
+            cost(653, 115653, 270, 64496, "BatchGet 1, Prewrite 1, TSO 1"),
+            cost(787, 127906, 310, 64080, "BatchGet 1, PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
     // `oltp_point_select`.
@@ -165,8 +165,8 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("update t set c2 = c2 + 1 where id = ?", &[5])],
         cost: [
-            cost(338, 46824, 252, 57440, "Get 1, Prewrite 1, TSO 1"),
-            cost(460, 58429, 285, 55056, "PessimisticLock 1, Prewrite 1, TSO 1"),
+            cost(337, 46788, 252, 57440, "Get 1, Prewrite 1, TSO 1"),
+            cost(459, 58393, 285, 55056, "PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
     // `oltp_insert`. A cached INSERT reuses its plan's value expressions (Go
@@ -174,8 +174,8 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("insert into t values (?, ?, ?, ?, ?, ?)", &[NEXT, NEXT, 1, NEXT, NEXT, NEXT])],
         cost: [
-            cost(264, 40528, 218, 53616, "Prewrite 1, TSO 1"),
-            cost(389, 52587, 251, 53040, "PessimisticLock 1, Prewrite 1, TSO 1"),
+            cost(263, 40509, 218, 53616, "Prewrite 1, TSO 1"),
+            cost(388, 52568, 251, 53040, "PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
     // `oltp_write_only`.
@@ -189,8 +189,8 @@ const SHAPES: &[Shape] = &[
             ("commit", &[]),
         ],
         cost: [
-            cost(1024, 111108, 888, 56960, "PessimisticLock 3, Prewrite 1, TSO 2"),
-            cost(1059, 109221, 900, 55056, "PessimisticLock 3, Prewrite 1, TSO 2"),
+            cost(1022, 111055, 888, 56960, "PessimisticLock 3, Prewrite 1, TSO 2"),
+            cost(1057, 109168, 900, 55056, "PessimisticLock 3, Prewrite 1, TSO 2"),
         ],
     },
     // `oltp_read_write` with `--db-ps-mode=disable`: its ranges and writes
@@ -213,15 +213,28 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("update t set c2 = c2 + 1 where id = 5", &[])],
         cost: [
-            cost(529, 78557, 251, 59440, "Get 1, Prewrite 1, TSO 1"),
-            cost(653, 90193, 292, 54848, "PessimisticLock 1, Prewrite 1, TSO 1"),
+            cost(528, 78521, 251, 59440, "Get 1, Prewrite 1, TSO 1"),
+            cost(652, 90157, 292, 54848, "PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
     Shape {
         steps: &[("delete from t where id = 9", &[]), ("insert into t values (9, 9, 2, 9, 9, 9)", &[])],
         cost: [
-            cost(855, 162783, 445, 56928, "Get 1, Prewrite 2, TSO 2"),
-            cost(1100, 186154, 524, 52352, "PessimisticLock 2, Prewrite 2, TSO 2"),
+            cost(809, 140613, 445, 56928, "Get 1, Prewrite 2, TSO 2"),
+            cost(1054, 163984, 524, 52352, "PessimisticLock 2, Prewrite 2, TSO 2"),
+        ],
+    },
+    // `bulk_insert`'s many rows in one statement. Rolled back: a delete after
+    // it would scan the old versions every run leaves in the mock store.
+    Shape {
+        steps: &[
+            ("begin optimistic", &[]),
+            ("insert into t (id, c1) values (200, 0), (201, 1), (202, 2), (203, 3), (204, 4), (205, 5), (206, 6), (207, 7), (208, 8), (209, 9), (210, 10), (211, 11), (212, 12), (213, 13), (214, 14), (215, 15), (216, 16), (217, 17), (218, 18), (219, 19)", &[]),
+            ("rollback", &[]),
+        ],
+        cost: [
+            cost(690, 107407, 420, 47136, "TSO 1"),
+            cost(693, 107769, 430, 45424, "TSO 1"),
         ],
     },
 ];

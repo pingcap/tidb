@@ -980,6 +980,9 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// Go `buildInsert`'s one `TableInfo2SchemaAndNames` of the target, which
     /// `mockTablePlan`, `Insert.tableSchema` and `Schema4OnDuplicate` share.
     pub(crate) insert_target_schema: std::cell::OnceCell<(Schema, Vec<FieldName>)>,
+    /// Go `buildInsert`'s `mockTablePlan`: `build_insert` draws it, the VALUES
+    /// lists are rewritten over it.
+    pub(crate) mock_table_plan: Option<LogicalPlan>,
     /// Go `b.ctx.GetSessionVars().EnableMPPSharedCTEExecution`
     /// (`tryToBuildSequence`, `:4625`). Go's variable defaults to OFF, so a
     /// `LogicalSequence` is not built unless a caller asks for one.
@@ -2068,6 +2071,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             enable_force_inline_cte: false,
             skip_cte_consumer_counts: false,
             insert_target_schema: std::cell::OnceCell::new(),
+            mock_table_plan: None,
             enable_mpp_shared_cte_execution: false,
         }
     }

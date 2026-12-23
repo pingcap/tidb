@@ -1133,6 +1133,27 @@ pub fn expression_deep_equal(a: &Expr, b: &Expr) -> bool {
 }
 
 impl Expr {
+    /// Go's `*driver.ValueExpr` and `*driver.ParamMarkerExpr`: the node is a
+    /// value, with nothing beneath it to rewrite.
+    pub const fn is_literal_or_marker(&self) -> bool {
+        matches!(
+            self,
+            Self::Int(_)
+                | Self::Float(_)
+                | Self::Bool(_)
+                | Self::Null
+                | Self::Value(_)
+                | Self::ParamMarker { .. }
+                | Self::String(_)
+                | Self::RawString(_)
+                | Self::Decimal(_)
+                | Self::Hex(_)
+                | Self::Bit(_)
+                | Self::CharsetBinary { .. }
+                | Self::CharsetString { .. }
+        )
+    }
+
     /// Returns the source byte offset retained for ordinary function calls.
     pub const fn origin_text_position(&self) -> usize {
         match self {

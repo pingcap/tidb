@@ -205,8 +205,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 )
             })?
             .clone();
-        let (schema, names) = self.table_info_2_schema_and_names(target);
+        let mut mock_table_plan = self.mock_table_plan.take().or_else(|| Some(self.new_mock_table_plan(target)));
         let mut values = InsertValues::default();
+        values.lists.reserve_exact(insert.rows.len());
         let mut previous_width = target.offsets.len();
         for (index, row) in insert.rows.iter().enumerate() {
             // The first list answers to the column list, every later one to
@@ -229,7 +230,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 // `CheckPrivilege` never sees it.
                 let visits = self.visit_info.len();
                 let expression =
-                    self.get_insert_col_expr(target, &table, offset, value, &schema, &names);
+                    self.get_insert_col_expr(target, &table, offset, value, &mut mock_table_plan);
                 self.visit_info.truncate(visits);
                 list.push(expression?);
             }
@@ -272,8 +273,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         table: &tidb_infoschema::table_source::SourceTable,
         offset: usize,
         value: &Expr,
-        schema: &Schema,
-        names: &[FieldName],
+        mock_table_plan: &mut Option<LogicalPlan>,
     ) -> Result<Option<Expression>, PlanError> {
         let (column_name, _) = &target.columns[offset];
         let generated = target.generated[offset];
@@ -322,10 +322,16 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 })?;
                 evaluator(&target.database, &target.table, &reference).map_err(PlanError::eval)?
             }
+            // Go's `*driver.ValueExpr` and `*driver.ParamMarkerExpr` arms: a
+            // constant, with no plan to rewrite it over.
+            value if value.is_literal_or_marker() => {
+                crate::expression_rewriter::leave::rewrite_leaf(value, &tidb_expr::column_resolver::ContextResolver(self.ctx))
+                    .map_err(PlanError::from)?
+            }
             _ => {
                 let saved_clause = self.cur_clause;
                 self.cur_clause = ClauseCode::FieldList;
-                let result = self.rewrite_insert_value(value, schema, names);
+                let result = self.rewrite_insert_value(value, mock_table_plan);
                 self.cur_clause = saved_clause;
                 result?
             }
@@ -349,31 +355,43 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     fn rewrite_insert_value(
         &mut self,
         value: &Expr,
-        schema: &Schema,
-        names: &[FieldName],
+        mock_table_plan: &mut Option<LogicalPlan>,
     ) -> Result<Expression, PlanError> {
-        let mut dual = LogicalTableDual::new(self.base(LogicalTableDual::TYPE), 0);
-        let (dual_schema, dual_names) = if matches!(value, Expr::Subquery(_)) {
-            (Schema::default(), Vec::new())
+        let own_scope = matches!(value, Expr::Subquery(_));
+        let plan = if own_scope {
+            let mut dual = LogicalTableDual::new(self.base(LogicalTableDual::TYPE), 0);
+            dual.base.base.set_schema(Some(Schema::default()));
+            LogicalPlan::TableDual(Box::new(dual))
         } else {
-            (schema.clone(), names.to_vec())
+            mock_table_plan
+                .take()
+                .ok_or_else(|| PlanError::internal("an INSERT value is rewritten over the target's mock plan"))?
         };
-        dual.base.base.set_schema(Some(dual_schema));
-        dual.base.base.set_output_names(dual_names);
         let mut scratch = Self::clause_scratch(value);
-        let (plan, _) = self.lower_scalar_subqueries(LogicalPlan::TableDual(Box::new(dual)), &mut scratch)?;
+        let (plan, _) = self.lower_scalar_subqueries(plan, &mut scratch)?;
         if !matches!(plan, LogicalPlan::TableDual(_)) {
             return Err(PlanError::internal(
                 "Insert's SET operation or VALUES_LIST doesn't support complex subqueries now",
             ));
         }
-        let (plan_schema, plan_names) = super::snapshot_schema_and_names(&plan);
         let mut markers = BTreeMap::new();
-        markers.insert(MarkerKind::Column, plan_schema.columns.clone());
-        let rewritten = self.rewrite_scalar(&scratch, &plan_schema, &plan_names, &markers)?;
+        markers.insert(MarkerKind::Column, plan.schema().map_or_else(Vec::new, |schema| schema.columns.clone()));
+        let rewritten = self.rewrite_scalar_with_plan(&scratch, &plan, &markers)?;
         self.check_masking_state_writes(&plan, None)?;
-        super::check_not_multi_column_row(&rewritten)?;
+        if !own_scope {
+            *mock_table_plan = Some(plan);
+        }
         Ok(rewritten)
+    }
+
+    /// Go `buildInsert`'s `mockTablePlan`, which every value of the statement
+    /// is rewritten over.
+    pub(super) fn new_mock_table_plan(&self, target: &InsertTarget) -> LogicalPlan {
+        let (schema, names) = self.table_info_2_schema_and_names(target);
+        let mut dual = LogicalTableDual::new(self.base(LogicalTableDual::TYPE), 0);
+        dual.base.base.set_schema(Some(schema));
+        dual.base.base.set_output_names(names);
+        LogicalPlan::TableDual(Box::new(dual))
     }
 }
 

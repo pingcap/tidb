@@ -395,6 +395,12 @@ pub fn encode_record_key(record_prefix: &[u8], handle: &RecordHandle) -> Vec<u8>
         }
         _ => record_prefix,
     };
+    if let RecordHandle::Int(value) = handle {
+        let mut key = Vec::with_capacity(record_prefix.len() + ID_LEN);
+        key.extend_from_slice(record_prefix);
+        encode_int(&mut key, *value);
+        return key;
+    }
     let encoded = encode_handle(handle);
     let mut key = Vec::with_capacity(record_prefix.len() + encoded.len());
     key.extend_from_slice(record_prefix);

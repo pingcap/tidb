@@ -57,6 +57,12 @@ impl Key {
         self.0.capacity()
     }
 
+    /// Makes this key `bytes`, in the storage it already holds.
+    pub fn assign(&mut self, bytes: &[u8]) {
+        self.0.clear();
+        self.0.extend_from_slice(bytes);
+    }
+
     /// Consumes the key and returns its owned bytes.
     pub fn into_bytes(self) -> Vec<u8> {
         self.0

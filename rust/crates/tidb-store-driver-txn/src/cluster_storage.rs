@@ -695,9 +695,11 @@ impl MutationBuffer {
     /// Go `MemBuffer.InspectStage(h, f)`.
     pub fn inspect_stage(&self, handle: usize, inspect: &mut dyn FnMut(&Key, tidb_kv::KeyFlags, &[u8])) {
         self.owned_state().memdb.read(|buffer| {
+            let mut current = Key::from_bytes(Vec::new());
             buffer.inspect_stage(handle, |key, flags, value| {
+                current.assign(key);
                 inspect(
-                    &Key::from(key.to_vec()),
+                    &current,
                     crate::driver::tikv_mem_buffer::to_driver_flags(flags),
                     value,
                 );

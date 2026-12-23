@@ -47,7 +47,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let base = BasePhysicalPlan::new(self.plan_ids, "Insert", 0);
         self.append_insert_target_visits(insert, &target.database, &target.table);
         // Go's mockTablePlan, allocated after Insert and before its source.
-        self.plan_ids.alloc();
+        self.mock_table_plan = Some(self.new_mock_table_plan(&target));
         let (select_plan, insert_select) = if insert.source.is_some() {
             let (plan, output) =
                 self.build_select_plan_of_insert(insert, &target, &mut do_optimize)?;

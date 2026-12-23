@@ -1172,6 +1172,10 @@ fn run_insert_rows(
         // otherwise cannot tell apart.
         let mut auto_rows: Vec<(usize, bool)> = Vec::new();
         let mut auto_random_rows: Vec<(usize, bool)> = Vec::new();
+        // Per column of the row being built: whether it has a value, and
+        // whether that value is already cast.
+        let mut assigned = vec![false; column_list.len()];
+        let mut cast_done = vec![false; column_list.len()];
         let mut new_rows: Vec<Vec<Datum>> = Vec::with_capacity(row_count);
         // Go `buildValuesListOfInsert` checks arity in two steps: the FIRST row
         // against the target columns, and every later row against the one before
@@ -1197,7 +1201,7 @@ fn run_insert_rows(
                 None => insert.rows[index].len(),
             };
             let mut row = vec![Datum::Null; column_list.len()];
-            let mut assigned = vec![false; column_list.len()];
+            assigned.fill(false);
             if let Some(buffer) = eval_buffer.as_mut() {
                 set_value_for_ref_column(
                     &column_meta,
@@ -1212,7 +1216,7 @@ fn run_insert_rows(
             // Go `evalRow` and `getRow` cast each value as it is produced, in the
             // statement's column order; the cast value is what a later
             // expression of the row reads.
-            let mut cast_done = vec![false; column_list.len()];
+            cast_done.fill(false);
             for (position, &offset) in target_offsets.iter().enumerate().take(width) {
                 let value = match source_rows.as_ref() {
                     Some(_) if load_row.is_some() => load_row.as_ref().unwrap()[position].clone(),
