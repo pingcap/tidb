@@ -7065,6 +7065,7 @@ fn test_process_modify_column_options_generated() {
 /// 50872).
 #[test]
 fn plan_stats_load_timeout_marks_the_statement_and_caps_the_wait() {
+    use crate::domain::resultset_source::ResultSetSource as _;
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(316)).unwrap();
     rows(&mut session, "CREATE TABLE test.t (a INT, b INT, c INT, PRIMARY KEY (a))");
@@ -7081,9 +7082,14 @@ fn plan_stats_load_timeout_marks_the_statement_and_caps_the_wait() {
     };
     let stats = &stack.factory.stats;
     let evict = || {
+        // The cache admits a new key in the background and turns away a
+        // second write of a key it has not admitted yet: ANALYZE's (or the
+        // sync load's) write is let in before the evicted table replaces it.
+        stats.wait_for_async_updates();
         let evicted = Arc::new(stats.get(table_id).unwrap().copy_as(tidb_stats::CopyIntent::AllDataWritable));
         evicted.hist_coll.drop_evicted();
         stats.publish_analyzed_table(table_id, evicted);
+        stats.wait_for_async_updates();
         assert!(stats.get(table_id).unwrap().column_load_needed(3, true).1);
     };
     rows(&mut session, "SET GLOBAL tidb_stats_load_pseudo_timeout = ON");
@@ -7105,7 +7111,13 @@ fn plan_stats_load_timeout_marks_the_statement_and_caps_the_wait() {
     {
         let _assert =
             tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/planner/core/rule/assertSyncWaitFailed", "return(true)");
-        rows(&mut session, "select /*+ MAX_EXECUTION_TIME(1) */ * from test.t where c > 1");
+        // Go's `MustExec` closes the result unread. Reading it would meet the
+        // real 1ms limit whenever the expensive-query ticker (100ms) fires.
+        let mut result = session
+            .node_conn()
+            .execute("select /*+ MAX_EXECUTION_TIME(1) */ * from test.t where c > 1")
+            .expect("the query runs");
+        result.source().close().expect("close");
     }
     rows(&mut session, "SET GLOBAL tidb_stats_load_pseudo_timeout = DEFAULT");
 }
