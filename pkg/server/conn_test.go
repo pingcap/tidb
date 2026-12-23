@@ -1068,6 +1068,15 @@ func TestConnectionEventLogFields(t *testing.T) {
 		{name: "tcp", connType: variable.ConnTypeSocket},
 		{name: "unix socket", isUnixSocket: true, connType: variable.ConnTypeUnixSocket},
 		{
+			// In Starter mode the gateway forwards its TLS state over a Unix socket.
+			name:         "unix socket with forwarded tls",
+			isUnixSocket: true,
+			tlsState:     &tls.ConnectionState{Version: tls.VersionTLS13, CipherSuite: tls.TLS_AES_256_GCM_SHA384},
+			connType:     variable.ConnTypeUnixSocket,
+			tlsVersion:   "TLSv1.3",
+			cipherSuite:  "TLS_AES_256_GCM_SHA384",
+		},
+		{
 			name:        "tls 1.3",
 			tlsState:    &tls.ConnectionState{Version: tls.VersionTLS13, CipherSuite: tls.TLS_AES_128_GCM_SHA256},
 			connType:    variable.ConnTypeTLS,

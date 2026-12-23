@@ -982,9 +982,12 @@ func (cc *clientConn) logConnectionEvent(ctx context.Context, event string) {
 	if !vardef.EnableConnectionEventLog.Load() {
 		return
 	}
-	connType, tlsState := cc.connTypeAndTLSState()
+	connType, _ := cc.connTypeAndTLSState()
 	var tlsVersion, cipherSuite string
-	if tlsState != nil {
+	// Read the TLS state even for a Unix socket connection: in Starter mode the
+	// gateway forwards its TLS state over the socket, and Ssl_version and
+	// Ssl_cipher report it as well.
+	if tlsState := cc.getTLSState(); tlsState != nil {
 		tlsVersion = tlsutil.VersionName(tlsState.Version)
 		cipherSuite = tlsutil.CipherSuiteName(tlsState.CipherSuite)
 	}
