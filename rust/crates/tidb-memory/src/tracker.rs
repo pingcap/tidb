@@ -1320,6 +1320,9 @@ impl Tracker {
     }
 
     fn set_parent(&self, parent: Option<&Arc<Tracker>>) {
+        if parent.is_none() && !self.has_parent.load(SeqCst) {
+            return;
+        }
         let mut current = lock_unpoison(&self.parent);
         *current = parent.map(Arc::downgrade).unwrap_or_default();
         self.has_parent.store(parent.is_some(), SeqCst);

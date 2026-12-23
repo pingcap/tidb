@@ -1356,8 +1356,8 @@ impl StatementRunaway {
 pub struct StmtCtxShared {
     /// Go `StmtCtx.IgnoreCalcFoundRows`.
     ignore_calc_found_rows: AtomicBool,
-    /// Go `StmtCtx.mu.foundRows`, `None` before `SetFoundRows`.
-    found_rows: Mutex<Option<u64>>,
+    /// Go `StmtCtx.mu.foundRows` plus one; zero before `SetFoundRows`.
+    found_rows: AtomicU64,
     /// Go `StmtCtx.ReadFromTableCache`: a read of this statement was served
     /// by a cached table's in-memory copy.
     read_from_table_cache: AtomicBool,
@@ -1426,13 +1426,13 @@ impl StmtCtxShared {
 
     /// Go `StmtCtx.SetFoundRows`.
     pub fn set_found_rows(&self, rows: u64) {
-        *self.found_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rows);
+        self.found_rows.store(rows.wrapping_add(1), Ordering::Release);
     }
 
     /// Go `StmtCtx.FoundRows()`, `None` before `SetFoundRows`.
     #[must_use]
     pub fn found_rows(&self) -> Option<u64> {
-        *self.found_rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.found_rows.load(Ordering::Acquire).checked_sub(1)
     }
 
     /// Go `StmtCtx.ReadFromTableCache`.
@@ -1504,9 +1504,7 @@ impl StmtCtxShared {
         *redact_diagnostics.get_mut() = false;
         txn_redact_diagnostics.take();
         *ignore_calc_found_rows.get_mut() = false;
-        *found_rows
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *found_rows.get_mut() = 0;
         *read_from_table_cache.get_mut() = false;
         *short_point_get.get_mut() = false;
         *preserve_found_rows.get_mut() = false;
