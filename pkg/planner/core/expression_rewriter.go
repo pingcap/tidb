@@ -202,7 +202,10 @@ func (b *PlanBuilder) rewriteInsertOnDuplicateUpdate(ctx context.Context, exprNo
 	rewriter.asScalar = true
 	rewriter.allowBuildCastArray = b.allowBuildCastArray
 
+	originColPriv := b.checkColPriv
+	b.checkColPriv = reportColumnErrOption
 	expr, _, err := rewriteExprNode(rewriter, exprNode, true)
+	b.checkColPriv = originColPriv
 	return expr, err
 }
 

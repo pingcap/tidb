@@ -4256,11 +4256,6 @@ func (b *PlanBuilder) resolveGbyExprs(p base.LogicalPlan, gby *ast.GroupByClause
 		names:      names,
 		skipAggMap: b.correlatedAggMapper,
 	}
-	originColPriv := b.checkColPriv
-	b.checkColPriv = reportColumnErrOption
-	defer func() {
-		b.checkColPriv = originColPriv
-	}()
 	for _, item := range gby.Items {
 		resolver.inExpr = false
 		resolver.exprDepth = 0
@@ -4279,8 +4274,14 @@ func (b *PlanBuilder) resolveGbyExprs(p base.LogicalPlan, gby *ast.GroupByClause
 }
 
 func (b *PlanBuilder) rewriteGbyExprs(ctx context.Context, p base.LogicalPlan, gby *ast.GroupByClause, items []ast.ExprNode) (base.LogicalPlan, []expression.Expression, bool, error) {
-	exprs := make([]expression.Expression, 0, len(gby.Items))
+	// The rewriter collects column privileges after GROUP BY aliases and positions have been resolved.
+	originColPriv := b.checkColPriv
+	b.checkColPriv = reportColumnErrOption
+	defer func() {
+		b.checkColPriv = originColPriv
+	}()
 
+	exprs := make([]expression.Expression, 0, len(gby.Items))
 	for _, item := range items {
 		expr, np, err := b.rewrite(ctx, item, p, nil, true)
 		if err != nil {

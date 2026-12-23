@@ -2547,8 +2547,11 @@ func TestSelectColumnPrivilege(t *testing.T) {
 	userTk.MustExec(`SELECT test.t2.c FROM test.t2 ORDER BY a`)
 	// HAVING and GROUP BY clauses also require `Select` column privilege
 	tk.MustExec(`ALTER TABLE test.t1 ADD COLUMN c int`)
+	groupBy := `SELECT SUM(a) FROM test.t1 GROUP BY b + 1`
+	userTk.MustGetErrCode(groupBy, errno.ErrColumnaccessDenied)
 	userTk.MustGetErrCode(`SELECT SUM(test.t1.a) FROM test.t1 GROUP BY test.t1.b HAVING count(test.t1.c) > 0`, errno.ErrColumnaccessDenied)
 	tk.MustExec(`GRANT SELECT(b) ON test.t1 TO 'testuser'@'localhost';`)
+	userTk.MustQuery(groupBy).Check(testkit.Rows("1"))
 	userTk.MustExec(`SET @res = (SELECT b FROM test.t1)`)
 	userTk.MustExec(`DO (SELECT b FROM test.t1)`)
 	userTk.MustGetErrCode(`SELECT SUM(test.t1.a) FROM test.t1 GROUP BY test.t1.b HAVING count(test.t1.c) > 0`, errno.ErrColumnaccessDenied)
@@ -2614,7 +2617,7 @@ func TestInsertColumnPrivilege(t *testing.T) {
 	tk.MustExec(`CREATE USER 'testuser'@'localhost'`)
 	tk.MustExec(`DROP TABLE IF EXISTS test.t1;`)
 	tk.MustExec(`CREATE TABLE test.t1 (a int, b int);`)
-	tk.MustExec(`CREATE TABLE test.t2 (a int, b int);`)
+	tk.MustExec(`CREATE TABLE test.t2 (a int primary key, b int, c int);`)
 
 	userTk := testkit.NewTestKit(t, store)
 	err := userTk.Session().Auth(&auth.UserIdentity{Username: "testuser", Hostname: "localhost"}, nil, nil, nil)
@@ -2639,6 +2642,16 @@ func TestInsertColumnPrivilege(t *testing.T) {
 
 	userTk.MustExec(`INSERT INTO test.t1(a) SELECT a FROM test.t2;`)
 	userTk.MustGetErrCode(`INSERT INTO test.t1(a) SELECT b FROM test.t2;`, errno.ErrColumnaccessDenied)
+
+	tk.MustExec(`INSERT INTO test.t2 VALUES (1, 2, 3)`)
+	tk.MustExec(`GRANT INSERT(a), UPDATE(c) ON test.t2 TO 'testuser'@'localhost'`)
+	userTk.MustExec(`INSERT INTO test.t2(a) VALUES (1) ON DUPLICATE KEY UPDATE c = 0`)
+	onDuplicate := `INSERT INTO test.t2(a) VALUES (1) ON DUPLICATE KEY UPDATE c = b + 1`
+	userTk.MustGetErrCode(onDuplicate, errno.ErrColumnaccessDenied)
+	tk.MustQuery(`SELECT c FROM test.t2`).Check(testkit.Rows("0"))
+	tk.MustExec(`GRANT SELECT(b) ON test.t2 TO 'testuser'@'localhost'`)
+	userTk.MustExec(onDuplicate)
+	tk.MustQuery(`SELECT c FROM test.t2`).Check(testkit.Rows("3"))
 }
 
 func TestUpdateColumnPrivilege(t *testing.T) {
