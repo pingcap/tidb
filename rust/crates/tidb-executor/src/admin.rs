@@ -44,7 +44,10 @@ use crate::StmtOutput;
 /// caches they reset are per-instance, and this node re-reads accounts from
 /// the cluster rather than holding the privilege cache Go notifies. The two
 /// that are NOT no-ops keep Go's exact answers.
-pub fn flush_stmt(flush: &tidb_ast::FlushStmt) -> Result<StmtOutput, DriverError> {
+///
+/// `keyspace` is the session's: a multi-keyspace node counts client errors
+/// per keyspace.
+pub fn flush_stmt(flush: &tidb_ast::FlushStmt, keyspace: &str) -> Result<StmtOutput, DriverError> {
     match &flush.target {
         tidb_ast::FlushStmtType::Tables { read_lock, .. } => {
             if *read_lock {
@@ -72,9 +75,8 @@ pub fn flush_stmt(flush: &tidb_ast::FlushStmt) -> Result<StmtOutput, DriverError
             ));
         }
         tidb_ast::FlushStmtType::ClientErrorsSummary => {
-            // The counters are every keyspace's (design §6.8).
-            crate::multi_keyspace::refuse_on_multi_keyspace_node("FLUSH CLIENT_ERRORS_SUMMARY")?;
-            tidb_errno::infoschema::flush_stats();
+            let keyspace = if tidb_keyspace::is_multi_keyspace_mode() { keyspace } else { "" };
+            tidb_errno::infoschema::flush_stats_in(keyspace);
         }
         tidb_ast::FlushStmtType::Status
         | tidb_ast::FlushStmtType::Privileges
@@ -1263,7 +1265,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 if matches!(flush.target, tidb_ast::FlushStmtType::Privileges) {
                     self.flush_privileges()?;
                 }
-                return flush_stmt(flush).map(Some);
+                return flush_stmt(flush, &self.slow_query_keyspace()).map(Some);
             }
             tidb_ast::AdminStmt::ShowDdl => {
                 return Ok(Some(show_ddl_output(&self.show_ddl_rows()?)));

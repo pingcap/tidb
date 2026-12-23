@@ -665,11 +665,14 @@ struct ClientErrorRecordingOutput<O> {
     inner: O,
     user: String,
     host: String,
+    /// The keyspace the connection was routed to; empty before that and on a
+    /// server of one keyspace.
+    keyspace: String,
 }
 
 impl<O> ClientErrorRecordingOutput<O> {
     fn new(inner: O, user: String, host: String) -> Self {
-        Self { inner, user, host }
+        Self { inner, user, host, keyspace: String::new() }
     }
 
     fn set_user(&mut self, user: String) {
@@ -698,11 +701,11 @@ impl<O: Write> Write for ClientErrorRecordingOutput<O> {
 
 impl<O> crate::connection_writers::ClientErrorRecorder for ClientErrorRecordingOutput<O> {
     fn record_client_error(&self, code: u16) {
-        tidb_errno::infoschema::increment_error(code, &self.user, &self.host);
+        tidb_errno::infoschema::increment_error_in(&self.keyspace, code, &self.user, &self.host);
     }
 
     fn record_client_warning(&self, code: u16) {
-        tidb_errno::infoschema::increment_warning(code, &self.user, &self.host);
+        tidb_errno::infoschema::increment_warning_in(&self.keyspace, code, &self.user, &self.host);
     }
 }
 
@@ -1672,6 +1675,9 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     // On a multi-keyspace node the connection's records carry its tenant
     // (design §6.1); its thread serves it to the end.
     let _tenant = tidb_keyspace::is_multi_keyspace_mode().then(|| tidb_logutil::enter_tenant(keyspace.name()));
+    if tidb_keyspace::is_multi_keyspace_mode() {
+        keyspace.name().clone_into(&mut output.keyspace);
+    }
     // ... and its CPU (the goroutine's tenant, inherited by its packet
     // reader and helpers); a single-keyspace node tags nothing.
     let _cpu_tenant = tidb_keyspace::is_multi_keyspace_mode().then(|| {

@@ -591,7 +591,7 @@ impl MemTableRetriever for InstanceStateRetriever {
             return Ok(memory_usage_table_rows());
         }
         if table.go_lower_eq("MEMORY_USAGE_OPS_HISTORY") {
-            return Ok(tidb_servermemorylimit::GLOBAL_MEMORY_OPS_HISTORY_MANAGER.get_rows());
+            return Ok(memory_ops_history_rows(self.viewer.keyspace.as_deref()));
         }
         if table.go_lower_eq("TIDB_INDEX_USAGE") {
             return Ok(crate::infoschema_reader::set_data_from_index_usage(
@@ -605,6 +605,7 @@ impl MemTableRetriever for InstanceStateRetriever {
                 table,
                 self.viewer.has_process,
                 self.viewer.login_user.as_deref(),
+                self.viewer.keyspace.as_deref().unwrap_or_default(),
             );
         }
         let columns = tidb_infoschema::infoschema_meta::table_schema(table).ok_or_else(|| {
@@ -719,11 +720,10 @@ pub fn memory_usage_table_rows() -> Vec<Vec<tidb_datatype::Datum>> {
 /// as Go's restricted SQL reads them), over the v1 map or the persistent v2
 /// owner the instance configuration selects.
 ///
-/// On a node serving several keyspaces, `keyspace` is the viewer's: the v1
-/// map is keyed by keyspace and read for it alone, and the evicted rollup,
-/// which sums every keyspace's evicted statements, reads as empty. The
-/// persistent v2 owner (its memory and its files) has no keyspace key yet,
-/// so it is refused there (design §6.8).
+/// On a node serving several keyspaces, `keyspace` is the viewer's: both
+/// owners key their statements by keyspace, the persistent one also in its
+/// files, and are read for it alone; the evicted rollup, which sums every
+/// keyspace's evicted statements, reads as empty (design §6.8).
 #[allow(clippy::too_many_arguments)]
 pub fn statement_summary_rows(
     table_name: &str,
@@ -743,11 +743,6 @@ pub fn statement_summary_rows(
     let persistent = tidb_config::config_tree::config::get_global_config()
         .instance
         .stmt_summary_enable_persistent;
-    if keyspace.is_some() && persistent {
-        return Err(DriverError::from(tidb_plannererrors::ERR_NOT_SUPPORTED_YET.gen_with_stack_by_args(&[
-            "persistent statement summary (tidb_stmt_summary_enable_persistent) on a multi-keyspace node".into(),
-        ])));
-    }
     if table_name.go_lower_eq("STATEMENTS_SUMMARY_EVICTED") {
         if !has_process {
             return Err(DriverError::from(
@@ -815,6 +810,7 @@ pub fn statement_summary_rows(
             has_process,
             digests.cloned(),
             time_ranges.clone(),
+            keyspace,
         )
         .rows();
         if history {
@@ -828,6 +824,7 @@ pub fn statement_summary_rows(
                 digests.cloned(),
                 time_ranges,
                 scan_concurrency,
+                keyspace,
             )
             .map_err(|error| DriverError::Unsupported(error.into()))?;
             let result = (|| {
@@ -862,21 +859,32 @@ pub fn statement_summary_rows(
     })
 }
 
-/// Pinned Go `memtableRetriever.setDataForClientErrorsSummary`.
+/// The rows of `MEMORY_USAGE_OPS_HISTORY`: the statements the server memory
+/// limit killed, those of `keyspace`'s accounts on a node that serves
+/// several, where every account name starts with its keyspace.
+pub fn memory_ops_history_rows(keyspace: Option<&str>) -> Vec<Vec<tidb_datatype::Datum>> {
+    const USER: usize = 9;
+    let mut rows = tidb_servermemorylimit::GLOBAL_MEMORY_OPS_HISTORY_MANAGER.get_rows();
+    if let Some(keyspace) = keyspace {
+        rows.retain(|row| {
+            let user = row[USER].to_bytes().unwrap_or_default();
+            std::str::from_utf8(&user).ok().and_then(tidb_keyspace::keyspace_of_user) == Some(keyspace)
+        });
+    }
+    rows
+}
+
+/// Pinned Go `memtableRetriever.setDataForClientErrorsSummary`, over the
+/// counters of `keyspace` (empty on a server of one keyspace).
 pub fn set_data_for_client_errors_summary(
     table_name: &str,
     has_process: bool,
     login_user: Option<&str>,
+    keyspace: &str,
 ) -> Result<Vec<Vec<tidb_datatype::Datum>>, DriverError> {
     use chrono::{DateTime, Local};
     use tidb_datatype::{core_time_from_datetime, CoreTime, Datum, Time, TimeType};
     use tidb_errno::infoschema::{self, ErrorStats};
-
-    // The counters are the process's, every keyspace's errors by user, by
-    // host and in total: none on a node serving several keyspaces (§6.8).
-    if tidb_keyspace::is_multi_keyspace_mode() {
-        return Ok(Vec::new());
-    }
 
     fn text(value: &str) -> Datum {
         Datum::new_string_datum(value.as_bytes())
@@ -936,17 +944,17 @@ pub fn set_data_for_client_errors_summary(
 
     let mut rows = Vec::new();
     if table_name.go_lower_eq("CLIENT_ERRORS_SUMMARY_GLOBAL") {
-        for (code, summary) in infoschema::global_stats() {
+        for (code, summary) in infoschema::global_stats(keyspace) {
             rows.push(summary_cells(code, &summary));
         }
     } else if table_name.go_lower_eq("CLIENT_ERRORS_SUMMARY_BY_HOST") {
-        for (host, stats) in infoschema::host_stats() {
+        for (host, stats) in infoschema::host_stats(keyspace) {
             append_scoped(&mut rows, &host, stats);
         }
     } else {
         let login_username = login_user
             .and_then(|identity| identity.split_once('@').map(|(user, _)| user));
-        for (user, stats) in infoschema::user_stats() {
+        for (user, stats) in infoschema::user_stats(keyspace) {
             if !has_process && login_username.is_some_and(|login| login != user) {
                 continue;
             }
