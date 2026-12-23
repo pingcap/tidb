@@ -184,16 +184,16 @@ func getForeignKeyCheckInSharedLockSession(s *SessionVars) (string, error) {
 }
 
 func classicTaskConcurrencyVars() []*SysVar {
-	if !kerneltype.IsClassic() {
+	if kerneltype.IsNextGen() {
 		return nil
 	}
 	return []*SysVar{
-		{Scope: vardef.ScopeGlobal, Name: vardef.TiDBDDLReorgTaskConcurrencyLimit, Value: "0", Type: vardef.TypeUnsigned, MaxValue: vardef.MaxDDLReorgTaskConcurrency,
+		{Scope: vardef.ScopeGlobal, Name: vardef.TiDBDDLReorgTaskConcurrencyLimit, Value: "0", Type: vardef.TypeUnsigned, MinValue: 0, MaxValue: vardef.MaxDDLReorgTaskConcurrency,
 			SetGlobal: func(_ context.Context, _ *SessionVars, val string) error {
 				vardef.DDLReorgTaskConcurrencyLimit.Store(int32(TidbOptInt(val, 0)))
 				return nil
 			}},
-		{Scope: vardef.ScopeGlobal, Name: vardef.TiDBDXFTaskConcurrencyLimit, Value: "0", Type: vardef.TypeUnsigned, MaxValue: proto.MaxConcurrentTaskUpperBound,
+		{Scope: vardef.ScopeGlobal, Name: vardef.TiDBDXFTaskConcurrencyLimit, Value: "0", Type: vardef.TypeUnsigned, MinValue: 0, MaxValue: proto.MaxConcurrentTaskUpperBound,
 			SetGlobal: func(_ context.Context, _ *SessionVars, val string) error {
 				vardef.DXFTaskConcurrencyLimit.Store(int32(TidbOptInt(val, 0)))
 				return nil
