@@ -406,6 +406,13 @@ impl InfoCache {
         read(self.published.load().latest_index_schema());
     }
 
+    /// [`SessionExtendedInfoSchema::version_of_image`] of the latest schema,
+    /// without a copy of a v2 one.
+    #[must_use]
+    pub fn version_of_image(&self, image: &tidb_infoschema::CatalogImage) -> Option<i64> {
+        self.published.load().version_of_image(image)
+    }
+
     /// Go `InfoCache.GetLatest`: the `InfoSchema` in force now.
     #[must_use]
     pub fn get_latest(&self) -> Arc<SessionExtendedInfoSchema> {
@@ -1145,7 +1152,11 @@ mod tests {
             tikv_client::oracle::go_time_to_ts(std::time::SystemTime::now() - Duration::from_secs(secs_ago))
         };
         let (now, newer) = (ts(0), ts(10));
+        let before = cache.get_latest();
         cache.refresh_snapshot_ts(newer);
+        // The version did not move: a session on the earlier copy is still on
+        // the latest image, and what it resolved there stands.
+        assert_eq!(cache.version_of_image(before.name_resolution_image().unwrap()), Some(7));
         assert_eq!(cache.get_latest().schema_ts(), newer);
         assert_eq!(old.schema_ts(), 42);
         cache.get_and_reset_recent_info_schema_ts(now);

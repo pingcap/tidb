@@ -1510,6 +1510,9 @@ fn readers_share_the_schema_image_and_a_mutation_copies_it() {
     let mut writer = published.clone();
     writer.set_schema_ts(43);
     assert!(!writer.shares_schema_image_with(&published));
+    assert!(Arc::ptr_eq(writer.name_resolution_image().unwrap(), published.name_resolution_image().unwrap()));
+    writer.set_schema_meta_version(3);
+    assert!(!Arc::ptr_eq(writer.name_resolution_image().unwrap(), published.name_resolution_image().unwrap()));
     assert_eq!(published.schema_ts(), 42);
     assert_eq!(reader.schema_ts(), 42);
     assert!(reader.table_info_by_name("testDB", "test").is_some());

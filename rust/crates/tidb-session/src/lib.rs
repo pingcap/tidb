@@ -1598,6 +1598,11 @@ pub use vars::{SessionVars, VarError};
 pub trait LatestInfoSchema: Send + Sync {
     /// Go `GetLatestISWithoutSessExt`.
     fn latest(&self) -> Arc<SessionExtendedInfoSchema>;
+
+    /// The latest schema's version while its names resolve as in `image`.
+    fn version_of_image(&self, image: &tidb_infoschema::CatalogImage) -> Option<i64> {
+        self.latest().version_of_image(image)
+    }
     /// Lends the index view of [`Self::latest`].
     fn read_latest_index_schema(&self, read: &mut dyn FnMut(&Arc<tidb_infoschema::table_source::LatestIndexSchema>)) {
         read(self.latest().latest_index_schema());
@@ -4581,7 +4586,7 @@ pub(crate) struct StatementHandles {
 /// (`SessionExtendedInfoSchema::name_lookup_key`).
 #[derive(Default)]
 pub(crate) struct MdlNameIds {
-    key: Option<(Arc<dyn std::any::Any + Send + Sync>, usize, usize)>,
+    key: Option<(tidb_infoschema::CatalogImage, usize, usize)>,
     entries: Vec<(Box<str>, Box<str>, Option<Option<i64>>)>,
 }
 

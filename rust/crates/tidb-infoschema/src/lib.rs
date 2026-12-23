@@ -442,7 +442,7 @@ pub struct InfoSchema {
 
 /// [`SessionExtendedInfoSchema::name_resolution_image`]'s identity: compare
 /// with [`Arc::ptr_eq`]; holding one keeps its address from being reused.
-pub type CatalogImage = Arc<tidb_goruntime::sync::OnceLock<Arc<PlannerSchemaView>>>;
+pub type CatalogImage = Arc<()>;
 
 /// Go `infoschema.SessionExtendedInfoSchema`: the shared [`InfoSchema`] with
 /// the session's LOCAL temporary tables attached for a statement, and the
@@ -458,6 +458,10 @@ pub struct SessionExtendedInfoSchema {
     /// same `InfoSchema`); a mutation copies it first (`Arc::make_mut`), so
     /// a reader's clone is a pointer copy plus its own table pins.
     schema: Arc<InfoSchema>,
+    /// What this image's names resolve to ([`Self::name_resolution_image`]):
+    /// replaced by whatever changes that, kept when the same schema is
+    /// published again at a newer timestamp.
+    names: CatalogImage,
     /// The planner's view of this catalog image, shared by clones like the
     /// index view and dropped by every mutator that moves [`Self::version`]
     /// or the metadata epoch. The cell itself is shared, so the per-statement
@@ -579,7 +583,7 @@ impl SessionExtendedInfoSchema {
         }
         self.schema_mut().v2 = Some(v2);
         self.update_info_schema_bundles_v2();
-        self.planner_view = Arc::default();
+        self.start_new_image();
         self.table_id_names = Default::default();
         self.schema_mut().v1_metadata_by_id = None;
         self.schema_mut().latest_index_schema.take();
@@ -606,9 +610,19 @@ impl SessionExtendedInfoSchema {
 
     /// The image for writing: copied first while another reader shares it.
     pub(crate) fn schema_mut(&mut self) -> &mut InfoSchema {
-        // A changed image is a new image: its planner view and the names
-        // resolved in it ([`Self::name_resolution_image`]) start over.
+        self.start_new_image();
+        self.same_names_schema_mut()
+    }
+
+    /// A changed image is a new image: its planner view and the names
+    /// resolved in it ([`Self::name_resolution_image`]) start over.
+    fn start_new_image(&mut self) {
         self.planner_view = Arc::default();
+        self.names = Arc::default();
+    }
+
+    /// [`Self::schema_mut`] for a change no name's resolution depends on.
+    fn same_names_schema_mut(&mut self) -> &mut InfoSchema {
         let schema = Arc::make_mut(&mut self.schema);
         schema.read_only_schemas = ImageMemo::default();
         schema
@@ -999,6 +1013,7 @@ impl SessionExtendedInfoSchema {
                 table_modes_present: false,
                 skipped: Arc::from(Vec::new()),
             }),
+            names: Arc::default(),
             planner_view: Arc::default(),
             table_id_names: Arc::default(),
             local_temporary: Vec::new(),
@@ -1785,13 +1800,19 @@ impl SessionExtendedInfoSchema {
     /// Go `Builder.Build(schemaTS)`.
     /// Go `infoschemaV2.CloneAndUpdateTS` for a V2 image.
     pub fn set_schema_ts(&mut self, ts: u64) {
-        self.schema_mut().schema_ts = ts;
-        if let Some(v2) = &mut self.schema_mut().v2 {
-            v2.ts = ts;
-        }
+        // The same schema read at another timestamp: its names resolve as
+        // before, so the sessions still on the earlier copy see that they
+        // are on the latest schema. The planner's view reads the policies
+        // through the cache this replaces.
+        self.planner_view = Arc::default();
         let mut cache = self.schema.masking_policies.clone_for_builder();
         cache.set_snapshot_ts(ts);
-        self.schema_mut().masking_policies = Arc::new(cache);
+        let schema = self.same_names_schema_mut();
+        schema.schema_ts = ts;
+        if let Some(v2) = &mut schema.v2 {
+            v2.ts = ts;
+        }
+        schema.masking_policies = Arc::new(cache);
     }
 
     /// Go `infoSchema.ts`.
@@ -1866,7 +1887,7 @@ impl SessionExtendedInfoSchema {
             None => self.mdl_policy_schemas.push(entry),
         }
         // The planner's view reads the policies through these sources.
-        self.planner_view = Arc::default();
+        self.start_new_image();
     }
 
     /// [`Self::set_masking_policy_schema`]'s sources, by table ID.
@@ -2070,15 +2091,14 @@ impl SessionExtendedInfoSchema {
         }
     }
 
-    /// What a name lookup in this image depends on: the planner-view cell
-    /// every mutator replaces, kept alive by the caller so its address
-    /// cannot be reused, and the counts of the session's temporary and MDL
+    /// What a name lookup in this image depends on: the image's identity,
+    /// kept alive by the caller so its address cannot be reused, and the counts of the session's temporary and MDL
     /// tables, which resolve first. Two images with equal keys resolve every
     /// name alike.
     #[must_use]
-    pub fn name_lookup_key(&self) -> (Arc<dyn std::any::Any + Send + Sync>, usize, usize) {
+    pub fn name_lookup_key(&self) -> (CatalogImage, usize, usize) {
         (
-            Arc::clone(&self.planner_view) as Arc<dyn std::any::Any + Send + Sync>,
+            Arc::clone(&self.names),
             self.local_temporary.len(),
             self.mdl_tables.len(),
         )
@@ -2086,8 +2106,8 @@ impl SessionExtendedInfoSchema {
 
     /// Whether `key` ([`Self::name_lookup_key`]) is still this image's.
     #[must_use]
-    pub fn has_name_lookup_key(&self, key: &(Arc<dyn std::any::Any + Send + Sync>, usize, usize)) -> bool {
-        std::ptr::addr_eq(Arc::as_ptr(&key.0), Arc::as_ptr(&self.planner_view))
+    pub fn has_name_lookup_key(&self, key: &(CatalogImage, usize, usize)) -> bool {
+        Arc::ptr_eq(&key.0, &self.names)
             && key.1 == self.local_temporary.len()
             && key.2 == self.mdl_tables.len()
     }
@@ -2162,14 +2182,23 @@ impl SessionExtendedInfoSchema {
         self.table_handle_ref(key).map(|entry| &**entry)
     }
 
-    /// This catalog image's identity for name resolution: the same cell for
-    /// every clone of one image, a fresh one from every mutator that moves
-    /// the version or the metadata epoch. `None` while LOCAL temporary
+    /// This catalog image's identity for name resolution: the same one for
+    /// every clone of one image and for the image published again at a newer
+    /// timestamp ([`Self::set_schema_ts`]), a fresh one from every mutator
+    /// that moves the version or the metadata epoch. `None` while LOCAL temporary
     /// tables are attached, whose names resolve before the image's: a name
     /// may then resolve differently at the same image.
     #[must_use]
     pub fn name_resolution_image(&self) -> Option<&CatalogImage> {
-        self.local_temporary.is_empty().then_some(&self.planner_view)
+        self.local_temporary.is_empty().then_some(&self.names)
+    }
+
+    /// This image's schema version, if its names resolve as in `image`.
+    #[must_use]
+    pub fn version_of_image(&self, image: &CatalogImage) -> Option<i64> {
+        self.name_resolution_image()
+            .is_some_and(|own| Arc::ptr_eq(own, image))
+            .then(|| self.schema_meta_version())
     }
 
     /// [`Self::table_handle_by_key`] by names, lowercased without a copy
@@ -2379,7 +2408,7 @@ impl SessionExtendedInfoSchema {
     /// changing nothing still bumps it. That can refuse a commit Go would
     /// allow, never the reverse.
     pub fn get_mut_in(&mut self, database: &str, name: &str) -> Option<&mut TableEntry> {
-        self.planner_view = Arc::default();
+        self.start_new_image();
         self.get_rows_mut_in(database, name)
     }
 
@@ -2451,14 +2480,14 @@ impl SessionExtendedInfoSchema {
     /// table's id or its key, so it does not owe this cache a rebuild.
     fn bump_version(&mut self) {
         self.schema_mut().version += 1;
-        self.planner_view = Arc::default();
+        self.start_new_image();
     }
 
     fn bump_metadata_version(&mut self) {
         self.schema_mut().metadata_version = next_metadata_version();
         self.schema_mut().latest_index_schema.take();
         self.schema_mut().v1_metadata_by_id = None;
-        self.planner_view = Arc::default();
+        self.start_new_image();
         self.statistics_schemas = Arc::default();
         self.invalidate_table_id_names();
     }
@@ -2740,7 +2769,7 @@ impl SessionExtendedInfoSchema {
         self.mdl_tables.retain(|(kept, _)| kept.database != key.database || kept.table != key.table);
         self.mdl_tables.push((key, entry));
         self.schema_mut().latest_index_schema.take();
-        self.planner_view = Arc::default();
+        self.start_new_image();
         self.statistics_schemas = Arc::default();
         self.invalidate_table_id_names();
         true

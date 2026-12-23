@@ -1718,6 +1718,10 @@ impl crate::LatestInfoSchema for NodeLatestInfoSchema {
         self.catalog.get_latest()
     }
 
+    fn version_of_image(&self, image: &tidb_infoschema::CatalogImage) -> Option<i64> {
+        self.catalog.version_of_image(image)
+    }
+
     fn read_latest_index_schema(&self, read: &mut dyn FnMut(&Arc<tidb_infoschema::table_source::LatestIndexSchema>)) {
         self.catalog.read_latest_index_schema(read);
     }

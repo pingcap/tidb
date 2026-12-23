@@ -332,15 +332,13 @@ pub(crate) fn update_schema_if_necessary(
     table_id: i64,
     pessimistic_read_consistency: bool,
 ) -> Result<(i64, i64, bool), DriverError> {
-    let latest_is = latest.latest();
-    let domain_schema_ver = latest_is.schema_meta_version();
     // One image: the latest schema answers every name as the transaction's
     // does, so the table is the one already resolved.
-    if let (Some(own), Some(latest)) = (catalog.name_resolution_image(), latest_is.name_resolution_image()) {
-        if std::sync::Arc::ptr_eq(own, latest) {
-            return Ok((table_id, domain_schema_ver, false));
-        }
+    if let Some(version) = catalog.name_resolution_image().and_then(|image| latest.version_of_image(image)) {
+        return Ok((table_id, version, false));
     }
+    let latest_is = latest.latest();
+    let domain_schema_ver = latest_is.schema_meta_version();
     let Some(entry) = latest_is.table_handle_by_name(db, table) else {
         return Err(DriverError::Mysql(tidb_terror::MysqlError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
