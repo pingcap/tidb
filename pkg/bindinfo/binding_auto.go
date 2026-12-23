@@ -126,55 +126,74 @@ func (ba *bindingAuto) ExplorePlansForSQL(stmtSCtx base.PlanContext, sqlOrDigest
 	return planCandidates, err
 }
 
-// inheritExplorePrivileges keeps user SQL under the caller's authority while metadata queries
-// retain the internal session's privileges. Restore the state before returning it to the pool.
-func inheritExplorePrivileges(sctx sessionctx.Context, stmtSCtx base.PlanContext) func() {
-	vars, callerVars := sctx.GetSessionVars(), stmtSCtx.GetSessionVars()
-	originalManager := privilege.GetPrivilegeManager(sctx)
-	originalUser, originalRoles := vars.User, vars.ActiveRoles
-	originalDB, originalInExplain := vars.CurrentDB, vars.StmtCtx.InExplainStmt
-	privilege.BindPrivilegeManager(sctx, privilege.GetPrivilegeManager(stmtSCtx))
-	vars.User, vars.ActiveRoles = callerVars.User, callerVars.ActiveRoles
-	// EXPLAIN also requires SHOW VIEW and checks access to nested views.
-	vars.StmtCtx.InExplainStmt = true
-	return func() {
-		privilege.BindPrivilegeManager(sctx, originalManager)
-		vars.User, vars.ActiveRoles = originalUser, originalRoles
-		vars.CurrentDB, vars.StmtCtx.InExplainStmt = originalDB, originalInExplain
-	}
+// callWithExploreSCtx keeps user SQL under the caller's authority while metadata
+// queries retain the internal session's privileges.
+func callWithExploreSCtx(pool util.DestroyableSessionPool, stmtSCtx base.PlanContext, f func(sessionctx.Context) error) error {
+	return callWithSCtx(pool, false, func(sctx sessionctx.Context) (err error) {
+		vars, callerVars := sctx.GetSessionVars(), stmtSCtx.GetSessionVars()
+		// Privilege checks run without an executor's statement reset. Restore pending
+		// SET_VAR hints before planning and our own hints before returning to the pool.
+		restoreSetVars := func() error {
+			for name, value := range vars.StmtCtx.SetVarHintRestore {
+				if err := vars.SetSystemVar(name, value); err != nil {
+					return err
+				}
+			}
+			vars.StmtCtx.SetVarHintRestore = nil
+			return nil
+		}
+		if err := restoreSetVars(); err != nil {
+			return err
+		}
+		originalManager := privilege.GetPrivilegeManager(sctx)
+		originalUser, originalRoles := vars.User, vars.ActiveRoles
+		originalDB, originalInExplain := vars.CurrentDB, vars.StmtCtx.InExplainStmt
+		defer func() {
+			privilege.BindPrivilegeManager(sctx, originalManager)
+			vars.User, vars.ActiveRoles = originalUser, originalRoles
+			vars.CurrentDB, vars.StmtCtx.InExplainStmt = originalDB, originalInExplain
+			if restoreErr := restoreSetVars(); err == nil {
+				err = restoreErr
+			}
+		}()
+		privilege.BindPrivilegeManager(sctx, privilege.GetPrivilegeManager(stmtSCtx))
+		vars.User, vars.ActiveRoles = callerVars.User, callerVars.ActiveRoles
+		// EXPLAIN also requires SHOW VIEW and checks access to nested views.
+		vars.StmtCtx.InExplainStmt = true
+		return f(sctx)
+	})
 }
 
 func (ba *bindingAuto) checkSQLPrivileges(stmtSCtx base.PlanContext, db string, stmt ast.StmtNode) error {
-	return callWithSCtx(ba.sPool, false, func(sctx sessionctx.Context) error {
-		defer inheritExplorePrivileges(sctx, stmtSCtx)()
+	return callWithExploreSCtx(ba.sPool, stmtSCtx, func(sctx sessionctx.Context) error {
 		sctx.GetSessionVars().CurrentDB = db
 		return CheckBindingPrivileges(sctx, stmt)
 	})
 }
 
 // Templates and stale bindings may have no plan to collect privileges from.
-// Check SELECT even for missing tables, and SHOW VIEW for concrete views.
+// Check access even for missing tables, and SHOW VIEW for concrete views.
 func checkBindingTablePrivileges(sctx base.PlanContext, defaultDB string, stmt ast.StmtNode) error {
 	pm := privilege.GetPrivilegeManager(sctx)
 	if pm == nil {
 		return nil
 	}
 	vars := sctx.GetSessionVars()
-	var collector templateTableCollector
+	collector := templateTableCollector{defaultDB: ast.NewCIStr(defaultDB)}
 	ast.Walk(stmt, &collector)
 	// A session-local temporary table must not hide a view in a stored binding.
 	is := sctx.GetLatestISWithoutSessExt()
 	for _, table := range collector.tables {
-		db := table.Schema
-		if db.L == "" {
-			db = ast.NewCIStr(defaultDB)
-		}
-		if !pm.RequestVerification(vars.ActiveRoles, db.L, table.Name.L, "", mysql.SelectPriv) {
+		db := collector.tableDB(table)
+		for _, priv := range collector.privileges(stmt, table) {
+			if pm.RequestVerification(vars.ActiveRoles, db.L, table.Name.L, "", priv) {
+				continue
+			}
 			if user := vars.User; user != nil {
 				// Match the planner's denial even for mixed-case table names.
-				return plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user.AuthUsername, user.AuthHostname, table.Name.L)
+				return plannererrors.ErrTableaccessDenied.GenWithStackByArgs(strings.ToUpper(priv.String()), user.AuthUsername, user.AuthHostname, table.Name.L)
 			}
-			return plannererrors.ErrPrivilegeCheckFail.GenWithStackByArgs(mysql.SelectPriv.String())
+			return plannererrors.ErrPrivilegeCheckFail.GenWithStackByArgs(priv.String())
 		}
 		info, err := is.TableInfoByName(db, table.Name)
 		if err != nil {
@@ -193,14 +212,67 @@ func checkBindingTablePrivileges(sctx base.PlanContext, defaultDB string, stmt a
 // templateTableCollector excludes wildcard schemas and unqualified references
 // to visible CTEs without changing table collection for binding matching.
 type templateTableCollector struct {
+	defaultDB    ast.CIStr
 	tables       []*ast.TableName
+	outerTables  map[*ast.TableName]string
 	lockTargets  []*ast.TableName
 	ctes         []string
 	scopeOffsets []int
 }
 
+func (c *templateTableCollector) tableDB(table *ast.TableName) ast.CIStr {
+	if table.Schema.L == "" {
+		return c.defaultDB
+	}
+	return table.Schema
+}
+
+// An INSERT destination can also appear as a read in a nested SELECT. Only
+// the outer table occurrence is a write target, even when names are identical.
+func (c *templateTableCollector) privileges(stmt ast.StmtNode, table *ast.TableName) []mysql.PrivilegeType {
+	read := []mysql.PrivilegeType{mysql.SelectPriv}
+	alias, outer := c.outerTables[table]
+	if !outer {
+		return read
+	}
+	switch node := stmt.(type) {
+	case *ast.InsertStmt:
+		if node.IsReplace {
+			return []mysql.PrivilegeType{mysql.InsertPriv, mysql.DeletePriv}
+		}
+		if node.OnDuplicate != nil {
+			return []mysql.PrivilegeType{mysql.InsertPriv, mysql.UpdatePriv}
+		}
+		return []mysql.PrivilegeType{mysql.InsertPriv}
+	case *ast.DeleteStmt:
+		if node.Tables != nil && !slices.ContainsFunc(node.Tables.Tables, func(target *ast.TableName) bool {
+			if alias != "" {
+				return target.Schema.L == "" && target.Name.L == alias
+			}
+			return target.Name.L == table.Name.L && c.tableDB(target).L == c.tableDB(table).L
+		}) {
+			return read
+		}
+		if node.Where == nil && node.Order == nil && node.TableRefs.TableRefs.Right == nil {
+			return []mysql.PrivilegeType{mysql.DeletePriv}
+		}
+		return []mysql.PrivilegeType{mysql.SelectPriv, mysql.DeletePriv}
+	}
+	return read
+}
+
 func (c *templateTableCollector) Enter(n ast.Node) bool {
 	switch node := n.(type) {
+	case *ast.DeleteTableList:
+		// These names reference FROM entries and may be aliases.
+		return true
+	case *ast.TableSource:
+		if table, ok := node.Source.(*ast.TableName); ok && len(c.scopeOffsets) == 0 {
+			if c.outerTables == nil {
+				c.outerTables = make(map[*ast.TableName]string)
+			}
+			c.outerTables[table] = node.AsName.L
+		}
 	case *ast.SelectStmt, *ast.SetOprStmt, *ast.SetOprSelectList:
 		c.scopeOffsets = append(c.scopeOffsets, len(c.ctes))
 		if sel, ok := node.(*ast.SelectStmt); ok && sel.LockInfo != nil {
@@ -248,8 +320,7 @@ func (ba *bindingAuto) runToGetExecInfo(stmtSCtx base.PlanContext, plans []*Bind
 			continue
 		}
 
-		if err := callWithSCtx(ba.sPool, false, func(sctx sessionctx.Context) error {
-			defer inheritExplorePrivileges(sctx, stmtSCtx)()
+		if err := callWithExploreSCtx(ba.sPool, stmtSCtx, func(sctx sessionctx.Context) error {
 			vars := sctx.GetSessionVars()
 			defer func(db string, usePlanBaselines bool) {
 				vars.CurrentDB = db
@@ -324,8 +395,7 @@ func (ba *bindingAuto) getBindingPlanInfo(stmtSCtx base.PlanContext, currentDB, 
 		}
 		isTemplate := isCrossDBBinding(stmt)
 		var hintErr error
-		if err := callWithSCtx(ba.sPool, false, func(sctx sessionctx.Context) error {
-			defer inheritExplorePrivileges(sctx, stmtSCtx)()
+		if err := callWithExploreSCtx(ba.sPool, stmtSCtx, func(sctx sessionctx.Context) error {
 			sctx.GetSessionVars().CurrentDB = binding.Db
 			if isTemplate {
 				if err := checkBindingTablePrivileges(stmtSCtx, binding.Db, stmt); err != nil {

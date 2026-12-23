@@ -58,8 +58,7 @@ func (g *planGenerator) Generate(stmtSCtx base.PlanContext, defaultSchema, sql, 
 		return nil, nil // not a SELECT statement
 	}
 
-	err = callWithSCtx(g.sPool, false, func(sctx sessionctx.Context) error {
-		defer inheritExplorePrivileges(sctx, stmtSCtx)()
+	err = callWithExploreSCtx(g.sPool, stmtSCtx, func(sctx sessionctx.Context) error {
 		vars := sctx.GetSessionVars()
 		origRedactLog := vars.EnableRedactLog
 		vars.EnableRedactLog = redactLog

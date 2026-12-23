@@ -189,6 +189,8 @@ func TestCheckBindingPrivileges(t *testing.T) {
 
 func TestExplainExploreBindings(t *testing.T) {
 	t.Run("SetVar", testExplainExploreSetVar)
+	t.Run("PooledSetVar", testExplainExplorePooledSetVar)
+	t.Run("StaleSchema", testExplainExploreStaleSchema)
 	t.Run("StaleSetOperation", testExplainExploreStaleSetOperation)
 	t.Run("LockAlias", testExplainExploreLockAlias)
 	t.Run("PrivilegeGuard", testExplainExplorePrivilegeGuard)
@@ -238,6 +240,104 @@ func testExplainExploreSetVar(t *testing.T) {
 	require.NoError(t, check(sql))
 	err := check(sql + " and missing_col=1")
 	require.True(t, plannererrors.ErrUnknownColumn.Equal(err), "got %v", err)
+}
+
+func testExplainExplorePooledSetVar(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	caller := testkit.NewTestKit(t, store)
+	pooled := testkit.NewTestKit(t, store)
+	for _, tk := range []*testkit.TestKit{caller, pooled} {
+		tk.MustExec("use test")
+		tk.MustExec("set sql_mode = ''")
+	}
+	caller.MustExec("create table t (a int, b int)")
+	handle := bindinfo.NewBindingHandle(&mockSessionPool{pooled.Session()})
+	ctx := caller.Session().GetPlanCtx()
+	plans, err := handle.ExplorePlansForSQL(ctx, "select /*+ set_var(sql_mode='ONLY_FULL_GROUP_BY') */ * from t", false)
+	require.NoError(t, err)
+	require.NotEmpty(t, plans)
+	require.False(t, pooled.Session().GetSessionVars().SQLMode.HasOnlyFullGroupBy())
+	require.Empty(t, pooled.Session().GetSessionVars().StmtCtx.SetVarHintRestore)
+	// The next privilege check runs before a statement reset on the same session.
+	plans, err = handle.ExplorePlansForSQL(ctx, "select a, b from t group by a", false)
+	require.NoError(t, err)
+	require.NotEmpty(t, plans)
+}
+
+func testExplainExploreStaleSchema(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	const partitions = " (a int) partition by range(a) (partition p0 values less than (10), partition p1 values less than (maxvalue))"
+	for _, tc := range []struct {
+		name       string
+		create     []string
+		sql, alter string
+		code       int
+		grants     []string
+	}{
+		{"DroppedPartition", []string{"create table pt" + partitions},
+			"select * from pt partition(p0)", "alter table pt drop partition p0",
+			mysql.ErrUnknownPartition, []string{"select on test.pt"}},
+		{"RemovedPartitioning", []string{"create table pu" + partitions},
+			"select * from pu partition(p0)", "alter table pu remove partitioning",
+			mysql.ErrPartitionClauseOnNonpartitioned, []string{"select on test.pu"}},
+		{"AmbiguousColumn", []string{"create table a1(id int, b int)", "create table a2(id int)"},
+			"select b from a1 join a2 on a1.id=a2.id", "alter table a2 add column b int",
+			mysql.ErrNonUniq, []string{"select on test.a2", "select on test.a1"}},
+		{"InsertArity", []string{"create table sa(a int)", "create table da(a int)"},
+			"insert into da select * from sa", "alter table sa add column b int",
+			mysql.ErrWrongValueCountOnRow, []string{"select on test.sa", "insert on test.da"}},
+		{"InsertTarget", []string{"create table src(a int, b int)", "create table dst(a int)"},
+			"insert into dst select a from src", "alter table src drop column a",
+			mysql.ErrBadField, []string{"insert on test.dst", "select on test.src"}},
+		{"InsertSelf", []string{"create table selfref" + partitions},
+			"insert into selfref partition(p0) select a from selfref", "alter table selfref drop partition p0",
+			mysql.ErrUnknownPartition, []string{"select on test.selfref", "insert on test.selfref"}},
+		{"DeleteAlias", []string{"create table dt(a int, b int)"},
+			"delete x from dt as x where x.b=1", "alter table dt drop column b",
+			mysql.ErrBadField, []string{"delete on test.dt", "select on test.dt"}},
+		{"DeleteJoin", []string{"create table d1(a int, b int)", "create table d2(a int)"},
+			"delete x from d1 as x join d2 as y on x.a=y.a where x.b=1", "alter table d1 drop column b",
+			mysql.ErrBadField, []string{"delete on test.d1", "select on test.d1", "select on test.d2"}},
+		{"Replace", []string{"create table rt" + partitions, "create table rs(a int)"},
+			"replace into rt partition(p0) select a from rs", "alter table rt drop partition p0",
+			mysql.ErrUnknownPartition, []string{"insert on test.rt", "delete on test.rt", "select on test.rs"}},
+		{"OnDuplicate", []string{"create table ut" + partitions, "create table us(a int)"},
+			"insert into ut partition(p0) select a from us on duplicate key update a=1", "alter table ut drop partition p0",
+			mysql.ErrUnknownPartition, []string{"insert on test.ut", "update on test.ut", "select on test.us"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			for _, sql := range tc.create {
+				tk.MustExec(sql)
+			}
+			tk.MustExec("create global binding using " + tc.sql)
+			defer tk.MustExec("drop global binding for " + tc.sql)
+			digest := tk.MustQuery("show global bindings").Rows()[0][9].(string)
+			tk.MustExec("create user '" + tc.name + "'@'%'")
+			for _, grant := range tc.grants {
+				tk.MustExec("grant " + grant + " to '" + tc.name + "'@'%'")
+			}
+			caller := testkit.NewTestKit(t, store)
+			require.NoError(t, caller.Session().Auth(&auth.UserIdentity{Username: tc.name, Hostname: "%"}, nil, nil, nil))
+			explore := "explain explore '" + digest + "'"
+			require.Len(t, caller.MustQuery(explore).Rows(), 1)
+			tk.MustExec(tc.alter)
+			var sqlErr *errors.Error
+			require.ErrorAs(t, tk.QueryToErr("explain explore '"+tc.sql+"'"), &sqlErr)
+			require.EqualValues(t, tc.code, sqlErr.Code())
+			caller.MustQuery(explore).Check(testkit.Rows())
+			// Each grant is still required even when the plan can no longer be built.
+			for _, grant := range tc.grants {
+				tk.MustExec("revoke " + grant + " from '" + tc.name + "'@'%'")
+				err := caller.QueryToErr(explore)
+				require.True(t, plannererrors.ErrTableaccessDenied.Equal(err), "got %v", err)
+				priv, _, _ := strings.Cut(grant, " ")
+				require.ErrorContains(t, err, strings.ToUpper(priv)+" command denied")
+				tk.MustExec("grant " + grant + " to '" + tc.name + "'@'%'")
+			}
+		})
+	}
 }
 
 func testExplainExploreStaleSetOperation(t *testing.T) {

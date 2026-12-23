@@ -32,7 +32,7 @@ func NewStaleViewError(db, view string) error {
 	return staleViewError{ErrViewInvalid.GenWithStackByArgs(db, view)}
 }
 
-// IsMissingSchemaObject recognizes missing tables, indexes and columns, including
+// IsMissingSchemaObject recognizes missing tables, partitions, indexes and columns, including
 // those referenced through a stale view definition.
 func IsMissingSchemaObject(err error) bool {
 	for ; err != nil; err = errors.Unwrap(err) {
@@ -42,7 +42,7 @@ func IsMissingSchemaObject(err error) bool {
 		case *errors.Error:
 			// Schema and planner errors can have different classes for the same code.
 			switch e.Code() {
-			case mysql.ErrKeyDoesNotExist, mysql.ErrNoSuchTable, mysql.ErrBadTable, mysql.ErrBadField:
+			case mysql.ErrKeyDoesNotExist, mysql.ErrNoSuchTable, mysql.ErrBadTable, mysql.ErrBadField, mysql.ErrUnknownPartition:
 				return true
 			}
 			return false
@@ -52,10 +52,12 @@ func IsMissingSchemaObject(err error) bool {
 }
 
 // IsStaleBindingError identifies build errors that can be skipped for stored
-// bindings after privilege checks. Schema changes can invalidate GROUP BY
-// dependencies or change the number of columns in a SELECT * set operand.
+// bindings after privilege checks. Schema changes can invalidate partition
+// references, column resolution, GROUP BY dependencies or SELECT * arity.
 func IsStaleBindingError(err error) bool {
-	return IsMissingSchemaObject(err) || ErrFieldNotInGroupBy.Equal(err) || ErrWrongNumberOfColumnsInSelect.Equal(err)
+	return IsMissingSchemaObject(err) || ErrPartitionClauseOnNonpartitioned.Equal(err) ||
+		ErrAmbiguous.Equal(err) || ErrFieldNotInGroupBy.Equal(err) ||
+		ErrWrongNumberOfColumnsInSelect.Equal(err) || ErrWrongValueCountOnRow.Equal(err)
 }
 
 // error definitions.
