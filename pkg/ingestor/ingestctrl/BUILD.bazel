@@ -9,6 +9,7 @@ go_library(
         "duplicate.go",
         "duplicate_stream.go",
         "engine.go",
+        "engine_ingest.go",
         "engine_mgr.go",
         "engine_progress.go",
         "engine_properties.go",
