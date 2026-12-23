@@ -35,7 +35,43 @@ import (
 
 func TestMaterializedViewServiceAutomaticMaintenance(t *testing.T) {
 	t.Run("refresh_and_purge", testMaterializedViewServiceAutomaticRefreshAndPurge)
+	t.Run("repair_missing_next", testMaterializedViewServiceRepairMissingNext)
 	t.Run("mlog_analyze", testMaterializedViewServiceMLogAnalyze)
+}
+
+func testMaterializedViewServiceRepairMissingNext(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int not null)")
+	tk.MustExec("create materialized view log on t (a) purge start with cast('2099-01-01' as datetime) next date_add(now(), interval 1 hour)")
+	tk.MustExec("create materialized view mv (a, cnt) refresh fast next date_add(now(), interval 1 hour) as select a, count(*) from t group by a")
+
+	// ALTER can publish a schedule but leave NULL in the info table after a lock timeout or a concurrent ALTER.
+	const purge = "select NEXT_PURGE_UNIX_SECONDS from mysql.tidb_mlog_purge_info"
+	const refresh = "select NEXT_REFRESH_UNIX_SECONDS from mysql.tidb_mview_refresh_info"
+	wantPurge := tk.MustQuery(purge).Rows()
+	tk.MustExec("update mysql.tidb_mlog_purge_info set NEXT_PURGE_UNIX_SECONDS=NULL")
+	tk.MustExec("update mysql.tidb_mview_refresh_info set NEXT_REFRESH_UNIX_SECONDS=NULL")
+
+	// A locked purge row must not block recovery of the refresh schedule.
+	locker := newMViewTestKit(t, store)
+	locker.MustExec("begin pessimistic")
+	locker.MustQuery(purge + " for update").Check(testkit.Rows("<nil>"))
+	require.NoError(t, dom.StartMVService())
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		rows := tk.MustQuery("select NEXT_REFRESH_UNIX_SECONDS - unix_timestamp() between 3500 and 3600 from mysql.tidb_mview_refresh_info").Rows()
+		assert.Equal(c, [][]any{{"1"}}, rows)
+	}, 10*time.Second, 100*time.Millisecond)
+
+	// Retry on reload, preserving both START WITH and an already populated NEXT.
+	tk.MustExec("update mysql.tidb_mview_refresh_info set NEXT_REFRESH_UNIX_SECONDS=4102444800")
+	locker.MustExec("rollback")
+	dom.GetMVService().NotifyDDLChange()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Equal(c, wantPurge, tk.MustQuery(purge).Rows())
+	}, 10*time.Second, 100*time.Millisecond)
+	tk.MustQuery(refresh).Check(testkit.Rows("4102444800"))
 }
 
 func testMaterializedViewServiceAutomaticRefreshAndPurge(t *testing.T) {

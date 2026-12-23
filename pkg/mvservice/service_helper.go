@@ -982,6 +982,13 @@ func (*serviceHelper) PurgeMVLog(ctx context.Context, sysSessionPool basic.Sessi
 	return nextPurge, nil
 }
 
+const (
+	lockRefreshNextSQL   = `SELECT NEXT_REFRESH_UNIX_SECONDS FROM mysql.tidb_mview_refresh_info WHERE MVIEW_ID = %? FOR UPDATE NOWAIT`
+	lockPurgeNextSQL     = `SELECT NEXT_PURGE_UNIX_SECONDS FROM mysql.tidb_mlog_purge_info WHERE MLOG_ID = %? FOR UPDATE NOWAIT`
+	updateRefreshNextSQL = `UPDATE mysql.tidb_mview_refresh_info SET NEXT_REFRESH_UNIX_SECONDS = %? WHERE MVIEW_ID = %?`
+	updatePurgeNextSQL   = `UPDATE mysql.tidb_mlog_purge_info SET NEXT_PURGE_UNIX_SECONDS = %? WHERE MLOG_ID = %?`
+)
+
 func (*serviceHelper) TryBackoffRefreshManualCancel(
 	ctx context.Context,
 	sysSessionPool basic.SessionPool,
@@ -991,8 +998,8 @@ func (*serviceHelper) TryBackoffRefreshManualCancel(
 	return tryBackoffMVTaskManualCancel(
 		ctx,
 		sysSessionPool,
-		`SELECT NEXT_REFRESH_UNIX_SECONDS FROM mysql.tidb_mview_refresh_info WHERE MVIEW_ID = %? FOR UPDATE NOWAIT`,
-		`UPDATE mysql.tidb_mview_refresh_info SET NEXT_REFRESH_UNIX_SECONDS = %? WHERE MVIEW_ID = %?`,
+		lockRefreshNextSQL,
+		updateRefreshNextSQL,
 		mviewID,
 		nextRefresh,
 		deriveMVRefreshManualCancelNextTime,
@@ -1008,8 +1015,8 @@ func (*serviceHelper) TryBackoffPurgeManualCancel(
 	return tryBackoffMVTaskManualCancel(
 		ctx,
 		sysSessionPool,
-		`SELECT NEXT_PURGE_UNIX_SECONDS FROM mysql.tidb_mlog_purge_info WHERE MLOG_ID = %? FOR UPDATE NOWAIT`,
-		`UPDATE mysql.tidb_mlog_purge_info SET NEXT_PURGE_UNIX_SECONDS = %? WHERE MLOG_ID = %?`,
+		lockPurgeNextSQL,
+		updatePurgeNextSQL,
 		mlogID,
 		nextPurge,
 		deriveMLogPurgeManualCancelNextTime,
@@ -1157,9 +1164,6 @@ func tryBackoffMVTaskManualCancel(
 	if nextTime.IsZero() {
 		return false, time.Time{}, errors.New("mv service manual cancel backoff target time is invalid")
 	}
-	nextTimeLoc := nextTime.Location()
-	nextTimeUTC := nextTime.UTC()
-
 	se, err := sysSessionPool.Get()
 	if err != nil {
 		return false, time.Time{}, err
@@ -1168,6 +1172,15 @@ func tryBackoffMVTaskManualCancel(
 
 	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnMViewMaintenance)
 	sctx := se.(sessionctx.Context)
+	return withLockedMVSchedule(ctx, sctx, objectID, lockSQL, func(row chunk.Row) (time.Time, error) {
+		if row.IsNull(0) {
+			return time.Time{}, nil
+		}
+		return backoffMVSchedule(ctx, sctx, objectID, updateSQL, nextTime, resolveExpectedNext)
+	})
+}
+
+func withLockedMVSchedule(ctx context.Context, sctx sessionctx.Context, objectID int64, lockSQL string, apply func(chunk.Row) (time.Time, error)) (bool, time.Time, error) {
 	sqlExec := sctx.GetSQLExecutor()
 	if _, err := sqlExec.ExecuteInternal(ctx, "BEGIN PESSIMISTIC"); err != nil {
 		return false, time.Time{}, err
@@ -1190,14 +1203,20 @@ func tryBackoffMVTaskManualCancel(
 	if len(rows) == 0 {
 		return false, time.Time{}, nil
 	}
-	if rows[0].IsNull(0) {
-		if _, err := sqlExec.ExecuteInternal(ctx, "COMMIT"); err != nil {
-			return false, time.Time{}, err
-		}
-		committed = true
-		return true, time.Time{}, nil
+	next, err := apply(rows[0])
+	if err != nil {
+		return false, time.Time{}, err
 	}
+	if _, err := sqlExec.ExecuteInternal(ctx, "COMMIT"); err != nil {
+		return false, time.Time{}, err
+	}
+	committed = true
+	return true, next, nil
+}
 
+func backoffMVSchedule(ctx context.Context, sctx sessionctx.Context, objectID int64, updateSQL string, nextTime time.Time, resolveExpectedNext mviewTaskManualCancelNextResolver) (time.Time, error) {
+	nextTimeLoc := nextTime.Location()
+	nextTimeUTC := nextTime.UTC()
 	appliedNextUTC := nextTimeUTC
 	var appliedNextArg any = nextTimeUTC.Unix()
 	clearAppliedNext := false
@@ -1226,16 +1245,12 @@ func tryBackoffMVTaskManualCancel(
 		)
 	}
 	if _, err := execRCRestrictedSQLWithSession(ctx, sctx, updateSQL, []any{appliedNextArg, objectID}); err != nil {
-		return false, time.Time{}, err
+		return time.Time{}, err
 	}
-	if _, err := sqlExec.ExecuteInternal(ctx, "COMMIT"); err != nil {
-		return false, time.Time{}, err
-	}
-	committed = true
 	if clearAppliedNext {
-		return true, time.Time{}, nil
+		return time.Time{}, nil
 	}
-	return true, appliedNextUTC.In(nextTimeLoc), nil
+	return appliedNextUTC.In(nextTimeLoc), nil
 }
 
 // GetCurrentTSO fetches current cluster TSO from TiDB.
@@ -1453,23 +1468,105 @@ func purgeMVHistoryByCountLimitInBatches(
 	return nil
 }
 
+// loadMVSchedule returns the persisted time, repairing a missing one only on the
+// task owner. ALTER publishes the definition before updating the info row, so a
+// lock timeout or a concurrent ALTER can leave a recurring schedule unarmed.
+func loadMVSchedule(ctx context.Context, sctx sessionctx.Context, row chunk.Row, canRepair func(int64) bool, purge bool) time.Time {
+	if !row.IsNull(0) {
+		return mvsUnix(row.GetInt64(0), 0)
+	}
+	id := row.GetInt64(1)
+	if canRepair == nil || !canRepair(id) {
+		return time.Time{}
+	}
+	schedule := func() (string, string, mysql.SQLMode) {
+		tbl, ok := sctx.GetLatestISWithoutSessExt().TableInfoByID(id)
+		if ok && tbl.State == meta.StatePublic {
+			if log := tbl.MaterializedViewLog; purge && log != nil {
+				return log.PurgeStartWith, log.PurgeNext, log.PurgeScheduleSQLMode
+			}
+			if mv := tbl.MaterializedView; !purge && mv != nil && mv.GetInitBuildState().IsReady() {
+				return mv.RefreshStartWith, mv.RefreshNext, mv.RefreshScheduleSQLMode
+			}
+		}
+		return "", "", 0
+	}
+	// Avoid locking disabled schedules or rearming a completed START WITH-only task.
+	if _, next, _ := schedule(); next == "" {
+		return time.Time{}
+	}
+	lockSQL, updateSQL := lockRefreshNextSQL, updateRefreshNextSQL+" AND NEXT_REFRESH_UNIX_SECONDS IS NULL"
+	if purge {
+		lockSQL, updateSQL = lockPurgeNextSQL, updatePurgeNextSQL+" AND NEXT_PURGE_UNIX_SECONDS IS NULL"
+	}
+	_, nextTime, err := withLockedMVSchedule(ctx, sctx, id, lockSQL, func(locked chunk.Row) (time.Time, error) {
+		if !locked.IsNull(0) {
+			return mvsUnix(locked.GetInt64(0), 0), nil
+		}
+		start, next, mode := schedule()
+		nextAt, err := deriveMissingMVSchedule(ctx, sctx, start, next, mode)
+		if err != nil || nextAt == nil {
+			return time.Time{}, err
+		}
+		_, err = execRestrictedSQLWithSession(ctx, sctx, updateSQL, []any{*nextAt, id})
+		return mvsUnix(*nextAt, 0), err
+	})
+	if err != nil {
+		logutil.BgLogger().Warn("repair missing materialized view schedule failed", zap.Int64("object_id", id), zap.Error(err))
+	}
+	return nextTime
+}
+
+func deriveMissingMVSchedule(ctx context.Context, sctx sessionctx.Context, start, next string, mode mysql.SQLMode) (*int64, error) {
+	nextAt, _, err := expression.DeriveMaterializedScheduleNextTime(ctx, sctx, next, mode)
+	if err != nil || nextAt == nil {
+		return nil, err
+	}
+	// Match ALTER's START WITH precedence, including its ten-second grace period.
+	if start != "" {
+		now := mvsNow()
+		startAt, _, err := expression.DeriveMaterializedScheduleNextTime(ctx, sctx, start, mode)
+		if err != nil || startAt == nil {
+			return nil, err
+		}
+		startTime, err := startAt.GoTime(time.UTC)
+		if err != nil {
+			return nil, err
+		}
+		if !startTime.Before(now.Add(10 * time.Second)) {
+			nextAt = startAt
+		}
+	}
+	return expression.MaterializedScheduleTimeToUnixSeconds(nextAt)
+}
+
 // LoadAllTiDBMVLogPurge loads all scheduled MV log purge tasks from metadata.
-func (*serviceHelper) LoadAllTiDBMVLogPurge(ctx context.Context, sysSessionPool basic.SessionPool) (map[int64]*mlogPurgeTask, error) {
-	const sql = `SELECT NEXT_PURGE_UNIX_SECONDS, MLOG_ID FROM mysql.tidb_mlog_purge_info WHERE NEXT_PURGE_UNIX_SECONDS IS NOT NULL`
-	rows, err := execRCRestrictedSQLWithSessionPool(ctx, sysSessionPool, sql, nil)
+func (*serviceHelper) LoadAllTiDBMVLogPurge(ctx context.Context, sysSessionPool basic.SessionPool, canRepair func(int64) bool) (map[int64]*mlogPurgeTask, error) {
+	const sql = `SELECT NEXT_PURGE_UNIX_SECONDS, MLOG_ID FROM mysql.tidb_mlog_purge_info`
+	se, err := sysSessionPool.Get()
+	if err != nil {
+		return nil, err
+	}
+	defer sysSessionPool.Put(se)
+	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnMViewMaintenance)
+	sctx := se.(sessionctx.Context)
+	rows, err := execRCRestrictedSQLWithSession(ctx, sctx, sql, nil)
 	if err != nil {
 		return nil, err
 	}
 	newPending := make(map[int64]*mlogPurgeTask, len(rows))
 	for _, row := range rows {
-		if row.IsNull(0) || row.IsNull(1) {
+		if row.IsNull(1) {
 			continue
 		}
 		mlogID := row.GetInt64(1)
 		if mlogID <= 0 {
 			continue
 		}
-		nextPurge := mvsUnix(row.GetInt64(0), 0)
+		nextPurge := loadMVSchedule(ctx, sctx, row, canRepair, true)
+		if nextPurge.IsZero() {
+			continue
+		}
 		l := &mlogPurgeTask{
 			ID:        mlogID,
 			nextPurge: nextPurge,
@@ -1782,11 +1879,14 @@ func (h *serviceHelper) AnalyzeMVLog(ctx context.Context, sysSessionPool basic.S
 }
 
 // LoadAllTiDBMVRefresh loads all scheduled MV refresh tasks from metadata.
-func (*serviceHelper) LoadAllTiDBMVRefresh(ctx context.Context, sysSessionPool basic.SessionPool) (map[int64]*mviewTask, error) {
-	const sql = `SELECT i.NEXT_REFRESH_UNIX_SECONDS, i.MVIEW_ID, i.LAST_SUCCESS_READ_TSO, a.ALERT_LEVEL, a.LAST_SUCCESS_SNAPSHOT_TIME
+func (*serviceHelper) LoadAllTiDBMVRefresh(ctx context.Context, sysSessionPool basic.SessionPool, canRepair func(int64) bool) (map[int64]*mviewTask, error) {
+	sql := `SELECT i.NEXT_REFRESH_UNIX_SECONDS, i.MVIEW_ID, i.LAST_SUCCESS_READ_TSO, a.ALERT_LEVEL, a.LAST_SUCCESS_SNAPSHOT_TIME
 FROM mysql.tidb_mview_refresh_info AS i
-LEFT JOIN mysql.tidb_mview_refresh_alert AS a ON a.MVIEW_ID = i.MVIEW_ID
-WHERE i.NEXT_REFRESH_UNIX_SECONDS IS NOT NULL`
+LEFT JOIN mysql.tidb_mview_refresh_alert AS a ON a.MVIEW_ID = i.MVIEW_ID`
+	if canRepair == nil {
+		// Global alert scans only need already scheduled views.
+		sql += "\nWHERE i.NEXT_REFRESH_UNIX_SECONDS IS NOT NULL"
+	}
 	se, err := sysSessionPool.Get()
 	if err != nil {
 		return nil, err
@@ -1800,14 +1900,17 @@ WHERE i.NEXT_REFRESH_UNIX_SECONDS IS NOT NULL`
 	}
 	newPending := make(map[int64]*mviewTask, len(rows))
 	for _, row := range rows {
-		if row.IsNull(0) || row.IsNull(1) {
+		if row.IsNull(1) {
 			continue
 		}
 		mviewID := row.GetInt64(1)
 		if mviewID <= 0 {
 			continue
 		}
-		nextRefresh := mvsUnix(row.GetInt64(0), 0)
+		nextRefresh := loadMVSchedule(ctx, sctx, row, canRepair, false)
+		if nextRefresh.IsZero() {
+			continue
+		}
 		var lastSuccessReadTSO uint64
 		var lastSuccessTime time.Time
 		if !row.IsNull(2) {
