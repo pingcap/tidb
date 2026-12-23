@@ -823,6 +823,19 @@ func dialEtcdWithCfg(
 			grpc.WithBlock(),
 		},
 	}
+	return dialEtcdWithRetry(ctx, etcdCfg, func(cfg clientv3.Config) (*clientv3.Client, error) {
+		return metaservice.DialEtcdClient(
+			ctx, keyspaceName, addrs, tlsCfg.ToPDSecurityOption(),
+			newPDClientWithAPIContext, componentName, nil, cfg,
+		)
+	})
+}
+
+func dialEtcdWithRetry(
+	ctx context.Context,
+	etcdCfg clientv3.Config,
+	dial func(clientv3.Config) (*clientv3.Client, error),
+) (*clientv3.Client, error) {
 	const maxAttempts = 3
 	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -833,10 +846,7 @@ func dialEtcdWithCfg(
 		if attempt == maxAttempts {
 			etcdCfg.DialOptions = append(etcdCfg.DialOptions, grpc.WithReturnConnectionError())
 		}
-		cli, err := metaservice.DialEtcdClient(
-			ctx, keyspaceName, addrs, tlsCfg.ToPDSecurityOption(),
-			newPDClientWithAPIContext, componentName, nil, etcdCfg,
-		)
+		cli, err := dial(etcdCfg)
 		if err == nil || attempt >= maxAttempts || ctx.Err() != nil || !stderrors.Is(err, context.DeadlineExceeded) {
 			return cli, err
 		}
