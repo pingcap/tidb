@@ -1450,7 +1450,6 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
         result_rows: i64,
         error: Option<String>,
     ) {
-        use tidb_topsql_stmtstats::StatementObserver as _;
         // Go `finalizeStatementRUV2Metrics`: the raw TiKV RU v2 counters
         // the statement's RPCs left in its `RUDetails`.
         tidb_execdetails::ruv2_metrics::sync_ruv_2_metrics_from_ru_details(
@@ -1471,27 +1470,7 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
         // the finish, with the statement's `RUDetails` and user.
         let top_ru = tidb_topsql_state::top_ru_enabled();
         if phases.execution_started && (tidb_topsql_state::top_sql_enabled() || top_ru) {
-            // Go `GetPlanDigest(sc)`, as the begin observed it.
-            let plan_digest = decode_hex_digest(
-                &self
-                    .process_plan_info_cell()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .facts()
-                    .plan_digest,
-            );
-            self.statement_stats().on_execution_finished(
-                observation.source.digest.as_bytes(),
-                &plan_digest,
-                Some(&tidb_topsql_stmtstats::ExecFinishInfo {
-                    exec_duration_ns: i64::try_from(elapsed.as_nanos()).unwrap_or(i64::MAX),
-                    top_ru_enabled: top_ru,
-                    ru_details: top_ru.then(|| Arc::clone(&observation.ru_details)),
-                    user: if top_ru { self.top_ru_user() } else { String::new() },
-                    total_ru_v2: statement_ru_total,
-                    ..tidb_topsql_stmtstats::ExecFinishInfo::default()
-                }),
-            );
+            self.observe_stmt_finished_for_top_profiling(observation, elapsed, top_ru, statement_ru_total);
         } else {
             self.statement_stats().clear_ru_exec_context();
         }
@@ -1539,7 +1518,42 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
         self.summary_stmt(observation, &log_text, phases, elapsed, succeeded, affected_rows, result_rows, statement_ru_total);
     }
 
+    /// Go `observeStmtFinishedForTopProfiling` with Top SQL or Top RU on.
+    #[cold]
+    #[inline(never)]
+    fn observe_stmt_finished_for_top_profiling(
+        &self,
+        observation: &StatementObservation,
+        elapsed: Duration,
+        top_ru: bool,
+        statement_ru_total: f64,
+    ) {
+        use tidb_topsql_stmtstats::StatementObserver as _;
+        // Go `GetPlanDigest(sc)`, as the begin observed it.
+        let plan_digest = decode_hex_digest(
+            &self
+                .process_plan_info_cell()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .facts()
+                .plan_digest,
+        );
+        self.statement_stats().on_execution_finished(
+            observation.source.digest.as_bytes(),
+            &plan_digest,
+            Some(&tidb_topsql_stmtstats::ExecFinishInfo {
+                exec_duration_ns: i64::try_from(elapsed.as_nanos()).unwrap_or(i64::MAX),
+                top_ru_enabled: top_ru,
+                ru_details: top_ru.then(|| Arc::clone(&observation.ru_details)),
+                user: if top_ru { self.top_ru_user() } else { String::new() },
+                total_ru_v2: statement_ru_total,
+                ..tidb_topsql_stmtstats::ExecFinishInfo::default()
+            }),
+        );
+    }
+
     /// Go `ExecStmt.finishStatementRU` over this statement's evidence.
+    #[inline(never)]
     fn finish_statement_ru(&self, observation: &StatementObservation, succeeded: bool) -> f64 {
         let facts = self.statement_ru_session_facts();
         // Go `newStatementRUCalculationSetup`: restricted work (not a TTL
