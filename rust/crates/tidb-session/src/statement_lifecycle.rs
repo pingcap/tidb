@@ -131,9 +131,11 @@ impl StatementLifecycle<'_> {
                 self.txn.buffer().set_memory_footprint_change_hook(hook);
             }
         }
-        let read_ts = transactions::StatementReadTs::new(self.session.current_tso().clone())
-            .with_observer(self.session.transaction_observer())
-            .with_phase_durations(self.session.phase_durations());
+        let read_ts = transactions::StatementReadTs::new(
+            self.session.current_tso().clone(),
+            self.session.transaction_observer(),
+            Some(self.session.phase_durations()),
+        );
         self.session
             .begin_external_executor_breakpoint_scope(notify_executor_breakpoint);
         StatementScope {
