@@ -339,15 +339,16 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         let mut stats = self.runtime_stats.as_ref().map(|_| HashAggRuntimeStats::new(partial_concurrency, final_concurrency));
 
         let max_chunk_size = self.meta.max_chunk_size();
+        // Every worker's chunks and empty mappers (each has a bucket), charged
+        // once: the tracker's ancestors are shared by the whole server.
         let mut mem_usage = 0;
         let mut partial_workers = Vec::with_capacity(partial_concurrency);
         let mut partial_states = Vec::with_capacity(partial_concurrency);
         for (id, (sender, receiver)) in partial_input.iter().enumerate() {
             let mut partial_results_map = Vec::with_capacity(final_concurrency);
-            let mut sz = 0;
             for _ in 0..final_concurrency {
                 let r = new_agg_partial_result_mapper();
-                sz += r.bytes() as i64;
+                mem_usage += r.bytes() as i64;
                 partial_results_map.push(r);
             }
             let mut base = BaseHashAggWorker::new(finish_rx.clone(), Arc::clone(&self.partial_agg_funcs), Arc::clone(&self.mem_tracker));
@@ -378,25 +379,21 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                 chk,
             };
             worker.partial_result_num_in_row = worker.base.get_partial_result_slice_len_consider_byte_align();
-            // There is a bucket in each empty mapper.
             tidb_failpoint::eval(
                 "github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic",
             );
-            self.mem_tracker.consume(sz)?;
             let input = HashAggInput { chk: Chunk::new(&self.child_field_types, 0, max_chunk_size), give_back_ch: sender.clone(), worker: id };
             mem_usage += input.chk.memory_usage();
             input_sender.send(input).expect("inputCh holds one input per partial worker");
             partial_workers.push(worker);
         }
-        self.mem_tracker.consume(mem_usage)?;
 
         let mut final_workers = Vec::with_capacity(final_concurrency);
         for (_, receiver) in &partial_output {
             let mut base = BaseHashAggWorker::new(finish_rx.clone(), Arc::clone(&self.final_agg_funcs), Arc::clone(&self.mem_tracker));
             base.stats = stats.as_mut().map(HashAggRuntimeStats::final_worker);
             let partial_result_map = new_agg_partial_result_mapper();
-            // There is a bucket in the empty mapper.
-            self.mem_tracker.consume(partial_result_map.bytes() as i64)?;
+            mem_usage += partial_result_map.bytes() as i64;
             let (holder_sender, holder_receiver) = bounded(1);
             holder_sender.send(Chunk::new(self.meta.ret_field_types(), 0, max_chunk_size)).expect("an empty holder channel");
             final_workers.push(HashAggFinalWorker {
@@ -412,6 +409,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                 hash_state_stats: self.hash_state_stats.clone(),
             });
         }
+        self.mem_tracker.consume(mem_usage)?;
         self.parallel = Some(ParallelExec {
             finish_ch: Some(finish_sender),
             final_output_ch,
