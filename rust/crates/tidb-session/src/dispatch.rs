@@ -321,16 +321,25 @@ fn cached_dml_plan<'a>(
 /// column whose ID changed refuses the statement, unless the transaction is
 /// pessimistic read-committed; the transaction's image then reads that table
 /// (`UpdateTableInfo`). Returns the table and the latest schema version to
-/// bind it at.
-fn update_schema_if_necessary(
+/// bind it at. `table_id` is the table `db`.`table` is in the transaction's
+/// image.
+pub(crate) fn update_schema_if_necessary(
     catalog: &mut tidb_infoschema::SessionExtendedInfoSchema,
     latest: &dyn crate::LatestInfoSchema,
     db: &str,
     table: &str,
+    table_id: i64,
     pessimistic_read_consistency: bool,
 ) -> Result<(i64, i64, bool), DriverError> {
     let latest_is = latest.latest();
     let domain_schema_ver = latest_is.schema_meta_version();
+    // One image: the latest schema answers every name as the transaction's
+    // does, so the table is the one already resolved.
+    if let (Some(own), Some(latest)) = (catalog.name_resolution_image(), latest_is.name_resolution_image()) {
+        if std::sync::Arc::ptr_eq(own, latest) {
+            return Ok((table_id, domain_schema_ver, false));
+        }
+    }
     let Some(entry) = latest_is.table_handle_by_name(db, table) else {
         return Err(DriverError::Mysql(tidb_terror::MysqlError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
@@ -1431,6 +1440,7 @@ impl Session {
                                 latest.as_ref(),
                                 db,
                                 table,
+                                table_id,
                                 pessimistic_read_consistency,
                             )?;
                             updated |= changed;
