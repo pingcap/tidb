@@ -1201,7 +1201,7 @@ pub struct RegionCache<Client = RetryClient<Cluster>> {
     // thread's shard, so readers do not write a cache line they share.
     region_cache: ShardedLock<RegionCacheMap>,
     store_cache: ShardedLock<FxHashMap<StoreId, CachedStore>>,
-    store_resolve_locks: AsyncMutex<HashMap<StoreId, Arc<AsyncMutex<()>>>>,
+    store_resolve_locks: StdMutex<HashMap<StoreId, Arc<AsyncMutex<()>>>>,
     tiflash_compute_store_cache: TiFlashComputeStoreCache,
     store_check_notify: Notify,
     store_metrics_cleanup: StdMutex<StoreMetricsCleanupState>,
@@ -1239,7 +1239,7 @@ impl<Client> RegionCache<Client> {
         RegionCache {
             region_cache: ShardedLock::new(RegionCacheMap::new()),
             store_cache: ShardedLock::new(FxHashMap::default()),
-            store_resolve_locks: AsyncMutex::new(HashMap::new()),
+            store_resolve_locks: StdMutex::new(HashMap::new()),
             tiflash_compute_store_cache: TiFlashComputeStoreCache::default(),
             store_check_notify: Notify::new(),
             store_metrics_cleanup: StdMutex::new(StoreMetricsCleanupState::default()),
@@ -1776,10 +1776,10 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         }
     }
 
-    async fn store_resolve_lock(&self, store_id: StoreId) -> Arc<AsyncMutex<()>> {
+    fn store_resolve_lock(&self, store_id: StoreId) -> Arc<AsyncMutex<()>> {
         self.store_resolve_locks
             .lock()
-            .await
+            .unwrap()
             .entry(store_id)
             .or_insert_with(|| Arc::new(AsyncMutex::new(())))
             .clone()
@@ -3086,23 +3086,31 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         result
     }
 
+    /// The cached store once its first resolve has ended, `Some(None)` for a
+    /// tombstone.
+    fn resolved_store(&self, id: StoreId) -> Option<Option<Arc<Store>>> {
+        let stores = self.store_cache.read().unwrap();
+        let store = stores.get(&id)?;
+        match store.resolve_state() {
+            StoreResolveState::Resolved | StoreResolveState::NeedCheck => Some(Some(Arc::clone(&store.meta))),
+            StoreResolveState::Tombstone => Some(None),
+            StoreResolveState::Unresolved => None,
+        }
+    }
+
+    /// client-go `Store.initResolve`. Only an unresolved store takes the
+    /// resolve lock: client-go takes its mutex to read the state too, but
+    /// this one passes from waiter to waiter in order, each a wake-up, and
+    /// when a server starts every session loads a region at once and asks for
+    /// the same stores (256 sessions went through one by one for some 60 ms).
     async fn read_through_store_by_id(&self, id: StoreId) -> Result<Option<Arc<Store>>> {
-        let resolve_lock = self.store_resolve_lock(id).await;
+        if let Some(store) = self.resolved_store(id) {
+            return Ok(store);
+        }
+        let resolve_lock = self.store_resolve_lock(id);
         let _resolve = resolve_lock.lock().await;
-        if let Some((state, store)) = self
-            .store_cache
-            .read()
-            .unwrap()
-            .get(&id)
-            .map(|store| (store.resolve_state(), Arc::clone(&store.meta)))
-        {
-            match state {
-                StoreResolveState::Resolved | StoreResolveState::NeedCheck => {
-                    return Ok(Some(store));
-                }
-                StoreResolveState::Tombstone => return Ok(None),
-                StoreResolveState::Unresolved => {}
-            }
+        if let Some(store) = self.resolved_store(id) {
+            return Ok(store);
         }
         {
             self.store_cache
@@ -3118,7 +3126,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     /// and labels on the existing cache entry. Health, liveness, failure
     /// epoch, token/load state, and in-flight references must survive.
     pub(crate) async fn refresh_store_by_id(&self, id: StoreId) -> Result<Option<Store>> {
-        let resolve_lock = self.store_resolve_lock(id).await;
+        let resolve_lock = self.store_resolve_lock(id);
         let _resolve = resolve_lock.lock().await;
         self.fetch_and_update_store(id, true)
             .await
@@ -9409,6 +9417,31 @@ mod test {
         let mut witness = region_with_leader(1, b"", b"");
         witness.region.peers[0].is_witness = true;
         assert!(witness.region.peers[0].is_witness);
+        Ok(())
+    }
+
+    /// Region loads that meet at a resolved store do not queue for its
+    /// resolve lock; an unresolved store's do.
+    #[tokio::test]
+    async fn a_resolved_store_is_read_without_its_resolve_lock() -> Result<()> {
+        use futures::FutureExt as _;
+
+        let client = Arc::new(MockRetryClient::default());
+        for id in [1, 2] {
+            client.stores.lock().await.push(metapb::Store {
+                id,
+                address: format!("store-{id}"),
+                ..Default::default()
+            });
+        }
+        let cache = RegionCache::new(client);
+        cache.get_store_by_id(1).await?;
+        let locks = [cache.store_resolve_lock(1), cache.store_resolve_lock(2)];
+        let _held = (locks[0].lock().await, locks[1].lock().await);
+
+        let resolved = cache.read_through_store_by_id(1).now_or_never();
+        assert_eq!(resolved.expect("no wait for the lock")?.unwrap().address, "store-1");
+        assert!(cache.read_through_store_by_id(2).now_or_never().is_none());
         Ok(())
     }
 
