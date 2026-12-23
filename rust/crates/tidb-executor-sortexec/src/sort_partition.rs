@@ -51,7 +51,7 @@ use tidb_driver_error::ExecError;
 use tidb_variable::mem_quota::StatementMemory;
 use crate::{compare_rows, eval_sort_key};
 use tidb_expression_aggregation::ByItems;
-use tidb_chunk::compare::ColumnCompareFunc;
+use tidb_chunk::compare::{ColumnCompareFunc, KeyPrefix};
 use tidb_chunk::ColumnRead;
 
 /// Go `spillChunkSize`: rows per chunk written to the spill file.
@@ -135,14 +135,51 @@ impl ActionOnExceed for SpillDiskAction {
     }
 }
 
+/// A row of a partition: where it is, and the start of its sort key.
+#[derive(Clone, Copy)]
+struct SortRow {
+    /// The first sort key's [`KeyPrefix`], reversed for a descending key, so
+    /// rows with different prefixes are ordered by them. Set by the sort.
+    prefix: u64,
+    chunk: u32,
+    row: u32,
+}
+
+impl SortRow {
+    fn new(chunk: usize, row: usize) -> Self {
+        let position = |index| u32::try_from(index).expect("a partition holds fewer than 2^32 chunks and rows per chunk");
+        Self { prefix: 0, chunk: position(chunk), row: position(row) }
+    }
+
+    fn chunk(self) -> usize {
+        self.chunk as usize
+    }
+
+    fn row(self) -> usize {
+        self.row as usize
+    }
+
+    fn of(self, chunks: &[Chunk]) -> tidb_chunk::row::Row<'_> {
+        chunks[self.chunk()].get_row(self.row())
+    }
+
+    /// The order of the two rows' prefixes, or `full`'s where they tie.
+    #[inline]
+    fn compare(self, other: Self, full: impl FnOnce() -> Result<Ordering, ExecError>) -> Result<Ordering, ExecError> {
+        match self.prefix.cmp(&other.prefix) {
+            Ordering::Equal => full(),
+            ordering => Ok(ordering),
+        }
+    }
+}
+
 /// Go `sortPartition`: one sorted run, in memory or spilled.
 pub struct SortPartition {
     field_types: Vec<FieldType>,
     /// The materialized rows, while in memory.
     chunks: Vec<Chunk>,
-    /// `(chunk index, row index)` per row, permuted into sorted order by
-    /// [`SortPartition::sort`].
-    rows: Vec<(usize, usize)>,
+    /// Every row, permuted into sorted order by [`SortPartition::sort`].
+    rows: Vec<SortRow>,
     sorted: bool,
     /// Go `inDisk`: `None` until the spill fires.
     in_disk: Option<DataInDiskByChunks>,
@@ -250,32 +287,26 @@ impl SortPartition {
         let runs = non_empty;
         let mut merged = Self::new_detached(field_types, spill_storage);
         // (run, chunk offset of the run in `merged.chunks`, its rows, cursor)
-        let mut sources: Vec<(usize, Vec<(usize, usize)>, usize)> = Vec::with_capacity(runs.len());
+        let mut sources: Vec<(usize, Vec<SortRow>, usize)> = Vec::with_capacity(runs.len());
         for run in runs {
             debug_assert!(run.sorted && run.in_disk.is_none());
             let offset = merged.chunks.len();
             merged.chunks.extend(run.chunks);
             sources.push((offset, run.rows, 0));
         }
-        let head = |sources: &[(usize, Vec<(usize, usize)>, usize)], run: usize| {
+        let head = |sources: &[(usize, Vec<SortRow>, usize)], run: usize| {
             let (offset, rows, cursor) = &sources[run];
-            rows.get(*cursor).map(|&(chunk, row)| (offset + chunk, row))
+            rows.get(*cursor).map(|&row| SortRow { prefix: row.prefix, ..SortRow::new(offset + row.chunk(), row.row()) })
         };
-        let mut heads: Vec<(usize, (usize, usize))> = (0..sources.len())
+        let mut heads: Vec<(usize, SortRow)> = (0..sources.len())
             .filter_map(|run| head(&sources, run).map(|position| (run, position)))
             .collect();
         let chunks = &merged.chunks;
         let mut compare_error = None;
-        let mut less = |left: &(usize, (usize, usize)), right: &(usize, (usize, usize))| {
-            let (_, (left_chunk, left_row)) = *left;
-            let (_, (right_chunk, right_row)) = *right;
-            match compare_rows(
-                by_items,
-                compare_funcs,
-                ctx,
-                chunks[left_chunk].get_row(left_row),
-                chunks[right_chunk].get_row(right_row),
-            ) {
+        let mut less = |&(_, left): &(usize, SortRow), &(_, right): &(usize, SortRow)| {
+            match left.compare(right, || {
+                compare_rows(by_items, compare_funcs, ctx, left.of(chunks), right.of(chunks))
+            }) {
                 Ok(ordering) => ordering == Ordering::Less,
                 Err(error) => {
                     compare_error.get_or_insert(error);
@@ -378,7 +409,7 @@ impl SortPartition {
         let consumed = chunk.memory_usage() + tidb_chunk::row::ROW_SIZE * rows;
         let chunk_index = self.chunks.len();
         self.rows
-            .extend((0..chunk.num_rows()).map(|row_index| (chunk_index, row_index)));
+            .extend((0..chunk.num_rows()).map(|row_index| SortRow::new(chunk_index, row_index)));
         self.chunks.push(chunk);
         self.sorted = false;
         // Commit the complete chunk before its quota action can observe it.
@@ -479,6 +510,19 @@ impl SortPartition {
                 Some((collator, views))
             })
             .collect();
+        // The first key that can tell rows apart (a constant cannot) gives
+        // each row its prefix.
+        let first_key = by_items
+            .iter()
+            .zip(&column_views)
+            .find(|(item, _)| !matches!(item.expr, crate::Expression::Constant(_)));
+        if let Some((item, Some(columns))) = first_key {
+            let prefix = item.expr.as_column().and_then(|column| column.get_static_type()).map_or(KeyPrefix::Undecided, KeyPrefix::of);
+            let descending = if item.desc { u64::MAX } else { 0 };
+            for row in &mut self.rows {
+                row.prefix = prefix.get(&columns[row.chunk()], row.row()) ^ descending;
+            }
+        }
         let mut sort_err: Option<ExecError> = None;
         let mut compare_count = 0u64;
         // Go `sortPartition.sortNoLock`: `slices.SortFunc(savedRows,
@@ -488,7 +532,7 @@ impl SortPartition {
         // that schedule (`go_sort_func_by`) is what matches Go.
         tidb_goruntime::go_pdqsort::go_sort_func_by(
             &mut self.rows,
-            |&(left_chunk, left_row), &(right_chunk, right_row)| {
+            |&left, &right| {
                 if let Some((memory, checkpoint)) = memory {
                     if compare_count >= checkpoint {
                         if let Err(error) = memory.check().map_err(ExecError::from) {
@@ -510,7 +554,9 @@ impl SortPartition {
                     );
                     compare_count += 1;
                 }
-                let result = (|| {
+                let result = left.compare(right, || {
+                    let (left_chunk, left_row) = (left.chunk(), left.row());
+                    let (right_chunk, right_row) = (right.chunk(), right.row());
                     for (index, item) in by_items.iter().enumerate() {
                         if let Some((collator, views)) = &string_views[index] {
                             let mut ordering = tidb_chunk::compare::compare_var_cells(
@@ -545,8 +591,8 @@ impl SortPartition {
                                 std::slice::from_ref(item),
                                 std::slice::from_ref(&compare_funcs[index]),
                                 ctx,
-                                chunks[left_chunk].get_row(left_row),
-                                chunks[right_chunk].get_row(right_row),
+                                left.of(chunks),
+                                right.of(chunks),
                             )?,
                         };
                         if ordering != Ordering::Equal {
@@ -554,7 +600,7 @@ impl SortPartition {
                         }
                     }
                     Ok(Ordering::Equal)
-                })();
+                });
                 match result {
                     Ok(ordering) => ordering,
                     Err(error) => {
@@ -633,8 +679,8 @@ impl SortPartition {
         );
         in_disk.disk_tracker().attach_to(&self.disk_tracker);
         let mut tmp = Chunk::new_chunk_with_capacity(&self.field_types, self.spill_chunk_size);
-        for &(chunk_index, row_index) in &self.rows[self.cursor..] {
-            tmp.append_row(self.chunks[chunk_index].get_row(row_index));
+        for row in &self.rows[self.cursor..] {
+            tmp.append_row(row.of(&self.chunks));
             if tmp.num_rows() >= self.spill_chunk_size {
                 in_disk.add(&tmp).map_err(spill_error)?;
                 tmp.reset();
@@ -676,12 +722,7 @@ impl SortPartition {
         if self.cursor >= self.rows.len() {
             return Ok(false);
         }
-        let (chunk_index, row_index) = self.rows[self.cursor];
-        self.head_key = Some(eval_sort_key(
-            by_items,
-            ctx,
-            self.chunks[chunk_index].get_row(row_index),
-        )?);
+        self.head_key = Some(eval_sort_key(by_items, ctx, self.rows[self.cursor].of(&self.chunks))?);
         Ok(true)
     }
 
@@ -697,8 +738,7 @@ impl SortPartition {
             req.append_row(chunk.get_row(self.disk_row));
             self.disk_row += 1;
         } else {
-            let (chunk_index, row_index) = self.rows[self.cursor];
-            req.append_row(self.chunks[chunk_index].get_row(row_index));
+            req.append_row(self.rows[self.cursor].of(&self.chunks));
             self.cursor += 1;
         }
         self.head_key = None;
@@ -722,10 +762,10 @@ impl SortPartition {
                 req.append_row(chunk.get_row(self.disk_row));
                 self.disk_row += 1;
             } else {
-                let Some(&(chunk_index, row_index)) = self.rows.get(self.cursor) else {
+                let Some(row) = self.rows.get(self.cursor) else {
                     break;
                 };
-                req.append_row(self.chunks[chunk_index].get_row(row_index));
+                req.append_row(row.of(&self.chunks));
                 self.cursor += 1;
             }
         }
