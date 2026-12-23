@@ -358,10 +358,8 @@ func TestForeignKeyLifecycle(t *testing.T) {
 	defer vardef.EnableForeignKey.Store(vardef.EnableForeignKey.Load())
 	vardef.EnableForeignKey.Store(true)
 	tbl := &model.TableInfo{ID: 1, Name: ast.NewCIStr("p")}
-	ref := &model.ReferredFKInfo{ChildSchema: ast.NewCIStr("test"), ChildTable: ast.NewCIStr("missing")}
 	is := &recoverTableForeignKeyInfoSchema{
 		InfoSchema: infoschema.MockInfoSchema([]*model.TableInfo{tbl}),
-		referred:   []*model.ReferredFKInfo{ref},
 	}
 	t.Run("MissingRenameSchema", func(t *testing.T) {
 		cache := infoschema.NewCache(nil, 1)
@@ -372,37 +370,40 @@ func TestForeignKeyLifecycle(t *testing.T) {
 		require.ErrorIs(t, mut.rewriteAfterRename(), infoschema.ErrDatabaseNotExists)
 		require.Equal(t, model.JobStateCancelled, job.State)
 	})
-	validate := func(action model.ActionType) error {
-		return validateFK(is, nil, fkOpIsolate{
-			schema: "test",
-			tbl:    tbl,
-			action: action,
-		})
-	}
-	for _, action := range []model.ActionType{
-		model.ActionAlterTTLInfo,
-		model.ActionAlterTablePartitioning,
-		model.ActionExchangeTablePartition,
+	partition := infoschema.ErrForeignKeyOnPartitioned
+	exchange := dbterror.ErrPartitionExchangeForeignKey
+	for _, tc := range []struct {
+		child                    string
+		outgoing                 []*model.FKInfo
+		ttl, partition, exchange error
+	}{
+		{"missing", nil, nil, nil, nil},
+		{"p", nil, dbterror.ErrUnsupportedTTLReferencedByFK, partition, exchange},
+		{"", []*model.FKInfo{{Version: model.FKVersion0}}, nil, nil, exchange},
+		{"", []*model.FKInfo{{Version: model.FKVersion1}}, nil, partition, exchange},
 	} {
-		require.NoError(t, validate(action))
+		is.referred = nil
+		if tc.child != "" {
+			is.referred = []*model.ReferredFKInfo{{
+				ChildSchema: ast.NewCIStr("test"),
+				ChildTable:  ast.NewCIStr(tc.child),
+			}}
+		}
+		tbl.ForeignKeys = tc.outgoing
+		for _, enabled := range []bool{true, false} {
+			vardef.EnableForeignKey.Store(enabled)
+			validate := func(action model.ActionType) error {
+				return validateFK(is, nil, fkOpIsolate{
+					schema: "test",
+					tbl:    tbl,
+					action: action,
+				})
+			}
+			require.ErrorIs(t, validate(model.ActionAlterTTLInfo), tc.ttl)
+			require.ErrorIs(t, validate(model.ActionAlterTablePartitioning), tc.partition)
+			require.ErrorIs(t, validate(model.ActionExchangeTablePartition), tc.exchange)
+		}
 	}
-	ref.ChildTable = tbl.Name
-	require.ErrorIs(t, validate(model.ActionAlterTTLInfo), dbterror.ErrUnsupportedTTLReferencedByFK)
-	require.ErrorIs(t, validate(model.ActionAlterTablePartitioning), infoschema.ErrForeignKeyOnPartitioned)
-	require.True(t, dbterror.ErrPartitionExchangeForeignKey.Equal(validate(model.ActionExchangeTablePartition)))
-
-	vardef.EnableForeignKey.Store(false)
-	require.ErrorIs(t, validate(model.ActionAlterTTLInfo), dbterror.ErrUnsupportedTTLReferencedByFK)
-	require.ErrorIs(t, validate(model.ActionAlterTablePartitioning), infoschema.ErrForeignKeyOnPartitioned)
-	require.True(t, dbterror.ErrPartitionExchangeForeignKey.Equal(validate(model.ActionExchangeTablePartition)))
-	is.referred = nil
-	tbl.ForeignKeys = []*model.FKInfo{{Version: model.FKVersion1}}
-	require.ErrorIs(t, validate(model.ActionAlterTablePartitioning), infoschema.ErrForeignKeyOnPartitioned)
-	vardef.EnableForeignKey.Store(true)
-	require.ErrorIs(t, validate(model.ActionAlterTablePartitioning), infoschema.ErrForeignKeyOnPartitioned)
-	tbl.ForeignKeys[0].Version = model.FKVersion0
-	require.NoError(t, validate(model.ActionAlterTablePartitioning))
-	require.True(t, dbterror.ErrPartitionExchangeForeignKey.Equal(validate(model.ActionExchangeTablePartition)))
 }
 
 func TestValidateTableTransitionGuard(t *testing.T) {
@@ -432,7 +433,10 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 	ref := &model.ReferredFKInfo{
 		ChildSchema: name("test"), ChildTable: child.Name, ChildFKName: name("fk"), Cols: []ast.CIStr{col.Name},
 	}
-	check := func(old, next *model.TableInfo, want error) {
+	cache := infoschema.NewCache(nil, 1)
+	cache.Insert(is, 0)
+	ctx := &jobContext{infoCache: cache}
+	check := func(t *testing.T, old, next *model.TableInfo, want error) {
 		t.Helper()
 		is.referred = nil
 		if old.ID == parent.ID {
@@ -444,37 +448,33 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 			oldTbl: old,
 			newTbl: next,
 		})
-		if want == nil {
-			require.NoError(t, err)
-			require.Equal(t, model.JobStateRunning, job.State)
-		} else {
-			require.ErrorIs(t, err, want)
-			require.Equal(t, model.JobStateCancelled, job.State)
+		require.ErrorIs(t, err, want)
+		state := model.JobStateRunning
+		if want != nil {
+			state = model.JobStateCancelled
 		}
+		require.Equal(t, state, job.State)
 	}
 	t.Run("OriginalName", func(t *testing.T) {
 		next := parent.Clone()
 		next.Name = name("renamed")
 		next.Indices = nil
-		check(parent, next, dbterror.ErrDropIndexNeededInForeignKey)
+		check(t, parent, next, dbterror.ErrDropIndexNeededInForeignKey)
 		require.Equal(t, parent.Name.L, is.table)
 	})
 	t.Run("Disabled", func(t *testing.T) {
 		defer vardef.EnableForeignKey.Store(true)
+		ttl := parent.Clone()
+		ttl.TTLInfo = &model.TTLInfo{}
+		check(t, parent, ttl, dbterror.ErrUnsupportedTTLReferencedByFK)
 		vardef.EnableForeignKey.Store(false)
-		is.referred = []*model.ReferredFKInfo{ref}
-		cache := infoschema.NewCache(nil, 1)
-		cache.Insert(is, 0)
-		ctx := &jobContext{infoCache: cache}
 		job := &model.Job{Type: model.ActionAlterTTLInfo, SchemaName: "test"}
-		next := parent.Clone()
-		next.TTLInfo = &model.TTLInfo{}
-		err := validateTableFKTransition(ctx, job, next)
-		require.ErrorIs(t, err, dbterror.ErrUnsupportedTTLReferencedByFK)
-		next = child.Clone()
-		next.Partition = &model.PartitionInfo{Enable: true}
+		require.ErrorIs(t, validateTableFKTransition(ctx, job, ttl), dbterror.ErrUnsupportedTTLReferencedByFK)
+		is.referred = nil
+		partition := child.Clone()
+		partition.Partition = &model.PartitionInfo{Enable: true}
 		job = &model.Job{Type: model.ActionAlterTablePartitioning, SchemaName: "test"}
-		require.ErrorIs(t, validateTableFKTransition(ctx, job, next), infoschema.ErrForeignKeyOnPartitioned)
+		require.ErrorIs(t, validateTableFKTransition(ctx, job, partition), infoschema.ErrForeignKeyOnPartitioned)
 	})
 	t.Run("FailureState", func(t *testing.T) {
 		is.referred = nil
@@ -494,21 +494,17 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 			{model.ActionDropColumn, model.StatePublic, model.JobStateCancelled},
 			{model.ActionDropIndex, model.StatePublic, model.JobStateCancelled},
 		} {
-			job := &model.Job{Type: tc.action, SchemaState: tc.state, State: model.JobStateRunning}
-			err := validateFK(is, job, fkOpTransition{
-				schema: "test",
-				oldTbl: child,
-				newTbl: next,
-			})
+			job := &model.Job{
+				Type: tc.action, SchemaState: tc.state, State: model.JobStateRunning, SchemaName: "test",
+			}
+			err := validateTableFKTransition(ctx, job, next)
 			require.ErrorIs(t, err, infoschema.ErrForeignKeyColumnNotNull)
 			require.Equal(t, tc.want, job.State, tc.action.String())
 		}
 	})
 	t.Run("SharedVersion", func(t *testing.T) {
-		cache := infoschema.NewCache(nil, 1)
-		cache.Insert(is, 0)
+		is.referred = nil
 		// Both drops must fail before the worker needs a metadata transaction.
-		jobCtx := &jobContext{infoCache: cache}
 		for _, tp := range []model.ActionType{model.ActionDropIndex, model.ActionDropColumn} {
 			job := &model.Job{
 				Type: tp, SchemaName: "test", TableID: child.ID, State: model.JobStateRunning,
@@ -521,75 +517,67 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 				next.Columns[0].State = model.StateWriteOnly
 				want = dbterror.ErrFkColumnCannotDrop
 			}
-			_, err := updateVersionAndTableInfo(jobCtx, job, next, true)
+			_, err := updateVersionAndTableInfo(ctx, job, next, true)
 			require.ErrorIs(t, err, want)
 			require.Equal(t, model.JobStateCancelled, job.State)
 		}
 	})
-	next := parent.Clone()
-	next.TTLInfo = &model.TTLInfo{}
-	check(parent, next, dbterror.ErrUnsupportedTTLReferencedByFK)
-	next = child.Clone()
-	next.Columns[0].AddFlag(mysql.NotNullFlag)
-	check(child, next, infoschema.ErrForeignKeyColumnNotNull)
 	for _, old := range []*model.TableInfo{parent, child} {
-		next = old.Clone()
-		next.Comment = "unchanged FK"
-		check(old, next, nil)
-		next.Partition = &model.PartitionInfo{Enable: true}
-		check(old, next, infoschema.ErrForeignKeyOnPartitioned)
-		job := &model.Job{State: model.JobStateRollingback}
-		require.NoError(t, validateTableFKTransition(nil, job, next))
+		t.Run(old.Name.L, func(t *testing.T) {
+			next := old.Clone()
+			next.Comment = "unchanged FK"
+			check(t, old, next, nil)
+			next.Partition = &model.PartitionInfo{Enable: true}
+			check(t, old, next, infoschema.ErrForeignKeyOnPartitioned)
+			job := &model.Job{State: model.JobStateRollingback}
+			require.NoError(t, validateTableFKTransition(nil, job, next))
 
-		next = old.Clone()
-		next.Columns[0].State = model.StateWriteOnly
-		if old == parent {
-			check(old, next, dbterror.ErrFkColumnCannotDropChild)
-		} else {
-			check(old, next, dbterror.ErrFkColumnCannotDrop)
-		}
-		next = old.Clone()
-		next.Indices = nil
-		check(old, next, dbterror.ErrDropIndexNeededInForeignKey)
-		next = old.Clone()
-		next.Columns[0].SetFlen(20)
-		check(old, next, nil)
-		renamed := name("b")
-		next.Columns[0].Name = renamed
-		next.Indices[0].Columns[0].Name = renamed
-		if old == child {
-			next.ForeignKeys[0].Cols = []ast.CIStr{renamed}
-		}
-		check(old, next, nil)
-		next.Indices[0].ID = 2
-		check(old, next, nil)
-		next.Indices[0].State = model.StateWriteOnly
-		check(old, next, dbterror.ErrDropIndexNeededInForeignKey)
-		next.Indices[0].State = model.StatePublic
-		for _, change := range []func(*model.ColumnInfo){
-			func(c *model.ColumnInfo) { c.SetType(mysql.TypeLong) },
-			func(c *model.ColumnInfo) { c.SetCharset("latin1") },
-			func(c *model.ColumnInfo) { c.SetCollate("latin1_bin") },
-		} {
-			bad := next.Clone()
-			change(bad.Columns[0])
-			check(old, bad, dbterror.ErrFKIncompatibleColumns)
-		}
+			next = old.Clone()
+			next.Columns[0].SetFlen(20)
+			check(t, old, next, nil)
+			next.Columns[0].Name, next.Indices[0].Columns[0].Name = name("b"), name("b")
+			dropErr := dbterror.ErrFkColumnCannotDropChild
+			if old == child {
+				next.ForeignKeys[0].Cols = []ast.CIStr{name("b")}
+				dropErr = dbterror.ErrFkColumnCannotDrop
+			}
+			check(t, old, next, nil)
+			next.Indices[0].ID = 2
+			check(t, old, next, nil)
 
-		// Row reorg swaps public and changing columns, reversing the dependency.
-		before := old.Clone()
-		changing := col.Clone()
-		changing.ID, changing.Offset = 2, 1
-		changing.Name, changing.State = name("changing"), model.StateWriteReorganization
-		changing.ChangeStateInfo = &model.ChangeStateInfo{DependencyColumnOffset: 0}
-		before.Columns = append(before.Columns, changing)
-		next.Columns[0].ID = 2
-		removing := col.Clone()
-		removing.Name, removing.State, removing.Offset = name("removing"), model.StateWriteOnly, 1
-		removing.ChangeStateInfo = &model.ChangeStateInfo{DependencyColumnOffset: 0}
-		next.Columns = append(next.Columns, removing)
-		check(before, next, nil)
-		next.Columns[0].SetType(mysql.TypeLong)
-		check(before, next, dbterror.ErrFKIncompatibleColumns)
+			incompatible, indexErr := dbterror.ErrFKIncompatibleColumns, dbterror.ErrDropIndexNeededInForeignKey
+			for _, tc := range []struct {
+				base   *model.TableInfo
+				change func(*model.TableInfo)
+				want   error
+			}{
+				{old, func(n *model.TableInfo) { n.Columns[0].State = model.StateWriteOnly }, dropErr},
+				{old, func(n *model.TableInfo) { n.Indices = nil }, indexErr},
+				{next, func(n *model.TableInfo) { n.Indices[0].State = model.StateWriteOnly }, indexErr},
+				{next, func(n *model.TableInfo) { n.Columns[0].SetType(mysql.TypeLong) }, incompatible},
+				{next, func(n *model.TableInfo) { n.Columns[0].SetCharset("latin1") }, incompatible},
+				{next, func(n *model.TableInfo) { n.Columns[0].SetCollate("latin1_bin") }, incompatible},
+			} {
+				bad := tc.base.Clone()
+				tc.change(bad)
+				check(t, old, bad, tc.want)
+			}
+
+			// Row reorg swaps public and changing columns, reversing the dependency.
+			before := old.Clone()
+			changing := col.Clone()
+			changing.ID, changing.Offset = 2, 1
+			changing.Name, changing.State = name("changing"), model.StateWriteReorganization
+			changing.ChangeStateInfo = &model.ChangeStateInfo{DependencyColumnOffset: 0}
+			before.Columns = append(before.Columns, changing)
+			next.Columns[0].ID = 2
+			removing := col.Clone()
+			removing.Name, removing.State, removing.Offset = name("removing"), model.StateWriteOnly, 1
+			removing.ChangeStateInfo = &model.ChangeStateInfo{DependencyColumnOffset: 0}
+			next.Columns = append(next.Columns, removing)
+			check(t, before, next, nil)
+			next.Columns[0].SetType(mysql.TypeLong)
+			check(t, before, next, dbterror.ErrFKIncompatibleColumns)
+		})
 	}
 }

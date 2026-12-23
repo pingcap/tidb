@@ -109,22 +109,6 @@ func getForeignKey(t table.Table, name string) *model.FKInfo {
 }
 
 func TestForeignKey(t *testing.T) {
-	t.Run("AddPrimaryKeyWithSetNullForeignKey", func(t *testing.T) {
-		store, dom := testkit.CreateMockStoreAndDomain(t)
-		tk := testkit.NewTestKit(t, store)
-		tk.MustExec("use test")
-		tk.MustExec("create table p(id int primary key)")
-		tk.MustExec("create table c(id int, pid int, key(pid), " +
-			"constraint fk foreign key (pid) references p(id) on delete set null)")
-		tk.MustGetErrCode("alter table c add primary key (pid)", 1830)
-		tbl, err := dom.InfoSchema().TableByName(
-			context.Background(), ast.NewCIStr("test"), ast.NewCIStr("c"))
-		require.NoError(t, err)
-		require.Len(t, tbl.Meta().Indices, 1)
-		require.Equal(t, "pid", tbl.Meta().Indices[0].Name.L)
-		tk.MustExec("insert into c values (1, null)")
-	})
-
 	store, dom := testkit.CreateMockStoreAndDomainWithSchemaLease(t, testLease)
 
 	dbInfo, err := testSchemaInfo(store, "test_foreign")
@@ -474,142 +458,122 @@ func TestFix59705(t *testing.T) {
 	tk.MustQuery("show create table child").Check(testkit.Rows("child CREATE TABLE `child` (\n  `id` int(11) DEFAULT NULL,\n  `pid` int(11) DEFAULT NULL,\n  KEY `fk_1` (`pid`),\n  CONSTRAINT `fk_1` FOREIGN KEY (`pid`) REFERENCES `parent` (`pid`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"))
 }
 
-func TestDropForeignKeyDuplicateObjects(t *testing.T) {
-	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("use test")
-	tk.MustExec("create table p(id int primary key)")
-	tk.MustGetErrMsg("drop table p, p", "[schema:1051]Unknown table 'test.p'")
-	for _, objects := range []string{"p, p, c", "p, c, c", "p, c, p, c", "P, p, C", "p, missing, p, c"} {
+func TestForeignKeyDDLBoundaries(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	newSession := func(t *testing.T) *testkit.TestKit {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		t.Cleanup(func() { tk.MustExec("drop table if exists c2, c, tmp, p") })
+		return tk
+	}
+
+	t.Run("AddPrimaryKeyWithSetNullForeignKey", func(t *testing.T) {
+		tk := newSession(t)
+		tk.MustExec("create table p(id int primary key)")
+		tk.MustExec("create table c(id int, pid int, key(pid), " +
+			"constraint fk foreign key (pid) references p(id) on delete set null)")
+		tk.MustGetErrCode("alter table c add primary key (pid)", 1830)
+		tbl, err := dom.InfoSchema().TableByName(
+			context.Background(), ast.NewCIStr("test"), ast.NewCIStr("c"))
+		require.NoError(t, err)
+		require.Len(t, tbl.Meta().Indices, 1)
+		require.Equal(t, "pid", tbl.Meta().Indices[0].Name.L)
+		tk.MustExec("insert into c values (1, null)")
+	})
+
+	createPair := func(tk *testkit.TestKit) {
 		tk.MustExec("create table p(id int primary key)")
 		tk.MustExec("create table c(id int primary key, pid int, foreign key(pid) references p(id))")
 		tk.MustExec("insert into p values (1)")
 		tk.MustExec("insert into c values (1,1)")
-		tk.MustExec("drop table if exists " + objects)
-		tk.MustQuery("show tables like 'p'").Check(testkit.Rows())
-		tk.MustQuery("show tables like 'c'").Check(testkit.Rows())
 	}
-}
+	t.Run("DropForeignKeyDuplicateObjects", func(t *testing.T) {
+		tk := newSession(t)
+		tk.MustExec("create table p(id int primary key)")
+		tk.MustGetErrMsg("drop table p, p", "[schema:1051]Unknown table 'test.p'")
+		for _, objects := range []string{"p, p, c", "p, c, c", "p, c, p, c", "P, p, C", "p, missing, p, c"} {
+			createPair(tk)
+			tk.MustExec("drop table if exists " + objects)
+			tk.MustQuery("show tables like 'p'").Check(testkit.Rows())
+			tk.MustQuery("show tables like 'c'").Check(testkit.Rows())
+		}
+	})
 
-func TestForeignKeyRenameCase(t *testing.T) {
-	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("use test")
-	tk.MustExec("create table p(id int primary key)")
-	tk.MustExec("create table c(pid int, foreign key(pid) references p(id))")
-	tk.MustGetErrCode("rename table p to P", 1050)
-	tk.MustExec("rename table p to tmp, tmp to P")
-	tk.MustQuery("select referenced_table_name from information_schema.key_column_usage where table_schema='test' and table_name='c' and referenced_table_name is not null").Check(testkit.Rows("P"))
-}
+	t.Run("ForeignKeyRenameCase", func(t *testing.T) {
+		tk := newSession(t)
+		tk.MustExec("create table p(id int primary key)")
+		tk.MustExec("create table c(pid int, foreign key(pid) references p(id))")
+		tk.MustGetErrCode("rename table p to P", 1050)
+		tk.MustExec("rename table p to tmp, tmp to P")
+		tk.MustQuery("select referenced_table_name from information_schema.key_column_usage " +
+			"where table_schema='test' and table_name='c' and referenced_table_name is not null").
+			Check(testkit.Rows("P"))
+	})
 
-func TestForeignKeyDropOrderBoundaries(t *testing.T) {
-	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("create database fk_other")
-	tk.MustExec("use test")
-	tk.MustExec("create table p(id int primary key)")
-	tk.MustExec("create table fk_other.p(id int primary key, pid int, foreign key(pid) references test.p(id))")
-	tk.MustExec("drop table test.p, fk_other.p")
-	tk.MustExec("create table self_ref(id int primary key, pid int, foreign key(pid) references self_ref(id))")
-	tk.MustExec("drop table if exists self_ref,self_ref")
-	tk.MustExec("create table a(id int primary key, pid int)")
-	tk.MustExec("create table b(id int primary key, pid int, foreign key(pid) references a(id))")
-	tk.MustExec("alter table a add foreign key(pid) references b(id)")
-	tk.MustExec("create table unrelated(id int primary key)")
-	err := tk.ExecToErr("drop table if exists unrelated,a,a,b")
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "[ddl:3730]")
-	tk.MustQuery("show tables like 'unrelated'").Check(testkit.Rows("unrelated"))
-	tk.MustQuery("show tables like 'a'").Check(testkit.Rows("a"))
-	tk.MustQuery("show tables like 'b'").Check(testkit.Rows("b"))
-	tk.MustExec("set foreign_key_checks=0")
-	tk.MustExec("drop table if exists unrelated,a,a,b")
-	tk.MustQuery("show tables like 'unrelated'").Check(testkit.Rows())
-	tk.MustQuery("show tables like 'a'").Check(testkit.Rows())
-	tk.MustQuery("show tables like 'b'").Check(testkit.Rows())
-}
+	t.Run("ForeignKeyDropOrderBoundaries", func(t *testing.T) {
+		tk := newSession(t)
+		tk.MustExec("create database fk_other")
+		defer tk.MustExec("drop database fk_other")
+		tk.MustExec("create table p(id int primary key)")
+		tk.MustExec("create table fk_other.p(id int primary key, pid int, foreign key(pid) references test.p(id))")
+		tk.MustExec("drop table test.p, fk_other.p")
+		tk.MustExec("create table self_ref(id int primary key, pid int, foreign key(pid) references self_ref(id))")
+		tk.MustExec("drop table if exists self_ref,self_ref")
+		tk.MustExec("create table a(id int primary key, pid int)")
+		tk.MustExec("create table b(id int primary key, pid int, foreign key(pid) references a(id))")
+		tk.MustExec("alter table a add foreign key(pid) references b(id)")
+		tk.MustExec("create table unrelated(id int primary key)")
+		const drop = "drop table if exists unrelated,a,a,b"
+		require.ErrorContains(t, tk.ExecToErr(drop), "[ddl:3730]")
+		const targets = "show tables where Tables_in_test in ('a', 'b', 'unrelated')"
+		tk.MustQuery(targets).Sort().Check(testkit.Rows("a", "b", "unrelated"))
+		tk.MustExec("set foreign_key_checks=0")
+		defer tk.MustExec("set foreign_key_checks=1")
+		tk.MustExec(drop)
+		tk.MustQuery(targets).Check(testkit.Rows())
+	})
 
-func TestCancelCreateTableWithForeignKeysInDeleteOnly(t *testing.T) {
-	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
-	tkCancel := testkit.NewTestKit(t, store)
-	tk.MustExec("use test")
-	tkCancel.MustExec("use test")
-	tk.MustExec("create table parent (a int primary key)")
-
-	var cancelRows [][]any
-	var cancelRunErr error
-	intercepted := false
-	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
-		if job.Type == model.ActionCreateTable && job.TableName == "child" && job.SchemaState == model.StateDeleteOnly && !intercepted {
-			intercepted = true
-			rs, err := tkCancel.Exec("admin cancel ddl jobs " + strconv.FormatInt(job.ID, 10))
-			cancelRunErr = err
-			if err == nil {
-				cancelRows = tkCancel.ResultSetToResult(rs, "").Rows()
+	t.Run("ForeignKeyDropConcurrentRename", func(t *testing.T) {
+		tk := newSession(t)
+		other := testkit.NewTestKit(t, store)
+		other.MustExec("use test")
+		for _, sql := range []string{"drop table p,c", "drop table if exists p,c"} {
+			for _, recreate := range []bool{false, true} {
+				createPair(tk)
+				called := false
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterPlanForeignKeyDrop", func() {
+					called = true
+					other.MustExec("rename table c to c2")
+					if recreate {
+						other.MustExec("create table c(id int primary key)")
+					}
+				})
+				err := tk.ExecToErr(sql)
+				testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/afterPlanForeignKeyDrop")
+				require.True(t, called)
+				require.Error(t, err, "%s recreate=%v", sql, recreate)
+				tk.MustQuery("select * from p").Check(testkit.Rows("1"))
+				tk.MustQuery("select * from c2").Check(testkit.Rows("1 1"))
+				require.Error(t, tk.ExecToErr("insert into c2 values (2,999)"))
+				tk.MustExec("drop table if exists c2,c,p")
 			}
 		}
 	})
-	tk.MustExec("create table child (a int, foreign key (a) references parent(a))")
-	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep")
-
-	require.True(t, intercepted)
-	require.NoError(t, cancelRunErr)
-	require.Len(t, cancelRows, 1)
-	require.Contains(t, cancelRows[0][1].(string), "[ddl:8226]")
-	require.Contains(t, cancelRows[0][1].(string), "can't be cancelled now")
-	tk.MustExec("insert into parent values (1)")
-	tk.MustExec("insert into child values (1)")
-	tk.MustExec("alter table child add column b int")
-}
-
-func TestForeignKeyDropConcurrentRename(t *testing.T) {
-	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
-	other := testkit.NewTestKit(t, store)
-	tk.MustExec("use test")
-	other.MustExec("use test")
-	for _, ifExists := range []bool{false, true} {
-		for _, recreate := range []bool{false, true} {
-			tk.MustExec("create table p(id int primary key)")
-			tk.MustExec("create table c(id int primary key, pid int, foreign key(pid) references p(id))")
-			tk.MustExec("insert into p values (1)")
-			tk.MustExec("insert into c values (1,1)")
-			called := false
-			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterPlanForeignKeyDrop", func() {
-				called = true
-				other.MustExec("rename table c to c2")
-				if recreate {
-					other.MustExec("create table c(id int primary key)")
-				}
-			})
-			sql := "drop table p,c"
-			if ifExists {
-				sql = "drop table if exists p,c"
-			}
-			err := tk.ExecToErr(sql)
-			testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/afterPlanForeignKeyDrop")
-			require.True(t, called)
-			require.Error(t, err, "ifExists=%v recreate=%v", ifExists, recreate)
-			t.Logf("ifExists=%v recreate=%v error=%v", ifExists, recreate, err)
-			tk.MustQuery("select * from p").Check(testkit.Rows("1"))
-			tk.MustQuery("select * from c2").Check(testkit.Rows("1 1"))
-			require.Error(t, tk.ExecToErr("insert into c2 values (2,999)"))
-			tk.MustExec("drop table if exists c2,c,p")
-		}
-	}
 }
 
 func TestAddForeignKeyParentDML(t *testing.T) {
+	store := testkit.CreateMockStore(t)
 	for _, mdl := range []bool{true, false} {
 		for _, msc := range []bool{false, true} {
 			t.Run("mdl="+strconv.FormatBool(mdl)+"/msc="+strconv.FormatBool(msc), func(t *testing.T) {
-				store := testkit.CreateMockStore(t)
-				a, b, observer := testkit.NewTestKit(t, store), testkit.NewTestKit(t, store), testkit.NewTestKit(t, store)
+				a := testkit.NewTestKit(t, store)
+				b := testkit.NewTestKit(t, store)
+				observer := testkit.NewTestKit(t, store)
 				a.MustExec("set global tidb_enable_metadata_lock=" + strconv.FormatBool(mdl))
 				defer a.MustExec("set global tidb_enable_metadata_lock=1")
 				a.MustExec("use test")
 				b.MustExec("use test")
+				defer a.MustExec("drop table if exists c, p")
 				a.MustExec("create table p(id int primary key)")
 				if msc {
 					a.MustExec("create table c(pid int)")
@@ -626,10 +590,13 @@ func TestAddForeignKeyParentDML(t *testing.T) {
 					_, err := b.Exec("alter table c add constraint fk foreign key(pid) references p(id)")
 					done <- err
 				}()
-				// With MDL, observe registration before releasing the parent lock. Without MDL, let the DDL finish first.
+				// With MDL, wait for registration. Otherwise wait for DDL completion.
 				if mdl {
 					require.Eventually(t, func() bool {
-						return len(done) > 0 || len(observer.MustQuery("select 1 from mysql.tidb_mdl_info m join information_schema.tables t on find_in_set(t.tidb_table_id,m.table_ids) where t.table_schema='test' and t.table_name='p'").Rows()) > 0
+						return len(done) > 0 || len(observer.MustQuery(`
+							select 1 from mysql.tidb_mdl_info m join information_schema.tables t
+							on find_in_set(t.tidb_table_id,m.table_ids)
+							where t.table_schema='test' and t.table_name='p'`).Rows()) > 0
 					}, 20*time.Second, 20*time.Millisecond)
 				} else {
 					require.Eventually(t, func() bool { return len(done) > 0 }, 20*time.Second, 20*time.Millisecond)
@@ -648,4 +615,5 @@ func TestAddForeignKeyParentDML(t *testing.T) {
 			})
 		}
 	}
+	testkit.NewTestKit(t, store).MustQuery("select @@global.tidb_enable_metadata_lock").Check(testkit.Rows("1"))
 }

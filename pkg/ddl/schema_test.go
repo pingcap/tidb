@@ -1229,30 +1229,28 @@ func TestForeignKeyReadOnlyChild(t *testing.T) {
 	tk.MustExec("rename table rw.p to rw.q")
 	tk.MustExec("alter table rw.q change id k int")
 	check("q", "k")
-}
 
-func TestForeignKeyReadOnlyLateChild(t *testing.T) {
-	enableReadOnlyDDLFp(t)
-	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
-	other := testkit.NewTestKit(t, store)
-	tk.MustExec("use test")
-	tk.MustExec("create database ro")
-	tk.MustExec("create table p(id int unique)")
-	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeSubmitModifyColumnJob", func() {
-		other.MustExec("create table ro.c(pid int, foreign key(pid) references test.p(id))")
-		other.MustExec("alter database ro read only = 1")
+	t.Run("late child", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		other := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create database ro_late")
+		tk.MustExec("create table p_late(id int unique)")
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeSubmitModifyColumnJob", func() {
+			other.MustExec("create table ro_late.c(pid int, foreign key(pid) references test.p_late(id))")
+			other.MustExec("alter database ro_late read only = 1")
+		})
+		// Simulate a child created after the job's write targets were collected.
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.Type == model.ActionModifyColumn {
+				job.InvolvingSchemaInfo = nil
+			}
+		})
+		tk.MustGetErrCode("alter table p_late change id k int not null", errno.ErrSchemaInReadOnlyMode)
+		// Rollback must remove the temporary NULL write restriction.
+		tk.MustExec("insert into p_late(id) values (null)")
+		tk.MustQuery("select referenced_column_name from information_schema.key_column_usage " +
+			"where table_schema='ro_late' and table_name='c' and referenced_table_name is not null").
+			Check(testkit.Rows("id"))
 	})
-	// Simulate a child created after the job's write targets were collected.
-	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
-		if job.Type == model.ActionModifyColumn {
-			job.InvolvingSchemaInfo = nil
-		}
-	})
-	tk.MustGetErrCode("alter table p change id k int not null", errno.ErrSchemaInReadOnlyMode)
-	// Rollback must remove the temporary NULL write restriction.
-	tk.MustExec("insert into p(id) values (null)")
-	tk.MustQuery("select referenced_column_name from information_schema.key_column_usage " +
-		"where table_schema='ro' and table_name='c' and referenced_table_name is not null").
-		Check(testkit.Rows("id"))
 }
