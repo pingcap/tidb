@@ -1715,6 +1715,19 @@ impl TableCommon {
     }
 
 
+    /// Read the one physical record named by a global unique index entry.
+    pub fn stored_record_in_partition(
+        &self,
+        store: &dyn TableStorage,
+        physical_id: i64,
+        handle: &TableHandle,
+    ) -> Result<Option<(Key, Vec<u8>)>, KvTableError> {
+        if !self.record_physical_ids().contains(&physical_id) {
+            return Ok(None);
+        }
+        read_stored_record_one(store, physical_id, handle)
+    }
+
     /// The record key each of `handles` names, Go `EncodeRowKeyWithHandle(tID,
     /// handle)` with `tID` the routed partition (`planPhysIDs`) or the table.
     /// `None` when a partitioned table's handle is not routed to one
