@@ -256,12 +256,12 @@ fn select_with_runtime_stats_keeps_plan_identity_on_the_live_iterator() {
     source
         .push_result_with_runtime(
             prost::bytes::Bytes::new(),
-            ResponseRuntimeStats {
+            Box::new(ResponseRuntimeStats {
                 callee_address: "tikv-1".to_owned(),
                 request_rpc_stats_present: false,
                 backoff_sleep_ns: vec![("regionMiss".to_owned(), 9)],
-            ..ResponseRuntimeStats::default()
-        },
+                ..ResponseRuntimeStats::default()
+            }),
         )
         .unwrap();
     source.finish().unwrap();
@@ -602,7 +602,7 @@ fn analyze_raw_response(
     let response = TrackingResponse {
         subsets: VecDeque::from([QueryResultSubset {
             data: b"analyze payload!".to_vec().into(),
-            runtime: Some(ResponseRuntimeStats { scan_detail: Some(scan_detail), ..ResponseRuntimeStats::default() }),
+            runtime: Some(Box::new(ResponseRuntimeStats { scan_detail: Some(scan_detail), ..ResponseRuntimeStats::default() })),
         }]),
         closed: Arc::default(),
         limiter_wait: tidb_kv::LimiterWaitStats::default(),

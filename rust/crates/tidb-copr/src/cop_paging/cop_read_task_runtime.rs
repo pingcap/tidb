@@ -138,7 +138,7 @@ fn collect_cop_runtime_stats_from_parts(
     exec_details: Option<&tidb_proto::kvrpcpb::ExecDetails>,
     is_cache_hit: bool,
     callee_address: &str,
-) -> tidb_kv::ResponseRuntimeStats {
+) -> Box<tidb_kv::ResponseRuntimeStats> {
     let mut scan = tikv_client::util::ScanDetail::default();
     let mut time = tikv_client::util::TimeDetail::default();
     let mut read_pool_task_details = None;
@@ -162,7 +162,7 @@ fn collect_cop_runtime_stats_from_parts(
             scan.total_keys = write.total;
         }
     }
-    tidb_kv::ResponseRuntimeStats {
+    Box::new(tidb_kv::ResponseRuntimeStats {
         callee_address: callee_address.to_owned(),
         scan_detail: Some(scan),
         time_detail: time,
@@ -171,7 +171,7 @@ fn collect_cop_runtime_stats_from_parts(
         // a hit the cache restores (an unrestorable one fails the task).
         copr_cache_hit: is_cache_hit,
         ..tidb_kv::ResponseRuntimeStats::default()
-    }
+    })
 }
 
 impl CopReadTaskResponse {
@@ -268,7 +268,7 @@ impl CopReadTaskResponse {
     /// deprecated `ExecDetails` contributes its time detail and the write
     /// column family's scan counts.
     #[must_use]
-    pub fn collect_cop_runtime_stats(&self, callee_address: &str) -> tidb_kv::ResponseRuntimeStats {
+    pub fn collect_cop_runtime_stats(&self, callee_address: &str) -> Box<tidb_kv::ResponseRuntimeStats> {
         collect_cop_runtime_stats_from_parts(
             self.response.exec_details_v2.as_deref(),
             self.response.exec_details.as_ref(),
@@ -853,7 +853,7 @@ impl CopReadTaskRuntime {
         attempt_id: u64,
         response: impl Into<CopReadTaskResponse>,
         process_time_nanos: Option<i64>,
-        runtime: Option<tidb_kv::ResponseRuntimeStats>,
+        runtime: Option<Box<tidb_kv::ResponseRuntimeStats>>,
         now: Duration,
     ) -> Result<CopReadAcceptedResponse, CopReadTaskError> {
         let (prepared, lookup, logical_task_index) = {

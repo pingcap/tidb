@@ -634,13 +634,13 @@ impl TiDbMemCopResponse {
         Ok((
             tidb_kv::QueryResultSubset {
                 data: response.data.into(),
-                runtime: Some(tidb_kv::ResponseRuntimeStats {
+                runtime: Some(Box::new(tidb_kv::ResponseRuntimeStats {
                     callee_address: address.to_owned(),
                     request_rpc_stats_present: req_stats.rpc_type_count() > 0,
                     resp_time: cost_time,
                     req_stats: Some(tidb_kv::RequestStatsSample(req_stats)),
                     ..Default::default()
-                }),
+                })),
             },
             mem_size,
         ))
