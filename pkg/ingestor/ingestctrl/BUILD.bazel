@@ -12,6 +12,8 @@ go_library(
         "engine_mgr.go",
         "engine_progress.go",
         "engine_properties.go",
+        "engine_sst.go",
+        "engine_writer.go",
         "iterator.go",
         "job_worker.go",
         "local.go",

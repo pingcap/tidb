@@ -531,7 +531,7 @@ func generateOtherIndexMerge(ds *logicalop.DataSource, regularPathCount int, ind
 			fixcontrol.Fix52869,
 			true,
 		)
-		ds.SCtx().GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix52869)
+		ds.SCtx().GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix52869, "ON")
 		if !skipRangeScanCheck {
 			for i := 1; i < len(ds.PossibleAccessPaths); i++ {
 				if len(ds.PossibleAccessPaths[i].AccessConds) != 0 {
@@ -1056,7 +1056,7 @@ func buildPartialPath4MVIndex(
 	if err := detachCondAndBuildRangeForPath(sctx, partialPath, accessFilters, histColl, partialPath.Index); err != nil {
 		return nil, false, err
 	}
-	if len(partialPath.AccessConds) != len(accessFilters) || len(partialPath.TableFilters) > 0 {
+	if len(partialPath.TableFilters) > 0 {
 		// not all filters are used in this case.
 		return nil, false, nil
 	}

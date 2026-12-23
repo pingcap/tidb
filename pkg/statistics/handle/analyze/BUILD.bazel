@@ -6,8 +6,14 @@ go_library(
     importpath = "github.com/pingcap/tidb/pkg/statistics/handle/analyze",
     visibility = ["//visibility:public"],
     deps = [
+        "//pkg/infoschema",
         "//pkg/statistics",
+        "//pkg/statistics/handle/autoanalyze",
+        "//pkg/statistics/handle/globalstats",
+        "//pkg/statistics/handle/lockstats",
+        "//pkg/statistics/handle/storage",
         "//pkg/statistics/handle/types",
+        "//pkg/statistics/handle/usage",
         "//pkg/statistics/handle/util",
     ],
 )
