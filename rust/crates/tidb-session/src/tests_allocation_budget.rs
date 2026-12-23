@@ -741,9 +741,14 @@ fn sysbench_statement_shapes_cost_on_a_goroutine() {
             (first..first + 100).map(|id| format!("({id}, {}, '{:0>119}', '{:0>59}')", id * 7 % ROWS, id, id)).collect();
         session.run(&format!("insert into sbtest1 values {}", values.join(","))).unwrap();
     }
+    // Several regions, as a loaded store has: a lookup's reads go to several
+    // coprocessor workers.
+    session.run("create table sbtest2 like sbtest1").unwrap();
+    session.run("insert into sbtest2 select * from sbtest1").unwrap();
+    session.run("split table sbtest2 by (250), (500), (750)").unwrap();
     let loops: usize = std::env::var("STMT_LOOPS").ok().and_then(|loops| loops.parse().ok()).unwrap_or(20_000);
-    let random_points = format!("select id, k, c, pad from sbtest1 where k in ({})", ["?"; 10].join(", "));
-    let random_ranges = format!("select count(k) from sbtest1 where {}", ["k between ? and ?"; 10].join(" or "));
+    let random_points = format!("select id, k, c, pad from sbtest2 where k in ({})", ["?"; 10].join(", "));
+    let random_ranges = format!("select count(k) from sbtest2 where {}", ["k between ? and ?"; 10].join(" or "));
     let shapes: [(&str, &str); 11] = [
         ("point", "select c from sbtest1 where id = ?"),
         ("simple_range", "select c from sbtest1 where id between ? and ?"),
