@@ -8602,19 +8602,17 @@ pub(crate) fn eval_subquery_first_row(
 /// executors consume this same physical child to obtain both the row values
 /// and the handle columns used by the write. Runtime counters are collected
 /// only for EXPLAIN ANALYZE; ordinary and cached execution use the identical
-/// builder without the metering wrappers.
+/// builder without the metering wrappers. The caller prepared the plan with
+/// its DML root.
 pub(crate) fn execute_dml_source(
-    physical: &mut PhysicalPlan,
+    physical: &PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     dml: Option<&DmlExec>,
     charge_chunks: bool,
     visit: impl FnMut(Vec<tidb_datatype::Datum>) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
-    prepare_execution_plan(physical, catalog, ctx)?;
-    let mut state = BuildState::default();
-    let root = build_with_state(physical, catalog, ctx, &mut state)?;
-    crate::notify_before_executor_first_run(ctx)?;
+    let root = build_prepared_dml_source(physical, catalog, ctx)?;
     let field_types = root.ret_field_types().to_vec();
     super::visit_executor_row_chunks(
         root,
@@ -8645,9 +8643,7 @@ pub(crate) fn execute_dml_source_writing(
         tidb_chunk::row::Row<'_>,
     ) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
-    let mut state = BuildState::default();
-    let root = build_with_state(physical, catalog, ctx, &mut state)?;
-    crate::notify_before_executor_first_run(ctx)?;
+    let root = build_prepared_dml_source(physical, catalog, ctx)?;
     let field_types = root.ret_field_types().to_vec();
     super::visit_executor_rows_writing(
         root,
@@ -8668,6 +8664,16 @@ pub(crate) fn build_dml_source(
     ctx: &crate::StmtContext,
 ) -> Result<Box<dyn Executor>, DriverError> {
     prepare_execution_plan(physical, catalog, ctx)?;
+    build_prepared_dml_source(physical, catalog, ctx)
+}
+
+/// [`build_dml_source`] of a plan [`prepare_execution_plan`] already
+/// prepared (with the DML root above it).
+pub(crate) fn build_prepared_dml_source(
+    physical: &PhysicalPlan,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+) -> Result<Box<dyn Executor>, DriverError> {
     let mut state = BuildState::default();
     let root = build_with_state(physical, catalog, ctx, &mut state)?;
     crate::notify_before_executor_first_run(ctx)?;

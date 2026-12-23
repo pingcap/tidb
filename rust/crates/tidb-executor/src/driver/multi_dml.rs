@@ -616,7 +616,7 @@ pub(crate) fn run_multi_delete(
     delete: &tidb_ast::DeleteStmt,
     catalog: &mut SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
-    physical_plan: Option<&mut tidb_planner_core_operator_physicalop::PhysicalPlan>,
+    physical_plan: Option<&tidb_planner_core_operator_physicalop::PhysicalPlan>,
     tables: &[tidb_planner_core_operator_physicalop::DeleteTablePos],
     fk_triggers: &[tidb_planner_core_operator_physicalop::FkTriggerNode],
     dml: &super::physical_builder::DmlExec,
@@ -817,7 +817,7 @@ fn delete_source_splitter<'a>(
 /// the executor's tracker while it is read.
 fn visit_delete_source_rows(
     tables: &[tidb_planner_core_operator_physicalop::DeleteTablePos],
-    plan: &mut tidb_planner_core_operator_physicalop::PhysicalPlan,
+    plan: &tidb_planner_core_operator_physicalop::PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     dml: &super::physical_builder::DmlExec,

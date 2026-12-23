@@ -1133,7 +1133,7 @@ pub fn explain_insert_stmt(
 /// committed it (`IsExplainAnalyzeDML`).
 pub struct AnalyzedWrite {
     ctx: crate::StmtContext,
-    physical: PhysicalPlan,
+    physical: std::sync::Arc<PhysicalPlan>,
     catalog: SessionExtendedInfoSchema,
     format: ExplainFormat,
     /// Go `SessionVars.MapScalarSubQ`: what the write's read evaluated.
@@ -1191,8 +1191,9 @@ pub fn explain_analyze_insert_stmt(
 ) -> Result<AnalyzedWrite, DriverError> {
     let analyzed = explain_analyze_context(ctx);
     let ctx = &analyzed;
-    let (mut physical, planned) =
+    let (physical, planned) =
         crate::driver::build_insert_plan(insert, catalog, current_db, ctx, false)?;
+    let mut physical = std::sync::Arc::new(physical);
     let scalar_subqueries = planned.scalar_subqueries.clone();
     // The executor consumes the expressions this builder already planned.
     run_insert_stmt_with_physical_and_visits(
@@ -1295,7 +1296,7 @@ pub fn explain_analyze_update_stmt(
 ) -> Result<AnalyzedWrite, DriverError> {
     let analyzed = explain_analyze_context(ctx);
     let ctx = &analyzed;
-    let (mut physical, scalar_subqueries) = match crate::driver::multi_dml_explain_plan(&crate::driver::planner_bridge::driver_hooks(catalog), crate::driver::MultiDmlRef::Update(update),
+    let (physical, scalar_subqueries) = match crate::driver::multi_dml_explain_plan(&crate::driver::planner_bridge::driver_hooks(catalog), crate::driver::MultiDmlRef::Update(update),
         catalog,
         current_db,
         ctx,
@@ -1315,6 +1316,7 @@ pub fn explain_analyze_update_stmt(
             )?
         }
     };
+    let mut physical = std::sync::Arc::new(physical);
     // The writes add their affected rows to the statement (Go `AddAffectedRows`).
     run_update_stmt_with_physical(
         update,
@@ -1344,7 +1346,7 @@ pub fn explain_analyze_delete_stmt(
 ) -> Result<AnalyzedWrite, DriverError> {
     let analyzed = explain_analyze_context(ctx);
     let ctx = &analyzed;
-    let (mut physical, scalar_subqueries) = match crate::driver::multi_dml_explain_plan(&crate::driver::planner_bridge::driver_hooks(catalog), crate::driver::MultiDmlRef::Delete(delete),
+    let (physical, scalar_subqueries) = match crate::driver::multi_dml_explain_plan(&crate::driver::planner_bridge::driver_hooks(catalog), crate::driver::MultiDmlRef::Delete(delete),
         catalog,
         current_db,
         ctx,
@@ -1364,6 +1366,7 @@ pub fn explain_analyze_delete_stmt(
             )?
         }
     };
+    let mut physical = std::sync::Arc::new(physical);
     // The writes add their affected rows to the statement (Go `AddAffectedRows`).
     run_delete_stmt_with_physical(
         delete,

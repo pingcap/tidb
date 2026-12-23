@@ -281,8 +281,8 @@ pub(crate) enum ExecStmt {
 
 enum CompiledDmlPlan {
     Insert(tidb_executor::driver::CompiledInsert),
-    Update(tidb_planner_core_operator_physicalop::PhysicalPlan),
-    Delete(tidb_planner_core_operator_physicalop::PhysicalPlan),
+    Update(std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>),
+    Delete(std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>),
 }
 
 /// An INSERT, UPDATE or DELETE: the statements the funnel compiles to a
@@ -2799,8 +2799,7 @@ impl Session {
                 }
                 match &**dml {
                     DmlStmt::Insert(insert) => {
-                        let mut physical_plan = cached_dml_plan(dml_plan, "Insert")?
-                            .map(tidb_planner_core_operator_physicalop::PhysicalPlan::make_unique);
+                        let mut physical_plan = cached_dml_plan(dml_plan, "Insert")?;
                         let current_db = self.statement_db();
                         let ctx = self.reset_insert_stmt_ctx(insert, &stmt);
                         let ctx = self.with_plan_privilege_check(ctx, &stmt)?;
@@ -2854,110 +2853,52 @@ impl Session {
                         Ok(StmtOutput::Affected(affected))
                     }
                     DmlStmt::Update(update) => {
-                        let physical_plan = cached_dml_plan(dml_plan, "Update")?;
+                        let mut physical_plan = cached_dml_plan(dml_plan, "Update")?;
                         let current_db = self.statement_db();
                         let ctx = self.reset_update_stmt_ctx(update, &stmt);
                         let ctx = self.with_plan_privilege_check(ctx, &stmt)?;
                         // The statement's cached plan (a statement without one
-                        // compiled above, `compile_dml`).
-                        let mut physical_plan = physical_plan;
-                        let output = match &update.kind {
-                            tidb_ast::UpdateKind::Single(_) => {
-                                self.retrieving_memory_tables(&ctx, |session| {
-                                    session.with_staged_catalog(|catalog| {
-                                        // Bound AST, not SQL text: the text still
-                                        // carries the markers the binary protocol
-                                        // already replaced. See the INSERT arm.
-                                        Ok(StmtOutput::Affected(match physical_plan.as_deref_mut() {
-                                            Some(plan) => tidb_executor::run_update_stmt_with_shared_physical(
-                                                update,
-                                                catalog,
-                                                &current_db,
-                                                &ctx,
-                                                plan,
-                                            )?,
-                                            None => tidb_executor::run_update_stmt_with_physical(
-                                                update,
-                                                catalog,
-                                                &current_db,
-                                                &ctx,
-                                                None,
-                                            )?,
-                                        }))
-                                    })
-                                })
-                            }
-                            tidb_ast::UpdateKind::Multi { .. } => {
-                                self.retrieving_memory_tables(&ctx, |session| {
-                                    session.with_staged_catalog(|catalog| {
-                                        Ok(StmtOutput::Affected(match physical_plan.as_deref_mut() {
-                                            Some(plan) => tidb_executor::run_update_stmt_with_shared_physical(
-                                                update,
-                                                catalog,
-                                                &current_db,
-                                                &ctx,
-                                                plan,
-                                            )?,
-                                            None => tidb_executor::run_update_stmt_with_physical(
-                                                update,
-                                                catalog,
-                                                &current_db,
-                                                &ctx,
-                                                None,
-                                            )?,
-                                        }))
-                                    })
-                                })
-                            }
-                        };
+                        // compiled above, `compile_dml`), over the bound AST:
+                        // the SQL text still carries the markers the binary
+                        // protocol already replaced. See the INSERT arm.
+                        let output = self.retrieving_memory_tables(&ctx, |session| {
+                            session.with_staged_catalog(|catalog| {
+                                tidb_executor::run_update_stmt_with_physical(
+                                    update,
+                                    catalog,
+                                    &current_db,
+                                    &ctx,
+                                    physical_plan.as_deref_mut(),
+                                )
+                                .map(StmtOutput::Affected)
+                            })
+                        });
                         self.drain_eval_warnings(&ctx);
                         self.statement_message = ctx.message();
                         // Go `ExecStmt.Exec`: `RedactExecError`.
                         output.map_err(|error| tidb_executor::adapter::redact_exec_error(&ctx, error))
                     }
                     DmlStmt::Delete(delete) => {
-                        let physical_plan = cached_dml_plan(dml_plan, "Delete")?
-                            .map(tidb_planner_core_operator_physicalop::PhysicalPlan::make_unique);
+                        let mut physical_plan = cached_dml_plan(dml_plan, "Delete")?;
                         let current_db = self.statement_db();
                         let ctx = self.reset_delete_stmt_ctx(delete, &stmt);
                         let ctx = self.with_plan_privilege_check(ctx, &stmt)?;
                         // The statement's cached plan (a statement without one
-                        // compiled above, `compile_dml`).
-                        let mut physical_plan = physical_plan;
-                        let output = match &delete.kind {
-                            tidb_ast::DeleteKind::Single(_) => {
-                                self.retrieving_memory_tables(&ctx, |session| {
-                                    session.with_staged_catalog(|catalog| {
-                                        // Bound AST, not SQL text -- see the
-                                        // UPDATE arm.
-                                        Ok(StmtOutput::Affected(
-                                            tidb_executor::run_delete_stmt_with_physical(
-                                                delete,
-                                                catalog,
-                                                &current_db,
-                                                &ctx,
-                                                physical_plan.as_deref_mut(),
-                                            )?,
-                                        ))
-                                    })
-                                })
-                            }
-                            tidb_ast::DeleteKind::Multi { .. } => {
-                                self.retrieving_memory_tables(&ctx, |session| {
-                                    session.with_staged_catalog(|catalog| {
-                                        Ok(StmtOutput::Affected(
-                                            tidb_executor::run_delete_stmt_with_physical(
-                                                delete,
-                                                catalog,
-                                                &current_db,
-                                                &ctx,
-                                                physical_plan.as_deref_mut(),
-                                            )?,
-                                        ))
-                                    })
-                                })
-                            }
-                        };
+                        // compiled above, `compile_dml`), over the bound AST:
+                        // the SQL text still carries the markers the binary
+                        // protocol already replaced. See the INSERT arm.
+                        let output = self.retrieving_memory_tables(&ctx, |session| {
+                            session.with_staged_catalog(|catalog| {
+                                tidb_executor::run_delete_stmt_with_physical(
+                                    delete,
+                                    catalog,
+                                    &current_db,
+                                    &ctx,
+                                    physical_plan.as_deref_mut(),
+                                )
+                                .map(StmtOutput::Affected)
+                            })
+                        });
                         self.drain_eval_warnings(&ctx);
                         // Go's info is the statement context's message, which
                         // a DELETE's foreign-key cascade `UPDATE` sets
