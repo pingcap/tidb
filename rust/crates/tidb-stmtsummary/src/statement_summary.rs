@@ -873,6 +873,28 @@ pub fn new_stmt_summary_stats(sei: &StmtExecInfo) -> Option<StmtSummaryStats> {
 }
 
 impl StmtSummaryStats {
+    /// Adds the statistics of `later` statements: the result is what adding
+    /// each of them here gives.
+    pub fn absorb(&mut self, later: &Self) {
+        crate::evicted::add_stats(self, later);
+        // What Go's `addInfo` leaves out of an evicted summary.
+        self.sum_cop_process_time += later.sum_cop_process_time;
+        self.sum_cop_wait_time += later.sum_cop_wait_time;
+        self.sum_result_rows += later.sum_result_rows;
+        self.max_result_rows = self.max_result_rows.max(later.max_result_rows);
+        self.min_result_rows = self.min_result_rows.min(later.min_result_rows);
+        self.network.merge(Some(&later.network));
+        self.plan_cache_unqualified_count += later.plan_cache_unqualified_count;
+        // The latest statement's.
+        if !later.last_plan_cache_unqualified.is_empty() {
+            self.last_plan_cache_unqualified.clone_from(&later.last_plan_cache_unqualified);
+        }
+        self.plan_in_cache = later.plan_in_cache;
+        self.plan_in_binding = later.plan_in_binding;
+        self.storage_kv = later.storage_kv;
+        self.storage_mpp = later.storage_mpp;
+    }
+
     /// Go `(*stmtSummaryStats).add`.
     pub fn add(&mut self, sei: &StmtExecInfo, warning_count: i64, affected_rows: u64) {
         self.add_fast(&StmtExecFastUpdate {
@@ -1244,8 +1266,12 @@ pub struct StmtSummaryByDigest {
     lru_stamp: u64,
     /// Whether a hit since the last promotion queued this digest.
     lru_queued: bool,
-    /// Go `cumulative`.
-    pub cumulative: StmtSummaryStats,
+    /// The part of Go `cumulative` the current interval's element (the last
+    /// of [`Self::history`]) does not hold: the statements of the intervals
+    /// before it, trimmed ones included. Go adds every statement to both;
+    /// here it is added to the element alone, and [`Self::cumulative`] puts
+    /// the two together for a reader.
+    finished: Option<Box<StmtSummaryStats>>,
     /// Go `history`: each element is a summary in one interval.
     pub history: VecDeque<Arc<Mutex<StmtSummaryByDigestElement>>>,
     /// Go `schemaName`.
@@ -1274,7 +1300,7 @@ impl StmtSummaryByDigest {
     ///
     /// Go initializes the summary even when encoded-plan generation fails; the
     /// fallback marker is produced by [`new_stmt_summary_stats`].
-    fn init(&mut self, sei: &StmtExecInfo) -> bool {
+    fn init(&mut self, sei: &StmtExecInfo) {
         // Use "," to separate table names to support FIND_IN_SET.
         let mut buffer = String::new();
         for value in &sei.stmt_ctx.tables {
@@ -1292,11 +1318,7 @@ impl StmtSummaryByDigest {
         }
         let table_names = buffer;
 
-        let Some(cumulative) = new_stmt_summary_stats(sei) else {
-            return false;
-        };
-        self.cumulative = cumulative;
-
+        self.finished = None;
         let mut plan_digest = sei.plan_digest.to_string();
         if plan_digest.is_empty() {
             // It comes here only when the plan is 'Point_Get'.
@@ -1315,7 +1337,23 @@ impl StmtSummaryByDigest {
         let (binding_sql, binding_digest) = sei.lazy_info.binding_sql_and_digest();
         self.binding_sql = binding_sql;
         self.binding_digest = binding_digest;
-        true
+    }
+
+    /// Go `cumulative`: every statement of the digest since it was first
+    /// seen.
+    #[must_use]
+    pub fn cumulative(&self) -> StmtSummaryStats {
+        let current = self.history.back().map(|element| element.lock().unwrap());
+        match (&self.finished, current) {
+            (Some(finished), Some(current)) => {
+                let mut all = StmtSummaryStats::clone(finished);
+                all.absorb(&current.stats);
+                all
+            }
+            (Some(finished), None) => StmtSummaryStats::clone(finished),
+            (None, Some(current)) => current.stats.clone(),
+            (None, None) => StmtSummaryStats::default(),
+        }
     }
 
     /// Go `(*stmtSummaryByDigest).add`.
@@ -1333,10 +1371,9 @@ impl StmtSummaryByDigest {
         let warning_count = i64::from(sei.stmt_ctx.warning_count());
         let affected_rows = sei.stmt_ctx.affected_rows();
 
-        if !self.initialized && !self.init(sei) {
-            return;
+        if !self.initialized {
+            self.init(sei);
         }
-        self.cumulative.add(sei, warning_count, affected_rows);
 
         // The last element is locked once: it takes this statement when its
         // interval is current, and expires to the history otherwise. Go adds
@@ -1353,6 +1390,10 @@ impl StmtSummaryByDigest {
             }
             // The last element expires to the history.
             last.on_expire(interval_seconds);
+            match &mut self.finished {
+                Some(finished) => finished.absorb(&last.stats),
+                None => self.finished = Some(Box::new(last.stats.clone())),
+            }
         }
         // If the element is new created, `ssElement.add(sei)` should be
         // done inside the lock of `ssbd`.
@@ -1401,7 +1442,6 @@ impl StmtSummaryByDigest {
         element.add_fast(fast, interval_seconds);
         drop(element);
         self.is_internal = self.is_internal && fast.is_internal;
-        self.cumulative.add_fast(fast);
         self.trim_history(history_size);
         true
     }
@@ -2254,13 +2294,13 @@ mod fast_update_tests {
         assert_eq!(inner.summary_map.size(), 1);
         let entry = inner.summary_map.values().into_iter().next().unwrap();
         let guard = entry.lock().unwrap();
-        assert_eq!(guard.cumulative.exec_count, 2);
-        assert_eq!(guard.cumulative.sum_latency, Duration::from_millis(10));
-        assert_eq!(guard.cumulative.max_latency, Duration::from_millis(7));
-        assert_eq!(guard.cumulative.min_latency, Duration::from_millis(3));
-        assert_eq!(guard.cumulative.sum_result_rows, 3);
-        assert_eq!(guard.cumulative.plan_cache_hits, 2);
-        assert!(guard.cumulative.auth_users.contains("root"));
+        assert_eq!(guard.cumulative().exec_count, 2);
+        assert_eq!(guard.cumulative().sum_latency, Duration::from_millis(10));
+        assert_eq!(guard.cumulative().max_latency, Duration::from_millis(7));
+        assert_eq!(guard.cumulative().min_latency, Duration::from_millis(3));
+        assert_eq!(guard.cumulative().sum_result_rows, 3);
+        assert_eq!(guard.cumulative().plan_cache_hits, 2);
+        assert!(guard.cumulative().auth_users.contains("root"));
     }
 
     fn fast_of<'a>(info: &'a StmtExecInfo<'_>) -> StmtExecFastUpdate<'a> {
@@ -2353,6 +2393,55 @@ mod fast_update_tests {
         map.summary_map_values().iter().map(|entry| entry.lock().unwrap().digest.clone()).collect()
     }
 
+    /// Go adds each statement to `cumulative` and to its interval's element.
+    /// Here `cumulative` is put together from the intervals: over three of
+    /// them, the first two trimmed from the history, it is the statistics
+    /// that took every statement.
+    #[test]
+    fn cumulative_is_every_statement_of_every_interval() {
+        let mut digest = StmtSummaryByDigest::default();
+        let mut expected: Option<StmtSummaryStats> = None;
+        for (nth, begin_time) in [(0_i64, 100), (1, 100), (2, 200), (3, 200), (4, 300), (5, 300)] {
+            let mut info = digest_info("aaaa");
+            // Neither rising nor falling: the extremes are in the middle
+            // intervals as well as in the current one.
+            let size = [40_u64, 10, 90, 5, 30, 20][nth as usize];
+            info.user = format!("user{}", nth % 4).into();
+            info.succeed = nth % 2 == 0;
+            info.start_time = DateTime::<Utc>::from_timestamp_nanos(1_000 + size as i64);
+            info.total_latency = Duration::from_nanos(size);
+            info.parse_latency = Duration::from_nanos(size + 1);
+            info.compile_latency = Duration::from_nanos(size + 2);
+            info.mem_max = size as i64 + 3;
+            info.disk_max = size as i64 + 4;
+            info.mem_arbitration = size as f64;
+            info.result_rows = size as i64 + 5;
+            info.exec_retry_count = size;
+            info.exec_retry_time = Duration::from_nanos(size + 6);
+            info.write_sql_resp_duration = Duration::from_nanos(size + 7);
+            // Whole numbers: a sum of fractions depends, in its last digit,
+            // on the order of the additions.
+            info.ru_detail =
+                Some(Arc::new(RuDetails::new_with(size as f64, size as f64 + 8.0, Duration::from_nanos(size + 9))));
+            info.plan_in_cache = nth % 3 == 0;
+            info.plan_in_binding = nth % 3 == 1;
+            info.plan_cache_unqualified = if nth == 3 { "reason".into() } else { "".into() };
+            info.stmt_ctx.is_tiflash.store(nth % 2 == 1, Ordering::SeqCst);
+            if let Some(cop_tasks) = info.cop_tasks.as_mut() {
+                cop_tasks.max_process_time = Duration::from_nanos(size);
+                cop_tasks.max_process_address = format!("process{nth}");
+                cop_tasks.max_wait_time = Duration::from_nanos(size);
+                cop_tasks.max_wait_address = format!("wait{nth}");
+            }
+            expected
+                .get_or_insert_with(|| new_stmt_summary_stats(&info).unwrap())
+                .add(&info, i64::from(info.stmt_ctx.warning_count()), info.stmt_ctx.affected_rows());
+            digest.add(&info, begin_time, 100, 1);
+            assert_eq!(Some(digest.cumulative()), expected, "after statement {nth}");
+        }
+        assert_eq!(digest.history.len(), 1, "the first two intervals are trimmed");
+    }
+
     /// Hits under the shared lock are promoted in the order they happened,
     /// by each digest's latest hit (a digest hit twice counts at its second
     /// hit): the listing and the eviction are Go's LRU, as if every hit had
@@ -2416,7 +2505,7 @@ mod fast_update_tests {
         });
         for entry in map.summary_map_values() {
             let digest = entry.lock().unwrap();
-            assert_eq!(digest.cumulative.exec_count, 1 + 16 * 500 / 4, "{}", digest.digest);
+            assert_eq!(digest.cumulative().exec_count, 1 + 16 * 500 / 4, "{}", digest.digest);
         }
     }
 
@@ -2475,7 +2564,7 @@ mod fast_update_tests {
         });
         for entry in map.summary_map_values() {
             let digest = entry.lock().unwrap();
-            assert_eq!(digest.cumulative.exec_count, 1 + 16 * 500 / 4, "{}", digest.digest);
+            assert_eq!(digest.cumulative().exec_count, 1 + 16 * 500 / 4, "{}", digest.digest);
             let element = digest.history.back().unwrap().lock().unwrap();
             assert_eq!(element.stats.exec_count, 1 + 16 * 500 / 4, "{}", digest.digest);
         }
