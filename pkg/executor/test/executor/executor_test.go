@@ -1801,6 +1801,7 @@ func TestHistoryReadInTxn(t *testing.T) {
 				require.Equal(t, 1, len(rows))
 				require.Equal(t, int64(1), rows[0].GetInt64(0))
 				require.Equal(t, int64(11), rows[0].GetInt64(1))
+				tk.MustQuery("select @@tidb_snapshot = @a").Check(testkit.Rows("1"))
 				tk.MustQuery("select * from his_t0 where id=1").Check(testkit.Rows("1 10"))
 				tk.MustQuery("show tables like 'his_%'").Check(testkit.Rows("his_t0"))
 

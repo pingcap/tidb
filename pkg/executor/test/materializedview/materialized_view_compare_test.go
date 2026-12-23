@@ -241,7 +241,12 @@ func testCompareMaterializedViewSnapshotRestored(t *testing.T) {
 	tk.MustExec("create materialized view mv_compare_restore (a, cnt) as select a, count(*) from t_compare_restore group by a")
 	ts := nextCompareTimestamp(t, tk)
 
-	tk.MustQuery(fmt.Sprintf("compare materialized view mv_compare_restore as of timestamp '%s'", ts)).Rows()
+	compareSQL := fmt.Sprintf("compare materialized view mv_compare_restore as of timestamp '%s'", ts)
+	tk.MustQuery(compareSQL).Rows()
+
+	// SET updates the cached snapshot before checking the GC safe point.
+	mustSetMockGCSafePoint(t, tk, time.Now().Add(time.Hour))
+	require.ErrorContains(t, tk.QueryToErr(compareSQL), "snapshot is older than GC safe point")
 
 	// Hold each session until the end so we check distinct borrowers.
 	pool := dom.SysSessionPool()

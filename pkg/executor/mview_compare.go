@@ -41,7 +41,6 @@ import (
 	mvmerge "github.com/pingcap/tidb/pkg/planner/mview"
 	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
-	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/sessiontxn/staleread"
 	"github.com/pingcap/tidb/pkg/table"
@@ -85,7 +84,7 @@ type compareMaterializedViewRecordSetExec struct {
 	exec.BaseExecutor
 
 	recordSet sqlexec.RecordSet
-	release   func() error
+	release   func()
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -334,7 +333,7 @@ func (e *CompareMaterializedViewExec) readCompareMaterializedViewLastSuccessRead
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = cleanup() }()
+	defer cleanup()
 
 	refreshInfo, err := readRefreshInfoSnapshot(ctx, sctx.GetSQLExecutor(), mviewID)
 	if err != nil {
@@ -359,7 +358,7 @@ func (e *CompareMaterializedViewExec) openCompareMaterializedViewQueryExec(
 	mviewInfo *model.MaterializedViewInfo,
 	sql string,
 ) (exec.Executor, error) {
-	sctx, cleanup, err := e.openCompareMaterializedViewSnapshotSession(ctx, snapshotTS)
+	sctx, cleanupSnapshot, err := e.openCompareMaterializedViewSnapshotSession(ctx, snapshotTS)
 	if err != nil {
 		return nil, err
 	}
@@ -367,28 +366,27 @@ func (e *CompareMaterializedViewExec) openCompareMaterializedViewQueryExec(
 	restoreDefinitionSession, err := ddl.InitMViewSession(sessVars, mviewInfo,
 		sessVars.CurrentDB, sessVars.ResourceGroupName)
 	if err != nil {
-		_ = cleanup()
+		cleanupSnapshot()
 		return nil, err
 	}
-	snapshotCleanup := cleanup
-	cleanup = func() error {
+	cleanup := func() {
 		restoreDefinitionSession()
-		return snapshotCleanup()
+		cleanupSnapshot()
 	}
 
 	rs, err := sctx.GetSQLExecutor().ExecuteInternal(ctx, sql)
 	if err != nil {
-		_ = cleanup()
+		cleanup()
 		return nil, err
 	}
 	if rs == nil {
-		_ = cleanup()
+		cleanup()
 		return nil, errors.New("compare materialized view: query returned nil record set")
 	}
 	schema, err := buildCompareMaterializedViewRecordSetSchema(rs)
 	if err != nil {
 		_ = rs.Close()
-		_ = cleanup()
+		cleanup()
 		return nil, err
 	}
 	return &compareMaterializedViewRecordSetExec{
@@ -401,21 +399,21 @@ func (e *CompareMaterializedViewExec) openCompareMaterializedViewQueryExec(
 func (e *CompareMaterializedViewExec) openCompareMaterializedViewSnapshotSession(
 	ctx context.Context,
 	snapshotTS uint64,
-) (sessionctx.Context, func() error, error) {
+) (sessionctx.Context, func(), error) {
 	sctx, err := e.GetSysSession()
 	if err != nil {
 		return nil, nil, err
 	}
-	restore, err := prepareCompareMaterializedViewSnapshotSession(sctx, snapshotTS)
-	if err != nil {
+	restore := sctx.GetSessionVars().SaveSnapshotState()
+	cleanup := func() {
+		restore()
 		e.ReleaseSysSession(ctx, sctx)
+	}
+	if err := setCompareMaterializedViewSnapshot(sctx, snapshotTS); err != nil {
+		cleanup()
 		return nil, nil, err
 	}
-	return sctx, func() error {
-		restoreErr := restore()
-		e.ReleaseSysSession(ctx, sctx)
-		return restoreErr
-	}, nil
+	return sctx, cleanup, nil
 }
 
 func (e *CompareMaterializedViewExec) openCompareMaterializedViewOutputWriter(
@@ -590,27 +588,6 @@ func buildCompareMaterializedViewOutputCreateTableSQL(
 	}
 	qualifiedName := stringutil.Escape(outputTable.Schema.O, sqlMode) + "." + stringutil.Escape(outputTable.Name.O, sqlMode)
 	return "CREATE TABLE " + qualifiedName + strings.TrimPrefix(tableDefSQL, tablePrefix), nil
-}
-
-func prepareCompareMaterializedViewSnapshotSession(
-	sctx sessionctx.Context,
-	snapshotTS uint64,
-) (func() error, error) {
-	sessVars := sctx.GetSessionVars()
-	origSnapshot, _ := sessVars.GetSystemVar(vardef.TiDBSnapshot)
-	origSnapshotTS, origSnapshotIS := sessVars.SnapshotTS, sessVars.SnapshotInfoschema
-
-	if err := setCompareMaterializedViewSnapshot(sctx, snapshotTS); err != nil {
-		return nil, err
-	}
-
-	return func() error {
-		// Restore the cached variable and the effective snapshot in memory. A failed
-		// SET statement could otherwise leave the pooled session on the COMPARE snapshot.
-		err := sessVars.SetSystemVar(vardef.TiDBSnapshot, origSnapshot)
-		sessVars.SnapshotTS, sessVars.SnapshotInfoschema = origSnapshotTS, origSnapshotIS
-		return err
-	}, nil
 }
 
 func setCompareMaterializedViewSnapshot(sctx sessionctx.Context, snapshotTS uint64) error {
@@ -905,13 +882,9 @@ func (e *compareMaterializedViewRecordSetExec) Close() error {
 				e.closeErr = baseErr
 			}
 		}()
-		defer func() {
-			if e.release != nil {
-				if releaseErr := e.release(); e.closeErr == nil {
-					e.closeErr = releaseErr
-				}
-			}
-		}()
+		if e.release != nil {
+			defer e.release()
+		}
 		if e.recordSet != nil {
 			e.closeErr = e.recordSet.Close()
 		}
