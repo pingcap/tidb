@@ -37,6 +37,7 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/mydump"
 	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/stretchr/testify/require"
 )
@@ -618,6 +619,7 @@ func TestGetPreInfoSampleSourceBinary(t *testing.T) {
 	cfg := config.NewConfig()
 	cfg.TikvImporter.Backend = config.BackendLocal
 	cfg.Mydumper.DataCharacterSet = "latin1"
+	cfg.TiDB.SQLMode = mysql.ModeStrictAllTables
 	dataFile := "db.t.csv"
 	mockSrc, err := mock.NewImportSource(map[string]*mock.DBSourceData{
 		"db": {Name: "db", Tables: map[string]*mock.TableSourceData{
