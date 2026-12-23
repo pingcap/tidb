@@ -1578,6 +1578,10 @@ SwitchIndexState:
 
 			ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, originalState != model.StatePublic)
 			if err != nil {
+				if job.IsRollingback() {
+					// Reload the staged index before undoing NULL guards and building drop arguments.
+					return convertNotReorgAddIdxJob2RollbackJob(jobCtx, job, err)
+				}
 				return ver, errors.Trace(err)
 			}
 

@@ -1178,6 +1178,9 @@ func (w *worker) onRenameTable(jobCtx *jobContext, job *model.Job) (ver int64, _
 	if err != nil {
 		return ver, errors.Trace(err)
 	}
+	if err = renameLabelRules(jobCtx, job, tblInfo, args, oldTableName); err != nil {
+		return ver, errors.Trace(err)
+	}
 	// Update masking policy names after table rename.
 	is := jobCtx.infoCache.GetLatest()
 	newDB, ok := is.SchemaByID(newSchemaID)
@@ -1212,6 +1215,7 @@ func (w *worker) onRenameTables(jobCtx *jobContext, job *model.Job) (ver int64, 
 	mut := newFKMutator(jobCtx, job)
 	metaMut := jobCtx.metaMut
 	is := jobCtx.infoCache.GetLatest()
+	renamed := make([]*model.TableInfo, 0, len(args.RenameTableInfos))
 	firstRenameByTableID := make(map[int64]*model.RenameTableArgs)
 	finalRenameByTableID := make(map[int64]*model.RenameTableArgs)
 	for _, info := range args.RenameTableInfos {
@@ -1225,6 +1229,7 @@ func (w *worker) onRenameTables(jobCtx *jobContext, job *model.Job) (ver int64, 
 		if err != nil {
 			return ver, errors.Trace(err)
 		}
+		renamed = append(renamed, tblInfo)
 		if _, ok := firstRenameByTableID[info.TableID]; !ok {
 			firstRenameByTableID[info.TableID] = info
 		}
@@ -1235,6 +1240,12 @@ func (w *worker) onRenameTables(jobCtx *jobContext, job *model.Job) (ver int64, 
 	err = mut.rewriteAfterRename()
 	if err != nil {
 		return ver, errors.Trace(err)
+	}
+	// Replay in statement order so chained renames read the preceding PD update.
+	for i, info := range args.RenameTableInfos {
+		if err = renameLabelRules(jobCtx, job, renamed[i], info, info.OldTableName); err != nil {
+			return ver, errors.Trace(err)
+		}
 	}
 	// A table can be renamed more than once in one statement. Policy rows are
 	// keyed by table ID, so write each table's final schema and table name once.
@@ -1275,13 +1286,6 @@ func checkAndRenameTables(jobCtx *jobContext, t *meta.Mutator, job *model.Job, t
 		}
 	})
 
-	oldTableName := tblInfo.Name
-	tableRuleID, partRuleIDs, oldRuleIDs, oldRules, err := getOldLabelRules(jobCtx.store.GetCodec(), tblInfo, args.OldSchemaName.L, oldTableName.L)
-	if err != nil {
-		job.State = model.JobStateCancelled
-		return ver, errors.Wrapf(err, "failed to get old label rules from PD")
-	}
-
 	if tblInfo.AutoIDSchemaID == 0 && args.NewSchemaID != args.OldSchemaID {
 		// The auto id is referenced by a schema id + table id
 		// Table ID is not changed between renames, but schema id can change.
@@ -1304,18 +1308,32 @@ func checkAndRenameTables(jobCtx *jobContext, t *meta.Mutator, job *model.Job, t
 		return ver, errors.Trace(err)
 	}
 
-	newDBInfo, err := t.GetDatabase(args.NewSchemaID)
+	return ver, nil
+}
+
+func renameLabelRules(jobCtx *jobContext, job *model.Job, tblInfo *model.TableInfo,
+	args *model.RenameTableArgs, oldName ast.CIStr) error {
+	codec := jobCtx.store.GetCodec()
+	tableRuleID, partRuleIDs, oldRuleIDs, oldRules, err := getOldLabelRules(
+		codec, tblInfo, args.OldSchemaName.L, oldName.L)
 	if err != nil {
 		job.State = model.JobStateCancelled
-		return ver, errors.Trace(err)
+		return errors.Wrapf(err, "failed to get old label rules from PD")
 	}
-	err = updateLabelRules(jobCtx.store.GetCodec(), newDBInfo.Name.L, tblInfo, oldRules, tableRuleID, partRuleIDs, oldRuleIDs, tblInfo.ID)
+	newDBInfo, err := jobCtx.metaMut.GetDatabase(args.NewSchemaID)
 	if err != nil {
 		job.State = model.JobStateCancelled
-		return ver, errors.Wrapf(err, "failed to update the label rule to PD")
+		return errors.Trace(err)
+	}
+	failpoint.InjectCall("beforeRenameLabelRules")
+	err = updateLabelRules(codec, newDBInfo.Name.L, tblInfo, oldRules,
+		tableRuleID, partRuleIDs, oldRuleIDs, tblInfo.ID)
+	if err != nil {
+		job.State = model.JobStateCancelled
+		return errors.Wrapf(err, "failed to update the label rule to PD")
 	}
 
-	return ver, nil
+	return nil
 }
 
 // We split the renaming table job into two steps:

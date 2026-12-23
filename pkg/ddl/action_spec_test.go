@@ -480,6 +480,8 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 			state  model.SchemaState
 			want   model.JobState
 		}{
+			{model.ActionAddPrimaryKey, model.StateWriteReorganization, model.JobStateRollingback},
+			{model.ActionAddForeignKey, model.StateWriteOnly, model.JobStateRollingback},
 			{model.ActionModifyColumn, model.StateNone, model.JobStateCancelled},
 			{model.ActionModifyColumn, model.StateWriteOnly, model.JobStateRollingback},
 			{model.ActionDropTable, model.StatePublic, model.JobStateCancelled},

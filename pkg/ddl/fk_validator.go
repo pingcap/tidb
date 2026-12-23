@@ -46,9 +46,10 @@ func failFKJob(job *model.Job, err error) error {
 	if job == nil || err == nil {
 		return err
 	}
-	// MODIFY COLUMN may have published intermediate metadata. Drops start
-	// at StatePublic, where even rollbackable jobs have nothing to undo.
-	if job.Type == model.ActionModifyColumn && job.SchemaState != model.StateNone {
+	// Drops start at StatePublic. Only intermediate states need cleanup.
+	// ADD FOREIGN KEY rejects user cancellation once staged but can undo a failed add.
+	staged := job.SchemaState != model.StateNone && job.SchemaState != model.StatePublic
+	if staged && (job.IsRollbackable() || job.Type == model.ActionAddForeignKey) {
 		job.State = model.JobStateRollingback
 	} else {
 		job.State = model.JobStateCancelled
@@ -673,16 +674,14 @@ func buildFKInfo(
 				switch refer.OnUpdate.ReferOpt {
 				case ast.ReferOptionCascade, ast.ReferOptionSetNull, ast.ReferOptionSetDefault:
 					//nolint: gosec
-					return nil, dbterror.ErrWrongFKOptionForGeneratedColumn.GenWithStackByArgs(
-						"ON UPDATE " + refer.OnUpdate.ReferOpt.String(),
-					)
+					opt := "ON UPDATE " + refer.OnUpdate.ReferOpt.String()
+					return nil, dbterror.ErrWrongFKOptionForGeneratedColumn.GenWithStackByArgs(opt)
 				}
 				switch refer.OnDelete.ReferOpt {
 				case ast.ReferOptionSetNull, ast.ReferOptionSetDefault:
 					//nolint: gosec
-					return nil, dbterror.ErrWrongFKOptionForGeneratedColumn.GenWithStackByArgs(
-						"ON DELETE " + refer.OnDelete.ReferOpt.String(),
-					)
+					opt := "ON DELETE " + refer.OnDelete.ReferOpt.String()
+					return nil, dbterror.ErrWrongFKOptionForGeneratedColumn.GenWithStackByArgs(opt)
 				}
 				continue
 			}

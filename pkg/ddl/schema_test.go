@@ -1194,6 +1194,10 @@ func TestForeignKeyReadOnlyChild(t *testing.T) {
 	// covered the child, then remove it to exercise cancellation after the
 	// owner has staged the parent renames in its transaction.
 	t.Run("stale rename scope", func(t *testing.T) {
+		var moved atomic.Bool
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRenameLabelRules", func() {
+			moved.Store(true)
+		})
 		var covered atomic.Bool
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
 			if job.Type != model.ActionRenameTables || job.IsDone() {
@@ -1208,6 +1212,7 @@ func TestForeignKeyReadOnlyChild(t *testing.T) {
 			}
 		})
 		tk.MustGetErrCode("rename table p to q, other to other2", errno.ErrSchemaInReadOnlyMode)
+		require.False(t, moved.Load())
 		require.True(t, covered.Load())
 		tk.MustQuery("select id from other").Check(testkit.Rows())
 	})

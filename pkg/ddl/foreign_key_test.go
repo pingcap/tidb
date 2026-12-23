@@ -109,6 +109,22 @@ func getForeignKey(t table.Table, name string) *model.FKInfo {
 }
 
 func TestForeignKey(t *testing.T) {
+	t.Run("AddPrimaryKeyWithSetNullForeignKey", func(t *testing.T) {
+		store, dom := testkit.CreateMockStoreAndDomain(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table p(id int primary key)")
+		tk.MustExec("create table c(id int, pid int, key(pid), " +
+			"constraint fk foreign key (pid) references p(id) on delete set null)")
+		tk.MustGetErrCode("alter table c add primary key (pid)", 1830)
+		tbl, err := dom.InfoSchema().TableByName(
+			context.Background(), ast.NewCIStr("test"), ast.NewCIStr("c"))
+		require.NoError(t, err)
+		require.Len(t, tbl.Meta().Indices, 1)
+		require.Equal(t, "pid", tbl.Meta().Indices[0].Name.L)
+		tk.MustExec("insert into c values (1, null)")
+	})
+
 	store, dom := testkit.CreateMockStoreAndDomainWithSchemaLease(t, testLease)
 
 	dbInfo, err := testSchemaInfo(store, "test_foreign")
