@@ -83,6 +83,13 @@ func TestNullsHighOrderAvoidSort(t *testing.T) {
 		{"select a from t use index(ia) order by a is not null, a", []string{"<nil>", "<nil>", "1", "2", "3"}},
 		{"select id from t use index(ia) order by case when a is null then 1 else 0 end, a, id limit 4", []string{"3", "1", "5", "2"}},
 		{"select a, b from t use index(icab) where c = 1 order by case when a is null then 1 else 0 end, a, b", []string{"2 <nil>", "3 1", "<nil> 1"}},
+		// Reversing a nullable column keeps NULLs low, so -a DESC is a ASC NULLS LAST.
+		{"select a from t use index(ia) order by -a desc", []string{"1", "2", "3", "<nil>", "<nil>"}},
+		{"select a from t use index(ia) order by -a", []string{"<nil>", "<nil>", "3", "2", "1"}},
+		{"select a from t use index(ia) order by 0-a desc", []string{"1", "2", "3", "<nil>", "<nil>"}},
+		{"select id from t use index(ia) order by -a desc, id", []string{"3", "1", "5", "2", "4"}},
+		{"select id from t use index(ia) order by -(a+1), id desc", []string{"4", "2", "5", "1", "3"}},
+		{"select a, b from t use index(icab) where c = 1 order by -a desc, b", []string{"2 <nil>", "3 1", "<nil> 1"}},
 	} {
 		tk.MustQuery("explain format = 'brief' " + tc.sql).CheckNotContain("Sort")
 		tk.MustQuery("explain format = 'brief' " + tc.sql).CheckNotContain("TopN")
@@ -116,6 +123,27 @@ func TestNullsHighOrderAvoidSort(t *testing.T) {
 		tk.MustQuery("explain format = 'brief' " + tc.sql).CheckContain("Sort")
 		tk.MustQuery(tc.sql).Check(testkit.Rows(tc.rows...))
 	}
+
+	// Floating-point arithmetic can map distinct values to the same result, so the
+	// index order cannot break its ties for later sort items.
+	tk.MustExec("create table tf (id int primary key, a double, b double not null, key ia(a), key ib(b))")
+	tk.MustExec("insert into tf values (1, 2, 2), (2, 1, 1), (3, null, 3)")
+	for _, tc := range []struct {
+		sql  string
+		rows []string
+	}{
+		{"select id from tf use index(ia) order by -(a+1e20) desc, id", []string{"1", "2", "3"}},
+		{"select id from tf use index(ia) order by a+1e20, id", []string{"3", "1", "2"}},
+		{"select id from tf use index(ib) where id < 3 order by b+1e20, id", []string{"1", "2"}},
+		{"select id from tf use index(ib) where id < 3 order by -(b+1e20) desc, id", []string{"1", "2"}},
+	} {
+		tk.MustQuery("explain format = 'brief' " + tc.sql).CheckContain("Sort")
+		tk.MustQuery(tc.sql).Check(testkit.Rows(tc.rows...))
+	}
+	// Negation is exact, and ties of the last sort item may come in any order.
+	tk.MustQuery("explain format = 'brief' select id from tf use index(ia) order by -a desc, id").CheckNotContain("Sort")
+	tk.MustQuery("select id from tf use index(ia) order by -a desc, id").Check(testkit.Rows("2", "1", "3"))
+	tk.MustQuery("explain format = 'brief' select a from tf use index(ia) order by -(a+1e20) desc").CheckNotContain("Sort")
 
 	// Union scan merges the transaction's rows with the default NULL order.
 	tk.MustExec("begin")
