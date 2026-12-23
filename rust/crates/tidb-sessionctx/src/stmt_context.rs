@@ -7344,6 +7344,20 @@ impl StmtContext {
         &self.expr_pushdown_blacklist
     }
 
+    /// The statement variables themselves: the same pointer means no
+    /// variable changed.
+    #[must_use]
+    pub fn stmt_vars(&self) -> &Arc<StmtVars> {
+        &self.vars
+    }
+
+    /// [`Self::expr_pushdown_blacklist`] itself: the same pointer means it
+    /// was not published again.
+    #[must_use]
+    pub fn shared_expr_pushdown_blacklist(&self) -> &Arc<std::collections::HashMap<String, u32>> {
+        &self.expr_pushdown_blacklist
+    }
+
     /// Go `isLogicalRuleDisabled`: whether `mysql.opt_rule_blacklist` names
     /// this logical rule.
     #[must_use]

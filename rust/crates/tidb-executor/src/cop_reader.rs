@@ -186,6 +186,11 @@ impl PreparedTableReadDag {
         })
     }
 
+    /// Go `dagPB.Size()`.
+    pub(crate) fn len(&self) -> usize {
+        self.data.len()
+    }
+
     /// Encodes a plan whose generated fields also describe its request envelope.
     pub(crate) fn from_encoder(
         dag: tidb_proto::tipb::DagRequest,

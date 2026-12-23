@@ -89,6 +89,7 @@ pub mod set_config;
 pub mod distribute;
 pub mod cluster_diagnostics;
 pub mod builder_utils;
+mod pushdown_dag;
 pub mod calibrate_resource;
 pub mod cluster_peer;
 pub mod coprocessor;
