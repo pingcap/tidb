@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/executor/join/joinversion"
 	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -180,6 +181,24 @@ func getForeignKeyCheckInSharedLockSession(s *SessionVars) (string, error) {
 		return s.GlobalVarsAccessor.GetGlobalSysVar(vardef.TiDBForeignKeyCheckInSharedLock)
 	}
 	return BoolToOnOff(vardef.DefTiDBForeignKeyCheckInSharedLock), nil
+}
+
+func classicTaskConcurrencyVars() []*SysVar {
+	if kerneltype.IsNextGen() {
+		return nil
+	}
+	return []*SysVar{
+		{Scope: vardef.ScopeGlobal, Name: vardef.TiDBDDLReorgTaskConcurrencyLimit, Value: "0", Type: vardef.TypeUnsigned, MinValue: 0, MaxValue: vardef.MaxDDLReorgTaskConcurrency,
+			SetGlobal: func(_ context.Context, _ *SessionVars, val string) error {
+				vardef.DDLReorgTaskConcurrencyLimit.Store(int32(TidbOptInt(val, 0)))
+				return nil
+			}},
+		{Scope: vardef.ScopeGlobal, Name: vardef.TiDBDXFTaskConcurrencyLimit, Value: "0", Type: vardef.TypeUnsigned, MinValue: 0, MaxValue: proto.MaxConcurrentTaskUpperBound,
+			SetGlobal: func(_ context.Context, _ *SessionVars, val string) error {
+				vardef.DXFTaskConcurrencyLimit.Store(int32(TidbOptInt(val, 0)))
+				return nil
+			}},
+	}
 }
 
 // All system variables declared here are ordered by their scopes, which follow the order of scopes below:
