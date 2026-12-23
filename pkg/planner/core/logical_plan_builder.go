@@ -2121,7 +2121,7 @@ func (b *PlanBuilder) buildProjection(ctx context.Context, p base.LogicalPlan, f
 				if !fds.GroupByCols.Only1Zero() {
 					return nil, nil, 0, plannererrors.ErrFieldNotInGroupBy.GenWithStackByArgs(offset+1, ErrExprInSelect, name)
 				}
-				return nil, nil, 0, plannererrors.ErrMixOfGroupFuncAndFields.GenWithStackByArgs(offset+1, name)
+				return nil, nil, 0, plannererrors.ErrMixOfGroupFuncAndFields.GenWithStackByArgs(offset+1, ErrExprInSelect, name)
 			}
 			if fds.GroupByCols.Only1Zero() {
 				// maxOneRow is delayed from agg's ExtractFD logic since some details listed in it.
@@ -4127,9 +4127,10 @@ func (b *PlanBuilder) checkOnlyFullGroupByWithOutGroupClause(p base.LogicalPlan,
 	}
 	tblMap := make(map[*model.TableInfo]struct{}, len(resolver.nonAggCols))
 	for i, colName := range resolver.nonAggCols {
+		loc := resolver.nonAggColLocs[i]
 		idx, err := expression.FindFieldName(p.OutputNames(), colName)
 		if err != nil || idx < 0 {
-			return plannererrors.ErrMixOfGroupFuncAndFields.GenWithStackByArgs(resolver.nonAggColIdxs[i]+1, colName.Name.O)
+			return plannererrors.ErrMixOfGroupFuncAndFields.GenWithStackByArgs(loc.Offset+1, loc.Loc, colName.Name.O)
 		}
 		fieldName := p.OutputNames()[idx]
 		if _, ok := singleValueColNames[fieldName]; ok {
@@ -4137,6 +4138,12 @@ func (b *PlanBuilder) checkOnlyFullGroupByWithOutGroupClause(p base.LogicalPlan,
 		}
 		tblInfo := b.tblInfoFromCol(sel.From.TableRefs, fieldName)
 		if tblInfo == nil {
+			// The table is unknown for sources like CTEs and set operations, so the column cannot be proved to be
+			// single-valued. Only reject it when ORDER BY has an aggregate function, because the other queries have
+			// always been accepted. Tables inside a view are not resolved during CREATE VIEW, so skip the check there.
+			if resolver.firstOrderByAggColIdx != -1 && !b.isCreateView {
+				return plannererrors.ErrMixOfGroupFuncAndFields.GenWithStackByArgs(loc.Offset+1, loc.Loc, colName.Name.O)
+			}
 			continue
 		}
 		if _, ok := tblMap[tblInfo]; ok {
@@ -4146,7 +4153,7 @@ func (b *PlanBuilder) checkOnlyFullGroupByWithOutGroupClause(p base.LogicalPlan,
 			tblMap[tblInfo] = struct{}{}
 			continue
 		}
-		return plannererrors.ErrMixOfGroupFuncAndFields.GenWithStackByArgs(resolver.nonAggColIdxs[i]+1, colName.Name.O)
+		return plannererrors.ErrMixOfGroupFuncAndFields.GenWithStackByArgs(loc.Offset+1, loc.Loc, colName.Name.O)
 	}
 	return nil
 }
@@ -4156,7 +4163,7 @@ func (b *PlanBuilder) checkOnlyFullGroupByWithOutGroupClause(p base.LogicalPlan,
 type colResolverForOnlyFullGroupBy struct {
 	nonAggCols           []*ast.ColumnName
 	exprIdx              int
-	nonAggColIdxs        []int
+	nonAggColLocs        []ErrExprLoc
 	hasAggFuncOrAnyValue bool
 	// hasAggFuncOutsideOrderBy does not count `any_value`, which does not make a query aggregated.
 	hasAggFuncOutsideOrderBy bool
@@ -4182,7 +4189,11 @@ func (c *colResolverForOnlyFullGroupBy) Enter(node ast.Node) bool {
 		}
 	case *ast.ColumnNameExpr:
 		c.nonAggCols = append(c.nonAggCols, t.Name)
-		c.nonAggColIdxs = append(c.nonAggColIdxs, c.exprIdx)
+		loc := ErrExprInSelect
+		if c.curClause == orderByClause {
+			loc = ErrExprInOrderBy
+		}
+		c.nonAggColLocs = append(c.nonAggColLocs, ErrExprLoc{Offset: c.exprIdx, Loc: loc})
 		return true
 	case *ast.SubqueryExpr:
 		return true

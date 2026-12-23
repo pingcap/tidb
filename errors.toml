@@ -2863,7 +2863,7 @@ Wildcard fields without any table name appears in wrong place
 
 ["planner:8123"]
 error = '''
-In aggregated query without GROUP BY, expression #%d of SELECT list contains nonaggregated column '%s'; this is incompatible with sql_mode=only_full_group_by
+In aggregated query without GROUP BY, expression #%d of %s contains nonaggregated column '%s'; this is incompatible with sql_mode=only_full_group_by
 '''
 
 ["planner:8132"]
