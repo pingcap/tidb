@@ -32,10 +32,10 @@ import (
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
-	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/terror"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/filter"
 	"github.com/pingcap/tidb/pkg/util/intest"
@@ -219,16 +219,14 @@ func GenGIDAndInsertJobsWithRetry(
 	return resErr
 }
 
-// minRemainingGlobalIDs is the number of global IDs that must remain available
-// after the physical IDs of an affinity table group are reserved.
-const minRemainingGlobalIDs = 1 << 40
-
-// CheckAffinityTableGroupIDBudget checks that enough global IDs remain after
-// allocating idCount IDs for the job and reserving the physical IDs of the group.
+// CheckAffinityTableGroupIDBudget checks that the global ID stays within
+// tidb_affinity_table_group_max_global_id after allocating idCount IDs for the job and
+// reserving the physical IDs of the group.
 func CheckAffinityTableGroupIDBudget(currentID int64, idCount int, group *model.AffinityTableGroupInfo) error {
 	reserved := group.Partitions * group.MemberSlots
-	if metadef.MaxUserGlobalID-currentID-int64(idCount)-reserved < minRemainingGlobalIDs {
-		return dbterror.ErrAffinityTableGroupIDBudget.GenWithStackByArgs(reserved, currentID, int64(minRemainingGlobalIDs))
+	limit := vardef.AffinityTableGroupMaxGlobalID.Load()
+	if currentID+int64(idCount)+reserved > limit {
+		return dbterror.ErrAffinityTableGroupIDBudget.GenWithStackByArgs(reserved, currentID, vardef.TiDBAffinityTableGroupMaxGlobalID, limit)
 	}
 	return nil
 }

@@ -148,6 +148,10 @@ func buildAffinityTableGroupInfo(stmt *ast.CreateAffinityTableGroupStmt) (*model
 		return nil, dbterror.ErrInvalidAffinityTableGroup.GenWithStackByArgs(
 			fmt.Sprintf("MEMBER_SLOTS must be between 1 and %d", model.MaxAffinityTableGroupMemberSlots))
 	}
+	if stmt.Partitions*memberSlots > model.MaxAffinityTableGroupIDs {
+		return nil, dbterror.ErrInvalidAffinityTableGroup.GenWithStackByArgs(
+			fmt.Sprintf("PARTITIONS * MEMBER_SLOTS must not exceed %d", model.MaxAffinityTableGroupIDs))
+	}
 	return &model.AffinityTableGroupInfo{
 		Name:        stmt.GroupName,
 		Partitions:  int64(stmt.Partitions),

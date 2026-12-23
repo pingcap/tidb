@@ -26,6 +26,9 @@ const (
 	// MaxAffinityTableGroupMemberSlots is the maximum member slot count of an
 	// affinity table group.
 	MaxAffinityTableGroupMemberSlots = 1 << 24
+	// MaxAffinityTableGroupIDs is the maximum product of the partition count and
+	// the member slot count of an affinity table group.
+	MaxAffinityTableGroupIDs = 1 << 32
 )
 
 // AffinityTableGroupInfo is the metadata of an affinity table group.

@@ -3587,6 +3587,16 @@ var defaultSysVars = []*SysVar{
 	}, GetGlobal: func(context.Context, *SessionVars) (string, error) {
 		return BoolToOnOff(vardef.EnableAffinityTableGroup.Load()), nil
 	}},
+	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBAffinityTableGroupMaxGlobalID, Value: strconv.FormatInt(vardef.DefTiDBAffinityTableGroupMaxGlobalID, 10), Type: vardef.TypeUnsigned, MinValue: 0, MaxValue: vardef.MaxTiDBAffinityTableGroupMaxGlobalID, SetGlobal: func(_ context.Context, _ *SessionVars, s string) error {
+		val, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return err
+		}
+		vardef.AffinityTableGroupMaxGlobalID.Store(val)
+		return nil
+	}, GetGlobal: func(context.Context, *SessionVars) (string, error) {
+		return strconv.FormatInt(vardef.AffinityTableGroupMaxGlobalID.Load(), 10), nil
+	}},
 	{Scope: vardef.ScopeGlobal, Name: vardef.TiDBTTLJobEnable, Value: BoolToOnOff(vardef.DefTiDBTTLJobEnable), Type: vardef.TypeBool, SetGlobal: func(ctx context.Context, vars *SessionVars, s string) error {
 		vardef.EnableTTLJob.Store(TiDBOptOn(s))
 		return nil

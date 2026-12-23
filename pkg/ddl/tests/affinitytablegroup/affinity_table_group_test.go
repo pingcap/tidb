@@ -31,13 +31,13 @@ import (
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
-	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	pdhttp "github.com/tikv/pd/client/http"
 )
@@ -179,7 +179,10 @@ func newTestEnv(t *testing.T) *testEnv {
 	pd := &fakePD{ranges: make(map[string][]pdhttp.AffinityGroupKeyRange), calls: make(map[string]int)}
 	affinity.InitManager(pd)
 	t.Cleanup(func() { affinity.InitManager(nil) })
-	t.Cleanup(func() { vardef.EnableAffinityTableGroup.Store(false) })
+	t.Cleanup(func() {
+		vardef.EnableAffinityTableGroup.Store(false)
+		vardef.AffinityTableGroupMaxGlobalID.Store(vardef.DefTiDBAffinityTableGroupMaxGlobalID)
+	})
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("set global tidb_enable_affinity_table_group = on")
@@ -300,7 +303,7 @@ func TestAffinityTableGroupStatementChecks(t *testing.T) {
 	before := e.globalID()
 	for _, options := range []string{
 		"g partitions 0", "g partitions 8193", "g partitions 18446744073709551615",
-		"g partitions 1 member_slots = 0", "g partitions 1 member_slots = 16777217", "`a*/b` partitions 1",
+		"g partitions 1 member_slots = 0", "g partitions 1 member_slots = 16777217", "g partitions 257 member_slots = 16777216", "`a*/b` partitions 1",
 	} {
 		e.tk.MustGetErrCode("create affinity table group "+options, errno.ErrInvalidAffinityTableGroup)
 	}
@@ -312,6 +315,8 @@ func TestAffinityTableGroupStatementChecks(t *testing.T) {
 
 	e.tk.MustExec("create affinity table group `" + strings.Repeat("组", 64) + "` partitions 1 member_slots = 1")
 	e.tk.MustExec("create affinity table group G partitions 2 member_slots = 4")
+	e.tk.MustExec("set global tidb_affinity_table_group_max_global_id = 8589934592")
+	e.tk.MustExec("create affinity table group largest partitions 256 member_slots = 16777216")
 	before = e.globalID()
 	e.tk.MustGetErrCode("create affinity table group g partitions 2 member_slots = 4", errno.ErrAffinityTableGroupExists)
 	e.tk.MustExec("create affinity table group if not exists g partitions 2 member_slots = 4")
@@ -684,18 +689,17 @@ func TestAffinityTableGroupOwnerChange(t *testing.T) {
 			require.NoError(t, e.dom.DDL().OwnerManager().ResignOwner(context.Background()))
 		}
 	}
-	// PD commits the groups, but the owner loses the response and its role.
+	// PD commits some groups, but the owner loses the responses and then its role.
 	e.pd.commitBeforeFail = 2
-	failed := false
 	e.pd.setHook(func(op string) error {
-		if op == opCreate && !failed {
-			failed = true
+		if op == opCreate && !resigned {
 			return context.DeadlineExceeded
 		}
 		return nil
 	})
 	e.onStep(model.ActionCreateAffinityTableGroup, resignOnce)
 	e.tk.MustExec("create affinity table group g partitions 3 member_slots = 2")
+	require.True(t, resigned)
 	group := e.group("g")
 	require.Equal(t, e.pdGroups(group), e.pd.snapshot())
 
@@ -713,12 +717,15 @@ func TestAffinityTableGroupOwnerChange(t *testing.T) {
 
 func TestAffinityTableGroupIDBudget(t *testing.T) {
 	e := newTestEnv(t)
+	advanceTo := func(id int64) {
+		require.NoError(t, kv.RunInNewTxn(kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL), e.store, true,
+			func(_ context.Context, txn kv.Transaction) error {
+				_, err := meta.NewMutator(txn).AdvanceGlobalIDs(int(id - e.globalID()))
+				return err
+			}))
+	}
 	// Leave room for one group with 1000 physical IDs, but not for two.
-	require.NoError(t, kv.RunInNewTxn(kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL), e.store, true,
-		func(_ context.Context, txn kv.Transaction) error {
-			_, err := meta.NewMutator(txn).AdvanceGlobalIDs(int(metadef.MaxUserGlobalID - int64(1)<<40 - 1500 - e.globalID()))
-			return err
-		}))
+	advanceTo(vardef.DefTiDBAffinityTableGroupMaxGlobalID - 1500)
 	before := e.globalID()
 	e.tk.MustGetErrCode("create affinity table group g partitions 2 member_slots = 1000", errno.ErrAffinityTableGroupIDBudget)
 	require.Equal(t, before, e.globalID())
@@ -731,7 +738,8 @@ func TestAffinityTableGroupIDBudget(t *testing.T) {
 		"create table t2 (a int)",
 	}
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterGetJobFromLimitCh", func(ch chan *ddl.JobWrapper) {
-		require.Eventually(t, func() bool { return len(ch) == len(sqls)-1 || e.globalID() != before }, 10*time.Second, time.Millisecond)
+		// Do not use require, which would stop the submitter and hang the statements.
+		assert.Eventually(t, func() bool { return len(ch) == len(sqls)-1 || e.globalID() != before }, 10*time.Second, time.Millisecond)
 	})
 	errs := make([]error, len(sqls))
 	var wg sync.WaitGroup
@@ -755,4 +763,17 @@ func TestAffinityTableGroupIDBudget(t *testing.T) {
 	// DDLExec reports 8028 instead if the other group has already changed the schema version.
 	require.Error(t, failed)
 	require.Regexp(t, `^\[(ddl:8283|domain:8028)\]`, failed.Error())
+
+	// Raising the limit allows new groups again, up to half of the global IDs.
+	sql := "create affinity table group g partitions 2 member_slots = 1000"
+	require.ErrorContains(t, e.tk.ExecToErr(sql), "tidb_affinity_table_group_max_global_id = 2147483648")
+	e.tk.MustExec("set global tidb_affinity_table_group_max_global_id = 18446744073709551615")
+	e.tk.MustQuery("show warnings").Check(testkit.Rows("Warning 1292 Truncated incorrect tidb_affinity_table_group_max_global_id value: '18446744073709551615'"))
+	e.tk.MustQuery("select @@global.tidb_affinity_table_group_max_global_id").Check(testkit.Rows("140737488355328"))
+	e.tk.MustExec(sql)
+
+	// The maximum still blocks new groups, but not other DDL.
+	advanceTo(vardef.MaxTiDBAffinityTableGroupMaxGlobalID - 1500)
+	e.tk.MustGetErrCode("create affinity table group h partitions 2 member_slots = 1000", errno.ErrAffinityTableGroupIDBudget)
+	e.tk.MustExec("create table t3 (a int)")
 }

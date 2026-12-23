@@ -562,7 +562,7 @@ var (
 	ErrAffinityTableGroupUnavailable = ClassDDL.NewStd(mysql.ErrAffinityTableGroupUnavailable)
 	// ErrInvalidAffinityTableGroup is returned when the definition of an affinity table group is invalid.
 	ErrInvalidAffinityTableGroup = ClassDDL.NewStd(mysql.ErrInvalidAffinityTableGroup)
-	// ErrAffinityTableGroupIDBudget is returned when reserving the physical IDs of a group leaves too few global IDs.
+	// ErrAffinityTableGroupIDBudget is returned when creating an affinity table group would exceed tidb_affinity_table_group_max_global_id.
 	ErrAffinityTableGroupIDBudget = ClassDDL.NewStd(mysql.ErrAffinityTableGroupIDBudget)
 	// ErrAffinityTableGroupInconsistent is returned when PD holds unexpected state for an affinity table group.
 	ErrAffinityTableGroupInconsistent = ClassDDL.NewStd(mysql.ErrAffinityTableGroupInconsistent)

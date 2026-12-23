@@ -27,9 +27,9 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl/systable"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
-	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
@@ -291,15 +291,15 @@ func TestSubmitBatchReservesAffinityTableGroupIDs(t *testing.T) {
 	env.tk.MustQuery(fmt.Sprintf("select schema_ids, table_ids from mysql.tidb_ddl_job where job_id = %d", job.ID)).
 		Check(testkit.Rows(fmt.Sprintf("%d 0", group.ID)))
 
-	// Leave exactly the minimum number of IDs after a job with 32 reserved IDs.
-	limit := metadef.MaxUserGlobalID - int64(1)<<40
+	// A job with 32 reserved IDs reaches the limit exactly.
+	limit := int64(vardef.DefTiDBAffinityTableGroupMaxGlobalID)
 	current := getGlobalIDForSubmitTest(ctx, t, env.store)
 	require.NoError(t, kv.RunInNewTxn(ctx, env.store, true, func(_ context.Context, txn kv.Transaction) error {
 		_, err := meta.NewMutator(txn).AdvanceGlobalIDs(int(limit - 2 - 32 - current))
 		return err
 	}))
 	atLimit := getGlobalIDForSubmitTest(ctx, t, env.store)
-	_, _, err = submit(4, 9)
+	_, _, err = submit(1, 33)
 	require.True(t, dbterror.ErrAffinityTableGroupIDBudget.Equal(err), "%v", err)
 	require.Equal(t, atLimit, getGlobalIDForSubmitTest(ctx, t, env.store), "a rejected job must not use IDs")
 	_, _, err = submit(4, 8)

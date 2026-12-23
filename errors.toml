@@ -1713,7 +1713,7 @@ Invalid affinity table group: %s
 
 ["ddl:8283"]
 error = '''
-Cannot reserve %d physical IDs for the affinity table group: the current global ID is %d, and fewer than %d IDs would remain
+Cannot reserve %d physical IDs for the affinity table group: the current global ID is %d, and it cannot exceed %s = %d after the reservation
 '''
 
 ["ddl:8284"]
