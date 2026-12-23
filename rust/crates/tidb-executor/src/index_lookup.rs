@@ -71,7 +71,7 @@ struct Shared {
     /// Go `tblPlans`.
     table_plans: Vec<PhysicalPlan>,
     /// Go `getPhysicalPlanIDs(e.tblPlans)`.
-    table_plan_ids: Vec<isize>,
+    table_plan_ids: Arc<[isize]>,
     /// Go `e.table`'s metadata.
     table_info: tidb_model::TableInfo,
     /// Go `primaryKeyIndex`, as the key codec reads it.
@@ -90,7 +90,7 @@ struct Shared {
     /// Go `startTS`.
     start_ts: u64,
     /// Go `columns`, which each task's table reader decodes.
-    columns: Vec<tidb_model::GoShared<tidb_model::ColumnInfo>>,
+    columns: Arc<[tidb_model::GoShared<tidb_model::ColumnInfo>]>,
     /// Go `getPhysicalTableID(e.table)`.
     physical_table_id: i64,
     /// Go `avgRowSize`.
@@ -249,7 +249,7 @@ pub struct IndexLookUpExecutor {
     /// TiKV itself, answering the handles it could not as index rows.
     index_look_up_push_down: bool,
     /// Go `getPhysicalPlanIDs(e.idxPlans)` and `getIndexPlanRootID()`.
-    index_plan_ids: Vec<isize>,
+    index_plan_ids: Arc<[isize]>,
     index_root_plan_id: isize,
     /// Go `index.ID`.
     index_id: i64,
@@ -522,9 +522,9 @@ impl IndexLookUpExecutor {
         let avg_table_row_size = v.table_plan.as_deref().map_or(0.0, |plan| {
             plan.cop_avg_row_size(false, crate::builder_utils::enable_chunk_rpc(ctx))
         });
-        let index_plan_ids: Vec<isize> = index_plans.iter().map(|plan| plan.id() as isize).collect();
+        let index_plan_ids: Arc<[isize]> = index_plans.iter().map(|plan| plan.id() as isize).collect();
         let est_rows = index_plans[0].stats_count().map_or(0, |count| count as usize);
-        let table_plan_ids: Vec<isize> = table_plans.iter().map(|plan| plan.id() as isize).collect();
+        let table_plan_ids: Arc<[isize]> = table_plans.iter().map(|plan| plan.id() as isize).collect();
         let shared = Shared {
             ctx: ctx.clone(),
             client,
@@ -541,7 +541,7 @@ impl IndexLookUpExecutor {
             partition_handle_from_table,
             keep_order,
             start_ts: store.start_ts(),
-            columns: ts.columns.clone(),
+            columns: ts.columns.as_slice().into(),
             physical_table_id: ts.physical_table_id,
             avg_row_size: avg_table_row_size,
             finished: AtomicBool::new(false),
@@ -1070,7 +1070,7 @@ struct IndexWorker {
     by_items: Vec<tidb_expression_aggregation::ByItems>,
     need_merge: bool,
     desc: bool,
-    index_plan_ids: Vec<isize>,
+    index_plan_ids: Arc<[isize]>,
     index_root_plan_id: isize,
     idx_net_data_size: f64,
     pushed_limit: Option<PushedDownLimit>,

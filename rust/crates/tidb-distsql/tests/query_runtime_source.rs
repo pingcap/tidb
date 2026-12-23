@@ -281,7 +281,7 @@ fn select_with_runtime_stats_keeps_plan_identity_on_the_live_iterator() {
     let transport = runtime.into_transport();
     assert_eq!(transport.operations[0], QueryOperation::SelectWithRuntimeStats);
     let metadata = iter.result_metadata().expect("runtime-stats metadata");
-    assert_eq!(metadata.cop_plan_ids, vec![1, 2, beyond_i32]);
+    assert_eq!(*metadata.cop_plan_ids, [1, 2, beyond_i32]);
     assert_eq!(metadata.root_plan_id, Some(beyond_i32));
     assert_eq!(iter.runtime_stats().backoff_sleep_ns("regionMiss"), 9);
 }

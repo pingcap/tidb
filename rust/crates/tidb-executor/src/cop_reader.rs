@@ -125,7 +125,7 @@ pub(crate) struct TableRead<D = tidb_proto::tipb::DagRequest> {
     /// Go `exec.RetTypes(e)`.
     pub field_types: Vec<FieldType>,
     /// Go `getPhysicalPlanIDs(e.plans)` and `e.ID()`.
-    pub cop_plan_ids: Vec<isize>,
+    pub cop_plan_ids: Arc<[isize]>,
     pub root_plan_id: isize,
     /// Go `SetMemTracker`: the tracker the select result charges its
     /// responses to, none for a request built without one.
@@ -161,7 +161,7 @@ impl<D> TableRead<D> {
             cacheable: true,
             net_data_size: 0.0,
             field_types,
-            cop_plan_ids: Vec::new(),
+            cop_plan_ids: Arc::default(),
             root_plan_id: 0,
             mem_tracker: None,
             intermediate_output_types: Vec::new(),

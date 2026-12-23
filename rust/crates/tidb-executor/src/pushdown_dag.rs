@@ -105,13 +105,13 @@ impl DagMemo {
     ///
     /// # Errors
     /// `build`'s.
-    pub fn get_or_build(
+    pub fn get_or_build<'p>(
         &self,
         ctx: &crate::StmtContext,
         statement: &tidb_distsql::remote_scan::PushdownStatementContext,
         shape: ReaderShape,
-        plans: &[&PhysicalPlan],
-        build: impl FnOnce() -> Result<ReaderDag, ExecError>,
+        plans: impl FnOnce() -> Vec<&'p PhysicalPlan>,
+        build: impl FnOnce(&[&'p PhysicalPlan]) -> Result<ReaderDag, ExecError>,
     ) -> Result<Arc<ReaderDag>, ExecError> {
         let key = DagKey {
             schema_version: shape.schema_version,
@@ -133,7 +133,8 @@ impl DagMemo {
                 return Ok(Arc::clone(dag));
             }
         }
-        let dag = Arc::new(build()?);
+        let plans = plans();
+        let dag = Arc::new(build(&plans)?);
         if plans.iter().all(|plan| encodes_no_value_of_one_execution(plan)) {
             *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((key, Arc::clone(&dag)));
         }
@@ -197,7 +198,7 @@ mod tests {
     fn built(memo: &DagMemo, ctx: &crate::StmtContext, shape: ReaderShape, plans: &[&PhysicalPlan]) -> bool {
         let statement = crate::remote_scan::pushdown_statement_context(ctx);
         let mut built = false;
-        memo.get_or_build(ctx, &statement, shape, plans, || {
+        memo.get_or_build(ctx, &statement, shape, || plans.to_vec(), |_| {
             built = true;
             ReaderDag::new(tipb::DagRequest::default())
         })

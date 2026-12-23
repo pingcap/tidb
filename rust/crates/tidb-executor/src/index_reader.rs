@@ -75,7 +75,7 @@ pub struct IndexReaderExecutor {
     /// Go `plans` (`v.IndexPlans`), the index scan first.
     index_plan: PhysicalPlan,
     /// Go `getPhysicalPlanIDs(e.plans)`.
-    plan_ids: Vec<isize>,
+    plan_ids: Arc<[isize]>,
     /// Go `physicalTableID`, or the pruned partitions' ids (Go
     /// `partitions`), ascending.
     table_ids: Vec<i64>,

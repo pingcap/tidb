@@ -939,13 +939,15 @@ fn int_bits(value: &Datum) -> Option<i64> {
 /// Returns `(signed, unsigned)` for an ascending ordered read and
 /// `(unsigned, signed)` for a descending one, because the unsigned half
 /// occupies the LOWER key range.
+/// Ranges with nothing past the boundary come back as they were given.
 #[must_use]
-pub fn split_ranges_across_int64_boundary(
-    ranges: Vec<Range>,
+pub fn split_ranges_across_int64_boundary<'r>(
+    ranges: impl Into<std::borrow::Cow<'r, [Range]>>,
     keep_order: bool,
     desc: bool,
     is_common_handle: bool,
-) -> (Vec<Range>, Vec<Range>) {
+) -> (std::borrow::Cow<'r, [Range]>, Vec<Range>) {
+    let ranges = ranges.into();
     /// The unsigned reading of a bound, or `None` when it is not an integer
     /// this split understands.
     fn unsigned(datum: Option<&Datum>) -> Option<u64> {
@@ -977,24 +979,23 @@ pub fn split_ranges_across_int64_boundary(
             // Go appends the SIGNED half onto the unsigned one and returns a
             // single list: with no order to keep, one scan covers both.
             unsigned_half.extend(signed);
-            return (unsigned_half, Vec::new());
+            return (unsigned_half.into(), Vec::new());
         }
         if desc {
-            (unsigned_half, signed)
+            (unsigned_half.into(), signed)
         } else {
-            (signed, unsigned_half)
+            (signed.into(), unsigned_half)
         }
     };
+    let mut ranges = ranges.into_owned();
     let straddles = unsigned(ranges[index].low_val.first()).is_some_and(|low| low <= boundary);
     if !straddles {
         // A clean cut: every range from `index` on is wholly above the
         // boundary.
-        let mut ranges = ranges;
         let unsigned_half = ranges.split_off(index);
         return order(ranges, unsigned_half);
     }
     // The range at `index` spans the boundary and has to be cut in two.
-    let mut ranges = ranges;
     let tail = ranges.split_off(index);
     let mut signed = ranges;
     let (crossing, rest) = tail.split_first().expect("the straddling range");

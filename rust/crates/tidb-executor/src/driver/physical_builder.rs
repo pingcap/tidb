@@ -5682,7 +5682,7 @@ fn build_index_merge_reader(
             ctx: ctx.clone(),
             client,
             table_plans: tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(table_plan).into_iter().cloned().collect(),
-            columns: ts.columns.clone(),
+            columns: ts.columns.as_slice().into(),
             start_ts: crate::statement_store_ref(ctx).start_ts(),
             avg_row_size: table_plan.cop_avg_row_size(
                 false,
@@ -7275,7 +7275,7 @@ fn build_partial_worker_kv_ranges(
                 for ranges in &grouped_ranges {
                     for &pid in &tables {
                         let (first, second) = tidb_distsql::split_ranges_across_int64_boundary(
-                            ranges.clone(),
+                            ranges.as_slice(),
                             false,
                             scan.desc,
                             table_info.is_common_handle,

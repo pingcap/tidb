@@ -337,7 +337,7 @@ impl CopResponseSink for RuntimeStatsCollSink {
             );
             return;
         }
-        for (index, (summary, plan_id)) in execution_summaries.iter().zip(plan_ids).enumerate() {
+        for (index, (summary, plan_id)) in execution_summaries.iter().zip(plan_ids.iter()).enumerate() {
             let summary = valid(summary).then_some(summary);
             if index + 1 == plan_ids.len() {
                 record_root(summary);

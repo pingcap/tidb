@@ -826,7 +826,7 @@ pub(crate) struct FinalTableReader {
     pub client: std::sync::Arc<dyn tidb_kv::Client>,
     /// Go `tblPlans`, the table scan first.
     pub table_plans: Vec<tidb_planner_core_operator_physicalop::PhysicalPlan>,
-    pub columns: Vec<tidb_model::GoShared<tidb_model::ColumnInfo>>,
+    pub columns: std::sync::Arc<[tidb_model::GoShared<tidb_model::ColumnInfo>]>,
     pub start_ts: u64,
     /// Go `dataAvgRowSize`.
     pub avg_row_size: f64,

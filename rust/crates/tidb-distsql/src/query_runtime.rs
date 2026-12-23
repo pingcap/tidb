@@ -148,7 +148,7 @@ impl<T: QueryTransport> InjectedQueryRuntime<T> {
         request: &TransportRequest,
         mut input: SelectInput,
         result_context: QueryResultContext,
-        cop_plan_ids: Vec<isize>,
+        cop_plan_ids: impl Into<std::sync::Arc<[isize]>>,
         root_plan_id: isize,
         collector_enabled: bool,
     ) -> Result<QuerySelectResult<T::Response>, QueryRuntimeError> {
@@ -251,7 +251,7 @@ pub fn select_with_runtime_stats_over_client(
     request: &TransportRequest,
     mut input: SelectInput,
     result_context: QueryResultContext,
-    cop_plan_ids: Vec<isize>,
+    cop_plan_ids: impl Into<std::sync::Arc<[isize]>>,
     root_plan_id: isize,
     collector_enabled: bool,
 ) -> Result<QuerySelectResult<Box<dyn tidb_kv::Response + Send>>, QueryRuntimeError> {
