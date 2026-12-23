@@ -464,14 +464,17 @@ class TenantSQLTests(unittest.TestCase):
         marks = ["log_mark_" + uuid.uuid4().hex for _ in self.clients]
         for cursor, mark in zip(self.clients, marks):
             cursor.execute("CREATE TABLE %s (id INT)" % mark)
-        search = ("SELECT type, message FROM information_schema.cluster_log WHERE time > NOW() - INTERVAL 5 MINUTE "
-                  "AND time < NOW() + INTERVAL 1 MINUTE AND message LIKE %s")
+        # CLUSTER_LOG takes its time range from literals only: its `time` is a string.
+        search = ("SELECT type, message FROM information_schema.cluster_log "
+                  "WHERE time > %s AND time < %s AND message LIKE %s")
         for index, cursor in enumerate(self.clients):
-            cursor.execute(search, ("%" + marks[index] + "%",))
+            cursor.execute("SELECT CAST(NOW() - INTERVAL 5 MINUTE AS CHAR), CAST(NOW() + INTERVAL 1 MINUTE AS CHAR)")
+            bounds = cursor.fetchone()
+            cursor.execute(search, (*bounds, "%" + marks[index] + "%"))
             rows = cursor.fetchall()
             self.assertTrue(rows, self.tenants[index])
             self.assertEqual({kind for kind, _ in rows}, {"tidb"})
-            cursor.execute(search, ("%" + marks[1 - index] + "%",))
+            cursor.execute(search, (*bounds, "%" + marks[1 - index] + "%"))
             self.assertEqual([message for _, message in cursor.fetchall() if "CREATE TABLE" in message], [])
 
 
