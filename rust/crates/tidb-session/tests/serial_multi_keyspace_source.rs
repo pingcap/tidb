@@ -282,13 +282,13 @@ fn refusal(session: &mut Session, sql: &str) -> Option<(u16, String)> {
     })
 }
 
-/// A multi-keyspace node refuses BR (and its job listings) and PLAN
-/// REPLAYER with `ER_NOT_SUPPORTED_YET` (1235) before they reach the
-/// process-wide BRIE node or external storage (design §10 phase 2, until
-/// phase 3f moves them into each keyspace runtime): the BRIE queue sees no
-/// access. A single-keyspace node runs the same statements as before.
+/// A multi-keyspace node refuses PLAN REPLAYER with `ER_NOT_SUPPORTED_YET`
+/// (1235) before it reaches the process-wide external storage, and a
+/// session without a keyspace runtime's own BRIE jobs never reaches the
+/// process's (design §6.10). A single-keyspace node runs the same
+/// statements as before.
 #[test]
-fn a_multi_keyspace_node_refuses_br_and_plan_replayer() {
+fn a_multi_keyspace_node_refuses_plan_replayer_and_the_process_brie_queue() {
     if !tidb_config_kerneltype::is_next_gen() {
         // Multi-keyspace serving is nextgen only (a classic store names no
         // keyspace for the session to act for).
@@ -299,20 +299,26 @@ fn a_multi_keyspace_node_refuses_br_and_plan_replayer() {
     let mut session = store.new_session().unwrap();
     session.run("use test").unwrap();
     session.run("create table t (a int)").unwrap();
-    let statements = [
-        "backup database * to 'local:///tmp/br-multi-keyspace'",
-        "restore database * from 'local:///tmp/br-multi-keyspace'",
+    let brie_statements = [
+        "backup database * to 'noop://br-multi-keyspace'",
+        "restore database * from 'noop://br-multi-keyspace'",
         "show backups",
         "show restores",
-        "show br job 1",
         "show br job query 1",
         "cancel br job 1",
+    ];
+    let refused = [
+        "backup database * to 'local:///tmp/br-multi-keyspace'",
+        "restore database * from 's3://bucket/br-multi-keyspace'",
         "plan replayer dump explain select a from t",
     ];
     let brie_queue = &*tidb_executor::brie::GLOBAL_BRIE_QUEUE;
     let brie_accesses = brie_queue.accesses();
     tidb_keyspace::set_multi_keyspace_mode(true);
-    for sql in statements {
+    for sql in brie_statements {
+        assert!(refusal(&mut session, sql).is_some(), "{sql} ran");
+    }
+    for sql in refused {
         let (code, message) = refusal(&mut session, sql).unwrap_or_else(|| panic!("{sql} ran"));
         assert_eq!(code, 1235, "{sql}: {message}");
         assert!(message.ends_with("on a multi-keyspace node'"), "{sql}: {message}");
@@ -320,7 +326,7 @@ fn a_multi_keyspace_node_refuses_br_and_plan_replayer() {
     assert_eq!(brie_queue.accesses(), brie_accesses);
 
     tidb_keyspace::set_multi_keyspace_mode(false);
-    for sql in statements {
+    for sql in brie_statements.iter().chain(&refused) {
         if let Some((_, message)) = refusal(&mut session, sql) {
             assert!(!message.contains("multi-keyspace"), "{sql}: {message}");
         }
@@ -1212,7 +1218,7 @@ fn two_keyspaces_run_ddl_with_colliding_ids_at_once() {
         ids.push(table_id(&mut session));
     }
     assert_eq!(ids[0], ids[1], "the keyspaces' table IDs do not collide");
-    tidb_keyspace::set_multi_keyspace_mode(true);
+    let node = SharedNode::start();
     std::thread::scope(|scope| {
         for (tag, _, store) in &stores {
             scope.spawn(move || {
@@ -1260,8 +1266,92 @@ fn two_keyspaces_run_ddl_with_colliding_ids_at_once() {
         assert!(history.iter().all(|row| row[1].contains(&format!("_{tag}")) && !row[1].contains(&format!("_{other}"))), "{tag}: {history:?}");
         jobs.push(history.into_iter().map(|row| row[0].clone()).collect::<std::collections::BTreeSet<_>>());
     }
-    tidb_keyspace::set_multi_keyspace_mode(false);
+    drop(node);
     assert!(!jobs[0].is_disjoint(&jobs[1]), "the keyspaces' job IDs do not collide: {jobs:?}");
+}
+
+/// Multi-keyspace mode as a node boots it: a thread that reads the vardef
+/// statics must carry its tenant's (`tidb-server`'s `cluster_boot`), until
+/// the guard drops.
+struct SharedNode;
+
+impl SharedNode {
+    fn start() -> Self {
+        tidb_keyspace::set_multi_keyspace_mode(true);
+        tidb_vardef::snapshot::require_entered_scope(true);
+        Self
+    }
+}
+
+impl Drop for SharedNode {
+    fn drop(&mut self) {
+        tidb_vardef::snapshot::require_entered_scope(false);
+        tidb_keyspace::set_multi_keyspace_mode(false);
+    }
+}
+
+/// Go broadcasts ANALYZE's flush and the CLUSTER statistics and binding
+/// statements to every TiDB. A node that serves several keyspaces runs each
+/// one itself, in the statement's own keyspace (design §6.8), and the
+/// statement's workers -- ANALYZE's, and a UNION's -- read that keyspace's
+/// settings: two tenants at once get their own rows, buckets and bindings.
+#[test]
+fn two_keyspaces_analyze_and_broadcast_at_once() {
+    if !tidb_config_kerneltype::is_next_gen() {
+        // Multi-keyspace serving is nextgen only.
+        return;
+    }
+    let _modes = ProcessModes::set("ks_a", tidb_config_deploymode::get(), false);
+    let system = MockStoreDomain::create_for_keyspace(tidb_keyspace::SYSTEM).unwrap();
+    let open = |keyspace| tidb_session::domain::mock_store::MockTenant::open(keyspace, &system, None).unwrap();
+    let tenants = [("a", 20, 2, open("ks_a")), ("b", 40, 4, open("ks_b"))];
+    let _node = SharedNode::start();
+    std::thread::scope(|scope| {
+        for (tag, rows, buckets, store) in &tenants {
+            scope.spawn(move || {
+                let mut session = store.new_session().unwrap();
+                let mut run = |sql: &str| {
+                    let result = session.run(sql).unwrap_or_else(|error| panic!("{tag}: {sql}: {error:?}"));
+                    match result {
+                        tidb_session::StmtResult::Rows(rows) => {
+                            rows.into_iter().map(|row| row.iter().map(cell_text).collect::<Vec<_>>()).collect()
+                        }
+                        _ => Vec::new(),
+                    }
+                };
+                run(&format!("set global tidb_analyze_default_num_buckets = {buckets}"));
+                run("set global tidb_analyze_default_num_topn = 0");
+                run("use test");
+                run("create table t (a int, b int, key i (a))");
+                let values = (1..=*rows).map(|i| format!("({i}, {i})")).collect::<Vec<_>>().join(", ");
+                run(&format!("insert into t values {values}"));
+                run(&format!("create global binding for select * from t where a = 1 using select /* {tag} */ * from t use index (i) where a = 1"));
+                let table = run("select tidb_table_id from information_schema.tables where table_schema = 'test' and table_name = 't'")[0][0].clone();
+                for sql in [
+                    "flush stats_delta t cluster",
+                    "analyze table t all columns",
+                    "refresh stats t full cluster",
+                    "admin reload cluster bindings",
+                ] {
+                    run(sql);
+                    assert!(run("show warnings").iter().all(|warning| !warning[2].contains("TiDB server")), "{tag}: {sql}");
+                }
+                assert_eq!(run(&format!("select count from mysql.stats_meta where table_id = {table}")), [[rows.to_string()]], "{tag}");
+                assert_eq!(
+                    run(&format!("select count(*) from mysql.stats_buckets where table_id = {table} and is_index = 1")),
+                    [[buckets.to_string()]],
+                    "{tag}'s buckets"
+                );
+                assert_eq!(run("show global bindings").len(), 1, "{tag}'s bindings");
+                // Every child of the union reads the store on a worker.
+                assert_eq!(
+                    run("select count(*) from (select a from t where b > 0 union all select a from t where b > 0) u"),
+                    [[(2 * rows).to_string()]],
+                    "{tag}"
+                );
+            });
+        }
+    });
 }
 
 /// The session's `@@tidb_last_ddl_info`: its query and `seq_num`.

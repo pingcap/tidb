@@ -138,8 +138,8 @@ pub fn ddl_jobs_not_found(job_ids: &[i64]) -> Vec<Option<String>> {
 /// The administrative statements a session runs (ADMIN, KILL, SHUTDOWN and the
 /// other server controls), as Go's `executor` package's executors for them.
 pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
-    /// The keyspace whose slow-query memory `ADMIN SHOW SLOW` reads (the
-    /// session's; design §6.8).
+    /// The keyspace whose slow-query memory `ADMIN SHOW SLOW` reads and for
+    /// which BACKUP and RESTORE run (the session's; design §6.8).
     fn slow_query_keyspace(&self) -> String {
         String::new()
     }
@@ -1049,18 +1049,18 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             // See `crate::explain`'s module doc for every place
             // this tier's plan text diverges from Go's and why.
             tidb_ast::AdminStmt::Brie(stmt) => {
-                // The BRIE node and job queue are process-wide.
-                crate::multi_keyspace::refuse_on_multi_keyspace_node("BR")?;
                 crate::brie::require_brie_privilege(self, stmt.kind)?;
+                let stmt = &crate::brie::keyspace::tenant_statement(stmt, &self.slow_query_keyspace())?;
+                let queue = crate::brie::keyspace::StatementBrie::current()?.queue;
                 match stmt.kind {
                     tidb_ast::BrieKind::ShowBackupMetadata => {
                         crate::brie::show_meta_next(stmt, &self.session_time_zone()).map(Some)
                     }
                     tidb_ast::BrieKind::ShowQuery => Ok(Some(crate::brie::show_query_next(
-                        &crate::brie::GLOBAL_BRIE_QUEUE, stmt.job_id as u64,
+                        &queue, stmt.job_id as u64,
                     ))),
                     tidb_ast::BrieKind::CancelJob => Ok(Some(crate::brie::cancel_job_next(
-                        &crate::brie::GLOBAL_BRIE_QUEUE, stmt.job_id as u64, self,
+                        &queue, stmt.job_id as u64, self,
                     ))),
                     tidb_ast::BrieKind::Backup | tidb_ast::BrieKind::Restore => {
                         let exec = crate::brie::build_brie(stmt, &self.session_time_zone())?;

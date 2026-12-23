@@ -189,10 +189,11 @@ impl KeyspaceRuntime {
             let bound = tidb_dxf_importinto::bind_import_store(stack.factory.vardef(), import_store)
                 .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
             stack.workers.push(Box::new(bound));
+            crate::cluster_boot::bind_brie_node(&mut stack, &authority)?;
         } else {
             tidb_dxf_importinto::set_import_store(Some(import_store));
+            crate::cluster_boot::install_brie_node(&stack, &authority);
         }
-        crate::cluster_boot::install_brie_node(&stack, &authority);
         // Go `BootstrapSession` ends with `dom.InitDistTaskLoop()`; the loop
         // retires before the GC worker, as Go's `Domain.Close` stops it before
         // the store closes.

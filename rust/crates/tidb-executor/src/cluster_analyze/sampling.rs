@@ -753,12 +753,12 @@ impl SamplingCancellation {
         let killed = killer.get_kill_event_chan();
         let (done, finished) = tidb_goruntime::chan::bounded(1);
         let worker = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
-            .name("analyze-cancel".to_owned()), tidb_cpuprofile::labels::inherit(move || {
+            .name("analyze-cancel".to_owned()), tidb_cpuprofile::labels::inherit(tidb_vardef::snapshot::inherit(move || {
                 tidb_goruntime::select! {
                     recv(killed) -> _ => cancellation.cancel(),
                     recv(finished) -> _ => {},
                 }
-            }))
+            })))
             .map_err(|e| AnalyzeError::unsupported(e.to_string()))?;
         Ok(Self {
             done,
@@ -828,7 +828,7 @@ where
         .filter(|(_, index)| index_requires_ndv_scan(table, &plan, index))
         .collect::<Vec<_>>();
     let (collected, special) = tidb_goruntime::thread::scope(|scope| {
-        let special = scope.spawn(tidb_cpuprofile::labels::inherit(|| {
+        let special = scope.spawn(tidb_cpuprofile::labels::inherit(tidb_vardef::snapshot::inherit(|| {
             handle_ndv_for_special_indexes(
                 opener,
                 table,
@@ -842,7 +842,7 @@ where
                 resource_group,
                 ndv_jobs,
             )
-        }));
+        })));
         let collected = collect_regions(
             opener,
             &schema,
@@ -955,7 +955,7 @@ where
         for _ in 0..workers {
             let task_rx = task_rx.clone();
             let (results, failure, cancellation, jobs, finish) = (&results, &failure, cancellation.clone(), &jobs, &finish);
-            scope.spawn(tidb_cpuprofile::labels::inherit(move || {
+            scope.spawn(tidb_cpuprofile::labels::inherit(tidb_vardef::snapshot::inherit(move || {
                 // Go `subIndexWorkerForNDV`.
                 for task in task_rx.iter() {
                     if let (Some(job), Some((lifecycle, _))) = (&jobs[task], ndv_jobs) {
@@ -1003,7 +1003,7 @@ where
                         }
                     }
                 }
-            }));
+            })));
         }
     });
     if let Some(error) = failure.into_inner().expect("special index NDV failure") {
@@ -1178,7 +1178,7 @@ fn build_sampling_collector<R: tidb_distsql::query_runtime::QueryResponse>(
             let merge_task_rx = merge_task_rx.clone();
             let merge_result_tx = merge_result_tx.clone();
             let task_canceled = &task_canceled;
-            scope.spawn(tidb_cpuprofile::labels::inherit(move || {
+            scope.spawn(tidb_cpuprofile::labels::inherit(tidb_vardef::snapshot::inherit(move || {
                 let merged = crate::analyze::panic_recovery::recover_analyze_panic(|| {
                     sub_merge_worker(&merge_task_rx, schema, plan, policy, progress, mem_tracker, index)
                 })
@@ -1187,12 +1187,12 @@ fn build_sampling_collector<R: tidb_distsql::query_runtime::QueryResponse>(
                     task_canceled.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
                 let _ = merge_result_tx.send(merged);
-            }));
+            })));
         }
         drop(merge_task_rx);
         drop(merge_result_tx);
         // Merge the results from the workers.
-        let root_merge = scope.spawn(tidb_cpuprofile::labels::inherit(|| {
+        let root_merge = scope.spawn(tidb_cpuprofile::labels::inherit(tidb_vardef::snapshot::inherit(|| {
             let mut root = RowSampleCollector::new(plan.slot_count(), policy);
             let mut err = None;
             for merged in merge_result_rx.iter() {
@@ -1207,7 +1207,7 @@ fn build_sampling_collector<R: tidb_distsql::query_runtime::QueryResponse>(
                 }
             }
             err.map_or(Ok(root), Err)
-        }));
+        })));
         let read = read_data_and_send_task(result, &merge_task_tx, &task_canceled, killer, mem_tracker);
         drop(merge_task_tx);
         let merged = root_merge
