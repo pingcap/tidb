@@ -6336,6 +6336,7 @@ func (b *executorBuilder) buildBatchPointGet(plan *physicalop.BatchPointGetPlan)
 	decoder := NewRowDecoder(b.sctx, plan.Schema(), plan.TblInfo)
 	e := &BatchPointGetExec{
 		BaseExecutor:       exec.NewBaseExecutor(b.sctx, plan.Schema(), plan.ID()),
+		commitTSIdx:        -1,
 		indexUsageReporter: b.buildIndexUsageReporter(plan, true),
 		tblInfo:            plan.TblInfo,
 		idxInfo:            plan.IndexInfo,
@@ -6384,7 +6385,16 @@ func (b *executorBuilder) buildBatchPointGet(plan *physicalop.BatchPointGetPlan)
 		b.err = err
 		return nil
 	}
-	e.trackRowVersion = kv.EnableExpectedRowVersion && plan.TblInfo.TempTableType == model.TempTableNone && (plan.Lock || b.dmlInput == plan)
+	if kv.EnableExpectedRowVersion && plan.TblInfo.TempTableType == model.TempTableNone {
+		// A locking BatchPointGet observes the keys itself. Otherwise the
+		// parent may need the row version after applying a filter.
+		if !plan.Lock {
+			e.commitTSIdx = slices.IndexFunc(plan.Schema().Columns, func(col *expression.Column) bool {
+				return col.ID == model.ExtraCommitTSID
+			})
+		}
+		e.trackRowVersion = plan.Lock || b.dmlInput == plan || e.commitTSIdx >= 0
+	}
 	if !e.trackRowVersion && plan.TblInfo.TableCacheStatusType == model.TableCacheStatusEnable {
 		if err := validateCachedTableSchema(plan.Schema()); err != nil {
 			b.err = err

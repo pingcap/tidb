@@ -1162,6 +1162,7 @@ func TestExpectedRowVersionCommit(t *testing.T) {
 		{"optimistic", partial},
 		{"optimistic", "update rv_inputs set v=v+1 where id=1"},
 		{"optimistic", "update rv_inputs set v=v+1 where id in (1,7)"},
+		{"optimistic", "update rv_inputs set v=v+1 where id in (0,1,2) and v=5"},
 		{"optimistic", "update rv_inputs set v=v+1 where i=11 and v=5"},
 		{"optimistic", "update rv_inputs use index(i) set v=v+1 where i<12"},
 		{"optimistic", "update /*+ use_index_merge(rv_inputs,primary,i) */ rv_inputs set v=v+1 where id=7 or i=11"},

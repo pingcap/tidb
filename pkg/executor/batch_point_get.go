@@ -68,6 +68,8 @@ type BatchPointGetExec struct {
 	waitTime       int64
 	inited         uint32
 	values         [][]byte
+	commitTSIdx    int
+	rowCommitTS    []uint64
 	index          int
 	rowDecoder     *rowcodec.ChunkDecoder
 	keepOrder      bool
@@ -241,6 +243,12 @@ func (e *BatchPointGetExec) Next(ctx context.Context, req *chunk.Chunk) error {
 		err := DecodeRowValToChunk(sctx, schema, e.tblInfo, handle, val, req, e.rowDecoder)
 		if err != nil {
 			return err
+		}
+		// The decoder leaves the internal column NULL for local writes.
+		if e.commitTSIdx >= 0 && e.rowCommitTS[e.index] != 0 {
+			col := req.Column(e.commitTSIdx)
+			col.Uint64s()[e.index-start] = e.rowCommitTS[e.index]
+			col.SetNull(e.index-start, false)
 		}
 		e.index++
 	}
@@ -476,6 +484,9 @@ func (e *BatchPointGetExec) initialize(ctx context.Context) error {
 		existKeys = make([]kv.Key, 0, 2*len(values))
 	}
 	e.values = make([][]byte, 0, len(values))
+	if e.commitTSIdx >= 0 {
+		e.rowCommitTS = make([]uint64, 0, len(values))
+	}
 	for i, key := range keys {
 		val := values[string(key)]
 		if val.IsValueEmpty() {
@@ -512,7 +523,9 @@ func (e *BatchPointGetExec) initialize(ctx context.Context) error {
 			}
 			continue
 		}
-		if e.trackRowVersion && val.CommitTS != 0 {
+		if e.commitTSIdx >= 0 {
+			e.rowCommitTS = append(e.rowCommitTS, val.CommitTS)
+		} else if e.trackRowVersion && val.CommitTS != 0 {
 			if err := e.Ctx().GetSessionVars().TxnCtx.RowVersions.Observe(key, val.CommitTS); err != nil {
 				return err
 			}
