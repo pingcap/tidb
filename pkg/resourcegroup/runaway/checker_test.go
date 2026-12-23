@@ -374,6 +374,7 @@ func TestCheckThresholds(t *testing.T) {
 		}
 		wg.Wait()
 		require.EqualValues(t, 1, provider.lookups.Load())
+		require.Equal(t, "missing", c.settings.SwitchGroupName)
 		require.Len(t, m.runawayQueriesChan, 2) // The watch match and the threshold crossing.
 
 		w.Finish()

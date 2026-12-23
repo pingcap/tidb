@@ -96,11 +96,12 @@ func (w *WriteChecker) snapshot() (string, uint64) {
 		case rmpb.RunawayAction_SwitchGroup:
 			// A missing target can require a PD request. Resolve it only when a
 			// batch needs the switch, preserving any watch action on failure.
+			target := w.settings.SwitchGroupName
 			w.writeSwitchOnce.Do(func() {
-				w.writeSwitchGroup = w.checkSwitchGroupName(w.settings.SwitchGroupName)
+				w.writeSwitchValid = w.checkSwitchGroupName(target) != ""
 			})
-			if w.writeSwitchGroup != "" {
-				group = w.writeSwitchGroup
+			if w.writeSwitchValid {
+				group = target
 			}
 		}
 	}

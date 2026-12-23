@@ -68,9 +68,9 @@ type Checker struct {
 	markedByIdentifyInRunawaySettings atomic.Bool
 	// markedByQueryWatchRule is set to true when the query matches the specified watch rules.
 	markedByQueryWatchRule bool
-	// Concurrent write requests and retries share one lookup, including a missing target.
+	// Concurrent write requests and retries share the validation result for settings.SwitchGroupName.
 	writeSwitchOnce  sync.Once
-	writeSwitchGroup string
+	writeSwitchValid bool
 }
 
 // NewChecker creates a new RunawayChecker.
