@@ -282,13 +282,13 @@ fn refusal(session: &mut Session, sql: &str) -> Option<(u16, String)> {
     })
 }
 
-/// A multi-keyspace node refuses BR (and its job listings) and PLAN
-/// REPLAYER with `ER_NOT_SUPPORTED_YET` (1235) before they reach the
-/// process-wide BRIE node or external storage (design §10 phase 2, until
-/// phase 3f moves them into each keyspace runtime): the BRIE queue sees no
-/// access. A single-keyspace node runs the same statements as before.
+/// A multi-keyspace node refuses PLAN REPLAYER with `ER_NOT_SUPPORTED_YET`
+/// (1235) before it reaches the process-wide external storage, and a
+/// session without a keyspace runtime's own BRIE jobs never reaches the
+/// process's (design §6.10). A single-keyspace node runs the same
+/// statements as before.
 #[test]
-fn a_multi_keyspace_node_refuses_br_and_plan_replayer() {
+fn a_multi_keyspace_node_refuses_plan_replayer_and_the_process_brie_queue() {
     if !tidb_config_kerneltype::is_next_gen() {
         // Multi-keyspace serving is nextgen only (a classic store names no
         // keyspace for the session to act for).
@@ -299,20 +299,26 @@ fn a_multi_keyspace_node_refuses_br_and_plan_replayer() {
     let mut session = store.new_session().unwrap();
     session.run("use test").unwrap();
     session.run("create table t (a int)").unwrap();
-    let statements = [
-        "backup database * to 'local:///tmp/br-multi-keyspace'",
-        "restore database * from 'local:///tmp/br-multi-keyspace'",
+    let brie_statements = [
+        "backup database * to 'noop://br-multi-keyspace'",
+        "restore database * from 'noop://br-multi-keyspace'",
         "show backups",
         "show restores",
-        "show br job 1",
         "show br job query 1",
         "cancel br job 1",
+    ];
+    let refused = [
+        "backup database * to 'local:///tmp/br-multi-keyspace'",
+        "restore database * from 's3://bucket/br-multi-keyspace'",
         "plan replayer dump explain select a from t",
     ];
     let brie_queue = &*tidb_executor::brie::GLOBAL_BRIE_QUEUE;
     let brie_accesses = brie_queue.accesses();
     tidb_keyspace::set_multi_keyspace_mode(true);
-    for sql in statements {
+    for sql in brie_statements {
+        assert!(refusal(&mut session, sql).is_some(), "{sql} ran");
+    }
+    for sql in refused {
         let (code, message) = refusal(&mut session, sql).unwrap_or_else(|| panic!("{sql} ran"));
         assert_eq!(code, 1235, "{sql}: {message}");
         assert!(message.ends_with("on a multi-keyspace node'"), "{sql}: {message}");
@@ -320,7 +326,7 @@ fn a_multi_keyspace_node_refuses_br_and_plan_replayer() {
     assert_eq!(brie_queue.accesses(), brie_accesses);
 
     tidb_keyspace::set_multi_keyspace_mode(false);
-    for sql in statements {
+    for sql in brie_statements.iter().chain(&refused) {
         if let Some((_, message)) = refusal(&mut session, sql) {
             assert!(!message.contains("multi-keyspace"), "{sql}: {message}");
         }

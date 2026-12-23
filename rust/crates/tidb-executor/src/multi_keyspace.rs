@@ -16,11 +16,11 @@
 //! keyspace (`rust/docs/design/2026-11-24-multi-keyspace-server.md`, §10
 //! phase 2, "unsupported operations are rejected").
 //!
-//! BR/BRIE and PLAN REPLAYER reach process-wide singletons that belong to
-//! whichever keyspace installed them last: the BRIE node and job queue, and
-//! the global external storage (phase 3f moves them into each keyspace
-//! runtime, as it did with IMPORT INTO's store and DXF task managers). Each statement checks here before it consults any of
-//! them. So do the DDL statements whose effect PD keeps by bare object IDs
+//! PLAN REPLAYER reaches a process-wide singleton that belongs to whichever
+//! keyspace installed it last: the global external storage (phase 3f moves
+//! it into each keyspace runtime, as it did with IMPORT INTO's store, the
+//! DXF task managers and the BRIE node and jobs). It checks here first.
+//! So do the DDL statements whose effect PD keeps by bare object IDs
 //! (TiFlash replicas, FLASHBACK CLUSTER's schedule limits) or that live in
 //! the AutoID service (`AUTO_ID_CACHE=1`), and the statements that read or
 //! change PD's cluster-wide schedulers and affinity groups by keyspace-less
@@ -110,5 +110,27 @@ pub fn refuse_pd_backed_ddl(ddl: &tidb_ast::DdlStmt) -> Result<(), DriverError> 
     match pd_backed_ddl_feature(ddl) {
         Some(feature) => refuse_on_multi_keyspace_node(feature),
         None => Ok(()),
+    }
+}
+
+/// The process's multi-keyspace mode, held by one test of this crate at a
+/// time.
+#[cfg(test)]
+pub(crate) struct SharedNode(#[allow(dead_code)] tidb_goruntime::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl SharedNode {
+    pub(crate) fn enter() -> Self {
+        static ONE: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
+        let guard = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        tidb_keyspace::set_multi_keyspace_mode(true);
+        Self(guard)
+    }
+}
+
+#[cfg(test)]
+impl Drop for SharedNode {
+    fn drop(&mut self) {
+        tidb_keyspace::set_multi_keyspace_mode(false);
     }
 }

@@ -13,24 +13,7 @@
 // limitations under the License.
 
 use super::*;
-
-/// The process mode, held for one test at a time.
-struct SharedNode(#[allow(dead_code)] tidb_goruntime::sync::MutexGuard<'static, ()>);
-
-impl SharedNode {
-    fn enter() -> Self {
-        static ONE: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
-        let guard = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        tidb_keyspace::set_multi_keyspace_mode(true);
-        Self(guard)
-    }
-}
-
-impl Drop for SharedNode {
-    fn drop(&mut self) {
-        tidb_keyspace::set_multi_keyspace_mode(false);
-    }
-}
+use crate::multi_keyspace::SharedNode;
 
 fn url_of(url: &str) -> Result<String, u16> {
     tenant_storage_url("BACKUP", url, "ks_a").map(Cow::into_owned).map_err(|error| error.to_mysql_error().code)
