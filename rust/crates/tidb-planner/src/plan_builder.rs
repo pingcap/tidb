@@ -979,7 +979,7 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     pub skip_cte_consumer_counts: bool,
     /// Go `buildInsert`'s one `TableInfo2SchemaAndNames` of the target, which
     /// `mockTablePlan`, `Insert.tableSchema` and `Schema4OnDuplicate` share.
-    pub(crate) insert_target_schema: std::cell::OnceCell<(Schema, Vec<FieldName>)>,
+    pub(crate) insert_target_schema: std::cell::OnceCell<(std::sync::Arc<Schema>, std::sync::Arc<Vec<FieldName>>)>,
     /// Go `buildInsert`'s `mockTablePlan`: `build_insert` draws it, the VALUES
     /// lists are rewritten over it.
     pub(crate) mock_table_plan: Option<LogicalPlan>,

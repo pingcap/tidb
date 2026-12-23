@@ -93,7 +93,7 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("insert into t values (100, 1, 1, 1, 1, 1) on duplicate key update c1 = c1 + 1", &[])],
         cost: [
-            cost(653, 115653, 270, 64496, "BatchGet 1, Prewrite 1, TSO 1"),
+            cost(620, 95446, 269, 64496, "BatchGet 1, Prewrite 1, TSO 1"),
             cost(787, 127906, 310, 64080, "BatchGet 1, PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
@@ -220,7 +220,7 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("delete from t where id = 9", &[]), ("insert into t values (9, 9, 2, 9, 9, 9)", &[])],
         cost: [
-            cost(809, 140613, 445, 56928, "Get 1, Prewrite 2, TSO 2"),
+            cost(777, 121320, 444, 56928, "Get 1, Prewrite 2, TSO 2"),
             cost(1054, 163984, 524, 52352, "PessimisticLock 2, Prewrite 2, TSO 2"),
         ],
     },
@@ -233,7 +233,7 @@ const SHAPES: &[Shape] = &[
             ("rollback", &[]),
         ],
         cost: [
-            cost(690, 107407, 420, 47136, "TSO 1"),
+            cost(631, 87902, 418, 47136, "TSO 1"),
             cost(693, 107769, 430, 45424, "TSO 1"),
         ],
     },

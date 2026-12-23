@@ -177,7 +177,7 @@ pub fn compile_insert_plan(
     current_db: &str,
     ctx: &crate::StmtContext,
 ) -> Result<CompiledInsert, DriverError> {
-    resolve_insert_target(insert, catalog, current_db, ctx)?;
+    let layout = std::sync::Arc::new(resolve_insert_target(insert, catalog, current_db, ctx)?);
     let optimize = super::start_optimize_region();
     // Go `Optimize`'s warm-up: an INSERT has no fast plan (`optimize.go:361`).
     ctx.advise_txn_warmup();
@@ -185,6 +185,9 @@ pub fn compile_insert_plan(
     crate::table_privilege::check_plan_privilege(ctx, catalog, &planned.visits)?;
     tidb_planner::privilege_check::check_table_mode_check_tables(&planned.table_mode_check_tables)?;
     optimize.end();
+    // Go's `Insert` plan keeps its `Columns`: the execution reads the target
+    // resolved here.
+    layout.keep_in(&dml_root(&physical, "Insert")?.exec_memo);
     Ok(CompiledInsert { physical: std::sync::Arc::new(physical), planned })
 }
 
@@ -551,15 +554,19 @@ impl InsertTargetLayout {
         }
         let layout = std::sync::Arc::new(resolve_insert_target(insert, catalog, current_db, ctx)?);
         if let Some(memo) = memo {
-            let info = layout.table.read_meta();
-            if info.materialized_view.is_none()
-                && info.materialized_view_log.is_none()
-                && info.materialized_view_shadow.is_none()
-            {
-                memo.set(std::sync::Arc::clone(&layout));
-            }
+            layout.keep_in(memo);
         }
         Ok(layout)
+    }
+
+    fn keep_in(self: &std::sync::Arc<Self>, memo: &tidb_planner_core_operator_physicalop::ExecMemo) {
+        let info = self.table.read_meta();
+        if info.materialized_view.is_none()
+            && info.materialized_view_log.is_none()
+            && info.materialized_view_shadow.is_none()
+        {
+            memo.set(std::sync::Arc::clone(self));
+        }
     }
 }
 

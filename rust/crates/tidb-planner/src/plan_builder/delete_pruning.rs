@@ -53,7 +53,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             if select.with.as_ref().is_some_and(|with| {
                 with.ctes
                     .iter()
-                    .any(|cte| go_to_lower(&cte.name) == go_to_lower(name))
+                    .any(|cte| tidb_hack::go_lower_eq(&cte.name, name))
             }) {
                 return None;
             }

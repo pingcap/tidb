@@ -22,7 +22,6 @@ use tidb_datatype::FieldName;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
-use tidb_hack::go_to_lower;
 
 use tidb_infoschema::table_source::TableSource;
 use super::marker::MarkerKind;
@@ -325,7 +324,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                             .as_deref()
                             .or_else(|| candidate.name.last().map(|part| part.as_str()))
                             .unwrap_or_default();
-                        go_to_lower(visible) == alias.0
+                        tidb_hack::go_lower_eq(visible, &alias.0)
                     });
                     tables.push(UpdateTablePos {
                         table_id: table.table_id(),
