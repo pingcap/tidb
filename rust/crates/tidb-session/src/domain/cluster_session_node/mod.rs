@@ -562,7 +562,8 @@ impl ClusterServerSession<'_> {
         // through the DDL (`UnlockTables`), logging a failure. The release
         // runs through the cluster job, never the in-process catalog the
         // driver session would otherwise edit when it drops.
-        if tidb_config::config_tree::config::table_lock_enabled() {
+        // A cross-keyspace session has no Domain to ask for a DDL executor.
+        if self.session.has_locked_tables() && tidb_config::config_tree::config::table_lock_enabled() {
             let held = self.session.get_all_table_locks();
             let failed = self
                 .node
