@@ -5279,6 +5279,10 @@ func (b *PlanBuilder) buildDataSourceFromCTEMerge(ctx context.Context, cte *ast.
 	return p, nil
 }
 
+func canUseHypoIndexes(vars *variable.SessionVars) bool {
+	return vars.StmtCtx.InExplainStmt && !(vars.InExplainExplore && vars.StmtCtx.InExplainAnalyzeStmt)
+}
+
 func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, asName *ast.CIStr) (base.LogicalPlan, error) {
 	b.optFlag |= rule.FlagPredicateSimplification
 	dbName := tn.Schema
@@ -5313,7 +5317,7 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 		}
 	}
 	tableInfo := tbl.Meta()
-	if sessionVars.StmtCtx.InExplainStmt {
+	if canUseHypoIndexes(sessionVars) {
 		hypoTblInfo, _ := sessionVars.GetHypoIndexTableInfo(dbName.L, tableInfo)
 		if hypoTblInfo != tableInfo {
 			tbl, err = table.TableFromMeta(tbl.Allocators(nil), hypoTblInfo)
@@ -6949,8 +6953,20 @@ func (b *PlanBuilder) buildDelete(ctx context.Context, ds *ast.DeleteStmt) (base
 		}
 	}
 
+	firstVisit := len(b.visitInfo)
 	p, err := b.buildResultSetNode(ctx, ds.TableRefs.TableRefs, false)
 	if err != nil {
+		// A stale partition can end the build before the single-table DELETE
+		// below replaces its provisional SELECT privilege. Keep prior CTE visits.
+		if b.shouldContinuePrivilegeCheck(err) && ds.Where == nil && ds.Order == nil && len(b.visitInfo) == firstVisit+1 {
+			v := &b.visitInfo[firstVisit]
+			if target, _ := getSingleTableNameAndAlias(ds.TableRefs); target != nil && v.privilege == mysql.SelectPriv && v.table == target.Name.L {
+				v.privilege = mysql.DeletePriv
+				if user := b.ctx.GetSessionVars().User; user != nil {
+					v.err = plannererrors.ErrTableaccessDenied.FastGenByArgs("DELETE", user.AuthUsername, user.AuthHostname, v.table)
+				}
+			}
+		}
 		return nil, err
 	}
 	oldSchema := p.Schema()

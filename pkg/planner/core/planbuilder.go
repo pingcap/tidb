@@ -1545,8 +1545,10 @@ func getPossibleAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, in
 		}
 	}
 
-	// consider hypo-indexes
-	if ctx.GetSessionVars().StmtCtx.InExplainStmt {
+	// EXPLAIN EXPLORE ANALYZE executes each candidate as a regular SELECT.
+	// A hypothetical path would receive execution statistics from a different plan.
+	allowHypo := canUseHypoIndexes(ctx.GetSessionVars())
+	if allowHypo {
 		_, hypoIndexes := ctx.GetSessionVars().GetHypoIndexTableInfo(dbName.L, tblInfo)
 		for _, index := range hypoIndexes {
 			publicPaths = append(publicPaths, &util.AccessPath{Index: index})
@@ -1555,7 +1557,7 @@ func getPossibleAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, in
 	if len(ctx.GetSessionVars().StmtCtx.HintedHypoIndexes) > 0 { // statement-level hypo-indexes from hints
 		if !ctx.GetSessionVars().StmtCtx.InExplainStmt {
 			ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackError("can only use HYPO_INDEX hint in explain-statements"))
-		} else {
+		} else if allowHypo {
 			hintedHypoIndexes := ctx.GetSessionVars().StmtCtx.HintedHypoIndexes
 			originalTableName := tblInfo.Name.L
 			if hintedHypoIndexes[dbName.L] != nil && hintedHypoIndexes[dbName.L][originalTableName] != nil {

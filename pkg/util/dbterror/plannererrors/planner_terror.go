@@ -55,6 +55,10 @@ func IsMissingSchemaObject(err error) bool {
 // bindings after privilege checks. Schema changes can invalidate partition
 // references, column resolution, GROUP BY dependencies or SELECT * arity.
 func IsStaleBindingError(err error) bool {
+	// Subquery arity errors can originate in either the expression or planner class.
+	if e, ok := errors.Cause(err).(*errors.Error); ok && e.Code() == mysql.ErrOperandColumns {
+		return true
+	}
 	return IsMissingSchemaObject(err) || ErrPartitionClauseOnNonpartitioned.Equal(err) ||
 		ErrAmbiguous.Equal(err) || ErrFieldNotInGroupBy.Equal(err) ||
 		ErrWrongNumberOfColumnsInSelect.Equal(err) || ErrWrongValueCountOnRow.Equal(err)

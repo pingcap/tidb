@@ -106,7 +106,7 @@ func (ba *bindingAuto) ExplorePlansForSQL(stmtSCtx base.PlanContext, sqlOrDigest
 		return nil, err
 	}
 
-	generatedPlans, err := ba.planGenerator.Generate(stmtSCtx, currentDB, sqlOrDigest, charset, collation, stmtSCtx.GetSessionVars().EnableRedactLog)
+	generatedPlans, err := ba.planGenerator.Generate(stmtSCtx, currentDB, sqlOrDigest, charset, collation, stmtSCtx.GetSessionVars().EnableRedactLog, analyze)
 	if err != nil {
 		return nil, err
 	}

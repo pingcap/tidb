@@ -36,7 +36,7 @@ import (
 
 // PlanGenerator is used to generate new Plan Candidates for this specified query.
 type PlanGenerator interface {
-	Generate(stmtSCtx base.PlanContext, defaultSchema, sql, charset, collation, redactLog string) (plans []*BindingPlanInfo, err error)
+	Generate(stmtSCtx base.PlanContext, defaultSchema, sql, charset, collation, redactLog string, analyze bool) (plans []*BindingPlanInfo, err error)
 }
 
 // planGenerator implements PlanGenerator.
@@ -49,7 +49,7 @@ type planGenerator struct {
 // redactLog is the caller's tidb_redact_log value. Plan text must follow it:
 // pooled sessions otherwise keep the process default, which does not match the
 // session that issued EXPLAIN EXPLORE.
-func (g *planGenerator) Generate(stmtSCtx base.PlanContext, defaultSchema, sql, charset, collation, redactLog string) (plans []*BindingPlanInfo, err error) {
+func (g *planGenerator) Generate(stmtSCtx base.PlanContext, defaultSchema, sql, charset, collation, redactLog string, analyze bool) (plans []*BindingPlanInfo, err error) {
 	// TODO: only support SQL starting with SELECT for now, support other types of SQLs later.
 	// TODO: make this check more strict.
 	sql = strings.TrimSpace(sql)
@@ -64,7 +64,7 @@ func (g *planGenerator) Generate(stmtSCtx base.PlanContext, defaultSchema, sql, 
 		vars.EnableRedactLog = redactLog
 		defer func() { vars.EnableRedactLog = origRedactLog }()
 
-		genedPlans, err := generatePlanWithSCtx(sctx, defaultSchema, sql, charset, collation)
+		genedPlans, err := generatePlanWithSCtx(sctx, defaultSchema, sql, charset, collation, analyze)
 		if err != nil {
 			return err
 		}
@@ -284,17 +284,24 @@ func newStateWithNewFix(old *state, fixID uint64, fixVal string) *state {
 	return newState
 }
 
-func generatePlanWithSCtx(sctx sessionctx.Context, defaultSchema, sql, charset, collation string) (plans []*genedPlan, err error) {
+func generatePlanWithSCtx(sctx sessionctx.Context, defaultSchema, sql, charset, collation string, analyze bool) (plans []*genedPlan, err error) {
 	p := parser.New()
 	stmt, err := p.ParseOneStmt(sql, charset, collation)
 	if err != nil {
 		return nil, err
 	}
-	sctx.GetSessionVars().CurrentDB = defaultSchema
+	// Keep EXPLAIN view checks, but generate executable candidates for ANALYZE.
+	// Restore these flags before the internal statements used to validate hints.
+	sessVars := sctx.GetSessionVars()
+	sc := sessVars.StmtCtx
+	oldExplore, oldAnalyze := sessVars.InExplainExplore, sc.InExplainAnalyzeStmt
+	sessVars.InExplainExplore, sc.InExplainAnalyzeStmt = true, analyze
+	defer func() { sessVars.InExplainExplore, sc.InExplainAnalyzeStmt = oldExplore, oldAnalyze }()
+	sessVars.CurrentDB = defaultSchema
 	// The session comes from a pool: put back everything plan generation changes on it, so the
 	// next user of the session does not inherit the explored values.
-	defer restoreExploredSettings(sctx.GetSessionVars())()
-	sctx.GetSessionVars().CostModelVersion = 2 // cost factor only works on cost-model v2
+	defer restoreExploredSettings(sessVars)()
+	sessVars.CostModelVersion = 2 // cost factor only works on cost-model v2
 	vars, fixes, err := RecordRelevantOptVarsAndFixes(sctx, stmt)
 	if err != nil {
 		return nil, err

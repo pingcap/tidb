@@ -188,6 +188,7 @@ func TestCheckBindingPrivileges(t *testing.T) {
 }
 
 func TestExplainExploreBindings(t *testing.T) {
+	t.Run("AnalyzeHypoIndex", testExplainExploreAnalyzeHypoIndex)
 	t.Run("SetVar", testExplainExploreSetVar)
 	t.Run("PooledSetVar", testExplainExplorePooledSetVar)
 	t.Run("StaleSchema", testExplainExploreStaleSchema)
@@ -210,6 +211,26 @@ func TestExplainExploreBindings(t *testing.T) {
 	}
 	t.Run("WildcardMetadata", testExplainExploreWildcardMetadata)
 	t.Run("WildcardPrivileges", testExplainExploreWildcardPrivileges)
+}
+
+func testExplainExploreAnalyzeHypoIndex(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t1 (a int, b int, c int)")
+	tk.MustExec("insert into t1 values (1, 2, 3)")
+	const sql = "select /*+ hypo_index(t1, idx_a, a), use_index(t1, idx_a) */ a from t1 where a=1"
+	rows := tk.MustQuery("explain explore analyze " + sql).Rows()
+	require.NotEmpty(t, rows)
+	for _, row := range rows {
+		require.Equal(t, "1", row[5])
+		require.Contains(t, row[2], "TableFullScan")
+	}
+	// Without execution, hypothetical indexes remain valid for exploration.
+	rows = tk.MustQuery("explain explore " + sql).Rows()
+	require.NotEmpty(t, rows)
+	require.Contains(t, rows[0][2], "IndexRangeScan")
+	require.Equal(t, "0", rows[0][5])
 }
 
 func testExplainExploreSetVar(t *testing.T) {
@@ -262,6 +283,13 @@ func testExplainExplorePooledSetVar(t *testing.T) {
 	plans, err = handle.ExplorePlansForSQL(ctx, "select a, b from t group by a", false)
 	require.NoError(t, err)
 	require.NotEmpty(t, plans)
+
+	pooled.MustExec("set max_execution_time = 12345")
+	plans, err = handle.ExplorePlansForSQL(ctx, "select /*+ set_var(max_execution_time='oops') */ * from t", false)
+	require.NoError(t, err)
+	require.NotEmpty(t, plans)
+	require.EqualValues(t, 12345, pooled.Session().GetSessionVars().MaxExecutionTime)
+	require.Empty(t, pooled.Session().GetSessionVars().StmtCtx.SetVarHintRestore)
 }
 
 func testExplainExploreStaleSchema(t *testing.T) {
@@ -277,6 +305,9 @@ func testExplainExploreStaleSchema(t *testing.T) {
 		{"DroppedPartition", []string{"create table pt" + partitions},
 			"select * from pt partition(p0)", "alter table pt drop partition p0",
 			mysql.ErrUnknownPartition, []string{"select on test.pt"}},
+		{"DeletePartition", []string{"create table dp" + partitions},
+			"delete from dp partition(p0)", "alter table dp drop partition p0",
+			mysql.ErrUnknownPartition, []string{"delete on test.dp"}},
 		{"RemovedPartitioning", []string{"create table pu" + partitions},
 			"select * from pu partition(p0)", "alter table pu remove partitioning",
 			mysql.ErrPartitionClauseOnNonpartitioned, []string{"select on test.pu"}},
@@ -286,6 +317,9 @@ func testExplainExploreStaleSchema(t *testing.T) {
 		{"InsertArity", []string{"create table sa(a int)", "create table da(a int)"},
 			"insert into da select * from sa", "alter table sa add column b int",
 			mysql.ErrWrongValueCountOnRow, []string{"select on test.sa", "insert on test.da"}},
+		{"SubqueryArity", []string{"create table t(a int)", "create table sub(x int)"},
+			"select a from t where a in (select * from sub)", "alter table sub add column y int",
+			mysql.ErrOperandColumns, []string{"select on test.t", "select on test.sub"}},
 		{"InsertTarget", []string{"create table src(a int, b int)", "create table dst(a int)"},
 			"insert into dst select a from src", "alter table src drop column a",
 			mysql.ErrBadField, []string{"insert on test.dst", "select on test.src"}},
