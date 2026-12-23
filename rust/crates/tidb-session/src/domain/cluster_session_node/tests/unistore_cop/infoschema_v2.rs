@@ -373,3 +373,46 @@ fn an_evicted_v2_table_reports_auto_increment_zero() {
     latest.v2().expect("infoschema v2").evict_table("test", "t");
     assert_eq!(displayed(rows(&mut tk, query)), [["0"]]);
 }
+
+/// The session's copy of the schema stays the published image while no DDL
+/// runs, so a transaction's first use of a table (Go
+/// `tryLockMDLAndUpdateSchemaIfNecessary`) is one identity check instead of a
+/// walk of the latest schema.
+#[test]
+fn a_session_stays_on_the_published_schema_image() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = testkit(&stack, 9301);
+    tk.must_exec("use test");
+    tk.must_exec("create table image_t (id int primary key, v int)");
+    tk.must_exec("insert into image_t values (1, 1), (2, 2)");
+    let on_latest = |session: &mut Session| {
+        let shared = session.shared_catalog();
+        let catalog = shared.lock().unwrap();
+        let image = catalog.name_resolution_image().expect("no temporary tables");
+        session.latest_info_schema.as_ref().unwrap().version_of_image(image).is_some()
+    };
+    let mut lost = Vec::new();
+    for sql in [
+        "select v from image_t where id = 1",
+        "select sum(v) from image_t where id between 1 and 2",
+        "begin",
+        "select v from image_t where id = 1",
+        "update image_t set v = v + 1 where id = 1",
+        "delete from image_t where id = 2",
+        "insert into image_t values (2, 2)",
+        "commit",
+        "begin",
+        "select v from image_t where id = 1",
+        "commit",
+    ] {
+        if sql.starts_with("select") {
+            tk.must_query(sql);
+        } else {
+            tk.must_exec(sql);
+        }
+        if !on_latest(tk.session()) {
+            lost.push(sql);
+        }
+    }
+    assert!(lost.is_empty(), "left the published image after: {lost:?}");
+}

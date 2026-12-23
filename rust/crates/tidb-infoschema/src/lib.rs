@@ -423,12 +423,10 @@ pub struct InfoSchema {
     /// computed once: every statement asks (its sequence check), and the
     /// image is immutable once shared (`schema_mut` clears it).
     read_only_schemas: ImageMemo<std::collections::BTreeMap<String, String>>,
-    /// Memoized answer of walking EVERY database's table map for GLOBAL
-    /// temporary tables, valid as of one `metadata_version`. Without the memo
-    /// the walk runs twice per statement (`txn`'s overlay guard swaps global
-    /// row storage in and out), which is pure overhead for the sessions that
-    /// hold no temporary tables -- every OLTP workload.
-    temporary_sweep: Option<(u64, Vec<(String, String)>)>,
+    /// The GLOBAL temporary tables of this metadata version, as every
+    /// statement's overlay guard asks for them; shared and invalidated as
+    /// [`Self::latest_index_schema`] is.
+    global_temporary_tables: tidb_goruntime::sync::OnceLock<Arc<[(String, String)]>>,
     /// The planner's memory-table columns (Go `buildColumnInfo`'s
     /// `ColumnInfo`s), keyed by the stored table's shared column list, which
     /// each entry holds, so a key names one list for as long as it is here.
@@ -438,6 +436,14 @@ pub struct InfoSchema {
     /// The planner's memory-table map, reused by every version whose memory
     /// databases are the same (see [`crate::planner_view::PlannerSchemaImage`]).
     memory_planner_part: Arc<tidb_goruntime::sync::Mutex<crate::planner_view::MemorySchemaPart>>,
+}
+
+impl InfoSchema {
+    /// Forgets what was derived from the tables this image had.
+    fn drop_table_set_views(&mut self) {
+        self.latest_index_schema.take();
+        self.global_temporary_tables.take();
+    }
 }
 
 /// [`SessionExtendedInfoSchema::name_resolution_image`]'s identity: compare
@@ -586,7 +592,7 @@ impl SessionExtendedInfoSchema {
         self.start_new_image();
         self.table_id_names = Default::default();
         self.schema_mut().v1_metadata_by_id = None;
-        self.schema_mut().latest_index_schema.take();
+        self.schema_mut().drop_table_set_views();
     }
 
     /// Go `Builder`'s load timestamp and staged V2 diff state, copied into
@@ -1005,7 +1011,7 @@ impl SessionExtendedInfoSchema {
                 schema_meta_version: 0,
                 latest_index_schema: tidb_goruntime::sync::OnceLock::new(),
                 read_only_schemas: ImageMemo::default(),
-                temporary_sweep: None,
+                global_temporary_tables: tidb_goruntime::sync::OnceLock::new(),
                 memory_columns: Arc::default(),
                 memory_planner_part: Arc::default(),
                 foreign_keys_present: false,
@@ -2485,7 +2491,7 @@ impl SessionExtendedInfoSchema {
 
     fn bump_metadata_version(&mut self) {
         self.schema_mut().metadata_version = next_metadata_version();
-        self.schema_mut().latest_index_schema.take();
+        self.schema_mut().drop_table_set_views();
         self.schema_mut().v1_metadata_by_id = None;
         self.start_new_image();
         self.statistics_schemas = Arc::default();
@@ -2768,7 +2774,7 @@ impl SessionExtendedInfoSchema {
         // Go `MdlTables.AddTable`: one table per name.
         self.mdl_tables.retain(|(kept, _)| kept.database != key.database || kept.table != key.table);
         self.mdl_tables.push((key, entry));
-        self.schema_mut().latest_index_schema.take();
+        self.schema_mut().drop_table_set_views();
         self.start_new_image();
         self.statistics_schemas = Arc::default();
         self.invalidate_table_id_names();

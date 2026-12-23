@@ -102,24 +102,11 @@ impl SessionExtendedInfoSchema {
         ids
     }
 
-    /// [`Self::global_temporary_table_ids`], served from a memo: `txn`'s
-    /// overlay guard asks this twice per statement, and the answer only
-    /// moves when the table set does -- Go asks the same question of
-    /// `temptable`'s own session map in O(1). Keyed on `metadata_version`,
-    /// because exactly its mutators move the table set.
-    pub fn global_temporary_table_ids_memo(&mut self) -> &[(String, String)] {
-        let epoch = self.schema.metadata_version;
-        if self
-            .schema.temporary_sweep
-            .as_ref()
-            .is_none_or(|(at, _)| *at != epoch)
-        {
-            self.schema_mut().temporary_sweep = Some((epoch, self.global_temporary_table_ids()));
-        }
-        match self.schema.temporary_sweep.as_ref() {
-            Some((_, globals)) => globals.as_slice(),
-            None => unreachable!("just stored"),
-        }
+    /// [`Self::global_temporary_table_ids`], walked once per image and shared
+    /// by every session on it: `txn`'s overlay guard asks twice per
+    /// statement, and Go answers from `temptable`'s session map in O(1).
+    pub fn global_temporary_table_ids_memo(&self) -> &[(String, String)] {
+        self.schema.global_temporary_tables.get_or_init(|| self.global_temporary_table_ids().into())
     }
 
     /// Resolves a durable DDL target without the session's local name
