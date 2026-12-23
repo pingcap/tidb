@@ -2738,3 +2738,131 @@ func TestInsertValuesSubqueryChecksSelectPrivilege(t *testing.T) {
 	tk.MustExec(`INSERT INTO insert_subq_atk.exfil VALUES (2, (SELECT secret FROM insert_subq_secret.victim WHERE id = 1))`)
 	rootTk.MustQuery(`SELECT v FROM insert_subq_atk.exfil WHERE id = 2`).Check(testkit.Rows("topsecret"))
 }
+
+func TestSubqueryPreEvaluationChecksSelectPrivilege(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec(`CREATE DATABASE pre_eval_secret`)
+	rootTk.MustExec(`CREATE TABLE pre_eval_secret.victim (id INT PRIMARY KEY, secret VARCHAR(32))`)
+	rootTk.MustExec(`INSERT INTO pre_eval_secret.victim VALUES (1, 'topsecret')`)
+	rootTk.MustExec(`CREATE DATABASE pre_eval_atk`)
+	rootTk.MustExec(`CREATE USER 'pre_eval_low'@'%'`)
+	rootTk.MustExec(`GRANT USAGE ON *.* TO 'pre_eval_low'@'%'`)
+	rootTk.MustExec(`GRANT CREATE TEMPORARY TABLES ON pre_eval_atk.* TO 'pre_eval_low'@'%'`)
+
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{
+		Username: "pre_eval_low", Hostname: "%", AuthUsername: "pre_eval_low", AuthHostname: "%",
+	}, nil, nil, nil))
+	tk.MustExec(`USE pre_eval_atk`)
+
+	err := tk.ExecToErr(`SELECT * FROM pre_eval_secret.victim`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+
+	// Non-correlated subqueries are pre-evaluated while the plan is built,
+	// before the statement-level privilege check. They must be denied without
+	// running: UUID_TO_BIN echoes its argument in the error text, so executing
+	// them used to leak the value through error 1411 (WH-0747 / WH-0678).
+	for _, sql := range []string{
+		`SELECT (SELECT UUID_TO_BIN(secret) FROM pre_eval_secret.victim WHERE id = 1)`,
+		`SELECT (SELECT IF(SUBSTRING(secret, 1, 1) = 't', UUID_TO_BIN(secret), 0) FROM pre_eval_secret.victim WHERE id = 1)`,
+		`SELECT (SELECT (SELECT UUID_TO_BIN(secret) FROM pre_eval_secret.victim WHERE id = 1))`,
+		`SELECT EXISTS(SELECT 1 FROM pre_eval_secret.victim WHERE id = 1 AND UUID_TO_BIN(secret) IS NULL)`,
+		`SET @v = (SELECT UUID_TO_BIN(secret) FROM pre_eval_secret.victim WHERE id = 1)`,
+		`SELECT (SELECT UUID_TO_BIN(SUBSTRING(GROUP_CONCAT(user, host, authentication_string), 1, 100)) FROM mysql.user)`,
+	} {
+		err := tk.ExecToErr(sql)
+		require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "sql: %s, unexpected error: %v", sql, err)
+		require.Contains(t, err.Error(), "SELECT command denied")
+		require.NotContains(t, err.Error(), "topsecret")
+	}
+
+	// Local temporary tables are exempt from privilege checks; the early
+	// subquery check must keep that exemption.
+	tk.MustExec(`CREATE TEMPORARY TABLE tmp_local (v INT)`)
+	tk.MustExec(`INSERT INTO tmp_local VALUES (1)`)
+	tk.MustQuery(`SELECT (SELECT v FROM tmp_local)`).Check(testkit.Rows("1"))
+
+	// Correlated subqueries are not pre-evaluated; they keep relying on the
+	// statement-level check, so the denial is unchanged.
+	err = tk.ExecToErr(`SELECT (SELECT secret FROM pre_eval_secret.victim WHERE victim.id = tmp_local.v) FROM tmp_local`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+
+	// With SELECT granted the same statements behave as before.
+	rootTk.MustExec(`GRANT SELECT ON pre_eval_secret.* TO 'pre_eval_low'@'%'`)
+	tk.MustQuery(`SELECT (SELECT secret FROM pre_eval_secret.victim WHERE id = 1)`).Check(testkit.Rows("topsecret"))
+	tk.MustQuery(`SELECT EXISTS(SELECT 1 FROM pre_eval_secret.victim WHERE id = 1)`).Check(testkit.Rows("1"))
+	tk.MustExec(`SET @v = (SELECT secret FROM pre_eval_secret.victim WHERE id = 1)`)
+	tk.MustQuery(`SELECT @v`).Check(testkit.Rows("topsecret"))
+	tk.MustQuery(`SELECT (SELECT secret FROM pre_eval_secret.victim WHERE victim.id = tmp_local.v) FROM tmp_local`).Check(testkit.Rows("topsecret"))
+}
+
+func TestSubqueryPreEvaluationDefinerView(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec(`CREATE DATABASE definer_secret`)
+	rootTk.MustExec(`CREATE TABLE definer_secret.base (id INT PRIMARY KEY, c INT)`)
+	rootTk.MustExec(`INSERT INTO definer_secret.base VALUES (1, 42)`)
+	// Default views are SQL SECURITY DEFINER. The bodies hold non-correlated
+	// subqueries over a base table the caller is not allowed to read.
+	rootTk.MustExec(`CREATE VIEW definer_secret.v AS SELECT (SELECT c FROM definer_secret.base WHERE id = 1) AS x`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_exists AS SELECT EXISTS(SELECT 1 FROM definer_secret.base WHERE id = 1) AS x`)
+	rootTk.MustExec(`CREATE USER 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_exists TO 'definer_low'@'%'`)
+
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{
+		Username: "definer_low", Hostname: "%", AuthUsername: "definer_low", AuthHostname: "%",
+	}, nil, nil, nil))
+
+	// The caller only needs SELECT on the view; the definer's privileges cover
+	// the base table. The subqueries must not be pre-evaluated under the caller
+	// before the definer verification runs.
+	tk.MustQuery(`SELECT * FROM definer_secret.v`).Check(testkit.Rows("42"))
+	tk.MustQuery(`SELECT * FROM definer_secret.v_exists`).Check(testkit.Rows("1"))
+	tk.MustQuery(`SELECT (SELECT x FROM definer_secret.v) AS y`).Check(testkit.Rows("42"))
+}
+
+func TestSubqueryPreEvaluationSEMSysVar(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec(`CREATE USER 'sem_low'@'%'`)
+	rootTk.MustExec(`CREATE USER 'sem_admin'@'%'`)
+	rootTk.MustExec(`GRANT SUPER, RESTRICTED_VARIABLES_ADMIN ON *.* TO 'sem_admin'@'%'`)
+
+	origVer := mysql.TiDBReleaseVersion
+	mysql.TiDBReleaseVersion = "v9.0.0"
+	t.Cleanup(func() {
+		mysql.TiDBReleaseVersion = origVer
+		semv2.Disable()
+	})
+	require.NoError(t, semv2.EnableBy(&semv2.Config{
+		Version:     "1.0",
+		TiDBVersion: "v8.4.0",
+		RestrictedVariables: []semv2.VariableRestriction{
+			{Name: vardef.TiDBColumnarStorageEnabled, Readonly: true, Hidden: true},
+		},
+	}))
+
+	adminTk := testkit.NewTestKit(t, store)
+	require.NoError(t, adminTk.Session().Auth(&auth.UserIdentity{
+		Username: "sem_admin", Hostname: "%", AuthUsername: "sem_admin", AuthHostname: "%",
+	}, nil, nil, nil))
+	adminTk.MustExec(`SET GLOBAL tidb_columnar_storage_enabled = 'ON'`)
+
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{
+		Username: "sem_low", Hostname: "%", AuthUsername: "sem_low", AuthHostname: "%",
+	}, nil, nil, nil))
+
+	// Direct read of the hidden variable is denied with 1227.
+	err := tk.ExecToErr(`SELECT @@GLOBAL.tidb_columnar_storage_enabled`)
+	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_VARIABLES_ADMIN privilege(s) for this operation")
+
+	// Pre-evaluating the subquery used to read the hidden variable first and
+	// surface 1411 (UUID_TO_BIN('x')) when it is ON, leaking its value through
+	// the error channel. The privilege check must come first.
+	err = tk.ExecToErr(`SELECT (SELECT IF(@@GLOBAL.tidb_columnar_storage_enabled = 1, UUID_TO_BIN('x'), 0))`)
+	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_VARIABLES_ADMIN privilege(s) for this operation")
+}

@@ -483,6 +483,31 @@ func (b *PlanBuilder) GetVisitInfo() []visitInfo {
 	return b.visitInfo
 }
 
+// checkSubQueryPrivilege checks the privileges collected since mark before a
+// non-correlated subquery is pre-evaluated during plan building. The
+// statement-level CheckPrivilege runs only after the whole plan is built, so
+// without this check a statement that is finally denied could still observe
+// the subquery result through error messages, warnings or timing.
+// Only the delta since mark is checked: earlier entries belong to the outer
+// statement and may still be transformed by VisitInfo4PrivCheck (for example
+// CREATE TEMPORARY TABLE), so checking them here in raw form could wrongly
+// deny a valid statement.
+func (b *PlanBuilder) checkSubQueryPrivilege(ctx context.Context, mark int) error {
+	pm := privilege.GetPrivilegeManager(b.ctx)
+	if pm == nil {
+		return nil
+	}
+	vs := make([]visitInfo, 0, len(b.visitInfo)-mark)
+	for _, v := range b.visitInfo[mark:] {
+		// Match the statement-level check: local temporary tables need no
+		// privilege check outside CREATE.
+		if needCheckTmpTablePriv(ctx, b.is, v) {
+			vs = append(vs, v)
+		}
+	}
+	return CheckPrivilege(b.ctx.GetSessionVars().ActiveRoles, pm, vs)
+}
+
 // GetTableModeCheckTables returns tables resolved outside ResolveContext (such
 // as expanded views and REFRESH MATERIALIZED VIEW ... COMPLETE OUT OF PLACE
 // targets) that still need a table-mode check.
@@ -927,12 +952,16 @@ func (b *PlanBuilder) buildSet(ctx context.Context, v *ast.SetStmt) (base.Plan, 
 			mockTablePlan := logicalop.LogicalTableDual{RowCount: 1}.Init(b.ctx, b.getSelectOffset())
 			var err error
 			var possiblePlan base.LogicalPlan
+			privMark := len(b.visitInfo)
 			assign.Expr, possiblePlan, err = b.rewrite(ctx, vars.Value, mockTablePlan, nil, true)
 			if err != nil {
 				return nil, err
 			}
 			// It's possible that the subquery of the SET_VAR is a complex one so we need to get the result by evaluating the plan.
 			if _, ok := possiblePlan.(*logicalop.LogicalTableDual); !ok {
+				if err := b.checkSubQueryPrivilege(ctx, privMark); err != nil {
+					return nil, err
+				}
 				physicalPlan, _, err := DoOptimize(ctx, b.ctx, b.optFlag, possiblePlan)
 				if err != nil {
 					return nil, err

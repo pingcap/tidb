@@ -5984,7 +5984,16 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName ast.CI
 		b.ignoreTruncateErrForViewPredicateFolding = originIgnoreTruncateErrForViewPredicateFolding
 	}()
 	nodeW := resolve.NewNodeWWithCtx(selectNode, b.resolveCtx)
+	// A DEFINER view's body is verified against the definer's privileges only
+	// after it is built (see below). Pre-evaluating non-correlated subqueries
+	// during the build would run them under the caller's privileges before that
+	// verification, so defer them to execution time for DEFINER views.
+	originDisableSubQueryPreprocessing := b.disableSubQueryPreprocessing
+	if tableInfo.View.Security == ast.SecurityDefiner {
+		b.disableSubQueryPreprocessing = true
+	}
 	selectLogicalPlan, err := b.Build(ctx, nodeW)
+	b.disableSubQueryPreprocessing = originDisableSubQueryPreprocessing
 	if err != nil {
 		logutil.BgLogger().Warn("build plan for view failed", zap.Error(err))
 		if terror.ErrorNotEqual(err, plannererrors.ErrViewRecursive) &&
