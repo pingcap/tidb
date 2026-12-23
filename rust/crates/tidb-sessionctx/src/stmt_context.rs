@@ -611,24 +611,27 @@ impl Drop for FreezeGuard<'_> {
     }
 }
 
+/// How many free contexts a session keeps: Go's `cachedStmtCtx[2]`, one for
+/// the running statement while the process list holds the previous one's.
+const FREE_STMT_CTXS: usize = 2;
+
 struct CachedStmtCtxSlots {
-    entries: [Option<Arc<StmtContextData>>; 2],
+    /// The contexts no statement, cursor or plan rendering holds, the last
+    /// one released on top: the next statement takes the one whose memory is
+    /// still in the CPU's caches.
+    free: Vec<Arc<StmtContextData>>,
     /// Go `StatementContext.cache.{MemTracker, DiskTracker}` for each of the
     /// two `cachedStmtCtx[2]` slots (`pkg/sessionctx/stmtctx/stmtctx.go:428-434, 1078-1088`).
     trackers: [Option<(Arc<tidb_memory::Tracker>, Arc<tidb_memory::Tracker>)>; 2],
-    created: [bool; 2],
-    last_slot: usize,
     last_tracker_slot: usize,
 }
 
 impl Default for CachedStmtCtxSlots {
     fn default() -> Self {
         Self {
-            entries: [None, None],
+            free: Vec::with_capacity(FREE_STMT_CTXS),
             trackers: [None, None],
-            created: [false, false],
             // Start at 1 so the first statement acquires slot 0, then 1, then 0...
-            last_slot: 1,
             last_tracker_slot: 1,
         }
     }
@@ -647,36 +650,33 @@ struct CachedStmtCtxPool {
 }
 
 impl CachedStmtCtxPool {
-    fn return_slot(&self, slot_idx: u8, data: Arc<StmtContextData>) {
-        let idx = slot_idx as usize;
-        if idx >= 2 {
-            return;
-        }
+    fn release(&self, data: Arc<StmtContextData>) {
         let mut slots = self
             .slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slots.entries[idx].is_none() {
-            slots.entries[idx] = Some(data);
+        if slots.free.len() < FREE_STMT_CTXS {
+            slots.free.push(data);
         }
     }
 }
 
-/// Per-session 2-slot `StmtContext` cache mirroring Go's
-/// `SessionVars.cachedStmtCtx[2]` and `SessionVars.RefCountOfStmtCtx`
-/// (`pkg/sessionctx/variable/session.go:2076-2091`).
+/// Per-session `StmtContext` cache: Go's `SessionVars.cachedStmtCtx[2]` and
+/// `SessionVars.RefCountOfStmtCtx` (`pkg/sessionctx/variable/session.go:2076-2091`).
 ///
-/// Each statement checks out one uniquely-owned slot (`Arc::strong_count == 1`)
-/// so builder `.with_*` mutations stay in-place without copy-on-write clones;
-/// when the statement's last `StmtContext` drops, external statement handles
-/// are released immediately and the cleaned allocation returns to its slot.
+/// Go alternates between its two, so that the process list can still read the
+/// previous statement's. Here whoever reads a context holds it, so a
+/// statement takes any context nobody holds, and is its only owner: builder
+/// `.with_*` mutations stay in place without copy-on-write clones. When the
+/// statement's last `StmtContext` drops, external statement handles are
+/// released immediately and the cleaned allocation is free again.
 #[derive(Default)]
 pub struct CachedStmtCtx {
     pool: Arc<CachedStmtCtxPool>,
 }
 
 impl CachedStmtCtx {
-    /// Creates an empty per-session 2-slot statement-context cache.
+    /// Creates an empty per-session statement-context cache.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -773,7 +773,7 @@ impl CachedStmtCtx {
         }
     }
 
-    /// Acquires a query `StmtContext` from the session's 2-slot cache
+    /// Acquires a query `StmtContext` from the session's cache
     /// (Go `SessionVars.InitStatementContext`), falling back to a fresh
     /// allocation when `RefCountOfStmtCtx.TryFreeze()` fails or the target slot
     /// is still held by an earlier statement.
@@ -795,7 +795,7 @@ impl CachedStmtCtx {
         )
     }
 
-    /// Acquires a DML `StmtContext` from the session's 2-slot cache
+    /// Acquires a DML `StmtContext` from the session's cache
     /// (Go `SessionVars.InitStatementContext`), preserving the exact DML error
     /// policy of [`StmtContext::for_dml_with_session`].
     #[must_use]
@@ -862,31 +862,13 @@ impl CachedStmtCtx {
         }
         let _freeze = FreezeGuard(&self.pool.ref_count);
 
-        let (recycled, bind_slot) = {
-            let mut slots = self
-                .pool
-                .slots
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let next_idx = 1 - slots.last_slot;
-            if let Some(existing) = slots.entries[next_idx].take() {
-                slots.last_slot = next_idx;
-                (Some(existing), Some(next_idx as u8))
-            } else if !slots.created[next_idx] {
-                slots.created[next_idx] = true;
-                slots.last_slot = next_idx;
-                (None, Some(next_idx as u8))
-            } else {
-                // Slot is still in use (e.g. held by an open cursor or worker);
-                // fall back to a fresh unpooled StmtContext like Go's NewStmtCtx.
-                (None, None)
-            }
-        };
-
-        let target = match bind_slot {
-            Some(slot_idx) => RecycleTarget(Some((Arc::downgrade(&self.pool), slot_idx))),
-            None => RecycleTarget(None),
-        };
+        let recycled = self
+            .pool
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .free
+            .pop();
         if let Some(mut arc_data) = recycled {
             if let Some(data) = tidb_hack::shared::unique_mut(&mut arc_data) {
                 data.reset_for_reuse(
@@ -899,7 +881,6 @@ impl CachedStmtCtx {
                     memory,
                     session,
                 );
-                data.recycle = target;
                 return StmtContext(arc_data, handles);
             }
         }
@@ -913,7 +894,7 @@ impl CachedStmtCtx {
             statement_class,
             memory,
             session,
-            target,
+            RecycleTarget(Some(Arc::downgrade(&self.pool))),
             handles,
         )
     }
@@ -953,7 +934,7 @@ impl CachedStmtCtx {
 /// copy of the data (a context changed while others share it) is the
 /// statement's own and returns nowhere.
 #[derive(Default)]
-struct RecycleTarget(Option<(Weak<CachedStmtCtxPool>, u8)>);
+struct RecycleTarget(Option<Weak<CachedStmtCtxPool>>);
 
 impl Clone for RecycleTarget {
     fn clone(&self) -> Self {
@@ -1379,16 +1360,11 @@ impl Drop for StmtContext {
         let Some(data) = tidb_hack::shared::unique_mut(&mut self.0) else {
             return;
         };
-        let Some((pool, slot_idx)) = data
-            .recycle
-            .0
-            .take()
-            .and_then(|(weak, idx)| weak.upgrade().map(|pool| (pool, idx)))
-        else {
+        let Some(pool) = data.recycle.0.as_ref().and_then(Weak::upgrade) else {
             return;
         };
         data.clear_for_pool();
-        pool.return_slot(slot_idx, Arc::clone(&self.0));
+        pool.release(Arc::clone(&self.0));
     }
 }
 
@@ -3293,7 +3269,10 @@ impl StmtContextData {
         session: StmtContextSessionState,
     ) {
         self.reset_cells_in_place();
+        // Where the data returns is the session's, not a statement's.
+        let recycle = std::mem::take(&mut self.recycle);
         self.reset_fields(division_by_zero, truncate, strict, ignore_err, memory, session);
+        self.recycle = recycle;
         self.statement_class = statement_class;
         if !matches!(statement_class, StatementClass::Select) {
             self.set_strict_sql_mode(strict_sql_mode);
@@ -10256,13 +10235,11 @@ mod tests {
         let first: Arc<str> = Arc::from("u1@%");
         let second: Arc<str> = Arc::from("u2@%");
         let acquire = || cache.acquire_for_query(StatementMemory::default(), StmtContextSessionState::default());
-        // Two slots alternate; run each slot once with `first`.
-        drop(acquire().with_user(Some(&first), Some(&first)));
         drop(acquire().with_user(Some(&first), Some(&first)));
         let ctx = acquire();
-        assert_eq!(ctx.current_user_name(), Some("u1@%"), "the reused slot keeps the session's handle");
+        assert_eq!(ctx.current_user_name(), Some("u1@%"), "the reused context keeps the session's handle");
         let ctx = ctx.with_user(Some(&first), Some(&first));
-        assert_eq!(Arc::strong_count(&first), 1 + 2 * 2);
+        assert_eq!(Arc::strong_count(&first), 1 + 2);
         drop(ctx);
         let ctx = acquire().with_user(Some(&second), Some(&second));
         assert_eq!(ctx.current_user_name(), Some("u2@%"));
@@ -10272,7 +10249,7 @@ mod tests {
     }
 
     #[test]
-    fn cached_stmt_ctx_reuses_two_slots_and_resets_state() {
+    fn cached_stmt_ctx_is_reused_and_resets_state() {
         let cache = CachedStmtCtx::new();
 
         let ctx1 = cache
@@ -10298,9 +10275,8 @@ mod tests {
             StatementMemory::default(),
             StmtContextSessionState::default(),
         );
-        let ptr1 = Arc::as_ptr(&ctx2.0);
         let id2 = ctx2.context_id();
-        assert_ne!(ptr0, ptr1);
+        assert_eq!(Arc::as_ptr(&ctx2.0), ptr0);
         assert_ne!(id1, id2);
         assert!(ctx2.strict());
         drop(ctx2);
@@ -10322,14 +10298,26 @@ mod tests {
         assert_eq!(ctx3.affected_rows(), 0);
         assert_eq!(ctx3.updated_rows(), 0);
         assert!(ctx3.cop_warnings.is_empty());
-        drop(ctx3);
+    }
 
-        let ctx4 = cache.acquire_for_query(
-            StatementMemory::default(),
-            StmtContextSessionState::default(),
-        );
-        assert_eq!(Arc::as_ptr(&ctx4.0), ptr1);
-        assert_eq!(Arc::strong_count(&ctx4.0), 1);
+    /// The process list keeps a statement's context for as long as no later
+    /// statement publishes a plan. The statements that follow share the
+    /// session's other context, whichever of the two is held.
+    #[test]
+    fn a_held_stmt_ctx_leaves_the_next_statements_the_other() {
+        let cache = CachedStmtCtx::new();
+        let acquire = || cache.acquire_for_query(StatementMemory::default(), StmtContextSessionState::default());
+        for statements_before in 0..3 {
+            for _ in 0..statements_before {
+                drop(acquire());
+            }
+            let held = acquire().for_deferred_rendering();
+            let other = Arc::as_ptr(&acquire().0);
+            assert_ne!(other, Arc::as_ptr(&held.0));
+            for _ in 0..4 {
+                assert_eq!(Arc::as_ptr(&acquire().0), other);
+            }
+        }
     }
 
     #[test]
@@ -10338,10 +10326,10 @@ mod tests {
 
         let c0 = cache.acquire_for_query(StatementMemory::default(), StmtContextSessionState::default());
         let ptr0 = Arc::as_ptr(&c0.0);
-        drop(c0);
         let c1 = cache.acquire_for_query(StatementMemory::default(), StmtContextSessionState::default());
         let ptr1 = Arc::as_ptr(&c1.0);
         drop(c1);
+        drop(c0);
 
         assert!(cache.ref_count().try_increase());
         let observed = cache.acquire_for_query(
@@ -10387,9 +10375,6 @@ mod tests {
         drop(c0);
 
         assert_eq!(Arc::strong_count(&stmt_tracker), 1);
-
-        let c1 = cache.acquire_for_query(StatementMemory::default(), StmtContextSessionState::default());
-        drop(c1);
 
         let c2 = cache.acquire_for_query(StatementMemory::default(), StmtContextSessionState::default());
         assert_eq!(Arc::as_ptr(&c2.0), ptr0);

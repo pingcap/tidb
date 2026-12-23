@@ -483,12 +483,12 @@ fn statements_stay_within_their_allocation_budgets() {
         (
             "select c1 from t where id = ?",
             &[tidb_param::PreparedValue::SignedLongLong(3)],
-            budget((118, 11_400), (208, 29_600)),
+            budget((112, 10_500), (208, 29_600)),
         ),
         (
             "update t set c1 = c1 + 1 where id = ?",
             &[tidb_param::PreparedValue::SignedLongLong(4)],
-            budget((426, 64_000), (768, 171_600)),
+            budget((394, 56_000), (768, 171_600)),
         ),
         (
             // A re-executed range read rebuilds its cached plan in place (Go
@@ -496,7 +496,7 @@ fn statements_stay_within_their_allocation_budgets() {
             // kept may share the tree, or the rebuild copies it.
             "select c1 from t where id between ? and ?",
             &[tidb_param::PreparedValue::SignedLongLong(3), tidb_param::PreparedValue::SignedLongLong(12)],
-            budget((659, 155_100), (725, 200_000)),
+            budget((600, 133_800), (725, 200_000)),
         ),
     ];
     for (sql, values, (budget, byte_budget)) in prepared_cases {
@@ -526,7 +526,7 @@ fn statements_stay_within_their_allocation_budgets() {
         insert(&mut session);
     }
     let (count, bytes) = measure(20, || insert(&mut session));
-    let (budget, byte_budget) = budget((448, 63_900), (620, 104_000));
+    let (budget, byte_budget) = budget((387, 52_900), (620, 104_000));
     check(count, bytes, budget, byte_budget, &format!("prepared: {sql}"));
     eprintln!("{report}");
     assert!(!over, "a statement exceeds its allocation budget:\n{report}");
