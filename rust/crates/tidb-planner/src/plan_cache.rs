@@ -1431,53 +1431,92 @@ pub fn dirty_statement_tables(
     ids
 }
 
-/// Go `PlanCacheStmt.RelateVersion` of the statement's tables in `catalog`:
-/// table id to `TableInfo.Revision`, sorted by id.
-pub fn relate_versions(
-    catalog: &tidb_infoschema::SessionExtendedInfoSchema,
-    keys: &[tidb_infoschema::CatalogTableKey],
-) -> Vec<(i64, u64)> {
-    let mut versions = keys
-        .iter()
-        .filter_map(|key| match catalog.get_by_key(key) {
-            Some(tidb_infoschema::TableEntry::Kv(table)) => {
-                let info = table.meta();
-                let info = info.read();
-                Some((info.id, info.revision))
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    versions.sort_unstable();
-    versions.dedup();
-    versions
+/// Go `PlanCacheStmt.tbls` with what `planCachePreprocess` and
+/// `NewPlanCacheKey` read off them: a function of the statement's names and
+/// one catalog image, so an execution that finds the image unchanged computes
+/// none of it.
+#[derive(Debug)]
+pub struct ResolvedTables {
+    /// The statement's stored tables.
+    tables: Vec<Arc<tidb_infoschema::TableEntry>>,
+    /// Go `PlanCacheStmt.RelateVersion`: each stored table and its revision,
+    /// sorted.
+    relate_version: Vec<(i64, u64)>,
+    /// The tables whose statistics versions key an entry (Go
+    /// `PlanCacheStmt.tables`).
+    stats_table_ids: Vec<i64>,
+    /// A temporary table refuses the plan cache.
+    has_temporary: bool,
+    /// Every name is an ordinary stored table (Go
+    /// `planCacheSnapshotVersions`' condition).
+    all_stored: bool,
 }
 
-/// Go `planCacheSnapshotVersions` (40c5806c3f6): each table's revision when
-/// every one of them is an ordinary stored table, else none.
-#[must_use]
-pub fn plan_cache_snapshot_versions(
-    catalog: &tidb_infoschema::SessionExtendedInfoSchema,
-    keys: &[tidb_infoschema::CatalogTableKey],
-) -> Option<Vec<(i64, u64)>> {
-    if keys.is_empty() || !masking_policies_absent(catalog) {
-        return None;
-    }
-    let mut versions = Vec::with_capacity(keys.len());
-    for key in keys {
-        let Some(tidb_infoschema::TableEntry::Kv(table)) = catalog.get_by_key(key) else {
-            return None;
+impl ResolvedTables {
+    fn resolve(statement: &PlanCacheStmt, catalog: &SessionExtendedInfoSchema) -> Self {
+        let stored = |key| match catalog.table_handle_by_key(key) {
+            Some(entry) if matches!(&*entry, tidb_infoschema::TableEntry::Kv(_)) => Some(entry),
+            _ => None,
         };
-        let info = table.meta();
-        let info = info.read();
-        if info.is_view() || info.temp_table_type != tidb_model::TempTableType::NONE {
-            return None;
+        let tables: Vec<_> = statement.table_keys.iter().filter_map(stored).collect();
+        let mut resolved = Self {
+            relate_version: Vec::with_capacity(tables.len()),
+            stats_table_ids: statement
+                .stats_table_keys
+                .iter()
+                .filter_map(stored)
+                .filter_map(|entry| match &*entry {
+                    tidb_infoschema::TableEntry::Kv(table) => Some(table.table_id()),
+                    _ => None,
+                })
+                .collect(),
+            has_temporary: false,
+            all_stored: !tables.is_empty() && tables.len() == statement.table_keys.len(),
+            tables,
+        };
+        for entry in &resolved.tables {
+            let tidb_infoschema::TableEntry::Kv(table) = &**entry else {
+                continue;
+            };
+            let info = table.read_meta();
+            resolved.relate_version.push((info.id, info.revision));
+            resolved.has_temporary |= table.temp_table_type() != tidb_model::TempTableType::NONE;
+            resolved.all_stored &= !info.is_view();
         }
-        versions.push((info.id, info.revision));
+        resolved.relate_version.sort_unstable();
+        resolved.relate_version.dedup();
+        resolved
     }
-    versions.sort_unstable();
-    versions.dedup();
-    Some(versions)
+
+    /// Go `NewPlanCacheKey`'s dirty tables: the ones of `dirty_ids`, the
+    /// tables and partitions this transaction wrote, sorted.
+    fn dirty_tables(&self, dirty_ids: &[i64]) -> smallvec::SmallVec<[i64; 4]> {
+        if dirty_ids.is_empty() {
+            return smallvec::SmallVec::new();
+        }
+        let mut dirty: smallvec::SmallVec<[i64; 4]> = self
+            .tables
+            .iter()
+            .filter_map(|entry| {
+                let tidb_infoschema::TableEntry::Kv(table) = &**entry else {
+                    return None;
+                };
+                let written = dirty_ids.contains(&table.table_id())
+                    || table.read_meta().get_partition_info().is_some_and(|partitions| {
+                        partitions
+                            .read()
+                            .definitions
+                            .map_visible(|definition| definition.id)
+                            .iter()
+                            .any(|id| dirty_ids.contains(id))
+                    });
+                written.then(|| table.table_id())
+            })
+            .collect();
+        dirty.sort_unstable();
+        dirty.dedup();
+        dirty
+    }
 }
 
 /// Go `planCacheSnapshotVersions`: "Policy DDL changes the global schema
@@ -1486,15 +1525,6 @@ pub fn plan_cache_snapshot_versions(
 /// so cold policy state also falls back to the global version."
 fn masking_policies_absent(catalog: &tidb_infoschema::SessionExtendedInfoSchema) -> bool {
     catalog.masking_policies_loaded_without_policies()
-}
-
-/// Go `planCachePreprocess`'s temporary-table refusal: no table is temporary.
-#[must_use]
-pub fn tables_cacheable(
-    catalog: &tidb_infoschema::SessionExtendedInfoSchema,
-    keys: &[tidb_infoschema::CatalogTableKey],
-) -> bool {
-    keys.iter().all(|key| !matches!(catalog.get_by_key(key), Some(tidb_infoschema::TableEntry::Kv(table)) if table.temp_table_type() != tidb_model::TempTableType::NONE))
 }
 
 /// Go `PlanCacheStmt`: what PREPARE (or a non-prepared cache entry) keeps of
@@ -1537,9 +1567,7 @@ pub struct PlanCacheStmt {
     /// Go `PlanCacheStmt.tbls`: [`Self::table_keys`] resolved, kept for the
     /// catalog image they were resolved in (Go re-resolves them only when the
     /// schema version moves).
-    pub resolved_tables: tidb_goruntime::sync::Mutex<
-        Option<(tidb_infoschema::CatalogImage, Vec<Option<std::sync::Arc<tidb_infoschema::TableEntry>>>)>,
-    >,
+    pub resolved_tables: Mutex<Option<(tidb_infoschema::CatalogImage, Arc<ResolvedTables>)>>,
 }
 
 /// What [`PlanCacheStmt::get_plan_from_plan_cache`] hands an execution: the
@@ -1570,27 +1598,38 @@ impl PlanCacheStmt {
         self.cache_key = statement_key(&self.current_database, sql);
     }
 
-    /// The statistics version hash an entry of this statement is keyed by.
-    #[must_use]
-    pub fn stats_version_hash(
-        &self,
-        catalog: &SessionExtendedInfoSchema,
-        environment: &crate::plan_cache_utils::PreparedPlanCacheEnvironment,
-    ) -> u64 {
-        environment.stats_version_hash(catalog, &self.stats_table_keys)
+    /// The statement's tables in `catalog`, kept for its image. While LOCAL
+    /// temporary tables are attached there is no image to keep them for.
+    fn resolve_tables(&self, catalog: &SessionExtendedInfoSchema) -> Arc<ResolvedTables> {
+        let Some(image) = catalog.name_resolution_image() else {
+            return Arc::new(ResolvedTables::resolve(self, catalog));
+        };
+        let mut kept = self.resolved_tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*kept {
+            Some((kept_image, tables)) if Arc::ptr_eq(kept_image, image) => Arc::clone(tables),
+            _ => {
+                let tables = Arc::new(ResolvedTables::resolve(self, catalog));
+                *kept = Some((Arc::clone(image), Arc::clone(&tables)));
+                tables
+            }
+        }
     }
 
-    /// Go `planCachePreprocess`'s `stmt.snapshotVersion` (40c5806c3f6):
-    /// set at repeatable read for a read-only statement.
-    fn snapshot_version(
+    /// Go `planCachePreprocess`'s `stmt.snapshotVersion` (40c5806c3f6): a
+    /// read-only statement over ordinary tables at repeatable read keys its
+    /// entry by their revisions.
+    fn snapshot_version<'a>(
         &self,
+        tables: &'a ResolvedTables,
         catalog: &SessionExtendedInfoSchema,
         environment: &crate::plan_cache_utils::PreparedPlanCacheEnvironment,
-    ) -> Option<Vec<(i64, u64)>> {
-        if !environment.repeatable_read() || !self.read_only {
-            return None;
-        }
-        plan_cache_snapshot_versions(catalog, &self.table_keys)
+    ) -> Option<&'a [(i64, u64)]> {
+        (environment.repeatable_read()
+            && self.read_only
+            && tables.all_stored
+            && !tables.has_temporary
+            && masking_policies_absent(catalog))
+        .then_some(&*tables.relate_version)
     }
 
     /// Go `DEALLOCATE` / `COM_STMT_CLOSE`: the current environment's entry,
@@ -1601,11 +1640,12 @@ impl PlanCacheStmt {
         catalog: &SessionExtendedInfoSchema,
         environment: &crate::plan_cache_utils::PreparedPlanCacheEnvironment,
     ) {
-        let snapshot_version = self.snapshot_version(catalog, environment);
+        let tables = self.resolve_tables(catalog);
+        let snapshot_version = self.snapshot_version(&tables, catalog, environment);
         cache.delete(&PhysicalPlanCacheKey {
             statement: self.cache_key.clone(),
             schema_version: if snapshot_version.is_some() { 0 } else { catalog.schema_version() },
-            stats_version_hash: self.stats_version_hash(catalog, environment),
+            stats_version_hash: environment.stats_version_hash(catalog, &tables.stats_table_ids),
             environment: environment.clone(),
             limit_values: self
                 .last_limit_values
@@ -1613,8 +1653,8 @@ impl PlanCacheStmt {
                 .expect("prepared limits poisoned")
                 .clone(),
             dirty_tables: Vec::new(),
-            relate_version: relate_versions(catalog, &self.table_keys),
-            snapshot_version,
+            relate_version: tables.relate_version.clone(),
+            snapshot_version: snapshot_version.map(<[(i64, u64)]>::to_vec),
         });
     }
 
@@ -1643,218 +1683,55 @@ impl PlanCacheStmt {
             &StmtContext,
         ) -> Result<Option<(CachedPlan, bool)>, DriverError>,
     ) -> Result<Option<PlanFromCache>, DriverError> {
-        use std::sync::Arc;
-        use tidb_goruntime::sync::Mutex;
-        // Single-pass live catalog resolution over `self.table_keys`: checks
-        // temporary-table refusal, collects `(table_id, revision)` for both
-        // `relate_version` and RR `snapshot_version`, collects dirty tables
-        // when the transaction has staged writes, and avoids 5 redundant
-        // InfoSchema lookups per EXECUTE.
-        let mut relate_stack = [(0i64, 0u64); 4];
-        let mut relate_len = 0usize;
-        let mut relate_heap: Vec<(i64, u64)> = Vec::new();
-        let mut dirty_stack = [0i64; 4];
-        let mut dirty_len = 0usize;
-        let mut dirty_heap: Vec<i64> = Vec::new();
-        let mut stats_ids_stack = [0i64; 4];
-        let mut stats_ids_len = 0usize;
-        let mut stats_ids_heap: Vec<i64> = Vec::new();
-        let want_stats_ids =
-            environment.hashes_fresh_statistics() && self.stats_table_keys == self.table_keys;
-        let mut all_kv_tables = !self.table_keys.is_empty();
-
-        let mut resolved = self.resolved_tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let image = catalog.name_resolution_image();
-        let current = matches!(
-            (&*resolved, image),
-            (Some((kept, entries)), Some(image)) if std::sync::Arc::ptr_eq(kept, image) && entries.len() == self.table_keys.len()
-        );
-        if !current {
-            *resolved = image.map(|image| {
-                (std::sync::Arc::clone(image), self.table_keys.iter().map(|key| catalog.table_handle_by_key(key)).collect())
-            });
+        let tables = self.resolve_tables(catalog);
+        if tables.has_temporary {
+            return Ok(None);
         }
-        let entries = resolved.as_ref().map(|(_, entries)| entries);
-        for (position, key) in self.table_keys.iter().enumerate() {
-            let entry = match entries {
-                Some(entries) => entries[position].as_deref(),
-                None => catalog.get_by_key(key),
-            };
-            match entry {
-                Some(tidb_infoschema::TableEntry::Kv(table)) => {
-                    if table.temp_table_type() != tidb_model::TempTableType::NONE {
-                        return Ok(None);
-                    }
-                    let info = table.read_meta();
-                    if info.is_view() {
-                        all_kv_tables = false;
-                    }
-                    let table_id = table.table_id();
-                    let pair = (info.id, info.revision);
-                    if relate_heap.is_empty() && relate_len < relate_stack.len() {
-                        relate_stack[relate_len] = pair;
-                        relate_len += 1;
-                    } else {
-                        if relate_heap.is_empty() {
-                            relate_heap.extend_from_slice(&relate_stack[..relate_len]);
-                        }
-                        relate_heap.push(pair);
-                    }
-                    if want_stats_ids {
-                        if stats_ids_heap.is_empty() && stats_ids_len < stats_ids_stack.len() {
-                            stats_ids_stack[stats_ids_len] = table_id;
-                            stats_ids_len += 1;
-                        } else {
-                            if stats_ids_heap.is_empty() {
-                                stats_ids_heap.extend_from_slice(&stats_ids_stack[..stats_ids_len]);
-                            }
-                            stats_ids_heap.push(table_id);
-                        }
-                    }
-                    if !dirty_ids.is_empty() {
-                        let is_dirty = dirty_ids.contains(&table_id)
-                            || info.get_partition_info().is_some_and(|pi| {
-                                pi.read()
-                                    .definitions
-                                    .map_visible(|definition| definition.id)
-                                    .iter()
-                                    .any(|id| dirty_ids.contains(id))
-                            });
-                        if is_dirty {
-                            if dirty_heap.is_empty() && dirty_len < dirty_stack.len() {
-                                dirty_stack[dirty_len] = table_id;
-                                dirty_len += 1;
-                            } else {
-                                if dirty_heap.is_empty() {
-                                    dirty_heap.extend_from_slice(&dirty_stack[..dirty_len]);
-                                }
-                                dirty_heap.push(table_id);
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    all_kv_tables = false;
-                }
-            }
-        }
+        let dirty_tables = tables.dirty_tables(dirty_ids);
 
-        // The resolved tables were only needed for the walk above; the rest
-        // of the lookup (planning on a miss included) runs without the lock.
-        drop(resolved);
-        let relate_version: &[(i64, u64)] = if relate_heap.is_empty() {
-            let slice = &mut relate_stack[..relate_len];
-            if slice.len() > 1 {
-                slice.sort_unstable();
-                let mut write = 1usize;
-                for read in 1..slice.len() {
-                    if slice[read] != slice[write - 1] {
-                        slice[write] = slice[read];
-                        write += 1;
-                    }
-                }
-                relate_len = write;
-            }
-            &relate_stack[..relate_len]
-        } else {
-            relate_heap.sort_unstable();
-            relate_heap.dedup();
-            &relate_heap
-        };
-
-        let dirty_tables: &[i64] = if dirty_heap.is_empty() {
-            let slice = &mut dirty_stack[..dirty_len];
-            if slice.len() > 1 {
-                slice.sort_unstable();
-                let mut write = 1usize;
-                for read in 1..slice.len() {
-                    if slice[read] != slice[write - 1] {
-                        slice[write] = slice[read];
-                        write += 1;
-                    }
-                }
-                dirty_len = write;
-            }
-            &dirty_stack[..dirty_len]
-        } else {
-            dirty_heap.sort_unstable();
-            dirty_heap.dedup();
-            &dirty_heap
-        };
-
-        // Stack-backed parameter type slice on the common <=16 parameter path
-        // avoids allocating `Arc<[PreparedParameterType]>` on plan-cache hits.
         // Go `matchesParamTypes`: an exact-decimal offset compares by its
         // exact type on both lookup and insertion.
-        let type_of = |(order, value): (usize, &Datum)| {
-            let parameter_type = PreparedParameterType::of(value);
-            if self.exact_decimal_param_offsets.contains(&order) {
-                parameter_type.exact()
-            } else {
-                parameter_type
-            }
-        };
-        let mut param_types_stack = [PreparedParameterType::of(&Datum::Null); 16];
-        let mut param_types_heap: Vec<PreparedParameterType> = Vec::new();
-        let parameter_types_slice: &[PreparedParameterType] =
-            if values.len() <= param_types_stack.len() {
-                for (slot, typed) in param_types_stack.iter_mut().zip(values.iter().enumerate()) {
-                    *slot = type_of(typed);
+        let parameter_types: smallvec::SmallVec<[PreparedParameterType; 16]> = values
+            .iter()
+            .enumerate()
+            .map(|(order, value)| {
+                let parameter_type = PreparedParameterType::of(value);
+                if self.exact_decimal_param_offsets.contains(&order) {
+                    parameter_type.exact()
+                } else {
+                    parameter_type
                 }
-                &param_types_stack[..values.len()]
-            } else {
-                param_types_heap.extend(values.iter().enumerate().map(type_of));
-                &param_types_heap
-            };
+            })
+            .collect();
 
-        let mut limit_values_heap: Vec<u64> = Vec::new();
+        let mut limit_values: smallvec::SmallVec<[u64; 2]> = smallvec::SmallVec::new();
         if !self.limit_parameter_orders.is_empty() {
-            limit_values_heap.reserve(self.limit_parameter_orders.len());
             for order in &self.limit_parameter_orders {
                 match values.get(*order) {
-                    Some(Datum::Int(value)) if (0..=10_000).contains(value) => {
-                        limit_values_heap.push(*value as u64);
-                    }
-                    Some(Datum::UInt(value)) if *value <= 10_000 => {
-                        limit_values_heap.push(*value);
-                    }
+                    Some(Datum::Int(value)) if (0..=10_000).contains(value) => limit_values.push(*value as u64),
+                    Some(Datum::UInt(value)) if *value <= 10_000 => limit_values.push(*value),
                     _ => return Ok(None),
                 }
             }
             let Ok(mut last_limit_values) = self.last_limit_values.lock() else {
                 return Ok(None);
             };
-            last_limit_values.clone_from(&limit_values_heap);
+            last_limit_values.clear();
+            last_limit_values.extend_from_slice(&limit_values);
         }
 
-        // Go `planCachePreprocess` (40c5806c3f6): a read-only statement at
-        // repeatable read keys its entry by its tables' revisions.
-        let snapshot_version: Option<&[(i64, u64)]> =
-            (environment.repeatable_read() && self.read_only && all_kv_tables && masking_policies_absent(catalog))
-                .then_some(relate_version);
+        let snapshot_version = self.snapshot_version(&tables, catalog, environment);
         // The execution checks the catalog it planned against; only the key
         // drops the schema version.
         let schema_version = catalog.schema_version();
-        let stats_version_hash = if !environment.hashes_fresh_statistics() {
-            0
-        } else if want_stats_ids {
-            let ids: &[i64] = if stats_ids_heap.is_empty() {
-                &stats_ids_stack[..stats_ids_len]
-            } else {
-                &stats_ids_heap
-            };
-            environment.stats_version_hash_for_table_ids(catalog, ids)
-        } else {
-            self.stats_version_hash(catalog, environment)
-        };
         let cache_key_ref = crate::plan_cache_utils::PhysicalPlanCacheKeyRef {
             statement: &self.cache_key,
             schema_version: if snapshot_version.is_some() { 0 } else { schema_version },
-            stats_version_hash,
+            stats_version_hash: environment.stats_version_hash(catalog, &tables.stats_table_ids),
             environment,
-            limit_values: &limit_values_heap,
-            dirty_tables,
-            relate_version,
+            limit_values: &limit_values,
+            dirty_tables: &dirty_tables,
+            relate_version: &tables.relate_version,
             snapshot_version,
         };
         // Go: with the schema unchanged, `revalidateSQLCalcFoundRows`
@@ -1868,7 +1745,7 @@ impl PlanCacheStmt {
         let refusal = environment.refusal(self.stmt_info);
         let admitted = refusal.is_none() && !ctx.is_some_and(StmtContext::ignore_calc_found_rows);
         let cached = admitted
-            .then(|| cache.get_borrowed(&cache_key_ref, parameter_types_slice))
+            .then(|| cache.get_borrowed(&cache_key_ref, &parameter_types))
             .flatten();
         // Go `GetPlanFromPlanCache` refuses with `SetSkipPlanCache`, which
         // warns why.
@@ -1914,57 +1791,83 @@ impl PlanCacheStmt {
             }
             None => None,
         };
-        let (cached_plan, generation, cache_hit) = match rebound {
-            Some((plan, generation)) => (plan, generation, true),
-            None => {
-                let Some(ctx) = ctx else {
-                    return Ok(None);
-                };
-                let ctx = ctx.clone().with_prepared_params(Arc::clone(&parameters));
-                let Ok(bound) = bind_prepared_statement(statement, values) else {
-                    return Ok(None);
-                };
-                let Some((plan, cacheable)) = generate_new_plan(bound, &ctx)? else {
-                    return Ok(None);
-                };
-                let mut plan = plan.with_masking_policy_checks(ctx.masking_policy_checks());
-                // A rejected cache candidate still executes its plan once;
-                // a view expanded while planning can fall back to the noop.
-                let cacheable = cacheable && admitted && !ctx.ignore_calc_found_rows();
-                // Go `generateNewPlan` caches the tree it just optimized
-                // without rebuilding it; a rebuild this tree cannot pass
-                // (a prefix column keeps its filter) fails on the next hit
-                // instead, which then replans.
-                let generation = if cacheable {
-                    plan.bind(values, Some(&ctx)).unwrap_or(0)
-                } else {
-                    0
-                };
-                let plan = Arc::new(Mutex::new(plan));
-                if cacheable {
-                    cache.put(
-                        cache_key_ref.to_owned_key(),
-                        Arc::from(parameter_types_slice),
-                        Arc::clone(&plan),
-                    );
-                }
-                (plan, generation, false)
-            }
+        if let Some((cached_plan, generation)) = rebound {
+            return Ok(Some(PlanFromCache {
+                parameters,
+                cached_plan,
+                generation,
+                cache_hit: true,
+                schema_version,
+                planning_warnings: Vec::new(),
+                reads_masked_column: ctx.is_some_and(StmtContext::reads_masked_column),
+            }));
+        }
+        let Some(ctx) = ctx else {
+            return Ok(None);
+        };
+        let Some((cached_plan, generation)) = new_plan_for_cache(
+            admitted.then_some((cache, &cache_key_ref, &parameter_types)),
+            values,
+            &parameters,
+            ctx,
+            statement,
+            generate_new_plan,
+        )?
+        else {
+            return Ok(None);
         };
         Ok(Some(PlanFromCache {
             parameters,
             cached_plan,
             generation,
-            cache_hit,
+            cache_hit: false,
             schema_version,
-            planning_warnings: if cache_hit {
-                Vec::new()
-            } else {
-                ctx.map_or_else(Vec::new, StmtContext::take_warnings)
-            },
-            reads_masked_column: ctx.is_some_and(StmtContext::reads_masked_column),
+            planning_warnings: ctx.take_warnings(),
+            reads_masked_column: ctx.reads_masked_column(),
         }))
     }
+}
+
+/// Go `GetPlanFromPlanCache`'s miss: `generate_new_plan`'s plan over the bound
+/// statement and its rebuild generation, put into `admit`'s cache under its
+/// key when the plan is cacheable. Cold: an entry is planned once.
+#[cold]
+#[inline(never)]
+fn new_plan_for_cache(
+    admit: Option<(
+        &SessionPlanCache,
+        &crate::plan_cache_utils::PhysicalPlanCacheKeyRef<'_>,
+        &[PreparedParameterType],
+    )>,
+    values: &[Datum],
+    parameters: &Arc<[Datum]>,
+    ctx: &StmtContext,
+    statement: &Stmt,
+    generate_new_plan: impl FnOnce(Stmt, &StmtContext) -> Result<Option<(CachedPlan, bool)>, DriverError>,
+) -> Result<Option<(Arc<Mutex<CachedPlan>>, u64)>, DriverError> {
+    let ctx = ctx.clone().with_prepared_params(Arc::clone(parameters));
+    let Ok(bound) = bind_prepared_statement(statement, values) else {
+        return Ok(None);
+    };
+    let Some((plan, cacheable)) = generate_new_plan(bound, &ctx)? else {
+        return Ok(None);
+    };
+    let mut plan = plan.with_masking_policy_checks(ctx.masking_policy_checks());
+    // A rejected cache candidate still executes its plan once; a view
+    // expanded while planning can fall back to the noop.
+    let admit = admit.filter(|_| cacheable && !ctx.ignore_calc_found_rows());
+    // Go `generateNewPlan` caches the tree it just optimized without
+    // rebuilding it; a rebuild this tree cannot pass (a prefix column keeps
+    // its filter) fails on the next hit instead, which then replans.
+    let generation = match admit {
+        Some(_) => plan.bind(values, Some(&ctx)).unwrap_or(0),
+        None => 0,
+    };
+    let plan = Arc::new(Mutex::new(plan));
+    if let Some((cache, key, parameter_types)) = admit {
+        cache.put(key.to_owned_key(), Arc::from(parameter_types), Arc::clone(&plan));
+    }
+    Ok(Some((plan, generation)))
 }
 
 /// Go `generateNewPlan` for an INSERT, UPDATE or DELETE: its plan built
@@ -2320,7 +2223,6 @@ impl PlanCacheExecution {
         Arc::clone(&self.parameters)
     }
 
-    /// Takes warnings produced by this execution's cache-miss planning once.
     /// See [`PlanFromCache::reads_masked_column`].
     #[must_use]
     pub fn reads_masked_column(&self) -> bool {

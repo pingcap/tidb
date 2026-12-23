@@ -785,21 +785,21 @@
             Arc::new(statistics)
         };
         let environment = crate::PreparedPlanCacheEnvironment::default().with_stats_handle(Arc::clone(&handle));
-        let keys = [CatalogTableKey::new("test", "t")];
+        let ids = [table_id];
 
         handle.set_table_statistics(table_id, statistics(100, 10, 9));
-        assert_eq!(environment.stats_version_hash(&catalog, &keys), 9);
+        assert_eq!(environment.stats_version_hash(&catalog, &ids), 9);
         handle.set_table_statistics(table_id, statistics(200, 11, 9));
         assert_eq!(
-            environment.stats_version_hash(&catalog, &keys),
+            environment.stats_version_hash(&catalog, &ids),
             9,
             "a stats-delta flush keeps the key"
         );
         handle.set_table_statistics(table_id, statistics(300, 11, 12));
-        assert_eq!(environment.stats_version_hash(&catalog, &keys), 12);
+        assert_eq!(environment.stats_version_hash(&catalog, &ids), 12);
         handle.set_table_statistics(table_id, statistics(400, 0, 12));
         assert_eq!(
-            environment.stats_version_hash(&catalog, &keys),
+            environment.stats_version_hash(&catalog, &ids),
             0,
             "a zero-count table hashes as a pseudo table"
         );

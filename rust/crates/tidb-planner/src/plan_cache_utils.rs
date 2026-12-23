@@ -657,34 +657,8 @@ impl PreparedPlanCacheEnvironment {
     /// Go `NewPlanCacheKey`'s `statsVerHash`: the sum of every table's
     /// `getLatestVersionFromStatsTable(sctx, t.Meta(), t.Meta().ID)`, zero
     /// when the key omits statistics.
-    pub fn stats_version_hash(
-        &self,
-        catalog: &tidb_infoschema::SessionExtendedInfoSchema,
-        keys: &[tidb_infoschema::CatalogTableKey],
-    ) -> u64 {
-        if !self.hashes_fresh_statistics() {
-            return 0;
-        }
-        keys.iter().fold(0, |hash, key| {
-            let version = match catalog.get_by_key(key) {
-                Some(tidb_infoschema::TableEntry::Kv(table)) => {
-                    get_latest_version_from_stats_table(
-                        &self.stats_handle.0,
-                        catalog,
-                        table.table_id(),
-                        self.stats_hash_objective.determinate,
-                    )
-                }
-                _ => 0,
-            };
-            hash.wrapping_add(version)
-        })
-    }
-
-    /// Computes Go `statsVerHash` over already-resolved table IDs without
-    /// repeating catalog lookups.
     #[must_use]
-    pub fn stats_version_hash_for_table_ids(
+    pub fn stats_version_hash(
         &self,
         catalog: &tidb_infoschema::SessionExtendedInfoSchema,
         table_ids: &[i64],
