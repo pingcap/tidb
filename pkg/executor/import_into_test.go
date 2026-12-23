@@ -137,12 +137,17 @@ func TestImportIntoEndpointDomains(t *testing.T) {
 	const source = "s3://bucket/data.csv?access-key=ak&secret-access-key=secret-value&endpoint="
 	const custom = "https://bucket.region.example.com"
 	checkSource(t, source+custom, true)
+	checkSource(t, "azblob://bucket/data.csv?account-name=invalid_name&sas-token=secret-value", true)
 	for version, fns := range semTestPatternFns {
 		t.Run(version, func(t *testing.T) {
 			fns[0](t, tk)
 			t.Cleanup(func() { fns[1](t, tk) })
 			checkSource(t, "gs://bucket/data.csv", true)
 			checkSource(t, source, true)
+			for _, scheme := range []string{"azure", "azblob"} {
+				checkSource(t, scheme+"://bucket/data.csv?account-name=account123&sas-token=secret-value", true)
+				checkSource(t, scheme+"://bucket/data.csv?account-name=invalid_name&sas-token=secret-value", false)
+			}
 			err := tk.ExecToErr("IMPORT INTO test.t FROM 's3://bucket/%zz?secret-access-key=secret-value'")
 			require.ErrorIs(t, err, exeerrors.ErrLoadDataInvalidURI)
 			require.NotContains(t, err.Error(), "secret-value")
@@ -181,12 +186,15 @@ func TestImportIntoEndpointDomains(t *testing.T) {
 			checkSource(t, "gcs://bucket/data.csv?EndPoint="+custom, false)
 			checkSource(t, "azblob://bucket/data.csv?%65ndpoint="+custom, false)
 			if kerneltype.IsClassic() {
+				err := tk.QueryToErr("IMPORT INTO test.t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='azblob://sort?account-name=invalid_name&sas-token=secret-value'")
+				require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem)
+				require.NotContains(t, err.Error(), "secret-value")
 				t.Run("malformed sort query", func(t *testing.T) {
 					err := tk.QueryToErr("IMPORT INTO test.t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='" + malformed + "'")
 					require.ErrorIs(t, err, exeerrors.ErrInvalidOptionVal)
 					require.NotContains(t, err.Error(), "secret-value")
 				})
-				err := tk.QueryToErr("IMPORT INTO test.t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='s3://sort?endpoint=" + custom + "'")
+				err = tk.QueryToErr("IMPORT INTO test.t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='s3://sort?endpoint=" + custom + "'")
 				require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem)
 				require.ErrorContains(t, err, "endpoint")
 			}

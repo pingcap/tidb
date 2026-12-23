@@ -38,6 +38,7 @@ var cloudSuffixes = []string{
 }
 
 var domainLabel = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
+var azureAccountName = regexp.MustCompile(`^[a-z0-9]{3,24}$`)
 
 func validDomain(domain string) bool {
 	if len(domain) > 253 || !strings.Contains(domain, ".") {
@@ -61,18 +62,42 @@ func ValidPattern(pattern string) bool {
 
 // Allowed checks every spelling and occurrence of endpoint before the storage
 // parser selects a value. An empty endpoint selects the provider default.
+// For Azure's default endpoint, it also validates supplied account names.
 func Allowed(storage *url.URL, additionalPatterns []string) (bool, error) {
 	values, err := objstore.ParseQuery(storage)
 	if err != nil {
 		return false, err
 	}
+	var hasEndpoint, hasEmptyEndpoint bool
 	for key, endpoints := range values {
 		if objstore.NormalizeQueryParameterKey(key) != "endpoint" {
 			continue
 		}
+		hasEndpoint = true
 		for _, raw := range endpoints {
-			if raw != "" && !allowedEndpoint(raw, additionalPatterns) {
+			if raw == "" {
+				hasEmptyEndpoint = true
+			} else if !allowedEndpoint(raw, additionalPatterns) {
 				return false, nil
+			}
+		}
+	}
+	if (storage.Scheme == "azure" || storage.Scheme == "azblob") && (!hasEndpoint || hasEmptyEndpoint) {
+		// objstore.getAzureServiceClientBuilder (pkg/objstore/azblob.go) builds
+		// https://<account-name>.blob.core.windows.net when endpoint is empty,
+		// then passes that URL to the Azure SDK. Merely containing the domain
+		// text is insufficient: https://example.org/docs/blob.core.windows.net
+		// has that text in its path, but its hostname is example.org. Validate
+		// account-name before URL construction so it cannot alter the host.
+		// Check every occurrence before the backend selects a value or normalized alias.
+		for key, accounts := range values {
+			if objstore.NormalizeQueryParameterKey(key) != "account-name" {
+				continue
+			}
+			for _, account := range accounts {
+				if account != "" && !azureAccountName.MatchString(account) {
+					return false, nil
+				}
 			}
 		}
 	}

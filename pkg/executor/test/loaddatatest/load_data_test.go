@@ -660,6 +660,15 @@ func TestLoadDataEndpointDomains(t *testing.T) {
 			}
 			checkSource(t, "gs://bucket/data.csv", false, nil)
 			checkSource(t, source, false, nil)
+			var accountErr error
+			if mode != "disabled" {
+				accountErr = plannererrors.ErrNotSupportedWithSem
+			}
+			for _, scheme := range []string{"azure", "azblob"} {
+				checkSource(t, scheme+"://bucket/data.csv?account-name=account123&sas-token=secret-value", false, nil)
+				checkSource(t, scheme+"://bucket/data.csv?account-name=invalid_name&sas-token=secret-value", false, accountErr)
+				checkSource(t, scheme+"://bucket/data.csv?account-name=invalid_name&sas-token=secret-value", true, nil)
+			}
 			for _, endpoint := range []string{
 				"https://s3.us-east-1.amazonaws.com",
 				"https://obs.ap-southeast-1.myhuaweicloud.com", "https://obs.cn-north-1.myhwclouds.com",
