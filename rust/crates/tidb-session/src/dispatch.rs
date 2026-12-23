@@ -255,7 +255,7 @@ impl Drop for CompileDepth {
 /// `buildExecutor` over `ExecStmt.Plan`).
 pub(crate) struct CompiledDml {
     stmt: Stmt,
-    current_db: String,
+    current_db: std::sync::Arc<str>,
     plan: CompiledDmlPlan,
     stmt_hints: tidb_hint::StmtHints,
     warnings_start: usize,
@@ -933,7 +933,7 @@ impl Session {
             if self.in_transaction() && self.record_mdl_related_table_names(execution.plan().table_names(), statement.is_read_only(true))? {
                 return Ok(None);
             }
-            let current_db = self.vars.current_db.clone();
+            let current_db = self.statement_db();
             let stmt_ctx = self
                 .statement_context_for_stmt(statement, false)
                 .with_prepared_params(parameters.clone())
@@ -1989,7 +1989,7 @@ impl Session {
         stmt: Stmt,
         warnings_start: usize,
     ) -> Result<(CompiledDml, tidb_sessionctx::StmtContext), DriverError> {
-        let current_db = self.vars.current_db.clone();
+        let current_db = self.statement_db();
         let ctx = self.dml_stmt_ctx(&stmt)?;
         let Stmt::Dml(dml) = &stmt else {
             unreachable!("a compiled DML statement")
@@ -2126,7 +2126,7 @@ impl Session {
         stmt: Stmt,
         warnings_start: usize,
     ) -> Result<(CompiledQuery, tidb_sessionctx::StmtContext), DriverError> {
-        let current_db = self.vars.current_db.clone();
+        let current_db = self.statement_db();
         let ctx = self.with_plan_privilege_check(self.statement_context_for_stmt(&stmt, false), &stmt)?;
         let Stmt::Query(query) = &stmt else {
             unreachable!("a locking SELECT")
@@ -2407,6 +2407,110 @@ impl Session {
         });
     }
 
+    /// The current database one statement runs under, shared with the
+    /// session (empty while none is selected).
+    fn statement_db(&self) -> std::sync::Arc<str> {
+        tidb_executor::stmt_ctx_build::StmtCtxSession::current_db_shared(self).unwrap_or_default()
+    }
+
+    /// The funnel's steps for a statement that is neither a query nor an
+    /// INSERT / UPDATE / DELETE: `Break` with what its own executor answered,
+    /// or `Continue` for the arms that follow, with whether its compile
+    /// already ran Go's `CheckPrivilege`. Its own function, so the queries
+    /// and writes a server mostly runs do not carry it.
+    #[cold]
+    #[inline(never)]
+    fn execute_control_statement(
+        &mut self,
+        stmt: &Stmt,
+        prepared: Option<&[tidb_executor::table_privilege::TablePrivilegeRequest]>,
+    ) -> Result<std::ops::ControlFlow<PendingExecution, bool>, DriverError> {
+        use std::ops::ControlFlow;
+        // `apply_schema_stmt` dispatches administrative statements early.
+        // EXPLAIN is the one such wrapper whose inner query/DML can own
+        // `SET_VAR`, so install that direct-AST overlay before the early
+        // dispatch builds the target plan. The ordinary query/DML path below
+        // applies its own hints after its early control-statement doors.
+        if matches!(stmt, Stmt::Admin(admin) if matches!(&**admin, tidb_ast::AdminStmt::Explain(
+            _,
+        ))) {
+            self.apply_set_var_hints(stmt)?;
+        }
+        // Go `Compile` for every statement that is not a query or DML: the
+        // preprocessor, then `PlanBuilder.Build`'s visit infos, checked while
+        // the statement is still side-effect free.
+        let compiled = self.compile_stmt(stmt, prepared)?;
+        self.statement_preamble(stmt)?;
+        let executed = match &compiled {
+            Some(plan) => tidb_executor::builder::ExecutorBuild::execute_plan(self, plan, stmt)?,
+            None => None,
+        };
+        if let Some(output) = executed {
+            // The partition DDL's fold-stash warnings (the reorganize
+            // statistics-outdated row) drain here: DDL statements produce no
+            // record set, so the record-set-only drain never runs for them.
+            let statement_ctx = self.statement_context(false);
+            self.drain_eval_warnings(&statement_ctx);
+            return Ok(ControlFlow::Break(PendingExecution::Complete(output)));
+        }
+        // BEGIN / COMMIT / ROLLBACK and the savepoint statements are the
+        // store session's (`StoreSession::control_transaction_stmt`), which
+        // the connection routes them to before they reach this executor.
+        if tidb_planner::transaction_control::classify_transaction_control_stmt(stmt).is_some() {
+            return Err(DriverError::unsupported(
+                "transaction statements run on the store session",
+            ));
+        }
+        match self.apply_set_stmt(stmt) {
+            Ok(Some(_)) => {
+                return Ok(ControlFlow::Break(PendingExecution::Complete(StmtOutput::Affected(0))));
+            }
+            // go's SetExecutor routes every failure through `handleErr`,
+            // which appends it to the statement context: after a failed SET
+            // both error_count and warning_count read 1 and SHOW WARNINGS
+            // carries the row (captured: `SET bogus_var=1`).
+            Err(error) => {
+                self.append_driver_error(WarningLevel::Error, &error);
+                return Err(error);
+            }
+            Ok(None) => {}
+        }
+        // SET and transaction control must remain available to unpin or roll back.
+        // Snapshot writes are rejected; sessions without a storage provider fail closed.
+        self.refuse_pinned_historical_read(stmt)?;
+        // SQL-level prepared statements are answered before variable binding,
+        // because a `USING` entry is a variable whose VALUE this statement
+        // must read itself (Go's `usingParam.Eval`) rather than one to
+        // substitute into the `EXECUTE`'s own text. `EXECUTE` re-enters this
+        // same function with the bound statement, so the inner statement takes
+        // every door -- schema, transaction control, dispatch -- that a
+        // directly written one does.
+        if let Stmt::Session(session_stmt) = stmt {
+            match &**session_stmt {
+                SessionStmt::Prepare { name, source } => {
+                    // Go `PrepareExec.Next` does not install its inner plan's visits
+                    // in the outer PREPARE statement context.
+                    let result = self.prepare_statement(name, source);
+                    self.observe_statement_tables(std::iter::empty());
+                    result?;
+                    return Ok(ControlFlow::Break(PendingExecution::Complete(StmtOutput::Affected(0))));
+                }
+                SessionStmt::Execute { name, using } => {
+                    // Go plans the prepared statement inside the EXECUTE's
+                    // `planner.Optimize` (`GetPlanFromPlanCache`).
+                    tidb_executor::driver::hold_optimize_region();
+                    return self.execute_prepared_statement(name, using).map(ControlFlow::Break);
+                }
+                SessionStmt::Deallocate(name) => {
+                    self.deallocate_prepared_statement(name)?;
+                    return Ok(ControlFlow::Break(PendingExecution::Complete(StmtOutput::Affected(0))));
+                }
+                _ => {}
+            }
+        }
+        Ok(ControlFlow::Continue(compiled.is_some()))
+    }
+
     fn plan_and_execute_parsed_statement(
         &mut self,
         sql: &str,
@@ -2469,88 +2573,18 @@ impl Session {
             .is_none()
             .then(|| self.parameterize_non_prepared_select(&stmt))
             .flatten();
-        // `apply_schema_stmt` dispatches administrative statements early.
-        // EXPLAIN is the one such wrapper whose inner query/DML can own
-        // `SET_VAR`, so install that direct-AST overlay before the early
-        // dispatch builds the target plan. The ordinary query/DML path below
-        // applies its own hints after its early control-statement doors.
-        if matches!(&stmt, Stmt::Admin(admin) if matches!(&**admin, tidb_ast::AdminStmt::Explain(
-            _,
-        ))) {
-            self.apply_set_var_hints(&stmt)?;
-        }
-        // Go `Compile` for every statement that is not a query or DML: the
-        // preprocessor, then `PlanBuilder.Build`'s visit infos, checked while
-        // the statement is still side-effect free.
-        let compiled = self.compile_stmt(&stmt, prepared)?;
-        self.statement_preamble(&stmt)?;
-        let executed = match &compiled {
-            Some(plan) => tidb_executor::builder::ExecutorBuild::execute_plan(self, plan, &stmt)?,
-            None => None,
+        // A query or a write meets only the checks every statement does; any
+        // other statement usually ends in its own executor.
+        let privileges_checked = if matches!(stmt, Stmt::Query(_)) || compiles_to_dml_plan(&stmt) {
+            self.statement_preamble(&stmt)?;
+            self.refuse_pinned_historical_read(&stmt)?;
+            false
+        } else {
+            match self.execute_control_statement(&stmt, prepared)? {
+                std::ops::ControlFlow::Break(done) => return Ok(done),
+                std::ops::ControlFlow::Continue(privileges_checked) => privileges_checked,
+            }
         };
-        if let Some(output) = executed {
-            // The partition DDL's fold-stash warnings (the reorganize
-            // statistics-outdated row) drain here: DDL statements produce no
-            // record set, so the record-set-only drain never runs for them.
-            let statement_ctx = self.statement_context(false);
-            self.drain_eval_warnings(&statement_ctx);
-            return Ok(PendingExecution::Complete(output));
-        }
-        // BEGIN / COMMIT / ROLLBACK and the savepoint statements are the
-        // store session's (`StoreSession::control_transaction_stmt`), which
-        // the connection routes them to before they reach this executor.
-        if tidb_planner::transaction_control::classify_transaction_control_stmt(&stmt).is_some() {
-            return Err(DriverError::unsupported(
-                "transaction statements run on the store session",
-            ));
-        }
-        match self.apply_set_stmt(&stmt) {
-            Ok(Some(_)) => {
-                return Ok(PendingExecution::Complete(StmtOutput::Affected(0)));
-            }
-            // go's SetExecutor routes every failure through `handleErr`,
-            // which appends it to the statement context: after a failed SET
-            // both error_count and warning_count read 1 and SHOW WARNINGS
-            // carries the row (captured: `SET bogus_var=1`).
-            Err(error) => {
-                self.append_driver_error(WarningLevel::Error, &error);
-                return Err(error);
-            }
-            Ok(None) => {}
-        }
-        // SET and transaction control must remain available to unpin or roll back.
-        // Snapshot writes are rejected; sessions without a storage provider fail closed.
-        self.refuse_pinned_historical_read(&stmt)?;
-        // SQL-level prepared statements are answered before variable binding,
-        // because a `USING` entry is a variable whose VALUE this statement
-        // must read itself (Go's `usingParam.Eval`) rather than one to
-        // substitute into the `EXECUTE`'s own text. `EXECUTE` re-enters this
-        // same function with the bound statement, so the inner statement takes
-        // every door -- schema, transaction control, dispatch -- that a
-        // directly written one does.
-        if let Stmt::Session(session_stmt) = &stmt {
-            match &**session_stmt {
-                SessionStmt::Prepare { name, source } => {
-                    // Go `PrepareExec.Next` does not install its inner plan's visits
-                    // in the outer PREPARE statement context.
-                    let result = self.prepare_statement(name, source);
-                    self.observe_statement_tables(std::iter::empty());
-                    result?;
-                    return Ok(PendingExecution::Complete(StmtOutput::Affected(0)));
-                }
-                SessionStmt::Execute { name, using } => {
-                    // Go plans the prepared statement inside the EXECUTE's
-                    // `planner.Optimize` (`GetPlanFromPlanCache`).
-                    tidb_executor::driver::hold_optimize_region();
-                    return self.execute_prepared_statement(name, using);
-                }
-                SessionStmt::Deallocate(name) => {
-                    self.deallocate_prepared_statement(name)?;
-                    return Ok(PendingExecution::Complete(StmtOutput::Affected(0)));
-                }
-                _ => {}
-            }
-        }
         // `@@x` / `@x` read the session's own state, so they are bound before
         // the statement reaches the driver.
         // A `SET_VAR` hint overlays the session BEFORE anything reads a
@@ -2578,7 +2612,11 @@ impl Session {
         // after binding selection.  Activating the original tree first can
         // leak its group (and warning) when a binding supplies another hint.
         self.activate_statement_resource_group(&stmt);
-        self.bind_variables(&mut stmt)?;
+        // A recycled tree was kept because it reads no `@@var`
+        // (`CachedDmlPreprocess::recyclable`): there is nothing to bind.
+        if !recycle {
+            self.bind_variables(&mut stmt)?;
+        }
         self.try_add_extra_limit(&mut stmt);
         // Only an allocating INSERT sets it; every other statement reports 0.
         self.vars.statement_insert_id = 0;
@@ -2628,7 +2666,7 @@ impl Session {
                 self.check_table_privilege_requests(requests)?;
             }
             self.require_statement_table_privileges(&stmt)?;
-        } else if compiled.is_some() {
+        } else if privileges_checked {
             // `compile_stmt` already ran Go's `CheckPrivilege` for it.
         } else if let Some(requests) = prepared {
             self.check_table_privilege_requests(requests)?;
@@ -2670,7 +2708,7 @@ impl Session {
         // where Go's does.
         let output = match &stmt {
             Stmt::Query(query) => {
-                let current_db = self.vars.current_db.clone();
+                let current_db = self.statement_db();
                 let ctx = self.with_plan_privilege_check(
                     self.statement_context_for_stmt(&stmt, false),
                     &stmt,
@@ -2763,7 +2801,7 @@ impl Session {
                     DmlStmt::Insert(insert) => {
                         let mut physical_plan = cached_dml_plan(dml_plan, "Insert")?
                             .map(tidb_planner_core_operator_physicalop::PhysicalPlan::make_unique);
-                        let current_db = self.vars.current_db.clone();
+                        let current_db = self.statement_db();
                         let ctx = self.reset_insert_stmt_ctx(insert, &stmt);
                         let ctx = self.with_plan_privilege_check(ctx, &stmt)?;
                         if insert.source.is_some() {
@@ -2817,7 +2855,7 @@ impl Session {
                     }
                     DmlStmt::Update(update) => {
                         let physical_plan = cached_dml_plan(dml_plan, "Update")?;
-                        let current_db = self.vars.current_db.clone();
+                        let current_db = self.statement_db();
                         let ctx = self.reset_update_stmt_ctx(update, &stmt);
                         let ctx = self.with_plan_privilege_check(ctx, &stmt)?;
                         // The statement's cached plan (a statement without one
@@ -2880,7 +2918,7 @@ impl Session {
                     DmlStmt::Delete(delete) => {
                         let physical_plan = cached_dml_plan(dml_plan, "Delete")?
                             .map(tidb_planner_core_operator_physicalop::PhysicalPlan::make_unique);
-                        let current_db = self.vars.current_db.clone();
+                        let current_db = self.statement_db();
                         let ctx = self.reset_delete_stmt_ctx(delete, &stmt);
                         let ctx = self.with_plan_privilege_check(ctx, &stmt)?;
                         // The statement's cached plan (a statement without one
