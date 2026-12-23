@@ -1239,6 +1239,8 @@ func TestStaleReadTxnKeptAfterActivatingTxnAgain(t *testing.T) {
 			tk2 := testkit.NewTestKit(t, store)
 			tk2.MustExec("use test")
 			tk2.MustExec("update t set v = 10 where id = 1")
+			// Make sure @ts, which is truncated to milliseconds, is after the update.
+			time.Sleep(10 * time.Millisecond)
 			tk.MustExec("set @ts = now(6)")
 			time.Sleep(10 * time.Millisecond)
 
