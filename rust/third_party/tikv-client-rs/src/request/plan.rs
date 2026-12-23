@@ -363,10 +363,10 @@ impl<Req: KvRequest> Dispatch<Req> {
     /// client-go `ctx.Value(util.ExecDetailsKey)` for this send: the
     /// statement's `ExecDetails` in the trace context the request was built
     /// in, else the one current when it was built.
-    fn exec_details(&self) -> Option<Arc<crate::util::ExecDetails>> {
+    fn exec_details(&self) -> Option<&crate::util::ExecDetails> {
         crate::util::exec_details_from_context(&self.env.trace_context)
-            .cloned()
-            .or_else(|| self.env.exec_details.clone())
+            .or(self.env.exec_details.as_ref())
+            .map(|details| &**details)
     }
 
     /// The `RuDetails` this send charges: the plan's own, else the one in its
@@ -1272,7 +1272,7 @@ impl<Req: KvRequest> Dispatch<Req> {
         // `ExecDetails.WaitKVRespDuration`, then the network collector charges
         // its traffic, whether or not the send succeeded.
         let exec_details = self.exec_details();
-        if let Some(exec_details) = &exec_details {
+        if let Some(exec_details) = exec_details {
             exec_details.add_wait_kv_response(rpc_duration);
         }
         self.charge_transaction_details(rpc_duration, &result);
@@ -2456,7 +2456,6 @@ where
             let (shard, region) = shard.expect("all shard lookups were validated before fanout");
             let mut clone = current_plan.clone_then_apply_shard(shard);
             clone.set_async_batch_get_metrics(record_async_batch_get_metric);
-            let pd_client = pd_client.clone();
             let backoff = if snapshot_region_scope.is_some() {
                 // client-go forks the request backoffer once, clones that
                 // fork for every non-final region batch, and gives the fork
@@ -2481,6 +2480,7 @@ where
             if let Some(owner) = backoff.snapshot_retry_owner() {
                 clone.set_snapshot_retry_owner(owner);
             }
+            let pd_client = Arc::clone(pd_client);
             let permits = permits.clone();
             // The shard's work goes to the heap once, before the context
             // wrappers and the spawn: each of them moves what it is given,
@@ -2603,7 +2603,6 @@ where
             let (shard, region) = shard.expect("all shard lookups were validated before fanout");
             let mut clone = current_plan.clone_then_apply_shard(shard);
             clone.set_async_batch_get_metrics(record_async_batch_get_metric);
-            let pd_client = pd_client.clone();
             let backoff = if snapshot_region_scope.is_some() {
                 // client-go forks the request backoffer once, clones that
                 // fork for every non-final region batch, and gives the fork
@@ -2632,6 +2631,7 @@ where
                 inline = Some((clone, region, backoff));
                 continue;
             }
+            let pd_client = Arc::clone(pd_client);
             let permits = permits.clone();
             // The shard's work goes to the heap once, before the context
             // wrappers and the spawn: each of them moves what it is given,

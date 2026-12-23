@@ -335,7 +335,6 @@ impl BatchCommandCancellation {
 pub(crate) struct BatchCommandSubmission {
     pub(crate) cancellation: BatchCommandCancellation,
     response: oneshot::Receiver<Result<BatchResponsePayload>>,
-    telemetry: Arc<BatchRequestTelemetry>,
 }
 
 impl BatchCommandSubmission {
@@ -355,11 +354,11 @@ impl BatchCommandSubmission {
     }
 
     pub(crate) fn timeout_reason(&self, timeout: Duration, now: Instant) -> String {
-        self.telemetry.timeout_reason(timeout, now)
+        self.cancellation.0.timeout_reason(timeout, now)
     }
 
     pub(crate) fn complete_with_error(&self, error: &Error) {
-        self.telemetry.complete(Some(error));
+        self.cancellation.0.complete(Some(error));
     }
 }
 
@@ -3082,9 +3081,8 @@ impl BatchCommandsBuilder {
             telemetry: Arc::clone(&telemetry),
         });
         let submission = BatchCommandSubmission {
-            cancellation: BatchCommandCancellation(Arc::clone(&telemetry)),
+            cancellation: BatchCommandCancellation(telemetry),
             response,
-            telemetry,
         };
         (entry, submission)
     }

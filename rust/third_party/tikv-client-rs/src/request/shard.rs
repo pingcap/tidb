@@ -630,25 +630,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
             network_stale_read: self.network_stale_read,
             v1_response_codec: self.v1_response_codec,
             last_dispatched_target: None,
-            env: std::sync::Arc::new(crate::request::plan::DispatchEnv {
-            request_shard_decorator: self.env.request_shard_decorator.clone(),
-            request_preparer: self.env.request_preparer.clone(),
-            request_timeout: self.env.request_timeout,
-            retry_request_timeout: self.env.retry_request_timeout,
-            read_timestamp_validation: self.env.read_timestamp_validation.clone(),
-            snapshot_replica_read_adjuster: self.env.snapshot_replica_read_adjuster.clone(),
-            ru_details: self.env.ru_details.clone(),
-            region_request_runtime_stats: self.env.region_request_runtime_stats.clone(),
-            interceptor: self.env.interceptor.clone(),
-            execution_details_trace_handler: self.env.execution_details_trace_handler.clone(),
-            client_span_context: self.env.client_span_context.clone(),
-            trace_context: self.env.trace_context.clone(),
-            network_traffic_details: self.env.network_traffic_details.clone(),
-            exec_details: self.env.exec_details.clone(),
-            resource_control: self.env.resource_control.clone(),
-            response_codec: self.env.response_codec,
-                ..Default::default()
-            }),
+            env: std::sync::Arc::clone(&self.env),
         };
         dispatch.refresh_snapshot_replica_read_adjustment();
         dispatch

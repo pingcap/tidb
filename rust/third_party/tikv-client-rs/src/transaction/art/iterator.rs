@@ -25,13 +25,8 @@ pub(crate) struct ArtIterator {
     valid: bool,
     include_flags: bool,
     inner: BaseIter,
-    curr_addr: ArenaAddress,
+    curr: CurrLeaf,
     end_addr: ArenaAddress,
-    /// Copied from the arena; inline for a key of a common length.
-    curr_key: smallvec::SmallVec<[u8; 64]>,
-    curr_flags: KeyFlags,
-    curr_vlog_addr: ArenaAddress,
-    curr_deleted: bool,
     /// Copied from the arena on demand; inline for a short value.
     value: smallvec::SmallVec<[u8; 64]>,
 
@@ -40,6 +35,29 @@ pub(crate) struct ArtIterator {
     /// ignoreSeqNo is used to ignore the seqNo check, used for snapshot
     /// iter before its full deprecation.
     pub(crate) ignore_seq_no: bool,
+}
+
+/// The iterator's current leaf (Go `Iterator.currAddr` and `currLeaf`).
+struct CurrLeaf {
+    addr: ArenaAddress,
+    /// Copied from the arena; inline for a key of a common length.
+    key: smallvec::SmallVec<[u8; 64]>,
+    flags: KeyFlags,
+    vlog_addr: ArenaAddress,
+    deleted: bool,
+}
+
+impl CurrLeaf {
+    /// Go `Iterator.setCurrLeaf`.
+    fn set(&mut self, a: &ArtAllocator, node: ArenaAddress) {
+        self.addr = node;
+        let data = a.node_data(node);
+        self.key.clear();
+        self.key.extend_from_slice(leaf::key(data));
+        self.flags = KeyFlags::from_bits(leaf::key_flags(data));
+        self.vlog_addr = leaf::vlog_addr(data);
+        self.deleted = leaf::is_deleted(data);
+    }
 }
 
 impl ArtIterator {
@@ -58,14 +76,16 @@ impl ArtIterator {
             valid: true,
             include_flags,
             inner: BaseIter::default(),
-            // the default value of currAddr is not equal to any valid
-            // address, so it never equals the initial endAddr.
-            curr_addr: BAD_ADDRESS,
+            curr: CurrLeaf {
+                // the default value of currAddr is not equal to any valid
+                // address, so it never equals the initial endAddr.
+                addr: BAD_ADDRESS,
+                key: smallvec::SmallVec::new(),
+                flags: KeyFlags::default(),
+                vlog_addr: NULL_ADDRESS,
+                deleted: false,
+            },
             end_addr: NULL_ADDRESS,
-            curr_key: smallvec::SmallVec::new(),
-            curr_flags: KeyFlags::default(),
-            curr_vlog_addr: NULL_ADDRESS,
-            curr_deleted: false,
             value: smallvec::SmallVec::new(),
             seq_no,
             ignore_seq_no: false,
@@ -107,13 +127,13 @@ impl ArtIterator {
     /// Go `Iterator.Key`.
     pub(crate) fn key(&self) -> &[u8] {
         self.check_seq_no(&super::read(&self.tree));
-        &self.curr_key
+        &self.curr.key
     }
 
     /// Go `Iterator.Flags`.
     pub(crate) fn flags(&self) -> KeyFlags {
         self.check_seq_no(&super::read(&self.tree));
-        self.curr_flags
+        self.curr.flags
     }
 
     /// Go `Iterator.Value`: `None` for a flags-only key.
@@ -121,12 +141,12 @@ impl ArtIterator {
         {
             let tree = super::read(&self.tree);
             self.check_seq_no(&tree);
-            if self.curr_vlog_addr.is_null() {
+            if self.curr.vlog_addr.is_null() {
                 return None;
             }
             self.value.clear();
             self.value
-                .extend_from_slice(tree.allocator.vlog_allocator.value(self.curr_vlog_addr));
+                .extend_from_slice(tree.allocator.vlog_allocator.value(self.curr.vlog_addr));
         }
         Some(&self.value)
     }
@@ -137,12 +157,12 @@ impl ArtIterator {
     }
 
     fn is_flags_only(&self) -> bool {
-        self.curr_addr != BAD_ADDRESS && self.curr_vlog_addr.is_null()
+        self.curr.addr != BAD_ADDRESS && self.curr.vlog_addr.is_null()
     }
 
     /// The current leaf's value address (Go `currLeaf.vLogAddr`).
     pub(crate) fn curr_vlog_addr(&self) -> ArenaAddress {
-        self.curr_vlog_addr
+        self.curr.vlog_addr
     }
 
     /// Go `Iterator.Next`.
@@ -151,10 +171,9 @@ impl ArtIterator {
             // iterate is finished
             return Err("Art: iterator is finished");
         }
-        let tree = std::sync::Arc::clone(&self.tree);
-        let tree = super::read(&tree);
+        let tree = super::read(&self.tree);
         self.check_seq_no(&tree);
-        if self.curr_addr == self.end_addr {
+        if self.curr.addr == self.end_addr {
             self.valid = false;
             return Ok(());
         }
@@ -169,11 +188,11 @@ impl ArtIterator {
                 self.valid = false;
                 return Ok(());
             }
-            self.set_curr_leaf(&tree.allocator, next_leaf.addr);
-            if self.curr_vlog_addr.is_null() {
+            self.curr.set(&tree.allocator, next_leaf.addr);
+            if self.curr.vlog_addr.is_null() {
                 // if includeFlags is true, the iterator should return even
                 // the value is null.
-                if self.include_flags && !self.curr_deleted {
+                if self.include_flags && !self.curr.deleted {
                     return Ok(());
                 }
                 if next_leaf.addr == self.end_addr {
@@ -186,20 +205,9 @@ impl ArtIterator {
         }
     }
 
-    /// Go `Iterator.setCurrLeaf`.
-    fn set_curr_leaf(&mut self, a: &ArtAllocator, node: ArenaAddress) {
-        self.curr_addr = node;
-        let data = a.node_data(node);
-        self.curr_key.clear();
-        self.curr_key.extend_from_slice(leaf::key(data));
-        self.curr_flags = KeyFlags::from_bits(leaf::key_flags(data));
-        self.curr_vlog_addr = leaf::vlog_addr(data);
-        self.curr_deleted = leaf::is_deleted(data);
-    }
-
     /// Go `Iterator.Handle`.
     pub(crate) fn handle(&self) -> ArtHandle {
-        ArtHandle(self.curr_addr)
+        ArtHandle(self.curr.addr)
     }
 
     /// Go `Iterator.Close`.
