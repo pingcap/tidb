@@ -61,7 +61,6 @@ use crate::transaction::ResolveLocksContext;
 use crate::transaction::ResolveLocksOptions;
 use crate::transaction::ResolvingLocksGuard;
 use crate::transaction::SnapshotRuntimeStats;
-use crate::util::iter::FlatMapOkIterExt;
 use crate::Error;
 use crate::Result;
 
@@ -1603,6 +1602,12 @@ pub(crate) trait RegionRetryState: Clone + Send + Sync + 'static {
     /// this first child as its final region backoffer.
     fn fork(&self) -> (Self, Cancellation);
 
+    /// [`Self::fork`] for one shard of a fan-out, which ends with the
+    /// fan-out's own scope: nothing cancels a shard on its own.
+    fn fork_shard(&self) -> Self {
+        self.fork().0
+    }
+
     /// Clone the already-forked state for a concurrent snapshot sibling.
     /// Unlike [`Clone`], implementations backed by a shared retry owner must
     /// copy the owner state while retaining the fork's cancellation context.
@@ -1988,6 +1993,10 @@ impl RegionRetryState for RetryBackoffer {
         RetryBackoffer::fork(self)
     }
 
+    fn fork_shard(&self) -> Self {
+        self.fork_in_scope()
+    }
+
     fn update_using_forked(&mut self, forked: &Self) {
         RetryBackoffer::update_using_forked(self, forked);
     }
@@ -2317,14 +2326,15 @@ where
         if let Some((sleep_ms, types)) = forked.sleep_and_types() {
             current_plan.observe_batch_backoff(sleep_ms, &types);
         }
-        *last_forked = Some(forked);
+        if current_plan.absorbs_forked_backoff() {
+            *last_forked = Some(forked);
+        }
         results[index] = Some(result);
     }
 
     /// The fan-out's answer once every shard completed.
     fn finish_shard_results(
         state: ShardResults<<Self as Plan>::Result, R>,
-        current_plan: &mut P,
         backoff: &mut R,
         cancel: &crate::async_util::Cancellation,
         preserve_region_results: bool,
@@ -2338,25 +2348,15 @@ where
         // client-go's 2PC batch executor never merges a batch's forked
         // Backoffer back (`UpdateUsingForked` is for snapshot, raw and
         // resolver fan-outs).
-        if let Some(forked) = last_forked.as_ref().filter(|_| current_plan.absorbs_forked_backoff()) {
-            backoff.update_using_forked(forked);
+        if let Some(forked) = last_forked {
+            backoff.update_using_forked(&forked);
         }
 
         // client-go defers the fork cancellation: snapshot errors must not
         // cancel in-flight siblings, but the fork is always released after
         // every region callback or goroutine has completed.
         cancel.cancel();
-        if preserve_region_results {
-            let results = results
-                .into_iter()
-                .map(|result| result.expect("completed shard task must produce a result"))
-                .collect::<Vec<_>>();
-            Ok(results
-                .into_iter()
-                .flat_map_ok(|results| results)
-                .map(|result| result.and_then(|result| result))
-                .collect())
-        } else if let Some(error_index) = selected_error_index {
+        if let Some(error_index) = selected_error_index.filter(|_| !preserve_region_results) {
             let error = into_multi_region_shard_error(
                 results
                     .into_iter()
@@ -2364,17 +2364,18 @@ where
                     .expect("selected shard index must exist")
                     .expect("completed failing shard must produce a result"),
             );
-            Err(error)
-        } else {
-            let results = results
-                .into_iter()
-                .map(|result| result.expect("completed shard task must produce a result"))
-                .collect::<Vec<_>>();
-            results
-                .into_iter()
-                .collect::<Result<Vec<_>>>()
-                .map(|results| results.into_iter().flatten().collect())
+            return Err(error);
         }
+        // Without a selected error every shard succeeded; a preserving caller
+        // gets a failed shard's error in the shard's place.
+        let mut merged = Vec::with_capacity(results.len());
+        for result in results {
+            match result.expect("completed shard task must produce a result") {
+                Ok(results) => merged.extend(results),
+                Err(error) => merged.push(Err(error)),
+            }
+        }
+        Ok(merged)
     }
 
     // A plan may involve multiple shards. client-go's sender borrows the
@@ -2474,8 +2475,7 @@ where
                 forked_backoff
                     .as_ref()
                     .expect("raw multi-region parent backoffer must exist")
-                    .fork()
-                    .0
+                    .fork_shard()
             };
             if let Some(owner) = backoff.snapshot_retry_owner() {
                 clone.set_snapshot_retry_owner(owner);
@@ -2519,7 +2519,7 @@ where
             let (index, (result, forked)) = joined?;
             Self::record_shard_result(&mut state, current_plan, &cancel, index, result, forked);
         }
-        Self::finish_shard_results(state, current_plan, backoff, &cancel, preserve_region_results)
+        Self::finish_shard_results(state, backoff, &cancel, preserve_region_results)
     }
 
     /// [`Self::single_plan_handler`] on the caller's goroutine (Part F): client-go's
@@ -2621,8 +2621,7 @@ where
                 forked_backoff
                     .as_ref()
                     .expect("raw multi-region parent backoffer must exist")
-                    .fork()
-                    .0
+                    .fork_shard()
             };
             if let Some(owner) = backoff.snapshot_retry_owner() {
                 clone.set_snapshot_retry_owner(owner);
@@ -2692,7 +2691,7 @@ where
             let (index, (result, forked)) = joined?;
             Self::record_shard_result(&mut state, current_plan, &cancel, index, result, forked);
         }
-        Self::finish_shard_results(state, current_plan, backoff, &cancel, preserve_region_results)
+        Self::finish_shard_results(state, backoff, &cancel, preserve_region_results)
     }
 
     /// client-go's `bo` ctx for this request: the retry state's own
