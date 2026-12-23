@@ -1263,14 +1263,23 @@ enum FirstLock {
     /// TiKV locked the key: nothing for the retry layers to do.
     Clean(kvrpcpb::PessimisticLockResponse, PessimisticLockShard),
     /// Sent, and answered with something the retry layers handle (a region
-    /// or key error, a transport error).
+    /// or key error, a transport error). Boxed: rare, and several times the
+    /// size of the clean answer beside it.
     Answered(
-        crate::request::plan::FirstAttempt<ResponseWithShard<TxnResponse, TxnShard>>,
+        Box<crate::request::plan::FirstAttempt<ResponseWithShard<TxnResponse, TxnShard>>>,
         TxnShard,
     ),
     /// Not sent (no route); the request plan takes it from the start.
     NotSent,
 }
+
+/// The plan of a first send the retry layers go on from, its answer and the
+/// shard it was sent with.
+type AnsweredFirstLock<PdC> = (
+    PlanBuilder<PdC, Dispatch<TxnRequest>, NoTarget>,
+    Box<crate::request::plan::FirstAttempt<ResponseWithShard<TxnResponse, TxnShard>>>,
+    TxnShard,
+);
 
 /// [`send_pessimistic_lock_first`] on the caller's goroutine: the region's
 /// store from the cache, one synchronous attempt
@@ -1320,7 +1329,7 @@ fn send_pessimistic_lock_first_blocking<PdC: PdClient>(
             let shard = TxnShard::PessimisticLock(shard);
             let result = result.map(|response| ResponseWithShard(response, shard.clone()));
             FirstLock::Answered(
-                crate::request::plan::FirstAttempt { region_store: store, result, hints: None, started_at },
+                Box::new(crate::request::plan::FirstAttempt { region_store: store, result, hints: None, started_at }),
                 shard,
             )
         }
@@ -6512,8 +6521,35 @@ impl<PdC: PdClient> Transaction<PdC> {
         } else {
             None
         };
-        crate::go::block_on(Box::pin(self.pessimistic_lock_retry_passes(
+        self.pessimistic_lock_retry_passes_blocking(
             std::mem::take(request),
+            answered,
+            timing,
+            decorated_requests,
+            resource_group_tag,
+            resource_group_tagger,
+            source_retry_owner,
+        )
+    }
+
+    /// [`Self::pessimistic_lock_retry_passes`] on the caller's goroutine, in
+    /// a frame of its own: inlined, its future was most of the frame under
+    /// which every lock's first send runs.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn pessimistic_lock_retry_passes_blocking(
+        &self,
+        request: kvrpcpb::PessimisticLockRequest,
+        answered: Option<AnsweredFirstLock<PdC>>,
+        timing: PessimisticLockDispatchTiming,
+        decorated_requests: Option<Arc<Mutex<BTreeMap<Vec<Vec<u8>>, kvrpcpb::PessimisticLockRequest>>>>,
+        resource_group_tag: Vec<u8>,
+        resource_group_tagger: Option<crate::kv::ResourceGroupTagger>,
+        source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
+    ) -> Result<PessimisticLockOutput> {
+        crate::go::block_on(Box::pin(self.pessimistic_lock_retry_passes(
+            request,
             answered,
             timing,
             decorated_requests,
@@ -6573,15 +6609,11 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// from the first send's `answered` plan and answer when there is one,
     /// else from `request`, until an answer that is not a
     /// `PessimisticLockRetry`.
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments)]
     async fn pessimistic_lock_retry_passes(
         &self,
         mut request: kvrpcpb::PessimisticLockRequest,
-        mut answered: Option<(
-            PlanBuilder<PdC, Dispatch<TxnRequest>, NoTarget>,
-            crate::request::plan::FirstAttempt<ResponseWithShard<TxnResponse, TxnShard>>,
-            TxnShard,
-        )>,
+        mut answered: Option<AnsweredFirstLock<PdC>>,
         timing: PessimisticLockDispatchTiming,
         decorated_requests: Option<Arc<Mutex<BTreeMap<Vec<Vec<u8>>, kvrpcpb::PessimisticLockRequest>>>>,
         resource_group_tag: Vec<u8>,
@@ -6625,7 +6657,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             // shard it was sent with.
             let first = first.map(|(first, shard)| {
                 plan.plan_mut().shard = Some(shard);
-                first
+                *first
             });
             let result = if let Some(owner) = source_retry_owner.as_ref() {
                 let plan = plan.retry_multi_region_preserve_results_with_source_retry_owner(
