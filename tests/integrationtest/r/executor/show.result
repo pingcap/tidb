@@ -671,6 +671,7 @@ from_base64
 from_days
 from_unixtime
 fts_match_word
+fts_score
 ge
 get_format
 get_lock

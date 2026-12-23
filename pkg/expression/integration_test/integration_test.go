@@ -5022,7 +5022,8 @@ func TestFTSUnsupportedCases(t *testing.T) {
 	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', body) OR id > 10", "full-text search index title does not cover column test.t.body")
 	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', title) OR id > 10", "matching current TiFlash full-text index path")
 	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', title) > 0", "matching current TiFlash full-text index path")
-	tk.MustContainErrMsg("explain select * from t where fts_match_word('hello', title) AND fts_match_word('hello body', title)", "Currently 'FTS_MATCH_WORD()' must be used alone")
+	tk.MustQuery("explain select fts_score() from t where fts_match_word('hello', title) AND fts_match_word('hello body', title)")
+	tk.MustContainErrMsg("explain select fts_match_word('hello', title) from t where fts_match_word('hello', title) AND fts_match_word('hello body', title)", "Use FTS_SCORE()")
 
 	tk.MustContainErrMsg("explain select * from t order by fts_match_word('hello', title) limit 10", "It must be used with a WHERE clause and must be used alone")
 	tk.MustContainErrMsg("explain select * from t order by fts_match_word('hello', title)", "Currently 'FTS_MATCH_WORD()' in ORDER BY without a LIMIT clause is not supported")

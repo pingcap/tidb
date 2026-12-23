@@ -198,6 +198,7 @@ func TestFTSMatchWordParserArgument(t *testing.T) {
 	t.Run("legacy two-argument call uses the default parser", func(t *testing.T) {
 		legacy, err := NewFunction(ctx, ast.FTSMatchWord, types.NewFieldType(mysql.TypeDouble), NewStrConst("hello"), column)
 		require.NoError(t, err)
+		require.Equal(t, mysql.TypeFloat, legacy.GetType(ctx.GetEvalCtx()).GetType())
 		parserArg, err := NewFTSParserArg([]string{""})
 		require.NoError(t, err)
 		withDefault, err := NewFunction(ctx, ast.FTSMatchWord, types.NewFieldType(mysql.TypeDouble), NewStrConst("hello"), column, parserArg)
@@ -301,6 +302,14 @@ func TestMatchFTSQueryPBAndMarkFiltersAcceptsMatchWordRoot(t *testing.T) {
 	matchCount, ok = matchFTSQueryPBAndMarkFilters(root, newMatch("bar"))
 	require.True(t, ok)
 	require.Zero(t, matchCount)
+
+	other := newMatch("bar")
+	compound := &tipb.Expr{Sig: tipb.ScalarFuncSig_LogicalAnd, Children: []*tipb.Expr{root, other}}
+	require.False(t, FTSQueryPBMatchesScoringExpr(compound, *newMatch("foo")))
+	require.Equal(t, newMatch("bar"), other)
+	compound.Children[1] = &tipb.Expr{Sig: tipb.ScalarFuncSig_UnaryNotReal, Children: []*tipb.Expr{other}}
+	require.False(t, FTSQueryPBMatchesScoringExpr(compound, *newMatch("foo")))
+	require.Empty(t, compound.Children[1].Val)
 }
 
 func TestIssue23309(t *testing.T) {

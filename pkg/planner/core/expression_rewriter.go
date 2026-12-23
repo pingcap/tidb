@@ -3766,6 +3766,16 @@ func (er *expressionRewriter) betweenToExpression(not bool, tp *types.FieldType)
 // Otherwise it should return false to indicate (the caller) that original behavior needs to be performed.
 func (er *expressionRewriter) rewriteFuncCall(v *ast.FuncCallExpr) bool {
 	switch v.FnName.L {
+	case ast.FTSScore:
+		if er.err = expression.VerifyArgsWrapper(v.FnName.L, len(v.Args)); er.err != nil {
+			return true
+		}
+		var score *expression.Column
+		score, er.err = er.planCtx.resolveFTSScore()
+		if er.err == nil {
+			er.ctxStackAppend(score, types.EmptyName)
+		}
+		return true
 	// when column is not null, ifnull on such column can be optimized to a cast.
 	case ast.Ifnull:
 		if len(v.Args) != 2 {

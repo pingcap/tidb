@@ -1556,6 +1556,12 @@ func (b *PlanBuilder) buildSelection(ctx context.Context, p base.LogicalPlan, wh
 				if ret {
 					continue
 				}
+				// FTS_SCORE() still needs the WHERE clause when binding SELECT
+				// and ORDER BY. Let predicate pushdown build the empty plan later.
+				if b.ctx.GetSessionVars().StmtCtx.FTSFunctionIsUsed && containsFullTextSearchFn(expressions) {
+					cnfExpres = append(cnfExpres, item)
+					continue
+				}
 				// If there is condition which is always false, return dual plan directly.
 				dual := logicalop.LogicalTableDual{}.Init(b.ctx, b.getSelectOffset())
 				if join, ok := p.(*logicalop.LogicalJoin); ok && join.FullSchema != nil {

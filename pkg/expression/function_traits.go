@@ -116,6 +116,7 @@ var IllegalFunctions4GeneratedColumns = map[string]struct{}{
 	ast.Curtime:              {},
 	ast.Database:             {},
 	ast.FoundRows:            {},
+	ast.FTSScore:             {},
 	ast.GetLock:              {},
 	ast.GetVar:               {},
 	ast.IsFreeLock:           {},
