@@ -5921,12 +5921,19 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName ast.CI
 	}
 	originalVisitInfo := b.visitInfo
 	b.visitInfo = make([]visitInfo, 0)
-	if b.pendingSubqueryPrivDepth > 0 && !b.disableSubQueryPreprocessing {
-		// Rebase the pending mark to the new view-body slice, and restore the
-		// enclosing mark when the view expansion finishes.
+	if !b.disableSubQueryPreprocessing {
+		// Enter a privilege scope for the view body: nested pre-evaluation must
+		// verify the view body's own visits. Push this scope for every view body
+		// where subquery pre-evaluation is enabled, because a view can be expanded
+		// outside any enclosing subquery (for example, a top-level INVOKER view or
+		// during correlated-aggregate resolution), and restore the enclosing scope
+		// when expansion finishes.
+		oldPendingDepth := b.pendingSubqueryPrivDepth
 		oldPendingMark := b.pendingSubqueryPrivMark
+		b.pendingSubqueryPrivDepth = oldPendingDepth + 1
 		b.pendingSubqueryPrivMark = 0
 		defer func() {
+			b.pendingSubqueryPrivDepth = oldPendingDepth
 			b.pendingSubqueryPrivMark = oldPendingMark
 		}()
 	}

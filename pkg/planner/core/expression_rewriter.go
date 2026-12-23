@@ -683,9 +683,9 @@ func (er *expressionRewriter) constructBinaryOpFunction(l expression.Expression,
 func (er *expressionRewriter) buildSubquery(ctx context.Context, planCtx *exprRewriterPlanCtx, subq *ast.SubqueryExpr, subqueryCtx subQueryCtx) (np base.LogicalPlan, hintFlags uint64, err error) {
 	intest.AssertNotNil(planCtx)
 	b := planCtx.builder
-	// Record the privilege mark of the outermost pending subquery so nested
-	// pre-evaluations also verify privileges collected by enclosing subqueries
-	// (for example their FROM tables) before running.
+	// Record the privilege mark of the outermost pending scope (subquery or
+	// expanded view body) so nested pre-evaluations also verify privileges
+	// collected by enclosing scopes (for example their FROM tables) before running.
 	if b.pendingSubqueryPrivDepth == 0 {
 		b.pendingSubqueryPrivMark = len(b.visitInfo)
 	}
