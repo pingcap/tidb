@@ -153,16 +153,19 @@ func configureCSVBinaryColumns(parser *mydump.CSVParser, tableInfo *model.TableI
 	if tableInfo == nil {
 		return nil
 	}
+	if len(permutation) > 0 && len(permutation) < len(tableInfo.Columns) {
+		return common.ErrInvalidCheckpoint.GenWithStack(
+			"incompatible checkpoint column permutation has %d entries for %d table columns",
+			len(permutation), len(tableInfo.Columns))
+	}
 	if hasHeader {
 		if err := parser.ReadColumns(); err != nil && errors.Cause(err) != io.EOF {
 			return err
 		}
 	}
-	binaryColumns := make([]bool, len(tableInfo.Columns))
 	columns := parser.Columns()
-	if len(columns) > len(binaryColumns) {
-		binaryColumns = make([]bool, len(columns))
-	}
+	binaryColumns := make([]bool, max(len(tableInfo.Columns), len(columns)))
+	var headerPositions map[string]int
 	for i, col := range tableInfo.Columns {
 		if !types.IsBinaryStr(&col.FieldType) && col.GetType() != mysql.TypeBit {
 			continue
@@ -172,12 +175,12 @@ func configureCSVBinaryColumns(parser *mydump.CSVParser, tableInfo *model.TableI
 			// Checkpoint permutations preserve gaps for ignored source fields.
 			pos = permutation[i]
 		} else if len(columns) > 0 {
-			pos = -1
-			for j, name := range columns {
-				if name == col.Name.L {
-					pos = j
-					break
-				}
+			if headerPositions == nil {
+				headerPositions = sourceColumnPositions(columns)
+			}
+			var ok bool
+			if pos, ok = headerPositions[col.Name.L]; !ok {
+				continue
 			}
 		}
 		if pos >= 0 {

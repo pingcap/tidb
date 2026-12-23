@@ -899,6 +899,54 @@ func TestCSVBinaryColumns(t *testing.T) {
 			require.ErrorIs(t, p.ReadRow(), io.EOF)
 		})
 	}
+
+	info, err := newTableInfo("create table t (id int primary key, b blob)", 1)
+	require.NoError(t, err)
+	store, err := objstore.NewLocalStorage(t.TempDir())
+	require.NoError(t, err)
+	w := worker.NewPool(ctx, 1, "io")
+	t.Run("duplicate_header", func(t *testing.T) {
+		cfg := config.NewConfig()
+		cfg.Mydumper.DataCharacterSet = "latin1"
+		cfg.Mydumper.CSV.Header = true
+		content := "id,b,B\n1,\xe9,\xff\n2,\xe9,\xff\n"
+		chunk := &checkpoints.ChunkCheckpoint{
+			FileMeta: mydump.SourceFileMeta{Path: "duplicate.csv", Type: mydump.SourceTypeCSV, FileSize: int64(len(content))},
+		}
+		require.NoError(t, store.WriteFile(ctx, chunk.FileMeta.Path, []byte(content)))
+		for i := range 2 {
+			p, err := openParser(ctx, cfg, chunk, w, store, info)
+			require.NoError(t, err)
+			require.NoError(t, p.ReadRow())
+			if i == 0 {
+				chunk.ColumnPermutation, err = parseColumnPermutations(info, p.Columns(), nil, log.L())
+				require.NoError(t, err)
+				require.Equal(t, []int{0, 2, -1}, chunk.ColumnPermutation)
+			}
+			// Both fresh and resumed reads must preserve only the field used by the encoder.
+			row := p.LastRow().Row
+			require.Equal(t, strconv.Itoa(i+1), row[0].GetString())
+			require.Equal(t, "é", row[1].GetString())
+			require.Equal(t, "\xff", row[2].GetString())
+			require.Equal(t, "binary", row[2].Collation())
+			chunk.Chunk.Offset, chunk.Chunk.PrevRowIDMax = p.Pos()
+			require.NoError(t, p.Close())
+		}
+	})
+
+	t.Run("short_checkpoint", func(t *testing.T) {
+		cfg := config.NewConfig()
+		cfg.Mydumper.CSV.Header = false
+		chunk := &checkpoints.ChunkCheckpoint{
+			FileMeta: mydump.SourceFileMeta{Path: "headerless.csv", Type: mydump.SourceTypeCSV, FileSize: 4},
+			Chunk:    mydump.Chunk{Offset: 2, PrevRowIDMax: 1},
+			// The checkpoint predates the addition of column b.
+			ColumnPermutation: []int{0},
+		}
+		require.NoError(t, store.WriteFile(ctx, chunk.FileMeta.Path, []byte("1\n2\n")))
+		_, err := openParser(ctx, cfg, chunk, w, store, info)
+		require.ErrorContains(t, err, "incompatible checkpoint column permutation")
+	})
 }
 
 func TestGetColumnsNames(t *testing.T) {
