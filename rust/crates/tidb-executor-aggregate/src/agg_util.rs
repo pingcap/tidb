@@ -348,6 +348,25 @@ impl WaitGroup {
     }
 }
 
+/// What follows a stage of workers: every worker of the stage holds it, and
+/// the last one to let go of it runs it. Go parks a goroutine on the stage's
+/// `sync.WaitGroup` for that.
+pub(crate) struct AfterStage(std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl AfterStage {
+    pub(crate) fn new(next: impl FnOnce() + Send + 'static) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self(std::sync::Mutex::new(Some(Box::new(next)))))
+    }
+}
+
+impl Drop for AfterStage {
+    fn drop(&mut self) {
+        if let Some(next) = self.0.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            next();
+        }
+    }
+}
+
 #[cfg(test)]
 mod sel_fast_path_tests {
     use super::*;

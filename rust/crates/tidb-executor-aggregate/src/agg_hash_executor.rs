@@ -20,8 +20,11 @@
 //! groups it does not hold once the spill action raises `inSpillMode`. The
 //! parallel path is Go's: a data fetcher, `partialConcurrency` partial
 //! workers that each shuffle one mapper to every final worker, and
-//! `finalConcurrency` final workers that merge and send -- each a thread, as
-//! each is a goroutine in Go, connected by Go's channels.
+//! `finalConcurrency` final workers that merge and send, connected by Go's
+//! channels. Go starts a goroutine for each at once, and two more that wait
+//! for them. Here a partial worker starts with its first chunk, the last one to
+//! end starts the final workers, and an input of one chunk runs those on the
+//! goroutine it is on.
 
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
@@ -49,7 +52,7 @@ use crate::agg_hash_base_worker::BaseHashAggWorker;
 use crate::agg_hash_final_worker::HashAggFinalWorker;
 use crate::agg_hash_partial_worker::{HashAggInput, HashAggPartialWorker, PartialWorkerSpillState};
 use crate::agg_spill::{AggSpillDiskAction, ParallelAggSpillDiskAction, ParallelHashAggSpillHelper};
-use crate::agg_util::{get_group_key, recover_hash_agg, AfFinalResult, GroupKeys, WaitGroup};
+use crate::agg_util::{get_group_key, recover_hash_agg, AfFinalResult, AfterStage, GroupKeys, WaitGroup};
 use crate::stats::HashAggRuntimeStats;
 
 /// The construction a `HashAggExec` needs from Go's executor builder.
@@ -339,7 +342,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         let mut mem_usage = 0;
         let mut partial_workers = Vec::with_capacity(partial_concurrency);
         let mut partial_states = Vec::with_capacity(partial_concurrency);
-        for (id_for_test, (sender, receiver)) in partial_input.iter().enumerate() {
+        for (id, (sender, receiver)) in partial_input.iter().enumerate() {
             let mut partial_results_map = Vec::with_capacity(final_concurrency);
             let mut sz = 0;
             for _ in 0..final_concurrency {
@@ -362,7 +365,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                 inflight_chunk_sync: Arc::clone(&inflight_chunk_sync),
                 input_closed: false,
                 holding_inflight: false,
-                id_for_test,
+                id,
                 base,
                 ctx: Arc::clone(&self.ctx),
                 input_ch: receiver.clone(),
@@ -380,7 +383,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                 "github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic",
             );
             self.mem_tracker.consume(sz)?;
-            let input = HashAggInput { chk: Chunk::new(&self.child_field_types, 0, max_chunk_size), give_back_ch: sender.clone() };
+            let input = HashAggInput { chk: Chunk::new(&self.child_field_types, 0, max_chunk_size), give_back_ch: sender.clone(), worker: id };
             mem_usage += input.chk.memory_usage();
             input_sender.send(input).expect("inputCh holds one input per partial worker");
             partial_workers.push(worker);
@@ -452,8 +455,64 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                 let _ = child_tx.send(child);
             },
         );
+        let partial_start = Instant::now();
+        // Go `waitPartialWorkerAndCloseOutputChs`, then the final workers,
+        // which start once every partial worker ends.
+        let (more_chunks_than_one, after_partial) = {
+            let more_chunks_than_one = Arc::new(AtomicBool::new(false));
+            let parallel = Arc::clone(&more_chunks_than_one);
+            let input_ch = input_ch.clone();
+            let mem_tracker = Arc::clone(&self.mem_tracker);
+            let stats = self.stats.clone();
+            let final_output_sender = final_output_sender.clone();
+            let next = AfterStage::new(move || {
+                // The inputs left in `inputCh` release their chunks.
+                while let Ok(input) = input_ch.try_recv() {
+                    let _ = mem_tracker.consume(-input.chk.memory_usage());
+                }
+                if let Some(stats) = &stats {
+                    stats.add_partial_wall_time(partial_start);
+                }
+                // Go `waitFinalWorkerAndCloseFinalOutput`: the last sender
+                // goes, which closes the output, after the wall time.
+                let after_final = AfterStage::new(move || {
+                    if let Some(stats) = &stats {
+                        stats.add_final_wall_time(partial_start);
+                    }
+                    drop(final_output_sender);
+                });
+                if parallel.load(SeqCst) {
+                    for worker in final_workers {
+                        let after_final = Arc::clone(&after_final);
+                        tidb_goruntime::worker_pool::spawn_lane_detached("hashagg-final", move || {
+                            worker.run();
+                            drop(after_final);
+                        });
+                    }
+                } else {
+                    // One input chunk: each worker has at most one mapper,
+                    // nothing to merge into it, and all their groups fit in
+                    // one chunk. That is not worth a goroutine each.
+                    for worker in final_workers {
+                        worker.run();
+                    }
+                }
+            });
+            (more_chunks_than_one, next)
+        };
+        // A partial worker starts with the first chunk that comes to it. The
+        // fetcher holds the stage too, and this goroutine does not: it reads
+        // what the final workers send, so they must never run on it.
+        let start_worker = move |worker: HashAggPartialWorker<C>| {
+            let after_partial = Arc::clone(&after_partial);
+            tidb_goruntime::worker_pool::spawn_lane_detached("hashagg-partial", move || {
+                worker.run();
+                drop(after_partial);
+            });
+        };
         let fetcher = {
             let mut fetcher_child = fetcher_child;
+            let mut waiting: Vec<_> = partial_workers.into_iter().map(Some).collect();
             let mem_tracker = Arc::clone(&self.mem_tracker);
             let finish_rx = finish_rx.clone();
             let input_ch = input_ch.clone();
@@ -498,6 +557,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             move || {
                 let _span = tidb_tracing::with_thread_span(span);
                 let output = final_output_sender.clone();
+                let mut chunks = 0_usize;
                 recover_hash_agg(&output, || loop {
                     let mut input = select! {
                         recv(finish_rx) -> _ => break,
@@ -527,7 +587,14 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                         break;
                     }
                     inflight_chunk_sync.add();
+                    chunks += 1;
+                    if chunks == 2 {
+                        more_chunks_than_one.store(true, SeqCst);
+                    }
                     let _ = input.give_back_ch.send(Some(input.chk));
+                    if let Some(worker) = waiting[input.worker].take() {
+                        start_worker(worker);
+                    }
                     // Go `spillIfNeed`.
                     if spill_helper.check_error() {
                         let _ = mem_tracker.consume(-m_size);
@@ -556,59 +623,19 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                     }
                 }
                 // Go `close(e.partialInputChs[i])`.
-                for partial_input_ch in partial_input_chs {
-                    let _ = partial_input_ch.send(None);
+                for (worker, partial_input_ch) in waiting.into_iter().zip(partial_input_chs) {
+                    match worker {
+                        Some(worker) => worker.retire(partial_start),
+                        None => {
+                            let _ = partial_input_ch.send(None);
+                        }
+                    }
                 }
+                // Before the final workers, which may run on this goroutine.
+                drop(fetcher_child);
             }
         };
         tidb_goruntime::worker_pool::spawn_lane_detached("hashagg-fetch", fetcher);
-
-        let partial_wait_group = WaitGroup::new(partial_workers.len());
-        let partial_start = Instant::now();
-        for worker in partial_workers {
-            let wait_group = Arc::clone(&partial_wait_group);
-            tidb_goruntime::worker_pool::spawn_lane_detached("hashagg-partial", move || {
-                worker.run();
-                wait_group.done();
-            });
-        }
-        // Go `waitPartialWorkerAndCloseOutputChs`: the inputs left in
-        // `inputCh` release their chunks.
-        {
-            let wait_group = Arc::clone(&partial_wait_group);
-            let mem_tracker = Arc::clone(&self.mem_tracker);
-            let stats = self.stats.clone();
-            tidb_goruntime::worker_pool::spawn_lane_detached("hashagg-wait", move || {
-                wait_group.wait();
-                while let Ok(input) = input_ch.try_recv() {
-                    let _ = mem_tracker.consume(-input.chk.memory_usage());
-                }
-                if let Some(stats) = stats {
-                    stats.add_partial_wall_time(partial_start);
-                }
-            });
-        }
-
-        let final_wait_group = WaitGroup::new(final_workers.len());
-        let final_start = Instant::now();
-        for worker in final_workers {
-            let wait_group = Arc::clone(&final_wait_group);
-            let partial_wait_group = Arc::clone(&partial_wait_group);
-            tidb_goruntime::worker_pool::spawn_lane_detached("hashagg-final", move || {
-                // Go: a final worker starts once every partial worker ends.
-                partial_wait_group.wait();
-                worker.run();
-                wait_group.done();
-            });
-        }
-        if let Some(stats) = self.stats.clone() {
-            let wait_group = Arc::clone(&final_wait_group);
-            tidb_goruntime::worker_pool::spawn_lane_detached("hashagg-wait", move || {
-                wait_group.wait();
-                stats.add_final_wall_time(final_start);
-            });
-        }
-        drop(final_output_sender);
     }
 
     /// Go `parallelExec`.
@@ -1306,7 +1333,9 @@ mod finalization_error_tests {
     }
 
     fn spill_dir(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("tidb_rust_agg_spill_test_{name}"));
+        // Per process: each test counts the files left here, so two runs of
+        // one test at once must not share it.
+        let dir = std::env::temp_dir().join(format!("tidb_rust_agg_spill_test_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch temp dir");
         dir

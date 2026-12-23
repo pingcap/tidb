@@ -43,6 +43,8 @@ use crate::agg_util::{get_group_key, get_group_key_mem_usage, recover_hash_agg, 
 pub(crate) struct HashAggInput {
     pub(crate) chk: Chunk,
     pub(crate) give_back_ch: Sender<Option<Chunk>>,
+    /// The worker's [`HashAggPartialWorker::id`].
+    pub(crate) worker: usize,
 }
 
 /// The partial worker's state the data fetcher spills while the worker
@@ -195,8 +197,8 @@ pub(crate) struct HashAggPartialWorker<C: Columns + Send + Sync + 'static> {
     /// Whether the chunk being processed still owes Go's deferred
     /// `inflightChunkSync.Done()`.
     pub(crate) holding_inflight: bool,
-    /// Go `idForTest`.
-    pub(crate) id_for_test: usize,
+    /// Go `idForTest`: the worker's index.
+    pub(crate) id: usize,
 }
 
 /// Go `intestBeforePartialWorkerRun`.
@@ -251,7 +253,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
         self.intest_during_partial_worker_run();
 
         self.chk.swap_columns(&mut chk);
-        let _ = self.give_back_ch.send(HashAggInput { chk, give_back_ch: self.input_ch_sender.clone() });
+        let _ = self.give_back_ch.send(HashAggInput { chk, give_back_ch: self.input_ch_sender.clone(), worker: self.id });
 
         let exec_start = Instant::now();
         let chk = std::mem::replace(&mut self.chk, Chunk::new_chunk_with_capacity(&[], 0));
@@ -293,7 +295,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
                     }
 
                     // Slow some partial workers.
-                    if self.id_for_test % 2 == 0 && num < 15 {
+                    if self.id % 2 == 0 && num < 15 {
                         tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
                     }
                 }
@@ -306,7 +308,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
                 if value.bool() {
                     let num = tidb_go_rand::int31n(10000);
                     // Slow some partial workers.
-                    if self.id_for_test % 2 == 0 && num < 10 {
+                    if self.id % 2 == 0 && num < 10 {
                         tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
                     }
                 }
@@ -330,6 +332,14 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
         if need_shuffle && self.spill_helper.is_spilled_chunks_io_empty() {
             self.shuffle_interm_data();
         }
+    }
+
+    /// Go `run` for a worker no chunk came to: it waited since `start`, for
+    /// the fetcher's close.
+    pub(crate) fn retire(self, start: Instant) {
+        self.base.update_wait_time(start);
+        let _ = self.base.mem_tracker.consume(-self.chk.memory_usage());
+        self.base.update_worker_time(start);
     }
 
     /// Go `run`.
