@@ -2375,6 +2375,9 @@ mod dump_seed_tests {
 /// # Errors
 /// Whatever the TOML serializer reports.
 pub fn build_config_toml() -> Result<String, toml::ser::Error> {
+    if tidb_keyspace::is_multi_keyspace_mode() {
+        return Ok("# Withheld: this server serves other keyspaces too, and its configuration is its operator's.\n".to_owned());
+    }
     toml::to_string(&*tidb_config::config_tree::config::get_global_config())
 }
 

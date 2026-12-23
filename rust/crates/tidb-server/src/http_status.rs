@@ -286,7 +286,14 @@ pub fn start_status_listener_with_routes(
                     );
                 }
                 // Go `setupAutoIDService`'s `pb.RegisterAutoIDAllocServer`.
-                if let Some(service) = routes.auto_id.clone() {
+                if tidb_keyspace::is_multi_keyspace_mode() {
+                    grpc = grpc.add_service(
+                        tikv_client::proto::autoid::auto_id_alloc_server::AutoIdAllocServer::new(
+                            tidb_autoid_service::keyspaces::KeyspacesGrpcService,
+                        )
+                        .max_encoding_message_size(max_send),
+                    );
+                } else if let Some(service) = routes.auto_id.clone() {
                     grpc = grpc.add_service(
                         tikv_client::proto::autoid::auto_id_alloc_server::AutoIdAllocServer::new(
                             tidb_autoid_service::GrpcService(service),
@@ -933,7 +940,7 @@ fn handle_download_file(file: &DownloadFile, is_forwarded: bool, routes: &Status
     let address = config.advertise_address.clone();
     let status_port = config.status.status_port;
     let local_addr = tidb_domain::plan_replayer::join_host_port(&address, status_port as u64);
-    let storage = match tidb_planner_extstore::get_global_ext_storage() {
+    let storage = match tidb_planner_extstore::keyspaces::storage_for_download(&file.file_path) {
         Ok(storage) => storage,
         Err(error) => return write_error(error),
     };

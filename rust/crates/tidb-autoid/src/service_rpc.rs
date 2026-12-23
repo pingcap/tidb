@@ -77,6 +77,11 @@ impl std::error::Error for AutoIdServiceRpcError {}
 /// Transports own generation-safe retirement across every table binding.
 /// The transport retires the exact borrowed generation before returning an RPC error.
 pub trait AutoIdServiceRpc: Send + Sync + 'static {
+    /// The store keyspace served by this client. Unprefixed stores use Nullspace.
+    fn keyspace_id(&self) -> u32 {
+        u32::MAX
+    }
+
     /// Calls `AutoIDAlloc.AllocAutoID` once.
     fn alloc_auto_id(
         &self,

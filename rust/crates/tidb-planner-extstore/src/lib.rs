@@ -24,6 +24,8 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+pub mod keyspaces;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
@@ -37,13 +39,18 @@ pub type ExtStorage = Arc<dyn Storage>;
 /// Go `globalExtStorage`.
 static GLOBAL_EXT_STORAGE: Mutex<Option<ExtStorage>> = Mutex::new(None);
 
-/// Go `GetGlobalExtStorage`: created once, then shared.
+/// Go `GetGlobalExtStorage`: created once, then shared. A multi-keyspace
+/// node has one for each keyspace.
 pub fn get_global_ext_storage() -> Result<ExtStorage, String> {
+    if tidb_keyspace::is_multi_keyspace_mode() {
+        return keyspaces::current();
+    }
     let mut global = GLOBAL_EXT_STORAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(storage) = global.as_ref() {
         return Ok(Arc::clone(storage));
     }
-    let storage = create_global_ext_storage(&Context::background())?;
+    let keyspace = tidb_keyspace::get_keyspace_name_by_settings();
+    let storage = create_global_ext_storage(&Context::background(), &keyspace)?;
     *global = Some(Arc::clone(&storage));
     Ok(storage)
 }
@@ -54,11 +61,7 @@ pub fn set_global_ext_storage_for_test(storage: Option<ExtStorage>) {
 }
 
 /// Go `createGlobalExtStorage`.
-fn create_global_ext_storage(ctx: &Context) -> Result<ExtStorage, String> {
-    // Process-level for now: the storage is one process singleton, namespaced
-    // by the configured keyspace until it moves into each keyspace runtime
-    // (multi-keyspace design §6.10, phase 3f).
-    let keyspace_name = tidb_keyspace::get_keyspace_name_by_settings();
+fn create_global_ext_storage(ctx: &Context, keyspace_name: &str) -> Result<ExtStorage, String> {
     let mut uri = tidb_vardef::CLOUD_STORAGE_URI.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     // When classic kernel or cloud storage URI is not set, use local directory.
     if tidb_config_kerneltype::is_classic() || uri.is_empty() {
@@ -69,12 +72,12 @@ fn create_global_ext_storage(ctx: &Context) -> Result<ExtStorage, String> {
             &[
                 tidb_log::Field::new("category", tidb_log::Value::Str("extstore".to_owned())),
                 tidb_log::Field::new("localPath", tidb_log::Value::Str(local_path.display().to_string())),
-                tidb_log::Field::new("keyspaceName", tidb_log::Value::Str(keyspace_name.clone())),
+                tidb_log::Field::new("keyspaceName", tidb_log::Value::Str(keyspace_name.to_owned())),
             ],
         );
         uri = format!("file://{}", local_path.display());
     }
-    let storage = new_ext_storage(ctx, &uri, &keyspace_name).inspect_err(|error| {
+    let storage = new_ext_storage(ctx, &uri, keyspace_name).inspect_err(|error| {
         // Go hides credentials through `ast.RedactURL`.
         tidb_logutil::bg_logger().warn(
             "failed to create global ext storage",
