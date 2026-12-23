@@ -1184,7 +1184,8 @@ func TestValidateSetVar(t *testing.T) {
 		})
 		t.Cleanup(func() { variable.UnregisterSysVar(name) })
 
-		tk.MustExec("create user 'set_var'@'localhost'")
+		admin := testkit.NewTestKit(t, store)
+		admin.MustExec("create user 'set_var'@'localhost'")
 		user := testkit.NewTestKit(t, store)
 		require.NoError(t, user.Session().Auth(&auth.UserIdentity{Username: "set_var", Hostname: "localhost"}, nil, nil, nil))
 		const assignment = "set " + name + " = 'updated'"
@@ -1192,7 +1193,7 @@ func TestValidateSetVar(t *testing.T) {
 		user.MustGetErrCode("set session "+name+" = 'updated'", errno.ErrSpecificAccessDenied)
 		require.Empty(t, value)
 
-		tk.MustExec("grant SYSTEM_VARIABLES_ADMIN on *.* to 'set_var'@'localhost'")
+		admin.MustExec("grant SYSTEM_VARIABLES_ADMIN on *.* to 'set_var'@'localhost'")
 		user.MustExec(assignment)
 		require.Equal(t, "updated", value)
 
