@@ -318,6 +318,22 @@ fn builtin_function_names_follow_create_table_ignore_space_boundary() {
     }
 }
 
+#[test]
+fn ignore_space_error_counts_whitespace_after_builtin_name() {
+    let mode = SqlMode {
+        ignore_space: true,
+        ..SqlMode::default()
+    };
+    for (name, column) in [("COUNT ", 19), ("COUNT", 18), ("NOW  ", 18)] {
+        let sql = format!("CREATE TABLE {name}(a bigint)");
+        let error = parse_with_sql_mode(&sql, mode).unwrap_err();
+        assert_eq!(
+            error.compatibility_message(&sql),
+            format!("line 1 column {column} near \"{name}(a bigint)\" ")
+        );
+    }
+}
+
 /// Complete function-name families from Go `TestBuiltinFuncAsIdentifier`.
 #[test]
 fn ignore_space_mode_promotes_the_complete_builtin_function_set() {

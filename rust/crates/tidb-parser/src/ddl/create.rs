@@ -164,7 +164,14 @@ impl<'sql> Parser<'sql> {
             && (token.end_offset == self.peek_n(1).offset || self.ignore_space)
             && self.is_op_at(1, "(")
         {
-            return Err(self.err_here("builtin function cannot be a bare table name"));
+            let mut error = self.err_here("builtin function cannot be a bare table name");
+            if self.ignore_space {
+                // Go's isTokenIdentifier consumes whitespace before checking for
+                // '('. The excerpt still starts at the name, even across spaces.
+                let rest = &self.source[token.end_offset..];
+                error.offset += rest.len() - rest.trim_start_matches(char::is_whitespace).len();
+            }
+            return Err(error);
         }
         self.parse_name_or_keyword_name()
     }
