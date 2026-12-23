@@ -23,7 +23,6 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
-	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/infoschema"
@@ -44,8 +43,10 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/hint"
+	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/pingcap/tipb/go-tipb"
 	"github.com/stretchr/testify/require"
 )
@@ -1528,12 +1529,6 @@ func TestVisitInfo(t *testing.T) {
 			},
 		},
 	}
-	restore := config.RestoreFunc()
-	defer restore()
-	config.UpdateGlobal(func(conf *config.Config) {
-		// if true, test will too slow to run.
-		conf.Performance.EnableStatsCacheMemQuota = false
-	})
 	s := coretestsdk.CreatePlannerSuiteElems()
 	defer s.Close()
 	for _, tt := range tests {
@@ -1654,12 +1649,6 @@ func TestUnion(t *testing.T) {
 }
 
 func TestTopNPushDown(t *testing.T) {
-	restore := config.RestoreFunc()
-	defer restore()
-	config.UpdateGlobal(func(conf *config.Config) {
-		// if true, test will too slow to run.
-		conf.Performance.EnableStatsCacheMemQuota = false
-	})
 	var input, output []string
 	planSuiteUnexportedData.LoadTestCases(t, &input, &output)
 	s := coretestsdk.CreatePlannerSuiteElems()
@@ -1831,12 +1820,6 @@ func TestNameResolver(t *testing.T) {
 }
 
 func TestOuterJoinEliminator(t *testing.T) {
-	restore := config.RestoreFunc()
-	defer restore()
-	config.UpdateGlobal(func(conf *config.Config) {
-		// if true, test will too slow to run.
-		conf.Performance.EnableStatsCacheMemQuota = false
-	})
 	var input, output []string
 	planSuiteUnexportedData.LoadTestCases(t, &input, &output)
 
@@ -1908,12 +1891,6 @@ type plannerSuiteWithOptimizeVars struct {
 }
 
 func TestWindowFunction(t *testing.T) {
-	restore := config.RestoreFunc()
-	defer restore()
-	config.UpdateGlobal(func(conf *config.Config) {
-		// if true, test will too slow to run.
-		conf.Performance.EnableStatsCacheMemQuota = false
-	})
 	s := new(plannerSuiteWithOptimizeVars)
 	s.PlannerSuite = coretestsdk.CreatePlannerSuiteElems()
 	defer s.PlannerSuite.Close()
@@ -1931,12 +1908,6 @@ func TestWindowFunction(t *testing.T) {
 }
 
 func TestWindowParallelFunction(t *testing.T) {
-	restore := config.RestoreFunc()
-	defer restore()
-	config.UpdateGlobal(func(conf *config.Config) {
-		// if true, test will too slow to run.
-		conf.Performance.EnableStatsCacheMemQuota = false
-	})
 	s := new(plannerSuiteWithOptimizeVars)
 	s.PlannerSuite = coretestsdk.CreatePlannerSuiteElems()
 	defer s.PlannerSuite.Close()
@@ -2754,5 +2725,57 @@ func TestPruneColumnsForDelete(t *testing.T) {
 		require.Equal(t, outputs[i].PrunedOutput, outputNames, comment)
 		require.Equal(t, outputs[i].FullLayoutInfo, fullLayout, comment)
 		require.Equal(t, outputs[i].InsidePlan, ToString(deletePlan.SelectPlan), comment)
+	}
+}
+
+func TestMaskingPolicyScalarSemiJoinInputs(t *testing.T) {
+	for _, tp := range []base.JoinType{base.LeftOuterSemiJoin, base.AntiLeftOuterSemiJoin} {
+		for _, apply := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/apply=%t", tp, apply), func(t *testing.T) {
+				ctx := mock.NewContext().GetPlanCtx()
+				column := func(id int64) *expression.Column {
+					return &expression.Column{UniqueID: id, RetType: expression.NewOne().RetType.Clone()}
+				}
+				left := logicalop.LogicalTableDual{RowCount: 1}.Init(ctx, 0)
+				left.SetSchema(expression.NewSchema(column(1), column(2)))
+				left.SetOutputNames(types.NameSlice{types.EmptyName, types.EmptyName})
+				right := logicalop.LogicalTableDual{RowCount: 1}.Init(ctx, 0)
+				right.SetSchema(expression.NewSchema())
+				var p base.LogicalPlan
+				if apply {
+					p = logicalop.LogicalApply{LogicalJoin: logicalop.LogicalJoin{JoinType: tp}}.Init(ctx, 0)
+				} else {
+					p = logicalop.LogicalJoin{JoinType: tp}.Init(ctx, 0)
+				}
+				p.SetChildren(left, right)
+				join := maskingScalarJoin(p)
+				require.NotNil(t, join)
+				generated := column(3)
+				join.SetSchema(left.Schema().Clone())
+				p.Schema().Append(generated)
+				p.SetOutputNames(append(left.OutputNames().Shallow(), types.EmptyName))
+				for _, id := range []int64{4, 5} {
+					input := column(id)
+					left.Schema().Append(input)
+					left.SetOutputNames(append(left.OutputNames(), types.EmptyName))
+					idx := appendMaskingInput(p, input)
+					require.Equal(t, left.Schema().Len()-1, idx)
+					require.Equal(t, id, p.Schema().Columns[idx].UniqueID)
+					require.Equal(t, generated.UniqueID, p.Schema().Columns[p.Schema().Len()-1].UniqueID)
+					_, ok := maskingScalarJoinInputs(p, p.Schema().Len()-1)
+					require.True(t, ok)
+					_, ok = maskingScalarJoinInputs(p, idx)
+					require.False(t, ok)
+					join.MergeSchema()
+					require.Equal(t, generated.UniqueID, p.Schema().Columns[p.Schema().Len()-1].UniqueID)
+					require.Len(t, p.OutputNames(), p.Schema().Len())
+					seen := make(map[int64]struct{})
+					for _, col := range p.Schema().Columns {
+						seen[col.UniqueID] = struct{}{}
+					}
+					require.Len(t, seen, p.Schema().Len())
+				}
+			})
+		}
 	}
 }

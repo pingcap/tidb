@@ -25,7 +25,7 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl"
-	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
@@ -38,6 +38,7 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
+	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/oracle"
 )
@@ -501,7 +502,112 @@ func TestMaterializedViewRefreshFastDryRun(t *testing.T) {
 	})
 }
 
+// mvRefreshDryRunStore selects the TiKV IMPORT planning path without executing a load.
+type mvRefreshDryRunStore struct {
+	kv.Storage
+}
+
+func (mvRefreshDryRunStore) Name() string {
+	return "TiKV"
+}
+
 func TestMaterializedViewRefreshOutOfPlaceObserveLoadShadowPlanUsesBuildSQL(t *testing.T) {
+	t.Run("import_into", func(t *testing.T) {
+		store, _ := testkit.CreateMockStoreAndDomain(t)
+		tk := newMViewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t_mv_oop_dry_run (a int not null, b int not null)")
+		tk.MustExec("insert into t_mv_oop_dry_run values (1, 10), (2, 20)")
+		tk.MustExec("create materialized view log on t_mv_oop_dry_run (a, b)")
+		tk.MustExec("create materialized view mv_oop_dry_run (a, s, cnt) refresh fast as select a, sum(b), count(*) from t_mv_oop_dry_run group by a")
+		tk.MustExec("insert into t_mv_oop_dry_run values (1, 5)")
+
+		for _, outputMLog := range []bool{false, true} {
+			t.Run(fmt.Sprintf("output_mlog=%t", outputMLog), func(t *testing.T) {
+				dryRunTK := newMViewTestKit(t, mvRefreshDryRunStore{store})
+				prepareRefreshTiFlashSessionVarsForTest(t, dryRunTK)
+				dryRunTK.MustExec("set @@session.tidb_mview_maintain_mem_quota = 268435456")
+				dryRunTK.MustExec("set @@session.tidb_mview_maintain_isolation_read_engines = 'tikv'")
+
+				type internalSessionState struct {
+					executionVars                   variable.MViewExecutionSessionVars
+					restricted, maintenance         bool
+					planRestricted, planMaintenance bool
+				}
+				captureState := func(sctx sessionctx.Context) internalSessionState {
+					sessVars := sctx.GetSessionVars()
+					planVars := sctx.GetPlanCtx().GetSessionVars()
+					return internalSessionState{
+						executionVars:   variable.CaptureAppliedMViewExecutionSessionVars(sessVars),
+						restricted:      sessVars.InRestrictedSQL,
+						maintenance:     sessVars.InMViewMaintenance,
+						planRestricted:  planVars.InRestrictedSQL,
+						planMaintenance: planVars.InMViewMaintenance,
+					}
+				}
+				var internalSession sessionctx.Context
+				var before internalSessionState
+				prepared, restored := 0, 0
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/beforeMVRefreshObserveInternalSessionPrepare", func(sctx sessionctx.Context) {
+					require.Nil(t, internalSession)
+					internalSession = sctx
+					before = captureState(sctx)
+					// GetSysSession marks borrowed sessions as restricted before preparation.
+					require.True(t, before.restricted)
+					require.False(t, before.maintenance)
+					require.NotEqual(t, variable.CaptureMViewExecutionSessionVars(dryRunTK.Session().GetSessionVars()), before.executionVars)
+					prepared++
+				})
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/afterMVRefreshObserveInternalSessionRestore", func(sctx sessionctx.Context) {
+					require.Same(t, internalSession, sctx)
+					require.Equal(t, before, captureState(sctx))
+					internalSession = nil
+					restored++
+				})
+				if outputMLog {
+					tk.MustExec("create materialized view log on mv_oop_dry_run (a, s, cnt)")
+				}
+				tableIDs := tk.MustQuery("select table_name, tidb_table_id from information_schema.tables where table_schema = 'test' order by table_name").Rows()
+				refreshInfo := tk.MustQuery("select * from mysql.tidb_mview_refresh_info").Rows()
+				sourceInfo := tk.MustQuery("select * from mysql.tidb_mview_fast_refresh_source_info").Rows()
+				importJobs := tk.MustQuery("show import jobs").Rows()
+				for range 2 {
+					rows := dryRunTK.MustQuery("refresh materialized view test.mv_oop_dry_run complete out of place dry run").Rows()
+					for _, step := range []string{
+						"[S01 INSERT_HIST_RUNNING]", "[S02 OUT_OF_PLACE_CREATE_SHADOW]",
+						"[S03 OUT_OF_PLACE_LOAD_SHADOW]", "[S04 OUT_OF_PLACE_CUTOVER]", "[S05 FINALIZE_HIST]",
+					} {
+						requireRowsContainPrefix(t, rows, step)
+					}
+					requireRowsContainPrefix(t, rows, "  ImportInto")
+					requireRowsContainSubstring(t, rows, "table:t_mv_oop_dry_run")
+					dryRunTK.MustQuery("show warnings").Check(testkit.Rows())
+					tk.MustQuery("select * from mv_oop_dry_run order by a").Check(testkit.Rows("1 10 1", "2 20 1"))
+					tk.MustQuery("select table_name, tidb_table_id from information_schema.tables where table_schema = 'test' order by table_name").Check(tableIDs)
+					tk.MustQuery("select * from mysql.tidb_mview_refresh_info").Check(refreshInfo)
+					tk.MustQuery("select * from mysql.tidb_mview_fast_refresh_source_info").Check(sourceInfo)
+					tk.MustQuery("select count(*) from mysql.tidb_mview_refresh_hist").Check(testkit.Rows("0"))
+					tk.MustQuery("show import jobs").Check(importJobs)
+					if outputMLog {
+						tk.MustQuery("select count(*) from `$mlog$mv_oop_dry_run`").Check(testkit.Rows("0"))
+					}
+					require.False(t, dryRunTK.Session().GetSessionVars().InRestrictedSQL)
+					require.False(t, dryRunTK.Session().GetSessionVars().InMViewMaintenance)
+				}
+				require.Equal(t, 2, prepared)
+				require.Equal(t, prepared, restored)
+
+				// No TiFlash replica is available, so optimization fails after preparing the internal session.
+				dryRunTK.MustExec("set @@session.tidb_mview_maintain_isolation_read_engines = 'tiflash'")
+				require.ErrorContains(t, dryRunTK.QueryToErr("refresh materialized view test.mv_oop_dry_run complete out of place dry run"), "No access path for table 't_mv_oop_dry_run'")
+				require.Equal(t, 3, prepared)
+				require.Equal(t, prepared, restored)
+				require.Nil(t, internalSession)
+			})
+		}
+		require.ErrorContains(t, tk.ExecToErr("explain import into t_mv_oop_dry_run from (select a, b from t_mv_oop_dry_run)"), "IMPORT INTO on tables with materialized view log")
+	})
+
 	store, _ := testkit.CreateMockStoreAndDomain(t)
 	tk := newMViewTestKit(t, store)
 	tk.MustExec("use test")
@@ -1002,7 +1108,7 @@ func TestMaterializedViewRefreshFastUpdatesStatsModifyCount(t *testing.T) {
 	require.NoError(t, err)
 	mvID := mvTable.Meta().ID
 
-	require.NoError(t, dom.StatsHandle().DumpStatsDeltaToKV(true))
+	require.NoError(t, dom.StatsHandle().Usage().DumpStatsDeltaToKV(true))
 	tk.MustExec("analyze table mv_fast_stats")
 	tk.MustQuery(fmt.Sprintf("select modify_count, count from mysql.stats_meta where table_id = %d", mvID)).
 		Check(testkit.Rows("0 2"))
@@ -1013,7 +1119,7 @@ func TestMaterializedViewRefreshFastUpdatesStatsModifyCount(t *testing.T) {
 	tk.MustExec("refresh materialized view mv_fast_stats fast")
 	tk.MustQuery("select a, s, cnt from mv_fast_stats order by a").Check(testkit.Rows("1 5 1", "3 4 1"))
 
-	require.NoError(t, dom.StatsHandle().DumpStatsDeltaToKV(true))
+	require.NoError(t, dom.StatsHandle().Usage().DumpStatsDeltaToKV(true))
 	tk.MustQuery(fmt.Sprintf("select modify_count, count from mysql.stats_meta where table_id = %d", mvID)).
 		Check(testkit.Rows("3 2"))
 }
@@ -1638,7 +1744,27 @@ func TestMaterializedViewRefreshFastAsOfTimestampMinMaxTargetSnapshot(t *testing
 }
 
 func TestMaterializedViewRefreshFastMinMax(t *testing.T) {
+	t.Run("string_collation", testMaterializedViewRefreshStringMinMax)
 	t.Run("bit", testMaterializedViewRefreshFastMinMaxBit)
+
+	for _, mode := range []string{"fast", "complete delta apply"} {
+		t.Run("text/"+mode, func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			tk := newMViewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table t_text (k int not null, v text, index(k)) charset=utf8mb4 collate=utf8mb4_bin")
+			tk.MustExec("create materialized view log on t_text (k, v)")
+			tk.MustExec("create materialized view mv_text (k, lo, hi, cnt) as select k, min(v), max(v), count(1) from t_text group by k")
+			tk.MustExec("create materialized view log on mv_text (k, lo, hi, cnt)")
+			tk.MustExec("insert into t_text values (1, 'a'), (1, 'b'), (1, '雪'), (2, null)")
+			tk.MustExec("refresh materialized view mv_text " + mode)
+			tk.MustQuery("select * from mv_text order by k").Check(testkit.Rows("1 a 雪 3", "2 <nil> <nil> 1"))
+			tk.MustQuery("select lo, hi from `$mlog$mv_text` where k = 1").Check(testkit.Rows("a 雪"))
+			tk.MustExec("delete from t_text where v in ('a', '雪')")
+			tk.MustExec("refresh materialized view mv_text " + mode)
+			tk.MustQuery("select * from mv_text order by k").Check(testkit.Rows("1 b b 1", "2 <nil> <nil> 1"))
+		})
+	}
 
 	t.Run("basic", func(t *testing.T) {
 		store, _ := testkit.CreateMockStoreAndDomain(t)
@@ -1711,10 +1837,11 @@ func TestMaterializedViewRefreshFastMinMax(t *testing.T) {
 		AND t.c05 != 0
 		AND t.c03 != 0
 		AND t.c04 != 0
-		AND t.c01 = 'sample'
+		AND t.c01 = '00'
 	GROUP BY t.c01, t.c02, t.c03, t.c04, t.c05, t.c06, t.c07`)
+		// '00' fails c01 != 0 without a string-to-number truncation in strict mode.
 		tk.MustExec(`INSERT INTO t_mv_fast_minmax_hint VALUES (
-		1, 'sample', 'k-1', 20, 10, 30, 'X', '2026-06-26', 2,
+		1, '00', 'k-1', 20, 10, 30, 'X', '2026-06-26', 2,
 		'2026-06-26 10:00:00', '2026-06-26 10:05:00',
 		100.000000, 80.000000, -5.000000
 	)`)
@@ -1895,11 +2022,107 @@ func testMaterializedViewRefreshFastMinMaxBit(t *testing.T) {
 	}
 }
 
+func TestMaterializedViewRefreshCastValues(t *testing.T) {
+	t.Run("source truncation", testMaterializedViewRefreshSourceTruncation)
+	t.Run("target conversion", testMaterializedViewRefreshTargetConversion)
+}
+
+func testMaterializedViewRefreshSourceTruncation(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table src (g int not null, v varchar(8) not null)")
+	tk.MustExec("create materialized view log on src (g,v)")
+	tk.MustExec("insert into src values (1,'1')")
+	const definition = " (g,n) refresh fast as select g,count(*) from src where cast(v as signed)>0 group by g"
+	const watermark = "select last_success_read_tso from mysql.tidb_mview_refresh_info where mview_id=" +
+		"(select tidb_table_id from information_schema.tables where table_schema='test' and table_name='strict_mv')"
+	tk.MustExec("set sql_mode='STRICT_TRANS_TABLES'")
+	tk.MustExec("create materialized view strict_mv" + definition)
+	ts := tk.MustQuery(watermark).Rows()
+	require.Len(t, ts, 1)
+	tk.MustExec("set sql_mode=''")
+	tk.MustExec("create materialized view loose_fast" + definition)
+	tk.MustExec("create materialized view loose_delta" + definition)
+	tk.MustExec("insert into src values (2,'2x')")
+	for _, tc := range []struct{ name, method string }{{"loose_fast", "fast"}, {"loose_delta", "complete delta apply"}} {
+		t.Run(tc.method, func(t *testing.T) {
+			tk := newMViewTestKit(t, store)
+			tk.MustExec("use test")
+			// The refresh caller uses the opposite SQL mode from each definition.
+			tk.MustExec("set sql_mode=''")
+			tk.MustGetErrCode("refresh materialized view strict_mv "+tc.method, mysql.ErrTruncatedWrongValue)
+			tk.MustQuery("select * from strict_mv").Check(testkit.Rows("1 1"))
+			tk.MustQuery(watermark).Check(ts)
+
+			tk.MustExec("set sql_mode='STRICT_TRANS_TABLES'")
+			tk.MustExec("refresh materialized view " + tc.name + " " + tc.method)
+			warnings := tk.MustQuery("show warnings").Rows()
+			require.Len(t, warnings, 1)
+			require.Equal(t, "1292", warnings[0][1])
+			tk.MustQuery("select * from " + tc.name + " order by g").Check(testkit.Rows("1 1", "2 1"))
+		})
+	}
+}
+
+func testMaterializedViewRefreshTargetConversion(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table src (g int not null, d decimal(65,30) not null, f double(8,2) not null)")
+	tk.MustExec("create materialized view log on src (g,d,f)")
+	const first = "60000000000000000000000000000000000"
+	const second = "80000000000000000000000000000000000"
+	tk.MustExec("insert into src values (1," + first + ",0.1)")
+	const query = "select g,sum(d),sum(f),count(*) from src group by g"
+	const definition = "(g,sd,sf,n) refresh fast as " + query
+	cases := []struct{ name, method string }{{"fast_mv", "fast"}, {"delta_mv", "complete delta apply"}}
+	tk.MustExec("set sql_mode='STRICT_TRANS_TABLES'")
+	for _, tc := range cases {
+		tk.MustExec("create materialized view " + tc.name + definition)
+	}
+
+	// Both an existing group and a new group overflow DECIMAL. The definition's
+	// strict mode must still apply when the refresh caller is non-strict.
+	tk.MustExec("insert into src values (1," + second + ",0),(2," + first + ",0.1),(2," + second + ",0)")
+	tk.MustExec("set sql_mode=''")
+	// Expose the stored double without display rounding.
+	const projection = "select g,sd,sf+0e0,n from "
+	for _, tc := range cases {
+		before := tk.MustQuery(projection + tc.name).Rows()
+		watermark := "select last_success_read_tso from mysql.tidb_mview_refresh_info where mview_id=" +
+			"(select tidb_table_id from information_schema.tables where table_schema='test' and table_name='" + tc.name + "')"
+		ts := tk.MustQuery(watermark).Rows()
+		require.Len(t, ts, 1)
+		tk.MustGetErrCode("refresh materialized view "+tc.name+" "+tc.method, mysql.ErrDataOutOfRange)
+		tk.MustQuery(projection + tc.name).Check(before)
+		tk.MustQuery(watermark).Check(ts)
+	}
+
+	// Remove the overflowing contributions and retry with DOUBLE sums that need rounding.
+	tk.MustExec("delete from src where d = " + second)
+	tk.MustExec("insert into src values (1,0,0.2),(2,0,0.2)")
+	tk.MustExec("create table expected (g int primary key, sd decimal(65,30), sf double(23,2), n bigint)")
+	tk.MustExec("insert into expected " + query)
+	expected := tk.MustQuery(projection + "expected order by g").Rows()
+	for _, tc := range cases {
+		refresh := "refresh materialized view " + tc.name + " " + tc.method
+		tk.MustExec(refresh)
+		requireRefreshMVStatementResult(t, tk, 1, 1, 0)
+		tk.MustQuery(projection + tc.name + " order by g").Check(expected)
+		if tc.method == "complete delta apply" {
+			// Recomputed values still differ before conversion, but the stored row is unchanged.
+			tk.MustExec(refresh)
+			requireRefreshMVStatementResult(t, tk, 0, 0, 0)
+		}
+	}
+}
+
 func TestMaterializedViewRefreshCompleteUsesDefinitionSessionSemantics(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := newMViewTestKit(t, store)
 	tk.MustExec("use test")
-	tk.MustExec("set @@session.sql_mode = 'NO_UNSIGNED_SUBTRACTION'")
+	tk.MustExec("set @@session.sql_mode = 'STRICT_TRANS_TABLES,NO_UNSIGNED_SUBTRACTION'")
 	tk.MustExec("set @@session.time_zone = '+00:00'")
 	tk.MustExec("set @@session.div_precision_increment = 9")
 	tk.MustExec("create table t (a int not null, b int not null, ts timestamp not null)")
@@ -2367,11 +2590,19 @@ func TestMaterializedViewRefreshCompleteConcurrentNowait(t *testing.T) {
 
 	tkLocker := newMViewTestKit(t, store)
 	tkLocker.MustExec("use test")
+	tkRefresh := newMViewTestKit(t, store)
+	tkRefresh.MustExec("use test")
+	advisoryLockName := fmt.Sprintf("mv_refresh_%d_%d", mvTable.Meta().DBID, mviewID)
+	require.NoError(t, tkLocker.Session().GetAdvisoryLock(advisoryLockName, 1))
+	defer tkLocker.Session().ReleaseAllAdvisoryLocks()
+	for _, method := range []string{"fast", "complete delta apply", "complete in place", "complete out of place"} {
+		tkRefresh.MustGetErrCode("refresh materialized view mv "+method, int(exeerrors.ErrMVAdvisoryLockConflict.Code()))
+	}
+	require.True(t, tkLocker.Session().ReleaseAdvisoryLock(advisoryLockName))
+
 	tkLocker.MustExec("begin pessimistic")
 	tkLocker.MustQuery(fmt.Sprintf("select MVIEW_ID from mysql.tidb_mview_refresh_info where MVIEW_ID = %d for update", mviewID))
 
-	tkRefresh := newMViewTestKit(t, store)
-	tkRefresh.MustExec("use test")
 	err = tkRefresh.ExecToErr("refresh materialized view mv complete delta apply")
 	require.Error(t, err)
 	require.ErrorContains(t, err, "NOWAIT")
@@ -2958,47 +3189,6 @@ func TestMaterializedViewRefreshCompleteOutOfPlaceCutoverFailure(t *testing.T) {
 	})
 }
 
-func TestMaterializedViewRefreshCompleteOutOfPlaceCutoverKeepsTiFlashProgressUntilCommit(t *testing.T) {
-	const mockTiFlashStoreCountFailpoint = "github.com/pingcap/tidb/pkg/infoschema/mockTiFlashStoreCount"
-	const cutoverBeforeCommitFailpoint = "github.com/pingcap/tidb/pkg/ddl/mockMViewRefreshOutOfPlaceCutoverBeforeCommitError"
-	require.NoError(t, failpoint.Enable(mockTiFlashStoreCountFailpoint, "return(true)"))
-	defer func() {
-		require.NoError(t, failpoint.Disable(mockTiFlashStoreCountFailpoint))
-	}()
-
-	store, dom := testkit.CreateMockStoreAndDomain(t)
-	tk := newMViewTestKit(t, store)
-	tk.MustExec("use test")
-	tk.MustExec("create table t_tiflash_cutover (a int not null, b int not null)")
-	tk.MustExec("insert into t_tiflash_cutover values (1, 10), (2, 7)")
-	tk.MustExec("create materialized view log on t_tiflash_cutover (a, b) purge next date_add(now(), interval 1 hour)")
-	tk.MustExec("create materialized view mv_tiflash_cutover (a, s, cnt) refresh fast next date_add(now(), interval 1 hour) as select a, sum(b), count(1) from t_tiflash_cutover group by a")
-	tk.MustExec("alter table mv_tiflash_cutover set tiflash replica 1")
-
-	mvTable, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv_tiflash_cutover"))
-	require.NoError(t, err)
-	oldMViewID := mvTable.Meta().ID
-	infosync.UpdateTiFlashProgressCache(oldMViewID, 0.75)
-	_, exists := infosync.GetTiFlashProgressFromCache(oldMViewID)
-	require.True(t, exists)
-
-	originErrLimit := vardef.GetDDLErrorCountLimit()
-	vardef.SetDDLErrorCountLimit(0)
-	defer vardef.SetDDLErrorCountLimit(originErrLimit)
-	require.NoError(t, failpoint.Enable(cutoverBeforeCommitFailpoint, "return"))
-	tk.MustExec("insert into t_tiflash_cutover values (3, 4)")
-	err = tk.ExecToErr("refresh materialized view mv_tiflash_cutover complete out of place")
-	require.ErrorContains(t, err, "error before commit")
-	require.NoError(t, failpoint.Disable(cutoverBeforeCommitFailpoint))
-
-	_, exists = infosync.GetTiFlashProgressFromCache(oldMViewID)
-	require.True(t, exists)
-
-	tk.MustExec("refresh materialized view mv_tiflash_cutover complete out of place")
-	_, exists = infosync.GetTiFlashProgressFromCache(oldMViewID)
-	require.False(t, exists)
-}
-
 func TestMaterializedViewRefreshCompleteOutOfPlaceShadowTableProtected(t *testing.T) {
 	store, _ := testkit.CreateMockStoreAndDomain(t)
 	tk := newMViewTestKit(t, store)
@@ -3109,50 +3299,83 @@ func TestMaterializedViewRefreshCompleteOutOfPlaceCutoverWithUnsignedBuildReadTS
 }
 
 func TestMaterializedViewRefreshCompleteOutOfPlaceBuildFailureCleansShadow(t *testing.T) {
-	store, _ := testkit.CreateMockStoreAndDomain(t)
-	tk := newMViewTestKit(t, store)
-	tk.MustExec("use test")
-	tk.MustExec("create table t (a int not null, b int not null)")
-	tk.MustExec("insert into t values (1, 10), (1, 5), (2, 7)")
-	tk.MustExec("create materialized view log on t (a, b) purge next date_add(now(), interval 1 hour)")
-	tk.MustExec("create materialized view mv (a, s, cnt) refresh fast next date_add(now(), interval 1 hour) as select a, sum(b), count(1) from t group by a")
-	mviewIDRows := tk.MustQuery("select tidb_table_id from information_schema.tables where table_schema = 'test' and table_name = 'mv'").Rows()
-	require.Len(t, mviewIDRows, 1)
-	mviewID, err := strconv.ParseInt(fmt.Sprintf("%v", mviewIDRows[0][0]), 10, 64)
-	require.NoError(t, err)
-	tk.MustExec("insert into t values (2, 8)")
+	for _, tc := range []struct {
+		name               string
+		injectFailure      func(*testing.T)
+		wantErr            string
+		checkFailedHistory bool
+	}{
+		{
+			name: "error_after_load",
+			injectFailure: func(t *testing.T) {
+				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockRefreshMaterializedViewOutOfPlaceBuildErrorAfterLoadShadow", `return("mock out-of-place shadow load failure")`)
+			},
+			wantErr:            "mock out-of-place shadow load failure",
+			checkFailedHistory: true,
+		},
+		{
+			name: "panic_after_create",
+			injectFailure: func(t *testing.T) {
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewOutOfPlaceAfterCreateShadow", func() {
+					panic("mock shadow build panic")
+				})
+			},
+			wantErr: "mock shadow build panic",
+		},
+		{
+			name: "panic_after_load",
+			injectFailure: func(t *testing.T) {
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewOutOfPlaceAfterBuildDataLoad", func(uint64) {
+					panic("mock shadow build panic")
+				})
+			},
+			wantErr: "mock shadow build panic",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, _ := testkit.CreateMockStoreAndDomain(t)
+			tk := newMViewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table t (a int not null, b int not null)")
+			tk.MustExec("insert into t values (1, 10), (1, 5), (2, 7)")
+			tk.MustExec("create materialized view log on t (a, b) purge next date_add(now(), interval 1 hour)")
+			tk.MustExec("create materialized view mv (a, s, cnt) refresh fast next date_add(now(), interval 1 hour) as select a, sum(b), count(1) from t group by a")
+			mviewIDRows := tk.MustQuery("select tidb_table_id from information_schema.tables where table_schema = 'test' and table_name = 'mv'").Rows()
+			require.Len(t, mviewIDRows, 1)
+			mviewID, err := strconv.ParseInt(fmt.Sprintf("%v", mviewIDRows[0][0]), 10, 64)
+			require.NoError(t, err)
+			tk.MustExec("insert into t values (2, 8)")
+			tc.injectFailure(t)
 
-	const buildFailpoint = "github.com/pingcap/tidb/pkg/executor/mockRefreshMaterializedViewOutOfPlaceBuildErrorAfterLoadShadow"
-	require.NoError(t, failpoint.Enable(buildFailpoint, `return("mock out-of-place shadow load failure")`))
-	defer func() {
-		require.NoError(t, failpoint.Disable(buildFailpoint))
-	}()
-
-	err = tk.ExecToErr("refresh materialized view mv complete out of place")
-	require.Error(t, err)
-	require.ErrorContains(t, err, "mock out-of-place shadow load failure")
-	tk.MustQuery(fmt.Sprintf(
-		"select REFRESH_STATUS, REFRESH_METHOD, REFRESH_READ_TSO is null, REFRESH_FAILED_REASON is not null from mysql.tidb_mview_refresh_hist where MVIEW_ID = %d order by REFRESH_JOB_ID desc limit 1",
-		mviewID,
-	)).Check(testkit.Rows("failed complete out of place manual 1 1"))
-	tk.MustQuery("show tables like '\\_\\_mv\\_shadow\\_%'").Check(testkit.Rows())
-	rows := tk.MustQuery("select job_id from mysql.tidb_ddl_history order by job_id desc limit 20").Rows()
-	var cleanupJobID string
-	for _, row := range rows {
-		id, parseErr := strconv.ParseInt(fmt.Sprint(row[0]), 10, 64)
-		if parseErr != nil {
-			continue
-		}
-		job, jobErr := ddl.GetHistoryJobByID(tk.Session(), id)
-		if jobErr == nil && job != nil && job.Type == model.ActionDropMaterializedViewShadow {
-			cleanupJobID = fmt.Sprint(id)
-			break
-		}
+			err = tk.ExecToErr("refresh materialized view mv complete out of place")
+			require.Error(t, err)
+			require.ErrorContains(t, err, tc.wantErr)
+			if tc.checkFailedHistory {
+				tk.MustQuery(fmt.Sprintf(
+					"select REFRESH_STATUS, REFRESH_METHOD, REFRESH_READ_TSO is null, REFRESH_FAILED_REASON is not null from mysql.tidb_mview_refresh_hist where MVIEW_ID = %d order by REFRESH_JOB_ID desc limit 1",
+					mviewID,
+				)).Check(testkit.Rows("failed complete out of place manual 1 1"))
+			}
+			tk.MustQuery("show tables like '\\_\\_mv\\_shadow\\_%'").Check(testkit.Rows())
+			rows := tk.MustQuery("select job_id from mysql.tidb_ddl_history order by job_id desc limit 20").Rows()
+			var cleanupJobID string
+			for _, row := range rows {
+				id, parseErr := strconv.ParseInt(fmt.Sprint(row[0]), 10, 64)
+				if parseErr != nil {
+					continue
+				}
+				job, jobErr := ddl.GetHistoryJobByID(tk.Session(), id)
+				if jobErr == nil && job != nil && job.Type == model.ActionDropMaterializedViewShadow {
+					cleanupJobID = fmt.Sprint(id)
+					break
+				}
+			}
+			require.NotEmpty(t, cleanupJobID)
+			tk.MustQuery("select ((select count(*) from mysql.gc_delete_range where job_id=" + cleanupJobID + ") + (select count(*) from mysql.gc_delete_range_done where job_id=" + cleanupJobID + ")) > 0").Check(testkit.Rows("1"))
+			// Out-of-place build failure should not modify old MV serving table.
+			tk.MustQuery("select a, s, cnt from mv order by a").Check(testkit.Rows("1 15 2", "2 7 1"))
+		})
 	}
-	require.NotEmpty(t, cleanupJobID)
-	tk.MustQuery("select ((select count(*) from mysql.gc_delete_range where job_id=" + cleanupJobID + ") + (select count(*) from mysql.gc_delete_range_done where job_id=" + cleanupJobID + ")) > 0").Check(testkit.Rows("1"))
-	// Out-of-place build failure should not modify old MV serving table.
-	tk.MustQuery("select a, s, cnt from mv order by a").Check(testkit.Rows("1 15 2", "2 7 1"))
 }
 
 func TestMaterializedViewRefreshCompleteFailureKeepsRefreshInfoReadTSO(t *testing.T) {
@@ -3616,4 +3839,47 @@ WHERE MVIEW_ID = ?
 		require.Equal(t, "cancelled manually by "+requester, fmt.Sprint(reasonRows[0][0]))
 		tk.MustQuery("show tables like '\\_\\_mv\\_shadow\\_%'").Check(testkit.Rows())
 	})
+}
+
+func testMaterializedViewRefreshStringMinMax(t *testing.T) {
+	for _, field := range []struct {
+		name, columnType, replacement, hexValue string
+	}{
+		{"case_insensitive", "varchar(10) collate utf8mb4_general_ci", "A", "41"},
+		{"trailing_space", "varchar(10) collate utf8mb4_bin", "a ", "6120"},
+		{"binary", "varbinary(10)", "A", "41"},
+	} {
+		t.Run(field.name, func(t *testing.T) {
+			for _, method := range []string{"fast", "complete delta apply"} {
+				t.Run(method, func(t *testing.T) {
+					store := testkit.CreateMockStore(t)
+					tk := newMViewTestKit(t, store)
+					tk.MustExec("use test")
+					tk.MustExec("create table t_string_minmax (g int not null, v " + field.columnType + ", key(g))")
+					tk.MustExec("insert into t_string_minmax values (1, 'a'), (2, null)")
+					tk.MustExec("create materialized view log on t_string_minmax (g, v)")
+					tk.MustExec("create materialized view mv_string_minmax (g, cnt, mn, mx) as select g, count(*), min(v), max(v) from t_string_minmax group by g")
+					tk.MustExec("create materialized view log on mv_string_minmax (g, cnt, mn, mx)")
+					tk.MustExec("update t_string_minmax set v = '" + field.replacement + "' where g = 1")
+					tk.MustExec("refresh materialized view mv_string_minmax " + method)
+					tk.MustQuery("select g, cnt, hex(mn), hex(mx) from mv_string_minmax order by g").Check(testkit.Rows(
+						"1 1 "+field.hexValue+" "+field.hexValue, "2 1 <nil> <nil>",
+					))
+					tk.MustQuery("select g, hex(mn), hex(mx), `_MLOG$_OLD_NEW` from `$mlog$mv_string_minmax` order by `_MLOG$_OLD_NEW`").Check(testkit.Rows(
+						"1 61 61 -1", "1 "+field.hexValue+" "+field.hexValue+" 1",
+					))
+					tk.MustExec("refresh materialized view mv_string_minmax " + method)
+					tk.MustQuery("select count(*) from `$mlog$mv_string_minmax`").Check(testkit.Rows("2"))
+
+					// Byte comparison must preserve NULL equality and NULL transitions.
+					tk.MustExec("update t_string_minmax set v = null where g = 1")
+					tk.MustExec("update t_string_minmax set v = 'A' where g = 2")
+					tk.MustExec("refresh materialized view mv_string_minmax " + method)
+					tk.MustQuery("select g, cnt, hex(mn), hex(mx) from mv_string_minmax order by g").Check(testkit.Rows(
+						"1 1 <nil> <nil>", "2 1 41 41",
+					))
+				})
+			}
+		})
+	}
 }

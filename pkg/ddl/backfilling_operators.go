@@ -108,6 +108,12 @@ func NewAddIndexIngestPipeline(
 	concurrency int,
 	collector execute.Collector,
 ) (*operator.AsyncPipeline, error) {
+	var injectedErr error
+	failpoint.InjectCall("mockNewAddIndexIngestPipelineError", &injectedErr)
+	if injectedErr != nil {
+		return nil, injectedErr
+	}
+
 	indexes, err := indexesForBackfill(tbl, idxInfos)
 	if err != nil {
 		return nil, err
@@ -542,8 +548,9 @@ func (w *tableScanWorker) scanRecords(task TableScanTask, sender func(IndexRecor
 		execDetails kvutil.ExecDetails
 	)
 
-	// Local ingest may trigger partial import/reset while the scan transaction is
-	// still open, so only the global-sort path can stream results immediately.
+	// Local ingest buffers the whole task so the scan transaction rolls back before
+	// sending chunks to writers. Otherwise, a partial import can stall the writers
+	// and keep the scan transaction open long enough to block TiKV GC.
 	enableStreaming := w.reorgMeta.UseCloudStorage
 	failpoint.InjectCall("checkEnableStreaming", enableStreaming)
 	sendResult := func(idxResult IndexRecordChunk) {
@@ -1232,6 +1239,7 @@ func (w *mergeTempIndexWorker) HandleTask(task tempIndexScanTask, sender func(te
 	failpoint.Inject("injectPanicForTableScan", func() {
 		panic("mock panic")
 	})
+	w.buffers.scanWindow = scanWindow{}
 	start := task.Start
 	done := false
 	for !done {
@@ -1341,6 +1349,7 @@ func (w *mergeTempIndexWorker) handleOneRange(
 			w.ctx.OnError(err)
 			return result, err
 		}
+		w.buffers.scanWindow = result.nextWindow
 		break
 	}
 

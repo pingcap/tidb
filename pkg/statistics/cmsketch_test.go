@@ -161,15 +161,6 @@ func TestCMSketch(t *testing.T) {
 		avg, err = averageAbsoluteError(rSketch, nil, rMap)
 		require.NoError(t, err)
 		require.LessOrEqual(t, avg, tt.avgError)
-
-		err = lSketch.MergeCMSketch(rSketch)
-		require.NoError(t, err)
-		for val, count := range rMap {
-			lMap[val] += count
-		}
-		avg, err = averageAbsoluteError(lSketch, nil, lMap)
-		require.NoError(t, err)
-		require.Less(t, avg, tt.avgError*2)
 	}
 }
 

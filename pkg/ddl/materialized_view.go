@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -38,6 +39,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	field_types "github.com/pingcap/tidb/pkg/parser/types"
+	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
@@ -60,7 +62,69 @@ const (
 	mviewAttrAlertOverdue                                 = "mview_alert_overdue"
 	mviewAttrAlertRefreshFailed                           = "mview_alert_refresh_failed"
 	alterMaterializedScheduleInfoUpdateLockWaitTimeoutSec = int64(10)
+	mviewCutoverPurgeLockWaitTimeoutSec                   = int64(5)
+	mviewCutoverPurgeLockTimeout                          = time.Minute
+	mviewShadowTableRetention                             = 7 * 24 * time.Hour
 )
+
+// This job-only authorization stays in a map preserved by pre-fix owner codecs.
+const mviewBuildReadOnlySchemaKey = "__tidb_mview_build_read_only_schema"
+
+func (w *worker) acquireMLogPurgeAdvisoryLockForCutover(jobCtx *jobContext, job *model.Job, mlogID int64) (err error) {
+	timeout := mviewCutoverPurgeLockTimeout
+	failpoint.Inject("mockMViewOutOfPlacePurgeAdvisoryLockTimeout", func(val failpoint.Value) {
+		timeoutMillis := val.(int)
+		timeout = time.Duration(timeoutMillis) * time.Millisecond
+	})
+	ctx, cancel := context.WithTimeoutCause(
+		kv.WithInternalSourceType(jobCtx.stepCtx, kv.InternalTxnDDL),
+		timeout,
+		exeerrors.ErrMVAdvisoryLockConflict.FastGenByArgs(fmt.Sprintf(
+			"refresh materialized view complete OUT OF PLACE cutover for %s.%s: timed out waiting for materialized view log purge; retry refresh",
+			job.SchemaName, job.TableName)),
+	)
+	defer func() {
+		// Advisory lock acquisition has its own context. Recheck the budget on
+		// return, including when acquisition succeeds or SQL reports cancellation.
+		if ctx.Err() != nil {
+			err = errors.Trace(context.Cause(ctx))
+		}
+		cancel()
+	}()
+	requestSctx, err := w.sessPool.Get()
+	if err != nil {
+		return errors.Trace(err)
+	}
+	defer w.sessPool.Put(requestSctx)
+	requestSess := sess.NewSession(requestSctx)
+	lockName := mviewutil.PurgeAdvisoryLockName(mlogID)
+	for {
+		if ctx.Err() != nil {
+			return errors.Trace(context.Cause(ctx))
+		}
+		// Cancellation must commit independently so the purge monitor can see it
+		// while the optimistic cutover transaction is waiting for the lock.
+		_, err := requestSess.Execute(ctx, `UPDATE mysql.tidb_mlog_purge_hist
+SET CANCEL_REQUEST_TIME = NOW(6),
+	CANCEL_REQUESTED_BY = 'materialized view cutover'
+WHERE MLOG_ID = %?
+	AND PURGE_STATUS = 'running'
+	AND CANCEL_REQUEST_TIME IS NULL`, "mview-cutover-cancel-purge", mlogID)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if err := w.sess.GetAdvisoryLock(lockName, mviewCutoverPurgeLockWaitTimeoutSec); err == nil {
+			// The scheduler releases job-scoped advisory locks after schema sync,
+			// including on cancellation or failure. Retain this lock across retries.
+			return nil
+		} else if !storeerr.ErrLockWaitTimeout.Equal(err) {
+			return errors.Trace(err)
+		}
+		// A purge can acquire its lock before publishing running history, or a
+		// new purge can start between cancellation and acquisition. Cancel again.
+		failpoint.InjectCall("mViewOutOfPlacePurgeAdvisoryLockRetry", mlogID)
+	}
+}
 
 // FieldTypeForMaterializedViewLogColumn returns the field type used to copy a
 // base table column into a materialized view log table.
@@ -238,6 +302,12 @@ func InitMViewSession(
 	mviewInfo *model.MaterializedViewInfo,
 	currentDB, resourceGroup string,
 ) (func(), error) {
+	if mviewInfo == nil {
+		return nil, errors.New("materialized view: missing definition metadata")
+	}
+	if mviewInfo.DefinitionDivPrecisionIncrement < 0 || mviewInfo.DefinitionDivPrecisionIncrement > int(variable.GetSysVar(vardef.DivPrecisionIncrement).MaxValue) {
+		return nil, errors.New("materialized view: invalid maintenance numeric metadata")
+	}
 	timezone := mviewInfo.DefinitionTimeZone.Clone()
 	loc, err := timezone.GetLocation()
 	if err != nil {
@@ -462,6 +532,11 @@ func checkMaterializedViewEnabled(ctx sessionctx.Context) error {
 			"Materialized View is disabled, please set `tidb_mview_enable` to `ON` to enable it",
 		)
 	}
+	if !vardef.IsMDLEnabled() {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack(
+			"Materialized views and materialized view logs require tidb_enable_metadata_lock to be ON",
+		)
+	}
 	return nil
 }
 
@@ -498,7 +573,12 @@ func (e *executor) CreateMaterializedViewLog(ctx sessionctx.Context, s *ast.Crea
 
 	mlogName := model.MaterializedViewLogTableName(baseTableInfo.Name)
 	if _, err = is.TableByName(e.ctx, schemaName, mlogName); err == nil {
-		return infoschema.ErrTableExists.GenWithStackByArgs(ast.Ident{Schema: schemaName, Name: mlogName})
+		err = infoschema.ErrTableExists.FastGenByArgs(ast.Ident{Schema: schemaName, Name: mlogName})
+		if s.IfNotExists {
+			sessionVars.StmtCtx.AppendNote(err)
+			return nil
+		}
+		return err
 	} else if !infoschema.ErrTableNotExists.Equal(err) {
 		return err
 	}
@@ -534,6 +614,11 @@ func (e *executor) CreateMaterializedViewLog(ctx sessionctx.Context, s *ast.Crea
 	job.AddSystemVars(vardef.TiDBScatterRegion, getScatterScopeFromSessionctx(ctx))
 	jobW := NewJobWrapperWithArgs(job, &model.CreateMaterializedViewLogArgs{TableInfo: mlogTableInfo}, false)
 	if err := e.DoDDLJobWrapper(ctx, jobW); err != nil {
+		// A concurrent creator may have won after the existence precheck.
+		if s.IfNotExists && infoschema.ErrTableExists.Equal(err) {
+			sessionVars.StmtCtx.AppendNote(err)
+			return nil
+		}
 		return errors.Trace(err)
 	}
 	var scatterScope string
@@ -560,6 +645,10 @@ func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateM
 	schema, ok := is.SchemaByName(schemaName)
 	if !ok {
 		return infoschema.ErrDatabaseNotExists.GenWithStackByArgs(schemaName)
+	}
+	if s.IfNotExists && is.TableExists(schemaName, s.ViewName.Name) {
+		sessionVars.StmtCtx.AppendNote(infoschema.ErrTableExists.FastGenByArgs(ast.Ident{Schema: schemaName, Name: s.ViewName.Name}))
+		return nil
 	}
 	if _, err := validateCommentLength(sessionVars.StmtCtx.ErrCtx(), sessionVars.SQLMode, s.ViewName.Name.L, &s.Comment, dbterror.ErrTooLongTableComment); err != nil {
 		return errors.Trace(err)
@@ -612,6 +701,16 @@ func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateM
 		return err
 	}
 
+	if sel.Where != nil {
+		// Current-time functions can be folded within one statement, but their
+		// results can change between refreshes without producing any MLog rows.
+		currentTimeChecker := &mviewCurrentTimeChecker{}
+		ast.Walk(sel.Where, currentTimeChecker)
+		if currentTimeChecker.hasCurrentTime {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW WHERE clause must be deterministic")
+		}
+	}
+
 	// Validate Stage-1 query contract and ensure MV LOG columns cover query references.
 	queryAnalysis, err := validateCreateMaterializedViewQuery(
 		ctx,
@@ -622,6 +721,11 @@ func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateM
 	)
 	if err != nil {
 		return err
+	}
+	// FAST refresh uses the stored SUM as its starting point. Clipping it on overflow
+	// would lose information needed by subsequent refreshes.
+	if queryAnalysis.HasSum && !sessionVars.SQLMode.HasStrictMode() {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW with SUM requires strict SQL mode (STRICT_TRANS_TABLES or STRICT_ALL_TABLES)")
 	}
 	groupByInfos := queryAnalysis.GroupByInfos
 	normalizeMVDefinitionHintDBNames(s.Select, schemaName)
@@ -774,6 +878,9 @@ func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateM
 	if err := initMaterializedViewReorgMetaFromVariables(job, ctx); err != nil {
 		return err
 	}
+	if privilege.CanWriteReadOnlySchema(ctx, schema.Name.L) {
+		job.SessionVars[mviewBuildReadOnlySchemaKey] = schema.Name.L
+	}
 	job.AddSystemVars(vardef.TiDBScatterRegion, getScatterScopeFromSessionctx(ctx))
 	AddMViewExecutionSessionVarsToJob(job, sessionVars)
 	jobW := NewJobWrapperWithArgs(job, &model.CreateMaterializedViewArgs{
@@ -781,6 +888,11 @@ func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateM
 		MLogTableIDs: []int64{mlogTableInfo.ID},
 	}, false)
 	if err := e.DoDDLJobWrapper(ctx, jobW); err != nil {
+		// A concurrent creator may have won after the existence precheck.
+		if s.IfNotExists && infoschema.ErrTableExists.Equal(err) {
+			sessionVars.StmtCtx.AppendNote(err)
+			return nil
+		}
 		return errors.Trace(err)
 	}
 
@@ -1059,32 +1171,28 @@ func (e *executor) addMaterializedViewLogColumns(ctx sessionctx.Context, schemaN
 	if len(baseCols) == 0 {
 		return nil
 	}
-	if len(baseCols) == 1 {
-		return e.addMaterializedViewLogColumn(ctx, schemaName, mlogName, baseCols[0], afterCol)
-	}
-
-	sessionVars := ctx.GetSessionVars() //nolint:forbidigo
-	stmtCtx := sessionVars.StmtCtx
-	originalMultiSchemaInfo := stmtCtx.MultiSchemaInfo
-	stmtCtx.MultiSchemaInfo = model.NewMultiSchemaInfo()
-	defer func() {
-		stmtCtx.MultiSchemaInfo = originalMultiSchemaInfo
-	}()
-
+	ident := ast.Ident{Schema: schemaName, Name: mlogName}
 	// Each sub-job inserts after the same existing tracked column. Submit them in
 	// reverse so the final public column order matches the ADD COLUMN list.
+	specs := make([]*ast.AlterTableSpec, 0, len(baseCols))
 	for i := len(baseCols) - 1; i >= 0; i-- {
-		if err := e.addMaterializedViewLogColumn(ctx, schemaName, mlogName, baseCols[i], afterCol); err != nil {
-			return err
-		}
+		specs = append(specs, materializedViewLogColumnSpec(baseCols[i], afterCol))
 	}
-
-	info := stmtCtx.MultiSchemaInfo
-	stmtCtx.MultiSchemaInfo = originalMultiSchemaInfo
-	return e.multiSchemaChange(ctx, ast.Ident{Schema: schemaName, Name: mlogName}, info)
+	if len(specs) == 1 {
+		return e.addColumn(nil, ctx, ident, specs[0])
+	}
+	_, t, err := e.getSchemaAndTableByIdent(ident)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	planner := newMultiSchemaPlanner(t.Meta())
+	if err := planner.prepare(specs); err != nil {
+		return err
+	}
+	return planner.execute(e.ctx, e, ctx, ident)
 }
 
-func (e *executor) addMaterializedViewLogColumn(ctx sessionctx.Context, schemaName, mlogName ast.CIStr, baseCol *model.ColumnInfo, afterCol ast.CIStr) error {
+func materializedViewLogColumnSpec(baseCol *model.ColumnInfo, afterCol ast.CIStr) *ast.AlterTableSpec {
 	ft := FieldTypeForMaterializedViewLogColumn(baseCol)
 	spec := &ast.AlterTableSpec{
 		Tp: ast.AlterTableAddColumns,
@@ -1100,7 +1208,7 @@ func (e *executor) addMaterializedViewLogColumn(ctx sessionctx.Context, schemaNa
 			RelativeColumn: &ast.ColumnName{Name: afterCol},
 		}
 	}
-	return e.AddColumn(ctx, ast.Ident{Schema: schemaName, Name: mlogName}, spec)
+	return spec
 }
 
 func buildMaterializedViewLogInvolvingSchemaInfo(ctx context.Context, is infoschema.InfoSchema, schemaName string, mlogInfo *model.TableInfo) []model.InvolvingSchemaInfo {
@@ -1577,6 +1685,7 @@ type mviewGroupByInfo struct {
 type mviewQueryAnalysis struct {
 	GroupByInfos []mviewGroupByInfo
 	GroupByCols  []string
+	HasSum       bool
 	HasMinOrMax  bool
 }
 
@@ -1639,6 +1748,8 @@ func validateCreateMaterializedViewQuery(
 	groupByCols := make([]string, 0, len(sel.GroupBy.Items))
 	groupByNotNull := make(map[string]bool, len(sel.GroupBy.Items))
 	countExprCols := make(map[string]struct{})
+	sumExprCols := make(map[string]struct{})
+	avgExprCols := make(map[string]struct{})
 	nullableSumCols := make(map[string]struct{})
 	usedCols := make(map[string]struct{}, 8)
 
@@ -1680,6 +1791,7 @@ func validateCreateMaterializedViewQuery(
 
 	selectColIdx := make(map[string]int, len(sel.Fields.Fields))
 	hasCountStarOrOne := false
+	hasSum := false
 	hasMinOrMax := false
 	for i, f := range sel.Fields.Fields {
 		if f.WildCard != nil {
@@ -1704,9 +1816,6 @@ func validateCreateMaterializedViewQuery(
 				return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW does not support DISTINCT aggregate function")
 			}
 			aggFunc := strings.ToLower(expr.F)
-			if aggFunc != ast.AggFuncCount && aggFunc != ast.AggFuncSum && aggFunc != ast.AggFuncMin && aggFunc != ast.AggFuncMax {
-				return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("unsupported aggregate function in CREATE MATERIALIZED VIEW: agg %s", expr.F)
-			}
 			switch aggFunc {
 			case ast.AggFuncCount:
 				if len(expr.Args) != 1 {
@@ -1730,7 +1839,7 @@ func validateCreateMaterializedViewQuery(
 					return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW only supports count(*)/count(1)")
 				}
 				hasCountStarOrOne = true
-			case ast.AggFuncSum, ast.AggFuncMin, ast.AggFuncMax:
+			case ast.AggFuncSum, ast.AggFuncMin, ast.AggFuncMax, ast.AggFuncAvg:
 				if len(expr.Args) != 1 {
 					return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("aggregate function must have exactly one argument in CREATE MATERIALIZED VIEW")
 				}
@@ -1742,19 +1851,40 @@ func validateCreateMaterializedViewQuery(
 				if err != nil {
 					return nil, err
 				}
+				baseCol := baseColMap[colName]
 				if aggFunc == ast.AggFuncSum {
-					tp := baseColMap[colName].GetType()
+					hasSum = true
+					sumExprCols[colName] = struct{}{}
+					tp := baseCol.GetType()
 					if types.IsTypeTime(tp) || tp == mysql.TypeDuration {
 						return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW does not support SUM on DATE/DATETIME/TIMESTAMP/TIME column")
 					}
-					if !mysql.HasNotNullFlag(baseColMap[colName].GetFlag()) {
+					if !mysql.HasNotNullFlag(baseCol.GetFlag()) {
 						nullableSumCols[colName] = struct{}{}
 					}
+				}
+				if aggFunc == ast.AggFuncAvg {
+					baseColType := baseCol.GetType()
+					switch baseColType {
+					case mysql.TypeTiny, mysql.TypeShort, mysql.TypeInt24, mysql.TypeLong, mysql.TypeLonglong, mysql.TypeNewDecimal:
+					case mysql.TypeFloat, mysql.TypeDouble:
+						// A fixed-scale floating-point SUM is rounded before the next FAST refresh.
+						if baseCol.GetDecimal() != types.UnspecifiedLength {
+							return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW AVG does not support FLOAT(M,D) or DOUBLE(M,D)")
+						}
+					default:
+						return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+							fmt.Sprintf("CREATE MATERIALIZED VIEW AVG does not support column type %d", baseColType),
+						)
+					}
+					avgExprCols[colName] = struct{}{}
 				}
 				if aggFunc == ast.AggFuncMin || aggFunc == ast.AggFuncMax {
 					hasMinOrMax = true
 				}
 				usedCols[colName] = struct{}{}
+			default:
+				return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("unsupported aggregate function in CREATE MATERIALIZED VIEW: agg %s", expr.F)
 			}
 		default:
 			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("unsupported SELECT expression in CREATE MATERIALIZED VIEW")
@@ -1767,6 +1897,13 @@ func validateCreateMaterializedViewQuery(
 		if _, ok := countExprCols[colName]; !ok {
 			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack(
 				fmt.Sprintf("CREATE MATERIALIZED VIEW SUM on nullable column %s requires matching COUNT(%s) in SELECT list", colName, colName),
+			)
+		}
+	}
+	for colName := range avgExprCols {
+		if _, ok := sumExprCols[colName]; !ok {
+			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+				fmt.Sprintf("unsupported aggregate function: CREATE MATERIALIZED VIEW AVG on column %s requires matching SUM(%s) in SELECT list", colName, colName),
 			)
 		}
 	}
@@ -1798,6 +1935,7 @@ func validateCreateMaterializedViewQuery(
 	return &mviewQueryAnalysis{
 		GroupByInfos: groupByInfos,
 		GroupByCols:  groupByCols,
+		HasSum:       hasSum,
 		HasMinOrMax:  hasMinOrMax,
 	}, nil
 }
@@ -1855,6 +1993,29 @@ func resolveMViewColumnName(col *ast.ColumnName, baseTableName *ast.TableName, f
 		return "", infoschema.ErrColumnNotExists.GenWithStackByArgs(col.Name.O, baseTableName.Name.O)
 	}
 	return colName, nil
+}
+
+type mviewCurrentTimeChecker struct {
+	hasCurrentTime bool
+}
+
+func (c *mviewCurrentTimeChecker) Enter(node ast.Node) bool {
+	if fn, ok := node.(*ast.FuncCallExpr); ok {
+		switch fn.FnName.L {
+		case ast.Now, ast.CurrentTimestamp, ast.LocalTime, ast.LocalTimestamp,
+			ast.Curdate, ast.CurrentDate, ast.UTCDate,
+			ast.Curtime, ast.CurrentTime, ast.UTCTime, ast.UTCTimestamp, ast.Sysdate,
+			ast.TiDBCurrentTso:
+			c.hasCurrentTime = true
+		case ast.UnixTimestamp:
+			c.hasCurrentTime = len(fn.Args) == 0
+		}
+	}
+	return c.hasCurrentTime
+}
+
+func (c *mviewCurrentTimeChecker) Leave(ast.Node) bool {
+	return !c.hasCurrentTime
 }
 
 func collectColumnNamesInExpr(expr ast.ExprNode) []*ast.ColumnName {
@@ -1975,6 +2136,9 @@ func (e *executor) CreateMaterializedViewShadowTable(
 	sessionVars := ctx.GetSessionVars() //nolint:forbidigo
 	refreshTargetName := shadowTableInfo.Name
 	if sourceMView, ok := e.infoCache.GetLatest().TableByID(e.ctx, shadowTableInfo.MaterializedViewShadow.SourceMViewID); ok {
+		if err := checkTableModeIsNormal(sourceMView.Meta()); err != nil {
+			return err
+		}
 		refreshTargetName = sourceMView.Meta().Name
 		involvingSchemas = append(involvingSchemas, model.InvolvingSchemaInfo{Database: schemaName.L, Table: sourceMView.Meta().Name.L, Mode: model.SharedInvolving})
 	}
@@ -1998,6 +2162,20 @@ func (e *executor) CreateMaterializedViewShadowTable(
 		scatterScope = val
 	}
 	return errors.Trace(e.createTableWithInfoPost(ctx, shadowTableInfo, schemaID, scatterScope))
+}
+
+func isMaterializedViewShadowTableExpired(name string, now time.Time) bool {
+	// Generated shadow names are __mv_shadow_<mviewID>_<UnixNano>.
+	suffix, ok := strings.CutPrefix(name, mviewutil.ShadowTablePrefix)
+	if !ok {
+		return false
+	}
+	_, timestamp, ok := strings.Cut(suffix, "_")
+	if !ok {
+		return false
+	}
+	createdNano, err := strconv.ParseInt(timestamp, 10, 64)
+	return err == nil && createdNano > 0 && createdNano <= now.Add(-mviewShadowTableRetention).UnixNano()
 }
 
 // DropMaterializedViewShadowTable submits the protected shadow-table cleanup job.
@@ -2028,7 +2206,8 @@ func (e *executor) RefreshMaterializedViewCompleteOutOfPlaceCutover(
 	nextRefreshUnixSeconds *int64,
 	shouldUpdateNextRefreshUnixSeconds bool,
 ) error {
-	involvingSchemas, err := buildMViewRefreshOutOfPlaceCutoverInvolvingSchemaInfo(context.Background(), e.infoCache.GetLatest(), schemaName, oldMViewID, shadowTableID)
+	is := e.infoCache.GetLatest()
+	involvingSchemas, err := buildMViewRefreshOutOfPlaceCutoverInvolvingSchemaInfo(context.Background(), is, schemaName, oldMViewID, shadowTableID)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -2039,7 +2218,13 @@ func (e *executor) RefreshMaterializedViewCompleteOutOfPlaceCutover(
 		BinlogInfo: &model.HistoryInfo{}, InvolvingSchemaInfo: involvingSchemas,
 		CDCWriteSource: sessionVars.CDCWriteSource, SQLMode: sessionVars.SQLMode,
 	}
+	oldMView, _ := is.TableByID(context.Background(), oldMViewID)
+	var oldMLogID int64
+	if base := oldMView.Meta().MaterializedViewBase; base != nil {
+		oldMLogID = base.MLogID
+	}
 	args := &model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs{
+		OldMLogID:  oldMLogID,
 		OldMViewID: oldMViewID, ShadowTableID: shadowTableID, BuildReadTSO: buildReadTSO, BuildSources: buildSources,
 		ExpectedOldMViewRevision: expectedOldMViewRevision, ExpectedLastSuccessReadTSO: expectedLastSuccessReadTSO,
 		ExpectedLastSuccessReadTSONull: expectedLastSuccessReadTSONull, NextRefreshUnixSeconds: nextRefreshUnixSeconds,
@@ -2055,43 +2240,80 @@ func buildMViewRefreshOutOfPlaceCutoverInvolvingSchemaInfo(
 	oldMViewID int64,
 	shadowTableID int64,
 ) ([]model.InvolvingSchemaInfo, error) {
-	oldMView, ok := is.TableByID(ctx, oldMViewID)
-	if !ok || oldMView.Meta().MaterializedView == nil {
-		return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("refresh materialized view complete OUT OF PLACE cutover: old materialized view not found")
+	var involving []model.InvolvingSchemaInfo
+	seen := make(map[int64]struct{})
+	addTable := func(id int64) (*model.TableInfo, error) {
+		tbl, ok := is.TableByID(ctx, id)
+		if !ok {
+			return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs(
+				fmt.Sprintf("refresh materialized view complete OUT OF PLACE cutover: table %d not found", id),
+			)
+		}
+		info := tbl.Meta()
+		if _, ok := seen[id]; !ok {
+			db, ok := infoschema.SchemaByTable(is, info)
+			if !ok {
+				return nil, infoschema.ErrDatabaseNotExists.GenWithStackByArgs(schemaName.O)
+			}
+			seen[id] = struct{}{}
+			involving = append(involving, model.InvolvingSchemaInfo{
+				Database: db.Name.L, Table: info.Name.L, Mode: model.ExclusiveInvolving,
+			})
+		}
+		return info, nil
 	}
-	oldMeta := oldMView.Meta()
-	if len(oldMeta.MaterializedView.BaseTableIDs) != 1 {
-		return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("refresh materialized view complete OUT OF PLACE cutover: materialized view must reference exactly one base table in Stage-1")
+	oldMView, err := addTable(oldMViewID)
+	if err != nil {
+		return nil, err
 	}
-	baseTable, ok := is.TableByID(ctx, oldMeta.MaterializedView.BaseTableIDs[0])
-	if !ok {
-		return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("refresh materialized view complete OUT OF PLACE cutover: base table not found")
+	if oldMView.MaterializedView == nil {
+		return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs(
+			"refresh materialized view complete OUT OF PLACE cutover: old materialized view metadata missing",
+		)
 	}
-	mlogID := int64(0)
-	if baseTable.Meta().MaterializedViewBase != nil {
-		mlogID = baseTable.Meta().MaterializedViewBase.MLogID
+	if err := checkTableModeIsNormal(oldMView); err != nil {
+		return nil, err
 	}
-	mlogTable, ok := is.TableByID(ctx, mlogID)
-	if mlogID != 0 && !ok {
-		return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("refresh materialized view complete OUT OF PLACE cutover: materialized view log not found")
+	var inputMLogIDs []int64
+	for _, id := range oldMView.MaterializedView.BaseTableIDs {
+		base, err := addTable(id)
+		if err != nil {
+			return nil, err
+		}
+		if base.MaterializedViewBase != nil && base.MaterializedViewBase.MLogID != 0 {
+			inputMLogIDs = append(inputMLogIDs, base.MaterializedViewBase.MLogID)
+		}
 	}
-	if mlogTable != nil && (mlogTable.Meta().MaterializedViewLog == nil || mlogTable.Meta().MaterializedViewLog.BaseTableID != baseTable.Meta().ID) {
-		return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("refresh materialized view complete OUT OF PLACE cutover: materialized view log metadata is invalid")
+	if _, err := addTable(shadowTableID); err != nil {
+		return nil, err
 	}
-	if mlogTable != nil && !hasMaterializedViewID(mlogTable.Meta().MaterializedViewLog.DependentMViewIDs, oldMViewID) {
-		mlogTable = nil
+	for _, id := range inputMLogIDs {
+		tbl, ok := is.TableByID(ctx, id)
+		if !ok {
+			return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs(
+				fmt.Sprintf("refresh materialized view complete OUT OF PLACE cutover: table %d not found", id),
+			)
+		}
+		// Cutover only rewrites source logs that list the old MV as a dependent.
+		mlog := tbl.Meta().MaterializedViewLog
+		if mlog == nil || !hasMaterializedViewID(mlog.DependentMViewIDs, oldMViewID) {
+			continue
+		}
+		if _, err := addTable(id); err != nil {
+			return nil, err
+		}
 	}
-	shadowTable, ok := is.TableByID(ctx, shadowTableID)
-	if !ok {
-		return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("refresh materialized view complete OUT OF PLACE cutover: shadow table not found")
-	}
-	involving := []model.InvolvingSchemaInfo{
-		{Database: schemaName.L, Table: oldMeta.Name.L, Mode: model.ExclusiveInvolving},
-		{Database: schemaName.L, Table: baseTable.Meta().Name.L, Mode: model.ExclusiveInvolving},
-		{Database: schemaName.L, Table: shadowTable.Meta().Name.L, Mode: model.ExclusiveInvolving},
-	}
-	if mlogTable != nil {
-		involving = append(involving, model.InvolvingSchemaInfo{Database: schemaName.L, Table: mlogTable.Meta().Name.L, Mode: model.ExclusiveInvolving})
+	if base := oldMView.MaterializedViewBase; base != nil {
+		if base.MLogID != 0 {
+			if _, err := addTable(base.MLogID); err != nil {
+				return nil, err
+			}
+		}
+		for _, id := range base.MViewIDs {
+			if _, err := addTable(id); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return involving, nil
 }

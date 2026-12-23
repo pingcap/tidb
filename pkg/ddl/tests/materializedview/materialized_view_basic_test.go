@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl"
@@ -76,6 +77,8 @@ func TestCreateMaterializedViewValidationCoverage(t *testing.T) {
 	require.ErrorContains(t, err, "must contain count(*)/count(1)")
 	err = tk.ExecToErr("create materialized view mv_avg (a, avgv, cnt) as select a, avg(b), count(1) from t_mv_validation group by a")
 	require.ErrorContains(t, err, "unsupported aggregate function")
+	err = tk.ExecToErr("create materialized view mv_bit_or (a, bit_or_b, cnt) as select a, bit_or(b), count(1) from t_mv_validation group by a")
+	require.ErrorContains(t, err, "unsupported aggregate function in CREATE MATERIALIZED VIEW: agg bit_or")
 	err = tk.ExecToErr("create materialized view mv_rand (a, cnt) as select a, count(1) from t_mv_validation where rand() > 0 group by a")
 	require.ErrorContains(t, err, "WHERE clause must be deterministic")
 
@@ -101,9 +104,41 @@ func TestCreateMaterializedViewValidationCoverage(t *testing.T) {
 	require.Empty(t, mvInfo.DefinitionTimeZone.Name)
 	require.Equal(t, 8*60*60, mvInfo.DefinitionTimeZone.Offset)
 
+	// AVG maintains its value from the explicit SUM and COUNT state.
+	tk.MustExec("create materialized view mv_avg_column (a, avg_b, sum_b, cnt_b, cnt) as select a, avg(b), sum(b), count(b), count(1) from t_mv_validation group by a")
+	tk.MustQuery("select a, avg_b, sum_b, cnt_b, cnt from mv_avg_column order by a").Check(testkit.Rows("1 7.5000 15 2 2", "2 7.0000 7 1 1"))
+	tk.MustExec("create materialized view mv_avg_not_null (a, avg_b, sum_b, cnt) as select a, avg(b), sum(b), count(1) from t_mv_validation group by a")
+	tk.MustQuery("select a, avg_b, sum_b, cnt from mv_avg_not_null order by a").Check(testkit.Rows("1 7.5000 15 2", "2 7.0000 7 1"))
+	mvAvgTable, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv_avg_column"))
+	require.NoError(t, err)
+	require.Equal(t, tk.Session().GetSessionVars().GetDivPrecisionIncrement(), mvAvgTable.Meta().MaterializedView.DefinitionDivPrecisionIncrement)
+
 	// Aggregate function names are case-insensitive.
 	tk.MustExec("create materialized view mv_upper_aggregate (a, s, cnt) as select a, SUM(b), COUNT(1) from t_mv_validation group by a")
 	tk.MustQuery("select a, s, cnt from mv_upper_aggregate order by a").Check(testkit.Rows("1 15 2", "2 7 1"))
+
+	t.Run("SUM requires strict SQL mode", func(t *testing.T) {
+		tk := newMViewTestKit(t, store)
+		tk.MustExec("use test")
+		for _, mode := range []string{"STRICT_TRANS_TABLES", "STRICT_ALL_TABLES"} {
+			tk.MustExec("set sql_mode = '" + mode + "'")
+			tk.MustExec("create materialized view mv_strict_sum (a, s, cnt) as select a, sum(b), count(*) from t_mv_validation group by a")
+			tk.MustQuery("show warnings").Check(testkit.Rows())
+			tk.MustExec("drop materialized view mv_strict_sum")
+		}
+
+		tk.MustExec("set sql_mode = ''")
+		tk.MustExec("create materialized view mv_no_sum (a, cnt) as select a, count(*) from t_mv_validation group by a")
+		tk.MustQuery("show warnings").Check(testkit.Rows())
+
+		require.ErrorContains(t, tk.ExecToErr("create materialized view mv_sum (a, s, cnt) as select a, sum(b), count(*) from t_mv_validation group by a"), "SUM requires strict SQL mode")
+
+		tk.MustExec("set sql_mode = 'NO_UNSIGNED_SUBTRACTION'")
+		const createMV = "create materialized view mv_multi_sum (a, sa, sb, cnt) as select a, SUM(a), sum(b), count(*) from t_mv_validation group by a"
+		require.ErrorContains(t, tk.ExecToErr(createMV), "SUM requires strict SQL mode")
+		tk.MustExec("set sql_mode = 'STRICT_TRANS_TABLES'")
+		tk.MustExec(createMV)
+	})
 
 	tk.MustExec("create materialized view mv_alias (a, cnt) as select x.a, count(1) from t_mv_validation x where x.b > 0 group by x.a")
 	tk.MustQuery("select a, cnt from mv_alias order by a").Check(testkit.Rows("1 2", "2 1"))
@@ -128,6 +163,29 @@ func TestCreateMaterializedViewValidationCoverage(t *testing.T) {
 	tk.MustExec("create materialized view log on t_mv_missing_column (a)")
 	err = tk.ExecToErr("create materialized view mv_missing_count_column (a, cnt_b, cnt) as select a, count(b), count(1) from t_mv_missing_column group by a")
 	require.ErrorContains(t, err, "does not contain column b")
+
+	t.Run("AVG floating-point scale", func(t *testing.T) {
+		tk := newMViewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t_mv_avg_float (a int not null, f float not null, d double not null, fp float(24) not null, f2 float(8,2) not null, d2 double(8,2) not null, f0 float(8,0) not null, d0 double(8,0) not null)")
+		tk.MustExec("create materialized view log on t_mv_avg_float (a, f, d, fp, f2, d2, f0, d0)")
+		for _, col := range []string{"f2", "d2", "f0", "d0"} {
+			err := tk.ExecToErr(fmt.Sprintf("create materialized view mv_avg_%s (a, av, s, n) as select a, avg(%s), sum(%s), count(*) from t_mv_avg_float group by a", col, col, col))
+			require.ErrorContains(t, err, "AVG does not support FLOAT(M,D) or DOUBLE(M,D)", col)
+		}
+		tk.MustExec("create materialized view mv_avg_float (a, avf, sf, avd, sd, avp, sp, n) as select a, avg(f), sum(f), avg(d), sum(d), avg(fp), sum(fp), count(*) from t_mv_avg_float group by a")
+		tk.MustExec("create materialized view mv_sum_float (a, sf2, sd2, sf0, sd0, n) as select a, sum(f2), sum(d2), sum(f0), sum(d0), count(*) from t_mv_avg_float group by a")
+	})
+
+	t.Run("decimal AVG physical precision", func(t *testing.T) {
+		tk.MustExec("set div_precision_increment=4")
+		tk.MustExec("create table t_mv_decimal_avg (a int not null, b decimal(65,30))")
+		tk.MustExec("insert into t_mv_decimal_avg values (1,10),(1,20)")
+		tk.MustExec("create materialized view log on t_mv_decimal_avg(a,b)")
+		tk.MustExec("create materialized view mv_decimal_avg(a,av,s,c,n) as select a,avg(b),sum(b),count(b),count(*) from t_mv_decimal_avg group by a")
+		tk.MustQuery("select column_type from information_schema.columns where table_schema='test' and table_name='mv_decimal_avg' and column_name='av'").Check(testkit.Rows("decimal(65,30)"))
+		tk.MustQuery("select av from mv_decimal_avg").Check(testkit.Rows("15.000000000000000000000000000000"))
+	})
 }
 
 func TestCreateMaterializedViewNullableAggregateValidation(t *testing.T) {
@@ -310,6 +368,58 @@ func TestAlterMaterializedViewRefreshExprTypeValidation(t *testing.T) {
 	tk.MustExec("alter materialized view mv refresh next cast('2030-01-02' as date)")
 	tk.MustExec("alter materialized view mv refresh start with current_date next date_add(now(), interval 1 hour)")
 	tk.MustExec("alter materialized view mv refresh start with now() next date_add(now(), interval 1 hour)")
+}
+
+func TestCreateMaterializedViewRejectsTimeDependentWhere(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set time_zone = '+00:00'")
+	tk.MustExec("create table t_mv_time_where (g int not null, deadline datetime(6) not null)")
+	tk.MustExec("create materialized view log on t_mv_time_where (g, deadline)")
+	tk.MustExec("insert into t_mv_time_where values (1, '2020-01-01 00:00:00')")
+
+	for i, predicate := range []string{
+		"deadline > now()",
+		"deadline > now(6)",
+		"deadline > current_timestamp",
+		"deadline > current_timestamp(6)",
+		"deadline > localtime",
+		"deadline > localtimestamp(6)",
+		"deadline > current_date",
+		"deadline > curdate()",
+		"deadline > utc_date()",
+		"deadline > current_time(6)",
+		"deadline > curtime()",
+		"deadline > utc_time(6)",
+		"deadline > utc_timestamp(6)",
+		"deadline > sysdate(6)",
+		"unix_timestamp() > 0",
+		"tidb_current_tso() > 0",
+		"deadline > tidb_parse_tso(tidb_current_tso())",
+		"deadline > date_add(now(6), interval 1 day)",
+		"deadline > coalesce(now(6), deadline)",
+		"unix_timestamp(deadline) > unix_timestamp(now(6))",
+		"if(1, 1, deadline > now(6)) = 1",
+		"if(1, 1, deadline > tidb_parse_tso(tidb_current_tso())) = 1",
+	} {
+		t.Run(predicate, func(t *testing.T) {
+			err := tk.ExecToErr(fmt.Sprintf("create materialized view mv_time_where_%d (g, cnt) refresh fast as select g, count(*) from t_mv_time_where where %s group by g", i, predicate))
+			require.ErrorContains(t, err, "WHERE clause must be deterministic")
+		})
+	}
+
+	for _, predicate := range []string{
+		"deadline > '2000-01-01'",
+		"date_add(deadline, interval 1 day) > '2000-01-01'",
+		"unix_timestamp(deadline) > unix_timestamp('2000-01-01')",
+		"deadline > tidb_parse_tso(404411537129996288)",
+	} {
+		// Current-time functions remain valid in the refresh schedule.
+		tk.MustExec(fmt.Sprintf("create materialized view mv_time_where_ok (g, cnt) refresh fast next date_add(now(), interval 1 hour) as select g, count(*) from t_mv_time_where where %s group by g", predicate))
+		tk.MustQuery("select * from mv_time_where_ok").Check(testkit.Rows("1 1"))
+		tk.MustExec("drop materialized view mv_time_where_ok")
+	}
 }
 
 func TestCreateMaterializedViewRejectsUnsupportedSelectClauses(t *testing.T) {
@@ -743,7 +853,79 @@ func TestMaterializedViewOutOfPlaceCutoverFailureKeepsOldAffinityGroup(t *testin
 	require.Equal(t, shadowTableID, newMView.Meta().ID)
 	groups, err = affinity.GetGroups(context.Background(), []string{oldAffinityGroupID})
 	require.NoError(t, err)
-	require.NotContains(t, groups, oldAffinityGroupID)
+	require.Contains(t, groups, oldAffinityGroupID, "old materialized view affinity group stays until delete-range GC")
+}
+
+func TestMaterializedViewShadowManualDrop(t *testing.T) {
+	for _, dropSource := range []bool{false, true} {
+		t.Run(fmt.Sprintf("source_dropped_%t", dropSource), func(t *testing.T) {
+			store, dom := testkit.CreateMockStoreAndDomain(t)
+			tk := newMViewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table t (a int not null)")
+			tk.MustExec("insert into t values (1)")
+			tk.MustExec("create materialized view log on t (a)")
+			tk.MustExec("create materialized view mv (a, cnt) refresh fast next date_add(now(), interval 1 hour) as select a, count(*) from t group by a")
+			schema, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("test"))
+			require.True(t, ok)
+			mv, err := dom.InfoSchema().TableByName(context.Background(), schema.Name, ast.NewCIStr("mv"))
+			require.NoError(t, err)
+			now := time.Now()
+			shadowName := func(created time.Time) string {
+				return fmt.Sprintf("__mv_shadow_%d_%d", mv.Meta().ID, created.UnixNano())
+			}
+			ordinaryName := shadowName(now)
+			expiredName := shadowName(now.Add(-8 * 24 * time.Hour))
+			recentName := shadowName(now.Add(-6 * 24 * time.Hour))
+			futureName := shadowName(now.Add(24 * time.Hour))
+			invalidName := fmt.Sprintf("__mv_shadow_%d_invalid", mv.Meta().ID)
+			tk.MustExec(fmt.Sprintf("create table `%s` (a int)", ordinaryName))
+			for _, name := range []string{expiredName, recentName, futureName, invalidName} {
+				shadow := mv.Meta().Clone()
+				shadow.ID = 0
+				shadow.Name = ast.NewCIStr(name)
+				shadow.MaterializedView = nil
+				shadow.MaterializedViewBase = nil
+				shadow.MaterializedViewShadow = &model.MaterializedViewShadowInfo{SourceMViewID: mv.Meta().ID}
+				// Creation time comes from the name; all these tables have fresh UpdateTS.
+				require.NoError(t, dom.DDLExecutor().CreateMaterializedViewShadowTable(tk.Session(), schema.ID, schema.Name, shadow))
+			}
+			if dropSource {
+				tk.MustExec("drop materialized view mv")
+			}
+
+			for _, name := range []string{recentName, futureName, invalidName} {
+				err := tk.ExecToErr(fmt.Sprintf("drop table `%s`", name))
+				require.ErrorContains(t, err, "DROP TABLE on materialized view shadow table")
+			}
+
+			// The worker must enforce retention even when executor prechecks are bypassed.
+			recent, err := dom.InfoSchema().TableByName(context.Background(), schema.Name, ast.NewCIStr(recentName))
+			require.NoError(t, err)
+			job := &model.Job{
+				Version:             model.GetJobVerInUse(),
+				SchemaID:            schema.ID,
+				SchemaName:          schema.Name.L,
+				TableID:             recent.Meta().ID,
+				TableName:           recentName,
+				Type:                model.ActionDropTable,
+				BinlogInfo:          &model.HistoryInfo{},
+				InvolvingSchemaInfo: []model.InvolvingSchemaInfo{{Database: schema.Name.L, Table: recentName}},
+			}
+			args := &model.DropTableArgs{Identifiers: []ast.Ident{{Schema: schema.Name, Name: ast.NewCIStr(recentName)}}}
+			err = dom.DDLExecutor().(ddl.ExecutorForTest).DoDDLJobWrapper(tk.Session(), ddl.NewJobWrapperWithArgs(job, args, false))
+			require.ErrorContains(t, err, "DROP TABLE on materialized view shadow table")
+
+			// An expired name with fresh UpdateTS is droppable; ordinary tables have no retention.
+			tk.MustExec(fmt.Sprintf("drop table `%s`, `%s`", expiredName, ordinaryName))
+			tk.MustExec(fmt.Sprintf("drop table if exists `%s`", expiredName))
+			tk.MustQuery("show tables like '\\_\\_mv\\_shadow\\_%'").Sort().Check(testkit.Rows(recentName, futureName, invalidName))
+			if !dropSource {
+				tk.MustQuery("select * from mv").Check(testkit.Rows("1 1"))
+				require.ErrorContains(t, tk.ExecToErr("drop table mv"), "DROP TABLE on materialized view table")
+			}
+		})
+	}
 }
 
 func TestMaterializedViewShadowCanOnlyBeDroppedByInternalCleanup(t *testing.T) {

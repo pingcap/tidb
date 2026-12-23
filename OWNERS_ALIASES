@@ -7,6 +7,7 @@ aliases:
     - time-and-fate
     - terry1purcell
     - henrybw
+    - winoros
   sig-critical-approvers-tidb-server:
     - yudongusa
     - terry1purcell
@@ -153,6 +154,7 @@ aliases:
     - nolouch
   sig-community-reviewers:
     - CabinfeverB
+    - ChangRui-Ryan
     - ChenPeng2013
     - LittleFall
     - MoCuishle28
@@ -186,6 +188,7 @@ aliases:
     - tangwz
     - tsthght
     - wddevries
+    - wfxr
     - xzhangxian1008
     - yibin87
     - zhangjinpeng1987

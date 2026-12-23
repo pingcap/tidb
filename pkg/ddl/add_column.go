@@ -42,13 +42,16 @@ import (
 	field_types "github.com/pingcap/tidb/pkg/parser/types"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	storeerr "github.com/pingcap/tidb/pkg/store/driver/error"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/types"
 	driver "github.com/pingcap/tidb/pkg/types/parser_driver"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
+	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/intest"
+	"github.com/pingcap/tidb/pkg/util/mviewutil"
 	"go.uber.org/zap"
 )
 
@@ -80,6 +83,9 @@ func (w *worker) onAddColumn(jobCtx *jobContext, job *model.Job) (ver int64, err
 	}
 	if err = refreshMLogAddedColumnFromBase(jobCtx.metaMut, job, tblInfo, columnInfo, colFromArgs); err != nil {
 		job.State = model.JobStateCancelled
+		return ver, errors.Trace(err)
+	}
+	if err = w.acquireMLogBaseMVRefreshLock(jobCtx, job, tblInfo); err != nil {
 		return ver, errors.Trace(err)
 	}
 	if columnInfo == nil {
@@ -159,6 +165,59 @@ func (w *worker) onAddColumn(jobCtx *jobContext, job *model.Job) (ver int64, err
 	}
 
 	return ver, errors.Trace(err)
+}
+
+func (w *worker) acquireMLogBaseMVRefreshLock(jobCtx *jobContext, job *model.Job, tblInfo *model.TableInfo) error {
+	if tblInfo.MaterializedViewLog == nil {
+		return nil
+	}
+	baseTblInfo, err := getTableInfo(jobCtx.metaMut, tblInfo.MaterializedViewLog.BaseTableID, job.SchemaID)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	if baseTblInfo.MaterializedView == nil {
+		return nil
+	}
+
+	// Internal refresh sessions do not participate in MDL. Exclude refreshes
+	// that could still write with the old MLog columns or skip logging updates
+	// to newly tracked columns. The scheduler releases the lock after the whole
+	// job, including multi-schema sub-jobs, rollback and schema synchronization.
+	lockName := mviewutil.RefreshAdvisoryLockName(job.SchemaID, baseTblInfo.ID)
+	if err := w.sess.GetAdvisoryLock(lockName, 1); err != nil {
+		if storeerr.ErrLockWaitTimeout.Equal(err) {
+			if isUnstartedMLogAddColumnJob(job, tblInfo) {
+				// A new job must not retain its DDL scheduling claim while an OOP
+				// refresh holds the lock and waits for its cutover DDL. A resumed
+				// job with existing schema changes must finish or roll them back.
+				job.State = model.JobStateCancelled
+			}
+			return exeerrors.ErrMVAdvisoryLockConflict.FastGenByArgs(fmt.Sprintf(
+				"cannot alter materialized view log on %s.%s: materialized view refresh is running, please retry later", job.SchemaName, baseTblInfo.Name.O))
+		}
+		return errors.Trace(err)
+	}
+	return nil
+}
+
+func isUnstartedMLogAddColumnJob(job *model.Job, tblInfo *model.TableInfo) bool {
+	if job.SchemaState != model.StateNone {
+		return false
+	}
+	// A StateNone proxy may follow an already-started column sub-job. Its
+	// non-public columns persist across pauses and owner changes.
+	for _, col := range tblInfo.Columns {
+		if col.State != model.StatePublic {
+			return false
+		}
+	}
+	return true
+}
+
+func isMLogAddColumnRefreshLockWait(job *model.Job, err error) bool {
+	return job.IsRunning() &&
+		(job.Type == model.ActionAddColumn || job.Type == model.ActionMultiSchemaChange) &&
+		exeerrors.ErrMVAdvisoryLockConflict.Equal(err)
 }
 
 func refreshMLogAddedColumnFromBase(
@@ -273,9 +332,17 @@ func checkAndCreateNewColumn(ctx sessionctx.Context, ti ast.Ident, schema *model
 	}
 
 	newCol, err := CreateNewColumn(ctx, schema, spec, t, specNewColumn)
-	if err == nil {
-		err = checkUnsupportedCharsetForTiFlash(t.Meta(), newCol.Name, newCol.FieldType)
+	if err != nil {
+		return nil, errors.Trace(err)
 	}
+	if err = checkGeometryColumn(newCol.ColumnInfo); err != nil {
+		return nil, errors.Trace(err)
+	}
+	// Existing rows would read a zero value, and geometry has none.
+	if newCol.GetType() == mysql.TypeGeometry && newCol.GetDefaultValue() == nil && mysql.HasNotNullFlag(newCol.GetFlag()) {
+		return nil, dbterror.ErrUnsupportedAddColumn.GenWithStack("unsupported add column '%s' constraint NOT NULL without a default value on a geometry column when altering '%s.%s'", newCol.Name, ti.Schema, ti.Name)
+	}
+	err = checkUnsupportedCharsetForTiFlash(t.Meta(), newCol.Name, newCol.FieldType)
 	return newCol, errors.Trace(err)
 }
 
@@ -286,6 +353,10 @@ func checkUnsupportedCharsetForTiFlash(tbl *model.TableInfo, colName ast.CIStr, 
 
 	if _, isSupported := charset.TiFlashSupportedCharsets[colTp.GetCharset()]; !isSupported {
 		return dbterror.ErrUnsupportedAddColumn.GenWithStack("unsupported add column '%s' when altering '%s' with TiFlash replicas and %s encoding", colName, tbl.Name, colTp.GetCharset())
+	}
+	// TiFlash does not support geometry values.
+	if colTp.GetType() == mysql.TypeGeometry {
+		return dbterror.ErrUnsupportedAddColumn.GenWithStack("unsupported add column '%s' when altering '%s' with TiFlash replicas and geometry type", colName, tbl.Name)
 	}
 	return nil
 }
@@ -315,7 +386,7 @@ func CreateNewColumn(ctx sessionctx.Context, schema *model.DBInfo, spec *ast.Alt
 	// columns occurring later in a table, but we don't handle the col offset.
 	for _, option := range specNewColumn.Options {
 		if option.Tp == ast.ColumnOptionGenerated {
-			if err := checkIllegalFn4Generated(specNewColumn.Name.Name.L, typeColumn, option.Expr); err != nil {
+			if err := checkIllegalFn4Generated(ctx.GetExprCtx(), schema.Name, t.Meta(), specNewColumn.Name.Name.L, typeColumn, option.Expr); err != nil {
 				return nil, errors.Trace(err)
 			}
 			if err := checkEmbedTextGeneratedColumn(specNewColumn.Name.Name.L, option.Expr, option.Stored); err != nil {
@@ -350,6 +421,9 @@ func CreateNewColumn(ctx sessionctx.Context, schema *model.DBInfo, spec *ast.Alt
 			}
 
 			if err := verifyColumnGenerationSingle(duplicateColNames, cols, spec.Position); err != nil {
+				return nil, errors.Trace(err)
+			}
+			if err := checkGeneratedColumnExprs(ctx.GetExprCtx(), schema.Name, t.Meta(), option.Expr); err != nil {
 				return nil, errors.Trace(err)
 			}
 		}
@@ -572,6 +646,11 @@ func checkTooBigFieldLengthAndTryAutoConvert(ctx *metabuild.Context, tp *types.F
 // columnDefToCol converts ColumnDef to Col and TableConstraints.
 // outPriKeyConstraint is the primary key constraint out of column definition. such as: create table t1 (id int , age int, primary key(id));
 func columnDefToCol(ctx *metabuild.Context, offset int, colDef *ast.ColumnDef, outPriKeyConstraint *ast.Constraint) (*table.Column, []*ast.Constraint, error) {
+	// Without the gate, reject geometry columns before their options, so that every
+	// option, a default value included, gets the same error.
+	if colDef.Tp.GetType() == mysql.TypeGeometry && !types.GeometryEnabled {
+		return nil, nil, dbterror.ErrNotSupportedYet.GenWithStackByArgs("geometry columns")
+	}
 	var constraints = make([]*ast.Constraint, 0)
 	col := table.ToColumn(&model.ColumnInfo{
 		Offset:    offset,
@@ -661,8 +740,12 @@ func columnDefToCol(ctx *metabuild.Context, offset int, colDef *ast.ColumnDef, o
 					return nil, nil, errors.Trace(err)
 				}
 			case ast.ColumnOptionGenerated:
+				normalizedExpr, err := normalizeGeneratedColumnWeekMode(ctx.GetExprCtx().GetEvalCtx(), v.Expr)
+				if err != nil {
+					return nil, nil, errors.Trace(err)
+				}
 				sb.Reset()
-				err = v.Expr.Restore(restoreCtx)
+				err = normalizedExpr.Restore(restoreCtx)
 				if err != nil {
 					return nil, nil, errors.Trace(err)
 				}
@@ -679,6 +762,13 @@ func columnDefToCol(ctx *metabuild.Context, offset int, colDef *ast.ColumnDef, o
 				}
 			case ast.ColumnOptionFulltext:
 				ctx.AppendWarning(dbterror.ErrTableCantHandleFt.FastGenByArgs())
+			case ast.ColumnOptionSRID:
+				if col.GetType() != mysql.TypeGeometry {
+					return nil, nil, dbterror.ErrWrongUsage.GenWithStackByArgs("SRID", "non-geometry column")
+				}
+				// The last SRID wins, as in MySQL; checkGeometryColumn validates it.
+				col.HasSRID = true
+				col.SRID = v.SRID
 			case ast.ColumnOptionCheck:
 				if !vardef.EnableCheckConstraint.Load() {
 					ctx.AppendWarning(errCheckConstraintIsOff)
@@ -958,8 +1048,8 @@ func getDefaultValue(ctx exprctx.BuildContext, col *table.Column, option *ast.Co
 	}
 
 	if v.Kind() == types.KindBinaryLiteral || v.Kind() == types.KindMysqlBit {
-		if types.IsTypeBlob(tp) || tp == mysql.TypeJSON || tp == mysql.TypeTiDBVectorFloat32 {
-			// BLOB/TEXT/JSON column cannot have a default value.
+		if types.IsTypeBlob(tp) || tp == mysql.TypeJSON || tp == mysql.TypeTiDBVectorFloat32 || tp == mysql.TypeGeometry {
+			// BLOB/TEXT/JSON/GEOMETRY column cannot have a default value.
 			// Skip the unnecessary decode procedure.
 			return v.GetString(), false, err
 		}
@@ -1316,6 +1406,7 @@ func checkColumnValueConstraint(col *table.Column, collation string) error {
 // checkColumnDefaultValue checks the default value of the column.
 // In non-strict SQL mode, if the default value of the column is an empty string, the default value can be ignored.
 // In strict SQL mode, TEXT/BLOB/JSON can't have not null default values.
+// In any SQL mode, GEOMETRY can't have a not null default value.
 // In NO_ZERO_DATE SQL mode, TIMESTAMP/DATE/DATETIME type can't have zero date like '0000-00-00' or '0000-00-00 00:00:00'.
 func checkColumnDefaultValue(ctx exprctx.BuildContext, col *table.Column, value any) (bool, any, error) {
 	hasDefaultValue := true
@@ -1324,6 +1415,10 @@ func checkColumnDefaultValue(ctx exprctx.BuildContext, col *table.Column, value 
 		// In any SQL mode we don't allow VECTOR column to have a default value.
 		// Note that expression default is still supported.
 		return hasDefaultValue, value, errors.Errorf("VECTOR column '%-.192s' can't have a literal default. Use expression default instead: ((VEC_FROM_TEXT('...')))", col.Name.O)
+	}
+	if value != nil && col.GetType() == mysql.TypeGeometry {
+		// Rejected in any SQL mode, as in MySQL: '' is not a valid geometry.
+		return hasDefaultValue, value, dbterror.ErrBlobCantHaveDefault.GenWithStackByArgs(col.Name.O)
 	}
 	if value != nil && (col.GetType() == mysql.TypeJSON ||
 		col.GetType() == mysql.TypeTinyBlob || col.GetType() == mysql.TypeMediumBlob ||

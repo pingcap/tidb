@@ -21,13 +21,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/errctx"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/infoschema"
@@ -45,11 +45,13 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/sessiontxn/staleread"
 	storeerr "github.com/pingcap/tidb/pkg/store/driver/error"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
+	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	plannererrors "github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/mviewutil"
@@ -59,15 +61,8 @@ import (
 	"go.uber.org/zap"
 )
 
-// Refreshes with stale schemas share reload results by rechecking their
-// domain version under this mutex. Up-to-date refreshes do not acquire it.
-var mvRefreshSchemaReloadMu sync.Mutex
-
-var errMVRefreshAdvisoryLockConflict = errors.NewNoStackError("materialized view refresh advisory lock conflict")
-
 const (
 	mvRefreshAdvisoryLockTimeoutSec = int64(1)
-	mvRefreshShadowTablePrefix      = "__mv_shadow_"
 	mvRefreshImportIntoStoreName    = "TiKV"
 )
 
@@ -238,6 +233,7 @@ WHERE REFRESH_JOB_ID = %?
 type mvRefreshStmtResult struct {
 	affectedRows uint64
 	message      string
+	warnings     []stmtctx.SQLWarn
 }
 
 func newMVRefreshStmtResultFromWriteCounts(insertRows, updateRows, deleteRows int64) mvRefreshStmtResult {
@@ -256,14 +252,24 @@ func formatMVRefreshWriteResultMessage(insertRows, updateRows, deleteRows int64)
 	)
 }
 
-func captureMVRefreshStmtResult(sessVars *variable.SessionVars) mvRefreshStmtResult {
+func captureMVRefreshStmtResult(sessVars *variable.SessionVars, mode ast.RefreshMaterializedViewMode) mvRefreshStmtResult {
 	if sessVars == nil || sessVars.StmtCtx == nil {
 		return mvRefreshStmtResult{}
 	}
-	return mvRefreshStmtResult{
+	result := mvRefreshStmtResult{
 		affectedRows: sessVars.StmtCtx.AffectedRows(),
 		message:      sessVars.StmtCtx.GetMessage(),
 	}
+	// Keep expression warnings across bookkeeping statements, without exposing
+	// optimizer hints from the internally generated refresh plan.
+	if mode == ast.RefreshMaterializedViewModeFast || mode == ast.RefreshMaterializedViewModeCompleteDeltaApply {
+		for _, warn := range sessVars.StmtCtx.GetWarnings() {
+			if group, ok := errctx.GroupForError(warn.Err); ok && (group == errctx.ErrGroupTruncate || group == errctx.ErrGroupDividedByZero) {
+				result.warnings = append(result.warnings, warn)
+			}
+		}
+	}
+	return result
 }
 
 func applyMVRefreshStmtResult(stmtCtx *stmtctx.StatementContext, result mvRefreshStmtResult) {
@@ -272,6 +278,9 @@ func applyMVRefreshStmtResult(stmtCtx *stmtctx.StatementContext, result mvRefres
 	}
 	stmtCtx.SetAffectedRows(result.affectedRows)
 	stmtCtx.SetMessage(result.message)
+	if len(result.warnings) > 0 {
+		stmtCtx.AppendWarnings(result.warnings)
+	}
 }
 
 // Next implements the Executor Next interface.
@@ -404,17 +413,13 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 	if err != nil {
 		return err
 	}
+	if refreshMode != ast.RefreshMaterializedViewModeCompleteOutOfPlace {
+		if err := activateSchemaReadOnlyWrite(e.Ctx(), tblInfo); err != nil {
+			return err
+		}
+	}
 	if err := checkRefreshMaterializedViewBaseTableSelect(e.Ctx(), domain.GetDomain(e.Ctx()).InfoSchema(), tblInfo.MaterializedView); err != nil {
 		return err
-	}
-	if refreshMode == ast.RefreshMaterializedViewModeCompleteInPlace {
-		if baseInfo := tblInfo.MaterializedViewBase; baseInfo != nil && baseInfo.MLogID != 0 {
-			return errors.Errorf(
-				"refresh materialized view complete IN PLACE is not supported for materialized view %s.%s with a materialized view log",
-				schemaName.O,
-				tblInfo.Name.O,
-			)
-		}
 	}
 	reportRefreshFailed := tblInfo.MaterializedView != nil && tblInfo.MaterializedView.AlertRefreshFailed
 	mviewID = tblInfo.ID
@@ -443,11 +448,17 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 		)
 	}()
 
+	if !vardef.IsMDLEnabled() {
+		return errors.New("REFRESH MATERIALIZED VIEW requires tidb_enable_metadata_lock to be ON")
+	}
 	refreshSctx, err := e.GetSysSession()
 	if err != nil {
 		return err
 	}
 	defer e.ReleaseSysSession(releaseCtx, refreshSctx)
+	if privilege.CanWriteReadOnlySchema(e.Ctx(), schemaName.L) {
+		defer privilege.WithInternalSchemaReadOnlyBypass(refreshSctx, schemaName.L)()
+	}
 	if e.stepObserver != nil {
 		defer setMVRefreshObserveRedaction(refreshSctx, e.Ctx().GetSessionVars().EnableRedactLog)()
 	}
@@ -509,22 +520,12 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 		}
 		err = errors.Annotate(err, invariantErr.Error())
 	}()
-	// Check schema freshness under the shared lock so refresh sees MLogs
-	// committed by a previous DDL owner, even before normal schema synchronization.
-	if err := ensureMVRefreshSchemaVersion(kctx, e.Ctx()); err != nil {
-		return err
-	}
-	currentTbl, ok := domain.GetDomain(e.Ctx()).InfoSchema().TableByID(context.Background(), tblInfo.ID)
-	if !ok {
-		return infoschema.ErrTableNotExists.GenWithStackByArgs(schemaName, tblInfo.Name)
-	}
-	if refreshMode == ast.RefreshMaterializedViewModeCompleteInPlace {
-		if baseInfo := currentTbl.Meta().MaterializedViewBase; baseInfo != nil && baseInfo.MLogID != 0 {
-			return errors.Errorf(
-				"refresh materialized view complete IN PLACE is not supported for materialized view %s.%s with a materialized view log",
-				schemaName.O,
-				tblInfo.Name.O,
-			)
+	if refreshMode == ast.RefreshMaterializedViewModeCompleteOutOfPlace {
+		// A resumed MLog DDL can hold the DDL scheduling claim while waiting
+		// for this lock. Reject its intermediate schema before submitting any
+		// shadow/cutover DDL, which would otherwise form a circular wait.
+		if err := checkMVRefreshOutOfPlaceMLogSchema(kctx, e.Ctx(), schemaName, tblInfo); err != nil {
+			return err
 		}
 	}
 	// CREATE publishes input logs with ready state. Missing registration is metadata corruption.
@@ -671,7 +672,7 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 		if err != nil {
 			return finalizeFailure(err)
 		}
-		refreshStmtResult := captureMVRefreshStmtResult(sessVars)
+		refreshStmtResult := captureMVRefreshStmtResult(sessVars, refreshMode)
 		observeMVRefreshScheduleDuration(refreshScheduleDuration)
 		finalizeSuccess(buildReadTSO)
 		applyMVRefreshStmtResult(e.Ctx().GetSessionVars().StmtCtx, refreshStmtResult)
@@ -716,6 +717,9 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 
 	failpoint.InjectCall("refreshMaterializedViewAfterBegin")
 	failpoint.Inject("pauseRefreshMaterializedViewAfterBegin", func() {})
+	if !sessVars.TxnCtx.EnableMDL {
+		return errors.New("REFRESH MATERIALIZED VIEW requires tidb_enable_metadata_lock to be ON")
+	}
 
 	mviewID = tblInfo.ID
 	var lockedRefreshInfo refreshInfoSnapshot
@@ -753,11 +757,12 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 		return errors.New("refresh materialized view: input log records are missing")
 	}
 	if refreshMode == ast.RefreshMaterializedViewModeFast {
-		currentSources, err := mviewutil.ResolveRefreshSources(kctx, domain.GetDomain(e.Ctx()).InfoSchema(), mviewID)
+		is := domain.GetDomain(e.Ctx()).InfoSchema()
+		currentSources, err := mviewutil.ResolveRefreshSources(kctx, is, mviewID)
 		if err != nil {
 			return err
 		}
-		if err := checkMVRefreshLogBaseline(currentSources, registeredLogs); err != nil {
+		if err := checkMVRefreshLogBaseline(is, mviewID, currentSources, registeredLogs); err != nil {
 			return err
 		}
 	}
@@ -920,6 +925,12 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 		}
 	}
 
+	if refreshMode == ast.RefreshMaterializedViewModeCompleteInPlace {
+		if err := checkMVRefreshCompleteInPlaceTarget(kctx, refreshSctx, schemaName, tblInfo); err != nil {
+			return finalizeFailure(err)
+		}
+	}
+
 	if err := executeRefreshMaterializedViewDataChanges(
 		kctx,
 		sqlExec,
@@ -953,7 +964,7 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 			return finalizeFailure(err)
 		}
 	}
-	refreshStmtResult := captureMVRefreshStmtResult(sessVars)
+	refreshStmtResult := captureMVRefreshStmtResult(sessVars, refreshMode)
 	failpoint.InjectCall("mvRefreshInputCaptured", refreshSctx, actualRefreshReadTSO)
 	failpoint.InjectCall("refreshMaterializedViewAfterDataChanges")
 	failpoint.Inject("mockRefreshMaterializedViewErrorAfterDataChanges", func(val failpoint.Value) {
@@ -1097,23 +1108,14 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedViewCompleteOutO
 	if err := kctx.Err(); err != nil {
 		return 0, err
 	}
-	currentTbl, ok := domain.GetDomain(e.Ctx()).InfoSchema().TableByID(context.Background(), tblInfo.ID)
-	if !ok {
-		return 0, infoschema.ErrTableNotExists.GenWithStackByArgs(schemaName, tblInfo.Name)
-	}
-	if baseInfo := currentTbl.Meta().MaterializedViewBase; baseInfo != nil &&
-		(baseInfo.MLogID != 0 || len(baseInfo.MViewIDs) != 0) {
-		return 0, errors.Errorf(
-			"refresh materialized view complete OUT OF PLACE is not supported for materialized view %s.%s with a materialized view log or dependent materialized view",
-			schemaName.O,
-			tblInfo.Name.O,
-		)
-	}
 	buildSctx, err := e.GetSysSession()
 	if err != nil {
 		return 0, err
 	}
 	defer e.ReleaseSysSession(releaseCtx, buildSctx)
+	if privilege.CanWriteReadOnlySchema(e.Ctx(), schemaName.L) {
+		defer privilege.WithInternalSchemaReadOnlyBypass(buildSctx, schemaName.L)()
+	}
 	if e.stepObserver != nil {
 		defer setMVRefreshObserveRedaction(buildSctx, e.Ctx().GetSessionVars().EnableRedactLog)()
 	}
@@ -1504,7 +1506,7 @@ func applyRefreshExecutionSessionVars(
 }
 
 func buildMVRefreshShadowTableName(mviewID int64) string {
-	return fmt.Sprintf("%s%d_%d", mvRefreshShadowTablePrefix, mviewID, time.Now().UnixNano())
+	return fmt.Sprintf("%s%d_%d", mviewutil.ShadowTablePrefix, mviewID, time.Now().UnixNano())
 }
 
 func buildMVRefreshOutOfPlaceShadowTableInfo(
@@ -1819,62 +1821,6 @@ func lockRefreshInfoRow(
 	return decodeRefreshInfoSnapshot(lockRows[0], 1, 2), nil
 }
 
-func ensureMVRefreshSchemaVersion(ctx context.Context, sctx sessionctx.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	dom := domain.GetDomain(sctx)
-	ver, err := sctx.GetStore().CurrentVersion(kv.GlobalTxnScope)
-	if err != nil {
-		return errors.Annotate(err, "refresh materialized view: failed to get schema-check timestamp")
-	}
-	m := dom.GetSnapshotMeta(ver.Ver)
-	requiredVersion, err := m.GetSchemaVersion()
-	if err != nil {
-		return errors.Annotate(err, "refresh materialized view: failed to get schema version")
-	}
-	// DDL can reserve versions without committing their schema diffs. Skip
-	// empty versions: Reload may retain an older version for those no-op changes.
-	// An up-to-date refresh only needs the schema-version read above.
-	currentVersion := dom.InfoSchema().SchemaMetaVersion()
-	for requiredVersion > currentVersion {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		diff, err := m.GetSchemaDiff(requiredVersion)
-		if err != nil {
-			return errors.Annotatef(err, "refresh materialized view: failed to get schema diff for version %d", requiredVersion)
-		}
-		if diff != nil {
-			break
-		}
-		requiredVersion--
-	}
-	if dom.InfoSchema().SchemaMetaVersion() >= requiredVersion {
-		return nil
-	}
-	failpoint.InjectCall("refreshMaterializedViewBeforeSchemaReloadLock", requiredVersion)
-	mvRefreshSchemaReloadMu.Lock()
-	defer mvRefreshSchemaReloadMu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	// Another refresh or the background schema loader may have caught up while
-	// this refresh was waiting. Recheck before invoking Reload, which still does
-	// KV reads on a cache hit.
-	if dom.InfoSchema().SchemaMetaVersion() >= requiredVersion {
-		return nil
-	}
-	failpoint.InjectCall("refreshMaterializedViewBeforeSchemaReload", requiredVersion)
-	if err := dom.Reload(); err != nil {
-		return errors.Annotate(err, "refresh materialized view: failed to reload schema")
-	}
-	if currentVersion := dom.InfoSchema().SchemaMetaVersion(); currentVersion < requiredVersion {
-		return errors.Errorf("refresh materialized view: schema version %d is behind required version %d", currentVersion, requiredVersion)
-	}
-	return nil
-}
-
 func acquireMVRefreshAdvisoryLock(
 	refreshSctx sessionctx.Context,
 	schemaName ast.CIStr,
@@ -1882,21 +1828,62 @@ func acquireMVRefreshAdvisoryLock(
 ) (string, error) {
 	lockName := mviewutil.RefreshAdvisoryLockName(tblInfo.DBID, tblInfo.ID)
 	if err := refreshSctx.GetAdvisoryLock(lockName, mvRefreshAdvisoryLockTimeoutSec); err != nil {
-		if isMVRefreshAdvisoryLockConflict(err) {
-			return lockName, errors.Annotatef(
-				errMVRefreshAdvisoryLockConflict,
+		if storeerr.ErrLockWaitTimeout.Equal(err) {
+			return lockName, exeerrors.ErrMVAdvisoryLockConflict.FastGenByArgs(fmt.Sprintf(
 				"another refresh or materialized view log creation is running for materialized view %s.%s, please retry later",
 				schemaName.O,
 				tblInfo.Name.O,
-			)
+			))
 		}
 		return lockName, errors.Trace(err)
 	}
 	return lockName, nil
 }
 
-func isMVRefreshAdvisoryLockConflict(err error) bool {
-	return err != nil && storeerr.ErrLockWaitTimeout.Equal(err)
+func checkMVRefreshOutOfPlaceMLogSchema(
+	ctx context.Context,
+	sctx sessionctx.Context,
+	schemaName ast.CIStr,
+	mviewInfo *model.TableInfo,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// MLog DDL and refresh share the advisory lock. Read committed metadata
+	// under that lock so a lagging InfoSchema cannot hide intermediate columns
+	// before refresh submits DDL behind the existing MLog job.
+	ver, err := sctx.GetStore().CurrentVersion(kv.GlobalTxnScope)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	m := domain.GetDomain(sctx).GetSnapshotMeta(ver.Ver)
+	tables, err := m.GetTables(ctx, mviewInfo.DBID, []int64{mviewInfo.ID})
+	if err != nil {
+		return errors.Trace(err)
+	}
+	currentMV := tables[0]
+	if currentMV == nil {
+		return infoschema.ErrTableNotExists.GenWithStackByArgs(schemaName, mviewInfo.Name)
+	}
+	if currentMV.MaterializedViewBase == nil || currentMV.MaterializedViewBase.MLogID == 0 {
+		return nil
+	}
+	tables, err = m.GetTables(ctx, mviewInfo.DBID, []int64{currentMV.MaterializedViewBase.MLogID})
+	if err != nil {
+		return errors.Trace(err)
+	}
+	mlog := tables[0]
+	if mlog == nil {
+		return infoschema.ErrTableNotExists.GenWithStackByArgs(schemaName, model.MaterializedViewLogTableName(mviewInfo.Name))
+	}
+	for _, col := range mlog.Columns {
+		if col.State != model.StatePublic {
+			return exeerrors.ErrMVAdvisoryLockConflict.FastGenByArgs(fmt.Sprintf(
+				"cannot refresh materialized view %s.%s complete OUT OF PLACE: materialized view log schema change is in progress, please retry later",
+				schemaName.O, mviewInfo.Name.O))
+		}
+	}
+	return nil
 }
 
 func releaseMVRefreshAdvisoryLockFully(refreshSctx sessionctx.Context, lockName string) int {
@@ -2131,6 +2118,36 @@ func executeRefreshMaterializedViewDataChanges(
 	default:
 		return errors.New("refresh materialized view: unknown mode")
 	}
+}
+
+func checkMVRefreshCompleteInPlaceTarget(
+	kctx context.Context,
+	refreshSctx sessionctx.Context,
+	schemaName ast.CIStr,
+	tblInfo *model.TableInfo,
+) error {
+	// BEGIN alone does not pin the target table. This zero-row read acquires MDL
+	// so the check and subsequent writes use the same table metadata version.
+	selectSQL := sqlescape.MustEscapeSQL("SELECT 1 FROM %n.%n LIMIT 0", schemaName.O, tblInfo.Name.O)
+	if _, err := sqlexec.ExecSQL(kctx, refreshSctx.GetSQLExecutor(), selectSQL); err != nil {
+		return errors.Trace(err)
+	}
+	is := sessiontxn.GetTxnManager(refreshSctx).GetTxnInfoSchema()
+	currentTbl, err := is.TableByName(kctx, schemaName, tblInfo.Name)
+	if err != nil {
+		return err
+	}
+	if currentTbl.Meta().ID != tblInfo.ID {
+		return infoschema.ErrTableNotExists.GenWithStackByArgs(schemaName.O, tblInfo.Name.O)
+	}
+	if baseInfo := currentTbl.Meta().MaterializedViewBase; baseInfo != nil && baseInfo.MLogID != 0 {
+		return errors.Errorf(
+			"refresh materialized view complete IN PLACE is not supported for materialized view %s.%s with a materialized view log",
+			schemaName.O,
+			tblInfo.Name.O,
+		)
+	}
+	return nil
 }
 
 func executeRefreshMaterializedViewCompleteInPlace(

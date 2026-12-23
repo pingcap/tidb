@@ -1586,10 +1586,10 @@ type TiFlashSystemTableExtractor struct {
 	TiFlashInstances set.StringSet
 	// TidbDatabases represents tidbDatabases applied to, and we should apply all tidb database if there is no database specified.
 	// e.g: SELECT * FROM information_schema.<table_name> WHERE tidb_database in ('test', 'test2').
-	TiDBDatabases string
+	TiDBDatabases set.StringSet
 	// TidbTables represents tidbTables applied to, and we should apply all tidb table if there is no table specified.
 	// e.g: SELECT * FROM information_schema.<table_name> WHERE tidb_table in ('t', 't2').
-	TiDBTables string
+	TiDBTables set.StringSet
 }
 
 // Extract implements the MemTablePredicateExtractor Extract interface
@@ -1609,8 +1609,8 @@ func (e *TiFlashSystemTableExtractor) Extract(ctx base.PlanContext,
 		return nil
 	}
 	e.TiFlashInstances = tiflashInstances
-	e.TiDBDatabases = extractStringFromStringSet(tidbDatabases)
-	e.TiDBTables = extractStringFromStringSet(tidbTables)
+	e.TiDBDatabases = tidbDatabases
+	e.TiDBTables = tidbTables
 	return remained
 }
 
@@ -1624,10 +1624,10 @@ func (e *TiFlashSystemTableExtractor) ExplainInfo(_ base.PhysicalPlan) string {
 		fmt.Fprintf(r, "tiflash_instances:[%s], ", extractStringFromStringSet(e.TiFlashInstances))
 	}
 	if len(e.TiDBDatabases) > 0 {
-		fmt.Fprintf(r, "tidb_databases:[%s], ", e.TiDBDatabases)
+		fmt.Fprintf(r, "tidb_databases:[%s], ", extractStringFromStringSet(e.TiDBDatabases))
 	}
 	if len(e.TiDBTables) > 0 {
-		fmt.Fprintf(r, "tidb_tables:[%s], ", e.TiDBTables)
+		fmt.Fprintf(r, "tidb_tables:[%s], ", extractStringFromStringSet(e.TiDBTables))
 	}
 	// remove the last ", " in the message info
 	s := r.String()
@@ -1783,8 +1783,15 @@ func (e *TikvRegionPeersExtractor) Extract(ctx base.PlanContext,
 	remained, regionIDSkipRequest, regionIDs := e.extractCol(ctx, schema, names, predicates, "region_id", false)
 	remained, storeIDSkipRequest, storeIDs := e.extractCol(ctx, schema, names, remained, "store_id", false)
 	e.RegionIDs, e.StoreIDs = e.parseUint64(regionIDs), e.parseUint64(storeIDs)
+	// PD region/store IDs are nonzero. An extracted predicate with no valid
+	// IDs is unsatisfiable, not an unfiltered request for all peers.
+	isZero := func(id uint64) bool { return id == 0 }
+	e.RegionIDs = slices.DeleteFunc(e.RegionIDs, isZero)
+	e.StoreIDs = slices.DeleteFunc(e.StoreIDs, isZero)
 
-	e.SkipRequest = regionIDSkipRequest || storeIDSkipRequest
+	e.SkipRequest = regionIDSkipRequest || storeIDSkipRequest ||
+		(len(regionIDs) > 0 && len(e.RegionIDs) == 0) ||
+		(len(storeIDs) > 0 && len(e.StoreIDs) == 0)
 	if e.SkipRequest {
 		return nil
 	}

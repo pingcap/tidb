@@ -99,7 +99,42 @@ func TestNestedMaterializedViewFastRefresh(t *testing.T) {
 	}
 }
 
+func testNestedMaterializedViewStringMinMax(t *testing.T) {
+	for _, method := range []string{"fast", "complete delta apply"} {
+		t.Run(method, func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			tk := newMViewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table t_nested_string (g int not null, h int not null, v varchar(10) collate utf8mb4_general_ci not null, key(g, h))")
+			tk.MustExec("insert into t_nested_string values (1, 1, 'a')")
+			tk.MustExec("create materialized view log on t_nested_string (g, h, v)")
+			tk.MustExec("create materialized view mv_string_parent (g, h, cnt, mn, mx) as select g, h, count(*), min(v), max(v) from t_nested_string group by g, h")
+			tk.MustExec("create materialized view log on mv_string_parent (g, h, cnt, mn, mx)")
+			tk.MustExec("create materialized view mv_string_child (g, cnt, mn, mx) as select g, count(*), min(mn), max(mx) from mv_string_parent group by g")
+			tk.MustExec("create materialized view log on mv_string_child (g, cnt, mn, mx)")
+			tk.MustExec("create materialized view mv_string_leaf (g, cnt) as select g, count(*) from mv_string_child where hex(mn) = '61' group by g")
+
+			// The child consumes both parent refreshes in one batch. Its old bytes no longer exist.
+			tk.MustExec("delete from t_nested_string")
+			tk.MustExec("refresh materialized view mv_string_parent fast")
+			tk.MustQuery("select count(*) from mv_string_parent").Check(testkit.Rows("0"))
+			tk.MustExec("insert into t_nested_string values (1, 1, 'A')")
+			tk.MustExec("refresh materialized view mv_string_parent fast")
+			tk.MustQuery("select g, h, cnt, hex(mn), hex(mx) from mv_string_parent").Check(testkit.Rows("1 1 1 41 41"))
+			tk.MustExec("refresh materialized view mv_string_child " + method)
+			tk.MustQuery("select g, cnt, hex(mn), hex(mx) from mv_string_child").Check(testkit.Rows("1 1 41 41"))
+			tk.MustQuery("select hex(mn), hex(mx), `_MLOG$_OLD_NEW` from `$mlog$mv_string_child` order by `_MLOG$_OLD_NEW`").Check(testkit.Rows("61 61 -1", "41 41 1"))
+			tk.MustExec("refresh materialized view mv_string_leaf fast")
+			tk.MustQuery("select * from mv_string_leaf").Check(testkit.Rows())
+
+			tk.MustExec("refresh materialized view mv_string_child " + method)
+			tk.MustQuery("select count(*) from `$mlog$mv_string_child`").Check(testkit.Rows("2"))
+		})
+	}
+}
+
 func TestNestedMaterializedViewFastRefreshMinMax(t *testing.T) {
+	t.Run("string_collation", testNestedMaterializedViewStringMinMax)
 	store := testkit.CreateMockStore(t)
 	tk := newMViewTestKit(t, store)
 	tk.MustExec("use test")
@@ -163,27 +198,4 @@ func TestMaterializedViewRefreshDryRunUsesInternalTxnInfoSchema(t *testing.T) {
 
 	tk.MustExec("refresh materialized view mv_dry_run complete delta apply")
 	tk.MustQuery("select * from mv_dry_run order by a").Check(testkit.Rows("1 15 2", "2 20 1"))
-}
-
-func TestMaterializedViewRefreshCompleteOutOfPlaceRejectsDependentMaterializedView(t *testing.T) {
-	store := testkit.CreateMockStore(t)
-	tk := newMViewTestKit(t, store)
-	tk.MustExec("use test")
-	tk.MustExec("create table t_oop_child_guard (a int not null, b int not null)")
-	tk.MustExec("insert into t_oop_child_guard values (1, 10), (2, 20)")
-	tk.MustExec("create materialized view log on t_oop_child_guard (a, b)")
-	tk.MustExec("create materialized view mv_oop_child_guard (a, s, cnt) refresh fast as select a, sum(b), count(1) from t_oop_child_guard group by a")
-	tk.MustExec("create materialized view log on mv_oop_child_guard (a, s, cnt)")
-	tk.MustExec("create materialized view mv_oop_child_guard_dependent (a, s, cnt, cnt_s) refresh fast as select a, sum(s), count(1), count(s) from mv_oop_child_guard group by a")
-
-	err := tk.ExecToErr("refresh materialized view mv_oop_child_guard complete out of place")
-	require.ErrorContains(t, err, "complete OUT OF PLACE is not supported")
-	require.ErrorContains(t, err, "dependent materialized view")
-	tk.MustQuery("show tables like '\\_\\_mv\\_shadow\\_%'").Check(testkit.Rows())
-
-	tk.MustExec("drop materialized view mv_oop_child_guard_dependent")
-	tk.MustExec("drop materialized view log on mv_oop_child_guard")
-	tk.MustExec("drop materialized view mv_oop_child_guard")
-	tk.MustExec("drop materialized view log on t_oop_child_guard")
-	tk.MustExec("drop table t_oop_child_guard")
 }
