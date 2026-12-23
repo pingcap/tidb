@@ -658,13 +658,14 @@ func TestDropAffinityTableGroupMovesForward(t *testing.T) {
 	})
 	e.tk.MustExec("drop affinity table group g")
 	require.True(t, started)
-	require.Greater(t, failures, 14)
 	warnings := 0
 	for range 3 {
 		res := <-results
 		require.NoError(t, res.err, res.name)
 		warnings += len(res.tk.Session().GetSessionVars().StmtCtx.GetWarnings())
 	}
+	// The concurrent creations also call the PD hook, so read this after they finish.
+	require.Greater(t, failures, 14)
 	// One creation succeeds. The other one finds the new group, and the second
 	// drop finds that its group is gone.
 	require.Equal(t, 2, warnings)
