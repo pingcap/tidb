@@ -104,7 +104,7 @@ func (*SelectIntoExec) considerEncloseOpt(et types.EvalType) bool {
 		et == types.ETJson || et == types.ETVectorFloat32
 }
 
-func (s *SelectIntoExec) escapeField(f []byte, enclosure string, escapeLineTerminator, doubleEnclosure bool, binaryEncoding charset.Encoding) []byte {
+func (s *SelectIntoExec) escapeField(f []byte, enclosure, terminator string, escapeLineTerminator, doubleEnclosure bool, binaryEncoding charset.Encoding) []byte {
 	hasEscape := len(s.FieldsEscapedBy) > 0
 	if !hasEscape && !doubleEnclosure {
 		return f
@@ -150,6 +150,28 @@ func (s *SelectIntoExec) escapeField(f []byte, enclosure string, escapeLineTermi
 			s.escapeBuf = append(s.escapeBuf, s.FieldsEscapedBy[0])
 		}
 		s.escapeBuf = append(s.escapeBuf, b)
+	}
+	if binaryEncoding != nil && !s.enclosed &&
+		((len(s.FieldsTerminatedBy) > 1 && s.FieldsTerminatedBy[0] == s.FieldsEscapedBy[0]) ||
+			(len(s.LinesTerminatedBy) > 1 && s.LinesTerminatedBy[0] == s.FieldsEscapedBy[0])) {
+		// An added lead escape can form a terminator, which LOAD DATA recognizes
+		// before escapes. Include the following separator when checking boundaries.
+		fieldEnd := len(s.escapeBuf)
+		s.escapeBuf = append(s.escapeBuf, terminator...)
+		for i := 0; i < fieldEnd; i++ {
+			for _, delim := range []string{s.FieldsTerminatedBy, s.LinesTerminatedBy} {
+				size := min(len(delim), len(s.escapeBuf)-i)
+				if size > 0 && bytes.Equal(s.escapeBuf[i:i+size], []byte(delim)[:size]) {
+					// A partial match can continue in the next field or row. Keep
+					// legacy escaping to avoid creating a field or row boundary.
+					return s.escapeField(f, enclosure, terminator, escapeLineTerminator, doubleEnclosure, nil)
+				}
+			}
+			if s.escapeBuf[i] == s.FieldsEscapedBy[0] {
+				i++
+			}
+		}
+		s.escapeBuf = s.escapeBuf[:fieldEnd]
 	}
 	return s.escapeBuf
 }
@@ -276,7 +298,11 @@ func (s *SelectIntoExec) dumpToOutfile() error {
 					!(s.enclosed && enclosure == s.FieldsEscapedBy) && !(!s.enclosed && escapeIsTerminator) {
 					binaryEncoding = s.binaryEscapeEncoding
 				}
-				s.lineBuf = append(s.lineBuf, s.escapeField(s.fieldBuf, enclosure, escapeLineTerminator, doubleEnclosure, binaryEncoding)...)
+				terminator := s.FieldsTerminatedBy
+				if j == len(cols)-1 {
+					terminator = s.LinesTerminatedBy
+				}
+				s.lineBuf = append(s.lineBuf, s.escapeField(s.fieldBuf, enclosure, terminator, escapeLineTerminator, doubleEnclosure, binaryEncoding)...)
 			} else {
 				s.lineBuf = append(s.lineBuf, s.fieldBuf...)
 			}

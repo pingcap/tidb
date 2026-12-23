@@ -26,3 +26,69 @@ show warnings;
 select id,hex(img),hex(sig),hex(fixed),hex(bits),hex(txt) from binary_target order by id;
 --remove_file load_data_binary_charset.csv
 drop table binary_source,binary_target;
+
+create table binary_delimiter (a blob, b varbinary(1));
+set character_set_client='gbk';
+select x'81','z' into outfile 'load_data_binary_charset.csv' fields terminated by x'5c81';
+load data local infile 'load_data_binary_charset.csv' into table binary_delimiter character set binary fields terminated by x'5c81';
+show warnings;
+select hex(a),hex(b) from binary_delimiter;
+--remove_file load_data_binary_charset.csv
+truncate table binary_delimiter;
+
+select 'z',x'81' into outfile 'load_data_binary_charset.csv' fields terminated by ',' lines terminated by x'5c81';
+load data local infile 'load_data_binary_charset.csv' into table binary_delimiter character set binary fields terminated by ',' lines terminated by x'5c81';
+show warnings;
+select hex(a),hex(b) from binary_delimiter;
+--remove_file load_data_binary_charset.csv
+truncate table binary_delimiter;
+
+set character_set_client='gb18030';
+select x'81','z' into outfile 'load_data_binary_charset.csv' fields terminated by x'5c81';
+load data local infile 'load_data_binary_charset.csv' into table binary_delimiter character set binary fields terminated by x'5c81';
+show warnings;
+select hex(a),hex(b) from binary_delimiter;
+--remove_file load_data_binary_charset.csv
+truncate table binary_delimiter;
+
+select 'z',x'81' into outfile 'load_data_binary_charset.csv' fields terminated by ',' lines terminated by x'5c81';
+load data local infile 'load_data_binary_charset.csv' into table binary_delimiter character set binary fields terminated by ',' lines terminated by x'5c81';
+show warnings;
+select hex(a),hex(b) from binary_delimiter;
+--remove_file load_data_binary_charset.csv
+set character_set_client='utf8mb4';
+truncate table binary_delimiter;
+
+# A noncolliding escape-prefixed separator must retain multibyte protection.
+set character_set_client='gbk';
+select x'815c6e','z' into outfile 'load_data_binary_charset.csv' fields terminated by x'5c21';
+load data local infile 'load_data_binary_charset.csv' into table binary_delimiter character set gbk fields terminated by x'5c21';
+show warnings;
+select hex(a),hex(b) from binary_delimiter;
+--remove_file load_data_binary_charset.csv
+truncate table binary_delimiter;
+
+set character_set_client='gb18030';
+select x'815c6e','z' into outfile 'load_data_binary_charset.csv' fields terminated by x'5c21';
+load data local infile 'load_data_binary_charset.csv' into table binary_delimiter character set gb18030 fields terminated by x'5c21';
+show warnings;
+select hex(a),hex(b) from binary_delimiter;
+--remove_file load_data_binary_charset.csv
+truncate table binary_delimiter;
+
+# A generated terminator can extend into the separator or the next field.
+set character_set_client='gbk';
+select x'81','z' into outfile 'load_data_binary_charset.csv' fields terminated by x'5c815c81';
+load data local infile 'load_data_binary_charset.csv' into table binary_delimiter character set binary fields terminated by x'5c815c81';
+show warnings;
+select hex(a),hex(b) from binary_delimiter;
+--remove_file load_data_binary_charset.csv
+truncate table binary_delimiter;
+
+select x'81','Z' into outfile 'load_data_binary_charset.csv' fields terminated by ',' lines terminated by x'5c812c5a';
+load data local infile 'load_data_binary_charset.csv' into table binary_delimiter character set binary fields terminated by ',' lines terminated by x'5c812c5a';
+show warnings;
+select hex(a),hex(b) from binary_delimiter;
+--remove_file load_data_binary_charset.csv
+set character_set_client='utf8mb4';
+drop table binary_delimiter;
