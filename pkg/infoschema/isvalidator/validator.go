@@ -107,30 +107,33 @@ func (v *validator) SetMembershipProvider(provider validatorapi.MembershipProvid
 	v.mux.Unlock()
 }
 
-func (v *validator) SyncMembershipLease(leaseID int64, currSchemaVer int64) {
-	if leaseID == 0 {
-		return
-	}
-	v.mux.Lock()
-	defer v.mux.Unlock()
-	if !v.isStarted {
-		return
-	}
-	if leaseID != v.lastSyncedLeaseID {
-		if currSchemaVer > v.restartSchemaVer {
-			v.restartSchemaVer = currSchemaVer
-		}
-		v.lastSyncedLeaseID = leaseID
-	}
+func (v *validator) Update(leaseGrantTS uint64, oldVer, currVer int64, change *transaction.RelatedSchemaChange) {
+	v.UpdateWithMembership(leaseGrantTS, oldVer, currVer, change, 0, false)
 }
 
-func (v *validator) Update(leaseGrantTS uint64, oldVer, currVer int64, change *transaction.RelatedSchemaChange) {
+func (v *validator) UpdateWithMembership(leaseGrantTS uint64, oldVer, currVer int64, change *transaction.RelatedSchemaChange, membershipLeaseID int64, restart bool) {
 	v.mux.Lock()
 	defer v.mux.Unlock()
+
+	if restart {
+		metrics.LoadSchemaCounter.WithLabelValues(metrics.SchemaValidatorRestart).Inc()
+		logutil.BgLogger().Info("the schema validator restarts", zap.Int64("currSchemaVer", currVer))
+		v.isStarted = true
+		if currVer > v.restartSchemaVer {
+			v.restartSchemaVer = currVer
+		}
+	}
 
 	if !v.isStarted {
 		logutil.BgLogger().Info("the schema validator stopped before updating")
 		return
+	}
+
+	if membershipLeaseID != 0 && membershipLeaseID != v.lastSyncedLeaseID {
+		if currVer > v.restartSchemaVer {
+			v.restartSchemaVer = currVer
+		}
+		v.lastSyncedLeaseID = membershipLeaseID
 	}
 
 	// Renew the lease.

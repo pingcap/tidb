@@ -161,9 +161,7 @@ func (s *Syncer) InitRequiredFields(
 	s.svrInfoSyncer = svrInfoSyncer
 	s.loader.initFields(autoidClient, sysExecutorFactory)
 	if svrInfoSyncer != nil {
-		if s.schemaValidator != nil {
-			s.schemaValidator.SetMembershipProvider(svrInfoSyncer)
-		}
+		s.schemaValidator.SetMembershipProvider(svrInfoSyncer)
 		// Optional wake-up hint so SyncLoop reloads promptly after server-info
 		// restarts instead of waiting for the next schemaLease/2 ticker.
 		svrInfoSyncer.SetReloadHint(func() {
@@ -181,9 +179,6 @@ func (s *Syncer) SetMinJobIDRefresher(minJobIDRefresher *systable.MinJobIDRefres
 }
 
 func (s *Syncer) refreshMDLCheckTableInfo(ctx context.Context) {
-	if s.sysSessionPool == nil || s.minJobIDRefresher == nil {
-		return
-	}
 	se, err := s.sysSessionPool.Get()
 
 	if err != nil {
@@ -211,9 +206,6 @@ func (s *Syncer) refreshMDLCheckTableInfo(ctx context.Context) {
 	s.mdlCheckTableInfo.mu.Lock()
 	defer s.mdlCheckTableInfo.mu.Unlock()
 
-	if domainSchemaVer < s.mdlCheckTableInfo.newestVer {
-		return
-	}
 	s.mdlCheckTableInfo.newestVer = domainSchemaVer
 	s.mdlCheckTableInfo.jobs = make(map[int64]*mdldef.JobMDL, len(rows))
 	for i := range rows {
@@ -372,7 +364,7 @@ func (s *Syncer) SyncLoop(ctx context.Context) {
 			case <-s.reloadHintCh:
 				err := s.reload(ctx, false)
 				if err != nil {
-					s.logger.Error("reload schema after server info restart failed", zap.Error(err))
+					s.logger.Warn("reload schema after server info restart failed", zap.Error(err))
 				}
 			case <-syncer.Done():
 				if s.handleSchemaSyncerDone(ctx) {
@@ -520,11 +512,13 @@ func (s *Syncer) reload(ctx context.Context, restartValidator bool) error {
 	if hitCache {
 		s.loader.preloadMaskingPolicies(is, startTime)
 	}
-	// When MDL is disabled, publish self schema version whenever our cached
-	// schema is ahead of what has been confirmed written to etcd—including on
-	// cache hits after a transient etcd failure or schema-syncer restart.
+	// Publish self schema version when a newer schema is loaded (preserving
+	// MemSyncer behavior in tests) and, when MDL is disabled, also retry on
+	// cache hits whenever our cached schema is ahead of what has been confirmed
+	// written to etcd (e.g. after a transient etcd error or schema-syncer restart).
 	currSchemaVer := is.SchemaMetaVersion()
-	if !vardef.IsMDLEnabled() && currSchemaVer > s.lastPublishedSchemaVer && s.schemaVerSyncer != nil {
+	needUpdateSelfVer := (!hitCache && oldSchemaVersion < currSchemaVer) || (!vardef.IsMDLEnabled() && currSchemaVer > s.lastPublishedSchemaVer)
+	if needUpdateSelfVer {
 		// Bound UpdateSelfVersion so an expired schema-version lease when MDL is
 		// disabled cannot stall reload indefinitely while holding s.m.
 		updateCtx, cancel := context.WithTimeout(ctx, etcd.KeyOpDefaultTimeout)
@@ -532,9 +526,9 @@ func (s *Syncer) reload(ctx context.Context, restartValidator bool) error {
 		cancel()
 		if err != nil {
 			s.logger.Info("update self version failed",
-				zap.Int64("lastPublishedSchemaVer", s.lastPublishedSchemaVer),
+				zap.Int64("oldSchemaVersion", oldSchemaVersion),
 				zap.Int64("neededSchemaVersion", currSchemaVer), zap.Error(err))
-		} else {
+		} else if !vardef.IsMDLEnabled() {
 			s.lastPublishedSchemaVer = currSchemaVer
 		}
 	}
@@ -576,16 +570,9 @@ func (s *Syncer) reload(ctx context.Context, restartValidator bool) error {
 				zap.Uint64("reload ts", currentTS))
 		}
 	}
-	// Advance the restart fence and sync the membership lease epoch before
-	// renewing the schema lease in Update, so no reload can publish a valid
-	// lease ahead of the fence.
-	if s.schemaValidator != nil {
-		if restartValidator {
-			s.schemaValidator.Restart(currSchemaVer)
-		}
-		s.schemaValidator.SyncMembershipLease(leaseBefore, currSchemaVer)
-		s.schemaValidator.Update(version, oldSchemaVersion, currSchemaVer, changes)
-	}
+	// Atomically handle optional restart, membership lease-epoch fencing, and
+	// schema lease renewal under a single validator lock acquisition.
+	s.schemaValidator.UpdateWithMembership(version, oldSchemaVersion, currSchemaVer, changes, leaseBefore, restartValidator)
 	s.postReload(oldSchemaVersion, is.SchemaMetaVersion(), changes)
 
 	return nil

@@ -1338,7 +1338,7 @@ func TestServerInfoLeaseValidityAndCallbacks(t *testing.T) {
 	require.NoError(t, delayedSyncer.NewSessionAndStoreServerInfo(ctx))
 	defer delayedSyncer.RevokeSession()
 	beforeRenew := time.Now()
-	renewed, alive := delayedSyncer.renewAndVerifyLease(ctx, delayedSyncer.CurrentLeaseID(), 5*time.Second)
+	renewed, alive := delayedSyncer.renewAndVerifyLease(ctx, delayedSyncer.currentLeaseID(), 5*time.Second)
 	afterRenew := time.Now()
 	require.True(t, renewed)
 	require.True(t, alive)
@@ -1355,7 +1355,7 @@ func TestServerInfoLeaseValidityAndCallbacks(t *testing.T) {
 	defer casSyncer.RevokeSession()
 	require.NoError(t, casSyncer.UpdateServerLabel(ctx, map[string]string{"zone": "a"}))
 	require.Equal(t, "a", casSyncer.GetLocalServerInfo().Labels["zone"])
-	staleLease := casSyncer.CurrentLeaseID()
+	staleLease := casSyncer.currentLeaseID()
 	newerLease, err := client.Grant(ctx, 30)
 	require.NoError(t, err)
 	_, err = client.Put(ctx, casSyncer.serverInfoPath, "{}", clientv3.WithLease(newerLease.ID))
@@ -1382,7 +1382,7 @@ func TestServerInfoLeaseValidityAndCallbacks(t *testing.T) {
 	}()
 
 	// Orphan the current lease to trigger ServerInfoSyncLoop recovery and reload hint.
-	oldLease := syncer.CurrentLeaseID()
+	oldLease := syncer.currentLeaseID()
 	syncer.currentSession().Orphan()
 	select {
 	case registeredBeforeHint := <-reloadHintCh:

@@ -21,8 +21,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ngaut/pools"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl/schemaver"
+	"github.com/pingcap/tidb/pkg/ddl/systable"
 	"github.com/pingcap/tidb/pkg/domain/serverinfo"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/infoschema/isvalidator"
@@ -34,6 +36,8 @@ import (
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
+	"github.com/pingcap/tidb/pkg/util"
+	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/oracle"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -66,6 +70,14 @@ func (s *priorityTestSchemaVerSyncer) Restart(ctx context.Context) error {
 	}
 	s.doneCh = make(chan struct{})
 	return nil
+}
+
+func newTestEmptyMDLSessionPool(t *testing.T) util.DestroyableSessionPool {
+	t.Helper()
+	se := &mdlTestSession{rows: &sqlexec.SimpleRecordSet{}}
+	pool := util.NewSessionPool(1, func() (pools.Resource, error) { return se, nil }, nil, nil, nil)
+	t.Cleanup(pool.Close)
+	return pool
 }
 
 func bumpTestTableSchemaVersion(t *testing.T, store kv.Storage, dbID, tblID int64) int64 {
@@ -147,7 +159,8 @@ func TestMDLMembershipExpiryAndRecoveryInterleavings(t *testing.T) {
 
 		validator := isvalidator.New(45 * time.Second)
 		cache := infoschema.NewCache(store, 16)
-		syncer := New(store, cache, 45*time.Second, nil, validator, nil)
+		syncer := New(store, cache, 45*time.Second, newTestEmptyMDLSessionPool(t), validator, nil)
+		syncer.SetMinJobIDRefresher(systable.NewMinJobIDRefresher(nil))
 		syncer.InitRequiredFields(
 			func() sessmgr.InfoSchemaCoordinator { return nil },
 			schemaVerSyncer,
@@ -256,7 +269,8 @@ func TestMDLMembershipExpiryAndRecoveryInterleavings(t *testing.T) {
 
 		validator := isvalidator.New(45 * time.Second)
 		cache := infoschema.NewCache(store, 16)
-		syncer := New(store, cache, 45*time.Second, nil, validator, nil)
+		syncer := New(store, cache, 45*time.Second, newTestEmptyMDLSessionPool(t), validator, nil)
+		syncer.SetMinJobIDRefresher(systable.NewMinJobIDRefresher(nil))
 		syncer.InitRequiredFields(
 			func() sessmgr.InfoSchemaCoordinator { return nil },
 			schemaVerSyncer,
@@ -355,7 +369,8 @@ func TestMDLMembershipExpiryAndRecoveryInterleavings(t *testing.T) {
 
 		validator := isvalidator.New(45 * time.Second)
 		cache := infoschema.NewCache(store, 16)
-		syncer := New(store, cache, 45*time.Second, nil, validator, nil)
+		syncer := New(store, cache, 45*time.Second, newTestEmptyMDLSessionPool(t), validator, nil)
+		syncer.SetMinJobIDRefresher(systable.NewMinJobIDRefresher(nil))
 		syncer.InitRequiredFields(
 			func() sessmgr.InfoSchemaCoordinator { return nil },
 			schemaVerSyncer,
@@ -429,7 +444,8 @@ func TestMDLMembershipExpiryAndRecoveryInterleavings(t *testing.T) {
 
 		validator := isvalidator.New(45 * time.Second)
 		cache := infoschema.NewCache(store, 16)
-		syncer := New(store, cache, 45*time.Second, nil, validator, nil)
+		syncer := New(store, cache, 45*time.Second, newTestEmptyMDLSessionPool(t), validator, nil)
+		syncer.SetMinJobIDRefresher(systable.NewMinJobIDRefresher(nil))
 		syncer.InitRequiredFields(
 			func() sessmgr.InfoSchemaCoordinator { return nil },
 			schemaVerSyncer,

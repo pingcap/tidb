@@ -286,8 +286,7 @@ func TestValidatorMDLMembershipAndLeaseExpiry(t *testing.T) {
 	v.SetMembershipProvider(membership)
 
 	grantTS := oracle.GoTimeToTS(now)
-	v.SyncMembershipLease(1001, 71)
-	v.Update(grantTS, 0, 71, &transaction.RelatedSchemaChange{PhyTblIDS: []int64{1}, ActionTypes: []uint64{1}})
+	v.UpdateWithMembership(grantTS, 0, 71, &transaction.RelatedSchemaChange{PhyTblIDS: []int64{1}, ActionTypes: []uint64{1}}, 1001, false)
 	v.Update(grantTS, 71, 79, &transaction.RelatedSchemaChange{PhyTblIDS: []int64{10}, ActionTypes: []uint64{1}})
 
 	// Valid synced membership + valid schema lease allows MDL old-schema commit.
@@ -307,7 +306,8 @@ func TestValidatorMDLMembershipAndLeaseExpiry(t *testing.T) {
 	require.Equal(t, validatorapi.ResultUnknown, res)
 
 	// Syncing L2 at v79 advances restartSchemaVer to 79 and accepts v79 while rejecting v71.
-	v.SyncMembershipLease(1002, 79)
+	v.Reset()
+	v.UpdateWithMembership(grantTS, 79, 79, nil, 1002, false)
 	// Full-load Reset() must preserve lastSyncedLeaseID and restartSchemaVer.
 	v.Reset()
 	v.Update(grantTS, 79, 79, nil)

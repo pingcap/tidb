@@ -46,6 +46,10 @@ type Validator interface {
 	// Add the changed table IDs to the new schema information,
 	// which is produced when the oldSchemaVer is updated to the newSchemaVer.
 	Update(leaseGrantTime uint64, oldSchemaVer, newSchemaVer int64, change *transaction.RelatedSchemaChange)
+	// UpdateWithMembership atomically performs an optional restart, syncs the
+	// membershipLeaseID epoch (monotonically advancing the restart fence on lease
+	// change), and renews the schema lease under a single lock acquisition.
+	UpdateWithMembership(leaseGrantTime uint64, oldSchemaVer, newSchemaVer int64, change *transaction.RelatedSchemaChange, membershipLeaseID int64, restart bool)
 	// Check is it valid for a transaction to use schemaVer and related tables, at timestamp txnTS.
 	Check(txnTS uint64, schemaVer int64, relatedPhysicalTableIDs []int64, needCheckSchema bool) (*transaction.RelatedSchemaChange, Result)
 	// Stop stops checking the valid of transaction.
@@ -61,8 +65,4 @@ type Validator interface {
 	IsLeaseExpired() bool
 	// SetMembershipProvider attaches the MDL membership lease provider (/tidb/server/info).
 	SetMembershipProvider(provider MembershipProvider)
-	// SyncMembershipLease records that a schema reload started after leaseID was
-	// registered has completed at currSchemaVer, monotonically advancing the
-	// restart schema fence whenever the membership lease epoch changes.
-	SyncMembershipLease(leaseID int64, currSchemaVer int64)
 }

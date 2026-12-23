@@ -365,13 +365,7 @@ func (s *Syncer) Done() <-chan struct{} {
 	if s.etcdCli == nil {
 		return make(chan struct{}, 1)
 	}
-	session := s.currentSession()
-	if session == nil {
-		ch := make(chan struct{})
-		close(ch)
-		return ch
-	}
-	return session.Done()
+	return s.currentSession().Done()
 }
 
 // Restart the info syncer with new session leaseID and store server info to etcd again.
@@ -478,8 +472,7 @@ func (s *Syncer) setSession(session *concurrency.Session) {
 	s.leaseMu.Unlock()
 }
 
-// CurrentLeaseID returns the currently confirmed active server-info lease ID, or 0 if invalid.
-func (s *Syncer) CurrentLeaseID() clientv3.LeaseID {
+func (s *Syncer) currentLeaseID() clientv3.LeaseID {
 	s.leaseMu.RLock()
 	id := s.leaseID
 	s.leaseMu.RUnlock()
@@ -509,19 +502,12 @@ func (s *Syncer) CurrentMembership() (leaseID int64, validUntil time.Time, enfor
 }
 
 func leaseValidDeadline(reqStart time.Time, ttl time.Duration) time.Time {
-	if ttl <= 0 {
-		return time.Time{}
-	}
 	// Fail closed before etcd can expire the server-side lease, covering bounded
 	// clock-rate drift. Because reqStart is captured before the RPC leaves TiDB,
 	// arbitrarily delayed responses can never extend validity past server expiry.
 	// Etcd renews every TTL/3, so reserving TTL/6 (15s for the 90s default)
 	// leaves TTL/2 headroom for healthy renewals.
-	margin := ttl / 6
-	if margin <= 0 {
-		margin = time.Millisecond
-	}
-	return reqStart.Add(ttl - margin)
+	return reqStart.Add(ttl - ttl/6)
 }
 
 func (s *Syncer) startLeaseWatch(ctx context.Context, session *concurrency.Session, grantStart time.Time) {
@@ -559,7 +545,7 @@ func (s *Syncer) startLeaseWatch(ctx context.Context, session *concurrency.Sessi
 			case <-timer.C:
 				renewed, alive := s.renewAndVerifyLease(watchCtx, leaseID, renewInterval)
 				if !alive {
-					if s.CurrentLeaseID() == leaseID {
+					if s.currentLeaseID() == leaseID {
 						s.handleLeaseLost(leaseID)
 						session.Orphan()
 					}
@@ -669,9 +655,7 @@ func (s *Syncer) ServerInfoSyncLoop(ctx context.Context, store tidbkv.Storage, e
 		default:
 			select {
 			case <-ticker.C:
-				if s.reporter != nil {
-					s.reporter.ReportMinStartTS(store, s.currentSession())
-				}
+				s.reporter.ReportMinStartTS(store, s.currentSession())
 			case <-s.Done():
 				if s.handleSessionDone(ctx, exitCh) {
 					return
@@ -692,7 +676,7 @@ func (s *Syncer) handleSessionDone(ctx context.Context, exitCh <-chan struct{}) 
 	logutil.BgLogger().Info("server info syncer need to restart")
 	if err := s.Restart(ctx); err != nil {
 		logutil.BgLogger().Error("server info syncer restart failed", zap.Error(err))
-		return false
+		return ctx.Err() != nil
 	}
 	logutil.BgLogger().Info("server info syncer restarted")
 	s.triggerReloadHint()
