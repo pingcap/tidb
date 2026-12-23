@@ -18,7 +18,6 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"path"
@@ -46,7 +45,6 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor"
 	"github.com/pingcap/tidb/pkg/dxf/importinto"
 	"github.com/pingcap/tidb/pkg/dxf/importinto/taskkey"
-	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/executor/importer"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/ingestor/ingestctrl"
@@ -811,77 +809,6 @@ func (s *mockGCSSuite) TestBinaryCharset() {
 			s.tk.MustQuery("SELECT HEX(img), HEX(sig), HEX(fixed), HEX(bits), HEX(txt) FROM t").
 				Check(testkit.Rows(tc.expected))
 		})
-	}
-}
-
-func (s *mockGCSSuite) TestOutfileBinaryCharset() {
-	s.prepareAndUseDB("outfile_binary_charset")
-	defer s.tk.MustExec("DROP DATABASE outfile_binary_charset")
-	s.tk.Session().SetValue(executor.LoadDataReaderBuilderKey, executor.LoadDataReaderBuilder{
-		Build: func(fileName string) (io.ReadCloser, error) { return os.Open(fileName) },
-		Wg:    &sync.WaitGroup{},
-	})
-	defer s.tk.Session().ClearValue(executor.LoadDataReaderBuilderKey)
-	const createTable = `CREATE TABLE %s (
-		id INT PRIMARY KEY, img BLOB, sig VARBINARY(32), fixed BINARY(32),
-		bits BIT(16), txt VARCHAR(32) CHARACTER SET %s)`
-
-	for _, tc := range []struct {
-		charset, textHex, utf8Hex string
-	}{
-		// TiDB's latin1 text encoding is a legacy UTF-8 passthrough. Use ASCII
-		// text here while still exporting non-ASCII binary values below.
-		{"latin1", "63616665", "63616665"},
-		{"gbk", "D6D0CEC4", "E4B8ADE69687"},
-		{"gb18030", "D6D0CEC48139EE39", "E4B8ADE69687E39080"},
-	} {
-		for _, format := range []struct {
-			name, fields, options string
-		}{
-			{"tsv", "", `fields_terminated_by='\t', fields_enclosed_by=''`},
-			{"csv", `FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '"'`, `fields_terminated_by=',', fields_enclosed_by='"'`},
-		} {
-			s.Run(tc.charset+"/"+format.name, func() {
-				s.tk.MustExec(fmt.Sprintf(createTable, "src", tc.charset))
-				defer s.tk.MustExec("DROP TABLE src, load_target, import_target")
-				s.tk.MustExec(fmt.Sprintf(createTable, "load_target", "utf8mb4"))
-				s.tk.MustExec("CREATE TABLE import_target LIKE load_target")
-				// Includes invalid charset bytes, delimiters, control bytes, quotes,
-				// literal NULL markers, and a multibyte character ending in backslash.
-				for i, rawHex := range []string{"FFD8FFE0A94A8FE5CCB100090A0D1A2C22275C", "5C4E", "815C6EFF810081815C81308130", ""} {
-					s.tk.MustExec(fmt.Sprintf(`INSERT INTO src VALUES
-						(%d, x'%s', x'%s', x'%s', b'1111111111111110', CONVERT(x'%s' USING %s))`,
-						i+1, rawHex, rawHex, rawHex, tc.textHex, tc.charset))
-				}
-				s.tk.MustExec("UPDATE src SET bits=0,txt='' WHERE id=4")
-				s.tk.MustExec("INSERT INTO src VALUES (5,NULL,NULL,NULL,NULL,NULL)")
-				s.tk.MustQuery("SELECT HEX(CONVERT(txt USING utf8mb4)) FROM src WHERE id=1").Check(testkit.Rows(tc.utf8Hex))
-				selectValues := "SELECT id, HEX(img), HEX(sig), HEX(fixed), HEX(bits), HEX(CONVERT(txt USING utf8mb4)) FROM "
-				expected := s.tk.MustQuery(selectValues + "src ORDER BY id").Rows()
-				fileName := path.Join(s.T().TempDir(), "roundtrip.csv")
-				// Reorder the exported fields to exercise source-order column mappings.
-				// Convert textual values from TiDB's internal UTF-8 into the source charset.
-				s.tk.MustExec(fmt.Sprintf("SET character_set_client='%s'", tc.charset))
-				s.tk.MustExec(fmt.Sprintf(`SELECT CONVERT(txt USING binary),bits,fixed,sig,img,id FROM src ORDER BY id
-					INTO OUTFILE '%s' %s`, fileName, format.fields))
-				s.tk.MustExec("SET character_set_client='utf8mb4'")
-				fileInfo, err := os.Stat(fileName)
-				require.NoError(s.T(), err)
-				require.Positive(s.T(), fileInfo.Size())
-				s.Run("load_data", func() {
-					s.tk.MustExec(fmt.Sprintf(`LOAD DATA LOCAL INFILE '%s' INTO TABLE load_target
-						CHARACTER SET %s %s (@text,bits,fixed,sig,img,id) SET txt=@text`,
-						fileName, tc.charset, format.fields))
-					require.Empty(s.T(), s.tk.Session().GetSessionVars().StmtCtx.GetWarnings())
-					require.Equal(s.T(), expected, s.tk.MustQuery(selectValues+"load_target ORDER BY id").Rows())
-				})
-				s.Run("import_into", func() {
-					s.tk.MustQuery(fmt.Sprintf(`IMPORT INTO import_target (@text,bits,fixed,sig,img,id) SET txt=@text
-						FROM '%s' WITH character_set='%s', lines_terminated_by='\n', %s`, fileName, tc.charset, format.options))
-					require.Equal(s.T(), expected, s.tk.MustQuery(selectValues+"import_target ORDER BY id").Rows())
-				})
-			})
-		}
 	}
 }
 

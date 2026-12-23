@@ -108,4 +108,3 @@ check_contains 'ÏÐ: 2'
 check_contains 'data: ¡¢£¤'
 
 bash "$CUR/binary.sh"
-bash "$CUR/outfile.sh"
