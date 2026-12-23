@@ -79,7 +79,7 @@ fn into_normal_form_items(on_expr: Expression, func_name: &str) -> Vec<Expressio
         match on_expr {
             Expression::ScalarFunction(function) if function.func_name.lowercase() == func_name => {
                 // The stack visits children in Go's left-to-right order.
-                pending.extend(function.args.into_iter().rev());
+                pending.extend(function.into_inner().args.into_iter().rev());
             }
             leaf => items.push(leaf),
         }
@@ -207,7 +207,7 @@ fn hash_code_of(expr: &Expression) -> Vec<u8> {
 /// `(a AND b) OR (a AND c)` yields `([a], b OR c)`. When a disjunct consists
 /// only of lifted conjuncts the whole DNF is implied by them, so the remainder
 /// is `None` and the caller deletes the original condition.
-fn extract_filters_from_dnf(dnf_func: &ScalarFunction) -> (Vec<Expression>, Option<Expression>) {
+fn extract_filters_from_dnf(dnf_func: &crate::expression::SharedScalarFunction) -> (Vec<Expression>, Option<Expression>) {
     let dnf_items = flatten_dnf_conditions(dnf_func);
     let mut code_map: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
     let mut hashcode_to_expr: BTreeMap<Vec<u8>, Expression> = BTreeMap::new();

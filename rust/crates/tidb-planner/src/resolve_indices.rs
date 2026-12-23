@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 
 use tidb_expression_aggregation::{AggFuncDesc, ByItems};
 use tidb_expr::column::Column;
-use tidb_expr::expression::{Expression, ScalarFunction};
+use tidb_expr::expression::Expression;
 use tidb_expr::schema::{merge_schema, Schema};
 use tidb_expr::simple_expr::resolve_indices_in_place;
 use tidb_disjointset::SimpleIntSet;
@@ -158,7 +158,7 @@ fn bind_inline_projection(base: &mut BasePhysicalPlan) -> Result<(), PlanError> 
 }
 
 fn bind_equalities(
-    conditions: &mut [ScalarFunction],
+    conditions: &mut [tidb_expr::expression::SharedScalarFunction],
     left_keys: &mut Vec<Column>,
     right_keys: &mut Vec<Column>,
     left: &Schema,

@@ -1649,7 +1649,7 @@ pub fn is_shard_column(column: &Column) -> bool {
 /// its CNF list, an EQ or IN item alone, and any other item kept; an error
 /// in any item keeps the whole condition.
 fn add_expr_prefix4_dnf_cond(
-    condition: &tidb_expr::scalar_function::ScalarFunction,
+    condition: &tidb_expr::expression::SharedScalarFunction,
     idx_cols: &[Column],
     regard_null_as_point: bool,
 ) -> Vec<Expression> {

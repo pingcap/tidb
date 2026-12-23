@@ -36,7 +36,7 @@ use tidb_expr::constant::Constant;
 use tidb_expr::expr_util::normal_form::{expr_from_schema, split_cnf_items};
 use tidb_expr::expr_util::predicates::is_mutable_effects_expr;
 use tidb_expr::expr_util::substitute::{SubstituteOptions, column_substitute};
-use tidb_expr::expression::{Expression, ScalarFunction};
+use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{compose_cnf_condition, extract_columns};
 
@@ -257,7 +257,7 @@ fn build_join_equality(
     ctx: &RuleContext<'_>,
     left: Column,
     right: Column,
-) -> Result<ScalarFunction, PlanError> {
+) -> Result<tidb_expr::expression::SharedScalarFunction, PlanError> {
     let expression = ctx
         .builder
         .new_function(
@@ -482,7 +482,7 @@ fn adjust_key_form(
         }
         if keep_as_other {
             join.other_conditions
-                .push(Expression::ScalarFunction(equality));
+                .push(Expression::ScalarFunction(equality.into()));
         } else if is_na {
             join.na_eq_conditions.push(equality);
         } else {

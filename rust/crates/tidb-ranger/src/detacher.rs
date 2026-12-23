@@ -2940,7 +2940,7 @@ pub fn need_add_column4_in_cond(
         return false;
     }
     let virtual_function = match cols[0].virtual_expr.as_deref() {
-        Some(Expression::ScalarFunction(inner)) => Some(inner),
+        Some(Expression::ScalarFunction(inner)) => Some(&**inner),
         _ => None,
     };
     let fields = extract_columns_from_expr(virtual_function);

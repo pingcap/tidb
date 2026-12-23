@@ -74,7 +74,7 @@ impl SubstituteSource {
     #[must_use]
     pub fn matches(&self, sf: &ScalarFunction) -> bool {
         let built: std::collections::HashSet<i64> = crate::simple_expr::extract_columns(
-            &Expression::ScalarFunction(sf.clone()),
+            &Expression::ScalarFunction(sf.clone().into()),
         )
         .iter()
         .map(|col| col.unique_id)

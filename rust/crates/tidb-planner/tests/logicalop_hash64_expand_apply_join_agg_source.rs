@@ -238,7 +238,7 @@ fn join_hash64_equals_tracks_join_type_condition_order_and_other_conditions() {
                  has_equal: bool,
                  others: Vec<Expression>| {
         let equal_conditions = if has_equal {
-            vec![eq(column(equal_lhs, 0), column(equal_rhs, 1))]
+            vec![eq(column(equal_lhs, 0), column(equal_rhs, 1)).into()]
         } else {
             Vec::new()
         };
@@ -274,7 +274,7 @@ fn join_hash64_equals_tracks_join_type_condition_order_and_other_conditions() {
         1,
         2,
         false,
-        vec![Expression::ScalarFunction(eq(column(1, 0), column(2, 1)))],
+        vec![Expression::ScalarFunction(eq(column(1, 0), column(2, 1)).into())],
     );
     assert_ne!(p1.hash64(None), p2.hash64(None));
     assert!(!p1.equals(None, &p2, None));

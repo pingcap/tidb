@@ -601,9 +601,9 @@ pub struct PhysicalHashJoin {
     /// Go `PhysicalHashJoin.EqualConditions`, retained as expressions in
     /// addition to the derived hash keys because Apply evaluates them against
     /// the merged child schema.
-    pub equal_conditions: Vec<tidb_expr::scalar_function::ScalarFunction>,
+    pub equal_conditions: Vec<tidb_expr::expression::SharedScalarFunction>,
     /// Go `PhysicalHashJoin.NAEqualConditions`.
-    pub na_equal_conditions: Vec<tidb_expr::scalar_function::ScalarFunction>,
+    pub na_equal_conditions: Vec<tidb_expr::expression::SharedScalarFunction>,
     /// Go `BasePhysicalJoin.LeftConditions`.
     pub left_conditions: Vec<tidb_expr::expression::Expression>,
     /// Go `BasePhysicalJoin.RightConditions`.
@@ -1014,7 +1014,7 @@ pub struct PhysicalIndexJoin {
     pub inner_hash_keys: Vec<tidb_expr::column::Column>,
     /// Go's static-enumeration `EqualConditions`; consumed and cleared by
     /// `completePhysicalIndexJoin` after the inner task returns feedback.
-    pub equal_conditions: Vec<tidb_expr::scalar_function::ScalarFunction>,
+    pub equal_conditions: Vec<tidb_expr::expression::SharedScalarFunction>,
     /// The current mutable ranges owned by the index join.
     pub ranges: tidb_ranger::types::Ranges,
     /// Go `PhysicalIndexJoin.KeyOff2IdxOff`.
@@ -6781,7 +6781,7 @@ fn visit_physical_correlated_columns_mut(
     }
 
     fn scalar_functions(
-        values: &mut [tidb_expr::scalar_function::ScalarFunction],
+        values: &mut [tidb_expr::expression::SharedScalarFunction],
         visitor: &mut impl FnMut(&mut CorrelatedColumn),
     ) {
         for function in values {

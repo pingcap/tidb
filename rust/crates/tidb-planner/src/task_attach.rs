@@ -3243,8 +3243,8 @@ mod attach_tests {
             inner_join_keys: inner_keys.clone(),
             is_null_eq: vec![false, false],
             equal_conditions: vec![
-                equality(&outer_keys[0], &inner_keys[0]),
-                equality(&outer_keys[1], &inner_keys[1]),
+                equality(&outer_keys[0], &inner_keys[0]).into(),
+                equality(&outer_keys[1], &inner_keys[1]).into(),
             ],
             // A plain `PhysicalIndexJoin`, not an `IndexHashJoin` -- proving
             // Go's `extractOtherEQ=true` (`task.go:158,178`) applies to both.
@@ -3351,7 +3351,7 @@ mod attach_tests {
             outer_join_keys: outer_keys.clone(),
             inner_join_keys: inner_keys.clone(),
             is_null_eq: vec![false],
-            equal_conditions: vec![equality_against_constant],
+            equal_conditions: vec![equality_against_constant.into()],
             ..tidb_planner_core_operator_physicalop::PhysicalIndexJoin::default()
         };
 

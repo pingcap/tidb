@@ -1196,7 +1196,7 @@ mod tests {
                 "eq",
                 FieldType::new(FieldTypeCode::Tiny),
                 vec![Expression::Column(column(l)), Expression::Column(column(r))],
-            ).unwrap().into_scalar_function().unwrap());
+            ).unwrap().into_scalar_function().unwrap().into());
         }
         join.base.set_children(vec![left, right]);
         LogicalPlan::Join(Box::new(join))

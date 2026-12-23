@@ -434,14 +434,14 @@ fn convert_readonly_var_to_const(
         Some(Expression::Constant(arg0)) if arg0.deferred_expr.is_none() => {
             String::from_utf8_lossy(arg0.value.go_bytes()).into_owned()
         }
-        _ => return Expression::ScalarFunction(get_var),
+        _ => return Expression::ScalarFunction(get_var.into()),
     };
     let Some(eval_ctx) = ctx.columns().filter(|eval_ctx| eval_ctx.is_readonly_user_var(&var_name))
     else {
-        return Expression::ScalarFunction(get_var);
+        return Expression::ScalarFunction(get_var.into());
     };
     let ret_type = get_var.ret_type.clone();
-    let get_var = Expression::ScalarFunction(get_var);
+    let get_var = Expression::ScalarFunction(get_var.into());
     let Ok(mut v) = ctx.eval_constant(&get_var) else {
         return get_var;
     };

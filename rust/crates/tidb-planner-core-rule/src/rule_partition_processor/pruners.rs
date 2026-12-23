@@ -1229,7 +1229,7 @@ mod tests {
                 "isnull",
                 tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
                 vec![tidb_expr::expression::Expression::Column(column.clone())],
-            ).unwrap().into_scalar_function().unwrap(),
+            ).unwrap().into_scalar_function().unwrap().into(),
         )
     }
 
@@ -1240,7 +1240,7 @@ mod tests {
                 name,
                 tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
                 args,
-            ).unwrap().into_scalar_function().unwrap(),
+            ).unwrap().into_scalar_function().unwrap().into(),
         )
     }
 
@@ -2327,7 +2327,7 @@ where
                     .collation
                     .set_charset_and_collation(column_type.charset_name(), column_type.collation_name());
             }
-            let function = tidb_expr::expression::Expression::ScalarFunction(function);
+            let function = tidb_expr::expression::Expression::ScalarFunction(function.into());
             match tidb_expr::eval_expression_once(&function, self.ctx) {
                 Ok(Datum::Null) => {
                     is_null = true;

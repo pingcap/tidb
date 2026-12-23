@@ -269,7 +269,7 @@ fn a_join_reproduces_gos_equal_cond_out_cnt() {
         base(&allocator, "Join", Some(schema_of(&[1, 11]))),
         LogicalJoinType::Inner,
     );
-    join.equal_conditions = vec![eq_condition(1, 11)];
+    join.equal_conditions = vec![eq_condition(1, 11).into()];
     let mut join = LogicalPlan::Join(Box::new(join));
     join.set_children(vec![left, right]);
 
@@ -295,7 +295,7 @@ fn an_anti_semi_converted_from_an_outer_join_keeps_the_outer_joins_estimate() {
         LogicalJoinType::AntiSemi,
     );
     join.preserved_side_unscaled = true;
-    join.equal_conditions = vec![eq_condition(1, 11)];
+    join.equal_conditions = vec![eq_condition(1, 11).into()];
     let mut join = LogicalPlan::Join(Box::new(join));
     join.set_children(vec![left, right]);
 
@@ -330,7 +330,7 @@ fn a_join_uses_the_session_group_ndv_skew_ratio() {
             base(&allocator, "Join", Some(schema_of(&[1, 2, 11, 12]))),
             LogicalJoinType::Inner,
         );
-        join.equal_conditions = vec![eq_condition(1, 11), eq_condition(2, 12)];
+        join.equal_conditions = vec![eq_condition(1, 11).into(), eq_condition(2, 12).into()];
         let mut plan = LogicalPlan::Join(Box::new(join));
         plan.set_children(vec![left, right]);
         derive_with_group_ndv_skew_ratio(&mut plan, ratio, &allocator)
@@ -389,7 +389,7 @@ fn a_multi_column_projection_uses_the_session_group_ndv_skew_ratio() {
         );
         let projection = LogicalProjection::new(
             base(&allocator, "Projection", Some(schema_of(&[100]))),
-            vec![Expression::ScalarFunction(eq_condition(1, 2))],
+            vec![Expression::ScalarFunction(eq_condition(1, 2).into())],
         );
         let mut plan = LogicalPlan::Projection(Box::new(projection));
         plan.set_children(vec![source]);
@@ -435,7 +435,7 @@ fn a_lateral_apply_estimates_explicit_keys_like_a_full_join() {
         LogicalJoinType::Inner,
     );
     apply.is_lateral = true;
-    apply.join.equal_conditions = vec![eq_condition(1, 11)];
+    apply.join.equal_conditions = vec![eq_condition(1, 11).into()];
     let mut plan = LogicalPlan::Apply(Box::new(apply));
     plan.set_children(vec![left, right]);
 
@@ -455,7 +455,7 @@ fn a_semi_join_takes_the_left_count_under_the_selection_factor() {
         base(&allocator, "Join", Some(schema_of(&[1]))),
         LogicalJoinType::Semi,
     );
-    join.equal_conditions = vec![eq_condition(1, 11)];
+    join.equal_conditions = vec![eq_condition(1, 11).into()];
     let mut join = LogicalPlan::Join(Box::new(join));
     join.set_children(vec![left, right]);
 
@@ -552,7 +552,7 @@ fn a_pushed_equality_charges_gos_pseudo_rate() {
             };
             info
         })];
-    op.pushed_down_conds = vec![Expression::ScalarFunction(eq_condition_to_constant(1, 7))].into();
+    op.pushed_down_conds = vec![Expression::ScalarFunction(eq_condition_to_constant(1, 7).into())].into();
     attach_pseudo_collection(op);
 
     let (stats, _) = derive(&mut source).expect("an unanalyzed equality derives");
@@ -583,8 +583,8 @@ fn two_pseudo_bounds_form_one_column_range() {
             info
         })];
     op.pushed_down_conds = vec![
-        Expression::ScalarFunction(comparison_condition_to_constant("ge", 1, 1)),
-        Expression::ScalarFunction(comparison_condition_to_constant("le", 1, 3)),
+        Expression::ScalarFunction(comparison_condition_to_constant("ge", 1, 1).into()),
+        Expression::ScalarFunction(comparison_condition_to_constant("le", 1, 3).into()),
     ].into();
     attach_pseudo_collection(op);
 
@@ -645,8 +645,8 @@ fn pseudo_column_range_quota_changes_statistics_cover() {
                 info
             })];
         op.pushed_down_conds = vec![
-            Expression::ScalarFunction(comparison_condition_to_constant("ge", 1, 1)),
-            Expression::ScalarFunction(comparison_condition_to_constant("le", 1, 3)),
+            Expression::ScalarFunction(comparison_condition_to_constant("ge", 1, 1).into()),
+            Expression::ScalarFunction(comparison_condition_to_constant("le", 1, 3).into()),
         ].into();
         attach_pseudo_collection(op);
         let mut context = crate::rule::rule_tests::test_context(&allocator);
@@ -696,8 +696,8 @@ fn partial_dnf_index_range_preserves_logical_statistics_cover() {
             "and",
             FieldType::new(FieldTypeCode::Long),
             vec![
-                Expression::ScalarFunction(eq_condition_to_constant(1, value)),
-                Expression::ScalarFunction(eq_condition(2, 1)),
+                Expression::ScalarFunction(eq_condition_to_constant(1, value).into()),
+                Expression::ScalarFunction(eq_condition(2, 1).into()),
             ],
         ).unwrap()
     };
@@ -756,7 +756,7 @@ fn deriving_a_data_source_fills_each_index_path_row_count_from_its_collection() 
         ..tidb_model::IndexInfo::default()
     })]);
     op.all_possible_access_paths = vec![tidb_planner_util::path::AccessPath::index_path(op.table_indices()[0].clone())];
-    op.pushed_down_conds = vec![Expression::ScalarFunction(eq_condition_to_constant(1, 7))].into();
+    op.pushed_down_conds = vec![Expression::ScalarFunction(eq_condition_to_constant(1, 7).into())].into();
     op.all_possible_access_paths[0].row_estimate = Some(tidb_stats::default_row_est(1.0));
     attach_pseudo_collection(op);
     let context = crate::rule::rule_tests::test_context(&allocator);
@@ -826,7 +826,7 @@ fn deriving_an_index_path_records_the_index_in_the_used_stats_ledger() {
         op.all_possible_access_paths = vec![tidb_planner_util::path::AccessPath::index_path(op.table_indices()[0].clone())];
         op.pushed_down_conds = conditions
             .into_iter()
-            .map(Expression::ScalarFunction)
+            .map(Expression::from)
             .collect();
         attach_pseudo_collection(op);
         let recorder = Recorder::default();

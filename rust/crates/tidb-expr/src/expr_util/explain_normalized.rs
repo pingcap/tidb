@@ -197,11 +197,11 @@ pub fn sorted_explain_expression_list_ignore_inlist(exprs: &[Expression]) -> Str
 /// Go `SortedExplainNormalizedScalarFuncList` (`explain.go:271`): the same for
 /// a list already known to hold scalar functions.
 #[must_use]
-pub fn sorted_explain_normalized_scalar_func_list(exprs: &[ScalarFunction]) -> String {
+pub fn sorted_explain_normalized_scalar_func_list(exprs: &[crate::expression::SharedScalarFunction]) -> String {
     sorted_joined(
         exprs
             .iter()
-            .map(scalar_func_explain_normalized_info)
+            .map(|function| scalar_func_explain_normalized_info(function))
             .collect(),
     )
 }

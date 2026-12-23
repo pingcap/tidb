@@ -1809,7 +1809,7 @@ fn topn_push_down_leaves_a_join_alone() {
 /// `col(left) = col(right)` as the ScalarFunction shape `EqualConditions` keeps.
 fn eq_scalar(left: i64, right: i64) -> ScalarFunction {
     match eq_cols(left, right) {
-        Expression::ScalarFunction(sf) => sf,
+        Expression::ScalarFunction(sf) => sf.into_inner(),
         _ => unreachable!("eq_cols builds a scalar function"),
     }
 }
@@ -1841,7 +1841,7 @@ fn topn_push_down_enters_a_left_join_whose_inner_side_is_unique() {
         LogicalPlan::Join(op) => op,
         _ => unreachable!(),
     };
-    join_ref.equal_conditions.push(eq_scalar(1, 2));
+    join_ref.equal_conditions.push(eq_scalar(1, 2).into());
     let mut topn = LogicalPlan::Limit(Box::new(LogicalLimit::new(
         base(&allocator, "Limit", Some(schema_of(&[1, 2]))),
         0,
@@ -1899,7 +1899,7 @@ fn topn_push_down_keeps_the_limit_above_a_left_join_with_a_wide_inner_side() {
         LogicalPlan::Join(op) => op,
         _ => unreachable!(),
     };
-    join_ref.equal_conditions.push(eq_scalar(1, 2));
+    join_ref.equal_conditions.push(eq_scalar(1, 2).into());
     let mut limit = LogicalPlan::Limit(Box::new(LogicalLimit::new(
         base(&allocator, "Limit", Some(schema_of(&[1, 2]))),
         3,

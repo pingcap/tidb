@@ -2982,7 +2982,7 @@ fn native_probe_stage_next_close_and_error_source() {
                                             FieldType::new(FieldTypeCode::LongLong),
                                         ),
                                     )],
-                                ).unwrap().into_scalar_function().unwrap(),
+                                ).unwrap().into_scalar_function().unwrap().into(),
                             )],
                             true,
                         );

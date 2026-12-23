@@ -163,8 +163,8 @@ fn join(kind: &str, other_conditions: usize) -> PhysicalPlan {
         "hash" => PhysicalPlan::HashJoin(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalHashJoin {
             base: node(1, "HashJoin", children.clone()),
             inner_child_idx: 1,
-            equal_conditions: vec![eq()],
-            na_equal_conditions: vec![eq(), eq()],
+            equal_conditions: vec![eq().into()],
+            na_equal_conditions: vec![eq().into(), eq().into()],
             left_conditions: conditions(2),
             right_conditions: conditions(3),
             other_conditions: conditions(other_conditions),

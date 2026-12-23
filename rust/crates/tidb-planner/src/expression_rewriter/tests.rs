@@ -243,7 +243,7 @@ fn correlated_inner(f: &Fixture) -> LogicalPlan {
     ).unwrap().into_scalar_function().unwrap();
     let mut plan = LogicalPlan::Selection(Box::new(LogicalSelection::new(
         base,
-        vec![Expression::ScalarFunction(cond)],
+        vec![Expression::ScalarFunction(cond.into())],
     )));
     plan.set_children(vec![f.inner()]);
     plan

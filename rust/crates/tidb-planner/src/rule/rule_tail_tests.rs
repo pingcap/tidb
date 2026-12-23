@@ -1072,7 +1072,7 @@ fn a_selection_over_a_childless_outer_join_panics_when_converting_like_go() {
         "eq",
         int_type(),
         vec![Expression::Column(column(1)), Expression::Column(column(2))],
-    ).unwrap().into_scalar_function().unwrap()];
+    ).unwrap().into_scalar_function().unwrap().into()];
     let plan = selection(&allocator, vec![is_null_const(1)], LogicalPlan::Join(Box::new(join)));
 
     // Go `canConvertAntiJoin` indexes `p.Children()[outerChildIdx]`.

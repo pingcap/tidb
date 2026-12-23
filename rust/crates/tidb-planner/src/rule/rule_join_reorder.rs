@@ -22,7 +22,6 @@ use tidb_expr::expr_util::normal_form::expr_from_schema;
 use tidb_expr::expr_util::predicates::{check_non_deterministic, is_mutable_effects_expr};
 use tidb_expr::expr_util::substitute::{column_substitute, SubstituteOptions};
 use tidb_expr::expression::Expression;
-use tidb_expr::scalar_function::ScalarFunction;
 use tidb_expr::schema::{merge_schema, Schema};
 use tidb_expr::simple_expr::extract_columns;
 
@@ -42,7 +41,7 @@ struct JoinTypeWithExtMsg {
 
 #[derive(Clone, Debug, Default)]
 struct BasicJoinGroupInfo {
-    equal_edges: Vec<ScalarFunction>,
+    equal_edges: Vec<tidb_expr::expression::SharedScalarFunction>,
     other_conditions: Vec<Expression>,
     join_types: Vec<JoinTypeWithExtMsg>,
     null_extended_columns: Option<Schema>,
@@ -1084,7 +1083,7 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
         mut left: LogicalPlan,
         mut right: LogicalPlan,
         indices: &[usize],
-    ) -> Result<(LogicalPlan, LogicalPlan, Vec<ScalarFunction>), PlanError> {
+    ) -> Result<(LogicalPlan, LogicalPlan, Vec<tidb_expr::expression::SharedScalarFunction>), PlanError> {
         let mut equal_conditions = Vec::with_capacity(indices.len());
         for &index in indices {
             let edge = self
@@ -1337,7 +1336,7 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
         &self,
         left: LogicalPlan,
         right: LogicalPlan,
-        equal_conditions: Vec<ScalarFunction>,
+        equal_conditions: Vec<tidb_expr::expression::SharedScalarFunction>,
         other_conditions: Vec<Expression>,
         left_conditions: Vec<Expression>,
         right_conditions: Vec<Expression>,
@@ -1581,7 +1580,7 @@ mod tests {
                     Expression::Column(column(left)),
                     Expression::Column(column(right)),
                 ],
-            ).unwrap().into_scalar_function().unwrap());
+            ).unwrap().into_scalar_function().unwrap().into());
         }
         LogicalPlan::Join(Box::new(join))
     }

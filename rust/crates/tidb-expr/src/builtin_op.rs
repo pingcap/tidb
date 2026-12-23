@@ -55,7 +55,7 @@ pub(crate) fn wrap_with_is_true(
         fc.func_name,
         tidb_datatype::FieldType::new(FieldTypeCode::Unspecified),
         f,
-    ));
+    ).into());
     ctx.fold_constant(&mut sf);
     Ok(sf)
 }

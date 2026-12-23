@@ -1042,7 +1042,7 @@ mod tests {
         // crate is still the Go-`Column`-only spelling (a `ScalarFunction`
         // always answers false), so structural identity is pinned through the
         // hash code, which IS defined over function name plus argument codes.
-        let (Expression::ScalarFunction(mut left), Expression::ScalarFunction(mut right)) =
+        let (Expression::ScalarFunction(left), Expression::ScalarFunction(right)) =
             (expr.clone(), expr2.clone())
         else {
             panic!("`(1+a)*(3+b)` builds a scalar function")

@@ -1481,7 +1481,7 @@ fn exhaust_physical_plans(
                                 op.equal_conditions
                                     .iter()
                                     .cloned()
-                                    .map(tidb_expr::expression::Expression::ScalarFunction),
+                                    .map(tidb_expr::expression::Expression::from),
                             );
                         }
                         let mut merge_join = tidb_planner_core_operator_physicalop::PhysicalMergeJoin {
@@ -7210,7 +7210,7 @@ mod tests {
                         Expression::Column(left.clone()),
                         Expression::Column(right.clone()),
                     ],
-                ).unwrap().into_scalar_function().unwrap()],
+                ).unwrap().into_scalar_function().unwrap().into()],
                 ..LogicalJoin::default()
             }));
             let (candidates, _) =
@@ -8265,7 +8265,7 @@ mod tests {
             filter_column.ret_type.as_deref().unwrap().collation_name(),
         );
         source.pushed_down_conds =
-            vec![tidb_expr::expression::Expression::ScalarFunction(equality)].into();
+            vec![tidb_expr::expression::Expression::ScalarFunction(equality.into())].into();
         let mut unmatched = partial.clone();
         unmatched.partial_order_info.as_mut().unwrap().sort_items[0]
             .col
@@ -8937,7 +8937,7 @@ mod tests {
                     "mod",
                     FieldType::new(FieldTypeCode::LongLong),
                     vec![Expression::Column(col(1)), Expression::Column(col(2))],
-                ).unwrap().into_scalar_function().unwrap(),
+                ).unwrap().into_scalar_function().unwrap().into(),
             )];
         }
         assert!(

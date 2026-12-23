@@ -753,12 +753,12 @@ impl DecorrelateSolver {
             having_conds.extend(
                 std::mem::take(&mut join.equal_conditions)
                     .into_iter()
-                    .map(Expression::ScalarFunction),
+                    .map(Expression::from),
             );
             having_conds.extend(
                 std::mem::take(&mut join.na_eq_conditions)
                     .into_iter()
-                    .map(Expression::ScalarFunction),
+                    .map(Expression::from),
             );
             having_conds.append(&mut join.left_conditions);
             having_conds.append(&mut join.right_conditions);

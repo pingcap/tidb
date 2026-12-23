@@ -33,7 +33,6 @@ use crate::schema::Schema;
 use std::sync::Arc;
 use tidb_goruntime::sync::RwLock;
 use tidb_chunk::row::Row;
-use tidb_codec::encode_int;
 use tidb_datatype::{Datum, FieldType};
 
 /// Go `Column`: a reference to a column, by unique id, within a plan.
@@ -52,8 +51,6 @@ pub struct Column {
     /// Go `Index`: the column's position in the evaluated row (may be unset/-1).
     pub index: i64,
 
-    /// Lazily-filled `HashCode` cache (Go `hashcode`).
-    hashcode: Vec<u8>,
 
     /// Go `VirtualExpr`: the generating expression for a virtual column.
     pub virtual_expr: Option<Box<Expression>>,
@@ -71,6 +68,10 @@ pub struct Column {
     /// `[not] in (subq)`.
     pub in_operand: bool,
 
+    /// Lazily-filled `HashCode` cache (Go `hashcode`): nine bytes that start
+    /// with the column flag, all zero before the first call.
+    hashcode: [u8; 9],
+
     /// Go embedded `collationInfo`.
     pub collation: CollationInfo,
 
@@ -81,7 +82,7 @@ pub struct Column {
 impl Column {
     /// Go `cap(col.hashcode)`, for `MemoryUsage`.
     pub(crate) fn hashcode_capacity(&self) -> usize {
-        self.hashcode.capacity()
+        if self.has_hash_code() { self.hashcode.len() } else { 0 }
     }
 
     /// Builds a column with the given `UniqueID` and result type; all other
@@ -174,50 +175,45 @@ impl Column {
     /// Go `Column.CleanHashCode`: drops the cached hash code, which a change
     /// of `UniqueID` leaves stale.
     pub fn clean_hash_code(&mut self) {
-        self.hashcode.clear();
+        self.hashcode = [0; 9];
     }
 
     /// Go `HashCode`: `[columnFlag, EncodeInt(UniqueID)]`, cached on first call.
     pub fn hash_code(&mut self) -> &[u8] {
-        if self.hashcode.is_empty() {
-            self.hashcode.reserve(9);
-            self.hashcode.push(COLUMN_FLAG);
-            encode_int(&mut self.hashcode, self.unique_id);
+        if !self.has_hash_code() {
+            self.hashcode = Self::hash_code_of(self.unique_id);
         }
         &self.hashcode
+    }
+
+    const fn has_hash_code(&self) -> bool {
+        self.hashcode[0] == COLUMN_FLAG
+    }
+
+    fn hash_code_of(unique_id: i64) -> [u8; 9] {
+        let mut code = [COLUMN_FLAG; 9];
+        code[1..].copy_from_slice(&tidb_codec::encode_int_to_cmp_uint(unique_id).to_be_bytes());
+        code
+    }
+
+    /// [`Self::hash_code`] without `&mut self`: the cached code (Go
+    /// `col.hashcode`, kept even after the unique id changes), else the code
+    /// of this unique id.
+    #[must_use]
+    pub fn hash_code_array(&self) -> [u8; 9] {
+        if self.has_hash_code() { self.hashcode } else { Self::hash_code_of(self.unique_id) }
     }
 
     /// Writes the exact same bytes as [`Self::hash_code`] into `out` without
     /// requiring `&mut self` or cloning the column.
     pub fn write_hash_code(&self, out: &mut Vec<u8>) {
-        if !self.hashcode.is_empty() {
-            out.extend_from_slice(&self.hashcode);
-            return;
-        }
-        out.reserve(9);
-        out.push(COLUMN_FLAG);
-        encode_int(out, self.unique_id);
-    }
-
-    /// The bytes of [`Self::hash_code`] without `&mut self` or an
-    /// allocation: the cached code (Go `col.hashcode`, kept even after the
-    /// unique id changes), else the code written into `buffer`.
-    #[must_use]
-    pub fn hash_code_in<'a>(&'a self, buffer: &'a mut [u8; 9]) -> &'a [u8] {
-        if !self.hashcode.is_empty() {
-            return &self.hashcode;
-        }
-        buffer[0] = COLUMN_FLAG;
-        buffer[1..].copy_from_slice(&tidb_codec::encode_int_to_cmp_uint(self.unique_id).to_be_bytes());
-        buffer
+        out.extend_from_slice(&self.hash_code_array());
     }
 
     /// Returns the exact same bytes as [`Self::hash_code`] without cloning `self`.
     #[must_use]
     pub fn hash_code_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(9);
-        self.write_hash_code(&mut out);
-        out
+        self.hash_code_array().to_vec()
     }
 
     /// Go `Column.Hash64`: structural plan-key hash over every source field

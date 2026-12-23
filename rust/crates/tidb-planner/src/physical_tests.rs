@@ -614,7 +614,7 @@ fn cached_point_plan_rebuilds_a_collated_string_key_as_its_sort_key() {
         access_cols: None,
         ranges: vec![template_range],
         range_rebuild: Some(PointRangeRebuild::Index(IndexRangeRebuild::new(
-            vec![Expression::ScalarFunction(eq)],
+            vec![Expression::ScalarFunction(eq.into())],
             vec![column],
             vec![tidb_datatype::UNSPECIFIED_LENGTH],
         ))),

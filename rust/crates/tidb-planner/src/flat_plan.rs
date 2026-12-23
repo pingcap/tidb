@@ -366,8 +366,8 @@ fn join_info(
     left_keys: &[tidb_expr::column::Column],
     right_keys: &[tidb_expr::column::Column],
     is_null_eq: &[bool],
-    equal_conditions: &[tidb_expr::scalar_function::ScalarFunction],
-    na_equal_conditions: &[tidb_expr::scalar_function::ScalarFunction],
+    equal_conditions: &[tidb_expr::expression::SharedScalarFunction],
+    na_equal_conditions: &[tidb_expr::expression::SharedScalarFunction],
     left_conditions: &[tidb_expr::expression::Expression],
     right_conditions: &[tidb_expr::expression::Expression],
     other_conditions: &[tidb_expr::expression::Expression],
@@ -3853,7 +3853,7 @@ mod tests {
                 )
                 .unwrap()
                 .into_scalar_function()
-                .unwrap(),
+                .unwrap().into(),
             )
         };
         let mut merge = tidb_planner_core_operator_physicalop::PhysicalMergeJoin::default();

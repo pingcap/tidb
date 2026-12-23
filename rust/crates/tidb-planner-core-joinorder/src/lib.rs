@@ -61,7 +61,7 @@ struct ConflictRule {
 struct Edge {
     index: u64,
     join_type: tidb_planner_core_base::LogicalJoinType,
-    equal_conditions: Vec<ScalarFunction>,
+    equal_conditions: Vec<tidb_expr::expression::SharedScalarFunction>,
     non_equal_conditions: Vec<Expression>,
     total_eligibility_set: FastIntSet,
     rules: Vec<ConflictRule>,
@@ -623,7 +623,7 @@ impl ConflictDetector {
             .equal_conditions
             .iter()
             .cloned()
-            .map(Expression::ScalarFunction)
+            .map(Expression::from)
             .collect();
         conditions.extend(non_equal_conditions.iter().cloned());
         let mut edge = self.make_edge(
@@ -928,8 +928,8 @@ fn align_equal_conditions(
     context: &RuleContext<'_>,
     mut left: LogicalPlan,
     mut right: LogicalPlan,
-    conditions: &[ScalarFunction],
-) -> Result<(LogicalPlan, LogicalPlan, Vec<ScalarFunction>), PlanError> {
+    conditions: &[tidb_expr::expression::SharedScalarFunction],
+) -> Result<(LogicalPlan, LogicalPlan, Vec<tidb_expr::expression::SharedScalarFunction>), PlanError> {
     let mut aligned = Vec::with_capacity(conditions.len());
     for condition in conditions {
         let [first, second] = condition.get_args() else {
@@ -1110,7 +1110,7 @@ fn make_inner_join(
                 edge.equal_conditions
                     .iter()
                     .cloned()
-                    .map(Expression::ScalarFunction)
+                    .map(Expression::from)
                     .chain(edge.non_equal_conditions.iter().cloned())
             })
             .collect();
@@ -1279,8 +1279,7 @@ fn align_not_null_with_schema(expression: Expression, schema: &Schema) -> Expres
             Expression::CorrelatedColumn(column)
         }
         Expression::ScalarFunction(mut function) => {
-            function.args = function
-                .args
+            function.args = std::mem::take(&mut function.args)
                 .into_iter()
                 .map(|argument| align_not_null_with_schema(argument, schema))
                 .collect();
@@ -2092,9 +2091,9 @@ fn set_hint_warning(context: &RuleContext<'_>, message: &str) {
 /// Go `SubstituteColsInEqEdges`.
 #[must_use]
 pub fn substitute_cols_in_eq_edges(
-    edges: &[ScalarFunction],
+    edges: &[tidb_expr::expression::SharedScalarFunction],
     column_expressions: &BTreeMap<i64, Expression>,
-) -> Vec<ScalarFunction> {
+) -> Vec<tidb_expr::expression::SharedScalarFunction> {
     edges
         .iter()
         .map(|edge| {
@@ -2139,8 +2138,7 @@ pub fn substitute_cols_in_expr(
             .map(|replacement| substitute_cols_in_expr(replacement, column_expressions))
             .unwrap_or(Expression::Column(column)),
         Expression::ScalarFunction(mut function) => {
-            function.args = function
-                .args
+            function.args = std::mem::take(&mut function.args)
                 .into_iter()
                 .map(|argument| substitute_cols_in_expr(argument, column_expressions))
                 .collect();
@@ -2201,7 +2199,7 @@ pub fn outer_join_side_filters_touch_multiple_leaves(
         .equal_conditions
         .iter()
         .cloned()
-        .map(Expression::ScalarFunction)
+        .map(Expression::from)
         .collect();
 
     if !outer_column_expressions.is_empty() {

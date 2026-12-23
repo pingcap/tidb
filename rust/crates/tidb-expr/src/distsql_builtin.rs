@@ -275,7 +275,7 @@ pub fn pb_to_expr_in(
         typed_or(expr, FieldTypeCode::Null)
     };
     ScalarFunction::from_pb(builtin, ret_type, args)
-        .map(Expression::ScalarFunction)
+        .map(Expression::from)
         .map_err(|error| format!("protobuf function construction failed: {error:?}"))
 }
 

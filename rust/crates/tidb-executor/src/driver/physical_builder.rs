@@ -3983,7 +3983,7 @@ fn build_apply(
         .iter()
         .chain(&apply.hash_join.na_equal_conditions)
         .cloned()
-        .map(Expression::ScalarFunction)
+        .map(Expression::from)
         .map(|condition| resolve_expression(condition, &condition_schema))
         .collect::<Result<Vec<_>, _>>()?;
     conditions.extend(resolve_expressions(

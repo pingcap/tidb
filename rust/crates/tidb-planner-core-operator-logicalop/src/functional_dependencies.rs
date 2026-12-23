@@ -824,7 +824,7 @@ mod tests {
                     Expression::Column(column(3)),
                     Expression::Constant(Constant::new_one()),
                 ],
-            )));
+            ).into()));
         }
         source.base.base.set_schema(Some(schema(&[1, 2, 3])));
         LogicalPlan::DataSource(Box::new(source))
@@ -845,7 +845,7 @@ mod tests {
                 Expression::Column(column(1)),
                 Expression::Column(column(10)),
             ],
-        ).unwrap().into_scalar_function().unwrap());
+        ).unwrap().into_scalar_function().unwrap().into());
 
         let fd = LogicalPlan::Join(Box::new(join)).extract_fd();
         assert!(fd.closure_of_equivalence(&FastIntSet::new([1])).has(10));
@@ -865,14 +865,14 @@ mod tests {
                 Expression::Column(column(1)),
                 Expression::Column(column(10)),
             ],
-        ));
+        ).into());
         join.left_conditions.push(Expression::ScalarFunction(scalar(
             "eq",
             vec![
                 Expression::Column(column(2)),
                 Expression::Constant(Constant::new_one()),
             ],
-        )));
+        ).into()));
 
         let fd = LogicalPlan::Join(Box::new(join)).extract_fd();
         assert!(!fd.closure_of_equivalence(&FastIntSet::new([1])).has(10));
@@ -892,7 +892,7 @@ mod tests {
                         Expression::Column(column(2)),
                         Expression::Constant(Constant::new_one()),
                     ],
-                )),
+                ).into()),
                 Expression::Constant(Constant::new_one()),
             ],
         );
@@ -910,7 +910,7 @@ mod tests {
         let expression = Expression::ScalarFunction(scalar(
             "coalesce",
             vec![Expression::Column(column(1)), Expression::Column(column(2))],
-        ));
+        ).into());
         let schema = schema(&[1, 2]);
 
         assert!(expression_is_null_rejected_by_schema(
@@ -933,7 +933,7 @@ mod tests {
             vec![Expression::ScalarFunction(scalar(
                 "plus",
                 vec![Expression::Column(column(2)), correlated],
-            ))],
+            ).into())],
         );
         projection.base.set_children(vec![child]);
         projection.base.base.set_schema(Some(schema(&[5])));
@@ -989,15 +989,15 @@ mod tests {
                         data: None,
                     }),
                 ],
-            )),
+            ).into()),
             Expression::ScalarFunction(scalar(
                 "in",
                 vec![Expression::Column(column(2)), one.clone(), one],
-            )),
+            ).into()),
             Expression::ScalarFunction(scalar(
                 "in",
                 vec![Expression::Column(column(3)), Expression::Column(column(4))],
-            )),
+            ).into()),
         ];
 
         let mut context = FdExtractionContext {
@@ -1051,7 +1051,7 @@ mod tests {
                     data: None,
                 }),
             ],
-        ));
+        ).into());
         let mut aggregation = LogicalAggregation::new(
             BaseLogicalPlan::default(),
             vec![aggregate("sum", vec![Expression::Column(column(1))])],
@@ -1073,7 +1073,7 @@ mod tests {
         let scalar_group_by = Expression::ScalarFunction(scalar(
             "plus",
             vec![Expression::Column(column(2)), Expression::Column(column(3))],
-        ));
+        ).into());
         let mut aggregation = LogicalAggregation::new(
             BaseLogicalPlan::default(),
             vec![aggregate("sum", vec![Expression::Column(column(1))])],
@@ -1101,7 +1101,7 @@ mod tests {
         let scalar_group_by = Expression::ScalarFunction(scalar(
             "plus",
             vec![Expression::Column(column(2)), Expression::Column(column(3))],
-        ));
+        ).into());
         let mut aggregation = LogicalAggregation::new(
             BaseLogicalPlan::default(),
             vec![aggregate("sum", vec![Expression::Column(column(1))])],
@@ -1131,7 +1131,7 @@ mod tests {
                 vec![Expression::ScalarFunction(scalar(
                     "eq",
                     vec![Expression::Column(column(1)), Expression::Column(column(2))],
-                ))],
+                ).into())],
             );
             selection.base.set_children(vec![child]);
             selection.base.base.set_schema(Some(schema(&[1, 2])));
@@ -1177,11 +1177,11 @@ mod tests {
                 Expression::Column(column(2)),
                 Expression::Column(column(10)),
             ],
-        ));
+        ).into());
         join.left_conditions.push(Expression::ScalarFunction(scalar(
             "eq",
             vec![Expression::Column(column(1)), Expression::Column(column(2))],
-        )));
+        ).into()));
 
         let fd = LogicalPlan::Join(Box::new(join)).extract_fd();
         assert!(!fd.in_closure(&FastIntSet::new([1, 2]), &FastIntSet::new([10])));

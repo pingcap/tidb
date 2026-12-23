@@ -195,7 +195,7 @@ mod tests {
         let constant = Constant::new(Datum::Int(1), long());
         assert!(constant.memory_usage() >= GO_EMPTY_CONSTANT_SIZE);
         assert_eq!(
-            Expression::ScalarFunction(function.clone()).memory_usage(),
+            Expression::ScalarFunction(function.clone().into()).memory_usage(),
             function.memory_usage()
         );
     }

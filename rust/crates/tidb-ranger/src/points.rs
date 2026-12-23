@@ -2328,7 +2328,7 @@ mod tests {
             .set_charset_and_collation("utf8mb4", "utf8mb4_bin");
         let mut builder = Builder::default();
         let points = builder.build(
-            &Expression::ScalarFunction(like),
+            &Expression::ScalarFunction(like.into()),
             &str_ft,
             super::super::checker::UNSPECIFIED_LENGTH,
             true,
@@ -2407,7 +2407,7 @@ mod tests {
         function
             .collation
             .set_charset_and_collation("utf8mb4", "utf8mb4_bin");
-        Expression::ScalarFunction(function)
+        Expression::ScalarFunction(function.into())
     }
 
     /// Constants and bare columns: truthy/falsy/NULL constants, and the

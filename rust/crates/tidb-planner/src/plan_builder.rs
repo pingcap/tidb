@@ -3218,7 +3218,8 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                                 .iter()
                                 .all(|arg| matches!(arg, Expression::Column(_))) =>
                     {
-                        row.args
+                        row.into_inner()
+                            .args
                             .into_iter()
                             .filter_map(|arg| match arg {
                                 Expression::Column(column) => Some(column),

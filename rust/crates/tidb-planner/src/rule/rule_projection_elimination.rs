@@ -42,8 +42,7 @@ fn column_key(column: &Column) -> Vec<u8> {
 
 /// `replace`'s entry for `column`, looked up without building its key.
 fn replacement_of<'r>(column: &Column, replace: &'r ColumnReplacements) -> Option<&'r Column> {
-    let mut buffer = [0; 9];
-    replace.get(column.hash_code_in(&mut buffer))
+    replace.get(column.hash_code_array().as_slice())
 }
 
 /// Go `ResolveColumnAndReplace`: replaces `column` in place, keeping its own

@@ -105,7 +105,7 @@ fn call(name: &str, args: Vec<Expression>) -> ScalarFunction {
 }
 
 fn eq(left: Expression, right: Expression) -> Expression {
-    Expression::ScalarFunction(call("eq", vec![left, right]))
+    Expression::ScalarFunction(call("eq", vec![left, right]).into())
 }
 
 fn one() -> Expression {
@@ -252,7 +252,7 @@ fn schema_identity_separates_nil_from_empty() {
 /// Go `splitSetGetVarFunc` (`logical_selection.go:328`).
 #[test]
 fn selection_pins_get_set_var_conditions_in_place() {
-    let pinned = Expression::ScalarFunction(call("getvar", vec![one()]));
+    let pinned = Expression::ScalarFunction(call("getvar", vec![one()]).into());
     let plain = eq(col_expr(1), one());
     let (pushable, kept) =
         LogicalSelection::split_set_get_var_func(&[plain.clone(), pinned.clone()]);
@@ -346,7 +346,7 @@ fn selection_pulls_up_only_compare_constant_predicates() {
         &Expression::ScalarFunction(call(
             "and",
             vec![eq(col_expr(1), one()), eq(col_expr(2), one())]
-        ))
+        ).into())
     ));
     let selection = LogicalSelection::new(
         BaseLogicalPlan::default(),
@@ -776,7 +776,7 @@ fn join_explain_info_opens_with_the_join_type() {
     );
     assert_eq!(join.explain_info(), "left outer join");
     join.equal_conditions
-        .push(call("eq", vec![col_expr(1), col_expr(2)]));
+        .push(call("eq", vec![col_expr(1), col_expr(2)]).into());
     assert!(join.explain_info().starts_with("left outer join, equal:1"));
     assert_eq!(
         LogicalJoin::join_type_name(LogicalJoinType::AntiLeftOuterSemi),
@@ -790,7 +790,7 @@ fn join_append_conds_prepends() {
     let mut join = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::Inner);
     join.other_conditions.push(eq(col_expr(9), one()));
     join.append_join_conds(OnConditionSplit {
-        equal: vec![call("eq", vec![col_expr(1), col_expr(2)])],
+        equal: vec![call("eq", vec![col_expr(1), col_expr(2)]).into()],
         left: vec![],
         right: vec![],
         other: vec![eq(col_expr(8), one())],
@@ -810,8 +810,8 @@ fn join_append_conds_prepends() {
 fn join_keys_come_from_the_equal_conditions() {
     let mut join = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::Inner);
     join.equal_conditions = vec![
-        call("eq", vec![col_expr(1), col_expr(11)]),
-        call("nulleq", vec![col_expr(2), col_expr(12)]),
+        call("eq", vec![col_expr(1), col_expr(11)]).into(),
+        call("nulleq", vec![col_expr(2), col_expr(12)]).into(),
     ];
     let (left, right, is_null_eq, has_null_eq) = join.get_join_keys();
     assert_eq!(
@@ -841,7 +841,7 @@ fn join_keys_come_from_the_equal_conditions() {
 #[test]
 fn join_extract_used_cols_routes_by_child_schema() {
     let mut join = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::Inner);
-    join.equal_conditions = vec![call("eq", vec![col_expr(1), col_expr(11)])];
+    join.equal_conditions = vec![call("eq", vec![col_expr(1), col_expr(11)]).into()];
     join.other_conditions = vec![eq(col_expr(2), col_expr(12))];
     let (left, right) =
         join.extract_used_cols(&[column(3)], &schema(&[1, 2, 3]), &schema(&[11, 12]));
@@ -912,7 +912,7 @@ fn join_build_key_info_inner_needs_a_covered_key() {
     right.set_keys(vec![vec![column(11)]]);
 
     let mut join = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::Inner);
-    join.equal_conditions = vec![call("eq", vec![col_expr(1), col_expr(11)])];
+    join.equal_conditions = vec![call("eq", vec![col_expr(1), col_expr(11)]).into()];
     let mut output = schema(&[1, 11]);
     join.build_key_info(&mut output, &[std::sync::Arc::new(left.clone()), std::sync::Arc::new(right.clone())]);
     // Both sides are covered, so both sets of keys carry.
@@ -926,7 +926,7 @@ fn join_build_key_info_inner_needs_a_covered_key() {
 
     // A LEFT OUTER join may not carry the RIGHT child's keys.
     let mut outer = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::LeftOuter);
-    outer.equal_conditions = vec![call("eq", vec![col_expr(1), col_expr(11)])];
+    outer.equal_conditions = vec![call("eq", vec![col_expr(1), col_expr(11)]).into()];
     let mut output = schema(&[1, 11]);
     outer.build_key_info(&mut output, &[std::sync::Arc::new(left), std::sync::Arc::new(right)]);
     assert_eq!(output.pk_or_uk.len(), 1);
@@ -1030,7 +1030,7 @@ fn eq_cond_from_in_needs_an_in_operand_column() {
     let marked = eq(Expression::Column(in_col), col_expr(2));
     assert!(is_eq_cond_from_in(&marked));
     // A non-`eq` function never qualifies.
-    let ne = Expression::ScalarFunction(call("ne", vec![col_expr(1), col_expr(2)]));
+    let ne = Expression::ScalarFunction(call("ne", vec![col_expr(1), col_expr(2)]).into());
     assert!(!is_eq_cond_from_in(&ne));
 }
 
@@ -1059,7 +1059,7 @@ fn join_redundant_column_mapping_round_trips() {
 fn join_identity_covers_type_and_conditions() {
     let output = schema(&[1]);
     let mut base = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::Inner);
-    base.equal_conditions = vec![call("eq", vec![col_expr(1), col_expr(11)])];
+    base.equal_conditions = vec![call("eq", vec![col_expr(1), col_expr(11)]).into()];
     let same = base.clone();
     assert_eq!(base.hash64(Some(&output)), same.hash64(Some(&output)));
     assert!(base.equals(Some(&output), &same, Some(&output)));
@@ -1109,7 +1109,7 @@ fn data_source_records_all_conds_and_returns_the_remainder() {
     let pushable = eq(col_expr(1), one());
     // Go `PushDownExprs(.., kv.UnSpecified)` keeps what any store lists, and
     // no store lists `tan`, so it is the non-pushable half of the split.
-    let kept = Expression::ScalarFunction(call("tan", vec![col_expr(2)]));
+    let kept = Expression::ScalarFunction(call("tan", vec![col_expr(2)]).into());
     let remaining = source.predicate_push_down_local(
         vec![pushable.clone(), kept.clone()],
         &Default::default(),
@@ -1469,7 +1469,7 @@ fn possible_property_stops_at_the_first_non_column_item() {
         by(col_expr(1), false),
         by(col_expr(2), true),
         by(
-            Expression::ScalarFunction(call("plus", vec![col_expr(3), one()])),
+            Expression::ScalarFunction(call("plus", vec![col_expr(3), one()]).into()),
             false,
         ),
         by(col_expr(4), false),
@@ -2111,7 +2111,7 @@ fn apply_derive_stats_takes_the_lateral_estimate_and_floors_it() {
 
     let mut la = apply(LogicalJoinType::Inner);
     la.is_lateral = true;
-    la.join.equal_conditions = vec![call("eq", vec![col_expr(1), col_expr(2)])];
+    la.join.equal_conditions = vec![call("eq", vec![col_expr(1), col_expr(2)]).into()];
     let (stats, _) = la
         .derive_stats(&children, &output, 1, Some(500.0), &[true])
         .unwrap();
@@ -2151,7 +2151,7 @@ fn apply_reports_when_the_lateral_estimate_is_mandatory() {
     la.cor_cols = vec![cor(1)];
     assert!(!la.needs_lateral_row_count_estimate());
     la.cor_cols.clear();
-    la.join.equal_conditions = vec![call("eq", vec![col_expr(1), col_expr(2)])];
+    la.join.equal_conditions = vec![call("eq", vec![col_expr(1), col_expr(2)]).into()];
     assert!(la.needs_lateral_row_count_estimate());
     // A semi apply is never on the lateral path.
     la.join.join_type = LogicalJoinType::Semi;
@@ -2221,7 +2221,7 @@ fn apply_decorrelates_an_equality_in_either_argument_order() {
     // Not an equality at all.
     assert!(la
         .de_cor_col_from_eq_expr(
-            &Expression::ScalarFunction(call("lt", vec![col_expr(3), col_expr(7)])),
+            &Expression::ScalarFunction(call("lt", vec![col_expr(3), col_expr(7)]).into()),
             &resolvable
         )
         .is_none());
@@ -3966,7 +3966,7 @@ fn show_extracts_eq_in_and_or_filters_on_a_named_column() {
     let in_expr = Expression::ScalarFunction(call(
         "in",
         vec![string_col_expr(1), string_const("a"), string_const("b")],
-    ));
+    ).into());
     assert_eq!(
         extract_stats_meta_filter_values(&in_expr, &ids),
         Some(vec!["a".to_owned(), "b".to_owned()])
@@ -3978,7 +3978,7 @@ fn show_extracts_eq_in_and_or_filters_on_a_named_column() {
             eq(string_col_expr(1), string_const("a")),
             eq(string_col_expr(1), string_const("b")),
         ],
-    ));
+    ).into());
     assert_eq!(
         extract_stats_meta_filter_values(&good_or, &ids),
         Some(vec!["a".to_owned(), "b".to_owned()])
@@ -3986,7 +3986,7 @@ fn show_extracts_eq_in_and_or_filters_on_a_named_column() {
     let bad_or = Expression::ScalarFunction(call(
         "or",
         vec![eq(string_col_expr(1), string_const("a")), eq(string_col_expr(2), one())],
-    ));
+    ).into());
     assert_eq!(extract_stats_meta_filter_values(&bad_or, &ids), None);
     // A constant with no usable value refuses.
     assert_eq!(get_string_value_from_constant(&string_col_expr(1)), None);

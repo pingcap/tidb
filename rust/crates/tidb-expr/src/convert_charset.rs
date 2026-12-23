@@ -201,7 +201,7 @@ pub(crate) fn build_to_binary_function(ctx: &dyn BuildContext, expr: Expression)
         CiString::new(INTERNAL_FUNC_TO_BINARY),
         ret_type,
         f,
-    ));
+    ).into());
     ctx.fold_constant(&mut res);
     res
 }
@@ -221,7 +221,7 @@ pub(crate) fn build_from_binary_function(
     let mut function =
         ScalarFunction::from_builtin_func(CiString::new(INTERNAL_FUNC_FROM_BINARY), tp, f);
     function.set_cannot_convert_string_as_warning(cannot_convert_string_as_warning);
-    let mut res = Expression::ScalarFunction(function);
+    let mut res = Expression::ScalarFunction(function.into());
     ctx.fold_constant(&mut res);
     res
 }

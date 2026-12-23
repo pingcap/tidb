@@ -318,7 +318,7 @@ fn check_or_init_and_fold(
         Some(callback) => callback(function)?,
         None => function,
     };
-    let mut expr = Expression::ScalarFunction(function);
+    let mut expr = Expression::ScalarFunction(function.into());
     fold_constant_in_mode(&mut expr, ctx, fold);
     Ok(expr)
 }
@@ -432,7 +432,7 @@ pub fn new_function_internal(
 
 /// Go `ScalarFuncs2Exprs` (`scalar_function.go:341`).
 #[must_use]
-pub fn scalar_funcs_2_exprs(funcs: Vec<ScalarFunction>) -> Vec<Expression> {
+pub fn scalar_funcs_2_exprs(funcs: Vec<crate::expression::SharedScalarFunction>) -> Vec<Expression> {
     funcs.into_iter().map(Expression::ScalarFunction).collect()
 }
 
@@ -546,7 +546,7 @@ mod tests {
         };
         let funcs = vec![make(0), make(1)];
         let expected = funcs.clone();
-        let exprs = scalar_funcs_2_exprs(funcs);
+        let exprs = scalar_funcs_2_exprs(funcs.into_iter().map(Into::into).collect());
         assert_eq!(exprs.len(), expected.len());
         for (expr, func) in exprs.iter().zip(expected.iter()) {
             assert_eq!(as_func(expr).func_name, func.func_name);
@@ -688,7 +688,7 @@ mod tests {
             let Expression::ScalarFunction(function) = replacement.clone() else {
                 unreachable!()
             };
-            Ok(function)
+            Ok(function.into_inner())
         };
         let actual = new_function_with_init(
             &NoColumns,

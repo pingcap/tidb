@@ -461,7 +461,7 @@ impl ExtractHelper {
         need_like_to_regexp: bool,
         to_lower: bool,
     ) -> Option<(String, bool)> {
-        let predicates = split_dnf_items(&Expression::ScalarFunction(function.clone()));
+        let predicates = split_dnf_items(&Expression::ScalarFunction(function.clone().into()));
         if predicates.is_empty() {
             return None;
         }

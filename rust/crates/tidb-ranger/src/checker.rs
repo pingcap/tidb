@@ -346,7 +346,7 @@ use tidb_charset::Collation;
         scalar
             .collation
             .set_charset_and_collation("utf8mb4", collation);
-        Expression::ScalarFunction(scalar)
+        Expression::ScalarFunction(scalar.into())
     }
 
     fn checker(column: &Column, length: i64) -> ConditionChecker<'_> {

@@ -598,7 +598,7 @@ impl Collector {
             .equal_conditions
             .iter()
             .cloned()
-            .map(Expression::ScalarFunction)
+            .map(Expression::from)
             .collect::<Vec<_>>();
         expressions.extend(join.left_conditions.iter().cloned());
         expressions.extend(join.right_conditions.iter().cloned());
@@ -924,7 +924,7 @@ mod tests {
         let LogicalPlan::DataSource(source) = &mut child else {
             unreachable!()
         };
-        source.pushed_down_conds = vec![Expression::ScalarFunction(eq(1, 1))].into();
+        source.pushed_down_conds = vec![Expression::ScalarFunction(eq(1, 1).into())].into();
 
         let mut projection = LogicalPlan::Projection(Box::new(LogicalProjection {
             base: base(2, LogicalProjection::TYPE, &[10]),
@@ -934,7 +934,7 @@ mod tests {
         projection.set_children(vec![child]);
         let mut selection = LogicalPlan::Selection(Box::new(LogicalSelection::new(
             base(3, LogicalSelection::TYPE, &[10]),
-            vec![Expression::ScalarFunction(eq(10, 10))],
+            vec![Expression::ScalarFunction(eq(10, 10).into())],
         )));
         selection.set_children(vec![projection]);
 
@@ -951,7 +951,7 @@ mod tests {
         let right = source(2, 8, &[(21, 2)]);
         let mut join = LogicalPlan::Join(Box::new(LogicalJoin {
             base: base(3, LogicalJoin::TYPE, &[1, 2]),
-            equal_conditions: vec![eq(1, 2)],
+            equal_conditions: vec![eq(1, 2).into()],
             ..LogicalJoin::default()
         }));
         join.set_children(vec![left, right]);
@@ -968,7 +968,7 @@ mod tests {
         let right = source(2, 8, &[(21, 3), (22, 4)]);
         let mut join = LogicalPlan::Join(Box::new(LogicalJoin {
             base: base(3, LogicalJoin::TYPE, &[1, 2, 3, 4]),
-            equal_conditions: vec![eq(1, 3), eq(2, 4)],
+            equal_conditions: vec![eq(1, 3).into(), eq(2, 4).into()],
             ..LogicalJoin::default()
         }));
         join.set_children(vec![left, right]);
@@ -1010,7 +1010,7 @@ mod tests {
             unreachable!()
         };
         source.db_name = "mysql".to_owned().into();
-        source.pushed_down_conds = vec![Expression::ScalarFunction(eq(1, 1))].into();
+        source.pushed_down_conds = vec![Expression::ScalarFunction(eq(1, 1).into())].into();
 
         let (_, usage) = collect_column_stats_usage(plan, -1);
         assert!(usage.predicate_columns.is_empty());
@@ -1028,7 +1028,7 @@ mod tests {
         let ordinary = source(2, 8, &[(21, 3), (22, 4)]);
         let mut join = LogicalPlan::Join(Box::new(LogicalJoin {
             base: base(3, LogicalJoin::TYPE, &[1, 2, 3, 4]),
-            equal_conditions: vec![eq(1, 3), eq(2, 4)],
+            equal_conditions: vec![eq(1, 3).into(), eq(2, 4).into()],
             ..LogicalJoin::default()
         }));
         join.set_children(vec![system, ordinary]);
@@ -1054,7 +1054,7 @@ mod tests {
         let mut schema = source.base.base.schema().expect("schema").clone();
         schema.columns.swap(0, 1);
         source.base.base.set_schema(Some(schema));
-        source.pushed_down_conds = vec![Expression::ScalarFunction(eq(2, 2))].into();
+        source.pushed_down_conds = vec![Expression::ScalarFunction(eq(2, 2).into())].into();
 
         let (_, usage) = collect_column_stats_usage(plan, -1);
         assert_eq!(usage.predicate_columns.get(&item(7, 12)), Some(&true));
