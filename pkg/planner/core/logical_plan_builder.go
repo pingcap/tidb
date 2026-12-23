@@ -861,6 +861,12 @@ func setTiFlashLMFilterColumns(ds *logicalop.DataSource, hintInfo *h.PlanHints) 
 	slices.Sort(ds.TiFlashLMFilterColumnIDs)
 }
 
+// Binding exploration must finish checking privileges before skipping a stale
+// definition, including privileges on sibling views and their definers.
+func (b *PlanBuilder) shouldContinuePrivilegeCheck(err error) bool {
+	return b.checkStaleViewPrivileges && plannererrors.IsStaleBindingError(err)
+}
+
 func (b *PlanBuilder) buildJoin(ctx context.Context, joinNode *ast.Join) (base.LogicalPlan, error) {
 	// We will construct a "Join" node for some statements like "INSERT",
 	// "DELETE", "UPDATE", "REPLACE". For this scenario "joinNode.Right" is nil
@@ -903,11 +909,9 @@ func (b *PlanBuilder) buildJoin(ctx context.Context, joinNode *ast.Join) (base.L
 
 	leftPlan, err := b.buildResultSetNode(ctx, joinNode.Left, false)
 	if err != nil {
-		// Before skipping a stale binding, collect the right side's view privileges
-		// and propagate any non-skippable error, including a definer denial.
-		if b.checkStaleViewPrivileges && plannererrors.IsMissingSchemaObject(err) {
+		if b.shouldContinuePrivilegeCheck(err) {
 			_, rightErr := b.buildResultSetNode(ctx, joinNode.Right, false)
-			if rightErr != nil && !plannererrors.IsMissingSchemaObject(rightErr) {
+			if rightErr != nil && !plannererrors.IsStaleBindingError(rightErr) {
 				return nil, rightErr
 			}
 		}
@@ -2336,6 +2340,7 @@ func (b *PlanBuilder) buildSetOpr(ctx context.Context, setOpr *ast.SetOprStmt) (
 	selectPlans := make([]base.LogicalPlan, 0, len(setOpr.SelectList.Selects))
 	afterSetOprs := make([]*ast.SetOprType, 0, len(setOpr.SelectList.Selects))
 	selects := setOpr.SelectList.Selects
+	var staleErr error
 	for i := 0; i < len(selects); i++ {
 		intersects := []ast.Node{selects[i]}
 		for i+1 < len(selects) {
@@ -2364,10 +2369,19 @@ func (b *PlanBuilder) buildSetOpr(ctx context.Context, setOpr *ast.SetOprStmt) (
 		}
 		selectPlan, afterSetOpr, err := b.buildIntersect(ctx, intersects)
 		if err != nil {
-			return nil, err
+			if !b.shouldContinuePrivilegeCheck(err) {
+				return nil, err
+			}
+			if staleErr == nil {
+				staleErr = err
+			}
+			continue
 		}
 		selectPlans = append(selectPlans, selectPlan)
 		afterSetOprs = append(afterSetOprs, afterSetOpr)
+	}
+	if staleErr != nil {
+		return nil, staleErr
 	}
 	setOprPlan, err := b.buildExcept(ctx, selectPlans, afterSetOprs)
 	if err != nil {
@@ -2468,14 +2482,11 @@ func (b *PlanBuilder) buildIntersect(ctx context.Context, selects []ast.Node) (b
 		afterSetOperator = x.AfterSetOperator
 		leftPlan, err = b.buildSetOpr(ctx, &ast.SetOprStmt{SelectList: x, With: x.With, Limit: x.Limit, OrderBy: x.OrderBy})
 	}
-	if err != nil {
+	if err != nil && !b.shouldContinuePrivilegeCheck(err) {
 		return nil, nil, err
 	}
-	if len(selects) == 1 {
-		return leftPlan, afterSetOperator, nil
-	}
 
-	columnNums := leftPlan.Schema().Len()
+	staleErr := err
 	for i := 1; i < len(selects); i++ {
 		var rightPlan base.LogicalPlan
 		switch x := selects[i].(type) {
@@ -2493,15 +2504,28 @@ func (b *PlanBuilder) buildIntersect(ctx context.Context, selects []ast.Node) (b
 			rightPlan, err = b.buildSetOpr(ctx, &ast.SetOprStmt{SelectList: x, With: x.With, Limit: x.Limit, OrderBy: x.OrderBy})
 		}
 		if err != nil {
-			return nil, nil, err
+			if !b.shouldContinuePrivilegeCheck(err) {
+				return nil, nil, err
+			}
+			if staleErr == nil {
+				staleErr = err
+			}
 		}
-		if rightPlan.Schema().Len() != columnNums {
+		// After a failed operand only collect privileges. There is no complete
+		// left plan to use for the semi-join.
+		if staleErr != nil {
+			continue
+		}
+		if rightPlan.Schema().Len() != leftPlan.Schema().Len() {
 			return nil, nil, plannererrors.ErrWrongNumberOfColumnsInSelect.GenWithStackByArgs()
 		}
 		leftPlan, err = b.buildSemiJoinForSetOperator(leftPlan, rightPlan, base.SemiJoin)
 		if err != nil {
 			return nil, nil, err
 		}
+	}
+	if staleErr != nil {
+		return nil, nil, staleErr
 	}
 	return leftPlan, afterSetOperator, nil
 }
@@ -6011,7 +6035,7 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName ast.CI
 		failpoint.Inject("BuildDataSourceFailed", func() {})
 		// Binding exploration may skip this error. Finish the normal nested-view,
 		// definer and SHOW VIEW checks before returning it.
-		if !b.checkStaleViewPrivileges || !plannererrors.IsMissingSchemaObject(err) {
+		if !b.shouldContinuePrivilegeCheck(err) {
 			return nil, err
 		}
 	}
@@ -8185,10 +8209,10 @@ func (b *PlanBuilder) buildCte(ctx context.Context, cte *ast.CommonTableExpressi
 		saveCheck := b.buildingRecursivePartForCTE
 		b.buildingRecursivePartForCTE = false
 		err = b.buildRecursiveCTE(ctx, cte.Query.Query)
+		b.buildingRecursivePartForCTE = saveCheck
 		if err != nil {
 			return nil, err
 		}
-		b.buildingRecursivePartForCTE = saveCheck
 	} else {
 		p, err = b.buildResultSetNode(ctx, cte.Query.Query, true)
 		if err != nil {

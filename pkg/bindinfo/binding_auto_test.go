@@ -191,8 +191,18 @@ func TestExplainExploreBindings(t *testing.T) {
 	t.Run("PrivilegeGuard", testExplainExplorePrivilegeGuard)
 	t.Run("InvalidHint", testExplainExploreInvalidHint)
 	t.Run("StaleBinding", testExplainExploreStaleBinding)
+	t.Run("StaleGroupBy", testExplainExploreStaleGroupBy)
 	t.Run("StaleView", testExplainExploreStaleView)
-	t.Run("StaleViewJoin", testExplainExploreStaleViewJoin)
+	t.Run("StaleRecursiveView", testExplainExploreStaleRecursiveView)
+	for _, tc := range []struct{ name, sql string }{
+		{"StaleViewJoin", "select * from v1 join v2 on v1.b = v2.a"},
+		{"StaleViewUnion", "select * from v1 union all select * from v2"},
+		{"StaleViewExcept", "select * from v1 except select * from v2"},
+		{"StaleViewIntersect", "select * from v1 intersect select * from v2"},
+		{"StaleViewMiddleIntersect", "select 1 intersect select * from v1 intersect select * from v2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testExplainExploreStaleViewSibling(t, tc.sql) })
+	}
 	t.Run("WildcardMetadata", testExplainExploreWildcardMetadata)
 	t.Run("WildcardPrivileges", testExplainExploreWildcardPrivileges)
 }
@@ -318,8 +328,8 @@ func testExplainExploreStaleBinding(t *testing.T) {
 	require.ErrorAs(t, err, &sqlErr)
 	require.EqualValues(t, mysql.ErrNoSuchTable, sqlErr.Code())
 
-	tk.MustExec("create table tcol (a int, b int)")
-	tk.MustExec("create global binding using select b from Tcol")
+	tk.MustExec("create table tcol (a int, b int, key k(a))")
+	tk.MustExec("create global binding using select b from Tcol use index(k)")
 	digest = tk.MustQuery("select sql_digest from mysql.bind_info where lower(bind_sql) like '%tcol%'").Rows()[0][0].(string)
 	tk.MustExec("create user 'reader'@'%'")
 	reader := testkit.NewTestKit(t, store)
@@ -336,6 +346,16 @@ func testExplainExploreStaleBinding(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, plans, 1)
 
+	// A column grant alone does not satisfy the planner's table-level SELECT check.
+	tk.MustExec("grant select(b) on test.tcol to 'reader'@'%'")
+	pm := privilege.GetPrivilegeManager(reader.Session())
+	require.True(t, pm.RequestVerification(nil, "test", "tcol", "b", mysql.SelectPriv))
+	reader.MustGetErrCode("select b from test.tcol use index(k)", mysql.ErrTableaccessDenied)
+	require.Equal(t, denied, denialMessage())
+	tk.MustExec("alter table tcol drop index k")
+	require.Equal(t, denied, denialMessage())
+
+	tk.MustExec("alter table tcol add index k(a)")
 	tk.MustExec("alter table tcol drop column b")
 	require.Equal(t, denied, denialMessage())
 	plans, err = handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), digest, false)
@@ -345,6 +365,30 @@ func testExplainExploreStaleBinding(t *testing.T) {
 	_, err = handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), "select b from tcol", false)
 	require.ErrorAs(t, err, &sqlErr)
 	require.EqualValues(t, mysql.ErrBadField, sqlErr.Code())
+}
+
+func testExplainExploreStaleGroupBy(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set sql_mode = 'ONLY_FULL_GROUP_BY'")
+	tk.MustExec("create table t (a int not null, b int, unique key u(a))")
+	const sql = "select a, b from t group by a"
+	tk.MustExec("create global binding using " + sql)
+	digest := tk.MustQuery("show global bindings").Rows()[0][9].(string)
+	handle := bindinfo.NewBindingHandle(&mockSessionPool{tk.Session()})
+	tk.MustExec("alter table t drop index u")
+	_, err := handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), sql, false)
+	require.True(t, plannererrors.ErrFieldNotInGroupBy.Equal(err), "got %v", err)
+	plans, err := handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), digest, false)
+	require.NoError(t, err)
+	require.Empty(t, plans)
+
+	tk.MustExec("create user 'reader'@'%'")
+	reader := testkit.NewTestKit(t, store)
+	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "reader", Hostname: "%"}, nil, nil, nil))
+	_, err = handle.ExplorePlansForSQL(reader.Session().GetPlanCtx(), digest, false)
+	require.True(t, plannererrors.ErrTableaccessDenied.Equal(err), "got %v", err)
 }
 
 func testExplainExploreStaleView(t *testing.T) {
@@ -406,7 +450,23 @@ func testExplainExploreStaleView(t *testing.T) {
 	require.Contains(t, plans[0].BindSQL, "`t`")
 }
 
-func testExplainExploreStaleViewJoin(t *testing.T) {
+func testExplainExploreStaleRecursiveView(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int, b int)")
+	tk.MustExec("create view v1 as with recursive c(x) as (select 1 union all select t.b from c join t on c.x = t.a) select x from c")
+	tk.MustExec("create view v2 as select distinct a from t")
+	tk.MustExec("create global binding using select * from v1 join v2 on v1.x = v2.a")
+	digest := tk.MustQuery("show global bindings").Rows()[0][9].(string)
+	tk.MustExec("alter table t drop column b")
+	handle := bindinfo.NewBindingHandle(&mockSessionPool{tk.Session()})
+	plans, err := handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), digest, false)
+	require.NoError(t, err)
+	require.Empty(t, plans)
+}
+
+func testExplainExploreStaleViewSibling(t *testing.T, sql string) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -415,7 +475,7 @@ func testExplainExploreStaleViewJoin(t *testing.T) {
 	tk.MustExec("create user 'view_owner'@'%'")
 	tk.MustExec("grant select on test.t to 'view_owner'@'%'")
 	tk.MustExec("create definer='view_owner'@'%' view v2 as select a from t")
-	tk.MustExec("create global binding using select * from v1 join v2 on v1.b = v2.a")
+	tk.MustExec("create global binding using " + sql)
 	digest := tk.MustQuery("show global bindings").Rows()[0][9].(string)
 	handle := bindinfo.NewBindingHandle(&mockSessionPool{tk.Session()})
 
@@ -494,12 +554,25 @@ func testExplainExploreWildcardPrivileges(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("create table c (a int)")
+	tk.MustExec("create view v as select a from c")
 	tk.MustExec("create global binding using select * from *.t")
 	digest := tk.MustQuery("show global bindings").Rows()[0][9].(string)
 	handle := bindinfo.NewBindingHandle(&mockSessionPool{tk.Session()})
 	tk.MustExec("create user 'reader'@'%'")
+	tk.MustExec("grant select on test.v to 'reader'@'%'")
 	reader := testkit.NewTestKit(t, store)
 	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "reader", Hostname: "%"}, nil, nil, nil))
+
+	t.Run("concrete view", func(t *testing.T) {
+		tk.MustExec("update mysql.bind_info set bind_sql = 'select * from *.t, test.v' where sql_digest = ?", digest)
+		plans, err := handle.ExplorePlansForSQL(reader.Session().GetPlanCtx(), digest, false)
+		require.True(t, plannererrors.ErrViewNoExplain.Equal(err), "got %v", err)
+		require.Empty(t, plans)
+		tk.MustExec("grant show view on test.v to 'reader'@'%'")
+		plans, err = handle.ExplorePlansForSQL(reader.Session().GetPlanCtx(), digest, false)
+		require.NoError(t, err)
+		require.Len(t, plans, 1)
+	})
 
 	for _, tc := range []struct {
 		name   string

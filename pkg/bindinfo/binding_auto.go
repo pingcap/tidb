@@ -153,7 +153,7 @@ func (ba *bindingAuto) checkSQLPrivileges(stmtSCtx base.PlanContext, db string, 
 }
 
 // Templates and stale bindings may have no plan to collect privileges from.
-// Check SELECT on every concrete table without consulting the schema.
+// Check SELECT even for missing tables, and SHOW VIEW for concrete views.
 func checkBindingTablePrivileges(sctx base.PlanContext, defaultDB string, stmt ast.StmtNode) error {
 	pm := privilege.GetPrivilegeManager(sctx)
 	if pm == nil {
@@ -162,19 +162,30 @@ func checkBindingTablePrivileges(sctx base.PlanContext, defaultDB string, stmt a
 	vars := sctx.GetSessionVars()
 	var collector templateTableCollector
 	ast.Walk(stmt, &collector)
+	// A session-local temporary table must not hide a view in a stored binding.
+	is := sctx.GetLatestISWithoutSessExt()
 	for _, table := range collector.tables {
 		db := table.Schema
 		if db.L == "" {
 			db = ast.NewCIStr(defaultDB)
 		}
-		if pm.RequestVerification(vars.ActiveRoles, db.L, table.Name.L, "", mysql.SelectPriv) {
-			continue
+		if !pm.RequestVerification(vars.ActiveRoles, db.L, table.Name.L, "", mysql.SelectPriv) {
+			if user := vars.User; user != nil {
+				// Match the planner's denial even for mixed-case table names.
+				return plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user.AuthUsername, user.AuthHostname, table.Name.L)
+			}
+			return plannererrors.ErrPrivilegeCheckFail.GenWithStackByArgs(mysql.SelectPriv.String())
 		}
-		if user := vars.User; user != nil {
-			// Match the planner's denial even for mixed-case table names.
-			return plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user.AuthUsername, user.AuthHostname, table.Name.L)
+		info, err := is.TableInfoByName(db, table.Name)
+		if err != nil {
+			if plannererrors.IsMissingSchemaObject(err) {
+				continue
+			}
+			return err
 		}
-		return plannererrors.ErrPrivilegeCheckFail.GenWithStackByArgs(mysql.SelectPriv.String())
+		if info.IsView() && !pm.RequestVerification(vars.ActiveRoles, db.L, table.Name.L, "", mysql.ShowViewPriv) {
+			return plannererrors.ErrViewNoExplain
+		}
 	}
 	return nil
 }
@@ -325,17 +336,14 @@ func (ba *bindingAuto) getBindingPlanInfo(stmtSCtx base.PlanContext, currentDB, 
 			}
 			return nil
 		}); err != nil {
-			if !plannererrors.IsMissingSchemaObject(err) {
+			if isTemplate || !plannererrors.IsStaleBindingError(err) {
 				return nil, err
 			}
 			// A failed build may never reach the planner's privilege checks.
-			// Only fall back on schema errors so successful builds keep their normal checks.
-			if !isTemplate {
-				if err := checkBindingTablePrivileges(stmtSCtx, binding.Db, stmt); err != nil {
-					return nil, err
-				}
+			if err := checkBindingTablePrivileges(stmtSCtx, binding.Db, stmt); err != nil {
+				return nil, err
 			}
-			bindingLogger().Warn("skipping historical binding that references a missing schema object")
+			bindingLogger().Warn("skipping historical binding that no longer matches the schema")
 			continue
 		}
 		if hintErr != nil {

@@ -1080,7 +1080,7 @@ func checkBindingPrivileges(sctx sessionctx.Context, stmt ast.StmtNode) error {
 	core.PlanBuilderOptCheckStaleViewPrivileges{}.Apply(builder)
 	// Building also applies SEM and view-definer checks using the caller's manager.
 	_, buildErr := buildLogicalPlan(ctx, sctx.GetPlanCtx(), nodeW, builder)
-	if buildErr != nil && !plannererrors.IsMissingSchemaObject(buildErr) {
+	if buildErr != nil && !plannererrors.IsStaleBindingError(buildErr) {
 		return buildErr
 	}
 	// A privilege denial must take precedence over a skippable schema error.

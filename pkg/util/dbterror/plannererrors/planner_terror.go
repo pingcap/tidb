@@ -51,6 +51,12 @@ func IsMissingSchemaObject(err error) bool {
 	return false
 }
 
+// IsStaleBindingError identifies build errors that can be skipped for stored
+// bindings after privilege checks. Dropping a unique key can invalidate GROUP BY.
+func IsStaleBindingError(err error) bool {
+	return IsMissingSchemaObject(err) || ErrFieldNotInGroupBy.Equal(err)
+}
+
 // error definitions.
 var (
 	ErrUnsupportedType                       = dbterror.ClassOptimizer.NewStd(mysql.ErrUnsupportedType)
