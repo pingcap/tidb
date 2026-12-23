@@ -2632,6 +2632,10 @@ func dataForAnalyzeStatusHelper(ctx context.Context, e *memtableRetriever, sctx 
 		return nil, err
 	}
 	checker := privilege.GetPrivilegeManager(sctx)
+	// Hide the address as TIDB_SERVERS_INFO does. On next-gen it can also be the address of a
+	// service node that all keyspaces share.
+	hideInstance := sem.IsEnabled() &&
+		(checker == nil || !checker.RequestDynamicVerification(sctx.GetSessionVars().ActiveRoles, "RESTRICTED_TABLES_ADMIN", false))
 
 	for _, chunkRow := range chunkRows {
 		dbName := chunkRow.GetString(0)
@@ -2667,7 +2671,10 @@ func dataForAnalyzeStatusHelper(ctx context.Context, e *memtableRetriever, sctx 
 		if !chunkRow.IsNull(8) {
 			failReason = chunkRow.GetString(8)
 		}
-		instance := chunkRow.GetString(9)
+		var instance any
+		if !hideInstance {
+			instance = chunkRow.GetString(9)
+		}
 		var procID any
 		if !chunkRow.IsNull(10) {
 			procID = chunkRow.GetUint64(10)

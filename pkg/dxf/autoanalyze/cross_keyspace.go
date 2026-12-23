@@ -40,8 +40,6 @@ type dispatcherJobRecorder struct {
 
 // InsertAnalyzeJob implements types.AnalyzeJobRecorder.
 func (r dispatcherJobRecorder) InsertAnalyzeJob(job *statistics.AnalyzeJob, instance string, _ uint64) error {
-	// TODO: instance is the address of this service node, and users see it in SHOW ANALYZE STATUS.
-	// Hide it there when SEM is on, as TIDB_SERVERS_INFO does.
 	return r.AnalyzeJobRecorder.InsertAnalyzeJob(job, instance, r.procID)
 }
 

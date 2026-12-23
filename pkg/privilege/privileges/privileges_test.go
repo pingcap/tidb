@@ -1463,7 +1463,7 @@ func TestSecurityEnhancedModeInfoschema(t *testing.T) {
 
 	// Even though we have super, we still can't read protected information from tidb_servers_info, cluster_* tables
 	tk.MustQuery(`SELECT COUNT(*) FROM information_schema.tidb_servers_info WHERE ip IS NOT NULL`).Check(testkit.Rows("0"))
-	checkAnalyzeInstance("10.0.0.1:4000")
+	checkAnalyzeInstance("<nil>")
 	err := tk.QueryToErr(`SELECT COUNT(*) FROM information_schema.cluster_info WHERE status_address IS NOT NULL`)
 	require.Error(t, err)
 	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the PROCESS privilege(s) for this operation")
