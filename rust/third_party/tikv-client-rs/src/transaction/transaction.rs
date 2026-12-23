@@ -74,6 +74,7 @@ use crate::transaction::txn_file::{
     build_txn_chunks, request_source_allows_txn_file, txn_file_max_chunks_in_parallel,
     txn_file_pre_split_keys, ChunkBatch, TxnChunkSlice,
 };
+use crate::transaction::txn_request::{TxnRequest, TxnResponse, TxnShard};
 use crate::transaction::unionstore::{
     ManagedPipelinedFlushMetadata, ManagedPipelinedFlushOutcome, MemDb, PipelinedError,
 };
@@ -1244,8 +1245,8 @@ enum FirstLock {
     /// Sent, and answered with something the retry layers handle (a region
     /// or key error, a transport error).
     Answered(
-        crate::request::plan::FirstAttempt<ResponseWithShard<kvrpcpb::PessimisticLockResponse, PessimisticLockShard>>,
-        PessimisticLockShard,
+        crate::request::plan::FirstAttempt<ResponseWithShard<TxnResponse, TxnShard>>,
+        TxnShard,
     ),
     /// Not sent (no route); the request plan takes it from the start.
     NotSent,
@@ -1256,16 +1257,14 @@ enum FirstLock {
 /// ([`Dispatch::execute_attempt_blocking`]).
 fn send_pessimistic_lock_first_blocking<PdC: PdClient>(
     rpc: &Arc<PdC>,
-    plan: &mut PlanBuilder<PdC, Dispatch<kvrpcpb::PessimisticLockRequest>, NoTarget>,
+    plan: &mut PlanBuilder<PdC, Dispatch<TxnRequest>, NoTarget>,
     region: crate::region::RegionWithLeader,
 ) -> FirstLock {
     use crate::request::Shardable;
     let dispatch = plan.plan_mut();
-    let shard = (
-        std::mem::take(&mut dispatch.request.mutations),
-        dispatch.request.wake_up_mode,
-    );
-    dispatch.apply_shard(shard.clone());
+    let request = dispatch.request.pessimistic_lock_mut();
+    let shard = (std::mem::take(&mut request.mutations), request.wake_up_mode);
+    dispatch.apply_shard(TxnShard::PessimisticLock(shard.clone()));
     let Ok(store) = crate::go::block_on(rpc.map_region_to_store_with_replica(
         region,
         dispatch.replica_read_config(),
@@ -1283,7 +1282,7 @@ fn send_pessimistic_lock_first_blocking<PdC: PdClient>(
         &crate::context::Context::background().with_cancellation(crate::async_util::Cancellation::background()),
     );
     match result {
-        Ok(response) if response.region_error.is_none() && response.errors.is_empty() => {
+        Ok(response) if response.is_clean() => {
             // client-go `replicaSelector.onSendSuccess`.
             if !store.forwarded_host.is_empty() {
                 if let Some(proxy_store_id) = store.physical_store_id {
@@ -1295,9 +1294,10 @@ fn send_pessimistic_lock_first_blocking<PdC: PdClient>(
             if let Some(leader) = store.successful_forced_leader_peer() {
                 let _ = crate::go::block_on(rpc.update_leader(store.region_with_leader.ver_id(), leader));
             }
-            FirstLock::Clean(response, shard)
+            FirstLock::Clean(response.into_pessimistic_lock(), shard)
         }
         result => {
+            let shard = TxnShard::PessimisticLock(shard);
             let result = result.map(|response| ResponseWithShard(response, shard.clone()));
             FirstLock::Answered(
                 crate::request::plan::FirstAttempt { region_store: store, result, hints: None, started_at },
@@ -6474,7 +6474,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                 FirstLock::Clean(response, shard) => {
                     match CollectPessimisticLock.merge(vec![Ok(ResponseWithShard(response, shard))]) {
                         Err(Error::PessimisticLockRetry) => {
-                            *request = std::mem::take(&mut plan.plan_mut().request);
+                            *request = std::mem::take(plan.plan_mut().request.pessimistic_lock_mut());
                             None
                         }
                         result => return result,
@@ -6482,7 +6482,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                 }
                 FirstLock::Answered(first, shard) => Some((plan, first, shard)),
                 FirstLock::NotSent => {
-                    *request = std::mem::take(&mut plan.plan_mut().request);
+                    *request = std::mem::take(plan.plan_mut().request.pessimistic_lock_mut());
                     None
                 }
             }
@@ -6509,27 +6509,18 @@ impl<PdC: PdClient> Transaction<PdC> {
         decorated_requests: Option<&Arc<Mutex<BTreeMap<Vec<Vec<u8>>, kvrpcpb::PessimisticLockRequest>>>>,
         resource_group_tag: &[u8],
         resource_group_tagger: &Option<crate::kv::ResourceGroupTagger>,
-    ) -> PlanBuilder<PdC, Dispatch<kvrpcpb::PessimisticLockRequest>, NoTarget> {
+    ) -> PlanBuilder<PdC, Dispatch<TxnRequest>, NoTarget> {
         let timing_for_dispatch = timing.clone();
-        let mut plan = self.plan(request);
+        let mut plan = self.plan(TxnRequest::from(request));
         if let Some(decorated_requests) = decorated_requests {
             let resource_group_tag = resource_group_tag.to_vec();
             let resource_group_tagger = resource_group_tagger.clone();
             let decorated_requests = Arc::clone(decorated_requests);
             plan = plan.decorate_shard_request(
-                |request| {
-                    request
-                        .mutations
-                        .iter()
-                        .map(|mutation| mutation.key.clone())
-                        .collect()
-                },
+                TxnRequest::keys,
                 move |request| {
-                    let identity = request
-                        .mutations
-                        .iter()
-                        .map(|mutation| mutation.key.clone())
-                        .collect::<Vec<_>>();
+                    let identity = request.keys();
+                    let request = request.pessimistic_lock_mut();
                     let cached = decorated_requests.lock().unwrap().get(&identity).cloned();
                     if let Some(cached) = cached {
                         *request = cached;
@@ -6548,7 +6539,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             );
         }
         plan.prepare_request(move |request| {
-            timing_for_dispatch.prepare(request)?;
+            timing_for_dispatch.prepare(request.pessimistic_lock_mut())?;
             Ok(())
         })
         .priority(self.options.priority)
@@ -6564,9 +6555,9 @@ impl<PdC: PdClient> Transaction<PdC> {
         &self,
         mut request: kvrpcpb::PessimisticLockRequest,
         mut answered: Option<(
-            PlanBuilder<PdC, Dispatch<kvrpcpb::PessimisticLockRequest>, NoTarget>,
-            crate::request::plan::FirstAttempt<ResponseWithShard<kvrpcpb::PessimisticLockResponse, PessimisticLockShard>>,
-            PessimisticLockShard,
+            PlanBuilder<PdC, Dispatch<TxnRequest>, NoTarget>,
+            crate::request::plan::FirstAttempt<ResponseWithShard<TxnResponse, TxnShard>>,
+            TxnShard,
         )>,
         timing: PessimisticLockDispatchTiming,
         decorated_requests: Option<Arc<Mutex<BTreeMap<Vec<Vec<u8>>, kvrpcpb::PessimisticLockRequest>>>>,
@@ -6594,7 +6585,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             };
             // The retry layers below consume the plan; a retry they answer
             // with starts again from this request.
-            request = plan.plan_mut().request.clone();
+            request = plan.plan_mut().request.pessimistic_lock().clone();
             let mut plan = plan
                 .resolve_lock_with_context_and_pessimistic_region(
                     self.timestamp.clone(),
@@ -11387,7 +11378,7 @@ impl<PdC: PdClient> Committer<PdC> {
         request: kvrpcpb::PrewriteRequest,
         rpc_interceptor: Option<RpcInterceptorChain>,
         source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
-    ) -> Result<Vec<kvrpcpb::PrewriteResponse>> {
+    ) -> Result<Vec<Box<kvrpcpb::PrewriteResponse>>> {
         let has_static_resource_group_tag = self.settings.resource_group_tag.is_some();
         let resource_group_tagger = self.settings.resource_group_tagger.clone();
         let mut plan = plan_with_keyspace_name(
@@ -11399,17 +11390,11 @@ impl<PdC: PdClient> Committer<PdC> {
             self.resource_control.clone(),
             self.ru_details.clone(),
             ReplicaReadConfig::default(),
-            request,
+            TxnRequest::from(request),
         );
         if !has_static_resource_group_tag && resource_group_tagger.is_some() {
             plan = plan.decorate_shard_request(
-                |request| {
-                    request
-                        .mutations
-                        .iter()
-                        .map(|mutation| mutation.key.clone())
-                        .collect()
-                },
+                TxnRequest::keys,
                 move |request| {
                     apply_transaction_resource_group_tagger(
                         request,
@@ -11433,7 +11418,7 @@ impl<PdC: PdClient> Committer<PdC> {
                 self.settings.prewrite_lock_policy == PrewriteEncounterLockPolicy::NoResolve,
                 matches!(self.options.kind, TransactionKind::Optimistic),
             );
-        if let Some(owner) = source_retry_owner {
+        let responses = if let Some(owner) = source_retry_owner {
             plan.source_retry_owner(Arc::clone(&owner))
                     .retry_multi_region_with_source_retry_owner(
                         self.options.retry_options.region_backoff.clone(),
@@ -11449,7 +11434,8 @@ impl<PdC: PdClient> Committer<PdC> {
                     .extract_error()
                     .plan()
                     .execute_once_blocking()
-        }
+        }?;
+        Ok(responses.into_iter().map(TxnResponse::into_prewrite).collect())
     }
 
     /// [`Self::prepare_primary_commit_timestamp`] on the caller's goroutine (Part F): the same steps,
@@ -11571,7 +11557,7 @@ impl<PdC: PdClient> Committer<PdC> {
         req: kvrpcpb::CommitRequest,
         rpc_interceptor: RpcInterceptorChain,
         source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
-    ) -> Result<Vec<Result<kvrpcpb::CommitResponse>>> {
+    ) -> Result<Vec<Result<TxnResponse>>> {
         let plan = plan_with_keyspace_name(
             self.rpc.clone(),
             self.keyspace,
@@ -11581,7 +11567,7 @@ impl<PdC: PdClient> Committer<PdC> {
             self.resource_control.clone(),
             self.ru_details.clone(),
             ReplicaReadConfig::default(),
-            req,
+            TxnRequest::from(req),
         )
         .priority(self.options.priority)
         .resolve_lock_with_context(
@@ -11919,11 +11905,11 @@ impl<PdC: PdClient> Committer<PdC> {
             self.resource_control,
             self.ru_details,
             ReplicaReadConfig::default(),
-            req,
+            TxnRequest::from(req),
         );
         if !has_static_resource_group_tag && resource_group_tagger.is_some() {
             plan = plan.decorate_shard_request(
-                |request| request.keys.clone(),
+                TxnRequest::keys,
                 move |request| {
                     apply_transaction_resource_group_tagger(
                         request,

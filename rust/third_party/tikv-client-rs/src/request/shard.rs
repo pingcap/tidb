@@ -705,7 +705,8 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
     }
 
     fn point_key(&self) -> Option<&[u8]> {
-        (&self.request as &dyn std::any::Any)
+        self.request
+            .as_any()
             .downcast_ref::<crate::proto::kvrpcpb::GetRequest>()
             .map(|request| request.key.as_slice())
     }
@@ -866,7 +867,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
             .iter()
             .map(|lock| lock.key.clone())
             .collect::<Vec<_>>();
-        let request = &mut self.request as &mut dyn std::any::Any;
+        let request = self.request.as_any_mut();
         if let Some(request) = request.downcast_mut::<crate::proto::kvrpcpb::BatchGetRequest>() {
             request.keys = keys;
             self.refresh_snapshot_replica_read_adjustment();

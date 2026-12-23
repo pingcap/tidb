@@ -384,7 +384,7 @@ impl<Req: KvRequest> Dispatch<Req> {
         ) else {
             return;
         };
-        let request = &self.request as &dyn std::any::Any;
+        let request = self.request.as_any();
         let item_count = request
             .downcast_ref::<kvrpcpb::BatchGetRequest>()
             .map(|request| request.keys.len())
@@ -418,7 +418,7 @@ impl<Req: KvRequest> Dispatch<Req> {
         duration: Duration,
         result: &Result<Box<dyn std::any::Any>>,
     ) {
-        let request = &self.request as &dyn std::any::Any;
+        let request = self.request.as_any();
         let response = result.as_ref().ok();
         // client-go `actionPessimisticLock.handleSingleBatch`: each lock RPC
         // charges `LockRPCTime`/`LockRPCCount`, and one whose keys all locked
@@ -1406,11 +1406,8 @@ impl<Req: KvRequest> Dispatch<Req> {
             }
         }
         let result = stats.done_with_elapsed(result, rpc_duration);
-        result.and_then(|r| {
-            let mut response = *r
-                .downcast()
-                .expect("Downcast failed: request and response type mismatch");
-            let exec_details = crate::store::exec_details_v2_mut(&mut response);
+        result.and_then(|mut response| {
+            let exec_details = crate::store::exec_details_v2_mut(response.as_mut());
             if let Some(details) = exec_details.filter(|_| {
                 self.physical_endpoint_type == crate::store::EndpointType::TiKv
                     && !crate::resource_control::should_bypass(&self.request)
@@ -1427,6 +1424,7 @@ impl<Req: KvRequest> Dispatch<Req> {
                     self.ru_details().map(Arc::as_ref),
                 );
             }
+            let mut response = self.request.typed_response(response);
             self.request
                 .decode_response(&mut response, self.env.response_codec.as_ref())?;
             self.request

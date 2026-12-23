@@ -115,6 +115,7 @@ mod sync_snapshot;
 mod sync_transaction;
 mod union_store;
 mod txn_file;
+mod txn_request;
 pub use txn_file::{
     build_txn_file_max_backoff_ms, close_txn_file_idle_connections, is_request_source_use_txn_file,
     set_build_txn_file_max_backoff_ms,

@@ -90,6 +90,13 @@ pub trait KvRequest: Request + Sized + Clone + Sync + Send + 'static {
         false
     }
 
+    /// The transport's response as this request's own type.
+    fn typed_response(&self, response: Box<dyn std::any::Any>) -> Self::Response {
+        *response
+            .downcast()
+            .expect("Downcast failed: request and response type mismatch")
+    }
+
     /// Decode transport-level response fields before plans inspect retry, lock, or
     /// user-visible key data. API V2 implementations use this to mirror
     /// client-go's `Codec.DecodeResponse` placement.
