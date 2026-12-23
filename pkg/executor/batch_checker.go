@@ -312,6 +312,8 @@ func observeDMLRow(sctx sessionctx.Context, t table.Table, h kv.Handle, oldRow [
 	return sctx.GetSessionVars().TxnCtx.RowVersions.Observe(tablecodec.EncodeRowKeyWithHandle(id, h), ts)
 }
 
+// getOldRow decodes the existing row for a duplicate key. For a partitioned
+// table, pass the physical partition as t so RecordPrefix uses its ID.
 // A primary key probe already read and recorded the old row. Only a handle
 // obtained from a unique index still needs a lookup.
 func (e *InsertValues) getOldRow(ctx context.Context, txn kv.Transaction, t table.Table, handle kv.Handle, raw []byte) ([]types.Datum, error) {

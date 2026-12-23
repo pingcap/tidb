@@ -380,7 +380,9 @@ type CopTask struct {
 	IndexPlanFinished bool
 	// KeepOrder indicates if the plan scans data by order.
 	KeepOrder bool
-	// NeedExtraProj restores the expected columns after a scan adds a handle or omits a row version.
+	// NeedExtraProj requests a projection to drop the extra handle from a double
+	// read or index merge. For a covering locking read, the projection supplies
+	// NULL for the row version because the index scan never reads the table row.
 	NeedExtraProj bool
 	// OriginSchema is the target schema to be projected to when NeedExtraProj is true.
 	OriginSchema *expression.Schema

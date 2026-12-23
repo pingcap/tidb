@@ -448,8 +448,10 @@ func (e *PointGetExecutor) Next(ctx context.Context, req *chunk.Chunk) error {
 	if err != nil {
 		return err
 	}
-	// The row value contains neither the physical partition ID nor the
-	// commit TS. Leave the version NULL for reads from the transaction buffer.
+	// The physical partition ID is not stored in the row value. It can still
+	// be required by SelectLock even when UnionScan has been eliminated.
+	// The commit TS comes from the same read as the row. Leave it NULL for
+	// values read from the transaction buffer.
 	for i, col := range schema.Columns {
 		switch col.ID {
 		case model.ExtraPhysTblID:
@@ -619,7 +621,9 @@ func fillRowChecksum(
 }
 
 // getAndLock applies the same isolation rules to the index key and row key.
-// RC locks existing keys only. RR locks before reading, including missing keys.
+// RC locks only existing keys and can use the value returned by the lock request.
+// RR locks before reading, including missing keys. The subsequent get can
+// reuse the value and commit TS from the pessimistic lock cache.
 func (e *PointGetExecutor) getAndLock(ctx context.Context, key kv.Key) ([]byte, error) {
 	if e.lock && len(key) != 0 {
 		if err := checkMaxExecutionTimeExceeded(e.Ctx()); err != nil {
@@ -682,13 +686,17 @@ func (e *PointGetExecutor) rowValue(key kv.Key, entry kv.ValueEntry) ([]byte, er
 	return entry.Value, nil
 }
 
+// get checks the transaction buffer first because a local write can supersede
+// a cached value. Locking reads then check the pessimistic lock cache before
+// falling back to the statement snapshot.
 func (e *PointGetExecutor) get(ctx context.Context, key kv.Key) ([]byte, error) {
 	if len(key) == 0 {
 		return nil, kv.ErrNotExist
 	}
 	vars := e.Ctx().GetSessionVars()
 	if e.txn.Valid() && !e.txn.IsReadOnly() {
-		// The pessimistic statement snapshot can differ from the transaction snapshot.
+		// Read the buffer directly. In a pessimistic transaction, txn.Get can
+		// fall back to a different snapshot than the one for this statement.
 		val, err := kv.GetValue(ctx, e.txn.GetMemBuffer(), key)
 		if !kv.IsErrNotFound(err) {
 			return val, err

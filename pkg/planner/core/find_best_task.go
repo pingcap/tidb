@@ -2562,8 +2562,9 @@ func isPointGetConvertableSchema(ds *logicalop.DataSource, singlePoint bool) boo
 		if col.Name.L == model.ExtraHandleName.L {
 			continue
 		}
-		// PointGet supplies these synthetic columns from the key and the
-		// value read. Neither column has a public schema state.
+		// PointGet supplies the physical partition ID needed by UnionScan and
+		// SelectLock. It also supplies the internal commit TS for row version
+		// checks. Neither synthetic column has a public schema state.
 		if singlePoint && (col.ID == model.ExtraPhysTblID || (col.ID == model.ExtraCommitTSID && ds.InternalRowVersion)) {
 			continue
 		}
