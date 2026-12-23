@@ -69,6 +69,7 @@ var (
 	_ StmtNode = &SetResourceGroupStmt{}
 	_ StmtNode = &TrafficStmt{}
 	_ StmtNode = &RecommendIndexStmt{}
+	_ StmtNode = &RepairAffinityTableGroupStmt{}
 
 	_ Node = &PrivElem{}
 	_ Node = &VariableAssignment{}
@@ -4279,7 +4280,7 @@ func RedactURL(str string) string {
 	// Unknown keys may be new secrets, misspellings, or parts of split secret values.
 	var queryKeys map[string]bool
 	switch strings.ToLower(scheme) {
-	case "s3", "ks3", "oss":
+	case "s3", "ks3", "oss", "tos":
 		queryKeys = map[string]bool{
 			// Endpoints can embed userinfo or signed query credentials.
 			"endpoint":                true,
@@ -4416,6 +4417,35 @@ func (n *CancelDistributionJobStmt) Restore(ctx *format.RestoreCtx) error {
 	ctx.WriteKeyWord("CANCEL DISTRIBUTION JOB ")
 	ctx.WritePlainf("%d", n.JobID)
 	return nil
+}
+
+// RepairAffinityTableGroupStmt is a synchronous admin statement to repair the PD affinity groups
+// of an affinity table group without running a persisted DDL job.
+type RepairAffinityTableGroupStmt struct {
+	stmtNode
+
+	GroupName CIStr
+	Force     bool
+}
+
+// Restore implements Node interface.
+func (n *RepairAffinityTableGroupStmt) Restore(ctx *format.RestoreCtx) error {
+	ctx.WriteKeyWord("ADMIN REPAIR AFFINITY TABLE GROUP ")
+	ctx.WriteName(n.GroupName.O)
+	if n.Force {
+		ctx.WriteKeyWord(" FORCE")
+	}
+	return nil
+}
+
+// Accept implements Node Accept interface.
+func (n *RepairAffinityTableGroupStmt) Accept(v Visitor) (Node, bool) {
+	newNode, skipChildren := v.Enter(n)
+	if skipChildren {
+		return v.Leave(newNode)
+	}
+	n = newNode.(*RepairAffinityTableGroupStmt)
+	return v.Leave(n)
 }
 
 // Ident is the table identifier composed of schema name and table name.
@@ -4649,11 +4679,24 @@ func (n *TableOptimizerHint) Restore(ctx *format.RestoreCtx) error {
 			table.Restore(ctx)
 		}
 	case "use_index", "ignore_index", "use_index_merge", "force_index", "order_index", "no_order_index",
-		"index_lookup_pushdown", "no_index_lookup_pushdown", "skip_scan", "no_skip_scan":
+		"index_lookup_pushdown", "no_index_lookup_pushdown", "skip_scan":
 		n.Tables[0].Restore(ctx)
 		ctx.WritePlain(" ")
 		for i, index := range n.Indexes {
 			if i != 0 {
+				ctx.WritePlain(", ")
+			}
+			ctx.WriteName(index.String())
+		}
+	case "no_skip_scan":
+		if len(n.Tables) == 0 {
+			break
+		}
+		n.Tables[0].Restore(ctx)
+		for i, index := range n.Indexes {
+			if i == 0 {
+				ctx.WritePlain(" ")
+			} else {
 				ctx.WritePlain(", ")
 			}
 			ctx.WriteName(index.String())

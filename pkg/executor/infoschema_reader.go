@@ -83,6 +83,7 @@ import (
 	sem "github.com/pingcap/tidb/pkg/util/sem/compat"
 	"github.com/pingcap/tidb/pkg/util/servermemorylimit"
 	"github.com/pingcap/tidb/pkg/util/set"
+	"github.com/pingcap/tidb/pkg/util/sqlescape"
 	"github.com/pingcap/tidb/pkg/util/stringutil"
 	"github.com/pingcap/tidb/pkg/util/syncutil"
 	"github.com/tikv/client-go/v2/tikv"
@@ -104,10 +105,24 @@ type memtableRetriever struct {
 	initialized bool
 	extractor   base.MemTablePredicateExtractor
 	is          infoschema.InfoSchema
+	// historicalIS is the schema an explicit historical read selected for its
+	// read time when the executor was built.
+	historicalIS infoschema.InfoSchema
 
 	memTracker      *memory.Tracker
 	accMemPerBatch  int64
 	accMemRecordCnt int
+}
+
+// historicalStmtInfoSchema returns is, the schema the statement was planned
+// with, if the statement is an explicit historical read under tidb_snapshot or
+// a stale read, and nil otherwise.
+func historicalStmtInfoSchema(sctx sessionctx.Context, is infoschema.InfoSchema) infoschema.InfoSchema {
+	vars := sctx.GetSessionVars()
+	if vars.SnapshotTS != 0 || vars.StmtCtx.IsStaleness || vars.TxnCtx.IsStaleness {
+		return is
+	}
+	return nil
 }
 
 // retrieve implements the infoschemaRetriever interface
@@ -126,12 +141,14 @@ func (e *memtableRetriever) retrieve(ctx context.Context, sctx sessionctx.Contex
 		// Because the transaction should have been activated in MemTableReaderExec Open().
 		// Why not just activate the txn here (sctx.Txn(true)) and do it in Open() instead?
 		// Because it could DATA RACE here and in Open() it's safe.
-		if sctx.GetSessionVars().InTxn() {
-			ts := sctx.GetSessionVars().TxnCtx.StartTS
-			if sctx.GetSessionVars().SnapshotTS != 0 {
-				ts = sctx.GetSessionVars().SnapshotTS
-			}
-			e.is, err = domain.GetDomain(sctx).GetSnapshotInfoSchema(ts)
+		vars := sctx.GetSessionVars()
+		if e.historicalIS != nil {
+			// An explicit historical read uses the schema the statement selected
+			// for its read time. Looking it up again by time would get the newest
+			// cached schema, which may be older than the one at that time.
+			e.is = e.historicalIS
+		} else if vars.InTxn() {
+			e.is, err = domain.GetDomain(sctx).GetSnapshotInfoSchema(vars.TxnCtx.StartTS)
 			if err != nil {
 				return nil, errors.Trace(err)
 			}
@@ -632,12 +649,16 @@ func (e *memtableRetriever) setDataFromReferConst(ctx context.Context, sctx sess
 			if ast.ReferOptionType(fk.OnDelete) != 0 {
 				deleteRule = ast.ReferOptionType(fk.OnDelete).String()
 			}
+			refSchema := fk.RefSchema
+			if refSchema.L == "" {
+				refSchema = schema
+			}
 			record := types.MakeDatums(
 				infoschema.CatalogVal, // CONSTRAINT_CATALOG
 				schema.O,              // CONSTRAINT_SCHEMA
 				fk.Name.O,             // CONSTRAINT_NAME
 				infoschema.CatalogVal, // UNIQUE_CONSTRAINT_CATALOG
-				schema.O,              // UNIQUE_CONSTRAINT_SCHEMA
+				refSchema.O,           // UNIQUE_CONSTRAINT_SCHEMA
 				"PRIMARY",             // UNIQUE_CONSTRAINT_NAME
 				"NONE",                // MATCH_OPTION
 				updateRule,            // UPDATE_RULE
@@ -981,7 +1002,7 @@ func (e *memtableRetriever) setDataFromCheckConstraints(ctx context.Context, sct
 		}
 		for _, table := range tables {
 			if len(table.Constraints) > 0 {
-				if checker != nil && !checker.RequestVerification(sctx.GetSessionVars().ActiveRoles, schema.L, table.Name.L, "", mysql.SelectPriv) {
+				if checker != nil && !checker.RequestVerification(sctx.GetSessionVars().ActiveRoles, schema.L, table.Name.L, "", mysql.AllTablePrivMask) {
 					continue
 				}
 				for _, constraint := range table.Constraints {
@@ -1026,7 +1047,7 @@ func (e *memtableRetriever) setDataFromTiDBCheckConstraints(ctx context.Context,
 	for i, table := range tables {
 		schema := schemas[i]
 		if len(table.Constraints) > 0 {
-			if checker != nil && !checker.RequestVerification(sctx.GetSessionVars().ActiveRoles, schema.L, table.Name.L, "", mysql.SelectPriv) {
+			if checker != nil && !checker.RequestVerification(sctx.GetSessionVars().ActiveRoles, schema.L, table.Name.L, "", mysql.AllTablePrivMask) {
 				continue
 			}
 			for _, constraint := range table.Constraints {
@@ -1300,6 +1321,10 @@ func (e *hugeMemTableRetriever) dataForColumnsInTable(
 		if colType == mysql.TypeVarString {
 			colType = mysql.TypeVarchar
 		}
+		var srsID any
+		if col.HasSRID {
+			srsID = uint64(col.SRID)
+		}
 		record := types.MakeDatums(
 			infoschema.CatalogVal, // TABLE_CATALOG
 			schema.O,              // TABLE_SCHEMA
@@ -1308,7 +1333,7 @@ func (e *hugeMemTableRetriever) dataForColumnsInTable(
 			ordinalPos[i],         // ORDINAL_POSITION
 			columnDefault,         // COLUMN_DEFAULT
 			columnDesc.Null,       // IS_NULLABLE
-			types.TypeToStr(colType, ft.GetCharset()), // DATA_TYPE
+			types.TypeToStrWithSubtype(colType, ft.GetCharset(), ft.GetGeometryType()), // DATA_TYPE
 			charMaxLen,           // CHARACTER_MAXIMUM_LENGTH
 			charOctLen,           // CHARACTER_OCTET_LENGTH
 			numericPrecision,     // NUMERIC_PRECISION
@@ -1322,7 +1347,7 @@ func (e *hugeMemTableRetriever) dataForColumnsInTable(
 			strings.ToLower(privileges.PrivToString(priv, mysql.AllColumnPrivs, mysql.Priv2Str)), // PRIVILEGES
 			columnDesc.Comment,      // COLUMN_COMMENT
 			col.GeneratedExprString, // GENERATION_EXPRESSION
-			nil,                     // SRS_ID
+			srsID,                   // SRS_ID
 		)
 		e.rows = append(e.rows, record)
 	}
@@ -2347,7 +2372,7 @@ func (e *memtableRetriever) setDataFromTableConstraints(ctx context.Context, sct
 		if !ex.HasConstraintSchema(schema.L) {
 			continue
 		}
-		if checker != nil && !checker.RequestVerification(sctx.GetSessionVars().ActiveRoles, schema.L, tbl.Name.L, "", mysql.AllPrivMask) {
+		if checker != nil && !checker.RequestVerification(sctx.GetSessionVars().ActiveRoles, schema.L, tbl.Name.L, "", mysql.AllTablePrivMask) {
 			continue
 		}
 
@@ -2407,6 +2432,25 @@ func (e *memtableRetriever) setDataFromTableConstraints(ctx context.Context, sct
 				schema.O,                  // TABLE_SCHEMA
 				tbl.Name.O,                // TABLE_NAME
 				infoschema.ForeignKeyType, // CONSTRAINT_TYPE
+			)
+			rows = append(rows, record)
+			e.recordMemoryConsume(record)
+		}
+		for _, constraint := range tbl.Constraints {
+			// information_schema.CHECK_CONSTRAINTS reports only public constraints.
+			if constraint.State != model.StatePublic {
+				continue
+			}
+			if !ex.HasConstraint(constraint.Name.L) {
+				continue
+			}
+			record := types.MakeDatums(
+				infoschema.CatalogVal, // CONSTRAINT_CATALOG
+				schema.O,              // CONSTRAINT_SCHEMA
+				constraint.Name.O,     // CONSTRAINT_NAME
+				schema.O,              // TABLE_SCHEMA
+				tbl.Name.O,            // TABLE_NAME
+				infoschema.CheckType,  // CONSTRAINT_TYPE
 			)
 			rows = append(rows, record)
 			e.recordMemoryConsume(record)
@@ -3663,7 +3707,41 @@ var tiflashTargetTableName = map[string]string{
 	"tiflash_indexes":  "dt_local_indexes",
 }
 
-func (e *TiFlashSystemTableRetriever) dataForTiFlashSystemTables(ctx context.Context, sctx sessionctx.Context, tidbDatabases string, tidbTables string) ([][]types.Datum, error) {
+// escapeTiFlashStringLiteral escapes value as a SQL string literal for queries sent to TiFlash.
+// TiFlash's parser does not recognize MySQL's \Z escape for ASCII SUB (0x1a) and decodes it
+// as a literal 'Z', so rewrite that escape to \x1a.
+func escapeTiFlashStringLiteral(value string) string {
+	escaped := sqlescape.MustEscapeSQL("%?", value)
+	if !strings.ContainsRune(value, '\x1a') {
+		return escaped
+	}
+	var b strings.Builder
+	b.Grow(len(escaped) + 2)
+	for i := 0; i < len(escaped); i++ {
+		if escaped[i] == '\\' && i+1 < len(escaped) {
+			if escaped[i+1] == 'Z' {
+				b.WriteString(`\x1a`)
+			} else {
+				b.WriteByte('\\')
+				b.WriteByte(escaped[i+1])
+			}
+			i++
+			continue
+		}
+		b.WriteByte(escaped[i])
+	}
+	return b.String()
+}
+
+func escapeTiFlashStringList(values []string) string {
+	escaped := make([]string, len(values))
+	for i, value := range values {
+		escaped[i] = escapeTiFlashStringLiteral(value)
+	}
+	return strings.Join(escaped, ",")
+}
+
+func (e *TiFlashSystemTableRetriever) dataForTiFlashSystemTables(ctx context.Context, sctx sessionctx.Context, tidbDatabases set.StringSet, tidbTables set.StringSet) ([][]types.Datum, error) {
 	maxCount := 1024
 	targetTable := tiflashTargetTableName[e.table.Name.L]
 
@@ -3671,13 +3749,23 @@ func (e *TiFlashSystemTableRetriever) dataForTiFlashSystemTables(ctx context.Con
 	// Add filter for keyspace_id if tidb is running in the keyspace mode.
 	if keyspace.GetKeyspaceNameBySettings() != "" {
 		keyspaceID := uint32(sctx.GetStore().GetCodec().GetKeyspaceID())
-		filters = append(filters, fmt.Sprintf("keyspace_id=%d", keyspaceID))
+		filters = append(filters, sqlescape.MustEscapeSQL("keyspace_id=%?", keyspaceID))
 	}
 	if len(tidbDatabases) > 0 {
-		filters = append(filters, fmt.Sprintf("tidb_database IN (%s)", strings.ReplaceAll(tidbDatabases, "\"", "'")))
+		dbNames := make([]string, 0, len(tidbDatabases))
+		for db := range tidbDatabases {
+			dbNames = append(dbNames, db)
+		}
+		slices.Sort(dbNames)
+		filters = append(filters, fmt.Sprintf("tidb_database IN (%s)", escapeTiFlashStringList(dbNames)))
 	}
 	if len(tidbTables) > 0 {
-		filters = append(filters, fmt.Sprintf("tidb_table IN (%s)", strings.ReplaceAll(tidbTables, "\"", "'")))
+		tableNames := make([]string, 0, len(tidbTables))
+		for table := range tidbTables {
+			tableNames = append(tableNames, table)
+		}
+		slices.Sort(tableNames)
+		filters = append(filters, fmt.Sprintf("tidb_table IN (%s)", escapeTiFlashStringList(tableNames)))
 	}
 	sql := fmt.Sprintf("SELECT * FROM system.%s", targetTable)
 	if len(filters) > 0 {
@@ -4134,10 +4222,14 @@ func (e *memtableRetriever) setDataFromIndexUsage(ctx context.Context, sctx sess
 		idxs := ex.ListIndexes(tbl)
 		for _, idx := range idxs {
 			row := make([]types.Datum, 0, 14)
-			usage := dom.StatsHandle().GetIndexUsage(tbl.ID, idx.ID)
+			usage := dom.StatsHandle().Usage().GetIndexUsage(tbl.ID, idx.ID)
 			row = append(row, types.NewStringDatum(schema.O))
 			row = append(row, types.NewStringDatum(tbl.Name.O))
-			row = append(row, types.NewStringDatum(idx.Name))
+			indexName := idx.Name
+			if indexName == lowerPrimaryKeyName {
+				indexName = mysql.PrimaryKeyName
+			}
+			row = append(row, types.NewStringDatum(indexName))
 			row = append(row, types.NewIntDatum(int64(usage.QueryTotal)))
 			row = append(row, types.NewIntDatum(int64(usage.KvReqTotal)))
 			row = append(row, types.NewIntDatum(int64(usage.RowAccessTotal)))
@@ -4278,6 +4370,7 @@ func (e *memtableRetriever) setDataFromSchemataExtensions(ctx sessionctx.Context
 		} else {
 			record = append(record, types.NewStringDatum(""))
 		}
+		e.recordMemoryConsume(record)
 		rows = append(rows, record)
 	}
 	e.rows = rows
@@ -4415,6 +4508,7 @@ func (e *memtableRetriever) setDataFromTiDBMViews(ctx context.Context, sctx sess
 			tbl.MaterializedView.RefreshNext,      // REFRESH_NEXT
 		)
 		rows = append(rows, record)
+		e.recordMemoryConsume(record)
 	}
 	e.rows = rows
 	return nil
@@ -4617,6 +4711,7 @@ func (e *memtableRetriever) setDataFromTiDBMLogs(ctx context.Context, sctx sessi
 			purgeNext,                      // PURGE_NEXT
 		)
 		rows = append(rows, record)
+		e.recordMemoryConsume(record)
 	}
 	e.rows = rows
 	return nil
@@ -4811,6 +4906,7 @@ func (e *memtableRetriever) setDataFromTiDBTableMViewDependencies(ctx context.Co
 				dep.name,              // MVIEW_NAME
 			)
 			rows = append(rows, record)
+			e.recordMemoryConsume(record)
 		}
 	}
 	e.rows = rows

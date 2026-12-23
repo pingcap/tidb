@@ -185,6 +185,7 @@ func (a *recordSet) Next(ctx context.Context, req *chunk.Chunk) (err error) {
 	if a.stmt != nil {
 		if err := a.stmt.Ctx.GetSessionVars().SQLKiller.HandleSignal(); err != nil {
 			a.stmt.abortStatementRU()
+			a.lastErrs = append(a.lastErrs, err)
 			return err
 		}
 	}
@@ -203,18 +204,20 @@ func (a *recordSet) Next(ctx context.Context, req *chunk.Chunk) (err error) {
 	if e == nil {
 		err = exeerrors.ErrQueryInterrupted.GenWithStackByArgs()
 		a.lastErrs = append(a.lastErrs, err)
-		return err
+		return a.stmt.Ctx.GetSessionVars().StmtCtx.RedactExecError(err)
 	}
 
 	err = a.stmt.next(ctx, e, req)
 	if err != nil {
+		// A kill can cancel an in-flight fetch after the SQLKiller check above.
+		err = NormalizeStmtCancellationError(a.stmt.Ctx.GetSessionVars(), err)
 		if errors.Cause(err) == context.DeadlineExceeded {
 			if maxExecErr := checkMaxExecutionTimeExceeded(a.stmt.Ctx); maxExecErr != nil {
 				err = maxExecErr
 			}
 		}
 		a.lastErrs = append(a.lastErrs, err)
-		return err
+		return a.stmt.Ctx.GetSessionVars().StmtCtx.RedactExecError(err)
 	}
 	if numRows := req.NumRows(); numRows != 0 {
 		a.returnedRows += uint64(numRows)
@@ -301,6 +304,9 @@ func (a *recordSet) Finish() error {
 	})
 	if err != nil {
 		a.lastErrs = append(a.lastErrs, err)
+		if a.stmt != nil {
+			err = a.stmt.Ctx.GetSessionVars().StmtCtx.RedactExecError(err)
+		}
 	}
 	return err
 }
@@ -750,7 +756,9 @@ func (a *ExecStmt) Exec(ctx context.Context) (rs sqlexec.RecordSet, err error) {
 		}
 		sVal, err2 := sctx.GetSessionVars().GetSessionOrGlobalSystemVar(ctx, vardef.TiDBSysProcScanConcurrency)
 		terror.Log(err2)
-		if err2 == nil {
+		// A DDL waits for its ANALYZE, so the background scan concurrency does not
+		// apply to it. The DDL worker sets the scan concurrency of this session.
+		if err2 == nil && !sctx.GetSessionVars().EnableDDLAnalyzeExecOpt {
 			concurrency, err3 := strconv.ParseInt(sVal, 10, 64)
 			terror.Log(err3)
 			if err3 == nil {
@@ -1804,9 +1812,10 @@ func (a *ExecStmt) FinishExecuteStmt(txnTS uint64, err error, hasMoreResults boo
 				// Only record the read keys in write statement which affect row more than 0.
 				a.Ctx.GetTxnWriteThroughputSLI().AddReadKeys(processedKeys)
 			}
-			sessVars.KeysExamined += uint64(processedKeys)
 		}
 	}
+	// Count the same keys as the tidb_max_keys_read budget.
+	sessVars.KeysExamined += sessVars.StmtCtx.KeysRead.Load()
 	succ := err == nil
 	if a.Plan != nil {
 		// If this statement has a Plan, the StmtCtx.plan should have been set when it comes here,

@@ -55,6 +55,7 @@ import (
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/domain/serverinfo"
 	"github.com/pingcap/tidb/pkg/domain/sqlsvrapi"
+	dxfautoanalyze "github.com/pingcap/tidb/pkg/dxf/autoanalyze"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/dxf/framework/scheduler"
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor"
@@ -124,6 +125,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/backoff"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/coldpath"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
@@ -152,7 +154,6 @@ import (
 	"github.com/tikv/client-go/v2/trace"
 	"github.com/tikv/client-go/v2/txnkv/transaction"
 	tikvutil "github.com/tikv/client-go/v2/util"
-	gouberatomic "go.uber.org/atomic"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -1820,6 +1821,7 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 		Command:               command,
 		Plan:                  p,
 		BriefBinaryPlan:       plannercore.GetBriefBinaryPlan(p),
+		RedactPlanValues:      p != nil && s.sessionVars.StmtCtx.ReadsMaskedColumn,
 		RuntimeStatsColl:      s.sessionVars.StmtCtx.RuntimeStatsColl,
 		Time:                  t,
 		State:                 s.Status(),
@@ -1842,14 +1844,19 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 		SessionAlias:          s.sessionVars.SessionAlias,
 		CursorTracker:         s.cursorTracker,
 	}
+	if pi.RedactPlanValues {
+		pi.PlanExplainRows = plannercore.GetExplainRowsForPlan(p)
+	}
 	oldPi := s.ShowProcess()
 	if p == nil {
 		// Store the last valid plan when the current plan is nil.
 		// This is for `explain for connection` statement has the ability to query the last valid plan.
-		if oldPi != nil && oldPi.Plan != nil && len(oldPi.BriefBinaryPlan) > 0 {
+		if oldPi != nil && oldPi.Plan != nil && (len(oldPi.BriefBinaryPlan) > 0 || len(oldPi.PlanExplainRows) > 0) {
 			pi.Plan = oldPi.Plan
 			pi.RuntimeStatsColl = oldPi.RuntimeStatsColl
 			pi.BriefBinaryPlan = oldPi.BriefBinaryPlan
+			pi.PlanExplainRows = oldPi.PlanExplainRows
+			pi.RedactPlanValues = oldPi.RedactPlanValues
 		}
 	}
 	// Preserve the statement start time across process-info updates and retries.
@@ -1873,6 +1880,28 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 		pi.Host = s.sessionVars.User.Hostname
 	}
 	s.processInfo.Store(&pi)
+}
+
+// ForgetLastStatement drops the statement context and the process info of the last statement, for
+// a session that then shows as a process without a statement of its own. The warnings and the
+// SET_VAR restores of the last statement are lost.
+func (s *session) ForgetLastStatement() {
+	// The old context has the runaway checker of the last statement. Its deadline is in the
+	// past, so the checker would get the process killed.
+	s.sessionVars.StmtCtx = s.sessionVars.InitStatementContext()
+	// SetProcessInfo copies the plan of the old process info when the new statement has none.
+	s.processInfo.Store(nil)
+}
+
+// ShowAsRunning shows sql as the running statement of an internal session until done is called.
+// Track the session as a process first: the process info takes the process ID of that moment.
+func (s *session) ShowAsRunning(sql string) (done func()) {
+	// An internal session has no command, so its statements show as ComSleep. Another command
+	// would show the start TS of the last transaction of the session, and hold back GC.
+	s.SetProcessInfo(sql, time.Now(), mysql.ComSleep, 0)
+	return func() {
+		s.SetProcessInfo("", time.Now(), mysql.ComSleep, 0)
+	}
 }
 
 // UpdateProcessInfo updates the session's process info for the running statement.
@@ -2087,6 +2116,9 @@ func (s *session) ParseWithParams(ctx context.Context, sql string, args ...any) 
 // we need to be able to ROLLBACK in any arbitrary order
 // in order to release the locks.
 func (s *session) GetAdvisoryLock(lockName string, timeout int64) error {
+	if s.advisoryLocks == nil {
+		s.advisoryLocks = make(map[string]*advisoryLock)
+	}
 	if lock, ok := s.advisoryLocks[lockName]; ok {
 		lock.IncrReferences()
 		return nil
@@ -2560,6 +2592,9 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 	if err := executor.ResetContextOfStmt(s, stmtNode); err != nil {
 		return nil, err
 	}
+	if sessVars.TxnCtx.RedactDiagnostics {
+		sessVars.StmtCtx.SetRedactTxnDiagnostics()
+	}
 	// ResetContextOfStmt clears SQLKiller, so honor a canceled caller before executing the next statement.
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -2681,12 +2716,18 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 		}
 	})
 
+	if sessVars.StmtCtx.RedactDiagnostics {
+		// Mark the transaction before the statement may end it.
+		sessVars.TxnCtx.RedactDiagnostics = true
+	}
 	// check if resource group hint is valid, can't do this in planner.Optimize because we can access
 	// infoschema there.
 	if sessVars.StmtCtx.ResourceGroupName != sessVars.ResourceGroupName {
 		// if target resource group doesn't exist, fallback to the origin resource group.
 		if _, ok := s.infoCache.GetLatest().ResourceGroupByName(ast.NewCIStr(sessVars.StmtCtx.ResourceGroupName)); !ok {
-			logutil.Logger(ctx).Warn("Unknown resource group from hint", zap.String("name", sessVars.StmtCtx.ResourceGroupName))
+			coldpath.Run(func() {
+				logutil.Logger(ctx).Warn("Unknown resource group from hint", zap.String("name", sessVars.StmtCtx.ResourceGroupName))
+			})
 			sessVars.StmtCtx.ResourceGroupName = sessVars.ResourceGroupName
 			if txn, err := s.Txn(false); err == nil && txn != nil && txn.Valid() {
 				kv.SetTxnResourceGroup(txn, sessVars.ResourceGroupName)
@@ -2701,18 +2742,21 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 		// Mute the warning for internal SQLs.
 		if !s.sessionVars.InRestrictedSQL {
 			if !variable.ErrUnknownSystemVar.Equal(err) {
-				sql := stmtNode.Text()
-				sql = parser.Normalize(sql, s.sessionVars.EnableRedactLog)
-				if sql == `select $$` {
-					logutil.Logger(ctx).Debug("compile SQL failed, expected for this query", zap.Error(err),
-						zap.String("SQL", sql))
-				} else {
-					logutil.Logger(ctx).Warn("compile SQL failed", zap.Error(err),
-						zap.String("SQL", sql))
-				}
+				coldpath.Run(func() {
+					sql := stmtNode.Text()
+					sql = parser.Normalize(sql, s.sessionVars.EnableRedactLog)
+					if sql == `select $$` {
+						logutil.Logger(ctx).Debug("compile SQL failed, expected for this query", zap.Error(err),
+							zap.String("SQL", sql))
+					} else {
+						logutil.Logger(ctx).Warn("compile SQL failed", zap.Error(err),
+							zap.String("SQL", sql))
+					}
+				})
 			}
 		}
-		return nil, err
+		// Compiling evaluates the subqueries and constants of the statement.
+		return nil, sessVars.StmtCtx.RedactExecError(err)
 	}
 	durCompile := time.Since(s.sessionVars.StartTime)
 	s.GetSessionVars().DurationCompile = durCompile
@@ -2742,7 +2786,8 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 
 		memPriority := memory.ArbitrationPriorityMedium
 
-		if sg, ok := domain.GetDomain(s).InfoSchema().ResourceGroupByName(ast.NewCIStr(sessVars.StmtCtx.ResourceGroupName)); ok {
+		// A cross keyspace session has no domain, use its own info schema.
+		if sg, ok := s.infoCache.GetLatest().ResourceGroupByName(ast.NewCIStr(sessVars.StmtCtx.ResourceGroupName)); ok {
 			switch sg.Priority {
 			case ast.LowPriorityValue:
 				memPriority = memory.ArbitrationPriorityLow
@@ -2785,26 +2830,30 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 
 		// Emit stmt.start trace event (simplified for point-get fast path)
 		if traceevent.IsEnabled(traceevent.StmtLifecycle) {
-			fields := []zap.Field{
-				zap.Uint64("conn_id", s.sessionVars.ConnectionID),
-			}
-			// Include previous trace ID to create statement chain
-			if len(prevTraceID) > 0 {
-				fields = append(fields, zap.String("prev_trace_id", redact.Key(prevTraceID)))
-			}
-			traceevent.TraceEvent(ctx, traceevent.StmtLifecycle, "stmt.start", fields...)
+			coldpath.Run(func() {
+				fields := []zap.Field{
+					zap.Uint64("conn_id", s.sessionVars.ConnectionID),
+				}
+				// Include previous trace ID to create statement chain
+				if len(prevTraceID) > 0 {
+					fields = append(fields, zap.String("prev_trace_id", redact.Key(prevTraceID)))
+				}
+				traceevent.TraceEvent(ctx, traceevent.StmtLifecycle, "stmt.start", fields...)
+			})
 		}
 
 		// Defer stmt.finish trace event (simplified for point-get fast path)
 		defer func() {
 			if traceevent.IsEnabled(traceevent.StmtLifecycle) {
-				fields := []zap.Field{
-					zap.Uint64("conn_id", s.sessionVars.ConnectionID),
-				}
-				if err != nil {
-					fields = append(fields, zap.Error(err))
-				}
-				traceevent.TraceEvent(ctx, traceevent.StmtLifecycle, "stmt.finish", fields...)
+				coldpath.Run(func() {
+					fields := []zap.Field{
+						zap.Uint64("conn_id", s.sessionVars.ConnectionID),
+					}
+					if err != nil {
+						fields = append(fields, zap.Error(err))
+					}
+					traceevent.TraceEvent(ctx, traceevent.StmtLifecycle, "stmt.finish", fields...)
+				})
 			}
 		}()
 
@@ -2837,12 +2886,14 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 
 	if err != nil {
 		if !errIsNoisy(err) {
-			logutil.Logger(ctx).Warn("run statement failed",
-				zap.Int64("schemaVersion", s.GetInfoSchema().SchemaMetaVersion()),
-				zap.Error(err),
-				zap.String("session", s.String()))
+			coldpath.Run(func() {
+				logutil.Logger(ctx).Warn("run statement failed",
+					zap.Int64("schemaVersion", s.GetInfoSchema().SchemaMetaVersion()),
+					zap.Error(err),
+					zap.String("session", s.String()))
+			})
 		}
-		return nil, err
+		return nil, sessVars.StmtCtx.RedactExecError(err)
 	}
 	if !s.isInternal() && config.GetGlobalConfig().EnableTelemetry {
 		telemetry.CurrentExecuteCount.Inc()
@@ -3290,6 +3341,10 @@ func (rs *execStmtResult) TryDetach() (sqlexec.RecordSet, bool, error) {
 	if !plannercore.IsAutoCommitTxn(rs.se.GetSessionVars()) {
 		return nil, false, nil
 	}
+	// A detached record set leaves the statement that redacts its diagnostics.
+	if rs.se.GetSessionVars().StmtCtx.RedactDiagnostics {
+		return nil, false, nil
+	}
 
 	drs, ok := rs.RecordSet.(sqlexec.DetachableRecordSet)
 	if !ok {
@@ -3723,10 +3778,8 @@ func (s *session) GetDistSQLCtx() *distsqlctx.DistSQLContext {
 			ConnectionID:                vars.ConnectionID,
 			SessionAlias:                vars.SessionAlias,
 
-			ExecDetails: &sc.SyncExecDetails,
-		}
-		if ret.MaxKeysRead > 0 {
-			ret.MaxKeysReadCounter = new(gouberatomic.Uint64)
+			ExecDetails:        &sc.SyncExecDetails,
+			MaxKeysReadCounter: &sc.KeysRead,
 		}
 		return ret
 	})
@@ -3792,7 +3845,13 @@ func resourceGroupAllowsPagingSizeBytes(dom *domain.Domain, resourceGroupName st
 			return state.HasLimitedBurst
 		}
 	}
-	rg, ok := dom.InfoSchema().ResourceGroupByName(ast.NewCIStr(resourceGroupName))
+	// The info schema is not loaded yet while the domain is initializing, for example when the
+	// masking policy loader runs internal SQL. Do not enable paging by bytes in that case.
+	is := dom.InfoSchema()
+	if is == nil {
+		return false
+	}
+	rg, ok := is.ResourceGroupByName(ast.NewCIStr(resourceGroupName))
 	return ok && rg.GetBurstLimitAdjusted() >= 0
 }
 
@@ -4293,9 +4352,9 @@ func CreateSessionWithOpt(store kv.Storage, opt *Opt) (sessionapi.Session, error
 	// Add stats collector, and it will be freed by background stats worker
 	// which periodically updates stats using the collected data.
 	if do.StatsHandle() != nil && do.StatsUpdating() {
-		s.statsCollector = do.StatsHandle().NewSessionStatsItem().(*usage.SessionStatsItem)
+		s.statsCollector = do.StatsHandle().Usage().NewSessionStatsItem()
 		if config.GetGlobalConfig().Instance.EnableCollectExecutionInfo.Load() {
-			s.idxUsageCollector = do.StatsHandle().NewSessionIndexUsageCollector()
+			s.idxUsageCollector = do.StatsHandle().Usage().NewSessionIndexUsageCollector()
 		}
 	}
 
@@ -4434,6 +4493,9 @@ func initBootstrapDependentTables(store kv.Storage, ver int64) error {
 	if ver <= notBootstrapped || ver >= version280 || currentBootstrapVersion < version280 {
 		return nil
 	}
+	failpoint.Inject("mockInitBootstrapDependentTablesError", func() {
+		failpoint.Return(errors.New("mock init bootstrap dependent tables error"))
+	})
 
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
 	return kv.RunInNewTxn(ctx, store, true, func(ctx context.Context, txn kv.Transaction) error {
@@ -4666,6 +4728,7 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 	if ver < currentBootstrapVersion {
 		err = runInBootstrapSession(store, ver, domainCreateOptions{extWorkloadMgr: extWorkloadMgr})
 		if err != nil {
+			store.SetOption(StoreBootstrappedKey, nil)
 			return nil, err
 		}
 		// Another node may have completed fresh bootstrap while this node waited.
@@ -4711,6 +4774,10 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 			return importinto.NewImportExecutor(ctx, task, param)
 		},
 	)
+	// The next-gen kernel does not run auto-analyze statements as DXF tasks yet.
+	if kerneltype.IsClassic() {
+		dxfautoanalyze.Register()
+	}
 
 	concurrency := config.GetGlobalConfig().Performance.StatsLoadConcurrency
 	if concurrency == 0 {
@@ -5183,10 +5250,10 @@ func createSessionWithOpt(
 func attachStatsCollector(s *session, dom *domain.Domain) *session {
 	if dom.StatsHandle() != nil && dom.StatsUpdating() {
 		if s.statsCollector == nil {
-			s.statsCollector = dom.StatsHandle().NewSessionStatsItem().(*usage.SessionStatsItem)
+			s.statsCollector = dom.StatsHandle().Usage().NewSessionStatsItem()
 		}
 		if s.idxUsageCollector == nil && config.GetGlobalConfig().Instance.EnableCollectExecutionInfo.Load() {
-			s.idxUsageCollector = dom.StatsHandle().NewSessionIndexUsageCollector()
+			s.idxUsageCollector = dom.StatsHandle().Usage().NewSessionIndexUsageCollector()
 		}
 	}
 
@@ -5767,6 +5834,9 @@ func (s *session) GetInfoSchema() infoschemactx.MetaOnlyInfoSchema {
 
 func (s *session) GetLatestInfoSchema() infoschemactx.MetaOnlyInfoSchema {
 	is := s.infoCache.GetLatest()
+	if is == nil {
+		is, _ = s.sessionVars.SnapshotInfoschema.(infoschema.InfoSchema)
+	}
 	extIs := &infoschema.SessionExtendedInfoSchema{InfoSchema: is}
 	return temptable.AttachLocalTemporaryTableInfoSchema(s, extIs)
 }
@@ -6054,6 +6124,13 @@ func (s *session) DecodeStates(ctx context.Context,
 		}
 	}
 
+	// SetSystemVar restores SnapshotTS without loading the corresponding schema.
+	if _, ok := sessionStates.SystemVars[vardef.TiDBSnapshot]; ok {
+		if err := executor.LoadSnapshotInfoSchemaIfNeeded(s, s.sessionVars.SnapshotTS); err != nil {
+			return err
+		}
+	}
+
 	// Put resource group privilege check from sessionVars to session to avoid circular dependency.
 	if sessionStates.ResourceGroupName != s.sessionVars.ResourceGroupName {
 		hasPriv := true
@@ -6079,6 +6156,11 @@ func (s *session) DecodeStates(ctx context.Context,
 }
 
 func (s *session) setRequestSource(ctx context.Context, stmtLabel string, stmtNode ast.StmtNode) {
+	updateTxnCtxSource := func(isInternal bool, sourceType string) {
+		if s.sessionVars.TxnCtx != nil {
+			s.sessionVars.TxnCtx.SetRequestSource(isInternal, sourceType)
+		}
+	}
 	if !s.isInternal() {
 		if txn, _ := s.Txn(false); txn != nil && txn.Valid() {
 			if txn.IsPipelined() {
@@ -6087,12 +6169,14 @@ func (s *session) setRequestSource(ctx context.Context, stmtLabel string, stmtNo
 			txn.SetOption(kv.RequestSourceType, stmtLabel)
 		}
 		s.sessionVars.RequestSourceType = stmtLabel
+		updateTxnCtxSource(false, stmtLabel)
 		return
 	}
 	if source := ctx.Value(kv.RequestSourceKey); source != nil {
 		requestSource := source.(kv.RequestSource)
 		if requestSource.RequestSourceType != "" {
 			s.sessionVars.RequestSourceType = requestSource.RequestSourceType
+			updateTxnCtxSource(true, requestSource.RequestSourceType)
 			return
 		}
 	}

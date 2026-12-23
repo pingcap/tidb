@@ -60,7 +60,7 @@ func TestMaskingPolicyOperationsRequireSysTable(t *testing.T) {
 		{
 			name: "truncate",
 			run: func() error {
-				return w.updateMaskingPolicyTableIDAfterTruncate(jobCtx, 1, 2)
+				return w.updateMaskingPolicyTableID(jobCtx, 1, 2)
 			},
 		},
 		{
@@ -83,30 +83,4 @@ func TestMaskingPolicyOperationsRequireSysTable(t *testing.T) {
 			require.True(t, infoschema.ErrTableNotExists.Equal(err), "unexpected error: %v", err)
 		})
 	}
-}
-
-func TestMaskingPolicyMutatingHelpersSetMustRollbackTxnOnError(t *testing.T) {
-	w := &worker{}
-	jobCtx := &jobContext{stepCtx: context.Background()}
-
-	invoke := func(fn func() error) {
-		jobCtx.mustRollbackTxnOnError = false
-		defer func() { _ = recover() }()
-		_ = fn()
-	}
-
-	invoke(func() error { return w.insertMaskingPolicyIntoSysTable(jobCtx, &model.MaskingPolicyInfo{}) })
-	require.True(t, jobCtx.mustRollbackTxnOnError)
-
-	invoke(func() error { return w.updateMaskingPolicyInSysTable(jobCtx, &model.MaskingPolicyInfo{}) })
-	require.True(t, jobCtx.mustRollbackTxnOnError)
-
-	invoke(func() error { return w.deleteMaskingPolicyFromSysTable(jobCtx, 1) })
-	require.True(t, jobCtx.mustRollbackTxnOnError)
-
-	invoke(func() error { return w.dropMaskingPoliciesByDBName(jobCtx, "db") })
-	require.True(t, jobCtx.mustRollbackTxnOnError)
-
-	invoke(func() error { return w.updateMaskingPolicyNamesInSysTable(jobCtx, &model.MaskingPolicyInfo{ID: 1}) })
-	require.True(t, jobCtx.mustRollbackTxnOnError)
 }

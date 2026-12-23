@@ -23,7 +23,10 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
+	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/planner/util/coretestsdk"
+	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/stretchr/testify/require"
@@ -102,7 +105,7 @@ func TestExtractJoinGroupThroughProjection(t *testing.T) {
 		def := group.colExprMap[outerProj.Schema().Columns[0].UniqueID]
 		require.True(t, expression.ExpressionsSemanticEqual(fn(ast.Plus, derived, expression.NewOne()), def))
 		detector := newConflictDetector(ctx)
-		_, err := detector.Build(group)
+		_, err := detector.Build(group, LegacyLeafCost)
 		require.NoError(t, err)
 		for _, edge := range detector.innerEdges {
 			for _, cond := range edge.nonEQConds {
@@ -135,7 +138,7 @@ func TestExtractJoinGroupThroughProjection(t *testing.T) {
 		group := extractJoinGroup(root)
 		require.Len(t, group.vertexes, 3)
 		detector := newConflictDetector(ctx)
-		_, err := detector.Build(group)
+		_, err := detector.Build(group, LegacyLeafCost)
 		require.NoError(t, err)
 		require.Len(t, detector.nonInnerEdges, 1)
 		edge := detector.nonInnerEdges[0]
@@ -351,4 +354,49 @@ func TestCloneNodesForGreedyStartIsolation(t *testing.T) {
 	cloned[0].p = logicalop.LogicalTableDual{RowCount: 1}.Init(ctx, 0)
 	require.Nil(t, original[0].p)
 	require.NotNil(t, cloned[0].p)
+}
+
+func TestArmGreedyOutputRowsRound(t *testing.T) {
+	ctx := coretestsdk.MockContext()
+	t.Cleanup(func() {
+		domain.GetDomain(ctx).StatsHandle().Close()
+	})
+
+	leaf := func(rows float64) *Node {
+		p := logicalop.LogicalTableDual{}.Init(ctx, 0)
+		p.SetStats(&property.StatsInfo{RowCount: rows})
+		return &Node{p: p, cumCost: LegacyLeafCost(p)}
+	}
+	input := logicalop.LogicalTableDual{}.Init(ctx, 0)
+	input.SetStats(&property.StatsInfo{RowCount: 8_000_000})
+	agg := logicalop.LogicalAggregation{}.Init(ctx, 0)
+	agg.SetChildren(input)
+	agg.SetStats(&property.StatsInfo{RowCount: 10})
+	require.Equal(t, 8_000_010.0, LegacyLeafCost(agg))
+	require.Equal(t, 10.0, outputRowsLeafCost(agg))
+	inflated := &Node{p: agg, cumCost: LegacyLeafCost(agg)}
+
+	vars := ctx.GetSessionVars()
+	sc := vars.StmtCtx
+	check := func(nodes []*Node, enabled, wantRelevant bool, want stmtctx.AlternativeRoundState) {
+		t.Helper()
+		vars.ResetRelevantOptVarsAndFixes(true)
+		vars.EnableAlternativeLogicalPlans = enabled
+		sc.ResetAlternativeLogicalPlanSignals()
+		armGreedyOutputRowsRound(ctx, nodes)
+		_, relevant := vars.RelevantOptVars[vardef.TiDBOptEnableAlternativeLogicalPlans]
+		require.Equal(t, wantRelevant, relevant)
+		require.Equal(t, want, sc.AlternativeLogicalPlanGreedyOutputRows)
+	}
+	// Base relations cost the same either way.
+	check([]*Node{leaf(1), leaf(2), leaf(3)}, true, false, stmtctx.AlternativeRoundNone)
+	// Two inputs only commute, which the physical optimizer covers.
+	check([]*Node{inflated, leaf(2)}, true, false, stmtctx.AlternativeRoundNone)
+	check([]*Node{leaf(1), inflated, leaf(3)}, false, true, stmtctx.AlternativeRoundNone)
+	check([]*Node{leaf(1), inflated, leaf(3)}, true, true, stmtctx.AlternativeRoundEligible)
+
+	// The round's own build leaves it active.
+	sc.AlternativeLogicalPlanGreedyOutputRows = stmtctx.AlternativeRoundActive
+	sc.MarkAlternativeLogicalPlanGreedyOutputRows()
+	require.Equal(t, stmtctx.AlternativeRoundActive, sc.AlternativeLogicalPlanGreedyOutputRows)
 }

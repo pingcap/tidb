@@ -76,6 +76,10 @@ func (rc *SnapClient) SetDomain(dom *domain.Domain) {
 	rc.dom = dom
 }
 
+func (rc *SnapClient) SetRestorer(restorer restore.SstRestorer) {
+	rc.restorer = restorer
+}
+
 func (rc *SnapClient) SetDatabases(dbs map[string]*metautil.Database) {
 	rc.databases = dbs
 }
@@ -141,8 +145,9 @@ func (rc *SnapClient) RegisterUpdateMetaAndLoadStats(
 	s storeapi.Storage,
 	updateCh glue.Progress,
 	statsConcurrency uint,
+	writer statsWriter,
 ) {
-	rc.registerUpdateMetaAndLoadStats(builder, s, updateCh, statsConcurrency)
+	rc.registerUpdateMetaAndLoadStats(builder, s, updateCh, statsConcurrency, writer)
 }
 
 func (rc *SnapClient) ReplaceTables(

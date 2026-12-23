@@ -117,6 +117,32 @@ func TestSlotManager(t *testing.T) {
 	require.Len(t, sm.executorTasks, 0)
 	require.Len(t, sm.taskID2Index, 0)
 	require.Equal(t, 10, sm.availableSlots())
+
+	t.Run("prefer preemptible tasks before non-preemptible ones", func(t *testing.T) {
+		sm := newSlotManager(10)
+		lowNonPreempt := &proto.TaskBase{
+			ID:            10,
+			Priority:      2,
+			RequiredSlots: 4,
+			ExtraParams:   proto.ExtraParams{NonPreemptible: true},
+		}
+		midPreempt := &proto.TaskBase{ID: 11, Priority: 1, RequiredSlots: 4}
+		require.True(t, sm.alloc(lowNonPreempt))
+		require.True(t, sm.alloc(midPreempt))
+		require.Equal(t, 2, sm.availableSlots())
+
+		// 2 free + 4 from midPreempt is enough: skip lowNonPreempt so highTask need not wait.
+		highTask := &proto.TaskBase{ID: 12, Priority: 0, RequiredSlots: 6}
+		canAlloc, needFree := sm.canAlloc(highTask)
+		require.True(t, canAlloc)
+		require.Equal(t, []*proto.TaskBase{midPreempt}, needFree)
+
+		// Requiring all 10 slots needs both lower-ranking tasks.
+		highTask.RequiredSlots = 10
+		canAlloc, needFree = sm.canAlloc(highTask)
+		require.True(t, canAlloc)
+		require.Equal(t, []*proto.TaskBase{lowNonPreempt, midPreempt}, needFree)
+	})
 }
 
 func TestSlotManagerExchangeSlots(t *testing.T) {
