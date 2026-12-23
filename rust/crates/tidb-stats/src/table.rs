@@ -456,25 +456,22 @@ impl HistColl {
     /// Go `ID2UniqueID`. Statistics payloads remain shared; only the column
     /// map and its keys are rebuilt.
     pub fn id_2_unique_id(&self, columns: &[tidb_expr::column::Column]) -> Self {
-        let source_columns = read(&self.columns);
-        let mapped = columns
-            .iter()
-            .filter_map(|column| {
-                source_columns
-                    .get(&column.id)
-                    .map(|stats| (column.unique_id, Arc::clone(stats)))
-            })
-            .collect();
-        let mut result = Self::new(
-            self.physical_id,
-            self.realtime_count,
-            self.modify_count,
-            0,
-            0,
-        );
+        let mut result = Self::new(self.physical_id, self.realtime_count, self.modify_count, 0, 0);
         result.pseudo = self.pseudo;
-        result.columns = Arc::new(RwLock::new(mapped));
+        result.columns = Arc::new(RwLock::new(self.columns_by_unique_id(columns)));
         result
+    }
+
+    /// The statistics of `columns`, by their unique ids.
+    fn columns_by_unique_id(&self, columns: &[tidb_expr::column::Column]) -> HashMap<i64, SharedColumn> {
+        let source = read(&self.columns);
+        let mut mapped = HashMap::with_capacity(columns.len());
+        for column in columns {
+            if let Some(stats) = source.get(&column.id) {
+                mapped.insert(column.unique_id, Arc::clone(stats));
+            }
+        }
+        mapped
     }
 
     /// Go `GenerateHistCollFromColumnInfo`. `prepare_mv_columns` is Go's
@@ -489,37 +486,25 @@ impl HistColl {
             &HashMap<i64, &tidb_expr::column::Column>,
         ) -> Option<Vec<tidb_expr::column::Column>>,
     ) -> Self {
-        let col_info_id_to_col: HashMap<i64, &tidb_expr::column::Column> =
-            columns.iter().map(|column| (column.id, column)).collect();
-        let col_info_id_to_unique_id: HashMap<i64, i64> = columns
-            .iter()
-            .map(|column| (column.id, column.unique_id))
-            .collect();
         let unique_id_to_col_info_id = columns
             .iter()
             .map(|column| (column.unique_id, column.id))
             .collect();
+        let mapped_columns = self.columns_by_unique_id(columns);
+        // Go looks columns and indexes up through maps built here; a query
+        // reads few of either, and its lists answer without them.
+        let unique_id_of = |column_id: i64| {
+            columns.iter().rev().find(|column| column.id == column_id).map(|column| column.unique_id)
+        };
 
-        let mapped_columns = read(&self.columns)
-            .iter()
-            .filter_map(|(id, stats)| {
-                col_info_id_to_unique_id
-                    .get(id)
-                    .map(|unique_id| (*unique_id, Arc::clone(stats)))
-            })
-            .collect();
-
-        let mut idx_id_to_idx_info = HashMap::new();
-        for index in table_info.indices.iter_deref() {
-            let id = index.read().id;
-            idx_id_to_idx_info.insert(id, index);
-        }
-        let mut mapped_indices = HashMap::new();
-        let mut idx_to_columns = HashMap::new();
-        let mut col_id_to_idx_ids: HashMap<i64, Vec<i64>> = HashMap::new();
+        let source_indices = read(&self.indices);
+        let mut mapped_indices = HashMap::with_capacity(source_indices.len());
+        let mut idx_to_columns = HashMap::with_capacity(source_indices.len());
+        let mut col_id_to_idx_ids: HashMap<i64, Vec<i64>> = HashMap::with_capacity(source_indices.len());
         let mut mv_idx_to_columns = HashMap::new();
-        for (id, stats) in read(&self.indices).iter() {
-            let Some(index_info) = idx_id_to_idx_info.get(id) else {
+        for index_info in table_info.indices.iter_deref() {
+            let id = index_info.read().id;
+            let Some(stats) = source_indices.get(&id) else {
                 continue;
             };
             let index_info = index_info.read();
@@ -532,10 +517,10 @@ impl HistColl {
                     .expect("index column offset outside table columns")
                     .read()
                     .id;
-                let Some(unique_id) = col_info_id_to_unique_id.get(&column_id) else {
+                let Some(unique_id) = unique_id_of(column_id) else {
                     break;
                 };
-                ids.push(*unique_id);
+                ids.push(unique_id);
             }
             // An index whose first column this query does not read is unused.
             if ids.is_empty() {
@@ -546,10 +531,11 @@ impl HistColl {
             mapped_indices.insert(stats_id, Arc::clone(stats));
             idx_to_columns.insert(stats_id, ids);
             if index_info.mv_index {
+                let col_info_id_to_col = columns.iter().map(|column| (column.id, column)).collect();
                 if let Some(prepared) =
                     prepare_mv_columns(table_info, &index_info, &col_info_id_to_col)
                 {
-                    mv_idx_to_columns.insert(*id, prepared);
+                    mv_idx_to_columns.insert(id, prepared);
                 }
             }
         }
@@ -598,6 +584,35 @@ impl HistColl {
                 .map(|(id, index)| (*id, Arc::new(index.copy())))
                 .collect(),
         ))
+    }
+}
+
+/// Go `DataSource.TblColHists`: the table's `ID2UniqueID` collection. Only
+/// cost model version 1 reads it, so it is built on that first read.
+#[derive(Debug)]
+pub struct TableColHists {
+    table: Arc<Table>,
+    columns: Arc<Vec<tidb_expr::column::Column>>,
+    hists: std::sync::OnceLock<HistColl>,
+}
+
+impl TableColHists {
+    /// The collection of `table` over `columns`.
+    #[must_use]
+    pub fn new(table: Arc<Table>, columns: Arc<Vec<tidb_expr::column::Column>>) -> Self {
+        Self { table, columns, hists: std::sync::OnceLock::new() }
+    }
+
+    /// The collection.
+    pub fn get(&self) -> &HistColl {
+        self.hists.get_or_init(|| self.table.hist_coll.id_2_unique_id(&self.columns))
+    }
+}
+
+impl From<HistColl> for TableColHists {
+    /// A collection that is already keyed by unique id.
+    fn from(hists: HistColl) -> Self {
+        Self { table: Arc::default(), columns: Arc::default(), hists: hists.into() }
     }
 }
 

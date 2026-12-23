@@ -95,13 +95,13 @@ pub(crate) fn fill_index_path(
     path.full_idx_cols = Some(full_columns);
     path.idx_cols = columns;
     path.ranges = detached.ranges.into();
-    path.access_conds = detached.access_conds;
+    path.access_conds = detached.access_conds.into();
     path.eq_cond_count = detached.eq_cond_count;
     path.eq_or_in_cond_count = detached.eq_or_in_count;
     path.is_dnf_cond = detached.is_dnf_cond;
     path.min_access_conds_for_dnf_cond = detached.min_access_conds_for_dnf_cond;
-    path.index_filters = Vec::new();
-    path.table_filters = detached.remained_conds;
+    path.index_filters = Default::default();
+    path.table_filters = detached.remained_conds.into();
     path.count_after_index = None;
     path.correlated_access_count = 0;
     path.const_col_ids = Vec::new();
@@ -176,7 +176,7 @@ pub(crate) fn split_index_filter_conditions(
                 )
             });
     path.index_filters.extend(index_filters);
-    path.table_filters = table_filters;
+    path.table_filters = table_filters.into();
 }
 
 /// Go `deriveIndexPathStats` / `deriveCommonHandleTablePathStats`: when every
@@ -506,12 +506,12 @@ pub(crate) fn detach_table_path(
     };
     path.idx_cols = common_columns;
     path.ranges = detached.ranges.into();
-    path.access_conds = detached.access_conds;
+    path.access_conds = detached.access_conds.into();
     path.eq_cond_count = detached.eq_cond_count;
     path.eq_or_in_cond_count = detached.eq_or_in_count;
     path.is_dnf_cond = detached.is_dnf_cond;
     path.min_access_conds_for_dnf_cond = detached.min_access_conds_for_dnf_cond;
-    path.table_filters = detached.remained_conds;
+    path.table_filters = detached.remained_conds.into();
     path.correlated_access_count = correlated_access_count;
     path.const_col_ids = const_col_ids;
     path.row_estimate = None;

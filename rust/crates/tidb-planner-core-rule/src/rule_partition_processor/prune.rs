@@ -640,7 +640,7 @@ mod list_columns_pruning_tests {
         source.all_conds = vec![Expression::Constant(Constant::new(
             Datum::Int(1),
             FieldType::new(FieldTypeCode::Tiny),
-        ))];
+        ))].into();
         let context = tidb_sessionctx::StmtContext::for_query();
         let builder = tidb_expr::expr_util::builder::RealFunctionBuilder::new(&context);
 

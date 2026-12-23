@@ -87,14 +87,14 @@ pub(crate) fn estimate_union_access(
                     alternative
                         .iter()
                         .filter_map(|path| {
-                            tidb_expr::simple_expr::compose_cnf_condition(path.access_conds.clone())
+                            tidb_expr::simple_expr::compose_cnf_condition(path.access_conds.to_vec())
                         })
                         .collect(),
                 )
             } else if first.is_table_path() {
-                tidb_expr::simple_expr::compose_cnf_condition(first.access_conds.clone())
+                tidb_expr::simple_expr::compose_cnf_condition(first.access_conds.to_vec())
             } else {
-                let mut conditions = first.access_conds.clone();
+                let mut conditions = first.access_conds.to_vec();
                 conditions.extend(first.index_filters.iter().cloned());
                 tidb_expr::simple_expr::compose_cnf_condition(conditions)
             }
@@ -430,7 +430,7 @@ fn generate_and_index_merge_for_normal_index(
             count_after_access,
             count_after_access,
         )),
-        table_filters: final_filters,
+        table_filters: final_filters.into(),
         index_merge_is_intersection: true,
         ..AccessPath::default()
     })

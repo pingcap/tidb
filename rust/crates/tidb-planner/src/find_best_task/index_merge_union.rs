@@ -458,7 +458,7 @@ pub(super) fn converge_finished_index_merge_path<'a>(
         advisory,
         desc: sort_items.first().is_some_and(|item| item.desc),
         total_rows: path.count_after_access().unwrap_or(0.0),
-        table_filters: path.table_filters.clone(),
+        table_filters: path.table_filters.to_vec(),
         expected_cnt: prop.expected_cnt,
         partial_expected_cnt: partial_scan_expected_cnt(prop, &path.table_filters),
         by_items: sort_by_items(ds, &prop.sort_items),
@@ -675,7 +675,7 @@ pub(super) fn build_converged_union_index_merge_task(
                     is_temporary: ds.is_temporary(),
                     prop: None,
                     plan_part_info: None,
-                    filter_condition: Vec::new(),
+                    filter_condition: Default::default(),
                     late_materialization_filter_condition: Vec::new(),
                     late_materialization_selectivity: 0.0,
                     used_columnar_indexes: Vec::new(),
@@ -735,7 +735,7 @@ pub(super) fn build_converged_union_index_merge_task(
                 partial_plans_raw.push(PhysicalPlan::Selection(
                     tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                         base,
-                        conditions: filters,
+                        conditions: filters.into(),
                         from_data_source: true,
                     }),
                 ));
@@ -847,7 +847,7 @@ pub(super) fn build_converged_union_index_merge_task(
                 keep_order: false,
                 desc: false,
                 ranges: tidb_ranger::types::Ranges::new().into(),
-                access_condition: Vec::new(),
+                access_condition: Default::default(),
                 table_scan_penalty: ds.table_scan_penalty_input(),
                 tikv_pushdown: None,
                 db_name: ds.db_name.clone(),
@@ -856,7 +856,7 @@ pub(super) fn build_converged_union_index_merge_task(
                 is_temporary: ds.is_temporary(),
                 prop: None,
                 plan_part_info: None,
-                filter_condition: Vec::new(),
+                filter_condition: Default::default(),
                 late_materialization_filter_condition: Vec::new(),
                 late_materialization_selectivity: 0.0,
                 used_columnar_indexes: Vec::new(),
@@ -910,7 +910,7 @@ pub(super) fn build_converged_union_index_merge_task(
         table_plan = Some(Box::new(PhysicalPlan::Selection(
             tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                 base,
-                conditions: pushed_filters,
+                conditions: pushed_filters.into(),
                 from_data_source: true,
             }),
         )));
@@ -1265,7 +1265,7 @@ fn push_index_partial(
         base.set_children(vec![scan]);
         partial_plans_raw.push(PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
             base,
-            conditions: pushed,
+            conditions: pushed.into(),
             from_data_source: true,
         })));
     }
@@ -1523,7 +1523,7 @@ mod tests {
                 "or",
                 ty.clone(),
                 vec![eq(1), eq(2)],
-            ).unwrap()],
+            ).unwrap()].into(),
             ..Default::default()
         };
         // Go's `AllConds` contains every pushed condition.
@@ -1609,7 +1609,7 @@ mod tests {
             only_b.pushed_down_conds = vec![tidb_expr::new_function_base(
                 &tidb_exprctx::NoColumns,
                 "or", ty.clone(), vec![eq_b(1), eq_b(2)],
-            ).unwrap()];
+            ).unwrap()].into();
             only_b.all_conds = only_b.pushed_down_conds.clone();
             only_b
         };
@@ -1777,7 +1777,7 @@ mod tests {
             .base
             .base
             .set_stats(Some(tidb_planner_property::stats_info::StatsInfo::new(2.0, [])));
-        ordinary_source.pushed_down_conds = vec![eq(1)];
+        ordinary_source.pushed_down_conds = vec![eq(1)].into();
         ordinary_source.all_conds = ordinary_source.pushed_down_conds.clone();
         ordinary_source.index_merge_hints.clear();
         for path in &mut ordinary_source.all_possible_access_paths {
@@ -1839,7 +1839,7 @@ mod tests {
         );
         let mut table_source = choices.clone();
         table_source.table_stats = Some(tidb_planner_property::stats_info::StatsInfo::new(1000.0, []));
-        table_source.pushed_down_conds = vec![eq(1)];
+        table_source.pushed_down_conds = vec![eq(1)].into();
         table_source.all_conds = table_source.pushed_down_conds.clone();
         table_source.index_merge_hints.clear();
         let detached = tidb_model::GoShared::new(table_source.table_indices()[0].read().clone_like_go());

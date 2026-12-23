@@ -1552,7 +1552,7 @@ pub(crate) fn attach2_task_in(
                     base.base.set_schema_shared(selection.base.base.schema_shared().cloned());
                     tidb_planner_core_operator_physicalop::PhysicalSelection {
                         base,
-                        conditions: conds,
+                        conditions: conds.into(),
                         from_data_source: selection.from_data_source,
                     }
                 } else {
@@ -2547,7 +2547,7 @@ mod attach_tests {
         .expect("tan builds");
         let selection = PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalSelection {
             base: op_with_stats("Selection", 8.0),
-            conditions: vec![unsupported],
+            conditions: vec![unsupported].into(),
             ..PhysicalSelection::default()
         }));
         let converted = attach2_task(
@@ -3162,7 +3162,7 @@ mod attach_tests {
         let selection = PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalSelection {
             base: op_with_stats("Selection", 8.0),
             // A real Selection has conditions; Go drops one left with none.
-            conditions: vec![Expression::Constant(tidb_expr::constant::Constant::new(tidb_datatype::Datum::Int(1), tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)))],
+            conditions: vec![Expression::Constant(tidb_expr::constant::Constant::new(tidb_datatype::Datum::Int(1), tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)))].into(),
             ..PhysicalSelection::default()
         }));
         let task = attach2_task(
@@ -3696,7 +3696,7 @@ mod attach_tests {
         let selection = PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalSelection {
             base: op_with_stats("Selection", 8.0),
             // A real Selection has conditions; Go drops one left with none.
-            conditions: vec![Expression::Constant(tidb_expr::constant::Constant::new(tidb_datatype::Datum::Int(1), tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)))],
+            conditions: vec![Expression::Constant(tidb_expr::constant::Constant::new(tidb_datatype::Datum::Int(1), tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)))].into(),
             ..PhysicalSelection::default()
         }));
         let cop = Task::Cop(Box::new(CopTask {
@@ -4015,7 +4015,7 @@ mod task_tests {
                 .set_stats(task.plan().and_then(PhysicalPlan::stats_info).cloned());
             let parent = PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                 base,
-                conditions: vec![],
+                conditions: vec![].into(),
                 from_data_source: false,
             }));
             let attached =
@@ -4297,7 +4297,7 @@ mod task_tests {
         selection_base.set_children(vec![table_scan]);
         let selection = PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
             base: selection_base,
-            conditions: Vec::new(),
+            conditions: Vec::new().into(),
             from_data_source: true,
         }));
         let mut projection_base =

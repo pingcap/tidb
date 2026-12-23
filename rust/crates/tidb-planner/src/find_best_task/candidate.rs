@@ -141,11 +141,11 @@ fn extract<'a>(
 /// at full length, an index path's at their index prefix lengths.
 pub(crate) fn get_col2_len_from_access_conds(path: &tidb_planner_util::path::AccessPath) -> Col2Len {
     if path.is_table_path() {
-        return Col2Len::from_pairs(path.access_conds.iter().flat_map(|condition| {
-            tidb_expr::simple_expr::extract_columns(condition)
+        return Col2Len::from_pairs(
+            tidb_expr::simple_expr::columns_of(&path.access_conds)
                 .into_iter()
-                .map(|column| (column.unique_id, -1))
-        }));
+                .map(|column| (column.unique_id, -1)),
+        );
     }
     extract(path.access_conds.iter(), path.idx_cols.iter())
 }
@@ -658,9 +658,9 @@ mod skyline_tests {
             // The unresolved middle key cannot erase a later index filter.
             full_idx_cols: Some(vec![Some((a.clone(), -1)), None, Some((c.clone(), 4))]),
             idx_cols: vec![(a.clone(), -1)],
-            access_conds: vec![eq(&a)],
+            access_conds: vec![eq(&a)].into(),
             eq_or_in_cond_count: 1,
-            index_filters: vec![eq(&c)],
+            index_filters: vec![eq(&c)].into(),
             count_after_index: Some(8.0),
             ..Default::default()
         };
@@ -698,7 +698,7 @@ mod skyline_tests {
                 func("and", vec![eq(&a), eq(&c)]),
                 func("and", vec![eq(&a), eq(&c)]),
             ],
-        )];
+        )].into();
         let facts = get_index_candidate(&source, &two_keys, &path, false, false).unwrap();
         assert_eq!(facts.eq_or_in_count, 2);
         assert!(facts.full_index_match);
@@ -827,7 +827,7 @@ pub(super) fn build_pruned_range_access_path(
     // obeys the same constraints as the path it was derived from.
     let mut pruned = original.clone();
     pruned.ranges = detached.ranges.into();
-    pruned.access_conds = detached.access_conds;
+    pruned.access_conds = detached.access_conds.into();
     pruned.eq_cond_count = detached.eq_cond_count;
     pruned.eq_or_in_cond_count = detached.eq_or_in_count;
     pruned.is_dnf_cond = detached.is_dnf_cond;
@@ -848,8 +848,8 @@ pub(super) fn build_pruned_range_access_path(
                 derivation.opt_prefix_index_single_scan,
             )
         });
-    pruned.index_filters = index_filters;
-    pruned.table_filters = table_filters;
+    pruned.index_filters = index_filters.into();
+    pruned.table_filters = table_filters.into();
     // As in `detachCondAndBuildRangeForPath`, the estimate reads the index
     // statistics over the ranges projected to the declared index columns.
     let count = crate::access_path::index_merge::estimate_index_ranges(

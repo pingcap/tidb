@@ -1242,7 +1242,7 @@ mod tests {
 
     fn shape(plan: &LogicalPlan) -> String {
         match plan {
-            LogicalPlan::DataSource(source) => source.table_name(),
+            LogicalPlan::DataSource(source) => source.table_name().into(),
             LogicalPlan::Join(join) => format!(
                 "({},{})",
                 shape(&join.base.children()[0]),

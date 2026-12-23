@@ -196,9 +196,9 @@ pub struct DataSource {
     /// (`PartitionedTable.PartitionExpr`) the partition processor prunes by.
     pub table: Option<std::sync::Arc<tidb_table::tables::TableCommon>>,
     /// Go `TableAsName`: the `AS` alias, when the query gave one.
-    pub table_as_name: Option<String>,
+    pub table_as_name: Option<tidb_ast::Name>,
     /// Go `DBName`.
-    pub db_name: String,
+    pub db_name: tidb_ast::Name,
     /// Go `PhysicalTableID`: the partition's id, or the table's.
     pub physical_table_id: i64,
     /// Go `SampleInfo`.
@@ -220,9 +220,9 @@ pub struct DataSource {
     /// Go `FtsPushDown`.
     pub fts_push_down: Option<FtsPushDown>,
     /// Go `PushedDownConds`: the conditions the storage layer will evaluate.
-    pub pushed_down_conds: Vec<Expression>,
+    pub pushed_down_conds: tidb_expr::expression::SharedConditions,
     /// Go `AllConds`: every condition on this table, pushed down or not.
-    pub all_conds: Vec<Expression>,
+    pub all_conds: tidb_expr::expression::SharedConditions,
     /// Go `AllPossibleAccessPaths`: `getPossibleAccessPaths`' answer, grown
     /// in place by plan building and statistics derivation. Go's
     /// `PossibleAccessPaths` equals it until derivation prunes it by the
@@ -288,7 +288,7 @@ pub struct DataSource {
     pub table_stats: Option<StatsInfo>,
     /// Go `TblColHists` (`StatisticTable.ID2UniqueID(TblCols)`): every
     /// table column's statistics, which the scans price their rows by.
-    pub tbl_col_hists: Option<std::sync::Arc<tidb_stats::HistColl>>,
+    pub tbl_col_hists: Option<std::sync::Arc<tidb_stats::table::TableColHists>>,
     /// Go `PossibleAccessPaths` after statistics derivation: the paths
     /// `derivePathStatsAndTryHeuristics` kept plus the index-merge paths
     /// `generateIndexMergePath` adds, which
@@ -467,10 +467,10 @@ impl DataSource {
 
     /// The source table's Go `TableInfo.Name.O`.
     #[must_use]
-    pub fn table_name(&self) -> String {
+    pub fn table_name(&self) -> tidb_ast::Name {
         self.table_info
             .as_ref()
-            .map_or_else(String::new, |info| info.read().name.original().to_owned())
+            .map_or_else(tidb_ast::Name::default, |info| info.read().name.original().into())
     }
 
     /// Sets `TableInfo.ID` on a copy.
@@ -1113,12 +1113,12 @@ impl DataSource {
             // d_year filter showed full-table numbers when they were lost).
             return Vec::new();
         }
-        self.all_conds = predicates;
+        self.all_conds = predicates.into();
         // Go (15c040c615d): "TableSample does not evaluate DataSource
         // filters. Keep them above the sample."
         if self.sample_info.is_some() {
-            self.pushed_down_conds = Vec::new();
-            return self.all_conds.clone();
+            self.pushed_down_conds = Default::default();
+            return self.all_conds.to_vec();
         }
         // Go's `PushDownExprs` reports each refused scalar function through
         // the session's `PushDownContext`: the statement's warnings under
@@ -1128,16 +1128,25 @@ impl DataSource {
                 warnings.append_warning(1105, &message);
             }
         };
-        let (pushable, not_pushable): (Vec<_>, Vec<_>) =
-            self.all_conds.iter().cloned().partition(|predicate| {
-                tidb_expr::infer_pushdown::can_exprs_push_down_reporting(
+        let refused: Vec<bool> = self
+            .all_conds
+            .iter()
+            .map(|predicate| {
+                !tidb_expr::infer_pushdown::can_exprs_push_down_reporting(
                     std::slice::from_ref(predicate),
                     tidb_kv::store_type::StoreType::Unspecified,
                     blacklist,
                     &report,
                 )
-            });
-        self.pushed_down_conds = pushable;
+            })
+            .collect();
+        if !refused.contains(&true) {
+            self.pushed_down_conds = self.all_conds.clone();
+            return Vec::new();
+        }
+        let side = |want: bool| self.all_conds.iter().zip(&refused).filter(move |(_, refused)| **refused == want).map(|(predicate, _)| predicate.clone());
+        let not_pushable = side(true).collect();
+        self.pushed_down_conds = side(false).collect();
         not_pushable
     }
 

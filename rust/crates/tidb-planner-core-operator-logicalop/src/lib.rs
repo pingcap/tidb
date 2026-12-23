@@ -186,7 +186,7 @@ impl BaseLogicalPlan {
     #[must_use]
     pub fn new(
         allocator: &PlanIdAllocator,
-        tp: impl Into<String>,
+        tp: impl Into<tidb_ast::Name>,
         query_block_offset: i32,
     ) -> Self {
         Self {
@@ -197,7 +197,7 @@ impl BaseLogicalPlan {
 
     /// A base with a caller-chosen plan id; see [`BasePlan::with_id`].
     #[must_use]
-    pub fn with_id(id: i32, tp: impl Into<String>, query_block_offset: i32) -> Self {
+    pub fn with_id(id: i32, tp: impl Into<tidb_ast::Name>, query_block_offset: i32) -> Self {
         Self {
             base: BasePlan::with_id(id, tp, query_block_offset),
             ..Self::default()
@@ -330,7 +330,7 @@ impl BaseLogicalPlan {
     /// Go `ReAlloc4Cascades(tp, self)` (`base_logical_plan.go:468`): a new
     /// type and id, a fresh task map, no `self` alias, no `maxOneRow`, no FDs.
     /// The children are deliberately preserved.
-    pub fn realloc_for_cascades(&mut self, allocator: &PlanIdAllocator, tp: impl Into<String>) {
+    pub fn realloc_for_cascades(&mut self, allocator: &PlanIdAllocator, tp: impl Into<tidb_ast::Name>) {
         self.base.realloc_for_cascades(allocator, tp);
         self.max_one_row = false;
     }

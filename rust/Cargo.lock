@@ -12122,6 +12122,7 @@ name = "tidb-planner-core-base"
 version = "0.0.0"
 dependencies = [
  "tidb-allocator-stats",
+ "tidb-ast",
  "tidb-cgroup",
  "tidb-copr",
  "tidb-datatype",
@@ -12353,6 +12354,7 @@ name = "tidb-planner-core-operator-physicalop"
 version = "0.0.0"
 dependencies = [
  "prost",
+ "smallvec",
  "tidb-allocator-stats",
  "tidb-ast",
  "tidb-cgroup",

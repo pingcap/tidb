@@ -85,6 +85,11 @@ pub enum Expression {
     ScalarSubQuery(Box<ScalarSubQueryExpr>),
 }
 
+/// A CNF condition list as the planner hands it on: Go passes the same slice
+/// from the data source to its access paths, scans and Selections, so a clone
+/// copies a pointer and a writer gets its own copy on its first write.
+pub type SharedConditions = tidb_hack::shared::SharedList<Expression>;
+
 /// Go `ExpressionsSemanticEqual`: compare expression trees using their
 /// canonicalized hash bytes, so commutative operators and equivalent directed
 /// comparisons share one semantic identity.

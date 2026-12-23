@@ -179,7 +179,7 @@ fn datasource_prunes_partial_paths_and_marks_the_ordinary_cached_plan() {
         tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()),
         tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()),
     ];
-    source.pushed_down_conds = vec![compare("lt", integer_column(1), integer(0))];
+    source.pushed_down_conds = vec![compare("lt", integer_column(1), integer(0))].into();
     source.check_partial_indexes(&NoResolver, false, true);
     assert_eq!(
         source.all_possible_access_paths,
@@ -192,7 +192,7 @@ fn datasource_prunes_partial_paths_and_marks_the_ordinary_cached_plan() {
     source
         .all_possible_access_paths
         .insert(1, tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()));
-    source.pushed_down_conds = vec![compare("gt", integer_column(1), integer(5))];
+    source.pushed_down_conds = vec![compare("gt", integer_column(1), integer(5))].into();
     source.path_by_index_id_mut(10).unwrap().forced = true;
     source.check_partial_indexes(&NoResolver, true, true);
     assert_eq!(

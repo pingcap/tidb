@@ -297,8 +297,8 @@ fn prune_data_source(
     let mut source = *source;
     source.possible_access_paths = None;
     source.pushed_down_conds =
-        apply_predicate_simplification(ctx, source.pushed_down_conds, false, None);
-    source.all_conds = apply_predicate_simplification(ctx, source.all_conds, false, None);
+        apply_predicate_simplification(ctx, source.pushed_down_conds.into(), false, None).into();
+    source.all_conds = apply_predicate_simplification(ctx, source.all_conds.into(), false, None).into();
     if let Some(dual) = conds_to_table_dual(
         ctx,
         &source.all_conds,

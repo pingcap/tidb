@@ -1427,8 +1427,8 @@ fn partition_processor_normalizes_both_condition_lists_and_folds_false() {
     source_ref.partition_names = vec!["p1".to_owned()];
     // Go always enumerates the table path the per-partition hint rerun keeps.
     source_ref.public_enumerated_paths = vec![tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None)];
-    source_ref.all_conds = vec![not_ne_const(2, 7)];
-    source_ref.pushed_down_conds = vec![not_ne_const(2, 7)];
+    source_ref.all_conds = vec![not_ne_const(2, 7)].into();
+    source_ref.pushed_down_conds = vec![not_ne_const(2, 7)].into();
 
     let (plan, _) = PartitionProcessor
         .optimize(&ctx, source)
@@ -1453,8 +1453,8 @@ fn partition_processor_normalizes_both_condition_lists_and_folds_false() {
         unreachable!("the helper builds a DataSource");
     };
     source_ref.set_partition_definition_ids(vec![101, 102]);
-    source_ref.all_conds = vec![const_false()];
-    source_ref.pushed_down_conds = vec![const_false()];
+    source_ref.all_conds = vec![const_false()].into();
+    source_ref.pushed_down_conds = vec![const_false()].into();
     let (plan, _) = PartitionProcessor
         .optimize(&ctx, source)
         .expect("constant false fold");
@@ -1544,7 +1544,7 @@ fn column_pruning_projects_condition_only_columns_below_a_partition_union() {
     let child = || {
         let mut source = data_source(&allocator, &[1, 2, 3]);
         if let LogicalPlan::DataSource(data_source) = &mut source {
-            data_source.all_conds = vec![eq_const(2, 7)];
+            data_source.all_conds = vec![eq_const(2, 7)].into();
         } else {
             unreachable!("the helper builds a DataSource");
         }

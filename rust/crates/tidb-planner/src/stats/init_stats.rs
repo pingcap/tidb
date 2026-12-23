@@ -32,12 +32,13 @@ pub fn init_stats(
     source: &mut DataSource,
     table_info: &tidb_model::TableInfo,
     statistics: Option<&std::sync::Arc<Table>>,
-    cached_pseudo: Option<&Table>,
+    cached_pseudo: Option<&std::sync::Arc<Table>>,
     row_count: f64,
     predicate_loaded: Option<(BTreeSet<i64>, BTreeSet<i64>)>,
 ) {
     // Go `ds.StatisticTable`.
     source.statistic_table = statistics.cloned();
+    let statistic_table = statistics;
     let statistics = statistics.map(|statistics| &**statistics);
     let (loaded_columns, loaded_indexes) = predicate_loaded.unwrap_or_else(|| {
         (
@@ -105,14 +106,14 @@ pub fn init_stats(
     // bytes per column, while a join/projection-created StatsInfo has a
     // nil HistColl and uses static type width only.
     let pseudo;
-    let table = match statistics {
+    let table = match statistic_table {
         Some(statistics) => statistics,
         // Go `GetStatsTable`'s `statistics.PseudoTable(tblInfo, false, true)`,
         // the object `getStatsByPhysicalID` cached on the first miss.
         None => match cached_pseudo {
             Some(cached) => cached,
             None => {
-                pseudo = tidb_stats::pseudo_table(table_info, false, true);
+                pseudo = std::sync::Arc::new(tidb_stats::pseudo_table(table_info, false, true));
                 &pseudo
             }
         },
@@ -153,7 +154,10 @@ pub fn init_stats(
             );
         }
     }
-    source.tbl_col_hists = Some(std::sync::Arc::new(table.hist_coll.id_2_unique_id(&source.table_columns)));
+    source.tbl_col_hists = Some(std::sync::Arc::new(tidb_stats::table::TableColHists::new(
+        std::sync::Arc::clone(table),
+        std::sync::Arc::clone(&source.table_columns),
+    )));
     source.table_stats = Some(
         StatsInfo::new(row_count, ndvs)
             .with_hist_coll(std::sync::Arc::new(hist_coll))

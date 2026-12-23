@@ -670,7 +670,7 @@ mod tests {
                     FieldType::new(FieldTypeCode::LongLong),
                 )),
             ],
-        ).unwrap()];
+        ).unwrap()].into();
         let interesting = HashSet::from([1, 3]);
         let discounted = discounted_handle_prefix(&source, &interesting);
         assert_eq!(discounted, HashSet::from([3]));

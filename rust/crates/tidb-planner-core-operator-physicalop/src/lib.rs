@@ -205,7 +205,7 @@ impl BasePhysicalPlan {
     #[must_use]
     pub fn new(
         allocator: &PlanIdAllocator,
-        tp: impl Into<String>,
+        tp: impl Into<tidb_ast::Name>,
         query_block_offset: i32,
     ) -> Self {
         Self {
@@ -216,7 +216,7 @@ impl BasePhysicalPlan {
 
     /// A base with a caller-chosen plan id; see [`BasePlan::with_id`].
     #[must_use]
-    pub fn with_id(id: i32, tp: impl Into<String>, query_block_offset: i32) -> Self {
+    pub fn with_id(id: i32, tp: impl Into<tidb_ast::Name>, query_block_offset: i32) -> Self {
         Self {
             base: BasePlan::with_id(id, tp, query_block_offset),
             ..Self::default()
@@ -307,7 +307,7 @@ pub struct PhysicalSelection {
     /// The shared physical base.
     pub base: BasePhysicalPlan,
     /// Go `Conditions`: the CNF conjuncts this filter applies.
-    pub conditions: Vec<tidb_expr::expression::Expression>,
+    pub conditions: tidb_expr::expression::SharedConditions,
     /// Go `FromDataSource`: "whether this Selection is from a DataSource",
     /// read only by the cost model for compatibility (Go names issue
     /// #36243 for its planned removal).
@@ -399,7 +399,7 @@ pub fn exhaust_physical_plans_4_logical_selection_with_mpp(
             base.set_children_req_props(vec![Some(child_prop)]);
             PhysicalPlan::Selection(crate::PlanBox::new(PhysicalSelection {
                 base,
-                conditions: p.conditions.clone(),
+                conditions: p.conditions.clone().into(),
                 from_data_source: false,
             }))
         })
@@ -427,7 +427,7 @@ pub fn exhaust_physical_plans_4_logical_union_scan(
     base.set_children_req_props(vec![Some(child_prop)]);
     vec![PhysicalPlan::UnionScan(crate::PlanBox::new(PhysicalUnionScan {
         base,
-        conditions: p.conditions.clone(),
+        conditions: p.conditions.clone().into(),
         handle_cols: p.handle_cols.clone(),
     }))]
 }
@@ -1518,14 +1518,14 @@ pub struct PhysicalTableScan {
     /// partition read, whose `ToPB` names the partition.
     pub is_partition: bool,
     /// Go `TableAsName`: the query-visible alias, when one was written.
-    pub table_as_name: Option<String>,
+    pub table_as_name: Option<tidb_ast::Name>,
     /// Dynamic partition access selected for the reader above this scan.
     pub dynamic_partition_access: Option<tidb_planner_core_access::DynamicPartitionAccessObject>,
     /// Go `TblCols`: all original table columns used by scan costing.
     pub tbl_cols: std::sync::Arc<Vec<Column>>,
     /// Go `TblColHists`: the data source's statistics of every table
     /// column, which `GetScanRowSize` prices the scan's rows by.
-    pub tbl_col_hists: Option<std::sync::Arc<tidb_planner_property::stats_info::HistColl>>,
+    pub tbl_col_hists: Option<std::sync::Arc<tidb_planner_property::stats_info::TableColHists>>,
     /// Go `StoreType`: which engine serves this scan. `CopTask.GetStoreType`
     /// reads it at the leaf.
     pub store_type: tidb_kv::store_type::StoreType,
@@ -1557,7 +1557,7 @@ pub struct PhysicalTableScan {
     /// Go `AccessCondition`: the conditions the ranges were built from,
     /// re-detached on a plan-cache hit (`buildRangeForTableScan`) and over
     /// each outer row when correlated (`ResolveCorrelatedColumns`).
-    pub access_condition: Vec<Expression>,
+    pub access_condition: tidb_expr::expression::SharedConditions,
     /// Go `RangeInfo`: an index join's probe scan's ranges, decided by the
     /// outer row (`indexJoinPathRangeInfo` / `indexJoinIntPKRangeInfo`).
     pub range_info: String,
@@ -1574,7 +1574,7 @@ pub struct PhysicalTableScan {
     pub plan_part_info: Option<std::sync::Arc<PhysPlanPartInfo>>,
     /// Go `FilterCondition`: the conditions evaluated at the scan, which Go
     /// also hands to the pushed-down Selection.
-    pub filter_condition: Vec<Expression>,
+    pub filter_condition: tidb_expr::expression::SharedConditions,
     /// Go `LateMaterializationFilterCondition`: the filter conditions a
     /// TiFlash scan evaluates while it reads (late materialization).
     pub late_materialization_filter_condition: Vec<Expression>,
@@ -1586,10 +1586,10 @@ pub struct PhysicalTableScan {
     /// physical table, kept by pointer (a cached plan's copy shares it).
     pub used_stats_info: Option<tidb_stmtctx::used_stats::SharedUsedStatsInfo>,
     /// Go `DBName`.
-    pub db_name: String,
+    pub db_name: tidb_ast::Name,
     /// Go `Table.Name.O`: the scan's own table spelling, which a cluster
     /// (TiDB-store) scan prints as its access object.
-    pub table_name: String,
+    pub table_name: tidb_ast::Name,
     /// Go `HandleCols`: the data source's handle columns (an index merge's
     /// table scan always has them, `setIndexMergeTableScanHandleCols`).
     /// `None` when the table has no usable handle (pruned away, or a cluster
@@ -1612,7 +1612,7 @@ pub struct PhysicalUnionScan {
     /// The shared physical base; the reader is the sole child.
     pub base: BasePhysicalPlan,
     /// Go `Conditions`.
-    pub conditions: Vec<Expression>,
+    pub conditions: tidb_expr::expression::SharedConditions,
     /// Go `HandleCols`' columns.
     pub handle_cols: Vec<Column>,
 }
@@ -1653,7 +1653,7 @@ pub struct PhysicalMemTable {
     /// The shared physical base.
     pub base: BasePhysicalPlan,
     /// Go `DBName.O`.
-    pub db_name: String,
+    pub db_name: tidb_ast::Name,
     /// Go `Table`.
     pub table: tidb_model::GoShared<tidb_model::TableInfo>,
     /// Go `Columns`, after logical memory-table column pruning.
@@ -3014,7 +3014,7 @@ pub struct PhysicalIndexScan {
     pub need_common_handle: bool,
     /// Go `TblColHists`: the data source's statistics of every table
     /// column, which `GetScanRowSize` prices the scan's rows by.
-    pub tbl_col_hists: Option<std::sync::Arc<tidb_planner_property::stats_info::HistColl>>,
+    pub tbl_col_hists: Option<std::sync::Arc<tidb_planner_property::stats_info::TableColHists>>,
     /// The shared physical base.
     pub base: BasePhysicalPlan,
     /// Go `PhysicalTableID`: the partition read, or the table.
@@ -3023,7 +3023,7 @@ pub struct PhysicalIndexScan {
     /// partition read, whose `ToPB` names the partition.
     pub is_partition: bool,
     /// Go `TableAsName`: the query-visible alias, when one was written.
-    pub table_as_name: Option<String>,
+    pub table_as_name: Option<tidb_ast::Name>,
     /// Dynamic partition access selected for the reader above this scan.
     pub dynamic_partition_access: Option<tidb_planner_core_access::DynamicPartitionAccessObject>,
     /// Go's physical index-scan schema used by scan costing: all index
@@ -3054,7 +3054,7 @@ pub struct PhysicalIndexScan {
     /// Go `AccessCondition`: the conditions the ranges were built from,
     /// re-detached on a plan-cache hit (`buildRangeForIndexScan`) and over
     /// each outer row when correlated (`rebuildIndexRanges`).
-    pub access_condition: Vec<tidb_expr::expression::Expression>,
+    pub access_condition: tidb_expr::expression::SharedConditions,
     /// Go `RangeInfo`: an index join's probe scan's ranges, decided by the
     /// outer row (`indexJoinPathRangeInfo`).
     pub range_info: String,
@@ -3069,7 +3069,7 @@ pub struct PhysicalIndexScan {
     /// Schema-validated fields consumed by TiKV protobuf lowering.
     pub tikv_pushdown: Option<tidb_planner_core_operator_logicalop::tikv_scan_spec::ValidatedIndexPushdown>,
     /// Go `DBName`.
-    pub db_name: String,
+    pub db_name: tidb_ast::Name,
     /// Go `Prop`.
     pub prop: Option<Box<PhysicalProperty>>,
     /// Go `PkIsHandleCol`: the integer primary key that is the row handle.
@@ -5735,8 +5735,8 @@ impl PhysicalPlan {
     #[must_use]
     pub fn get_tbl_stats(&self) -> Option<&tidb_planner_property::stats_info::HistColl> {
         match self {
-            Self::TableScan(x) => x.tbl_col_hists.as_deref(),
-            Self::IndexScan(x) => x.tbl_col_hists.as_deref(),
+            Self::TableScan(x) => x.tbl_col_hists.as_deref().map(tidb_planner_property::stats_info::TableColHists::get),
+            Self::IndexScan(x) => x.tbl_col_hists.as_deref().map(tidb_planner_property::stats_info::TableColHists::get),
             _ => self.children().first()?.get_tbl_stats(),
         }
     }

@@ -870,7 +870,7 @@ mod tests {
             table_id,
             format!("t{table_id}"),
         );
-        source.db_name = "test".to_owned();
+        source.db_name = "test".to_owned().into();
         source.columns = columns
             .iter()
             .map(|(id, _)| tidb_model::GoShared::new({
@@ -924,7 +924,7 @@ mod tests {
         let LogicalPlan::DataSource(source) = &mut child else {
             unreachable!()
         };
-        source.pushed_down_conds = vec![Expression::ScalarFunction(eq(1, 1))];
+        source.pushed_down_conds = vec![Expression::ScalarFunction(eq(1, 1))].into();
 
         let mut projection = LogicalPlan::Projection(Box::new(LogicalProjection {
             base: base(2, LogicalProjection::TYPE, &[10]),
@@ -1009,8 +1009,8 @@ mod tests {
         let LogicalPlan::DataSource(source) = &mut plan else {
             unreachable!()
         };
-        source.db_name = "mysql".to_owned();
-        source.pushed_down_conds = vec![Expression::ScalarFunction(eq(1, 1))];
+        source.db_name = "mysql".to_owned().into();
+        source.pushed_down_conds = vec![Expression::ScalarFunction(eq(1, 1))].into();
 
         let (_, usage) = collect_column_stats_usage(plan, -1);
         assert!(usage.predicate_columns.is_empty());
@@ -1024,7 +1024,7 @@ mod tests {
         let LogicalPlan::DataSource(system_source) = &mut system else {
             unreachable!()
         };
-        system_source.db_name = "mysql".to_owned();
+        system_source.db_name = "mysql".to_owned().into();
         let ordinary = source(2, 8, &[(21, 3), (22, 4)]);
         let mut join = LogicalPlan::Join(Box::new(LogicalJoin {
             base: base(3, LogicalJoin::TYPE, &[1, 2, 3, 4]),
@@ -1054,7 +1054,7 @@ mod tests {
         let mut schema = source.base.base.schema().expect("schema").clone();
         schema.columns.swap(0, 1);
         source.base.base.set_schema(Some(schema));
-        source.pushed_down_conds = vec![Expression::ScalarFunction(eq(2, 2))];
+        source.pushed_down_conds = vec![Expression::ScalarFunction(eq(2, 2))].into();
 
         let (_, usage) = collect_column_stats_usage(plan, -1);
         assert_eq!(usage.predicate_columns.get(&item(7, 12)), Some(&true));
@@ -1166,7 +1166,7 @@ mod tests {
             "eq",
             FieldType::new(FieldTypeCode::Tiny),
             vec![Expression::Column(first.clone()), Expression::Column(first)],
-        ).unwrap()];
+        ).unwrap()].into();
 
         let (returned, changed) = CollectPredicateColumnsPoint
             .optimize(&context, plan)

@@ -70,11 +70,9 @@ pub(super) fn prepare_ordinary_paths<'a>(
                 }
                 let table = ds.tikv_table_path()?;
                 let columns = tidb_planner_util::column_length::Col2Len::from_pairs(
-                    table.access_conds.iter().flat_map(|condition| {
-                        tidb_expr::simple_expr::extract_columns(condition)
-                            .into_iter()
-                            .map(|column| (column.unique_id, -1))
-                    }),
+                    tidb_expr::simple_expr::columns_of(&table.access_conds)
+                        .into_iter()
+                        .map(|column| (column.unique_id, -1)),
                 );
                 table.row_estimate.map(|estimate| CandidateMetrics {
                     access_columns: columns,

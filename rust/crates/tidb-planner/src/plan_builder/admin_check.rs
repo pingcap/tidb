@@ -244,12 +244,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let (idx_cols, idx_col_lens) =
             tidb_planner_util::column::index_info_2_prefix_cols(&idx_col_infos, &idx_col_schema.columns, &idx_info);
         let pseudo_hist_coll = std::sync::Arc::new(tidb_stats::table::pseudo_hist_coll(physical_id, false));
+        let tbl_col_hists: std::sync::Arc<tidb_stats::table::TableColHists> =
+            std::sync::Arc::new(tidb_stats::table::pseudo_hist_coll(physical_id, false).into());
         let offset = self.select_offset();
         let mut is = PhysicalIndexScan {
             base: tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(self.plan_ids, "IndexScan", offset),
             table: Some(GoShared::new(tbl_info.clone())),
-            table_as_name: Some(tbl_info.name.original().to_owned()),
-            db_name: db_name.to_owned(),
+            table_as_name: Some(tbl_info.name.original().to_owned().into()),
+            db_name: db_name.to_owned().into(),
             columns: idx_col_infos.clone(),
             index: Some(idx.clone()),
             index_id: idx_info.id,
@@ -260,7 +262,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             ranges: tidb_ranger::points::full_range().into(),
             physical_table_id: physical_id,
             is_partition,
-            tbl_col_hists: Some(std::sync::Arc::clone(&pseudo_hist_coll)),
+            tbl_col_hists: Some(std::sync::Arc::clone(&tbl_col_hists)),
             ..PhysicalIndexScan::default()
         };
         // There is no alternative plan choices, so just use pseudo stats to avoid panic.
@@ -280,13 +282,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut ts = PhysicalTableScan {
             base: tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(self.plan_ids, "TableScan", offset),
             table: Some(GoShared::new(tbl_info.clone())),
-            table_as_name: Some(tbl_info.name.original().to_owned()),
-            db_name: db_name.to_owned(),
-            table_name: tbl_info.name.original().to_owned(),
+            table_as_name: Some(tbl_info.name.original().to_owned().into()),
+            db_name: db_name.to_owned().into(),
+            table_name: tbl_info.name.original().to_owned().into(),
             columns: idx_col_infos.clone(),
             physical_table_id: physical_id,
             is_partition,
-            tbl_col_hists: Some(pseudo_hist_coll),
+            tbl_col_hists: Some(tbl_col_hists),
             ..PhysicalTableScan::default()
         };
         ts.base.base.set_schema(Some(idx_col_schema.clone()));

@@ -552,7 +552,7 @@ fn a_pushed_equality_charges_gos_pseudo_rate() {
             };
             info
         })];
-    op.pushed_down_conds = vec![Expression::ScalarFunction(eq_condition_to_constant(1, 7))];
+    op.pushed_down_conds = vec![Expression::ScalarFunction(eq_condition_to_constant(1, 7))].into();
     attach_pseudo_collection(op);
 
     let (stats, _) = derive(&mut source).expect("an unanalyzed equality derives");
@@ -585,7 +585,7 @@ fn two_pseudo_bounds_form_one_column_range() {
     op.pushed_down_conds = vec![
         Expression::ScalarFunction(comparison_condition_to_constant("ge", 1, 1)),
         Expression::ScalarFunction(comparison_condition_to_constant("le", 1, 3)),
-    ];
+    ].into();
     attach_pseudo_collection(op);
 
     let (stats, _) = derive(&mut source).expect("an unanalyzed bounded range derives");
@@ -647,7 +647,7 @@ fn pseudo_column_range_quota_changes_statistics_cover() {
         op.pushed_down_conds = vec![
             Expression::ScalarFunction(comparison_condition_to_constant("ge", 1, 1)),
             Expression::ScalarFunction(comparison_condition_to_constant("le", 1, 3)),
-        ];
+        ].into();
         attach_pseudo_collection(op);
         let mut context = crate::rule::rule_tests::test_context(&allocator);
         context.range_max_size = quota;
@@ -706,7 +706,7 @@ fn partial_dnf_index_range_preserves_logical_statistics_cover() {
         "or",
         FieldType::new(FieldTypeCode::Long),
         vec![branch(1), branch(3)],
-    ).unwrap()];
+    ).unwrap()].into();
     attach_pseudo_collection(op);
     for (factor, expected) in [(0.8, 16.0), (0.25, 5.0)] {
         let mut plan = source.clone();
@@ -756,7 +756,7 @@ fn deriving_a_data_source_fills_each_index_path_row_count_from_its_collection() 
         ..tidb_model::IndexInfo::default()
     })]);
     op.all_possible_access_paths = vec![tidb_planner_util::path::AccessPath::index_path(op.table_indices()[0].clone())];
-    op.pushed_down_conds = vec![Expression::ScalarFunction(eq_condition_to_constant(1, 7))];
+    op.pushed_down_conds = vec![Expression::ScalarFunction(eq_condition_to_constant(1, 7))].into();
     op.all_possible_access_paths[0].row_estimate = Some(tidb_stats::default_row_est(1.0));
     attach_pseudo_collection(op);
     let context = crate::rule::rule_tests::test_context(&allocator);
@@ -893,7 +893,7 @@ fn derive_stats_by_filter_uses_mlog_commit_ts_selectivity() {
         )
         .unwrap()
     };
-    source.pushed_down_conds = vec![bound("gt", compose_ts(20)), bound("le", compose_ts(50))];
+    source.pushed_down_conds = vec![bound("gt", compose_ts(20)), bound("le", compose_ts(50))].into();
     let mut plan = LogicalPlan::DataSource(Box::new(source));
     let estimation = EstimationContext(tidb_exprctx::MLogCommitTSEstimation {
         mlog_table_id: 100,

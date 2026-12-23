@@ -2482,7 +2482,7 @@ struct DataReaderBuilder {
     /// the index usage under.
     logical_table_id: i64,
     usage_index_id: Option<i64>,
-    stats: Option<tidb_stmtctx::used_stats::UsedStatsInfoForTable>,
+    stats: Option<tidb_stmtctx::used_stats::SharedUsedStatsInfo>,
     /// Where each task's executors record their basic stats.
     runtime_stats: Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
 }
@@ -5806,7 +5806,7 @@ fn mem_table_read_of(
     let (db_name, table_name, columns, column_ids, extractor, query_time_range, is_cluster_scan) =
         match plan {
             PhysicalPlan::MemTable(scan) => (
-                &scan.db_name,
+                scan.db_name.to_string(),
                 scan.table.read().name.original().to_owned(),
                 scan.columns
                     .iter()
@@ -5825,8 +5825,8 @@ fn mem_table_read_of(
                         .is_none() =>
             {
                 (
-                    &scan.db_name,
-                    scan.table_name.clone(),
+                    scan.db_name.to_string(),
+                    scan.table_name.to_string(),
                     Vec::new(),
                     plan.schema()
                         .map(|schema| schema.columns.iter().map(|column| column.id).collect())
@@ -5840,8 +5840,8 @@ fn mem_table_read_of(
         };
     Some(crate::mem_table_retrieval::MemTableRead {
         plan_id: plan.id(),
-        db_name: db_name.clone(),
-        table_name: table_name.clone(),
+        db_name,
+        table_name,
         columns,
         column_ids,
         extractor,
@@ -5870,8 +5870,8 @@ fn cluster_table_reader_read(
     }
     Ok(Some(crate::mem_table_retrieval::MemTableRead {
         plan_id: plan.id(),
-        db_name: scan.db_name.clone(),
-        table_name: scan.table_name.clone(),
+        db_name: scan.db_name.to_string(),
+        table_name: scan.table_name.to_string(),
         columns: Vec::new(),
         column_ids: Vec::new(),
         extractor: None,

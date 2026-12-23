@@ -318,7 +318,7 @@ fn test_root_operators_use_direct_child_output_rows() {
     let cases: Vec<(&str, PhysicalPlan, StatementRuOperatorState, f64)> = vec![
         (
             "selection",
-            PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalSelection { base: node(1, "Selection", vec![child()]), conditions: vec![column(); 2], ..Default::default() })),
+            PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalSelection { base: node(1, "Selection", vec![child()]), conditions: vec![column(); 2].into(), ..Default::default() })),
             StatementRuOperatorState::Complete,
             16.0,
         ),

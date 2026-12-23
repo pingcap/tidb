@@ -498,11 +498,12 @@ fn attach_dynamic_partition_access(
             };
             source.dynamic_partition_access =
                 Some(tidb_planner_core_access::DynamicPartitionAccessObject {
-                    database: source.db_name.clone(),
+                    database: source.db_name.to_string(),
                     table: source
                         .table_as_name
                         .clone()
-                        .unwrap_or_else(|| source.table_name()),
+                        .unwrap_or_else(|| source.table_name())
+                        .to_string(),
                     all_partitions,
                     partitions,
                     error: String::new(),
@@ -943,10 +944,7 @@ impl InitStats<'_> {
         // SIGNED) = 1` on an INT key -- a UNION branch's widening cast --
         // builds a point range.
         let builder = tidb_expr::expr_util::RealFunctionBuilder::new(self.context);
-        for condition in &mut source.pushed_down_conds {
-            *condition =
-                tidb_expr::expr_util::eliminate_no_precision_loss_cast(condition, &builder);
-        }
+        tidb_expr::expr_util::eliminate_no_precision_loss_casts(&mut source.pushed_down_conds, &builder);
         // Go `initStats` calls `GetStatsTable(..., ds.PhysicalTableID)`: a
         // static-pruning child owns one physical partition's statistics,
         // while an ordinary/dynamic source keeps the logical table ID here.
@@ -1001,7 +999,7 @@ impl InitStats<'_> {
             source,
             &table_info.read(),
             statistic_table.as_ref(),
-            cached_pseudo.as_deref(),
+            cached_pseudo.as_ref(),
             row_count,
             predicate_loaded,
         );
@@ -1610,7 +1608,7 @@ mod statistics_initialization_tests {
         let mut source = DataSource::new(Default::default(), 7, "t");
         // Go `ds.TableInfo`.
         source.table_info = Some(table_info);
-        source.db_name = "test".to_owned();
+        source.db_name = "test".to_owned().into();
         source.physical_table_id = 7;
         let index = |id: i64| {
             tidb_model::GoShared::new(tidb_model::IndexInfo {
@@ -1728,7 +1726,7 @@ mod statistics_initialization_tests {
         let mut source = DataSource::new(Default::default(), 7, "t");
         // Go `ds.TableInfo`.
         source.table_info = Some(table_info.clone());
-        source.db_name = "test".to_owned();
+        source.db_name = "test".to_owned().into();
         source.columns = vec![tidb_model::GoShared::new({
             let info = tidb_model::ColumnInfo {
                 id: 1,
@@ -1967,7 +1965,7 @@ mod statistics_initialization_tests {
         let mut source = DataSource::new(Default::default(), 7, "t");
         // Go `ds.TableInfo`.
         source.table_info = Some(table_info.clone());
-        source.db_name = "test".to_owned();
+        source.db_name = "test".to_owned().into();
         source.columns = vec![tidb_model::GoShared::new({
             let info = tidb_model::ColumnInfo {
                 id: 1,
@@ -2029,7 +2027,7 @@ mod statistics_initialization_tests {
             .unwrap(),
         ];
         for condition in conditions {
-            source.pushed_down_conds = vec![condition];
+            source.pushed_down_conds = vec![condition].into();
             for bound in [false, true] {
                 let context = if bound {
                     tidb_sessionctx::StmtContext::default()

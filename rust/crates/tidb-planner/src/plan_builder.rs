@@ -1130,8 +1130,8 @@ pub struct PlanScopeResolver<'a> {
     /// The session-selected charset/collation for coercible string literals.
     /// Go's expression rewriter reads this from `BuildContext.GetCharsetInfo`;
     /// it must not fall back to the server default after `SET NAMES`.
-    connection_charset: String,
-    connection_collation: String,
+    connection_charset: tidb_ast::Name,
+    connection_collation: tidb_ast::Name,
     /// The session-selected implicit escape byte for LIKE expressions.
     ///
     /// Go's expression rewriter reads this from the statement context while
@@ -1262,8 +1262,8 @@ impl<'a> PlanScopeResolver<'a> {
             outer_schemas: &[],
             outer_names: &[],
             time_zone,
-            connection_charset: connection_charset.to_owned(),
-            connection_collation: connection_collation.to_owned(),
+            connection_charset: connection_charset.into(),
+            connection_collation: connection_collation.into(),
             like_default_escape: b'\\',
             no_unsigned_subtraction: false,
             div_precision_increment: 4,
@@ -1306,8 +1306,8 @@ impl<'a> PlanScopeResolver<'a> {
             outer_schemas,
             outer_names,
             time_zone,
-            connection_charset: connection_charset.to_owned(),
-            connection_collation: connection_collation.to_owned(),
+            connection_charset: connection_charset.into(),
+            connection_collation: connection_collation.into(),
             like_default_escape: b'\\',
             no_unsigned_subtraction: false,
             div_precision_increment: 4,
@@ -1372,8 +1372,8 @@ impl<'a> PlanScopeResolver<'a> {
     }
 
     fn with_connection_charset_info_inner(mut self, info: (&str, &str)) -> Self {
-        self.connection_charset = info.0.to_owned();
-        self.connection_collation = info.1.to_owned();
+        self.connection_charset = info.0.into();
+        self.connection_collation = info.1.into();
         self
     }
 
@@ -4312,8 +4312,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             base: self.base(DataSource::TYPE),
             table_info: table.table_info.clone(),
             table: table.table.clone(),
-            table_as_name: as_name.as_deref().map(str::to_owned),
-            db_name,
+            table_as_name: as_name.as_deref().map(tidb_ast::Name::from),
+            db_name: db_name.into(),
             physical_table_id: table.physical_table_id,
             sample_info,
             partition_def_idx: table.partition_def_idx,
@@ -4532,8 +4532,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .clone()
             .unwrap_or_else(|| data_source.table_name());
         let table = tidb_hint::HintedTable {
-            database_name: data_source.db_name.clone(),
-            table_name: visible_table.to_owned(),
+            database_name: data_source.db_name.to_string(),
+            table_name: visible_table.to_string(),
             select_offset: data_source.base.base.query_block_offset(),
             ..tidb_hint::HintedTable::default()
         };

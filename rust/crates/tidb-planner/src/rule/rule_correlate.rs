@@ -276,8 +276,8 @@ fn lift_data_source_conds(ctx: &RuleContext<'_>, mut p: LogicalPlan) -> LogicalP
     if ds.all_conds.is_empty() {
         return p;
     }
-    let conditions = std::mem::take(&mut ds.all_conds);
-    ds.pushed_down_conds = Vec::new();
+    let conditions = std::mem::take(&mut ds.all_conds).into();
+    ds.pushed_down_conds = Default::default();
     let mut sel = LogicalSelection::new(
         BaseLogicalPlan::new(
             ctx.allocator,

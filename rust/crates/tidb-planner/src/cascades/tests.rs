@@ -51,7 +51,7 @@ fn data_source(id: i32, unique_id: i64, alias: Option<&str>) -> LogicalPlan {
     base.base.set_schema(Some(Schema::new(vec![column(unique_id)])));
     LogicalPlan::DataSource(Box::new(DataSource {
         base,
-        table_as_name: alias.map(str::to_owned),
+        table_as_name: alias.map(Into::into),
         ..DataSource::default()
     }))
 }
@@ -88,7 +88,7 @@ fn projection_one() -> LogicalPlan {
 
 fn alias(memo: &Memo<'_>, ge: usize) -> String {
     match memo.ge(ge).get_wrapped_logical_plan() {
-        LogicalPlan::DataSource(ds) => ds.table_as_name.clone().unwrap_or_default(),
+        LogicalPlan::DataSource(ds) => ds.table_as_name.clone().unwrap_or_default().into(),
         _ => String::new(),
     }
 }

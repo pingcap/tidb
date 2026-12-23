@@ -2278,7 +2278,7 @@ fn find_best_task_4_logical_mem_table(
         .set_output_names_shared(mem_table.base.base.output_names_shared().cloned());
     let physical = PhysicalPlan::MemTable(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalMemTable {
         base,
-        db_name: mem_table.db_name.clone(),
+        db_name: mem_table.db_name.clone().into(),
         table: mem_table.table_info.clone(),
         columns: mem_table.columns.clone(),
         query_time_range: mem_table.query_time_range.clone(),
@@ -3694,7 +3694,7 @@ mod cross_estimate_dispatch_tests {
             table_columns: std::sync::Arc::new(vec![handle, filtered]),
             handle_cols: vec![Column::new(1, FieldType::new(FieldTypeCode::LongLong))],
             handle_is_int: true,
-            pushed_down_conds: vec![filter],
+            pushed_down_conds: vec![filter].into(),
             all_possible_access_paths: vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None)],
             table_stats: Some(stats),
             ..DataSource::default()
@@ -4188,12 +4188,12 @@ fn find_best_task_4_logical_data_source_paths(
                     Some(_) => match &index_join_result {
                         Some(result) => (
                             result.core.ranges.clone().into(),
-                            result.core.chosen_access.clone(),
-                            result.core.chosen_remained.clone(),
+                            result.core.chosen_access.clone().into(),
+                            result.core.chosen_remained.clone().into(),
                         ),
                         None => (
                             tidb_ranger::points::full_int_range(handle_type.is_unsigned()).into(),
-                            Vec::new(),
+                            Default::default(),
                             ds.pushed_down_conds.clone(),
                         ),
                     },
@@ -4215,9 +4215,9 @@ fn find_best_task_4_logical_data_source_paths(
                             .cloned()
                             .collect::<Vec<_>>();
                         table_filters = tidb_ranger::detacher::append_conditions_if_not_exist(
-                            table_filters,
+                            table_filters.into(),
                             &inner_only,
-                        );
+                        ).into();
                     }
                 }
                 let table_stats = ds
@@ -4540,7 +4540,7 @@ fn find_best_task_4_logical_data_source_paths(
                     is_mpp_or_batch_cop: false,
                     base,
                     plan_part_info: Some(std::sync::Arc::clone(&phys_plan_part_info)),
-                    filter_condition: table_filters.clone(),
+                    filter_condition: table_filters.clone().into(),
                     late_materialization_filter_condition: Vec::new(),
                     late_materialization_selectivity: 0.0,
                     used_columnar_indexes: ds.fts_push_down
@@ -4581,7 +4581,7 @@ fn find_best_task_4_logical_data_source_paths(
                     // Go's index-join inner table scan carries no
                     // `AccessCondition`; the join owns its ranges.
                     access_condition: if prop.index_join_prop.is_some() {
-                        Vec::new()
+                        Default::default()
                     } else {
                         table_access_conds.clone()
                     },
@@ -4646,7 +4646,7 @@ fn find_best_task_4_logical_data_source_paths(
                     selection_base.set_children(vec![scan]);
                     PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                         base: selection_base,
-                        conditions: table_filters,
+                        conditions: table_filters.into(),
                         // Go sets `FromDataSource` only on `RootTaskConds`' selection.
                         from_data_source: false,
                     }))
@@ -4860,7 +4860,7 @@ fn find_best_task_4_logical_data_source_paths(
                     &ctx.expr_pushdown_blacklist,
                     &tidb_planner_core_operator_physicalop::enforce::push_down_reporter(ctx.mpp_warning_sink),
                 );
-                scan.filter_condition = table_filters;
+                scan.filter_condition = table_filters.into();
                 // Go `BuildPushedDownSelection`'s TiFlash arm: late
                 // materialization takes some filter conditions into the scan,
                 // the Selection the rest.
@@ -4913,7 +4913,7 @@ fn find_best_task_4_logical_data_source_paths(
                     selection_base.set_children(vec![scan]);
                     PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                         base: selection_base,
-                        conditions: table_filters,
+                        conditions: table_filters.into(),
                         // Go sets `FromDataSource` only on `RootTaskConds`' selection.
                         from_data_source: false,
                     }))
@@ -5147,11 +5147,11 @@ fn find_best_task_4_logical_data_source_paths(
                 {
                     continue 'paths;
                 }
-                let remained_conds = match index_join_probe {
-                    Some(result) => result.core.chosen_remained.clone(),
+                let remained_conds: tidb_expr::expression::SharedConditions = match index_join_probe {
+                    Some(result) => result.core.chosen_remained.clone().into(),
                     None => detach.as_ref().map_or_else(
                         || ds.pushed_down_conds.clone(),
-                        |result| result.remained_conds(),
+                        |result| result.remained_conds().into(),
                     ),
                 };
                 // Go `GetOriginalPhysicalIndexScan`'s `AccessCondition:
@@ -5490,13 +5490,16 @@ fn find_best_task_4_logical_data_source_paths(
                 // the per-outer-row runtime count.
                 // Go splitIndexFilterConditions uses the same handle/full-column
                 // coverage as IsSingleScan, including appended primary-key columns.
-                let (index_filters, table_filters): (Vec<_>, Vec<_>) = filled_path.map_or_else(
-                    || remained_conds.into_iter().partition(covered),
+                let (index_filters, table_filters) = filled_path.map_or_else(
+                    || {
+                        let (index_filters, table_filters): (Vec<_>, Vec<_>) = remained_conds.into_iter().partition(covered);
+                        (index_filters.into(), table_filters.into())
+                    },
                     |path| (path.index_filters.clone(), path.table_filters.clone()),
                 );
                 // Go `getIndexCandidate`: the covered path's `TableFilters`
                 // are nil -- index membership guarantees the only one.
-                let table_filters = if not_null_reader_schema.is_some() { Vec::new() } else { table_filters };
+                let table_filters = if not_null_reader_schema.is_some() { Default::default() } else { table_filters };
                 // Go `constructDS2IndexScanTask` sets the scan to
                 // `tmpPath.CountAfterAccess`, which for a runtime probe is the
                 // per-outer-row count divided by the residual index-filter
@@ -5658,9 +5661,9 @@ fn find_best_task_4_logical_data_source_paths(
                     // Go's index-join inner scan (`constructDS2IndexScanTask`)
                     // carries no `AccessCondition`; the join owns its ranges.
                     access_condition: if prop.index_join_prop.is_some() {
-                        Vec::new()
+                        Default::default()
                     } else {
-                        access_condition
+                        access_condition.into()
                     },
                     idx_cols: index_cols.clone(),
                     idx_col_lens: index_lengths.clone(),
@@ -5680,12 +5683,12 @@ fn find_best_task_4_logical_data_source_paths(
                 // through `PushDownExprs` alone.
                 // One `util.GetPushDownCtx` reports both splits' refusals.
                 let report = tidb_planner_core_operator_physicalop::enforce::push_down_reporter(ctx.mpp_warning_sink);
-                let (index_filters, mut rejected_index_filters) = tidb_expr::infer_pushdown::push_down_exprs_reporting(
+                let (index_filters, mut rejected_index_filters) = tidb_planner_core_operator_physicalop::pushdown::split_pushable_filters(
                     index_filters, tidb_kv::store_type::StoreType::TiKv,
                     &ctx.expr_pushdown_blacklist, &report,
                 );
                 let (table_filters, rejected_table_filters) = if single_scan {
-                    (Vec::new(), table_filters)
+                    (Default::default(), table_filters.into())
                 } else {
                     tidb_planner_core_operator_physicalop::pushdown::split_scan_filters(table_filters,
                         tidb_kv::store_type::StoreType::TiKv, &ctx.expr_pushdown_blacklist, &report)
@@ -5777,7 +5780,7 @@ fn find_best_task_4_logical_data_source_paths(
                             // The lookup's table side reads BY HANDLE from
                             // the index rows, not by its own ranges.
                             ranges: tidb_ranger::types::Ranges::new().into(),
-                            access_condition: Vec::new(),
+                            access_condition: Default::default(),
                             table_scan_penalty: ds.table_scan_penalty_input(),
                             tikv_pushdown: None,
                             db_name: ds.db_name.clone(),
@@ -5786,7 +5789,7 @@ fn find_best_task_4_logical_data_source_paths(
                             is_temporary: ds.is_temporary(),
                             prop: None,
                             plan_part_info: None,
-                            filter_condition: Vec::new(),
+                            filter_condition: Default::default(),
                             late_materialization_filter_condition: Vec::new(),
                             late_materialization_selectivity: 0.0,
                             used_columnar_indexes: Vec::new(),
@@ -6017,7 +6020,7 @@ fn find_best_task_4_logical_data_source_paths(
                     cop.table_plan = Some(Box::new(PhysicalPlan::Selection(
                         tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                             base: selection_base,
-                            conditions: table_filters,
+                            conditions: table_filters.into(),
                             // Go sets `FromDataSource` only on `RootTaskConds`' selection.
                             from_data_source: false,
                         }),
@@ -6135,7 +6138,7 @@ fn accesses_extra_commit_ts_column(ds: &tidb_planner_core_operator_logicalop::Da
 }
 
 /// Go `DataSource` table name in a note: the alias when there is one.
-fn note_table_name(ds: &tidb_planner_core_operator_logicalop::DataSource) -> String {
+fn note_table_name(ds: &tidb_planner_core_operator_logicalop::DataSource) -> tidb_ast::Name {
     ds.table_as_name
         .clone()
         .filter(|name| !name.is_empty())
@@ -7251,7 +7254,7 @@ mod tests {
                 pushed_down_conds: vec![Expression::Constant(Constant::new(
                     Datum::Int(0),
                     tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
-                ))],
+                ))].into(),
                 ..DataSource::default()
             }))
         };
@@ -7452,7 +7455,7 @@ mod tests {
                             info
                         }),
                 ],
-                pushed_down_conds: conds,
+                pushed_down_conds: conds.into(),
                 all_possible_access_paths: paths,
                 ..DataSource::default()
             }))
@@ -7707,7 +7710,7 @@ mod tests {
             ],
             common_handle_cols: vec![b, c],
             common_handle_lens: vec![UNSPECIFIED_LENGTH; 2],
-            pushed_down_conds: vec![cond],
+            pushed_down_conds: vec![cond].into(),
             all_possible_access_paths: vec![tidb_planner_util::path::AccessPath::index_path(index_0.clone())],
             ..DataSource::default()
         }; fixture.set_table_id(7); Box::new(fixture) });
@@ -7818,10 +7821,10 @@ mod tests {
                 covered
             );
             assert!(!index_covers_condition(&ds, &index, &condition, false));
-            ds.all_conds = vec![condition];
+            ds.all_conds = vec![condition].into();
             assert_eq!(index_path_is_single_scan(&ds, &index, true), covered);
         }
-        ds.all_conds = vec![null];
+        ds.all_conds = vec![null].into();
         ds.cols_requiring_full_len = Some(vec![a]);
         assert!(
             !index_path_is_single_scan(&ds, &index, true),
@@ -8262,7 +8265,7 @@ mod tests {
             filter_column.ret_type.as_deref().unwrap().collation_name(),
         );
         source.pushed_down_conds =
-            vec![tidb_expr::expression::Expression::ScalarFunction(equality)];
+            vec![tidb_expr::expression::Expression::ScalarFunction(equality)].into();
         let mut unmatched = partial.clone();
         unmatched.partial_order_info.as_mut().unwrap().sort_items[0]
             .col
@@ -8340,7 +8343,7 @@ mod tests {
                         FieldType::new(FieldTypeCode::LongLong),
                     )),
                 ],
-            ).unwrap()],
+            ).unwrap()].into(),
             ..DataSource::default()
         };
         // Go `path.ConstCols`: `a = 1` pins the path's first column.
@@ -8379,7 +8382,7 @@ mod tests {
                         FieldType::new(FieldTypeCode::LongLong),
                     )),
                 ],
-            ).unwrap()],
+            ).unwrap()].into(),
             common_handle_cols: vec![warehouse, district],
             common_handle_lens: vec![UNSPECIFIED_LENGTH; 2],
             ..DataSource::default()

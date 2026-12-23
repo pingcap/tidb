@@ -722,7 +722,7 @@ impl CopTask {
         base.set_children(vec![plan]);
         let selection = PhysicalPlan::Selection(crate::PlanBox::new(crate::PhysicalSelection {
             base,
-            conditions: conds,
+            conditions: conds.into(),
             from_data_source: true,
         }));
         root.set_plan(selection);

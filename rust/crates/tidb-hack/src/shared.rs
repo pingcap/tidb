@@ -124,6 +124,134 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Shared<T> {
     }
 }
 
+/// [`Shared`] for a list: an empty list holds no allocation, so the many
+/// plan fields that are usually empty cost nothing to build, clone or drop.
+pub struct SharedList<T>(Option<Arc<Vec<T>>>);
+
+impl<T> SharedList<T> {
+    /// The empty list.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(None)
+    }
+
+    /// Empties this holder's list; the others keep theirs.
+    pub fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    /// Whether both handles hold the same list.
+    #[must_use]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(mine), Some(theirs)) => Arc::ptr_eq(mine, theirs),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl<T: Clone> SharedList<T> {
+    /// Takes the list out, copying it only when another holder shares it.
+    #[must_use]
+    pub fn into_inner(self) -> Vec<T> {
+        self.0.map_or_else(Vec::new, Arc::unwrap_or_clone)
+    }
+}
+
+impl<T> Default for SharedList<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> Clone for SharedList<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> Deref for SharedList<T> {
+    type Target = Vec<T>;
+
+    fn deref(&self) -> &Vec<T> {
+        match &self.0 {
+            Some(list) => list,
+            None => const { &Vec::new() },
+        }
+    }
+}
+
+impl<T: Clone> DerefMut for SharedList<T> {
+    fn deref_mut(&mut self) -> &mut Vec<T> {
+        make_mut(self.0.get_or_insert_default())
+    }
+}
+
+impl<T> From<Vec<T>> for SharedList<T> {
+    fn from(list: Vec<T>) -> Self {
+        Self((!list.is_empty()).then(|| Arc::new(list)))
+    }
+}
+
+impl<T: Clone> From<SharedList<T>> for Vec<T> {
+    fn from(shared: SharedList<T>) -> Self {
+        shared.into_inner()
+    }
+}
+
+impl<T> FromIterator<T> for SharedList<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(values: I) -> Self {
+        Vec::from_iter(values).into()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a SharedList<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a, T: Clone> IntoIterator for &'a mut SharedList<T> {
+    type Item = &'a mut T;
+    type IntoIter = std::slice::IterMut<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        // An empty list stays unallocated.
+        self.0.as_mut().map_or_else(Default::default, |list| make_mut(list).iter_mut())
+    }
+}
+
+impl<T: Clone> IntoIterator for SharedList<T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.into_inner().into_iter()
+    }
+}
+
+impl<T: PartialEq> PartialEq for SharedList<T> {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl<T: PartialEq> PartialEq<Vec<T>> for SharedList<T> {
+    fn eq(&self, other: &Vec<T>) -> bool {
+        **self == *other
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for SharedList<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// `unique_mut` writes through a sole holder, refuses while another
@@ -147,7 +275,27 @@ mod tests {
         std::thread::spawn(move || shared.lock().unwrap().push(7)).join().unwrap();
         assert_eq!(super::unique_mut(&mut mine).unwrap().get_mut().unwrap(), &[7]);
     }
-    use super::Shared;
+    use super::{Shared, SharedList};
+
+    #[test]
+    fn an_empty_list_is_unallocated_and_a_write_copies_a_shared_one() {
+        let mut list = SharedList::from(Vec::<i32>::new());
+        assert!(list.0.is_none());
+        assert!(list.is_empty());
+        for item in &mut list {
+            *item += 1;
+        }
+        assert!(list.0.is_none(), "walking an empty list allocates nothing");
+        list.push(1);
+        let other = list.clone();
+        assert!(list.ptr_eq(&other));
+        list.push(2);
+        assert_eq!(list, vec![1, 2]);
+        assert_eq!(other.into_inner(), vec![1]);
+        list.clear();
+        assert!(list.0.is_none());
+        assert_eq!([3].into_iter().collect::<SharedList<_>>().into_iter().next(), Some(3));
+    }
 
     #[test]
     fn clones_share_until_a_write_copies() {

@@ -2483,7 +2483,7 @@ pub(crate) struct PartialIndexWorker {
     pub memory_label: i64,
     /// What `Close` reports the index usage of.
     pub table: TableCommon,
-    pub stats: Option<tidb_stmtctx::used_stats::UsedStatsInfoForTable>,
+    pub stats: Option<tidb_stmtctx::used_stats::SharedUsedStatsInfo>,
     pub index_id: i64,
     pub batch_size: usize,
     pub memory: Option<MergeReaderMemory>,
@@ -2734,7 +2734,7 @@ pub(crate) struct PartialTableWorker {
     /// What `Close` reports the clustered index's usage of
     /// (`ReportCopIndexUsageForHandle`), with the readers' cop counts.
     pub table: TableCommon,
-    pub stats: Option<tidb_stmtctx::used_stats::UsedStatsInfoForTable>,
+    pub stats: Option<tidb_stmtctx::used_stats::SharedUsedStatsInfo>,
     pub reported: bool,
 }
 

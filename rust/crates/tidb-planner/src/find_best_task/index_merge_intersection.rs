@@ -95,7 +95,7 @@ pub(super) fn build_prepared_index_merge_task(
             // Go `ConvertToPartialIndexScan`: only what TiKV can evaluate
             // stays on the partial; the Selection is kept even if empty.
             let (pushed, rest) = tidb_planner_core_operator_physicalop::pushdown::extract_filters_for_index_merge(
-                partial.index_filters.clone(),
+                partial.index_filters.to_vec(),
                 &ctx.expr_pushdown_blacklist,
                 &tidb_planner_core_operator_physicalop::enforce::push_down_reporter(ctx.mpp_warning_sink),
             );
@@ -117,7 +117,7 @@ pub(super) fn build_prepared_index_merge_task(
             selection.set_children(vec![partial_plan]);
             partial_plan = PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                 base: selection,
-                conditions: pushed,
+                conditions: pushed.into(),
                 from_data_source: true,
             }));
         }
@@ -156,7 +156,7 @@ pub(super) fn build_prepared_index_merge_task(
         keep_order: false,
         desc: false,
         ranges: tidb_ranger::types::Ranges::new().into(),
-        access_condition: Vec::new(),
+        access_condition: Default::default(),
         table_scan_penalty: ds.table_scan_penalty_input(),
         tikv_pushdown: None,
         db_name: ds.db_name.clone(),
@@ -165,7 +165,7 @@ pub(super) fn build_prepared_index_merge_task(
         is_temporary: ds.is_temporary(),
         prop: None,
         plan_part_info: None,
-        filter_condition: Vec::new(),
+        filter_condition: Default::default(),
         late_materialization_filter_condition: Vec::new(),
         late_materialization_selectivity: 0.0,
         used_columnar_indexes: Vec::new(),
@@ -181,7 +181,7 @@ pub(super) fn build_prepared_index_merge_task(
     // Go `BuildIndexMergeTableScan` separates root conditions before sealing
     // the cop table phase.
     let (table_filters, table_remaining) = tidb_planner_core_operator_physicalop::pushdown::split_index_merge_table_filters(
-        path.table_filters.clone(),
+        path.table_filters.to_vec(),
         &ctx.expr_pushdown_blacklist,
         &tidb_planner_core_operator_physicalop::enforce::push_down_reporter(ctx.mpp_warning_sink),
     );
@@ -211,7 +211,7 @@ pub(super) fn build_prepared_index_merge_task(
         selection_base.set_children(vec![table_scan]);
         PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
             base: selection_base,
-            conditions: table_filters,
+            conditions: table_filters.into(),
             from_data_source: true,
         }))
     };

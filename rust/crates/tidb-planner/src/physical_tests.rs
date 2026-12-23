@@ -170,7 +170,7 @@ fn cached_plan_rebuilds_normal_and_reader_scan_trees_without_mutating_template()
     scan.access_condition = vec![
         parameter_condition("ge", handle.clone(), 0),
         parameter_condition("le", handle, 1),
-    ];
+    ].into();
     let table_reader = PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableReader {
         base: BasePhysicalPlan::with_id(2, "TableReader", 0),
         table_plan: Some(Box::new(table_scan)),
@@ -197,7 +197,7 @@ fn cached_plan_rebuilds_normal_and_reader_scan_trees_without_mutating_template()
     let PhysicalPlan::IndexScan(scan) = &mut index_scan else {
         unreachable!();
     };
-    scan.access_condition = vec![parameter_condition("eq", index_column.clone(), 2)];
+    scan.access_condition = vec![parameter_condition("eq", index_column.clone(), 2)].into();
     scan.idx_cols = vec![index_column];
     scan.idx_col_lens = vec![tidb_datatype::UNSPECIFIED_LENGTH];
     let index_reader = PhysicalPlan::IndexLookUpReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalIndexLookUpReader {
@@ -364,7 +364,7 @@ fn cached_plan_rebuilds_the_same_tree_for_consecutive_parameter_sets() {
     };
     scan.ranges = vec![point_range(0)].into();
     with_int_handle_table(scan, 1);
-    scan.access_condition = vec![parameter_condition("eq", handle, 0)];
+    scan.access_condition = vec![parameter_condition("eq", handle, 0)].into();
 
     cached
         .rebuild_plan_for_cache_in_place(&CachedPlanRebuildContext::new(&[Datum::Int(3)]))
@@ -2103,7 +2103,7 @@ fn physical_correlated_rebind_reaches_readers_and_shares_one_outer_cell() {
     selection.conditions = vec![
         Expression::CorrelatedColumn(CorrelatedColumn::new(outer_column.clone())),
         Expression::CorrelatedColumn(CorrelatedColumn::new(outer_column.clone())),
-    ];
+    ].into();
     let mut inner = PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableReader {
         base: BasePhysicalPlan::with_id(1203, "TableReader", 0),
         table_plan: Some(Box::new(inner_selection)),
@@ -2561,7 +2561,7 @@ fn cop_read_size_uses_output_columns_scan_histograms_and_output_cardinality() {
     let PhysicalPlan::TableScan(ts) = &mut table else {
         unreachable!();
     };
-    ts.tbl_col_hists = Some(tidb_planner_property::stats_info::loaded_hist_coll_for_test(
+    let hists = tidb_planner_property::stats_info::loaded_hist_coll_for_test(
         false,
         100,
         0,
@@ -2570,7 +2570,8 @@ fn cop_read_size_uses_output_columns_scan_histograms_and_output_cardinality() {
             (2, column(FieldTypeCode::VarString, 1600, false)),
         ],
         [],
-    ));
+    );
+    ts.tbl_col_hists = Some(std::sync::Arc::new(std::sync::Arc::unwrap_or_clone(hists).into()));
     table.set_stats(Some(StatsInfo::new(100.0, [])));
     let mut filtered = selection(2, table);
     filtered

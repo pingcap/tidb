@@ -1081,13 +1081,13 @@ fn join_identity_covers_type_and_conditions() {
 fn data_source_explain_info_prefers_the_alias_and_names_the_partition() {
     let mut source = DataSource::new(BaseLogicalPlan::with_id(1, DataSource::TYPE, 0), 7, "t");
     assert_eq!(source.explain_info(), "table:t");
-    source.table_as_name = Some("alias".to_owned());
+    source.table_as_name = Some("alias".to_owned().into());
     assert_eq!(source.explain_info(), "table:alias");
     source.set_partition_definition_names(vec!["p0".to_owned(), "p1".to_owned()]);
     source.partition_def_idx = Some(1);
     assert_eq!(source.explain_info(), "table:alias, partition:p1");
     // An empty alias is Go's "no alias".
-    source.table_as_name = Some(String::new());
+    source.table_as_name = Some(String::new().into());
     assert!(source.explain_info().starts_with("table:t"));
 }
 
@@ -1096,7 +1096,7 @@ fn data_source_explain_info_prefers_the_alias_and_names_the_partition() {
 #[test]
 fn data_source_correlated_cols_come_from_pushed_down_conds() {
     let mut source = DataSource::new(BaseLogicalPlan::default(), 7, "t");
-    source.all_conds = vec![eq(col_expr(1), one())];
+    source.all_conds = vec![eq(col_expr(1), one())].into();
     assert!(source.extract_correlated_cols().is_empty());
 }
 
@@ -1138,7 +1138,7 @@ fn data_source_prune_columns_separates_conds_from_output() {
                 info
             }))
         .collect();
-    source.all_conds = vec![eq(col_expr(2), one())];
+    source.all_conds = vec![eq(col_expr(2), one())].into();
     let mut output = schema(&[1, 2, 3]);
     let empty = source.prune_columns_local(&[column(1)], &mut output);
     assert!(!empty);

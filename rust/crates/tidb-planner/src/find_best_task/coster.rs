@@ -322,7 +322,7 @@ impl Ver2Coster {
                     estimated_width: width,
                 }
             })
-            .collect::<Vec<_>>();
+            .collect::<smallvec::SmallVec<[_; 8]>>();
         crate::plan_cost_ver2::plan_avg_row_size(
             &columns,
             hist_coll.map(|hist_coll| (hist_coll.pseudo(), hist_coll.realtime_count())),

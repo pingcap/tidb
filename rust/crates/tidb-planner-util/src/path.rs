@@ -59,7 +59,7 @@ pub struct AccessPath {
     /// Go `Ranges`, set by `fillIndexPath` or `deriveTablePathStats`.
     pub ranges: tidb_ranger::types::SharedRanges,
     /// Go `AccessConds`.
-    pub access_conds: Vec<Expression>,
+    pub access_conds: tidb_expr::expression::SharedConditions,
     /// Go `EqCondCount`.
     pub eq_cond_count: usize,
     /// Go `EqOrInCondCount`.
@@ -69,7 +69,7 @@ pub struct AccessPath {
     /// Go `MinAccessCondsForDNFCond`.
     pub min_access_conds_for_dnf_cond: i64,
     /// Go `IndexFilters`: filters evaluated before the table lookup.
-    pub index_filters: Vec<Expression>,
+    pub index_filters: tidb_expr::expression::SharedConditions,
     /// Go `CountAfterIndex`; None until `fillIndexPath`'s caller estimates it
     /// (Go leaves 0 on a path it never filled).
     pub count_after_index: Option<f64>,
@@ -112,7 +112,7 @@ pub struct AccessPath {
     /// Go `TableFilters`: a table path's residual, an index path's filters
     /// that need the table row or a full prefix-index value, or an index
     /// merge's filters above the partial paths.
-    pub table_filters: Vec<Expression>,
+    pub table_filters: tidb_expr::expression::SharedConditions,
     /// Go `NotNullPredicate` (15c040c615d): an explicit query filter the
     /// index's `WHERE col IS NOT NULL` also guarantees.
     pub not_null_predicate: Option<Expression>,

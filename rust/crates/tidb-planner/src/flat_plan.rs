@@ -974,13 +974,13 @@ fn physical_access(
             if scan.store_type == tidb_kv::store_type::StoreType::TiDb =>
         {
             Some(AccessObject::Scan(ScanAccessObject {
-                database: scan.db_name.clone(),
+                database: scan.db_name.to_string(),
                 table: scan
                     .table_as_name
                     .as_deref()
                     .filter(|alias| !alias.is_empty())
                     .unwrap_or(&scan.table_name)
-                    .to_owned(),
+                    .to_string(),
                 ..ScanAccessObject::default()
             }))
         }
@@ -997,7 +997,7 @@ fn physical_access(
         // is empty (gorun-master).
         PhysicalPlan::TableSample(_) => None,
         PhysicalPlan::MemTable(scan) => Some(AccessObject::Scan(ScanAccessObject {
-            database: scan.db_name.clone(),
+            database: scan.db_name.to_string(),
             table: scan.table.read().name.original().to_owned(),
             ..ScanAccessObject::default()
         })),
@@ -3976,7 +3976,7 @@ mod tests {
         parameter.param_marker = Some(tidb_expr::constant::ParamMarker { order: 0 });
         let plan =
             PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
-                conditions: vec![tidb_expr::expression::Expression::Constant(parameter)],
+                conditions: vec![tidb_expr::expression::Expression::Constant(parameter)].into(),
                 ..Default::default()
             }));
         assert!(

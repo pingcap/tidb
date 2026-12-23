@@ -184,12 +184,7 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
                 } else {
                     // Go preprocesses pushed predicates before deriving
                     // ranges and selectivity, retaining casts in projections.
-                    for condition in &mut op.pushed_down_conds {
-                        *condition = tidb_expr::expr_util::eliminate_no_precision_loss_cast(
-                            condition,
-                            env.builder,
-                        );
-                    }
+                    tidb_expr::expr_util::eliminate_no_precision_loss_casts(&mut op.pushed_down_conds, env.builder);
                     // Go `deriveStats4DataSource`: `ds.stats =
                     // deriveStatsByFilter(ds, ds.PushedDownConds, nil)`.
                     let schema_ids: Vec<i64> = self_schema

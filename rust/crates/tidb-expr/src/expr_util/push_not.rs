@@ -26,7 +26,7 @@
 use super::builder::{tiny_int_type, FunctionBuilder};
 use super::normal_form::{flatten_cnf_conditions, flatten_dnf_conditions};
 use super::traits::opposite_op;
-use crate::expression::Expression;
+use crate::expression::{Expression, SharedConditions};
 use crate::scalar_function::ScalarFunction;
 use crate::simple_expr::{compose_cnf_condition, compose_dnf_condition};
 use tidb_datatype::FieldType;
@@ -163,6 +163,18 @@ fn reaches_not(expr: &Expression) -> bool {
 #[must_use]
 pub fn push_down_not(expr: &Expression, builder: &dyn FunctionBuilder) -> Expression {
     push_not_across_expr(expr, false, builder).0
+}
+
+/// [`push_down_not`] over a condition list; a condition without a reachable
+/// `NOT` stays as it is.
+#[must_use]
+pub fn push_down_nots(mut exprs: Vec<Expression>, builder: &dyn FunctionBuilder) -> Vec<Expression> {
+    for expr in &mut exprs {
+        if reaches_not(expr) {
+            *expr = push_down_not(expr, builder);
+        }
+    }
+    exprs
 }
 
 /// Go `noPrecisionLossCastCompatible` (`util.go:927`): whether casting
@@ -396,6 +408,17 @@ pub fn eliminate_no_precision_loss_cast(
     builder: &dyn FunctionBuilder,
 ) -> Expression {
     eliminate_cast_function(expr, builder).0
+}
+
+/// [`eliminate_no_precision_loss_cast`] over a condition list, which is
+/// written (and so copied when shared) only where a cast can leave.
+pub fn eliminate_no_precision_loss_casts(conditions: &mut SharedConditions, builder: &dyn FunctionBuilder) {
+    for at in 0..conditions.len() {
+        if matches!(&conditions[at], Expression::ScalarFunction(function) if reaches_removable_cast(function)) {
+            let eliminated = eliminate_no_precision_loss_cast(&conditions[at], builder);
+            conditions[at] = eliminated;
+        }
+    }
 }
 
 #[cfg(test)]

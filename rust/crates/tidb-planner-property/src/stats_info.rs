@@ -29,6 +29,7 @@ use tidb_datatype::FieldTypeCode;
 /// even when it is pseudo, while joins, projections, and aggregations
 /// construct a fresh `StatsInfo` with a nil collection.
 pub use tidb_stats::HistColl;
+pub use tidb_stats::table::TableColHists;
 
 /// The reads planner cardinality and costing make of Go's `HistColl`: each is
 /// a Go field read (`GetCol`, `GetIdx`, `Idx2ColUniqueIDs`, ...) or the
@@ -336,7 +337,9 @@ impl HistCollExt for HistColl {
 #[derive(Clone, Debug, Default)]
 pub struct StatsInfo {
     row_count: f64,
-    col_ndvs: BTreeMap<i64, f64>,
+    /// Shared: most profiles are a copy of their input's with another row
+    /// count, or none.
+    col_ndvs: Arc<BTreeMap<i64, f64>>,
     /// Go `StatsInfo.HistColl`. Its presence is preserved only by operators
     /// whose Go derivation copies the child profile or calls `Scale`.
     hist_coll: Option<Arc<HistColl>>,
@@ -382,7 +385,7 @@ impl StatsInfo {
     pub fn new(row_count: f64, col_ndvs: impl IntoIterator<Item = (i64, f64)>) -> Self {
         Self {
             row_count,
-            col_ndvs: col_ndvs.into_iter().collect(),
+            col_ndvs: Arc::new(col_ndvs.into_iter().collect()),
             hist_coll: None,
             stats_version: 0,
             group_ndvs: Vec::new(),
@@ -487,7 +490,7 @@ impl StatsInfo {
             .collect();
         Self {
             row_count: scaled_row_count,
-            col_ndvs,
+            col_ndvs: Arc::new(col_ndvs),
             // Go `StatsInfo.Scale` retains the exact HistColl pointer.
             hist_coll: self.hist_coll.clone(),
             stats_version: self.stats_version,
@@ -511,7 +514,7 @@ impl StatsInfo {
 
     /// Returns a deterministic column-NDV map.
     #[must_use]
-    pub const fn col_ndvs(&self) -> &BTreeMap<i64, f64> {
+    pub fn col_ndvs(&self) -> &BTreeMap<i64, f64> {
         &self.col_ndvs
     }
 
@@ -543,7 +546,7 @@ impl StatsInfo {
             .collect();
         Self {
             row_count,
-            col_ndvs,
+            col_ndvs: Arc::new(col_ndvs),
             // Go `DeriveLimitStats` retains HistColl but not GroupNDVs.
             hist_coll: self.hist_coll.clone(),
             // Go `DeriveLimitStats` leaves StatsVersion at its zero value.

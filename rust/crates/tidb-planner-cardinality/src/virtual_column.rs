@@ -269,7 +269,7 @@ pub(crate) fn virtual_column_stats_nodes(
     // collation.
     let pads_base = base.ret_type.as_deref().is_some_and(pads_trailing_spaces);
     for (i, expr) in exprs.iter().enumerate() {
-        let cols = tidb_expr::simple_expr::extract_columns(expr);
+        let cols = tidb_expr::simple_expr::columns_of(std::slice::from_ref(expr));
         // With TopN estimation of string matches disabled, they keep the
         // configured default selectivity.
         let mut usable = !cols.is_empty()
@@ -278,7 +278,7 @@ pub(crate) fn virtual_column_stats_nodes(
             && (!pads_base || ignores_trailing_spaces(expr));
         let mut on_virtual = false;
         let mut vcol_idx: Option<usize> = None;
-        for c in &cols {
+        for &c in &cols {
             if c.unique_id == base.unique_id {
                 continue;
             }
