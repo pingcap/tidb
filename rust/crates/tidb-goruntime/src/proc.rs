@@ -999,23 +999,79 @@ mod timer_heap;
 
 pub use netpoll::{Fd, TcpStream};
 
+/// One caller's wait for a name's addresses.
+type LookupSlot = Arc<(crate::sync::Mutex<Option<std::io::Result<Vec<std::net::SocketAddr>>>>, crate::notify::Notify)>;
+
+/// Go `net.Resolver.lookupGroup`: the names being resolved, each with the
+/// callers that wait for it.
+static LOOKUPS: crate::sync::Mutex<Vec<(String, Vec<LookupSlot>)>> = crate::sync::Mutex::new(Vec::new());
+
 /// Resolves `host:port` (Go's `net.DefaultResolver.LookupHost` as a dial
 /// uses it): an IP literal at once, a name with the system resolver on a
 /// thread of its own (Go's cgo resolver runs on OS threads too), so the
-/// waiting goroutine or task is suspended, not its worker.
+/// waiting goroutine or task is suspended, not its worker. Callers that ask
+/// for a name being resolved share its answer, as Go's `lookupGroup` merges
+/// them: a new server's workers all dial the same stores at once.
 pub async fn lookup_host(host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
         return Ok(vec![std::net::SocketAddr::new(ip, port)]);
     }
-    let slot = Arc::new((crate::sync::Mutex::new(None), crate::notify::Notify::new()));
-    let answer = Arc::clone(&slot);
-    let name = host.to_owned();
-    std::thread::Builder::new().name("dns-lookup".to_owned()).spawn(move || {
+    let mut addrs = lookup_name(host, |name| {
         use std::net::ToSocketAddrs;
-        let result = (name.as_str(), port).to_socket_addrs().map(Iterator::collect);
-        *answer.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
-        answer.1.notify_one();
-    })?;
+        (name, 0).to_socket_addrs().map(Iterator::collect)
+    })
+    .await?;
+    for addr in &mut addrs {
+        addr.set_port(port);
+    }
+    Ok(addrs)
+}
+
+/// `resolve`'s answer for `name`, one call at a time per name.
+async fn lookup_name(
+    name: &str,
+    resolve: fn(&str) -> std::io::Result<Vec<std::net::SocketAddr>>,
+) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    let lookups = || LOOKUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let slot = LookupSlot::new((crate::sync::Mutex::new(None), crate::notify::Notify::new()));
+    let first = {
+        let mut lookups = lookups();
+        match lookups.iter_mut().find(|(looked_up, _)| looked_up == name) {
+            Some((_, waiting)) => {
+                waiting.push(Arc::clone(&slot));
+                false
+            }
+            None => {
+                lookups.push((name.to_owned(), vec![Arc::clone(&slot)]));
+                true
+            }
+        }
+    };
+    if first {
+        let name = name.to_owned();
+        let answer = move |name: &str, result: std::io::Result<Vec<std::net::SocketAddr>>| {
+            let waiting = {
+                let mut lookups = lookups();
+                let at = lookups.iter().position(|(looked_up, _)| looked_up == name).expect("a lookup stays listed until answered");
+                lookups.swap_remove(at).1
+            };
+            for slot in waiting {
+                let result = match &result {
+                    Ok(addrs) => Ok(addrs.clone()),
+                    Err(error) => Err(std::io::Error::new(error.kind(), error.to_string())),
+                };
+                *slot.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+                slot.1.notify_one();
+            }
+        };
+        let resolved = name.clone();
+        let spawned = std::thread::Builder::new()
+            .name("dns-lookup".to_owned())
+            .spawn(move || answer(&resolved, resolve(&resolved)));
+        if let Err(error) = spawned {
+            answer(&name, Err(error));
+        }
+    }
     loop {
         if let Some(result) = slot.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
             return result;
@@ -3445,6 +3501,44 @@ mod tests {
     use super::*;
 
     const STACK: usize = 256 * 1024;
+
+    /// Go `net.Resolver.lookupGroup`: callers that ask for one name together
+    /// share one lookup and its answer, or its error; a later caller looks
+    /// it up again.
+    #[test]
+    fn concurrent_lookups_of_a_name_share_one() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn slow(name: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            // Until every caller of the round waits.
+            while LOOKUPS.lock().unwrap().iter().any(|(n, waiting)| n == name && waiting.len() < 8) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if name == "missing.test" {
+                return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no such host"));
+            }
+            Ok(vec!["10.0.0.7:0".parse().unwrap()])
+        }
+        let together = |name: &'static str| {
+            let callers: Vec<_> = (0..8).map(|_| spawn(STACK, move || block_on(lookup_name(name, slow))).unwrap()).collect();
+            callers.into_iter().map(|caller| caller.join().unwrap()).collect::<Vec<_>>()
+        };
+        for answer in together("store.test") {
+            assert_eq!(answer.unwrap(), ["10.0.0.7:0".parse().unwrap()]);
+        }
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        for answer in together("missing.test") {
+            let error = answer.unwrap_err();
+            assert_eq!((error.kind(), error.to_string().as_str()), (std::io::ErrorKind::NotFound, "no such host"));
+        }
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+        together("store.test");
+        assert_eq!(CALLS.load(Ordering::SeqCst), 3);
+        assert!(LOOKUPS.lock().unwrap().is_empty());
+        // A name is resolved, and the port is each caller's own.
+        let addrs = block_on(lookup_host("localhost", 4000)).unwrap();
+        assert!(!addrs.is_empty() && addrs.iter().all(|addr| addr.port() == 4000 && addr.ip().is_loopback()));
+    }
 
     /// Go `runtime.GOMAXPROCS(n)` as `main` calls it before the server
     /// starts: the workers created afterwards are that many, and a later
