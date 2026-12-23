@@ -481,17 +481,30 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 		defer tk.MustExec("set global tidb_enable_foreign_key=1")
 
 		control := testkit.NewTestKit(t, store)
-		var fired atomic.Bool
+		var jobID atomic.Int64
+		var restored atomic.Bool
 		testfailpoint.EnableCall(t, beforeStep, func(job *model.Job) {
 			if job.Type == model.ActionModifyColumn &&
 				job.SchemaState == model.StateWriteReorganization &&
-				fired.CompareAndSwap(false, true) {
+				jobID.CompareAndSwap(0, job.ID) {
 				control.MustExec("set global tidb_enable_foreign_key=1")
+			}
+		})
+		const afterRollback = "github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint"
+		testfailpoint.EnableCall(t, afterRollback, func(job *model.Job) {
+			if job.ID == jobID.Load() && job.SchemaState == model.StateWriteReorganization &&
+				job.State == model.JobStateCancelling {
+				restored.Store(true)
 			}
 		})
 		tk.MustGetDBError("alter table c modify column d decimal(12,3)",
 			dbterror.ErrForeignKeyColumnCannotChange)
-		require.True(t, fired.Load())
+		require.True(t, restored.Load())
+		historyJob, err := ddl.GetHistoryJobByID(tk.Session(), jobID.Load())
+		require.NoError(t, err)
+		require.NotNil(t, historyJob)
+		require.Equal(t, model.JobStateRollbackDone, historyJob.State)
+
 		tbl, err := dom.InfoSchema().TableByName(
 			context.Background(), ast.NewCIStr("test"), ast.NewCIStr("c"))
 		require.NoError(t, err)
@@ -531,6 +544,18 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 		tk.MustGetErrCode("alter table c modify column pid int not null", 1830)
 		require.True(t, sawFlag.Load())
 		tk.MustExec("insert into c values (1, null)")
+	})
+
+	t.Run("AddTTLWithForeignKeyDisabled", func(t *testing.T) {
+		tk := newSession(t)
+		tk.MustExec("create table p(id int primary key, t timestamp)")
+		tk.MustExec("create table c(id int, pid int, " +
+			"constraint fk foreign key(pid) references p(id))")
+		tk.MustExec("set global tidb_enable_foreign_key=0")
+		defer tk.MustExec("set global tidb_enable_foreign_key=1")
+
+		tk.MustGetDBError("alter table p ttl = `t` + interval 1 day",
+			dbterror.ErrUnsupportedTTLReferencedByFK)
 	})
 
 	t.Run("AddPrimaryKeyWithSetNullForeignKey", func(t *testing.T) {
