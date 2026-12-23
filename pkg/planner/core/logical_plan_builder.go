@@ -6968,7 +6968,7 @@ func (b *PlanBuilder) buildDelete(ctx context.Context, ds *ast.DeleteStmt) (base
 		tableNameByKey := make(map[string]*ast.TableName)
 		collectTableName(ds.TableRefs.TableRefs, &updatableList, &tableNameByKey)
 		defaultDB := sessionVars.CurrentDB
-		if stmtDB, ok := ctx.Value(preparedMultiDeleteDBKey{}).(string); ok {
+		if stmtDB, ok := PreparedMultiDeleteDBFromContext(ctx); ok {
 			defaultDB = stmtDB
 		}
 		for _, tn := range ds.Tables.Tables {

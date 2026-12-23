@@ -491,6 +491,16 @@ func WithPreparedMultiDeleteDB(ctx context.Context, db string) context.Context {
 	return context.WithValue(ctx, preparedMultiDeleteDBKey{}, db)
 }
 
+// PreparedMultiDeleteDBFromContext returns the PREPARE database and whether it was bound.
+// An empty database is a valid binding when PREPARE ran without a default database.
+func PreparedMultiDeleteDBFromContext(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	db, ok := ctx.Value(preparedMultiDeleteDBKey{}).(string)
+	return db, ok
+}
+
 // generateNewPlan call the optimizer to generate a new plan for current statement
 // and try to add it to cache
 func generateNewPlan(ctx context.Context, sctx sessionctx.Context, isNonPrepared bool, is infoschema.InfoSchema,

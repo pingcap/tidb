@@ -407,7 +407,7 @@ func (p *preprocessor) extractMultiDeleteSchemas(node *ast.DeleteStmt) []ast.CIS
 	defaultDB := p.sctx.GetSessionVars().CurrentDB
 	if p.readOnlyDefaultDB != nil {
 		defaultDB = *p.readOnlyDefaultDB
-	} else if stmtDB, ok := p.ctx.Value(preparedMultiDeleteDBKey{}).(string); ok {
+	} else if stmtDB, ok := PreparedMultiDeleteDBFromContext(p.ctx); ok {
 		defaultDB = stmtDB
 	}
 	updatableList := make(map[string]bool)
