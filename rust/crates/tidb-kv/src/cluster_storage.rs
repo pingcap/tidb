@@ -39,6 +39,10 @@ pub trait ClusterSnapshot: fmt::Debug + Send + Sync {
     /// Installs immutable statement policy on the native snapshot, where available.
     fn set_snapshot_read_options(&self, _options: crate::SnapshotReadOptions) {}
 
+    /// Go `snapshot.SetOption(kv.CollectRuntimeStats, nil)`: a reader's own
+    /// statistics stop collecting; its other options stay.
+    fn clear_snapshot_runtime_stats(&self) {}
+
     /// Go `snapshot.SetOption(kv.RequestSourceInternal / RequestSourceType,
     /// ...)`, as `meta.NewReader` labels a metadata snapshot.
     fn set_request_source(&self, _source: &crate::RequestSource) {}

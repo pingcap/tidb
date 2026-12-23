@@ -5242,26 +5242,18 @@ fn build_batch_point_get(
 }
 
 /// Go `snapshot.SetOption(kv.CollectRuntimeStats, snapshotStats)` beside the
-/// point reader's other snapshot options; the returned handle keeps the
-/// options to restore when the reader closes.
+/// point reader's other snapshot options; the reader clears it when it
+/// closes.
 fn configure_point_snapshot_read(
     ctx: &crate::StmtContext,
     avg_row_bytes: f64,
     snapshot_stats: Option<Arc<tikv_client::SnapshotRuntimeStats>>,
 ) -> Option<tidb_executor_internal_exec::index_usage_reporter::PointSnapshotStats> {
-    let options = ctx.snapshot_read_options(avg_row_bytes);
-    let store = ctx.txn_store_ref().expect("a statement runs over its session's transaction store");
-    let Some(stats) = snapshot_stats else {
-        store.set_snapshot_read_options(options);
-        return None;
-    };
-    store.set_snapshot_read_options(tidb_kv::SnapshotReadOptions {
-        runtime_stats: Some(tidb_kv::SnapshotRuntimeStatsHandle(Arc::clone(&stats))),
-        ..options.clone()
-    });
-    Some(tidb_executor_internal_exec::index_usage_reporter::PointSnapshotStats {
+    let mut options = ctx.snapshot_read_options(avg_row_bytes);
+    options.runtime_stats = snapshot_stats.clone().map(tidb_kv::SnapshotRuntimeStatsHandle);
+    ctx.txn_store_ref().expect("a statement runs over its session's transaction store").set_snapshot_read_options(options);
+    snapshot_stats.map(|stats| tidb_executor_internal_exec::index_usage_reporter::PointSnapshotStats {
         stats,
-        options_without_stats: options,
         sql_cpu_usages: ctx.sql_cpu_usages().cloned(),
     })
 }

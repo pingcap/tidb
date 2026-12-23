@@ -1249,6 +1249,10 @@ impl ClusterSnapshot for SwappableSnapshot {
         self.with_bound(|snapshot| snapshot.set_snapshot_read_options(options));
     }
 
+    fn clear_snapshot_runtime_stats(&self) {
+        self.with_bound(|snapshot| snapshot.clear_snapshot_runtime_stats());
+    }
+
     fn set_check_ts_in_write_stmt(&self, check_ts: bool) {
         self.with_bound(|snapshot| snapshot.set_check_ts_in_write_stmt(check_ts));
     }
@@ -1341,6 +1345,10 @@ impl CommittedOnlySnapshot {
 impl ClusterSnapshot for CommittedOnlySnapshot {
     fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
         self.inner().set_snapshot_read_options(options);
+    }
+
+    fn clear_snapshot_runtime_stats(&self) {
+        self.inner().clear_snapshot_runtime_stats();
     }
 
     fn set_check_ts_in_write_stmt(&self, check_ts: bool) {
@@ -1438,6 +1446,10 @@ impl CacheTableSnapshot {
 impl ClusterSnapshot for CacheTableSnapshot {
     fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
         self.snapshot.set_snapshot_read_options(options);
+    }
+
+    fn clear_snapshot_runtime_stats(&self) {
+        self.snapshot.clear_snapshot_runtime_stats();
     }
 
     fn set_check_ts_in_write_stmt(&self, check_ts: bool) {
@@ -1666,9 +1678,11 @@ impl TableStorage for ClusterTableStorage {
     }
 
     fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
-        self.shared.snapshot
+        self.shared.snapshot.set_snapshot_read_options(options);
+    }
 
-            .set_snapshot_read_options(options);
+    fn clear_snapshot_runtime_stats(&self) {
+        self.shared.snapshot.clear_snapshot_runtime_stats();
     }
 
     fn set_check_ts_in_write_stmt(&self, check_ts: bool) {

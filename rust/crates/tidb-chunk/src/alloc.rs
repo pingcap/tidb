@@ -576,12 +576,15 @@ pub fn new_allocator() -> ChunkAllocator {
 /// Go `syncAllocator`.
 pub struct SyncAllocator {
     allocator: Mutex<Box<dyn Allocator>>,
+    /// The allocator's `checkReuseAllocSize`, which its limits fix.
+    reuses: bool,
 }
 
 impl SyncAllocator {
     /// Go `NewSyncAllocator`.
     pub fn new(allocator: impl Allocator + 'static) -> Self {
         Self {
+            reuses: allocator.check_reuse_alloc_size(),
             allocator: Mutex::new(Box::new(allocator)),
         }
     }
@@ -601,10 +604,7 @@ impl Allocator for SyncAllocator {
     }
 
     fn check_reuse_alloc_size(&self) -> bool {
-        self.allocator
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .check_reuse_alloc_size()
+        self.reuses
     }
 
     fn reset(&self) {

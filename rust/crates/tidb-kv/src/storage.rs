@@ -227,6 +227,10 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// Installs immutable statement policy on the native snapshot, where available.
     fn set_snapshot_read_options(&self, _options: crate::SnapshotReadOptions) {}
 
+    /// Go `snapshot.SetOption(kv.CollectRuntimeStats, nil)`: a reader's own
+    /// statistics stop collecting; its other options stay.
+    fn clear_snapshot_runtime_stats(&self) {}
+
     /// See `ClusterSnapshot::set_check_ts_in_write_stmt`.
     fn set_check_ts_in_write_stmt(&self, _check_ts: bool) {}
 

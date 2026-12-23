@@ -2231,7 +2231,7 @@ impl<'a> CollectInsertSnapshotStats<'a> {
 
 impl Drop for CollectInsertSnapshotStats<'_> {
     fn drop(&mut self) {
-        crate::statement_store_ref(self.ctx).set_snapshot_read_options(self.ctx.snapshot_read_options(0.0));
+        crate::statement_store_ref(self.ctx).clear_snapshot_runtime_stats();
     }
 }
 
@@ -2373,7 +2373,7 @@ impl Drop for CollectUpdateStats<'_> {
     fn drop(&mut self) {
         if self.stats.is_some() {
             self.ctx.set_allocator_runtime_stats(None);
-            crate::statement_store_ref(self.ctx).set_snapshot_read_options(self.ctx.snapshot_read_options(0.0));
+            crate::statement_store_ref(self.ctx).clear_snapshot_runtime_stats();
         }
     }
 }

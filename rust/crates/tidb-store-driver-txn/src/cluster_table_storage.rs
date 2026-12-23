@@ -416,6 +416,10 @@ impl<S: StoreClient> ClusterSnapshot for StatementSnapshot<S> {
         self.with_transaction(|transaction| transaction.set_snapshot_read_options(&options));
     }
 
+    fn clear_snapshot_runtime_stats(&self) {
+        self.with_transaction(|transaction| transaction.clear_snapshot_runtime_stats());
+    }
+
     fn set_request_source(&self, source: &tidb_kv::RequestSource) {
         self.with_transaction(|transaction| transaction.set_request_source(source));
     }
@@ -554,6 +558,10 @@ impl<S: StoreClient> fmt::Debug for MaxTsSnapshot<S> {
 impl<S: StoreClient> ClusterSnapshot for MaxTsSnapshot<S> {
     fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
         self.settings().read_options = options;
+    }
+
+    fn clear_snapshot_runtime_stats(&self) {
+        self.settings().read_options.runtime_stats = None;
     }
 
     fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
@@ -1694,6 +1702,10 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         let mut settings = self.settings();
         settings.read_options = options;
         settings.read_options.rc_check_ts |= settings.check_ts_in_write_stmt;
+    }
+
+    fn clear_snapshot_runtime_stats(&self) {
+        self.settings().read_options.runtime_stats = None;
     }
 
     fn set_check_ts_in_write_stmt(&self, check_ts: bool) {

@@ -633,7 +633,11 @@ impl<S: PdClient> TikvTxn<S> {
         if let Some(context) = &options.kv_context {
             self.set_statement_kv_context(context.clone());
         }
-        Self::apply_snapshot_read_options(self.kv_txn.inner_mut(), options);
+        // A transaction's statements read by the same rules, each with
+        // handles of its own: Go sets one option for each of those.
+        if !self.snapshot_read_options.as_ref().is_some_and(|installed| installed.same_rules(options)) {
+            Self::apply_snapshot_read_options(self.kv_txn.inner_mut(), options);
+        }
         self.set_snapshot_runtime_stats(
             options
                 .runtime_stats
@@ -642,6 +646,14 @@ impl<S: PdClient> TikvTxn<S> {
         );
         self.snapshot.state().rpc_interceptor = Some(options.rpc_interceptor.clone());
         self.snapshot_read_options = Some(options.clone());
+    }
+
+    /// Go `snapshot.SetOption(kv.CollectRuntimeStats, nil)`.
+    pub fn clear_snapshot_runtime_stats(&mut self) {
+        if let Some(installed) = &mut self.snapshot_read_options {
+            installed.runtime_stats = None;
+        }
+        self.set_snapshot_runtime_stats(None);
     }
 
     fn apply_snapshot_read_options(

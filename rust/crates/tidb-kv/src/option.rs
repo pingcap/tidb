@@ -256,6 +256,38 @@ pub struct SnapshotReadOptions {
     pub runtime_stats: Option<SnapshotRuntimeStatsHandle>,
 }
 
+impl SnapshotReadOptions {
+    /// Whether both read by the same rules. The handles a statement brings
+    /// of its own (its interceptor, KV context and reader's statistics) are
+    /// not rules: they differ between statements that read alike.
+    #[must_use]
+    pub fn same_rules(&self, other: &Self) -> bool {
+        let Self {
+            rpc_interceptor: _,
+            is_staleness,
+            rc_check_ts,
+            weak_consistency,
+            replica_read,
+            read_replica_scope,
+            read_timeout_ms,
+            resource_group_name,
+            busy_threshold_ns,
+            adaptive,
+            kv_context: _,
+            runtime_stats: _,
+        } = self;
+        *is_staleness == other.is_staleness
+            && *rc_check_ts == other.rc_check_ts
+            && *weak_consistency == other.weak_consistency
+            && *replica_read == other.replica_read
+            && *read_replica_scope == other.read_replica_scope
+            && *read_timeout_ms == other.read_timeout_ms
+            && *resource_group_name == other.resource_group_name
+            && *busy_threshold_ns == other.busy_threshold_ns
+            && *adaptive == other.adaptive
+    }
+}
+
 /// A shared client-go `txnsnapshot.SnapshotRuntimeStats`, compared by
 /// identity as Go compares the option's pointer.
 #[derive(Clone)]

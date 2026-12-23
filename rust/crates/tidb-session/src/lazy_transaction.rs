@@ -713,6 +713,22 @@ impl ClusterSnapshot for LazySnapshot {
         }
     }
 
+    fn clear_snapshot_runtime_stats(&self) {
+        if let Some(opened) = self.opened.get() {
+            opened.clear_snapshot_runtime_stats();
+            return;
+        }
+        let mut pending = self.pending();
+        match self.opened.get() {
+            Some(opened) => opened.clear_snapshot_runtime_stats(),
+            None => {
+                if let Some(options) = &mut pending.read_options {
+                    options.runtime_stats = None;
+                }
+            }
+        }
+    }
+
     fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
         if let Some(opened) = self.opened.get() {
             opened.set_statement_kv_context(context);
