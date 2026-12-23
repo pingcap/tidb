@@ -138,3 +138,33 @@ func TestMalformedS3BackendDoesNotLeakCredentials(t *testing.T) {
 		}
 	}
 }
+
+func TestKS3RequiresExplicitEndpoint(t *testing.T) {
+	for _, uri := range []string{
+		"ks3://bucket/prefix?region=cn-beijing-6",
+		"ks3://bucket/prefix?region=cn-beijing-6&endpoint=",
+		"s3://bucket/prefix?provider=ks3-sdk&region=cn-beijing-6",
+		"s3://bucket/prefix?provider=ks3-sdk&region=cn-beijing-6&endpoint=",
+	} {
+		for _, entry := range []string{"dispatcher", "constructor"} {
+			t.Run(uri+"/"+entry, func(t *testing.T) {
+				backend, err := ParseBackend(uri, nil)
+				require.NoError(t, err)
+				require.Equal(t, s3like.KS3SDKProvider, backend.GetS3().Provider)
+				original, err := backend.Marshal()
+				require.NoError(t, err)
+				opts := &storeapi.Options{HTTPClient: &http.Client{Transport: rejectEndpointTransport{t: t}}}
+				if entry == "dispatcher" {
+					_, err = New(context.Background(), backend, opts)
+				} else {
+					_, err = s3store.NewKS3Storage(context.Background(), backend.GetS3(), opts)
+				}
+				require.ErrorIs(t, err, berrors.ErrStorageInvalidConfig)
+				require.ErrorContains(t, err, "KS3 endpoint is required")
+				after, err := backend.Marshal()
+				require.NoError(t, err)
+				require.Equal(t, original, after, "invalid configuration must not mutate the backend")
+			})
+		}
+	}
+}
