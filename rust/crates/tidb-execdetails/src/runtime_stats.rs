@@ -2885,7 +2885,7 @@ pub struct RootRuntimeStatsParts {
 
 /// Creates the shared runtime-stat handle for one constructed physical
 /// executor, matching Go `RuntimeStatsColl.GetBasicRuntimeStats(id, true)`.
-pub trait ExecutorRuntimeStatsSource: Send + Sync {
+pub trait ExecutorRuntimeStatsSource: std::any::Any + Send + Sync {
     /// Registers one executor for `plan_id` and returns its shared counters.
     fn for_executor(&self, plan_id: i64) -> Option<Arc<dyn ExecutorRuntimeStats>>;
 

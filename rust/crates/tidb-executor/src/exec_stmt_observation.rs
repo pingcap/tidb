@@ -858,7 +858,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             .as_ref()
             .and_then(|plan| plan.get::<tidb_planner_core_operator_physicalop::PhysicalPlan>());
         let coll = cell.runtime_stats_coll.as_ref().and_then(|coll| {
-            coll.get::<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>()
+            coll.get::<tidb_execdetails::runtime_stats::RuntimeStatsColl>()
         });
         if let (Some(plan), Some(coll)) = (plan, coll) {
             coll.register_stats(
@@ -1610,7 +1610,7 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
         let coll = plan_info
             .stmt_runtime_stats_coll
             .as_ref()
-            .and_then(crate::StoredPlan::downcast_ref::<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>);
+            .and_then(crate::StoredPlan::downcast_ref::<tidb_execdetails::runtime_stats::RuntimeStatsColl>);
         let writes = observation.cop_stats.with_exec_details(|details| {
             crate::statement_ru_plan_walk::snapshot_statement_ru_writes(
                 details.and_then(|details| details.commit_detail.as_ref()),
@@ -1621,7 +1621,7 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
             plan: stmt_plan.and_then(crate::StoredPlan::downcast_ref),
             analyze_plan: stmt_plan.and_then(crate::StoredPlan::downcast_ref),
             label: &observation.label,
-            runtime_stats_coll: coll.and_then(|source| source.runtime_stats_coll()),
+            runtime_stats_coll: coll,
             metrics: Some(&observation.ruv2_metrics),
             writes,
             found_in_plan_cache: facts.found_in_plan_cache,

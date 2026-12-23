@@ -376,7 +376,7 @@ fn process_plan_info_over(
     };
     let runtime_stats_coll = statement_context
         .executor_runtime_stats_source()
-        .map(|source| crate::StoredPlan::new(std::sync::Arc::new(std::sync::Arc::clone(source))));
+        .map(|source| crate::StoredPlan::of_any(std::sync::Arc::clone(source) as _));
     let mut info = crate::ProcessPlanInfo {
         // The process list reads the brief binary plan while the statement
         // runs (Go `SetProcessInfo` encodes it before `ExecStmt.Exec`). It
@@ -419,7 +419,7 @@ fn process_plan_info_over(
         // one collection, stored once and shared by both readers.
         runtime_stats_coll: if with_brief { runtime_stats_coll.clone() } else { None },
         stmt_runtime_stats_coll: runtime_stats_coll,
-        statement_memory: Some(crate::StoredPlan::new(std::sync::Arc::new(statement_context.statement_memory()))),
+        statement_memory: Some(crate::StoredPlan::new(statement_context.statement_memory().into_parts())),
         plan_source: Some(crate::PlanSource(renderer)),
         in_execute: statement_context.in_execute(),
         ..crate::ProcessPlanInfo::default()

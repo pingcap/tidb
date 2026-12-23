@@ -1052,16 +1052,14 @@ impl Tracker {
         let mut session_root: Option<Arc<Tracker>> = None;
         let mut hard_limit_reached = false;
 
-        let mut parent;
-        let mut tracker = self;
+        // The tracker being charged: `self`, then each parent in turn.
+        let mut current: Option<Arc<Tracker>> = None;
         loop {
+            let tracker = current.as_ref().unwrap_or(self);
             if tracker.has_arbitration.load(SeqCst) {
                 if let Some(arbitration) = lock_unpoison(&tracker.arbitration).as_ref() {
                     arbitration.consume(bs, enforce);
                 }
-            }
-            if tracker.is_root_tracker_of_sess.load(SeqCst) {
-                session_root = Some(Arc::clone(tracker));
             }
             let consumed = tracker.bytes_consumed.fetch_add(bs, SeqCst) + bs;
             let hard = tracker.get_bytes_limit();
@@ -1090,11 +1088,14 @@ impl Tracker {
                 }
                 break;
             }
-            let Some(next) = tracker.get_parent() else {
+            let next = tracker.get_parent();
+            if tracker.is_root_tracker_of_sess.load(SeqCst) {
+                session_root = Some(current.take().unwrap_or_else(|| Arc::clone(self)));
+            }
+            if next.is_none() {
                 break;
-            };
-            parent = next;
-            tracker = &parent;
+            }
+            current = next;
         }
 
         if bs > 0 {

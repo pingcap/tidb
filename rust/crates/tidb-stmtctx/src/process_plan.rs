@@ -31,6 +31,12 @@ impl StoredPlan {
         Self(plan)
     }
 
+    /// Stores the value behind `value`: a handle to a trait object is kept
+    /// as it is, and read back by its concrete type.
+    pub fn of_any(value: Arc<dyn std::any::Any + Send + Sync>) -> Self {
+        Self(value)
+    }
+
     /// The stored plan as `T`, when it is one.
     #[must_use]
     pub fn get<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {

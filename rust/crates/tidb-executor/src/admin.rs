@@ -1559,13 +1559,13 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         // Go `buildExplainFor`: the target's `RuntimeStatsColl`, or none.
         let ctx = self.statement_context(false).with_executor_runtime_stats_source(
             runtime_stats_coll
-                .and_then(|coll| coll.get::<std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>())
-                .map(|coll| std::sync::Arc::clone(&*coll)),
+                .and_then(|coll| coll.get::<tidb_execdetails::runtime_stats::RuntimeStatsColl>())
+                .map(|coll| coll as _),
         )
         .with_explain_target_memory(
             statement_memory
-                .and_then(|memory| memory.get::<crate::StatementMemory>())
-                .map(|memory| (*memory).clone()),
+                .and_then(|memory| memory.get::<tidb_variable::mem_quota::StatementMemoryParts>())
+                .map(crate::StatementMemory::from_parts),
         );
         let (columns, rows) = self.with_catalog_mut(|catalog| {
             crate::explain_connection_plan(
