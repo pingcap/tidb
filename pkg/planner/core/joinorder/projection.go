@@ -15,202 +15,170 @@
 package joinorder
 
 import (
+	"slices"
+
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/util/hint"
 )
 
-// BuildProjectionColumnMap composes a projection with the derived columns in its child join group.
-func BuildProjectionColumnMap(
-	proj *logicalop.LogicalProjection,
-	childColExprMap map[int64]expression.Expression,
-) map[int64]expression.Expression {
-	colExprMap := make(map[int64]expression.Expression, len(proj.Schema().Columns)+len(childColExprMap))
-	for i, outCol := range proj.Schema().Columns {
-		expr := proj.Exprs[i]
-		// Use child's colExprMap to substitute column references in current expression.
-		if len(childColExprMap) > 0 {
-			expr = SubstituteColsInExpr(expr, childColExprMap)
-		}
-
-		// For pass-through columns (where the projection expression is just a Column reference
-		// that has been substituted to the underlying expression), we need to check if the output
-		// column's UniqueID matches the input column's UniqueID. This can happen when a projection
-		// simply passes through a column without transformation (e.g., SELECT dt1.key_a FROM ...).
-		// In such cases, the output column may share the same UniqueID as the input column.
-		//
-		// If expr is a Column and its UniqueID equals outCol.UniqueID, this is a pass-through scenario.
-		// We should NOT add it to colExprMap because:
-		// 1. It would create a self-referential mapping (UniqueID -> Column with same UniqueID)
-		// 2. It could conflict with child's colExprMap entry for the same UniqueID
-		//
-		// The child's colExprMap will be merged later and will provide the proper mapping for this UniqueID.
-		if colExpr, isCol := expr.(*expression.Column); isCol && colExpr.UniqueID == outCol.UniqueID {
+// expandKeyProjections moves join keys added by LogicalJoin.updateEQCond to
+// the inputs that supply them. Keep both the bound expression and its output
+// column ID: edges and the final output can still refer to the original column.
+// The original tree remains available if the search falls back.
+func (g *joinGroup) expandKeyProjections() {
+	// Test both groups as a whole. Moving a key across an outer join can
+	// expose a NULL-extended input or require a different legal join order.
+	if !g.allInnerJoin {
+		return
+	}
+	vertices := g.vertexes
+	block := g.root.QueryBlockOffset()
+	outsideBlock := func(p base.LogicalPlan) bool { return p.QueryBlockOffset() != block }
+	// Track the whole group, including earlier expansions and unvisited vertices.
+	crossBlock := slices.ContainsFunc(vertices, outsideBlock)
+	start := 0
+	for i, v := range vertices {
+		proj, ok := v.(*logicalop.LogicalProjection)
+		if !ok || proj.Proj4Expand || g.vertexHints[v.ID()] != nil {
 			continue
 		}
-		colExprMap[outCol.UniqueID] = expr
-	}
-
-	for k, v := range childColExprMap {
-		if _, exists := colExprMap[k]; !exists {
-			colExprMap[k] = v
+		// Keep derived-table aliases and their hints in their own query blocks.
+		if outsideBlock(proj) {
+			continue
 		}
-	}
-	return colExprMap
-}
-
-// isInlineableProjectionExpr checks whether `expr` only consists of supported expression nodes,
-// recursively. The inlining/substitution helpers (substituteColsInExpr / ExtractColumns) only
-// reason about Column/ScalarFunction/Constant trees; other Expression implementations (e.g.
-// ScalarSubQueryExpr) may hide mutability/correlation and lead to incorrect inlining.
-func isInlineableProjectionExpr(expr expression.Expression) bool {
-	switch x := expr.(type) {
-	case *expression.Column:
-		return true
-	case *expression.ScalarFunction:
-		// Optional evaluation properties can expose mutable state (e.g. advisory
-		// locks or session variables). Inlining may evaluate the expression once
-		// for a join key and again to restore the output.
-		if x.Function.RequiredOptionalEvalProps() != 0 {
-			return false
+		child, ok := proj.Children()[0].(*logicalop.LogicalJoin)
+		if !ok || child.QueryBlockOffset() != proj.QueryBlockOffset() {
+			continue
 		}
-		for _, arg := range x.GetArgs() {
-			if !isInlineableProjectionExpr(arg) {
-				return false
+		sub := extractJoinGroup(child)
+		if !sub.allInnerJoin || len(sub.vertexes) < 2 {
+			continue
+		}
+		mergedCrossBlock := crossBlock || slices.ContainsFunc(sub.vertexes, outsideBlock)
+		if len(g.leadingHints) > 0 || len(sub.leadingHints) > 0 {
+			// LEADING resolves names against the merged vertices. Don't expose
+			// aliases from another block or invalidate independent join orders.
+			if mergedCrossBlock {
+				continue
+			}
+			if _, conflict := CheckAndGenerateLeadingHint(slices.Concat(g.leadingHints, sub.leadingHints)); conflict {
+				continue
 			}
 		}
-		return true
-	case *expression.Constant:
-		// Constant with DeferredExpr may wrap mutable/non-deterministic functions (e.g. NOW()).
-		return x.DeferredExpr == nil
-	default:
-		return false
+		outputs, ok := splitProjection(proj, sub.vertexes)
+		if !ok || !sub.canProjectIndexJoinInputs(outputs) {
+			continue
+		}
+		if g.keyProjections == nil {
+			g.keyProjections = make(map[int]*logicalop.LogicalProjection)
+			g.vertexes = make([]base.LogicalPlan, 0, len(vertices))
+			g.root.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptJoinReorderThroughProj)
+		}
+		g.vertexes = append(g.vertexes, vertices[start:i]...)
+		start = i + 1
+		for idx, output := range outputs {
+			g.keyProjections[len(g.vertexes)+idx] = output
+		}
+		crossBlock = mergedCrossBlock
+		g.merge(sub)
+	}
+	if start > 0 {
+		g.vertexes = append(g.vertexes, vertices[start:]...)
 	}
 }
 
-// CanInlineProjectionBasic checks if a projection is safe to inline, independent of join-group shape.
-func CanInlineProjectionBasic(proj *logicalop.LogicalProjection) bool {
-	// Proj4Expand projections cannot be inlined
-	if proj.Proj4Expand {
-		return false
-	}
-
-	for _, expr := range proj.Exprs {
-		// We only inline projection expressions that actually reference columns.
-		// Constant-only expressions (including deterministic "pure functions") are rejected
-		// to keep substitution and edge classification simple.
-		//
-		// TODO: Support inlining constant-only / pure-function expressions. When such derived
-		// columns are substituted into join equalities, an original "col = col" join key can
-		// degenerate into "expr-without-cols = col" (or even a constant), which needs extra
-		// handling in eq-edge normalization and connector classification.
-		if len(expression.ExtractColumns(expr)) == 0 {
-			return false
-		}
-		// Reject projections that contain unsupported expression nodes anywhere in the tree.
-		if !isInlineableProjectionExpr(expr) {
-			return false
-		}
-		// No volatile / side-effect expressions: join reorder may move/duplicate evaluation.
-		if expression.IsMutableEffectsExpr(expr) || expression.CheckNonDeterministic(expr) || expr.IsCorrelated() {
-			return false
+// canProjectIndexJoinInputs checks only vertices that would gain a projection.
+// With multi-pattern disabled, an index join cannot use that projection as its inner child.
+func (g *joinGroup) canProjectIndexJoinInputs(outputs map[int]*logicalop.LogicalProjection) bool {
+	const indexJoin = hint.PreferINLJ | hint.PreferINLHJ | hint.PreferINLMJ
+	for i := range outputs {
+		h := g.vertexHints[g.vertexes[i].ID()]
+		if h != nil && h.PreferJoinMethod&indexJoin != 0 {
+			vars := g.root.SCtx().GetSessionVars()
+			vars.RecordRelevantOptVar(vardef.TiDBEnableINLJoinInnerMultiPattern)
+			return vars.EnableINLJoinInnerMultiPattern
 		}
 	}
-
 	return true
 }
 
-// CanInlineProjection checks whether every projection expression depends on at most one join-group leaf.
-// This is required because we will replace derived columns in join conditions with their defining expressions,
-// and join reorder must be able to attribute each expression to exactly one side.
-//
-// Note: It assumes CanInlineProjectionBasic has passed.
-func CanInlineProjection(proj *logicalop.LogicalProjection, leaves []base.LogicalPlan,
-	colExprMap map[int64]expression.Expression, nullExtendedCols *expression.Schema) bool {
-	// Inlining d.a + d.a at each level of a nested query can double the
-	// expression tree each time. Check all outputs before substituting any
-	// expressions, since separate outputs can also duplicate a definition.
-	if len(colExprMap) > 0 {
-		seen := make(map[int64]struct{})
-		for _, col := range expression.ExtractAllColumnsFromExpressions(proj.Exprs, nil) {
-			if _, ok := colExprMap[col.UniqueID].(*expression.ScalarFunction); !ok {
-				continue
+// splitProjection keeps the original projection as a boundary if even one
+// output cannot be computed independently on a single input. A column alias
+// with a new ID needs a projection too, so references to it stay valid.
+func splitProjection(proj *logicalop.LogicalProjection, inputs []base.LogicalPlan) (map[int]*logicalop.LogicalProjection, bool) {
+	outputs := make(map[int]*logicalop.LogicalProjection)
+	for i, expr := range proj.Exprs {
+		out := proj.Schema().Columns[i]
+		if col, ok := expr.(*expression.Column); ok && col.UniqueID == out.UniqueID {
+			continue
+		}
+		idx := projectionInput(expr, inputs)
+		if idx < 0 {
+			return nil, false
+		}
+		target := outputs[idx]
+		if target == nil {
+			target = newInputProjection(inputs[idx])
+			outputs[idx] = target
+		}
+		// AppendExpr would substitute columns and rebind casts. Both the
+		// expression and its result column are already bound here.
+		target.Exprs = append(target.Exprs, expr)
+		target.Schema().Append(out)
+	}
+	return outputs, true
+}
+
+// projectionInput returns -1 for constant-only expressions, expressions
+// spanning multiple inputs, or expressions that cannot move across a join.
+func projectionInput(expr expression.Expression, inputs []base.LogicalPlan) int {
+	if !expression.IsImmutableFunc(expr) {
+		return -1
+	}
+	idx := -1
+	var visit func(expression.Expression) bool
+	visit = func(e expression.Expression) bool {
+		switch x := e.(type) {
+		case *expression.Column:
+			if idx < 0 {
+				idx = slices.IndexFunc(inputs, func(input base.LogicalPlan) bool {
+					return input.Schema().Contains(x)
+				})
+				return idx >= 0
 			}
-			if _, duplicate := seen[col.UniqueID]; duplicate {
+			return inputs[idx].Schema().Contains(x)
+		case *expression.Constant:
+			return x.DeferredExpr == nil
+		case *expression.ScalarFunction:
+			// Optional evaluation properties can expose session state.
+			if x.Function.RequiredOptionalEvalProps() != 0 {
 				return false
 			}
-			seen[col.UniqueID] = struct{}{}
-		}
-	}
-
-	// Build a UniqueID -> leaf index map for the join group.
-	leafByColID := make(map[int64]int)
-	for leafIdx, leaf := range leaves {
-		for _, col := range leaf.Schema().Columns {
-			// If a column appears in multiple leaf schemas (shouldn't happen), treat it as unsafe.
-			if prev, ok := leafByColID[col.UniqueID]; ok && prev != leafIdx {
-				return false
+			for _, arg := range x.GetArgs() {
+				if !visit(arg) {
+					return false
+				}
 			}
-			leafByColID[col.UniqueID] = leafIdx
-		}
-	}
-
-	for _, expr := range proj.Exprs {
-		checkExpr := expr
-		// Inline any previously inlined derived columns first, so we only reason on columns of join-group leaves.
-		if len(colExprMap) > 0 {
-			checkExpr = SubstituteColsInExpr(checkExpr, colExprMap)
-		}
-		if nullExtendedCols != nil && expression.ExprReferenceSchema(checkExpr, nullExtendedCols) {
-			// Expressions that reference the null-extended side of an outer join must stay above
-			// that outer join. Their value can depend on the outer join having already produced
-			// a NULL-extended row, so they are not ordinary "leaf-local" expressions.
-			//
-			// Example:
-			//   SELECT * FROM (
-			//     SELECT t1.id, IFNULL(t2.v, 0) AS k
-			//     FROM t1 LEFT JOIN t2 ON t1.id = t2.id
-			//   ) dt JOIN t3 ON dt.k = t3.v;
-			//
-			// Here `IFNULL(t2.v, 0)` only becomes `0` after the LEFT JOIN has manufactured the
-			// null-extended t2 row for an unmatched t1 row. If we inline such an expression here,
-			// later join reorder may treat it as a normal single-leaf connector and move joins or
-			// filters below the outer join, which can change SQL semantics.
-			//
-			// The through-projection implementation is intentionally conservative:
-			// projection inline is all-or-nothing, and once a projection is accepted we globally
-			// substitute derived columns through colExprMap before restoring the output schema.
-			// Blocking every reference to nullExtendedCols is therefore a coarse correctness fence.
-			//
-			// TODO: Relax this for provably-harmless cases. In particular, an injected projection
-			// created for join-key materialization may carry identity pass-through columns from the
-			// null-extended side even though those columns keep their original UniqueIDs and never
-			// participate in colExprMap substitution. More precise options include partial inline or
-			// materializing join keys on the minimal subtree instead of on the whole child.
+			return true
+		default:
+			// Includes correlated columns and scalar subqueries.
 			return false
 		}
-
-		cols := expression.ExtractColumns(checkExpr)
-		if len(cols) == 0 {
-			return false
-		}
-
-		leafIdx := -1
-		for _, col := range cols {
-			idx, ok := leafByColID[col.UniqueID]
-			if !ok {
-				// Column doesn't belong to any join-group leaf schema; be conservative.
-				return false
-			}
-			if leafIdx == -1 {
-				leafIdx = idx
-				continue
-			}
-			if idx != leafIdx {
-				// Cross-leaf expression.
-				return false
-			}
-		}
 	}
-	return true
+	if !visit(expr) {
+		return -1
+	}
+	return idx
+}
+
+// newInputProjection gives additional expressions their own projection,
+// leaving the shared input and its schema unchanged.
+func newInputProjection(input base.LogicalPlan) *logicalop.LogicalProjection {
+	proj := logicalop.LogicalProjection{Exprs: expression.Column2Exprs(input.Schema().Columns)}.Init(input.SCtx(), input.QueryBlockOffset())
+	proj.SetSchema(input.Schema().Clone())
+	proj.SetChildren(input)
+	return proj
 }

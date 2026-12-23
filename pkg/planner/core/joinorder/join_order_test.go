@@ -64,124 +64,85 @@ func TestExtractJoinGroupThroughProjection(t *testing.T) {
 		return proj
 	}
 	left, right := newLeaf(), newLeaf()
-	join := newJoin(base.InnerJoin, left, right)
-	col := left.Schema().Columns[0]
-	derived := fn(ast.Plus, col, expression.NewOne())
-	proj := newProjection(join, derived)
-	t.Run("safe and disabled", func(t *testing.T) {
-		group := extractJoinGroup(proj)
-		require.Len(t, group.vertexes, 2)
-		require.Same(t, proj, group.root)
-		require.True(t, expression.ExpressionsSemanticEqual(derived, group.colExprMap[proj.Schema().Columns[0].UniqueID]))
-		ctx.GetSessionVars().TiDBOptJoinReorderThroughProj = false
-		require.Equal(t, []base.LogicalPlan{proj}, extractJoinGroup(proj).vertexes)
-		ctx.GetSessionVars().TiDBOptJoinReorderThroughProj = true
+	derived := fn(ast.Plus, left.Schema().Columns[0], expression.NewOne())
+	t.Run("keep bound keys on their inputs", func(t *testing.T) {
+		child := newJoin(base.InnerJoin, left, right)
+		cast := expression.WrapWithCastAsDecimal(ctx, left.Schema().Columns[0])
+		proj := newProjection(child, cast)
+		root := newJoin(base.InnerJoin, newLeaf(), proj)
+		group := extractJoinGroup(root)
+		group.expandKeyProjections()
+		require.Len(t, group.vertexes, 3)
+		require.Len(t, group.keyProjections, 1)
+		key := group.keyProjections[1]
+		require.NotNil(t, key)
+		require.Same(t, cast, key.Exprs[1])
+		require.Same(t, proj.Schema().Columns[0], key.Schema().Columns[1])
+		require.Same(t, proj, root.Children()[1])
+		require.Len(t, left.Schema().Columns, 1)
 	})
-	t.Run("unsafe expressions", func(t *testing.T) {
+	t.Run("only move self-contained expressions", func(t *testing.T) {
+		inputs := []base.LogicalPlan{left, right}
+		col := left.Schema().Columns[0]
+		require.Equal(t, 0, projectionInput(derived, inputs))
+		require.Equal(t, 1, projectionInput(right.Schema().Columns[0], inputs))
+		lastID := fn(ast.LastInsertId, col)
+		withSessionState := fn(ast.Plus, col, lastID)
+		require.True(t, expression.IsImmutableFunc(withSessionState))
+		require.NotZero(t, lastID.Function.RequiredOptionalEvalProps())
+		require.Equal(t, -1, projectionInput(withSessionState, inputs))
+
+		deferred := expression.NewOne()
+		deferred.DeferredExpr = expression.NewOne()
 		for _, expr := range []expression.Expression{
 			expression.NewOne(),
 			fn(ast.Plus, col, right.Schema().Columns[0]),
 			fn(ast.Plus, col, fn(ast.Rand)),
-			fn(ast.Plus, col, fn(ast.FoundRows)),
-			fn(ast.LastInsertId, col),
-			fn(ast.Plus, col, &expression.Constant{Value: types.NewIntDatum(1), RetType: types.NewFieldType(mysql.TypeLonglong), DeferredExpr: fn(ast.FoundRows)}),
-			&expression.CorrelatedColumn{Column: *col, Data: new(types.Datum)},
+			fn(ast.Plus, col, &expression.CorrelatedColumn{Column: *col}),
+			fn(ast.Plus, col, deferred),
 			newLeaf().Schema().Columns[0],
 		} {
-			unsafeProj := newProjection(join, expr)
-			require.Equal(t, []base.LogicalPlan{unsafeProj}, extractJoinGroup(unsafeProj).vertexes)
+			require.Equal(t, -1, projectionInput(expr, inputs))
 		}
-		expand := newProjection(join, derived)
-		expand.Proj4Expand = true
-		require.Equal(t, []base.LogicalPlan{expand}, extractJoinGroup(expand).vertexes)
-	})
-	t.Run("stacked projections and selection preserve definitions", func(t *testing.T) {
-		outerProj := newProjection(proj, fn(ast.Plus, proj.Schema().Columns[0], expression.NewOne()))
-		pred := fn(ast.GT, outerProj.Schema().Columns[0], expression.NewOne())
-		sel := logicalop.LogicalSelection{Conditions: []expression.Expression{pred}}.Init(ctx, 0)
-		sel.SetChildren(outerProj)
-		group := extractJoinGroup(sel)
-		require.Len(t, group.vertexes, 2)
-		def := group.colExprMap[outerProj.Schema().Columns[0].UniqueID]
-		require.True(t, expression.ExpressionsSemanticEqual(fn(ast.Plus, derived, expression.NewOne()), def))
-		detector := newConflictDetector(ctx)
-		_, err := detector.Build(group, LegacyLeafCost)
-		require.NoError(t, err)
-		for _, edge := range detector.innerEdges {
-			for _, cond := range edge.nonEQConds {
-				require.True(t, expression.ExprFromSchema(cond, join.Schema()))
-			}
-		}
-		require.Same(t, outerProj.Schema().Columns[0], pred.GetArgs()[0])
-		for _, threshold := range []int{0, 10} {
-			ctx.GetSessionVars().TiDBOptJoinReorderThreshold = threshold
-			result, err := optimizeForJoinGroup(ctx, group)
-			require.NoError(t, err)
-			require.True(t, result.Schema().Equal(sel.Schema()))
-			restored := result.(*logicalop.LogicalProjection)
-			require.True(t, expression.ExpressionsSemanticEqual(def, restored.Exprs[0]))
-			require.True(t, expression.ExprFromSchema(restored.Exprs[0], restored.Children()[0].Schema()))
-		}
-	})
-	t.Run("non-deterministic selection stays atomic", func(t *testing.T) {
-		sel := logicalop.LogicalSelection{Conditions: []expression.Expression{fn(ast.EQ, fn(ast.FoundRows), proj.Schema().Columns[0])}}.Init(ctx, 0)
-		sel.SetChildren(proj)
-		require.Equal(t, []base.LogicalPlan{sel}, extractJoinGroup(sel).vertexes)
-	})
-	t.Run("join predicates are substituted without changing the original tree", func(t *testing.T) {
-		other := newLeaf()
-		root := newJoin(base.LeftOuterJoin, proj, other)
-		root.LeftConditions = []expression.Expression{fn(ast.GT, proj.Schema().Columns[0], expression.NewOne())}
-		root.RightConditions = []expression.Expression{fn(ast.GT, other.Schema().Columns[0], expression.NewOne())}
-		root.OtherConditions = []expression.Expression{fn(ast.LT, proj.Schema().Columns[0], other.Schema().Columns[0])}
-		originalEq := root.EqualConditions[0]
-		group := extractJoinGroup(root)
-		require.Len(t, group.vertexes, 3)
-		detector := newConflictDetector(ctx)
-		_, err := detector.Build(group, LegacyLeafCost)
-		require.NoError(t, err)
-		require.Len(t, detector.nonInnerEdges, 1)
-		edge := detector.nonInnerEdges[0]
-		schema := expression.MergeSchema(join.Schema(), other.Schema())
-		for _, cond := range edge.eqConds {
-			require.True(t, expression.ExprFromSchema(cond, schema))
-		}
-		require.Len(t, edge.nonEQConds, 3)
-		for _, cond := range edge.nonEQConds {
-			require.True(t, expression.ExprFromSchema(cond, schema))
-		}
-		require.Same(t, originalEq, root.EqualConditions[0])
-		require.Same(t, proj.Schema().Columns[0], originalEq.GetArgs()[0])
-		require.Same(t, proj, root.Children()[0])
-	})
-	t.Run("outer join boundaries", func(t *testing.T) {
-		for _, tp := range []base.JoinType{base.LeftOuterJoin, base.RightOuterJoin} {
-			outer := newJoin(tp, left, right)
-			nullCol := right.Schema().Columns[0]
-			if tp == base.RightOuterJoin {
-				nullCol = col
-			}
-			aboveOuter := newProjection(outer, fn(ast.Ifnull, nullCol, expression.NewOne()))
-			require.Equal(t, []base.LogicalPlan{aboveOuter}, extractJoinGroup(aboveOuter).vertexes)
 
-			belowOuter := newProjection(join, fn(ast.Ifnull, col, expression.NewOne()))
-			var root *logicalop.LogicalJoin
-			if tp == base.LeftOuterJoin {
-				root = newJoin(tp, newLeaf(), belowOuter)
-			} else {
-				root = newJoin(tp, belowOuter, newLeaf())
-			}
-			group := extractJoinGroup(root)
-			require.Len(t, group.vertexes, 2)
-			require.Contains(t, group.vertexes, belowOuter)
-			require.Empty(t, group.colExprMap)
-		}
+		// A rejected output also prevents moving an earlier valid one.
+		proj := newProjection(newJoin(base.InnerJoin, left, right), derived)
+		proj.Exprs = append(proj.Exprs, fn(ast.Plus, col, right.Schema().Columns[0]))
+		proj.Schema().Append(newLeaf().Schema().Columns[0])
+		group := extractJoinGroup(newJoin(base.InnerJoin, newLeaf(), proj))
+		group.expandKeyProjections()
+		require.Len(t, group.vertexes, 2)
+		require.Empty(t, group.keyProjections)
 	})
-	t.Run("straight join stays atomic", func(t *testing.T) {
-		straight := newJoin(base.InnerJoin, left, right)
-		straight.StraightJoin = true
-		aboveStraight := newProjection(straight, derived)
-		require.Equal(t, []base.LogicalPlan{aboveStraight}, extractJoinGroup(aboveStraight).vertexes)
+	// Keep both joins in the same query block to isolate LEADING conflicts.
+	expandWithLeading := func(outer, inner *hint.PlanHints) (*joinGroup, *logicalop.LogicalProjection) {
+		child := newJoin(base.InnerJoin, left, right)
+		child.PreferJoinOrder, child.HintInfo = true, inner
+		proj := newProjection(child, derived)
+		root := newJoin(base.InnerJoin, proj, newLeaf())
+		root.PreferJoinOrder, root.HintInfo = true, outer
+		group := extractJoinGroup(root)
+		group.expandKeyProjections()
+		return group, proj
+	}
+	t.Run("shared leading hint allows splitting", func(t *testing.T) {
+		shared := &hint.PlanHints{}
+		group, _ := expandWithLeading(shared, shared)
+		require.Len(t, group.vertexes, 3)
+		require.Same(t, left, group.vertexes[0])
+		require.NotNil(t, group.keyProjections[0])
+		leading, conflict := CheckAndGenerateLeadingHint(group.leadingHints)
+		require.False(t, conflict)
+		require.Same(t, shared, leading)
+	})
+	t.Run("distinct leading hints preserve the projection", func(t *testing.T) {
+		outer := &hint.PlanHints{}
+		group, proj := expandWithLeading(outer, &hint.PlanHints{})
+		require.Len(t, group.vertexes, 2)
+		require.Same(t, proj, group.vertexes[0])
+		require.Empty(t, group.keyProjections)
+		require.Len(t, group.leadingHints, 1)
+		require.Same(t, outer, group.leadingHints[0])
 	})
 	t.Run("method hint follows optimized projection", func(t *testing.T) {
 		ctx.GetSessionVars().EnableAdvancedJoinHint = true

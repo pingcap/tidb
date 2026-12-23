@@ -44,7 +44,7 @@ type JoinOrder struct {
 }
 
 // A joinGroup is a subtree of the original plan tree. It's the unit for join order.
-// root may also be a Selection or Projection that can be safely looked through.
+// root is the root of the subtree, if root is not a join, then the joinGroup only contains one vertex.
 // vertexes are the leaf nodes of the subtree, it may have its children, but they are considered as a vertex in this subtree.
 type joinGroup struct {
 	root base.LogicalPlan
@@ -72,11 +72,9 @@ type joinGroup struct {
 	// that were looked through during extractJoinGroup.
 	selConds map[int][]expression.Expression
 
-	// colExprMap contains definitions of columns from inlined projections.
-	colExprMap map[int64]expression.Expression
-	// nullExtendedCols prevents moving projection expressions below an outer join
-	// that supplies NULL values for their inputs.
-	nullExtendedCols *expression.Schema
+	// keyProjections are indexed by vertex position, which stays stable when
+	// recursive optimization replaces a leaf. Only search uses these projections.
+	keyProjections map[int]*logicalop.LogicalProjection
 }
 
 func (g *joinGroup) merge(other *joinGroup) {
@@ -90,15 +88,6 @@ func (g *joinGroup) merge(other *joinGroup) {
 		maps.Copy(g.vertexHints, other.vertexHints)
 	}
 	g.allInnerJoin = g.allInnerJoin && other.allInnerJoin
-	if len(other.colExprMap) > 0 {
-		if g.colExprMap == nil {
-			g.colExprMap = make(map[int64]expression.Expression, len(other.colExprMap))
-		}
-		maps.Copy(g.colExprMap, other.colExprMap)
-	}
-	if other.nullExtendedCols != nil {
-		g.nullExtendedCols = expression.MergeSchema(g.nullExtendedCols, other.nullExtendedCols)
-	}
 
 	if len(other.selConds) > 0 {
 		if g.selConds == nil {
@@ -109,30 +98,11 @@ func (g *joinGroup) merge(other *joinGroup) {
 }
 
 func extractJoinGroup(p base.LogicalPlan) (resJoinGroup *joinGroup) {
-	return extractJoinGroupWithProjection(p, p.SCtx().GetSessionVars().TiDBOptJoinReorderThroughProj)
-}
-
-func extractJoinGroupWithProjection(p base.LogicalPlan, inlineProjection bool) (resJoinGroup *joinGroup) {
-	if proj, ok := p.(*logicalop.LogicalProjection); ok {
-		if inlineProjection && CanInlineProjectionBasic(proj) {
-			childGroup := extractJoinGroupWithProjection(proj.Children()[0], inlineProjection)
-			if len(childGroup.vertexes) > 1 && CanInlineProjection(proj, childGroup.vertexes, childGroup.colExprMap, childGroup.nullExtendedCols) {
-				childGroup.colExprMap = BuildProjectionColumnMap(proj, childGroup.colExprMap)
-				childGroup.root = proj
-				p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptJoinReorderThroughProj)
-				return childGroup
-			}
-		}
-		return makeSingleGroup(p)
-	}
-
 	if sel, isSel := p.(*logicalop.LogicalSelection); isSel {
 		p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptJoinReorderThroughSel)
 		if p.SCtx().GetSessionVars().TiDBOptJoinReorderThroughSel &&
-			!slices.ContainsFunc(sel.Conditions, func(expr expression.Expression) bool {
-				return expression.IsMutableEffectsExpr(expr) || expression.CheckNonDeterministic(expr)
-			}) {
-			childGroup := extractJoinGroupWithProjection(sel.Children()[0], inlineProjection)
+			!slices.ContainsFunc(sel.Conditions, expression.IsMutableEffectsExpr) {
+			childGroup := extractJoinGroup(sel.Children()[0])
 			// This check is necessary: the child JoinGroup must contain at least one join operator.
 			// If a table outside the Selection subtree needs to be reordered with tables inside it,
 			// the connectivity must be verified through CR. Since the CR of Selection-derived edge will not be generated,
@@ -242,9 +212,7 @@ func extractJoinGroupWithProjection(p base.LogicalPlan, inlineProjection bool) (
 	leftShouldPreserve := curLeadingHint != nil && IsDerivedTableInLeadingHint(join.Children()[0], curLeadingHint)
 	var leftJoinGroup, rightJoinGroup *joinGroup
 	if !leftHasHint && !leftShouldPreserve {
-		// Do not lift derived expressions out of the NULL-producing side: e.g.
-		// IFNULL(col, 0) must itself become NULL for an unmatched outer row.
-		leftJoinGroup = extractJoinGroupWithProjection(join.Children()[0], inlineProjection && join.JoinType != base.RightOuterJoin)
+		leftJoinGroup = extractJoinGroup(join.Children()[0])
 	} else {
 		leftJoinGroup = makeSingleGroup(join.Children()[0])
 	}
@@ -252,19 +220,11 @@ func extractJoinGroupWithProjection(p base.LogicalPlan, inlineProjection bool) (
 
 	rightShouldPreserve := curLeadingHint != nil && IsDerivedTableInLeadingHint(join.Children()[1], curLeadingHint)
 	if !rightHasHint && !rightShouldPreserve {
-		rightJoinGroup = extractJoinGroupWithProjection(join.Children()[1], inlineProjection && join.JoinType != base.LeftOuterJoin)
+		rightJoinGroup = extractJoinGroup(join.Children()[1])
 	} else {
 		rightJoinGroup = makeSingleGroup(join.Children()[1])
 	}
 	resJoinGroup.merge(rightJoinGroup)
-	if inlineProjection {
-		switch join.JoinType {
-		case base.LeftOuterJoin:
-			resJoinGroup.nullExtendedCols = expression.MergeSchema(resJoinGroup.nullExtendedCols, join.Children()[1].Schema())
-		case base.RightOuterJoin:
-			resJoinGroup.nullExtendedCols = expression.MergeSchema(resJoinGroup.nullExtendedCols, join.Children()[0].Schema())
-		}
-	}
 	return resJoinGroup
 }
 
@@ -314,6 +274,9 @@ func optimizeRecursive(p base.LogicalPlan) (base.LogicalPlan, error) {
 	}
 
 	// Multiple vertexes, starts to reorder.
+	if p.SCtx().GetSessionVars().TiDBOptJoinReorderThroughProj {
+		joinGroup.expandKeyProjections()
+	}
 	vertexMap := make(map[int]base.LogicalPlan, len(joinGroup.vertexes))
 	for i, v := range joinGroup.vertexes {
 		// Make sure the vertexes are all optimized.
@@ -321,11 +284,16 @@ func optimizeRecursive(p base.LogicalPlan) (base.LogicalPlan, error) {
 		if joinGroup.vertexes[i], err = optimizeRecursive(v); err != nil {
 			return nil, err
 		}
-		vertexMap[oldID] = joinGroup.vertexes[i]
-		// Join construction looks up method hints by the optimized child's ID.
-		if methodHint, ok := joinGroup.vertexHints[oldID]; ok && oldID != joinGroup.vertexes[i].ID() {
+		input := joinGroup.vertexes[i]
+		vertexMap[oldID] = input
+		if proj := joinGroup.keyProjections[i]; proj != nil {
+			proj.SetChildren(input)
+			input = proj
+		}
+		// Method hints refer to the input as seen by join enumeration.
+		if methodHint, ok := joinGroup.vertexHints[oldID]; ok && oldID != input.ID() {
 			delete(joinGroup.vertexHints, oldID)
-			joinGroup.vertexHints[joinGroup.vertexes[i].ID()] = methodHint
+			joinGroup.vertexHints[input.ID()] = methodHint
 		}
 	}
 	if len(vertexMap) > 0 {
@@ -384,18 +352,12 @@ func optimizeForJoinGroup(ctx base.PlanContext, group *joinGroup) (p base.Logica
 		}
 	}
 
-	// An inlined root projection can carry a derived-table alias even when its
-	// columns pass through unchanged. Outer LEADING hints still need that identity.
-	_, rootIsProjection := group.root.(*logicalop.LogicalProjection)
-	if p != group.root && (rootIsProjection || !p.Schema().Equal(originalSchema)) {
-		exprs := expression.Column2Exprs(originalSchema.Columns)
-		if len(group.colExprMap) > 0 {
-			exprs = SubstituteColsInExprs(exprs, group.colExprMap)
-		}
+	// Ensure the schema is not changed after join reorder.
+	if !p.Schema().Equal(originalSchema) {
 		proj := logicalop.LogicalProjection{
-			Exprs: exprs,
-		}.Init(ctx, group.root.QueryBlockOffset())
-		proj.SetSchemaAndNames(originalSchema.Clone(), group.root.OutputNames())
+			Exprs: expression.Column2Exprs(originalSchema.Columns),
+		}.Init(p.SCtx(), p.QueryBlockOffset())
+		proj.SetSchema(originalSchema.Clone())
 		proj.SetChildren(p)
 		return proj, nil
 	}

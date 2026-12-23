@@ -274,15 +274,19 @@ func (d *ConflictDetector) Build(group *joinGroup, costLeaf func(base.LogicalPla
 
 	vertexMap := make(map[int]*Node, len(group.vertexes))
 	for i, v := range group.vertexes {
+		vertexID := v.ID()
+		if proj := group.keyProjections[i]; proj != nil {
+			v = proj
+		}
 		if _, _, err := v.RecursiveDeriveStats(nil); err != nil {
 			return nil, err
 		}
-		vertexMap[v.ID()] = &Node{
+		vertexMap[vertexID] = &Node{
 			bitSet:  intset.NewFastIntSet(i),
 			p:       v,
 			cumCost: costLeaf(v),
 		}
-		if err := validateCumCost(vertexMap[v.ID()].cumCost); err != nil {
+		if err := validateCumCost(vertexMap[vertexID].cumCost); err != nil {
 			return nil, err
 		}
 	}
@@ -304,9 +308,8 @@ func (d *ConflictDetector) buildRecursive(group *joinGroup, p base.LogicalPlan, 
 		d.groupVertexes = append(d.groupVertexes, vertexNode)
 		return nil, vertexNode.bitSet, nil
 	}
-	// Projections not accepted by extraction are already handled as vertices.
-	// Accepted projections only define derived columns; substitute those columns
-	// in predicates below and restore their outputs after reordering.
+	// Rejected projections returned as vertices above. For the remaining
+	// projections, Build has already attached their keys to the inputs.
 	if proj, ok := p.(*logicalop.LogicalProjection); ok {
 		return d.buildRecursive(group, proj.Children()[0], vertexMap)
 	}
@@ -330,9 +333,6 @@ func (d *ConflictDetector) buildRecursive(group *joinGroup, p base.LogicalPlan, 
 		// But its TES is its all children vertexes for correctness.
 		selEdge := d.makeEdgeInternal(base.InnerJoin, intset.FastIntSet{}, intset.FastIntSet{}, nil, nil, childVertexes)
 		selEdge.nonEQConds = conds
-		if len(group.colExprMap) > 0 {
-			selEdge.nonEQConds = SubstituteColsInExprs(conds, group.colExprMap)
-		}
 		return append(childEdges, selEdge), childVertexes, nil
 	}
 
@@ -341,16 +341,6 @@ func (d *ConflictDetector) buildRecursive(group *joinGroup, p base.LogicalPlan, 
 	joinop, ok := p.(*logicalop.LogicalJoin)
 	if !ok {
 		return nil, intset.FastIntSet{}, errors.New("unexpected plan type in conflict detector")
-	}
-	if len(group.colExprMap) > 0 {
-		// Keep the original tree and its expression slices intact: it is also
-		// used for fallback and can be visited by multiple search attempts.
-		rewritten := *joinop
-		rewritten.EqualConditions = SubstituteColsInEqEdges(joinop.EqualConditions, group.colExprMap)
-		rewritten.LeftConditions = SubstituteColsInExprs(joinop.LeftConditions, group.colExprMap)
-		rewritten.RightConditions = SubstituteColsInExprs(joinop.RightConditions, group.colExprMap)
-		rewritten.OtherConditions = SubstituteColsInExprs(joinop.OtherConditions, group.colExprMap)
-		joinop = &rewritten
 	}
 
 	leftEdges, leftVertexes, err := d.buildRecursive(group, joinop.Children()[0], vertexMap)
@@ -761,12 +751,7 @@ func alignEQConds(ctx base.PlanContext, left, right base.LogicalPlan, eqConds []
 	var leftProj, rightProj *logicalop.LogicalProjection
 	materialize := func(input base.LogicalPlan, proj *logicalop.LogicalProjection, expr expression.Expression) (*logicalop.LogicalProjection, *expression.Column) {
 		if proj == nil {
-			// Inputs are shared by search candidates. Always add an owned projection
-			// instead of appending to an existing one, which could also duplicate
-			// evaluation of volatile expressions in that input projection.
-			proj = logicalop.LogicalProjection{Exprs: expression.Column2Exprs(input.Schema().Columns)}.Init(ctx, input.QueryBlockOffset())
-			proj.SetSchema(input.Schema().Clone())
-			proj.SetChildren(input)
+			proj = newInputProjection(input)
 		}
 		return proj, proj.AppendExpr(expr)
 	}
@@ -782,7 +767,6 @@ func alignEQConds(ctx base.PlanContext, left, right base.LogicalPlan, eqConds []
 			}
 			leftExpr, rightExpr = args[1], args[0]
 		}
-		// Projection inlining can expose expression keys in either orientation.
 		// LogicalJoin requires its equality arguments to be materialized columns.
 		if _, isCol := leftExpr.(*expression.Column); !isCol {
 			leftProj, leftExpr = materialize(left, leftProj, leftExpr)
