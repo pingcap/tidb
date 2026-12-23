@@ -22,10 +22,13 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
+	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	utilparser "github.com/pingcap/tidb/pkg/util/parser"
 	"go.uber.org/zap"
@@ -44,6 +47,9 @@ var RecordRelevantOptVarsAndFixes func(sctx sessionctx.Context, stmt ast.StmtNod
 // PlanHintStr is a set of hints to reproduce this plan, which is used to create binding.
 // PlanText is the results of EXPLAIN of the current plan.
 var GenBriefPlanWithSCtx func(sctx sessionctx.Context, stmt ast.StmtNode) (planDigest, planHintStr string, planText [][]string, err error)
+
+// CheckBindingPrivileges checks SQL privileges and SEM restrictions without executing the statement.
+var CheckBindingPrivileges func(sctx sessionctx.Context, stmt ast.StmtNode) error
 
 // BindingPlanInfo contains the binding info and its corresponding plan execution info, which is used by
 // "EXPLAIN EXPLORE <SQL>" to help users understand the historical plans for a specific SQL.
@@ -95,18 +101,18 @@ func newBindingAuto(sPool util.DestroyableSessionPool) BindingPlanEvolution {
 func (ba *bindingAuto) ExplorePlansForSQL(stmtSCtx base.PlanContext, sqlOrDigest string, analyze bool) ([]*BindingPlanInfo, error) {
 	currentDB := stmtSCtx.GetSessionVars().CurrentDB
 	charset, collation := stmtSCtx.GetSessionVars().GetCharsetInfo()
-	historicalPlans, err := ba.getBindingPlanInfo(currentDB, sqlOrDigest, charset, collation)
+	historicalPlans, err := ba.getBindingPlanInfo(stmtSCtx, currentDB, sqlOrDigest, charset, collation)
 	if err != nil {
 		return nil, err
 	}
 
-	generatedPlans, err := ba.planGenerator.Generate(currentDB, sqlOrDigest, charset, collation, stmtSCtx.GetSessionVars().EnableRedactLog)
+	generatedPlans, err := ba.planGenerator.Generate(stmtSCtx, currentDB, sqlOrDigest, charset, collation, stmtSCtx.GetSessionVars().EnableRedactLog)
 	if err != nil {
 		return nil, err
 	}
 
 	if analyze {
-		if err := ba.runToGetExecInfo(generatedPlans); err != nil {
+		if err := ba.runToGetExecInfo(stmtSCtx, generatedPlans); err != nil {
 			return nil, err
 		}
 	}
@@ -120,8 +126,62 @@ func (ba *bindingAuto) ExplorePlansForSQL(stmtSCtx base.PlanContext, sqlOrDigest
 	return planCandidates, err
 }
 
+// inheritExplorePrivileges keeps user SQL under the caller's authority while metadata queries
+// retain the internal session's privileges. Restore the state before returning it to the pool.
+func inheritExplorePrivileges(sctx sessionctx.Context, stmtSCtx base.PlanContext) func() {
+	vars, callerVars := sctx.GetSessionVars(), stmtSCtx.GetSessionVars()
+	originalManager := privilege.GetPrivilegeManager(sctx)
+	originalUser, originalRoles := vars.User, vars.ActiveRoles
+	originalDB, originalInExplain := vars.CurrentDB, vars.StmtCtx.InExplainStmt
+	privilege.BindPrivilegeManager(sctx, privilege.GetPrivilegeManager(stmtSCtx))
+	vars.User, vars.ActiveRoles = callerVars.User, callerVars.ActiveRoles
+	// EXPLAIN also requires SHOW VIEW and checks access to nested views.
+	vars.StmtCtx.InExplainStmt = true
+	return func() {
+		privilege.BindPrivilegeManager(sctx, originalManager)
+		vars.User, vars.ActiveRoles = originalUser, originalRoles
+		vars.CurrentDB, vars.StmtCtx.InExplainStmt = originalDB, originalInExplain
+	}
+}
+
+func (ba *bindingAuto) checkSQLPrivileges(stmtSCtx base.PlanContext, db string, stmt ast.StmtNode) error {
+	return callWithSCtx(ba.sPool, false, func(sctx sessionctx.Context) error {
+		defer inheritExplorePrivileges(sctx, stmtSCtx)()
+		sctx.GetSessionVars().CurrentDB = db
+		return CheckBindingPrivileges(sctx, stmt)
+	})
+}
+
+// checkBindingTemplatePrivileges follows SHOW BINDINGS visibility rules. A wildcard
+// template has no concrete plan; only its existing, concrete table references need SELECT.
+func checkBindingTemplatePrivileges(sctx sessionctx.Context, stmt ast.StmtNode) error {
+	pm := privilege.GetPrivilegeManager(sctx)
+	if pm == nil {
+		return nil
+	}
+	vars := sctx.GetSessionVars()
+	is := sctx.GetLatestInfoSchema()
+	for _, table := range CollectTableNames(stmt) {
+		if table.Schema.L == "*" {
+			continue
+		}
+		db := table.Schema
+		if db.L == "" {
+			db = ast.NewCIStr(vars.CurrentDB)
+		}
+		if !is.TableExists(db, table.Name) || pm.RequestVerification(vars.ActiveRoles, db.L, table.Name.L, "", mysql.SelectPriv) {
+			continue
+		}
+		if user := vars.User; user != nil {
+			return plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user.AuthUsername, user.AuthHostname, table.Name.O)
+		}
+		return plannererrors.ErrPrivilegeCheckFail.GenWithStackByArgs(mysql.SelectPriv.String())
+	}
+	return nil
+}
+
 // runToGetExecInfo runs these plans to get their execution info.
-func (ba *bindingAuto) runToGetExecInfo(plans []*BindingPlanInfo) error {
+func (ba *bindingAuto) runToGetExecInfo(stmtSCtx base.PlanContext, plans []*BindingPlanInfo) error {
 	// TODO: support setting timeout
 	// TODO: support killing since this process might be very time-consuming.
 	for _, plan := range plans {
@@ -131,6 +191,7 @@ func (ba *bindingAuto) runToGetExecInfo(plans []*BindingPlanInfo) error {
 		}
 
 		if err := callWithSCtx(ba.sPool, false, func(sctx sessionctx.Context) error {
+			defer inheritExplorePrivileges(sctx, stmtSCtx)()
 			vars := sctx.GetSessionVars()
 			defer func(db string, usePlanBaselines bool) {
 				vars.CurrentDB = db
@@ -163,7 +224,7 @@ func (ba *bindingAuto) runToGetExecInfo(plans []*BindingPlanInfo) error {
 }
 
 // getBindingPlanInfo retrieves the binding plan info for the given SQL or digest.
-func (ba *bindingAuto) getBindingPlanInfo(currentDB, sqlOrDigest, charset, collation string) ([]*BindingPlanInfo, error) {
+func (ba *bindingAuto) getBindingPlanInfo(stmtSCtx base.PlanContext, currentDB, sqlOrDigest, charset, collation string) ([]*BindingPlanInfo, error) {
 	// parse and normalize sqlOrDigest
 	// if the length is 64 and it has no " ", treat it as a digest.
 	var whereCond string
@@ -178,9 +239,13 @@ func (ba *bindingAuto) getBindingPlanInfo(currentDB, sqlOrDigest, charset, colla
 		}
 		db := utilparser.GetDefaultDB(stmtNode, currentDB)
 		sqlOrDigest, _ = NormalizeStmtForBinding(stmtNode, db, false)
+		if err := ba.checkSQLPrivileges(stmtSCtx, currentDB, stmtNode); err != nil {
+			return nil, err
+		}
 		whereCond = "where original_sql = %?"
 	}
-	bindings, err := readBindingsFromStorage(ba.sPool, whereCond, sqlOrDigest)
+	// Hint preparation plans the binding SQL, so defer it until caller authorization.
+	bindings, err := readBindingsFromStorage(ba.sPool, false, whereCond, sqlOrDigest)
 	if err != nil {
 		return nil, err
 	}
@@ -191,21 +256,49 @@ func (ba *bindingAuto) getBindingPlanInfo(currentDB, sqlOrDigest, charset, colla
 		if binding.Status == StatusDeleted {
 			continue
 		}
-
-		planDigest := binding.PlanDigest
-		if planDigest == "" {
-			if err := callWithSCtx(ba.sPool, false, func(sctx sessionctx.Context) error {
-				planDigest = getBindingPlanDigest(sctx, binding.Db, binding.BindSQL)
-				return nil
-			}); err != nil {
-				bindingLogger().Error("get plan digest failed",
-					zap.String("bind_sql", binding.BindSQL), zap.Error(err))
+		// A digest can identify SQL outside the caller's privileges. Check each binding
+		// before retrieving its plan or execution statistics, even if its digest is stored.
+		stmt, err := parser.New().ParseOneStmt(binding.BindSQL, binding.Charset, binding.Collation)
+		if err != nil {
+			// Preserve skipping malformed bindings without exposing their SQL before authorization.
+			bindingLogger().Warn("failed to parse stored binding while exploring plans")
+			continue
+		}
+		isTemplate := isCrossDBBinding(stmt)
+		if err := callWithSCtx(ba.sPool, false, func(sctx sessionctx.Context) error {
+			defer inheritExplorePrivileges(sctx, stmtSCtx)()
+			sctx.GetSessionVars().CurrentDB = binding.Db
+			if isTemplate {
+				if err := checkBindingTemplatePrivileges(sctx, stmt); err != nil {
+					return err
+				}
+			} else if err := CheckBindingPrivileges(sctx, stmt); err != nil {
+				return err
+			}
+			if err := prepareHints(sctx, binding); err != nil {
+				return err
+			}
+			if !isTemplate && binding.PlanDigest == "" {
+				binding.PlanDigest = getBindingPlanDigest(sctx, binding.Db, binding.BindSQL)
+			}
+			return nil
+		}); err != nil {
+			// An index can be dropped while its binding remains stored. Only skip this
+			// known stale-binding error; authorization and unexpected errors remain fatal.
+			if errors.ErrorEqual(err, plannererrors.ErrKeyDoesNotExist) {
+				bindingLogger().Warn("skipping historical binding that references a missing index")
 				continue
 			}
-			binding.PlanDigest = planDigest
+			return nil, err
+		}
+		if isTemplate {
+			// A stored digest does not identify an authorized instantiation of the template.
+			// Return binding metadata without looking up a concrete plan or execution statistics.
+			bindingPlans = append(bindingPlans, &BindingPlanInfo{Binding: binding})
+			continue
 		}
 
-		pInfo, err := ba.getPlanExecInfo(planDigest)
+		pInfo, err := ba.getPlanExecInfo(binding.PlanDigest)
 		if err != nil {
 			bindingLogger().Error("get plan execution info failed", zap.String("plan_digest", binding.PlanDigest), zap.Error(err))
 			continue

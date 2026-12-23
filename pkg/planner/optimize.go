@@ -1061,6 +1061,33 @@ func queryPlanCost(sctx sessionctx.Context, stmt ast.StmtNode) (float64, error) 
 	return core.GetPlanCost(pp, property.RootTaskType, costusage.NewDefaultPlanCostOption())
 }
 
+func checkBindingPrivileges(sctx sessionctx.Context, stmt ast.StmtNode) error {
+	ctx := context.Background()
+	nodeW := resolve.NewNodeW(stmt)
+	ret := &core.PreprocessorReturn{}
+	// Stored bindings may contain unbound parameters. Only build the logical plan
+	// to collect privileges; do not optimize or execute it.
+	if err := core.Preprocess(ctx, sctx, nodeW, core.InPrepare,
+		core.WithPreprocessorReturn(ret), core.InitTxnContextProvider); err != nil {
+		return err
+	}
+	hintProcessor := hint.NewQBHintHandler(sctx.GetSessionVars().StmtCtx)
+	ast.Walk(stmt, hintProcessor)
+	builder := planBuilderPool.Get().(*core.PlanBuilder)
+	defer planBuilderPool.Put(builder.ResetForReuse())
+	builder.Init(sctx.GetPlanCtx(), ret.InfoSchema, hintProcessor)
+	core.PlanBuilderOptNoExecution{}.Apply(builder)
+	// Building also applies SEM and view-definer checks using the caller's manager.
+	if _, err := buildLogicalPlan(ctx, sctx.GetPlanCtx(), nodeW, builder); err != nil {
+		return err
+	}
+	if pm := privilege.GetPrivilegeManager(sctx); pm != nil {
+		visitInfo := core.VisitInfo4PrivCheck(ctx, ret.InfoSchema, stmt, builder.GetVisitInfo())
+		return core.CheckPrivilege(sctx.GetSessionVars().ActiveRoles, pm, visitInfo)
+	}
+	return nil
+}
+
 func calculatePlanDigestFunc(sctx sessionctx.Context, stmt ast.StmtNode) (planDigest string, err error) {
 	ret := &core.PreprocessorReturn{}
 	nodeW := resolve.NewNodeW(stmt)
@@ -1162,5 +1189,6 @@ func init() {
 	bindinfo.CalculatePlanDigest = calculatePlanDigestFunc
 	bindinfo.RecordRelevantOptVarsAndFixes = recordRelevantOptVarsAndFixes
 	bindinfo.GenBriefPlanWithSCtx = genBriefPlanWithSCtx
+	bindinfo.CheckBindingPrivileges = checkBindingPrivileges
 	stmtctx.PlanIDFunc = planIDFunc
 }

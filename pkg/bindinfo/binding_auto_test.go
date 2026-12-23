@@ -20,12 +20,19 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ngaut/pools"
+	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/bindinfo"
 	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/privilege"
+	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
+	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/stretchr/testify/require"
 )
 
@@ -132,6 +139,178 @@ func TestExplainExploreIndexHints(t *testing.T) {
 	}
 	require.True(t, hasIndexA, "expected index a plan in explain explore output")
 	require.True(t, hasIndexB, "expected index b plan in explain explore output")
+}
+
+type explorePrivilegeManager struct {
+	privilege.Manager
+	verify func([]*auth.RoleIdentity, string, string, string, mysql.PrivilegeType) bool
+}
+
+func (m *explorePrivilegeManager) RequestVerification(roles []*auth.RoleIdentity, db, table, column string, priv mysql.PrivilegeType) bool {
+	return m.verify(roles, db, table, column, priv)
+}
+
+func TestCheckBindingPrivileges(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int)")
+	sctx := tk.Session()
+	vars := sctx.GetSessionVars()
+	vars.User = &auth.UserIdentity{AuthUsername: "guard_caller", AuthHostname: "%"}
+	vars.ActiveRoles = []*auth.RoleIdentity{{Username: "guard_role", Hostname: "%"}}
+	originalManager := privilege.GetPrivilegeManager(sctx)
+	t.Cleanup(func() { privilege.BindPrivilegeManager(sctx, originalManager) })
+
+	for _, allowed := range []bool{false, true} {
+		calls := 0
+		privilege.BindPrivilegeManager(sctx, &explorePrivilegeManager{
+			Manager: originalManager,
+			verify: func(roles []*auth.RoleIdentity, db, table, _ string, priv mysql.PrivilegeType) bool {
+				calls++
+				require.Equal(t, vars.ActiveRoles, roles)
+				require.Equal(t, "test", db)
+				require.Equal(t, "t", table)
+				require.Equal(t, mysql.SelectPriv, priv)
+				return allowed
+			},
+		})
+		stmt, err := parser.New().ParseOneStmt("select a from t where a=?", "", "")
+		require.NoError(t, err)
+		err = bindinfo.CheckBindingPrivileges(sctx, stmt)
+		if allowed {
+			require.NoError(t, err)
+		} else {
+			require.True(t, errors.ErrorEqual(err, plannererrors.ErrTableaccessDenied))
+		}
+		require.Positive(t, calls)
+	}
+}
+
+func TestExplainExplorePrivilegeGuard(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int, key(a))")
+	tk.MustExec("create global binding using select * from t where a=1")
+	digest := tk.MustQuery("show global bindings").Rows()[0][9].(string)
+
+	pooled := testkit.NewTestKit(t, store)
+	pooled.MustExec("use mysql")
+	poolVars := pooled.Session().GetSessionVars()
+	originalUser, originalRoles := poolVars.User, poolVars.ActiveRoles
+	originalManager := privilege.GetPrivilegeManager(pooled.Session())
+	callerVars := tk.Session().GetSessionVars()
+	callerVars.User = &auth.UserIdentity{Username: "guard_caller", Hostname: "%"}
+	callerVars.ActiveRoles = []*auth.RoleIdentity{{Username: "guard_role", Hostname: "%"}}
+	callerManager := privilege.GetPrivilegeManager(tk.Session())
+	handle := bindinfo.NewBindingHandle(&mockSessionPool{pooled.Session()})
+
+	originalCheck := bindinfo.CheckBindingPrivileges
+	t.Cleanup(func() { bindinfo.CheckBindingPrivileges = originalCheck })
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"table denial", plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", "guard_caller", "%", "t")},
+		{"view denial", plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SHOW VIEW", "guard_caller", "%", "v")},
+		{"SEM denial", plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("RESTRICTED_TABLES_ADMIN")},
+		{"unexpected error", errors.New("privilege guard failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, storedPlanDigest := range []string{"", strings.Repeat("a", 64)} {
+				// Update metadata with the pooled session before installing the guard.
+				pooled.MustExec("update mysql.bind_info set plan_digest = ? where sql_digest = ?", storedPlanDigest, digest)
+				for _, sqlOrDigest := range []string{"select * from t where a=1", digest} {
+					calls := 0
+					bindinfo.CheckBindingPrivileges = func(sctx sessionctx.Context, _ ast.StmtNode) error {
+						calls++
+						require.Same(t, callerManager, privilege.GetPrivilegeManager(sctx))
+						require.Same(t, callerVars.User, sctx.GetSessionVars().User)
+						require.Equal(t, callerVars.ActiveRoles, sctx.GetSessionVars().ActiveRoles)
+						require.True(t, sctx.GetSessionVars().StmtCtx.InExplainStmt)
+						return tc.err
+					}
+					for _, analyze := range []bool{false, true} {
+						calls = 0
+						plans, err := handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), sqlOrDigest, analyze)
+						require.ErrorIs(t, err, tc.err)
+						require.Nil(t, plans)
+						require.Equal(t, 1, calls)
+						require.Same(t, originalManager, privilege.GetPrivilegeManager(pooled.Session()))
+						require.Equal(t, originalUser, poolVars.User)
+						require.Equal(t, originalRoles, poolVars.ActiveRoles)
+						require.Equal(t, "mysql", poolVars.CurrentDB)
+						require.False(t, poolVars.StmtCtx.InExplainStmt)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestExplainExploreStaleBinding(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int, b int, key(a), key(b))")
+	tk.MustExec("create global binding using select * from t use index (a) where a=1")
+	digest := tk.MustQuery("show global bindings").Rows()[0][9].(string)
+	tk.MustExec("alter table t drop index a")
+	handle := bindinfo.NewBindingHandle(&mockSessionPool{tk.Session()})
+
+	plans, err := handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), digest, false)
+	require.NoError(t, err)
+	require.Empty(t, plans)
+	plans, err = handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), "select * from t where a=1", false)
+	require.NoError(t, err)
+	require.NotEmpty(t, plans)
+	for _, plan := range plans {
+		require.Equal(t, "generated", plan.Source, "only newly generated plans should remain")
+	}
+}
+
+type exploreCountingSessionPool struct {
+	mockSessionPool
+	gets int
+}
+
+func (p *exploreCountingSessionPool) Get() (pools.Resource, error) {
+	p.gets++
+	return p.mockSessionPool.Get()
+}
+
+func TestExplainExploreWildcardMetadata(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int)")
+	tk.MustExec("create global binding using select * from *.t where a=1")
+	digest := tk.MustQuery("show global bindings").Rows()[0][9].(string)
+	pool := &exploreCountingSessionPool{mockSessionPool: mockSessionPool{tk.Session()}}
+	handle := bindinfo.NewBindingHandle(pool)
+
+	for _, storedPlanDigest := range []string{"", strings.Repeat("a", 64)} {
+		tk.MustExec("update mysql.bind_info set plan_digest = ? where sql_digest = ?", storedPlanDigest, digest)
+		for _, analyze := range []bool{false, true} {
+			pool.gets = 0
+			plans, err := handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), digest, analyze)
+			require.NoError(t, err)
+			require.Len(t, plans, 1)
+			require.Equal(t, digest, plans[0].SQLDigest)
+			require.Equal(t, storedPlanDigest, plans[0].PlanDigest)
+			require.Contains(t, plans[0].BindSQL, "`*`.`t`")
+			require.Empty(t, plans[0].Plan)
+			require.Zero(t, plans[0].ExecTimes)
+			require.Zero(t, plans[0].AvgLatency)
+			require.Zero(t, plans[0].AvgScanRows)
+			require.Zero(t, plans[0].AvgReturnedRows)
+			require.Zero(t, plans[0].LatencyPerReturnRow)
+			require.Zero(t, plans[0].ScanRowsPerReturnRow)
+			// One metadata read and one template check; a stats lookup would acquire another session.
+			require.Equal(t, 2, pool.gets)
+		}
+	}
 }
 
 func TestExplainExploreIndexHintWithAlias(t *testing.T) {

@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/util/fixcontrol"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
@@ -35,7 +36,7 @@ import (
 
 // PlanGenerator is used to generate new Plan Candidates for this specified query.
 type PlanGenerator interface {
-	Generate(defaultSchema, sql, charset, collation, redactLog string) (plans []*BindingPlanInfo, err error)
+	Generate(stmtSCtx base.PlanContext, defaultSchema, sql, charset, collation, redactLog string) (plans []*BindingPlanInfo, err error)
 }
 
 // planGenerator implements PlanGenerator.
@@ -48,7 +49,7 @@ type planGenerator struct {
 // redactLog is the caller's tidb_redact_log value. Plan text must follow it:
 // pooled sessions otherwise keep the process default, which does not match the
 // session that issued EXPLAIN EXPLORE.
-func (g *planGenerator) Generate(defaultSchema, sql, charset, collation, redactLog string) (plans []*BindingPlanInfo, err error) {
+func (g *planGenerator) Generate(stmtSCtx base.PlanContext, defaultSchema, sql, charset, collation, redactLog string) (plans []*BindingPlanInfo, err error) {
 	// TODO: only support SQL starting with SELECT for now, support other types of SQLs later.
 	// TODO: make this check more strict.
 	sql = strings.TrimSpace(sql)
@@ -58,6 +59,7 @@ func (g *planGenerator) Generate(defaultSchema, sql, charset, collation, redactL
 	}
 
 	err = callWithSCtx(g.sPool, false, func(sctx sessionctx.Context) error {
+		defer inheritExplorePrivileges(sctx, stmtSCtx)()
 		vars := sctx.GetSessionVars()
 		origRedactLog := vars.EnableRedactLog
 		vars.EnableRedactLog = redactLog
