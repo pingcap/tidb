@@ -356,6 +356,16 @@ Three defense layers, because an old TiKV silently ignores the unknown proto fie
 3. client-go backstop: a skip-locked response without per-key `results` fails hard
    with "TiKV does not support skip locked".
 
+The error in layer 1 is a behavior change by itself. Before PR 0 the statement ran
+as a non-locking read, so an application that uses the syntax today gets an error
+after the upgrade. The error is kept: the old behavior silently drops the lock, and
+SKIP LOCKED has been documented as unsupported. Two conditions limit the impact:
+
+- The change is listed under compatibility changes in the release notes of the
+  first release that contains PR 0.
+- PR 0 is not backported to existing LTS releases, where the feature itself is not
+  available and an application would only lose a statement that runs today.
+
 Upgrade order is the usual TiKV-before-TiDB. **Downgrading** a TiKV below the minimum
 skip-locked version while the feature is in use is not safe to leave to the backstop
 alone (an incompatible store would wait before responding), so it must be prevented:
