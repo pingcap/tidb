@@ -2077,6 +2077,15 @@ fn check_table_info_valid(info: &TableInfo) -> Result<(), DdlPlanError> {
     Ok(tidb_ddl_build::table_info_build::check_table_info_valid(info)?)
 }
 
+/// The check of Go `updateVersionAndTableInfoWithCheck`: a table that fails it
+/// cancels the job, which would otherwise retry the same metadata for ever.
+fn check_table_info_or_cancel(
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    info: &TableInfo,
+) -> Result<(), DdlPlanError> {
+    check_table_info_valid(info).map_err(|error| cancel_ddl_job(active, error))
+}
+
 /// Go `checkAddColumnTooManyColumns` (`ddl/column.go`).
 fn check_add_column_too_many_columns(col_num: usize) -> Result<(), DdlPlanError> {
     if col_num > table_column_count_limit() {

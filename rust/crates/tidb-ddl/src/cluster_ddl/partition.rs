@@ -734,7 +734,7 @@ pub(super) fn on_add_table_partition(
                 partition.ddl_action = active.job.type_;
             }
             // `updateVersionAndTableInfoWithCheck`.
-            check_table_info_valid(&info)?;
+            check_table_info_or_cancel(active, &info)?;
             let mut write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
             for definition in &adding {
                 placement_policy::check_placement_policy_ref_valid_and_can_non_valid_job(

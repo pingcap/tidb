@@ -5208,6 +5208,49 @@ fn invisible_implicit_primary_key_cancels_in_one_worker_step() {
     assert_eq!(error.message(), "A primary key index cannot be invisible");
 }
 
+/// Go `updateVersionAndTableInfoWithCheck` cancels the job of every action,
+/// not only the one-step ones: a DROP COLUMN on a table whose stored metadata
+/// fails the check ends in its first step.
+#[test]
+fn drop_column_on_invalid_table_metadata_cancels_in_one_worker_step() {
+    use tidb_model::{HistoryInfo, TableColumnArgs};
+
+    let mut store = bootstrapped();
+    let create = plan(&mut store, "CREATE TABLE u6.t (a INT NOT NULL, b INT, UNIQUE (a))", 100);
+    let table_id = create.created_id.unwrap();
+    apply(&mut store, &create);
+    // An invisible implicit primary key, which no statement can store.
+    let table_key = key::table_kv_key(112, table_id);
+    let stored = String::from_utf8(stored_value(&create, &table_key).to_vec()).unwrap();
+    let invalid = stored.replace(r#""is_invisible":false"#, r#""is_invisible":true"#);
+    assert_ne!(stored, invalid);
+    store.pairs.insert(table_key.to_vec(), invalid.into_bytes());
+
+    let mut job = Job::default();
+    job.id = 900;
+    job.schema_id = 112;
+    job.schema_name = "u6".into();
+    job.table_id = table_id;
+    job.table_name = "t".into();
+    job.version = JobVersion::V2;
+    job.type_ = ActionType::ACTION_DROP_COLUMN;
+    job.binlog_info = Some(GoShared::new(HistoryInfo::default()));
+    let mut column = tidb_model::ColumnInfo::default();
+    column.name = tidb_ast::CiString::new("b").into();
+    job.fill_args(Some(GoShared::new(TableColumnArgs {
+        col: Some(GoShared::new(column)),
+        ..TableColumnArgs::default()
+    })));
+    insert_job_row(&mut store, &mut job, false, "112", &table_id.to_string(), false);
+
+    let step = plan_worker_step(&mut store, job.id, 200).unwrap();
+    assert!(step.terminal, "invalid metadata must cancel without retry");
+    apply(&mut store, &step.write);
+    let history = stored_history(&mut store).into_iter().find(|row| row.id == job.id).unwrap();
+    assert_eq!(history.state, JobState::CANCELLED);
+    assert_eq!(history.error.as_ref().unwrap().read().code().value(), 3522);
+}
+
 /// Go `onAlterIndexVisibility` (`ddl/index.go:720`): `ALTER TABLE ...
 /// ALTER INDEX <i> VISIBLE|INVISIBLE` is metadata only -- the index is
 /// still maintained by writes, it is only hidden from the optimizer.

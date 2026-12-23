@@ -729,7 +729,7 @@ pub(super) fn on_create_view(
         meta.auto_ids(database_id, old).delete().map_err(meta_error)?;
     }
     // Go `createTableOrViewWithCheck`.
-    check_table_info_valid(&info).map_err(|error| cancel_ddl_job(active, error))?;
+    check_table_info_or_cancel(active, &info)?;
     meta.create_table_or_view(database_id, &info).map_err(meta_error)?;
     *handle.write() = info.clone_like_go();
     // Go `SetSchemaDiffForCreateView`.
@@ -767,7 +767,7 @@ pub(super) fn create_sequence_with_check(
     }
     info.state = SchemaState::PUBLIC;
     info.update_ts = start_ts;
-    check_table_info_valid(info).map_err(|error| cancel_ddl_job(active, error))?;
+    check_table_info_or_cancel(active, info)?;
     let increment_and_start = info
         .sequence
         .as_ref()
