@@ -741,44 +741,20 @@ impl Session {
                 && stmt.label() != "Execute"
                 && !matches!(stmt, Stmt::Dml(_) | Stmt::Query(_))
             {
-                // SET is the administrative fast plan in Go's IsFastPlan.
-                let fast = matches!(stmt, Stmt::Session(session_stmt) if matches!(
-                    &**session_stmt,
-                    tidb_ast::SessionStmt::Set(_)
-                ));
-                let mut phases = observation
-                    .phases
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                // Go `observeStmtBeginForTopProfiling` over a plan with no
-                // digest or normalized text.
-                tidb_executor::exec_stmt_observation::observe_stmt_begin_for_top_profiling(
-                    tidb_topsql_state::top_profiling_enabled(),
+                observe_control_statement_begin(
+                    observation,
+                    stmt,
                     &self.statement_stats,
-                    &observation.kv_exec_counter,
-                    &observation.source.normalized,
-                    &observation.source.digest,
                     self.vars.restricted_sql,
-                    phases.sql_registered,
-                    &tidb_executor::exec_stmt_observation::TopProfilingPlan {
-                        is_fast_plan: fast,
-                        normalized_plan: Arc::default(),
-                        plan_digest: Arc::default(),
-                    },
-                    &observation.ru_details,
                     user.as_deref().unwrap_or_default(),
                 );
-                phases.execution_started = true;
             }
             observation.label = std::borrow::Cow::Borrowed(stmt.label());
             if tidb_stmtsummary::v2::stmtsummary::enabled() {
                 // Go reads these off the statement node when it records the
                 // summary, after the node has been consumed.
                 if !tidb_hint::extract_table_hints_from_stmt_node(stmt).0.is_empty() {
-                    let mut handled = stmt.clone();
-                    let _ = tidb_hint::QBHintHandler::build(&mut handled);
-                    observation.original_table_hints =
-                        tidb_hint::extract_table_hints_from_stmt_node(&handled).0;
+                    observation.original_table_hints = handled_table_hints(stmt);
                 }
                 // Go normalizes through `LazyInfo` only when the summary
                 // starts a record for the digest, against the database
@@ -1269,6 +1245,51 @@ impl Session {
     }
 }
 
+
+/// Go `observeStmtBeginForTopProfiling` for a statement that plans nothing
+/// (`BEGIN`, `COMMIT`, `SET`): a plan with no digest or normalized text.
+#[inline(never)]
+fn observe_control_statement_begin(
+    observation: &StatementObservation,
+    stmt: &Stmt,
+    stats: &Arc<tidb_topsql_stmtstats::StatementStats>,
+    restricted_sql: bool,
+    user: &str,
+) {
+    let mut phases = observation
+        .phases
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    tidb_executor::exec_stmt_observation::observe_stmt_begin_for_top_profiling(
+        tidb_topsql_state::top_profiling_enabled(),
+        stats,
+        &observation.kv_exec_counter,
+        &observation.source.normalized,
+        &observation.source.digest,
+        restricted_sql,
+        phases.sql_registered,
+        &tidb_executor::exec_stmt_observation::TopProfilingPlan {
+            // SET is the administrative fast plan in Go's IsFastPlan.
+            is_fast_plan: matches!(stmt, Stmt::Session(session)
+                if matches!(&**session, tidb_ast::SessionStmt::Set(_))),
+            normalized_plan: Arc::default(),
+            plan_digest: Arc::default(),
+        },
+        &observation.ru_details,
+        user,
+    );
+    phases.execution_started = true;
+}
+
+/// The table hints of a statement that has some, after Go `QBHintHandler`
+/// handled its query blocks'.
+#[cold]
+#[inline(never)]
+fn handled_table_hints(stmt: &Stmt) -> Vec<tidb_ast::Hint> {
+    let mut handled = stmt.clone();
+    let _ = tidb_hint::QBHintHandler::build(&mut handled);
+    tidb_hint::extract_table_hints_from_stmt_node(&handled).0
+}
 
 /// Go `recordLastQueryInfo`'s node test: `*ast.ShowStmt` other than `SHOW
 /// SESSION_STATES`, `*ast.ExecuteStmt`, or an `ast.DMLNode` (SELECT, set
