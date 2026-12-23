@@ -397,6 +397,7 @@ func TestUnsignedIntHandleIndexRangesOnGlobalIndex(t *testing.T) {
 		"a = 5 and id = 18446744073709551615",
 	} {
 		expected := tk.MustQuery("select b from t_uhg ignore index(ia_g) where " + pred + " order by b").Rows()
+		require.NotEmpty(t, expected, "predicate must match rows: %s", pred)
 		tk.MustQuery("select b from t_uhg use index(ia_g) where " + pred + " order by b").Check(expected)
 	}
 }
