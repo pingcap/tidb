@@ -436,14 +436,43 @@ class TenantSQLTests(unittest.TestCase):
 
     def test_process_wide_sources_are_refused_or_empty(self):
         for cursor in self.clients:
-            for sql in ("SELECT * FROM metrics_schema.up",
-                        "SELECT * FROM information_schema.cluster_log "
-                        "WHERE time > '2026-01-01 00:00:00' AND time < '2030-01-01 00:00:00'"):
-                with self.assertRaises(pymysql.err.MySQLError) as raised:
-                    cursor.execute(sql)
-                self.assertEqual(raised.exception.args[0], 1235, sql)
-            for table in ("client_errors_summary_global", "memory_usage_ops_history"):
-                self.assertEqual(self.scalar(cursor, f"SELECT COUNT(*) FROM information_schema.{table}"), 0)
+            with self.assertRaises(pymysql.err.MySQLError) as raised:
+                cursor.execute("SELECT * FROM metrics_schema.up")
+            self.assertEqual(raised.exception.args[0], 1235)
+
+    def test_client_errors_are_counted_per_tenant(self):
+        """Each tenant fails a different way; a flush clears its own only."""
+        failing = (("SELECT * FROM no_such_table", 1146), ("SELECT no_such_column FROM t", 1054))
+        numbers = "SELECT error_number, error_count FROM information_schema.client_errors_summary_global"
+        for cursor in self.clients:
+            cursor.execute("FLUSH CLIENT_ERRORS_SUMMARY")
+        for cursor, (sql, number) in zip(self.clients, failing):
+            with self.assertRaises(pymysql.err.MySQLError) as raised:
+                cursor.execute(sql)
+            self.assertEqual(raised.exception.args[0], number)
+        for cursor, (_, number) in zip(self.clients, failing):
+            cursor.execute(numbers)
+            self.assertEqual(dict(cursor.fetchall()), {number: 1})
+        self.clients[0].execute("FLUSH CLIENT_ERRORS_SUMMARY")
+        self.clients[0].execute(numbers)
+        self.assertEqual(self.clients[0].fetchall(), ())
+        self.clients[1].execute(numbers)
+        self.assertEqual(len(self.clients[1].fetchall()), 1)
+
+    def test_cluster_log_shows_the_tenants_own_records(self):
+        """Each tenant's DDL is in its own CLUSTER_LOG and not in the other's."""
+        marks = ["log_mark_" + uuid.uuid4().hex for _ in self.clients]
+        for cursor, mark in zip(self.clients, marks):
+            cursor.execute("CREATE TABLE %s (id INT)" % mark)
+        search = ("SELECT type, message FROM information_schema.cluster_log WHERE time > NOW() - INTERVAL 5 MINUTE "
+                  "AND time < NOW() + INTERVAL 1 MINUTE AND message LIKE %s")
+        for index, cursor in enumerate(self.clients):
+            cursor.execute(search, ("%" + marks[index] + "%",))
+            rows = cursor.fetchall()
+            self.assertTrue(rows, self.tenants[index])
+            self.assertEqual({kind for kind, _ in rows}, {"tidb"})
+            cursor.execute(search, ("%" + marks[1 - index] + "%",))
+            self.assertEqual([message for _, message in cursor.fetchall() if "CREATE TABLE" in message], [])
 
 
     def pd_get(self, path, body=None):

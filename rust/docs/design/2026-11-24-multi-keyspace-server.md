@@ -771,10 +771,10 @@ operator listener exists, Op means node config.
 | MV service, workload repository, runaway, RU writer, telemetry | RT | — | Isolated per domain. | `keyspace_runtime.rs` | — |
 | IMPORT INTO | TS + SYSTEM storage (DXF) | SQL | Isolated: import store per runtime, job table in the tenant's storage, tasks in SYSTEM under the keyspace's name. The data source brings its own credentials (§7). Refused (1235): sources on the server's disk or with the server's cloud identity, and `tidb_enable_dist_task = OFF`, whose tasks only this node could run. | `tidb-dxf-importinto/src/lib.rs`; `tidb-executor/src/tenant_storage.rs` | — |
 | BR, PLAN REPLAYER, external storage | P | — | Shared; refused in multi-keyspace mode. Each runtime open overwrites the BRIE node and the cluster ID (one PD cluster, so the same value). | `keyspace_runtime.rs`; `tidb-executor/src/admin.rs` | 3f |
-| INFORMATION_SCHEMA, PERFORMANCE_SCHEMA, SYS | RT + P | — | Isolated (§6.8): table definitions, catalog rows, processlist, `TIDB_TRX` and index usage are per runtime; the process-wide diagnostics are keyed by keyspace or filtered to the session's; `CLUSTER_*` tables read this node only; `ATTRIBUTES` lists the session keyspace's label rules. Refused (1235): `CLUSTER_LOG`, the profile tables. Empty: `CLIENT_ERRORS_SUMMARY_*`, `MEMORY_USAGE_OPS_HISTORY`. | `tidb-executor/src/memtable_reader.rs` (`ViewerState::keyspace`) | Rest: §6.8 |
+| INFORMATION_SCHEMA, PERFORMANCE_SCHEMA, SYS | RT + P | — | Isolated (§6.8): table definitions, catalog rows, processlist, `TIDB_TRX` and index usage are per runtime; the process-wide diagnostics are keyed by keyspace or filtered to the session's; `CLUSTER_*` tables read this node only; `ATTRIBUTES` lists the session keyspace's label rules. Refused (1235): the profile tables. | `tidb-executor/src/memtable_reader.rs` (`ViewerState::keyspace`) | Rest: §6.8 |
 | METRICS_SCHEMA | P | — | Refused (1235) in multi-keyspace mode, and with it the metric-backed summaries and inspections: `PROMETHEUS_STATE` belongs to the last-opened runtime, and metrics carry no keyspace label. | `tidb-executor/src/driver/physical_builder.rs` (metric scan) | Metrics labels (§5.5); not done in 3b |
 | Instance plan cache, stats, binding and schema caches | RT | Cfg (limits) | Isolated, but each runtime gets the full process quota, so memory grows with the number of tenants. | `tidb-session/src/domain/cluster_session_node/node_services.rs:37` | Phase 5 |
-| Statement summary v1 and v2 | P | — | v1 isolated: one process map keyed by keyspace, read for the session's keyspace; the evicted rollup (every keyspace's) reads as empty. Capacity is shared (noisy neighbour). v2 (persistent) is refused (1235): its records and files have no keyspace key. | `tidb-stmtsummary/src/statement_summary.rs` (`append_keyspace`); `tidb-executor/src/memtable_reader.rs` (`statement_summary_rows`) | v2: later |
+| Statement summary v1 and v2 | P | — | v1 isolated: one process map keyed by keyspace, read for the session's keyspace; the evicted rollup (every keyspace's) reads as empty. Capacity is shared (noisy neighbour). v2 (persistent) the same: its window is keyed by keyspace, its files' records name theirs, and memory and files are read for the session's keyspace. | `tidb-stmtsummary/src/statement_summary.rs` (`append_keyspace`), `v2/reader.rs` (`StmtChecker::is_own_keyspace`); `tidb-executor/src/memtable_reader.rs` (`statement_summary_rows`) | |
 | Slow log, `slow_query`, top-N slow | P | — | Isolated: one slow log; `slow_query` reads the entries whose `Keyspace_name` is the session's. `ADMIN SHOW SLOW` keeps one memory per keyspace. | `tidb-executor/src/slow_query.rs` (`SlowLogChecker::keyspace`); `tidb-domain/src/topn_slow_query.rs` | — |
 | Deadlock history, transaction summary, lock waits | P | — | Isolated: deadlocks carry the detecting store's keyspace and are read for the session's (capacity shared); each keyspace's process list records into its own fork of the transaction-summary recorder; `DATA_LOCK_WAITS` keeps the store's keyspace's waits (TiKV answers with every keyspace's). | `tidb-deadlockhistory/src/lib.rs` (`push_in_keyspace`); `tidb-txninfo/src/lib.rs` (`fork`); `tidb-kv/src/driver/tikv_store.rs` (`own_lock_waits`) | — |
 | Top SQL | P | — | Shared: the reporter binds one keyspace. Not readable through SQL; reports go to the collector. | `tidb-topsql/src/lib.rs:45` | Later (§6.8) |
@@ -1713,8 +1713,10 @@ single-keyspace node.
   keyspace's evicted statements, so `STATEMENTS_SUMMARY_EVICTED` and the
   rollup row read as empty. The capacity (`tidb_stmt_summary_max_stmt_count`)
   is shared: one tenant can evict another's (noisy neighbour, not a leak).
-- **Statement summary v2 (persistent):** refused (1235); its memory and files
-  have no keyspace key.
+- **Statement summary v2 (persistent):** the same as v1: the window is keyed
+  by keyspace, each record (in memory and in the files) names its keyspace,
+  and the current and history tables read the session's only. The files are
+  shared; an aggregate of evicted statements in them reads for nobody.
 - **Slow log:** one file, each entry with `Keyspace_name`; `slow_query` reads
   the session's keyspace's entries, so an entry with no keyspace reads for
   none (this also covers a session that points `tidb_slow_query_file`
@@ -1743,9 +1745,8 @@ single-keyspace node.
   another keyspace's user is refused, so a remote `KILL` into a
   multi-keyspace node does not work yet (3f, status port multiplexing).
 - **Refused (1235):** METRICS_SCHEMA (and the metric-backed summaries and
-  inspections), `CLUSTER_LOG` (the node's log holds every keyspace's records),
-  the `PERFORMANCE_SCHEMA` profile tables (the process's and the cluster's),
-  `FLUSH CLIENT_ERRORS_SUMMARY`.
+  inspections), the `PERFORMANCE_SCHEMA` profile tables (the process's and
+  the cluster's).
 - **Only the keyspace's regions:** PD has one region tree. Key ranges are
   encoded by the store's codec (Go `Store.GetCodec()`), so
   `TIKV_REGION_STATUS`, `TABLE_STORAGE_STATS`, `TIDB_HOT_REGIONS` and
@@ -1754,16 +1755,21 @@ single-keyspace node.
   outside the keyspace, whatever the filter (by store, by region ID), and
   cut one that crosses its bounds: region keys hold row data
   (`tidb-executor/src/region_keyspace.rs`).
-- **Empty:** `CLIENT_ERRORS_SUMMARY_GLOBAL`, `_BY_USER` and `_BY_HOST` (the
-  process's error counters), `MEMORY_USAGE_OPS_HISTORY` (the process's memory
-  kills, with other tenants' statements).
+- **Counted or filtered per keyspace:** `CLIENT_ERRORS_SUMMARY_GLOBAL`,
+  `_BY_USER` and `_BY_HOST` read, and `FLUSH CLIENT_ERRORS_SUMMARY` resets,
+  the counters of the session's keyspace; an error before the login is
+  routed belongs to none. `MEMORY_USAGE_OPS_HISTORY` lists the killed
+  statements of the keyspace's accounts. `CLUSTER_LOG` searches TiDB logs
+  only and returns the records that end with the tenant's `keyspaceName`
+  field (`tidb-executor/src/cluster_log_keyspace.rs`): TiKV and PD records,
+  and the server's own, name no keyspace.
 - **Left as they are:** `MEMORY_USAGE`, `CLUSTER_INFO`, `CLUSTER_CONFIG`,
   `CLUSTER_LOAD`, `CLUSTER_HARDWARE`, `CLUSTER_SYSTEMINFO`,
   `TIKV_STORE_STATUS`: infrastructure the tenants share, not another tenant's
   data (Starter hides them with SEM). `TIDB_INDEX_USAGE`, the processlist and
   `TIDB_TRX` are per domain.
 - **Deferred:** Top SQL (not SQL-readable; its reports name one keyspace),
-  metrics keyspace labels (§5.5), the v2 statement summary, peer requests
+  metrics keyspace labels (§5.5), peer requests
   that name their keyspace (3f), and the TiFlash system tables (not checked
   yet; with TiFlash, §6.2).
 

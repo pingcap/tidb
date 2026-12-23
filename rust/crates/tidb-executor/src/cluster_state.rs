@@ -193,8 +193,7 @@ impl ViewerState {
         let Some(extractor) = extractors.iter().find(|extractor| !extractor.skip_request) else {
             return Ok(Vec::new());
         };
-        // The node's one log holds every keyspace's records (design §6.8).
-        crate::multi_keyspace::refuse_on_multi_keyspace_node("CLUSTER_LOG")?;
+        let tenant = self.keyspace.as_deref().map(crate::cluster_log_keyspace::TenantRecords::of);
         if !self.process_scoped {
             return Err(DriverError::from(
                 tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
@@ -239,6 +238,12 @@ impl ViewerState {
                 .collect(),
             None => servers,
         };
+        let mut servers = servers;
+        let mut patterns = extractor.patterns.clone();
+        if let Some(tenant) = &tenant {
+            servers.retain(|server| crate::cluster_log_keyspace::TenantRecords::on_server(&server.server_type));
+            patterns.push(tenant.pattern());
+        }
         let request = tidb_proto::diagnosticspb::SearchLogRequest {
             start_time: extractor.start_time,
             end_time: extractor.end_time,
@@ -247,11 +252,14 @@ impl ViewerState {
                 .iter()
                 .map(|level| tidb_sysutil::parse_log_level(level) as i32)
                 .collect(),
-            patterns: extractor.patterns.clone(),
+            patterns,
             target: 0,
         };
         let mut warnings: Vec<String> = Vec::new();
-        let rows = client.search_log(&servers, &request, &mut warnings);
+        let mut rows = client.search_log(&servers, &request, &mut warnings);
+        if let Some(tenant) = &tenant {
+            tenant.keep(&mut rows);
+        }
         for warning in warnings {
             ctx.append_warning_parts(1105, &warning);
         }
@@ -530,11 +538,8 @@ impl ViewerState {
                 )?
             }
             "MEMORY_USAGE" => crate::memtable_reader::memory_usage_table_rows(),
-            // The process's memory kills, of any keyspace's sessions: none
-            // on a node serving several keyspaces (design §6.8).
-            "MEMORY_USAGE_OPS_HISTORY" if self.keyspace.is_some() => Vec::new(),
             "MEMORY_USAGE_OPS_HISTORY" => {
-                tidb_servermemorylimit::GLOBAL_MEMORY_OPS_HISTORY_MANAGER.get_rows()
+                crate::memtable_reader::memory_ops_history_rows(self.keyspace.as_deref())
             }
             "TIDB_INDEX_USAGE" => crate::infoschema_reader::set_data_from_index_usage(
                 catalog,

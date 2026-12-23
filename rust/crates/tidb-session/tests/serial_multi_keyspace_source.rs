@@ -1448,21 +1448,32 @@ fn a_tenant_reads_only_its_own_diagnostics() {
     // No keyspace-correct source: refused, or nothing.
     for sql in [
         "select * from metrics_schema.up",
-        "select * from information_schema.cluster_log where time > '2026-01-01 00:00:00' and time < '2027-01-01 00:00:00'",
-        "flush client_errors_summary",
         "select * from performance_schema.tidb_profile_cpu",
     ] {
         let (code, message) = refusal(&mut b, sql).unwrap_or_else(|| panic!("{sql} ran"));
         assert_eq!(code, 1235, "{sql}: {message}");
     }
-    for table in [
-        "client_errors_summary_global",
-        "client_errors_summary_by_user",
-        "client_errors_summary_by_host",
-        "memory_usage_ops_history",
-    ] {
-        assert!(row_text(b.run(&format!("select * from information_schema.{table}"))).is_empty(), "{table}");
+    // Client errors: each keyspace counts, reads and flushes its own.
+    use tidb_errno::infoschema::{increment_error_in, increment_warning_in};
+    let errors = |session: &mut Session, table: &str| {
+        row_text(session.run(&format!("select * from information_schema.client_errors_summary_{table}")))
+    };
+    for keyspace in ["ks_a", "ks_b"] {
+        tidb_errno::infoschema::flush_stats_in(keyspace);
     }
+    increment_error_in("ks_a", 1064, "ks_a.u", "h");
+    increment_error_in("ks_a", 1064, "ks_a.u", "h");
+    increment_warning_in("ks_b", 1146, "ks_b.u", "h");
+    let counts = |rows: Vec<Vec<String>>, first: usize| -> Vec<Vec<String>> {
+        rows.into_iter().map(|row| [first, first + 2, first + 3].map(|column| row[column].clone()).to_vec()).collect()
+    };
+    assert_eq!(counts(errors(&mut a, "global"), 0), [["1064", "2", "0"]]);
+    assert_eq!(counts(errors(&mut b, "global"), 0), [["1146", "0", "1"]]);
+    assert_eq!(counts(errors(&mut a, "by_host"), 1), [["1064", "2", "0"]]);
+    assert_eq!(errors(&mut b, "by_user")[0][0], "ks_b.u");
+    run(&mut a, "flush client_errors_summary");
+    assert!(errors(&mut a, "global").is_empty() && errors(&mut a, "by_user").is_empty());
+    assert_eq!(errors(&mut b, "global").len(), 1, "another keyspace's counters stay");
 }
 
 /// Each keyspace runtime keeps its own PD managers (Go's `InfoSyncer`,
