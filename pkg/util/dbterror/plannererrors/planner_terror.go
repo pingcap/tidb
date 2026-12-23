@@ -52,9 +52,10 @@ func IsMissingSchemaObject(err error) bool {
 }
 
 // IsStaleBindingError identifies build errors that can be skipped for stored
-// bindings after privilege checks. Dropping a unique key can invalidate GROUP BY.
+// bindings after privilege checks. Schema changes can invalidate GROUP BY
+// dependencies or change the number of columns in a SELECT * set operand.
 func IsStaleBindingError(err error) bool {
-	return IsMissingSchemaObject(err) || ErrFieldNotInGroupBy.Equal(err)
+	return IsMissingSchemaObject(err) || ErrFieldNotInGroupBy.Equal(err) || ErrWrongNumberOfColumnsInSelect.Equal(err)
 }
 
 // error definitions.

@@ -1061,7 +1061,7 @@ func queryPlanCost(sctx sessionctx.Context, stmt ast.StmtNode) (float64, error) 
 	return core.GetPlanCost(pp, property.RootTaskType, costusage.NewDefaultPlanCostOption())
 }
 
-func checkBindingPrivileges(sctx sessionctx.Context, stmt ast.StmtNode) error {
+func checkBindingPrivileges(sctx sessionctx.Context, stmt ast.StmtNode) (retErr error) {
 	ctx := context.Background()
 	nodeW := resolve.NewNodeW(stmt)
 	ret := &core.PreprocessorReturn{}
@@ -1071,7 +1071,32 @@ func checkBindingPrivileges(sctx sessionctx.Context, stmt ast.StmtNode) error {
 		core.WithPreprocessorReturn(ret), core.InitTxnContextProvider); err != nil {
 		return err
 	}
-	hintProcessor := hint.NewQBHintHandler(sctx.GetSessionVars().StmtCtx)
+	// SET_VAR can make an otherwise invisible index available to USE INDEX.
+	// This build has no executor to restore statement hints on the pooled session.
+	vars := sctx.GetSessionVars()
+	sc := vars.StmtCtx
+	originalHints := sc.StmtHints
+	defer func() { sc.StmtHints = originalHints }()
+	tableHints := hint.ExtractTableHintsFromStmtNode(stmt, sc)
+	stmtHints, _, warns := hint.ParseStmtHints(tableHints, setVarHintChecker,
+		hypoIndexChecker(ctx, ret.InfoSchema), vars.CurrentDB, byte(kv.ReplicaReadFollower))
+	sc.StmtHints = stmtHints
+	for _, warn := range warns {
+		sc.AppendWarning(warn)
+	}
+	for name, val := range stmtHints.SetVars {
+		old, err := vars.SetSystemVarWithOldStateAsRet(name, val)
+		if err != nil {
+			sc.AppendWarning(err)
+			continue
+		}
+		defer func() {
+			if err := vars.SetSystemVar(name, old); err != nil && retErr == nil {
+				retErr = err
+			}
+		}()
+	}
+	hintProcessor := hint.NewQBHintHandler(sc)
 	ast.Walk(stmt, hintProcessor)
 	builder := planBuilderPool.Get().(*core.PlanBuilder)
 	defer planBuilderPool.Put(builder.ResetForReuse())
@@ -1169,6 +1194,13 @@ func genBriefPlanWithSCtx(sctx sessionctx.Context, stmt ast.StmtNode) (planDiges
 	sctx.GetSessionVars().StmtCtx.IgnoreExplainIDSuffix = true // ignore operatorID to make the output simpler
 	plan := core.ExplainFlatPlanInRowFormat(flat, types.ExplainFormatBrief, false, nil)
 	hints := core.GenHintsFromFlatPlan(flat)
+	// The generated hint comment comes before the original one. Keep SET_VAR
+	// in the first comment so the generated plan can use the same indexes.
+	for _, h := range hint.ExtractTableHintsFromStmtNode(stmt, nil) {
+		if h.HintName.L == "set_var" {
+			hints = append(hints, h)
+		}
+	}
 
 	return digest.String(), hint.RestoreOptimizerHints(hints), plan, nil
 }

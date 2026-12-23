@@ -188,6 +188,9 @@ func TestCheckBindingPrivileges(t *testing.T) {
 }
 
 func TestExplainExploreBindings(t *testing.T) {
+	t.Run("SetVar", testExplainExploreSetVar)
+	t.Run("StaleSetOperation", testExplainExploreStaleSetOperation)
+	t.Run("LockAlias", testExplainExploreLockAlias)
 	t.Run("PrivilegeGuard", testExplainExplorePrivilegeGuard)
 	t.Run("InvalidHint", testExplainExploreInvalidHint)
 	t.Run("StaleBinding", testExplainExploreStaleBinding)
@@ -205,6 +208,84 @@ func TestExplainExploreBindings(t *testing.T) {
 	}
 	t.Run("WildcardMetadata", testExplainExploreWildcardMetadata)
 	t.Run("WildcardPrivileges", testExplainExploreWildcardPrivileges)
+}
+
+func testExplainExploreSetVar(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int, key i(a) invisible)")
+	const sql = "select /*+ set_var(tidb_opt_use_invisible_indexes=ON) */ * from t use index(i) where a=1"
+	tk.MustExec("create global binding using " + sql)
+	digest := tk.MustQuery("show global bindings").Rows()[0][9].(string)
+	require.Len(t, tk.MustQuery("explain explore '"+digest+"'").Rows(), 1)
+	rows := tk.MustQuery("explain explore " + sql).Rows()
+	require.Len(t, rows, 2)
+	require.Contains(t, rows[1][1], "tidb_opt_use_invisible_indexes")
+
+	// Check restoration before another statement can reset the session.
+	pooled := testkit.NewTestKit(t, store)
+	pooled.MustExec("use test")
+	pooled.MustExec("set tidb_opt_use_invisible_indexes=off")
+	check := func(query string) error {
+		t.Helper()
+		stmt, err := parser.New().ParseOneStmt(query, "", "")
+		require.NoError(t, err)
+		err = bindinfo.CheckBindingPrivileges(pooled.Session(), stmt)
+		require.False(t, pooled.Session().GetSessionVars().OptimizerUseInvisibleIndexes)
+		return err
+	}
+	require.NoError(t, check(sql))
+	err := check(sql + " and missing_col=1")
+	require.True(t, plannererrors.ErrUnknownColumn.Equal(err), "got %v", err)
+}
+
+func testExplainExploreStaleSetOperation(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t1 (a int, b int)")
+	tk.MustExec("create user 'view_owner'@'%'")
+	tk.MustExec("grant select on test.t1 to 'view_owner'@'%'")
+	tk.MustExec("create definer='view_owner'@'%' view v as select a,b from t1")
+	for _, sql := range []string{
+		"select * from t1 union all select * from t2",
+		"select * from t1 except select * from t2",
+		"select * from t1 intersect select * from t2 intersect select * from v",
+	} {
+		tk.MustExec("create table t2 like t1")
+		tk.MustExec("create global binding using " + sql)
+		digest := tk.MustQuery("show global bindings").Rows()[0][9].(string)
+		tk.MustExec("alter table t2 drop column b")
+		err := tk.QueryToErr("explain explore '" + sql + "'")
+		require.True(t, plannererrors.ErrWrongNumberOfColumnsInSelect.Equal(err), "got %v", err)
+		tk.MustQuery("explain explore '" + digest + "'").Check(testkit.Rows())
+		if strings.Contains(sql, "intersect") {
+			// A column count mismatch must not hide a later view definer error.
+			tk.MustExec("revoke select on test.t1 from 'view_owner'@'%'")
+			err = tk.QueryToErr("explain explore '" + digest + "'")
+			require.True(t, plannererrors.ErrViewInvalid.Equal(err), "got %v", err)
+		}
+		tk.MustExec("drop global binding for " + sql)
+		tk.MustExec("drop table t2")
+	}
+}
+
+func testExplainExploreLockAlias(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int, b int)")
+	tk.MustExec("create global binding using select x.b from t as x for update of x")
+	digest := tk.MustQuery("show global bindings").Rows()[0][9].(string)
+	tk.MustExec("create user 'reader'@'%'")
+	tk.MustExec("grant select, update on test.t to 'reader'@'%'")
+	reader := testkit.NewTestKit(t, store)
+	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "reader", Hostname: "%"}, nil, nil, nil))
+	explore := "explain explore '" + digest + "'"
+	require.Len(t, reader.MustQuery(explore).Rows(), 1)
+	tk.MustExec("alter table t drop column b")
+	reader.MustQuery(explore).Check(testkit.Rows())
 }
 
 func testExplainExploreInvalidHint(t *testing.T) {
@@ -580,6 +661,8 @@ func testExplainExploreWildcardPrivileges(t *testing.T) {
 		denied bool
 	}{
 		{"existing table", "select * from *.t, test.c", true},
+		{"locking alias", "select * from *.t as x for update of x", false},
+		{"locking alias with concrete table", "select * from *.t as c, test.c as x for update of c", true},
 		{"missing table", "select * from *.t, test.missing", true},
 		{"CTE shadows table", "with c as (select * from *.t) select * from C", false},
 		{"earlier CTE", "with c as (select * from *.t), d as (select * from c) select * from d", false},

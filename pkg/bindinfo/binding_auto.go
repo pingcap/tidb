@@ -194,6 +194,7 @@ func checkBindingTablePrivileges(sctx base.PlanContext, defaultDB string, stmt a
 // to visible CTEs without changing table collection for binding matching.
 type templateTableCollector struct {
 	tables       []*ast.TableName
+	lockTargets  []*ast.TableName
 	ctes         []string
 	scopeOffsets []int
 }
@@ -202,13 +203,19 @@ func (c *templateTableCollector) Enter(n ast.Node) bool {
 	switch node := n.(type) {
 	case *ast.SelectStmt, *ast.SetOprStmt, *ast.SetOprSelectList:
 		c.scopeOffsets = append(c.scopeOffsets, len(c.ctes))
+		if sel, ok := node.(*ast.SelectStmt); ok && sel.LockInfo != nil {
+			// OF targets refer to FROM entries, possibly by alias. Match the
+			// nodes by identity so a real table with the same name is still checked.
+			c.lockTargets = append(c.lockTargets, sel.LockInfo.Tables...)
+		}
 	case *ast.CommonTableExpression:
 		// Only recursive CTEs are visible inside their own definition.
 		if node.IsRecursive {
 			c.ctes = append(c.ctes, node.Name.L)
 		}
 	case *ast.TableName:
-		if node.Schema.L == "*" || (node.Schema.L == "" && slices.Contains(c.ctes, node.Name.L)) {
+		if node.Schema.L == "*" || slices.Contains(c.lockTargets, node) ||
+			(node.Schema.L == "" && slices.Contains(c.ctes, node.Name.L)) {
 			return true
 		}
 		c.tables = append(c.tables, node)

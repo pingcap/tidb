@@ -2503,6 +2503,9 @@ func (b *PlanBuilder) buildIntersect(ctx context.Context, selects []ast.Node) (b
 			}
 			rightPlan, err = b.buildSetOpr(ctx, &ast.SetOprStmt{SelectList: x, With: x.With, Limit: x.Limit, OrderBy: x.OrderBy})
 		}
+		if err == nil && staleErr == nil && rightPlan.Schema().Len() != leftPlan.Schema().Len() {
+			err = plannererrors.ErrWrongNumberOfColumnsInSelect.GenWithStackByArgs()
+		}
 		if err != nil {
 			if !b.shouldContinuePrivilegeCheck(err) {
 				return nil, nil, err
@@ -2515,9 +2518,6 @@ func (b *PlanBuilder) buildIntersect(ctx context.Context, selects []ast.Node) (b
 		// left plan to use for the semi-join.
 		if staleErr != nil {
 			continue
-		}
-		if rightPlan.Schema().Len() != leftPlan.Schema().Len() {
-			return nil, nil, plannererrors.ErrWrongNumberOfColumnsInSelect.GenWithStackByArgs()
 		}
 		leftPlan, err = b.buildSemiJoinForSetOperator(leftPlan, rightPlan, base.SemiJoin)
 		if err != nil {
@@ -6026,7 +6026,7 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName ast.CI
 			terror.ErrorNotEqual(err, plannererrors.ErrMixOfGroupFuncAndFields) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrViewNoExplain) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrNotSupportedYet) {
-			if plannererrors.IsMissingSchemaObject(err) {
+			if plannererrors.IsStaleBindingError(err) {
 				err = plannererrors.NewStaleViewError(dbName.O, tableInfo.Name.O)
 			} else {
 				err = plannererrors.ErrViewInvalid.GenWithStackByArgs(dbName.O, tableInfo.Name.O)
