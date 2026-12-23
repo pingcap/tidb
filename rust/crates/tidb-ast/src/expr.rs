@@ -1263,12 +1263,12 @@ fn restore_charset_name(out: &mut String, charset: &str, context: &RestoreContex
 }
 
 pub(crate) fn restore_keyword(out: &mut String, keyword: &str, context: &RestoreContext) {
+    let start = out.len();
+    out.push_str(keyword);
     if context.flags().has_keyword_uppercase() {
-        out.push_str(&keyword.to_ascii_uppercase());
+        out[start..].make_ascii_uppercase();
     } else if context.flags().has_keyword_lowercase() {
-        out.push_str(&identifier_to_lower(keyword));
-    } else {
-        out.push_str(keyword);
+        out[start..].make_ascii_lowercase();
     }
 }
 
