@@ -5908,8 +5908,28 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName ast.CI
 			return nil, err
 		}
 	}
+	if b.pendingSubqueryPrivDepth > 0 && !b.disableSubQueryPreprocessing {
+		// The pending mark indexes the enclosing visit slice. Verify its delta
+		// before swapping in the view-body slice so a nested pre-evaluation in
+		// the view body cannot run before enclosing FROM privileges are checked.
+		// Subquery pre-evaluation is disabled while expanding DEFINER view bodies
+		// (and PlanBuilderOptNoExecution), so no such check is needed there and
+		// the inner view references are verified against the definer later.
+		if err := b.checkSubQueryPrivilege(ctx, len(b.visitInfo)); err != nil {
+			return nil, err
+		}
+	}
 	originalVisitInfo := b.visitInfo
 	b.visitInfo = make([]visitInfo, 0)
+	if b.pendingSubqueryPrivDepth > 0 && !b.disableSubQueryPreprocessing {
+		// Rebase the pending mark to the new view-body slice, and restore the
+		// enclosing mark when the view expansion finishes.
+		oldPendingMark := b.pendingSubqueryPrivMark
+		b.pendingSubqueryPrivMark = 0
+		defer func() {
+			b.pendingSubqueryPrivMark = oldPendingMark
+		}()
+	}
 
 	// For the case that views appear in CTE queries,
 	// we need to save the CTEs after the views are established.

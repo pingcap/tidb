@@ -2860,6 +2860,10 @@ func TestSubqueryPreEvaluationDefinerView(t *testing.T) {
 	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_partial_bad TO 'definer_low'@'%'`)
 	rootTk.MustExec(`CREATE SQL SECURITY INVOKER VIEW definer_secret.v_inv AS SELECT (SELECT c FROM definer_secret.base WHERE id = 1) AS x`)
 	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_inv TO 'definer_low'@'%'`)
+	// An INVOKER view expanded inside a pre-evaluated subquery must still verify
+	// the view body's own table privileges before running a nested subquery.
+	rootTk.MustExec(`CREATE SQL SECURITY INVOKER VIEW definer_secret.v_inv_nested AS SELECT (SELECT SLEEP(3)) AS x FROM definer_secret.base`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_inv_nested TO 'definer_low'@'%'`)
 	// Nested DEFINER views: the inner view is verified against the outer definer,
 	// so the caller needs SELECT on the outer view only.
 	rootTk.MustExec(`CREATE VIEW definer_secret.inner_v AS SELECT (SELECT c FROM definer_secret.base WHERE id = 1) AS x`)
@@ -2924,6 +2928,13 @@ func TestSubqueryPreEvaluationDefinerView(t *testing.T) {
 	// privilege is reported as access denied, not as an invalid view.
 	err = tk.ExecToErr(`SELECT * FROM definer_secret.v_inv`)
 	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+
+	// The view body owns no privilege on base, so the nested SLEEP subquery must
+	// not be pre-evaluated before SELECT command denied is returned.
+	start = time.Now()
+	err = tk.ExecToErr(`SELECT (SELECT x FROM definer_secret.v_inv_nested) FROM definer_secret.allowed_base`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+	require.Less(t, time.Since(start), 1500*time.Millisecond, "nested subquery in INVOKER view should not run before privilege check")
 }
 
 func TestSubqueryPreEvaluationSEMSysVar(t *testing.T) {
