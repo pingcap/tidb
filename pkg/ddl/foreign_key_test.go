@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -628,14 +629,20 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 
 func TestAddForeignKeyParentDML(t *testing.T) {
 	store := testkit.CreateMockStore(t)
-	for _, mdl := range []bool{true, false} {
+	mdlModes := []bool{true}
+	if kerneltype.IsClassic() {
+		mdlModes = []bool{true, false}
+	}
+	for _, mdl := range mdlModes {
 		for _, msc := range []bool{false, true} {
 			t.Run("mdl="+strconv.FormatBool(mdl)+"/msc="+strconv.FormatBool(msc), func(t *testing.T) {
 				a := testkit.NewTestKit(t, store)
 				b := testkit.NewTestKit(t, store)
 				observer := testkit.NewTestKit(t, store)
-				a.MustExec("set global tidb_enable_metadata_lock=" + strconv.FormatBool(mdl))
-				defer a.MustExec("set global tidb_enable_metadata_lock=1")
+				if kerneltype.IsClassic() {
+					a.MustExec("set global tidb_enable_metadata_lock=" + strconv.FormatBool(mdl))
+					defer a.MustExec("set global tidb_enable_metadata_lock=1")
+				}
 				a.MustExec("use test")
 				b.MustExec("use test")
 				defer a.MustExec("drop table if exists c, p")

@@ -45,6 +45,7 @@ import (
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/stretchr/testify/require"
 	tikv "github.com/tikv/client-go/v2/tikv"
 	pdhttp "github.com/tikv/pd/client/http"
@@ -1320,15 +1321,15 @@ func TestAffinityCancelledDDLGroupCleanup(t *testing.T) {
 		})
 		err := s.tk.ExecToErr("create table child(a int, foreign key(a) references parent(a)) affinity='table'")
 		testfailpoint.Disable(t, beforeStep)
-		require.ErrorContains(t, err, "Cancelled DDL job")
+		require.NoError(t, err)
 		require.True(t, cancelled.Load())
-		require.NoError(t, <-cancelDone)
+		require.ErrorIs(t, <-cancelDone, dbterror.ErrCannotCancelDDLJob)
 		info := s.persisted(t, tableID.Load())
 		require.NotNil(t, info, "the first FK CREATE step has already persisted the table")
-		require.Equal(t, model.StateDeleteOnly, info.State)
+		require.Equal(t, model.StatePublic, info.State)
 		groups := s.groupsOf(t, info)
 		s.cli.requireEverCreated(t, groups)
-		requireAffinityGroupsWithLabelRules(t, s.cli, groups, true, "cancelled FK CREATE must keep groups used by persisted metadata")
+		requireAffinityGroupsWithLabelRules(t, s.cli, groups, true, "rejected cancellation of FK CREATE must keep groups used by persisted metadata")
 	})
 }
 
