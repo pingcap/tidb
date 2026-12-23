@@ -16,11 +16,10 @@
 //! keyspace (`rust/docs/design/2026-11-24-multi-keyspace-server.md`, §10
 //! phase 2, "unsupported operations are rejected").
 //!
-//! IMPORT INTO, its job statements, BR/BRIE and PLAN REPLAYER reach
-//! process-wide singletons that belong to whichever keyspace installed them
-//! last: the import store and the DXF task managers, the BRIE node and job
-//! queue, and the global external storage (phase 3f moves them into each
-//! keyspace runtime). Each statement checks here before it consults any of
+//! BR/BRIE and PLAN REPLAYER reach process-wide singletons that belong to
+//! whichever keyspace installed them last: the BRIE node and job queue, and
+//! the global external storage (phase 3f moves them into each keyspace
+//! runtime, as it did with IMPORT INTO's store and DXF task managers). Each statement checks here before it consults any of
 //! them. So do the DDL statements whose effect PD keeps by bare object IDs
 //! (TiFlash replicas, FLASHBACK CLUSTER's schedule limits) or that live in
 //! the AutoID service (`AUTO_ID_CACHE=1`), and the statements that read or

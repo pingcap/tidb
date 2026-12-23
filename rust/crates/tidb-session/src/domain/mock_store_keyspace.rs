@@ -6,6 +6,56 @@ use std::sync::Arc;
 
 use super::MockStoreDomain;
 
+/// A keyspace runtime of a multi-keyspace node over mock stores.
+pub struct MockTenant {
+    // Before the store: a runtime retires its services first.
+    _import_store: Option<tidb_vardef::runtime_slot::Bound<dyn tidb_dxf_importinto::ImportStore>>,
+    _managers: tidb_dxf_storage::KeyspaceManagers,
+    store: Arc<MockStoreDomain>,
+}
+
+impl std::ops::Deref for MockTenant {
+    type Target = Arc<MockStoreDomain>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.store
+    }
+}
+
+impl MockTenant {
+    /// Keyspace `keyspace` with its own scope (`VardefSnapshot`), its DXF
+    /// task managers over its own store and `system`'s, and
+    /// `import_store`.
+    ///
+    /// # Errors
+    ///
+    /// The store does not boot.
+    pub fn open(
+        keyspace: &str,
+        system: &Arc<MockStoreDomain>,
+        import_store: Option<Arc<dyn tidb_dxf_importinto::ImportStore>>,
+    ) -> Result<Self, String> {
+        let users = super::ConfiguredUserStore::parse("root\t%\tmysql_native_password\t\n")
+            .map_err(|error| format!("configured user store: {error:?}"))?
+            .with_global_vars(tidb_domain::global_sysvars::GlobalSysvars::new().with_keyspace_vardef());
+        let store = MockStoreDomain::create_for_keyspace_with(keyspace, users)?;
+        let manager = |of: &Arc<MockStoreDomain>| {
+            Arc::new(tidb_dxf_storage::TaskManager::new(of.stack.factory.dxf_session_pool()))
+        };
+        let scope = store.stack.factory.vardef();
+        let managers = tidb_dxf_storage::KeyspaceManagers::bind(scope.clone(), manager(&store), manager(system))
+            .map_err(|error| error.to_string())?;
+        let import_store = import_store.map(|own| tidb_dxf_importinto::bind_import_store(scope, own)).transpose()?;
+        Ok(Self { _import_store: import_store, _managers: managers, store })
+    }
+
+    /// The scope this keyspace's statements enter.
+    #[must_use]
+    pub fn scope(&self) -> Arc<tidb_vardef::VardefSnapshot> {
+        self.store.stack.factory.vardef()
+    }
+}
+
 impl MockStoreDomain {
     /// Go `dom.InfoSyncer()`: the PD managers this store's sessions and DDL
     /// use (design §6.2), which a test replaces with its own.

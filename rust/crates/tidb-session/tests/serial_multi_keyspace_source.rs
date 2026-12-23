@@ -282,16 +282,13 @@ fn refusal(session: &mut Session, sql: &str) -> Option<(u16, String)> {
     })
 }
 
-/// A multi-keyspace node refuses IMPORT INTO, its job statements, BR (and
-/// its job listings) and PLAN REPLAYER with `ER_NOT_SUPPORTED_YET` (1235) before they reach the
-/// process-wide import store, DXF task managers, BRIE node or external
-/// storage (design §10 phase 2, until phase 3f moves them into each keyspace
-/// runtime). The counting import store and the BRIE queue see no access,
-/// and no statement reports the missing task manager it would have consulted. A
-/// single-keyspace node runs the same statements as before: they reach the
-/// import store and the task manager.
+/// A multi-keyspace node refuses BR (and its job listings) and PLAN
+/// REPLAYER with `ER_NOT_SUPPORTED_YET` (1235) before they reach the
+/// process-wide BRIE node or external storage (design §10 phase 2, until
+/// phase 3f moves them into each keyspace runtime): the BRIE queue sees no
+/// access. A single-keyspace node runs the same statements as before.
 #[test]
-fn a_multi_keyspace_node_refuses_import_br_and_plan_replayer() {
+fn a_multi_keyspace_node_refuses_br_and_plan_replayer() {
     if !tidb_config_kerneltype::is_next_gen() {
         // Multi-keyspace serving is nextgen only (a classic store names no
         // keyspace for the session to act for).
@@ -302,16 +299,7 @@ fn a_multi_keyspace_node_refuses_import_br_and_plan_replayer() {
     let mut session = store.new_session().unwrap();
     session.run("use test").unwrap();
     session.run("create table t (a int)").unwrap();
-    let import_store = std::sync::Arc::new(tidb_dxf_importinto::counting_store::CountingImportStore::default());
-    tidb_dxf_importinto::set_import_store(Some(import_store.clone()));
-    tidb_dxf_storage::set_task_manager(None);
-
     let statements = [
-        "import into t from 's3://bucket/data.csv'",
-        "import into t from select a from t",
-        "show import jobs",
-        "show import job 1",
-        "cancel import job 1",
         "backup database * to 'local:///tmp/br-multi-keyspace'",
         "restore database * from 'local:///tmp/br-multi-keyspace'",
         "show backups",
@@ -329,22 +317,76 @@ fn a_multi_keyspace_node_refuses_import_br_and_plan_replayer() {
         assert_eq!(code, 1235, "{sql}: {message}");
         assert!(message.ends_with("on a multi-keyspace node'"), "{sql}: {message}");
     }
-    assert_eq!(import_store.calls(), 0);
     assert_eq!(brie_queue.accesses(), brie_accesses);
 
-    // A single-keyspace node goes on to the task manager and the import store.
     tidb_keyspace::set_multi_keyspace_mode(false);
     for sql in statements {
         if let Some((_, message)) = refusal(&mut session, sql) {
             assert!(!message.contains("multi-keyspace"), "{sql}: {message}");
         }
     }
-    assert_eq!(
-        refusal(&mut session, "show import jobs").map(|(_, message)| message).as_deref(),
-        Some("task manager is not initialized")
-    );
-    assert!(import_store.calls() > 0);
     assert!(brie_queue.accesses() > brie_accesses);
+}
+
+/// Two keyspaces of one node with import jobs of the same ID (design §6.10):
+/// each lists and cancels its own, and its IMPORT INTO reaches its own import
+/// store, whichever keyspace opened last. An import that only this node could
+/// run is refused before it makes a job, for DXF runs in SYSTEM alone.
+#[test]
+fn two_keyspaces_keep_their_own_import_jobs() {
+    use std::sync::Arc;
+    use tidb_dxf_importinto::counting_store::CountingImportStore;
+    use tidb_session::domain::mock_store::MockTenant;
+    if !tidb_config_kerneltype::is_next_gen() {
+        // Multi-keyspace serving is nextgen only.
+        return;
+    }
+    let _modes = ProcessModes::set("ks_a", tidb_config_deploymode::get(), false);
+    let system = MockStoreDomain::create_for_keyspace(tidb_keyspace::SYSTEM).unwrap();
+    let stores = [Arc::new(CountingImportStore::default()), Arc::new(CountingImportStore::default())];
+    let a = MockTenant::open("ks_a", &system, Some(stores[0].clone())).unwrap();
+    let b = MockTenant::open("ks_b", &system, Some(stores[1].clone())).unwrap();
+    // The process's own, which no tenant's statement may use.
+    tidb_dxf_storage::set_task_manager(None);
+    let process_store = Arc::new(CountingImportStore::default());
+    tidb_dxf_importinto::set_import_store(Some(process_store.clone()));
+    tidb_keyspace::set_multi_keyspace_mode(true);
+
+    let mut sessions = [a.new_session().unwrap(), b.new_session().unwrap()];
+    for (session, table) in sessions.iter_mut().zip(["of_a", "of_b"]) {
+        session.run("create table test.t (a int)").unwrap();
+        session
+            .run(&format!(
+                "insert into mysql.tidb_import_jobs \
+                 (id, table_schema, table_name, table_id, created_by, parameters, source_file_size, status, step) \
+                 values (1, 'test', '{table}', 1, 'root@%', '{{}}', 0, 'pending', '')"
+            ))
+            .unwrap();
+    }
+    let jobs = |session: &mut Session| -> Vec<(String, String)> {
+        row_text(session.run("show import jobs")).into_iter().map(|row| (row[3].clone(), row[6].clone())).collect()
+    };
+    let [of_a, of_b] = &mut sessions;
+    assert_eq!(jobs(of_a), [("`test`.`of_a`".to_owned(), "pending".to_owned())]);
+    assert_eq!(jobs(of_b), [("`test`.`of_b`".to_owned(), "pending".to_owned())]);
+    of_a.run("cancel import job 1").unwrap();
+    assert_eq!(jobs(of_a), [("`test`.`of_a`".to_owned(), "cancelled".to_owned())]);
+    assert_eq!(jobs(of_b), [("`test`.`of_b`".to_owned(), "pending".to_owned())]);
+
+    for (session, own, other) in [(of_a, 0, 1), (of_b, 1, 0)] {
+        let before = (stores[own].calls(), stores[other].calls());
+        let (_, message) = refusal(session, "import into test.t from 'noop:///data.csv'").unwrap();
+        assert!(!message.contains("multi-keyspace"), "{message}");
+        assert!(stores[own].calls() > before.0, "{message}");
+        assert_eq!(stores[other].calls(), before.1);
+        for source in ["/tmp/data.csv", "s3://bucket/data.csv"] {
+            let (code, message) = refusal(session, &format!("import into test.t from '{source}'")).unwrap();
+            assert_eq!(code, 1235, "{message}");
+        }
+        assert_eq!(jobs(session).len(), 1, "the refused import made a job");
+    }
+    assert_eq!(process_store.calls(), 0);
+    tidb_keyspace::set_multi_keyspace_mode(false);
     tidb_dxf_importinto::set_import_store(None);
 }
 
@@ -1154,13 +1196,11 @@ fn two_keyspaces_run_ddl_with_colliding_ids_at_once() {
     }
     let _modes = ProcessModes::set("ks_a", tidb_config_deploymode::get(), false);
     // A reorganizing DDL job sizes itself from the DXF nodes and tune
-    // factors in SYSTEM's storage, which a mock keyspace store cannot reach
-    // by itself: SYSTEM's store installs the process's DXF task manager.
-    let _system = MockStoreDomain::create_for_keyspace(tidb_keyspace::SYSTEM).unwrap();
-    let stores = [
-        ("a", 3, MockStoreDomain::create_for_keyspace("ks_a").unwrap()),
-        ("b", 5, MockStoreDomain::create_for_keyspace("ks_b").unwrap()),
-    ];
+    // factors in SYSTEM's storage, which it reaches through its keyspace's
+    // DXF task managers.
+    let system = MockStoreDomain::create_for_keyspace(tidb_keyspace::SYSTEM).unwrap();
+    let open = |keyspace| tidb_session::domain::mock_store::MockTenant::open(keyspace, &system, None).unwrap();
+    let stores = [("a", 3, open("ks_a")), ("b", 5, open("ks_b"))];
     let table_id = |session: &mut Session| physical_id(session, "t", None);
     let mut ids = Vec::new();
     for (_, rows, store) in &stores {

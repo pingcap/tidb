@@ -75,6 +75,7 @@ mod statement_ru_reporting;
 mod statement_ru_result;
 mod runtime_stats_groups;
 pub mod table_privilege;
+pub mod tenant_storage;
 pub mod compiler;
 pub mod blacklist;
 pub mod index_advisor;
