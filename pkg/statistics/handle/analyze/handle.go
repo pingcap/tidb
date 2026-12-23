@@ -15,8 +15,16 @@
 package analyze
 
 import (
+	"context"
+
+	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/statistics"
+	"github.com/pingcap/tidb/pkg/statistics/handle/autoanalyze"
+	"github.com/pingcap/tidb/pkg/statistics/handle/globalstats"
+	"github.com/pingcap/tidb/pkg/statistics/handle/lockstats"
+	"github.com/pingcap/tidb/pkg/statistics/handle/storage"
 	"github.com/pingcap/tidb/pkg/statistics/handle/types"
+	"github.com/pingcap/tidb/pkg/statistics/handle/usage"
 	"github.com/pingcap/tidb/pkg/statistics/handle/util"
 )
 
@@ -34,6 +42,26 @@ type Handle struct {
 	types.PredicateColumnsGetter
 	types.AnalyzeJobRecorder
 	types.GlobalStatsMerger
+}
+
+// NewHandleWithoutCache creates the stats handle of ANALYZE for a session that has no stats cache,
+// such as a session without a domain. It does not load the new stats into a cache, so a node that
+// needs them at once must load them.
+func NewHandleWithoutCache(pool util.SessionPool, goroutines util.GoroutinePool, lease util.LeaseGetter) *Handle {
+	stats := storage.NewAnalyzeStorage(pool, lease)
+	return &Handle{
+		GoroutinePool:            goroutines,
+		SessionPool:              pool,
+		PhysicalTableStatsGetter: stats,
+		AnalyzeVersionChecker:    stats,
+		StatsCacheLoader:         noStatsCache{},
+		StatsMetaReader:          stats,
+		AnalyzeResultSaver:       stats,
+		LockedTablesGetter:       lockstats.NewLocker(pool),
+		PredicateColumnsGetter:   usage.NewPredicateColumnsGetter(pool),
+		AnalyzeJobRecorder:       autoanalyze.NewAnalyzeJobRecorder(pool),
+		GlobalStatsMerger:        globalstats.NewMerger(pool, util.NewTableInfoGetter(), stats),
+	}
 }
 
 // NewTableStatsVersionChecker returns a version checker that reads the cached stats from getter.
@@ -56,4 +84,12 @@ func (c tableStatsVersionChecker) AnalyzeVersionMatches(physicalIDs types.Physic
 		}
 	}
 	return true, nil
+}
+
+// noStatsCache is the StatsCacheLoader of NewHandleWithoutCache. It loads nothing.
+type noStatsCache struct{}
+
+// Update implements types.StatsCacheLoader.
+func (noStatsCache) Update(context.Context, infoschema.InfoSchema, ...int64) error {
+	return nil
 }

@@ -762,7 +762,8 @@ func (b *PlanBuilder) Build(ctx context.Context, node *resolve.NodeW) (p base.Pl
 		*ast.GrantStmt, *ast.DropUserStmt, *ast.AlterUserStmt, *ast.AlterRangeStmt, *ast.RevokeStmt, *ast.KillStmt, *ast.DropStatsStmt,
 		*ast.GrantRoleStmt, *ast.RevokeRoleStmt, *ast.SetRoleStmt, *ast.SetDefaultRoleStmt, *ast.ShutdownStmt,
 		*ast.RenameUserStmt, *ast.NonTransactionalDMLStmt, *ast.SetSessionStatesStmt, *ast.SetResourceGroupStmt, *ast.CancelDistributionJobStmt,
-		*ast.ImportIntoActionStmt, *ast.CalibrateResourceStmt, *ast.AddQueryWatchStmt, *ast.DropQueryWatchStmt, *ast.DropProcedureStmt:
+		*ast.ImportIntoActionStmt, *ast.CalibrateResourceStmt, *ast.AddQueryWatchStmt, *ast.DropQueryWatchStmt, *ast.DropProcedureStmt,
+		*ast.RepairAffinityTableGroupStmt:
 		return b.buildSimple(ctx, node.Node.(ast.StmtNode))
 	case ast.DDLNode:
 		if b.ctx.IsCrossKS() {
@@ -3260,7 +3261,8 @@ var analyzeOptionLimit = map[ast.AnalyzeOptionType]uint64{
 	ast.AnalyzeOptNDVRate:       math.Float64bits(1),
 }
 
-// analyzeSettings is a snapshot of the global defaults for one ANALYZE.
+// analyzeSettings is a snapshot of the keyspace defaults for one ANALYZE.
+// A service node can analyze several keyspaces with different settings at once.
 // TopN reduced from 500 to 100 due to concerns over large number of TopN values collected for customers with many tables.
 // 100 is more inline with other databases. 100-256 is also common for NumBuckets with other databases.
 type analyzeSettings struct {
@@ -3271,15 +3273,36 @@ type analyzeSettings struct {
 	persistOptions      bool
 }
 
-func loadAnalyzeSettings() analyzeSettings {
-	settings := analyzeSettings{
-		defaultNumBuckets:   vardef.AnalyzeDefaultNumBuckets.Load(),
-		defaultNumTopN:      vardef.AnalyzeDefaultNumTopN.Load(),
-		sampledNDVThreshold: vardef.AnalyzeSampledNDVThreshold.Load(),
-		persistOptions:      vardef.PersistAnalyzeOptions.Load(),
+func loadAnalyzeSettings(globalVars variable.GlobalVarAccessor) (analyzeSettings, error) {
+	values := make(map[string]string)
+	for _, name := range []string{
+		vardef.TiDBAnalyzeDefaultNumBuckets, vardef.TiDBAnalyzeDefaultNumTopN,
+		vardef.TiDBAnalyzeColumnOptions, vardef.TiDBAnalyzeSampledNDVThreshold, vardef.TiDBPersistAnalyzeOptions,
+	} {
+		val, err := globalVars.GetGlobalSysVar(name)
+		if err != nil {
+			return analyzeSettings{}, err
+		}
+		values[name] = val
 	}
-	columnOptions := vardef.AnalyzeColumnOptions.Load()
-	switch columnOptions {
+	var settings analyzeSettings
+	var err error
+	settings.defaultNumBuckets, err = strconv.ParseUint(values[vardef.TiDBAnalyzeDefaultNumBuckets], 10, 64)
+	if err != nil {
+		return analyzeSettings{}, errors.Trace(err)
+	}
+	settings.defaultNumTopN, err = strconv.ParseUint(values[vardef.TiDBAnalyzeDefaultNumTopN], 10, 64)
+	if err != nil {
+		return analyzeSettings{}, errors.Trace(err)
+	}
+	settings.sampledNDVThreshold, err = strconv.ParseInt(values[vardef.TiDBAnalyzeSampledNDVThreshold], 10, 64)
+	if err != nil {
+		return analyzeSettings{}, errors.Trace(err)
+	}
+	settings.persistOptions = variable.TiDBOptOn(values[vardef.TiDBPersistAnalyzeOptions])
+	// SET GLOBAL accepts mixed case and stores the original spelling in mysql.global_variables.
+	columnOptions := values[vardef.TiDBAnalyzeColumnOptions]
+	switch strings.ToUpper(columnOptions) {
 	case ast.PredicateColumns.String():
 		settings.defaultColumnChoice = ast.PredicateColumns
 	case ast.AllColumns.String():
@@ -3289,7 +3312,7 @@ func loadAnalyzeSettings() analyzeSettings {
 		statslogutil.StatsLogger().Warn("Unknown default column choice, analyze all columns", zap.String("choice", columnOptions))
 		settings.defaultColumnChoice = ast.AllColumns
 	}
-	return settings
+	return settings, nil
 }
 
 // resolve applies defaults only after merging the explicit and saved options.
@@ -3413,7 +3436,10 @@ func (b *PlanBuilder) buildAnalyze(as *ast.AnalyzeTableStmt) (base.Plan, error) 
 	if err != nil {
 		return nil, err
 	}
-	settings := loadAnalyzeSettings()
+	settings, err := loadAnalyzeSettings(b.ctx.GetSessionVars().GlobalVarsAccessor)
+	if err != nil {
+		return nil, err
+	}
 	if bits, explicit := stmtOpts[ast.AnalyzeOptNDVRate]; explicit && math.Float64frombits(bits) < 1 && settings.sampledNDVThreshold == 0 {
 		return nil, errors.Errorf("sampled NDV is disabled because %s is 0", vardef.TiDBAnalyzeSampledNDVThreshold)
 	}
@@ -3768,6 +3794,13 @@ func (b *PlanBuilder) buildShow(ctx context.Context, show *ast.ShowStmt) (base.P
 	buildPattern := true
 
 	switch show.Tp {
+	// TODO: replace these three cases when the affinity table group SHOW statements are implemented.
+	case ast.ShowAffinityTableGroups:
+		return nil, plannererrors.ErrNotSupportedYet.GenWithStackByArgs("SHOW AFFINITY TABLE GROUPS")
+	case ast.ShowAffinityTableGroupStatus:
+		return nil, plannererrors.ErrNotSupportedYet.GenWithStackByArgs("SHOW AFFINITY TABLE GROUP STATUS")
+	case ast.ShowCreateAffinityTableGroup:
+		return nil, plannererrors.ErrNotSupportedYet.GenWithStackByArgs("SHOW CREATE AFFINITY TABLE GROUP")
 	case ast.ShowDatabases, ast.ShowVariables, ast.ShowTables, ast.ShowMaterializedViews, ast.ShowMaterializedViewLogs, ast.ShowColumns, ast.ShowTableStatus, ast.ShowCollation, ast.ShowAffinity:
 		if (show.Tp == ast.ShowTables || show.Tp == ast.ShowTableStatus || show.Tp == ast.ShowMaterializedViews || show.Tp == ast.ShowMaterializedViewLogs) && p.DBName == "" {
 			return nil, plannererrors.ErrNoDB
@@ -4141,6 +4174,9 @@ func (b *PlanBuilder) buildSimple(ctx context.Context, node ast.StmtNode) (base.
 			return nil, err
 		}
 		b.ctx.GetSessionVars().StmtCtx.AppendNote(err)
+	// TODO: replace this case when ADMIN REPAIR AFFINITY TABLE GROUP is implemented as a synchronous admin command.
+	case *ast.RepairAffinityTableGroupStmt:
+		return nil, plannererrors.ErrNotSupportedYet.GenWithStackByArgs("ADMIN REPAIR AFFINITY TABLE GROUP")
 	}
 	return p, nil
 }
@@ -5097,14 +5133,23 @@ func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStm
 	)
 
 	if ld.Select == nil {
-		u, err := url.Parse(ld.Path)
+		u, err := objstore.ParseRawURL(ld.Path)
 		if err != nil {
-			return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(importdef.ImportIntoDataSource, err.Error())
+			return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(importdef.ImportIntoDataSource, "invalid storage URL")
 		}
 		importFromServer = objstore.IsLocal(u)
 		if semv1.IsEnabled() {
 			if importFromServer {
 				return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("IMPORT INTO from server disk")
+			}
+		}
+		if !importFromServer {
+			allowed, err := sem.IsAllowedCloudStorageEndpoint(u)
+			if err != nil {
+				return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(importdef.ImportIntoDataSource, "invalid storage URL query")
+			}
+			if !allowed {
+				return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("IMPORT INTO with a storage endpoint outside the allowed domains")
 			}
 		}
 		// A NextGen cluster might be shared by multiple tenants that use the
@@ -6140,6 +6185,11 @@ func (b *PlanBuilder) buildDDL(ctx context.Context, node ast.DDLNode) (base.Plan
 		}
 	case *ast.OptimizeTableStmt:
 		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("OPTIMIZE TABLE is not supported")
+	// TODO: replace these two cases when the affinity table group DDL is implemented.
+	case *ast.CreateAffinityTableGroupStmt:
+		return nil, plannererrors.ErrNotSupportedYet.GenWithStackByArgs("CREATE AFFINITY TABLE GROUP")
+	case *ast.DropAffinityTableGroupStmt:
+		return nil, plannererrors.ErrNotSupportedYet.GenWithStackByArgs("DROP AFFINITY TABLE GROUP")
 	}
 	p := &DDL{Statement: node}
 	return p, nil
