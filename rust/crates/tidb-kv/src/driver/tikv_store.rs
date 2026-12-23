@@ -202,12 +202,9 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
             // The client's synchronous scopes (Go's ctx values) live on the
             // goroutine that carries the call, not on the worker's thread.
             tidb_goruntime::goroutine_local! {
-                static CLIENT_SCOPES: std::cell::RefCell<Option<Box<dyn std::any::Any>>> =
-                    std::cell::RefCell::new(None);
+                static CLIENT_SCOPES: tikv_client::go::ScopeCells = tikv_client::go::ScopeCells::default();
             }
-            tikv_client::go::set_goroutine_local_slot(tikv_client::go::GoroutineLocalSlot {
-                with: |f| CLIENT_SCOPES.with(|slot| f(&mut slot.borrow_mut())),
-            });
+            tikv_client::go::set_goroutine_scopes(|| CLIENT_SCOPES.with(std::ptr::from_ref));
             tidb_grpc_transport::install();
             // Batch requests from the same SQL worker together. The pool
             // is local to the caller, while all sockets share one poller.

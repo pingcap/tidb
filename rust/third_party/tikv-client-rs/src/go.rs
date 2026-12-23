@@ -79,22 +79,25 @@ fn task_runtime() -> &'static tokio::runtime::Handle {
     })
 }
 
-/// The embedder's per-goroutine slot for the client's synchronous scopes:
+/// How many context values the client keeps ([`TaskLocal`]).
+const SCOPES: usize = 12;
+
+/// One goroutine's (or thread's) values of the client's synchronous scopes:
 /// Go's `ctx` values travel with the call on its goroutine, so a value the
 /// synchronous client-go stack installs must stay the goroutine's while it
 /// parks, never become visible to the worker's other goroutines (as a
-/// thread-local would). Outside a goroutine the slot is the thread's.
-#[derive(Clone, Copy)]
-pub struct GoroutineLocalSlot {
-    /// Runs the closure on the calling goroutine's slot (initially `None`).
-    pub with: fn(&mut dyn FnMut(&mut Option<Box<dyn std::any::Any>>)),
-}
+/// thread-local would). Each value is boxed at its first scope and stays in
+/// place for the goroutine's life.
+#[derive(Default)]
+pub struct ScopeCells([std::cell::OnceCell<Box<dyn std::any::Any>>; SCOPES]);
 
-static GOROUTINE_LOCAL: OnceLock<GoroutineLocalSlot> = OnceLock::new();
+static GOROUTINE_SCOPES: OnceLock<fn() -> *const ScopeCells> = OnceLock::new();
 
-/// Installs the process's [`GoroutineLocalSlot`]; the first installation wins.
-pub fn set_goroutine_local_slot(slot: GoroutineLocalSlot) {
-    let _ = GOROUTINE_LOCAL.set(slot);
+/// Installs the embedder's storage: `cells` returns the calling goroutine's
+/// own [`ScopeCells`] (outside a goroutine, the thread's), which stay in
+/// place until it ends. The first installation wins.
+pub fn set_goroutine_scopes(cells: fn() -> *const ScopeCells) {
+    let _ = GOROUTINE_SCOPES.set(cells);
 }
 
 /// Go `context.WithDeadline` around synchronous RPCs: every send `run` makes
@@ -137,7 +140,7 @@ async fn until(deadline: Option<std::time::Instant>) {
 /// Go's `ctx` values as the client keeps them (its trace context, its
 /// cancellations, its span scopes): `tokio::task_local!`'s API, with the
 /// value stored where the code runs, on the calling goroutine
-/// ([`GoroutineLocalSlot`]) or else on the thread. A tokio task-local lives
+/// ([`ScopeCells`]) or else on the thread. A tokio task-local lives
 /// in a thread-local for the length of a poll or a `sync_scope`; a
 /// goroutine that parks inside one (the synchronous client-go stack under a
 /// scoped future) left its value to the next goroutine the worker ran, and
@@ -158,13 +161,8 @@ pub(crate) struct AccessError;
 
 static NEXT_TASK_LOCAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The client's [`TaskLocal`] cells of one goroutine (or thread), each boxed
-/// so it stays in place for the goroutine's life.
-#[derive(Default)]
-struct TaskLocalCells(Vec<Option<Box<dyn std::any::Any>>>);
-
 std::thread_local! {
-    static THREAD_CELLS: std::cell::RefCell<TaskLocalCells> = std::cell::RefCell::new(TaskLocalCells::default());
+    static THREAD_SCOPES: ScopeCells = ScopeCells::default();
 }
 
 impl<T: 'static> TaskLocal<T> {
@@ -172,64 +170,37 @@ impl<T: 'static> TaskLocal<T> {
         Self { index: OnceLock::new(), scoped: std::sync::atomic::AtomicBool::new(false), _value: std::marker::PhantomData }
     }
 
-    /// The calling goroutine's (else thread's) cell of this value, boxed in
-    /// its cells, which only grow and live as long as it does: valid for
+    /// The calling goroutine's (else thread's) cell of this value: valid for
     /// the caller's call on that goroutine, also across a park (a goroutine
     /// keeps its cells). With `create` false a goroutine that never set the
     /// value gets null and allocates nothing (a read). Not inlined: the
     /// lookup stays out of its callers' frames.
     #[inline(never)]
     fn cell(&'static self, create: bool) -> *const std::cell::RefCell<Option<T>> {
-        let index = *self
-            .index
-            .get_or_init(|| NEXT_TASK_LOCAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        let mut cell: *const std::cell::RefCell<Option<T>> = std::ptr::null();
-        let mut find = |cells: &mut TaskLocalCells| {
-            if cells.0.len() <= index {
-                if !create {
-                    return;
-                }
-                // Room for every task-local at once: a goroutine's first
-                // scope sizes the table for the ones after it.
-                let locals = NEXT_TASK_LOCAL.load(std::sync::atomic::Ordering::Relaxed).max(index + 1);
-                cells.0.resize_with(locals, || None);
-            }
-            let boxed = match &mut cells.0[index] {
-                Some(boxed) => boxed,
-                slot @ None if create => {
-                    self.scoped.store(true, std::sync::atomic::Ordering::Relaxed);
-                    slot.insert(Box::new(std::cell::RefCell::new(None::<T>)))
-                }
-                None => return,
-            };
-            // Index `index` belongs to this `TaskLocal<T>` alone, so the
-            // cell is a `RefCell<Option<T>>`: no `type_id` call per lookup.
-            debug_assert!(boxed.is::<std::cell::RefCell<Option<T>>>(), "a task-local's cell holds its type");
-            // SAFETY: the cell at `index` was boxed by this `TaskLocal<T>`
-            // as `RefCell<Option<T>>` (the debug assertion checks it).
-            cell = unsafe { &*(&**boxed as *const dyn std::any::Any).cast::<std::cell::RefCell<Option<T>>>() };
+        let index = *self.index.get_or_init(|| {
+            let index = NEXT_TASK_LOCAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            assert!(index < SCOPES, "raise `SCOPES` for a new task-local");
+            index
+        });
+        let cells = match GOROUTINE_SCOPES.get() {
+            Some(cells) => cells(),
+            None => THREAD_SCOPES.with(std::ptr::from_ref),
         };
-        match GOROUTINE_LOCAL.get() {
-            Some(slot) => (slot.with)(&mut |boxed| match boxed {
-                Some(cells) => {
-                    // The slot holds only the client's cells (it is the
-                    // client's alone): no `type_id` call per lookup.
-                    debug_assert!(cells.is::<TaskLocalCells>(), "the client's goroutine slot holds its task-locals");
-                    // SAFETY: only this function fills the slot, with a
-                    // `TaskLocalCells` (the debug assertion checks it).
-                    find(unsafe { &mut *(&mut **cells as *mut dyn std::any::Any).cast::<TaskLocalCells>() })
-                }
-                None if create => find(
-                    boxed
-                        .insert(Box::new(TaskLocalCells::default()))
-                        .downcast_mut::<TaskLocalCells>()
-                        .expect("the client's goroutine slot holds its task-locals"),
-                ),
-                None => {}
-            }),
-            None => THREAD_CELLS.with(|cells| find(&mut cells.borrow_mut())),
-        }
-        cell
+        // SAFETY: the calling goroutine's (or thread's) cells stay in place
+        // until it ends, which this call precedes.
+        let cell = unsafe { &(&(*cells).0)[index] };
+        let boxed = match cell.get() {
+            Some(boxed) => boxed,
+            None if create => {
+                self.scoped.store(true, std::sync::atomic::Ordering::Relaxed);
+                cell.get_or_init(|| Box::new(std::cell::RefCell::new(None::<T>)))
+            }
+            None => return std::ptr::null(),
+        };
+        // Index `index` belongs to this `TaskLocal<T>` alone, so the cell is
+        // a `RefCell<Option<T>>`: no `type_id` call per lookup.
+        debug_assert!(boxed.is::<std::cell::RefCell<Option<T>>>(), "a task-local's cell holds its type");
+        std::ptr::from_ref::<dyn std::any::Any>(&**boxed).cast()
     }
 
     /// `tokio::task::LocalKey::try_with`.
