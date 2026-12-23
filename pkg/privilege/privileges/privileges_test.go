@@ -1444,16 +1444,26 @@ func TestSecurityEnhancedModeInfoschema(t *testing.T) {
 	tk.MustExec("CREATE USER uroot1, uroot2, uroot3")
 	tk.MustExec("GRANT SUPER ON *.* to uroot1 WITH GRANT OPTION") // super not process
 	tk.MustExec("GRANT SUPER, PROCESS, RESTRICTED_TABLES_ADMIN ON *.* to uroot2 WITH GRANT OPTION")
+	tk.MustExec(`INSERT INTO mysql.analyze_jobs (table_schema, table_name, job_info, state, instance)
+		VALUES ('test', 't', 'analyze table', 'finished', '10.0.0.1:4000')`)
 	tk.Session().Auth(&auth.UserIdentity{
 		Username: "uroot1",
 		Hostname: "localhost",
 	}, nil, nil, nil)
+	checkAnalyzeInstance := func(expected string) {
+		tk.MustQuery(`SELECT instance FROM information_schema.analyze_status WHERE table_name = 't'`).Check(testkit.Rows(expected))
+		rows := tk.MustQuery(`SHOW ANALYZE STATUS WHERE table_name = 't'`).Rows()
+		require.Len(t, rows, 1)
+		require.Equal(t, expected, rows[0][9])
+	}
+	checkAnalyzeInstance("10.0.0.1:4000")
 
 	semv1.Enable()
 	defer semv1.Disable()
 
 	// Even though we have super, we still can't read protected information from tidb_servers_info, cluster_* tables
 	tk.MustQuery(`SELECT COUNT(*) FROM information_schema.tidb_servers_info WHERE ip IS NOT NULL`).Check(testkit.Rows("0"))
+	checkAnalyzeInstance("10.0.0.1:4000")
 	err := tk.QueryToErr(`SELECT COUNT(*) FROM information_schema.cluster_info WHERE status_address IS NOT NULL`)
 	require.Error(t, err)
 	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the PROCESS privilege(s) for this operation")
@@ -1467,6 +1477,7 @@ func TestSecurityEnhancedModeInfoschema(t *testing.T) {
 	// flip from is NOT NULL etc
 	tk.MustQuery(`SELECT COUNT(*) FROM information_schema.tidb_servers_info WHERE ip IS NULL`).Check(testkit.Rows("0"))
 	tk.MustQuery(`SELECT COUNT(*) FROM information_schema.cluster_info WHERE status_address IS NULL`).Check(testkit.Rows("0"))
+	checkAnalyzeInstance("10.0.0.1:4000")
 }
 
 func TestSecurityEnhancedLocalBackupRestore(t *testing.T) {
