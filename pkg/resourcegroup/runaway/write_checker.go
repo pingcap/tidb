@@ -204,6 +204,10 @@ func (w *WriteChecker) BeforeCopRequest(req *tikvrpc.Request) error {
 	return w.killErrorLocked()
 }
 
+// ResetTotalProcessedKeys is a no-op for writes. Each Cop iterator calls it
+// when it finishes, but all readers share the statement's processed-key limit.
+func (*WriteChecker) ResetTotalProcessedKeys() {}
+
 // CheckThresholds consumes only Cop's processed-key delta. RUDetails is cumulative.
 func (w *WriteChecker) CheckThresholds(_ *util.RUDetails, keys int64, err error) error {
 	atomic.AddInt64(&w.totalProcessedKeys, keys)

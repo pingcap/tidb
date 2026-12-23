@@ -344,6 +344,18 @@ func TestCheckThresholds(t *testing.T) {
 		assert.Equal(t, 1, len(m.runawayQueriesChan))
 	})
 
+	t.Run("WriteProcessedKeysAcrossReaders", func(t *testing.T) {
+		c, _ := newCheckerWithAction(rmpb.RunawayAction_Kill)
+		w := c.NewWriteChecker(t.Context(), util.NewRUDetails(), nil, "")
+		defer w.Finish()
+
+		require.NoError(t, w.CheckThresholds(nil, 60, nil))
+		w.ResetTotalProcessedKeys() // The first Cop iterator finishes before the second starts.
+		err := w.CheckThresholds(nil, 60, nil)
+		require.True(t, exeerrors.ErrResourceGroupQueryRunawayInterrupted.Equal(err))
+		require.ErrorContains(t, err, "ProcessedKeys = 120(100)")
+	})
+
 	t.Run("CoolDownOnExceed", func(t *testing.T) {
 		c, m := newCheckerWithAction(rmpb.RunawayAction_CoolDown)
 		err := c.CheckThresholds(&util.RUDetails{}, 200, nil)

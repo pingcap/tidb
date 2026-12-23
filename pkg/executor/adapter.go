@@ -2864,7 +2864,7 @@ func sendPlanReplayerDumpTask(key replayer.PlanReplayerTaskKey, sctx sessionctx.
 	domain.GetDomain(sctx).GetPlanReplayerHandle().SendTask(dumpTask)
 }
 
-// supportsWriteRunaway limits the new commit policy to a single buffered DML statement.
+// supportsWriteRunaway limits the pre-commit runaway check to a single buffered autocommit DML statement.
 func (a *ExecStmt) supportsWriteRunaway(ctx context.Context) bool {
 	vars := a.Ctx.GetSessionVars()
 	if !vars.IsAutocommit() || vars.InTxn() || vars.TxnCtx.IsExplicit || vars.InRestrictedSQL || vars.InNonTransactionalDML || vars.StmtCtx.InExplainStmt {

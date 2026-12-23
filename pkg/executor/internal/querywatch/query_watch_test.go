@@ -225,7 +225,8 @@ func TestQueryWatchIssue56897(t *testing.T) {
 
 func TestAutocommitWriteRunaway(t *testing.T) {
 	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/resourcegroup/runaway/FastRunawayGC", "return(1)")
-	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("create table watched (id int)")
 	require.ErrorContains(t, tk.QueryToErr("query watch add action kill sql text plan to 'insert into test.watched values (1)'"), "no plan digest")
@@ -272,6 +273,25 @@ func TestAutocommitWriteRunaway(t *testing.T) {
 	tk.MustExec("set autocommit=1")
 	tk.MustQuery("query watch add action dryrun sql text plan to 'select * from watched'")
 	if kerneltype.IsClassic() {
+		t.Run("processed keys across readers", func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table src (id int primary key)")
+			tk.MustExec("create table dst (id int)")
+			tk.MustExec("insert into src with recursive s(n) as (select 1 union all select n+1 from s where n < 60) select n from s")
+			tk.MustExec("create resource group runaway_keys_rg ru_per_sec=10000 query_limit=(processed_keys=100 action=kill)")
+			tk.MustExec("set resource group runaway_keys_rg")
+			tk.MustExec("set @saved_collect = @@tidb_enable_collect_execution_info")
+			defer tk.MustExec("set @@tidb_enable_collect_execution_info = @saved_collect")
+			for _, mode := range []string{"on", "off"} {
+				tk.MustExec("set @@tidb_enable_collect_execution_info = " + mode)
+				tk.MustExec("insert into dst select id from src")
+				tk.MustGetErrCode("insert into dst select id from src union all select id from src", mysql.ErrResourceGroupQueryRunawayInterrupted)
+			}
+			tk.MustExec("set resource group default")
+			tk.MustQuery("select count(*) from dst").Check(testkit.Rows("120"))
+		})
+
 		tk.MustExec("create resource group runaway_bulk_rg ru_per_sec=10000 query_limit=(ru=10 action=kill)")
 		tk.MustExec("create table bulk_watched (id int primary key, v blob)")
 		tk.MustExec("set resource group runaway_bulk_rg")
