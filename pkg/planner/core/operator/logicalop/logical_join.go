@@ -2007,25 +2007,7 @@ func exposeOuterHandle(p base.LogicalPlan) []*expression.Column {
 		return exposeOuterHandle(p.Children()[0])
 	case *LogicalProjection:
 		keys := exposeOuterHandle(x.Children()[0])
-		var extended *expression.Schema
-		for i, key := range keys {
-			idx := slices.IndexFunc(x.Exprs, key.EqualColumn)
-			if idx >= 0 {
-				keys[i] = x.Schema().Columns[idx]
-				continue
-			}
-			// Keep the original output schema for the aggregation above the join.
-			if extended == nil {
-				extended = x.Schema().Clone()
-			}
-			extended.Append(key)
-			x.Exprs = append(x.Exprs, key)
-			x.SetOutputNames(append(x.OutputNames(), types.EmptyName))
-		}
-		if extended != nil {
-			x.SetSchema(extended)
-		}
-		return keys
+		return x.projectHandleColumns(keys)
 	}
 	return nil
 }
@@ -2133,22 +2115,30 @@ func (p *LogicalJoin) SemiJoinRewrite() (base.LogicalPlan, error) {
 		return p.Self(), nil
 	}
 
-	outer, innerChild := p.Children()[0], p.Children()[1]
+	outer, innerSource := p.Children()[0], p.Children()[1]
+	// Check DECIMAL column provenance before adding the right-side filter.
+	canGroupInner := sliceutil.AllOf(p.EqualConditions, func(eq *expression.ScalarFunction) bool {
+		return CanDeduplicateJoinKey(eq, innerSource)
+	})
+
+	innerChild := innerSource
 	if len(p.RightConditions) > 0 {
-		sel := LogicalSelection{Conditions: slices.Clone(p.RightConditions)}.Init(p.SCtx(), innerChild.QueryBlockOffset())
-		sel.SetChildren(innerChild)
+		sel := LogicalSelection{Conditions: slices.Clone(p.RightConditions)}.Init(p.SCtx(), innerSource.QueryBlockOffset())
+		sel.SetChildren(innerSource)
 		innerChild = sel
 	}
 
-	// Prefer grouping the inner keys. Otherwise evaluate the original
-	// comparisons first and keep one match per physical outer row.
 	var outerHandle []*expression.Column
-	innerKeys := make([]*expression.Column, 0, len(p.EqualConditions))
-	for _, eq := range p.EqualConditions {
-		if CanDeduplicateJoinKey(eq, p.Children()[1]) {
-			innerKeys = append(innerKeys, eq.GetArgs()[1].(*expression.Column))
-			continue
+	if canGroupInner {
+		innerKeys := p.ExtractJoinKeys(1)
+		subAgg, err := BuildDistinctForSchema(innerChild, innerKeys, nil, innerKeys.Columns)
+		if err != nil {
+			return nil, err
 		}
+		subAgg.BuildSelfKeyInfo(subAgg.Schema())
+		innerChild = subAgg
+	} else {
+		// Joining before deduplication can repeat evaluation of the right-side filter.
 		if canJoinBeforeDedup(innerChild) {
 			outerHandle = ExposeOuterHandle(outer)
 		}
@@ -2159,15 +2149,6 @@ func (p *LogicalJoin) SemiJoinRewrite() (base.LogicalPlan, error) {
 			}
 			return p.Self(), nil
 		}
-		break
-	}
-	if outerHandle == nil {
-		subAgg, err := BuildDistinctForSchema(innerChild, expression.NewSchema(innerKeys...), nil, innerKeys)
-		if err != nil {
-			return nil, err
-		}
-		subAgg.BuildSelfKeyInfo(subAgg.Schema())
-		innerChild = subAgg
 	}
 	innerJoin := LogicalJoin{
 		JoinType:                base.InnerJoin,
@@ -2181,7 +2162,7 @@ func (p *LogicalJoin) SemiJoinRewrite() (base.LogicalPlan, error) {
 	innerJoin.SetChildren(outer, innerChild)
 	innerJoin.MergeSchema()
 	innerJoin.AttachOnConds(expression.ScalarFuncs2Exprs(p.EqualConditions))
-	if outerHandle != nil {
+	if !canGroupInner {
 		return BuildDistinctForSchema(innerJoin, p.Schema(), p.OutputNames(), outerHandle)
 	}
 	proj := LogicalProjection{
