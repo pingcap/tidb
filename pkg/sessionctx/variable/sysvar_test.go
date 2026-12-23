@@ -771,6 +771,8 @@ func TestTiDBBatchPendingTiFlashCount(t *testing.T) {
 func TestTiDBMemQuotaQuery(t *testing.T) {
 	sv := GetSysVar(vardef.TiDBMemQuotaQuery)
 	vars := NewSessionVars(nil)
+	require.Equal(t, "0", sv.Value)
+	require.Equal(t, int64(0), vars.MemQuotaQuery)
 
 	for _, scope := range []vardef.ScopeFlag{vardef.ScopeGlobal, vardef.ScopeSession} {
 		newVal := 32 * 1024 * 1024
