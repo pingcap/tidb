@@ -188,8 +188,7 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 
 	// The column found by name may not be the one checked when the job was submitted.
 	if job.SchemaState == model.StateNone && !job.IsRollingback() {
-		v := newFKValidator(jobCtx.infoCache.GetLatest(), job)
-		if err := v.validate(fkOpModifyCol{
+		if err := validateFK(jobCtx.infoCache.GetLatest(), job, fkOpModifyCol{
 			schema: job.SchemaName, tbl: tblInfo, oldCol: oldCol, newCol: args.Column,
 		}); err != nil {
 			return ver, err
@@ -2269,8 +2268,7 @@ func GetModifiableColumnJob(
 		return nil, err
 	}
 
-	v := newFKValidator(is, nil)
-	if err = v.validate(fkOpModifyCol{
+	if err = validateFK(is, nil, fkOpModifyCol{
 		schema: schema.Name.L, tbl: t.Meta(), oldCol: col.ColumnInfo, newCol: newCol.ColumnInfo,
 	}); err != nil {
 		return nil, errors.Trace(err)

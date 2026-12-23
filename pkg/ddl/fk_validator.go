@@ -38,8 +38,8 @@ type fkValidator struct {
 	job *model.Job
 }
 
-func newFKValidator(is infoschemactx.MetaOnlyInfoSchema, job *model.Job) fkValidator {
-	return fkValidator{fkGraph: fkGraph{is}, job: job}
+func validateFK(is infoschemactx.MetaOnlyInfoSchema, job *model.Job, op fkOp) error {
+	return fkValidator{fkGraph: fkGraph{is}, job: job}.validate(op)
 }
 
 func failFKJob(job *model.Job, err error) error {
@@ -57,7 +57,9 @@ func failFKJob(job *model.Job, err error) error {
 	return err
 }
 
-type fkOp interface{ isFKOp() }
+type fkOp interface {
+	isFKOp()
+}
 
 type fkOpAdd struct {
 	schema        string
@@ -109,17 +111,25 @@ type fkOpDropIdx struct {
 	req         fkIndexReq
 }
 
-func (fkOpAdd) isFKOp()       {}
-func (fkOpDrop) isFKOp()      {}
-func (fkOpIsolate) isFKOp()   {}
-func (fkOpRecover) isFKOp()   {}
-func (fkOpModifyCol) isFKOp() {}
-func (fkOpDropCol) isFKOp()   {}
-func (fkOpDropIdx) isFKOp()   {}
+type fkOpTransition struct {
+	schema         string
+	oldTbl, newTbl *model.TableInfo
+}
+
+func (fkOpTransition) isFKOp() {}
+func (fkOpAdd) isFKOp()        {}
+func (fkOpDrop) isFKOp()       {}
+func (fkOpIsolate) isFKOp()    {}
+func (fkOpRecover) isFKOp()    {}
+func (fkOpModifyCol) isFKOp()  {}
+func (fkOpDropCol) isFKOp()    {}
+func (fkOpDropIdx) isFKOp()    {}
 
 func (v fkValidator) validate(op fkOp) error {
 	var err error
 	switch op := op.(type) {
+	case fkOpTransition:
+		return v.validateTableTransition(op.schema, op.oldTbl, op.newTbl)
 	case fkOpAdd:
 		err = v.validateAdd(op)
 	case fkOpDrop:
@@ -318,7 +328,7 @@ func validateTableFKTransition(jobCtx *jobContext, job *model.Job, tblInfo *mode
 	if !ok {
 		return nil
 	}
-	return newFKValidator(is, job).validateTableTransition(job.SchemaName, oldTbl, tblInfo)
+	return validateFK(is, job, fkOpTransition{schema: job.SchemaName, oldTbl: oldTbl, newTbl: tblInfo})
 }
 
 // validateTableTransition checks only newly broken invariants. Later DDL steps can

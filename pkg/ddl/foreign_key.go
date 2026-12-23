@@ -21,7 +21,6 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
-	"github.com/pingcap/tidb/pkg/ddl/notifier"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -47,8 +46,8 @@ func (w *worker) onCreateForeignKey(jobCtx *jobContext, job *model.Job) (ver int
 		return dropForeignKey(jobCtx, job, tblInfo, fkInfo.Name)
 	}
 	// Resolve by name again on the owner. Submission may predate a parent recreation.
-	v := newFKValidator(jobCtx.infoCache.GetLatest(), job)
-	parent, err := v.parentForAddFK(tblInfo.ID, fkInfo)
+	is := jobCtx.infoCache.GetLatest()
+	parent, err := (fkGraph{is}).parentForAddFK(tblInfo.ID, fkInfo)
 	if err != nil {
 		return ver, err
 	}
@@ -66,7 +65,7 @@ func (w *worker) onCreateForeignKey(jobCtx *jobContext, job *model.Job) (ver int
 			return ver, failFKJob(job, err)
 		}
 		req := fkIndexReq{publicOnly: true, allowWriteReorg: job.MultiSchemaInfo != nil}
-		if err = v.validate(fkOpAdd{
+		if err = validateFK(is, job, fkOpAdd{
 			schema: job.SchemaName, tbl: tblInfo, edge: fkInfo, fkCheck: fkCheck,
 			checkChildIdx: true, idxReq: req,
 		}); err != nil {
@@ -228,59 +227,6 @@ func checkForeignKeyConstrain(
 		return dbterror.ErrNoReferencedRow2.GenWithStackByArgs(fkInfo.String(schema, table))
 	}
 	return nil
-}
-
-func (w *worker) createTableWithForeignKeys(
-	jobCtx *jobContext, job *model.Job, args *model.CreateTableArgs,
-) (ver int64, err error) {
-	tbInfo := args.TableInfo
-	switch tbInfo.State {
-	case model.StateNone, model.StatePublic:
-		// create table in non-public or public state. The function `createTable` will always reset
-		// the `tbInfo.State` with `model.StateNone`, so it's fine to just call the `createTable` with
-		// public state.
-		// when `br` restores table, the state of `tbInfo` will be public.
-		tbInfo, err = createTable(w, jobCtx, job, &asAutoIDRequirement{
-			store:     w.store,
-			autoidCli: w.autoidCli,
-		}, args)
-		if err != nil {
-			return ver, errors.Trace(err)
-		}
-		tbInfo.State = model.StateDeleteOnly
-		ver, err = updateVersionAndTableInfo(jobCtx, job, tbInfo, true)
-		if err != nil {
-			return ver, errors.Trace(err)
-		}
-		job.SchemaState = model.StateDeleteOnly
-	// The `tblInfo.State` should be transformed from `None/Public` to `DeleteOnly`. In the `DeleteOnly` state, the table cannot be used explicitly
-	// in any SQL statement, but if this table has a `ON DELETE CASCADE` or `ON UPDATE CASCADE`, it'll still be deleted/updated automatically to keep
-	// consistency.
-	//
-	// This branch handles both `StateDeleteOnly` and `StateWriteOnly` to avoid compatibility issues. If the TiDB is upgraded from an old version,
-	// there may be a DDL job in the `StateWriteOnly` state. Now, we handle it in the same way as the `StateDeleteOnly` state. When we believe it's
-	// impossible to upgrade from a too old version to the current version, we can remove the `StateWriteOnly` branch.
-	case model.StateDeleteOnly, model.StateWriteOnly:
-		tbInfo.State = model.StatePublic
-		ver, err = updateVersionAndTableInfo(jobCtx, job, tbInfo, true)
-		if err != nil {
-			return ver, errors.Trace(err)
-		}
-		createTableEvent := notifier.NewCreateTableEvent(tbInfo)
-		err = asyncNotifyEvent(jobCtx, createTableEvent, job, noSubJob, w.sess)
-		if err != nil {
-			return ver, errors.Trace(err)
-		}
-		if err := w.registerTTLTableToExternalWorkload(jobCtx.ctx, tbInfo); err != nil {
-			return ver, cancelJobOnExternalTTLWorkloadError(job, err)
-		}
-
-		job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tbInfo)
-		return ver, nil
-	default:
-		return ver, errors.Trace(dbterror.ErrInvalidDDLJob.GenWithStackByArgs("table", tbInfo.State))
-	}
-	return ver, errors.Trace(err)
 }
 
 func setForeignKeyState(t *model.TableInfo, name ast.CIStr, state model.SchemaState) error {
