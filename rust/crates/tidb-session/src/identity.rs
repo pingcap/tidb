@@ -1357,7 +1357,7 @@ impl Session {
     pub fn retain_process_statement_with_digest(
         &self,
         sql: &str,
-        digest: &str,
+        digest: &Arc<str>,
     ) -> Option<process::ProcessStatementGuard> {
         let text = self.statement_text(sql);
         self.process.as_ref().map(|guard| {

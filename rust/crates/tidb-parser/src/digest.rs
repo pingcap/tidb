@@ -84,8 +84,8 @@ impl Digest {
 
     /// The hexadecimal text, shared (a record that keeps it takes a
     /// reference, not a copy).
-    pub fn shared_str(&self) -> std::sync::Arc<str> {
-        std::sync::Arc::clone(&self.0.hex)
+    pub fn shared_str(&self) -> &std::sync::Arc<str> {
+        &self.0.hex
     }
 
     /// Returns the digest bytes.

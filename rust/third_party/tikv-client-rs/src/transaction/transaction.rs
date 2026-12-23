@@ -5949,7 +5949,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         self.snapshot.set_request_source_internal(internal);
     }
 
-    pub fn set_request_source_type(&mut self, source_type: impl Into<String>) {
+    pub fn set_request_source_type(&mut self, source_type: impl Into<std::borrow::Cow<'static, str>>) {
         let source_type = source_type.into();
         self.snapshot.set_request_source_type(source_type.clone());
         self.commit_settings.request_source.source_type = source_type;
@@ -12513,7 +12513,7 @@ mod tests {
         assert_eq!(source.context_value(), "unknown");
         assert!(!source.is_internal());
 
-        source.source_type = "snapshot".to_owned();
+        source.source_type = "snapshot".into();
         assert_eq!(source.context_value(), "internal_snapshot");
         assert!(source.is_internal());
 
@@ -12522,10 +12522,10 @@ mod tests {
         assert_eq!(source.context_value(), "external_snapshot_lightning");
         assert!(!source.is_internal());
 
-        source.source_type.clear();
+        source.source_type = "".into();
         assert_eq!(source.context_value(), "external_unknown_lightning");
 
-        source.source_type = "lightning".to_owned();
+        source.source_type = "lightning".into();
         assert_eq!(source.context_value(), "external_lightning");
     }
 
@@ -22319,7 +22319,7 @@ mod tests {
         let mut settings = CommitSettings::default();
         settings.force_sync_log = true;
         settings.transaction_source = 77;
-        settings.request_source.source_type = "sql".to_owned();
+        settings.request_source.source_type = "sql".into();
         settings.resource_group_tagger = Some(Arc::new(move |request| {
             captured_tagger_calls.fetch_add(1, Ordering::SeqCst);
             request.set_resource_group_tag(b"dynamic".to_vec());

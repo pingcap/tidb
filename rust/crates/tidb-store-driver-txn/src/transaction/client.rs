@@ -461,14 +461,7 @@ impl<S: PdClient> TikvTxn<S> {
                 let pipelined = self.applied_kv_context.resource_group_tagger.is_some()
                     && self.kv_txn.inner_mut().is_pipelined();
                 if !pipelined {
-                    let tagger = Arc::clone(tagger);
-                    self.kv_txn
-                        .inner_mut()
-                        .set_resource_group_tagger(Some(Arc::new(
-                            move |request: &mut dyn tikv_client::tikv::Request| {
-                                tagger.tag_builder().build(Some(&mut tidb_kv::ClientRequest(request)));
-                            },
-                        )));
+                    self.kv_txn.inner_mut().set_resource_group_tagger(Some(tagger.for_requests()));
                 }
             }
             self.applied_kv_context
@@ -481,7 +474,7 @@ impl<S: PdClient> TikvTxn<S> {
             if let Some(source_type) = &context.request_source_type {
                 self.kv_txn
                     .inner_mut()
-                    .set_request_source_type(source_type.to_string());
+                    .set_request_source_type(source_type.clone());
             }
             self.applied_kv_context
                 .request_source_type
@@ -499,7 +492,7 @@ impl<S: PdClient> TikvTxn<S> {
     /// `SetExplicitRequestSourceType`.
     pub fn set_request_source(&mut self, source: &tidb_kv::RequestSource) {
         self.set_request_source_internal(source.internal);
-        self.set_request_source_type(source.source_type.to_string());
+        self.set_request_source_type(source.source_type.clone());
         self.set_explicit_request_source_type(source.explicit_source_type.clone());
     }
     /// Go `KVTxn.SetRequestSourceInternal`.
@@ -507,7 +500,7 @@ impl<S: PdClient> TikvTxn<S> {
         self.kv_txn.inner_mut().set_request_source_internal(internal);
     }
     /// Go `KVTxn.SetRequestSourceType`.
-    pub fn set_request_source_type(&mut self, source_type: String) {
+    pub fn set_request_source_type(&mut self, source_type: std::borrow::Cow<'static, str>) {
         self.kv_txn.inner_mut().set_request_source_type(source_type);
     }
     /// Go `KVTxn.SetExplicitRequestSourceType`.
@@ -809,12 +802,7 @@ impl<S: PdClient> TikvTxn<S> {
             transaction.set_caller_context(caller.clone());
         }
         if let Some(tagger) = &self.applied_kv_context.resource_group_tagger {
-            let tagger = Arc::clone(tagger);
-            transaction.set_resource_group_tagger(Some(Arc::new(
-                move |request: &mut dyn tikv_client::tikv::Request| {
-                    tagger.tag_builder().build(Some(&mut tidb_kv::ClientRequest(request)));
-                },
-            )));
+            transaction.set_resource_group_tagger(Some(tagger.for_requests()));
         }
         Ok(tikv_client::transaction::SyncTransaction::new(
             transaction,

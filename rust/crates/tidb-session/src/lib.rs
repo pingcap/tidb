@@ -3444,8 +3444,8 @@ impl Session {
         if let Some(guard) = &self.process {
             let digest = normalized
                 .as_ref()
-                .map(|(_, digest)| digest.as_str())
-                .or_else(|| observation.map(|(_, digest)| digest.as_str()));
+                .map(|(_, digest)| digest.shared_str())
+                .or_else(|| observation.map(|(_, digest)| digest.shared_str()));
             // Go reads these off typed `SessionVars` fields; the snapshot is
             // their parsed form, refreshed only when the variable table
             // changes, so a statement start does not re-parse five values.
@@ -4540,7 +4540,7 @@ pub(crate) struct StatementHandles {
     /// The last few statements' taggers, by plan kind: a transaction's
     /// statements alternate digests, so one slot would miss every time.
     pub(crate) statement_taggers: std::cell::RefCell<
-        [Vec<(u64, Arc<crate::observation::SessionStatementTagger>, Arc<dyn tidb_kv::StatementTagger>)>; 2],
+        [Vec<(u64, Arc<crate::observation::SessionStatementTagger>, tidb_kv::StatementResourceGroupTagger)>; 2],
     >,
     /// The last statement's observation hooks, reset in place for the next
     /// statement once nothing holds them ([`Session::statement_hooks`]).

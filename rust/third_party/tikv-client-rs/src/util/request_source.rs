@@ -1,5 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::borrow::Cow;
+
 use crate::trace::TraceContext;
 
 pub const INTERNAL_TXN_OTHERS: &str = "others";
@@ -38,7 +40,8 @@ struct ResourceGroupNameKey;
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RequestSource {
     pub internal: bool,
-    pub source_type: String,
+    /// Borrowed for the statement kinds a server names.
+    pub source_type: Cow<'static, str>,
     pub explicit_source_type: String,
 }
 
@@ -47,7 +50,7 @@ impl RequestSource {
         self.internal = internal;
     }
 
-    pub fn set_source_type(&mut self, source_type: impl Into<String>) {
+    pub fn set_source_type(&mut self, source_type: impl Into<Cow<'static, str>>) {
         self.source_type = source_type.into();
     }
 
@@ -106,7 +109,7 @@ pub fn with_internal_source_type(
 ) -> TraceContext {
     context.with_value::<RequestSourceKey, _>(RequestSource {
         internal: true,
-        source_type: source.into(),
+        source_type: Cow::Owned(source.into()),
         explicit_source_type: String::new(),
     })
 }
@@ -118,7 +121,7 @@ pub fn with_internal_source_and_task_type(
 ) -> TraceContext {
     context.with_value::<RequestSourceKey, _>(RequestSource {
         internal: true,
-        source_type: source.into(),
+        source_type: Cow::Owned(source.into()),
         explicit_source_type: task_name.into(),
     })
 }
@@ -173,7 +176,7 @@ mod tests {
     fn source_go_util_request_source_test_TestGetRequestSource() {
         let mut source = RequestSource {
             internal: true,
-            source_type: "test".to_owned(),
+            source_type: "test".into(),
             explicit_source_type: "lightning".to_owned(),
         };
         assert_eq!(source.get_request_source(), "internal_test_lightning");
@@ -182,10 +185,10 @@ mod tests {
         assert_eq!(RequestSource::default().get_request_source(), "unknown");
         source.explicit_source_type.clear();
         assert_eq!(source.get_request_source(), "external_test");
-        source.source_type.clear();
+        source.source_type = "".into();
         source.explicit_source_type = "lightning".to_owned();
         assert_eq!(source.get_request_source(), "external_unknown_lightning");
-        source.source_type = "lightning".to_owned();
+        source.source_type = "lightning".into();
         assert_eq!(source.get_request_source(), "external_lightning");
     }
 

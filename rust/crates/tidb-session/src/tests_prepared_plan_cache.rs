@@ -1510,7 +1510,7 @@ fn held_prepared_execution_reuses_published_digest() {
         91,
         registry.register(91, "root".into(), "local".into(), "test".into(), None),
     );
-    let digest = tidb_parser::normalize_digest(sql).1.to_string();
+    let digest = std::sync::Arc::clone(tidb_parser::normalize_digest(sql).1.shared_str());
     let hold = session
         .retain_process_statement_with_digest(sql, &digest)
         .unwrap();
@@ -1522,7 +1522,7 @@ fn held_prepared_execution_reuses_published_digest() {
         tidb_sessmgr::processinfo::SessionManager::get_process_info(&registry, 91)
             .unwrap()
             .digest,
-        digest
+        &*digest
     );
     assert_eq!(registry.snapshot()[0].info.as_deref(), Some(sql));
     drop(hold);

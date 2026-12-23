@@ -1426,7 +1426,7 @@ impl tidb_ddl_session::SessionContext for ClusterStatsSessionContext {
     }
 
     fn request_source(&self, context: &dyn tidb_sqlexec::ExecutionContext) -> Option<String> {
-        context_request_source(context).map(|source| source.source_type.clone())
+        context_request_source(context).map(|source| source.source_type.to_string())
     }
 
     fn execute_internal(

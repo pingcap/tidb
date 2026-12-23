@@ -578,7 +578,7 @@ mod tests {
                     None,
                 );
                 processes.transaction_started(71, 123 << 18);
-                processes.statement_started_with_digest(71, text, Some(digest), "Running");
+                processes.statement_started_with_digest(71, text, Some(&digest.into()), "Running");
                 if lazy {
                     let service = PeerService::new(
                         store_sessions(&session),
@@ -1114,7 +1114,7 @@ mod tests {
             None,
         );
         processes.transaction_started(91, 1 << 18);
-        processes.statement_started_with_digest(91, "running", Some("e1e2"), "Running");
+        processes.statement_started_with_digest(91, "running", Some(&"e1e2".into()), "Running");
         let rows = session
             .local_cluster_table_rows(
                 "CLUSTER_TIDB_TRX",

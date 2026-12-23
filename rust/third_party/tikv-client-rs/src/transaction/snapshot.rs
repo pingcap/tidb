@@ -226,7 +226,7 @@ impl<PdC: PdClient> Snapshot<PdC> {
     }
 
     /// Set the primary request-source type for subsequent reads.
-    pub fn set_request_source_type(&mut self, source_type: impl Into<String>) {
+    pub fn set_request_source_type(&mut self, source_type: impl Into<std::borrow::Cow<'static, str>>) {
         self.transaction.set_request_source_type(source_type);
     }
 

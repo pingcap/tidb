@@ -150,7 +150,7 @@ fn set_resource_group_tagger_for_multi_stmt_prefetch(snapshot: &mut dyn ClusterS
     let sql_digest = digest.as_bytes().to_vec();
     let context = tidb_kv::StatementKvContextCell::default();
     context.publish(tidb_kv::StatementKvContext {
-        resource_group_tagger: Some(std::sync::Arc::new(tidb_kv::SqlDigestTagger { keyspace_name, sql_digest })),
+        resource_group_tagger: Some(tidb_kv::StatementTaggers::shared(std::sync::Arc::new(tidb_kv::SqlDigestTagger { keyspace_name, sql_digest }))),
         ..tidb_kv::StatementKvContext::default()
     });
     snapshot.set_statement_kv_context(&context);

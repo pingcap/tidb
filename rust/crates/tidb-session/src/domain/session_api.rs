@@ -379,8 +379,8 @@ impl PreparedGeneral {
 
     /// The digest of [`Self::sql`], fixed at PREPARE.
     #[must_use]
-    pub fn digest(&self) -> &str {
-        self.source.digest.as_str()
+    pub fn digest(&self) -> &Arc<str> {
+        self.source.digest.shared_str()
     }
 
     /// The text, its normalized form and its digest, fixed at PREPARE.

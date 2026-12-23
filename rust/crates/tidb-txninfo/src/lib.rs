@@ -181,15 +181,15 @@ impl TransactionHistoryRecorder {
     }
 
     /// Records an ended transaction using the physical milliseconds of its TSO.
-    pub fn on_transaction_end(&self, start_ts: u64, digests: Vec<String>) {
+    pub fn on_transaction_end<S: AsRef<str>>(&self, start_ts: u64, digests: Vec<S>) {
         self.on_transaction_end_at(start_ts, digests, std::time::SystemTime::now());
     }
 
     /// Explicit observation time for deterministic source-contract checks.
-    pub fn on_transaction_end_at(
+    pub fn on_transaction_end_at<S: AsRef<str>>(
         &self,
         start_ts: u64,
-        digests: Vec<String>,
+        digests: Vec<S>,
         now: std::time::SystemTime,
     ) {
         let start = tikv_client::oracle::get_time_from_ts(start_ts);

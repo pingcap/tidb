@@ -1243,6 +1243,9 @@ fn a_statements_requests_and_locks_carry_its_sql_digest() {
         .pessimistic_lock_resource_group_tagger
         .as_ref()
         .expect("a statement's locks are tagged")
-        .pessimistic_lock_tag(b"k");
+        .for_locks()(&tikv_client::proto::kvrpcpb::PessimisticLockRequest {
+            mutations: vec![tikv_client::proto::kvrpcpb::Mutation { key: b"k".to_vec(), ..Default::default() }],
+            ..Default::default()
+        });
     assert!(carries(&lock), "lock tag {lock:?}");
 }

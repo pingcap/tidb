@@ -2238,7 +2238,7 @@ impl Drop for CollectInsertSnapshotStats<'_> {
 /// Go `InsertRuntimeStat` as `InsertExec.Close` registers it on its plan:
 /// its `BasicRuntimeStats` is the executor's, whose time `prepare` reads.
 pub(crate) struct RegisteredInsertRuntimeStat {
-    pub(crate) stat: Arc<tidb_goruntime::sync::Mutex<InsertRuntimeStat>>,
+    pub(crate) stat: tidb_goruntime::sync::Mutex<InsertRuntimeStat>,
     pub(crate) basic_time: std::time::Duration,
 }
 
@@ -2252,9 +2252,6 @@ impl tidb_execdetails::RuntimeStats for RegisteredInsertRuntimeStat {
         let Some(other) = other.as_any().downcast_ref::<Self>() else {
             return;
         };
-        if Arc::ptr_eq(&self.stat, &other.stat) {
-            return;
-        }
         let theirs = other.stat.lock().unwrap();
         let mut mine = self.stat.lock().unwrap();
         mine.snapshot.merge(&theirs.snapshot);
@@ -2268,13 +2265,13 @@ impl tidb_execdetails::RuntimeStats for RegisteredInsertRuntimeStat {
     fn clone_box(&self) -> Box<dyn tidb_execdetails::RuntimeStats> {
         let stat = self.stat.lock().unwrap();
         Box::new(Self {
-            stat: Arc::new(tidb_goruntime::sync::Mutex::new(InsertRuntimeStat {
+            stat: tidb_goruntime::sync::Mutex::new(InsertRuntimeStat {
                 snapshot: Arc::new((*stat.snapshot).clone()),
                 allocator: Arc::new(stat.allocator.clone_stats()),
                 check_insert_time: stat.check_insert_time,
                 prefetch: stat.prefetch,
                 fk_check_time: stat.fk_check_time,
-            })),
+            }),
             basic_time: self.basic_time,
         })
     }
@@ -2289,7 +2286,7 @@ impl tidb_execdetails::RuntimeStats for RegisteredInsertRuntimeStat {
 }
 
 /// Go `updateRuntimeStats` as `UpdateExec.Close` registers it on its plan.
-pub(crate) struct RegisteredUpdateRuntimeStats(pub(crate) Arc<UpdateRuntimeStats>);
+pub(crate) struct RegisteredUpdateRuntimeStats(pub(crate) UpdateRuntimeStats);
 
 impl tidb_execdetails::RuntimeStats for RegisteredUpdateRuntimeStats {
     fn string(&self) -> String {
@@ -2302,17 +2299,15 @@ impl tidb_execdetails::RuntimeStats for RegisteredUpdateRuntimeStats {
         let Some(other) = other.as_any().downcast_ref::<Self>() else {
             return;
         };
-        if !Arc::ptr_eq(&self.0, &other.0) {
-            self.0.snapshot.merge(&other.0.snapshot);
-        }
+        self.0.snapshot.merge(&other.0.snapshot);
     }
 
     /// Go `updateRuntimeStats.Clone`.
     fn clone_box(&self) -> Box<dyn tidb_execdetails::RuntimeStats> {
-        Box::new(Self(Arc::new(UpdateRuntimeStats {
+        Box::new(Self(UpdateRuntimeStats {
             snapshot: Arc::new((*self.0.snapshot).clone()),
             allocator: Arc::new(self.0.allocator.clone_stats()),
-        })))
+        }))
     }
 
     fn tp(&self) -> i32 {
@@ -2351,11 +2346,11 @@ impl UpdateRuntimeStats {
 /// ([`Self::before_write`]), and `Close`'s reset of both.
 pub(crate) struct CollectUpdateStats<'a> {
     ctx: &'a crate::StmtContext,
-    stats: Option<&'a Arc<UpdateRuntimeStats>>,
+    stats: Option<&'a UpdateRuntimeStats>,
 }
 
 impl<'a> CollectUpdateStats<'a> {
-    pub(crate) fn install(ctx: &'a crate::StmtContext, stats: Option<&'a Arc<UpdateRuntimeStats>>) -> Self {
+    pub(crate) fn install(ctx: &'a crate::StmtContext, stats: Option<&'a UpdateRuntimeStats>) -> Self {
         if let Some(stats) = stats {
             ctx.set_allocator_runtime_stats(Some(Arc::clone(&stats.allocator)));
         }

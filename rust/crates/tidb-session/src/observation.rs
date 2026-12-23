@@ -68,36 +68,7 @@ pub(crate) fn observe_statement_tables_in<'a>(
     phases: &tidb_goruntime::sync::Mutex<StatementPhases>,
     names: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) {
-    // Written over the previous statement's list in place: a statement on
-    // the same tables as the last one allocates nothing.
-    let mut phases = phases.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let tables = &mut phases.tables;
-    let mut kept = 0;
-    for (db, table) in names {
-        if db.is_empty() && table.is_empty() {
-            continue;
-        }
-        // Go `GetDBTableInfo` makes an entry for a pair its map has not seen.
-        if tables[..kept].iter().any(|entry| entry.db == db && entry.table == table) {
-            continue;
-        }
-        match tables.get_mut(kept) {
-            Some(entry) => {
-                if entry.db != db {
-                    db.clone_into(&mut entry.db);
-                }
-                if entry.table != table {
-                    table.clone_into(&mut entry.table);
-                }
-            }
-            None => tables.push(tidb_stmtsummary::statement_summary::TableEntry {
-                db: db.to_owned(),
-                table: table.to_owned(),
-            }),
-        }
-        kept += 1;
-    }
-    tables.truncate(kept);
+    phases.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_tables(names);
 }
 
 impl Session {
@@ -482,8 +453,10 @@ impl Session {
         // The ring keeps each tagger also as the KV context's handle type,
         // which the context borrows: no count is taken unless it changes.
         let mut taggers = self.statement_handles.statement_taggers.borrow_mut();
-        let tagger: &Arc<dyn tidb_kv::StatementTagger> = {
-            const KEPT: usize = 8;
+        let tagger: &tidb_kv::StatementResourceGroupTagger = {
+            // More than the distinct statements an application's
+            // transaction cycles through.
+            const KEPT: usize = 16;
             let kept = &mut taggers[usize::from(plan.is_some())];
             // Each kept tagger is filed under its digest's leading bytes, so
             // a miss is decided without following the tagger's pointer.
@@ -510,7 +483,7 @@ impl Session {
                     if kept.len() == KEPT {
                         kept.remove(0);
                     }
-                    let shared = Arc::clone(&tagger) as Arc<dyn tidb_kv::StatementTagger>;
+                    let shared = tidb_kv::StatementTaggers::shared(Arc::clone(&tagger) as Arc<dyn tidb_kv::StatementTagger>);
                     kept.push((prefix, tagger, shared));
                     kept.len() - 1
                 }
@@ -646,11 +619,11 @@ impl Session {
 
     /// The digest [`Self::context_with_initialized_exec_details`] computed for
     /// the statement about to run, so its process info reuses it.
-    pub(crate) fn pending_statement_digest(&self, sql: &str) -> Option<String> {
+    pub(crate) fn pending_statement_digest(&self, sql: &str) -> Option<Arc<str>> {
         self.pending_statement_exec_details
             .as_ref()
             .filter(|pending| &*pending.source.sql == sql)
-            .map(|pending| pending.source.digest.to_string())
+            .map(|pending| Arc::clone(pending.source.digest.shared_str()))
     }
 
     /// Go `vars.User.String()` for Top RU: `user@host`, empty with no user.
@@ -709,7 +682,7 @@ impl Session {
             observation.label = std::borrow::Cow::Borrowed("");
             observation.prepared = true;
             if let Some(guard) = &self.process {
-                guard.retarget_statement_digest(observation.source.digest.as_str());
+                guard.retarget_statement_digest(observation.source.digest.shared_str());
             }
         }
         self.publish_statement_kv_context();
@@ -837,7 +810,7 @@ impl Session {
                 let digest = self
                     .statement_observation
                     .as_ref()
-                    .map(|o| o.source.digest.as_str());
+                    .map(|o| o.source.digest.shared_str());
                 guard.record_statement_started_with_digest(
                     &self.statement_text(sql),
                     digest,

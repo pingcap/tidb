@@ -125,7 +125,7 @@ pub(crate) struct DmlExec {
     /// Go `e.AllocPool`, which `newDMLChildChunk` allocates the child chunk
     /// from.
     pub(crate) alloc_pool: Option<Arc<dyn tidb_chunk::alloc::Allocator>>,
-    calls: Option<Arc<Mutex<PhysicalCallStats>>>,
+    calls: Option<Mutex<PhysicalCallStats>>,
     /// Go `exec.Open` / `exec.Next` / `exec.Close`'s `BasicRuntimeStats` of
     /// the root in the statement's `RuntimeStatsColl`, which receives the
     /// one `Next` [`Self::calls`] adds up when the executor is dropped.
@@ -136,9 +136,9 @@ pub(crate) struct DmlExec {
     plan_id: i64,
     /// Go `InsertValues.stats` of an `InsertExec` / `ReplaceExec` whose
     /// runtime stats are collected (`collectRuntimeStatsEnabled`).
-    insert: Option<Arc<Mutex<super::dml::InsertRuntimeStat>>>,
+    insert: Option<Mutex<super::dml::InsertRuntimeStat>>,
     /// Go `UpdateExec.stats`, likewise.
-    update: Option<Arc<super::dml::UpdateRuntimeStats>>,
+    update: Option<super::dml::UpdateRuntimeStats>,
     /// Go `writeStats` (`InsertValues` / `UpdateExec` / `DeleteExec`):
     /// the processed DML work of this `Open`, when runtime stats are
     /// collected.
@@ -158,7 +158,7 @@ impl DmlExec {
             .and_then(|source| source.for_executor(i64::from(plan.id())));
         let calls = runtime_stats
             .is_some()
-            .then(|| Arc::new(Mutex::new(PhysicalCallStats::default())));
+            .then(|| Mutex::new(PhysicalCallStats::default()));
         // Go `Open`'s `memory.NewTracker(e.ID(), -1)` + `AttachTo`.
         let start = Instant::now();
         let mem_tracker = ctx.statement_memory().write_accountant(i64::from(plan.id()));
@@ -220,7 +220,7 @@ impl DmlExec {
         let mut dml = Self::new(plan, ctx);
         // Go `collectRuntimeStatsEnabled`: the statement collects runtime stats.
         if dml.runtime_stats.is_some() {
-            dml.insert = Some(Arc::new(Mutex::new(super::dml::InsertRuntimeStat::default())));
+            dml.insert = Some(Mutex::new(super::dml::InsertRuntimeStat::default()));
         }
         dml
     }
@@ -234,18 +234,18 @@ impl DmlExec {
         let mut dml = Self::new(plan, ctx);
         // Go `collectRuntimeStatsEnabled`: the statement collects runtime stats.
         if dml.runtime_stats.is_some() {
-            dml.update = Some(Arc::new(super::dml::UpdateRuntimeStats::default()));
+            dml.update = Some(super::dml::UpdateRuntimeStats::default());
         }
         dml
     }
 
     /// The `updateRuntimeStats` this executor's runtime stats carry.
-    pub(crate) fn update_stats(&self) -> Option<&Arc<super::dml::UpdateRuntimeStats>> {
+    pub(crate) fn update_stats(&self) -> Option<&super::dml::UpdateRuntimeStats> {
         self.update.as_ref()
     }
 
     /// The `InsertRuntimeStat` this executor's runtime stats carry.
-    pub(crate) fn insert_stats(&self) -> Option<&Arc<Mutex<super::dml::InsertRuntimeStat>>> {
+    pub(crate) fn insert_stats(&self) -> Option<&Mutex<super::dml::InsertRuntimeStat>> {
         self.insert.as_ref()
     }
 
@@ -282,7 +282,7 @@ impl DmlExec {
     /// The root's open, its one `Next` (no rows: a write returns none) and
     /// its close, into the statement's `RuntimeStatsColl`, when the executor
     /// is dropped (its close time includes detaching its tracker).
-    fn flush_runtime_stats(&self) {
+    fn flush_runtime_stats(&mut self) {
         let (Some(stats), Some(calls)) = (&self.runtime_stats, &self.calls) else {
             return;
         };
@@ -295,17 +295,17 @@ impl DmlExec {
         let Some(source) = self.runtime_stats_source.as_ref() else {
             return;
         };
-        if let Some(insert) = &self.insert {
+        if let Some(insert) = self.insert.take() {
             source.register_stats(
                 self.plan_id,
                 Box::new(super::dml::RegisteredInsertRuntimeStat {
-                    stat: Arc::clone(insert),
+                    stat: insert,
                     basic_time: calls.open + calls.next + calls.close,
                 }),
             );
         }
-        if let Some(update) = &self.update {
-            source.register_stats(self.plan_id, Box::new(super::dml::RegisteredUpdateRuntimeStats(Arc::clone(update))));
+        if let Some(update) = self.update.take() {
+            source.register_stats(self.plan_id, Box::new(super::dml::RegisteredUpdateRuntimeStats(update)));
         }
         // Go `Close`'s first deferred registration, `writeStats`, runs last.
         if let Some(write) = &self.write {

@@ -345,7 +345,7 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        RECORDER.on_transaction_end(1 << 18, vec!["alpha".into()]);
+        RECORDER.on_transaction_end(1 << 18, vec!["alpha"]);
         assert_eq!(RECORDER.rows().len(), 1);
         assert_eq!(
             get_global_config().trx_summary.transaction_summary_capacity,

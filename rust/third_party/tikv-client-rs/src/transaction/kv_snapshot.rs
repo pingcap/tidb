@@ -1262,7 +1262,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
     }
 
     /// See [`crate::Transaction::set_request_source_type`].
-    pub fn set_request_source_type(&self, source_type: impl Into<String>) {
+    pub fn set_request_source_type(&self, source_type: impl Into<std::borrow::Cow<'static, str>>) {
         let mut mu = self.write_mu();
         mu.request_source.source_type = source_type.into();
         mu.cached_request_source = std::sync::OnceLock::new();

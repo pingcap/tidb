@@ -117,10 +117,10 @@ impl ReorgContext {
             return None;
         }
         let digest = self.cache_digest.as_ref()?.as_bytes().to_vec();
-        Some(std::sync::Arc::new(tidb_kv::SqlDigestTagger {
+        Some(tidb_kv::StatementTaggers::shared(std::sync::Arc::new(tidb_kv::SqlDigestTagger {
             keyspace_name: tidb_keyspace::get_keyspace_name_bytes_by_settings(),
             sql_digest: digest,
-        }))
+        })))
     }
 }
 

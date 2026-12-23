@@ -44,7 +44,7 @@ pub struct LockContext {
     /// Allows pessimistic locks acquired in shared mode to be upgraded to
     /// exclusive locks when those keys are locked again.
     pub allow_shared_lock_upgrade: bool,
-    values: Mutex<crate::util::fx_hash::FxHashMap<Vec<u8>, ReturnedValue>>,
+    values: Mutex<ReturnedValues>,
     pub max_locked_with_conflict_ts: u64,
     pub lock_expired: Option<Arc<AtomicU32>>,
     /// client-go `LockCtx.Stats`: the details of the latest `LockKeys`
@@ -54,6 +54,50 @@ pub struct LockContext {
     pub resource_group_tagger: Option<ResourceGroupTagger>,
     pub on_deadlock: Option<DeadlockHandler>,
     pub max_execution_deadline: Option<SystemTime>,
+}
+
+/// client-go `LockCtx.Values`. A lock call usually takes one key, whose
+/// result is held in place; the map holds the others.
+#[derive(Default)]
+struct ReturnedValues {
+    /// Set before anything goes to `rest`.
+    first: Option<(Vec<u8>, ReturnedValue)>,
+    rest: crate::util::fx_hash::FxHashMap<Vec<u8>, ReturnedValue>,
+}
+
+impl ReturnedValues {
+    fn reserve(&mut self, additional: usize) {
+        self.rest.reserve(additional.saturating_sub(usize::from(self.first.is_none())));
+    }
+
+    fn insert(&mut self, key: Vec<u8>, value: ReturnedValue) {
+        match &mut self.first {
+            None => self.first = Some((key, value)),
+            Some((first, held)) if *first == key => *held = value,
+            Some(_) => {
+                self.rest.insert(key, value);
+            }
+        }
+    }
+
+    fn get(&self, key: &[u8]) -> Option<&ReturnedValue> {
+        match &self.first {
+            Some((first, value)) if first.as_slice() == key => Some(value),
+            _ => self.rest.get(key),
+        }
+    }
+
+    fn len(&self) -> usize {
+        usize::from(self.first.is_some()) + self.rest.len()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&Vec<u8>, &ReturnedValue)> {
+        self.first.iter().map(|(key, value)| (key, value)).chain(&self.rest)
+    }
+
+    fn into_entries(self) -> impl Iterator<Item = (Vec<u8>, ReturnedValue)> {
+        self.first.into_iter().chain(self.rest)
+    }
 }
 
 impl Default for LockContext {
@@ -132,7 +176,7 @@ impl LockContext {
     /// and values are moved out of the context, not copied.
     pub fn take_values_not_locked(&mut self) -> impl Iterator<Item = (Vec<u8>, Option<Vec<u8>>)> {
         std::mem::take(self.values.get_mut().unwrap())
-            .into_iter()
+            .into_entries()
             .filter(|(_, value)| !value.already_locked && value.locked_with_conflict_ts == 0)
             .map(|(key, value)| (key, value.exists.then_some(value.value)))
     }
@@ -143,8 +187,8 @@ impl LockContext {
         self.values
             .lock()
             .unwrap()
-            .values()
-            .filter(|value| value.locked_with_conflict_ts != 0)
+            .iter()
+            .filter(|(_, value)| value.locked_with_conflict_ts != 0)
             .count()
     }
 
@@ -241,6 +285,37 @@ pub trait BatchGetter: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One key's result is held in place and the others in the map; a caller
+    /// sees one set of keys, the last result of a key written twice.
+    #[test]
+    fn a_lock_calls_results_are_one_map_wherever_they_are_held() {
+        let result = |value: &[u8], already_locked| ReturnedValue {
+            value: value.to_vec(),
+            exists: true,
+            already_locked,
+            ..ReturnedValue::default()
+        };
+        let mut context = LockContext::new(1, 0, SystemTime::now());
+        context.init_return_values(3);
+        assert_eq!(context.returned_values_len(), 0);
+        assert_eq!(context.value_not_locked(b"a"), (None, true));
+        for (key, value, locked) in [(b"a", b"1", false), (b"b", b"2", true), (b"c", b"3", false), (b"a", b"4", false), (b"b", b"5", true)] {
+            context.insert_returned_value(key.to_vec(), result(value, locked));
+        }
+        assert_eq!(context.returned_values_len(), 3);
+        assert_eq!(context.value_not_locked(b"a"), (Some(b"4".to_vec()), true));
+        assert_eq!(context.value_not_locked(b"b"), (None, false));
+        assert_eq!(context.returned_value(b"c"), Some(result(b"3", false)));
+        let mut seen = Vec::new();
+        context.for_each_value_not_locked(|key, value| seen.push((key.to_vec(), value.to_vec())));
+        seen.sort();
+        assert_eq!(seen, [(b"a".to_vec(), b"4".to_vec()), (b"c".to_vec(), b"3".to_vec())]);
+        let mut taken: Vec<_> = context.take_values_not_locked().collect();
+        taken.sort();
+        assert_eq!(taken, [(b"a".to_vec(), Some(b"4".to_vec())), (b"c".to_vec(), Some(b"3".to_vec()))]);
+        assert_eq!(context.returned_values_len(), 0);
+    }
 
     #[test]
     fn source_test_get_options() {

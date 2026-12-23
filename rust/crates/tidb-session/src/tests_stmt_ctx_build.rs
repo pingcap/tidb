@@ -639,6 +639,32 @@ fn a_prepared_write_resets_the_previous_statements_phases_in_place() {
     session.run("COMMIT").unwrap();
 }
 
+/// The next statement on the same table takes the names the last one
+/// observed: the room is one string's, whatever ran between them.
+#[test]
+fn a_statement_on_the_last_ones_table_copies_no_name() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE kept_names (id INT PRIMARY KEY, c1 INT)").unwrap();
+    session.run("INSERT INTO kept_names VALUES (1, 1)").unwrap();
+    let prepared = session.prepare_stmt("UPDATE kept_names SET c1 = c1 + 1 WHERE id = ?").unwrap();
+    let mut names = Vec::new();
+    session.run("BEGIN PESSIMISTIC").unwrap();
+    for _ in 0..3 {
+        session.execute_prepared_stmt(&prepared, &[tidb_param::PreparedValue::SignedLongLong(1)]).unwrap();
+        let spent = session.statement_handles.spent_observation.as_ref().unwrap();
+        let phases = spent.phases.lock().unwrap();
+        let [entry] = phases.tables.as_slice() else { panic!("one table: {:?}", phases.tables) };
+        assert_eq!((entry.db.as_str(), entry.table.as_str()), ("test", "kept_names"));
+        names.push((entry.db.as_ptr(), entry.table.as_ptr()));
+    }
+    assert_eq!(names[1], names[0]);
+    assert_eq!(names[2], names[0]);
+    // A statement that names no table reports none.
+    session.run("COMMIT").unwrap();
+    let spent = session.statement_handles.spent_observation.as_ref().unwrap();
+    assert!(spent.phases.lock().unwrap().tables.is_empty());
+}
+
 /// Go has one `SessionVars` whatever the statement: a write plans its reads
 /// under the session's `tidb_opt_enable_mpp_shared_cte_execution`
 /// (`buildWith`), and a read-shaped context (`EXPLAIN` of a write, DDL)

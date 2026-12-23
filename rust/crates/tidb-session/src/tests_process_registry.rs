@@ -204,9 +204,9 @@ fn prepared_statement_publishes_its_prepare_time_digest() {
     // Go's EXECUTE installs the digest fixed at PREPARE
     // (`InitSQLDigest`); the text is not normalized again, so the
     // published digest is exactly the caller's.
-    let prepared_digest = tidb_parser::normalize_digest("select c from t where id = ?")
-        .1
-        .to_string();
+    let prepared_digest = std::sync::Arc::clone(
+        tidb_parser::normalize_digest("select c from t where id = ?").1.shared_str(),
+    );
     {
         let _statement = guard.statement_started_with_digest(
             "select c from t where id = ?",
@@ -217,7 +217,7 @@ fn prepared_statement_publishes_its_prepare_time_digest() {
         let transactions = registry.transaction_snapshot();
         assert_eq!(
             transactions[0].current_sql_digest.as_deref(),
-            Some(prepared_digest.as_str())
+            Some(&*prepared_digest)
         );
     }
     // A statement without a known digest still derives it from the text.

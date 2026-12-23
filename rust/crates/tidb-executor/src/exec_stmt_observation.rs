@@ -102,6 +102,10 @@ pub struct StatementPhases {
     pub execution_started: bool,
     /// The tables the statement read or wrote, for the statement summary.
     pub tables: Vec<tidb_stmtsummary::statement_summary::TableEntry>,
+    /// Entries of the statements before this one, whose names the next
+    /// entry is written over: a statement on the same table as the last one
+    /// copies no name.
+    pub spare_tables: Vec<tidb_stmtsummary::statement_summary::TableEntry>,
     /// Go `StmtExecDetails.WriteSQLRespDuration`: the time the server spent
     /// writing this statement's result to the client.
     pub write_sql_resp: Duration,
@@ -118,9 +122,41 @@ impl StatementPhases {
     /// Starts the next statement's phases in this one's place, keeping the
     /// room its table list took (Go resets its cached `StmtCtx`).
     pub fn reset(&mut self, parse: Duration) {
-        let mut tables = std::mem::take(&mut self.tables);
-        tables.clear();
-        *self = Self { parse, parse_before_start: parse, tables, ..Self::default() };
+        self.set_tables(std::iter::empty());
+        let tables = std::mem::take(&mut self.tables);
+        let spare_tables = std::mem::take(&mut self.spare_tables);
+        *self = Self { parse, parse_before_start: parse, tables, spare_tables, ..Self::default() };
+    }
+
+    /// Go `StmtCtx.Tables = GetDBTableInfo(visitInfo)`: the distinct
+    /// `db`.`table` pairs of `names`, a global visit's empty pair left out.
+    pub fn set_tables<'a>(&mut self, names: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        /// A wide statement's names are not kept for the narrow ones after it.
+        const KEPT: usize = 8;
+        // Last first, so that the next list takes them in the same order.
+        while let Some(entry) = self.tables.pop() {
+            self.spare_tables.push(entry);
+        }
+        for (db, table) in names {
+            // Go `GetDBTableInfo` makes an entry for a pair its map has not
+            // seen.
+            if (db.is_empty() && table.is_empty())
+                || self.tables.iter().any(|entry| entry.db == db && entry.table == table)
+            {
+                continue;
+            }
+            let mut entry = self.spare_tables.pop().unwrap_or_else(|| tidb_stmtsummary::statement_summary::TableEntry {
+                db: String::new(),
+                table: String::new(),
+            });
+            for (kept, name) in [(&mut entry.db, db), (&mut entry.table, table)] {
+                if kept != name {
+                    name.clone_into(kept);
+                }
+            }
+            self.tables.push(entry);
+        }
+        self.spare_tables.truncate(KEPT);
     }
 
     /// Go `SetSlowLogItems` / `SummaryStmt`: `ExecRetryTime = TimeTotal -
