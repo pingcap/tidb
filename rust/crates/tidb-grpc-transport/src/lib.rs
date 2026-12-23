@@ -257,7 +257,12 @@ async fn send_body(mut body: Body, mut send: h2::SendStream<Bytes>) -> Result<()
     // a fast peer can already have closed the stream by a second write.
     let mut data = Bytes::new();
     std::future::poll_fn(|cx| loop {
-        let next = Pin::new(&mut body).poll_frame(cx);
+        // A failed body resets the stream, which drops data not sent yet: its
+        // error comes before a write that the stream may refuse.
+        let next = Pin::new(&mut body).poll_frame(cx).map_err(|error| {
+            send.send_reset(h2::Reason::CANCEL);
+            Unsent::Body(Status::from_error(error.into()))
+        })?;
         let end = matches!(next, Poll::Ready(None));
         // Flush even on Pending: a streaming caller may need a response
         // before it can produce its next message.
@@ -266,7 +271,7 @@ async fn send_body(mut body: Body, mut send: h2::SendStream<Bytes>) -> Result<()
                 .map_err(|error| Unsent::refused(error, &mut send))?;
         }
         match std::task::ready!(next) {
-            Some(Ok(frame)) => match frame.into_data() {
+            Some(frame) => match frame.into_data() {
                 Ok(chunk) => data = chunk,
                 Err(frame) => {
                     if let Ok(trailers) = frame.into_trailers() {
@@ -277,10 +282,6 @@ async fn send_body(mut body: Body, mut send: h2::SendStream<Bytes>) -> Result<()
                     }
                 }
             },
-            Some(Err(error)) => {
-                send.send_reset(h2::Reason::CANCEL);
-                return Poll::Ready(Err(Unsent::Body(Status::from_error(error.into()))));
-            }
             None => return Poll::Ready(Ok(())),
         }
     })

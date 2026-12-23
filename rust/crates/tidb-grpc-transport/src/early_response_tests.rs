@@ -154,17 +154,23 @@ async fn an_early_answer_is_the_result_of_the_call() {
 
 #[tokio::test]
 async fn a_failed_body_fails_the_call_with_its_own_status() {
-    for answered in [false, true] {
+    // The error may come with a message that is not written yet: the stream
+    // would refuse the message, but the body failed.
+    for (answered, message_first) in [(false, false), (false, true), (true, false), (true, true)] {
         let begun = begin().await;
         let mut kept = Some(begun.asked);
         if answered {
             answer_early(kept.take().unwrap());
             catch_up(begun.slot).await;
         }
+        if message_first {
+            begun.messages.send(message("second")).unwrap();
+        }
         begun.messages.send(Err(Status::data_loss("the source broke"))).unwrap();
         let status = finish(begun.call).await.unwrap_err();
-        assert_eq!(status.code(), Code::DataLoss, "answered: {answered}");
-        assert_eq!(status.message(), "the source broke");
+        let case = format!("answered: {answered}, message first: {message_first}");
+        assert_eq!(status.code(), Code::DataLoss, "{case}: {status:?}");
+        assert_eq!(status.message(), "the source broke", "{case}");
     }
 }
 
