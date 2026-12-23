@@ -22,18 +22,18 @@ import (
 
 const byteOrderBig byte = 0
 
-// convertInput converts WKB, or EWKB if ewkb, to the stored format. The result must go through
+// convertInput converts WKB, or EWKB if allowRootSRID, to the stored format. The result must go through
 // ParseColumnValue: member types, dimensions and POINT EMPTY's NaNs are left to it.
-func convertInput(in []byte, ewkb bool) ([]byte, error) {
-	c := converter{sridIn: ewkb}
+func convertInput(in []byte, allowRootSRID bool) ([]byte, error) {
+	c := converter{allowRootSRID: allowRootSRID}
 	return c.toStored(in)
 }
 
 // converter converts WKB or EWKB to the stored format, or a bare value to a client's WKB.
 type converter struct {
 	cursor
-	// sridIn takes an SRID in the root header, as EWKB has it.
-	sridIn bool
+	// allowRootSRID takes an SRID in the root header, as EWKB has it.
+	allowRootSRID bool
 	// noEmpty refuses every empty geometry except GEOMETRYCOLLECTION EMPTY, MySQL's only one.
 	noEmpty bool
 	// isoOut writes Z and M as ISO type codes instead of EWKB flags.
@@ -131,7 +131,7 @@ func (c *converter) geometry(depth int) error {
 	}
 	typ, d, hasSRID, ok := splitInputType(word)
 	// Only EWKB takes an SRID: WKB on 4326 is read in SRS axis order, EWKB longitude first.
-	if !ok || hasSRID && (depth > 1 || !c.sridIn) {
+	if !ok || hasSRID && (depth > 1 || !c.allowRootSRID) {
 		return ErrInvalid
 	}
 	if hasSRID {
