@@ -3945,9 +3945,10 @@ pub fn build_tiflash_replica_poll(
     catalog: std::sync::Arc<tidb_infoschema_issyncer::catalog_watch::InfoCache>,
     pd_http_client: Option<tikv_client::pd_http::Client>,
     ddl: Arc<dyn tidb_ddl::tiflash_replica_manager::TiFlashReplicaControl>,
+    scope: tidb_ddl::tiflash_replica_manager::KeyspaceScope,
 ) -> Option<tidb_ddl::tiflash_replica_manager::TiFlashReplicaPoller> {
     pd_http_client?;
-    Some(tidb_ddl::tiflash_replica_manager::TiFlashReplicaManager::new(catalog, ddl).spawn())
+    Some(tidb_ddl::tiflash_replica_manager::TiFlashReplicaManager::new(catalog, ddl).in_keyspace(scope).spawn())
 }
 
 #[cfg(test)]

@@ -515,6 +515,7 @@ impl MemTableRetriever for InstanceStateRetriever {
                 &read.columns,
                 extractor,
                 &stores,
+                crate::tiflash_system_table_keyspace::viewer_keyspace_id(self.viewer.keyspace.as_deref())?,
                 self.viewer.tiflash_system_table.as_deref(),
                 catalog,
             );

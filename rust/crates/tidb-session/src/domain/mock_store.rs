@@ -80,11 +80,12 @@ impl MockStoreDomain {
     /// Go `testkit.CreateMockStoreAndDomainForKS` and its keyspace ID allocator.
     pub fn create_for_keyspace(keyspace:&str)->Result<Arc<Self>,String> {
         let users=ConfiguredUserStore::parse("root\t%\tmysql_native_password\t\n").map_err(|error|format!("configured user store: {error:?}"))?;
-        Self::create_for_keyspace_with(keyspace,users)
+        Self::create_for_keyspace_with(keyspace,users,0)
     }
 
-    /// [`Self::create_for_keyspace`] whose node has the accounts and global variables of `users`.
-    pub(crate) fn create_for_keyspace_with(keyspace:&str,users:ConfiguredUserStore)->Result<Arc<Self>,String> {
+    /// [`Self::create_for_keyspace`] whose node has the accounts and global variables of `users`,
+    /// over a store with `mock_tiflash` TiFlash stores.
+    pub(crate) fn create_for_keyspace_with(keyspace:&str,users:ConfiguredUserStore,mock_tiflash:usize)->Result<Arc<Self>,String> {
         assert!(tidb_config_kerneltype::is_next_gen());
         static KEYSPACE_IDS:std::sync::atomic::AtomicU32=std::sync::atomic::AtomicU32::new(0);
         let id=if keyspace=="SYSTEM" {0x00ff_fffe} else {KEYSPACE_IDS.fetch_add(1,Ordering::SeqCst)+1};
@@ -92,7 +93,7 @@ impl MockStoreDomain {
         config.global_config.keyspace_name=keyspace.to_owned();
         let users=Arc::new(users);
         let meta=tikv_client::proto::keyspacepb::KeyspaceMeta {keyspace:Some(tikv_client::proto::keyspacepb::keyspace_meta::Keyspace::Id(id)),name:keyspace.into(),..Default::default()};
-        let stack=super::unistore_node::unistore_cluster_session_stack_from_for_keyspace(&config,&users,None,None,None,0,Some(meta)).map_err(|error|format!("unistore stack: {error:?}"))?;
+        let stack=super::unistore_node::unistore_cluster_session_stack_from_for_keyspace(&config,&users,None,None,None,mock_tiflash,Some(meta)).map_err(|error|format!("unistore stack: {error:?}"))?;
         // Go's bootstrap runs `InitDistTaskLoop`. In a user keyspace that
         // only installs the DXF service task manager over the SYSTEM
         // keyspace's pool (`GetKSSessPool(SYSTEM)`, resolved through

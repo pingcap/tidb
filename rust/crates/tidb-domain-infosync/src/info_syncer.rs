@@ -38,6 +38,8 @@ use tikv_client::request::{ApiV2Codec, KeyMode};
 use tidb_domain_serverinfo::serverinfo::ServerInfo;
 use tidb_domain_serverinfo::serverinfo_syncer::Syncer as ServerInfoSyncer;
 
+use tidb_domain_affinity::PdAffinityClient;
+
 use crate::label_manager::{LabelRuleManager, MockLabelManager};
 use crate::pd_http::PdHttpClient;
 use crate::placement_manager::{self, MockPlacementManager, PlacementManager};
@@ -58,6 +60,7 @@ pub struct InfoSyncer {
     placement_manager: RwLock<Arc<dyn PlacementManager>>,
     schedule_manager: RwLock<Arc<dyn ScheduleManager>>,
     tiflash_replica_manager: RwLock<Arc<dyn TiFlashReplicaManager>>,
+    affinity_client: RwLock<Option<Arc<dyn PdAffinityClient>>>,
     resource_manager_client: RwLock<Arc<dyn ResourceManagerClient>>,
     pd_http_cli: RwLock<Option<Arc<dyn PdHttpClient>>>,
     /// Go `InfoSyncer.serverInfoSyncer`: the domain's server-info syncer,
@@ -79,6 +82,7 @@ impl Default for InfoSyncer {
             placement_manager: RwLock::new(Arc::new(MockPlacementManager::default())),
             schedule_manager: RwLock::new(Arc::new(MockScheduleManager::default())),
             tiflash_replica_manager: RwLock::new(Arc::new(MockTiFlashReplicaManagerCtx::default())),
+            affinity_client: RwLock::new(None),
             resource_manager_client: RwLock::new(Arc::new(MockResourceManagerClient::new())),
             pd_http_cli: RwLock::new(None),
             server_info_syncer: RwLock::new(None),
@@ -277,6 +281,19 @@ impl InfoSyncer {
     /// The domain's server-info syncer, if installed.
     pub fn server_info_syncer(&self) -> Option<Arc<ServerInfoSyncer>> {
         read(&self.server_info_syncer)
+    }
+
+    /// Go `InfoSyncer` init's `affinity.InitManager(is.pdHTTPCli)`: the
+    /// process's affinity manager asks PD through the client of the info
+    /// syncer the calling thread reads ([`crate::affinity_keyspace`]).
+    pub fn init_affinity_manager(&self, client: Option<Arc<dyn PdAffinityClient>>) {
+        write(&self.affinity_client, client.clone());
+        tidb_domain_affinity::init_manager(crate::affinity_keyspace::entered_client(client));
+    }
+
+    /// This syncer's PD affinity client, `None` without PD.
+    pub fn affinity_client(&self) -> Option<Arc<dyn PdAffinityClient>> {
+        read(&self.affinity_client)
     }
 }
 
@@ -579,11 +596,12 @@ fn columnar_progress(
     ready_of: &dyn Fn(&ColumnarStatusResp, &pd_http::StoreInfo) -> Result<u64, String>,
 ) -> Result<f64, String> {
     let security = tiflash_replica_manager().security();
+    let keyspace_id = crate::tiflash_keyspace::keyspace_id(get().codec());
     let mut ready = 0;
     let mut total = 0;
     for store_stat in tikv_stores {
         let addr = &store_stat.store.status_address;
-        let Ok(columnar_status) = collect_columnar_status(&security, addr, table_id, index_id) else {
+        let Ok(columnar_status) = collect_columnar_status(&security, addr, keyspace_id, table_id, index_id) else {
             tidb_logutil::bg_logger().error(
                 "Fail to get columnar status from TiKV.",
                 &[

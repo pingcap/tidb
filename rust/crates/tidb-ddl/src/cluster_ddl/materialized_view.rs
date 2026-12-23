@@ -3921,13 +3921,6 @@ pub(super) fn cleanup_mview_out_of_place_cutover_after_commit(
             ],
         );
     }
-    // A multi-keyspace node leaves the process-wide TiFlash progress cache
-    // alone (design §10 phase 2): its entries are named by bare table IDs,
-    // which another tenant on this node may also use. The tenant's own alert
-    // row is gone above.
-    if tidb_keyspace::is_multi_keyspace_mode() {
-        return;
-    }
     // "Stage-1 MVs and MLogs are non-partitioned. Retain their progress
     // until cutover commits, then remove the entries for both retired
     // physical IDs."

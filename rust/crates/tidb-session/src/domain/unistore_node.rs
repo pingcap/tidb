@@ -921,7 +921,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     };
     factory.set_stats_lease(config.stats_lease.slow_save_interval());
     factory.install_store_keyspace(opener.store().get_keyspace().to_owned());
-    factory.install_info_syncer(info_syncer);
+    factory.install_info_syncer(Arc::clone(&info_syncer));
     // Go `dom.ResourceGroupsController()`: the domain's statements read its
     // controller.
     crate::domain::resource_groups_controller::bind_resource_groups_controller(
@@ -1026,6 +1026,10 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
 
     let tiflash_replica_poll =
         tidb_ddl::tiflash_replica_manager::TiFlashReplicaManager::new(tiflash_catalog, tiflash_replica_control)
+            .in_keyspace(tidb_ddl::tiflash_replica_manager::KeyspaceScope {
+                info_syncer: Arc::clone(&info_syncer),
+                vardef: users.global_vars().vardef(),
+            })
             .spawn();
 
     Ok(UnistoreClusterStack {

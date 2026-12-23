@@ -778,22 +778,13 @@ pub(super) fn on_add_table_partition(
             tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/sleepBeforeReplicaOnly", |val| {
                 tidb_goruntime::proc::sleep(std::time::Duration::from_secs(u64::try_from(val.int()).unwrap_or(0)));
             });
-            // A multi-keyspace node neither reads the new partitions'
-            // replication from PD nor writes their progress into the
-            // process-wide cache, both named by bare partition IDs (design
-            // §10 phase 2): a step that can be cancelled is refused, and one
-            // that cannot finishes without them.
-            let tiflash_pd = match &info.tiflash_replica {
-                Some(replica) if replica.read().available => super::step_pd_write("TIFLASH REPLICA")?,
-                _ => true,
-            };
             // Here need do some tiflash replica complement check.
             if let Some(replica) = info.tiflash_replica.clone() {
                 let (available, count) = {
                     let replica = replica.read();
                     (replica.available, replica.count)
                 };
-                if available && tiflash_pd {
+                if available {
                     // For available state, the new added partition should wait it's replica to
                     // be finished. Otherwise the query to this partition will be blocked.
                     let adding = partition.read().adding_definitions.snapshot();
@@ -822,12 +813,10 @@ pub(super) fn on_add_table_partition(
                 if replica.read().available {
                     for definition in part_info.definitions.snapshot().iter() {
                         // Go: a failed cache update only logs.
-                        if tiflash_pd {
-                            tidb_domain_infosync::info_syncer::update_tiflash_progress_cache(
-                                definition.id,
-                                1.0,
-                            );
-                        }
+                        tidb_domain_infosync::info_syncer::update_tiflash_progress_cache(
+                            definition.id,
+                            1.0,
+                        );
                     }
                     let mut replica = replica.write();
                     let mut ids = replica
@@ -1268,7 +1257,7 @@ pub(super) fn on_truncate_table_partition(
             // job instead of finishing the truncate, and passing the post
             // definitions also backfills missing groups for untouched
             // partitions (e.g. tables created before PD supported affinity).
-            if info.affinity.is_some() && super::step_pd_write("AFFINITY")? {
+            if info.affinity.is_some() {
                 let inherit_policy_from =
                     crate::ddl_affinity::affinity_policy_sources_of_truncate_partition(txn.keyspace(), &info, &old_ids, &new_ids);
                 if let Err(error) = crate::ddl_affinity::create_replacement_affinity_groups_in_pd(
@@ -1306,7 +1295,7 @@ pub(super) fn on_truncate_table_partition(
             // here before publishing new partition ids so PD errors can
             // still roll back cleanly instead of retrying indefinitely in
             // delete-reorganization.
-            if info.affinity.is_some() && !args.read().affinity_groups_prepared.get() && super::step_pd_write("AFFINITY")? {
+            if info.affinity.is_some() && !args.read().affinity_groups_prepared.get() {
                 let mut post_definitions = partition.read().definitions.snapshot();
                 replace_truncate_partitions(&mut post_definitions, &old_ids, &new_ids);
                 let inherit_policy_from =
@@ -1427,7 +1416,7 @@ pub(super) fn on_truncate_table_partition(
             // already published the replacement without preparing affinity
             // groups. Retry on failure because the replacement is already
             // visible.
-            if info.affinity.is_some() && !args.read().affinity_groups_prepared.get() && super::step_pd_write("AFFINITY")? {
+            if info.affinity.is_some() && !args.read().affinity_groups_prepared.get() {
                 let inherit_policy_from =
                     crate::ddl_affinity::affinity_policy_sources_of_truncate_partition(txn.keyspace(), &info, &old_ids, &new_ids);
                 crate::ddl_affinity::create_replacement_affinity_groups_in_pd(txn.keyspace(), &info, &inherit_policy_from, &[])
