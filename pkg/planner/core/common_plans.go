@@ -39,6 +39,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/costusage"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/table"
@@ -915,10 +916,11 @@ type Explain struct {
 	ExecStmt                ast.StmtNode
 	RuntimeStatsColl        *execdetails.RuntimeStatsColl
 
-	Rows            [][]string
-	BriefBinaryPlan string
-	ruResult        *ExplainRUResult
-	ruResultSet     bool
+	Rows                [][]string
+	BriefBinaryPlan     string
+	TargetLivePlanGuard func(func(scalarSubQs []any) error) (bool, error)
+	ruResult            *ExplainRUResult
+	ruResultSet         bool
 }
 
 // SetRUResult transfers one calculator result to Explain for later RU-format
@@ -934,6 +936,34 @@ func (e *Explain) SetRUResult(result *ExplainRUResult) {
 	e.ruResult = result
 }
 
+// HasBriefBinaryPlan reports in O(1) whether p produces a non-empty brief binary
+// plan without walking or serializing the operator tree.
+func HasBriefBinaryPlan(p base.Plan) bool {
+	if p == nil {
+		return false
+	}
+	if exec, ok := p.(*Execute); ok {
+		p = exec.Plan
+		if p == nil {
+			return false
+		}
+	}
+	planCtx := p.SCtx()
+	if planCtx == nil || planCtx.GetSessionVars().StmtCtx.ReadsMaskedColumn {
+		return false
+	}
+	if len(p.TP()) != 0 || p.ID() != 0 {
+		return true
+	}
+	if explain, ok := p.(*Explain); ok {
+		if explain.TargetPlan == nil || explain.BriefBinaryPlan != "" || explain.TargetLivePlanGuard != nil || explain.TargetPlan.SCtx() != explain.SCtx() {
+			return false
+		}
+		return HasBriefBinaryPlan(explain.TargetPlan)
+	}
+	return false
+}
+
 // GetBriefBinaryPlan returns the binary plan of the plan for explainfor.
 func GetBriefBinaryPlan(p base.Plan) string {
 	var plan base.Plan = p
@@ -943,6 +973,9 @@ func GetBriefBinaryPlan(p base.Plan) string {
 	// If the plan is a prepared statement, get execute.Plan.
 	if exec, ok := p.(*Execute); ok {
 		plan = exec.Plan
+		if plan == nil {
+			return ""
+		}
 	}
 	// Get plan context and statement context
 	planCtx := plan.SCtx()
@@ -954,6 +987,47 @@ func GetBriefBinaryPlan(p base.Plan) string {
 	}
 	flat := FlattenPhysicalPlan(plan, true)
 	return BinaryPlanStrFromFlatPlan(planCtx, flat, true)
+}
+
+// BuildBriefBinaryPlanSnapshot builds the brief binary plan lazily using
+// statement-scoped state captured when ProcessInfo was recorded, using locked
+// tracker lookups and without mutating StmtCtx.IgnoreExplainIDSuffix.
+func BuildBriefBinaryPlanSnapshot(
+	p base.Plan,
+	stmtCtx *stmtctx.StatementContext,
+	runtimeStatsColl *execdetails.RuntimeStatsColl,
+	scalarSubQs []any,
+) string {
+	var plan base.Plan = p
+	if plan == nil {
+		return ""
+	}
+	if exec, ok := p.(*Execute); ok {
+		plan = exec.Plan
+		if plan == nil {
+			return ""
+		}
+	}
+	planCtx := plan.SCtx()
+	if planCtx == nil {
+		return ""
+	}
+	if stmtCtx != nil && stmtCtx.ReadsMaskedColumn {
+		return ""
+	}
+	flat := FlattenPhysicalPlanWithScalarSubQ(plan, true, scalarSubQs)
+	binary := binaryDataFromFlatPlanWithRuntime(planCtx, flat, true, &binaryPlanRuntimeSnapshot{
+		stmtCtx:          stmtCtx,
+		runtimeStatsColl: runtimeStatsColl,
+	})
+	if binary == nil {
+		return ""
+	}
+	proto, err := binary.Marshal()
+	if err != nil {
+		return ""
+	}
+	return plancodec.Compress(proto)
 }
 
 // GetExplainAnalyzeRowsForPlan get explain rows for plan.
@@ -1129,17 +1203,16 @@ func (e *Explain) renderResultForVars() error {
 	return nil
 }
 
-func (e *Explain) shouldDecodeBriefBinaryPlan() bool {
-	if e.BriefBinaryPlan == "" {
-		return false
+func (e *Explain) decodeBriefBinaryPlanRows() error {
+	if strings.ToLower(e.Format) != types.ExplainFormatBrief && strings.ToLower(e.Format) != types.ExplainFormatROW && strings.ToLower(e.Format) != types.ExplainFormatVerbose {
+		return errors.Errorf("explain format '%s' for connection is not supported now", e.Format)
 	}
-	if e.RuntimeStatsColl == nil {
-		return true
+	rows, err := plancodec.DecodeBinaryPlan4Connection(e.BriefBinaryPlan, strings.ToLower(e.Format), false)
+	if err != nil {
+		return err
 	}
-	// Prepared Execute plans can keep ParamMarker or DeferredExpr nodes whose values
-	// belong to the original execution context, so live rendering may evaluate missing params.
-	_, isExecute := e.TargetPlan.(*Execute)
-	return isExecute
+	e.Rows = rows
+	return nil
 }
 
 // RenderResult renders the explain result as specified format.
@@ -1197,15 +1270,33 @@ func (e *Explain) RenderResult() error {
 	}
 	// EXPLAIN FOR CONNECTION should prefer the live runtime stats collector because
 	// BriefBinaryPlan is only a snapshot taken when ProcessInfo was recorded.
-	if e.shouldDecodeBriefBinaryPlan() {
+	if e.BriefBinaryPlan != "" {
+		_, isExecute := e.TargetPlan.(*Execute)
+		if e.RuntimeStatsColl == nil || isExecute {
+			return e.decodeBriefBinaryPlanRows()
+		}
+	}
+	if e.TargetLivePlanGuard != nil && e.TargetPlan.SCtx() != e.SCtx() {
 		if strings.ToLower(e.Format) != types.ExplainFormatBrief && strings.ToLower(e.Format) != types.ExplainFormatROW && strings.ToLower(e.Format) != types.ExplainFormatVerbose {
 			return errors.Errorf("explain format '%s' for connection is not supported now", e.Format)
 		}
-		rows, err := plancodec.DecodeBinaryPlan4Connection(e.BriefBinaryPlan, strings.ToLower(e.Format), false)
+		if e.SCtx() != nil {
+			e.SCtx().GetSessionVars().StmtCtx.InExplainStmt = true
+		}
+		ran, err := e.TargetLivePlanGuard(func(scalarSubQs []any) error {
+			flat := FlattenPhysicalPlanWithScalarSubQ(e.TargetPlan, true, scalarSubQs)
+			e.Rows = explainFlatPlanInRowFormat(flat, e.Format, e.Analyze, e.RuntimeStatsColl, false)
+			return nil
+		})
 		if err != nil {
 			return err
 		}
-		e.Rows = rows
+		if ran {
+			return nil
+		}
+		if e.BriefBinaryPlan != "" {
+			return e.decodeBriefBinaryPlanRows()
+		}
 		return nil
 	}
 	// Ensure StmtCtx.ExplainFormat is set to match e.Format so shouldRemoveColumnNumbers can access it
@@ -1277,23 +1368,28 @@ func (e *Explain) RenderResult() error {
 // ExplainFlatPlanInRowFormat returns the explain result in row format.
 func ExplainFlatPlanInRowFormat(flat *FlatPhysicalPlan, format string, analyze bool,
 	runtimeStatsColl *execdetails.RuntimeStatsColl) (rows [][]string) {
+	return explainFlatPlanInRowFormat(flat, format, analyze, runtimeStatsColl, true)
+}
+
+func explainFlatPlanInRowFormat(flat *FlatPhysicalPlan, format string, analyze bool,
+	runtimeStatsColl *execdetails.RuntimeStatsColl, mutatePlanStmtCtx bool) (rows [][]string) {
 	if flat == nil || len(flat.Main) == 0 || flat.InExplain {
 		return
 	}
 	for _, flatOp := range flat.Main {
-		rows = prepareOperatorInfo(flatOp, format, analyze,
-			runtimeStatsColl, rows)
+		rows = prepareOperatorInfoWithStmtCtxOpt(flatOp, format, analyze,
+			runtimeStatsColl, rows, mutatePlanStmtCtx)
 	}
 	for _, cte := range flat.CTEs {
 		for _, flatOp := range cte {
-			rows = prepareOperatorInfo(flatOp, format, analyze,
-				runtimeStatsColl, rows)
+			rows = prepareOperatorInfoWithStmtCtxOpt(flatOp, format, analyze,
+				runtimeStatsColl, rows, mutatePlanStmtCtx)
 		}
 	}
 	for _, subQ := range flat.ScalarSubQueries {
 		for _, flatOp := range subQ {
-			rows = prepareOperatorInfo(flatOp, format, analyze,
-				runtimeStatsColl, rows)
+			rows = prepareOperatorInfoWithStmtCtxOpt(flatOp, format, analyze,
+				runtimeStatsColl, rows, mutatePlanStmtCtx)
 		}
 	}
 	return
@@ -1352,20 +1448,21 @@ func getRuntimeInfoStr(ctx base.PlanContext, p base.Plan, runtimeStatsColl *exec
 			return
 		}
 	}
-	rootStats, copStats, memTracker, diskTracker := getRuntimeInfo(ctx, p, runtimeStatsColl)
+	statsSnap := runtimeStatsColl.FormatPlanStats(p.ID())
+	_, _, memTracker, diskTracker := getRuntimeInfo(ctx, p, runtimeStatsColl)
 	actRows = "0"
 	memoryInfo = "N/A"
 	diskInfo = "N/A"
-	if rootStats != nil {
-		actRows = strconv.FormatInt(rootStats.GetActRows(), 10)
-		analyzeInfo = rootStats.String()
+	if statsSnap.HasRootStats {
+		actRows = strconv.FormatInt(statsSnap.RootActRows, 10)
+		analyzeInfo = statsSnap.RootSummary
 	}
-	if copStats != nil {
+	if statsSnap.HasCopStats {
 		if len(analyzeInfo) > 0 {
 			analyzeInfo += ", "
 		}
-		analyzeInfo += copStats.String()
-		actRows = strconv.FormatInt(copStats.GetActRows(), 10)
+		analyzeInfo += statsSnap.CopExecInfo
+		actRows = strconv.FormatInt(statsSnap.CopActRows, 10)
 	}
 	if memTracker != nil {
 		memoryInfo = memTracker.FormatBytes(memTracker.MaxConsumed())
@@ -1394,8 +1491,14 @@ func getRuntimeInfo(ctx base.PlanContext, p base.Plan, runtimeStatsColl *execdet
 	if runtimeStatsColl != nil && runtimeStatsColl.ExistsCopStats(explainID) {
 		copStats = runtimeStatsColl.GetCopStats(explainID)
 	}
-	memTracker = ctx.GetSessionVars().StmtCtx.MemTracker.SearchTrackerWithoutLock(p.ID())
-	diskTracker = ctx.GetSessionVars().StmtCtx.DiskTracker.SearchTrackerWithoutLock(p.ID())
+	if stmtCtx := ctx.GetSessionVars().StmtCtx; stmtCtx != nil {
+		if stmtCtx.MemTracker != nil {
+			memTracker = stmtCtx.MemTracker.SearchTracker(p.ID())
+		}
+		if stmtCtx.DiskTracker != nil {
+			diskTracker = stmtCtx.DiskTracker.SearchTracker(p.ID())
+		}
+	}
 	return
 }
 
@@ -1403,13 +1506,18 @@ func getRuntimeInfo(ctx base.PlanContext, p base.Plan, runtimeStatsColl *execdet
 // operator id, estimated rows, task type, access object and other operator info.
 func prepareOperatorInfo(flatOp *FlatOperator, format string, analyze bool,
 	runtimeStatsColl *execdetails.RuntimeStatsColl, rows [][]string) [][]string {
+	return prepareOperatorInfoWithStmtCtxOpt(flatOp, format, analyze, runtimeStatsColl, rows, true)
+}
+
+func prepareOperatorInfoWithStmtCtxOpt(flatOp *FlatOperator, format string, analyze bool,
+	runtimeStatsColl *execdetails.RuntimeStatsColl, rows [][]string, mutatePlanStmtCtx bool) [][]string {
 	p := flatOp.Origin
 	if p.ExplainID().String() == "_0" {
 		return rows
 	}
 	taskType, id := getExplainIDAndTaskTp(flatOp)
 
-	estRows, estCost, costFormula, accessObject, operatorInfo := getOperatorInfo(p, format)
+	estRows, estCost, costFormula, accessObject, operatorInfo := getOperatorInfoWithStmtCtxOpt(p, format, mutatePlanStmtCtx)
 
 	var row []string
 	if analyze || runtimeStatsColl != nil {
@@ -1647,6 +1755,10 @@ func (e *Explain) prepareOperatorInfoForJSONFormat(p base.Plan, taskType, explai
 }
 
 func getOperatorInfo(p base.Plan, format string) (estRows, estCost, costFormula, accessObject, operatorInfo string) {
+	return getOperatorInfoWithStmtCtxOpt(p, format, true)
+}
+
+func getOperatorInfoWithStmtCtxOpt(p base.Plan, format string, mutatePlanStmtCtx bool) (estRows, estCost, costFormula, accessObject, operatorInfo string) {
 	pp, isPhysicalPlan := p.(base.PhysicalPlan)
 	estRows = "N/A"
 	estCost = "N/A"
@@ -1654,7 +1766,7 @@ func getOperatorInfo(p base.Plan, format string) (estRows, estCost, costFormula,
 	sctx := p.SCtx()
 	// Ensure StmtCtx.ExplainFormat is set before calling ExplainInfo() so shouldRemoveColumnNumbers can access it
 	// format is already normalized to lowercase when passed from ExplainFlatPlanInRowFormat (which uses e.Format)
-	if sctx != nil {
+	if sctx != nil && mutatePlanStmtCtx {
 		stmtCtx := sctx.GetSessionVars().StmtCtx
 		stmtCtx.InExplainStmt = true
 		stmtCtx.ExplainFormat = format
@@ -1691,6 +1803,43 @@ func getOperatorInfo(p base.Plan, format string) (estRows, estCost, costFormula,
 	return estRows, estCost, costFormula, accessObject, operatorInfo
 }
 
+type binaryPlanRuntimeSnapshot struct {
+	stmtCtx          *stmtctx.StatementContext
+	runtimeStatsColl *execdetails.RuntimeStatsColl
+}
+
+func getRuntimeInfoFromSnapshot(explainCtx base.PlanContext, p base.Plan, snap *binaryPlanRuntimeSnapshot) (
+	statsSnap execdetails.FormattedPlanRuntimeStats,
+	memTracker *memory.Tracker,
+	diskTracker *memory.Tracker,
+) {
+	explainID := p.ID()
+	if snap == nil {
+		var coll *execdetails.RuntimeStatsColl
+		if stmtCtx := explainCtx.GetSessionVars().StmtCtx; stmtCtx != nil {
+			coll = stmtCtx.RuntimeStatsColl
+			if stmtCtx.MemTracker != nil {
+				memTracker = stmtCtx.MemTracker.SearchTracker(explainID)
+			}
+			if stmtCtx.DiskTracker != nil {
+				diskTracker = stmtCtx.DiskTracker.SearchTracker(explainID)
+			}
+		}
+		statsSnap = coll.FormatPlanStats(explainID)
+		return
+	}
+	statsSnap = snap.runtimeStatsColl.FormatPlanStats(explainID)
+	if snap.stmtCtx != nil {
+		if snap.stmtCtx.MemTracker != nil {
+			memTracker = snap.stmtCtx.MemTracker.SearchTracker(explainID)
+		}
+		if snap.stmtCtx.DiskTracker != nil {
+			diskTracker = snap.stmtCtx.DiskTracker.SearchTracker(explainID)
+		}
+	}
+	return
+}
+
 // BinaryPlanStrFromFlatPlan generates the compressed and encoded binary plan from a FlatPhysicalPlan.
 func BinaryPlanStrFromFlatPlan(explainCtx base.PlanContext, flat *FlatPhysicalPlan, briefBinaryPlan bool) string {
 	binary := binaryDataFromFlatPlan(explainCtx, flat, briefBinaryPlan)
@@ -1706,7 +1855,16 @@ func BinaryPlanStrFromFlatPlan(explainCtx base.PlanContext, flat *FlatPhysicalPl
 }
 
 func binaryDataFromFlatPlan(explainCtx base.PlanContext, flat *FlatPhysicalPlan, briefBinaryPlan bool) *tipb.ExplainData {
-	if len(flat.Main) == 0 {
+	return binaryDataFromFlatPlanWithRuntime(explainCtx, flat, briefBinaryPlan, nil)
+}
+
+func binaryDataFromFlatPlanWithRuntime(
+	explainCtx base.PlanContext,
+	flat *FlatPhysicalPlan,
+	briefBinaryPlan bool,
+	snap *binaryPlanRuntimeSnapshot,
+) *tipb.ExplainData {
+	if flat == nil || len(flat.Main) == 0 {
 		return nil
 	}
 	// Please see comments in EncodeFlatPlan() for this case.
@@ -1717,46 +1875,54 @@ func binaryDataFromFlatPlan(explainCtx base.PlanContext, flat *FlatPhysicalPlan,
 	res := &tipb.ExplainData{}
 	for _, op := range flat.Main {
 		// We assume that runtime stats are available to this plan tree if any operator in the "Main" has runtime stats.
-		rootStats, copStats, _, _ := getRuntimeInfo(explainCtx, op.Origin, nil)
-		if rootStats != nil || copStats != nil {
+		statsSnap, _, _ := getRuntimeInfoFromSnapshot(explainCtx, op.Origin, snap)
+		if statsSnap.HasRootStats || statsSnap.HasCopStats {
 			res.WithRuntimeStats = true
 			break
 		}
 	}
-	res.Main = binaryOpTreeFromFlatOps(explainCtx, flat.Main, briefBinaryPlan)
+	res.Main = binaryOpTreeFromFlatOps(explainCtx, flat.Main, briefBinaryPlan, snap)
 	for _, explainedCTE := range flat.CTEs {
-		res.Ctes = append(res.Ctes, binaryOpTreeFromFlatOps(explainCtx, explainedCTE, briefBinaryPlan))
+		res.Ctes = append(res.Ctes, binaryOpTreeFromFlatOps(explainCtx, explainedCTE, briefBinaryPlan, snap))
 	}
 	for _, subQ := range flat.ScalarSubQueries {
-		res.Subqueries = append(res.Subqueries, binaryOpTreeFromFlatOps(explainCtx, subQ, briefBinaryPlan))
+		res.Subqueries = append(res.Subqueries, binaryOpTreeFromFlatOps(explainCtx, subQ, briefBinaryPlan, snap))
 	}
 	return res
 }
 
-func binaryOpTreeFromFlatOps(explainCtx base.PlanContext, ops FlatPlanTree, briefBinaryPlan bool) *tipb.ExplainOperator {
+func binaryOpTreeFromFlatOps(
+	explainCtx base.PlanContext,
+	ops FlatPlanTree,
+	briefBinaryPlan bool,
+	snap *binaryPlanRuntimeSnapshot,
+) *tipb.ExplainOperator {
 	operators := make([]tipb.ExplainOperator, len(ops))
 
 	// First phase: Generate all operators with normal processing (including ID suffix)
 	for i, op := range ops {
-		binaryOpFromFlatOp(explainCtx, op, &operators[i])
+		binaryOpFromFlatOp(explainCtx, op, &operators[i], snap)
 	}
 
-	// Second phase: If briefBinaryPlan is true, set IgnoreExplainIDSuffix and generate BriefName
+	// Second phase: Generate BriefName and BriefOperatorInfo without mutating StmtCtx.IgnoreExplainIDSuffix.
 	if briefBinaryPlan && len(ops) > 0 && ops[0].Origin.SCtx() != nil {
-		stmtCtx := ops[0].Origin.SCtx().GetSessionVars().StmtCtx
-		originalIgnore := stmtCtx.IgnoreExplainIDSuffix
-		stmtCtx.IgnoreExplainIDSuffix = true
-
 		for i, op := range ops {
-			operators[i].BriefName = op.ExplainID().String()
-			switch op.Origin.(type) {
-			case *physicalop.PhysicalTableReader, *physicalop.PhysicalIndexReader, *physicalop.PhysicalHashJoin,
-				*physicalop.PhysicalIndexJoin, *physicalop.PhysicalIndexHashJoin, *physicalop.PhysicalMergeJoin:
-				operators[i].BriefOperatorInfo = op.Origin.ExplainInfo()
+			operators[i].BriefName = physicalop.BriefExplainID(op.Origin, op.IsINLProbeChild)
+			switch v := op.Origin.(type) {
+			case *physicalop.PhysicalTableReader:
+				operators[i].BriefOperatorInfo = v.BriefExplainInfo()
+			case *physicalop.PhysicalIndexReader:
+				operators[i].BriefOperatorInfo = v.BriefExplainInfo()
+			case *physicalop.PhysicalHashJoin:
+				operators[i].BriefOperatorInfo = v.BriefExplainInfo()
+			case *physicalop.PhysicalIndexJoin:
+				operators[i].BriefOperatorInfo = v.BriefExplainInfo()
+			case *physicalop.PhysicalIndexHashJoin:
+				operators[i].BriefOperatorInfo = v.BriefExplainInfo()
+			case *physicalop.PhysicalMergeJoin:
+				operators[i].BriefOperatorInfo = v.BriefExplainInfo()
 			}
 		}
-
-		stmtCtx.IgnoreExplainIDSuffix = originalIgnore
 	}
 
 	// Build the tree structure
@@ -1768,7 +1934,12 @@ func binaryOpTreeFromFlatOps(explainCtx base.PlanContext, ops FlatPlanTree, brie
 	return &operators[0]
 }
 
-func binaryOpFromFlatOp(explainCtx base.PlanContext, fop *FlatOperator, out *tipb.ExplainOperator) {
+func binaryOpFromFlatOp(
+	explainCtx base.PlanContext,
+	fop *FlatOperator,
+	out *tipb.ExplainOperator,
+	snap *binaryPlanRuntimeSnapshot,
+) {
 	out.Name = fop.ExplainID().String()
 	switch fop.Label {
 	case BuildSide:
@@ -1810,23 +1981,15 @@ func binaryOpFromFlatOp(explainCtx base.PlanContext, fop *FlatOperator, out *tip
 	}
 
 	// Runtime info
-	rootStats, copStats, memTracker, diskTracker := getRuntimeInfo(explainCtx, fop.Origin, nil)
-	if rootStats != nil {
-		basic, groups := rootStats.MergeStats()
-		if basic != nil {
-			out.RootBasicExecInfo = basic.String()
-		}
-		for _, group := range groups {
-			str := group.String()
-			if len(str) > 0 {
-				out.RootGroupExecInfo = append(out.RootGroupExecInfo, str)
-			}
-		}
-		out.ActRows = uint64(rootStats.GetActRows())
+	statsSnap, memTracker, diskTracker := getRuntimeInfoFromSnapshot(explainCtx, fop.Origin, snap)
+	if statsSnap.HasRootStats {
+		out.RootBasicExecInfo = statsSnap.RootBasicExecInfo
+		out.RootGroupExecInfo = statsSnap.RootGroupExecInfo
+		out.ActRows = uint64(statsSnap.RootActRows)
 	}
-	if copStats != nil {
-		out.CopExecInfo = copStats.String()
-		out.ActRows = uint64(copStats.GetActRows())
+	if statsSnap.HasCopStats {
+		out.CopExecInfo = statsSnap.CopExecInfo
+		out.ActRows = uint64(statsSnap.CopActRows)
 	}
 	if memTracker != nil {
 		out.MemoryBytes = memTracker.MaxConsumed()

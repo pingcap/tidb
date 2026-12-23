@@ -17,6 +17,8 @@ package sessmgr
 import (
 	"fmt"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
@@ -64,4 +66,58 @@ func TestProcessInfoShallowCP(t *testing.T) {
 	require.True(t, cp.MemTracker == info.MemTracker)
 	require.True(t, cp.RedactSQL == info.RedactSQL)
 	require.True(t, cp.SessionAlias == info.SessionAlias)
+}
+
+func TestBriefBinaryPlanHolderLazyCloneAndInvalidate(t *testing.T) {
+	var calls atomic.Int32
+	holder := NewBriefBinaryPlanHolder(func() string {
+		calls.Add(1)
+		return "encoded-plan"
+	})
+	info := &ProcessInfo{ID: 1}
+	info.SetBriefBinaryPlanHolder(holder)
+
+	require.True(t, info.HasBriefBinaryPlan())
+	require.False(t, holder.IsMaterializedForTest())
+	require.Zero(t, calls.Load())
+
+	cloned := info.Clone()
+	require.Same(t, info.BriefBinaryPlanHolder(), cloned.BriefBinaryPlanHolder())
+	require.False(t, holder.IsMaterializedForTest())
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			val, ok := cloned.GetBriefBinaryPlanIfValid()
+			require.True(t, ok)
+			require.Equal(t, "encoded-plan", val)
+		}()
+	}
+	wg.Wait()
+	require.Equal(t, int32(1), calls.Load())
+	require.True(t, holder.IsMaterializedForTest())
+
+	// Invalidate after materialization preserves the cached plan string.
+	info.InvalidateBriefBinaryPlan()
+	val, ok := info.GetBriefBinaryPlanIfValid()
+	require.True(t, ok)
+	require.Equal(t, "encoded-plan", val)
+	require.True(t, info.HasBriefBinaryPlan())
+
+	// Invalidate before materialization detaches the builder without running it.
+	var unbuiltCalls atomic.Int32
+	unbuilt := &ProcessInfo{ID: 2}
+	unbuilt.SetBriefBinaryPlanHolder(NewBriefBinaryPlanHolder(func() string {
+		unbuiltCalls.Add(1)
+		return "never-built"
+	}))
+	require.True(t, unbuilt.HasBriefBinaryPlan())
+	unbuilt.InvalidateBriefBinaryPlan()
+	require.False(t, unbuilt.HasBriefBinaryPlan())
+	val, ok = unbuilt.GetBriefBinaryPlanIfValid()
+	require.False(t, ok)
+	require.Empty(t, val)
+	require.Zero(t, unbuiltCalls.Load())
 }

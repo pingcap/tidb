@@ -1059,7 +1059,11 @@ func (s *Server) GetUserProcessList() map[uint64]*sessmgr.ProcessInfo {
 	defer s.rwlock.RUnlock()
 	rs := make(map[uint64]*sessmgr.ProcessInfo)
 	for _, client := range s.clients {
-		if pi := client.ctx.ShowProcess(); pi != nil {
+		tc := client.getCtx()
+		if tc == nil {
+			continue
+		}
+		if pi := sessmgr.PeekProcessInfo(tc.Session); pi != nil {
 			rs[pi.ID] = pi
 		}
 	}

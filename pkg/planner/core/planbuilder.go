@@ -6324,7 +6324,18 @@ func (b *PlanBuilder) buildExplainFor(explainFor *ast.ExplainForStmt) (base.Plan
 	if explainForFormat != types.ExplainFormatBrief && explainForFormat != types.ExplainFormatROW && explainForFormat != types.ExplainFormatVerbose {
 		return nil, errors.Errorf("explain format '%s' for connection is not supported now", explainForFormat)
 	}
-	return b.buildExplainPlan(targetPlan, explainForFormat, processInfo.BriefBinaryPlan, false, false, nil, processInfo.RuntimeStatsColl, "", "")
+	briefBinaryPlan, valid := processInfo.GetBriefBinaryPlanIfValid()
+	if !valid {
+		return &Explain{Format: explainForFormat}, nil
+	}
+	p, err := b.buildExplainPlan(targetPlan, explainForFormat, briefBinaryPlan, false, false, nil, processInfo.RuntimeStatsColl, "", "")
+	if err != nil {
+		return nil, err
+	}
+	if explainPlan, ok := p.(*Explain); ok && processInfo.BriefBinaryPlanHolder() != nil {
+		explainPlan.TargetLivePlanGuard = processInfo.WithLivePlanGuard
+	}
+	return p, nil
 }
 
 // getHintedStmtThroughPlanDigest gets the hinted SQL like `select /*+ ... */ * from t where ...` from `stmt_summary`

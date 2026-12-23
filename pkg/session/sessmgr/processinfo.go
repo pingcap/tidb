@@ -19,6 +19,8 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/tidb/pkg/infoschema/issyncer/mdldef"
@@ -70,7 +72,7 @@ type ProcessInfo struct {
 	ResourceGroupName     string
 	SessionAlias          string
 	RedactSQL             string
-	BriefBinaryPlan       string
+	briefBinaryPlan       *BriefBinaryPlanHolder
 	IndexNames            []string
 	TableIDs              []int64
 	OOMAlarmVariablesInfo OOMAlarmVariablesInfo
@@ -87,6 +89,242 @@ type ProcessInfo struct {
 func (pi *ProcessInfo) Clone() *ProcessInfo {
 	cp := *pi
 	return &cp
+}
+
+// BriefBinaryPlanHolder lazily computes and caches a statement's brief binary
+// plan so SetProcessInfo does not serialize plans on the hot query path when no
+// consumer (such as EXPLAIN FOR CONNECTION or OOM alarm) inspects them.
+// Keeping the synchronization state behind a pointer allows ProcessInfo.Clone()
+// to remain a shallow copy while sharing the materialized result safely.
+type BriefBinaryPlanHolder struct {
+	mu          sync.Mutex
+	observed    atomic.Bool
+	scalarSubQs []any
+	build       func() string
+	val         string
+	done        bool
+	invalidated bool
+	detached    bool
+}
+
+// NewBriefBinaryPlanHolder creates a lazy BriefBinaryPlanHolder backed by build.
+func NewBriefBinaryPlanHolder(build func() string, scalarSubQs ...[]any) *BriefBinaryPlanHolder {
+	if build == nil {
+		return nil
+	}
+	var subQs []any
+	if len(scalarSubQs) > 0 {
+		subQs = scalarSubQs[0]
+	}
+	return &BriefBinaryPlanHolder{
+		scalarSubQs: subQs,
+		build:       build,
+	}
+}
+
+// MarkObserved records that this ProcessInfo was exposed to an external caller
+// via ShowProcess() / GetProcessInfo(), so FinalizeOnStmtReset will materialize
+// the snapshot before the owning session mutates StmtCtx or cached plans.
+func (h *BriefBinaryPlanHolder) MarkObserved() {
+	if h != nil {
+		h.observed.Store(true)
+	}
+}
+
+// Get materializes (if still pending) and returns the brief binary plan string,
+// along with whether the snapshot is still valid.
+func (h *BriefBinaryPlanHolder) Get() (string, bool) {
+	if h == nil {
+		return "", false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.done {
+		if h.build != nil {
+			h.val = h.build()
+			h.build = nil
+		}
+		h.done = true
+	}
+	return h.val, !h.invalidated
+}
+
+// HasPlan reports whether the holder can still produce or already holds a non-empty
+// brief binary plan without triggering lazy materialization.
+func (h *BriefBinaryPlanHolder) HasPlan() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.invalidated {
+		return false
+	}
+	if h.done {
+		return len(h.val) > 0
+	}
+	return h.build != nil
+}
+
+// Invalidate detaches an unmaterialized builder without building it.
+// Already-materialized plan strings remain intact.
+func (h *BriefBinaryPlanHolder) Invalidate() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	if !h.done {
+		h.build = nil
+		h.done = true
+		h.invalidated = true
+	}
+	h.detached = true
+	h.mu.Unlock()
+}
+
+// FinalizeOnStmtReset runs on the owning session right before ResetContextOfStmt
+// mutates StmtCtx, PlanCacheParams, or cached plans for the next statement.
+// Unobserved holders are invalidated with zero serialization cost; externally
+// observed holders are materialized once before session state is recycled.
+func (h *BriefBinaryPlanHolder) FinalizeOnStmtReset() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.done {
+		if h.observed.Load() && h.build != nil {
+			h.val = h.build()
+		} else {
+			h.invalidated = true
+		}
+		h.build = nil
+		h.done = true
+	}
+	h.detached = true
+}
+
+// WithLivePlanGuard executes fn under h.mu only while the owning session is still
+// attached to this statement (has not yet entered ResetContextOfStmt for a later
+// statement). If already detached, it returns ran=false without calling fn.
+func (h *BriefBinaryPlanHolder) WithLivePlanGuard(fn func(scalarSubQs []any) error) (bool, error) {
+	if h == nil {
+		return false, nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.detached || h.invalidated {
+		return false, nil
+	}
+	return true, fn(h.scalarSubQs)
+}
+
+// IsMaterializedForTest reports whether the brief binary plan has been built
+// (excluding invalidated holders).
+func (h *BriefBinaryPlanHolder) IsMaterializedForTest() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.done && !h.invalidated
+}
+
+// MarkBriefBinaryPlanObserved marks the holder as externally observed.
+func (pi *ProcessInfo) MarkBriefBinaryPlanObserved() {
+	if pi == nil {
+		return
+	}
+	pi.briefBinaryPlan.MarkObserved()
+}
+
+// GetBriefBinaryPlan returns the brief binary plan, materializing it on demand.
+func (pi *ProcessInfo) GetBriefBinaryPlan() string {
+	if pi == nil {
+		return ""
+	}
+	val, _ := pi.briefBinaryPlan.Get()
+	return val
+}
+
+// GetBriefBinaryPlanIfValid returns the brief binary plan and whether the
+// snapshot has not been invalidated by a subsequent statement on the session.
+func (pi *ProcessInfo) GetBriefBinaryPlanIfValid() (string, bool) {
+	if pi == nil {
+		return "", false
+	}
+	return pi.briefBinaryPlan.Get()
+}
+
+// HasBriefBinaryPlan reports whether ProcessInfo holds a valid pending or
+// materialized brief binary plan without forcing serialization.
+func (pi *ProcessInfo) HasBriefBinaryPlan() bool {
+	if pi == nil {
+		return false
+	}
+	return pi.briefBinaryPlan.HasPlan()
+}
+
+// InvalidateBriefBinaryPlan detaches an unmaterialized brief binary plan.
+func (pi *ProcessInfo) InvalidateBriefBinaryPlan() {
+	if pi == nil {
+		return
+	}
+	pi.briefBinaryPlan.Invalidate()
+}
+
+// FinalizeBriefBinaryPlanOnStmtReset finalizes or invalidates the holder when
+// the owning session starts resetting statement context for a new statement.
+func (pi *ProcessInfo) FinalizeBriefBinaryPlanOnStmtReset() {
+	if pi == nil {
+		return
+	}
+	pi.briefBinaryPlan.FinalizeOnStmtReset()
+}
+
+// WithLivePlanGuard runs fn under the holder lock if the statement is still attached.
+func (pi *ProcessInfo) WithLivePlanGuard(fn func(scalarSubQs []any) error) (bool, error) {
+	if pi == nil {
+		return false, nil
+	}
+	return pi.briefBinaryPlan.WithLivePlanGuard(fn)
+}
+
+// BriefBinaryPlanHolder returns the underlying lazy brief binary plan holder.
+func (pi *ProcessInfo) BriefBinaryPlanHolder() *BriefBinaryPlanHolder {
+	if pi == nil {
+		return nil
+	}
+	return pi.briefBinaryPlan
+}
+
+// SetBriefBinaryPlanHolder sets the lazy brief binary plan holder.
+func (pi *ProcessInfo) SetBriefBinaryPlanHolder(h *BriefBinaryPlanHolder) {
+	if pi == nil {
+		return
+	}
+	pi.briefBinaryPlan = h
+}
+
+// ProcessInfoPeeker returns the current ProcessInfo without marking its lazy
+// brief binary plan as externally observed.
+type ProcessInfoPeeker interface {
+	PeekProcessInfo() *ProcessInfo
+}
+
+// PeekProcessInfo returns s's ProcessInfo without marking it externally observed
+// when s implements ProcessInfoPeeker, falling back to ShowProcess() otherwise.
+func PeekProcessInfo(s any) *ProcessInfo {
+	if s == nil {
+		return nil
+	}
+	if peeker, ok := s.(ProcessInfoPeeker); ok {
+		return peeker.PeekProcessInfo()
+	}
+	if sp, ok := s.(interface{ ShowProcess() *ProcessInfo }); ok {
+		return sp.ShowProcess()
+	}
+	return nil
 }
 
 // ToRowForShow returns []interface{} for the row data of "SHOW [FULL] PROCESSLIST".

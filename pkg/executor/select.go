@@ -48,6 +48,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/planctx"
 	plannerutil "github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/fixcontrol"
+	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
@@ -310,7 +311,7 @@ func getMaxExecutionDeadline(sctx sessionctx.Context) (time.Time, bool) {
 	if sctx == nil {
 		return time.Time{}, false
 	}
-	processInfo := sctx.ShowProcess()
+	processInfo := sessmgr.PeekProcessInfo(sctx)
 	if processInfo == nil || processInfo.Time.IsZero() || processInfo.MaxExecutionTime == 0 {
 		return time.Time{}, false
 	}
@@ -949,6 +950,12 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 			}
 		}
 	}()
+	if pi := sessmgr.PeekProcessInfo(ctx); pi != nil {
+		if _, ok := s.(*ast.ExplainForStmt); ok {
+			_ = pi.GetBriefBinaryPlan()
+		}
+		pi.FinalizeBriefBinaryPlanOnStmtReset()
+	}
 	vars := ctx.GetSessionVars()
 	// Scalar subquery plans belong to the statement being planned. Clear the
 	// registry before plan selection, including fast and cached plans that can

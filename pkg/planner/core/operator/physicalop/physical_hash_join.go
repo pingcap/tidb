@@ -210,15 +210,21 @@ func (p *PhysicalHashJoin) Clone(newCtx base.PlanContext) (base.PhysicalPlan, er
 
 // ExplainInfo implements Plan interface.
 func (p *PhysicalHashJoin) ExplainInfo() string {
-	return p.explainInfo(false)
+	return p.explainInfo(false, false)
+}
+
+// BriefExplainInfo returns ExplainInfo without child operator ID suffixes,
+// without mutating StmtCtx.IgnoreExplainIDSuffix.
+func (p *PhysicalHashJoin) BriefExplainInfo() string {
+	return p.explainInfo(false, true)
 }
 
 // ExplainNormalizedInfo implements Plan interface.
 func (p *PhysicalHashJoin) ExplainNormalizedInfo() string {
-	return p.explainInfo(true)
+	return p.explainInfo(true, false)
 }
 
-func (p *PhysicalHashJoin) explainInfo(normalized bool) string {
+func (p *PhysicalHashJoin) explainInfo(normalized bool, briefID bool) string {
 	sortedExplainExpressionList := expression.SortedExplainExpressionList
 	if normalized {
 		sortedExplainExpressionList = func(_ expression.EvalContext, exprs []expression.Expression) []byte {
@@ -237,7 +243,7 @@ func (p *PhysicalHashJoin) explainInfo(normalized bool) string {
 	}
 
 	buffer.WriteString(p.JoinType.String())
-	explainJoinLeftSide(buffer, p.JoinType.IsInnerJoin(), normalized, p.Children()[0])
+	explainJoinLeftSide(buffer, p.JoinType.IsInnerJoin(), normalized, p.Children()[0], briefID)
 	evalCtx := p.SCtx().GetExprCtx().GetEvalCtx()
 	if len(p.EqualConditions) > 0 {
 		if normalized {

@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -84,7 +85,7 @@ func TestExplainFor(t *testing.T) {
 	}
 	tkRoot.MustQuery("select * from t1;")
 	tkRootProcess = tkRoot.Session().ShowProcess()
-	require.NotEmpty(t, tkRootProcess.BriefBinaryPlan)
+	require.NotEmpty(t, tkRootProcess.GetBriefBinaryPlan())
 	targetPlan, ok := tkRootProcess.Plan.(base.Plan)
 	require.True(t, ok)
 	statsColl := execdetails.NewRuntimeStatsColl(nil)
@@ -929,4 +930,106 @@ func TestIssue55669(t *testing.T) {
 		}
 	}
 	require.True(t, ok)
+}
+
+func TestBriefBinaryPlanLazyOnNormalQueries(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tkObserver := testkit.NewTestKit(t, store)
+
+	tk.MustExec("use test")
+	tkObserver.MustExec("use test")
+	tk.MustExec("set @@tidb_enable_collect_execution_info=0")
+	tk.MustExec("set tidb_enable_non_prepared_plan_cache=1")
+	tk.MustExec("create table t_lazy_brief(id int primary key, v int, key idx_v(v))")
+	tk.MustExec("insert into t_lazy_brief values (1, 10), (2, 20)")
+
+	// Non-plan statements should not even allocate a lazy brief binary plan holder.
+	tk.MustExec("set @lazy_var = 1")
+	require.Nil(t, tk.Session().ShowProcess().BriefBinaryPlanHolder())
+	tk.MustExec("begin")
+	require.Nil(t, tk.Session().ShowProcess().BriefBinaryPlanHolder())
+	tk.MustExec("commit")
+	require.Nil(t, tk.Session().ShowProcess().BriefBinaryPlanHolder())
+
+	// Normal and plan-cached queries should never materialize BriefBinaryPlan when unobserved.
+	tk.MustQuery("select * from t_lazy_brief where id = 1").Check(testkit.Rows("1 10"))
+	unobservedHolder := sessmgr.PeekProcessInfo(tk.Session()).BriefBinaryPlanHolder()
+	require.NotNil(t, unobservedHolder)
+	require.False(t, unobservedHolder.IsMaterializedForTest())
+
+	// Running subsequent statements invalidates the unobserved holder without ever serializing it.
+	tk.MustQuery("select * from t_lazy_brief where id = 2").Check(testkit.Rows("2 20"))
+	require.False(t, unobservedHolder.IsMaterializedForTest())
+	require.False(t, unobservedHolder.HasPlan())
+
+	// Externally observing via ShowProcess() marks observed without eagerly materializing.
+	observedPi := tk.Session().ShowProcess()
+	observedHolder := observedPi.BriefBinaryPlanHolder()
+	require.NotNil(t, observedHolder)
+	require.False(t, observedHolder.IsMaterializedForTest())
+	// When the session moves to the next statement, an observed holder is finalized before StmtCtx reset.
+	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+	require.True(t, observedHolder.IsMaterializedForTest())
+
+	// Run one more query and verify EXPLAIN FOR CONNECTION lazily materializes it on demand.
+	tk.MustQuery("select * from t_lazy_brief where v = 20").Check(testkit.Rows("2 20"))
+	pi := tk.Session().ShowProcess()
+	holder := pi.BriefBinaryPlanHolder()
+	require.NotNil(t, holder)
+	require.False(t, holder.IsMaterializedForTest())
+
+	tkObserver.Session().SetSessionManager(&testkit.MockSessionManager{PS: []*sessmgr.ProcessInfo{pi}})
+	rows := tkObserver.MustQuery(fmt.Sprintf("explain for connection %d", pi.ID)).Rows()
+	require.NotEmpty(t, rows)
+	require.True(t, holder.IsMaterializedForTest())
+}
+
+func TestExplainForConcurrentLazyRace(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tkWorker := testkit.NewTestKit(t, store)
+	tkWorker.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost", CurrentUser: true, AuthUsername: "root", AuthHostname: "%"}, nil, nil, nil)
+	tkWorker.MustExec("use test")
+	tkWorker.MustExec("set tidb_enable_non_prepared_plan_cache=1")
+	tkWorker.MustExec("set tidb_enable_prepared_plan_cache=1")
+	tkWorker.MustExec("create table t_race1(id int primary key, k int, v varchar(16), key idx_k(k))")
+	tkWorker.MustExec("create table t_race2(id int primary key, k int)")
+	tkWorker.MustExec("insert into t_race1 values (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c')")
+	tkWorker.MustExec("insert into t_race2 values (1, 10), (2, 20)")
+	tkWorker.MustExec("prepare stmt_race from 'select * from t_race1 where k = ?'")
+	tkWorker.MustExec("set @rk = 10")
+
+	var stop atomic.Bool
+	var wg util.WaitGroupWrapper
+	wg.Run(func() {
+		defer stop.Store(true)
+		for i := range 200 {
+			if i%2 == 0 {
+				tkWorker.MustExec("set @@tidb_enable_collect_execution_info=0")
+			} else {
+				tkWorker.MustExec("set @@tidb_enable_collect_execution_info=1")
+			}
+			tkWorker.MustQuery(fmt.Sprintf("select * from t_race1 where id = %d", (i%3)+1))
+			tkWorker.MustQuery(fmt.Sprintf("select t1.v from t_race1 t1 left join t_race2 t2 on t1.k = t2.k where t1.k >= %d", (i%3)*10))
+			tkWorker.MustQuery("execute stmt_race using @rk")
+		}
+	})
+
+	for range 2 {
+		tkObs := testkit.NewTestKit(t, store)
+		tkObs.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost", CurrentUser: true, AuthUsername: "root", AuthHostname: "%"}, nil, nil, nil)
+		tkObs.MustExec("use test")
+		wg.Run(func() {
+			for !stop.Load() {
+				pi := tkWorker.Session().ShowProcess()
+				if pi == nil {
+					continue
+				}
+				_ = pi.GetBriefBinaryPlan()
+				tkObs.Session().SetSessionManager(&testkit.MockSessionManager{PS: []*sessmgr.ProcessInfo{pi}})
+				_, _ = tkObs.Exec(fmt.Sprintf("explain for connection %d", pi.ID))
+			}
+		})
+	}
+	wg.Wait()
 }
