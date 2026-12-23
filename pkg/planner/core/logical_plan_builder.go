@@ -6001,7 +6001,11 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName ast.CI
 			}
 		}
 		failpoint.Inject("BuildDataSourceFailed", func() {})
-		return nil, err
+		// Binding exploration may skip this error. Finish the normal nested-view,
+		// definer and SHOW VIEW checks before returning it.
+		if !b.checkStaleViewPrivileges || !plannererrors.IsMissingSchemaObject(err) {
+			return nil, err
+		}
 	}
 	pm := privilege.GetPrivilegeManager(b.ctx)
 	if viewDepth != 0 &&
@@ -6024,6 +6028,9 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName ast.CI
 
 	if b.ctx.GetSessionVars().StmtCtx.InExplainStmt {
 		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.ShowViewPriv, dbName.L, tableInfo.Name.L, "", plannererrors.ErrViewNoExplain)
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	if len(tableInfo.Columns) != selectLogicalPlan.Schema().Len() {

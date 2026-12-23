@@ -327,6 +327,8 @@ func testExplainExploreStaleView(t *testing.T) {
 	tk.MustExec("create view outer_v as select * from v")
 	tk.MustExec("create global binding using select * from outer_v")
 	digest := tk.MustQuery("show global bindings").Rows()[0][9].(string)
+	tk.MustExec("create global binding using select * from v")
+	viewDigest := tk.MustQuery("select sql_digest from mysql.bind_info where bind_sql like '%`v`%'").Rows()[0][0].(string)
 	tk.MustExec("create global binding using select a from t")
 	// Give the valid binding the same lookup digest as the view binding.
 	tk.MustExec("update mysql.bind_info set sql_digest = ? where bind_sql like '%`t`%'", digest)
@@ -334,6 +336,25 @@ func testExplainExploreStaleView(t *testing.T) {
 	plans, err := handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), digest, false)
 	require.NoError(t, err)
 	require.Len(t, plans, 2)
+
+	tk.MustExec("create user 'reader'@'%'")
+	tk.MustExec("grant select on test.v to 'reader'@'%'")
+	reader := testkit.NewTestKit(t, store)
+	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "reader", Hostname: "%"}, nil, nil, nil))
+	tk.MustExec("grant select, show view on test.outer_v to 'view_owner'@'%'")
+	owner := testkit.NewTestKit(t, store)
+	require.NoError(t, owner.Session().Auth(&auth.UserIdentity{Username: "view_owner", Hostname: "%"}, nil, nil, nil))
+	checkViewDenied := func() {
+		t.Helper()
+		// The reader lacks SHOW VIEW on v, and the owner lacks SELECT on the nested v.
+		plans, err := handle.ExplorePlansForSQL(reader.Session().GetPlanCtx(), viewDigest, false)
+		require.True(t, plannererrors.ErrViewNoExplain.Equal(err), "got %v", err)
+		require.Empty(t, plans)
+		plans, err = handle.ExplorePlansForSQL(owner.Session().GetPlanCtx(), digest, false)
+		require.True(t, plannererrors.ErrViewNoExplain.Equal(err), "got %v", err)
+		require.Empty(t, plans)
+	}
+	checkViewDenied()
 
 	tk.MustExec("revoke select on test.t from 'view_owner'@'%'")
 	plans, err = handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), digest, false)
@@ -343,6 +364,11 @@ func testExplainExploreStaleView(t *testing.T) {
 	tk.MustExec("grant select on test.t to 'view_owner'@'%'")
 	tk.MustExec("alter table t drop column b")
 	tk.MustGetErrCode("select * from outer_v", mysql.ErrViewInvalid)
+	checkViewDenied()
+	tk.MustExec("grant show view on test.v to 'reader'@'%'")
+	plans, err = handle.ExplorePlansForSQL(reader.Session().GetPlanCtx(), viewDigest, false)
+	require.NoError(t, err)
+	require.Empty(t, plans)
 	plans, err = handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), digest, false)
 	require.NoError(t, err)
 	require.Len(t, plans, 1)

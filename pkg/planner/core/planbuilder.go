@@ -368,6 +368,8 @@ type PlanBuilder struct {
 	// disableSubQueryPreprocessing indicates whether to pre-process uncorrelated sub-queries in rewriting stage.
 	disableSubQueryPreprocessing bool
 
+	checkStaleViewPrivileges bool
+
 	// noDecorrelate indicates whether decorrelation should be disabled for correlated aggregates in subqueries
 	noDecorrelate bool
 
@@ -557,6 +559,15 @@ type PlanBuilderOptNoExecution struct{}
 // Apply implements the interface PlanBuilderOpt.
 func (PlanBuilderOptNoExecution) Apply(builder *PlanBuilder) {
 	builder.disableSubQueryPreprocessing = true
+}
+
+// PlanBuilderOptCheckStaleViewPrivileges keeps collecting view privileges when
+// a missing schema object would let binding exploration skip the plan.
+type PlanBuilderOptCheckStaleViewPrivileges struct{}
+
+// Apply implements the interface PlanBuilderOpt.
+func (PlanBuilderOptCheckStaleViewPrivileges) Apply(builder *PlanBuilder) {
+	builder.checkStaleViewPrivileges = true
 }
 
 // PlanBuilderOptAllowCastArray means the plan builder should allow build cast(... as ... array).

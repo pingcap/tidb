@@ -1077,15 +1077,20 @@ func checkBindingPrivileges(sctx sessionctx.Context, stmt ast.StmtNode) error {
 	defer planBuilderPool.Put(builder.ResetForReuse())
 	builder.Init(sctx.GetPlanCtx(), ret.InfoSchema, hintProcessor)
 	core.PlanBuilderOptNoExecution{}.Apply(builder)
+	core.PlanBuilderOptCheckStaleViewPrivileges{}.Apply(builder)
 	// Building also applies SEM and view-definer checks using the caller's manager.
-	if _, err := buildLogicalPlan(ctx, sctx.GetPlanCtx(), nodeW, builder); err != nil {
-		return err
+	_, buildErr := buildLogicalPlan(ctx, sctx.GetPlanCtx(), nodeW, builder)
+	if buildErr != nil && !plannererrors.IsMissingSchemaObject(buildErr) {
+		return buildErr
 	}
+	// A privilege denial must take precedence over a skippable schema error.
 	if pm := privilege.GetPrivilegeManager(sctx); pm != nil {
 		visitInfo := core.VisitInfo4PrivCheck(ctx, ret.InfoSchema, stmt, builder.GetVisitInfo())
-		return core.CheckPrivilege(sctx.GetSessionVars().ActiveRoles, pm, visitInfo)
+		if err := core.CheckPrivilege(sctx.GetSessionVars().ActiveRoles, pm, visitInfo); err != nil {
+			return err
+		}
 	}
-	return nil
+	return buildErr
 }
 
 func calculatePlanDigestFunc(sctx sessionctx.Context, stmt ast.StmtNode) (planDigest string, err error) {
