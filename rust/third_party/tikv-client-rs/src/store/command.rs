@@ -95,6 +95,9 @@ impl CommandType {
     /// command identity. Native-only or currently unsupported commands remain
     /// `None` and are reported as `Unknown`, matching `CmdType.String`'s
     /// fallback.
+    ///
+    /// Inlined, so that a constant label leaves a constant command.
+    #[inline(always)]
     pub fn from_request_label(label: &str) -> Option<Self> {
         match label {
             "kv_get" => Some(Self::Get),

@@ -1563,12 +1563,12 @@ impl<PdC: PdClient> KvStore<PdC> {
         stats: Option<Arc<crate::RegionRequestRuntimeStats>>,
     ) -> Result<Box<dyn std::any::Any>> {
         let started_at = std::time::Instant::now();
-        let label = request.label();
+        let command = request.command();
         let result = self
             .send_request_with_store_type_unrecorded(address, request, store_type, timeout)
             .await;
         if let Some(stats) = &stats {
-            if let Some(command) = crate::store::CommandType::from_request_label(label) {
+            if let Some(command) = command {
                 stats.record_rpc(command, started_at.elapsed());
             }
             if let Err(error) = &result {

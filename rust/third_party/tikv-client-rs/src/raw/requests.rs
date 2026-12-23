@@ -810,6 +810,10 @@ impl Request for RawCoprocessorRequest {
         self.inner.label()
     }
 
+    fn command(&self) -> Option<crate::store::CommandType> {
+        self.inner.command()
+    }
+
     fn as_any(&self) -> &dyn Any {
         self.inner.as_any()
     }

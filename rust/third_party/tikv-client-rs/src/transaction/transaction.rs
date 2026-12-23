@@ -1652,7 +1652,7 @@ impl<PdC: PdClient> PointGet<PdC> {
         replica_read_config: ReplicaReadConfig,
         read_lock_context: &ReadLockContext,
         lock_resolver_context: &ResolveLocksContext,
-        request_source: &str,
+        request_source: String,
         key: Key,
         need_commit_ts: bool,
     ) -> impl Future<Output = Result<Option<ValueEntry>>> + Send {
@@ -1684,7 +1684,7 @@ impl<PdC: PdClient> PointGet<PdC> {
             replica_read_config,
             request,
         );
-        plan.set_request_source(request_source.to_owned());
+        plan.set_request_source(request_source);
         plan.set_priority(priority);
         plan.set_not_fill_cache(not_fill_cache);
         plan.set_isolation_level(isolation_level);
@@ -1759,7 +1759,7 @@ impl<PdC: PdClient> PointGet<PdC> {
         read_replica_scope: &str,
         replica_read_config: ReplicaReadConfig,
         read_lock_context: &ReadLockContext,
-        request_source: &str,
+        request_source: String,
         key: Key,
         need_commit_ts: bool,
     ) -> DirectGetAttempt<PdC>
@@ -1793,7 +1793,7 @@ impl<PdC: PdClient> PointGet<PdC> {
             replica_read_config,
             request,
         );
-        plan.set_request_source(request_source.to_owned());
+        plan.set_request_source(request_source);
         plan.set_priority(priority);
         plan.set_not_fill_cache(not_fill_cache);
         plan.set_isolation_level(isolation_level);

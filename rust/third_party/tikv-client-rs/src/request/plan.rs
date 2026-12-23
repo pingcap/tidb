@@ -1023,7 +1023,7 @@ impl<Req: KvRequest> Dispatch<Req> {
         let started_at = Instant::now();
         // The request's own counter and timer share the send's clock reads
         // (`started_at`, `rpc_duration`) rather than taking their own.
-        let stats = crate::stats::tikv_stats_with_start(self.request.label(), started_at);
+        let stats = crate::stats::tikv_stats_with_start(self.request.command(), self.request.label(), started_at);
         // The tokens the controller grants at once (a burstable group, or
         // one within its fill rate); a group that must wait is left to
         // `admit_wait`.
@@ -1247,7 +1247,7 @@ impl<Req: KvRequest> Dispatch<Req> {
         // read once for every account of this send.
         let rpc_duration = started_at.elapsed();
         if let Some(runtime_stats) = &self.env.region_request_runtime_stats {
-            if let Some(command) = CommandType::from_request_label(self.request.label()) {
+            if let Some(command) = self.request.command() {
                 runtime_stats.record_rpc(command, rpc_duration);
             }
             if let Err(error) = &result {

@@ -187,6 +187,10 @@ impl Request for TxnRequest {
         self.wire().label()
     }
 
+    fn command(&self) -> Option<crate::store::CommandType> {
+        self.wire().command()
+    }
+
     fn as_any(&self) -> &dyn Any {
         self.wire().as_any()
     }

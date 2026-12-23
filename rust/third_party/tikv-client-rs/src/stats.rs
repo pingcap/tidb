@@ -443,31 +443,37 @@ impl ResolvedTikvCmdMetrics {
     }
 }
 
-fn hot_tikv_cmd_metrics(cmd: &'static str) -> Option<&'static ResolvedTikvCmdMetrics> {
-    macro_rules! static_cmd {
-        ($name:literal) => {{
-            static METRICS: std::sync::LazyLock<ResolvedTikvCmdMetrics> =
-                std::sync::LazyLock::new(|| ResolvedTikvCmdMetrics::new($name));
-            Some(&*METRICS)
-        }};
+/// The metrics of the commands statements send, resolved once.
+fn hot_tikv_cmd_metrics(command: crate::store::CommandType) -> Option<&'static ResolvedTikvCmdMetrics> {
+    use crate::store::CommandType;
+    macro_rules! resolved {
+        ($($command:ident => $label:literal),+ $(,)?) => {
+            match command {
+                $(CommandType::$command => {
+                    static METRICS: std::sync::LazyLock<ResolvedTikvCmdMetrics> =
+                        std::sync::LazyLock::new(|| ResolvedTikvCmdMetrics::new($label));
+                    Some(&*METRICS)
+                })+
+                _ => None,
+            }
+        };
     }
-    match cmd {
-        "kv_get" => static_cmd!("kv_get"),
-        "kv_batch_get" => static_cmd!("kv_batch_get"),
-        "kv_scan" => static_cmd!("kv_scan"),
-        "kv_prewrite" => static_cmd!("kv_prewrite"),
-        "kv_commit" => static_cmd!("kv_commit"),
-        "kv_pessimistic_lock" => static_cmd!("kv_pessimistic_lock"),
-        "kv_pessimistic_rollback" => static_cmd!("kv_pessimistic_rollback"),
-        "kv_batch_rollback" => static_cmd!("kv_batch_rollback"),
-        "kv_cleanup" => static_cmd!("kv_cleanup"),
-        "kv_check_txn_status" => static_cmd!("kv_check_txn_status"),
-        "kv_resolve_lock" => static_cmd!("kv_resolve_lock"),
-        "kv_coprocessor" => static_cmd!("kv_coprocessor"),
-        "kv_coprocessor_stream" => static_cmd!("kv_coprocessor_stream"),
-        "kv_txn_heart_beat" => static_cmd!("kv_txn_heart_beat"),
-        "kv_flush" => static_cmd!("kv_flush"),
-        _ => None,
+    resolved! {
+        Get => "kv_get",
+        BatchGet => "kv_batch_get",
+        Scan => "kv_scan",
+        Prewrite => "kv_prewrite",
+        Commit => "kv_commit",
+        PessimisticLock => "kv_pessimistic_lock",
+        PessimisticRollback => "kv_pessimistic_rollback",
+        BatchRollback => "kv_batch_rollback",
+        Cleanup => "kv_cleanup",
+        CheckTxnStatus => "kv_check_txn_status",
+        ResolveLock => "kv_resolve_lock",
+        Coprocessor => "coprocessor",
+        CoprocessorStream => "coprocessor_stream",
+        TxnHeartBeat => "kv_txn_heart_beat",
+        Flush => "kv_flush",
     }
 }
 
@@ -576,8 +582,12 @@ impl RequestStats {
 }
 
 
-pub fn tikv_stats_with_start(cmd: &'static str, start: Instant) -> RequestStats {
-    if let Some(resolved) = hot_tikv_cmd_metrics(cmd) {
+pub fn tikv_stats_with_start(
+    command: Option<crate::store::CommandType>,
+    cmd: &'static str,
+    start: Instant,
+) -> RequestStats {
+    if let Some(resolved) = command.and_then(hot_tikv_cmd_metrics) {
         resolved.counter.inc();
         return RequestStats {
             #[cfg(test)]
@@ -1299,7 +1309,7 @@ impl StoreRpcMetrics {
         let stale = context.is_some_and(|context| context.stale_read);
         let source = context.map_or("", |context| context.request_source.as_str());
         let internal = source.starts_with("internal");
-        let command = crate::store::CommandType::from_request_label(request.label());
+        let command = request.command();
         let seconds = duration_to_sec(latency);
 
         self.send_request.observe(command, stale, internal, seconds);
@@ -1763,9 +1773,9 @@ mod tests {
     /// observation shows in the gathered family.
     #[test]
     fn request_durations_are_gathered_by_type() {
-        let stats = super::tikv_stats_with_start("kv_get", Instant::now());
+        let stats = super::tikv_stats_with_start(Some(crate::store::CommandType::Get), "kv_get", Instant::now());
         let _ = stats.done_with_elapsed(Ok::<(), crate::Error>(()), std::time::Duration::from_millis(3));
-        let stats = super::tikv_stats_with_start("kv_unusual_command", Instant::now());
+        let stats = super::tikv_stats_with_start(None, "kv_unusual_command", Instant::now());
         let _ = stats.done_with_elapsed(Err::<(), _>(crate::Error::StringError("x".into())), std::time::Duration::from_millis(5));
         let families = prometheus::gather();
         let count = |family: &str, kind: &str| {
@@ -1779,6 +1789,30 @@ mod tests {
         };
         assert!(count("tikv_request_duration_seconds", "kv_get") >= 1);
         assert!(count("tikv_failed_request_duration_seconds", "kv_unusual_command") >= 1);
+    }
+
+    /// Every command a statement sends has its metrics resolved once for the
+    /// process; a coprocessor read's were looked up by label at each request.
+    #[test]
+    fn a_statements_requests_have_resolved_metrics() {
+        use crate::store::Request;
+        let requests: [&dyn Request; 7] = [
+            &crate::proto::kvrpcpb::GetRequest::default(),
+            &crate::proto::kvrpcpb::BatchGetRequest::default(),
+            &crate::proto::kvrpcpb::ScanRequest::default(),
+            &crate::proto::kvrpcpb::PessimisticLockRequest::default(),
+            &crate::proto::kvrpcpb::PrewriteRequest::default(),
+            &crate::proto::kvrpcpb::CommitRequest::default(),
+            &crate::proto::coprocessor::Request::default(),
+        ];
+        for request in requests {
+            let stats = tikv_stats_with_start(request.command(), request.label(), Instant::now());
+            assert!(stats.resolved.is_some(), "{}", request.label());
+            let metrics = hot_tikv_cmd_metrics(request.command().unwrap()).unwrap();
+            let sent = metrics.counter.get();
+            tikv_stats_with_start(request.command(), request.label(), Instant::now());
+            assert!(metrics.counter.get() > sent);
+        }
     }
 
     use super::*;

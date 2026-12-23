@@ -78,7 +78,7 @@ pub trait KvRequest: Request + Sized + Clone + Sync + Send + 'static {
     /// `PessimisticRollback`, `BatchRollback` and `Commit` stops once the
     /// query is killed.
     fn is_interruptible(&self) -> bool {
-        crate::store::CommandType::from_request_label(self.label())
+        self.command()
             .is_none_or(crate::store::CommandType::is_interruptible)
     }
 

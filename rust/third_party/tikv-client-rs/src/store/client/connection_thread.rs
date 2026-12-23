@@ -199,19 +199,20 @@ pub(super) fn resolve_connection_read<'a>(
     {
         return HomedDispatch::Bypass;
     }
-    // The command, by its label: one call, where a downcast per type was
-    // a dynamic `type_id` call each.
+    use crate::store::CommandType;
     if !matches!(
-        request.label(),
-        "kv_get"
-            | "kv_batch_get"
-            | "kv_scan"
-            | "kv_pessimistic_lock"
-            | "kv_pessimistic_rollback"
-            | "kv_prewrite"
-            | "kv_commit"
-            | "kv_batch_rollback"
-            | "coprocessor"
+        request.command(),
+        Some(
+            CommandType::Get
+                | CommandType::BatchGet
+                | CommandType::Scan
+                | CommandType::PessimisticLock
+                | CommandType::PessimisticRollback
+                | CommandType::Prewrite
+                | CommandType::Commit
+                | CommandType::BatchRollback
+                | CommandType::Coprocessor
+        )
     ) {
         return HomedDispatch::Bypass;
     }

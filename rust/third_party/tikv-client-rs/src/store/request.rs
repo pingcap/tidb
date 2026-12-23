@@ -372,6 +372,12 @@ pub trait Request: Any + Sync + Send + 'static {
         timeout: Duration,
     ) -> Result<Box<dyn Any>>;
     fn label(&self) -> &'static str;
+    /// client-go `tikvrpc.Request.Type`. Each request type's label is a
+    /// constant, so its command is one too: ask this, not
+    /// [`super::CommandType::from_request_label`], for a request at hand.
+    fn command(&self) -> Option<super::CommandType> {
+        super::CommandType::from_request_label(self.label())
+    }
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
     fn set_leader(&mut self, leader: &RegionWithLeader) -> Result<()>;
