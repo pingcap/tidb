@@ -17,6 +17,7 @@ package executor_test
 import (
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/stretchr/testify/require"
 )
@@ -74,15 +75,34 @@ func rowsOrdered(rows [][]any) bool {
 	return true
 }
 
-func TestTracePlanStmt(t *testing.T) {
+func TestTracePlanDeprecated(t *testing.T) {
 	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("use test")
-	tk.MustExec("create table tp1(id int);")
-	tk.MustExec("create table tp2(id int);")
-	tk.MustExec("set @@tidb_cost_model_version=2")
-	rows := tk.MustQuery("trace plan select * from tp1 t1, tp2 t2 where t1.id = t2.id").Rows()
-	require.Len(t, rows, 1)
-	require.Len(t, rows[0], 1)
-	require.Regexp(t, ".*zip", rows[0][0])
+	root := testkit.NewTestKit(t, store)
+	root.MustExec("use test")
+	root.MustExec("create table trace_src(n bigint)")
+	root.MustExec("insert into trace_src values (424242)")
+	root.MustExec("create table trace_probe(id bigint)")
+	root.MustExec("insert into trace_probe values (0)")
+	root.MustExec("create masking policy p on trace_src(n) as mask_null(n) restrict on (INSERT_INTO_SELECT, UPDATE_SELECT, DELETE_SELECT, CTAS) enable")
+	root.MustExec("create user 'trace_reader'@'%'")
+	root.MustExec("grant select on test.trace_src to 'trace_reader'@'%'")
+	root.MustExec("grant select on test.trace_probe to 'trace_reader'@'%'")
+
+	reader := testkit.NewTestKit(t, store)
+	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "trace_reader", Hostname: "%"}, nil, nil, nil))
+	reader.MustExec("use test")
+	reader.MustExec("set session tidb_enable_non_prepared_plan_cache = 0")
+	reader.MustExec("set session tidb_opt_enable_non_eval_scalar_subquery = off")
+	reader.MustExec("set session tidb_opt_fix_control = ''")
+	reader.MustQuery("select n from trace_src").Check(testkit.Rows("<nil>"))
+
+	for _, tk := range []*testkit.TestKit{root, reader} {
+		for _, prefix := range []string{"trace plan ", "trace plan target='estimation' ", "trace plan target='debug' "} {
+			require.EqualError(t, tk.QueryToErr(prefix+"select 1"), "this feature has been deprecated")
+			require.EqualError(t, tk.QueryToErr(prefix+"select id from trace_probe where id + 0 = (select max(n) from trace_src)"), "this feature has been deprecated")
+			tk.MustExec("set @trace_plan_side_effect = 0")
+			require.EqualError(t, tk.QueryToErr(prefix+"select (select @trace_plan_side_effect := 1)"), "this feature has been deprecated")
+			tk.MustQuery("select @trace_plan_side_effect").Check(testkit.Rows("0"))
+		}
+	}
 }

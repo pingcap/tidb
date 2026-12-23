@@ -16,7 +16,6 @@ package cardinality
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 
 	perrors "github.com/pingcap/errors"
@@ -25,34 +24,11 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/planner/planctx"
-	"github.com/pingcap/tidb/pkg/planner/util/debugtrace"
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/statistics"
 	driver "github.com/pingcap/tidb/pkg/types/parser_driver"
 	"github.com/pingcap/tidb/pkg/util/chunk"
-	"github.com/pingcap/tidb/pkg/util/logutil"
-	"github.com/pingcap/tidb/pkg/util/ranger"
-	"github.com/pingcap/tidb/pkg/util/tracing"
-	"go.uber.org/zap"
 )
-
-// ceTraceExpr appends an expression and related information into CE trace
-func ceTraceExpr(sctx planctx.PlanContext, tableID int64, tp string, expr expression.Expression, rowCount float64) {
-	exprStr, err := exprToString(sctx.GetExprCtx().GetEvalCtx(), expr)
-	if err != nil {
-		logutil.BgLogger().Debug("Failed to trace CE of an expression", zap.String("category", "OptimizerTrace"),
-			zap.Any("expression", expr))
-		return
-	}
-	rec := tracing.CETraceRecord{
-		TableID:  tableID,
-		Type:     tp,
-		Expr:     exprStr,
-		RowCount: uint64(rowCount),
-	}
-	sc := sctx.GetSessionVars().StmtCtx
-	sc.OptimizerCETrace = append(sc.OptimizerCETrace, &rec)
-}
 
 // exprToString prints an Expression into a string which can appear in a SQL.
 //
@@ -125,22 +101,6 @@ type getRowCountInput struct {
 	ID     int64
 }
 
-func debugTraceGetRowCountInput(
-	s planctx.PlanContext,
-	id int64,
-	ranges ranger.Ranges,
-) {
-	root := debugtrace.GetOrInitDebugTraceRoot(s)
-	newCtx := &getRowCountInput{
-		ID:     id,
-		Ranges: make([]string, len(ranges)),
-	}
-	for i, r := range ranges {
-		newCtx.Ranges[i] = r.String()
-	}
-	root.AppendStepToCurrentContext(newCtx)
-}
-
 // GetTblInfoForUsedStatsByPhysicalID get table name, partition name and TableInfo that will be used to record used stats.
 var GetTblInfoForUsedStatsByPhysicalID func(sctx planctx.PlanContext, id int64) (fullName string, tblInfo *model.TableInfo)
 
@@ -210,106 +170,4 @@ func recordUsedItemStatsStatus(sctx planctx.PlanContext, stats any, tableID, id 
 		return
 	}
 	recordForColOrIdx[id] = loadStatus.StatusToString()
-}
-
-// ceTraceRange appends a list of ranges and related information into CE trace
-func ceTraceRange(sctx planctx.PlanContext, tableID int64, colNames []string, ranges []*ranger.Range, tp string, rowCount uint64) {
-	sc := sctx.GetSessionVars().StmtCtx
-	tc := sc.TypeCtx()
-	allPoint := true
-	for _, ran := range ranges {
-		if !ran.IsPointNullable(tc) {
-			allPoint = false
-			break
-		}
-	}
-	if allPoint {
-		tp = tp + "-Point"
-	} else {
-		tp = tp + "-Range"
-	}
-	expr, err := ranger.RangesToString(sc, ranges, colNames)
-	if err != nil {
-		logutil.BgLogger().Debug("Failed to trace CE of ranges", zap.String("category", "OptimizerTrace"), zap.Error(err))
-	}
-	// We don't need to record meaningless expressions.
-	if expr == "" || expr == "true" || expr == "false" {
-		return
-	}
-	ceRecord := tracing.CETraceRecord{
-		TableID:  tableID,
-		Type:     tp,
-		Expr:     expr,
-		RowCount: rowCount,
-	}
-	sc.OptimizerCETrace = append(sc.OptimizerCETrace, &ceRecord)
-}
-
-/*
- Below is debug trace for the estimation for each single range inside GetRowCountByXXX().
-*/
-
-type startEstimateRangeInfo struct {
-	Range            string
-	LowValueEncoded  []byte
-	HighValueEncoded []byte
-	CurrentRowCount  float64
-}
-
-func debugTraceStartEstimateRange(
-	s planctx.PlanContext,
-	r *ranger.Range,
-	lowBytes, highBytes []byte,
-	currentCount float64,
-) {
-	root := debugtrace.GetOrInitDebugTraceRoot(s)
-	traceInfo := &startEstimateRangeInfo{
-		CurrentRowCount:  currentCount,
-		Range:            r.String(),
-		LowValueEncoded:  lowBytes,
-		HighValueEncoded: highBytes,
-	}
-	root.AppendStepWithNameToCurrentContext(traceInfo, "Start estimate range")
-}
-
-type debugTraceAddRowCountType int8
-
-const (
-	debugTraceUnknownTypeAddRowCount debugTraceAddRowCountType = iota
-	debugTraceImpossible
-	debugTraceUniquePoint
-	debugTracePoint
-	debugTraceRange
-	debugTraceVer1SmallRange
-)
-
-var addRowCountTypeToString = map[debugTraceAddRowCountType]string{
-	debugTraceUnknownTypeAddRowCount: "Unknown",
-	debugTraceImpossible:             "Impossible",
-	debugTraceUniquePoint:            "Unique point",
-	debugTracePoint:                  "Point",
-	debugTraceRange:                  "Range",
-	debugTraceVer1SmallRange:         "Small range in ver1 stats",
-}
-
-func (d debugTraceAddRowCountType) MarshalJSON() ([]byte, error) {
-	return json.Marshal(addRowCountTypeToString[d])
-}
-
-type endEstimateRangeInfo struct {
-	RowCount float64
-	Type     debugTraceAddRowCountType
-}
-
-func debugTraceEndEstimateRange(
-	s planctx.PlanContext,
-	count float64,
-	addType debugTraceAddRowCountType,
-) {
-	root := debugtrace.GetOrInitDebugTraceRoot(s)
-	traceInfo := &endEstimateRangeInfo{
-		RowCount: count,
-		Type:     addType,
-	}
-	root.AppendStepWithNameToCurrentContext(traceInfo, "End estimate range")
 }
