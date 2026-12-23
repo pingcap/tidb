@@ -179,7 +179,6 @@ func checkTableForeignKey(referTblInfo, tblInfo *model.TableInfo, fkInfo *model.
 		return infoschema.ErrForeignKeyOnPartitioned
 	}
 
-	// check refer columns in parent table.
 	for i := range fkInfo.RefCols {
 		refCol := model.FindColumnInfo(referTblInfo.Columns, fkInfo.RefCols[i].L)
 		if refCol == nil {
@@ -204,15 +203,22 @@ func checkTableForeignKey(referTblInfo, tblInfo *model.TableInfo, fkInfo *model.
 	return nil
 }
 
+func validateTableFKTransition(jobCtx *jobContext, job *model.Job, tblInfo *model.TableInfo) error {
+	if !vardef.EnableForeignKey.Load() || tblInfo.State != model.StatePublic || job.IsRollingback() ||
+		job.Type == model.ActionRefreshMeta || job.Type == model.ActionRepairTable {
+		return nil
+	}
+	is := jobCtx.infoCache.GetLatest()
+	oldTbl, ok := is.TableInfoByID(tblInfo.ID)
+	if !ok {
+		return nil
+	}
+	return newFKValidator(is, job).validateTableTransition(job.SchemaName, oldTbl, tblInfo)
+}
+
 // validateTableTransition checks only newly broken invariants. Later DDL steps can
 // legitimately see columns and indexes that have already left StatePublic.
 func (v fkValidator) validateTableTransition(schema string, oldTbl, newTbl *model.TableInfo) error {
-	if !vardef.EnableForeignKey.Load() || oldTbl == nil || newTbl == nil || newTbl.State != model.StatePublic {
-		return nil
-	}
-	if v.job != nil && v.job.IsRollingback() {
-		return nil
-	}
 	hasOutgoing := slices.ContainsFunc(newTbl.ForeignKeys, func(f *model.FKInfo) bool {
 		return f.Version >= model.FKVersion1
 	})
@@ -220,7 +226,9 @@ func (v fkValidator) validateTableTransition(schema string, oldTbl, newTbl *mode
 		return nil
 	}
 	if oldTbl.GetPartitionInfo() == nil && newTbl.GetPartitionInfo() != nil {
-		return v.validateLifecycle(schema, newTbl, model.ActionAlterTablePartitioning)
+		if err := v.validateLifecycle(schema, newTbl, model.ActionAlterTablePartitioning); err != nil {
+			return err
+		}
 	}
 	if oldTbl.TTLInfo == nil && newTbl.TTLInfo != nil {
 		if err := v.validateLifecycle(schema, newTbl, model.ActionAlterTTLInfo); err != nil {
@@ -231,7 +239,7 @@ func (v fkValidator) validateTableTransition(schema string, oldTbl, newTbl *mode
 	edges := slices.DeleteFunc(v.incidentEdges(schema, newTbl), func(e fkEdge) bool {
 		return e.child != nil && !v.is.TableExists(e.child.ChildSchema, e.child.ChildTable)
 	})
-	var lost []*model.IndexInfo
+	lost := make([]*model.IndexInfo, 0, len(oldTbl.Indices))
 	for _, idx := range oldTbl.Indices {
 		if idx.State == model.StatePublic {
 			if next := newTbl.FindIndexByID(idx.ID); next == nil || next.State != model.StatePublic {
@@ -459,9 +467,6 @@ func (v fkValidator) validateLifecycle(schema string, t *model.TableInfo, action
 			return v.fail(dbterror.ErrPartitionExchangeForeignKey.GenWithStackByArgs(t.Name))
 		}
 	case model.ActionAlterTablePartitioning:
-		if !vardef.EnableForeignKey.Load() {
-			return nil
-		}
 		if slices.ContainsFunc(t.ForeignKeys, func(f *model.FKInfo) bool {
 			return f.Version >= model.FKVersion1
 		}) || v.hasLiveIncoming(schema, t.Name.L) {
@@ -542,7 +547,6 @@ func buildFKInfo(
 		return nil, err
 	}
 
-	// all base columns of stored generated columns
 	baseCols := make(map[string]struct{})
 	for _, col := range cols {
 		if col.IsGenerated() && col.GeneratedStored {
@@ -570,12 +574,10 @@ func buildFKInfo(
 				continue
 			}
 			if col.IsGenerated() {
-				// Check foreign key on virtual generated columns
 				if !col.GeneratedStored {
 					return nil, infoschema.ErrForeignKeyCannotUseVirtualColumn.GenWithStackByArgs(fkInfo.Name.O, col.Name.O)
 				}
 
-				// Check wrong reference options of foreign key on stored generated columns
 				switch refer.OnUpdate.ReferOpt {
 				case ast.ReferOptionCascade, ast.ReferOptionSetNull, ast.ReferOptionSetDefault:
 					//nolint: gosec
@@ -592,7 +594,6 @@ func buildFKInfo(
 				}
 				continue
 			}
-			// Check wrong reference options of foreign key on base columns of stored generated columns
 			if _, ok := baseCols[col.Name.L]; ok {
 				switch refer.OnUpdate.ReferOpt {
 				case ast.ReferOptionCascade, ast.ReferOptionSetNull, ast.ReferOptionSetDefault:
@@ -630,8 +631,6 @@ func buildFKInfo(
 	return fkInfo, nil
 }
 
-// addIndexForForeignKey uses to auto create an index for the foreign key if the table doesn't have any index cover the
-// foreign key columns.
 func addIndexForForeignKey(ctx *metabuild.Context, tbInfo *model.TableInfo) error {
 	if len(tbInfo.ForeignKeys) == 0 {
 		return nil

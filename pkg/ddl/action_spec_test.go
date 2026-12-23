@@ -382,11 +382,12 @@ func TestForeignKeyLifecycle(t *testing.T) {
 	require.True(t, dbterror.ErrPartitionExchangeForeignKey.Equal(validate(model.ActionExchangeTablePartition)))
 
 	vardef.EnableForeignKey.Store(false)
-	require.NoError(t, validate(model.ActionAlterTTLInfo))
-	require.NoError(t, validate(model.ActionExchangeTablePartition))
-	tbl.ForeignKeys = []*model.FKInfo{{Version: model.FKVersion1}}
-	require.NoError(t, validate(model.ActionAlterTablePartitioning))
+	require.ErrorIs(t, validate(model.ActionAlterTTLInfo), dbterror.ErrUnsupportedTTLReferencedByFK)
+	require.ErrorIs(t, validate(model.ActionAlterTablePartitioning), infoschema.ErrForeignKeyOnPartitioned)
+	require.True(t, dbterror.ErrPartitionExchangeForeignKey.Equal(validate(model.ActionExchangeTablePartition)))
 	is.referred = nil
+	tbl.ForeignKeys = []*model.FKInfo{{Version: model.FKVersion1}}
+	require.ErrorIs(t, validate(model.ActionAlterTablePartitioning), infoschema.ErrForeignKeyOnPartitioned)
 	vardef.EnableForeignKey.Store(true)
 	require.ErrorIs(t, validate(model.ActionAlterTablePartitioning), infoschema.ErrForeignKeyOnPartitioned)
 	tbl.ForeignKeys[0].Version = model.FKVersion0
@@ -450,7 +451,7 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 		next.Partition = &model.PartitionInfo{Enable: true}
 		check(old, next, infoschema.ErrForeignKeyOnPartitioned)
 		job := &model.Job{State: model.JobStateRollingback}
-		require.NoError(t, newFKValidator(is, job).validateTableTransition("test", old, next))
+		require.NoError(t, validateTableFKTransition(nil, job, next))
 
 		next = old.Clone()
 		next.Columns[0].State = model.StateWriteOnly

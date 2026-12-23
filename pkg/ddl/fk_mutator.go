@@ -89,7 +89,11 @@ func (m *fkMutator) rewrite(parent fkTable, edit func(*model.FKInfo) bool) error
 				return err
 			}
 			if db != nil && db.ReadOnly {
-				m.job.State = model.JobStateCancelled
+				if m.job.Type == model.ActionModifyColumn && m.job.SchemaState != model.StateNone {
+					m.job.State = model.JobStateRollingback
+				} else {
+					m.job.State = model.JobStateCancelled
+				}
 				return infoschema.ErrSchemaInReadOnlyMode.GenWithStackByArgs(db.Name.O)
 			}
 		}

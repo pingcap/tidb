@@ -58,9 +58,6 @@ func (g fkGraph) incomingRefs(schema, name string) []*model.ReferredFKInfo {
 }
 
 func (g fkGraph) hasLiveIncoming(schema, name string) bool {
-	if !vardef.EnableForeignKey.Load() {
-		return false
-	}
 	return slices.ContainsFunc(g.incomingRefs(schema, name), func(ref *model.ReferredFKInfo) bool {
 		return g.is.TableExists(ref.ChildSchema, ref.ChildTable)
 	})
@@ -85,13 +82,14 @@ type fkEdge struct {
 }
 
 func (g fkGraph) incidentEdges(schema string, t *model.TableInfo) []fkEdge {
-	var edges []fkEdge
+	refs := g.incomingRefs(schema, t.Name.L)
+	edges := make([]fkEdge, 0, len(t.ForeignKeys)+len(refs))
 	for _, fk := range t.ForeignKeys {
 		if fk.Version >= model.FKVersion1 {
 			edges = append(edges, fkEdge{cols: fk.Cols, name: fk.Name, outgoing: fk})
 		}
 	}
-	for _, ref := range g.incomingRefs(schema, t.Name.L) {
+	for _, ref := range refs {
 		edges = append(edges, fkEdge{cols: ref.Cols, name: ref.ChildFKName, child: ref})
 	}
 	return edges
@@ -99,9 +97,6 @@ func (g fkGraph) incidentEdges(schema string, t *model.TableInfo) []fkEdge {
 
 // Include implicit child writes in the submitted job's scheduling and read-only checks.
 func (g fkGraph) involveAffectedChildren(jobW *JobWrapper) {
-	if g.is == nil {
-		return
-	}
 	job := jobW.Job
 	var children []model.InvolvingSchemaInfo
 	addColumnChildren := func(raw model.JobArgs) {
@@ -134,7 +129,7 @@ func (g fkGraph) involveAffectedChildren(jobW *JobWrapper) {
 		for _, r := range args.RenameTableInfos {
 			final[r.TableID] = r
 		}
-		var targets []ast.Ident
+		targets := make([]ast.Ident, 0, len(final))
 		for _, r := range args.RenameTableInfos {
 			dest, ok := final[r.TableID]
 			if !ok {
@@ -195,7 +190,7 @@ func (g fkGraph) planDrop(
 		k := fkTable{id.Schema.L, id.Name.L}
 		groups[k] = append(groups[k], objects[i])
 	}
-	var ordered []*ast.TableName
+	ordered := make([]*ast.TableName, 0, len(objects))
 	visiting := make(map[fkTable]bool)
 	var visit func(fkTable) error
 	visit = func(k fkTable) error {

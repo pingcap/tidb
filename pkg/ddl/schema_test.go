@@ -1233,12 +1233,21 @@ func TestForeignKeyReadOnlyLateChild(t *testing.T) {
 	other := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("create database ro")
-	tk.MustExec("create table p(id int primary key)")
+	tk.MustExec("create table p(id int unique)")
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeSubmitModifyColumnJob", func() {
 		other.MustExec("create table ro.c(pid int, foreign key(pid) references test.p(id))")
 		other.MustExec("alter database ro read only = 1")
 	})
-	tk.MustGetErrCode("alter table p change id k int", errno.ErrSchemaInReadOnlyMode)
-	tk.MustQuery("select id from p").Check(testkit.Rows())
-	tk.MustQuery("select referenced_column_name from information_schema.key_column_usage where table_schema='ro' and table_name='c' and referenced_table_name is not null").Check(testkit.Rows("id"))
+	// Simulate a child created after the job's write targets were collected.
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+		if job.Type == model.ActionModifyColumn {
+			job.InvolvingSchemaInfo = nil
+		}
+	})
+	tk.MustGetErrCode("alter table p change id k int not null", errno.ErrSchemaInReadOnlyMode)
+	// Rollback must remove the temporary NULL write restriction.
+	tk.MustExec("insert into p(id) values (null)")
+	tk.MustQuery("select referenced_column_name from information_schema.key_column_usage " +
+		"where table_schema='ro' and table_name='c' and referenced_table_name is not null").
+		Check(testkit.Rows("id"))
 }

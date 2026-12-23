@@ -1779,17 +1779,8 @@ func updateVersionAndTableInfo(jobCtx *jobContext, job *model.Job, tblInfo *mode
 		}
 	})
 	if shouldUpdateVer && (job.MultiSchemaInfo == nil || !job.MultiSchemaInfo.SkipVersion) {
-		if tblInfo.State == model.StatePublic && !job.IsRollingback() && vardef.EnableForeignKey.Load() &&
-			job.Type != model.ActionDropTable && job.Type != model.ActionTruncateTable &&
-			job.Type != model.ActionRenameTable && job.Type != model.ActionRenameTables &&
-			job.Type != model.ActionRefreshMeta && job.Type != model.ActionRepairTable {
-			is := jobCtx.infoCache.GetLatest()
-			if oldTbl, ok := is.TableInfoByID(tblInfo.ID); ok {
-				v := newFKValidator(is, job)
-				if err = v.validateTableTransition(job.SchemaName, oldTbl, tblInfo); err != nil {
-					return 0, errors.Trace(err)
-				}
-			}
+		if err = validateTableFKTransition(jobCtx, job, tblInfo); err != nil {
+			return 0, errors.Trace(err)
 		}
 		ver, err = updateSchemaVersion(jobCtx, job, multiInfos...)
 		if err != nil {

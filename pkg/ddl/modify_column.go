@@ -533,6 +533,10 @@ func (w *worker) finishModifyColumnWithoutReorg(
 
 	childTableInfos, err := newFKMutator(jobCtx, job).rewriteAfterColumnRename(tblInfo, oldCol.Name, newCol.Name)
 	if err != nil {
+		// A checked change can persist temporary flags while still in StateNone.
+		if job.IsCancelled() && hasModifyFlag(oldCol) {
+			job.State = model.JobStateRollingback
+		}
 		return ver, errors.Trace(err)
 	}
 	mvRelatedInfos, err := buildMaterializedViewRelatedTableInfoForModifyColumn(jobCtx.infoCache.GetLatest(), jobCtx.metaMut, "MODIFY COLUMN", tblInfo, oldCol, newCol)

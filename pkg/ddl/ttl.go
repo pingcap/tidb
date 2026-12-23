@@ -167,7 +167,7 @@ func checkTTLInfoValid(schema ast.CIStr, tblInfo *model.TableInfo, foreignKeyChe
 	}
 
 	if foreignKeyCheckIs != nil {
-		// checks even when the foreign key check is not enabled, to keep safe
+		// Existing references still block TTL when foreign key enforcement is disabled.
 		v := newFKValidator(foreignKeyCheckIs, nil)
 		if err := v.validateLifecycle(schema.L, tblInfo, model.ActionAlterTTLInfo); err != nil {
 			return err
