@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"math"
 	"net"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -50,18 +49,20 @@ import (
 	derr "github.com/pingcap/tidb/pkg/store/driver/error"
 	"github.com/pingcap/tidb/pkg/store/driver/options"
 	util2 "github.com/pingcap/tidb/pkg/util"
+	"github.com/pingcap/tidb/pkg/util/coldpath"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
+	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/paging"
 	"github.com/pingcap/tidb/pkg/util/redact"
-	"github.com/pingcap/tidb/pkg/util/size"
 	"github.com/pingcap/tidb/pkg/util/traceevent"
 	"github.com/pingcap/tidb/pkg/util/tracing"
 	"github.com/pingcap/tidb/pkg/util/trxevents"
 	"github.com/pingcap/tipb/go-tipb"
 	clientgoconfig "github.com/tikv/client-go/v2/config"
+	clientretry "github.com/tikv/client-go/v2/config/retry"
 	"github.com/tikv/client-go/v2/metrics"
 	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/tikvrpc"
@@ -156,7 +157,7 @@ func (c *CopClient) BuildCopIterator(ctx context.Context, req *kv.Request, vars 
 	if req.MaxExecutionTime > 0 {
 		// If the request has a MaxExecutionTime, we need to set the deadline of the context.
 		var cancel context.CancelFunc
-		boCtx, cancel = context.WithTimeout(boCtx, time.Duration(req.MaxExecutionTime)*time.Millisecond)
+		boCtx, cancel = context.WithTimeoutCause(boCtx, time.Duration(req.MaxExecutionTime)*time.Millisecond, exeerrors.ErrMaxExecTimeExceeded)
 		defer func() {
 			cancel()
 		}()
@@ -195,7 +196,10 @@ func (c *CopClient) BuildCopIterator(ctx context.Context, req *kv.Request, vars 
 	// This is because it's possible that TiDB merge multiple small partition into one region which break some assumption.
 	// Keep it split by partition would be more safe.
 	err = req.KeyRanges.ForEachPartitionWithErr(buildTaskFunc)
-	// only batch store requests in first build.
+	// Keep ordinary retry builds flat. An RPC-backed batch error may already
+	// contain successful child results, and regrouping the whole batch would
+	// execute those ranges twice. canRebuildWholeStoreBatch is the only path
+	// allowed to restore batching because it proves that no request reached a store.
 	req.StoreBatchSize = 0
 	reqType := "null"
 	if req.ClosestReplicaReadAdjuster != nil {
@@ -219,7 +223,7 @@ func (c *CopClient) BuildCopIterator(ctx context.Context, req *kv.Request, vars 
 		rpcCancel:        tikv.NewRPCanceller(),
 		buildTaskElapsed: *buildOpt.elapsed,
 		runawayChecker:   req.RunawayChecker,
-		ema:              newRUEMA(req.Paging.PagingSizeBytes),
+		ema:              newRUEMA(),
 		maxKeysRead:      req.MaxKeysRead,
 		keysRead:         pickKeysReadCounter(req),
 	}
@@ -266,7 +270,13 @@ func (c *CopClient) BuildCopIterator(ctx context.Context, req *kv.Request, vars 
 		if it.smallTaskConcurrency > 20 {
 			it.smallTaskConcurrency = 20
 		}
-		it.sendRate = util.NewRateLimit(2 * (it.concurrency + it.smallTaskConcurrency))
+		sendRateCap := 2 * (it.concurrency + it.smallTaskConcurrency)
+		// Internal TTL scans paginate in key order with a small LIMIT; disable the 2x
+		// prefetch so satisfied pages do not leave unconsumed next-region tasks on TiKV.
+		if it.req.RequestSource.RequestSourceInternal && it.req.RequestSource.RequestSourceType == kv.InternalTxnTTL {
+			sendRateCap = it.concurrency + it.smallTaskConcurrency
+		}
+		it.sendRate = util.NewRateLimit(sendRateCap)
 		it.respChan = nil
 	} else {
 		it.respChan = make(chan *copResponse)
@@ -528,11 +538,13 @@ func buildCopTasks(bo *Backoffer, ranges *KeyRanges, opt *buildCopTaskOpt) ([]*c
 	ctx := bo.GetCtx()
 	defer tracing.StartRegion(ctx, "copr.buildCopTasks").End()
 	if traceevent.IsEnabled(traceevent.KvRequest) {
-		traceevent.TraceEvent(ctx, traceevent.KvRequest, "copr.build_ranges",
-			zap.Uint64("connID", req.ConnID),
-			zap.String("connAlias", req.ConnAlias),
-			zap.Int("rangeCount", ranges.Len()),
-			formatRanges(ranges))
+		coldpath.Run(func() {
+			traceevent.TraceEvent(ctx, traceevent.KvRequest, "copr.build_ranges",
+				zap.Uint64("connID", req.ConnID),
+				zap.String("connAlias", req.ConnAlias),
+				zap.Int("rangeCount", ranges.Len()),
+				formatRanges(ranges))
+		})
 	}
 	reordered := ensureMonotonicKeyRanges(ctx, ranges)
 	cmdType := tikvrpc.CmdCop
@@ -566,83 +578,15 @@ func buildCopTasks(bo *Backoffer, ranges *KeyRanges, opt *buildCopTaskOpt) ([]*c
 		locs, err = cache.SplitKeyRangesByBuckets(bo, ranges)
 	}
 	if err != nil {
+		// Region lookup may format cancellation errors as text, losing the error chain.
+		// Check the context cause to recover the statement timeout.
+		if context.Cause(ctx) == exeerrors.ErrMaxExecTimeExceeded {
+			return nil, exeerrors.ErrMaxExecTimeExceeded.GenWithStackByArgs()
+		}
 		return nil, errors.Trace(err)
 	}
 	if opt.skipBuckets {
-		kvRanges := make([]tikv.KeyRange, 0, ranges.Len())
-		for i := range ranges.Len() {
-			kvRanges = append(kvRanges, tikv.KeyRange{
-				StartKey: ranges.At(i).StartKey,
-				EndKey:   ranges.At(i).EndKey,
-			})
-		}
-		tikvLocs := make([]*tikv.KeyLocation, 0, len(locs))
-		for _, l := range locs {
-			if l == nil {
-				continue
-			}
-			tikvLocs = append(tikvLocs, l.Location)
-		}
-		coverageValid := validateLocationCoverage(ctx, kvRanges, tikvLocs)
-		if !coverageValid {
-			logutil.Logger(ctx).Error("skip-buckets SplitKeyRangesByLocations produced invalid location coverage",
-				zap.Int("locationCount", len(locs)),
-				zap.Int("rangeCount", ranges.Len()),
-				zap.Any("rangeIssues", rangeIssuesForKeyRanges(ranges)),
-				formatRanges(ranges),
-				zap.Stack("stack"),
-			)
-		}
-
-		for locIdx, loc := range locs {
-			if loc == nil || loc.Location == nil || loc.Ranges == nil {
-				continue
-			}
-			badIdx, badRange, badReason := firstOutOfBoundKeyRangeInLocation(loc.Ranges, loc.Location.StartKey, loc.Location.EndKey)
-			if badIdx < 0 {
-				continue
-			}
-			fields := []zap.Field{
-				zap.Int("locationIndex", locIdx),
-				zap.Int("locationCount", len(locs)),
-				zap.Int("locationRangeCount", loc.Ranges.Len()),
-				zap.Any("locationRangeIssues", rangeIssuesForKeyRanges(loc.Ranges)),
-				zap.Int("outOfBoundRangeIndex", badIdx),
-				zap.String("outOfBoundReason", badReason),
-				keyField("outOfBoundRangeStartKey", badRange.StartKey),
-				keyField("outOfBoundRangeEndKey", badRange.EndKey),
-				zap.Uint64("regionID", loc.Location.Region.GetID()),
-				zap.Uint64("regionVer", loc.Location.Region.GetVer()),
-				zap.Uint64("regionConfVer", loc.Location.Region.GetConfVer()),
-				keyField("locationStart", loc.Location.StartKey),
-				keyField("locationEnd", loc.Location.EndKey),
-			}
-			cacheLoc := cache.RegionCache.TryLocateKey(badRange.StartKey)
-			if cacheLoc == nil {
-				fields = append(fields, zap.Bool("cacheLocateByBadRangeStartMissing", true))
-			} else {
-				fields = append(fields, formatKeyLocation("cacheLocateByBadRangeStart", cacheLoc))
-			}
-			pdLoc, pdErr := cache.RegionCache.LocateRegionByIDFromPD(bo.TiKVBackoffer(), loc.Location.Region.GetID())
-			if pdErr != nil {
-				fields = append(fields, zap.Error(pdErr))
-			} else {
-				fields = append(fields,
-					zap.Uint64("pdRegionVer", pdLoc.Region.GetVer()),
-					zap.Uint64("pdRegionConfVer", pdLoc.Region.GetConfVer()),
-					keyField("pdRegionStartKey", pdLoc.StartKey),
-					keyField("pdRegionEndKey", pdLoc.EndKey),
-					zap.Bool("pdEpochChanged", pdLoc.Region.GetVer() != loc.Location.Region.GetVer() || pdLoc.Region.GetConfVer() != loc.Location.Region.GetConfVer()),
-					zap.Bool("pdBoundaryChanged", !bytes.Equal(pdLoc.StartKey, loc.Location.StartKey) || !bytes.Equal(pdLoc.EndKey, loc.Location.EndKey)),
-				)
-			}
-			fields = append(fields,
-				formatLocation(loc.Location),
-				formatRanges(loc.Ranges),
-				zap.Stack("stack"),
-			)
-			logutil.Logger(ctx).Error("skip-buckets SplitKeyRangesByLocations produced out-of-bound ranges before sending", fields...)
-		}
+		validateSkipBucketsLocations(bo, cache, ranges, locs)
 	}
 	// Channel buffer is 2 for handling region split.
 	// In a common case, two region split tasks will not be blocked.
@@ -654,7 +598,7 @@ func buildCopTasks(bo *Backoffer, ranges *KeyRanges, opt *buildCopTaskOpt) ([]*c
 	}
 
 	var builder taskBuilder
-	if req.StoreBatchSize > 0 && hints != nil {
+	if canUseStoreBatchBuilder(req, hints) {
 		builder = newBatchTaskBuilder(bo, req, cache, req.ReplicaRead)
 	} else {
 		builder = newLegacyTaskBuilder(len(locs))
@@ -743,16 +687,100 @@ func buildCopTasks(bo *Backoffer, ranges *KeyRanges, opt *buildCopTaskOpt) ([]*c
 	tasks := builder.build()
 	elapsed := time.Since(start)
 	if elapsed > time.Millisecond*500 {
-		logutil.BgLogger().Warn("buildCopTasks takes too much time",
-			zap.Duration("elapsed", elapsed),
-			zap.Int("range len", rangesLen),
-			zap.Int("task len", len(tasks)))
+		coldpath.Run(func() {
+			logutil.BgLogger().Warn("buildCopTasks takes too much time",
+				zap.Duration("elapsed", elapsed),
+				zap.Int("range len", rangesLen),
+				zap.Int("task len", len(tasks)))
+		})
 	}
 	if opt.elapsed != nil {
 		*opt.elapsed = *opt.elapsed + elapsed
 	}
 	metrics.TxnRegionsNumHistogramWithCoprocessor.Observe(float64(builder.regionNum()))
 	return tasks, nil
+}
+
+// validateSkipBucketsLocations keeps skip-buckets coverage and out-of-bound
+// diagnostic buffers out of buildCopTasks's hot stack frame.
+//
+//go:noinline
+func validateSkipBucketsLocations(bo *Backoffer, cache *RegionCache, ranges *KeyRanges, locs []*LocationKeyRanges) {
+	ctx := bo.GetCtx()
+	kvRanges := make([]tikv.KeyRange, 0, ranges.Len())
+	for i := range ranges.Len() {
+		kvRanges = append(kvRanges, tikv.KeyRange{
+			StartKey: ranges.At(i).StartKey,
+			EndKey:   ranges.At(i).EndKey,
+		})
+	}
+	tikvLocs := make([]*tikv.KeyLocation, 0, len(locs))
+	for _, l := range locs {
+		if l == nil {
+			continue
+		}
+		tikvLocs = append(tikvLocs, l.Location)
+	}
+	coverageValid := validateLocationCoverage(ctx, kvRanges, tikvLocs)
+	if !coverageValid {
+		logutil.Logger(ctx).Error("skip-buckets SplitKeyRangesByLocations produced invalid location coverage",
+			zap.Int("locationCount", len(locs)),
+			zap.Int("rangeCount", ranges.Len()),
+			zap.Any("rangeIssues", rangeIssuesForKeyRanges(ranges)),
+			formatRanges(ranges),
+			zap.Stack("stack"),
+		)
+	}
+
+	for locIdx, loc := range locs {
+		if loc == nil || loc.Location == nil || loc.Ranges == nil {
+			continue
+		}
+		badIdx, badRange, badReason := firstOutOfBoundKeyRangeInLocation(loc.Ranges, loc.Location.StartKey, loc.Location.EndKey)
+		if badIdx < 0 {
+			continue
+		}
+		fields := []zap.Field{
+			zap.Int("locationIndex", locIdx),
+			zap.Int("locationCount", len(locs)),
+			zap.Int("locationRangeCount", loc.Ranges.Len()),
+			zap.Any("locationRangeIssues", rangeIssuesForKeyRanges(loc.Ranges)),
+			zap.Int("outOfBoundRangeIndex", badIdx),
+			zap.String("outOfBoundReason", badReason),
+			keyField("outOfBoundRangeStartKey", badRange.StartKey),
+			keyField("outOfBoundRangeEndKey", badRange.EndKey),
+			zap.Uint64("regionID", loc.Location.Region.GetID()),
+			zap.Uint64("regionVer", loc.Location.Region.GetVer()),
+			zap.Uint64("regionConfVer", loc.Location.Region.GetConfVer()),
+			keyField("locationStart", loc.Location.StartKey),
+			keyField("locationEnd", loc.Location.EndKey),
+		}
+		cacheLoc := cache.RegionCache.TryLocateKey(badRange.StartKey)
+		if cacheLoc == nil {
+			fields = append(fields, zap.Bool("cacheLocateByBadRangeStartMissing", true))
+		} else {
+			fields = append(fields, formatKeyLocation("cacheLocateByBadRangeStart", cacheLoc))
+		}
+		pdLoc, pdErr := cache.RegionCache.LocateRegionByIDFromPD(bo.TiKVBackoffer(), loc.Location.Region.GetID())
+		if pdErr != nil {
+			fields = append(fields, zap.Error(pdErr))
+		} else {
+			fields = append(fields,
+				zap.Uint64("pdRegionVer", pdLoc.Region.GetVer()),
+				zap.Uint64("pdRegionConfVer", pdLoc.Region.GetConfVer()),
+				keyField("pdRegionStartKey", pdLoc.StartKey),
+				keyField("pdRegionEndKey", pdLoc.EndKey),
+				zap.Bool("pdEpochChanged", pdLoc.Region.GetVer() != loc.Location.Region.GetVer() || pdLoc.Region.GetConfVer() != loc.Location.Region.GetConfVer()),
+				zap.Bool("pdBoundaryChanged", !bytes.Equal(pdLoc.StartKey, loc.Location.StartKey) || !bytes.Equal(pdLoc.EndKey, loc.Location.EndKey)),
+			)
+		}
+		fields = append(fields,
+			formatLocation(loc.Location),
+			formatRanges(loc.Ranges),
+			zap.Stack("stack"),
+		)
+		logutil.Logger(ctx).Error("skip-buckets SplitKeyRangesByLocations produced out-of-bound ranges before sending", fields...)
+	}
 }
 
 type taskBuilder interface {
@@ -828,8 +856,7 @@ func (b *batchStoreTaskBuilder) handle(task *copTask) (err error) {
 			b.tasks = append(b.tasks, task)
 		}
 	}()
-	// only batch small tasks for memory control.
-	if b.limit <= 0 || !isSmallTask(task) {
+	if b.limit <= 0 || !canStoreBatchTask(b.req, task) {
 		return nil
 	}
 	batchedTask, err := b.cache.BuildBatchTask(b.bo, b.req, task, b.replicaRead)
@@ -898,8 +925,9 @@ func buildTiDBMemCopTasks(ranges *KeyRanges, req *kv.Request) ([]*copTask, error
 		if req.TiDBServerID > 0 && req.TiDBServerID != ser.ServerIDGetter() {
 			continue
 		}
-		// skip some nodes, such as BR created when backup/restore
-		if ser.IP == config.UnavailableIP {
+		// Skip processes that register server info but cannot receive TiDB RPC,
+		// such as standalone BR.
+		if ser.IsDisableRPC() {
 			continue
 		}
 
@@ -930,6 +958,22 @@ func isSmallTask(task *copTask) bool {
 	return task.RowCountHint > 0 &&
 		(len(task.batchTaskList) == 0 && task.RowCountHint <= CopSmallTaskRow) ||
 		(len(task.batchTaskList) > 0 && task.RowCountHint <= 2*CopSmallTaskRow)
+}
+
+// canStoreBatchTask reports whether a task may be folded into another task's
+// batch. Normally only tasks with small row-count hints qualify, which is what
+// keeps a combined response small; callers that set AllowBatchTaskDataMerge
+// have taken over bounding response size, so all their tasks qualify.
+func canStoreBatchTask(req *kv.Request, task *copTask) bool {
+	return req.AllowBatchTaskDataMerge || isSmallTask(task)
+}
+
+// canUseStoreBatchBuilder reports whether buildCopTasks may batch tasks by
+// store. Without per-range row-count hints the builder cannot enforce its usual
+// response-memory bound, so unhinted requests batch only when the caller has
+// accepted that responsibility via AllowBatchTaskDataMerge.
+func canUseStoreBatchBuilder(req *kv.Request, hints []int) bool {
+	return req.StoreBatchSize > 0 && (hints != nil || req.AllowBatchTaskDataMerge)
 }
 
 // smallTaskConcurrency counts the small tasks of tasks,
@@ -1017,7 +1061,14 @@ type copIterator struct {
 	// One EMA per copIterator (logical scan), shared across workers.
 	ema         *ruEMA
 	maxKeysRead uint64          // global limit from kv.Request (0 = unlimited)
-	keysRead    *atomic2.Uint64 // cumulative storage engine keys read across all completed tasks; may be shared across copIterators in the same statement
+	keysRead    *atomic2.Uint64 // cumulative keys read by responses delivered to the statement; may be shared across copIterators in the same statement
+}
+
+// processedKeysOf returns the keys a coprocessor response read, for
+// tidb_max_keys_read. It reads the raw response, so it does not depend on
+// execution-info collection.
+func processedKeysOf(details *kvrpcpb.ExecDetailsV2) uint64 {
+	return details.GetScanDetailV2().GetProcessedVersions()
 }
 
 // pickKeysReadCounter returns the counter used by a copIterator for cumulative
@@ -1049,11 +1100,8 @@ type copIteratorWorker struct {
 	req      *kv.Request
 	respChan chan<- *copResponse
 	finishCh <-chan struct{}
-	// requestRateLimit controls the aggregate number of in-flight cop requests.
-	// The token lifecycle is tied to one send attempt instead of response consumption.
-	requestRateLimit *util.RateLimit
-	vars             *tikv.Variables
-	kvclient         *txnsnapshot.ClientHelper
+	vars     *tikv.Variables
+	kvclient *txnsnapshot.ClientHelper
 
 	memTracker *memory.Tracker
 
@@ -1088,6 +1136,18 @@ type copResponse struct {
 	err      error
 	respSize int64
 	respTime time.Duration
+	// keysRead is the keys this response read, charged to tidb_max_keys_read
+	// when Next() delivers it. For a cache hit it comes from the cache entry.
+	keysRead uint64
+}
+
+// requestLockHints keeps the lock hints carried by the RPC that produced a response.
+// The main response and its batched children share the ignored-hint backoff state.
+// Keep them as slices and build lookup maps only when the response contains a lock error.
+type requestLockHints struct {
+	resolved                    []uint64
+	committed                   []uint64
+	backedOffForIgnoredLockHint bool
 }
 
 type copTaskResult struct {
@@ -1176,10 +1236,33 @@ func (worker *copIteratorWorker) run(ctx context.Context) {
 		})
 		worker.wg.Done()
 	}()
-	// 16KB ballast helps grow the stack to the requirement of copIteratorWorker.
-	// This reduces the `morestack` call during the execution of `handleTask`, thus improvement the efficiency of TiDB.
-	// TODO: remove ballast after global pool is applied.
-	ballast := make([]byte, 16*size.KB)
+	// Pre-grow the worker stack to 16 KB (half of the 32 KB previously allocated
+	// by an inline `make([]byte, 16*size.KB)` ballast) before entering the loop:
+	//   - Why not inline 16 KB: keeping 16 KB in run's own frame (~16.5 KB + ~928 B
+	//     stackGuard > 16 KB) actually forced a 32 KB stack, exceeding Go's per-P
+	//     mcache.stackcache limit (< 32 KB in runtime/stack.go) and causing heavy
+	//     mheap_.allocManual/freeManual contention, 16 KB zeroing per worker, and
+	//     16 KB of pinned dead frame space during handleTask.
+	//   - Why 16 KB is sufficient (static call-graph analysis on linux/amd64, Go 1.27):
+	//     after hot-frame reductions in copr and client-go, the deepest steady-state
+	//     Cop hot path (run -> handleTask -> handleTaskOnce -> SendReqCtx ->
+	//     sendReqState.next/send -> RPCClient.sendRequest -> sendBatchRequest ->
+	//     encodeRequestCmd -> MarshalTo) uses ~6.6 KB of app frames (~7.5 KB incl.
+	//     928 B stackGuard); other steady-state branches (codecV2 encode/decode,
+	//     cache, batch/paging/execinfo) stay within 3.4-6.3 KB. 16 KB leaves ~8.5 KB
+	//     of headroom above the hot path — also covering RegionError text formatting
+	//     (~10.1 KB), normal buildCopTasks/BatchLocateKeyRanges split retries
+	//     (~9.2 KB), worst-case GC mark-termination runtime tails (~14.6 KB), and a
+	//     single normal ResolveLocks RPC (~15.4 KB) — while keeping the goroutine in
+	//     per-P stackcache and avoiding deep 4 KB -> 8 KB splits inside handleTask.
+	//   - Recursion check: the normal Cop hot path has no business-logic recursion
+	//     (handleTask and sendReqState.next retry iteratively; apicodec only has
+	//     bounded 1-step self-calls in encodeRange for reverse ranges and nested
+	//     SharedLockInfos in decodeLockInfo). Unbounded-depth LockResolver retry
+	//     recursion (resolveRegionLocks/checkSecondaries) and one-time connPool TLS
+	//     init are rare cold paths that still grow past 16 KB on demand.
+	// TODO: remove stack pre-growth once copIteratorWorker uses a global goroutine pool.
+	hack.GrowStack16K()
 	for task := range worker.taskCh {
 		respCh := worker.respChan
 		if respCh == nil {
@@ -1198,7 +1281,6 @@ func (worker *copIteratorWorker) run(ctx context.Context) {
 			return
 		}
 	}
-	runtime.KeepAlive(ballast)
 }
 
 // open starts workers and sender goroutines.
@@ -1254,7 +1336,6 @@ func newCopIteratorWorker(it *copIterator, taskCh <-chan *copTask) *copIteratorW
 		req:                     it.req,
 		respChan:                it.respChan,
 		finishCh:                it.finishCh,
-		requestRateLimit:        it.req.CoprRequestRateLimit,
 		vars:                    it.vars,
 		kvclient:                txnsnapshot.NewClientHelper(it.store.store, &it.resolvedLocks, &it.committedLocks, false),
 		memTracker:              it.memTracker,
@@ -1365,9 +1446,9 @@ func (it *copIterator) GetSendRate() *util.RateLimit {
 	return it.sendRate
 }
 
-// GetRequestRateLimit returns the shared request rate-limit object.
-func (it *copIterator) GetRequestRateLimit() *util.RateLimit {
-	return it.req.CoprRequestRateLimit
+// GetRequestLimiter returns the shared request limiter.
+func (it *copIterator) GetRequestLimiter() *kv.CoprRequestLimiter {
+	return it.req.CoprRequestLimiter
 }
 
 // GetTasks returns the built tasks.
@@ -1506,18 +1587,15 @@ func (it *copIterator) Next(ctx context.Context) (kv.ResultSubset, error) {
 	// single-task path and the concurrent worker path funnel responses through
 	// here, so doing it here covers both uniformly. Sequential tasks pick up the
 	// updated remaining budget at handleTaskOnce dispatch via keysRead.Load().
-	if it.maxKeysRead > 0 {
-		if resp.detail != nil && resp.detail.ScanDetail != nil {
-			if pk := resp.detail.ScanDetail.ProcessedKeys; pk > 0 {
-				it.keysRead.Add(uint64(pk))
-			}
-		}
-		if it.keysRead.Load() > it.maxKeysRead {
+	// Keys are charged on delivery, so responses fetched ahead but never
+	// consumed (e.g. by a LIMIT) do not count.
+	if total := it.keysRead.Add(resp.keysRead); it.maxKeysRead > 0 {
+		if total > it.maxKeysRead {
 			if atomic.CompareAndSwapUint32(&it.closed, 0, 1) {
 				close(it.finishCh)
 			}
 			// Return resp (non-nil) so the caller can still merge CopRuntimeStats
-			// into StmtCtx.ExecDetails, which flows into tidb_keys_examined.
+			// into StmtCtx.ExecDetails.
 			return resp, exeerrors.ErrMaxKeysReadExceeded
 		}
 	}
@@ -1621,6 +1699,13 @@ type HasUnconsumedCopRuntimeStats interface {
 	CollectUnconsumedCopRuntimeStats() []*CopRuntimeStats
 }
 
+// HasLimiterWaitStats indicates whether a response exposes request limiter
+// wait statistics.
+type HasLimiterWaitStats interface {
+	// GetLimiterWaitStats returns aggregated request limiter wait statistics.
+	GetLimiterWaitStats() LimiterWaitStats
+}
+
 func (it *copIterator) CollectUnconsumedCopRuntimeStats() []*CopRuntimeStats {
 	if it == nil || it.stats == nil {
 		return nil
@@ -1630,6 +1715,14 @@ func (it *copIterator) CollectUnconsumedCopRuntimeStats() []*CopRuntimeStats {
 	stats = append(stats, it.stats.stats...)
 	it.stats.Unlock()
 	return stats
+}
+
+// GetLimiterWaitStats returns aggregated request limiter wait statistics.
+func (it *copIterator) GetLimiterWaitStats() LimiterWaitStats {
+	if it == nil || it.stats == nil {
+		return LimiterWaitStats{}
+	}
+	return it.stats.getLimiterWait()
 }
 
 // Associate each region with an independent backoffer. In this way, when multiple regions are
@@ -1649,7 +1742,7 @@ func chooseBackoffer(ctx context.Context, backoffermap map[uint64]*Backoffer, ta
 	var cancel context.CancelFunc
 	boCtx := ctx
 	if worker.req.MaxExecutionTime > 0 {
-		boCtx, cancel = context.WithTimeout(boCtx, time.Duration(worker.req.MaxExecutionTime)*time.Millisecond)
+		boCtx, cancel = context.WithTimeoutCause(boCtx, time.Duration(worker.req.MaxExecutionTime)*time.Millisecond, exeerrors.ErrMaxExecTimeExceeded)
 	}
 	newbo := backoff.NewBackofferWithVars(boCtx, boMaxSleep, worker.vars)
 	backoffermap[task.region.GetID()] = newbo
@@ -1709,10 +1802,11 @@ func (worker *copIteratorWorker) handleTask(ctx context.Context, task *copTask, 
 	}
 }
 
-func (worker *copIteratorWorker) predictedReadBytesForTask(task *copTask) uint64 {
-	// Byte-budget paging is independent from row-count paging, so a request-level
-	// byte budget must still carry the pre-charge hint when task.paging is false.
-	if !task.paging && worker.req.Paging.PagingSizeBytes == 0 {
+func (worker *copIteratorWorker) predictedReadBytes() uint64 {
+	// The byte budget is the only switch for pre-charge. Row-count paging alone
+	// must not send a hint, so tidb_paging_size_bytes = 0 disables pre-charge.
+	// With a byte budget, the hint is sent even when row-count paging is off.
+	if worker.req.Paging.PagingSizeBytes == 0 {
 		return 0
 	}
 	return worker.ema.Predict()
@@ -1732,14 +1826,16 @@ func (worker *copIteratorWorker) handleTaskOnce(bo *Backoffer, task *copTask) (*
 	}
 
 	// All concurrent tasks get the full remaining budget; the cumulative check
-	// in Next() enforces the global limit.
+	// in Next() enforces the global limit. A budget used up exactly is not
+	// exceeded, since the rest of the range may hold no keys; such a task is
+	// sent with a budget of 1, as 0 means unlimited.
 	var taskMaxKeysRead uint64
 	if worker.maxKeysRead > 0 {
 		scanned := worker.keysRead.Load()
-		if scanned >= worker.maxKeysRead {
+		if scanned > worker.maxKeysRead {
 			return nil, exeerrors.ErrMaxKeysReadExceeded
 		}
-		taskMaxKeysRead = worker.maxKeysRead - scanned
+		taskMaxKeysRead = max(worker.maxKeysRead-scanned, 1)
 	}
 
 	copReq := coprocessor.Request{
@@ -1754,6 +1850,11 @@ func (worker *copIteratorWorker) handleTaskOnce(bo *Backoffer, task *copTask) (*
 		Tasks:           task.ToPBBatchTasks(),
 		ConnectionId:    worker.req.ConnID,
 		ConnectionAlias: worker.req.ConnAlias,
+		// TiKV merges child data into the main response only after TiDB advertises
+		// it accepts that shape; stores may still reply per task (older stores,
+		// failed or non-mergeable tasks), so both shapes remain possible.
+		AllowBatchTaskDataMerge:   worker.req.AllowBatchTaskDataMerge,
+		ExecuteBatchTasksSerially: worker.req.ExecuteBatchTasksSerially,
 	}
 
 	cacheKey, cacheValue := worker.buildCacheKey(task, &copReq)
@@ -1780,7 +1881,7 @@ func (worker *copIteratorWorker) handleTaskOnce(bo *Backoffer, task *copTask) (*
 		BucketsVersion:  task.bucketsVer,
 	})
 	req.InputRequestSource = task.requestSource.GetRequestSource()
-	req.PredictedReadBytes = worker.predictedReadBytesForTask(task)
+	req.PredictedReadBytes = worker.predictedReadBytes()
 	if task.firstReadType != "" {
 		req.ReadType = task.firstReadType
 		req.IsRetryRequest = true
@@ -1791,6 +1892,13 @@ func (worker *copIteratorWorker) handleTaskOnce(bo *Backoffer, task *copTask) (*
 	timeout := config.GetGlobalConfig().TiKVClient.CoprReqTimeout
 	if task.tikvClientReadTimeout > 0 {
 		timeout = time.Duration(task.tikvClientReadTimeout) * time.Millisecond
+	}
+	// TiKV runs a serial store batch as one unit under the top task's deadline,
+	// which client-go derives from this timeout. Multiply it by the number of
+	// tasks in the RPC so each task keeps the budget a standalone request gets;
+	// otherwise a batch can spend the whole deadline queued behind its siblings.
+	if worker.req.ExecuteBatchTasksSerially && len(task.batchTaskList) > 0 {
+		timeout *= time.Duration(len(task.batchTaskList) + 1)
 	}
 	failpoint.Inject("sleepCoprRequest", func(v failpoint.Value) {
 		//nolint:durationcheck
@@ -1803,6 +1911,7 @@ func (worker *copIteratorWorker) handleTaskOnce(bo *Backoffer, task *copTask) (*
 		}
 	}
 	req.StoreTp = getEndPointType(task.storeType)
+	worker.setRequestAttemptLimiter(req, task)
 	startTime := time.Now()
 	if worker.stats != nil && worker.kvclient.Stats == nil {
 		worker.kvclient.Stats = tikv.NewRegionRequestRuntimeStats()
@@ -1825,25 +1934,14 @@ func (worker *copIteratorWorker) handleTaskOnce(bo *Backoffer, task *copTask) (*
 		ops = append(ops, tikv.WithMatchStores([]uint64{*task.redirect2Replica}))
 	}
 
-	if worker.requestRateLimit != nil {
-		exit := worker.requestRateLimit.GetToken(worker.finishCh)
-		if exit {
-			return nil, nil
-		}
-	}
-	// Keep the request-rate token and send attempt in a small scope so the
-	// token is released immediately after the send attempt returns, while
-	// still remaining panic-safe.
-	resp, rpcCtx, storeAddr, err := func() (*tikvrpc.Response, *tikv.RPCContext, string, error) {
-		defer func() {
-			if worker.requestRateLimit != nil {
-				worker.requestRateLimit.PutToken()
-			}
-		}()
+	if req.RequestAttemptLimiter == nil {
 		failpoint.InjectCall("onBeforeSendReqCtx", req)
-		return worker.kvclient.SendReqCtx(bo.TiKVBackoffer(), req, task.region,
-			timeout, getEndPointType(task.storeType), task.storeAddr, ops...)
-	}()
+	}
+	resp, rpcCtx, storeAddr, err := worker.kvclient.SendReqCtx(bo.TiKVBackoffer(), req, task.region,
+		timeout, getEndPointType(task.storeType), task.storeAddr, ops...)
+	if errors.Cause(err) == errCoprRequestLimiterFinished {
+		return nil, nil
+	}
 	err = derr.ToTiDBErr(err)
 	if worker.req.RunawayChecker != nil {
 		err = worker.req.RunawayChecker.CheckThresholds(nil, 0, err)
@@ -1861,6 +1959,10 @@ func (worker *copIteratorWorker) handleTaskOnce(bo *Backoffer, task *copTask) (*
 
 	costTime := time.Since(startTime)
 	copResp := resp.Resp.(*coprocessor.Response)
+	lockHints := &requestLockHints{
+		resolved:  req.ResolvedLocks,
+		committed: req.CommittedLocks,
+	}
 
 	if costTime > minLogCopTaskTime {
 		worker.logTimeCopTask(costTime, task, bo, copResp)
@@ -1875,10 +1977,10 @@ func (worker *copIteratorWorker) handleTaskOnce(bo *Backoffer, task *copTask) (*
 	// enabled. coprocessor have a max_resp_size to control the response size,
 	// the default is 32MiB
 	if worker.req.Paging.Enable || copResp.GetRange() != nil {
-		result, err = worker.handleCopPagingResult(bo, rpcCtx, &copResponse{pbResp: copResp}, cacheKey, cacheValue, task, costTime)
+		result, err = worker.handleCopPagingResult(bo, lockHints, rpcCtx, &copResponse{pbResp: copResp}, cacheKey, cacheValue, task, costTime)
 	} else {
 		// Handles the response for non-paging copTask.
-		result, err = worker.handleCopResponse(bo, rpcCtx, &copResponse{pbResp: copResp}, cacheKey, cacheValue, task, costTime)
+		result, err = worker.handleCopResponse(bo, lockHints, rpcCtx, &copResponse{pbResp: copResp}, cacheKey, cacheValue, task, costTime)
 	}
 	if req.ReadType != "" && result != nil {
 		for _, remain := range result.remains {
@@ -1888,11 +1990,60 @@ func (worker *copIteratorWorker) handleTaskOnce(bo *Backoffer, task *copTask) (*
 	return result, err
 }
 
+var errCoprRequestLimiterFinished = errors.New("cop request limiter finished")
+
+func (worker *copIteratorWorker) setRequestAttemptLimiter(req *tikvrpc.Request, task *copTask) {
+	if task.storeType != kv.TiKV {
+		return
+	}
+	queryLimiter := worker.req.QueryCopStoreLimiter
+	requestLimiter := worker.req.CoprRequestLimiter
+	if queryLimiter == nil && requestLimiter == nil {
+		return
+	}
+
+	req.RequestAttemptLimiter = func(ctx context.Context, storeID uint64) (func(), error) {
+		limiter := requestLimiter
+		failpoint.InjectCall("onBeforeAcquireCoprRequestLimiter", req, storeID)
+		if queryLimiter != nil {
+			limiter = queryLimiter.GetStoreLimiter(storeID)
+		}
+		if limiter == nil {
+			return nil, nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-worker.finishCh:
+			return nil, errCoprRequestLimiterFinished
+		default:
+		}
+		if limiter.TryAcquire() {
+			failpoint.InjectCall("onBeforeSendReqCtx", req)
+			return limiter.Release, nil
+		}
+		waitStart := time.Now()
+		if limiter.AcquireWithContext(ctx, worker.finishCh) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return nil, errCoprRequestLimiterFinished
+		}
+		worker.stats.recordLimiterWait(time.Since(waitStart))
+		failpoint.InjectCall("onBeforeSendReqCtx", req)
+		return limiter.Release, nil
+	}
+}
+
 const (
 	minLogBackoffTime   = 100
 	minLogKVProcessTime = 100
 )
 
+// Keep slow-task fmt.Sprintf and zap.Field formatting buffers out of handleTaskOnce's hot stack frame.
+//
+//go:noinline
 func (worker *copIteratorWorker) logTimeCopTask(costTime time.Duration, task *copTask, bo *Backoffer, resp *coprocessor.Response) {
 	logStr := fmt.Sprintf("[TIME_COP_PROCESS] resp_time:%s txnStartTS:%d region_id:%d store_addr:%s", costTime, worker.req.StartTs, task.region.GetID(), task.storeAddr)
 	if worker.kvclient.Stats != nil {
@@ -1903,7 +2054,7 @@ func (worker *copIteratorWorker) logTimeCopTask(costTime time.Duration, task *co
 		logStr += fmt.Sprintf(" backoff_ms:%d backoff_types:%s", bo.GetTotalSleep(), backoffTypes)
 	}
 	if regionErr := getRegionError(bo.GetCtx(), resp); regionErr != nil {
-		logStr += fmt.Sprintf(" region_err:%s", regionErr.String())
+		logStr += fmt.Sprintf(" region_err:%s", redact.RegionError(regionErr))
 	}
 	// resp might be nil, but it is safe to call resp.GetXXX here.
 	detailV2 := resp.GetExecDetailsV2()
@@ -1963,8 +2114,8 @@ func pagingResponseReadBytes(pbResp *coprocessor.Response) uint64 {
 	return 0
 }
 
-func (worker *copIteratorWorker) handleCopPagingResult(bo *Backoffer, rpcCtx *tikv.RPCContext, resp *copResponse, cacheKey []byte, cacheValue *coprCacheValue, task *copTask, costTime time.Duration) (*copTaskResult, error) {
-	result, err := worker.handleCopResponse(bo, rpcCtx, resp, cacheKey, cacheValue, task, costTime)
+func (worker *copIteratorWorker) handleCopPagingResult(bo *Backoffer, lockHints *requestLockHints, rpcCtx *tikv.RPCContext, resp *copResponse, cacheKey []byte, cacheValue *coprCacheValue, task *copTask, costTime time.Duration) (*copTaskResult, error) {
+	result, err := worker.handleCopResponse(bo, lockHints, rpcCtx, resp, cacheKey, cacheValue, task, costTime)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -2127,11 +2278,24 @@ func buildExceedsBoundDiagFields(
 	return fields
 }
 
+// canRebuildWholeStoreBatch identifies client-go's synthetic pre-dispatch error.
+// A non-nil RPC context or any result means a child may have succeeded, so the
+// response must be reconciled task by task instead of rebuilt wholesale.
+func (worker *copIteratorWorker) canRebuildWholeStoreBatch(rpcCtx *tikv.RPCContext, resp *coprocessor.Response, task *copTask) bool {
+	if rpcCtx != nil || !worker.req.AllowBatchTaskDataMerge || len(task.batchTaskList) == 0 {
+		return false
+	}
+	if !clientretry.IsFakeRegionError(resp.GetRegionError()) {
+		return false
+	}
+	return len(resp.Data) == 0 && len(resp.GetBatchResponses()) == 0
+}
+
 // handleCopResponse checks coprocessor Response for region split and lock,
 // returns more tasks when that happens, or handles the response if no error.
 // if we're handling coprocessor paging response, lastRange is the range of last
 // successful response, otherwise it's nil.
-func (worker *copIteratorWorker) handleCopResponse(bo *Backoffer, rpcCtx *tikv.RPCContext, resp *copResponse, cacheKey []byte, cacheValue *coprCacheValue, task *copTask, costTime time.Duration) (*copTaskResult, error) {
+func (worker *copIteratorWorker) handleCopResponse(bo *Backoffer, lockHints *requestLockHints, rpcCtx *tikv.RPCContext, resp *copResponse, cacheKey []byte, cacheValue *coprCacheValue, task *copTask, costTime time.Duration) (*copTaskResult, error) {
 	if ver := resp.pbResp.GetLatestBucketsVersion(); task.bucketsVer < ver {
 		worker.store.GetRegionCache().UpdateBucketsIfNeeded(task.region, task.bucketsVer, ver)
 	}
@@ -2142,9 +2306,12 @@ func (worker *copIteratorWorker) handleCopResponse(bo *Backoffer, rpcCtx *tikv.R
 			return &copTaskResult{resp: resp}, nil
 		}
 		errStr := fmt.Sprintf("region_id:%v, region_ver:%v, store_type:%s, peer_addr:%s, error:%s",
-			task.region.GetID(), task.region.GetVer(), task.storeType.Name(), task.storeAddr, regionErr.String())
+			task.region.GetID(), task.region.GetVer(), task.storeType.Name(), task.storeAddr, redact.RegionError(regionErr))
 		if err := bo.Backoff(tikv.BoRegionMiss(), errors.New(errStr)); err != nil {
 			return nil, errors.Trace(err)
+		}
+		if worker.canRebuildWholeStoreBatch(rpcCtx, resp.pbResp, task) {
+			return worker.rebuildStoreBatchAfterRegionCacheMiss(bo, task)
 		}
 		// We may meet RegionError at the first packet, but not during visiting the stream.
 		remains, err := buildCopTasks(bo, task.ranges, &buildCopTaskOpt{
@@ -2157,128 +2324,19 @@ func (worker *copIteratorWorker) handleCopResponse(bo *Backoffer, rpcCtx *tikv.R
 		if err != nil {
 			return nil, err
 		}
-		return worker.handleBatchRemainsOnErr(bo, rpcCtx, remains, resp.pbResp, task)
+		return worker.handleBatchRemainsOnErr(bo, lockHints, rpcCtx, remains, resp.pbResp, task)
 	}
 	if lockErr := resp.pbResp.GetLocked(); lockErr != nil {
-		if err := worker.handleLockErr(bo, lockErr, task); err != nil {
+		if err := worker.handleLockErr(bo, lockHints, lockErr, task); err != nil {
 			return nil, err
 		}
 		task.meetLockFallback = true
-		return worker.handleBatchRemainsOnErr(bo, rpcCtx, []*copTask{task}, resp.pbResp, task)
+		return worker.handleBatchRemainsOnErr(bo, lockHints, rpcCtx, []*copTask{task}, resp.pbResp, task)
 	}
 	if otherErr := resp.pbResp.GetOtherError(); otherErr != "" {
-		err := errors.Errorf("other error: %s", otherErr)
-
-		// Handle "Request range exceeds bound" error from TiKV.
-		// This can happen when bucket metadata is stale and causes TiDB to send
-		// ranges outside the region boundary. Invalidate cache and retry.
-		if strings.Contains(otherErr, "Request range exceeds bound") {
-			// If this task was already built without bucket splitting and still got this error,
-			// the problem isn't stale bucket metadata. We use bounded self-healing retries first,
-			// then fail when retry budget is exhausted.
-			if task.skipBuckets {
-				fields := buildExceedsBoundDiagFields(worker.req, task, rpcCtx, worker.store.GetRegionCache(), bo, otherErr, resp.pbResp.GetLatestBucketsVersion())
-				logutil.Logger(bo.GetCtx()).Error("Request range exceeds bound persists after bucket-less retry", fields...)
-				if task.exceedsBoundRetry >= maxExceedsBoundRetries {
-					return nil, errors.Errorf(
-						"request range exceeds bound persists after bucket-less retry and exceeded retry budget, "+
-							"region_id:%v, region_ver:%v, store_type:%s, peer_addr:%s, retry:%d/%d, error:%s",
-						task.region.GetID(), task.region.GetVer(), task.storeType.Name(), task.storeAddr,
-						task.exceedsBoundRetry, maxExceedsBoundRetries, otherErr)
-				}
-
-				logutil.Logger(bo.GetCtx()).Warn("Retrying persists-after-skipBuckets request range exceeds bound",
-					zap.Uint64("connID", worker.req.ConnID),
-					zap.String("connAlias", worker.req.ConnAlias),
-					zap.Uint64("txnStartTS", worker.req.StartTs),
-					zap.Uint64("regionID", task.region.GetID()),
-					zap.Uint64("regionVer", task.region.GetVer()),
-					zap.Uint64("regionConfVer", task.region.GetConfVer()),
-					zap.Int("retry", task.exceedsBoundRetry+1),
-					zap.Int("maxRetry", maxExceedsBoundRetries))
-
-				// Self-healing retry: invalidate and rebuild in skip-buckets mode.
-				worker.store.GetRegionCache().InvalidateCachedRegion(task.region)
-				errStr := fmt.Sprintf("Request range exceeds bound persists after bucket-less retry: region_id:%v, region_ver:%v, store_type:%s, peer_addr:%s, retry:%d/%d, error:%s",
-					task.region.GetID(), task.region.GetVer(), task.storeType.Name(), task.storeAddr,
-					task.exceedsBoundRetry+1, maxExceedsBoundRetries, otherErr)
-				if err := bo.Backoff(tikv.BoRegionMiss(), errors.New(errStr)); err != nil {
-					return nil, errors.Trace(err)
-				}
-				remains, err := buildCopTasks(bo, task.ranges, &buildCopTaskOpt{
-					req:                         worker.req,
-					cache:                       worker.store.GetRegionCache(),
-					respChan:                    false,
-					eventCb:                     task.eventCb,
-					ignoreTiKVClientReadTimeout: true,
-					skipBuckets:                 true,
-					exceedsBoundRetry:           task.exceedsBoundRetry + 1,
-				})
-				if err != nil {
-					return nil, err
-				}
-				return worker.handleBatchRemainsOnErr(bo, rpcCtx, remains, resp.pbResp, task)
-			}
-
-			// Important: log enough context here even if the retry succeeds, so we can
-			// still diagnose the root cause in production.
-			fields := buildExceedsBoundDiagFields(worker.req, task, rpcCtx, worker.store.GetRegionCache(), bo, otherErr, resp.pbResp.GetLatestBucketsVersion())
-			logutil.Logger(bo.GetCtx()).Warn("Request range exceeds bound - invalidating cache and retrying without buckets", fields...)
-
-			// Invalidate the cached region to force refresh from PD
-			worker.store.GetRegionCache().InvalidateCachedRegion(task.region)
-
-			// Backoff before retry
-			errStr := fmt.Sprintf("Request range exceeds bound: region_id:%v, region_ver:%v, store_type:%s, peer_addr:%s, error:%s",
-				task.region.GetID(), task.region.GetVer(), task.storeType.Name(), task.storeAddr, otherErr)
-			if err := bo.Backoff(tikv.BoRegionMiss(), errors.New(errStr)); err != nil {
-				return nil, errors.Trace(err)
-			}
-
-			// Rebuild cop tasks with fresh region info, skipping bucket splitting
-			// since buckets are suspected to be the cause of this error.
-			// The new tasks will have skipBuckets=true set during construction.
-			remains, err := buildCopTasks(bo, task.ranges, &buildCopTaskOpt{
-				req:                         worker.req,
-				cache:                       worker.store.GetRegionCache(),
-				respChan:                    false,
-				eventCb:                     task.eventCb,
-				ignoreTiKVClientReadTimeout: true,
-				skipBuckets:                 true,
-				exceedsBoundRetry:           task.exceedsBoundRetry + 1,
-			})
-			if err != nil {
-				return nil, err
-			}
-			return worker.handleBatchRemainsOnErr(bo, rpcCtx, remains, resp.pbResp, task)
-		}
-
-		otherErrFields := []zap.Field{
-			zap.Uint64("connID", worker.req.ConnID),
-			zap.String("connAlias", worker.req.ConnAlias),
-			zap.Uint64("txnStartTS", worker.req.StartTs),
-			zap.Uint64("regionID", task.region.GetID()),
-			zap.Uint64("regionVer", task.region.GetVer()),
-			zap.Uint64("regionConfVer", task.region.GetConfVer()),
-			zap.Uint64("bucketsVer", task.bucketsVer),
-			zap.Uint64("latestBucketsVer", resp.pbResp.GetLatestBucketsVersion()),
-			zap.Int("rangeNums", task.ranges.Len()),
-			zap.String("storeAddr", task.storeAddr),
-			zap.String("error", otherErr),
-		}
-		if task.ranges.Len() > 0 {
-			otherErrFields = append(otherErrFields,
-				keyField("firstRangeStartKey", task.ranges.At(0).StartKey),
-				keyField("lastRangeEndKey", task.ranges.At(task.ranges.Len()-1).EndKey),
-			)
-		}
-		logutil.Logger(bo.GetCtx()).Warn("other error", otherErrFields...)
-
-		if strings.Contains(err.Error(), "write conflict") {
-			return nil, kv.ErrWriteConflict.FastGen("%s", otherErr)
-		}
-		return nil, errors.Trace(err)
+		return worker.handleCopOtherError(bo, lockHints, rpcCtx, resp, task, otherErr)
 	}
+	resp.keysRead = processedKeysOf(resp.pbResp.ExecDetailsV2)
 	// When the request is using paging API, the `Range` is not nil.
 	if resp.pbResp.Range != nil {
 		resp.startKey = resp.pbResp.Range.Start
@@ -2296,7 +2354,7 @@ func (worker *copIteratorWorker) handleCopResponse(bo *Backoffer, rpcCtx *tikv.R
 
 	worker.checkRespOOM(resp)
 	result := &copTaskResult{resp: resp}
-	batchRespList, batchRemainTasks, err := worker.handleBatchCopResponse(bo, rpcCtx, resp.pbResp, task.batchTaskList)
+	batchRespList, batchRemainTasks, err := worker.handleBatchCopResponse(bo, lockHints, rpcCtx, resp.pbResp, task.batchTaskList)
 	if err != nil {
 		return result, err
 	}
@@ -2305,13 +2363,137 @@ func (worker *copIteratorWorker) handleCopResponse(bo *Backoffer, rpcCtx *tikv.R
 	return result, nil
 }
 
-func (worker *copIteratorWorker) handleBatchRemainsOnErr(bo *Backoffer, rpcCtx *tikv.RPCContext, remains []*copTask, resp *coprocessor.Response, task *copTask) (*copTaskResult, error) {
+// Keep cold "other error" diagnostics and retry handling out of handleCopResponse's hot stack frame.
+//
+//go:noinline
+func (worker *copIteratorWorker) handleCopOtherError(
+	bo *Backoffer,
+	lockHints *requestLockHints,
+	rpcCtx *tikv.RPCContext,
+	resp *copResponse,
+	task *copTask,
+	otherErr string,
+) (*copTaskResult, error) {
+	err := errors.Errorf("other error: %s", otherErr)
+
+	// Handle "Request range exceeds bound" error from TiKV.
+	// This can happen when bucket metadata is stale and causes TiDB to send
+	// ranges outside the region boundary. Invalidate cache and retry.
+	if strings.Contains(otherErr, "Request range exceeds bound") {
+		// If this task was already built without bucket splitting and still got this error,
+		// the problem isn't stale bucket metadata. We use bounded self-healing retries first,
+		// then fail when retry budget is exhausted.
+		if task.skipBuckets {
+			fields := buildExceedsBoundDiagFields(worker.req, task, rpcCtx, worker.store.GetRegionCache(), bo, otherErr, resp.pbResp.GetLatestBucketsVersion())
+			logutil.Logger(bo.GetCtx()).Error("Request range exceeds bound persists after bucket-less retry", fields...)
+			if task.exceedsBoundRetry >= maxExceedsBoundRetries {
+				return nil, errors.Errorf(
+					"request range exceeds bound persists after bucket-less retry and exceeded retry budget, "+
+						"region_id:%v, region_ver:%v, store_type:%s, peer_addr:%s, retry:%d/%d, error:%s",
+					task.region.GetID(), task.region.GetVer(), task.storeType.Name(), task.storeAddr,
+					task.exceedsBoundRetry, maxExceedsBoundRetries, otherErr)
+			}
+
+			logutil.Logger(bo.GetCtx()).Warn("Retrying persists-after-skipBuckets request range exceeds bound",
+				zap.Uint64("connID", worker.req.ConnID),
+				zap.String("connAlias", worker.req.ConnAlias),
+				zap.Uint64("txnStartTS", worker.req.StartTs),
+				zap.Uint64("regionID", task.region.GetID()),
+				zap.Uint64("regionVer", task.region.GetVer()),
+				zap.Uint64("regionConfVer", task.region.GetConfVer()),
+				zap.Int("retry", task.exceedsBoundRetry+1),
+				zap.Int("maxRetry", maxExceedsBoundRetries))
+
+			// Self-healing retry: invalidate and rebuild in skip-buckets mode.
+			worker.store.GetRegionCache().InvalidateCachedRegion(task.region)
+			errStr := fmt.Sprintf("Request range exceeds bound persists after bucket-less retry: region_id:%v, region_ver:%v, store_type:%s, peer_addr:%s, retry:%d/%d, error:%s",
+				task.region.GetID(), task.region.GetVer(), task.storeType.Name(), task.storeAddr,
+				task.exceedsBoundRetry+1, maxExceedsBoundRetries, otherErr)
+			if err := bo.Backoff(tikv.BoRegionMiss(), errors.New(errStr)); err != nil {
+				return nil, errors.Trace(err)
+			}
+			remains, err := buildCopTasks(bo, task.ranges, &buildCopTaskOpt{
+				req:                         worker.req,
+				cache:                       worker.store.GetRegionCache(),
+				respChan:                    false,
+				eventCb:                     task.eventCb,
+				ignoreTiKVClientReadTimeout: true,
+				skipBuckets:                 true,
+				exceedsBoundRetry:           task.exceedsBoundRetry + 1,
+			})
+			if err != nil {
+				return nil, err
+			}
+			return worker.handleBatchRemainsOnErr(bo, lockHints, rpcCtx, remains, resp.pbResp, task)
+		}
+
+		// Important: log enough context here even if the retry succeeds, so we can
+		// still diagnose the root cause in production.
+		fields := buildExceedsBoundDiagFields(worker.req, task, rpcCtx, worker.store.GetRegionCache(), bo, otherErr, resp.pbResp.GetLatestBucketsVersion())
+		logutil.Logger(bo.GetCtx()).Warn("Request range exceeds bound - invalidating cache and retrying without buckets", fields...)
+
+		// Invalidate the cached region to force refresh from PD
+		worker.store.GetRegionCache().InvalidateCachedRegion(task.region)
+
+		// Backoff before retry
+		errStr := fmt.Sprintf("Request range exceeds bound: region_id:%v, region_ver:%v, store_type:%s, peer_addr:%s, error:%s",
+			task.region.GetID(), task.region.GetVer(), task.storeType.Name(), task.storeAddr, otherErr)
+		if err := bo.Backoff(tikv.BoRegionMiss(), errors.New(errStr)); err != nil {
+			return nil, errors.Trace(err)
+		}
+
+		// Rebuild cop tasks with fresh region info, skipping bucket splitting
+		// since buckets are suspected to be the cause of this error.
+		// The new tasks will have skipBuckets=true set during construction.
+		remains, err := buildCopTasks(bo, task.ranges, &buildCopTaskOpt{
+			req:                         worker.req,
+			cache:                       worker.store.GetRegionCache(),
+			respChan:                    false,
+			eventCb:                     task.eventCb,
+			ignoreTiKVClientReadTimeout: true,
+			skipBuckets:                 true,
+			exceedsBoundRetry:           task.exceedsBoundRetry + 1,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return worker.handleBatchRemainsOnErr(bo, lockHints, rpcCtx, remains, resp.pbResp, task)
+	}
+
+	otherErrFields := []zap.Field{
+		zap.Uint64("connID", worker.req.ConnID),
+		zap.String("connAlias", worker.req.ConnAlias),
+		zap.Uint64("txnStartTS", worker.req.StartTs),
+		zap.Uint64("regionID", task.region.GetID()),
+		zap.Uint64("regionVer", task.region.GetVer()),
+		zap.Uint64("regionConfVer", task.region.GetConfVer()),
+		zap.Uint64("bucketsVer", task.bucketsVer),
+		zap.Uint64("latestBucketsVer", resp.pbResp.GetLatestBucketsVersion()),
+		zap.Int("rangeNums", task.ranges.Len()),
+		zap.String("storeAddr", task.storeAddr),
+		zap.String("error", otherErr),
+	}
+	if task.ranges.Len() > 0 {
+		otherErrFields = append(otherErrFields,
+			keyField("firstRangeStartKey", task.ranges.At(0).StartKey),
+			keyField("lastRangeEndKey", task.ranges.At(task.ranges.Len()-1).EndKey),
+		)
+	}
+	logutil.Logger(bo.GetCtx()).Warn("other error", otherErrFields...)
+
+	if strings.Contains(err.Error(), "write conflict") {
+		return nil, kv.ErrWriteConflict.FastGen("%s", otherErr)
+	}
+	return nil, errors.Trace(err)
+}
+
+func (worker *copIteratorWorker) handleBatchRemainsOnErr(bo *Backoffer, lockHints *requestLockHints, rpcCtx *tikv.RPCContext, remains []*copTask, resp *coprocessor.Response, task *copTask) (*copTaskResult, error) {
 	if len(task.batchTaskList) == 0 {
 		return &copTaskResult{remains: remains}, nil
 	}
 	batchedTasks := task.batchTaskList
 	task.batchTaskList = nil
-	batchRespList, remainTasks, err := worker.handleBatchCopResponse(bo, rpcCtx, resp, batchedTasks)
+	batchRespList, remainTasks, err := worker.handleBatchCopResponse(bo, lockHints, rpcCtx, resp, batchedTasks)
 	if err != nil {
 		return nil, err
 	}
@@ -2319,6 +2501,41 @@ func (worker *copIteratorWorker) handleBatchRemainsOnErr(bo *Backoffer, rpcCtx *
 		batchRespList: batchRespList,
 		remains:       append(remains, remainTasks...),
 	}, nil
+}
+
+// rebuildStoreBatchAfterRegionCacheMiss must only run when no task was
+// dispatched; otherwise rebuilding every range can duplicate successful work.
+func (worker *copIteratorWorker) rebuildStoreBatchAfterRegionCacheMiss(bo *Backoffer, task *copTask) (*copTaskResult, error) {
+	ranges := task.ranges.ToRanges()
+	for _, child := range task.batchTaskList {
+		ranges = append(ranges, child.task.ranges.ToRanges()...)
+	}
+	// batchTaskList is a map, so collecting children loses key order. Sort here
+	// rather than relying on buildCopTasks' repair path, which logs non-monotonic
+	// input as an error.
+	slices.SortFunc(ranges, func(a, b kv.KeyRange) int {
+		if cmp := bytes.Compare(a.StartKey, b.StartKey); cmp != 0 {
+			return cmp
+		}
+		return bytes.Compare(a.EndKey, b.EndKey)
+	})
+
+	// BuildCopIterator cleared StoreBatchSize on the shared request so ordinary
+	// retries stay flat. Restore it on a copy; mutating the shared request would
+	// accidentally enable batching for unrelated retries.
+	req := *worker.req
+	req.StoreBatchSize = len(task.batchTaskList)
+	remains, err := buildCopTasks(bo, NewKeyRanges(ranges), &buildCopTaskOpt{
+		req:                         &req,
+		cache:                       worker.store.GetRegionCache(),
+		respChan:                    false,
+		eventCb:                     task.eventCb,
+		ignoreTiKVClientReadTimeout: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &copTaskResult{remains: remains}, nil
 }
 
 func regionErrorDumpTriggerCheck(config *traceevent.DumpTriggerConfig) bool {
@@ -2336,7 +2553,7 @@ func getRegionError(ctx context.Context, resp interface{ GetRegionError() *error
 
 // handle the batched cop response.
 // tasks will be changed, so the input tasks should not be used after calling this function.
-func (worker *copIteratorWorker) handleBatchCopResponse(bo *Backoffer, rpcCtx *tikv.RPCContext, resp *coprocessor.Response,
+func (worker *copIteratorWorker) handleBatchCopResponse(bo *Backoffer, lockHints *requestLockHints, rpcCtx *tikv.RPCContext, resp *coprocessor.Response,
 	tasks map[uint64]*batchedCopTask) (batchRespList []*copResponse, remainTasks []*copTask, err error) {
 	if len(tasks) == 0 {
 		return nil, nil, nil
@@ -2385,26 +2602,22 @@ func (worker *copIteratorWorker) handleBatchCopResponse(bo *Backoffer, rpcCtx *t
 				ExecDetailsV2: batchResp.ExecDetailsV2,
 			},
 		}
+		if batchResp.GetDataMergedIntoResponse() {
+			// A merge acknowledgement has no child payload: its data is in the main
+			// response. Retain the child's execution details without emitting an empty
+			// response to the result consumer.
+			if err := worker.handleCollectExecutionInfo(bo, dummyRPCCtx, resp); err != nil {
+				return batchRespList, nil, err
+			}
+			worker.stats.append(resp.detail)
+			continue
+		}
 		task := batchedTask.task
 		failpoint.Inject("batchCopRegionError", func() {
 			batchResp.RegionError = &errorpb.Error{}
 		})
 		if regionErr := getRegionError(bo.GetCtx(), batchResp); regionErr != nil {
-			worker.handleBatchBucketVersionNotMatch(bo, task, regionErr)
-			errStr := fmt.Sprintf("region_id:%v, region_ver:%v, store_type:%s, peer_addr:%s, error:%s",
-				task.region.GetID(), task.region.GetVer(), task.storeType.Name(), task.storeAddr, regionErr.String())
-			if err := bo.Backoff(tikv.BoRegionMiss(), errors.New(errStr)); err != nil {
-				return batchRespList, nil, errors.Trace(err)
-			}
-			remains, err := buildCopTasks(bo, task.ranges, &buildCopTaskOpt{
-				req:                         worker.req,
-				cache:                       worker.store.GetRegionCache(),
-				respChan:                    false,
-				eventCb:                     task.eventCb,
-				ignoreTiKVClientReadTimeout: true,
-				skipBuckets:                 task.skipBuckets,
-				exceedsBoundRetry:           task.exceedsBoundRetry,
-			})
+			remains, err := worker.handleBatchCopRegionError(bo, task, regionErr)
 			if err != nil {
 				return batchRespList, nil, err
 			}
@@ -2414,7 +2627,7 @@ func (worker *copIteratorWorker) handleBatchCopResponse(bo *Backoffer, rpcCtx *t
 		}
 		//TODO: handle locks in batch
 		if lockErr := batchResp.GetLocked(); lockErr != nil {
-			if err := worker.handleLockErr(bo, lockErr, task); err != nil {
+			if err := worker.handleLockErr(bo, lockHints, lockErr, task); err != nil {
 				return batchRespList, nil, err
 			}
 			task.meetLockFallback = true
@@ -2423,37 +2636,12 @@ func (worker *copIteratorWorker) handleBatchCopResponse(bo *Backoffer, rpcCtx *t
 			continue
 		}
 		if otherErr := batchResp.GetOtherError(); otherErr != "" {
-			err := errors.Errorf("other error: %s", otherErr)
-
-			// A rangeless task (e.g. a BroadcastQuery request) has no ranges, so
-			// guard At(0)/At(Len-1) to avoid a nil dereference.
-			var firstRangeStartKey, lastRangeEndKey []byte
-			if task.ranges.Len() > 0 {
-				firstRangeStartKey = task.ranges.At(0).StartKey
-				lastRangeEndKey = task.ranges.At(task.ranges.Len() - 1).EndKey
-			}
-
-			logutil.Logger(bo.GetCtx()).Warn("other error",
-				zap.Uint64("txnStartTS", worker.req.StartTs),
-				zap.Uint64("regionID", task.region.GetID()),
-				zap.Uint64("regionVer", task.region.GetVer()),
-				zap.Uint64("regionConfVer", task.region.GetConfVer()),
-				zap.Uint64("bucketsVer", task.bucketsVer),
-				// TODO: add bucket version in log
-				//zap.Uint64("latestBucketsVer", batchResp.GetLatestBucketsVersion()),
-				zap.Int("rangeNums", task.ranges.Len()),
-				zap.ByteString("firstRangeStartKey", firstRangeStartKey),
-				zap.ByteString("lastRangeEndKey", lastRangeEndKey),
-				zap.String("storeAddr", task.storeAddr),
-				zap.Error(err))
-			if strings.Contains(err.Error(), "write conflict") {
-				return batchRespList, nil, kv.ErrWriteConflict.FastGen("%s", otherErr)
-			}
-			return batchRespList, nil, errors.Trace(err)
+			return batchRespList, nil, worker.handleBatchCopOtherError(bo, task, otherErr)
 		}
 		if err := worker.handleCollectExecutionInfo(bo, dummyRPCCtx, resp); err != nil {
 			return batchRespList, nil, err
 		}
+		resp.keysRead = processedKeysOf(batchResp.ExecDetailsV2)
 		worker.checkRespOOM(resp)
 		batchRespList = append(batchRespList, resp)
 	}
@@ -2462,24 +2650,26 @@ func (worker *copIteratorWorker) handleBatchCopResponse(bo *Backoffer, rpcCtx *t
 		// when the error is generated by client or a load-based server busy,
 		// response is empty by design, skip warning for this case.
 		if len(batchResps) != 0 {
-			// A rangeless task (e.g. a BroadcastQuery request) has no ranges, so
-			// guard At(0)/At(Len-1) to avoid a nil dereference.
-			var firstRangeStartKey, lastRangeEndKey []byte
-			if task.ranges.Len() > 0 {
-				firstRangeStartKey = task.ranges.At(0).StartKey
-				lastRangeEndKey = task.ranges.At(task.ranges.Len() - 1).EndKey
-			}
-			logutil.Logger(bo.GetCtx()).Error("response of batched task missing",
-				zap.Uint64("id", task.taskID),
-				zap.Uint64("txnStartTS", worker.req.StartTs),
-				zap.Uint64("regionID", task.region.GetID()),
-				zap.Uint64("regionVer", task.region.GetVer()),
-				zap.Uint64("regionConfVer", task.region.GetConfVer()),
-				zap.Uint64("bucketsVer", task.bucketsVer),
-				zap.Int("rangeNums", task.ranges.Len()),
-				zap.ByteString("firstRangeStartKey", firstRangeStartKey),
-				zap.ByteString("lastRangeEndKey", lastRangeEndKey),
-				zap.String("storeAddr", task.storeAddr))
+			coldpath.Run(func() {
+				// A rangeless task (e.g. a BroadcastQuery request) has no ranges, so
+				// guard At(0)/At(Len-1) to avoid a nil dereference.
+				var firstRangeStartKey, lastRangeEndKey []byte
+				if task.ranges.Len() > 0 {
+					firstRangeStartKey = task.ranges.At(0).StartKey
+					lastRangeEndKey = task.ranges.At(task.ranges.Len() - 1).EndKey
+				}
+				logutil.Logger(bo.GetCtx()).Error("response of batched task missing",
+					zap.Uint64("id", task.taskID),
+					zap.Uint64("txnStartTS", worker.req.StartTs),
+					zap.Uint64("regionID", task.region.GetID()),
+					zap.Uint64("regionVer", task.region.GetVer()),
+					zap.Uint64("regionConfVer", task.region.GetConfVer()),
+					zap.Uint64("bucketsVer", task.bucketsVer),
+					zap.Int("rangeNums", task.ranges.Len()),
+					keyField("firstRangeStartKey", firstRangeStartKey),
+					keyField("lastRangeEndKey", lastRangeEndKey),
+					zap.String("storeAddr", task.storeAddr))
+			})
 		}
 		fallbackNum++
 		appendRemainTasks(t.task)
@@ -2490,17 +2680,81 @@ func (worker *copIteratorWorker) handleBatchCopResponse(bo *Backoffer, rpcCtx *t
 			return batchRespList, nil, errors.New("store batched coprocessor with server is busy error shouldn't contain responses")
 		}
 		busyThresholdFallback = true
-		handler := newBatchTaskBuilder(bo, worker.req, worker.store.GetRegionCache(), kv.ReplicaReadFollower)
-		for _, task := range remainTasks {
-			// do not set busy threshold again.
-			task.busyThreshold = 0
-			if err = handler.handle(task); err != nil {
-				return batchRespList, nil, err
-			}
+		remainTasks, err = worker.rebuildBatchTasksForFollowerFallback(bo, remainTasks)
+		if err != nil {
+			return batchRespList, nil, err
 		}
-		remainTasks = handler.build()
 	}
 	return batchRespList, remainTasks, nil
+}
+
+// Keep cold batched region-error backoff and task rebuilding out of handleBatchCopResponse's hot stack frame.
+//
+//go:noinline
+func (worker *copIteratorWorker) handleBatchCopRegionError(bo *Backoffer, task *copTask, regionErr *errorpb.Error) ([]*copTask, error) {
+	worker.handleBatchBucketVersionNotMatch(bo, task, regionErr)
+	errStr := fmt.Sprintf("region_id:%v, region_ver:%v, store_type:%s, peer_addr:%s, error:%s",
+		task.region.GetID(), task.region.GetVer(), task.storeType.Name(), task.storeAddr, redact.RegionError(regionErr))
+	if err := bo.Backoff(tikv.BoRegionMiss(), errors.New(errStr)); err != nil {
+		return nil, errors.Trace(err)
+	}
+	return buildCopTasks(bo, task.ranges, &buildCopTaskOpt{
+		req:                         worker.req,
+		cache:                       worker.store.GetRegionCache(),
+		respChan:                    false,
+		eventCb:                     task.eventCb,
+		ignoreTiKVClientReadTimeout: true,
+		skipBuckets:                 task.skipBuckets,
+		exceedsBoundRetry:           task.exceedsBoundRetry,
+	})
+}
+
+// Keep cold batched "other error" logging and error translation out of handleBatchCopResponse's hot stack frame.
+//
+//go:noinline
+func (worker *copIteratorWorker) handleBatchCopOtherError(bo *Backoffer, task *copTask, otherErr string) error {
+	err := errors.Errorf("other error: %s", otherErr)
+
+	// A rangeless task (e.g. a BroadcastQuery request) has no ranges, so
+	// guard At(0)/At(Len-1) to avoid a nil dereference.
+	var firstRangeStartKey, lastRangeEndKey []byte
+	if task.ranges.Len() > 0 {
+		firstRangeStartKey = task.ranges.At(0).StartKey
+		lastRangeEndKey = task.ranges.At(task.ranges.Len() - 1).EndKey
+	}
+
+	logutil.Logger(bo.GetCtx()).Warn("other error",
+		zap.Uint64("txnStartTS", worker.req.StartTs),
+		zap.Uint64("regionID", task.region.GetID()),
+		zap.Uint64("regionVer", task.region.GetVer()),
+		zap.Uint64("regionConfVer", task.region.GetConfVer()),
+		zap.Uint64("bucketsVer", task.bucketsVer),
+		// TODO: add bucket version in log
+		//zap.Uint64("latestBucketsVer", batchResp.GetLatestBucketsVersion()),
+		zap.Int("rangeNums", task.ranges.Len()),
+		keyField("firstRangeStartKey", firstRangeStartKey),
+		keyField("lastRangeEndKey", lastRangeEndKey),
+		zap.String("storeAddr", task.storeAddr),
+		zap.Error(err))
+	if strings.Contains(err.Error(), "write conflict") {
+		return kv.ErrWriteConflict.FastGen("%s", otherErr)
+	}
+	return errors.Trace(err)
+}
+
+// Keep cold follower-fallback batch rebuilding out of handleBatchCopResponse's hot stack frame.
+//
+//go:noinline
+func (worker *copIteratorWorker) rebuildBatchTasksForFollowerFallback(bo *Backoffer, remainTasks []*copTask) ([]*copTask, error) {
+	handler := newBatchTaskBuilder(bo, worker.req, worker.store.GetRegionCache(), kv.ReplicaReadFollower)
+	for _, task := range remainTasks {
+		// do not set busy threshold again.
+		task.busyThreshold = 0
+		if err := handler.handle(task); err != nil {
+			return nil, err
+		}
+	}
+	return handler.build(), nil
 }
 
 func (worker *copIteratorWorker) handleBatchBucketVersionNotMatch(bo *Backoffer, task *copTask, regionErr *errorpb.Error) {
@@ -2512,11 +2766,14 @@ func (worker *copIteratorWorker) handleBatchBucketVersionNotMatch(bo *Backoffer,
 		zap.Uint64("latest bucket version", bucketVersionNotMatch.GetVersion()),
 		zap.Uint64("request bucket version", task.bucketsVer),
 		zap.Uint64("regionID", task.region.GetID()))
+	// client-go decodes API v2 bucket keys before this cache update; otherwise the
+	// cache would compare encoded boundaries with decoded task keys. Malformed keys
+	// fail response decoding before reaching this point.
 	childRPCCtx := &tikv.RPCContext{Region: task.region}
 	worker.store.GetRegionCache().OnBucketVersionNotMatch(childRPCCtx, bucketVersionNotMatch.GetVersion(), bucketVersionNotMatch.GetKeys())
 }
 
-func (worker *copIteratorWorker) handleLockErr(bo *Backoffer, lockErr *kvrpcpb.LockInfo, task *copTask) error {
+func (worker *copIteratorWorker) handleLockErr(bo *Backoffer, lockHints *requestLockHints, lockErr *kvrpcpb.LockInfo, task *copTask) error {
 	if lockErr == nil {
 		return nil
 	}
@@ -2528,7 +2785,7 @@ func (worker *copIteratorWorker) handleLockErr(bo *Backoffer, lockErr *kvrpcpb.L
 		}))
 	} else {
 		logutil.Logger(bo.GetCtx()).Debug("coprocessor encounters lock",
-			zap.Stringer("lock", lockErr))
+			zap.Stringer("lock", redact.LockInfo(lockErr)))
 	}
 	var locks []*txnlock.Lock
 	if sharedLocks := lockErr.GetSharedLockInfos(); len(sharedLocks) > 0 {
@@ -2544,10 +2801,26 @@ func (worker *copIteratorWorker) handleLockErr(bo *Backoffer, lockErr *kvrpcpb.L
 		Locks:         locks,
 		Detail:        resolveLockDetail,
 	}
+	if !lockHints.backedOffForIgnoredLockHint {
+		// Cop workers share lock sets that may have changed after this RPC was sent.
+		// Pass this request's hints only until the first ignored-hint backoff, so
+		// children from one response cannot exhaust the budget before a retry.
+		resolveLocksOpts.LockHintsInRequest = txnlock.NewLockHintsInRequest(lockHints.resolved, lockHints.committed)
+	}
 	resolveLocksRes, err1 := worker.kvclient.ResolveLocksWithOpts(bo.TiKVBackoffer(), resolveLocksOpts)
 	err1 = derr.ToTiDBErr(err1)
 	if err1 != nil {
 		return errors.Trace(err1)
+	}
+	// A successful resolver call has backed off if any lock matched its hints.
+	// Unhinted locks must leave that backoff available for later children.
+	for _, lock := range locks {
+		_, resolved := resolveLocksOpts.LockHintsInRequest.Resolved[lock.TxnID]
+		_, committed := resolveLocksOpts.LockHintsInRequest.Committed[lock.TxnID]
+		if resolved || committed {
+			lockHints.backedOffForIgnoredLockHint = true
+			break
+		}
 	}
 	msBeforeExpired := resolveLocksRes.TTL
 	if msBeforeExpired > 0 {
@@ -2592,6 +2865,8 @@ func (worker *copIteratorWorker) handleCopCache(task *copTask, resp *copResponse
 		// Cache hit and is valid: use cached data as response data and we don't update the cache.
 		data := slices.Clone(cacheValue.Data)
 		resp.pbResp.Data = data
+		// Charge the keys the cached response read.
+		resp.keysRead = cacheValue.KeysRead
 		if worker.req.Paging.Enable || worker.req.Paging.PagingSizeBytes > 0 {
 			var start, end []byte
 			if cacheValue.PageStart != nil {
@@ -2632,6 +2907,7 @@ func (worker *copIteratorWorker) handleCopCache(task *copTask, resp *copResponse
 					TimeStamp:         worker.req.StartTs,
 					RegionID:          task.region.GetID(),
 					RegionDataVersion: resp.pbResp.CacheLastVersion,
+					KeysRead:          processedKeysOf(resp.pbResp.ExecDetailsV2),
 				}
 				// When paging protocol is used, the response key range is part of the cache data.
 				if r := resp.pbResp.GetRange(); r != nil {
@@ -2738,10 +3014,36 @@ func (worker *copIteratorWorker) collectUnconsumedCopRuntimeStats(bo *Backoffer,
 	if worker.kvclient.Stats != nil && worker.stats != nil {
 		copStats := &CopRuntimeStats{}
 		worker.collectKVClientRuntimeStats(copStats, bo, rpcCtx)
-		worker.stats.Lock()
-		worker.stats.stats = append(worker.stats.stats, copStats)
-		worker.stats.Unlock()
+		worker.stats.append(copStats)
 	}
+}
+
+// LimiterWaitStats contains aggregated blocking wait statistics for the
+// coprocessor request limiter.
+type LimiterWaitStats struct {
+	TotalTime time.Duration
+	MaxTime   time.Duration
+}
+
+// Record adds one blocking limiter wait.
+func (s *LimiterWaitStats) Record(waitTime time.Duration) {
+	s.TotalTime += waitTime
+	if waitTime > s.MaxTime {
+		s.MaxTime = waitTime
+	}
+}
+
+// Merge aggregates another limiter wait statistics value.
+func (s *LimiterWaitStats) Merge(other LimiterWaitStats) {
+	s.TotalTime += other.TotalTime
+	if other.MaxTime > s.MaxTime {
+		s.MaxTime = other.MaxTime
+	}
+}
+
+// IsZero reports whether no blocking limiter wait was recorded.
+func (s LimiterWaitStats) IsZero() bool {
+	return s.TotalTime == 0
 }
 
 // CopRuntimeStats contains execution detail information.
@@ -2755,7 +3057,40 @@ type CopRuntimeStats struct {
 
 type copIteratorRuntimeStats struct {
 	sync.Mutex
-	stats []*CopRuntimeStats
+	stats       []*CopRuntimeStats
+	limiterWait LimiterWaitStats
+}
+
+func (s *copIteratorRuntimeStats) recordLimiterWait(waitTime time.Duration) {
+	if s == nil {
+		return
+	}
+	s.Lock()
+	s.limiterWait.Record(waitTime)
+	s.Unlock()
+}
+
+func (s *copIteratorRuntimeStats) getLimiterWait() LimiterWaitStats {
+	if s == nil {
+		return LimiterWaitStats{}
+	}
+	s.Lock()
+	stats := s.limiterWait
+	s.Unlock()
+	return stats
+}
+
+func (s *copIteratorRuntimeStats) append(copStats *CopRuntimeStats) {
+	// The receiver and copStats are nil when the iterator was built without
+	// EnableCollectExecutionInfo, which leaves worker.stats and resp.detail
+	// unset. That happens when tidb_enable_collect_execution_info is off, and
+	// always for requests that never enable it, such as Analyze and Checksum.
+	if s == nil || copStats == nil {
+		return
+	}
+	s.Lock()
+	s.stats = append(s.stats, copStats)
+	s.Unlock()
 }
 
 func (worker *copIteratorWorker) handleTiDBSendReqErr(err error, task *copTask) (*copTaskResult, error) {
@@ -3055,7 +3390,9 @@ func optRowHint(req *kv.Request) bool {
 }
 
 func checkStoreBatchCopr(req *kv.Request) bool {
-	if req.Tp != kv.ReqTypeDAG || req.StoreType != kv.TiKV {
+	// Non-DAG requests do not use row-count hints, so batching them requires an
+	// explicit opt-in from a caller that bounds the response size.
+	if (req.Tp != kv.ReqTypeDAG && !req.AllowBatchTaskDataMerge) || req.StoreType != kv.TiKV {
 		return false
 	}
 	// TODO: support keep-order batch
@@ -3067,8 +3404,10 @@ func checkStoreBatchCopr(req *kv.Request) bool {
 	if req.Paging.Enable || req.Paging.PagingSizeBytes > 0 {
 		return false
 	}
-	// Disable it for internal requests to avoid regression.
-	if req.RequestSource.RequestSourceInternal {
+	// The original rollout excluded internal requests to avoid regressions; keep
+	// that unless the caller has explicitly accepted the merged-response
+	// contract.
+	if req.RequestSource.RequestSourceInternal && !req.AllowBatchTaskDataMerge {
 		return false
 	}
 	return true

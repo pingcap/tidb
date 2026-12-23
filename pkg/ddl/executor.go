@@ -99,6 +99,8 @@ const (
 	// Once tiflashCheckPendingTablesLimit is reached, we trigger a limiter detection.
 	tiflashCheckPendingTablesLimit = 100
 	tiflashCheckPendingTablesRetry = 7
+	// "1" means the database is read-only, "0" or "default" means read-write.
+	databaseReadOnly = "1"
 )
 
 var errCheckConstraintIsOff = errors.NewNoStackError(vardef.TiDBEnableCheckConstraint + " is off")
@@ -113,8 +115,36 @@ type Executor interface {
 	AlterSchema(sctx sessionctx.Context, stmt *ast.AlterDatabaseStmt) error
 	DropSchema(ctx sessionctx.Context, stmt *ast.DropDatabaseStmt) error
 	CreateTable(ctx sessionctx.Context, stmt *ast.CreateTableStmt) error
+	CreateMaterializedView(ctx sessionctx.Context, stmt *ast.CreateMaterializedViewStmt) error
+	CreateMaterializedViewLog(ctx sessionctx.Context, stmt *ast.CreateMaterializedViewLogStmt) error
 	CreateView(ctx sessionctx.Context, stmt *ast.CreateViewStmt) error
 	DropTable(ctx sessionctx.Context, stmt *ast.DropTableStmt) (err error)
+	DropMaterializedView(ctx sessionctx.Context, stmt *ast.DropMaterializedViewStmt) error
+	DropMaterializedViewLog(ctx sessionctx.Context, stmt *ast.DropMaterializedViewLogStmt) error
+	AlterMaterializedView(ctx sessionctx.Context, stmt *ast.AlterMaterializedViewStmt) error
+	AlterMaterializedViewLog(ctx sessionctx.Context, stmt *ast.AlterMaterializedViewLogStmt) error
+	CreateMaterializedViewShadowTable(
+		ctx sessionctx.Context,
+		schemaID int64,
+		schemaName ast.CIStr,
+		shadowTableInfo *model.TableInfo,
+	) error
+	DropMaterializedViewShadowTable(ctx sessionctx.Context, schemaName, shadowName ast.CIStr) error
+	RefreshMaterializedViewCompleteOutOfPlaceCutover(
+		ctx sessionctx.Context,
+		schemaID int64,
+		schemaName ast.CIStr,
+		viewName ast.CIStr,
+		oldMViewID int64,
+		shadowTableID int64,
+		buildReadTSO uint64,
+		buildSources []model.MViewRefreshSource,
+		expectedOldMViewRevision *uint64,
+		expectedLastSuccessReadTSO uint64,
+		expectedLastSuccessReadTSONull bool,
+		nextRefreshUnixSeconds *int64,
+		shouldUpdateNextRefreshUnixSeconds bool,
+	) error
 	RecoverTable(ctx sessionctx.Context, recoverTableInfo *model.RecoverTableInfo) (err error)
 	RecoverSchema(ctx sessionctx.Context, recoverSchemaInfo *model.RecoverSchemaInfo) error
 	DropView(ctx sessionctx.Context, stmt *ast.DropTableStmt) (err error)
@@ -310,6 +340,12 @@ func (e *executor) CreateSchemaWithInfo(
 		}
 	}
 
+	if dbInfo.ReadOnly {
+		if err := checkSchemaReadOnlyCompatibility(e.ctx); err != nil {
+			return err
+		}
+	}
+
 	if err := checkTooLongSchema(dbInfo.Name); err != nil {
 		return errors.Trace(err)
 	}
@@ -436,6 +472,45 @@ func (e *executor) ModifySchemaDefaultPlacement(ctx sessionctx.Context, stmt *as
 	return errors.Trace(err)
 }
 
+func (e *executor) modifySchemaReadOnlyState(ctx sessionctx.Context, stmt *ast.AlterDatabaseStmt, readOnly bool) (err error) {
+	dbName := stmt.Name
+	if metadef.IsMemOrSysDB(dbName.L) {
+		return dbterror.ErrAccessSystemDBRejected.GenWithStackByArgs(dbName.L)
+	}
+	if readOnly {
+		if err := checkSchemaReadOnlyCompatibility(e.ctx); err != nil {
+			return err
+		}
+	}
+	is := e.infoCache.GetLatest()
+	dbInfo, ok := is.SchemaByName(dbName)
+	if !ok {
+		return infoschema.ErrDatabaseNotExists.GenWithStackByArgs(dbName.O)
+	}
+	// Even an apparently redundant request must serialize with a pending
+	// transition: its flag is published before existing transactions drain.
+	// Do the DDL job.
+	job := &model.Job{
+		Version:        model.GetJobVerInUse(),
+		SchemaID:       dbInfo.ID,
+		SchemaName:     dbInfo.Name.L,
+		Type:           model.ActionModifySchemaReadOnly,
+		BinlogInfo:     &model.HistoryInfo{},
+		CDCWriteSource: ctx.GetSessionVars().CDCWriteSource,
+		InvolvingSchemaInfo: []model.InvolvingSchemaInfo{{
+			Database: dbInfo.Name.L,
+			Table:    model.InvolvingAll,
+		}},
+		SQLMode: ctx.GetSessionVars().SQLMode,
+	}
+	args := &model.ModifySchemaArgs{
+		ReadOnly:   readOnly,
+		DDLStartTS: ctx.GetSessionVars().TxnCtx.StartTS,
+	}
+	err = e.doDDLJob2(ctx, job, args)
+	return errors.Trace(err)
+}
+
 // getPendingTiFlashTableCount counts unavailable TiFlash replica by iterating all tables in infoCache.
 func (e *executor) getPendingTiFlashTableCount(originVersion int64, pendingCount uint32) (int64, uint32) {
 	is := e.infoCache.GetLatest()
@@ -541,6 +616,10 @@ func (e *executor) ModifySchemaSetTiFlashReplica(sctx sessionctx.Context, stmt *
 	if total == 0 {
 		return infoschema.ErrEmptyDatabase.GenWithStack("Empty database '%v'", dbName.O)
 	}
+	// Store-count check is shared by every table in the batch.
+	// The Columnar Storage gate is deferred until shouldModifyTiFlashReplica
+	// finds a table that actually needs a job, matching AlterTableSetTiFlashReplica
+	// (batch no-ops must not fail when the gate is OFF).
 	err = checkTiFlashReplicaCount(sctx, tiflashReplica.Count)
 	if err != nil {
 		return errors.Trace(err)
@@ -549,6 +628,7 @@ func (e *executor) ModifySchemaSetTiFlashReplica(sctx sessionctx.Context, stmt *
 	var originVersion int64
 	var pendingCount uint32
 	forceCheck := false
+	columnarGateChecked := false
 
 	logutil.DDLLogger().Info("start batch add TiFlash replicas", zap.Int("total", total), zap.Int64("schemaID", dbInfo.ID))
 	threshold := uint32(sctx.GetSessionVars().BatchPendingTiFlashCount)
@@ -582,6 +662,15 @@ func (e *executor) ModifySchemaSetTiFlashReplica(sctx sessionctx.Context, stmt *
 			sctx.GetSessionVars().StmtCtx.AppendNote(err)
 			skip++
 			continue
+		}
+
+		// SET TIFLASH REPLICA 0 stays allowed when the flag is OFF.
+		if tiflashReplica.Count > 0 && !columnarGateChecked {
+			err = checkColumnarStorageEnabled(sctx)
+			if err != nil {
+				return errors.Trace(err)
+			}
+			columnarGateChecked = true
 		}
 
 		// Alter `tiflashCheckPendingTablesLimit` tables are handled, we need to check if we have reached threshold.
@@ -718,10 +807,11 @@ func checkMultiSchemaSpecs(_ sessionctx.Context, specs []*ast.DatabaseOption) er
 func (e *executor) AlterSchema(sctx sessionctx.Context, stmt *ast.AlterDatabaseStmt) (err error) {
 	// Resolve target charset and collation from options.
 	var (
-		toCharset, toCollate     string
-		isAlterCharsetAndCollate bool
-		placementPolicyRef       *model.PolicyRefInfo
-		tiflashReplica           *ast.TiFlashReplicaSpec
+		toCharset, toCollate           string
+		isAlterCharsetAndCollate       bool
+		placementPolicyRef             *model.PolicyRefInfo
+		tiflashReplica                 *ast.TiFlashReplicaSpec
+		modifyReadOnlyOption, readOnly bool
 	)
 
 	err = checkMultiSchemaSpecs(sctx, stmt.Options)
@@ -754,6 +844,11 @@ func (e *executor) AlterSchema(sctx sessionctx.Context, stmt *ast.AlterDatabaseS
 			placementPolicyRef = &model.PolicyRefInfo{Name: ast.NewCIStr(val.Value)}
 		case ast.DatabaseSetTiFlashReplica:
 			tiflashReplica = val.TiFlashReplica
+		case ast.DatabaseOptionReadOnly:
+			modifyReadOnlyOption = true
+			if val.Value == databaseReadOnly {
+				readOnly = true
+			}
 		}
 	}
 
@@ -772,6 +867,11 @@ func (e *executor) AlterSchema(sctx sessionctx.Context, stmt *ast.AlterDatabaseS
 			return err
 		}
 	}
+	if modifyReadOnlyOption {
+		if err = e.modifySchemaReadOnlyState(sctx, stmt, readOnly); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -784,7 +884,7 @@ func (e *executor) DropSchema(ctx sessionctx.Context, stmt *ast.DropDatabaseStmt
 		}
 		return infoschema.ErrDatabaseDropExists.GenWithStackByArgs(stmt.Name)
 	}
-	if isReservedSchemaObjInNextGen(old.ID) {
+	if isSystemSchemaInNextGen(old.Name.L) {
 		return dbterror.ErrForbiddenDDL.FastGenByArgs(fmt.Sprintf("Drop '%s' database", old.Name.L))
 	}
 	fkCheck := ctx.GetSessionVars().ForeignKeyChecks
@@ -1063,6 +1163,18 @@ func (e *executor) CreateTable(ctx sessionctx.Context, s *ast.CreateTableStmt) (
 	if err = checkTableInfoValidWithStmt(metaBuildCtx, tbInfo, s); err != nil {
 		return err
 	}
+	if err = checkStorageClassAdmission(tbInfo.EngineAttribute, tbInfo); err != nil {
+		return err
+	}
+	// CREATE TABLE ... LIKE copies a rule that was validated when it was set.
+	if s.ReferTable == nil {
+		if err = checkStorageClassLessThanPartitionKey(tbInfo.EngineAttribute, tbInfo); err != nil {
+			return err
+		}
+		if err = checkStorageClassIntervalCompatibility(e.ctx, tbInfo.EngineAttribute); err != nil {
+			return err
+		}
+	}
 
 	// Process region split policies from CREATE TABLE
 	if len(s.SplitIndex) > 0 {
@@ -1143,6 +1255,9 @@ func (e *executor) createTableWithInfoJob(
 	}
 
 	if err := checkTableInfoValidExtra(ctx.GetSessionVars().StmtCtx.ErrCtx(), ctx.GetStore(), dbName, tbInfo); err != nil {
+		return nil, err
+	}
+	if err := checkColumnarStorageEnabledForNewTable(ctx, tbInfo); err != nil {
 		return nil, err
 	}
 
@@ -1239,14 +1354,28 @@ func (e *executor) CreateTableWithInfo(
 			scatterScope = val
 		}
 
-		preSplitAndScatterTable(ctx, e.store, tbInfo, scatterScope)
-		if e.startMode == BR {
-			if err := handleAutoIncID(e.getAutoIDRequirement(), jobW.Job, tbInfo); err != nil {
-				return errors.Trace(err)
-			}
+		if err := e.createTableWithInfoPost(ctx, tbInfo, jobW.SchemaID, scatterScope); err != nil {
+			return errors.Trace(err)
 		}
 	}
 	return errors.Trace(err)
+}
+
+func (e *executor) createTableWithInfoPost(
+	ctx sessionctx.Context,
+	tbInfo *model.TableInfo,
+	schemaID int64,
+	scatterScope string,
+) error {
+	if e.startMode == BR {
+		// BR applies its own split strategy while restoring table data.
+		if err := handleAutoIncID(e.getAutoIDRequirement(), schemaID, tbInfo); err != nil {
+			return errors.Trace(err)
+		}
+		return nil
+	}
+	preSplitAndScatterTable(ctx, e.store, tbInfo, scatterScope)
+	return nil
 }
 
 func (e *executor) BatchCreateTableWithInfo(ctx sessionctx.Context,
@@ -1340,11 +1469,8 @@ func (e *executor) BatchCreateTableWithInfo(ctx sessionctx.Context,
 		scatterScope = val
 	}
 	for _, tblArgs := range args.Tables {
-		preSplitAndScatterTable(ctx, e.store, tblArgs.TableInfo, scatterScope)
-		if e.startMode == BR {
-			if err := handleAutoIncID(e.getAutoIDRequirement(), jobW.Job, tblArgs.TableInfo); err != nil {
-				return errors.Trace(err)
-			}
+		if err = e.createTableWithInfoPost(ctx, tblArgs.TableInfo, jobW.SchemaID, scatterScope); err != nil {
+			return errors.Trace(err)
 		}
 	}
 
@@ -1412,7 +1538,10 @@ func preSplitAndScatter(ctx sessionctx.Context, store kv.Storage, tbInfo *model.
 		return
 	}
 	sp, ok := store.(kv.SplittableStore)
-	if !ok || atomic.LoadUint32(&EnableSplitTableRegion) == 0 {
+	hasRegionSplitConfig := hasExplicitRegionSplitConfig(tbInfo)
+	// split-table controls only implicit table-boundary splitting. PRE_SPLIT_REGIONS,
+	// tidb_pre_split_regions, and Region split policies take precedence.
+	if !ok || (atomic.LoadUint32(&EnableSplitTableRegion) == 0 && !hasRegionSplitConfig) {
 		return
 	}
 	var preSplit func()
@@ -1437,6 +1566,12 @@ func preSplitAndScatterTable(ctx sessionctx.Context, store kv.Storage, tbInfo *m
 }
 
 func (e *executor) FlashbackCluster(ctx sessionctx.Context, flashbackTS uint64) error {
+	if kerneltype.IsNextGen() {
+		return variable.ErrNotSupportedInNextGen.GenWithStackByArgs(
+			"FLASHBACK CLUSTER",
+		)
+	}
+
 	logutil.DDLLogger().Info("get flashback cluster job", zap.Stringer("flashbackTS", oracle.GetTimeFromTS(flashbackTS)))
 	nowTS, err := ctx.GetStore().GetOracle().GetTimestamp(e.ctx, &oracle.Option{})
 	if err != nil {
@@ -1481,10 +1616,18 @@ func (e *executor) RecoverTable(ctx sessionctx.Context, recoverTableInfo *model.
 			fmt.Sprintf("(Schema ID %d)", schemaID),
 		))
 	}
+	if schema.ReadOnly && !privilege.HasExplicitReplicaWriterAdmin(ctx) {
+		return infoschema.ErrSchemaInReadOnlyMode.GenWithStackByArgs(schema.Name.O)
+	}
 	// Check not exist table with same name.
 	if ok := is.TableExists(schema.Name, tbInfo.Name); ok {
 		return infoschema.ErrTableExists.GenWithStackByArgs(tbInfo.Name)
 	}
+	snapshotMeta := meta.NewReader(e.store.GetSnapshot(kv.NewVersion(recoverTableInfo.SnapshotTS)))
+	if err := checkRecoverTableForeignKeys(is, schema.Name.L, recoverTableInfo, snapshotMeta); err != nil {
+		return err
+	}
+	failpoint.InjectCall("afterCheckRecoverTableForeignKeys", recoverTableInfo)
 
 	// for "flashback table xxx to yyy"
 	// Note: this case only allow change table name, schema remains the same.
@@ -1719,7 +1862,372 @@ func isMultiSchemaChanges(specs []*ast.AlterTableSpec) bool {
 	return false
 }
 
+func isAlterTiFlashReplica(specs []*ast.AlterTableSpec) bool {
+	return len(specs) == 1 && specs[0].Tp == ast.AlterTableSetTiFlashReplica
+}
+
+func isAlterTableOnlyExchangePartition(specs []*ast.AlterTableSpec) bool {
+	return len(specs) == 1 && specs[0].Tp == ast.AlterTableExchangePartition
+}
+
+func isAlterTableOnlyAddColumnsAtEndOrIndexOperations(specs []*ast.AlterTableSpec) bool {
+	if len(specs) == 0 {
+		return false
+	}
+	for _, spec := range specs {
+		if isAlterTableIndexOperation(spec) {
+			continue
+		}
+		if spec.Tp != ast.AlterTableAddColumns {
+			return false
+		}
+		if spec.Position != nil && spec.Position.Tp != ast.ColumnPositionNone {
+			return false
+		}
+	}
+	return true
+}
+
+func isAlterTableOnlyIndexOperations(specs []*ast.AlterTableSpec) bool {
+	if len(specs) == 0 {
+		return false
+	}
+	for _, spec := range specs {
+		if !isAlterTableIndexOperation(spec) {
+			return false
+		}
+	}
+	return true
+}
+
+func isAlterTableIndexOperation(spec *ast.AlterTableSpec) bool {
+	switch spec.Tp {
+	case ast.AlterTableDropIndex, ast.AlterTableDropPrimaryKey, ast.AlterTableRenameIndex, ast.AlterTableIndexInvisible:
+		return true
+	case ast.AlterTableAddConstraint:
+		if spec.Constraint == nil {
+			return false
+		}
+		switch spec.Constraint.Tp {
+		case ast.ConstraintKey, ast.ConstraintIndex, ast.ConstraintUniq, ast.ConstraintUniqKey, ast.ConstraintUniqIndex:
+			return true
+		}
+	}
+	return false
+}
+
+func checkAlterTableOnlyNonRenamingModifyOrChangeColumns(specs []*ast.AlterTableSpec, op string) error {
+	if len(specs) == 0 {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+			fmt.Sprintf("%s on base table with materialized view dependencies only supports no-reorg compatible type changes", op),
+		)
+	}
+	for _, spec := range specs {
+		switch spec.Tp {
+		case ast.AlterTableModifyColumn:
+		case ast.AlterTableChangeColumn:
+			if len(spec.NewColumns) != 1 || spec.OldColumnName == nil || spec.NewColumns[0] == nil ||
+				spec.NewColumns[0].Name == nil || spec.OldColumnName.Name.L != spec.NewColumns[0].Name.Name.L {
+				return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+					"CHANGE COLUMN on base table with materialized view dependencies does not support renaming",
+				)
+			}
+		default:
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+				fmt.Sprintf("%s on base table with materialized view dependencies only supports no-reorg compatible type changes", op),
+			)
+		}
+	}
+	return nil
+}
+
+func hasAlterTableAddUniqueIndexOperation(specs []*ast.AlterTableSpec) (string, bool) {
+	for _, spec := range specs {
+		if spec.Tp != ast.AlterTableAddConstraint || spec.Constraint == nil {
+			continue
+		}
+		switch spec.Constraint.Tp {
+		case ast.ConstraintUniq, ast.ConstraintUniqKey, ast.ConstraintUniqIndex:
+			return "ALTER TABLE ADD UNIQUE INDEX", true
+		case ast.ConstraintPrimaryKey:
+			return "ALTER TABLE ADD PRIMARY KEY", true
+		}
+	}
+	return "", false
+}
+
+func collectAlterTableSpecAffectedColumns(spec *ast.AlterTableSpec) []string {
+	cols := make([]string, 0, 2)
+	appendColumnName := func(col *ast.ColumnName) {
+		if col != nil {
+			cols = append(cols, col.Name.L)
+		}
+	}
+	appendColumnDefName := func(colDef *ast.ColumnDef) {
+		if colDef != nil && colDef.Name != nil {
+			cols = append(cols, colDef.Name.Name.L)
+		}
+	}
+
+	switch spec.Tp {
+	case ast.AlterTableDropColumn, ast.AlterTableChangeColumn, ast.AlterTableRenameColumn:
+		appendColumnName(spec.OldColumnName)
+	}
+
+	switch spec.Tp {
+	case ast.AlterTableModifyColumn, ast.AlterTableChangeColumn, ast.AlterTableAlterColumn:
+		if len(spec.NewColumns) > 0 {
+			appendColumnDefName(spec.NewColumns[0])
+		}
+	case ast.AlterTableRenameColumn:
+		appendColumnName(spec.NewColumnName)
+	}
+
+	return cols
+}
+
+func checkAlterTableBaseTableMLogColumnConstraints(
+	ctx context.Context,
+	is infoschema.InfoSchema,
+	tblInfo *model.TableInfo,
+	specs []*ast.AlterTableSpec,
+	op string,
+) error {
+	if tblInfo.MaterializedViewBase == nil || tblInfo.MaterializedViewBase.MLogID == 0 {
+		return nil
+	}
+
+	mlogTable, ok := is.TableByID(ctx, tblInfo.MaterializedViewBase.MLogID)
+	if !ok || mlogTable.Meta().MaterializedViewLog == nil {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+			fmt.Sprintf("%s on base table with invalid materialized view log metadata", op),
+		)
+	}
+
+	mlogCols := make(map[string]struct{}, len(mlogTable.Meta().MaterializedViewLog.Columns))
+	for _, col := range mlogTable.Meta().MaterializedViewLog.Columns {
+		mlogCols[col.L] = struct{}{}
+	}
+
+	for _, spec := range specs {
+		if spec.Tp == ast.AlterTableOption && NeedToOverwriteColCharset(spec.Options) && len(mlogCols) > 0 {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+				fmt.Sprintf("%s on base table columns referenced by materialized view log", op),
+			)
+		}
+		if spec.Tp == ast.AlterTableModifyColumn || spec.Tp == ast.AlterTableChangeColumn {
+			continue
+		}
+		for _, colName := range collectAlterTableSpecAffectedColumns(spec) {
+			if _, ok := mlogCols[colName]; !ok {
+				continue
+			}
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+				fmt.Sprintf("%s on base table column %s referenced by materialized view log", op, colName),
+			)
+		}
+	}
+	return nil
+}
+
+func checkAlterTableMaterializedViewConstraints(
+	ctx context.Context,
+	sv *variable.SessionVars,
+	is infoschema.InfoSchema,
+	tblInfo *model.TableInfo,
+	specs []*ast.AlterTableSpec,
+	op string,
+) error {
+	if isAlterTableOnlyExchangePartition(specs) {
+		return nil
+	}
+	if tblInfo.MaterializedViewLog != nil {
+		if isAlterTiFlashReplica(specs) {
+			return nil
+		}
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(fmt.Sprintf("%s on materialized view log table", op))
+	}
+	if tblInfo.MaterializedView != nil {
+		if op, ok := hasAlterTableAddUniqueIndexOperation(specs); ok {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(fmt.Sprintf("%s on materialized view table", op))
+		}
+		if isAlterTiFlashReplica(specs) || isAlterTableOnlyIndexOperations(specs) {
+			return nil
+		}
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(fmt.Sprintf("%s on materialized view table", op))
+	}
+	if err := checkProtectedMaterializedViewShadowConstraint(sv, tblInfo, op); err != nil {
+		return err
+	}
+	if tblInfo.MaterializedViewBase != nil && len(tblInfo.MaterializedViewBase.MViewIDs) > 0 {
+		if isAlterTiFlashReplica(specs) || isAlterTableOnlyAddColumnsAtEndOrIndexOperations(specs) {
+			return nil
+		}
+		if err := checkAlterTableOnlyNonRenamingModifyOrChangeColumns(specs, op); err != nil {
+			return err
+		}
+	}
+	return checkAlterTableBaseTableMLogColumnConstraints(ctx, is, tblInfo, specs, op)
+}
+
+func allowInternalMViewShadowBypass(sv *variable.SessionVars) bool {
+	return sv != nil && sv.InMViewMaintenance && sv.InRestrictedSQL
+}
+
+func checkProtectedMaterializedViewShadowConstraint(
+	sv *variable.SessionVars,
+	tblInfo *model.TableInfo,
+	op string,
+) error {
+	if tblInfo.MaterializedViewShadow == nil {
+		return nil
+	}
+	if allowInternalMViewShadowBypass(sv) {
+		return nil
+	}
+	if op == "DROP TABLE" {
+		// The DDL owner runs this check again before dropping the table.
+		if isMaterializedViewShadowTableExpired(tblInfo.Name.L, time.Now()) {
+			return nil
+		}
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+			"DROP TABLE on materialized view shadow table younger than 7 days or with an invalid creation timestamp",
+		)
+	}
+	return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+		fmt.Sprintf("%s on materialized view shadow table", op),
+	)
+}
+
+func checkBaseTableMaterializedViewDependencyConstraints(tblInfo *model.TableInfo, op string) error {
+	if tblInfo.MaterializedViewBase == nil {
+		return nil
+	}
+	if len(tblInfo.MaterializedViewBase.MViewIDs) > 0 {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+			fmt.Sprintf("%s with materialized view dependencies", op),
+		)
+	}
+	if tblInfo.MaterializedViewBase.MLogID != 0 {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+			fmt.Sprintf("%s with materialized view log", op),
+		)
+	}
+	return nil
+}
+
+// CheckIndexOperationMaterializedViewConstraints checks whether an index operation is allowed on an MV-related table.
+func CheckIndexOperationMaterializedViewConstraints(sv *variable.SessionVars, tblInfo *model.TableInfo, op string, unique bool) error {
+	if tblInfo.MaterializedViewLog != nil {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(fmt.Sprintf("%s on materialized view log table", op))
+	}
+	if unique && tblInfo.MaterializedView != nil {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(fmt.Sprintf("%s on materialized view table", op))
+	}
+	return checkProtectedMaterializedViewShadowConstraint(sv, tblInfo, op)
+}
+
+func checkMaterializedViewGroupKeyIndexConstraints(tblInfo *model.TableInfo, indexName ast.CIStr, op string) error {
+	if tblInfo.MaterializedView == nil {
+		return nil
+	}
+	// Additional UNIQUE/PRIMARY indexes on MVs are disallowed, so the only such
+	// index is the auto-created group key. Integer clustered PKs have no IndexInfo.
+	if index := tblInfo.FindIndexByName(indexName.L); index != nil {
+		if !index.Unique && !index.Primary {
+			return nil
+		}
+		indexName = index.Name
+	} else if tblInfo.PKIsHandle && indexName.L == strings.ToLower(mysql.PrimaryKeyName) {
+		indexName = ast.NewCIStr(mysql.PrimaryKeyName)
+	} else {
+		return nil
+	}
+	return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+		fmt.Sprintf("%s on automatically created index %s of materialized view %s", op, indexName.O, tblInfo.Name.O),
+	)
+}
+
+func checkBaseTableDependentMViewMinMaxIndexConstraints(
+	ctx context.Context,
+	is infoschema.InfoSchema,
+	sctx sessionctx.Context,
+	schemaName ast.CIStr,
+	baseTableInfo *model.TableInfo,
+	indexName ast.CIStr,
+	op string,
+) error {
+	return checkBaseTableDependentMViewMinMaxIndexConstraintsWithEffectiveTable(
+		ctx, is, sctx, schemaName, baseTableInfo, baseTableInfo, indexName, indexName, op,
+	)
+}
+
+func checkBaseTableDependentMViewMinMaxIndexConstraintsWithEffectiveTable(
+	ctx context.Context,
+	is infoschema.InfoSchema,
+	sctx sessionctx.Context,
+	schemaName ast.CIStr,
+	baseTableInfo *model.TableInfo,
+	effectiveBaseTableInfo *model.TableInfo,
+	excludedIndexName ast.CIStr,
+	indexNameForErr ast.CIStr,
+	op string,
+) error {
+	if baseTableInfo.MaterializedViewBase == nil || len(baseTableInfo.MaterializedViewBase.MViewIDs) == 0 {
+		return nil
+	}
+	mlogTable, ok := is.TableByID(ctx, baseTableInfo.MaterializedViewBase.MLogID)
+	if !ok || mlogTable.Meta().MaterializedViewLog == nil {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+			fmt.Sprintf("%s on base table with invalid materialized view log metadata", op),
+		)
+	}
+	baseTableName := &ast.TableName{Schema: schemaName, Name: baseTableInfo.Name}
+	for _, mviewID := range baseTableInfo.MaterializedViewBase.MViewIDs {
+		mviewTable, ok := is.TableByID(ctx, mviewID)
+		if !ok || mviewTable.Meta().MaterializedView == nil {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+				fmt.Sprintf("%s on base table with invalid dependent materialized view metadata", op),
+			)
+		}
+		queryAnalysis, err := analyzeStoredMaterializedViewQuery(
+			sctx, baseTableName, baseTableInfo,
+			mlogTable.Meta().MaterializedViewLog.Columns,
+			mviewTable.Meta().MaterializedView.SQLContent,
+		)
+		if err != nil {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+				fmt.Sprintf("%s on base table with invalid dependent materialized view %s metadata", op, mviewTable.Meta().Name.O),
+			)
+		}
+		if !queryAnalysis.HasMinOrMax {
+			continue
+		}
+		if hasVisiblePublicIndexWithPrefixCoveringGroupByColumns(effectiveBaseTableInfo, queryAnalysis.GroupByCols, excludedIndexName.L) {
+			continue
+		}
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(fmt.Sprintf(
+			"%s on base table index %s required by materialized view %s for MIN/MAX fast refresh",
+			op, indexNameForErr.O, mviewTable.Meta().Name.O,
+		))
+	}
+	return nil
+}
+
+func checkMaterializedViewIndexWritableColumnConstraints(tblInfo *model.TableInfo, hiddenCols []*model.ColumnInfo) error {
+	if tblInfo == nil || tblInfo.MaterializedView == nil || len(hiddenCols) == 0 {
+		return nil
+	}
+	return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+		"ADD INDEX on materialized view table that changes writable columns",
+	)
+}
+
 func (e *executor) AlterTable(ctx context.Context, sctx sessionctx.Context, stmt *ast.AlterTableStmt) (err error) {
+	return e.alterTable(ctx, sctx, stmt, false)
+}
+
+func (e *executor) alterTable(ctx context.Context, sctx sessionctx.Context, stmt *ast.AlterTableStmt, allowMaterializedViewRelated bool) (err error) {
 	ident := ast.Ident{Schema: stmt.Table.Schema, Name: stmt.Table.Name}
 	validSpecs, err := ResolveAlterTableSpec(sctx, stmt.Specs)
 	if err != nil {
@@ -1733,6 +2241,18 @@ func (e *executor) AlterTable(ctx context.Context, sctx sessionctx.Context, stmt
 	}
 	if tb.Meta().IsView() || tb.Meta().IsSequence() {
 		return dbterror.ErrWrongObject.GenWithStackByArgs(ident.Schema, ident.Name, "BASE TABLE")
+	}
+	if !allowMaterializedViewRelated {
+		if err := checkAlterTableMaterializedViewConstraints(ctx, sctx.GetSessionVars(), is, tb.Meta(), validSpecs, "ALTER TABLE"); err != nil {
+			return errors.Trace(err)
+		}
+	}
+	var planner *multiSchemaPlanner
+	if len(validSpecs) > 1 {
+		planner = newMultiSchemaPlanner(tb.Meta())
+		if err := planner.prepare(validSpecs); err != nil {
+			return err
+		}
 	}
 	if tb.Meta().TableCacheStatusType != model.TableCacheStatusDisable {
 		if len(validSpecs) != 1 {
@@ -1757,18 +2277,20 @@ func (e *executor) AlterTable(ctx context.Context, sctx sessionctx.Context, stmt
 		}
 	}
 
-	if len(validSpecs) > 1 {
-		// after MultiSchemaInfo is set, DoDDLJob will collect all jobs into
-		// MultiSchemaInfo and skip running them. Then we will run them in
-		// d.multiSchemaChange all at once.
-		sctx.GetSessionVars().StmtCtx.MultiSchemaInfo = model.NewMultiSchemaInfo()
+	if planner != nil {
+		return planner.execute(ctx, e, sctx, ident)
 	}
+	return e.alterTableSpecs(ctx, sctx, ident, validSpecs, nil)
+}
+
+func (e *executor) alterTableSpecs(ctx context.Context, sctx sessionctx.Context, ident ast.Ident, validSpecs []*ast.AlterTableSpec, bctx *multiSchemaBuildCtx) error {
 	for _, spec := range validSpecs {
+		var err error
 		var handledCharsetOrCollate bool
 		var ttlOptionsHandled bool
 		switch spec.Tp {
 		case ast.AlterTableAddColumns:
-			err = e.AddColumn(sctx, ident, spec)
+			err = e.addColumn(bctx, sctx, ident, spec)
 		case ast.AlterTableAddPartitions, ast.AlterTableAddLastPartition:
 			err = e.AddTablePartitions(sctx, ident, spec)
 		case ast.AlterTableCoalescePartitions:
@@ -1790,13 +2312,13 @@ func (e *executor) AlterTable(ctx context.Context, sctx sessionctx.Context, stmt
 		case ast.AlterTableRepairPartition:
 			err = errors.Trace(dbterror.ErrUnsupportedRepairPartition)
 		case ast.AlterTableDropColumn:
-			err = e.DropColumn(sctx, ident, spec)
+			err = e.dropColumn(bctx, sctx, ident, spec)
 		case ast.AlterTableDropIndex:
-			err = e.dropIndex(sctx, ident, ast.NewCIStr(spec.Name), spec.IfExists, false)
+			err = e.dropIndex(bctx, sctx, ident, ast.NewCIStr(spec.Name), spec.IfExists, false)
 		case ast.AlterTableDropPrimaryKey:
-			err = e.dropIndex(sctx, ident, ast.NewCIStr(mysql.PrimaryKeyName), spec.IfExists, false)
+			err = e.dropIndex(bctx, sctx, ident, ast.NewCIStr(mysql.PrimaryKeyName), spec.IfExists, false)
 		case ast.AlterTableRenameIndex:
-			err = e.RenameIndex(sctx, ident, spec)
+			err = e.renameIndex(bctx, sctx, ident, spec)
 		case ast.AlterTableDropPartition, ast.AlterTableDropFirstPartition:
 			err = e.DropTablePartition(sctx, ident, spec)
 		case ast.AlterTableTruncatePartition:
@@ -1825,75 +2347,53 @@ func (e *executor) AlterTable(ctx context.Context, sctx sessionctx.Context, stmt
 			constr := spec.Constraint
 			switch spec.Constraint.Tp {
 			case ast.ConstraintKey, ast.ConstraintIndex:
-				err = e.createIndex(sctx, ident, ast.IndexKeyTypeNone, ast.NewCIStr(constr.Name),
-					spec.Constraint.Keys, constr.Option, constr.IfNotExists)
+				err = e.createIndex(bctx, sctx, ident, ast.IndexKeyTypeNone, ast.NewCIStr(constr.Name),
+					spec.Constraint.Keys, nil, constr.Option, constr.IfNotExists)
 			case ast.ConstraintUniq, ast.ConstraintUniqIndex, ast.ConstraintUniqKey:
-				err = e.createIndex(sctx, ident, ast.IndexKeyTypeUnique, ast.NewCIStr(constr.Name),
-					spec.Constraint.Keys, constr.Option, false) // IfNotExists should be not applied
+				err = e.createIndex(bctx, sctx, ident, ast.IndexKeyTypeUnique, ast.NewCIStr(constr.Name),
+					spec.Constraint.Keys, nil, constr.Option, false) // IfNotExists should be not applied
 			case ast.ConstraintForeignKey:
 				// NOTE: we do not handle `symbol` and `index_name` well in the parser and we do not check ForeignKey already exists,
 				// so we just also ignore the `if not exists` check.
-				err = e.CreateForeignKey(sctx, ident, ast.NewCIStr(constr.Name), spec.Constraint.Keys, spec.Constraint.Refer)
+				err = e.createForeignKey(bctx, sctx, ident, ast.NewCIStr(constr.Name), spec.Constraint.Keys, spec.Constraint.Refer)
 			case ast.ConstraintPrimaryKey:
-				err = e.CreatePrimaryKey(sctx, ident, ast.NewCIStr(constr.Name), spec.Constraint.Keys, constr.Option)
+				err = e.createPrimaryKey(bctx, sctx, ident, ast.NewCIStr(constr.Name), spec.Constraint.Keys, constr.Option)
 			case ast.ConstraintCheck:
-				if !vardef.EnableCheckConstraint.Load() {
+				// The planner admits CHECK only when disabled. A flag change must not start a standalone CHECK job.
+				if bctx != nil || !vardef.EnableCheckConstraint.Load() {
 					sctx.GetSessionVars().StmtCtx.AppendWarning(errCheckConstraintIsOff)
 				} else {
 					err = e.CreateCheckConstraint(sctx, ident, ast.NewCIStr(constr.Name), spec.Constraint)
 				}
 			case ast.ConstraintColumnar:
-				err = e.createColumnarIndex(sctx, ident, ast.NewCIStr(constr.Name), spec.Constraint.Keys, constr.Option, constr.IfNotExists)
+				err = e.createColumnarIndex(sctx, ident, ast.NewCIStr(constr.Name), spec.Constraint.Keys,
+					constr.FullTextIndexPartSpecifications, constr.Option, constr.IfNotExists)
 			default:
 				// Nothing to do now.
 			}
 		case ast.AlterTableDropForeignKey:
 			// NOTE: we do not check `if not exists` and `if exists` for ForeignKey now.
-			err = e.DropForeignKey(sctx, ident, ast.NewCIStr(spec.Name))
+			err = e.dropForeignKey(bctx, sctx, ident, ast.NewCIStr(spec.Name))
 		case ast.AlterTableAddMaskingPolicy:
-			if sctx.GetSessionVars().StmtCtx.MultiSchemaInfo != nil {
-				err = dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("masking policy")
-				break
-			}
 			err = e.AddMaskingPolicy(sctx, ident, spec)
 		case ast.AlterTableEnableMaskingPolicy:
-			if sctx.GetSessionVars().StmtCtx.MultiSchemaInfo != nil {
-				err = dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("masking policy")
-				break
-			}
 			err = e.AlterTableMaskingPolicyState(sctx, ident, spec, true)
 		case ast.AlterTableDisableMaskingPolicy:
-			if sctx.GetSessionVars().StmtCtx.MultiSchemaInfo != nil {
-				err = dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("masking policy")
-				break
-			}
 			err = e.AlterTableMaskingPolicyState(sctx, ident, spec, false)
 		case ast.AlterTableDropMaskingPolicy:
-			if sctx.GetSessionVars().StmtCtx.MultiSchemaInfo != nil {
-				err = dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("masking policy")
-				break
-			}
 			err = e.DropMaskingPolicy(sctx, ident, spec)
 		case ast.AlterTableModifyMaskingPolicyExpression:
-			if sctx.GetSessionVars().StmtCtx.MultiSchemaInfo != nil {
-				err = dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("masking policy")
-				break
-			}
 			err = e.ModifyMaskingPolicyExpression(sctx, ident, spec)
 		case ast.AlterTableModifyMaskingPolicyRestrictOn:
-			if sctx.GetSessionVars().StmtCtx.MultiSchemaInfo != nil {
-				err = dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("masking policy")
-				break
-			}
 			err = e.ModifyMaskingPolicyRestrictOn(sctx, ident, spec)
 		case ast.AlterTableModifyColumn:
-			err = e.ModifyColumn(ctx, sctx, ident, spec)
+			err = e.modifyColumn(ctx, bctx, sctx, ident, spec)
 		case ast.AlterTableChangeColumn:
-			err = e.ChangeColumn(ctx, sctx, ident, spec)
+			err = e.changeColumn(ctx, bctx, sctx, ident, spec)
 		case ast.AlterTableRenameColumn:
-			err = e.RenameColumn(sctx, ident, spec)
+			err = e.renameColumn(bctx, sctx, ident, spec)
 		case ast.AlterTableAlterColumn:
-			err = e.AlterColumn(sctx, ident, spec)
+			err = e.alterColumn(bctx, sctx, ident, spec)
 		case ast.AlterTableRenameTable:
 			newIdent := ast.Ident{Schema: spec.NewTable.Schema, Name: spec.NewTable.Name}
 			isAlterTable := true
@@ -1904,6 +2404,12 @@ func (e *executor) AlterTable(ctx context.Context, sctx sessionctx.Context, stmt
 			engineAttribute, hasEngineAttribute, engineAttributeErr := GetEngineAttributeFromStorageClassTableOptions(spec.Options)
 			if engineAttributeErr != nil {
 				return engineAttributeErr
+			}
+			// Check before other options in this statement can submit a job.
+			if hasEngineAttribute {
+				if err = checkStorageClassAdmission(engineAttribute, nil); err != nil {
+					return err
+				}
 			}
 			// Only allow COMPRESSION='NONE', reject others like 'ZLIB', 'LZ4'.
 			// Validate it before handling any other option, so that no option
@@ -1922,7 +2428,7 @@ func (e *executor) AlterTable(ctx context.Context, sctx sessionctx.Context, stmt
 					}
 					err = e.ShardRowID(sctx, ident, opt.UintValue)
 				case ast.TableOptionAutoIncrement:
-					err = e.RebaseAutoID(sctx, ident, int64(opt.UintValue), autoid.AutoIncrementType, opt.BoolValue)
+					err = e.rebaseAutoID(bctx, sctx, ident, int64(opt.UintValue), autoid.AutoIncrementType, opt.BoolValue)
 				case ast.TableOptionAutoIdCache:
 					if opt.UintValue > uint64(math.MaxInt64) {
 						// TODO: Refine this error.
@@ -1930,10 +2436,10 @@ func (e *executor) AlterTable(ctx context.Context, sctx sessionctx.Context, stmt
 					}
 					err = e.AlterTableAutoIDCache(sctx, ident, int64(opt.UintValue))
 				case ast.TableOptionAutoRandomBase:
-					err = e.RebaseAutoID(sctx, ident, int64(opt.UintValue), autoid.AutoRandomType, opt.BoolValue)
+					err = e.rebaseAutoID(bctx, sctx, ident, int64(opt.UintValue), autoid.AutoRandomType, opt.BoolValue)
 				case ast.TableOptionComment:
 					spec.Comment = opt.StrValue
-					err = e.AlterTableComment(sctx, ident, spec)
+					err = e.alterTableComment(bctx, sctx, ident, spec)
 				case ast.TableOptionCharset, ast.TableOptionCollate:
 					// GetCharsetAndCollateInTableOption will get the last charset and collate in the options,
 					// so it should be handled only once.
@@ -1946,7 +2452,7 @@ func (e *executor) AlterTable(ctx context.Context, sctx sessionctx.Context, stmt
 						return err
 					}
 					needsOverwriteCols := NeedToOverwriteColCharset(spec.Options)
-					err = e.AlterTableCharsetAndCollate(sctx, ident, toCharset, toCollate, needsOverwriteCols)
+					err = e.alterTableCharsetAndCollate(bctx, sctx, ident, toCharset, toCollate, needsOverwriteCols)
 					handledCharsetOrCollate = true
 				case ast.TableOptionPlacementPolicy:
 					placementPolicyRef = &model.PolicyRefInfo{
@@ -1985,7 +2491,7 @@ func (e *executor) AlterTable(ctx context.Context, sctx sessionctx.Context, stmt
 			}
 
 			if hasEngineAttribute {
-				err = e.AlterTableEngineAttribute(sctx, ident, engineAttribute)
+				err = e.alterTableEngineAttribute(bctx, sctx, ident, engineAttribute)
 				if err != nil {
 					return errors.Trace(err)
 				}
@@ -1999,9 +2505,9 @@ func (e *executor) AlterTable(ctx context.Context, sctx sessionctx.Context, stmt
 		case ast.AlterTableOrderByColumns:
 			err = e.OrderByColumns(sctx, ident)
 		case ast.AlterTableIndexInvisible:
-			err = e.AlterIndexVisibility(sctx, ident, spec.IndexName, spec.Visibility)
+			err = e.alterIndexVisibility(bctx, sctx, ident, spec.IndexName, spec.Visibility)
 		case ast.AlterTableAlterCheck:
-			if !vardef.EnableCheckConstraint.Load() {
+			if bctx != nil || !vardef.EnableCheckConstraint.Load() {
 				sctx.GetSessionVars().StmtCtx.AppendWarning(errCheckConstraintIsOff)
 			} else {
 				err = e.AlterCheckConstraint(sctx, ident, ast.NewCIStr(spec.Constraint.Name), spec.Constraint.Enforced)
@@ -2020,6 +2526,8 @@ func (e *executor) AlterTable(ctx context.Context, sctx sessionctx.Context, stmt
 			err = e.AlterTableAttributes(sctx, ident, spec)
 		case ast.AlterTablePartitionAttributes:
 			err = e.AlterTablePartitionAttributes(sctx, ident, spec)
+		case ast.AlterTableAffinityPolicy, ast.AlterTablePartitionAffinityPolicy:
+			err = e.AlterTableAffinityPolicy(sctx, ident, spec)
 		case ast.AlterTablePartitionOptions:
 			err = e.AlterTablePartitionOptions(sctx, ident, spec)
 		case ast.AlterTableCache:
@@ -2042,20 +2550,10 @@ func (e *executor) AlterTable(ctx context.Context, sctx sessionctx.Context, stmt
 			return errors.Trace(err)
 		}
 	}
-
-	if sctx.GetSessionVars().StmtCtx.MultiSchemaInfo != nil {
-		info := sctx.GetSessionVars().StmtCtx.MultiSchemaInfo
-		sctx.GetSessionVars().StmtCtx.MultiSchemaInfo = nil
-		err = e.multiSchemaChange(sctx, ident, info)
-		if err != nil {
-			return errors.Trace(err)
-		}
-	}
-
 	return nil
 }
 
-func (e *executor) multiSchemaChange(ctx sessionctx.Context, ti ast.Ident, info *model.MultiSchemaInfo) error {
+func (e *executor) submitMultiSchemaChange(ctx sessionctx.Context, ti ast.Ident, info *model.MultiSchemaInfo, planner *multiSchemaPlanner) error {
 	subJobs := info.SubJobs
 	if len(subJobs) == 0 {
 		return nil
@@ -2066,19 +2564,15 @@ func (e *executor) multiSchemaChange(ctx sessionctx.Context, ti ast.Ident, info 
 	}
 
 	var involvingSchemaInfo []model.InvolvingSchemaInfo
-	for _, j := range subJobs {
-		if j.Type == model.ActionAddForeignKey {
-			ref := j.JobArgs.(*model.AddForeignKeyArgs).FkInfo
-			involvingSchemaInfo = append(involvingSchemaInfo, model.InvolvingSchemaInfo{
-				Database: ref.RefSchema.L,
-				Table:    ref.RefTable.L,
-				Mode:     model.SharedInvolving,
-			})
-		}
+	for _, subJob := range subJobs {
+		involvingSchemaInfo = appendInvolvingSchemaInfo(involvingSchemaInfo, subJob.InvolvingSchemaInfo...)
+	}
+	if mlogInvolving := buildMaterializedViewLogBaseInvolvingSchemaInfo(e.ctx, e.infoCache.GetLatest(), schema.Name.L, t.Meta()); len(mlogInvolving) > 0 {
+		involvingSchemaInfo = appendInvolvingSchemaInfo(involvingSchemaInfo, mlogInvolving...)
 	}
 
 	if len(involvingSchemaInfo) > 0 {
-		involvingSchemaInfo = append(involvingSchemaInfo, model.InvolvingSchemaInfo{
+		involvingSchemaInfo = appendInvolvingSchemaInfo(involvingSchemaInfo, model.InvolvingSchemaInfo{
 			Database: schema.Name.L,
 			Table:    t.Meta().Name.L,
 		})
@@ -2104,7 +2598,8 @@ func (e *executor) multiSchemaChange(ctx sessionctx.Context, ti ast.Ident, info 
 	}
 	job.AddSystemVars(vardef.TiDBEnableDDLAnalyze, getEnableDDLAnalyze(ctx))
 	job.AddSystemVars(vardef.TiDBAnalyzeVersion, getAnalyzeVersion(ctx))
-	err = checkMultiSchemaInfo(info, t)
+	job.AddSystemVars(vardef.TiDBDistSQLScanConcurrency, strconv.Itoa(ctx.GetSessionVars().DistSQLScanConcurrency()))
+	err = planner.validate(info, e.infoCache.GetLatest(), ctx, schema.Name, t.Meta())
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -2112,7 +2607,7 @@ func (e *executor) multiSchemaChange(ctx sessionctx.Context, ti ast.Ident, info 
 	return e.DoDDLJob(ctx, job)
 }
 
-func (e *executor) RebaseAutoID(ctx sessionctx.Context, ident ast.Ident, newBase int64, tp autoid.AllocatorType, force bool) error {
+func (e *executor) rebaseAutoID(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ident ast.Ident, newBase int64, tp autoid.AllocatorType, force bool) error {
 	schema, t, err := e.getSchemaAndTableByIdent(ident)
 	if err != nil {
 		return errors.Trace(err)
@@ -2167,7 +2662,7 @@ func (e *executor) RebaseAutoID(ctx sessionctx.Context, ident ast.Ident, newBase
 		NewBase: newBase,
 		Force:   force,
 	}
-	err = e.doDDLJob2(ctx, job, args)
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
 }
 
@@ -2238,8 +2733,7 @@ func (e *executor) getSchemaAndTableByIdent(tableIdent ast.Ident) (dbInfo *model
 	return schema, t, nil
 }
 
-// AddColumn will add a new column to the table.
-func (e *executor) AddColumn(ctx sessionctx.Context, ti ast.Ident, spec *ast.AlterTableSpec) error {
+func (e *executor) addColumn(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ti ast.Ident, spec *ast.AlterTableSpec) error {
 	specNewColumn := spec.NewColumns[0]
 	schema, t, err := e.getSchemaAndTableByIdent(ti)
 	if err != nil {
@@ -2247,8 +2741,10 @@ func (e *executor) AddColumn(ctx sessionctx.Context, ti ast.Ident, spec *ast.Alt
 	}
 	failpoint.InjectCall("afterGetSchemaAndTableByIdent", ctx)
 	tbInfo := t.Meta()
-	if err = checkAddColumnTooManyColumns(len(t.Cols()) + 1); err != nil {
-		return errors.Trace(err)
+	if bctx == nil {
+		if err = checkAddColumnTooManyColumns(len(t.Cols()) + 1); err != nil {
+			return errors.Trace(err)
+		}
 	}
 	col, err := checkAndCreateNewColumn(ctx, ti, schema, spec, t, specNewColumn)
 	if err != nil {
@@ -2258,7 +2754,7 @@ func (e *executor) AddColumn(ctx sessionctx.Context, ti ast.Ident, spec *ast.Alt
 	if col == nil {
 		return nil
 	}
-	err = CheckAfterPositionExists(tbInfo, spec.Position)
+	err = CheckAfterPositionExists(bctx.validationTable(tbInfo), spec.Position)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -2286,13 +2782,16 @@ func (e *executor) AddColumn(ctx sessionctx.Context, ti ast.Ident, spec *ast.Alt
 		CDCWriteSource: ctx.GetSessionVars().CDCWriteSource,
 		SQLMode:        ctx.GetSessionVars().SQLMode,
 	}
+	if involving := buildMaterializedViewLogInvolvingSchemaInfo(e.ctx, e.infoCache.GetLatest(), schema.Name.L, tbInfo); len(involving) > 0 {
+		job.InvolvingSchemaInfo = involving
+	}
 
 	args := &model.TableColumnArgs{
 		Col:                col.ColumnInfo,
-		Pos:                spec.Position,
+		Pos:                bctx.resolvePreRenamePosition(spec.Position),
 		IgnoreExistenceErr: spec.IfNotExists,
 	}
-	err = e.doDDLJob2(ctx, job, args)
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
 }
 
@@ -2487,9 +2986,12 @@ func (e *executor) AlterTablePartitioning(ctx sessionctx.Context, ident ast.Iden
 	if err != nil {
 		return errors.Trace(infoschema.ErrTableNotExists.FastGenByArgs(ident.Schema, ident.Name))
 	}
+	if err = checkBaseTableMaterializedViewDependencyConstraints(t.Meta(), "ALTER TABLE ... PARTITION BY"); err != nil {
+		return err
+	}
 
 	meta := t.Meta().Clone()
-	if isReservedSchemaObjInNextGen(meta.ID) {
+	if isSystemTableInNextGen(schema.Name.L, meta.Name.L) {
 		return dbterror.ErrForbiddenDDL.FastGenByArgs(fmt.Sprintf("Change system table '%s.%s' to partitioned table", schema.Name.L, meta.Name.L))
 	}
 	if t.Meta().Affinity != nil {
@@ -2518,6 +3020,9 @@ func (e *executor) AlterTablePartitioning(ctx sessionctx.Context, ident ast.Iden
 	newPartInfo := newMeta.Partition
 	if err = rewritePartitionQueryString(ctx, spec.Partition, newMeta); err != nil {
 		return errors.Trace(err)
+	}
+	if err = checkStorageClassRulesForNewPartitionKey(e.ctx, t.Meta(), newMeta); err != nil {
+		return err
 	}
 
 	if err = handlePartitionPlacement(ctx, newPartInfo); err != nil {
@@ -2593,9 +3098,11 @@ func (e *executor) ReorganizePartitions(ctx sessionctx.Context, ident ast.Ident,
 	if err != nil {
 		return errors.Trace(err)
 	}
-	if err = checkReorgPartitionDefs(ctx, model.ActionReorganizePartition, meta, partInfo, firstPartIdx, lastPartIdx, idMap); err != nil {
+	definitions, err := checkAndNormalizeReorgPartitionDefinitions(ctx.GetExprCtx(), model.ActionReorganizePartition, meta, partInfo, firstPartIdx, lastPartIdx, idMap)
+	if err != nil {
 		return errors.Trace(err)
 	}
+	partInfo.Definitions = definitions
 	if err = handlePartitionPlacement(ctx, partInfo); err != nil {
 		return errors.Trace(err)
 	}
@@ -2634,6 +3141,9 @@ func (e *executor) RemovePartitioning(ctx sessionctx.Context, ident ast.Ident, s
 	schema, t, err := e.getSchemaAndTableByIdent(ident)
 	if err != nil {
 		return errors.Trace(infoschema.ErrTableNotExists.FastGenByArgs(ident.Schema, ident.Name))
+	}
+	if err = checkBaseTableMaterializedViewDependencyConstraints(t.Meta(), "ALTER TABLE ... REMOVE PARTITIONING"); err != nil {
+		return err
 	}
 
 	meta := t.Meta().Clone()
@@ -2699,11 +3209,15 @@ func (e *executor) RemovePartitioning(ctx sessionctx.Context, ident ast.Ident, s
 	return errors.Trace(err)
 }
 
-func checkReorgPartitionDefs(ctx sessionctx.Context, action model.ActionType, tblInfo *model.TableInfo, partInfo *model.PartitionInfo, firstPartIdx, lastPartIdx int, idMap map[int]struct{}) error {
+// checkAndNormalizeReorgPartitionDefinitions checks the final layout without changing
+// current or requested metadata, and returns the normalized replacement definitions.
+func checkAndNormalizeReorgPartitionDefinitions(ctx expression.BuildContext, action model.ActionType, tblInfo *model.TableInfo, partInfo *model.PartitionInfo, firstPartIdx, lastPartIdx int, idMap map[int]struct{}) ([]model.PartitionDefinition, error) {
 	// partInfo contains only the new added partition, we have to combine it with the
 	// old partitions to check all partitions is strictly increasing.
 	pi := tblInfo.Partition
-	clonedMeta := tblInfo.Clone()
+	clonedMeta := *tblInfo
+	clonedPartition := *pi
+	clonedMeta.Partition = &clonedPartition
 	switch action {
 	case model.ActionRemovePartitioning, model.ActionAlterTablePartitioning:
 		clonedMeta.Partition = partInfo
@@ -2712,67 +3226,65 @@ func checkReorgPartitionDefs(ctx sessionctx.Context, action model.ActionType, tb
 		clonedMeta.Partition.AddingDefinitions = partInfo.Definitions
 		clonedMeta.Partition.Definitions = getReorganizedDefinitions(clonedMeta.Partition, firstPartIdx, lastPartIdx, idMap)
 	default:
-		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("partition type")
-	}
-	if err := checkPartitionDefinitionConstraints(ctx.GetExprCtx(), clonedMeta); err != nil {
-		return errors.Trace(err)
+		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("partition type")
 	}
 	definitionsOffset := 0
 	if action == model.ActionReorganizePartition {
 		definitionsOffset = firstPartIdx
 	}
-	if err := updatePartInfoDefinitionsFromFinalDefinitions(clonedMeta, partInfo, definitionsOffset); err != nil {
-		return errors.Trace(err)
+	definitions, err := checkAndNormalizePartitionDefinitions(ctx, &clonedMeta, definitionsOffset, len(partInfo.Definitions))
+	if err != nil {
+		return nil, err
 	}
 	if action == model.ActionReorganizePartition {
 		if pi.Type == ast.PartitionTypeRange {
 			if lastPartIdx == len(pi.Definitions)-1 {
 				// Last partition dropped, OK to change the end range
 				// Also includes MAXVALUE
-				return nil
+				return definitions, nil
 			}
 			// Check if the replaced end range is the same as before
-			lastAddingPartition := partInfo.Definitions[len(partInfo.Definitions)-1]
+			lastAddingPartition := definitions[len(definitions)-1]
 			lastOldPartition := pi.Definitions[lastPartIdx]
 			if len(pi.Columns) > 0 {
-				newGtOld, err := checkTwoRangeColumns(ctx.GetExprCtx(), &lastAddingPartition, &lastOldPartition, pi, tblInfo)
+				newGtOld, err := checkTwoRangeColumns(ctx, &lastAddingPartition, &lastOldPartition, pi, tblInfo)
 				if err != nil {
-					return errors.Trace(err)
+					return nil, errors.Trace(err)
 				}
 				if newGtOld {
-					return errors.Trace(dbterror.ErrRangeNotIncreasing)
+					return nil, errors.Trace(dbterror.ErrRangeNotIncreasing)
 				}
-				oldGtNew, err := checkTwoRangeColumns(ctx.GetExprCtx(), &lastOldPartition, &lastAddingPartition, pi, tblInfo)
+				oldGtNew, err := checkTwoRangeColumns(ctx, &lastOldPartition, &lastAddingPartition, pi, tblInfo)
 				if err != nil {
-					return errors.Trace(err)
+					return nil, errors.Trace(err)
 				}
 				if oldGtNew {
-					return errors.Trace(dbterror.ErrRangeNotIncreasing)
+					return nil, errors.Trace(dbterror.ErrRangeNotIncreasing)
 				}
-				return nil
+				return definitions, nil
 			}
 
-			isUnsigned := isPartExprUnsigned(ctx.GetExprCtx().GetEvalCtx(), tblInfo)
-			currentRangeValue, _, err := getRangeValue(ctx.GetExprCtx(), pi.Definitions[lastPartIdx].LessThan[0], isUnsigned)
+			isUnsigned := isPartExprUnsigned(ctx.GetEvalCtx(), tblInfo)
+			currentRangeValue, _, err := getRangeValue(ctx, pi.Definitions[lastPartIdx].LessThan[0], isUnsigned)
 			if err != nil {
-				return errors.Trace(err)
+				return nil, errors.Trace(err)
 			}
-			newRangeValue, _, err := getRangeValue(ctx.GetExprCtx(), partInfo.Definitions[len(partInfo.Definitions)-1].LessThan[0], isUnsigned)
+			newRangeValue, _, err := getRangeValue(ctx, definitions[len(definitions)-1].LessThan[0], isUnsigned)
 			if err != nil {
-				return errors.Trace(err)
+				return nil, errors.Trace(err)
 			}
 
 			if currentRangeValue != newRangeValue {
-				return errors.Trace(dbterror.ErrRangeNotIncreasing)
+				return nil, errors.Trace(dbterror.ErrRangeNotIncreasing)
 			}
 		}
 	} else {
 		if len(pi.Definitions) != (lastPartIdx - firstPartIdx + 1) {
 			// if not ActionReorganizePartition, require all partitions to be changed.
-			return errors.Trace(dbterror.ErrAlterOperationNotSupported)
+			return nil, errors.Trace(dbterror.ErrAlterOperationNotSupported)
 		}
 	}
-	return nil
+	return definitions, nil
 }
 
 // CoalescePartitions coalesce partitions can be used with a table that is partitioned by hash or key to reduce the number of partitions by number.
@@ -2936,6 +3448,7 @@ func (e *executor) DropTablePartition(ctx sessionctx.Context, ident ast.Ident, s
 		return errors.Trace(dbterror.ErrPartitionMgmtOnNonpartitioned)
 	}
 
+	partitionNames := spec.PartitionNames
 	if spec.Tp == ast.AlterTableDropFirstPartition {
 		intervalOptions := getPartitionIntervalFromTable(ctx.GetExprCtx(), meta)
 		if intervalOptions == nil {
@@ -2946,8 +3459,9 @@ func (e *executor) DropTablePartition(ctx sessionctx.Context, ident ast.Ident, s
 			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
 				"FIRST PARTITION, table info already contains partition definitions")
 		}
-		spec.Partition.Interval = intervalOptions
-		err = GeneratePartDefsFromInterval(ctx.GetExprCtx(), spec.Tp, meta, spec.Partition)
+		options := *spec.Partition
+		options.Interval = intervalOptions
+		definitions, err := generatePartDefsFromInterval(ctx.GetExprCtx(), spec.Tp, meta, &options)
 		if err != nil {
 			return err
 		}
@@ -2955,27 +3469,28 @@ func (e *executor) DropTablePartition(ctx sessionctx.Context, ident ast.Ident, s
 		if intervalOptions.NullPart {
 			pNullOffset = 1
 		}
-		if len(spec.Partition.Definitions) == 0 ||
-			len(spec.Partition.Definitions) >= len(meta.Partition.Definitions)-pNullOffset {
+		if len(definitions) == 0 ||
+			len(definitions) >= len(meta.Partition.Definitions)-pNullOffset {
 			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
 				"FIRST PARTITION, number of partitions does not match")
 		}
-		if len(spec.PartitionNames) != 0 || len(spec.Partition.Definitions) <= 1 {
+		if len(partitionNames) != 0 || len(definitions) <= 1 {
 			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
 				"FIRST PARTITION, given value does not generate a list of partition names to be dropped")
 		}
-		for i := range spec.Partition.Definitions {
-			spec.PartitionNames = append(spec.PartitionNames, meta.Partition.Definitions[i+pNullOffset].Name)
+		partitionNames = make([]ast.CIStr, 0, len(definitions))
+		for i := range definitions {
+			partitionNames = append(partitionNames, meta.Partition.Definitions[i+pNullOffset].Name)
 		}
 		// Use the last generated partition as First, i.e. do not drop the last name in the slice
-		spec.PartitionNames = spec.PartitionNames[:len(spec.PartitionNames)-1]
+		partitionNames = partitionNames[:len(partitionNames)-1]
 
 		query, ok := ctx.Value(sessionctx.QueryString).(string)
 		if ok {
-			partNames := make([]string, 0, len(spec.PartitionNames))
+			partNames := make([]string, 0, len(partitionNames))
 			sqlMode := ctx.GetSessionVars().SQLMode
-			for i := range spec.PartitionNames {
-				partNames = append(partNames, stringutil.Escape(spec.PartitionNames[i].O, sqlMode))
+			for i := range partitionNames {
+				partNames = append(partNames, stringutil.Escape(partitionNames[i].O, sqlMode))
 			}
 			syntacticSugar := spec.Partition.PartitionMethod.OriginalText()
 			syntacticStart := strings.Index(query, syntacticSugar)
@@ -2989,8 +3504,8 @@ func (e *executor) DropTablePartition(ctx sessionctx.Context, ident ast.Ident, s
 			ctx.SetValue(sessionctx.QueryString, newQuery)
 		}
 	}
-	partNames := make([]string, len(spec.PartitionNames))
-	for i, partCIName := range spec.PartitionNames {
+	partNames := make([]string, len(partitionNames))
+	for i, partCIName := range partitionNames {
 		partNames[i] = partCIName.L
 	}
 	err = CheckDropTablePartition(meta, partNames)
@@ -3030,12 +3545,16 @@ func (e *executor) DropTablePartition(ctx sessionctx.Context, ident ast.Ident, s
 }
 
 func checkFieldTypeCompatible(ft *types.FieldType, other *types.FieldType) bool {
-	// int(1) could match the type with int(8)
+	// Integer display widths may differ. A BIT length must match for either
+	// validation mode, even when both lengths fit in the same number of bytes.
+	lengthCompatible := ft.GetFlen() == other.GetFlen() ||
+		(ft.GetType() != mysql.TypeBit && ft.StorageLength() != types.VarStorageLen)
 	partialEqual := ft.GetType() == other.GetType() &&
+		ft.GetGeometryType() == other.GetGeometryType() &&
 		ft.GetDecimal() == other.GetDecimal() &&
 		ft.GetCharset() == other.GetCharset() &&
 		ft.GetCollate() == other.GetCollate() &&
-		(ft.GetFlen() == other.GetFlen() || ft.StorageLength() != types.VarStorageLen) &&
+		lengthCompatible &&
 		mysql.HasUnsignedFlag(ft.GetFlag()) == mysql.HasUnsignedFlag(other.GetFlag()) &&
 		mysql.HasAutoIncrementFlag(ft.GetFlag()) == mysql.HasAutoIncrementFlag(other.GetFlag()) &&
 		mysql.HasNotNullFlag(ft.GetFlag()) == mysql.HasNotNullFlag(other.GetFlag()) &&
@@ -3072,7 +3591,14 @@ func checkTiFlashReplicaCompatible(source *model.TiFlashReplicaInfo, target *mod
 	return true
 }
 
-func checkTableDefCompatible(source *model.TableInfo, target *model.TableInfo) error {
+// checkExchangePartitionTableDefCompatible checks whether the table definitions of a
+// partitioned table (source) and a non-partitioned table (target) are compatible for EXCHANGE PARTITION.
+// This helper is only intended for EXCHANGE PARTITION, and callers must pass the partitioned
+// table first and the non-partitioned table second.
+func checkExchangePartitionTableDefCompatible(source *model.TableInfo, target *model.TableInfo) error {
+	intest.Assert(source.GetPartitionInfo() != nil && target.GetPartitionInfo() == nil,
+		"checkExchangePartitionTableDefCompatible requires partitioned table first and non-partitioned table second")
+
 	// check temp table
 	if target.TempTableType != model.TempTableNone {
 		return errors.Trace(dbterror.ErrPartitionExchangeTempTable.FastGenByArgs(target.Name))
@@ -3103,6 +3629,7 @@ func checkTableDefCompatible(source *model.TableInfo, target *model.TableInfo) e
 		if sourceCol.Name.L != targetCol.Name.L ||
 			sourceCol.Hidden != targetCol.Hidden ||
 			!checkFieldTypeCompatible(&sourceCol.FieldType, &targetCol.FieldType) ||
+			sourceCol.HasSRID != targetCol.HasSRID || sourceCol.SRID != targetCol.SRID ||
 			sourceCol.GeneratedExprString != targetCol.GeneratedExprString {
 			return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 		}
@@ -3131,10 +3658,13 @@ func checkTableDefCompatible(source *model.TableInfo, target *model.TableInfo) e
 		if compatIdx == nil {
 			return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 		}
+		// Partitioned tables do not support partial indexes, so only compatIdx can have a condition.
+		intest.Assert(!sourceIdx.HasCondition(), "partitioned table should not have a partial index")
 		// Index type is not compatible
 		if sourceIdx.Tp != compatIdx.Tp ||
 			sourceIdx.Unique != compatIdx.Unique ||
-			sourceIdx.Primary != compatIdx.Primary {
+			sourceIdx.Primary != compatIdx.Primary ||
+			compatIdx.HasCondition() {
 			return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 		}
 		// The index column
@@ -3174,8 +3704,29 @@ func checkExchangePartition(pt *model.TableInfo, nt *model.TableInfo) error {
 	if len(nt.ForeignKeys) > 0 {
 		return errors.Trace(dbterror.ErrPartitionExchangeForeignKey.GenWithStackByArgs(nt.Name))
 	}
+	if err := checkExchangePartitionMaterializedViewConstraints(pt, "partitioned table"); err != nil {
+		return err
+	}
+	return checkExchangePartitionMaterializedViewConstraints(nt, "non-partitioned table")
+}
 
-	return nil
+func checkExchangePartitionMaterializedViewConstraints(tblInfo *model.TableInfo, tableRole string) error {
+	if tblInfo.MaterializedViewLog != nil {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+			fmt.Sprintf("EXCHANGE PARTITION on %s with materialized view log", tableRole),
+		)
+	}
+	if tblInfo.MaterializedView != nil {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+			fmt.Sprintf("EXCHANGE PARTITION on %s materialized view table", tableRole),
+		)
+	}
+	if tblInfo.MaterializedViewShadow != nil {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+			fmt.Sprintf("EXCHANGE PARTITION on %s materialized view shadow table", tableRole),
+		)
+	}
+	return checkBaseTableMaterializedViewDependencyConstraints(tblInfo, fmt.Sprintf("EXCHANGE PARTITION on %s", tableRole))
 }
 
 func (e *executor) ExchangeTablePartition(ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
@@ -3200,7 +3751,8 @@ func (e *executor) ExchangeTablePartition(ctx sessionctx.Context, ident ast.Iden
 	}
 
 	ntMeta := nt.Meta()
-	if isReservedSchemaObjInNextGen(ntMeta.ID) {
+	// Classic also uses reserved IDs for DDL system tables.
+	if metadef.IsReservedID(ntMeta.ID) || isSystemTableInNextGen(ntSchema.Name.L, ntMeta.Name.L) {
 		return dbterror.ErrForbiddenDDL.FastGenByArgs(fmt.Sprintf("Exchange partition on system table '%s.%s'", ntSchema.Name.L, ntMeta.Name.L))
 	}
 	err = checkExchangePartition(ptMeta, ntMeta)
@@ -3217,7 +3769,7 @@ func (e *executor) ExchangeTablePartition(ctx sessionctx.Context, ident ast.Iden
 		return errors.Trace(err)
 	}
 
-	err = checkTableDefCompatible(ptMeta, ntMeta)
+	err = checkExchangePartitionTableDefCompatible(ptMeta, ntMeta)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -3253,8 +3805,7 @@ func (e *executor) ExchangeTablePartition(ctx sessionctx.Context, ident ast.Iden
 	return nil
 }
 
-// DropColumn will drop a column from the table, now we don't support drop the column with index covered.
-func (e *executor) DropColumn(ctx sessionctx.Context, ti ast.Ident, spec *ast.AlterTableSpec) error {
+func (e *executor) dropColumn(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ti ast.Ident, spec *ast.AlterTableSpec) error {
 	schema, t, err := e.getSchemaAndTableByIdent(ti)
 	if err != nil {
 		return errors.Trace(err)
@@ -3269,11 +3820,12 @@ func (e *executor) DropColumn(ctx sessionctx.Context, ti ast.Ident, spec *ast.Al
 		return nil
 	}
 	colName := spec.OldColumnName.Name
-	err = checkVisibleColumnCnt(t, 0, 1)
-	if err != nil {
-		return err
+	if bctx == nil {
+		err = checkVisibleColumnCnt(t.Meta(), 0, 1)
+		if err != nil {
+			return err
+		}
 	}
-
 	job := &model.Job{
 		Version:        model.GetJobVerInUse(),
 		SchemaID:       schema.ID,
@@ -3291,7 +3843,7 @@ func (e *executor) DropColumn(ctx sessionctx.Context, ti ast.Ident, spec *ast.Al
 		Col:                &model.ColumnInfo{Name: colName},
 		IgnoreExistenceErr: spec.IfExists,
 	}
-	err = e.doDDLJob2(ctx, job, args)
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
 }
 
@@ -3358,8 +3910,7 @@ func checkDropColumnWithPartitionConstraint(t table.Table, colName ast.CIStr) er
 	return nil
 }
 
-func checkVisibleColumnCnt(t table.Table, addCnt, dropCnt int) error {
-	tblInfo := t.Meta()
+func checkVisibleColumnCnt(tblInfo *model.TableInfo, addCnt, dropCnt int) error {
 	visibleColumCnt := 0
 	for _, column := range tblInfo.Columns {
 		if !column.Hidden {
@@ -3376,6 +3927,13 @@ func checkVisibleColumnCnt(t table.Table, addCnt, dropCnt int) error {
 	return dbterror.ErrCantRemoveAllFields
 }
 
+func isCharsetAllowingDirectCollationChange(origCharset, toCharset string) bool {
+	return (origCharset == charset.CharsetUTF8 && toCharset == charset.CharsetUTF8MB4) ||
+		(origCharset == charset.CharsetUTF8 && toCharset == charset.CharsetUTF8) ||
+		(origCharset == charset.CharsetUTF8MB4 && toCharset == charset.CharsetUTF8MB4) ||
+		(origCharset == charset.CharsetLatin1 && toCharset == charset.CharsetUTF8MB4)
+}
+
 // checkModifyCharsetAndCollation returns error when the charset or collation is not modifiable.
 // needRewriteCollationData is used when trying to modify the collation of a column, it is true when the column is with
 // index because index of a string column is collation-aware.
@@ -3388,10 +3946,7 @@ func checkModifyCharsetAndCollation(toCharset, toCollate, origCharset, origColla
 		return dbterror.ErrUnsupportedModifyCollation.GenWithStackByArgs(origCollate, toCollate)
 	}
 
-	if (origCharset == charset.CharsetUTF8 && toCharset == charset.CharsetUTF8MB4) ||
-		(origCharset == charset.CharsetUTF8 && toCharset == charset.CharsetUTF8) ||
-		(origCharset == charset.CharsetUTF8MB4 && toCharset == charset.CharsetUTF8MB4) ||
-		(origCharset == charset.CharsetLatin1 && toCharset == charset.CharsetUTF8MB4) {
+	if isCharsetAllowingDirectCollationChange(origCharset, toCharset) {
 		// TiDB only allow utf8/latin1 to be changed to utf8mb4, or changing the collation when the charset is utf8/utf8mb4/latin1.
 		return nil
 	}
@@ -3424,10 +3979,7 @@ func (e *executor) getModifiableColumnJob(
 	return GetModifiableColumnJob(ctx, sctx, is, ident, originalColName, schema, t, spec)
 }
 
-// ChangeColumn renames an existing column and modifies the column's definition,
-// currently we only support limited kind of changes
-// that do not need to change or check data on the table.
-func (e *executor) ChangeColumn(ctx context.Context, sctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
+func (e *executor) changeColumn(ctx context.Context, bctx *multiSchemaBuildCtx, sctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
 	specNewColumn := spec.NewColumns[0]
 	if len(specNewColumn.Name.Schema.O) != 0 && ident.Schema.L != specNewColumn.Name.Schema.L {
 		return dbterror.ErrWrongDBName.GenWithStackByArgs(specNewColumn.Name.Schema.O)
@@ -3458,8 +4010,10 @@ func (e *executor) ChangeColumn(ctx context.Context, sctx sessionctx.Context, id
 
 	jobW.AddSystemVars(vardef.TiDBEnableDDLAnalyze, getEnableDDLAnalyze(sctx))
 	jobW.AddSystemVars(vardef.TiDBAnalyzeVersion, getAnalyzeVersion(sctx))
+	jobW.AddSystemVars(vardef.TiDBDistSQLScanConcurrency, strconv.Itoa(sctx.GetSessionVars().DistSQLScanConcurrency()))
 
-	err = e.DoDDLJobWrapper(sctx, jobW)
+	failpoint.InjectCall("beforeSubmitModifyColumnJob")
+	err = e.submitOrCollect(bctx, sctx, jobW)
 	// column not exists, but if_exists flags is true, so we ignore this error.
 	if infoschema.ErrColumnNotExists.Equal(err) && spec.IfExists {
 		sctx.GetSessionVars().StmtCtx.AppendNote(err)
@@ -3489,7 +4043,10 @@ func checkMaskingPolicyOnModifyColumn(
 		return nil // column not found, let later checks handle it
 	}
 	// Check if the column has a masking policy.
-	_, ok := is.MaskingPolicyByTableColumn(tbl.Meta().ID, col.ID)
+	_, ok, err := is.MaskingPolicyByTableColumn(context.Background(), tbl.Meta().ID, col.ID)
+	if err != nil {
+		return err
+	}
 	if !ok {
 		return nil // no masking policy, allow any type change
 	}
@@ -3500,8 +4057,7 @@ func checkMaskingPolicyOnModifyColumn(
 	return checkMaskingPolicyColumn(newCol)
 }
 
-// RenameColumn renames an existing column.
-func (e *executor) RenameColumn(ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
+func (e *executor) renameColumn(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
 	oldColName := spec.OldColumnName.Name
 	newColName := spec.NewColumnName.Name
 
@@ -3566,13 +4122,11 @@ func (e *executor) RenameColumn(ctx sessionctx.Context, ident ast.Ident, spec *a
 		OldColumnName: oldColName,
 		Position:      spec.Position,
 	}
-	err = e.doDDLJob2(ctx, job, args)
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
 }
 
-// ModifyColumn does modification on an existing column, currently we only support limited kind of changes
-// that do not need to change or check data on the table.
-func (e *executor) ModifyColumn(ctx context.Context, sctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
+func (e *executor) modifyColumn(ctx context.Context, bctx *multiSchemaBuildCtx, sctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
 	specNewColumn := spec.NewColumns[0]
 	if len(specNewColumn.Name.Schema.O) != 0 && ident.Schema.L != specNewColumn.Name.Schema.L {
 		return dbterror.ErrWrongDBName.GenWithStackByArgs(specNewColumn.Name.Schema.O)
@@ -3598,8 +4152,10 @@ func (e *executor) ModifyColumn(ctx context.Context, sctx sessionctx.Context, id
 
 	jobW.AddSystemVars(vardef.TiDBEnableDDLAnalyze, getEnableDDLAnalyze(sctx))
 	jobW.AddSystemVars(vardef.TiDBAnalyzeVersion, getAnalyzeVersion(sctx))
+	jobW.AddSystemVars(vardef.TiDBDistSQLScanConcurrency, strconv.Itoa(sctx.GetSessionVars().DistSQLScanConcurrency()))
 
-	err = e.DoDDLJobWrapper(sctx, jobW)
+	failpoint.InjectCall("beforeSubmitModifyColumnJob")
+	err = e.submitOrCollect(bctx, sctx, jobW)
 	// column not exists, but if_exists flags is true, so we ignore this error.
 	if infoschema.ErrColumnNotExists.Equal(err) && spec.IfExists {
 		sctx.GetSessionVars().StmtCtx.AppendNote(err)
@@ -3608,7 +4164,7 @@ func (e *executor) ModifyColumn(ctx context.Context, sctx sessionctx.Context, id
 	return errors.Trace(err)
 }
 
-func (e *executor) AlterColumn(ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
+func (e *executor) alterColumn(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
 	specNewColumn := spec.NewColumns[0]
 	is := e.infoCache.GetLatest()
 	schema, ok := is.SchemaByName(ident.Schema)
@@ -3665,12 +4221,11 @@ func (e *executor) AlterColumn(ctx sessionctx.Context, ident ast.Ident, spec *as
 	args := &model.SetDefaultValueArgs{
 		Col: col.ColumnInfo,
 	}
-	err = e.doDDLJob2(ctx, job, args)
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
 }
 
-// AlterTableComment updates the table comment information.
-func (e *executor) AlterTableComment(ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
+func (e *executor) alterTableComment(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
 	is := e.infoCache.GetLatest()
 	schema, ok := is.SchemaByName(ident.Schema)
 	if !ok {
@@ -3700,7 +4255,7 @@ func (e *executor) AlterTableComment(ctx sessionctx.Context, ident ast.Ident, sp
 	args := &model.ModifyTableCommentArgs{
 		Comment: spec.Comment,
 	}
-	err = e.doDDLJob2(ctx, job, args)
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
 }
 
@@ -3734,8 +4289,7 @@ func (e *executor) AlterTableAutoIDCache(ctx sessionctx.Context, ident ast.Ident
 	return errors.Trace(err)
 }
 
-// AlterTableCharsetAndCollate changes the table charset and collate.
-func (e *executor) AlterTableCharsetAndCollate(ctx sessionctx.Context, ident ast.Ident, toCharset, toCollate string, needsOverwriteCols bool) error {
+func (e *executor) alterTableCharsetAndCollate(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ident ast.Ident, toCharset, toCollate string, needsOverwriteCols bool) error {
 	// use the last one.
 	if toCharset == "" && toCollate == "" {
 		return dbterror.ErrUnknownCharacterSet.GenWithStackByArgs(toCharset)
@@ -3771,6 +4325,21 @@ func (e *executor) AlterTableCharsetAndCollate(ctx sessionctx.Context, ident ast
 	if doNothing {
 		return nil
 	}
+	// Combined ALTER reaches its actual column states in the owner's batch.
+	if needsOverwriteCols && bctx == nil {
+		for _, col := range tb.Meta().Columns {
+			if !isColumnAffectedByCharsetConversion(col, toCharset, toCollate) {
+				continue
+			}
+			_, masked, err := is.MaskingPolicyByTableColumn(e.ctx, tb.Meta().ID, col.ID)
+			if err != nil {
+				return errors.Trace(err)
+			}
+			if masked {
+				return dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("masked column charset/collation change is forbidden")
+			}
+		}
+	}
 
 	job := &model.Job{
 		Version:        model.GetJobVerInUse(),
@@ -3789,7 +4358,8 @@ func (e *executor) AlterTableCharsetAndCollate(ctx sessionctx.Context, ident ast
 		ToCollate:          toCollate,
 		NeedsOverwriteCols: needsOverwriteCols,
 	}
-	err = e.doDDLJob2(ctx, job, args)
+	failpoint.InjectCall("beforeSubmitModifyTableCharsetAndCollateJob")
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
 }
 
@@ -3843,10 +4413,16 @@ func (e *executor) AlterTableSetTiFlashReplica(ctx sessionctx.Context, ident ast
 		return e.setHypoTiFlashReplica(ctx, schema.Name, tb.Meta().Name, replicaInfo)
 	}
 
-	checkTiFlash := config.GetGlobalConfig().CSE.IsTiFlashEnabled()
-
-	if checkTiFlash {
-		err = checkTiFlashReplicaCount(ctx, replicaInfo.Count)
+	// Two independent pre-checks:
+	//  - replica count vs live TiFlash stores (when cse.columnar-store-type is not "columnar")
+	//  - cluster Columnar Storage gate, only when adding replicas
+	//    (SET TIFLASH REPLICA 0 stays allowed when the flag is OFF)
+	err = checkTiFlashReplicaCount(ctx, replicaInfo.Count)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	if replicaInfo.Count > 0 {
+		err = checkColumnarStorageEnabled(ctx)
 		if err != nil {
 			return errors.Trace(err)
 		}
@@ -3905,6 +4481,11 @@ func (e *executor) AlterTableTTLInfoOrEnable(ctx sessionctx.Context, ident ast.I
 			}
 			if ttlCronJobSchedule != nil {
 				return errors.Trace(dbterror.ErrSetTTLOptionForNonTTLTable.FastGenByArgs("TTL_JOB_INTERVAL"))
+			}
+		}
+		if ttlCronJobSchedule != nil {
+			if err := checkTTLJobInterval(*ttlCronJobSchedule); err != nil {
+				return errors.Trace(err)
 			}
 		}
 	}
@@ -4002,6 +4583,49 @@ func (e *executor) AlterTableAffinity(ctx sessionctx.Context, ident ast.Ident, a
 	return errors.Trace(err)
 }
 
+// errTableAffinityPolicyNotBalanced tells that PD does not balance the group of
+// a table with AFFINITY='table', so its policy only decides whether first-win
+// may change its leader target while the group is degraded.
+var errTableAffinityPolicyNotBalanced = errors.NewNoStackError(
+	"PD does not balance the affinity group of a table with AFFINITY='table'; " +
+		"AFFINITY_POLICY only decides whether PD may change the leader of the group target while the group is degraded")
+
+// AlterTableAffinityPolicy sets the balance policy of the affinity groups of a
+// table, or of the group of a partition, which PD stores.
+func (e *executor) AlterTableAffinityPolicy(ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
+	policy, ok := ast.NormalizeTableAffinityPolicy(spec.AffinityPolicy)
+	if !ok {
+		return dbterror.ErrInvalidAffinityPolicy.GenWithStackByArgs(fmt.Sprintf("'%s'", spec.AffinityPolicy))
+	}
+	schema, tb, err := e.getSchemaAndTableByIdent(ident)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	tblInfo := tb.Meta()
+	// The job resolves the groups again when it runs.
+	if _, err = affinityPolicyGroupIDs(e.store.GetCodec(), tblInfo, spec.PartitionNames); err != nil {
+		return errors.Trace(err)
+	}
+	if tblInfo.Affinity.Level == ast.TableAffinityLevelTable {
+		ctx.GetSessionVars().StmtCtx.AppendNote(errTableAffinityPolicyNotBalanced)
+	}
+
+	job := &model.Job{
+		Version:        model.GetJobVerInUse(),
+		SchemaID:       schema.ID,
+		TableID:        tblInfo.ID,
+		SchemaName:     schema.Name.L,
+		TableName:      tblInfo.Name.L,
+		Type:           model.ActionAlterTableAffinityPolicy,
+		BinlogInfo:     &model.HistoryInfo{},
+		CDCWriteSource: ctx.GetSessionVars().CDCWriteSource,
+		SQLMode:        ctx.GetSessionVars().SQLMode,
+	}
+	args := &model.AlterTableAffinityPolicyArgs{Policy: policy, PartitionNames: spec.PartitionNames}
+	err = e.doDDLJob2(ctx, job, args)
+	return errors.Trace(err)
+}
+
 func isTableTiFlashSupported(dbName ast.CIStr, tbl *model.TableInfo) error {
 	// Memory tables and system tables are not supported by TiFlash
 	if metadef.IsMemOrSysDB(dbName.L) {
@@ -4018,14 +4642,19 @@ func isTableTiFlashSupported(dbName ast.CIStr, tbl *model.TableInfo) error {
 		if !ok {
 			return dbterror.ErrUnsupportedTiFlashOperationForUnsupportedCharsetTable.GenWithStackByArgs(col.GetCharset())
 		}
+		// TiFlash does not support geometry values.
+		if col.GetType() == mysql.TypeGeometry {
+			return dbterror.ErrUnsupportedTiFlashOperationForGeometryTable.GenWithStackByArgs(col.Name.O)
+		}
 	}
 
 	return nil
 }
 
 func checkTiFlashReplicaCount(ctx sessionctx.Context, replicaCount uint64) error {
-	tiflashEnabled := config.GetGlobalConfig().CSE.IsTiFlashEnabled()
-	if !tiflashEnabled {
+	// Callers can invoke this unconditionally. Classic TiFlash is absent when
+	// cse.columnar-store-type is "columnar", so there is no store count to check.
+	if !config.GetGlobalConfig().CSE.IsTiFlashEnabled() {
 		return nil
 	}
 	// Check the tiflash replica count should be less than the total tiflash stores.
@@ -4037,6 +4666,87 @@ func checkTiFlashReplicaCount(ctx sessionctx.Context, replicaCount uint64) error
 		return errors.Errorf("the tiflash replica count: %d should be less than the total tiflash server count: %d", replicaCount, tiflashStoreCnt)
 	}
 	return nil
+}
+
+// globalVarGetter is the subset of *domain.Domain used by the columnar-storage
+// DDL gate. pkg/ddl cannot import pkg/domain because domain already imports ddl.
+type globalVarGetter interface {
+	GetGlobalVar(name string) (string, error)
+}
+
+// checkColumnarStorageEnabled checks whether the cluster allows creating TiFlash replicas.
+// It reads tidb_columnar_storage_enabled from the domain sysvar cache (memory, no PD RPC).
+func checkColumnarStorageEnabled(ctx sessionctx.Context) error {
+	if !config.GetGlobalConfig().CSE.IsColumnarStoreEnabled() {
+		return nil
+	}
+	keyspace := ctx.GetStore().GetKeyspace()
+	failpoint.Inject("mockColumnarStorageEnabledCheckFail", func() {
+		failpoint.Return(dbterror.ErrTiFlashColumnarStorageCheckFailed.GenWithStackByArgs(keyspace))
+	})
+	do, ok := ctx.GetDomain().(globalVarGetter)
+	if !ok || do == nil {
+		logutil.DDLLogger().Warn("failed to read tidb_columnar_storage_enabled for columnar storage check: domain is unavailable")
+		return dbterror.ErrTiFlashColumnarStorageCheckFailed.GenWithStackByArgs(keyspace)
+	}
+	val, err := do.GetGlobalVar(vardef.TiDBColumnarStorageEnabled)
+	if err != nil {
+		logutil.DDLLogger().Warn("failed to read tidb_columnar_storage_enabled for columnar storage check",
+			zap.Error(err))
+		return dbterror.ErrTiFlashColumnarStorageCheckFailed.GenWithStackByArgs(keyspace)
+	}
+	failpoint.Inject("mockColumnarStorageEnabledValue", func(v failpoint.Value) {
+		if s, ok := v.(string); ok {
+			val = s
+		}
+	})
+	// Fail-closed: only explicit opt-in values (ON/1) are accepted.
+	// Cache entries such as "0", "OFF", empty, or any other unknown string
+	// are treated as not enabled (SET GLOBAL normalizes to ON/OFF).
+	if !variable.TiDBOptOn(val) {
+		logutil.DDLLogger().Warn("columnar storage gate rejected tidb_columnar_storage_enabled value",
+			zap.String("value", val),
+			zap.String("keyspace", keyspace))
+		return dbterror.ErrTiFlashColumnarStorageNotEnabled.GenWithStackByArgs(keyspace, val)
+	}
+	return nil
+}
+
+func tableHasColumnarIndex(tbInfo *model.TableInfo) bool {
+	for _, idx := range tbInfo.Indices {
+		if idx.IsColumnarIndex() {
+			return true
+		}
+	}
+	return false
+}
+
+func wrapColumnarStorageGateForColumnarIndex(err error) error {
+	if err == nil {
+		return nil
+	}
+	if dbterror.ErrTiFlashColumnarStorageNotEnabled.Equal(err) {
+		return dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("Columnar Storage is not enabled")
+	}
+	return err
+}
+
+// checkColumnarStorageEnabledForNewTable rejects persisting TiFlash replica
+// metadata on CREATE TABLE / CREATE TABLE LIKE when Columnar Storage is off.
+// CREATE TABLE with a columnar index is remapped to ErrUnsupportedAddColumnarIndex
+// because the user intent is adding the index, not SET TIFLASH REPLICA.
+func checkColumnarStorageEnabledForNewTable(ctx sessionctx.Context, tbInfo *model.TableInfo) error {
+	if tbInfo.TiFlashReplica == nil || tbInfo.TiFlashReplica.Count == 0 {
+		return nil
+	}
+	err := checkColumnarStorageEnabled(ctx)
+	if err == nil {
+		return nil
+	}
+	if tableHasColumnarIndex(tbInfo) {
+		return wrapColumnarStorageGateForColumnarIndex(err)
+	}
+	return err
 }
 
 // AlterTableAddStatistics would register extended statistics for a table.
@@ -4186,10 +4896,8 @@ func checkIndexLengthWithNewCharset(tblInfo *model.TableInfo, toCharset, toColla
 	return nil
 }
 
-// RenameIndex renames an index.
-// In TiDB, indexes are case-insensitive (so index 'a' and 'A" are considered the same index),
-// but index names are case-sensitive (we can rename index 'a' to 'A')
-func (e *executor) RenameIndex(ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
+// Index lookup is case-insensitive, but an index can be renamed from 'a' to 'A'.
+func (e *executor) renameIndex(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
 	is := e.infoCache.GetLatest()
 	schema, ok := is.SchemaByName(ident.Schema)
 	if !ok {
@@ -4229,7 +4937,7 @@ func (e *executor) RenameIndex(ctx sessionctx.Context, ident ast.Ident, spec *as
 			{IndexName: spec.ToKey},
 		},
 	}
-	err = e.doDDLJob2(ctx, job, args)
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
 }
 
@@ -4241,8 +4949,8 @@ var systemTables = map[string]struct{}{
 	"gc_delete_range_done": {},
 }
 
-func isUndroppableTable(schema, table string, tableInfo *model.TableInfo) bool {
-	if isReservedSchemaObjInNextGen(tableInfo.ID) {
+func isUndroppableTable(schema, table string) bool {
+	if isSystemTableInNextGen(schema, table) {
 		return true
 	}
 	if schema == mysql.WorkloadSchema {
@@ -4263,14 +4971,18 @@ const (
 	tableObject objectType = iota
 	viewObject
 	sequenceObject
+	materializedViewObject
+	materializedViewLogObject
+	materializedViewShadowObject
 )
 
-// dropTableObject provides common logic to DROP TABLE/VIEW/SEQUENCE.
+// dropTableObject provides common logic to drop table-like objects, views, and sequences.
 func (e *executor) dropTableObject(
 	ctx sessionctx.Context,
 	objects []*ast.TableName,
 	ifExists bool,
 	tableObjectType objectType,
+	allowMaterializedViewRelated bool,
 ) error {
 	var (
 		notExistTables []string
@@ -4285,18 +4997,31 @@ func (e *executor) dropTableObject(
 		fkCheck      bool
 	)
 	switch tableObjectType {
-	case tableObject:
+	case tableObject, materializedViewObject, materializedViewLogObject, materializedViewShadowObject:
 		dropExistErr = infoschema.ErrTableDropExists
-		jobType = model.ActionDropTable
 		objectIdents = make([]ast.Ident, len(objects))
-		fkCheck = ctx.GetSessionVars().ForeignKeyChecks
 		for i, tn := range objects {
 			objectIdents[i] = ast.Ident{Schema: tn.Schema, Name: tn.Name}
 		}
-		for _, tn := range objects {
-			if referredFK := checkTableHasForeignKeyReferred(is, tn.Schema.L, tn.Name.L, objectIdents, fkCheck); referredFK != nil {
-				return errors.Trace(dbterror.ErrForeignKeyCannotDropParent.GenWithStackByArgs(tn.Name, referredFK.ChildFKName, referredFK.ChildTable))
+		if tableObjectType == tableObject {
+			jobType = model.ActionDropTable
+			fkCheck = ctx.GetSessionVars().ForeignKeyChecks
+			for _, tn := range objects {
+				if referredFK := checkTableHasForeignKeyReferred(is, tn.Schema.L, tn.Name.L, objectIdents, fkCheck); referredFK != nil {
+					return errors.Trace(dbterror.ErrForeignKeyCannotDropParent.GenWithStackByArgs(tn.Name, referredFK.ChildFKName, referredFK.ChildTable))
+				}
 			}
+			if fkCheck {
+				objects = orderDropTableObjectsByForeignKey(is, objects)
+			}
+		}
+		switch tableObjectType {
+		case materializedViewObject:
+			jobType = model.ActionDropMaterializedView
+		case materializedViewLogObject:
+			jobType = model.ActionDropMaterializedViewLog
+		case materializedViewShadowObject:
+			jobType = model.ActionDropMaterializedViewShadow
 		}
 	case viewObject:
 		dropExistErr = infoschema.ErrTableDropExists
@@ -4329,14 +5054,23 @@ func (e *executor) dropTableObject(
 
 		// Protect important system table from been dropped by a mistake.
 		// I can hardly find a case that a user really need to do this.
-		if isUndroppableTable(tn.Schema.L, tn.Name.L, tableInfo.Meta()) {
+		if isUndroppableTable(tn.Schema.L, tn.Name.L) {
 			return dbterror.ErrForbiddenDDL.FastGenByArgs(fmt.Sprintf("Drop tidb system table '%s.%s'", tn.Schema.L, tn.Name.L))
 		}
 		switch tableObjectType {
-		case tableObject:
+		case tableObject, materializedViewObject, materializedViewLogObject, materializedViewShadowObject:
 			if !tableInfo.Meta().IsBaseTable() {
 				notExistTables = append(notExistTables, fullti.String())
 				continue
+			}
+			if tableObjectType == materializedViewShadowObject && tableInfo.Meta().MaterializedViewShadow == nil {
+				return dbterror.ErrWrongObject.GenWithStackByArgs(fullti.Schema, fullti.Name, "MATERIALIZED VIEW SHADOW TABLE")
+			}
+			if tableObjectType == tableObject && !allowMaterializedViewRelated {
+				if err := checkTableMaterializedViewConstraints(ctx.GetSessionVars(), tableInfo.Meta(), "DROP TABLE"); err != nil {
+					return errors.Trace(err)
+				}
+				failpoint.InjectCall("afterCheckDropTableMaterializedViewConstraints", tableInfo.Meta().ID)
 			}
 
 			tempTableType := tableInfo.Meta().TempTableType
@@ -4365,20 +5099,27 @@ func (e *executor) dropTableObject(
 			}
 		}
 
+		involvingSchemas, err := buildDropTableInvolvingSchemaInfo(e.ctx, is, schema.Name.L, tableInfo.Meta())
+		if err != nil {
+			return errors.Trace(err)
+		}
 		job := &model.Job{
-			Version:        model.GetJobVerInUse(),
-			SchemaID:       schema.ID,
-			TableID:        tableInfo.Meta().ID,
-			SchemaName:     schema.Name.L,
-			SchemaState:    schema.State,
-			TableName:      tableInfo.Meta().Name.L,
-			Type:           jobType,
-			BinlogInfo:     &model.HistoryInfo{},
-			CDCWriteSource: ctx.GetSessionVars().CDCWriteSource,
-			SQLMode:        ctx.GetSessionVars().SQLMode,
+			Version:             model.GetJobVerInUse(),
+			SchemaID:            schema.ID,
+			TableID:             tableInfo.Meta().ID,
+			SchemaName:          schema.Name.L,
+			SchemaState:         schema.State,
+			TableName:           tableInfo.Meta().Name.L,
+			Type:                jobType,
+			BinlogInfo:          &model.HistoryInfo{},
+			InvolvingSchemaInfo: involvingSchemas,
+			CDCWriteSource:      ctx.GetSessionVars().CDCWriteSource,
+			SQLMode:             ctx.GetSessionVars().SQLMode,
 		}
 		args := &model.DropTableArgs{
-			Identifiers: objectIdents,
+			// The owner may ignore a self-reference, but it must not assume that
+			// later objects in this statement have already been dropped.
+			Identifiers: []ast.Ident{fullti},
 			FKCheck:     fkCheck,
 		}
 
@@ -4389,9 +5130,10 @@ func (e *executor) dropTableObject(
 		} else if err != nil {
 			return errors.Trace(err)
 		}
+		failpoint.InjectCall("afterDropTableObject", tableInfo.Meta().Name.L)
 
 		// unlock table after drop
-		if tableObjectType != tableObject {
+		if tableObjectType == viewObject || tableObjectType == sequenceObject {
 			continue
 		}
 		if !config.TableLockEnabled() {
@@ -4411,6 +5153,130 @@ func (e *executor) dropTableObject(
 		}
 	}
 	return nil
+}
+
+// orderDropTableObjectsByForeignKey orders children before their referenced
+// parents. Each table is dropped by an independent DDL job, so this prevents a
+// referring child from being renamed between an earlier parent job and its own
+// later job. Cycles retain their input order and are rejected by the owner-side
+// foreign-key check unless foreign_key_checks is disabled.
+func orderDropTableObjectsByForeignKey(is infoschema.InfoSchema, objects []*ast.TableName) []*ast.TableName {
+	objectIndex := make(map[schemaAndTable]int, len(objects))
+	for i, object := range objects {
+		objectIndex[schemaAndTable{schema: object.Schema.L, table: object.Name.L}] = i
+	}
+
+	children := make([][]int, len(objects))
+	indegree := make([]int, len(objects))
+	edges := make(map[[2]int]struct{})
+	for childIdx, child := range objects {
+		childTable, err := is.TableByName(context.Background(), child.Schema, child.Name)
+		if err != nil {
+			continue
+		}
+		for _, fk := range childTable.Meta().ForeignKeys {
+			if fk.Version < model.FKVersion1 {
+				continue
+			}
+			parentSchema := fk.RefSchema.L
+			if parentSchema == "" {
+				parentSchema = child.Schema.L
+			}
+			parentIdx, ok := objectIndex[schemaAndTable{schema: parentSchema, table: fk.RefTable.L}]
+			if !ok || childIdx == parentIdx {
+				continue
+			}
+			edge := [2]int{childIdx, parentIdx}
+			if _, ok := edges[edge]; ok {
+				continue
+			}
+			edges[edge] = struct{}{}
+			children[childIdx] = append(children[childIdx], parentIdx)
+			indegree[parentIdx]++
+		}
+	}
+
+	ordered := make([]*ast.TableName, 0, len(objects))
+	processed := make([]bool, len(objects))
+	for len(ordered) < len(objects) {
+		selected := -1
+		for i := range objects {
+			if !processed[i] && indegree[i] == 0 {
+				selected = i
+				break
+			}
+		}
+		if selected < 0 {
+			for i, object := range objects {
+				if !processed[i] {
+					ordered = append(ordered, object)
+				}
+			}
+			break
+		}
+		processed[selected] = true
+		ordered = append(ordered, objects[selected])
+		for _, parentIdx := range children[selected] {
+			indegree[parentIdx]--
+		}
+	}
+	return ordered
+}
+
+func buildDropTableInvolvingSchemaInfo(
+	ctx context.Context,
+	is infoschema.InfoSchema,
+	schemaName string,
+	tableInfo *model.TableInfo,
+) ([]model.InvolvingSchemaInfo, error) {
+	involvingSchemas := []model.InvolvingSchemaInfo{{
+		Database: schemaName,
+		Table:    tableInfo.Name.L,
+	}}
+	if tableInfo.MaterializedViewLog != nil {
+		if baseTbl, ok := is.TableByID(ctx, tableInfo.MaterializedViewLog.BaseTableID); ok {
+			involvingSchemas = append(involvingSchemas, model.InvolvingSchemaInfo{
+				Database: schemaName,
+				Table:    baseTbl.Meta().Name.L,
+			})
+		}
+	}
+	if tableInfo.MaterializedView != nil {
+		for _, baseTableID := range tableInfo.MaterializedView.BaseTableIDs {
+			baseTbl, ok := is.TableByID(ctx, baseTableID)
+			if !ok {
+				continue
+			}
+			involvingSchemas = append(involvingSchemas, model.InvolvingSchemaInfo{
+				Database: schemaName,
+				Table:    baseTbl.Meta().Name.L,
+			})
+
+			baseMViewInfo := baseTbl.Meta().MaterializedViewBase
+			if baseMViewInfo == nil || baseMViewInfo.MLogID == 0 {
+				continue
+			}
+			mlogTbl, ok := is.TableByID(ctx, baseMViewInfo.MLogID)
+			if !ok {
+				return nil, infoschema.ErrTableNotExists.GenWithStackByArgs(
+					schemaName, fmt.Sprintf("(Table ID %d)", baseMViewInfo.MLogID),
+				)
+			}
+			mlogInfo := mlogTbl.Meta().MaterializedViewLog
+			if mlogInfo == nil || mlogInfo.BaseTableID != baseTableID {
+				return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs(
+					"drop materialized view: invalid materialized view log metadata",
+				)
+			}
+			if hasMaterializedViewID(mlogInfo.DependentMViewIDs, tableInfo.ID) {
+				involvingSchemas = append(involvingSchemas, model.InvolvingSchemaInfo{
+					Database: schemaName,
+					Table:    mlogTbl.Meta().Name.L,
+				})
+			}
+		}
+	}
+	return involvingSchemas, nil
 }
 
 // adminCheckTableBeforeDrop runs `admin check table` for the table to be dropped.
@@ -4458,12 +5324,31 @@ func adminCheckTableBeforeDrop(sessPool *sess.Pool, fullti ast.Ident) error {
 
 // DropTable will proceed even if some table in the list does not exists.
 func (e *executor) DropTable(ctx sessionctx.Context, stmt *ast.DropTableStmt) (err error) {
-	return e.dropTableObject(ctx, stmt.Tables, stmt.IfExists, tableObject)
+	return e.dropTableObject(ctx, stmt.Tables, stmt.IfExists, tableObject, false)
 }
 
 // DropView will proceed even if some view in the list does not exists.
 func (e *executor) DropView(ctx sessionctx.Context, stmt *ast.DropTableStmt) (err error) {
-	return e.dropTableObject(ctx, stmt.Tables, stmt.IfExists, viewObject)
+	return e.dropTableObject(ctx, stmt.Tables, stmt.IfExists, viewObject, false)
+}
+
+func checkTableMaterializedViewConstraints(sv *variable.SessionVars, tblInfo *model.TableInfo, op string) error {
+	if tblInfo.MaterializedViewLog != nil {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(fmt.Sprintf("%s on materialized view log table", op))
+	}
+	if tblInfo.MaterializedView != nil {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(fmt.Sprintf("%s on materialized view table", op))
+	}
+	if err := checkProtectedMaterializedViewShadowConstraint(sv, tblInfo, op); err != nil {
+		return err
+	}
+	if tblInfo.MaterializedViewBase != nil && len(tblInfo.MaterializedViewBase.MViewIDs) > 0 {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(fmt.Sprintf("%s on base table with materialized view dependencies", op))
+	}
+	if tblInfo.MaterializedViewBase != nil && tblInfo.MaterializedViewBase.MLogID != 0 {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(fmt.Sprintf("%s on base table with materialized view log", op))
+	}
+	return nil
 }
 
 func (e *executor) TruncateTable(ctx sessionctx.Context, ti ast.Ident) error {
@@ -4475,10 +5360,14 @@ func (e *executor) TruncateTable(ctx sessionctx.Context, ti ast.Ident) error {
 	if tblInfo.IsView() || tblInfo.IsSequence() {
 		return infoschema.ErrTableNotExists.GenWithStackByArgs(schema.Name.O, tblInfo.Name.O)
 	}
+	if err := checkTableMaterializedViewConstraints(ctx.GetSessionVars(), tblInfo, "TRUNCATE TABLE"); err != nil {
+		return errors.Trace(err)
+	}
+	failpoint.InjectCall("afterCheckTruncateTableMaterializedViewConstraints", tblInfo.ID)
 	if tblInfo.TableCacheStatusType != model.TableCacheStatusDisable {
 		return dbterror.ErrOptOnCacheTable.GenWithStackByArgs("Truncate Table")
 	}
-	if isReservedSchemaObjInNextGen(tblInfo.ID) {
+	if isSystemTableInNextGen(schema.Name.L, tblInfo.Name.L) {
 		return dbterror.ErrForbiddenDDL.FastGenByArgs(fmt.Sprintf("Truncate system table '%s.%s'", schema.Name.L, tblInfo.Name.L))
 	}
 	fkCheck := ctx.GetSessionVars().ForeignKeyChecks
@@ -4554,13 +5443,16 @@ func (e *executor) renameTable(ctx sessionctx.Context, oldIdent, newIdent ast.Id
 	}
 
 	if tbl, ok := is.TableByID(e.ctx, tableID); ok {
+		if err := checkTableMaterializedViewConstraints(ctx.GetSessionVars(), tbl.Meta(), "RENAME TABLE"); err != nil {
+			return errors.Trace(err)
+		}
 		if tbl.Meta().TableCacheStatusType != model.TableCacheStatusDisable {
 			return errors.Trace(dbterror.ErrOptOnCacheTable.GenWithStackByArgs("Rename Table"))
 		}
 		if err = dbutil.CheckTableModeIsNormal(tbl.Meta().Name, tbl.Meta().Mode); err != nil {
 			return err
 		}
-		if isReservedSchemaObjInNextGen(tbl.Meta().ID) {
+		if isSystemTableInNextGen(schemas[0].Name.L, tbl.Meta().Name.L) {
 			return dbterror.ErrForbiddenDDL.FastGenByArgs(fmt.Sprintf("Rename system table '%s.%s'", schemas[0].Name.L, oldIdent.Name.L))
 		}
 	}
@@ -4607,13 +5499,18 @@ func (e *executor) renameTables(ctx sessionctx.Context, oldIdents, newIdents []a
 		}
 
 		if t, ok := is.TableByID(e.ctx, tableID); ok {
+			if err := checkTableMaterializedViewConstraints(ctx.GetSessionVars(), t.Meta(), "RENAME TABLE"); err != nil {
+				return errors.Trace(err)
+			}
 			if t.Meta().TableCacheStatusType != model.TableCacheStatusDisable {
 				return errors.Trace(dbterror.ErrOptOnCacheTable.GenWithStackByArgs("Rename Tables"))
 			}
 			if err = dbutil.CheckTableModeIsNormal(t.Meta().Name, t.Meta().Mode); err != nil {
 				return err
 			}
-			if isReservedSchemaObjInNextGen(t.Meta().ID) {
+			// Classify this pair by its source name. TableByID returns the pre-statement
+			// snapshot, so an earlier pair can pair schemas[0] with a different table name.
+			if isSystemTableInNextGen(schemas[0].Name.L, oldIdents[i].Name.L) {
 				return dbterror.ErrForbiddenDDL.FastGenByArgs(fmt.Sprintf("Rename system table '%s.%s'", schemas[0].Name.L, oldIdents[i].Name.L))
 			}
 		}
@@ -4793,8 +5690,11 @@ func checkCreateGlobalIndex(ec errctx.Context, tblInfo *model.TableInfo, indexNa
 	return nil
 }
 
-func (e *executor) CreatePrimaryKey(ctx sessionctx.Context, ti ast.Ident, indexName ast.CIStr,
+func (e *executor) createPrimaryKey(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ti ast.Ident, indexName ast.CIStr,
 	indexPartSpecifications []*ast.IndexPartSpecification, indexOption *ast.IndexOption) error {
+	if indexOption != nil && indexOption.Condition != nil {
+		return dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs("create an primary key with partial index is not supported")
+	}
 	if indexOption != nil && indexOption.PrimaryKeyTp == ast.PrimaryKeyTypeClustered {
 		return dbterror.ErrUnsupportedModifyPrimaryKey.GenWithStack("Adding clustered primary key is not supported. " +
 			"Please consider adding NONCLUSTERED primary key instead")
@@ -4802,6 +5702,9 @@ func (e *executor) CreatePrimaryKey(ctx sessionctx.Context, ti ast.Ident, indexN
 	schema, t, err := e.getSchemaAndTableByIdent(ti)
 	if err != nil {
 		return errors.Trace(err)
+	}
+	if err := CheckIndexOperationMaterializedViewConstraints(ctx.GetSessionVars(), t.Meta(), "ALTER TABLE ADD PRIMARY KEY", true); err != nil {
+		return err
 	}
 
 	if err = checkTooLongIndex(indexName); err != nil {
@@ -4823,7 +5726,7 @@ func (e *executor) CreatePrimaryKey(ctx sessionctx.Context, ti ast.Ident, indexN
 		}
 	}
 
-	tblInfo := t.Meta()
+	tblInfo := bctx.validationTable(t.Meta())
 	// Check before the job is put to the queue.
 	// This check is redundant, but useful. If DDL check fail before the job is put
 	// to job queue, the fail path logic is particularly fast.
@@ -4838,6 +5741,14 @@ func (e *executor) CreatePrimaryKey(ctx sessionctx.Context, ti ast.Ident, indexN
 		return err
 	}
 
+	// The owner's NULL-to-NOT-NULL conversion requires a public column.
+	for _, part := range indexColumns {
+		col := tblInfo.Columns[part.Offset]
+		if col.ID < 0 && !mysql.HasNotNullFlag(col.GetFlag()) {
+			return dbterror.ErrPrimaryCantHaveNull
+		}
+	}
+
 	if err = checkCreateGlobalIndex(ctx.GetSessionVars().StmtCtx.ErrCtx(), tblInfo, "PRIMARY", indexColumns, true, indexOption != nil && indexOption.Global); err != nil {
 		return err
 	}
@@ -4850,7 +5761,7 @@ func (e *executor) CreatePrimaryKey(ctx sessionctx.Context, ti ast.Ident, indexN
 		}
 	}
 
-	splitOpt, err := buildIndexPresplitOpt(indexOption)
+	splitOpt, autoPreSplit, err := buildIndexPreSplitOpt(indexOption)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -4880,6 +5791,7 @@ func (e *executor) CreatePrimaryKey(ctx sessionctx.Context, ti ast.Ident, indexN
 			SQLMode:                 sqlMode,
 			Global:                  false,
 			IsPK:                    true,
+			AutoPreSplit:            autoPreSplit,
 			SplitOpt:                splitOpt,
 		}},
 		OpType: model.OpAddIndex,
@@ -4890,7 +5802,7 @@ func (e *executor) CreatePrimaryKey(ctx sessionctx.Context, ti ast.Ident, indexN
 		return err
 	}
 
-	err = e.doDDLJob2(ctx, job, args)
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
 }
 
@@ -4959,13 +5871,18 @@ func checkTableTypeForColumnarIndex(tblInfo *model.TableInfo) error {
 }
 
 func (e *executor) createColumnarIndex(ctx sessionctx.Context, ti ast.Ident, indexName ast.CIStr,
-	indexPartSpecifications []*ast.IndexPartSpecification, indexOption *ast.IndexOption, ifNotExists bool) error {
+	indexPartSpecifications []*ast.IndexPartSpecification,
+	fullTextIndexPartSpecifications []*ast.FullTextIndexPartSpecification,
+	indexOption *ast.IndexOption, ifNotExists bool) error {
 	schema, t, err := e.getSchemaAndTableByIdent(ti)
 	if err != nil {
 		return errors.Trace(err)
 	}
 
 	tblInfo := t.Meta()
+	if err := CheckIndexOperationMaterializedViewConstraints(ctx.GetSessionVars(), tblInfo, "CREATE INDEX", false); err != nil {
+		return errors.Trace(err)
+	}
 
 	var columnarIndexType model.ColumnarIndexType
 	switch indexOption.Tp {
@@ -4978,20 +5895,21 @@ func (e *executor) createColumnarIndex(ctx sessionctx.Context, ti ast.Ident, ind
 	default:
 		return dbterror.ErrUnsupportedIndexType.GenWithStackByArgs(indexOption.Tp)
 	}
-	if columnarIndexType == model.ColumnarIndexTypeFulltext {
-		if err := checkFullTextSupportedInStarter(); err != nil {
-			return errors.Trace(err)
-		}
-	}
-
 	if err := checkTableTypeForColumnarIndex(tblInfo); err != nil {
 		return errors.Trace(err)
+	}
+	if err := checkColumnarStorageEnabled(ctx); err != nil {
+		return wrapColumnarStorageGateForColumnarIndex(err)
 	}
 
 	metaBuildCtx := NewMetaBuildContextWithSctx(ctx)
 	indexName, _, err = checkIndexNameAndColumns(metaBuildCtx, t, indexName, indexPartSpecifications, columnarIndexType, ifNotExists)
 	if err != nil {
 		return errors.Trace(err)
+	}
+	if indexName.L == "" {
+		// IF NOT EXISTS found the index, so there is nothing to add.
+		return nil
 	}
 
 	// Do some checks here to fast fail the DDL job.
@@ -5006,7 +5924,7 @@ func (e *executor) createColumnarIndex(ctx sessionctx.Context, ti ast.Ident, ind
 			return errors.Trace(err)
 		}
 	case model.ColumnarIndexTypeFulltext:
-		if _, err = buildFullTextInfoWithCheck(indexPartSpecifications, indexOption, tblInfo); err != nil {
+		if _, err = buildFullTextInfoWithCheck(fullTextIndexPartSpecifications, indexPartSpecifications, indexOption, tblInfo); err != nil {
 			return errors.Trace(err)
 		}
 	}
@@ -5030,20 +5948,29 @@ func (e *executor) createColumnarIndex(ctx sessionctx.Context, ti ast.Ident, ind
 
 	job := buildAddIndexJobWithoutTypeAndArgs(ctx, schema, t)
 	job.Version = model.GetJobVerInUse()
+	// JobVersion1 args can carry only one index part and no column-level parsers
+	// (see model.IndexArg.getArgsV1), which would silently truncate a multi-column
+	// or column-level-parser FULLTEXT job. FULLTEXT requires Starter/NextGen, where
+	// the job version is always JobVersion2, so this is not reachable today; reject
+	// such statements if FULLTEXT is ever enabled in classic mode.
 	job.Type = model.ActionAddColumnarIndex
 	// indexPartSpecifications[0].Expr can not be unmarshaled, so we set it to nil.
 	indexPartSpecifications[0].Expr = nil
+	if columnarIndexType == model.ColumnarIndexTypeFulltext {
+		indexOption.FillLegacyFullTextParserName()
+	}
 
 	// TODO: support CDCWriteSource
 
 	args := &model.ModifyIndexArgs{
 		IndexArgs: []*model.IndexArg{{
-			IndexName:               indexName,
-			IndexPartSpecifications: indexPartSpecifications,
-			IndexOption:             indexOption,
-			FuncExpr:                funcExpr,
-			IsColumnar:              true,
-			ColumnarIndexType:       columnarIndexType,
+			IndexName:                       indexName,
+			IndexPartSpecifications:         indexPartSpecifications,
+			FullTextIndexPartSpecifications: fullTextIndexPartSpecifications,
+			IndexOption:                     indexOption,
+			FuncExpr:                        funcExpr,
+			IsColumnar:                      true,
+			ColumnarIndexType:               columnarIndexType,
 		}},
 		OpType: model.OpAddIndex,
 	}
@@ -5076,44 +6003,56 @@ func buildAddIndexJobWithoutTypeAndArgs(ctx sessionctx.Context, schema *model.DB
 
 func (e *executor) CreateIndex(ctx sessionctx.Context, stmt *ast.CreateIndexStmt) error {
 	ident := ast.Ident{Schema: stmt.Table.Schema, Name: stmt.Table.Name}
-	return e.createIndex(ctx, ident, stmt.KeyType, ast.NewCIStr(stmt.IndexName),
-		stmt.IndexPartSpecifications, stmt.IndexOption, stmt.IfNotExists)
+	return e.createIndex(nil, ctx, ident, stmt.KeyType, ast.NewCIStr(stmt.IndexName),
+		stmt.IndexPartSpecifications, stmt.FullTextIndexPartSpecifications, stmt.IndexOption, stmt.IfNotExists)
 }
 
 // addHypoIndexIntoCtx adds this index as a hypo-index into this ctx.
-func (*executor) addHypoIndexIntoCtx(ctx sessionctx.Context, schemaName, tableName ast.CIStr, indexInfo *model.IndexInfo) error {
+func (*executor) addHypoIndexIntoCtx(ctx sessionctx.Context, schemaName, tableName ast.CIStr, indexInfo *model.IndexInfo, hiddenCols []*model.ColumnInfo) error {
 	sctx := ctx.GetSessionVars()
 	indexName := indexInfo.Name
 
 	if sctx.HypoIndexes == nil {
-		sctx.HypoIndexes = make(map[string]map[string]map[string]*model.IndexInfo)
+		sctx.HypoIndexes = make(map[string]map[string]map[string]*model.HypoIndexInfo)
 	}
 	if sctx.HypoIndexes[schemaName.L] == nil {
-		sctx.HypoIndexes[schemaName.L] = make(map[string]map[string]*model.IndexInfo)
+		sctx.HypoIndexes[schemaName.L] = make(map[string]map[string]*model.HypoIndexInfo)
 	}
 	if sctx.HypoIndexes[schemaName.L][tableName.L] == nil {
-		sctx.HypoIndexes[schemaName.L][tableName.L] = make(map[string]*model.IndexInfo)
+		sctx.HypoIndexes[schemaName.L][tableName.L] = make(map[string]*model.HypoIndexInfo)
 	}
 	if _, exist := sctx.HypoIndexes[schemaName.L][tableName.L][indexName.L]; exist {
 		return errors.Trace(errors.Errorf("conflict hypo index name %s", indexName.L))
 	}
 
-	sctx.HypoIndexes[schemaName.L][tableName.L][indexName.L] = indexInfo
+	sctx.HypoIndexes[schemaName.L][tableName.L][indexName.L] = &model.HypoIndexInfo{
+		IndexInfo:     indexInfo,
+		HiddenColumns: hiddenCols,
+	}
 	return nil
 }
 
-func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast.IndexKeyType, indexName ast.CIStr,
-	indexPartSpecifications []*ast.IndexPartSpecification, indexOption *ast.IndexOption, ifNotExists bool) error {
+func (e *executor) createIndex(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ti ast.Ident, keyType ast.IndexKeyType, indexName ast.CIStr,
+	indexPartSpecifications []*ast.IndexPartSpecification,
+	fullTextIndexPartSpecifications []*ast.FullTextIndexPartSpecification,
+	indexOption *ast.IndexOption, ifNotExists bool) error {
 	// not support Spatial and FullText index
 	switch keyType {
 	case ast.IndexKeyTypeSpatial:
 		return dbterror.ErrUnsupportedIndexType.GenWithStack("SPATIAL index is not supported")
 	case ast.IndexKeyTypeColumnar:
-		return e.createColumnarIndex(ctx, ti, indexName, indexPartSpecifications, indexOption, ifNotExists)
+		return e.createColumnarIndex(ctx, ti, indexName, indexPartSpecifications, fullTextIndexPartSpecifications, indexOption, ifNotExists)
 	}
 	unique := keyType == ast.IndexKeyTypeUnique
 	schema, t, err := e.getSchemaAndTableByIdent(ti)
 	if err != nil {
+		return errors.Trace(err)
+	}
+	op := "CREATE INDEX"
+	if unique {
+		op = "CREATE UNIQUE INDEX"
+	}
+	if err := CheckIndexOperationMaterializedViewConstraints(ctx.GetSessionVars(), t.Meta(), op, unique); err != nil {
 		return errors.Trace(err)
 	}
 
@@ -5130,8 +6069,14 @@ func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast
 		// It means that there is already an index exists with same name
 		return nil
 	}
+	isHypo := indexOption != nil && indexOption.Tp == ast.IndexTypeHypo
+	if !isHypo {
+		if err := checkMaterializedViewIndexWritableColumnConstraints(t.Meta(), hiddenCols); err != nil {
+			return errors.Trace(err)
+		}
+	}
 
-	tblInfo := t.Meta()
+	tblInfo := bctx.validationTable(t.Meta())
 	finalColumns := make([]*model.ColumnInfo, len(tblInfo.Columns), len(tblInfo.Columns)+len(hiddenCols))
 	copy(finalColumns, tblInfo.Columns)
 	finalColumns = append(finalColumns, hiddenCols...)
@@ -5158,16 +6103,26 @@ func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast
 		}
 	}
 
-	if indexOption != nil && indexOption.Tp == ast.IndexTypeHypo { // for hypo-index
-		indexInfo, err := BuildIndexInfo(metaBuildCtx, tblInfo, indexName, false, unique, model.ColumnarIndexTypeNA,
-			indexPartSpecifications, indexOption, model.StatePublic)
+	if isHypo { // for hypo-index
+		hypoTblInfo := tblInfo
+		if len(hiddenCols) > 0 {
+			hypoTblInfo = tblInfo.Clone()
+			hypoTblInfo.Columns = finalColumns
+			for i, col := range hiddenCols {
+				col.ID = tblInfo.MaxColumnID + int64(i) + 1
+				col.Offset = len(tblInfo.Columns) + i
+				col.State = model.StatePublic
+			}
+		}
+		indexInfo, err := BuildIndexInfo(metaBuildCtx, hypoTblInfo, indexName, false, unique, model.ColumnarIndexTypeNA,
+			indexPartSpecifications, nil, indexOption, model.StatePublic)
 		if err != nil {
 			return err
 		}
-		return e.addHypoIndexIntoCtx(ctx, ti.Schema, ti.Name, indexInfo)
+		return e.addHypoIndexIntoCtx(ctx, ti.Schema, ti.Name, indexInfo, hiddenCols)
 	}
 
-	splitOpt, err := buildIndexPresplitOpt(indexOption)
+	splitOpt, autoPreSplit, err := buildIndexPreSplitOpt(indexOption)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -5182,6 +6137,7 @@ func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast
 	job.CDCWriteSource = ctx.GetSessionVars().CDCWriteSource
 	job.AddSystemVars(vardef.TiDBEnableDDLAnalyze, getEnableDDLAnalyze(ctx))
 	job.AddSystemVars(vardef.TiDBAnalyzeVersion, getAnalyzeVersion(ctx))
+	job.AddSystemVars(vardef.TiDBDistSQLScanConcurrency, strconv.Itoa(ctx.GetSessionVars().DistSQLScanConcurrency()))
 
 	err = initJobReorgMetaFromVariables(e.ctx, job, t, ctx)
 	if err != nil {
@@ -5202,10 +6158,11 @@ func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast
 		IndexArgs: []*model.IndexArg{{
 			Unique:                  unique,
 			IndexName:               indexName,
-			IndexPartSpecifications: indexPartSpecifications,
+			IndexPartSpecifications: bctx.resolvePreRenameIndexParts(indexPartSpecifications),
 			IndexOption:             indexOption,
 			HiddenCols:              hiddenCols,
 			Global:                  global,
+			AutoPreSplit:            autoPreSplit,
 			SplitOpt:                splitOpt,
 			ConditionString:         conditionString,
 		}},
@@ -5216,7 +6173,7 @@ func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast
 	// If other indexes already have region split policy, warn user to set policy for new index
 	checkAndWarnMissingRegionSplitPolicy(ctx, tblInfo, indexName)
 
-	err = e.doDDLJob2(ctx, job, args)
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	// key exists, but if_not_exists flags is true, so we ignore this error.
 	if dbterror.ErrDupKeyName.Equal(err) && ifNotExists {
 		ctx.GetSessionVars().StmtCtx.AppendNote(err)
@@ -5225,13 +6182,13 @@ func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast
 	return errors.Trace(err)
 }
 
-func buildIndexPresplitOpt(indexOpt *ast.IndexOption) (*model.IndexArgSplitOpt, error) {
+func buildIndexPreSplitOpt(indexOpt *ast.IndexOption) (*model.IndexArgSplitOpt, bool, error) {
 	if indexOpt == nil {
-		return nil, nil
+		return nil, false, nil
 	}
 	opt := indexOpt.SplitOpt
 	if opt == nil {
-		return nil, nil
+		return nil, indexOpt.AutoPreSplit, nil
 	}
 	if len(opt.ValueLists) > 0 {
 		valLists := make([][]string, 0, len(opt.ValueLists))
@@ -5242,7 +6199,7 @@ func buildIndexPresplitOpt(indexOpt *ast.IndexOption) (*model.IndexArgSplitOpt, 
 				rCtx := format.NewRestoreCtx(format.DefaultRestoreFlags, &sb)
 				err := exp.Restore(rCtx)
 				if err != nil {
-					return nil, errors.Trace(err)
+					return nil, false, errors.Trace(err)
 				}
 				values = append(values, sb.String())
 			}
@@ -5251,7 +6208,7 @@ func buildIndexPresplitOpt(indexOpt *ast.IndexOption) (*model.IndexArgSplitOpt, 
 		return &model.IndexArgSplitOpt{
 			Num:        opt.Num,
 			ValueLists: valLists,
-		}, nil
+		}, false, nil
 	}
 
 	lowers := make([]string, 0, len(opt.Lower))
@@ -5260,7 +6217,7 @@ func buildIndexPresplitOpt(indexOpt *ast.IndexOption) (*model.IndexArgSplitOpt, 
 		rCtx := format.NewRestoreCtx(format.DefaultRestoreFlags, &sb)
 		err := expL.Restore(rCtx)
 		if err != nil {
-			return nil, errors.Trace(err)
+			return nil, false, errors.Trace(err)
 		}
 		lowers = append(lowers, sb.String())
 	}
@@ -5270,21 +6227,21 @@ func buildIndexPresplitOpt(indexOpt *ast.IndexOption) (*model.IndexArgSplitOpt, 
 		rCtx := format.NewRestoreCtx(format.DefaultRestoreFlags, &sb)
 		err := expU.Restore(rCtx)
 		if err != nil {
-			return nil, errors.Trace(err)
+			return nil, false, errors.Trace(err)
 		}
 		uppers = append(uppers, sb.String())
 	}
 	maxSplitRegionNum := int64(config.GetGlobalConfig().SplitRegionMaxNum)
 	if opt.Num > maxSplitRegionNum {
-		return nil, errors.Errorf("Split index region num exceeded the limit %v", maxSplitRegionNum)
+		return nil, false, errors.Errorf("Split index region num exceeded the limit %v", maxSplitRegionNum)
 	} else if opt.Num < 1 {
-		return nil, errors.Errorf("Split index region num should be greater than 0")
+		return nil, false, errors.Errorf("Split index region num should be greater than 0")
 	}
 	return &model.IndexArgSplitOpt{
 		Lower: lowers,
 		Upper: uppers,
 		Num:   opt.Num,
-	}, nil
+	}, false, nil
 }
 
 // LastReorgMetaFastReorgDisabled is used for test.
@@ -5386,7 +6343,7 @@ func buildFKInfo(fkName ast.CIStr, keys []*ast.IndexPartSpecification, refer *as
 	return fkInfo, nil
 }
 
-func (e *executor) CreateForeignKey(ctx sessionctx.Context, ti ast.Ident, fkName ast.CIStr, keys []*ast.IndexPartSpecification, refer *ast.ReferenceDef) error {
+func (e *executor) createForeignKey(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ti ast.Ident, fkName ast.CIStr, keys []*ast.IndexPartSpecification, refer *ast.ReferenceDef) error {
 	is := e.infoCache.GetLatest()
 	schema, ok := is.SchemaByName(ti.Schema)
 	if !ok {
@@ -5417,10 +6374,12 @@ func (e *executor) CreateForeignKey(ctx sessionctx.Context, ti ast.Ident, fkName
 	if err != nil {
 		return err
 	}
+	var localPlanner *multiSchemaPlanner
 	if model.FindIndexByColumnsForForeignKey(t.Meta(), t.Meta().Indices, fkInfo.Cols...) == nil {
-		// Need to auto create index for fk cols
-		if ctx.GetSessionVars().StmtCtx.MultiSchemaInfo == nil {
-			ctx.GetSessionVars().StmtCtx.MultiSchemaInfo = model.NewMultiSchemaInfo()
+		// A standalone foreign key and its supporting index must commit together.
+		if bctx == nil {
+			localPlanner = newMultiSchemaPlanner(t.Meta())
+			bctx = newMultiSchemaBuildCtx(localPlanner)
 		}
 		indexPartSpecifications := make([]*ast.IndexPartSpecification, 0, len(fkInfo.Cols))
 		for _, col := range fkInfo.Cols {
@@ -5430,7 +6389,7 @@ func (e *executor) CreateForeignKey(ctx sessionctx.Context, ti ast.Ident, fkName
 			})
 		}
 		indexOption := &ast.IndexOption{}
-		err = e.createIndex(ctx, ti, ast.IndexKeyTypeNone, fkInfo.Name, indexPartSpecifications, indexOption, false)
+		err = e.createIndex(bctx, ctx, ti, ast.IndexKeyTypeNone, fkInfo.Name, indexPartSpecifications, nil, indexOption, false)
 		if err != nil {
 			return err
 		}
@@ -5463,11 +6422,14 @@ func (e *executor) CreateForeignKey(ctx sessionctx.Context, ti ast.Ident, fkName
 		FkInfo:  fkInfo,
 		FkCheck: fkCheck,
 	}
-	err = e.doDDLJob2(ctx, job, args)
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
+	if err == nil && localPlanner != nil {
+		return e.submitMultiSchemaChange(ctx, ti, bctx.info, localPlanner)
+	}
 	return errors.Trace(err)
 }
 
-func (e *executor) DropForeignKey(ctx sessionctx.Context, ti ast.Ident, fkName ast.CIStr) error {
+func (e *executor) dropForeignKey(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ti ast.Ident, fkName ast.CIStr) error {
 	is := e.infoCache.GetLatest()
 	schema, ok := is.SchemaByName(ti.Schema)
 	if !ok {
@@ -5504,13 +6466,13 @@ func (e *executor) DropForeignKey(ctx sessionctx.Context, ti ast.Ident, fkName a
 	}
 
 	args := &model.DropForeignKeyArgs{FkName: fkName}
-	err = e.doDDLJob2(ctx, job, args)
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
 }
 
 func (e *executor) DropIndex(ctx sessionctx.Context, stmt *ast.DropIndexStmt) error {
 	ti := ast.Ident{Schema: stmt.Table.Schema, Name: stmt.Table.Name}
-	err := e.dropIndex(ctx, ti, ast.NewCIStr(stmt.IndexName), stmt.IfExists, stmt.IsHypo)
+	err := e.dropIndex(nil, ctx, ti, ast.NewCIStr(stmt.IndexName), stmt.IfExists, stmt.IsHypo)
 	if (infoschema.ErrDatabaseNotExists.Equal(err) || infoschema.ErrTableNotExists.Equal(err)) && stmt.IfExists {
 		err = nil
 	}
@@ -5535,7 +6497,7 @@ func (*executor) dropHypoIndexFromCtx(ctx sessionctx.Context, schema, table, ind
 
 // dropIndex drops the specified index.
 // isHypo is used to indicate whether this operation is for a hypo-index.
-func (e *executor) dropIndex(ctx sessionctx.Context, ti ast.Ident, indexName ast.CIStr, ifExist, isHypo bool) error {
+func (e *executor) dropIndex(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ti ast.Ident, indexName ast.CIStr, ifExist, isHypo bool) error {
 	is := e.infoCache.GetLatest()
 	schema, ok := is.SchemaByName(ti.Schema)
 	if !ok {
@@ -5553,6 +6515,9 @@ func (e *executor) dropIndex(ctx sessionctx.Context, ti ast.Ident, indexName ast
 		return e.dropHypoIndexFromCtx(ctx, ti.Schema, ti.Name, indexName, ifExist)
 	}
 
+	if err := checkMaterializedViewGroupKeyIndexConstraints(t.Meta(), indexName, "DROP INDEX"); err != nil {
+		return errors.Trace(err)
+	}
 	indexInfo := t.Meta().FindIndexByName(indexName.L)
 
 	isPK, err := CheckIsDropPrimaryKey(indexName, indexInfo, t)
@@ -5572,12 +6537,26 @@ func (e *executor) dropIndex(ctx sessionctx.Context, ti ast.Ident, indexName ast
 		}
 		return err
 	}
-
-	err = checkIndexNeededInForeignKey(is, schema.Name.L, t.Meta(), indexInfo)
-	if err != nil {
-		return err
+	if err := CheckIndexOperationMaterializedViewConstraints(ctx.GetSessionVars(), t.Meta(), "DROP INDEX", false); err != nil {
+		return errors.Trace(err)
 	}
-
+	if bctx == nil {
+		if err := checkBaseTableDependentMViewMinMaxIndexConstraints(
+			context.Background(),
+			is,
+			ctx,
+			schema.Name,
+			t.Meta(),
+			indexName,
+			"DROP INDEX",
+		); err != nil {
+			return errors.Trace(err)
+		}
+		err = checkIndexNeededInForeignKey(is, schema.Name.L, t.Meta(), indexInfo, nil)
+		if err != nil {
+			return err
+		}
+	}
 	jobTp := model.ActionDropIndex
 	if isPK {
 		jobTp = model.ActionDropPrimaryKey
@@ -5603,7 +6582,7 @@ func (e *executor) dropIndex(ctx sessionctx.Context, ti ast.Ident, indexName ast
 		}},
 		OpType: model.OpDropIndex,
 	}
-	err = e.doDDLJob2(ctx, job, args)
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
 }
 
@@ -5709,6 +6688,7 @@ func validateTableAffinity(tblInfo *model.TableInfo, affinity *model.TableAffini
 // BuildAddedPartitionInfo build alter table add partition info
 func BuildAddedPartitionInfo(ctx expression.BuildContext, meta *model.TableInfo, spec *ast.AlterTableSpec) (*model.PartitionInfo, error) {
 	numParts := uint64(0)
+	partDefs := spec.PartDefinitions
 	switch meta.Partition.Type {
 	case ast.PartitionTypeNone:
 		// OK
@@ -5723,11 +6703,11 @@ func BuildAddedPartitionInfo(ctx expression.BuildContext, meta *model.TableInfo,
 
 	case ast.PartitionTypeRange:
 		if spec.Tp == ast.AlterTableAddLastPartition {
-			err := buildAddedPartitionDefs(ctx, meta, spec)
+			var err error
+			partDefs, err = buildAddedPartitionDefs(ctx, meta, spec)
 			if err != nil {
 				return nil, err
 			}
-			spec.PartDefinitions = spec.Partition.Definitions
 		} else {
 			if len(spec.PartDefinitions) == 0 {
 				return nil, ast.ErrPartitionsMustBeDefined.GenWithStackByArgs(meta.Partition.Type)
@@ -5763,7 +6743,7 @@ func BuildAddedPartitionInfo(ctx expression.BuildContext, meta *model.TableInfo,
 		Enable:  meta.Partition.Enable,
 	}
 
-	defs, err := buildPartitionDefinitionsInfo(ctx, spec.PartDefinitions, meta, numParts)
+	defs, err := buildPartitionDefinitionsInfo(ctx, partDefs, meta, numParts)
 	if err != nil {
 		return nil, err
 	}
@@ -5773,22 +6753,22 @@ func BuildAddedPartitionInfo(ctx expression.BuildContext, meta *model.TableInfo,
 	return part, nil
 }
 
-func buildAddedPartitionDefs(ctx expression.BuildContext, meta *model.TableInfo, spec *ast.AlterTableSpec) error {
+func buildAddedPartitionDefs(ctx expression.BuildContext, meta *model.TableInfo, spec *ast.AlterTableSpec) ([]*ast.PartitionDefinition, error) {
 	partInterval := getPartitionIntervalFromTable(ctx, meta)
 	if partInterval == nil {
-		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
 			"LAST PARTITION, does not seem like an INTERVAL partitioned table")
 	}
 	if partInterval.MaxValPart {
-		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("LAST PARTITION when MAXVALUE partition exists")
+		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("LAST PARTITION when MAXVALUE partition exists")
 	}
-
-	spec.Partition.Interval = partInterval
 
 	if len(spec.PartDefinitions) > 0 {
-		return errors.Trace(dbterror.ErrUnsupportedAddPartition)
+		return nil, errors.Trace(dbterror.ErrUnsupportedAddPartition)
 	}
-	return GeneratePartDefsFromInterval(ctx, spec.Tp, meta, spec.Partition)
+	options := *spec.Partition
+	options.Interval = partInterval
+	return generatePartDefsFromInterval(ctx, spec.Tp, meta, &options)
 }
 
 // LockTables uses to execute lock tables statement.
@@ -5846,12 +6826,24 @@ func (e *executor) LockTables(ctx sessionctx.Context, stmt *ast.LockTablesStmt) 
 		InvolvingSchemaInfo: involveSchemaInfo,
 		SQLMode:             ctx.GetSessionVars().SQLMode,
 	}
+	// Check admission before recording provisional session locks.
+	if err := checkUserDDLJobAllowed(ctx, job.Type); err != nil {
+		return err
+	}
 	// AddTableLock here is avoiding this job was executed successfully but the session was killed before return.
 	ctx.AddTableLock(lockTables)
 	err := e.doDDLJob2(ctx, job, args)
+	// TODO(expxiaoli): Generalize LOCK TABLES rollback via convertJob2RollbackJob
+	// and reconcile session locks with the persisted result. Other errors may follow
+	// partial execution, so retain provisional session locks for cleanup for now.
 	if err == nil {
 		ctx.ReleaseTableLocks(unlockTables)
 		ctx.AddTableLock(lockTables)
+	} else if infoschema.ErrSchemaInReadOnlyMode.Equal(err) {
+		// The owner rejects read-only schemas before changing any persisted locks.
+		// Remove provisional locks and restore the previous session lock types.
+		ctx.ReleaseTableLocks(lockTables)
+		ctx.AddTableLock(unlockTables)
 	}
 	return errors.Trace(err)
 }
@@ -6040,6 +7032,9 @@ func (e *executor) RepairTable(ctx sessionctx.Context, createStmt *ast.CreateTab
 	}
 	newTableInfo.AutoIncID = oldTableInfo.AutoIncID
 	// If any old columnInfo has lost, that means the old column ID lost too, repair failed.
+	// FULLTEXT field references are recorded by the freshly built column IDs, so
+	// remap them together with the columns.
+	columnIDMap := make(map[int64]int64, len(newTableInfo.Columns))
 	for i, newOne := range newTableInfo.Columns {
 		old := oldTableInfo.FindPublicColumnByName(newOne.Name.L)
 		if old == nil {
@@ -6051,7 +7046,19 @@ func (e *executor) RepairTable(ctx sessionctx.Context, createStmt *ast.CreateTab
 		if newOne.GetFlen() != old.GetFlen() {
 			logutil.DDLLogger().Warn("admin repair table : Column " + newOne.Name.L + " flen is not equal to the old one")
 		}
+		columnIDMap[newOne.ID] = old.ID
 		newTableInfo.Columns[i].ID = old.ID
+	}
+	for _, idx := range newTableInfo.Indices {
+		if idx.FullTextInfo == nil {
+			continue
+		}
+		for i := range idx.FullTextInfo.IndexFields {
+			field := &idx.FullTextInfo.IndexFields[i]
+			if oldID, ok := columnIDMap[field.ColumnID]; ok {
+				field.ColumnID = oldID
+			}
+		}
 	}
 	// If any old indexInfo has lost, that means the index ID lost too, so did the data, repair failed.
 	for i, newOne := range newTableInfo.Indices {
@@ -6174,10 +7181,10 @@ func (e *executor) AlterSequence(ctx sessionctx.Context, stmt *ast.AlterSequence
 }
 
 func (e *executor) DropSequence(ctx sessionctx.Context, stmt *ast.DropSequenceStmt) (err error) {
-	return e.dropTableObject(ctx, stmt.Sequences, stmt.IfExists, sequenceObject)
+	return e.dropTableObject(ctx, stmt.Sequences, stmt.IfExists, sequenceObject, false)
 }
 
-func (e *executor) AlterIndexVisibility(ctx sessionctx.Context, ident ast.Ident, indexName ast.CIStr, visibility ast.IndexVisibility) error {
+func (e *executor) alterIndexVisibility(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ident ast.Ident, indexName ast.CIStr, visibility ast.IndexVisibility) error {
 	schema, tb, err := e.getSchemaAndTableByIdent(ident)
 	if err != nil {
 		return err
@@ -6188,12 +7195,28 @@ func (e *executor) AlterIndexVisibility(ctx sessionctx.Context, ident ast.Ident,
 		invisible = true
 	}
 
-	skip, err := validateAlterIndexVisibility(ctx, indexName, invisible, tb.Meta())
+	skip, err := validateAlterIndexVisibility(bctx != nil, indexName, invisible, tb.Meta())
 	if err != nil {
 		return errors.Trace(err)
 	}
 	if skip {
 		return nil
+	}
+	if err := CheckIndexOperationMaterializedViewConstraints(ctx.GetSessionVars(), tb.Meta(), "ALTER INDEX", false); err != nil {
+		return errors.Trace(err)
+	}
+	if invisible && bctx == nil {
+		if err := checkBaseTableDependentMViewMinMaxIndexConstraints(
+			context.Background(),
+			e.infoCache.GetLatest(),
+			ctx,
+			schema.Name,
+			tb.Meta(),
+			indexName,
+			"ALTER INDEX INVISIBLE",
+		); err != nil {
+			return errors.Trace(err)
+		}
 	}
 
 	job := &model.Job{
@@ -6212,7 +7235,7 @@ func (e *executor) AlterIndexVisibility(ctx sessionctx.Context, ident ast.Ident,
 		IndexName: indexName,
 		Invisible: invisible,
 	}
-	err = e.doDDLJob2(ctx, job, args)
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
 }
 
@@ -6518,6 +7541,9 @@ func (e *executor) CreateMaskingPolicy(ctx sessionctx.Context, stmt *ast.CreateM
 	if stmt.OrReplace && stmt.IfNotExists {
 		return dbterror.ErrWrongUsage.GenWithStackByArgs("OR REPLACE", "IF NOT EXISTS")
 	}
+	if err := requireMaskingPolicyDynamicPrivilege(ctx, "CREATE MASKING POLICY"); err != nil {
+		return err
+	}
 
 	tableIdent := ast.Ident{Schema: stmt.Table.Schema, Name: stmt.Table.Name}
 	if tableIdent.Schema.L == "" {
@@ -6530,6 +7556,21 @@ func (e *executor) CreateMaskingPolicy(ctx sessionctx.Context, stmt *ast.CreateM
 	schema, tbl, err := e.getSchemaAndTableByIdent(tableIdent)
 	if err != nil {
 		return errors.Trace(err)
+	}
+
+	// Creating a masking policy on a table effectively modifies the table's schema behavior,
+	// so it requires ALTER privilege on the table in addition to the dynamic privilege.
+	if checker := privilege.GetPrivilegeManager(ctx); checker != nil {
+		if !checker.RequestVerification(
+			ctx.GetSessionVars().ActiveRoles,
+			schema.Name.L,
+			tbl.Meta().Name.L,
+			"",
+			mysql.AlterPriv,
+		) {
+			user := ctx.GetSessionVars().User
+			return plannererrors.ErrTableaccessDenied.GenWithStackByArgs("ALTER", user.AuthUsername, user.AuthHostname, tbl.Meta().Name.L)
+		}
 	}
 
 	policyInfo, err := buildMaskingPolicyInfo(
@@ -6559,6 +7600,9 @@ func (e *executor) CreateMaskingPolicy(ctx sessionctx.Context, stmt *ast.CreateM
 }
 
 func (e *executor) AddMaskingPolicy(ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
+	if err := requireMaskingPolicyDynamicPrivilege(ctx, "CREATE MASKING POLICY"); err != nil {
+		return err
+	}
 	schema, tbl, err := e.getSchemaAndTableByIdent(ident)
 	if err != nil {
 		return errors.Trace(err)
@@ -6579,30 +7623,74 @@ func (e *executor) AddMaskingPolicy(ctx sessionctx.Context, ident ast.Ident, spe
 	return e.createMaskingPolicyWithInfo(ctx, tbl.Meta().ID, tbl.Meta().Columns, policyInfo, OnExistError)
 }
 
-func (e *executor) getMaskingPolicyByNameForTable(tableID int64, cols []*model.ColumnInfo, policyName ast.CIStr) (*model.MaskingPolicyInfo, bool) {
+// getMaskingPolicyByNameForDDL finds a masking policy by name. It first checks the
+// infoSchema cache, then falls back to querying mysql.tidb_masking_policy directly.
+// The fallback is necessary because DDL operations like TRUNCATE TABLE update the
+// system table outside the infoSchema's snapshot window.
+func (e *executor) getMaskingPolicyByNameForDDL(
+	ctx sessionctx.Context,
+	tableID int64,
+	columns []*model.ColumnInfo,
+	policyName ast.CIStr,
+) (*model.MaskingPolicyInfo, bool, error) {
+	// Fast path: check infoSchema cache.
 	is := e.infoCache.GetLatest()
-	for _, col := range cols {
-		policy, ok := is.MaskingPolicyByTableColumn(tableID, col.ID)
+	for _, col := range columns {
+		policy, ok, err := is.MaskingPolicyByTableColumn(context.Background(), tableID, col.ID)
+		if err != nil {
+			return nil, false, err
+		}
 		if ok && policy != nil && policy.Name.L == policyName.L {
-			return policy, true
+			return policy, true, nil
 		}
 	}
-	return nil, false
+	// Slow path: query system table directly. This handles cases where the
+	// infoSchema's delayed loading has stale data after DDL operations.
+	rows, _, err := ctx.GetRestrictedSQLExecutor().ExecRestrictedSQL(
+		kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL),
+		nil,
+		`SELECT policy_id, policy_name, db_name, table_name, table_id, column_name, column_id, expression, status, masking_type, restrict_on, created_at, updated_at, created_by
+FROM mysql.tidb_masking_policy
+WHERE table_id = %? AND LOWER(policy_name) = %?
+ORDER BY policy_id
+LIMIT 1`,
+		tableID,
+		policyName.L,
+	)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(rows) == 0 {
+		return nil, false, nil
+	}
+	policy, err := maskingPolicyFromSysTableRow(rows[0])
+	if err != nil {
+		return nil, false, err
+	}
+	return policy, true, nil
 }
 
 func (e *executor) AlterTableMaskingPolicyState(ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec, enabled bool) error {
+	if err := requireMaskingPolicyDynamicPrivilege(ctx, "ALTER MASKING POLICY"); err != nil {
+		return err
+	}
 	_, tbl, err := e.getSchemaAndTableByIdent(ident)
 	if err != nil {
 		return errors.Trace(err)
 	}
 	policyName := spec.MaskingPolicyName
-	policy, ok := e.getMaskingPolicyByNameForTable(tbl.Meta().ID, tbl.Meta().Columns, policyName)
+	policy, ok, err := e.getMaskingPolicyByNameForDDL(ctx, tbl.Meta().ID, tbl.Meta().Columns, policyName)
+	if err != nil {
+		return err
+	}
 	if !ok {
-		return errors.Errorf("masking policy %s doesn't exist", policyName.O)
+		return dbterror.ErrMaskingPolicyNotExists.GenWithStackByArgs(policyName.O)
 	}
 
+	alterAction := model.MaskingPolicyAlterEnable
 	status := model.MaskingPolicyStatusEnable
 	if !enabled {
+		alterAction = model.MaskingPolicyAlterDisable
 		status = model.MaskingPolicyStatusDisable
 	}
 	newPolicy := policy.Clone()
@@ -6630,21 +7718,29 @@ func (e *executor) AlterTableMaskingPolicyState(ctx sessionctx.Context, ident as
 		SQLMode: ctx.GetSessionVars().SQLMode,
 	}
 	args := &model.MaskingPolicyArgs{
-		Policy:   newPolicy,
-		PolicyID: policy.ID,
+		Policy:      newPolicy,
+		PolicyID:    policy.ID,
+		AlterAction: alterAction,
 	}
+	failpoint.InjectCall("beforeSubmitMaskingPolicyAlter", spec.Tp)
 	return errors.Trace(e.doDDLJob2(ctx, job, args))
 }
 
 func (e *executor) DropMaskingPolicy(ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
+	if err := requireMaskingPolicyDynamicPrivilege(ctx, "DROP MASKING POLICY"); err != nil {
+		return err
+	}
 	_, tbl, err := e.getSchemaAndTableByIdent(ident)
 	if err != nil {
 		return errors.Trace(err)
 	}
 	policyName := spec.MaskingPolicyName
-	policy, ok := e.getMaskingPolicyByNameForTable(tbl.Meta().ID, tbl.Meta().Columns, policyName)
+	policy, ok, err := e.getMaskingPolicyByNameForDDL(ctx, tbl.Meta().ID, tbl.Meta().Columns, policyName)
+	if err != nil {
+		return err
+	}
 	if !ok {
-		return errors.Errorf("masking policy %s doesn't exist", policyName.O)
+		return dbterror.ErrMaskingPolicyNotExists.GenWithStackByArgs(policyName.O)
 	}
 
 	job := &model.Job{
@@ -6671,27 +7767,38 @@ func (e *executor) DropMaskingPolicy(ctx sessionctx.Context, ident ast.Ident, sp
 		PolicyName: policy.Name,
 		PolicyID:   policy.ID,
 	}
+	failpoint.InjectCall("beforeSubmitMaskingPolicyDrop")
 	return errors.Trace(e.doDDLJob2(ctx, job, args))
 }
 
 // ModifyMaskingPolicyExpression modifies the expression of an existing masking policy.
 func (e *executor) ModifyMaskingPolicyExpression(ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
+	if err := requireMaskingPolicyDynamicPrivilege(ctx, "ALTER MASKING POLICY"); err != nil {
+		return err
+	}
 	schema, tbl, err := e.getSchemaAndTableByIdent(ident)
 	if err != nil {
 		return errors.Trace(err)
 	}
 	policyName := spec.MaskingPolicyName
-	policy, ok := e.getMaskingPolicyByNameForTable(tbl.Meta().ID, tbl.Meta().Columns, policyName)
+	policy, ok, err := e.getMaskingPolicyByNameForDDL(ctx, tbl.Meta().ID, tbl.Meta().Columns, policyName)
+	if err != nil {
+		return err
+	}
 	if !ok {
-		return errors.Errorf("masking policy %s doesn't exist", policyName.O)
+		return dbterror.ErrMaskingPolicyNotExists.GenWithStackByArgs(policyName.O)
 	}
 
 	// Validate and restore the new expression.
-	exprStr, err := restoreMaskingExpression(spec.MaskingPolicyExpr)
+	exprStr, err := checkAndRestoreMaskingExpression(spec.MaskingPolicyExpr)
 	if err != nil {
 		return errors.Trace(err)
 	}
-	if err := validateMaskingPolicyExpression(ctx, tbl.Meta(), table.FindCol(tbl.Cols(), policy.ColumnName.L).ColumnInfo, exprStr); err != nil {
+	targetCol := model.FindColumnInfoByID(tbl.Meta().Columns, policy.ColumnID)
+	if targetCol == nil {
+		return infoschema.ErrColumnNotExists.GenWithStackByArgs(policy.ColumnName, tbl.Meta().Name)
+	}
+	if err := validateMaskingPolicyExpression(ctx, tbl.Meta(), targetCol, exprStr); err != nil {
 		return errors.Trace(err)
 	}
 
@@ -6721,22 +7828,30 @@ func (e *executor) ModifyMaskingPolicyExpression(ctx sessionctx.Context, ident a
 		SQLMode: ctx.GetSessionVars().SQLMode,
 	}
 	args := &model.MaskingPolicyArgs{
-		Policy:   newPolicy,
-		PolicyID: policy.ID,
+		Policy:      newPolicy,
+		PolicyID:    policy.ID,
+		AlterAction: model.MaskingPolicyAlterExpression,
 	}
+	failpoint.InjectCall("beforeSubmitMaskingPolicyAlter", spec.Tp)
 	return errors.Trace(e.doDDLJob2(ctx, job, args))
 }
 
 // ModifyMaskingPolicyRestrictOn modifies the restrict-on settings of an existing masking policy.
 func (e *executor) ModifyMaskingPolicyRestrictOn(ctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
+	if err := requireMaskingPolicyDynamicPrivilege(ctx, "ALTER MASKING POLICY"); err != nil {
+		return err
+	}
 	_, tbl, err := e.getSchemaAndTableByIdent(ident)
 	if err != nil {
 		return errors.Trace(err)
 	}
 	policyName := spec.MaskingPolicyName
-	policy, ok := e.getMaskingPolicyByNameForTable(tbl.Meta().ID, tbl.Meta().Columns, policyName)
+	policy, ok, err := e.getMaskingPolicyByNameForDDL(ctx, tbl.Meta().ID, tbl.Meta().Columns, policyName)
+	if err != nil {
+		return err
+	}
 	if !ok {
-		return errors.Errorf("masking policy %s doesn't exist", policyName.O)
+		return dbterror.ErrMaskingPolicyNotExists.GenWithStackByArgs(policyName.O)
 	}
 
 	newPolicy := policy.Clone()
@@ -6764,10 +7879,24 @@ func (e *executor) ModifyMaskingPolicyRestrictOn(ctx sessionctx.Context, ident a
 		SQLMode: ctx.GetSessionVars().SQLMode,
 	}
 	args := &model.MaskingPolicyArgs{
-		Policy:   newPolicy,
-		PolicyID: policy.ID,
+		Policy:      newPolicy,
+		PolicyID:    policy.ID,
+		AlterAction: model.MaskingPolicyAlterRestrictOn,
 	}
+	failpoint.InjectCall("beforeSubmitMaskingPolicyAlter", spec.Tp)
 	return errors.Trace(e.doDDLJob2(ctx, job, args))
+}
+
+func requireMaskingPolicyDynamicPrivilege(ctx sessionctx.Context, dynamicPriv string) error {
+	checker := privilege.GetPrivilegeManager(ctx)
+	if checker == nil {
+		// Keep behavior for internal/bootstrap sessions without privilege manager.
+		return nil
+	}
+	if checker.RequestDynamicVerification(ctx.GetSessionVars().ActiveRoles, dynamicPriv, false) {
+		return nil
+	}
+	return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or " + dynamicPriv)
 }
 
 func (e *executor) createMaskingPolicyWithInfo(
@@ -6778,11 +7907,15 @@ func (e *executor) createMaskingPolicyWithInfo(
 	onExist OnExist,
 ) error {
 	is := e.infoCache.GetLatest()
-	if existPolicy, ok := e.getMaskingPolicyByNameForTable(tableID, cols, policy.Name); ok {
+	existPolicy, ok, err := e.getMaskingPolicyByNameForDDL(ctx, tableID, cols, policy.Name)
+	if err != nil {
+		return err
+	}
+	if ok {
 		if existPolicy.ColumnID != policy.ColumnID {
-			return errors.Errorf("masking policy %s already exists on another column", existPolicy.Name.O)
+			return dbterror.ErrMaskingPolicyExists.GenWithStackByArgs(existPolicy.Name.O)
 		}
-		err := errors.Errorf("masking policy %s already exists", policy.Name.O)
+		err := dbterror.ErrMaskingPolicyExists.GenWithStackByArgs(policy.Name.O)
 		switch onExist {
 		case OnExistIgnore:
 			ctx.GetSessionVars().StmtCtx.AppendNote(err)
@@ -6791,8 +7924,12 @@ func (e *executor) createMaskingPolicyWithInfo(
 			return err
 		}
 	}
-	if existPolicy, ok := is.MaskingPolicyByTableColumn(policy.TableID, policy.ColumnID); ok && existPolicy.Name.L != policy.Name.L {
-		return errors.Errorf("masking policy already exists on column %s", existPolicy.ColumnName.O)
+	existPolicy, ok, err = is.MaskingPolicyByTableColumn(context.Background(), policy.TableID, policy.ColumnID)
+	if err != nil {
+		return err
+	}
+	if ok && existPolicy.Name.L != policy.Name.L {
+		return dbterror.ErrMaskingPolicyExists.GenWithStackByArgs(existPolicy.Name.O)
 	}
 
 	job := &model.Job{
@@ -6818,7 +7955,8 @@ func (e *executor) createMaskingPolicyWithInfo(
 		Policy:         policy,
 		ReplaceOnExist: onExist == OnExistReplace,
 	}
-	err := e.doDDLJob2(ctx, job, args)
+	failpoint.InjectCall("beforeSubmitMaskingPolicyCreate")
+	err = e.doDDLJob2(ctx, job, args)
 	if onExist == OnExistIgnore && meta.ErrMaskingPolicyExists.Equal(err) {
 		ctx.GetSessionVars().StmtCtx.AppendNote(err)
 		return nil
@@ -7236,10 +8374,27 @@ func isRetryableDDLCancelErr(err error) bool {
 		!dbterror.ErrDDLJobNotFound.Equal(err)
 }
 
+func checkUserDDLJobAllowed(ctx sessionctx.Context, jobType model.ActionType) error {
+	// Releasing existing locks, including session-close cleanup, must remain
+	// available during maintenance so other sessions are not left blocked.
+	if jobType == model.ActionUnlockTable {
+		return nil
+	}
+	if kerneltype.IsNextGen() && config.GetGlobalConfig().MaintenanceMode && !ctx.GetSessionVars().InRestrictedSQL {
+		return exeerrors.ErrMaintenanceMode.GenWithStackByArgs("DDL")
+	}
+	return nil
+}
+
 // DoDDLJobWrapper submit DDL job and wait it finishes.
 // When fast create is enabled, we might merge multiple jobs into one, so do not
 // depend on job.ID, use JobID from jobSubmitResult.
 func (e *executor) DoDDLJobWrapper(ctx sessionctx.Context, jobW *JobWrapper) (resErr error) {
+	// Check maintenance admission before submitting persistent DDL jobs. Local
+	// temporary-table DDL bypasses job submission and remains available.
+	if err := checkUserDDLJobAllowed(ctx, jobW.Type); err != nil {
+		return err
+	}
 	if traceCtx := ctx.GetTraceCtx(); traceCtx != nil {
 		r := tracing.StartRegion(traceCtx, "ddl.DoDDLJobWrapper")
 		defer r.End()
@@ -7251,16 +8406,39 @@ func (e *executor) DoDDLJobWrapper(ctx sessionctx.Context, jobW *JobWrapper) (re
 		SessionAlias: ctx.GetSessionVars().SessionAlias,
 		TraceID:      traceevent.TraceIDFromContext(ctx.GetTraceCtx()),
 	}
-	if mci := ctx.GetSessionVars().StmtCtx.MultiSchemaInfo; mci != nil {
-		// In multiple schema change, we don't run the job.
-		// Instead, we merge all the jobs into one pending job.
-		return appendToSubJobs(mci, jobW)
-	}
 	if err := job.CheckInvolvingSchemaInfo(); err != nil {
 		return err
 	}
+	// Preserve the submitting session's week mode for DDL replay consumers.
+	// Consumers must apply this variable before replaying the unchanged job.Query.
+	if job.SessionVars == nil {
+		job.SessionVars = make(map[string]string)
+	}
+	job.AddSystemVars(vardef.DefaultWeekFormat, ctx.GetExprCtx().GetEvalCtx().GetDefaultWeekFormatMode())
 	// Get a global job ID and put the DDL job in the queue.
 	setDDLJobQuery(ctx, job)
+	// A job can wait behind a read-only transition after its SQL passed
+	// preprocessing. Persist the submitter's bypass decision for the owner.
+	// RefreshMeta must publish restored metadata even for a read-only database.
+	job.CheckSchemaReadOnly = job.Type != model.ActionModifySchemaReadOnly &&
+		job.Type != model.ActionCreateSchema && job.Type != model.ActionUpdateTiFlashReplicaStatus &&
+		job.Type != model.ActionRefreshMeta &&
+		job.Type != model.ActionUnlockTable &&
+		!privilege.HasExplicitReplicaWriterAdmin(ctx)
+	if job.CheckSchemaReadOnly {
+		job.CheckSchemaReadOnly = false
+		for _, target := range job.GetInvolvingSchemaInfo() {
+			if target.Mode == model.ExclusiveInvolving && target.Database != model.InvolvingNone &&
+				!privilege.CanWriteReadOnlySchema(ctx, target.Database) {
+				job.CheckSchemaReadOnly = true
+				break
+			}
+		}
+	}
+	if args, ok := jobW.JobArgs.(*model.AlterTableModeArgs); ok && job.Type == model.ActionAlterTableMode && args.TableMode == model.TableModeNormal {
+		// Completing an authorized import only publishes operational metadata.
+		job.CheckSchemaReadOnly = false
+	}
 
 	if traceevent.IsEnabled(tracing.DDLJob) && ctx.GetTraceCtx() != nil {
 		traceevent.TraceEvent(ctx.GetTraceCtx(), tracing.DDLJob, "ddlDelieverJobTask",
@@ -7329,8 +8507,9 @@ func (e *executor) DoDDLJobWrapper(ctx sessionctx.Context, jobW *JobWrapper) (re
 	// KILL can cancel this DDL job.
 	ctx.GetSessionVars().StmtCtx.DDLJobID = jobID
 
-	// For a job from start to end, the state of it will be none -> delete only -> write only -> reorganization -> public
-	// For every state changes, we will wait as lease 2 * lease time, so here the ticker check is 10 * lease.
+	// A DDL job may pass through several schema states, depending on its action.
+	// Without MDL, each state change may wait up to 2 * lease for schema sync; with
+	// MDL, it waits until MDL synchronization completes. The ticker is capped at 10 * lease.
 	// But we use etcd to speed up, normally it takes less than 0.5s now, so we use 0.5s or 1s or 3s as the max value.
 	initInterval, _ := getJobCheckInterval(ddlAction, 0)
 	ticker := time.NewTicker(chooseLeaseTime(10*e.lease, initInterval))
@@ -7432,6 +8611,11 @@ func (e *executor) DoDDLJobWrapper(ctx sessionctx.Context, jobW *JobWrapper) (re
 
 		// If a job is a history job, the state must be JobStateSynced or JobStateRollbackDone or JobStateCancelled.
 		if historyJob.IsSynced() {
+			if historyJob.Type == model.ActionModifySchemaReadOnly && historyJob.BinlogInfo.SchemaVersion == 0 && historyJob.BinlogInfo.DBInfo != nil {
+				dbInfo := historyJob.BinlogInfo.DBInfo
+				ctx.GetSessionVars().StmtCtx.AppendNote(fmt.Errorf("database %s is already in the %s state", dbInfo.Name.O,
+					map[bool]string{true: "read-only", false: "read-write"}[dbInfo.ReadOnly]))
+			}
 			// Judge whether there are some warnings when executing DDL under the certain SQL mode.
 			if historyJob.ReorgMeta != nil && len(historyJob.ReorgMeta.Warnings) != 0 {
 				if len(historyJob.ReorgMeta.Warnings) != len(historyJob.ReorgMeta.WarningsCount) {
@@ -7581,8 +8765,10 @@ func getJobCheckInterval(action model.ActionType, i int) (time.Duration, bool) {
 		model.ActionRemovePartitioning,
 		model.ActionAlterTablePartitioning:
 		return getIntervalFromPolicy(slowDDLIntervalPolicy, i)
-	case model.ActionCreateTable, model.ActionCreateSchema:
+	case model.ActionCreateTable, model.ActionCreateMaterializedViewShadow, model.ActionCreateSchema:
 		return getIntervalFromPolicy(fastDDLIntervalPolicy, i)
+	case model.ActionCreateMaterializedView:
+		return getIntervalFromPolicy(slowDDLIntervalPolicy, i)
 	default:
 		return getIntervalFromPolicy(normalDDLIntervalPolicy, i)
 	}
@@ -7666,11 +8852,18 @@ func checkColumnReferencedByPartialCondition(t *model.TableInfo, colName ast.CIS
 	return nil
 }
 
-func isReservedSchemaObjInNextGen(id int64) bool {
+func isSystemSchemaInNextGen(schemaName string) bool {
 	failpoint.Inject("skipCheckReservedSchemaObjInNextGen", func() {
 		failpoint.Return(false)
 	})
-	return kerneltype.IsNextGen() && metadef.IsReservedID(id)
+	return kerneltype.IsNextGen() && (metadef.IsSystemDB(schemaName) || schemaName == mysql.SysDB)
+}
+
+func isSystemTableInNextGen(schema, table string) bool {
+	failpoint.Inject("skipCheckReservedSchemaObjInNextGen", func() {
+		failpoint.Return(false)
+	})
+	return kerneltype.IsNextGen() && metadef.IsBuiltinSystemTable(schema, table)
 }
 
 // AlterTableSetRegionSplitPolicy sets persistent region split policy for table
@@ -7725,4 +8918,8 @@ func checkAndWarnMissingRegionSplitPolicy(ctx sessionctx.Context, tblInfo *model
 		ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackError(
 			"It is recommended to add a region split strategy to the new index '" + newIndexName.O + "' to avoid write hotspots"))
 	}
+}
+
+func checkTableModeIsNormal(tblInfo *model.TableInfo) error {
+	return dbutil.CheckTableModeIsNormal(tblInfo.Name, tblInfo.Mode)
 }

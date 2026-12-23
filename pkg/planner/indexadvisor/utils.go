@@ -51,25 +51,25 @@ func NormalizeDigest(sqlText string) (normalizedSQL, digest string) {
 
 type nodeVisitor struct {
 	enter func(n ast.Node) (skip bool)
-	leave func(n ast.Node) (ok bool)
+	leave func(n ast.Node) (proceed bool)
 }
 
-func (v *nodeVisitor) Enter(n ast.Node) (out ast.Node, skipChildren bool) {
+func (v *nodeVisitor) Enter(n ast.Node) (skipChildren bool) {
 	if v.enter != nil {
-		return n, v.enter(n)
+		return v.enter(n)
 	}
-	return n, false
+	return false
 }
 
-func (v *nodeVisitor) Leave(n ast.Node) (out ast.Node, ok bool) {
+func (v *nodeVisitor) Leave(n ast.Node) bool {
 	if v.leave != nil {
-		return n, v.leave(n)
+		return v.leave(n)
 	}
-	return n, true
+	return true
 }
 
-func visitNode(n ast.Node, enter func(n ast.Node) (skip bool), leave func(n ast.Node) (ok bool)) {
-	n.Accept(&nodeVisitor{enter, leave})
+func visitNode(n ast.Node, enter func(n ast.Node) (skip bool), leave func(n ast.Node) (proceed bool)) {
+	ast.Walk(n, &nodeVisitor{enter, leave})
 }
 
 // CollectTableNamesFromQuery returns all referenced table names in the given Query text.
@@ -286,6 +286,13 @@ func flattenDNF(expr ast.ExprNode) []ast.ExprNode {
 	return cnf
 }
 
+func hasParamMarker(stmt ast.StmtNode) bool {
+	return !ast.Walk(stmt, &nodeVisitor{leave: func(n ast.Node) bool {
+		_, isMarker := n.(ast.ParamMarkerExpr)
+		return !isMarker
+	}})
+}
+
 // RestoreSchemaName restores the schema name of the given Query set.
 func RestoreSchemaName(defaultSchema string, sqls s.Set[Query], ignoreErr bool) (s.Set[Query], error) {
 	s := s.NewSet[Query]()
@@ -299,6 +306,10 @@ func RestoreSchemaName(defaultSchema string, sqls s.Set[Query], ignoreErr bool) 
 				continue
 			}
 			return nil, fmt.Errorf("invalid query: %v, err: %v", sql.Text, err)
+		}
+		// Explicit workloads need concrete values for cost estimation.
+		if !ignoreErr && hasParamMarker(stmt) {
+			return nil, fmt.Errorf("RECOMMEND INDEX does not support parameter markers (?), use literal values instead")
 		}
 		sql.Text = parser2.RestoreWithDefaultDB(stmt, sql.SchemaName, sql.Text)
 		s.Add(sql)

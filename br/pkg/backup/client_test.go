@@ -26,6 +26,9 @@ import (
 	"github.com/pingcap/tidb/br/pkg/pdutil"
 	"github.com/pingcap/tidb/br/pkg/rtree"
 	"github.com/pingcap/tidb/br/pkg/utils"
+	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
@@ -71,6 +74,7 @@ func mockGetBackupClientCallBack(ctx context.Context, storeID uint64, reset bool
 
 type mockBackupBackupSender struct {
 	backupResponses map[uint64][]*backup.ResponseAndStore
+	afterLoad       func(storeID uint64)
 }
 
 func (m *mockBackupBackupSender) SendAsync(
@@ -99,6 +103,9 @@ func (m *mockBackupBackupSender) SendAsync(
 			lock.Lock()
 			resps = m.backupResponses[storeID]
 			lock.Unlock()
+		}
+		if m.afterLoad != nil {
+			m.afterLoad(storeID)
 		}
 		for _, r := range resps {
 			select {
@@ -228,7 +235,8 @@ func TestGetHistoryDDLJobs(t *testing.T) {
 	ts, err := s.cluster.GetOracle().GetTimestamp(context.Background(), &oracle.Option{TxnScope: oracle.GlobalTxnScope})
 	require.NoErrorf(t, err, "Error get last ts: %s", err)
 
-	checkFn := func(lastTS uint64, ts uint64, jobsCount int) {
+	checkFn := func(t *testing.T, lastTS uint64, ts uint64, jobsCount int) []*model.Job {
+		t.Helper()
 		cipher := backuppb.CipherInfo{CipherType: encryptionpb.EncryptionMethod_PLAINTEXT}
 		metaWriter := metautil.NewMetaWriter(s.storage, metautil.MetaFileSize, false, "", &cipher)
 		ctx := context.Background()
@@ -255,12 +263,127 @@ func TestGetHistoryDDLJobs(t *testing.T) {
 		err = json.Unmarshal(allDDLJobsBytes, &allDDLJobs)
 		require.NoError(t, err)
 		require.Len(t, allDDLJobs, jobsCount)
+		return allDDLJobs
 	}
 
-	checkFn(lastTS1, ts, 11)
-	checkFn(lastTS2, ts, 9)
-	checkFn(lastTS1, lastTS2, 2)
-	checkFn(lastTS3, ts, 1)
+	checkFn(t, lastTS1, ts, 11)
+	checkFn(t, lastTS2, ts, 9)
+	checkFn(t, lastTS1, lastTS2, 2)
+	checkFn(t, lastTS3, ts, 1)
+
+	// Use the local transaction table for read-only transitions on mock storage.
+	for _, name := range []string{
+		"github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL",
+		"github.com/pingcap/tidb/pkg/executor/mockModifySchemaReadOnlyDDL",
+	} {
+		require.NoError(t, failpoint.Enable(name, "return"))
+		t.Cleanup(func() { require.NoError(t, failpoint.Disable(name)) })
+	}
+	tk.MustExec("create database noop_db character set utf8mb4 collate utf8mb4_bin")
+	for _, tc := range []struct {
+		name            string
+		statements      []string
+		zeroVersionJobs int
+		jobTypes        []model.ActionType
+	}{
+		{
+			name:       "ReadWriteNoop",
+			statements: []string{"alter database test_db read only = 0"},
+			jobTypes:   []model.ActionType{model.ActionAddColumn},
+		},
+		{
+			name: "ReadOnlyNoop",
+			statements: []string{
+				"alter database test_db read only = 1",
+				"alter database test_db read only = 1",
+			},
+			jobTypes: []model.ActionType{model.ActionAddColumn, model.ActionModifySchemaReadOnly},
+		},
+		{
+			name:       "OtherDatabaseNoop",
+			statements: []string{"alter database noop_db read only = 0"},
+			jobTypes:   []model.ActionType{model.ActionAddColumn},
+		},
+		{
+			name:            "CharsetNoopHistory",
+			zeroVersionJobs: 1,
+			jobTypes:        []model.ActionType{model.ActionAddColumn},
+		},
+		{
+			name:            "ZeroVersionHistoryBatch",
+			zeroVersionJobs: ddl.DefNumHistoryJobs,
+			jobTypes:        []model.ActionType{model.ActionAddColumn},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tk.MustExec("alter database test_db read only = 0")
+			tk.MustExec("create table test_db." + tc.name + " (a int)")
+			lastTS, err := s.cluster.GetOracle().GetTimestamp(s.ctx, &oracle.Option{TxnScope: oracle.GlobalTxnScope})
+			require.NoError(t, err)
+			tk.MustExec("alter table test_db." + tc.name + " add column b int default 7")
+			controlTS, err := s.cluster.GetOracle().GetTimestamp(s.ctx, &oracle.Option{TxnScope: oracle.GlobalTxnScope})
+			require.NoError(t, err)
+			controlJobs := checkFn(t, lastTS, controlTS, 1)
+			require.Equal(t, model.ActionAddColumn, controlJobs[0].Type)
+
+			for _, statement := range tc.statements {
+				tk.MustExec(statement)
+			}
+			if tc.zeroVersionJobs > 0 {
+				// Identical charset SQL returns before submitting a job. Seed the
+				// worker's no-op history directly to cover other DDL types too.
+				err = kv.RunInNewTxn(s.ctx, s.cluster.Storage, true, func(_ context.Context, txn kv.Transaction) error {
+					m := meta.NewMutator(txn)
+					ids, err := m.GenGlobalIDs(tc.zeroVersionJobs)
+					if err != nil {
+						return err
+					}
+					for _, id := range ids {
+						job := &model.Job{
+							ID:          id,
+							Version:     model.GetJobVerInUse(),
+							Type:        model.ActionModifySchemaCharsetAndCollate,
+							State:       model.JobStateSynced,
+							SchemaState: model.StatePublic,
+							BinlogInfo:  &model.HistoryInfo{},
+						}
+						if err := m.AddHistoryDDLJob(job, true); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+				require.NoError(t, err)
+			}
+			backupTS, err := s.cluster.GetOracle().GetTimestamp(s.ctx, &oracle.Option{TxnScope: oracle.GlobalTxnScope})
+			require.NoError(t, err)
+			if tc.zeroVersionJobs > 0 {
+				m := meta.NewReader(s.cluster.Storage.GetSnapshot(kv.NewVersion(backupTS)))
+				history, err := ddl.GetLastNHistoryDDLJobs(m, tc.zeroVersionJobs+1)
+				require.NoError(t, err)
+				require.Len(t, history, tc.zeroVersionJobs+1)
+				for _, job := range history[:tc.zeroVersionJobs] {
+					require.Equal(t, model.ActionModifySchemaCharsetAndCollate, job.Type)
+					require.Equal(t, model.JobStateSynced, job.State)
+					require.NotNil(t, job.BinlogInfo)
+					require.Zero(t, job.BinlogInfo.SchemaVersion)
+				}
+				// A full zero-version batch must not hide the valid job on the next page.
+				require.Equal(t, controlJobs[0].ID, history[tc.zeroVersionJobs].ID)
+			}
+			jobs := checkFn(t, lastTS, backupTS, len(tc.jobTypes))
+			require.Equal(t, controlJobs[0].ID, jobs[0].ID)
+			for i, jobType := range tc.jobTypes {
+				require.Equal(t, jobType, jobs[i].Type)
+				require.Positive(t, jobs[i].BinlogInfo.SchemaVersion)
+			}
+			if tc.zeroVersionJobs > 0 {
+				tk.MustExec("alter table test_db." + tc.name + " add column c int")
+				jobs = checkFn(t, lastTS, backupTS, 1)
+				require.Equal(t, controlJobs[0].ID, jobs[0].ID)
+			}
+		})
+	}
 }
 
 func TestSkipUnsupportedDDLJob(t *testing.T) {
@@ -284,6 +407,8 @@ func TestSkipUnsupportedDDLJob(t *testing.T) {
 		"PARTITION BY RANGE (stu_id) (PARTITION p0 VALUES LESS THAN (6),PARTITION p1 VALUES LESS THAN (11))")
 	tk.MustExec("ALTER TABLE tb attributes \"merge_option=allow\"")
 	tk.MustExec("ALTER TABLE tb PARTITION p0 attributes \"merge_option=deny\"")
+	tk.MustExec("CREATE TABLE ta (a int) AFFINITY = 'partition' PARTITION BY HASH(a) PARTITIONS 2")
+	tk.MustExec("ALTER TABLE ta AFFINITY_POLICY = 'fixed'")
 
 	ts, err := s.cluster.GetOracle().GetTimestamp(context.Background(), &oracle.Option{TxnScope: oracle.GlobalTxnScope})
 	require.NoErrorf(t, err, "Error get ts: %s", err)
@@ -313,7 +438,11 @@ func TestSkipUnsupportedDDLJob(t *testing.T) {
 	var allDDLJobs []*model.Job
 	err = json.Unmarshal(allDDLJobsBytes, &allDDLJobs)
 	require.NoError(t, err)
-	require.Len(t, allDDLJobs, 8)
+	// The ATTRIBUTES and AFFINITY_POLICY jobs are skipped.
+	require.Len(t, allDDLJobs, 9)
+	for _, job := range allDDLJobs {
+		require.NotEqual(t, model.ActionAlterTableAffinityPolicy, job.Type)
+	}
 }
 
 func TestCheckBackupIsLocked(t *testing.T) {
@@ -361,7 +490,7 @@ func TestOnBackupResponse(t *testing.T) {
 	}
 
 	errContext := utils.NewErrorContext("test", 1)
-	lock, err := s.backupClient.OnBackupResponse(ctx, nil, errContext, nil)
+	lock, err := s.backupClient.OnBackupResponse(ctx, nil, errContext, nil, nil)
 	require.NoError(t, err)
 	require.Nil(t, lock)
 
@@ -376,11 +505,11 @@ func TestOnBackupResponse(t *testing.T) {
 	}
 	// case #1: error resposne
 	// first error can be ignored due to errContext.
-	lock, err = s.backupClient.OnBackupResponse(ctx, r, errContext, &tree)
+	lock, err = s.backupClient.OnBackupResponse(ctx, r, errContext, &tree, nil)
 	require.NoError(t, err)
 	require.Nil(t, lock)
 	// second error cannot be ignored.
-	_, err = s.backupClient.OnBackupResponse(ctx, r, errContext, &tree)
+	_, err = s.backupClient.OnBackupResponse(ctx, r, errContext, &tree, nil)
 	require.Error(t, err)
 
 	// case #2: normal resposne
@@ -394,13 +523,13 @@ func TestOnBackupResponse(t *testing.T) {
 
 	require.NoError(t, tree.Insert(buildProgressRangeFn([]byte("aa"), []byte("c"))))
 	// error due to the tree range does not match response range.
-	lock, err = s.backupClient.OnBackupResponse(ctx, r, errContext, &tree)
+	lock, err = s.backupClient.OnBackupResponse(ctx, r, errContext, &tree, nil)
 	require.Nil(t, lock)
 	require.NoError(t, err)
 
 	// case #3: partial range success case, find incomplete range
 	r.Resp.StartKey = []byte("aa")
-	lock, err = s.backupClient.OnBackupResponse(ctx, r, errContext, &tree)
+	lock, err = s.backupClient.OnBackupResponse(ctx, r, errContext, &tree, nil)
 	require.NoError(t, err)
 	require.Nil(t, lock)
 
@@ -413,7 +542,7 @@ func TestOnBackupResponse(t *testing.T) {
 	// case #4: success case, make up incomplete range
 	r.Resp.StartKey = []byte("b")
 	r.Resp.EndKey = []byte("c")
-	lock, err = s.backupClient.OnBackupResponse(ctx, r, errContext, &tree)
+	lock, err = s.backupClient.OnBackupResponse(ctx, r, errContext, &tree, nil)
 	require.NoError(t, err)
 	require.Nil(t, lock)
 	incomplete, err = tree.GetIncompleteRanges()
@@ -440,7 +569,7 @@ func TestOnBackupResponse(t *testing.T) {
 			},
 		},
 	}
-	lock, err = s.backupClient.OnBackupResponse(ctx, r, errContext, &tree)
+	lock, err = s.backupClient.OnBackupResponse(ctx, r, errContext, &tree, nil)
 	require.NoError(t, err)
 	require.Equal(t, []byte("b"), lock.Primary)
 }
@@ -609,6 +738,8 @@ func TestMainBackupLoop(t *testing.T) {
 	dropStoreID := uint64(2)
 	s.mockCluster.MarkTombstone(dropStoreID)
 	dropBackupResponses := mockBackupResponses[dropStoreID]
+	remainStoreFirstLoad := make(chan struct{})
+	var remainStoreFirstLoadOnce sync.Once
 	lock.Lock()
 	mockBackupResponses[dropStoreID] = nil
 	lock.Unlock()
@@ -616,6 +747,13 @@ func TestMainBackupLoop(t *testing.T) {
 	mainLoop = &backup.MainBackupLoop{
 		BackupSender: &mockBackupBackupSender{
 			backupResponses: mockBackupResponses,
+			afterLoad: func(storeID uint64) {
+				if storeID == remainStoreID {
+					remainStoreFirstLoadOnce.Do(func() {
+						close(remainStoreFirstLoad)
+					})
+				}
+			},
 		},
 
 		BackupReq:               backuppb.BackupRequest{},
@@ -626,10 +764,9 @@ func TestMainBackupLoop(t *testing.T) {
 		GetBackupClientCallBack: mockGetBackupClientCallBack,
 	}
 	go func() {
-		// mock region leader balance behaviour.
-		time.Sleep(500 * time.Millisecond)
+		// Mock region leader balance after store 1 has loaded its first partial response set.
+		<-remainStoreFirstLoad
 		lock.Lock()
-		// store 1 has the range after some while.
 		mockBackupResponses[remainStoreID] = append(mockBackupResponses[remainStoreID], dropBackupResponses...)
 		lock.Unlock()
 	}()

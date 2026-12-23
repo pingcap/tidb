@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -223,21 +224,23 @@ func TestLoadRangeBatchDataReleasesReadersWhileWaitingForDownstream(t *testing.T
 	}})
 	extEngine := NewExternalEngine(
 		ctx,
-		store,
-		dataFiles,
-		statFiles,
-		[]byte{1},
-		[]byte{3},
-		[][]byte{{1}, {2}, {3}},
-		[][]byte{{1}, {2}, {3}},
+		&EngineConfig{
+			ExtStore:      store,
+			DataFiles:     dataFiles,
+			StatFiles:     statFiles,
+			StartKey:      []byte{1},
+			EndKey:        []byte{3},
+			JobKeys:       [][]byte{{1}, {2}, {3}},
+			SplitKeys:     [][]byte{{1}, {2}, {3}},
+			TotalFileSize: 2,
+			TotalKVCount:  2,
+			CheckHotspot:  true,
+			MemCapacity:   4 * units.MiB,
+			OnDup:         engineapi.OnDuplicateKeyIgnore,
+			FilePrefix:    "/",
+		},
 		1,
 		123,
-		2,
-		2,
-		true,
-		4*units.MiB,
-		engineapi.OnDuplicateKeyIgnore,
-		"/",
 	)
 	t.Cleanup(func() {
 		require.NoError(t, extEngine.Close())
@@ -304,6 +307,72 @@ func readKVFile(t *testing.T, store storeapi.Storage, filename string) []simples
 	return kvs
 }
 
+func TestEngineSortConcurrency(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	var workers sync.WaitGroup
+	defer func() {
+		cancel()
+		workers.Wait()
+	}()
+	store := objstore.NewMemStorage()
+	dataFiles, statFiles := prepareKVFiles(t, store, [][]simplesst.KVPair{
+		{{Key: []byte{1}, Value: []byte("v1")}, {Key: []byte{3}, Value: []byte("v3")}},
+		{{Key: []byte{2}, Value: []byte("v2")}, {Key: []byte{4}, Value: []byte("v4")}},
+	})
+	resume := []chan struct{}{make(chan struct{}), make(chan struct{})}
+	entered := make(chan struct{}, 2)
+	var checkpoints [2]sync.Once
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ingestor/globalsort/duringSortKVs", func(e *Engine) {
+		idx := int(e.workerConcurrency.Load()) - 1
+		checkpoints[idx].Do(func() {
+			entered <- struct{}{}
+			select {
+			case <-resume[idx]:
+			case <-ctx.Done():
+			}
+		})
+	})
+	outputs := make([]chan engineapi.DataAndRanges, 2)
+	results := make([]chan error, 2)
+	for i := range 2 {
+		e := NewExternalEngine(ctx, &EngineConfig{
+			ExtStore: store, DataFiles: dataFiles, StatFiles: statFiles,
+			StartKey: []byte{1}, EndKey: []byte{5},
+			JobKeys: [][]byte{{1}, {5}}, SplitKeys: [][]byte{{1}, {5}},
+			MemCapacity: 16 * units.MiB, OnDup: engineapi.OnDuplicateKeyError,
+		}, i+1, 123)
+		t.Cleanup(func() { require.NoError(t, e.Close()) })
+		outputs[i] = make(chan engineapi.DataAndRanges, 1)
+		results[i] = make(chan error, 1)
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			results[i] <- e.LoadIngestData(ctx, outputs[i])
+		}()
+		select {
+		case <-entered:
+		case err := <-results[i]:
+			t.Fatalf("engine finished before the sort checkpoint: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	// Finish the first engine before the second while both sort calls overlap.
+	for i := range 2 {
+		close(resume[i])
+		require.NoError(t, <-results[i])
+		dr := <-outputs[i]
+		dr.Data.IncRef()
+		require.Equal(t, []simplesst.KVPair{
+			{Key: []byte{1}, Value: []byte("v1")},
+			{Key: []byte{2}, Value: []byte("v2")},
+			{Key: []byte{3}, Value: []byte("v3")},
+			{Key: []byte{4}, Value: []byte("v4")},
+		}, getAllDataFromDataAndRanges(t, &dr))
+		dr.Data.DecRef()
+	}
+}
+
 func TestEngineOnDup(t *testing.T) {
 	ctx := context.Background()
 	contents := [][]simplesst.KVPair{{
@@ -319,18 +388,23 @@ func TestEngineOnDup(t *testing.T) {
 	getEngineFn := func(store storeapi.Storage, onDup engineapi.OnDuplicateKey, inDataFiles, inStatFiles []string) *Engine {
 		return NewExternalEngine(
 			ctx,
-			store, inDataFiles, inStatFiles,
-			[]byte{1}, []byte{5},
-			[][]byte{{1}, {2}, {3}, {4}, {5}},
-			[][]byte{{1}, {3}, {5}},
+			&EngineConfig{
+				ExtStore:      store,
+				DataFiles:     inDataFiles,
+				StatFiles:     inStatFiles,
+				StartKey:      []byte{1},
+				EndKey:        []byte{5},
+				JobKeys:       [][]byte{{1}, {2}, {3}, {4}, {5}},
+				SplitKeys:     [][]byte{{1}, {3}, {5}},
+				TotalFileSize: 456,
+				TotalKVCount:  789,
+				CheckHotspot:  true,
+				MemCapacity:   16 * units.GiB,
+				OnDup:         onDup,
+				FilePrefix:    "/",
+			},
 			10,
 			123,
-			456,
-			789,
-			true,
-			16*units.GiB,
-			onDup,
-			"/",
 		)
 	}
 
@@ -431,6 +505,41 @@ func TestEngineOnDup(t *testing.T) {
 		}
 	})
 
+	t.Run("record different values across parallel partitions", func(t *testing.T) {
+		const dupCount = 16 * 1024
+		pairs := make([]simplesst.KVPair, dupCount, dupCount+1)
+		expected := make(map[string][]byte, dupCount)
+		for i := range pairs {
+			key := append([]byte{1}, fmt.Appendf(nil, "%08d", i/2)...)
+			value := fmt.Appendf(nil, "value-%08d", i)
+			pairs[i] = simplesst.KVPair{Key: key, Value: value}
+			expected[string(value)] = key
+		}
+		unique := simplesst.KVPair{Key: []byte{2}, Value: []byte("unique")}
+		pairs = append(pairs, unique)
+		store := objstore.NewMemStorage()
+		dfiles, sfiles := prepareKVFiles(t, store, [][]simplesst.KVPair{pairs})
+		extEngine := getEngineFn(store, engineapi.OnDuplicateKeyRecord, dfiles, sfiles)
+		t.Cleanup(func() { require.NoError(t, extEngine.Close()) })
+		loadDataCh := make(chan engineapi.DataAndRanges, 4)
+		require.NoError(t, extEngine.LoadIngestData(ctx, loadDataCh))
+		require.Len(t, loadDataCh, 1)
+		dataAndRanges := <-loadDataCh
+		dataAndRanges.Data.IncRef()
+		defer dataAndRanges.Data.DecRef()
+		require.Equal(t, []simplesst.KVPair{unique}, getAllDataFromDataAndRanges(t, &dataAndRanges))
+		info := extEngine.ConflictInfo()
+		require.EqualValues(t, dupCount, info.Count)
+		require.Len(t, info.Files, 1)
+		dupPairs := readKVFile(t, store, info.Files[0])
+		require.Len(t, dupPairs, dupCount)
+		for _, pair := range dupPairs {
+			require.Equal(t, expected[string(pair.Value)], pair.Key)
+			delete(expected, string(pair.Value))
+		}
+		require.Empty(t, expected)
+	})
+
 	t.Run("on duplicate record or remove, all duplicated", func(t *testing.T) {
 		for _, od := range []engineapi.OnDuplicateKey{engineapi.OnDuplicateKeyRecord, engineapi.OnDuplicateKeyRemove} {
 			store := objstore.NewMemStorage()
@@ -495,18 +604,23 @@ func TestLoadIngestDataMultiBatch(t *testing.T) {
 	jobKeys := [][]byte{{1}, {3}, {5}, {7}, {9}}
 	extEngine := NewExternalEngine(
 		ctx,
-		store, dataFiles, statFiles,
-		[]byte{1}, []byte{9},
-		jobKeys,
-		[][]byte{{1}, {5}, {9}},
+		&EngineConfig{
+			ExtStore:      store,
+			DataFiles:     dataFiles,
+			StatFiles:     statFiles,
+			StartKey:      []byte{1},
+			EndKey:        []byte{9},
+			JobKeys:       jobKeys,
+			SplitKeys:     [][]byte{{1}, {5}, {9}},
+			TotalFileSize: 456,
+			TotalKVCount:  8,
+			CheckHotspot:  true,
+			MemCapacity:   16 * units.GiB,
+			OnDup:         engineapi.OnDuplicateKeyError,
+			FilePrefix:    "/",
+		},
 		2, // workerConcurrency — forces 2 batches
 		123,
-		456,
-		8,
-		true,
-		16*units.GiB,
-		engineapi.OnDuplicateKeyError,
-		"/",
 	)
 	t.Cleanup(func() {
 		require.NoError(t, extEngine.Close())
@@ -536,6 +650,23 @@ func TestLoadIngestDataMultiBatch(t *testing.T) {
 type dummyWorker struct{}
 
 func (w *dummyWorker) Tune(int32, bool) {
+}
+
+type blockingReleaseAllocator struct {
+	firstFreeStarted chan struct{}
+	continueFree     chan struct{}
+	freeCount        atomic.Int32
+}
+
+func (a *blockingReleaseAllocator) Alloc(n int) []byte {
+	return make([]byte, n)
+}
+
+func (a *blockingReleaseAllocator) Free(_ []byte) {
+	if a.freeCount.Inc() == 1 {
+		close(a.firstFreeStarted)
+		<-a.continueFree
+	}
 }
 
 func TestChangeEngineConcurrency(t *testing.T) {
@@ -613,5 +744,103 @@ func TestChangeEngineConcurrency(t *testing.T) {
 		}, 3*time.Second, 10*time.Millisecond)
 		require.NoError(t, e.UpdateResource(context.Background(), 8, 1024))
 		require.NoError(t, eg.Wait())
+	})
+
+	t.Run("wait for memory buffers to be released", func(t *testing.T) {
+		testfailpoint.Enable(t,
+			"github.com/pingcap/tidb/pkg/ingestor/globalsort/fastHandleConcurrencyChangeTicker",
+			"return(true)")
+
+		allocator := &blockingReleaseAllocator{
+			firstFreeStarted: make(chan struct{}),
+			continueFree:     make(chan struct{}),
+		}
+		bufPool := membuf.NewPool(
+			membuf.WithBlockNum(0),
+			membuf.WithBlockSize(1),
+			membuf.WithAllocator(allocator),
+		)
+		buf := bufPool.NewBuffer()
+		buf.AllocBytes(1)
+		buf.AllocBytes(1)
+
+		resizeEngine := &Engine{
+			smallBlockBufPool: bufPool,
+			workerConcurrency: *atomic.NewInt32(2),
+			readyCh:           make(chan struct{}, 1),
+			memLimit:          2,
+		}
+		t.Cleanup(func() {
+			require.NoError(t, resizeEngine.Close())
+		})
+
+		data := resizeEngine.buildIngestData(nil, []*membuf.Buffer{buf})
+		require.False(t, data.released.Load())
+		data.IncRef()
+		resizeEngine.activeIngestDataFlags = append(resizeEngine.activeIngestDataFlags, data.released)
+		onRelease := data.onRelease
+		releaseCallbackStartedCh := make(chan struct{})
+		continueReleaseCallbackCh := make(chan struct{})
+		var releaseCallbackCount atomic.Int32
+		data.onRelease = func() {
+			releaseCallbackCount.Inc()
+			close(releaseCallbackStartedCh)
+			<-continueReleaseCallbackCh
+			onRelease()
+		}
+
+		flagsCheckedCh := make(chan struct{})
+		continueAfterCheckCh := make(chan struct{})
+		testfailpoint.EnableCall(t,
+			"github.com/pingcap/tidb/pkg/ingestor/globalsort/afterUpdateActiveIngestDataFlags",
+			func() {
+				flagsCheckedCh <- struct{}{}
+				<-continueAfterCheckCh
+			})
+
+		releaseResultCh := make(chan any, 1)
+		go func() {
+			defer func() {
+				releaseResultCh <- recover()
+			}()
+			data.DecRef()
+		}()
+		<-allocator.firstFreeStarted
+		require.False(t, data.released.Load())
+
+		resizeDoneCh := make(chan int, 1)
+		resizeStartedAt := time.Now()
+		go func() {
+			resizeDoneCh <- resizeEngine.handleConcurrencyChange(context.Background(), 1)
+		}()
+
+		<-flagsCheckedCh
+		require.Len(t, resizeEngine.activeIngestDataFlags, 1,
+			"engine treated data as released before its buffers were returned")
+		close(allocator.continueFree)
+		<-releaseCallbackStartedCh
+
+		continueAfterCheckCh <- struct{}{}
+		<-flagsCheckedCh
+		require.Len(t, resizeEngine.activeIngestDataFlags, 1,
+			"engine treated data as released before its release callback completed")
+		close(continueReleaseCallbackCh)
+		releasePanic := <-releaseResultCh
+		require.True(t, data.released.Load())
+
+		continueAfterCheckCh <- struct{}{}
+		<-flagsCheckedCh
+		require.Empty(t, resizeEngine.activeIngestDataFlags,
+			"engine did not observe the completed release")
+		continueAfterCheckCh <- struct{}{}
+		newBatchSize := <-resizeDoneCh
+
+		require.Less(t, time.Since(resizeStartedAt), time.Second,
+			"test should not wait for the production resize ticker")
+		require.Equal(t, 2, newBatchSize)
+		require.Nil(t, releasePanic)
+		require.EqualValues(t, 2, allocator.freeCount.Load())
+		require.EqualValues(t, 1, releaseCallbackCount.Load())
+		require.Zero(t, resizeEngine.inFlightDataCount.Load())
 	})
 }

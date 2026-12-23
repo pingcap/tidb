@@ -225,7 +225,7 @@ func (p *PhysicalHashJoin) explainInfo(normalized bool) string {
 			return expression.SortedExplainNormalizedExpressionList(exprs)
 		}
 	}
-	redact := p.SCtx().GetSessionVars().EnableRedactLog
+	redact := p.SCtx().GetSessionVars().PlanRedactLog()
 	buffer := new(strings.Builder)
 
 	if len(p.EqualConditions) == 0 {
@@ -534,8 +534,8 @@ func (p *PhysicalHashJoin) ToPB(ctx *base.BuildPBContext, storeType kv.StoreType
 
 	var otherConditionsInJoin expression.CNFExprs
 	var otherEqConditionsFromIn expression.CNFExprs
-	/// For anti join, equal conditions from `in` clause requires additional processing,
-	/// for example, treat `null` as true.
+	// For anti-semi and outer-semi joins, equal conditions from `in` clauses need
+	// null-aware handling (distinct from ordinary residual predicates) in TiFlash.
 	if p.JoinType == base.AntiSemiJoin || p.JoinType == base.AntiLeftOuterSemiJoin || p.JoinType == base.LeftOuterSemiJoin {
 		for _, condition := range p.OtherConditions {
 			if expression.IsEQCondFromIn(condition) {
@@ -615,6 +615,7 @@ func (p *PhysicalHashJoin) ToPB(ctx *base.BuildPBContext, storeType kv.StoreType
 		Children:                []*tipb.Executor{lChildren, rChildren},
 		IsNullAwareSemiJoin:     &isNullAwareSemiJoin,
 		RuntimeFilterList:       rfListPB,
+		IsNullEq:                p.IsNullEQ,
 	}
 
 	executorID := p.ExplainID().String()

@@ -19,7 +19,6 @@ import (
 	"encoding/json"
 	"fmt"
 	goast "go/ast"
-	"go/parser"
 	"go/token"
 	"strconv"
 	"testing"
@@ -67,6 +66,7 @@ func TestJobCodec(t *testing.T) {
 		ID:         1,
 		TableID:    2,
 		SchemaID:   1,
+		RU:         12.5,
 		BinlogInfo: &HistoryInfo{},
 		ReorgMeta: &DDLReorgMeta{
 			Location: &TimeZoneLocation{Name: tzName, Offset: tzOffset},
@@ -76,6 +76,7 @@ func TestJobCodec(t *testing.T) {
 	job.BinlogInfo.AddDBInfo(123, &DBInfo{ID: 1, Name: ast.NewCIStr("test_history_db")})
 	job.BinlogInfo.AddTableInfo(123, &TableInfo{ID: 1, Name: ast.NewCIStr("test_history_tbl")})
 	job.SetResumeReason(JobResumeReasonKVDiskFull)
+	job.SessionVars = map[string]string{"__tidb_mview_build_read_only_schema": "test"}
 
 	require.Equal(t, false, job.IsCancelled())
 	b, err := job.Encode(false)
@@ -83,6 +84,8 @@ func TestJobCodec(t *testing.T) {
 	newJob := &Job{}
 	err = newJob.Decode(b)
 	require.NoError(t, err)
+	require.Equal(t, job.RU, newJob.RU)
+	require.Equal(t, job.SessionVars, newJob.SessionVars)
 	require.Equal(t, job.BinlogInfo, newJob.BinlogInfo)
 	require.NoError(t, err)
 	require.Greater(t, len(newJob.String()), 0)
@@ -96,6 +99,7 @@ func TestJobCodec(t *testing.T) {
 	newJob = &Job{}
 	err = newJob.Decode(b1)
 	require.NoError(t, err)
+	require.Equal(t, job.RU, newJob.RU)
 	require.Equal(t, &HistoryInfo{}, newJob.BinlogInfo)
 	require.NoError(t, err)
 	require.Greater(t, len(newJob.String()), 0)
@@ -105,7 +109,16 @@ func TestJobCodec(t *testing.T) {
 	newJob = &Job{}
 	err = newJob.Decode(b2)
 	require.NoError(t, err)
+	require.Equal(t, job.RU, newJob.RU)
 	require.Greater(t, len(newJob.String()), 0)
+	legacyJob := &Job{}
+	require.NoError(t, legacyJob.Decode([]byte(`{"id":1}`)))
+	require.Zero(t, legacyJob.RU)
+	require.Empty(t, legacyJob.SessionVars)
+	zeroRUJobBytes, err := legacyJob.Encode(true)
+	require.NoError(t, err)
+	require.NotContains(t, string(zeroRUJobBytes), `"ru"`)
+	require.NotContains(t, string(zeroRUJobBytes), `"session_vars"`)
 
 	job.State = JobStateDone
 	require.True(t, job.IsDone())
@@ -166,17 +179,20 @@ func TestLocation(t *testing.T) {
 
 func TestJobClone(t *testing.T) {
 	job := &Job{
-		Version:         JobVersion1,
-		ID:              100,
-		Type:            ActionCreateTable,
-		SchemaID:        101,
-		TableID:         102,
-		SchemaName:      "test",
-		TableName:       "t",
-		State:           JobStateDone,
-		MultiSchemaInfo: nil,
-		ResumeReason:    &JobResumeReason{Type: JobResumeReasonKVDiskFull},
+		Version:             JobVersion1,
+		CheckSchemaReadOnly: true,
+		ID:                  100,
+		Type:                ActionCreateTable,
+		SchemaID:            101,
+		TableID:             102,
+		SchemaName:          "test",
+		TableName:           "t",
+		State:               JobStateDone,
+		RU:                  12.5,
+		MultiSchemaInfo:     nil,
+		ResumeReason:        &JobResumeReason{Type: JobResumeReasonKVDiskFull},
 	}
+	job.SessionVars = map[string]string{"__tidb_mview_build_read_only_schema": "test"}
 	clone := job.Clone()
 	require.Equal(t, job.ID, clone.ID)
 	require.Equal(t, job.Type, clone.Type)
@@ -185,13 +201,17 @@ func TestJobClone(t *testing.T) {
 	require.Equal(t, job.SchemaName, clone.SchemaName)
 	require.Equal(t, job.TableName, clone.TableName)
 	require.Equal(t, job.State, clone.State)
+	require.Equal(t, job.RU, clone.RU)
 	require.Equal(t, job.MultiSchemaInfo, clone.MultiSchemaInfo)
 	require.Equal(t, job.ResumeReason, clone.ResumeReason)
+	require.Equal(t, job.SessionVars, clone.SessionVars)
+	require.True(t, clone.CheckSchemaReadOnly)
 }
 
 func TestSubJobToProxyJobWithResumeReason(t *testing.T) {
 	parentJob := &Job{
 		ID:           100,
+		RU:           12.5,
 		ResumeReason: &JobResumeReason{Type: JobResumeReasonKVDiskFull},
 	}
 	subJob := &SubJob{
@@ -200,6 +220,7 @@ func TestSubJobToProxyJobWithResumeReason(t *testing.T) {
 	}
 	proxyJob := subJob.ToProxyJob(parentJob, 0)
 	require.True(t, proxyJob.HasResumeReason(JobResumeReasonKVDiskFull))
+	require.Equal(t, parentJob.RU, proxyJob.RU)
 }
 
 func TestJobSize(t *testing.T) {
@@ -207,8 +228,8 @@ func TestJobSize(t *testing.T) {
 - SubJob.FromProxyJob()
 - SubJob.ToProxyJob()
 `
-	require.Equal(t, 416, int(unsafe.Sizeof(Job{})), msg)
-	require.Equal(t, 144, int(unsafe.Sizeof(SubJob{})), msg)
+	require.Equal(t, 424, int(unsafe.Sizeof(Job{})), msg)
+	require.Equal(t, 168, int(unsafe.Sizeof(SubJob{})), msg)
 }
 
 func TestBackfillMetaCodec(t *testing.T) {
@@ -238,6 +259,7 @@ func TestMayNeedReorg(t *testing.T) {
 		ActionAlterTablePartitioning,
 		ActionAddIndex,
 		ActionAddPrimaryKey,
+		ActionCreateMaterializedView,
 	}
 	generalJobTypes := []ActionType{
 		ActionCreateTable,
@@ -262,6 +284,15 @@ func TestMayNeedReorg(t *testing.T) {
 		job.Type = jobType
 		require.False(t, job.MayNeedReorg())
 	}
+}
+
+func TestCreateMaterializedViewRollbackable(t *testing.T) {
+	job := &Job{Type: ActionCreateMaterializedView, SchemaState: StateNone}
+	require.True(t, job.IsRollbackable())
+	job.SchemaState = StateWriteReorganization
+	require.True(t, job.IsRollbackable())
+	job.SchemaState = StatePublic
+	require.False(t, job.IsRollbackable())
 }
 
 func TestInFinalState(t *testing.T) {
@@ -292,42 +323,14 @@ func TestSchemaState(t *testing.T) {
 }
 
 func TestActionTypeReserved(t *testing.T) {
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "job.go", jobSrc, 0)
-	require.NoError(t, err)
-
 	const reservedStart = int64(200)
 	const reservedEnd = int64(256)
 
-	for _, decl := range f.Decls {
-		genDecl, ok := decl.(*goast.GenDecl)
-		if !ok || genDecl.Tok != token.CONST {
-			continue
-		}
-
-		var prevType goast.Expr
-		for _, spec := range genDecl.Specs {
-			valueSpec, ok := spec.(*goast.ValueSpec)
-			require.True(t, ok)
-
-			if valueSpec.Type != nil {
-				prevType = valueSpec.Type
-			}
-			if !isIdentName(prevType, "ActionType") {
-				continue
-			}
-
-			require.Greaterf(t, len(valueSpec.Values), 0, "unexpected ActionType spec without value: %v", valueSpec.Names)
-
-			for i, name := range valueSpec.Names {
-				expr := valueSpec.Values[min(i, len(valueSpec.Values)-1)]
-				value, ok := int64Value(expr)
-				require.Truef(t, ok, "unexpected ActionType value for %s: %T", name.Name, expr)
-				require.Falsef(t, value >= reservedStart && value < reservedEnd,
-					"action %s must not be in reserved range [%d, %d), but got %d",
-					name.Name, reservedStart, reservedEnd, value)
-			}
-		}
+	for tp, name := range declaredActionTypes(t) {
+		value := int64(tp)
+		require.Falsef(t, value >= reservedStart && value < reservedEnd,
+			"action %s must not be in reserved range [%d, %d), but got %d",
+			name, reservedStart, reservedEnd, value)
 	}
 }
 
@@ -347,7 +350,11 @@ func TestString(t *testing.T) {
 		{ActionCreateSchema, "create schema"},
 		{ActionDropSchema, "drop schema"},
 		{ActionCreateTable, "create table"},
+		{ActionCreateMaterializedViewShadow, "create materialized view shadow table"},
+		{ActionDropMaterializedViewShadow, "drop materialized view shadow table"},
 		{ActionDropTable, "drop table"},
+		{ActionDropMaterializedView, "drop materialized view"},
+		{ActionDropMaterializedViewLog, "drop materialized view log"},
 		{ActionAddIndex, "add index"},
 		{ActionDropIndex, "drop index"},
 		{ActionAddColumn, "add column"},
@@ -357,6 +364,7 @@ func TestString(t *testing.T) {
 		{ActionAlterTablePartitionPlacement, "alter table partition placement"},
 		{ActionAlterNoCacheTable, "alter table nocache"},
 		{ActionAlterTableAffinity, "alter table affinity"},
+		{ActionAlterTableAffinityPolicy, "alter table affinity policy"},
 		{ActionAlterTableSoftDeleteInfo, "alter soft delete info"},
 		{ActionModifySchemaSoftDeleteAndActiveActive, "modify schema soft delete and active active"},
 	}

@@ -44,7 +44,6 @@ type DistSQLContext struct {
 	OriginalSQL            string
 	KVVars                 *tikvstore.Variables
 	KvExecCounter          *stmtstats.KvExecCounter
-	RUV2Metrics            *execdetails.RUV2Metrics
 	SessionMemTracker      *memory.Tracker
 
 	Location         *time.Location
@@ -63,6 +62,7 @@ type DistSQLContext struct {
 	TiFlashQuerySpillRatio               float64
 	TiFlashHashJoinVersion               string
 
+	QueryCopStoreLimiter          *kv.QueryCopStoreLimiter
 	DistSQLConcurrency            int
 	ReplicaReadType               kv.ReplicaReadType
 	WeakConsistency               bool
@@ -87,7 +87,8 @@ type DistSQLContext struct {
 	MaxKeysRead                   uint64
 	// MaxKeysReadCounter, when non-nil, is the shared atomic accumulator used by
 	// copIterator to enforce a statement-wide max_keys_read budget across all
-	// coprocessor iterators belonging to the same statement. nil when MaxKeysRead == 0.
+	// coprocessor iterators belonging to the same statement. It also feeds
+	// tidb_keys_examined.
 	MaxKeysReadCounter *atomic.Uint64
 
 	ReplicaClosestReadThreshold int64

@@ -108,6 +108,12 @@ func NewAddIndexIngestPipeline(
 	concurrency int,
 	collector execute.Collector,
 ) (*operator.AsyncPipeline, error) {
+	var injectedErr error
+	failpoint.InjectCall("mockNewAddIndexIngestPipelineError", &injectedErr)
+	if injectedErr != nil {
+		return nil, injectedErr
+	}
+
 	indexes, err := indexesForBackfill(tbl, idxInfos)
 	if err != nil {
 		return nil, err
@@ -542,8 +548,9 @@ func (w *tableScanWorker) scanRecords(task TableScanTask, sender func(IndexRecor
 		execDetails kvutil.ExecDetails
 	)
 
-	// Local ingest may trigger partial import/reset while the scan transaction is
-	// still open, so only the global-sort path can stream results immediately.
+	// Local ingest buffers the whole task so the scan transaction rolls back before
+	// sending chunks to writers. Otherwise, a partial import can stall the writers
+	// and keep the scan transaction open long enough to block TiKV GC.
 	enableStreaming := w.reorgMeta.UseCloudStorage
 	failpoint.InjectCall("checkEnableStreaming", enableStreaming)
 	sendResult := func(idxResult IndexRecordChunk) {
@@ -976,6 +983,11 @@ func (s *indexWriteResultSink) collectResult() error {
 			return s.ctx.Err()
 		case rs, ok := <-s.source.Channel():
 			if !ok {
+				// The worker pool also closes the channel after the context is
+				// canceled; do not start the final flush and import then.
+				if err := s.ctx.Err(); err != nil {
+					return err
+				}
 				err := s.flush()
 				if err != nil {
 					s.ctx.OnError(err)
@@ -1227,6 +1239,7 @@ func (w *mergeTempIndexWorker) HandleTask(task tempIndexScanTask, sender func(te
 	failpoint.Inject("injectPanicForTableScan", func() {
 		panic("mock panic")
 	})
+	w.buffers.scanWindow = scanWindow{}
 	start := task.Start
 	done := false
 	for !done {
@@ -1236,6 +1249,12 @@ func (w *mergeTempIndexWorker) HandleTask(task tempIndexScanTask, sender func(te
 			return err
 		}
 		sender(rs)
+		// Test hook: fail the subtask after a range has been committed, so the
+		// retry path resets the subtask summary and only the remaining ranges are
+		// accounted again. It exercises the best-effort merge RU accounting.
+		failpoint.Inject("mockMergeTempIndexFailAfterRange", func() {
+			failpoint.Return(errors.New("mock failure after a committed merge temp index range"))
+		})
 		done = rs.done
 		start = rs.nextKey
 	}
@@ -1307,6 +1326,9 @@ func (w *mergeTempIndexWorker) handleOneRange(
 
 				result.addCount++
 			}
+			// Record the committed transaction size so the merge task can account
+			// RU from it, mirroring the transactional backfill workers.
+			result.writtenBytes = txn.Size()
 			return nil
 		})
 		if err != nil {
@@ -1327,6 +1349,7 @@ func (w *mergeTempIndexWorker) handleOneRange(
 			w.ctx.OnError(err)
 			return result, err
 		}
+		w.buffers.scanWindow = result.nextWindow
 		break
 	}
 
@@ -1382,7 +1405,7 @@ func (s *tempIndexResultSink) collectResult() error {
 			if !ok {
 				return nil
 			}
-			s.collector.Processed(0, int64(rs.addCount))
+			s.collector.Processed(int64(rs.writtenBytes), int64(rs.addCount))
 		}
 	}
 }

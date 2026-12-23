@@ -28,8 +28,8 @@ func TestProcedureVisitorCover(t *testing.T) {
 		&ast.ProcedureDecl{},
 	}
 	for _, v := range stmts {
-		v.Accept(visitor{})
-		v.Accept(visitor1{})
+		ast.Walk(v, visitor{})
+		ast.Walk(v, visitor1{})
 	}
 	stmts2 := []ast.StmtNode{
 		&ast.ProcedureBlock{},
@@ -37,8 +37,8 @@ func TestProcedureVisitorCover(t *testing.T) {
 		&ast.DropProcedureStmt{},
 	}
 	for _, v := range stmts2 {
-		v.Accept(visitor{})
-		v.Accept(visitor1{})
+		ast.Walk(v, visitor{})
+		ast.Walk(v, visitor1{})
 	}
 }
 func TestProcedure(t *testing.T) {
@@ -99,6 +99,10 @@ func TestProcedure(t *testing.T) {
 		`create procedure proc_2() begin labelname: while id < 10 do set id = id + 1; select 1; end while; end`,
 		`create procedure proc_2() begin labelname: while id < 10 do set id = id + 1; select 1; end while labelname; end`,
 		`create procedure proc_2(id int) begin labelname: REPEAT set id = id + 1; select 1; UNTIL id < 10 end REPEAT labelname; end`,
+		`create procedure proc_2() begin declare ngram int;declare standard CURSOR for select 1; select 1;open standard; fetch next from standard into ngram; close standard; end;`,
+		`create procedure proc_2() ngram: begin declare a int; end ngram;`,
+		`create procedure proc_2() begin ngram: while id < 10 do iterate ngram; end while ngram; end`,
+		`create procedure proc_2() begin ngram: while id < 10 do leave ngram; end while ngram; end`,
 	}
 	for _, testcase := range testcases {
 		stmt, _, err := p.Parse(testcase, "", "")
@@ -134,8 +138,8 @@ func TestProcedureVisitor(t *testing.T) {
 		stmts, _, err := parse.Parse(sql, "", "")
 		require.NoError(t, err)
 		for _, stmt := range stmts {
-			stmt.Accept(visitor{})
-			stmt.Accept(visitor1{})
+			ast.Walk(stmt, visitor{})
+			ast.Walk(stmt, visitor1{})
 		}
 	}
 }

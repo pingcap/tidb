@@ -15,6 +15,7 @@
 package infosync
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -394,14 +396,12 @@ func MustGetTiFlashProgressWithCircuitBreaker(ctx context.Context, tableID int64
 	defer cancel()
 
 	progress, err := MustGetTiFlashProgress(ctx, tableID, replicaCount, tiFlashStores, tikvStores)
-	if err != nil {
-		if ctx.Err() != nil {
-			return 1.0, true, nil
-		}
-		return 0, false, err
-	}
+	// Context has been timed out, return progress as 1.0 and indicate that the circuit breaker was triggered.
 	if ctx.Err() != nil {
 		return 1.0, true, nil
+	}
+	if err != nil {
+		return 0, false, err
 	}
 	return progress, false, nil
 }
@@ -446,6 +446,9 @@ func pdResponseHandler(resp *http.Response, res any) error {
 	defer func() { terror.Log(resp.Body.Close()) }()
 	bodyBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
+		if resp.StatusCode != http.StatusOK {
+			return &pdHTTPStatusError{error: err, statusCode: resp.StatusCode}
+		}
 		return err
 	}
 	if resp.StatusCode == http.StatusOK {
@@ -460,10 +463,20 @@ func pdResponseHandler(resp *http.Response, res any) error {
 		zap.String("url", resp.Request.URL.RequestURI()),
 		zap.Int("http status", resp.StatusCode),
 	)
-	if resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusPreconditionFailed {
-		return ErrHTTPServiceError.FastGen("%s", bodyBytes)
+	// Placement and other PD callers rely on the legacy handling of these
+	// statuses. Affinity requests need to distinguish them from success.
+	if !isAffinityGroupAPIPath(resp.Request.URL.Path) &&
+		(resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusPreconditionFailed) {
+		return nil
 	}
-	return nil
+	return &pdHTTPStatusError{
+		error:      ErrHTTPServiceError.FastGen("%s", bodyBytes),
+		statusCode: resp.StatusCode,
+	}
+}
+
+func isAffinityGroupAPIPath(reqPath string) bool {
+	return reqPath == pdhttp.AffinityGroups || strings.HasSuffix(reqPath, pdhttp.AffinityGroups) || strings.Contains(reqPath, pdhttp.AffinityGroups+"/")
 }
 
 // GetAllRuleBundles is used to get all rule bundles from PD It is used to load full rules from PD while fullload infoschema.
@@ -920,6 +933,74 @@ func calculateColumnarProgressWithCtx(ctx context.Context, tableID int64, tikvSt
 	return float64(ready) / float64(total), nil
 }
 
+// StorageClassStoreStatus is one non-tombstone TiKV store's contribution to a
+// storage-class transition observation.
+type StorageClassStoreStatus struct {
+	StoreID int64
+	Ready   uint64
+	Total   uint64
+}
+
+// CollectStorageClassStatus fans out requests to all TiKV stores. Any failed
+// non-tombstone store makes the whole observation unusable.
+func CollectStorageClassStatus(ctx context.Context, tableID int64, target string, tikvStores map[int64]pdhttp.StoreInfo) ([]StorageClassStoreStatus, error) {
+	is, err := getGlobalInfoSyncer()
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	if is.tikvCodec == nil {
+		return nil, errors.New("tikv codec is not initialized")
+	}
+	target = strings.ToUpper(target)
+	if target != model.StorageClassTierIA && target != model.StorageClassTierStandard {
+		return nil, errors.Errorf("invalid storage class target %q", target)
+	}
+	requestCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type result struct {
+		store  pdhttp.StoreInfo
+		status helper.StorageClassStatusResp
+		err    error
+	}
+	resultCh := make(chan result, len(tikvStores))
+	requestCount := 0
+	for _, store := range tikvStores {
+		if store.Store.StateName == "Tombstone" {
+			continue
+		}
+		requestCount++
+		go func() {
+			status, err := helper.CollectStorageClassStatusWithCtx(
+				requestCtx, store.Store.StatusAddress, is.tikvCodec.GetKeyspaceID(), tableID, target)
+			resultCh <- result{store: store, status: status, err: err}
+		}()
+	}
+
+	statuses := make([]StorageClassStoreStatus, 0, requestCount)
+	for range requestCount {
+		result := <-resultCh
+		if result.err != nil {
+			cancel()
+			if ctx.Err() != nil {
+				return nil, errors.Trace(ctx.Err())
+			}
+			return nil, errors.Annotatef(result.err,
+				"failed to get storage class status from TiKV store %s in state %s",
+				result.store.Store.StatusAddress, result.store.Store.StateName)
+		}
+		statuses = append(statuses, StorageClassStoreStatus{
+			StoreID: result.store.Store.ID,
+			Ready:   result.status.Ready,
+			Total:   result.status.Total,
+		})
+	}
+	slices.SortFunc(statuses, func(a, b StorageClassStoreStatus) int {
+		return cmp.Compare(a.StoreID, b.StoreID)
+	})
+	return statuses, nil
+}
+
 // UpdateTiFlashProgressCache updates tiflashProgressCache
 func UpdateTiFlashProgressCache(tableID int64, progress float64) error {
 	is, err := getGlobalInfoSyncer()
@@ -950,7 +1031,7 @@ func CleanTiFlashProgressCache() {
 }
 
 // CalculateColumnarIndexProgress calculates columnar index progress
-func CalculateColumnarIndexProgress(tableID, indexID int64, tikvStores map[int64]pdhttp.StoreInfo) (float64, error) {
+func CalculateColumnarIndexProgress(tableID, indexID int64, columnarIndexType model.ColumnarIndexType, tikvStores map[int64]pdhttp.StoreInfo) (float64, error) {
 	is, err := getGlobalInfoSyncer()
 	if err != nil {
 		return 0, errors.Trace(err)
@@ -969,15 +1050,24 @@ func CalculateColumnarIndexProgress(tableID, indexID int64, tikvStores map[int64
 			}
 			continue
 		}
-		indexReady += columnarStatus.VectorIndexReady
+		switch columnarIndexType {
+		case model.ColumnarIndexTypeFulltext:
+			if !columnarStatus.HasFtsIndexReady {
+				return 0, errors.Errorf("fts-index-ready not found in TiKV columnar_status response from %s (store %d); please check TiKV version", addr, storeStat.Store.ID)
+			}
+			indexReady += columnarStatus.FtsIndexReady
+		default:
+			indexReady += columnarStatus.VectorIndexReady
+		}
 		total += columnarStatus.Total
 	}
 	if total == 0 {
 		return 0, nil
 	}
-	logutil.BgLogger().Debug("CalculateColumnarIndexProgress", zap.Int64("tableID", tableID), zap.Int64("indexID", indexID), zap.Uint("indexReady", indexReady), zap.Uint("total", total), zap.Float64("progress", float64(indexReady)/float64(total)))
+	progress := float64(indexReady) / float64(total)
+	logutil.BgLogger().Debug("CalculateColumnarIndexProgress", zap.Int64("tableID", tableID), zap.Int64("indexID", indexID), zap.String("columnarIndexType", columnarIndexType.SQLName()), zap.Uint("indexReady", indexReady), zap.Uint("total", total), zap.Float64("progress", progress))
 
-	return float64(indexReady) / float64(total), nil
+	return progress, nil
 }
 
 // SetTiFlashGroupConfig is a helper function to set tiflash rule group config

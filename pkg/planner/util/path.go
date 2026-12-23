@@ -24,9 +24,11 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/planctx"
 	"github.com/pingcap/tidb/pkg/types"
+	tidbutil "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/ranger"
 	sliceutil "github.com/pingcap/tidb/pkg/util/slice"
+	"github.com/pingcap/tipb/go-tipb"
 )
 
 // IndexLookUpPushDownByType indicates whether to use index lookup push down optimization where it comes.
@@ -54,7 +56,8 @@ type AccessPath struct {
 	// time, i.e. `index_col = correlated_col`. See markConstCol.
 	ConstCols []bool
 	Ranges    []*ranger.Range
-	// CountAfterAccess is the row count after we apply range seek and before we use other filter to filter data.
+	// CountAfterAccess is the row count after range seek or inverted retrieval,
+	// before evaluating IndexFilters and TableFilters.
 	// For index merge path, CountAfterAccess is the row count after partial paths and before we apply table filters.
 	CountAfterAccess float64
 	// MinCountAfterAccess is a lower bound on CountAfterAccess, accounting for risks that could
@@ -74,6 +77,15 @@ type AccessPath struct {
 	EqOrInCondCount int
 	IndexFilters    []expression.Expression
 	TableFilters    []expression.Expression
+	// FTSQueryInfo describes inverted access through Index using AccessConds.
+	// Ranges independently restrict the table's handles. There is no separate
+	// index selection stage, so CountAfterIndex equals CountAfterAccess.
+	// TopK remains a candidate until physical construction checks all filters.
+	FTSQueryInfo *tipb.FTSQueryInfo
+	// NotNullPredicate is an explicit query filter also guaranteed by this index's WHERE col IS NOT NULL.
+	// TODO: Remove this field once partial index planning tracks
+	// which query predicates each access path guarantees.
+	NotNullPredicate expression.Expression
 	// PartialIndexPaths store all index access paths.
 	// If there are extra filters, store them in TableFilters.
 	PartialIndexPaths []*AccessPath
@@ -120,6 +132,11 @@ type AccessPath struct {
 	IndexMergeIsIntersection bool
 	// IndexMergeAccessMVIndex indicates whether this IndexMerge path accesses a MVIndex.
 	IndexMergeAccessMVIndex bool
+	// IndexMergeMVCoveredConds are the JSON predicates (MEMBER OF, JSON_CONTAINS, JSON_OVERLAPS) on a MVIndex
+	// array column that a single-MVIndex IndexMerge path turned into exact index ranges. Every row this path
+	// returns satisfies them, so a parent Selection that holds them (because they can't be pushed down to
+	// TiKV) doesn't need to evaluate them again.
+	IndexMergeMVCoveredConds []expression.Expression
 
 	StoreType kv.StoreType
 
@@ -138,6 +155,8 @@ type AccessPath struct {
 	Forced           bool
 	ForceKeepOrder   bool
 	ForceNoKeepOrder bool
+	// ForceSkipScan marks the path named by a bound SKIP_SCAN hint.
+	ForceSkipScan bool
 	// ForcePartialOrder means whether to force using "current path + partial order optimize".
 	// Only when "Index is Force", "Partial Order is enable" and "Index can match partial order property"
 	// this flag will be set to true.
@@ -162,6 +181,9 @@ type AccessPath struct {
 	// This field is used to rebuild GroupedRanges from ranges using GroupRangesByCols().
 	// It's used in plan cache or Apply.
 	GroupByColIdxs []int
+	// NullsHighColIdxs stores the index columns whose NULL ranges are split into separate groups, so the merge
+	// sort can order NULLs high (NULLS LAST for ASC, NULLS FIRST for DESC). See GroupRangesByCols().
+	NullsHighColIdxs []int
 
 	// Disables plan cache for plans using this Path.
 	NoncacheableReason string
@@ -189,6 +211,8 @@ func (path *AccessPath) Clone() *AccessPath {
 		IndexFilters:                 CloneExprs(path.IndexFilters),
 		TableFilters:                 CloneExprs(path.TableFilters),
 		IndexMergeIsIntersection:     path.IndexMergeIsIntersection,
+		IndexMergeAccessMVIndex:      path.IndexMergeAccessMVIndex,
+		IndexMergeMVCoveredConds:     CloneExprs(path.IndexMergeMVCoveredConds),
 		PartialIndexPaths:            nil,
 		StoreType:                    path.StoreType,
 		IsDNFCond:                    path.IsDNFCond,
@@ -198,13 +222,21 @@ func (path *AccessPath) Clone() *AccessPath {
 		Forced:                       path.Forced,
 		ForceKeepOrder:               path.ForceKeepOrder,
 		ForceNoKeepOrder:             path.ForceNoKeepOrder,
+		ForceSkipScan:                path.ForceSkipScan,
 		ForcePartialOrder:            path.ForcePartialOrder,
 		IsSingleScan:                 path.IsSingleScan,
 		IsUkShardIndexPath:           path.IsUkShardIndexPath,
 		KeepIndexMergeORSourceFilter: path.KeepIndexMergeORSourceFilter,
 		GroupedRanges:                make([][]*ranger.Range, 0, len(path.GroupedRanges)),
 		GroupByColIdxs:               slices.Clone(path.GroupByColIdxs),
+		NullsHighColIdxs:             slices.Clone(path.NullsHighColIdxs),
 		NoncacheableReason:           path.NoncacheableReason,
+	}
+	if path.FTSQueryInfo != nil {
+		ret.FTSQueryInfo = tidbutil.ProtoV1Clone(path.FTSQueryInfo)
+	}
+	if path.NotNullPredicate != nil {
+		ret.NotNullPredicate = path.NotNullPredicate.Clone()
 	}
 	if path.IndexMergeORSourceFilter != nil {
 		ret.IndexMergeORSourceFilter = path.IndexMergeORSourceFilter.Clone()
@@ -248,25 +280,41 @@ func (path *AccessPath) IsTiFlashSimpleTablePath() bool {
 // Each equality it moves also marks the matched index column in AccessPath.ConstCols, so that the
 // order the remaining index columns provide can be recognized. See markConstCol for the reasoning.
 func (path *AccessPath) SplitCorColAccessCondFromFilters(ctx planctx.PlanContext, eqOrInCount int) (access, remained []expression.Expression) {
-	access = make([]expression.Expression, len(path.IdxCols)-eqOrInCount)
-	used := make([]bool, len(path.TableFilters))
+	access, remained = SplitCorColAccessCondFromFilters(ctx, path.TableFilters, path.IdxCols, path.IdxColLens, eqOrInCount)
+	for i, cond := range access {
+		if sf, ok := cond.(*expression.ScalarFunction); ok && sf.FuncName.L == ast.EQ && path.IdxColLens[eqOrInCount+i] == types.UnspecifiedLength {
+			path.markConstCol(eqOrInCount + i)
+		}
+	}
+	return access, remained
+}
+
+// SplitCorColAccessCondFromFilters extracts a correlated access prefix after
+// the constant prefix. It also serves handle range construction, which has no
+// index AccessPath whose identity or predicate classification should be changed.
+func SplitCorColAccessCondFromFilters(ctx planctx.PlanContext, filters []expression.Expression,
+	idxCols []*expression.Column, idxColLens []int, eqOrInCount int) (access, remained []expression.Expression) {
+	access = make([]expression.Expression, len(idxCols)-eqOrInCount)
+	used := make([]bool, len(filters))
 	usedCnt := 0
-	for i := eqOrInCount; i < len(path.IdxCols); i++ {
+	reserved := make([]bool, len(filters))
+	reserveSuffix := false
+	for i := eqOrInCount; i < len(idxCols); i++ {
 		matched := false
-		for j, filter := range path.TableFilters {
+		for j, filter := range filters {
 			if used[j] {
 				continue
 			}
-			colEqConstant := isColEqConstant(filter, path.IdxCols[i])
+			colEqConstant := isColEqConstant(filter, idxCols[i])
 			if i == eqOrInCount && colEqConstant {
-				// If there is a col-eq-constant condition for path.IdxCols[eqOrInCount], it means that range fallback happens
+				// If there is a col-eq-constant condition for idxCols[eqOrInCount], it means that range fallback happens
 				// in DetachCondAndBuildRangeForIndex. In this case we don't consider adding access conditions. Besides, the IF
 				// branch also ensures that there must be some col-eq-corcol condition in access if len(access) > 0, which is
 				// important. If there is no col-eq-corcol condition in access, we would not rebuild ranges, which brings the
 				// correctness issue.
-				return nil, path.TableFilters
+				return nil, filters
 			}
-			colEqCorCol := isColEqCorCol(filter, path.IdxCols[i])
+			colEqCorCol := isColEqCorCol(filter, idxCols[i])
 			if !colEqConstant && !colEqCorCol {
 				continue
 			}
@@ -275,10 +323,13 @@ func (path *AccessPath) SplitCorColAccessCondFromFilters(ctx planctx.PlanContext
 			ctx.GetExprCtx().SetSkipPlanCache("Correlated subquery is not cached currently")
 			matched = true
 			access[i-eqOrInCount] = filter
-			if path.IdxColLens[i] == types.UnspecifiedLength {
+			// A runtime TIMESTAMP bound may be calendar-invalid. Range fallback can
+			// discard this column and the remaining suffix, so keep their predicates.
+			reserveSuffix = reserveSuffix || idxCols[i].RetType.GetType() == mysql.TypeTimestamp
+			reserved[j] = reserveSuffix
+			if idxColLens[i] == types.UnspecifiedLength {
 				used[j] = true
 				usedCnt++
-				path.markConstCol(i)
 			}
 			break
 		}
@@ -286,21 +337,21 @@ func (path *AccessPath) SplitCorColAccessCondFromFilters(ctx planctx.PlanContext
 			// Try a range predicate (LT/GT/LE/GE) with a correlated column.
 			// A range predicate terminates the access prefix, so we only
 			// attempt this when no EQ match was found.
-			for j, filter := range path.TableFilters {
+			for j, filter := range filters {
 				if used[j] {
 					continue
 				}
-				if isColRangeCorCol(filter, path.IdxCols[i]) {
+				if isColRangeCorCol(filter, idxCols[i]) {
 					ctx.GetExprCtx().SetSkipPlanCache("Correlated subquery is not cached currently")
 					access[i-eqOrInCount] = filter
 					// Range predicates must also remain as post-scan filters
 					// because the index range is a superset when prefix lengths
 					// are involved, and to be safe we always keep the filter.
 					access = access[:i-eqOrInCount+1]
-					remained = make([]expression.Expression, 0, len(path.TableFilters)-usedCnt)
+					remained = make([]expression.Expression, 0, len(filters)-usedCnt)
 					for k, ok := range used {
-						if !ok {
-							remained = append(remained, path.TableFilters[k]) // nozero
+						if !ok || reserved[k] {
+							remained = append(remained, filters[k]) // nozero
 						}
 					}
 					return access, remained
@@ -312,8 +363,8 @@ func (path *AccessPath) SplitCorColAccessCondFromFilters(ctx planctx.PlanContext
 	}
 	remained = make([]expression.Expression, 0, len(used)-usedCnt)
 	for i, ok := range used {
-		if !ok {
-			remained = append(remained, path.TableFilters[i]) // nozero
+		if !ok || reserved[i] {
+			remained = append(remained, filters[i]) // nozero
 		}
 	}
 	return access, remained
@@ -325,8 +376,9 @@ func (path *AccessPath) SplitCorColAccessCondFromFilters(ctx planctx.PlanContext
 // The ranger cannot build a range for `index_col = correlated_col` at plan time, so such a
 // column is neither point-ranged in path.Ranges nor marked in ConstCols by
 // DetachCondAndBuildRangeForIndex. The range is instead rebuilt per execution of the inner
-// subtree in ResolveCorrelatedColumns/rebuildIndexRanges, and because the condition is an
-// equality that rebuilt range is always a single point on this column. Hence the index columns
+// subtree in ResolveCorrelatedColumns/rebuildIndexRanges. The equality restricts surviving
+// rows to a single value on this column, even when range fallback requires a residual
+// filter. Hence the index columns
 // after it stay sorted, exactly as they would be for a literal equality, and an ORDER BY on
 // them can be satisfied by the scan order instead of a sort.
 //
@@ -591,8 +643,8 @@ func (path *AccessPath) IsUndetermined() bool {
 // on mvi, it will return many index rows which breaks handle-unique attribute here.
 // So we cannot use mv index path for index join.
 // If path is partial index path:
-// We need to first determine whether we already meet the partial index condition.
-// Currently we don't support that, so we conservatively return true here.
+// The partial-index predicate has already been checked against pushed-down conditions before IndexJoin path
+// enumeration. A remaining partial-index path can be used as the IndexJoin inner path.
 func (path *AccessPath) IsIndexJoinUnapplicable() bool {
-	return path.IsUndetermined()
+	return !path.IsTablePath() && path.Index != nil && path.Index.MVIndex
 }

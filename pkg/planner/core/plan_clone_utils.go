@@ -69,6 +69,7 @@ func FastClonePointGetForPlanCache(newCtx base.PlanContext, src, dst *physicalop
 	dst.SetOutputNames(src.OutputNames())
 	dst.LockWaitTime = src.LockWaitTime
 	dst.Columns = src.Columns
+	dst.MaskingExprs = src.MaskingExprs
 
 	// remaining fields are unnecessary to clone:
 	// cost, planCostInit, planCost, planCostVer2, accessCols
@@ -128,25 +129,30 @@ func cloneDataSource(ds *logicalop.DataSource) *logicalop.DataSource {
 	// Independent slices that PPD replaces.
 	clone.AllConds = append([]expression.Expression(nil), ds.AllConds...)
 	clone.PushedDownConds = append([]expression.Expression(nil), ds.PushedDownConds...)
-	if ds.FtsPushDown != nil {
-		clone.FtsPushDown = &logicalop.FTSPushDown{
-			IndexInfo: ds.FtsPushDown.IndexInfo,
-		}
-		if ds.FtsPushDown.QueryInfo != nil {
-			clone.FtsPushDown.QueryInfo = tidbutil.ProtoV1Clone(ds.FtsPushDown.QueryInfo)
-		}
-	}
+
 	// Deep-clone AccessPaths so the Join and Apply alternatives have fully
 	// independent path objects. Stats derivation (fillIndexPath, etc.) mutates
 	// AccessPath fields in place; without deep cloning, costing one alternative
 	// can corrupt the other and destabilize CBO.
+	//
+	// PossibleAccessPaths holds the same path objects as AllPossibleAccessPaths
+	// (DeriveStats fills the latter and physical optimization reads the former),
+	// so the clone keeps that sharing: cloning the two slices independently would
+	// leave PossibleAccessPaths with paths DeriveStats never fills, and a table
+	// path without ranges becomes a TableDual that returns no rows.
+	clonedPaths := make(map[*util.AccessPath]*util.AccessPath, len(ds.AllPossibleAccessPaths))
 	clone.AllPossibleAccessPaths = make([]*util.AccessPath, len(ds.AllPossibleAccessPaths))
 	for i, ap := range ds.AllPossibleAccessPaths {
 		clone.AllPossibleAccessPaths[i] = ap.Clone()
+		clonedPaths[ap] = clone.AllPossibleAccessPaths[i]
 	}
 	clone.PossibleAccessPaths = make([]*util.AccessPath, len(ds.PossibleAccessPaths))
 	for i, ap := range ds.PossibleAccessPaths {
-		clone.PossibleAccessPaths[i] = ap.Clone()
+		if cloned, ok := clonedPaths[ap]; ok {
+			clone.PossibleAccessPaths[i] = cloned
+		} else {
+			clone.PossibleAccessPaths[i] = ap.Clone()
+		}
 	}
 	// Preserve original stats so DeriveStats returns early for DataSources
 	// that don't receive correlated conditions. Without this, DeriveStats
@@ -269,17 +275,17 @@ func cloneTopN(tn *logicalop.LogicalTopN) (*logicalop.LogicalTopN, bool) {
 	return &clone, true
 }
 
-// freshAccessPath creates a new AccessPath with only the structural identity
-// fields from the source path (Index, StoreType, handle flags, hint flags).
-// Analysis fields (Ranges, AccessConds, IdxCols, etc.) are left at zero so
-// that fillIndexPath / deriveTablePathStats start from a clean state.
+// freshAccessPath preserves structural identity (Index, StoreType, handle and
+// hint flags), leaving range analysis empty for fillIndexPath/deriveTablePathStats.
+// An already bound inverted query retains its access conditions independently;
+// handle ranges and estimates are rebuilt from the new logical predicates.
 //
 // Index-merge fields (PartialIndexPaths, PartialAlternativeIndexPaths, etc.)
 // are intentionally omitted: AllPossibleAccessPaths contains only individual
 // index paths; index merge paths are synthesized later by generateIndexMergePath
 // which runs as part of DeriveStats after fillIndexPath populates these fresh paths.
 func freshAccessPath(src *util.AccessPath) *util.AccessPath {
-	return &util.AccessPath{
+	path := &util.AccessPath{
 		Index:                 src.Index,
 		StoreType:             src.StoreType,
 		IsIntHandlePath:       src.IsIntHandlePath,
@@ -287,9 +293,15 @@ func freshAccessPath(src *util.AccessPath) *util.AccessPath {
 		Forced:                src.Forced,
 		ForceKeepOrder:        src.ForceKeepOrder,
 		ForceNoKeepOrder:      src.ForceNoKeepOrder,
+		ForceSkipScan:         src.ForceSkipScan,
 		ForcePartialOrder:     src.ForcePartialOrder,
 		IsUkShardIndexPath:    src.IsUkShardIndexPath,
 		IndexLookUpPushDownBy: src.IndexLookUpPushDownBy,
 		NoncacheableReason:    src.NoncacheableReason,
 	}
+	if src.FTSQueryInfo != nil {
+		path.FTSQueryInfo = tidbutil.ProtoV1Clone(src.FTSQueryInfo)
+		path.AccessConds = util.CloneExprs(src.AccessConds)
+	}
+	return path
 }

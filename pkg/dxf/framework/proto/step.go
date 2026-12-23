@@ -57,6 +57,8 @@ func Step2Str(t TaskType, s Step) string {
 		return importIntoStep2Str(s)
 	case TaskTypeExample:
 		return exampleStep2Str(s)
+	case AutoAnalyze:
+		return autoAnalyzeStep2Str(s)
 	}
 	return fmt.Sprintf("unknown type %s", t)
 }
@@ -96,6 +98,19 @@ func exampleStep2Str(s Step) string {
 	}
 }
 
+// Steps of the auto-analyze task type: StepInit -> AutoAnalyzeStepRun -> StepDone.
+const (
+	// AutoAnalyzeStepRun runs the analyze statement in a single subtask.
+	AutoAnalyzeStepRun Step = 1
+)
+
+func autoAnalyzeStep2Str(s Step) string {
+	if s == AutoAnalyzeStepRun {
+		return "run"
+	}
+	return unknownStepStr(s)
+}
+
 // Steps of IMPORT INTO, each step is represented by one or multiple subtasks.
 // the initial step is StepInit(-1)
 // steps are processed in the following order:
@@ -107,7 +122,7 @@ func exampleStep2Str(s Step) string {
 //     -> StepDone
 //   - global sort:
 //     StepInit
-//     -> ImportStepEncodeAndSort
+//     -> ImportStepEncodeAndSort (files) or ImportStepQuery (SELECT)
 //     -> ImportStepMergeSort (optional)
 //     -> ImportStepWriteAndIngest
 //     -> ImportStepCollectConflicts (optional)
@@ -142,6 +157,8 @@ const (
 	// in external storage, if any conflicts are detected, we will resolve them
 	// here. so there might be 0 subtasks in this step.
 	ImportStepConflictResolution Step = 7
+	// ImportStepQuery executes a SELECT and writes encoded, sorted KVs to global storage.
+	ImportStepQuery Step = 8
 )
 
 func importIntoStep2Str(s Step) string {
@@ -152,6 +169,8 @@ func importIntoStep2Str(s Step) string {
 		return "post-process"
 	case ImportStepEncodeAndSort:
 		return "encode"
+	case ImportStepQuery:
+		return "query"
 	case ImportStepMergeSort:
 		return "merge-sort"
 	case ImportStepWriteAndIngest:

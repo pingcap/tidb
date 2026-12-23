@@ -458,15 +458,11 @@ func CheckPlacementPolicyNotInUseFromMeta(t *meta.Mutator, policy *model.PolicyI
 			return dbterror.ErrPlacementPolicyInUse.GenWithStackByArgs(policy.Name)
 		}
 
-		tables, err := t.ListTables(context.Background(), dbInfo.ID)
+		err := t.IterTables(dbInfo.ID, func(tblInfo *model.TableInfo) error {
+			return checkPlacementPolicyNotUsedByTable(tblInfo, policy)
+		})
 		if err != nil {
 			return err
-		}
-
-		for _, tblInfo := range tables {
-			if err := checkPlacementPolicyNotUsedByTable(tblInfo, policy); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
@@ -629,8 +625,12 @@ func checkAndNormalizePlacementPolicy(ctx sessionctx.Context, placementPolicyRef
 		return nil, errors.Trace(infoschema.ErrPlacementPolicyNotExists.GenWithStackByArgs(placementPolicyRef.Name))
 	}
 
-	placementPolicyRef.ID = policy.ID
-	return placementPolicyRef, nil
+	// Return a fresh copy so normalization never mutates a PolicyRefInfo shared
+	// with cached source metadata (e.g. CREATE TABLE ... LIKE).
+	return &model.PolicyRefInfo{
+		ID:   policy.ID,
+		Name: placementPolicyRef.Name,
+	}, nil
 }
 
 func checkIgnorePlacementDDL(ctx sessionctx.Context) bool {
