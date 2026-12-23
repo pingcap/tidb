@@ -119,7 +119,10 @@ pub fn dump(path: &Path) -> io::Result<()> {
     }
 }
 
-#[cfg(feature = "jemalloc")]
+#[cfg(all(feature = "jemalloc", target_os = "linux", not(test)))]
+use tidb_jemalloc as _;
+
+#[cfg(all(feature = "jemalloc", not(target_os = "linux")))]
 mod profile_config {
     use std::ffi::c_char;
 
