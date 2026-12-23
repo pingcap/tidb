@@ -311,6 +311,27 @@ fn role_identity(spec: &tidb_ast::RoleIdentity) -> tidb_privilege::Account {
     (spec.role.clone(), host)
 }
 
+#[test]
+fn duplicate_require_precedes_value_validation() {
+    use tidb_ast::AlterUserTlsOption as T;
+
+    let issuer = T::Issuer("CN=TiDB,OU=PingCAP".into());
+    let other = T::Issuer("CN=TiDB,OU=PingCAP2".into());
+    let error = tls_policy_of(&[issuer.clone(), other]).unwrap_err().to_mysql_error();
+    assert_eq!(error.code, 1105);
+    assert_eq!(error.message, "Duplicate require ISSUER clause");
+    let error = tls_policy_of(&[issuer]).unwrap_err().to_mysql_error();
+    assert_eq!(error.message, "invalid X509_NAME input: CN=TiDB,OU=PingCAP");
+
+    let error = tls_policy_of(&[
+        T::Cipher("invalid".into()),
+        T::Subject("/CN=a".into()),
+        T::Subject("/CN=b".into()),
+    ])
+    .unwrap_err();
+    assert_eq!(error.to_string(), "Duplicate require SUBJECT clause");
+}
+
 /// Go executor/grant.go's tlsOption2GlobalPriv: reject duplicate or invalid
 /// clauses before publishing the complete REQUIRE image. An omitted clause
 /// produces the empty NONE policy (`{}`), a TOKEN_ISSUER-only one no policy at
@@ -320,32 +341,32 @@ pub fn tls_policy_of(
 ) -> Result<String, DriverError> {
     use tidb_ast::AlterUserTlsOption as T;
     let invalid = |message: String| DriverError::Exec(crate::ExecError::internal(message));
-    let mut fields = serde_json::Map::new();
+    // Go checks the whole REQUIRE list for duplicates before validating any value.
     let mut seen = std::collections::HashSet::new();
     for option in options {
-        let (kind, key, value) = match option {
-            T::None => ("NONE", None, None),
-            T::Ssl => ("SSL", None, None),
-            T::X509 => ("X509", None, None),
-            T::Cipher(v) => ("CIPHER", Some("ssl_cipher"), Some(v)),
-            T::Issuer(v) => ("ISSUER", Some("x509_issuer"), Some(v)),
-            T::Subject(v) => ("SUBJECT", Some("x509_subject"), Some(v)),
-            T::San(v) => ("SAN", Some("san"), Some(v)),
-            // Go's `typeName` stays empty for a duplicate TOKEN_ISSUER.
-            T::TokenIssuer(_) => ("", None, None),
-        };
-        if !seen.insert(kind) {
+        if !seen.insert(std::mem::discriminant(option)) {
+            let kind = match option {
+                T::Cipher(_) => "CIPHER",
+                T::Issuer(_) => "ISSUER",
+                T::Subject(_) => "SUBJECT",
+                T::San(_) => "SAN",
+                _ => "",
+            };
             return Err(invalid(format!("Duplicate require {kind} clause")));
         }
-        // Go `case ast.TokenIssuer:` sets no TLS property.
-        if matches!(option, T::TokenIssuer(_)) {
-            continue;
-        }
-        let policy = match option {
-            T::None => 0,
-            T::Ssl => 1,
-            T::X509 => 2,
-            _ => 3,
+    }
+    let mut fields = serde_json::Map::new();
+    for option in options {
+        let (policy, key, value) = match option {
+            T::None => (0, None, None),
+            T::Ssl => (1, None, None),
+            T::X509 => (2, None, None),
+            T::Cipher(v) => (3, Some("ssl_cipher"), Some(v)),
+            T::Issuer(v) => (3, Some("x509_issuer"), Some(v)),
+            T::Subject(v) => (3, Some("x509_subject"), Some(v)),
+            T::San(v) => (3, Some("san"), Some(v)),
+            // Go `case ast.TokenIssuer:` sets no TLS property.
+            T::TokenIssuer(_) => continue,
         };
         if policy == 0 {
             fields.remove("ssl_type");
