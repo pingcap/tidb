@@ -13,7 +13,6 @@ autotests = false
 nextgen = ["tidb-config-kerneltype/nextgen"]
 
 [dependencies]
-arc-swap = "1.9.2"
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-intest = { path = "../tidb-intest" }
 tidb-config-configtypes = { path = "../tidb-config-configtypes" }

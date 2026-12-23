@@ -27,6 +27,7 @@ use tidb_jemalloc as _;
 
 mod map;
 pub mod go_plain;
+pub mod published;
 pub mod raw_bytes;
 pub mod shared;
 

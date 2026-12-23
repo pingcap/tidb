@@ -24,6 +24,7 @@ use std::sync::{atomic::{AtomicBool as StdAtomicBool, Ordering}, Arc, OnceLock};
 use base64::engine::general_purpose::URL_SAFE;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
+use tidb_hack::published::Published;
 
 use super::big_sections::{
     Performance, Security, Status, SPILLED_FILE_ENCRYPTION_METHOD_AES128_CTR,
@@ -458,7 +459,8 @@ pub fn new_config() -> Config {
     Config::default()
 }
 
-/// Serializes the publications (Go `UpdateGlobal`'s read/modify/publish).
+/// Serializes the publications (Go `UpdateGlobal`'s read/modify/publish)
+/// with what is derived from them.
 static GLOBAL_CONFIG_WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static CHECK_TABLE_BEFORE_DROP: StdAtomicBool = StdAtomicBool::new(false);
 
@@ -475,31 +477,30 @@ fn initial_global_config() -> Config {
 /// Borrow the published [`Config`] without cloning or dropping its shared
 /// reference count.
 pub fn with_global_config<R>(f: impl FnOnce(&Config) -> R) -> R {
-    f(&CURRENT_CONFIG.load())
+    f(CURRENT_CONFIG.load())
 }
 
-/// The published configuration, read without a shared write: Go's
-/// `GetGlobalConfig` returns a pointer, and a reference-counted clone here
-/// would make every core write the same count on every read.
-static CURRENT_CONFIG: std::sync::LazyLock<arc_swap::ArcSwap<Config>> = std::sync::LazyLock::new(|| {
-    arc_swap::ArcSwap::from_pointee(initial_global_config())
-});
+/// Go `globalConf`, an `atomic.Pointer[Config]`: a statement reads it about
+/// twenty times.
+static CURRENT_CONFIG: std::sync::LazyLock<Published<Config>> =
+    std::sync::LazyLock::new(|| Published::new(initial_global_config()));
 
 /// A read of the published configuration ([`get_global_config`]): it
 /// dereferences to the [`Config`] and converts into the shared snapshot.
-pub struct GlobalConfigGuard(arc_swap::Guard<Arc<Config>>);
+#[derive(Clone, Copy)]
+pub struct GlobalConfigGuard(&'static Config);
 
 impl std::ops::Deref for GlobalConfigGuard {
     type Target = Config;
 
     fn deref(&self) -> &Config {
-        &self.0
+        self.0
     }
 }
 
 impl From<GlobalConfigGuard> for Arc<Config> {
     fn from(guard: GlobalConfigGuard) -> Self {
-        arc_swap::Guard::into_inner(guard.0)
+        CURRENT_CONFIG.retain_version(guard.0)
     }
 }
 
@@ -511,7 +512,7 @@ pub fn get_global_config() -> GlobalConfigGuard {
 
 /// [`get_global_config`] kept beyond a read (a test's restore point).
 pub fn retain_global_config() -> Arc<Config> {
-    CURRENT_CONFIG.load_full()
+    CURRENT_CONFIG.retain()
 }
 
 
@@ -549,12 +550,12 @@ pub fn init_by_ld_flags(_edition: &str, check_before_drop_ld_flag: &str) {
 /// reenter global configuration access.
 pub fn update_global(update: impl FnOnce(&mut Config)) {
     let _writer = GLOBAL_CONFIG_WRITER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut config = Config::clone(&CURRENT_CONFIG.load());
+    let mut config = CURRENT_CONFIG.load().clone();
     update(&mut config);
     let (extensions, _) = prepare_error_message_extensions(&config.error_message_extensions, true)
         .expect("ignore-invalid preparation cannot fail");
     let tikv_config = config.get_tikv_config();
-    CURRENT_CONFIG.store(Arc::new(config));
+    CURRENT_CONFIG.store(config);
     super::errmsg::replace_prepared_extensions(&extensions);
     tikvcfg::store_global_config(tikv_config);
 }
