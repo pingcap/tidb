@@ -2807,9 +2807,34 @@ func TestSubqueryPreEvaluationDefinerView(t *testing.T) {
 	// subqueries over a base table the caller is not allowed to read.
 	rootTk.MustExec(`CREATE VIEW definer_secret.v AS SELECT (SELECT c FROM definer_secret.base WHERE id = 1) AS x`)
 	rootTk.MustExec(`CREATE VIEW definer_secret.v_exists AS SELECT EXISTS(SELECT 1 FROM definer_secret.base WHERE id = 1) AS x`)
+	// JOIN ON only accepts a subquery that folds to a constant, so the body must
+	// keep pre-evaluating it rather than turning it into an Apply.
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_join AS SELECT l.id FROM definer_secret.base l JOIN definer_secret.base r ON r.c = (SELECT MAX(c) FROM definer_secret.base)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_left_join AS SELECT l.id FROM definer_secret.base l LEFT JOIN definer_secret.base r ON r.c = (SELECT MAX(c) FROM definer_secret.base)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_on_exists AS SELECT l.id FROM definer_secret.base l JOIN definer_secret.base r ON EXISTS(SELECT 1 FROM definer_secret.base WHERE id = 1)`)
+	rootTk.MustExec(`CREATE TABLE definer_secret.leak_base (id INT PRIMARY KEY, secret VARCHAR(32))`)
+	rootTk.MustExec(`INSERT INTO definer_secret.leak_base VALUES (1, 'topsecret')`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_leak AS SELECT (SELECT secret FROM definer_secret.leak_base WHERE id = 1) AS x`)
 	rootTk.MustExec(`CREATE USER 'definer_low'@'%'`)
+	rootTk.MustExec(`CREATE USER 'definer_noview'@'%'`)
+	// The definer has no SELECT on the base table, so the body is invalid.
+	rootTk.MustExec(`CREATE DEFINER='definer_low'@'%' VIEW definer_secret.v_bad AS SELECT (SELECT c FROM definer_secret.base WHERE id = 1) AS x`)
 	rootTk.MustExec(`GRANT SELECT ON definer_secret.v TO 'definer_low'@'%'`)
 	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_exists TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_join TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_left_join TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_on_exists TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_bad TO 'definer_low'@'%'`)
+	rootTk.MustExec(`CREATE SQL SECURITY INVOKER VIEW definer_secret.v_inv AS SELECT (SELECT c FROM definer_secret.base WHERE id = 1) AS x`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_inv TO 'definer_low'@'%'`)
+	// Nested DEFINER views: the inner view is verified against the outer definer,
+	// so the caller needs SELECT on the outer view only.
+	rootTk.MustExec(`CREATE VIEW definer_secret.inner_v AS SELECT (SELECT c FROM definer_secret.base WHERE id = 1) AS x`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.outer_v AS SELECT x FROM definer_secret.inner_v`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_outer_sub AS SELECT (SELECT x FROM definer_secret.inner_v) AS y`)
+	rootTk.MustExec(`CREATE USER 'definer_outeronly'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.outer_v TO 'definer_outeronly'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_outer_sub TO 'definer_outeronly'@'%'`)
 
 	tk := testkit.NewTestKit(t, store)
 	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{
@@ -2817,11 +2842,41 @@ func TestSubqueryPreEvaluationDefinerView(t *testing.T) {
 	}, nil, nil, nil))
 
 	// The caller only needs SELECT on the view; the definer's privileges cover
-	// the base table. The subqueries must not be pre-evaluated under the caller
-	// before the definer verification runs.
+	// the base table. The subqueries must be verified against the definer, not
+	// the caller, before they run.
 	tk.MustQuery(`SELECT * FROM definer_secret.v`).Check(testkit.Rows("42"))
 	tk.MustQuery(`SELECT * FROM definer_secret.v_exists`).Check(testkit.Rows("1"))
 	tk.MustQuery(`SELECT (SELECT x FROM definer_secret.v) AS y`).Check(testkit.Rows("42"))
+	tk.MustQuery(`SELECT * FROM definer_secret.v_join`).Check(testkit.Rows("1"))
+	tk.MustQuery(`SELECT * FROM definer_secret.v_left_join`).Check(testkit.Rows("1"))
+	tk.MustQuery(`SELECT * FROM definer_secret.v_on_exists`).Check(testkit.Rows("1"))
+
+	// A definer without the required privileges still invalidates the view, and
+	// the subquery must not run before that is known.
+	err := tk.ExecToErr(`SELECT * FROM definer_secret.v_bad`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrViewInvalid), "unexpected error: %v", err)
+
+	// Without SELECT on the view the statement is denied before the body is
+	// expanded, so the subquery cannot leak its value through error 1411.
+	noviewTk := testkit.NewTestKit(t, store)
+	require.NoError(t, noviewTk.Session().Auth(&auth.UserIdentity{
+		Username: "definer_noview", Hostname: "%", AuthUsername: "definer_noview", AuthHostname: "%",
+	}, nil, nil, nil))
+	err = noviewTk.ExecToErr(`SELECT UUID_TO_BIN(x) FROM definer_secret.v_leak`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+	require.NotContains(t, err.Error(), "topsecret")
+
+	outerTk := testkit.NewTestKit(t, store)
+	require.NoError(t, outerTk.Session().Auth(&auth.UserIdentity{
+		Username: "definer_outeronly", Hostname: "%", AuthUsername: "definer_outeronly", AuthHostname: "%",
+	}, nil, nil, nil))
+	outerTk.MustQuery(`SELECT * FROM definer_secret.outer_v`).Check(testkit.Rows("42"))
+	outerTk.MustQuery(`SELECT * FROM definer_secret.v_outer_sub`).Check(testkit.Rows("42"))
+
+	// An INVOKER view runs with the caller's privileges, so the missing base
+	// privilege is reported as access denied, not as an invalid view.
+	err = tk.ExecToErr(`SELECT * FROM definer_secret.v_inv`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
 }
 
 func TestSubqueryPreEvaluationSEMSysVar(t *testing.T) {

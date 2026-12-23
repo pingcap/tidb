@@ -5431,6 +5431,27 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 				b.hintProcessor.MarkViewQBNameUsed(qbName, b.hintState)
 			}
 		}
+		// Expanding a DEFINER view body may pre-evaluate subqueries with the
+		// definer's privileges, so verify SELECT on the view before expanding it,
+		// otherwise a statement that is finally denied could observe them. The
+		// same applies to any view nested in a DEFINER body, which inherits that
+		// identity. Which identity to use matches the verification done after the
+		// enclosing body is built: a nested view is checked against the enclosing
+		// definer, not against the caller.
+		if dv := b.definerViewPriv; tableInfo.View.Security == ast.SecurityDefiner || dv != nil {
+			if pm := privilege.GetPrivilegeManager(b.ctx); pm != nil {
+				if dv != nil {
+					if !pm.RequestVerificationWithUser(ctx, dbName.L, tableInfo.Name.L, "", mysql.SelectPriv, dv.definer) {
+						return nil, dv.viewErr
+					}
+				} else {
+					vs := appendVisitInfo(nil, mysql.SelectPriv, dbName.L, tableInfo.Name.L, "", authErr)
+					if err := CheckPrivilege(sessionVars.ActiveRoles, pm, vs); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
 		return b.BuildDataSourceFromView(ctx, dbName, tableInfo, currentQBNameMap4View, currentViewHints)
 	}
 
@@ -5985,15 +6006,19 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName ast.CI
 	}()
 	nodeW := resolve.NewNodeWWithCtx(selectNode, b.resolveCtx)
 	// A DEFINER view's body is verified against the definer's privileges only
-	// after it is built (see below). Pre-evaluating non-correlated subqueries
-	// during the build would run them under the caller's privileges before that
-	// verification, so defer them to execution time for DEFINER views.
-	originDisableSubQueryPreprocessing := b.disableSubQueryPreprocessing
+	// after it is built (see below), so subqueries pre-evaluated during the build
+	// must be verified against that same identity instead of the caller's.
+	// An INVOKER view nested inside keeps the inherited identity, matching the
+	// way its visitInfo is merged into the enclosing DEFINER view's list.
+	originDefinerViewPriv := b.definerViewPriv
 	if tableInfo.View.Security == ast.SecurityDefiner {
-		b.disableSubQueryPreprocessing = true
+		b.definerViewPriv = &definerViewPrivCheck{
+			definer: tableInfo.View.Definer,
+			viewErr: plannererrors.ErrViewInvalid.GenWithStackByArgs(dbName.O, tableInfo.Name.O),
+		}
 	}
 	selectLogicalPlan, err := b.Build(ctx, nodeW)
-	b.disableSubQueryPreprocessing = originDisableSubQueryPreprocessing
+	b.definerViewPriv = originDefinerViewPriv
 	if err != nil {
 		logutil.BgLogger().Warn("build plan for view failed", zap.Error(err))
 		if terror.ErrorNotEqual(err, plannererrors.ErrViewRecursive) &&
@@ -6002,6 +6027,9 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName ast.CI
 			terror.ErrorNotEqual(err, plannererrors.ErrFieldNotInGroupBy) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrMixOfGroupFuncAndFields) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrViewNoExplain) &&
+			// A subquery denied by the pre-evaluation privilege check reports the
+			// same access-denied error the statement-level check would raise.
+			terror.ErrorNotEqual(err, plannererrors.ErrTableaccessDenied) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrNotSupportedYet) {
 			err = plannererrors.ErrViewInvalid.GenWithStackByArgs(dbName.O, tableInfo.Name.O)
 		}
