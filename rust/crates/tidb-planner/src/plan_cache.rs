@@ -538,6 +538,7 @@ mod tests {
             PreparedPlanCacheEnvironment,
         };
         use std::hash::{Hash, Hasher};
+        use std::sync::Arc;
 
         #[derive(Clone, Debug, PartialEq, Eq)]
         struct TestVal {
@@ -560,17 +561,18 @@ mod tests {
             h.finish()
         }
 
-        let env_a = PreparedPlanCacheEnvironment::default()
+        let env_a = Arc::new(PreparedPlanCacheEnvironment::default()
             .with_user_identity("root@%".to_owned())
-            .with_binding_sql(Some("SELECT /*+ USE_INDEX(t, idx) */ 1"), false);
+            .with_binding_sql(Some("SELECT /*+ USE_INDEX(t, idx) */ 1"), false));
         let _warm_cached_hash = hash_of(&env_a);
-        let env_b = env_a.clone().with_user_identity("bench@%".to_owned());
+        let env_b = Arc::new(PreparedPlanCacheEnvironment::clone(&env_a).with_user_identity("bench@%".to_owned()));
         assert_ne!(env_a, env_b);
         assert_ne!(hash_of(&env_a), hash_of(&env_b));
 
         let mut cache: LruPlanCache<TestVal, PhysicalPlanCacheKey> = LruPlanCache::new(16, 0, 0.0);
+        let statement: Arc<str> = "sbtest:SELECT c FROM sbtest1 WHERE id=?".into();
         let key_ref = PhysicalPlanCacheKeyRef {
-            statement: "sbtest:SELECT c FROM sbtest1 WHERE id=?",
+            statement: &statement,
             schema_version: 0,
             stats_version_hash: 42,
             environment: &env_a,
@@ -587,6 +589,19 @@ mod tests {
         cache.put(owned.clone(), 1, expected.clone());
         assert_eq!(cache.get_matching(view, |&p| p == 1), Some(expected));
         assert_eq!(cache.get_matching(view, |&p| p == 2), None);
+
+        // An entry holds the statement's and the session's own objects, and an
+        // equal key that shares neither finds it too.
+        assert!(Arc::ptr_eq(&owned.statement, &statement));
+        assert!(Arc::ptr_eq(&owned.environment, &env_a));
+        let (statement_copy, env_copy) = (Arc::<str>::from(&*statement), Arc::new(PreparedPlanCacheEnvironment::clone(&env_a)));
+        let key_ref_copied = PhysicalPlanCacheKeyRef {
+            statement: &statement_copy,
+            environment: &env_copy,
+            ..key_ref
+        };
+        let view_copied: &dyn PhysicalPlanCacheKeyView = &key_ref_copied;
+        assert!(cache.get_matching(view_copied, |&p| p == 1).is_some());
 
         // Mutated environment must invalidate CachedEnvHash and miss.
         let key_ref_mut_env = PhysicalPlanCacheKeyRef {
@@ -1551,7 +1566,7 @@ pub struct PlanCacheStmt {
     /// Go `PlanCacheStmt.PreparedAst`.
     pub statement: Stmt,
     /// The statement half of the entry's key (Go `StmtText` under `StmtDB`).
-    pub cache_key: String,
+    pub cache_key: Arc<str>,
     /// The `LIMIT` values of the last execution, which `DEALLOCATE` deletes
     /// the entry under.
     pub last_limit_values: tidb_goruntime::sync::Mutex<Vec<u64>>,
@@ -1595,7 +1610,7 @@ pub struct PlanFromCache {
 impl PlanCacheStmt {
     /// Retains Go's original or parameterized SQL identity.
     pub fn set_sql(&mut self, sql: &str) {
-        self.cache_key = statement_key(&self.current_database, sql);
+        self.cache_key = statement_key(&self.current_database, sql).into();
     }
 
     /// The statement's tables in `catalog`, kept for its image. While LOCAL
@@ -1622,7 +1637,7 @@ impl PlanCacheStmt {
         &self,
         tables: &'a ResolvedTables,
         catalog: &SessionExtendedInfoSchema,
-        environment: &crate::plan_cache_utils::PreparedPlanCacheEnvironment,
+        environment: &Arc<PreparedPlanCacheEnvironment>,
     ) -> Option<&'a [(i64, u64)]> {
         (environment.repeatable_read()
             && self.read_only
@@ -1638,15 +1653,15 @@ impl PlanCacheStmt {
         &self,
         cache: &SessionPlanCache,
         catalog: &SessionExtendedInfoSchema,
-        environment: &crate::plan_cache_utils::PreparedPlanCacheEnvironment,
+        environment: &Arc<PreparedPlanCacheEnvironment>,
     ) {
         let tables = self.resolve_tables(catalog);
         let snapshot_version = self.snapshot_version(&tables, catalog, environment);
         cache.delete(&PhysicalPlanCacheKey {
-            statement: self.cache_key.clone(),
+            statement: Arc::clone(&self.cache_key),
             schema_version: if snapshot_version.is_some() { 0 } else { catalog.schema_version() },
             stats_version_hash: environment.stats_version_hash(catalog, &tables.stats_table_ids),
-            environment: environment.clone(),
+            environment: Arc::clone(environment),
             limit_values: self
                 .last_limit_values
                 .lock()
@@ -1676,7 +1691,7 @@ impl PlanCacheStmt {
         catalog: &SessionExtendedInfoSchema,
         ctx: Option<&StmtContext>,
         dirty_ids: &[i64],
-        environment: &crate::plan_cache_utils::PreparedPlanCacheEnvironment,
+        environment: &Arc<PreparedPlanCacheEnvironment>,
         statement: &Stmt,
         generate_new_plan: impl FnOnce(
             Stmt,
@@ -2090,7 +2105,7 @@ impl PlanCacheStmt {
         current_database: &str,
         ctx: &StmtContext,
         dirty_ids: &[i64],
-        environment: &PreparedPlanCacheEnvironment,
+        environment: &Arc<PreparedPlanCacheEnvironment>,
         statement: &Stmt,
     ) -> Result<Option<PlanCacheExecution>, DriverError> {
         self.bind_inner(
@@ -2119,7 +2134,7 @@ impl PlanCacheStmt {
         catalog: &SessionExtendedInfoSchema,
         current_database: &str,
         dirty_ids: &[i64],
-        environment: &PreparedPlanCacheEnvironment,
+        environment: &Arc<PreparedPlanCacheEnvironment>,
         statement: &Stmt,
     ) -> Option<PlanCacheExecution> {
         self.bind_inner(
@@ -2147,7 +2162,7 @@ impl PlanCacheStmt {
         current_database: &str,
         ctx: Option<&StmtContext>,
         dirty_ids: &[i64],
-        environment: &PreparedPlanCacheEnvironment,
+        environment: &Arc<PreparedPlanCacheEnvironment>,
         statement: &Stmt,
     ) -> Result<Option<PlanCacheExecution>, DriverError> {
         let query = matches!(self.statement, Stmt::Query(_));

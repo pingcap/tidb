@@ -1702,7 +1702,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         plan: &std::sync::Arc<PlanCacheStmt>,
         parameterized: &ParameterizedSelect,
         effective_statement: &Stmt,
-        environment: &crate::plan_cache_utils::PreparedPlanCacheEnvironment,
+        environment: &std::sync::Arc<crate::plan_cache_utils::PreparedPlanCacheEnvironment>,
         lookup_start: tidb_goruntime::time::Instant,
     ) -> Option<crate::plan_cache::PlanCacheExecution> {
         self.configure_session_plan_cache();
@@ -1848,7 +1848,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
         plan: &std::sync::Arc<PlanCacheStmt>,
         parameterized: &ParameterizedSelect,
         effective_statement: &Stmt,
-        environment: &crate::plan_cache_utils::PreparedPlanCacheEnvironment,
+        environment: &std::sync::Arc<crate::plan_cache_utils::PreparedPlanCacheEnvironment>,
         lookup_start: tidb_goruntime::time::Instant,
         always_warn: bool,
     ) -> Option<crate::plan_cache::PlanCacheExecution> {
