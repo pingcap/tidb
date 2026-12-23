@@ -5,5 +5,5 @@ go_library(
     srcs = ["endpoint.go"],
     importpath = "github.com/pingcap/tidb/pkg/util/sem/endpoint",
     visibility = ["//visibility:public"],
-    deps = ["//pkg/objstore"],
+    deps = ["//br/pkg/storage"],
 )

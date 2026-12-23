@@ -61,8 +61,10 @@ import (
 	"github.com/pingcap/tidb/pkg/util/cpu"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
+	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/filter"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/sem"
 	"github.com/pingcap/tidb/pkg/util/stringutil"
 	"github.com/pingcap/tidb/pkg/util/timeutil"
 	pd "github.com/tikv/pd/client"
@@ -793,10 +795,7 @@ func (p *Plan) initOptions(ctx context.Context, seCtx sessionctx.Context, option
 		// set cloud storage uri to empty string to force uses local sort when
 		// the global variable is set.
 		if v != "" {
-<<<<<<< HEAD
-			b, err := storage.ParseBackend(v, nil)
-=======
-			u, err := objstore.ParseRawURL(v)
+			u, err := storage.ParseRawURL(v)
 			if err != nil {
 				return exeerrors.ErrInvalidOptionVal.FastGenByArgs(opt.Name)
 			}
@@ -807,8 +806,7 @@ func (p *Plan) initOptions(ctx context.Context, seCtx sessionctx.Context, option
 			if !allowed {
 				return plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("IMPORT INTO with a cloud_storage_uri endpoint outside the allowed domains")
 			}
-			b, err := objstore.ParseBackendFromURL(u, nil)
->>>>>>> 7ceca5227df (importinto: restrict storage endpoints under SEM (#75042))
+			b, err := storage.ParseBackendFromURL(u, nil)
 			if err != nil {
 				return exeerrors.ErrInvalidOptionVal.FastGenByArgs(opt.Name)
 			}

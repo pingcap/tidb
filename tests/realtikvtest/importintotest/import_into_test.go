@@ -93,33 +93,18 @@ func (s *mockGCSSuite) TestImportIntoPrivilegePositiveCase() {
 	sql := fmt.Sprintf(`import into t FROM 'gs://privilege-test/db.tbl.*.csv?endpoint=%s'`, gcsEndpoint)
 	s.tk.MustQuery(sql)
 	s.tk.MustQuery("select * from t").Check(testkit.Rows("1 test1 11", "2 test2 22"))
-<<<<<<< HEAD
-	// works even SEM enabled
 	sem.Enable()
 	s.T().Cleanup(func() {
-=======
-	if kerneltype.IsClassic() {
-		sem.Enable()
-		s.T().Cleanup(func() {
-			sem.Disable()
-		})
-		s.NoError(s.tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
-		s.tk.MustExec("truncate table t")
-		s.NoError(s.tk.Session().Auth(&auth.UserIdentity{Username: "test_import_into", Hostname: "localhost"}, nil, nil, nil))
-		s.ErrorIs(s.tk.ExecToErr(sql), plannererrors.ErrNotSupportedWithSem)
-		// Route the default GCS client to this test's emulator without allowing
-		// an explicit loopback endpoint under SEM.
-		s.T().Setenv("STORAGE_EMULATOR_HOST", s.server.URL())
-		s.tk.MustQuery("import into t FROM 'gs://privilege-test/db.tbl.*.csv'")
-		s.tk.MustQuery("select * from t").Check(testkit.Rows("1 test1 11", "2 test2 22"))
-
->>>>>>> 7ceca5227df (importinto: restrict storage endpoints under SEM (#75042))
 		sem.Disable()
 	})
 	s.NoError(s.tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
 	s.tk.MustExec("truncate table t")
 	s.NoError(s.tk.Session().Auth(&auth.UserIdentity{Username: "test_import_into", Hostname: "localhost"}, nil, nil, nil))
-	s.tk.MustQuery(sql)
+	s.ErrorIs(s.tk.ExecToErr(sql), plannererrors.ErrNotSupportedWithSem)
+	// Route the default GCS client to this test's emulator without allowing
+	// an explicit loopback endpoint under SEM.
+	s.T().Setenv("STORAGE_EMULATOR_HOST", s.server.URL())
+	s.tk.MustQuery("import into t FROM 'gs://privilege-test/db.tbl.*.csv'")
 	s.tk.MustQuery("select * from t").Check(testkit.Rows("1 test1 11", "2 test2 22"))
 
 	sem.Disable()

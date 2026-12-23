@@ -216,17 +216,9 @@ func ParseQuery(u *url.URL) (url.Values, error) {
 // If the query cannot be decoded or a recognized option is specified more than once,
 // the URL and options are left unchanged.
 func ExtractQueryParameters(u *url.URL, options any) error {
-<<<<<<< HEAD:br/pkg/storage/parse.go
-	// URL.Query silently drops undecodable parameters. Reject the entire query
-	// instead, without retaining decoder errors that may expose query contents.
-	values, err := url.ParseQuery(u.RawQuery)
-	if err != nil {
-		return errors.Annotate(berrors.ErrStorageInvalidConfig, "parse storage URL query failed: invalid format")
-=======
 	values, err := ParseQuery(u)
 	if err != nil {
 		return err
->>>>>>> 7ceca5227df (importinto: restrict storage endpoints under SEM (#75042)):pkg/objstore/parse.go
 	}
 
 	type field struct {
@@ -249,7 +241,7 @@ func ExtractQueryParameters(u *url.URL, options any) error {
 	// aliases must not overwrite one another according to map iteration order.
 	parameters := make(map[string]string, len(values))
 	for key, params := range values {
-		normalizedKey := strings.ToLower(strings.ReplaceAll(key, "_", "-"))
+		normalizedKey := NormalizeQueryParameterKey(key)
 		if _, ok := tagToField[normalizedKey]; !ok {
 			continue
 		}
@@ -281,6 +273,12 @@ func ExtractQueryParameters(u *url.URL, options any) error {
 	// Clean up the URL finally.
 	u.RawQuery = ""
 	return nil
+}
+
+// NormalizeQueryParameterKey normalizes storage URL query parameter keys
+// to match backend option tags.
+func NormalizeQueryParameterKey(key string) string {
+	return strings.ToLower(strings.ReplaceAll(key, "_", "-"))
 }
 
 // FormatBackendURL obtains the raw URL which can be used the reconstruct the

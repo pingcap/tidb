@@ -9,6 +9,7 @@ go_library(
         "//pkg/parser/mysql",
         "//pkg/sessionctx/variable",
         "//pkg/util/logutil",
+        "//pkg/util/sem/endpoint",
     ],
 )
 

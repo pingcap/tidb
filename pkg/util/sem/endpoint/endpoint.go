@@ -20,7 +20,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/pingcap/tidb/pkg/objstore"
+	"github.com/pingcap/tidb/br/pkg/storage"
 )
 
 // Keep the leading dot to require a subdomain and match at a DNS label boundary.
@@ -58,13 +58,13 @@ func ValidPattern(pattern string) bool {
 
 // Allowed checks every spelling and occurrence of endpoint before the storage
 // parser selects a value. An empty endpoint selects the provider default.
-func Allowed(storage *url.URL, additionalPatterns []string) (bool, error) {
-	values, err := objstore.ParseQuery(storage)
+func Allowed(storageURL *url.URL, additionalPatterns []string) (bool, error) {
+	values, err := storage.ParseQuery(storageURL)
 	if err != nil {
 		return false, err
 	}
 	for key, endpoints := range values {
-		if objstore.NormalizeQueryParameterKey(key) != "endpoint" {
+		if storage.NormalizeQueryParameterKey(key) != "endpoint" {
 			continue
 		}
 		for _, raw := range endpoints {

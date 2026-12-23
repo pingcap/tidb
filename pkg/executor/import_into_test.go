@@ -19,12 +19,15 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pingcap/tidb/br/pkg/storage"
 	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/executor/importer"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
+	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/sem"
 	"github.com/stretchr/testify/require"
 )
@@ -37,16 +40,9 @@ func TestSecurityEnhancedMode(t *testing.T) {
 	defer sem.Disable()
 	tk.MustExec("create table test.t (id int);")
 
-<<<<<<< HEAD
 	// When SEM is enabled these features are restricted to all users
 	// regardless of what privileges they have available.
 	tk.MustGetErrMsg("IMPORT INTO test.t FROM '/file.csv'", "[planner:8132]Feature 'IMPORT INTO from server disk' is not supported when security enhanced mode is enabled")
-=======
-			// When SEM is enabled these features are restricted to all users
-			// regardless of what privileges they have available.
-			tk.MustMatchErrMsg("IMPORT INTO test.t FROM '/file.csv'", `(?i).*Feature 'IMPORT INTO .*from.*' is not supported when security enhanced mode is enabled`)
-		})
-	}
 }
 
 func TestImportIntoEndpointDomains(t *testing.T) {
@@ -58,10 +54,10 @@ func TestImportIntoEndpointDomains(t *testing.T) {
 		t.Helper()
 		sql := "IMPORT INTO test.t FROM '" + uri + "' WITH unknown_option=1"
 		if allowed {
-			require.ErrorIs(t, tk.QueryToErr(sql), exeerrors.ErrUnknownOption, objstore.RedactURL(uri))
+			require.ErrorIs(t, tk.QueryToErr(sql), exeerrors.ErrUnknownOption, storage.RedactURL(uri))
 		} else {
 			err := tk.ExecToErr(sql)
-			require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem, objstore.RedactURL(uri))
+			require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem, storage.RedactURL(uri))
 			require.ErrorContains(t, err, "endpoint")
 			require.NotContains(t, err.Error(), "secret-value")
 		}
@@ -69,451 +65,49 @@ func TestImportIntoEndpointDomains(t *testing.T) {
 	const source = "s3://bucket/data.csv?access-key=ak&secret-access-key=secret-value&endpoint="
 	const custom = "https://bucket.region.example.com"
 	checkSource(t, source+custom, true)
-	for version, fns := range semTestPatternFns {
-		t.Run(version, func(t *testing.T) {
-			fns[0](t, tk)
-			t.Cleanup(func() { fns[1](t, tk) })
-			checkSource(t, "gs://bucket/data.csv", true)
-			checkSource(t, source, true)
-			err := tk.ExecToErr("IMPORT INTO test.t FROM 's3://bucket/%zz?secret-access-key=secret-value'")
-			require.ErrorIs(t, err, exeerrors.ErrLoadDataInvalidURI)
-			require.NotContains(t, err.Error(), "secret-value")
-			const malformed = "gs://bucket/data.csv?region=%zz&secret-access-key=secret-value"
-			t.Run("malformed source query", func(t *testing.T) {
-				err := tk.ExecToErr("IMPORT INTO test.t FROM '" + malformed + "'")
-				require.ErrorIs(t, err, exeerrors.ErrLoadDataInvalidURI)
-				require.NotContains(t, err.Error(), "secret-value")
-			})
-			for _, endpoint := range []string{
-				"https://s3.us-east-1.amazonaws.com", "https://s3.cn-north-1.amazonaws.com.cn",
-				"https://storage.googleapis.com", "https://account.blob.core.windows.net",
-				"https://ks3-cn-beijing.ksyuncs.com", "https://tos-cn-beijing.ivolces.com",
-				"https://tos-cn-shanghai.volces.com", "https://oss-cn-hangzhou.aliyuncs.com",
-				"https://cos.ap-beijing.myqcloud.com", "https://cos.ap-beijing.tencentcos.cn",
-				"http%3A%2F%2FS3.AMAZONAWS.COM%3A8080%2F",
-			} {
-				checkSource(t, source+endpoint, true)
-			}
-			for _, endpoint := range []string{
-				custom, "http://127.0.0.1", "http://[::1]", "https://amazonaws.com",
-				"https://s3.amazonaws.com.example.org", "https://fakeamazonaws.com",
-				"https://s3.amazonaws.com@other.example.org", "https://other.example.org/s3.amazonaws.com",
-				"https://s3.amazonaws.com&ENDPOINT=http://localhost",
-				"https://s3.amazonaws.com&endpoint=http://localhost", "https://%25zz",
-				"https://user:secret-value@s3.amazonaws.com", "file://s3.amazonaws.com",
-			} {
-				checkSource(t, source+endpoint, false)
-			}
-			checkSource(t, "gcs://bucket/data.csv?EndPoint="+custom, false)
-			checkSource(t, "azblob://bucket/data.csv?%65ndpoint="+custom, false)
-			if kerneltype.IsClassic() {
-				t.Run("malformed sort query", func(t *testing.T) {
-					err := tk.QueryToErr("IMPORT INTO test.t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='" + malformed + "'")
-					require.ErrorIs(t, err, exeerrors.ErrInvalidOptionVal)
-					require.NotContains(t, err.Error(), "secret-value")
-				})
-				err := tk.QueryToErr("IMPORT INTO test.t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='s3://sort?endpoint=" + custom + "'")
-				require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem)
-				require.ErrorContains(t, err, "endpoint")
-			}
-		})
+	sem.Enable()
+	t.Cleanup(sem.Disable)
+	checkSource(t, "gs://bucket/data.csv", true)
+	checkSource(t, source, true)
+	err := tk.ExecToErr("IMPORT INTO test.t FROM 's3://bucket/%zz?secret-access-key=secret-value'")
+	require.ErrorIs(t, err, exeerrors.ErrLoadDataInvalidURI)
+	require.NotContains(t, err.Error(), "secret-value")
+	const malformed = "gs://bucket/data.csv?region=%zz&secret-access-key=secret-value"
+	t.Run("malformed source query", func(t *testing.T) {
+		err := tk.ExecToErr("IMPORT INTO test.t FROM '" + malformed + "'")
+		require.ErrorIs(t, err, exeerrors.ErrLoadDataInvalidURI)
+		require.NotContains(t, err.Error(), "secret-value")
+	})
+	for _, endpoint := range []string{
+		"https://s3.us-east-1.amazonaws.com", "https://s3.cn-north-1.amazonaws.com.cn",
+		"https://storage.googleapis.com", "https://account.blob.core.windows.net",
+		"https://ks3-cn-beijing.ksyuncs.com", "https://tos-cn-beijing.ivolces.com",
+		"https://tos-cn-shanghai.volces.com", "https://oss-cn-hangzhou.aliyuncs.com",
+		"https://cos.ap-beijing.myqcloud.com", "https://cos.ap-beijing.tencentcos.cn",
+		"http%3A%2F%2FS3.AMAZONAWS.COM%3A8080%2F",
+	} {
+		checkSource(t, source+endpoint, true)
 	}
-
-	t.Run("SEM v2 additional domains", func(t *testing.T) {
-		var cfg semv2.Config
-		require.NoError(t, json.Unmarshal([]byte(`{
-			"tidb_version": "v0.0.0",
-			"cloud_storage_domains": ["*.internal.example", "*.Example.COM"]
-		}`), &cfg))
-		require.NoError(t, semv2.EnableBy(&cfg))
-		t.Cleanup(semv2.Disable)
-		checkSource(t, source+custom, true)
-		checkSource(t, source+"https://storage.internal.example:8443", true)
-		checkSource(t, source+"https://s3.amazonaws.com", true)
-		checkSource(t, source+"https://example.com", false)
-		checkSource(t, source+"https://notexample.com", false)
-		checkSource(t, source+"https://storage.example.com.other.org", false)
-	})
-}
-
-func TestClassicS3ExternalID(t *testing.T) {
-	if kerneltype.IsNextGen() {
-		t.Skip("only for classic")
+	for _, endpoint := range []string{
+		custom, "http://127.0.0.1", "http://[::1]", "https://amazonaws.com",
+		"https://s3.amazonaws.com.example.org", "https://fakeamazonaws.com",
+		"https://s3.amazonaws.com@other.example.org", "https://other.example.org/s3.amazonaws.com",
+		"https://s3.amazonaws.com&ENDPOINT=http://localhost",
+		"https://s3.amazonaws.com&endpoint=http://localhost", "https://%25zz",
+		"https://user:secret-value@s3.amazonaws.com", "file://s3.amazonaws.com",
+	} {
+		checkSource(t, source+endpoint, false)
 	}
-	store := testkit.CreateMockStore(t)
-	outerTK := testkit.NewTestKit(t, store)
-	outerTK.MustExec("create table test.t (id int);")
-
-	bak := config.GetGlobalKeyspaceName()
-	config.UpdateGlobal(func(conf *config.Config) {
-		conf.KeyspaceName = "aaa"
+	checkSource(t, "gcs://bucket/data.csv?EndPoint="+custom, false)
+	checkSource(t, "azblob://bucket/data.csv?%65ndpoint="+custom, false)
+	t.Run("malformed sort query", func(t *testing.T) {
+		err := tk.QueryToErr("IMPORT INTO test.t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='" + malformed + "'")
+		require.ErrorIs(t, err, exeerrors.ErrInvalidOptionVal)
+		require.NotContains(t, err.Error(), "secret-value")
 	})
-	t.Cleanup(func() {
-		config.UpdateGlobal(func(conf *config.Config) {
-			conf.KeyspaceName = bak
-		})
-	})
-
-	t.Run("SEM enabled, explicit external ID is allowed, and we don't change it", func(t *testing.T) {
-		for i, fns := range semTestPatternFnsFac() {
-			t.Run(fmt.Sprint(i), func(t *testing.T) {
-				tk := testkit.NewTestKit(t, store)
-				fns[0](t, tk)
-				t.Cleanup(func() {
-					fns[1](t, tk)
-				})
-				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/NewImportPlan", func(plan *plannercore.ImportInto) {
-					u, err := url.Parse(plan.Path)
-					require.NoError(t, err)
-					require.Contains(t, u.Query(), s3like.S3ExternalID)
-					require.Equal(t, "allowed", u.Query().Get(s3like.S3ExternalID))
-					panic("FAIL IT, AS WE CANNOT RUN IT HERE")
-				})
-				tk.MustExec("IMPORT INTO test.t FROM 's3://bucket?EXTERNAL-ID=allowed'")
-				tk.MustQuery("select * from test.t").Check(testkit.Rows())
-			})
-		}
-	})
-
-	t.Run("SEM disabled, explicit external ID is also allowed, and we don't change it", func(t *testing.T) {
-		tk := testkit.NewTestKit(t, store)
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/NewImportPlan", func(plan *plannercore.ImportInto) {
-			u, err := url.Parse(plan.Path)
-			require.NoError(t, err)
-			require.Contains(t, u.Query(), s3like.S3ExternalID)
-			require.Equal(t, "allowed", u.Query().Get(s3like.S3ExternalID))
-			panic("FAIL IT, AS WE CANNOT RUN IT HERE")
-		})
-		tk.MustExec("IMPORT INTO test.t FROM 's3://bucket?EXTERNAL-ID=allowed'")
-		tk.MustQuery("select * from test.t").Check(testkit.Rows())
-	})
-}
-
-func TestNextGenS3ExternalID(t *testing.T) {
-	if kerneltype.IsClassic() {
-		t.Skip("only for nextgen")
-	}
-	originalMode := deploymode.Get()
-	require.NoError(t, deploymode.Set(deploymode.Premium))
-	t.Cleanup(func() {
-		require.NoError(t, deploymode.Set(originalMode))
-	})
-	store := testkit.CreateMockStore(t)
-	outerTK := testkit.NewTestKit(t, store)
-	outerTK.MustExec("create table test.t (id int);")
-
-	t.Run("SEM enabled, forbid set external ID for S3 like store", func(t *testing.T) {
-		for i, fns := range semTestPatternFns {
-			t.Run(fmt.Sprint(i), func(t *testing.T) {
-				tk := testkit.NewTestKit(t, store)
-				fns[0](t, tk)
-				t.Cleanup(func() {
-					fns[1](t, tk)
-				})
-				for _, schema := range []string{"s3", "ks3", "oss", "tos"} {
-					tk.MustMatchErrMsg(fmt.Sprintf("IMPORT INTO test.t FROM '%s://bucket?EXTERNAL-ID=abc'", schema), `(?i).*Feature 'IMPORT INTO .*external.*' is not supported when security enhanced mode is enabled`)
-				}
-			})
-		}
-	})
-
-	t.Run("SEM enabled, require explicit auth for S3 like store", func(t *testing.T) {
-		for i, fns := range semTestPatternFns {
-			t.Run(fmt.Sprint(i), func(t *testing.T) {
-				tk := testkit.NewTestKit(t, store)
-				fns[0](t, tk)
-				t.Cleanup(func() {
-					fns[1](t, tk)
-				})
-				for _, schema := range []string{"s3", "ks3", "oss", "tos"} {
-					tk.MustMatchErrMsg(fmt.Sprintf("IMPORT INTO test.t FROM '%s://bucket'", schema), `(?i).*Feature 'IMPORT INTO .*without access key/secret access key or role ARN' is not supported when security enhanced mode is enabled`)
-				}
-				tk.MustMatchErrMsg("IMPORT INTO test.t FROM 'tos://bucket?role-arn=arn'", `(?i).*Feature 'IMPORT INTO from TOS with role ARN' is not supported when security enhanced mode is enabled`)
-			})
-		}
-	})
-
-	t.Run("SEM enabled, set external ID to keyspace name", func(t *testing.T) {
-		bak := config.GetGlobalKeyspaceName()
-		config.UpdateGlobal(func(conf *config.Config) {
-			conf.KeyspaceName = "aaa"
-		})
-		t.Cleanup(func() {
-			config.UpdateGlobal(func(conf *config.Config) {
-				conf.KeyspaceName = bak
-			})
-		})
-		for i, fns := range semTestPatternFns {
-			t.Run(fmt.Sprint(i), func(t *testing.T) {
-				tk := testkit.NewTestKit(t, store)
-				fns[0](t, tk)
-				t.Cleanup(func() {
-					fns[1](t, tk)
-				})
-				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/NewImportPlan", func(plan *plannercore.ImportInto) {
-					u, err := url.Parse(plan.Path)
-					require.NoError(t, err)
-					require.Contains(t, u.Query(), s3like.S3ExternalID)
-					require.Equal(t, "aaa", u.Query().Get(s3like.S3ExternalID))
-					require.Equal(t, "s+k", u.Query().Get(s3like.S3SecretAccessKey))
-					if u.Scheme == "tos" {
-						backend, err := objstore.ParseBackend(plan.Path, nil)
-						require.NoError(t, err)
-						s, err := objstore.New(context.Background(), backend, nil)
-						require.NoError(t, err)
-						s.Close()
-					}
-					panic("FAIL IT, AS WE CANNOT RUN IT HERE")
-				})
-				for _, schema := range []string{"s3", "ks3", "oss", "tos"} {
-					err := tk.QueryToErr(fmt.Sprintf("IMPORT INTO test.t FROM '%s://bucket?region=cn-beijing&access-key=ak&secret-access-key=s+k'", schema))
-					require.ErrorContains(t, err, "FAIL IT, AS WE CANNOT RUN IT HERE")
-				}
-			})
-		}
-	})
-
-	t.Run("SEM disabled, allow explicit S3 external id, should not change it", func(t *testing.T) {
-		tk := testkit.NewTestKit(t, store)
-
-		bak := config.GetGlobalKeyspaceName()
-		config.UpdateGlobal(func(conf *config.Config) {
-			conf.KeyspaceName = "aaa"
-		})
-		t.Cleanup(func() {
-			config.UpdateGlobal(func(conf *config.Config) {
-				conf.KeyspaceName = bak
-			})
-		})
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/NewImportPlan", func(plan *plannercore.ImportInto) {
-			u, err := url.Parse(plan.Path)
-			require.NoError(t, err)
-			require.Contains(t, u.Query(), s3like.S3ExternalID)
-			require.Equal(t, "allowed", u.Query().Get(s3like.S3ExternalID))
-			panic("FAIL IT, AS WE CANNOT RUN IT HERE")
-		})
-		err := tk.QueryToErr("IMPORT INTO test.t FROM 's3://bucket?external-id=allowed'")
-		require.ErrorContains(t, err, "FAIL IT, AS WE CANNOT RUN IT HERE")
-	})
-
-	t.Run("Starter SEM enabled, require and preserve explicit external ID", func(t *testing.T) {
-		require.NoError(t, deploymode.Set(deploymode.Starter))
-		bak := config.GetGlobalKeyspaceName()
-		config.UpdateGlobal(func(conf *config.Config) {
-			conf.KeyspaceName = "aaa"
-		})
-		t.Cleanup(func() {
-			config.UpdateGlobal(func(conf *config.Config) {
-				conf.KeyspaceName = bak
-			})
-			require.NoError(t, deploymode.Set(deploymode.Premium))
-		})
-		for i, fns := range semTestPatternFns {
-			t.Run(fmt.Sprint(i), func(t *testing.T) {
-				tk := testkit.NewTestKit(t, store)
-				fns[0](t, tk)
-				t.Cleanup(func() {
-					fns[1](t, tk)
-				})
-				for _, schema := range []string{"s3", "ks3", "oss", "tos"} {
-					for _, query := range []string{
-						"access-key=ak&secret-access-key=sk",
-						"EXTERNAL_ID=&access-key=ak&secret-access-key=sk",
-						"external-id=allowed&EXTERNAL_ID=&access-key=ak&secret-access-key=sk",
-					} {
-						tk.MustMatchErrMsg(
-							fmt.Sprintf("IMPORT INTO test.t FROM '%s://bucket?%s'", schema, query),
-							`(?i).*The URI of data source is invalid.*external ID is required for Starter deployments.*`)
-					}
-					tk.MustMatchErrMsg(
-						fmt.Sprintf("IMPORT INTO test.t FROM '%s://bucket?external-id=allowed'", schema),
-						`(?i).*Feature 'IMPORT INTO .*without access key/secret access key or role ARN' is not supported when security enhanced mode is enabled`)
-				}
-				tk.MustMatchErrMsg(
-					"IMPORT INTO test.t FROM 'tos://bucket?external-id=allowed&role-arn=arn'",
-					`(?i).*Feature 'IMPORT INTO from TOS with role ARN' is not supported when security enhanced mode is enabled`)
-				for _, tc := range []struct {
-					name  string
-					param string
-					value string
-				}{
-					{name: "canonical", param: "external-id", value: "allowed"},
-					{name: "alias", param: "EXTERNAL_ID", value: "caller-provided"},
-				} {
-					t.Run(tc.name, func(t *testing.T) {
-						testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/NewImportPlan", func(plan *plannercore.ImportInto) {
-							u, err := url.Parse(plan.Path)
-							require.NoError(t, err)
-							require.Equal(t, []string{tc.value}, u.Query()[tc.param])
-							panic("FAIL IT, AS WE CANNOT RUN IT HERE")
-						})
-						for _, schema := range []string{"s3", "ks3", "oss", "tos"} {
-							err := tk.QueryToErr(fmt.Sprintf("IMPORT INTO test.t FROM '%s://bucket?%s=%s&access-key=ak&secret-access-key=sk'", schema, tc.param, tc.value))
-							require.ErrorContains(t, err, "FAIL IT, AS WE CANNOT RUN IT HERE")
-						}
-					})
-				}
-			})
-		}
-	})
-
-	t.Run("Starter SEM disabled, external ID remains optional", func(t *testing.T) {
-		require.NoError(t, deploymode.Set(deploymode.Starter))
-		t.Cleanup(func() {
-			require.NoError(t, deploymode.Set(deploymode.Premium))
-		})
-		tk := testkit.NewTestKit(t, store)
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/NewImportPlan", func(plan *plannercore.ImportInto) {
-			u, err := url.Parse(plan.Path)
-			require.NoError(t, err)
-			require.NotContains(t, u.Query(), s3like.S3ExternalID)
-			panic("FAIL IT, AS WE CANNOT RUN IT HERE")
-		})
-		err := tk.QueryToErr("IMPORT INTO test.t FROM 's3://bucket'")
-		require.ErrorContains(t, err, "FAIL IT, AS WE CANNOT RUN IT HERE")
-	})
-}
-
-func TestNextGenUnsupportedLocalSortAndOptions(t *testing.T) {
-	if kerneltype.IsClassic() {
-		t.Skip("only for nextgen")
-	}
-	store := testkit.CreateMockStore(t)
-	outerTK := testkit.NewTestKit(t, store)
-	outerTK.MustExec("create table test.t (id int);")
-	for i, fns := range semTestPatternFns {
-		t.Run(fmt.Sprint(i), func(t *testing.T) {
-			testNextGenUnsupportedLocalSortAndOptions(t, store, func(t *testing.T, tk *testkit.TestKit) {
-				fns[0](t, tk)
-				t.Cleanup(func() {
-					fns[1](t, tk)
-				})
-			})
-		})
-	}
-}
-
-func TestCancelImportJobWithoutDXFTask(t *testing.T) {
-	if kerneltype.IsClassic() {
-		t.Skip("import job and dxf task is submitted together in classic, no such case")
-	}
-	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
-
-	ctx := tikvutil.WithInternalSourceType(context.Background(), kv.InternalDistTask)
-	manager, err := storage.GetTaskManager()
-	require.NoError(t, err)
-	require.NoError(t, manager.InitMeta(ctx, ":4000", ""))
-
-	assertNoDXFTask := func(jobID int64) {
-		taskKey := taskkey.ForJob(jobID)
-		tk.MustQuery("select count(1) from mysql.tidb_global_task where task_key = ?", taskKey).
-			Check(testkit.Rows("0"))
-		tk.MustQuery("select count(1) from mysql.tidb_global_task_history where task_key = ?", taskKey).
-			Check(testkit.Rows("0"))
-	}
-
-	jobID, err := importer.CreateJob(ctx, tk.Session().GetSQLExecutor(), "test", "t", 1,
-		tk.Session().GetSessionVars().User.String(), "", &importer.ImportParameters{
-			Format: importer.DataFormatCSV,
-		}, 0)
-	require.NoError(t, err)
-	assertNoDXFTask(jobID)
-
-	tk.MustExec(fmt.Sprintf("cancel import job %d", jobID))
-	tk.MustQuery("select status, error_message from mysql.tidb_import_jobs where id = ?", jobID).
-		Check(testkit.Rows("cancelled cancelled by user"))
-	assertNoDXFTask(jobID)
-
-	backgroundJobID, err := importer.CreateJob(ctx, tk.Session().GetSQLExecutor(), "test", "t", 1,
-		tk.Session().GetSessionVars().User.String(), "", &importer.ImportParameters{
-			Format: importer.DataFormatCSV,
-		}, 0)
-	require.NoError(t, err)
-	assertNoDXFTask(backgroundJobID)
-
-	// The KILL path enters the helper with a fresh background context.
-	require.NoError(t, executor.CancelAndWaitImportJobForTest(context.Background(), backgroundJobID))
-	tk.MustQuery("select status, error_message from mysql.tidb_import_jobs where id = ?", backgroundJobID).
-		Check(testkit.Rows("cancelled cancelled by user"))
-	assertNoDXFTask(backgroundJobID)
-
-	err = tk.ExecToErr(fmt.Sprintf("cancel import job %d", jobID))
-	require.ErrorIs(t, err, exeerrors.ErrLoadDataInvalidOperation)
-	require.ErrorContains(t, err, "The current job status cannot perform the operation. CANCEL")
-	tk.MustQuery("select status, error_message from mysql.tidb_import_jobs where id = ?", jobID).
-		Check(testkit.Rows("cancelled cancelled by user"))
-	assertNoDXFTask(jobID)
-
-	runningJobID, err := importer.CreateJob(ctx, tk.Session().GetSQLExecutor(), "test", "t", 1,
-		tk.Session().GetSessionVars().User.String(), "", &importer.ImportParameters{
-			Format: importer.DataFormatCSV,
-		}, 0)
-	require.NoError(t, err)
-	require.NoError(t, importer.StartJob(ctx, tk.Session().GetSQLExecutor(), runningJobID, importer.JobStepImporting))
-	assertNoDXFTask(runningJobID)
-
-	err = tk.ExecToErr(fmt.Sprintf("cancel import job %d", runningJobID))
-	require.ErrorContains(t, err, "job state changed during cancel, please try again later")
-	tk.MustQuery("select status, step from mysql.tidb_import_jobs where id = ?", runningJobID).
-		Check(testkit.Rows("running importing"))
-	assertNoDXFTask(runningJobID)
-}
-
-func testNextGenUnsupportedLocalSortAndOptions(t *testing.T, store kv.Storage, initFn func(t *testing.T, tk *testkit.TestKit)) {
-	t.Run("import from select requires global sort", func(t *testing.T) {
-		tk := testkit.NewTestKit(t, store)
-		initFn(t, tk)
-		err := tk.ExecToErr("IMPORT INTO test.t FROM select 1")
-		require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem)
-		require.ErrorContains(t, err, "IMPORT INTO with local sort")
-	})
-
-	t.Run("local sort", func(t *testing.T) {
-		tk := testkit.NewTestKit(t, store)
-		initFn(t, tk)
-		err := tk.QueryToErr("IMPORT INTO test.t FROM 's3://bucket/*.csv?access-key=ak&secret-access-key=sk'")
-		require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem)
-		require.ErrorContains(t, err, "IMPORT INTO with local sort")
-	})
-
-	t.Run("unsupported options", func(t *testing.T) {
-		tk := testkit.NewTestKit(t, store)
-		initFn(t, tk)
-		bak := variable.ValidateCloudStorageURI
-		variable.ValidateCloudStorageURI = func(ctx context.Context, uri string) error {
-			return nil
-		}
-		t.Cleanup(func() {
-			variable.ValidateCloudStorageURI = bak
-		})
-		tk.MustExec("set global tidb_cloud_storage_uri='s3://bucket/tmp'")
-		t.Cleanup(func() {
-			tk.MustExec("set global tidb_cloud_storage_uri=''")
-		})
-		for _, option := range []string{
-			"disk_quota",
-			"max_write_speed",
-			"cloud_storage_uri",
-			"thread",
-			"__max_engine_size",
-			"checksum_table",
-			"record_errors",
-		} {
-			err := tk.QueryToErr(fmt.Sprintf("IMPORT INTO test.t FROM 's3://bucket/*.csv?access-key=ak&secret-access-key=sk' with %s='1'", option))
-			require.ErrorIs(t, err, exeerrors.ErrLoadDataUnsupportedOption)
-			require.ErrorContains(t, err, option)
-		}
-		for _, option := range []string{
-			"__force_merge_step",
-			"__manual_recovery",
-		} {
-			err := tk.QueryToErr(fmt.Sprintf("IMPORT INTO test.t FROM 's3://bucket/*.csv?access-key=ak&secret-access-key=sk' with %s", option))
-			require.ErrorIs(t, err, exeerrors.ErrLoadDataUnsupportedOption)
-			require.ErrorContains(t, err, option)
-		}
-	})
->>>>>>> 7ceca5227df (importinto: restrict storage endpoints under SEM (#75042))
+	err = tk.QueryToErr("IMPORT INTO test.t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='s3://sort?endpoint=" + custom + "'")
+	require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem)
+	require.ErrorContains(t, err, "endpoint")
 }
 
 func TestImportIntoValidateColAssignmentsWithEncodeCtx(t *testing.T) {

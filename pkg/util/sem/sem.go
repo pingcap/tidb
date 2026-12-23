@@ -15,6 +15,7 @@
 package sem
 
 import (
+	"net/url"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -22,6 +23,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/sem/endpoint"
 )
 
 const (
@@ -91,6 +93,14 @@ func Disable() {
 // IsEnabled checks if Security Enhanced Mode (SEM) is enabled
 func IsEnabled() bool {
 	return atomic.LoadInt32(&semEnabled) == 1
+}
+
+// IsAllowedCloudStorageEndpoint checks a statement-supplied storage URI under SEM.
+func IsAllowedCloudStorageEndpoint(storage *url.URL) (bool, error) {
+	if !IsEnabled() {
+		return true, nil
+	}
+	return endpoint.Allowed(storage, nil)
 }
 
 // IsInvisibleSchema returns true if the dbName needs to be hidden
