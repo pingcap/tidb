@@ -3,13 +3,16 @@
 package task
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	backuppb "github.com/pingcap/kvproto/pkg/brpb"
 	"github.com/pingcap/tidb/br/pkg/backup"
+	"github.com/pingcap/tidb/br/pkg/glue"
 	"github.com/pingcap/tidb/br/pkg/metautil"
 	"github.com/pingcap/tidb/br/pkg/storage"
+	tidbconfig "github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/stretchr/testify/require"
@@ -264,4 +267,88 @@ func TestChecksumProgress(t *testing.T) {
 		shouldProcessSchemas := schemas != nil && schemas.Len() > 0
 		require.False(t, shouldProcessSchemas, "Should not process when schemas.Len() is 0")
 	}
+}
+
+type ownershipTestGlue struct {
+	glue.Glue
+	ownsStorage bool
+}
+
+func (g ownershipTestGlue) OwnsStorage() bool {
+	return g.ownsStorage
+}
+
+func TestRunBackupAndRestoreAbortPreserveGlobalKeyspaceName(t *testing.T) {
+	restoreCfg := tidbconfig.RestoreFunc()
+	t.Cleanup(restoreCfg)
+
+	sqlGlue := ownershipTestGlue{ownsStorage: false}
+	cliGlue := ownershipTestGlue{ownsStorage: true}
+
+	t.Run("sql backup preserves global keyspace even with empty task keyspace", func(t *testing.T) {
+		tidbconfig.UpdateGlobal(func(conf *tidbconfig.Config) {
+			conf.KeyspaceName = "default_ultra"
+		})
+		err := RunBackup(context.Background(), sqlGlue, "Backup", &BackupConfig{
+			Config: Config{
+				Storage: "://invalid",
+			},
+		})
+		require.Error(t, err)
+		require.Equal(t, "default_ultra", tidbconfig.GetGlobalKeyspaceName())
+	})
+
+	t.Run("sql restore abort preserves global keyspace even with empty task keyspace", func(t *testing.T) {
+		tidbconfig.UpdateGlobal(func(conf *tidbconfig.Config) {
+			conf.KeyspaceName = "default_ultra"
+		})
+		err := RunRestoreAbort(context.Background(), sqlGlue, "Restore", &RestoreConfig{})
+		require.Error(t, err)
+		require.Equal(t, "default_ultra", tidbconfig.GetGlobalKeyspaceName())
+	})
+
+	t.Run("cli backup sets global keyspace for APIv2 and keeps empty for APIv1", func(t *testing.T) {
+		tidbconfig.UpdateGlobal(func(conf *tidbconfig.Config) {
+			conf.KeyspaceName = ""
+		})
+		err := RunBackup(context.Background(), cliGlue, "Backup", &BackupConfig{
+			Config: Config{
+				Storage: "://invalid",
+			},
+		})
+		require.Error(t, err)
+		require.Equal(t, "", tidbconfig.GetGlobalKeyspaceName())
+
+		err = RunBackup(context.Background(), cliGlue, "Backup", &BackupConfig{
+			Config: Config{
+				Storage:      "://invalid",
+				KeyspaceName: "default_ultra",
+			},
+		})
+		require.Error(t, err)
+		require.Equal(t, "default_ultra", tidbconfig.GetGlobalKeyspaceName())
+
+		// Empty task keyspace must never clobber a non-empty global keyspace.
+		err = RunBackup(context.Background(), cliGlue, "Backup", &BackupConfig{
+			Config: Config{
+				Storage: "://invalid",
+			},
+		})
+		require.Error(t, err)
+		require.Equal(t, "default_ultra", tidbconfig.GetGlobalKeyspaceName())
+	})
+
+	t.Run("sql glue never mutates global keyspace even when task keyspace is non-empty", func(t *testing.T) {
+		tidbconfig.UpdateGlobal(func(conf *tidbconfig.Config) {
+			conf.KeyspaceName = "default_ultra"
+		})
+		syncGlobalKeyspaceName(sqlGlue, "other_keyspace")
+		require.Equal(t, "default_ultra", tidbconfig.GetGlobalKeyspaceName())
+
+		tidbconfig.UpdateGlobal(func(conf *tidbconfig.Config) {
+			conf.KeyspaceName = ""
+		})
+		syncGlobalKeyspaceName(sqlGlue, "other_keyspace")
+		require.Equal(t, "", tidbconfig.GetGlobalKeyspaceName())
+	})
 }

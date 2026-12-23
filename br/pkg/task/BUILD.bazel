@@ -121,6 +121,7 @@ go_test(
         "//br/pkg/config",
         "//br/pkg/conn",
         "//br/pkg/errors",
+        "//br/pkg/glue",
         "//br/pkg/gluetidb",
         "//br/pkg/gluetidb/mock",
         "//br/pkg/metautil",

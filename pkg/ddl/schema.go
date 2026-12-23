@@ -176,13 +176,17 @@ func (w *worker) onDropSchema(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 	switch dbInfo.State {
 	case model.StatePublic:
 		// public -> write only
-		dbInfo.State = model.StateWriteOnly
-		err = metaMut.UpdateDatabase(dbInfo)
+		var tables []*model.TableInfo
+		tables, err = metaMut.ListTables(jobCtx.stepCtx, job.SchemaID)
 		if err != nil {
 			return ver, errors.Trace(err)
 		}
-		var tables []*model.TableInfo
-		tables, err = metaMut.ListTables(jobCtx.stepCtx, job.SchemaID)
+		if err = updateTableGroupsWhenDropDB(jobCtx.ctx, jobCtx.store.GetCodec(), metaMut, jobCtx.infoCache, dbInfo, tables); err != nil {
+			job.State = model.JobStateCancelled
+			return ver, errors.Trace(err)
+		}
+		dbInfo.State = model.StateWriteOnly
+		err = metaMut.UpdateDatabase(dbInfo)
 		if err != nil {
 			return ver, errors.Trace(err)
 		}
@@ -196,15 +200,6 @@ func (w *worker) onDropSchema(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 		if err != nil {
 			job.State = model.JobStateCancelled
 			return ver, errors.Trace(err)
-		}
-		for _, tblInfo := range tables {
-			err = updateTableGroupWhenDropTableInDB(jobCtx.ctx, jobCtx.store.GetCodec(), metaMut, jobCtx.infoCache, dbInfo, tblInfo)
-			if err != nil {
-				logutil.DDLLogger().Error("updateTableGroupWhenDropTableInDB failed",
-					zap.String("db", dbInfo.Name.L),
-					zap.String("table", tblInfo.Name.L),
-					zap.Error(err))
-			}
 		}
 	case model.StateWriteOnly:
 		// write only -> delete only
@@ -349,6 +344,18 @@ func (w *worker) onRecoverSchema(jobCtx *jobContext, job *model.Job) (ver int64,
 		if err = rejectRecoverSPFreshVectorIndexesFromRecoverInfos(recoverTbls); err != nil {
 			job.State = model.JobStateCancelled
 			return ver, errors.Trace(err)
+		}
+		tableGroups, err := jobCtx.metaMut.ListTableGroups()
+		if err != nil {
+			return ver, errors.Trace(err)
+		}
+		if len(tableGroups) > 0 {
+			for _, recoverInfo := range recoverTbls {
+				if err = checkRecoverTableInfoAgainstTableGroups(tableGroups, schemaInfo.Name, recoverInfo.TableInfo); err != nil {
+					job.State = model.JobStateCancelled
+					return ver, errors.Trace(err)
+				}
+			}
 		}
 
 		dbInfo := schemaInfo.Clone()

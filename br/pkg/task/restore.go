@@ -898,9 +898,7 @@ func RunRestore(c context.Context, g glue.Glue, cmdName string, cfg *RestoreConf
 		_ = closeF(c)
 	}()
 
-	config.UpdateGlobal(func(conf *config.Config) {
-		conf.KeyspaceName = cfg.KeyspaceName
-	})
+	syncGlobalKeyspaceName(g, cfg.KeyspaceName)
 
 	// TODO: remove version checker from `NewMgr`
 	mgr, err := NewMgr(c, g, cfg.KeyspaceName, cfg.PD, cfg.TLS, GetKeepalive(&cfg.Config), cfg.CheckRequirements, true, conn.NormalVersionChecker)
@@ -2657,9 +2655,7 @@ func RunRestoreAbort(c context.Context, g glue.Glue, cmdName string, cfg *Restor
 	defer cancel()
 
 	// update keyspace to be user specified
-	config.UpdateGlobal(func(conf *config.Config) {
-		conf.KeyspaceName = cfg.KeyspaceName
-	})
+	syncGlobalKeyspaceName(g, cfg.KeyspaceName)
 
 	keepaliveCfg := GetKeepalive(&cfg.Config)
 	mgr, err := NewMgr(ctx, g, cfg.KeyspaceName, cfg.PD, cfg.TLS, keepaliveCfg, cfg.CheckRequirements, true, conn.NormalVersionChecker)

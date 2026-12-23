@@ -131,6 +131,18 @@ func (b *Builder) ApplyDiff(m meta.Reader, diff *model.SchemaDiff) ([]int64, err
 		return nil, nil
 	case model.ActionAlterTableGroup:
 		return nil, applyReloadTableGroup(b, m, diff.SchemaID)
+	case model.ActionRenameTable:
+		if err := b.reloadTableGroupsForRename(m, diff); err != nil {
+			return nil, errors.Trace(err)
+		}
+		return applyDefaultAction(b, m, diff)
+	case model.ActionRenameTables:
+		if len(diff.AffectedOpts) > 0 {
+			if err := b.reloadTableGroupsForRename(m, diff); err != nil {
+				return nil, errors.Trace(err)
+			}
+		}
+		return applyDefaultAction(b, m, diff)
 	case model.ActionRefreshMeta:
 		return applyRefreshMeta(b, m, diff)
 	default:
@@ -584,6 +596,68 @@ func (b *Builder) reloadTableGroupIfNeeded(m meta.Reader, dbName, tblName pmodel
 				zap.Error(e))
 		}
 	}
+}
+
+func (b *Builder) reloadTableGroupsForRename(m meta.Reader, diff *model.SchemaDiff) error {
+	if len(b.infoSchema.tableGroupMap) == 0 {
+		return nil
+	}
+	tgIDs := make(map[int64]struct{})
+	collect := func(schemaID, oldSchemaID, tableID int64) {
+		if tableID <= 0 {
+			return
+		}
+		var (
+			dbName  string
+			tblName string
+		)
+		if b.enableV2 {
+			item, ok := b.infoschemaV2.TableItemByID(tableID)
+			if !ok {
+				return
+			}
+			dbName = item.DBName.L
+			tblName = item.TableName.L
+		} else {
+			lookupSchemaID := schemaID
+			if oldSchemaID != 0 {
+				lookupSchemaID = oldSchemaID
+			}
+			dbInfo, ok := b.infoSchema.SchemaByID(lookupSchemaID)
+			if !ok {
+				return
+			}
+			tbInfo, ok := b.infoSchema.TableInfoByID(tableID)
+			if !ok || tbInfo == nil {
+				return
+			}
+			dbName = dbInfo.Name.L
+			tblName = tbInfo.Name.L
+		}
+		if tgInfo, found := b.TableGroupByTableName(model.TableName{DB: dbName, Table: tblName}); found {
+			tgIDs[tgInfo.ID] = struct{}{}
+		}
+	}
+	collect(diff.SchemaID, diff.OldSchemaID, diff.TableID)
+	for _, opt := range diff.AffectedOpts {
+		if opt != nil {
+			collect(opt.SchemaID, opt.OldSchemaID, opt.TableID)
+		}
+	}
+	if len(tgIDs) == 0 {
+		return nil
+	}
+	// Two-pass reload prevents cross-tablegroup table swaps from deleting newly
+	// inserted tableName2TableGroupMap entries of another reloaded tablegroup.
+	for tgID := range tgIDs {
+		applyDropTableGroup(b, tgID)
+	}
+	for tgID := range tgIDs {
+		if err := applyCreateTableGroup(b, m, tgID); err != nil {
+			return errors.Trace(err)
+		}
+	}
+	return nil
 }
 
 func dropTableForUpdate(b *Builder, newTableID, oldTableID int64, dbInfo *model.DBInfo, diff *model.SchemaDiff) ([]int64, autoid.Allocators, error) {

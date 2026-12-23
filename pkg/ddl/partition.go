@@ -118,6 +118,12 @@ func (w *worker) onAddTablePartition(jobCtx *jobContext, job *model.Job) (ver in
 			job.State = model.JobStateCancelled
 			return ver, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("ADD PARTITION of a table with AFFINITY option")
 		}
+		if err = checkTableNotInTableGroupInMeta(jobCtx.metaMut, pmodel.NewCIStr(job.SchemaName), tblInfo.Name, "ADD PARTITION"); err != nil {
+			if infoschema.ErrTableGroupNotSupported.Equal(err) {
+				job.State = model.JobStateCancelled
+			}
+			return ver, errors.Trace(err)
+		}
 		// job.SchemaState == model.StateNone means the job is in the initial state of add partition.
 		// Here should use partInfo from job directly and do some check action.
 		err = checkAddPartitionTooManyPartitions(uint64(len(tblInfo.Partition.Definitions) + len(partInfo.Definitions)))
@@ -2274,6 +2280,12 @@ func (w *worker) onDropTablePartition(jobCtx *jobContext, job *model.Job) (ver i
 			job.State = model.JobStateCancelled
 			return ver, errors.Trace(err)
 		}
+		if err = checkTableNotInTableGroupInMeta(metaMut, pmodel.NewCIStr(job.SchemaName), tblInfo.Name, "DROP PARTITION"); err != nil {
+			if infoschema.ErrTableGroupNotSupported.Equal(err) {
+				job.State = model.JobStateCancelled
+			}
+			return ver, errors.Trace(err)
+		}
 		// Reason, see https://github.com/pingcap/tidb/issues/55888
 		// Only mark the partitions as to be dropped, so they are not used, but not yet removed.
 		originalDefs := tblInfo.Partition.Definitions
@@ -2425,9 +2437,6 @@ func replaceTruncatePartitions(jobCtx *jobContext, job *model.Job, tblInfo *mode
 		return nil, nil, err
 	}
 
-	if err := updateTableGroupWhenTruncatePartitions(jobCtx.ctx, jobCtx.store.GetCodec(), t, jobCtx.infoCache, tblInfo, job.SchemaID, oldIDs, newIDs); err != nil {
-		logutil.DDLLogger().Error("updateTableGroupWhenTruncatePartitions fails", zap.Error(err))
-	}
 	return oldDefinitions, newDefinitions, nil
 }
 
@@ -2558,7 +2567,11 @@ func (w *worker) onTruncateTablePartition(jobCtx *jobContext, job *model.Job) (i
 	}
 
 	if job.IsRollingback() {
-		return convertTruncateTablePartitionJob2RollbackJob(jobCtx, job, dbterror.ErrCancelledDDLJob, tblInfo)
+		rollbackErr := dbterror.ErrCancelledDDLJob
+		if job.Error != nil {
+			rollbackErr = job.Error
+		}
+		return convertTruncateTablePartitionJob2RollbackJob(jobCtx, job, rollbackErr, tblInfo)
 	}
 
 	failpoint.Inject("truncatePartCancel1", func(val failpoint.Value) {
@@ -2585,8 +2598,15 @@ func (w *worker) onTruncateTablePartition(jobCtx *jobContext, job *model.Job) (i
 		return updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
 	case model.StateWriteOnly:
 		// We can still rollback here, since we have not yet started to write to the new partitions!
+		removedRanges, addedRanges, tgErr := updateTableGroupWhenTruncatePartitions(jobCtx.ctx, jobCtx.store.GetCodec(), jobCtx.metaMut, jobCtx.infoCache, tblInfo, job.SchemaID, oldIDs, newIDs)
+		if tgErr != nil {
+			job.State = model.JobStateRollingback
+			job.Error = toTError(tgErr)
+			return convertTruncateTablePartitionJob2RollbackJob(jobCtx, job, tgErr, tblInfo)
+		}
 		oldDefinitions, newDefinitions, err = replaceTruncatePartitions(jobCtx, job, tblInfo, oldIDs, newIDs)
 		if err != nil {
+			rollbackReplacedAffinityGroupRanges(jobCtx.ctx, removedRanges, addedRanges)
 			return ver, errors.Trace(err)
 		}
 		var scatterScope string
@@ -2829,6 +2849,18 @@ func (w *worker) onExchangeTablePartition(jobCtx *jobContext, job *model.Job) (v
 		err = checkExchangePartition(pt, nt)
 		if err != nil {
 			job.State = model.JobStateCancelled
+			return ver, errors.Trace(err)
+		}
+		if err = checkTableNotInTableGroupInMeta(metaMut, ptDbInfo.Name, pt.Name, "EXCHANGE PARTITION"); err != nil {
+			if infoschema.ErrTableGroupNotSupported.Equal(err) {
+				job.State = model.JobStateCancelled
+			}
+			return ver, errors.Trace(err)
+		}
+		if err = checkTableNotInTableGroupInMeta(metaMut, ntDbInfo.Name, nt.Name, "EXCHANGE PARTITION"); err != nil {
+			if infoschema.ErrTableGroupNotSupported.Equal(err) {
+				job.State = model.JobStateCancelled
+			}
 			return ver, errors.Trace(err)
 		}
 
@@ -3210,6 +3242,12 @@ func (w *worker) onReorganizePartition(jobCtx *jobContext, job *model.Job) (ver 
 		if tblInfo.Affinity != nil {
 			job.State = model.JobStateCancelled
 			return ver, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("REORGANIZE PARTITION of a table with AFFINITY option")
+		}
+		if err = checkTableNotInTableGroupInMeta(metaMut, pmodel.NewCIStr(job.SchemaName), tblInfo.Name, "REORGANIZE PARTITION"); err != nil {
+			if infoschema.ErrTableGroupNotSupported.Equal(err) {
+				job.State = model.JobStateCancelled
+			}
+			return ver, errors.Trace(err)
 		}
 
 		// job.SchemaState == model.StateNone means the job is in the initial state of reorg partition.

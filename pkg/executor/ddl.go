@@ -46,6 +46,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/sqlescape"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
+	"github.com/pingcap/tidb/pkg/util/versioninfo"
 	"go.uber.org/zap"
 )
 
@@ -594,6 +595,9 @@ func (e *DDLExec) getRecoverTableByTableName(tableName *ast.TableName) (*model.J
 }
 
 func (e *DDLExec) executeFlashBackCluster(s *ast.FlashBackToTimestampStmt) error {
+	if versioninfo.TiDBXMode {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("FLASHBACK CLUSTER")
+	}
 	// Check `TO TSO` clause
 	if s.FlashbackTSO > 0 {
 		return e.ddlExecutor.FlashbackCluster(e.Ctx(), s.FlashbackTSO)

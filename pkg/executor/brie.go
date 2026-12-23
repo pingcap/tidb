@@ -294,6 +294,7 @@ func (b *executorBuilder) buildBRIE(s *ast.BRIEStmt, schema *expression.Schema) 
 
 	cfg.PD = pds
 	cfg.TLS = tlsCfg
+	cfg.KeyspaceName = tidbCfg.KeyspaceName
 
 	storageURL, err := storage.ParseRawURL(s.Storage)
 	if err != nil {

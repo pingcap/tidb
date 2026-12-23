@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/failpoint"
 	backuppb "github.com/pingcap/kvproto/pkg/brpb"
 	"github.com/pingcap/kvproto/pkg/encryptionpb"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -229,4 +230,44 @@ func TestBRIEBuilderOptions(t *testing.T) {
 	require.True(t, e.restoreCfg.WaitTiflashReady)
 	require.True(t, e.restoreCfg.WithSysTable)
 	require.True(t, e.restoreCfg.LoadStats)
+}
+
+func TestBRIEBuilderPreservesGlobalKeyspaceName(t *testing.T) {
+	restoreCfg := config.RestoreFunc()
+	t.Cleanup(restoreCfg)
+
+	sctx := mock.NewContext()
+	sctx.GetSessionVars().User = &auth.UserIdentity{Username: "test"}
+	is := infoschema.MockInfoSchema([]*model.TableInfo{core.MockSignedTable(), core.MockUnsignedTable()})
+	ResetGlobalBRIEQueueForTest()
+	ctx := context.Background()
+	p := parser.New()
+	p.SetParserConfig(parser.ParserConfig{EnableWindowFunction: true, EnableStrictDoubleTypeCheck: true})
+
+	for _, keyspaceName := range []string{"default_ultra", ""} {
+		config.UpdateGlobal(func(conf *config.Config) {
+			conf.Store = "tikv"
+			conf.KeyspaceName = keyspaceName
+		})
+
+		builder := NewMockExecutorBuilderForTest(sctx, is)
+		stmt, err := p.ParseOneStmt("BACKUP TABLE `a` TO 'noop://'", "", "")
+		require.NoError(t, err)
+		plan, err := core.BuildLogicalPlanForTest(ctx, sctx, resolve.NewNodeW(stmt), is)
+		require.NoError(t, err)
+		brieExec, ok := builder.buildBRIE(stmt.(*ast.BRIEStmt), plan.Schema()).(*BRIEExec)
+		require.NoError(t, builder.err)
+		require.True(t, ok)
+		require.Equal(t, keyspaceName, brieExec.backupCfg.KeyspaceName)
+
+		builder = NewMockExecutorBuilderForTest(sctx, is)
+		stmt, err = p.ParseOneStmt("RESTORE TABLE `a` FROM 'noop://'", "", "")
+		require.NoError(t, err)
+		plan, err = core.BuildLogicalPlanForTest(ctx, sctx, resolve.NewNodeW(stmt), is)
+		require.NoError(t, err)
+		brieExec, ok = builder.buildBRIE(stmt.(*ast.BRIEStmt), plan.Schema()).(*BRIEExec)
+		require.NoError(t, builder.err)
+		require.True(t, ok)
+		require.Equal(t, keyspaceName, brieExec.restoreCfg.KeyspaceName)
+	}
 }

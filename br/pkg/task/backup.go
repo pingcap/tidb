@@ -389,9 +389,7 @@ func isFullBackup(cmdName string) bool {
 // RunBackup starts a backup task inside the current goroutine.
 func RunBackup(c context.Context, g glue.Glue, cmdName string, cfg *BackupConfig) error {
 	cfg.Adjust()
-	config.UpdateGlobal(func(conf *config.Config) {
-		conf.KeyspaceName = cfg.KeyspaceName
-	})
+	syncGlobalKeyspaceName(g, cfg.KeyspaceName)
 
 	defer summary.Summary(cmdName)
 	ctx, cancel := context.WithCancel(c)

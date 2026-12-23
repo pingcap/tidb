@@ -1854,6 +1854,9 @@ func (e *executor) RecoverTable(ctx sessionctx.Context, recoverTableInfo *model.
 	if err := rejectRecoverSPFreshVectorIndexes(tbInfo); err != nil {
 		return errors.Trace(err)
 	}
+	if err := checkRecoverTableInfoAgainstTableGroups(is.AllTableGroups(), schema.Name, tbInfo); err != nil {
+		return errors.Trace(err)
+	}
 
 	// for "flashback table xxx to yyy"
 	// Note: this case only allow change table name, schema remains the same.
@@ -2804,6 +2807,9 @@ func (e *executor) AddTablePartitions(ctx sessionctx.Context, ident ast.Ident, s
 	if meta.Affinity != nil {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("ADD PARTITION of a table with AFFINITY option")
 	}
+	if err := checkTableNotInTableGroup(is, schema.Name, meta.Name, "ADD PARTITION"); err != nil {
+		return errors.Trace(err)
+	}
 
 	if pi.Type == pmodel.PartitionTypeHash || pi.Type == pmodel.PartitionTypeKey {
 		// Add partition for hash/key is actually a reorganize partition
@@ -2988,6 +2994,9 @@ func (e *executor) AlterTablePartitioning(ctx sessionctx.Context, ident ast.Iden
 	if t.Meta().Affinity != nil {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("ALTER TABLE PARTITIONING of a table with AFFINITY option")
 	}
+	if err := checkTableNotInTableGroup(e.infoCache.GetLatest(), schema.Name, t.Meta().Name, "ALTER TABLE PARTITIONING"); err != nil {
+		return errors.Trace(err)
+	}
 
 	piOld := meta.GetPartitionInfo()
 	var partNames []string
@@ -3068,6 +3077,9 @@ func (e *executor) ReorganizePartitions(ctx sessionctx.Context, ident ast.Ident,
 	if t.Meta().Affinity != nil {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("REORGANIZE PARTITION of a table with AFFINITY option")
 	}
+	if err := checkTableNotInTableGroup(e.infoCache.GetLatest(), schema.Name, t.Meta().Name, "REORGANIZE PARTITION"); err != nil {
+		return errors.Trace(err)
+	}
 
 	switch pi.Type {
 	case pmodel.PartitionTypeRange, pmodel.PartitionTypeList:
@@ -3144,6 +3156,9 @@ func (e *executor) RemovePartitioning(ctx sessionctx.Context, ident ast.Ident, s
 
 	if t.Meta().Affinity != nil {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("REMOVE PARTITIONING of a table with AFFINITY option")
+	}
+	if err := checkTableNotInTableGroup(e.infoCache.GetLatest(), schema.Name, t.Meta().Name, "REMOVE PARTITIONING"); err != nil {
+		return errors.Trace(err)
 	}
 
 	// TODO: Optimize for remove partitioning with a single partition
@@ -3290,6 +3305,9 @@ func (e *executor) CoalescePartitions(sctx sessionctx.Context, ident ast.Ident, 
 	if t.Meta().Affinity != nil {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("COALESCE PARTITION of a table with AFFINITY option")
 	}
+	if err := checkTableNotInTableGroup(is, schema.Name, t.Meta().Name, "COALESCE PARTITION"); err != nil {
+		return errors.Trace(err)
+	}
 
 	switch pi.Type {
 	case pmodel.PartitionTypeHash, pmodel.PartitionTypeKey:
@@ -3431,6 +3449,9 @@ func (e *executor) DropTablePartition(ctx sessionctx.Context, ident ast.Ident, s
 	meta := t.Meta()
 	if meta.GetPartitionInfo() == nil {
 		return errors.Trace(dbterror.ErrPartitionMgmtOnNonpartitioned)
+	}
+	if err := checkTableNotInTableGroup(is, schema.Name, meta.Name, "DROP PARTITION"); err != nil {
+		return errors.Trace(err)
 	}
 
 	if spec.Tp == ast.AlterTableDropFirstPartition {
@@ -3702,6 +3723,13 @@ func (e *executor) ExchangeTablePartition(ctx sessionctx.Context, ident ast.Iden
 
 	err = checkExchangePartition(ptMeta, ntMeta)
 	if err != nil {
+		return errors.Trace(err)
+	}
+	is := e.infoCache.GetLatest()
+	if err = checkTableNotInTableGroup(is, ptSchema.Name, ptMeta.Name, "EXCHANGE PARTITION"); err != nil {
+		return errors.Trace(err)
+	}
+	if err = checkTableNotInTableGroup(is, ntSchema.Name, ntMeta.Name, "EXCHANGE PARTITION"); err != nil {
 		return errors.Trace(err)
 	}
 

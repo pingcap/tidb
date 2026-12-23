@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/br/pkg/metautil"
 	"github.com/pingcap/tidb/br/pkg/storage"
 	"github.com/pingcap/tidb/br/pkg/utils"
+	tidbconfig "github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	filter "github.com/pingcap/tidb/pkg/util/table-filter"
 	"github.com/spf13/cobra"
@@ -793,6 +794,22 @@ func (cfg *Config) parseAndValidateMasterKeyInfo(hasPlaintextKey bool, flags *pf
 // OverrideDefaultForBackup override common config for backup tasks
 func (cfg *Config) OverrideDefaultForBackup() {
 	cfg.Checksum = false
+}
+
+// syncGlobalKeyspaceName updates the process-global keyspace name for
+// standalone BR tasks that own their storage. In-process SQL BR tasks share
+// the host TiDB server's global config and must not mutate it, and an empty
+// task keyspace must never clear a configured global keyspace.
+func syncGlobalKeyspaceName(g glue.Glue, keyspaceName string) {
+	if g != nil && !g.OwnsStorage() {
+		return
+	}
+	if keyspaceName == "" {
+		return
+	}
+	tidbconfig.UpdateGlobal(func(conf *tidbconfig.Config) {
+		conf.KeyspaceName = keyspaceName
+	})
 }
 
 // NewMgr creates a new mgr at the given PD address.

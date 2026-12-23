@@ -79,6 +79,12 @@ func (w *worker) onDropTableOrView(jobCtx *jobContext, job *model.Job) (ver int6
 				return ver, err
 			}
 		}
+		if !tblInfo.IsSequence() && !tblInfo.IsView() {
+			if err = updateTableGroupWhenDropTable(jobCtx.ctx, jobCtx.store.GetCodec(), jobCtx.metaMut, jobCtx.infoCache, tblInfo, job.SchemaID); err != nil {
+				job.State = model.JobStateCancelled
+				return ver, errors.Trace(err)
+			}
+		}
 		tblInfo.State = model.StateWriteOnly
 		ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, originalState != tblInfo.State)
 		if err != nil {
@@ -126,11 +132,6 @@ func (w *worker) onDropTableOrView(jobCtx *jobContext, job *model.Job) (ver int6
 		// Placement rules cannot be removed immediately after drop table / truncate table, because the
 		// tables can be flashed back or recovered, therefore it moved to doGCPlacementRules in gc_worker.go.
 		if !tblInfo.IsSequence() && !tblInfo.IsView() {
-			// update tablegroup
-			if e := updateTableGroupWhenDropTable(jobCtx.ctx, jobCtx.store.GetCodec(), metaMut, jobCtx.infoCache, tblInfo, job.SchemaID); e != nil {
-				logutil.DDLLogger().Error("updateTableGroupWhenDropTable fails", zap.Error(e))
-			}
-
 			dropTableEvent := notifier.NewDropTableEvent(tblInfo)
 			err = asyncNotifyEvent(jobCtx, dropTableEvent, job, noSubJob, w.sess)
 			if err != nil {
@@ -200,6 +201,16 @@ func (w *worker) onRecoverTable(jobCtx *jobContext, job *model.Job) (ver int64, 
 			job.State = model.JobStateCancelled
 		}
 		return ver, errors.Trace(err)
+	}
+	if dbInfo, err := metaMut.GetDatabase(schemaID); err != nil {
+		return ver, errors.Trace(err)
+	} else if dbInfo != nil {
+		if err = checkRecoverTableNotConflictWithTableGroup(metaMut, dbInfo.Name, tblInfo); err != nil {
+			if infoschema.ErrTableGroupNotSupported.Equal(err) {
+				job.State = model.JobStateCancelled
+			}
+			return ver, errors.Trace(err)
+		}
 	}
 
 	// Recover table divide into 2 steps:
@@ -592,15 +603,16 @@ func (w *worker) onTruncateTableReplaceMeta(
 		return ver, errors.Trace(err)
 	}
 
+	err = updateTableGroupWhenTruncateTable(jobCtx.ctx, jobCtx.store.GetCodec(), metaMut, jobCtx.infoCache, tblInfo, schemaID)
+	if err != nil {
+		job.State = model.JobStateCancelled
+		return ver, errors.Trace(err)
+	}
+
 	err = infosync.PutRuleBundlesWithDefaultRetry(context.TODO(), bundles)
 	if err != nil {
 		job.State = model.JobStateCancelled
 		return 0, errors.Wrapf(err, "failed to notify PD the placement rules")
-	}
-
-	err = updateTableGroupWhenTruncateTable(jobCtx.ctx, jobCtx.store.GetCodec(), metaMut, jobCtx.infoCache, tblInfo, schemaID)
-	if err != nil {
-		logutil.DDLLogger().Error("updateTableGroupWhenTruncateTable fails", zap.Error(err))
 	}
 
 	err = metaMut.CreateTableOrView(schemaID, tblInfo)
@@ -888,6 +900,15 @@ func onRenameTable(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 	if err != nil {
 		return ver, errors.Trace(err)
 	}
+	newDBInfo, err := metaMut.GetDatabase(newSchemaID)
+	if err != nil {
+		return ver, errors.Trace(err)
+	}
+	if newDBInfo != nil {
+		if err = updateTableGroupWhenRenameTable(metaMut, oldSchemaName, oldTableName, newDBInfo.Name, tableName); err != nil {
+			return ver, errors.Trace(err)
+		}
+	}
 	fkh := newForeignKeyHelper()
 	err = adjustForeignKeyChildTableInfoAfterRenameTable(jobCtx.infoCache, metaMut,
 		job, &fkh, tblInfo, oldSchemaName, oldTableName, tableName, newSchemaID)
@@ -932,6 +953,15 @@ func onRenameTables(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 		ver, err := checkAndRenameTables(metaMut, job, tblInfo, info)
 		if err != nil {
 			return ver, errors.Trace(err)
+		}
+		newDBInfo, err := metaMut.GetDatabase(info.NewSchemaID)
+		if err != nil {
+			return ver, errors.Trace(err)
+		}
+		if newDBInfo != nil {
+			if err = updateTableGroupWhenRenameTable(metaMut, info.OldSchemaName, info.OldTableName, newDBInfo.Name, info.NewTableName); err != nil {
+				return ver, errors.Trace(err)
+			}
 		}
 		err = adjustForeignKeyChildTableInfoAfterRenameTable(
 			jobCtx.infoCache, metaMut, job, &fkh, tblInfo,

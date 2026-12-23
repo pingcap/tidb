@@ -37,6 +37,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/gcutil"
+	"github.com/pingcap/tidb/pkg/util/versioninfo"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/oracle"
 	tikvutil "github.com/tikv/client-go/v2/util"
@@ -764,4 +765,42 @@ func TestFlashbackClusterWithManyDBs(t *testing.T) {
 
 	// this test will fail before the fix, because the DDL job KV entry is too large.
 	tk.MustExec(fmt.Sprintf("flashback cluster to timestamp '%s'", flashbackTs))
+}
+
+func TestFlashbackClusterUnsupportedInTiDBXMode(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+
+	prevTiDBXMode := versioninfo.TiDBXMode
+	t.Cleanup(func() {
+		versioninfo.TiDBXMode = prevTiDBXMode
+	})
+
+	tk.MustExec("use test")
+	tk.MustExec("create table t_fb_guard (id int primary key)")
+	tk.MustExec("insert into t_fb_guard values (1)")
+	tk.MustQuery("select @@global.tidb_super_read_only").Check(testkit.Rows("0"))
+
+	versioninfo.TiDBXMode = true
+	err := tk.ExecToErr("flashback cluster to timestamp '2026-01-01 00:00:00'")
+	require.Error(t, err)
+	require.True(t, dbterror.ErrGeneralUnsupportedDDL.Equal(err), "got err: %v", err)
+	require.Contains(t, err.Error(), "Unsupported FLASHBACK CLUSTER")
+	err = tk.ExecToErr("flashback cluster to tso 1")
+	require.Error(t, err)
+	require.True(t, dbterror.ErrGeneralUnsupportedDDL.Equal(err), "got err: %v", err)
+	require.Contains(t, err.Error(), "Unsupported FLASHBACK CLUSTER")
+	tk.MustQuery("select @@global.tidb_super_read_only").Check(testkit.Rows("0"))
+	tk.MustQuery("select count(*) from information_schema.ddl_jobs where job_type = 'flashback cluster'").Check(testkit.Rows("0"))
+	tk.MustExec("insert into t_fb_guard values (2)")
+	tk.MustQuery("select count(*) from t_fb_guard").Check(testkit.Rows("2"))
+
+	// Standard Go TiDB mode must remain unaffected and proceed to DDL execution.
+	versioninfo.TiDBXMode = false
+	err = tk.ExecToErr("flashback cluster to tso 1")
+	require.Error(t, err)
+	require.False(t, dbterror.ErrGeneralUnsupportedDDL.Equal(err), "got err: %v", err)
+	require.Contains(t, err.Error(), "Not support flashback cluster in non-TiKV env")
+	tk.MustQuery("select count(*) from information_schema.ddl_jobs where job_type = 'flashback cluster'").Check(testkit.Rows("1"))
+	tk.MustQuery("select @@global.tidb_super_read_only").Check(testkit.Rows("0"))
 }
