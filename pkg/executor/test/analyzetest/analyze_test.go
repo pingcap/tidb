@@ -2097,6 +2097,18 @@ func TestAnalyzePartialIndex(t *testing.T) {
 	tk.MustQuery("select distinct_count, null_count from mysql.stats_histograms h, information_schema.tables tb " +
 		"where h.is_index = 1 and h.table_id = tb.tidb_table_id and tb.table_name = 'tn'").Check(testkit.Rows("1 500"))
 	require.Equal(t, "500", indexStatsRows("tn", "ian"))
+
+	// The condition reads a column that is not analyzed, so it can't be evaluated on the
+	// samples: ANALYZE succeeds and the histogram of the index is built from every row.
+	// j is skipped because of its type, and b because it is not in the column list.
+	tk.MustExec("create table tj(id int primary key, a int, j json, index iaj(a) where j is not null)")
+	tk.MustExec("insert into tj select id, a, if(b is null, null, json_object('v', b)) from t")
+	tk.MustExec("analyze table tj with 5 topn, 20 buckets")
+	require.Equal(t, "2000", indexStatsRows("tj", "iaj"))
+	tk.MustExec("create table tc(id int primary key, a int, b int, index iac(a) where b is not null)")
+	tk.MustExec("insert into tc select * from t")
+	tk.MustExec("analyze table tc columns a with 5 topn, 20 buckets")
+	require.Equal(t, "2000", indexStatsRows("tc", "iac"))
 }
 
 func TestAnalyzePartitionVerify(t *testing.T) {

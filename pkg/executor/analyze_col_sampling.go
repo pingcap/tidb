@@ -151,7 +151,10 @@ func (e *AnalyzeColumnsExec) markPartialIndexSamples(samples statistics.Weighted
 				names = append(names, &types.FieldName{ColName: col.Name})
 			}
 		}
-		cond, err := expression.ParseSimpleExpr(exprCtx, idx.ConditionExprString, expression.WithInputSchemaAndNames(schema, names, e.tableInfo))
+		// No table is given on purpose: with one, a column that is not among the analyzed ones
+		// would still be resolved, to a column that has no position in the samples, and
+		// evaluating it would read another column's value. Without one it is an error.
+		cond, err := expression.ParseSimpleExpr(exprCtx, idx.ConditionExprString, expression.WithInputSchemaAndNames(schema, names, nil))
 		if err != nil {
 			continue
 		}
