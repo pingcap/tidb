@@ -811,12 +811,12 @@ var defaultSysVars = []*SysVar{
 		MemQuotaBindingCache.Store(TidbOptInt64(val, DefTiDBMemQuotaBindingCache))
 		return nil
 	}},
-	{Scope: ScopeGlobal, Name: TiDBDDLReorgTaskConcurrencyLimit, Value: "0", Type: TypeUnsigned, MaxValue: MaxDDLReorgTaskConcurrency,
+	{Scope: ScopeGlobal, Name: TiDBDDLReorgTaskConcurrencyLimit, Value: "0", Type: TypeUnsigned, MinValue: 0, MaxValue: MaxDDLReorgTaskConcurrency,
 		SetGlobal: func(_ context.Context, _ *SessionVars, val string) error {
 			DDLReorgTaskConcurrencyLimit.Store(int32(TidbOptInt(val, 0)))
 			return nil
 		}},
-	{Scope: ScopeGlobal, Name: TiDBDXFTaskConcurrencyLimit, Value: "0", Type: TypeUnsigned, MaxValue: MaxDXFTaskConcurrency,
+	{Scope: ScopeGlobal, Name: TiDBDXFTaskConcurrencyLimit, Value: "0", Type: TypeUnsigned, MinValue: 0, MaxValue: MaxDXFTaskConcurrency,
 		SetGlobal: func(_ context.Context, _ *SessionVars, val string) error {
 			DXFTaskConcurrencyLimit.Store(int32(TidbOptInt(val, 0)))
 			return nil
