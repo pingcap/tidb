@@ -17,6 +17,7 @@ package geosrs
 import (
 	"errors"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -47,5 +48,32 @@ func TestCheckEnvelope(t *testing.T) {
 		require.True(t, errors.As(err, &re), "%v: %v", c, err)
 		require.Equal(t, c.want, *re)
 		require.NoError(t, CheckEnvelope(SRID0, c.minX, c.minY, c.maxX, c.maxY))
+	}
+}
+
+// Every supported SRID needs a case here, so a new one cannot skip CheckEnvelope. When geosrs
+// has a function for the supported SRIDs, CheckEnvelope should use it and this test can go.
+func TestCheckEnvelopeSupported(t *testing.T) {
+	// The largest envelope each SRID accepts, as minX, minY, maxX, maxY; nil for no bounds.
+	bounds := map[uint32][]float64{
+		SRID0:    nil,
+		SRID4326: {-180, -90, 180, 90},
+	}
+	for srid := range uint32(1 << 24) {
+		if !Supported(srid) {
+			continue
+		}
+		b, ok := bounds[srid]
+		require.True(t, ok, "SRID %d is supported but has no case here", srid)
+		if b == nil {
+			require.NoError(t, CheckEnvelope(srid, -math.MaxFloat64, -math.MaxFloat64, math.MaxFloat64, math.MaxFloat64))
+			continue
+		}
+		require.NoError(t, CheckEnvelope(srid, b[0], b[1], b[2], b[3]), "SRID %d", srid)
+		for side, outward := range []float64{math.Inf(-1), math.Inf(-1), math.Inf(1), math.Inf(1)} {
+			e := slices.Clone(b)
+			e[side] = math.Nextafter(e[side], outward)
+			require.Error(t, CheckEnvelope(srid, e[0], e[1], e[2], e[3]), "SRID %d, side %d", srid, side)
+		}
 	}
 }
