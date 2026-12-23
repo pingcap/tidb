@@ -17,9 +17,8 @@
 //! phase 2, "unsupported operations are rejected").
 //!
 //! They check here first: the DDL whose effect PD keeps by bare object IDs
-//! (TiFlash replicas, FLASHBACK CLUSTER's schedule limits) or that live in
-//! the AutoID service (`AUTO_ID_CACHE=1`), and the statements that read or
-//! change PD's cluster-wide schedulers and affinity groups by keyspace-less
+//! (TiFlash replicas, FLASHBACK CLUSTER's schedule limits), and the statements
+//! that read or change PD's cluster-wide schedulers and affinity groups by keyspace-less
 //! ranges and bare table IDs (DISTRIBUTE TABLE and its jobs, SHOW TABLE
 //! DISTRIBUTIONS, SHOW AFFINITY).
 
@@ -41,14 +40,11 @@ pub fn refuse_on_multi_keyspace_node(feature: &str) -> Result<(), DriverError> {
 }
 
 /// The PD-backed part of `ddl`, if any: the feature a multi-keyspace node
-/// refuses for it (design §10 phase 2). TiFlash replicas and FLASHBACK
-/// CLUSTER's
-/// schedule limits are written through the process's PD clients, which
-/// belong to whichever keyspace opened last (phase 3b); an `AUTO_ID_CACHE=1` table allocates through the AutoID
-/// service only the configured keyspace runs (phase 3f).
+/// refuses for it (design §10 phase 2): TiFlash replicas and FLASHBACK
+/// CLUSTER's schedule limits (phase 3b).
 #[must_use]
 pub fn pd_backed_ddl_feature(ddl: &tidb_ast::DdlStmt) -> Option<&'static str> {
-    use tidb_ast::{AddPartitionSpec, AlterPartitionAction, AlterTableAction, DatabaseOption, DdlStmt};
+    use tidb_ast::{AlterTableAction, DatabaseOption, DdlStmt};
     let database_options = |options: &[DatabaseOption]| {
         options.iter().find_map(|option| match option {
             DatabaseOption::SetTiFlashReplica { .. } => Some("SET TIFLASH REPLICA"),
@@ -61,43 +57,16 @@ pub fn pd_backed_ddl_feature(ddl: &tidb_ast::DdlStmt) -> Option<&'static str> {
             Some("FLASHBACK CLUSTER")
         }
         DdlStmt::CreateDatabase { options, .. } | DdlStmt::AlterDatabase { options, .. } => database_options(options),
-        DdlStmt::CreateTable(create) => table_options_feature(&create.table_options)
-            .or_else(|| create.partitioning.as_ref().and_then(|p| partition_definitions_feature(&p.definitions))),
         DdlStmt::AlterTable(alter) => alter.actions.iter().find_map(|action| match action {
-            AlterTableAction::SetTableOptions { options } => table_options_feature(options),
             AlterTableAction::SetTiFlashReplica { .. } => Some("SET TIFLASH REPLICA"),
-            AlterTableAction::Partition(partition) => match partition {
-                AlterPartitionAction::SetOptions { options, .. } => table_options_feature(options),
-                AlterPartitionAction::Add { spec: AddPartitionSpec::Definitions(definitions), .. }
-                | AlterPartitionAction::Reorganize { definitions, .. } => partition_definitions_feature(definitions),
-                AlterPartitionAction::Repartition(partitioning) => {
-                    partition_definitions_feature(&partitioning.definitions)
-                }
-                _ => None,
-            },
             _ => None,
         }),
         _ => None,
     }
 }
 
-fn table_options_feature(options: &[tidb_ast::TableOption]) -> Option<&'static str> {
-    options.iter().find_map(|option| match option {
-        tidb_ast::TableOption::AutoIdCache(value) if value.trim().parse::<u64>() == Ok(1) => Some("AUTO_ID_CACHE=1"),
-        _ => None,
-    })
-}
-
-fn partition_definitions_feature(definitions: &[tidb_ast::PartitionDefinition]) -> Option<&'static str> {
-    definitions.iter().find_map(|definition| {
-        table_options_feature(&definition.options).or_else(|| {
-            definition.sub_partitions.iter().find_map(|sub| table_options_feature(&sub.options))
-        })
-    })
-}
-
 /// [`refuse_on_multi_keyspace_node`] for a DDL statement whose effect lives
-/// in PD or the AutoID service ([`pd_backed_ddl_feature`]).
+/// in PD ([`pd_backed_ddl_feature`]).
 ///
 /// # Errors
 ///

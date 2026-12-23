@@ -446,10 +446,8 @@ fn two_keyspaces_keep_their_own_import_jobs() {
 }
 
 /// A multi-keyspace node refuses the DDL whose effect PD keeps by bare
-/// object IDs -- TiFlash replicas -- and `AUTO_ID_CACHE=1` tables, whose
-/// IDs come from the AutoID service only the configured keyspace runs, with
-/// `ER_NOT_SUPPORTED_YET` (1235) before any PD client is called (design §10
-/// phase 2; 3f for the AutoID service). No table is created.
+/// object IDs -- TiFlash replicas -- with `ER_NOT_SUPPORTED_YET` (1235)
+/// before any PD client is called (design §10 phase 2).
 #[test]
 fn a_multi_keyspace_node_refuses_pd_backed_ddl() {
     if !tidb_config_kerneltype::is_next_gen() {
@@ -466,8 +464,6 @@ fn a_multi_keyspace_node_refuses_pd_backed_ddl() {
     let statements = [
         "alter database test set tiflash replica 1",
         "alter table t set tiflash replica 1",
-        "create table t3 (a int primary key auto_increment) auto_id_cache = 1",
-        "alter table t auto_id_cache = 1",
     ];
     tidb_keyspace::set_multi_keyspace_mode(true);
     for sql in statements {
@@ -475,13 +471,59 @@ fn a_multi_keyspace_node_refuses_pd_backed_ddl() {
         assert_eq!(code, 1235, "{sql}: {message}");
         assert!(message.ends_with("on a multi-keyspace node'"), "{sql}: {message}");
     }
-    let created = row_text(session.run(
-        "select count(*) from information_schema.tables where table_schema = 'test' and table_name = 't3'",
-    ));
-    assert_eq!(created, [["0"]]);
     // The tenant's other DDL runs.
     assert_eq!(refusal(&mut session, "create table t4 (a int) auto_id_cache = 100"), None);
     assert_eq!(refusal(&mut session, "alter table t4 add column b int"), None);
+    tidb_keyspace::set_multi_keyspace_mode(false);
+}
+
+/// Two keyspaces of one node fill `AUTO_ID_CACHE=1` tables of the same ID at
+/// once (design §6.9): each keyspace's IDs count from 1 without a gap or a
+/// duplicate, and a rebase in one does not move the other.
+#[test]
+fn two_keyspaces_allocate_auto_id_cache_1_ids_at_once() {
+    const SESSIONS: usize = 3;
+    const INSERTS: usize = 40;
+    if !tidb_config_kerneltype::is_next_gen() {
+        // Multi-keyspace serving is nextgen only.
+        return;
+    }
+    let _modes = ProcessModes::set("ks_a", tidb_config_deploymode::get(), false);
+    let stores = ["ks_a", "ks_b"].map(|keyspace| MockStoreDomain::create_for_keyspace(keyspace).unwrap());
+    tidb_keyspace::set_multi_keyspace_mode(true);
+    let mut table_ids = Vec::new();
+    for store in &stores {
+        let mut session = store.new_session().unwrap();
+        session.run("create table test.t (id int primary key auto_increment, v int) auto_id_cache = 1").unwrap();
+        table_ids.push(row_text(session.run(
+            "select tidb_table_id from information_schema.tables where table_schema = 'test' and table_name = 't'",
+        )));
+    }
+    assert_eq!(table_ids[0], table_ids[1], "the test needs colliding table IDs");
+
+    std::thread::scope(|threads| {
+        for store in &stores {
+            for _ in 0..SESSIONS {
+                threads.spawn(move || {
+                    let mut session = store.new_session().unwrap();
+                    for _ in 0..INSERTS {
+                        session.run("insert into test.t (v) values (1)").unwrap();
+                    }
+                });
+            }
+        }
+    });
+    let total = (SESSIONS * INSERTS).to_string();
+    let mut sessions = stores.each_ref().map(|store| store.new_session().unwrap());
+    for session in &mut sessions {
+        let ids = row_text(session.run("select count(*), min(id), max(id) from test.t"));
+        assert_eq!(ids, [[total.as_str(), "1", total.as_str()]]);
+    }
+    sessions[0].run("alter table test.t auto_increment = 5000").unwrap();
+    for (session, next) in sessions.iter_mut().zip(["5000".to_owned(), (SESSIONS * INSERTS + 1).to_string()]) {
+        session.run("insert into test.t (v) values (2)").unwrap();
+        assert_eq!(row_text(session.run("select id from test.t where v = 2")), [[next]]);
+    }
     tidb_keyspace::set_multi_keyspace_mode(false);
 }
 

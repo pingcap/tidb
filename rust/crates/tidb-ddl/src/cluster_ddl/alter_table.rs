@@ -1601,7 +1601,7 @@ fn auto_increment_service<S: MetaSnapshot>(
         },
         info.id,
         info.is_auto_inc_col_unsigned(),
-        u32::MAX,
+        client.keyspace_id(),
     ))
 }
 

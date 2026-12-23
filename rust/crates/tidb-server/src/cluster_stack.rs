@@ -940,9 +940,15 @@ fn new_cluster_domain(
         ))
     })?;
     let auto_id_service = Arc::new(
-        tidb_autoid::auto_id_client::AutoIdClient::new(
+        tidb_autoid::auto_id_client::AutoIdClient::for_keyspace(
             Arc::new(tidb_autoid::auto_id_client::EtcdAutoIdLeader(auto_id_etcd)),
             config.cluster_security.clone(),
+            authority
+                .tikv_store()
+                .store()
+                .keyspace()
+                .context_keyspace_id()
+                .unwrap_or(tikv_client::tikv::NULLSPACE_ID),
         )
         .map_err(|e| RunConfiguredNodeError::Engine(SqlQueryError::unknown(e.to_string())))?,
     );

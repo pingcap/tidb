@@ -224,10 +224,15 @@ impl KeyspaceRuntime {
         // Go `startStatusServerAndRPCServer`'s `setupAutoIDService`: a TiKV
         // node with a status port serves the AutoID service.
         let auto_id = if config.report_status {
-            crate::cluster_boot::setup_auto_id_service(config, &stack, &authority)
+            crate::cluster_boot::setup_auto_id_service(config, &stack, &authority)?
         } else {
             None
         };
+        if let (true, Some(service)) = (tidb_keyspace::is_multi_keyspace_mode(), &auto_id) {
+            let bound = tidb_autoid_service::keyspaces::bind(Arc::clone(service))
+                .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+            stack.workers.push(Box::new(bound));
+        }
         Ok((
             Self {
                 stack,
@@ -252,6 +257,7 @@ impl KeyspaceRuntime {
         // standby shutdown closed it already.
         if !tidb_config_deploymode::is_starter()
             || crate::standby_node::server_standby_controller().is_none()
+            || tidb_keyspace::is_multi_keyspace_mode()
         {
             if let Some(service) = &self.auto_id {
                 service.close();
