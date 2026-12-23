@@ -381,6 +381,30 @@ fn test_issue59377() {
     let _ = join.close();
 }
 
+/// Go `fetchBuildSideRows` / `fetchProbeSideChunks` run on goroutines whose
+/// recover turns a panic into the error `Next` returns; here they run on the
+/// caller's goroutine, and `Next` still returns the error.
+#[test]
+fn a_panic_while_fetching_either_side_is_nexts_error() {
+    for memory in [StatementMemory::default(), tight_quota()] {
+        for fetches_before in [0, 1, 3] {
+            let terms = format!("{fetches_before}*off->panic(\"fetch boom\")");
+            let _panic = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic", &terms);
+            let mut join = inner_join(memory.clone());
+            join.open().unwrap();
+            let error = loop {
+                let mut chunk = join.new_chunk();
+                match join.next(&mut chunk) {
+                    Ok(()) => assert!(chunk.num_rows() > 0, "the panic must surface before the end"),
+                    Err(error) => break error,
+                }
+            };
+            assert!(format!("{error:?}").contains("fetch boom"), "{error:?}");
+            join.close().unwrap();
+        }
+    }
+}
+
 /// Go `TestHashJoinRandomFail`: random worker panics and errors, with some
 /// workers slowed, across spilling inner and outer joins end each run with
 /// the full result or an error, never a hang, and `Close` still succeeds.

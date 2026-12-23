@@ -5787,7 +5787,10 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for JoinExec<C> {
         if !self.is_hash_join() {
             return self.next_nested(req);
         }
-        self.next_hashed(req)
+        // Go fetches both sides, builds and probes on goroutines whose recover
+        // turns a panic into the error `Next` returns; what runs on the
+        // caller's goroutine here answers a panic the same way.
+        tidb_driver_error::panic_recovery::recover_worker_panic(|| self.next_hashed(req))
     }
 
     /// Go `HashJoinV1Exec.Close`: close the container (which deletes the
