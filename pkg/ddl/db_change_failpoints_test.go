@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/external"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/gcutil"
 	"github.com/stretchr/testify/require"
@@ -157,4 +158,85 @@ func TestParallelFlashbackTable(t *testing.T) {
 	sql1 = "flashback table t_flashback"
 	sql2 := "flashback table t_flashback to t_flashback2"
 	testControlParallelExecSQL(t, tk, store, dom, "", sql1, sql2, f)
+}
+
+func TestParallelFlashbackDatabase(t *testing.T) {
+	for _, gcEnabled := range []bool{true, false} {
+		for _, tt := range []struct {
+			name         string
+			secondSource string
+			secondTarget string
+		}{
+			{name: "same database", secondSource: "rec", secondTarget: "restored"},
+			{name: "same ID", secondSource: "rec", secondTarget: "restored2"},
+			{name: "same name", secondSource: "rec2", secondTarget: "restored"},
+		} {
+			t.Run(fmt.Sprintf("%s/gc=%t", tt.name, gcEnabled), func(t *testing.T) {
+				store := testkit.CreateMockStore(t)
+				tk := testkit.NewTestKit(t, store)
+				timeBeforeDrop, _, safePointSQL, resetGC := MockGC(tk)
+				t.Cleanup(resetGC)
+				tk.MustExec(fmt.Sprintf(safePointSQL, timeBeforeDrop))
+				if gcEnabled {
+					require.NoError(t, gcutil.EnableGC(tk.Session()))
+				} else {
+					require.NoError(t, gcutil.DisableGC(tk.Session()))
+				}
+				tk.MustExec("create database test_db_state")
+				for i, name := range []string{"rec", "rec2"} {
+					tk.MustExec("create database " + name)
+					tk.MustExec("create table " + name + ".t (a int)")
+					tk.MustExec(fmt.Sprintf("insert into %s.t values (%d)", name, i+1))
+					tk.MustExec("drop database " + name)
+				}
+
+				tk1, tk2, queued := prepareTestControlParallelExecSQL(t, store)
+				unexpectedRetries := make(chan error, 2)
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", func(job *model.Job) {
+					if job.Type == model.ActionRecoverSchema && job.Error != nil && !job.IsCancelled() {
+						// Fail promptly instead of retrying forever when the conflict is not terminal.
+						unexpectedRetries <- job.Error
+						job.State = model.JobStateCancelled
+					}
+				})
+				var err1, err2 error
+				var wg util.WaitGroupWrapper
+				wg.Run(func() {
+					err1 = tk1.ExecToErr("flashback database rec to restored")
+				})
+				wg.Run(func() {
+					<-queued
+					err2 = tk2.ExecToErr(fmt.Sprintf("flashback database %s to %s", tt.secondSource, tt.secondTarget))
+				})
+				wg.Wait()
+				require.Empty(t, unexpectedRetries, "conflicting recovery must be cancelled without retrying")
+				require.NoError(t, err1)
+				require.EqualError(t, err2, fmt.Sprintf("[schema:1007]Can't create database '%s'; database exists", tt.secondTarget))
+
+				// DDLJobID in the statement context is cleared when execution returns.
+				rows := tk.MustQuery("admin show ddl jobs 2").Rows()
+				require.Len(t, rows, 2)
+				for i, row := range rows {
+					jobID, err := strconv.ParseInt(row[0].(string), 10, 64)
+					require.NoError(t, err)
+					job, err := ddl.GetHistoryJobByID(tk.Session(), jobID)
+					require.NoError(t, err)
+					require.NotNil(t, job)
+					require.Equal(t, model.ActionRecoverSchema, job.Type)
+					if i == 1 {
+						require.Equal(t, model.JobStateSynced, job.State)
+					} else {
+						require.Equal(t, model.JobStateCancelled, job.State)
+						require.Equal(t, model.StateNone, job.SchemaState)
+					}
+				}
+				tk.MustQuery("select count(*) from mysql.tidb_ddl_job").Check(testkit.Rows("0"))
+				tk.MustQuery("select * from restored.t").Check(testkit.Rows("1"))
+				tk.MustQuery("show databases like 'restored2'").Check(testkit.Rows())
+				gcAfter, err := gcutil.CheckGCEnable(tk.Session())
+				require.NoError(t, err)
+				require.Equal(t, gcEnabled, gcAfter)
+			})
+		}
+	}
 }
