@@ -12,60 +12,39 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The program's code and constants on huge pages (Linux).
+//! The program's code on huge pages (Linux).
 //!
 //! The server's code is a few hundred megabytes, and one statement runs
 //! through a couple of thousand functions spread over it. On 4 KiB pages
 //! that is far more pages than an instruction TLB holds (a few hundred
 //! entries), so the processor keeps walking page tables, and inside a
 //! virtual machine each walk is a nested one. On 2 MiB pages the whole
-//! program is about a hundred entries. Its read-only data (string and
-//! number constants, jump tables, trait-object tables) is read as often and
-//! is as spread out, so it moves too.
+//! program is about a hundred entries.
 //!
 //! The kernel backs file mappings with huge pages only when built for it
-//! (`CONFIG_READ_ONLY_THP_FOR_FS`, usually off), so the pages are copied into
+//! (`CONFIG_READ_ONLY_THP_FOR_FS`, usually off), so the code is copied into
 //! anonymous memory that asks for huge pages and moved over the original
 //! mapping, as Chromium and HHVM do. Addresses and bytes are unchanged.
-//! The copy stays resident (the size of what moved); `perf` cannot name
-//! symbols in it, so `TIDB_HUGE_TEXT=0` turns it off for a profiling run,
-//! and `TIDB_HUGE_TEXT=code` leaves the constants where they are.
+//! The copy stays resident (the size of the code); `perf` cannot name
+//! symbols in it, so `TIDB_HUGE_TEXT=0` turns it off for a profiling run.
 
-/// A read-only mapping of the program.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The largest executable mapping of `exe` in `/proc/self/maps` text, as
+/// `(start, end)`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-struct Segment {
-    start: usize,
-    end: usize,
-    executable: bool,
-}
-
-/// The mappings of `exe` in `/proc/self/maps` text that nothing writes: its
-/// code and its constants.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn read_only_segments(maps: &str, exe: &str) -> Vec<Segment> {
+fn executable_text(maps: &str, exe: &str) -> Option<(usize, usize)> {
     maps.lines()
         .filter_map(|line| {
             // `start-end perms offset dev inode path`
             let mut fields = line.split_whitespace();
             let (range, perms) = (fields.next()?, fields.next()?);
             let path = fields.nth(3)?;
-            let executable = match perms {
-                "r-xp" => true,
-                "r--p" => false,
-                _ => return None,
-            };
-            if path != exe {
+            if perms != "r-xp" || path != exe {
                 return None;
             }
             let (start, end) = range.split_once('-')?;
-            Some(Segment {
-                start: usize::from_str_radix(start, 16).ok()?,
-                end: usize::from_str_radix(end, 16).ok()?,
-                executable,
-            })
+            Some((usize::from_str_radix(start, 16).ok()?, usize::from_str_radix(end, 16).ok()?))
         })
-        .collect()
+        .max_by_key(|(start, end)| end - start)
 }
 
 /// The huge-page-aligned interior of `start..end`.
@@ -76,11 +55,11 @@ fn aligned_interior(start: usize, end: usize, huge: usize) -> Option<(usize, usi
     (last > first).then_some((first, last))
 }
 
-/// Moves the program's code and constants onto transparent huge pages;
-/// returns the bytes moved (0 where there is nothing to do: not Linux, huge
-/// pages off, `TIDB_HUGE_TEXT=0`). Call it first in `main`, while the process
-/// has one thread: another thread running the code as its mapping is
-/// replaced would fault.
+/// Moves the program's code onto transparent huge pages; returns the bytes
+/// moved (0 where there is nothing to do: not Linux, huge pages off,
+/// `TIDB_HUGE_TEXT=0`). Call it first in `main`, while the process has one
+/// thread: another thread running the code as its mapping is replaced
+/// would fault.
 ///
 /// # Errors
 ///
@@ -98,15 +77,14 @@ pub fn back_text_with_huge_pages() -> Result<usize, String> {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{aligned_interior, read_only_segments, Segment};
+    use super::{aligned_interior, executable_text};
 
     fn read(path: &str) -> Result<String, String> {
         std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))
     }
 
     pub(super) fn back_text_with_huge_pages() -> Result<usize, String> {
-        let setting = std::env::var_os("TIDB_HUGE_TEXT").unwrap_or_default();
-        if setting == "0" {
+        if std::env::var_os("TIDB_HUGE_TEXT").is_some_and(|value| value == "0") {
             return Ok(0);
         }
         let Ok(mode) = read("/sys/kernel/mm/transparent_hugepage/enabled") else {
@@ -124,35 +102,18 @@ mod linux {
             return Err(format!("{threads} threads already run"));
         }
         let exe = std::fs::read_link("/proc/self/exe").map_err(|error| error.to_string())?;
-        let mut segments = read_only_segments(&read("/proc/self/maps")?, &exe.to_string_lossy());
-        if setting == "code" {
-            segments.retain(|segment| segment.executable);
-        }
-        if !segments.iter().any(|segment| segment.executable) {
-            return Err("no executable mapping of the program".to_owned());
-        }
-        let mut moved = 0;
-        for segment in segments {
-            moved += move_to_huge_pages(segment, huge)?;
-        }
-        Ok(moved)
-    }
-
-    /// Replaces the huge-page-aligned interior of `segment` with a copy on
-    /// huge pages; returns its size. The process must have one thread.
-    fn move_to_huge_pages(segment: Segment, huge: usize) -> Result<usize, String> {
-        let Some((first, last)) = aligned_interior(segment.start, segment.end, huge) else {
+        let (start, end) = executable_text(&read("/proc/self/maps")?, &exe.to_string_lossy())
+            .ok_or("no executable mapping of the program")?;
+        let Some((first, last)) = aligned_interior(start, end, huge) else {
             return Ok(0);
         };
         let len = last - first;
-        let protection = if segment.executable { libc::PROT_READ | libc::PROT_EXEC } else { libc::PROT_READ };
         let failed = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
         // SAFETY: the scratch mapping is this function's own until it is
-        // moved; the segment is mapped, readable and written by nothing (the
-        // loader's relocations are done); the process has one thread, and
-        // `mremap` replaces the range's mapping atomically with pages
-        // holding the same bytes, so the instruction it returns to and the
-        // constants it reads are unchanged.
+        // moved; the code range is mapped and readable; the process has one
+        // thread, and `mremap` replaces the range's mapping atomically with
+        // pages holding the same bytes, so the instruction it returns to is
+        // unchanged.
         unsafe {
             // An aligned scratch range, so its faults can take huge pages.
             let raw = libc::mmap(
@@ -184,7 +145,7 @@ mod linux {
                 return release(failed("madvise"));
             }
             std::ptr::copy_nonoverlapping(first as *const u8, scratch.cast::<u8>(), len);
-            if libc::mprotect(scratch, len, protection) != 0 {
+            if libc::mprotect(scratch, len, libc::PROT_READ | libc::PROT_EXEC) != 0 {
                 return release(failed("mprotect"));
             }
             let moved = libc::mremap(
@@ -207,7 +168,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_read_only_segments_and_their_huge_page_interiors() {
+    fn the_code_range_and_its_huge_page_interior() {
         let maps = "\
 55d0c0000000-55d0c3a00000 r--p 00000000 08:10 131 /usr/bin/tidb-server
 55d0c3a00000-55d0d1e6f000 r-xp 03a00000 08:10 131 /usr/bin/tidb-server
@@ -215,15 +176,9 @@ mod tests {
 7f1c00000000-7f1c00200000 r-xp 00000000 08:10 77 /usr/lib64/libc.so.6
 7f1c10000000-7f1c10001000 r-xp 00000000 00:00 0 [vdso]
 ";
-        // The code and the constants before it, not the writable data.
-        assert_eq!(
-            read_only_segments(maps, "/usr/bin/tidb-server"),
-            [
-                Segment { start: 0x55d0_c000_0000, end: 0x55d0_c3a0_0000, executable: false },
-                Segment { start: 0x55d0_c3a0_0000, end: 0x55d0_d1e6_f000, executable: true },
-            ]
-        );
-        assert_eq!(read_only_segments(maps, "/usr/bin/other"), []);
+        let text = executable_text(maps, "/usr/bin/tidb-server");
+        assert_eq!(text, Some((0x55d0_c3a0_0000, 0x55d0_d1e6_f000)));
+        assert_eq!(executable_text(maps, "/usr/bin/other"), None);
         let huge = 2 << 20;
         assert_eq!(aligned_interior(0x55d0_c3a0_0000, 0x55d0_d1e6_f000, huge), Some((0x55d0_c3a0_0000, 0x55d0_d1e0_0000)));
         assert_eq!(aligned_interior(0x1000, 0x2f_f000, huge), None);
