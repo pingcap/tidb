@@ -3149,10 +3149,9 @@ const BLOCKED_ABORT: std::time::Duration = std::time::Duration::from_secs(20);
 /// Whether goroutines wait for workers ([`saturated`]).
 static SATURATED: AtomicBool = AtomicBool::new(false);
 /// The workers count as saturated from this many goroutines left waiting
-/// behind the one a worker picks, on average (in thousandths)...
+/// behind the one a worker picks, on average (in thousandths), until the
+/// average falls to half of it.
 const SATURATED_FROM: u64 = 1500;
-/// ...until the average falls to this.
-const SATURATED_UNTIL: u64 = 750;
 /// A worker publishes its backlog every this many picks
 /// ([`LocalSched::note_pick`]).
 const BACKLOG_PICKS: u32 = 64;
@@ -3267,9 +3266,10 @@ fn sysmon(workers: &[Arc<Shared>]) {
         (seen_picks, seen_waiting) = (picks, waiting);
         let sample = if new_picks == 0 { 0 } else { new_waiting * 1000 / new_picks };
         backlog = (backlog * 7 + sample) / 8;
-        if backlog >= SATURATED_FROM {
+        let from = config::tunables().saturated_from;
+        if backlog >= from {
             SATURATED.store(true, Ordering::Relaxed);
-        } else if backlog <= SATURATED_UNTIL {
+        } else if backlog <= from / 2 {
             SATURATED.store(false, Ordering::Relaxed);
         }
     }
