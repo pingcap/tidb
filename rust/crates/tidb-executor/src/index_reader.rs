@@ -411,25 +411,19 @@ impl IndexReaderExecutor {
             self.client.as_ref(),
             statement,
             crate::cop_reader::TableRead {
-                store_type: tidb_kv::store_type::StoreType::TiKv,
-                dag,
-                key_ranges: tidb_kv::PartitionedKeyRanges::new_non_partitioned(kv_ranges).into(),
-                partition_id_and_ranges: Vec::new(),
-                batch_cop: false,
-                schema_version: 0,
-                connection_id: tidb_exprctx::Columns::connection_id(&self.ctx).unwrap_or_default(),
-                connection_alias: self.ctx.ddl_session_alias().to_owned(),
-                start_ts: self.start_ts,
                 keep_order: self.keep_order,
                 desc: self.desc,
-                // Go `paging`: the session's `EnablePaging`.
-                paging: statement.paging,
-                field_types: self.meta.ret_field_types().to_vec(),
+                net_data_size: self.net_data_size,
                 cop_plan_ids: self.plan_ids.clone(),
                 root_plan_id: isize::try_from(self.meta.id()).unwrap_or(0),
                 mem_tracker: self.mem_tracker.clone(),
-                intermediate_output_types: Vec::new(),
-                tidb_server_id: None,
+                ..crate::cop_reader::TableRead::new(
+                    statement,
+                    dag,
+                    tidb_kv::PartitionedKeyRanges::new_non_partitioned(kv_ranges),
+                    self.start_ts,
+                    self.meta.ret_field_types().to_vec(),
+                )
             },
         )
         .map_err(|error| ExecError::Internal(error.into()))
@@ -465,8 +459,7 @@ impl Executor for IndexReaderExecutor {
 
     /// Go `IndexReaderExecutor.Open` / `open`.
     fn open(&mut self) -> Result<(), ExecError> {
-        let statement = crate::remote_scan::pushdown_statement_context(&self.ctx)
-            .with_estimated_net_bytes(self.net_data_size);
+        let statement = crate::remote_scan::pushdown_statement_context(&self.ctx);
         let (mut kv_ranges, open_ranges) = self.build_kv_ranges()?;
         // Go `ConstructDAGReq(b.sctx, v.IndexPlans, kv.TiKV)`, rebuilt here,
         // so a correlated filter reads the outer row as `corColInFilter` does.

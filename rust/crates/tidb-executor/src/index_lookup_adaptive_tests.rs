@@ -174,7 +174,6 @@ fn new_extraction_worker(controller: Option<Arc<AdaptiveLimitController>>, batch
         mem_tracker: tidb_memory::Tracker::new(-1, -1),
         next_task_id: 0,
         partition_table_mode: false,
-        index_paging: false,
         index_look_up_push_down: false,
         tbl_scan_idx_for_rewrite_partition_id: None,
         ctx: tidb_gocontext::Context::background(),
@@ -346,4 +345,52 @@ fn test_adaptive_limit_reservation_exit_paths() {
     let mut source = OversizedChunkSelectResult::new(vec![1, 2]);
     assert!(!worker.fetch_handles(&mut source, None, &mut chk, &[0], capture_tasks(&result_tx, &work_tx)).unwrap());
     assert_eq!(controller.snapshot().lookup_reserved, 0);
+}
+
+/// Go `buildIndexSelectResultForRange`: an index request pages whenever its
+/// session does, its first page holds the worker's first batch of handles,
+/// and a pushed lookup neither pages nor fills the coprocessor cache.
+#[test]
+fn an_index_request_pages_by_the_session_and_holds_the_first_batch() {
+    #[derive(Debug, Default)]
+    struct Capture(tidb_goruntime::sync::Mutex<Vec<(tidb_kv::Paging, bool)>>);
+    struct Done;
+    impl tidb_kv::Response for Done {
+        fn next(&mut self) -> Result<Option<tidb_kv::QueryResultSubset>, tidb_kv::QueryResponseError> {
+            Ok(None)
+        }
+        fn close(&mut self) -> Result<(), tidb_kv::QueryResponseError> {
+            Ok(())
+        }
+    }
+    impl tidb_kv::Client for Capture {
+        fn send(&self, request: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
+            let metadata = request.metadata();
+            self.0.lock().unwrap().push((metadata.paging, metadata.cacheable));
+            Box::new(Done)
+        }
+        fn is_request_type_supported(&self, _request_type: i64, _sub_type: i64) -> bool {
+            true
+        }
+    }
+
+    let sent = |batch_size: usize, push_down: bool, enable_paging: bool| {
+        let client = Arc::new(Capture::default());
+        let mut worker = new_extraction_worker(None, batch_size);
+        Arc::get_mut(&mut worker.shared).unwrap().client = Arc::clone(&client) as Arc<dyn tidb_kv::Client>;
+        worker.statement.request.paging.enabled = enable_paging;
+        worker.statement.request.paging.size_bytes = 7;
+        worker.index_look_up_push_down = push_down;
+        let _ = worker.select_result(0, Vec::new(), 1).unwrap();
+        let sent = client.0.lock().unwrap().pop().unwrap();
+        sent
+    };
+    let session = tidb_distsql::PagingConfig { size_bytes: 7, ..tidb_distsql::PagingConfig::source_defaults() };
+    assert_eq!(sent(2, false, true), (session.into(), true));
+    let held = tidb_distsql::PagingConfig { min_size: 60_000, max_size: 60_000, ..session };
+    assert_eq!(sent(60_000, false, true), (held.into(), true));
+    let off = tidb_distsql::PagingConfig { enabled: false, ..session };
+    assert_eq!(sent(60_000, false, false), (off.into(), true));
+    let pushed = tidb_distsql::PagingConfig { size_bytes: 0, ..off };
+    assert_eq!(sent(60_000, true, true), (pushed.into(), false));
 }

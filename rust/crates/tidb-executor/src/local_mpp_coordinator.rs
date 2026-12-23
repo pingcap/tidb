@@ -423,8 +423,8 @@ impl MppTaskGeneratorContext for GeneratorContext<'_> {
                 req,
                 &kv_context,
                 policy,
-                self.statement.tiflash_replica_read,
-                &mut |warning| self.statement.warnings.append_warning(warning),
+                self.statement.request.tiflash_replica_read,
+                &mut |warning| self.statement.request.warning_handler.append_warning(warning),
             )
             .map_err(|err| match err {
                 // Go returns the client's error as it is: a terror keeps its code.
@@ -936,7 +936,7 @@ impl LocalMppCoordinator {
         set_mpp_encode_type(ctx, &mut dag_req, pf.is_root);
         let mut zone_helper = TaskZoneInfoHelper::init(all_tiflash_store_info);
         let rg_name = if tidb_vardef::ENABLE_RESOURCE_CONTROL.load(Ordering::SeqCst) {
-            statement.resource_group_name.clone()
+            statement.request.resource_group_name.clone()
         } else {
             String::new()
         };

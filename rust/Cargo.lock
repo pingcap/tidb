@@ -6815,7 +6815,6 @@ dependencies = [
  "tidb-disk",
  "tidb-encrypt",
  "tidb-execdetails",
- "tidb-expr",
  "tidb-failpoint",
  "tidb-gocontext",
  "tidb-goruntime",

@@ -30,10 +30,15 @@ use tidb_tablecodec::table_key::encode_row_key;
 use tidb_datatype::Datum;
 use tidb_kv::{Handle, Key, ResourceGroupTagBuilder};
 
-use crate::{DistSqlContext, IsolationLevel, KvRequestMetadata, PartitionIdAndRanges, ReadRequestBuilder, ReplicaReadType, RequestEnvelope, RequestSource, RequestType, StoreLabel, StoreType, TransportRequest, DC_LABEL_KEY, DEFAULT_DIST_SQL_CONCURRENCY, GLOBAL_REPLICA_SCOPE};
+use crate::{DistSQLContext, DistSqlContext, IsolationLevel, KvRequestMetadata, PartitionIdAndRanges, ReplicaReadType, RequestEnvelope, RequestSource, RequestType, StoreLabel, StoreType, TransportRequest, DEFAULT_DIST_SQL_CONCURRENCY};
 use tidb_kv::KeyRange;
 use tidb_kv::PartitionedKeyRanges;
 use tidb_kv::Priority;
+
+/// Go's `kv.GlobalReplicaScope` / client-go `oracle.GlobalTxnScope` value.
+pub const GLOBAL_REPLICA_SCOPE: &str = "global";
+/// Go placement's data-center label key used for closest reads.
+pub const DC_LABEL_KEY: &str = "zone";
 
 /// Index metadata required by [`build_table_ranges`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -345,23 +350,65 @@ impl RequestBuilder {
         self
     }
 
-    /// Projects source session settings, preserving an already selected DAG
-    /// concurrency long enough for the source upper-bound clamp.
+    /// Go `SetFromSessionVars` over a context with its execution state.
     pub fn set_from_context(&mut self, context: &DistSqlContext) -> &mut Self {
-        let current_concurrency = self.request.concurrency;
-        let session = ReadRequestBuilder::new()
-            .set_concurrency(u64::try_from(current_concurrency).unwrap_or(0))
-            .from_context(context)
-            .build();
-        crate::kv_request::apply_session_metadata(&mut self.request, session);
-        if !context.request.weak_consistency
-            && !context.request.rc_check_ts
-            && self.request.request_type == RequestType::Analyze
-        {
-            self.request.isolation_level = IsolationLevel::ReadCommitted;
+        self.set_from_session_vars(&context.request, context.execution.max_keys_read_counter.clone())
+    }
+
+    /// Go `SetFromSessionVars(dctx)`: what the statement gives every request,
+    /// with the counter its keys read are summed in
+    /// (`dctx.MaxKeysReadCounter`). A concurrency `SetDAGRequest` chose is
+    /// kept up to the session's.
+    pub fn set_from_session_vars(
+        &mut self,
+        dctx: &DistSQLContext,
+        max_keys_read_counter: Option<Arc<std::sync::atomic::AtomicU64>>,
+    ) -> &mut Self {
+        let request = &mut self.request;
+        let dist_sql_concurrency = dctx.dist_sql_concurrency as isize;
+        if request.concurrency == 0 || request.concurrency > dist_sql_concurrency {
+            request.concurrency = dist_sql_concurrency;
         }
-        self.request.connection_id = context.request.session.connection_id;
-        self.request.connection_alias = context.request.session.alias.clone();
+        request.replica_read = dctx.replica_read;
+        request.isolation_level = if dctx.weak_consistency {
+            IsolationLevel::ReadCommitted
+        } else if dctx.rc_check_ts {
+            request.replica_read = ReplicaReadType::Leader;
+            IsolationLevel::RcCheckTs
+        } else if request.request_type == RequestType::Analyze {
+            // Go `getIsolationLevel`.
+            IsolationLevel::ReadCommitted
+        } else {
+            IsolationLevel::Snapshot
+        };
+        request.not_fill_cache = dctx.not_fill_cache;
+        request.task_id = dctx.task_id;
+        // Go `getKVPriority`.
+        request.priority = match dctx.priority {
+            tidb_mysql::Priority::None | tidb_mysql::Priority::Delayed => Priority::Normal,
+            tidb_mysql::Priority::Low => Priority::Low,
+            tidb_mysql::Priority::High => Priority::High,
+        };
+        request.tiflash_replica_read = dctx.tiflash_replica_read;
+        request.paging = dctx.paging.into();
+        request.request_source = RequestSource {
+            internal: dctx.in_restricted_sql,
+            source_type: dctx.request_source_type.clone(),
+            explicit_source_type: dctx.explicit_request_source_type.clone(),
+        };
+        request.store_batch_size = dctx.store_batch_size as isize;
+        request.allow_batch_task_data_merge = dctx.allow_batch_task_data_merge;
+        request.execute_batch_tasks_serially = dctx.execute_batch_tasks_serially;
+        request.resource_group_name.clone_from(&dctx.resource_group_name);
+        request.store_busy_threshold_ns = dctx.load_based_replica_read_threshold_ns;
+        request.runaway_checker.clone_from(&dctx.runaway_checker);
+        request.tikv_client_read_timeout_ms = dctx.tikv_client_read_timeout_ms;
+        request.max_execution_time_ms = dctx.max_execution_time_ms;
+        request.max_keys_read = dctx.max_keys_read;
+        request.max_keys_read_counter = max_keys_read_counter;
+        request.query_cop_store_limiter.clone_from(&dctx.query_cop_store_limiter);
+        request.connection_id = dctx.session.connection_id;
+        request.connection_alias.clone_from(&dctx.session.alias);
         self
     }
 
@@ -407,6 +454,20 @@ impl RequestBuilder {
     /// Sets only paging admission, preserving all configured paging sizes.
     pub fn set_paging(&mut self, enabled: bool) -> &mut Self {
         self.request.paging.enabled = enabled;
+        self
+    }
+
+    /// The request's whole `Paging`, for a reader that changes more of its
+    /// session's than whether it pages.
+    pub fn set_paging_config(&mut self, paging: crate::PagingConfig) -> &mut Self {
+        self.request.paging = paging.into();
+        self
+    }
+
+    /// Go `builder.Request.Cacheable`: whether the coprocessor cache may hold
+    /// the responses. `set_dag_request` turns it on.
+    pub fn set_cacheable(&mut self, cacheable: bool) -> &mut Self {
+        self.request.cacheable = cacheable;
         self
     }
 
@@ -503,6 +564,12 @@ impl RequestBuilder {
     pub fn set_resource_group_tagger(&mut self, tagger: ResourceGroupTagBuilder) -> &mut Self {
         self.request.resource_group_tagger = Some(tagger);
         self
+    }
+
+    /// Go `builder.Request.ReplicaRead`.
+    #[must_use]
+    pub fn replica_read(&self) -> ReplicaReadType {
+        self.request.replica_read
     }
 
     /// Attach Go's request adjuster; it runs after region tasks are built.

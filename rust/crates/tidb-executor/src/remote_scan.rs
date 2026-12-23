@@ -12,79 +12,82 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The executor's side of the coprocessor seam: the request types are
-//! `tidb_distsql::remote_scan`'s; a request's statement context is built here from
-//! the executor's statement context, and a pushed partial aggregation is bound
-//! and inspected here.
+//! The statement's DistSQL context, built from the executor's statement
+//! context (Go `session.GetDistSQLCtx`).
 
-#[allow(unused_imports)]
-use crate::RowDecodeContextExt;
-use std::sync::Arc;
-
-use tidb_distsql::remote_scan::*;
+use tidb_distsql::remote_scan::PushdownStatementContext;
+use tidb_distsql::{DistSQLContext, PagingConfig, SessionContext};
 
 /// Go `DistSQLContext.EnablePaging`: the session's `tidb_enable_paging`.
 pub(crate) fn statement_paging(ctx: &crate::StmtContext) -> bool {
     tidb_planner::stmt_ctx::PlannerStmtCtx::optimizer_cost_env(ctx).session.enable_paging
 }
 
+/// Go `SessionVars.GetDistSQLCtx()`: what `RequestBuilder.SetFromSessionVars`
+/// reads.
+pub(crate) fn dist_sql_context(ctx: &crate::StmtContext) -> DistSQLContext {
+    let source = ctx.request_source();
+    let policy = ctx.coprocessor_read_policy();
+    DistSQLContext {
+        warning_handler: ctx.cop_warning_sink(),
+        in_restricted_sql: source.internal,
+        request_source_type: source.source_type.clone(),
+        explicit_request_source_type: source.explicit_source_type.clone(),
+        session: SessionContext {
+            connection_id: tidb_exprctx::Columns::connection_id(ctx).unwrap_or_default(),
+            alias: ctx.ddl_session_alias().to_owned(),
+        },
+        replica_read: ctx.replica_read(),
+        tiflash_replica_read: ctx.tiflash_replica_read(),
+        weak_consistency: ctx.weak_consistency(),
+        rc_check_ts: ctx.rc_check_ts(),
+        not_fill_cache: ctx.not_fill_cache(),
+        dist_sql_concurrency: ctx.dist_sql_scan_concurrency(),
+        priority: get_kv_priority(ctx.statement_priority()),
+        paging: PagingConfig {
+            enabled: statement_paging(ctx),
+            size_bytes: crate::table_reader::paging_size_bytes(ctx),
+            ..PagingConfig::source_defaults()
+        },
+        store_batch_size: ctx.store_batch_size(),
+        resource_group_name: ctx.resource_group_name().to_owned(),
+        load_based_replica_read_threshold_ns: policy.busy_threshold_ns,
+        tikv_client_read_timeout_ms: policy.read_timeout_ms,
+        max_execution_time_ms: ctx.max_execution_time_ms(),
+        max_keys_read: ctx.keys_read().max(),
+        query_cop_store_limiter: ctx.query_cop_store_limiter(),
+        runaway_checker: ctx.runaway_checker(),
+        original_sql: String::new(),
+        enable_chunk_rpc: false,
+        task_id: 0,
+        allow_batch_task_data_merge: false,
+        execute_batch_tasks_serially: false,
+    }
+}
+
 /// The coprocessor seam of one statement, taken from its context.
 #[must_use]
 pub fn pushdown_statement_context(ctx: &crate::StmtContext) -> PushdownStatementContext {
     PushdownStatementContext {
-        memory: ctx.statement_memory(),
+        request: dist_sql_context(ctx),
         rpc_interceptor: ctx.rpc_interceptor(),
         kv_context: ctx.statement_kv_context(),
+        memory: ctx.statement_memory(),
+        cop_lite_worker: ctx.cop_lite_worker(),
+        enabled_rate_limit_action: ctx.enabled_rate_limit_action(),
+        time_zone: ctx.session_zone(),
+        push_down_flags: ctx.push_down_flags(),
+        div_precision_increment: ctx.div_precision_increment(),
+        keys_read: ctx.keys_read().clone(),
+        cop_response_sink: ctx.cop_response_sink(),
+        read_replica_scope: ctx.read_replica_scope(),
+        is_staleness: ctx.is_staleness(),
+        closest_read_threshold: ctx.coprocessor_read_policy().closest_read_threshold,
         mpp_query_info: ctx.mpp_query_info(),
         mpp_server_id: ctx.mpp_server_id(),
         tiflash_compute_dispatch_policy: ctx.tiflash_compute_dispatch_policy().into(),
         allow_tiflash_fallback: ctx.allow_tiflash_fallback(),
-        plan_id: 0,
-        cop_plan_chain: Vec::new(),
-        cop_root_plan_id: 0,
-        lookup_cop_plan_chain: None,
-        push_down_flags: ctx.push_down_flags(),
-        cop_lite_worker: ctx.cop_lite_worker(),
-        warnings: ctx.cop_warning_sink(),
-        time_zone: ctx.session_zone(),
-        eval_context: Some(StatementEval(Arc::new(ctx.clone()))),
-        resource_group_name: ctx.resource_group_name().to_owned(),
-        request_source: ctx.request_source().clone(),
-        replica_read: ctx.replica_read(),
-        read_replica_scope: ctx.read_replica_scope(),
-        is_staleness: ctx.is_staleness(),
-        rc_check_ts: ctx.rc_check_ts(),
-        weak_consistency: ctx.weak_consistency(),
-        read_policy: ctx.coprocessor_read_policy().clone(),
-        estimated_net_bytes: 0.0,
-        lookup_avg_row_bytes: None,
-        max_execution_time_ms: ctx.max_execution_time_ms(),
-        priority: get_kv_priority(ctx.statement_priority()),
-        not_fill_cache: ctx.not_fill_cache(),
-        dist_sql_scan_concurrency: ctx.dist_sql_scan_concurrency(),
-        enabled_rate_limit_action: ctx.enabled_rate_limit_action(),
-        store_batch_size: ctx.store_batch_size(),
-        tiflash_replica_read: ctx.tiflash_replica_read(),
-        query_cop_store_limiter: ctx.query_cop_store_limiter(),
-        runaway_checker: ctx.runaway_checker(),
-        div_precision_increment: ctx.div_precision_increment(),
-        staged_writes: ctx.staged_writes_handle(),
-        keys_read: ctx.keys_read().clone(),
-        cop_response_sink: ctx.cop_response_sink(),
-        select_mem_tracker: None,
-        select_mem_untracked: false,
-        cop_projection: false,
-        lookup_without_identity: false,
-        init_chunk_size: ctx.executor_chunk_sizes().0,
-        alloc_pool: ctx.chunk_allocator().map(tidb_distsql::remote_scan::AllocPool),
-        lookup_table_limit: None,
-        lookup_table_topn: None,
         tiflash_fine_grained_shuffle_batch_size: tiflash_fine_grained_shuffle_batch_size(ctx),
-        deferred_open: false,
-        paging: statement_paging(ctx),
-        paging_size_bytes: crate::table_reader::paging_size_bytes(ctx),
-        cop_projection_exprs: None,
-        need_partition_handle: false,
     }
 }
 

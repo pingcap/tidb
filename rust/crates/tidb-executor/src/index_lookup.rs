@@ -928,7 +928,6 @@ impl IndexLookUpExecutor {
             mem_tracker: index_mem_tracker,
             next_task_id: 0,
             partition_table_mode: self.partition_table_mode,
-            index_paging: self.index_paging,
             index_look_up_push_down: self.index_look_up_push_down,
             tbl_scan_idx_for_rewrite_partition_id,
             ctx: worker_ctx,
@@ -1085,7 +1084,6 @@ struct IndexWorker {
     /// Go `partitionTableMode`.
     partition_table_mode: bool,
     /// Go `indexPaging`.
-    index_paging: bool,
     /// Go `indexLookUpPushDown`.
     index_look_up_push_down: bool,
     /// Go `tblScanIdxForRewritePartitionID`: the pushed lookup's table scan,
@@ -1214,43 +1212,39 @@ impl IndexWorker {
             }
         }
         kv_range.sort_by(|a, b| a.start_key.cmp(&b.start_key));
-        let statement = self
-            .statement
-            .clone()
-            .with_estimated_net_bytes(self.idx_net_data_size / total_ranges.max(1) as f64);
+        // Paging and Cop-cache is not supported in index lookup push down.
+        let paging = if self.index_look_up_push_down {
+            tidb_distsql::PagingConfig { enabled: false, size_bytes: 0, ..self.statement.request.paging }
+        } else {
+            self.statement.request.paging.holding_first_batch(self.batch_size as u64)
+        };
+        // Go `e.RetFieldTypes()` under a pushed lookup, whose index rows are
+        // the intermediate channel's.
+        let (field_types, intermediate_output_types) = if self.index_look_up_push_down {
+            (self.meta.ret_field_types().to_vec(), vec![self.index_types.clone()])
+        } else {
+            (self.index_types.clone(), Vec::new())
+        };
         crate::cop_reader::open_table_read(
             self.shared.client.as_ref(),
-            &statement,
+            &self.statement,
             crate::cop_reader::TableRead {
-                store_type: tidb_kv::store_type::StoreType::TiKv,
-                dag,
-                key_ranges: tidb_kv::PartitionedKeyRanges::new_non_partitioned(kv_range).into(),
-                partition_id_and_ranges: Vec::new(),
-                batch_cop: false,
-                schema_version: 0,
-                connection_id: tidb_exprctx::Columns::connection_id(&self.shared.ctx).unwrap_or_default(),
-                connection_alias: self.shared.ctx.ddl_session_alias().to_owned(),
-                start_ts: self.shared.start_ts,
                 keep_order: self.shared.keep_order,
                 desc: self.desc,
-                // Go `SetPaging(e.indexPaging)`; a pushed lookup does not page.
-                paging: self.index_paging && !self.index_look_up_push_down,
-                // Go `e.RetFieldTypes()` under a pushed lookup, whose index
-                // rows are the intermediate channel's.
-                field_types: if self.index_look_up_push_down {
-                    self.meta.ret_field_types().to_vec()
-                } else {
-                    self.index_types.clone()
-                },
-                intermediate_output_types: if self.index_look_up_push_down {
-                    vec![self.index_types.clone()]
-                } else {
-                    Vec::new()
-                },
+                paging,
+                cacheable: !self.index_look_up_push_down,
+                net_data_size: self.idx_net_data_size / total_ranges.max(1) as f64,
+                intermediate_output_types,
                 cop_plan_ids: self.index_plan_ids.clone(),
                 root_plan_id: self.index_root_plan_id,
                 mem_tracker: Some(Arc::clone(&self.mem_tracker)),
-                tidb_server_id: None,
+                ..crate::cop_reader::TableRead::new(
+                    &self.statement,
+                    dag,
+                    tidb_kv::PartitionedKeyRanges::new_non_partitioned(kv_range),
+                    self.shared.start_ts,
+                    field_types,
+                )
             },
         )
         .map_err(|error| ExecError::Internal(error.into()))

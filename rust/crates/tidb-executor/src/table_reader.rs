@@ -28,7 +28,7 @@ use tidb_chunk::chunk::Chunk;
 use tidb_datatype::FieldType;
 use tidb_distsql::select_response::SelectResponseIter;
 use tidb_distsql::{
-    DistSqlContext, ExecutorKind, ExecutorShape,
+    ExecutorKind, ExecutorShape,
     RequestEnvelope,
 };
 use tidb_driver_error::ExecError;
@@ -39,27 +39,6 @@ use tidb_planner_core_operator_physicalop::{PhysicalPlan, PhysicalTableReader};
 use tidb_proto::tipb;
 
 use crate::range_group_merge::ReaderResult;
-
-/// Go `SessionVars.GetDistSQLCtx()`, the part `RequestBuilder.SetFromSessionVars`
-/// reads.
-pub(crate) fn dist_sql_context(ctx: &crate::StmtContext) -> DistSqlContext {
-    let mut context = DistSqlContext::new();
-    context.request.dist_sql_concurrency = ctx.dist_sql_scan_concurrency();
-    context.request.store_batch_size = ctx.store_batch_size();
-    context.request.resource_group_name = ctx.resource_group_name().to_owned();
-    context.request.in_restricted_sql = ctx.request_source().internal;
-    context.request.request_source_type = ctx.request_source().source_type.clone();
-    context.request.explicit_request_source_type =
-        ctx.request_source().explicit_source_type.clone();
-    context.request.replica_read = ctx.replica_read();
-    context.request.max_execution_time_ms = ctx.max_execution_time_ms();
-    context.request.priority = crate::remote_scan::get_kv_priority(ctx.statement_priority());
-    context.request.not_fill_cache = ctx.not_fill_cache();
-    // Go master 72f98c5258b / 10292a4f869: the statement's captured budget,
-    // gated by resource control and its resource group.
-    context.request.paging.size_bytes = paging_size_bytes(ctx);
-    context
-}
 
 /// Go `GetDistSQLCtx`'s `PagingSizeBytes` (10292a4f869): "Capture the
 /// latest global budget for this context; existing requests keep their
@@ -151,7 +130,7 @@ mod paging_size_bytes_tests {
             "rg2" => Some(false),
             _ => None,
         })));
-        let bytes = |ctx: &crate::StmtContext| super::dist_sql_context(ctx).request.paging.size_bytes;
+        let bytes = |ctx: &crate::StmtContext| crate::remote_scan::dist_sql_context(ctx).paging.size_bytes;
         let allowed = bytes(&ctx(true));
         let denied = bytes(&ctx(false));
         let captured = ctx(true);
@@ -430,8 +409,7 @@ impl TableReaderExecutor {
             dummy: false,
             meta: e.meta,
         };
-        let statement = crate::remote_scan::pushdown_statement_context(&reader.ctx)
-            .with_estimated_net_bytes(reader.net_data_size);
+        let statement = crate::remote_scan::pushdown_statement_context(&reader.ctx);
         let result = reader.select_result(
             &statement,
             KvReq { dag: std::borrow::Cow::Owned(e.dag), key_ranges: kv_ranges, key_range_hints: hints, partition_id_and_ranges: Vec::new() },
@@ -743,8 +721,7 @@ impl TableReaderExecutor {
         kv_ranges: Vec<tidb_kv::KeyRange>,
         key_range_hints: Vec<usize>,
     ) -> Result<(), ExecError> {
-        let statement = crate::remote_scan::pushdown_statement_context(&self.ctx)
-            .with_estimated_net_bytes(self.net_data_size);
+        let statement = crate::remote_scan::pushdown_statement_context(&self.ctx);
         let plans = tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.table_plan);
         let mut dag = crate::builder_utils::construct_dag_req(&self.ctx, &statement, &plans, self.store_type)
             .map_err(crate::builder_utils::plan_exec_error)?;
@@ -837,25 +814,19 @@ impl TableReaderExecutor {
             statement,
             crate::cop_reader::TableRead {
                 store_type: self.store_type,
-                dag,
-                key_ranges,
                 partition_id_and_ranges,
                 batch_cop: self.batch_cop,
                 schema_version: self.schema_version,
-                connection_id: tidb_exprctx::Columns::connection_id(&self.ctx).unwrap_or_default(),
-                connection_alias: self.ctx.ddl_session_alias().to_owned(),
-                start_ts: self.start_ts,
                 keep_order: self.keep_order,
                 desc: self.desc,
-                // Go `paging`: the session's `EnablePaging`.
-                paging: self.paging,
-                field_types: self.meta.ret_field_types().to_vec(),
+                paging: tidb_distsql::PagingConfig { enabled: self.paging, ..statement.request.paging },
+                net_data_size: self.net_data_size,
                 cop_plan_ids: self.plan_ids.clone(),
                 root_plan_id: isize::try_from(self.meta.id()).unwrap_or(0),
                 // Go `memTracker`, `NewTracker(e.ID(), -1)` under the statement's.
                 mem_tracker: self.mem_tracker.clone(),
-                intermediate_output_types: Vec::new(),
                 tidb_server_id,
+                ..crate::cop_reader::TableRead::new(statement, dag, key_ranges, self.start_ts, self.meta.ret_field_types().to_vec())
             },
         )
         .map_err(|error| ExecError::Internal(error.into()))
@@ -1073,8 +1044,7 @@ impl Executor for TableReaderExecutor {
 
     /// Go `TableReaderExecutor.Open`.
     fn open(&mut self) -> Result<(), ExecError> {
-        let statement = crate::remote_scan::pushdown_statement_context(&self.ctx)
-            .with_estimated_net_bytes(self.net_data_size);
+        let statement = crate::remote_scan::pushdown_statement_context(&self.ctx);
         // Go `buildNoRangeTableReader`'s `ConstructDAGReq` over `v.TablePlans`
         // (the table plan itself for `kv.TiFlash`), rebuilt here, so a
         // correlated filter reads the outer row as `corColInFilter` does.

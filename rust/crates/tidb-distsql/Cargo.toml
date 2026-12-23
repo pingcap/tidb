@@ -26,7 +26,6 @@ tidb-memory = { path = "../tidb-memory" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-paging = { path = "../tidb-paging" }
 tidb-tracing = { path = "../tidb-tracing" }
-tidb-expr = { path = "../tidb-expr" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-vardef = { path = "../tidb-vardef" }
 prost.workspace = true

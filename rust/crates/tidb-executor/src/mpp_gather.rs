@@ -354,7 +354,7 @@ impl Executor for MppGather {
             self.meta.ret_field_types().to_vec(),
             Vec::new(),
             statement.time_zone.clone(),
-            statement.warnings.clone(),
+            statement.request.warning_handler.clone(),
             mpp_result_metadata(
                 self.meta.ret_field_types().len(),
                 plan_ids,

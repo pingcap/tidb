@@ -2592,24 +2592,20 @@ impl PartialIndexWorker {
             self.client.as_ref(),
             statement,
             crate::cop_reader::TableRead {
-                store_type: tidb_kv::store_type::StoreType::TiKv,
-                dag,
-                key_ranges: tidb_kv::PartitionedKeyRanges::new_non_partitioned(key_ranges).into(),
-                partition_id_and_ranges: Vec::new(),
-                batch_cop: false,
-                schema_version: 0,
-                connection_id: tidb_exprctx::Columns::connection_id(&self.ctx).unwrap_or_default(),
-                connection_alias: self.ctx.ddl_session_alias().to_owned(),
-                start_ts: self.start_ts,
                 keep_order: self.keep_order,
                 desc: self.desc,
-                paging: statement.paging,
-                field_types: self.ret_types.clone(),
+                paging: statement.request.paging.holding_first_batch(self.batch_size as u64),
+                net_data_size: self.net_data_size,
                 cop_plan_ids: self.plans.iter().map(|plan| plan.id() as isize).collect(),
                 root_plan_id: isize::try_from(self.plan_id).unwrap_or(0),
                 mem_tracker: Some(mem_tracker),
-                intermediate_output_types: Vec::new(),
-                tidb_server_id: None,
+                ..crate::cop_reader::TableRead::new(
+                    statement,
+                    dag,
+                    tidb_kv::PartitionedKeyRanges::new_non_partitioned(key_ranges),
+                    self.start_ts,
+                    self.ret_types.clone(),
+                )
             },
         )
         .map_err(|error| ExecError::Internal(error.into()))
@@ -2630,8 +2626,7 @@ impl PartialHandleSource for PartialIndexWorker {
         self.cur = 0;
         self.batch_size = self.initial_batch_size;
         let memory = MergeReaderMemory::new(&self.ctx.statement_memory(), self.memory_label);
-        let statement = crate::remote_scan::pushdown_statement_context(&self.ctx)
-            .with_estimated_net_bytes(self.net_data_size);
+        let statement = crate::remote_scan::pushdown_statement_context(&self.ctx);
         // Go `buildIndexReq`: `ConstructDAGReq` over the partial plans (rebuilt
         // for `isCorColInPartialFilters`) with the index scan's output offsets.
         let plans: Vec<&tidb_planner_core_operator_physicalop::PhysicalPlan> = self.plans.iter().collect();
