@@ -607,7 +607,17 @@ func TestSessionGetterFuncs(t *testing.T) {
 
 	val, err = vars.GetSessionOrGlobalSystemVar(context.Background(), vardef.TiDBLastTxnInfo)
 	require.NoError(t, err)
-	require.Equal(t, vars.LastTxnInfo, val)
+	require.Equal(t, vars.GetLastTxnInfo(), val)
+
+	vars.SetPendingLastTxnInfo("global", 12345)
+	val, err = vars.GetSessionOrGlobalSystemVar(context.Background(), vardef.TiDBLastTxnInfo)
+	require.NoError(t, err)
+	require.Contains(t, val, `"txn_scope":"global"`)
+	require.Contains(t, val, `"start_ts":12345`)
+	vars.SetLastTxnInfo(`{"txn_scope":"local","start_ts":99}`)
+	val, err = vars.GetSessionOrGlobalSystemVar(context.Background(), vardef.TiDBLastTxnInfo)
+	require.NoError(t, err)
+	require.Equal(t, `{"txn_scope":"local","start_ts":99}`, val)
 
 	val, err = vars.GetSessionOrGlobalSystemVar(context.Background(), vardef.TiDBLastQueryInfo)
 	require.NoError(t, err)

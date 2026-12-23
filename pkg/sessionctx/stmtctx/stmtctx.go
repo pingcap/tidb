@@ -49,6 +49,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/linter/constructor"
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/nocopy"
+	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	"github.com/pingcap/tidb/pkg/util/topsql/stmtstats"
 	"github.com/pingcap/tidb/pkg/util/tracing"
 	atomic2 "go.uber.org/atomic"
@@ -438,6 +439,8 @@ type StatementContext struct {
 		MemTracker  memory.Tracker
 		DiskTracker disk.Tracker
 		LogOnExceed [2]memory.LogOnExceed
+		OOMPanic    memory.PanicOnExceed
+		OOMLog      memory.LogOnExceed
 	}
 
 	// InVerboseExplain indicates the statement is "explain format='verbose' ...".
@@ -1109,6 +1112,18 @@ func (sc *StatementContext) InitDiskTracker(label int, bytesLimit int64) {
 func (sc *StatementContext) InitMemTracker(label int, bytesLimit int64) {
 	memory.InitTracker(&sc.cache.MemTracker, label, bytesLimit, &sc.cache.LogOnExceed[1])
 	sc.MemTracker = &sc.cache.MemTracker
+}
+
+// InitOOMPanicAction initializes and returns the cached PanicOnExceed action on StatementContext.
+func (sc *StatementContext) InitOOMPanicAction(connID uint64, killer *sqlkiller.SQLKiller, logHook func(uint64)) *memory.PanicOnExceed {
+	sc.cache.OOMPanic.Reset(connID, killer, logHook)
+	return &sc.cache.OOMPanic
+}
+
+// InitOOMLogAction initializes and returns the cached LogOnExceed action on StatementContext.
+func (sc *StatementContext) InitOOMLogAction(connID uint64, logHook func(uint64)) *memory.LogOnExceed {
+	sc.cache.OOMLog.Reset(connID, logHook)
+	return &sc.cache.OOMLog
 }
 
 // SetPlanHint sets the hint for the plan.

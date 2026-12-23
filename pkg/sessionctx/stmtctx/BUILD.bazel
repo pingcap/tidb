@@ -32,6 +32,7 @@ go_library(
         "//pkg/util/linter/constructor",
         "//pkg/util/memory",
         "//pkg/util/nocopy",
+        "//pkg/util/sqlkiller",
         "//pkg/util/topsql/stmtstats",
         "//pkg/util/tracing",
         "@com_github_pingcap_errors//:errors",
