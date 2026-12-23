@@ -181,10 +181,17 @@ impl KeyspaceRuntime {
         tidb_session::import_query::register_import_query_runner();
         // Go `handle.GetCloudStorageURI` reads the cluster ID from the store.
         tidb_dxf_handle::set_cluster_id(authority.tikv_store().cluster_id());
-        tidb_dxf_importinto::set_import_store(Some(Arc::new(crate::import_store::TikvImportStore::new(
+        let import_store = Arc::new(crate::import_store::TikvImportStore::new(
             authority.tikv_store().clone(),
             Arc::clone(&stack.factory),
-        ))));
+        ));
+        if tidb_keyspace::is_multi_keyspace_mode() {
+            let bound = tidb_dxf_importinto::bind_import_store(stack.factory.vardef(), import_store)
+                .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+            stack.workers.push(Box::new(bound));
+        } else {
+            tidb_dxf_importinto::set_import_store(Some(import_store));
+        }
         crate::cluster_boot::install_brie_node(&stack, &authority);
         // Go `BootstrapSession` ends with `dom.InitDistTaskLoop()`; the loop
         // retires before the GC worker, as Go's `Domain.Close` stops it before
