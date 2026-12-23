@@ -775,6 +775,12 @@ func getPlanCostVer24PhysicalMergeJoin(pp base.PhysicalPlan, taskType property.T
 		return costusage.ZeroCostVer2, err
 	}
 
+	// In the recursive part of a CTE the side without the working table is read (and sorted) again by
+	// every iteration.
+	leftIters, rightIters := cteRescanIterations(p.Children()[0], p.Children()[1])
+	leftChildCost = costusage.MulCostVer2(leftChildCost, leftIters)
+	rightChildCost = costusage.MulCostVer2(rightChildCost, rightIters)
+
 	p.PlanCostVer2 = costusage.SumCostVer2(leftChildCost, rightChildCost, filterCost, groupCost)
 	p.PlanCostInit = true
 	// Multiply by cost factor - defaults to 1, but can be increased/decreased to influence the cost model
@@ -829,6 +835,20 @@ func getPlanCostVer24PhysicalHashJoin(pp base.PhysicalPlan, taskType property.Ta
 	if err != nil {
 		return costusage.ZeroCostVer2, err
 	}
+
+	// In the recursive part of a CTE the side without the working table is read again by every
+	// iteration, and so is the hash table built from it or the probing done with it.
+	buildIters, probeIters := cteRescanIterations(build, probe)
+	if p.CanReuseHashTableInRecursiveCTE() {
+		// The executor keeps the hash table of the first iteration, so the build side is read once.
+		buildIters = 1
+	}
+	buildChildCost = costusage.MulCostVer2(buildChildCost, buildIters)
+	buildHashCost = costusage.MulCostVer2(buildHashCost, buildIters)
+	buildFilterCost = costusage.MulCostVer2(buildFilterCost, buildIters)
+	probeChildCost = costusage.MulCostVer2(probeChildCost, probeIters)
+	probeHashCost = costusage.MulCostVer2(probeHashCost, probeIters)
+	probeFilterCost = costusage.MulCostVer2(probeFilterCost, probeIters)
 
 	if taskType == property.MppTaskType { // BCast or Shuffle Join, use mppConcurrency
 		p.PlanCostVer2 = costusage.SumCostVer2(buildChildCost, probeChildCost,
@@ -1105,6 +1125,26 @@ func getPlanCostVer24PhysicalCTE(pp base.PhysicalPlan, taskType property.TaskTyp
 	p.PlanCostVer2 = projCost
 	p.PlanCostInit = true
 	return p.PlanCostVer2, nil
+}
+
+// cteRecursiveIterations is the number of iterations assumed for the recursive part of a CTE. The real
+// number is not known when the plan is chosen: it is the depth of the data.
+const cteRecursiveIterations = 10
+
+// cteRescanIterations returns how many times each child of a join is executed for one execution of the
+// costed plan. The recursive part of a CTE runs once per iteration, and its working table (CTETable)
+// holds only the rows of the previous iteration, so the cost of the side that reads it follows the
+// rows of the CTE. The other side does not change between iterations, but a merge join or a hash join
+// reads all of it every time, which an index join driven by the working table does not.
+func cteRescanIterations(left, right base.PhysicalPlan) (leftIters, rightIters float64) {
+	leftHas, rightHas := physicalop.ContainsCTETable(left), physicalop.ContainsCTETable(right)
+	if leftHas == rightHas {
+		return 1, 1
+	}
+	if leftHas {
+		return 1, cteRecursiveIterations
+	}
+	return cteRecursiveIterations, 1
 }
 
 func indexJoinSeekingCostVer2(option *costusage.PlanCostOption, buildRows, numRanges float64, scanFactor costusage.CostVer2Factor) costusage.CostVer2 {

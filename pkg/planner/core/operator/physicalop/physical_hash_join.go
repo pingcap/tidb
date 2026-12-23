@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/property"
+	"github.com/pingcap/tidb/pkg/planner/util/coreusage"
 	"github.com/pingcap/tidb/pkg/planner/util/costusage"
 	"github.com/pingcap/tidb/pkg/planner/util/utilfuncp"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
@@ -150,6 +151,47 @@ func (p *PhysicalHashJoin) Attach2Task(tasks ...base.Task) base.Task {
 // CanUseHashJoinV2 returns true if current join is supported by hash join v2
 func (p *PhysicalHashJoin) CanUseHashJoinV2() bool {
 	return CanUseHashJoinV2(p.JoinType, p.LeftJoinKeys, p.IsNullEQ, p.LeftNAJoinKeys)
+}
+
+// BuildAndProbeChildren returns the children that the executor builds the hash table from and probes
+// it with.
+func (p *PhysicalHashJoin) BuildAndProbeChildren() (build, probe base.PhysicalPlan) {
+	build, probe = p.Children()[0], p.Children()[1]
+	if (p.InnerChildIdx == 1 && !p.UseOuterToBuild) || (p.InnerChildIdx == 0 && p.UseOuterToBuild) {
+		build, probe = probe, build
+	}
+	return build, probe
+}
+
+// CanReuseHashTableInRecursiveCTE returns true if this join is in the recursive part of a CTE, probes
+// with the working table of the CTE and builds from a side that is the same in every iteration. The
+// executor then builds the hash table in the first iteration only and keeps it for the later ones.
+func (p *PhysicalHashJoin) CanReuseHashTableInRecursiveCTE() bool {
+	// Other join types mark the rows of the hash table that were matched.
+	if p.JoinType != base.InnerJoin {
+		return false
+	}
+	if !p.SCtx().GetSessionVars().UseHashJoinV2 || !joinversion.IsHashJoinV2Supported() || !p.CanUseHashJoinV2() {
+		return false
+	}
+	build, probe := p.BuildAndProbeChildren()
+	if ContainsCTETable(build) || !ContainsCTETable(probe) {
+		return false
+	}
+	return len(coreusage.ExtractCorrelatedCols4PhysicalPlan(build)) == 0
+}
+
+// ContainsCTETable returns true if the plan reads the working table of a recursive CTE.
+func ContainsCTETable(p base.PhysicalPlan) bool {
+	if _, ok := p.(*PhysicalCTETable); ok {
+		return true
+	}
+	for _, child := range p.Children() {
+		if ContainsCTETable(child) {
+			return true
+		}
+	}
+	return false
 }
 
 // CanTiFlashUseHashJoinV2 returns if current join is supported by hash join v2 in TiFlash

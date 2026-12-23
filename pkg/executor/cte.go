@@ -481,7 +481,12 @@ func (p *cteProducer) computeRecursivePart(ctx context.Context) (err error) {
 			}
 			// Make sure iterInTbl is setup before Close/Open,
 			// because some executors will read iterInTbl in Open() (like IndexLookupJoin).
-			if err = exec.Close(p.recursiveExec); err != nil {
+			// Hash joins whose build side does not change between iterations keep their hash table
+			// over this Close and Open. Any other Close releases it.
+			setKeepHashTableOnClose(p.recursiveExec, true)
+			err = exec.Close(p.recursiveExec)
+			setKeepHashTableOnClose(p.recursiveExec, false)
+			if err != nil {
 				return
 			}
 			if err = exec.Open(ctx, p.recursiveExec); err != nil {
@@ -494,6 +499,15 @@ func (p *cteProducer) computeRecursivePart(ctx context.Context) (err error) {
 		}
 	}
 	return
+}
+
+func setKeepHashTableOnClose(e exec.Executor, keep bool) {
+	if hashJoin, ok := e.(*join.HashJoinV2Exec); ok && hashJoin.ReuseHashTable {
+		hashJoin.SetKeepHashTableOnClose(keep)
+	}
+	for _, child := range e.AllChildren() {
+		setKeepHashTableOnClose(child, keep)
+	}
 }
 
 func (p *cteProducer) setupTblsForNewIteration() (err error) {
