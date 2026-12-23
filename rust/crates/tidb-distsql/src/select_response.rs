@@ -1047,6 +1047,8 @@ impl SelectResponseIter {
         self.source.finish()
     }
 
+    /// Go `selectResult.fetchResp` after the receive.
+    #[inline(never)]
     fn install_encoded_response(
         &mut self,
         bytes: prost::bytes::Bytes,
