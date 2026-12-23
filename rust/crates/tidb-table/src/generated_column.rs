@@ -355,6 +355,9 @@ pub fn materialize_planned<S: GeneratedColumnSlot, E: From<GenerationError>>(
     ctx: &dyn tidb_exprctx::Columns,
     mut convert: impl FnMut(&S, Datum) -> Result<Datum, E>,
 ) -> Result<(), E> {
+    if !columns.iter().any(|column| column.generation().is_some()) {
+        return Ok(());
+    }
     let types: Vec<FieldType> = columns
         .iter()
         .map(|column| column.column_type())

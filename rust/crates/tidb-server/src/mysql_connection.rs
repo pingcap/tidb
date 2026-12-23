@@ -318,12 +318,26 @@ impl PreparedStatementRegistry {
         engine: &mut S,
         stmt: &Stmt,
     ) -> Result<(), SqlQueryError> {
-        use tidb_session::session_states::ProtocolSessionStates;
-        use tidb_sessionstates::PreparedStmtInfo;
         let effective = engine
             .migration_session()
             .and_then(|session| session.session_migration_statement(stmt).cloned());
         let stmt = effective.as_ref().unwrap_or(stmt);
+        if !matches!(stmt, Stmt::Session(_) | Stmt::Admin(_)) {
+            return Ok(());
+        }
+        self.migrate_session_states(engine, stmt)
+    }
+
+    /// [`Self::session_states_handler`] of a statement that may be `SHOW` or
+    /// `SET SESSION_STATES`.
+    #[inline(never)]
+    fn migrate_session_states<S: QuerySession>(
+        &mut self,
+        engine: &mut S,
+        stmt: &Stmt,
+    ) -> Result<(), SqlQueryError> {
+        use tidb_session::session_states::ProtocolSessionStates;
+        use tidb_sessionstates::PreparedStmtInfo;
         let is_show = matches!(stmt, Stmt::Admin(admin) if matches!(&**admin, tidb_ast::AdminStmt::Show(show) if show.tp == tidb_ast::ShowStmtType::SessionStates));
         if is_show {
             let mut state = ProtocolSessionStates::default();

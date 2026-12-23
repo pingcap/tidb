@@ -460,7 +460,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             let effective = if session_rules.is_empty()
                 && !tidb_variable::slow_log_rules::has_global_slow_log_rules()
             {
-                tidb_variable::slow_log_rules::EffectiveSlowLogRules::new("", "", conn_id)
+                tidb_variable::slow_log_rules::EffectiveSlowLogRules::default()
             } else {
                 tidb_variable::slow_log_rules::EffectiveSlowLogRules::new(
                     &session_rules.to_owned(),
@@ -480,6 +480,32 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
                 rules = Some(effective);
             }
         }
+        self.write_slow_log(
+            observation, elapsed, succeeded, result_rows, plan, phases, statement_ru_total, conn_id, match_rules,
+            force, rules,
+        );
+    }
+
+    /// [`Self::log_slow_query`] past its triggers: gathers and writes the
+    /// entry, unless `rules` turn the statement down. Its own function: every
+    /// statement asks the triggers, few get here.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn write_slow_log(
+        &mut self,
+        observation: &StatementObservation,
+        elapsed: Duration,
+        succeeded: bool,
+        result_rows: i64,
+        plan: &crate::ProcessPlanInfo,
+        phases: &StatementPhases,
+        statement_ru_total: f64,
+        conn_id: u64,
+        mut match_rules: bool,
+        force: bool,
+        rules: Option<tidb_variable::slow_log_rules::EffectiveSlowLogRules>,
+    ) {
         let session_alias = self
             .session_vars()
             .session_alias().to_owned();

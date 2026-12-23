@@ -4271,6 +4271,16 @@ fn point_get_memo(
             return Ok(kept);
         }
     }
+    compile_point_get_memo(memo, schema, table)
+}
+
+/// [`point_get_memo`] of a plan's first execution over `table`.
+#[inline(never)]
+fn compile_point_get_memo(
+    memo: &tidb_planner_core_operator_physicalop::ExecMemo,
+    schema: &Schema,
+    table: &Arc<crate::TableCommon>,
+) -> Result<Arc<PointGetMemo>, DriverError> {
     let output = crate::point_get::PointOutput::compile(table, table_output_columns(schema, table)?);
     let kept = Arc::new(PointGetMemo {
         table: Arc::clone(table),
