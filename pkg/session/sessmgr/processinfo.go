@@ -97,14 +97,16 @@ func (pi *ProcessInfo) Clone() *ProcessInfo {
 // Keeping the synchronization state behind a pointer allows ProcessInfo.Clone()
 // to remain a shallow copy while sharing the materialized result safely.
 type BriefBinaryPlanHolder struct {
-	mu          sync.Mutex
-	observed    atomic.Bool
-	scalarSubQs []any
-	build       func() string
-	val         string
-	done        bool
-	invalidated bool
-	detached    bool
+	mu                  sync.Mutex
+	observed            atomic.Bool
+	includeRuntimeStats atomic.Bool
+	scalarSubQs         []any
+	build               func(includeRuntimeStats bool) string
+	val                 string
+	builtWithRuntime    bool
+	done                bool
+	invalidated         bool
+	detached            bool
 }
 
 // NewBriefBinaryPlanHolder creates a lazy BriefBinaryPlanHolder backed by build.
@@ -112,14 +114,45 @@ func NewBriefBinaryPlanHolder(build func() string, scalarSubQs ...[]any) *BriefB
 	if build == nil {
 		return nil
 	}
+	return NewBriefBinaryPlanHolderWithRuntime(func(bool) string {
+		return build()
+	}, true, scalarSubQs...)
+}
+
+// NewBriefBinaryPlanHolderWithRuntime creates a lazy BriefBinaryPlanHolder whose
+// builder receives whether post-execution runtime stats should be included.
+func NewBriefBinaryPlanHolderWithRuntime(build func(includeRuntimeStats bool) string, includeRuntimeStats bool, scalarSubQs ...[]any) *BriefBinaryPlanHolder {
+	if build == nil {
+		return nil
+	}
 	var subQs []any
 	if len(scalarSubQs) > 0 {
 		subQs = scalarSubQs[0]
 	}
-	return &BriefBinaryPlanHolder{
+	h := &BriefBinaryPlanHolder{
 		scalarSubQs: subQs,
 		build:       build,
 	}
+	if includeRuntimeStats {
+		h.includeRuntimeStats.Store(true)
+	}
+	return h
+}
+
+// EnableRuntimeStats upgrades a holder created before execution (ComQuery) so
+// lazy materialization after ComSleep includes post-execution runtime stats.
+// Returns false if the holder was already materialized without runtime stats.
+func (h *BriefBinaryPlanHolder) EnableRuntimeStats() bool {
+	if h == nil {
+		return false
+	}
+	h.includeRuntimeStats.Store(true)
+	if !h.observed.Load() {
+		return true
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return !(h.done && !h.builtWithRuntime)
 }
 
 // MarkObserved records that this ProcessInfo was exposed to an external caller
@@ -141,7 +174,9 @@ func (h *BriefBinaryPlanHolder) Get() (string, bool) {
 	defer h.mu.Unlock()
 	if !h.done {
 		if h.build != nil {
-			h.val = h.build()
+			withRuntime := h.includeRuntimeStats.Load()
+			h.val = h.build(withRuntime)
+			h.builtWithRuntime = withRuntime
 			h.build = nil
 		}
 		h.done = true
@@ -194,7 +229,9 @@ func (h *BriefBinaryPlanHolder) FinalizeOnStmtReset() {
 	defer h.mu.Unlock()
 	if !h.done {
 		if h.observed.Load() && h.build != nil {
-			h.val = h.build()
+			withRuntime := h.includeRuntimeStats.Load()
+			h.val = h.build(withRuntime)
+			h.builtWithRuntime = withRuntime
 		} else {
 			h.invalidated = true
 		}

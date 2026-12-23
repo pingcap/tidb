@@ -997,6 +997,7 @@ func BuildBriefBinaryPlanSnapshot(
 	stmtCtx *stmtctx.StatementContext,
 	runtimeStatsColl *execdetails.RuntimeStatsColl,
 	scalarSubQs []any,
+	includeExecRuntime ...bool,
 ) string {
 	var plan base.Plan = p
 	if plan == nil {
@@ -1015,10 +1016,15 @@ func BuildBriefBinaryPlanSnapshot(
 	if stmtCtx != nil && stmtCtx.ReadsMaskedColumn {
 		return ""
 	}
+	withExecRuntime := true
+	if len(includeExecRuntime) > 0 {
+		withExecRuntime = includeExecRuntime[0]
+	}
 	flat := FlattenPhysicalPlanWithScalarSubQ(plan, true, scalarSubQs)
 	binary := binaryDataFromFlatPlanWithRuntime(planCtx, flat, true, &binaryPlanRuntimeSnapshot{
 		stmtCtx:          stmtCtx,
 		runtimeStatsColl: runtimeStatsColl,
+		preOpenSnapshot:  !withExecRuntime,
 	})
 	if binary == nil {
 		return ""
@@ -1776,7 +1782,11 @@ func getOperatorInfoWithStmtCtxOpt(p base.Plan, format string, mutatePlanStmtCtx
 			estRows = strconv.FormatFloat(pp.GetEstRowCountForDisplay(), 'f', 2, 64)
 		}
 		if sctx != nil && sctx.GetSessionVars().CostModelVersion == modelVer2 {
-			costVer2, _ := pp.GetPlanCostVer2(property.RootTaskType, costusage.NewDefaultPlanCostOption())
+			costOpt := costusage.NewDefaultPlanCostOption()
+			if format == types.ExplainFormatCostTrace || sctx.GetSessionVars().StmtCtx.ExplainFormat == types.ExplainFormatCostTrace {
+				costOpt = costOpt.WithCostFlag(costusage.CostFlagTrace)
+			}
+			costVer2, _ := pp.GetPlanCostVer2(property.RootTaskType, costOpt)
 			estCost = strconv.FormatFloat(costVer2.GetCost(), 'f', 2, 64)
 			if costVer2.GetTrace() != nil {
 				costFormula = costVer2.GetTrace().GetFormula()
@@ -1806,14 +1816,15 @@ func getOperatorInfoWithStmtCtxOpt(p base.Plan, format string, mutatePlanStmtCtx
 type binaryPlanRuntimeSnapshot struct {
 	stmtCtx          *stmtctx.StatementContext
 	runtimeStatsColl *execdetails.RuntimeStatsColl
+	preOpenSnapshot  bool
 }
 
-func getRuntimeInfoFromSnapshot(explainCtx base.PlanContext, p base.Plan, snap *binaryPlanRuntimeSnapshot) (
+func getRuntimeInfoFromSnapshot(explainCtx base.PlanContext, fop *FlatOperator, snap *binaryPlanRuntimeSnapshot) (
 	statsSnap execdetails.FormattedPlanRuntimeStats,
 	memTracker *memory.Tracker,
 	diskTracker *memory.Tracker,
 ) {
-	explainID := p.ID()
+	explainID := fop.Origin.ID()
 	if snap == nil {
 		var coll *execdetails.RuntimeStatsColl
 		if stmtCtx := explainCtx.GetSessionVars().StmtCtx; stmtCtx != nil {
@@ -1826,6 +1837,15 @@ func getRuntimeInfoFromSnapshot(explainCtx base.PlanContext, p base.Plan, snap *
 			}
 		}
 		statsSnap = coll.FormatPlanStats(explainID)
+		return
+	}
+	if snap.preOpenSnapshot {
+		if fop.IsRoot && snap.runtimeStatsColl != nil && snap.runtimeStatsColl.ExistsRootStats(explainID) {
+			statsSnap = execdetails.FormattedPlanRuntimeStats{
+				HasRootStats:      true,
+				RootBasicExecInfo: "time:0s, open:0s, close:0s, loops:0",
+			}
+		}
 		return
 	}
 	statsSnap = snap.runtimeStatsColl.FormatPlanStats(explainID)
@@ -1875,7 +1895,7 @@ func binaryDataFromFlatPlanWithRuntime(
 	res := &tipb.ExplainData{}
 	for _, op := range flat.Main {
 		// We assume that runtime stats are available to this plan tree if any operator in the "Main" has runtime stats.
-		statsSnap, _, _ := getRuntimeInfoFromSnapshot(explainCtx, op.Origin, snap)
+		statsSnap, _, _ := getRuntimeInfoFromSnapshot(explainCtx, op, snap)
 		if statsSnap.HasRootStats || statsSnap.HasCopStats {
 			res.WithRuntimeStats = true
 			break
@@ -1981,7 +2001,7 @@ func binaryOpFromFlatOp(
 	}
 
 	// Runtime info
-	statsSnap, memTracker, diskTracker := getRuntimeInfoFromSnapshot(explainCtx, fop.Origin, snap)
+	statsSnap, memTracker, diskTracker := getRuntimeInfoFromSnapshot(explainCtx, fop, snap)
 	if statsSnap.HasRootStats {
 		out.RootBasicExecInfo = statsSnap.RootBasicExecInfo
 		out.RootGroupExecInfo = statsSnap.RootGroupExecInfo

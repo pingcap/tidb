@@ -1819,18 +1819,23 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 
 	oldPi := s.PeekProcessInfo()
 	redactPlanValues := p != nil && s.sessionVars.StmtCtx.ReadsMaskedColumn
+	includeRuntimeStats := command == mysql.ComSleep
 	var briefPlanHolder *sessmgr.BriefBinaryPlanHolder
 	if p != nil && !redactPlanValues {
 		if oldPi != nil && oldPi.Plan == p && oldPi.BriefBinaryPlanHolder() != nil {
-			briefPlanHolder = oldPi.BriefBinaryPlanHolder()
-		} else if plannercore.HasBriefBinaryPlan(p) {
+			holder := oldPi.BriefBinaryPlanHolder()
+			if !includeRuntimeStats || holder.EnableRuntimeStats() {
+				briefPlanHolder = holder
+			}
+		}
+		if briefPlanHolder == nil && plannercore.HasBriefBinaryPlan(p) {
 			stmtCtx := s.sessionVars.StmtCtx
 			runtimeStatsColl := stmtCtx.RuntimeStatsColl
 			scalarSubQs := slices.Clone(s.sessionVars.MapScalarSubQ)
 			planSnap := p
-			briefPlanHolder = sessmgr.NewBriefBinaryPlanHolder(func() string {
-				return plannercore.BuildBriefBinaryPlanSnapshot(planSnap, stmtCtx, runtimeStatsColl, scalarSubQs)
-			}, scalarSubQs)
+			briefPlanHolder = sessmgr.NewBriefBinaryPlanHolderWithRuntime(func(withRuntime bool) string {
+				return plannercore.BuildBriefBinaryPlanSnapshot(planSnap, stmtCtx, runtimeStatsColl, scalarSubQs, withRuntime)
+			}, includeRuntimeStats, scalarSubQs)
 		}
 	}
 
