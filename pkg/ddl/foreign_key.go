@@ -64,17 +64,12 @@ func (w *worker) onCreateForeignKey(jobCtx *jobContext, job *model.Job) (ver int
 		if err = checkFKDupName(tblInfo, fkInfo.Name); err != nil {
 			return ver, failFKJob(job, err)
 		}
-		req := fkIndexReq{
-			publicOnly:      true,
-			allowWriteReorg: job.MultiSchemaInfo != nil,
-		}
 		if err = validateFK(is, job, fkOpAdd{
 			schema:        job.SchemaName,
 			tbl:           tblInfo,
 			edge:          fkInfo,
 			fkCheck:       fkCheck,
 			checkChildIdx: true,
-			idxReq:        req,
 		}); err != nil {
 			return ver, err
 		}

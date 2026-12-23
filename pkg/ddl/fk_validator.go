@@ -70,7 +70,6 @@ type fkOpAdd struct {
 	edge          *model.FKInfo // nil checks all outgoing and incoming edges on CREATE TABLE.
 	fkCheck       bool
 	checkChildIdx bool
-	idxReq        fkIndexReq
 }
 
 type fkOpDrop struct {
@@ -112,7 +111,6 @@ type fkOpDropIdx struct {
 	tbl         *model.TableInfo
 	idx         *model.IndexInfo
 	projectCols func([]ast.CIStr)
-	req         fkIndexReq
 }
 
 type fkOpTransition struct {
@@ -134,7 +132,7 @@ func (v fkValidator) validate(op fkOp) error {
 	var err error
 	switch op := op.(type) {
 	case fkOpTransition:
-		return v.validateTableTransition(op.schema, op.oldTbl, op.newTbl)
+		err = v.validateTableTransition(op.schema, op.oldTbl, op.newTbl)
 	case fkOpAdd:
 		err = v.validateAdd(op)
 	case fkOpDrop:
@@ -149,7 +147,7 @@ func (v fkValidator) validate(op fkOp) error {
 	case fkOpDropCol:
 		err = v.validateDropColumn(op.schema, op.tbl, op.col)
 	case fkOpDropIdx:
-		err = v.validateDropIndex(op.schema, op.tbl, op.idx, op.projectCols, op.req)
+		err = v.validateDropIndex(op.schema, op.tbl, op.idx, op.projectCols)
 	default:
 		err = errors.Errorf("unknown foreign key operation %T", op)
 	}
@@ -166,7 +164,8 @@ func (v fkValidator) validateAdd(op fkOpAdd) error {
 	if err := v.validateEdge(op.schema, op.tbl, op.edge, op.fkCheck); err != nil {
 		return err
 	}
-	if op.checkChildIdx && !hasSupportingIndex(op.tbl, op.tbl.Indices, op.edge.Cols, op.idxReq) {
+	if op.checkChildIdx &&
+		!hasSupportingIndex(op.tbl, op.tbl.Indices, op.edge.Cols, fkIndexMatchForJob(v.job)) {
 		return errors.Errorf(
 			"Failed to add the foreign key constraint. Missing index for '%s' foreign key columns "+
 				"in the table '%s'", op.edge.Name, op.tbl.Name,
@@ -317,7 +316,7 @@ func checkTableForeignKey(referTblInfo, tblInfo *model.TableInfo, fkInfo *model.
 			return dbterror.ErrFKIncompatibleColumns.GenWithStackByArgs(col.Name, refCol.Name, fkInfo.Name)
 		}
 	}
-	if !hasSupportingIndex(referTblInfo, referTblInfo.Indices, fkInfo.RefCols, fkIndexReq{publicOnly: true}) {
+	if !hasSupportingIndex(referTblInfo, referTblInfo.Indices, fkInfo.RefCols, fkIndexPublic) {
 		return infoschema.ErrForeignKeyNoIndexInParent.GenWithStackByArgs(fkInfo.Name, fkInfo.RefTable)
 	}
 	return nil
@@ -344,7 +343,7 @@ func validateTableFKTransition(jobCtx *jobContext, job *model.Job, tblInfo *mode
 // legitimately see columns and indexes that have already left StatePublic.
 func (v fkValidator) validateTableTransition(schema string, oldTbl, newTbl *model.TableInfo) error {
 	// The snapshot still indexes incoming references by the original table name.
-	edges := v.incidentEdges(schema, oldTbl.Name.L, newTbl.ForeignKeys)
+	edges := v.tableEdges(schema, oldTbl.Name.L, newTbl.ForeignKeys)
 	edges = slices.DeleteFunc(edges, func(e fkEdge) bool {
 		return e.child != nil && !v.is.TableExists(e.child.ChildSchema, e.child.ChildTable)
 	})
@@ -352,13 +351,13 @@ func (v fkValidator) validateTableTransition(schema string, oldTbl, newTbl *mode
 		return nil
 	}
 	if oldTbl.GetPartitionInfo() == nil && newTbl.GetPartitionInfo() != nil {
-		return failFKJob(v.job, infoschema.ErrForeignKeyOnPartitioned)
+		return infoschema.ErrForeignKeyOnPartitioned
 	}
 	if oldTbl.TTLInfo == nil && newTbl.TTLInfo != nil &&
 		slices.ContainsFunc(edges, func(e fkEdge) bool {
 			return e.child != nil
 		}) {
-		return failFKJob(v.job, dbterror.ErrUnsupportedTTLReferencedByFK)
+		return dbterror.ErrUnsupportedTTLReferencedByFK
 	}
 	if !vardef.EnableForeignKey.Load() {
 		return nil
@@ -372,11 +371,8 @@ func (v fkValidator) validateTableTransition(schema string, oldTbl, newTbl *mode
 			}
 		}
 	}
-	req := fkIndexReq{
-		publicOnly:      true,
-		allowWriteReorg: v.job != nil && v.job.MultiSchemaInfo != nil,
-	}
-	checked := make(map[int64]bool)
+	match := fkIndexMatchForJob(v.job)
+	var checked map[int64]bool
 	for _, edge := range edges {
 		oldNames, newNames := edge.cols, edge.cols
 		if len(lost) > 0 {
@@ -389,11 +385,11 @@ func (v fkValidator) validateTableTransition(schema string, oldTbl, newTbl *mode
 			}
 			if newCol == nil || newCol.State != model.StatePublic {
 				if edge.child != nil {
-					return failFKJob(v.job, dbterror.ErrFkColumnCannotDropChild.GenWithStackByArgs(
+					return dbterror.ErrFkColumnCannotDropChild.GenWithStackByArgs(
 						name.L, edge.name, edge.child.ChildTable,
-					))
+					)
 				}
-				return failFKJob(v.job, dbterror.ErrFkColumnCannotDrop.GenWithStackByArgs(name.L, edge.name))
+				return dbterror.ErrFkColumnCannotDrop.GenWithStackByArgs(name.L, edge.name)
 			}
 			if len(lost) > 0 {
 				oldNames[i], newNames[i] = oldCol.Name, newCol.Name
@@ -402,15 +398,18 @@ func (v fkValidator) validateTableTransition(schema string, oldTbl, newTbl *mode
 				mysql.HasNotNullFlag(oldCol.GetFlag()) == mysql.HasNotNullFlag(newCol.GetFlag())) {
 				continue
 			}
+			if checked == nil {
+				checked = make(map[int64]bool)
+			}
 			checked[oldCol.ID] = true
 			if err := v.validateColumnEdges(edges, oldCol, newCol, newCol.Name); err != nil {
-				return failFKJob(v.job, err)
+				return err
 			}
 		}
 		for _, idx := range lost {
 			if model.IsIndexPrefixCoveredForForeignKey(oldTbl, idx, oldNames...) &&
-				!hasSupportingIndex(newTbl, newTbl.Indices, newNames, req) {
-				return failFKJob(v.job, dbterror.ErrDropIndexNeededInForeignKey.GenWithStackByArgs(idx.Name))
+				!hasSupportingIndex(newTbl, newTbl.Indices, newNames, match) {
+				return dbterror.ErrDropIndexNeededInForeignKey.GenWithStackByArgs(idx.Name)
 			}
 		}
 	}
@@ -458,7 +457,7 @@ func (v fkValidator) validateColumnChange(
 	if v.is == nil || !vardef.EnableForeignKey.Load() {
 		return nil
 	}
-	edges := v.incidentEdges(dbName, tbInfo.Name.L, tbInfo.ForeignKeys)
+	edges := v.tableEdges(dbName, tbInfo.Name.L, tbInfo.ForeignKeys)
 	return v.validateColumnEdges(edges, originalCol, newCol, originalCol.Name)
 }
 
@@ -547,7 +546,6 @@ func (v fkValidator) validateDropIndex(
 	t *model.TableInfo,
 	idx *model.IndexInfo,
 	projectCols func([]ast.CIStr),
-	req fkIndexReq,
 ) error {
 	// Rollback can remove a staged index that was never available for enforcement.
 	if !vardef.EnableForeignKey.Load() || idx.State != model.StatePublic {
@@ -556,14 +554,14 @@ func (v fkValidator) validateDropIndex(
 	remaining := slices.DeleteFunc(slices.Clone(t.Indices), func(other *model.IndexInfo) bool {
 		return other.ID == idx.ID
 	})
-	for _, edge := range v.incidentEdges(schema, t.Name.L, t.ForeignKeys) {
+	for _, edge := range v.tableEdges(schema, t.Name.L, t.ForeignKeys) {
 		cols := edge.cols
 		if edge.child != nil && projectCols != nil {
 			cols = slices.Clone(cols)
 			projectCols(cols)
 		}
 		if model.IsIndexPrefixCoveredForForeignKey(t, idx, cols...) &&
-			!hasSupportingIndex(t, remaining, cols, req) {
+			!hasSupportingIndex(t, remaining, cols, fkIndexPublic) {
 			return dbterror.ErrDropIndexNeededInForeignKey.GenWithStackByArgs(idx.Name)
 		}
 	}
@@ -574,7 +572,7 @@ func (v fkValidator) validateDropColumn(schema string, t *model.TableInfo, col s
 	if !vardef.EnableForeignKey.Load() {
 		return nil
 	}
-	for _, edge := range v.incidentEdges(schema, t.Name.L, t.ForeignKeys) {
+	for _, edge := range v.tableEdges(schema, t.Name.L, t.ForeignKeys) {
 		for _, c := range edge.cols {
 			if c.L != col {
 				continue
@@ -684,45 +682,40 @@ func buildFKInfo(
 	}
 
 	for i, key := range keys {
-		// Check add foreign key to generated columns
-		// For more detail, see https://dev.mysql.com/doc/refman/8.0/en/innodb-foreign-key-constraints.html#innodb-foreign-key-generated-columns
-		for _, col := range cols {
-			if col.Name.L != key.Column.Name.L {
-				continue
-			}
-			if col.IsGenerated() {
-				if !col.GeneratedStored {
-					return nil, infoschema.ErrForeignKeyCannotUseVirtualColumn.GenWithStackByArgs(fkInfo.Name.O, col.Name.O)
-				}
-
-				switch refer.OnUpdate.ReferOpt {
-				case ast.ReferOptionCascade, ast.ReferOptionSetNull, ast.ReferOptionSetDefault:
-					//nolint: gosec
-					opt := "ON UPDATE " + refer.OnUpdate.ReferOpt.String()
-					return nil, dbterror.ErrWrongFKOptionForGeneratedColumn.GenWithStackByArgs(opt)
-				}
-				switch refer.OnDelete.ReferOpt {
-				case ast.ReferOptionSetNull, ast.ReferOptionSetDefault:
-					//nolint: gosec
-					opt := "ON DELETE " + refer.OnDelete.ReferOpt.String()
-					return nil, dbterror.ErrWrongFKOptionForGeneratedColumn.GenWithStackByArgs(opt)
-				}
-				continue
-			}
-			if _, ok := baseCols[col.Name.L]; ok {
-				switch refer.OnUpdate.ReferOpt {
-				case ast.ReferOptionCascade, ast.ReferOptionSetNull, ast.ReferOptionSetDefault:
-					return nil, infoschema.ErrCannotAddForeign
-				}
-				switch refer.OnDelete.ReferOpt {
-				case ast.ReferOptionCascade, ast.ReferOptionSetNull, ast.ReferOptionSetDefault:
-					return nil, infoschema.ErrCannotAddForeign
-				}
-			}
-		}
 		col := table.FindCol(cols, key.Column.Name.O)
 		if col == nil {
 			return nil, dbterror.ErrKeyColumnDoesNotExits.GenWithStackByArgs(key.Column.Name)
+		}
+		if col.IsGenerated() {
+			if !col.GeneratedStored {
+				return nil, infoschema.ErrForeignKeyCannotUseVirtualColumn.GenWithStackByArgs(
+					fkInfo.Name.O, col.Name.O,
+				)
+			}
+
+			switch refer.OnUpdate.ReferOpt {
+			case ast.ReferOptionCascade, ast.ReferOptionSetNull, ast.ReferOptionSetDefault:
+				//nolint: gosec
+				opt := "ON UPDATE " + refer.OnUpdate.ReferOpt.String()
+				err := dbterror.ErrWrongFKOptionForGeneratedColumn.GenWithStackByArgs(opt)
+				return nil, err
+			}
+			switch refer.OnDelete.ReferOpt {
+			case ast.ReferOptionSetNull, ast.ReferOptionSetDefault:
+				//nolint: gosec
+				opt := "ON DELETE " + refer.OnDelete.ReferOpt.String()
+				err := dbterror.ErrWrongFKOptionForGeneratedColumn.GenWithStackByArgs(opt)
+				return nil, err
+			}
+		} else if _, ok := baseCols[col.Name.L]; ok {
+			switch refer.OnUpdate.ReferOpt {
+			case ast.ReferOptionCascade, ast.ReferOptionSetNull, ast.ReferOptionSetDefault:
+				return nil, infoschema.ErrCannotAddForeign
+			}
+			switch refer.OnDelete.ReferOpt {
+			case ast.ReferOptionCascade, ast.ReferOptionSetNull, ast.ReferOptionSetDefault:
+				return nil, infoschema.ErrCannotAddForeign
+			}
 		}
 		if mysql.HasNotNullFlag(col.GetFlag()) &&
 			(refer.OnDelete.ReferOpt == ast.ReferOptionSetNull ||
@@ -747,14 +740,11 @@ func buildFKInfo(
 }
 
 func addIndexForForeignKey(ctx *metabuild.Context, tbInfo *model.TableInfo) error {
-	if len(tbInfo.ForeignKeys) == 0 {
-		return nil
-	}
 	for _, fk := range tbInfo.ForeignKeys {
 		if fk.Version < model.FKVersion1 {
 			continue
 		}
-		if hasSupportingIndex(tbInfo, tbInfo.Indices, fk.Cols, fkIndexReq{}) {
+		if hasSupportingIndex(tbInfo, tbInfo.Indices, fk.Cols, fkIndexAny) {
 			continue
 		}
 		idxName := fk.Name

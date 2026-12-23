@@ -6245,7 +6245,7 @@ func (e *executor) createForeignKey(bctx *multiSchemaBuildCtx, ctx sessionctx.Co
 		return err
 	}
 	var localPlanner *multiSchemaPlanner
-	if !hasSupportingIndex(t.Meta(), t.Meta().Indices, fkInfo.Cols, fkIndexReq{publicOnly: true}) {
+	if !hasSupportingIndex(t.Meta(), t.Meta().Indices, fkInfo.Cols, fkIndexPublic) {
 		// A standalone foreign key and its supporting index must commit together.
 		if bctx == nil {
 			localPlanner = newMultiSchemaPlanner(t.Meta())
@@ -6416,12 +6416,10 @@ func (e *executor) dropIndex(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, 
 		); err != nil {
 			return errors.Trace(err)
 		}
-		req := fkIndexReq{publicOnly: true}
 		err = validateFK(is, nil, fkOpDropIdx{
 			schema: schema.Name.L,
 			tbl:    t.Meta(),
 			idx:    indexInfo,
-			req:    req,
 		})
 		if err != nil {
 			return err

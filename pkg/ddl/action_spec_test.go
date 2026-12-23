@@ -433,6 +433,12 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 	ref := &model.ReferredFKInfo{
 		ChildSchema: name("test"), ChildTable: child.Name, ChildFKName: name("fk"), Cols: []ast.CIStr{col.Name},
 	}
+	t.Run("missing child table", func(t *testing.T) {
+		graph := fkGraph{is: infoschema.MockInfoSchema([]*model.TableInfo{parent})}
+		other, err := graph.oppositeColumn(fkEdge{child: ref}, 0)
+		require.NoError(t, err)
+		require.Nil(t, other)
+	})
 	cache := infoschema.NewCache(nil, 1)
 	cache.Insert(is, 0)
 	ctx := &jobContext{infoCache: cache}

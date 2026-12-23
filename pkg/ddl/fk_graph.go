@@ -34,13 +34,24 @@ type fkTable struct {
 	schema string
 	table  string
 }
-type fkIndexReq struct {
-	publicOnly      bool
-	allowWriteReorg bool
+
+type fkIndexMatch uint8
+
+const (
+	fkIndexAny fkIndexMatch = iota
+	fkIndexPublic
+	fkIndexPublicOrWriteReorg
+)
+
+func fkIndexMatchForJob(job *model.Job) fkIndexMatch {
+	if job != nil && job.MultiSchemaInfo != nil {
+		return fkIndexPublicOrWriteReorg
+	}
+	return fkIndexPublic
 }
 
 func hasSupportingIndex(
-	t *model.TableInfo, indices []*model.IndexInfo, cols []ast.CIStr, req fkIndexReq,
+	t *model.TableInfo, indices []*model.IndexInfo, cols []ast.CIStr, match fkIndexMatch,
 ) bool {
 	if t.PKIsHandle && len(cols) == 1 {
 		if pk := t.GetPkColInfo(); pk != nil && pk.Name.L == cols[0].L {
@@ -48,8 +59,8 @@ func hasSupportingIndex(
 		}
 	}
 	for _, idx := range indices {
-		if req.publicOnly && idx.State != model.StatePublic &&
-			!(req.allowWriteReorg && idx.State == model.StateWriteReorganization) {
+		if match != fkIndexAny && idx.State != model.StatePublic &&
+			!(match == fkIndexPublicOrWriteReorg && idx.State == model.StateWriteReorganization) {
 			continue
 		}
 		if model.IsIndexPrefixCoveredForForeignKey(t, idx, cols...) {
@@ -87,7 +98,7 @@ type fkEdge struct {
 	outgoing *model.FKInfo
 }
 
-func (g fkGraph) incidentEdges(schema, name string, outgoing []*model.FKInfo) []fkEdge {
+func (g fkGraph) tableEdges(schema, name string, outgoing []*model.FKInfo) []fkEdge {
 	refs := g.incomingRefs(schema, name)
 	edges := make([]fkEdge, 0, len(outgoing)+len(refs))
 	for _, fk := range outgoing {
@@ -176,10 +187,10 @@ func involveFKChildren(is infoschemactx.MetaOnlyInfoSchema, jobW *JobWrapper) {
 }
 
 func (g fkGraph) affectedChildren(targets []ast.Ident, renamedCol string) []model.InvolvingSchemaInfo {
-	var result []model.InvolvingSchemaInfo
 	if !vardef.EnableForeignKey.Load() {
 		return nil
 	}
+	var result []model.InvolvingSchemaInfo
 	for _, target := range targets {
 		for _, ref := range g.incomingRefs(target.Schema.L, target.Name.L) {
 			if renamedCol != "" && !slices.ContainsFunc(ref.Cols, func(c ast.CIStr) bool {
@@ -217,12 +228,13 @@ func (g fkGraph) firstExternalIncoming(targets []ast.Ident) (ast.CIStr, *model.R
 func (g fkGraph) planDrop(
 	objects []*ast.TableName, idents []ast.Ident, fkCheck bool,
 ) ([]*ast.TableName, error) {
-	if fkCheck {
-		if name, ref := g.firstExternalIncoming(idents); ref != nil {
-			return nil, dbterror.ErrForeignKeyCannotDropParent.GenWithStackByArgs(
-				name, ref.ChildFKName, ref.ChildTable,
-			)
-		}
+	if !fkCheck {
+		return objects, nil
+	}
+	if name, ref := g.firstExternalIncoming(idents); ref != nil {
+		return nil, dbterror.ErrForeignKeyCannotDropParent.GenWithStackByArgs(
+			name, ref.ChildFKName, ref.ChildTable,
+		)
 	}
 	groups := make(map[fkTable][]*ast.TableName, len(objects))
 	for i, id := range idents {
@@ -238,20 +250,18 @@ func (g fkGraph) planDrop(
 			return nil
 		}
 		visiting[k] = true
-		if fkCheck {
-			for _, ref := range g.incomingRefs(k.schema, k.table) {
-				child := fkTable{ref.ChildSchema.L, ref.ChildTable.L}
-				if child == k {
-					continue
-				}
-				if visiting[child] {
-					return dbterror.ErrForeignKeyCannotDropParent.GenWithStackByArgs(
-						group[0].Name, ref.ChildFKName, ref.ChildTable,
-					)
-				}
-				if err := visit(child); err != nil {
-					return err
-				}
+		for _, ref := range g.incomingRefs(k.schema, k.table) {
+			child := fkTable{ref.ChildSchema.L, ref.ChildTable.L}
+			if child == k {
+				continue
+			}
+			if visiting[child] {
+				return dbterror.ErrForeignKeyCannotDropParent.GenWithStackByArgs(
+					group[0].Name, ref.ChildFKName, ref.ChildTable,
+				)
+			}
+			if err := visit(child); err != nil {
+				return err
 			}
 		}
 		visiting[k] = false
@@ -297,6 +307,9 @@ func (g fkGraph) oppositeColumn(edge fkEdge, i int) (*model.ColumnInfo, error) {
 		return col, nil
 	}
 	child, fk, err := g.childConstraint(edge.child)
+	if infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err) {
+		return nil, nil
+	}
 	if err != nil || fk == nil {
 		return nil, err
 	}

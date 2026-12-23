@@ -159,6 +159,7 @@ func (m *fkMutator) rewriteAfterColumnRename(
 		return nil, nil
 	}
 	parent := fkTable{m.job.SchemaName, t.Name.L}
+	// Reuse t so self-referencing foreign keys update the in-flight table.
 	m.loaded[parent] = schemaIDAndTableInfo{schemaID: m.job.SchemaID, tblInfo: t}
 	err := m.rewrite(parent, func(fk *model.FKInfo) bool {
 		changed := false
