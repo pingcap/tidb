@@ -51,14 +51,17 @@ use tidb_store_driver_error::sql_query_error::SqlQueryError;
 /// Opens the store transaction from the options in force at the activation
 /// (Go `SetOptionsOnTxnActive`), and publishes its start timestamp.
 pub type TransactionOpener = Box<
-    dyn FnOnce(SessionTransactionOptions) -> Result<Box<dyn OpenClusterTransaction>, String> + Send,
+    dyn FnOnce(&SessionTransactionOptions) -> Result<Box<dyn OpenClusterTransaction>, String> + Send,
 >;
 
 /// Go `newOracleFuture` with `PrepareTSFuture`'s `txnFuture`: requests the
 /// start timestamp, returning the opener that waits for it and begins the
 /// transaction, pipelined with the given options (Go `txnFuture.pipelined`).
-pub type OracleFuture =
-    Box<dyn FnOnce(Option<tikv_client::PipelinedTxnOptions>) -> TransactionOpener + Send>;
+/// It is lent the pending transaction's options, so a transaction that never
+/// asks for a timestamp never copies them.
+pub type OracleFuture = Box<
+    dyn FnOnce(Option<tikv_client::PipelinedTxnOptions>, &SessionTransactionOptions) -> TransactionOpener + Send,
+>;
 
 /// Go `sessiontxn.ConstantFuture(ts)`: the opener of a transaction valid at
 /// `ts` without a timestamp request -- the autocommit point get's read-only
@@ -152,7 +155,7 @@ impl Shared {
             tidb_goruntime::proc::sleep(std::time::Duration::from_millis(u64::try_from(delay.int()).unwrap_or(0)));
         }
         let opened = match opener {
-            Opener::Future(opener) => opener(state.options.clone()),
+            Opener::Future(opener) => opener(&state.options),
             Opener::Constant(constant, ts) => Ok(constant.open(ts)),
         };
         match opened {
@@ -211,7 +214,7 @@ impl Shared {
                 state.opener = Some(Opener::Future(Box::new(|_| Err("mock get timestamp fail".to_owned()))));
                 return;
             }
-            state.opener = Some(Opener::Future(oracle(pipelined())));
+            state.opener = Some(Opener::Future(oracle(pipelined(), &state.options)));
         }
     }
 

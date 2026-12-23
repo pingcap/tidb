@@ -585,9 +585,8 @@ impl TxnManager {
         let oracle: OracleFuture = {
             let transactions = Arc::clone(&self.transactions);
             let resource_group = owned_group(resource_group);
-            let options = options.clone();
             let read_ts = read_ts.clone();
-            Box::new(move |pipelined| {
+            Box::new(move |pipelined, options| {
                 assert_tso_not_request(internal);
                 // Go `prepareTxn`'s `newOracleFuture`.
                 if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/requestTsoFromPD").is_some() {
@@ -599,7 +598,7 @@ impl TxnManager {
                     false,
                     low_resolution,
                     pipelined,
-                    options,
+                    options.clone(),
                 );
                 oracle_opener(pending, read_ts, last_commit_ts)
             })
@@ -775,7 +774,7 @@ impl TxnManager {
         let last_commit_ts = Arc::clone(&session.last_commit_ts_cell);
         let opener: TransactionOpener = Box::new(move |options| {
             let transaction =
-                transactions.begin(pessimistic, fair_locking, &resource_group, options)?;
+                transactions.begin(pessimistic, fair_locking, &resource_group, options.clone())?;
             // Go `txnFuture.wait`.
             tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/txnFutureWait");
             check_start_ts(transaction.start_ts(), &last_commit_ts)?;
@@ -788,7 +787,7 @@ impl TxnManager {
         // Go `prepareTxn`'s future is the warm-up's (or the activation's);
         // until then the transaction is not prepared.
         let internal = session.vars().restricted_sql;
-        let oracle: OracleFuture = Box::new(move |_pipelined| {
+        let oracle: OracleFuture = Box::new(move |_pipelined, _options| {
             assert_tso_not_request(internal);
             // Go `prepareTxn`'s `newOracleFuture`.
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/requestTsoFromPD").is_some() {
