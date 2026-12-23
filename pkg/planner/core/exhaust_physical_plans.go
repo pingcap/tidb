@@ -1187,6 +1187,8 @@ func constructDS2IndexScanTask(
 			cop.OriginSchema = ds.Schema()
 		}
 		cop.TablePlan = ts
+	} else if ds.CanDeferRowVersion() && accessesExtraCommitTSColumn(ds) {
+		projectDeferredRowVersion(cop, is)
 	}
 	if cop.TablePlan != nil && ds.TableInfo.IsCommonHandle {
 		cop.CommonHandleCols = ds.CommonHandleCols

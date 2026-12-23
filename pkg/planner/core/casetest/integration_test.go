@@ -374,6 +374,7 @@ func TestTiFlashExtraColumnPrune(t *testing.T) {
 			tk.MustHavePlan("select a from t_commit_ts where b = 1 "+lock, "IndexReader")
 		}
 		tk.MustHavePlan(indexLookUpSQL+" for update", "IndexLookUp")
+		tk.MustHavePlan("select /*+ inl_join(y) */ x.a, y.a from t_commit_ts x join t_commit_ts y on x.b = y.b for update", "IndexJoin")
 
 		// Only an explicit reference on the index-merge alias rules out the plan.
 		const hint = "/*+ use_index_merge(t_commit_ts, idx_b, idx_c) */ "

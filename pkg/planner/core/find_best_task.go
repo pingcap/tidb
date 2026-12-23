@@ -3379,6 +3379,16 @@ func overwritePartialTableScanSchema(ds *logicalop.DataSource, ts *physicalop.Ph
 	ts.Columns = infoCols
 }
 
+func projectDeferredRowVersion(cop *physicalop.CopTask, is *physicalop.PhysicalIndexScan) {
+	// Covering reads project NULL for the row version. UnionScan needs both column lists in the same order.
+	cop.NeedExtraProj, cop.OriginSchema = true, is.DataSourceSchema
+	cols := slices.Clone(is.DataSourceSchema.Columns)
+	cols = slices.DeleteFunc(cols, func(c *expression.Column) bool { return c.ID == model.ExtraCommitTSID })
+	is.DataSourceSchema = expression.NewSchema(cols...)
+	is.Columns = slices.Clone(is.Columns)
+	is.Columns = slices.DeleteFunc(is.Columns, func(c *model.ColumnInfo) bool { return c.ID == model.ExtraCommitTSID })
+}
+
 // convertToIndexScan converts the DataSource to index scan with idx.
 func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalProperty,
 	candidate *candidatePath, accessesCommitTS bool) (task base.Task, err error) {
@@ -3537,12 +3547,7 @@ func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 	if cop.NeedExtraProj {
 		cop.OriginSchema = ds.Schema()
 	} else if path.IsSingleScan && accessesCommitTS {
-		// Only the table has a row version. Project NULL at the root for a covering lock read.
-		cop.NeedExtraProj, cop.OriginSchema = true, is.DataSourceSchema
-		cols := slices.DeleteFunc(slices.Clone(is.DataSourceSchema.Columns), func(c *expression.Column) bool {
-			return c.ID == model.ExtraCommitTSID
-		})
-		is.DataSourceSchema = expression.NewSchema(cols...)
+		projectDeferredRowVersion(cop, is)
 	}
 	// prop.IsSortItemEmpty() would always return true when coming to here,
 	// so we can just use prop.ExpectedCnt as parameter of AddPushedDownSelection.
