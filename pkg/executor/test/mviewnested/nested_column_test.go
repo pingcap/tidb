@@ -123,7 +123,7 @@ func TestNestedMaterializedViewModifyColumnAggregates(t *testing.T) {
 	job, err := ddl.GetHistoryJobByID(tk.Session(), jobID)
 	require.NoError(t, err)
 	require.Equal(t, job.TableID, job.BinlogInfo.TableInfo.ID)
-	var names []string
+	names := make([]string, 0, len(job.BinlogInfo.MultipleTableInfos))
 	for _, info := range job.BinlogInfo.MultipleTableInfos {
 		names = append(names, info.Name.L)
 		current, ok := dom.InfoSchema().TableInfoByID(info.ID)

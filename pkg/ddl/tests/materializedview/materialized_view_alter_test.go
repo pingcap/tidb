@@ -142,7 +142,7 @@ func TestMaterializedViewBaseModifyColumnMultiSchemaInvolvingSchemaInfo(t *testi
 	}))
 	require.NotNil(t, historyJob)
 	require.Equal(t, historyJob.TableID, historyJob.BinlogInfo.TableInfo.ID)
-	var names []string
+	names := make([]string, 0, len(historyJob.BinlogInfo.MultipleTableInfos))
 	for _, info := range historyJob.BinlogInfo.MultipleTableInfos {
 		names = append(names, info.Name.L)
 		current, ok := dom.InfoSchema().TableInfoByID(info.ID)
