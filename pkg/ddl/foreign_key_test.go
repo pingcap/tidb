@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,12 +27,14 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/stretchr/testify/require"
 )
 
@@ -466,6 +469,68 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 		t.Cleanup(func() { tk.MustExec("drop table if exists c2, c, tmp, p") })
 		return tk
 	}
+
+	const beforeStep = "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep"
+	t.Run("ModifyColumnReorgRollback", func(t *testing.T) {
+		tk := newSession(t)
+		tk.MustExec("create table p(d decimal(10,2), key(d))")
+		tk.MustExec("create table c(d decimal(10,2), key(d), " +
+			"constraint fk foreign key(d) references p(d))")
+		tk.MustExec("set global tidb_enable_foreign_key=0")
+		defer tk.MustExec("set global tidb_enable_foreign_key=1")
+
+		control := testkit.NewTestKit(t, store)
+		var fired atomic.Bool
+		testfailpoint.EnableCall(t, beforeStep, func(job *model.Job) {
+			if job.Type == model.ActionModifyColumn &&
+				job.SchemaState == model.StateWriteReorganization &&
+				fired.CompareAndSwap(false, true) {
+				control.MustExec("set global tidb_enable_foreign_key=1")
+			}
+		})
+		tk.MustGetDBError("alter table c modify column d decimal(12,3)",
+			dbterror.ErrForeignKeyColumnCannotChange)
+		require.True(t, fired.Load())
+		tbl, err := dom.InfoSchema().TableByName(
+			context.Background(), ast.NewCIStr("test"), ast.NewCIStr("c"))
+		require.NoError(t, err)
+		require.Len(t, tbl.Meta().Columns, 1)
+		col := tbl.Meta().Columns[0]
+		require.Equal(t, "d", col.Name.L)
+		require.Equal(t, mysql.TypeNewDecimal, col.GetType())
+		require.Equal(t, 10, col.GetFlen())
+		require.Equal(t, 2, col.GetDecimal())
+		require.Len(t, tbl.Meta().Indices, 1)
+		require.Equal(t, "d", tbl.Meta().Indices[0].Name.L)
+	})
+
+	t.Run("ModifyColumnStateNoneRollback", func(t *testing.T) {
+		tk := newSession(t)
+		tk.MustExec("create table p(id int primary key)")
+		tk.MustExec("create table c(id int, pid int, key(pid), " +
+			"constraint fk foreign key(pid) references p(id) on delete set null)")
+		tk.MustExec("set global tidb_enable_foreign_key=0")
+		defer tk.MustExec("set global tidb_enable_foreign_key=1")
+
+		control := testkit.NewTestKit(t, store)
+		var steps atomic.Int32
+		var sawFlag atomic.Bool
+		testfailpoint.EnableCall(t, beforeStep, func(job *model.Job) {
+			if job.Type != model.ActionModifyColumn || job.SchemaState != model.StateNone ||
+				steps.Add(1) != 2 {
+				return
+			}
+			tbl, err := dom.InfoSchema().TableByName(
+				context.Background(), ast.NewCIStr("test"), ast.NewCIStr("c"))
+			if err == nil {
+				sawFlag.Store(mysql.HasPreventNullInsertFlag(tbl.Meta().Columns[1].GetFlag()))
+			}
+			control.MustExec("set global tidb_enable_foreign_key=1")
+		})
+		tk.MustGetErrCode("alter table c modify column pid int not null", 1830)
+		require.True(t, sawFlag.Load())
+		tk.MustExec("insert into c values (1, null)")
+	})
 
 	t.Run("AddPrimaryKeyWithSetNullForeignKey", func(t *testing.T) {
 		tk := newSession(t)

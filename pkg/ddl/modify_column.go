@@ -194,6 +194,11 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 			oldCol: oldCol,
 			newCol: args.Column,
 		}); err != nil {
+			// A checked change can persist temporary flags while still in StateNone.
+			if job.IsCancelled() && hasModifyFlag(oldCol) &&
+				args.ModifyColumnType != model.ModifyTypeNone {
+				job.State = model.JobStateRollingback
+			}
 			return ver, err
 		}
 		if err := checkGeometryModify(oldCol, args.Column); err != nil {
@@ -1433,11 +1438,11 @@ func (w *worker) doModifyColumnTypeWithData(
 			if err != nil {
 				return ver, err
 			}
-			job.SchemaState = model.StatePublic
 			ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true, children...)
 			if err != nil {
 				return ver, errors.Trace(err)
 			}
+			job.SchemaState = model.StatePublic
 		}
 	case model.StatePublic:
 		oldIdxInfos := buildRelatedIndexInfos(tblInfo, oldCol.ID)
@@ -1660,11 +1665,11 @@ func (w *worker) doModifyColumnIndexReorg(
 			if err != nil {
 				return ver, err
 			}
-			job.SchemaState = model.StatePublic
 			ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true, children...)
 			if err != nil {
 				return ver, errors.Trace(err)
 			}
+			job.SchemaState = model.StatePublic
 		}
 	case model.StatePublic:
 		if len(oldIdxInfos) == 0 {
