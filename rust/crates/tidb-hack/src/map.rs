@@ -609,6 +609,11 @@ where
     {
         let hash = self.map.hasher().hash_one(key);
         let next_len = self.map.len() + 1;
+        // Go's map starts with a group of eight slots; the table's own first
+        // sizes, of three and seven, would be moved out of at once.
+        if self.map.capacity() == 0 {
+            self.map.reserve(8);
+        }
         match self.map.raw_entry_mut().from_key_hashed_nocheck(hash, key) {
             RawEntryMut::Occupied(entry) => (entry.into_mut(), 0, false),
             RawEntryMut::Vacant(entry) => {
