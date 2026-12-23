@@ -5161,6 +5161,41 @@ fn modify_column_moves_the_column_and_refuses_a_self_anchor() {
     assert!(error.to_string().contains("Unknown column 'b'"), "{error}");
 }
 
+#[test]
+fn invisible_implicit_primary_key_cancels_in_one_worker_step() {
+    use tidb_model::{AlterIndexVisibilityArgs, GoField, HistoryInfo};
+
+    let mut store = bootstrapped();
+    let create = plan(&mut store, "CREATE TABLE u6.t (a INT NOT NULL, UNIQUE (a))", 100);
+    apply(&mut store, &create);
+    let mut job = Job::default();
+    job.id = 900;
+    job.schema_id = 112;
+    job.schema_name = "u6".into();
+    job.table_id = create.created_id.unwrap();
+    job.table_name = "t".into();
+    job.version = JobVersion::V2;
+    job.type_ = ActionType::ACTION_ALTER_INDEX_VISIBILITY;
+    job.binlog_info = Some(GoShared::new(HistoryInfo::default()));
+    job.fill_args(Some(GoShared::new(AlterIndexVisibilityArgs {
+        index_name: GoField::new(tidb_ast::CiString::new("a")),
+        invisible: GoField::new(true),
+    })));
+    let table_id = job.table_id.to_string();
+    insert_job_row(&mut store, &mut job, false, "112", &table_id, false);
+
+    let step = plan_worker_step(&mut store, job.id, 200).unwrap();
+    assert!(step.terminal, "invalid metadata must cancel without retry");
+    assert_eq!(step.write.schema_version, 0);
+    apply(&mut store, &step.write);
+    assert!(stored_job(&mut store, job.id).is_none());
+    let history = stored_history(&mut store).into_iter().find(|row| row.id == job.id).unwrap();
+    assert_eq!(history.state, JobState::CANCELLED);
+    let error = history.error.as_ref().unwrap().read();
+    assert_eq!(error.code().value(), 3522);
+    assert_eq!(error.message(), "A primary key index cannot be invisible");
+}
+
 /// Go `onAlterIndexVisibility` (`ddl/index.go:720`): `ALTER TABLE ...
 /// ALTER INDEX <i> VISIBLE|INVISIBLE` is metadata only -- the index is
 /// still maintained by writes, it is only hidden from the optimizer.
