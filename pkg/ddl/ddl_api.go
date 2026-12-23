@@ -7055,9 +7055,6 @@ func (d *ddl) CreatePrimaryKey(ctx sessionctx.Context, ti ast.Ident, indexName m
 	}
 
 	indexName = model.NewCIStr(mysql.PrimaryKeyName)
-	if handled, err := d.maybeCreateGTOC9047RecoveryJob(ctx, schema, t.Meta(), indexPartSpecifications, indexOption); handled {
-		return err
-	}
 	if indexInfo := t.Meta().FindIndexByName(indexName.L); indexInfo != nil ||
 		// If the table's PKIsHandle is true, it also means that this table has a primary key.
 		t.Meta().PKIsHandle {
@@ -7647,6 +7644,9 @@ func (d *ddl) dropIndex(ctx sessionctx.Context, ti ast.Ident, indexName model.CI
 	}
 	if t.Meta().TableCacheStatusType != model.TableCacheStatusDisable {
 		return errors.Trace(dbterror.ErrOptOnCacheTable.GenWithStackByArgs("Drop Index"))
+	}
+	if handled, err := d.maybeRunGTOC9047Recovery(ctx, schema, t.Meta(), indexName, ifExists, isHypo); handled {
+		return errors.Trace(err)
 	}
 
 	if isHypo {

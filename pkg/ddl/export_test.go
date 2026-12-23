@@ -17,6 +17,7 @@ package ddl
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/ngaut/pools"
@@ -92,7 +93,17 @@ func SetGTOC9047TargetForTest(cfg GTOC9047TargetConfigForTest) {
 	gtoc9047Target = cfg
 }
 
-// FormatGTOC9047RecoverySQLForTest formats the tagged recovery SQL for tests.
+// FormatGTOC9047IndexNameForTest formats the synthetic recovery index name for tests.
+func FormatGTOC9047IndexNameForTest(priorJobID, schemaID, tableID int64, updateTS uint64) string {
+	return formatGTOC9047IndexName(gtoc9047RecoveryTag{
+		PriorJobID: priorJobID,
+		SchemaID:   schemaID,
+		TableID:    tableID,
+		UpdateTS:   updateTS,
+	})
+}
+
+// FormatGTOC9047RecoverySQLForTest formats the recovery SQL for tests.
 func FormatGTOC9047RecoverySQLForTest(schemaName, tableName string, priorJobID, schemaID, tableID int64, updateTS uint64) string {
 	return formatGTOC9047RecoverySQL(schemaName, tableName, gtoc9047RecoveryTag{
 		PriorJobID: priorJobID,
@@ -102,66 +113,62 @@ func FormatGTOC9047RecoverySQLForTest(schemaName, tableName string, priorJobID, 
 	})
 }
 
-// ParseGTOC9047TagForTest parses the tagged recovery SQL for tests.
-func ParseGTOC9047TagForTest(query string) (int64, int64, int64, uint64, bool) {
-	tag, ok := parseGTOC9047RecoveryTag(query)
+// ParseGTOC9047RequestForTest parses the recovery SQL and index name for tests.
+func ParseGTOC9047RequestForTest(query, indexName string) (int64, int64, int64, uint64, bool) {
+	tag, ok := parseGTOC9047RecoveryRequest(query, model.NewCIStr(indexName))
 	return tag.PriorJobID, tag.SchemaID, tag.TableID, tag.UpdateTS, ok
 }
 
-// IsGTOC9047RecoveryQueryForTest exposes isGTOC9047RecoveryQuery for tests.
+// IsGTOC9047RecoveryQueryForTest checks whether a job query uses the GTOC-9047 recovery index prefix.
 func IsGTOC9047RecoveryQueryForTest(query string) bool {
-	return isGTOC9047RecoveryQuery(query)
+	return strings.Contains(strings.ToLower(query), gtoc9047IndexNamePrefix)
 }
 
-// EncodeGTOC9047MarkerJobForTest encodes a recovery job carrying gtoc9047RollbackMarker.
-func EncodeGTOC9047MarkerJobForTest(priorJobID, schemaID, tableID int64, updateTS uint64) ([]byte, error) {
-	job := &model.Job{
-		Type: model.ActionAddPrimaryKey,
-		Args: []interface{}{gtoc9047RollbackMarker{
-			Magic:      gtoc9047ArgsMagic,
-			PriorJobID: priorJobID,
-			SchemaID:   schemaID,
-			TableID:    tableID,
-			UpdateTS:   updateTS,
-		}},
-	}
-	return job.Encode(true)
-}
-
-// NewGTOC9047JobForTest constructs a decoded recovery job for Step 1 / failover testing.
-func NewGTOC9047JobForTest(jobID, priorJobID, schemaID, tableID int64, updateTS uint64, query string) *model.Job {
-	job := &model.Job{
-		ID:         jobID,
-		Type:       model.ActionAddPrimaryKey,
+// PublishGTOC9047RollbackJobForTest invokes publishGTOC9047RollbackJob directly in tests.
+func PublishGTOC9047RollbackJobForTest(dIntf DDL, ctx sessionctx.Context, schemaID int64, schemaName string, priorJobID, tableID int64, updateTS uint64) (*model.Job, error) {
+	d := dIntf.(*ddl)
+	return d.publishGTOC9047RollbackJob(ctx, schemaID, schemaName, gtoc9047RecoveryTag{
+		PriorJobID: priorJobID,
 		SchemaID:   schemaID,
 		TableID:    tableID,
-		SchemaName: "packdispatch_service",
-		TableName:  "audit_logs",
-		Query:      query,
-		BinlogInfo: &model.HistoryInfo{},
-		Args: []interface{}{gtoc9047RollbackMarker{
-			Magic:      gtoc9047ArgsMagic,
-			PriorJobID: priorJobID,
-			SchemaID:   schemaID,
-			TableID:    tableID,
-			UpdateTS:   updateTS,
-		}},
-	}
-	b, _ := job.Encode(true)
-	_ = job.Decode(b)
-	return job
+		UpdateTS:   updateTS,
+	})
 }
 
-// RunGTOC9047Step1ForTest invokes onGTOC9047RollbackPrimaryKey directly in tests.
-func RunGTOC9047Step1ForTest(dIntf DDL, t *meta.Meta, job *model.Job) (int64, error) {
+// HoldReorgWorkerForTest borrows the reorg worker from the pool so background DDL polling
+// will not pick up reorg jobs until the returned release callback is invoked.
+func HoldReorgWorkerForTest(dIntf DDL) (func(), error) {
 	d := dIntf.(*ddl)
-	return onGTOC9047RollbackPrimaryKey(d.ddlCtx, t, job)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		wk, err := d.reorgWorkerPool.get()
+		if err != nil {
+			return nil, err
+		}
+		if wk != nil {
+			return func() {
+				d.reorgWorkerPool.put(wk)
+			}, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, errors.New("timed out waiting for reorg worker")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
-// RunStockDropIndexForTest invokes stock onDropIndex directly in tests.
+// RunStockDropIndexForTest invokes stock onDropIndex directly in tests and re-encodes job args
+// just like HandleDDLJobTable persists them between steps.
 func RunStockDropIndexForTest(dIntf DDL, t *meta.Meta, job *model.Job) (int64, error) {
 	d := dIntf.(*ddl)
-	return onDropIndex(d.ddlCtx, t, job)
+	ver, err := onDropIndex(d.ddlCtx, t, job)
+	if err != nil {
+		return ver, err
+	}
+	if _, encErr := job.Encode(true); encErr != nil {
+		return ver, encErr
+	}
+	return ver, nil
 }
 
 // InsertDeleteRangeForTest invokes stock insertJobIntoDeleteRangeTable in tests.

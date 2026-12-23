@@ -15,26 +15,30 @@
 package ddl
 
 import (
+	"context"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/kvproto/pkg/kvrpcpb"
+	sess "github.com/pingcap/tidb/pkg/ddl/internal/session"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
-	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/types"
 	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"go.uber.org/zap"
 )
 
-const (
-	gtoc9047TagPrefix = "/* gtoc9047_rollback_pk_v1 "
-	gtoc9047ArgsMagic = "gtoc9047_rollback_pk_v1"
-)
+const gtoc9047IndexNamePrefix = "gtoc9047_pk_"
 
 type gtoc9047TargetConfig struct {
 	SchemaName         string
@@ -69,24 +73,16 @@ var gtoc9047Target = gtoc9047TargetConfig{
 	AuditLogColOffset:  7,
 }
 
+// gtoc9047PublishMu serializes concurrent recovery attempts on the same DDL
+// owner so duplicate submissions observe the already-enqueued job or updated
+// TableInfo cleanly.
+var gtoc9047PublishMu sync.Mutex
+
 type gtoc9047RecoveryTag struct {
 	PriorJobID int64
 	SchemaID   int64
 	TableID    int64
 	UpdateTS   uint64
-}
-
-// gtoc9047RollbackMarker is stored as job.Args[0] (a JSON object, not a bool)
-// when enqueuing the recovery ActionAddPrimaryKey job. If an unpatched stock
-// v7.5.1 DDL owner accidentally picks up this job before Step 1 commits,
-// stock onCreateIndex fails DecodeArgs(&unique[0], ...) and immediately cancels
-// the job without touching TableInfo or starting backfill.
-type gtoc9047RollbackMarker struct {
-	Magic      string `json:"magic"`
-	PriorJobID int64  `json:"prior_job_id"`
-	SchemaID   int64  `json:"schema_id"`
-	TableID    int64  `json:"table_id"`
-	UpdateTS   uint64 `json:"update_ts"`
 }
 
 func normalizeGTOC9047Query(query string) string {
@@ -95,36 +91,52 @@ func normalizeGTOC9047Query(query string) string {
 	return strings.TrimSpace(q)
 }
 
+func formatGTOC9047IndexName(tag gtoc9047RecoveryTag) string {
+	return fmt.Sprintf("%s%d_%d_%d_%d", gtoc9047IndexNamePrefix, tag.PriorJobID, tag.SchemaID, tag.TableID, tag.UpdateTS)
+}
+
+// formatGTOC9047RecoverySQL formats the recovery DDL statement.
+// It intentionally uses DROP INDEX on a synthetic non-existent index name (with
+// no SQL comments) so an unpatched stock v7.5.1 node always rejects it at the
+// SQL layer with Error 1091 ("Can't DROP ...; check that column/key exists"),
+// even if a client strips SQL comments or retries after cleanup finishes.
 func formatGTOC9047RecoverySQL(schemaName, tableName string, tag gtoc9047RecoveryTag) string {
 	return fmt.Sprintf(
-		"ALTER TABLE /* gtoc9047_rollback_pk_v1 %d %d %d %d */ %s.%s ADD PRIMARY KEY (audit_log_id) NONCLUSTERED",
-		tag.PriorJobID, tag.SchemaID, tag.TableID, tag.UpdateTS, schemaName, tableName,
+		"ALTER TABLE %s.%s DROP INDEX %s",
+		schemaName, tableName, formatGTOC9047IndexName(tag),
 	)
 }
 
-func isGTOC9047RecoveryQuery(query string) bool {
-	return strings.Contains(query, gtoc9047TagPrefix)
+func isGTOC9047RecoveryIndexName(indexName model.CIStr) bool {
+	return strings.HasPrefix(indexName.L, gtoc9047IndexNamePrefix)
 }
 
-func parseGTOC9047RecoveryTag(query string) (gtoc9047RecoveryTag, bool) {
+func parseGTOC9047RecoveryIndexName(indexName string) (gtoc9047RecoveryTag, bool) {
 	var tag gtoc9047RecoveryTag
-	if !isGTOC9047RecoveryQuery(query) {
+	if !strings.HasPrefix(indexName, gtoc9047IndexNamePrefix) {
 		return tag, false
 	}
-	norm := normalizeGTOC9047Query(query)
-	cfg := gtoc9047Target
-	pattern := fmt.Sprintf(
-		"ALTER TABLE /* gtoc9047_rollback_pk_v1 %%d %%d %%d %%d */ %s.%s ADD PRIMARY KEY (audit_log_id) NONCLUSTERED",
-		cfg.SchemaName, cfg.TableName,
-	)
-	n, err := fmt.Sscanf(norm, pattern, &tag.PriorJobID, &tag.SchemaID, &tag.TableID, &tag.UpdateTS)
+	n, err := fmt.Sscanf(indexName, gtoc9047IndexNamePrefix+"%d_%d_%d_%d",
+		&tag.PriorJobID, &tag.SchemaID, &tag.TableID, &tag.UpdateTS)
 	if err != nil || n != 4 {
 		return gtoc9047RecoveryTag{}, false
 	}
 	if tag.PriorJobID <= 0 || tag.SchemaID <= 0 || tag.TableID <= 0 || tag.UpdateTS == 0 {
 		return gtoc9047RecoveryTag{}, false
 	}
-	if norm != formatGTOC9047RecoverySQL(cfg.SchemaName, cfg.TableName, tag) {
+	if indexName != formatGTOC9047IndexName(tag) {
+		return gtoc9047RecoveryTag{}, false
+	}
+	return tag, true
+}
+
+func parseGTOC9047RecoveryRequest(query string, indexName model.CIStr) (gtoc9047RecoveryTag, bool) {
+	tag, ok := parseGTOC9047RecoveryIndexName(indexName.O)
+	if !ok {
+		return gtoc9047RecoveryTag{}, false
+	}
+	cfg := gtoc9047Target
+	if normalizeGTOC9047Query(query) != formatGTOC9047RecoverySQL(cfg.SchemaName, cfg.TableName, tag) {
 		return gtoc9047RecoveryTag{}, false
 	}
 	return tag, true
@@ -146,6 +158,9 @@ func validateGTOC9047TableInfo(schemaID int64, schemaName string, tblInfo *model
 	}
 	if tblInfo.State != model.StatePublic {
 		return nil, nil, errors.Errorf("unexpected table state: %v", tblInfo.State)
+	}
+	if tblInfo.TableCacheStatusType != model.TableCacheStatusDisable {
+		return nil, nil, errors.New("table cache is enabled")
 	}
 	if tblInfo.PKIsHandle || tblInfo.IsCommonHandle || tblInfo.Partition != nil || len(tblInfo.ForeignKeys) != 0 {
 		return nil, nil, errors.New("table attributes mismatch (pk_is_handle/common_handle/partition/fk)")
@@ -192,8 +207,7 @@ func validateGTOC9047TableInfo(schemaID int64, schemaName string, tblInfo *model
 		}
 	case model.StateDeleteOnly, model.StateDeleteReorganization:
 		// Allow resuming a targeted rollback if a previous rollback attempt was
-		// interrupted (e.g., panic during Rollingback) after Step 1 already
-		// cleared PreventNullInsertFlag.
+		// interrupted after Step 1 already cleared PreventNullInsertFlag.
 		if col.GetFlag() != 0 {
 			return nil, nil, errors.Errorf("expected flag=0 on audit_log_id in %v, got flag=%d", pkIdx.State, col.GetFlag())
 		}
@@ -241,19 +255,31 @@ func validateGTOC9047PriorJob(h *model.Job, updateTS uint64) error {
 	return nil
 }
 
-// maybeCreateGTOC9047RecoveryJob handles the explicitly tagged GTOC-9047
-// recovery statement in CreatePrimaryKey. Untagged SQL returns (false, nil)
-// so normal DDL behavior is completely untouched.
-func (d *ddl) maybeCreateGTOC9047RecoveryJob(
+// maybeRunGTOC9047Recovery handles the explicitly named GTOC-9047 recovery
+// statement in dropIndex. Normal DROP INDEX statements return (false, nil) so
+// standard DDL behavior is completely untouched.
+//
+// Rather than placing a custom marker into the shared mysql.tidb_ddl_job queue,
+// this path requires execution on the patched DDL owner and atomically commits
+// the Step 1 table metadata transition (if still in WriteReorganization), MDL
+// registration, and a 100% stock-native ActionAddPrimaryKey job already in
+// JobStateRollingback in a single KV transaction. Subsequent rollback steps and
+// dual GC delete-range registration (index 4 and temp index 0x7fff000000000004)
+// are executed purely by native v7.5.1 code, including across DDL owner failover
+// to a stock v7.5.1 instance.
+func (d *ddl) maybeRunGTOC9047Recovery(
 	ctx sessionctx.Context,
 	schema *model.DBInfo,
 	tblInfo *model.TableInfo,
-	indexPartSpecifications []*ast.IndexPartSpecification,
-	indexOption *ast.IndexOption,
+	indexName model.CIStr,
+	ifExists bool,
+	isHypo bool,
 ) (bool, error) {
-	query, _ := ctx.Value(sessionctx.QueryString).(string)
-	if !isGTOC9047RecoveryQuery(query) {
+	if !isGTOC9047RecoveryIndexName(indexName) {
 		return false, nil
+	}
+	if ifExists || isHypo {
+		return true, errors.New("GTOC-9047 recovery refused: IF EXISTS and HYPOTHETICAL are not allowed")
 	}
 	if ctx.GetSessionVars().StmtCtx.MultiSchemaInfo != nil {
 		return true, errors.New("GTOC-9047 recovery refused: multi-schema change is not allowed")
@@ -262,42 +288,73 @@ func (d *ddl) maybeCreateGTOC9047RecoveryJob(
 		!checker.RequestVerification(ctx.GetSessionVars().ActiveRoles, "", "", "", mysql.SuperPriv) {
 		return true, errors.New("GTOC-9047 recovery refused: SUPER privilege is required")
 	}
-	tag, ok := parseGTOC9047RecoveryTag(query)
+	query, _ := ctx.Value(sessionctx.QueryString).(string)
+	tag, ok := parseGTOC9047RecoveryRequest(query, indexName)
 	if !ok {
-		return true, errors.New("GTOC-9047 recovery refused: malformed recovery tag or SQL")
+		return true, errors.New("GTOC-9047 recovery refused: malformed recovery SQL or index name")
 	}
-	if indexOption == nil || indexOption.PrimaryKeyTp != model.PrimaryKeyTypeNonClustered {
-		return true, errors.New("GTOC-9047 recovery refused: NONCLUSTERED primary key clause is required")
+	if variable.DDLForce2Queue.Load() {
+		return true, errors.New("GTOC-9047 recovery refused: tidb_ddl_job table queue is required")
 	}
-	if len(indexPartSpecifications) != 1 || indexPartSpecifications[0].Expr != nil ||
-		indexPartSpecifications[0].Column == nil || indexPartSpecifications[0].Column.Name.L != "audit_log_id" ||
-		indexPartSpecifications[0].Length != types.UnspecifiedLength {
-		return true, errors.New("GTOC-9047 recovery refused: index column specification mismatch")
+	if !d.isOwner() {
+		return true, errors.New("GTOC-9047 recovery refused: must be executed on the patched DDL owner")
 	}
 	if _, _, err := validateGTOC9047TableInfo(schema.ID, schema.Name.L, tblInfo, tag); err != nil {
 		return true, errors.Annotate(err, "GTOC-9047 recovery refused")
 	}
 
-	marker := gtoc9047RollbackMarker{
-		Magic:      gtoc9047ArgsMagic,
-		PriorJobID: tag.PriorJobID,
-		SchemaID:   tag.SchemaID,
-		TableID:    tag.TableID,
-		UpdateTS:   tag.UpdateTS,
+	job, err := d.publishGTOC9047RollbackJob(ctx, schema.ID, schema.Name.L, tag)
+	if err != nil {
+		return true, errors.Trace(err)
 	}
+
+	ctx.GetSessionVars().StmtCtx.IsDDLJobInQueue = true
+	ctx.GetSessionVars().StmtCtx.DDLJobID = job.ID
+	d.asyncNotifyWorker(d.ddlJobCh, addingDDLJobConcurrent, job.ID, job.Type.String())
+
+	historyJob, err := d.waitGTOC9047JobDone(ctx, job)
+	err = d.callHookOnChanged(job, err)
+	if err != nil {
+		return true, errors.Trace(err)
+	}
+	if historyJob == nil || historyJob.State != model.JobStateRollbackDone || historyJob.SchemaState != model.StateNone {
+		return true, errors.Errorf("GTOC-9047 recovery did not finish cleanly in RollbackDone: job=%v", historyJob)
+	}
+	return true, nil
+}
+
+func (d *ddl) publishGTOC9047RollbackJob(
+	ctx sessionctx.Context,
+	schemaID int64,
+	schemaName string,
+	tag gtoc9047RecoveryTag,
+) (*model.Job, error) {
+	gtoc9047PublishMu.Lock()
+	defer gtoc9047PublishMu.Unlock()
+
+	if !d.isOwner() {
+		return nil, errors.New("GTOC-9047 recovery refused: lost DDL ownership before publish")
+	}
+
 	job := &model.Job{
-		SchemaID:   schema.ID,
-		TableID:    tblInfo.ID,
-		SchemaName: schema.Name.L,
-		TableName:  tblInfo.Name.L,
+		SchemaID:   schemaID,
+		TableID:    tag.TableID,
+		SchemaName: schemaName,
+		TableName:  gtoc9047Target.TableName,
 		Type:       model.ActionAddPrimaryKey,
+		Version:    currentVersion,
 		BinlogInfo: &model.HistoryInfo{},
-		Args:       []interface{}{marker},
 		Priority:   ctx.GetSessionVars().DDLReorgPriority,
+		TraceInfo: &model.TraceInfo{
+			ConnectionID: ctx.GetSessionVars().ConnectionID,
+			SessionAlias: ctx.GetSessionVars().SessionAlias,
+		},
 	}
+	setDDLJobQuery(ctx, job)
+
 	reorgMeta, err := newReorgMetaFromVariables(job, ctx)
 	if err != nil {
-		return true, err
+		return nil, errors.Trace(err)
 	}
 	// Never acquire ingest backend slots for a rollback-only recovery job.
 	reorgMeta.IsFastReorg = false
@@ -305,93 +362,199 @@ func (d *ddl) maybeCreateGTOC9047RecoveryJob(
 	reorgMeta.ReorgTp = model.ReorgTypeTxn
 	job.ReorgMeta = reorgMeta
 
-	err = d.DoDDLJob(ctx, job)
-	err = d.callHookOnChanged(job, err)
-	return true, errors.Trace(err)
-}
-
-func onGTOC9047RollbackPrimaryKey(d *ddlCtx, t *meta.Meta, job *model.Job) (int64, error) {
-	refuse := func(reason string) (int64, error) {
-		job.State = model.JobStateCancelled
-		return 0, errors.Errorf("GTOC-9047 recovery refused: %s", reason)
-	}
-	if job.MultiSchemaInfo != nil || job.IsRollingback() {
-		return refuse("invalid job mode")
-	}
-	tag, ok := parseGTOC9047RecoveryTag(job.Query)
-	if !ok {
-		return refuse("invalid query tag")
-	}
-	var marker gtoc9047RollbackMarker
-	if err := job.DecodeArgs(&marker); err != nil {
-		return refuse("invalid recovery marker args: " + err.Error())
-	}
-	if marker.Magic != gtoc9047ArgsMagic ||
-		marker.PriorJobID != tag.PriorJobID ||
-		marker.SchemaID != tag.SchemaID ||
-		marker.TableID != tag.TableID ||
-		marker.UpdateTS != tag.UpdateTS {
-		return refuse("marker does not match query tag")
-	}
-
-	tblInfo, err := GetTableInfoAndCancelFaultJob(t, job, job.SchemaID)
+	var jobID int64
+	var startTS uint64
+	internalCtx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
+	err = kv.RunInNewTxn(internalCtx, d.store, true, func(_ context.Context, txn kv.Transaction) error {
+		t := meta.NewMeta(txn)
+		ids, genErr := t.GenGlobalIDs(1)
+		if genErr != nil {
+			return errors.Trace(genErr)
+		}
+		jobID = ids[0]
+		startTS = txn.StartTS()
+		return nil
+	})
 	if err != nil {
-		return 0, errors.Trace(err)
+		return nil, errors.Trace(err)
 	}
-	if tblInfo.TableCacheStatusType != model.TableCacheStatusDisable {
-		return refuse("table cache is enabled")
+	job.ID = jobID
+	job.StartTS = startTS
+
+	sctx, err := d.sessPool.Get()
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	defer d.sessPool.Put(sctx)
+	se := sess.NewSession(sctx)
+	se.SetDiskFullOpt(kvrpcpb.DiskFullOpt_AllowedOnAlmostFull)
+
+	if err := se.Begin(); err != nil {
+		return nil, errors.Trace(err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			se.Rollback()
+		}
+		d.unlockSchemaVersion(job.ID)
+	}()
+
+	if !d.isOwner() {
+		return nil, errors.New("GTOC-9047 recovery refused: lost DDL ownership before transaction")
 	}
 
-	pkIdx, _, err := validateGTOC9047TableInfo(job.SchemaID, job.SchemaName, tblInfo, tag)
+	// Refuse if a flashback job or any active DDL job on the target table is already queued/running.
+	activeJobs, err := getJobsBySQL(se, JobTable, "1=1")
 	if err != nil {
-		return refuse(err.Error())
+		return nil, errors.Trace(err)
+	}
+	for _, aj := range activeJobs {
+		if aj.Type == model.ActionFlashbackCluster {
+			return nil, errors.New("GTOC-9047 recovery refused: flashback cluster job is active")
+		}
+		if aj.TableID == tag.TableID {
+			return nil, errors.Errorf("GTOC-9047 recovery refused: active DDL job %d (%s, state=%v) already exists on table %d",
+				aj.ID, aj.Type, aj.State, tag.TableID)
+		}
 	}
 
-	priorJob, err := t.GetHistoryDDLJob(marker.PriorJobID)
+	txn, err := se.Txn()
 	if err != nil {
-		// Propagate KV read errors as retryable without cancelling the job.
-		return 0, errors.Trace(err)
+		return nil, errors.Trace(err)
+	}
+	t := meta.NewMeta(txn)
+
+	tblInfo, err := t.GetTable(schemaID, tag.TableID)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	pkIdx, _, err := validateGTOC9047TableInfo(schemaID, schemaName, tblInfo, tag)
+	if err != nil {
+		return nil, errors.Annotate(err, "GTOC-9047 recovery refused")
+	}
+	priorJob, err := t.GetHistoryDDLJob(tag.PriorJobID)
+	if err != nil {
+		return nil, errors.Trace(err)
 	}
 	if err := validateGTOC9047PriorJob(priorJob, tblInfo.UpdateTS); err != nil {
-		return refuse(err.Error())
+		return nil, errors.Annotate(err, "GTOC-9047 recovery refused")
 	}
 
 	rollbackErr := dbterror.ErrCancelledDDLJob.GenWithStack(
 		"GTOC-9047 targeted rollback of residual PRIMARY index (id=%d, prior_job=%d)",
-		pkIdx.ID, marker.PriorJobID,
+		pkIdx.ID, tag.PriorJobID,
 	)
 
-	logutil.BgLogger().Info("GTOC-9047 entering native ADD PRIMARY KEY rollback path",
+	logutil.BgLogger().Info("GTOC-9047 atomically publishing native ADD PRIMARY KEY rollback job",
 		zap.String("category", "ddl"),
 		zap.Int64("jobID", job.ID),
-		zap.Int64("priorJobID", marker.PriorJobID),
-		zap.Int64("schemaID", job.SchemaID),
+		zap.Int64("priorJobID", tag.PriorJobID),
+		zap.Int64("schemaID", schemaID),
 		zap.Int64("tableID", tblInfo.ID),
 		zap.Int64("indexID", pkIdx.ID),
 		zap.Stringer("indexState", pkIdx.State),
 		zap.Uint64("tableUpdateTS", tblInfo.UpdateTS),
 	)
 
+	var schemaVer int64
 	if pkIdx.State == model.StateWriteReorganization {
 		// Reuse TiDB's native rollback conversion so column PreventNullInsertFlag
 		// removal, index state WriteReorganization -> DeleteOnly, schema version
-		// bump, and rollback job.Args + JobStateRollingback all commit atomically
-		// in one transaction. Subsequent steps (DeleteOnly -> DeleteReorganization
-		// -> None -> RollbackDone + GC delete-range for both index 4 and temp
-		// index 0x7fff000000000004) are handled purely by stock v7.5.1 code.
-		return convertAddIdxJob2RollbackJob(d, t, job, tblInfo, []*model.IndexInfo{pkIdx}, rollbackErr)
+		// bump, and rollback job insertion + MDL registration all commit atomically
+		// in one transaction.
+		ver, convErr := convertAddIdxJob2RollbackJob(d.ddlCtx, t, job, tblInfo, []*model.IndexInfo{pkIdx}, rollbackErr)
+		if convErr != nil && !dbterror.ErrCancelledDDLJob.Equal(convErr) {
+			return nil, errors.Trace(convErr)
+		}
+		schemaVer = ver
+		job.Error = toTError(rollbackErr)
+		job.ErrorCount = 1
+	} else {
+		// Resuming a previously interrupted rollback already in DeleteOnly or
+		// DeleteReorganization (PreventNullInsertFlag was already cleared).
+		// Do NOT write TableInfo here: the index is already in the desired state
+		// and writing TableInfo without bumping schema version would desync
+		// tblInfo.UpdateTS from cached InfoSchema.
+		job.Args = []interface{}{[]model.CIStr{pkIdx.Name}, []bool{false}, getPartitionIDs(tblInfo)}
+		job.SchemaState = pkIdx.State
+		job.State = model.JobStateRollingback
+		job.Error = toTError(rollbackErr)
+		job.ErrorCount = 1
 	}
 
-	// Resuming a previously interrupted rollback already in DeleteOnly or
-	// DeleteReorganization (PreventNullInsertFlag was already cleared in Step 1).
-	// Keep the index state monotonic and enter JobStateRollingback with standard
-	// onDropIndex rollback args so stock v7.5.1 finishes and registers both GC ranges.
-	job.Args = []interface{}{[]model.CIStr{pkIdx.Name}, []bool{false}, getPartitionIDs(tblInfo)}
-	job.SchemaState = pkIdx.State
-	ver, err := updateVersionAndTableInfo(d, t, job, tblInfo, false)
-	if err != nil {
-		return ver, errors.Trace(err)
+	if err := insertDDLJobs2Table(se, true, job); err != nil {
+		return nil, errors.Trace(err)
 	}
-	job.State = model.JobStateRollingback
-	return ver, rollbackErr
+	if variable.EnableMDL.Load() && schemaVer > 0 {
+		mdlSQL := fmt.Sprintf("replace into mysql.tidb_mdl_info (job_id, version, table_ids) values (%d, %d, '%s')",
+			job.ID, schemaVer, job2TableIDs(job))
+		if _, err := se.Execute(internalCtx, mdlSQL, "register-mdl-info"); err != nil {
+			return nil, errors.Trace(err)
+		}
+	}
+
+	if !d.isOwner() {
+		return nil, errors.New("GTOC-9047 recovery refused: lost DDL ownership before commit")
+	}
+	if err := se.Commit(); err != nil {
+		return nil, errors.Trace(err)
+	}
+	committed = true
+	return job, nil
+}
+
+func (d *ddl) waitGTOC9047JobDone(ctx sessionctx.Context, job *model.Job) (*model.Job, error) {
+	sessVars := ctx.GetSessionVars()
+	jobID := job.ID
+	initInterval, _ := getJobCheckInterval(job, 0)
+	ticker := time.NewTicker(chooseLeaseTime(10*d.lease, initInterval))
+	var historyJob *model.Job
+	defer func() {
+		ticker.Stop()
+		recordLastDDLInfo(ctx, historyJob)
+	}()
+
+	i := 0
+	for {
+		select {
+		case <-d.ddlJobDoneCh:
+		case <-ticker.C:
+			i++
+			ticker = updateTickerInterval(ticker, 10*d.lease, job, i)
+		case <-d.ctx.Done():
+			return nil, context.Canceled
+		}
+
+		if atomic.LoadUint32(&sessVars.Killed) == 1 {
+			if atomic.LoadInt32(&sessVars.ConnectionStatus) == variable.ConnStatusShutdown {
+				return nil, context.Canceled
+			}
+			if sessVars.StmtCtx.DDLJobID != 0 {
+				se, err := d.sessPool.Get()
+				if err == nil {
+					sessVars.StmtCtx.DDLJobID = 0
+					_, _ = CancelJobsBySystem(se, []int64{jobID})
+					d.sessPool.Put(se)
+				}
+			}
+		}
+
+		se, err := d.sessPool.Get()
+		if err != nil {
+			continue
+		}
+		historyJob, err = GetHistoryJobByID(se, jobID)
+		d.sessPool.Put(se)
+		if err != nil || historyJob == nil {
+			continue
+		}
+		if historyJob.State == model.JobStateRollbackDone {
+			return historyJob, nil
+		}
+		if historyJob.Error != nil {
+			return historyJob, errors.Trace(historyJob.Error)
+		}
+		return historyJob, errors.Errorf("GTOC-9047 recovery job %d ended in unexpected state %v", jobID, historyJob.State)
+	}
 }

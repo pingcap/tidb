@@ -534,4 +534,86 @@ func TestRollbackPanicRecovery(t *testing.T) {
 		require.Equal(t, model.JobStateCancelled, historyJob.State)
 		require.Equal(t, int64(4), historyJob.ErrorCount)
 	})
+
+	t.Run("multi-schema rollback subjob panics count toward parent error limit and pace retries", func(t *testing.T) {
+		const retryWait = 60 * time.Millisecond
+		origWait := ddl.GetWaitTimeWhenErrorOccurred()
+		ddl.SetWaitTimeWhenErrorOccurred(retryWait)
+		t.Cleanup(func() { ddl.SetWaitTimeWhenErrorOccurred(origWait) })
+
+		origLimit := variable.GetDDLErrorCountLimit()
+		tk.MustExec("SET GLOBAL tidb_ddl_error_count_limit = 2")
+		t.Cleanup(func() {
+			tk.MustExec("SET GLOBAL tidb_ddl_error_count_limit = " + strconv.FormatInt(origLimit, 10))
+		})
+
+		var (
+			mu         sync.Mutex
+			jobID      int64
+			cancelled  bool
+			panicTimes []time.Time
+		)
+		hook := &callback.TestDDLCallback{Do: dom}
+		hook.OnJobRunBeforeExported = func(job *model.Job) {
+			if job.Type != model.ActionMultiSchemaChange {
+				return
+			}
+			mu.Lock()
+			jobID = job.ID
+			shouldPanic := job.IsRollingback()
+			if shouldPanic {
+				panicTimes = append(panicTimes, time.Now())
+			}
+			mu.Unlock()
+			if shouldPanic {
+				// Let outer multi-schema step enter onMultiSchemaChange and trigger panic inside the nested sub-job's runDDLJob.
+				require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/ddl/mockPanicInRunDDLJob", `1*off->1*panic("multi-schema rollback subjob panic")`))
+			}
+		}
+		hook.OnJobRunAfterExported = func(job *model.Job) {
+			if job.Type != model.ActionMultiSchemaChange {
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if !cancelled && job.State == model.JobStateRunning && job.MultiSchemaInfo != nil {
+				for _, sub := range job.MultiSchemaInfo.SubJobs {
+					if sub.Type == model.ActionAddIndex && sub.SchemaState == model.StateWriteOnly {
+						cancelled = true
+						job.State = model.JobStateCancelling
+						break
+					}
+				}
+			}
+		}
+		origHook := dom.DDL().GetHook()
+		dom.DDL().SetHook(hook)
+		t.Cleanup(func() {
+			_ = failpoint.Disable("github.com/pingcap/tidb/pkg/ddl/mockPanicInRunDDLJob")
+			dom.DDL().SetHook(origHook)
+		})
+
+		tk.MustExec("DROP TABLE IF EXISTS multi_rollback_limit_probe")
+		tk.MustExec("CREATE TABLE multi_rollback_limit_probe(a INT)")
+		tk.MustExec("INSERT INTO multi_rollback_limit_probe VALUES (1), (2)")
+
+		err := tk.ExecToErr("ALTER TABLE multi_rollback_limit_probe ADD COLUMN c INT, ADD INDEX idx(a)")
+		require.Error(t, err)
+		require.ErrorContains(t, err, "panic in handling DDL logic and error count beyond the limitation 2, cancelled")
+
+		mu.Lock()
+		gotJobID := jobID
+		gotPanicTimes := append([]time.Time(nil), panicTimes...)
+		mu.Unlock()
+		// Cancel-to-rollback sets parent ErrorCount=1; 1st rollback panic increments to 2 (sleeps retryWait),
+		// 2nd rollback panic increments to 3 (> 2) and terminates cleanly.
+		require.Len(t, gotPanicTimes, 2)
+		require.GreaterOrEqual(t, gotPanicTimes[1].Sub(gotPanicTimes[0]), retryWait)
+
+		historyJob, histErr := ddl.GetHistoryJobByID(tk.Session(), gotJobID)
+		require.NoError(t, histErr)
+		require.NotNil(t, historyJob)
+		require.Equal(t, model.JobStateCancelled, historyJob.State)
+		require.Equal(t, int64(3), historyJob.ErrorCount)
+	})
 }

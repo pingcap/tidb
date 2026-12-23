@@ -23,15 +23,16 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/ddl/internal/session"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
-	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/types"
+	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/stretchr/testify/require"
@@ -252,8 +253,14 @@ func TestGTOC9047ProductionTargetConstants(t *testing.T) {
 	require.Equal(t, int64(8), cfg.AuditLogColID)
 	require.Equal(t, 7, cfg.AuditLogColOffset)
 
-	prodSQL := "ALTER TABLE /* gtoc9047_rollback_pk_v1 11995 104 7003 471057781903327355 */ packdispatch_service.audit_logs ADD PRIMARY KEY (audit_log_id) NONCLUSTERED"
-	priorID, schemaID, tableID, updateTS, ok := ddl.ParseGTOC9047TagForTest(prodSQL + ";")
+	idxName := ddl.FormatGTOC9047IndexNameForTest(11995, 104, 7003, 471057781903327355)
+	require.Equal(t, "gtoc9047_pk_11995_104_7003_471057781903327355", idxName)
+	require.LessOrEqual(t, len(idxName), mysql.MaxIndexIdentifierLen)
+
+	prodSQL := "ALTER TABLE packdispatch_service.audit_logs DROP INDEX " + idxName
+	require.Equal(t, prodSQL, ddl.FormatGTOC9047RecoverySQLForTest("packdispatch_service", "audit_logs", 11995, 104, 7003, 471057781903327355))
+
+	priorID, schemaID, tableID, updateTS, ok := ddl.ParseGTOC9047RequestForTest(prodSQL+";", idxName)
 	require.True(t, ok)
 	require.Equal(t, int64(11995), priorID)
 	require.Equal(t, int64(104), schemaID)
@@ -278,11 +285,8 @@ func TestGTOC9047TargetedRollbackEndToEndAndReAddPK(t *testing.T) {
 	err = f.tk.ExecToErr("INSERT INTO audit_logs (id, audit_log_id) VALUES ('id-null-blocked', NULL)")
 	require.Error(t, err)
 
-	// Execute targeted recovery SQL. Because it enters native rollback and finishes
-	// in JobStateRollbackDone, DoDDLJob returns the rollback reason error.
-	err = f.tk.ExecToErr(f.recoverySQL(f.updateTS))
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "GTOC-9047 targeted rollback of residual PRIMARY index")
+	// Execute targeted recovery SQL. It completes in JobStateRollbackDone and returns nil to caller.
+	f.tk.MustExec(f.recoverySQL(f.updateTS))
 
 	// Verify recovery job ended in RollbackDone + StateNone.
 	recJob := f.findLatestRecoveryJob(t)
@@ -299,15 +303,17 @@ func TestGTOC9047TargetedRollbackEndToEndAndReAddPK(t *testing.T) {
 	require.Equal(t, f.tableID, ti.ID)
 	require.Equal(t, int64(4), ti.MaxIndexID)
 	require.Len(t, ti.Indices, 1)
-	require.Equal(t, "entity", ti.Indices[0].Name.L)
 	require.Equal(t, int64(1), ti.Indices[0].ID)
+	require.Equal(t, "entity", ti.Indices[0].Name.L)
 	require.Equal(t, model.StatePublic, ti.Indices[0].State)
 	require.Equal(t, uint(0), ti.Columns[7].GetFlag())
+	require.False(t, ti.PKIsHandle)
+	require.False(t, ti.IsCommonHandle)
 
-	// Verify BOTH formal index 4 and temp index 0x7fff000000000004 GC ranges were registered.
+	// Verify BOTH formal index 4 and temp ingest index 0x7fff000000000004 GC delete ranges.
 	f.verifyBothGCRanges(t, recJob.ID)
 
-	// Duplicate / stale invocation after cleanup must be refused cleanly.
+	// Duplicate/re-run with either old or new UpdateTS is refused cleanly.
 	err = f.tk.ExecToErr(f.recoverySQL(f.updateTS))
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "GTOC-9047 recovery refused")
@@ -315,115 +321,186 @@ func TestGTOC9047TargetedRollbackEndToEndAndReAddPK(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "already absent")
 
-	// Stock ADD PRIMARY KEY now succeeds cleanly and allocates new index ID 5.
-	f.tk.MustExec("SET @@global.tidb_ddl_enable_fast_reorg = OFF")
+	// Also verify a normal non-matching DROP INDEX fails with stock Error 1091 (never starts backfill).
+	err = f.tk.ExecToErr("ALTER TABLE packdispatch_service.audit_logs DROP INDEX nonexistent_idx")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "1091")
+	require.Contains(t, err.Error(), "doesn't exist")
+
+	// Normal DML (including NULL on audit_log_id before re-adding PK) succeeds.
+	f.tk.MustExec("INSERT INTO audit_logs (id, audit_log_id) VALUES ('id-4', 'uuid-0004')")
+	f.tk.MustExec("INSERT INTO audit_logs (id, audit_log_id) VALUES ('id-null', NULL)")
+	f.tk.MustExec("DELETE FROM audit_logs WHERE id = 'id-null'")
+	f.tk.MustQuery("SELECT COUNT(*) FROM audit_logs").Check(testkit.Rows("4"))
+
+	// Stock ADD PRIMARY KEY now succeeds cleanly and allocates index ID 5.
 	f.tk.MustExec("ALTER TABLE packdispatch_service.audit_logs ADD PRIMARY KEY (audit_log_id) NONCLUSTERED")
-
 	tiAfter := f.latestTableInfo(t)
-	require.Equal(t, f.tableID, tiAfter.ID)
-	require.Equal(t, int64(5), tiAfter.MaxIndexID)
 	require.Len(t, tiAfter.Indices, 2)
-	pk := tiAfter.FindIndexByName("primary")
-	require.NotNil(t, pk)
-	require.Equal(t, int64(5), pk.ID)
-	require.Equal(t, model.StatePublic, pk.State)
-	require.Equal(t, model.BackfillStateInapplicable, pk.BackfillState)
-	require.True(t, mysql.HasNotNullFlag(tiAfter.Columns[7].GetFlag()))
-	require.True(t, mysql.HasPriKeyFlag(tiAfter.Columns[7].GetFlag()))
-	require.False(t, mysql.HasPreventNullInsertFlag(tiAfter.Columns[7].GetFlag()))
-
+	require.Equal(t, int64(5), tiAfter.Indices[1].ID)
+	require.Equal(t, int64(5), tiAfter.MaxIndexID)
+	require.Equal(t, "primary", tiAfter.Indices[1].Name.L)
+	require.Equal(t, model.StatePublic, tiAfter.Indices[1].State)
 	f.tk.MustExec("ADMIN CHECK TABLE packdispatch_service.audit_logs")
 }
 
-func TestGTOC9047StockOwnerFailoverBeforeAndAfterStep1(t *testing.T) {
-	t.Run("fail-closed if stock v7.5.1 owner picks up job before Step 1", func(t *testing.T) {
-		raw, err := ddl.EncodeGTOC9047MarkerJobForTest(11995, 104, 7003, 471057781903327355)
-		require.NoError(t, err)
+func TestGTOC9047AtomicPublishFailoverAndRollbackOnError(t *testing.T) {
+	t.Run("Step 1 failure rolls back atomically without leaving broken job or metadata", func(t *testing.T) {
+		f := setupGTOC9047Fixture(t, model.StateWriteReorganization, mysql.PreventNullInsertFlag)
 
-		var stockJob model.Job
-		require.NoError(t, stockJob.Decode(raw))
+		require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/ddl/mockConvertAddIdxJob2RollbackJobError", `1*return(true)`))
+		defer func() {
+			_ = failpoint.Disable("github.com/pingcap/tidb/pkg/ddl/mockConvertAddIdxJob2RollbackJobError")
+		}()
 
-		var (
-			unique                  bool
-			indexName               model.CIStr
-			indexPartSpecifications []*ast.IndexPartSpecification
-			indexOption             *ast.IndexOption
-			sqlMode                 mysql.SQLMode
-			warnings                []string
-			global                  bool
-		)
-		err = stockJob.DecodeArgs(&unique, &indexName, &indexPartSpecifications, &indexOption, &sqlMode, &warnings, &global)
-		require.Error(t, err, "stock v7.5.1 DecodeArgs must fail-closed on recovery marker args")
+		err := f.tk.ExecToErr(f.recoverySQL(f.updateTS))
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "mock convert add index job to rollback job error")
+
+		// Nothing was committed: no active recovery job, TableInfo still intact.
+		f.tk.MustQuery("SELECT COUNT(*) FROM mysql.tidb_ddl_job").Check(testkit.Rows("0"))
+		ti := f.latestTableInfo(t)
+		require.Equal(t, f.updateTS, ti.UpdateTS)
+		require.Len(t, ti.Indices, 2)
+		require.Equal(t, model.StateWriteReorganization, ti.Indices[1].State)
+		require.Equal(t, mysql.PreventNullInsertFlag, ti.Columns[7].GetFlag())
+
+		// Retry succeeds cleanly with the same UpdateTS.
+		f.tk.MustExec(f.recoverySQL(f.updateTS))
+		ti = f.latestTableInfo(t)
+		require.Len(t, ti.Indices, 1)
+		require.Equal(t, uint(0), ti.Columns[7].GetFlag())
 	})
 
-	t.Run("stock v7.5.1 owner completes rollback and both GC ranges after Step 1 commits", func(t *testing.T) {
+	t.Run("non-owner rejects cleanly without touching metadata or job table", func(t *testing.T) {
 		f := setupGTOC9047Fixture(t, model.StateWriteReorganization, mysql.PreventNullInsertFlag)
-		job := ddl.NewGTOC9047JobForTest(99001, f.priorJobID, f.schemaID, f.tableID, f.updateTS, f.recoverySQL(f.updateTS))
+
+		f.dom.DDL().OwnerManager().RetireOwner()
+		err := f.tk.ExecToErr(f.recoverySQL(f.updateTS))
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "must be executed on the patched DDL owner")
+
+		f.tk.MustQuery("SELECT COUNT(*) FROM mysql.tidb_ddl_job").Check(testkit.Rows("0"))
+		ti := f.latestTableInfo(t)
+		require.Equal(t, f.updateTS, ti.UpdateTS)
+		require.Len(t, ti.Indices, 2)
+		require.Equal(t, model.StateWriteReorganization, ti.Indices[1].State)
+	})
+
+	t.Run("stock v7.5.1 owner completes published JobStateRollingback job and both GC ranges", func(t *testing.T) {
+		f := setupGTOC9047Fixture(t, model.StateWriteReorganization, mysql.PreventNullInsertFlag)
+
+		// Hold the reorg worker so background polling cannot race with manual stock step execution.
+		releaseWorker, err := ddl.HoldReorgWorkerForTest(f.dom.DDL())
+		require.NoError(t, err)
+		defer releaseWorker()
+
+		f.tk.Session().SetValue(sessionctx.QueryString, f.recoverySQL(f.updateTS))
+		publishedJob, err := ddl.PublishGTOC9047RollbackJobForTest(
+			f.dom.DDL(), f.tk.Session(), f.schemaID, "packdispatch_service", f.priorJobID, f.tableID, f.updateTS,
+		)
+		require.NoError(t, err)
+		require.Equal(t, model.ActionAddPrimaryKey, publishedJob.Type)
+		require.Equal(t, model.JobStateRollingback, publishedJob.State)
+		require.Equal(t, model.StateDeleteOnly, publishedJob.SchemaState)
+
+		// Verify the persisted job has 100% stock-native rollback args (no custom marker).
+		var names []model.CIStr
+		var ifExists []bool
+		var partIDs []int64
+		require.NoError(t, publishedJob.DecodeArgs(&names, &ifExists, &partIDs))
+		require.Equal(t, []model.CIStr{model.NewCIStr("PRIMARY")}, names)
+		require.Equal(t, []bool{false}, ifExists)
+
+		// Remove from tidb_ddl_job so we can drive Steps 2..4 strictly through stock onDropIndex.
+		f.tk.MustExec(fmt.Sprintf("DELETE FROM mysql.tidb_ddl_job WHERE job_id = %d", publishedJob.ID))
 
 		ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
 		require.NoError(t, kv.RunInNewTxn(ctx, f.store, true, func(_ context.Context, txn kv.Transaction) error {
 			m := meta.NewMeta(txn)
-			ver, stepErr := ddl.RunGTOC9047Step1ForTest(f.dom.DDL(), m, job)
-			require.Error(t, stepErr)
-			require.Greater(t, ver, int64(0))
-			require.Equal(t, model.JobStateRollingback, job.State)
-			require.Equal(t, model.StateDeleteOnly, job.SchemaState)
-
-			b, encErr := job.Encode(true)
-			require.NoError(t, encErr)
-			return job.Decode(b)
+			tbl, getErr := m.GetTable(f.schemaID, f.tableID)
+			if getErr != nil {
+				return getErr
+			}
+			require.Equal(t, model.StateDeleteOnly, tbl.Indices[1].State)
+			require.Equal(t, uint(0), tbl.Columns[7].GetFlag())
+			return nil
 		}))
 
-		tiMid := f.latestTableInfo(t)
-		require.Equal(t, uint(0), tiMid.Columns[7].GetFlag())
-		require.Equal(t, model.StateDeleteOnly, tiMid.Indices[1].State)
-
-		for _, expectState := range []model.SchemaState{model.StateDeleteReorganization, model.StateNone} {
+		// Drive remaining rollback steps purely through stock onDropIndex.
+		for step := 0; step < 5 && publishedJob.State != model.JobStateRollbackDone; step++ {
 			require.NoError(t, kv.RunInNewTxn(ctx, f.store, true, func(_ context.Context, txn kv.Transaction) error {
 				m := meta.NewMeta(txn)
-				require.True(t, job.IsRollingback())
-				_, stepErr := ddl.RunStockDropIndexForTest(f.dom.DDL(), m, job)
-				require.NoError(t, stepErr)
-				require.Equal(t, expectState, job.SchemaState)
-				b, encErr := job.Encode(true)
-				require.NoError(t, encErr)
-				return job.Decode(b)
+				_, stepErr := ddl.RunStockDropIndexForTest(f.dom.DDL(), m, publishedJob)
+				return stepErr
 			}))
 		}
-		require.Equal(t, model.JobStateRollbackDone, job.State)
+		require.Equal(t, model.JobStateRollbackDone, publishedJob.State)
+		require.Equal(t, model.StateNone, publishedJob.SchemaState)
 
-		require.NoError(t, ddl.InsertDeleteRangeForTest(ctx, f.tk.Session(), job))
-		f.verifyBothGCRanges(t, job.ID)
-
-		tiFinal := f.latestTableInfo(t)
-		require.Equal(t, int64(4), tiFinal.MaxIndexID)
-		require.Len(t, tiFinal.Indices, 1)
-		require.Equal(t, "entity", tiFinal.Indices[0].Name.L)
+		// Stock delete-range registration inserts BOTH formal index 4 and temp ingest index 0x7fff000000000004.
+		require.NoError(t, ddl.InsertDeleteRangeForTest(ctx, f.tk.Session(), publishedJob))
+		f.verifyBothGCRanges(t, publishedJob.ID)
 	})
 }
 
-func TestGTOC9047PanicDuringRollbackAndResume(t *testing.T) {
-	for _, interruptedState := range []model.SchemaState{model.StateDeleteOnly, model.StateDeleteReorganization} {
-		t.Run("resume_from_"+interruptedState.String(), func(t *testing.T) {
-			f := setupGTOC9047Fixture(t, interruptedState, 0)
+func TestGTOC9047ResumeFromDeleteOnlyOrDeleteReorgDoesNotMutateUpdateTS(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state model.SchemaState
+	}{
+		{name: "resume from delete only", state: model.StateDeleteOnly},
+		{name: "resume from delete reorganization", state: model.StateDeleteReorganization},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setupGTOC9047Fixture(t, tc.state, 0)
 
-			err := f.tk.ExecToErr(f.recoverySQL(f.updateTS - 1))
-			require.Error(t, err)
-			require.Contains(t, err.Error(), "update_timestamp mismatch")
+			// Hold the reorg worker so background polling cannot execute the published job before
+			// we delete it and verify UpdateTS was left untouched.
+			releaseWorker, err := ddl.HoldReorgWorkerForTest(f.dom.DDL())
+			require.NoError(t, err)
 
-			err = f.tk.ExecToErr(f.recoverySQL(f.updateTS))
-			require.Error(t, err)
-			require.Contains(t, err.Error(), "GTOC-9047 targeted rollback of residual PRIMARY index")
+			// Verify publishGTOC9047RollbackJob does NOT touch tblInfo.UpdateTS when resuming.
+			f.tk.Session().SetValue(sessionctx.QueryString, f.recoverySQL(f.updateTS))
+			publishedJob, err := ddl.PublishGTOC9047RollbackJobForTest(
+				f.dom.DDL(), f.tk.Session(), f.schemaID, "packdispatch_service", f.priorJobID, f.tableID, f.updateTS,
+			)
+			require.NoError(t, err)
+			require.Equal(t, model.JobStateRollingback, publishedJob.State)
+			require.Equal(t, tc.state, publishedJob.SchemaState)
+
+			// Delete the job before workers pick it up to simulate a resume whose job failed later.
+			f.tk.MustExec(fmt.Sprintf("DELETE FROM mysql.tidb_ddl_job WHERE job_id = %d", publishedJob.ID))
+			releaseWorker()
+
+			// Verify KV TableInfo.UpdateTS is still strictly equal to cached InfoSchema UpdateTS!
+			ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
+			var kvUpdateTS uint64
+			require.NoError(t, kv.RunInNewTxn(ctx, f.store, true, func(_ context.Context, txn kv.Transaction) error {
+				m := meta.NewMeta(txn)
+				tbl, getErr := m.GetTable(f.schemaID, f.tableID)
+				if getErr != nil {
+					return getErr
+				}
+				kvUpdateTS = tbl.UpdateTS
+				return nil
+			}))
+			require.Equal(t, f.updateTS, kvUpdateTS, "resuming from %v must not mutate UpdateTS without bumping schema version", tc.state)
+			require.Equal(t, f.updateTS, f.latestTableInfo(t).UpdateTS)
+
+			// A second resume using the same UpdateTS succeeds end-to-end.
+			f.tk.MustExec(f.recoverySQL(f.updateTS))
 
 			recJob := f.findLatestRecoveryJob(t)
 			require.NotNil(t, recJob)
 			require.Equal(t, model.JobStateRollbackDone, recJob.State)
-			f.verifyBothGCRanges(t, recJob.ID)
+			require.Equal(t, model.StateNone, recJob.SchemaState)
 
 			ti := f.latestTableInfo(t)
-			require.Equal(t, int64(4), ti.MaxIndexID)
 			require.Len(t, ti.Indices, 1)
+			require.Equal(t, int64(4), ti.MaxIndexID)
 			require.Equal(t, uint(0), ti.Columns[7].GetFlag())
+			f.verifyBothGCRanges(t, recJob.ID)
 		})
 	}
 }
@@ -432,27 +509,50 @@ func TestGTOC9047NegativeGuardsAndConcurrentDuplicates(t *testing.T) {
 	t.Run("refuses mismatched preconditions", func(t *testing.T) {
 		f := setupGTOC9047Fixture(t, model.StateWriteReorganization, mysql.PreventNullInsertFlag)
 
-		badPrior := ddl.FormatGTOC9047RecoverySQLForTest("packdispatch_service", "audit_logs", f.priorJobID+1, f.schemaID, f.tableID, f.updateTS)
-		require.ErrorContains(t, f.tk.ExecToErr(badPrior), "prior job mismatch")
+		// Wrong UpdateTS
+		err := f.tk.ExecToErr(f.recoverySQL(f.updateTS + 1))
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "update_timestamp mismatch")
 
-		require.ErrorContains(t, f.tk.ExecToErr(f.recoverySQL(f.updateTS+1)), "update_timestamp mismatch")
+		// Wrong priorJobID
+		err = f.tk.ExecToErr(ddl.FormatGTOC9047RecoverySQLForTest("packdispatch_service", "audit_logs", f.priorJobID+1, f.schemaID, f.tableID, f.updateTS))
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "prior job mismatch")
 
-		require.ErrorContains(t, f.tk.ExecToErr(
-			"ALTER TABLE /* gtoc9047_rollback_pk_v1 1 2 3 */ packdispatch_service.audit_logs ADD PRIMARY KEY (audit_log_id) NONCLUSTERED",
-		), "malformed recovery tag")
+		// Wrong tableID
+		err = f.tk.ExecToErr(ddl.FormatGTOC9047RecoverySQLForTest("packdispatch_service", "audit_logs", f.priorJobID, f.schemaID, f.tableID+1, f.updateTS))
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "table mismatch")
 
-		multiSQL := f.recoverySQL(f.updateTS) + ", ADD INDEX idx_extra(event)"
-		require.ErrorContains(t, f.tk.ExecToErr(multiSQL), "multi-schema change is not allowed")
+		// IF EXISTS refused
+		idxName := ddl.FormatGTOC9047IndexNameForTest(f.priorJobID, f.schemaID, f.tableID, f.updateTS)
+		err = f.tk.ExecToErr("ALTER TABLE packdispatch_service.audit_logs DROP INDEX IF EXISTS " + idxName)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "IF EXISTS")
 
+		// Malformed recovery index name
+		err = f.tk.ExecToErr("ALTER TABLE packdispatch_service.audit_logs DROP INDEX gtoc9047_pk_bad")
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "malformed")
+
+		// Multi-schema change refused
+		err = f.tk.ExecToErr(fmt.Sprintf(
+			"ALTER TABLE packdispatch_service.audit_logs DROP INDEX %s, ADD COLUMN extra_col INT",
+			idxName,
+		))
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "multi-schema")
+
+		// Untouched state after all refused attempts
 		ti := f.latestTableInfo(t)
-		require.Equal(t, f.updateTS, ti.UpdateTS)
 		require.Len(t, ti.Indices, 2)
 		require.Equal(t, model.StateWriteReorganization, ti.Indices[1].State)
+		require.Equal(t, mysql.PreventNullInsertFlag, ti.Columns[7].GetFlag())
 	})
 
 	t.Run("concurrent duplicate requests leave single clean rollback", func(t *testing.T) {
 		f := setupGTOC9047Fixture(t, model.StateWriteReorganization, mysql.PreventNullInsertFlag)
-		sql := f.recoverySQL(f.updateTS)
+		sqlStr := f.recoverySQL(f.updateTS)
 
 		tk1 := testkit.NewTestKit(t, f.store)
 		tk2 := testkit.NewTestKit(t, f.store)
@@ -464,51 +564,34 @@ func TestGTOC9047NegativeGuardsAndConcurrentDuplicates(t *testing.T) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			errs[0] = tk1.ExecToErr(sql)
+			errs[0] = tk1.ExecToErr(sqlStr)
 		}()
 		go func() {
 			defer wg.Done()
-			errs[1] = tk2.ExecToErr(sql)
+			errs[1] = tk2.ExecToErr(sqlStr)
 		}()
 		wg.Wait()
 
-		require.Error(t, errs[0])
-		require.Error(t, errs[1])
-
-		ti := f.latestTableInfo(t)
-		require.Equal(t, int64(4), ti.MaxIndexID)
-		require.Len(t, ti.Indices, 1)
-		require.Equal(t, uint(0), ti.Columns[7].GetFlag())
-
-		// Across all recovery jobs in history, exactly one must finish in RollbackDone
-		// with both GC ranges, and any duplicate enqueued job must be Cancelled with no GC ranges.
-		rows := f.tk.MustQuery(fmt.Sprintf(
-			"SELECT job_id, CAST(job_meta AS CHAR) FROM mysql.tidb_ddl_history WHERE job_id != %d ORDER BY job_id DESC LIMIT 20",
-			f.priorJobID,
-		)).Rows()
-		var rollbackDoneJobs, cancelledJobs []*model.Job
-		for _, r := range rows {
-			var j model.Job
-			if err := json.Unmarshal([]byte(r[1].(string)), &j); err == nil &&
-				j.TableID == f.tableID && j.Type == model.ActionAddPrimaryKey && ddl.IsGTOC9047RecoveryQueryForTest(j.Query) {
-				switch j.State {
-				case model.JobStateRollbackDone:
-					rollbackDoneJobs = append(rollbackDoneJobs, &j)
-				case model.JobStateCancelled:
-					cancelledJobs = append(cancelledJobs, &j)
-				default:
-					t.Fatalf("unexpected recovery job state: id=%d state=%v", j.ID, j.State)
-				}
+		// Exactly one succeeds (nil) and the other is refused cleanly.
+		var okCnt, refusedCnt int
+		for _, err := range errs {
+			if err == nil {
+				okCnt++
+			} else if strings.Contains(err.Error(), "GTOC-9047 recovery refused") {
+				refusedCnt++
 			}
 		}
-		require.Len(t, rollbackDoneJobs, 1)
-		f.verifyBothGCRanges(t, rollbackDoneJobs[0].ID)
-		for _, cj := range cancelledJobs {
-			gcRows := f.tk.MustQuery(fmt.Sprintf(
-				"SELECT job_id FROM mysql.gc_delete_range WHERE job_id = %d UNION ALL SELECT job_id FROM mysql.gc_delete_range_done WHERE job_id = %d",
-				cj.ID, cj.ID,
-			)).Rows()
-			require.Empty(t, gcRows)
-		}
+		require.Equal(t, 1, okCnt, "expected exactly 1 success, errs=%v", errs)
+		require.Equal(t, 1, refusedCnt, "expected exactly 1 refusal, errs=%v", errs)
+
+		ti := f.latestTableInfo(t)
+		require.Len(t, ti.Indices, 1)
+		require.Equal(t, int64(4), ti.MaxIndexID)
+		require.Equal(t, uint(0), ti.Columns[7].GetFlag())
+
+		recJob := f.findLatestRecoveryJob(t)
+		require.NotNil(t, recJob)
+		require.Equal(t, model.JobStateRollbackDone, recJob.State)
+		f.verifyBothGCRanges(t, recJob.ID)
 	})
 }

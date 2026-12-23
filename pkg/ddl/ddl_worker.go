@@ -815,8 +815,7 @@ func (w *worker) HandleDDLJobTable(d *ddlCtx, job *model.Job) (retVer int64, ret
 
 	// If running job meets error, we will save this error in job Error
 	// and retry later if the job is not cancelled.
-	entrySchemaState := job.SchemaState
-	entryRawArgs := job.RawArgs
+	entryJobBytes, encodeErr := job.Encode(false)
 	schemaVer, panicked, runJobErr = w.runDDLJobWithPanic(d, t, job)
 
 	d.mu.RLock()
@@ -832,12 +831,25 @@ func (w *worker) HandleDDLJobTable(d *ddlCtx, job *model.Job) (retVer int64, ret
 
 	if panicked {
 		// Discard any partial uncommitted KV writes and in-memory job mutations
-		// made before the panic while preserving State/ErrorCount/Error set by countForPanic.
+		// (including multi-schema sub-job mutations) made before the panic while
+		// preserving State/ErrorCount/Error/RealStartTS updated during recovery.
 		w.sess.Reset()
 		schemaVer = 0
-		job.SchemaState = entrySchemaState
-		job.RawArgs = entryRawArgs
-		job.Args = nil
+		if encodeErr == nil {
+			var restored model.Job
+			if decErr := restored.Decode(entryJobBytes); decErr == nil {
+				job.SchemaState = restored.SchemaState
+				job.RawArgs = restored.RawArgs
+				job.Args = nil
+				job.CtxVars = nil
+				job.MultiSchemaInfo = restored.MultiSchemaInfo
+				job.BinlogInfo = restored.BinlogInfo
+				job.SnapshotVer = restored.SnapshotVer
+				job.RowCount = restored.RowCount
+				job.Warning = restored.Warning
+				job.ReorgMeta = restored.ReorgMeta
+			}
+		}
 	} else if runJobErr != nil && !job.IsRollingback() && !job.IsRollbackDone() {
 		// If the running job meets an error
 		// and the job state is rolling back, it means that we have already handled this error.
@@ -1019,10 +1031,11 @@ func (w *worker) processJobPausingRequest(d *ddlCtx, job *model.Job) (isRunnable
 	return true, nil
 }
 
-// runDDLJob runs a DDL job. It returns the current schema version in this transaction and the error.
+// runDDLJob runs a nested DDL sub-job (called from multi-schema change).
+// Panics are intentionally not recovered here so the enclosing runDDLJobWithPanic
+// records the panic on the parent job, resets uncommitted writes, and paces retries.
 func (w *worker) runDDLJob(d *ddlCtx, t *meta.Meta, job *model.Job) (ver int64, err error) {
-	ver, _, err = w.runDDLJobWithPanic(d, t, job)
-	return ver, err
+	return w.runDDLJobCore(d, t, job)
 }
 
 func (w *worker) runDDLJobWithPanic(d *ddlCtx, t *meta.Meta, job *model.Job) (ver int64, panicked bool, err error) {
@@ -1032,7 +1045,11 @@ func (w *worker) runDDLJobWithPanic(d *ddlCtx, t *meta.Meta, job *model.Job) (ve
 			panicked = true
 			w.countForPanic(job, entryState)
 		}, false)
+	ver, err = w.runDDLJobCore(d, t, job)
+	return ver, false, err
+}
 
+func (w *worker) runDDLJobCore(d *ddlCtx, t *meta.Meta, job *model.Job) (ver int64, err error) {
 	// Mock for run ddl job panic.
 	failpoint.Inject("mockPanicInRunDDLJob", func(val failpoint.Value) {})
 
@@ -1048,19 +1065,18 @@ func (w *worker) runDDLJobWithPanic(d *ddlCtx, t *meta.Meta, job *model.Job) (ve
 	}()
 	if job.IsFinished() {
 		w.jobLogger(job).Debug("finish DDL job", zap.String("category", "ddl"), zap.String("job", job.String()))
-		return ver, false, err
+		return ver, err
 	}
 
 	// The cause of this job state is that the job is cancelled by client.
 	if job.IsCancelling() {
 		w.jobLogger(job).Debug("cancel DDL job", zap.String("job", job.String()))
-		ver, err = convertJob2RollbackJob(w, d, t, job)
-		return ver, false, err
+		return convertJob2RollbackJob(w, d, t, job)
 	}
 
 	isRunnable, err := w.processJobPausingRequest(d, job)
 	if !isRunnable {
-		return ver, false, err
+		return ver, err
 	}
 
 	// It would be better to do the positive check, but no idea to list all valid states here now.
@@ -1207,7 +1223,7 @@ func (w *worker) runDDLJobWithPanic(d *ddlCtx, t *meta.Meta, job *model.Job) (ve
 	if err != nil {
 		err = w.countForError(err, job)
 	}
-	return ver, false, err
+	return ver, err
 }
 
 func loadDDLVars(w *worker) error {
