@@ -1827,8 +1827,8 @@ struct G {
     deferred: AtomicBool,
     /// How long the goroutine's runs take, a moving average in nanoseconds
     /// (each run weighs a quarter); zero until it has run. Below
-    /// [`SHORT_RUN_NS`] a wake from another thread puts it in the short
-    /// lane ([`LocalSched::push_woken`]).
+    /// [`SHORT_RUN_NS`] a wake by an answer puts it in the short lane
+    /// ([`LocalSched::push_woken`]).
     run_avg_ns: AtomicU32,
     /// [`nanotime`] when the goroutine last became runnable, and how
     /// ([`crate::sched_latency::Kind`]); zero unless sched latencies are
@@ -2087,8 +2087,8 @@ struct LocalSched {
     /// Go `runnext`: the goroutine the running one woke runs next (a
     /// channel hand-off stays on a hot cache and skips the queue).
     runnext: UnsafeCell<Option<Arc<G>>>,
-    /// Short goroutines ([`SHORT_RUN_NS`]) woken from other threads, ahead
-    /// of the ordinary class ([`Self::push_woken`]).
+    /// Short goroutines ([`SHORT_RUN_NS`]) an answer woke, ahead of the
+    /// ordinary class ([`Self::push_woken`]).
     short: UnsafeCell<VecDeque<Arc<G>>>,
     /// Short-lane picks in a row ([`SHORT_BUDGET`]).
     short_streak: Cell<u32>,
@@ -2147,12 +2147,13 @@ impl LocalSched {
         unsafe { &mut *self.short.get() }
     }
 
-    /// A goroutine woken from another thread (an answer it waited for). A
-    /// short one of the ordinary class ([`SHORT_RUN_NS`]) joins the short
-    /// lane: under load its wake would otherwise wait behind every runnable
-    /// statement on the worker (0.5 ms at the median, 2 ms at p90, at 256
-    /// sysbench threads) for a run of a few microseconds, and a request
-    /// crosses several such hand-offs. Shortest first: the long ones lose a
+    /// A goroutine woken by another thread, by this worker's transport or by
+    /// a timer (an answer it waited for), not by a goroutine. A short one of
+    /// the ordinary class ([`SHORT_RUN_NS`]) joins the short lane: under
+    /// load its wake would otherwise wait behind every runnable statement on
+    /// the worker (0.5 ms at the median, 2 ms at p90, at 256 sysbench
+    /// threads) for a run of a few microseconds, and a request crosses
+    /// several such hand-offs. Shortest first: the long ones lose a
     /// few microseconds each.
     fn push_woken(&self, g: Arc<G>) {
         if g.priority.load(Ordering::Relaxed) == Priority::Normal as u8
@@ -2164,8 +2165,8 @@ impl LocalSched {
         }
     }
 
-    /// A goroutine woken by another runs next. Wakes from the poller
-    /// or a timer join the ordinary queue.
+    /// A goroutine woken by another runs next; one woken by the transport or
+    /// a timer queues as [`Self::push_woken`] says.
     fn ready(&self, g: Arc<G>) {
         if self.polling.get() {
             // SAFETY: owner-only; a leaf access.
@@ -2173,7 +2174,7 @@ impl LocalSched {
                 self.push(previous);
             }
         } else {
-            self.push(g);
+            self.push_woken(g);
         }
     }
 
@@ -3725,6 +3726,78 @@ mod tests {
         }
         short.join().unwrap();
         assert!(at - before <= 2, "the short goroutine waited for {} long runs", at - before);
+    }
+
+    /// The same for an answer that arrives on the goroutine's own worker (its
+    /// connections are read there): the transport's wake, not a goroutine's.
+    #[test]
+    fn a_short_goroutine_woken_by_its_workers_transport_runs_before_the_long_ones() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        // Nothing moves to another worker. (Process-wide: nextest runs it
+        // alone.)
+        STEAL_AFTER.store(u64::MAX, Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let stop = Arc::new(AtomicBool::new(false));
+        let long_runs = Arc::new(AtomicUsize::new(0));
+        let owner = spawn(STACK, || WORKER.with(|worker| Arc::clone(&worker.get().unwrap().shared)))
+            .unwrap()
+            .join()
+            .unwrap();
+        // The transport task passes each answer on, noting when it did.
+        let (answer, mut answers) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (send, mut receive) = tokio::sync::mpsc::unbounded_channel::<usize>();
+        let runs = Arc::clone(&long_runs);
+        spawn_on(Arc::clone(&owner), STACK, move || {
+            spawn_io(async move {
+                while answers.recv().await.is_some() {
+                    let _ = send.send(runs.load(Ordering::SeqCst));
+                }
+            });
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        let (seen, observed) = std::sync::mpsc::channel::<usize>();
+        let runs = Arc::clone(&long_runs);
+        let short = spawn_on(Arc::clone(&owner), STACK, move || {
+            while let Some(answered) = block_on(receive.recv()) {
+                seen.send(runs.load(Ordering::SeqCst) - answered).unwrap();
+            }
+        })
+        .unwrap();
+        for _ in 0..8 {
+            answer.send(()).unwrap();
+            observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        // Six long goroutines taking turns on the same worker, 2 ms a run.
+        let busy: Vec<_> = (0..6)
+            .map(|_| {
+                let (stop, long_runs) = (Arc::clone(&stop), Arc::clone(&long_runs));
+                spawn_on(Arc::clone(&owner), STACK, move || {
+                    while !stop.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+                        let run = std::time::Instant::now();
+                        while run.elapsed() < Duration::from_millis(2) {
+                            std::hint::spin_loop();
+                        }
+                        long_runs.fetch_add(1, Ordering::SeqCst);
+                        yield_now();
+                    }
+                })
+                .unwrap()
+            })
+            .collect();
+        while long_runs.load(Ordering::SeqCst) < 12 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        answer.send(()).unwrap();
+        let waited = observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        drop(answer);
+        for goroutine in busy {
+            goroutine.join().unwrap();
+        }
+        short.join().unwrap();
+        assert!(waited <= 1, "the short goroutine waited for {waited} long runs");
     }
 
     /// While the workers are saturated, a goroutine's helper starts next on
