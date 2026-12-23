@@ -36,6 +36,12 @@ impl StoredPlan {
     pub fn get<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
         Arc::clone(&self.0).downcast::<T>().ok()
     }
+
+    /// [`Self::get`], lent.
+    #[must_use]
+    pub fn downcast_ref<T: std::any::Any + Send + Sync>(&self) -> Option<&T> {
+        self.0.downcast_ref::<T>()
+    }
 }
 
 impl std::fmt::Debug for StoredPlan {
@@ -300,7 +306,7 @@ impl PartialEq for UsedStatsSource {
 /// plan was built against (a schema change replans). The plan's first
 /// execution builds them, beside the cached plan; later executions share
 /// them instead of rebuilding and copying them per statement.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CachedPlanFacts {
     /// Go `GetPlanDigest`'s normalized plan.
     pub normalized_plan: Arc<str>,
@@ -369,18 +375,12 @@ pub struct ProcessPlanInfo {
     /// (Go `SetProcessInfo` while `currentPlan` is nil).
     pub plan_retained: bool,
 
-    /// Go `StatementContext.GetPlanDigest` normalized text: the select plan with
-    /// constants and statistics removed (empty without a physical select plan).
-    pub normalized_plan: Arc<str>,
-    /// Go `StatementContext.GetPlanDigest` digest: the sha256 of [`Self::normalized_plan`]
-    /// in lowercase hex, empty when there is no normalized plan.
-    pub plan_digest: Arc<str>,
+    /// Go `StatementContext.GetPlanDigest`, `StmtCtx.TableIDs` and
+    /// `IndexNames`: the cached plan's own facts, one handle for them all.
+    /// `None` without a physical plan; read through [`Self::facts`].
+    pub plan_facts: Option<Arc<CachedPlanFacts>>,
     /// Go executor `IsFastPlan` (one optional projection over PointGet/TableDual).
     pub is_fast_plan: bool,
-    /// Go `StmtCtx.TableIDs` (shared with the cached plan's facts).
-    pub table_ids: Arc<[i64]>,
-    /// Go `StmtCtx.IndexNames` (shared with the cached plan's facts).
-    pub index_names: Arc<[String]>,
     /// Go `StmtCtx.IsDDLJobInQueue`: the statement's DDL job is queued and
     /// the session waits for it.
     pub is_ddl_job_in_queue: bool,
@@ -443,14 +443,6 @@ pub struct ProcessPlanInfo {
     pub runaway_rule_kill_action: Option<RunawayRuleKillAction>,
 }
 
-thread_local! {
-    // The empty shared values a default row starts with, one per thread:
-    // `Arc::<str>::default()` (and `<[T]>`) clones one process-wide static,
-    // whose count every core then writes for every statement's rows.
-    static EMPTY_TABLE_IDS: Arc<[i64]> = Arc::from(Vec::new());
-    static EMPTY_INDEX_NAMES: Arc<[String]> = Arc::from(Vec::new());
-}
-
 /// What a statement start evicts from the process row (the plans and
 /// renders of two statements back) and what a finished statement leaves
 /// (its own plan and runtime statistics): held until the connection has
@@ -483,6 +475,13 @@ impl EvictedPlans {
 }
 
 impl ProcessPlanInfo {
+    /// [`Self::plan_facts`], empty for a statement without a physical plan.
+    #[must_use]
+    pub fn facts(&self) -> &CachedPlanFacts {
+        static NONE: std::sync::LazyLock<CachedPlanFacts> = std::sync::LazyLock::new(CachedPlanFacts::default);
+        self.plan_facts.as_deref().unwrap_or(&NONE)
+    }
+
     /// Go `SetProcessInfo` as a statement starts, in place: a statement
     /// that published a plan (or an EXPLAIN marker) becomes the previous
     /// one, a planless one keeps the last valid plan, and everything of the
@@ -501,11 +500,8 @@ impl ProcessPlanInfo {
             in_execute,
             previous_in_execute,
             plan_retained,
-            normalized_plan,
-            plan_digest,
+            plan_facts,
             is_fast_plan,
-            table_ids,
-            index_names,
             is_ddl_job_in_queue,
             stats_info,
             previous_stats_info,
@@ -548,19 +544,8 @@ impl ProcessPlanInfo {
         *redact_plan_values = false;
         *in_execute = false;
         *plan_retained = false;
-        if !normalized_plan.is_empty() {
-            *normalized_plan = tidb_hack::shared::empty_str();
-        }
-        if !plan_digest.is_empty() {
-            *plan_digest = tidb_hack::shared::empty_str();
-        }
+        *plan_facts = None;
         *is_fast_plan = false;
-        if !table_ids.is_empty() {
-            *table_ids = EMPTY_TABLE_IDS.with(Arc::clone);
-        }
-        if !index_names.is_empty() {
-            *index_names = EMPTY_INDEX_NAMES.with(Arc::clone);
-        }
         *is_ddl_job_in_queue = false;
         *max_execution_time = 0;
         *execution_started = None;
@@ -586,11 +571,8 @@ impl Default for ProcessPlanInfo {
             in_execute: Default::default(),
             previous_in_execute: Default::default(),
             plan_retained: Default::default(),
-            normalized_plan: tidb_hack::shared::empty_str(),
-            plan_digest: tidb_hack::shared::empty_str(),
+            plan_facts: Default::default(),
             is_fast_plan: Default::default(),
-            table_ids: EMPTY_TABLE_IDS.with(Arc::clone),
-            index_names: EMPTY_INDEX_NAMES.with(Arc::clone),
             is_ddl_job_in_queue: Default::default(),
             stats_info: Default::default(),
             previous_stats_info: Default::default(),
@@ -660,9 +642,12 @@ mod begin_statement_tests {
         info.plan_explain_rows = Some(Arc::new(vec![vec!["row".to_owned()]]));
         info.stats_info.insert("t".to_owned(), 7);
         info.previous_stats_info.insert("old".to_owned(), 1);
-        info.normalized_plan = "plan".into();
-        info.plan_digest = "digest".into();
-        info.table_ids = Arc::from(vec![5]);
+        info.plan_facts = Some(Arc::new(CachedPlanFacts {
+            normalized_plan: "plan".into(),
+            plan_digest: "digest".into(),
+            table_ids: Arc::from(vec![5]),
+            ..Default::default()
+        }));
         info.execution_started = Some((std::time::Instant::now(), chrono::Utc::now()));
         info.max_execution_time = 9;
 
@@ -678,7 +663,7 @@ mod begin_statement_tests {
         assert!(info.plan_explain_rows.is_none());
         assert_eq!(info.previous_stats_info.get("t"), Some(&7));
         assert!(info.stats_info.is_empty());
-        assert!(info.normalized_plan.is_empty() && info.plan_digest.is_empty() && info.table_ids.is_empty());
+        assert!(*info.facts() == CachedPlanFacts::default());
         assert!(info.execution_started.is_none() && info.max_execution_time == 0);
         assert!(current_watch.upgrade().is_some());
         assert!(older_watch.upgrade().is_some() && own_watch.upgrade().is_some(), "freed before the response");

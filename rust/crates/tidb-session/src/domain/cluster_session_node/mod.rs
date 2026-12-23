@@ -2360,7 +2360,7 @@ impl<'s> ClusterServerSession<'s> {
         // Bind and classify against the catalog and transaction that this
         // execution will use, not the state preceding the statement refresh.
         let params = crate::domain::pipeline_session::prepared_parameters(values);
-        let sql = Arc::clone(statement.sql());
+        let sql = statement.sql();
         let prepared_ast = statement.prepared_ast();
         let snapshot_ts_evaluator = prepared_ast.and_then(crate::PreparedAst::snapshot_ts_evaluator);
         self.session.set_executing_snapshot_ts_evaluator(snapshot_ts_evaluator);
@@ -2414,11 +2414,7 @@ impl<'s> ClusterServerSession<'s> {
             if matches!(template, Stmt::Query(_)) {
                 // Go `executePlanCacheStmt`'s `ContextWithInitializedExecDetails`
                 // with `PlanCacheStmt`'s PREPARE-time NormalizedSQL & SQLDigest.
-                self.session.context_with_initialized_exec_details_with_digest(
-                    &sql,
-                    statement.normalized_sql(),
-                    statement.sql_digest(),
-                );
+                self.session.context_with_initialized_exec_details_with_source(statement.source());
                 self.session.on_stmt_start(template);
                 self.lifecycle().on_provider_stmt_start(template)?;
             } else if is_write {
@@ -2426,12 +2422,10 @@ impl<'s> ClusterServerSession<'s> {
                 // storage attempt. Retain one observation until commit/retry
                 // has completed.
                 self.session
-                    .begin_prepared_routed_statement_observation_with_digest(
-                        &sql,
+                    .begin_prepared_routed_statement_observation_with_source(
+                        statement.source(),
                         template,
                         prepared_ast.map(crate::PreparedAst::shared_statement),
-                        statement.normalized_sql(),
-                        statement.sql_digest(),
                     );
                 // Go `ExecuteStmt`'s `onTxnManagerStmtStartOrRetry`, before
                 // `Compile`'s plan-cache lookup (whose miss warms the

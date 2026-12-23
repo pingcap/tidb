@@ -4239,8 +4239,12 @@ fn point_output(
     memo: &tidb_planner_core_operator_physicalop::ExecMemo,
     schema: &Schema,
     table: &Arc<crate::TableCommon>,
-) -> Result<crate::point_get::PointOutput, DriverError> {
-    Ok(point_get_memo(memo, schema, table)?.output.clone())
+) -> Result<Arc<crate::point_get::PointOutput>, DriverError> {
+    let kept = memo.read(|kept: &PointGetMemo| Arc::ptr_eq(&kept.table, table).then(|| Arc::clone(&kept.output)));
+    if let Some(output) = kept.flatten() {
+        return Ok(output);
+    }
+    Ok(Arc::clone(&compile_point_get_memo(memo, schema, table)?.output))
 }
 
 /// What a point plan's executor derives from the plan and its table, kept
@@ -4248,7 +4252,7 @@ fn point_output(
 /// `PlanCacheStmt.PointGet.Executor`.
 pub(crate) struct PointGetMemo {
     table: Arc<crate::TableCommon>,
-    output: crate::point_get::PointOutput,
+    output: Arc<crate::point_get::PointOutput>,
     /// Go `PsStmt.PointGet.Executor`: the tree a clean execution returned,
     /// taken by the next one.
     executor: std::sync::Mutex<Option<Box<dyn Executor>>>,
@@ -4287,7 +4291,7 @@ fn compile_point_get_memo(
     schema: &Schema,
     table: &Arc<crate::TableCommon>,
 ) -> Result<Arc<PointGetMemo>, DriverError> {
-    let output = crate::point_get::PointOutput::compile(table, table_output_columns(schema, table)?);
+    let output = Arc::new(crate::point_get::PointOutput::compile(table, table_output_columns(schema, table)?));
     let kept = Arc::new(PointGetMemo {
         table: Arc::clone(table),
         output,

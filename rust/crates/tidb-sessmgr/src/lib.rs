@@ -1210,9 +1210,9 @@ impl ProcessRegistry {
                 session_alias: entry.session_alias.clone(),
                 affected_rows: entry.affected_rows,
                 oom_alarm_variables_info: entry.oom_alarm_variables_info,
+                table_ids: plan_info.facts().table_ids.to_vec(),
+                index_names: plan_info.facts().index_names.to_vec(),
                 brief_binary_plan: plan_info.brief_binary_plan,
-                table_ids: plan_info.table_ids.to_vec(),
-                index_names: plan_info.index_names.to_vec(),
                 is_ddl_job_in_queue: plan_info.is_ddl_job_in_queue,
                 stats_info: plan_info.stats_info,
                 max_execution_time: if running {

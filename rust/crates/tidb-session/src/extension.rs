@@ -40,9 +40,9 @@ impl StatementFacts {
         affected_rows: u64,
     ) -> Self {
         Self {
-            original_text: observation.text.to_string(),
-            normalized: observation.normalized.to_string(),
-            digest: observation.digest.clone(),
+            original_text: observation.source.text.to_string(),
+            normalized: observation.source.normalized.to_string(),
+            digest: observation.source.digest.clone(),
             tables: observation
                 .phases
                 .lock()

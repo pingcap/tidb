@@ -158,6 +158,7 @@ impl Session {
             .process_plan_info
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .facts()
             .plan_digest
             .to_string();
         if digest.is_empty() {

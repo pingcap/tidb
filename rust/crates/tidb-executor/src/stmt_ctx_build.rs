@@ -1119,12 +1119,28 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         ctx
     }
 
+    /// Lends [`Self::latest_index_schema_snapshot`]: the node's one image is
+    /// shared by every session, so a reader that keeps it already takes no
+    /// count on it.
+    fn read_latest_index_schema(
+        &self,
+        read: &mut dyn FnMut(Option<&Arc<tidb_infoschema::table_source::LatestIndexSchema>>),
+    ) {
+        if self.local_temporary_tables_ref().is_empty() {
+            self.read_domain_latest_index_schema(read);
+        } else {
+            read(self.latest_index_schema_snapshot().as_ref());
+        }
+    }
+
     /// The latest index schema for statements that read indexes as of now,
     /// with the session's hypothetical indexes added.
     fn latest_index_schema_snapshot(
         &self,
     ) -> Option<Arc<tidb_infoschema::table_source::LatestIndexSchema>> {
-        let mut schema = self.domain_latest_index_schema()?;
+        let mut latest = None;
+        self.read_domain_latest_index_schema(&mut |schema| latest = schema.cloned());
+        let mut schema = latest?;
         for (_, _, table) in self.local_temporary_tables_ref() {
             tidb_hack::shared::make_mut(&mut schema).table_indexes.insert(
                 table.table_id(),
@@ -1809,13 +1825,27 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         read_only: bool,
         reuse_runtime_stats: bool,
     ) -> crate::StmtContext {
+        // The session-variable half, parsed once per variable-table
+        // generation; see [`StatementVarSnapshot`].
+        self.read_statement_vars(|snapshot| {
+            self.session_statement_context_over(snapshot, is_dml, ignore_err, read_only, reuse_runtime_stats)
+        })
+    }
+
+    /// [`Self::session_statement_context`] over the session's parsed
+    /// variables.
+    fn session_statement_context_over(
+        &self,
+        snapshot: &StatementVarSnapshot,
+        is_dml: bool,
+        ignore_err: bool,
+        read_only: bool,
+        reuse_runtime_stats: bool,
+    ) -> crate::StmtContext {
         crate::expression_codec_fn::init();
         // Go hands the same `SessionVars` to every expression, which is where
         // `DATABASE()` and `VERSION()` read from.
         let current_db = self.current_db_shared();
-        // The session-variable half, parsed once per variable-table
-        // generation; see [`StatementVarSnapshot`].
-        let snapshot = self.statement_var_snapshot();
         // This setting is instance-scoped, unlike the two cached SESSION
         // checks. A peer's SET GLOBAL must affect the next statement without
         // mutating a context that is already executing.
@@ -1850,7 +1880,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         index_lookup_push_down_session.staleness |= self.txn_is_staleness();
         // Go attaches the domain to the session, not to selected AST kinds.
         // EXPLAIN and ordinary planning must see the same latest infoschema.
-        let latest_index_schema = self.latest_index_schema_snapshot();
         let index_merge = snapshot.index_merge && !self.stmt_hints_ref().no_index_merge_hint;
         let mem_quota = if self.stmt_hints_ref().has_mem_quota_hint {
             self.stmt_hints_ref().mem_quota_query
@@ -1892,7 +1921,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         let (oom_action, tmp_storage_on_oom) = self.session_vars().statement_memory_policy();
         let optimizer_cost_env = self.optimizer_cost_env(mem_quota, tmp_storage_on_oom);
         let result_authority = self.build_statement_result_authority(
-            &snapshot,
+            snapshot,
             mem_quota,
             oom_action,
             tmp_storage_on_oom,
@@ -2147,7 +2176,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     )
                     .with_weak_consistency(self.stmt_weak_consistency())
                     
-                    .with_row_encoding_config(row_encoding_config_from(self.session_vars(), &snapshot))
+                    .with_row_encoding_config(row_encoding_config_from(self.session_vars(), snapshot))
                     
                     
                     .with_replica_read(replica_read)
@@ -2158,7 +2187,9 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     
                     .with_tiflash_replica_read(self.session_vars().tiflash_replica_read())
                     .with_lazy_clock(self.stale_tso_timestamp().or(snapshot.timestamp), zone);
-                let _ = ctx.with_latest_schema(latest_index_schema);
+                self.read_latest_index_schema(&mut |schema| {
+                let _ = ctx.with_latest_schema(schema);
+            });
                 if let Some(parameters) = &self.prepared_params_ref() {
                     let _ = ctx.with_prepared_params(Arc::clone(parameters));
                 }
@@ -2328,7 +2359,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     )
                     .with_weak_consistency(self.stmt_weak_consistency())
                     
-                    .with_row_encoding_config(row_encoding_config_from(self.session_vars(), &snapshot))
+                    .with_row_encoding_config(row_encoding_config_from(self.session_vars(), snapshot))
                 .with_constraint_check_in_place(constraint_check_in_place)
                 .with_enable_mutation_checker(snapshot.extra.enable_mutation_checker)
                 
@@ -2385,7 +2416,9 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             if let Some(parameters) = &self.prepared_params_ref() {
                 let _ = ctx.with_prepared_params(Arc::clone(parameters));
             }
-            let _ = ctx.with_latest_schema(latest_index_schema);
+            self.read_latest_index_schema(&mut |schema| {
+                let _ = ctx.with_latest_schema(schema);
+            });
         })
         .with_process_plan_info_sink(Arc::clone(&self.process_plan_info_ref()))
         .with_statement_hooks(self.statement_hooks())
@@ -2685,12 +2718,13 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     }
     /// Go `domain.GetDomain(ctx).InfoSchema()`: the domain's latest image.
     fn domain_info_schema(&self) -> std::sync::Arc<tidb_goruntime::sync::Mutex<crate::SessionExtendedInfoSchema>>;
-    /// The index view of [`Self::domain_info_schema`], read without copying
-    /// the image: every planned statement takes it.
-    fn domain_latest_index_schema(
+    /// Lends the index view of [`Self::domain_info_schema`], without copying
+    /// the image: every planned statement reads it.
+    fn read_domain_latest_index_schema(
         &self,
-    ) -> Option<Arc<tidb_infoschema::table_source::LatestIndexSchema>> {
-        Some(self.domain_info_schema().lock().ok()?.latest_index_schema())
+        read: &mut dyn FnMut(Option<&Arc<tidb_infoschema::table_source::LatestIndexSchema>>),
+    ) {
+        read(self.domain_info_schema().lock().ok().as_ref().map(|catalog| catalog.latest_index_schema()));
     }
     /// Go `tikv.Storage`'s region cache and PD client.
     fn region_store(&self) -> std::sync::Arc<dyn tidb_kv::region_map::RegionStore>;

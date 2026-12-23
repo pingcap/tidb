@@ -123,12 +123,11 @@ pub struct PointGetExecutor {
     lock: Option<PointLock>,
     /// Go `!StmtCtx.WeakConsistency`: the reporter a missing row answers.
     consistency_report: Option<crate::admin_check::ReportContext>,
-    /// The plan's output columns (Go `Schema()` / `columns`).
-    output_columns: std::sync::Arc<[HandleOutputColumn]>,
+    /// The plan's output columns (Go `Schema()` / `columns`) and their compiled
+    /// slots for the direct Row V2 path.
+    output: std::sync::Arc<PointOutput>,
     /// The statement's row-decode flags and time zone (Go `rowDecoder`'s).
     decode_context: Option<tidb_table::tables::RowDecodeContext>,
-    /// Compiled output slots for the direct Row V2 path.
-    projection: Option<std::sync::Arc<tidb_table::tables::PreparedPointGetRowDecoder>>,
     /// Go `done`.
     done: bool,
     produced: tidb_executor_internal_exec::RowCount,
@@ -235,7 +234,7 @@ impl PointGetExecutor {
         table: std::sync::Arc<TableCommon>,
         store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
         handle: TableHandle,
-        output: PointOutput,
+        output: std::sync::Arc<PointOutput>,
         decode_context: tidb_table::tables::RowDecodeContext,
     ) -> Self {
         Self::new(meta, table, store, Some(handle), None, output, decode_context)
@@ -249,7 +248,7 @@ impl PointGetExecutor {
         store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
         index_id: i64,
         index_values: Vec<Datum>,
-        output: PointOutput,
+        output: std::sync::Arc<PointOutput>,
         decode_context: tidb_table::tables::RowDecodeContext,
     ) -> Self {
         Self::new(meta, table, store, None, Some((index_id, index_values)), output, decode_context)
@@ -262,10 +261,9 @@ impl PointGetExecutor {
         store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
         handle: Option<TableHandle>,
         idx: Option<(i64, Vec<Datum>)>,
-        output: PointOutput,
+        output: std::sync::Arc<PointOutput>,
         decode_context: tidb_table::tables::RowDecodeContext,
     ) -> Self {
-        let PointOutput { columns: output_columns, projection } = output;
         Self {
             meta,
             table,
@@ -275,9 +273,8 @@ impl PointGetExecutor {
             partition_names: None,
             lock: None,
             consistency_report: None,
-            output_columns,
+            output,
             decode_context: Some(decode_context),
-            projection,
             done: false,
             produced: tidb_executor_internal_exec::RowCount::default(),
             masking: None,
@@ -487,7 +484,7 @@ impl PointGetExecutor {
             return Ok(());
         };
         self.table.note_keys_read(1).map_err(ExecError::from)?;
-        if let Some(projection) = &self.projection {
+        if let Some(projection) = &self.output.projection {
             if projection.try_append_v2_row(&value, req).map_err(ExecError::from)? {
                 self.produced.set(self.produced.get() + 1);
                 return Ok(());
@@ -497,7 +494,7 @@ impl PointGetExecutor {
         let row = tidb_table::tables::PointRowDecoder::new(&self.table)
             .decode(&self.table, &handle, &value, decode_context)
             .map_err(ExecError::from)?;
-        append_point_row(&self.table, &self.output_columns, None, decode_context, req, &handle, &row, &value)?;
+        append_point_row(&self.table, &self.output.columns, None, decode_context, req, &handle, &row, &value)?;
         self.produced.set(self.produced.get() + 1);
         Ok(())
     }
@@ -606,10 +603,9 @@ impl tidb_executor_internal_exec::table_access::TableAccess for PointGetExecutor
 /// and the table alone: the output columns and their compiled projection.
 /// A cached plan keeps it (Go keeps the plan's `PointGetExecutor`), so its
 /// executions share one.
-#[derive(Clone)]
 pub(crate) struct PointOutput {
-    pub(crate) columns: std::sync::Arc<[HandleOutputColumn]>,
-    pub(crate) projection: Option<std::sync::Arc<tidb_table::tables::PreparedPointGetRowDecoder>>,
+    pub(crate) columns: Box<[HandleOutputColumn]>,
+    pub(crate) projection: Option<tidb_table::tables::PreparedPointGetRowDecoder>,
 }
 
 impl PointOutput {
@@ -622,7 +618,7 @@ impl PointOutput {
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()
-            .and_then(|offsets| table.point_row_projection(&offsets).map(std::sync::Arc::new));
+            .and_then(|offsets| table.point_row_projection(&offsets));
         Self { columns: columns.into(), projection }
     }
 }

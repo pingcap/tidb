@@ -3868,6 +3868,12 @@ impl ExecMemo {
         kept.downcast::<T>().ok()
     }
 
+    /// Reads the value kept, when it is a `T`, in place.
+    pub fn read<T: std::any::Any + Send + Sync, R>(&self, read: impl FnOnce(&T) -> R) -> Option<R> {
+        let kept = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.as_ref()?.downcast_ref::<T>().map(read)
+    }
+
     /// Keeps `value`, replacing what was kept.
     pub fn set<T: std::any::Any + Send + Sync>(&self, value: std::sync::Arc<T>) {
         *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);

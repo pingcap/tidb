@@ -356,7 +356,7 @@ impl SessionMemory {
         config.oom_action = oom_action;
         let refresh_disk = config.tmp_storage_on_oom != tmp_storage_on_oom;
         config.tmp_storage_on_oom = tmp_storage_on_oom;
-        let storage = config.spill_storage.as_ref().map(Arc::clone);
+        let storage = config.spill_storage.as_ref().filter(|_| refresh_disk).map(Arc::clone);
         drop(config);
         if refresh_disk {
             refresh_global_disk_attachment(

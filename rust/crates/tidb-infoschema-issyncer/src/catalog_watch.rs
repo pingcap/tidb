@@ -400,11 +400,10 @@ impl InfoCache {
         self.published_version.store(version, std::sync::atomic::Ordering::Release);
     }
 
-    /// The index view of [`Self::get_latest`], read without taking a copy
-    /// of a v2 schema.
-    #[must_use]
-    pub fn latest_index_schema(&self) -> Arc<tidb_infoschema::table_source::LatestIndexSchema> {
-        self.published.load().latest_index_schema()
+    /// Lends the index view of [`Self::get_latest`], without a copy of a v2
+    /// schema or a count on the view every session shares.
+    pub fn read_latest_index_schema(&self, read: &mut dyn FnMut(&Arc<tidb_infoschema::table_source::LatestIndexSchema>)) {
+        read(self.published.load().latest_index_schema());
     }
 
     /// Go `InfoCache.GetLatest`: the `InfoSchema` in force now.

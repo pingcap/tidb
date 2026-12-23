@@ -426,7 +426,7 @@ pub trait ExplainCompile: super::CompilerSession {
         }
         // The cached plan's constants are this execute's parameters.
         let ctx = ctx.clone().with_prepared_params(execution.parameters());
-        let rendered = execution.with_plan(|_, physical| {
+        let rendered = execution.with_plan(|tidb_planner::plan_cache::CachedPlanParts { physical, .. }| {
             self.with_catalog_retrieving(&ctx, |catalog| {
                 if analyze {
                     crate::explain_analyze_physical_plan(&mut *physical, catalog, &ctx, format)

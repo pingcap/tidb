@@ -623,7 +623,7 @@ pub struct CachedPlan {
     generation: u64,
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest`, shared by every
     /// execution of this entry.
-    digest: std::sync::Arc<std::sync::OnceLock<tidb_stmtctx::process_plan::CachedPlanFacts>>,
+    digest: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<tidb_stmtctx::process_plan::CachedPlanFacts>>>,
     /// Go `PlanCacheStmt.PointGet.ColumnInfos`: the result's column
     /// descriptions as the connection writes them, kept by the first
     /// execution and reused by every later one of this entry. A new plan
@@ -724,28 +724,31 @@ impl CachedPlan {
         Ok(self.generation)
     }
 
-    /// The preprocessed statement's slot ([`Self::preprocessed`]).
-    pub fn preprocessed(&self) -> std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo> {
-        std::sync::Arc::clone(&self.preprocessed)
+    /// The entry of `generation`, when it is still current.
+    pub fn execution_mut(&mut self, generation: u64) -> Option<CachedPlanParts<'_>> {
+        (self.generation == generation).then_some(CachedPlanParts {
+            statement: &self.statement,
+            physical: &mut self.physical,
+            digest: &self.digest,
+            preprocessed: &self.preprocessed,
+            column_infos: &self.column_infos,
+        })
     }
+}
 
-    /// Go `PlanCacheStmt.PointGet.ColumnInfos`' slot.
-    pub fn column_infos(&self) -> std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo> {
-        std::sync::Arc::clone(&self.column_infos)
-    }
-
+/// What one execution of a [`CachedPlan`] reads off its entry, lent for the
+/// execution ([`PlanCacheExecution::with_plan`]).
+pub struct CachedPlanParts<'a> {
+    /// The cached statement.
+    pub statement: &'a tidb_ast::Stmt,
+    /// The plan rebuilt for this execution.
+    pub physical: &'a mut std::sync::Arc<PhysicalPlan>,
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest`, once computed.
-    pub fn digest(&self) -> std::sync::Arc<std::sync::OnceLock<tidb_stmtctx::process_plan::CachedPlanFacts>> {
-        std::sync::Arc::clone(&self.digest)
-    }
-
-    /// The statement and plan of `generation`, when it is still current.
-    pub fn execution_mut(
-        &mut self,
-        generation: u64,
-    ) -> Option<(&tidb_ast::Stmt, &mut std::sync::Arc<PhysicalPlan>)> {
-        (self.generation == generation).then_some((&self.statement, &mut self.physical))
-    }
+    pub digest: &'a std::sync::Arc<std::sync::OnceLock<std::sync::Arc<tidb_stmtctx::process_plan::CachedPlanFacts>>>,
+    /// The preprocessed statement's slot.
+    pub preprocessed: &'a tidb_planner_core_operator_physicalop::ExecMemo,
+    /// Go `PlanCacheStmt.PointGet.ColumnInfos`' slot.
+    pub column_infos: &'a std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>,
 }
 
 /// Builds the same logical and physical plan as ordinary execution, with
@@ -2334,19 +2337,6 @@ impl PlanCacheExecution {
         )
     }
 
-    /// The preprocessed statement's slot of this execution's entry.
-    #[must_use]
-    pub fn preprocessed(&self) -> Option<std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>> {
-        self.cached_plan.lock().ok().map(|cached| cached.preprocessed())
-    }
-
-    /// Go `PlanCacheStmt.PointGet.ColumnInfos`' slot of this execution's
-    /// entry.
-    #[must_use]
-    pub fn column_infos(&self) -> Option<std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>> {
-        self.cached_plan.lock().ok().map(|cached| cached.column_infos())
-    }
-
     /// The immutable statement whose schema identity gates this execution.
     #[must_use]
     pub fn plan(&self) -> &PlanCacheStmt {
@@ -2368,25 +2358,15 @@ impl PlanCacheExecution {
         self.schema_version
     }
 
-    /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest` of the cached plan.
-    #[must_use]
-    pub fn plan_digest_cell(&self) -> Arc<std::sync::OnceLock<tidb_stmtctx::process_plan::CachedPlanFacts>> {
-        self.cached_plan
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .digest()
-    }
-
     /// Runs a callback while the cache-owned root is pinned to the
     /// generation rebuilt for this execution. The callback is the ordinary
     /// session statement funnel; this type does not own another executor.
     pub fn with_plan<R>(
         &self,
-        callback: impl FnOnce(&Stmt, &mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>) -> R,
+        callback: impl FnOnce(CachedPlanParts<'_>) -> R,
     ) -> Option<R> {
         let mut cached = self.cached_plan.lock().ok()?;
-        let (statement, physical) = cached.execution_mut(self.generation)?;
-        Some(callback(statement, physical))
+        Some(callback(cached.execution_mut(self.generation)?))
     }
 }
 

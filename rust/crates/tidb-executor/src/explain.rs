@@ -252,7 +252,7 @@ fn publish_process_info_over(
         catalog,
         ctx.publishes_brief_binary_plan(),
     );
-    ctx.check_runaway_before_executor(&plan.plan_digest)?;
+    ctx.check_runaway_before_executor(&plan.facts().plan_digest)?;
     ctx.finish_physical_process_info(plan, Some(execution_started));
     Ok(())
 }
@@ -354,7 +354,7 @@ fn process_plan_info_over(
     let with_brief_plan = with_brief && !statement_context.reads_masked_column();
     let shared_catalog = with_brief_plan.then(|| std::sync::Arc::new(catalog.clone()));
     let renderer: std::sync::Arc<dyn tidb_stmtctx::PlanRenderer> = std::sync::Arc::new(StatementPlanRenderer {
-        ctx: statement_context.clone().without_process_plan_info().without_statement_handles(),
+        ctx: statement_context.for_deferred_rendering(),
         plan: std::sync::Arc::clone(&stored),
         catalog: match &shared_catalog {
             Some(shared) => CatalogCopy::Shared(std::sync::Arc::clone(shared)),
@@ -362,12 +362,11 @@ fn process_plan_info_over(
         },
         brief: std::sync::OnceLock::new(),
     });
-    let plan_source = crate::PlanSource(std::sync::Arc::clone(&renderer));
     let facts = match statement_context.cached_plan_digest() {
         Some(cached) => cached
-            .get_or_init(|| plan_facts(statement_context, physical, catalog))
+            .get_or_init(|| std::sync::Arc::new(plan_facts(statement_context, physical, catalog)))
             .clone(),
-        None => plan_facts(statement_context, physical, catalog),
+        None => std::sync::Arc::new(plan_facts(statement_context, physical, catalog)),
     };
     let fast_candidate = match physical {
         PhysicalPlan::Projection(projection) => {
@@ -394,9 +393,7 @@ fn process_plan_info_over(
             tidb_stmtctx::process_plan::BriefPlan::pending(tidb_stmtctx::BriefPlanSource::new(
                 std::sync::Arc::new(StatementPlanRenderer {
                     ctx: statement_context
-                        .clone()
-                        .without_process_plan_info()
-                        .without_statement_handles()
+                        .for_deferred_rendering()
                         .with_executor_runtime_stats_source(None),
                     plan: std::sync::Arc::clone(&stored),
                     catalog: CatalogCopy::Shared(shared_catalog),
@@ -409,10 +406,7 @@ fn process_plan_info_over(
         },
         brief_plan_source: with_brief
             .then(|| tidb_stmtctx::BriefPlanSource::new(std::sync::Arc::clone(&renderer), true)),
-        normalized_plan: facts.normalized_plan,
-        plan_digest: facts.plan_digest,
-        table_ids: facts.table_ids,
-        index_names: facts.index_names,
+        plan_facts: Some(facts),
         is_fast_plan: matches!(
             fast_candidate,
             PhysicalPlan::PointGet(_) | PhysicalPlan::TableDual(_)
@@ -423,10 +417,10 @@ fn process_plan_info_over(
         plan: with_brief.then(|| crate::StoredPlan::new(std::sync::Arc::clone(&stored))),
         // Go `SetProcessInfo`'s `RuntimeStatsColl: sc.RuntimeStatsColl`: the
         // one collection, stored once and shared by both readers.
-        runtime_stats_coll: runtime_stats_coll.clone().filter(|_| with_brief),
+        runtime_stats_coll: if with_brief { runtime_stats_coll.clone() } else { None },
         stmt_runtime_stats_coll: runtime_stats_coll,
         statement_memory: Some(crate::StoredPlan::new(std::sync::Arc::new(statement_context.statement_memory()))),
-        plan_source: Some(plan_source),
+        plan_source: Some(crate::PlanSource(renderer)),
         in_execute: statement_context.in_execute(),
         ..crate::ProcessPlanInfo::default()
     };

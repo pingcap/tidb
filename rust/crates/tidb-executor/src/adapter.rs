@@ -62,7 +62,7 @@ pub struct SummaryGate<'a> {
 
 /// What `SummaryStmt` does for a given gate.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SummaryAction {
+pub enum SummaryAction<'a> {
     /// Go: summary disabled for this statement — `SetPrevStmtDigest("")` then
     /// return. Note this is the *only* skip path that clears the digest.
     ClearPrevDigestAndSkip,
@@ -78,7 +78,7 @@ pub enum SummaryAction {
         is_internal: bool,
         /// Go: the previous statement digest a `COMMIT` is attributed to;
         /// `None` for every other statement kind.
-        attributed_prev_digest: Option<String>,
+        attributed_prev_digest: Option<&'a str>,
     },
 }
 
@@ -96,7 +96,7 @@ pub fn is_internal_sql(in_restricted_sql: bool, user_name: &str, in_explain_expl
 ///
 /// Go: `ExecStmt.SummaryStmt` at `pkg/executor/adapter.go:2189`.
 #[must_use]
-pub fn decide_summary_stmt(gate: &SummaryGate<'_>) -> SummaryAction {
+pub fn decide_summary_stmt<'a>(gate: &SummaryGate<'a>) -> SummaryAction<'a> {
     let is_internal = is_internal_sql(
         gate.in_restricted_sql,
         &gate.user_name,
@@ -112,7 +112,7 @@ pub fn decide_summary_stmt(gate: &SummaryGate<'_>) -> SummaryAction {
         if gate.prev_stmt_digest.is_empty() {
             return SummaryAction::SkipCommitWithoutPrevDigest;
         }
-        Some(gate.prev_stmt_digest.to_owned())
+        Some(gate.prev_stmt_digest)
     } else {
         None
     };
@@ -226,7 +226,7 @@ mod tests {
             decide_summary_stmt(&gate),
             SummaryAction::Record {
                 is_internal: false,
-                attributed_prev_digest: Some("abc".to_owned()),
+                attributed_prev_digest: Some("abc"),
             }
         );
     }

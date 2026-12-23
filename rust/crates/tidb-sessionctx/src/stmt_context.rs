@@ -1329,7 +1329,7 @@ pub struct StmtContext(Arc<StmtContextData>, RecycleTarget, Option<Arc<Mutex<Pro
 /// them on `StmtCtx`). They are the handle's, beside the process-info cell,
 /// not the data's: a context kept past its statement (a plan rendered when
 /// the process list is read) leaves them
-/// ([`StmtContext::without_statement_handles`]), so the session resets
+/// ([`StmtContext::for_deferred_rendering`]), so the session resets
 /// them in place for its next statement.
 #[derive(Clone, Default)]
 struct StatementHandles {
@@ -1407,10 +1407,34 @@ impl std::ops::DerefMut for StmtContext {
 pub struct RunawayDeriver {
     /// Go `ResourceGroupRunawayManager`, which derives the statement's checker.
     pub manager: Arc<dyn tidb_kv::RunawayCheckerDeriver>,
-    /// Go `ExecStmt.OriginText()`, the statement's shared text.
-    pub original_sql: Arc<str>,
     /// Go `SessionVars.StartTime`.
     pub start_time: std::time::SystemTime,
+}
+
+/// A statement's text and what is computed from it alone: Go
+/// `StmtCtx.OriginalSQL` and `StatementContext.SQLDigest`. One object, made at
+/// PREPARE for a prepared statement, which everything that observes the
+/// statement shares: one reference each, not one per string.
+#[derive(Debug)]
+pub struct StatementSource {
+    /// The statement's SQL as the client sent it.
+    pub sql: Arc<str>,
+    /// Go `stmtNode.Text()` of `sql`: the summary's sample text, and the
+    /// source of `normalized`. The same string as `sql` unless decoding it
+    /// changed it.
+    pub text: Arc<str>,
+    /// Go `StmtCtx.SQLDigest`'s normalized form (`parser.NormalizeDigest`).
+    pub normalized: Arc<str>,
+    /// Go `StmtCtx.SQLDigest`: the digest of `normalized`.
+    pub digest: tidb_parser::Digest,
+}
+
+impl StatementSource {
+    /// A statement whose text is its SQL as sent.
+    #[must_use]
+    pub fn new(sql: Arc<str>, normalized: Arc<str>, digest: tidb_parser::Digest) -> Self {
+        Self { text: Arc::clone(&sql), sql, normalized, digest }
+    }
 }
 
 /// One statement's Go `StmtCtx.RunawayChecker` and the digests it is derived
@@ -1418,10 +1442,9 @@ pub struct RunawayDeriver {
 /// row.
 #[derive(Default)]
 pub struct StatementRunaway {
-    /// Go `StatementContext.SQLDigest`'s digest.
-    sql_digest: Arc<str>,
-    /// Go `StatementContext.SQLDigest`'s normalized SQL.
-    normalized_sql: Arc<str>,
+    /// Go `ExecStmt.OriginText()` and `StatementContext.SQLDigest`; `None`
+    /// for a context no statement started.
+    source: Option<Arc<StatementSource>>,
     /// Go `StmtCtx.planDigest` as `ExecStmt.Exec` sets it: `GetPlanDigest`
     /// runs there only for the checker.
     plan_digest: std::sync::OnceLock<Arc<str>>,
@@ -1433,13 +1456,11 @@ pub struct StatementRunaway {
 }
 
 impl StatementRunaway {
-    /// The statement of `normalized_sql` and its `sql_digest` (Go
-    /// `StatementContext.SQLDigest`), whose checker `deriver` derives.
+    /// The statement of `source`, whose checker `deriver` derives.
     #[must_use]
-    pub fn new(normalized_sql: Arc<str>, sql_digest: Arc<str>, deriver: Option<RunawayDeriver>) -> Self {
+    pub fn new(source: Arc<StatementSource>, deriver: Option<RunawayDeriver>) -> Self {
         Self {
-            sql_digest,
-            normalized_sql,
+            source: Some(source),
             plan_digest: std::sync::OnceLock::new(),
             deriver,
             checker: std::sync::OnceLock::new(),
@@ -1480,7 +1501,7 @@ pub struct StmtCtxShared {
     /// Go `StmtCtx.SetPlanDigest`'s value for a cached plan: the cache
     /// entry's normalized plan and digest cell, so a hit does not normalize
     /// the plan again.
-    plan_digest: OnceLock<Arc<OnceLock<tidb_stmtctx::process_plan::CachedPlanFacts>>>,
+    plan_digest: OnceLock<Arc<OnceLock<std::sync::Arc<tidb_stmtctx::process_plan::CachedPlanFacts>>>>,
     /// Go `StmtCtx.ReadsMaskedColumn`: the statement reads a column a
     /// masking policy masks for the session.
     reads_masked_column: AtomicBool,
@@ -1508,14 +1529,14 @@ impl StmtCtxShared {
 
     /// Go `GetPlanFromPlanCache`'s `stmtCtx.SetPlanDigest(stmt.NormalizedPlan,
     /// stmt.PlanDigest)`: the statement runs this cached plan.
-    pub fn set_plan_digest(&self, digest: Arc<OnceLock<tidb_stmtctx::process_plan::CachedPlanFacts>>) {
+    pub fn set_plan_digest(&self, digest: Arc<OnceLock<std::sync::Arc<tidb_stmtctx::process_plan::CachedPlanFacts>>>) {
         let _ = self.plan_digest.set(digest);
     }
 
     /// The cached plan's digest cell [`Self::set_plan_digest`] recorded
     /// (Go `StmtCtx.GetPlanDigest` reads it).
     #[must_use]
-    pub fn plan_digest(&self) -> Option<&Arc<OnceLock<tidb_stmtctx::process_plan::CachedPlanFacts>>> {
+    pub fn plan_digest(&self) -> Option<&Arc<OnceLock<std::sync::Arc<tidb_stmtctx::process_plan::CachedPlanFacts>>>> {
         self.plan_digest.get()
     }
 
@@ -3017,7 +3038,7 @@ pub struct StmtContextData {
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest`: a cached plan's
     /// normalized form and digest, computed once for the cache entry and
     /// copied onto each hit (`stmtCtx.SetPlanDigest`).
-    cached_plan_digest: Option<Arc<std::sync::OnceLock<tidb_stmtctx::process_plan::CachedPlanFacts>>>,
+    cached_plan_digest: Option<Arc<std::sync::OnceLock<std::sync::Arc<tidb_stmtctx::process_plan::CachedPlanFacts>>>>,
     /// Go `StmtCtx.FTSFunctionIsUsed`: `FTS_MATCH_WORD()` appears in the
     /// statement, set where the function is built.
     fts_function_is_used: Arc<tidb_hack::go_plain::GoPlain<bool>>,
@@ -3360,13 +3381,13 @@ impl StmtContextData {
     /// (none clears it): a reused context keeps the one it holds when it is
     /// the same image, so the node's shared image takes no count per
     /// statement.
-    pub fn with_latest_schema<T>(&mut self, schema: Option<Arc<T>>) -> &mut Self
+    pub fn with_latest_schema<T>(&mut self, schema: Option<&Arc<T>>) -> &mut Self
     where
         T: tidb_infoschema_context::MetaOnlyInfoSchema + Send + Sync + 'static,
     {
         match (&self.latest_info_schema, schema) {
-            (Some(kept), Some(schema)) if std::ptr::addr_eq(Arc::as_ptr(&kept.schema), Arc::as_ptr(&schema)) => {}
-            (_, schema) => self.latest_info_schema = schema.map(LatestInfoSchema::new),
+            (Some(kept), Some(schema)) if std::ptr::addr_eq(Arc::as_ptr(&kept.schema), Arc::as_ptr(schema)) => {}
+            (_, schema) => self.latest_info_schema = schema.cloned().map(LatestInfoSchema::new),
         }
         self
     }
@@ -7167,7 +7188,7 @@ impl StmtContext {
     #[must_use]
     pub fn with_cached_plan_digest(
         mut self,
-        digest: Arc<std::sync::OnceLock<tidb_stmtctx::process_plan::CachedPlanFacts>>,
+        digest: Arc<std::sync::OnceLock<std::sync::Arc<tidb_stmtctx::process_plan::CachedPlanFacts>>>,
     ) -> Self {
         self.cached_plan_digest = Some(digest);
         self
@@ -7182,14 +7203,14 @@ impl StmtContext {
         self
     }
 
-    /// This context without the statement's handles into the session's
-    /// observation ([`StatementHandles`]): what a value kept past the
-    /// statement (a deferred plan rendering) holds, so the session's next
-    /// statement resets that observation in place.
+    /// This statement's data for a value kept past the statement (a deferred
+    /// plan rendering): without the process-info cell that keeps such values
+    /// and without the statement's handles into the session's observation
+    /// ([`StatementHandles`]), which the session's next statement resets in
+    /// place.
     #[must_use]
-    pub fn without_statement_handles(mut self) -> Self {
-        self.3 = StatementHandles::default();
-        self
+    pub fn for_deferred_rendering(&self) -> Self {
+        Self(Arc::clone(&self.0), self.1.clone(), None, StatementHandles::default())
     }
 
     /// Routes every coprocessor response this statement reads to `sink`
@@ -7220,7 +7241,7 @@ impl StmtContext {
     /// The cached plan's normalized form and digest, when this statement
     /// runs a cached plan.
     #[must_use]
-    pub fn cached_plan_digest(&self) -> Option<&std::sync::OnceLock<tidb_stmtctx::process_plan::CachedPlanFacts>> {
+    pub fn cached_plan_digest(&self) -> Option<&std::sync::OnceLock<std::sync::Arc<tidb_stmtctx::process_plan::CachedPlanFacts>>> {
         self.cached_plan_digest.as_deref().or_else(|| self.shared().plan_digest().map(|digest| &**digest))
     }
 
@@ -7847,13 +7868,13 @@ impl StmtContext {
     /// Go `StatementContext.SQLDigest`'s digest, in hex.
     #[must_use]
     pub fn sql_digest(&self) -> &str {
-        &self.runaway.sql_digest
+        self.runaway.source.as_ref().map_or("", |source| source.digest.as_str())
     }
 
     /// Go `StatementContext.SQLDigest`'s normalized SQL.
     #[must_use]
     pub fn normalized_sql(&self) -> &str {
-        &self.runaway.normalized_sql
+        self.runaway.source.as_ref().map_or("", |source| &source.normalized)
     }
 
     /// Go `StatementContext.GetPlanDigest`'s digest, in hex: empty until something
@@ -7886,8 +7907,8 @@ impl StmtContext {
             .get_or_init(|| {
                 deriver.manager.derive_checker(
                     &self.scope.resource_group_name,
-                    &deriver.original_sql,
-                    &self.runaway.sql_digest,
+                    self.runaway.source.as_ref().map_or("", |source| &source.text),
+                    self.sql_digest(),
                     plan_digest,
                     deriver.start_time,
                 )
@@ -9690,6 +9711,11 @@ mod tests {
     /// Go `ExecStmt.Exec`: `DeriveChecker` over the statement's group and
     /// plan digest, then `BeforeExecutor`; a switch group becomes the
     /// statement's `ResourceGroupName`, a quarantine fails the statement.
+    /// A statement whose SQL digest is `5d`.
+    fn test_source() -> Arc<StatementSource> {
+        Arc::new(StatementSource::new("".into(), "".into(), tidb_parser::Digest::new(vec![0x5d])))
+    }
+
     #[test]
     fn runaway_before_executor_switches_or_refuses_the_statement() {
         struct Switching(Result<String, tidb_terror::TerrorError>);
@@ -9728,21 +9754,20 @@ mod tests {
                     plan_digest: &str,
                     _: std::time::SystemTime,
                 ) -> Option<Arc<dyn tidb_kv::RunawayChecker>> {
-                    assert_eq!(sql_digest, "sd");
+                    assert_eq!(sql_digest, "5d");
                     self.derived.lock().unwrap().push((group.to_owned(), plan_digest.to_owned()));
                     self.answer.lock().unwrap().take().map(|answer| Arc::new(Switching(answer)) as Arc<dyn tidb_kv::RunawayChecker>)
                 }
             }
             let deriver = RunawayDeriver {
                 manager: Arc::new(Deriving { derived, answer }),
-                original_sql: Arc::from(""),
                 start_time: std::time::SystemTime::UNIX_EPOCH,
             };
             StmtContext::for_query_with_session(
                 StatementMemory::default(),
                 StmtContextSessionState {
                     scope: Arc::new(StmtSessionScope { resource_group_name: "rg1".into(), ..Default::default() }),
-                    runaway: Arc::new(StatementRunaway::new("".into(), "sd".into(), Some(deriver))),
+                    runaway: Arc::new(StatementRunaway::new(test_source(), Some(deriver))),
                     ..StmtContextSessionState::default()
                 },
             )
@@ -9750,9 +9775,9 @@ mod tests {
         let ctx = context(Ok("rg2".to_owned()));
         assert_eq!(ctx.resource_group_name(), "rg1");
         // Go `StatementContext.GetPlanDigest` before `ExecStmt.Exec` computed it.
-        assert_eq!((ctx.sql_digest(), ctx.plan_digest()), ("sd", ""));
+        assert_eq!((ctx.sql_digest(), ctx.plan_digest()), ("5d", ""));
         ctx.check_runaway_before_executor(&Arc::from("pd")).unwrap();
-        assert_eq!((ctx.sql_digest(), ctx.plan_digest()), ("sd", "pd"));
+        assert_eq!((ctx.sql_digest(), ctx.plan_digest()), ("5d", "pd"));
         assert_eq!(ctx.resource_group_name(), "rg2");
         assert!(ctx.runaway_checker().is_some());
         assert_eq!(*derived.lock().unwrap(), [("rg1".to_owned(), "pd".to_owned())]);
@@ -9766,18 +9791,18 @@ mod tests {
             StmtContext::for_query_with_session(
                 StatementMemory::default(),
                 StmtContextSessionState {
-                    runaway: Arc::new(StatementRunaway::new("".into(), "sd".into(), None)),
+                    runaway: Arc::new(StatementRunaway::new(test_source(), None)),
                     ..StmtContextSessionState::default()
                 },
             )
         };
         let ctx = no_checker();
         ctx.check_runaway_before_executor(&Arc::from("pd")).unwrap();
-        assert_eq!((ctx.sql_digest(), ctx.plan_digest()), ("sd", ""));
+        assert_eq!((ctx.sql_digest(), ctx.plan_digest()), ("5d", ""));
         let cached = Arc::new(std::sync::OnceLock::new());
         let ctx = no_checker().with_cached_plan_digest(Arc::clone(&cached));
         assert_eq!(ctx.plan_digest(), "");
-        cached.set(tidb_stmtctx::process_plan::CachedPlanFacts { normalized_plan: "normalized".into(), plan_digest: "cached".into(), ..Default::default() }).unwrap();
+        cached.set(Arc::new(tidb_stmtctx::process_plan::CachedPlanFacts { normalized_plan: "normalized".into(), plan_digest: "cached".into(), ..Default::default() })).unwrap();
         assert_eq!(ctx.plan_digest(), "cached");
     }
 

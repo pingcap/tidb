@@ -290,8 +290,9 @@ pub struct StmtExecInfo<'a> {
     pub lazy_info: &'a (dyn StmtExecLazyInfo + 'a),
 }
 
-/// Borrowed fast-path payload for updating an existing summary bucket without
-/// constructing cold fields (`StmtSummaryStmtCtx`, `LazyStatement`, `PlanCacheParams`,
+/// What a statement adds to a digest the summary already has
+/// ([`StmtSummaryByDigestMap::update_statement`]), lent by the statement, without
+/// the cold fields (`StmtSummaryStmtCtx`, `LazyStatement`, `PlanCacheParams`,
 /// SQL text clones, charset/collation strings) that are only read when creating a new bucket.
 pub struct StmtExecFastUpdate<'a> {
     /// Lowercase schema name.
@@ -1746,16 +1747,18 @@ impl StmtSummaryByDigestMap {
         self.update_metrics_locked(inner);
     }
 
-    /// [`Self::add_statement`] from a borrowed payload: an existing digest
-    /// bucket whose current element covers this interval is updated in place
-    /// (`StmtSummaryByDigest::try_add_fast`), under the same map lock and with
-    /// the same LRU promotion (Go's `summaryMap.Get`) as `AddStatement`;
-    /// `build_full` runs only when a bucket or an element must be created.
-    pub fn add_statement_lazy(
-        &self,
-        fast: &StmtExecFastUpdate<'_>,
-        build_full: impl FnOnce() -> StmtExecInfo<'static>,
-    ) {
+    /// [`Self::add_statement`] for a digest the current interval already has,
+    /// from values the caller only lends: the same key, the same update and
+    /// the same LRU promotion (Go's `summaryMap.Get`), under the shared lock.
+    /// Returns `false`, with nothing changed, when the statement needs
+    /// `add_statement` and its full record: a new digest, or an interval that
+    /// has rolled over.
+    ///
+    /// The window metrics stay as they are: a hit changes neither the map's
+    /// size nor the evicted count, which Go's `updateMetricsLocked` sets
+    /// again.
+    #[must_use]
+    pub fn update_statement(&self, fast: &StmtExecFastUpdate<'_>) -> bool {
         let mut now = unix_now();
         if let Some(unix_time) = tidb_failpoint::eval(
             "github.com/pingcap/tidb/pkg/util/stmtsummary/mockTimeForStatementsSummary",
@@ -1773,82 +1776,53 @@ impl StmtSummaryByDigestMap {
         } else {
             0
         };
-        // The pooled key buffer, taken out for the add (see `add_statement`).
-        let mut pooled = DIGEST_KEY_POOL.take();
-        let updated = (|| {
-            let key = &mut pooled;
-            // A hit on an existing digest in the current interval holds the
-            // map shared (see `exclusive`). It leaves the window metrics as
-            // they are: a hit changes neither the map's size nor the evicted
-            // count, which Go's `updateMetricsLocked` sets again.
-            {
-                let inner = self.inner.read().unwrap();
-                let user_for_key = if self.opt_group_by_user.load(Ordering::SeqCst) {
-                    fast.user
-                } else {
-                    ""
-                };
-                key.init(
-                    fast.schema_name,
-                    fast.digest,
-                    fast.prev_sql_digest,
-                    fast.plan_digest,
-                    fast.resource_group_name,
-                    user_for_key,
-                );
-                if !self.enabled() || (fast.is_internal && !self.enabled_internal()) {
-                    return true;
-                }
-                let begin_time = inner.begin_time_for_cur_interval;
-                if begin_time + interval_seconds > now {
-                    if let Some(summary) = inner.summary_map.peek(&*key) {
-                        let mut digest = summary.lock().unwrap();
-                        if digest.try_add_fast(fast, begin_time, interval_seconds, history_size) {
-                            self.touch(&key, summary, &mut digest);
-                            return true;
-                        }
-                    }
-                }
-            }
-            let mut inner = self.exclusive();
-            let user_for_key = if self.opt_group_by_user.load(Ordering::SeqCst) {
-                fast.user
-            } else {
-                ""
-            };
-            key.init(
-                fast.schema_name,
-                fast.digest,
-                fast.prev_sql_digest,
-                fast.plan_digest,
-                fast.resource_group_name,
-                user_for_key,
-            );
-            if !self.enabled() || (fast.is_internal && !self.enabled_internal()) {
-                return true;
-            }
-            if inner.begin_time_for_cur_interval + interval_seconds <= now {
-                inner.begin_time_for_cur_interval = now / interval_seconds * interval_seconds;
-                self.current_window_evicted_count.store(0, Ordering::SeqCst);
-            }
-            let begin_time = inner.begin_time_for_cur_interval;
-            let Some(summary) = inner.summary_map.get(&*key).map(Arc::clone) else {
-                return false;
-            };
-            if !summary
-                .lock()
-                .unwrap()
-                .try_add_fast(fast, begin_time, interval_seconds, history_size)
-            {
-                return false;
-            }
-            self.update_metrics_locked(&inner);
-            true
-        })();
-        DIGEST_KEY_POOL.set(pooled);
-        if !updated {
-            self.add_statement(&build_full());
+        // The pooled key buffer, taken out for the update (see
+        // `add_statement`).
+        let mut key = DIGEST_KEY_POOL.take();
+        let updated = self.update_statement_with_key(fast, now, interval_seconds, history_size, &mut key);
+        DIGEST_KEY_POOL.set(key);
+        updated
+    }
+
+    fn update_statement_with_key(
+        &self,
+        fast: &StmtExecFastUpdate<'_>,
+        now: i64,
+        interval_seconds: i64,
+        history_size: usize,
+        key: &mut StmtDigestKey,
+    ) -> bool {
+        let inner = self.inner.read().unwrap();
+        let user_for_key = if self.opt_group_by_user.load(Ordering::SeqCst) {
+            fast.user
+        } else {
+            ""
+        };
+        key.init(
+            fast.schema_name,
+            fast.digest,
+            fast.prev_sql_digest,
+            fast.plan_digest,
+            fast.resource_group_name,
+            user_for_key,
+        );
+        if !self.enabled() || (fast.is_internal && !self.enabled_internal()) {
+            // `add_statement` records nothing either.
+            return true;
         }
+        let begin_time = inner.begin_time_for_cur_interval;
+        if begin_time + interval_seconds <= now {
+            return false;
+        }
+        let Some(summary) = inner.summary_map.peek(&*key) else {
+            return false;
+        };
+        let mut digest = summary.lock().unwrap();
+        if !digest.try_add_fast(fast, begin_time, interval_seconds, history_size) {
+            return false;
+        }
+        self.touch(key, summary, &mut digest);
+        true
     }
 
     /// Go `(*stmtSummaryByDigestMap).Clear`: removes all statement summaries.
@@ -2212,7 +2186,7 @@ mod fast_update_tests {
     use super::*;
 
     #[test]
-    fn add_statement_lazy_matches_add_statement_and_skips_cold_builder_on_hit() {
+    fn update_statement_matches_add_statement_and_leaves_a_new_digest_to_it() {
         let map = StmtSummaryByDigestMap::new();
         map.clear();
         map.set_enabled(true);
@@ -2263,22 +2237,9 @@ mod fast_update_tests {
             storage_kv: true,
             storage_mpp: false,
         };
-        let mut build_calls = 0usize;
-        map.add_statement_lazy(&fast1, || {
-            build_calls += 1;
-            let mut info = crate::statement_summary::tests::generate_any_exec_info();
-            info.schema_name = "sbtest".to_owned().into();
-            info.digest = "abcd1234".to_owned().into();
-            info.plan_digest = "plan5678".to_owned().into();
-            info.user = "root".to_owned().into();
-            info.total_latency = Duration::from_millis(3);
-            info.result_rows = 1;
-            info.succeed = true;
-            info.plan_in_cache = true;
-            info.start_time = fast1.start_time;
-            info
-        });
-        assert_eq!(build_calls, 1, "first insert must build full StmtExecInfo");
+        assert!(!map.update_statement(&fast1), "a new digest needs its full record");
+        assert_eq!(map.inner.read().unwrap().summary_map.size(), 0, "and records nothing");
+        map.add_statement(&first);
 
         let second_start = Utc::now();
         let fast2 = StmtExecFastUpdate {
@@ -2287,11 +2248,7 @@ mod fast_update_tests {
             start_time: second_start,
             ..fast1
         };
-        map.add_statement_lazy(&fast2, || {
-            build_calls += 1;
-            panic!("cold builder must not run on existing bucket hit");
-        });
-        assert_eq!(build_calls, 1, "bucket hit must not call cold builder");
+        assert!(map.update_statement(&fast2), "the digest exists");
 
         let inner = map.inner.read().unwrap();
         assert_eq!(inner.summary_map.size(), 1);
@@ -2346,7 +2303,7 @@ mod fast_update_tests {
     /// it the most recently used: once the map is full, a digest that keeps
     /// arriving through the borrowed path outlives an idle one.
     #[test]
-    fn add_statement_lazy_promotes_the_bucket_like_add_statement() {
+    fn update_statement_promotes_the_bucket_like_add_statement() {
         let map = StmtSummaryByDigestMap::new();
         map.clear();
         map.set_enabled(true);
@@ -2362,7 +2319,7 @@ mod fast_update_tests {
         let (a, b, c) = (info("aaaa"), info("bbbb"), info("cccc"));
         map.add_statement(&a);
         map.add_statement(&b);
-        map.add_statement_lazy(&fast_of(&a), || panic!("the bucket of aaaa exists"));
+        assert!(map.update_statement(&fast_of(&a)), "the bucket of aaaa exists");
         map.add_statement(&c);
 
         let inner = map.inner.read().unwrap();
@@ -2410,18 +2367,18 @@ mod fast_update_tests {
         assert_eq!(digests_most_recent_first(&map), ["dddd", "cccc", "bbbb", "aaaa"]);
         // Hits: c, a, d, b, c, a. Latest hits order them a, c, b, d.
         for i in [2, 0, 3, 1, 2, 0] {
-            map.add_statement_lazy(&fast_of(&infos[i]), || panic!("the digest exists"));
+            assert!(map.update_statement(&fast_of(&infos[i])), "the digest exists");
         }
         assert_eq!(digests_most_recent_first(&map), ["aaaa", "cccc", "bbbb", "dddd"]);
         // More hits after the listing promoted the earlier ones: d, b.
         for i in [3, 1] {
-            map.add_statement_lazy(&fast_of(&infos[i]), || panic!("the digest exists"));
+            assert!(map.update_statement(&fast_of(&infos[i])), "the digest exists");
         }
         // A new digest evicts the least recently used one: c.
         map.add_statement(&digest_info("eeee"));
         assert_eq!(digests_most_recent_first(&map), ["eeee", "bbbb", "dddd", "aaaa"]);
         // A digest cleared after its hit is not promoted back (nor kept).
-        map.add_statement_lazy(&fast_of(&infos[0]), || panic!("the digest exists"));
+        assert!(map.update_statement(&fast_of(&infos[0])), "the digest exists");
         map.clear();
         assert!(digests_most_recent_first(&map).is_empty());
     }
@@ -2480,7 +2437,7 @@ mod fast_update_tests {
                 let (map, infos) = (std::sync::Arc::clone(&map), std::sync::Arc::clone(&infos));
                 tidb_goruntime::proc::go(256 << 10, move || {
                     for i in 0..200 {
-                        map.add_statement_lazy(&fast_of(&infos[(goroutine + i) % infos.len()]), || unreachable!());
+                        assert!(map.update_statement(&fast_of(&infos[(goroutine + i) % infos.len()])), "the digest exists");
                         if i % 8 == 0 {
                             // An insert takes the map exclusively: the others park.
                             map.add_statement(&digest_info(&format!("cold-{goroutine}-{i}")));
@@ -2511,7 +2468,7 @@ mod fast_update_tests {
                 scope.spawn(move || {
                     for i in 0..500 {
                         let info = &infos[(thread + i) % infos.len()];
-                        map.add_statement_lazy(&fast_of(info), || panic!("the digest exists"));
+                        assert!(map.update_statement(&fast_of(info)), "the digest exists");
                     }
                 });
             }

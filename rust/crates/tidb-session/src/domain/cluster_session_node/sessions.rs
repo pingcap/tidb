@@ -1718,8 +1718,8 @@ impl crate::LatestInfoSchema for NodeLatestInfoSchema {
         self.catalog.get_latest()
     }
 
-    fn latest_index_schema(&self) -> Arc<tidb_infoschema::table_source::LatestIndexSchema> {
-        self.catalog.latest_index_schema()
+    fn read_latest_index_schema(&self, read: &mut dyn FnMut(&Arc<tidb_infoschema::table_source::LatestIndexSchema>)) {
+        self.catalog.read_latest_index_schema(read);
     }
 
     fn table_from_meta(

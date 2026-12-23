@@ -894,8 +894,6 @@ impl Session {
         let cache_hit = execution.cache_hit();
         let schema_version = execution.schema_version();
         let parameters = execution.parameters();
-        let plan_digest = execution.plan_digest_cell();
-        let column_infos = execution.column_infos();
         self.set_statement_arbitration_key(prepared.sql());
         self.active_resource_group.clone_from(&self.vars.resource_group);
         self.statement_retargets_txn_resource_group = false;
@@ -914,7 +912,7 @@ impl Session {
             check_compile = true;
         });
 
-        let opened = execution.with_plan(|statement, physical| {
+        let opened = execution.with_plan(|tidb_planner::plan_cache::CachedPlanParts { statement, physical, digest, column_infos, .. }| {
             self.apply_set_var_hints(statement)?;
             self.activate_statement_resource_group(statement);
             self.check_table_privilege_requests(prepared.privilege_requests())?;
@@ -930,7 +928,7 @@ impl Session {
             let stmt_ctx = self
                 .statement_context_for_stmt(statement, false)
                 .with_prepared_params(parameters.clone())
-                .with_cached_plan_digest(plan_digest);
+                .with_cached_plan_digest(std::sync::Arc::clone(digest));
             self.with_catalog_retrieving(&stmt_ctx, |catalog| {
                 if schema_version != catalog.schema_version() {
                     return Ok(None);
@@ -952,7 +950,7 @@ impl Session {
                     &current_db,
                     &stmt_ctx,
                 )
-                .map(|record_set| Some((record_set.with_column_infos(column_infos.clone()), stmt_ctx.clone())))
+                .map(|record_set| Some((record_set.with_column_infos(Some(std::sync::Arc::clone(column_infos))), stmt_ctx.clone())))
             })
         });
         let Some(opened) = opened else {
@@ -990,7 +988,7 @@ impl Session {
     ) -> Result<PendingExecution, DriverError> {
         let mut used = false;
         let output = execution
-            .with_plan(|statement, physical| {
+            .with_plan(|tidb_planner::plan_cache::CachedPlanParts { statement, physical, .. }| {
                 self.begin_prepared_statement_boundary(statement, Some(execution.parameters()));
                 for warning in execution.take_planning_warnings() {
                     self.append_sql_warning(warning);
@@ -1095,25 +1093,20 @@ impl Session {
         // go's stats meta bumps the target table's row count on every INSERT
         // (`stats_meta.count`), which `I_S.TABLES`' TABLE_ROWS reads back.
         let mut stats_update: Option<(String, String, i64)> = None;
-        // Taken before `with_plan`, which holds the entry's plan lock.
-        let plan_digest = execution.plan_digest_cell();
-        let preprocessed = execution.preprocessed();
         let parameters = execution.parameters();
         let output = execution
-            .with_plan(|statement, physical| {
+            .with_plan(|tidb_planner::plan_cache::CachedPlanParts { statement, physical, digest, preprocessed, .. }| {
                 self.begin_prepared_statement_boundary(statement, Some(execution.parameters()));
                 // Go `GetPlanFromPlanCache`: `stmtCtx.SetPlanDigest` with the
                 // cache entry's digest, once the statement's context is reset.
-                self.stmt_ctx_shared.set_plan_digest(plan_digest);
+                self.stmt_ctx_shared.set_plan_digest(std::sync::Arc::clone(digest));
                 if execution.reads_masked_column() {
                     self.stmt_ctx_shared.set_redact_diagnostics();
                 }
                 for warning in execution.take_planning_warnings() {
                     self.append_sql_warning(warning);
                 }
-                let staged = preprocessed
-                    .as_ref()
-                    .and_then(|slot| self.stage_cached_dml_preprocess(slot, statement, &parameters));
+                let staged = self.stage_cached_dml_preprocess(preprocessed, statement, &parameters);
                 // Without SEM the funnel's steps before its walk change
                 // nothing, so it compiles the staged statement itself rather
                 // than a copy it would replace.
@@ -1337,8 +1330,10 @@ impl Session {
         // tables are not this one's (the funnel clears them again later).
         self.mdl_statement_tables.write().clear();
         let schema_version = self.lock_catalog()?.schema_version();
-        if let Some(names) = kept.and_then(|kept| kept.get(schema_version)) {
-            self.record_mdl_related_tables(template, &names)?;
+        let recorded =
+            kept.and_then(|kept| kept.with(schema_version, |names| self.record_mdl_related_tables(template, names)));
+        if let Some(recorded) = recorded {
+            recorded?;
         } else {
             let mut stmt = template.clone();
             let names = tidb_planner::preprocess::preprocess(&mut stmt, &*self)
@@ -2713,7 +2708,7 @@ impl Session {
                         // Go `PlanCacheParams`: the cached plan's markers read
                         // this statement's literals.
                         let ctx = ctx.clone().with_plan_cache_params(execution.parameters());
-                        let result = execution.with_plan(|statement, physical| {
+                        let result = execution.with_plan(|tidb_planner::plan_cache::CachedPlanParts { statement, physical, .. }| {
                             let Stmt::Query(query) = statement else {
                                 unreachable!("a retained SELECT owns a query statement")
                             };
