@@ -452,10 +452,10 @@ impl Expr {
                 }
                 value.restore_into_with_context(out, context);
             }
-            Expr::Null => out.push_str("NULL"),
+            Expr::Null => restore_keyword(out, "NULL", context),
             Expr::Value(value) => out.push_str(&value.restored),
-            Expr::Bool(true) => out.push_str("TRUE"),
-            Expr::Bool(false) => out.push_str("FALSE"),
+            Expr::Bool(true) => restore_keyword(out, "TRUE", context),
+            Expr::Bool(false) => restore_keyword(out, "FALSE", context),
             Expr::Default(column) => {
                 out.push_str("DEFAULT");
                 if let Some(path) = column {

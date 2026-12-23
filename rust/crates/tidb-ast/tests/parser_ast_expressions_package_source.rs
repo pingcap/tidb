@@ -414,6 +414,20 @@ fn generated_column_restore_uses_lowercase_keywords() {
     );
 }
 
+/// Go `ValueExpr.Restore` writes these literals as keywords. Generated
+/// expressions use lowercase, including the index expression in error 3761.
+#[test]
+fn literal_keywords_follow_restore_flags() {
+    for (expr, upper, lower) in [
+        (Expr::Null, "NULL", "null"),
+        (Expr::Bool(true), "TRUE", "true"),
+        (Expr::Bool(false), "FALSE", "false"),
+    ] {
+        assert_eq!(expr.restore(), upper);
+        assert_eq!(expr.restore_with_flags(RestoreFlags::KEYWORD_LOWERCASE), lower);
+    }
+}
+
 /// `pkg/parser/ast/expressions_test.go::TestCaseExpr`.
 #[test]
 fn case_expr() {
