@@ -1229,6 +1229,22 @@ func TestParallelAlterTable(t *testing.T) {
 		require.Error(t, err2)
 	})
 
+	t.Run("add primary key then modify column", func(t *testing.T) {
+		err1, err2 := checkParallelDDL(t,
+			"create table t(a int)",
+			"alter table t add primary key(a) nonclustered",
+			"alter table t modify column a bigint",
+		)
+		require.NoError(t, err1)
+		require.NoError(t, err2)
+
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustQuery("select data_type, column_key, is_nullable from information_schema.columns " +
+			"where table_schema = 'test' and table_name = 't' and column_name = 'a'").Check(testkit.Rows("bigint PRI NO"))
+		tk.MustExec("admin check table t")
+	})
+
 	t.Run("add index with prefix length then modify column", func(t *testing.T) {
 		err1, err2 := checkParallelDDL(t,
 			"create table t(id int, c1 char(16))",
