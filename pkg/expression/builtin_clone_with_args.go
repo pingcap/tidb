@@ -3935,6 +3935,12 @@ func (b *builtinStCoordDimSig) CloneWithArgs(args []Expression) builtinFunc {
 	return newSig
 }
 
+func (b *builtinStDistanceSig) CloneWithArgs(args []Expression) builtinFunc {
+	newSig := &builtinStDistanceSig{}
+	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)
+	return newSig
+}
+
 func (b *builtinStAsEWKBSig) CloneWithArgs(args []Expression) builtinFunc {
 	newSig := &builtinStAsEWKBSig{}
 	newSig.cloneFromWithArgs(&b.baseBuiltinFunc, args)

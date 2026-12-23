@@ -91,6 +91,7 @@ var geometryFunctions = map[string]string{
 	"st_hasz":            "ST_HasZ(0x000000000101000000000000000000F03F0000000000000040)",
 	"st_hasm":            "ST_HasM(0x000000000101000000000000000000F03F0000000000000040)",
 	"st_coorddim":        "ST_CoordDim(0x000000000101000000000000000000F03F0000000000000040)",
+	"st_distance":        "ST_Distance(0x000000000101000000000000000000F03F0000000000000040, 0x000000000101000000000000000000F03F0000000000000040)",
 }
 
 // TestGeometryFunctionGate: without types.GeometryEnabled a geometry function is 1305, and

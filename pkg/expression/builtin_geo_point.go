@@ -18,7 +18,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -298,32 +297,41 @@ func (c *stPointCoordinateFunctionClass) getFunction(ctx BuildContext, args []Ex
 // errNotPoint is ERROR 3516. The parser's type names are MySQL's, numbered by WKB type code as
 // geocodec's are.
 func errNotPoint(fn string, typ geocodec.GeomType) error {
-	return ErrUnexpectedGeometryType.GenWithStackByArgs("POINT", strings.ToUpper(parsertypes.GeometryType(typ).String()), fn)
+	return ErrUnexpectedGeometryType.GenWithStackByArgs("POINT", geometryTypeName(typ), fn)
 }
 
-// readPoint keeps MySQL's check order; the SRID of bytes is looked up before they are read.
-func readPoint(ctx EvalContext, fn string, coord pointCoordinate, arg Expression, val string) (bare []byte, srid uint32, x, y float64, err error) {
+// readSupportedBare keeps MySQL's check order: the SRID of bytes is looked up before they are
+// read, then they are read and range-checked.
+func readSupportedBare(ctx EvalContext, fn string, arg Expression, val string) (bare []byte, srid uint32, typ geocodec.GeomType, err error) {
 	if b := hack.Slice(val); !IsGeometry(ctx, arg) && len(b) >= 4 {
 		if srid := binary.LittleEndian.Uint32(b); !geosrs.Supported(srid) {
-			return nil, 0, 0, 0, types.ErrSRSNotFound.GenWithStackByArgs(srid)
+			return nil, 0, 0, types.ErrSRSNotFound.GenWithStackByArgs(srid)
 		}
 	}
 	bare, err = readBare(ctx, fn, arg, val)
 	if err != nil {
-		return nil, 0, 0, 0, err
+		return nil, 0, 0, err
 	}
-	srid, typ, err := geocodec.Header(bare)
+	srid, typ, err = geocodec.Header(bare)
 	if err != nil {
-		return nil, 0, 0, 0, errGeometryData(fn)
+		return nil, 0, 0, errGeometryData(fn)
 	}
 	if !geosrs.Supported(srid) {
-		return nil, 0, 0, 0, types.ErrSRSNotFound.GenWithStackByArgs(srid)
+		return nil, 0, 0, types.ErrSRSNotFound.GenWithStackByArgs(srid)
 	}
 	// A GEOMETRY was range-checked when built.
 	if !IsGeometry(ctx, arg) {
 		if err := checkGeometryRange(fn, srid, bare); err != nil {
-			return nil, 0, 0, 0, err
+			return nil, 0, 0, err
 		}
+	}
+	return bare, srid, typ, nil
+}
+
+func readPoint(ctx EvalContext, fn string, coord pointCoordinate, arg Expression, val string) (bare []byte, srid uint32, x, y float64, err error) {
+	bare, srid, typ, err := readSupportedBare(ctx, fn, arg, val)
+	if err != nil {
+		return nil, 0, 0, 0, err
 	}
 	if typ != geocodec.TypePoint {
 		return nil, 0, 0, 0, errNotPoint(fn, typ)
