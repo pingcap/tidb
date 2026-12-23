@@ -1546,6 +1546,7 @@ fn exponent_prefix(s: &str) -> i32 {
 /// `is_function_cast=true` is what makes an EMPTY string parse as `0`
 /// silently (`getValidFloatPrefix`'s early return), matching the explicit
 /// `CAST` this arm implements.
+#[inline(never)]
 fn str_to_real_for_cast(v: &Datum, ctx: &dyn crate::Columns) -> Result<f64, EvalError> {
     if matches!(v, Datum::Json(_)) {
         let warnings = crate::constant::ConversionWarnings(ctx);

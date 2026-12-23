@@ -104,6 +104,8 @@ pub(crate) fn current_connection_resource_group() -> String {
 
 /// Go `conn.go:461-470` `moveResourceGroupCounter`: a group switch moves
 /// the connection gauge between labels exactly once.
+#[cold]
+#[inline(never)]
 fn note_resource_group_move(previous: &str, current: &str) {
     let previous = if previous.is_empty() {
         "default"

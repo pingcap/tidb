@@ -1441,6 +1441,7 @@ fn request_command_name(label: &str) -> String {
         .to_owned()
 }
 
+#[inline(never)]
 fn request_route_trace_fields<Req: KvRequest>(
     dispatch: &Dispatch<Req>,
 ) -> Vec<crate::trace::TraceField> {
@@ -1466,6 +1467,7 @@ fn request_route_trace_fields<Req: KvRequest>(
     ]
 }
 
+#[inline(never)]
 fn request_trace_fields<Req: KvRequest>(
     dispatch: &Dispatch<Req>,
     request: &Req,

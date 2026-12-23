@@ -39,6 +39,7 @@ use crate::{
 
 /// The `SELECT <exprs>` whose execution is Go `buildDo`'s Projection over a
 /// one-row TableDual.
+#[inline(never)]
 fn do_projection_query(exprs: &[tidb_ast::Expr]) -> Stmt {
     let mut fields = tidb_ast::SelectFieldList::default();
     for expr in exprs {
@@ -434,6 +435,7 @@ pub(crate) fn update_schema_if_necessary(
 
 /// Go `hasNewColumnID`: a public column of `new` under an ID `old` has no
 /// public column for.
+#[inline(never)]
 fn has_new_column_id(old: &tidb_model::TableInfo, new: &tidb_model::TableInfo) -> bool {
     if std::ptr::eq(old, new) || old.update_ts == new.update_ts {
         return false;
@@ -1636,6 +1638,7 @@ impl Session {
         }
     }
 
+    #[inline(never)]
     fn execute_parsed_statement(
         &mut self,
         sql: &str,

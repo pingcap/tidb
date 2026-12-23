@@ -1515,7 +1515,7 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
                     phases.tables.iter().map(|table| table.db.as_str()),
                     &self.session_vars().current_db,
                 ) {
-                    tidb_metrics::local_series::with_sharded_series(
+                    tidb_metrics::local_series::with_series(
                         &tidb_metrics::server::QUERY_DURATION_HISTOGRAM,
                         &[sql_type, &db, &resource_group],
                         |histogram| histogram.observe(elapsed.as_secs_f64()),

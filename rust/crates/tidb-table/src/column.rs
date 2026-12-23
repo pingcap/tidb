@@ -222,6 +222,8 @@ pub fn cast_table_value_with_flags(
 
 /// HandleTruncate runs before forceIgnoreTruncate; warnings already appended
 /// by the type context survive suppression of the remaining error.
+#[cold]
+#[inline(never)]
 fn handle_raw_cast_error(
     reported: MysqlError,
     ctx: &dyn tidb_tblctx::MutateContext,
@@ -581,6 +583,8 @@ pub fn truncate_trailing_spaces(value: Datum, field_type: &FieldType) -> Datum {
 ///
 /// Measured against TiDB for every row, with
 /// `insert into k (id) values (1) on duplicate key update <col> = <value>`.
+#[cold]
+#[inline(never)]
 fn conversion_failure(source: &Datum, field_type: &FieldType) -> tidb_terror::TerrorError {
     use tidb_datatype::{EvalType, FieldTypeCode};
 
@@ -654,6 +658,7 @@ fn starts_with_number(text: &str) -> bool {
 /// is only a problem under `NO_ZERO_DATE`, while a zero that a FAILED
 /// conversion produced is always one.
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn apply_zero_date(
     converted: tidb_datatype::Time,
     was_invalid: bool,

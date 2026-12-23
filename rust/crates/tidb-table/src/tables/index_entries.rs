@@ -151,6 +151,7 @@ impl TableCommon {
     }
 
     /// Builds diagnostic text only when returning or deferring a duplicate.
+    #[inline(never)]
     pub(super) fn check_insert_key_with_hint<'a>(
         &self,
         store: &dyn TableStorage,

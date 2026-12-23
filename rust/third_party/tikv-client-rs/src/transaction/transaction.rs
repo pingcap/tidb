@@ -8914,6 +8914,7 @@ impl<PdC: PdClient> Committer<PdC> {
         self
     }
 
+    #[inline(never)]
     fn cleanup_without_wait(self, prewritten: bool) {
         // client-go's cleanup goroutine runs on `store.Ctx()`.
         let committer = self.detached();

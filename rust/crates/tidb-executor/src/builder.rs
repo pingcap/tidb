@@ -92,6 +92,7 @@ pub trait ExecutorBuild: BuildSession {
     /// # Errors
     ///
     /// The executor's error.
+    #[inline(never)]
     fn execute_plan(
         &mut self,
         plan: &Plan,

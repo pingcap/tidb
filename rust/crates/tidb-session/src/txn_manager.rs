@@ -1109,6 +1109,7 @@ impl TxnManager {
     }
 
     /// Go `SetOptionsBeforeCommit`'s checks of a pipelined transaction.
+    #[inline(never)]
     fn check_pipelined_before_commit(session: &Session, commit_ts_checker: bool) -> Result<(), SqlQueryError> {
         if !tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()) {
             return Err(SqlQueryError::unknown(

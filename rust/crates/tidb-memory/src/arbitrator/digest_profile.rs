@@ -66,6 +66,7 @@ impl MemArbitrator {
     }
 
     /// Go `UpdateDigestProfileCache`.
+    #[inline(never)]
     pub fn update_digest_profile_cache(&self, digest_id: u64, mem_consumed: i64, utime_sec: i64) {
         let pf = self.with_digest_shard(digest_id, |shard| {
             let mut map = shard.map.lock().unwrap();

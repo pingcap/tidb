@@ -2896,6 +2896,7 @@ impl KvClient for KvRpcClient {
 
 /// Waits on the caller's goroutine for `send` or the end of `ctx`
 /// (`ContextCanceled` / `ContextDeadlineExceeded`).
+#[inline(never)]
 fn wait_for<T>(
     ctx: &crate::context::Context,
     send: impl std::future::Future<Output = Result<T>>,

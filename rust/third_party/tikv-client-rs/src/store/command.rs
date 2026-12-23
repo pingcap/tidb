@@ -923,6 +923,8 @@ impl BatchPendingResponses {
         count
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn fail_ids_for_connection<F>(
         &self,
         connection_index: usize,
@@ -991,6 +993,8 @@ impl BatchPendingResponses {
 
     /// Retires only the requests assigned to a single pooled connection's
     /// failed direct or forwarding stream, leaving sibling connections intact.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn fail_for_host_on_connection<F>(
         &self,
         connection_index: usize,

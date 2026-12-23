@@ -200,6 +200,7 @@ impl ValidatorState {
     /// history, and a `curr_ver` older than every delta still retained — in
     /// the latter the deltas that would have decided it may have been
     /// evicted, so the safe answer is the conservative one.
+    #[inline(never)]
     fn is_related_tables_changed(&self, curr_ver: i64, table_ids: Option<&[i64]>) -> bool {
         if self.delta_schema_infos.is_empty() {
             return true;

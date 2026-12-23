@@ -267,6 +267,7 @@ struct BatchCollectionPolicy {
 }
 
 impl BatchCollectionPolicy {
+    #[inline(never)]
     fn from_config(config: &crate::config::TiKvClient) -> Self {
         let (trigger, _) = TurboBatchTrigger::from_policy(&config.batch_policy);
         Self {
@@ -1113,6 +1114,8 @@ impl PriorityItem for Box<BatchCommandEntry> {
 }
 
 impl BatchCommandEntry {
+    #[cold]
+    #[inline(never)]
     fn fail<F>(self, error: F)
     where
         F: FnOnce() -> Error,
@@ -3182,6 +3185,8 @@ impl BatchCommandsBuilder {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn cancel<F>(&mut self, mut error: F)
     where
         F: FnMut() -> Error,

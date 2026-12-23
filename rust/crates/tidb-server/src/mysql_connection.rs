@@ -92,6 +92,7 @@ enum PreparedCursorOpenError {
     Transport(MysqlConnectionError),
 }
 
+#[inline(never)]
 fn open_prepared_cursor<O: ConnectionPacketOutput + ?Sized>(
     result: &mut QueryResult<'_>,
     output: &mut O,
@@ -121,6 +122,7 @@ fn open_prepared_cursor<O: ConnectionPacketOutput + ?Sized>(
 /// column info, leaving every row to FETCH. `status` and `warnings` are
 /// `cc.ctx.Status()` and `cc.ctx.WarningCount()` read after the detach
 /// finished the statement.
+#[inline(never)]
 fn open_lazy_cursor<O: ConnectionPacketOutput + ?Sized>(
     source: Box<dyn tidb_session::domain::resultset_source::ResultSetSource>,
     (capacity, max_chunk_size): (usize, usize),
@@ -2093,6 +2095,7 @@ fn attach_dispatch_labels<S: QuerySession>(
 
 /// Go `getLastStmtInConn.PProfLabel`. A session-less engine (the protocol
 /// tests' fakes) labels nothing.
+#[inline(never)]
 fn pprof_label<S: QuerySession>(engine: &mut S, payload: &[u8], prepared: &PreparedStatementRegistry) -> String {
     let Some((&command, data)) = payload.split_first() else {
         return String::new();
@@ -2126,6 +2129,8 @@ fn pprof_label<S: QuerySession>(engine: &mut S, payload: &[u8], prepared: &Prepa
 /// MySQL client's `select $$` probe at debug level, every other failure as a
 /// `command dispatched failed` warning carrying `errStrForLog(err)` -- the
 /// error's `Error()` text, class prefix included.
+#[cold]
+#[inline(never)]
 fn log_dispatch_failure<S: QuerySession>(
     engine: &mut S,
     connection_id: u64,

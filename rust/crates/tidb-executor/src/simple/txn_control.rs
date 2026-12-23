@@ -183,6 +183,7 @@ pub trait TxnControlExec<TxnOps: ?Sized>: TxnControlSession<TxnOps> {
     /// # Errors
     ///
     /// The statement's failure.
+    #[inline(never)]
     fn execute_savepoint(&mut self, name: &str, txn: &mut TxnOps) -> Result<(), DriverError> {
         self.activate_txn()?;
         if self.in_transaction() && self.pessimistic_without_constraint_check_in_place() {
@@ -200,6 +201,7 @@ pub trait TxnControlExec<TxnOps: ?Sized>: TxnControlSession<TxnOps> {
     /// # Errors
     ///
     /// 1305 for an unknown savepoint.
+    #[inline(never)]
     fn execute_rollback_to_savepoint(&mut self, name: &str, txn: &mut TxnOps) -> Result<(), DriverError> {
         if self.rollback_to_savepoint(name, txn) {
             return Ok(());

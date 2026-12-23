@@ -212,6 +212,7 @@ pub fn attach_sql_and_plan_info(
 
 /// Go `AttachAndRegisterProcessInfo` attach the ProcessInfo into Goroutine
 /// labels.
+#[inline(never)]
 pub fn attach_and_register_process_info(ctx: Option<LabelSet>, conn_id: u64, sql_id: u64) -> LabelSet {
     let ctx = ctx_with_process_info(ctx.as_ref(), conn_id, sql_id);
     if top_sql_enabled() {

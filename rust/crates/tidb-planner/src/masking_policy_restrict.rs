@@ -241,6 +241,7 @@ pub(crate) fn record_masking_policy_reads(
 ///
 /// A binding the plan depends on changed (Go `ErrSchemaChanged`), or the
 /// session may not run a restricted operation over the column.
+#[inline(never)]
 pub fn check_cached_masking_policy_access(
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
     ctx: &tidb_sessionctx::StmtContext,

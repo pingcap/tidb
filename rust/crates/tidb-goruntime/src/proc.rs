@@ -1411,6 +1411,8 @@ pub fn nanotime() -> u64 {
 
 /// [`nanotime`] from [`std::time::Instant`].
 #[cfg(not(target_arch = "aarch64"))]
+#[cold]
+#[inline(never)]
 fn instant_nanotime() -> u64 {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     NANOTIME_EPOCH_BIAS.saturating_add(

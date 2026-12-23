@@ -325,6 +325,7 @@ impl Visitor for FoundRowsChecker {
 ///
 /// A misplaced modifier, or an unsupported shape's error under
 /// `tidb_enable_noop_functions = OFF`.
+#[inline(never)]
 pub fn revalidate_sql_calc_found_rows(
     stmt: &Stmt,
     ctx: &tidb_sessionctx::StmtContext,

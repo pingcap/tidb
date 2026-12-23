@@ -2545,6 +2545,7 @@ impl TableCommon {
         self.encode_common_handle(values.iter(), zone)
     }
 
+    #[inline(never)]
     fn encode_common_handle<'a>(
         &self,
         values: impl Clone + Iterator<Item = &'a Datum>,
