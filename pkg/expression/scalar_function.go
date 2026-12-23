@@ -481,7 +481,7 @@ func newFunctionImpl(ctx BuildContext, fold int, funcName string, retType *types
 		typeInferForNull(ctx.GetEvalCtx(), funcArgs)
 	}
 
-	if err := checkGeometryOrderingCall(ctx.GetEvalCtx(), fc, funcName, funcArgs); err != nil {
+	if err := checkGeometryCallArgs(ctx.GetEvalCtx(), fc, funcName, funcArgs); err != nil {
 		return nil, err
 	}
 	var geometryArgs []Expression

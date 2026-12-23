@@ -552,7 +552,8 @@ func TestGeometryEWKB(t *testing.T) {
 	} {
 		tk.MustQuery("SELECT HEX(ST_AsEWKB(ST_GeomFromEWKB(0x" + ewkb + ")))").Check(testkit.Rows(ewkb))
 	}
-	// Big-endian EWKB, and EWKB without an SRID, are stored as canonical EWKB.
+	// ST_AsEWKB emits canonical little-endian EWKB even when the input
+	// is big-endian or omits the SRID.
 	tk.MustQuery(`SELECT HEX(ST_AsEWKB(ST_GeomFromEWKB(0x00A000000100000F113FF000000000000040000000000000004008000000000000))),
 		HEX(ST_AsEWKB(ST_GeomFromEWKB(0x0101000000000000000000F03F0000000000000040)))`).Check(testkit.Rows(
 		"01010000A0110F0000000000000000F03F00000000000000400000000000000840 010100002000000000000000000000F03F0000000000000040"))
@@ -579,6 +580,14 @@ func TestGeometryEWKB(t *testing.T) {
 	tk.MustExec("CREATE TABLE g (g GEOMETRY)")
 	tk.MustExec("INSERT INTO g VALUES (0x000000000101000000000000000000F03F0000000000000040)")
 	requireSQLError(t, tk, "SELECT ST_GeomFromEWKB(g) FROM g", sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_geomfromewkb."})
+	// Rings must close byte for byte: a stored ring closed by -0, or open, is written but not read back.
+	ring := "0103000000010000000400000000000000000000000000000000000000000000000000F03F00000000000000000000000000000000000000000000F03F"
+	tk.MustExec("CREATE TABLE r (id INT PRIMARY KEY, g GEOMETRY)")
+	tk.MustExec("INSERT INTO r VALUES (1, 0x00000000" + ring + "00000000000000800000000000000000), (2, 0x00000000" + ring + "00000000000000000000000000000040)")
+	tk.MustQuery("SELECT id, LENGTH(ST_AsEWKB(g)) FROM r ORDER BY id").Check(testkit.Rows("1 81", "2 81"))
+	for _, id := range []string{"1", "2"} {
+		requireSQLError(t, tk, "SELECT ST_GeomFromEWKB(ST_AsEWKB(g)) FROM r WHERE id = "+id, sqlError{code: errno.ErrGISInvalidData, state: "22023"})
+	}
 	requireSQLError(t, tk, "SELECT ST_AsEWKB(0x01)", sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_asewkb."})
 	requireSQLError(t, tk, "SELECT ST_AsEWKB(0x0000000000000000013FF00000000000004000000000000000)",
 		sqlError{errno.ErrGISDataWrongEndianess, "HY000", "Geometry byte string must be little endian."})
@@ -1004,8 +1013,10 @@ func TestGeometryOrdering(t *testing.T) {
 
 	// A row comparison uses the bare value.
 	tk.MustQuery("SELECT (g, id) < (h, 3) FROM t WHERE id = 1").Check(testkit.Rows("0"))
-	// TiDB only: refused, as TiDB rewrites them to MAX and BETWEEN; MySQL answers.
-	refused("g <> ANY (SELECT h FROM t)", "g = ALL (SELECT h FROM t)")
+	tk.MustQuery("SELECT id, g = ALL (SELECT g FROM t WHERE id = 1), g <> ANY (SELECT g FROM t WHERE id = 1), " +
+		"g = ALL (SELECT g FROM t), g <> ANY (SELECT g FROM t) FROM t ORDER BY id").Check(testkit.Rows(
+		"1 1 0 0 1", "2 0 1 0 1", "3 <nil> <nil> <nil> <nil>"))
+	// TiDB only: refused, as TiDB rewrites BETWEEN; MySQL answers.
 	refused("CAST(g AS DOUBLE) BETWEEN 1 AND 2")
 	// TiDB only: answered, as the planner builds CAST without the check; MySQL refuses (1210).
 	tk.MustQuery("SELECT CAST(g AS SIGNED), CAST(g AS UNSIGNED), CAST(g AS YEAR) FROM t WHERE id = 1").Check(testkit.Rows("0 0 0"))

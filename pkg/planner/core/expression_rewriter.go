@@ -1356,7 +1356,12 @@ func (er *expressionRewriter) handleNEAny(planCtx *exprRewriterPlanCtx, lexpr, r
 	exprCtx := sctx.GetExprCtx()
 	// If there is NULL in s.id column, s.id should be the value that isn't null in condition t.id != s.id.
 	// So use function max to filter NULL.
-	maxFunc, err := aggregation.NewAggFuncDesc(exprCtx, ast.AggFuncMax, []expression.Expression{rexpr}, false)
+	maxArg, err := expression.ToBareIfGeometry(exprCtx, rexpr)
+	if err != nil {
+		er.err = err
+		return
+	}
+	maxFunc, err := aggregation.NewAggFuncDesc(exprCtx, ast.AggFuncMax, []expression.Expression{maxArg}, false)
 	if err != nil {
 		er.err = err
 		return
@@ -1399,7 +1404,12 @@ func (er *expressionRewriter) handleEQAll(planCtx *exprRewriterPlanCtx, lexpr, r
 	exprCtx := sctx.GetExprCtx()
 	// If there is NULL in s.id column, s.id should be the value that isn't null in condition t.id == s.id.
 	// So use function max to filter NULL.
-	maxFunc, err := aggregation.NewAggFuncDesc(exprCtx, ast.AggFuncMax, []expression.Expression{rexpr}, false)
+	maxArg, err := expression.ToBareIfGeometry(exprCtx, rexpr)
+	if err != nil {
+		er.err = err
+		return
+	}
+	maxFunc, err := aggregation.NewAggFuncDesc(exprCtx, ast.AggFuncMax, []expression.Expression{maxArg}, false)
 	if err != nil {
 		er.err = err
 		return
