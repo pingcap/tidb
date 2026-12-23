@@ -3625,23 +3625,23 @@ mod tests {
         let (sender, mut receiver) = mpsc::channel(4);
         let mut source = BatchCommandsBuilder::new();
         let delayed = queued_entry(&mut source, 2);
-        let sent = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_micros(150));
-            sender.blocking_send(delayed).unwrap();
-        });
         let mut collected = BatchCommandsBuilder::new();
         collected.entries.push(queued_entry(&mut source, 1));
         let started = Instant::now();
-        BatchRequestCollector::collect_more(
-            &mut receiver,
-            &mut collected,
-            4,
-            2,
-            Duration::from_micros(900),
-        )
-        .await;
+        // Polled in this order: the collector finds nothing and waits, then
+        // the request arrives.
+        tokio::join!(
+            biased;
+            BatchRequestCollector::collect_more(
+                &mut receiver,
+                &mut collected,
+                4,
+                2,
+                Duration::from_micros(900),
+            ),
+            async { sender.send(delayed).await.unwrap() },
+        );
         assert_eq!(collected.len(), 2, "gave up after {:?}", started.elapsed());
-        sent.join().unwrap();
     }
 
     /// client-go measures a head's arrival interval from the newest request
