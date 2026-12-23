@@ -368,6 +368,15 @@ type PlanBuilder struct {
 	// disableSubQueryPreprocessing indicates whether to pre-process uncorrelated sub-queries in rewriting stage.
 	disableSubQueryPreprocessing bool
 
+	// pendingSubqueryPrivDepth and pendingSubqueryPrivMark track the outermost
+	// subquery currently being built. Nested pre-evaluation must check privileges
+	// from pendingSubqueryPrivMark so entries collected by the enclosing subquery
+	// (for example its FROM tables) are verified before the inner subquery runs.
+	// Depth defaults to zero, so builders not created through NewPlanBuilder stay
+	// valid without initialization.
+	pendingSubqueryPrivDepth int
+	pendingSubqueryPrivMark  int
+
 	// noDecorrelate indicates whether decorrelation should be disabled for correlated aggregates in subqueries
 	noDecorrelate bool
 
@@ -496,6 +505,12 @@ func (b *PlanBuilder) checkSubQueryPrivilege(ctx context.Context, mark int) erro
 	pm := privilege.GetPrivilegeManager(b.ctx)
 	if pm == nil {
 		return nil
+	}
+	if b.pendingSubqueryPrivDepth > 0 && b.pendingSubqueryPrivMark < mark {
+		// A nested pre-evaluation must also cover the privileges collected while
+		// building the enclosing subquery (e.g. its FROM tables), which may have
+		// been appended before the nested handler took its own mark.
+		mark = b.pendingSubqueryPrivMark
 	}
 	vs := make([]visitInfo, 0, len(b.visitInfo)-mark)
 	for _, v := range b.visitInfo[mark:] {

@@ -683,6 +683,16 @@ func (er *expressionRewriter) constructBinaryOpFunction(l expression.Expression,
 func (er *expressionRewriter) buildSubquery(ctx context.Context, planCtx *exprRewriterPlanCtx, subq *ast.SubqueryExpr, subqueryCtx subQueryCtx) (np base.LogicalPlan, hintFlags uint64, err error) {
 	intest.AssertNotNil(planCtx)
 	b := planCtx.builder
+	// Record the privilege mark of the outermost pending subquery so nested
+	// pre-evaluations also verify privileges collected by enclosing subqueries
+	// (for example their FROM tables) before running.
+	if b.pendingSubqueryPrivDepth == 0 {
+		b.pendingSubqueryPrivMark = len(b.visitInfo)
+	}
+	b.pendingSubqueryPrivDepth++
+	defer func() {
+		b.pendingSubqueryPrivDepth--
+	}()
 	b.maskingOuterPlans = append(b.maskingOuterPlans, planCtx.plan)
 	defer func() { b.maskingOuterPlans = b.maskingOuterPlans[:len(b.maskingOuterPlans)-1] }()
 	// The inner query block is not a value context of the outer statement.
@@ -1504,6 +1514,10 @@ func (er *expressionRewriter) handleExistSubquery(ctx context.Context, planCtx *
 					er.err = err
 					return true
 				}
+				// The attachment may insert hidden columns into the join's FullSchema
+				// (right-first order for RIGHT JOIN), so refresh the cached schema
+				// and names pair before resolving later column references.
+				er.schema, er.names = rewriterSchemaAndNames(planCtx.plan)
 				er.ctxStackAppend(boolCol, types.EmptyName)
 				return true
 			}
@@ -2225,6 +2239,9 @@ func (er *expressionRewriter) handleScalarSubquery(ctx context.Context, planCtx 
 		if planCtx.curClause == onClause && planCtx.builder.disableSubQueryPreprocessing && !hasCorrelatedCols && !hasCTE {
 			if joinPlan, ok := planCtx.plan.(*logicalop.LogicalJoin); ok {
 				newCols := planCtx.builder.attachScalarSubqueryToJoinRight(joinPlan, np, noDecorrelate)
+				// See handleExistSubquery: refresh the cached schema and names pair
+				// after the attachment modifies the join's FullSchema.
+				er.schema, er.names = rewriterSchemaAndNames(planCtx.plan)
 				if len(newCols) > 1 {
 					exprs := make([]expression.Expression, 0, len(newCols))
 					for _, col := range newCols {

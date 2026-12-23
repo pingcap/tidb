@@ -6100,7 +6100,7 @@ func (b *PlanBuilder) buildProjUponView(_ context.Context, dbName ast.CIStr, tab
 // subquery cannot be folded to a constant while building the ON condition, and
 // attaching it to the right child preserves the join semantics for every join
 // type because the subquery only appends columns without changing right rows.
-func (b *PlanBuilder) attachSubqueryToJoinRight(joinPlan *logicalop.LogicalJoin, newRight base.LogicalPlan, origRightLen int) []*expression.Column {
+func attachSubqueryToJoinRight(joinPlan *logicalop.LogicalJoin, newRight base.LogicalPlan, origRightLen int) []*expression.Column {
 	hiddenCols := make([]*expression.Column, 0, newRight.Schema().Len()-origRightLen)
 	for i := origRightLen; i < newRight.Schema().Len(); i++ {
 		col := newRight.Schema().Columns[i].Clone().(*expression.Column)
@@ -6177,7 +6177,7 @@ func (b *PlanBuilder) attachScalarSubqueryToJoinRight(joinPlan *logicalop.Logica
 	rightPlan := joinPlan.Children()[1]
 	origRightLen := rightPlan.Schema().Len()
 	newRight := b.buildApplyWithJoinType(rightPlan, np, base.LeftOuterJoin, noDecorrelate)
-	return b.attachSubqueryToJoinRight(joinPlan, newRight, origRightLen)
+	return attachSubqueryToJoinRight(joinPlan, newRight, origRightLen)
 }
 
 // attachExistsSubqueryToJoinRight wraps the right child of joinPlan with a
@@ -6190,7 +6190,7 @@ func (b *PlanBuilder) attachExistsSubqueryToJoinRight(joinPlan *logicalop.Logica
 	if err != nil {
 		return nil, err
 	}
-	cols := b.attachSubqueryToJoinRight(joinPlan, newRight, origRightLen)
+	cols := attachSubqueryToJoinRight(joinPlan, newRight, origRightLen)
 	return cols[len(cols)-1], nil
 }
 
