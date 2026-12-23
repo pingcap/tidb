@@ -31,7 +31,6 @@ import (
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
-	"testing/synctest"
 )
 
 type subscriptionConnectionPD struct {
@@ -737,33 +736,42 @@ func (w *blockingCheckpointWatcher) Close() error {
 }
 
 func TestCheckpointWatchRetryWaitsForReset(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		w := &blockingCheckpointWatcher{
-			attempts: make(chan context.Context, 1),
-			ready:    make(chan struct{}),
-			closing:  make(chan struct{}),
-			release:  make(chan struct{}),
-		}
-		meta := NewMetaDataClient(&clientv3.Client{Watcher: w})
-		done := make(chan error, 1)
-		go func() { done <- meta.waitCheckpointEvent(ctx, "checkpoint", 100, 1) }()
-		first := <-w.attempts
-		<-w.closing
-		// Substitute a mock for the newly installed etcd watcher while Close is blocked.
-		meta.Client.Watcher = &blockingCheckpointWatcher{attempts: w.attempts, ready: w.ready}
-		close(w.ready)
-		synctest.Wait()
-		earlyRetry := len(w.attempts) != 0
+	oldTimeouts := metadataWatchCreateTimeouts
+	metadataWatchCreateTimeouts = []time.Duration{10 * time.Millisecond, 5 * time.Second}
+	defer func() { metadataWatchCreateTimeouts = oldTimeouts }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w := &blockingCheckpointWatcher{
+		attempts: make(chan context.Context, 1),
+		ready:    make(chan struct{}),
+		closing:  make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+	meta := NewMetaDataClient(&clientv3.Client{Watcher: w})
+	done := make(chan error, 1)
+	go func() { done <- meta.waitCheckpointEvent(ctx, "checkpoint", 100, 1) }()
+	first := <-w.attempts
+	<-w.closing
+	// Substitute a mock for the newly installed etcd watcher while Close is blocked.
+	meta.Client.Watcher = &blockingCheckpointWatcher{attempts: w.attempts, ready: w.ready}
+	close(w.ready)
+	select {
+	case <-w.attempts:
 		close(w.release)
-		second := <-w.attempts
-		require.False(t, earlyRetry, "retried before the previous watcher finished closing")
+		t.Fatal("retried before the previous watcher finished closing")
+	case <-time.After(30 * time.Millisecond):
+		close(w.release)
+	}
+	select {
+	case second := <-w.attempts:
 		require.ErrorIs(t, first.Err(), context.Canceled)
 		require.NoError(t, second.Err())
-		cancel()
-		require.ErrorIs(t, <-done, context.Canceled)
-	})
+	case <-time.After(5 * time.Second):
+		t.Fatal("watch did not retry after reset")
+	}
+	cancel()
+	require.ErrorIs(t, <-done, context.Canceled)
 }
 
 type taskEventWatcher struct {
@@ -775,26 +783,45 @@ func (w *taskEventWatcher) Watch(context.Context, string, ...clientv3.OpOption) 
 	return w.responses
 }
 
+// Signal when the listener enters a select that observes cancellation.
+type taskWatchContext struct {
+	context.Context
+	waiting chan struct{}
+}
+
+func (c taskWatchContext) Done() <-chan struct{} {
+	c.waiting <- struct{}{}
+	return c.Context.Done()
+}
+
 func TestTaskWatchCancelWhileSending(t *testing.T) {
 	for _, name := range []string{"WatchError", "CancellationNotice"} {
 		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				ctx, cancel := context.WithCancel(context.Background())
-				defer cancel()
-				w := &taskEventWatcher{responses: make(chan clientv3.WatchResponse)}
-				meta := AdvancerExt{MetaDataClient: *NewMetaDataClient(&clientv3.Client{Watcher: w})}
-				out := make(chan TaskEvent)
-				meta.startListen(ctx, 1, out)
-				if name == "WatchError" {
-					w.responses <- clientv3.WatchResponse{CompactRevision: 1}
-				}
-				synctest.Wait() // Blocked on the error send or waiting for a watch response.
-				cancel()
-				synctest.Wait()
-				close(w.responses)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			w := &taskEventWatcher{responses: make(chan clientv3.WatchResponse)}
+			meta := AdvancerExt{MetaDataClient: *NewMetaDataClient(&clientv3.Client{Watcher: w})}
+			out := make(chan TaskEvent)
+			waiting := make(chan struct{})
+			listen := meta.newTaskListener(taskWatchContext{ctx, waiting}, 1, out)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				listen()
+			}()
+			<-waiting // Waiting for a watch response.
+			if name == "WatchError" {
+				w.responses <- clientv3.WatchResponse{CompactRevision: 1}
+				<-waiting // Sending the watch error without a receiver.
+			}
+			cancel()
+			select {
+			case <-done:
 				_, ok := <-out
-				require.False(t, ok, "the watch must exit without a receiver")
-			})
+				require.False(t, ok)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the watch must exit without a receiver")
+			}
 		})
 	}
 }

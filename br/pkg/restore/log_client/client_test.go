@@ -168,7 +168,6 @@ func MockEmptySchemasReplaceWithGlobalID() *stream.SchemasReplace {
 		dbMap,
 		true,
 		nil,
-		nil,
 		1,
 		filter.All(),
 		func(context.Context) (int64, error) {
@@ -964,7 +963,7 @@ func TestSortMetaKVFiles(t *testing.T) {
 		split.NewFakePDClient(nil, false, nil), nil, nil, keepalive.ClientParameters{})
 	defaultFiles, writeFiles, err := client.BuildMetaKVFiles(context.Background(), files,
 		stream.NewSchemasReplace(
-			nil, false, nil, nil, 0, nil, nil, nil, nil,
+			nil, false, nil, 0, nil, nil, nil, nil,
 		),
 	)
 	require.NoError(t, err)

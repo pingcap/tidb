@@ -625,7 +625,8 @@ func testResolveLock(t *testing.T, persistedCheckpointLead time.Duration) {
 	}()
 
 	c.splitAndScatter("01", "02", "022", "023", "033", "04", "043")
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	checkpointTime := time.Now().Add(-10 * time.Second)
 	minCheckpoint := oracle.GoTimeToTS(checkpointTime)
 	c.SetCurrentTS(oracle.GoTimeToTS(checkpointTime.Add(10 * time.Second)))

@@ -246,7 +246,7 @@ func sendTaskEvent(ctx context.Context, ch chan<- TaskEvent, event TaskEvent) bo
 	}
 }
 
-func (t AdvancerExt) startListen(ctx context.Context, rev int64, ch chan<- TaskEvent) {
+func (t AdvancerExt) newTaskListener(ctx context.Context, rev int64, ch chan<- TaskEvent) func() {
 	watcher := t.getWatcher()
 	taskCh := watcher.Watch(ctx, PrefixOfTask(), clientv3.WithPrefix(), clientv3.WithRev(rev))
 	pauseCh := watcher.Watch(ctx, PrefixOfPause(), clientv3.WithPrefix(), clientv3.WithRev(rev))
@@ -267,7 +267,7 @@ func (t AdvancerExt) startListen(ctx context.Context, rev int64, ch chan<- TaskE
 		return true
 	}
 
-	go func() {
+	return func() {
 		defer close(ch)
 	listen:
 		for {
@@ -307,7 +307,7 @@ func (t AdvancerExt) startListen(ctx context.Context, rev int64, ch chan<- TaskE
 			return
 		}
 		sendTaskEvent(ctx, ch, errorEvent(io.EOF))
-	}()
+	}
 }
 
 func (t AdvancerExt) getFullTasksAsEvent(ctx context.Context) ([]TaskEvent, int64, error) {
@@ -346,7 +346,8 @@ func (t AdvancerExt) Begin(ctx context.Context, ch chan<- TaskEvent) error {
 			return ctx.Err()
 		}
 	}
-	t.startListen(ctx, rev+1, ch)
+	listen := t.newTaskListener(ctx, rev+1, ch)
+	go listen()
 	return nil
 }
 

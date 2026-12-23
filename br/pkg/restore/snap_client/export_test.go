@@ -17,6 +17,7 @@ package snapclient
 import (
 	"cmp"
 	"context"
+	"testing"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/import_sstpb"
@@ -30,6 +31,7 @@ import (
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/exp/slices"
 )
 

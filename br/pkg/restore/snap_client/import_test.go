@@ -669,7 +669,8 @@ func TestBatchDownloadLatestMVCCSkipsDefaultOnlyFileGroups(t *testing.T) {
 }
 
 func TestBatchDownloadSSTParallelizesFileGroupsPerPeer(t *testing.T) {
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	splitClient := split.NewFakeSplitClient()
 	splitClient.AppendPdRegion(&pd.Region{
 		Meta: &metapb.Region{
