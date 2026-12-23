@@ -191,6 +191,7 @@ func TestExplainExploreBindings(t *testing.T) {
 	t.Run("PrivilegeGuard", testExplainExplorePrivilegeGuard)
 	t.Run("StaleBinding", testExplainExploreStaleBinding)
 	t.Run("StaleView", testExplainExploreStaleView)
+	t.Run("StaleViewJoin", testExplainExploreStaleViewJoin)
 	t.Run("WildcardMetadata", testExplainExploreWildcardMetadata)
 	t.Run("WildcardPrivileges", testExplainExploreWildcardPrivileges)
 }
@@ -373,6 +374,46 @@ func testExplainExploreStaleView(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, plans, 1)
 	require.Contains(t, plans[0].BindSQL, "`t`")
+}
+
+func testExplainExploreStaleViewJoin(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int, b int)")
+	tk.MustExec("create view v1 as select b from t")
+	tk.MustExec("create user 'view_owner'@'%'")
+	tk.MustExec("grant select on test.t to 'view_owner'@'%'")
+	tk.MustExec("create definer='view_owner'@'%' view v2 as select a from t")
+	tk.MustExec("create global binding using select * from v1 join v2 on v1.b = v2.a")
+	digest := tk.MustQuery("show global bindings").Rows()[0][9].(string)
+	handle := bindinfo.NewBindingHandle(&mockSessionPool{tk.Session()})
+
+	tk.MustExec("create user 'reader'@'%'")
+	tk.MustExec("grant select, show view on test.v1 to 'reader'@'%'")
+	tk.MustExec("grant select on test.v2 to 'reader'@'%'")
+	reader := testkit.NewTestKit(t, store)
+	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "reader", Hostname: "%"}, nil, nil, nil))
+	checkDenied := func() {
+		t.Helper()
+		plans, err := handle.ExplorePlansForSQL(reader.Session().GetPlanCtx(), digest, false)
+		require.True(t, plannererrors.ErrViewNoExplain.Equal(err), "got %v", err)
+		require.Empty(t, plans)
+	}
+	checkDenied()
+	tk.MustExec("alter table t drop column b")
+	checkDenied()
+
+	tk.MustExec("grant show view on test.v2 to 'reader'@'%'")
+	plans, err := handle.ExplorePlansForSQL(reader.Session().GetPlanCtx(), digest, false)
+	require.NoError(t, err)
+	require.Empty(t, plans)
+
+	// A definer error on the right must also take precedence over the stale left view.
+	tk.MustExec("revoke select on test.t from 'view_owner'@'%'")
+	plans, err = handle.ExplorePlansForSQL(reader.Session().GetPlanCtx(), digest, false)
+	require.True(t, plannererrors.ErrViewInvalid.Equal(err), "got %v", err)
+	require.Empty(t, plans)
 }
 
 type exploreCountingSessionPool struct {

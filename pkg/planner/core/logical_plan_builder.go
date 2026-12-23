@@ -903,6 +903,14 @@ func (b *PlanBuilder) buildJoin(ctx context.Context, joinNode *ast.Join) (base.L
 
 	leftPlan, err := b.buildResultSetNode(ctx, joinNode.Left, false)
 	if err != nil {
+		// Before skipping a stale binding, collect the right side's view privileges
+		// and propagate any non-skippable error, including a definer denial.
+		if b.checkStaleViewPrivileges && plannererrors.IsMissingSchemaObject(err) {
+			_, rightErr := b.buildResultSetNode(ctx, joinNode.Right, false)
+			if rightErr != nil && !plannererrors.IsMissingSchemaObject(rightErr) {
+				return nil, rightErr
+			}
+		}
 		return nil, err
 	}
 
