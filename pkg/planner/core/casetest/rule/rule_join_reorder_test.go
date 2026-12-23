@@ -15,6 +15,7 @@
 package rule
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/domain"
@@ -121,6 +122,25 @@ func TestAdvancedJoinReorderThroughProjection(t *testing.T) {
 		tk.MustExec("set tidb_opt_enable_advanced_join_reorder=on, tidb_opt_join_reorder_threshold=0")
 		return tk
 	}
+	t.Run("repeated derived columns stay bounded", func(t *testing.T) {
+		tk := newGreedyTestKit(t)
+		tk.MustExec("create table repeated_keys(id bigint primary key, a bigint not null)")
+		tk.MustExec("insert into repeated_keys values (1,1)")
+		sql := "select id,a from repeated_keys"
+		for range 10 {
+			sql = "select d.id,d.a+d.a a from (" + sql + ") d join repeated_keys b on d.id=b.id"
+		}
+		tk.MustExec("set tidb_opt_join_reorder_through_proj=on")
+		plan := tk.MustQuery("explain format='brief' " + sql).Rows()
+		// Fully expanding all ten levels would evaluate 1023 additions per row.
+		additions := 0
+		for _, row := range plan {
+			additions += strings.Count(row[len(row)-1].(string), "plus(")
+		}
+		require.Equal(t, 10, additions)
+		tk.MustQuery(sql).Check(testkit.Rows("1 1024"))
+	})
+
 	t.Run("evaluate advisory lock expression once", func(t *testing.T) {
 		tk := newGreedyTestKit(t)
 		tk.MustExec("create table lock_names(a int not null, n varchar(32) not null)")

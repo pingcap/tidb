@@ -127,6 +127,22 @@ func CanInlineProjectionBasic(proj *logicalop.LogicalProjection) bool {
 // Note: It assumes CanInlineProjectionBasic has passed.
 func CanInlineProjection(proj *logicalop.LogicalProjection, leaves []base.LogicalPlan,
 	colExprMap map[int64]expression.Expression, nullExtendedCols *expression.Schema) bool {
+	// Inlining d.a + d.a at each level of a nested query can double the
+	// expression tree each time. Check all outputs before substituting any
+	// expressions, since separate outputs can also duplicate a definition.
+	if len(colExprMap) > 0 {
+		seen := make(map[int64]struct{})
+		for _, col := range expression.ExtractAllColumnsFromExpressions(proj.Exprs, nil) {
+			if _, ok := colExprMap[col.UniqueID].(*expression.ScalarFunction); !ok {
+				continue
+			}
+			if _, duplicate := seen[col.UniqueID]; duplicate {
+				return false
+			}
+			seen[col.UniqueID] = struct{}{}
+		}
+	}
+
 	// Build a UniqueID -> leaf index map for the join group.
 	leafByColID := make(map[int64]int)
 	for leafIdx, leaf := range leaves {
