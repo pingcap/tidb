@@ -194,7 +194,7 @@ struct LookupTaskSender {
     results: Sender<TaskDone>,
     workers: Arc<LookupWorkerPool>,
     shared: Arc<Shared>,
-    table_request: Arc<tidb_proto::tipb::DagRequest>,
+    table_request: Arc<crate::cop_reader::PreparedTableReadDag>,
 }
 
 impl LookupTaskSender {
@@ -901,7 +901,8 @@ impl IndexLookUpExecutor {
             results: result_tx,
             workers: Arc::clone(&workers),
             shared: Arc::clone(&self.shared),
-            table_request: Arc::new(table_request),
+            // Encoded once: every table task sends the same bytes.
+            table_request: Arc::new(crate::cop_reader::PreparedTableReadDag::new(&table_request).map_err(ExecError::internal)?),
         };
         // Go `startIndexWorker`: the index worker's tracker, which its
         // requests charge (`SetMemTracker(tracker)`).
@@ -1722,7 +1723,7 @@ fn get_handle(
 /// read keeps order.
 fn execute_table_task(
     shared: &Shared,
-    table_request: &tidb_proto::tipb::DagRequest,
+    table_request: &crate::cop_reader::PreparedTableReadDag,
     task: LookupTask,
 ) -> Result<TaskRows, ExecError> {
     let LookupTask { id, mut handles, handles_cap, partition, idx_rows, done: _ } = task;
@@ -1761,7 +1762,7 @@ fn execute_table_task(
             client: Arc::clone(&shared.client),
             table_plan: shared.table_plans.last().ok_or_else(|| ExecError::Internal("the lookup has no table plans".into()))?,
             plan_ids: shared.table_plan_ids.clone(),
-            dag: table_request.clone(),
+            dag: table_request,
             physical_table_id,
             is_common_handle: shared.table_info.is_common_handle,
             columns: shared.columns.clone(),

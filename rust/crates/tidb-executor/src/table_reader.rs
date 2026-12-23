@@ -355,7 +355,7 @@ pub(crate) struct TableReaderForHandles<'a> {
     /// Go `getPhysicalPlanIDs(e.tblPlans)`.
     pub plan_ids: Arc<[isize]>,
     /// Go `tableRequest`.
-    pub dag: tipb::DagRequest,
+    pub dag: &'a crate::cop_reader::PreparedTableReadDag,
     /// Go `getPhysicalTableID(table)`.
     pub physical_table_id: i64,
     pub is_common_handle: bool,
@@ -410,7 +410,7 @@ impl TableReaderExecutor {
             kv_ranges: None,
             paging: false,
             mem_tracker: None,
-            dag_size: prost::Message::encoded_len(&e.dag),
+            dag_size: e.dag.len(),
             plan_memo: Arc::default(),
             dummy: false,
             meta: e.meta,
@@ -418,7 +418,7 @@ impl TableReaderExecutor {
         let statement = crate::remote_scan::pushdown_statement_context(&reader.ctx);
         let result = reader.select_result(
             &statement,
-            KvReq { dag: e.dag.into(), key_ranges: kv_ranges, key_range_hints: hints, partition_id_and_ranges: Vec::new() },
+            KvReq { dag: TableReadDag::Prepared(e.dag), key_ranges: kv_ranges, key_range_hints: hints, partition_id_and_ranges: Vec::new() },
             true,
         )?;
         reader.results.push(ReaderResult::One(result));
