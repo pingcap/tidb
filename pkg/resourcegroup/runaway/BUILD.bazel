@@ -73,6 +73,7 @@ go_test(
         "//pkg/util/mock",
         "//pkg/util/sqlexec",
         "@com_github_ngaut_pools//:pools",
+        "@com_github_pingcap_kvproto//pkg/kvrpcpb",
         "@com_github_pingcap_kvproto//pkg/resource_manager",
         "@com_github_pingcap_log//:log",
         "@com_github_stretchr_testify//assert",

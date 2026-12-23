@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -350,6 +351,34 @@ func TestCheckThresholds(t *testing.T) {
 		assert.True(t, c.markedByIdentifyInRunawaySettings.Load())
 		assert.Equal(t, 1, len(m.runawayQueriesChan))
 	})
+
+	for _, tc := range []struct{ target, want string }{
+		{"missing", "source"},
+		{"default", "default"},
+	} {
+		t.Run("CopSwitchGroup/"+tc.target, func(t *testing.T) {
+			c, m := newCheckerWithAction(rmpb.RunawayAction_SwitchGroup)
+			c.settings.SwitchGroupName = tc.target
+			var provider *countingGroupProvider
+			m.ResourceGroupCtl, provider = newCountingGroupController(t)
+			checkRequest := func(want string) {
+				req := &tikvrpc.Request{}
+				req.ResourceControlContext = &kvrpcpb.ResourceControlContext{ResourceGroupName: "source"}
+				assert.NoError(t, c.BeforeCopRequest(req))
+				assert.Equal(t, want, req.ResourceControlContext.ResourceGroupName)
+			}
+
+			checkRequest("source")
+			require.NoError(t, c.CheckThresholds(nil, 200, nil))
+			require.Zero(t, provider.lookups.Load())
+			var wg sync.WaitGroup
+			for range 8 {
+				wg.Go(func() { checkRequest(tc.want) })
+			}
+			wg.Wait()
+			require.EqualValues(t, 1, provider.lookups.Load())
+		})
+	}
 
 	t.Run("MissingSwitchTargetPreservesCooldownWatch", func(t *testing.T) {
 		c, m := newCheckerWithAction(rmpb.RunawayAction_SwitchGroup)

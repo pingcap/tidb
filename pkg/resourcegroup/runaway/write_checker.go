@@ -94,13 +94,7 @@ func (w *WriteChecker) snapshot() (string, uint64) {
 		case rmpb.RunawayAction_CoolDown:
 			priority = cooldownPriority
 		case rmpb.RunawayAction_SwitchGroup:
-			// A missing target can require a PD request. Resolve it only when a
-			// batch needs the switch, preserving any watch action on failure.
-			target := w.settings.SwitchGroupName
-			w.writeSwitchOnce.Do(func() {
-				w.writeSwitchValid = w.checkSwitchGroupName(target) != ""
-			})
-			if w.writeSwitchValid {
+			if target := w.ruleSwitchGroup(); target != "" {
 				group = target
 			}
 		}

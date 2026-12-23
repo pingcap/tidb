@@ -68,9 +68,9 @@ type Checker struct {
 	markedByIdentifyInRunawaySettings atomic.Bool
 	// markedByQueryWatchRule is set to true when the query matches the specified watch rules.
 	markedByQueryWatchRule bool
-	// Concurrent write requests and retries share the validation result for settings.SwitchGroupName.
-	writeSwitchOnce  sync.Once
-	writeSwitchValid bool
+
+	switchGroupOnce  sync.Once
+	switchGroupValid bool
 }
 
 // NewChecker creates a new RunawayChecker.
@@ -210,6 +210,19 @@ func (r *Checker) checkSwitchGroupName(groupName string) string {
 	return groupName
 }
 
+// ruleSwitchGroup validates the target once per statement. If the lookup fails,
+// subsequent batches keep their current group without querying PD again.
+func (r *Checker) ruleSwitchGroup() string {
+	target := r.settings.SwitchGroupName
+	r.switchGroupOnce.Do(func() {
+		r.switchGroupValid = r.checkSwitchGroupName(target) != ""
+	})
+	if !r.switchGroupValid {
+		return ""
+	}
+	return target
+}
+
 func (r *Checker) setCopDeadline(req *tikvrpc.Request, now time.Time) {
 	if r.settings == nil || r.settings.Action != rmpb.RunawayAction_Kill || r.deadline.IsZero() {
 		return
@@ -254,8 +267,8 @@ func (r *Checker) BeforeCopRequest(req *tikvrpc.Request) error {
 			req.ResourceControlContext.OverridePriority = cooldownPriority
 			return nil
 		case rmpb.RunawayAction_SwitchGroup:
-			if switchGroupName := r.checkSwitchGroupName(r.settings.SwitchGroupName); len(switchGroupName) != 0 {
-				req.ResourceControlContext.ResourceGroupName = switchGroupName
+			if target := r.ruleSwitchGroup(); target != "" {
+				req.ResourceControlContext.ResourceGroupName = target
 			}
 			return nil
 		default:
