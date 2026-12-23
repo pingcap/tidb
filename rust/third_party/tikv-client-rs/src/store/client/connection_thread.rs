@@ -7,12 +7,8 @@
 //! [`set_homes`] divides a store's connections between a fixed number of
 //! pools. [`set_pool_per_thread`] gives each calling worker its own pool.
 
-use std::any::Any;
-use std::future::{poll_fn, Future};
 use std::sync::{atomic::AtomicBool, atomic::Ordering, Arc, OnceLock};
-use std::time::{Duration, Instant};
 
-use futures::future::BoxFuture;
 use tokio::runtime::Handle;
 
 use super::{ConnectionInfo, KvClient, KvRpcClient, TikvConnect};
@@ -111,17 +107,6 @@ pub(crate) fn local_reactor() -> Option<Handle> {
     LOCAL_REACTOR.get().and_then(|reactor| reactor())
 }
 
-// Enter the owner only while polling. An enter guard across a suspension
-// would also redirect unrelated tasks serviced by the same OS thread.
-async fn on_runtime<F: Future>(handle: &Handle, future: F) -> F::Output {
-    let mut future = std::pin::pin!(future);
-    poll_fn(|cx| {
-        let _entered = handle.enter();
-        future.as_mut().poll(cx)
-    })
-    .await
-}
-
 /// The homed pools: per store address (the identity of the shared pool they
 /// serve), one per home.
 type Homed = Vec<(Arc<ConnectionInfo>, usize, Arc<KvRpcClient>)>;
@@ -171,33 +156,20 @@ fn homed_client(identity: &Arc<ConnectionInfo>, home: usize) -> Option<Arc<KvRpc
     Some(client)
 }
 
-/// Where [`resolve_connection_read`] sends a request.
-pub(super) enum HomedDispatch<'a> {
-    /// Not a request for a homed pool: the caller's own client.
-    Bypass,
-    /// The calling thread's live pool, and the request's timeout: the
-    /// caller dispatches on it, with no future boxed for the request.
-    Hit(Arc<KvRpcClient>, Duration),
-    /// No live pool yet: dial one, then dispatch.
-    Dial(BoxFuture<'a, Result<Box<dyn Any>>>),
-}
-
-// Keep the dial future off the ordinary dispatch future. Other callers and
-// clients pay no extra heap allocation, nor does a request whose pool is up.
-pub(super) fn resolve_connection_read<'a>(
-    shared: &'a KvRpcClient,
-    request: &'a dyn Request,
-    patch: Option<&'a super::ResourceControlPatch>,
-    timeout: Option<Duration>,
-    forwarded_host: &'a str,
-) -> HomedDispatch<'a> {
+/// The calling thread's pool for `request`, `None` to send it through the
+/// store's own client `shared`: for a request that is not a homed pool's, and
+/// while the thread's pool is being dialed. The store's client is connected
+/// already, so no request waits for a dial (at a server's start every
+/// thread's first request to every store did, 20-30 ms of name lookups and
+/// handshakes).
+pub(super) fn homed_pool(shared: &KvRpcClient, request: &dyn Request) -> Option<Arc<KvRpcClient>> {
     let reactor = local_reactor();
     if reactor.is_none()
         && !(POOL_PER_THREAD.get().is_some()
             && crate::go::transport::shared().is_some()
             && crate::go::spawner().is_some())
     {
-        return HomedDispatch::Bypass;
+        return None;
     }
     use crate::store::CommandType;
     if !matches!(
@@ -214,65 +186,69 @@ pub(super) fn resolve_connection_read<'a>(
                 | CommandType::Coprocessor
         )
     ) {
-        return HomedDispatch::Bypass;
+        return None;
     }
-    let Some(connector) = shared.read_connector.as_deref() else {
-        return HomedDispatch::Bypass;
-    };
+    let connector = shared.read_connector.as_ref()?;
     let identity = shared.connection.load();
-    let Some(identity) = identity.as_ref().filter(|identity| !identity.is_closed()) else {
-        return HomedDispatch::Bypass;
-    };
-    let timeout = timeout.unwrap_or(shared.timeout);
-    // `dispatch_uncollapsed()` runs outside `on_runtime(&reactor, ...)`: its
-    // per-RPC `timeout_at` timer stays on the caller's runtime wheel.
+    let identity = identity.as_ref().filter(|identity| !identity.is_closed())?;
     let home = home_of_current_thread();
-    if let Some(client) = homed_client(identity, home) {
-        return HomedDispatch::Hit(client, timeout);
+    let pool = homed_client(identity, home);
+    if pool.is_none() {
+        start_dial(shared, connector, identity, home, reactor);
     }
-    let identity = Arc::clone(identity);
-    HomedDispatch::Dial(Box::pin(async move {
-        let started = Instant::now();
-        let connecting = dial(shared, connector, &identity, home, timeout);
-        let client = match reactor {
-            Some(handle) => on_runtime(&handle, connecting).await?,
-            None => connecting.await?,
-        };
-        client
-            .dispatch_uncollapsed(
-                request,
-                patch,
-                Some(timeout.saturating_sub(started.elapsed())),
-                forwarded_host,
-            )
-            .await
-    }))
-}
-
-/// A pool being dialed: the callers that find it wait for its dialer.
-#[derive(Default)]
-struct Dialing {
-    done: AtomicBool,
-    ready: tokio::sync::Notify,
+    pool
 }
 
 /// The pools being dialed, by the store's identity and the home.
-static DIALING: std::sync::Mutex<Vec<((usize, usize), Arc<Dialing>)>> = std::sync::Mutex::new(Vec::new());
+static DIALING: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
 
-/// The caller's turn to dial: ends the wait of the callers behind it when
-/// the dial ends, however it ends.
-struct DialTurn {
-    dialing: Arc<Dialing>,
+/// The one dial of a pool at a time: unlisted when the dial ends, however it
+/// ends.
+struct DialTurn((usize, usize));
+
+impl DialTurn {
+    fn take(key: (usize, usize)) -> Option<Self> {
+        let mut dialing = DIALING.lock().unwrap();
+        if dialing.contains(&key) {
+            return None;
+        }
+        dialing.push(key);
+        Some(Self(key))
+    }
 }
 
 impl Drop for DialTurn {
     fn drop(&mut self) {
-        DIALING
-            .lock()
-            .unwrap()
-            .retain(|(_, dialing)| !Arc::ptr_eq(dialing, &self.dialing));
-        self.dialing.done.store(true, Ordering::Release);
-        self.dialing.ready.notify_waiters();
+        DIALING.lock().unwrap().retain(|key| *key != self.0);
+    }
+}
+
+/// Dials `identity`'s pool for `home` beside the caller, on its thread,
+/// unless that dial is under way: the requests that arrive together make one
+/// pool, as under client-go's `RPCClient.createConnPool` lock. A dial that
+/// fails leaves no pool, and the next request starts another; the requests
+/// meanwhile meet the store's state through its own client.
+#[cold]
+#[inline(never)]
+fn start_dial(
+    shared: &KvRpcClient,
+    connector: &Arc<TikvConnect>,
+    identity: &Arc<ConnectionInfo>,
+    home: usize,
+    reactor: Option<Handle>,
+) {
+    // The dial holds the identity, so its address names it while listed.
+    let Some(turn) = DialTurn::take((Arc::as_ptr(identity) as usize, home)) else {
+        return;
+    };
+    let (shared, connector, identity) = (shared.clone(), Arc::clone(connector), Arc::clone(identity));
+    let job = Box::pin(async move {
+        let _turn = turn;
+        let _ = dial(&shared, &connector, &identity, home).await;
+    });
+    match reactor {
+        Some(reactor) => drop(reactor.spawn(job)),
+        None => (crate::go::spawner().expect("checked by the caller").spawn_local)(job),
     }
 }
 
@@ -281,62 +257,22 @@ impl Drop for DialTurn {
 static DIALS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Dials `identity`'s pool for `home` on the caller's reactor, with its
-/// share of the store's connections, and publishes it. client-go's
-/// `RPCClient.createConnPool` makes a store's pool under the client's lock,
-/// so the requests that arrive together make one; here the dial waits for
-/// its handshakes, so the callers that arrive while one dials wait for that
-/// dial and take its pool (at a server's start every session's first
-/// request arrived at once, and each dialed a pool of its own: 1,100
-/// connections to three stores, of which 66 were kept).
+/// share of the store's connections, and publishes it.
 async fn dial(
     shared: &KvRpcClient,
     connector: &TikvConnect,
     identity: &Arc<ConnectionInfo>,
     home: usize,
-    timeout: Duration,
 ) -> Result<Arc<KvRpcClient>> {
-    // The identity outlives the turn (the caller holds it), so its address
-    // names it for as long as the entry is listed.
-    let key = (Arc::as_ptr(identity) as usize, home);
-    let started = Instant::now();
-    let _turn = loop {
-        if let Some(client) = homed_client(identity, home) {
-            return Ok(client);
-        }
-        let ahead = {
-            let mut dialing = DIALING.lock().unwrap();
-            match dialing.iter().find(|(k, _)| *k == key) {
-                Some((_, ahead)) => Some(Arc::clone(ahead)),
-                None => {
-                    let turn = Arc::new(Dialing::default());
-                    dialing.push((key, Arc::clone(&turn)));
-                    break DialTurn { dialing: turn };
-                }
-            }
-        };
-        let ahead = ahead.expect("a caller with no dial ahead takes the turn");
-        // A dial that failed leaves no pool: the next caller in line dials.
-        let waited = crate::go::transport::timeout(timeout.saturating_sub(started.elapsed()), async {
-            loop {
-                let ready = ahead.ready.notified();
-                if ahead.done.load(Ordering::Acquire) {
-                    return;
-                }
-                ready.await;
-            }
-        })
-        .await;
-        if waited.is_err() {
-            return Err(shared.wrap_connection_error(Error::GrpcAPI(tonic::Status::deadline_exceeded(
-                "homed batch connection dial timed out",
-            ))));
-        }
-    };
+    // The dial before this one may have ended since its caller looked.
+    if let Some(client) = homed_client(identity, home) {
+        return Ok(client);
+    }
     #[cfg(test)]
     DIALS.fetch_add(1, Ordering::Relaxed);
     let connections = pool_connections(connector.grpc_connection_count, home);
     let mut client = crate::go::transport::timeout(
-        timeout,
+        shared.timeout,
         connector.connect_channels_with_count(&identity.address, connections),
     )
     .await
@@ -399,7 +335,9 @@ async fn dial(
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::future::{poll_fn, Future};
     use std::thread;
+    use std::time::Duration;
     use tokio::runtime::Builder;
 
     thread_local! {
@@ -414,6 +352,24 @@ mod tests {
         let result = f(&runtime);
         LOCAL.with(|local| *local.borrow_mut() = None);
         result
+    }
+
+    // Enter the owner only while polling. An enter guard across a suspension
+    // would also redirect unrelated tasks serviced by the same OS thread.
+    async fn on_runtime<F: Future>(handle: &Handle, future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        poll_fn(|cx| {
+            let _entered = handle.enter();
+            future.as_mut().poll(cx)
+        })
+        .await
+    }
+
+    /// Starts the calling thread's pool and waits until it is up.
+    async fn homed_here(client: &KvRpcClient) {
+        while homed_pool(client, &crate::proto::kvrpcpb::GetRequest::default()).is_none() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 
     /// With a pool per thread, a saturated embedder's threads all send
@@ -549,11 +505,13 @@ mod tests {
         thread::scope(|scope| {
             with_reactor(|runtime| {
                 runtime.block_on(async {
+                    homed_here(&client).await;
                     on_runtime(store, get()).await;
                     on_runtime(store, cop()).await;
                     let caller = scope.spawn(|| {
                         with_reactor(|runtime| {
                             runtime.block_on(async {
+                                homed_here(&client).await;
                                 on_runtime(store, get()).await;
                                 on_runtime(store, cop()).await;
                             });
@@ -625,8 +583,8 @@ mod tests {
     }
 
     /// The first requests for a store that arrive together dial one pool
-    /// (client-go's `createConnPool` under the client's lock): the others
-    /// wait for that dial and are served by its pool.
+    /// (client-go's `createConnPool` under the client's lock), and are
+    /// served without waiting for it.
     #[test]
     fn callers_that_arrive_together_dial_one_pool() {
         use crate::proto::{kvrpcpb, tikvpb};
@@ -671,7 +629,17 @@ mod tests {
                         assert_eq!(response.value, b"point-row");
                     })
                 });
-                futures::future::join_all(gets).await;
+                // A dial that does not end: the requests go through the
+                // store's own client.
+                let identity = client.connection.load_full().unwrap();
+                let key = (Arc::as_ptr(&identity) as usize, home_of_current_thread());
+                let dialing = DialTurn::take(key).unwrap();
+                tokio::time::timeout(Duration::from_secs(2), futures::future::join_all(gets))
+                    .await
+                    .expect("requests are served while their pool is dialed");
+                assert_eq!(DIALS.load(Ordering::Relaxed), 0);
+                drop(dialing);
+                homed_here(&client).await;
             });
         });
         assert_eq!(DIALS.load(Ordering::Relaxed), 1, "eight first requests, one dial");
@@ -710,10 +678,10 @@ mod tests {
 
         with_reactor(|runtime| {
             runtime.block_on(async {
-                let homed_a = dial(&parent, &connector, &identity, 101, Duration::from_secs(5))
+                let homed_a = dial(&parent, &connector, &identity, 101)
                     .await
                     .unwrap();
-                let homed_b = dial(&parent, &connector, &identity, 102, Duration::from_secs(5))
+                let homed_b = dial(&parent, &connector, &identity, 102)
                     .await
                     .unwrap();
 
