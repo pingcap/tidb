@@ -4003,7 +4003,17 @@ func ftsMatchWordParserArg(call *ast.FuncCallExpr) (*expression.Constant, error)
 			return nil, plannererrors.ErrWrongUsage.FastGen("FTS_MATCH_WORD fields must be columns")
 		}
 	}
-	return expression.NewFTSParserArg(names)
+	var options expression.FTSWordOptions
+	if opts := call.FTSOptions; opts != nil {
+		options.Operator = opts.Operator
+		if opts.Distance != nil {
+			options.Distance = *opts.Distance
+		}
+		if opts.LastAsPrefix != nil {
+			options.LastAsPrefix = *opts.LastAsPrefix
+		}
+	}
+	return expression.NewFTSMatchWordArg(names, options)
 }
 
 // Now TableName in expression only used by sequence function like nextval(seq).

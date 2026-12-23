@@ -619,13 +619,14 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		}, clause.Fields)
 	})
 
-	t.Run("match word rejects an explicit exact analyzer", func(t *testing.T) {
-		ds, _, _, _ := newMultiColumnFTSDataSource("STANDARD", "EXACT")
-
-		require.ErrorContains(t, resolveFTS(ds), "does not support fields using the EXACT parser")
-		require.NotEmpty(t, ds.AllConds)
-		require.NotEmpty(t, ds.PushedDownConds)
-		require.Nil(t, ds.FTSQueryInfo())
+	t.Run("match word supports explicit and implicit exact text fields", func(t *testing.T) {
+		for _, parser := range []string{"EXACT", ""} {
+			ds, _, _, body := newMultiColumnFTSDataSource("STANDARD", parser)
+			require.NoError(t, resolveFTS(ds))
+			clause := decodeQueryClause(t, ds.FTSQueryInfo())
+			require.Len(t, clause.Fields, 2)
+			require.Equal(t, expression.QueryField{ColID: body.ID, IndexField: string(ast.FullTextParserTypeExactV1)}, clause.Fields[1])
+		}
 	})
 
 	t.Run("compound full-text query serializes the rebuilt expression tree", func(t *testing.T) {
@@ -948,15 +949,6 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.ErrorContains(t, resolveFTS(ds), "matching current TiFlash full-text index path")
 		requireExpressionSliceIdentity(t, []expression.Expression{predicate}, ds.AllConds)
 		requireExpressionSliceIdentity(t, []expression.Expression{predicate}, ds.PushedDownConds)
-		require.Nil(t, ds.FTSQueryInfo())
-	})
-
-	t.Run("match word rejects an implicitly selected exact analyzer", func(t *testing.T) {
-		ds, _, _, _ := newMultiColumnFTSDataSource("", "")
-
-		require.ErrorContains(t, resolveFTS(ds), "does not support fields using the EXACT parser")
-		require.NotEmpty(t, ds.AllConds)
-		require.NotEmpty(t, ds.PushedDownConds)
 		require.Nil(t, ds.FTSQueryInfo())
 	})
 
@@ -2060,15 +2052,15 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		require.Nil(t, rebuilt)
 	})
 
-	t.Run("match word rejects exact and resolves supported analyzers", func(t *testing.T) {
+	t.Run("match word resolves text analyzers including exact", func(t *testing.T) {
 		query := expression.NewStrConst("hello")
 		singleAnalyzerColumn := exactColumn.Clone().(*expression.Column)
 		for _, parser := range []string{"", "EXACT"} {
 			input := newFTSMatchWord([]string{parser}, query, singleAnalyzerColumn)
 			rebuilt, ok, err := bindings.checkExprCoveredByColumnarFTSAndRebuild(ctx, input, table, index)
-			require.False(t, ok)
-			require.Nil(t, rebuilt)
-			require.ErrorContains(t, err, "does not support fields using the EXACT parser")
+			require.NoError(t, err)
+			require.True(t, ok)
+			requireBoundParser(t, rebuilt, ast.FullTextParserTypeExactV1)
 		}
 
 		input := newFTSMatchWord([]string{"NGRAM"}, query, textColumn)
@@ -2088,7 +2080,7 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		rebuilt, ok, err := bindings.checkExprCoveredByColumnarFTSAndRebuild(ctx, input, table, index)
 		require.False(t, ok)
 		require.Nil(t, rebuilt)
-		require.ErrorContains(t, err, "FTS_MATCH_WORD does not support fields using the EXACT parser")
+		require.ErrorContains(t, err, "FTS_MATCH_WORD requires a text column for the EXACT parser")
 	})
 
 	t.Run("match word keeps parser selections scoped to field occurrences", func(t *testing.T) {

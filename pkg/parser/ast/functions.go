@@ -619,6 +619,68 @@ type FuncCallExpr struct {
 	FnName CIStr
 	// Args is the function args.
 	Args []ExprNode
+	// FTSOptions holds literal named options separately from column expressions.
+	FTSOptions *FTSMatchWordOptions
+}
+
+// FTSMatchWordOptions preserves explicit defaults for SQL restoration.
+type FTSMatchWordOptions struct {
+	Operator     string
+	Distance     *int64
+	LastAsPrefix *bool
+}
+
+// Set validates one named literal. Option names and operators are case insensitive.
+func (o *FTSMatchWordOptions) Set(name string, value any) error {
+	duplicate := func() error { return errors.Errorf("duplicate FTS_MATCH_WORD option %s", name) }
+	switch strings.ToLower(name) {
+	case "operator":
+		if o.Operator != "" {
+			return duplicate()
+		}
+		operator, _ := value.(string)
+		operator = strings.ToUpper(operator)
+		if operator != "AND" && operator != "OR" {
+			return errors.New("FTS_MATCH_WORD operator must be 'AND' or 'OR'")
+		}
+		o.Operator = operator
+	case "distance":
+		if o.Distance != nil {
+			return duplicate()
+		}
+		distance, ok := value.(int64)
+		if !ok || distance < 0 || distance > 2 {
+			return errors.New("FTS_MATCH_WORD distance must be 0, 1 or 2")
+		}
+		o.Distance = &distance
+	case "last_as_prefix":
+		if o.LastAsPrefix != nil {
+			return duplicate()
+		}
+		prefix, ok := value.(bool)
+		if !ok {
+			return errors.New("FTS_MATCH_WORD last_as_prefix must be TRUE or FALSE")
+		}
+		o.LastAsPrefix = &prefix
+	default:
+		return errors.Errorf("unknown FTS_MATCH_WORD option %s", name)
+	}
+	return nil
+}
+
+func (o *FTSMatchWordOptions) restore(ctx *format.RestoreCtx) {
+	if o.Operator != "" {
+		ctx.WriteKeyWord(", OPERATOR => ")
+		ctx.WriteString(o.Operator)
+	}
+	if o.Distance != nil {
+		ctx.WriteKeyWord(", DISTANCE => ")
+		ctx.WritePlainf("%d", *o.Distance)
+	}
+	if o.LastAsPrefix != nil {
+		ctx.WriteKeyWord(", LAST_AS_PREFIX => ")
+		ctx.WriteKeyWord(fmt.Sprint(*o.LastAsPrefix))
+	}
 }
 
 // Restore implements Node interface.
@@ -735,6 +797,9 @@ func (n *FuncCallExpr) Restore(ctx *format.RestoreCtx) error {
 			}
 		}
 	}
+	if n.FTSOptions != nil {
+		n.FTSOptions.restore(ctx)
+	}
 	ctx.WritePlain(")")
 	return nil
 }
@@ -783,6 +848,11 @@ func (n *FuncCallExpr) Format(w io.Writer) {
 			if i != len(n.Args)-1 {
 				fmt.Fprint(w, ", ")
 			}
+		}
+		if n.FTSOptions != nil {
+			var buf strings.Builder
+			n.FTSOptions.restore(format.NewRestoreCtx(format.DefaultRestoreFlags, &buf))
+			fmt.Fprint(w, buf.String())
 		}
 		fmt.Fprint(w, ")")
 	}

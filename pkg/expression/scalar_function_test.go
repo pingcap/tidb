@@ -258,6 +258,39 @@ func TestFTSMatchWordParserArgument(t *testing.T) {
 	_, err = NewFTSParserArg([]string{"not a parser"})
 	require.Error(t, err)
 
+	t.Run("word options survive cloning and affect scoring identity", func(t *testing.T) {
+		options := FTSWordOptions{Operator: "AND", Distance: 1, LastAsPrefix: true}
+		arg, err := NewFTSMatchWordArg([]string{"STANDARD"}, options)
+		require.NoError(t, err)
+		fn, err := NewFunction(ctx, ast.FTSMatchWord, standard.RetType, NewStrConst("hello"), column, arg)
+		require.NoError(t, err)
+		match := fn.Clone().(*ScalarFunction)
+		require.False(t, standard.Equals(match))
+		require.NotEqual(t, standard.HashCode(), match.HashCode())
+		require.NotEqual(t, hash64(standard), hash64(match))
+		info := InterpretFullTextSearchExpr(match)
+		require.Equal(t, options, info.Clause.WordOptions)
+		require.Equal(t, "STANDARD_V1", info.Clause.Fields[0].IndexField)
+		wire, err := FTSQueryExpressionToPB(ctx, &mock.Client{}, match, map[*ScalarFunction]*QueryClause{match: info.Clause})
+		require.NoError(t, err)
+		require.Len(t, wire.Children, 2)
+		require.JSONEq(t, `{"version":1,"score_mode":"inherit","query":"hello",
+			"fields":[{"col_id":11,"index_field":"STANDARD_V1"}],
+			"word_options":{"operator":"AND","distance":1,"last_as_prefix":true}}`, string(wire.Val))
+		require.True(t, FTSQueryPBMatchesScoringExpr(&wire, wire))
+		for _, other := range []FTSWordOptions{
+			{Operator: "OR", Distance: 1, LastAsPrefix: true},
+			{Operator: "AND", Distance: 2, LastAsPrefix: true},
+			{Operator: "AND", Distance: 1},
+		} {
+			candidate := wire
+			info.Clause.WordOptions = other
+			candidate.Val, err = json.Marshal(info.Clause)
+			require.NoError(t, err)
+			require.False(t, FTSQueryPBMatchesScoringExpr(&wire, candidate))
+		}
+	})
+
 	// Each nested FTS leaf consumes its own selectors. The wire children
 	// retain the query and column, and Val carries the bound analyzers.
 	root := NewFunctionInternal(ctx, ast.LogicAnd, types.NewFieldType(mysql.TypeTiny), standard, ngram)
@@ -272,6 +305,7 @@ func TestFTSMatchWordParserArgument(t *testing.T) {
 		leaf := wire.Children[i]
 		require.Equal(t, tipb.ScalarFuncSig_FTSMatchWord, leaf.Sig)
 		require.Len(t, leaf.Children, 2)
+		require.NotContains(t, string(leaf.Val), "word_options")
 		clause, err := DecodeFTSQueryClause(*leaf)
 		require.NoError(t, err)
 		require.Equal(t, name, clause.Fields[0].IndexField)

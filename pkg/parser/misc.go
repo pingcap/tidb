@@ -124,6 +124,7 @@ func init() {
 	initTokenString("&^", andnot)
 	initTokenString(":=", assignmentEq)
 	initTokenString("<=>", nulleq)
+	initTokenString("=>", namedArgArrow)
 	initTokenString(">=", ge)
 	initTokenString("<=", le)
 	initTokenString("!=", neq)

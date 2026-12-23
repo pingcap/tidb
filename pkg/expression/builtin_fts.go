@@ -123,13 +123,17 @@ func (c *ftsMatchWordFunctionClass) getFunction(ctx BuildContext, args []Express
 		args = append(args, parserArg)
 	}
 	argsMatch := args[1 : len(args)-1]
-	if _, ok := ftsParserNames(args[len(args)-1], len(argsMatch)); !ok {
-		return nil, errors.New("invalid FTS_MATCH_WORD parser argument")
+	if _, _, ok := decodeFTSMatchWordArg(args[len(args)-1], len(argsMatch)); !ok {
+		return nil, errors.New("invalid FTS_MATCH_WORD parser or options argument")
 	}
 	for _, arg := range argsMatch {
 		_, ok := arg.(*Column)
 		if !ok {
 			return nil, ErrNotSupportedYet.GenWithStackByArgs("not matching a column")
+		}
+		// Reject native EXACT columns before a string cast hides the column.
+		if arg.GetType(ctx.GetEvalCtx()).EvalType() != types.ETString {
+			return nil, errors.New("FTS_MATCH_WORD requires a string column")
 		}
 	}
 
