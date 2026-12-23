@@ -916,9 +916,37 @@ func TestSetDDLReorgMaxWriteSpeed(t *testing.T) {
 }
 
 func TestLoadDDLDistributeVars(t *testing.T) {
+	// Register cleanup before creating the store so the limits are restored after domain shutdown.
+	prevDDLLimit := variable.DDLReorgTaskConcurrencyLimit.Load()
+	prevDXFLimit := variable.DXFTaskConcurrencyLimit.Load()
+	t.Cleanup(func() {
+		variable.DDLReorgTaskConcurrencyLimit.Store(prevDDLLimit)
+		variable.DXFTaskConcurrencyLimit.Store(prevDXFLimit)
+	})
+
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
+
+	const limits = "select @@global.tidb_ddl_reorg_task_concurrency_limit, @@global.tidb_dxf_task_concurrency_limit"
+	tk.MustQuery(limits).Check(testkit.Rows("0 0"))
+	for _, name := range []string{variable.TiDBDDLReorgTaskConcurrencyLimit, variable.TiDBDXFTaskConcurrencyLimit} {
+		tk.MustExecToErr("set session " + name + " = 64")
+		tk.MustGetDBError("set global "+name+" = invalid_val", variable.ErrWrongTypeForVar)
+	}
+	tk.MustExec("set global tidb_ddl_reorg_task_concurrency_limit = 128")
+	require.Equal(t, int32(128), variable.DDLReorgTaskConcurrencyLimit.Load())
+	require.Zero(t, variable.DXFTaskConcurrencyLimit.Load())
+	tk.MustExec("set global tidb_dxf_task_concurrency_limit = 1000")
+	tk.MustQuery(limits).Check(testkit.Rows("128 1000"))
+	tk.MustExec("set global tidb_ddl_reorg_task_concurrency_limit = 129")
+	tk.MustExec("set global tidb_dxf_task_concurrency_limit = 1001")
+	tk.MustQuery(limits).Check(testkit.Rows("128 1000"))
+	tk.MustExec("set global tidb_ddl_reorg_task_concurrency_limit = 0")
+	require.Zero(t, variable.DDLReorgTaskConcurrencyLimit.Load())
+	require.Equal(t, int32(1000), variable.DXFTaskConcurrencyLimit.Load())
+	tk.MustExec("set global tidb_dxf_task_concurrency_limit = default")
+	require.Zero(t, variable.DXFTaskConcurrencyLimit.Load())
 
 	require.Equal(t, variable.DefTiDBEnableDistTask, variable.EnableDistTask.Load())
 	tk.MustGetDBError("set @@global.tidb_enable_dist_task = invalid_val", variable.ErrWrongValueForVar)
