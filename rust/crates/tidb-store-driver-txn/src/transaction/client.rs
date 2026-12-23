@@ -37,7 +37,8 @@ pub struct TikvTxn<S: PdClient> {
     pub(crate) read_only: bool,
     /// Go `ctx.Value(util.CommitDetailCtxKey)` of the statement that commits.
     pub(crate) commit_details: Option<tikv_client::util::SharedCommitDetails>,
-    store: TikvStore<S>,
+    /// The node's store, shared with the opener.
+    store: Arc<TikvStore<S>>,
     /// Go's `ctx` for this transaction's RPCs.
     calls: CallSlot,
 
@@ -173,7 +174,7 @@ impl<S: PdClient> TikvTxn<S> {
     /// Go `tikvStore.Begin` at `start_ts`: the store's own transaction, with
     /// its lock resolver context, read validation and txn safe point.
     pub fn new_opened(
-        store: &TikvStore<S>,
+        store: &Arc<TikvStore<S>>,
         start_ts: u64,
         read_only: bool,
         authority_id: u64,
@@ -278,7 +279,7 @@ impl<S: PdClient> TikvTxn<S> {
     /// [`Self::new_opened`] with Go `tikv.WithPipelinedTxn`'s options: a
     /// pipelined transaction, whose MemDB flushes while it runs.
     pub fn new_opened_with(
-        store: &TikvStore<S>,
+        store: &Arc<TikvStore<S>>,
         start_ts: u64,
         read_only: bool,
         pipelined: Option<tikv_client::PipelinedTxnOptions>,
@@ -294,7 +295,7 @@ impl<S: PdClient> TikvTxn<S> {
 
     /// Go `NewTiKVTxn(txn *tikv.KVTxn)`: TiDB's transaction over a begun
     /// client transaction, with Go `newTiKVTxn`'s `SetKVFilter(TiDBKVFilter{})`.
-    pub fn new_tikv_txn(store: &TikvStore<S>, mut transaction: tikv_client::Transaction<S>) -> Self {
+    pub fn new_tikv_txn(store: &Arc<TikvStore<S>>, mut transaction: tikv_client::Transaction<S>) -> Self {
         let calls = CallSlot::default();
         transaction.add_rpc_interceptor(calls.interceptor());
         transaction.set_kv_filter(crate::session_commit_protocol::default_tidb_kv_filter());
@@ -302,7 +303,7 @@ impl<S: PdClient> TikvTxn<S> {
     }
 
     fn from_kv_txn(
-        store: &TikvStore<S>,
+        store: &Arc<TikvStore<S>>,
         mut transaction: tikv_client::Transaction<S>,
         read_only: bool,
         authority_id: u64,
@@ -328,7 +329,7 @@ impl<S: PdClient> TikvTxn<S> {
             pipelined_dml,
             read_only,
             commit_details: None,
-            store: store.clone(),
+            store: Arc::clone(store),
             calls,
             sql_staging: false,
             check_existence: false,
@@ -357,9 +358,7 @@ impl<S: PdClient> TikvTxn<S> {
         pipelined: Option<tikv_client::PipelinedTxnOptions>,
         calls: &CallSlot,
     ) -> Result<tikv_client::Transaction<S>, tidb_kv::Error> {
-        let options = TransactionOptions::new_optimistic()
-            .drop_check(tikv_client::CheckLevel::Warn)
-            .start_timestamp(Timestamp::from_version(start_ts));
+        let options = TransactionOptions::new_optimistic().drop_check(tikv_client::CheckLevel::Warn);
         let options = if read_only {
             options.read_only()
         } else {
@@ -370,7 +369,8 @@ impl<S: PdClient> TikvTxn<S> {
             None => options,
         };
         let mut transaction = store
-            .block_on_client(store.store().begin_with_options(options))
+            .store()
+            .begin_with_start_ts(Timestamp::from_version(start_ts), options)
             .map_err(Self::client_read_error)?;
         transaction.add_rpc_interceptor(calls.interceptor());
         // Go `newTiKVTxn` -> `txn.SetKVFilter(TiDBKVFilter{})`.

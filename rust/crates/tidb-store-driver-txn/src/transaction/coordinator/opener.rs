@@ -36,7 +36,7 @@ use super::{CommitProtocol, TikvTxn};
 /// resolver, oracle, PD client and txn safe point every transaction it opens
 /// shares.
 pub struct TikvStorage<S: tikv_client::PdClient = PdRpcClient> {
-    store: TikvStore<S>,
+    store: Arc<TikvStore<S>>,
     timeout: Duration,
     protocol: CommitProtocol,
     /// Resource group every transaction and direct MaxTS snapshot opened
@@ -51,7 +51,7 @@ pub struct TikvStorage<S: tikv_client::PdClient = PdRpcClient> {
 impl<S: tikv_client::PdClient> Clone for TikvStorage<S> {
     fn clone(&self) -> Self {
         Self {
-            store: self.store.clone(),
+            store: Arc::clone(&self.store),
             timeout: self.timeout,
             protocol: self.protocol,
             resource_group_name: self.resource_group_name.clone(),
@@ -105,7 +105,8 @@ where
         // Go `store/driver/txn` imports `tablecodec`, whose `init` has run
         // before any transaction of this store tags a request.
         tidb_tablecodec::init();
-        let cop_store: Arc<dyn tidb_copr::cop_store::NativeCopStore> = Arc::new(store.clone());
+        let store = Arc::new(store);
+        let cop_store: Arc<dyn tidb_copr::cop_store::NativeCopStore> = Arc::clone(&store) as _;
         Ok(Self {
             store,
             timeout,
@@ -348,7 +349,7 @@ where
         encoded_key: &[u8],
         start_ts: u64,
     ) -> Result<tikv_client::proto::kvrpcpb::MvccGetByKeyResponse, String> {
-        tidb_kv::tikv_region_store::TikvRegionStore::new(self.store.clone(), Vec::new())
+        tidb_kv::tikv_region_store::TikvRegionStore::new(TikvStore::clone(&self.store), Vec::new())
             .mvcc_get_by_key_with_ts(encoded_key, start_ts)
     }
 }

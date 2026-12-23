@@ -34,7 +34,7 @@ use tikv_client::TimestampExt;
 /// Go `mockstore`'s `tikv.NewTestTiKVStore` over unistore: client-rust's
 /// store over unistore's PD and RPC clients, which reach one handler.
 struct Store {
-    tikv_store: TikvStore<StorePdClient>,
+    tikv_store: Arc<TikvStore<StorePdClient>>,
     runtime: Arc<tokio::runtime::Runtime>,
     regions: Arc<tidb_unistore_tikv::region_manager::MockRegionManager>,
 }
@@ -53,7 +53,7 @@ impl Store {
                 .unwrap();
         Self {
             runtime: Arc::clone(tikv_store.runtime()),
-            tikv_store,
+            tikv_store: Arc::new(tikv_store),
             regions,
         }
     }

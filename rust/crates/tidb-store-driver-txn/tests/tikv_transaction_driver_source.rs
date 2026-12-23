@@ -91,7 +91,7 @@ fn txn_on(
             tikv_client::Config::default(),
         ))
         .expect("a store over the mock PD");
-    TikvTxn::new_tikv_txn(&tidb_kv::driver::tikv_store::TikvStore::new(runtime.clone(), store), transaction)
+    TikvTxn::new_tikv_txn(&std::sync::Arc::new(tidb_kv::driver::tikv_store::TikvStore::new(runtime.clone(), store)), transaction)
 }
 
 
