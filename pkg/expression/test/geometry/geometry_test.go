@@ -77,11 +77,13 @@ var geometryFunctions = map[string]string{
 	"st_geomfromwkb":      "ST_GeomFromWKB(0x0101000000000000000000F03F0000000000000040)",
 	"st_geometryfromwkb":  "ST_GeometryFromWKB(0x0101000000000000000000F03F0000000000000040)",
 	"st_geomfromewkb":     "ST_GeomFromEWKB(0x0101000020E6100000000000000000F03F0000000000000040)",
+	"st_geomfromewkt":     "ST_GeomFromEWKT('SRID=4326;POINT(1 2)')",
 	"st_astext":           "ST_AsText(0x000000000101000000000000000000F03F0000000000000040)",
 	"st_aswkt":            "ST_AsWKT(0x000000000101000000000000000000F03F0000000000000040)",
 	"st_asbinary":         "ST_AsBinary(0x000000000101000000000000000000F03F0000000000000040)",
 	"st_aswkb":            "ST_AsWKB(0x000000000101000000000000000000F03F0000000000000040)",
 	"st_asewkb":           "ST_AsEWKB(0x000000000101000000000000000000F03F0000000000000040)",
+	"st_asewkt":           "ST_AsEWKT(0x000000000101000000000000000000F03F0000000000000040)",
 }
 
 // TestGeometryFunctionGate: without types.GeometryEnabled a geometry function is 1305, and
@@ -303,7 +305,7 @@ func TestGeometryWKB(t *testing.T) {
 		"0x000000000102000000010000000000000000000000000000000000F03F",
 		"0x000000000103000000010000000300000000000000000000000000000000000000000000000000F03F000000000000F03F00000000000000000000000000000000",
 	} {
-		for call, fn := range map[string]string{"ST_AsBinary": "st_aswkb", "ST_AsWKB": "st_aswkb", "ST_AsEWKB": "st_asewkb", "ST_AsText": "st_astext", "ST_AsWKT": "st_astext"} {
+		for call, fn := range map[string]string{"ST_AsBinary": "st_aswkb", "ST_AsWKB": "st_aswkb", "ST_AsEWKB": "st_asewkb", "ST_AsText": "st_astext", "ST_AsWKT": "st_astext", "ST_AsEWKT": "st_asewkt"} {
 			requireSQLError(t, tk, "SELECT "+call+"("+b+")", sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function " + fn + "."})
 		}
 	}
@@ -319,7 +321,7 @@ func TestGeometryWKB(t *testing.T) {
 		"'abcdefghijklmnopqrstuvwxy'",
 		"0x0000000000200000013FF00000000000004000000000000000",
 	} {
-		for _, call := range []string{"ST_AsText(%s)", "ST_AsWKT(%s, 'axis-order=long-lat')", "ST_AsBinary(%s)", "ST_AsWKB(%s)", "ST_AsEWKB(%s)"} {
+		for _, call := range []string{"ST_AsText(%s)", "ST_AsWKT(%s, 'axis-order=long-lat')", "ST_AsBinary(%s)", "ST_AsWKB(%s)", "ST_AsEWKB(%s)", "ST_AsEWKT(%s)"} {
 			requireSQLError(t, tk, "SELECT "+fmt.Sprintf(call, b), wrongEndianess)
 		}
 	}
@@ -595,6 +597,53 @@ func TestGeometryEWKB(t *testing.T) {
 		"Latitude 100.000000 is out of range in function st_geomfromewkb. It must be within [-90.000000, 90.000000]."})
 }
 
+func TestGeometryEWKT(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+
+	// TiDB-only functions, not in MySQL: PostGIS's EWKT, longitude first.
+	tk.MustQuery("SELECT HEX(ST_GeomFromEWKT('SRID=4326;POINT(1 2)')), ST_AsText(ST_GeomFromEWKT('SRID=4326;POINT(1 2)'))").Check(
+		testkit.Rows("E61000000101000000000000000000F03F0000000000000040 POINT(2 1)"))
+	for _, c := range []struct{ in, out string }{
+		{"SRID=4326;POINT(1 2)", "SRID=4326;POINT(1 2)"},
+		{"POINT Z (1 2 3)", "POINT(1 2 3)"},
+		{"srid=3857;LINESTRING M (1 2 3,4 5 6)", "SRID=3857;LINESTRINGM(1 2 3,4 5 6)"},
+		{"SRID=4326;MULTIPOINT((1 2),EMPTY)", "SRID=4326;MULTIPOINT(1 2,EMPTY)"},
+		{"POLYGON EMPTY", "POLYGON EMPTY"},
+		{"POINT Z EMPTY", "POINTZ EMPTY"},
+		{"GEOMETRYCOLLECTION(POINT(1 2 3 4),LINESTRING ZM EMPTY)", "GEOMETRYCOLLECTIONZM(POINTZM(1 2 3 4),LINESTRINGZM EMPTY)"},
+		{"SRID=12345;POINT(500 100)", "SRID=12345;POINT(500 100)"},
+	} {
+		tk.MustQuery("SELECT ST_AsEWKT(ST_GeomFromEWKT('" + c.in + "'))").Check(testkit.Rows(c.out))
+	}
+	// The same value as through EWKB.
+	for _, ewkb := range []string{
+		"0101000020E61000000000000000000040000000000000F03F",
+		"01010000A0110F0000000000000000F03F00000000000000400000000000000840",
+		"01010000E0E6100000000000000000F03F000000000000004000000000000008400000000000001040",
+		"01020000200000000000000000",
+		"0101000020E6100000000000000000F87F000000000000F87F",
+	} {
+		tk.MustQuery("SELECT HEX(ST_GeomFromEWKT(ST_AsEWKT(ST_GeomFromEWKB(0x" + ewkb + ")))) = HEX(ST_GeomFromEWKB(0x" + ewkb + "))").Check(testkit.Rows("1"))
+	}
+	// ST_AsEWKT also takes a bare value.
+	tk.MustQuery("SELECT ST_AsEWKT(0xE610000001010000000000000000000040000000000000F03F)").Check(testkit.Rows("SRID=4326;POINT(2 1)"))
+
+	// Without SRID=n; the SRID is 0, MySQL's Cartesian plane.
+	tk.MustExec("CREATE TABLE p (p POINT SRID 4326)")
+	tk.MustGetErrCode("INSERT INTO p VALUES (ST_GeomFromEWKT('POINT(1 2)'))", errno.ErrWrongSRIDForColumn)
+	tk.MustExec("INSERT INTO p VALUES (ST_GeomFromEWKT('SRID=4326;POINT(1 2)'))")
+	tk.MustQuery("SELECT ST_AsEWKT(p), ST_AsText(p) FROM p").Check(testkit.Rows("SRID=4326;POINT(1 2) POINT(2 1)"))
+
+	for _, ewkt := range []string{"", "POINT(1 2", "SRID=-1;POINT(1 2)", "SRID=4326POINT(1 2)", "LINESTRING(0 0)", "CIRCULARSTRING(0 0,1 1,2 0)"} {
+		requireSQLError(t, tk, "SELECT ST_GeomFromEWKT('"+ewkt+"')", sqlError{code: errno.ErrGISInvalidData, state: "22023"})
+	}
+	requireSQLError(t, tk, "SELECT ST_GeomFromEWKT(p) FROM p", sqlError{code: errno.ErrGISInvalidData, state: "22023"})
+	requireSQLError(t, tk, "SELECT ST_GeomFromEWKT('SRID=4326;POINT(0 100)')", sqlError{code: errno.ErrLatitudeOutOfRange, state: "22S03"})
+	requireSQLError(t, tk, "SELECT ST_AsEWKT(0x01)", sqlError{code: errno.ErrGISInvalidData, state: "22023"})
+}
+
 // TestGeometryZMRoundTrip: Z and M come back byte for byte through WKT and WKB, on SRID 0 and
 // 4326, with each axis order.
 func TestGeometryZMRoundTrip(t *testing.T) {
@@ -638,14 +687,15 @@ func TestGeometryIONull(t *testing.T) {
 		"ST_GeometryFromText(NULL)", "ST_GeomFromWKB(NULL)", "ST_GeomFromWKB(" + wkb + ", NULL)", "ST_GeomFromWKB(" + wkb + ", 0, NULL)",
 		"ST_GeometryFromWKB(NULL)", "ST_AsText(NULL)", "ST_AsText(" + g + ", NULL)", "ST_AsText(NULL, 'x=1')", "ST_AsWKT(NULL)",
 		"ST_AsBinary(NULL)", "ST_AsBinary(" + g + ", NULL)", "ST_AsWKB(NULL)", "ST_AsEWKB(NULL)", "ST_GeomFromEWKB(NULL)",
+		"ST_AsEWKT(NULL)", "ST_GeomFromEWKT(NULL)",
 	} {
 		tk.MustQuery("SELECT " + e + " IS NULL").Check(testkit.Rows("1"))
 	}
 	// A geometry column holding NULL, and a prepared-statement parameter.
 	tk.MustExec("CREATE TABLE t (g GEOMETRY)")
 	tk.MustExec("INSERT INTO t VALUES (NULL)")
-	tk.MustQuery("SELECT ST_AsText(g) IS NULL, ST_AsEWKB(g) IS NULL, ST_GeomFromWKB(g) IS NULL, ST_GeomFromEWKB(g) IS NULL FROM t").Check(
-		testkit.Rows("1 1 1 1"))
+	tk.MustQuery("SELECT ST_AsText(g) IS NULL, ST_AsEWKB(g) IS NULL, ST_GeomFromWKB(g) IS NULL, ST_GeomFromEWKB(g) IS NULL, ST_AsEWKT(g) IS NULL FROM t").Check(
+		testkit.Rows("1 1 1 1 1"))
 	tk.MustExec("PREPARE s FROM 'SELECT ST_AsText(ST_GeomFromText(?, ?)) IS NULL'")
 	tk.MustExec("SET @w = 'POINT(1 2)', @srid = NULL")
 	tk.MustQuery("EXECUTE s USING @w, @srid").Check(testkit.Rows("1"))
@@ -1066,8 +1116,8 @@ func TestGeometryResultTypes(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("CREATE TABLE t (g GEOMETRY, w TEXT)")
-	rs, err := tk.Exec(`SELECT ST_GeomFromText(w), ST_GeomFromWKB(w), ST_GeomFromEWKB(w),
-		ST_AsText(g), ST_AsBinary(g), ST_AsEWKB(g) FROM t`)
+	rs, err := tk.Exec(`SELECT ST_GeomFromText(w), ST_GeomFromWKB(w), ST_GeomFromEWKB(w), ST_GeomFromEWKT(w),
+		ST_AsText(g), ST_AsBinary(g), ST_AsEWKB(g), ST_AsEWKT(g) FROM t`)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, rs.Close()) }()
 	got := make([]string, 0, len(rs.Fields()))
@@ -1076,7 +1126,7 @@ func TestGeometryResultTypes(t *testing.T) {
 		got = append(got, fmt.Sprintf("%s %d %d", types.TypeToStr(tp.GetType(), tp.GetCharset()), tp.GetFlen(), tp.GetDecimal()))
 	}
 	require.Equal(t, []string{
-		"geometry -1 0", "geometry -1 0", "geometry -1 0",
-		"longtext 4294967295 -1", "longblob 4294967295 -1", "longblob 4294967295 -1",
+		"geometry -1 0", "geometry -1 0", "geometry -1 0", "geometry -1 0",
+		"longtext 4294967295 -1", "longblob 4294967295 -1", "longblob 4294967295 -1", "longtext 4294967295 -1",
 	}, got)
 }
