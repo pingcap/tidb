@@ -1801,6 +1801,16 @@ up there; a thread without a scope, or one whose runtime retired, gets an
 error. Serial tests: `two_keyspaces_keep_their_own_import_jobs`,
 `two_keyspaces_run_ddl_with_colliding_ids_at_once`.
 
+**TiCDC changefeeds.** TiCDC is a process of its own, whose changefeeds each
+belong to one keyspace and read that keyspace's data from storage. The server
+only has to find them: IMPORT INTO and RESTORE stop while a changefeed would
+miss their rows. TiCDC keeps them in the cluster's etcd without a keyspace
+prefix (`/tidb/cdc/<cluster>/<keyspace>/changefeed/…`), so a tenant's own client
+finds none and the cluster's client finds every tenant's. The check reads
+through `tidb-cdcutil/src/keyspace_etcd.rs`, which shows the statement's
+keyspace's changefeeds only. Go's NextGen server reads under the tenant's prefix
+and finds none. Test: `a_keyspace_sees_its_own_changefeeds_only`.
+
 ## 7. Isolation and security
 
 - **Data.** The API v2 keyspace prefix in each runtime's store codec is the same
