@@ -53,7 +53,7 @@ func IsMissingSchemaObject(err error) bool {
 
 // IsStaleBindingError identifies build errors that can be skipped for stored
 // bindings after privilege checks. Schema changes can invalidate partition
-// references, column resolution, GROUP BY dependencies or SELECT * arity.
+// references, column resolution, GROUP BY dependencies or SELECT * expansion.
 func IsStaleBindingError(err error) bool {
 	// Subquery arity errors can originate in either the expression or planner class.
 	if e, ok := errors.Cause(err).(*errors.Error); ok && e.Code() == mysql.ErrOperandColumns {
@@ -61,6 +61,7 @@ func IsStaleBindingError(err error) bool {
 	}
 	return IsMissingSchemaObject(err) || ErrPartitionClauseOnNonpartitioned.Equal(err) ||
 		ErrAmbiguous.Equal(err) || ErrFieldNotInGroupBy.Equal(err) ||
+		dbterror.ErrViewWrongList.Equal(err) || ErrDupFieldName.Equal(err) ||
 		ErrWrongNumberOfColumnsInSelect.Equal(err) || ErrWrongValueCountOnRow.Equal(err)
 }
 

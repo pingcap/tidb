@@ -190,6 +190,8 @@ func TestCheckBindingPrivileges(t *testing.T) {
 func TestExplainExploreBindings(t *testing.T) {
 	t.Run("AnalyzeHypoIndex", testExplainExploreAnalyzeHypoIndex)
 	t.Run("SetVar", testExplainExploreSetVar)
+	t.Run("Snapshot", testExplainExploreSnapshot)
+	t.Run("BoundUpdate", testExplainExploreBoundUpdate)
 	t.Run("PooledSetVar", testExplainExplorePooledSetVar)
 	t.Run("StaleSchema", testExplainExploreStaleSchema)
 	t.Run("StaleSetOperation", testExplainExploreStaleSetOperation)
@@ -263,6 +265,61 @@ func testExplainExploreSetVar(t *testing.T) {
 	require.True(t, plannererrors.ErrUnknownColumn.Equal(err), "got %v", err)
 }
 
+func testExplainExploreSnapshot(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(a int)")
+	tk.MustExec("insert into t values (1)")
+	tk.MustExec("replace into mysql.tidb values ('tikv_gc_safe_point', '20060102-15:04:05 +0000 UTC', '')")
+	tk.MustExec("begin")
+	ts := tk.Session().GetSessionVars().TxnCtx.StartTS
+	tk.MustExec("rollback")
+	tk.MustExec("insert into t values (2)")
+	tk.MustExec(fmt.Sprintf("set tidb_snapshot='%d'", ts))
+
+	const sql = "select /*+ set_var(tidb_snapshot='oops') */ a from t"
+	tk.MustQuery(sql).Check(testkit.Rows("1"))
+	tk.MustQuery("select a from t").Check(testkit.Rows("1"))
+
+	// Privilege checks must also preserve the snapshot without a statement reset.
+	stmt, err := parser.New().ParseOneStmt(sql, "", "")
+	require.NoError(t, err)
+	require.NoError(t, bindinfo.CheckBindingPrivileges(tk.Session(), stmt))
+	require.Equal(t, ts, tk.Session().GetSessionVars().SnapshotTS)
+}
+
+func testExplainExploreBoundUpdate(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(a int, b int, key i(a) invisible)")
+	tk.MustExec("set tidb_opt_use_invisible_indexes=off")
+	const target = " t use index(i) set b=1 where a=1"
+	const explore = "explain explore 'update" + target + "'"
+	require.True(t, plannererrors.ErrKeyDoesNotExist.Equal(tk.QueryToErr(explore)))
+	tk.MustExec("create global binding using update /*+ set_var(tidb_opt_use_invisible_indexes=ON) */" + target)
+	for _, sql := range []string{"update" + target, "update /*+ set_var(tidb_opt_use_invisible_indexes=OFF) */" + target} {
+		tk.MustExec(sql)
+		tk.MustQuery("select @@last_plan_from_binding").Check(testkit.Rows("1"))
+		rows := tk.MustQuery("explain explore '" + sql + "'").Rows()
+		require.Len(t, rows, 1)
+		require.Contains(t, rows[0][1], "tidb_opt_use_invisible_indexes")
+		tk.MustQuery("select @@tidb_opt_use_invisible_indexes").Check(testkit.Rows("0"))
+	}
+	err := tk.QueryToErr("explain explore 'update t use index(missing) set b=1 where a=1'")
+	require.True(t, plannererrors.ErrKeyDoesNotExist.Equal(err), "got %v", err)
+
+	tk.MustExec("create user 'reader'@'%'")
+	tk.MustExec("grant select on test.t to 'reader'@'%'")
+	reader := testkit.NewTestKit(t, store)
+	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "reader", Hostname: "%"}, nil, nil, nil))
+	reader.MustExec("use test")
+	err = reader.QueryToErr(explore)
+	require.True(t, plannererrors.ErrPrivilegeCheckFail.Equal(err), "got %v", err)
+	require.ErrorContains(t, err, mysql.UpdatePriv.String())
+}
+
 func testExplainExplorePooledSetVar(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	caller := testkit.NewTestKit(t, store)
@@ -320,6 +377,24 @@ func testExplainExploreStaleSchema(t *testing.T) {
 		{"SubqueryArity", []string{"create table t(a int)", "create table sub(x int)"},
 			"select a from t where a in (select * from sub)", "alter table sub add column y int",
 			mysql.ErrOperandColumns, []string{"select on test.t", "select on test.sub"}},
+		{"DerivedAliases", []string{"create table derived_t(a int)"},
+			"select * from lateral (select * from derived_t) as d(x)", "alter table derived_t add column b int",
+			mysql.ErrViewWrongList, []string{"select on test.derived_t"}},
+		{"CTEAliases", []string{"create table cte_t(a int)"},
+			"with c(x) as (select * from cte_t) select * from c", "alter table cte_t add column b int",
+			mysql.ErrViewWrongList, []string{"select on test.cte_t"}},
+		{"DuplicateField", []string{"create table dup_t(a int)"},
+			"select * from (select *, 1 as b from dup_t) as d", "alter table dup_t add column b int",
+			mysql.ErrDupFieldName, []string{"select on test.dup_t"}},
+		{"NextVal", []string{"create table nt(a int, b int)", "create sequence ns"},
+			"select b, nextval(test.ns) from nt", "alter table nt drop column b",
+			mysql.ErrBadField, []string{"select on test.nt", "insert on test.ns"}},
+		{"SetVal", []string{"create table st(a int, b int)", "create sequence ss"},
+			"select b, setval(test.ss,100) from st", "alter table st drop column b",
+			mysql.ErrBadField, []string{"select on test.st", "insert on test.ss"}},
+		{"LastVal", []string{"create table lt(a int, b int)", "create sequence ls"},
+			"select b, lastval(test.ls) from lt", "alter table lt drop column b",
+			mysql.ErrBadField, []string{"select on test.lt", "select on test.ls"}},
 		{"InsertTarget", []string{"create table src(a int, b int)", "create table dst(a int)"},
 			"insert into dst select a from src", "alter table src drop column a",
 			mysql.ErrBadField, []string{"insert on test.dst", "select on test.src"}},

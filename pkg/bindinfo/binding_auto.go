@@ -26,9 +26,11 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
+	"github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	utilparser "github.com/pingcap/tidb/pkg/util/parser"
 	"go.uber.org/zap"
@@ -166,8 +168,45 @@ func callWithExploreSCtx(pool util.DestroyableSessionPool, stmtSCtx base.PlanCon
 
 func (ba *bindingAuto) checkSQLPrivileges(stmtSCtx base.PlanContext, db string, stmt ast.StmtNode) error {
 	return callWithExploreSCtx(ba.sPool, stmtSCtx, func(sctx sessionctx.Context) error {
-		sctx.GetSessionVars().CurrentDB = db
-		return CheckBindingPrivileges(sctx, stmt)
+		vars := sctx.GetSessionVars()
+		vars.CurrentDB = db
+		err := CheckBindingPrivileges(sctx, stmt)
+		if !plannererrors.ErrKeyDoesNotExist.Equal(err) || !stmtSCtx.GetSessionVars().UsePlanBaselines {
+			return err
+		}
+
+		// A matching binding can make an invisible index usable. Retry the caller's
+		// SQL with that setting, keeping its own index names and privilege checks.
+		// The first build may have rewritten the AST.
+		charset, collation := stmtSCtx.GetSessionVars().GetCharsetInfo()
+		retry, parseErr := parser.New().ParseOneStmt(stmt.OriginalText(), charset, collation)
+		if parseErr != nil {
+			return parseErr
+		}
+		binding, matched, _ := MatchSQLBinding(sctx, retry)
+		if !matched || binding.Hint == nil {
+			return err
+		}
+		for _, h := range binding.Hint.GetStmtHints() {
+			setVar, ok := h.HintData.(ast.HintSetVar)
+			if !ok || !strings.EqualFold(setVar.VarName, vardef.TiDBOptUseInvisibleIndexes) {
+				continue
+			}
+			// As in normal optimization, the binding overrides a conflicting SET_VAR.
+			for _, callerHint := range hint.ExtractTableHintsFromStmtNode(retry, nil) {
+				if v, ok := callerHint.HintData.(ast.HintSetVar); ok && strings.EqualFold(v.VarName, setVar.VarName) {
+					callerHint.HintData = setVar
+					return CheckBindingPrivileges(sctx, retry)
+				}
+			}
+			old, setErr := vars.SetSystemVarWithOldStateAsRet(setVar.VarName, setVar.Value)
+			if setErr != nil {
+				return err
+			}
+			vars.StmtCtx.AddSetVarHintRestore(setVar.VarName, old)
+			return CheckBindingPrivileges(sctx, retry)
+		}
+		return err
 	})
 }
 
@@ -216,6 +255,7 @@ type templateTableCollector struct {
 	tables       []*ast.TableName
 	outerTables  map[*ast.TableName]string
 	lockTargets  []*ast.TableName
+	seqWrites    []*ast.TableName
 	ctes         []string
 	scopeOffsets []int
 }
@@ -230,6 +270,9 @@ func (c *templateTableCollector) tableDB(table *ast.TableName) ast.CIStr {
 // An INSERT destination can also appear as a read in a nested SELECT. Only
 // the outer table occurrence is a write target, even when names are identical.
 func (c *templateTableCollector) privileges(stmt ast.StmtNode, table *ast.TableName) []mysql.PrivilegeType {
+	if slices.Contains(c.seqWrites, table) {
+		return []mysql.PrivilegeType{mysql.InsertPriv}
+	}
 	read := []mysql.PrivilegeType{mysql.SelectPriv}
 	alias, outer := c.outerTables[table]
 	if !outer {
@@ -263,6 +306,13 @@ func (c *templateTableCollector) privileges(stmt ast.StmtNode, table *ast.TableN
 
 func (c *templateTableCollector) Enter(n ast.Node) bool {
 	switch node := n.(type) {
+	case *ast.FuncCallExpr:
+		// NEXTVAL and SETVAL require INSERT on the sequence. LASTVAL is a read.
+		if (node.FnName.L == ast.NextVal || node.FnName.L == ast.SetVal) && len(node.Args) > 0 {
+			if seq, ok := node.Args[0].(*ast.TableNameExpr); ok {
+				c.seqWrites = append(c.seqWrites, seq.Name)
+			}
+		}
 	case *ast.DeleteTableList:
 		// These names reference FROM entries and may be aliases.
 		return true
