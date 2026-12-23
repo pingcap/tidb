@@ -28,7 +28,7 @@
 //! waiters hand the lock to the oldest of them, so no waiter starves.
 
 use std::panic::Location;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use event_listener::Event;
 
@@ -66,71 +66,114 @@ pub(crate) fn spin_for(mut try_acquire: impl FnMut() -> bool) -> bool {
 pub(crate) static SPINS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static PARKS: AtomicU64 = AtomicU64::new(0);
 
-const UNLOCKED: u32 = 0;
-const LOCKED: u32 = 1;
+/// The two sides of a full barrier between "store mine, then load yours" on
+/// two threads, where one side runs far more often than the other: Linux's
+/// `membarrier` makes every running thread of the process pass a full
+/// barrier, so the frequent side only keeps the compiler from reordering.
+/// Without it (another system, a sandbox that refuses the call) both sides
+/// use a fence.
+mod barrier {
+    use std::sync::atomic::{compiler_fence, fence, AtomicU8, Ordering};
+
+    /// No waiter asked yet: holders use a fence.
+    const UNKNOWN: u8 = 0;
+    /// Every waiter calls `membarrier`; holders need no fence.
+    const REGISTERED: u8 = 1;
+    const UNSUPPORTED: u8 = 2;
+    static MEMBARRIER: AtomicU8 = AtomicU8::new(UNKNOWN);
+
+    /// The frequent side, between its store and its load.
+    #[inline]
+    pub(super) fn holder() {
+        if MEMBARRIER.load(Ordering::Relaxed) == REGISTERED {
+            compiler_fence(Ordering::SeqCst);
+        } else {
+            fence(Ordering::SeqCst);
+        }
+    }
+
+    /// The rare side, between its store and its load. A holder skips its
+    /// fence only once a waiter found `membarrier` to work, and from then on
+    /// every waiter calls it.
+    pub(super) fn waiter() {
+        fence(Ordering::SeqCst);
+        if MEMBARRIER.load(Ordering::SeqCst) == UNKNOWN {
+            // The first waiters may race here: registering twice is allowed,
+            // and the first answer stands.
+            let state = if sys::register() { REGISTERED } else { UNSUPPORTED };
+            let _ = MEMBARRIER.compare_exchange(UNKNOWN, state, Ordering::SeqCst, Ordering::SeqCst);
+        }
+        if MEMBARRIER.load(Ordering::SeqCst) == REGISTERED {
+            assert!(sys::synchronize(), "membarrier failed after its registration: {}", std::io::Error::last_os_error());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    mod sys {
+        fn membarrier(command: libc::c_int) -> bool {
+            // SAFETY: `membarrier` takes no pointers and changes no memory.
+            unsafe { libc::syscall(libc::SYS_membarrier, command, 0, 0) == 0 }
+        }
+
+        pub(super) fn register() -> bool {
+            membarrier(libc::MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED)
+        }
+
+        pub(super) fn synchronize() -> bool {
+            membarrier(libc::MEMBARRIER_CMD_PRIVATE_EXPEDITED)
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    mod sys {
+        pub(super) fn register() -> bool {
+            false
+        }
+
+        pub(super) fn synchronize() -> bool {
+            false
+        }
+    }
+}
+
+const FREE: u8 = 0;
+const LOCKED: u8 = 1;
 /// Held for the waiter an unlock handed the lock to.
-const HANDED_OFF: u32 = 2;
-/// Waiter count lives in bits 2..32 so an uncontended unlock succeeds in a
-/// single `Release` CAS (`LOCKED -> 0`) with no `SeqCst` barrier or separate
-/// waiter-count load.
-const WAITER_INC: u32 = 4;
-const WAITER_MASK: u32 = !3;
+const HANDED_OFF: u8 = 2;
 
 /// Go `sync.Mutex`'s state.
+///
+/// Taking the lock is one atomic exchange, freeing it a plain store: the
+/// holder frees the lock and then looks for waiters, a waiter announces
+/// itself and then looks at the lock, and one of the two must see the other.
+/// That takes a full barrier on both sides, which every unlock would pay for
+/// the few that have a waiter, so the waiter pays for both ([`barrier`]).
 pub struct RawMutex {
-    state: AtomicU32,
+    held: AtomicU8,
+    /// Goroutines past their spin, parked or about to.
+    waiters: AtomicU32,
     event: Event,
     last_handoff: AtomicU64,
 }
 
 impl RawMutex {
     fn try_acquire(&self) -> bool {
-        if self.state.compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-            return true;
-        }
-        self.try_acquire_with_waiters()
-    }
-
-    fn try_acquire_with_waiters(&self) -> bool {
-        let mut state = self.state.load(Ordering::Relaxed);
-        loop {
-            if state & (LOCKED | HANDED_OFF) != 0 {
-                return false;
-            }
-            match self.state.compare_exchange_weak(
-                state,
-                state | LOCKED,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return true,
-                Err(current) => state = current,
-            }
-        }
+        self.held.compare_exchange(FREE, LOCKED, Ordering::Acquire, Ordering::Relaxed).is_ok()
     }
 
     /// A waiter's attempt: a free lock, or one an unlock handed to the
     /// waiters (any waiter may claim it, so no hand-off waits on the one
     /// notification that announced it).
     fn try_acquire_waiting(&self) -> bool {
-        let mut state = self.state.load(Ordering::Relaxed);
-        loop {
-            if state & LOCKED != 0 {
-                return false;
-            }
-            let next = (state & !HANDED_OFF) | LOCKED;
-            match self.state.compare_exchange_weak(state, next, Ordering::Acquire, Ordering::Relaxed) {
-                Ok(_) => return true,
-                Err(current) => state = current,
-            }
-        }
+        self.try_acquire()
+            || self.held.compare_exchange(HANDED_OFF, LOCKED, Ordering::Acquire, Ordering::Relaxed).is_ok()
     }
 
     /// Go `Mutex.lockSlow`.
     pub(crate) fn lock_at(&self, site: &'static Location<'static>) {
         #[cfg(feature = "lock-count")]
         count::note(site, std::ptr::from_ref(self).addr());
-        if self.state.compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+        if self.try_acquire() {
             return;
         }
         self.lock_slow(site);
@@ -139,53 +182,49 @@ impl RawMutex {
     #[cold]
     #[inline(never)]
     fn lock_slow(&self, site: &'static Location<'static>) {
-        if self.try_acquire_with_waiters() {
-            return;
-        }
         SPINS.fetch_add(1, Ordering::Relaxed);
         if spin_for(|| self.try_acquire()) {
             return;
         }
+        self.lock_parking(site);
+    }
+
+    /// Waits without a first spin.
+    fn lock_parking(&self, site: &'static Location<'static>) {
         PARKS.fetch_add(1, Ordering::Relaxed);
         loop {
-            // Listening before incrementing waiters in `state`: any unlock
-            // ordered after this RMW sees `waiters > 0` and notifies the
-            // listener that already exists.
+            // An unlock that frees the lock after the barrier sees this
+            // waiter and notifies the listener that already exists; one that
+            // freed it before is seen by the attempt below.
             let listener = self.event.listen();
-            self.state.fetch_add(WAITER_INC, Ordering::SeqCst);
-            if self.try_acquire_waiting() {
-                self.state.fetch_sub(WAITER_INC, Ordering::Relaxed);
+            self.waiters.fetch_add(1, Ordering::SeqCst);
+            barrier::waiter();
+            let acquired = self.try_acquire_waiting();
+            if !acquired {
+                block_on_at(site, listener);
+            }
+            self.waiters.fetch_sub(1, Ordering::Relaxed);
+            if acquired {
                 return;
             }
-            block_on_at(site, listener);
-            self.state.fetch_sub(WAITER_INC, Ordering::Relaxed);
             if self.try_acquire_waiting() || spin_for(|| self.try_acquire_waiting()) {
                 return;
             }
         }
     }
 
+    /// Wakes one waiter to compete for the lock.
     #[cold]
     #[inline(never)]
-    fn unlock_slow(&self) {
-        let mut state = self.state.load(Ordering::Relaxed);
-        loop {
-            let has_waiters = (state & WAITER_MASK) != 0;
-            let next = if has_waiters && Self::handoff_due(&self.last_handoff) {
-                (state & !LOCKED) | HANDED_OFF
-            } else {
-                state & !LOCKED
-            };
-            match self.state.compare_exchange_weak(state, next, Ordering::Release, Ordering::Relaxed) {
-                Ok(_) => {
-                    if has_waiters {
-                        self.event.notify_additional(1);
-                    }
-                    return;
-                }
-                Err(current) => state = current,
-            }
-        }
+    fn notify_waiter(&self) {
+        self.event.notify_additional(1);
+    }
+
+    /// Whether this unlock hands the lock to its waiters.
+    #[cold]
+    #[inline(never)]
+    fn hands_off(&self) -> bool {
+        Self::handoff_due(&self.last_handoff)
     }
 
     fn handoff_due(last: &AtomicU64) -> bool {
@@ -196,12 +235,13 @@ impl RawMutex {
     }
 }
 
-// SAFETY: the state word grants the lock to exactly one holder: a CAS from
-// UNLOCKED, or from HANDED_OFF by the woken waiter an unlock handed it to.
+// SAFETY: `held` grants the lock to exactly one holder: a CAS from FREE, or
+// from HANDED_OFF by a waiter; only the holder stores to it.
 unsafe impl lock_api::RawMutex for RawMutex {
     #[allow(clippy::declare_interior_mutable_const)]
     const INIT: Self = Self {
-        state: AtomicU32::new(UNLOCKED),
+        held: AtomicU8::new(FREE),
+        waiters: AtomicU32::new(0),
         event: Event::new(),
         last_handoff: AtomicU64::new(0),
     };
@@ -213,7 +253,7 @@ unsafe impl lock_api::RawMutex for RawMutex {
     fn lock(&self) {
         #[cfg(feature = "lock-count")]
         count::note(Location::caller(), std::ptr::from_ref(self).addr());
-        if self.state.compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+        if self.try_acquire() {
             return;
         }
         self.lock_slow(Location::caller());
@@ -229,15 +269,17 @@ unsafe impl lock_api::RawMutex for RawMutex {
 
     #[inline]
     unsafe fn unlock(&self) {
-        if self.state.compare_exchange(LOCKED, UNLOCKED, Ordering::Release, Ordering::Relaxed).is_ok() {
-            return;
+        let hand_off = self.waiters.load(Ordering::Relaxed) != 0 && self.hands_off();
+        self.held.store(if hand_off { HANDED_OFF } else { FREE }, Ordering::Release);
+        barrier::holder();
+        if self.waiters.load(Ordering::Relaxed) != 0 {
+            self.notify_waiter();
         }
-        self.unlock_slow();
     }
 
     #[inline]
     fn is_locked(&self) -> bool {
-        self.state.load(Ordering::Relaxed) & LOCKED != 0
+        self.held.load(Ordering::Relaxed) == LOCKED
     }
 }
 
@@ -519,14 +561,75 @@ mod tests {
     fn a_waiter_that_missed_the_handoff_notification_claims_it() {
         let mutex = Arc::new(<RawMutex as lock_api::RawMutex>::INIT);
         mutex.lock();
-        mutex.state.fetch_add(WAITER_INC, Ordering::SeqCst);
+        mutex.waiters.fetch_add(1, Ordering::SeqCst);
         // SAFETY: held above.
         unsafe { mutex.unlock() };
-        assert_eq!(mutex.state.load(Ordering::SeqCst) & !WAITER_MASK, HANDED_OFF);
-        mutex.state.fetch_sub(WAITER_INC, Ordering::SeqCst);
+        assert_eq!(mutex.held.load(Ordering::SeqCst), HANDED_OFF);
+        mutex.waiters.fetch_sub(1, Ordering::SeqCst);
         let waiter = Arc::clone(&mutex);
         returns_soon(move || waiter.lock());
-        assert_eq!(mutex.state.load(Ordering::SeqCst), LOCKED);
+        assert_eq!(mutex.held.load(Ordering::SeqCst), LOCKED);
+    }
+
+    /// Freeing the lock is a plain store followed by a look for waiters: an
+    /// unlock that misses a waiter leaves it parked on a free lock. Each round
+    /// frees the lock while the other thread is about to park, and the next
+    /// round starts only once that thread had the lock, so no later unlock
+    /// makes up for a missed waiter. What the holder writes last is in the
+    /// waiter's cache, which keeps the store that frees the lock waiting
+    /// behind it while the holder already looks for waiters.
+    #[test]
+    fn an_unlock_never_misses_a_waiter_about_to_park() {
+        const ROUNDS: u64 = 300_000;
+        #[repr(align(128))]
+        struct Line(AtomicU64);
+        struct Shared {
+            mutex: RawMutex,
+            /// The round whose lock is held, and the last whose waiter had it.
+            held: Line,
+            passed: Line,
+            data: [Line; 16],
+        }
+        let shared = Arc::new(Shared {
+            mutex: <RawMutex as lock_api::RawMutex>::INIT,
+            held: Line(AtomicU64::new(0)),
+            passed: Line(AtomicU64::new(0)),
+            data: std::array::from_fn(|_| Line(AtomicU64::new(0))),
+        });
+        let waiter = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            for round in 1..=ROUNDS {
+                while waiter.held.0.load(Ordering::Acquire) != round {
+                    std::hint::spin_loop();
+                }
+                for line in &waiter.data {
+                    line.0.fetch_add(1, Ordering::Relaxed);
+                }
+                // Straight to the park: no spin to hide a missed waiter.
+                waiter.mutex.lock_parking(Location::caller());
+                // SAFETY: acquired above.
+                unsafe { waiter.mutex.unlock() };
+                waiter.passed.0.store(round, Ordering::Release);
+            }
+        });
+        for round in 1..=ROUNDS {
+            shared.mutex.lock();
+            shared.held.0.store(round, Ordering::Release);
+            for _ in 0..round % 512 {
+                std::hint::spin_loop();
+            }
+            for line in &shared.data {
+                line.0.store(round, Ordering::Relaxed);
+            }
+            // SAFETY: acquired above.
+            unsafe { shared.mutex.unlock() };
+            let freed = std::time::Instant::now();
+            while shared.passed.0.load(Ordering::Acquire) != round {
+                std::hint::spin_loop();
+                assert!(freed.elapsed() < Duration::from_secs(20), "round {round}: a waiter stayed parked on a free lock");
+            }
+        }
+        assert_eq!(shared.mutex.waiters.load(Ordering::SeqCst), 0);
     }
 
     /// The same interleaving for a writer of an `RwLock`.
