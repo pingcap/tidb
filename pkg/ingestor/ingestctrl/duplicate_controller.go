@@ -55,18 +55,18 @@ type DupeController struct {
 
 // CollectLocalDuplicateRows collect duplicate keys from local db. We will store the duplicate keys which
 // may be repeated with other keys in local data source.
-func (local *DupeController) CollectLocalDuplicateRows(ctx context.Context, tbl table.Table, tableName string, opts *encode.SessionOptions, algorithm config.DuplicateResolutionAlgorithm) (hasDupe bool, err error) {
+func (c *DupeController) CollectLocalDuplicateRows(ctx context.Context, tbl table.Table, tableName string, opts *encode.SessionOptions, algorithm config.DuplicateResolutionAlgorithm) (hasDupe bool, err error) {
 	logger := log.Wrap(tidblogutil.Logger(ctx)).With(zap.String("table", tableName)).Begin(zap.InfoLevel, "[detect-dupe] collect local duplicate keys")
 	defer func() {
 		logger.End(zap.ErrorLevel, err)
 	}()
 
-	duplicateManager, err := NewDupeDetector(tbl, tableName, local.splitCli, local.tikvCli, local.tikvCodec,
-		local.errorMgr, opts, local.dupeConcurrency, log.Wrap(tidblogutil.Logger(ctx)), local.resourceGroupName, local.taskType)
+	duplicateManager, err := NewDupeDetector(tbl, tableName, c.splitCli, c.tikvCli, c.tikvCodec,
+		c.errorMgr, opts, c.dupeConcurrency, log.Wrap(tidblogutil.Logger(ctx)), c.resourceGroupName, c.taskType)
 	if err != nil {
 		return false, errors.Trace(err)
 	}
-	if err := duplicateManager.CollectDuplicateRowsFromDupDB(ctx, local.duplicateDB, local.keyAdapter, algorithm); err != nil {
+	if err := duplicateManager.CollectDuplicateRowsFromDupDB(ctx, c.duplicateDB, c.keyAdapter, algorithm); err != nil {
 		return false, errors.Trace(err)
 	}
 	return duplicateManager.HasDuplicate(), nil
@@ -75,7 +75,7 @@ func (local *DupeController) CollectLocalDuplicateRows(ctx context.Context, tbl 
 // CollectRemoteDuplicateRows collect duplicate keys from remote TiKV storage. This keys may be duplicate with
 // the data import by other lightning.
 // TODO: revise the returned arguments to (hasDupe bool, dupInfo *DupInfo, err error) to distinguish the conflict error and the common error
-func (local *DupeController) CollectRemoteDuplicateRows(
+func (c *DupeController) CollectRemoteDuplicateRows(
 	ctx context.Context,
 	tbl table.Table,
 	tableName string,
@@ -87,12 +87,12 @@ func (local *DupeController) CollectRemoteDuplicateRows(
 		logger.End(zap.ErrorLevel, err)
 	}()
 
-	duplicateManager, err := NewDupeDetector(tbl, tableName, local.splitCli, local.tikvCli, local.tikvCodec,
-		local.errorMgr, opts, local.dupeConcurrency, log.Wrap(tidblogutil.Logger(ctx)), local.resourceGroupName, local.taskType)
+	duplicateManager, err := NewDupeDetector(tbl, tableName, c.splitCli, c.tikvCli, c.tikvCodec,
+		c.errorMgr, opts, c.dupeConcurrency, log.Wrap(tidblogutil.Logger(ctx)), c.resourceGroupName, c.taskType)
 	if err != nil {
 		return false, errors.Trace(err)
 	}
-	err = duplicateManager.collectDuplicateRowsFromTiKV(ctx, local.importClientFactory, algorithm)
+	err = duplicateManager.collectDuplicateRowsFromTiKV(ctx, c.importClientFactory, algorithm)
 	if err != nil {
 		return common.ErrFoundDataConflictRecords.Equal(err) || common.ErrFoundIndexConflictRecords.Equal(err), errors.Trace(err)
 	}
@@ -101,7 +101,7 @@ func (local *DupeController) CollectRemoteDuplicateRows(
 
 // ResolveDuplicateRows resolves duplicated rows by deleting/inserting data
 // according to the required algorithm.
-func (local *DupeController) ResolveDuplicateRows(ctx context.Context, tbl table.Table, tableName string, algorithm config.DuplicateResolutionAlgorithm) (err error) {
+func (c *DupeController) ResolveDuplicateRows(ctx context.Context, tbl table.Table, tableName string, algorithm config.DuplicateResolutionAlgorithm) (err error) {
 	logger := log.Wrap(tidblogutil.Logger(ctx)).With(zap.String("table", tableName)).Begin(zap.InfoLevel, "[resolve-dupe] resolve duplicate rows")
 	defer func() {
 		logger.End(zap.ErrorLevel, err)
@@ -116,7 +116,7 @@ func (local *DupeController) ResolveDuplicateRows(ctx context.Context, tbl table
 		panic(fmt.Sprintf("[resolve-dupe] unknown conflict.strategy algorithm %v", algorithm))
 	}
 
-	pool := util.NewWorkerPool(uint(local.dupeConcurrency), "resolve duplicate rows")
+	pool := util.NewWorkerPool(uint(c.dupeConcurrency), "resolve duplicate rows")
 
 	tblInfo, err := json.Marshal(tbl.Meta())
 	if err != nil {
@@ -125,17 +125,17 @@ func (local *DupeController) ResolveDuplicateRows(ctx context.Context, tbl table
 	logger.Debug("got tblInfo from tbl",
 		zap.ByteString("tblInfo", tblInfo))
 
-	err = local.errorMgr.ReplaceConflictKeys(
+	err = c.errorMgr.ReplaceConflictKeys(
 		ctx, tbl, tableName, pool,
 		func(ctx context.Context, key []byte) ([]byte, error) {
-			value, err := local.getLatestValue(ctx, logger, key)
+			value, err := c.getLatestValue(ctx, logger, key)
 			if err != nil {
 				return nil, errors.Trace(err)
 			}
 			return value, nil
 		},
 		func(ctx context.Context, keys [][]byte) error {
-			err := local.deleteDuplicateRows(ctx, logger, keys)
+			err := c.deleteDuplicateRows(ctx, logger, keys)
 			if err != nil {
 				logger.Warn("delete duplicate rows encounter error", log.ShortError(err))
 				return common.ErrResolveDuplicateRows.Wrap(errors.Trace(err)).GenWithStackByArgs(tableName)
@@ -147,12 +147,12 @@ func (local *DupeController) ResolveDuplicateRows(ctx context.Context, tbl table
 	return errors.Trace(err)
 }
 
-func (local *DupeController) getLatestValue(
+func (c *DupeController) getLatestValue(
 	ctx context.Context,
 	logger *log.Task,
 	key []byte,
 ) ([]byte, error) {
-	snapshot := local.tikvCli.GetSnapshot(math.MaxUint64)
+	snapshot := c.tikvCli.GetSnapshot(math.MaxUint64)
 	entry, err := snapshot.Get(ctx, key)
 	value := entry.Value
 	logger.Debug("getLatestValue",
@@ -165,13 +165,13 @@ func (local *DupeController) getLatestValue(
 	return value, nil
 }
 
-func (local *DupeController) deleteDuplicateRows(
+func (c *DupeController) deleteDuplicateRows(
 	ctx context.Context,
 	logger *log.Task,
 	keys [][]byte,
 ) (err error) {
 	// Starts a Delete transaction.
-	txn, err := local.tikvCli.Begin()
+	txn, err := c.tikvCli.Begin()
 	if err != nil {
 		return errors.Trace(err)
 	}
