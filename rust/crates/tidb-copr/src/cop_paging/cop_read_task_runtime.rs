@@ -656,10 +656,13 @@ impl CopReadTaskRuntime {
         attempt_id: u64,
     ) -> Result<Arc<PreparedCopReadTask>, CopReadTaskError> {
         if let Some(index) = self.deferred.remove(&attempt_id) {
-            let task = &self.tasks[index].task;
+            let task = &mut self.tasks[index].task;
             let ranges = task.ranges.clone();
             let paging_size = task.paging_size;
-            self.prepare_attempt_with_id(index, ranges, paging_size, attempt_id)?;
+            // The first attempt takes the batched children with it: once
+            // answered, the parent no longer carries them.
+            let batched = std::mem::take(&mut task.batch_task_list);
+            self.prepare_attempt_with_id(index, ranges, paging_size, attempt_id, batched)?;
         }
         self.prepared_attempt_shared(attempt_id)
             .ok_or(CopReadTaskError::UnmatchedResponse)
@@ -1238,34 +1241,32 @@ impl CopReadTaskRuntime {
         if prepared.task.batch_task_list.is_empty() {
             return Ok(Vec::new());
         }
-        let mut pending: BTreeMap<u64, RegionTaskEnvelope> = prepared
-            .task
-            .batch_task_list
-            .iter()
-            .map(|task| (task.task_id, task.clone()))
-            .collect();
+        // In task-id order, as they were batched.
+        let mut pending: Vec<&RegionTaskEnvelope> = prepared.task.batch_task_list.iter().collect();
         self.tasks[logical_task_index].task.batch_task_list.clear();
         let batched = pending.len();
         let mut remains = Vec::new();
-        let mut answered = Vec::new();
+        let mut answered = Vec::with_capacity(batched);
         for batch in batch_responses {
-            let task = pending.remove(&batch.task_id).ok_or_else(|| {
-                CopReadTaskError::OtherError(format!("task id {} not found", batch.task_id))
-            })?;
+            let task = pending
+                .iter()
+                .position(|task| task.task_id == batch.task_id)
+                .map(|index| pending.remove(index))
+                .ok_or_else(|| CopReadTaskError::OtherError(format!("task id {} not found", batch.task_id)))?;
             let region_error = batch.region_error.or_else(|| {
                 tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/batchCopRegionError")
                     .map(|_| Box::default())
             });
             if let Some(region_error) = &region_error {
                 remains.push(BatchedRemain {
-                    task,
+                    task: task.clone(),
                     cause: BatchedRemainCause::RegionError(format!("{region_error:?}")),
                 });
                 continue;
             }
             if let Some(lock) = batch.locked {
                 remains.push(BatchedRemain {
-                    task,
+                    task: task.clone(),
                     cause: BatchedRemainCause::Locked(lock),
                 });
                 continue;
@@ -1295,8 +1296,8 @@ impl CopReadTaskRuntime {
             );
             answered.push((batch.data, batch.exec_details_v2, runtime));
         }
-        remains.extend(pending.into_values().map(|task| BatchedRemain {
-            task,
+        remains.extend(pending.into_iter().map(|task| BatchedRemain {
+            task: task.clone(),
             cause: BatchedRemainCause::Unanswered,
         }));
         // Go `handleBatchCopResponse`'s deferred count: every batched task
@@ -1429,7 +1430,8 @@ impl CopReadTaskRuntime {
     ) -> Result<u64, CopReadTaskError> {
         let attempt_id = self.next_attempt_id;
         self.next_attempt_id = self.next_attempt_id.saturating_add(1);
-        self.prepare_attempt_with_id(logical_task_index, ranges, paging_size, attempt_id)
+        let batched = self.tasks[logical_task_index].task.batch_task_list.clone();
+        self.prepare_attempt_with_id(logical_task_index, ranges, paging_size, attempt_id, batched)
     }
 
     fn prepare_attempt_with_id(
@@ -1438,8 +1440,10 @@ impl CopReadTaskRuntime {
         ranges: KeyRanges,
         paging_size: u64,
         attempt_id: u64,
+        batched: Vec<RegionTaskEnvelope>,
     ) -> Result<u64, CopReadTaskError> {
-        let mut task = self.tasks[logical_task_index].task.clone();
+        let mut task = self.tasks[logical_task_index].task.without_batched();
+        task.batch_task_list = batched;
         task.ranges = ranges.clone();
         task.paging_size = paging_size;
         let page_index = allocate_paging_task_index(

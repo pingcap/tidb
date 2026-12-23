@@ -389,7 +389,7 @@ fn location_contains(start: &[u8], end: &[u8], key: &[u8]) -> bool {
 }
 
 fn location_covers_logical_range(
-    (physical_start, physical_end): &(Vec<u8>, Vec<u8>),
+    (physical_start, physical_end): (&[u8], &[u8]),
     range_start: &[u8],
     range_end: &[u8],
     prefix: Option<&[u8]>,
@@ -402,7 +402,7 @@ fn location_covers_logical_range(
             physical_end.strip_prefix(prefix).unwrap_or_default(),
         )
     } else {
-        (physical_start.as_slice(), physical_end.as_slice())
+        (physical_start, physical_end)
     };
     location_contains(start, end, range_start)
         && (end.is_empty() || (!range_end.is_empty() && range_end <= end))
@@ -441,7 +441,7 @@ mod location_tests {
                     let encoded_coverage = location_contains(&bounds.0, &bounds.1, &physical_start)
                         && (bounds.1.is_empty() || physical_end <= bounds.1);
                     assert_eq!(
-                        location_covers_logical_range(bounds, start, end, Some(&prefix)),
+                        location_covers_logical_range((&bounds.0, &bounds.1), start, end, Some(&prefix)),
                         encoded_coverage,
                         "location {bounds:?} and range {start:?}..{end:?}",
                     );
@@ -468,11 +468,11 @@ fn locate_bounds<PdC: tikv_client::PdClient>(
     let prefix = codec.as_ref().map(tikv_client::request::ApiV2Codec::prefix);
     let prefix = prefix.as_ref().map(|prefix| prefix.as_slice());
     let mut regions: Vec<tikv_client::RegionWithLeader> = Vec::new();
-    // The physical bounds of the location in use (Go's `loc`).
-    let mut current: Option<(Vec<u8>, Vec<u8>)> = None;
+    // The location in use (Go's `loc`), with its physical bounds.
+    let mut current: Option<tikv_client::RegionWithLeader> = None;
     for &(start, end) in bounds {
-        if current.as_ref().is_some_and(|bounds| {
-            location_covers_logical_range(bounds, start, end, prefix)
+        if current.as_ref().is_some_and(|loc| {
+            location_covers_logical_range((&loc.region.start_key, &loc.region.end_key), start, end, prefix)
         }) {
             continue;
         }
@@ -490,10 +490,11 @@ fn locate_bounds<PdC: tikv_client::PdClient>(
             // is located again. Two locations therefore never overlap,
             // however the region cache changed between two lookups (a
             // split of the table being read).
-            if let Some((_, current_end)) = current
+            if let Some(loc) = current
                 .as_ref()
-                .filter(|(start, end)| location_contains(start, end, &next))
+                .filter(|loc| location_contains(&loc.region.start_key, &loc.region.end_key, &next))
             {
+                let current_end = &loc.region.end_key;
                 if current_end.is_empty()
                     || (!end.is_empty() && current_end.as_slice() >= end.as_ref())
                 {
@@ -507,18 +508,17 @@ fn locate_bounds<PdC: tikv_client::PdClient>(
                 return Ok(None);
             };
             let located_from: &[u8] = (&lookup_key).into();
-            let region_end = region.region.end_key.clone();
             // A location refreshed since the previous one was read may
             // begin before that one ends; it is used from this key on.
             if region.region.start_key.as_slice() < located_from
-                && current.as_ref().is_some_and(|(_, current_end)| {
-                    region.region.start_key < *current_end
-                })
+                && current
+                    .as_ref()
+                    .is_some_and(|loc| region.region.start_key < loc.region.end_key)
             {
                 region.region.start_key.clear();
                 region.region.start_key.extend_from_slice(located_from);
             }
-            current = Some((region.region.start_key.clone(), region_end.clone()));
+            let loc = current.insert(region.clone());
             if regions.last().is_none_or(|last| last.region.id != region.region.id) {
                 if let Some(codec)=&codec {
                     (region.region.start_key,region.region.end_key)=codec.decode_range(&region.region.start_key,&region.region.end_key)?;
@@ -530,10 +530,11 @@ fn locate_bounds<PdC: tikv_client::PdClient>(
                 }
                 regions.push(region);
             }
+            let region_end = &loc.region.end_key;
             if region_end.is_empty() || (!end.is_empty() && region_end.as_slice() >= end.as_ref()) {
                 break;
             }
-            next = Cow::Owned(region_end);
+            next = Cow::Owned(region_end.clone());
         }
     }
     Ok(Some(regions))

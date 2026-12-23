@@ -186,6 +186,27 @@ impl Default for RegionTaskEnvelope {
 }
 
 impl RegionTaskEnvelope {
+    /// The task alone, without the children batched behind it.
+    pub(crate) fn without_batched(&self) -> Self {
+        Self {
+            region_id: self.region_id,
+            region_epoch: self.region_epoch,
+            peer: self.peer,
+            ranges: self.ranges.clone(),
+            task_id: self.task_id,
+            versioned_ranges: self.versioned_ranges.clone(),
+            buckets_version: self.buckets_version,
+            paging: self.paging,
+            paging_size: self.paging_size,
+            row_count_hint: self.row_count_hint,
+            response_channel_capacity: self.response_channel_capacity,
+            store_busy_threshold_ms: self.store_busy_threshold_ms,
+            tikv_client_read_timeout_ms: self.tikv_client_read_timeout_ms,
+            batch_task_list: Vec::new(),
+            store_batch_eligible: self.store_batch_eligible,
+        }
+    }
+
     /// Encodes the exact `StoreBatchTask` protobuf field numbers.
     #[must_use]
     pub fn encode_to_vec(&self) -> Vec<u8> {
