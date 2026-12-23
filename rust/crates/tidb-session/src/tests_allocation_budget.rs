@@ -728,6 +728,8 @@ fn sysbench_statement_shapes_cost_on_a_goroutine() {
     use tidb_param::PreparedValue::{SignedLongLong as Int, String as Str};
     tidb_logutil::set_level("info").unwrap();
     let mut session = Session::new();
+    // A connection has a user; without one the statement summary skips it.
+    session.set_user("root@%".to_owned(), "root@%".to_owned());
     session
         .run("create table sbtest1 (id int not null auto_increment, k int not null default 0, c char(120) not null default '', pad char(60) not null default '', primary key (id), key k_1 (k))")
         .unwrap();
