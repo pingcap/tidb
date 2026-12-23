@@ -195,7 +195,7 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 			newCol: args.Column,
 		}); err != nil {
 			// A checked change can persist temporary flags while still in StateNone.
-			if job.IsCancelled() && hasModifyFlag(oldCol) &&
+			if isFKError(err) && hasModifyFlag(oldCol) &&
 				args.ModifyColumnType != model.ModifyTypeNone {
 				job.State = model.JobStateRollingback
 			}
@@ -543,7 +543,7 @@ func (w *worker) finishModifyColumnWithoutReorg(
 	childTableInfos, err := newFKMutator(jobCtx, job).rewriteAfterColumnRename(tblInfo, oldCol.Name, newCol.Name)
 	if err != nil {
 		// A checked change can persist temporary flags while still in StateNone.
-		if job.IsCancelled() && hasModifyFlag(oldCol) {
+		if isFKError(err) && hasModifyFlag(oldCol) {
 			job.State = model.JobStateRollingback
 		}
 		return ver, errors.Trace(err)

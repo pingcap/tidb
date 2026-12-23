@@ -101,7 +101,8 @@ func (m *fkMutator) rewrite(parent fkTable, edit func(*model.FKInfo) bool) error
 				return err
 			}
 			if db != nil && db.ReadOnly {
-				return failFKJob(m.job, infoschema.ErrSchemaInReadOnlyMode.GenWithStackByArgs(db.Name.O))
+				err = infoschema.ErrSchemaInReadOnlyMode.GenWithStackByArgs(db.Name.O)
+				return fkError{err: err}
 			}
 		}
 		m.dirty[info.tblInfo.ID] = info
@@ -120,7 +121,7 @@ func (m *fkMutator) rewriteAfterRename() error {
 	for old, info := range m.renamed {
 		db, ok := m.is.SchemaByID(info.schemaID)
 		if !ok {
-			return failFKJob(m.job, infoschema.ErrDatabaseNotExists.GenWithStackByArgs(info.schemaID))
+			return fkError{err: infoschema.ErrDatabaseNotExists.GenWithStackByArgs(info.schemaID)}
 		}
 		if !m.renameChangesReference(old, info.tblInfo.ID, db.Name, info.tblInfo.Name) {
 			continue

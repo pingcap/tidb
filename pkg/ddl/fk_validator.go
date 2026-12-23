@@ -16,6 +16,7 @@ package ddl
 
 import (
 	"context"
+	goerrors "errors"
 	"fmt"
 	"slices"
 
@@ -45,19 +46,38 @@ func validateFK(is infoschemactx.MetaOnlyInfoSchema, job *model.Job, op fkOp) er
 	}.validate(op)
 }
 
-func failFKJob(job *model.Job, err error) error {
-	if job == nil || err == nil {
+// fkError marks a permanent owner-side FK failure so runOneJobStep can cancel
+// or route the job through its action-specific rollback converter.
+type fkError struct {
+	err error
+}
+
+func (e fkError) Error() string { return e.err.Error() }
+func (e fkError) Unwrap() error { return e.err }
+func (e fkError) Cause() error  { return e.err }
+
+func isFKError(err error) bool {
+	var fkErr fkError
+	return goerrors.As(err, &fkErr)
+}
+
+func handleFKError(job *model.Job, entrySchemaState model.SchemaState, err error) error {
+	var fkErr fkError
+	if !goerrors.As(err, &fkErr) {
 		return err
 	}
-	// Drops start at StatePublic. Only intermediate states need cleanup.
-	// ADD FOREIGN KEY rejects user cancellation once staged but can undo a failed add.
-	staged := job.SchemaState != model.StateNone && job.SchemaState != model.StatePublic
-	if staged && (job.IsRollbackable() || job.Type == model.ActionAddForeignKey) {
-		job.State = model.JobStateRollingback
-	} else {
-		job.State = model.JobStateCancelled
+	if !job.IsRollingback() && !job.IsCancelled() && !job.IsCancelling() {
+		staged := entrySchemaState != model.StateNone && entrySchemaState != model.StatePublic
+		if staged {
+			job.SchemaState = entrySchemaState
+		}
+		if staged && job.IsRollbackable() {
+			job.State = model.JobStateCancelling
+		} else {
+			job.State = model.JobStateCancelled
+		}
 	}
-	return err
+	return fkErr.err
 }
 
 type fkOp interface {
@@ -151,7 +171,10 @@ func (v fkValidator) validate(op fkOp) error {
 	default:
 		err = errors.Errorf("unknown foreign key operation %T", op)
 	}
-	return failFKJob(v.job, err)
+	if err == nil || v.job == nil {
+		return err
+	}
+	return fkError{err: err}
 }
 
 func (v fkValidator) validateAdd(op fkOpAdd) error {

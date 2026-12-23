@@ -367,7 +367,11 @@ func TestForeignKeyLifecycle(t *testing.T) {
 		job := &model.Job{Type: model.ActionRenameTable, State: model.JobStateRunning}
 		mut := newFKMutator(&jobContext{infoCache: cache}, job)
 		mut.addRenamed(ast.NewCIStr("test"), tbl.Name, 999, tbl)
-		require.ErrorIs(t, mut.rewriteAfterRename(), infoschema.ErrDatabaseNotExists)
+		err := mut.rewriteAfterRename()
+		require.True(t, isFKError(err))
+		require.ErrorIs(t, err, infoschema.ErrDatabaseNotExists)
+		require.Equal(t, model.JobStateRunning, job.State)
+		require.ErrorIs(t, handleFKError(job, model.StateNone, err), infoschema.ErrDatabaseNotExists)
 		require.Equal(t, model.JobStateCancelled, job.State)
 	})
 	partition := infoschema.ErrForeignKeyOnPartitioned
@@ -455,11 +459,8 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 			newTbl: next,
 		})
 		require.ErrorIs(t, err, want)
-		state := model.JobStateRunning
-		if want != nil {
-			state = model.JobStateCancelled
-		}
-		require.Equal(t, state, job.State)
+		require.Equal(t, want != nil, isFKError(err))
+		require.Equal(t, model.JobStateRunning, job.State)
 	}
 	t.Run("OriginalName", func(t *testing.T) {
 		next := parent.Clone()
@@ -491,10 +492,9 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 			state  model.SchemaState
 			want   model.JobState
 		}{
-			{model.ActionAddPrimaryKey, model.StateWriteReorganization, model.JobStateRollingback},
-			{model.ActionAddForeignKey, model.StateWriteOnly, model.JobStateRollingback},
+			{model.ActionAddPrimaryKey, model.StateWriteReorganization, model.JobStateCancelling},
 			{model.ActionModifyColumn, model.StateNone, model.JobStateCancelled},
-			{model.ActionModifyColumn, model.StateWriteOnly, model.JobStateRollingback},
+			{model.ActionModifyColumn, model.StateWriteOnly, model.JobStateCancelling},
 			{model.ActionDropTable, model.StatePublic, model.JobStateCancelled},
 			{model.ActionDropSchema, model.StatePublic, model.JobStateCancelled},
 			{model.ActionDropColumn, model.StatePublic, model.JobStateCancelled},
@@ -505,8 +505,33 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 			}
 			err := validateTableFKTransition(ctx, job, next)
 			require.ErrorIs(t, err, infoschema.ErrForeignKeyColumnNotNull)
+			require.True(t, isFKError(err))
+			require.Equal(t, model.JobStateRunning, job.State)
+			cause := handleFKError(job, tc.state, err)
+			require.ErrorIs(t, cause, infoschema.ErrForeignKeyColumnNotNull)
+			require.False(t, isFKError(cause))
 			require.Equal(t, tc.want, job.State, tc.action.String())
 		}
+	})
+	t.Run("ModifyColumnEntryState", func(t *testing.T) {
+		job := &model.Job{
+			Type: model.ActionModifyColumn, State: model.JobStateRunning,
+			SchemaState: model.StatePublic,
+		}
+		entry := model.StateWriteReorganization
+		cause := infoschema.ErrForeignKeyColumnNotNull
+		require.Same(t, cause, handleFKError(job, entry, cause))
+		require.Equal(t, model.JobStateRunning, job.State)
+		require.Equal(t, model.StatePublic, job.SchemaState)
+
+		err := fkError{err: cause}
+		require.Same(t, cause, handleFKError(job, entry, err))
+		require.Equal(t, model.JobStateCancelling, job.State)
+		require.Equal(t, entry, job.SchemaState)
+
+		job.State = model.JobStateRollingback
+		require.Same(t, cause, handleFKError(job, entry, err))
+		require.Equal(t, model.JobStateRollingback, job.State)
 	})
 	t.Run("SharedVersion", func(t *testing.T) {
 		is.referred = nil
@@ -525,7 +550,8 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 			}
 			_, err := updateVersionAndTableInfo(ctx, job, next, true)
 			require.ErrorIs(t, err, want)
-			require.Equal(t, model.JobStateCancelled, job.State)
+			require.True(t, isFKError(err))
+			require.Equal(t, model.JobStateRunning, job.State)
 		}
 	})
 	for _, old := range []*model.TableInfo{parent, child} {

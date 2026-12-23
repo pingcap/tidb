@@ -963,6 +963,7 @@ func (w *worker) runOneJobStep(
 	job *model.Job,
 ) (res runStepResult) {
 	entryState := job.State
+	entrySchemaState := job.SchemaState
 	prevStepOutcome := jobCtx.stepOutcome
 	jobCtx.stepOutcome = nil
 	defer func() {
@@ -1132,6 +1133,7 @@ func (w *worker) runOneJobStep(
 
 	// Save errors in job if any, so that others can know errors happened.
 	if err != nil {
+		err = handleFKError(job, entrySchemaState, err)
 		err = w.countForError(jobCtx, job, err)
 	}
 	return runStepResult{ver: ver, updateRawArgs: updateRawArgs, err: err}

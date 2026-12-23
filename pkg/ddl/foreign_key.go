@@ -62,7 +62,7 @@ func (w *worker) onCreateForeignKey(jobCtx *jobContext, job *model.Job) (ver int
 	switch job.SchemaState {
 	case model.StateNone:
 		if err = checkFKDupName(tblInfo, fkInfo.Name); err != nil {
-			return ver, failFKJob(job, err)
+			return ver, fkError{err: err}
 		}
 		if err = validateFK(is, job, fkOpAdd{
 			schema:        job.SchemaName,
@@ -91,7 +91,8 @@ func (w *worker) onCreateForeignKey(jobCtx *jobContext, job *model.Job) (ver int
 		}
 		failpoint.InjectCall("afterCheckForeignKeyConstrain")
 		if err = setForeignKeyState(tblInfo, fkInfo.Name, model.StateWriteReorganization); err != nil {
-			return ver, failFKJob(job, err)
+			job.State = model.JobStateRollingback
+			return ver, err
 		}
 		ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
 		if err != nil {
@@ -105,7 +106,8 @@ func (w *worker) onCreateForeignKey(jobCtx *jobContext, job *model.Job) (ver int
 		}
 		// Other foreign keys may have been staged since this one was added.
 		if err = setForeignKeyState(tblInfo, fkInfo.Name, model.StatePublic); err != nil {
-			return ver, failFKJob(job, err)
+			job.State = model.JobStateRollingback
+			return ver, err
 		}
 		ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
 		if err != nil {
