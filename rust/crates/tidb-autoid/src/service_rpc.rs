@@ -58,14 +58,16 @@ pub enum AutoIdServiceRpcError {
     /// A gRPC transport/status failure. Go recognizes this by the brittle
     /// `"rpc error"` substring; the Rust boundary keeps it typed.
     Rpc(String),
-    /// A service/discovery failure that retrying a connection cannot repair.
+    /// A successful RPC whose response carries the server’s error message.
+    Service(String),
+    /// A local or discovery failure that retrying a connection cannot repair.
     Other(String),
 }
 
 impl std::fmt::Display for AutoIdServiceRpcError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Rpc(message) | Self::Other(message) => formatter.write_str(message),
+            Self::Rpc(message) | Self::Service(message) | Self::Other(message) => formatter.write_str(message),
         }
     }
 }

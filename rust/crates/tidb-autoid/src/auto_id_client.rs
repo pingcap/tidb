@@ -156,7 +156,7 @@ impl Discovery {
             Ok(response) => {
                 let response = response.into_inner();
                 if !response.errmsg.is_empty() {
-                    return Err(Error::Other(
+                    return Err(Error::Service(
                         String::from_utf8_lossy(&response.errmsg).into_owned(),
                     ));
                 }
@@ -192,7 +192,7 @@ impl Discovery {
             Ok(response) => {
                 let response = response.into_inner();
                 if !response.errmsg.is_empty() {
-                    return Err(Error::Other(
+                    return Err(Error::Service(
                         String::from_utf8_lossy(&response.errmsg).into_owned(),
                     ));
                 }

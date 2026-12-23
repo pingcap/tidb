@@ -139,6 +139,8 @@ impl std::fmt::Display for AutoIdServiceError {
                 formatter,
                 "invalid auto ID increment {increment} or offset {offset}"
             ),
+            // Go returns the response's Errmsg verbatim for both Alloc and Rebase.
+            Self::Rpc(AutoIdServiceRpcError::Service(message)) => formatter.write_str(message),
             Self::Rpc(error) => write!(formatter, "auto ID service call failed: {error}"),
             Self::RpcRetryLimit {
                 operation,

@@ -734,7 +734,7 @@ impl AutoIdServiceRpc for Service {
         )
         .map_err(AutoIdServiceRpcError::Rpc)?;
         if !response.errmsg.is_empty() {
-            return Err(AutoIdServiceRpcError::Other(
+            return Err(AutoIdServiceRpcError::Service(
                 String::from_utf8_lossy(&response.errmsg).into_owned(),
             ));
         }
@@ -759,7 +759,7 @@ impl AutoIdServiceRpc for Service {
         )
         .map_err(AutoIdServiceRpcError::Rpc)?;
         if !response.errmsg.is_empty() {
-            return Err(AutoIdServiceRpcError::Other(
+            return Err(AutoIdServiceRpcError::Service(
                 String::from_utf8_lossy(&response.errmsg).into_owned(),
             ));
         }
@@ -949,6 +949,18 @@ mod autoid_test {
 
     fn check_curr_value(cli: &Service, to: Dest, minv: i64, maxv: i64, keyspace_id: u32) {
         check(&auto_id_request(cli, to, false, 0, keyspace_id, &[]), minv, maxv);
+    }
+
+    #[test]
+    fn exhausted_counter_preserves_service_message() {
+        use tidb_autoid::cluster_auto_id::SinglePointAlloc;
+
+        let service = Service::mock_for_test(store(), NULLSPACE);
+        let allocator = SinglePointAlloc::new(service, 2, 104, false, NULLSPACE);
+        let call = AutoIdCall::background();
+        allocator.rebase(&call, i64::MAX, true).unwrap();
+        let error = allocator.alloc(&call, 1, 1, 1).unwrap_err();
+        assert_eq!(error.to_string(), "auto increment action failed");
     }
 
     /// Go `TestConcurrent`.
