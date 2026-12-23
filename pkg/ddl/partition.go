@@ -3020,7 +3020,9 @@ func (w *worker) onExchangeTablePartition(jobCtx *jobContext, job *model.Job) (v
 			return ver, dbterror.ErrInvalidDDLState.GenWithStack("table %s is not in public, but %s", pt.Name, pt.State)
 		}
 		if err = validateFK(jobCtx.infoCache.GetLatest(), job, fkOpIsolate{
-			schema: ntDbInfo.Name.L, tbl: nt, action: job.Type,
+			schema: ntDbInfo.Name.L,
+			tbl:    nt,
+			action: job.Type,
 		}); err != nil {
 			return ver, err
 		}
@@ -3562,7 +3564,9 @@ func applyReorganizePartitionExternalEffects(jobCtx *jobContext, job *model.Job,
 func (w *worker) validateReorganizePartition(job *model.Job, tblInfo *model.TableInfo, partNames []string, partInfo *model.PartitionInfo) error {
 	if job.Type == model.ActionAlterTablePartitioning {
 		if err := validateFK(w.infoCache.GetLatest(), job, fkOpIsolate{
-			schema: job.SchemaName, tbl: tblInfo, action: job.Type,
+			schema: job.SchemaName,
+			tbl:    tblInfo,
+			action: job.Type,
 		}); err != nil {
 			return err
 		}

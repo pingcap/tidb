@@ -30,8 +30,14 @@ type fkGraph struct {
 	is infoschemactx.MetaOnlyInfoSchema
 }
 
-type fkTable struct{ schema, table string }
-type fkIndexReq struct{ publicOnly, allowWriteReorg bool }
+type fkTable struct {
+	schema string
+	table  string
+}
+type fkIndexReq struct {
+	publicOnly      bool
+	allowWriteReorg bool
+}
 
 func hasSupportingIndex(
 	t *model.TableInfo, indices []*model.IndexInfo, cols []ast.CIStr, req fkIndexReq,
@@ -86,11 +92,19 @@ func (g fkGraph) incidentEdges(schema, name string, outgoing []*model.FKInfo) []
 	edges := make([]fkEdge, 0, len(outgoing)+len(refs))
 	for _, fk := range outgoing {
 		if fk.Version >= model.FKVersion1 {
-			edges = append(edges, fkEdge{cols: fk.Cols, name: fk.Name, outgoing: fk})
+			edges = append(edges, fkEdge{
+				cols:     fk.Cols,
+				name:     fk.Name,
+				outgoing: fk,
+			})
 		}
 	}
 	for _, ref := range refs {
-		edges = append(edges, fkEdge{cols: ref.Cols, name: ref.ChildFKName, child: ref})
+		edges = append(edges, fkEdge{
+			cols:  ref.Cols,
+			name:  ref.ChildFKName,
+			child: ref,
+		})
 	}
 	return edges
 }

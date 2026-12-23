@@ -374,7 +374,9 @@ func TestForeignKeyLifecycle(t *testing.T) {
 	})
 	validate := func(action model.ActionType) error {
 		return validateFK(is, nil, fkOpIsolate{
-			schema: "test", tbl: tbl, action: action,
+			schema: "test",
+			tbl:    tbl,
+			action: action,
 		})
 	}
 	for _, action := range []model.ActionType{
@@ -437,7 +439,11 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 			is.referred = []*model.ReferredFKInfo{ref}
 		}
 		job := &model.Job{State: model.JobStateRunning}
-		err := validateFK(is, job, fkOpTransition{schema: "test", oldTbl: old, newTbl: next})
+		err := validateFK(is, job, fkOpTransition{
+			schema: "test",
+			oldTbl: old,
+			newTbl: next,
+		})
 		if want == nil {
 			require.NoError(t, err)
 			require.Equal(t, model.JobStateRunning, job.State)
@@ -490,7 +496,9 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 		} {
 			job := &model.Job{Type: tc.action, SchemaState: tc.state, State: model.JobStateRunning}
 			err := validateFK(is, job, fkOpTransition{
-				schema: "test", oldTbl: child, newTbl: next,
+				schema: "test",
+				oldTbl: child,
+				newTbl: next,
 			})
 			require.ErrorIs(t, err, infoschema.ErrForeignKeyColumnNotNull)
 			require.Equal(t, tc.want, job.State, tc.action.String())

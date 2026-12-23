@@ -39,7 +39,10 @@ type fkValidator struct {
 }
 
 func validateFK(is infoschemactx.MetaOnlyInfoSchema, job *model.Job, op fkOp) error {
-	return fkValidator{fkGraph: fkGraph{is}, job: job}.validate(op)
+	return fkValidator{
+		fkGraph: fkGraph{is},
+		job:     job,
+	}.validate(op)
 }
 
 func failFKJob(job *model.Job, err error) error {
@@ -92,9 +95,10 @@ type fkOpRecover struct {
 
 // Single-table checks fail early. The owner also checks the published table transition.
 type fkOpModifyCol struct {
-	schema         string
-	tbl            *model.TableInfo
-	oldCol, newCol *model.ColumnInfo
+	schema string
+	tbl    *model.TableInfo
+	oldCol *model.ColumnInfo
+	newCol *model.ColumnInfo
 }
 
 type fkOpDropCol struct {
@@ -112,8 +116,9 @@ type fkOpDropIdx struct {
 }
 
 type fkOpTransition struct {
-	schema         string
-	oldTbl, newTbl *model.TableInfo
+	schema string
+	oldTbl *model.TableInfo
+	newTbl *model.TableInfo
 }
 
 func (fkOpTransition) isFKOp() {}
@@ -328,7 +333,11 @@ func validateTableFKTransition(jobCtx *jobContext, job *model.Job, tblInfo *mode
 	if !ok {
 		return nil
 	}
-	return validateFK(is, job, fkOpTransition{schema: job.SchemaName, oldTbl: oldTbl, newTbl: tblInfo})
+	return validateFK(is, job, fkOpTransition{
+		schema: job.SchemaName,
+		oldTbl: oldTbl,
+		newTbl: tblInfo,
+	})
 }
 
 // validateTableTransition checks only newly broken invariants. Later DDL steps can
@@ -346,7 +355,9 @@ func (v fkValidator) validateTableTransition(schema string, oldTbl, newTbl *mode
 		return failFKJob(v.job, infoschema.ErrForeignKeyOnPartitioned)
 	}
 	if oldTbl.TTLInfo == nil && newTbl.TTLInfo != nil &&
-		slices.ContainsFunc(edges, func(e fkEdge) bool { return e.child != nil }) {
+		slices.ContainsFunc(edges, func(e fkEdge) bool {
+			return e.child != nil
+		}) {
 		return failFKJob(v.job, dbterror.ErrUnsupportedTTLReferencedByFK)
 	}
 	if !vardef.EnableForeignKey.Load() {
@@ -361,7 +372,10 @@ func (v fkValidator) validateTableTransition(schema string, oldTbl, newTbl *mode
 			}
 		}
 	}
-	req := fkIndexReq{publicOnly: true, allowWriteReorg: v.job != nil && v.job.MultiSchemaInfo != nil}
+	req := fkIndexReq{
+		publicOnly:      true,
+		allowWriteReorg: v.job != nil && v.job.MultiSchemaInfo != nil,
+	}
 	checked := make(map[int64]bool)
 	for _, edge := range edges {
 		oldNames, newNames := edge.cols, edge.cols

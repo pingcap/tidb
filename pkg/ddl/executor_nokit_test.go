@@ -156,7 +156,9 @@ func TestCheckRecoverTableForeignKeys(t *testing.T) {
 				tc.change(info, reader, is)
 			}
 			err := validateFK(is, nil, fkOpRecover{
-				schema: "test", info: info, snap: reader,
+				schema: "test",
+				info:   info,
+				snap:   reader,
 			})
 			if tc.wantError == nil {
 				require.NoError(t, err)

@@ -86,7 +86,9 @@ func createTable(w *worker, jobCtx *jobContext, job *model.Job, r autoid.Require
 	}
 
 	if err := validateFK(jobCtx.infoCache.GetLatest(), job, fkOpAdd{
-		schema: job.SchemaName, tbl: tbInfo, fkCheck: fkCheck,
+		schema:  job.SchemaName,
+		tbl:     tbInfo,
+		fkCheck: fkCheck,
 	}); err != nil {
 		return tbInfo, err
 	}

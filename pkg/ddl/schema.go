@@ -446,7 +446,10 @@ func (w *worker) onDropSchema(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 			return ver, err
 		}
 		err = validateFK(jobCtx.infoCache.GetLatest(), job, fkOpDrop{
-			action: model.ActionDropSchema, ctx: jobCtx.stepCtx, schema: dbInfo.Name, fkCheck: args.FKCheck,
+			action:  model.ActionDropSchema,
+			ctx:     jobCtx.stepCtx,
+			schema:  dbInfo.Name,
+			fkCheck: args.FKCheck,
 		})
 		if err != nil {
 			return ver, errors.Trace(err)

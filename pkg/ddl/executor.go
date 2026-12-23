@@ -889,7 +889,10 @@ func (e *executor) DropSchema(ctx sessionctx.Context, stmt *ast.DropDatabaseStmt
 	}
 	fkCheck := ctx.GetSessionVars().ForeignKeyChecks
 	err = validateFK(is, nil, fkOpDrop{
-		action: model.ActionDropSchema, ctx: e.ctx, schema: old.Name, fkCheck: fkCheck,
+		action:  model.ActionDropSchema,
+		ctx:     e.ctx,
+		schema:  old.Name,
+		fkCheck: fkCheck,
 	})
 	if err != nil {
 		return err
@@ -1195,7 +1198,9 @@ func (e *executor) CreateTable(ctx sessionctx.Context, s *ast.CreateTableStmt) (
 	}
 
 	if err = validateFK(is, nil, fkOpAdd{
-		schema: schema.Name.L, tbl: tbInfo, fkCheck: ctx.GetSessionVars().ForeignKeyChecks,
+		schema:  schema.Name.L,
+		tbl:     tbInfo,
+		fkCheck: ctx.GetSessionVars().ForeignKeyChecks,
 	}); err != nil {
 		return err
 	}
@@ -1629,7 +1634,9 @@ func (e *executor) RecoverTable(ctx sessionctx.Context, recoverTableInfo *model.
 	}
 	snapshotMeta := meta.NewReader(e.store.GetSnapshot(kv.NewVersion(recoverTableInfo.SnapshotTS)))
 	if err := validateFK(is, nil, fkOpRecover{
-		schema: schema.Name.L, info: recoverTableInfo, snap: snapshotMeta,
+		schema: schema.Name.L,
+		info:   recoverTableInfo,
+		snap:   snapshotMeta,
 	}); err != nil {
 		return err
 	}
@@ -3005,7 +3012,9 @@ func (e *executor) AlterTablePartitioning(ctx sessionctx.Context, ident ast.Iden
 	}
 
 	if err = validateFK(e.infoCache.GetLatest(), nil, fkOpIsolate{
-		schema: schema.Name.L, tbl: meta, action: model.ActionAlterTablePartitioning,
+		schema: schema.Name.L,
+		tbl:    meta,
+		action: model.ActionAlterTablePartitioning,
 	}); err != nil {
 		return err
 	}
@@ -3765,7 +3774,9 @@ func (e *executor) ExchangeTablePartition(ctx sessionctx.Context, ident ast.Iden
 		return dbterror.ErrForbiddenDDL.FastGenByArgs(fmt.Sprintf("Exchange partition on system table '%s.%s'", ntSchema.Name.L, ntMeta.Name.L))
 	}
 	if err = validateFK(e.infoCache.GetLatest(), nil, fkOpIsolate{
-		schema: ntSchema.Name.L, tbl: ntMeta, action: model.ActionExchangeTablePartition,
+		schema: ntSchema.Name.L,
+		tbl:    ntMeta,
+		action: model.ActionExchangeTablePartition,
 	}); err != nil {
 		return err
 	}
@@ -3883,7 +3894,9 @@ func checkIsDroppableColumn(ctx sessionctx.Context, is infoschema.InfoSchema, sc
 	}
 	// Check the column with foreign key.
 	err = validateFK(is, nil, fkOpDropCol{
-		schema: schema.Name.L, tbl: tblInfo, col: colName.L,
+		schema: schema.Name.L,
+		tbl:    tblInfo,
+		col:    colName.L,
 	})
 	if err != nil {
 		return false, errors.Trace(err)
@@ -5318,7 +5331,9 @@ func (e *executor) TruncateTable(ctx sessionctx.Context, ti ast.Ident) error {
 	}
 	fkCheck := ctx.GetSessionVars().ForeignKeyChecks
 	if err := validateFK(e.infoCache.GetLatest(), nil, fkOpDrop{
-		action: model.ActionTruncateTable, targets: []ast.Ident{ti}, fkCheck: fkCheck,
+		action:  model.ActionTruncateTable,
+		targets: []ast.Ident{ti},
+		fkCheck: fkCheck,
 	}); err != nil {
 		return err
 	}
@@ -6221,7 +6236,10 @@ func (e *executor) createForeignKey(bctx *multiSchemaBuildCtx, ctx sessionctx.Co
 	}
 	fkCheck := ctx.GetSessionVars().ForeignKeyChecks
 	err = validateFK(is, nil, fkOpAdd{
-		schema: schema.Name.L, tbl: t.Meta(), edge: fkInfo, fkCheck: fkCheck,
+		schema:  schema.Name.L,
+		tbl:     t.Meta(),
+		edge:    fkInfo,
+		fkCheck: fkCheck,
 	})
 	if err != nil {
 		return err
@@ -6400,7 +6418,10 @@ func (e *executor) dropIndex(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, 
 		}
 		req := fkIndexReq{publicOnly: true}
 		err = validateFK(is, nil, fkOpDropIdx{
-			schema: schema.Name.L, tbl: t.Meta(), idx: indexInfo, req: req,
+			schema: schema.Name.L,
+			tbl:    t.Meta(),
+			idx:    indexInfo,
+			req:    req,
 		})
 		if err != nil {
 			return err

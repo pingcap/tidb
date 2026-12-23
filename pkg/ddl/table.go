@@ -139,9 +139,11 @@ func (w *worker) onDropTableOrView(jobCtx *jobContext, job *model.Job) (ver int6
 				return ver, errors.Trace(err)
 			}
 			err = validateFK(jobCtx.infoCache.GetLatest(), job, fkOpDrop{
-				action: job.Type, fkCheck: args.FKCheck,
+				action:  job.Type,
+				fkCheck: args.FKCheck,
 				targets: []ast.Ident{{
-					Schema: ast.NewCIStr(job.SchemaName), Name: ast.NewCIStr(job.TableName),
+					Schema: ast.NewCIStr(job.SchemaName),
+					Name:   ast.NewCIStr(job.TableName),
 				}},
 			})
 			if err != nil {
@@ -297,7 +299,9 @@ func (w *worker) onRecoverTable(jobCtx *jobContext, job *model.Job) (ver int64, 
 	var snapshotMeta meta.Reader = meta.NewReader(w.store.GetSnapshot(kv.NewVersion(recoverInfo.SnapshotTS)))
 	failpoint.InjectCall("recoverTableForeignKeySnapshot", recoverInfo, &snapshotMeta)
 	if err = validateFK(jobCtx.infoCache.GetLatest(), nil, fkOpRecover{
-		schema: job.SchemaName, info: recoverInfo, snap: snapshotMeta,
+		schema: job.SchemaName,
+		info:   recoverInfo,
+		snap:   snapshotMeta,
 	}); err != nil {
 		// Keep transient snapshot failures retryable by the owner.
 		if isPermanentRecoverTableForeignKeyError(err) {
@@ -772,8 +776,12 @@ func (w *worker) onTruncateTable(jobCtx *jobContext, job *model.Job) (ver int64,
 	// Copy the old tableInfo for later usage.
 	oldTblInfo := tblInfo.Clone()
 	err = validateFK(jobCtx.infoCache.GetLatest(), job, fkOpDrop{
-		action: job.Type, fkCheck: args.FKCheck,
-		targets: []ast.Ident{{Schema: ast.NewCIStr(job.SchemaName), Name: tblInfo.Name}},
+		action:  job.Type,
+		fkCheck: args.FKCheck,
+		targets: []ast.Ident{{
+			Schema: ast.NewCIStr(job.SchemaName),
+			Name:   tblInfo.Name,
+		}},
 	})
 	if err != nil {
 		return ver, err
