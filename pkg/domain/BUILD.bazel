@@ -9,6 +9,7 @@ go_library(
         "extract.go",
         "historical_stats.go",
         "optimize_trace.go",
+        "pkdb_domain.go",
         "pkdb_tablegroup_location_resolver.go",
         "plan_replayer.go",
         "plan_replayer_dump.go",

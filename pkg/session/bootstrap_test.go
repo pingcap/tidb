@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/pkg/bindinfo"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/expression/sessionexpr"
@@ -2765,4 +2766,38 @@ func TestWriteClusterIDToMySQLTiDBWhenUpgradingTo242(t *testing.T) {
 	require.NotEmpty(t, req.GetRow(0).GetBytes(0))
 	require.NoError(t, r.Close())
 	seCurVer.Close()
+}
+
+func TestBootstrapSessionClosesDomainOnErrorAndAllowsRetry(t *testing.T) {
+	store, dom := CreateStoreAndBootstrap(t)
+	defer func() { require.NoError(t, store.Close()) }()
+	dom.Close()
+
+	origLowerCase := config.GetGlobalConfig().LowerCaseTableNamesOnFirstBootstrap
+	defer config.UpdateGlobal(func(conf *config.Config) {
+		conf.LowerCaseTableNamesOnFirstBootstrap = origLowerCase
+	})
+
+	// Force a failure after createSessionsImpl has initialized and cached Domain
+	// in domap so we can verify that failed BootstrapSession closes and evicts it.
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.LowerCaseTableNamesOnFirstBootstrap = origLowerCase + 1
+	})
+	failedDom, err := BootstrapSession(store)
+	require.Error(t, err)
+	require.Nil(t, failedDom)
+
+	domap.mu.Lock()
+	_, leaked := domap.domains[store.UUID()]
+	domap.mu.Unlock()
+	require.False(t, leaked, "failed BootstrapSession must close and evict partially initialized domain")
+
+	// Restoring config and retrying BootstrapSession on the same store must succeed cleanly.
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.LowerCaseTableNamesOnFirstBootstrap = origLowerCase
+	})
+	retriedDom, err := BootstrapSession(store)
+	require.NoError(t, err)
+	require.NotNil(t, retriedDom)
+	retriedDom.Close()
 }

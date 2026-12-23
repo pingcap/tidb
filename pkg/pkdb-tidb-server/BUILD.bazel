@@ -2,7 +2,10 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "pkdb-tidb-server",
-    srcs = ["pkdb_xmain.go"],
+    srcs = [
+        "pkdb_startup_retry.go",
+        "pkdb_xmain.go",
+    ],
     importpath = "github.com/pingcap/tidb/pkg/pkdb-tidb-server",
     visibility = ["//visibility:public"],
     deps = [
@@ -33,6 +36,7 @@ go_library(
         "//pkg/store",
         "//pkg/store/copr",
         "//pkg/store/driver",
+        "//pkg/store/driver/error",
         "//pkg/store/mockstore",
         "//pkg/util",
         "//pkg/util/cgmon",
@@ -63,8 +67,10 @@ go_library(
         "@com_github_pingcap_log//:log",
         "@com_github_prometheus_client_golang//prometheus",
         "@com_github_prometheus_client_golang//prometheus/push",
+        "@com_github_tikv_client_go_v2//error",
         "@com_github_tikv_client_go_v2//tikv",
         "@com_github_tikv_client_go_v2//txnkv/transaction",
+        "@com_github_tikv_pd_client//errs",
         "@org_golang_google_grpc//codes",
         "@org_golang_google_grpc//status",
         "@org_uber_go_automaxprocs//maxprocs",
@@ -74,9 +80,19 @@ go_library(
 
 go_test(
     name = "pkdb-tidb-server_test",
-    srcs = ["pkdb_metrics_test.go"],
+    srcs = [
+        "pkdb_metrics_test.go",
+        "pkdb_startup_retry_test.go",
+    ],
     embed = [":pkdb-tidb-server"],
     deps = [
+        "//pkg/domain",
+        "//pkg/kv",
+        "//pkg/store/driver/error",
+        "@com_github_pingcap_errors//:errors",
+        "@com_github_stretchr_testify//require",
+        "@com_github_tikv_client_go_v2//error",
+        "@com_github_tikv_pd_client//errs",
         "@org_golang_google_grpc//codes",
         "@org_golang_google_grpc//status",
     ],

@@ -343,7 +343,25 @@ func runTiDBServer(shutdownCtx context.Context, args []string) {
 	keyspaceName := keyspace.GetKeyspaceNameBySettings()
 	executor.Start()
 	resourcemanager.InstanceResourceManager.Start()
-	storage, dom := createStoreDDLOwnerMgrAndDomain(keyspaceName)
+	startupCtx := shutdownCtx
+	if startupCtx == nil {
+		startupCtx = context.Background()
+	}
+	storage, dom, err := createStoreDDLOwnerMgrAndDomainWithContext(startupCtx, keyspaceName)
+	if err != nil {
+		if shutdownCtx != nil && shutdownCtx.Err() != nil {
+			logutil.BgLogger().Info("tidb startup canceled during shutdown", zap.Error(err))
+			disk.CleanUp()
+			closeStmtSummary()
+			cgmon.StopCgroupMonitor()
+			cpuprofile.StopCPUProfiler()
+			resourcemanager.InstanceResourceManager.Stop()
+			executor.Stop()
+			syncLog()
+			return
+		}
+		terror.MustNil(err)
+	}
 	if server.SQLDispatcherSocketOnly {
 		cfg := config.GetGlobalConfig()
 		if cfg.Socket == "" {
@@ -470,27 +488,6 @@ func registerStores() {
 	terror.MustNil(err)
 	err = kvstore.Register("unistore", mockstore.EmbedUnistoreDriver{})
 	terror.MustNil(err)
-}
-
-func createStoreDDLOwnerMgrAndDomain(keyspaceName string) (kv.Storage, *domain.Domain) {
-	cfg := config.GetGlobalConfig()
-	var fullPath string
-	if keyspaceName == "" {
-		fullPath = fmt.Sprintf("%s://%s", cfg.Store, cfg.Path)
-	} else {
-		fullPath = fmt.Sprintf("%s://%s?keyspaceName=%s", cfg.Store, cfg.Path, keyspaceName)
-	}
-	var err error
-	storage, err := kvstore.New(fullPath)
-	terror.MustNil(err)
-	copr.GlobalMPPFailedStoreProber.Run()
-	mppcoordmanager.InstanceMPPCoordinatorManager.Run()
-	// Bootstrap a session to load information schema.
-	err = ddl.StartOwnerManager(context.Background(), storage)
-	terror.MustNil(err)
-	dom, err := session.BootstrapSession(storage)
-	terror.MustNil(err)
-	return storage, dom
 }
 
 // Prometheus push.

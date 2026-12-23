@@ -3875,7 +3875,13 @@ func BootstrapSession4DistExecution(store kv.Storage) (*domain.Domain, error) {
 // - initialization global variables from system table that's required to use sessionCtx,
 // such as system time zone
 // - start domain and other routines.
-func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsImpl func(store kv.Storage, cnt int) ([]*session, error)) (*domain.Domain, error) {
+func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsImpl func(store kv.Storage, cnt int) ([]*session, error)) (retDom *domain.Domain, retErr error) {
+	var createdDom *domain.Domain
+	defer func() {
+		if retErr != nil && createdDom != nil {
+			createdDom.Close()
+		}
+	}()
 	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnBootstrap)
 	cfg := config.GetGlobalConfig()
 	if len(cfg.Instance.PluginLoad) > 0 {
@@ -3911,8 +3917,14 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 	if err != nil {
 		return nil, err
 	}
-	ver := getStoreBootstrapVersionWithCache(store)
-	verEE := getStoreEEBootstrapVersion(store)
+	ver, err := getStoreBootstrapVersionWithCacheErr(store)
+	if err != nil {
+		return nil, err
+	}
+	verEE, err := getStoreEEBootstrapVersionWithCacheErr(store)
+	if err != nil {
+		return nil, err
+	}
 	startMode := ddl.Normal
 	if ver < currentBootstrapVersion || verEE < currentEEBootstrapVersion {
 		startMode = runInBootstrapSession(store, ver, verEE)
@@ -3949,6 +3961,9 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 	ses, err := createSessionsImpl(store, 10)
 	if err != nil {
 		return nil, err
+	}
+	if len(ses) > 0 {
+		createdDom = domain.GetDomain(ses[0])
 	}
 	ses[0].GetSessionVars().InRestrictedSQL = true
 
@@ -4023,7 +4038,7 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 		}
 	}
 
-	if err = extensionimpl.Bootstrap(context.Background(), dom); err != nil {
+	if err = extensionimpl.Bootstrap(dom.Context(), dom); err != nil {
 		return nil, err
 	}
 
@@ -4137,7 +4152,6 @@ func bootstrapSessionImpl(ctx context.Context, store kv.Storage, createSessionsI
 	// This only happens in testing, since the failure of loading or parsing sql file
 	// would panic the bootstrapping.
 	if intest.InTest && failToLoadOrParseSQLFile {
-		dom.Close()
 		return nil, errors.New("Fail to load or parse sql file")
 	}
 	return dom, err
@@ -4357,7 +4371,7 @@ const (
 	notBootstrapped = 0
 )
 
-func mustGetStoreBootstrapVersion(store kv.Storage) int64 {
+func getStoreBootstrapVersionErr(store kv.Storage) (int64, error) {
 	var ver int64
 	// check in kv store
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnBootstrap)
@@ -4367,13 +4381,18 @@ func mustGetStoreBootstrapVersion(store kv.Storage) int64 {
 		ver, err = t.GetBootstrapVersion()
 		return err
 	})
+	return ver, err
+}
+
+func mustGetStoreBootstrapVersion(store kv.Storage) int64 {
+	ver, err := getStoreBootstrapVersionErr(store)
 	if err != nil {
 		logutil.BgLogger().Fatal("get store bootstrap version failed", zap.Error(err))
 	}
 	return ver
 }
 
-func mustGetStoreEEBootstrapVersion(store kv.Storage) int64 {
+func getStoreEEBootstrapVersionErr(store kv.Storage) (int64, error) {
 	var ver int64
 	// check in kv store
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnBootstrap)
@@ -4383,49 +4402,68 @@ func mustGetStoreEEBootstrapVersion(store kv.Storage) int64 {
 		ver, err = t.GetBootstrapEEVersion()
 		return err
 	})
+	return ver, err
+}
+
+func mustGetStoreEEBootstrapVersion(store kv.Storage) int64 {
+	ver, err := getStoreEEBootstrapVersionErr(store)
 	if err != nil {
 		logutil.BgLogger().Fatal("get store bootstrap version failed", zap.Error(err))
 	}
 	return ver
 }
 
-func getStoreBootstrapVersionWithCache(store kv.Storage) int64 {
+func getStoreBootstrapVersionWithCacheErr(store kv.Storage) (int64, error) {
 	storeBootstrappedLock.Lock()
 	defer storeBootstrappedLock.Unlock()
 	// check in memory
 	_, ok := storeBootstrapped[store.UUID()]
 	if ok {
-		return currentBootstrapVersion
+		return currentBootstrapVersion, nil
 	}
 
-	ver := mustGetStoreBootstrapVersion(store)
+	ver, err := getStoreBootstrapVersionErr(store)
+	if err != nil {
+		return 0, err
+	}
 
-	if ver > notBootstrapped {
+	if ver >= currentBootstrapVersion {
 		// here mean memory is not ok, but other server has already finished it
 		storeBootstrapped[store.UUID()] = true
 	}
 
 	modifyBootstrapVersionForTest(ver)
+	return ver, nil
+}
+
+func getStoreBootstrapVersionWithCache(store kv.Storage) int64 {
+	ver, err := getStoreBootstrapVersionWithCacheErr(store)
+	if err != nil {
+		logutil.BgLogger().Fatal("get store bootstrap version failed", zap.Error(err))
+	}
 	return ver
 }
 
-func getStoreEEBootstrapVersion(store kv.Storage) int64 {
+func getStoreEEBootstrapVersionWithCacheErr(store kv.Storage) (int64, error) {
 	storeBootstrappedLock.Lock()
 	defer storeBootstrappedLock.Unlock()
 	// check in memory
 	_, ok := storeEEBootstrapped[store.UUID()]
 	if ok {
-		return currentEEBootstrapVersion
+		return currentEEBootstrapVersion, nil
 	}
 
-	ver := mustGetStoreEEBootstrapVersion(store)
+	ver, err := getStoreEEBootstrapVersionErr(store)
+	if err != nil {
+		return 0, err
+	}
 
-	if ver > notBootstrapped {
+	if ver >= currentEEBootstrapVersion {
 		// here means memory is not ok, but other server has already finished it
 		storeEEBootstrapped[store.UUID()] = true
 	}
 
-	return ver
+	return ver, nil
 }
 
 func finishBootstrap(store kv.Storage) {
