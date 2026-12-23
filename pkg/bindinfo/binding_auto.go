@@ -325,8 +325,8 @@ func (ba *bindingAuto) getBindingPlanInfo(stmtSCtx base.PlanContext, currentDB, 
 			// The schema and planner layers report missing tables with different error classes.
 			if cause, ok := errors.Cause(err).(*errors.Error); ok {
 				switch cause.Code() {
-				case mysql.ErrKeyDoesNotExist, mysql.ErrNoSuchTable, mysql.ErrBadTable:
-					bindingLogger().Warn("skipping historical binding that references a missing table or index")
+				case mysql.ErrKeyDoesNotExist, mysql.ErrNoSuchTable, mysql.ErrBadTable, mysql.ErrBadField:
+					bindingLogger().Warn("skipping historical binding that references a missing table, index, or column")
 					continue
 				}
 			}

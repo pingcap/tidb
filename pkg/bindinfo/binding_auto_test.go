@@ -278,6 +278,22 @@ func TestExplainExploreStaleBinding(t *testing.T) {
 	var sqlErr *errors.Error
 	require.ErrorAs(t, err, &sqlErr)
 	require.EqualValues(t, mysql.ErrNoSuchTable, sqlErr.Code())
+
+	tk.MustExec("create table tcol (a int, b int)")
+	tk.MustExec("create global binding using select b from tcol")
+	digest = tk.MustQuery("select sql_digest from mysql.bind_info where bind_sql like '%tcol%'").Rows()[0][0].(string)
+	plans, err = handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), digest, false)
+	require.NoError(t, err)
+	require.Len(t, plans, 1)
+
+	tk.MustExec("alter table tcol drop column b")
+	plans, err = handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), digest, false)
+	require.NoError(t, err)
+	require.Empty(t, plans)
+	// Only a stored binding can be skipped for a missing column.
+	_, err = handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), "select b from tcol", false)
+	require.ErrorAs(t, err, &sqlErr)
+	require.EqualValues(t, mysql.ErrBadField, sqlErr.Code())
 }
 
 type exploreCountingSessionPool struct {
