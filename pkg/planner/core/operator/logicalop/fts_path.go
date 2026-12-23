@@ -101,7 +101,7 @@ func (ds *DataSource) resolveFTSWherePredicate() error {
 	if !ftsConditionsOwned(ds, ftsCondIndexes) {
 		return nil
 	}
-	if ds.TableInfo == nil || !slices.ContainsFunc(ds.TableInfo.Indices, isUsableFTSIndex) {
+	if !hasPublicFTSIndex(ds.TableInfo) {
 		return plannererrors.ErrWrongUsage.FastGen("full text search can only be used with a matching current TiFlash full-text index path")
 	}
 	if util.TableHasDirtyContent(ds.SCtx(), ds.TableInfo) {
@@ -219,10 +219,16 @@ func (ds *DataSource) resolveFTSWherePredicate() error {
 	return nil
 }
 
-func isUsableFTSIndex(index *model.IndexInfo) bool {
-	// Older versions allowed partial FULLTEXT indexes. FTS commits to a single
-	// path before partial index pruning, so it must skip these indexes up front.
-	return index != nil && index.IsPublic() && index.FullTextInfo != nil && !index.HasCondition()
+func hasPublicFTSIndex(table *model.TableInfo) bool {
+	if table == nil {
+		return false
+	}
+	for _, index := range table.Indices {
+		if index != nil && index.IsPublic() && index.FullTextInfo != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // containsPositiveFTSMatch mirrors the scored-query validation in the columnar
@@ -423,9 +429,6 @@ func selectFTSIndex(
 	var bindingErr error
 	var best *ftsIndexCandidate
 	for _, index := range ds.TableInfo.Indices {
-		if !isUsableFTSIndex(index) {
-			continue
-		}
 		path := findCurrentFTSPath(ds.PossibleAccessPaths, index.ID)
 		if path == nil {
 			continue
@@ -476,7 +479,8 @@ func selectFTSIndex(
 	// paths by FORCE/IGNORE INDEX. Report that path mismatch instead of a
 	// binding error from an unrelated remaining full-text index.
 	for _, index := range ds.TableInfo.Indices {
-		if !isUsableFTSIndex(index) || findCurrentFTSPath(ds.PossibleAccessPaths, index.ID) != nil {
+		if index == nil || !index.IsPublic() || index.FullTextInfo == nil ||
+			findCurrentFTSPath(ds.PossibleAccessPaths, index.ID) != nil {
 			continue
 		}
 		bindings := make(ftsIndexBindings)
