@@ -2157,7 +2157,7 @@ pub fn find_best_task_4_logical_cte(
             partition_tp = tidb_planner_property::MppPartitionType::Any;
             partition_cols = Vec::new();
         }
-        Task::Mpp(crate::task::MppTask::new_with_hash_cols(physical, partition_tp, partition_cols, Vec::new()))
+        Task::Mpp(Box::new(crate::task::MppTask::new_with_hash_cols(physical, partition_tp, partition_cols, Vec::new())))
     } else {
         let mut root = RootTask::default();
         root.set_plan(physical);
@@ -4260,7 +4260,7 @@ pub fn get_phys_top_n(
                     cte_producer_status: prop.cte_producer_status,
                     ..PhysicalProperty::default()
                 };
-                result_prop.vector_prop.search_info = Some(vs);
+                result_prop.vector_prop.search_info = Some(Box::new(vs));
                 result_prop.vector_prop.top_k = (topn.count + topn.offset) as u32;
                 let mut base = BasePhysicalPlan::new(
                     allocator,
@@ -4378,7 +4378,7 @@ impl Default for PhysicalHashAgg {
 fn admit_index_join_prop_for_agg(
     prop: &PhysicalProperty,
     la: &tidb_planner_core_operator_logicalop::LogicalAggregation,
-) -> Option<tidb_planner_property::IndexJoinRuntimeProp> {
+) -> Option<std::sync::Arc<tidb_planner_property::IndexJoinRuntimeProp>> {
     let mut child = prop.index_join_prop.clone()?;
     if child.other_conditions.is_empty() {
         return Some(child);
@@ -4392,7 +4392,7 @@ fn admit_index_join_prop_for_agg(
         })
         .collect();
     let schema = la.base.base.schema();
-    child.other_conditions.retain(|cond| {
+    std::sync::Arc::make_mut(&mut child).other_conditions.retain(|cond| {
         tidb_expr::simple_expr::extract_columns(cond).iter().all(|col| {
             // columns from the outer side.
             !schema.is_some_and(|schema| schema.contains(col)) || group_by_cols.contains(&col.unique_id)
@@ -4934,7 +4934,7 @@ pub fn get_stream_aggs(
             if let Some(mut req) = skip_req {
                 if prop.is_prefix(&req) {
                     req.skip_scan_info =
-                        Some(tidb_planner_property::SkipScanInfo { target_col: skip_target.clone() });
+                        Some(Box::new(tidb_planner_property::SkipScanInfo { target_col: skip_target.clone() }));
                     stream_aggs.push(make_stream_agg(req));
                 }
             }

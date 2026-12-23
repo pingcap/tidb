@@ -16,7 +16,7 @@
 //! `RESTRICT ON` operations (INSERT ... SELECT, UPDATE and DELETE sources)
 //! refuse a write that copies a column the session reads masked.
 
-use std::collections::HashSet;
+use hashbrown::HashSet;
 
 use tidb_ast::MaskingPolicyRestrictOps;
 use tidb_expr::column::Column;

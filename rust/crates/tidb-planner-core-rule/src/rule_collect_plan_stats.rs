@@ -21,7 +21,7 @@
 //! as NDV is sufficient.
 
 use tidb_planner_property::stats_info::HistCollExt as _;
-use std::collections::{HashMap, HashSet};
+use hashbrown::{HashMap, HashSet};
 
 use tidb_expr::column::Column;
 use tidb_expr::expr_util::extract_columns_and_cor_columns_from_expressions;
@@ -95,23 +95,22 @@ impl LogicalOptRule for CollectPredicateColumnsPoint {
 /// under `tidb_stats_load_sync_wait` they are requested
 /// ([`request_load_stats`]); without it every needed item is queued for the
 /// async loader as it is (only `SendLoadRequests` drops the items the cache
-/// already holds).
+/// already holds). `demand` is the statement's
+/// [`statistics_demand`](tidb_stats_handle::catalog_statistics::CatalogStatistics::statistics_demand).
 ///
 /// # Errors
 /// [`request_load_stats`]'s.
 pub fn load_needed_items(
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
     ctx: &tidb_sessionctx::StmtContext,
-    usage: &ColumnStatsUsage,
+    demand: &HashMap<TableItemID, bool>,
 ) -> Result<(), PlanError> {
-    use tidb_stats_handle::catalog_statistics::CatalogStatistics as _;
-    use tidb_stats_handle::stmt_ctx::StatsStmtCtx as _;
     let sync_wait = ctx.stats_load_wait_ms();
     if sync_wait > 0 {
-        return request_load_stats(catalog, ctx, usage, sync_wait);
+        return request_load_stats(catalog, ctx, demand, sync_wait);
     }
-    for (item, full_load) in catalog.statistics_demand(ctx.stats_handle(), usage) {
-        tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS.insert(item, full_load);
+    for (item, full_load) in demand {
+        tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS.insert(*item, *full_load);
     }
     Ok(())
 }
@@ -126,7 +125,7 @@ pub fn load_needed_items(
 pub fn request_load_stats(
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
     ctx: &tidb_sessionctx::StmtContext,
-    usage: &ColumnStatsUsage,
+    demand: &HashMap<TableItemID, bool>,
     sync_wait: u64,
 ) -> Result<(), PlanError> {
     use tidb_stats_handle::catalog_statistics::CatalogStatistics as _;
@@ -139,7 +138,7 @@ pub fn request_load_stats(
     let timeout = std::time::Duration::from_millis(sync_wait);
     // Go `statsSyncLoad.SendLoadRequests`: `removeHistLoadedColumns`, then
     // one singleflight request per remaining item.
-    let remained_items = catalog.statistics_load_items(ctx.stats_handle(), usage, true);
+    let remained_items = catalog.statistics_load_items(ctx.stats_handle(), demand);
     if remained_items.is_empty() {
         return Ok(());
     }

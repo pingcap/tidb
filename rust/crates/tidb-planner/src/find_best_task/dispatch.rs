@@ -50,7 +50,7 @@
 
 use tidb_planner_property::stats_info::HistCollExt as _;
 use tidb_planner_core_operator_logicalop::data_source::{index_covers_condition, index_path_is_single_scan};
-use std::collections::{HashMap, HashSet};
+use hashbrown::{HashMap, HashSet};
 
 use tidb_planner_core_operator_physicalop::enforce::enforce_property_in;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
@@ -1375,7 +1375,7 @@ fn exhaust_physical_plans(
                         ctx.ordering_index_selectivity_ratio,
                     );
                     child_props[inner_idx].index_join_prop =
-                        Some(tidb_planner_property::IndexJoinRuntimeProp {
+                        Some(std::sync::Arc::new(tidb_planner_property::IndexJoinRuntimeProp {
                             other_conditions: op.other_conditions.clone(),
                             outer_join_keys,
                             inner_join_keys,
@@ -1385,7 +1385,7 @@ fn exhaust_physical_plans(
                                 0.0
                             },
                             table_range_scan: *table_range_scan,
-                        });
+                        }));
                 }
                 // Go `constructIndexHashJoinStatic`: the embedded
                 // `PhysicalIndexJoin` is constructed first and then re-wrapped
@@ -2503,7 +2503,7 @@ pub fn group_ranges_by_cols(
     ranges: &[tidb_ranger::types::Range],
     group_by_col_idxs: &[usize],
 ) -> Result<Vec<tidb_ranger::types::Ranges>, String> {
-    let mut positions: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
+    let mut positions: hashbrown::HashMap<Vec<u8>, usize> = hashbrown::HashMap::new();
     let mut groups: Vec<tidb_ranger::types::Ranges> = Vec::new();
     for range in ranges {
         let datums = group_by_col_idxs
@@ -4167,7 +4167,6 @@ fn find_best_task_4_logical_data_source_paths(
                     &fallback_table_path
                 };
                 let (handle_column, handle_type) = crate::access_path::ordinary::table_path_handle(ds);
-                let handle_column = handle_column.as_ref();
                 let handle_type = &handle_type;
                 let common_handle = primary_index.as_ref();
                 // Go `buildDataSource2TableScanByIndexJoinProp`: a common
@@ -4321,7 +4320,6 @@ fn find_best_task_4_logical_data_source_paths(
                     );
                 }
                 base.base.set_stats(stats.clone());
-                let table_range_rebuild = table_range_rebuild(ds, table_path, &table_access_conds);
                 let explicit_physical_id = match ds.partition_names.as_slice() {
                     [name] => ds
                         .partition_definition_names()
@@ -4430,8 +4428,7 @@ fn find_best_task_4_logical_data_source_paths(
                             index_id: None,
                             access_cols: Some(ds.table_columns.clone()),
                             ranges: ranges.into_inner(),
-                            range_rebuild: table_range_rebuild
-                                .clone()
+                            range_rebuild: table_range_rebuild(ds, table_path, &table_access_conds)
                                 .map(tidb_planner_core_operator_physicalop::range_rebuild::PointRangeRebuild::Table),
                             lock: false,
                             select_lock: None,
@@ -4448,8 +4445,7 @@ fn find_best_task_4_logical_data_source_paths(
                             unsigned_handle: handle_type.is_unsigned(),
                             partition_ids: None,
                             partition_names: ds.partition_names.clone(),
-                            range_rebuild: table_range_rebuild
-                                .clone()
+                            range_rebuild: table_range_rebuild(ds, table_path, &table_access_conds)
                                 .map(tidb_planner_core_operator_physicalop::range_rebuild::PointRangeRebuild::Table),
                             keep_order,
                             desc,
@@ -4525,13 +4521,13 @@ fn find_best_task_4_logical_data_source_paths(
                 // Go `constructDS2TableScanTask`'s `rangeInfo` and the
                 // `IndexJoinInfo` the inner task hands up.
                 let index_join_info = match &prop.index_join_prop {
-                    Some(runtime) => Some(match &index_join_result {
+                    Some(runtime) => Some(Box::new(match &index_join_result {
                         Some(result) => index_join_info_from_result(ds, result, runtime, None),
                         None => match index_join_int_pk_info(ds, runtime, tidb_planner_core_operator_physicalop::enforce::get_expr_ctx(ctx.mpp_warning_sink)) {
                             Some(info) => info,
                             None => continue 'paths,
                         },
-                    }),
+                    })),
                     None => None,
                 };
                 let scan = PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalTableScan {
@@ -4655,7 +4651,7 @@ fn find_best_task_4_logical_data_source_paths(
                         from_data_source: false,
                     }))
                 };
-                Task::Cop(tidb_planner_core_operator_physicalop::task::CopTask {
+                Task::Cop(Box::new(tidb_planner_core_operator_physicalop::task::CopTask {
                     phys_plan_part_info: Some(std::sync::Arc::clone(&phys_plan_part_info)),
                     table_plan: Some(Box::new(table_plan)),
                     index_plan_finished: true,
@@ -4665,7 +4661,7 @@ fn find_best_task_4_logical_data_source_paths(
                     root_task_conds,
                     index_join_info,
                     ..tidb_planner_core_operator_physicalop::task::CopTask::default()
-                })
+                }))
             }
             None => {
                 if partial_order.is_some() || prop.index_join_prop.is_some() {
@@ -4937,9 +4933,9 @@ fn find_best_task_4_logical_data_source_paths(
                     )
                     .with_stats_context(ctx.task_stats_context(ds, &root_task_conds));
                     mpp.root_task_conds = root_task_conds;
-                    Task::Mpp(mpp)
+                    Task::Mpp(Box::new(mpp))
                 } else {
-                    Task::Cop(tidb_planner_core_operator_physicalop::task::CopTask {
+                    Task::Cop(Box::new(tidb_planner_core_operator_physicalop::task::CopTask {
                         phys_plan_part_info: Some(std::sync::Arc::clone(&phys_plan_part_info)),
                         table_plan: Some(Box::new(table_plan)),
                         index_plan_finished: true,
@@ -4948,7 +4944,7 @@ fn find_best_task_4_logical_data_source_paths(
                         stats_context: ctx.task_stats_context(ds, &root_task_conds),
                         root_task_conds,
                         ..tidb_planner_core_operator_physicalop::task::CopTask::default()
-                    })
+                    }))
                 }
             }
             Some(source_index) => 'index_path: {
@@ -5986,12 +5982,12 @@ fn find_best_task_4_logical_data_source_paths(
                     keep_order,
                     expect_cnt: prop.expected_cnt as u64,
                     index_join_info: match (&prop.index_join_prop, index_join_probe) {
-                        (Some(runtime), Some(probe)) => Some(index_join_info_from_result(
+                        (Some(runtime), Some(probe)) => Some(Box::new(index_join_info_from_result(
                             ds,
                             probe,
                             runtime,
                             Some(source_index.read().id),
-                        )),
+                        ))),
                         (Some(_), None) => continue 'paths,
                         (None, _) => None,
                     },
@@ -6027,7 +6023,7 @@ fn find_best_task_4_logical_data_source_paths(
                         }),
                     )));
                 }
-                Task::Cop(cop)
+                Task::Cop(Box::new(cop))
             }
         };
         let mut cop = cop;

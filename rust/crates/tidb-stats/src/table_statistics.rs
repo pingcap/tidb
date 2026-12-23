@@ -23,18 +23,18 @@ pub const VERSION2: i64 = 2;
 #[derive(Debug, Default)]
 pub struct ColumnStatsUsage {
     /// Base-table column -> whether its complete histogram is required.
-    pub predicate_columns: std::collections::HashMap<tidb_model::TableItemID, bool>,
+    pub predicate_columns: hashbrown::HashMap<tidb_model::TableItemID, bool>,
     /// Logical table IDs visited by data sources.
-    pub visited_logical_table_ids: std::collections::HashSet<i64>,
+    pub visited_logical_table_ids: hashbrown::HashSet<i64>,
     /// Logical table ID -> physical partition IDs, for static pruning.
-    pub table_partition_ids: std::collections::HashMap<i64, Vec<i64>>,
+    pub table_partition_ids: hashbrown::HashMap<i64, Vec<i64>>,
     /// Physical table ID -> index IDs retained by Go's first pruning phase.
     /// A table is present only when pruning actually removed a path.
-    pub kept_index_ids: std::collections::HashMap<i64, std::collections::HashSet<i64>>,
+    pub kept_index_ids: hashbrown::HashMap<i64, hashbrown::HashSet<i64>>,
     /// Number of logical operators visited.
     pub operator_count: u64,
     /// Go `CollectColumnStatsUsage`'s fifth result (e55756b2312): the
     /// predicate columns there only as base columns of virtual generated
     /// columns, which need only their own statistics.
-    pub base_only_columns: std::collections::HashSet<tidb_model::TableItemID>,
+    pub base_only_columns: hashbrown::HashSet<tidb_model::TableItemID>,
 }

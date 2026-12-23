@@ -717,7 +717,8 @@ fn goroutines_parking_in_reads_hold_no_runtime_guard() {
     }
 }
 
-/// Time, instructions and allocations per statement of the sysbench OLTP statement shapes, prepared,
+/// Time, instructions and allocations per statement of the sysbench OLTP statement shapes, prepared
+/// (or as text with `STMT_TEXT=1`),
 /// on a goroutine over the in-process store: the local yardstick for generic
 /// per-statement work (`STMT_LOOPS` iterations, default 20000; run it with
 /// the `bench` profile, which optimizes as a release build does).
@@ -782,14 +783,33 @@ fn sysbench_statement_shapes_cost_on_a_goroutine() {
         }
     };
     let only = std::env::var("STMT_ONLY").ok();
+    // `STMT_TEXT=1`: the statements as text, parsed and planned each time
+    // (sysbench's `--db-ps-mode=disable`).
+    let text = std::env::var("STMT_TEXT").is_ok();
+    let execute = |session: &mut Session, shape: usize, i: usize| {
+        let values = params(shape, i);
+        if !text {
+            drop(session.execute_prepared_stmt(&prepared[shape], &values).unwrap());
+            return;
+        }
+        let mut sql = String::with_capacity(512);
+        let mut values = values.iter();
+        for piece in shapes[shape].1.split_inclusive('?') {
+            sql.push_str(piece.trim_end_matches('?'));
+            match values.next() {
+                Some(Int(value)) => sql.push_str(&value.to_string()),
+                Some(Str(value)) => sql.extend(["'", std::str::from_utf8(value).unwrap(), "'"]),
+                _ => {}
+            }
+        }
+        drop(session.run(&sql).unwrap());
+    };
     let mut report = String::new();
     for (shape, (name, _)) in shapes.iter().enumerate() {
         let run = |session: &mut Session, i: usize| {
+            execute(session, shape, i);
             if shape == 7 {
-                drop(session.execute_prepared_stmt(&prepared[7], &params(7, i)).unwrap());
-                drop(session.execute_prepared_stmt(&prepared[8], &params(8, i)).unwrap());
-            } else {
-                drop(session.execute_prepared_stmt(&prepared[shape], &params(shape, i)).unwrap());
+                execute(session, 8, i);
             }
         };
         if shape == 8 {
@@ -815,10 +835,7 @@ fn sysbench_statement_shapes_cost_on_a_goroutine() {
     }
     let cost = statement_cost(loops / 4, |i| {
         session.run("begin").unwrap();
-        drop(session.execute_prepared_stmt(&prepared[5], &params(5, i)).unwrap());
-        drop(session.execute_prepared_stmt(&prepared[6], &params(6, i)).unwrap());
-        drop(session.execute_prepared_stmt(&prepared[7], &params(7, i)).unwrap());
-        drop(session.execute_prepared_stmt(&prepared[8], &params(8, i)).unwrap());
+        (5..=8).for_each(|shape| execute(&mut session, shape, i));
         session.run("commit").unwrap();
     });
     report.push_str(&format!("{cost}  write transaction\n"));

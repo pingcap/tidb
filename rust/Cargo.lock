@@ -10000,6 +10000,7 @@ dependencies = [
 name = "tidb-hint"
 version = "0.0.0"
 dependencies = [
+ "hashbrown 0.17.1",
  "tidb-allocator-stats",
  "tidb-ast",
  "tidb-cgroup",
@@ -11909,6 +11910,7 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "foldhash 0.2.0",
+ "hashbrown 0.17.1",
  "prost",
  "regex",
  "serde",
@@ -12048,6 +12050,7 @@ dependencies = [
 name = "tidb-planner-cardinality"
 version = "0.0.0"
 dependencies = [
+ "hashbrown 0.17.1",
  "smallvec",
  "tidb-allocator-stats",
  "tidb-ast",
@@ -12285,6 +12288,7 @@ name = "tidb-planner-core-operator-logicalop"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "hashbrown 0.17.1",
  "smallvec",
  "tidb-allocator-stats",
  "tidb-ast",
@@ -12443,6 +12447,7 @@ dependencies = [
 name = "tidb-planner-core-rule"
 version = "0.0.0"
 dependencies = [
+ "hashbrown 0.17.1",
  "tidb-allocator-stats",
  "tidb-ast",
  "tidb-breakpoint",
@@ -14872,6 +14877,7 @@ name = "tidb-stats-handle"
 version = "0.0.0"
 dependencies = [
  "foldhash 0.2.0",
+ "hashbrown 0.17.1",
  "tidb-allocator-stats",
  "tidb-breakpoint",
  "tidb-build-tags",

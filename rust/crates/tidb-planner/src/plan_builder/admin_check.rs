@@ -347,7 +347,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             common_handle_cols,
             ..CopTask::default()
         };
-        let Task::Root(mut root) = Task::Cop(cop).into_root_task(self.plan_ids)? else {
+        let Task::Root(mut root) = Task::Cop(Box::new(cop)).into_root_task(self.plan_ids)? else {
             return Err(PlanError::internal("a cop task converts to a root task"));
         };
         let mut plan = root

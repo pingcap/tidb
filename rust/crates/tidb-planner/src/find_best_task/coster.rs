@@ -92,7 +92,7 @@ pub struct Ver2Coster {
     ver1: Option<crate::plan_cost_ver1::Ver1Factors>,
     // Go stores costs on physical nodes. EXPLAIN uses a temporary cache over
     // its immutable retained tree so child rendering reuses recursive costs.
-    explain_costs: Option<std::rc::Rc<std::cell::RefCell<std::collections::HashMap<usize, CostVer2>>>>,
+    explain_costs: Option<std::rc::Rc<std::cell::RefCell<hashbrown::HashMap<usize, CostVer2>>>>,
 }
 
 impl TaskCoster for Ver2Coster {
@@ -1364,11 +1364,11 @@ mod tests {
             }))
         };
         let coster = Ver2Coster::default();
-        let cop = Task::Cop(tidb_planner_core_operator_physicalop::task::CopTask {
+        let cop = Task::Cop(Box::new(tidb_planner_core_operator_physicalop::task::CopTask {
             table_plan: Some(Box::new(scan())),
             index_plan_finished: true,
             ..Default::default()
-        });
+        }));
         let cost = coster.task_cost(&cop).unwrap();
         assert_eq!(cost, Ver2Coster::default().plan_cost(&scan(), TaskType::Mpp, false).value());
         assert_ne!(cost, Ver2Coster::default().plan_cost(&scan(), TaskType::CopSingleRead, false).value());
@@ -1406,12 +1406,12 @@ mod tests {
             }))
         }
         let coster = Ver2Coster::default();
-        let cop = Task::Cop(tidb_planner_core_operator_physicalop::task::CopTask {
+        let cop = Task::Cop(Box::new(tidb_planner_core_operator_physicalop::task::CopTask {
             index_plan: Some(Box::new(scan(true))),
             table_plan: Some(Box::new(scan(false))),
             index_plan_finished: true,
             ..Default::default()
-        });
+        }));
         coster.task_cost(&cop).unwrap();
         let Task::Cop(cop) = cop else { unreachable!() };
         let table = *cop.table_plan.unwrap();
@@ -1446,12 +1446,12 @@ mod tests {
         // all partial work counts, while table work starts in the next phase.
         assert!(cop.plan().is_none());
         assert_eq!(
-            coster.task_cost(&Task::Cop(cop.clone())).unwrap(),
+            coster.task_cost(&Task::Cop(Box::new(cop.clone()))).unwrap(),
             2.0 * partial_cost
         );
         cop.finish_index_plan();
         assert_eq!(
-            coster.task_cost(&Task::Cop(cop)).unwrap(),
+            coster.task_cost(&Task::Cop(Box::new(cop))).unwrap(),
             2.0 * partial_cost + table_cost
         );
     }

@@ -790,7 +790,7 @@ pub(super) fn build_converged_union_index_merge_task(
         // can only be evaluated at root.
         let mut root_task_conds = partial_remaining;
         root_task_conds.extend(table_filters.iter().cloned());
-        return Ok(Task::Cop(tidb_planner_core_operator_physicalop::task::CopTask {
+        return Ok(Task::Cop(Box::new(tidb_planner_core_operator_physicalop::task::CopTask {
             phys_plan_part_info: Some(tidb_planner_core_operator_physicalop::PhysPlanPartInfo::from_data_source(ds)),
             table_plan: None,
             idx_merge_part_plans: partial_plans_raw,
@@ -807,7 +807,7 @@ pub(super) fn build_converged_union_index_merge_task(
             index_plan_finished: true,
             common_handle_cols: ds.common_handle_cols.clone(),
             ..Default::default()
-        }));
+        })));
     }
     let table_plan = Some({
         let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
@@ -916,7 +916,7 @@ pub(super) fn build_converged_union_index_merge_task(
         )));
     }
 
-    Ok(Task::Cop(tidb_planner_core_operator_physicalop::task::CopTask {
+    Ok(Task::Cop(Box::new(tidb_planner_core_operator_physicalop::task::CopTask {
         phys_plan_part_info: Some(tidb_planner_core_operator_physicalop::PhysPlanPartInfo::from_data_source(ds)),
         table_plan,
         idx_merge_part_plans: partial_plans_raw,
@@ -937,7 +937,7 @@ pub(super) fn build_converged_union_index_merge_task(
         index_plan_finished,
         common_handle_cols: ds.common_handle_cols.clone(),
         ..Default::default()
-    }))
+    })))
 }
 
 /// Go `canBuildSingleMVIndexOnlyIndexMerge`: a union index merge over one

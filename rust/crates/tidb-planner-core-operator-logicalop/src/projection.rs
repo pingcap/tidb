@@ -194,7 +194,7 @@ impl LogicalProjection {
                     return None;
                 };
                 new_prop.skip_scan_info =
-                    Some(tidb_planner_property::SkipScanInfo { target_col: Some(column.clone()) });
+                    Some(Box::new(tidb_planner_property::SkipScanInfo { target_col: Some(column.clone()) }));
             }
         }
         Some(new_prop)
@@ -625,7 +625,7 @@ mod skip_scan_tests {
         PhysicalProperty {
             task_tp: TaskType::CopSingleRead,
             sort_items: sort,
-            skip_scan_info: Some(SkipScanInfo { target_col: target.map(column) }),
+            skip_scan_info: Some(Box::new(SkipScanInfo { target_col: target.map(column) })),
             ..PhysicalProperty::default()
         }
     }
@@ -646,7 +646,7 @@ mod skip_scan_tests {
 
         let child = projection.try_to_get_child_prop(&skip_prop(vec![SortItem::new(column(1), false)], None)).unwrap();
         assert_eq!(child.sort_items, [SortItem::new(column(2), false)]);
-        assert_eq!(child.skip_scan_info, Some(SkipScanInfo { target_col: None }));
+        assert_eq!(child.skip_scan_info, Some(Box::new(SkipScanInfo { target_col: None })));
 
         let mapped = projection.try_to_get_child_prop(&skip_prop(vec![SortItem::new(column(1), true)], Some(2))).unwrap();
         assert_eq!(mapped.sort_items, [SortItem::new(column(2), true)]);

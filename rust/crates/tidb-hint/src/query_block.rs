@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use hashbrown::{HashMap, HashSet};
 
 use tidb_ast::{Hint, HintKind, HintTable, QueryStmt, Stmt, Visitable as _, Visitor};
 

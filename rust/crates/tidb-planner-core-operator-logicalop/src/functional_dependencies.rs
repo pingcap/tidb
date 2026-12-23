@@ -27,7 +27,7 @@ use tidb_planner_core_base::LogicalJoinType;
 #[derive(Default)]
 struct FdExtractionContext {
     next_column_id: i64,
-    projected_expression_ids: std::collections::HashMap<Vec<u8>, i64>,
+    projected_expression_ids: hashbrown::HashMap<Vec<u8>, i64>,
 }
 
 impl FdExtractionContext {

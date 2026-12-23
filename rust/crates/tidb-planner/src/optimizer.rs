@@ -205,7 +205,8 @@ pub struct OptimizeServices<'a> {
     /// `SyncWaitStatsLoadPoint`) and `DataSource.InitStats`.
     pub statistics_load: &'a dyn StatisticsLoadRequester,
     /// The statistics initialization `DoOptimize` runs before the rule
-    /// list, with used-item recording suspended for its walk.
+    /// list when a rule needs it that early, with used-item recording
+    /// suspended for its walk.
     pub initialize_statistics:
         &'a dyn Fn(LogicalPlan) -> Result<LogicalPlan, (LogicalPlan, PlanError)>,
     /// Go `recordUsedItemStatsStatus`.
@@ -326,11 +327,20 @@ pub fn optimize_logical<C: OptimizeContext>(
             &tidb_planner_core_rule::rule_predicate_simplification::RulePredicateSimplifier,
         access_path_resolver: &crate::access_path::CoreAccessPathResolver,
     };
-    // Go DataSource.InitStats is available to logical rules themselves;
-    // join reorder derives candidate statistics while logical optimization
-    // is still running. Attach real-or-pseudo base statistics before entering
-    // that rule list, rather than delaying them until physical optimization.
-    let mut plan = (services.initialize_statistics)(plan).map_err(|(_, error)| error)?;
+    // Go `DataSource.initStats` runs when a source's statistics are first
+    // derived. `SyncWaitStatsLoadPoint` initializes every source for the
+    // derivations after it, and only the order-aware join reorder derives
+    // statistics before it: that rule, or a disabled wait point, needs the
+    // base statistics attached ahead of the rule list.
+    let mut plan = plan;
+    if flags & flags::ORDER_AWARE_JOIN_REORDER != 0
+        || crate::rule::is_logical_rule_disabled(
+            &rule_context.disabled_rules,
+            crate::rule::RuleId::SyncWaitStatsLoadPoint,
+        )
+    {
+        plan = (services.initialize_statistics)(plan).map_err(|(_, error)| error)?;
+    }
     // Go `core.RecheckCTE(logic)` (`optimize.go:553`): fill
     // `IsOuterMostCTE` on every CTE class before ANY optimization runs --
     // `LogicalCTE.PredicatePushDown` refuses to record predicates for a
@@ -733,7 +743,7 @@ pub fn physical_optimize<C: OptimizeContext>(
 }
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use hashbrown::HashSet;
 use std::sync::Arc;
 use tidb_expr::expr_util::normal_form::extract_filters_from_dn_fs;
 use tidb_expr::simple_expr::compose_dnf_condition;
@@ -753,7 +763,7 @@ struct InitStats<'a> {
     /// `CollectPredicateColumnsPoint` has seen the plan: the columns and
     /// indexes whose payloads the synchronous load makes available. `None`
     /// before that point.
-    demanded: Option<&'a std::collections::HashMap<tidb_model::TableItemID, bool>>,
+    demanded: Option<&'a hashbrown::HashMap<tidb_model::TableItemID, bool>>,
     context: &'a StmtContext,
     /// Whether this walk records the statement's used statistics (Go
     /// `initStats`' `RecordUsedInfo` and `recordUsedItemStatsStatus`). Go
@@ -1335,7 +1345,7 @@ pub fn optimize_built_logical(
         /// The statement's accumulated statistics demand; see
         /// [`InitStats::demanded`]. A CTE body optimized on its own adds its
         /// own demand.
-        demanded: RefCell<Option<std::collections::HashMap<tidb_model::TableItemID, bool>>>,
+        demanded: RefCell<Option<hashbrown::HashMap<tidb_model::TableItemID, bool>>>,
         /// See [`InitStats::record_used_stats`].
         record_used_stats: std::cell::Cell<bool>,
         /// Whether the planner's own statistics derivation records the items
@@ -1395,18 +1405,14 @@ pub fn optimize_built_logical(
                     )
                 },
             );
-            self.demanded
-                .borrow_mut()
-                .get_or_insert_with(Default::default)
-                .extend(
-                    self.catalog
-                        .statistics_demand(self.context.stats_handle(), usage),
-                );
-            tidb_planner_core_rule::rule_collect_plan_stats::load_needed_items(
-                self.catalog,
-                self.context,
-                usage,
-            )
+            let demand = self.catalog.statistics_demand(self.context.stats_handle(), usage);
+            tidb_planner_core_rule::rule_collect_plan_stats::load_needed_items(self.catalog, self.context, &demand)?;
+            let mut demanded = self.demanded.borrow_mut();
+            match demanded.as_mut() {
+                Some(demanded) => demanded.extend(demand),
+                None => *demanded = Some(demand),
+            }
+            Ok(())
         }
 
         fn wait(&self) -> Result<(), tidb_planner_core_base::PlanError> {
@@ -1512,7 +1518,7 @@ mod predicate_column_tests {
             is_index: false,
             is_sync_load_failed: false,
         };
-        let demanded = std::collections::HashMap::from([(item(1), true), (item(2), false)]);
+        let demanded = hashbrown::HashMap::from([(item(1), true), (item(2), false)]);
         let catalog = tidb_infoschema_perfschema::mock_catalog();
         let context = tidb_sessionctx::StmtContext::default();
         let initializer = InitStats {

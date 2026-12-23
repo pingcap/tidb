@@ -18,7 +18,7 @@
 //! are analyzed. It deliberately does not trigger loading, inspect a table
 //! schema, or connect this metadata to the statistics handle.
 
-use std::collections::HashMap;
+use hashbrown::HashMap;
 
 /// Metadata map distinguishing known and analyzed columns and indices.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

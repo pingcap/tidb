@@ -402,7 +402,7 @@ fn cached_plan_rebuilds_point_batch_index_merge_and_dml_owned_trees() {
         ranges: vec![point_range(0)].into(),
         range_rebuild: Some(PointRangeRebuild::Table(TableRangeRebuild::int_handle(
             vec![parameter_condition("eq", handle, 0)],
-            int_type.clone(),
+            tidb_datatype::SharedFieldType::new(int_type.clone()),
             false,
         ))),
         select_lock: None,
@@ -1565,13 +1565,13 @@ fn root_leaf_tasks_reject_an_index_join_runtime_property() {
 
     let allocator = PlanIdAllocator::new();
     let prop = PhysicalProperty {
-        index_join_prop: Some(IndexJoinRuntimeProp {
+        index_join_prop: Some(std::sync::Arc::new(IndexJoinRuntimeProp {
             other_conditions: Vec::new(),
             outer_join_keys: Vec::new(),
             inner_join_keys: Vec::new(),
             avg_inner_row_count: 1.0,
             table_range_scan: true,
-        }),
+        })),
         ..PhysicalProperty::default()
     };
 

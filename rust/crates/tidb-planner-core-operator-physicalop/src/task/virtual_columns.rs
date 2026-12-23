@@ -20,8 +20,28 @@ use tidb_planner_core_base::PlanError;
 /// # Errors
 /// A dependency without its pushed-down column metadata.
 pub fn expand(plan: &mut PhysicalPlan) -> Result<(), PlanError> {
+    if scans_a_virtual_column(plan) {
+        expand_scans(plan)?;
+    }
+    Ok(())
+}
+
+/// Whether a table scan of `plan` outputs a virtual generated column: without
+/// one the expansion leaves every schema as it is.
+pub(super) fn scans_a_virtual_column(plan: &PhysicalPlan) -> bool {
+    if let PhysicalPlan::TableScan(scan) = plan {
+        return scan
+            .base
+            .base
+            .schema()
+            .is_some_and(|schema| schema.columns.iter().any(|column| column.virtual_expr.is_some()));
+    }
+    plan.children().iter().any(scans_a_virtual_column)
+}
+
+fn expand_scans(plan: &mut PhysicalPlan) -> Result<(), PlanError> {
     for child in plan.base_mut().children_mut() {
-        expand(child)?;
+        expand_scans(child)?;
     }
     if let PhysicalPlan::TableScan(scan) = plan {
         let Some(mut schema) = scan.base.base.schema().cloned() else {

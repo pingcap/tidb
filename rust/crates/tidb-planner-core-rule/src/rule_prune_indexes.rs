@@ -16,7 +16,7 @@
 //! used by `CollectPredicateColumnsPoint`.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use hashbrown::HashSet;
 
 use tidb_planner_util::path::AccessPath;
 

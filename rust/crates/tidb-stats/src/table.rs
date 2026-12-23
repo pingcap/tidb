@@ -14,7 +14,7 @@
 
 //! Aggregate `HistColl` and `Table` ownership from `pkg/statistics/table.go`.
 
-use std::collections::HashMap;
+use hashbrown::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};

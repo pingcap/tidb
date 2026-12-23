@@ -11,6 +11,7 @@ description = "TiDB pkg/planner/core/operator/logicalop (Rust)."
 workspace = true
 
 [dependencies]
+hashbrown.workspace = true
 smallvec = { workspace = true }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-table = { path = "../tidb-table" }

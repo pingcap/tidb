@@ -771,7 +771,7 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     pub building_result_set_node: bool,
     /// Go `maskingPolicyTables`: whether a table read by the statement has a
     /// masking policy, by table ID.
-    pub(crate) masking_policy_tables: std::collections::HashMap<i64, bool>,
+    pub(crate) masking_policy_tables: hashbrown::HashMap<i64, bool>,
     /// Go `maskingSources`: the sources recorded for the result expressions
     /// of the statement being built. The functions hold weak references to
     /// it, so dropping it with the builder is Go's `Release`.
@@ -781,7 +781,7 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     pub(crate) preserve_masking_dependencies: std::cell::Cell<bool>,
     /// Go `maskingSourcePlans`: the masking projections built, whose source
     /// plan (their child) RESTRICT ON checks walk through.
-    pub(crate) masking_source_plans: std::collections::HashSet<i32>,
+    pub(crate) masking_source_plans: hashbrown::HashSet<i32>,
     /// The values the rewrites of the query block being built keep in
     /// observable state (Go `checkMaskingStateWrite`), checked against the
     /// block's plan when it is complete
@@ -1996,12 +1996,12 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             building_cte: false,
             building_set_opr_operands: 0,
             building_result_set_node: false,
-            masking_policy_tables: std::collections::HashMap::new(),
+            masking_policy_tables: hashbrown::HashMap::new(),
             masking_sources: None,
             preserve_masking_dependencies: std::cell::Cell::new(false),
             mask_scalar_subquery_value: 0,
             scalar_subquery_clause: None,
-            masking_source_plans: std::collections::HashSet::new(),
+            masking_source_plans: hashbrown::HashSet::new(),
             pending_state_writes: std::cell::RefCell::new(Vec::new()),
             masking_outer_plans: Vec::new(),
             compared_subquery: false,

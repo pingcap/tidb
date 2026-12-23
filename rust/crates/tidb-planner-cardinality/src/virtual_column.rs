@@ -17,7 +17,7 @@
 //! estimated from the statistics of the one stored column its generation
 //! expression reads.
 
-use std::collections::{HashMap, HashSet};
+use hashbrown::{HashMap, HashSet};
 
 use tidb_datatype::{Datum, EvalType, FieldTypeCode, FieldTypeFlags};
 use tidb_expr::column::Column;

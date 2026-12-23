@@ -219,7 +219,7 @@ pub fn selectivity(
     let mut nodes: Vec<StatsNode> = Vec::new();
     // The base columns that `virtual_column_stats_nodes` has handled: true
     // when its nodes cover the conditions on the virtual columns over them.
-    let mut covered_bases: std::collections::HashMap<i64, bool> = std::collections::HashMap::new();
+    let mut covered_bases: hashbrown::HashMap<i64, bool> = hashbrown::HashMap::new();
     for column in &extracted {
         // For an expression index only the index statistics are used.
         if column.is_hidden && column.virtual_expr.is_some() {

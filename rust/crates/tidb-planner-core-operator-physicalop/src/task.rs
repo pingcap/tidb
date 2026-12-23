@@ -229,7 +229,7 @@ pub struct RootTask {
     plan: Option<Arc<PhysicalPlan>>,
     /// Go `RootTask.IndexJoinInfo`, passed through unary root operators until
     /// the owning physical index join consumes it.
-    pub index_join_info: Option<IndexJoinInfo>,
+    pub index_join_info: Option<Box<IndexJoinInfo>>,
     /// Go `IdxMergeMVCoveredConds`: conditions the IndexMergeReader at the
     /// bottom of this task enforces exactly through MV index ranges (see
     /// `AccessPath.index_merge_mv_covered_conds`).
@@ -538,7 +538,7 @@ pub struct CopTask {
     pub expect_cnt: u64,
     /// Go `CopTask.IndexJoinInfo`, produced only while this data source is an
     /// index-join inner child.
-    pub index_join_info: Option<IndexJoinInfo>,
+    pub index_join_info: Option<Box<IndexJoinInfo>>,
     /// Go `PartialOrderMatchResult`, set when a prefix index supplies the
     /// partial order requested by a TopN child property.
     pub partial_order_match_result: Option<tidb_planner_property::PartialOrderMatchResult>,
@@ -924,23 +924,20 @@ impl CopTask {
         // converted right after a Limit attached to its open index half
         // gives the table scan that Limit's estimate.
         self.finish_index_plan();
-        let origin = self
+        if let Some(plan) = self
             .table_plan
-            .as_deref()
-            .and_then(PhysicalPlan::schema)
-            .cloned();
-        if let Some(plan) = self.table_plan.as_deref_mut() {
+            .as_deref_mut()
+            .filter(|plan| virtual_columns::scans_a_virtual_column(plan))
+        {
+            let origin = plan.schema().cloned();
             virtual_columns::expand(plan)?;
-        }
-        let expanded = origin.as_ref().is_some_and(|origin| {
-            self.table_plan
-                .as_deref()
-                .and_then(PhysicalPlan::schema)
-                .is_some_and(|schema| schema.len() != origin.len())
-        });
-        if expanded && !self.need_extra_proj {
-            self.need_extra_proj = true;
-            self.origin_schema = origin;
+            let expanded = origin
+                .as_ref()
+                .is_some_and(|origin| plan.schema().is_some_and(|schema| schema.len() != origin.len()));
+            if expanded && !self.need_extra_proj {
+                self.need_extra_proj = true;
+                self.origin_schema = origin;
+            }
         }
         self.convert_expanded_to_root_task(allocator, evaluate)
     }
@@ -1269,9 +1266,9 @@ pub enum Task {
     /// `physicalop.RootTask`.
     Root(RootTask),
     /// `physicalop.CopTask`.
-    Cop(CopTask),
+    Cop(Box<CopTask>),
     /// `physicalop.MppTask`.
-    Mpp(MppTask),
+    Mpp(Box<MppTask>),
 }
 
 impl Task {
@@ -1309,8 +1306,8 @@ impl Task {
     pub fn copy(&self) -> Task {
         match self {
             Task::Root(task) => Task::Root(task.copy()),
-            Task::Cop(task) => Task::Cop(task.copy()),
-            Task::Mpp(task) => Task::Mpp(task.copy()),
+            Task::Cop(task) => Task::Cop(Box::new(task.copy())),
+            Task::Mpp(task) => Task::Mpp(Box::new(task.copy())),
         }
     }
 
