@@ -30,6 +30,8 @@ tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-ttl = { path = "../tidb-ttl" }
 tidb-ttl-ttlworker = { path = "../tidb-ttl-ttlworker" }
 tidb-dxf-storage = { path = "../tidb-dxf-storage" }
+tidb-dxf-scheduler = { path = "../tidb-dxf-scheduler" }
+tidb-dxf-taskexecutor = { path = "../tidb-dxf-taskexecutor" }
 tidb-util-disttask = { path = "../tidb-util-disttask" }
 tidb-domain-sqlsvrapi = { path = "../tidb-domain-sqlsvrapi" }
 tidb-ttl-client = { path = "../tidb-ttl-client" }

@@ -1129,6 +1129,7 @@ fn test_show_affinity_snapshot() {
 fn test_affinity_truncate_partition_preparation() {
     const BEFORE_STEP: &str = "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep";
     let original_version = tidb_model::get_job_ver_in_use();
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_millis(60));
     for version in [tidb_model::JobVersion::V1, tidb_model::JobVersion::V2] {
         for scenario in ["prepared", "legacy write only", "legacy finalization"] {
             let name = format!("{version:?}/{scenario}");
@@ -1267,8 +1268,6 @@ fn test_affinity_truncate_partition_preparation() {
                     let times = final_attempts.lock().unwrap().clone();
                     assert_eq!(times.len(), 4, "{name}");
                     for pair in times.windows(2) {
-                        // Go sets WaitTimeWhenErrorOccurred to 60ms; Rust waits
-                        // its default second.
                         assert!(pair[1] - pair[0] >= std::time::Duration::from_millis(60), "{name}: legacy finalization keeps backing off beyond the DDL error limit");
                     }
                     let replacement_id = tidb_ddl::ddl_affinity::get_partition_affinity_group_id(&codec, before.id, after_definitions[0].id);

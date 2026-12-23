@@ -195,7 +195,7 @@ pub(super) fn cop_backed_stack_with_config(
     f: impl FnOnce(&mut tidb_domain_core::node_config::NodeConfig),
 ) -> (UnistoreClusterStack, Arc<ConfiguredUserStore>) {
     update_config_for_nextgen();
-    tidb_ddl::worker::shorten_wait_time_when_error_occurred_for_test();
+    crate::domain::mock_store::shorten_waits_for_test();
     let mut config = tidb_domain_core::node_config::NodeConfig::with_defaults(
         |config| {
             config.store = tidb_config::store::StoreType("unistore".to_owned());

@@ -20,6 +20,9 @@ use tidb_model::{ActionType, DDLReorgMeta, GoShared, Job};
 
 /// Go `insertMockJob2Table`.
 fn insert_mock_job_2_table(tk: &mut Session, job: &mut Job) {
+    // The DDL owner runs the mock job too, and its steps fail: Go's default
+    // wait between them keeps the job in the table while the test reads it.
+    tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_secs(1));
     let b = job.encode(false).unwrap();
     rows(
         tk,

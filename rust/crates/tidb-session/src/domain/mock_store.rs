@@ -24,6 +24,7 @@
 use crate::domain::cluster_session_node::DomainTestSessions as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
 use tidb_goruntime::sync::Mutex;
 
 use crate::domain::cluster_session_node::NodeConn;
@@ -210,13 +211,37 @@ impl MockStoreDomain {
     }
 }
 
+/// The waits Go's test mains shorten, for every mock store: a failed DDL
+/// step's retry (`ddl/tests/*/main_test.go`), and the DXF's polling intervals
+/// (`dxf/framework/scheduler/main_test.go`) at a fifth of Go's, between whose
+/// ticks an `ADD INDEX` through the framework spends its seconds. A value the
+/// test already chose stays.
+pub(crate) fn shorten_waits_for_test() {
+    use tidb_goruntime::sync::RwLock;
+    tidb_ddl::worker::shorten_wait_time_when_error_occurred_for_test();
+    let intervals: [(&RwLock<Duration>, u64); 6] = [
+        (&tidb_dxf_scheduler::CHECK_TASK_RUNNING_INTERVAL, 3000),
+        (&tidb_dxf_scheduler::CHECK_TASK_FINISHED_INTERVAL, 500),
+        (&tidb_dxf_handle::CHECK_TASK_FINISH_INTERVAL, 300),
+        (&tidb_dxf_taskexecutor::TASK_CHECK_INTERVAL, 300),
+        (&tidb_dxf_taskexecutor::SUBTASK_CHECK_INTERVAL, 300),
+        (&tidb_dxf_taskexecutor::MAX_SUBTASK_CHECK_INTERVAL, 2000),
+    ];
+    for (interval, default_ms) in intervals {
+        let mut interval = interval.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *interval == Duration::from_millis(default_ms) {
+            *interval /= 5;
+        }
+    }
+}
+
 /// The node configuration Go's testkit boots its store with: a 500ms schema
 /// lease (`vardef.SetSchemaLease(500 * time.Millisecond)`) and a negative
 /// stats lease (`session.DisableStats4Test()`). With it Go loads every
 /// histogram an ANALYZE or `h.Update` reads (`columnStatsFromStorage`'s
 /// `lease > 0` condition), and no background worker reloads statistics.
 fn testkit_config() -> Result<NodeConfig, String> {
-    tidb_ddl::worker::shorten_wait_time_when_error_occurred_for_test();
+    shorten_waits_for_test();
     // Go `teststore.NewMockStoreWithoutBootstrap`: a NextGen mock store runs in
     // the SYSTEM keyspace with the DXF service scope, so its node registers
     // as a `dxf_service` node.

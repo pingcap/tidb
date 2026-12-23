@@ -45,6 +45,11 @@ fn mock_store() -> UnistoreClusterStack {
         config.port = 4000;
         config.global_config.port = 4000;
     });
+    // Go `scheduler/main_test.go`: "Make test more fast."
+    let set = |interval: &tidb_goruntime::sync::RwLock<Duration>, ms| *interval.write().unwrap() = Duration::from_millis(ms);
+    set(&tidb_dxf_scheduler::CHECK_TASK_RUNNING_INTERVAL, 300);
+    set(&tidb_dxf_scheduler::CHECK_TASK_FINISHED_INTERVAL, 50);
+    set(&tidb_dxf_scheduler::RETRY_SQL_INTERVAL, 150);
     stack
 }
 
