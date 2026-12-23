@@ -69,12 +69,40 @@ pub(crate) fn install_brie_node(
     stack: &ClusterStack,
     authority: &tidb_store_driver::real_tikv_read::ProductionReadProcessAuthority,
 ) {
-    tidb_executor::brie::set_brie_node(Some(Arc::new(crate::brie_node::TikvBrieNode::new(
+    tidb_executor::brie::set_brie_node(Some(brie_node(stack, authority)));
+}
+
+/// [`install_brie_node`] for one runtime of a multi-keyspace node, until its
+/// workers retire.
+pub(crate) fn bind_brie_node(
+    stack: &mut ClusterStack,
+    authority: &tidb_store_driver::real_tikv_read::ProductionReadProcessAuthority,
+) -> Result<(), RunConfiguredNodeError> {
+    let engine = |error: String| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error));
+    let keyspace = stack
+        .factory
+        .keyspace_context()
+        .ok_or_else(|| engine("BACKUP and RESTORE need the keyspace's name".to_owned()))?
+        .name()
+        .to_owned();
+    let node = brie_node(stack, authority);
+    let bound = tidb_executor::brie::keyspace::bind_keyspace_brie(stack.factory.vardef(), &keyspace, node)
+        .map_err(engine)?;
+    stack.workers.push(Box::new(bound));
+    Ok(())
+}
+
+/// The BRIE node over the store, domain and sessions of `stack`.
+pub(crate) fn brie_node(
+    stack: &ClusterStack,
+    authority: &tidb_store_driver::real_tikv_read::ProductionReadProcessAuthority,
+) -> Arc<dyn tidb_executor::brie::BrieNode> {
+    Arc::new(crate::brie_node::TikvBrieNode::new(
         authority.tikv_store().clone(),
         authority.transaction_opener(),
         Arc::new(tidb_copr::cop_client::CopClient::new(authority.transport_factory())),
         Arc::clone(&stack.factory),
-    ))));
+    ))
 }
 
 /// Go `setupAutoIDService`: the AutoID service over the node's store,
@@ -85,8 +113,8 @@ pub(crate) fn setup_auto_id_service(
     config: &NodeConfig,
     stack: &ClusterStack,
     authority: &tidb_store_driver::real_tikv_read::ProductionReadProcessAuthority,
-) -> Option<Arc<tidb_autoid_service::Service>> {
-    let etcd = stack.factory.etcd_client()?;
+) -> Result<Option<Arc<tidb_autoid_service::Service>>, RunConfiguredNodeError> {
+    let Some(etcd) = stack.factory.etcd_client() else { return Ok(None) };
     let self_addr = join_host_port(&config.advertise_address, config.status_port);
     let keyspace_id = authority
         .tikv_store()
@@ -105,8 +133,12 @@ pub(crate) fn setup_auto_id_service(
                 "register auto service at",
                 &[tidb_log::Field::new("addr", tidb_log::Value::Str(self_addr))],
             );
-            Some(service)
+            Ok(Some(service))
         }
+        // One keyspace's failure does not stop the node that serves others.
+        Err(error) if tidb_keyspace::is_multi_keyspace_mode() => Err(RunConfiguredNodeError::Engine(
+            SqlQueryError::unknown(format!("initialize auto ID service failed: {error}")),
+        )),
         // Go master e52b3131151: `logutil.BgLogger().Fatal("initialize auto
         // ID service failed")` unless shutdown canceled the initialization,
         // which this synchronous boot never does.

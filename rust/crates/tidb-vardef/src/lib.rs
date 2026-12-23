@@ -564,6 +564,7 @@ pub mod modes;
 pub mod snapshot;
 pub use snapshot::VardefSnapshot;
 pub mod option_values;
+pub mod runtime_slot;
 pub mod sysvar;
 pub mod tidb_vars;
 pub mod txn_mode;

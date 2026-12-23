@@ -826,7 +826,7 @@ impl<'a> AnalyzeRun<'a> {
         tidb_goruntime::thread::scope(|scope| {
             for _ in 0..concurrency.clamp(1, total.max(1)) {
                 let (task_rx, built, failure, build) = (task_rx.clone(), &built, &failure, &build);
-                scope.spawn(tidb_cpuprofile::labels::inherit(move || {
+                scope.spawn(tidb_cpuprofile::labels::inherit(tidb_vardef::snapshot::inherit(move || {
                     // Go `subBuildWorker`.
                     let outcome = panic_recovery::recover_analyze_panic(|| {
                         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockAnalyzeSamplingBuildWorkerPanic")
@@ -849,7 +849,7 @@ impl<'a> AnalyzeRun<'a> {
                             .expect("build failure")
                             .replace(AnalyzeError::Unsupported(panic.rendered_message().to_owned()));
                     }
-                }));
+                })));
             }
         });
         if let Some(error) = failure.into_inner().expect("build failure") {

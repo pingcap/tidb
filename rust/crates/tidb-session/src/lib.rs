@@ -1513,6 +1513,7 @@ mod account;
 mod account_password;
 use tidb_bindinfo::binding;
 mod binding_arm;
+mod broadcast_keyspace;
 mod compiler_session;
 mod stmt_ctx_session;
 mod tiflash_cluster;
@@ -2170,6 +2171,9 @@ impl Session {
     pub fn broadcast(&mut self, sql: &str) -> Result<(), DriverError> {
         let ctx = self.statement_context(false);
         let viewer = self.viewer_state();
+        if viewer.keyspace.is_some() {
+            return self.broadcast_in_keyspace(sql);
+        }
         let result = self.with_catalog_mut(|is| {
             tidb_executor::simple::broadcast(&viewer, is, &ctx, sql)
         });

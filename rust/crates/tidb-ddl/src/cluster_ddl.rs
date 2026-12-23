@@ -5019,9 +5019,6 @@ pub(crate) fn step_pd_write(feature: &str) -> Result<bool, DdlPlanError> {
 /// Go `infosync.ConfigureTiFlashPDForTable` in a job step; a PD refusal is
 /// the step's error.
 pub(crate) fn configure_tiflash_pd_for_table(id: i64, count: u64, labels: &[String]) -> Result<(), DdlPlanError> {
-    if !step_pd_write("TIFLASH REPLICA")? {
-        return Ok(());
-    }
     tidb_domain_infosync::info_syncer::configure_tiflash_pd_for_table(id, count, labels)
         .map_err(|error| pd_step_error(None, error))
 }
@@ -5034,9 +5031,6 @@ pub(crate) fn configure_tiflash_pd_for_partitions(
     labels: &[String],
     table_id: i64,
 ) -> Result<(), DdlPlanError> {
-    if !step_pd_write("TIFLASH REPLICA")? {
-        return Ok(());
-    }
     let ids: Vec<i64> = definitions.iter().map(|definition| definition.id).collect();
     tidb_domain_infosync::info_syncer::configure_tiflash_pd_for_partitions(accel, &ids, count, labels, table_id)
         .map_err(|error| pd_step_error(None, error))
@@ -6344,7 +6338,7 @@ fn apply_create_table(
     // placement bundles and wrapped as Go wraps it; its failure cancels.
     // A cancelled job's `deleteAffinityGroupsOfCancelledJob` deletes the
     // groups, including groups PD created before it failed.
-    if info.affinity.is_some() && step_pd_write("AFFINITY")? {
+    if info.affinity.is_some() {
         crate::ddl_affinity::create_table_affinity_groups_in_pd(txn.keyspace(), info, &[])
             .map_err(|error| cancel_ddl_job(active, pd_step_error(Some(CREATE_TABLE_AFFINITY_ERROR), error)))?;
     }

@@ -1719,6 +1719,10 @@ pub struct StmtSessionScope {
     pub connection_collation: Arc<str>,
     /// Captured `@@default_collation_for_utf8mb4`.
     pub default_collation_for_utf8mb4: Arc<str>,
+    /// The session's keyspace's values of the vardef global statics, for the
+    /// workers a statement starts: their threads entered no snapshot
+    /// (multi-keyspace design §6.3).
+    pub vardef: Option<Arc<tidb_vardef::VardefSnapshot>>,
 }
 
 impl Default for StmtSessionScope {
@@ -1730,6 +1734,7 @@ impl Default for StmtSessionScope {
             connection_charset: "utf8mb4".into(),
             connection_collation: "utf8mb4_bin".into(),
             default_collation_for_utf8mb4: "utf8mb4_bin".into(),
+            vardef: None,
         }
     }
 }
@@ -7869,6 +7874,13 @@ impl StmtContext {
     #[must_use]
     pub fn resource_group_name(&self) -> &str {
         self.runaway.switch_group.get().map_or(&self.scope.resource_group_name, String::as_str)
+    }
+
+    /// The vardef global statics of the statement's keyspace, on whichever
+    /// thread asks; a context no session built reads the thread's own.
+    #[must_use]
+    pub fn vardef(&self) -> Arc<tidb_vardef::VardefSnapshot> {
+        self.scope.vardef.clone().unwrap_or_else(tidb_vardef::snapshot::current)
     }
 
     /// Go `GetDistSQLCtx`'s `PagingSizeBytes`, computed by `compute` the

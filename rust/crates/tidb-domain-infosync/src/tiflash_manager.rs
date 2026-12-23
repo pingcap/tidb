@@ -25,6 +25,8 @@ use tidb_goruntime::sync::Mutex;
 use tidb_log::{Field, Value};
 use tikv_client::pd_http;
 
+use crate::tiflash_keyspace;
+
 /// Go `TiFlashReplicaManager`, the operations this node calls.
 pub trait TiFlashReplicaManager: Send + Sync {
     /// Go `SetTiFlashGroupConfig`.
@@ -56,8 +58,13 @@ pub trait TiFlashReplicaManager: Send + Sync {
     /// Go `GetRegionCountFromPD`: PD's `/stats/region` count over the
     /// table's record range.
     fn get_region_count_from_pd(&self, table_id: i64) -> Result<i64, String>;
+    /// The keyspace whose tables TiFlash is asked about (Go
+    /// `m.codec.GetKeyspaceID()`).
+    fn keyspace_id(&self) -> u32 {
+        tikv_client::tikv::NULLSPACE_ID
+    }
     /// Go `CalculateTiFlashProgress`: `(full replica progress, one replica
-    /// progress)`. This node serves the null keyspace.
+    /// progress)`.
     fn calculate_tiflash_progress(
         &self,
         table_id: i64,
@@ -70,7 +77,7 @@ pub trait TiFlashReplicaManager: Send + Sync {
             table_id,
             replica_count,
             tiflash_stores,
-            |addr| collect_tiflash_status(&security, addr, table_id),
+            |addr| collect_tiflash_status(&security, addr, self.keyspace_id(), table_id),
         )
     }
     /// Go `SetMockTiFlash`'s type assertion: only the mock manager takes a
@@ -114,6 +121,8 @@ pub struct TiFlashReplicaManagerCtx {
     pd_http_client: pd_http::Client,
     security: tidb_pd_client::ClusterSecurity,
     tiflash_progress_cache: TiFlashProgressCache,
+    /// Go `codec`: the store's keyspace, `None` for an API-V1 store.
+    codec: Option<tikv_client::request::ApiV2Codec>,
 }
 
 impl TiFlashReplicaManagerCtx {
@@ -124,17 +133,23 @@ impl TiFlashReplicaManagerCtx {
             pd_http_client: crate::pd_http::info_syncer_pd_http_client(pd_http_client),
             security: security.clone(),
             tiflash_progress_cache: TiFlashProgressCache::default(),
+            codec: None,
         }
     }
 
+    /// This manager for the keyspace of `codec`, the store's.
+    #[must_use]
+    pub fn with_codec(self, codec: Option<tikv_client::request::ApiV2Codec>) -> Self {
+        Self { codec, ..self }
+    }
+
     /// Go `helper.SyncTableSchemaToTiFlash`: only a failed request is an
-    /// error; the response is dropped. This node serves the null keyspace
-    /// (Go `m.codec.GetKeyspaceID()`).
+    /// error; the response is dropped.
     fn sync_table_schema_to_tiflash(&self, status_address: &str, table_id: i64) -> Result<(), String> {
         let schema = if self.security.is_tls_enabled() { "https" } else { "http" };
         let stat_url = format!(
             "{schema}://{status_address}/tiflash/sync-schema/keyspace/{}/table/{table_id}",
-            tikv_client::tikv::NULLSPACE_ID,
+            self.keyspace_id(),
         );
         let client = tidb_store_driver_txn::cluster_http::internal_http_client(&self.security)?;
         client.get(stat_url).send().map(drop).map_err(|error| error.to_string())
@@ -165,6 +180,7 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
     /// the rule; a zero-count rule is deleted.
     fn set_placement_rule(&self, rule: &pd_http::Rule) -> Result<(), String> {
         self.set_tiflash_group_config()?;
+        let rule = &tiflash_keyspace::encode_rule(self.codec.as_ref(), rule);
         if rule.count == 0 {
             return block_on(self.pd_http_client.delete_placement_rule(&rule.group_id, &rule.id));
         }
@@ -178,7 +194,7 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
         let rule_ops: Vec<_> = rules
             .iter()
             .map(|rule| pd_http::RuleOp {
-                rule: rule.clone(),
+                rule: tiflash_keyspace::encode_rule(self.codec.as_ref(), rule),
                 action: if rule.count == 0 {
                     pd_http::RULE_OP_DEL
                 } else {
@@ -193,7 +209,7 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
     fn get_placement_rule(&self, table_id: i64) -> Result<pd_http::Rule, String> {
         block_on(
             self.pd_http_client
-                .get_placement_rule(tidb_placement::TIFLASH_RULE_GROUP_ID, &make_rule_id(table_id)),
+                .get_placement_rule(tidb_placement::TIFLASH_RULE_GROUP_ID, &tiflash_keyspace::rule_id(self.codec.as_ref(), table_id)),
         )
     }
 
@@ -204,7 +220,7 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
         let key_ranges: Vec<_> = table_ids
             .iter()
             .map(|&table_id| {
-                let (start, end) = table_region_range(table_id);
+                let (start, end) = tiflash_keyspace::region_range(self.codec.as_ref(), table_id);
                 pd_http::new_key_range(start, end)
             })
             .collect();
@@ -239,12 +255,16 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
     }
 
     fn get_region_count_from_pd(&self, table_id: i64) -> Result<i64, String> {
-        let (start, end) = table_region_range(table_id);
+        let (start, end) = tiflash_keyspace::region_range(self.codec.as_ref(), table_id);
         block_on(
             self.pd_http_client
                 .get_region_status_by_key_range(&pd_http::new_key_range(start, end), true),
         )
         .map(|stats| stats.count)
+    }
+
+    fn keyspace_id(&self) -> u32 {
+        tiflash_keyspace::keyspace_id(self.codec.as_ref())
     }
 
     fn security(&self) -> tidb_pd_client::ClusterSecurity {
@@ -825,18 +845,17 @@ pub struct ColumnarStatusResp {
 }
 
 /// Go `helper.CollectColumnarStatus`: collects the columnar status from the
-/// TiKV status API. This node serves the null keyspace (Go
-/// `is.tikvCodec.GetKeyspaceID()`).
+/// TiKV status API.
 pub fn collect_columnar_status(
     security: &tidb_pd_client::ClusterSecurity,
     status_address: &str,
+    keyspace_id: u32,
     table_id: i64,
     index_id: Option<i64>,
 ) -> Result<ColumnarStatusResp, String> {
     let schema = if security.is_tls_enabled() { "https" } else { "http" };
     let mut stat_url = format!(
-        "{schema}://{status_address}/kvengine/columnar_status?keyspace_id={}&table_id={table_id}",
-        tikv_client::tikv::NULLSPACE_ID,
+        "{schema}://{status_address}/kvengine/columnar_status?keyspace_id={keyspace_id}&table_id={table_id}",
     );
     if let Some(index_id) = index_id {
         stat_url.push_str(&format!("&index_id={index_id}"));
@@ -923,7 +942,7 @@ pub fn compute_tiflash_status(body: &str) -> Result<Vec<i64>, String> {
 }
 
 /// Go `helper.CollectTiFlashStatusWithCtx`: the regions of the table one
-/// TiFlash store holds, from its `sync-status` API in the null keyspace.
+/// TiFlash store holds, from its `sync-status` API.
 /// The body is parsed whatever the HTTP status.
 ///
 /// # Errors
@@ -931,6 +950,7 @@ pub fn compute_tiflash_status(body: &str) -> Result<Vec<i64>, String> {
 pub fn collect_tiflash_status(
     security: &tidb_pd_client::ClusterSecurity,
     status_address: &str,
+    keyspace_id: u32,
     table_id: i64,
 ) -> Result<Vec<i64>, String> {
     let schema = if security.is_tls_enabled() {
@@ -939,8 +959,7 @@ pub fn collect_tiflash_status(
         "http"
     };
     let stat_url = format!(
-        "{schema}://{status_address}/tiflash/sync-status/keyspace/{}/table/{table_id}",
-        tikv_client::tikv::NULLSPACE_ID,
+        "{schema}://{status_address}/tiflash/sync-status/keyspace/{keyspace_id}/table/{table_id}",
     );
     let client = tidb_store_driver_txn::cluster_http::internal_http_client(security)?;
     let body = client
@@ -1084,17 +1103,17 @@ mod tests {
         let addr = tiflash.status_addr();
         assert!(!addr.is_empty());
         let security = tidb_pd_client::ClusterSecurity::default();
-        assert_eq!(super::collect_tiflash_status(&security, &addr, 61).unwrap(), Vec::<i64>::new());
+        assert_eq!(super::collect_tiflash_status(&security, &addr, tikv_client::tikv::NULLSPACE_ID, 61).unwrap(), Vec::<i64>::new());
         tiflash.handle_set_placement_rule(&super::make_new_rule(61, 1, &[])).unwrap();
-        assert_eq!(super::collect_tiflash_status(&security, &addr, 61).unwrap(), vec![1]);
+        assert_eq!(super::collect_tiflash_status(&security, &addr, tikv_client::tikv::NULLSPACE_ID, 61).unwrap(), vec![1]);
         assert_eq!(tiflash.placement_rules_len(), 1);
         assert!(tiflash.check_placement_rule(&super::make_new_rule(61, 1, &[])));
         assert!(!tiflash.check_placement_rule(&super::make_new_rule(61, 2, &[])));
         tiflash.set_not_available(true);
-        assert_eq!(super::collect_tiflash_status(&security, &addr, 61).unwrap(), Vec::<i64>::new());
+        assert_eq!(super::collect_tiflash_status(&security, &addr, tikv_client::tikv::NULLSPACE_ID, 61).unwrap(), Vec::<i64>::new());
         tiflash.set_not_available(false);
         tiflash.set_network_error(true);
-        assert!(super::collect_tiflash_status(&security, &addr, 61).is_err());
+        assert!(super::collect_tiflash_status(&security, &addr, tikv_client::tikv::NULLSPACE_ID, 61).is_err());
         tiflash.close_status_server();
     }
 

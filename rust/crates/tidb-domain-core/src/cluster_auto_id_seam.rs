@@ -267,7 +267,7 @@ where
                         db_id,
                         table.id,
                         unsigned,
-                        u32::MAX,
+                        service.keyspace_id(),
                     ),
                 ));
                 allocators.insert((table.id, kind), (mark, allocator.clone()));
@@ -365,6 +365,45 @@ mod tests {
         table.set_auto_id(allocator);
         table.next_auto_increment_for_show(None)
     }
+    #[test]
+    fn single_point_allocator_uses_the_service_keyspace() {
+        use tidb_autoid::service_rpc::{
+            AutoIdServiceAllocRequest, AutoIdServiceRebaseRequest, AutoIdServiceRpc, AutoIdServiceRpcError,
+        };
+
+        struct Client(u32);
+        impl AutoIdServiceRpc for Client {
+            fn keyspace_id(&self) -> u32 {
+                self.0
+            }
+
+            fn alloc_auto_id(
+                &self,
+                _: &tidb_autoid::AutoIdCall,
+                request: AutoIdServiceAllocRequest,
+            ) -> Result<(i64, i64), AutoIdServiceRpcError> {
+                assert_eq!(request.keyspace_id, self.0);
+                assert_eq!(request.n, 0);
+                Ok((7, 7))
+            }
+
+            fn rebase(
+                &self,
+                _: &tidb_autoid::AutoIdCall,
+                _: AutoIdServiceRebaseRequest,
+            ) -> Result<(), AutoIdServiceRpcError> {
+                unreachable!()
+            }
+        }
+
+        let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
+        for id in [0, 42, u32::MAX] {
+            let registry = ClusterTableAutoIds::new(opener.clone(), Duration::from_secs(2))
+                .with_service(Arc::new(Client(id)));
+            assert_eq!(next(registry.allocator_for(1, &model(5, 1))).unwrap(), Some(8));
+        }
+    }
+
     #[test]
     fn auto_id_owner_registry_selects_service_and_keeps_row_random_legacy_counters() {
         let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();

@@ -48,15 +48,24 @@ static GLOBAL_ALLOCATOR: counting::Counting = counting::Counting;
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 mod malloc_conf {
+    // The C allocator reads a single pointer. Keep profiling dormant
+    // until a heap dump activates it, as in tidb-allocator-stats.
+    macro_rules! options {
+        ($prefix:literal) => {
+            concat!($prefix, "thp:always,metadata_thp:always,tcache_nslots_small_max:1000,lg_tcache_nslots_mul:2,tcache_nslots_large:100", "\0")
+        };
+    }
+    #[cfg(feature = "profiling")]
+    const OPTIONS: &str = options!("prof:true,prof_active:false,lg_prof_sample:19,oversize_threshold:0,");
+    #[cfg(not(feature = "profiling"))]
+    const OPTIONS: &str = options!("");
+
     /// A C `const char *`, as jemalloc declares it.
     #[used]
     #[unsafe(export_name = "_rjem_malloc_conf")]
     static MALLOC_CONF: Option<&std::ffi::c_char> =
-        // SAFETY: a pointer to the first byte of a static NUL-terminated string.
-        Some(unsafe {
-            &*c"thp:always,metadata_thp:always,tcache_nslots_small_max:1000,lg_tcache_nslots_mul:2,tcache_nslots_large:100"
-                .as_ptr()
-        });
+        // SAFETY: OPTIONS is a nonempty, static NUL-terminated string.
+        Some(unsafe { &*OPTIONS.as_ptr().cast() });
 }
 
 #[cfg(feature = "count-allocations")]

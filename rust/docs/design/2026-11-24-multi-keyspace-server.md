@@ -762,18 +762,21 @@ operator listener exists, Op means node config.
 | min-start-ts report | Tenant etcd | — | Isolated: `ACTIVE_START_TS` and `GLOBAL_INNER_TXN_START_TS` keep one set per keyspace ID of the store a transaction reads, and each runtime's report reads its own set, its own process list and internal sessions. A statement result or cursor kept past its transaction holds its timestamp in its session keyspace's set too (commit `692ef8a742`). Before that it held a shared set that every keyspace's report reads, so one tenant's open cursor or unread result held back every tenant's GC for up to `tidb_gc_max_wait_time` (24 h by default). Only an authority that names no keyspace (an external session's) still holds the shared set. The auto-analyze list only names process IDs, unique in the process (§6.6). | `cluster_stack.rs` (`start_min_start_ts_reporter`); `tidb-kv/src/inner_txn.rs` (`PerKeyspace`, `of_or_shared`); `tidb-executor/src/stmt_ctx_build.rs` (`in_keyspace`); `tidb-server/src/cursor_state.rs` | — |
 | TSO, PD client, region cache, TiKV channels | RT | — | Isolated: one store per keyspace. The tokio pool is shared by design. | `tikv_store.rs:93,127,158` | — |
 | AutoID allocators (default caching) | RT | — | Isolated per domain. | `cluster_stack.rs:793` | — |
-| AutoID service (`AUTO_ID_CACHE=1`) | P | — | Shared: only the configured runtime serves it, bound to one keyspace. Refused in multi-keyspace mode. | `keyspace_registry.rs`; `tidb-autoid-service/src/lib.rs:354` | 3f |
+| AutoID service (`AUTO_ID_CACHE=1`) | RT + tenant etcd | SQL | Isolated: each runtime runs its own service over its own store and campaigns in its tenant's etcd; the one status port hands a request to the service of the keyspace it names (§6.9). | `tidb-autoid-service/src/keyspaces.rs`; `tidb-server/src/keyspace_runtime.rs` | — |
 | Sequences | TS + RT | SQL | Isolated. | — | — |
 | Resource groups | PD (per keyspace) | SQL | Isolated: each runtime's info syncer holds its own store's resource-manager client, whose requests name the store's keyspace, and PD keeps groups per keyspace; resource-group DDL runs per tenant (and a keyspace bootstraps on a multi-keyspace node, whose bootstrap alters `default`). `DEFAULT_RESOURCE_GROUP` is an immutable default, the same in every keyspace (§6.5). | `tidb-domain-infosync/src/info_syncer.rs`; `cluster_stack.rs` (`PdResourceManagerClient`); serial test `two_keyspaces_keep_their_own_resource_groups` | — |
-| Placement, label rules, TiFlash replicas, PD HTTP | PD | SQL | Each runtime keeps its own PD managers (Go's `InfoSyncer`, §6.2). **Isolated:** label rules, whose IDs and ranges carry the job's keyspace (Go `UseKeyspaceAwareRules`, `keyspace/<id>/schema/<db>/<table>`) in DDL job steps, their delivery and compensation, `ATTRIBUTES` (the session keyspace's rules) and GC (its own keyspace's rules, found by their keyspace-encoded ranges: a departure from Go, whose GC compares keyspace-less ranges and so never removes a next-generation rule); a job inherits only the rules over its table's own physical IDs (a dropped table's rule under the reused name stays for GC; Go inherits it); placement, whose bundles are keyed `keyspace-<id>-<group>` and ranged by the keyspace's codec where they meet PD (DDL, `ALTER RANGE`, `SHOW PLACEMENT`, the policy-in-use check, GC). Both hold on single-keyspace next-generation nodes too. A Go or older node writes keyspace-less IDs and ranges: its label rules are not listed by a keyspace-aware node, its table bundles not read back, and a keyspace's GC leaves them alone (they cover no keyspace's keys; nothing can tell which keyspace wrote them, so there is no migration; the operator removes them). The exception is the global range's unqualified `TiDB_GLOBAL` bundle: its empty bounds cover every keyspace, so it is detected (a warning at domain start, a `RANGE TiDB_GLOBAL (legacy, every keyspace)` row in `SHOW PLACEMENT`, its policy not droppable) until the operator removes it (§6.2). A step's PD writes are undone on a definite abort to their previous values by the owner (§6.2). **Refused (1235), named by bare IDs:** TiFlash replicas -- the statements, a DDL step whose resolved metadata would configure TiFlash rules (an inherited replica on a partition change or TRUNCATE), the replication check of a resumed ADD PARTITION and the build-progress poll of a resumed columnar index job; the TiFlash poller and GC's TiFlash rule cleanup are off; the progress-cache delete of `SET TIFLASH REPLICA 0` and a materialized view cutover's TiFlash progress and PD affinity cleanup are skipped. Next-generation TiDB has TiFlash (Go's TiFlash manager keys its rules `keyspace-<id>-table-<id>-r`), but this port's manager serves the null keyspace (keyspace-less rule IDs, ranges and status URLs) and the poller and progress cache are per table ID: making them per keyspace is later work. Affinity groups (`_tidb_t_<id>`; next-generation PD requires `_tidb_ks<id>_...`), `SHOW AFFINITY`, DISTRIBUTE TABLE and its job statements (PD's cluster-wide schedulers over keyspace-less ranges) and `SHOW TABLE DISTRIBUTIONS` (keyspace-less ranges, as in Go) are refused too. FLASHBACK CLUSTER is refused: it closes and restores PD's schedule limits for the whole cluster. On any node a finishing FLASHBACK CLUSTER job restores the limits only if it closed them: the job persists its intent before it asks PD to close them, and the close after PD answers (`pd_schedule_state`). A job that stopped between the two, or a job with no record still in `DELETE_ONLY`, may or may not have closed them; it leaves them as they are and hands off to the operator, with the saved value in its job warning and an error log. A job with no record resumed in `DELETE_ONLY` is cancelled there with the same handoff (the saved and the current values), writing nothing: it cannot tell PD's current limits from its own close or an operator's, and PD's schedule configuration has no compare-and-set to close them only while they still hold the saved value. So a later state without a record is still a Go node's real close. | `tidb-domain-infosync/src/info_syncer.rs`, `placement_manager.rs` (`encode_bundle`); `tidb-ddl-build/src/label_rules.rs`; `tidb-executor/src/multi_keyspace.rs`; `tidb-ddl/src/cluster_ddl.rs` (`pd_backed_write_feature`); serial tests `two_keyspaces_keep_their_own_label_rules`, `two_keyspaces_keep_their_own_placement` | TiFlash and affinity: later |
-| DXF tables and task managers | SYSTEM storage (nextgen) | — | User runtimes skip the DXF loop, but `TASK_MANAGER_INSTANCE` and `DXF_SVC_TASK_MGR` belong to the last-opened runtime. Since upstream `df2b105dd0` every reorganizing DDL (ADD INDEX, MODIFY COLUMN, REORGANIZE PARTITION) reads `DXF_SVC_TASK_MGR` when it is submitted: the data is SYSTEM's whichever runtime installed it, but the session pool closes with that runtime, so idle close (phase 4) needs 3f first. | `tidb-domain-core/src/domain/dist_task.rs:145`; `tidb-dxf-storage/src/lib.rs:300,304` | 3f (§6.10) |
+| Placement, label rules, TiFlash replicas, PD HTTP | PD | SQL | Each runtime keeps its own PD managers (Go's `InfoSyncer`, §6.2). **Isolated:** label rules, whose IDs and ranges carry the job's keyspace (Go `UseKeyspaceAwareRules`, `keyspace/<id>/schema/<db>/<table>`) in DDL job steps, their delivery and compensation, `ATTRIBUTES` (the session keyspace's rules) and GC (its own keyspace's rules, found by their keyspace-encoded ranges: a departure from Go, whose GC compares keyspace-less ranges and so never removes a next-generation rule); a job inherits only the rules over its table's own physical IDs (a dropped table's rule under the reused name stays for GC; Go inherits it); placement, whose bundles are keyed `keyspace-<id>-<group>` and ranged by the keyspace's codec where they meet PD (DDL, `ALTER RANGE`, `SHOW PLACEMENT`, the policy-in-use check, GC). Both hold on single-keyspace next-generation nodes too. A Go or older node writes keyspace-less IDs and ranges: its label rules are not listed by a keyspace-aware node, its table bundles not read back, and a keyspace's GC leaves them alone (they cover no keyspace's keys; nothing can tell which keyspace wrote them, so there is no migration; the operator removes them). The exception is the global range's unqualified `TiDB_GLOBAL` bundle: its empty bounds cover every keyspace, so it is detected (a warning at domain start, a `RANGE TiDB_GLOBAL (legacy, every keyspace)` row in `SHOW PLACEMENT`, its policy not droppable) until the operator removes it (§6.2). A step's PD writes are undone on a definite abort to their previous values by the owner (§6.2). **Isolated too (issue 169):** TiFlash replicas, whose rules are Go's `keyspace-<id>-table-<id>-r` over the keyspace's own range (`tiflash_keyspace.rs`); region counts, `sync-schema`, `sync-status` and columnar progress requests name the keyspace; each runtime has its own replica poller, progress cache and GC cleanup, run in its own scope. Affinity groups, which Go names `_tidb_ks<id>_...`: the one affinity manager uses the PD client of the keyspace that calls it (`affinity_keyspace.rs`), and `SHOW AFFINITY` lists the session keyspace's groups. A TiFlash rule an earlier build of this port wrote (`table-<id>-r` over keyspace-less keys) matches no keyspace's data; the poller writes the right one, and the operator removes the old. **Isolated by range and name:** DISTRIBUTE TABLE and `SHOW TABLE DISTRIBUTIONS` send the table's range in its keyspace; PD's one job list keeps each job as `keyspace-<id>-<alias>`, and a tenant lists and cancels only its own jobs. PD runs the jobs of all tenants one after another. (Go, and this port on a single-keyspace node, send keyspace-less ranges.) **Refused (1235):** FLASHBACK CLUSTER: it closes and restores PD's schedule limits for the whole cluster. On any node a finishing FLASHBACK CLUSTER job restores the limits only if it closed them: the job persists its intent before it asks PD to close them, and the close after PD answers (`pd_schedule_state`). A job that stopped between the two, or a job with no record still in `DELETE_ONLY`, may or may not have closed them; it leaves them as they are and hands off to the operator, with the saved value in its job warning and an error log. A job with no record resumed in `DELETE_ONLY` is cancelled there with the same handoff (the saved and the current values), writing nothing: it cannot tell PD's current limits from its own close or an operator's, and PD's schedule configuration has no compare-and-set to close them only while they still hold the saved value. So a later state without a record is still a Go node's real close. | `tidb-domain-infosync/src/info_syncer.rs`, `placement_manager.rs` (`encode_bundle`); `tidb-ddl-build/src/label_rules.rs`; `tidb-executor/src/multi_keyspace.rs`; `tidb-ddl/src/cluster_ddl.rs` (`pd_backed_write_feature`); serial tests `two_keyspaces_keep_their_own_label_rules`, `two_keyspaces_keep_their_own_placement`, `two_keyspaces_keep_their_own_tiflash_replicas`, `two_keyspaces_keep_their_own_affinity_groups` | — |
+| DXF tables and task managers | SYSTEM storage (nextgen) | — | Isolated: each runtime binds its own managers (its store's and SYSTEM's) to its scope, and a statement or DDL step reaches those of the scope it entered; without one it gets an error, never another tenant's (§6.10). DXF runs only in SYSTEM, on Go or Rust SYSTEM nodes; task keys start with the keyspace's name. | `tidb-dxf-storage/src/keyspace_managers.rs`; `tidb-vardef/src/runtime_slot.rs`; `tidb-domain-core/src/domain/dist_task.rs` | — |
 | TTL jobs and timers | TS + RT | SQL | Isolated: job manager per domain; delete rate per keyspace. | `tidb-ttl-ttlworker/src/del.rs:118` | — |
 | MV service, workload repository, runaway, RU writer, telemetry | RT | — | Isolated per domain. | `keyspace_runtime.rs` | — |
-| IMPORT INTO, BR, PLAN REPLAYER, external storage | P | — | Shared; refused in multi-keyspace mode. Each runtime open overwrites the import store, BRIE node and cluster ID. | `keyspace_runtime.rs:100`; `tidb-executor/src/builder.rs`; `tidb-executor/src/admin.rs` | 3f |
-| INFORMATION_SCHEMA, PERFORMANCE_SCHEMA, SYS | RT + P | — | Isolated (§6.8): table definitions, catalog rows, processlist, `TIDB_TRX` and index usage are per runtime; the process-wide diagnostics are keyed by keyspace or filtered to the session's; `CLUSTER_*` tables read this node only; `ATTRIBUTES` lists the session keyspace's label rules. Refused (1235): `CLUSTER_LOG`, `TIDB_HOT_REGIONS(_HISTORY)` (not done in 3b), the profile tables. Empty: `CLIENT_ERRORS_SUMMARY_*`, `MEMORY_USAGE_OPS_HISTORY`. | `tidb-executor/src/memtable_reader.rs` (`ViewerState::keyspace`) | Rest: §6.8 |
+| IMPORT INTO | TS + SYSTEM storage (DXF) | SQL | Isolated: import store per runtime, job table in the tenant's storage, tasks in SYSTEM under the keyspace's name. The data source brings its own credentials (§7). Refused (1235): sources on the server's disk or with the server's cloud identity, and `tidb_enable_dist_task = OFF`, whose tasks only this node could run. | `tidb-dxf-importinto/src/lib.rs`; `tidb-executor/src/tenant_storage.rs` | — |
+| BACKUP and RESTORE | TS + RT | SQL | Isolated: each runtime has its own job queue, one running job and node (store, domain, sessions). A tenant's RESTORE changes neither the process configuration nor TiKV's import mode, and pauses PD's schedulers only on the key range it writes. The storage brings its own credentials (§7). BR's summary log line is the process's: jobs that run at once share its counters. | `tidb-executor/src/brie/keyspace.rs`; `tidb-br/src/task/restore.rs` (`shares_cluster`) | — |
+| PLAN REPLAYER, external storage | RT | — | Isolated: each runtime opens its own storage, the directory or cloud prefix that ends in its keyspace's name, and its dump and capture workers run in its scope. A dump leaves the server's configuration out. The status port's download route has no tenant: the file's random name is the ticket. | `tidb-planner-extstore/src/keyspaces.rs` | — |
+| SELECT INTO OUTFILE | P | — | Refused (1235) in multi-keyspace mode: the file would be on the server's disk, which every tenant shares. | `tidb-executor/src/select_into.rs` | — |
+| INFORMATION_SCHEMA, PERFORMANCE_SCHEMA, SYS | RT + P | — | Isolated (§6.8): table definitions, catalog rows, processlist, `TIDB_TRX` and index usage are per runtime; the process-wide diagnostics are keyed by keyspace or filtered to the session's; `CLUSTER_*` tables read this node only; `ATTRIBUTES` lists the session keyspace's label rules. Refused (1235): the profile tables. | `tidb-executor/src/memtable_reader.rs` (`ViewerState::keyspace`) | Rest: §6.8 |
 | METRICS_SCHEMA | P | — | Refused (1235) in multi-keyspace mode, and with it the metric-backed summaries and inspections: `PROMETHEUS_STATE` belongs to the last-opened runtime, and metrics carry no keyspace label. | `tidb-executor/src/driver/physical_builder.rs` (metric scan) | Metrics labels (§5.5); not done in 3b |
 | Instance plan cache, stats, binding and schema caches | RT | Cfg (limits) | Isolated, but each runtime gets the full process quota, so memory grows with the number of tenants. | `tidb-session/src/domain/cluster_session_node/node_services.rs:37` | Phase 5 |
-| Statement summary v1 and v2 | P | — | v1 isolated: one process map keyed by keyspace, read for the session's keyspace; the evicted rollup (every keyspace's) reads as empty. Capacity is shared (noisy neighbour). v2 (persistent) is refused (1235): its records and files have no keyspace key. | `tidb-stmtsummary/src/statement_summary.rs` (`append_keyspace`); `tidb-executor/src/memtable_reader.rs` (`statement_summary_rows`) | v2: later |
+| Statement summary v1 and v2 | P | — | v1 isolated: one process map keyed by keyspace, read for the session's keyspace; the evicted rollup (every keyspace's) reads as empty. Capacity is shared (noisy neighbour). v2 (persistent) the same: its window is keyed by keyspace, its files' records name theirs, and memory and files are read for the session's keyspace. | `tidb-stmtsummary/src/statement_summary.rs` (`append_keyspace`), `v2/reader.rs` (`StmtChecker::is_own_keyspace`); `tidb-executor/src/memtable_reader.rs` (`statement_summary_rows`) | |
 | Slow log, `slow_query`, top-N slow | P | — | Isolated: one slow log; `slow_query` reads the entries whose `Keyspace_name` is the session's. `ADMIN SHOW SLOW` keeps one memory per keyspace. | `tidb-executor/src/slow_query.rs` (`SlowLogChecker::keyspace`); `tidb-domain/src/topn_slow_query.rs` | — |
 | Deadlock history, transaction summary, lock waits | P | — | Isolated: deadlocks carry the detecting store's keyspace and are read for the session's (capacity shared); each keyspace's process list records into its own fork of the transaction-summary recorder; `DATA_LOCK_WAITS` keeps the store's keyspace's waits (TiKV answers with every keyspace's). | `tidb-deadlockhistory/src/lib.rs` (`push_in_keyspace`); `tidb-txninfo/src/lib.rs` (`fork`); `tidb-kv/src/driver/tikv_store.rs` (`own_lock_waits`) | — |
 | Top SQL | P | — | Shared: the reporter binds one keyspace. Not readable through SQL; reports go to the collector. | `tidb-topsql/src/lib.rs:45` | Later (§6.8) |
@@ -799,9 +802,8 @@ operator listener exists, Op means node config.
 - Exhaustion: one tenant's prepared statements count against another tenant's
   limit; one process connection cap; the memory top-1 kill can pick a tenant
   that is not the cause (Phases 4 and 5).
-- PD state keyed by bare object IDs or keyspace-less ranges (TiFlash
-  replicas, affinity groups, PD's schedulers) and `AUTO_ID_CACHE=1`:
-  refused in multi-keyspace mode (3f for the AutoID service). Label rules
+- PD state keyed by keyspace-less ranges (PD's schedulers): refused in
+  multi-keyspace mode. Label rules
   and placement bundles that a Go or older node wrote are keyspace-less and
   stay until an operator removes them (§6.2).
 
@@ -1015,21 +1017,7 @@ Still shared, and every multi-keyspace use is refused (1235) or off:
 
 - `schedule_manager`: FLASHBACK CLUSTER, whose schedule limits are the
   whole cluster's.
-- The TiFlash replica manager is per runtime, but it is a port of the null
-  keyspace's (keyspace-less rule IDs `table-<id>-r`, ranges and status
-  URLs), and its poller, progress cache and GC cleanup work by bare table
-  ID. Next-generation TiDB has TiFlash (Go keys its rules
-  `keyspace-<id>-table-<id>-r`), so TiFlash replicas are refused until
-  that port lands, not by design.
-- The PD HTTP client's scheduler calls (DISTRIBUTE TABLE and its jobs:
-  cluster-wide schedulers over keyspace-less ranges) and region
-  distributions (`SHOW TABLE DISTRIBUTIONS`, keyspace-less ranges as in
-  Go).
 - `prometheus_addr`: METRICS_SCHEMA (metrics carry no keyspace label, §5.5).
-- `tidb-domain-affinity`: affinity groups are named by bare table IDs
-  (`_tidb_t_<id>`; next-generation PD requires keyspace-aware
-  `_tidb_ks<id>_...` IDs): the job steps that write them, `SHOW AFFINITY`
-  and a materialized view cutover's cleanup.
 - `domain_slots` holds process variables (§6.3): the configured keyspace's
   domain fills them, and a tenant's `SET GLOBAL` of a process variable is
   refused.
@@ -1716,8 +1704,10 @@ single-keyspace node.
   keyspace's evicted statements, so `STATEMENTS_SUMMARY_EVICTED` and the
   rollup row read as empty. The capacity (`tidb_stmt_summary_max_stmt_count`)
   is shared: one tenant can evict another's (noisy neighbour, not a leak).
-- **Statement summary v2 (persistent):** refused (1235); its memory and files
-  have no keyspace key.
+- **Statement summary v2 (persistent):** the same as v1: the window is keyed
+  by keyspace, each record (in memory and in the files) names its keyspace,
+  and the current and history tables read the session's only. The files are
+  shared; an aggregate of evicted statements in them reads for nobody.
 - **Slow log:** one file, each entry with `Keyspace_name`; `slow_query` reads
   the session's keyspace's entries, so an entry with no keyspace reads for
   none (this also covers a session that points `tidb_slow_query_file`
@@ -1745,23 +1735,46 @@ single-keyspace node.
   configured keyspace's prefix; a request with no user (a remote `KILL`) or
   another keyspace's user is refused, so a remote `KILL` into a
   multi-keyspace node does not work yet (3f, status port multiplexing).
+- **Broadcast statements** (`FLUSH STATS_DELTA … CLUSTER`, which ANALYZE also
+  runs first, `REFRESH STATS … CLUSTER`, `ADMIN RELOAD CLUSTER BINDINGS`): run on
+  this node in the session's keyspace
+  (`tidb-session/src/broadcast_keyspace.rs`), for the same reason. When other
+  TiDB servers serve the keyspace, the statement warns that they did not run
+  it, until peer requests name their keyspace (3f). Test:
+  `two_keyspaces_analyze_and_broadcast_at_once`.
 - **Refused (1235):** METRICS_SCHEMA (and the metric-backed summaries and
-  inspections), `CLUSTER_LOG` (the node's log holds every keyspace's records),
-  `TIDB_HOT_REGIONS` and `TIDB_HOT_REGIONS_HISTORY` (PD's regions matched to
-  the catalog by table ID; 3b), the `PERFORMANCE_SCHEMA` profile tables (the
-  process's and the cluster's), `FLUSH CLIENT_ERRORS_SUMMARY`.
-- **Empty:** `CLIENT_ERRORS_SUMMARY_GLOBAL`, `_BY_USER` and `_BY_HOST` (the
-  process's error counters), `MEMORY_USAGE_OPS_HISTORY` (the process's memory
-  kills, with other tenants' statements).
+  inspections), the `PERFORMANCE_SCHEMA` profile tables (the process's and
+  the cluster's).
+- **Only the keyspace's regions:** PD has one region tree. Key ranges are
+  encoded by the store's codec (Go `Store.GetCodec()`), so
+  `TIKV_REGION_STATUS`, `TABLE_STORAGE_STATS`, `TIDB_HOT_REGIONS` and
+  `TIDB_HOT_REGIONS_HISTORY` match a region to a table of its own keyspace.
+  `TIKV_REGION_STATUS` and `TIKV_REGION_PEERS` also drop every region
+  outside the keyspace, whatever the filter (by store, by region ID), and
+  cut one that crosses its bounds: region keys hold row data
+  (`tidb-executor/src/region_keyspace.rs`).
+- **Counted or filtered per keyspace:** `CLIENT_ERRORS_SUMMARY_GLOBAL`,
+  `_BY_USER` and `_BY_HOST` read, and `FLUSH CLIENT_ERRORS_SUMMARY` resets,
+  the counters of the session's keyspace; an error before the login is
+  routed belongs to none. `MEMORY_USAGE_OPS_HISTORY` lists the killed
+  statements of the keyspace's accounts. `CLUSTER_LOG` searches TiDB logs
+  only and returns the records that end with the tenant's `keyspaceName`
+  field (`tidb-executor/src/cluster_log_keyspace.rs`): TiKV and PD records,
+  and the server's own, name no keyspace.
 - **Left as they are:** `MEMORY_USAGE`, `CLUSTER_INFO`, `CLUSTER_CONFIG`,
   `CLUSTER_LOAD`, `CLUSTER_HARDWARE`, `CLUSTER_SYSTEMINFO`,
   `TIKV_STORE_STATUS`: infrastructure the tenants share, not another tenant's
   data (Starter hides them with SEM). `TIDB_INDEX_USAGE`, the processlist and
   `TIDB_TRX` are per domain.
 - **Deferred:** Top SQL (not SQL-readable; its reports name one keyspace),
-  metrics keyspace labels (§5.5), the v2 statement summary, peer requests
-  that name their keyspace (3f), and the TiFlash system tables (not checked
-  yet; with TiFlash, §6.2).
+  metrics keyspace labels (§5.5), peer requests
+  that name their keyspace (3f).
+- **Filtered by the store:** `TIFLASH_TABLES`, `TIFLASH_SEGMENTS` and
+  `TIFLASH_INDEXES`: a TiFlash store holds every keyspace's tables and
+  filters them by the SQL TiDB sends. The request names the keyspace ID, on
+  any node with one (as Go), quotes the statement's names, and an answer
+  with another keyspace's row is an error
+  (`tiflash_system_table_keyspace.rs`).
 
 ### 6.9 Status port and AutoID service
 
@@ -1769,26 +1782,52 @@ single-keyspace node.
   In multi-keyspace mode, tenant-scoped endpoints are served only on the
   operator listener under `/ks/<name>/…`. Examples are schema, regions, MVCC,
   DDL history and the stats dump. See §5.5 for who may call them.
-- The AutoID `Service` is bound to one keyspace ID and rejects others
-  (`tidb-autoid-service/src/lib.rs:491`). It becomes a map from keyspace ID to
-  service, populated by runtime open and close.
+- The AutoID `Service` is bound to one keyspace ID and rejects others. **Done
+  in development mode:** the status port reaches the services of all open
+  runtimes through a map from keyspace ID to service
+  (`tidb-autoid-service/src/keyspaces.rs`), which runtime open and close
+  maintain. All tenants' leader keys name the same address. A request must name
+  its keyspace; this repository's client does so for a rebase too. Go's client
+  leaves it out there, so a Go node that serves the same tenant as a
+  multi-keyspace node cannot rebase through it.
 
 ### 6.10 Other per-store globals
 
 The following become per runtime:
 
-- `BRIE_NODE` (`tidb-executor/src/brie.rs:675`)
-- the IMPORT INTO / DXF import globals (`tidb-dxf-importinto/src/lib.rs:107,141`)
 - `tidb-extworkload/src/lib.rs:173`
 - `tidb-planner-extstore/src/lib.rs:33`
-- the DXF task managers `TASK_MANAGER_INSTANCE` and `DXF_SVC_TASK_MGR`
-  (`tidb-dxf-storage/src/lib.rs:300,304`), which every runtime open overwrites
+
+**Done in development mode:** the DXF task managers, the IMPORT INTO store and
+the BRIE node and jobs.
+Each runtime owns its service and indexes it in a `RuntimeSlot`
+(`tidb-vardef/src/runtime_slot.rs`) under its `VardefSnapshot`, the scope that
+sessions and DDL steps enter. Code below the session tiers looks the service
+up there; a thread without a scope, or one whose runtime retired, gets an
+error. Serial tests: `two_keyspaces_keep_their_own_import_jobs`,
+`two_keyspaces_run_ddl_with_colliding_ids_at_once`.
+
+**TiCDC changefeeds.** TiCDC is a process of its own, whose changefeeds each
+belong to one keyspace and read that keyspace's data from storage. The server
+only has to find them: IMPORT INTO and RESTORE stop while a changefeed would
+miss their rows. TiCDC keeps them in the cluster's etcd without a keyspace
+prefix (`/tidb/cdc/<cluster>/<keyspace>/changefeed/…`), so a tenant's own client
+finds none and the cluster's client finds every tenant's. The check reads
+through `tidb-cdcutil/src/keyspace_etcd.rs`, which shows the statement's
+keyspace's changefeeds only. Go's NextGen server reads under the tenant's prefix
+and finds none. Test: `a_keyspace_sees_its_own_changefeeds_only`.
 
 ## 7. Isolation and security
 
 - **Data.** The API v2 keyspace prefix in each runtime's store codec is the same
   isolation Starter relies on. Each tenant's session can only reach its own
   store.
+- **External storage.** The server's disk, files and cloud identity belong to
+  the operator. A tenant's statement names its own credentials (an access key
+  pair, a role ARN, or an Azure account key or SAS token); a role is assumed
+  with the keyspace's name as its external ID, as Go does under SEM. What
+  would use the server's own is refused with 1235
+  (`tidb-executor/src/tenant_storage.rs`).
 - **Authentication.** It is resolved against the tenant's own `mysql.user`.
   Prefix routing means `keyspace1.root` can never authenticate against
   `keyspace2`.
@@ -1897,7 +1936,7 @@ in parallel once Phase 1 lands.
 | **1b. Username-policy parity** | Port Go's Starter username handling into the Rust handshake and user DDL (§4.1): the prerequisite compatibility release for migrating existing keyspaces | Go-parity tests for variants, prefix mismatch and `CREATE USER` prefix; plain `app` login after migration on a single-keyspace node |
 | **2. Controlled demo** (behind `multi-keyspace.enable` **and** `dev-mode`) | Handshake split and registry lookup; TLS rule and operator listener (§5.4, §5.5); provisioning (§4.1); server-ID reservation (§6.6); pin-count lifecycle without idle close (§5.3); greeting plugin from config; allow-list, preload, max-keyspaces. **Pulled forward from 3d:** per-keyspace min-start-ts / GC tracking (§6.5), because GC is a data-loss risk even in a demo. **Unsupported operations are rejected** with `ER_NOT_SUPPORTED_YET` until their phase lands: placement, resource-group, label-rule and TiFlash-replica DDL (3b), `AUTO_ID_CACHE=1` tables (3f), IMPORT INTO / BR / PLAN REPLAYER / external storage (3f), tenant HTTP status APIs. **Also in Phase 2:** prefix-less users rejected by default (Q2); `require_secure_transport` read per tenant (§6.7) | Two tenants on one node: data, auth, GC-safety and AutoID tests (§9) pass; every rejected operation has a test asserting the rejection. **Not for shared deployment.** |
 | **3a** | Keyspace identity reads + resource tags + username policy (§6.1) | Unit and integration tests; no empty-keyspace assertions firing |
-| **3b** | PD/infosync singletons into `RuntimeServices` (§6.2), including a keyspace-qualified placement group ID. **Done in development mode:** one `InfoSyncer` per runtime; resource groups, label rules (`keyspace/<id>/...`) and placement bundles (`keyspace-<id>-<group>`, keyspace-encoded ranges) per tenant. The serial tests `two_keyspaces_keep_their_own_label_rules`, `_placement` and `_resource_groups` pass with colliding table IDs. Live (`rust/scripts/multi-tenant-sql-client.py`, the `test_*_are_tenant_local` cases): PD holds each tenant's resource groups and label rules under its keyspace, its table bundles as `keyspace-<id>-TiDB_DDL_<table id>`, and each tenant's `ALTER RANGE global` bundle as `keyspace-<id>-TiDB_GLOBAL`. The PD cases run their DDL in both tenants and fail unless each tenant's DDL owner made its PD write (`require_owner_coverage`), unless every statement answered success (an 1105 is retried, never accepted), and unless PD's label-rule and bundle start/end bytes equal the tenant's keyspace-encoded table range (or whole keyspace for `TiDB_GLOBAL`); each tenant's previous global policy is restored. `--self-test` checks those guards offline. Live run on 2026-11-26 (both tenants' DDL owners on the 3b node): all 29 cases pass; e.g. `keyspace/1/schema/<db>/t` and `keyspace-1-TiDB_DDL_<id>` both range over `7800000174800000ff…fc`, keyspace 101's over `7800006574800000ff…fc`. The run found PD answering a missing resource group with `ErrGroupNotExists`, which the step's lookup now reads as no group. Earlier runs met an `invalid marker byte` 1105 right after PD split a tenant's regions at a new rule's bounds (the playground's TiKV answering a stale read with raw region bounds, from `decode_region_error`); not seen in this run, and not fixed: a statement that meets it now fails the case. Still refused: TiFlash replicas, affinity, PD's schedulers, FLASHBACK CLUSTER, METRICS_SCHEMA, `TIDB_HOT_REGIONS` (§6.2) | Resource-group, placement and label-rule SQL per tenant |
+| **3b** | PD/infosync singletons into `RuntimeServices` (§6.2), including a keyspace-qualified placement group ID. **Done in development mode:** one `InfoSyncer` per runtime; resource groups, label rules (`keyspace/<id>/...`) and placement bundles (`keyspace-<id>-<group>`, keyspace-encoded ranges) per tenant. The serial tests `two_keyspaces_keep_their_own_label_rules`, `_placement` and `_resource_groups` pass with colliding table IDs. Live (`rust/scripts/multi-tenant-sql-client.py`, the `test_*_are_tenant_local` cases): PD holds each tenant's resource groups and label rules under its keyspace, its table bundles as `keyspace-<id>-TiDB_DDL_<table id>`, and each tenant's `ALTER RANGE global` bundle as `keyspace-<id>-TiDB_GLOBAL`. The PD cases run their DDL in both tenants and fail unless each tenant's DDL owner made its PD write (`require_owner_coverage`), unless every statement answered success (an 1105 is retried, never accepted), and unless PD's label-rule and bundle start/end bytes equal the tenant's keyspace-encoded table range (or whole keyspace for `TiDB_GLOBAL`); each tenant's previous global policy is restored. `--self-test` checks those guards offline. Live run on 2026-11-26 (both tenants' DDL owners on the 3b node): all 29 cases pass; e.g. `keyspace/1/schema/<db>/t` and `keyspace-1-TiDB_DDL_<id>` both range over `7800000174800000ff…fc`, keyspace 101's over `7800006574800000ff…fc`. The run found PD answering a missing resource group with `ErrGroupNotExists`, which the step's lookup now reads as no group. Earlier runs met an `invalid marker byte` 1105 right after PD split a tenant's regions at a new rule's bounds (the playground's TiKV answering a stale read with raw region bounds, from `decode_region_error`); not seen in this run, and not fixed: a statement that meets it now fails the case. Still refused: PD's schedulers, FLASHBACK CLUSTER, METRICS_SCHEMA, `TIDB_HOT_REGIONS` (§6.2) | Resource-group, placement and label-rule SQL per tenant |
 | **3c** | `SET GLOBAL` / vardef split (§6.3), with the generated classification appendix | `SET GLOBAL` isolation tests for every global-scoped atomic |
 | **3d** | ID-keyed caches and DDL version state into the runtime (§6.4) and transaction/GC maps (§6.5). **Done in development mode:** the min-start-ts inputs are per keyspace, retained results and cursors included (commit `692ef8a742`; before it, one tenant's open cursor stalled every tenant's GC for up to 24 h, §6.5); the sync-load flights and the async-load demand are per domain; DDL job contexts are keyed by keyspace and job; the job version state is no tenant's (only the classic kernel writes it); DDL sequence numbers are the owner's, per keyspace, carried to the session on the finished job (§6.4, serial test `each_keyspace_numbers_its_own_finished_ddl_jobs`). Both gates passed: the live GC gate (`rust/scripts/multi-tenant-gc-gate.py`) and DDL concurrency with colliding job and table IDs (serial test `two_keyspaces_run_ddl_with_colliding_ids_at_once` with ADD INDEX and ANALYZE; live case `test_concurrent_ddl_keeps_each_tenants_schema`, concurrent ADD COLUMN and asynchronous statistics loads). **Owner coverage:** the live case counts only if this node ran both tenants' jobs (commit `2c1cdc7a45`, `require_local_owners` in `rust/scripts/multi-tenant-sql-client.py`): before and after the ALTERs, each tenant's `ADMIN SHOW DDL` must name a non-empty owner that is this node, and the tenant's DDL owner election in PD's etcd (`/keyspaces/tidb/<keyspace id>/tidb/ddl/fg/owner`) must be won by that owner under the same key and create revision at both samples, i.e. one unbroken campaign of this node. A run where another node owned a tenant's DDL, or where the owner moved and came back, proves nothing and fails. Passed on a private playground in both tenant orders (the one error is the known ADD INDEX local-sort refusal; ADD INDEX and ANALYZE stay with the serial test, as an older playground peer runs neither this node's reorganization nor its ANALYZE broadcast) | Stats and DDL concurrency in two tenants, on each tenant's own DDL owner; GC safe point per tenant; `@@tidb_last_ddl_info` per tenant |
 | **3e** | Observability isolation (§6.8), including the `SHOW STATUS` providers. **Done in development mode**; the deferred items are listed in §6.8 | Processlist, KILL, statement summary and slow-query filtering tests |

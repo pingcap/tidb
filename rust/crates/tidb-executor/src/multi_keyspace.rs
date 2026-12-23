@@ -16,17 +16,10 @@
 //! keyspace (`rust/docs/design/2026-11-24-multi-keyspace-server.md`, §10
 //! phase 2, "unsupported operations are rejected").
 //!
-//! IMPORT INTO, its job statements, BR/BRIE and PLAN REPLAYER reach
-//! process-wide singletons that belong to whichever keyspace installed them
-//! last: the import store and the DXF task managers, the BRIE node and job
-//! queue, and the global external storage (phase 3f moves them into each
-//! keyspace runtime). Each statement checks here before it consults any of
-//! them. So do the DDL statements whose effect PD keeps by bare object IDs
-//! (TiFlash replicas, FLASHBACK CLUSTER's schedule limits) or that live in
-//! the AutoID service (`AUTO_ID_CACHE=1`), and the statements that read or
-//! change PD's cluster-wide schedulers and affinity groups by keyspace-less
-//! ranges and bare table IDs (DISTRIBUTE TABLE and its jobs, SHOW TABLE
-//! DISTRIBUTIONS, SHOW AFFINITY).
+//! They check here first: FLASHBACK CLUSTER, which closes PD's schedule limits,
+//! and the statements that read or change PD's cluster-wide schedulers by
+//! keyspace-less ranges (DISTRIBUTE TABLE and its jobs, SHOW TABLE
+//! DISTRIBUTIONS).
 
 use crate::DriverError;
 
@@ -46,63 +39,22 @@ pub fn refuse_on_multi_keyspace_node(feature: &str) -> Result<(), DriverError> {
 }
 
 /// The PD-backed part of `ddl`, if any: the feature a multi-keyspace node
-/// refuses for it (design §10 phase 2). TiFlash replicas and FLASHBACK
-/// CLUSTER's
-/// schedule limits are written through the process's PD clients, which
-/// belong to whichever keyspace opened last (phase 3b); an `AUTO_ID_CACHE=1` table allocates through the AutoID
-/// service only the configured keyspace runs (phase 3f).
+/// refuses for it (design §10 phase 2). FLASHBACK CLUSTER closes and restores
+/// PD's schedule limits, which are the whole cluster's.
 #[must_use]
 pub fn pd_backed_ddl_feature(ddl: &tidb_ast::DdlStmt) -> Option<&'static str> {
-    use tidb_ast::{AddPartitionSpec, AlterPartitionAction, AlterTableAction, DatabaseOption, DdlStmt};
-    let database_options = |options: &[DatabaseOption]| {
-        options.iter().find_map(|option| match option {
-            DatabaseOption::SetTiFlashReplica { .. } => Some("SET TIFLASH REPLICA"),
-            _ => None,
-        })
-    };
     match ddl {
-        // Closes and restores PD's schedule limits for the whole cluster.
-        DdlStmt::FlashbackToTimestamp(flashback) if flashback.tables.is_empty() && flashback.database_name.is_empty() => {
+        tidb_ast::DdlStmt::FlashbackToTimestamp(flashback)
+            if flashback.tables.is_empty() && flashback.database_name.is_empty() =>
+        {
             Some("FLASHBACK CLUSTER")
         }
-        DdlStmt::CreateDatabase { options, .. } | DdlStmt::AlterDatabase { options, .. } => database_options(options),
-        DdlStmt::CreateTable(create) => table_options_feature(&create.table_options)
-            .or_else(|| create.partitioning.as_ref().and_then(|p| partition_definitions_feature(&p.definitions))),
-        DdlStmt::AlterTable(alter) => alter.actions.iter().find_map(|action| match action {
-            AlterTableAction::SetTableOptions { options } => table_options_feature(options),
-            AlterTableAction::SetTiFlashReplica { .. } => Some("SET TIFLASH REPLICA"),
-            AlterTableAction::Partition(partition) => match partition {
-                AlterPartitionAction::SetOptions { options, .. } => table_options_feature(options),
-                AlterPartitionAction::Add { spec: AddPartitionSpec::Definitions(definitions), .. }
-                | AlterPartitionAction::Reorganize { definitions, .. } => partition_definitions_feature(definitions),
-                AlterPartitionAction::Repartition(partitioning) => {
-                    partition_definitions_feature(&partitioning.definitions)
-                }
-                _ => None,
-            },
-            _ => None,
-        }),
         _ => None,
     }
 }
 
-fn table_options_feature(options: &[tidb_ast::TableOption]) -> Option<&'static str> {
-    options.iter().find_map(|option| match option {
-        tidb_ast::TableOption::AutoIdCache(value) if value.trim().parse::<u64>() == Ok(1) => Some("AUTO_ID_CACHE=1"),
-        _ => None,
-    })
-}
-
-fn partition_definitions_feature(definitions: &[tidb_ast::PartitionDefinition]) -> Option<&'static str> {
-    definitions.iter().find_map(|definition| {
-        table_options_feature(&definition.options).or_else(|| {
-            definition.sub_partitions.iter().find_map(|sub| table_options_feature(&sub.options))
-        })
-    })
-}
-
 /// [`refuse_on_multi_keyspace_node`] for a DDL statement whose effect lives
-/// in PD or the AutoID service ([`pd_backed_ddl_feature`]).
+/// in PD ([`pd_backed_ddl_feature`]).
 ///
 /// # Errors
 ///
@@ -111,5 +63,27 @@ pub fn refuse_pd_backed_ddl(ddl: &tidb_ast::DdlStmt) -> Result<(), DriverError> 
     match pd_backed_ddl_feature(ddl) {
         Some(feature) => refuse_on_multi_keyspace_node(feature),
         None => Ok(()),
+    }
+}
+
+/// The process's multi-keyspace mode, held by one test of this crate at a
+/// time.
+#[cfg(test)]
+pub(crate) struct SharedNode(#[allow(dead_code)] tidb_goruntime::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl SharedNode {
+    pub(crate) fn enter() -> Self {
+        static ONE: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
+        let guard = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        tidb_keyspace::set_multi_keyspace_mode(true);
+        Self(guard)
+    }
+}
+
+#[cfg(test)]
+impl Drop for SharedNode {
+    fn drop(&mut self) {
+        tidb_keyspace::set_multi_keyspace_mode(false);
     }
 }

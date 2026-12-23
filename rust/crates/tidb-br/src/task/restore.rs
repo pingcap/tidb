@@ -82,6 +82,11 @@ pub struct RestoreConfig {
     pub config: Config,
     /// Go `Online`.
     pub online: bool,
+    /// Whether other keyspaces use this process and this cluster (a
+    /// multi-keyspace TiDB). The restore then leaves alone what belongs to
+    /// all of them: this process's configuration, TiKV's import mode and
+    /// the schedulers of key ranges it does not write. Not in Go.
+    pub shares_cluster: bool,
     /// Go `Granularity` (deprecated).
     pub granularity: String,
     /// Go `ConcurrencyPerStore`.
@@ -143,6 +148,7 @@ pub fn default_restore_config(config: Config) -> RestoreConfig {
     RestoreConfig {
         config,
         online: false,
+        shares_cluster: false,
         granularity: COARSE_GRAINED.to_owned(),
         concurrency_per_store: ConfigTerm {
             value: crate::conn::DEFAULT_IMPORT_NUM_GOROUTINES,
@@ -1471,8 +1477,10 @@ fn run_restore_registered(
     cfg: &mut RestoreConfig,
     dom: &Arc<dyn Domain>,
 ) -> Result<()> {
-    let keyspace = cfg.config.keyspace_name.clone();
-    tidb_config::config_tree::config::update_global(|conf| conf.keyspace_name = keyspace);
+    if !cfg.shares_cluster {
+        let keyspace = cfg.config.keyspace_name.clone();
+        tidb_config::config_tree::config::update_global(|conf| conf.keyspace_name = keyspace);
+    }
     // Checked early, before the heavier connection setup.
     check_snapshot_restore_mode(c, cfg)?;
     let mgr = super::common::new_mgr(c, g, &cfg.config, true, VersionCheckerType::Normal)?;
@@ -2023,7 +2031,9 @@ fn run_snapshot_restore_inner(
         Arc::clone(&runtime),
     );
     let (mut restore_schedulers, schedulers_config, res) =
-        if (is_full_restore(cmd_name) && !cfg.config.explicit_filter) || client.is_incremental() {
+        if !cfg.shares_cluster
+            && ((is_full_restore(cmd_name) && !cfg.config.explicit_filter) || client.is_incremental())
+        {
             crate::restore::import_mode_switcher::restore_pre_work(
                 ctx, mgr, &switcher, cfg.online, true,
             )
@@ -2034,7 +2044,7 @@ fn run_snapshot_restore_inner(
                 mgr,
                 &switcher,
                 &key_range,
-                !cfg.online,
+                !(cfg.online || cfg.shares_cluster),
             )
         };
     cleanup.use_checkpoint = cfg.use_checkpoint;
@@ -2059,7 +2069,7 @@ fn run_snapshot_restore_inner(
         let init = match init {
             Ok(i) => i,
             Err(err) => {
-                cleanup.post_work = Some((switcher, restore_schedulers, cfg.online));
+                cleanup.post_work = Some((switcher, restore_schedulers, cfg.online || cfg.shares_cluster));
                 return Err(err);
             }
         };
@@ -2087,7 +2097,7 @@ fn run_snapshot_restore_inner(
         checkpoint_set_with_table_id = init.checkpoint_set_with_table_id;
         cleanup.wait_checkpoint = true;
     }
-    cleanup.post_work = Some((switcher, restore_schedulers, cfg.online));
+    cleanup.post_work = Some((switcher, restore_schedulers, cfg.online || cfg.shares_cluster));
 
     let etcd = dom
         .etcd_client()
@@ -2128,7 +2138,9 @@ fn run_snapshot_restore_inner(
         )?;
     }
     pre_check_table_cluster_index(&tables, &ddl_jobs, dom.as_ref())?;
-    cleanup.restore_db_config = Some(Box::new(tweak_local_conf_for_restore()));
+    if !cfg.shares_cluster {
+        cleanup.restore_db_config = Some(Box::new(tweak_local_conf_for_restore()));
+    }
 
     let client = cleanup.client.as_mut().expect("set above");
     if client.get_support_policy() {
