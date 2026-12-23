@@ -1361,6 +1361,31 @@ fn two_keyspaces_run_ddl_with_colliding_ids_at_once() {
     assert!(!jobs[0].is_disjoint(&jobs[1]), "the keyspaces' job IDs do not collide: {jobs:?}");
 }
 
+/// SELECT ... INTO OUTFILE writes the server's own disk, which belongs to its
+/// operator and to every tenant at once: a multi-keyspace node refuses it
+/// with `ER_NOT_SUPPORTED_YET` (1235) and makes no file. A single-keyspace
+/// node writes the file as before.
+#[test]
+fn a_multi_keyspace_node_refuses_select_into_outfile() {
+    if !tidb_config_kerneltype::is_next_gen() {
+        // Multi-keyspace serving is nextgen only.
+        return;
+    }
+    let _modes = ProcessModes::set(tidb_keyspace::SYSTEM, tidb_config_deploymode::get(), false);
+    let store = MockStoreDomain::create().unwrap();
+    let mut session = store.new_session().unwrap();
+    let file = std::env::temp_dir().join(format!("mk-outfile-{}.csv", std::process::id()));
+    let sql = format!("select 1 into outfile '{}'", file.display());
+    tidb_keyspace::set_multi_keyspace_mode(true);
+    let (code, message) = refusal(&mut session, &sql).expect("the server's disk is refused");
+    assert_eq!(code, 1235, "{message}");
+    assert!(!file.exists(), "the refused statement made a file");
+    tidb_keyspace::set_multi_keyspace_mode(false);
+    session.run(&sql).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "1\n");
+    std::fs::remove_file(&file).unwrap();
+}
+
 /// Multi-keyspace mode as a node boots it: a thread that reads the vardef
 /// statics must carry its tenant's (`tidb-server`'s `cluster_boot`), until
 /// the guard drops.
