@@ -3219,9 +3219,50 @@ func TestForeignKeyOnUpdateCurrentTimestamp(t *testing.T) {
 			KEY (p_id, p_rev_year),
 			CONSTRAINT fk_gsnap_before FOREIGN KEY (p_id, p_rev_year) REFERENCES g_parent_before (id, rev_year) ON UPDATE CASCADE
 		)`)
-		tk.MustExec(fmt.Sprintf("INSERT INTO g_parent_before (id, body, rev_ts) VALUES (1, 'a1', '%s')", oldTS))
-		tk.MustExec("INSERT INTO g_snap_before VALUES (10, 1, 2020)")
+		tk.MustExec(`CREATE TABLE g_pin_before (
+			id INT PRIMARY KEY,
+			p_id INT,
+			p_rev_year INT,
+			KEY (p_id, p_rev_year),
+			CONSTRAINT fk_gpin_before FOREIGN KEY (p_id, p_rev_year) REFERENCES g_parent_before (id, rev_year)
+		)`)
+		tk.MustExec(`CREATE TABLE g_note_before (
+			id INT PRIMARY KEY,
+			doc_rev_year INT AS (YEAR(doc_rev_ts)) STORED,
+			txt VARCHAR(10),
+			doc_id INT,
+			doc_rev_ts DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+			KEY (doc_id, doc_rev_year),
+			CONSTRAINT fk_gnote_before FOREIGN KEY (doc_id, doc_rev_year) REFERENCES g_parent_before (id, rev_year)
+		)`)
+		tk.MustExec(fmt.Sprintf(
+			"INSERT INTO g_parent_before (id, body, rev_ts) VALUES (1, 'a1', '%s'), (2, 'b1', '%s'), (3, 'c1', '%s')",
+			oldTS, oldTS, oldTS,
+		))
+		tk.MustExec("INSERT INTO g_snap_before VALUES (10, 1, 2020), (20, 2, 2020)")
+		tk.MustExec("INSERT INTO g_pin_before VALUES (30, 3, 2020)")
+
 		tk.MustExec("UPDATE g_parent_before SET body = 'a2' WHERE id = 1")
-		tk.MustQuery(`SELECT s.id, s.p_rev_year = p.rev_year, p.rev_year > 2020 FROM g_snap_before s JOIN g_parent_before p ON p.id = s.p_id`).Check(testkit.Rows("10 1 1"))
+		tk.MustExec("INSERT INTO g_parent_before (id, body) VALUES (2, 'x') ON DUPLICATE KEY UPDATE body = 'b2'")
+		tk.MustGetDBError("INSERT INTO g_parent_before (id, body) VALUES (3, 'x') ON DUPLICATE KEY UPDATE body = 'c2'", plannererrors.ErrRowIsReferenced2)
+		// Plain INSERT duplicate key must still fail with 1062 rather than acting as an upsert.
+		tk.MustGetDBError("INSERT INTO g_parent_before (id, body) VALUES (3, 'dup')", kv.ErrKeyExists)
+
+		tk.MustQuery("SELECT id, rev_year > 2020 FROM g_parent_before ORDER BY id").Check(testkit.Rows(
+			"1 1",
+			"2 1",
+			"3 0",
+		))
+		tk.MustQuery(`SELECT s.id, s.p_rev_year = p.rev_year FROM g_snap_before s JOIN g_parent_before p ON p.id = s.p_id ORDER BY s.id`).Check(testkit.Rows(
+			"10 1",
+			"20 1",
+		))
+
+		tk.MustExec(fmt.Sprintf("INSERT INTO g_note_before (id, txt, doc_id, doc_rev_ts) VALUES (1, 'n1', 3, '%s')", oldTS))
+		tk.MustGetDBError("UPDATE g_note_before SET txt = 'n2' WHERE id = 1", plannererrors.ErrNoReferencedRow2)
+		tk.MustGetDBError(fmt.Sprintf(
+			"INSERT INTO g_note_before (id, txt, doc_id, doc_rev_ts) VALUES (1, 'x', 3, '%s') ON DUPLICATE KEY UPDATE txt = 'n2'",
+			oldTS,
+		), plannererrors.ErrNoReferencedRow2)
 	})
 }
