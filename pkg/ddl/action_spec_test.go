@@ -438,6 +438,28 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 			require.Equal(t, model.JobStateCancelled, job.State)
 		}
 	}
+	t.Run("SharedVersion", func(t *testing.T) {
+		cache := infoschema.NewCache(nil, 1)
+		cache.Insert(is, 0)
+		// Both drops must fail before the worker needs a metadata transaction.
+		jobCtx := &jobContext{infoCache: cache}
+		for _, tp := range []model.ActionType{model.ActionDropIndex, model.ActionDropColumn} {
+			job := &model.Job{
+				Type: tp, SchemaName: "test", TableID: child.ID, State: model.JobStateRunning,
+				MultiSchemaInfo: &model.MultiSchemaInfo{SkipVersion: true},
+			}
+			next := child.Clone()
+			next.Indices[0].State = model.StateWriteOnly
+			want := dbterror.ErrDropIndexNeededInForeignKey
+			if tp == model.ActionDropColumn {
+				next.Columns[0].State = model.StateWriteOnly
+				want = dbterror.ErrFkColumnCannotDrop
+			}
+			_, err := updateVersionAndTableInfo(jobCtx, job, next, true)
+			require.ErrorIs(t, err, want)
+			require.Equal(t, model.JobStateCancelled, job.State)
+		}
+	})
 	next := parent.Clone()
 	next.TTLInfo = &model.TTLInfo{}
 	check(parent, next, dbterror.ErrUnsupportedTTLReferencedByFK)

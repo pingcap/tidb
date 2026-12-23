@@ -268,10 +268,6 @@ func checkDropColumn(jobCtx *jobContext, job *model.Job) (*model.TableInfo, *mod
 		job.State = model.JobStateCancelled
 		return nil, nil, nil, false, errors.Trace(err)
 	}
-	v := newFKValidator(jobCtx.infoCache.GetLatest(), job)
-	if err = v.validateDropColumn(job.SchemaName, tblInfo, colName.L); err != nil {
-		return nil, nil, nil, false, errors.Trace(err)
-	}
 	if err = checkDropColumnWithTTLConfig(tblInfo, colName.L); err != nil {
 		return nil, nil, nil, false, errors.Trace(err)
 	}
