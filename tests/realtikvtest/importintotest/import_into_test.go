@@ -800,9 +800,9 @@ func (s *mockGCSSuite) TestBinaryCharset() {
 					BucketName: "test-load-binary-charset",
 					Name:       tc.charset + ".csv",
 				},
-				Content: []byte(fmt.Sprintf("%s,\xff\xfe,%s,%s,%s,1\n", tc.text, tc.raw, tc.raw, tc.raw)),
+				Content: []byte(fmt.Sprintf("%s,%s,\xff\xfe,%s,%s,1\n", tc.raw, tc.text, tc.raw, tc.raw)),
 			})
-			sql := fmt.Sprintf(`IMPORT INTO t (@text,bits,fixed,sig,img,id) SET txt=@text
+			sql := fmt.Sprintf(`IMPORT INTO t (img,@text,bits,fixed,sig,id) SET txt=@text
 				FROM 'gs://test-load-binary-charset/%s.csv?endpoint=%s' WITH character_set='%s'`,
 				tc.charset, gcsEndpoint, tc.charset)
 			s.tk.MustQuery(sql)

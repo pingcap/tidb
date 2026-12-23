@@ -885,6 +885,12 @@ func TestCSVBinaryColumns(t *testing.T) {
 			p, err := openParser(ctx, cfg, chunk, worker.NewPool(ctx, 1, "io"), store, core)
 			require.NoError(t, err)
 			defer p.Close()
+			if !tc.resume {
+				// Opening a chunk runs on the dispatcher. Leave the first block for the worker.
+				scanned, err := p.ScannedPos()
+				require.NoError(t, err)
+				require.Zero(t, scanned)
+			}
 			for range rows {
 				require.NoError(t, p.ReadRow())
 				got := p.LastRow().Row

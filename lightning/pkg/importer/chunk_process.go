@@ -134,8 +134,7 @@ func openParser(
 		parser.SetRowID(chunk.Chunk.PrevRowIDMax)
 	}
 	if csvParser, ok := parser.(*mydump.CSVParser); ok {
-		hasHeader := cfg.Mydumper.CSV.Header && chunk.Chunk.Offset == 0
-		if err := configureCSVBinaryColumns(csvParser, tblInfo, chunk.ColumnPermutation, hasHeader); err != nil {
+		if err := configureCSVBinaryColumns(csvParser, tblInfo, chunk.ColumnPermutation); err != nil {
 			_ = parser.Close()
 			return nil, err
 		}
@@ -149,7 +148,7 @@ func openParser(
 
 // Configure binary fields before reading data, since charset conversion can lose
 // bytes that the encoder cannot recover. Headers themselves are still decoded.
-func configureCSVBinaryColumns(parser *mydump.CSVParser, tableInfo *model.TableInfo, permutation []int, hasHeader bool) error {
+func configureCSVBinaryColumns(parser *mydump.CSVParser, tableInfo *model.TableInfo, permutation []int) error {
 	if tableInfo == nil {
 		return nil
 	}
@@ -158,12 +157,15 @@ func configureCSVBinaryColumns(parser *mydump.CSVParser, tableInfo *model.TableI
 			"incompatible checkpoint column permutation has %d entries for %d table columns",
 			len(permutation), len(tableInfo.Columns))
 	}
-	if hasHeader {
-		if err := parser.ReadColumns(); err != nil && errors.Cause(err) != io.EOF {
-			return err
-		}
-	}
-	columns := parser.Columns()
+	// Let the worker read the header on its first ReadRow. Opening chunks runs
+	// serially on the dispatcher and must not read the first block of each file.
+	parser.SetBinaryColumnResolver(func(columns []string) []bool {
+		return csvBinaryColumns(tableInfo, permutation, columns)
+	})
+	return nil
+}
+
+func csvBinaryColumns(tableInfo *model.TableInfo, permutation []int, columns []string) []bool {
 	binaryColumns := make([]bool, max(len(tableInfo.Columns), len(columns)))
 	var headerPositions map[string]int
 	for i, col := range tableInfo.Columns {
@@ -192,8 +194,7 @@ func configureCSVBinaryColumns(parser *mydump.CSVParser, tableInfo *model.TableI
 			binaryColumns[pos] = true
 		}
 	}
-	parser.SetBinaryColumns(binaryColumns)
-	return nil
+	return binaryColumns
 }
 
 func getColumnNames(tableInfo *model.TableInfo, permutation []int) []string {

@@ -55,8 +55,9 @@ type CSVParser struct {
 	startingBy []byte
 	escapedBy  string
 
-	charsetConvertor *CharsetConvertor
-	binaryColumns    []bool
+	charsetConvertor     *CharsetConvertor
+	binaryColumns        []bool
+	resolveBinaryColumns func([]string) []bool
 	// These variables are used with IndexAnyByte to search a byte slice for the
 	// first index which some special character may appear.
 	// quoteByteSet is used inside quoted fields (so the first characters of
@@ -225,6 +226,17 @@ func (parser *CSVParser) unescapeString(input field) (unescaped string, isNull b
 // Columns are in file order; unspecified fields and header names are decoded normally.
 func (parser *CSVParser) SetBinaryColumns(columns []bool) {
 	parser.binaryColumns = columns
+	parser.resolveBinaryColumns = nil
+}
+
+// SetBinaryColumnResolver selects binary fields once the normalized header is
+// available. For positional input it calls resolve immediately with nil.
+func (parser *CSVParser) SetBinaryColumnResolver(resolve func([]string) []bool) {
+	if parser.shouldParseHeader && parser.cfg.HeaderSchemaMatch {
+		parser.resolveBinaryColumns = resolve
+		return
+	}
+	parser.SetBinaryColumns(resolve(nil))
 }
 
 // csvToken is a type representing either a normal byte or some CSV-specific
@@ -711,6 +723,9 @@ func (parser *CSVParser) ReadColumns() error {
 			return errors.Trace(err)
 		}
 		parser.columns = append(parser.columns, strings.ToLower(colNameStr))
+	}
+	if parser.resolveBinaryColumns != nil {
+		parser.SetBinaryColumns(parser.resolveBinaryColumns(parser.columns))
 	}
 	return nil
 }

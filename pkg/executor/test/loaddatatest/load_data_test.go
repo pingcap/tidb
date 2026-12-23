@@ -286,8 +286,8 @@ func TestLoadDataBinaryCharset(t *testing.T) {
 					data := fmt.Sprintf("1\t%s\t%s\t%s\t\xff\xfe\t%s\n", tt.binary, tt.binary, tt.binary, tt.text)
 					columns := ""
 					if reordered {
-						data = fmt.Sprintf("%s\t\xff\xfe\t%s\t%s\t%s\t1\n", tt.text, tt.binary, tt.binary, tt.binary)
-						columns = "(@text,bits,fixed,sig,img,id) set txt=@text"
+						data = fmt.Sprintf("%s\t%s\t\xff\xfe\t%s\t%s\t1\n", tt.binary, tt.text, tt.binary, tt.binary)
+						columns = "(img,@text,bits,fixed,sig,id) set txt=@text"
 					}
 					ctx.SetValue(executor.LoadDataReaderBuilderKey, executor.LoadDataReaderBuilder{
 						Build: func(string) (io.ReadCloser, error) { return mydump.NewStringReader(data), nil },

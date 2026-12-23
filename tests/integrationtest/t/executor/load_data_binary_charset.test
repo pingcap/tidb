@@ -11,8 +11,8 @@ truncate table binary_source;
 truncate table binary_target;
 
 insert into binary_source values (1,0xd6d0cec4,0xe9,0xd6d0cec4),(2,0x89504e471a,0xfffe,0xd6d0cec4);
-select text_value,bit_value,raw_value,raw_value,raw_value,id from binary_source order by id into outfile 'load_data_binary_charset.csv';
-load data local infile 'load_data_binary_charset.csv' into table binary_target character set gbk (@txt,bits,fixed,sig,img,id) set txt=@txt;
+select raw_value,text_value,bit_value,raw_value,raw_value,id from binary_source order by id into outfile 'load_data_binary_charset.csv';
+load data local infile 'load_data_binary_charset.csv' into table binary_target character set gbk (img,@txt,bits,fixed,sig,id) set txt=@txt;
 show warnings;
 select id,hex(img),hex(sig),hex(fixed),hex(bits),hex(txt) from binary_target order by id;
 --remove_file load_data_binary_charset.csv

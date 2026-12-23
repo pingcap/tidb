@@ -1010,9 +1010,10 @@ func TestCSVParserBinaryCharset(t *testing.T) {
 				expected := []string{"1", tc.raw, tc.raw, tc.raw, "\xff\xfe", tc.decoded}
 				binary := []bool{false, true, true, true, true, false}
 				if reordered {
-					columns = "(@text,bits,fixed,sig,img,id)"
-					data = fmt.Sprintf("%s,\xff\xfe,%s,%s,%s,1\n", tc.text, tc.raw, tc.raw, tc.raw)
-					expected = []string{tc.decoded, "\xff\xfe", tc.raw, tc.raw, tc.raw, "1"}
+					columns = "(img,@text,bits,fixed,sig,id)"
+					data = fmt.Sprintf("%s,%s,\xff\xfe,%s,%s,1\n", tc.raw, tc.text, tc.raw, tc.raw)
+					expected = []string{tc.raw, tc.decoded, "\xff\xfe", tc.raw, tc.raw, "1"}
+					binary = []bool{true, false, true, true, true, false}
 				}
 				args, err := ASTArgsFromStmt("import into t " + columns + " from '/tmp/binary.csv'")
 				require.NoError(t, err)

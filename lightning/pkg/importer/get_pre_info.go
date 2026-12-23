@@ -681,7 +681,7 @@ func (p *PreImportInfoGetterImpl) sampleDataFromTable(
 	//nolint: errcheck
 	defer parser.Close()
 	if csvParser, ok := parser.(*mydump.CSVParser); ok {
-		if err := configureCSVBinaryColumns(csvParser, tableInfo, nil, p.cfg.Mydumper.CSV.Header); err != nil {
+		if err := configureCSVBinaryColumns(csvParser, tableInfo, nil); err != nil {
 			return 0.0, false, errors.Trace(err)
 		}
 	}
