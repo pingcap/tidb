@@ -113,8 +113,8 @@ pub(crate) fn setup_auto_id_service(
     config: &NodeConfig,
     stack: &ClusterStack,
     authority: &tidb_store_driver::real_tikv_read::ProductionReadProcessAuthority,
-) -> Option<Arc<tidb_autoid_service::Service>> {
-    let etcd = stack.factory.etcd_client()?;
+) -> Result<Option<Arc<tidb_autoid_service::Service>>, RunConfiguredNodeError> {
+    let Some(etcd) = stack.factory.etcd_client() else { return Ok(None) };
     let self_addr = join_host_port(&config.advertise_address, config.status_port);
     let keyspace_id = authority
         .tikv_store()
@@ -133,8 +133,12 @@ pub(crate) fn setup_auto_id_service(
                 "register auto service at",
                 &[tidb_log::Field::new("addr", tidb_log::Value::Str(self_addr))],
             );
-            Some(service)
+            Ok(Some(service))
         }
+        // One keyspace's failure does not stop the node that serves others.
+        Err(error) if tidb_keyspace::is_multi_keyspace_mode() => Err(RunConfiguredNodeError::Engine(
+            SqlQueryError::unknown(format!("initialize auto ID service failed: {error}")),
+        )),
         // Go master e52b3131151: `logutil.BgLogger().Fatal("initialize auto
         // ID service failed")` unless shutdown canceled the initialization,
         // which this synchronous boot never does.

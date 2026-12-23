@@ -336,9 +336,6 @@ impl Opener {
         let _cpu_tenant = tidb_goruntime::proc::enter_tenant(tidb_goruntime::tenant::register(keyspace, None));
         let mut config = self.base_config.clone();
         config.global_config.keyspace_name = keyspace.to_owned();
-        // The node's status port serves its configured keyspace's AutoID
-        // service only, so extra keyspaces do not campaign for it.
-        config.report_status = false;
         let (runtime, authority) = KeyspaceRuntime::open(
             &config,
             Arc::clone(&self.spill_storage),
