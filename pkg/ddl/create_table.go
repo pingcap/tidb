@@ -48,6 +48,7 @@ import (
 	"github.com/pingcap/tidb/pkg/types"
 	driver "github.com/pingcap/tidb/pkg/types/parser_driver"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
+	"github.com/pingcap/tidb/pkg/util/geosrs"
 	"github.com/pingcap/tidb/pkg/util/set"
 	"github.com/pingcap/tidb/pkg/util/tracing"
 	"go.uber.org/zap"
@@ -152,6 +153,8 @@ func createTable(w *worker, jobCtx *jobContext, job *model.Job, r autoid.Require
 			return tbInfo, errors.Wrapf(err, "failed to notify PD the placement rules")
 		}
 
+		// If the job is cancelled, deleteAffinityGroupsOfCancelledJob deletes the
+		// groups of the table, including groups PD created before it failed.
 		if tbInfo.Affinity != nil {
 			if err = createTableAffinityGroupsInPD(jobCtx, tbInfo); err != nil {
 				job.State = model.JobStateCancelled
@@ -299,6 +302,10 @@ func (w *worker) onCreateMaterializedViewShadow(jobCtx *jobContext, job *model.J
 	if sourceMViewInfo.State != model.StatePublic {
 		job.State = model.JobStateCancelled
 		return ver, dbterror.ErrInvalidDDLState.GenWithStackByArgs("table", sourceMViewInfo.State)
+	}
+	if err = checkTableModeIsNormal(sourceMViewInfo); err != nil {
+		job.State = model.JobStateCancelled
+		return ver, err
 	}
 	shadowTblInfo, err = createTable(w, jobCtx, job, &asAutoIDRequirement{store: w.store, autoidCli: w.autoidCli}, args)
 	if err != nil {
@@ -600,7 +607,7 @@ func CheckTableInfoValidWithStmt(ctx *metabuild.Context, tbInfo *model.TableInfo
 func checkTableInfoValidWithStmt(ctx *metabuild.Context, tbInfo *model.TableInfo, s *ast.CreateTableStmt) (err error) {
 	// All of these rely on the AST structure of expressions, which were
 	// lost in the model (got serialized into strings).
-	if err := checkGeneratedColumn(ctx, s.Table.Schema, tbInfo.Name, s.Cols); err != nil {
+	if err := checkGeneratedColumn(ctx, s.Table.Schema, tbInfo, s.Cols); err != nil {
 		return errors.Trace(err)
 	}
 
@@ -637,25 +644,27 @@ func checkTableInfoValidWithStmt(ctx *metabuild.Context, tbInfo *model.TableInfo
 	return nil
 }
 
-func checkGeneratedColumn(ctx *metabuild.Context, schemaName ast.CIStr, tableName ast.CIStr, colDefs []*ast.ColumnDef) error {
+func checkGeneratedColumn(ctx *metabuild.Context, schemaName ast.CIStr, tblInfo *model.TableInfo, colDefs []*ast.ColumnDef) error {
 	var colName2Generation = make(map[string]columnGenerationInDDL, len(colDefs))
+	var generatedExprs []ast.ExprNode
 	var exists bool
 	var autoIncrementColumn string
 	for i, colDef := range colDefs {
 		for _, option := range colDef.Options {
 			if option.Tp == ast.ColumnOptionGenerated {
-				if err := checkIllegalFn4Generated(colDef.Name.Name.L, typeColumn, option.Expr); err != nil {
+				if err := checkIllegalFn4Generated(ctx.GetExprCtx(), schemaName, tblInfo, colDef.Name.Name.L, typeColumn, option.Expr); err != nil {
 					return errors.Trace(err)
 				}
 				if err := checkEmbedTextGeneratedColumn(colDef.Name.Name.L, option.Expr, option.Stored); err != nil {
 					return errors.Trace(err)
 				}
+				generatedExprs = append(generatedExprs, option.Expr)
 			}
 		}
 		if containsColumnOption(colDef, ast.ColumnOptionAutoIncrement) {
 			exists, autoIncrementColumn = true, colDef.Name.Name.L
 		}
-		generated, depCols, err := findDependedColumnNames(schemaName, tableName, colDef)
+		generated, depCols, err := findDependedColumnNames(schemaName, tblInfo.Name, colDef)
 		if err != nil {
 			return errors.Trace(err)
 		}
@@ -709,7 +718,7 @@ func checkGeneratedColumn(ctx *metabuild.Context, schemaName ast.CIStr, tableNam
 			}
 		}
 	}
-	return nil
+	return checkGeneratedColumnExprs(ctx.GetExprCtx(), schemaName, tblInfo, generatedExprs...)
 }
 
 func checkColumnarIndexIfNeedTiFlashReplica(store kv.Storage, dbName ast.CIStr, tblInfo *model.TableInfo) error {
@@ -846,6 +855,21 @@ func checkColumnsAttributes(colDefs []*model.ColumnInfo) error {
 		if err := checkColumnAttributes(colDef.Name.O, &colDef.FieldType); err != nil {
 			return errors.Trace(err)
 		}
+		if err := checkGeometryColumn(colDef); err != nil {
+			return errors.Trace(err)
+		}
+	}
+	return nil
+}
+
+// checkGeometryColumn checks the SRID attribute of a geometry column against the spatial
+// reference systems TiDB supports. Generated geometry columns are not supported yet.
+func checkGeometryColumn(col *model.ColumnInfo) error {
+	if col.HasSRID && !geosrs.Supported(col.SRID) {
+		return types.ErrSRSNotFound.GenWithStackByArgs(col.SRID)
+	}
+	if col.GetType() == mysql.TypeGeometry && col.IsGenerated() {
+		return dbterror.ErrUnsupportedOnGeneratedColumn.GenWithStackByArgs("Geometry type")
 	}
 	return nil
 }
@@ -860,6 +884,10 @@ func checkColumnAttributes(colName string, tp *types.FieldType) error {
 	case mysql.TypeDatetime, mysql.TypeDuration, mysql.TypeTimestamp:
 		if tp.GetDecimal() != types.UnspecifiedFsp && (tp.GetDecimal() < types.MinFsp || tp.GetDecimal() > types.MaxFsp) {
 			return types.ErrTooBigPrecision.GenWithStackByArgs(tp.GetDecimal(), colName, types.MaxFsp)
+		}
+	case mysql.TypeGeometry:
+		if !types.GeometryEnabled {
+			return dbterror.ErrNotSupportedYet.GenWithStackByArgs("geometry columns")
 		}
 	}
 	return nil
@@ -1224,13 +1252,16 @@ func setEmptyConstraintName(namesMap map[string]bool, constr *ast.Constraint) {
 			constrName = fmt.Sprintf("%s_%d", constrName, 2)
 			i = 3
 		}
-		for namesMap[constrName] {
+		// checkDuplicateConstraint stores lowercase keys, so probe and store
+		// lowercase here as well; otherwise an anonymous index can collide
+		// case-insensitively with an already named constraint.
+		for namesMap[strings.ToLower(constrName)] {
 			// We loop forever until we find constrName that haven't been used.
 			constrName = fmt.Sprintf("%s_%d", colName, i)
 			i++
 		}
 		constr.Name = constrName
-		namesMap[constrName] = true
+		namesMap[strings.ToLower(constrName)] = true
 	}
 }
 
@@ -1268,6 +1299,79 @@ func checkConstraintNames(tableName ast.CIStr, constraints []*ast.Constraint) er
 		setEmptyCheckConstraintName(tableName.L, constrNames, checkConstraints)
 	}
 	return nil
+}
+
+// AssignAnonymousConstraintNames assigns names to anonymous constraints in the
+// statement, using the same rules as CREATE TABLE execution. The schema tracker
+// calls it before replacing the constraints it does not maintain, so that the
+// remaining anonymous indexes keep the names they would get upstream.
+//
+// The builder appends the constraints expanded from column options after the
+// table-level ones, so names are allocated over that same complete list here.
+// Otherwise an anonymous table-level CHECK could take a name reserved by an
+// inline CHECK, or shift the generated name of an inline index.
+func AssignAnonymousConstraintNames(stmt *ast.CreateTableStmt) error {
+	constraints := make([]*ast.Constraint, 0, len(stmt.Constraints)+len(stmt.Cols))
+	constraints = append(constraints, stmt.Constraints...)
+	constraints = append(constraints, buildColumnConstraintsForNaming(stmt.Cols)...)
+	return checkConstraintNames(stmt.Table.Name, constraints)
+}
+
+// buildColumnConstraintsForNaming mirrors the constraints that
+// buildColumnsAndConstraints generates from column options, in the same order.
+// The generated constraints are used only for anonymous-name allocation and
+// are not added to the caller's AST.
+func buildColumnConstraintsForNaming(colDefs []*ast.ColumnDef) []*ast.Constraint {
+	constraints := make([]*ast.Constraint, 0, len(colDefs))
+	for _, colDef := range colDefs {
+		keys := []*ast.IndexPartSpecification{{
+			Column: colDef.Name,
+			Length: types.UnspecifiedLength,
+		}}
+		var hasPrimaryKey bool
+		for _, opt := range colDef.Options {
+			switch opt.Tp {
+			case ast.ColumnOptionPrimaryKey:
+				if hasPrimaryKey {
+					continue
+				}
+				constr := &ast.Constraint{
+					Tp:   ast.ConstraintPrimaryKey,
+					Keys: keys,
+					Option: &ast.IndexOption{
+						PrimaryKeyTp: opt.PrimaryKeyTp,
+					},
+				}
+				if opt.StrValue == "Global" {
+					constr.Option.Global = true
+				}
+				constraints = append(constraints, constr)
+				hasPrimaryKey = true
+			case ast.ColumnOptionUniqKey:
+				// columnDefToCol emits a constraint for every UNIQUE option: its
+				// duplicate guard checks mysql.UniqueFlag, which is never set, so
+				// repeated options are not collapsed. Mirror that here.
+				constr := &ast.Constraint{Tp: ast.ConstraintUniqKey, Keys: keys}
+				if opt.StrValue == "Global" {
+					constr.Option = &ast.IndexOption{Global: true}
+				}
+				constraints = append(constraints, constr)
+			case ast.ColumnOptionCheck:
+				if !vardef.EnableCheckConstraint.Load() {
+					continue
+				}
+				constraints = append(constraints, &ast.Constraint{
+					Tp:           ast.ConstraintCheck,
+					Expr:         opt.Expr,
+					Enforced:     opt.Enforced,
+					Name:         opt.ConstraintName,
+					InColumn:     true,
+					InColumnName: colDef.Name.Name.O,
+				})
+			}
+		}
+	}
+	return constraints
 }
 
 func checkDuplicateConstraint(namesMap map[string]bool, name string, constraintType ast.ConstraintType) error {
@@ -1383,14 +1487,26 @@ func BuildTableInfoWithLike(ident ast.Ident, referTblInfo *model.TableInfo, s *a
 	}
 	tblInfo.Columns = newColumns
 	tblInfo.Indices = newIndices
+	// Only copy public constraints and clone them so renaming does not mutate
+	// the source table's cached InfoSchema metadata.
+	var newConstraints []*model.ConstraintInfo
+	for _, cons := range referTblInfo.Constraints {
+		if cons != nil && cons.State == model.StatePublic {
+			newConstraints = append(newConstraints, cons.Clone())
+		}
+	}
+	tblInfo.Constraints = newConstraints
 	tblInfo.Name = ident.Name
 	tblInfo.AutoIncID = 0
 	tblInfo.ForeignKeys = nil
+	tblInfo.Lock = nil
+	tblInfo.ExchangePartitionInfo = nil
 	tblInfo.MaterializedViewBase = nil
 	tblInfo.MaterializedView = nil
 	tblInfo.MaterializedViewShadow = nil
 	tblInfo.MaterializedViewLog = nil
 	tblInfo.TableCacheStatusType = model.TableCacheStatusDisable
+	tblInfo.Mode = model.TableModeNormal
 	// Ignore TiFlash replicas for temporary tables.
 	if s.TemporaryKeyword != ast.TemporaryNone {
 		tblInfo.TiFlashReplica = nil
@@ -1403,8 +1519,15 @@ func BuildTableInfoWithLike(ident ast.Ident, referTblInfo *model.TableInfo, s *a
 	}
 	if referTblInfo.Partition != nil {
 		pi := *referTblInfo.Partition
-		pi.Definitions = make([]model.PartitionDefinition, len(referTblInfo.Partition.Definitions))
-		copy(pi.Definitions, referTblInfo.Partition.Definitions)
+		pi.Definitions = clonePartitionDefinitions(referTblInfo.Partition.Definitions)
+		// Clear in-flight partition DDL metadata copied from the source table.
+		pi.ClearReorgIntermediateInfo()
+		pi.AddingDefinitions = nil
+		pi.DroppingDefinitions = nil
+		pi.NewPartitionIDs = nil
+		pi.OriginalPartitionIDsOrder = nil
+		pi.DDLUpdateIndexes = nil
+		pi.States = nil
 		tblInfo.Partition = &pi
 	}
 
@@ -1652,6 +1775,7 @@ func BuildTableInfo(
 			unique,
 			columnarIndexType,
 			constr.Keys,
+			constr.FullTextIndexPartSpecifications,
 			constr.Option,
 			model.StatePublic,
 		)
@@ -1675,9 +1799,13 @@ func BuildTableInfo(
 }
 
 func precheckBuildHiddenColumnInfo(
+	ctx *metabuild.Context,
 	indexPartSpecifications []*ast.IndexPartSpecification,
 	indexName ast.CIStr,
+	tblInfo *model.TableInfo,
 ) error {
+	exprCtx := ctx.GetExprCtx()
+	schemaName := ast.NewCIStr(exprCtx.GetEvalCtx().CurrentDB())
 	for i, idxPart := range indexPartSpecifications {
 		if idxPart.Expr == nil {
 			continue
@@ -1688,7 +1816,7 @@ func precheckBuildHiddenColumnInfo(
 			return dbterror.ErrTooLongIdent.GenWithStackByArgs("hidden column")
 		}
 		// TODO: Refine the error message.
-		if err := checkIllegalFn4Generated(indexName.L, typeIndex, idxPart.Expr); err != nil {
+		if err := checkIllegalFn4Generated(exprCtx, schemaName, tblInfo, indexName.L, typeIndex, idxPart.Expr); err != nil {
 			return errors.Trace(err)
 		}
 	}
@@ -1696,7 +1824,7 @@ func precheckBuildHiddenColumnInfo(
 }
 
 func buildHiddenColumnInfoWithCheck(ctx *metabuild.Context, indexPartSpecifications []*ast.IndexPartSpecification, indexName ast.CIStr, tblInfo *model.TableInfo, existCols []*table.Column) ([]*model.ColumnInfo, error) {
-	if err := precheckBuildHiddenColumnInfo(indexPartSpecifications, indexName); err != nil {
+	if err := precheckBuildHiddenColumnInfo(ctx, indexPartSpecifications, indexName, tblInfo); err != nil {
 		return nil, err
 	}
 	return BuildHiddenColumnInfo(ctx, indexPartSpecifications, indexName, tblInfo, existCols)
@@ -1719,18 +1847,22 @@ func BuildHiddenColumnInfo(ctx *metabuild.Context, indexPartSpecifications []*as
 		idxPart.Length = types.UnspecifiedLength
 		// The index part is an expression, prepare a hidden column for it.
 
+		normalizedExpr, err := normalizeGeneratedColumnWeekMode(ctx.GetExprCtx().GetEvalCtx(), idxPart.Expr)
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
 		var sb strings.Builder
 		restoreFlags := format.RestoreStringSingleQuotes | format.RestoreKeyWordLowercase | format.RestoreNameBackQuotes |
 			format.RestoreSpacesAroundBinaryOperation | format.RestoreWithoutSchemaName | format.RestoreWithoutTableName
 		restoreCtx := format.NewRestoreCtx(restoreFlags, &sb)
 		sb.Reset()
-		err := idxPart.Expr.Restore(restoreCtx)
+		err = normalizedExpr.Restore(restoreCtx)
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
 
 		exprCtx := ctx.GetExprCtx()
-		expr, err := expression.BuildSimpleExpr(exprCtx, idxPart.Expr,
+		expr, err := expression.BuildSimpleExpr(exprCtx, normalizedExpr,
 			expression.WithTableInfo(exprCtx.GetEvalCtx().CurrentDB(), tblInfo),
 			expression.WithAllowCastArray(true),
 		)
@@ -1766,7 +1898,7 @@ func BuildHiddenColumnInfo(ctx *metabuild.Context, indexPartSpecifications []*as
 			colInfo.SetCollate("binary")
 		}
 		checkDependencies := make(map[string]struct{})
-		for _, colName := range FindColumnNamesInExpr(idxPart.Expr) {
+		for _, colName := range FindColumnNamesInExpr(normalizedExpr) {
 			colInfo.Dependences[colName.Name.L] = struct{}{}
 			checkDependencies[colName.Name.L] = struct{}{}
 		}
@@ -1815,7 +1947,7 @@ func addIndexForForeignKey(ctx *metabuild.Context, tbInfo *model.TableInfo) erro
 				Length: types.UnspecifiedLength,
 			})
 		}
-		idxInfo, err := BuildIndexInfo(ctx, tbInfo, idxName, false, false, model.ColumnarIndexTypeNA, keys, nil, model.StatePublic)
+		idxInfo, err := BuildIndexInfo(ctx, tbInfo, idxName, false, false, model.ColumnarIndexTypeNA, keys, nil, nil, model.StatePublic)
 		if err != nil {
 			return errors.Trace(err)
 		}

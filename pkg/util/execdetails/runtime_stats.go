@@ -614,6 +614,7 @@ type RuntimeStatsColl struct {
 	rootStats                  map[int]*RootRuntimeStats
 	copStats                   map[int]*CopRuntimeStats
 	analyzeScanBytes           map[int]float64
+	indexJoinRangeRows         map[int]int64
 	tiFlashExecutionUnits      map[int]TiFlashExecutionUnits
 	copResponseSummaryExpected map[int]copResponseSummaryExpectation
 	stmtCopStats               StmtCopRuntimeStats
@@ -640,6 +641,7 @@ func NewRuntimeStatsColl(reuse *RuntimeStatsColl) *RuntimeStatsColl {
 			delete(reuse.copStats, k)
 		}
 		clear(reuse.tiFlashExecutionUnits)
+		clear(reuse.indexJoinRangeRows)
 		for k := range reuse.analyzeScanBytes {
 			delete(reuse.analyzeScanBytes, k)
 		}
@@ -655,12 +657,15 @@ func NewRuntimeStatsColl(reuse *RuntimeStatsColl) *RuntimeStatsColl {
 	}
 }
 
-// EstimateScanBytes estimates physical scan bytes from one logical scan request.
-// It intentionally runs before scan details from independent requests are merged
-// because the ratio is not linear across requests.
-func EstimateScanBytes(totalKeys, processedKeys, processedBytes int64) (float64, bool) {
-	if totalKeys < 0 || processedKeys < 0 || processedBytes < 0 {
+// EstimateScanBytes prefers backend-reported total bytes for a logical scan
+// request and falls back to the processed-byte ratio when total bytes are zero.
+// Run it before merging independent requests because the fallback is not linear.
+func EstimateScanBytes(totalKeys, processedKeys, processedBytes, totalBytes int64) (float64, bool) {
+	if totalKeys < 0 || processedKeys < 0 || processedBytes < 0 || totalBytes < 0 {
 		return 0, false
+	}
+	if totalBytes > 0 {
+		return float64(totalBytes), true
 	}
 	if processedKeys == 0 {
 		return 0, processedBytes == 0
@@ -909,6 +914,35 @@ func (e *RuntimeStatsColl) GetRootWriteCPUWork(planID int) (float64, bool) {
 		}
 	}
 	return 0, false
+}
+
+// RecordIndexJoinRangeRows counts a batch of outer keys entering BuildRangesByRow.
+// The same keys may be evaluated separately for multiple partitions.
+func (e *RuntimeStatsColl) RecordIndexJoinRangeRows(planID, rows int) {
+	if e == nil || rows == 0 {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.indexJoinRangeRows == nil {
+		e.indexJoinRangeRows = make(map[int]int64)
+	}
+	n := e.indexJoinRangeRows[planID]
+	if n < 0 || rows < 0 || int64(rows) > math.MaxInt64-n {
+		e.indexJoinRangeRows[planID] = -1
+		return
+	}
+	e.indexJoinRangeRows[planID] = n + int64(rows)
+}
+
+// GetIndexJoinRangeRows returns zero without evidence and a negative value on overflow.
+func (e *RuntimeStatsColl) GetIndexJoinRangeRows(planID int) int64 {
+	if e == nil {
+		return 0
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.indexJoinRangeRows[planID]
 }
 
 // GetRootJoinedRows returns candidate pairs, distinguishing missing evidence from zero.

@@ -51,7 +51,9 @@ func (i *InfoStore) InitFromIS(is infoschema.InfoSchema) error {
 			return err
 		}
 		for _, tbl := range tbls {
-			if err = i.PutTable(db.Name, tbl); err != nil {
+			// Keep the in-memory schema consistent with tables tracked from DDL
+			// text: only btree indexes are maintained.
+			if err = i.PutTable(db.Name, withoutUnsupportedIndexes(tbl)); err != nil {
 				return err
 			}
 		}

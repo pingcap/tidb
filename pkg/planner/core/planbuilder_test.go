@@ -35,18 +35,21 @@ import (
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/expression/aggregation"
+	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
+	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/coretestsdk"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/types"
 	driver "github.com/pingcap/tidb/pkg/types/parser_driver"
@@ -290,6 +293,942 @@ func TestDisableFold(t *testing.T) {
 			require.IsType(t, expectedArg, rewrittenArg)
 		}
 	}
+}
+
+func TestRewriteFTSMatchWordParserOptions(t *testing.T) {
+	if !kerneltype.IsNextGen() {
+		t.Skip("starter deploy mode is nextgen-only")
+	}
+	originalMode := deploymode.Get()
+	require.NoError(t, deploymode.Set(deploymode.Starter))
+	t.Cleanup(func() {
+		require.NoError(t, deploymode.Set(originalMode))
+	})
+
+	column := &expression.Column{
+		ID:       11,
+		UniqueID: 21,
+		RetType:  types.NewFieldType(mysql.TypeVarchar),
+	}
+	tests := []struct {
+		name           string
+		sql            string
+		expectedFields []expression.QueryField
+		errMsg         string
+	}{
+		{
+			name: "dedicated syntax with parser selectors",
+			sql:  "select fts_match_word('hello', col1 WITH PARSER STANDARD, col1 WITH PARSER NGRAM)",
+			expectedFields: []expression.QueryField{
+				{ColID: column.ID, IndexField: string(ast.FullTextParserTypeStandardV1)},
+				{ColID: column.ID, IndexField: string(ast.FullTextParserTypeNgramV1)},
+			},
+		},
+		{
+			name: "quoted legacy function name",
+			sql:  "select `fts_match_word`('hello', col1)",
+			expectedFields: []expression.QueryField{
+				{ColID: column.ID},
+			},
+		},
+		{
+			name:   "quoted function cannot supply the internal parser argument",
+			sql:    "select `fts_match_word`('hello', col1, 'STANDARD_V1')",
+			errMsg: "FTS_MATCH_WORD fields must be columns",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := mock.NewContext()
+			stmt, err := parser.New().ParseOneStmt(test.sql, "", "")
+			require.NoError(t, err)
+			call := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr
+
+			builder, _ := NewPlanBuilder().Init(ctx, nil, hint.NewQBHintHandler(nil))
+			builder.rewriterCounter++
+			rewriter := builder.getExpressionRewriter(context.TODO(), nil)
+			rewriter.preserveMaskingDependencies = true
+			rewriter.schema = expression.NewSchema(column)
+			rewriter.names = types.NameSlice{&types.FieldName{ColName: ast.NewCIStr("col1")}}
+			rewritten, _, err := rewriteExprNode(rewriter, call, true)
+			builder.rewriterCounter--
+			if test.errMsg != "" {
+				require.ErrorContains(t, err, test.errMsg)
+				return
+			}
+			require.NoError(t, err)
+
+			info := expression.InterpretFullTextSearchExpr(rewritten)
+			require.NotNil(t, info)
+			require.Equal(t, test.expectedFields, info.Clause.Fields)
+			require.Len(t, info.Columns, len(test.expectedFields))
+			for _, rewrittenColumn := range info.Columns {
+				require.Same(t, column, rewrittenColumn)
+			}
+
+			// Masking rebuilds from the arguments recorded before type inference.
+			require.NotNil(t, builder.maskingSources)
+			replacement := column.Clone().(*expression.Column)
+			replacement.UniqueID++
+			failed, rebuilt, err := expression.ColumnSubstituteAllFromSource(ctx.GetExprCtx(), rewritten, rewriter.schema, []expression.Expression{replacement})
+			require.NoError(t, err)
+			require.False(t, failed)
+			rebuiltInfo := expression.InterpretFullTextSearchExpr(rebuilt)
+			require.NotNil(t, rebuiltInfo)
+			require.Equal(t, test.expectedFields, rebuiltInfo.Clause.Fields)
+			for _, field := range rebuiltInfo.Columns {
+				require.Same(t, replacement, field)
+			}
+		})
+	}
+}
+
+func TestInsertOnDuplicateUpdateReusesCommonSubExpressions(t *testing.T) {
+	ctx := coretestsdk.MockContext()
+	defer func() {
+		domain.GetDomain(ctx).StatsHandle().Close()
+	}()
+
+	rewritePair := func(enableOnDuplicateExpressionReuse bool, firstExprSQL, secondExprSQL string) (*physicalop.Insert, expression.Expression, expression.Expression) {
+		ctx.GetSessionVars().EnableOnDuplicateExprReuse = enableOnDuplicateExpressionReuse
+
+		colNames := []string{"c1", "c2", "c3"}
+		cols := make([]*expression.Column, 0, len(colNames))
+		names := make(types.NameSlice, 0, len(colNames))
+		for i, name := range colNames {
+			cols = append(cols, &expression.Column{
+				RetType:  types.NewFieldType(mysql.TypeLonglong),
+				ID:       int64(i + 1),
+				UniqueID: int64(i + 1),
+				Index:    i,
+				OrigName: name,
+			})
+			names = append(names, &types.FieldName{ColName: ast.NewCIStr(name)})
+		}
+		schema := expression.NewSchema(cols...)
+
+		insertPlan := physicalop.Insert{
+			TableSchema:                       schema,
+			TableColNames:                     names,
+			Schema4OnDuplicate:                schema,
+			Names4OnDuplicate:                 names,
+			OnDuplicateExpressionReuseEnabled: enableOnDuplicateExpressionReuse,
+		}.Init(ctx)
+		mockTablePlan := logicalop.LogicalTableDual{}.Init(ctx, 0)
+		mockTablePlan.SetSchema(schema)
+		mockTablePlan.SetOutputNames(names)
+
+		parseExpr := func(exprSQL string) ast.ExprNode {
+			stmt, err := parser.New().ParseOneStmt("select "+exprSQL, "", "")
+			require.NoError(t, err)
+			return stmt.(*ast.SelectStmt).Fields.Fields[0].Expr
+		}
+
+		builder, _ := NewPlanBuilder().Init(ctx, nil, hint.NewQBHintHandler(nil))
+		var onDupMemo *onDuplicateExprMemo
+		if ctx.GetSessionVars().EnableOnDuplicateExprReuse {
+			onDupMemo = newOnDuplicateExprMemo()
+		}
+		expr1, err := builder.rewriteInsertOnDuplicateUpdate(
+			context.Background(),
+			parseExpr(firstExprSQL),
+			mockTablePlan,
+			insertPlan,
+			onDupMemo,
+		)
+		require.NoError(t, err)
+		expr2, err := builder.rewriteInsertOnDuplicateUpdate(
+			context.Background(),
+			parseExpr(secondExprSQL),
+			mockTablePlan,
+			insertPlan,
+			onDupMemo,
+		)
+		require.NoError(t, err)
+
+		require.Same(t, ctx.GetExprCtx(), builder.rewriterPool[0].sctx)
+		insertPlan.OnDuplicate = []*expression.Assignment{
+			{Col: cols[0], ColName: names[0].ColName, Expr: expr1},
+			{Col: cols[1], ColName: names[1].ColName, Expr: expr2},
+		}
+		return insertPlan, expr1, expr2
+	}
+
+	const firstExprSQL = "if(values(c1) is not null and c2 = 1, values(c1), c1)"
+	const secondExprSQL = "if(values(c1) is not null and c2 = 1, values(c2), c2)"
+	t.Run("enabled", func(t *testing.T) {
+		insertPlan, expr1, expr2 := rewritePair(true, firstExprSQL, secondExprSQL)
+		cond1 := expr1.(*expression.ScalarFunction).GetArgs()[0]
+		cond2 := expr2.(*expression.ScalarFunction).GetArgs()[0]
+		require.Same(t, cond1, cond2)
+
+		require.NoError(t, insertPlan.ResolveIndices())
+		require.Same(t, expr1, insertPlan.OnDuplicate[0].Expr)
+		require.Same(t, expr2, insertPlan.OnDuplicate[1].Expr)
+
+		resolvedCond1 := insertPlan.OnDuplicate[0].Expr.(*expression.ScalarFunction).GetArgs()[0]
+		resolvedCond2 := insertPlan.OnDuplicate[1].Expr.(*expression.ScalarFunction).GetArgs()[0]
+		require.Same(t, resolvedCond1, resolvedCond2)
+	})
+
+	t.Run("disabled", func(t *testing.T) {
+		insertPlan, expr1, expr2 := rewritePair(false, firstExprSQL, secondExprSQL)
+		cond1 := expr1.(*expression.ScalarFunction).GetArgs()[0]
+		cond2 := expr2.(*expression.ScalarFunction).GetArgs()[0]
+		require.NotSame(t, cond1, cond2)
+
+		require.NoError(t, insertPlan.ResolveIndices())
+		require.Same(t, expr1, insertPlan.OnDuplicate[0].Expr)
+		require.Same(t, expr2, insertPlan.OnDuplicate[1].Expr)
+
+		resolvedCond1 := insertPlan.OnDuplicate[0].Expr.(*expression.ScalarFunction).GetArgs()[0]
+		resolvedCond2 := insertPlan.OnDuplicate[1].Expr.(*expression.ScalarFunction).GetArgs()[0]
+		require.NotSame(t, resolvedCond1, resolvedCond2)
+	})
+
+	for _, reuse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reordered columns/reuse=%t", reuse), func(t *testing.T) {
+			p, expr1, expr2 := rewritePair(reuse, "abs(c2) + abs(c1)", "abs(c2) - abs(c1)")
+			cols := p.TableSchema.Columns
+			p.Schema4OnDuplicate = expression.NewSchema(cols[0], cols[2], cols[1])
+			// Generated columns can use the same expression against the table schema.
+			p.GenCols.Exprs = []expression.Expression{expr1}
+
+			require.NoError(t, p.ResolveIndices())
+			require.Same(t, expr1, p.GenCols.Exprs[0])
+			for i, original := range []expression.Expression{expr1, expr2} {
+				resolved := p.OnDuplicate[i].Expr
+				require.NotSame(t, original, resolved)
+				require.Same(t, expression.GetFuncArg(original, 1), expression.GetFuncArg(resolved, 1))
+				before := expression.GetFuncArg(original, 0)
+				after := expression.GetFuncArg(resolved, 0)
+				require.NotSame(t, before, after)
+				require.Equal(t, 1, expression.GetFuncArg(before, 0).(*expression.Column).Index)
+				require.Equal(t, 2, expression.GetFuncArg(after, 0).(*expression.Column).Index)
+			}
+			left := expression.GetFuncArg(p.OnDuplicate[0].Expr, 0)
+			right := expression.GetFuncArg(p.OnDuplicate[1].Expr, 0)
+			require.Equal(t, reuse, left == right)
+		})
+	}
+
+	t.Run("missing column", func(t *testing.T) {
+		p, expr, _ := rewritePair(false, "c3", "c1")
+		expr.(*expression.Column).Index = -1
+		p.Schema4OnDuplicate = expression.NewSchema(p.TableSchema.Columns[:2]...)
+		require.ErrorContains(t, p.ResolveIndices(), "Can't find column")
+	})
+
+	for _, exprSQL := range []string{"random_bytes(32)", "hex(random_bytes(32))"} {
+		t.Run(exprSQL, func(t *testing.T) {
+			_, expr1, expr2 := rewritePair(true, exprSQL, exprSQL)
+			require.IsType(t, &expression.Constant{}, expr1)
+			require.IsType(t, &expression.Constant{}, expr2)
+			require.NotSame(t, expr1, expr2)
+		})
+	}
+	for _, benchmarkFirst := range []bool{false, true} {
+		name := "normal first"
+		first, second := "abs(1)", "benchmark(2, abs(1))"
+		if benchmarkFirst {
+			name = "benchmark first"
+			first, second = second, first
+		}
+		t.Run("fold scope/"+name, func(t *testing.T) {
+			_, normal, benchmark := rewritePair(true, first, second)
+			if benchmarkFirst {
+				normal, benchmark = benchmark, normal
+			}
+			// Neither scope may consume expressions rewritten in the other scope.
+			require.IsType(t, &expression.Constant{}, normal)
+			require.IsType(t, &expression.ScalarFunction{}, expression.GetFuncArg(benchmark, 1))
+		})
+	}
+}
+
+func TestInsertOnDuplicateUpdateExpressionReuseComplexityGate(t *testing.T) {
+	parseAssignment := func(exprSQL string) *ast.Assignment {
+		stmt, err := parser.New().ParseOneStmt("insert into t values (1) on duplicate key update c1 = "+exprSQL, "", "")
+		require.NoError(t, err)
+		return stmt.(*ast.InsertStmt).OnDuplicate[0]
+	}
+
+	require.False(t, hasEnoughOnDuplicateFunctionsForExpressionReuse([]*ast.Assignment{
+		parseAssignment("values(c1)"),
+		parseAssignment("values(c2)"),
+		parseAssignment("values(c3)"),
+		parseAssignment("values(c4)"),
+		parseAssignment("values(c5)"),
+		parseAssignment("values(c6)"),
+		parseAssignment("values(c7)"),
+	}))
+	require.True(t, hasEnoughOnDuplicateFunctionsForExpressionReuse([]*ast.Assignment{
+		parseAssignment("if(values(c1) is not null and (c1 <= values(c1) or c1 = '2100-01-01 00:00:00') and values(c2) != 1, values(c3), c3)"),
+		parseAssignment("if(values(c1) is not null and (c1 <= values(c1) or c1 = '2100-01-01 00:00:00') and values(c2) != 1, values(c4), c4)"),
+	}))
+}
+
+func TestOnDuplicateExprMemoBuildKeySkipsSimpleNodes(t *testing.T) {
+	parseAssignment := func(exprSQL string) *ast.Assignment {
+		stmt, err := parser.New().ParseOneStmt("insert into t values (1) on duplicate key update c1 = "+exprSQL, "", "")
+		require.NoError(t, err)
+		return stmt.(*ast.InsertStmt).OnDuplicate[0]
+	}
+
+	memo := newOnDuplicateExprMemo()
+	buildKey := func(exprSQL string) (string, bool) {
+		assign := parseAssignment(exprSQL)
+		memo.resetPerAssignmentState()
+		memo.prepareAssignment(assign.Expr)
+		return memo.buildKey(assign.Expr)
+	}
+
+	_, ok := buildKey("values(c1)")
+	require.False(t, ok)
+	_, ok = buildKey("c1")
+	require.False(t, ok)
+	_, ok = buildKey("1")
+	require.False(t, ok)
+
+	key, ok := buildKey("if(c1 > 1, values(c1), c1)")
+	require.True(t, ok)
+	require.NotEmpty(t, key)
+	_, ok = buildKey("if(c1 > ?, values(c1), c1)")
+	require.False(t, ok)
+}
+
+func TestOnDuplicateExprMemoBuildKeyKeepsSchemaName(t *testing.T) {
+	parseAssignment := func(exprSQL string) *ast.Assignment {
+		stmt, err := parser.New().ParseOneStmt("insert into t values (1) on duplicate key update c1 = "+exprSQL, "", "")
+		require.NoError(t, err)
+		return stmt.(*ast.InsertStmt).OnDuplicate[0]
+	}
+
+	memo := newOnDuplicateExprMemo()
+	buildKey := func(exprSQL string) (string, bool) {
+		assign := parseAssignment(exprSQL)
+		memo.resetPerAssignmentState()
+		memo.prepareAssignment(assign.Expr)
+		return memo.buildKey(assign.Expr)
+	}
+
+	key1, ok := buildKey("if(d1.t.c > 0, values(c1), c1)")
+	require.True(t, ok)
+	key2, ok := buildKey("if(d2.t.c > 0, values(c1), c1)")
+	require.True(t, ok)
+	require.Contains(t, key1, "`d1`.`t`.`c`")
+	require.Contains(t, key2, "`d2`.`t`.`c`")
+	require.NotEqual(t, key1, key2)
+}
+
+func TestOnDuplicateExprMemoBuildKeyUsesNormalizedText(t *testing.T) {
+	memo := newOnDuplicateExprMemo()
+	for _, tc := range []struct {
+		expr, expected string
+	}{
+		{"collation('x')", "COLLATION('x')"},
+		{"collation(_utf8mb4'x')", "COLLATION(_UTF8MB4'x')"},
+		{"abs(1)", "ABS(1)"},
+		{"abs(1.)", "ABS(1.)"},
+		{"abs(1.0)", "ABS(1.0)"},
+		{"abs(1e0)", "ABS(1e+00)"},
+		{"convert(c1 using utf8mb4)", "CONVERT(`c1` USING 'utf8mb4')"},
+		{"date_add(c1, interval 1 day)", "DATE_ADD(`c1`, INTERVAL 1 DAY)"},
+		{"extract(day from c1)", "EXTRACT(DAY FROM `c1`)"},
+		{"position('a' in c1)", "POSITION('a' IN `c1`)"},
+		{"trim(c1)", "TRIM(`c1`)"},
+		{"weight_string(c1 as char(5))", "WEIGHT_STRING(`c1` AS CHAR(5))"},
+		{"length(b'1')", "LENGTH(b'00000001')"},
+		{"hex(_utf8mb4 x'78')", "HEX(_UTF8MB4 x'78')"},
+		{"hex(_utf8mb4 b'1')", "HEX(_UTF8MB4 b'00000001')"},
+		{"cast(c1 as char charset utf8mb4)", "CAST(`c1` AS CHAR CHARSET UTF8MB4)"},
+		{"cast(c1 as binary(5))", "CAST(`c1` AS BINARY(5))"},
+		{"cast(c1 as char(5) binary)", "CAST(`c1` AS CHAR(5) BINARY)"},
+		{"cast(c1 as char(5) charset binary)", "CAST(`c1` AS CHAR(5) CHARSET BINARY)"},
+		{"cast(c1 as binary)", "CAST(`c1` AS CHAR BINARY)"},
+		{"cast(c1 as vector(3))", "CAST(`c1` AS VECTOR(3))"},
+		{"cast(c1 as vector(4))", "CAST(`c1` AS VECTOR(4))"},
+		{" if (c1>1,'x',_utf8mb4'x') ", "IF(`c1` > 1, 'x', _UTF8MB4'x')"},
+		{"IF(`c1` > 1, 'x', _UTF8MB4'x')", "IF(`c1` > 1, 'x', _UTF8MB4'x')"},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			// The generated text is stable after parsing it again in the same session context.
+			for _, exprSQL := range []string{tc.expr, tc.expected} {
+				stmt, err := parser.New().ParseOneStmt("select "+exprSQL, "utf8mb4", "utf8mb4_general_ci")
+				require.NoError(t, err)
+				expr := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr
+				memo.resetPerAssignmentState()
+				memo.prepareAssignment(expr)
+				key, ok := memo.buildKey(expr)
+				require.True(t, ok)
+				require.Equal(t, tc.expected, key)
+			}
+		})
+	}
+}
+
+func TestOnDuplicateExprMemoBuildKeyKeepsSemantics(t *testing.T) {
+	memo := newOnDuplicateExprMemo()
+	buildKey := func(t *testing.T, exprSQL, collation string) string {
+		t.Helper()
+		stmt, err := parser.New().ParseOneStmt("select "+exprSQL, "utf8mb4", collation)
+		require.NoError(t, err)
+		expr := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr
+		memo.resetPerAssignmentState()
+		memo.prepareAssignment(expr)
+		key, ok := memo.buildKey(expr)
+		require.True(t, ok)
+		return key
+	}
+	for _, tc := range []struct {
+		name, left, right, leftCollation, rightCollation string
+	}{
+		{"introducer", "collation('x')", "collation(_utf8mb4'x')", "utf8mb4_general_ci", "utf8mb4_general_ci"},
+		{"introducer flag", "collation('x')", "collation(_utf8mb4'x')", "utf8mb4_bin", "utf8mb4_bin"},
+		{"literal order", "concat('x', _utf8mb4'x')", "concat(_utf8mb4'x', 'x')", "utf8mb4_general_ci", "utf8mb4_general_ci"},
+		{"nested literal", "abs(if('a' = 'A', 1, 0))", "abs(if(_utf8mb4'a' = 'A', 1, 0))", "utf8mb4_general_ci", "utf8mb4_general_ci"},
+		{"numeric type", "abs(1)", "abs(1.)", "utf8mb4_general_ci", "utf8mb4_general_ci"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			left := buildKey(t, tc.left, tc.leftCollation)
+			right := buildKey(t, tc.right, tc.rightCollation)
+			require.NotEqual(t, left, right)
+			require.Equal(t, left, buildKey(t, tc.left, tc.leftCollation))
+			require.Equal(t, right, buildKey(t, tc.right, tc.rightCollation))
+		})
+	}
+	for _, tc := range []struct {
+		name, left, right string
+	}{
+		{"raw string bytes", "hex('a')", "hex('A')"},
+		{"binary literal bytes", "hex(x'010000000000000001')", "hex(x'020000000000000001')"},
+		{"bit literal width", "length(b'0000000000000001')", "length(b'1')"},
+		{"hex introducer", "collation(_utf8mb4 x'78')", "collation(x'78')"},
+		{"bit introducer", "collation(_utf8mb4 b'1')", "collation(b'1')"},
+		{"argument boundaries", "concat('ab', 'c')", "concat('a', 'bc')"},
+		{"argument count", "concat('a', 'b')", "concat('a', 'b', '')"},
+		{"function name", "abs(c1)", "floor(c1)"},
+		{"column boundaries", "abs(`d1.t`.`c`)", "abs(`d1`.`t.c`)"},
+		{"values column", "abs(values(c1))", "abs(values(c2))"},
+		{"binary operator", "c1 + c2", "c1 - c2"},
+		{"unary operator", "-c1", "~c1"},
+		{"tree shape", "(c1 + c2) * c3", "c1 + (c2 * c3)"},
+		{"cast scale", "cast(c1 as decimal(10, 2))", "cast(c1 as decimal(10, 3))"},
+		{"cast unsigned", "cast(c1 as signed)", "cast(c1 as unsigned)"},
+		{"cast charset", "cast(c1 as char character set utf8mb4)", "cast(c1 as char character set latin1)"},
+		{"cast explicit default charset", "cast(c1 as char)", "cast(c1 as char charset utf8mb4)"},
+		{"cast binary padding", "cast(c1 as binary(5))", "cast(c1 as char(5) binary)"},
+		{"cast explicit binary charset", "cast(c1 as char(5) binary)", "cast(c1 as char(5) charset binary)"},
+		{"cast vector dimensions", "cast(c1 as vector(3))", "cast(c1 as vector(4))"},
+		{"cast unspecified vector dimensions", "cast(c1 as vector)", "cast(c1 as vector(3))"},
+		{"case value", "case when c1 then c2 else c3 end", "case c1 when c2 then c3 end"},
+		{"case else", "case when c1 then c2 end", "case when c1 then c2 else null end"},
+		{"between negation", "c1 between 1 and 2", "c1 not between 1 and 2"},
+		{"null negation", "c1 is null", "c1 is not null"},
+		{"truth value", "c1 is true", "c1 is false"},
+		{"truth negation", "c1 is true", "c1 is not true"},
+		{"in negation", "c1 in (1, 2)", "c1 not in (1, 2)"},
+		{"like negation", "c1 like 'a%'", "c1 not like 'a%'"},
+		{"explicit backslash", `c1 like 'a%' escape '\\'`, `c1 like 'a%'`},
+		{"nested explicit backslash", `if(c1 ilike 'a%' escape '\\', 1, 0)`, `if(c1 ilike 'a%', 1, 0)`},
+		{"like kind", "c1 like 'a%'", "c1 ilike 'a%'"},
+		{"like escape", "c1 like 'a%' escape '!'", "c1 like 'a%' escape '~'"},
+		{"regexp negation", "c1 regexp 'a'", "c1 not regexp 'a'"},
+		{"row order", "row(c1, c2)", "row(c2, c1)"},
+		{"trim direction", "trim(leading 'x' from c1)", "trim(trailing 'x' from c1)"},
+		{"time unit", "extract(day from c1)", "extract(month from c1)"},
+		{"format selector", "get_format(date, 'USA')", "get_format(time, 'USA')"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			left := buildKey(t, tc.left, "utf8mb4_general_ci")
+			right := buildKey(t, tc.right, "utf8mb4_general_ci")
+			require.NotEqual(t, left, right)
+			require.Equal(t, left, buildKey(t, tc.left, "utf8mb4_general_ci"))
+			require.Equal(t, right, buildKey(t, tc.right, "utf8mb4_general_ci"))
+		})
+	}
+}
+
+func TestOnDuplicateExprMemoBuildKeyRejectsUnsupportedNodes(t *testing.T) {
+	memo := newOnDuplicateExprMemo()
+	for _, exprSQL := range []string{
+		"abs(?)", "abs(@a)", "abs((select 1))", "abs(sum(c1))", "abs(row_number() over ())",
+		"default(c1)", "default(c1) + 0 + 0", "ifnull(default(c1), 0)",
+		"`convert`()", "`convert`(1)", "`convert`(1, 'utf8mb4', 0)", "abs(`convert`(1))",
+		"`date_add`(c1, 1)", "`date_sub`(c1)", "`adddate`(c1, 1)", "`subdate`(c1)",
+		"`extract`(1)", "`position`(1)", "`trim`()", "`trim`(c1, 1, 2, 3)",
+		"`weight_string`()", "`weight_string`(c1, 1)", "`weight_string`(c1, 1, 1)", "`weight_string`(c1, c1, 1)",
+		"`weight_string`(c1, 'char', 1)",
+		"abs(`weight_string`(c1, c1, 1))",
+		fmt.Sprintf("`%s`()", strings.ReplaceAll(ast.DateLiteral, "`", "``")),
+		fmt.Sprintf("`%s`()", strings.ReplaceAll(ast.TimeLiteral, "`", "``")),
+		fmt.Sprintf("`%s`()", strings.ReplaceAll(ast.TimestampLiteral, "`", "``")),
+	} {
+		t.Run(exprSQL, func(t *testing.T) {
+			stmt, err := parser.New().ParseOneStmt("select "+exprSQL, "", "")
+			require.NoError(t, err)
+			expr := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr
+			memo.resetPerAssignmentState()
+			memo.prepareAssignment(expr)
+			require.NotPanics(t, func() {
+				_, ok := memo.buildKey(expr)
+				require.False(t, ok)
+			})
+		})
+	}
+
+	t.Run("oversized keys", func(t *testing.T) {
+		build := func(sql string) (string, bool) {
+			stmt, err := parser.New().ParseOneStmt("select "+sql, "", "")
+			require.NoError(t, err)
+			expr := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr
+			memo.resetPerAssignmentState()
+			memo.prepareAssignment(expr)
+			return memo.buildKey(expr)
+		}
+		// Reject large literals and their ancestors before restoring any text.
+		_, ok := build("abs(length('" + strings.Repeat("x", maxOnDuplicateExprKeyBytes+1) + "'))")
+		require.False(t, ok)
+		require.Empty(t, memo.keyableNodes)
+
+		// A wide expression can exceed the limit even when all literals are small.
+		key, ok := build("concat(" + strings.Repeat("'abc',", maxOnDuplicateExprKeyBytes/4) + "'xyz')")
+		require.False(t, ok)
+		require.Empty(t, key)
+		require.LessOrEqual(t, memo.keyBuilder.buf.Len(), maxOnDuplicateExprKeyBytes)
+		key, ok = build("abs(c1)")
+		require.True(t, ok)
+		require.Equal(t, "ABS(`c1`)", key)
+	})
+
+	// A literal that cannot be restored must also prevent caching its parent.
+	stmt, err := parser.New().ParseOneStmt("select c1 + 1", "", "")
+	require.NoError(t, err)
+	expr := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr.(*ast.BinaryOperationExpr)
+	originalRight := expr.R
+	expr.R = ast.NewValueExpr(types.CreateBinaryJSON(int64(1)), "", "")
+	memo.resetPerAssignmentState()
+	memo.prepareAssignment(expr)
+	_, ok := memo.buildKey(expr)
+	require.False(t, ok)
+
+	expr.R = originalRight
+	memo.resetPerAssignmentState()
+	memo.prepareAssignment(expr)
+	_, ok = memo.buildKey(expr)
+	require.True(t, ok)
+}
+
+func TestOnDuplicateExprMemoBuildKeySkipsUnreusableFunctions(t *testing.T) {
+	memo := newOnDuplicateExprMemo()
+	for _, exprSQL := range []string{
+		"last_insert_id()", "last_insert_id(1)", "abs(last_insert_id(1) + 0) + 0",
+		"random_bytes(32)", "hex(random_bytes(32))", "rand()", "uuid()", "sleep(0)",
+		"benchmark(1, 1)", "nextval(s)", "lastval(s)", "setval(s, 1)",
+		"get_lock('l', 0)", "release_lock('l')", "release_all_locks()", "is_free_lock('l')", "is_used_lock('l')",
+		"custom_func(c1)", "d1.f(c1)", "d2.f(c1)", "d1.abs(c1)",
+	} {
+		t.Run(exprSQL, func(t *testing.T) {
+			stmt, err := parser.New().ParseOneStmt("select "+exprSQL, "", "")
+			require.NoError(t, err)
+			expr := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr
+			memo.resetPerAssignmentState()
+			memo.prepareAssignment(expr)
+			_, ok := memo.buildKey(expr)
+			require.False(t, ok)
+		})
+	}
+
+	// Safe arguments and siblings remain eligible even when their ancestors are not.
+	stmt, err := parser.New().ParseOneStmt("select last_insert_id(abs(c1 + 1)) + abs(c1 + 2)", "", "")
+	require.NoError(t, err)
+	expr := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr.(*ast.BinaryOperationExpr)
+	call := expr.L.(*ast.FuncCallExpr)
+	memo.resetPerAssignmentState()
+	memo.prepareAssignment(expr)
+	for _, node := range []ast.Node{expr, call} {
+		_, ok := memo.buildKey(node)
+		require.False(t, ok)
+	}
+	for _, node := range []ast.Node{call.Args[0], expr.R} {
+		_, ok := memo.buildKey(node)
+		require.True(t, ok)
+	}
+}
+
+func TestOnDuplicateExprMemoBuildKeySkipsDeepNodes(t *testing.T) {
+	exprSQL := "c1"
+	for range maxOnDuplicateExprReuseKeyDepth {
+		exprSQL = "if(c1 > 1, " + exprSQL + ", c1)"
+	}
+	stmt, err := parser.New().ParseOneStmt("insert into t values (1) on duplicate key update c1 = "+exprSQL, "", "")
+	require.NoError(t, err)
+	rootExpr := stmt.(*ast.InsertStmt).OnDuplicate[0].Expr
+
+	memo := newOnDuplicateExprMemo()
+	memo.prepareAssignment(rootExpr)
+	_, ok := memo.buildKey(rootExpr)
+	require.False(t, ok)
+
+	shallowExpr := rootExpr
+	for range 2 {
+		shallowExpr = shallowExpr.(*ast.FuncCallExpr).Args[1]
+	}
+	key, ok := memo.buildKey(shallowExpr)
+	require.True(t, ok)
+	require.NotEmpty(t, key)
+}
+
+func TestInsertOnDuplicateUpdateExpressionReuseSetVarHint(t *testing.T) {
+	testCases := []struct {
+		name                string
+		sessionReuseEnabled bool
+		hintValue           string
+		expectedEnabled     bool
+	}{
+		{
+			name:                "disable_by_hint",
+			sessionReuseEnabled: true,
+			hintValue:           "off",
+			expectedEnabled:     false,
+		},
+		{
+			name:                "enable_by_hint",
+			sessionReuseEnabled: false,
+			hintValue:           "on",
+			expectedEnabled:     true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := coretestsdk.MockContext()
+			defer func() {
+				domain.GetDomain(ctx).StatsHandle().Close()
+			}()
+			ctx.GetSessionVars().CurrentDB = "test"
+			err := ctx.GetSessionVars().SetSystemVar(vardef.TiDBEnableOnDuplicateExpressionReuse, variable.BoolToOnOff(tc.sessionReuseEnabled))
+			require.NoError(t, err)
+
+			insertSQL := strings.Replace(
+				benchmarkOnDuplicateUpdateInsertSQL(),
+				"insert into",
+				fmt.Sprintf("insert /*+ SET_VAR(%s=%s) */ into", vardef.TiDBEnableOnDuplicateExpressionReuse, tc.hintValue),
+				1,
+			)
+			insertPlan := buildInsertPlanWithSetVarHint(t, ctx, benchmarkOnDuplicateUpdateTableInfo(), insertSQL)
+			require.Equal(t, tc.expectedEnabled, insertPlan.OnDuplicateExpressionReuseEnabled)
+			require.Equal(t, tc.sessionReuseEnabled, ctx.GetSessionVars().EnableOnDuplicateExprReuse)
+		})
+	}
+}
+
+func buildInsertPlanWithSetVarHint(t *testing.T, ctx *mock.Context, tableInfo *model.TableInfo, insertSQL string) *physicalop.Insert {
+	is := infoschema.MockInfoSchema([]*model.TableInfo{tableInfo})
+	stmt, err := parser.New().ParseOneStmt(insertSQL, "", "")
+	require.NoError(t, err)
+	nodeW := resolve.NewNodeW(stmt)
+	err = Preprocess(context.Background(), ctx, nodeW, WithPreprocessorReturn(&PreprocessorReturn{InfoSchema: is}))
+	require.NoError(t, err)
+
+	restoreSetVarHint := applySetVarHintForTest(t, ctx, stmt)
+	defer restoreSetVarHint()
+
+	plan, err := BuildLogicalPlanForTest(context.Background(), ctx, nodeW, is)
+	require.NoError(t, err)
+	insertPlan, ok := plan.(*physicalop.Insert)
+	require.True(t, ok)
+	return insertPlan
+}
+
+func applySetVarHintForTest(t *testing.T, ctx *mock.Context, stmt ast.StmtNode) func() {
+	tableHints := hint.ExtractTableHintsFromStmtNode(stmt, ctx.GetSessionVars().StmtCtx)
+	stmtHints, _, warns := hint.ParseStmtHints(tableHints, func(varName, hintName string) (bool, error) {
+		sysVar := variable.GetSysVar(varName)
+		if sysVar == nil {
+			return false, errors.Errorf("unknown SET_VAR hint %s in %s", varName, hintName)
+		}
+		if !sysVar.IsHintUpdatableVerified {
+			return true, errors.Errorf("SET_VAR hint %s is not verified as hint-updatable", varName)
+		}
+		return true, nil
+	}, nil, ctx.GetSessionVars().CurrentDB, byte(kv.ReplicaReadFollower))
+	require.Empty(t, warns)
+	require.Len(t, stmtHints.SetVars, 1)
+	require.Contains(t, stmtHints.SetVars, vardef.TiDBEnableOnDuplicateExpressionReuse)
+	ctx.GetSessionVars().StmtCtx.StmtHints = stmtHints
+
+	oldValues := make(map[string]string, len(stmtHints.SetVars))
+	for name, val := range stmtHints.SetVars {
+		oldVal, err := ctx.GetSessionVars().SetSystemVarWithOldStateAsRet(name, val)
+		require.NoError(t, err)
+		oldValues[name] = oldVal
+	}
+
+	return func() {
+		for name, oldVal := range oldValues {
+			require.NoError(t, ctx.GetSessionVars().SetSystemVar(name, oldVal))
+		}
+	}
+}
+
+func mockBenchmarkOnDuplicateUpdateTableInfo(name string, colTypes []byte) *model.TableInfo {
+	columns := make([]*model.ColumnInfo, 0, len(colTypes))
+	for i, tp := range colTypes {
+		colName := fmt.Sprintf("c%d", i+1)
+		colInfo := &model.ColumnInfo{
+			ID:        int64(i + 1),
+			Name:      ast.NewCIStr(colName),
+			Offset:    i,
+			FieldType: benchmarkOnDuplicateUpdateFieldType(tp),
+			State:     model.StatePublic,
+		}
+		if i == 0 {
+			colInfo.SetFlag(mysql.PriKeyFlag | mysql.NotNullFlag)
+		}
+		columns = append(columns, colInfo)
+	}
+	return &model.TableInfo{
+		ID:         1,
+		Name:       ast.NewCIStr(name),
+		Columns:    columns,
+		PKIsHandle: true,
+		State:      model.StatePublic,
+	}
+}
+
+func benchmarkOnDuplicateUpdateFieldType(tp byte) types.FieldType {
+	fieldType := types.NewFieldType(tp)
+	switch tp {
+	case mysql.TypeVarchar:
+		ch, coll := types.DefaultCharsetForType(tp)
+		fieldType.SetCharset(ch)
+		fieldType.SetCollate(coll)
+	case mysql.TypeNewDecimal:
+		fieldType.SetFlen(19)
+		fieldType.SetDecimal(6)
+	}
+	return *fieldType
+}
+
+func benchmarkOnDuplicateUpdateTableInfo() *model.TableInfo {
+	return mockBenchmarkOnDuplicateUpdateTableInfo("t_on_duplicate_update_complex", []byte{
+		mysql.TypeLonglong,
+		mysql.TypeVarchar,
+		mysql.TypeVarchar,
+		mysql.TypeVarchar,
+		mysql.TypeLong,
+		mysql.TypeLong,
+		mysql.TypeVarchar,
+		mysql.TypeVarchar,
+		mysql.TypeVarchar,
+		mysql.TypeVarchar,
+		mysql.TypeVarchar,
+		mysql.TypeDatetime,
+		mysql.TypeVarchar,
+		mysql.TypeNewDecimal,
+		mysql.TypeNewDecimal,
+		mysql.TypeNewDecimal,
+		mysql.TypeNewDecimal,
+		mysql.TypeNewDecimal,
+		mysql.TypeDatetime,
+		mysql.TypeLonglong,
+		mysql.TypeDatetime,
+		mysql.TypeLonglong,
+		mysql.TypeLong,
+		mysql.TypeVarchar,
+		mysql.TypeVarchar,
+		mysql.TypeVarchar,
+		mysql.TypeNewDecimal,
+		mysql.TypeTiny,
+		mysql.TypeVarchar,
+		mysql.TypeNewDecimal,
+		mysql.TypeVarchar,
+		mysql.TypeVarchar,
+		mysql.TypeDatetime,
+		mysql.TypeLong,
+		mysql.TypeVarchar,
+		mysql.TypeDatetime,
+		mysql.TypeLong,
+		mysql.TypeNewDecimal,
+		mysql.TypeNewDecimal,
+		mysql.TypeNewDecimal,
+		mysql.TypeNewDecimal,
+		mysql.TypeNewDecimal,
+		mysql.TypeNewDecimal,
+		mysql.TypeLong,
+		mysql.TypeDate,
+	})
+}
+
+func benchmarkOnDuplicateUpdateInsertSQL() string {
+	values := []string{
+		"1",
+		"'v2'",
+		"'v3'",
+		"'v4'",
+		"1",
+		"2",
+		"'v7'",
+		"'v8'",
+		"'v9'",
+		"'v10'",
+		"'v11'",
+		"'2026-06-01 00:00:00'",
+		"'v13'",
+		"1.23",
+		"2.34",
+		"3.45",
+		"4.56",
+		"5.67",
+		"'2026-06-02 00:00:00'",
+		"1",
+		"'2026-06-02 00:00:01'",
+		"2",
+		"2",
+		"'v24'",
+		"'v25'",
+		"'v26'",
+		"100.00",
+		"0",
+		"'v29'",
+		"1.50",
+		"'v31'",
+		"'v32'",
+		"'2026-06-02 00:00:02'",
+		"123",
+		"'v35'",
+		"'2026-06-02 00:00:03'",
+		"1",
+		"0.05",
+		"0.06",
+		"0.07",
+		"0.08",
+		"0.09",
+		"0.10",
+		"0",
+		"'2026-06-02'",
+	}
+
+	tail := strings.TrimSpace(`
+ON DUPLICATE KEY UPDATE
+c3 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c3), c3),
+c9 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c9), c9),
+c4 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c4), c4),
+c5 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c5), c5),
+c6 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c6), c6),
+c7 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c7), c7),
+c8 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c8), c8),
+c10 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c10), c10),
+c14 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c14), c14),
+c15 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c15), c15),
+c16 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c16), c16),
+c39 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c39), c39),
+c38 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c38) != 1, values(c38), c38),
+c17 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c17), c17),
+c40 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c40), c40),
+c41 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c41), c41),
+c42 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c42), c42),
+c43 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c43), c43),
+c18 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c18), c18),
+c19 = IF((values(c19) is not null and c20 = 0) or values(c23) = 3, values(c19), c19),
+c23 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c23), c23),
+c24 = IF(c24 is null or c24 = '', values(c24), c24),
+c25 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c25), c25),
+c26 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c26), c26),
+c27 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c27), c27),
+c28 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c28), c28),
+c29= IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c29), c29),
+c30 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c30), c30),
+c31 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c31), c31),
+c32 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c32), c32),
+c33 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c33), c33),
+c34 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c34), c34),
+c35 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c35), c35),
+c36= IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c36), c36),
+c20= IF((values(c20) is not null and c20 = 0) or values(c23) = 3, values(c20), c20),
+c22 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c22),c22),
+c21 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, values(c21), c21),
+c45 = IF(values(c21) is not null and (c21 <= values(c21) or c21 = '2100-01-01 00:00:00') and values(c23) != 1, DATE(values(c36)), c45)
+`)
+
+	return "insert into t_on_duplicate_update_complex values (" + strings.Join(values, ", ") + ") " + tail
+}
+
+func benchmarkOnDuplicateUpdateValuesOnlyTableInfo() *model.TableInfo {
+	return mockBenchmarkOnDuplicateUpdateTableInfo("t_on_duplicate_update_values_only", []byte{
+		mysql.TypeLonglong,
+		mysql.TypeVarchar,
+		mysql.TypeVarchar,
+		mysql.TypeVarchar,
+		mysql.TypeNewDecimal,
+		mysql.TypeNewDecimal,
+		mysql.TypeLong,
+		mysql.TypeDatetime,
+	})
+}
+
+func benchmarkOnDuplicateUpdateValuesOnlyInsertSQL() string {
+	return strings.TrimSpace(`
+insert into t_on_duplicate_update_values_only values (
+	1,
+	'2026-06-01',
+	'v3',
+	'v4',
+	1.23,
+	2.34,
+	1,
+	'2026-06-01 00:00:00'
+) on duplicate key update
+  c2 = values(c2),
+  c3 = values(c3),
+  c4 = values(c4),
+  c5 = values(c5),
+  c6 = values(c6),
+  c7 = values(c7),
+  c8 = values(c8)
+`)
+}
+
+func runInsertOnDuplicateUpdateCompileBenchmark(b *testing.B, tableInfo *model.TableInfo, insertSQL string) {
+	run := func(b *testing.B, enableOnDuplicateExpressionReuse bool) {
+		ctx := coretestsdk.MockContext()
+		ctx.GetSessionVars().CurrentDB = "test"
+		ctx.GetSessionVars().EnableOnDuplicateExprReuse = enableOnDuplicateExpressionReuse
+
+		is := infoschema.MockInfoSchema([]*model.TableInfo{tableInfo})
+
+		stmt, err := parser.New().ParseOneStmt(insertSQL, "", "")
+		require.NoError(b, err)
+		nodeW := resolve.NewNodeW(stmt)
+		ret := &PreprocessorReturn{InfoSchema: is}
+		err = Preprocess(context.Background(), ctx, nodeW, WithPreprocessorReturn(ret))
+		require.NoError(b, err)
+
+		builder := NewPlanBuilder()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			builder, _ = builder.ResetForReuse().Init(ctx.GetPlanCtx(), ret.InfoSchema, hint.NewQBHintHandler(nil))
+			_, err := builder.Build(context.Background(), nodeW)
+			require.NoError(b, err)
+		}
+		b.ReportAllocs()
+	}
+
+	b.Run("reuse_off", func(b *testing.B) {
+		run(b, false)
+	})
+	b.Run("reuse_on", func(b *testing.B) {
+		run(b, true)
+	})
+}
+
+func BenchmarkInsertOnDuplicateUpdateCompile(b *testing.B) {
+	runInsertOnDuplicateUpdateCompileBenchmark(b, benchmarkOnDuplicateUpdateTableInfo(), benchmarkOnDuplicateUpdateInsertSQL())
+}
+
+func BenchmarkInsertOnDuplicateUpdateCompileValuesOnly(b *testing.B) {
+	runInsertOnDuplicateUpdateCompileBenchmark(b, benchmarkOnDuplicateUpdateValuesOnlyTableInfo(), benchmarkOnDuplicateUpdateValuesOnlyInsertSQL())
 }
 
 func TestDeepClone(t *testing.T) {
@@ -835,30 +1774,27 @@ func TestAnalyzeBucketAndTopNDefaultsFromGlobalVars(t *testing.T) {
 
 	vardef.AnalyzeDefaultNumBuckets.Store(512)
 	vardef.AnalyzeDefaultNumTopN.Store(150)
+	settings := loadAnalyzeSettings()
 
-	optMap, resetOpts, err := handleAnalyzeOptions(nil)
-	require.NoError(t, err)
-	require.Empty(t, optMap)
-	require.Empty(t, resetOpts)
+	// A later change must not affect a statement that already read its defaults.
+	vardef.AnalyzeDefaultNumTopN.Store(100)
+	hist := settings.resolve(nil).Histogram
+	require.Equal(t, uint64(512), hist.NumBuckets)
+	require.Equal(t, uint64(150), hist.NumTopN)
+	require.True(t, hist.AllowBucketReduction)
+	require.True(t, hist.AllowTopNPruning)
 
-	filledMap := fillAnalyzeOptions(mergeAnalyzeOptions(optMap, resetOpts, nil))
-	require.Equal(t, uint64(512), filledMap[ast.AnalyzeOptNumBuckets])
-	require.Equal(t, uint64(150), filledMap[ast.AnalyzeOptNumTopN])
+	hist = settings.resolve(map[ast.AnalyzeOptionType]uint64{
+		ast.AnalyzeOptNumBuckets: 1024,
+		ast.AnalyzeOptNumTopN:    150,
+	}).Histogram
+	require.Equal(t, uint64(1024), hist.NumBuckets)
+	require.False(t, hist.AllowBucketReduction)
+	require.True(t, hist.AllowTopNPruning)
 
-	testDefaults := AnalyzeOptionDefault()
-	require.Equal(t, uint64(512), testDefaults[ast.AnalyzeOptNumBuckets])
-	require.Equal(t, uint64(150), testDefaults[ast.AnalyzeOptNumTopN])
-
-	optMap, resetOpts, err = handleAnalyzeOptions([]ast.AnalyzeOpt{
-		{
-			Type:  ast.AnalyzeOptNumBuckets,
-			Value: ast.NewValueExpr(1024, "", ""),
-		},
-	})
-	require.NoError(t, err)
-	filledMap = fillAnalyzeOptions(mergeAnalyzeOptions(optMap, resetOpts, nil))
-	require.Equal(t, uint64(1024), filledMap[ast.AnalyzeOptNumBuckets])
-	require.Equal(t, uint64(150), filledMap[ast.AnalyzeOptNumTopN])
+	hist = settings.resolve(map[ast.AnalyzeOptionType]uint64{ast.AnalyzeOptNumTopN: 0}).Histogram
+	require.Zero(t, hist.NumTopN)
+	require.False(t, hist.AllowTopNPruning)
 }
 
 func TestGetFullAnalyzeColumnsInfo(t *testing.T) {
@@ -898,7 +1834,7 @@ func TestGetFullAnalyzeColumnsInfo(t *testing.T) {
 	}
 
 	// Test case 1: AllColumns.
-	cols, _, err := pb.getFullAnalyzeColumnsInfo(tblNameW, ast.AllColumns, nil, nil, nil, false, false)
+	cols, _, err := pb.getFullAnalyzeColumnsInfo(tblNameW, ast.AllColumns, ast.AllColumns, nil, nil, nil, false, false)
 	require.NoError(t, err)
 	require.Equal(t, columns, cols)
 
@@ -910,7 +1846,7 @@ func TestGetFullAnalyzeColumnsInfo(t *testing.T) {
 	// Test case 3: ColumnList.
 	specifiedCols := []*model.ColumnInfo{columns[0], columns[2]}
 	mustAnalyzedCols.data[3] = struct{}{}
-	cols, _, err = pb.getFullAnalyzeColumnsInfo(tblNameW, ast.ColumnList, specifiedCols, nil, mustAnalyzedCols, false, false)
+	cols, _, err = pb.getFullAnalyzeColumnsInfo(tblNameW, ast.ColumnList, ast.AllColumns, specifiedCols, nil, mustAnalyzedCols, false, false)
 	require.NoError(t, err)
 	require.Equal(t, specifiedCols, cols)
 }
@@ -1305,6 +2241,7 @@ func TestProcessNextGenS3Path(t *testing.T) {
 		"s3://bucket?external_id=abc&access-key=ak&secret-access-key=sk",
 		"s3://bucket?external-id=aaa&external_id=abc&access-key=ak&secret-access-key=sk",
 		"oss://bucket?External-id=abc&role-arn=arn",
+		"tos://bucket?External-id=abc&role-arn=arn",
 		"oSS://bucket?External-id=abc&access-key=ak&secret-access-key=sk",
 	} {
 		u, err := url.Parse(str)
@@ -1320,13 +2257,28 @@ func TestProcessNextGenS3Path(t *testing.T) {
 		"s3://bucket?external-id=aaa&external_id=aaa&access-key=ak&secret-access-key=sk",
 		"s3://bucket?access-key=ak&secret-access-key=sk",
 		"s3://bucket?access_key=ak&secret_access_key=sk",
+		"s3://bucket?provider=tos-sdk&role-arn=arn",
 		"oss://bucket?role-arn=arn",
 		"oss://bucket?role_arn=arn",
+		"tos://bucket?access-key=ak&secret-access-key=sk",
+		"tos://bucket?external-id=aaa&access-key=ak&secret-access-key=sk",
 	} {
 		u, err := url.Parse(str)
 		require.NoError(t, err)
 		err = checkNextGenS3PathWithSem(u)
 		require.NoError(t, err)
+	}
+
+	for _, str := range []string{
+		"tos://bucket?role-arn=arn",
+		"tos://bucket?role_arn=arn",
+		"TOS://bucket?role-arn=arn&access-key=ak&secret-access-key=sk",
+	} {
+		u, err := url.Parse(str)
+		require.NoError(t, err)
+		err = checkNextGenS3PathWithSem(u)
+		require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem)
+		require.ErrorContains(t, err, "IMPORT INTO from TOS with role ARN")
 	}
 
 	for _, str := range []string{
@@ -1336,7 +2288,9 @@ func TestProcessNextGenS3Path(t *testing.T) {
 		"s3://bucket?secret-access-key=sk",
 		"s3://bucket?profile=dev",
 		"oss://bucket",
+		"tos://bucket",
 		"oss://bucket?role-arn=",
+		"tos://bucket?role-arn=",
 	} {
 		u, err := url.Parse(str)
 		require.NoError(t, err)
@@ -1354,6 +2308,7 @@ func TestProcessNextGenS3Path(t *testing.T) {
 		"s3://bucket?external_id=abc&access-key=ak&secret-access-key=sk",
 		"s3://bucket?external-id=aaa&external_id=abc&access-key=ak&secret-access-key=sk",
 		"oss://bucket?External-id=abc&role-arn=arn",
+		"tos://bucket?External-id=abc&access-key=ak&secret-access-key=sk",
 	} {
 		u, err := url.Parse(str)
 		require.NoError(t, err)
@@ -1361,11 +2316,19 @@ func TestProcessNextGenS3Path(t *testing.T) {
 		require.NoError(t, checkNextGenS3PathWithSem(u))
 	}
 
+	u, err := url.Parse("tos://bucket?External-id=abc&role-arn=arn")
+	require.NoError(t, err)
+	require.NoError(t, checkStarterS3Path(u))
+	err = checkNextGenS3PathWithSem(u)
+	require.ErrorIs(t, err, plannererrors.ErrNotSupportedWithSem)
+	require.ErrorContains(t, err, "IMPORT INTO from TOS with role ARN")
+
 	for _, str := range []string{
 		"s3://bucket?access-key=ak&secret-access-key=sk",
 		"s3://bucket?external-id=&access-key=ak&secret-access-key=sk",
 		"s3://bucket?external-id=abc&external_id=&access-key=ak&secret-access-key=sk",
 		"oss://bucket?role-arn=arn",
+		"tos://bucket?role-arn=arn",
 	} {
 		u, err := url.Parse(str)
 		require.NoError(t, err)
@@ -1373,7 +2336,7 @@ func TestProcessNextGenS3Path(t *testing.T) {
 		require.ErrorContains(t, err, "external ID is required for Starter deployments")
 	}
 
-	u, err := url.Parse("s3://bucket?external-id=allowed")
+	u, err = url.Parse("s3://bucket?external-id=allowed")
 	require.NoError(t, err)
 	require.NoError(t, checkStarterS3Path(u))
 	err = checkNextGenS3PathWithSem(u)
@@ -1533,4 +2496,41 @@ func TestIndexLookUpReaderTryLookUpPushDown(t *testing.T) {
 	clonedForCache, ok = reader.CloneForPlanCache(ctx)
 	require.True(t, ok)
 	check(clonedForCache)
+}
+
+func TestStmtMayHaveSchemaReadOnlyTarget(t *testing.T) {
+	// A prepared statement skips the per-execution database read-only check
+	// only when this returns false, so it must hold for every statement that
+	// writes or locks, wherever the write or the lock is nested.
+	cases := []struct {
+		sql  string
+		want bool
+	}{
+		{"select a from t where a = ?", false},
+		{"select a from t where a in (select b from s) union select 1", false},
+		{"with c as (select a from t) select * from c join s on c.a = s.b", false},
+		{"select a from t for update", true},
+		{"select a from t lock in share mode", true},
+		{"select a from t where a in (select b from s for update)", true},
+		{"with c as (select a from t for update) select * from c", true},
+		{"insert into t values (?)", true},
+		{"insert into t select b from s", true},
+		{"replace into t values (?)", true},
+		{"update t set a = ? where a = ?", true},
+		{"delete from t where a = ?", true},
+		{"delete t from t join s on t.a = s.b", true},
+		{"explain analyze insert into t values (1)", true},
+		{"create table t1 (a int)", true},
+		{"alter table t add column b int", true},
+		{"truncate table t", true},
+		{"drop table t", true},
+		{"alter database d read only = 0", true},
+		{"load data infile 'x' into table t", true},
+	}
+	p := parser.New()
+	for _, tc := range cases {
+		stmt, err := p.ParseOneStmt(tc.sql, "", "")
+		require.NoError(t, err, tc.sql)
+		require.Equal(t, tc.want, stmtMayHaveSchemaReadOnlyTarget(stmt), tc.sql)
+	}
 }

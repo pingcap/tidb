@@ -112,7 +112,7 @@ const (
 )
 
 var (
-	supportedStorageTypes = []string{"file", "local", "s3", "oss", "noop", "gcs", "gs", "azure", "azblob"}
+	supportedStorageTypes = []string{"file", "local", "s3", "oss", "tos", "noop", "gcs", "gs", "azure", "azblob"}
 
 	defaultFilter = []string{
 		"*.*",
@@ -1544,6 +1544,9 @@ func NewConfig() *Config {
 			PrecheckConflictBeforeImport: false,
 			Threshold:                    -1,
 			MaxRecordRows:                -1,
+		},
+		Security: Security{
+			RedactInfoLog: true,
 		},
 	}
 }

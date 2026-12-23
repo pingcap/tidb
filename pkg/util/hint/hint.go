@@ -107,6 +107,10 @@ const (
 	HintTiKV = "tikv"
 	// HintIndexMerge is a hint to enforce using some indexes at the same time.
 	HintIndexMerge = "use_index_merge"
+	// HintSkipScan forces skip index scan on an eligible index.
+	HintSkipScan = "skip_scan"
+	// HintNoSkipScan disables skip index scan for a statement, table, or index.
+	HintNoSkipScan = "no_skip_scan"
 	// HintTimeRange is a hint to specify the time range for metrics summary tables
 	HintTimeRange = "time_range"
 	// HintIgnorePlanCache is a hint to enforce ignoring plan cache
@@ -115,6 +119,8 @@ const (
 	HintUsePlanCache = "use_plan_cache"
 	// HintLimitToCop is a hint enforce pushing limit or topn to coprocessor.
 	HintLimitToCop = "limit_to_cop"
+	// HintTiFlashLMFilter is a hint to enforce TiFlash late materialization filter columns.
+	HintTiFlashLMFilter = "tiflash_lm_filter"
 	// HintMerge is a hint which can switch turning inline for the CTE.
 	HintMerge = "merge"
 	// HintSemiJoinRewrite is a hint to force we rewrite the semi join operator as much as possible.
@@ -615,8 +621,11 @@ type PlanHints struct {
 	ShuffleJoin           []HintedTable    // shuffle_join
 	IndexHintList         []HintedIndex    // use_index, ignore_index
 	IndexMergeHintList    []HintedIndex    // use_index_merge
+	SkipScan              []HintedIndex    // skip_scan
+	NoSkipScan            []HintedIndex    // no_skip_scan
 	TiFlashTables         []HintedTable    // isolation_read_engines(xx=tiflash)
 	TiKVTables            []HintedTable    // isolation_read_engines(xx=tikv)
+	TiFlashLMFilters      []HintedColumn   // tiflash_lm_filter
 	LeadingJoinOrder      []HintedTable    // leading
 	LeadingList           *ast.LeadingList // leading recursive
 	HJBuild               []HintedTable    // hash_join_build
@@ -624,6 +633,7 @@ type PlanHints struct {
 	NoIndexLookUpPushDown []HintedTable    // no_index_lookup_pushdown
 
 	// Hints belows are not associated with any particular table.
+	DisableSkipScan   bool // no_skip_scan()
 	PreferAggType     uint // hash_agg, merge_agg, agg_to_cop and so on
 	PreferAggToCop    bool
 	PreferLimitToCop  bool // limit_to_cop
@@ -661,6 +671,36 @@ type HintedIndex struct {
 	// If an HintedIndex is not Matched after building
 	// a Select statement, we will generate a warning for it.
 	Matched bool
+}
+
+// HintedColumn indicates which columns this hint should take effect on.
+type HintedColumn struct {
+	DBName       ast.CIStr
+	TblName      ast.CIStr
+	SelectOffset int
+	Columns      []ast.CIStr
+	Matched      bool
+}
+
+// Match checks whether the hint is matched with the given table alias.
+func (hint *HintedColumn) Match(other *HintedTable) bool {
+	return hint.SelectOffset == other.SelectOffset &&
+		hint.TblName.L == other.TblName.L &&
+		(hint.DBName.L == other.DBName.L ||
+			hint.DBName.L == "*" || other.DBName.L == "*")
+}
+
+// ColumnString formats the HintedColumn as DBName.tableName[, columnNames].
+func (hint *HintedColumn) ColumnString() string {
+	columnList := make([]string, len(hint.Columns))
+	for i := range hint.Columns {
+		columnList[i] = hint.Columns[i].L
+	}
+	columnListString := strings.Join(columnList, ", ")
+	if columnListString != "" {
+		columnListString = fmt.Sprintf(", %s", columnListString)
+	}
+	return fmt.Sprintf("%s.%s%s", hint.DBName, hint.TblName, columnListString)
 }
 
 // Match checks whether the hint is matched with the given dbName and tblName.
@@ -840,10 +880,12 @@ func ParsePlanHints(hints []*ast.TableOptimizerHint,
 		noIndexJoinTables, noIndexHashJoinTables, noIndexMergeJoinTables                []HintedTable
 		noHashJoinTables, noMergeJoinTables, noIndexLookUpPushDownTables                []HintedTable
 		shuffleJoinTables                                                               []HintedTable
-		indexHintList, indexMergeHintList                                               []HintedIndex
+		indexHintList, indexMergeHintList, skipScanHintList, noSkipScanHintList         []HintedIndex
 		tiflashTables, tikvTables                                                       []HintedTable
+		tiflashLMFilters                                                                []HintedColumn
 		preferAggType                                                                   uint
 		preferAggToCop                                                                  bool
+		disableSkipScan                                                                 bool
 		timeRangeHint                                                                   ast.HintTimeRange
 		preferLimitToCop                                                                bool
 		cteMerge                                                                        bool
@@ -858,7 +900,7 @@ func ParsePlanHints(hints []*ast.TableOptimizerHint,
 		switch hint.HintName.L {
 		case TiDBMergeJoin, HintSMJ, TiDBIndexNestedLoopJoin, HintINLJ, HintINLHJ, HintINLMJ,
 			HintNoHashJoin, HintNoMergeJoin, TiDBHashJoin, HintHJ, HintUseIndex, HintIgnoreIndex,
-			HintForceIndex, HintOrderIndex, HintNoOrderIndex, HintIndexLookUpPushDown, HintIndexMerge, HintLeading:
+			HintForceIndex, HintOrderIndex, HintNoOrderIndex, HintIndexLookUpPushDown, HintIndexMerge, HintSkipScan, HintTiFlashLMFilter, HintLeading:
 			if len(hint.Tables) == 0 {
 				var sb strings.Builder
 				ctx := format.NewRestoreCtx(0, &sb)
@@ -922,7 +964,8 @@ func ParsePlanHints(hints []*ast.TableOptimizerHint,
 			}
 			dbName := hint.Tables[0].DBName
 			if dbName.L == "" {
-				dbName = ast.NewCIStr(currentDB)
+				dbName = hintProcessor.resolveHintDBName(hintProcessor.GetHintOffset(getHintTableQBName(hint), currentLevel),
+					hint.Tables[0].TableName, currentDB)
 			}
 			noIndexLookUpPushDownTables = append(noIndexLookUpPushDownTables, HintedTable{
 				DBName:  dbName,
@@ -931,7 +974,8 @@ func ParsePlanHints(hints []*ast.TableOptimizerHint,
 		case HintUseIndex, HintIgnoreIndex, HintForceIndex, HintOrderIndex, HintNoOrderIndex, HintIndexLookUpPushDown:
 			dbName := hint.Tables[0].DBName
 			if dbName.L == "" {
-				dbName = ast.NewCIStr(currentDB)
+				dbName = hintProcessor.resolveHintDBName(hintProcessor.GetHintOffset(getHintTableQBName(hint), currentLevel),
+					hint.Tables[0].TableName, currentDB)
 			}
 			var hintType ast.IndexHintType
 			var pushDownLookUp bool
@@ -965,6 +1009,25 @@ func ParsePlanHints(hints []*ast.TableOptimizerHint,
 				},
 				PushDownLookUp: pushDownLookUp,
 			})
+		case HintTiFlashLMFilter:
+			// TableOptimizerHint reuses Indexes to store the identifier list after the table name.
+			// For TIFLASH_LM_FILTER, these identifiers are column names instead of index names.
+			columns := hint.Indexes
+			if len(columns) == 0 {
+				warnHandler.SetHintWarning("The TIFLASH_LM_FILTER hint is not used correctly, please specify at least one column name.")
+				continue
+			}
+			dbName := hint.Tables[0].DBName
+			if dbName.L == "" {
+				dbName = hintProcessor.resolveHintDBName(hintProcessor.GetHintOffset(getHintTableQBName(hint), currentLevel),
+					hint.Tables[0].TableName, currentDB)
+			}
+			tiflashLMFilters = append(tiflashLMFilters, HintedColumn{
+				DBName:       dbName,
+				TblName:      hint.Tables[0].TableName,
+				SelectOffset: hintProcessor.GetHintOffset(getHintTableQBName(hint), currentLevel),
+				Columns:      columns,
+			})
 		case HintReadFromStorage:
 			switch hint.HintData.(ast.CIStr).L {
 			case HintTiFlash:
@@ -975,7 +1038,8 @@ func ParsePlanHints(hints []*ast.TableOptimizerHint,
 		case HintIndexMerge:
 			dbName := hint.Tables[0].DBName
 			if dbName.L == "" {
-				dbName = ast.NewCIStr(currentDB)
+				dbName = hintProcessor.resolveHintDBName(hintProcessor.GetHintOffset(getHintTableQBName(hint), currentLevel),
+					hint.Tables[0].TableName, currentDB)
 			}
 			indexMergeHintList = append(indexMergeHintList, HintedIndex{
 				DBName:     dbName,
@@ -987,6 +1051,31 @@ func ParsePlanHints(hints []*ast.TableOptimizerHint,
 					HintScope:  ast.HintForScan,
 				},
 			})
+		case HintSkipScan, HintNoSkipScan:
+			if len(hint.Tables) == 0 {
+				disableSkipScan = true
+				continue
+			}
+			dbName := hint.Tables[0].DBName
+			if dbName.L == "" {
+				dbName = hintProcessor.resolveHintDBName(hintProcessor.GetHintOffset(getHintTableQBName(hint), currentLevel),
+					hint.Tables[0].TableName, currentDB)
+			}
+			hintedIndex := HintedIndex{
+				DBName:     dbName,
+				TblName:    hint.Tables[0].TableName,
+				Partitions: hint.Tables[0].PartitionList,
+				IndexHint: &ast.IndexHint{
+					IndexNames: hint.Indexes,
+					HintType:   ast.HintUse,
+					HintScope:  ast.HintForScan,
+				},
+			}
+			if hint.HintName.L == HintSkipScan {
+				skipScanHintList = append(skipScanHintList, hintedIndex)
+			} else {
+				noSkipScanHintList = append(noSkipScanHintList, hintedIndex)
+			}
 		case HintTimeRange:
 			timeRangeHint = hint.HintData.(ast.HintTimeRange)
 		case HintLimitToCop:
@@ -1035,7 +1124,7 @@ func ParsePlanHints(hints []*ast.TableOptimizerHint,
 			warnHandler.SetHintWarning("We can only use the straight_join hint, when we use the leading hint and straight_join hint at the same time, all leading hints will be invalid")
 		}
 	}
-	return &PlanHints{
+	planHints := &PlanHints{
 		SortMergeJoin:         sortMergeTables,
 		BroadcastJoin:         bcTables,
 		ShuffleJoin:           shuffleJoinTables,
@@ -1047,9 +1136,13 @@ func ParsePlanHints(hints []*ast.TableOptimizerHint,
 		IndexHintList:         indexHintList,
 		TiFlashTables:         tiflashTables,
 		TiKVTables:            tikvTables,
+		TiFlashLMFilters:      tiflashLMFilters,
 		PreferAggToCop:        preferAggToCop,
 		PreferAggType:         preferAggType,
 		IndexMergeHintList:    indexMergeHintList,
+		SkipScan:              skipScanHintList,
+		NoSkipScan:            noSkipScanHintList,
+		DisableSkipScan:       disableSkipScan,
 		TimeRangeHint:         timeRangeHint,
 		PreferLimitToCop:      preferLimitToCop,
 		CTEMerge:              cteMerge,
@@ -1059,7 +1152,125 @@ func ParsePlanHints(hints []*ast.TableOptimizerHint,
 		HJProbe:               hjProbeTables,
 		NoIndexLookUpPushDown: noIndexLookUpPushDownTables,
 		StraightJoinOrder:     straightJoinHint,
-	}, subQueryHintFlags, nil
+	}
+	skipScanHintsConflict(planHints, warnHandler)
+	return planHints, subQueryHintFlags, nil
+}
+
+func skipScanHintsMatchTable(a, b HintedIndex) bool {
+	return a.TblName.L == b.TblName.L && (a.DBName.L == b.DBName.L || a.DBName.L == "*" || b.DBName.L == "*")
+}
+
+// skipScanHintsConflict resolves conflicting Skip Scan and index selection hints.
+// A conflict among Skip Scan directives discards both hint lists for the query
+// block, including entries unrelated to the conflict. Conflicting directives
+// are a user input error, so we avoid resolving them one table or index at a time.
+// A statement-wide NO_SKIP_SCAN() continues to disable Skip Scan.
+// Conflicts with index selection hints discard only the participating hints.
+func skipScanHintsConflict(hints *PlanHints, warnHandler hintWarnHandler) {
+	if hasConflictingSkipScanDirectives(hints.SkipScan, hints.NoSkipScan, hints.DisableSkipScan, warnHandler) {
+		hints.SkipScan, hints.NoSkipScan = nil, nil
+		return
+	}
+	if len(hints.SkipScan) == 0 || len(hints.IndexHintList) == 0 {
+		return
+	}
+
+	ignoredIndexes := make(map[int]struct{})
+	remainingSkipScans := hints.SkipScan[:0]
+	for _, skip := range hints.SkipScan {
+		if len(skip.Partitions) > 0 || len(skip.IndexHint.IndexNames) != 1 {
+			remainingSkipScans = append(remainingSkipScans, skip)
+			continue
+		}
+		target := skip.IndexHint.IndexNames[0].L
+		var allowlist, conflicts []int
+		allowsTarget := false
+		for i, indexHint := range hints.IndexHintList {
+			if !skipScanHintsMatchTable(skip, indexHint) || indexHint.ShouldPushDownIndexLookUp() {
+				continue
+			}
+			names := indexHint.IndexHint.IndexNames
+			matchesTarget := false
+			for _, name := range names {
+				if name.L == target {
+					matchesTarget = true
+					break
+				}
+			}
+			switch indexHint.IndexHint.HintType {
+			case ast.HintUse, ast.HintForce:
+				allowlist = append(allowlist, i)
+				allowsTarget = allowsTarget || matchesTarget || (len(names) == 0 && target == "primary")
+			case ast.HintIgnore:
+				if matchesTarget {
+					conflicts = append(conflicts, i)
+				}
+			}
+		}
+		if !allowsTarget {
+			conflicts = append(conflicts, allowlist...)
+		}
+		if len(conflicts) == 0 {
+			remainingSkipScans = append(remainingSkipScans, skip)
+			continue
+		}
+		conflictingHints := make([]string, 0, len(conflicts))
+		for _, i := range conflicts {
+			indexHint := hints.IndexHintList[i]
+			conflictingHints = append(conflictingHints, fmt.Sprintf("%s(%s)", indexHint.HintTypeString(), indexHint.IndexString()))
+			ignoredIndexes[i] = struct{}{}
+		}
+		warnHandler.SetHintWarning(fmt.Sprintf("skip_scan(%s) conflicts with %s. The conflicting hints are ignored.",
+			skip.IndexString(), strings.Join(conflictingHints, ", ")))
+	}
+	clear(hints.SkipScan[len(remainingSkipScans):])
+	hints.SkipScan = remainingSkipScans
+
+	remainingIndexes := hints.IndexHintList[:0]
+	for i, indexHint := range hints.IndexHintList {
+		if _, ignored := ignoredIndexes[i]; !ignored {
+			remainingIndexes = append(remainingIndexes, indexHint)
+		}
+	}
+	clear(hints.IndexHintList[len(remainingIndexes):])
+	hints.IndexHintList = remainingIndexes
+}
+
+func hasConflictingSkipScanDirectives(positiveHints, negativeHints []HintedIndex, disableSkipScan bool, warnHandler hintWarnHandler) bool {
+	if disableSkipScan && len(positiveHints) > 0 {
+		warnHandler.SetHintWarning(fmt.Sprintf("skip_scan(%s) conflicts with no_skip_scan()", positiveHints[0].IndexString()))
+		return true
+	}
+	for i, positive := range positiveHints {
+		if len(positive.Partitions) > 0 || len(positive.IndexHint.IndexNames) != 1 {
+			continue
+		}
+		indexName := positive.IndexHint.IndexNames[0].L
+		for _, negative := range negativeHints {
+			if len(negative.Partitions) > 0 || !skipScanHintsMatchTable(positive, negative) {
+				continue
+			}
+			if len(negative.IndexHint.IndexNames) == 0 {
+				warnHandler.SetHintWarning(fmt.Sprintf("skip_scan(%s) conflicts with no_skip_scan(%s)", positive.IndexString(), negative.IndexString()))
+				return true
+			}
+			for _, name := range negative.IndexHint.IndexNames {
+				if name.L == indexName {
+					warnHandler.SetHintWarning(fmt.Sprintf("skip_scan(%s) conflicts with no_skip_scan(%s)", positive.IndexString(), negative.IndexString()))
+					return true
+				}
+			}
+		}
+		for _, other := range positiveHints[:i] {
+			if len(other.Partitions) == 0 && len(other.IndexHint.IndexNames) == 1 &&
+				skipScanHintsMatchTable(positive, other) && indexName != other.IndexHint.IndexNames[0].L {
+				warnHandler.SetHintWarning(fmt.Sprintf("conflicting SKIP_SCAN hints for %s.%s", positive.DBName, positive.TblName))
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // RemoveDuplicatedHints removes duplicated hints in this hit list.
@@ -1087,7 +1298,6 @@ func tableNames2HintTableInfo(currentDB, hintName string, hintTables []ast.HintT
 		return nil
 	}
 	hintTableInfos := make([]HintedTable, 0, len(hintTables))
-	defaultDBName := ast.NewCIStr(currentDB)
 	isInapplicable := false
 	for _, hintTable := range hintTables {
 		tableInfo := HintedTable{
@@ -1097,7 +1307,7 @@ func tableNames2HintTableInfo(currentDB, hintName string, hintTables []ast.HintT
 			SelectOffset: p.GetHintOffset(hintTable.QBName, currentOffset),
 		}
 		if tableInfo.DBName.L == "" {
-			tableInfo.DBName = defaultDBName
+			tableInfo.DBName = p.resolveHintDBName(tableInfo.SelectOffset, tableInfo.TblName, currentDB)
 		}
 		switch hintName {
 		case TiDBMergeJoin, HintSMJ, TiDBIndexNestedLoopJoin, HintINLJ,
@@ -1206,8 +1416,9 @@ func ExtractUnmatchedTables(hintTables []HintedTable) []string {
 
 // CollectUnmatchedHintWarnings collects warnings for unmatched hints from this TableHintInfo.
 func CollectUnmatchedHintWarnings(hintInfo *PlanHints) (warnings []string) {
-	warnings = append(warnings, collectUnmatchedIndexHintWarning(hintInfo.IndexHintList, false)...)
-	warnings = append(warnings, collectUnmatchedIndexHintWarning(hintInfo.IndexMergeHintList, true)...)
+	warnings = append(warnings, collectUnmatchedIndexHintWarning(hintInfo.IndexHintList, "")...)
+	warnings = append(warnings, collectUnmatchedIndexHintWarning(hintInfo.IndexMergeHintList, HintIndexMerge)...)
+	warnings = append(warnings, collectUnmatchedColumnHintWarning(HintTiFlashLMFilter, hintInfo.TiFlashLMFilters)...)
 	warnings = append(warnings, collectUnmatchedJoinHintWarning(HintINLJ, TiDBIndexNestedLoopJoin, hintInfo.IndexJoin.INLJTables)...)
 	warnings = append(warnings, collectUnmatchedJoinHintWarning(HintINLHJ, "", hintInfo.IndexJoin.INLHJTables)...)
 	warnings = append(warnings, collectUnmatchedJoinHintWarning(HintINLMJ, "", hintInfo.IndexJoin.INLMJTables)...)
@@ -1219,16 +1430,38 @@ func CollectUnmatchedHintWarnings(hintInfo *PlanHints) (warnings []string) {
 	warnings = append(warnings, collectUnmatchedJoinHintWarning(HintHashJoinProbe, "", hintInfo.HJProbe)...)
 	warnings = append(warnings, collectUnmatchedJoinHintWarning(HintLeading, "", hintInfo.LeadingJoinOrder)...)
 	warnings = append(warnings, collectUnmatchedStorageHintWarning(hintInfo.TiFlashTables, hintInfo.TiKVTables)...)
+	warnings = append(warnings, collectUnmatchedIndexHintWarning(hintInfo.SkipScan, HintSkipScan)...)
+	warnings = append(warnings, collectUnmatchedIndexHintWarning(hintInfo.NoSkipScan, HintNoSkipScan)...)
 	return warnings
 }
 
-func collectUnmatchedIndexHintWarning(indexHints []HintedIndex, usedForIndexMerge bool) (warnings []string) {
+func collectUnmatchedColumnHintWarning(hintType string, columnHints []HintedColumn) (warnings []string) {
+	for _, hint := range columnHints {
+		if !hint.Matched {
+			errMsg := fmt.Sprintf("%s(%s) is inapplicable, check whether the table(%s.%s) exists",
+				hintType,
+				hint.ColumnString(),
+				hint.DBName,
+				hint.TblName,
+			)
+			warnings = append(warnings, errMsg)
+		}
+	}
+	return warnings
+}
+
+func getHintTableQBName(hint *ast.TableOptimizerHint) ast.CIStr {
+	if len(hint.Tables) > 0 && hint.Tables[0].QBName.L != "" {
+		return hint.Tables[0].QBName
+	}
+	return hint.QBName
+}
+
+func collectUnmatchedIndexHintWarning(indexHints []HintedIndex, hintType string) (warnings []string) {
 	for _, hint := range indexHints {
 		if !hint.Matched {
-			var hintTypeString string
-			if usedForIndexMerge {
-				hintTypeString = HintIndexMerge
-			} else {
+			hintTypeString := hintType
+			if hintTypeString == "" {
 				hintTypeString = hint.HintTypeString()
 			}
 			errMsg := fmt.Sprintf("%s(%s) is inapplicable, check whether the table(%s.%s) exists",

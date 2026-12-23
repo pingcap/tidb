@@ -16,6 +16,7 @@ package logclient_test
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -31,7 +32,9 @@ import (
 	"github.com/pingcap/failpoint"
 	backuppb "github.com/pingcap/kvproto/pkg/brpb"
 	"github.com/pingcap/kvproto/pkg/import_sstpb"
+	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/br/pkg/checkpoint"
 	"github.com/pingcap/tidb/br/pkg/glue"
 	"github.com/pingcap/tidb/br/pkg/gluetidb"
@@ -66,6 +69,10 @@ import (
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/rawkv"
+	"github.com/tikv/client-go/v2/tikv"
+	"github.com/tikv/client-go/v2/tikvrpc"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc/keepalive"
 )
 
@@ -78,14 +85,14 @@ var deleteRangeQueryList = []*stream.PreDelRangeQuery{
 			{
 				JobID:    1,
 				ElemID:   1,
-				StartKey: "a",
-				EndKey:   "b",
+				StartKey: hex.EncodeToString(tablecodec.EncodeTablePrefix(123456)),
+				EndKey:   hex.EncodeToString(tablecodec.EncodeTablePrefix(123457)),
 			},
 			{
 				JobID:    1,
 				ElemID:   2,
-				StartKey: "b",
-				EndKey:   "c",
+				StartKey: hex.EncodeToString(tablecodec.EncodeTableIndexPrefix(123456, 2)),
+				EndKey:   hex.EncodeToString(tablecodec.EncodeTableIndexPrefix(123456, 3)),
 			},
 		},
 	},
@@ -96,8 +103,8 @@ var deleteRangeQueryList = []*stream.PreDelRangeQuery{
 			{
 				JobID:    2,
 				ElemID:   1,
-				StartKey: "a",
-				EndKey:   "b",
+				StartKey: hex.EncodeToString(tablecodec.EncodeTablePrefix(234567)),
+				EndKey:   hex.EncodeToString(tablecodec.EncodeTablePrefix(234568)),
 			},
 		},
 	},
@@ -178,18 +185,41 @@ func TestDeleteRangeQueryExec(t *testing.T) {
 	ctx := context.Background()
 	m := mc
 	g := gluetidb.New()
-	client := logclient.NewLogClient(
-		split.NewFakePDClient(nil, false, nil), nil, nil, keepalive.ClientParameters{})
-	err := client.Init(ctx, g, m.Storage)
-	require.NoError(t, err)
+	originalMode := errors.RedactLogEnabled.Load()
+	t.Cleanup(func() { errors.RedactLogEnabled.Store(originalMode) })
+	for _, mode := range []string{"OFF", "ON", "MARKER"} {
+		t.Run(mode, func(t *testing.T) {
+			errors.RedactLogEnabled.Store(mode)
+			core, recorded := observer.New(zap.InfoLevel)
+			restoreLogger := log.ReplaceGlobals(zap.New(core), &log.ZapProperties{
+				Core:  core,
+				Level: zap.NewAtomicLevelAt(zap.InfoLevel),
+			})
+			t.Cleanup(restoreLogger)
 
-	client.RunGCRowsLoader(ctx)
+			client := logclient.NewLogClient(
+				split.NewFakePDClient(nil, false, nil), nil, nil, keepalive.ClientParameters{})
+			require.NoError(t, client.Init(ctx, g, m.Storage))
+			t.Cleanup(func() { client.Close(ctx) })
+			client.RunGCRowsLoader(ctx)
+			for _, query := range deleteRangeQueryList {
+				client.RecordDeleteRange(query)
+			}
+			require.NoError(t, client.InsertGCRows(ctx))
 
-	for _, query := range deleteRangeQueryList {
-		client.RecordDeleteRange(query)
+			entries := recorded.FilterMessage("insert into the delete range").All()
+			require.Len(t, entries, 3)
+			entryIndex := 0
+			for _, query := range deleteRangeQueryList {
+				for _, params := range query.ParamsList {
+					fields := entries[entryIndex].ContextMap()
+					require.Equal(t, params.StartKey, fields["startKey"])
+					require.Equal(t, params.EndKey, fields["endKey"])
+					entryIndex++
+				}
+			}
+		})
 	}
-
-	require.NoError(t, client.InsertGCRows(ctx))
 }
 
 func TestDeleteRangeQuery(t *testing.T) {
@@ -226,6 +256,105 @@ func TestRestoreBatchMetaKVFiles(t *testing.T) {
 	next, err := client.RestoreBatchMetaKVFiles(context.Background(), files[0:], nil, make([]*logclient.KvEntryWithTS, 0), math.MaxUint64, nil, nil, "")
 	require.NoError(t, err)
 	require.Equal(t, 0, len(next))
+}
+
+// metaReplayRPC records the CF and physical keys after rawkv has applied its options.
+type metaReplayRPC struct {
+	tikv.Client
+	mu      sync.Mutex
+	batches []*kvrpcpb.RawBatchPutRequest
+}
+
+func (r *metaReplayRPC) SendRequest(_ context.Context, _ string, req *tikvrpc.Request, _ time.Duration) (*tikvrpc.Response, error) {
+	if req.Type != tikvrpc.CmdRawBatchPut {
+		return nil, errors.Errorf("unexpected meta replay request: %v", req.Type)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.batches = append(r.batches, req.RawBatchPut())
+	return &tikvrpc.Response{Resp: &kvrpcpb.RawBatchPutResponse{}}, nil
+}
+
+func TestRestoreMetaKVDefaultVersions(t *testing.T) {
+	const base uint64 = 400036290571534337 // realistic TSO for the write CF encoding
+	const rewriteTS = base + 200
+	key := func(db, table int64, ts uint64) kv.Key {
+		return (&stream.RawMetaKey{Key: meta.DBkey(db), Field: meta.TableKey(table), Ts: ts}).EncodeMetaKey()
+	}
+	event := func(ts uint64, value []byte) []byte {
+		return stream.EncodeKVEntry(key(1, 2, base+ts), value)
+	}
+	oldValue, err := json.Marshal(&model.TableInfo{ID: 2, State: model.StateWriteOnly})
+	require.NoError(t, err)
+	newValue, err := json.Marshal(&model.TableInfo{ID: 2, State: model.StatePublic})
+	require.NoError(t, err)
+	data, defaults := buildTestBuffer(consts.DefaultCF, event(100, oldValue), event(130, newValue))
+	defaults.Type, defaults.MinTs, defaults.MaxTs = backuppb.FileType_Put, base+100, base+130
+	buf, writes := buildTestBuffer(consts.WriteCF,
+		event(120, codec.EncodeUvarint([]byte{stream.WriteTypePut}, base+100)),
+		event(140, codec.EncodeUvarint([]byte{stream.WriteTypePut}, base+130)))
+	writes.Type, writes.MinTs, writes.MaxTs = backuppb.FileType_Put, base+120, base+140
+	writes.RangeOffset = uint64(len(data))
+	data = append(data, buf...)
+
+	for _, tc := range []struct {
+		restoreTS    uint64
+		wantStartTS  uint64
+		wantDefaults []uint64
+		wantState    model.SchemaState
+	}{
+		{125, 100, []uint64{100}, model.StateWriteOnly},
+		{135, 100, []uint64{100, 130}, model.StateWriteOnly},
+		{140, 130, []uint64{100, 130}, model.StatePublic},
+	} {
+		t.Run(fmt.Sprint(tc.restoreTS), func(t *testing.T) {
+			client := &logclient.LogClient{LogFileManager: logclient.TEST_NewLogFileManager(base, base+tc.restoreTS, base, &logclient.FakeStreamMetadataHelper{Data: data})}
+			db := stream.NewDBReplace("db", 11)
+			db.TableMap[2] = stream.NewTableReplace("t", 22)
+			sr := stream.NewSchemasReplace(map[int64]*stream.DBReplace{1: db}, false, nil, rewriteTS, nil, false)
+			rp := logclient.NewRestoreMetaKVProcessor(client, sr, func(uint64, uint64) {}, func() {})
+			ctx := context.Background()
+			sink := &metaReplayRPC{}
+			store := rawkv.ClientProbe{Client: &rawkv.Client{}}
+			store.SetRegionCache(mc.Storage.(tikv.Storage).GetRegionCache())
+			store.SetRPCClient(sink)
+			client.TEST_SetRawKVBatchClient(rawclient.NewRawKVBatchClient(store.Client, 64))
+			require.NoError(t, logclient.LoadAndProcessMetaKVFilesInBatch(ctx,
+				[]*backuppb.DataFileInfo{defaults}, []*backuppb.DataFileInfo{writes}, rp))
+
+			defaultsByKey := make(map[string][]byte)
+			var write stream.RawWriteCFValue
+			var visible []byte
+			for _, batch := range sink.batches {
+				switch batch.Cf {
+				case consts.DefaultCF:
+					for _, pair := range batch.Pairs {
+						defaultsByKey[string(pair.Key)] = pair.Value
+					}
+				case consts.WriteCF:
+					for _, pair := range batch.Pairs {
+						require.Equal(t, []byte(key(11, 22, rewriteTS)), pair.Key, "unexpected physical key in write CF")
+						require.NoError(t, write.ParseFrom(pair.Value))
+						require.True(t, write.IsPut(), "expected a committed Put")
+						require.False(t, write.HasShortValue(), "expected the value in default CF")
+						visible = defaultsByKey[string(key(11, 22, write.GetStartTs()))]
+						require.NotEmpty(t, visible, "write references a missing default CF version")
+					}
+				default:
+					t.Fatalf("unexpected column family %q", batch.Cf)
+				}
+			}
+			require.NotEmpty(t, visible, "missing restored write in write CF")
+			require.Equal(t, base+tc.wantStartTS, write.GetStartTs())
+			var table model.TableInfo
+			require.NoError(t, json.Unmarshal(visible, &table))
+			require.Equal(t, tc.wantState, table.State)
+			require.Len(t, defaultsByKey, len(tc.wantDefaults))
+			for _, ts := range tc.wantDefaults {
+				require.Contains(t, defaultsByKey, string(key(11, 22, base+ts)))
+			}
+		})
+	}
 }
 
 func TestRestoreMetaKVFilesWithBatchMethod1(t *testing.T) {
@@ -2367,6 +2496,15 @@ func TestRebaseAutoIncrementIDForSepAutoIncTables(t *testing.T) {
 			},
 		},
 	}
+	// A failed repair must prevent PiTR from reporting success with the stale
+	// allocator. Once the transient failure is gone, retrying can repair it.
+	err = func() error {
+		const fp = "github.com/pingcap/tidb/pkg/kv/mockCommitErrorInNewTxn"
+		require.NoError(t, failpoint.Enable(fp, `return("no_retry")`))
+		defer func() { require.NoError(t, failpoint.Disable(fp)) }()
+		return client.RebaseAutoIncrementIDForSepAutoIncTables(ctx, schemasReplace)
+	}()
+	require.ErrorContains(t, err, "mock commit error")
 	require.NoError(t, client.RebaseAutoIncrementIDForSepAutoIncTables(ctx, schemasReplace))
 
 	// After the fix: the service is synced to the persisted value, so the next
@@ -3243,6 +3381,17 @@ func TestRepairIngestIndexOutputAddIndexSQL(t *testing.T) {
 	data, err := sqlStorage.ReadFile(ctx, "add-index.sql")
 	require.NoError(t, err)
 	sqlText := string(data)
+	require.NotContains(t, sqlText, "/*br:repair-index*/")
+	drops := 0
+	for _, row := range tk.MustQuery("SELECT job_meta FROM mysql.tidb_ddl_history").Rows() {
+		var job model.Job
+		require.NoError(t, job.Decode([]byte(row[0].(string))))
+		if job.TableName == "repair_index_export_t" && job.Type == model.ActionDropIndex {
+			require.NotContains(t, job.Query, "/*br:repair-index*/")
+			drops++
+		}
+	}
+	require.Equal(t, 2, drops)
 	require.Contains(t, sqlText, "ALTER TABLE `test`.`repair_index_export_t` ADD INDEX `i1`(`id`) USING BTREE VISIBLE LOCAL;")
 	require.Contains(t, sqlText, "ALTER TABLE `test`.`repair_index_export_t` ADD UNIQUE KEY `i2`(`a`) USING BTREE VISIBLE LOCAL;")
 }
@@ -3467,9 +3616,9 @@ func TestRepairIngestIndexWithForeignKey(t *testing.T) {
 		childTableIndexI1 := childTableInfo.Indices[0]
 		parentTableIndexI2 := parentTableInfo.Indices[0]
 
-		require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/br/pkg/restore/log_client/failed-before-repair-ingest-index", `return(true)`))
+		require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/br/pkg/restore/indexrepair/failed-before-repair-ingest-index", `return(true)`))
 		defer func() {
-			require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/br/pkg/restore/log_client/failed-before-repair-ingest-index"))
+			require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/br/pkg/restore/indexrepair/failed-before-repair-ingest-index"))
 		}()
 		ingestRecorder := ingestrec.New()
 		require.NoError(t, ingestRecorder.TryAddJob(fakeJob(
@@ -3481,19 +3630,19 @@ func TestRepairIngestIndexWithForeignKey(t *testing.T) {
 			json.RawMessage(fmt.Sprintf("[%d, false, [], false]", parentTableIndexI2.ID)),
 		), false))
 		require.Error(t, client.RepairIngestIndex(ctx, ingestRecorder, logStorageMetaManager, g, nil))
-		require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/br/pkg/restore/log_client/failed-before-repair-ingest-index"))
-		require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/br/pkg/restore/log_client/failed-before-create-ingest-index", `return(true)`))
+		require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/br/pkg/restore/indexrepair/failed-before-repair-ingest-index"))
+		require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/br/pkg/restore/indexrepair/failed-before-create-ingest-index", `return(true)`))
 		defer func() {
-			failpoint.Disable("github.com/pingcap/tidb/br/pkg/restore/log_client/failed-before-create-ingest-index")
+			failpoint.Disable("github.com/pingcap/tidb/br/pkg/restore/indexrepair/failed-before-create-ingest-index")
 		}()
 		require.Error(t, client.RepairIngestIndex(ctx, ingestRecorder, logStorageMetaManager, g, nil))
-		require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/br/pkg/restore/log_client/failed-before-create-ingest-index"))
-		require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/br/pkg/restore/log_client/failed-after-repair-ingest-index", `return(true)`))
+		require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/br/pkg/restore/indexrepair/failed-before-create-ingest-index"))
+		require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/br/pkg/restore/indexrepair/failed-after-repair-ingest-index", `return(true)`))
 		defer func() {
-			failpoint.Disable("github.com/pingcap/tidb/br/pkg/restore/log_client/failed-after-repair-ingest-index")
+			failpoint.Disable("github.com/pingcap/tidb/br/pkg/restore/indexrepair/failed-after-repair-ingest-index")
 		}()
 		require.Error(t, client.RepairIngestIndex(ctx, ingestRecorder, logStorageMetaManager, g, nil))
-		require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/br/pkg/restore/log_client/failed-after-repair-ingest-index"))
+		require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/br/pkg/restore/indexrepair/failed-after-repair-ingest-index"))
 		require.NoError(t, client.RepairIngestIndex(ctx, ingestRecorder, logStorageMetaManager, g, nil))
 
 		infoSchema = s.Mock.InfoSchema()
@@ -3508,6 +3657,23 @@ func TestRepairIngestIndexWithForeignKey(t *testing.T) {
 		require.Equal(t, childTableInfo.ForeignKeys[0].Name, newChildTableInfo.ForeignKeys[0].Name)
 		require.NotEqual(t, childTableInfo.ForeignKeys[0].ID, newChildTableInfo.ForeignKeys[0].ID)
 	}
+
+	// TiCDC reads the original query from the finished job, including after
+	// a checkpoint retry. Check the marker at that boundary.
+	seen := make(map[model.ActionType]bool)
+	for _, row := range tk.MustQuery("SELECT job_meta FROM mysql.tidb_ddl_history").Rows() {
+		var job model.Job
+		require.NoError(t, job.Decode([]byte(row[0].(string))))
+		if job.SchemaName != "test" || (job.TableName != "child" && job.TableName != "parent") {
+			continue
+		}
+		switch job.Type {
+		case model.ActionDropIndex, model.ActionAddIndex, model.ActionDropForeignKey, model.ActionAddForeignKey:
+			require.True(t, strings.HasPrefix(job.Query, "/*br:repair-index*/ ALTER TABLE "), job.Query)
+			seen[job.Type] = true
+		}
+	}
+	require.Len(t, seen, 4)
 }
 
 type mockBatchProcessor struct {

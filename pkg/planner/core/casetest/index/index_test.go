@@ -164,6 +164,92 @@ func TestRowFunctionMatchTheIndexRangeScan(t *testing.T) {
 }
 
 func TestRangeIntersection(t *testing.T) {
+	t.Run("issue73063", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table r (a int, b varchar(20), c int, key idx(a,b(1)))")
+		tk.MustExec("insert into r values (1,'xa',1),(1,'xz',1),(1,'ya',1),(2,'zz',1),(3,'aa',1),(1,'xz',0)")
+		for _, fixControl := range []string{"54337:OFF,44389:OFF", "", "54337:OFF,44389:ON"} {
+			t.Run("fixControl="+fixControl, func(t *testing.T) {
+				tk := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				tk.MustExec(fmt.Sprintf("set tidb_opt_fix_control='%s'", fixControl))
+				// The prefix range includes 'xa', so the OR must remain a filter.
+				// Conversely, b > 'xx' must not filter the a > 2 branch.
+				for _, indexHint := range []string{"force index(idx)", "ignore index(idx)"} {
+					tk.MustQuery("select * from r " + indexHint + " where ((a=1 and b>'xx') or a>2) and c=1 order by a,b,c").Check(testkit.Rows("1 xz 1", "1 ya 1", "3 aa 1"))
+				}
+			})
+		}
+	})
+
+	t.Run("issue72780", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk.MustExec("use test")
+		tk.MustExec("set @@tidb_opt_fix_control = '54337:ON'")
+		tk.MustExec("create table issue72780 (id int primary key, a int, b bigint, c bigint, key abc(a,b,c))")
+		tk.MustExec("insert into issue72780 values (1,0,null,1),(2,0,9,1),(3,0,10,null),(4,0,10,19),(5,0,10,20),(6,1,9,1),(7,2,10,19),(8,5,9,1),(9,0,11,1)")
+		cases := []struct {
+			predicate string
+			ranges    string
+		}{
+			{"a in (1,0,5,2) and ((a=0 and (b<10 or b is null)) or (a=0 and b=10 and (c<20 or c is null)))", "range:[0 NULL,0 10), [0 10 NULL,0 10 20)"},
+			{"a in (1,0,5,2) and (a=0 or (a=0 and b=1701659790724 and (c<209597 or c is null)))", "range:[0,0]"},
+			{"a in (-1,0,1) and ((a>0 and b=9) or (a=0 and b>9))", "range:(0 9,0 +inf], [1 9,1 +inf]"},
+		}
+		for _, tt := range cases {
+			query := "select id from issue72780 %s where " + tt.predicate + " order by a desc,b desc,c desc limit 3"
+			indexed := fmt.Sprintf(query, "force index(abc)")
+			found := false
+			for _, row := range tk.MustQuery("explain format='brief' " + indexed).Rows() {
+				if strings.Contains(fmt.Sprint(row[0]), "IndexRangeScan") {
+					found = true
+					require.Contains(t, fmt.Sprint(row), tt.ranges+", keep order:")
+				}
+			}
+			require.True(t, found)
+			for _, quota := range []int{0, 1, 1024} {
+				tk.MustExec(fmt.Sprintf("set @@tidb_opt_range_max_size = %d", quota))
+				for _, limit := range []int{3, 50} {
+					q := strings.Replace(query, "limit 3", fmt.Sprintf("limit %d", limit), 1)
+					tk.MustQuery(fmt.Sprintf(q, "force index(abc)")).Check(tk.MustQuery(fmt.Sprintf(q, "ignore index(abc)")).Rows())
+				}
+			}
+			tk.MustExec("set @@tidb_opt_range_max_size = default")
+		}
+		tk.MustQuery("select id from issue72780 force index(abc) where a in (1,2) and ((a=0 and b<10) or (a=0 and b=10 and c<20))").Check(testkit.Rows())
+		tk.MustExec("create table prefix72780 (a varchar(8), b int, key ab(a(1),b))")
+		tk.MustExec("insert into prefix72780 values ('aa',1),('ab',1),('ab',2),('ba',1),('ba',2),('bb',2)")
+		prefixQuery := "select a,b from prefix72780 %s where a in ('aa','ab','ba') and ((a='ab' and b=1) or (a='ba' and b=2)) order by a,b limit 10"
+		tk.MustQuery(fmt.Sprintf(prefixQuery, "force index(ab)")).Check(tk.MustQuery(fmt.Sprintf(prefixQuery, "ignore index(ab)")).Rows())
+		tk.MustExec("prepare stmt from 'select id from issue72780 force index(abc) where a in (?,?) and ((a=0 and b<10) or (a=0 and b=10 and c<20)) order by id'")
+		tk.MustExec("set @a=0,@b=1")
+		tk.MustQuery("execute stmt using @a,@b").Check(testkit.Rows("2", "4"))
+		tk.MustExec("set @a=1,@b=2")
+		tk.MustQuery("execute stmt using @a,@b").Check(testkit.Rows())
+		for _, typ := range []string{"enum('a','z','b')", "set('a','z','b')"} {
+			tk.MustExec("drop table if exists enum72780")
+			tk.MustExec("create table enum72780 (a int, b " + typ + ", c int, key abc(a,b,c))")
+			tk.MustExec("insert into enum72780 values (0,'a',1),(0,'z',1),(0,'b',1),(1,'a',1),(1,'z',1),(1,'b',1),(0,null,1)")
+			for _, predicate := range []string{
+				"a in (0,1) and b in ('a','z','b') and ((a=0 and b='z' and c>0) or (a=1 and b='a' and c>0))",
+				"a in (0,1) and ((a=0 and b in ('a','z','b') and c>0) or (a=1 and b='z' and c>0))",
+			} {
+				q := "select a,b,c from enum72780 %s where " + predicate + " order by a,b,c limit 50"
+				tk.MustQuery(fmt.Sprintf(q, "force index(abc)")).Check(tk.MustQuery(fmt.Sprintf(q, "ignore index(abc)")).Rows())
+			}
+		}
+
+		tk.MustExec("create table bit72780 (a int, b bit(16), key ab(a,b))")
+		tk.MustExec("insert into bit72780 values (1,255),(1,256),(1,511),(1,512),(2,255),(2,256),(2,511),(2,512),(1,null)")
+		bitQuery := "select a,b+0 from bit72780 %s where a in (1,2) and ((a=1 and b=255) or (a=2 and b<512)) order by a,b"
+		tk.MustQuery(fmt.Sprintf(bitQuery, "force index(ab)")).Check(testkit.Rows("1 255", "2 255", "2 256", "2 511"))
+		tk.MustQuery(fmt.Sprintf(bitQuery, "force index(ab)")).Check(tk.MustQuery(fmt.Sprintf(bitQuery, "ignore index(ab)")).Rows())
+
+		tk.MustExec("deallocate prepare stmt")
+	})
+
 	testkit.RunTestUnderCascades(t, func(t *testing.T, testKit *testkit.TestKit, cascades, caller string) {
 		testKit.MustExec("use test")
 		testKit.MustExec(`set @@tidb_opt_fix_control = "54337:ON"`)
@@ -393,6 +479,143 @@ func TestPartialIndexWithPlanCache(t *testing.T) {
 		tk.MustQuery(fmt.Sprintf("explain for connection %d", tkProcess.ID)).CheckContain("idx2")
 		tk.MustExec("execute stmt using @a")
 		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("0"))
+
+		// Explicit and join-derived IS NOT NULL filters must remain cacheable.
+		tk.MustExec("insert into t values (1, 10), (2, 20), (NULL, 30)")
+		tk.MustExec("create table partial_cache_outer(a int, b int)")
+		tk.MustExec("insert into partial_cache_outer values (1, 10), (2, 20), (NULL, 30)")
+		for _, query := range []string{
+			"select a, b from t use index(idx1) where a is not null and b = ?",
+			"select t.a, t.b from partial_cache_outer l join t use index(idx1) on l.a = t.a where l.b = ?",
+		} {
+			tk.MustExec("prepare stmt from '" + query + "'")
+			tk.MustExec("set @a = 10")
+			tk.MustQuery("execute stmt using @a").Check(testkit.Rows("1 10"))
+			tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("0"))
+			tk.MustExec("set @a = 20")
+			tk.MustQuery("execute stmt using @a").Check(testkit.Rows("2 20"))
+			tkProcess = tk.Session().ShowProcess()
+			ps[0] = tkProcess
+			tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+			tk.MustQuery(fmt.Sprintf("explain for connection %d", tkProcess.ID)).CheckContain("idx1")
+			tk.MustExec("set @a = 30")
+			tk.MustQuery("execute stmt using @a").Check(testkit.Rows())
+			tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+		}
+
+		tk.MustExec("drop table if exists pi_pc_outer, pi_pc_inner")
+		tk.MustExec("create table pi_pc_outer(a int, b int)")
+		tk.MustExec("create table pi_pc_inner(a int, b int, index idx_a(a) where a is not null)")
+		tk.MustExec("insert into pi_pc_outer values (1, 10), (2, 20), (null, 30), (3, 40)")
+		tk.MustExec("insert into pi_pc_inner values (1, 100), (2, 200), (null, 999), (3, 300)")
+		tk.MustExec(`prepare stmt from 'select /* issue:69524 */ /*+ INL_JOIN(pi_pc_inner) */ pi_pc_outer.a, pi_pc_inner.b
+			from pi_pc_outer join pi_pc_inner on pi_pc_outer.a = pi_pc_inner.a
+			where pi_pc_inner.a = ?
+			order by pi_pc_outer.b'`)
+		tk.MustExec("set @a = 1")
+		tk.MustQuery("execute stmt using @a").Check(testkit.Rows("1 100"))
+		tk.MustExec("set @a = 2")
+		tk.MustQuery("execute stmt using @a").Check(testkit.Rows("2 200"))
+		tkProcess = tk.Session().ShowProcess()
+		ps[0] = tkProcess
+		tk.Session().SetSessionManager(&testkit.MockSessionManager{PS: ps})
+		tk.MustQuery(fmt.Sprintf("explain format = 'brief' for connection %d", tkProcess.ID)).
+			MultiCheckContain([]string{"IndexJoin", "idx_a"})
+		tk.MustExec("set @a = 3")
+		tk.MustQuery("execute stmt using @a").Check(testkit.Rows("3 300"))
+		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+	})
+}
+
+func TestPartialUniqueIndexDoesNotImplyGlobalUniqueness(t *testing.T) {
+	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, _, _ string) {
+		tk.MustExec("use test")
+		tk.MustExec(`create table partial_unique (
+			id bigint primary key,
+			domain varchar(253) not null,
+			deleted_at datetime null,
+			unique index uk_domain_active(domain) where deleted_at is null
+		)`)
+		tk.MustExec(`insert into partial_unique values
+			(1, 'example.com', null),
+			(2, 'example.com', '2026-01-01'),
+			(3, 'example.com', '2026-01-02'),
+			(4, 'example.com', '2026-01-03')`)
+
+		tk.MustQuery("select count(distinct domain) from partial_unique").Check(testkit.Rows("1"))
+		tk.MustQuery("explain format = 'plan_tree' select count(distinct domain) from partial_unique").
+			CheckContain("Agg")
+		tk.MustQuery("select distinct domain from partial_unique").Check(testkit.Rows("example.com"))
+		tk.MustQuery("explain format = 'plan_tree' select distinct domain from partial_unique").
+			CheckContain("Agg")
+		tk.MustQuery("select domain, count(*) from partial_unique group by domain").
+			Check(testkit.Rows("example.com 4"))
+		tk.MustQuery("explain format = 'plan_tree' select domain, count(*) from partial_unique group by domain").
+			CheckContain("Agg")
+
+		tk.MustExec("create table partial_outer (id bigint primary key, domain varchar(253) not null)")
+		tk.MustExec("insert into partial_outer values (1, 'example.com')")
+		tk.MustQuery(`select o.id
+			from partial_outer o
+			left join partial_unique i
+				on o.domain = i.domain and i.deleted_at is not null`).
+			Check(testkit.Rows("1", "1", "1"))
+		err := tk.QueryToErr(`select (
+				select i.id
+				from partial_unique i
+				where i.domain = o.domain and i.deleted_at is not null
+			)
+			from partial_outer o`)
+		require.EqualError(t, err, "[executor:1242]Subquery returns more than 1 row")
+		tk.MustQuery(`select o.id
+			from partial_outer o
+			left join partial_unique i on o.domain = i.domain
+			order by o.id
+			limit 2 offset 1`).
+			Check(testkit.Rows("1", "1"))
+
+		tk.MustExec("set @@session.sql_mode = 'ONLY_FULL_GROUP_BY'")
+		for _, enabled := range []string{"off", "on"} {
+			tk.MustExec("set @@session.tidb_enable_new_only_full_group_by_check = " + enabled)
+			tk.MustGetErrCode("select domain, id from partial_unique group by domain", 1055)
+		}
+
+		tk.MustQuery(`explain format = 'plan_tree'
+			select * from partial_unique use index(uk_domain_active)
+			where domain = 'example.com' and deleted_at is null`).
+			CheckContain("uk_domain_active")
+		tk.MustQuery(`select id from partial_unique use index(uk_domain_active)
+			where domain = 'example.com' and deleted_at is null`).
+			Check(testkit.Rows("1"))
+		tk.MustQuery(`explain format = 'plan_tree'
+			select * from partial_unique use index(uk_domain_active)
+			where domain = 'example.com'`).
+			CheckNotContain("uk_domain_active")
+		tk.MustQuery(`select id from partial_unique use index(uk_domain_active)
+			where domain = 'example.com' order by id`).
+			Check(testkit.Rows("1", "2", "3", "4"))
+
+		tk.MustExec(`create table partial_composite (
+			a int null,
+			b int not null,
+			c int,
+			unique index uk_ab_active(a, b) where c = 1
+		)`)
+		tk.MustExec("insert into partial_composite values (1, 1, 1), (1, 1, 2), (1, 1, 3), (null, 1, 1), (null, 1, 2)")
+		tk.MustQuery("select a, b, count(*) from partial_composite group by a, b order by a").
+			Check(testkit.Rows("<nil> 1 2", "1 1 3"))
+		tk.MustQuery("select a, b, count(*) from partial_composite where a is not null group by a, b").
+			Check(testkit.Rows("1 1 3"))
+
+		tk.MustExec("create table regular_keys (id int primary key, a int not null unique, payload int)")
+		tk.MustExec("insert into regular_keys values (1, 10, 100), (2, 20, 200)")
+		for _, enabled := range []string{"off", "on"} {
+			tk.MustExec("set @@session.tidb_enable_new_only_full_group_by_check = " + enabled)
+			tk.MustQuery("select a, payload from regular_keys group by a order by a").
+				Check(testkit.Rows("10 100", "20 200"))
+			tk.MustQuery("select id, payload from regular_keys group by id order by id").
+				Check(testkit.Rows("1 100", "2 200"))
+		}
 	})
 }
 
@@ -600,6 +823,31 @@ func TestIndexPruneWithSharedClusteredPrefix(t *testing.T) {
 	})
 }
 
+func TestSkylinePruningWithMissingIndexStats(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set tidb_opt_prefer_range_scan = on")
+	tk.MustExec(`create table t (
+		id int not null, a int not null, b int not null, c int not null,
+		payload varchar(100), key idx_id(id))`)
+	var values strings.Builder
+	for i := 1; i <= 1000; i++ {
+		if i > 1 {
+			values.WriteString(",")
+		}
+		fmt.Fprintf(&values, "(%d, 1, 1, 1, 'payload')", i)
+	}
+	tk.MustExec("insert into t values " + values.String())
+	tk.MustExec("analyze table t")
+	tk.MustExec("alter table t add index idx_abc(a, b, c)")
+	// Only idx_id has statistics, and it is much more selective than idx_abc.
+	tk.MustQuery("show stats_histograms where db_name = 'test' and table_name = 't' and is_index = 1").CheckAt([]int{3}, testkit.Rows("idx_id"))
+	const query = "select * from t where id = 1 and a = 1 and b = 1 and c = 1"
+	tk.MustQuery("explain format = 'brief' " + query).CheckContain("index:idx_id(id)")
+	tk.MustQuery(query).Check(testkit.Rows("1 1 1 1 payload"))
+}
+
 func TestForceIndexLimit(t *testing.T) {
 	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
 		tk.MustExec(`use test`)
@@ -667,4 +915,284 @@ func TestCorrelatedColumnPathNotPrunedByRisk(t *testing.T) {
 		Sort().Check(testkit.Rows(
 		"000000000000000000000000000000000005 000000000000000000000000000000000005",
 		"000000000000000000000000000000000007 <nil>"))
+}
+
+func TestPartialIndexInvalidTimestampRange(t *testing.T) {
+	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
+		tk.MustExec("use test")
+		tk.MustExec("set time_zone = 'UTC'")
+		tk.MustExec("set sql_mode = 'ALLOW_INVALID_DATES'")
+		tk.MustExec("create table t_invalid_timestamp (k int, ts timestamp, index idx(k) where ts < '0000-00-00 12:00:00')")
+		tk.MustExec("insert into t_invalid_timestamp values (0, '0000-00-00 00:00:00'), (1, '2017-03-01 00:00:00')")
+		tk.MustQuery("select k from t_invalid_timestamp ignore index (idx) where ts >= '2017-03-01'").Check(testkit.Rows("1"))
+		tk.MustQuery("select k from t_invalid_timestamp force index (idx) where ts >= '2017-03-01'").Check(testkit.Rows("1"))
+		tk.MustQuery("explain select k from t_invalid_timestamp force index (idx) where ts >= '2017-03-01'").CheckNotContain("index:idx")
+
+		// Exact predicate matching remains valid even when its range is approximate.
+		tk.MustQuery("select k from t_invalid_timestamp force index (idx) where ts < '0000-00-00 12:00:00'").Check(testkit.Rows("0"))
+		tk.MustQuery("explain select k from t_invalid_timestamp force index (idx) where ts < '0000-00-00 12:00:00'").CheckContain("index:idx")
+	})
+}
+
+func TestPartialIndexCoversItsCondition(t *testing.T) {
+	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
+		tk.MustExec("use test")
+		tk.MustExec("drop table if exists t, l, tz")
+		tk.MustExec(`create table t(a bigint not null, b bigint not null, c bigint not null, id bigint not null, j json,
+primary key(a,b,id,c) clustered, key idx_j(a,b,c,id) where j is not null)`)
+		tk.MustExec(`insert into t values(1,1,1,1,null), (1,1,1,2,'null'), (1,1,1,3,'{}'), (2,1,1,0,'[]')`)
+		predicate := " where a=1 and b=1 and c=1 and j is not null"
+		checkPlan := func(sql, operator string) {
+			t.Helper()
+			plan := fmt.Sprint(tk.MustQuery("explain format='brief' " + sql).Rows())
+			require.Contains(t, plan, operator, sql)
+		}
+		count := "select count(*) from t" + predicate
+		for _, setting := range []string{"0", "1"} {
+			tk.MustExec("set tidb_opt_prefix_index_single_scan=" + setting)
+			checkPlan(count, "IndexReader")
+			tk.MustQuery(count).Check(testkit.Rows("2"))
+		}
+		for _, threshold := range []string{"0", "100"} {
+			tk.MustExec("set tidb_opt_index_prune_threshold=" + threshold)
+			checkPlan(count, "IndexReader")
+			// Only a matches the equality-bound clustered key prefix. The JSON
+			// predicate is what distinguishes idx_j from a table range scan.
+			checkPlan("select count(*) from t where a=1 and j is not null", "IndexReader")
+		}
+		tk.MustExec("set tidb_opt_index_prune_threshold=default")
+		forced := " from t force index(idx_j)" + predicate
+		checkPlan("select id"+forced+" order by id limit 1", "IndexReader")
+		tk.MustQuery("select id" + forced + " order by id limit 1").Check(testkit.Rows("2"))
+		for _, sql := range []string{"select j" + forced, "select count(*)" + forced + " and json_type(j)='OBJECT'"} {
+			checkPlan(sql, "IndexLookUp")
+		}
+		tk.MustQuery("select count(*)" + forced + " and json_type(j)='OBJECT'").Check(testkit.Rows("1"))
+		tk.MustExec("set tidb_enable_prepared_plan_cache=1")
+		tk.MustExec("prepare p from 'select count(*) from t force index(idx_j) where a=? and b=1 and c=1 and j is not null'")
+		tk.MustExec("set @a=1")
+		tk.MustQuery("execute p using @a").Check(testkit.Rows("2"))
+		tk.MustExec("set @a=2")
+		tk.MustQuery("execute p using @a").Check(testkit.Rows("1"))
+		process := tk.Session().ShowProcess()
+		tk.Session().SetSessionManager(&testkit.MockSessionManager{PS: []*sessmgr.ProcessInfo{process}})
+		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+		tk.MustQuery(fmt.Sprintf("explain for connection %d", process.ID)).CheckContain("IndexReader")
+		tk.MustQuery("select 1 from t force index(idx_j) where j is not null limit 1").Check(testkit.Rows("1"))
+
+		for _, tc := range []struct{ typ, value string }{
+			{"int", "0"}, {"decimal(8,2)", "1.25"}, {"double", "2.5"},
+			{"varchar(16)", "''"}, {"blob", "x'00'"}, {"bit(4)", "b'0000'"},
+			{"enum('x','y')", "'x'"},
+			{"date", "'2025-01-01'"}, {"timestamp", "'2025-01-01 01:02:03'"},
+			{"time", "'00:00:00'"}, {"vector(2)", "'[1,2]'"},
+		} {
+			tk.MustExec("drop table if exists typed")
+			tk.MustExec("create table typed(a int, v " + tc.typ + ", key ix(a) where v is not null)")
+			tk.MustExec("insert into typed values (1,null),(2," + tc.value + ")")
+			from := " from typed force index(ix) where v is not null"
+			checkPlan("select a"+from, "IndexReader")
+			tk.MustQuery("select a" + from).Check(testkit.Rows("2"))
+			checkPlan("select v"+from, "IndexLookUp")
+			tk.MustQuery("select count(v)" + from).Check(testkit.Rows("1"))
+			tk.MustQuery("select a from typed where v is not null order by a limit 1").Check(testkit.Rows("2"))
+		}
+		tk.MustExec("drop table typed")
+		// A root-only SET filter still applies when an ordinary unique index wins.
+		tk.MustExec("create table typed(a int, b int, v set('x'), unique key ub(b), key ix(a) where v is not null)")
+		tk.MustExec("insert into typed values (1,10,null),(2,20,'x')")
+		lookup := "select a from typed where b in (10,20) and v is not null"
+		checkPlan(lookup, "Batch_Point_Get")
+		tk.MustQuery(lookup).Check(testkit.Rows("2"))
+		tk.MustExec("drop table typed")
+		tk.MustExec("create table typed(a int, v varchar(16), key ix(a) where v is not null)")
+		tk.MustExec("insert into typed values (1,'invalid'),(2,'2025-01-01'),(3,null)")
+		withCast := "select a from typed force index(ix) where v is not null and cast(v as date) is not null"
+		checkPlan(withCast, "IndexLookUp")
+		tk.MustQuery(withCast).Check(testkit.Rows("2"))
+
+		// The predicate column v gives ix a filtering benefit. Treating it as a
+		// key column would let broad dominate ix before broad's predicate is checked.
+		tk.MustExec("create table competing(a int, v int, key ix(a) where v is not null, key broad(a,v) where a>1000)")
+		tk.MustExec("set tidb_opt_index_prune_threshold=1")
+		checkPlan("select a from competing where a between 1 and 100 and v is not null", "index:ix(a)")
+		tk.MustExec("set tidb_opt_index_prune_threshold=default")
+
+		// Partial-index membership must not let a prefix key displace the full key.
+		tk.MustExec("create table prefix_keys(a varchar(40), v int, p int, key full_a(a), key prefix_a(a(1)) where v is not null)")
+		tk.MustExec("set tidb_opt_index_prune_threshold=1")
+		tk.MustQuery("explain format='brief' select p from prefix_keys where a='abc' and v is not null").CheckContain("index:full_a(a)")
+		tk.MustExec("set tidb_opt_index_prune_threshold=default")
+
+		// The two virtual columns differ on NULL input even though their expressions match.
+		tk.MustExec(`create table generated_cols(id int primary key, s varchar(20), v int,
+			g varchar(20) as (lower(s)) virtual, gn varchar(20) as (lower(s)) virtual not null,
+			key ix(gn,id) where v is not null)`)
+		tk.MustExec("insert ignore into generated_cols(id,s,v) values(1,null,1),(2,'A',1)")
+		generatedFrom := " from generated_cols force index(ix) where v is not null"
+		tk.MustQuery("select g,gn" + generatedFrom).Sort().Check(testkit.Rows("<nil> ", "a a"))
+		tk.MustQuery("explain format='brief' select g,gn" + generatedFrom).CheckContain("IndexLookUp")
+		tk.MustExec("alter table generated_cols drop column g")
+		tk.MustQuery("explain format='brief' select gn" + generatedFrom).CheckContain("IndexReader")
+
+		// A sample filters the NULL row at root for pushable and root-only predicates.
+		tk.MustExec("create table u(id int)")
+		tk.MustExec("insert into u values(1)")
+		for _, typ := range []string{"int", "set('x')"} {
+			tk.MustExec("create table sampled(a int, v " + typ + ", payload int, key ix(a) where v is not null)")
+			tk.MustExec("insert into sampled values(1,null,42)")
+			for _, hint := range []string{"", " force index(ix)"} {
+				from := " from sampled" + hint + " tablesample regions() cross join u"
+				tk.MustQuery("select sampled.*" + from).Check(testkit.Rows("1 <nil> 42"))
+				tk.MustQuery("select sampled.*" + from + " where sampled.v is not null").Check(testkit.Rows())
+			}
+			tk.MustExec("drop table sampled")
+		}
+
+		// Limit uses the first of two equally wide columns as its placeholder.
+		tk.MustExec("create table l(j json, k longblob, key ix(k(8)) where j is not null)")
+		tk.MustExec("insert into l values ('{}', null), (null, null), ('null', 'a')")
+		sql := "select 1 from l force index(ix) where j is not null and k is null limit 1"
+		checkPlan(sql, "IndexLookUp")
+		tk.MustQuery(sql).Check(testkit.Rows("1"))
+
+		// Index membership does not guarantee a comparison in another time zone.
+		tk.MustExec("set time_zone='+00:00'")
+		tk.MustExec("create table tz(a int, v time, key ix(a) where v > '2026-01-01 00:00:00+00:00')")
+		tk.MustExec("insert into tz values(1,'01:00:00')")
+		tk.MustExec("set time_zone='+02:00'")
+		tk.MustQuery("select count(*) from tz force index(ix) where a=1 and v > '2026-01-01 00:00:00+00:00'").Check(testkit.Rows("0"))
+		tk.MustExec("set time_zone=default")
+		testPartialIndexReaderOutput(t, tk)
+		testPartialIndexTextQueries(t, tk)
+	})
+}
+
+func testPartialIndexReaderOutput(t *testing.T, tk *testkit.TestKit) {
+	t.Helper()
+	tk.MustExec("create table s(v tinyint, a bigint, key ix(a) where v is not null)")
+	tk.MustExec("insert into s values (null,1),(1,2),(1,3)")
+	tk.MustExec("create table r(a bigint, b bigint)")
+	tk.MustExec("insert into r values (1,4),(2,4),(3,4)")
+
+	// v is narrower than a. TopN needs a to sort, and the join references a twice.
+	// If either uses v as an output placeholder, the reader must supply it.
+	top := "select 1 from s where v is not null order by a limit 1"
+	join := "select count(*) from s join r on s.a=r.a and s.a+1<r.b where s.v is not null"
+	for _, q := range []string{top, join} {
+		tk.MustQuery(q).Check(testkit.Rows("1"))
+	}
+
+	// A window with no arguments still exposes all of its child's output slots.
+	tk.MustExec("create table w(v varchar(128), a tinyint, key ix(a) where v is not null)")
+	tk.MustExec("insert into w values ('x',1),('y',2),(null,3)")
+	tk.MustQuery("select sum(1) over () from w force index(ix) where a>0 and v is not null").Check(testkit.Rows("2", "2"))
+
+	// A candidate partial index must not remove a root filter from ordinary index merge.
+	tk.MustExec("create table m(id int primary key, a int, b int, v set('x'), key ix(a) where v is not null, key x(a), key y(b))")
+	tk.MustExec("insert into m values(1,1,1,null),(2,1,2,'x'),(3,2,1,'x')")
+	for _, tc := range []struct{ cond, rows string }{{"(a=1 or b=1)", "2,3"}, {"a=1 and b=1", "<nil>"}} {
+		query := "select /*+ use_index_merge(m,x,y) */ group_concat(id order by id) from m where " + tc.cond + " and v is not null"
+		tk.MustQuery("explain format='brief' " + query).CheckContain("IndexMerge")
+		tk.MustQuery(query).Check(testkit.Rows(tc.rows))
+	}
+	tk.MustExec("delete /*+ use_index_merge(m,x,y) */ from m where (a=1 or b=1) and v is not null")
+	tk.MustQuery("select id from m").Check(testkit.Rows("1"))
+
+	// Index eligibility must not put a logical projection above a table scan.
+	tk.MustExec("create table payload(v tinyint, a bigint, p bigint, key ix(a) where v is not null)")
+	tk.MustQuery("explain format='brief' select sum(p) from payload where v is not null").CheckContain("data:HashAgg")
+	tk.MustQuery("explain format='brief' select p from payload where v is not null order by p limit 10").CheckContain("data:TopN")
+
+	// UnionScan needs v to check dirty rows even though the query only returns a.
+	rows := "select a from s force index(ix) where v is not null order by a"
+	tk.MustExec("begin")
+	tk.MustExec("update s set v=1 where a=1")
+	tk.MustExec("update s set v=null where a=2")
+	tk.MustExec("delete from s where a=3")
+	tk.MustExec("insert into s values (1,4),(null,5)")
+	tk.MustQuery("explain format='brief' " + rows).MultiCheckContain([]string{"UnionScan", "IndexLookUp"})
+	tk.MustQuery(rows).Check(testkit.Rows("1", "4"))
+	tk.MustExec("rollback")
+	tk.MustQuery(rows).Check(testkit.Rows("2", "3"))
+}
+
+func testPartialIndexTextQueries(t *testing.T, tk *testkit.TestKit) {
+	t.Helper()
+	tk.MustExec(`create table cells(tenant int, sheet int, col_id int, row_id int,
+		txt text, k varchar(24), num decimal(8,2), state int,
+		primary key(tenant,sheet,row_id,col_id) clustered,
+		key txt_idx(tenant,sheet,col_id,k,row_id) where txt is not null,
+		key num_idx(tenant,sheet,col_id,row_id) where num is not null)`)
+	tk.MustExec("create table headers(id int primary key, hidden int, created int)")
+	tk.MustExec(`insert into cells values
+		(1,1,10,1,'foo','foo',null,null),(1,1,10,2,'food','food',null,null),(1,1,10,3,null,'foo',null,null),
+		(1,1,20,1,null,null,null,1),(1,1,20,2,null,null,null,1),
+		(1,1,10,4,'fool','fool',null,null),
+		(1,1,30,1,null,null,12,null),(1,1,30,2,null,null,15,null),(1,1,30,4,null,null,40,null)`)
+	tk.MustExec("insert into headers values(1,0,20),(2,0,10),(3,1,30)")
+	from := " from cells c force index(txt_idx) "
+	text := "c.tenant=1 and c.sheet=1 and c.col_id=10 and c.txt is not null"
+	status := "exists (select 1 from cells e where e.tenant=c.tenant and e.sheet=c.sheet and e.row_id=c.row_id and e.col_id=20 and e.state=1)"
+	visible := "not exists (select 1 from headers h where h.id=c.row_id and h.hidden=1)"
+	sorted := "select c.row_id,c.k" + from + "join cells f force index(num_idx) on f.tenant=c.tenant and f.sheet=c.sheet and f.row_id=c.row_id " +
+		"where " + text + " and c.k is not null and f.col_id=30 and f.num>=10 and f.num<20 and f.num is not null and " + visible
+	for _, tc := range []struct {
+		sql  string
+		rows []string
+	}{
+		{"select count(*)" + from + "where " + text + " and c.k='foo' and " + status + " and " + visible, []string{"1"}},
+		{"select h.id,h.created from headers h where h.hidden=0 and h.id in (select c.row_id" + from + "where " + text + " and c.k='foo' and " + status + ") order by h.created,h.id limit 5", []string{"1 20"}},
+		{sorted + " order by c.k,c.row_id limit 5", []string{"1 foo", "2 food"}},
+		{sorted + " order by c.k desc,c.row_id desc limit 5", []string{"2 food", "1 foo"}},
+		{"select count(*)" + from + "where " + text + " and c.k like 'fo%' and " + visible, []string{"3"}},
+		{"select count(*)" + from + "where " + text + " and c.k='foo' and " + visible, []string{"1"}},
+	} {
+		plan := tk.MustQuery("explain format='brief' " + tc.sql)
+		plan.CheckContain("table:c, index:txt_idx")
+		for _, row := range plan.Rows() {
+			if row[3] == "table:c" {
+				require.NotContains(t, row[0], "TableRowIDScan", tc.sql)
+			}
+		}
+		tk.MustQuery(tc.sql).Check(testkit.Rows(tc.rows...))
+	}
+}
+
+// TestSingleScanUnderJoin checks that an index that covers the query once the conditions are
+// pushed down is read in a single scan under a join too. Join reorder derives stats, and so
+// IsSingleScan, before the last column pruning, while a column that only a pushed-down
+// condition uses is still required by the parent of the data source.
+func TestSingleScanUnderJoin(t *testing.T) {
+	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
+		tk.MustExec("use test")
+		tk.MustExec("drop table if exists t, k")
+		tk.MustExec("create table t (id int primary key, b int, c varchar(20), d int, key ibc(b, c(5)))")
+		tk.MustExec("create table k (id int primary key)")
+		tk.MustExec("insert into t values (1, 1, null, 1), (2, 1, 'abcdefg', 2), (3, 1, null, 3), (4, 2, null, 4)")
+		tk.MustExec("insert into k values (1), (2), (3), (4)")
+		for _, tc := range []struct {
+			sql        string
+			singleScan bool
+			result     []string
+		}{
+			// `c is null` is covered by the prefix of c, so t is read in a single scan.
+			{"select /*+ use_index(t, ibc) hash_join(t) */ count(*) from k join t on t.id = k.id where t.b = 1 and t.c is null", true, []string{"2"}},
+			{"select /*+ use_index(t, ibc) merge_join(t) */ k.id from k join t on t.id = k.id where t.b = 1 and t.c is null order by k.id", true, []string{"1", "3"}},
+			{"select /*+ inl_join(t) use_index(t, ibc) */ k.id, t.id from k join t on t.b = k.id where t.c is null order by k.id, t.id", true, []string{"1 1", "1 3", "2 4"}},
+			// Columns that the index does not have, or only has a prefix of, still need the table.
+			{"select /*+ use_index(t, ibc) hash_join(t) */ k.id, t.d from k join t on t.id = k.id where t.b = 1 and t.c is null order by k.id", false, []string{"1 1", "3 3"}},
+			{"select /*+ use_index(t, ibc) hash_join(t) */ k.id, t.c from k join t on t.id = k.id where t.b = 1 and t.c is null order by k.id", false, []string{"1 <nil>", "3 <nil>"}},
+			{"select /*+ use_index(t, ibc) hash_join(t) */ k.id from k join t on t.id = k.id where t.b = 1 and t.c = 'abcdefg' order by k.id", false, []string{"2"}},
+		} {
+			plan := fmt.Sprintf("%v", tk.MustQuery("explain format = 'brief' "+tc.sql).Rows())
+			require.Contains(t, plan, "index:ibc", tc.sql)
+			if tc.singleScan {
+				require.NotContains(t, plan, "IndexLookUp", tc.sql)
+			} else {
+				require.Contains(t, plan, "IndexLookUp", tc.sql)
+			}
+			tk.MustQuery(tc.sql).Check(testkit.Rows(tc.result...))
+		}
+	})
 }
