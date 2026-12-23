@@ -21,14 +21,14 @@
 //! parallel path is Go's: a data fetcher, `partialConcurrency` partial
 //! workers that each shuffle one mapper to every final worker, and
 //! `finalConcurrency` final workers that merge and send, connected by Go's
-//! channels. Go starts a goroutine for each at once, and two more that wait
-//! for them. Here a partial worker starts with its first chunk, the last one to
-//! end starts the final workers, and an input of one chunk runs those on the
-//! goroutine it is on.
+//! channels. Go makes them all, each with its chunks and mappers, and starts a
+//! goroutine for each at once, and two more that wait for them. Here a partial
+//! worker is made for its first chunk, the last one to end makes the final
+//! workers, and an input of one chunk runs those on the goroutine it is on.
 
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
-use tidb_goruntime::sync::Mutex;
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 use tidb_goruntime::goroutine::GiveBack;
@@ -52,7 +52,7 @@ use crate::agg_hash_base_worker::BaseHashAggWorker;
 use crate::agg_hash_final_worker::HashAggFinalWorker;
 use crate::agg_hash_partial_worker::{HashAggInput, HashAggPartialWorker, PartialWorkerSpillState};
 use crate::agg_spill::{AggSpillDiskAction, ParallelAggSpillDiskAction, ParallelHashAggSpillHelper};
-use crate::agg_util::{get_group_key, recover_hash_agg, AfFinalResult, AfterStage, GroupKeys, WaitGroup};
+use crate::agg_util::{get_group_key, recover_hash_agg, AfFinalResult, AfterStage, GroupKeys, ShuffledMappers, WaitGroup};
 use crate::stats::HashAggRuntimeStats;
 
 /// The construction a `HashAggExec` needs from Go's executor builder.
@@ -94,15 +94,110 @@ struct ParallelExec<C: Columns + Send + Sync + 'static> {
     child_back: Option<Receiver<Box<dyn Executor>>>,
 }
 
+/// What the first `Next` starts the fetcher and the workers with.
 struct PendingWorkers<C: Columns + Send + Sync + 'static> {
     input_ch: Receiver<HashAggInput>,
-    partial_input_chs: Vec<Sender<Option<Chunk>>>,
-    final_output_sender: Sender<AfFinalResult>,
-    finish_rx: Receiver<()>,
-    partial_workers: Vec<HashAggPartialWorker<C>>,
-    final_workers: Vec<HashAggFinalWorker<C>>,
-    partial_states: Vec<Arc<Mutex<PartialWorkerSpillState>>>,
+    /// The fetcher's first input.
+    first_input: Chunk,
+    partial: PartialWorkers<C>,
+    final_worker: BaseHashAggWorker<C>,
+}
+
+/// Go `initPartialWorkers`: makes the partial workers, each when its first
+/// chunk comes.
+struct PartialWorkers<C: Columns + Send + Sync + 'static> {
+    base: Arc<BaseHashAggWorker<C>>,
+    output: Arc<ShuffledMappers>,
+    give_back_ch: Sender<HashAggInput>,
+    group_by_items: Arc<Vec<Expression>>,
     inflight_chunk_sync: Arc<WaitGroup>,
+    /// The executor's chunk allocator.
+    meta: ExecutorMeta,
+    child_field_types: Vec<FieldType>,
+    final_concurrency: usize,
+    /// The usage of an empty input chunk. `Open` charges two for each worker,
+    /// the one it holds and the one the fetcher fills.
+    empty_chunk_usage: i64,
+}
+
+/// A partial worker the fetcher started.
+struct StartedPartialWorker {
+    /// Go `partialInputChs[i]`; dropping it is Go's `close`.
+    input_ch: Sender<Chunk>,
+    state: Arc<Mutex<PartialWorkerSpillState>>,
+}
+
+impl StartedPartialWorker {
+    fn state(&self) -> MutexGuard<'_, PartialWorkerSpillState> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl<C: Columns + Send + Sync + 'static> PartialWorkers<C> {
+    /// Go `chunk.New(e.Children(0).RetFieldTypes(), 0, e.MaxChunkSize())`.
+    fn new_input(&self) -> Chunk {
+        Chunk::new(&self.child_field_types, 0, self.meta.max_chunk_size())
+    }
+
+    /// Starts worker `id` with its first chunk; `after_partial` follows the
+    /// stage.
+    fn start(&self, id: usize, chunk: Chunk, after_partial: &Arc<AfterStage>) -> StartedPartialWorker {
+        // Go `e.NewChunkWithCapacity(e.Children(0).RetFieldTypes(), 0,
+        // e.MaxChunkSize())`: the executor's `AllocPool`, whose chunk may be
+        // larger than the one `Open` charged.
+        let chk = self.meta.new_chunk_with_capacity(&self.child_field_types, 0, self.meta.max_chunk_size());
+        let _ = self.base.mem_tracker.consume(chk.memory_usage() - self.empty_chunk_usage);
+        let mappers = std::iter::repeat_with(new_agg_partial_result_mapper).take(self.final_concurrency).collect();
+        let state = Arc::new(Mutex::new(PartialWorkerSpillState::new(mappers)));
+        let (input_sender, input_ch) = bounded(1);
+        input_sender.send(chunk).expect("the worker's end of an empty channel is here");
+        let worker = HashAggPartialWorker {
+            partial_result_num_in_row: self.base.get_partial_result_slice_len_consider_byte_align(),
+            base: Arc::clone(&self.base),
+            input_ch,
+            output: Arc::clone(&self.output),
+            give_back_ch: self.give_back_ch.clone(),
+            state: Arc::clone(&state),
+            group_by_items: Arc::clone(&self.group_by_items),
+            group_key_buf: GroupKeys::new(),
+            chk,
+            inflight_chunk_sync: Arc::clone(&self.inflight_chunk_sync),
+            holding_inflight: false,
+            id,
+        };
+        let after_partial = Arc::clone(after_partial);
+        tidb_goruntime::worker_pool::spawn_lane_detached("hashagg-partial", move || {
+            worker.run();
+            drop(after_partial);
+        });
+        StartedPartialWorker { input_ch: input_sender, state }
+    }
+
+    /// Go `spill`: every partial worker's maps to disk, in parallel. One that
+    /// did not start has nothing in its maps.
+    fn spill(&self, workers: &[Option<StartedPartialWorker>]) {
+        self.base.spill_helper.set_in_spilling();
+        let handles: Vec<_> = workers
+            .iter()
+            .flatten()
+            .map(|worker| {
+                let (state, base) = (Arc::clone(&worker.state), Arc::clone(&self.base));
+                tidb_goruntime::worker_pool::spawn_lane("hashagg-spill", move || {
+                    recover_hash_agg(&base.output_ch, || {
+                        let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Err(error) = state.spill_data_to_disk(&base.agg_funcs, &base.spill_helper, &base.mem_tracker) {
+                            base.send_error(error);
+                            base.spill_helper.set_error();
+                        }
+                    });
+                })
+            })
+            .collect();
+        for handle in handles {
+            let _ = handle.recv();
+        }
+        self.base.spill_helper.set_spill_triggered();
+    }
 }
 
 /// Go `HashAggExec`.
@@ -302,23 +397,15 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         }
         self.is_child_return_empty = true;
         let (final_output_sender, final_output_ch) = bounded(final_concurrency + partial_concurrency + 1);
-        let (input_sender, input_ch) = bounded::<HashAggInput>(partial_concurrency);
-        let (finish_sender, finish_rx) = bounded::<()>(1);
-        let partial_input: Vec<(Sender<Option<Chunk>>, Receiver<Option<Chunk>>)> = (0..partial_concurrency).map(|_| bounded(1)).collect();
-        let partial_output: Vec<(Sender<AggPartialResultMapper>, Receiver<AggPartialResultMapper>)> =
-            (0..final_concurrency).map(|_| bounded(partial_concurrency)).collect();
+        let (give_back_ch, input_ch) = bounded::<HashAggInput>(partial_concurrency);
+        let (finish_sender, finish_ch) = bounded::<()>(1);
 
-        let inflight_chunk_sync = WaitGroup::new(0);
         let is_tracker_enabled = self.track_aggregate_memory_usage && self.memory.tmp_storage_on_oom();
-        // The intermediate results spill too: one more column.
-        let base_ret_type_num = self.meta.ret_field_types().len();
-        let mut spill_chunk_field_types = vec![FieldType::new(tidb_datatype::FieldTypeCode::VarString); base_ret_type_num];
-        spill_chunk_field_types.push(FieldType::new(tidb_datatype::FieldTypeCode::String));
         let spill_helper = Arc::new(ParallelHashAggSpillHelper::new(
             &self.mem_tracker,
             Arc::clone(&self.partial_agg_funcs),
             Arc::clone(&self.final_agg_funcs),
-            spill_chunk_field_types,
+            self.meta.ret_field_types().len(),
             self.meta.init_cap(),
             self.meta.max_chunk_size(),
             self.memory.spill_storage(),
@@ -327,105 +414,59 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             let disk_tracker = self.reset_disk_tracker();
             disk_tracker.attach_to(self.memory.stmt_disk_tracker());
             *spill_helper.disk_tracker.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(disk_tracker);
-            let action = ParallelAggSpillDiskAction::new_for_helper(&self.mem_tracker, Arc::clone(&spill_helper));
+            let action = ParallelAggSpillDiskAction::new(&self.mem_tracker, Arc::clone(&spill_helper));
             self.memory.session_tracker().fallback_old_and_set_new_action_for_soft_limit(Arc::clone(&action) as ArcAction);
             self.parallel_agg_spill_action = Some(action);
         }
         self.spill_helper = Some(Arc::clone(&spill_helper));
 
         // Go `initRuntimeStats`.
-        // Go appends each worker's stats here, on Open's goroutine; they are
-        // shared once Open is done.
-        let mut stats = self.runtime_stats.as_ref().map(|_| HashAggRuntimeStats::new(partial_concurrency, final_concurrency));
-
-        let max_chunk_size = self.meta.max_chunk_size();
-        // Every worker's chunks and empty mappers (each has a bucket), charged
-        // once: the tracker's ancestors are shared by the whole server.
-        let mut mem_usage = 0;
-        let mut partial_workers = Vec::with_capacity(partial_concurrency);
-        let mut partial_states = Vec::with_capacity(partial_concurrency);
-        for (id, (sender, receiver)) in partial_input.iter().enumerate() {
-            let mut partial_results_map = Vec::with_capacity(final_concurrency);
-            for _ in 0..final_concurrency {
-                let r = new_agg_partial_result_mapper();
-                mem_usage += r.bytes() as i64;
-                partial_results_map.push(r);
-            }
-            let mut base = BaseHashAggWorker::new(finish_rx.clone(), Arc::clone(&self.partial_agg_funcs), Arc::clone(&self.mem_tracker));
-            base.stats = stats.as_mut().map(HashAggRuntimeStats::partial_worker);
-            // Go `e.NewChunkWithCapacity(e.Children(0).RetFieldTypes(), 0,
-            // e.MaxChunkSize())`: the executor's `AllocPool`.
-            let chk = self.meta.new_chunk_with_capacity(&self.child_field_types, 0, max_chunk_size);
-            mem_usage += chk.memory_usage();
-            let state = Arc::new(Mutex::new(PartialWorkerSpillState::new(partial_results_map)));
-            partial_states.push(Arc::clone(&state));
-            let mut worker = HashAggPartialWorker {
-                partial_result_num_in_row: 0,
-                state,
-                spill_helper: Arc::clone(&spill_helper),
-                inflight_chunk_sync: Arc::clone(&inflight_chunk_sync),
-                input_closed: false,
-                holding_inflight: false,
-                id,
-                base,
+        self.stats = self.runtime_stats.as_ref().map(|_| Arc::new(HashAggRuntimeStats::new(partial_concurrency, final_concurrency)));
+        let first_input = Chunk::new(&self.child_field_types, 0, self.meta.max_chunk_size());
+        let partial = PartialWorkers {
+            base: Arc::new(BaseHashAggWorker {
+                finish_ch: finish_ch.clone(),
+                agg_funcs: Arc::clone(&self.partial_agg_funcs),
+                stats: self.stats.clone().map(|stats| (stats, HashAggRuntimeStats::partial_worker as _)),
+                mem_tracker: Arc::clone(&self.mem_tracker),
                 ctx: Arc::clone(&self.ctx),
-                input_ch: receiver.clone(),
-                input_ch_sender: sender.clone(),
-                output_chs: partial_output.iter().map(|(sender, _)| sender.clone()).collect(),
-                global_output_ch: final_output_sender.clone(),
-                give_back_ch: input_sender.clone(),
-                group_by_items: Arc::clone(&self.group_by_items),
-                group_key_buf: GroupKeys::new(),
-                chk,
-            };
-            worker.partial_result_num_in_row = worker.base.get_partial_result_slice_len_consider_byte_align();
+                output_ch: final_output_sender.clone(),
+                spill_helper: Arc::clone(&spill_helper),
+            }),
+            output: Arc::default(),
+            give_back_ch,
+            group_by_items: Arc::clone(&self.group_by_items),
+            inflight_chunk_sync: WaitGroup::new(0),
+            meta: self.meta.clone(),
+            child_field_types: self.child_field_types.clone(),
+            final_concurrency,
+            empty_chunk_usage: first_input.memory_usage(),
+        };
+        let final_worker = BaseHashAggWorker {
+            finish_ch,
+            agg_funcs: Arc::clone(&self.final_agg_funcs),
+            stats: self.stats.clone().map(|stats| (stats, HashAggRuntimeStats::final_worker as _)),
+            mem_tracker: Arc::clone(&self.mem_tracker),
+            ctx: Arc::clone(&self.ctx),
+            output_ch: final_output_sender,
+            spill_helper,
+        };
+        for _ in 0..partial_concurrency {
             tidb_failpoint::eval(
                 "github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic",
             );
-            let input = HashAggInput { chk: Chunk::new(&self.child_field_types, 0, max_chunk_size), give_back_ch: sender.clone(), worker: id };
-            mem_usage += input.chk.memory_usage();
-            input_sender.send(input).expect("inputCh holds one input per partial worker");
-            partial_workers.push(worker);
         }
-
-        let mut final_workers = Vec::with_capacity(final_concurrency);
-        for (_, receiver) in &partial_output {
-            let mut base = BaseHashAggWorker::new(finish_rx.clone(), Arc::clone(&self.final_agg_funcs), Arc::clone(&self.mem_tracker));
-            base.stats = stats.as_mut().map(HashAggRuntimeStats::final_worker);
-            let partial_result_map = new_agg_partial_result_mapper();
-            mem_usage += partial_result_map.bytes() as i64;
-            let (holder_sender, holder_receiver) = bounded(1);
-            holder_sender.send(Chunk::new(self.meta.ret_field_types(), 0, max_chunk_size)).expect("an empty holder channel");
-            final_workers.push(HashAggFinalWorker {
-                base,
-                ctx: Arc::clone(&self.ctx),
-                partial_result_map,
-                input_ch: receiver.clone(),
-                output_ch: final_output_sender.clone(),
-                final_result_holder_ch: holder_receiver,
-                final_result_holder_sender: holder_sender,
-                spill_helper: Arc::clone(&spill_helper),
-                restored_agg_result_mapper_mem: 0,
-                hash_state_stats: self.hash_state_stats.clone(),
-            });
-        }
-        self.mem_tracker.consume(mem_usage)?;
+        // Go charges each worker's chunks and empty mappers (each has a
+        // bucket) as it makes them, all here.
+        let mappers = (partial_concurrency * final_concurrency + final_concurrency) as i64;
+        let chunks = 2 * partial_concurrency as i64;
+        self.mem_tracker.consume(chunks * partial.empty_chunk_usage + mappers * new_agg_partial_result_mapper().bytes() as i64)?;
         self.parallel = Some(ParallelExec {
             finish_ch: Some(finish_sender),
             final_output_ch,
-            pending: Some(PendingWorkers {
-                input_ch,
-                partial_input_chs: partial_input.into_iter().map(|(sender, _)| sender).collect(),
-                final_output_sender,
-                finish_rx,
-                partial_workers,
-                final_workers,
-                partial_states,
-                inflight_chunk_sync,
-            }),
+            pending: Some(PendingWorkers { input_ch, first_input, partial, final_worker }),
             child_back: None,
         });
-        self.stats = stats.map(Arc::new);
         self.parallel_exec_valid = true;
         self.executed = false;
         Ok(())
@@ -437,8 +478,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         let Some(pending) = self.parallel.as_mut().and_then(|parallel| parallel.pending.take()) else {
             return;
         };
-        let PendingWorkers { input_ch, partial_input_chs, final_output_sender, finish_rx, partial_workers, final_workers, partial_states, inflight_chunk_sync } = pending;
-        let spill_helper = Arc::clone(self.spill_helper.as_ref().expect("the parallel path has its spill helper"));
+        let PendingWorkers { input_ch, first_input, partial, final_worker } = pending;
 
         // Go `fetchChildData`.
         let (child_tx, child_rx) = bounded::<Box<dyn Executor>>(1);
@@ -454,120 +494,102 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             },
         );
         let partial_start = Instant::now();
+        let (partial_concurrency, final_concurrency) = (self.partial_concurrency, self.final_concurrency);
+        let more_chunks_than_one = Arc::new(AtomicBool::new(false));
         // Go `waitPartialWorkerAndCloseOutputChs`, then the final workers,
-        // which start once every partial worker ends.
-        let (more_chunks_than_one, after_partial) = {
-            let more_chunks_than_one = Arc::new(AtomicBool::new(false));
-            let parallel = Arc::clone(&more_chunks_than_one);
+        // which start once every partial worker ends. The fetcher holds the
+        // stage too, and this goroutine does not: it reads what the final
+        // workers send, so they must never run on it.
+        let after_partial = {
+            let more_chunks_than_one = Arc::clone(&more_chunks_than_one);
             let input_ch = input_ch.clone();
-            let mem_tracker = Arc::clone(&self.mem_tracker);
+            let shuffled = Arc::clone(&partial.output);
+            let ret_field_types = Arc::clone(self.meta.ret_field_types_shared());
+            let max_chunk_size = self.meta.max_chunk_size();
+            let hash_state_stats = self.hash_state_stats.clone();
             let stats = self.stats.clone();
-            let final_output_sender = final_output_sender.clone();
-            let next = AfterStage::new(move || {
+            AfterStage::new(move || {
+                let base = Arc::new(final_worker);
                 // The inputs left in `inputCh` release their chunks.
                 while let Ok(input) = input_ch.try_recv() {
-                    let _ = mem_tracker.consume(-input.chk.memory_usage());
+                    let _ = base.mem_tracker.consume(-input.chk.memory_usage());
                 }
                 if let Some(stats) = &stats {
                     stats.add_partial_wall_time(partial_start);
                 }
+                // Go `initFinalWorkers`.
+                let workers = shuffled.take().take(final_concurrency).enumerate().map(|(id, input)| HashAggFinalWorker {
+                    base: Arc::clone(&base),
+                    id,
+                    ret_field_types: Arc::clone(&ret_field_types),
+                    max_chunk_size,
+                    partial_result_map: new_agg_partial_result_mapper(),
+                    input,
+                    final_result_holder: None,
+                    restored_agg_result_mapper_mem: 0,
+                    hash_state_stats: hash_state_stats.clone(),
+                });
                 // Go `waitFinalWorkerAndCloseFinalOutput`: the last sender
                 // goes, which closes the output, after the wall time.
+                let output_ch = base.output_ch.clone();
                 let after_final = AfterStage::new(move || {
                     if let Some(stats) = &stats {
                         stats.add_final_wall_time(partial_start);
                     }
-                    drop(final_output_sender);
+                    drop(output_ch);
                 });
-                if parallel.load(SeqCst) {
-                    for worker in final_workers {
-                        let after_final = Arc::clone(&after_final);
-                        tidb_goruntime::worker_pool::spawn_lane_detached("hashagg-final", move || {
-                            worker.run();
-                            drop(after_final);
-                        });
-                    }
-                } else {
+                for worker in workers {
                     // One input chunk: each worker has at most one mapper,
                     // nothing to merge into it, and all their groups fit in
                     // one chunk. That is not worth a goroutine each.
-                    for worker in final_workers {
+                    if !more_chunks_than_one.load(SeqCst) {
                         worker.run();
+                        continue;
                     }
+                    let after_final = Arc::clone(&after_final);
+                    tidb_goruntime::worker_pool::spawn_lane_detached("hashagg-final", move || {
+                        worker.run();
+                        drop(after_final);
+                    });
                 }
-            });
-            (more_chunks_than_one, next)
-        };
-        // A partial worker starts with the first chunk that comes to it. The
-        // fetcher holds the stage too, and this goroutine does not: it reads
-        // what the final workers send, so they must never run on it.
-        let start_worker = move |worker: HashAggPartialWorker<C>| {
-            let after_partial = Arc::clone(&after_partial);
-            tidb_goruntime::worker_pool::spawn_lane_detached("hashagg-partial", move || {
-                worker.run();
-                drop(after_partial);
-            });
+            })
         };
         let fetcher = {
             let mut fetcher_child = fetcher_child;
-            let mut waiting: Vec<_> = partial_workers.into_iter().map(Some).collect();
-            let mem_tracker = Arc::clone(&self.mem_tracker);
-            let finish_rx = finish_rx.clone();
-            let input_ch = input_ch.clone();
-            let final_output_sender = final_output_sender.clone();
             // Go hands the fetcher `ctx`: its child's regions open under
             // this `Next`'s.
             let span = tidb_tracing::current_span();
-            let inflight_chunk_sync = Arc::clone(&inflight_chunk_sync);
-            let spill_helper = Arc::clone(&spill_helper);
-            let agg_funcs = Arc::clone(&self.partial_agg_funcs);
-            // Go `spill`: every partial worker's maps to disk, in parallel.
-            let spill = {
-                let spill_helper = Arc::clone(&spill_helper);
-                let mem_tracker = Arc::clone(&mem_tracker);
-                let final_output_sender = final_output_sender.clone();
-                let partial_states = partial_states.clone();
-                move || {
-                    spill_helper.set_in_spilling();
-                    let handles: Vec<_> = partial_states
-                        .iter()
-                        .map(|state| {
-                            let (state, agg_funcs, spill_helper, mem_tracker, final_output_sender) =
-                                (Arc::clone(state), Arc::clone(&agg_funcs), Arc::clone(&spill_helper), Arc::clone(&mem_tracker), final_output_sender.clone());
-                            tidb_goruntime::worker_pool::spawn_lane("hashagg-spill", move || {
-                                let output = final_output_sender.clone();
-                                recover_hash_agg(&output, || {
-                                    let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    if let Err(error) = state.spill_data_to_disk(&agg_funcs, &spill_helper, &mem_tracker) {
-                                        let _ = final_output_sender.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });
-                                        spill_helper.set_error();
-                                    }
-                                });
-                            })
-                        })
-                        .collect();
-                    for handle in handles {
-                        let _ = handle.recv();
-                    }
-                    spill_helper.set_spill_triggered();
-                }
-            };
             move || {
                 let _span = tidb_tracing::with_thread_span(span);
-                let output = final_output_sender.clone();
+                let base = Arc::clone(&partial.base);
+                let (mem_tracker, spill_helper) = (&base.mem_tracker, &base.spill_helper);
+                let mut workers: Vec<Option<StartedPartialWorker>> = Vec::new();
+                workers.resize_with(partial_concurrency, || None);
+                // Go's `inputCh` starts with an input for each worker. Here
+                // they are made as the fetcher comes to them.
+                let mut first_input = Some(first_input);
+                let mut inputs = 0;
                 let mut chunks = 0_usize;
-                recover_hash_agg(&output, || loop {
-                    let mut input = select! {
-                        recv(finish_rx) -> _ => break,
-                        recv(input_ch) -> input => match input {
-                            Ok(input) => input,
-                            Err(_) => break,
-                        },
+                recover_hash_agg(&base.output_ch, || loop {
+                    let mut input = if inputs < partial_concurrency {
+                        if base.check_finish_ch_closed() {
+                            break;
+                        }
+                        inputs += 1;
+                        HashAggInput { chk: first_input.take().unwrap_or_else(|| partial.new_input()), worker: inputs - 1 }
+                    } else {
+                        select! {
+                            recv(base.finish_ch) -> _ => break,
+                            recv(input_ch) -> input => match input {
+                                Ok(input) => input,
+                                Err(_) => break,
+                            },
+                        }
                     };
                     let m_size = input.chk.memory_usage();
                     let result = fetcher_child.get_mut().next(&mut input.chk);
                     if let Err(error) = result {
-                        let _ = final_output_sender.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });
+                        base.send_error(error);
                         let _ = mem_tracker.consume(-m_size);
                         break;
                     }
@@ -581,17 +603,19 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                     // Go `recoveryHashAgg`: a kill met here is the fetcher's
                     // error on `finalOutputCh`.
                     if let Err(stop) = mem_tracker.consume(input.chk.memory_usage() - m_size) {
-                        let _ = final_output_sender.send(AfFinalResult { chk: None, err: Some(stop.into()), give_back_ch: None });
+                        base.send_error(stop.into());
                         break;
                     }
-                    inflight_chunk_sync.add();
+                    partial.inflight_chunk_sync.add();
                     chunks += 1;
                     if chunks == 2 {
                         more_chunks_than_one.store(true, SeqCst);
                     }
-                    let _ = input.give_back_ch.send(Some(input.chk));
-                    if let Some(worker) = waiting[input.worker].take() {
-                        start_worker(worker);
+                    match &mut workers[input.worker] {
+                        Some(worker) => {
+                            let _ = worker.input_ch.send(input.chk);
+                        }
+                        new => *new = Some(partial.start(input.worker, input.chk, &after_partial)),
                     }
                     // Go `spillIfNeed`.
                     if spill_helper.check_error() {
@@ -600,37 +624,43 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                     }
                     if spill_helper.check_need_spill() {
                         // Wait for every partial worker to finish its chunk.
-                        inflight_chunk_sync.wait();
-                        spill();
+                        partial.inflight_chunk_sync.wait();
+                        partial.spill(&workers);
                     }
                 });
                 // Wait for every partial worker to finish its chunk.
-                inflight_chunk_sync.wait();
+                partial.inflight_chunk_sync.wait();
                 if !spill_helper.is_no_spill() && !spill_helper.check_error() {
                     // Spill the remaining data.
-                    spill();
-                    for state in &partial_states {
-                        let ios = std::mem::take(&mut state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).spilled_chunks_io);
+                    partial.spill(&workers);
+                    for worker in workers.iter().flatten() {
+                        let ios = std::mem::take(&mut worker.state().spilled_chunks_io);
                         spill_helper.add_list_in_disks(ios);
                     }
                 }
                 // An error may leave disk files open.
-                for state in &partial_states {
-                    for io in &mut state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).spilled_chunks_io {
+                for worker in workers.iter().flatten() {
+                    for io in &mut worker.state().spilled_chunks_io {
                         io.close();
                     }
                 }
-                // Go `close(e.partialInputChs[i])`.
-                for (worker, partial_input_ch) in waiting.into_iter().zip(partial_input_chs) {
-                    match worker {
-                        Some(worker) => worker.retire(partial_start),
-                        None => {
-                            let _ = partial_input_ch.send(None);
-                        }
+                // The chunks `Open` charged for and nobody made: the inputs,
+                // and those of the workers no chunk came to. Such a worker of
+                // Go's has only waited for the fetcher's close.
+                let mut never_made = partial_concurrency - inputs;
+                for (id, worker) in workers.iter().enumerate() {
+                    if worker.is_none() {
+                        never_made += 1;
+                        base.update_wait_time(id, partial_start);
+                        base.update_worker_time(id, partial_start);
                     }
                 }
+                let _ = mem_tracker.consume(-(never_made as i64 * partial.empty_chunk_usage));
+                // Go `close(e.partialInputChs[i])`.
+                drop(workers);
                 // Before the final workers, which may run on this goroutine.
                 drop(fetcher_child);
+                drop(after_partial);
             }
         };
         tidb_goruntime::worker_pool::spawn_lane_detached("hashagg-fetch", fetcher);
@@ -1144,6 +1174,54 @@ mod finalization_error_tests {
         let error = exec.next(&mut chunk).expect_err("the kill reaches Next");
         assert!(matches!(error, ExecError::MemoryExceedForQuery { conn_id: 7 }), "{error:?}");
         exec.close().unwrap();
+    }
+
+    /// `Open` charges the chunks of every partial worker, and the workers no
+    /// chunk came to are never made: what is left charged at the end does
+    /// not depend on how many of them there were.
+    #[test]
+    fn a_parallel_hash_agg_returns_the_memory_of_the_workers_it_never_made() {
+        let key_type = FieldType::new(FieldTypeCode::LongLong);
+        let key = Expression::Column(tidb_expr::column::Column::new(0, key_type.clone()));
+        let left = |partial_concurrency: usize, rows: Vec<i64>| {
+            let desc = tidb_expression_aggregation::AggFuncDesc::new(&NoColumns, "count", vec![key.clone()], false).unwrap();
+            let (partial_desc, final_desc) = desc.split(&[0]);
+            let mut exec = HashAggExec::new(
+                meta(&[FieldType::new(FieldTypeCode::LongLong)]),
+                Box::new(Rows { meta: meta(&[key_type.clone()]), rows: Some(rows) }),
+                NoColumns,
+                tidb_variable::mem_quota::StatementMemory::default(),
+                HashAggExecBuild {
+                    partial_agg_funcs: vec![tidb_executor_aggfuncs::agg_builder::build(&NoColumns, &partial_desc, 0).unwrap()],
+                    final_agg_funcs: vec![tidb_executor_aggfuncs::agg_builder::build(&NoColumns, &final_desc, 0).unwrap()],
+                    group_by_items: vec![key.clone()],
+                    default_val: None,
+                    is_unparallel_exec: false,
+                    has_distinct: false,
+                    partial_concurrency,
+                    final_concurrency: 1,
+                    track_aggregate_memory_usage: true,
+                    enable_parallel_hashagg_spill: false,
+                },
+            );
+            exec.open().unwrap();
+            let mut chunk = exec.new_chunk();
+            loop {
+                exec.next(&mut chunk).unwrap();
+                if chunk.num_rows() == 0 {
+                    break;
+                }
+            }
+            let left = exec.mem_tracker.bytes_consumed();
+            exec.close().unwrap();
+            assert_eq!(exec.mem_tracker.bytes_consumed(), 0);
+            left
+        };
+        // Each partial worker's empty mapper stays charged to the end, as in Go.
+        let mapper = tidb_executor_aggfuncs::agg_func::new_agg_partial_result_mapper().bytes() as i64;
+        for rows in [Vec::new(), (0..20).collect::<Vec<_>>()] {
+            assert_eq!(left(5, rows.clone()) - left(1, rows), 4 * mapper);
+        }
     }
 
     /// Go `HashAggExec.hashStateStats` (db35d470666): every group the

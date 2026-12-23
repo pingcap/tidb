@@ -26,6 +26,7 @@ use tidb_chunk::chunk::Chunk;
 use tidb_codec::{COMPACT_BYTES_FLAG, NIL_FLAG, VARINT_FLAG};
 use tidb_datatype::{EvalType, FieldTypeCode, RuntimeCollator};
 use tidb_driver_error::ExecError;
+use tidb_executor_aggfuncs::agg_func::AggPartialResultMapper;
 use tidb_expr::expression::Expression;
 use tidb_exprctx::Columns;
 use tidb_goruntime::go_runtime::{go_64_next_slice_capacity_for_element, GoSliceElementLayout};
@@ -53,6 +54,26 @@ pub(crate) fn recover_hash_agg(output: &tidb_goruntime::chan::Sender<AfFinalResu
     }) {
         tracing::warn!(?error, "parallel hash aggregation panicked");
         let _ = output.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });
+    }
+}
+
+/// Go `partialOutputChs`: the mappers the partial workers hand to the final
+/// ones. The final workers start when every partial worker has ended, so
+/// nobody waits for a mapper: a list for all of them, not a channel each.
+#[derive(Default)]
+pub(crate) struct ShuffledMappers(std::sync::Mutex<Vec<Vec<AggPartialResultMapper>>>);
+
+impl ShuffledMappers {
+    /// One partial worker's mappers, one for each final worker.
+    pub(crate) fn push(&self, mappers: Vec<AggPartialResultMapper>) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(mappers);
+    }
+
+    /// Each final worker's mappers in turn, in the order they were pushed.
+    pub(crate) fn take(&self) -> impl Iterator<Item = Vec<AggPartialResultMapper>> {
+        let pushed = std::mem::take(&mut *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let mut pushed: Vec<_> = pushed.into_iter().map(Vec::into_iter).collect();
+        std::iter::repeat_with(move || pushed.iter_mut().filter_map(Iterator::next).collect())
     }
 }
 

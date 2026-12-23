@@ -36,13 +36,12 @@ use tidb_memory::Tracker;
 
 use crate::agg_hash_base_worker::BaseHashAggWorker;
 use crate::agg_spill::{ParallelHashAggSpillHelper, SPILLED_PARTITION_NUM};
-use crate::agg_util::{get_group_key, get_group_key_mem_usage, recover_hash_agg, AfFinalResult, GroupKeys, WaitGroup};
+use crate::agg_util::{get_group_key, get_group_key_mem_usage, recover_hash_agg, GroupKeys, ShuffledMappers, WaitGroup};
 
 /// Go `HashAggInput`: a chunk for the data fetcher to fill, and the partial
-/// worker it is bound to.
+/// worker it is bound to (Go's `giveBackCh`).
 pub(crate) struct HashAggInput {
     pub(crate) chk: Chunk,
-    pub(crate) give_back_ch: Sender<Option<Chunk>>,
     /// The worker's [`HashAggPartialWorker::id`].
     pub(crate) worker: usize,
 }
@@ -88,7 +87,7 @@ impl PartialWorkerSpillState {
         self.tmp_chk_for_spill = Some(spill_helper.get_new_spill_chunk());
         self.partitioned_keys_buf = (0..SPILLED_PARTITION_NUM).map(|_| Vec::new()).collect();
         for _ in 0..SPILLED_PARTITION_NUM {
-            let io = DataInDiskByChunks::new(spill_helper.spill_chunk_field_types.clone(), "", Arc::clone(&spill_helper.storage));
+            let io = DataInDiskByChunks::new(spill_helper.spill_chunk_field_types(), "", Arc::clone(&spill_helper.storage));
             if let Some(disk_tracker) = &disk_tracker {
                 io.disk_tracker().attach_to(disk_tracker);
             }
@@ -174,13 +173,11 @@ pub fn check_chunk_spill(chk: &Chunk) -> bool {
 
 /// Go `HashAggPartialWorker`.
 pub(crate) struct HashAggPartialWorker<C: Columns + Send + Sync + 'static> {
-    pub(crate) base: BaseHashAggWorker,
-    pub(crate) ctx: Arc<C>,
-    /// Go `inputCh`; `None` is Go's close.
-    pub(crate) input_ch: Receiver<Option<Chunk>>,
-    pub(crate) input_ch_sender: Sender<Option<Chunk>>,
-    pub(crate) output_chs: Vec<Sender<AggPartialResultMapper>>,
-    pub(crate) global_output_ch: Sender<AfFinalResult>,
+    pub(crate) base: Arc<BaseHashAggWorker<C>>,
+    /// Go `inputCh`: closed when the fetcher drops its sender.
+    pub(crate) input_ch: Receiver<Chunk>,
+    /// Go `outputChs`.
+    pub(crate) output: Arc<ShuffledMappers>,
     /// Go `giveBackCh`: the fetcher's `inputCh`.
     pub(crate) give_back_ch: Sender<HashAggInput>,
     pub(crate) partial_result_num_in_row: usize,
@@ -189,11 +186,8 @@ pub(crate) struct HashAggPartialWorker<C: Columns + Send + Sync + 'static> {
     pub(crate) group_key_buf: GroupKeys,
     /// Go `chk`: the input this worker swaps with each child chunk.
     pub(crate) chk: Chunk,
-    pub(crate) spill_helper: Arc<ParallelHashAggSpillHelper>,
     /// Go `inflightChunkSync`.
     pub(crate) inflight_chunk_sync: Arc<WaitGroup>,
-    /// Whether the fetcher's close (Go `close(inputCh)`) was received.
-    pub(crate) input_closed: bool,
     /// Whether the chunk being processed still owes Go's deferred
     /// `inflightChunkSync.Done()`.
     pub(crate) holding_inflight: bool,
@@ -224,22 +218,16 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
     }
 
     /// Go `getChildInput`.
-    fn get_child_input(&mut self) -> Option<Chunk> {
+    fn get_child_input(&self) -> Option<Chunk> {
         select! {
             recv(self.base.finish_ch) -> _ => None,
-            recv(self.input_ch) -> chk => match chk {
-                Ok(Some(chk)) => Some(chk),
-                Ok(None) | Err(_) => {
-                    self.input_closed = true;
-                    None
-                }
-            },
+            recv(self.input_ch) -> chk => chk.ok(),
         }
     }
 
     /// Go `fetchChunkAndProcess`.
     fn fetch_chunk_and_process(&mut self, has_error: &mut bool, need_shuffle: &mut bool) -> bool {
-        if self.spill_helper.check_error() {
+        if self.base.spill_helper.check_error() {
             *has_error = true;
             return false;
         }
@@ -248,12 +236,12 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
             return false;
         };
         self.holding_inflight = true;
-        self.base.update_wait_time(wait_start);
+        self.base.update_wait_time(self.id, wait_start);
 
         self.intest_during_partial_worker_run();
 
         self.chk.swap_columns(&mut chk);
-        let _ = self.give_back_ch.send(HashAggInput { chk, give_back_ch: self.input_ch_sender.clone(), worker: self.id });
+        let _ = self.give_back_ch.send(HashAggInput { chk, worker: self.id });
 
         let exec_start = Instant::now();
         let chk = std::mem::replace(&mut self.chk, Chunk::new_chunk_with_capacity(&[], 0));
@@ -266,7 +254,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
             self.process_error(error);
             return false;
         }
-        self.base.update_exec_time(exec_start);
+        self.base.update_exec_time(self.id, exec_start);
 
         // The intermediate data is not empty if reaching here.
         *need_shuffle = true;
@@ -320,26 +308,15 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
     fn finalize_worker_process(&mut self, need_shuffle: bool, has_error: bool) {
         // Consume every chunk until the fetcher's close, to avoid a hang of
         // the fetcher.
-        while !self.input_closed {
-            match self.input_ch.recv() {
-                Ok(Some(_)) => self.inflight_chunk_sync.done(),
-                Ok(None) | Err(_) => self.input_closed = true,
-            }
+        while self.input_ch.recv().is_ok() {
+            self.inflight_chunk_sync.done();
         }
         if self.base.check_finish_ch_closed() || has_error {
             return;
         }
-        if need_shuffle && self.spill_helper.is_spilled_chunks_io_empty() {
+        if need_shuffle && self.base.spill_helper.is_spilled_chunks_io_empty() {
             self.shuffle_interm_data();
         }
-    }
-
-    /// Go `run` for a worker no chunk came to: it waited since `start`, for
-    /// the fetcher's close.
-    pub(crate) fn retire(self, start: Instant) {
-        self.base.update_wait_time(start);
-        let _ = self.base.mem_tracker.consume(-self.chk.memory_usage());
-        self.base.update_worker_time(start);
     }
 
     /// Go `run`.
@@ -347,8 +324,8 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
         let start = Instant::now();
         let mut has_error = false;
         let mut need_shuffle = false;
-        let global_output_ch = self.global_output_ch.clone();
-        recover_hash_agg(&global_output_ch, || {
+        let base = Arc::clone(&self.base);
+        recover_hash_agg(&base.output_ch, || {
             intest_before_partial_worker_run();
             while self.fetch_chunk_and_process(&mut has_error, &mut need_shuffle) {}
         });
@@ -356,9 +333,9 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
             self.holding_inflight = false;
             self.inflight_chunk_sync.done();
         }
-        recover_hash_agg(&global_output_ch, || self.finalize_worker_process(need_shuffle, has_error));
+        recover_hash_agg(&base.output_ch, || self.finalize_worker_process(need_shuffle, has_error));
         let _ = self.base.mem_tracker.consume(-self.chk.memory_usage());
-        self.base.update_worker_time(start);
+        base.update_worker_time(self.id, start);
     }
 
     /// Go `updatePartialResult` fused with `getPartialResultsOfEachRow`:
@@ -367,7 +344,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
     /// partial results in the same lookup.
     fn update_partial_result(&mut self, chk: &Chunk) -> Result<(), ExecError> {
         let mem_size = get_group_key_mem_usage(&self.group_key_buf);
-        let result = get_group_key(&*self.ctx, chk, &mut self.group_key_buf, &self.group_by_items);
+        let result = get_group_key(&*self.base.ctx, chk, &mut self.group_key_buf, &self.group_by_items);
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic");
         self.base.mem_tracker.consume(get_group_key_mem_usage(&self.group_key_buf) - mem_size)?;
         result?;
@@ -413,7 +390,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
             }
             let rows = [chk.get_row(i)];
             for (af, partial_result) in self.base.agg_funcs.iter().zip(partial_results.iter_mut()) {
-                match af.update_partial_result(&*self.ctx, &rows, partial_result) {
+                match af.update_partial_result(&*self.base.ctx, &rows, partial_result) {
                     Ok(delta) => update_mem_delta += delta,
                     Err(err) => {
                         // Mirror Go two-phase accounting: newly allocated groups
@@ -439,14 +416,12 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
     /// Go `shuffleIntermData`: mapper `i` to final worker `i`.
     fn shuffle_interm_data(&mut self) {
         let maps = std::mem::take(&mut self.state().partial_results_map);
-        for (output_ch, map) in self.output_chs.iter().zip(maps) {
-            let _ = output_ch.send(map);
-        }
+        self.output.push(maps);
     }
 
     /// Go `processError`.
     fn process_error(&self, error: ExecError) {
-        let _ = self.global_output_ch.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });
-        self.spill_helper.set_error();
+        self.base.send_error(error);
+        self.base.spill_helper.set_error();
     }
 }

@@ -15,28 +15,32 @@
 //! Go `pkg/executor/aggregate/agg_hash_base_worker.go`.
 
 use std::sync::Arc;
+use std::time::Instant;
 
-use tidb_goruntime::chan::Receiver;
 use tidb_executor_aggfuncs::agg_func::AggFunc;
+use tidb_goruntime::chan::{Receiver, Sender};
 use tidb_memory::Tracker;
 
-use crate::stats::AggWorkerStat;
+use crate::agg_spill::ParallelHashAggSpillHelper;
+use crate::agg_util::AfFinalResult;
+use crate::stats::{AggWorkerStat, HashAggRuntimeStats};
 
-/// Go `baseHashAggWorker`.
-pub(crate) struct BaseHashAggWorker {
+/// Go `baseHashAggWorker`, and the other handles every worker of a stage
+/// has: one object the stage's workers share.
+pub(crate) struct BaseHashAggWorker<C> {
     /// Go `finishCh`: closed (every sender dropped) when the executor closes.
     pub(crate) finish_ch: Receiver<()>,
     pub(crate) agg_funcs: Arc<Vec<Box<dyn AggFunc>>>,
-    pub(crate) stats: Option<Arc<AggWorkerStat>>,
+    /// The aggregation's, and which of its workers' stats are this stage's.
+    pub(crate) stats: Option<(Arc<HashAggRuntimeStats>, fn(&HashAggRuntimeStats, usize) -> &AggWorkerStat)>,
     pub(crate) mem_tracker: Arc<Tracker>,
+    pub(crate) ctx: Arc<C>,
+    /// Go `finalOutputCh`.
+    pub(crate) output_ch: Sender<AfFinalResult>,
+    pub(crate) spill_helper: Arc<ParallelHashAggSpillHelper>,
 }
 
-impl BaseHashAggWorker {
-    /// Go `newBaseHashAggWorker`.
-    pub(crate) fn new(finish_ch: Receiver<()>, agg_funcs: Arc<Vec<Box<dyn AggFunc>>>, mem_tracker: Arc<Tracker>) -> Self {
-        Self { finish_ch, agg_funcs, stats: None, mem_tracker }
-    }
-
+impl<C> BaseHashAggWorker<C> {
     /// Go `getPartialResultSliceLenConsiderByteAlign`.
     pub(crate) fn get_partial_result_slice_len_consider_byte_align(&self) -> usize {
         let length = self.agg_funcs.len();
@@ -51,23 +55,33 @@ impl BaseHashAggWorker {
         matches!(self.finish_ch.try_recv(), Err(tidb_goruntime::chan::TryRecvError::Disconnected))
     }
 
-    pub(crate) fn update_wait_time(&self, since: std::time::Instant) {
-        if let Some(stats) = &self.stats {
-            stats.update_wait_time(since);
+    /// The `id`th worker's stats.
+    fn stat(&self, id: usize) -> Option<&AggWorkerStat> {
+        self.stats.as_ref().map(|(stats, of)| of(stats, id))
+    }
+
+    pub(crate) fn update_wait_time(&self, id: usize, since: Instant) {
+        if let Some(stat) = self.stat(id) {
+            stat.update_wait_time(since);
         }
     }
 
     /// Go `updateExecTime`: the time and one task.
-    pub(crate) fn update_exec_time(&self, since: std::time::Instant) {
-        if let Some(stats) = &self.stats {
-            stats.update_exec_time(since);
-            stats.add_task();
+    pub(crate) fn update_exec_time(&self, id: usize, since: Instant) {
+        if let Some(stat) = self.stat(id) {
+            stat.update_exec_time(since);
+            stat.add_task();
         }
     }
 
-    pub(crate) fn update_worker_time(&self, since: std::time::Instant) {
-        if let Some(stats) = &self.stats {
-            stats.update_worker_time(since);
+    pub(crate) fn update_worker_time(&self, id: usize, since: Instant) {
+        if let Some(stat) = self.stat(id) {
+            stat.update_worker_time(since);
         }
+    }
+
+    /// Sends a worker's error to the executor.
+    pub(crate) fn send_error(&self, error: tidb_driver_error::ExecError) {
+        let _ = self.output_ch.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });
     }
 }

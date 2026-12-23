@@ -322,6 +322,12 @@ impl ExecutorMeta {
         &self.ret_field_types
     }
 
+    /// The same types as a handle, for a worker that outlives a borrow.
+    #[must_use]
+    pub fn ret_field_types_shared(&self) -> &Arc<[FieldType]> {
+        &self.ret_field_types
+    }
+
     /// Go `ID`.
     #[must_use]
     pub fn id(&self) -> i64 {
