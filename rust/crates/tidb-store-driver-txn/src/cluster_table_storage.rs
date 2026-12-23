@@ -1834,8 +1834,8 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
     fn start_ts(&self) -> u64 {
         // The timestamp this snapshot READS at, which is the statement's when
         // it has one. Both callers stamp it into a request that names an MVCC
-        // version -- `PushdownScanRequest::snapshot_ts`
-        // (`tidb-executor/src/cluster_storage.rs`) -- so answering the
+        // version (a coprocessor read's `start_ts`,
+        // `tidb-executor/src/cop_reader.rs`), so answering the
         // transaction's `start_ts` while the statement's point reads use its
         // advanced `for_update_ts` would read one statement at two
         // timestamps. Go re-executes a retried pessimistic statement wholly
@@ -2146,8 +2146,8 @@ mod tests {
     /// A snapshot serving a RETRIED pessimistic statement reports the
     /// statement's timestamp, not the transaction's.
     ///
-    /// `ClusterSnapshot::start_ts` is stamped into
-    /// `PushdownScanRequest::snapshot_ts`, which names the MVCC version the
+    /// `ClusterSnapshot::start_ts` is stamped into a
+    /// coprocessor read's `start_ts`, which names the MVCC version the
     /// coprocessor reads. A retried statement's point reads already use the
     /// advanced `for_update_ts` (`SessionTransaction::snapshot_at`), so
     /// answering `start_ts` here would read ONE statement at TWO timestamps

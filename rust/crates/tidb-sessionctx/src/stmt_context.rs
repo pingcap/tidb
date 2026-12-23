@@ -899,7 +899,8 @@ impl CachedStmtCtx {
                     memory,
                     session,
                 );
-                return StmtContext(arc_data, target, None, handles);
+                data.recycle = target;
+                return StmtContext(arc_data, handles);
             }
         }
 
@@ -927,8 +928,8 @@ impl CachedStmtCtx {
         statement_class: StatementClass,
         memory: StatementMemory,
         session: StmtContextSessionState,
-        recycle_target: RecycleTarget,
-        handles: StatementHandles,
+        recycle: RecycleTarget,
+        handles: Option<Arc<StatementHandles>>,
     ) -> StmtContext {
         let mut data = StmtContext::build_data(
             ReusableStmtCells::new(),
@@ -939,16 +940,26 @@ impl CachedStmtCtx {
             memory,
             session,
         );
+        data.recycle = recycle;
         data.statement_class = statement_class;
         if !matches!(statement_class, StatementClass::Select) {
             data.set_strict_sql_mode(strict_sql_mode);
         }
-        StmtContext(Arc::new(data), recycle_target, None, handles)
+        StmtContext(Arc::new(data), handles)
     }
 }
 
-#[derive(Clone, Default)]
+/// Where the statement's data returns when its last context is dropped. A
+/// copy of the data (a context changed while others share it) is the
+/// statement's own and returns nowhere.
+#[derive(Default)]
 struct RecycleTarget(Option<(Weak<CachedStmtCtxPool>, u8)>);
+
+impl Clone for RecycleTarget {
+    fn clone(&self) -> Self {
+        Self(None)
+    }
+}
 
 #[derive(Clone)]
 struct StatementMemorySlot(Option<StatementMemory>);
@@ -1317,22 +1328,23 @@ impl StmtCells {
     }
 }
 
-/// The statement's shared data, where it returns to the session's pool, and
-/// the session-owned publication cell for the plan-derived fields Go stores
-/// on `ProcessInfo`. The cell is the handle's, not the data's: the lazy plan
-/// sources the cell keeps hold a handle without it, so neither owns the other
-/// and leaving it out copies nothing.
+/// The statement's shared data and its handles into the session's observation
+/// of it. Every executor keeps a context, so it is two pointers and a copy
+/// counts two references, however much a statement carries.
 #[derive(Clone, Default)]
-pub struct StmtContext(Arc<StmtContextData>, RecycleTarget, Option<Arc<Mutex<ProcessPlanInfo>>>, StatementHandles);
+pub struct StmtContext(Arc<StmtContextData>, Option<Arc<StatementHandles>>);
 
 /// The statement's handles into the session's observation of it (Go keeps
-/// them on `StmtCtx`). They are the handle's, beside the process-info cell,
-/// not the data's: a context kept past its statement (a plan rendered when
-/// the process list is read) leaves them
-/// ([`StmtContext::for_deferred_rendering`]), so the session resets
+/// them on `StmtCtx`). They are beside the data, not in it: a context kept
+/// past its statement (a plan rendered when the process list is read) leaves
+/// them ([`StmtContext::for_deferred_rendering`]), so the session resets
 /// them in place for its next statement.
 #[derive(Clone, Default)]
 struct StatementHandles {
+    /// The session-owned publication cell for the plan-derived fields Go
+    /// stores on `ProcessInfo`. The lazy plan sources the cell keeps hold a
+    /// context without it, so neither owns the other.
+    process_plan_info: Option<Arc<Mutex<ProcessPlanInfo>>>,
     /// The session's observation of this statement ([`StatementHooks`]).
     statement_hooks: Option<Arc<dyn StatementHooks>>,
     /// Go `StmtCtx.ExecDetails`/`RuntimeStatsColl` as the consumer of every
@@ -1345,28 +1357,38 @@ struct StatementHandles {
 }
 
 impl StatementHandles {
-    fn of_session(session: &mut StmtContextSessionState) -> Self {
-        Self { session_txn_future: session.session_txn_future.take(), ..Self::default() }
+    fn of_session(session: &mut StmtContextSessionState) -> Option<Arc<Self>> {
+        let session_txn_future = Some(session.session_txn_future.take()?);
+        Some(Arc::new(Self { session_txn_future, ..Self::default() }))
+    }
+}
+
+impl StmtContext {
+    fn process_plan_info(&self) -> Option<&Arc<Mutex<ProcessPlanInfo>>> {
+        self.1.as_ref()?.process_plan_info.as_ref()
+    }
+
+    /// The handles, to install one while the statement is set up.
+    fn handles_mut(&mut self) -> &mut StatementHandles {
+        Arc::make_mut(self.1.get_or_insert_default())
     }
 }
 
 impl Drop for StmtContext {
     fn drop(&mut self) {
-        if Arc::strong_count(&self.0) != 1 || Arc::weak_count(&self.0) != 0 {
+        let Some(data) = tidb_hack::shared::unique_mut(&mut self.0) else {
             return;
-        }
-        let Some((pool, slot_idx)) = self
-            .1
-             .0
+        };
+        let Some((pool, slot_idx)) = data
+            .recycle
+            .0
             .take()
             .and_then(|(weak, idx)| weak.upgrade().map(|pool| (pool, idx)))
         else {
             return;
         };
-        if let Some(data) = tidb_hack::shared::unique_mut(&mut self.0) {
-            data.clear_for_pool();
-            pool.return_slot(slot_idx, Arc::clone(&self.0));
-        }
+        data.clear_for_pool();
+        pool.return_slot(slot_idx, Arc::clone(&self.0));
     }
 }
 
@@ -2686,6 +2708,8 @@ impl<T: Default> Default for LentToStatement<T> {
 #[doc(hidden)]
 #[derive(Clone, Default)]
 pub struct StmtContextData {
+    /// The pool slot this data came from.
+    recycle: RecycleTarget,
     /// The session-lifetime cells and callbacks, shared with the session
     /// ([`StmtSessionHandles`]).
     handles: Arc<StmtSessionHandles>,
@@ -5152,6 +5176,7 @@ statement_context_fields! {
             non_prepared_plan_cache: false,
             always_warn_skip_plan_cache: false,
 
+            recycle: RecycleTarget(None),
             statement_class: StatementClass::Other,
             chunk_allocator: None,
             result_write_chunk: None,
@@ -5224,8 +5249,6 @@ impl StmtContext {
                 memory,
                 session,
             )),
-            RecycleTarget(None),
-            None,
             handles,
         )
     }
@@ -7102,7 +7125,7 @@ impl StmtContext {
     pub fn claim_before_executor_first_run(&self) -> bool {
         // A cluster pre-lock may have consumed the breakpoint latch already;
         // statement counters have their own once-only lifecycle.
-        if let Some(hooks) = &self.3.statement_hooks {
+        if let Some(hooks) = self.1.as_ref().and_then(|handles| handles.statement_hooks.as_ref()) {
             hooks.phase(StatementPhase::ExecutorReady);
         }
         !self.handles.before_executor_first_run.swap(true, Ordering::AcqRel)
@@ -7118,7 +7141,7 @@ impl StmtContext {
     /// Go `StmtCtx.IsDDLJobInQueue.Store(in_queue)`, which the process list
     /// shows the min-start-TS reporter.
     pub fn set_ddl_job_in_queue(&self, in_queue: bool) {
-        if let Some(sink) = &self.2 {
+        if let Some(sink) = self.process_plan_info() {
             sink.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_ddl_job_in_queue = in_queue;
@@ -7131,7 +7154,7 @@ impl StmtContext {
     /// `a.Plan` and `StmtCtx.RuntimeStatsColl`) of a statement that publishes
     /// no physical plan, such as ANALYZE.
     pub fn record_statement_ru_plan(&self, plan: tidb_stmtctx::StoredPlan, runtime_stats_coll: Option<tidb_stmtctx::StoredPlan>) {
-        if let Some(sink) = &self.2 {
+        if let Some(sink) = self.process_plan_info() {
             let mut cell = sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             cell.stmt_plan = Some(plan);
             cell.stmt_runtime_stats_coll = runtime_stats_coll;
@@ -7141,7 +7164,7 @@ impl StmtContext {
     /// Publishes the statement's plan to its process-list entry (Go
     /// `SetProcessInfo`'s plan).
     pub fn publish_process_plan_info(&self, mut plan: ProcessPlanInfo) {
-        if let Some(sink) = &self.2 {
+        if let Some(sink) = self.process_plan_info() {
             let mut cell = sink
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -7174,10 +7197,10 @@ impl StmtContext {
     ) -> Option<(std::time::Instant, chrono::DateTime<chrono::Utc>)> {
         // Go `optimize` returns its plan here: `DurationOptimizer.Total`.
         self.handles.phase_durations.finish_optimize();
-        if self.2.is_none() {
+        if self.process_plan_info().is_none() {
             return None;
         }
-        if let Some(hooks) = &self.3.statement_hooks {
+        if let Some(hooks) = self.1.as_ref().and_then(|handles| handles.statement_hooks.as_ref()) {
             hooks.phase(StatementPhase::PlanReady);
         }
         // Go records the start before `buildExecutor`, so the timeout covers
@@ -7201,7 +7224,9 @@ impl StmtContext {
     /// two do not own each other.
     #[must_use]
     pub fn without_process_plan_info(mut self) -> Self {
-        self.2 = None;
+        if self.process_plan_info().is_some() {
+            self.handles_mut().process_plan_info = None;
+        }
         self
     }
 
@@ -7212,7 +7237,7 @@ impl StmtContext {
     /// place.
     #[must_use]
     pub fn for_deferred_rendering(&self) -> Self {
-        Self(Arc::clone(&self.0), self.1.clone(), None, StatementHandles::default())
+        Self(Arc::clone(&self.0), None)
     }
 
     /// Routes every coprocessor response this statement reads to `sink`
@@ -7222,21 +7247,25 @@ impl StmtContext {
         mut self,
         sink: Option<Arc<dyn tidb_distsql::select_response::CopResponseSink>>,
     ) -> Self {
-        self.3.cop_response_sink = sink;
+        if sink.is_some() || self.1.is_some() {
+            self.handles_mut().cop_response_sink = sink;
+        }
         self
     }
 
     /// Installs the session's observation of this statement.
     #[must_use]
     pub fn with_statement_hooks(mut self, hooks: Option<Arc<dyn StatementHooks>>) -> Self {
-        self.3.statement_hooks = hooks;
+        if hooks.is_some() || self.1.is_some() {
+            self.handles_mut().statement_hooks = hooks;
+        }
         self
     }
 
     /// Installs the current session's process-plan publication cell.
     #[must_use]
     pub fn with_process_plan_info_sink(mut self, sink: Arc<Mutex<ProcessPlanInfo>>) -> Self {
-        self.2 = Some(sink);
+        self.handles_mut().process_plan_info = Some(sink);
         self
     }
 
@@ -7276,8 +7305,7 @@ impl StmtContext {
     /// statement published it.
     #[must_use]
     pub fn stmt_plan(&self) -> Option<tidb_stmtctx::StoredPlan> {
-        self.2
-            .as_ref()?
+        self.process_plan_info()?
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .stmt_plan
@@ -7473,7 +7501,7 @@ impl StmtContext {
     /// [`SessionTxnFuture`]).
     #[must_use]
     pub fn session_txn_future(&self) -> Option<&Arc<dyn SessionTxnFuture>> {
-        self.3.session_txn_future.as_ref()
+        self.1.as_ref()?.session_txn_future.as_ref()
     }
 
     /// The pessimistic provider that takes this statement's
@@ -7742,7 +7770,7 @@ impl StmtContext {
     /// ([`StatementHooks::register_top_profiling`]).
     #[must_use]
     pub fn statement_hooks(&self) -> Option<Arc<dyn StatementHooks>> {
-        self.3.statement_hooks.clone()
+        self.1.as_ref()?.statement_hooks.clone()
     }
 
     /// The source the statement's DistSQL requests carry.
@@ -8049,7 +8077,7 @@ impl StmtContext {
     /// The statement's consumer of coprocessor response details.
     #[must_use]
     pub fn cop_response_sink(&self) -> Option<Arc<dyn tidb_distsql::select_response::CopResponseSink>> {
-        self.3.cop_response_sink.clone()
+        self.1.as_ref()?.cop_response_sink.clone()
     }
 
     /// Go executor InitSnapshotWithSessCtx/newReplicaReadAdjuster for point readers.
