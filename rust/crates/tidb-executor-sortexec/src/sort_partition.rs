@@ -175,7 +175,7 @@ impl SortRow {
 
 /// Go `sortPartition`: one sorted run, in memory or spilled.
 pub struct SortPartition {
-    field_types: Vec<FieldType>,
+    field_types: Arc<[FieldType]>,
     /// The materialized rows, while in memory.
     chunks: Vec<Chunk>,
     /// Every row, permuted into sorted order by [`SortPartition::sort`].
@@ -183,10 +183,11 @@ pub struct SortPartition {
     sorted: bool,
     /// Go `inDisk`: `None` until the spill fires.
     in_disk: Option<DataInDiskByChunks>,
-    /// Go `memTracker`, attached to the sort's operator tracker.
-    mem_tracker: Arc<Tracker>,
-    /// Go `diskTracker`.
-    disk_tracker: Arc<disk::Tracker>,
+    /// Go `memTracker`, attached to the sort's operator tracker; `None` for
+    /// a run the parallel sort's fetcher charged.
+    mem_tracker: Option<Arc<Tracker>>,
+    /// Go `diskTracker`, once the run may go to disk.
+    disk_tracker: Option<Arc<disk::Tracker>>,
     /// The statement's immutable physical spill authority.
     spill_storage: Arc<SpillStorage>,
     spill_chunk_size: usize,
@@ -210,36 +211,21 @@ impl SortPartition {
     ) -> Self {
         let mem_tracker = Tracker::new(LABEL_FOR_ROW_CONTAINER, -1);
         mem_tracker.attach_to(parent);
-        SortPartition {
-            field_types,
-            chunks: Vec::new(),
-            rows: Vec::new(),
-            sorted: false,
-            in_disk: None,
-            mem_tracker,
-            disk_tracker: disk::new_tracker(LABEL_FOR_ROW_CONTAINER, -1),
-            spill_storage,
-            spill_chunk_size: SPILL_CHUNK_SIZE,
-            cursor: 0,
-            disk_chunk_idx: 0,
-            disk_chunk: None,
-            disk_row: 0,
-            head_key: None,
-        }
+        SortPartition { mem_tracker: Some(mem_tracker), ..Self::new_detached(field_types.into(), spill_storage) }
     }
 
     /// A partition whose memory the parallel sort's fetcher has already
     /// charged (Go's `parallelSortWorker` holds rows its fetcher accounted on
-    /// the sort's tracker), so its own tracker hangs off nothing.
-    pub(crate) fn new_detached(field_types: Vec<FieldType>, spill_storage: Arc<SpillStorage>) -> Self {
+    /// the sort's tracker), so it has no tracker of its own.
+    pub(crate) fn new_detached(field_types: Arc<[FieldType]>, spill_storage: Arc<SpillStorage>) -> Self {
         SortPartition {
             field_types,
             chunks: Vec::new(),
             rows: Vec::new(),
             sorted: false,
             in_disk: None,
-            mem_tracker: Tracker::new(LABEL_FOR_ROW_CONTAINER, -1),
-            disk_tracker: disk::new_tracker(LABEL_FOR_ROW_CONTAINER, -1),
+            mem_tracker: None,
+            disk_tracker: None,
             spill_storage,
             spill_chunk_size: SPILL_CHUNK_SIZE,
             cursor: 0,
@@ -256,7 +242,7 @@ impl SortPartition {
     /// through `lessRow`'s key comparators. `check` runs before each merged
     /// row with the loop count (Go's per-row signal and failpoint checks).
     pub(crate) fn merge_sorted_runs<C: Columns>(
-        field_types: Vec<FieldType>,
+        field_types: Arc<[FieldType]>,
         spill_storage: Arc<SpillStorage>,
         runs: Vec<SortPartition>,
         by_items: &[ByItems],
@@ -359,23 +345,15 @@ impl SortPartition {
 
     /// Attaches this run's disk tracker under the sort's (Go
     /// `inDisk.GetDiskTracker().AttachTo(sortExec.diskTracker)`).
-    pub(crate) fn attach_disk_tracker(&self, parent: &Arc<disk::Tracker>) {
-        self.disk_tracker.attach_to(parent);
+    pub(crate) fn attach_disk_tracker(&mut self, parent: &Arc<disk::Tracker>) {
+        let tracker = disk::new_tracker(LABEL_FOR_ROW_CONTAINER, -1);
+        tracker.attach_to(parent);
+        self.disk_tracker = Some(tracker);
     }
 
     /// Test hook for Go `SetSmallSpillChunkSizeForTest`.
     pub fn set_small_spill_chunk_size_for_test(&mut self, size: usize) {
         self.spill_chunk_size = size;
-    }
-
-    /// Go `sortPartition.getMemTracker`.
-    pub fn mem_tracker(&self) -> &Arc<Tracker> {
-        &self.mem_tracker
-    }
-
-    /// Go `sortPartition.getDiskTracker`.
-    pub fn disk_tracker(&self) -> &Arc<disk::Tracker> {
-        &self.disk_tracker
     }
 
     /// Whether this partition's rows live on disk (Go `isSpillTriggered`).
@@ -413,7 +391,7 @@ impl SortPartition {
         self.chunks.push(chunk);
         self.sorted = false;
         // Commit the complete chunk before its quota action can observe it.
-        self.mem_tracker.consume(consumed)
+        self.mem_tracker.as_ref().map_or(Ok(()), |tracker| tracker.consume(consumed))
     }
 
     /// Go `sortPartition.sortNoLock`: order the rows this partition holds.
@@ -673,11 +651,13 @@ impl SortPartition {
         }
 
         let mut in_disk = DataInDiskByChunks::new(
-            self.field_types.clone(),
+            self.field_types.to_vec(),
             "",
             Arc::clone(&self.spill_storage),
         );
-        in_disk.disk_tracker().attach_to(&self.disk_tracker);
+        if let Some(disk_tracker) = &self.disk_tracker {
+            in_disk.disk_tracker().attach_to(disk_tracker);
+        }
         let mut tmp = Chunk::new_chunk_with_capacity(&self.field_types, self.spill_chunk_size);
         for row in &self.rows[self.cursor..] {
             tmp.append_row(row.of(&self.chunks));
@@ -697,7 +677,7 @@ impl SortPartition {
         self.chunks = Vec::new();
         self.rows = Vec::new();
         self.cursor = 0;
-        self.mem_tracker.replace_bytes_used(0)?;
+        self.release_memory()?;
         Ok(())
     }
 
@@ -810,7 +790,11 @@ impl SortPartition {
         self.chunks = Vec::new();
         self.rows = Vec::new();
         self.disk_chunk = None;
-        let _ = self.mem_tracker.replace_bytes_used(0);
+        let _ = self.release_memory();
+    }
+
+    fn release_memory(&self) -> Result<(), tidb_memory::KillStop> {
+        self.mem_tracker.as_ref().map_or(Ok(()), |tracker| tracker.replace_bytes_used(0))
     }
 }
 
@@ -824,7 +808,7 @@ pub fn spill_action(
     let action = Arc::new(SpillDiskAction {
         base: BaseOomAction::default(),
         need_spill: Arc::clone(&need_spill),
-        partition_tracker: Arc::clone(partition.mem_tracker()),
+        partition_tracker: Arc::clone(partition.mem_tracker.as_ref().expect("a run that spills by this action has its tracker")),
         spill_limit,
     });
     (action, need_spill)

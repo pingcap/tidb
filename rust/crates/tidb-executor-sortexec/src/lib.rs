@@ -294,7 +294,7 @@ where
             compare_funcs,
             ctx,
             memory: memory.clone(),
-            field_types: child.ret_field_types().to_vec(),
+            field_types: child.ret_field_types().into(),
             spill_storage: memory.spill_storage(),
         });
         SortExec {
@@ -387,7 +387,7 @@ where
             SortPartition::new(fields.to_vec(), &self.tracker, self.memory.spill_storage());
         partition.set_small_spill_chunk_size_for_test(self.spill_chunk_size);
         if self.enable_tmp_storage_on_oom {
-            partition.disk_tracker().attach_to(&self.disk_tracker);
+            partition.attach_disk_tracker(&self.disk_tracker);
             let (action, need_spill) = spill_action(&partition, self.spill_limit);
             self.need_spill = need_spill;
             let action: ArcAction = action;
