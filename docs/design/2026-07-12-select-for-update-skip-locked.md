@@ -245,17 +245,25 @@ field (as `WakeUpModeForceLock` does today).
     - if the primary is the only lock of the transaction, it is rolled back, the
       primary selection is reverted and the TTL keepalive is stopped — the same end
       state as "all keys skipped";
-    - otherwise the primary lock is kept until the transaction ends. The row is
-      still dropped from the result. The cost is a unique-index key that stays
-      locked: skip-locked reads through that index keep skipping the row until the
-      transaction ends, even after the row lock's owner released it. Reads that
-      lock only the row key are not affected.
-- Optional optimization to make the kept lock rare: let the caller name the
-  primary candidates, and have the unique-index executors pass row keys first. A
-  skipped row key then leaves nothing behind, and the kept-primary case is limited
-  to "row key locked, index key skipped", which needs another transaction to hold
-  the index key without the row key. It adds a client-go API for the candidate
-  order (keys are sorted today), so it is not required for v1.
+    - otherwise the primary lock is kept until the transaction ends. This is a
+      safety net only. A kept index key of a skipped row is not acceptable as the
+      normal path: the transaction that holds the row lock may need that index key
+      (for example to update the unique column) and would wait for the skip-locked
+      transaction to end, although that transaction skipped the row.
+- **The primary is settled on a row whose keys are all locked**, so the safety net
+  above is not reached by TiDB's executors. The case arises when the keys of
+  several rows are locked in one call before the transaction has a primary: the
+  first index key becomes the primary and the other keys of the call refer to it
+  before the row key of the same row is known to be skipped. While the transaction
+  has no primary (client-go reports this), the caller therefore locks one row at a
+  time, the index key and the row key of that row in one call. If one of the two
+  is skipped, the other is rolled back; it is the only lock of the transaction, so
+  the primary selection is reverted and the next row is tried. Once a row is
+  locked completely, the primary is one of its keys, and the remaining rows are
+  locked in one batch; a partner key rolled back from then on is never the
+  primary. The cost is the same as for the candidate search above: `k` skipped
+  rows before the first locked one cost about `2k` sequential RPCs. Statements of
+  a transaction that already has a primary are not affected.
 
 ### TiDB
 
@@ -301,9 +309,14 @@ Executor:
   key is released only if this statement newly locked it. If the transaction
   already held it from an earlier statement — e.g. an earlier `FOR UPDATE` scan
   locked the row key, and another transaction now holds the unique-index key — the
-  row is still dropped from the result, but the earlier lock is kept. A partner key
-  that is the transaction's primary is kept as well unless it is the only lock
-  (see the client-go section).
+  row is still dropped from the result, but the earlier lock is kept.
+- A released partner key is never the primary of a transaction that holds other
+  locks. `PointGet` locks one row, so a primary taken from a skipped row is the
+  only lock and is released. `BatchPointGet` locks the keys of all rows in one
+  call today; while the transaction has no primary, it locks row by row until one
+  row is locked completely and then locks the remaining rows in one batch (see the
+  client-go section). The index key of a skipped row is held only until its
+  asynchronous rollback.
 - A statement that rolled back a partner key marks the transaction so that the next
   statement fetches a new `for_update_ts` instead of reusing the previous one (see
   the client-go section).
@@ -376,7 +389,11 @@ unsafe-for-SBR warning.
   a live lock is left alone).
 - TiDB `tests/realtikvtest/pessimistictest`: the queue-worker pattern (N sessions
   locking disjoint rows), RR + RC, clustered and nonclustered PK, unique-index
-  PointGet/BatchPointGet including index-lock rollback verification, a partner key
+  PointGet/BatchPointGet including index-lock rollback verification, a
+  `BatchPointGet` as the first locking statement whose first row is locked by
+  another transaction (the primary is a key of a returned row, the index key of
+  the skipped row is not locked afterwards, and the other transaction updates the
+  unique column of that row without waiting), a partner key
   locked by an earlier statement of the same transaction staying locked when the
   other key of the pair is skipped, a repeated unique-index read under RR whose
   index lock survives the delayed rollback of the previous statement (rollback RPC
