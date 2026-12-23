@@ -25,7 +25,6 @@ import (
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
-	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 )
@@ -64,20 +63,14 @@ func (w *worker) onCreateForeignKey(jobCtx *jobContext, job *model.Job) (ver int
 	switch job.SchemaState {
 	case model.StateNone:
 		if err = checkFKDupName(tblInfo, fkInfo.Name); err != nil {
-			return ver, v.fail(err)
+			return ver, failFKJob(job, err)
 		}
-		if err = v.validateEdge(job.SchemaName, tblInfo, fkInfo, fkCheck); err != nil {
+		req := fkIndexReq{publicOnly: true, allowWriteReorg: job.MultiSchemaInfo != nil}
+		if err = v.validate(fkOpAdd{
+			schema: job.SchemaName, tbl: tblInfo, edge: fkInfo, fkCheck: fkCheck,
+			checkChildIdx: true, idxReq: req,
+		}); err != nil {
 			return ver, err
-		}
-		req := fkIndexReq{
-			publicOnly:      true,
-			allowWriteReorg: job.MultiSchemaInfo != nil,
-		}
-		if vardef.EnableForeignKey.Load() && !hasSupportingIndex(tblInfo, tblInfo.Indices, fkInfo.Cols, req) {
-			return ver, v.fail(errors.Errorf(
-				"Failed to add the foreign key constraint. Missing index for '%s' foreign key columns in the table '%s'",
-				fkInfo.Name, tblInfo.Name,
-			))
 		}
 		fkInfo.State = model.StateWriteOnly
 		fkInfo.ID = allocateFKIndexID(tblInfo)
@@ -97,7 +90,7 @@ func (w *worker) onCreateForeignKey(jobCtx *jobContext, job *model.Job) (ver int
 		}
 		failpoint.InjectCall("afterCheckForeignKeyConstrain")
 		if err = setForeignKeyState(tblInfo, fkInfo.Name, model.StateWriteReorganization); err != nil {
-			return ver, v.fail(err)
+			return ver, failFKJob(job, err)
 		}
 		ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
 		if err != nil {
@@ -111,7 +104,7 @@ func (w *worker) onCreateForeignKey(jobCtx *jobContext, job *model.Job) (ver int
 		}
 		// Other foreign keys may have been staged since this one was added.
 		if err = setForeignKeyState(tblInfo, fkInfo.Name, model.StatePublic); err != nil {
-			return ver, v.fail(err)
+			return ver, failFKJob(job, err)
 		}
 		ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
 		if err != nil {
@@ -121,7 +114,7 @@ func (w *worker) onCreateForeignKey(jobCtx *jobContext, job *model.Job) (ver int
 		job.SchemaState = model.StatePublic
 		job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
 	default:
-		return ver, dbterror.ErrInvalidDDLState.GenWithStack("foreign key", fkInfo.State)
+		return ver, dbterror.ErrInvalidDDLState.GenWithStack("foreign key", job.SchemaState)
 	}
 	return ver, nil
 }

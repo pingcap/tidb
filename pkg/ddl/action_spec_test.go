@@ -215,111 +215,106 @@ func TestActionSpecsDispatchAndEdgeCases(t *testing.T) {
 	}
 }
 
-type fkPolicy uint16
+type fkAudit uint8
 
 const (
-	fkPolicyNone          fkPolicy = 0
-	fkPolicyValidateEdges fkPolicy = 1 << iota
-	fkPolicyRewriteChildren
-	fkPolicyBindParentMDL
-	fkPolicyDropIndex
-	fkPolicyDropColumn
-	fkPolicyCheckIncoming
-	fkPolicyForbidFK
-	fkPolicySubJobs
+	fkAuditNone fkAudit = iota
+	fkAuditSingleTableTransition
+	fkAuditRenameSync
+	fkAuditNonSingleTableLifecycle
+	fkAuditSubJobs
 )
 
-// Every active action declares its FK obligations. Multi-schema jobs inherit
-// child rewrites from their sub-jobs and bind parents on the individual ADD steps.
-var auditedActionFKPolicies = map[model.ActionType]fkPolicy{
-	model.ActionCreateSchema:                    fkPolicyNone,
-	model.ActionDropSchema:                      fkPolicyCheckIncoming,
-	model.ActionCreateTable:                     fkPolicyValidateEdges,
-	model.ActionDropTable:                       fkPolicyCheckIncoming,
-	model.ActionAddColumn:                       fkPolicyNone,
-	model.ActionDropColumn:                      fkPolicyDropColumn,
-	model.ActionAddIndex:                        fkPolicyNone,
-	model.ActionDropIndex:                       fkPolicyDropIndex,
-	model.ActionAddForeignKey:                   fkPolicyValidateEdges | fkPolicyBindParentMDL,
-	model.ActionDropForeignKey:                  fkPolicyNone,
-	model.ActionTruncateTable:                   fkPolicyCheckIncoming,
-	model.ActionModifyColumn:                    fkPolicyValidateEdges | fkPolicyRewriteChildren,
-	model.ActionRebaseAutoID:                    fkPolicyNone,
-	model.ActionRenameTable:                     fkPolicyRewriteChildren,
-	model.ActionSetDefaultValue:                 fkPolicyNone,
-	model.ActionShardRowID:                      fkPolicyNone,
-	model.ActionModifyTableComment:              fkPolicyNone,
-	model.ActionRenameIndex:                     fkPolicyNone,
-	model.ActionAddTablePartition:               fkPolicyNone,
-	model.ActionDropTablePartition:              fkPolicyNone,
-	model.ActionCreateView:                      fkPolicyNone,
-	model.ActionModifyTableCharsetAndCollate:    fkPolicyNone,
-	model.ActionTruncateTablePartition:          fkPolicyNone,
-	model.ActionDropView:                        fkPolicyNone,
-	model.ActionRecoverTable:                    fkPolicyValidateEdges,
-	model.ActionModifySchemaCharsetAndCollate:   fkPolicyNone,
-	model.ActionLockTable:                       fkPolicyNone,
-	model.ActionUnlockTable:                     fkPolicyNone,
-	model.ActionRepairTable:                     fkPolicyNone,
-	model.ActionSetTiFlashReplica:               fkPolicyNone,
-	model.ActionUpdateTiFlashReplicaStatus:      fkPolicyNone,
-	model.ActionAddPrimaryKey:                   fkPolicyNone,
-	model.ActionDropPrimaryKey:                  fkPolicyDropIndex,
-	model.ActionCreateSequence:                  fkPolicyNone,
-	model.ActionAlterSequence:                   fkPolicyNone,
-	model.ActionDropSequence:                    fkPolicyNone,
-	model.ActionModifyTableAutoIDCache:          fkPolicyNone,
-	model.ActionRebaseAutoRandomBase:            fkPolicyNone,
-	model.ActionAlterIndexVisibility:            fkPolicyNone,
-	model.ActionExchangeTablePartition:          fkPolicyForbidFK,
-	model.ActionAddCheckConstraint:              fkPolicyNone,
-	model.ActionDropCheckConstraint:             fkPolicyNone,
-	model.ActionAlterCheckConstraint:            fkPolicyNone,
-	model.ActionRenameTables:                    fkPolicyRewriteChildren,
-	model.ActionAlterTableAttributes:            fkPolicyNone,
-	model.ActionAlterTablePartitionAttributes:   fkPolicyNone,
-	model.ActionCreatePlacementPolicy:           fkPolicyNone,
-	model.ActionAlterPlacementPolicy:            fkPolicyNone,
-	model.ActionDropPlacementPolicy:             fkPolicyNone,
-	model.ActionAlterTablePartitionPlacement:    fkPolicyNone,
-	model.ActionModifySchemaDefaultPlacement:    fkPolicyNone,
-	model.ActionAlterTablePlacement:             fkPolicyNone,
-	model.ActionAlterCacheTable:                 fkPolicyNone,
-	model.ActionAlterNoCacheTable:               fkPolicyNone,
-	model.ActionCreateTables:                    fkPolicyValidateEdges,
-	model.ActionMultiSchemaChange:               fkPolicySubJobs,
-	model.ActionFlashbackCluster:                fkPolicyNone,
-	model.ActionRecoverSchema:                   fkPolicyNone,
-	model.ActionReorganizePartition:             fkPolicyNone,
-	model.ActionAlterTTLInfo:                    fkPolicyCheckIncoming,
-	model.ActionAlterTTLRemove:                  fkPolicyNone,
-	model.ActionCreateResourceGroup:             fkPolicyNone,
-	model.ActionAlterResourceGroup:              fkPolicyNone,
-	model.ActionDropResourceGroup:               fkPolicyNone,
-	model.ActionAlterTablePartitioning:          fkPolicyForbidFK,
-	model.ActionRemovePartitioning:              fkPolicyNone,
-	model.ActionAddColumnarIndex:                fkPolicyNone,
-	model.ActionModifyEngineAttribute:           fkPolicyNone,
-	model.ActionAlterTableMode:                  fkPolicyNone,
-	model.ActionRefreshMeta:                     fkPolicyNone,
-	model.ActionModifySchemaReadOnly:            fkPolicyNone,
-	model.ActionAlterTableAffinity:              fkPolicyNone,
-	model.ActionCreateMaskingPolicy:             fkPolicyNone,
-	model.ActionAlterMaskingPolicy:              fkPolicyNone,
-	model.ActionDropMaskingPolicy:               fkPolicyNone,
-	model.ActionAlterTableSetRegionSplitPolicy:  fkPolicyNone,
-	model.ActionCreateMaterializedViewLog:       fkPolicyNone,
-	model.ActionCreateMaterializedView:          fkPolicyNone,
-	model.ActionDropMaterializedViewLog:         fkPolicyNone,
-	model.ActionDropMaterializedView:            fkPolicyNone,
-	model.ActionAlterMaterializedViewRefresh:    fkPolicyNone,
-	model.ActionAlterMaterializedViewLogPurge:   fkPolicyNone,
-	model.ActionAlterMaterializedViewAttributes: fkPolicyNone,
-	model.ActionMViewRefreshOutOfPlaceCutover:   fkPolicyNone,
-	model.ActionCreateMaterializedViewShadow:    fkPolicyNone,
-	model.ActionDropMaterializedViewShadow:      fkPolicyNone,
-	model.ActionAlterTableAffinityPolicy:        fkPolicyNone,
-	model.ActionRecalculateStorageClassInterval: fkPolicyNone,
+// Every active action declares its primary FK check. MODIFY COLUMN also synchronizes child references.
+var auditedActionFKPolicies = map[model.ActionType]fkAudit{
+	model.ActionCreateSchema:                    fkAuditNone,
+	model.ActionDropSchema:                      fkAuditNonSingleTableLifecycle,
+	model.ActionCreateTable:                     fkAuditNonSingleTableLifecycle,
+	model.ActionDropTable:                       fkAuditNonSingleTableLifecycle,
+	model.ActionAddColumn:                       fkAuditNone,
+	model.ActionDropColumn:                      fkAuditSingleTableTransition,
+	model.ActionAddIndex:                        fkAuditNone,
+	model.ActionDropIndex:                       fkAuditSingleTableTransition,
+	model.ActionAddForeignKey:                   fkAuditNonSingleTableLifecycle,
+	model.ActionDropForeignKey:                  fkAuditNone,
+	model.ActionTruncateTable:                   fkAuditNonSingleTableLifecycle,
+	model.ActionModifyColumn:                    fkAuditSingleTableTransition,
+	model.ActionRebaseAutoID:                    fkAuditNone,
+	model.ActionRenameTable:                     fkAuditRenameSync,
+	model.ActionSetDefaultValue:                 fkAuditNone,
+	model.ActionShardRowID:                      fkAuditNone,
+	model.ActionModifyTableComment:              fkAuditNone,
+	model.ActionRenameIndex:                     fkAuditNone,
+	model.ActionAddTablePartition:               fkAuditNone,
+	model.ActionDropTablePartition:              fkAuditNone,
+	model.ActionCreateView:                      fkAuditNone,
+	model.ActionModifyTableCharsetAndCollate:    fkAuditNone,
+	model.ActionTruncateTablePartition:          fkAuditNone,
+	model.ActionDropView:                        fkAuditNone,
+	model.ActionRecoverTable:                    fkAuditNonSingleTableLifecycle,
+	model.ActionModifySchemaCharsetAndCollate:   fkAuditNone,
+	model.ActionLockTable:                       fkAuditNone,
+	model.ActionUnlockTable:                     fkAuditNone,
+	model.ActionRepairTable:                     fkAuditNone,
+	model.ActionSetTiFlashReplica:               fkAuditNone,
+	model.ActionUpdateTiFlashReplicaStatus:      fkAuditNone,
+	model.ActionAddPrimaryKey:                   fkAuditNone,
+	model.ActionDropPrimaryKey:                  fkAuditSingleTableTransition,
+	model.ActionCreateSequence:                  fkAuditNone,
+	model.ActionAlterSequence:                   fkAuditNone,
+	model.ActionDropSequence:                    fkAuditNone,
+	model.ActionModifyTableAutoIDCache:          fkAuditNone,
+	model.ActionRebaseAutoRandomBase:            fkAuditNone,
+	model.ActionAlterIndexVisibility:            fkAuditNone,
+	model.ActionExchangeTablePartition:          fkAuditNonSingleTableLifecycle,
+	model.ActionAddCheckConstraint:              fkAuditNone,
+	model.ActionDropCheckConstraint:             fkAuditNone,
+	model.ActionAlterCheckConstraint:            fkAuditNone,
+	model.ActionRenameTables:                    fkAuditRenameSync,
+	model.ActionAlterTableAttributes:            fkAuditNone,
+	model.ActionAlterTablePartitionAttributes:   fkAuditNone,
+	model.ActionCreatePlacementPolicy:           fkAuditNone,
+	model.ActionAlterPlacementPolicy:            fkAuditNone,
+	model.ActionDropPlacementPolicy:             fkAuditNone,
+	model.ActionAlterTablePartitionPlacement:    fkAuditNone,
+	model.ActionModifySchemaDefaultPlacement:    fkAuditNone,
+	model.ActionAlterTablePlacement:             fkAuditNone,
+	model.ActionAlterCacheTable:                 fkAuditNone,
+	model.ActionAlterNoCacheTable:               fkAuditNone,
+	model.ActionCreateTables:                    fkAuditNonSingleTableLifecycle,
+	model.ActionMultiSchemaChange:               fkAuditSubJobs,
+	model.ActionFlashbackCluster:                fkAuditNone,
+	model.ActionRecoverSchema:                   fkAuditNone,
+	model.ActionReorganizePartition:             fkAuditNone,
+	model.ActionAlterTTLInfo:                    fkAuditSingleTableTransition,
+	model.ActionAlterTTLRemove:                  fkAuditNone,
+	model.ActionCreateResourceGroup:             fkAuditNone,
+	model.ActionAlterResourceGroup:              fkAuditNone,
+	model.ActionDropResourceGroup:               fkAuditNone,
+	model.ActionAlterTablePartitioning:          fkAuditSingleTableTransition,
+	model.ActionRemovePartitioning:              fkAuditNone,
+	model.ActionAddColumnarIndex:                fkAuditNone,
+	model.ActionModifyEngineAttribute:           fkAuditNone,
+	model.ActionAlterTableMode:                  fkAuditNone,
+	model.ActionRefreshMeta:                     fkAuditNone,
+	model.ActionModifySchemaReadOnly:            fkAuditNone,
+	model.ActionAlterTableAffinity:              fkAuditNone,
+	model.ActionCreateMaskingPolicy:             fkAuditNone,
+	model.ActionAlterMaskingPolicy:              fkAuditNone,
+	model.ActionDropMaskingPolicy:               fkAuditNone,
+	model.ActionAlterTableSetRegionSplitPolicy:  fkAuditNone,
+	model.ActionCreateMaterializedViewLog:       fkAuditNone,
+	model.ActionCreateMaterializedView:          fkAuditNone,
+	model.ActionDropMaterializedViewLog:         fkAuditNone,
+	model.ActionDropMaterializedView:            fkAuditNone,
+	model.ActionAlterMaterializedViewRefresh:    fkAuditNone,
+	model.ActionAlterMaterializedViewLogPurge:   fkAuditNone,
+	model.ActionAlterMaterializedViewAttributes: fkAuditNone,
+	model.ActionMViewRefreshOutOfPlaceCutover:   fkAuditNone,
+	model.ActionCreateMaterializedViewShadow:    fkAuditNone,
+	model.ActionDropMaterializedViewShadow:      fkAuditNone,
+	model.ActionAlterTableAffinityPolicy:        fkAuditNone,
+	model.ActionRecalculateStorageClassInterval: fkAuditNone,
 }
 
 func TestActionFKPolicies(t *testing.T) {
@@ -329,7 +324,8 @@ func TestActionFKPolicies(t *testing.T) {
 		require.Equalf(t, spec.runStep != nil, declared, "FK policy for %s (%d)", action, i)
 		if declared && action != model.ActionMultiSchemaChange {
 			rewrite := mayUpdateForeignKeyChildren(&model.Job{Type: action})
-			require.Equalf(t, policy&fkPolicyRewriteChildren != 0, rewrite,
+			want := policy == fkAuditRenameSync || action == model.ActionModifyColumn
+			require.Equalf(t, want, rewrite,
 				"FK child rewrite for %s (%d)", action, i)
 		}
 	}
@@ -367,8 +363,21 @@ func TestForeignKeyLifecycle(t *testing.T) {
 		InfoSchema: infoschema.MockInfoSchema([]*model.TableInfo{tbl}),
 		referred:   []*model.ReferredFKInfo{ref},
 	}
+	t.Run("MissingRenameSchema", func(t *testing.T) {
+		cache := infoschema.NewCache(nil, 1)
+		cache.Insert(is, 0)
+		job := &model.Job{Type: model.ActionRenameTable, State: model.JobStateRunning}
+		mut := newFKMutator(&jobContext{infoCache: cache}, job)
+		mut.addRenamed(ast.NewCIStr("test"), tbl.Name, 999, tbl)
+		require.ErrorIs(t, mut.rewriteAfterRename(), infoschema.ErrDatabaseNotExists)
+		require.Equal(t, model.JobStateCancelled, job.State)
+	})
 	v := newFKValidator(is, nil)
-	validate := func(action model.ActionType) error { return v.validateLifecycle("test", tbl, action) }
+	validate := func(action model.ActionType) error {
+		return v.validate(fkOpIsolate{
+			schema: "test", tbl: tbl, action: action,
+		})
+	}
 	for _, action := range []model.ActionType{
 		model.ActionAlterTTLInfo,
 		model.ActionAlterTablePartitioning,
@@ -438,6 +447,53 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 			require.Equal(t, model.JobStateCancelled, job.State)
 		}
 	}
+	t.Run("OriginalName", func(t *testing.T) {
+		next := parent.Clone()
+		next.Name = name("renamed")
+		next.Indices = nil
+		check(parent, next, dbterror.ErrDropIndexNeededInForeignKey)
+		require.Equal(t, parent.Name.L, is.table)
+	})
+	t.Run("Disabled", func(t *testing.T) {
+		defer vardef.EnableForeignKey.Store(true)
+		vardef.EnableForeignKey.Store(false)
+		is.referred = []*model.ReferredFKInfo{ref}
+		cache := infoschema.NewCache(nil, 1)
+		cache.Insert(is, 0)
+		ctx := &jobContext{infoCache: cache}
+		job := &model.Job{Type: model.ActionAlterTTLInfo, SchemaName: "test"}
+		next := parent.Clone()
+		next.TTLInfo = &model.TTLInfo{}
+		err := validateTableFKTransition(ctx, job, next)
+		require.ErrorIs(t, err, dbterror.ErrUnsupportedTTLReferencedByFK)
+		next = child.Clone()
+		next.Partition = &model.PartitionInfo{Enable: true}
+		job = &model.Job{Type: model.ActionAlterTablePartitioning, SchemaName: "test"}
+		require.ErrorIs(t, validateTableFKTransition(ctx, job, next), infoschema.ErrForeignKeyOnPartitioned)
+	})
+	t.Run("FailureState", func(t *testing.T) {
+		is.referred = nil
+		next := child.Clone()
+		next.Columns[0].AddFlag(mysql.NotNullFlag)
+		for _, tc := range []struct {
+			action model.ActionType
+			state  model.SchemaState
+			want   model.JobState
+		}{
+			{model.ActionModifyColumn, model.StateNone, model.JobStateCancelled},
+			{model.ActionModifyColumn, model.StateWriteOnly, model.JobStateRollingback},
+			{model.ActionDropTable, model.StatePublic, model.JobStateCancelled},
+			{model.ActionDropSchema, model.StatePublic, model.JobStateCancelled},
+			{model.ActionDropColumn, model.StatePublic, model.JobStateCancelled},
+			{model.ActionDropIndex, model.StatePublic, model.JobStateCancelled},
+		} {
+			job := &model.Job{Type: tc.action, SchemaState: tc.state, State: model.JobStateRunning}
+			v := newFKValidator(is, job)
+			err := v.validateTableTransition("test", child, next)
+			require.ErrorIs(t, err, infoschema.ErrForeignKeyColumnNotNull)
+			require.Equal(t, tc.want, job.State, tc.action.String())
+		}
+	})
 	t.Run("SharedVersion", func(t *testing.T) {
 		cache := infoschema.NewCache(nil, 1)
 		cache.Insert(is, 0)

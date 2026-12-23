@@ -888,7 +888,9 @@ func (e *executor) DropSchema(ctx sessionctx.Context, stmt *ast.DropDatabaseStmt
 		return dbterror.ErrForbiddenDDL.FastGenByArgs(fmt.Sprintf("Drop '%s' database", old.Name.L))
 	}
 	fkCheck := ctx.GetSessionVars().ForeignKeyChecks
-	err = newFKValidator(is, nil).validateDropDatabase(e.ctx, old.Name, fkCheck)
+	err = newFKValidator(is, nil).validate(fkOpDrop{
+		action: model.ActionDropSchema, ctx: e.ctx, schema: old.Name, fkCheck: fkCheck,
+	})
 	if err != nil {
 		return err
 	}
@@ -1193,7 +1195,9 @@ func (e *executor) CreateTable(ctx sessionctx.Context, s *ast.CreateTableStmt) (
 	}
 
 	v := newFKValidator(is, nil)
-	if err = v.validateTableEdges(schema.Name.L, tbInfo, ctx.GetSessionVars().ForeignKeyChecks); err != nil {
+	if err = v.validate(fkOpAdd{
+		schema: schema.Name.L, tbl: tbInfo, fkCheck: ctx.GetSessionVars().ForeignKeyChecks,
+	}); err != nil {
 		return err
 	}
 
@@ -1626,7 +1630,9 @@ func (e *executor) RecoverTable(ctx sessionctx.Context, recoverTableInfo *model.
 	}
 	snapshotMeta := meta.NewReader(e.store.GetSnapshot(kv.NewVersion(recoverTableInfo.SnapshotTS)))
 	v := newFKValidator(is, nil)
-	if err := v.validateRecovery(schema.Name.L, recoverTableInfo, snapshotMeta); err != nil {
+	if err := v.validate(fkOpRecover{
+		schema: schema.Name.L, info: recoverTableInfo, snap: snapshotMeta,
+	}); err != nil {
 		return err
 	}
 	failpoint.InjectCall("afterCheckRecoverTableForeignKeys", recoverTableInfo)
@@ -3001,7 +3007,9 @@ func (e *executor) AlterTablePartitioning(ctx sessionctx.Context, ident ast.Iden
 	}
 
 	v := newFKValidator(e.infoCache.GetLatest(), nil)
-	if err = v.validateLifecycle(schema.Name.L, meta, model.ActionAlterTablePartitioning); err != nil {
+	if err = v.validate(fkOpIsolate{
+		schema: schema.Name.L, tbl: meta, action: model.ActionAlterTablePartitioning,
+	}); err != nil {
 		return err
 	}
 
@@ -3760,7 +3768,9 @@ func (e *executor) ExchangeTablePartition(ctx sessionctx.Context, ident ast.Iden
 		return dbterror.ErrForbiddenDDL.FastGenByArgs(fmt.Sprintf("Exchange partition on system table '%s.%s'", ntSchema.Name.L, ntMeta.Name.L))
 	}
 	v := newFKValidator(e.infoCache.GetLatest(), nil)
-	if err = v.validateLifecycle(ntSchema.Name.L, ntMeta, model.ActionExchangeTablePartition); err != nil {
+	if err = v.validate(fkOpIsolate{
+		schema: ntSchema.Name.L, tbl: ntMeta, action: model.ActionExchangeTablePartition,
+	}); err != nil {
 		return err
 	}
 	err = checkExchangePartition(ptMeta, ntMeta)
@@ -3876,7 +3886,9 @@ func checkIsDroppableColumn(ctx sessionctx.Context, is infoschema.InfoSchema, sc
 		return false, errors.Trace(err)
 	}
 	// Check the column with foreign key.
-	err = newFKValidator(is, nil).validateDropColumn(schema.Name.L, tblInfo, colName.L)
+	err = newFKValidator(is, nil).validate(fkOpDropCol{
+		schema: schema.Name.L, tbl: tblInfo, col: colName.L,
+	})
 	if err != nil {
 		return false, errors.Trace(err)
 	}
@@ -5310,7 +5322,9 @@ func (e *executor) TruncateTable(ctx sessionctx.Context, ti ast.Ident) error {
 	}
 	fkCheck := ctx.GetSessionVars().ForeignKeyChecks
 	v := newFKValidator(e.infoCache.GetLatest(), nil)
-	if err := v.validateDrop(ti.Schema.L, ti.Name.L, model.ActionTruncateTable, fkCheck); err != nil {
+	if err := v.validate(fkOpDrop{
+		action: model.ActionTruncateTable, targets: []ast.Ident{ti}, fkCheck: fkCheck,
+	}); err != nil {
 		return err
 	}
 
@@ -6211,7 +6225,9 @@ func (e *executor) createForeignKey(bctx *multiSchemaBuildCtx, ctx sessionctx.Co
 		return errors.Trace(err)
 	}
 	fkCheck := ctx.GetSessionVars().ForeignKeyChecks
-	err = newFKValidator(is, nil).validateEdge(schema.Name.L, t.Meta(), fkInfo, fkCheck)
+	err = newFKValidator(is, nil).validate(fkOpAdd{
+		schema: schema.Name.L, tbl: t.Meta(), edge: fkInfo, fkCheck: fkCheck,
+	})
 	if err != nil {
 		return err
 	}
@@ -6389,7 +6405,9 @@ func (e *executor) dropIndex(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, 
 		}
 		v := newFKValidator(is, nil)
 		req := fkIndexReq{publicOnly: true}
-		err = v.validateDropIndex(schema.Name.L, t.Meta(), indexInfo, nil, req)
+		err = v.validate(fkOpDropIdx{
+			schema: schema.Name.L, tbl: t.Meta(), idx: indexInfo, req: req,
+		})
 		if err != nil {
 			return err
 		}
@@ -8254,7 +8272,7 @@ func (e *executor) DoDDLJobWrapper(ctx sessionctx.Context, jobW *JobWrapper) (re
 	job.AddSystemVars(vardef.DefaultWeekFormat, ctx.GetExprCtx().GetEvalCtx().GetDefaultWeekFormatMode())
 	// Get a global job ID and put the DDL job in the queue.
 	setDDLJobQuery(ctx, job)
-	(fkGraph{e.infoCache.GetLatest()}).involveAffectedChildren(jobW)
+	involveFKChildren(e.infoCache.GetLatest(), jobW)
 	// A job can wait behind a read-only transition after its SQL passed
 	// preprocessing. Persist the submitter's bypass decision for the owner.
 	// RefreshMeta must publish restored metadata even for a read-only database.

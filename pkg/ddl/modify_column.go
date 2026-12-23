@@ -189,7 +189,9 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 	// The column found by name may not be the one checked when the job was submitted.
 	if job.SchemaState == model.StateNone && !job.IsRollingback() {
 		v := newFKValidator(jobCtx.infoCache.GetLatest(), job)
-		if err := v.validateColumnChange(job.SchemaName, tblInfo, oldCol, args.Column); err != nil {
+		if err := v.validate(fkOpModifyCol{
+			schema: job.SchemaName, tbl: tblInfo, oldCol: oldCol, newCol: args.Column,
+		}); err != nil {
 			return ver, err
 		}
 		if err := checkGeometryModify(oldCol, args.Column); err != nil {
@@ -2268,7 +2270,9 @@ func GetModifiableColumnJob(
 	}
 
 	v := newFKValidator(is, nil)
-	if err = v.validateColumnChange(schema.Name.L, t.Meta(), col.ColumnInfo, newCol.ColumnInfo); err != nil {
+	if err = v.validate(fkOpModifyCol{
+		schema: schema.Name.L, tbl: t.Meta(), oldCol: col.ColumnInfo, newCol: newCol.ColumnInfo,
+	}); err != nil {
 		return nil, errors.Trace(err)
 	}
 

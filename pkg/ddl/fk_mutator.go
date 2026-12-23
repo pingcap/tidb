@@ -28,10 +28,11 @@ import (
 // Renamed tables are registered under their first name at their final storage location.
 type fkMutator struct {
 	fkGraph
-	ctx    *jobContext
-	job    *model.Job
-	loaded map[fkTable]schemaIDAndTableInfo
-	dirty  map[int64]schemaIDAndTableInfo
+	ctx     *jobContext
+	job     *model.Job
+	renamed map[fkTable]schemaIDAndTableInfo
+	loaded  map[fkTable]schemaIDAndTableInfo
+	dirty   map[int64]schemaIDAndTableInfo
 }
 
 func newFKMutator(ctx *jobContext, job *model.Job) *fkMutator {
@@ -44,8 +45,19 @@ func newFKMutator(ctx *jobContext, job *model.Job) *fkMutator {
 	}
 }
 
+func (m *fkMutator) addRenamed(oldSchema, oldTable ast.CIStr, newSchemaID int64, tblInfo *model.TableInfo) {
+	if m.renamed == nil {
+		m.renamed = make(map[fkTable]schemaIDAndTableInfo)
+	}
+	old := fkTable{oldSchema.L, oldTable.L}
+	m.renamed[old] = schemaIDAndTableInfo{schemaID: newSchemaID, tblInfo: tblInfo}
+}
+
 func (m *fkMutator) child(ref *model.ReferredFKInfo) (schemaIDAndTableInfo, error) {
 	k := fkTable{ref.ChildSchema.L, ref.ChildTable.L}
+	if info, ok := m.renamed[k]; ok {
+		return info, nil
+	}
 	if info, ok := m.loaded[k]; ok {
 		return info, nil
 	}
@@ -89,12 +101,7 @@ func (m *fkMutator) rewrite(parent fkTable, edit func(*model.FKInfo) bool) error
 				return err
 			}
 			if db != nil && db.ReadOnly {
-				if m.job.Type == model.ActionModifyColumn && m.job.SchemaState != model.StateNone {
-					m.job.State = model.JobStateRollingback
-				} else {
-					m.job.State = model.JobStateCancelled
-				}
-				return infoschema.ErrSchemaInReadOnlyMode.GenWithStackByArgs(db.Name.O)
+				return failFKJob(m.job, infoschema.ErrSchemaInReadOnlyMode.GenWithStackByArgs(db.Name.O))
 			}
 		}
 		m.dirty[info.tblInfo.ID] = info
@@ -110,11 +117,10 @@ func (m *fkMutator) rewriteAfterRename() error {
 	if !vardef.EnableForeignKey.Load() {
 		return nil
 	}
-	// Child lookups may populate loaded too. Only the original entries are parents.
-	for old, info := range maps.Clone(m.loaded) {
+	for old, info := range m.renamed {
 		db, ok := m.is.SchemaByID(info.schemaID)
 		if !ok {
-			return infoschema.ErrDatabaseNotExists.GenWithStackByArgs(info.schemaID)
+			return failFKJob(m.job, infoschema.ErrDatabaseNotExists.GenWithStackByArgs(info.schemaID))
 		}
 		if !m.renameChangesReference(old, info.tblInfo.ID, db.Name, info.tblInfo.Name) {
 			continue

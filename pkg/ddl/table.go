@@ -139,7 +139,12 @@ func (w *worker) onDropTableOrView(jobCtx *jobContext, job *model.Job) (ver int6
 				return ver, errors.Trace(err)
 			}
 			v := newFKValidator(jobCtx.infoCache.GetLatest(), job)
-			err = v.validateDrop(job.SchemaName, job.TableName, job.Type, args.FKCheck)
+			err = v.validate(fkOpDrop{
+				action: job.Type, fkCheck: args.FKCheck,
+				targets: []ast.Ident{{
+					Schema: ast.NewCIStr(job.SchemaName), Name: ast.NewCIStr(job.TableName),
+				}},
+			})
 			if err != nil {
 				return ver, err
 			}
@@ -293,7 +298,9 @@ func (w *worker) onRecoverTable(jobCtx *jobContext, job *model.Job) (ver int64, 
 	var snapshotMeta meta.Reader = meta.NewReader(w.store.GetSnapshot(kv.NewVersion(recoverInfo.SnapshotTS)))
 	failpoint.InjectCall("recoverTableForeignKeySnapshot", recoverInfo, &snapshotMeta)
 	v := newFKValidator(jobCtx.infoCache.GetLatest(), nil)
-	if err = v.validateRecovery(job.SchemaName, recoverInfo, snapshotMeta); err != nil {
+	if err = v.validate(fkOpRecover{
+		schema: job.SchemaName, info: recoverInfo, snap: snapshotMeta,
+	}); err != nil {
 		// Keep transient snapshot failures retryable by the owner.
 		if isPermanentRecoverTableForeignKeyError(err) {
 			job.State = model.JobStateCancelled
@@ -767,7 +774,10 @@ func (w *worker) onTruncateTable(jobCtx *jobContext, job *model.Job) (ver int64,
 	// Copy the old tableInfo for later usage.
 	oldTblInfo := tblInfo.Clone()
 	v := newFKValidator(jobCtx.infoCache.GetLatest(), job)
-	err = v.validateDrop(job.SchemaName, tblInfo.Name.L, job.Type, args.FKCheck)
+	err = v.validate(fkOpDrop{
+		action: job.Type, fkCheck: args.FKCheck,
+		targets: []ast.Ident{{Schema: ast.NewCIStr(job.SchemaName), Name: tblInfo.Name}},
+	})
 	if err != nil {
 		return ver, err
 	}
@@ -1163,10 +1173,7 @@ func (w *worker) onRenameTable(jobCtx *jobContext, job *model.Job) (ver int64, _
 		return ver, errors.Trace(err)
 	}
 	mut := newFKMutator(jobCtx, job)
-	mut.loaded[fkTable{oldSchemaName.L, oldTableName.L}] = schemaIDAndTableInfo{
-		schemaID: newSchemaID,
-		tblInfo:  tblInfo,
-	}
+	mut.addRenamed(oldSchemaName, oldTableName, newSchemaID, tblInfo)
 	err = mut.rewriteAfterRename()
 	if err != nil {
 		return ver, errors.Trace(err)
@@ -1223,10 +1230,7 @@ func (w *worker) onRenameTables(jobCtx *jobContext, job *model.Job) (ver int64, 
 		}
 		finalRenameByTableID[info.TableID] = info
 		first := firstRenameByTableID[info.TableID]
-		mut.loaded[fkTable{first.OldSchemaName.L, first.OldTableName.L}] = schemaIDAndTableInfo{
-			schemaID: info.NewSchemaID,
-			tblInfo:  tblInfo,
-		}
+		mut.addRenamed(first.OldSchemaName, first.OldTableName, info.NewSchemaID, tblInfo)
 	}
 	err = mut.rewriteAfterRename()
 	if err != nil {

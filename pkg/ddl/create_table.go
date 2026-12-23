@@ -86,7 +86,9 @@ func createTable(w *worker, jobCtx *jobContext, job *model.Job, r autoid.Require
 	}
 
 	v := newFKValidator(jobCtx.infoCache.GetLatest(), job)
-	if err := v.validateTableEdges(job.SchemaName, tbInfo, fkCheck); err != nil {
+	if err := v.validate(fkOpAdd{
+		schema: job.SchemaName, tbl: tbInfo, fkCheck: fkCheck,
+	}); err != nil {
 		return tbInfo, err
 	}
 	// Allocate foreign key ID.

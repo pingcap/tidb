@@ -81,10 +81,10 @@ type fkEdge struct {
 	outgoing *model.FKInfo
 }
 
-func (g fkGraph) incidentEdges(schema string, t *model.TableInfo) []fkEdge {
-	refs := g.incomingRefs(schema, t.Name.L)
-	edges := make([]fkEdge, 0, len(t.ForeignKeys)+len(refs))
-	for _, fk := range t.ForeignKeys {
+func (g fkGraph) incidentEdges(schema, name string, outgoing []*model.FKInfo) []fkEdge {
+	refs := g.incomingRefs(schema, name)
+	edges := make([]fkEdge, 0, len(outgoing)+len(refs))
+	for _, fk := range outgoing {
 		if fk.Version >= model.FKVersion1 {
 			edges = append(edges, fkEdge{cols: fk.Cols, name: fk.Name, outgoing: fk})
 		}
@@ -96,7 +96,8 @@ func (g fkGraph) incidentEdges(schema string, t *model.TableInfo) []fkEdge {
 }
 
 // Include implicit child writes in the submitted job's scheduling and read-only checks.
-func (g fkGraph) involveAffectedChildren(jobW *JobWrapper) {
+func involveFKChildren(is infoschemactx.MetaOnlyInfoSchema, jobW *JobWrapper) {
+	g := fkGraph{is}
 	job := jobW.Job
 	var children []model.InvolvingSchemaInfo
 	addColumnChildren := func(raw model.JobArgs) {
@@ -181,10 +182,34 @@ func (g fkGraph) affectedChildren(targets []ast.Ident, renamedCol string) []mode
 	return result
 }
 
+// References inside the target set, including self-references, do not block the drop.
+func (g fkGraph) firstExternalIncoming(targets []ast.Ident) (ast.CIStr, *model.ReferredFKInfo) {
+	dropping := make(map[fkTable]struct{}, len(targets))
+	for _, target := range targets {
+		dropping[fkTable{target.Schema.L, target.Name.L}] = struct{}{}
+	}
+	for _, target := range targets {
+		for _, ref := range g.incomingRefs(target.Schema.L, target.Name.L) {
+			_, internal := dropping[fkTable{ref.ChildSchema.L, ref.ChildTable.L}]
+			if !internal && g.is.TableExists(ref.ChildSchema, ref.ChildTable) {
+				return target.Name, ref
+			}
+		}
+	}
+	return ast.CIStr{}, nil
+}
+
 // Each DROP uses its own job. Prove that the entire order exists before submitting any job.
 func (g fkGraph) planDrop(
 	objects []*ast.TableName, idents []ast.Ident, fkCheck bool,
 ) ([]*ast.TableName, error) {
+	if fkCheck {
+		if name, ref := g.firstExternalIncoming(idents); ref != nil {
+			return nil, dbterror.ErrForeignKeyCannotDropParent.GenWithStackByArgs(
+				name, ref.ChildFKName, ref.ChildTable,
+			)
+		}
+	}
 	groups := make(map[fkTable][]*ast.TableName, len(objects))
 	for i, id := range idents {
 		k := fkTable{id.Schema.L, id.Name.L}
@@ -205,7 +230,7 @@ func (g fkGraph) planDrop(
 				if child == k {
 					continue
 				}
-				if _, ok := groups[child]; visiting[child] || (!ok && g.is.TableExists(ref.ChildSchema, ref.ChildTable)) {
+				if visiting[child] {
 					return dbterror.ErrForeignKeyCannotDropParent.GenWithStackByArgs(
 						group[0].Name, ref.ChildFKName, ref.ChildTable,
 					)
