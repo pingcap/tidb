@@ -1944,6 +1944,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 connection_charset: Arc::clone(&snapshot.connection_charset),
                 connection_collation: Arc::clone(&snapshot.connection_collation),
                 default_collation_for_utf8mb4: Arc::clone(&snapshot.default_collation_for_utf8mb4),
+                vardef: Some(self.session_vars().vardef()),
             })
         };
         let scope = match fallback_isolation_read_engines {
