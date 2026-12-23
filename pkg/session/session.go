@@ -244,6 +244,10 @@ type session struct {
 	// indexUsageCollector collects index usage information.
 	idxUsageCollector *indexusage.SessionIndexUsageCollector
 
+	// memDBFootprintHook caches the bound s.onMemDBFootprintChange method value
+	// across transactions to avoid allocating a closure per write transaction.
+	memDBFootprintHook func(uint64)
+
 	functionUsageMu struct {
 		syncutil.RWMutex
 		builtinFunctionUsage telemetry.BuiltinFunctionsUsage
@@ -5979,6 +5983,24 @@ func (s *session) GetStmtStats() *stmtstats.StatementStats {
 	return s.stmtStats
 }
 
+// onMemDBFootprintChange updates the session's MemDB memory tracker when the
+// transaction MemDB grows or shrinks.
+func (s *session) onMemDBFootprintChange(mem uint64) {
+	if s.sessionVars.MemDBFootprint == nil {
+		tracker := memory.NewTracker(memory.LabelForMemDB, -1)
+		tracker.AttachTo(s.sessionVars.MemTracker)
+		s.sessionVars.MemDBFootprint = tracker
+	}
+	if s.txn.inStmtBufCleanup {
+		// ART can report previously unaccounted node allocations during cleanup.
+		// Keep the footprint accurate without interrupting this cleanup; later
+		// statements must still use the live hook and normal memory enforcement.
+		s.sessionVars.MemDBFootprint.ReplaceBytesUsedForCleanup(int64(mem))
+	} else {
+		s.sessionVars.MemDBFootprint.ReplaceBytesUsed(int64(mem))
+	}
+}
+
 // SetMemoryFootprintChangeHook sets the hook that is called when the memdb changes its size.
 // Call this after s.txn becomes valid, since TxnInfo is initialized when the txn becomes valid.
 func (s *session) SetMemoryFootprintChangeHook() {
@@ -5990,22 +6012,10 @@ func (s *session) SetMemoryFootprintChangeHook() {
 		// work as before.
 		return
 	}
-	hook := func(mem uint64) {
-		if s.sessionVars.MemDBFootprint == nil {
-			tracker := memory.NewTracker(memory.LabelForMemDB, -1)
-			tracker.AttachTo(s.sessionVars.MemTracker)
-			s.sessionVars.MemDBFootprint = tracker
-		}
-		if s.txn.inStmtBufCleanup {
-			// ART can report previously unaccounted node allocations during cleanup.
-			// Keep the footprint accurate without interrupting this cleanup; later
-			// statements must still use the live hook and normal memory enforcement.
-			s.sessionVars.MemDBFootprint.ReplaceBytesUsedForCleanup(int64(mem))
-		} else {
-			s.sessionVars.MemDBFootprint.ReplaceBytesUsed(int64(mem))
-		}
+	if s.memDBFootprintHook == nil {
+		s.memDBFootprintHook = s.onMemDBFootprintChange
 	}
-	s.txn.SetMemoryFootprintChangeHook(hook)
+	s.txn.SetMemoryFootprintChangeHook(s.memDBFootprintHook)
 }
 
 func (s *session) EncodeStates(ctx context.Context,

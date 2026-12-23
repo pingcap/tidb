@@ -854,6 +854,15 @@ func (b *executorBuilder) buildSelectLock(v *physicalop.PhysicalLock) exec.Execu
 		tblID2Handle:       v.TblID2Handle,
 		tblID2PhysTblIDCol: v.TblID2PhysTblIDCol,
 	}
+	// Propagate tighter child chunk bounds (such as PointGet=1 or BatchPointGet=N)
+	// so pessimistic locking point reads and single-table updates do not allocate
+	// default 32-row chunks for 1-row inputs.
+	if srcInitCap := src.InitCap(); srcInitCap > 0 && srcInitCap < e.InitCap() {
+		e.SetInitCap(srcInitCap)
+	}
+	if srcMaxChunkSize := src.MaxChunkSize(); srcMaxChunkSize > 0 && srcMaxChunkSize < e.MaxChunkSize() {
+		e.SetMaxChunkSize(srcMaxChunkSize)
+	}
 
 	// filter out temporary tables because they do not store any record in tikv and should not write any lock
 	is := e.Ctx().GetInfoSchema().(infoschema.InfoSchema)
