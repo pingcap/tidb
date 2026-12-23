@@ -118,7 +118,8 @@ impl AutoIdValue {
         // calcNeededBatchSize calculates the total batch size needed.
         let mut n1 = calc_needed_batch_size(self.base, n as i64, increment, offset, true);
         if u64::MAX - self.base as u64 <= n1 as u64 {
-            return Err(ERR_AUTOINC_READ_FAILED.to_owned());
+            // Go's alloc4Unsigned returns the coded AutoID error only for this check.
+            return Err(tidb_autoid::autoid_errors::ERR_AUTOINC_READ_FAILED.to_string());
         }
         // The local rest is not enough for alloc.
         if (self.base as u64).wrapping_add(n1 as u64) > self.end as u64 || self.base == 0 {
@@ -929,10 +930,6 @@ mod autoid_test {
         );
     }
 
-    fn check_errmsg(response: &autoid::AutoIdResponse) {
-        assert!(!response.errmsg.is_empty(), "{response:?}");
-    }
-
     fn rebase_request(cli: &Service, to: Dest, unsigned: bool, n: i64, force: bool) -> String {
         let response = cli
             .rebase(&autoid::RebaseRequest {
@@ -1013,7 +1010,10 @@ mod autoid_test {
         // max increase 1
         assert_eq!(rebase_request(&cli, to, false, i64::MAX, true), "");
         check_curr_value(&cli, to, i64::MAX, i64::MAX, ks);
-        check_errmsg(&auto_id_request(&cli, to, false, 1, ks, &[]));
+        assert_eq!(
+            String::from_utf8_lossy(&auto_id_request(&cli, to, false, 1, ks, &[]).errmsg),
+            "auto increment action failed"
+        );
 
         assert_eq!(rebase_request(&cli, to, true, 0, true), "");
         check_curr_value(&cli, to, 0, 0, ks);
@@ -1031,7 +1031,10 @@ mod autoid_test {
         assert_eq!(rebase_request(&cli, to, true, -1, false), "");
         check_curr_value(&cli, to, -1, -1, ks);
         // rebase to max value, the next request should fail
-        check_errmsg(&auto_id_request(&cli, to, true, 1, ks, &[]));
+        assert_eq!(
+            String::from_utf8_lossy(&auto_id_request(&cli, to, true, 1, ks, &[]).errmsg),
+            "[autoid:1467]Failed to read auto-increment value from storage engine"
+        );
     }
 
     /// Go `TestGRPC`: the elected service answers over gRPC. Go campaigns on
