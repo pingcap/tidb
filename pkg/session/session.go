@@ -152,7 +152,6 @@ import (
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/trace"
-	"github.com/tikv/client-go/v2/txnkv/transaction"
 	tikvutil "github.com/tikv/client-go/v2/util"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -1084,12 +1083,7 @@ func (s *session) setLastTxnInfoBeforeTxnEnd() {
 		return
 	}
 
-	lastTxnInfo, err := json.Marshal(transaction.TxnInfo{
-		TxnScope: txnCtx.TxnScope,
-		StartTS:  txnCtx.StartTS,
-	})
-	terror.Log(err)
-	s.GetSessionVars().LastTxnInfo = string(lastTxnInfo)
+	s.GetSessionVars().SetPendingLastTxnInfo(txnCtx.TxnScope, txnCtx.StartTS)
 }
 
 func (s *session) GetClient() kv.Client {
@@ -2791,7 +2785,11 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 		memPriority := memory.ArbitrationPriorityMedium
 
 		// A cross keyspace session has no domain, use its own info schema.
-		if sg, ok := s.infoCache.GetLatest().ResourceGroupByName(ast.NewCIStr(sessVars.StmtCtx.ResourceGroupName)); ok {
+		rgCIStr := ast.CIStr{O: sessVars.StmtCtx.ResourceGroupName, L: sessVars.StmtCtx.ResourceGroupName}
+		if rgCIStr.O != "default" {
+			rgCIStr = ast.NewCIStr(sessVars.StmtCtx.ResourceGroupName)
+		}
+		if sg, ok := s.infoCache.GetLatest().ResourceGroupByName(rgCIStr); ok {
 			switch sg.Priority {
 			case ast.LowPriorityValue:
 				memPriority = memory.ArbitrationPriorityLow
@@ -3096,6 +3094,14 @@ func (s stmtLabelAlias) stmtLabelDumpTriggerCheck(config *traceevent.DumpTrigger
 // resetStmtTraceID generates a new trace ID for the current statement,
 // injects it into the session context for cross-statement correlation, and returns the previous trace ID.
 func resetStmtTraceID(ctx context.Context, se *session) (context.Context, []byte) {
+	if !traceevent.IsAnyEnabled() {
+		se.currentCtx = ctx
+		if se.sessionVars.PrevTraceID != nil {
+			se.sessionVars.PrevTraceID = nil
+		}
+		return ctx, nil
+	}
+
 	// Capture previous trace ID from session variables (for statement chaining)
 	// We store it in session variables instead of context because the context
 	// is recreated for each statement and doesn't persist across executions

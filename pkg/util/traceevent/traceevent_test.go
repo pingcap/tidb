@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/pingcap/tidb/pkg/util/tracing"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/trace"
 	"go.uber.org/zap"
@@ -27,6 +28,7 @@ import (
 
 func TestSuite(t *testing.T) {
 	// Those tests use global variables, make them run in sequence to avoid flaky.
+	t.Run("TestIsAnyEnabled", testIsAnyEnabled)
 	t.Run("TestTraceEventCategories", testTraceEventCategories)
 	t.Run("TestTraceEventCategoryFiltering", testTraceEventCategoryFiltering)
 	t.Run("TestTraceEventRecordsEvent", testTraceEventRecordsEvent)
@@ -384,4 +386,34 @@ func testFlightRecorderCoolingOff(t *testing.T) {
 	DumpFlightRecorderToLogger("test-reason-3")
 	thirdDumpTime := lastDumpTime.Load()
 	require.Greater(t, thirdDumpTime, elevenSecondsAgo, "timestamp should update after cooling-off period")
+}
+
+func testIsAnyEnabled(t *testing.T) {
+	tracing.Disable(AllCategories)
+	if fr := GetFlightRecorder(); fr != nil {
+		fr.Close()
+	}
+	t.Cleanup(func() {
+		tracing.Disable(AllCategories)
+		if fr := GetFlightRecorder(); fr != nil {
+			fr.Close()
+		}
+	})
+
+	require.False(t, IsAnyEnabled())
+
+	tracing.Enable(StmtLifecycle)
+	require.True(t, IsAnyEnabled())
+	tracing.Disable(AllCategories)
+	require.False(t, IsAnyEnabled())
+
+	var conf FlightRecorderConfig
+	conf.Initialize()
+	conf.EnabledCategories = []string{"*"}
+	require.NoError(t, StartLogFlightRecorder(&conf))
+	fr := GetFlightRecorder()
+	require.NotNil(t, fr)
+	require.True(t, IsAnyEnabled())
+	fr.Close()
+	require.False(t, IsAnyEnabled())
 }

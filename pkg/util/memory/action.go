@@ -125,6 +125,14 @@ func (a *LogOnExceed) SetLogHook(hook func(uint64)) {
 	a.logHook = hook
 }
 
+// Reset reinitializes LogOnExceed for reuse in a new statement context.
+func (a *LogOnExceed) Reset(connID uint64, logHook func(uint64)) {
+	a.BaseOOMAction = BaseOOMAction{}
+	a.ConnID = connID
+	a.logHook = logHook
+	a.acted = false
+}
+
 // Action logs a warning only once when memory usage exceeds memory quota.
 func (a *LogOnExceed) Action(t *Tracker) {
 	a.mutex.Lock()
@@ -158,6 +166,15 @@ type PanicOnExceed struct {
 // SetLogHook sets a hook for PanicOnExceed.
 func (a *PanicOnExceed) SetLogHook(hook func(uint64)) {
 	a.logHook = hook
+}
+
+// Reset reinitializes PanicOnExceed for reuse in a new statement context.
+func (a *PanicOnExceed) Reset(connID uint64, killer *sqlkiller.SQLKiller, logHook func(uint64)) {
+	a.BaseOOMAction = BaseOOMAction{}
+	a.Killer = killer
+	a.ConnID = connID
+	a.logHook = logHook
+	a.acted = false
 }
 
 // Action panics when memory usage exceeds memory quota.

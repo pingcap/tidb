@@ -15,6 +15,7 @@
 package execdetails
 
 import (
+	"context"
 	"math"
 	"strconv"
 	"sync"
@@ -1025,4 +1026,46 @@ func TestGetIARemoteReadSegmentStats(t *testing.T) {
 
 	require.Equal(t, IARemoteReadSegmentStats{}, GetIARemoteReadSegmentStats(&util.ScanDetail{}))
 	require.Equal(t, IARemoteReadSegmentStats{}, GetIARemoteReadSegmentStats(nil))
+}
+
+func TestContextWithInitializedExecDetails(t *testing.T) {
+	type customKey struct{}
+	parent := context.WithValue(context.Background(), customKey{}, "parent-val")
+
+	ctx := ContextWithInitializedExecDetails(parent)
+	require.Equal(t, "parent-val", ctx.Value(customKey{}))
+
+	stmtDetails, ok := ctx.Value(StmtExecDetailKey).(*StmtExecDetails)
+	require.True(t, ok)
+	require.NotNil(t, stmtDetails)
+	require.NotNil(t, stmtDetails.getRUV2Metrics())
+	require.Same(t, stmtDetails.getRUV2Metrics(), RUV2MetricsFromContext(ctx))
+
+	execD, ok := ctx.Value(util.ExecDetailsKey).(*util.ExecDetails)
+	require.True(t, ok)
+	require.NotNil(t, execD)
+
+	ruD, ok := ctx.Value(util.RUDetailsCtxKey).(*util.RUDetails)
+	require.True(t, ok)
+	require.NotNil(t, ruD)
+	require.Zero(t, ruD.RRU())
+	require.Zero(t, ruD.WRU())
+
+	// Identical source context returns immediately without wrapping again.
+	require.Same(t, ctx, ContextWithInheritedRUV2Details(ctx, ctx))
+
+	// Child context inherits RUDetails and RUV2Metrics from initialized context.
+	inherited := ContextWithInheritedRUV2Details(context.Background(), ctx)
+	require.Same(t, ruD, inherited.Value(util.RUDetailsCtxKey))
+	require.Same(t, stmtDetails.getRUV2Metrics(), RUV2MetricsFromContext(inherited))
+
+	// ContextWithMissingExecDetailsInitialized preserves existing values and fills missing ones.
+	missingCtx := ContextWithMissingExecDetailsInitialized(parent)
+	require.NotNil(t, missingCtx.Value(StmtExecDetailKey))
+	require.NotNil(t, missingCtx.Value(util.ExecDetailsKey))
+	missingRUD, ok := missingCtx.Value(util.RUDetailsCtxKey).(*util.RUDetails)
+	require.True(t, ok)
+	require.NotNil(t, missingRUD)
+	require.Zero(t, missingRUD.RRU())
+	require.Equal(t, "parent-val", missingCtx.Value(customKey{}))
 }

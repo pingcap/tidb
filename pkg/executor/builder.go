@@ -6595,7 +6595,15 @@ func (b *executorBuilder) loadCTEStorages(storageID int) (*CTEStorages, error) {
 	var storages *CTEStorages
 	var ok bool
 	b.withStmtCtxLock(func() {
-		storageMap, castOK := b.sctx.GetSessionVars().StmtCtx.CTEStorageMap.(map[int]*CTEStorages)
+		// ResetContextOfStmt leaves CTEStorageMap nil until a CTE statement calls
+		// loadOrStoreCTEStorages; treat nil as an empty map rather than a failed
+		// type assertion (whereas any non-nil non-map value still reports an error).
+		raw := b.sctx.GetSessionVars().StmtCtx.CTEStorageMap
+		if raw == nil {
+			ok = true
+			return
+		}
+		storageMap, castOK := raw.(map[int]*CTEStorages)
 		ok = castOK
 		if !castOK {
 			return
@@ -6612,10 +6620,19 @@ func (b *executorBuilder) loadOrStoreCTEStorages(storageID int) (*CTEStorages, e
 	var storages *CTEStorages
 	var ok bool
 	b.withStmtCtxLock(func() {
-		storageMap, castOK := b.sctx.GetSessionVars().StmtCtx.CTEStorageMap.(map[int]*CTEStorages)
-		ok = castOK
-		if !castOK {
-			return
+		// Lazily initialize CTEStorageMap on the first CTE storage write so
+		// non-CTE queries avoid allocating a map[int]*CTEStorages per statement.
+		raw := b.sctx.GetSessionVars().StmtCtx.CTEStorageMap
+		var storageMap map[int]*CTEStorages
+		if raw == nil {
+			storageMap = make(map[int]*CTEStorages)
+			b.sctx.GetSessionVars().StmtCtx.CTEStorageMap = storageMap
+			ok = true
+		} else {
+			storageMap, ok = raw.(map[int]*CTEStorages)
+			if !ok {
+				return
+			}
 		}
 		storages = storageMap[storageID]
 		if storages == nil {

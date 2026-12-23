@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"encoding/json"
 	"maps"
 	"math"
 	"math/rand"
@@ -1501,8 +1502,9 @@ type SessionVars struct {
 	// ShardAllocateStep indicates the max size of continuous rowid shard in one transaction.
 	ShardAllocateStep int64
 
-	// LastTxnInfo keeps track the info of last committed transaction.
-	LastTxnInfo string
+	// lastTxnInfo tracks @@tidb_last_txn_info, deferring JSON marshaling for
+	// read-only / pre-commit transaction snapshots until actually queried.
+	lastTxnInfo lazyTxnInfo
 
 	// LastQueryInfo keeps track the info of last query.
 	LastQueryInfo sessionstates.QueryInfo
@@ -3351,6 +3353,68 @@ func (s *SessionVars) GetHypoIndexTableInfo(dbName string, tblInfo *model.TableI
 	return hypoTblInfo, indexes
 }
 
+type lazyTxnInfoPayload struct {
+	TxnScope            string `json:"txn_scope"`
+	StartTS             uint64 `json:"start_ts"`
+	CommitTS            uint64 `json:"commit_ts"`
+	TxnCommitMode       string `json:"txn_commit_mode"`
+	AsyncCommitFallback bool   `json:"async_commit_fallback"`
+	OnePCFallback       bool   `json:"one_pc_fallback"`
+	ErrMsg              string `json:"error,omitempty"`
+	Pipelined           bool   `json:"pipelined"`
+	FlushWaitMs         int64  `json:"flush_wait_ms"`
+}
+
+type lazyTxnInfo struct {
+	encoded string
+	scope   string
+	startTS uint64
+	pending bool
+}
+
+func (l *lazyTxnInfo) setPending(scope string, startTS uint64) {
+	l.encoded = ""
+	l.scope = scope
+	l.startTS = startTS
+	l.pending = true
+}
+
+func (l *lazyTxnInfo) setEncoded(info string) {
+	l.encoded = info
+	l.scope = ""
+	l.startTS = 0
+	l.pending = false
+}
+
+func (l *lazyTxnInfo) get() string {
+	if l.pending {
+		b, err := json.Marshal(lazyTxnInfoPayload{
+			TxnScope: l.scope,
+			StartTS:  l.startTS,
+		})
+		if err == nil {
+			l.encoded = string(b)
+		}
+		l.pending = false
+	}
+	return l.encoded
+}
+
+// SetPendingLastTxnInfo records pending transaction info without allocating or encoding JSON eagerly.
+func (s *SessionVars) SetPendingLastTxnInfo(scope string, startTS uint64) {
+	s.lastTxnInfo.setPending(scope, startTS)
+}
+
+// SetLastTxnInfo stores an encoded LastTxnInfo JSON payload.
+func (s *SessionVars) SetLastTxnInfo(info string) {
+	s.lastTxnInfo.setEncoded(info)
+}
+
+// GetLastTxnInfo returns the encoded LastTxnInfo JSON payload, materializing it on demand.
+func (s *SessionVars) GetLastTxnInfo() string {
+	return s.lastTxnInfo.get()
+}
+
 // EncodeSessionStates saves session states into SessionStates.
 func (s *SessionVars) EncodeSessionStates(_ context.Context, sessionStates *sessionstates.SessionStates) (err error) {
 	// Encode user-defined variables.
@@ -3369,7 +3433,7 @@ func (s *SessionVars) EncodeSessionStates(_ context.Context, sessionStates *sess
 	sessionStates.PreparedStmtID = s.preparedStmtID
 	sessionStates.Status = s.status.Load()
 	sessionStates.CurrentDB = s.CurrentDB
-	sessionStates.LastTxnInfo = s.LastTxnInfo
+	sessionStates.LastTxnInfo = s.GetLastTxnInfo()
 	if s.LastQueryInfo.StartTS != 0 {
 		sessionStates.LastQueryInfo = &s.LastQueryInfo
 	}
@@ -3404,7 +3468,7 @@ func (s *SessionVars) DecodeSessionStates(_ context.Context, sessionStates *sess
 	s.preparedStmtID = sessionStates.PreparedStmtID
 	s.status.Store(sessionStates.Status)
 	s.CurrentDB = sessionStates.CurrentDB
-	s.LastTxnInfo = sessionStates.LastTxnInfo
+	s.SetLastTxnInfo(sessionStates.LastTxnInfo)
 	if sessionStates.LastQueryInfo != nil {
 		s.LastQueryInfo = *sessionStates.LastQueryInfo
 	}
