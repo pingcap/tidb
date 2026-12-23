@@ -404,20 +404,30 @@ func (tc *TransactionContext) UpdateDeltaForTable(
 	tc.TableDeltaMap[physicalTableID] = item
 }
 
-// PessimisticLockEntry returns the cached lock value and its commit timestamp, checking the current statement first.
-func (tc *TransactionContext) PessimisticLockEntry(key kv.Key) (val kv.ValueEntry, ok bool) {
-	val, ok = tc.CurrentStmtPessimisticLockCache[string(key)]
-	if !ok {
-		val, ok = tc.pessimisticLockCache[string(key)]
+// GetKeyInPessimisticLockCache returns the cached lock value and its commit timestamp, checking the current statement first.
+func (tc *TransactionContext) GetKeyInPessimisticLockCache(key kv.Key) (val kv.ValueEntry, ok bool) {
+	if tc.pessimisticLockCache == nil && tc.CurrentStmtPessimisticLockCache == nil {
+		return kv.ValueEntry{}, false
 	}
-	if ok {
-		tc.PessimisticCacheHit++
+	if tc.CurrentStmtPessimisticLockCache != nil {
+		val, ok = tc.CurrentStmtPessimisticLockCache[string(key)]
+		if ok {
+			tc.PessimisticCacheHit++
+			return
+		}
+	}
+	if tc.pessimisticLockCache != nil {
+		val, ok = tc.pessimisticLockCache[string(key)]
+		if ok {
+			tc.PessimisticCacheHit++
+		}
 	}
 	return
 }
 
-// SetPessimisticLockEntry buffers a lock value and its commit timestamp in the current statement.
-func (tc *TransactionContext) SetPessimisticLockEntry(key kv.Key, val kv.ValueEntry) {
+// SetPessimisticLockCache stores the lock value and its commit timestamp.
+// The value is buffered in the statement cache until the current statement finishes.
+func (tc *TransactionContext) SetPessimisticLockCache(key kv.Key, val kv.ValueEntry) {
 	if tc.CurrentStmtPessimisticLockCache == nil {
 		tc.CurrentStmtPessimisticLockCache = make(map[string]kv.ValueEntry)
 	}

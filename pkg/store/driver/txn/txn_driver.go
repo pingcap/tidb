@@ -82,9 +82,9 @@ func NewTiKVTxn(txn *tikv.KVTxn) kv.Transaction {
 	txn.GetUnionStore().SetEntrySizeLimit(entryLimit, totalLimit)
 
 	return &tikvTxn{
-		KVTxn:        txn,
-		idxNameCache: make(map[int64]*model.TableInfo),
-		memBuffer:    newMemBuffer(txn.GetMemBuffer(), txn.IsPipelined()),
+		txn, make(map[int64]*model.TableInfo), nil, nil, nil,
+		atomic.Bool{},
+		newMemBuffer(txn.GetMemBuffer(), txn.IsPipelined()),
 	}
 }
 

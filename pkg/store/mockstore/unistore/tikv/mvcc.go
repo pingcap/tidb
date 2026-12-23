@@ -287,18 +287,17 @@ func (store *MVCCStore) pessimisticLockInner(reqCtx *requestCtx, req *kvrpcpb.Pe
 		}
 	}
 	items, err := store.getDBItems(reqCtx, mutations)
+	lockedWithConflictTSList := make([]uint64, 0, len(mutations))
 	if err != nil {
 		return nil, err
 	}
-	// Only single-key Force Lock can succeed with a conflict.
-	var lockedWithConflictTS uint64
 	if !dup {
 		for i, m := range mutations {
 			latestExtraMeta := store.getLatestExtraMetaForKey(reqCtx, m)
-			var lock *mvcc.Lock
-			lock, lockedWithConflictTS, err = store.buildPessimisticLock(m, items[i], latestExtraMeta, req)
-			if err != nil {
-				return nil, err
+			lock, lockedWithConflictTS, err1 := store.buildPessimisticLock(m, items[i], latestExtraMeta, req)
+			lockedWithConflictTSList = append(lockedWithConflictTSList, lockedWithConflictTS)
+			if err1 != nil {
+				return nil, err1
 			}
 			if lock == nil {
 				continue
@@ -320,50 +319,84 @@ func (store *MVCCStore) pessimisticLockInner(reqCtx *requestCtx, req *kvrpcpb.Pe
 		resp.CommitTs = dbMeta.CommitTS()
 	}
 
-	returnValue := req.ReturnValues || lockedWithConflictTS != 0
-	needExistence := returnValue || req.CheckExistence
-	if !needExistence && req.GetWakeUpMode() == kvrpcpb.PessimisticLockWakeUpMode_WakeUpModeNormal {
-		return nil, nil
-	}
-	for _, item := range items {
-		exists := needExistence && item != nil && !item.IsEmpty()
-		var val []byte
-		var commitTS uint64
-		if returnValue && exists {
-			val, err = item.ValueCopy(nil)
-			if err != nil {
-				return nil, err
-			}
-			if req.ReturnValueCommitTs {
-				commitTS = item.Version()
-			}
-		}
-		switch req.GetWakeUpMode() {
-		case kvrpcpb.PessimisticLockWakeUpMode_WakeUpModeNormal:
-			resp.NotFounds = append(resp.NotFounds, !exists)
-			if req.ReturnValues {
-				resp.Values = append(resp.Values, val)
-				if req.ReturnValueCommitTs {
+	if req.GetWakeUpMode() == kvrpcpb.PessimisticLockWakeUpMode_WakeUpModeNormal {
+		if req.ReturnValues || req.CheckExistence {
+			for _, item := range items {
+				if req.ReturnValues && req.ReturnValueCommitTs {
+					var commitTS uint64
+					if item != nil && !item.IsEmpty() {
+						commitTS = item.Version()
+					}
 					resp.ValueCommitTs = append(resp.ValueCommitTs, commitTS)
 				}
+				if item == nil {
+					if req.ReturnValues {
+						resp.Values = append(resp.Values, nil)
+					}
+					resp.NotFounds = append(resp.NotFounds, true)
+					continue
+				}
+				val, err1 := item.ValueCopy(nil)
+				if err1 != nil {
+					return nil, err1
+				}
+				if req.ReturnValues {
+					resp.Values = append(resp.Values, val)
+				}
+				resp.NotFounds = append(resp.NotFounds, len(val) == 0)
 			}
-		case kvrpcpb.PessimisticLockWakeUpMode_WakeUpModeForceLock:
+		}
+	} else if req.GetWakeUpMode() == kvrpcpb.PessimisticLockWakeUpMode_WakeUpModeForceLock {
+		for i, item := range items {
 			res := &kvrpcpb.PessimisticLockKeyResult{
 				Type:                 kvrpcpb.PessimisticLockKeyResultType_LockResultNormal,
-				Existence:            exists,
-				LockedWithConflictTs: lockedWithConflictTS,
-				Value:                val,
-				ValueCommitTs:        commitTS,
+				Value:                nil,
+				Existence:            false,
+				LockedWithConflictTs: 0,
 			}
-			if lockedWithConflictTS != 0 {
+
+			if !dup && lockedWithConflictTSList[i] != 0 {
 				res.Type = kvrpcpb.PessimisticLockKeyResultType_LockResultLockedWithConflict
+				res.LockedWithConflictTs = lockedWithConflictTSList[i]
+				if item == nil {
+					res.Value = nil
+					res.Existence = false
+				} else {
+					val, err1 := item.ValueCopy(nil)
+					if err1 != nil {
+						return nil, err1
+					}
+					res.Value = val
+					res.Existence = len(val) != 0
+				}
+			} else if req.ReturnValues {
+				if item != nil {
+					val, err1 := item.ValueCopy(nil)
+					if err1 != nil {
+						return nil, err1
+					}
+					res.Value = val
+					res.Existence = len(val) != 0
+				}
+			} else if req.CheckExistence {
+				if item != nil {
+					val, err1 := item.ValueCopy(nil)
+					if err1 != nil {
+						return nil, err1
+					}
+					res.Existence = len(val) != 0
+				}
+			}
+
+			if req.ReturnValueCommitTs && res.Existence && (req.ReturnValues || res.LockedWithConflictTs != 0) {
+				res.ValueCommitTs = item.Version()
 			}
 			resp.Results = append(resp.Results, res)
-		default:
-			panic("unreachable")
 		}
+	} else {
+		panic("unreachable")
 	}
-	return nil, nil
+	return nil, err
 }
 
 // extraTxnStatus can be rollback or Op_Lock that only contains transaction status info, no values.

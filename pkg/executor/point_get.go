@@ -351,11 +351,13 @@ func (e *PointGetExecutor) Next(ctx context.Context, req *chunk.Chunk) error {
 				return err
 			}
 
+			// lockNonExistIdxKey indicates the key will be locked regardless of its existence.
+			lockNonExistIdxKey := !e.Ctx().GetSessionVars().IsPessimisticReadConsistency()
 			// Under RR, avoid acquiring a pessimistic lock on a global-index key whose
 			// snapshot entry already belongs to a DDL-ignored (dropping) partition.
 			// Under RC, always perform the locking current read so concurrent partition
 			// moves into requested partitions are not missed.
-			if e.idxInfo.Global && e.lock && !e.Ctx().GetSessionVars().IsPessimisticReadConsistency() {
+			if e.idxInfo.Global && e.lock && lockNonExistIdxKey {
 				preVal, preErr := e.get(ctx, e.idxKey)
 				if preErr != nil && !kv.ErrNotExist.Equal(preErr) {
 					return preErr
@@ -370,10 +372,35 @@ func (e *PointGetExecutor) Next(ctx context.Context, req *chunk.Chunk) error {
 					}
 				}
 			}
-			e.handleVal, err = e.getAndLock(ctx, e.idxKey)
-			if err != nil {
-				return err
+			// Non-exist keys are also locked if the isolation level is not read consistency,
+			// lock it before read here, then it's able to read from pessimistic lock cache.
+			if lockNonExistIdxKey {
+				err = e.lockKeyIfNeeded(ctx, e.idxKey)
+				if err != nil {
+					return err
+				}
+				e.handleVal, err = e.get(ctx, e.idxKey)
+				if err != nil {
+					if !kv.ErrNotExist.Equal(err) {
+						return err
+					}
+				}
+			} else {
+				if e.lock {
+					e.handleVal, err = e.lockKeyIfExists(ctx, e.idxKey)
+					if err != nil {
+						return err
+					}
+				} else {
+					e.handleVal, err = e.get(ctx, e.idxKey)
+					if err != nil {
+						if !kv.ErrNotExist.Equal(err) {
+							return err
+						}
+					}
+				}
 			}
+
 			if len(e.handleVal) == 0 {
 				return nil
 			}
@@ -620,45 +647,41 @@ func fillRowChecksum(
 	return nil
 }
 
-// getAndLock applies the same isolation rules to the index key and row key.
-// RC locks only existing keys and can use the value returned by the lock request.
+// getAndLock uses the value returned by the lock request in RC, which locks only existing keys.
 // RR locks before reading, including missing keys. The subsequent get can
 // reuse the value and commit TS from the pessimistic lock cache.
-func (e *PointGetExecutor) getAndLock(ctx context.Context, key kv.Key) ([]byte, error) {
-	if e.lock && len(key) != 0 {
-		if err := checkMaxExecutionTimeExceeded(e.Ctx()); err != nil {
-			return nil, err
-		}
-		lockCtx, err := newLockCtx(e.Ctx(), e.lockWaitTime, 1, false)
-		if err != nil {
-			return nil, err
-		}
-		vars := e.Ctx().GetSessionVars()
-		lockCtx.LockOnlyIfExists = vars.IsPessimisticReadConsistency()
-		lockCtx.InitReturnValues(1)
-		if err := doLockKeys(ctx, e.Ctx(), lockCtx, key); err != nil {
-			return nil, err
-		}
-		if len(e.handleVal) > 0 {
-			vars.TxnCtx.SetPessimisticLockEntry(e.idxKey, kv.NewValueEntry(e.handleVal, 0))
-		}
-		v, ok := lockCtx.Values[string(key)]
-		if ok && !v.AlreadyLocked {
-			vars.TxnCtx.SetPessimisticLockEntry(key, kv.NewValueEntry(v.Value, v.ValueCommitTS))
-		}
-		// An already locked key may have a newer value in the transaction buffer.
-		if lockCtx.LockOnlyIfExists && !v.AlreadyLocked {
-			if !ok || !v.Exists {
+func (e *PointGetExecutor) getAndLock(ctx context.Context, key kv.Key) (val []byte, err error) {
+	if e.Ctx().GetSessionVars().IsPessimisticReadConsistency() {
+		// Only Lock the existing keys in RC isolation.
+		if e.lock {
+			val, err = e.lockKeyIfExists(ctx, key)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			val, err = e.get(ctx, key)
+			if err != nil {
+				if !kv.ErrNotExist.Equal(err) {
+					return nil, err
+				}
 				return nil, nil
 			}
-			return e.rowValue(key, kv.NewValueEntry(v.Value, v.ValueCommitTS))
 		}
+		return val, nil
 	}
-	val, err := e.get(ctx, key)
-	if kv.ErrNotExist.Equal(err) {
+	// Lock the key before get in RR isolation, then get will get the value from the cache.
+	err = e.lockKeyIfNeeded(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	val, err = e.get(ctx, key)
+	if err != nil {
+		if !kv.ErrNotExist.Equal(err) {
+			return nil, err
+		}
 		return nil, nil
 	}
-	return val, err
+	return val, nil
 }
 
 func (e *PointGetExecutor) checkGlobalIndexPartition(handleVal []byte) (int64, bool, error) {
@@ -671,6 +694,78 @@ func (e *PointGetExecutor) checkGlobalIndexPartition(handleVal []byte) (int64, b
 		return pid, false, nil
 	}
 	return pid, true, nil
+}
+
+func (e *PointGetExecutor) lockKeyIfNeeded(ctx context.Context, key []byte) error {
+	_, err := e.lockKeyBase(ctx, key, false)
+	return err
+}
+
+// lockKeyIfExists locks the key if needed, but won't lock the key if it doesn't exis.
+// Returns the value of the key if the key exist.
+func (e *PointGetExecutor) lockKeyIfExists(ctx context.Context, key []byte) ([]byte, error) {
+	return e.lockKeyBase(ctx, key, true)
+}
+
+func (e *PointGetExecutor) lockKeyBase(ctx context.Context,
+	key []byte,
+	lockOnlyIfExists bool) ([]byte, error) {
+	if len(key) == 0 {
+		return nil, nil
+	}
+
+	if e.lock {
+		seVars := e.Ctx().GetSessionVars()
+		lockWaitTime := e.lockWaitTime
+
+		if err := checkMaxExecutionTimeExceeded(e.Ctx()); err != nil {
+			return nil, err
+		}
+
+		lockCtx, err := newLockCtx(e.Ctx(), lockWaitTime, 1, false)
+		if err != nil {
+			return nil, err
+		}
+		lockCtx.LockOnlyIfExists = lockOnlyIfExists
+		lockCtx.InitReturnValues(1)
+		err = doLockKeys(ctx, e.Ctx(), lockCtx, key)
+		if err != nil {
+			return nil, err
+		}
+		if v, ok := lockCtx.Values[string(key)]; ok && !v.AlreadyLocked {
+			seVars.TxnCtx.SetPessimisticLockCache(key, kv.NewValueEntry(v.Value, v.ValueCommitTS))
+		}
+		if len(e.handleVal) > 0 {
+			seVars.TxnCtx.SetPessimisticLockCache(e.idxKey, kv.NewValueEntry(e.handleVal, 0))
+		}
+		if lockOnlyIfExists {
+			return e.getValueFromLockCtx(ctx, lockCtx, key)
+		}
+	}
+
+	return nil, nil
+}
+
+func (e *PointGetExecutor) getValueFromLockCtx(ctx context.Context,
+	lockCtx *kv.LockCtx,
+	key []byte) ([]byte, error) {
+	if val, ok := lockCtx.Values[string(key)]; ok {
+		if val.Exists {
+			return e.rowValue(key, kv.NewValueEntry(val.Value, val.ValueCommitTS))
+		} else if val.AlreadyLocked {
+			// An already locked key may have a newer value in the transaction buffer.
+			val, err := e.get(ctx, key)
+			if err != nil {
+				if !kv.ErrNotExist.Equal(err) {
+					return nil, err
+				}
+				return nil, nil
+			}
+			return val, nil
+		}
+	}
+
+	return nil, nil
 }
 
 // rowValue keeps the commit TS with the value from the same read. A locking
@@ -693,29 +788,50 @@ func (e *PointGetExecutor) get(ctx context.Context, key kv.Key) ([]byte, error) 
 	if len(key) == 0 {
 		return nil, kv.ErrNotExist
 	}
-	vars := e.Ctx().GetSessionVars()
+
+	var (
+		val []byte
+		err error
+	)
+
 	if e.txn.Valid() && !e.txn.IsReadOnly() {
-		// Read the buffer directly. In a pessimistic transaction, txn.Get can
-		// fall back to a different snapshot than the one for this statement.
-		val, err := kv.GetValue(ctx, e.txn.GetMemBuffer(), key)
-		if !kv.IsErrNotFound(err) {
+		// We cannot use txn.Get directly here because the snapshot in txn and the snapshot of e.snapshot may be
+		// different for pessimistic transaction.
+		val, err = kv.GetValue(ctx, e.txn.GetMemBuffer(), key)
+		if err == nil {
 			return val, err
 		}
+		if !kv.IsErrNotFound(err) {
+			return nil, err
+		}
+		// key does not exist in mem buffer, check the lock cache
 		if e.lock {
-			if entry, ok := vars.TxnCtx.PessimisticLockEntry(key); ok {
+			entry, ok := e.Ctx().GetSessionVars().TxnCtx.GetKeyInPessimisticLockCache(key)
+			if ok {
 				return e.rowValue(key, entry)
 			}
 		}
+		// fallthrough to snapshot get.
 	}
 
 	track := (e.trackRowVersion || e.returnCommitTS) && tablecodec.IsRecordKey(key)
 	lock := e.tblInfo.Lock
-	if !track && vars.EnablePointGetCache && lock != nil && (lock.Tp == ast.TableLockRead || lock.Tp == ast.TableLockReadOnly) {
-		return e.Ctx().GetStore().GetMemCache().UnionGet(ctx, e.tblInfo.ID, e.snapshot, key)
+	if lock != nil && (lock.Tp == ast.TableLockRead || lock.Tp == ast.TableLockReadOnly) {
+		if !track && e.Ctx().GetSessionVars().EnablePointGetCache {
+			cacheDB := e.Ctx().GetStore().GetMemCache()
+			val, err = cacheDB.UnionGet(ctx, e.tblInfo.ID, e.snapshot, key)
+			if err != nil {
+				return nil, err
+			}
+			return val, nil
+		}
 	}
-	if timeout := vars.GetMaxExecutionTime(); timeout > 0 {
+	// if not read lock or table was unlock then snapshot get
+	maxExecutionTime := e.Ctx().GetSessionVars().GetMaxExecutionTime()
+	if maxExecutionTime > 0 {
+		// if the query has max execution time set, we need to set the context deadline for the get request
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, time.Duration(timeout)*time.Millisecond)
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(maxExecutionTime)*time.Millisecond)
 		defer cancel()
 	}
 	if !track {

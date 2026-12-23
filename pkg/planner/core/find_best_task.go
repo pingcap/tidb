@@ -2764,8 +2764,8 @@ func findBestTask4LogicalDataSource(super base.LogicalPlan, prop *property.Physi
 		}
 
 		singlePoint := len(path.Ranges) == 1
-		canConvertPointGet := !skipScanRequired && path.StoreType == kv.TiKV &&
-			(!accessesCommitTS || (singlePoint && ds.InternalRowVersion)) && isPointGetConvertableSchema(ds, singlePoint)
+		canConvertPointGet := !skipScanRequired && (!accessesCommitTS || (singlePoint && ds.InternalRowVersion)) &&
+			len(path.Ranges) > 0 && path.StoreType == kv.TiKV && isPointGetConvertableSchema(ds, singlePoint)
 		if fixcontrol.GetBoolWithDefault(ds.SCtx().GetSessionVars().OptimizerFixControl, fixcontrol.Fix52592, false) {
 			canConvertPointGet = false
 		}

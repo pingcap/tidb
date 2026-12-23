@@ -86,12 +86,12 @@ func TestReturnValues(t *testing.T) {
 	require.NoError(t, err)
 	pk := tablecodec.EncodeIndexSeekKey(tid, 1, idxVal)
 	txnCtx := tk.Session().GetSessionVars().TxnCtx
-	val, ok := txnCtx.PessimisticLockEntry(pk)
+	val, ok := txnCtx.GetKeyInPessimisticLockCache(pk)
 	require.True(t, ok)
 	handle, err := tablecodec.DecodeHandleInIndexValue(val.Value)
 	require.NoError(t, err)
 	rowKey := tablecodec.EncodeRowKeyWithHandle(tid, handle)
-	_, ok = txnCtx.PessimisticLockEntry(rowKey)
+	_, ok = txnCtx.GetKeyInPessimisticLockCache(rowKey)
 	require.True(t, ok)
 	tk.MustExec("rollback")
 }

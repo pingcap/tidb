@@ -565,7 +565,7 @@ func LockKeys(ctx context.Context, sctx sessionctx.Context, lockWaitTime int64, 
 		// it's safe to read it without mutex.
 		for _, key := range keys {
 			if v, ok := lctx.Values[string(key)]; ok && !v.AlreadyLocked {
-				txnCtx.SetPessimisticLockEntry(key, kv.NewValueEntry(v.Value, v.ValueCommitTS))
+				txnCtx.SetPessimisticLockCache(key, kv.NewValueEntry(v.Value, v.ValueCommitTS))
 			}
 		}
 	}
@@ -580,7 +580,7 @@ type PessimisticLockCacheGetter struct {
 
 // Get implements the kv.Getter interface.
 func (getter *PessimisticLockCacheGetter) Get(_ context.Context, key kv.Key, options ...kv.GetOption) (kv.ValueEntry, error) {
-	if val, ok := getter.txnCtx.PessimisticLockEntry(key); ok {
+	if val, ok := getter.txnCtx.GetKeyInPessimisticLockCache(key); ok {
 		return val, nil
 	}
 	return kv.ValueEntry{}, kv.ErrNotExist
