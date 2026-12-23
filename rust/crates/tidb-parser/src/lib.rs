@@ -148,15 +148,6 @@ impl ParseError {
         }
         let near_offset = self.near_offset.min(sql.len());
         let offset = self.offset.min(sql.len());
-        let line_start = sql.as_bytes()[..offset]
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-            .map_or(0, |position| position + 1);
-        let line = sql.as_bytes()[..offset]
-            .iter()
-            .filter(|byte| **byte == b'\n')
-            .count()
-            + 1;
         if sql[near_offset..].starts_with("/*") {
             let comment_line = sql.as_bytes()[..near_offset]
                 .iter()
@@ -165,9 +156,7 @@ impl ParseError {
                 + 1;
             return format!("near '{}' at line {comment_line}", &sql[near_offset..]);
         }
-        // Go's reader counts the client's bytes; a byte that is not UTF-8 is
-        // one `raw_bytes` escape character here.
-        let column = raw_bytes::str_to_bytes(&sql[line_start..offset]).len();
+        let (line, column) = go_line_column(sql, offset);
         // go's Scanner.Errorf excerpts the remainder up to 2048 bytes
         // (oracle-pinned: a 16,892-byte remainder truncates its near text
         // at exactly 2048) -- the 80-byte cap answered a different message
