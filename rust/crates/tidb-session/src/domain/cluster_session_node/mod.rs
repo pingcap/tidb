@@ -2285,36 +2285,8 @@ impl<'s> ClusterServerSession<'s> {
         // Go `ExecutePreparedStmt` runs `ExecuteStmt`: `Compile`'s fresh
         // `TelemetryInfo` and `runStmt`'s `updateTelemetryMetric`.
         self.session.reset_telemetry_info();
-        // Go validates the prepared statement node for a stale read.
-        if self.session.staleness_requires_read_only() {
-            let parsed;
-            let prepared = match statement.template().or_else(|| statement.transaction_control()) {
-                Some(retained) => Some(retained),
-                None => {
-                    parsed = (*self.session).parse_statement(statement.sql()).ok();
-                    parsed.as_ref()
-                }
-            };
-            self.session
-                .validate_execute_read_only_in_staleness(prepared)
-                .map_err(map_error)?;
-        }
-        // Go `planner.Optimize` -> `allowInReadOnlyMode` for binary-protocol
-        // prepared statements (including plan-cache hits).
-        if self.session.is_restricted_by_read_only_mode() {
-            let parsed;
-            let prepared = match statement.template().or_else(|| statement.transaction_control()) {
-                Some(retained) => Some(retained),
-                None => {
-                    parsed = (*self.session).parse_statement(statement.sql()).ok();
-                    parsed.as_ref()
-                }
-            };
-            if let Some(prepared) = prepared {
-                self.session
-                    .validate_statement_read_only_mode(prepared)
-                    .map_err(map_error)?;
-            }
+        if self.session.staleness_requires_read_only() || self.session.is_restricted_by_read_only_mode() {
+            self.check_prepared_read_only(statement)?;
         }
         let process_statement = self
             .session
@@ -2679,22 +2651,9 @@ impl<'s> ClusterServerSession<'s> {
                     .map_err(map_error)
             }
         });
-        let attempt = attempt.map_err(|error| {
-            if let Some(prepared) = prepared_ast {
-                let driver_error = crate::DriverError::Mysql(
-                    tidb_terror::MysqlError::from_parts(
-                        error.code,
-                        error.state,
-                        error.message.clone(),
-                    )
-                    .with_identity_opt(error.identity),
-                );
-                let mapped = prepared.schema_change_error(schema_version, driver_error);
-                if mapped.clone().to_mysql_error().code != error.code {
-                    return map_error(mapped);
-                }
-            }
-            error
+        let attempt = attempt.map_err(|error| match prepared_ast {
+            Some(prepared) => prepared_schema_change_error(prepared, schema_version, error),
+            None => error,
         });
         if attempt.is_ok() {
             if let Some(prepared) = prepared_ast {
@@ -2724,58 +2683,96 @@ impl<'s> ClusterServerSession<'s> {
             );
         }
         let output = attempt?;
+        let affected_rows = match &output {
+            StmtOutput::Affected(count) => *count,
+            StmtOutput::Rows { .. } | StmtOutput::Done(_) => 0,
+        };
         if is_write {
-            let affected_rows = match &output {
-                StmtOutput::Affected(count) => *count,
-                StmtOutput::Rows { .. } | StmtOutput::Done(_) => 0,
-            };
             self.session.add_statement_read_keys(affected_rows);
         }
-        let result_authority = matches!(&output, StmtOutput::Rows { .. })
-            .then(|| self.session.result_materialization_authority());
-        Ok(match output {
-            StmtOutput::Rows { columns, rows } => {
-                let field_types: Vec<_> = columns.iter().map(|(_, field)| field.clone()).collect();
-                let result = QueryResult::new(Box::new(MaterializedResultSetSource::new(
-                    crate::domain::pipeline_session::select_fields(&columns),
-                    rows,
-                )))
-                .with_cursor_materialization(
-                    field_types,
-                    result_authority.expect("a row result carries materialization authority"),
-                )
-                .with_statement_status(
-                    self.session.wire_warning_count(),
-                    crate::domain::wire_status::session_status(&self.session),
-                )
-                .with_statement_output(
-                    self.session.statement_affected_rows(),
-                    self.session.statement_insert_id(),
-                    self.session.statement_message().as_bytes().to_vec(),
-                );
-                GeneralExecuteOutcome::Rows(match process_statement {
-                    Some(statement) => result.with_process_statement(statement),
-                    None => result,
-                })
-            }
-            StmtOutput::Affected(count) => {
-                let outcome = WriteOutcome {
-                    affected_rows: count,
-                    last_insert_id: self.session.statement_insert_id(),
-                };
-                self.node.ok_packet = outcome;
-                GeneralExecuteOutcome::Write(outcome)
-            }
-            StmtOutput::Done(_) => {
-                let outcome = WriteOutcome {
-                    affected_rows: 0,
-                    last_insert_id: self.session.statement_insert_id(),
-                };
-                self.node.ok_packet = outcome;
-                GeneralExecuteOutcome::Write(outcome)
-            }
-        })
+        if let StmtOutput::Rows { columns, rows } = output {
+            let result = self.materialized_result(&columns, rows);
+            return Ok(GeneralExecuteOutcome::Rows(match process_statement {
+                Some(statement) => result.with_process_statement(statement),
+                None => result,
+            }));
+        }
+        let outcome = WriteOutcome {
+            affected_rows,
+            last_insert_id: self.session.statement_insert_id(),
+        };
+        self.node.ok_packet = outcome;
+        Ok(GeneralExecuteOutcome::Write(outcome))
     }
+
+    /// Whether a prepared statement may run where only reads may: Go
+    /// `validateStatementReadOnlyInStaleness` for a stale read, then
+    /// `planner.Optimize` -> `allowInReadOnlyMode` (plan-cache hits included).
+    #[cold]
+    #[inline(never)]
+    fn check_prepared_read_only(&self, statement: &PreparedGeneral) -> Result<(), SqlQueryError> {
+        let parsed;
+        let prepared = match statement.template().or_else(|| statement.transaction_control()) {
+            Some(retained) => Some(retained),
+            None => {
+                parsed = (*self.session).parse_statement(statement.sql()).ok();
+                parsed.as_ref()
+            }
+        };
+        self.session
+            .validate_execute_read_only_in_staleness(prepared)
+            .map_err(map_error)?;
+        match prepared {
+            Some(prepared) => self
+                .session
+                .validate_statement_read_only_mode(prepared)
+                .map_err(map_error),
+            None => Ok(()),
+        }
+    }
+
+    /// The result set of a statement that answered its rows whole.
+    #[cold]
+    #[inline(never)]
+    fn materialized_result(
+        &self,
+        columns: &[(String, tidb_datatype::FieldType)],
+        rows: Vec<Vec<tidb_datatype::Datum>>,
+    ) -> QueryResult<'s> {
+        QueryResult::new(Box::new(MaterializedResultSetSource::new(
+            crate::domain::pipeline_session::select_fields(columns),
+            rows,
+        )))
+        .with_cursor_materialization(
+            columns.iter().map(|(_, field)| field.clone()).collect::<std::sync::Arc<[_]>>(),
+            self.session.result_materialization_authority(),
+        )
+        .with_statement_status(
+            self.session.wire_warning_count(),
+            crate::domain::wire_status::session_status(&self.session),
+        )
+        .with_statement_output(
+            self.session.statement_affected_rows(),
+            self.session.statement_insert_id(),
+            self.session.statement_message().as_bytes().to_vec(),
+        )
+    }
+}
+
+/// `error` as an EXECUTE reports it: what `prepared` maps it to when the
+/// schema has moved on since its PREPARE.
+#[cold]
+#[inline(never)]
+fn prepared_schema_change_error(prepared: &crate::PreparedAst, schema_version: u64, error: SqlQueryError) -> SqlQueryError {
+    let driver_error = crate::DriverError::Mysql(
+        tidb_terror::MysqlError::from_parts(error.code, error.state, error.message.clone())
+            .with_identity_opt(error.identity),
+    );
+    let mapped = prepared.schema_change_error(schema_version, driver_error);
+    if mapped.clone().to_mysql_error().code != error.code {
+        return map_error(mapped);
+    }
+    error
 }
 
 /// The steps Go's `ExecuteStmt` takes for each statement kind, run by
