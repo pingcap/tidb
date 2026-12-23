@@ -189,11 +189,41 @@ func TestCheckBindingPrivileges(t *testing.T) {
 
 func TestExplainExploreBindings(t *testing.T) {
 	t.Run("PrivilegeGuard", testExplainExplorePrivilegeGuard)
+	t.Run("InvalidHint", testExplainExploreInvalidHint)
 	t.Run("StaleBinding", testExplainExploreStaleBinding)
 	t.Run("StaleView", testExplainExploreStaleView)
 	t.Run("StaleViewJoin", testExplainExploreStaleViewJoin)
 	t.Run("WildcardMetadata", testExplainExploreWildcardMetadata)
 	t.Run("WildcardPrivileges", testExplainExploreWildcardPrivileges)
+}
+
+func testExplainExploreInvalidHint(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int)")
+	tk.MustExec("create global binding using select * from t where a=1")
+	digest := tk.MustQuery("show global bindings").Rows()[0][9].(string)
+	tk.MustExec("update mysql.bind_info set bind_sql = ? where sql_digest = ?",
+		"select /*+ non_exist_hint() */ * from t where a=1", digest)
+	handle := bindinfo.NewBindingHandle(&mockSessionPool{tk.Session()})
+
+	plans, err := handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), digest, false)
+	require.NoError(t, err)
+	require.Empty(t, plans)
+
+	plans, err = handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), "select * from t where a=1", false)
+	require.NoError(t, err)
+	require.NotEmpty(t, plans)
+	for _, plan := range plans {
+		require.Equal(t, "generated", plan.Source)
+	}
+
+	tk.MustExec("create user 'reader'@'%'")
+	reader := testkit.NewTestKit(t, store)
+	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "reader", Hostname: "%"}, nil, nil, nil))
+	_, err = handle.ExplorePlansForSQL(reader.Session().GetPlanCtx(), digest, false)
+	require.True(t, plannererrors.ErrTableaccessDenied.Equal(err), "got %v", err)
 }
 
 func testExplainExplorePrivilegeGuard(t *testing.T) {

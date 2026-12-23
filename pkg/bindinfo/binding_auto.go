@@ -305,6 +305,7 @@ func (ba *bindingAuto) getBindingPlanInfo(stmtSCtx base.PlanContext, currentDB, 
 			continue
 		}
 		isTemplate := isCrossDBBinding(stmt)
+		var hintErr error
 		if err := callWithSCtx(ba.sPool, false, func(sctx sessionctx.Context) error {
 			defer inheritExplorePrivileges(sctx, stmtSCtx)()
 			sctx.GetSessionVars().CurrentDB = binding.Db
@@ -315,8 +316,9 @@ func (ba *bindingAuto) getBindingPlanInfo(stmtSCtx base.PlanContext, currentDB, 
 			} else if err := CheckBindingPrivileges(sctx, stmt); err != nil {
 				return err
 			}
-			if err := prepareHints(sctx, binding); err != nil {
-				return err
+			hintErr = prepareHints(sctx, binding)
+			if hintErr != nil {
+				return nil
 			}
 			if !isTemplate && binding.PlanDigest == "" {
 				binding.PlanDigest = getBindingPlanDigest(sctx, binding.Db, binding.BindSQL)
@@ -334,6 +336,10 @@ func (ba *bindingAuto) getBindingPlanInfo(stmtSCtx base.PlanContext, currentDB, 
 				}
 			}
 			bindingLogger().Warn("skipping historical binding that references a missing schema object")
+			continue
+		}
+		if hintErr != nil {
+			bindingLogger().Warn("failed to prepare historical binding while exploring plans")
 			continue
 		}
 		if isTemplate {
