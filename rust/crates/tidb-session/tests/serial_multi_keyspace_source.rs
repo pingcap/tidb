@@ -282,6 +282,13 @@ fn refusal(session: &mut Session, sql: &str) -> Option<(u16, String)> {
     })
 }
 
+/// How many DDL jobs wait in the queue. The TiFlash replica poller's own are
+/// left out: it adds one whenever it finds a replica available, on its clock.
+fn queued_jobs(session: &mut Session) -> String {
+    let poller = tidb_model::ActionType::ACTION_UPDATE_TI_FLASH_REPLICA_STATUS.0;
+    row_text(session.run(&format!("select count(*) from mysql.tidb_ddl_job where type != {poller}")))[0][0].clone()
+}
+
 /// Two tenants dump a plan at once: each archive goes to the storage under
 /// its own keyspace's name, records its own keyspace's status and leaves
 /// the server's configuration out (design §6.10).
@@ -1042,7 +1049,7 @@ fn a_resumed_add_partition_writes_its_own_keyspaces_tiflash_progress() {
         )),
         [["p0,p1,p2"]]
     );
-    assert_eq!(row_text(session.run("select count(*) from mysql.tidb_ddl_job")), [["0"]]);
+    assert_eq!(queued_jobs(&mut session), "0");
 
     tidb_keyspace::set_multi_keyspace_mode(false);
     for id in adding.into_iter().chain([p1]) {
@@ -1092,7 +1099,7 @@ fn a_resumed_columnar_index_finishes_on_a_multi_keyspace_node() {
         )),
         [["1"]]
     );
-    assert_eq!(row_text(session.run("select count(*) from mysql.tidb_ddl_job")), [["0"]]);
+    assert_eq!(queued_jobs(&mut session), "0");
     tidb_keyspace::set_multi_keyspace_mode(false);
 }
 
@@ -1112,7 +1119,7 @@ fn a_multi_keyspace_node_refuses_flashback_cluster() {
         .expect("FLASHBACK CLUSTER ran");
     assert_eq!(code, 1235, "{message}");
     assert!(message.ends_with("FLASHBACK CLUSTER on a multi-keyspace node'"), "{message}");
-    assert_eq!(row_text(session.run("select count(*) from mysql.tidb_ddl_job")), [["0"]]);
+    assert_eq!(queued_jobs(&mut session), "0");
     tidb_keyspace::set_multi_keyspace_mode(false);
 }
 
