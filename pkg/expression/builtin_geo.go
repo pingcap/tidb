@@ -103,8 +103,8 @@ func checkGeometryOrderingBeforeRewrite(ctx EvalContext, funcName string, args [
 	return refuseGeometry(ctx, funcName, args)
 }
 
-// CheckGeometryOrdering returns ERROR 1210 if fn refuses a geometry and an argument is one.
-func CheckGeometryOrdering(ctx EvalContext, fn string, args []Expression) error {
+// CheckGeometryOperands returns ERROR 1210 if fn refuses a geometry and an argument is one.
+func CheckGeometryOperands(ctx EvalContext, fn string, args []Expression) error {
 	name, ok := geometryOrderingName(fn)
 	if !ok {
 		return nil
@@ -121,8 +121,8 @@ func refuseGeometry(ctx EvalContext, name string, args []Expression) error {
 	return nil
 }
 
-// checkGeometryOrderingCall reports a wrong argument count before 1210 or 1235.
-func checkGeometryOrderingCall(ctx EvalContext, fc functionClass, fn string, args []Expression) error {
+// checkGeometryCallArgs reports a wrong argument count before 1210 or 1235.
+func checkGeometryCallArgs(ctx EvalContext, fc functionClass, fn string, args []Expression) error {
 	_, ordering := geometryOrderingName(fn)
 	_, jsonValues := geometryJSONValues[fn]
 	if !ordering && !jsonValues && !geometryJSONComparisons.Exist(fn) {
@@ -131,7 +131,7 @@ func checkGeometryOrderingCall(ctx EvalContext, fc functionClass, fn string, arg
 	if err := fc.verifyArgsByCount(len(args)); err != nil {
 		return err
 	}
-	if err := CheckGeometryOrdering(ctx, fn, args); err != nil {
+	if err := CheckGeometryOperands(ctx, fn, args); err != nil {
 		return err
 	}
 	return checkGeometryAsJSON(ctx, fn, args)
