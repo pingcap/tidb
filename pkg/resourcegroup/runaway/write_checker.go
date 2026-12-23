@@ -37,7 +37,6 @@ type WriteChecker struct {
 	RUDetails  *util.RUDetails
 	cfg        *rmclient.RUConfig
 	watchGroup string
-	ruleGroup  string
 	execution  context.Context
 	stop       context.CancelFunc
 	mu         sync.Mutex
@@ -52,15 +51,8 @@ type WriteChecker struct {
 func (r *Checker) NewWriteChecker(ctx context.Context, ru *util.RUDetails, cancel func(), watchGroup string) *WriteChecker {
 	execution, stop := context.WithCancel(context.WithValue(ctx, util.RUDetailsCtxKey, ru))
 	w := &WriteChecker{Checker: r, RUDetails: ru, cancel: cancel, watchGroup: watchGroup, execution: execution, stop: stop}
-	if r.settings != nil {
-		if r.settings.Action == rmpb.RunawayAction_SwitchGroup {
-			// An invalid target disables only the switch. Keep the checker to
-			// record threshold crossings and honor any matching watch.
-			w.ruleGroup = r.checkSwitchGroupName(r.settings.SwitchGroupName)
-		}
-		if r.ruThreshold > 0 && r.manager.ResourceGroupCtl.GetRUVersion() == rmclient.RUVersionV1 {
-			w.cfg = r.manager.ResourceGroupCtl.GetConfig()
-		}
+	if r.settings != nil && r.ruThreshold > 0 && r.manager.ResourceGroupCtl.GetRUVersion() == rmclient.RUVersionV1 {
+		w.cfg = r.manager.ResourceGroupCtl.GetConfig()
 	}
 	return w
 }
@@ -102,8 +94,13 @@ func (w *WriteChecker) snapshot() (string, uint64) {
 		case rmpb.RunawayAction_CoolDown:
 			priority = cooldownPriority
 		case rmpb.RunawayAction_SwitchGroup:
-			if w.ruleGroup != "" {
-				group = w.ruleGroup
+			// A missing target can require a PD request. Resolve it only when a
+			// batch needs the switch, preserving any watch action on failure.
+			w.writeSwitchOnce.Do(func() {
+				w.writeSwitchGroup = w.checkSwitchGroupName(w.settings.SwitchGroupName)
+			})
+			if w.writeSwitchGroup != "" {
+				group = w.writeSwitchGroup
 			}
 		}
 	}

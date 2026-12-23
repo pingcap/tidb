@@ -24,6 +24,7 @@ import (
 	"time"
 
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
+	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/stretchr/testify/assert"
@@ -31,6 +32,7 @@ import (
 	"github.com/tikv/client-go/v2/tikvrpc"
 	"github.com/tikv/client-go/v2/txnkv/transaction"
 	"github.com/tikv/client-go/v2/util"
+	pd "github.com/tikv/pd/client"
 	rmclient "github.com/tikv/pd/client/resource_group/controller"
 )
 
@@ -291,6 +293,26 @@ func TestNilCheckerSafety(t *testing.T) {
 	c.ResetTotalProcessedKeys() // should not panic
 }
 
+type countingGroupProvider struct {
+	rmclient.ResourceGroupProvider
+	lookups atomic.Int32
+}
+
+func (p *countingGroupProvider) GetResourceGroup(ctx context.Context, name string, opts ...pd.GetResourceGroupOption) (*rmpb.ResourceGroup, error) {
+	p.lookups.Add(1)
+	return p.ResourceGroupProvider.GetResourceGroup(ctx, name, opts...)
+}
+
+func newCountingGroupController(t *testing.T) (*rmclient.ResourceGroupsController, *countingGroupProvider) {
+	t.Helper()
+	base, ok := infosync.NewMockResourceManagerClient(0).(rmclient.ResourceGroupProvider)
+	require.True(t, ok)
+	provider := &countingGroupProvider{ResourceGroupProvider: base}
+	controller, err := rmclient.NewResourceGroupController(t.Context(), 1, provider, nil, 0)
+	require.NoError(t, err)
+	return controller, provider
+}
+
 func TestCheckThresholds(t *testing.T) {
 	newCheckerWithAction := func(action rmpb.RunawayAction) (*Checker, *Manager) {
 		m := &Manager{runawayQueriesChan: make(chan *Record, 10)}
@@ -329,17 +351,36 @@ func TestCheckThresholds(t *testing.T) {
 		assert.Equal(t, 1, len(m.runawayQueriesChan))
 	})
 
-	t.Run("EmptySwitchTargetPreservesCooldownWatch", func(t *testing.T) {
+	t.Run("MissingSwitchTargetPreservesCooldownWatch", func(t *testing.T) {
 		c, m := newCheckerWithAction(rmpb.RunawayAction_SwitchGroup)
+		c.settings.SwitchGroupName = "missing"
+		var provider *countingGroupProvider
+		m.ResourceGroupCtl, provider = newCountingGroupController(t)
 		c.markRunawayByQueryWatchRule(rmpb.RunawayAction_CoolDown, "", "")
-		w := c.NewWriteChecker(context.Background(), util.NewRUDetails(), nil, "")
-		defer w.Finish()
+		w := c.NewWriteChecker(t.Context(), util.NewRUDetails(), nil, "")
 
+		requests := tikvrpc.ResourceControlContextProvider(w.snapshot)
+		require.Equal(t, "source", requests.Context("source").ResourceGroupName)
+		require.Zero(t, provider.lookups.Load())
 		require.NoError(t, w.CheckThresholds(nil, 200, nil))
-		rc := tikvrpc.ResourceControlContextProvider(w.snapshot).Context("source")
-		require.Equal(t, "source", rc.ResourceGroupName)
-		require.EqualValues(t, ast.LowPriorityValue, rc.OverridePriority)
+		require.Zero(t, provider.lookups.Load())
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				rc := requests.Context("source")
+				assert.Equal(t, "source", rc.ResourceGroupName)
+				assert.EqualValues(t, ast.LowPriorityValue, rc.OverridePriority)
+			})
+		}
+		wg.Wait()
+		require.EqualValues(t, 1, provider.lookups.Load())
 		require.Len(t, m.runawayQueriesChan, 2) // The watch match and the threshold crossing.
+
+		w.Finish()
+		retry := c.NewWriteChecker(t.Context(), w.RUDetails, nil, "")
+		defer retry.Finish()
+		retry.snapshot()
+		require.EqualValues(t, 1, provider.lookups.Load())
 	})
 }
 
@@ -434,7 +475,11 @@ func TestWriteRunawayCommitAdmission(t *testing.T) {
 	makeChecker := func(action rmpb.RunawayAction) *WriteChecker {
 		m := &Manager{runawayQueriesChan: make(chan *Record, 2)}
 		c := NewChecker(m, "source", &rmpb.RunawaySettings{Action: action, Rule: &rmpb.RunawayRule{RequestUnit: 100}}, "insert into t values (1)", "digest", "", time.Now())
-		return &WriteChecker{Checker: c, RUDetails: util.NewRUDetailsWith(10, 60, 0), cfg: &rmclient.RUConfig{WriteBytesCost: 1}, ruleGroup: "target"}
+		if action == rmpb.RunawayAction_SwitchGroup {
+			m.ResourceGroupCtl, _ = newCountingGroupController(t)
+			c.settings.SwitchGroupName = "default"
+		}
+		return &WriteChecker{Checker: c, RUDetails: util.NewRUDetailsWith(10, 60, 0), cfg: &rmclient.RUConfig{WriteBytesCost: 1}}
 	}
 	for _, size := range []float64{29, 30, 31} {
 		w := makeChecker(rmpb.RunawayAction_Kill)
@@ -520,7 +565,7 @@ func TestWriteRunawayCommitAdmission(t *testing.T) {
 		require.Zero(t, old.OverridePriority)
 		switch action {
 		case rmpb.RunawayAction_SwitchGroup:
-			require.Equal(t, "target", current.ResourceGroupName)
+			require.Equal(t, "default", current.ResourceGroupName)
 		case rmpb.RunawayAction_CoolDown:
 			require.EqualValues(t, ast.LowPriorityValue, current.OverridePriority)
 		}

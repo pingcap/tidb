@@ -17,6 +17,7 @@ package runaway
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -67,6 +68,9 @@ type Checker struct {
 	markedByIdentifyInRunawaySettings atomic.Bool
 	// markedByQueryWatchRule is set to true when the query matches the specified watch rules.
 	markedByQueryWatchRule bool
+	// Concurrent write requests and retries share one lookup, including a missing target.
+	writeSwitchOnce  sync.Once
+	writeSwitchGroup string
 }
 
 // NewChecker creates a new RunawayChecker.
