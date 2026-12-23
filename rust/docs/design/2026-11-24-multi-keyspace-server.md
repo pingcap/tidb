@@ -1746,6 +1746,13 @@ single-keyspace node.
   configured keyspace's prefix; a request with no user (a remote `KILL`) or
   another keyspace's user is refused, so a remote `KILL` into a
   multi-keyspace node does not work yet (3f, status port multiplexing).
+- **Broadcast statements** (`FLUSH STATS_DELTA … CLUSTER`, which ANALYZE also
+  runs first, `REFRESH STATS … CLUSTER`, `ADMIN RELOAD CLUSTER BINDINGS`): run on
+  this node in the session's keyspace
+  (`tidb-session/src/broadcast_keyspace.rs`), for the same reason. When other
+  TiDB servers serve the keyspace, the statement warns that they did not run
+  it, until peer requests name their keyspace (3f). Test:
+  `two_keyspaces_analyze_and_broadcast_at_once`.
 - **Refused (1235):** METRICS_SCHEMA (and the metric-backed summaries and
   inspections), `CLUSTER_LOG` (the node's log holds every keyspace's records),
   `TIDB_HOT_REGIONS` and `TIDB_HOT_REGIONS_HISTORY` (PD's regions matched to

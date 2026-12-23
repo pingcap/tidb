@@ -986,13 +986,13 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
                     let results_tx = results_tx.clone();
                     let err_exit_rx = err_exit_rx.clone();
                     let taken = &taken;
-                    scope.spawn(tidb_cpuprofile::labels::inherit(move || {
+                    scope.spawn(tidb_cpuprofile::labels::inherit(tidb_vardef::snapshot::inherit(move || {
                         self.analyze_worker(&task_rx, &results_tx, &err_exit_rx, taken);
-                    }))
+                    })))
                 })
                 .collect::<Vec<_>>();
             drop(results_tx);
-            let handler = scope.spawn(tidb_cpuprofile::labels::inherit(|| {
+            let handler = scope.spawn(tidb_cpuprofile::labels::inherit(tidb_vardef::snapshot::inherit(|| {
                 let result = self.handle_results_error(
                     build_stats_concurrency,
                     session,
@@ -1004,7 +1004,7 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
                     drop(err_exit_tx.lock().expect("errExitCh").take());
                 }
                 result
-            }));
+            })));
             for task in 0..self.tasks.len() {
                 tidb_goruntime::select! {
                     send(task_tx, task) -> sent => if sent.is_err() { break },
@@ -1158,12 +1158,12 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
             let savers = (0..save_stats_concurrency)
                 .map(|_| {
                     let worker = crate::analyze_worker::AnalyzeSaveStatsWorker::new(save_rx.clone(), err_tx.clone(), self.killer);
-                    scope.spawn(tidb_cpuprofile::labels::inherit(move || {
+                    scope.spawn(tidb_cpuprofile::labels::inherit(tidb_vardef::snapshot::inherit(move || {
                         worker.run(
                             |results: &AnalyzeResults| self.save_analyze_result_to_storage(results, analyze_snapshot),
                             |results: &AnalyzeResults, failure| self.finish(results.task, failure),
                         );
-                    }))
+                    })))
                 })
                 .collect::<Vec<_>>();
             drop(save_rx);
