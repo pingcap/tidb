@@ -278,6 +278,14 @@ func (d *ddl) maybeRunGTOC9047Recovery(
 	if !isGTOC9047RecoveryIndexName(indexName) {
 		return false, nil
 	}
+	// Never intercept ordinary DROP INDEX on unrelated tables or existing indices.
+	if schema.ID != gtoc9047Target.SchemaID ||
+		schema.Name.L != gtoc9047Target.SchemaName ||
+		tblInfo.ID != gtoc9047Target.TableID ||
+		tblInfo.Name.L != gtoc9047Target.TableName ||
+		tblInfo.FindIndexByName(indexName.L) != nil {
+		return false, nil
+	}
 	if ifExists || isHypo {
 		return true, errors.New("GTOC-9047 recovery refused: IF EXISTS and HYPOTHETICAL are not allowed")
 	}

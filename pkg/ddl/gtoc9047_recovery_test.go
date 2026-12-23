@@ -459,6 +459,11 @@ func TestGTOC9047ResumeFromDeleteOnlyOrDeleteReorgDoesNotMutateUpdateTS(t *testi
 			// we delete it and verify UpdateTS was left untouched.
 			releaseWorker, err := ddl.HoldReorgWorkerForTest(f.dom.DDL())
 			require.NoError(t, err)
+			var releaseOnce sync.Once
+			release := func() {
+				releaseOnce.Do(releaseWorker)
+			}
+			defer release()
 
 			// Verify publishGTOC9047RollbackJob does NOT touch tblInfo.UpdateTS when resuming.
 			f.tk.Session().SetValue(sessionctx.QueryString, f.recoverySQL(f.updateTS))
@@ -471,7 +476,7 @@ func TestGTOC9047ResumeFromDeleteOnlyOrDeleteReorgDoesNotMutateUpdateTS(t *testi
 
 			// Delete the job before workers pick it up to simulate a resume whose job failed later.
 			f.tk.MustExec(fmt.Sprintf("DELETE FROM mysql.tidb_ddl_job WHERE job_id = %d", publishedJob.ID))
-			releaseWorker()
+			release()
 
 			// Verify KV TableInfo.UpdateTS is still strictly equal to cached InfoSchema UpdateTS!
 			ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
@@ -542,6 +547,10 @@ func TestGTOC9047NegativeGuardsAndConcurrentDuplicates(t *testing.T) {
 		))
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "multi-schema")
+
+		// Ordinary table with an index sharing the gtoc9047_pk_ prefix can still be dropped normally.
+		f.tk.MustExec("CREATE TABLE packdispatch_service.other_tbl (id INT PRIMARY KEY, k INT, KEY gtoc9047_pk_regular (k))")
+		f.tk.MustExec("ALTER TABLE packdispatch_service.other_tbl DROP INDEX gtoc9047_pk_regular")
 
 		// Untouched state after all refused attempts
 		ti := f.latestTableInfo(t)
