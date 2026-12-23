@@ -22,7 +22,12 @@ tikv-jemalloc-sys = { version = "0.7", optional = true, features = ["profiling"]
 
 [features]
 default = []
-jemalloc = ["dep:tikv-jemalloc-sys"]
+jemalloc = ["dep:tikv-jemalloc-sys", "dep:tidb-jemalloc"]
+
+# Linux already has a malloc_conf in the global allocator. Let that
+# definition include the profiling options when this crate requests them.
+[target.'cfg(target_os = "linux")'.dependencies]
+tidb-jemalloc = { path = "../tidb-jemalloc", optional = true, features = ["profiling"] }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }

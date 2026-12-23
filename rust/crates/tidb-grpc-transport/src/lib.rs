@@ -250,27 +250,35 @@ impl tonic::codegen::Body for H2Body {
 /// the end of the stream.
 async fn send_body(mut body: Body, mut send: h2::SendStream<Bytes>) -> Result<(), Status> {
     use tonic::codegen::Body as _;
-    loop {
-        match std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
-            None => return send.send_data(Bytes::new(), true).map_err(unavailable),
-            Some(Err(error)) => {
-                send.send_reset(h2::Reason::CANCEL);
-                return Err(Status::from_error(error.into()));
-            }
+    // grpc-go writes a unary request with Last set. Tonic reports the end
+    // on the next poll. Put END_STREAM on the data itself when possible:
+    // a fast peer can already have closed the stream by a second write.
+    let mut data = Bytes::new();
+    std::future::poll_fn(|cx| loop {
+        let next = Pin::new(&mut body).poll_frame(cx);
+        let end = matches!(next, Poll::Ready(None));
+        // Flush even on Pending: a streaming caller may need a response
+        // before it can produce its next message.
+        if end || !data.is_empty() {
+            send.send_data(std::mem::take(&mut data), end).map_err(unavailable)?;
+        }
+        match std::task::ready!(next) {
             Some(Ok(frame)) => match frame.into_data() {
-                Ok(data) => {
-                    if !data.is_empty() {
-                        send.send_data(data, false).map_err(unavailable)?;
-                    }
-                }
+                Ok(chunk) => data = chunk,
                 Err(frame) => {
                     if let Ok(trailers) = frame.into_trailers() {
-                        return send.send_trailers(trailers).map_err(unavailable);
+                        return Poll::Ready(send.send_trailers(trailers).map_err(unavailable));
                     }
                 }
             },
+            Some(Err(error)) => {
+                send.send_reset(h2::Reason::CANCEL);
+                return Poll::Ready(Err(Status::from_error(error.into())));
+            }
+            None => return Poll::Ready(Ok(())),
         }
-    }
+    })
+    .await
 }
 
 struct Slot {
@@ -427,3 +435,6 @@ fn channel(slot: Slot) -> Channel {
         }),
     }
 }
+
+#[cfg(test)]
+mod send_body_tests;

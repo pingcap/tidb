@@ -356,13 +356,7 @@ impl tidb_br::glue::Domain for BrDomain {
 
     /// Go `GetEtcdClient()`; BR's keys are not keyspace-prefixed.
     fn etcd_client(&self) -> Option<Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>> {
-        self.0
-            .unprefixed_etcd_client()
-            .or_else(|| self.0.etcd_client())
-            .map(|client| {
-                Arc::new(tidb_ddl::etcd_ops::EtcdClientOps::new(client))
-                    as Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>
-            })
+        crate::import_store::keyspace_etcd(&self.0, self.0.unprefixed_etcd_client().or_else(|| self.0.etcd_client())?)
     }
 
     /// Go `infosync.GetTiFlashProgressStores`.

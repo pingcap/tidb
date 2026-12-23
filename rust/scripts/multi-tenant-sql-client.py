@@ -436,14 +436,46 @@ class TenantSQLTests(unittest.TestCase):
 
     def test_process_wide_sources_are_refused_or_empty(self):
         for cursor in self.clients:
-            for sql in ("SELECT * FROM metrics_schema.up",
-                        "SELECT * FROM information_schema.cluster_log "
-                        "WHERE time > '2026-01-01 00:00:00' AND time < '2030-01-01 00:00:00'"):
-                with self.assertRaises(pymysql.err.MySQLError) as raised:
-                    cursor.execute(sql)
-                self.assertEqual(raised.exception.args[0], 1235, sql)
-            for table in ("client_errors_summary_global", "memory_usage_ops_history"):
-                self.assertEqual(self.scalar(cursor, f"SELECT COUNT(*) FROM information_schema.{table}"), 0)
+            with self.assertRaises(pymysql.err.MySQLError) as raised:
+                cursor.execute("SELECT * FROM metrics_schema.up")
+            self.assertEqual(raised.exception.args[0], 1235)
+
+    def test_client_errors_are_counted_per_tenant(self):
+        """Each tenant fails a different way; a flush clears its own only."""
+        failing = (("SELECT * FROM no_such_table", 1146), ("SELECT no_such_column FROM t", 1054))
+        numbers = "SELECT error_number, error_count FROM information_schema.client_errors_summary_global"
+        for cursor in self.clients:
+            cursor.execute("FLUSH CLIENT_ERRORS_SUMMARY")
+        for cursor, (sql, number) in zip(self.clients, failing):
+            with self.assertRaises(pymysql.err.MySQLError) as raised:
+                cursor.execute(sql)
+            self.assertEqual(raised.exception.args[0], number)
+        for cursor, (_, number) in zip(self.clients, failing):
+            cursor.execute(numbers)
+            self.assertEqual(dict(cursor.fetchall()), {number: 1})
+        self.clients[0].execute("FLUSH CLIENT_ERRORS_SUMMARY")
+        self.clients[0].execute(numbers)
+        self.assertEqual(self.clients[0].fetchall(), ())
+        self.clients[1].execute(numbers)
+        self.assertEqual(len(self.clients[1].fetchall()), 1)
+
+    def test_cluster_log_shows_the_tenants_own_records(self):
+        """Each tenant's DDL is in its own CLUSTER_LOG and not in the other's."""
+        marks = ["log_mark_" + uuid.uuid4().hex for _ in self.clients]
+        for cursor, mark in zip(self.clients, marks):
+            cursor.execute("CREATE TABLE %s (id INT)" % mark)
+        # CLUSTER_LOG takes its time range from literals only: its `time` is a string.
+        search = ("SELECT type, message FROM information_schema.cluster_log "
+                  "WHERE time > %s AND time < %s AND message LIKE %s")
+        for index, cursor in enumerate(self.clients):
+            cursor.execute("SELECT CAST(NOW() - INTERVAL 5 MINUTE AS CHAR), CAST(NOW() + INTERVAL 1 MINUTE AS CHAR)")
+            bounds = cursor.fetchone()
+            cursor.execute(search, (*bounds, "%" + marks[index] + "%"))
+            rows = cursor.fetchall()
+            self.assertTrue(rows, self.tenants[index])
+            self.assertEqual({kind for kind, _ in rows}, {"tidb"})
+            cursor.execute(search, (*bounds, "%" + marks[1 - index] + "%"))
+            self.assertEqual([message for _, message in cursor.fetchall() if "CREATE TABLE" in message], [])
 
 
     def pd_get(self, path, body=None):
@@ -570,18 +602,58 @@ class TenantSQLTests(unittest.TestCase):
             self.assertIn(("RANGE TiDB_GLOBAL", "FOLLOWERS=%d" % (index + 1)),
                           [row[:2] for row in cursor.fetchall()])
 
-    def test_pd_objects_without_a_keyspace_are_refused(self):
-        """TiFlash rules and PD's schedulers and affinity groups are keyed by
-        bare table IDs or keyspace-less ranges: refused per tenant."""
+    def test_region_tables_are_tenant_local(self):
+        """A tenant sees its own table's region and no region outside its
+        keyspace, with no filter, by store and by the peer's region ID."""
+        columns = "SELECT region_id, start_key, end_key FROM information_schema.tikv_region_status"
+        own = []
+        for index, cursor in enumerate(self.clients):
+            low, high = (bound.upper() for bound in keyspace_range(self.keyspace_id(self.tenants[index])))
+            cursor.execute(columns)
+            rows = cursor.fetchall()
+            self.assertTrue(rows, self.tenants[index])
+            for region, start, end in rows:
+                self.assertTrue(low <= start < end <= high, (self.tenants[index], region, start, end))
+            cursor.execute(columns + " WHERE db_name = %s AND table_name = 't' AND is_index = 0", (self.schema,))
+            self.assertTrue(cursor.fetchall(), "%s finds no region of its own table" % self.tenants[index])
+            cursor.execute("SELECT DISTINCT region_id FROM information_schema.tikv_region_peers")
+            own.append({region for (region,) in cursor.fetchall()})
+            self.assertEqual(own[-1], {region for region, _, _ in rows})
+        # A region both keyspaces have keys in is each one's.
+        for index, cursor in enumerate(self.clients):
+            for region in sorted(own[1 - index] - own[index])[:3]:
+                cursor.execute("SELECT * FROM information_schema.tikv_region_peers WHERE region_id = %s", (region,))
+                self.assertEqual(cursor.fetchall(), (), self.tenants[index])
+
+    def test_hot_regions_are_tenant_local(self):
         for cursor in self.clients:
-            for sql in ("ALTER TABLE t SET TIFLASH REPLICA 1",
-                        "DISTRIBUTE TABLE t RULE = 'leader-scatter' ENGINE = 'tikv'",
-                        "SHOW DISTRIBUTION JOBS",
-                        "SHOW TABLE t DISTRIBUTIONS",
-                        "SHOW AFFINITY"):
-                with self.assertRaises(pymysql.err.MySQLError) as raised:
-                    cursor.execute(sql)
-                self.assertEqual(raised.exception.args[0], 1235, sql)
+            cursor.execute("SELECT DISTINCT db_name FROM information_schema.tidb_hot_regions")
+            hot = {name for (name,) in cursor.fetchall() if name}
+            cursor.execute("SELECT DISTINCT db_name FROM information_schema.tidb_hot_regions_history "
+                           "WHERE update_time > NOW() - INTERVAL 1 HOUR AND update_time < NOW()")
+            hot |= {name for (name,) in cursor.fetchall() if name}
+            cursor.execute("SELECT schema_name FROM information_schema.schemata")
+            self.assertLessEqual({name.lower() for name in hot}, {name.lower() for (name,) in cursor.fetchall()})
+
+    def test_table_distribution_is_tenant_local(self):
+        """Both tenants distribute a table of the same name at once; each
+        lists and cancels only its own job, and PD keeps the job over the
+        tenant's own key range."""
+        jobs = []
+        for cursor in self.clients:
+            cursor.execute("DISTRIBUTE TABLE t RULE = 'leader-scatter' ENGINE = 'tikv'")
+            jobs.append(cursor.fetchall()[0][0])
+        self.assertNotEqual(jobs[0], jobs[1])
+        for index, cursor in enumerate(self.clients):
+            cursor.execute("SHOW DISTRIBUTION JOBS")
+            rows = cursor.fetchall()
+            listed = {row[0]: row[1:3] for row in rows}
+            self.assertEqual(listed.get(jobs[index]), (self.schema, "t"))
+            self.assertNotIn(jobs[1 - index], listed)
+            with self.assertRaises(pymysql.err.MySQLError):
+                cursor.execute("CANCEL DISTRIBUTION JOB %d" % jobs[1 - index])
+            cursor.execute("SHOW TABLE t DISTRIBUTIONS")
+            self.assertTrue(cursor.fetchall())
 
 
 def is_split_decode_error(error):

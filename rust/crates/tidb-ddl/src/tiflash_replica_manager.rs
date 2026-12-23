@@ -108,6 +108,27 @@ pub struct TiFlashReplicaManager {
     catalog: Arc<tidb_infoschema_issyncer::catalog_watch::InfoCache>,
     ddl: Arc<dyn TiFlashReplicaControl>,
     state: Mutex<PollState>,
+    /// The keyspace whose replicas this is the poller of, `None` for the
+    /// process's.
+    scope: Option<KeyspaceScope>,
+}
+
+/// What a keyspace runtime's poll reads on its own thread: the runtime's PD
+/// managers and progress cache (design §6.2), and its vardef values (§6.3).
+pub struct KeyspaceScope {
+    /// The runtime's info syncer.
+    pub info_syncer: Arc<tidb_domain_infosync::info_syncer::InfoSyncer>,
+    /// The runtime's vardef values.
+    pub vardef: Arc<tidb_vardef::VardefSnapshot>,
+}
+
+impl KeyspaceScope {
+    fn enter(&self) -> impl Sized + use<> {
+        (
+            tidb_vardef::snapshot::enter(Arc::clone(&self.vardef)),
+            tidb_domain_infosync::info_syncer::enter(Arc::clone(&self.info_syncer)),
+        )
+    }
 }
 
 #[derive(Default)]
@@ -509,19 +530,21 @@ impl TiFlashReplicaManager {
             catalog,
             ddl,
             state: Mutex::new(PollState::default()),
+            scope: None,
         }
+    }
+
+    /// This poller for the replicas of `scope`'s keyspace.
+    #[must_use]
+    pub fn in_keyspace(mut self, scope: KeyspaceScope) -> Self {
+        self.scope = Some(scope);
+        self
     }
 
     /// Starts one worker whose returned owner must be retained until node shutdown.
     pub fn spawn(self) -> TiFlashReplicaPoller {
         TiFlashReplicaPoller::start(move || {
-            // TiFlash replicas are PD rules written through the process's
-            // PD client, which a multi-keyspace node does not have per
-            // keyspace yet (design §10 phase 2): no tenant's poll writes
-            // or reads them.
-            if tidb_keyspace::is_multi_keyspace_mode() {
-                return;
-            }
+            let _scope = self.scope.as_ref().map(KeyspaceScope::enter);
             if !self.ddl.is_tiflash_poll_enabled() {
                 return;
             }
@@ -836,6 +859,7 @@ impl TiFlashReplicaManager {
 
 impl Drop for TiFlashReplicaManager {
     fn drop(&mut self) {
+        let _scope = self.scope.as_ref().map(KeyspaceScope::enter);
         tidb_domain_infosync::info_syncer::clean_tiflash_progress_cache();
     }
 }
@@ -1539,7 +1563,9 @@ mod tests {
         use tidb_domain_infosync::tiflash_manager::{collect_columnar_status, ColumnarStatusResp};
         let http = HttpFixture::new(columnar_response);
         let security = tidb_pd_client::ClusterSecurity::default();
-        let collect = |table_id, index_id| collect_columnar_status(&security, &http.address, table_id, index_id);
+        let collect = |table_id, index_id| {
+            collect_columnar_status(&security, &http.address, tikv_client::tikv::NULLSPACE_ID, table_id, index_id)
+        };
         let status = |ready, vector_index_ready, total| ColumnarStatusResp {
             ready,
             vector_index_ready,

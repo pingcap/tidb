@@ -25,6 +25,8 @@ use serde::Deserialize;
 
 use tidb_domain_serverinfo::serverinfo_syncer::EtcdOps;
 
+pub mod keyspace_etcd;
+
 /// Prefix of TiCDC information in etcd.
 pub const CDC_PREFIX: &str = "/tidb/cdc/";
 /// Path component of changefeed information in etcd.
@@ -283,6 +285,7 @@ pub fn get_incompatible_changefeeds_with_safe_ts(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::Arc;
     use tidb_goruntime::sync::Mutex;
 
     use super::*;
@@ -342,6 +345,37 @@ mod tests {
     fn sorted(mut values: Vec<String>) -> Vec<String> {
         values.sort();
         values
+    }
+
+    /// A tenant's check sees its own keyspace's changefeeds, wherever its
+    /// client's prefix points, and neither stops at nor names another's.
+    #[test]
+    fn a_keyspace_sees_its_own_changefeeds_only() {
+        let (own, cluster) = (Arc::new(FakeEtcd::default()), Arc::new(FakeEtcd::default()));
+        let view = |keyspace: &str| keyspace_etcd::KeyspaceEtcd::new(own.clone(), cluster.clone(), keyspace);
+        for (keyspace, id, checkpoint) in [("ks_a", "of-a", 43), ("ks_b", "of-b", 41)] {
+            cluster.put_value(
+                &format!("/tidb/cdc/default/{keyspace}/changefeed/info/{id}"),
+                r#"{"state":"normal","start-ts":1}"#,
+            );
+            cluster.put_value(
+                &format!("/tidb/cdc/default/{keyspace}/changefeed/status/{id}"),
+                &format!(r#"{{"checkpoint-ts":{checkpoint}}}"#),
+            );
+        }
+        // Neither a keyspace named like a part of another's nor a changefeed
+        // named after a keyspace is this one's.
+        cluster.put_value("/tidb/cdc/ks-c/ks_a1/changefeed/info/ks_c", r#"{"state":"normal"}"#);
+        own.put_value("/tidb/br-stream/info/task", "own");
+
+        assert_eq!(get_running_changefeeds(&view("ks_a")).unwrap().changefeed_names(), ["default/ks_a/of-a"]);
+        assert_eq!(get_running_changefeeds(&view("ks_b")).unwrap().changefeed_names(), ["default/ks_b/of-b"]);
+        assert!(get_running_changefeeds(&view("ks_c")).unwrap().is_empty());
+        assert!(get_incompatible_changefeeds_with_safe_ts(&view("ks_a"), 42).unwrap().is_empty());
+        let blocked = get_incompatible_changefeeds_with_safe_ts(&view("ks_b"), 42).unwrap().message_to_user();
+        assert!(blocked.contains("default/ks_b/of-b") && !blocked.contains("ks_a"), "{blocked}");
+        // Every other key is the tenant's own.
+        assert_eq!(view("ks_a").get_prefix("/tidb/br-stream/info/").unwrap().len(), 1);
     }
 
     #[test]

@@ -82,6 +82,8 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+pub use tidb_cdcutil::keyspace_etcd;
+
 pub mod backup;
 pub mod checkpoint;
 pub mod checksum;

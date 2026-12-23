@@ -304,7 +304,11 @@ pub trait ImportIntoExec: ImportIntoSession {
         self.build_import_into_checks(plan)?;
         let from_select = plan.select_plan.is_some();
         let enable_dist_task = self.enable_dist_task();
-        let import_plan = self.new_import_plan(&ctx, plan, stmt)?;
+        let mut import_plan = self.new_import_plan(&ctx, plan, stmt)?;
+        // Go `NewImportPlan` reads `plan.Path`, which the planner may have
+        // given an external ID.
+        import_plan.path.clone_from(&plan.path);
+        crate::tenant_storage::check_import(&mut import_plan, stmt, enable_dist_task)?;
         let table_info = import_plan.table_info.clone().ok_or_else(|| other("import preparation requires target table metadata"))?;
         let new_collate = import_plan.get_use_new_collate_or_default(tidb_datatype::new_collation_enabled());
         let table = tidb_table::table_from_meta::table_from_meta(

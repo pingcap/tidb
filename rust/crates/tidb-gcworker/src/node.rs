@@ -370,21 +370,13 @@ impl NodeGcRules {
     }
 }
 
-/// A multi-keyspace node leaves PD's TiFlash rules alone when it GCs a
-/// tenant's dropped objects (design §10 phase 2): their IDs (`table-<id>-r`)
-/// carry no keyspace, so a tenant's cleanup could delete another keyspace's
-/// rules. Label rules and placement bundles carry their keyspace and are
-/// cleaned up.
-fn skip_pd_rule_cleanup() -> bool {
-    tidb_keyspace::is_multi_keyspace_mode()
-}
-
 impl GcRuleClient for NodeGcRules {
+    fn info_syncer(&self) -> Option<Arc<tidb_domain_infosync::info_syncer::InfoSyncer>> {
+        self.info_syncer.clone()
+    }
+
     /// Go `infosync.DeleteTiFlashPlacementRules`.
     fn delete_tiflash_placement_rules(&self, physical_table_ids: &[i64]) -> GcResult<()> {
-        if skip_pd_rule_cleanup() {
-            return Ok(());
-        }
         let _info_syncer = tidb_domain_infosync::info_syncer::enter(self.info_syncer());
         tidb_domain_infosync::info_syncer::delete_tiflash_placement_rules(physical_table_ids)
             .map_err(GcError::new)
@@ -519,6 +511,25 @@ mod tests {
         );
         assert!(crate::gc_worker::get_gc_rules(&[100], &held, &tidb_ddl_label::CodecV1).is_empty());
         assert!(crate::gc_worker::get_gc_rules(&[101], &held, GcRuleClient::label_codec(&rules).as_ref()).is_empty());
+    }
+
+    /// A keyspace's GC deletes a dropped table's TiFlash rule through its own
+    /// keyspace's manager, on a node serving several (design §6.2).
+    #[test]
+    fn gc_deletes_its_own_keyspaces_tiflash_rule() {
+        use tidb_domain_infosync::tiflash_manager::MockTiFlashReplicaManagerCtx;
+        let own = InfoSyncer::new(1);
+        let manager = Arc::new(MockTiFlashReplicaManagerCtx::default());
+        own.init_tiflash_replica_manager(Some(manager.clone()));
+        let (_pd, store) = journal();
+        let rules = NodeGcRules {
+            journal: store,
+            codec: tidb_domain_infosync::info_syncer::store_codec(1),
+            info_syncer: Some(Arc::new(own)),
+        };
+        GcRuleClient::delete_tiflash_placement_rules(&rules, &[300]).unwrap();
+        assert_eq!(manager.calls(), ["set table-300-r 0"]);
+        assert!(GcRuleClient::info_syncer(&rules).is_some());
     }
 
     /// GC's deletes go through the keyspace's PD journal: a dropped table's

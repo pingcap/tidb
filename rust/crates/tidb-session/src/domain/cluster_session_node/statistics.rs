@@ -90,6 +90,14 @@ impl<'s> ClusterServerSession<'s> {
     /// Go `broadcast`.
     pub(super) fn run_broadcast(&mut self, query: &str) -> Result<WriteOutcome, SqlQueryError> {
         self.session.broadcast(query).map_err(super::map_error)?;
+        let missed = self.session.servers_a_broadcast_misses();
+        if missed > 0 {
+            self.session.append_warning(
+                tidb_context::WarningLevel::Warning,
+                1105,
+                format!("the statement ran on this TiDB server only; {missed} other servers of the keyspace did not run it"),
+            );
+        }
         Ok(NO_ROWS)
     }
 
