@@ -39,6 +39,9 @@ type TableKVEncoder struct {
 	columnAssignments []expression.Expression
 	fieldMappings     []*FieldMapping
 	insertColumns     []*table.Column
+	// valueTypes holds the type of each value of a row handed to getRow, nil for a field
+	// read from a file or a query, whose geometry is bare; see table.CastValueIfGeometry.
+	valueTypes []*types.FieldType
 	// Following cache use to avoid `runtime.makeslice`.
 	insertColumnRowCache []types.Datum
 	rowCache             []types.Datum
@@ -55,22 +58,30 @@ func NewTableKVEncoder(
 	config *encode.EncodingConfig,
 	ctrl *LoadDataController,
 ) (*TableKVEncoder, error) {
-	return newTableKVEncoderInner(config, ctrl, ctrl.FieldMappings, ctrl.InsertColumns)
+	return newTableKVEncoderInner(config, ctrl, ctrl.FieldMappings, nil, ctrl.InsertColumns)
 }
 
 // NewTableKVEncoderForDupResolve creates a new TableKVEncoder for duplicate resolution.
+// It encodes rows decoded from the table, so their values have the types of its columns.
 func NewTableKVEncoderForDupResolve(
 	config *encode.EncodingConfig,
 	ctrl *LoadDataController,
 ) (*TableKVEncoder, error) {
 	mappings, _ := tableVisCols2FieldMappings(ctrl.Table)
-	return newTableKVEncoderInner(config, ctrl, mappings, ctrl.Table.VisibleCols())
+	cols := ctrl.Table.VisibleCols()
+	fieldTypes := make([]*types.FieldType, 0, len(cols))
+	for _, col := range cols {
+		fieldTypes = append(fieldTypes, &col.FieldType)
+	}
+	return newTableKVEncoderInner(config, ctrl, mappings, fieldTypes, cols)
 }
 
+// fieldTypes, in the order of fieldMappings, is nil for fields read from a file or a query.
 func newTableKVEncoderInner(
 	config *encode.EncodingConfig,
 	exprCreator simpleColAssignExprCreator,
 	fieldMappings []*FieldMapping,
+	fieldTypes []*types.FieldType,
 	insertColumns []*table.Column,
 ) (*TableKVEncoder, error) {
 	baseKVEncoder, err := kv.NewBaseKVEncoder(config)
@@ -81,12 +92,30 @@ func newTableKVEncoderInner(
 	if err != nil {
 		return nil, err
 	}
+	// A row holds the fields that go to a column, in order, and then the values of the
+	// SET clause; see parserData2TableData.
+	valueTypes := make([]*types.FieldType, 0, len(fieldMappings)+len(colAssignExprs))
+	for i, mapping := range fieldMappings {
+		if mapping.Column == nil {
+			continue
+		}
+		var tp *types.FieldType
+		if fieldTypes != nil {
+			tp = fieldTypes[i]
+		}
+		valueTypes = append(valueTypes, tp)
+	}
+	evalCtx := baseKVEncoder.SessionCtx.GetExprCtx().GetEvalCtx()
+	for _, expr := range colAssignExprs {
+		valueTypes = append(valueTypes, expr.GetType(evalCtx))
+	}
 
 	return &TableKVEncoder{
 		BaseKVEncoder:     baseKVEncoder,
 		columnAssignments: colAssignExprs,
 		fieldMappings:     fieldMappings,
 		insertColumns:     insertColumns,
+		valueTypes:        valueTypes,
 	}, nil
 }
 
@@ -191,7 +220,15 @@ func (en *TableKVEncoder) parserData2TableData(parserData []types.Datum, rowID i
 func (en *TableKVEncoder) getRow(vals []types.Datum, hasValue []bool, rowID int64) ([]types.Datum, error) {
 	row := en.rowCache
 	for i := range en.insertColumns {
-		casted, err := table.CastColumnValue(en.SessionCtx.GetExprCtx(), vals[i], en.insertColumns[i].ToInfo(), false, false)
+		var srcType *types.FieldType
+		if i < len(en.valueTypes) {
+			srcType = en.valueTypes[i]
+		}
+		val, err := table.CastValueIfGeometry(vals[i], srcType, en.insertColumns[i].ToInfo())
+		if err != nil {
+			return nil, en.LogKVConvertFailed(vals, i, en.insertColumns[i].ToInfo(), err)
+		}
+		casted, err := table.CastColumnValue(en.SessionCtx.GetExprCtx(), val, en.insertColumns[i].ToInfo(), false, false)
 		if err != nil {
 			return nil, en.LogKVConvertFailed(vals, i, en.insertColumns[i].ToInfo(), err)
 		}
