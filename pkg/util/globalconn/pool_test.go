@@ -24,7 +24,6 @@ import (
 
 	"github.com/pingcap/tidb/pkg/util/globalconn"
 	"github.com/stretchr/testify/assert"
-	"modernc.org/mathutil"
 )
 
 func TestAutoIncPool(t *testing.T) {
@@ -187,7 +186,7 @@ func (p *LockBasedCircularPool) InitExt(size uint32, fillCount uint32) {
 	p.cap = size
 	p.slots = make([]uint32, p.cap)
 
-	fillCount = mathutil.MinUint32(p.cap-1, fillCount)
+	fillCount = min(p.cap-1, fillCount)
 	var i uint32
 	for i = range fillCount {
 		p.slots[i] = i + 1
@@ -330,7 +329,7 @@ func expectedConcurrencyTestResult(poolSizeInBits uint32, fillCount uint32, prod
 		expected += (int64(requests) - 1) * int64(requests) / 2
 	}
 	if fillCount > 0 {
-		fillCount = mathutil.MinUint32(1<<poolSizeInBits-1, fillCount)
+		fillCount = min(1<<poolSizeInBits-1, fillCount)
 		expected += (1 + int64(fillCount)) * int64(fillCount) / 2
 	}
 	return expected

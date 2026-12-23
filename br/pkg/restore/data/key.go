@@ -49,10 +49,6 @@ func keyCmp(a, b []byte) int {
 	return chosen
 }
 
-func keyCmpInterface(a, b any) int {
-	return keyCmp(a.([]byte), b.([]byte))
-}
-
 func PrefixStartKey(key []byte) []byte {
 	var sk = make([]byte, 0, len(key)+1)
 	sk = append(sk, 'z')

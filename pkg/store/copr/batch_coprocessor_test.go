@@ -31,7 +31,6 @@ import (
 	"github.com/pingcap/tidb/pkg/store/driver/backoff"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/tiflash"
-	"github.com/stathat/consistent"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/testutils"
 	"github.com/tikv/client-go/v2/tikv"
@@ -183,34 +182,6 @@ func generateDifferentAddrs(num int) (res []string) {
 		res = append(res, addr)
 	}
 	return
-}
-
-func TestConsistentHash(t *testing.T) {
-	allAddrs := generateDifferentAddrs(100)
-
-	computeNodes := allAddrs[:30]
-	storageNodes := allAddrs[30:]
-	firstRoundMap := make(map[string]string)
-	for round := range 100 {
-		hasher := consistent.New()
-		rand.Shuffle(len(computeNodes), func(i, j int) {
-			computeNodes[i], computeNodes[j] = computeNodes[j], computeNodes[i]
-		})
-		for _, computeNode := range computeNodes {
-			hasher.Add(computeNode)
-		}
-		for _, storageNode := range storageNodes {
-			computeNode, err := hasher.Get(storageNode)
-			require.NoError(t, err)
-			if round == 0 {
-				firstRoundMap[storageNode] = computeNode
-			} else {
-				firstRoundAddr, ok := firstRoundMap[storageNode]
-				require.True(t, ok)
-				require.Equal(t, firstRoundAddr, computeNode)
-			}
-		}
-	}
 }
 
 func TestTiFlashDispatch(t *testing.T) {

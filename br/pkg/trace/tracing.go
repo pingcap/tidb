@@ -11,7 +11,6 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/cheynewallace/tabby"
 	"github.com/opentracing/opentracing-go"
 	"github.com/pingcap/log"
 	"go.uber.org/zap"
@@ -57,13 +56,15 @@ func TracerFinishSpan(ctx context.Context, store appdash.Queryer) {
 	defer file.Close()
 	fmt.Fprintf(os.Stderr, "Detail BR trace in %s \n", filename)
 	log.Info("Detail BR trace", zap.String("filename", filename))
-	tub := tabby.NewCustom(tabwriter.NewWriter(file, 0, 0, 2, ' ', 0))
+	tw := tabwriter.NewWriter(file, 0, 0, 2, ' ', 0)
 
-	dfsTree(trace, "", false, tub)
-	tub.Print()
+	dfsTree(trace, "", false, tw)
+	if err := tw.Flush(); err != nil {
+		log.Error("fail to write trace file", zap.Error(err))
+	}
 }
 
-func dfsTree(t *appdash.Trace, prefix string, isLast bool, tub *tabby.Tabby) {
+func dfsTree(t *appdash.Trace, prefix string, isLast bool, tw *tabwriter.Writer) {
 	var newPrefix, suffix string
 	if len(prefix) == 0 {
 		newPrefix = prefix + "  "
@@ -85,7 +86,7 @@ func dfsTree(t *appdash.Trace, prefix string, isLast bool, tub *tabby.Tabby) {
 		duration = end.Sub(start)
 	}
 
-	tub.AddLine(prefix+suffix+t.Span.Name(), start.Format("15:04:05.000000"), duration.String())
+	fmt.Fprintf(tw, "%s\t%s\t%s\n", prefix+suffix+t.Span.Name(), start.Format("15:04:05.000000"), duration)
 
 	// Sort events by their start time
 	slices.SortFunc(t.Sub, func(i, j *appdash.Trace) int {
@@ -100,6 +101,6 @@ func dfsTree(t *appdash.Trace, prefix string, isLast bool, tub *tabby.Tabby) {
 	})
 
 	for i, sp := range t.Sub {
-		dfsTree(sp, newPrefix, i == (len(t.Sub))-1 /*last element of array*/, tub)
+		dfsTree(sp, newPrefix, i == (len(t.Sub))-1 /*last element of array*/, tw)
 	}
 }

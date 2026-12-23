@@ -15,12 +15,10 @@
 package cpu
 
 import (
-	"os"
 	"runtime"
 	"sync"
 	"time"
 
-	sigar "github.com/cloudfoundry/gosigar"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/pkg/metrics"
@@ -111,16 +109,6 @@ func (c *Observer) observe() float64 {
 	c.utime = utime
 	c.stime = stime
 	return (srate + urate) / cpuShare
-}
-
-// getCPUTime returns the cumulative user/system time (in ms) since the process start.
-func getCPUTime() (userTimeMillis, sysTimeMillis int64, err error) {
-	pid := os.Getpid()
-	cpuTime := sigar.ProcTime{}
-	if err := cpuTime.Get(pid); err != nil {
-		return 0, 0, err
-	}
-	return int64(cpuTime.User), int64(cpuTime.Sys), nil
 }
 
 // GetCPUCount returns the number of logical CPUs usable by the current process.

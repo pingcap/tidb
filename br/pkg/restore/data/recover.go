@@ -17,7 +17,7 @@ package data
 import (
 	"sort"
 
-	"github.com/emirpasic/gods/maps/treemap"
+	"github.com/google/btree"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/log"
 	berrors "github.com/pingcap/tidb/br/pkg/errors"
@@ -76,46 +76,59 @@ func SortRecoverRegions(regions map[uint64][]*RecoverRegion) []*RecoverRegionInf
 func CheckConsistencyAndValidPeer(regionInfos []*RecoverRegionInfo) (map[uint64]struct{}, error) {
 	// split and merge in progressing during the backup, there may some overlap region, we have to handle it
 	// Resolve version conflicts.
-	var treeMap = treemap.NewWith(keyCmpInterface)
+	regionsByStartKey := btree.NewG(16, func(a, b *RecoverRegionInfo) bool {
+		return keyCmp(a.StartKey, b.StartKey) < 0
+	})
 	for _, p := range regionInfos {
-		var fk, fv any
-		fk, _ = treeMap.Ceiling(p.StartKey)
-		// keyspace overlap sk within ceiling - fk
-		if fk != nil && (keyEq(fk.([]byte), p.StartKey) || keyCmp(fk.([]byte), p.EndKey) < 0) {
+		var ceiling, floor *RecoverRegionInfo
+		regionsByStartKey.AscendGreaterOrEqual(p, func(r *RecoverRegionInfo) bool {
+			ceiling = r
+			return false
+		})
+		// keyspace overlap sk within ceiling.start_key
+		if ceiling != nil && (keyEq(ceiling.StartKey, p.StartKey) || keyCmp(ceiling.StartKey, p.EndKey) < 0) {
 			continue
 		}
 
-		// keyspace overlap sk within floor - fk.end_key
-		fk, fv = treeMap.Floor(p.StartKey)
-		if fk != nil && keyCmp(fv.(*RecoverRegionInfo).EndKey, p.StartKey) > 0 {
+		// keyspace overlap sk within floor.end_key
+		regionsByStartKey.DescendLessOrEqual(p, func(r *RecoverRegionInfo) bool {
+			floor = r
+			return false
+		})
+		if floor != nil && keyCmp(floor.EndKey, p.StartKey) > 0 {
 			continue
 		}
-		treeMap.Put(p.StartKey, p)
+		regionsByStartKey.ReplaceOrInsert(p)
 	}
 
 	// After resolved, all validPeer regions shouldn't be tombstone.
 	// do some sanity check
 	var validPeers = make(map[uint64]struct{}, 0)
-	var iter = treeMap.Iterator()
 	var prevEndKey = PrefixStartKey([]byte{})
 	var prevRegion uint64 = 0
-	for iter.Next() {
-		v := iter.Value().(*RecoverRegionInfo)
+	var err error
+	regionsByStartKey.Ascend(func(v *RecoverRegionInfo) bool {
 		if v.TombStone {
 			log.Error("validPeer shouldn't be tombstone", zap.Uint64("region id", v.RegionId))
 			// TODO, some enhancement may need, a PoC or test may need for decision
-			return nil, errors.Annotatef(berrors.ErrRestoreInvalidPeer,
+			err = errors.Annotatef(berrors.ErrRestoreInvalidPeer,
 				"Peer shouldn't be tombstone")
+			return false
 		}
-		if !keyEq(prevEndKey, iter.Key().([]byte)) {
+		if !keyEq(prevEndKey, v.StartKey) {
 			log.Error("regions are not adjacent", zap.Uint64("pre region", prevRegion), zap.Uint64("cur region", v.RegionId))
 			// TODO, some enhancement may need, a PoC or test may need for decision
-			return nil, errors.Annotatef(berrors.ErrInvalidRange,
+			err = errors.Annotatef(berrors.ErrInvalidRange,
 				"invalid region range")
+			return false
 		}
 		prevEndKey = v.EndKey
 		prevRegion = v.RegionId
 		validPeers[v.RegionId] = struct{}{}
+		return true
+	})
+	if err != nil {
+		return nil, err
 	}
 	return validPeers, nil
 }

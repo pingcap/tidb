@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"math/rand"
 	"slices"
 	"strings"
@@ -48,7 +49,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/codec"
 	kvutil "github.com/tikv/client-go/v2/util"
 	"go.uber.org/zap"
-	"golang.org/x/exp/maps"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -868,7 +868,7 @@ func (importer *SnapFileImporter) batchDownloadSST(
 						}
 						logger.Info("Sending batch download SST request.",
 							zap.Uint64("store_id", storeID),
-							logutil.BriefSSTMetas("ssts", maps.Values(req.Ssts)),
+							logutil.BriefSSTMetas("ssts", slices.Collect(maps.Values(req.Ssts))),
 							logutil.Region(regionInfo.Region),
 						)
 						return importer.importClient.BatchDownloadSST(dctx, storeID, req)
@@ -904,7 +904,7 @@ func (importer *SnapFileImporter) batchDownloadSST(
 	if err := eg.Wait(); err != nil {
 		return nil, err
 	}
-	return maps.Values(resultMetasMap), nil
+	return slices.Collect(maps.Values(resultMetasMap)), nil
 }
 
 func (importer *SnapFileImporter) batchDownloadNewestVersionSST(
@@ -987,7 +987,7 @@ func (importer *SnapFileImporter) batchDownloadNewestVersionSST(
 					defer cancel()
 					logger.Info("Sending batch download latest MVCC SST request.",
 						zap.Uint64("store_id", storeID),
-						logutil.BriefSSTMetas("ssts", maps.Values(downloadReq.Ssts)),
+						logutil.BriefSSTMetas("ssts", slices.Collect(maps.Values(downloadReq.Ssts))),
 						logutil.Region(regionInfo.Region),
 					)
 					return importer.importClient.BatchDownloadLatestMVCC(dctx, storeID, downloadReq)
@@ -1131,7 +1131,7 @@ func (importer *SnapFileImporter) downloadSST(
 	if err := eg.Wait(); err != nil {
 		return nil, err
 	}
-	return maps.Values(resultMetasMap), nil
+	return slices.Collect(maps.Values(resultMetasMap)), nil
 }
 
 func (importer *SnapFileImporter) downloadRawKVSST(

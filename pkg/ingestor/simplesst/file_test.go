@@ -18,12 +18,12 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"math/rand"
 	"testing"
 	"time"
 
 	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/exp/rand"
 )
 
 func getEncodedData(key, value []byte) []byte {
@@ -133,7 +133,7 @@ func TestAddKeyValueMaintainRangeProperty(t *testing.T) {
 
 func TestKVReadWrite(t *testing.T) {
 	seed := time.Now().Unix()
-	rand.Seed(uint64(seed))
+	rng := rand.New(rand.NewSource(seed))
 	t.Logf("seed: %d", seed)
 	ctx := context.Background()
 	memStore := objstore.NewMemStorage()
@@ -146,16 +146,16 @@ func TestKVReadWrite(t *testing.T) {
 	rc.Reset()
 	kvStore := NewKeyValueStore(ctx, writer, rc)
 
-	kvCnt := rand.Intn(10) + 10
+	kvCnt := rng.Intn(10) + 10
 	keys := make([][]byte, kvCnt)
 	values := make([][]byte, kvCnt)
 	for i := range kvCnt {
-		randLen := rand.Intn(10) + 1
+		randLen := rng.Intn(10) + 1
 		keys[i] = make([]byte, randLen)
-		rand.Read(keys[i])
-		randLen = rand.Intn(10) + 1
+		rng.Read(keys[i])
+		randLen = rng.Intn(10) + 1
 		values[i] = make([]byte, randLen)
-		rand.Read(values[i])
+		rng.Read(values[i])
 		err = kvStore.addEncodedData(getEncodedData(keys[i], values[i]))
 		require.NoError(t, err)
 	}
@@ -163,7 +163,7 @@ func TestKVReadWrite(t *testing.T) {
 	err = writer.Close(ctx)
 	require.NoError(t, err)
 
-	bufSize := rand.Intn(100) + 1
+	bufSize := rng.Intn(100) + 1
 	kvReader, err := NewKVReader(ctx, "/test", memStore, 0, bufSize)
 	require.NoError(t, err)
 	for i := range kvCnt {

@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,7 +27,6 @@ import (
 	"time"
 
 	"github.com/fsouza/fake-gcs-server/fakestorage"
-	"github.com/phayes/freeport"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
@@ -74,8 +74,10 @@ func genStorageURI(t *testing.T) (host string, port uint16, uri string) {
 	// for fake gcs server, we must use this endpoint format
 	// NOTE: must end with '/'
 	gcsEndpointFormat := "http://%s:%d/storage/v1/"
-	freePort, err := freeport.GetFreePort()
+	listener, err := net.Listen("tcp", gcsHost+":0")
 	require.NoError(t, err)
+	freePort := listener.Addr().(*net.TCPAddr).Port
+	require.NoError(t, listener.Close())
 	gcsEndpoint := fmt.Sprintf(gcsEndpointFormat, gcsHost, freePort)
 	return gcsHost, uint16(freePort),
 		fmt.Sprintf("gs://sorted/addindex?endpoint=%s&access-key=aaaaaa&secret-access-key=bbbbbb", gcsEndpoint)
