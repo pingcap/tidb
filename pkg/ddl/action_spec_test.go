@@ -17,7 +17,11 @@ package ddl
 import (
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/stretchr/testify/require"
 )
@@ -208,5 +212,295 @@ func TestActionSpecsDispatchAndEdgeCases(t *testing.T) {
 			cancelledJob := &model.Job{Type: tp, State: model.JobStateCancelled}
 			require.Falsef(t, JobNeedGC(cancelledJob), "Cancelled JobNeedGC mismatch for %s", tp)
 		}
+	}
+}
+
+type fkPolicy uint16
+
+const (
+	fkPolicyNone          fkPolicy = 0
+	fkPolicyValidateEdges fkPolicy = 1 << iota
+	fkPolicyRewriteChildren
+	fkPolicyBindParentMDL
+	fkPolicyDropIndex
+	fkPolicyDropColumn
+	fkPolicyCheckIncoming
+	fkPolicyForbidFK
+	fkPolicySubJobs
+)
+
+// Every active action declares its FK obligations. Multi-schema jobs inherit
+// child rewrites from their sub-jobs and bind parents on the individual ADD steps.
+var auditedActionFKPolicies = map[model.ActionType]fkPolicy{
+	model.ActionCreateSchema:                    fkPolicyNone,
+	model.ActionDropSchema:                      fkPolicyCheckIncoming,
+	model.ActionCreateTable:                     fkPolicyValidateEdges,
+	model.ActionDropTable:                       fkPolicyCheckIncoming,
+	model.ActionAddColumn:                       fkPolicyNone,
+	model.ActionDropColumn:                      fkPolicyDropColumn,
+	model.ActionAddIndex:                        fkPolicyNone,
+	model.ActionDropIndex:                       fkPolicyDropIndex,
+	model.ActionAddForeignKey:                   fkPolicyValidateEdges | fkPolicyBindParentMDL,
+	model.ActionDropForeignKey:                  fkPolicyNone,
+	model.ActionTruncateTable:                   fkPolicyCheckIncoming,
+	model.ActionModifyColumn:                    fkPolicyValidateEdges | fkPolicyRewriteChildren,
+	model.ActionRebaseAutoID:                    fkPolicyNone,
+	model.ActionRenameTable:                     fkPolicyRewriteChildren,
+	model.ActionSetDefaultValue:                 fkPolicyNone,
+	model.ActionShardRowID:                      fkPolicyNone,
+	model.ActionModifyTableComment:              fkPolicyNone,
+	model.ActionRenameIndex:                     fkPolicyNone,
+	model.ActionAddTablePartition:               fkPolicyNone,
+	model.ActionDropTablePartition:              fkPolicyNone,
+	model.ActionCreateView:                      fkPolicyNone,
+	model.ActionModifyTableCharsetAndCollate:    fkPolicyNone,
+	model.ActionTruncateTablePartition:          fkPolicyNone,
+	model.ActionDropView:                        fkPolicyNone,
+	model.ActionRecoverTable:                    fkPolicyValidateEdges,
+	model.ActionModifySchemaCharsetAndCollate:   fkPolicyNone,
+	model.ActionLockTable:                       fkPolicyNone,
+	model.ActionUnlockTable:                     fkPolicyNone,
+	model.ActionRepairTable:                     fkPolicyNone,
+	model.ActionSetTiFlashReplica:               fkPolicyNone,
+	model.ActionUpdateTiFlashReplicaStatus:      fkPolicyNone,
+	model.ActionAddPrimaryKey:                   fkPolicyNone,
+	model.ActionDropPrimaryKey:                  fkPolicyDropIndex,
+	model.ActionCreateSequence:                  fkPolicyNone,
+	model.ActionAlterSequence:                   fkPolicyNone,
+	model.ActionDropSequence:                    fkPolicyNone,
+	model.ActionModifyTableAutoIDCache:          fkPolicyNone,
+	model.ActionRebaseAutoRandomBase:            fkPolicyNone,
+	model.ActionAlterIndexVisibility:            fkPolicyNone,
+	model.ActionExchangeTablePartition:          fkPolicyForbidFK,
+	model.ActionAddCheckConstraint:              fkPolicyNone,
+	model.ActionDropCheckConstraint:             fkPolicyNone,
+	model.ActionAlterCheckConstraint:            fkPolicyNone,
+	model.ActionRenameTables:                    fkPolicyRewriteChildren,
+	model.ActionAlterTableAttributes:            fkPolicyNone,
+	model.ActionAlterTablePartitionAttributes:   fkPolicyNone,
+	model.ActionCreatePlacementPolicy:           fkPolicyNone,
+	model.ActionAlterPlacementPolicy:            fkPolicyNone,
+	model.ActionDropPlacementPolicy:             fkPolicyNone,
+	model.ActionAlterTablePartitionPlacement:    fkPolicyNone,
+	model.ActionModifySchemaDefaultPlacement:    fkPolicyNone,
+	model.ActionAlterTablePlacement:             fkPolicyNone,
+	model.ActionAlterCacheTable:                 fkPolicyNone,
+	model.ActionAlterNoCacheTable:               fkPolicyNone,
+	model.ActionCreateTables:                    fkPolicyValidateEdges,
+	model.ActionMultiSchemaChange:               fkPolicySubJobs,
+	model.ActionFlashbackCluster:                fkPolicyNone,
+	model.ActionRecoverSchema:                   fkPolicyNone,
+	model.ActionReorganizePartition:             fkPolicyNone,
+	model.ActionAlterTTLInfo:                    fkPolicyCheckIncoming,
+	model.ActionAlterTTLRemove:                  fkPolicyNone,
+	model.ActionCreateResourceGroup:             fkPolicyNone,
+	model.ActionAlterResourceGroup:              fkPolicyNone,
+	model.ActionDropResourceGroup:               fkPolicyNone,
+	model.ActionAlterTablePartitioning:          fkPolicyForbidFK,
+	model.ActionRemovePartitioning:              fkPolicyNone,
+	model.ActionAddColumnarIndex:                fkPolicyNone,
+	model.ActionModifyEngineAttribute:           fkPolicyNone,
+	model.ActionAlterTableMode:                  fkPolicyNone,
+	model.ActionRefreshMeta:                     fkPolicyNone,
+	model.ActionModifySchemaReadOnly:            fkPolicyNone,
+	model.ActionAlterTableAffinity:              fkPolicyNone,
+	model.ActionCreateMaskingPolicy:             fkPolicyNone,
+	model.ActionAlterMaskingPolicy:              fkPolicyNone,
+	model.ActionDropMaskingPolicy:               fkPolicyNone,
+	model.ActionAlterTableSetRegionSplitPolicy:  fkPolicyNone,
+	model.ActionCreateMaterializedViewLog:       fkPolicyNone,
+	model.ActionCreateMaterializedView:          fkPolicyNone,
+	model.ActionDropMaterializedViewLog:         fkPolicyNone,
+	model.ActionDropMaterializedView:            fkPolicyNone,
+	model.ActionAlterMaterializedViewRefresh:    fkPolicyNone,
+	model.ActionAlterMaterializedViewLogPurge:   fkPolicyNone,
+	model.ActionAlterMaterializedViewAttributes: fkPolicyNone,
+	model.ActionMViewRefreshOutOfPlaceCutover:   fkPolicyNone,
+	model.ActionCreateMaterializedViewShadow:    fkPolicyNone,
+	model.ActionDropMaterializedViewShadow:      fkPolicyNone,
+	model.ActionAlterTableAffinityPolicy:        fkPolicyNone,
+	model.ActionRecalculateStorageClassInterval: fkPolicyNone,
+}
+
+func TestActionFKPolicies(t *testing.T) {
+	for i, spec := range getActionSpecs() {
+		action := model.ActionType(i)
+		policy, declared := auditedActionFKPolicies[action]
+		require.Equalf(t, spec.runStep != nil, declared, "FK policy for %s (%d)", action, i)
+		if declared && action != model.ActionMultiSchemaChange {
+			rewrite := mayUpdateForeignKeyChildren(&model.Job{Type: action})
+			require.Equalf(t, policy&fkPolicyRewriteChildren != 0, rewrite,
+				"FK child rewrite for %s (%d)", action, i)
+		}
+	}
+	job := &model.Job{
+		Type: model.ActionMultiSchemaChange,
+		MultiSchemaInfo: &model.MultiSchemaInfo{
+			SubJobs: []*model.SubJob{{Type: model.ActionAddIndex}},
+		},
+	}
+	require.False(t, mayUpdateForeignKeyChildren(job))
+	job.MultiSchemaInfo.SubJobs = append(job.MultiSchemaInfo.SubJobs, &model.SubJob{Type: model.ActionModifyColumn})
+	require.True(t, mayUpdateForeignKeyChildren(job))
+}
+
+func TestForeignKeyStateUsesConstraintIdentity(t *testing.T) {
+	target := &model.FKInfo{Name: ast.NewCIStr("target"), State: model.StateWriteOnly}
+	other := &model.FKInfo{Name: ast.NewCIStr("other"), State: model.StatePublic}
+	tbl := &model.TableInfo{ForeignKeys: []*model.FKInfo{target, other}}
+	for _, state := range []model.SchemaState{model.StateWriteReorganization, model.StatePublic} {
+		require.NoError(t, setForeignKeyState(tbl, ast.NewCIStr("TARGET"), state))
+		require.Equal(t, state, target.State)
+		require.Equal(t, model.StatePublic, other.State)
+	}
+	require.Error(t, setForeignKeyState(tbl, ast.NewCIStr("missing"), model.StateNone))
+	require.Equal(t, model.StatePublic, target.State)
+	require.Equal(t, model.StatePublic, other.State)
+}
+
+func TestForeignKeyLifecycle(t *testing.T) {
+	defer vardef.EnableForeignKey.Store(vardef.EnableForeignKey.Load())
+	vardef.EnableForeignKey.Store(true)
+	tbl := &model.TableInfo{ID: 1, Name: ast.NewCIStr("p")}
+	ref := &model.ReferredFKInfo{ChildSchema: ast.NewCIStr("test"), ChildTable: ast.NewCIStr("missing")}
+	is := &recoverTableForeignKeyInfoSchema{
+		InfoSchema: infoschema.MockInfoSchema([]*model.TableInfo{tbl}),
+		referred:   []*model.ReferredFKInfo{ref},
+	}
+	v := newFKValidator(is, nil)
+	validate := func(action model.ActionType) error { return v.validateLifecycle("test", tbl, action) }
+	for _, action := range []model.ActionType{
+		model.ActionAlterTTLInfo,
+		model.ActionAlterTablePartitioning,
+		model.ActionExchangeTablePartition,
+	} {
+		require.NoError(t, validate(action))
+	}
+	ref.ChildTable = tbl.Name
+	require.ErrorIs(t, validate(model.ActionAlterTTLInfo), dbterror.ErrUnsupportedTTLReferencedByFK)
+	require.ErrorIs(t, validate(model.ActionAlterTablePartitioning), infoschema.ErrForeignKeyOnPartitioned)
+	require.True(t, dbterror.ErrPartitionExchangeForeignKey.Equal(validate(model.ActionExchangeTablePartition)))
+
+	vardef.EnableForeignKey.Store(false)
+	require.NoError(t, validate(model.ActionAlterTTLInfo))
+	require.NoError(t, validate(model.ActionExchangeTablePartition))
+	tbl.ForeignKeys = []*model.FKInfo{{Version: model.FKVersion1}}
+	require.NoError(t, validate(model.ActionAlterTablePartitioning))
+	is.referred = nil
+	vardef.EnableForeignKey.Store(true)
+	require.ErrorIs(t, validate(model.ActionAlterTablePartitioning), infoschema.ErrForeignKeyOnPartitioned)
+	tbl.ForeignKeys[0].Version = model.FKVersion0
+	require.NoError(t, validate(model.ActionAlterTablePartitioning))
+	require.True(t, dbterror.ErrPartitionExchangeForeignKey.Equal(validate(model.ActionExchangeTablePartition)))
+}
+
+func TestValidateTableTransitionGuard(t *testing.T) {
+	defer vardef.EnableForeignKey.Store(vardef.EnableForeignKey.Load())
+	vardef.EnableForeignKey.Store(true)
+	name := ast.NewCIStr
+	col := &model.ColumnInfo{ID: 1, Name: name("a"), State: model.StatePublic}
+	col.SetType(mysql.TypeVarchar)
+	col.SetFlen(10)
+	parent := &model.TableInfo{
+		ID: 1, Name: name("p"), State: model.StatePublic, Columns: []*model.ColumnInfo{col},
+		Indices: []*model.IndexInfo{{
+			ID: 1, Name: name("idx"), State: model.StatePublic,
+			Columns: []*model.IndexColumn{{Name: col.Name, Length: -1}},
+		}},
+	}
+	child := parent.Clone()
+	child.ID, child.Name = 2, name("c")
+	child.ForeignKeys = []*model.FKInfo{{
+		Name: name("fk"), Version: model.FKVersion1, State: model.StatePublic,
+		Cols: []ast.CIStr{col.Name}, RefCols: []ast.CIStr{col.Name},
+		RefSchema: name("test"), RefTable: parent.Name, OnDelete: int(ast.ReferOptionSetNull),
+	}}
+	is := &recoverTableForeignKeyInfoSchema{
+		InfoSchema: infoschema.MockInfoSchema([]*model.TableInfo{parent, child}),
+	}
+	ref := &model.ReferredFKInfo{
+		ChildSchema: name("test"), ChildTable: child.Name, ChildFKName: name("fk"), Cols: []ast.CIStr{col.Name},
+	}
+	check := func(old, next *model.TableInfo, want error) {
+		t.Helper()
+		is.referred = nil
+		if old.ID == parent.ID {
+			is.referred = []*model.ReferredFKInfo{ref}
+		}
+		job := &model.Job{State: model.JobStateRunning}
+		err := newFKValidator(is, job).validateTableTransition("test", old, next)
+		if want == nil {
+			require.NoError(t, err)
+			require.Equal(t, model.JobStateRunning, job.State)
+		} else {
+			require.ErrorIs(t, err, want)
+			require.Equal(t, model.JobStateCancelled, job.State)
+		}
+	}
+	next := parent.Clone()
+	next.TTLInfo = &model.TTLInfo{}
+	check(parent, next, dbterror.ErrUnsupportedTTLReferencedByFK)
+	next = child.Clone()
+	next.Columns[0].AddFlag(mysql.NotNullFlag)
+	check(child, next, infoschema.ErrForeignKeyColumnNotNull)
+	for _, old := range []*model.TableInfo{parent, child} {
+		next = old.Clone()
+		next.Comment = "unchanged FK"
+		check(old, next, nil)
+		next.Partition = &model.PartitionInfo{Enable: true}
+		check(old, next, infoschema.ErrForeignKeyOnPartitioned)
+		job := &model.Job{State: model.JobStateRollingback}
+		require.NoError(t, newFKValidator(is, job).validateTableTransition("test", old, next))
+
+		next = old.Clone()
+		next.Columns[0].State = model.StateWriteOnly
+		if old == parent {
+			check(old, next, dbterror.ErrFkColumnCannotDropChild)
+		} else {
+			check(old, next, dbterror.ErrFkColumnCannotDrop)
+		}
+		next = old.Clone()
+		next.Indices = nil
+		check(old, next, dbterror.ErrDropIndexNeededInForeignKey)
+		next = old.Clone()
+		next.Columns[0].SetFlen(20)
+		check(old, next, nil)
+		renamed := name("b")
+		next.Columns[0].Name = renamed
+		next.Indices[0].Columns[0].Name = renamed
+		if old == child {
+			next.ForeignKeys[0].Cols = []ast.CIStr{renamed}
+		}
+		check(old, next, nil)
+		next.Indices[0].ID = 2
+		check(old, next, nil)
+		next.Indices[0].State = model.StateWriteOnly
+		check(old, next, dbterror.ErrDropIndexNeededInForeignKey)
+		next.Indices[0].State = model.StatePublic
+		for _, change := range []func(*model.ColumnInfo){
+			func(c *model.ColumnInfo) { c.SetType(mysql.TypeLong) },
+			func(c *model.ColumnInfo) { c.SetCharset("latin1") },
+			func(c *model.ColumnInfo) { c.SetCollate("latin1_bin") },
+		} {
+			bad := next.Clone()
+			change(bad.Columns[0])
+			check(old, bad, dbterror.ErrFKIncompatibleColumns)
+		}
+
+		// Row reorg swaps public and changing columns, reversing the dependency.
+		before := old.Clone()
+		changing := col.Clone()
+		changing.ID, changing.Offset = 2, 1
+		changing.Name, changing.State = name("changing"), model.StateWriteReorganization
+		changing.ChangeStateInfo = &model.ChangeStateInfo{DependencyColumnOffset: 0}
+		before.Columns = append(before.Columns, changing)
+		next.Columns[0].ID = 2
+		removing := col.Clone()
+		removing.Name, removing.State, removing.Offset = name("removing"), model.StateWriteOnly, 1
+		removing.ChangeStateInfo = &model.ChangeStateInfo{DependencyColumnOffset: 0}
+		next.Columns = append(next.Columns, removing)
+		check(before, next, nil)
+		next.Columns[0].SetType(mysql.TypeLong)
+		check(before, next, dbterror.ErrFKIncompatibleColumns)
 	}
 }

@@ -1,0 +1,166 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package ddl
+
+import (
+	"maps"
+	"slices"
+
+	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+)
+
+// fkMutator resolves old names against the graph but edits only transaction-local metadata.
+// Renamed tables are registered under their first name at their final storage location.
+type fkMutator struct {
+	fkGraph
+	ctx    *jobContext
+	job    *model.Job
+	loaded map[fkTable]schemaIDAndTableInfo
+	dirty  map[int64]schemaIDAndTableInfo
+}
+
+func newFKMutator(ctx *jobContext, job *model.Job) *fkMutator {
+	return &fkMutator{
+		fkGraph: fkGraph{ctx.infoCache.GetLatest()},
+		ctx:     ctx,
+		job:     job,
+		loaded:  make(map[fkTable]schemaIDAndTableInfo),
+		dirty:   make(map[int64]schemaIDAndTableInfo),
+	}
+}
+
+func (m *fkMutator) child(ref *model.ReferredFKInfo) (schemaIDAndTableInfo, error) {
+	k := fkTable{ref.ChildSchema.L, ref.ChildTable.L}
+	if info, ok := m.loaded[k]; ok {
+		return info, nil
+	}
+	db, ok := m.is.SchemaByName(ref.ChildSchema)
+	if !ok {
+		return schemaIDAndTableInfo{}, infoschema.ErrDatabaseNotExists.GenWithStackByArgs(ref.ChildSchema)
+	}
+	child, err := m.is.TableInfoByName(ref.ChildSchema, ref.ChildTable)
+	if err != nil {
+		return schemaIDAndTableInfo{}, err
+	}
+	t, err := getTableInfo(m.ctx.metaMut, child.ID, db.ID)
+	if err != nil {
+		return schemaIDAndTableInfo{}, err
+	}
+	info := schemaIDAndTableInfo{schemaID: db.ID, tblInfo: t}
+	m.loaded[k] = info
+	return info, nil
+}
+
+func (m *fkMutator) rewrite(parent fkTable, edit func(*model.FKInfo) bool) error {
+	for _, ref := range m.incomingRefs(parent.schema, parent.table) {
+		info, err := m.child(ref)
+		if infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		fk := model.FindFKInfoByName(info.tblInfo.ForeignKeys, ref.ChildFKName.L)
+		// Rewrite every constraint, but check and persist each child only once.
+		if fk == nil || !edit(fk) {
+			continue
+		}
+		if _, ok := m.dirty[info.tblInfo.ID]; ok {
+			continue
+		}
+		if m.job.CheckSchemaReadOnly {
+			db, err := m.ctx.metaMut.GetDatabase(info.schemaID)
+			if err != nil {
+				return err
+			}
+			if db != nil && db.ReadOnly {
+				m.job.State = model.JobStateCancelled
+				return infoschema.ErrSchemaInReadOnlyMode.GenWithStackByArgs(db.Name.O)
+			}
+		}
+		m.dirty[info.tblInfo.ID] = info
+	}
+	return nil
+}
+
+func (m *fkMutator) dirtyTables() []schemaIDAndTableInfo {
+	return slices.Collect(maps.Values(m.dirty))
+}
+
+func (m *fkMutator) rewriteAfterRename() error {
+	if !vardef.EnableForeignKey.Load() {
+		return nil
+	}
+	// Child lookups may populate loaded too. Only the original entries are parents.
+	for old, info := range maps.Clone(m.loaded) {
+		db, ok := m.is.SchemaByID(info.schemaID)
+		if !ok {
+			return infoschema.ErrDatabaseNotExists.GenWithStackByArgs(info.schemaID)
+		}
+		if !m.renameChangesReference(old, info.tblInfo.ID, db.Name, info.tblInfo.Name) {
+			continue
+		}
+		err := m.rewrite(old, func(fk *model.FKInfo) bool {
+			fk.RefSchema = db.Name
+			fk.RefTable = info.tblInfo.Name
+			return true
+		})
+		if err != nil {
+			return err
+		}
+	}
+	for _, info := range m.dirty {
+		if err := updateTable(m.ctx.metaMut, info.schemaID, info.tblInfo, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *fkMutator) rewriteAfterColumnRename(
+	t *model.TableInfo, old, newName ast.CIStr,
+) ([]schemaIDAndTableInfo, error) {
+	if old.L == newName.L {
+		return nil, nil
+	}
+	for _, fk := range t.ForeignKeys {
+		for i, c := range fk.Cols {
+			if c.L == old.L {
+				fk.Cols[i] = newName
+			}
+		}
+	}
+	if !vardef.EnableForeignKey.Load() {
+		return nil, nil
+	}
+	parent := fkTable{m.job.SchemaName, t.Name.L}
+	m.loaded[parent] = schemaIDAndTableInfo{schemaID: m.job.SchemaID, tblInfo: t}
+	err := m.rewrite(parent, func(fk *model.FKInfo) bool {
+		changed := false
+		for i, c := range fk.RefCols {
+			if c.L == old.L {
+				fk.RefCols[i] = newName
+				changed = true
+			}
+		}
+		return changed
+	})
+	// The caller writes the modified table and all dirty children with one schema diff.
+	delete(m.dirty, t.ID)
+	return m.dirtyTables(), err
+}

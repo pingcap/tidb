@@ -440,7 +440,13 @@ func (w *worker) onDropSchema(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 		return ver, errors.Trace(err)
 	}
 	if dbInfo.State == model.StatePublic {
-		err = checkDatabaseHasForeignKeyReferredInOwner(jobCtx, job)
+		args, err := model.GetDropSchemaArgs(job)
+		if err != nil {
+			job.State = model.JobStateCancelled
+			return ver, err
+		}
+		v := newFKValidator(jobCtx.infoCache.GetLatest(), job)
+		err = v.validateDropDatabase(jobCtx.stepCtx, dbInfo.Name, args.FKCheck)
 		if err != nil {
 			return ver, errors.Trace(err)
 		}

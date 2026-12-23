@@ -2586,7 +2586,12 @@ func checkDropIndex(sctx sessionctx.Context, infoCache *infoschema.InfoCache, t 
 		// The atomic commit batch applies earlier DROP FOREIGN KEY clauses.
 		// Check the supporting index when its drop starts, skipping cancellation.
 		if job.MultiSchemaInfo == nil || job.IsRollingback() || (!job.MultiSchemaInfo.Revertible && !job.IsCancelling()) {
-			if err := checkIndexNeededInForeignKeyInOwner(infoCache, job, job.SchemaName, tblInfo, indexInfo); err != nil {
+			v := newFKValidator(infoCache.GetLatest(), job)
+			req := fkIndexReq{
+				publicOnly:      true,
+				allowWriteReorg: job.MultiSchemaInfo != nil && !job.IsRollingback(),
+			}
+			if err := v.validateDropIndex(job.SchemaName, tblInfo, indexInfo, nil, req); err != nil {
 				return nil, nil, false, errors.Trace(err)
 			}
 		}

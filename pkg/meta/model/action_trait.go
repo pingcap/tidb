@@ -97,7 +97,7 @@ func rollbackCreateMaterializedView(job *Job) bool {
 var actionTraits = [256]actionTrait{
 	ActionCreateSchema:                          activeActionTrait(reorgNever, rollbackAlways),
 	ActionDropSchema:                            activeActionTrait(reorgNever, rollbackAtStatePublic),
-	ActionCreateTable:                           activeActionTrait(reorgNever, rollbackAlways),
+	ActionCreateTable:                           activeActionTrait(reorgNever, rollbackAtStateNone),
 	ActionDropTable:                             activeActionTrait(reorgNever, rollbackAtStatePublic),
 	ActionAddColumn:                             activeActionTrait(reorgNever, rollbackAlways),
 	ActionDropColumn:                            activeActionTrait(reorgNever, rollbackAtStatePublic),

@@ -396,6 +396,7 @@ func updateSchemaVersion(jobCtx *jobContext, job *model.Job, multiInfos ...schem
 		return 0, err
 	}
 	SetSchemaDiffForMultiInfos(diff, multiInfos...)
+	SetSchemaDiffForMultiInfos(diff, jobCtx.fkParents...)
 	err = jobCtx.metaMut.SetSchemaDiff(diff)
 	return schemaVersion, errors.Trace(err)
 }

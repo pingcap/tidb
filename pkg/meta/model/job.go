@@ -1046,6 +1046,7 @@ func (sub *SubJob) ToProxyJob(parentJob *Job, seq int) Job {
 	}
 	return Job{
 		Version:             parentJob.Version,
+		CheckSchemaReadOnly: parentJob.CheckSchemaReadOnly,
 		ID:                  parentJob.ID,
 		Type:                sub.Type,
 		SchemaID:            parentJob.SchemaID,

@@ -168,8 +168,9 @@ func checkTTLInfoValid(schema ast.CIStr, tblInfo *model.TableInfo, foreignKeyChe
 
 	if foreignKeyCheckIs != nil {
 		// checks even when the foreign key check is not enabled, to keep safe
-		if referredFK := checkTableHasForeignKeyReferred(foreignKeyCheckIs, schema.L, tblInfo.Name.L, nil, true); referredFK != nil {
-			return dbterror.ErrUnsupportedTTLReferencedByFK
+		v := newFKValidator(foreignKeyCheckIs, nil)
+		if err := v.validateLifecycle(schema.L, tblInfo, model.ActionAlterTTLInfo); err != nil {
+			return err
 		}
 	}
 

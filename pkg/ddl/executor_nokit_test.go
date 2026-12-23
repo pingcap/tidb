@@ -155,7 +155,7 @@ func TestCheckRecoverTableForeignKeys(t *testing.T) {
 			if tc.change != nil {
 				tc.change(info, reader, is)
 			}
-			err := checkRecoverTableForeignKeys(is, "test", info, reader)
+			err := newFKValidator(is, nil).validateRecovery("test", info, reader)
 			if tc.wantError == nil {
 				require.NoError(t, err)
 			} else {

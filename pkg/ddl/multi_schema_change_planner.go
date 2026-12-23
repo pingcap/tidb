@@ -909,7 +909,9 @@ func (p *multiSchemaPlanner) validate(info *model.MultiSchemaInfo, is infoschema
 		if p.objects[mscObjKey{mscObjIndex, idx.ID}].dropped {
 			drop := idx.Clone()
 			p.projectIndexColumns(drop)
-			if err := checkIndexNeededInForeignKey(is, schema.L, t, drop, p); err != nil {
+			v := newFKValidator(is, nil)
+			req := fkIndexReq{publicOnly: true}
+			if err := v.validateDropIndex(schema.L, t, drop, p.projectForeignKeyColumns, req); err != nil {
 				return err
 			}
 		}
