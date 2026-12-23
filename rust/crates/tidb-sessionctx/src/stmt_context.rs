@@ -2656,6 +2656,33 @@ pub struct StmtVars {
     /// `ResetContextOfStmt`, pushed down as
     /// `FlagEnableTiKVShortCircuitExpression`.
     enable_tikv_short_circuit_expression: bool,
+    /// Go `table.getIncrementAndOffset`'s inputs: `@@auto_increment_increment`
+    /// and `@@auto_increment_offset`, which put the allocated ids on an
+    /// arithmetic progression. See [`StmtContext::auto_increment_step`].
+    auto_increment_step: (u64, u64),
+    /// Go `SessionVars.ForeignKeyChecks` (`@@foreign_key_checks`, ON by
+    /// default): whether referential integrity is enforced at all. A context
+    /// with no session behind it enforces, as a stock session does.
+    foreign_key_checks: bool,
+    /// Go `SessionVars.LockUnchangedKeys` (`@@tidb_lock_unchanged_keys`):
+    /// an unchanged row's unique keys are locked too.
+    lock_unchanged_keys: bool,
+    /// Go `SessionVars.ConstraintCheckInPlace` (`@@tidb_constraint_check_in_place`).
+    /// `optimizeDupKeyCheckForNormalInsert` (`pkg/executor/insert.go:331-337`)
+    /// combines this with the transaction mode to select lazy checking.
+    constraint_check_in_place: bool,
+    /// Go `SessionVars.EnableMutationChecker` (`@@tidb_enable_mutation_checker`).
+    enable_mutation_checker: bool,
+    /// Go `SessionVars.AllowRemoveAutoInc` (`@@tidb_allow_remove_auto_inc`,
+    /// OFF by default), read by `ALTER TABLE ... MODIFY COLUMN`.
+    allow_remove_auto_inc: bool,
+    /// Go `SessionVars.PlacementMode == PlacementModeIgnore`
+    /// (`@@tidb_placement_mode = 'IGNORE'`): placement options and placement
+    /// DDL are dropped with a note.
+    placement_mode_ignore: bool,
+    /// Go `SessionVars.EnableMPPSharedCTEExecution`
+    /// (`tidb_opt_enable_mpp_shared_cte_execution`).
+    enable_mpp_shared_cte_execution: bool,
     /// The scanner's client and connection encodings (Go `GetParseParams`)
     /// for a re-parse of the CLIENT's statement text, which arrives in the
     /// client's character set. The default (utf8mb4) is right for text this
@@ -2903,18 +2930,10 @@ pub struct StmtContextData {
     /// The statement's for-update store while [`Self::txn_store`] is its
     /// read-timestamp view ([`StmtContext::statement_read_view`]).
     for_update_store: Option<Arc<dyn tidb_kv::storage::TableStorage>>,
-    /// Go `table.getIncrementAndOffset`'s inputs: `@@auto_increment_increment`
-    /// and `@@auto_increment_offset`, which put the allocated ids on an
-    /// arithmetic progression. See [`StmtContext::auto_increment_step`].
-    auto_increment_step: (u64, u64),
     /// Go `!SessionVars.InRestrictedSQL && SessionVars.PrimaryKeyRequired`
     /// (`@@sql_require_primary_key`), which `NewMetaBuildContextWithSctx`
     /// hands to DDL as `WithPrimaryKeyRequired`.
     primary_key_required: bool,
-    /// Go `SessionVars.ForeignKeyChecks` (`@@foreign_key_checks`, ON by
-    /// default): whether referential integrity is enforced at all. A context
-    /// with no session behind it enforces, as a stock session does.
-    foreign_key_checks: bool,
     /// Go's process-wide `vardef.EnableCheckConstraint`, updated by the
     /// GLOBAL-only `@@tidb_enable_check_constraint` variable. DDL builders
     /// read this value when deciding whether CHECK declarations are discarded
@@ -2923,13 +2942,6 @@ pub struct StmtContextData {
     /// Go master `SessionVars.EnableMView` (`tidb_mview_enable`), which the
     /// materialized view DDL checks.
     enable_mview: bool,
-    /// Go `SessionVars.PlacementMode == PlacementModeIgnore`
-    /// (`@@tidb_placement_mode = 'IGNORE'`): placement options and placement
-    /// DDL are dropped with a note.
-    placement_mode_ignore: bool,
-    /// Go `SessionVars.LockUnchangedKeys` (`@@tidb_lock_unchanged_keys`):
-    /// an unchanged row's unique keys are locked too.
-    lock_unchanged_keys: bool,
     /// Go `StmtCtx.RCCheckTS`: this read-only statement of a pessimistic
     /// READ-COMMITTED transaction reads at the transaction's latest
     /// timestamp and fails with a write conflict on newer data.
@@ -2974,16 +2986,7 @@ pub struct StmtContextData {
     optimistic_transaction: bool,
     /// Go DupKeyCheckInPrewrite for an explicit, unrestricted user transaction.
     pessimistic_check_in_prewrite: bool,
-    /// Go `SessionVars.EnableMutationChecker` (`@@tidb_enable_mutation_checker`).
-    enable_mutation_checker: bool,
-    /// Go `SessionVars.ConstraintCheckInPlace` (`@@tidb_constraint_check_in_place`).
-    /// `optimizeDupKeyCheckForNormalInsert` (`pkg/executor/insert.go:331-337`)
-    /// combines this with the transaction mode to select lazy checking.
-    constraint_check_in_place: bool,
 
-    /// Go `SessionVars.AllowRemoveAutoInc` (`@@tidb_allow_remove_auto_inc`,
-    /// OFF by default), read by `ALTER TABLE ... MODIFY COLUMN`.
-    allow_remove_auto_inc: bool,
     /// Go `metabuild.WithClusteredIndexDefMode`: the session's
     /// `@@tidb_enable_clustered_index`, which decides whether CREATE TABLE
     /// clusters a primary key declared without CLUSTERED / NONCLUSTERED.
@@ -3101,9 +3104,6 @@ pub struct StmtContextData {
     stats_load_sync_wait_ms: u64,
     /// Go `vardef.StatsLoadPseudoTimeout`.
     stats_load_pseudo_timeout: bool,
-    /// Go `SessionVars.EnableMPPSharedCTEExecution`
-    /// (`tidb_opt_enable_mpp_shared_cte_execution`).
-    enable_mpp_shared_cte_execution: bool,
     /// The statement skipped Go's preprocessor, so no CTE counted a consumer
     /// (the Index Advisor optimizes parsed statements directly).
     skip_cte_consumer_counts: bool,
@@ -3544,13 +3544,6 @@ context_configuration! {
         self
     }
 
-    /// Sets `@@tidb_opt_enable_mpp_shared_cte_execution` for this statement.
-    #[must_use]
-    pub fn with_enable_mpp_shared_cte_execution(mut self, enable: bool) -> Self {
-        self.enable_mpp_shared_cte_execution = enable;
-        self
-    }
-
     /// Plans without Go's preprocessor pass, which is what counts each CTE's
     /// consumers: every CTE keeps consumer count 0 and is not inlined by
     /// default (the Index Advisor plans this way).
@@ -3918,13 +3911,6 @@ context_configuration! {
         self
     }
 
-    /// Sets `@@foreign_key_checks` for this statement.
-    #[must_use]
-    pub fn with_foreign_key_checks(mut self, foreign_key_checks: bool) -> Self {
-        self.foreign_key_checks = foreign_key_checks;
-        self
-    }
-
     /// Attaches Go's query-scoped per-store coprocessor limiter to this
     /// statement. All remote scans cloned from the context share this Arc.
     #[must_use]
@@ -3965,13 +3951,6 @@ context_configuration! {
         self
     }
 
-    /// Sets `@@tidb_placement_mode = 'IGNORE'` for this statement.
-    #[must_use]
-    pub fn with_placement_mode_ignore(mut self, ignore: bool) -> Self {
-        self.placement_mode_ignore = ignore;
-        self
-    }
-
     /// Sets the row encoding writes use (Go `GetRowEncodingConfig`).
     #[must_use]
     pub fn with_row_encoding_config(mut self, config: tidb_tblctx::RowEncodingConfig) -> Self {
@@ -4009,13 +3988,6 @@ context_configuration! {
     ) -> Self {
         self.tiflash_fine_grained_shuffle = session;
         keep_or_set(&mut self.tiflash_cluster_info, cluster);
-        self
-    }
-
-    /// Sets `@@tidb_lock_unchanged_keys` for this statement.
-    #[must_use]
-    pub fn with_lock_unchanged_keys(mut self, lock: bool) -> Self {
-        self.lock_unchanged_keys = lock;
         self
     }
 
@@ -4062,20 +4034,6 @@ context_configuration! {
         self
     }
 
-    /// Sets `@@tidb_enable_mutation_checker` for this statement.
-    #[must_use]
-    pub fn with_enable_mutation_checker(mut self, enabled: bool) -> Self {
-        self.enable_mutation_checker = enabled;
-        self
-    }
-
-    /// Sets `@@tidb_constraint_check_in_place` for this statement.
-    #[must_use]
-    pub fn with_constraint_check_in_place(mut self, enabled: bool) -> Self {
-        self.constraint_check_in_place = enabled;
-        self
-    }
-
     /// Sets `@@tidb_enable_clustered_index` for this statement.
     #[must_use]
     pub fn with_clustered_index_def_mode(
@@ -4092,13 +4050,6 @@ context_configuration! {
     pub fn with_shard_row_id_defaults(mut self, shard_row_id_bits: u64, pre_split_regions: u64) -> Self {
         self.shard_row_id_bits = shard_row_id_bits;
         self.pre_split_regions = pre_split_regions;
-        self
-    }
-
-    /// Sets `@@tidb_allow_remove_auto_inc` for this statement.
-    #[must_use]
-    pub fn with_allow_remove_auto_inc(mut self, allow_remove_auto_inc: bool) -> Self {
-        self.allow_remove_auto_inc = allow_remove_auto_inc;
         self
     }
 
@@ -4290,6 +4241,9 @@ context_configuration! {
         self
     }
 
+}
+
+stmt_vars_configuration! {
     /// Declares `@@auto_increment_increment` and `@@auto_increment_offset`.
     #[must_use]
     pub fn with_auto_increment_step(mut self, increment: u64, offset: u64) -> Self {
@@ -4297,9 +4251,55 @@ context_configuration! {
         self
     }
 
-}
+    /// Sets `@@foreign_key_checks` for this statement.
+    #[must_use]
+    pub fn with_foreign_key_checks(mut self, foreign_key_checks: bool) -> Self {
+        self.foreign_key_checks = foreign_key_checks;
+        self
+    }
 
-stmt_vars_configuration! {
+    /// Sets `@@tidb_lock_unchanged_keys` for this statement.
+    #[must_use]
+    pub fn with_lock_unchanged_keys(mut self, lock: bool) -> Self {
+        self.lock_unchanged_keys = lock;
+        self
+    }
+
+    /// Sets `@@tidb_constraint_check_in_place` for this statement.
+    #[must_use]
+    pub fn with_constraint_check_in_place(mut self, enabled: bool) -> Self {
+        self.constraint_check_in_place = enabled;
+        self
+    }
+
+    /// Sets `@@tidb_enable_mutation_checker` for this statement.
+    #[must_use]
+    pub fn with_enable_mutation_checker(mut self, enabled: bool) -> Self {
+        self.enable_mutation_checker = enabled;
+        self
+    }
+
+    /// Sets `@@tidb_allow_remove_auto_inc` for this statement.
+    #[must_use]
+    pub fn with_allow_remove_auto_inc(mut self, allow_remove_auto_inc: bool) -> Self {
+        self.allow_remove_auto_inc = allow_remove_auto_inc;
+        self
+    }
+
+    /// Sets `@@tidb_placement_mode = 'IGNORE'` for this statement.
+    #[must_use]
+    pub fn with_placement_mode_ignore(mut self, ignore: bool) -> Self {
+        self.placement_mode_ignore = ignore;
+        self
+    }
+
+    /// Sets `@@tidb_opt_enable_mpp_shared_cte_execution` for this statement.
+    #[must_use]
+    pub fn with_enable_mpp_shared_cte_execution(mut self, enable: bool) -> Self {
+        self.enable_mpp_shared_cte_execution = enable;
+        self
+    }
+
 
     /// Captures Go's session InitChunkSize/MaxChunkSize for executor construction.
     #[must_use]
@@ -5079,13 +5079,9 @@ statement_context_fields! {
             txn_cached_tables: session.txn_cached_tables,
             txn_store: session.txn_store,
             for_update_store: None,
-            auto_increment_step: (1, 1),
             primary_key_required: false,
-            foreign_key_checks: true,
             enable_check_constraint: false,
             enable_mview: false,
-            placement_mode_ignore: false,
-            lock_unchanged_keys: tidb_vardef::defaults::DEF_TIDB_LOCK_UNCHANGED_KEYS,
             rc_check_ts: false,
             txn_plan_advisor: None,
             tiflash_fine_grained_shuffle: TiFlashFineGrainedShuffleSession::default(),
@@ -5098,9 +5094,6 @@ statement_context_fields! {
             // Go `vardef.DefTiDBRedactLog`.
             optimistic_transaction: false,
             pessimistic_check_in_prewrite: false,
-            enable_mutation_checker: false,
-            constraint_check_in_place: false,
-            allow_remove_auto_inc: false,
             clustered_index_def_mode: tidb_vardef::modes::ClusteredIndexDefMode(
                 tidb_vardef::defaults::DEF_TIDB_ENABLE_CLUSTERED_INDEX,
             ),
@@ -5141,7 +5134,6 @@ statement_context_fields! {
             ddl_reorg_vars: None,
             stats_load_sync_wait_ms: tidb_vardef::defaults::DEF_TIDB_STATS_LOAD_SYNC_WAIT as u64,
             stats_load_pseudo_timeout: tidb_vardef::defaults::DEF_TIDB_STATS_LOAD_PSEUDO_TIMEOUT,
-            enable_mpp_shared_cte_execution: false,
             skip_cte_consumer_counts: false,
             enable_correlate_subquery: false,
             allow_in_subq_to_join_and_agg: true,
@@ -5953,7 +5945,7 @@ impl StmtContext {
 
     /// Returns `@@tidb_opt_enable_mpp_shared_cte_execution`.
     pub fn enable_mpp_shared_cte_execution(&self) -> bool {
-        self.enable_mpp_shared_cte_execution
+        self.vars.enable_mpp_shared_cte_execution
     }
 
     /// Whether the statement is planned without the preprocessor's CTE
@@ -7451,7 +7443,7 @@ impl StmtContext {
     /// Whether this statement enforces referential integrity.
     #[must_use]
     pub fn foreign_key_checks(&self) -> bool {
-        self.foreign_key_checks
+        self.vars.foreign_key_checks
     }
 
     /// Returns the query-scoped per-store coprocessor limiter, if enabled.
@@ -7475,7 +7467,7 @@ impl StmtContext {
     /// Go `SessionVars.PlacementMode == PlacementModeIgnore`.
     #[must_use]
     pub fn placement_mode_ignore(&self) -> bool {
-        self.placement_mode_ignore
+        self.vars.placement_mode_ignore
     }
 
     /// Go `StmtCtx.WeakConsistency`.
@@ -7556,7 +7548,7 @@ impl StmtContext {
     /// Go `SessionVars.LockUnchangedKeys`.
     #[must_use]
     pub fn lock_unchanged_keys(&self) -> bool {
-        self.lock_unchanged_keys
+        self.vars.lock_unchanged_keys
     }
 
     /// Whether this statement's INSERT defers duplicate detection to the
@@ -7617,7 +7609,7 @@ impl StmtContext {
     /// Whether Go's normal INSERT duplicate check is eager for this statement.
     #[must_use]
     pub fn constraint_check_in_place(&self) -> bool {
-        self.constraint_check_in_place
+        self.vars.constraint_check_in_place
     }
 
     /// Whether an actual lazy absence check should be deferred to prewrite.
@@ -7633,7 +7625,7 @@ impl StmtContext {
     /// the column into an ordinary one.
     #[must_use]
     pub fn allow_remove_auto_inc(&self) -> bool {
-        self.allow_remove_auto_inc
+        self.vars.allow_remove_auto_inc
     }
 
     /// Go `metabuild.Context.GetShardRowIDBits`.
@@ -8705,7 +8697,7 @@ impl StmtContext {
     /// reading the session's state sees.
     #[must_use]
     pub fn auto_increment_step(&self) -> (u64, u64) {
-        self.auto_increment_step
+        self.vars.auto_increment_step
     }
 
     /// The warnings evaluation recorded, in the order they were raised,
@@ -9088,7 +9080,7 @@ impl tidb_tblctx::MutateContext for StmtContext {
     }
 
     fn enable_mutation_checker(&self) -> bool {
-        self.enable_mutation_checker
+        self.vars.enable_mutation_checker
     }
 
     fn optimistic_transaction(&self) -> bool {
@@ -10542,6 +10534,14 @@ fn statement_default_vars() -> Arc<StmtVars> {
 
 fn build_statement_default_vars() -> Arc<StmtVars> {
         Arc::new(StmtVars {
+            auto_increment_step: (1, 1),
+            foreign_key_checks: true,
+            lock_unchanged_keys: tidb_vardef::defaults::DEF_TIDB_LOCK_UNCHANGED_KEYS,
+            constraint_check_in_place: false,
+            enable_mutation_checker: false,
+            allow_remove_auto_inc: false,
+            placement_mode_ignore: false,
+            enable_mpp_shared_cte_execution: false,
             sysdate_is_now: false,
             coprocessor_read_policy: Default::default(),
             dist_sql_scan_concurrency: DEFAULT_DIST_SQL_SCAN_CONCURRENCY,

@@ -1690,6 +1690,14 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .with_enabled_rate_limit_action(snapshot.rate_limit_action)
                 .with_dist_sql_scan_concurrency(snapshot.extra.dist_sql_scan_concurrency)
                 .with_store_batch_size(snapshot.extra.store_batch_size)
+                .with_auto_increment_step(snapshot.extra.auto_increment_step.0, snapshot.extra.auto_increment_step.1)
+                .with_foreign_key_checks(snapshot.extra.foreign_key_checks)
+                .with_lock_unchanged_keys(snapshot.extra.lock_unchanged_keys)
+                .with_constraint_check_in_place(snapshot.constraint_check_in_place)
+                .with_enable_mutation_checker(snapshot.extra.enable_mutation_checker)
+                .with_allow_remove_auto_inc(snapshot.extra.allow_remove_auto_inc)
+                .with_placement_mode_ignore(snapshot.extra.placement_mode_ignore)
+                .with_enable_mpp_shared_cte_execution(snapshot.enable_mpp_shared_cte_execution)
                 .with_allow_derive_topn(snapshot.allow_derive_topn);
         snapshot.stmt_vars = Arc::new(vars);
         let snapshot = Arc::new(snapshot);
@@ -2024,7 +2032,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         let in_transaction = self.in_transaction();
         let in_multi_statement_txn = !self.is_autocommit() || in_transaction;
         let txn_mode_is_pessimistic = self.statement_txn_mode().is_pessimistic();
-        let (increment, offset) = snapshot.extra.auto_increment_step;
         let context = base
             .configure(|ctx| {
                 if !is_dml {
@@ -2072,7 +2079,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_table_delta(Arc::clone(self.transaction_table_delta_ref()))
                     .with_rc_check_ts(self.stmt_rc_check_ts())
                     .with_txn_plan_advisor(self.txn_plan_advisor())
-                    .with_lock_unchanged_keys(snapshot.extra.lock_unchanged_keys)
                     // The optimizer.
                     .refresh_pushdown_blacklists(self.pushdown_blacklists())
                     .with_optimizer_cost_env(optimizer_cost_env)
@@ -2083,7 +2089,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_index_merge(index_merge)
                     .with_no_index_merge_hint(self.stmt_hints_ref().no_index_merge_hint)
                     .with_index_lookup_push_down_session(index_lookup_push_down_session)
-                    .with_enable_mpp_shared_cte_execution(snapshot.enable_mpp_shared_cte_execution)
                     .with_allow_in_subq_to_join_and_agg(allow_in_subq_to_join_and_agg)
                     .with_tiflash_fine_grained_shuffle(
                         snapshot.extra.tiflash_fine_grained_shuffle_session,
@@ -2101,12 +2106,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_weak_consistency(self.stmt_weak_consistency())
                     .with_query_cop_store_limit(vars.query_cop_store_limit() as isize)
                     // Its writes.
-                    .with_auto_increment_step(increment, offset)
-                    .with_foreign_key_checks(snapshot.extra.foreign_key_checks)
                     .with_enable_check_constraint(self.enable_check_constraint())
                     .with_row_encoding_config(row_encoding_config_from(vars, snapshot))
-                    .with_constraint_check_in_place(snapshot.constraint_check_in_place)
-                    .with_enable_mutation_checker(snapshot.extra.enable_mutation_checker)
                     .with_pessimistic_check_in_prewrite(
                         in_transaction
                             && from_client
@@ -2121,9 +2122,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     // so the Rust context must carry that mode before `Txn()` is opened.
                     .with_pessimistic_lazy_dup_check(txn_mode_is_pessimistic && from_client)
                     // Its DDL.
-                    .with_allow_remove_auto_inc(snapshot.extra.allow_remove_auto_inc)
                     .with_enable_mview(vars.enable_mview())
-                    .with_placement_mode_ignore(snapshot.extra.placement_mode_ignore)
                     .with_ddl_job_context(
                         snapshot.ddl_cdc_write_source,
                         snapshot.ddl_reorg_priority,
