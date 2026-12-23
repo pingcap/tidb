@@ -255,7 +255,7 @@ field (as `WakeUpModeForceLock` does today).
   several rows are locked in one call before the transaction has a primary: the
   first index key becomes the primary and the other keys of the call refer to it
   before the row key of the same row is known to be skipped. While the transaction
-  has no primary (client-go reports this), the caller therefore locks one row at a
+  has no primary, the caller therefore locks one row at a
   time, the index key and the row key of that row in one call. If one of the two
   is skipped, the other is rolled back; it is the only lock of the transaction, so
   the primary selection is reverted and the next row is tried. Once a row is
@@ -264,6 +264,12 @@ field (as `WakeUpModeForceLock` does today).
   primary. The cost is the same as for the candidate search above: `k` skipped
   rows before the first locked one cost about `2k` sequential RPCs. Statements of
   a transaction that already has a primary are not affected.
+- New read-only accessor on `KVTxn` that tells whether the transaction has
+  selected a primary, for the rule above. The state lives in the committer and is
+  only reachable through the test probes today. The caller cannot track it by
+  itself: the primary is also selected by other statements and reverted inside
+  client-go, and `IsReadOnly` reflects the memory buffer, which a reverted
+  primary selection does not reset.
 
 ### TiDB
 
