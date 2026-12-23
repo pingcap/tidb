@@ -435,11 +435,10 @@ impl Fd {
     pub fn wait_read(
         &self,
         deadline: Option<Instant>,
-        interrupt: Option<&crate::notify::Notify>,
         len: usize,
         io: impl FnMut() -> io::Result<usize>,
     ) -> io::Result<usize> {
-        self.wait(Interest::Read, deadline, interrupt, io, |n| {
+        self.wait(Interest::Read, deadline, None, io, |n| {
             (1..len).contains(n)
         })
     }
@@ -646,7 +645,7 @@ mod tests {
             for expected in [3, 0] {
                 let deadline = Instant::now() + Duration::from_secs(2);
                 let n = fd
-                    .wait_read(Some(deadline), None, buf.len(), || reader.read(&mut buf))
+                    .wait_read(Some(deadline), buf.len(), || reader.read(&mut buf))
                     .unwrap();
                 assert_eq!(n, expected);
             }
@@ -672,7 +671,7 @@ mod tests {
             let fd = Fd::new(reader.as_raw_fd());
             let mut buf = [0; 8];
             let deadline = Instant::now() + Duration::from_secs(2);
-            let n = fd.wait_read(Some(deadline), None, buf.len(), || reader.read(&mut buf)).unwrap();
+            let n = fd.wait_read(Some(deadline), buf.len(), || reader.read(&mut buf)).unwrap();
             assert_eq!(n, 1);
             let worker = super::super::WORKER.with(|w| w.get().unwrap().shared.index);
             (worker, fd.registration.get().unwrap().entry.read.owner)

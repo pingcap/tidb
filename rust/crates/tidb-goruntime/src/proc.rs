@@ -4046,7 +4046,7 @@ mod tests {
             let mut buffer = [0_u8; 16];
             let mut calls = 0;
             let first = fd
-                .wait_read(None, None, buffer.len(), || {
+                .wait_read(None, buffer.len(), || {
                     calls += 1;
                     (&server).read(&mut buffer)
                 })
@@ -4054,7 +4054,7 @@ mod tests {
             let first_calls = std::mem::replace(&mut calls, 0);
             sent.send(()).unwrap();
             let second = fd
-                .wait_read(None, None, buffer.len(), || {
+                .wait_read(None, buffer.len(), || {
                     calls += 1;
                     (&server).read(&mut buffer)
                 })
