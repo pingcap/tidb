@@ -15,16 +15,13 @@
 package ingestctrl
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
-	"database/sql"
 	"encoding/hex"
 	"math"
 	"net"
 	"net/http"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -38,11 +35,9 @@ import (
 	"github.com/pingcap/tidb/br/pkg/logutil"
 	"github.com/pingcap/tidb/br/pkg/pdutil"
 	"github.com/pingcap/tidb/br/pkg/restore/split"
-	"github.com/pingcap/tidb/br/pkg/version"
 	"github.com/pingcap/tidb/lightning/pkg/errormanager"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/execute"
-	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/ingestor/engineapi"
 	"github.com/pingcap/tidb/pkg/ingestor/errdef"
 	"github.com/pingcap/tidb/pkg/ingestor/globalsort"
@@ -55,10 +50,10 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/pingcap/tidb/pkg/lightning/log"
+	"github.com/pingcap/tidb/pkg/lightning/manual"
 	"github.com/pingcap/tidb/pkg/lightning/membuf"
 	"github.com/pingcap/tidb/pkg/lightning/metric"
 	"github.com/pingcap/tidb/pkg/lightning/tikv"
-	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/resourcemanager/pool/workerpool"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/util"
@@ -94,11 +89,6 @@ const (
 	gRPCKeepAliveTimeout = 5 * time.Minute
 	gRPCBackOffMaxDelay  = 10 * time.Minute
 
-	propRangeIndex = "tikv.range_index"
-
-	defaultPropSizeIndexDistance = 4 * units.MiB
-	defaultPropKeysIndexDistance = 40 * 1024
-
 	// the lower threshold of max open files for pebble db.
 	openFilesLowerThreshold = 128
 
@@ -107,14 +97,6 @@ const (
 )
 
 var (
-	// Local backend is compatible with TiDB [4.0.0, NextMajorVersion).
-	localMinTiDBVersion    = *semver.New("4.0.0")
-	localMinTiKVVersion    = *semver.New("4.0.0")
-	localMinPDVersion      = *semver.New("4.0.0")
-	localMaxTiDBVersion    = version.NextMajorVersion()
-	localMaxTiKVVersion    = version.NextMajorVersion()
-	localMaxPDVersion      = version.NextMajorVersion()
-	tiFlashMinVersion      = *semver.New("4.0.5")
 	tikvSideFreeSpaceCheck = *semver.New("8.0.0")
 
 	errorEngineClosed     = errors.New("engine is closed")
@@ -286,158 +268,6 @@ func (*encodingBuilder) MakeEmptyRows() encode.Rows {
 	return backendkv.MakeRowsFromKvPairs(nil)
 }
 
-type targetInfoGetter struct {
-	tls       *common.TLS
-	targetDB  *sql.DB
-	pdHTTPCli pdhttp.Client
-}
-
-// NewTargetInfoGetter creates an TargetInfoGetter with local backend
-// implementation. `pdHTTPCli` should not be nil when need to check component
-// versions in CheckRequirements.
-func NewTargetInfoGetter(
-	tls *common.TLS,
-	db *sql.DB,
-	pdHTTPCli pdhttp.Client,
-) backend.TargetInfoGetter {
-	return &targetInfoGetter{
-		tls:       tls,
-		targetDB:  db,
-		pdHTTPCli: pdHTTPCli,
-	}
-}
-
-// FetchRemoteDBModels implements the `backend.TargetInfoGetter` interface.
-func (g *targetInfoGetter) FetchRemoteDBModels(ctx context.Context) ([]*model.DBInfo, error) {
-	return tikv.FetchRemoteDBModelsFromTLS(ctx, g.tls)
-}
-
-// FetchRemoteTableModels obtains the models of all tables given the schema name.
-// It implements the `TargetInfoGetter` interface.
-func (g *targetInfoGetter) FetchRemoteTableModels(
-	ctx context.Context,
-	schemaName string,
-	tableNames []string,
-) (map[string]*model.TableInfo, error) {
-	allTablesInDB, err := tikv.FetchRemoteTableModelsFromTLS(ctx, g.tls, schemaName)
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
-
-	tableNamesSet := make(map[string]struct{}, len(tableNames))
-	for _, name := range tableNames {
-		tableNamesSet[strings.ToLower(name)] = struct{}{}
-	}
-	ret := make(map[string]*model.TableInfo, len(tableNames))
-	for _, tbl := range allTablesInDB {
-		if _, ok := tableNamesSet[tbl.Name.L]; ok {
-			ret[tbl.Name.L] = tbl
-		}
-	}
-	return ret, nil
-}
-
-// CheckRequirements performs the check whether the backend satisfies the version requirements.
-// It implements the `TargetInfoGetter` interface.
-func (g *targetInfoGetter) CheckRequirements(ctx context.Context, checkCtx *backend.CheckCtx) error {
-	// TODO: support lightning via SQL
-	versionStr, err := version.FetchVersion(ctx, g.targetDB)
-	if err != nil {
-		return errors.Trace(err)
-	}
-	if err := checkTiDBVersion(ctx, versionStr, localMinTiDBVersion, localMaxTiDBVersion); err != nil {
-		return err
-	}
-	if g.pdHTTPCli == nil {
-		return common.ErrUnknown.GenWithStack("pd HTTP client is required for component version check in local backend")
-	}
-	if err := tikv.CheckPDVersion(ctx, g.pdHTTPCli, localMinPDVersion, localMaxPDVersion); err != nil {
-		return err
-	}
-	if err := tikv.CheckTiKVVersion(ctx, g.pdHTTPCli, localMinTiKVVersion, localMaxTiKVVersion); err != nil {
-		return err
-	}
-
-	serverInfo := version.ParseServerInfo(versionStr)
-	return checkTiFlashVersion(ctx, g.targetDB, checkCtx, *serverInfo.ServerVersion)
-}
-
-func checkTiDBVersion(_ context.Context, versionStr string, requiredMinVersion, requiredMaxVersion semver.Version) error {
-	return version.CheckTiDBVersion(versionStr, requiredMinVersion, requiredMaxVersion)
-}
-
-var tiFlashReplicaQuery = "SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.TIFLASH_REPLICA WHERE REPLICA_COUNT > 0;"
-
-// TiFlashReplicaQueryForTest is only used for tests.
-var TiFlashReplicaQueryForTest = tiFlashReplicaQuery
-
-type tblName struct {
-	schema string
-	name   string
-}
-
-type tblNames []tblName
-
-// String implements fmt.Stringer
-func (t tblNames) String() string {
-	var b strings.Builder
-	b.WriteByte('[')
-	for i, n := range t {
-		if i > 0 {
-			b.WriteString(", ")
-		}
-		b.WriteString(common.UniqueTable(n.schema, n.name))
-	}
-	b.WriteByte(']')
-	return b.String()
-}
-
-// CheckTiFlashVersionForTest is only used for tests.
-var CheckTiFlashVersionForTest = checkTiFlashVersion
-
-// check TiFlash replicas.
-// local backend doesn't support TiFlash before tidb v4.0.5
-func checkTiFlashVersion(ctx context.Context, db *sql.DB, checkCtx *backend.CheckCtx, tidbVersion semver.Version) error {
-	if tidbVersion.Compare(tiFlashMinVersion) >= 0 {
-		return nil
-	}
-
-	exec := common.SQLWithRetry{
-		DB:     db,
-		Logger: log.Wrap(tidblogutil.Logger(ctx)),
-	}
-
-	res, err := exec.QueryStringRows(ctx, "fetch tiflash replica info", tiFlashReplicaQuery)
-	if err != nil {
-		return errors.Annotate(err, "fetch tiflash replica info failed")
-	}
-
-	tiFlashTablesMap := make(map[tblName]struct{}, len(res))
-	for _, tblInfo := range res {
-		name := tblName{schema: tblInfo[0], name: tblInfo[1]}
-		tiFlashTablesMap[name] = struct{}{}
-	}
-
-	tiFlashTables := make(tblNames, 0)
-	for _, dbMeta := range checkCtx.DBMetas {
-		for _, tblMeta := range dbMeta.Tables {
-			if len(tblMeta.DataFiles) == 0 {
-				continue
-			}
-			name := tblName{schema: tblMeta.DB, name: tblMeta.Name}
-			if _, ok := tiFlashTablesMap[name]; ok {
-				tiFlashTables = append(tiFlashTables, name)
-			}
-		}
-	}
-
-	if len(tiFlashTables) > 0 {
-		helpInfo := "Please either upgrade TiDB to version >= 4.0.5 or add TiFlash replica after load data."
-		return errors.Errorf("lightning local backend doesn't support TiFlash in this TiDB version. conflict tables: %s. "+helpInfo, tiFlashTables)
-	}
-	return nil
-}
-
 // BackendConfig is the config for local backend.
 type BackendConfig struct {
 	// comma separated list of PD endpoints.
@@ -542,21 +372,27 @@ func (c *BackendConfig) SetWorkerConcurrency(concurrency int) {
 	c.WorkerConcurrency.Store(int32(concurrency))
 }
 
-// Backend is a local backend.
-type Backend struct {
+var (
+	// RunInTest indicates whether the current process is running in test.
+	RunInTest bool
+	// LastAlloc is the last ID allocator.
+	LastAlloc atomic.Pointer[manual.Allocator]
+)
+
+var inMemTest = false
+
+// Ingestor controls SST ingestion independently of local engine storage.
+type Ingestor struct {
 	pdCli     pd.Client
 	pdHTTPCli pdhttp.Client
 	splitCli  split.SplitClient
 	pdAddrs   []string
-	tikvCli   *tikvclient.KVStore
-	tikvCliMu sync.Mutex
 	tls       *common.TLS
 	tikvCodec tikvclient.Codec
 
 	collector execute.Collector
 
 	BackendConfig
-	engineMgr *engineManager
 
 	supportMultiIngest  bool
 	importClientFactory importClientFactory
@@ -566,7 +402,18 @@ type Backend struct {
 	ingestLimiter atomic.Pointer[ingestLimiter]
 	logger        log.Logger
 
+	bufferPool     *membuf.Pool
 	nextgenHTTPCli *http.Client
+}
+
+// Backend manages local engines and ingests their sorted data to TiKV.
+type Backend struct {
+	*Ingestor
+	engineMgr *engineManager
+
+	// Duplicate detection initializes a separate TiKV client lazily.
+	tikvCli   *tikvclient.KVStore
+	tikvCliMu sync.Mutex
 }
 
 var _ DiskUsage = (*Backend)(nil)
@@ -609,15 +456,14 @@ func pdSecurityOption(tls *common.TLS) pd.SecurityOption {
 	return tls.ToPDSecurityOption()
 }
 
-// NewBackend creates a local backend with a caller-owned PD client. The backend
-// shares callerOwnedCodecPDCli for PD operations and does not close it in
-// Backend.Close.
-func NewBackend(
+// NewIngestor creates an SST ingest controller without local engine storage.
+// The caller retains ownership of callerOwnedCodecPDCli, including on error.
+func NewIngestor(
 	ctx context.Context,
 	tls *common.TLS,
 	config BackendConfig,
 	callerOwnedCodecPDCli *tikvclient.CodecPDClient,
-) (b *Backend, err error) {
+) (ingestor *Ingestor, err error) {
 	var (
 		pdHTTPCli            pdhttp.Client
 		importClientFactory  *importClientFactoryImpl
@@ -634,7 +480,6 @@ func NewBackend(
 			pdHTTPCli.Close()
 		}
 	}()
-	config.adjust()
 	pdSvcDiscovery := callerOwnedCodecPDCli.GetServiceDiscovery()
 	pdAddrs := pdSvcDiscovery.GetServiceURLs()
 
@@ -651,31 +496,60 @@ func NewBackend(
 		return nil, common.ErrCheckMultiIngest.Wrap(err).GenWithStackByArgs()
 	}
 
-	writeLimiter := newStoreWriteLimiter(config.StoreWriteBWLimit)
-	local := &Backend{
-		pdCli:     callerOwnedCodecPDCli,
-		pdHTTPCli: pdHTTPCli,
-		splitCli:  splitCli,
-		pdAddrs:   append([]string(nil), pdAddrs...),
-		tls:       tls,
-		tikvCodec: callerOwnedCodecPDCli.GetCodec(),
+	local := newIngestor(ctx, config)
+	local.pdCli = callerOwnedCodecPDCli
+	local.pdHTTPCli = pdHTTPCli
+	local.splitCli = splitCli
+	local.pdAddrs = append([]string(nil), pdAddrs...)
+	local.tls = tls
+	local.tikvCodec = callerOwnedCodecPDCli.GetCodec()
+	local.supportMultiIngest = multiIngestSupported
+	local.importClientFactory = importClientFactory
+	local.tikvSideCheckFreeSpace(ctx)
 
+	return local, nil
+}
+
+// newIngestor initializes resources shared by production and test constructors.
+func newIngestor(ctx context.Context, config BackendConfig) *Ingestor {
+	i := &Ingestor{
 		BackendConfig: config,
-
-		supportMultiIngest:  multiIngestSupported,
-		importClientFactory: importClientFactory,
-		writeLimiter:        writeLimiter,
-		logger:              log.Wrap(tidblogutil.Logger(ctx)),
+		logger:        log.Wrap(tidblogutil.Logger(ctx)),
+		bufferPool:    newBufferPool(),
+		writeLimiter:  newStoreWriteLimiter(config.StoreWriteBWLimit),
 	}
-	local.engineMgr, err = newEngineManager(config, local, local.logger)
+	if m, ok := metric.GetCommonMetric(ctx); ok {
+		i.metrics = m
+	}
+	return i
+}
+
+// NewIngestorForTest creates an ingestor without network or local engine setup.
+func NewIngestorForTest(ctx context.Context, config BackendConfig, storeHelper StoreHelper) *Ingestor {
+	i := newIngestor(ctx, config)
+	i.tikvCodec = storeHelper.GetTiKVCodec()
+	return i
+}
+
+// NewBackend creates a local engine manager and an SST ingest controller.
+// The caller retains ownership of callerOwnedCodecPDCli, including on error.
+func NewBackend(
+	ctx context.Context,
+	tls *common.TLS,
+	config BackendConfig,
+	callerOwnedCodecPDCli *tikvclient.CodecPDClient,
+) (*Backend, error) {
+	config.adjust()
+	ingestor, err := NewIngestor(ctx, tls, config, callerOwnedCodecPDCli)
 	if err != nil {
 		return nil, err
 	}
-	if m, ok := metric.GetCommonMetric(ctx); ok {
-		local.metrics = m
+	local := &Backend{Ingestor: ingestor}
+	local.engineMgr, err = newEngineManager(config, ingestor, ingestor.logger, ingestor.bufferPool)
+	if err != nil {
+		ingestor.Close()
+		return nil, err
 	}
-	local.tikvSideCheckFreeSpace(ctx)
-
 	return local, nil
 }
 
@@ -683,31 +557,36 @@ func NewBackend(
 func NewBackendForTest(ctx context.Context, config BackendConfig, storeHelper StoreHelper) (*Backend, error) {
 	config.adjust()
 
-	logger := log.Wrap(tidblogutil.Logger(ctx))
-	engineMgr, err := newEngineManager(config, storeHelper, logger)
+	ingestor := NewIngestorForTest(ctx, config, storeHelper)
+	engineMgr, err := newEngineManager(config, storeHelper, ingestor.logger, ingestor.bufferPool)
 	if err != nil {
+		ingestor.Close()
 		return nil, err
 	}
 	local := &Backend{
-		BackendConfig: config,
-		logger:        logger,
-		engineMgr:     engineMgr,
-	}
-	if m, ok := metric.GetCommonMetric(ctx); ok {
-		local.metrics = m
+		Ingestor:  ingestor,
+		engineMgr: engineMgr,
 	}
 
 	return local, nil
 }
 
-// SetCollector sets the collector for the local backend
-func (local *Backend) SetCollector(c execute.Collector) {
+// SetCollector sets the collector for ingest metering.
+func (local *Ingestor) SetCollector(c execute.Collector) {
 	local.collector = c
 }
 
 // TotalMemoryConsume returns the total memory usage of the local backend.
 func (local *Backend) TotalMemoryConsume() int64 {
-	return local.engineMgr.totalMemoryConsume()
+	return local.engineMgr.totalMemoryConsume() + local.Ingestor.TotalMemoryConsume()
+}
+
+// TotalMemoryConsume returns memory cached by the ingest worker buffer pool.
+func (local *Ingestor) TotalMemoryConsume() int64 {
+	if local.bufferPool == nil {
+		return 0
+	}
+	return local.bufferPool.TotalSize()
 }
 
 func checkMultiIngestSupport(ctx context.Context, pdCli pd.Client, factory importClientFactory) (bool, error) {
@@ -772,7 +651,7 @@ func checkMultiIngestSupport(ctx context.Context, pdCli pd.Client, factory impor
 	return true, nil
 }
 
-func (local *Backend) tikvSideCheckFreeSpace(ctx context.Context) {
+func (local *Ingestor) tikvSideCheckFreeSpace(ctx context.Context) {
 	if !local.ShouldCheckTiKV {
 		return
 	}
@@ -797,28 +676,38 @@ func (local *Backend) tikvSideCheckFreeSpace(ctx context.Context) {
 	}
 }
 
-// Close the local backend.
+// Close releases the local engines, duplicate-check client, and ingest resources.
 func (local *Backend) Close() {
 	if local.engineMgr != nil {
 		local.engineMgr.close()
 	}
-	if local.importClientFactory != nil {
-		local.importClientFactory.close()
-	}
-
 	local.tikvCliMu.Lock()
 	tikvCli := local.tikvCli
 	local.tikvCli = nil
 	local.tikvCliMu.Unlock()
-
 	if tikvCli != nil {
 		_ = tikvCli.Close()
+	}
+	if local.Ingestor != nil {
+		local.Ingestor.Close()
+	}
+}
+
+// Close releases the resources owned by the ingestor. The caller-owned PD
+// client and external engines remain the caller's responsibility.
+func (local *Ingestor) Close() {
+	if local.importClientFactory != nil {
+		local.importClientFactory.close()
 	}
 	if local.pdHTTPCli != nil {
 		local.pdHTTPCli.Close()
 	}
 	if local.nextgenHTTPCli != nil {
 		local.nextgenHTTPCli.CloseIdleConnections()
+	}
+	if local.bufferPool != nil {
+		local.bufferPool.Destroy()
+		local.bufferPool = nil
 	}
 }
 
@@ -892,6 +781,9 @@ func (local *Backend) FlushAllEngines(parentCtx context.Context) (err error) {
 // CleanupAllLocalEngines performs best-effort cleanup for all local engines.
 // Failures are logged internally and not returned to the caller.
 func (local *Backend) CleanupAllLocalEngines(ctx context.Context) {
+	if local == nil || local.engineMgr == nil {
+		return
+	}
 	local.engineMgr.cleanupAllLocalEngines(ctx)
 }
 
@@ -918,7 +810,7 @@ func (local *Backend) CloseEngine(ctx context.Context, cfg *backend.EngineConfig
 // forceTableSplitRange turns on force_partition_range for importing.
 // See https://github.com/tikv/tikv/pull/18866 for detail.
 // It returns a resetter to turn off.
-func (local *Backend) forceTableSplitRange(ctx context.Context,
+func (local *Ingestor) forceTableSplitRange(ctx context.Context,
 	startKey, endKey kv.Key, stores []*metapb.Store) (resetter func()) {
 	subctx, cancel := context.WithCancel(ctx)
 	var wg util.WaitGroupWrapper
@@ -1050,41 +942,6 @@ func (local *Backend) forceTableSplitRange(ctx context.Context,
 	return resetter
 }
 
-func splitRangeBySizeProps(fullRange engineapi.Range, sizeProps *sizeProperties, sizeLimit int64, keysLimit int64) []engineapi.Range {
-	ranges := make([]engineapi.Range, 0, sizeProps.totalSize/uint64(sizeLimit))
-	curSize := uint64(0)
-	curKeys := uint64(0)
-	curKey := fullRange.Start
-
-	sizeProps.iter(func(p *rangeProperty) bool {
-		if bytes.Compare(p.Key, curKey) <= 0 {
-			return true
-		}
-		if bytes.Compare(p.Key, fullRange.End) > 0 {
-			return false
-		}
-		curSize += p.Size
-		curKeys += p.Keys
-		if int64(curSize) >= sizeLimit || int64(curKeys) >= keysLimit {
-			ranges = append(ranges, engineapi.Range{Start: curKey, End: p.Key})
-			curKey = p.Key
-			curSize = 0
-			curKeys = 0
-		}
-		return true
-	})
-
-	if bytes.Compare(curKey, fullRange.End) < 0 {
-		// If the remaining range is too small, append it to last range.
-		if len(ranges) > 0 && curKeys == 0 {
-			ranges[len(ranges)-1].End = fullRange.End
-		} else {
-			ranges = append(ranges, engineapi.Range{Start: curKey, End: fullRange.End})
-		}
-	}
-	return ranges
-}
-
 func getRegionSplitKeys(
 	ctx context.Context,
 	engine engineapi.Engine,
@@ -1117,7 +974,7 @@ func getRegionSplitKeys(
 
 // prepareAndSendJob will read the engine to get estimated key range, then split
 // and scatter regions for these range and send region jobs to jobToWorkerCh.
-func (local *Backend) prepareAndSendJob(
+func (local *Ingestor) prepareAndSendJob(
 	ctx context.Context,
 	engine engineapi.Engine,
 	regionSplitKeys [][]byte,
@@ -1186,7 +1043,7 @@ func (local *Backend) prepareAndSendJob(
 }
 
 // generateAndSendJob scans the region in ranges and send region jobs to jobToWorkerCh.
-func (local *Backend) generateAndSendJob(
+func (local *Ingestor) generateAndSendJob(
 	ctx context.Context,
 	engine engineapi.Engine,
 	regionSplitSize, regionSplitKeys int64,
@@ -1271,7 +1128,7 @@ var fakeRegionJobs map[[2]string]struct {
 
 // generateJobForRange will scan the region in `keyRange` and generate region jobs.
 // It will retry internally when scan region meet error.
-func (local *Backend) generateJobForRange(
+func (local *Ingestor) generateJobForRange(
 	ctx context.Context,
 	data engineapi.IngestData,
 	sortedJobRanges []engineapi.Range,
@@ -1364,21 +1221,6 @@ func checkDiskAvail(ctx context.Context, store *pdhttp.StoreInfo) error {
 	return nil
 }
 
-// GetExternalEngine returns the external engine by uuid.
-// If the engine is not found or not an external engine, it returns nil.
-// It's used to dynamically update the resource used by the external engine
-func (local *Backend) GetExternalEngine(engineUUID uuid.UUID) *globalsort.Engine {
-	e, ok := local.engineMgr.getExternalEngine(engineUUID)
-	if !ok {
-		return nil
-	}
-	ext, ok := e.(*globalsort.Engine)
-	if !ok {
-		return nil
-	}
-	return ext
-}
-
 // verifyImportedStatistics verifies the imported statistics for external engines.
 // It checks if OnDuplicateKeyRecord or OnDuplicateKeyRemove is used (which are not yet implemented),
 // and verifies that the imported KV count matches the expected one.
@@ -1402,12 +1244,41 @@ func verifyImportedStatistics(e engineapi.Engine, importedKVCount int64) error {
 	return nil
 }
 
-// ImportEngine imports an engine to TiKV.
+// ImportEngine imports a local engine to TiKV.
 func (local *Backend) ImportEngine(
 	ctx context.Context,
 	engineUUID uuid.UUID,
 	regionSplitSize, regionSplitKeys int64,
 ) error {
+	regionSplitSize, regionSplitKeys = local.adjustRegionSplitSizeKeys(ctx, regionSplitSize, regionSplitKeys)
+	localEngine := local.engineMgr.lockEngine(engineUUID, importMutexStateImport)
+	if localEngine == nil {
+		// skip if engine not exist. See the comment of `CloseEngine` for more detail.
+		return nil
+	}
+	defer localEngine.unlock()
+	localEngine.regionSplitSize = regionSplitSize
+	localEngine.regionSplitKeyCnt = regionSplitKeys
+	return local.ingestEngine(ctx, localEngine, regionSplitSize, regionSplitKeys)
+}
+
+// IngestExternalEngine ingests an external engine created by
+// globalsort.NewExternalEngine to TiKV.
+func (local *Ingestor) IngestExternalEngine(
+	ctx context.Context,
+	e *globalsort.Engine,
+	regionSplitSize, regionSplitKeys int64,
+) error {
+	regionSplitSize, regionSplitKeys = local.adjustRegionSplitSizeKeys(ctx, regionSplitSize, regionSplitKeys)
+	return local.ingestEngine(ctx, e, regionSplitSize, regionSplitKeys)
+}
+
+// adjustRegionSplitSizeKeys raises the given region split size and keys to the
+// ones configured in TiKV if they are larger.
+func (local *Ingestor) adjustRegionSplitSizeKeys(
+	ctx context.Context,
+	regionSplitSize, regionSplitKeys int64,
+) (adjustedSize, adjustedKeys int64) {
 	kvRegionSplitSize, kvRegionSplitKeys, err := GetRegionSplitSizeKeys(ctx, local.pdCli, local.tls)
 	if err == nil {
 		if kvRegionSplitSize > regionSplitSize {
@@ -1419,25 +1290,20 @@ func (local *Backend) ImportEngine(
 	} else {
 		tidblogutil.Logger(ctx).Warn("fail to get region split keys and size", zap.Error(err))
 	}
+	return regionSplitSize, regionSplitKeys
+}
 
-	var e engineapi.Engine
-	if externalEngine, ok := local.engineMgr.getExternalEngine(engineUUID); ok {
-		e = externalEngine
-	} else {
-		localEngine := local.engineMgr.lockEngine(engineUUID, importMutexStateImport)
-		if localEngine == nil {
-			// skip if engine not exist. See the comment of `CloseEngine` for more detail.
-			return nil
-		}
-		defer localEngine.unlock()
-		localEngine.regionSplitSize = regionSplitSize
-		localEngine.regionSplitKeyCnt = regionSplitKeys
-		e = localEngine
-	}
+// ingestEngine splits and scatters regions for the engine, then writes and
+// ingests its data to TiKV. It doesn't depend on how the engine is managed.
+func (local *Ingestor) ingestEngine(
+	ctx context.Context,
+	e engineapi.Engine,
+	regionSplitSize, regionSplitKeys int64,
+) error {
 	lfTotalSize, lfLength := e.KVStatistics()
 	if lfTotalSize == 0 {
 		// engine is empty, this is likes because it's a index engine but the table contains no index
-		tidblogutil.Logger(ctx).Info("engine contains no kv, skip import", zap.Stringer("engine", engineUUID))
+		tidblogutil.Logger(ctx).Info("engine contains no kv, skip import", zap.String("engine", e.ID()))
 		return nil
 	}
 
@@ -1508,7 +1374,7 @@ func (local *Backend) ImportEngine(
 	maxReqPerSec := GetMaxIngestPerSec()
 	local.ingestLimiter.Store(newIngestLimiter(ctx, maxReqInFlight, maxReqPerSec))
 	tidblogutil.Logger(ctx).Info("start import engine",
-		zap.Stringer("uuid", engineUUID),
+		zap.String("engine", e.ID()),
 		zap.Int("region ranges", len(splitKeys)-1),
 		zap.Int64("count", lfLength),
 		zap.Int64("size", lfTotalSize),
@@ -1527,7 +1393,7 @@ func (local *Backend) ImportEngine(
 		}
 
 		tidblogutil.Logger(ctx).Info("import engine success",
-			zap.Stringer("uuid", engineUUID),
+			zap.String("engine", e.ID()),
 			zap.Int64("size", lfTotalSize),
 			zap.Int64("kvs", lfLength),
 			zap.Int64("importedSize", importedSize),
@@ -1542,7 +1408,7 @@ var (
 	testJobWg         *sync.WaitGroup
 )
 
-func (local *Backend) doImport(
+func (local *Ingestor) doImport(
 	ctx context.Context,
 	engine engineapi.Engine,
 	regionSplitKeys [][]byte,
@@ -1727,7 +1593,7 @@ func (local *Backend) doImport(
 	return err
 }
 
-func (local *Backend) newRegionJobWorker(
+func (local *Ingestor) newRegionJobWorker(
 	ctx context.Context,
 	clusterID uint64,
 	toCh, jobFromWorkerCh chan *regionJob,
@@ -1751,7 +1617,7 @@ func (local *Backend) newRegionJobWorker(
 		cloudW := &objStoreRegionJobWorker{
 			ingestCli:      ingestcli.NewClient(local.TiKVWorkerURL, clusterID, isHTTPS, local.nextgenHTTPCli, local.splitCli),
 			writeBatchSize: local.KVWriteBatchSize,
-			bufPool:        local.engineMgr.getBufferPool(),
+			bufPool:        local.bufferPool,
 			collector:      local.collector,
 		}
 		base.writeFn = cloudW.write
@@ -1777,22 +1643,11 @@ func (local *Backend) GetImportedKVCount(engineUUID uuid.UUID) int64 {
 	return local.engineMgr.getImportedKVCount(engineUUID)
 }
 
-// GetExternalEngineKVStatistics returns kv statistics of some engine.
-func (local *Backend) GetExternalEngineKVStatistics(engineUUID uuid.UUID) (
-	totalKVSize int64, totalKVCount int64) {
-	return local.engineMgr.getExternalEngineKVStatistics(engineUUID)
-}
-
-// GetExternalEngineConflictInfo returns conflict info of some engine.
-func (local *Backend) GetExternalEngineConflictInfo(engineUUID uuid.UUID) engineapi.ConflictInfo {
-	return local.engineMgr.getExternalEngineConflictInfo(engineUUID)
-}
-
 // ResetEngineSkipAllocTS is like ResetEngine but the inner TS of the engine is
 // invalid. Caller must use SetTSBeforeImportEngine to set a valid TS before import
 // the engine.
 func (local *Backend) ResetEngineSkipAllocTS(ctx context.Context, engineUUID uuid.UUID) error {
-	return local.engineMgr.resetEngine(ctx, engineUUID, true)
+	return local.engineMgr.resetEngine(ctx, engineUUID, 0)
 }
 
 // SetTSBeforeImportEngine allocates a new TS for the engine before it is imported.
@@ -1852,6 +1707,12 @@ func (local *Backend) UnsafeImportAndReset(ctx context.Context, engineUUID uuid.
 	failpoint.Inject("mockUnsafeImportAndResetError", func() {
 		failpoint.Return(errors.New("mock unsafe import and reset error"))
 	})
+	// Allocate before import so a failed allocation leaves data and import counters unchanged.
+	physical, logical, err := local.engineMgr.GetTS(ctx)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	nextTS := oracle.ComposeTS(physical, logical)
 	// DO NOT call be.abstract.CloseEngine()! The engine should still be writable after
 	// calling UnsafeImportAndReset().
 	logger := log.Wrap(tidblogutil.Logger(ctx)).With(
@@ -1862,7 +1723,7 @@ func (local *Backend) UnsafeImportAndReset(ctx context.Context, engineUUID uuid.
 	if err := closedEngine.Import(ctx, regionSplitSize, regionSplitKeys); err != nil {
 		return err
 	}
-	return local.engineMgr.resetEngine(ctx, engineUUID, false)
+	return local.engineMgr.resetEngine(ctx, engineUUID, nextTS)
 }
 
 func engineSSTDir(storeDir string, engineUUID uuid.UUID) string {
@@ -1878,7 +1739,7 @@ func (local *Backend) LocalWriter(ctx context.Context, cfg *backend.LocalWriterC
 // for multirocksdb. This function will spawn a goroutine to keep switch mode
 // periodically until the context is done. The return done channel is used to
 // notify the caller that the background goroutine is exited.
-func (local *Backend) switchModeBySplitKeys(
+func (local *Ingestor) switchModeBySplitKeys(
 	ctx context.Context,
 	splitKeys [][]byte,
 ) (<-chan struct{}, error) {
@@ -1915,31 +1776,6 @@ func (local *Backend) switchModeBySplitKeys(
 	return done, nil
 }
 
-func openLocalWriter(cfg *backend.LocalWriterConfig, engine *Engine, tikvCodec tikvclient.Codec, cacheSize int64, kvBuffer *membuf.Buffer) (*Writer, error) {
-	// pre-allocate a long enough buffer to avoid a lot of runtime.growslice
-	// this can help save about 3% of CPU.
-	var preAllocWriteBatch []common.KvPair
-	if !cfg.Local.IsKVSorted {
-		preAllocWriteBatch = make([]common.KvPair, units.MiB)
-		// we want to keep the cacheSize as the whole limit of this local writer, but the
-		// main memory usage comes from two member: kvBuffer and writeBatch, so we split
-		// ~10% to writeBatch for !IsKVSorted, which means we estimate the average length
-		// of KV pairs are 9 times than the size of common.KvPair (9*72B = 648B).
-		cacheSize = cacheSize * 9 / 10
-	}
-	w := &Writer{
-		engine:             engine,
-		memtableSizeLimit:  cacheSize,
-		kvBuffer:           kvBuffer,
-		isKVSorted:         cfg.Local.IsKVSorted,
-		isWriteBatchSorted: true,
-		tikvCodec:          tikvCodec,
-		writeBatch:         preAllocWriteBatch,
-	}
-	engine.localWriters.Store(w, nil)
-	return w, nil
-}
-
 // return the smallest []byte that is bigger than current bytes.
 // special case when key is empty, empty bytes means infinity in our context, so directly return itself.
 func nextKey(key []byte) []byte {
@@ -1973,12 +1809,12 @@ func (local *Backend) EngineFileSizes() (res []backend.EngineFileSize) {
 }
 
 // GetTS implements StoreHelper interface.
-func (local *Backend) GetTS(ctx context.Context) (physical, logical int64, err error) {
+func (local *Ingestor) GetTS(ctx context.Context) (physical, logical int64, err error) {
 	return local.pdCli.GetTS(ctx)
 }
 
 // GetTiKVCodec implements StoreHelper interface.
-func (local *Backend) GetTiKVCodec() tikvclient.Codec {
+func (local *Ingestor) GetTiKVCodec() tikvclient.Codec {
 	return local.tikvCodec
 }
 
@@ -1988,51 +1824,16 @@ func (local *Backend) CloseEngineMgr() {
 	local.engineMgr.close()
 }
 
-var getSplitConfFromStoreFunc = getSplitConfFromStore
-
-// return region split size, region split keys, error
-func getSplitConfFromStore(ctx context.Context, host string, tls *common.TLS) (
-	splitSize int64, regionSplitKeys int64, err error) {
-	var (
-		nested struct {
-			Coprocessor struct {
-				RegionSplitSize string `json:"region-split-size"`
-				RegionSplitKeys int64  `json:"region-split-keys"`
-			} `json:"coprocessor"`
-		}
-	)
-	if err := tls.WithHost(host).GetJSON(ctx, "/config", &nested); err != nil {
-		return 0, 0, errors.Trace(err)
+func newBufferPool() *membuf.Pool {
+	alloc := manual.Allocator{}
+	if RunInTest {
+		alloc.RefCnt = new(atomic.Int64)
+		LastAlloc.Store(&alloc)
 	}
-	splitSize, err = units.FromHumanSize(nested.Coprocessor.RegionSplitSize)
-	if err != nil {
-		return 0, 0, errors.Trace(err)
+	var opts = make([]membuf.Option, 0, 1)
+	if !inMemTest {
+		// otherwise, we use the default allocator that can be tracked by golang runtime.
+		opts = append(opts, membuf.WithAllocator(alloc))
 	}
-
-	return splitSize, nested.Coprocessor.RegionSplitKeys, nil
-}
-
-// GetRegionSplitSizeKeys return region split size, region split keys, error
-func GetRegionSplitSizeKeys(ctx context.Context, cli pd.Client, tls *common.TLS) (
-	regionSplitSize int64, regionSplitKeys int64, err error) {
-	stores, err := cli.GetAllStores(ctx, opt.WithExcludeTombstone())
-	if err != nil {
-		return 0, 0, err
-	}
-	for _, store := range stores {
-		if store.StatusAddress == "" || engine.IsTiFlash(store) {
-			continue
-		}
-		serverInfo := infoschema.ServerInfo{
-			Address:    store.Address,
-			StatusAddr: store.StatusAddress,
-		}
-		serverInfo.ResolveLoopBackAddr()
-		regionSplitSize, regionSplitKeys, err := getSplitConfFromStoreFunc(ctx, serverInfo.StatusAddr, tls)
-		if err == nil {
-			return regionSplitSize, regionSplitKeys, nil
-		}
-		tidblogutil.Logger(ctx).Warn("get region split size and keys failed", zap.Error(err), zap.String("store", serverInfo.StatusAddr))
-	}
-	return 0, 0, errors.New("get region split size and keys failed")
+	return membuf.NewPool(opts...)
 }

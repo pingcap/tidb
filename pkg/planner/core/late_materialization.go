@@ -272,7 +272,7 @@ func prepareLateMaterializeTarget(t *lateMaterializeTarget, belowUsed map[int64]
 	if ds.StatisticTable == nil || ds.StatisticTable.Pseudo || !ds.StatisticTable.IsAnalyzed() {
 		return false
 	}
-	if ds.IsForUpdateRead || ds.SampleInfo != nil || ds.FtsPushDown != nil ||
+	if ds.IsForUpdateRead || ds.SampleInfo != nil || ds.FTSQueryInfo() != nil ||
 		ds.TableInfo.GetPartitionInfo() != nil || ds.TableInfo.IsCommonHandle ||
 		!ds.Table.Type().IsNormalTable() || ds.PreferStoreType&h.PreferTiFlash != 0 ||
 		ds.UnMutableHandleCols == nil || !ds.UnMutableHandleCols.IsInt() {

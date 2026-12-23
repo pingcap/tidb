@@ -200,6 +200,7 @@ func NewLocalMPPCoordinator(ctx context.Context, sctx sessionctx.Context, is inf
 func (c *localMppCoordinator) appendMPPDispatchReq(
 	pf *physicalop.Fragment,
 	allTiFlashStoreInfo map[string]tiFlashStoreInfo,
+	cteCounts physicalop.CTECountsByAddress,
 ) error {
 	dagReq, err := builder.ConstructDAGReq(c.sessionCtx, []base.PhysicalPlan{pf.Sink}, kv.TiFlash)
 	if err != nil {
@@ -208,11 +209,7 @@ func (c *localMppCoordinator) appendMPPDispatchReq(
 	for i := range pf.Sink.Schema().Columns {
 		dagReq.OutputOffsets = append(dagReq.OutputOffsets, uint32(i))
 	}
-	if !pf.IsRoot {
-		dagReq.EncodeType = tipb.EncodeType_TypeCHBlock
-	} else {
-		dagReq.EncodeType = tipb.EncodeType_TypeChunk
-	}
+	setMPPEncodeType(c.sessionCtx, dagReq, pf.IsRoot)
 	zoneHelper := taskZoneInfoHelper{}
 	zoneHelper.init(allTiFlashStoreInfo)
 	tasks := pf.Sink.GetSelfTasks()
@@ -252,15 +249,18 @@ func (c *localMppCoordinator) appendMPPDispatchReq(
 			return errors.Trace(err)
 		}
 		zoneHelper.isRoot = pf.IsRoot
-		zoneHelper.currentTaskZone = zoneHelper.allTiFlashStoreInfo[mppTask.Meta.GetAddress()].zone
-		zoneHelper.fillSameZoneFlagForExchange(dagReq.RootExecutor)
+		addr := mppTask.Meta.GetAddress()
+		zoneHelper.currentTaskZone = zoneHelper.allTiFlashStoreInfo[addr].zone
+		if err := fillTaskInfo(dagReq.RootExecutor, &zoneHelper, cteCounts[addr]); err != nil {
+			return err
+		}
 		pbData, err := dagReq.Marshal()
 		if err != nil {
 			return errors.Trace(err)
 		}
 
 		c.dispatchTaskIDs = append(c.dispatchTaskIDs, mppTask.ID)
-		c.dispatchStoreIDs = append(c.dispatchStoreIDs, allTiFlashStoreInfo[mppTask.Meta.GetAddress()].storeID)
+		c.dispatchStoreIDs = append(c.dispatchStoreIDs, allTiFlashStoreInfo[addr].storeID)
 		req := &kv.MPPDispatchRequest{
 			Data:                   pbData,
 			Meta:                   mppTask.Meta,
@@ -277,7 +277,7 @@ func (c *localMppCoordinator) appendMPPDispatchReq(
 			State:                  kv.MppTaskReady,
 			ResourceGroupName:      rgName,
 			ConnectionID:           c.sessionCtx.GetSessionVars().ConnectionID,
-			ConnectionAlias:        c.sessionCtx.ShowProcess().SessionAlias,
+			ConnectionAlias:        c.sessionCtx.GetSessionVars().SessionAlias,
 			SQLDigest:              sqlDigest,
 			PlanDigest:             planDigestStr,
 		}
@@ -390,7 +390,9 @@ func (h *taskZoneInfoHelper) inferSameZoneFlag(exec *tipb.Executor, encodedTaskM
 	return sameZoneFlags
 }
 
-func (h *taskZoneInfoHelper) fillSameZoneFlagForExchange(exec *tipb.Executor) {
+// fillTaskInfo refreshes all task-specific exchange and CTE fields in the
+// fragment DAG, which is reused across tasks on different TiFlash workers.
+func fillTaskInfo(exec *tipb.Executor, zoneHelper *taskZoneInfoHelper, cteCounts map[uint32]physicalop.CTELocalCount) error {
 	children := make([]*tipb.Executor, 0, 2)
 	switch exec.Tp {
 	case tipb.ExecType_TypeTableScan, tipb.ExecType_TypePartitionTableScan, tipb.ExecType_TypeIndexScan:
@@ -404,12 +406,24 @@ func (h *taskZoneInfoHelper) fillSameZoneFlagForExchange(exec *tipb.Executor) {
 		children = append(children, exec.Limit.Child)
 	case tipb.ExecType_TypeExchangeSender:
 		children = append(children, exec.ExchangeSender.Child)
-		exec.ExchangeSender.SameZoneFlag = h.inferSameZoneFlag(exec, exec.ExchangeSender.EncodedTaskMeta)
+		exec.ExchangeSender.SameZoneFlag = zoneHelper.inferSameZoneFlag(exec, exec.ExchangeSender.EncodedTaskMeta)
 	case tipb.ExecType_TypeExchangeReceiver:
-		exec.ExchangeReceiver.SameZoneFlag = h.inferSameZoneFlag(exec, exec.ExchangeReceiver.EncodedTaskMeta)
+		exec.ExchangeReceiver.SameZoneFlag = zoneHelper.inferSameZoneFlag(exec, exec.ExchangeReceiver.EncodedTaskMeta)
 	case tipb.ExecType_TypeCTESink:
-		children = append(children, exec.CteSink.Child)
+		cte := exec.CteSink
+		count, ok := cteCounts[cte.CteId]
+		if !ok {
+			return errors.Errorf("missing local counts for MPP shared CTE %d", cte.CteId)
+		}
+		cte.CteSinkNum, cte.CteSourceNum = count.SinkNum, count.SourceNum
+		children = append(children, cte.Child)
 	case tipb.ExecType_TypeCTESource:
+		cte := exec.CteSource
+		count, ok := cteCounts[cte.CteId]
+		if !ok {
+			return errors.Errorf("missing local counts for MPP shared CTE %d", cte.CteId)
+		}
+		cte.CteSinkNum, cte.CteSourceNum = count.SinkNum, count.SourceNum
 	case tipb.ExecType_TypeJoin:
 		children = append(children, exec.Join.Children...)
 	case tipb.ExecType_TypeProjection:
@@ -426,8 +440,11 @@ func (h *taskZoneInfoHelper) fillSameZoneFlagForExchange(exec *tipb.Executor) {
 		logutil.BgLogger().Warn(fmt.Sprintf("unknown new tipb protocol %d", exec.Tp))
 	}
 	for _, child := range children {
-		h.fillSameZoneFlagForExchange(child)
+		if err := fillTaskInfo(child, zoneHelper, cteCounts); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 func getActualPhysicalPlan(plan base.Plan) base.PhysicalPlan {
@@ -951,8 +968,9 @@ func (c *localMppCoordinator) Execute(ctx context.Context) (kv.Response, []kv.Ke
 	} else {
 		allTiFlashStoreInfo = make(map[string]tiFlashStoreInfo)
 	}
+	cteCounts := physicalop.CollectCTECounts(frags)
 	for _, frag := range frags {
-		err = c.appendMPPDispatchReq(frag, allTiFlashStoreInfo)
+		err = c.appendMPPDispatchReq(frag, allTiFlashStoreInfo, cteCounts)
 		if err != nil {
 			return nil, nil, errors.Trace(err)
 		}
@@ -979,4 +997,12 @@ func (c *localMppCoordinator) Execute(ctx context.Context) (kv.Response, []kv.Ke
 // GetNodeCnt returns the node count that involved in the mpp computation.
 func (c *localMppCoordinator) GetNodeCnt() int {
 	return c.nodeCnt
+}
+
+func setMPPEncodeType(sctx sessionctx.Context, dagReq *tipb.DAGRequest, isRoot bool) {
+	if !isRoot {
+		dagReq.EncodeType = tipb.EncodeType_TypeCHBlock
+		return
+	}
+	distsql.SetEncodeType(sctx.GetDistSQLCtx(), dagReq)
 }

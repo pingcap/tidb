@@ -109,6 +109,16 @@ func (n *ColumnOption) AcceptInPlace(v InPlaceVisitor) bool {
 	return v.Leave(n)
 }
 
+func (n *FullTextIndexPartSpecification) AcceptInPlace(v InPlaceVisitor) bool {
+	if skipChildren := v.Enter(n); skipChildren {
+		return v.Leave(n)
+	}
+	if !n.Column.AcceptInPlace(v) {
+		return false
+	}
+	return v.Leave(n)
+}
+
 func (n *IndexOption) AcceptInPlace(v InPlaceVisitor) bool {
 	if skipChildren := v.Enter(n); skipChildren {
 		return v.Leave(n)
@@ -125,9 +135,18 @@ func (n *Constraint) AcceptInPlace(v InPlaceVisitor) bool {
 	if skipChildren := v.Enter(n); skipChildren {
 		return v.Leave(n)
 	}
-	for _, val := range n.Keys {
-		if !val.AcceptInPlace(v) {
-			return false
+	if len(n.FullTextIndexPartSpecifications) > 0 {
+		for _, val := range n.FullTextIndexPartSpecifications {
+			if !val.AcceptInPlace(v) {
+				return false
+			}
+		}
+		n.refreshFullTextKeys()
+	} else {
+		for _, val := range n.Keys {
+			if !val.AcceptInPlace(v) {
+				return false
+			}
 		}
 	}
 	if n.Refer != nil {
@@ -457,6 +476,20 @@ func (n *CreatePlacementPolicyStmt) AcceptInPlace(v InPlaceVisitor) bool {
 	return v.Leave(n)
 }
 
+func (n *CreateAffinityTableGroupStmt) AcceptInPlace(v InPlaceVisitor) bool {
+	if skipChildren := v.Enter(n); skipChildren {
+		return v.Leave(n)
+	}
+	return v.Leave(n)
+}
+
+func (n *DropAffinityTableGroupStmt) AcceptInPlace(v InPlaceVisitor) bool {
+	if skipChildren := v.Enter(n); skipChildren {
+		return v.Leave(n)
+	}
+	return v.Leave(n)
+}
+
 func (n *CreateMaskingPolicyStmt) AcceptInPlace(v InPlaceVisitor) bool {
 	if skipChildren := v.Enter(n); skipChildren {
 		return v.Leave(n)
@@ -510,9 +543,18 @@ func (n *CreateIndexStmt) AcceptInPlace(v InPlaceVisitor) bool {
 	if !n.Table.AcceptInPlace(v) {
 		return false
 	}
-	for _, val := range n.IndexPartSpecifications {
-		if !val.AcceptInPlace(v) {
-			return false
+	if len(n.FullTextIndexPartSpecifications) > 0 {
+		for _, val := range n.FullTextIndexPartSpecifications {
+			if !val.AcceptInPlace(v) {
+				return false
+			}
+		}
+		n.refreshFullTextIndexParts()
+	} else {
+		for _, val := range n.IndexPartSpecifications {
+			if !val.AcceptInPlace(v) {
+				return false
+			}
 		}
 	}
 	if n.IndexOption != nil {
@@ -1657,6 +1699,16 @@ func (n *ColumnName) AcceptInPlace(v InPlaceVisitor) bool {
 	return v.Leave(n)
 }
 
+func (n *FTSQueryFieldExpr) AcceptInPlace(v InPlaceVisitor) bool {
+	if skipChildren := v.Enter(n); skipChildren {
+		return v.Leave(n)
+	}
+	if !n.Expr.AcceptInPlace(v) {
+		return false
+	}
+	return v.Leave(n)
+}
+
 func (n *ColumnNameExpr) AcceptInPlace(v InPlaceVisitor) bool {
 	if skipChildren := v.Enter(n); skipChildren {
 		return v.Leave(n)
@@ -2523,6 +2575,13 @@ func (n *CancelDistributionJobStmt) AcceptInPlace(v InPlaceVisitor) bool {
 	return v.Leave(n)
 }
 
+func (n *RepairAffinityTableGroupStmt) AcceptInPlace(v InPlaceVisitor) bool {
+	if skipChildren := v.Enter(n); skipChildren {
+		return v.Leave(n)
+	}
+	return v.Leave(n)
+}
+
 func (n *TableOptimizerHint) AcceptInPlace(v InPlaceVisitor) bool {
 	if skipChildren := v.Enter(n); skipChildren {
 		return v.Leave(n)
@@ -2608,6 +2667,28 @@ func (n *QueryWatchTextOption) AcceptInPlace(v InPlaceVisitor) bool {
 	}
 	if n.PatternExpr != nil {
 		if !n.PatternExpr.AcceptInPlace(v) {
+			return false
+		}
+	}
+	return v.Leave(n)
+}
+
+func (n *CompareMaterializedViewStmt) AcceptInPlace(v InPlaceVisitor) bool {
+	if skipChildren := v.Enter(n); skipChildren {
+		return v.Leave(n)
+	}
+	if n.ViewName != nil {
+		if !n.ViewName.AcceptInPlace(v) {
+			return false
+		}
+	}
+	if n.AsOf != nil {
+		if !n.AsOf.AcceptInPlace(v) {
+			return false
+		}
+	}
+	if n.OutputTable != nil {
+		if !n.OutputTable.AcceptInPlace(v) {
 			return false
 		}
 	}

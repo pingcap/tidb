@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/ngaut/pools"
@@ -50,7 +51,7 @@ var (
 	ConstructResultOfShowCreateDatabase func(sessionctx.Context, *model.DBInfo, bool, *bytes.Buffer) error
 	// ConstructResultOfShowCreateTable should be assigned to executor.ConstructResultOfShowCreateTable.
 	// It is used to break cycle import.
-	ConstructResultOfShowCreateTable func(sessionctx.Context, *model.TableInfo, autoid.Allocators, *bytes.Buffer) error
+	ConstructResultOfShowCreateTable func(sessionctx.Context, ast.CIStr, *model.TableInfo, autoid.Allocators, *bytes.Buffer) error
 )
 
 func init() {
@@ -61,6 +62,7 @@ func init() {
 type Checker struct {
 	realDDL      ddl.DDL
 	tracker      SchemaTracker
+	mviewLogMu   sync.Mutex
 	closed       atomic.Bool
 	realExecutor ddl.Executor
 	infoCache    *infoschema.InfoCache
@@ -147,12 +149,14 @@ func (d *Checker) checkTableInfo(ctx sessionctx.Context, dbName, tableName ast.C
 	}
 
 	result := bytes.NewBuffer(make([]byte, 0, 512))
-	err := ConstructResultOfShowCreateTable(ctx, tableInfo.Meta(), autoid.Allocators{}, result)
+	// The tracker only maintains btree indexes, so ignore the other index
+	// types created by the real executor before comparing.
+	err := ConstructResultOfShowCreateTable(ctx, dbName, withoutUnsupportedIndexes(tableInfo.Meta()), autoid.Allocators{}, result)
 	if err != nil {
 		panic(err)
 	}
 	result2 := bytes.NewBuffer(make([]byte, 0, 512))
-	err = ConstructResultOfShowCreateTable(ctx, tableInfo2, autoid.Allocators{}, result2)
+	err = ConstructResultOfShowCreateTable(ctx, dbName, tableInfo2, autoid.Allocators{}, result2)
 	if err != nil {
 		panic(err)
 	}
@@ -164,8 +168,15 @@ func (d *Checker) checkTableInfo(ctx sessionctx.Context, dbName, tableName ast.C
 		return ret
 	}
 
-	s1 := removeClusteredIndexComment(result.String())
-	s2 := removeClusteredIndexComment(result2.String())
+	// Remove masking policy annotations: the real executor adds them via InfoSchema
+	// but the SchemaTracker does not have masking policy info, so strip them before comparing.
+	removeMaskingPolicyComment := func(s string) string {
+		re := regexp.MustCompile(`(?s) /\* MASKING POLICY .+? \*/`)
+		return re.ReplaceAllString(s, "")
+	}
+
+	s1 := removeMaskingPolicyComment(removeClusteredIndexComment(result.String()))
+	s2 := removeMaskingPolicyComment(removeClusteredIndexComment(result2.String()))
 
 	// Remove shard_row_id_bits and pre_split_regions comments.
 	if ctx.GetSessionVars().ShardRowIDBits != 0 || ctx.GetSessionVars().PreSplitRegions != 0 {
@@ -280,6 +291,11 @@ func (d *Checker) CreateView(ctx sessionctx.Context, stmt *ast.CreateViewStmt) e
 
 // CreateMaterializedViewLog implements the DDL interface.
 func (d *Checker) CreateMaterializedViewLog(ctx sessionctx.Context, stmt *ast.CreateMaterializedViewLogStmt) error {
+	// Keep real DDL and tracker updates in the same order when concurrent
+	// IF NOT EXISTS statements specify different log definitions.
+	d.mviewLogMu.Lock()
+	defer d.mviewLogMu.Unlock()
+
 	err := d.realExecutor.CreateMaterializedViewLog(ctx, stmt)
 	if err != nil || d.closed.Load() {
 		return err
@@ -360,6 +376,7 @@ func (d *Checker) RefreshMaterializedViewCompleteOutOfPlaceCutover(
 	oldMViewID int64,
 	shadowTableID int64,
 	buildReadTSO uint64,
+	buildSources []model.MViewRefreshSource,
 	expectedOldMViewRevision *uint64,
 	expectedLastSuccessReadTSO uint64,
 	expectedLastSuccessReadTSONull bool,
@@ -374,6 +391,7 @@ func (d *Checker) RefreshMaterializedViewCompleteOutOfPlaceCutover(
 		oldMViewID,
 		shadowTableID,
 		buildReadTSO,
+		buildSources,
 		expectedOldMViewRevision,
 		expectedLastSuccessReadTSO,
 		expectedLastSuccessReadTSONull,

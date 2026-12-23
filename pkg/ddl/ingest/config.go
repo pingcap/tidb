@@ -123,6 +123,7 @@ func generateLocalEngineConfig(ts uint64) *backend.EngineConfig {
 			Compact:            true,
 			CompactThreshold:   int64(compactMemory),
 			CompactConcurrency: compactConcurrency,
+			SkipMergeOnLowDisk: true,
 			BlockSize:          16 * 1024, // using default for DDL
 		},
 		TableInfo:   &importdef.TableInfo{},

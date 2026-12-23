@@ -189,7 +189,8 @@ const (
 	AnalyzeStateSkipped = 2
 	// AnalyzeStateDone means the analyze process is done.
 	AnalyzeStateDone = 3
-	// AnalyzeStateTimeout means the analyze process is timed out.
+	// AnalyzeStateTimeout means the analyze process is timed out. Only jobs from
+	// earlier versions have it, because the DDL now waits until the analyze ends.
 	AnalyzeStateTimeout = 4
 	// AnalyzeStateFailed means the analyze process is failed.
 	AnalyzeStateFailed = 5
