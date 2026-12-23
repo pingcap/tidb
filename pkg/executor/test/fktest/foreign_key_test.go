@@ -2946,12 +2946,12 @@ func TestForeignKeyOnUpdateCurrentTimestamp(t *testing.T) {
 		// Plain INSERT into parent does not add FK triggers for ON UPDATE CURRENT_TIMESTAMP.
 		assertNoFKPlan(t, tk, "INSERT INTO doc (id, body) VALUES (99, 'new')")
 
-		// Child side: implicit rev_ts bump on UPDATE (PointGet and non-PointGet) and upsert must fail with 1452.
-		tk.MustExec("INSERT INTO note VALUES (40, 'n1', 2, (SELECT rev_ts FROM doc WHERE id = 2))")
+		// Child side: reference doc row 3 (still at oldTS) so the implicit bump is independent of wall-clock timing.
+		tk.MustExec(fmt.Sprintf("INSERT INTO note VALUES (40, 'n1', 3, '%s')", oldTS))
 		tk.MustGetDBError("UPDATE note SET txt = 'n2' WHERE id = 40", plannererrors.ErrNoReferencedRow2)
 		tk.MustGetDBError("UPDATE note SET txt = 'n2' WHERE txt = 'n1'", plannererrors.ErrNoReferencedRow2)
 		tk.MustGetDBError(fmt.Sprintf(
-			"INSERT INTO note (id, txt, doc_id, doc_rev_ts) VALUES (40, 'x', 2, '%s') ON DUPLICATE KEY UPDATE txt = 'n2'",
+			"INSERT INTO note (id, txt, doc_id, doc_rev_ts) VALUES (40, 'x', 3, '%s') ON DUPLICATE KEY UPDATE txt = 'n2'",
 			oldTS,
 		), plannererrors.ErrNoReferencedRow2)
 		tk.MustQuery(`SELECT n.id, n.txt, EXISTS (SELECT 1 FROM doc d WHERE d.id = n.doc_id AND d.rev_ts = n.doc_rev_ts) FROM note n`).Check(testkit.Rows("40 n1 1"))
@@ -3058,11 +3058,20 @@ func TestForeignKeyOnUpdateCurrentTimestamp(t *testing.T) {
 			KEY (q_id, q_rev_year),
 			CONSTRAINT fk_qgen_pin FOREIGN KEY (q_id, q_rev_year) REFERENCES q_gen (id, rev_year)
 		)`)
-		assertNoFKPlan(t, tk, "UPDATE src JOIN q_gen ON src.id = q_gen.id SET src.qty = q_gen.qty + 1 WHERE src.id = 1")
+		tk.MustExec(fmt.Sprintf("INSERT INTO q_gen (id, qty, rev_ts) VALUES (1, 50, '%s')", oldTS))
+		tk.MustExec("INSERT INTO q_gen_pin VALUES (10, 1, 2020)")
+		readOnlyGenSQL := "UPDATE src JOIN q_gen ON src.id = q_gen.id SET src.qty = q_gen.qty + 1 WHERE src.id = 1"
+		assertNoFKPlan(t, tk, readOnlyGenSQL)
+		tk.MustExec(readOnlyGenSQL)
+		tk.MustQuery("SELECT qty FROM src WHERE id = 1").Check(testkit.Rows("51"))
+		tk.MustQuery(fmt.Sprintf("SELECT rev_ts = '%s' FROM q_gen WHERE id = 1", oldTS)).Check(testkit.Rows("1"))
 	})
 
 	t.Run("NoopUpdateAndExplicitAssignment", func(t *testing.T) {
 		tk := newTK(t)
+		tk.MustExec("SET time_zone = '+00:00'")
+		defer tk.MustExec("SET time_zone = DEFAULT")
+		defer tk.MustExec("SET timestamp = DEFAULT")
 		tk.MustExec(`CREATE TABLE doc (
 			id INT PRIMARY KEY,
 			body VARCHAR(20),
@@ -3115,6 +3124,56 @@ func TestForeignKeyOnUpdateCurrentTimestamp(t *testing.T) {
 		tk.MustQuery(fmt.Sprintf("SELECT body, rev_ts = '%s' FROM doc WHERE id = 3", oldTS)).Check(testkit.Rows("c2 1"))
 		tk.MustExec("UPDATE note SET txt = 'n2', doc_rev_ts = doc_rev_ts WHERE id = 40")
 		tk.MustQuery(fmt.Sprintf("SELECT txt, doc_rev_ts = '%s' FROM note WHERE id = 40", oldTS)).Check(testkit.Rows("n2 1"))
+
+		// Body-only UPDATE / upsert where implicit TIMESTAMP evaluates to the same value must not trigger ON UPDATE SET NULL.
+		tk.MustExec("SET timestamp = 1577836800") // 2020-01-01 00:00:00 UTC
+		tk.MustExec("UPDATE p_sn SET body = 'a2' WHERE id = 1")
+		tk.MustQuery(fmt.Sprintf("SELECT body, rev_ts = '%s' FROM p_sn WHERE id = 1", oldTS)).Check(testkit.Rows("a2 1"))
+		tk.MustQuery(fmt.Sprintf("SELECT p_ts = '%s' FROM c_sn WHERE id = 10", oldTS)).Check(testkit.Rows("1"))
+		tk.MustExec("INSERT INTO p_sn (id, body) VALUES (1, 'x') ON DUPLICATE KEY UPDATE body = 'a3'")
+		tk.MustQuery(fmt.Sprintf("SELECT body, rev_ts = '%s' FROM p_sn WHERE id = 1", oldTS)).Check(testkit.Rows("a3 1"))
+		tk.MustQuery(fmt.Sprintf("SELECT p_ts = '%s' FROM c_sn WHERE id = 10", oldTS)).Check(testkit.Rows("1"))
+
+		// Explicit assignment preserving rev_ts keeps child intact; a real timestamp bump triggers SET NULL.
+		tk.MustExec("SET timestamp = DEFAULT")
+		tk.MustExec("UPDATE p_sn SET body = 'a4', rev_ts = rev_ts WHERE id = 1")
+		tk.MustQuery(fmt.Sprintf("SELECT body, rev_ts = '%s' FROM p_sn WHERE id = 1", oldTS)).Check(testkit.Rows("a4 1"))
+		tk.MustQuery(fmt.Sprintf("SELECT p_ts = '%s' FROM c_sn WHERE id = 10", oldTS)).Check(testkit.Rows("1"))
+		tk.MustExec("UPDATE p_sn SET body = 'a5' WHERE id = 1")
+		tk.MustQuery("SELECT p_ts FROM c_sn WHERE id = 10").Check(testkit.Rows("<nil>"))
+
+		// STORED generated column YEAR(rev_ts) staying equal across timestamp bumps must not trigger ON UPDATE SET NULL.
+		tk.MustExec(`CREATE TABLE g_sn_parent (
+			id INT PRIMARY KEY,
+			body VARCHAR(20),
+			rev_ts DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+			rev_year INT AS (YEAR(rev_ts)) STORED,
+			UNIQUE KEY uk_gsn (id, rev_year)
+		)`)
+		tk.MustExec(`CREATE TABLE g_sn_child (
+			id INT PRIMARY KEY,
+			p_id INT NULL,
+			p_rev_year INT NULL,
+			KEY (p_id, p_rev_year),
+			CONSTRAINT fk_gsn FOREIGN KEY (p_id, p_rev_year) REFERENCES g_sn_parent (id, rev_year) ON UPDATE SET NULL
+		)`)
+		tk.MustExec(fmt.Sprintf("INSERT INTO g_sn_parent (id, body, rev_ts) VALUES (1, 'a1', '%s')", oldTS))
+		tk.MustExec("INSERT INTO g_sn_child VALUES (10, 1, 2020)")
+
+		tk.MustExec("SET timestamp = 1577923200") // 2020-01-02 00:00:00 UTC
+		tk.MustExec("UPDATE g_sn_parent SET body = 'a2' WHERE id = 1")
+		tk.MustQuery("SELECT body, rev_ts = '2020-01-02 00:00:00.000', rev_year FROM g_sn_parent WHERE id = 1").Check(testkit.Rows("a2 1 2020"))
+		tk.MustQuery("SELECT p_id, p_rev_year FROM g_sn_child WHERE id = 10").Check(testkit.Rows("1 2020"))
+
+		tk.MustExec("SET timestamp = 1578009600") // 2020-01-03 00:00:00 UTC
+		tk.MustExec("INSERT INTO g_sn_parent (id, body) VALUES (1, 'x') ON DUPLICATE KEY UPDATE body = 'a3'")
+		tk.MustQuery("SELECT body, rev_ts = '2020-01-03 00:00:00.000', rev_year FROM g_sn_parent WHERE id = 1").Check(testkit.Rows("a3 1 2020"))
+		tk.MustQuery("SELECT p_id, p_rev_year FROM g_sn_child WHERE id = 10").Check(testkit.Rows("1 2020"))
+
+		tk.MustExec("SET timestamp = DEFAULT")
+		tk.MustExec("UPDATE g_sn_parent SET body = 'a4' WHERE id = 1")
+		tk.MustQuery("SELECT rev_year > 2020 FROM g_sn_parent WHERE id = 1").Check(testkit.Rows("1"))
+		tk.MustQuery("SELECT p_id, p_rev_year FROM g_sn_child WHERE id = 10").Check(testkit.Rows("<nil> <nil>"))
 	})
 
 	t.Run("SelfReferencingFK", func(t *testing.T) {
