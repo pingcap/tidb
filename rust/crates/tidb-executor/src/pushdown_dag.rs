@@ -231,7 +231,7 @@ mod tests {
         assert!(built(&memo, &ctx.clone().with_lazy_clock(None, zone), SHAPE, &plans));
         assert!(built(&memo, &ctx, SHAPE, &plans));
         let vars = Arc::new(tidb_sessionctx::StmtVars::clone(ctx.stmt_vars()));
-        assert!(built(&memo, &ctx.with_stmt_vars(vars), SHAPE, &plans));
+        assert!(built(&memo, &ctx.with_stmt_vars(&vars), SHAPE, &plans));
     }
 
     /// A DAG holding a parameter's value is another one in the next

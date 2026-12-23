@@ -3293,7 +3293,6 @@ impl StmtContextData {
         self.plan_privilege_check = None;
         self.locked_tables = None;
         self.protected_table_mode = None;
-        self.user_vars = None;
         self.prepared_params = None;
         self.txn_store = None;
         self.for_update_store = None;
@@ -3461,8 +3460,8 @@ context_configuration! {
     /// Installs the session's statement variables ([`StmtVars`]): one
     /// pointer, shared with every statement until the session's next `SET`.
     #[must_use]
-    pub fn with_stmt_vars(mut self, vars: Arc<StmtVars>) -> Self {
-        self.vars = vars;
+    pub fn with_stmt_vars(mut self, vars: &Arc<StmtVars>) -> Self {
+        keep_or_share(&mut self.vars, vars);
         self
     }
     /// Captures the task's collation mode without changing process globals.
@@ -4106,8 +4105,10 @@ context_configuration! {
     /// expr` writes THROUGH -- see the field's own doc for why this is a
     /// shared handle rather than a copy.
     #[must_use]
-    pub fn with_user_vars(mut self, user_vars: tidb_variable::user_vars::UserVars) -> Self {
-        self.user_vars = Some(user_vars);
+    pub fn with_user_vars(mut self, user_vars: &tidb_variable::user_vars::UserVars) -> Self {
+        if !self.user_vars.as_ref().is_some_and(|kept| kept.is_same(user_vars)) {
+            self.user_vars = Some(user_vars.clone());
+        }
         self
     }
 
@@ -4115,9 +4116,9 @@ context_configuration! {
     #[must_use]
     pub fn with_readonly_user_vars(
         mut self,
-        readonly_user_vars: Arc<std::collections::HashSet<String>>,
+        readonly_user_vars: &Arc<std::collections::HashSet<String>>,
     ) -> Self {
-        self.readonly_user_vars = readonly_user_vars;
+        keep_or_share(&mut self.readonly_user_vars, readonly_user_vars);
         self
     }
 
@@ -4989,7 +4990,8 @@ statement_context_fields! {
     ],
     // The session's handles a reused context keeps for the session's next
     // statement: every acquisition sets them again (`keep_or_set`), so an
-    // unchanged handle costs no count.
+    // unchanged handle costs no count. The blacklists' would be written by
+    // every connection.
     sticky{
         current_user: None,
         login_user: None,
@@ -5000,6 +5002,11 @@ statement_context_fields! {
         index_usage_collector: None,
         query_cop_store_limiter: None,
         latest_info_schema: None,
+        user_vars: None,
+        readonly_user_vars: empty_string_set(),
+        expr_pushdown_blacklist: empty_pushdown_blacklist(),
+        disabled_logical_rules: empty_string_set(),
+        vars: statement_default_vars(),
     },
     fields{
             enable_redact_log: std::borrow::Cow::Borrowed(tidb_vardef::defaults::DEF_TIDB_REDACT_LOG),
@@ -5057,10 +5064,8 @@ statement_context_fields! {
             locked_tables: session.locked_tables,
             protected_table_mode: None,
             new_collation_enabled: tidb_datatype::new_collation_enabled(),
-            user_vars: None,
             prepared_params: None,
             prepared_execution: false,
-            readonly_user_vars: empty_string_set(),
             prev_last_insert_id: 0,
             prev_row_count: 0,
             last_found_rows: None,
@@ -5110,8 +5115,6 @@ statement_context_fields! {
             cached_plan_digest: None,
             kv_exec_counter: session.kv_exec_counter,
             rpc_interceptor: Default::default(),
-            expr_pushdown_blacklist: empty_pushdown_blacklist(),
-            disabled_logical_rules: empty_string_set(),
             sequences: session.sequences,
             memory: StatementMemorySlot(Some(memory)),
             ddl_sql_mode: session.ddl_sql_mode,
@@ -5142,7 +5145,6 @@ statement_context_fields! {
             statement_class: StatementClass::Other,
             chunk_allocator: None,
             result_write_chunk: None,
-            vars: statement_default_vars(),
     }
 }
 
@@ -10147,6 +10149,50 @@ mod tests {
         assert_eq!(query.type_flags().bits(), 30);
     }
 
+    /// A reused context keeps the last statement's session handles only while
+    /// they are the session's: the next statement reads what was published or
+    /// replaced since.
+    #[test]
+    fn a_reused_context_takes_the_sessions_replaced_handles() {
+        use crate::pushdown_blacklists::PushdownBlacklists;
+        let cache = CachedStmtCtx::new();
+        let blacklists = PushdownBlacklists::default();
+        let acquire = |vars: &Arc<StmtVars>, user_vars: &tidb_variable::user_vars::UserVars, readonly: &Arc<std::collections::HashSet<String>>| {
+            cache
+                .acquire_for_query(StatementMemory::default(), StmtContextSessionState::default())
+                .configure(|ctx| {
+                    let _ = ctx
+                        .with_stmt_vars(vars)
+                        .with_user_vars(user_vars)
+                        .with_readonly_user_vars(readonly)
+                        .refresh_pushdown_blacklists(&blacklists);
+                })
+        };
+        let (vars, user_vars, readonly) = (statement_default_vars(), Default::default(), Arc::default());
+        let first = acquire(&vars, &user_vars, &readonly);
+        let address = Arc::as_ptr(&first.0);
+        drop(first);
+        let same = acquire(&vars, &user_vars, &readonly);
+        assert_eq!(Arc::as_ptr(&same.0), address, "the context is reused");
+        assert!(Arc::ptr_eq(&same.vars, &vars) && !same.is_logical_rule_disabled("join_reorder"));
+        drop(same);
+
+        blacklists.publish_rules(["join_reorder".to_owned()].into());
+        blacklists.publish_expressions([("lower".to_owned(), 1)].into());
+        let (vars, user_vars, readonly) = (
+            Arc::new(StmtVars::clone(&vars)),
+            tidb_variable::user_vars::UserVars::new(),
+            Arc::new(["a".to_owned()].into()),
+        );
+        let next = acquire(&vars, &user_vars, &readonly);
+        assert_eq!(Arc::as_ptr(&next.0), address, "the context is reused");
+        assert!(Arc::ptr_eq(&next.vars, &vars));
+        assert!(Arc::ptr_eq(&next.readonly_user_vars, &readonly));
+        assert!(next.user_vars().is_some_and(|kept| kept.is_same(&user_vars)));
+        assert!(next.is_logical_rule_disabled("join_reorder"));
+        assert_eq!(next.expr_pushdown_blacklist().get("lower"), Some(&1));
+    }
+
     /// A reused context keeps the session's handles for the next statement
     /// (an unchanged one is not cloned again), and every acquisition sets
     /// them again: a changed handle replaces the kept one, an absent one
@@ -10406,8 +10452,6 @@ const fn priority_code(priority: tidb_ast::StatementPriority) -> u8 {
     }
 }
 
-/// A session string the statement keeps: one of the variable's own spellings
-/// is borrowed, anything else copied.
 /// Sets `slot` to `next`, keeping the handle it holds when `next` is that
 /// same handle: a reused context's unchanged session handle costs no count.
 fn keep_or_set<T: ?Sized>(slot: &mut Option<Arc<T>>, next: Option<&Arc<T>>) {
@@ -10418,6 +10462,15 @@ fn keep_or_set<T: ?Sized>(slot: &mut Option<Arc<T>>, next: Option<&Arc<T>>) {
     }
 }
 
+/// [`keep_or_set`] for a handle that is always there.
+fn keep_or_share<T: ?Sized>(slot: &mut Arc<T>, next: &Arc<T>) {
+    if !Arc::ptr_eq(slot, next) {
+        *slot = Arc::clone(next);
+    }
+}
+
+/// A session string the statement keeps: one of the variable's own spellings
+/// is borrowed, anything else copied.
 fn static_or_owned(value: &str, statics: &[&'static str]) -> std::borrow::Cow<'static, str> {
     statics
         .iter()

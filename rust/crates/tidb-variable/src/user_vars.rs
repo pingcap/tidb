@@ -58,6 +58,12 @@ pub struct UserVars {
 }
 
 impl UserVars {
+    /// Whether `other` is this same store.
+    #[must_use]
+    pub fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// Go `NewUserVars`.
     #[must_use]
     pub fn new() -> Self {

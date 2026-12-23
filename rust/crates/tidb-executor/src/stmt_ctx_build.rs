@@ -2041,7 +2041,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     let _ = ctx.with_strict(sql_mode.has_strict_mode());
                 }
                 let _ = ctx
-                    .with_stmt_vars(Arc::clone(&snapshot.stmt_vars))
+                    .with_stmt_vars(&snapshot.stmt_vars)
                     // A GLOBAL `SET` changes it without a new variable-table
                     // generation, so it is read for every statement.
                     .with_enable_redact_log(vars.enable_redact_log())
@@ -2062,8 +2062,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_connection_info(vars.connection_info.as_ref(), &vars.auth_plugin)
                     .with_active_roles(vars.current_user.as_ref().map(|_| &vars.active_roles))
                     .with_connection_id(vars.connection_id)
-                    .with_user_vars(self.user_vars().clone())
-                    .with_readonly_user_vars(Arc::clone(self.readonly_user_vars_ref()))
+                    .with_user_vars(self.user_vars())
+                    .with_readonly_user_vars(self.readonly_user_vars_ref())
                     .with_previous_statement(vars.last_insert_id, vars.prev_row_count)
                     .with_last_found_rows(vars.last_found_rows)
                     .with_client_found_rows(
