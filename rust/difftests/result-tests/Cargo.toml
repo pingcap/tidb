@@ -35,6 +35,7 @@ tidb-planner-init = { path = "../../crates/tidb-planner-init" }
 tidb-breakpoint = { path = "../../crates/tidb-breakpoint", features = ["failpoints"] }
 tidb-build-tags = { path = "../../crates/tidb-build-tags", features = ["failpoints", "intest", "testexport"] }
 tidb-cgroup = { path = "../../crates/tidb-cgroup", features = ["failpoints"] }
+tidb-config-kerneltype = { path = "../../crates/tidb-config-kerneltype", features = ["test-kernel"] }
 tidb-copr = { path = "../../crates/tidb-copr", features = ["test-util"] }
 tidb-cpu = { path = "../../crates/tidb-cpu", features = ["failpoints", "intest"] }
 tidb-ddl = { path = "../../crates/tidb-ddl", features = ["failpoints"] }

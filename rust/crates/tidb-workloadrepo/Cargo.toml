@@ -44,6 +44,7 @@ tidb-config = { path = "../tidb-config" }
 tidb-breakpoint = { path = "../tidb-breakpoint", features = ["failpoints"] }
 tidb-build-tags = { path = "../tidb-build-tags", features = ["failpoints", "intest", "testexport"] }
 tidb-cgroup = { path = "../tidb-cgroup", features = ["failpoints"] }
+tidb-config-kerneltype = { path = "../tidb-config-kerneltype", features = ["test-kernel"] }
 tidb-copr = { path = "../tidb-copr", features = ["test-util"] }
 tidb-cpu = { path = "../tidb-cpu", features = ["failpoints", "intest"] }
 tidb-ddl = { path = "../tidb-ddl", features = ["failpoints"] }

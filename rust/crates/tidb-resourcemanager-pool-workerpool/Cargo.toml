@@ -28,6 +28,7 @@ rand = "0.10"
 tidb-breakpoint = { path = "../tidb-breakpoint", features = ["failpoints"] }
 tidb-build-tags = { path = "../tidb-build-tags", features = ["failpoints", "intest", "testexport"] }
 tidb-cgroup = { path = "../tidb-cgroup", features = ["failpoints"] }
+tidb-config-kerneltype = { path = "../tidb-config-kerneltype", features = ["test-kernel"] }
 tidb-cpu = { path = "../tidb-cpu", features = ["failpoints", "intest"] }
 tidb-dev-unify = { path = "../tidb-dev-unify" }
 tidb-disk = { path = "../tidb-disk", features = ["failpoints", "intest"] }

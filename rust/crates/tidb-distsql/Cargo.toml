@@ -52,7 +52,7 @@ path = "tests/all.rs"
 workspace = true
 
 [dev-dependencies]
-tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
+tidb-config-kerneltype = { path = "../tidb-config-kerneltype", features = ["test-kernel"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }

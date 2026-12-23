@@ -26,6 +26,10 @@
 //! Go selects via the `nextgen` build tag; the Rust crate uses the
 //! equivalent cargo feature `nextgen`. Kernel type is a binary-wide build
 //! choice; components built for different kernel types cannot be mixed.
+//!
+//! Test builds enable the `test-kernel` feature, which reads the kernel type
+//! once per process from [`TEST_KERNEL_ENV`] instead: Go runs its tests under
+//! each build tag, and here one set of test binaries runs under both.
 
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
@@ -34,13 +38,42 @@ use tidb_jemalloc as _;
 const CLASSIC_KERNEL_NAME: &str = "Classic";
 const NEXTGEN_KERNEL_NAME: &str = "Next Generation";
 
+/// The environment variable a test build takes its kernel type from:
+/// `nextgen` or `classic`; unset is the kernel type it was built with.
+#[cfg(feature = "test-kernel")]
+pub const TEST_KERNEL_ENV: &str = "TIDB_TEST_KERNEL";
+
 /// Whether the current kernel type is NextGen (Go `IsNextGen`).
-pub const fn is_next_gen() -> bool {
+#[cfg(not(feature = "test-kernel"))]
+#[inline]
+pub fn is_next_gen() -> bool {
     cfg!(feature = "nextgen")
 }
 
+/// Whether the current kernel type is NextGen (Go `IsNextGen`).
+#[cfg(feature = "test-kernel")]
+#[inline]
+pub fn is_next_gen() -> bool {
+    static NEXT_GEN: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| test_kernel_is_next_gen(std::env::var_os(TEST_KERNEL_ENV).as_deref()));
+    *NEXT_GEN
+}
+
+/// An unknown value fails the test: read as classic, it would pass a NextGen
+/// run that never ran NextGen.
+#[cfg(feature = "test-kernel")]
+fn test_kernel_is_next_gen(value: Option<&std::ffi::OsStr>) -> bool {
+    match value.map(|value| value.to_string_lossy()).as_deref() {
+        None => cfg!(feature = "nextgen"),
+        Some("nextgen") => true,
+        Some("classic") => false,
+        Some(other) => panic!("{TEST_KERNEL_ENV}={other}: want nextgen or classic"),
+    }
+}
+
 /// Whether the current kernel type is Classic (Go `IsClassic`).
-pub const fn is_classic() -> bool {
+#[inline]
+pub fn is_classic() -> bool {
     !is_next_gen()
 }
 
@@ -81,5 +114,15 @@ mod tests {
             assert!(is_match("Next Generation"));
         }
         assert!(!is_match("Unknown"));
+    }
+
+    #[test]
+    fn a_test_build_takes_its_kernel_type_from_the_environment() {
+        let read = |value: &str| test_kernel_is_next_gen(Some(value.as_ref()));
+        assert!(read("nextgen"));
+        assert!(!read("classic"));
+        assert!(std::panic::catch_unwind(|| read("next-gen")).is_err());
+        assert_eq!(test_kernel_is_next_gen(None), cfg!(feature = "nextgen"));
+        assert_eq!(is_next_gen(), test_kernel_is_next_gen(std::env::var_os(TEST_KERNEL_ENV).as_deref()));
     }
 }

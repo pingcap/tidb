@@ -40,7 +40,7 @@ failpoints = ["tidb-failpoint/failpoints"]
 workspace = true
 
 [dev-dependencies]
-tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
+tidb-config-kerneltype = { path = "../tidb-config-kerneltype", features = ["test-kernel"] }
 tidb-structure = { path = "../tidb-structure" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }

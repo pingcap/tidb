@@ -16,6 +16,7 @@
 //! prefix-coverage, partial-index, and columnar-index rules.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::LazyLock;
 
 use serde::de::DeserializeSeed;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -84,7 +85,8 @@ pub const GLOBAL_INDEX_VERSION_V2: u8 = 2;
 /// Go `globalIndexV1Supported`. Go's `init` sets it on the NextGen kernel,
 /// which has no older TiDB to stay compatible with; classic TiDB detects it
 /// when DDL starts.
-static GLOBAL_INDEX_V1_SUPPORTED: AtomicBool = AtomicBool::new(tidb_config_kerneltype::is_next_gen());
+static GLOBAL_INDEX_V1_SUPPORTED: LazyLock<AtomicBool> =
+    LazyLock::new(|| AtomicBool::new(tidb_config_kerneltype::is_next_gen()));
 
 /// Go `SetGlobalIndexV1Supported`.
 pub fn set_global_index_v_1_supported(supported: bool) {
