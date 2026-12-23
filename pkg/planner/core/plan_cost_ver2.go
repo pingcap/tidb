@@ -778,8 +778,8 @@ func getPlanCostVer24PhysicalMergeJoin(pp base.PhysicalPlan, taskType property.T
 	// In the recursive part of a CTE the side without the working table is read (and sorted) again by
 	// every iteration.
 	leftIters, rightIters := cteRescanIterations(p.Children()[0], p.Children()[1])
-	leftChildCost = costusage.MulCostVer2(leftChildCost, leftIters)
-	rightChildCost = costusage.MulCostVer2(rightChildCost, rightIters)
+	leftChildCost = cteRescanCost(leftChildCost, leftIters)
+	rightChildCost = cteRescanCost(rightChildCost, rightIters)
 
 	p.PlanCostVer2 = costusage.SumCostVer2(leftChildCost, rightChildCost, filterCost, groupCost)
 	p.PlanCostInit = true
@@ -843,12 +843,12 @@ func getPlanCostVer24PhysicalHashJoin(pp base.PhysicalPlan, taskType property.Ta
 		// The executor keeps the hash table of the first iteration, so the build side is read once.
 		buildIters = 1
 	}
-	buildChildCost = costusage.MulCostVer2(buildChildCost, buildIters)
-	buildHashCost = costusage.MulCostVer2(buildHashCost, buildIters)
-	buildFilterCost = costusage.MulCostVer2(buildFilterCost, buildIters)
-	probeChildCost = costusage.MulCostVer2(probeChildCost, probeIters)
-	probeHashCost = costusage.MulCostVer2(probeHashCost, probeIters)
-	probeFilterCost = costusage.MulCostVer2(probeFilterCost, probeIters)
+	buildChildCost = cteRescanCost(buildChildCost, buildIters)
+	buildHashCost = cteRescanCost(buildHashCost, buildIters)
+	buildFilterCost = cteRescanCost(buildFilterCost, buildIters)
+	probeChildCost = cteRescanCost(probeChildCost, probeIters)
+	probeHashCost = cteRescanCost(probeHashCost, probeIters)
+	probeFilterCost = cteRescanCost(probeFilterCost, probeIters)
 
 	if taskType == property.MppTaskType { // BCast or Shuffle Join, use mppConcurrency
 		p.PlanCostVer2 = costusage.SumCostVer2(buildChildCost, probeChildCost,
@@ -1145,6 +1145,15 @@ func cteRescanIterations(left, right base.PhysicalPlan) (leftIters, rightIters f
 		return 1, cteRecursiveIterations
 	}
 	return cteRecursiveIterations, 1
+}
+
+// cteRescanCost returns the cost of a part of a join that runs iters times. A part that runs once is
+// returned as it is, so that the cost and its formula do not change outside of a recursive CTE.
+func cteRescanCost(cost costusage.CostVer2, iters float64) costusage.CostVer2 {
+	if iters == 1 {
+		return cost
+	}
+	return costusage.MulCostVer2(cost, iters)
 }
 
 func indexJoinSeekingCostVer2(option *costusage.PlanCostOption, buildRows, numRanges float64, scanFactor costusage.CostVer2Factor) costusage.CostVer2 {
