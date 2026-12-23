@@ -6,7 +6,7 @@
 Why: a Rust frame holds every by-value temporary of every branch inlined
 into the function (128-byte errors, 600-byte requests, whole inner futures),
 so a hot path's stack can reach hundreds of KB while every allocation budget
-passes. `tidb-session`'s `statements_stay_within_their_stack_budgets` is the
+passes. `tidb-session`'s `statements_stay_within_their_budgets` is the
 gate; when it fails, run this on the test binary (or on tidb-server) to see
 which functions hold the stack, then look at a function's slots with
 `stack-slot-audit.py`.

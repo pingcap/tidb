@@ -548,7 +548,7 @@ scheduling applies to every KV wait.
   (e2 rerun in the same chain: 31.1k / 34.1k), read_write 35.3k / 37.6k ->
   36.3k / 43.6k (Go 39.4k / 45.7k).
 - [x] D9 guards for what the allocation budgets cannot see (2026-12-18):
-  `statements_stay_within_their_stack_budgets` (tidb-session; stack per
+  `statements_stay_within_their_budgets` (tidb-session; stack per
   statement shape by painting, `tidb_goruntime::proc::stack_used_by`:
   point select 49.8 KB, index read 146.5 KB, autocommit update 179.6 KB, a
   sysbench-style write transaction 265.5 KB), `rust/scripts/stack-chain.sh`

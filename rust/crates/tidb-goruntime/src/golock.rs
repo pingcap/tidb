@@ -547,7 +547,7 @@ mod tests {
 
 /// Lock acquisitions by the calling thread, in builds with the `lock-count`
 /// feature (the test builds): what a statement's lock budget counts
-/// (tidb-session's `statements_stay_within_their_lock_budgets`).
+/// (tidb-session's `statements_stay_within_their_budgets`).
 ///
 /// Go takes no lock to reach state its goroutine owns; here interior
 /// mutability behind `&self` is a `Mutex`, and every acquisition is two

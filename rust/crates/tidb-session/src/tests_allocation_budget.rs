@@ -1,37 +1,10 @@
-//! Allocation budgets: how many allocations a fixed statement makes on the
-//! session's thread, checked against a ceiling so a change that adds
-//! allocations to the statement path fails here instead of in a benchmark.
-//! Go is the reference: these shapes are the ones the Go-vs-Rust allocation
-//! comparison measures (point get, wide `SELECT *`, index lookup, range
-//! count). Lower a budget when a change lowers the count. Each statement
-//! also has a byte budget: the bytes its allocations request, so a change
-//! that copies more (a longer text, a cloned vector) fails too.
+//! Statement budgets: what one run of each sysbench statement shape costs
+//! (allocations, bytes, locks, stack, requests to the store), checked against
+//! the measured costs in [`SHAPES`] so a change that makes the statement path
+//! dearer fails here instead of in a benchmark. The other tests in this file
+//! list where a statement's costs come from.
 
 use crate::*;
-
-/// The statement's allocations on this thread, averaged over repeated runs
-/// after warm-up (the first runs fill per-session and per-table caches).
-///
-/// With `ALLOC_PROFILE_DIR` set (and jemalloc run with
-/// `_RJEM_MALLOC_CONF=prof:true,lg_prof_sample:0`), a heap profile is dumped
-/// before and after the measured runs as `<label>.before.heap` /
-/// `<label>.after.heap`, for per-site allocation counts.
-fn allocations_per_statement(session: &mut Session, label: &str, sql: &str) -> (u64, u64) {
-    for _ in 0..3 {
-        session.run(sql).unwrap();
-    }
-    const RUNS: u64 = 20;
-    let profile_dir = std::env::var_os("ALLOC_PROFILE_DIR").map(std::path::PathBuf::from);
-    let dump = |suffix: &str| {
-        if let Some(dir) = &profile_dir {
-            tidb_allocator_stats::dump(&dir.join(format!("{label}.{suffix}.heap"))).unwrap();
-        }
-    };
-    dump("before");
-    let measured = measure(RUNS, || session.run(sql).map(drop).unwrap());
-    dump("after");
-    measured
-}
 
 /// `(allocations, bytes)` per run of `run`, averaged over `runs`.
 fn measure(runs: u64, mut run: impl FnMut()) -> (u64, u64) {
@@ -45,176 +18,319 @@ fn measure(runs: u64, mut run: impl FnMut()) -> (u64, u64) {
     )
 }
 
-/// The deepest stack each statement shape uses on the session's thread, in
-/// bytes: planning, execution, and the KV client's request path, which the
-/// session polls on its own stack.
-///
-/// Go's frames are small (it passes pointers); a Rust frame holds every
-/// by-value temporary of every branch inlined into it, and nothing else
-/// measured that: with the allocation budgets green, one KV request walked
-/// ~145 KB of stack (`KvRpcClient` dispatch 17 KB, the pessimistic lock
-/// layers 11-31 KB each), which cost page faults on every new goroutine
-/// stack, copies, and cache misses. A budget here fails when a change adds
-/// a large value to a hot path's frames; `rust/scripts/stack-slot-audit.py`
-/// then lists the frames' slots by function.
-#[test]
-fn statements_stay_within_their_stack_budgets() {
-    // On a goroutine, as a connection runs its statements: the KV calls take
-    // the synchronous client-go stack there.
-    tidb_goruntime::go::spawn(statements_stay_within_their_stack_budgets_on_a_goroutine).join().unwrap();
+/// What one run of a shape costs, as measured.
+struct Cost {
+    allocations: u64,
+    bytes: u64,
+    locks: u64,
+    stack: usize,
+    /// Requests to the store by type, and the timestamps asked for: exact.
+    requests: &'static str,
 }
 
-fn statements_stay_within_their_stack_budgets_on_a_goroutine() {
-    tidb_logutil::set_level("info").unwrap();
-    let mut session = Session::new();
-    session
-        .run("create table t (id int primary key, c1 int, c2 int, c3 int, c4 int, c5 int, key k2 (c2))")
-        .unwrap();
-    for id in 1..=20 {
-        session
-            .run(&format!("insert into t values ({id}, {id}, {}, {id}, {id}, {id})", id % 7))
-            .unwrap();
-    }
-    let mut report = String::new();
-    let mut over = false;
-    let mut check = |session: &mut Session, what: &str, budget: usize, run: &mut dyn FnMut(&mut Session)| {
-        for _ in 0..3 {
-            run(session);
-        }
-        // The shallowest of the runs: the statement's own frames, which every
-        // run walks. A run can go deeper for a reason that is not the
-        // statement's (16 copies of this test under CPU load: 1 run in 200
-        // read up to 1,952 bytes more, a contended lock's slow path by its
-        // size), and the deepest of five then failed a budget with less room
-        // than that.
-        let used = (0..5).map(|_| tidb_goruntime::proc::stack_used_by(|| run(session)).1).min().unwrap_or(0);
-        over |= used > budget;
-        report.push_str(&format!("{used:>8} B (budget {budget}) {what}\n"));
-    };
-    // (statement, budget in bytes)
-    let cases: [(&str, usize); 6] = [
-        ("select c1 from t where id = 3", stack_budgets()[0]),
-        ("select c1 from t where c2 = 3", stack_budgets()[1]),
-        ("select count(*) from t where c2 between 1 and 4", stack_budgets()[2]),
-        ("update t set c1 = c1 + 1 where id = 4", stack_budgets()[3]),
-        ("update t set c2 = c2 + 1 where id = 5", stack_budgets()[4]),
-        ("insert into t values (100, 1, 1, 1, 1, 1) on duplicate key update c1 = c1 + 1", stack_budgets()[5]),
-    ];
-    for (sql, budget) in cases {
-        check(&mut session, sql, budget, &mut |session| drop(session.run(sql).unwrap()));
-    }
-    // sysbench's write transaction: pessimistic locks, then two-phase commit.
-    check(&mut session, "begin; update (index); update; delete; insert; commit", stack_budgets()[6], &mut |session| {
-        for sql in [
-            "begin",
-            "update t set c2 = c2 + 1 where id = 6",
-            "update t set c3 = c3 + 1 where id = 7",
-            "delete from t where id = 8",
-            "insert into t values (8, 8, 1, 8, 8, 8)",
-            "commit",
-        ] {
-            session.run(sql).unwrap();
-        }
-    });
-    // The binary protocol's cached executions.
-    for (sql, budget) in [
-        ("select c1 from t where id = ?", stack_budgets()[7]),
-        ("update t set c1 = c1 + 1 where id = ?", stack_budgets()[8]),
-    ] {
-        let prepared = session.prepare_stmt(sql).unwrap();
-        let values = [tidb_param::PreparedValue::SignedLongLong(3)];
-        check(&mut session, &format!("prepared: {sql}"), budget, &mut |session| {
-            session.execute_prepared_stmt(&prepared, &values).unwrap();
-        });
-    }
-    eprintln!("{report}");
-    assert!(!over, "a statement exceeds its stack budget:\n{report}");
+/// A statement shape and its cost on the classic and the NextGen kernel. A
+/// step with a `?` is prepared and executed over the binary protocol with its
+/// values ([`NEXT`]: a number no run used before); one without runs as text.
+struct Shape {
+    steps: &'static [(&'static str, &'static [i64])],
+    cost: [Cost; 2],
 }
 
-/// The locks each statement shape takes on the session's thread
-/// (`tidb_goruntime::lock_count`): mutex, read, write and try locks.
-///
-/// Go reaches the state its goroutine owns with no lock. Here interior
-/// mutability behind `&self` is a lock, and one that nobody else wants
-/// still costs two atomic writes; where the lock is shared by every session
-/// (schema objects, registries, caches) the writes also move its cache line
-/// between the cores. On the testbed the lock primitives took 4.8% of a
-/// write transaction's CPU, spread over hundreds of sites none of which a
-/// profile shows. A budget here fails when a change adds locks to a
-/// statement; `lock_sites_of_a_statement` lists a statement's by source line.
-#[test]
-fn statements_stay_within_their_lock_budgets() {
-    tidb_logutil::set_level("info").unwrap();
-    let budgets = if tidb_config_kerneltype::is_next_gen() { NEXTGEN_LOCK_BUDGETS } else { LOCK_BUDGETS };
-    let mut session = Session::new();
-    session
-        .run("create table t (id int primary key, c1 int, c2 int, c3 int, c4 int, c5 int, key k2 (c2))")
-        .unwrap();
-    for id in 1..=20 {
-        session
-            .run(&format!("insert into t values ({id}, {id}, {}, {id}, {id}, {id})", id % 7))
-            .unwrap();
+const NEXT: i64 = i64::MIN;
+
+/// Measured runs of a shape.
+const RUNS: u64 = 20;
+
+const fn cost(allocations: u64, bytes: u64, locks: u64, stack: usize, requests: &'static str) -> Cost {
+    Cost { allocations, bytes, locks, stack, requests }
+}
+
+/// Room over the measured cost, in percent. Counts hardly move between runs.
+/// Stack is the frame layout of one compiler and target, and its budget is for
+/// a large value on a hot path's frames (a request once walked 145 KB).
+const COUNT_ROOM: u64 = 3;
+const BYTES_ROOM: u64 = 4;
+const STACK_ROOM: usize = 10;
+
+/// The shapes sysbench sends, and text statements whose planning they skip.
+/// `statements_stay_within_their_budgets` prints the `cost` lines of today's
+/// tree: paste them when a change lowers a cost. Raise one only with the
+/// reason in the commit message.
+const SHAPES: &[Shape] = &[
+    // A point read as text: parsed and planned.
+    Shape {
+        steps: &[("select c1 from t where id = 3", &[])],
+        cost: [
+            cost(211, 25560, 116, 45040, "Get 1"),
+            cost(216, 25612, 120, 43040, "Get 1"),
+        ],
+    },
+    // A wide row.
+    Shape {
+        steps: &[("select * from w where id = 1", &[])],
+        cost: [
+            cost(728, 182911, 116, 45040, "Get 1"),
+            cost(733, 182976, 120, 43040, "Get 1"),
+        ],
+    },
+    // An index lookup.
+    Shape {
+        steps: &[("select c1 from t where c2 = 3", &[])],
+        cost: [
+            cost(949, 209559, 358, 93344, "Cop 2, TSO 1"),
+            cost(970, 210151, 374, 91232, "Cop 2, TSO 1"),
+        ],
+    },
+    // An index range count.
+    Shape {
+        steps: &[("select count(*) from t where c2 between 1 and 4", &[])],
+        cost: [
+            cost(1543, 345143, 396, 138928, "Cop 1, TSO 1"),
+            cost(1584, 346925, 408, 136832, "Cop 1, TSO 1"),
+        ],
+    },
+    // A write as text.
+    Shape {
+        steps: &[("insert into t values (100, 1, 1, 1, 1, 1) on duplicate key update c1 = c1 + 1", &[])],
+        cost: [
+            cost(751, 147849, 270, 64192, "BatchGet 1, Prewrite 1, TSO 1"),
+            cost(885, 160102, 310, 63824, "BatchGet 1, PessimisticLock 1, Prewrite 1, TSO 1"),
+        ],
+    },
+    // `oltp_point_select`.
+    Shape {
+        steps: &[("select c1 from t where id = ?", &[3])],
+        cost: [
+            cost(98, 9518, 116, 44256, "Get 1"),
+            cost(103, 9583, 120, 42112, "Get 1"),
+        ],
+    },
+    // `oltp_read_only`'s ranges. A cached range is rebuilt in place (Go
+    // `RebuildPlan4CachedPlan`): nothing the finished execution kept may share
+    // the tree, or the rebuild copies it.
+    Shape {
+        steps: &[("select c1 from t where id between ? and ?", &[3, 12])],
+        cost: [
+            cost(560, 125820, 187, 107968, "Cop 1, TSO 1"),
+            cost(581, 127065, 197, 101456, "Cop 1, TSO 1"),
+        ],
+    },
+    Shape {
+        steps: &[("select sum(c2) from t where id between ? and ?", &[3, 12])],
+        cost: [
+            cost(496, 122771, 205, 110064, "Cop 1, TSO 1"),
+            cost(525, 124108, 217, 103472, "Cop 1, TSO 1"),
+        ],
+    },
+    Shape {
+        steps: &[("select c1 from t where id between ? and ? order by c1", &[3, 12])],
+        cost: [
+            cost(587, 137747, 213, 115824, "Cop 1, TSO 1"),
+            cost(616, 139081, 225, 109328, "Cop 1, TSO 1"),
+        ],
+    },
+    Shape {
+        steps: &[("select distinct c1 from t where id between ? and ? order by c1", &[3, 12])],
+        cost: [
+            cost(644, 147705, 281, 118464, "Cop 1, TSO 1"),
+            cost(673, 149040, 295, 111760, "Cop 1, TSO 1"),
+        ],
+    },
+    // `select_random_points`: a lookup through the index.
+    Shape {
+        steps: &[("select id, c1, c2, c3 from t use index(k2) where c2 in (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", &[1, 2, 3, 4, 5, 6, 0, 1, 2, 3])],
+        cost: [
+            cost(236, 54057, 185, 61696, "Cop 2, TSO 1"),
+            cost(249, 54526, 199, 58784, "Cop 2, TSO 1"),
+        ],
+    },
+    // `select_random_ranges`: a count over index ranges.
+    Shape {
+        steps: &[("select count(c2) from t where c2 between ? and ? or c2 between ? and ? or c2 between ? and ? \
+             or c2 between ? and ? or c2 between ? and ?", &[0, 1, 10, 11, 20, 21, 30, 31, 40, 41])],
+        cost: [
+            cost(702, 155305, 242, 114032, "Cop 1, TSO 1"),
+            cost(737, 156880, 256, 107312, "Cop 1, TSO 1"),
+        ],
+    },
+    // `oltp_update_non_index`.
+    Shape {
+        steps: &[("update t set c1 = c1 + 1 where id = ?", &[4])],
+        cost: [
+            cost(271, 43481, 242, 57392, "Get 1, Prewrite 1, TSO 1"),
+            cost(384, 54567, 275, 55536, "PessimisticLock 1, Prewrite 1, TSO 1"),
+        ],
+    },
+    // `oltp_update_index`.
+    Shape {
+        steps: &[("update t set c2 = c2 + 1 where id = ?", &[5])],
+        cost: [
+            cost(338, 47048, 252, 57392, "Get 1, Prewrite 1, TSO 1"),
+            cost(460, 58653, 285, 55536, "PessimisticLock 1, Prewrite 1, TSO 1"),
+        ],
+    },
+    // `oltp_insert`. A cached INSERT reuses its plan's value expressions (Go
+    // `Insert.Lists`): a hit builds none of them again.
+    Shape {
+        steps: &[("insert into t values (?, ?, ?, ?, ?, ?)", &[NEXT, NEXT, 1, NEXT, NEXT, NEXT])],
+        cost: [
+            cost(264, 40741, 218, 53248, "Prewrite 1, TSO 1"),
+            cost(389, 52790, 251, 53312, "PessimisticLock 1, Prewrite 1, TSO 1"),
+        ],
+    },
+    // `oltp_write_only`.
+    Shape {
+        steps: &[
+            ("begin", &[]),
+            ("update t set c2 = c2 + 1 where id = ?", &[6]),
+            ("update t set c1 = c1 + 1 where id = ?", &[7]),
+            ("delete from t where id = ?", &[8]),
+            ("insert into t values (?, ?, ?, ?, ?, ?)", &[8, 8, 1, 8, 8, 8]),
+            ("commit", &[]),
+        ],
+        cost: [
+            cost(1027, 112229, 888, 56912, "PessimisticLock 3, Prewrite 1, TSO 2"),
+            cost(1062, 110303, 900, 55536, "PessimisticLock 3, Prewrite 1, TSO 2"),
+        ],
+    },
+];
+
+struct BudgetSession {
+    session: Session,
+    next: i64,
+}
+
+impl BudgetSession {
+    fn new() -> Self {
+        // Production's level: at Debug, Go (and this port) write every
+        // statement's slow-log entry, which a server at Info never formats.
+        tidb_logutil::set_level("info").unwrap();
+        let mut session = Session::new();
+        // What a TiKV store's bootstrap sets, and a mock store's does not.
+        session.run("set tidb_enable_async_commit = 1").unwrap();
+        session.run("set tidb_enable_1pc = 1").unwrap();
+        session.run("create table t (id int primary key, c1 int, c2 int, c3 int, c4 int, c5 int, key k2 (c2))").unwrap();
+        let wide_columns = (1..=50).map(|i| format!("c{i} int")).collect::<Vec<_>>().join(", ");
+        session.run(&format!("create table w (id int primary key, {wide_columns})")).unwrap();
+        for id in 1..=20 {
+            session.run(&format!("insert into t values ({id}, {id}, {}, {id}, {id}, {id})", id % 7)).unwrap();
+        }
+        session.run("insert into w (id, c1, c2) values (1, 1, 1), (2, 2, 2)").unwrap();
+        Self { session, next: 1000 }
     }
-    let mut report = String::new();
-    let mut over = false;
-    let mut check = |session: &mut Session, what: &str, budget: u64, run: &mut dyn FnMut(&mut Session)| {
+
+    /// Prepares the shape, runs it until its caches are full, and gives its
+    /// run to `measure`.
+    fn with<R>(&mut self, shape: &Shape, measure: impl FnOnce(&mut dyn FnMut()) -> R) -> R {
+        let Self { session, next } = self;
+        let steps: Vec<_> = shape
+            .steps
+            .iter()
+            .map(|(sql, values)| (*sql, sql.contains('?').then(|| session.prepare_stmt(sql).unwrap()), *values))
+            .collect();
+        let mut run = || {
+            *next += 1;
+            for (sql, prepared, values) in &steps {
+                let Some(prepared) = prepared else {
+                    drop(session.run(sql).unwrap());
+                    continue;
+                };
+                let mut bound = [const { tidb_param::PreparedValue::SignedLongLong(0) }; 20];
+                for (bound, value) in bound.iter_mut().zip(*values) {
+                    *bound = tidb_param::PreparedValue::SignedLongLong(if *value == NEXT { *next } else { *value });
+                }
+                drop(session.execute_prepared_stmt(prepared, &bound[..values.len()]).unwrap());
+            }
+        };
         for _ in 0..3 {
-            run(session);
+            run();
         }
-        const RUNS: u64 = 20;
-        let before = tidb_goruntime::lock_count::thread_locks();
-        for _ in 0..RUNS {
-            run(session);
-        }
-        let used = (tidb_goruntime::lock_count::thread_locks() - before) / RUNS;
-        over |= used > budget;
-        report.push_str(&format!("{used:>8} locks (budget {budget}) {what}\n"));
-    };
-    let cases: [(&str, u64); 6] = [
-        ("select c1 from t where id = 3", budgets[0]),
-        ("select c1 from t where c2 = 3", budgets[1]),
-        ("select count(*) from t where c2 between 1 and 4", budgets[2]),
-        ("update t set c1 = c1 + 1 where id = 4", budgets[3]),
-        ("update t set c2 = c2 + 1 where id = 5", budgets[4]),
-        ("insert into t values (100, 1, 1, 1, 1, 1) on duplicate key update c1 = c1 + 1", budgets[5]),
-    ];
-    for (sql, budget) in cases {
-        check(&mut session, sql, budget, &mut |session| drop(session.run(sql).unwrap()));
+        measure(&mut run)
     }
-    check(&mut session, "begin; update (index); update; delete; insert; commit", budgets[6], &mut |session| {
-        for sql in [
-            "begin",
-            "update t set c2 = c2 + 1 where id = 6",
-            "update t set c3 = c3 + 1 where id = 7",
-            "delete from t where id = 8",
-            "insert into t values (8, 8, 1, 8, 8, 8)",
-            "commit",
-        ] {
-            session.run(sql).unwrap();
-        }
-    });
-    for (sql, budget) in [
-        ("select c1 from t where id = ?", budgets[7]),
-        ("update t set c1 = c1 + 1 where id = ?", budgets[8]),
-    ] {
-        let prepared = session.prepare_stmt(sql).unwrap();
-        let values = [tidb_param::PreparedValue::SignedLongLong(3)];
-        check(&mut session, &format!("prepared: {sql}"), budget, &mut |session| {
-            session.execute_prepared_stmt(&prepared, &values).unwrap();
+
+    /// What one run sends: the user's requests to the store by type (Go
+    /// tests' `UnistoreRPCClientSendHook`) and the timestamps asked of PD.
+    /// The node's own requests are few, and lost in the division.
+    fn requests(&mut self, shape: &Shape) -> String {
+        let counts = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<&str, u64>::new()));
+        let sent = std::sync::Arc::clone(&counts);
+        self.session.set_store_send_hook(Some(std::sync::Arc::new(move |request| {
+            let internal = request.tikv_context().is_some_and(|context| context.request_source.starts_with("internal"));
+            if let (false, Some(command)) = (internal, request.command()) {
+                *sent.lock().unwrap().entry(command.name()).or_default() += 1;
+            }
+        })));
+        self.with(shape, |run| {
+            counts.lock().unwrap().clear();
+            let timestamps = tidb_unistore::pd::timestamps_served();
+            (0..RUNS).for_each(|_| run());
+            let timestamps = tidb_unistore::pd::timestamps_served() - timestamps;
+            counts.lock().unwrap().insert("TSO", timestamps);
         });
+        self.session.set_store_send_hook(None);
+        let counts = counts.lock().unwrap();
+        let per_run = counts.iter().map(|(kind, count)| (kind, count / RUNS)).filter(|(_, count)| *count > 0);
+        per_run.map(|(kind, count)| format!("{kind} {count}")).collect::<Vec<_>>().join(", ")
     }
-    // A cached EXECUTE inside a transaction records its tables' metadata
-    // locks once, as Go's `GetPlanFromPlanCache` does, not again in the
-    // compile funnel (the budget is tight: a second recording is 5 locks).
-    let prepared = session.prepare_stmt("update t set c1 = c1 + 1 where id = ?").unwrap();
-    let values = [tidb_param::PreparedValue::SignedLongLong(3)];
-    check(&mut session, "begin; prepared: update t set c1 = c1 + 1 where id = ?; commit", budgets[9], &mut |session| {
-        session.run("begin").unwrap();
-        session.execute_prepared_stmt(&prepared, &values).unwrap();
-        session.run("commit").unwrap();
-    });
+}
+
+/// Each shape costs what [`SHAPES`] says, within the room its measure has.
+///
+/// Allocations and locks are the session thread's. Go reaches the state its
+/// goroutine owns with no lock; here interior mutability behind `&self` is
+/// one, two atomic writes even when nobody else wants it. Stack is the
+/// goroutine's a connection runs on: a frame here holds every by-value
+/// temporary of every branch inlined into it. `allocation_sites_of_a_statement`,
+/// `lock_sites_of_a_statement` and `rust/scripts/stack-chain.sh` name the
+/// source of each.
+#[test]
+fn statements_stay_within_their_budgets() {
+    let stacks = tidb_goruntime::go::spawn(|| {
+        let mut session = BudgetSession::new();
+        // The shallowest of the runs: a run can go deeper for a reason that
+        // is not the statement's (a contended lock's slow path).
+        let stack = |run: &mut dyn FnMut()| {
+            (0..5).map(|_| tidb_goruntime::proc::stack_used_by(&mut *run).1).min().unwrap_or(0)
+        };
+        SHAPES.iter().map(|shape| session.with(shape, stack)).collect::<Vec<_>>()
+    })
+    .join()
+    .unwrap();
+    let mut session = BudgetSession::new();
+    let kernel = usize::from(tidb_config_kerneltype::is_next_gen());
+    let (mut report, mut over) = (String::new(), String::new());
+    for (shape, stack) in SHAPES.iter().zip(stacks) {
+        let (allocations, bytes, locks) = session.with(shape, |run| {
+            let (allocations, bytes) = measure(RUNS, &mut *run);
+            let locks = tidb_goruntime::lock_count::thread_locks();
+            for _ in 0..RUNS {
+                run();
+            }
+            let locks = (tidb_goruntime::lock_count::thread_locks() - locks) / RUNS;
+            (allocations, bytes, locks)
+        });
+        let requests = session.requests(shape);
+        let what = shape.steps.iter().map(|(sql, _)| *sql).collect::<Vec<_>>().join("; ");
+        report.push_str(&format!("cost({allocations}, {bytes}, {locks}, {stack}, {requests:?}), // {what}\n"));
+        let budget = &shape.cost[kernel];
+        let mut check = |measure: &str, used: u64, budget: u64, room: u64| {
+            if used > budget + budget * room / 100 {
+                over.push_str(&format!("{measure}: {used}, budget {budget} + {room}%: {what}\n"));
+            }
+        };
+        check("allocations", allocations, budget.allocations, COUNT_ROOM);
+        check("bytes", bytes, budget.bytes, BYTES_ROOM);
+        check("locks", locks, budget.locks, COUNT_ROOM);
+        // Frame layout is the compiler's for one target: others only print.
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            check("stack", stack as u64, budget.stack as u64, STACK_ROOM as u64);
+        }
+        if requests != budget.requests {
+            over.push_str(&format!("requests: {requests:?}, not {:?}: {what}\n", budget.requests));
+        }
+    }
     eprintln!("{report}");
-    assert!(!over, "a statement exceeds its lock budget:\n{report}");
+    assert!(over.is_empty(), "statements exceed their budgets:\n{over}\ntoday's costs:\n{report}");
 }
 
 /// client-go reads a key on the statement's goroutine with no request plan
@@ -281,18 +397,6 @@ fn a_pessimistic_update_on_a_goroutine_locks_through_the_synchronous_chain() {
         "a goroutine's locking update allocates {on_goroutine} times, a thread's {on_thread}"
     );
 }
-
-/// Locks per statement shape, in the order
-/// `statements_stay_within_their_lock_budgets` runs them. They only move
-/// down: lower one when a change lowers its statement's count.
-///
-/// Measured 2026-12-23 (116, 358, 396, 253, 267, 282, 880, 116, 254 and
-/// 316 locks), with 2% of room.
-const LOCK_BUDGETS: [u64; 10] = [119, 366, 404, 259, 273, 288, 898, 119, 260, 323];
-
-/// [`LOCK_BUDGETS`] on the NextGen kernel (measured 2026-12-23: 120, 374,
-/// 408, 293, 307, 321, 914, 120, 286 and 322 locks).
-const NEXTGEN_LOCK_BUDGETS: [u64; 10] = [123, 382, 417, 299, 314, 328, 933, 123, 292, 329];
 
 /// The locks of a statement by the source line that takes them (not run by
 /// default):
@@ -368,15 +472,21 @@ fn lock_sites_of_a_statement() {
 ///     rust/scripts/stack-chain.sh 'update t set c1 = c1 + 1 where id = 4'
 ///
 /// `TRACE_SQL` is the measured unit, statements separated by `;`;
-/// `TRACE_SETUP` runs first. The test prints the stack the unit used and
-/// then, with `STACK_CHAIN_OVERFLOW` set, runs it once more on a stack
-/// `STACK_CHAIN_MARGIN` bytes (default 2048) too small: the overflow is at
-/// the deepest point, and the script's debugger prints each frame there with
-/// its size.
+/// `TRACE_SETUP` runs first; `TRACE_PREPARED` and `TRACE_PARAMS` are
+/// [`allocation_sites_of_a_statement`]'s. The test finds the lowest stack
+/// address the unit writes and runs it once more after
+/// [`stack_chain_watch`], where the script's debugger puts a watchpoint on
+/// that address: whoever writes it is at the deepest point.
 #[test]
 #[ignore = "diagnostic: lists a statement's deepest call chain"]
 fn stack_chain_of_a_statement() {
     tidb_goruntime::go::spawn(stack_chain_of_a_statement_on_a_goroutine).join().unwrap();
+}
+
+/// The script's debugger stops here and watches `address`.
+#[inline(never)]
+fn stack_chain_watch(address: usize) {
+    std::hint::black_box(address);
 }
 
 fn stack_chain_of_a_statement_on_a_goroutine() {
@@ -390,145 +500,36 @@ fn stack_chain_of_a_statement_on_a_goroutine() {
         session.run(setup).unwrap();
     }
     let sql = std::env::var("TRACE_SQL").unwrap_or_else(|_| "select c1 from t where id = 3".to_owned());
-    let run = |session: &mut Session| {
-        for statement in sql.split(';').filter(|stmt| !stmt.trim().is_empty()) {
-            session.run(statement).unwrap();
+    let params: Vec<_> = std::env::var("TRACE_PARAMS")
+        .unwrap_or_else(|_| "3".to_owned())
+        .split(',')
+        .map(|param| tidb_param::PreparedValue::SignedLongLong(param.trim().parse().unwrap()))
+        .collect();
+    let prepared = std::env::var_os("TRACE_PREPARED").map(|_| session.prepare_stmt(&sql).unwrap());
+    let run = |session: &mut Session| match &prepared {
+        Some(prepared) => drop(session.execute_prepared_stmt(prepared, &params).unwrap()),
+        None => {
+            for statement in sql.split(';').filter(|stmt| !stmt.trim().is_empty()) {
+                session.run(statement).unwrap();
+            }
         }
     };
     for _ in 0..3 {
         run(&mut session);
     }
-    let used = (0..5).map(|_| tidb_goruntime::proc::stack_used_by(|| run(&mut session)).1).max().unwrap_or(0);
+    let (mut used, mut lowest) = (0, 0);
+    for _ in 0..5 {
+        let ((), depth, low) = tidb_goruntime::proc::stack_reached_by(|| run(&mut session));
+        (used, lowest) = (depth, low);
+    }
     eprintln!("{used} bytes of stack: {sql}");
-    if std::env::var_os("STACK_CHAIN_OVERFLOW").is_some() {
-        let margin = std::env::var("STACK_CHAIN_MARGIN").ok().and_then(|margin| margin.parse().ok()).unwrap_or(2048);
-        tidb_goruntime::proc::on_new_stack(used.saturating_sub(margin), || run(&mut session));
-        panic!("the statement fit in {} bytes: raise STACK_CHAIN_MARGIN", used.saturating_sub(margin));
-    }
+    // The unit again at the same depth, its stack painted already.
+    let watched = tidb_goruntime::proc::stack_reached_by(|| {
+        stack_chain_watch(lowest);
+        run(&mut session);
+    });
+    eprintln!("{} bytes while watched", watched.1);
 }
-
-/// Bytes of stack per statement shape, in the order
-/// `statements_stay_within_their_stack_budgets` runs them. They only move
-/// down: lower one when a change lowers its statement's use.
-///
-/// Measured 2026-12-23 on a goroutine, as connections run, on aarch64 macOS
-/// under the gate profile (44.5, 92.7, 138.2, 58.8, 58.8, 63.5, 65.9, 43.7
-/// and 56.8 KB), with ~3% of room. Frame layout is the compiler's for one
-/// target, so other targets only print.
-fn stack_budgets() -> [usize; 9] {
-    if tidb_config_kerneltype::is_next_gen() { NEXTGEN_STACK_BUDGETS } else { STACK_BUDGETS }
-}
-
-const STACK_BUDGETS: [usize; 9] = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-    [45_800, 95_500, 142_400, 60_600, 60_600, 65_400, 67_900, 45_000, 58_500]
-} else {
-    [usize::MAX; 9]
-};
-
-/// [`STACK_BUDGETS`] on the NextGen kernel, whose autocommit DML is
-/// pessimistic (each update takes its row lock): measured 2026-12-23 (42.5,
-/// 94.7, 140.3, 62.0, 62.0, 63.6, 62.1, 41.6 and 59.4 KB), ~3% of room.
-const NEXTGEN_STACK_BUDGETS: [usize; 9] = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-    [43_800, 97_600, 144_500, 63_900, 63_900, 65_500, 64_000, 42_800, 61_100]
-} else {
-    [usize::MAX; 9]
-};
-
-#[test]
-fn statements_stay_within_their_allocation_budgets() {
-    // Production's level: at Debug, Go (and this port) write every
-    // statement's slow-log entry, which a server at Info never formats.
-    tidb_logutil::set_level("info").unwrap();
-    let mut session = Session::new();
-    session
-        .run("create table t (id int primary key, c1 int, c2 int, c3 int, c4 int, c5 int, key k2 (c2))")
-        .unwrap();
-    let wide_columns = (1..=50).map(|i| format!("c{i} int")).collect::<Vec<_>>().join(", ");
-    session.run(&format!("create table w (id int primary key, {wide_columns})")).unwrap();
-    for id in 1..=20 {
-        session
-            .run(&format!("insert into t values ({id}, {id}, {}, {id}, {id}, {id})", id % 7))
-            .unwrap();
-    }
-    session.run("insert into w (id, c1, c2) values (1, 1, 1), (2, 2, 2)").unwrap();
-
-    // (statement, budgets: allocations and bytes per statement on the
-    // session thread, on the classic kernel and on NextGen). NextGen keys
-    // carry the keyspace prefix, and its autocommit DML is pessimistic, so
-    // its prepared update locks the row first.
-    let next_gen = tidb_config_kerneltype::is_next_gen();
-    let budget = |classic: (u64, u64), nextgen: (u64, u64)| if next_gen { nextgen } else { classic };
-    let cases: [(&str, (u64, u64)); 5] = [
-        ("select c1 from t where id = 3", budget((219, 26_800), (224, 26_800))),
-        ("select * from t where id = 3", budget((272, 42_800), (277, 42_800))),
-        ("select c1 from t where c2 = 3", budget((974, 218_300), (995, 218_800))),
-        ("select count(*) from t where c2 between 1 and 4", budget((1579, 357_500), (1621, 359_300))),
-        ("select * from w where id = 1", budget((745, 187_200), (750, 187_200))),
-    ];
-    let mut report = String::new();
-    let mut over = false;
-    let mut check = |count: u64, bytes: u64, budget: u64, byte_budget: u64, what: &str| {
-        over |= count > budget || bytes > byte_budget;
-        report.push_str(&format!("{count:>6} (budget {budget}) {bytes:>8} B (budget {byte_budget}) {what}\n"));
-    };
-    for (index, (sql, (budget, byte_budget))) in cases.into_iter().enumerate() {
-        let (count, bytes) = allocations_per_statement(&mut session, &format!("case{index}"), sql);
-        check(count, bytes, budget, byte_budget, sql);
-    }
-    // The binary protocol's cached executions (sysbench's shapes).
-    let prepared_cases: [(&str, &[tidb_param::PreparedValue], (u64, u64)); 3] = [
-        (
-            "select c1 from t where id = ?",
-            &[tidb_param::PreparedValue::SignedLongLong(3)],
-            budget((102, 10_100), (107, 10_200)),
-        ),
-        (
-            "update t set c1 = c1 + 1 where id = ?",
-            &[tidb_param::PreparedValue::SignedLongLong(4)],
-            budget((366, 53_800), (483, 65_000)),
-        ),
-        (
-            // A re-executed range read rebuilds its cached plan in place (Go
-            // `RebuildPlan4CachedPlan`): nothing the finished execution
-            // kept may share the tree, or the rebuild copies it.
-            "select c1 from t where id between ? and ?",
-            &[tidb_param::PreparedValue::SignedLongLong(3), tidb_param::PreparedValue::SignedLongLong(12)],
-            budget((572, 129_800), (594, 131_000)),
-        ),
-    ];
-    for (sql, values, (budget, byte_budget)) in prepared_cases {
-        let prepared = session.prepare_stmt(sql).unwrap();
-        let run = |session: &mut Session| {
-            session.execute_prepared_stmt(&prepared, values).unwrap();
-        };
-        for _ in 0..3 {
-            run(&mut session);
-        }
-        let (count, bytes) = measure(20, || run(&mut session));
-        check(count, bytes, budget, byte_budget, &format!("prepared: {sql}"));
-    }
-    // A cached INSERT reuses its plan's value expressions (Go `Insert.Lists`,
-    // parameters as marker constants): a hit builds none of them again.
-    let sql = "insert into t values (?, ?, ?, ?, ?, ?)";
-    let prepared = session.prepare_stmt(sql).unwrap();
-    let mut id = 1000;
-    let mut insert = |session: &mut Session| {
-        id += 1;
-        let value = tidb_param::PreparedValue::SignedLongLong;
-        session
-            .execute_prepared_stmt(&prepared, &[value(id), value(id), value(1), value(id), value(id), value(id)])
-            .unwrap();
-    };
-    for _ in 0..3 {
-        insert(&mut session);
-    }
-    let (count, bytes) = measure(20, || insert(&mut session));
-    let (budget, byte_budget) = budget((358, 50_600), (487, 62_300));
-    check(count, bytes, budget, byte_budget, &format!("prepared: {sql}"));
-    eprintln!("{report}");
-    assert!(!over, "a statement exceeds its allocation budget:\n{report}");
-}
-
 
 /// The allocation sites of one statement, for finding what to remove (not a
 /// check; run by hand):

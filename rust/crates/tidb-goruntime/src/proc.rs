@@ -848,7 +848,7 @@ pub fn maybe_grow<R>(red_zone: usize, stack_size: usize, callback: impl FnOnce()
 
 /// The deepest stack `f` used, in bytes below this call: the measurement
 /// behind the per-statement stack budgets (`tidb-session`'s
-/// `statements_stay_within_their_stack_budgets`).
+/// `statements_stay_within_their_budgets`).
 ///
 /// Go passes pointers and its frames are small; here a function's frame
 /// holds every by-value temporary of every branch the compiler inlined into
@@ -861,8 +861,16 @@ pub fn maybe_grow<R>(red_zone: usize, stack_size: usize, callback: impl FnOnce()
 /// repainted word is where it reached. On a goroutine the bounds are its own
 /// stack's; elsewhere the thread's. At most `STACK_PAINT_MAX` bytes are
 /// painted, so a deeper use reports that much.
-#[inline(never)]
 pub fn stack_used_by<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    let (result, used, _) = stack_reached_by(f);
+    (result, used)
+}
+
+/// [`stack_used_by`] with the lowest address `f` wrote: a debugger that
+/// watches it stops at the deepest point, where it reads the frames of that
+/// chain (`rust/scripts/stack-chain.sh`).
+#[inline(never)]
+pub fn stack_reached_by<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
     const PATTERN: u64 = 0xA5C3_5A3C_A5C3_5A3C;
     const WORD: usize = std::mem::size_of::<u64>();
     // Below this frame and the red zone, and clear of the guard page.
@@ -882,7 +890,7 @@ pub fn stack_used_by<R>(f: impl FnOnce() -> R) -> (R, usize) {
     let top = (sp - SKIP) & !(WORD - 1);
     let window = remaining.saturating_sub(SKIP + GUARD).min(STACK_PAINT_MAX) & !(WORD - 1);
     if window == 0 {
-        return (f(), 0);
+        return (f(), 0, top);
     }
     let low = top - window;
     // Downwards, as the stack grows: a thread stack the OS extends on demand
@@ -901,15 +909,7 @@ pub fn stack_used_by<R>(f: impl FnOnce() -> R) -> (R, usize) {
     while reached < top && unsafe { std::ptr::read_volatile(reached as *const u64) } == PATTERN {
         reached += WORD;
     }
-    (result, top - reached)
-}
-
-/// Runs `f` on a new stack of `bytes` (with a guard page below it), on the
-/// calling thread. With `bytes` just under what [`stack_used_by`] reported
-/// for `f`, it overflows at its deepest point, where a debugger reads the
-/// frames of that chain (`rust/scripts/stack-chain.sh`).
-pub fn on_new_stack<R>(bytes: usize, f: impl FnOnce() -> R) -> R {
-    stacker::grow(bytes, f)
+    (result, top - reached, reached)
 }
 
 /// Go `time.Sleep`.
