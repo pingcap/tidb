@@ -75,8 +75,6 @@ struct Running {
     g: Cell<*const G>,
     /// [`yield_now`] asked to run again after the others (Go `Gosched`).
     yielded: Cell<bool>,
-    /// An address in the frame it last suspended from ([`G::site`]).
-    suspended_at: Cell<usize>,
     /// The goroutine stack's lowest and highest usable addresses
     /// ([`maybe_grow`]).
     stack: (usize, usize),
@@ -540,7 +538,6 @@ fn task(job: impl FnOnce() + 'static, stack_bytes: usize, spawned_at: &'static L
             lock_count: Cell::new(0),
             g: Cell::new(std::ptr::null()),
             yielded: Cell::new(false),
-            suspended_at: Cell::new(0),
             stack: bounds,
             entered: std::cell::RefCell::new(Vec::new()),
             waiter: Cell::new(None),
@@ -564,10 +561,7 @@ fn suspend_running(running: *const Running) {
     debug_assert!(!running.is_null());
     // The runtimes it entered stay entered (see `Running::entered`).
     // SAFETY: a goroutine is running on this thread, so its yielder is live.
-    unsafe {
-        (*running).suspended_at.set(std::ptr::from_ref(&running).addr());
-        (*(*running).yielder.get()).suspend(());
-    }
+    unsafe { (*(*running).yielder.get()).suspend(()) };
 }
 
 /// Waits for `future`: on a goroutine it is polled in place and the
@@ -1499,7 +1493,6 @@ fn run_worker(shared: Arc<Shared>) {
             runnext: UnsafeCell::new(None),
             short: UnsafeCell::new(VecDeque::new()),
             short_streak: Cell::new(0),
-            cohort: Cell::new((0, 0)),
             spare: Cell::new(None),
             picks: Cell::new(0),
             polling: Cell::new(false),
@@ -1618,10 +1611,6 @@ const SHORT_BUDGET: u32 = 4;
 /// 64 threads beyond the spread between runs.
 const BATCHING_BACKLOG: usize = 2;
 
-/// How many goroutines in a row may be taken ahead of a queue's first
-/// ([`LocalSched::take`]).
-const COHORT_PASSES: u32 = 16;
-
 /// How long a runnable transport task waits on its worker before an idle
 /// worker may take it. Go steals any queued goroutine at once and protects
 /// only `runnext` for ~3 us. A transport task (unlike a goroutine, which
@@ -1734,11 +1723,6 @@ struct G {
     /// [`SHORT_RUN_NS`] a wake from another thread puts it in the short
     /// lane ([`LocalSched::push_woken`]).
     run_avg_ns: AtomicU32,
-    /// How deep the stack was when the goroutine last suspended; zero until
-    /// it has. Goroutines that wait at the same place in the same kind of
-    /// statement are equally deep, so this names the code that runs next
-    /// ([`LocalSched::take`]).
-    site: AtomicU32,
     /// [`nanotime`] when the goroutine last became runnable, and how
     /// ([`crate::sched_latency::Kind`]); zero unless sched latencies are
     /// recorded.
@@ -1771,7 +1755,6 @@ impl G {
                 *entry.priority.get_mut() = priority;
                 *entry.deferred.get_mut() = false;
                 *entry.run_avg_ns.get_mut() = 0;
-                *entry.site.get_mut() = 0;
                 *entry.woken_at.get_mut() = 0;
                 *entry.woken_kind.get_mut() = 0;
                 debug_assert!(entry.next_wake.get_mut().is_null());
@@ -1787,7 +1770,6 @@ impl G {
             priority: AtomicU8::new(priority),
             deferred: AtomicBool::new(false),
             run_avg_ns: AtomicU32::new(0),
-            site: AtomicU32::new(0),
             woken_at: AtomicU64::new(0),
             woken_kind: AtomicU8::new(0),
             shared: Arc::clone(&sched.shared),
@@ -2003,10 +1985,6 @@ struct LocalSched {
     short: UnsafeCell<VecDeque<Arc<G>>>,
     /// Short-lane picks in a row ([`SHORT_BUDGET`]).
     short_streak: Cell<u32>,
-    /// The [`G::site`] of the last goroutine taken from a queue, and how many
-    /// were taken past the queue's first since one was taken in order
-    /// ([`Self::take`]).
-    cohort: Cell<(u32, u32)>,
     /// One finished scheduler entry for the next spawn on this worker (Go's gFree).
     spare: Cell<Option<Arc<G>>>,
     picks: Cell<u32>,
@@ -2135,27 +2113,6 @@ impl LocalSched {
         self.shared.picks_waiting.fetch_add(u64::from(waiting), Ordering::Relaxed);
     }
 
-    /// The queue's next goroutine: among its first `look`
-    /// ([`config::Tunables::cohort`]) the one that waited where the last one
-    /// did, else the first. The code a statement runs between two waits is
-    /// larger than the first-level caches, and connections in different
-    /// places evict each other's; those in the same place run one after
-    /// another on code that is already there. The first in the queue is
-    /// passed over [`COHORT_PASSES`] times at most.
-    fn take(&self, queue: &mut VecDeque<Arc<G>>, look: usize) -> Option<Arc<G>> {
-        let (site, passes) = self.cohort.get();
-        if look > 1 && passes < COHORT_PASSES {
-            let same = queue.iter().take(look).position(|g| g.site.load(Ordering::Relaxed) == site);
-            if let Some(index) = same {
-                self.cohort.set((site, if index == 0 { 0 } else { passes + 1 }));
-                return queue.remove(index);
-            }
-        }
-        let g = queue.pop_front()?;
-        self.cohort.set((g.site.load(Ordering::Relaxed), 0));
-        Some(g)
-    }
-
     /// Go `runqget`: `runnext` unless a higher class waits, else the highest
     /// class; every [`STARVATION_PICK`]th pick scans from the lowest class
     /// first and passes over `runnext`, so neither starves the rest.
@@ -2190,13 +2147,10 @@ impl LocalSched {
         // The short lane before the ordinary class, a budget at a time.
         if !short.is_empty() && (self.short_streak.get() < SHORT_BUDGET || queues[normal].is_empty()) {
             self.short_streak.set(self.short_streak.get() + 1);
-            return self.take(short, config::tunables().cohort);
+            return short.pop_front();
         }
         self.short_streak.set(0);
-        self.take(&mut queues[normal], config::tunables().cohort)
-            .or_else(|| queues[normal + 1..].iter_mut().find_map(VecDeque::pop_front))
-            .or_else(|| short.pop_front())
-            .or_else(|| runnext.take())
+        queues[normal..].iter_mut().find_map(VecDeque::pop_front).or_else(|| short.pop_front()).or_else(|| runnext.take())
     }
 
     /// Go `newproc`'s order for the goroutines this worker's goroutines
@@ -2666,10 +2620,6 @@ fn run_g(sched: &LocalSched, g: Arc<G>, current: &Cell<*const Running>) -> u64 {
     let polled = task.resume(&mut cx, current);
     let ended = nanotime();
     g.note_run(ended.saturating_sub(started));
-    if polled.is_pending() {
-        let depth = task.running.stack.1.saturating_sub(task.running.suspended_at.get());
-        g.site.store(u32::try_from(depth).unwrap_or(0), Ordering::Relaxed);
-    }
     sched.polling.set(false);
     match polled {
         Poll::Ready(()) => {
@@ -4196,46 +4146,6 @@ mod tests {
             std::hint::black_box(running());
         }
         println!("running() thread-local read: {:.2} ns", started.elapsed().as_nanos() as f64 / f64::from(rounds));
-    }
-
-    /// Looking ahead, a worker takes the goroutines that waited in the same
-    /// place one after another and passes over the queue's first a bounded
-    /// number of times; not looking ahead, it takes them in order.
-    #[test]
-    fn a_worker_takes_goroutines_that_waited_in_the_same_place_together() {
-        let (in_order, grouped, longest_wait) = spawn(STACK, || {
-            SCHED.with(|sched| {
-                let sched = sched.get().expect("a worker's scheduler");
-                let queue_of = |sites: &[u32]| -> VecDeque<Arc<G>> {
-                    sites
-                        .iter()
-                        .map(|&site| {
-                            let g = G::new(task(Box::new(|| {}), STACK, Location::caller()).unwrap(), Priority::Normal as u8, sched);
-                            g.site.store(site, Ordering::Relaxed);
-                            g
-                        })
-                        .collect()
-                };
-                let take_all = |sites: &[u32], look| {
-                    sched.cohort.set((0, 0));
-                    let mut queue = queue_of(sites);
-                    let taken: Vec<u32> =
-                        std::iter::from_fn(|| sched.take(&mut queue, look)).map(|g| g.site.load(Ordering::Relaxed)).collect();
-                    sched.cohort.set((0, 0));
-                    taken
-                };
-                let mut one_apart = vec![1, 2];
-                one_apart.extend([1; 40]);
-                let longest_wait = take_all(&one_apart, 8).iter().position(|&site| site == 2).unwrap();
-                (take_all(&[1, 2, 1, 2, 1], 0), take_all(&[1, 2, 1, 2, 1], 8), longest_wait)
-            })
-        })
-        .unwrap()
-        .join()
-        .unwrap();
-        assert_eq!(in_order, [1, 2, 1, 2, 1]);
-        assert_eq!(grouped, [1, 1, 1, 2, 2]);
-        assert_eq!(longest_wait, 1 + COHORT_PASSES as usize);
     }
 
     /// A worker runs its highest runnable class first: a High goroutine

@@ -35,10 +35,6 @@ pub(super) struct Tunables {
     /// How often a worker that is running goroutines polls its own sockets.
     /// `TIDB_GOROUTINE_NET_SLICE_US`.
     pub(super) net_slice_ns: u64,
-    /// How far into its queue a worker looks for a goroutine that waited
-    /// where the last one did; zero: it takes them in order.
-    /// `TIDB_GOROUTINE_COHORT`.
-    pub(super) cohort: usize,
 }
 
 impl Tunables {
@@ -51,7 +47,6 @@ impl Tunables {
             io_steal_after_ns: micros("TIDB_GOROUTINE_IO_STEAL_US", super::IO_STEAL_AFTER_NS),
             thief_poll_after_ns: micros("TIDB_GOROUTINE_THIEF_POLL_US", super::THIEF_POLL_AFTER_NS),
             net_slice_ns: micros("TIDB_GOROUTINE_NET_SLICE_US", super::RUN_SLICE_NS),
-            cohort: number("TIDB_GOROUTINE_COHORT").map_or(0, |look| usize::try_from(look).unwrap_or(0)),
         }
     }
 }
