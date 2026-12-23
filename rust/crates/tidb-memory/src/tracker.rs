@@ -524,35 +524,10 @@ impl TrackerArbitration {
     }
 }
 
-/// Go's `mu.children` map, keyed by label. A fixed hasher: the map is
-/// created with every tracker, and std's random one reads thread-local keys
-/// each time (Go's map is nil until the first child attaches). Labels are
-/// small integers: one multiply mixes them (SipHash is for untrusted keys).
-type Children = HashMap<i64, Vec<Arc<Tracker>>, std::hash::BuildHasherDefault<LabelHasher>>;
-
-/// FxHash's mix for one integer key.
-#[derive(Default)]
-struct LabelHasher(u64);
-
-impl std::hash::Hasher for LabelHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.write_u64(u64::from(byte));
-        }
-    }
-
-    fn write_i64(&mut self, value: i64) {
-        self.write_u64(value as u64);
-    }
-
-    fn write_u64(&mut self, value: u64) {
-        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
-    }
-}
+/// Go's `mu.children`, a map from label to the trackers attached under it.
+/// A tracker has a handful of children, so they are one list in attachment
+/// order, searched by label: no hashing, and one allocation for them all.
+type Children = Vec<Arc<Tracker>>;
 
 /// The hierarchical memory tracker (Go `Tracker`). Always used behind an
 /// [`Arc`], mirroring Go's `*Tracker`.
@@ -646,59 +621,32 @@ impl Tracker {
     fn can_clear_orphan_subtree(self: &Arc<Self>) -> bool {
         let children = lock_unpoison(&self.children);
         let mut child_weak_refs = 0usize;
-        for list in children.values() {
-            for child in list {
-                if Arc::strong_count(child) != 1 {
-                    return false;
-                }
-                if child.has_parent.load(SeqCst)
-                    && std::ptr::eq(lock_unpoison(&child.parent).as_ptr(), Arc::as_ptr(self))
-                {
-                    child_weak_refs += 1;
-                }
-                if !child.can_clear_orphan_subtree() {
-                    return false;
-                }
-                if child.has_arbitration.load(SeqCst) {
-                    return false;
-                }
+        for child in children.iter() {
+            if Arc::strong_count(child) != 1 || child.has_arbitration.load(SeqCst) {
+                return false;
+            }
+            if child.has_parent.load(SeqCst)
+                && std::ptr::eq(lock_unpoison(&child.parent).as_ptr(), Arc::as_ptr(self))
+            {
+                child_weak_refs += 1;
+            }
+            if !child.can_clear_orphan_subtree() {
+                return false;
             }
         }
         Arc::weak_count(self) == child_weak_refs && Arc::strong_count(self) == 1
     }
 
     fn try_clear_orphan_children(self: &Arc<Self>) -> bool {
-        let dropped = {
-            let mut children = lock_unpoison(&self.children);
-            let mut child_weak_refs = 0usize;
-            for list in children.values() {
-                for child in list {
-                    if Arc::strong_count(child) != 1 {
-                        return false;
-                    }
-                    if child.has_parent.load(SeqCst)
-                        && std::ptr::eq(lock_unpoison(&child.parent).as_ptr(), Arc::as_ptr(self))
-                    {
-                        child_weak_refs += 1;
-                    }
-                    if !child.can_clear_orphan_subtree() {
-                        return false;
-                    }
-                    if child.has_arbitration.load(SeqCst) {
-                        return false;
-                    }
-                }
-            }
-            if Arc::weak_count(self) != child_weak_refs
-                || Arc::strong_count(self) != 1
-                || self.has_parent.load(SeqCst)
-                || self.has_arbitration.load(SeqCst)
-            {
-                return false;
-            }
-            std::mem::take(&mut *children)
-        };
-        drop(dropped);
+        if !self.can_clear_orphan_subtree()
+            || self.has_parent.load(SeqCst)
+            || self.has_arbitration.load(SeqCst)
+        {
+            return false;
+        }
+        // Nothing else can reach this subtree: its trackers are held by their
+        // parents alone.
+        lock_unpoison(&self.children).clear();
         true
     }
 
@@ -737,7 +685,11 @@ impl Tracker {
         {
             return false;
         }
+        // The emptied list serves the next statement's children.
+        let mut children = std::mem::take(tracker.children.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner));
+        children.clear();
         *tracker = Self::build(label, bytes_limit, false);
+        tracker.children = Mutex::new(children);
         true
     }
 
@@ -984,10 +936,7 @@ impl Tracker {
         if let Some(old) = self.get_parent() {
             old.remove(self);
         }
-        lock_unpoison(&parent.children)
-            .entry(self.label())
-            .or_default()
-            .push(Arc::clone(self));
+        lock_unpoison(&parent.children).push(Arc::clone(self));
         self.set_parent(Some(parent));
         parent.account(self.bytes_consumed());
     }
@@ -1012,21 +961,11 @@ impl Tracker {
     }
 
     fn remove(self: &Arc<Self>, old_child: &Arc<Tracker>) {
-        let label = old_child.label();
-        let mut found = false;
-        {
+        let found = {
             let mut children = lock_unpoison(&self.children);
-            if let Some(list) = children.get_mut(&label) {
-                if let Some(i) = list.iter().position(|c| Arc::ptr_eq(c, old_child)) {
-                    // Go deletes the emptied label; the list is kept here (every
-                    // reader walks the lists, so an empty one reads as none): a
-                    // statement's tracker attaches and detaches under the same
-                    // label every statement, and would reallocate it each time.
-                    list.remove(i);
-                    found = true;
-                }
-            }
-        }
+            let position = children.iter().position(|child| Arc::ptr_eq(child, old_child));
+            position.map(|position| children.remove(position)).is_some()
+        };
         if found {
             old_child.set_parent(None);
             self.account(-old_child.bytes_consumed());
@@ -1054,12 +993,10 @@ impl Tracker {
 
         {
             let mut children = lock_unpoison(&self.children);
-            if let Some(list) = children.get_mut(&old_child.label()) {
-                if let Some(i) = list.iter().position(|c| Arc::ptr_eq(c, old_child)) {
-                    new_consumed -= old_child.bytes_consumed();
-                    old_child.set_parent(None);
-                    list[i] = Arc::clone(new_child);
-                }
+            if let Some(child) = children.iter_mut().find(|child| Arc::ptr_eq(child, old_child)) {
+                new_consumed -= old_child.bytes_consumed();
+                old_child.set_parent(None);
+                *child = Arc::clone(new_child);
             }
         }
         self.account(new_consumed);
@@ -1278,23 +1215,16 @@ impl Tracker {
         if self.label() == label {
             return Some(Arc::clone(self));
         }
-        lock_unpoison(&self.children)
-            .get(&label)
-            .and_then(|list| list.first().cloned())
+        lock_unpoison(&self.children).iter().find(|child| child.label() == label).cloned()
     }
 
     /// Go `SearchTrackerConsumedMoreThanNBytes`.
     pub fn search_tracker_consumed_more_than_n_bytes(&self, limit: i64) -> Vec<Arc<Tracker>> {
-        let children = lock_unpoison(&self.children);
-        let mut res = Vec::new();
-        for list in children.values() {
-            for tracker in list {
-                if tracker.bytes_consumed() > limit {
-                    res.push(Arc::clone(tracker));
-                }
-            }
-        }
-        res
+        lock_unpoison(&self.children)
+            .iter()
+            .filter(|tracker| tracker.bytes_consumed() > limit)
+            .cloned()
+            .collect()
     }
 
     /// The string representation of the tracker tree (Go `String`).
@@ -1315,16 +1245,13 @@ impl Tracker {
             "{indent}  \"consumed\": {}",
             format_bytes(self.bytes_consumed())
         );
-        let children = lock_unpoison(&self.children);
-        let mut labels: Vec<i64> = children.keys().copied().collect();
-        labels.sort_unstable();
+        // Go sorts the labels; one label's trackers stay in attachment order.
+        let mut children = self.get_children_for_test();
+        children.sort_by_key(|child| child.label());
         let deeper = format!("{indent}  ");
-        for label in labels {
-            for child in &children[&label] {
-                child.to_string_indent(&deeper, buffer);
-            }
+        for child in children {
+            child.to_string_indent(&deeper, buffer);
         }
-        drop(children);
         buffer.push_str(indent);
         buffer.push_str("}\n");
     }
@@ -1404,10 +1331,7 @@ impl Tracker {
 
     /// Children snapshot (Go `GetChildrenForTest`).
     pub fn get_children_for_test(&self) -> Vec<Arc<Tracker>> {
-        lock_unpoison(&self.children)
-            .values()
-            .flat_map(|list| list.iter().cloned())
-            .collect()
+        lock_unpoison(&self.children).clone()
     }
 
     /// Go `CountAllChildrenMemUse`.
@@ -1425,11 +1349,8 @@ fn count_child_mem(t: &Arc<Tracker>, family: &str, map: &mut HashMap<String, i64
         format!("{family} <- [{}]", t.label())
     };
     *map.entry(name.clone()).or_insert(0) += t.bytes_consumed();
-    let children = lock_unpoison(&t.children);
-    for list in children.values() {
-        for child in list {
-            count_child_mem(child, &name, map);
-        }
+    for child in lock_unpoison(&t.children).iter() {
+        count_child_mem(child, &name, map);
     }
 }
 
