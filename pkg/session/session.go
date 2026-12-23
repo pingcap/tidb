@@ -2304,8 +2304,9 @@ func ExecRestrictedStmt4Test(ctx context.Context, s sessionapi.Session,
 
 // only set and clean session with execOption
 func (s *session) useCurrentSession(execOption sqlexec.ExecOption) (*session, func(), error) {
-	restoreSnapshot := s.sessionVars.SaveSnapshotState()
+	restoreSnapshot := func() {}
 	if execOption.SnapshotTS != 0 {
+		restoreSnapshot = s.sessionVars.SaveSnapshotState()
 		err := s.sessionVars.SetSystemVar(vardef.TiDBSnapshot, strconv.FormatUint(execOption.SnapshotTS, 10))
 		if err == nil {
 			s.sessionVars.SnapshotInfoschema, err = getSnapshotInfoSchema(s, execOption.SnapshotTS)

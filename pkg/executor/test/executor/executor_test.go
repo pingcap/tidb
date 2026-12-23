@@ -1734,6 +1734,27 @@ func TestHistoryReadInTxn(t *testing.T) {
 	tk.MustExec("update his_t0 set v=v+1")
 	tk.MustExec("insert into his_t1 values(10, 100)")
 
+	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnOthers)
+	exec := tk.Session().GetRestrictedSQLExecutor()
+	const query = "select v from his_t0 where id=1"
+	// A separate snapshot must leave the caller's one-shot stale read pending.
+	tk.MustExec("set @@tx_read_ts = @a")
+	rows, _, err := exec.ExecRestrictedSQL(ctx,
+		[]sqlexec.OptionFuncAlias{sqlexec.ExecOptionWithSnapshot(ts2), sqlexec.ExecOptionUseCurSession}, query)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, int64(11), rows[0].GetInt64(0))
+	tk.MustQuery(query).Check(testkit.Rows("10"))
+	tk.MustQuery(query).Check(testkit.Rows("12"))
+
+	// Without a snapshot override the restricted read itself consumes tx_read_ts.
+	tk.MustExec("set @@tx_read_ts = @a")
+	rows, _, err = exec.ExecRestrictedSQL(ctx, []sqlexec.OptionFuncAlias{sqlexec.ExecOptionUseCurSession}, query)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, int64(10), rows[0].GetInt64(0))
+	tk.MustQuery(query).Check(testkit.Rows("12"))
+
 	init := func(isolation string, setSnapshotBeforeTxn bool) {
 		if isolation == "none" {
 			tk.MustExec("set @@tidb_snapshot=@a")
