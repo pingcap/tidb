@@ -1598,7 +1598,6 @@ impl RetryClientTrait for RetryClient<Cluster> {
     /// The TSO client recovers its own streams; this path never reconnects PD.
     async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp> {
         let started = Instant::now();
-        let stats = pd_stats("get_timestamp");
         let slot = self.tso_slot().await;
         let request = super::tso_retry::get_ts_with_retry(
             &self.cancellation,
@@ -1614,7 +1613,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
             result = request => result,
         };
         crate::util::record_pd_wait_time(started);
-        stats.done(result)
+        result
     }
 
     /// pd-client `client.GetTSAsync(ctx).Wait()`: the first dispatch, then
@@ -1622,7 +1621,6 @@ impl RetryClientTrait for RetryClient<Cluster> {
     /// TSO stream.
     async fn get_timestamp_async(self: Arc<Self>) -> Result<Timestamp> {
         let started = Instant::now();
-        let stats = pd_stats("get_timestamp");
         let slot = self.tso_slot().await;
         let request = async {
             let first_slot = slot.clone();
@@ -1643,7 +1641,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
             result = request => result,
         };
         crate::util::record_pd_wait_time(started);
-        stats.done(result)
+        result
     }
 
     async fn get_min_timestamp(self: Arc<Self>) -> Result<Timestamp> {
