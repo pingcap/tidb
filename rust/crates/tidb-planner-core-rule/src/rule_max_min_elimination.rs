@@ -401,7 +401,7 @@ mod tests {
         AggFuncDesc {
             base: BaseFuncDesc {
                 name: AGG_FUNC_MAX.into(),
-                args: vec![Expression::Column(column)],
+                args: vec![Expression::Column(column)].into(),
                 ret_type: FieldType::new(FieldTypeCode::Long),
             },
             mode: AggFunctionMode::Complete,

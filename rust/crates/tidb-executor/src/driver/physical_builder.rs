@@ -1581,9 +1581,9 @@ fn resolved_descriptors(descriptors: &[AggFuncDesc], child_schema: &Schema) -> R
                 Expression::Column(column) if column.id == 0 && column.orig_name.is_empty()
             );
         resolved.base.args = if count_star_synthetic {
-            vec![Expression::Constant(tidb_expr::constant::Constant::new_one())]
+            vec![Expression::Constant(tidb_expr::constant::Constant::new_one())].into()
         } else {
-            resolve_expressions(&descriptor.base.args, child_schema)?
+            resolve_expressions(&descriptor.base.args, child_schema)?.into()
         };
         for item in &mut resolved.order_by_items {
             item.expr = resolve_expression(item.expr.clone(), child_schema)?;
@@ -1812,7 +1812,7 @@ fn build_window(
         .iter()
         .map(|descriptor| {
             let mut descriptor = descriptor.clone();
-            descriptor.base.args = resolve_expressions(&descriptor.base.args, &child_schema)?;
+            descriptor.base.args = resolve_expressions(&descriptor.base.args, &child_schema)?.into();
             Ok(descriptor)
         })
         .collect::<Result<Vec<_>, DriverError>>()?;

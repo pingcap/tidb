@@ -8938,7 +8938,7 @@ mod tests {
                     FieldType::new(FieldTypeCode::LongLong),
                     vec![Expression::Column(col(1)), Expression::Column(col(2))],
                 ).unwrap().into_scalar_function().unwrap().into(),
-            )];
+            )].into();
         }
         assert!(
             !admits_index_join_inner_child_pattern(&expression_agg, &prop, true),

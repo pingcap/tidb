@@ -24,7 +24,7 @@ use crate::agg_func::{partial, AggFunc, BaseAggFunc, PartialResult};
 use crate::spill_serialize_helper::SerializeHelper;
 
 fn base() -> BaseAggFunc {
-    BaseAggFunc { args: Vec::new(), ordinal: 0, ret_tp: FieldType::new(FieldTypeCode::Blob) }
+    BaseAggFunc { args: Vec::new().into(), ordinal: 0, ret_tp: FieldType::new(FieldTypeCode::Blob) }
 }
 
 /// Go `getChunk`: one spill column.

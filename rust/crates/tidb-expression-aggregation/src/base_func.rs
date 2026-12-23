@@ -122,7 +122,7 @@ pub struct BaseFuncDesc {
     pub name: tidb_ast::Name,
     /// Go `Args`. `TypeInfer` REWRITES entries in place for the aggregates
     /// that wrap their arguments in casts.
-    pub args: Vec<Expression>,
+    pub args: tidb_hack::shared::SharedList<Expression>,
     /// Go `RetTp`.
     pub ret_type: FieldType,
 }
@@ -173,7 +173,7 @@ impl BaseFuncDesc {
     ) -> Result<Self, AggDescError> {
         let mut desc = BaseFuncDesc {
             name: lowercase_name(name),
-            args,
+            args: args.into(),
             // Go leaves `RetTp` nil until `TypeInfer` assigns it; the
             // `Unspecified` type is the value-typed equivalent and is
             // overwritten by every successful `type_infer` arm.
@@ -190,7 +190,7 @@ impl BaseFuncDesc {
     pub fn from_parts(name: impl Into<tidb_ast::Name>, args: Vec<Expression>, ret_type: FieldType) -> Self {
         BaseFuncDesc {
             name: name.into(),
-            args,
+            args: args.into(),
             ret_type,
         }
     }

@@ -327,17 +327,24 @@ fn preprocess_with(
 ) -> Result<PreprocessorReturn, PlanError> {
     #[cfg(any(test, feature = "test-util"))]
     PREPROCESS_WALKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let found_rows = crate::calc_found_rows::FoundRowsPlacement::new(stmt);
     let mut preprocessor = Preprocessor {
         ctx,
-        found_rows,
+        found_rows: Default::default(),
         in_prepare,
         stmt_tp: StmtType::Invalid,
         vars_mutable: std::collections::HashSet::new(),
         result: PreprocessorReturn::default(),
         err: None,
     };
-    stmt.accept(&mut preprocessor);
+    // A query or a write is only read, where it is.
+    if !matches!(stmt, tidb_ast::Stmt::Query(_) | tidb_ast::Stmt::Dml(_)) {
+        stmt.accept(&mut Rewriter(&mut preprocessor));
+    }
+    if preprocessor.err.is_none() {
+        // By address, so once the nodes are where the walk finds them.
+        preprocessor.found_rows = crate::calc_found_rows::FoundRowsPlacement::new(stmt);
+        stmt.accept_ref(&mut preprocessor);
+    }
     match preprocessor.err {
         Some(err) => Err(err),
         None => Ok(preprocessor.result),
@@ -553,8 +560,8 @@ fn check_commit_ts_write(columns: &[&str], assignments: &[tidb_ast::Assignment])
     Ok(())
 }
 
-impl Visitor for Preprocessor<'_> {
-    fn enter(&mut self, node: &mut dyn Any) -> bool {
+impl tidb_ast::VisitorRef for Preprocessor<'_> {
+    fn enter(&mut self, node: &dyn Any) -> bool {
         if let Some(select) = node.downcast_ref::<tidb_ast::SelectStmt>() {
             // Go `foundRowsPreprocessor.Enter`, before the preprocessor's own.
             match self.found_rows.check_select(self.ctx.noop_funcs_mode(), select) {
@@ -592,37 +599,11 @@ impl Visitor for Preprocessor<'_> {
             if let Err(error) = check_commit_ts_write(&columns, &insert.on_duplicate) {
                 self.err = Some(error);
             }
-        } else if let Some(show) = node.downcast_mut::<tidb_ast::ShowStmt>() {
-            self.stmt_tp = StmtType::Show;
-            // Go `resolveShowStmt`.
-            let auth_user = self.ctx.auth_user();
-            let auth_user = auth_user
-                .as_ref()
-                .map(|(user, host)| (user.as_str(), host.as_str()));
-            if let Err(error) = resolve_show_stmt(show, self.ctx.current_db(), auth_user) {
-                self.err = Some(error);
-            }
-        } else if let Some(ddl) = node.downcast_mut::<tidb_ast::DdlStmt>() {
-            if let Err(error) = self.check_ddl(ddl) {
-                self.err = Some(error);
-            } else if let tidb_ast::DdlStmt::CreateView(create) = ddl {
-                // Go `checkCreateViewWithSelectGrammar`, before the walk
-                // reaches the body's SELECTs.
-                if let Err(error) = check_create_view_with_select(&mut create.query) {
-                    self.err = Some(error);
-                }
-            }
-            if self.err.is_none() {
-                if let Err(error) = self.ddl_table_names(ddl) {
-                    self.err = Some(error);
-                }
-            }
-        } else if let Some(table_ref) = node.downcast_mut::<tidb_ast::TableRef>() {
+        } else if let Some(table_ref) = node.downcast_ref::<tidb_ast::TableRef>() {
             if table_ref.as_of.is_some() {
                 self.result.has_as_of = true;
             }
-            let name = table_ref.name.clone();
-            self.collect_table_name(&name);
+            self.collect_table_name(&table_ref.name);
         } else if let Some(expr) = node.downcast_ref::<tidb_ast::Expr>() {
             match expr {
                 // Go `*ast.VariableExpr`.
@@ -662,11 +643,10 @@ impl Visitor for Preprocessor<'_> {
         self.err.is_some()
     }
 
-    fn leave(&mut self, node: &mut dyn Any) -> bool {
-        if let Some(insert) = node.downcast_mut::<tidb_ast::InsertStmt>() {
+    fn leave(&mut self, node: &dyn Any) -> bool {
+        if let Some(insert) = node.downcast_ref::<tidb_ast::InsertStmt>() {
             // The INSERT target, which Go's `Enter` resolves before the rest.
-            let table = insert.table.clone();
-            self.collect_table_name(&table);
+            self.collect_table_name(&insert.table);
         } else if let Some(tidb_ast::Expr::Func { name, args, .. }) =
             node.downcast_ref::<tidb_ast::Expr>()
         {
@@ -684,6 +664,33 @@ impl Visitor for Preprocessor<'_> {
     }
 }
 
+/// The nodes the preprocessor writes to, before the walk that reads the
+/// statement: a SHOW takes its database and user, a DDL statement is checked
+/// and a view's body loses its locks.
+struct Rewriter<'p, 'a>(&'p mut Preprocessor<'a>);
+
+impl Visitor for Rewriter<'_, '_> {
+    fn enter(&mut self, node: &mut dyn Any) -> bool {
+        let result = if let Some(show) = node.downcast_mut::<tidb_ast::ShowStmt>() {
+            self.0.stmt_tp = StmtType::Show;
+            // Go `resolveShowStmt`.
+            let auth_user = self.0.ctx.auth_user();
+            let auth_user = auth_user.as_ref().map(|(user, host)| (user.as_str(), host.as_str()));
+            resolve_show_stmt(show, self.0.ctx.current_db(), auth_user)
+        } else if let Some(ddl) = node.downcast_mut::<tidb_ast::DdlStmt>() {
+            self.0.enter_ddl(ddl)
+        } else {
+            return false;
+        };
+        self.0.err = result.err();
+        true
+    }
+
+    fn leave(&mut self, _node: &mut dyn Any) -> bool {
+        self.0.err.is_none()
+    }
+}
+
 /// The database a statement path names: its schema, or the session's
 /// current database for an unqualified name (Go `handleTableName` fills
 /// `TableName.Schema` before `Leave`).
@@ -695,6 +702,17 @@ fn path_schema(path: &[tidb_ast::Name], current_db: &str) -> String {
 }
 
 impl Preprocessor<'_> {
+    /// Go `Enter`'s DDL arms, before the walk reaches the statement's parts.
+    fn enter_ddl(&self, ddl: &mut tidb_ast::DdlStmt) -> Result<(), PlanError> {
+        self.check_ddl(ddl)?;
+        if let tidb_ast::DdlStmt::CreateView(create) = ddl {
+            // Go `checkCreateViewWithSelectGrammar`, before the walk reaches
+            // the body's SELECTs.
+            check_create_view_with_select(&mut create.query)?;
+        }
+        self.ddl_table_names(ddl)
+    }
+
     /// Go `checkLocalTemporaryTableReadOnly` (bf712cf67f6): a local
     /// temporary table is not protected by MDL or transaction draining, so
     /// its write reads the latest flag even inside an older transaction.

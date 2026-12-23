@@ -2715,7 +2715,7 @@ impl Session {
         if let Some(columns) = session_states::prepared_columns(&statement) {
             return Ok(crate::domain::pipeline_session::select_fields(&columns));
         }
-        let parameters = tidb_executor::bound_parameter_values(&mut statement)?;
+        let parameters = tidb_executor::bound_parameter_values(&statement)?;
         // Go's expression rewriter validates and resolves variables during
         // planning, including PREPARE's metadata-only path.
         self.bind_variables(&mut statement)?;
@@ -4567,9 +4567,6 @@ pub(crate) struct StatementHandles {
     /// enter the compile funnel ([`Session::stage_cached_dml_preprocess`]);
     /// taken there or cleared.
     pub(crate) staged_preprocess: Option<StagedPreprocess>,
-    /// A cached DML plan's statement tree, which the funnel hands back for
-    /// the plan's next execution to rebind ([`ReturnedStatement`]).
-    pub(crate) returned_statement: ReturnedStatement,
     /// The last statement's per-statement state, which the next statement
     /// resets in place where nothing else holds it.
     pub(crate) spent_observation: Option<SpentObservation>,
@@ -4675,7 +4672,6 @@ impl Default for StatementHandles {
             statement_chunk_pool_allocator: std::cell::RefCell::default(),
             mdl_recorder: std::cell::RefCell::new(None),
             staged_preprocess: None,
-            returned_statement: ReturnedStatement::Off,
             spent_observation: None,
             restricted_sql_issuer_refreshed: std::cell::Cell::new(None),
         }
@@ -4711,18 +4707,6 @@ impl StatementHandles {
 pub(crate) struct SpentObservation {
     pub(crate) phases: std::sync::Arc<tidb_goruntime::sync::Mutex<tidb_executor::exec_stmt_observation::StatementPhases>>,
     pub(crate) cop_stats: std::sync::Arc<tidb_executor::statement_cop_stats::StatementCopStats>,
-}
-
-/// The statement tree of a cached DML execution, which Go keeps on its
-/// `PlanCacheStmt` and rebinds for every execution: the execution asks for
-/// it back ([`Self::Wanted`]), and the funnel, which reads the tree without
-/// changing it, hands it back ([`Self::Returned`]) where it finishes the
-/// statement. A path that does not finish there drops it, and the next
-/// execution copies the kept tree instead.
-pub(crate) enum ReturnedStatement {
-    Off,
-    Wanted,
-    Returned(tidb_ast::Stmt),
 }
 
 /// A statement's preprocessing done before the compile funnel, which takes

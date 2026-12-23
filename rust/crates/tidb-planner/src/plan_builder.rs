@@ -2293,16 +2293,12 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
     /// (the select list before FROM). The query root then builds from the
     /// stamped copy, as Go builds from the stamped AST; `None` when an
     /// enclosing build already owns the hints.
-    fn begin_hint_build(
-        &mut self,
-        query: impl FnOnce() -> tidb_ast::QueryStmt,
-    ) -> Option<tidb_ast::QueryStmt> {
+    /// Whether this build is the statement's root, which walks its hints.
+    fn begin_hint_build(&mut self, query: &impl tidb_ast::Visitable) -> bool {
         if self.qb_hint_handler.is_some() {
-            return None;
+            return false;
         }
-        // The one copy the stamping needs, made only when it runs.
-        let mut query = query();
-        let mut handler = tidb_hint::QBHintHandler::build_query(&mut query);
+        let mut handler = tidb_hint::QBHintHandler::read(query);
         for warning in handler.take_warnings() {
             self.ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
             tidb_context::WarningLevel::Warning,
@@ -2313,7 +2309,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         }
         self.qb_hint_state = Some(handler.new_build_state());
         self.qb_hint_handler = Some(handler);
-        Some(query)
+        true
     }
 
     fn end_hint_build(&mut self) {
@@ -6092,8 +6088,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     ) -> Result<T, PlanError> {
         let owns_hint_build = self.qb_hint_handler.is_none();
         if owns_hint_build {
-            let mut source = select.clone();
-            let mut handler = tidb_hint::QBHintHandler::build_dml_source(&mut source);
+            let mut handler = tidb_hint::QBHintHandler::read_dml_source(select);
             for warning in handler.take_warnings() {
                 self.ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
             tidb_context::WarningLevel::Warning,
@@ -6331,18 +6326,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// Any clause's error, or an unported clause (`INTO OUTFILE`) or
     /// unported shape inside one, each naming its Go symbol.
     pub fn build_select(&mut self, select: &SelectStmt) -> Result<(LogicalPlan, u64), PlanError> {
-        let stamped = self.begin_hint_build(|| tidb_ast::QueryStmt::Select(Box::new(select.clone())));
-        let owns_hint_build = stamped.is_some();
-        let select = match &stamped {
-            Some(tidb_ast::QueryStmt::Select(stamped)) => stamped.as_ref(),
-            _ => select,
-        };
+        let owns_hint_build = self.begin_hint_build(select);
         // Go `b.pushSelectOffset(sel.QueryBlockOffset)`. A SELECT no walk
         // numbered (an UPDATE/DELETE source under its own handler) takes
         // the next offset in build order.
-        let offset = if select.query_block_offset > 0 {
-            self.next_qb_offset = self.next_qb_offset.max(select.query_block_offset);
-            select.query_block_offset
+        let numbered = select.query_block_offset.get();
+        let offset = if numbered > 0 {
+            self.next_qb_offset = self.next_qb_offset.max(numbered);
+            numbered
         } else {
             self.next_qb_offset += 1;
             self.next_qb_offset

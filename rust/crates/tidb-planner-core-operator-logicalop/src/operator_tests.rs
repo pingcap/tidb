@@ -116,7 +116,7 @@ fn agg(name: &str, args: Vec<Expression>) -> AggFuncDesc {
     AggFuncDesc {
         base: BaseFuncDesc {
             name: name.into(),
-            args,
+            args: args.into(),
             ret_type: tiny(),
         },
         mode: AggFunctionMode::Complete,
@@ -442,7 +442,7 @@ fn aggregation_can_pull_up_needs_no_grouping_and_null_arguments() {
         Vec::new(),
     );
     assert!(sum.can_pull_up(&child));
-    sum.group_by_items = vec![col_expr(1)];
+    sum.group_by_items = vec![col_expr(1)].into();
     assert!(
         !sum.can_pull_up(&child),
         "a grouping makes the pull-up unsound"
@@ -2293,7 +2293,7 @@ fn window_desc(args: Vec<Expression>) -> tidb_expression_aggregation::WindowFunc
     tidb_expression_aggregation::WindowFuncDesc {
         base: BaseFuncDesc {
             name: "row_number".into(),
-            args,
+            args: args.into(),
             ret_type: tiny(),
         },
     }

@@ -215,7 +215,7 @@ pub trait MaxMinSlidingWindowAggFunc {
 #[derive(Clone, Debug)]
 pub struct BaseAggFunc {
     /// Go `args`: the input expressions.
-    pub args: Vec<Expression>,
+    pub args: tidb_hack::shared::SharedList<Expression>,
     /// Go `ordinal`: the output column of the final result.
     pub ordinal: usize,
     /// Go `retTp`.

@@ -48,7 +48,7 @@ pub(super) fn prepare_ordinary_paths<'a>(
         return None;
     }
     ds.possible_access_paths.as_ref()?;
-    let mut candidates = Vec::new();
+    let mut candidates = Vec::with_capacity(paths.len());
     for &path in paths {
         if path.store_type != tidb_kv::store_type::StoreType::TiFlash && prop.is_flash_prop() {
             continue;
@@ -153,7 +153,7 @@ pub(super) fn prepare_ordinary_paths<'a>(
     }
     // Go `skylinePruning` reads `GetAllowPreferRangeScan`.
     crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_PREFER_RANGE_SCAN);
-    let mut skyline = Vec::new();
+    let mut skyline = Vec::with_capacity(candidates.len());
     let mut idx_missing_stats = false;
     for candidate in candidates {
         let (_, missing, _) = super::candidate::insert_skyline_candidate(

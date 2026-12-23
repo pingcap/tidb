@@ -2505,7 +2505,7 @@ fn apply_window_arguments_and_frame_bounds_rebind_to_worker_owned_cells() {
         window_func_descs: vec![tidb_expression_aggregation::WindowFuncDesc {
             base: tidb_expression_aggregation::BaseFuncDesc {
                 name: "sum".into(),
-                args: vec![expression.clone()],
+                args: vec![expression.clone()].into(),
                 ret_type: column.ret_type.clone().unwrap().into_inner(),
             },
         }],

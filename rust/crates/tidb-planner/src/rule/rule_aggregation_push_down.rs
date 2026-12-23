@@ -258,7 +258,7 @@ fn decompose(
     } else {
         output
     };
-    agg_func.base.args = vec![Expression::Column(arg)];
+    agg_func.base.args = vec![Expression::Column(arg)].into();
     agg_func.mode = AggFunctionMode::Final;
 }
 
@@ -314,7 +314,7 @@ fn make_new_agg(
         new_agg_func_descs.push(first_row);
         schema.append(std::iter::once(new_col));
     }
-    agg.agg_funcs = new_agg_func_descs;
+    agg.agg_funcs = new_agg_func_descs.into();
     agg.base.base.set_schema(Some(schema));
     Ok(agg)
 }
@@ -396,7 +396,7 @@ fn try_to_push_down_agg(
         agg.group_by_items = vec![Expression::Constant(Constant::new(
             Datum::Int(0),
             FieldType::new(FieldTypeCode::Long),
-        ))];
+        ))].into();
     }
     if (child_idx == 0 && join_type == LogicalJoinType::RightOuter)
         || (child_idx == 1 && join_type == LogicalJoinType::LeftOuter)
@@ -433,8 +433,8 @@ fn split_partial_agg(
     )?;
     let final_agg = split.final_agg;
     agg.base.base.set_schema(Some(final_agg.schema.clone()));
-    agg.agg_funcs = final_agg.agg_funcs;
-    agg.group_by_items = final_agg.group_by_items;
+    agg.agg_funcs = final_agg.agg_funcs.into();
+    agg.group_by_items = final_agg.group_by_items.into();
 
     let mut pushed = LogicalAggregation::new(
         BaseLogicalPlan::new(
@@ -841,9 +841,9 @@ fn cross_projection(
         projection.base.set_children(vec![projection_child]);
         return Ok(CrossOutcome::Kept(projection));
     }
-    agg.group_by_items = new_gby_items;
+    agg.group_by_items = new_gby_items.into();
     for (offset, agg_func) in agg.agg_funcs.iter_mut().enumerate() {
-        agg_func.base.args = new_args_per_func[offset].clone();
+        agg_func.base.args = new_args_per_func[offset].clone().into();
         if let Some(items) = new_order_per_func[offset].clone() {
             agg_func.order_by_items = items;
         }
@@ -1152,7 +1152,7 @@ mod tests {
         AggFuncDesc {
             base: BaseFuncDesc {
                 name: name.into(),
-                args: vec![Expression::Column(arg)],
+                args: vec![Expression::Column(arg)].into(),
                 ret_type: FieldType::new(FieldTypeCode::LongLong),
             },
             mode: AggFunctionMode::Complete,

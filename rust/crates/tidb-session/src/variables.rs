@@ -127,32 +127,26 @@ impl Visitor for VariableBinder<'_> {
     }
 }
 
-/// Whether [`Session::bind_variables`] would rewrite `stmt`: it replaces
-/// every `@@var` read, and nothing else, over the same walk.
-pub(crate) fn binds_system_variables(stmt: &mut Stmt) -> bool {
+/// Whether `stmt` reads an `@@var`, which [`Session::bind_variables`]
+/// replaces.
+fn reads_system_variable(stmt: &Stmt) -> bool {
     struct Finder(bool);
-    impl Visitor for Finder {
-        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
-            if node.downcast_mut::<tidb_ast::Expr>().is_some_and(|expr| matches!(expr, tidb_ast::Expr::SysVar { .. })) {
-                self.0 = true;
-            }
+    impl tidb_ast::VisitorRef for Finder {
+        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
+            self.0 |= matches!(node.downcast_ref(), Some(tidb_ast::Expr::SysVar { .. }));
             self.0
         }
 
-        fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
+        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
             !self.0
         }
     }
     let mut finder = Finder(false);
     match stmt {
-        Stmt::Query(query) => {
-            query.accept(&mut finder);
-        }
-        Stmt::Dml(dml) => {
-            dml.accept(&mut finder);
-        }
-        _ => {}
-    }
+        Stmt::Query(query) => query.accept_ref(&mut finder),
+        Stmt::Dml(dml) => dml.accept_ref(&mut finder),
+        _ => true,
+    };
     finder.0
 }
 
@@ -673,6 +667,11 @@ impl Session {
     /// User-variable AST nodes remain intact so the rewriter can observe inline
     /// assignments' declared types in source order.
     pub(crate) fn bind_variables(&mut self, stmt: &mut Stmt) -> Result<(), DriverError> {
+        // Most statements read none and stay the tree their other holders
+        // have.
+        if !reads_system_variable(stmt) {
+            return Ok(());
+        }
         let mut binder = VariableBinder {
             session: self,
             error: None,

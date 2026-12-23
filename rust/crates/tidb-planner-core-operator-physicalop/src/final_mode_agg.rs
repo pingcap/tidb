@@ -197,7 +197,7 @@ fn can_use_3_stage_4_multi_distinct_agg_inner(
                 return None;
             }
             // here it's a valid count distinct agg with normal column args, collecting its distinct expr.
-            grouping_sets.push(GroupingSet(vec![GroupingExprs(fun.base.args.clone())]));
+            grouping_sets.push(GroupingSet(vec![GroupingExprs(fun.base.args.to_vec())]));
             // groupingID now is the offset of target grouping in GroupingSets.
             fun.grouping_id = grouping_sets.len() as i32;
         } else if fun.base.args.len() > 1 {
@@ -337,7 +337,7 @@ pub fn adjust_three_stage_single_distinct(
             // single-partition stage.
             function.base.name = names::SUM.into();
             function.has_distinct = false;
-            function.base.args = vec![Expression::Column(middle_schema.columns[index].clone())];
+            function.base.args = vec![Expression::Column(middle_schema.columns[index].clone())].into();
         } else {
             let mut remapped = Vec::with_capacity(function.base.args.len());
             for argument in &function.base.args {
@@ -349,7 +349,7 @@ pub fn adjust_three_stage_single_distinct(
                 };
                 remapped.push(Expression::Column(mapped.clone()));
             }
-            function.base.args = remapped;
+            function.base.args = remapped.into();
         }
         function.mode = AggFunctionMode::Final;
     }
@@ -566,7 +566,7 @@ pub fn adjust_three_stage_multi_distinct_with_group_ndv_skew_ratio(
         if function.has_distinct {
             function.base.name = names::SUM.into();
             function.has_distinct = false;
-            function.base.args = vec![Expression::Column(middle_schema.columns[index].clone())];
+            function.base.args = vec![Expression::Column(middle_schema.columns[index].clone())].into();
         } else {
             let mut remapped = Vec::with_capacity(function.base.args.len());
             for argument in &function.base.args {
@@ -578,7 +578,7 @@ pub fn adjust_three_stage_multi_distinct_with_group_ndv_skew_ratio(
                 };
                 remapped.push(Expression::Column(mapped.clone()));
             }
-            function.base.args = remapped;
+            function.base.args = remapped.into();
         }
         function.mode = AggFunctionMode::Final;
         function.grouping_id = 0;
@@ -835,7 +835,7 @@ pub fn convert_avg_for_mpp(
         projection_exprs.push(Expression::Column(output_column.clone()));
     }
 
-    agg.agg_funcs = new_agg_funcs;
+    agg.agg_funcs = new_agg_funcs.into();
     agg.base.base.set_schema(Some(new_schema));
     let mut projection_base =
         BasePhysicalPlan::new(plan_ids, "Projection", agg.base.base.query_block_offset());
@@ -1307,7 +1307,7 @@ pub fn build_final_mode_aggregation_of(
         final_agg.agg_funcs.push(AggFuncDesc {
             base: tidb_expression_aggregation::BaseFuncDesc {
                 name: final_name.into(),
-                args,
+                args: args.into(),
                 ret_type: agg_func.base.ret_type.clone(),
             },
             mode: final_mode,
@@ -1684,15 +1684,15 @@ fn new_partial_aggregate_for_store(
     let mut final_plan = match &plan {
         PhysicalPlan::HashAgg(_) => PhysicalPlan::HashAgg(crate::PlanBox::new(crate::PhysicalHashAgg {
             base: final_base,
-            agg_funcs: Vec::new(),
-            group_by_items: Vec::new(),
+            agg_funcs: Default::default(),
+            group_by_items: Default::default(),
             mpp_run_mode: mpp_run_mode.unwrap_or_default(),
             ..Default::default()
         })),
         PhysicalPlan::StreamAgg(_) => PhysicalPlan::StreamAgg(crate::PlanBox::new(crate::PhysicalStreamAgg {
             base: final_base,
-            agg_funcs: Vec::new(),
-            group_by_items: Vec::new(),
+            agg_funcs: Default::default(),
+            group_by_items: Default::default(),
         })),
         _ => unreachable!("the aggregate variant was checked above"),
     };
@@ -1701,19 +1701,19 @@ fn new_partial_aggregate_for_store(
     let mut partial = plan;
     match (&mut partial, &mut final_plan) {
         (PhysicalPlan::HashAgg(part), PhysicalPlan::HashAgg(fin)) => {
-            part.agg_funcs = split.partial.agg_funcs;
-            part.group_by_items = split.partial.group_by_items;
+            part.agg_funcs = split.partial.agg_funcs.into();
+            part.group_by_items = split.partial.group_by_items.into();
             part.base.base.set_schema(Some(split.partial.schema));
-            fin.agg_funcs = split.final_agg.agg_funcs;
-            fin.group_by_items = split.final_agg.group_by_items;
+            fin.agg_funcs = split.final_agg.agg_funcs.into();
+            fin.group_by_items = split.final_agg.group_by_items.into();
             fin.base.base.set_schema(Some(split.final_agg.schema));
         }
         (PhysicalPlan::StreamAgg(part), PhysicalPlan::StreamAgg(fin)) => {
-            part.agg_funcs = split.partial.agg_funcs;
-            part.group_by_items = split.partial.group_by_items;
+            part.agg_funcs = split.partial.agg_funcs.into();
+            part.group_by_items = split.partial.group_by_items.into();
             part.base.base.set_schema(Some(split.partial.schema));
-            fin.agg_funcs = split.final_agg.agg_funcs;
-            fin.group_by_items = split.final_agg.group_by_items;
+            fin.agg_funcs = split.final_agg.agg_funcs.into();
+            fin.group_by_items = split.final_agg.group_by_items.into();
             fin.base.base.set_schema(Some(split.final_agg.schema));
         }
         _ => unreachable!("both halves clone from the same variant"),
@@ -1880,8 +1880,8 @@ mod tests {
             base.base.set_schema(Some(Schema::new(vec![output])));
             let plan = crate::PhysicalPlan::HashAgg(crate::PlanBox::new(crate::PhysicalHashAgg {
                 base,
-                agg_funcs: vec![descriptor],
-                group_by_items: Vec::new(),
+                agg_funcs: vec![descriptor].into(),
+                group_by_items: Vec::new().into(),
                 ..Default::default()
             }));
             let (partial, _) =
@@ -1906,8 +1906,8 @@ mod tests {
         )]);
         let mut plan = crate::PhysicalPlan::HashAgg(crate::PlanBox::new(crate::PhysicalHashAgg {
             base,
-            agg_funcs: vec![avg],
-            group_by_items: Vec::new(),
+            agg_funcs: vec![avg].into(),
+            group_by_items: Vec::new().into(),
             ..Default::default()
         }));
 

@@ -221,7 +221,7 @@ mod tests {
                     })),
                     "stream" => PhysicalPlan::StreamAgg(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalStreamAgg {
                         base,
-                        group_by_items: vec![Expression::Column(column())],
+                        group_by_items: vec![Expression::Column(column())].into(),
                         ..Default::default()
                     })),
                     _ => {

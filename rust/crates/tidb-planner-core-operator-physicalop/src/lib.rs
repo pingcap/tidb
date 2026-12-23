@@ -4334,9 +4334,9 @@ pub struct PhysicalHashAgg {
     /// The shared physical base.
     pub base: BasePhysicalPlan,
     /// Go `AggFuncs`.
-    pub agg_funcs: Vec<tidb_expression_aggregation::AggFuncDesc>,
+    pub agg_funcs: tidb_hack::shared::SharedList<tidb_expression_aggregation::AggFuncDesc>,
     /// Go `GroupByItems`.
-    pub group_by_items: Vec<tidb_expr::expression::Expression>,
+    pub group_by_items: tidb_hack::shared::SharedList<tidb_expr::expression::Expression>,
     /// Go `BasePhysicalAgg.MppRunMode`.
     pub mpp_run_mode: AggMppRunMode,
     /// Go `BasePhysicalAgg.MppPartitionCols`.
@@ -4354,8 +4354,8 @@ impl Default for PhysicalHashAgg {
     fn default() -> Self {
         Self {
             base: BasePhysicalPlan::default(),
-            agg_funcs: Vec::new(),
-            group_by_items: Vec::new(),
+            agg_funcs: Default::default(),
+            group_by_items: Default::default(),
             mpp_run_mode: AggMppRunMode::default(),
             mpp_partition_cols: Vec::new(),
             enable_3_stage_distinct_agg: true,
@@ -4766,9 +4766,9 @@ pub struct PhysicalStreamAgg {
     /// The shared physical base.
     pub base: BasePhysicalPlan,
     /// Go `AggFuncs`.
-    pub agg_funcs: Vec<tidb_expression_aggregation::AggFuncDesc>,
+    pub agg_funcs: tidb_hack::shared::SharedList<tidb_expression_aggregation::AggFuncDesc>,
     /// Go `GroupByItems`.
-    pub group_by_items: Vec<tidb_expr::expression::Expression>,
+    pub group_by_items: tidb_hack::shared::SharedList<tidb_expr::expression::Expression>,
 }
 
 /// Go `getStreamAggs` (`physical_stream_agg.go:89`): stream aggregates ride

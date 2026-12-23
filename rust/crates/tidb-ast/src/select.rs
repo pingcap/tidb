@@ -49,6 +49,55 @@ pub enum SelectStatementKind {
     Values,
 }
 
+/// Go `SelectStmt.QueryBlockOffset`. The hint handler numbers the blocks of
+/// a tree others hold too, as Go writes through the node pointer; a walk of
+/// the same statement gives every block the same number. Like a source
+/// position, it is no part of what the statement means.
+#[derive(Default)]
+pub struct QueryBlockOffset(std::sync::atomic::AtomicI32);
+
+impl QueryBlockOffset {
+    /// The block's number, zero until a walk numbered it.
+    #[must_use]
+    pub fn get(&self) -> i32 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Numbers the block.
+    pub fn set(&self, offset: i32) {
+        // A statement other sessions run too is numbered already.
+        if self.get() != offset {
+            self.0.store(offset, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+impl From<i32> for QueryBlockOffset {
+    fn from(offset: i32) -> Self {
+        Self(offset.into())
+    }
+}
+
+impl Clone for QueryBlockOffset {
+    fn clone(&self) -> Self {
+        self.get().into()
+    }
+}
+
+impl std::fmt::Debug for QueryBlockOffset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
+impl PartialEq for QueryBlockOffset {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for QueryBlockOffset {}
+
 /// A `SELECT`, `TABLE`, or standalone `VALUES` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectStmt {
@@ -159,7 +208,7 @@ pub struct SelectStmt {
     /// Go `QueryBlockOffset`: "the order of this SelectStmt if counted from
     /// left to right in the sql text", written by `QBHintHandler.Enter`.
     /// Zero until a hint handler numbers the statement. Restore ignores it.
-    pub query_block_offset: i32,
+    pub query_block_offset: QueryBlockOffset,
     /// Go `AsViewSchema`: this is the SELECT whose fields name a `CREATE
     /// VIEW`'s columns (`findStmtAsViewSchema`), so `addAliasName` renames its
     /// duplicated anonymous fields. Restore ignores it.

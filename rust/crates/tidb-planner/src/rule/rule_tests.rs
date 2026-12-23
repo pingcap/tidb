@@ -464,7 +464,7 @@ fn aggregation_elimination_requires_the_complete_strong_unique_key() {
     let count = tidb_expression_aggregation::AggFuncDesc {
         base: tidb_expression_aggregation::BaseFuncDesc {
             name: AGG_FUNC_COUNT.into(),
-            args: vec![col_expr(3)],
+            args: vec![col_expr(3)].into(),
             ret_type: int_type(),
         },
         mode: tidb_expression_aggregation::AggFunctionMode::Complete,
@@ -494,7 +494,7 @@ fn aggregation_elimination_requires_the_complete_strong_unique_key() {
     let count = tidb_expression_aggregation::AggFuncDesc {
         base: tidb_expression_aggregation::BaseFuncDesc {
             name: AGG_FUNC_COUNT.into(),
-            args: vec![col_expr(3)],
+            args: vec![col_expr(3)].into(),
             ret_type: int_type(),
         },
         mode: tidb_expression_aggregation::AggFunctionMode::Complete,
@@ -1179,7 +1179,7 @@ fn predicate_push_down_keeps_an_aggregate_filter_above_a_non_group_by_column() {
     let desc = |name: &str, arg: i64| tidb_expression_aggregation::AggFuncDesc {
         base: tidb_expression_aggregation::BaseFuncDesc {
             name: name.into(),
-            args: vec![col_expr(arg)],
+            args: vec![col_expr(arg)].into(),
             ret_type: int_type(),
         },
         mode: tidb_expression_aggregation::AggFunctionMode::Complete,
@@ -1226,7 +1226,7 @@ fn grouped_count_over_source(allocator: &PlanIdAllocator) -> LogicalPlan {
     let desc = |name: &str, arg: i64| tidb_expression_aggregation::AggFuncDesc {
         base: tidb_expression_aggregation::BaseFuncDesc {
             name: name.into(),
-            args: vec![col_expr(arg)],
+            args: vec![col_expr(arg)].into(),
             ret_type: int_type(),
         },
         mode: tidb_expression_aggregation::AggFunctionMode::Complete,
@@ -1603,7 +1603,7 @@ fn column_pruning_repairs_an_aggregate_that_lost_every_function() {
     let count_desc = tidb_expression_aggregation::AggFuncDesc {
         base: tidb_expression_aggregation::BaseFuncDesc {
             name: AGG_FUNC_COUNT.into(),
-            args: vec![col_expr(2)],
+            args: vec![col_expr(2)].into(),
             ret_type: int_type(),
         },
         mode: tidb_expression_aggregation::AggFunctionMode::Complete,

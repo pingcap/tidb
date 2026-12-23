@@ -647,7 +647,7 @@ impl DecorrelateSolver {
                     .map_err(|error| PlanError::internal(error.to_string()))?;
                 new_funcs.push(descriptor);
             }
-            aggregation.agg_funcs = new_funcs;
+            aggregation.agg_funcs = new_funcs.into();
             let aggregation_output = merge_schema(
                 Some(&Schema::new(outer_columns_for_schema)),
                 Some(&aggregation_schema),

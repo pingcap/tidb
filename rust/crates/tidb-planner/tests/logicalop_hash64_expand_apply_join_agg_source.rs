@@ -301,7 +301,7 @@ fn aggregation_hash64_equals_tracks_group_by_items() {
     let agg_desc = || AggFuncDesc {
         base: BaseFuncDesc {
             name: "avg".into(),
-            args: vec![col_expr(10, 0)],
+            args: vec![col_expr(10, 0)].into(),
             ret_type: FieldType::new(FieldTypeCode::LongLong),
         },
         mode: AggFunctionMode::Complete,
@@ -315,8 +315,8 @@ fn aggregation_hash64_equals_tracks_group_by_items() {
     };
     let build = |group_by: Vec<Expression>, orders: Vec<Vec<Column>>| LogicalAggregation {
         base: BaseLogicalPlan::default(),
-        agg_funcs: vec![agg_desc()],
-        group_by_items: group_by,
+        agg_funcs: vec![agg_desc()].into(),
+        group_by_items: group_by.into(),
         possible_properties: possible(orders),
         ..LogicalAggregation::default()
     };
@@ -348,7 +348,7 @@ fn aggregation_possible_properties_orders_belong_to_the_identity_excluding_has_t
     let agg_desc = || AggFuncDesc {
         base: BaseFuncDesc {
             name: "avg".into(),
-            args: vec![col_expr(10, 0)],
+            args: vec![col_expr(10, 0)].into(),
             ret_type: FieldType::new(FieldTypeCode::LongLong),
         },
         mode: AggFunctionMode::Complete,
@@ -358,8 +358,8 @@ fn aggregation_possible_properties_orders_belong_to_the_identity_excluding_has_t
     };
     let build = |orders: Vec<Vec<Column>>, has_tiflash| LogicalAggregation {
         base: BaseLogicalPlan::default(),
-        agg_funcs: vec![agg_desc()],
-        group_by_items: vec![col_expr(20, 0)],
+        agg_funcs: vec![agg_desc()].into(),
+        group_by_items: vec![col_expr(20, 0)].into(),
         possible_properties: PossiblePropertiesInfo {
             orders,
             has_tiflash,

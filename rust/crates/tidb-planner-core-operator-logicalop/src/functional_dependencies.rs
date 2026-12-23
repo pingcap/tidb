@@ -720,7 +720,7 @@ mod tests {
         AggFuncDesc {
             base: BaseFuncDesc {
                 name: name.into(),
-                args,
+                args: args.into(),
                 ret_type: FieldType::new(FieldTypeCode::LongLong),
             },
             mode: AggFunctionMode::Complete,

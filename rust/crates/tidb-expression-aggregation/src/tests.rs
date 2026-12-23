@@ -323,11 +323,11 @@ fn agg_func_desc_hash64_discriminates_every_field() {
     assert_ne!(hash_of(&first), hash_of(&second));
     second.base.name = names::SUM.into();
 
-    second.base.args = Vec::new();
+    second.base.args = Vec::new().into();
     assert_ne!(hash_of(&first), hash_of(&second));
-    second.base.args = vec![col(1, FieldTypeCode::LongLong)];
+    second.base.args = vec![col(1, FieldTypeCode::LongLong)].into();
     assert_ne!(hash_of(&first), hash_of(&second));
-    second.base.args = vec![column.clone()];
+    second.base.args = vec![column.clone()].into();
 
     second.base.ret_type = FieldType::new(FieldTypeCode::NewDecimal);
     assert_ne!(hash_of(&first), hash_of(&second));
@@ -361,9 +361,9 @@ fn agg_func_desc_identity_discriminates_every_field() {
     assert!(!first.equals(&second));
     second.base.name = names::SUM.into();
 
-    second.base.args = Vec::new();
+    second.base.args = Vec::new().into();
     assert!(!first.equals(&second));
-    second.base.args = vec![column.clone()];
+    second.base.args = vec![column.clone()].into();
 
     second.base.ret_type = FieldType::new(FieldTypeCode::NewDecimal);
     assert!(!first.equals(&second));
@@ -1129,7 +1129,7 @@ fn wrap_cast_for_agg_args_skips_the_no_cast_kinds_and_null_arguments() {
 
     // A NULL-typed argument is left alone.
     let mut d = desc(names::SUM, vec![col(0, FieldTypeCode::Long)]);
-    d.base.args = vec![col(0, FieldTypeCode::Null)];
+    d.base.args = vec![col(0, FieldTypeCode::Null)].into();
     d.base.wrap_cast_for_agg_args(&NoColumns).unwrap();
     assert!(matches!(d.args()[0], Expression::Column(_)));
 

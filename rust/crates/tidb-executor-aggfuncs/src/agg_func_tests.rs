@@ -35,7 +35,7 @@ fn null_decimal_spill_preserves_go_partial_result_payload() {
     use crate::spill_serialize_helper::SerializeHelper;
 
     let base = BaseAggFunc {
-        args: Vec::new(),
+        args: Vec::new().into(),
         ordinal: 0,
         ret_tp: FieldType::new(FieldTypeCode::NewDecimal),
     };
@@ -124,7 +124,7 @@ fn first_row_integer_spill_preserves_null_payload() {
 
     let function = FirstRow {
         base: BaseAggFunc {
-            args: Vec::new(),
+            args: Vec::new().into(),
             ordinal: 0,
             ret_tp: FieldType::new(FieldTypeCode::LongLong),
         },

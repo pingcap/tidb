@@ -2830,8 +2830,8 @@ mod attach_tests {
         ])));
         let hash = PhysicalPlan::HashAgg(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalHashAgg {
             base,
-            agg_funcs: vec![count],
-            group_by_items: vec![Expression::Column(group.clone())],
+            agg_funcs: vec![count].into(),
+            group_by_items: vec![Expression::Column(group.clone())].into(),
             mpp_run_mode: AggMppRunMode::Mpp2Phase,
             mpp_partition_cols: vec![MppPartitionColumn {
                 col: group.clone(),
@@ -2930,8 +2930,8 @@ mod attach_tests {
         ])));
         let hash = PhysicalPlan::HashAgg(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalHashAgg {
             base,
-            agg_funcs: vec![distinct, ordinary],
-            group_by_items: Vec::new(),
+            agg_funcs: vec![distinct, ordinary].into(),
+            group_by_items: Vec::new().into(),
             mpp_run_mode: AggMppRunMode::MppScalar,
             ..PhysicalHashAgg::default()
         }));
@@ -3051,8 +3051,8 @@ mod attach_tests {
                 count_distinct(distinct_a.clone()),
                 count_distinct(distinct_b.clone()),
                 ordinary,
-            ],
-            group_by_items: Vec::new(),
+            ].into(),
+            group_by_items: Vec::new().into(),
             mpp_run_mode: AggMppRunMode::MppScalar,
             enable_3_stage_distinct_agg: true,
             enable_3_stage_multi_distinct_agg: true,

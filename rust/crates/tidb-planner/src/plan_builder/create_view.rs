@@ -166,7 +166,7 @@ pub fn apply_expanded_selects(query: &mut QueryStmt, expanded: &BTreeMap<i32, Ex
             let Some(select) = node.downcast_mut::<SelectStmt>() else {
                 return false;
             };
-            let Some(expanded) = self.expanded.get(&select.query_block_offset) else {
+            let Some(expanded) = self.expanded.get(&select.query_block_offset.get()) else {
                 return false;
             };
             select.fields = tidb_ast::SelectFieldList::from(expanded.fields.clone());
@@ -375,7 +375,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // Go numbers every query block when the statement's `QBHintHandler`
         // walks it, before the planner runs; the numbers are the keys of the
         // expansion. The handler's warnings are the build's to report.
-        let _ = tidb_hint::QBHintHandler::build_query(&mut create.query);
+        tidb_ast::Visitable::accept(&mut create.query, &mut tidb_hint::QBHintHandler::new());
         if let Some(stmt) = find_stmt_as_view_schema(&mut create.query) {
             stmt.as_view_schema = true;
         }
@@ -511,7 +511,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         gby_exprs: &[Expr],
         plan: &LogicalPlan,
     ) {
-        if select.query_block_offset == 0 {
+        if select.query_block_offset.get() == 0 {
             return;
         }
         let fields: Vec<ProjectionField> = fields
@@ -570,7 +570,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             order_by,
         };
         self.expanded_selects
-            .insert(select.query_block_offset, expanded);
+            .insert(select.query_block_offset.get(), expanded);
     }
 
     /// `expr` as Go's AST still has it: each aggregate the correlated

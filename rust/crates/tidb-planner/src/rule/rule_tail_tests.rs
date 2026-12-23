@@ -747,7 +747,7 @@ fn row_number_window(allocator: &PlanIdAllocator, name: &str, child: LogicalPlan
         vec![WindowFuncDesc {
             base: BaseFuncDesc {
                 name: name.into(),
-                args: Vec::new(),
+                args: Vec::new().into(),
                 ret_type: int_type(),
             },
         }],
@@ -982,7 +982,7 @@ fn a_max_min_aggregation_without_a_child_panics_like_gos_direct_index() {
     let max = tidb_expression_aggregation::AggFuncDesc {
         base: BaseFuncDesc {
             name: AGG_FUNC_MAX.into(),
-            args: vec![Expression::Column(column(1))],
+            args: vec![Expression::Column(column(1))].into(),
             ret_type: int_type(),
         },
         mode: tidb_expression_aggregation::AggFunctionMode::Complete,
@@ -1155,7 +1155,7 @@ fn distinct_count_column(id: i64) -> tidb_expression_aggregation::AggFuncDesc {
     tidb_expression_aggregation::AggFuncDesc {
         base: tidb_expression_aggregation::BaseFuncDesc {
             name: "count".into(),
-            args: vec![Expression::Column(column(id))],
+            args: vec![Expression::Column(column(id))].into(),
             ret_type: int_type(),
         },
         mode: tidb_expression_aggregation::AggFunctionMode::Complete,
@@ -1192,7 +1192,7 @@ fn a_childless_grouped_aggregation_panics_at_the_covered_check_like_go() {
         vec![tidb_expression_aggregation::AggFuncDesc {
             base: tidb_expression_aggregation::BaseFuncDesc {
                 name: "count".into(),
-                args: vec![Expression::Column(column(1))],
+                args: vec![Expression::Column(column(1))].into(),
                 ret_type: int_type(),
             },
             mode: tidb_expression_aggregation::AggFunctionMode::Complete,

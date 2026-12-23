@@ -57,9 +57,9 @@ pub struct LogicalAggregation {
     /// The shared logical base.
     pub base: BaseLogicalPlan,
     /// Go `AggFuncs`: one descriptor per output column, in schema order.
-    pub agg_funcs: Vec<AggFuncDesc>,
+    pub agg_funcs: tidb_hack::shared::SharedList<AggFuncDesc>,
     /// Go `GroupByItems`.
-    pub group_by_items: Vec<Expression>,
+    pub group_by_items: tidb_hack::shared::SharedList<Expression>,
     /// Go `PreferAggType`: the `HASH_AGG` / `STREAM_AGG` hint bit set.
     pub prefer_agg_type: u32,
     /// Go `PreferAggToCop`: the `AGG_TO_COP` hint.
@@ -86,8 +86,8 @@ impl LogicalAggregation {
     ) -> Self {
         Self {
             base,
-            agg_funcs,
-            group_by_items,
+            agg_funcs: agg_funcs.into(),
+            group_by_items: group_by_items.into(),
             ..Self::default()
         }
     }
@@ -434,7 +434,7 @@ impl LogicalAggregation {
             self.agg_funcs.push(AggFuncDesc {
                 base: tidb_expression_aggregation::BaseFuncDesc {
                     name: name.into(),
-                    args: vec![Expression::Constant(one)],
+                    args: vec![Expression::Constant(one)].into(),
                     ret_type: ret_type.clone().into_inner(),
                 },
                 mode: AggFunctionMode::Complete,
@@ -464,7 +464,7 @@ impl LogicalAggregation {
             if self.group_by_items.is_empty() {
                 self.group_by_items = vec![Expression::Constant(
                     tidb_expr::constant::Constant::new_one(),
-                )];
+                )].into();
             }
         }
         self_used_cols

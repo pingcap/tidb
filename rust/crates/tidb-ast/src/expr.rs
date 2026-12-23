@@ -252,10 +252,11 @@ pub type ParamCell = std::sync::Arc<tidb_hack::go_plain::GoPlain<ParamState>>;
 ///
 /// A parsed marker keeps it in its node. A tree that every execution binds
 /// again shares each marker's state with its marker table
-/// ([`Self::share`]), which then sets it with no walk. A clone takes the
-/// state's current value into a node of its own: a copy never shares a
-/// cell with the tree it was copied from, so two copies bound by two
-/// executions (or two sessions) each keep their own values.
+/// ([`Self::share`]), which then sets it with no walk. A clone of the
+/// statement is the same nodes ([`crate::NodeBox`]) and reads what the table
+/// sets, as in Go; a copy of the nodes, made to write to them or to collect
+/// a table of their own, takes the state's current value and never shares
+/// the cell.
 pub enum ParamSlot {
     /// The state, in the node.
     Owned(ParamState),
