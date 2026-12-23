@@ -4105,8 +4105,10 @@ func (b *PlanBuilder) checkOnlyFullGroupByWithOutGroupClause(p base.LogicalPlan,
 			}
 		}
 	}
-	if resolver.firstOrderByAggColIdx != -1 && len(resolver.nonAggCols) > 0 {
+	if resolver.firstOrderByAggColIdx != -1 && !resolver.hasAggFuncOutsideOrderBy && len(resolver.nonAggCols) > 0 {
 		// SQL like `select a from t where a = 1 order by count(b)` is illegal.
+		// If the select list or HAVING also has an aggregate function, the query is already aggregated and ORDER BY
+		// can use aggregate functions, so only the nonaggregated columns need to be checked below.
 		return plannererrors.ErrAggregateOrderNonAggQuery.GenWithStackByArgs(resolver.firstOrderByAggColIdx + 1)
 	}
 	if !resolver.hasAggFuncOrAnyValue || len(resolver.nonAggCols) == 0 {
@@ -4152,12 +4154,14 @@ func (b *PlanBuilder) checkOnlyFullGroupByWithOutGroupClause(p base.LogicalPlan,
 // colResolverForOnlyFullGroupBy visits Expr tree to find out if an Expr tree is an aggregation function.
 // If so, find out the first column name that not in an aggregation function.
 type colResolverForOnlyFullGroupBy struct {
-	nonAggCols            []*ast.ColumnName
-	exprIdx               int
-	nonAggColIdxs         []int
-	hasAggFuncOrAnyValue  bool
-	firstOrderByAggColIdx int
-	curClause             clauseCode
+	nonAggCols           []*ast.ColumnName
+	exprIdx              int
+	nonAggColIdxs        []int
+	hasAggFuncOrAnyValue bool
+	// hasAggFuncOutsideOrderBy does not count `any_value`, which does not make a query aggregated.
+	hasAggFuncOutsideOrderBy bool
+	firstOrderByAggColIdx    int
+	curClause                clauseCode
 }
 
 func (c *colResolverForOnlyFullGroupBy) Enter(node ast.Node) bool {
@@ -4166,6 +4170,8 @@ func (c *colResolverForOnlyFullGroupBy) Enter(node ast.Node) bool {
 		c.hasAggFuncOrAnyValue = true
 		if c.curClause == orderByClause {
 			c.firstOrderByAggColIdx = c.exprIdx
+		} else {
+			c.hasAggFuncOutsideOrderBy = true
 		}
 		return true
 	case *ast.FuncCallExpr:
