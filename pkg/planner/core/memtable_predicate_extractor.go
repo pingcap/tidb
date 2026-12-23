@@ -1517,10 +1517,10 @@ type TiFlashSystemTableExtractor struct {
 	TiFlashInstances set.StringSet
 	// TidbDatabases represents tidbDatabases applied to, and we should apply all tidb database if there is no database specified.
 	// e.g: SELECT * FROM information_schema.<table_name> WHERE tidb_database in ('test', 'test2').
-	TiDBDatabases string
+	TiDBDatabases set.StringSet
 	// TidbTables represents tidbTables applied to, and we should apply all tidb table if there is no table specified.
 	// e.g: SELECT * FROM information_schema.<table_name> WHERE tidb_table in ('t', 't2').
-	TiDBTables string
+	TiDBTables set.StringSet
 }
 
 // Extract implements the MemTablePredicateExtractor Extract interface
@@ -1540,8 +1540,8 @@ func (e *TiFlashSystemTableExtractor) Extract(ctx base.PlanContext,
 		return nil
 	}
 	e.TiFlashInstances = tiflashInstances
-	e.TiDBDatabases = extractStringFromStringSet(tidbDatabases)
-	e.TiDBTables = extractStringFromStringSet(tidbTables)
+	e.TiDBDatabases = tidbDatabases
+	e.TiDBTables = tidbTables
 	return remained
 }
 
@@ -1555,10 +1555,10 @@ func (e *TiFlashSystemTableExtractor) ExplainInfo(_ base.PhysicalPlan) string {
 		fmt.Fprintf(r, "tiflash_instances:[%s], ", extractStringFromStringSet(e.TiFlashInstances))
 	}
 	if len(e.TiDBDatabases) > 0 {
-		fmt.Fprintf(r, "tidb_databases:[%s], ", e.TiDBDatabases)
+		fmt.Fprintf(r, "tidb_databases:[%s], ", extractStringFromStringSet(e.TiDBDatabases))
 	}
 	if len(e.TiDBTables) > 0 {
-		fmt.Fprintf(r, "tidb_tables:[%s], ", e.TiDBTables)
+		fmt.Fprintf(r, "tidb_tables:[%s], ", extractStringFromStringSet(e.TiDBTables))
 	}
 	// remove the last ", " in the message info
 	s := r.String()
