@@ -1156,7 +1156,7 @@ func getSignatureByPB(ctx BuildContext, sigCode tipb.ScalarFuncSig, tp *tipb.Fie
 		f = &builtinVecCosineDistanceSig{base}
 	case tipb.ScalarFuncSig_VecL2NormSig:
 		f = &builtinVecL2NormSig{base}
-	case tipb.ScalarFuncSig_FTSMatchWord:
+	case tipb.ScalarFuncSig_FTSMatchWord, tipb.ScalarFuncSig_FTSMatchPhrase:
 		f = &builtinFtsMatchWordSig{baseBuiltinFunc: base}
 	case tipb.ScalarFuncSig_FTSMatchExpression:
 		// NOTE: builtinFtsMysqlMatchAgainstSig.modifier is not serialized in the

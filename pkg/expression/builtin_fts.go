@@ -15,6 +15,8 @@
 package expression
 
 import (
+	"strings"
+
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/expression/expropt"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -25,7 +27,7 @@ import (
 )
 
 var (
-	_ functionClass = &ftsMatchWordFunctionClass{}
+	_ functionClass = &ftsMatchFunctionClass{}
 	_ functionClass = &ftsScoreFunctionClass{}
 	_ functionClass = &ftsMysqlMatchAgainstFunctionClass{}
 )
@@ -35,7 +37,7 @@ var (
 	_ builtinFunc = &builtinFtsMysqlMatchAgainstSig{}
 )
 
-type ftsMatchWordFunctionClass struct {
+type ftsMatchFunctionClass struct {
 	baseFunctionClass
 	expropt.SessionVarsPropReader
 }
@@ -60,6 +62,8 @@ func (c *ftsScoreFunctionClass) getFunction(_ BuildContext, args []Expression) (
 	return nil, errors.New("FTS_SCORE() requires a full-text match in WHERE of the same query block")
 }
 
+// Both explicit match functions share one signature. The protobuf code
+// distinguishes positional phrase matching from word matching.
 type builtinFtsMatchWordSig struct {
 	baseBuiltinFunc
 }
@@ -101,7 +105,7 @@ func SetFTSMysqlMatchAgainstModifier(sf *ScalarFunction, modifier ast.FulltextSe
 	return nil
 }
 
-func (c *ftsMatchWordFunctionClass) getFunction(ctx BuildContext, args []Expression) (builtinFunc, error) {
+func (c *ftsMatchFunctionClass) getFunction(ctx BuildContext, args []Expression) (builtinFunc, error) {
 	if err := c.verifyArgs(args); err != nil {
 		return nil, err
 	}
@@ -123,8 +127,8 @@ func (c *ftsMatchWordFunctionClass) getFunction(ctx BuildContext, args []Express
 		args = append(args, parserArg)
 	}
 	argsMatch := args[1 : len(args)-1]
-	if _, _, ok := decodeFTSMatchWordArg(args[len(args)-1], len(argsMatch)); !ok {
-		return nil, errors.New("invalid FTS_MATCH_WORD parser or options argument")
+	if _, _, ok := decodeFTSMatchArg(c.funcName, args[len(args)-1], len(argsMatch)); !ok {
+		return nil, errors.Errorf("invalid %s parser or options argument", strings.ToUpper(c.funcName))
 	}
 	for _, arg := range argsMatch {
 		_, ok := arg.(*Column)
@@ -133,7 +137,7 @@ func (c *ftsMatchWordFunctionClass) getFunction(ctx BuildContext, args []Express
 		}
 		// Reject native EXACT columns before a string cast hides the column.
 		if arg.GetType(ctx.GetEvalCtx()).EvalType() != types.ETString {
-			return nil, errors.New("FTS_MATCH_WORD requires a string column")
+			return nil, errors.Errorf("%s requires a string column", strings.ToUpper(c.funcName))
 		}
 	}
 
@@ -157,13 +161,20 @@ func (c *ftsMatchWordFunctionClass) getFunction(ctx BuildContext, args []Express
 	// planner replaces the match expression with the scan's score column.
 	bf.tp = NewFTSScoreFieldType()
 	sig := &builtinFtsMatchWordSig{baseBuiltinFunc: bf}
-	sig.setPbCode(tipb.ScalarFuncSig_FTSMatchWord)
+	if c.funcName == ast.FTSMatchPhrase {
+		sig.setPbCode(tipb.ScalarFuncSig_FTSMatchPhrase)
+	} else {
+		sig.setPbCode(tipb.ScalarFuncSig_FTSMatchWord)
+	}
 	return sig, nil
 }
 
 func (b *builtinFtsMatchWordSig) evalReal(ctx EvalContext, row chunk.Row) (float64, bool, error) {
 	// Reject executing match against in TiDB side.
-	return 0, false, errors.Errorf("cannot use 'FTS_MATCH_WORD()' outside of fulltext index")
+	if b.PbCode() == tipb.ScalarFuncSig_FTSMatchPhrase {
+		return 0, false, errors.New("cannot use 'FTS_MATCH_PHRASE()' outside of fulltext index")
+	}
+	return 0, false, errors.New("cannot use 'FTS_MATCH_WORD()' outside of fulltext index")
 }
 
 func (c *ftsMysqlMatchAgainstFunctionClass) getFunction(ctx BuildContext, args []Expression) (builtinFunc, error) {

@@ -377,6 +377,7 @@ const (
 
 	// FTS functions (tidb extension)
 	FTSMatchWord         = "fts_match_word"
+	FTSMatchPhrase       = "fts_match_phrase"
 	FTSScore             = "fts_score"
 	FTSMysqlMatchAgainst = "match_against"
 
@@ -620,18 +621,35 @@ type FuncCallExpr struct {
 	// Args is the function args.
 	Args []ExprNode
 	// FTSOptions holds literal named options separately from column expressions.
-	FTSOptions *FTSMatchWordOptions
+	FTSOptions *FTSMatchOptions
 }
 
-// FTSMatchWordOptions preserves explicit defaults for SQL restoration.
-type FTSMatchWordOptions struct {
+// FTSMatchOptions preserves explicit defaults for SQL restoration.
+type FTSMatchOptions struct {
 	Operator     string
 	Distance     *int64
 	LastAsPrefix *bool
+	Slop         *uint32
 }
 
 // Set validates one named literal. Option names and operators are case insensitive.
-func (o *FTSMatchWordOptions) Set(name string, value any) error {
+func (o *FTSMatchOptions) Set(function, name string, value any) error {
+	if function == FTSMatchPhrase {
+		if !strings.EqualFold(name, "slop") {
+			return errors.Errorf("unknown FTS_MATCH_PHRASE option %s", name)
+		}
+		if o.Slop != nil {
+			return errors.New("duplicate FTS_MATCH_PHRASE option slop")
+		}
+		slop, ok := value.(int64)
+		if !ok || slop < 0 || slop > int64(^uint32(0)) {
+			return errors.New("FTS_MATCH_PHRASE slop must be an integer between 0 and 4294967295")
+		}
+		n := uint32(slop)
+		o.Slop = &n
+		return nil
+	}
+
 	duplicate := func() error { return errors.Errorf("duplicate FTS_MATCH_WORD option %s", name) }
 	switch strings.ToLower(name) {
 	case "operator":
@@ -668,7 +686,11 @@ func (o *FTSMatchWordOptions) Set(name string, value any) error {
 	return nil
 }
 
-func (o *FTSMatchWordOptions) restore(ctx *format.RestoreCtx) {
+func (o *FTSMatchOptions) restore(ctx *format.RestoreCtx) {
+	if o.Slop != nil {
+		ctx.WriteKeyWord(", SLOP => ")
+		ctx.WritePlainf("%d", *o.Slop)
+	}
 	if o.Operator != "" {
 		ctx.WriteKeyWord(", OPERATOR => ")
 		ctx.WriteString(o.Operator)

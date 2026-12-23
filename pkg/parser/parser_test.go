@@ -7796,6 +7796,8 @@ func TestFulltextSearch(t *testing.T) {
 	p := parser.New()
 	for _, sql := range []string{
 		"CREATE TABLE fts_match_word(a INT)",
+		"CREATE TABLE fts_match_phrase(a INT)",
+		"CALL fts_match_phrase()",
 		"CREATE PROCEDURE fts_match_word() SELECT 1",
 		"CALL fts_match_word()",
 		"CREATE ROLE fts_match_word",
@@ -7840,6 +7842,16 @@ func TestFulltextSearch(t *testing.T) {
 			restore: "SELECT FTS_MATCH_WORD(_UTF8MB4'東京', `col1` WITH PARSER JAPANESE) FROM `t`",
 		},
 		{
+			src:     "SELECT fts_match_phrase('fast recovery', a, b WITH PARSER STANDARD, SLOP => 0) FROM t",
+			ok:      true,
+			restore: "SELECT FTS_MATCH_PHRASE(_UTF8MB4'fast recovery', `a`, `b` WITH PARSER STANDARD, SLOP => 0) FROM `t`",
+		},
+		{
+			src:     "SELECT fts_match_phrase('東京', slop WITH PARSER JAPANESE, slop => 4294967295) FROM t",
+			ok:      true,
+			restore: "SELECT FTS_MATCH_PHRASE(_UTF8MB4'東京', `slop` WITH PARSER JAPANESE, SLOP => 4294967295) FROM `t`",
+		},
+		{
 			src:     "SELECT fts_match_word('revov', title, body WITH PARSER EXACT, LAST_AS_PREFIX => true, operator => 'and', distance => 1) FROM t",
 			ok:      true,
 			restore: "SELECT FTS_MATCH_WORD(_UTF8MB4'revov', `title`, `body` WITH PARSER EXACT, OPERATOR => 'AND', DISTANCE => 1, LAST_AS_PREFIX => TRUE) FROM `t`",
@@ -7860,12 +7872,22 @@ func TestFulltextSearch(t *testing.T) {
 	}, false, false)
 
 	for _, args := range []string{
-		"distance => 1", "c, distance => 1, d", "c, distance => 1, DISTANCE => 2",
+		"c, slop => 1", "distance => 1", "c, distance => 1, d", "c, distance => 1, DISTANCE => 2",
 		"c, operator => 'xor'", "c, operator => true", "c, distance => -1", "c, distance => 3",
 		"c, distance => '1'", "c, distance => true", "c, distance => 1.5", "c, distance => ?",
 		"c, last_as_prefix => 1", "c, last_as_prefix => 'TRUE'", "c, unknown => 'OR'",
 	} {
 		_, err := p.ParseOneStmt("select fts_match_word('x', "+args+") from t", "", "")
+		require.Error(t, err, args)
+	}
+
+	for _, args := range []string{
+		"slop => 1", "a, slop => -1", "a, slop => 1.5", "a, slop => 4294967296",
+		"a, slop => TRUE", "a, slop => '1'", "a, slop => ?", "a, slop => a",
+		"a, distance => 1", "a, operator => 'OR'", "a, slop => 1, SLOP => 2",
+		"a, last_as_prefix => TRUE", "a, last_as_prefix => FALSE", "a, slop => 1, b",
+	} {
+		_, err := p.ParseOneStmt("SELECT fts_match_phrase('a b', "+args+") FROM t", "", "")
 		require.Error(t, err, args)
 	}
 

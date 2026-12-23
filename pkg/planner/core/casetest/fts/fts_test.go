@@ -183,6 +183,49 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		)
 	)`)
 	testkit.SetTiFlashReplica(t, dom, "test", "t_multi")
+	t.Run("duplicate fields after resolving the default parser", func(t *testing.T) {
+		for _, name := range []string{"FTS_MATCH_WORD", "FTS_MATCH_PHRASE"} {
+			tk.MustContainErrMsg("explain select id from t_multi where "+name+"('fast recovery', a, a with parser standard)",
+				name+" contains duplicate field")
+		}
+	})
+	t.Run("phrase binding and score matching", func(t *testing.T) {
+		const phrase = "fts_match_phrase('fast recovery', a with parser standard, slop => 2)"
+		const exact = "fts_match_phrase('fast recovery', a)"
+		const word = "fts_match_word('fast recovery', a)"
+		plan := strings.Join(testdata.ConvertRowsToStrings(tk.MustQuery(
+			"explain format='brief' select id, "+phrase+" as score from t_multi where "+phrase+" order by score desc limit 3",
+		).Rows()), " ")
+		require.Contains(t, plan, "ftsIndex:top3 PHRASE(fast recovery IN test.t_multi.a WITH PARSER STANDARD, slop=2)")
+		tk.MustQuery("explain select fts_match_phrase('fast recovery', a, slop => 0) from t_multi where " + exact)
+		tk.MustQuery("select " + phrase + " from t_multi where " + phrase + " and false").Check(testkit.Rows())
+		for _, mismatch := range []string{exact, word} {
+			tk.MustContainErrMsg("explain select "+mismatch+" from t_multi where "+phrase, "must match the one in WHERE")
+			tk.MustContainErrMsg("explain select id from t_multi where "+phrase+" order by "+mismatch+" desc limit 1", "must match the one in WHERE")
+		}
+		for col, parser := range map[string]string{"b": "NGRAM", "c": "PATH_HIERARCHY", "d": "EXACT"} {
+			tk.MustContainErrMsg("explain select * from t_multi where fts_match_phrase('fast recovery', a, "+col+")",
+				"FTS_MATCH_PHRASE does not support the "+parser+" parser")
+		}
+		for _, predicate := range []string{word + " and " + phrase, word + " and not " + phrase, phrase + " or " + word} {
+			tk.MustContainErrMsg("explain select "+word+" from t_multi where "+predicate, "Use FTS_SCORE()")
+			tk.MustContainErrMsg("explain select "+phrase+" from t_multi where "+predicate, "Use FTS_SCORE()")
+		}
+		tk.MustContainErrMsg("explain select * from t_multi where "+word+" or not "+phrase, "positive")
+		tk.MustContainErrMsg("explain select * from t_multi where not "+phrase, "positive")
+		tk.MustQuery("explain select fts_score() from t_multi where " + phrase + " and not " + word)
+		tk.MustQuery("explain select fts_score() from t_multi where " + word + " and not " + phrase)
+		tk.MustQuery("explain select fts_score() from t_multi where " + phrase + " or " + word + " order by fts_score() desc limit 5")
+		explain := tk.Session().GetSessionVars().StmtCtx.GetPlan().(*core.Explain)
+		for _, op := range core.FlattenPhysicalPlan(explain.TargetPlan, false).Main {
+			if scan, ok := op.Origin.(*physicalop.PhysicalTableScan); ok {
+				require.Contains(t, scan.ExplainInfo(), "ftsIndex:top5 (PHRASE(fast recovery IN test.t_multi.a WITH PARSER STANDARD, slop=2) OR fast recovery IN test.t_multi.a)")
+				require.Contains(t, scan.ExplainNormalizedInfo(), "PHRASE(? IN test.t_multi.a WITH PARSER STANDARD, slop=?)")
+				return
+			}
+		}
+		t.Fatal("missing full-text scan")
+	})
 	t.Run("boolean matches and total score", func(t *testing.T) {
 		const (
 			a      = "fts_match_word('apple', a with parser standard)"

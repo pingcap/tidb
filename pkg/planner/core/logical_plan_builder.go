@@ -2004,7 +2004,7 @@ func (b *PlanBuilder) buildProjection(ctx context.Context, p base.LogicalPlan, f
 		// the column inside aggregate (only sum(b) here) should be resolved to original source column,
 		// while for others, just use expanded columns if exists: a'+ 1, b', group(gid)
 		newExpr = b.replaceGroupingFunc(newExpr)
-		if match, ok := newExpr.(*expression.ScalarFunction); ok && match.FuncName.L == ast.FTSMatchWord {
+		if match, ok := newExpr.(*expression.ScalarFunction); ok && expression.IsFTSMatchFunction(match.FuncName.L) {
 			if selection, ok := np.(*logicalop.LogicalSelection); ok && selection.QueryBlockOffset() == b.getSelectOffset() {
 				newExpr = selection.BindEmptyFTSScore(match)
 			}
