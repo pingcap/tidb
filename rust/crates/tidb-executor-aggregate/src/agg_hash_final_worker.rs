@@ -113,12 +113,8 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
     fn generate_result_and_send(&mut self, mut result: Chunk) -> Result<Option<Chunk>, ExecError> {
         let map = std::mem::replace(&mut self.partial_result_map, new_agg_partial_result_mapper());
         for (_, mut results) in map.into_iter() {
-            for (j, af) in self.base.agg_funcs.iter().enumerate() {
-                af.append_final_result_2_chunk(&*self.base.ctx, &mut results[j], &mut result)?;
-            }
-            if self.base.agg_funcs.is_empty() {
-                result.set_num_virtual_rows(result.num_rows() + 1);
-            }
+            // Go sends a chunk as soon as it is full. The worker then waits to
+            // have it back, so here it goes out when there is more to put in.
             if result.is_full() {
                 let (give_back_ch, holder) = self.final_result_holder.get_or_insert_with(|| bounded(1));
                 let _ = self.base.output_ch.send(AfFinalResult { chk: Some(result), err: None, give_back_ch: Some(give_back_ch.clone()) });
@@ -131,6 +127,12 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
                     return Ok(None);
                 };
                 result = next;
+            }
+            for (j, af) in self.base.agg_funcs.iter().enumerate() {
+                af.append_final_result_2_chunk(&*self.base.ctx, &mut results[j], &mut result)?;
+            }
+            if self.base.agg_funcs.is_empty() {
+                result.set_num_virtual_rows(result.num_rows() + 1);
             }
         }
         Ok(Some(result))

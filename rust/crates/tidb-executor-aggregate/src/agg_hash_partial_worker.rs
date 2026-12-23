@@ -193,6 +193,9 @@ pub(crate) struct HashAggPartialWorker<C: Columns + Send + Sync + 'static> {
     pub(crate) holding_inflight: bool,
     /// Go `idForTest`: the worker's index.
     pub(crate) id: usize,
+    pub(crate) start: Instant,
+    pub(crate) has_error: bool,
+    pub(crate) need_shuffle: bool,
 }
 
 /// Go `intestBeforePartialWorkerRun`.
@@ -226,9 +229,9 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
     }
 
     /// Go `fetchChunkAndProcess`.
-    fn fetch_chunk_and_process(&mut self, has_error: &mut bool, need_shuffle: &mut bool) -> bool {
+    fn fetch_chunk_and_process(&mut self) -> bool {
         if self.base.spill_helper.check_error() {
-            *has_error = true;
+            self.has_error = true;
             return false;
         }
         let wait_start = Instant::now();
@@ -250,14 +253,14 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
         self.holding_inflight = false;
         self.inflight_chunk_sync.done();
         if let Err(error) = result {
-            *has_error = true;
+            self.has_error = true;
             self.process_error(error);
             return false;
         }
         self.base.update_exec_time(self.id, exec_start);
 
         // The intermediate data is not empty if reaching here.
-        *need_shuffle = true;
+        self.need_shuffle = true;
 
         self.intest_during_partial_worker_run();
         true
@@ -305,37 +308,51 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
     }
 
     /// Go `finalizeWorkerProcess`.
-    fn finalize_worker_process(&mut self, need_shuffle: bool, has_error: bool) {
+    fn finalize_worker_process(&mut self) {
         // Consume every chunk until the fetcher's close, to avoid a hang of
         // the fetcher.
         while self.input_ch.recv().is_ok() {
             self.inflight_chunk_sync.done();
         }
-        if self.base.check_finish_ch_closed() || has_error {
+        if self.base.check_finish_ch_closed() || self.has_error {
             return;
         }
-        if need_shuffle && self.base.spill_helper.is_spilled_chunks_io_empty() {
+        if self.need_shuffle && self.base.spill_helper.is_spilled_chunks_io_empty() {
             self.shuffle_interm_data();
         }
     }
 
     /// Go `run`.
     pub(crate) fn run(mut self) {
-        let start = Instant::now();
-        let mut has_error = false;
-        let mut need_shuffle = false;
+        self.process_chunks(|worker| while worker.fetch_chunk_and_process() {});
+        self.finish();
+    }
+
+    /// The part of [`Self::run`] for a worker whose input is one chunk and
+    /// whose fetcher runs on the same goroutine: [`Self::finish`] is the rest.
+    pub(crate) fn process_one_chunk(&mut self) {
+        self.process_chunks(|worker| {
+            worker.fetch_chunk_and_process();
+        });
+    }
+
+    fn process_chunks(&mut self, process: impl FnOnce(&mut Self)) {
         let base = Arc::clone(&self.base);
         recover_hash_agg(&base.output_ch, || {
             intest_before_partial_worker_run();
-            while self.fetch_chunk_and_process(&mut has_error, &mut need_shuffle) {}
+            process(self);
         });
-        if self.holding_inflight {
-            self.holding_inflight = false;
+        if std::mem::take(&mut self.holding_inflight) {
             self.inflight_chunk_sync.done();
         }
-        recover_hash_agg(&base.output_ch, || self.finalize_worker_process(need_shuffle, has_error));
-        let _ = self.base.mem_tracker.consume(-self.chk.memory_usage());
-        base.update_worker_time(self.id, start);
+    }
+
+    /// Hands the results over, once the fetcher has closed the input.
+    pub(crate) fn finish(mut self) {
+        let base = Arc::clone(&self.base);
+        recover_hash_agg(&base.output_ch, || self.finalize_worker_process());
+        let _ = base.mem_tracker.consume(-self.chk.memory_usage());
+        base.update_worker_time(self.id, self.start);
     }
 
     /// Go `updatePartialResult` fused with `getPartialResultsOfEachRow`:
