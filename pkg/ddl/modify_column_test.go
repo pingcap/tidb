@@ -700,6 +700,48 @@ func TestModifyColumnWithSkipReorg(t *testing.T) {
 	require.Equal(t, model.ModifyTypeNoReorgWithCheck, gotTp)
 }
 
+func testRenameWithPrimaryKeyRollback(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	observer := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set tidb_enable_clustered_index = off")
+	tk.MustExec("create table t(a int, b int)")
+	tk.MustExec("insert into t values (1, 2)")
+
+	var observed atomic.Bool
+	const fp = "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep"
+	testfailpoint.EnableCall(t, fp, func(job *model.Job) {
+		if job.Type != model.ActionMultiSchemaChange {
+			return
+		}
+		subs := job.MultiSchemaInfo.SubJobs
+		pk, rename := subs[0], subs[1]
+		// Cancel after both sub-jobs have staged, just before the atomic commit.
+		if job.IsRunning() && !pk.Revertible && !rename.Revertible {
+			job.State = model.JobStateCancelling
+			return
+		}
+		if !job.IsRollingback() || pk.SchemaState != model.StateWriteReorganization || !rename.IsFinished() {
+			return
+		}
+		observed.Store(true)
+		if rename.State != model.JobStateCancelled {
+			t.Errorf("expected rename to be cancelled directly, got %v", rename.State)
+		}
+		col := external.GetModifyColumn(t, observer, "test", "t", "b", false)
+		if col == nil || !mysql.HasPreventNullInsertFlag(col.GetFlag()) {
+			t.Error("rename cleared the primary key's PreventNullInsertFlag")
+		}
+	})
+	tk.MustGetErrCode("alter table t rename column b to x, add primary key(x)", int(dbterror.ErrCancelledDDLJob.Code()))
+	testfailpoint.Disable(t, fp)
+	require.True(t, observed.Load())
+	tk.MustExec("insert into t(b) values (null)")
+	tk.MustQuery("show index from t").Check(testkit.Rows())
+	tk.MustExec("admin check table t")
+}
+
 // TestModifyColumnRollbackKeepsOriginalNotNull covers issue #70787:
 // a failed MODIFY COLUMN must not drop an original NOT NULL constraint on rollback.
 func TestModifyColumnRollbackKeepsOriginalNotNull(t *testing.T) {
@@ -1763,6 +1805,8 @@ func TestModifyColumnReorgScheduling(t *testing.T) {
 			require.Equal(t, !rename && tc.fastReorg, fastReorg)
 			if tc.drift {
 				require.Equal(t, model.ModifyTypeReorg, gotType)
+			} else if rename {
+				require.Equal(t, model.ModifyTypeRenameOnly, gotType)
 			} else {
 				require.Equal(t, model.ModifyTypeNoReorg, gotType)
 			}
@@ -2262,4 +2306,83 @@ func TestModifyColumnCheckQuotedIdentifiers(t *testing.T) {
 		tk.MustQuery("select `c``int` from `t``int`").Check(testkit.Rows("42"))
 		tk.MustExec("admin check table `t``int`")
 	})
+}
+
+func TestRenameColumnAfterConcurrentDDL(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	for _, tc := range []struct {
+		name, definition, alter, expected string
+	}{
+		{"widen", "int", "modify column a bigint", "bigint"},
+		{"default", "int", "alter column a set default 42", "42"},
+		{"charset", "varchar(10) character set utf8", "convert to character set utf8mb4", "utf8mb4"},
+		{"reorg", "int", "modify column a varchar(20)", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			other := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			other.MustExec("use test")
+			tk.MustExec("drop table if exists t")
+			tk.MustExec("create table t(a " + tc.definition + ")")
+			tk.MustExec("insert into t values (1)")
+
+			// Queue both jobs against the original schema, then hold the rename
+			// until the first DDL and any writes using its new schema finish.
+			const rename = "alter table t rename column a to b"
+			submitted := make(chan struct{}, 2)
+			runFirst, runRename := make(chan struct{}), make(chan struct{})
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted", func() { submitted <- struct{}{} })
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+				if job.Query == rename {
+					<-runRename
+				} else {
+					<-runFirst
+				}
+			})
+			releaseFirst := sync.OnceFunc(func() { close(runFirst) })
+			releaseRename := sync.OnceFunc(func() { close(runRename) })
+			defer releaseFirst()
+			defer releaseRename()
+			waitSubmitted := func(done <-chan error) {
+				t.Helper()
+				select {
+				case <-submitted:
+				case err := <-done:
+					t.Fatalf("DDL returned before submission: %v", err)
+				case <-time.After(10 * time.Second):
+					t.Fatal("timed out waiting for DDL submission")
+				}
+			}
+			firstDone, renameDone := make(chan error, 1), make(chan error, 1)
+			go func() { firstDone <- tk.ExecToErr("alter table t " + tc.alter) }()
+			waitSubmitted(firstDone)
+			go func() { renameDone <- other.ExecToErr(rename) }()
+			waitSubmitted(renameDone)
+			releaseFirst()
+			require.NoError(t, <-firstDone)
+			if tc.name == "widen" {
+				tk.MustExec("insert into t values (4294967296)")
+			}
+			releaseRename()
+			err := <-renameDone
+			if tc.name == "reorg" {
+				require.True(t, dbterror.ErrColumnInChange.Equal(err), "%v", err)
+				return
+			}
+			require.NoError(t, err)
+			field := "data_type"
+			switch tc.name {
+			case "default":
+				field = "column_default"
+			case "charset":
+				field = "character_set_name"
+			}
+			tk.MustQuery("select " + field + " from information_schema.columns where table_schema='test' and table_name='t' and column_name='b'").Check(testkit.Rows(tc.expected))
+			if tc.name == "widen" {
+				tk.MustQuery("select b from t order by b").Check(testkit.Rows("1", "4294967296"))
+			}
+			tk.MustExec("admin check table t")
+		})
+	}
 }

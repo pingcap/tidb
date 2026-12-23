@@ -271,6 +271,11 @@ const (
 
 	// A special type for varchar->char conversion with data precheck.
 	ModifyTypePrecheck
+
+	_ // Reserved for legacy mysql.TypeNull jobs.
+
+	// ModifyTypeRenameOnly applies the new name to the current column definition.
+	ModifyTypeRenameOnly
 )
 
 // ModifyTypeToString converts ModifyColumnType to string.
@@ -288,6 +293,8 @@ func ModifyTypeToString(tp ModifyColumnType) string {
 		return "reorg row and index"
 	case ModifyTypePrecheck:
 		return "prechecking"
+	case ModifyTypeRenameOnly:
+		return "rename only"
 	}
 
 	return ""

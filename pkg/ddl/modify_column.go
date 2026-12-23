@@ -186,6 +186,18 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		return ver, errors.Trace(err)
 	}
 
+	if args.ModifyColumnType == model.ModifyTypeRenameOnly {
+		if oldCol.ID != args.Column.ID {
+			job.State = model.JobStateCancelled
+			return ver, dbterror.ErrColumnInChange.GenWithStackByArgs(oldCol.Name, args.Column.ID)
+		}
+		// Earlier jobs or subjobs may have changed the definition. Use the
+		// current one for both validation and publication.
+		newCol := oldCol.Clone()
+		newCol.Name = args.Column.Name
+		args.Column = newCol
+	}
+
 	// The column found by name may not be the one checked when the job was submitted.
 	if job.SchemaState == model.StateNone && !job.IsRollingback() {
 		if err := checkGeometryModify(oldCol, args.Column); err != nil {
@@ -263,6 +275,9 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 
 	if job.IsRollingback() {
 		switch args.ModifyColumnType {
+		case model.ModifyTypeRenameOnly:
+			job.State = model.JobStateRollbackDone
+			return ver, nil
 		case model.ModifyTypePrecheck, model.ModifyTypeNoReorg, model.ModifyTypeNoReorgWithCheck:
 			// For those column-type-change jobs which don't need reorg, or checking.
 			return rollbackModifyColumnJob(jobCtx, tblInfo, job, args.Column, oldCol)
@@ -291,7 +306,8 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		return ver, errors.Trace(err)
 	}
 
-	noReorg := args.ModifyColumnType == model.ModifyTypeNoReorg ||
+	noReorg := args.ModifyColumnType == model.ModifyTypeRenameOnly ||
+		args.ModifyColumnType == model.ModifyTypeNoReorg ||
 		args.ModifyColumnType == model.ModifyTypeNoReorgWithCheck
 	if !resolvedModifyType {
 		change, err := analyzeModifyColumn(tblInfo, oldCol, args.Column)
@@ -300,7 +316,7 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 				"the saved plan cannot safely reuse existing rows, please retry the DDL")
 		}
 		if err != nil {
-			if noReorg && hasModifyFlag(oldCol) {
+			if noReorg && args.ModifyColumnType != model.ModifyTypeRenameOnly && hasModifyFlag(oldCol) {
 				job.State = model.JobStateRollingback
 			} else {
 				job.State = model.JobStateCancelled
@@ -328,7 +344,11 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		if _, err := buildMaterializedViewRelatedTableInfoForModifyColumn(
 			jobCtx.infoCache.GetLatest(), jobCtx.metaMut, "MODIFY COLUMN", tblInfo, oldCol, args.Column,
 		); err != nil {
-			job.State = model.JobStateRollingback
+			if args.ModifyColumnType == model.ModifyTypeRenameOnly {
+				job.State = model.JobStateCancelled
+			} else {
+				job.State = model.JobStateRollingback
+			}
 			return ver, errors.Trace(err)
 		}
 	}
@@ -338,7 +358,7 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		return w.precheckForVarcharToChar(jobCtx, job, args, dbInfo, tblInfo, oldCol)
 	case model.ModifyTypeNoReorgWithCheck:
 		return w.doModifyColumnWithCheck(jobCtx, job, dbInfo, tblInfo, args.Column, oldCol, args.Position)
-	case model.ModifyTypeNoReorg:
+	case model.ModifyTypeRenameOnly, model.ModifyTypeNoReorg:
 		return w.doModifyColumnNoCheck(jobCtx, job, tblInfo, args.Column, oldCol, args.Position)
 	}
 
@@ -1077,13 +1097,6 @@ func adjustTableInfoAfterModifyColumn(
 	// We need the latest column's offset and state. This information can be obtained from the store.
 	newCol.Offset = oldCol.Offset
 	newCol.State = oldCol.State
-	// An earlier subjob may have published or dropped an index since submission.
-	keyFlags := mysql.PriKeyFlag | mysql.UniqueKeyFlag | mysql.MultipleKeyFlag
-	if mysql.HasPriKeyFlag(oldCol.GetFlag()) {
-		// A concurrent ADD PRIMARY KEY may have made the column NOT NULL.
-		keyFlags |= mysql.NotNullFlag
-	}
-	newCol.SetFlag(newCol.GetFlag()&^keyFlags | oldCol.GetFlag()&keyFlags)
 	if err := preserveOriginDefaultValue(newCol, oldCol); err != nil {
 		return err
 	}

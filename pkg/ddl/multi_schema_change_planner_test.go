@@ -47,7 +47,7 @@ func TestMultiSchemaPlannerGraph(t *testing.T) {
 	}
 	for _, sql := range []string{
 		"add c int not null, add primary key(c) clustered",
-		"rename column b to x, add primary key(x)",
+		"rename column b to x, add primary key(x) clustered",
 		"rename column b to x, add index ix(x) global",
 		"rename column b to x, add g int as (x+1), add index ig(g)",
 		"add c int, add index imix((c+1),c)",
@@ -74,9 +74,12 @@ func TestMultiSchemaPlannerGraph(t *testing.T) {
 		require.NoError(t, p.buildGraph(), tc.sql)
 		require.EqualError(t, p.checkCapabilities(), "[ddl:8200]Unsupported multi schema change for "+tc.action, tc.sql)
 	}
-	// Changing only the table default must not be deferred past a rename.
-	defaultCharset := bind("rename column b to x, add index ix(x), default character set utf8mb4 collate utf8mb4_general_ci")
-	require.Equal(t, 0, defaultCharset.nodes[2].sortPriority())
+	charsets := bind("rename column b to x, convert to character set utf8mb4, default character set latin1")
+	require.NoError(t, charsets.buildGraph())
+	require.Empty(t, charsets.edges)
+	order, err := charsets.topoSort()
+	require.NoError(t, err)
+	require.Equal(t, []int{0, 1, 2}, []int{order[0].id, order[1].id, order[2].id})
 
 	hash := bind("add c int, add partition partitions 2")
 	hash.origTable = &model.TableInfo{Partition: &model.PartitionInfo{Enable: true, Type: ast.PartitionTypeHash}}
@@ -85,7 +88,7 @@ func TestMultiSchemaPlannerGraph(t *testing.T) {
 	require.NoError(t, p.buildGraph())
 	require.NoError(t, p.checkCapabilities())
 	require.ElementsMatch(t, []mscEdge{{1, 0, mscEdgeUseBeforeRename}, {2, 1, mscEdgeCreateBeforeUse}, {2, 0, mscEdgeUseBeforeRename}}, p.edges)
-	order, err := p.topoSort()
+	order, err = p.topoSort()
 	require.NoError(t, err)
 	require.Equal(t, []int{2, 1, 0}, []int{order[0].id, order[1].id, order[2].id})
 	require.Equal(t, "b", orig.Columns[0].Name.L)

@@ -4118,9 +4118,10 @@ func (e *executor) renameColumn(bctx *multiSchemaBuildCtx, ctx sessionctx.Contex
 	}
 
 	args := &model.ModifyColumnArgs{
-		Column:        newCol,
-		OldColumnName: oldColName,
-		Position:      spec.Position,
+		Column:           newCol,
+		ModifyColumnType: model.ModifyTypeRenameOnly,
+		OldColumnName:    oldColName,
+		Position:         spec.Position,
 	}
 	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
@@ -5786,7 +5787,7 @@ func (e *executor) createPrimaryKey(bctx *multiSchemaBuildCtx, ctx sessionctx.Co
 		IndexArgs: []*model.IndexArg{{
 			Unique:                  true,
 			IndexName:               indexName,
-			IndexPartSpecifications: indexPartSpecifications,
+			IndexPartSpecifications: bctx.resolvePreRenameIndexParts(indexPartSpecifications),
 			IndexOption:             indexOption,
 			SQLMode:                 sqlMode,
 			Global:                  false,

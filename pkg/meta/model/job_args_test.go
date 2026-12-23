@@ -1657,6 +1657,25 @@ func TestGetRenameIndexArgs(t *testing.T) {
 }
 
 func TestModifyColumnsArgs(t *testing.T) {
+	t.Run("RenameOnly", func(t *testing.T) {
+		column := &ColumnInfo{ID: 123, Name: ast.NewCIStr("b"), Comment: "keep"}
+		for _, version := range []JobVersion{JobVersion1, JobVersion2} {
+			in := &ModifyColumnArgs{Column: column, OldColumnName: ast.NewCIStr("a"), ModifyColumnType: ModifyTypeRenameOnly}
+			job := &Job{}
+			require.NoError(t, job.Decode(getJobBytes(t, in, version, ActionModifyColumn)))
+			args, err := GetModifyColumnArgs(job)
+			require.NoError(t, err)
+			require.Equal(t, ModifyTypeRenameOnly, args.ModifyColumnType)
+			require.Equal(t, column, args.Column)
+			if version == JobVersion1 {
+				var raw []json.RawMessage
+				require.NoError(t, json.Unmarshal(job.RawArgs, &raw))
+				require.Len(t, raw, 5)
+				require.Equal(t, "7", string(raw[3]))
+			}
+		}
+	})
+
 	inArgs := &ModifyColumnArgs{
 		Column:           &ColumnInfo{ID: 111, Name: ast.NewCIStr("col1")},
 		OldColumnName:    ast.NewCIStr("aa"),
