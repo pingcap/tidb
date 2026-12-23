@@ -82,6 +82,10 @@ impl SqlCpuUsages {
     /// No SQL-ID check is needed because TiKV CPU time is updated in
     /// executors now.
     pub fn merge_tikv_cpu_time(&self, d: i64) {
+        // A read that TiKV reported no processing time for adds nothing.
+        if d == 0 {
+            return;
+        }
         let mut inner = self
             .inner
             .lock()

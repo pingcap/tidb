@@ -286,13 +286,13 @@ fn a_pessimistic_update_on_a_goroutine_locks_through_the_synchronous_chain() {
 /// `statements_stay_within_their_lock_budgets` runs them. They only move
 /// down: lower one when a change lowers its statement's count.
 ///
-/// Measured 2026-12-23 (154, 422, 480, 304, 318, 374, 1043, 152, 286 and
-/// 338 locks), with 2% of room.
-const LOCK_BUDGETS: [u64; 10] = [157, 430, 490, 310, 324, 381, 1064, 155, 292, 345];
+/// Measured 2026-12-23 (116, 358, 396, 253, 267, 282, 880, 116, 254 and
+/// 316 locks), with 2% of room.
+const LOCK_BUDGETS: [u64; 10] = [119, 366, 404, 259, 273, 288, 898, 119, 260, 323];
 
-/// [`LOCK_BUDGETS`] on the NextGen kernel (measured 2026-12-23: 158, 438,
-/// 492, 344, 358, 413, 1077, 156, 318 and 344 locks).
-const NEXTGEN_LOCK_BUDGETS: [u64; 10] = [161, 447, 502, 351, 365, 421, 1099, 159, 324, 351];
+/// [`LOCK_BUDGETS`] on the NextGen kernel (measured 2026-12-23: 120, 374,
+/// 408, 293, 307, 321, 914, 120, 286 and 322 locks).
+const NEXTGEN_LOCK_BUDGETS: [u64; 10] = [123, 382, 417, 299, 314, 328, 933, 123, 292, 329];
 
 /// The locks of a statement by the source line that takes them (not run by
 /// default):

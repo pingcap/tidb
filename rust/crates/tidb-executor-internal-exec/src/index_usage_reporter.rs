@@ -280,7 +280,12 @@ impl PointIndexUsageExec {
 
 impl Executor for PointIndexUsageExec {
     fn open(&mut self) -> Result<(), ExecError> {
-        self.before = self.store.as_mut().map_or((0, 0), |store| store.point_rpc_counts());
+        // The reader's own statistics start at zero; only the transaction's
+        // have earlier RPCs to leave out.
+        self.before = match (&self.snapshot_stats, &self.store) {
+            (None, Some(store)) => store.point_rpc_counts(),
+            _ => (0, 0),
+        };
         self.rows = 0;
         self.reported = false;
         self.child.open()
