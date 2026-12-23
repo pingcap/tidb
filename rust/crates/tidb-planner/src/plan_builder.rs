@@ -4455,7 +4455,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // missing one too."
         if self.ctx.enable_alternative_logical_plans()
             && (is_for_update_read_in_explicit_txn
-                || !paths.iter().any(tidb_planner_util::path::AccessPath::is_tiflash_path))
+                || !paths.iter().any(|path| path.is_tiflash_path()))
         {
             if let Some(signals) = self.ctx.alternative_logical_plan_signals() {
                 signals.missing_tiflash_path.store(true, std::sync::atomic::Ordering::Release);

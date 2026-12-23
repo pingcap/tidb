@@ -306,7 +306,7 @@ fn reset_stats_for_correlated_ds(p: &mut LogicalPlan) -> bool {
             ds.all_possible_access_paths = ds
                 .all_possible_access_paths
                 .iter()
-                .map(fresh_access_path)
+                .map(|path| fresh_access_path(path).into())
                 .collect();
             ds.possible_access_paths = None;
         }

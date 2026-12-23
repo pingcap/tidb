@@ -342,9 +342,8 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
                             *stats = scaled;
                         }
                     }
-                    let paths = op.possible_paths().unwrap_or_default();
                     let (min_selectivity, index_force) = get_general_attributes_from_paths(
-                        &paths,
+                        op.possible_paths().into_iter().flatten(),
                         op.table_stats.as_ref().map_or(0.0, StatsInfo::row_count),
                     );
                     op.access_path_min_selectivity = min_selectivity;
@@ -367,8 +366,8 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
 /// `total_row_count` a path reads (a table or finished index-merge path's
 /// `CountAfterAccess`, an index or unfinished OR index-merge path's
 /// `CountAfterIndex`), and whether any path is forced.
-fn get_general_attributes_from_paths(
-    paths: &[&tidb_planner_util::path::AccessPath],
+fn get_general_attributes_from_paths<'p>(
+    paths: impl Iterator<Item = &'p tidb_planner_util::path::AccessPath>,
     total_row_count: f64,
 ) -> (f64, bool) {
     let mut min_selectivity = 1.0_f64;
@@ -421,10 +420,7 @@ fn derive_path_stats_and_try_heuristics(
     use tidb_planner_core_operator_logicalop::data_source::{PossibleAccessPath, PREFER_TIFLASH};
     use crate::access_path::ordinary::{derive_index_path_stats, fill_table_path};
     let derive_table_path_stats = |ds: &mut DataSource, position: usize| -> Result<(), PlanError> {
-        let mut path = ds.all_possible_access_paths[position].clone();
-        fill_table_path(ds, &mut path, context)?;
-        ds.all_possible_access_paths[position] = path;
-        Ok(())
+        ds.derive_access_path(position, |ds, path| fill_table_path(ds, path, context))
     };
     let mut unique_idxs_with_double_scan = Vec::new();
     let mut single_scan_idxs = Vec::new();
@@ -438,7 +434,7 @@ fn derive_path_stats_and_try_heuristics(
         if let Some(position) = ds
             .all_possible_access_paths
             .iter()
-            .position(tidb_planner_util::path::AccessPath::is_tiflash_path)
+            .position(|path| path.is_tiflash_path())
         {
             derive_table_path_stats(ds, position)?;
             tiflash_path = Some(position);
@@ -450,7 +446,9 @@ fn derive_path_stats_and_try_heuristics(
             derive_table_path_stats(ds, position)?;
             true
         } else {
-            derive_index_path_stats(ds, position, context, env.opt_prefix_index_single_scan)?;
+            ds.derive_access_path(position, |ds, path| {
+                derive_index_path_stats(ds, path, context, env.opt_prefix_index_single_scan)
+            })?;
             let path = &ds.all_possible_access_paths[position];
             path.is_single_scan.unwrap_or_else(|| {
                 tidb_planner_core_operator_logicalop::data_source::index_path_is_single_scan(

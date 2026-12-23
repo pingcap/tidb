@@ -103,7 +103,7 @@ pub enum PossibleAccessPath {
     /// The `AllPossibleAccessPaths` entry at this position.
     Shared(usize),
     /// An index-merge path `generateIndexMergePath` added.
-    IndexMerge(tidb_planner_util::path::AccessPath),
+    IndexMerge(tidb_planner_util::path::SharedAccessPath),
 }
 
 /// Go `logicalop.FTSPushDown`: the full-text search a scan of this table
@@ -228,10 +228,10 @@ pub struct DataSource {
     /// `PossibleAccessPaths` equals it until derivation prunes it by the
     /// heuristics and adds the index-merge paths
     /// ([`Self::possible_access_paths`]).
-    pub all_possible_access_paths: Vec<tidb_planner_util::path::AccessPath>,
+    pub all_possible_access_paths: Vec<tidb_planner_util::path::SharedAccessPath>,
     /// The unfiltered public paths from which static partition children rerun
     /// Go `getPossibleAccessPaths` after partition-scoped hint selection.
-    pub public_enumerated_paths: Vec<tidb_planner_util::path::AccessPath>,
+    pub public_enumerated_paths: Vec<tidb_planner_util::path::SharedAccessPath>,
     /// Go `AstIndexHints`: table-syntax hints, which apply to every child.
     pub ast_index_hints: Vec<tidb_ast::IndexHint>,
     /// Go `IndexHints`: comment-style hints matched to this DataSource.
@@ -403,6 +403,7 @@ impl DataSource {
         self.all_possible_access_paths
             .iter()
             .find(|path| path.index.as_ref().is_some_and(|index| index.read().id == id))
+            .map(|path| &**path)
     }
 
     /// Go `TableInfo.GetPartitionInfo().Definitions[i].ID`.
@@ -606,30 +607,19 @@ impl DataSource {
     /// an ordinary one is the very `AllPossibleAccessPaths` entry, as Go's
     /// two lists share pointers. None until derived.
     #[must_use]
-    pub fn possible_paths(&self) -> Option<Vec<&tidb_planner_util::path::AccessPath>> {
+    pub fn possible_paths(&self) -> Option<impl ExactSizeIterator<Item = &tidb_planner_util::path::AccessPath> + Clone> {
         let paths = self.possible_access_paths.as_ref()?;
-        Some(
-            paths
-                .iter()
-                .map(|path| match path {
-                    PossibleAccessPath::Shared(position) => &self.all_possible_access_paths[*position],
-                    PossibleAccessPath::IndexMerge(path) => path,
-                })
-                .collect(),
-        )
+        Some(paths.iter().map(|path| match path {
+            PossibleAccessPath::Shared(position) => &*self.all_possible_access_paths[*position],
+            PossibleAccessPath::IndexMerge(path) => &**path,
+        }))
     }
 
     /// [`Self::possible_paths_or_all`] without collecting it.
     pub fn possible_paths_or_all_iter(&self) -> impl Iterator<Item = &tidb_planner_util::path::AccessPath> {
-        let derived = self.possible_access_paths.as_deref();
-        derived
-            .into_iter()
-            .flatten()
-            .map(|path| match path {
-                PossibleAccessPath::Shared(position) => &self.all_possible_access_paths[*position],
-                PossibleAccessPath::IndexMerge(path) => path,
-            })
-            .chain(derived.is_none().then(|| self.all_possible_access_paths.iter()).into_iter().flatten())
+        let derived = self.possible_paths();
+        let all = derived.is_none().then(|| self.all_possible_access_paths.iter().map(|path| &**path));
+        derived.into_iter().flatten().chain(all.into_iter().flatten())
     }
 
     /// Go `PossibleAccessPaths` at any stage: the derived list once
@@ -638,8 +628,7 @@ impl DataSource {
     /// it.
     #[must_use]
     pub fn possible_paths_or_all(&self) -> Vec<&tidb_planner_util::path::AccessPath> {
-        self.possible_paths()
-            .unwrap_or_else(|| self.all_possible_access_paths.iter().collect())
+        self.possible_paths_or_all_iter().collect()
     }
 
     /// Go `ds.TableInfo.Indices`.
@@ -726,7 +715,7 @@ impl DataSource {
     /// The TiKV table path (Go `IsTiKVTablePath`).
     #[must_use]
     pub fn tikv_table_path(&self) -> Option<&tidb_planner_util::path::AccessPath> {
-        self.all_possible_access_paths.iter().find(|path| path.is_tikv_table_path())
+        self.all_possible_access_paths.iter().map(|path| &**path).find(|path| path.is_tikv_table_path())
     }
 
     /// [`Self::path_by_index_id`], for updating the path in place.
@@ -737,6 +726,21 @@ impl DataSource {
         self.all_possible_access_paths
             .iter_mut()
             .find(|path| path.index.as_ref().is_some_and(|index| index.read().id == id))
+            .map(|path| &mut **path)
+    }
+
+    /// Fills the path at `position` in place from the source's other fields,
+    /// as Go's derivation writes through its `*AccessPath`. `fill` sees the
+    /// source without its paths.
+    pub fn derive_access_path<E>(
+        &mut self,
+        position: usize,
+        fill: impl FnOnce(&Self, &mut tidb_planner_util::path::AccessPath) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut paths = std::mem::take(&mut self.all_possible_access_paths);
+        let filled = fill(self, &mut paths[position]);
+        self.all_possible_access_paths = paths;
+        filled
     }
 
     /// Go plan building initializes full declared keys before pruning and

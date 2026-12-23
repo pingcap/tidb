@@ -61,6 +61,12 @@ impl<T> Deref for Shared<T> {
     }
 }
 
+impl<T> std::borrow::Borrow<T> for Shared<T> {
+    fn borrow(&self) -> &T {
+        self
+    }
+}
+
 impl<T: Clone> DerefMut for Shared<T> {
     fn deref_mut(&mut self) -> &mut T {
         make_mut(&mut self.0)

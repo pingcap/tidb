@@ -492,7 +492,7 @@ fn build_partial_paths_for_mv_index(
     index: &tidb_model::GoShared<tidb_model::IndexInfo>,
     use_plan_cache: bool,
     noncacheable: &mut Option<String>,
-) -> Result<Option<(Vec<AccessPath>, bool)>, PlanError> {
+) -> Result<Option<(Vec<tidb_planner_util::path::SharedAccessPath>, bool)>, PlanError> {
     // Go `jsonArrayExpr2Exprs(..., checkForSkipPlanCache = true)`: the plan
     // depends on the array's VALUES, so it must not be reused for others.
     if let Some(Expression::ScalarFunction(function)) = idx_cols
@@ -523,7 +523,7 @@ fn build_partial_paths_for_mv_index(
         else {
             return Ok(None);
         };
-        partials.push(partial);
+        partials.push(partial.into());
     }
     Ok(Some((partials, is_intersection)))
 }
@@ -605,7 +605,7 @@ pub(crate) fn mv_index_column_lengths(idx_cols: &[Column], declared_lengths: &[i
 /// each selectivity is over the table's realtime count -- Go's "case 1".
 fn calc_total_selectivity_for_mv_idx_path(
     ds: &DataSource,
-    partials: &[AccessPath],
+    partials: &[tidb_planner_util::path::SharedAccessPath],
     is_intersection: bool,
 ) -> f64 {
     let realtime_count = ds.table_stats.as_ref().map_or(0.0, |stats| stats.row_count());
@@ -627,7 +627,7 @@ fn calc_total_selectivity_for_mv_idx_path(
 /// Go `buildPartialPathUp4MVIndex`.
 fn build_partial_path_up_for_mv_index(
     ds: &DataSource,
-    partials: Vec<AccessPath>,
+    partials: Vec<tidb_planner_util::path::SharedAccessPath>,
     is_intersection: bool,
     table_filters: Vec<Expression>,
     noncacheable_reason: Option<String>,
@@ -690,7 +690,7 @@ pub(crate) fn generate_and_index_merge_4_mv_index(
     ctx: &AccessPathDerivationContext<'_>,
     filters: &[Expression],
     use_plan_cache: bool,
-) -> Result<Vec<AccessPath>, PlanError> {
+) -> Result<Vec<tidb_planner_util::path::SharedAccessPath>, PlanError> {
     let mut paths = Vec::new();
     for index in possible_mv_indexes(ds) {
         let Some(idx_cols) = prepare_idx_cols_and_unwrap_array_type(ds, index, true)
@@ -735,7 +735,7 @@ pub(crate) fn generate_and_index_merge_4_mv_index(
         if covers {
             index_merge_path.index_merge_mv_covered_conds = collect_mv_covered_json_conds(&access_filters);
         }
-        paths.push(index_merge_path);
+        paths.push(index_merge_path.into());
     }
     Ok(paths)
 }
@@ -750,7 +750,7 @@ pub(crate) fn generate_and_index_merge_4_mv_index(
 fn mv_index_range_covers_json_predicates(
     ds: &DataSource,
     index: &tidb_model::GoShared<tidb_model::IndexInfo>,
-    partial_paths: &[AccessPath],
+    partial_paths: &[tidb_planner_util::path::SharedAccessPath],
 ) -> bool {
     let Some(table_info) = ds.table_info.as_ref() else {
         return false;
@@ -828,10 +828,10 @@ fn generate_mv_index_merge_partial_paths_for_and(
     filters: &[Expression],
     use_plan_cache: bool,
     noncacheable: &mut Option<String>,
-) -> Result<(Vec<AccessPath>, HashMap<Vec<u8>, Expression>), PlanError> {
+) -> Result<(Vec<tidb_planner_util::path::SharedAccessPath>, HashMap<Vec<u8>, Expression>), PlanError> {
     struct Record {
         origin_offset: usize,
-        paths: Vec<AccessPath>,
+        paths: Vec<tidb_planner_util::path::SharedAccessPath>,
         count_after_access: f64,
     }
     let mut used_access_conds = HashMap::new();
@@ -993,7 +993,7 @@ pub(crate) fn clean_access_path_for_mv_index_hint(
             PossibleAccessPath::IndexMerge(path) => path,
         })
         .filter(|path| path.forced)
-        .filter_map(tidb_planner_util::path::AccessPath::index_info)
+        .filter_map(|path| path.index_info())
         .filter(|index| index.read().mv_index)
         .map(|index| index.read().id)
         .collect();
@@ -1022,7 +1022,7 @@ pub(crate) fn build_mv_alternative(
     index: &tidb_model::GoShared<tidb_model::IndexInfo>,
     usable_filters: &[Expression],
     use_plan_cache: bool,
-) -> Result<Option<(Vec<AccessPath>, bool)>, PlanError> {
+) -> Result<Option<(Vec<tidb_planner_util::path::SharedAccessPath>, bool)>, PlanError> {
     let Some(idx_cols) = prepare_idx_cols_and_unwrap_array_type(ds, index, true)
     else {
         return Ok(None);

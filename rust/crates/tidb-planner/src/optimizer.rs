@@ -1622,7 +1622,7 @@ mod statistics_initialization_tests {
                 row_estimate: Some(tidb_stats::RowEstimate::new(900.0, 800.0, 1000.0)),
                 is_single_scan: Some(true),
                 ..tidb_planner_util::path::AccessPath::index_path(index(99))
-            });
+            }.into());
         source
             .all_possible_access_paths
             .push(tidb_planner_util::path::AccessPath {
@@ -1633,7 +1633,7 @@ mod statistics_initialization_tests {
                 row_estimate: Some(tidb_stats::RowEstimate::new(900.0, 800.0, 1000.0)),
                 is_single_scan: Some(true),
                 ..tidb_planner_util::path::AccessPath::index_path(index(77))
-            });
+            }.into());
         source.possible_access_paths = Some(Vec::new());
 
         let mut initializer = InitStats {
@@ -1997,7 +1997,7 @@ mod statistics_initialization_tests {
         })]);
         source.all_possible_access_paths = vec![tidb_planner_util::path::AccessPath::index_path(
             source.table_indices()[0].clone(),
-        )];
+        ).into()];
         let mut parameter = Constant::new(Datum::Int(1), field_type);
         parameter.param_marker = Some(ParamMarker { order: 0 });
         let comparison = tidb_expr::new_function_base(

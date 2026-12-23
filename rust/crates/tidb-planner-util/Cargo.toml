@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 smallvec = { workspace = true }
 tidb-goruntime = { path = "../tidb-goruntime" }
+tidb-hack = { path = "../tidb-hack" }
 tidb-planner-cascades-base = { path = "../tidb-planner-cascades-base" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-datatype = { path = "../tidb-datatype" }

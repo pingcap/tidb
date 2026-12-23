@@ -806,7 +806,7 @@ fn a_row_number_upper_bound_derives_a_topn_under_the_window() {
 fn only_an_enumerated_tiflash_path_refuses_the_derivation() {
     let allocator = PlanIdAllocator::default();
     let ctx = test_context(&allocator);
-    let plan = |paths: Vec<tidb_planner_util::path::AccessPath>| {
+    let plan = |paths: Vec<tidb_planner_util::path::SharedAccessPath>| {
         let mut source = data_source(&allocator, &[1]);
         let LogicalPlan::DataSource(ds) = &mut source else {
             unreachable!()
@@ -825,13 +825,13 @@ fn only_an_enumerated_tiflash_path_refuses_the_derivation() {
     };
     let table = tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None);
 
-    let replica_only = derive_top_n(&ctx, plan(vec![table.clone()]));
+    let replica_only = derive_top_n(&ctx, plan(vec![table.clone().into()]));
     assert_eq!(kind(&replica_only.children()[0].children()[0]), "TopN");
     replica_only.dismantle();
 
     let tiflash_path = derive_top_n(
         &ctx,
-        plan(vec![table, tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiFlash, false, None)]),
+        plan(vec![table.into(), tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiFlash, false, None).into()]),
     );
     assert_eq!(kind(&tiflash_path.children()[0].children()[0]), "DataSource");
     tiflash_path.dismantle();

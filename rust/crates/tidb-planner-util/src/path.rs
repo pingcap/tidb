@@ -22,6 +22,10 @@ use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 
 
+/// Go `*util.AccessPath`, as its lists hold it: pruning and derivation hand
+/// the same path on, and a writer gets its own copy of one still shared.
+pub type SharedAccessPath = tidb_hack::shared::Shared<AccessPath>;
+
 /// Go `util.AccessPath`: one candidate way of reading a `DataSource`, born
 /// at enumeration (`getPossibleAccessPaths`) with its store, index and handle
 /// kind, and grown in place by plan building and statistics derivation.
@@ -100,12 +104,12 @@ pub struct AccessPath {
     /// this path still needs the source OR filter above the merge.
     pub keep_index_merge_or_source_filter: bool,    /// Go `PartialIndexPaths`: a finished index merge's partial paths -- the
     /// hinted normal intersection and the multi-valued index paths.
-    pub partial_index_paths: Vec<AccessPath>,
+    pub partial_index_paths: Vec<SharedAccessPath>,
     /// Go `PartialAlternativeIndexPaths`: a union index merge's OR branches,
     /// their alternatives, each a list of partial paths -- one table or
     /// index path, or one path per value over a multi-valued index. They
     /// converge only when physical properties are known.
-    pub partial_alternative_index_paths: Vec<Vec<Vec<AccessPath>>>,
+    pub partial_alternative_index_paths: Vec<Vec<Vec<SharedAccessPath>>>,
     /// Go `IndexMergeORSourceFilter`: the OR condition a union merge was
     /// built from.
     pub index_merge_or_source_filter: Option<Expression>,

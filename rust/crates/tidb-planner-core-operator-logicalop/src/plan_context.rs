@@ -200,7 +200,7 @@ pub trait AccessPathResolver {
     fn apply_table_index_hints(
         &self,
         table: &tidb_infoschema::table_source::SourceTable,
-        public_paths: &[tidb_planner_util::path::AccessPath],
+        public_paths: &[tidb_planner_util::path::SharedAccessPath],
         hints: &[tidb_ast::IndexHint],
         comment_hints: &[crate::data_source::DataSourceIndexHint],
         remove_global_indexes: bool,
@@ -209,7 +209,7 @@ pub trait AccessPathResolver {
         tikv_in_isolation_read: bool,
         isolation_read_engines_value: &str,
         warnings: &mut dyn FnMut(u16, String),
-    ) -> Result<Vec<tidb_planner_util::path::AccessPath>, PlanError>;
+    ) -> Result<Vec<tidb_planner_util::path::SharedAccessPath>, PlanError>;
 
     /// Go `util.FilterPathByIsolationRead`: the paths the session's read
     /// engines admit.
@@ -219,7 +219,7 @@ pub trait AccessPathResolver {
     /// Go `ErrInternal` when the engines admit none of the paths.
     fn filter_path_by_isolation_read(
         &self,
-        paths: &mut Vec<tidb_planner_util::path::AccessPath>,
+        paths: &mut Vec<tidb_planner_util::path::SharedAccessPath>,
         table_name: &str,
         db_name: &str,
         isolation_read_engines_value: &str,

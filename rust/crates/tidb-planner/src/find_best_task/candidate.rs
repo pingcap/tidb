@@ -897,7 +897,7 @@ pub(super) fn append_pruned_range_candidates(
     ds: &tidb_planner_core_operator_logicalop::DataSource,
     candidates: &[&tidb_planner_util::path::AccessPath],
     ctx: &super::dispatch::DispatchContext<'_>,
-) -> Vec<tidb_planner_util::path::AccessPath> {
+) -> Vec<tidb_planner_util::path::SharedAccessPath> {
     let mut derived = Vec::new();
     // Pruned candidates are index scans, which TiFlash and TableSample don't
     // support.
@@ -962,7 +962,7 @@ pub(super) fn append_pruned_range_candidates(
             // A required partial order the pruned ranges no longer match is
             // refused where the path loop matches it (Go checks
             // `partialOrderMatchResult` here).
-            derived.push(pruned);
+            derived.push(pruned.into());
         }
     }
     derived

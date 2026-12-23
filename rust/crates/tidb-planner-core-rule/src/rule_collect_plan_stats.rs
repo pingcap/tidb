@@ -1157,9 +1157,9 @@ mod tests {
             }),
         ]);
         source.all_possible_access_paths = vec![
-            AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None),
-            tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()),
-            tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()),
+            AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+            tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into(),
+            tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()).into(),
         ];
         source.pushed_down_conds = vec![tidb_expr::new_function_base(
             &tidb_exprctx::NoColumns,

@@ -337,9 +337,7 @@ impl HistCollExt for HistColl {
 #[derive(Clone, Debug, Default)]
 pub struct StatsInfo {
     row_count: f64,
-    /// Shared: most profiles are a copy of their input's with another row
-    /// count, or none.
-    col_ndvs: Arc<BTreeMap<i64, f64>>,
+    col_ndvs: ColNdvs,
     /// Go `StatsInfo.HistColl`. Its presence is preserved only by operators
     /// whose Go derivation copies the child profile or calls `Scale`.
     hist_coll: Option<Arc<HistColl>>,
@@ -351,11 +349,53 @@ pub struct StatsInfo {
     group_ndvs: Vec<GroupNdv>,
 }
 
+/// Go `StatsInfo.ColNDVs`, shared by the profiles that only change the row
+/// count. A scaled profile's map is computed by its first reader: a scan or
+/// its reader scales for the row count alone.
+#[derive(Clone, Debug, Default)]
+struct ColNdvs {
+    values: std::sync::OnceLock<Arc<BTreeMap<i64, f64>>>,
+    scaled: Option<ScaledNdvs>,
+}
+
+#[derive(Clone, Debug)]
+struct ScaledNdvs {
+    source: Arc<BTreeMap<i64, f64>>,
+    row_count: f64,
+    scaled_row_count: f64,
+    skew_ratio: f64,
+    scale_ndv: ScaleNdvFunc,
+}
+
+impl ColNdvs {
+    /// The map, or none while it is empty.
+    fn shared(&self) -> Option<&Arc<BTreeMap<i64, f64>>> {
+        let Some(scaled) = &self.scaled else {
+            return self.values.get();
+        };
+        Some(self.values.get_or_init(|| {
+            let scale = |ndv: &f64| {
+                (scaled.scale_ndv)(*ndv, scaled.row_count, scaled.scaled_row_count, scaled.skew_ratio)
+            };
+            Arc::new(scaled.source.iter().map(|(id, ndv)| (*id, scale(ndv))).collect())
+        }))
+    }
+}
+
+impl From<BTreeMap<i64, f64>> for ColNdvs {
+    fn from(values: BTreeMap<i64, f64>) -> Self {
+        if values.is_empty() {
+            return Self::default();
+        }
+        Self { values: Arc::new(values).into(), scaled: None }
+    }
+}
+
 /// Value equality; `HistColl` compares as Go's `*HistColl` pointer.
 impl PartialEq for StatsInfo {
     fn eq(&self, other: &Self) -> bool {
         self.row_count == other.row_count
-            && self.col_ndvs == other.col_ndvs
+            && self.col_ndvs() == other.col_ndvs()
             && match (&self.hist_coll, &other.hist_coll) {
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),
                 (None, None) => true,
@@ -385,7 +425,7 @@ impl StatsInfo {
     pub fn new(row_count: f64, col_ndvs: impl IntoIterator<Item = (i64, f64)>) -> Self {
         Self {
             row_count,
-            col_ndvs: Arc::new(col_ndvs.into_iter().collect()),
+            col_ndvs: ColNdvs::from(col_ndvs.into_iter().collect::<BTreeMap<_, _>>()),
             hist_coll: None,
             stats_version: 0,
             group_ndvs: Vec::new(),
@@ -470,16 +510,16 @@ impl StatsInfo {
     /// which `cardinality` registers to avoid the import cycle).
     pub fn scale_with(&self, factor: f64, skew_ratio: f64, scale_ndv: ScaleNdvFunc) -> Self {
         let scaled_row_count = self.row_count * factor;
-        let col_ndvs = self
-            .col_ndvs
-            .iter()
-            .map(|(id, ndv)| {
-                (
-                    *id,
-                    scale_ndv(*ndv, self.row_count, scaled_row_count, skew_ratio),
-                )
-            })
-            .collect();
+        let col_ndvs = ColNdvs {
+            values: std::sync::OnceLock::new(),
+            scaled: self.col_ndvs.shared().map(|source| ScaledNdvs {
+                source: Arc::clone(source),
+                row_count: self.row_count,
+                scaled_row_count,
+                skew_ratio,
+                scale_ndv,
+            }),
+        };
         let group_ndvs = self
             .group_ndvs
             .iter()
@@ -490,7 +530,7 @@ impl StatsInfo {
             .collect();
         Self {
             row_count: scaled_row_count,
-            col_ndvs: Arc::new(col_ndvs),
+            col_ndvs,
             // Go `StatsInfo.Scale` retains the exact HistColl pointer.
             hist_coll: self.hist_coll.clone(),
             stats_version: self.stats_version,
@@ -503,7 +543,7 @@ impl StatsInfo {
     /// profile carries no entry for the column.
     #[must_use]
     pub fn col_ndv(&self, id: i64) -> f64 {
-        self.col_ndvs.get(&id).copied().unwrap_or(0.0)
+        self.col_ndvs().get(&id).copied().unwrap_or(0.0)
     }
 
     #[must_use]
@@ -515,7 +555,7 @@ impl StatsInfo {
     /// Returns a deterministic column-NDV map.
     #[must_use]
     pub fn col_ndvs(&self) -> &BTreeMap<i64, f64> {
-        &self.col_ndvs
+        self.col_ndvs.shared().map_or(const { &BTreeMap::new() }, |values| values)
     }
 
     /// Returns the source `int64(RowCount)` truncation toward zero.
@@ -540,13 +580,13 @@ impl StatsInfo {
     pub fn derive_limit_stats(&self, limit_count: f64) -> Self {
         let row_count = source_min(limit_count, self.row_count);
         let col_ndvs = self
-            .col_ndvs
+            .col_ndvs()
             .iter()
             .map(|(id, ndv)| (*id, source_min(*ndv, row_count)))
-            .collect();
+            .collect::<BTreeMap<_, _>>();
         Self {
             row_count,
-            col_ndvs: Arc::new(col_ndvs),
+            col_ndvs: col_ndvs.into(),
             // Go `DeriveLimitStats` retains HistColl but not GroupNDVs.
             hist_coll: self.hist_coll.clone(),
             // Go `DeriveLimitStats` leaves StatsVersion at its zero value.
@@ -560,7 +600,7 @@ impl std::fmt::Display for StatsInfo {
     /// Go `StatsInfo.String`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "count {}, ColNDVs map[", self.row_count)?;
-        for (index, (id, ndv)) in self.col_ndvs.iter().enumerate() {
+        for (index, (id, ndv)) in self.col_ndvs().iter().enumerate() {
             if index > 0 {
                 f.write_str(" ")?;
             }

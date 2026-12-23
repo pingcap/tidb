@@ -274,7 +274,7 @@ pub(super) fn prepare_access_paths<'a>(
             .is_some_and(|paths| paths.empty_range)
     {
         if let Some(paths) = ds.possible_paths() {
-            for (position, path) in paths.into_iter().enumerate() {
+            for (position, path) in paths.enumerate() {
                 if !path.partial_alternative_index_paths.is_empty() {
                     if let Some(path) =
                         super::index_merge_union::converge_union_index_merge_path(

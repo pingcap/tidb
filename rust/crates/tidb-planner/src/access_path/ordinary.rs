@@ -149,9 +149,9 @@ pub(crate) fn fill_index_paths(
         if source.all_possible_access_paths[position].is_table_path() {
             continue;
         }
-        let mut path = source.all_possible_access_paths[position].clone();
-        fill_index_path(source, &mut path, &source.pushed_down_conds, context)?;
-        source.all_possible_access_paths[position] = path;
+        source.derive_access_path(position, |source, path| {
+            fill_index_path(source, path, &source.pushed_down_conds, context)
+        })?;
     }
     Ok(())
 }
@@ -240,22 +240,20 @@ pub(crate) fn correlated_access_count_after_access(
     count
 }
 
-/// Go `fillIndexPath` and `deriveIndexPathStats` over the index path at
-/// `position` of `AllPossibleAccessPaths`, filling it in place.
+/// Go `deriveIndexPathStats` over an index path `fill_index_paths` filled.
 pub(crate) fn derive_index_path_stats(
-    source: &mut DataSource,
-    position: usize,
+    source: &DataSource,
+    path: &mut AccessPath,
     context: &AccessPathDerivationContext<'_>,
     prefix_single_scan: bool,
 ) -> Result<(), PlanError> {
-    let index = source.all_possible_access_paths[position]
+    let index = path
         .index_info()
         .cloned()
         .expect("an index path reads its index");
     let index = &index;
     // Go `deriveStats4DataSource` filled every index path before
     // `deriveStatsByFilter` (`fill_index_paths`).
-    let mut path = source.all_possible_access_paths[position].clone();
     // Go `deriveIndexPathStats`: with every access condition an equality or
     // IN, `SplitCorColAccessCondFromFilters` extends the access prefix.
     (path.correlated_access_count, path.const_col_ids) = split_correlated_access(
@@ -264,7 +262,7 @@ pub(crate) fn derive_index_path_stats(
         path.eq_or_in_cond_count,
         &path.idx_cols,
     );
-    split_index_filter_conditions(source, index, &mut path, prefix_single_scan);
+    split_index_filter_conditions(source, index, path, prefix_single_scan);
     let idx_cols = &path.idx_cols;
     // Go `detachCondAndBuildRangeForPath`: the path's `CountAfterAccess`
     // and its bounds come from the index's statistics over the ranges
@@ -315,7 +313,7 @@ pub(crate) fn derive_index_path_stats(
                 (source.base.base.stats_info(), source.table_stats.as_ref())
             {
                 if estimate.est + tidb_planner_core_cost::TOLERANCE_FACTOR < filtered.row_count()
-                    && super::index_merge::path_ranges_include_appended_handle(&path)
+                    && super::index_merge::path_ranges_include_appended_handle(path)
                 {
                     // Go `adjustCountAfterAccess`: "the handle predicates were
                     // credited with deliberately damped exponential backoff, so
@@ -358,7 +356,6 @@ pub(crate) fn derive_index_path_stats(
     });
     path.row_estimate = estimate;
     path.count_after_index = count_after_index;
-    source.all_possible_access_paths[position] = path;
     Ok(())
 }
 

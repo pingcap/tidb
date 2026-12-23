@@ -64,7 +64,7 @@ pub(crate) fn enumerated_indexes(
 
 pub(crate) fn estimate_union_access(
     ds: &DataSource,
-    selected: &[&[AccessPath]],
+    selected: &[&[tidb_planner_util::path::SharedAccessPath]],
     ctx: &AccessPathDerivationContext<'_>,
 ) -> f64 {
     // Go `estimateCountAfterAccessForIndexMergeOR`: with an MV partial the
@@ -117,19 +117,19 @@ pub(crate) fn estimate_union_access(
 // count. Physical convergence additionally prefers global indexes on ties.
 /// Go: an OR-branch alternative over a multi-valued index -- one partial
 /// path per value (`Index.MVIndex`).
-pub(crate) fn is_mv_alternative(alternative: &[AccessPath]) -> bool {
+pub(crate) fn is_mv_alternative(alternative: &[tidb_planner_util::path::SharedAccessPath]) -> bool {
     alternative
         .first()
-        .and_then(AccessPath::index_info)
+        .and_then(|path| path.index_info())
         .is_some_and(|index| index.read().mv_index)
 }
 
 pub(crate) fn compare_alternatives(
-    left: &[AccessPath],
-    right: &[AccessPath],
+    left: &[tidb_planner_util::path::SharedAccessPath],
+    right: &[tidb_planner_util::path::SharedAccessPath],
     physical: bool,
 ) -> std::cmp::Ordering {
-    let attributes = |alternative: &[AccessPath]| {
+    let attributes = |alternative: &[tidb_planner_util::path::SharedAccessPath]| {
         let first = &alternative[0];
         let (point, rows, global) = if first.is_table_path() {
             (
@@ -307,7 +307,7 @@ pub(crate) fn generate_normal_index_partial_path_4_and(
     ds: &DataSource,
     ctx: &AccessPathDerivationContext<'_>,
     used_access: &mut std::collections::HashMap<Vec<u8>, Expression>,
-) -> Vec<AccessPath> {
+) -> Vec<tidb_planner_util::path::SharedAccessPath> {
     generate_and_index_merge_for_normal_index(ds, ctx, false, used_access)
         .map(|path| path.partial_index_paths)
         .unwrap_or_default()
@@ -405,7 +405,7 @@ fn generate_and_index_merge_for_normal_index(
             partial_filters.push(condition.clone());
         }
         final_filters.extend(not_covered);
-        partials.push(path);
+        partials.push(path.into());
     }
     // Even a single normal path can be composed with MV partials.
     if partials.is_empty() || (partials.len() == 1 && !composed_with_mv_index) {
