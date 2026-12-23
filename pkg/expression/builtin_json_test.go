@@ -1539,10 +1539,24 @@ func TestJSONSchemaValid(t *testing.T) {
 		{[]any{`{"$schema": "http://json-schema.org/draft-04/schema#", "minimum": 0, "exclusiveMinimum": true}`, `1`}, 1},
 
 		// recursive references
-		{[]any{`{"$ref": "#"}`, `{}`}, 0},
-		{[]any{`{"anyOf": [{"$ref": "#"}, {"type": "string"}]}`, `{}`}, 0},
 		{[]any{`{"properties": {"a": {"$ref": "#"}}, "additionalProperties": false}`, `{"a": {"a": {}}}`}, 1},
 		{[]any{`{"properties": {"a": {"$ref": "#"}}, "additionalProperties": false}`, `{"a": {"b": {}}}`}, 0},
+
+		{[]any{`{"not": {"properties": {"a": {"$ref": "#"}}, "required": ["a"]}}`, `{"a": {"a": {}}}`}, 1},
+		{[]any{`{"not": {"properties": {"a": {"$ref": "#"}}, "required": ["a"]}}`, `{"a": {}}`}, 0},
+		{[]any{`{"items": {"$ref": "#"}, "type": "array"}`, `[[], [[]]]`}, 1},
+		{[]any{`{"items": {"$ref": "#"}, "type": "array"}`, `[[], [1]]`}, 0},
+		// not recursive, but the same subschema is used more than once
+		{[]any{`{"allOf": [{"$ref": "#/$defs/a"}, {"$ref": "#/$defs/a"}], "$defs": {"a": {"type": "object"}}}`, `{}`}, 1},
+
+		// integers
+		{[]any{`{"minLength": 1}`, `"x"`}, 1},
+		{[]any{`{"minLength": 1}`, `""`}, 0},
+		{[]any{`{"minLength": 9223372036854775807}`, `"x"`}, 0},
+		{[]any{`{"maxLength": 9223372036854775807}`, `"x"`}, 1},
+		// not a keyword here
+		{[]any{`{"const": {"minLength": 9223372036854775808}}`, `{"minLength": 9223372036854775808}`}, 1},
+		{[]any{`{"properties": {"minLength": {"const": 9223372036854775808}}}`, `{"minLength": 1}`}, 0},
 
 		// references
 		{[]any{`{"properties": {"a": {"type": "number"}, "b": {"$ref": "#/properties/a"}}}`, `{"b": 1}`}, 1},
@@ -1599,6 +1613,43 @@ func TestJSONSchemaValidInvalidSchema(t *testing.T) {
 		{`{"$ref": "` + urlWithPassword + `"}`, "an object without external references is required"},
 		{`{"$schema": "` + urlWithPassword + `"}`, "an object without external references is required"},
 		{`{"$ref": "file://` + schemaFile + `"}`, "an object without external references is required"},
+
+		// credentials in URLs must not be in the error
+		{`{"$ref": "http://user:secret@localhost/%zz"}`, "(at '/$ref': invalid value)"},
+		{`{"$ref": "http://user:secret@localhost/a#%zz"}`, "(at '/$ref': invalid value)"},
+		{`{"$schema": "http://user:secret@localhost/%zz"}`, "(invalid URL, identifier or reference)"},
+		{`{"$id": "http://user:secret@localhost/#a"}`, "(at '/$id': invalid value)"},
+		{`{"$id": "http://user:secret@localhost/%zz"}`, "(invalid URL, identifier or reference)"},
+		{`{"$id": "http://user:secret@localhost/", "$ref": "#a"}`, "(invalid URL, identifier or reference)"},
+		{`{"$id": "http://user:secret@localhost/", "$defs": {"a": {"$id": "http://user:secret@localhost/"}}}`, "(invalid URL, identifier or reference)"},
+		{`{"$vocabulary": {"http://user:secret@localhost/": 1}}`, "(at '/$vocabulary': invalid value)"},
+		{`{"$vocabulary": {"http://user:secret@localhost/%zz": true}}`, "(invalid property name)"},
+		{`{"pattern": "("}`, "(at '/pattern': '(' is not valid regex"},
+
+		// circular references
+		{`{"$ref": "#"}`, "an object without circular references is required"},
+		{`{"not": {"$ref": "#"}}`, "an object without circular references is required"},
+		{`{"if": {"$ref": "#"}, "else": true}`, "an object without circular references is required"},
+		{`{"anyOf": [{"$ref": "#"}, {"type": "string"}]}`, "an object without circular references is required"},
+		{`{"dependentSchemas": {"a": {"$ref": "#"}}}`, "an object without circular references is required"},
+		{`{"not": {"$recursiveRef": "#"}}`, "an object without circular references is required"},
+		{`{"not": {"$ref": "#/$defs/a"}, "$defs": {"a": {"$ref": "#/$defs/a"}}}`, "an object without circular references is required"},
+		{`{"properties": {"a": {"not": {"$ref": "#/properties/a"}}}}`, "an object without circular references is required"},
+		{`{"$schema": "http://json-schema.org/draft-07/schema#", "dependencies": {"a": {"$ref": "#"}}}`, "an object without circular references is required"},
+		{`{"$schema": "https://json-schema.org/draft/2020-12/schema", "not": {"$dynamicRef": "#"}}`, "an object without circular references is required"},
+
+		// integers that don't fit in an int64
+		{`{"minLength": 9223372036854775808}`, "(minLength is out of range)"},
+		{`{"maxLength": 18446744073709551615}`, "(maxLength is out of range)"},
+		{`{"minItems": 1e30}`, "(minItems is out of range)"},
+		{`{"maxItems": 1e30}`, "(maxItems is out of range)"},
+		{`{"minProperties": 1e30}`, "(minProperties is out of range)"},
+		{`{"maxProperties": 1e30}`, "(maxProperties is out of range)"},
+		{`{"contains": {}, "minContains": 1e30}`, "(minContains is out of range)"},
+		{`{"contains": {}, "maxContains": 1e30}`, "(maxContains is out of range)"},
+		{`{"properties": {"a/b~c %": {"allOf": [true, {"minLength": 1e30}]}}}`, "(minLength is out of range)"},
+		{`{"patternProperties": {"a": {"minLength": 1e30}}}`, "(minLength is out of range)"},
+		{`{"items": [{"minLength": 1e30}]}`, "(minLength is out of range)"},
 	} {
 		f, err := fc.getFunction(ctx, datumsToConstants(types.MakeDatums(tt.schema, `{}`)))
 		require.NoError(t, err)

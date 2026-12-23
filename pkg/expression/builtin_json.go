@@ -19,6 +19,9 @@ import (
 	goJSON "encoding/json"
 	"fmt"
 	"hash/crc32"
+	"math/big"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -32,6 +35,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tipb/go-tipb"
 	"github.com/santhosh-tekuri/jsonschema/v6"
+	"github.com/santhosh-tekuri/jsonschema/v6/kind"
 )
 
 var (
@@ -2091,20 +2095,205 @@ func compileJSONSchema(schema types.BinaryJSON) (*jsonschema.Schema, error) {
 	if err != nil {
 		return nil, jsonSchemaCompileError(err)
 	}
+	checker := jsonSchemaChecker{doc: doc, visited: make(map[*jsonschema.Schema]bool)}
+	if err := checker.check(compiled); err != nil {
+		return nil, err
+	}
 	return compiled, nil
+}
+
+// jsonSchemaChecker rejects schemas that the jsonschema library compiles, but
+// for which it might then accept documents that are not valid.
+type jsonSchemaChecker struct {
+	doc any
+	// visited is false while the subschemas for the same value are being visited.
+	visited map[*jsonschema.Schema]bool
+	// pending has the subschemas for nested values. These may be recursive as
+	// the depth of the document limits the recursion.
+	pending []*jsonschema.Schema
+}
+
+func (c *jsonSchemaChecker) check(root *jsonschema.Schema) error {
+	c.pending = append(c.pending, root)
+	for len(c.pending) > 0 {
+		s := c.pending[len(c.pending)-1]
+		c.pending = c.pending[:len(c.pending)-1]
+		if err := c.visit(s); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *jsonSchemaChecker) visit(s *jsonschema.Schema) error {
+	if s == nil {
+		return nil
+	}
+	if done, ok := c.visited[s]; ok {
+		if !done {
+			// The library handles this as a failed validation, which "not" and
+			// "if" would turn into a successful one.
+			return types.ErrInvalidJSONType.GenWithStackByArgs(1, ast.JSONSchemaValid, "object without circular references")
+		}
+		return nil
+	}
+	c.visited[s] = false
+	if err := c.checkIntegers(s); err != nil {
+		return err
+	}
+
+	// Subschemas that are applied to the same value.
+	same := []*jsonschema.Schema{s.Ref, s.RecursiveRef, s.Not, s.If, s.Then, s.Else}
+	if s.DynamicRef != nil {
+		same = append(same, s.DynamicRef.Ref)
+	}
+	same = slices.Concat(same, s.AllOf, s.AnyOf, s.OneOf)
+	for _, dep := range s.Dependencies {
+		if sub, ok := dep.(*jsonschema.Schema); ok {
+			same = append(same, sub)
+		}
+	}
+	for _, sub := range s.DependentSchemas {
+		same = append(same, sub)
+	}
+	for _, sub := range same {
+		if err := c.visit(sub); err != nil {
+			return err
+		}
+	}
+	c.visited[s] = true
+
+	// Subschemas that are applied to nested values.
+	c.pending = append(c.pending, s.PropertyNames, s.UnevaluatedProperties, s.Contains, s.Items2020, s.UnevaluatedItems)
+	c.pending = append(c.pending, s.PrefixItems...)
+	for _, sub := range s.Properties {
+		c.pending = append(c.pending, sub)
+	}
+	for _, sub := range s.PatternProperties {
+		c.pending = append(c.pending, sub)
+	}
+	for _, v := range []any{s.AdditionalProperties, s.Items, s.AdditionalItems} {
+		switch sub := v.(type) {
+		case *jsonschema.Schema:
+			c.pending = append(c.pending, sub)
+		case []*jsonschema.Schema:
+			c.pending = append(c.pending, sub...)
+		}
+	}
+	return nil
+}
+
+// checkIntegers rejects integers that don't fit in an int64, as the library
+// only keeps the lower 64 bits of these.
+func (c *jsonSchemaChecker) checkIntegers(s *jsonschema.Schema) error {
+	var obj map[string]any
+	for _, kw := range []struct {
+		name     string
+		compiled *int
+	}{
+		{"minLength", s.MinLength},
+		{"maxLength", s.MaxLength},
+		{"minItems", s.MinItems},
+		{"maxItems", s.MaxItems},
+		{"minProperties", s.MinProperties},
+		{"maxProperties", s.MaxProperties},
+		{"minContains", s.MinContains},
+		{"maxContains", s.MaxContains},
+	} {
+		if kw.compiled == nil {
+			continue
+		}
+		if obj == nil {
+			if obj = c.source(s); obj == nil {
+				return nil
+			}
+		}
+		if n, ok := new(big.Rat).SetString(fmt.Sprint(obj[kw.name])); ok && !n.Num().IsInt64() {
+			return types.ErrInvalidJSONType.GenWithStackByArgs(1, ast.JSONSchemaValid,
+				fmt.Sprintf("object with a valid schema (%s is out of range)", kw.name))
+		}
+	}
+	return nil
+}
+
+// source returns the JSON object from which s was compiled. It returns nil if
+// that is not in the user supplied schema, but in one of the metaschemas.
+func (c *jsonSchemaChecker) source(s *jsonschema.Schema) map[string]any {
+	ptr, ok := strings.CutPrefix(s.Location, jsonSchemaURL+"#")
+	if !ok {
+		return nil
+	}
+	ptr, err := url.PathUnescape(ptr)
+	if err != nil {
+		return nil
+	}
+	v := c.doc
+	for _, token := range strings.Split(ptr, "/")[1:] {
+		switch parent := v.(type) {
+		case map[string]any:
+			token = strings.ReplaceAll(token, "~1", "/")
+			v = parent[strings.ReplaceAll(token, "~0", "~")]
+		case []any:
+			i, err := strconv.Atoi(token)
+			if err != nil || i < 0 || i >= len(parent) {
+				return nil
+			}
+			v = parent[i]
+		default:
+			return nil
+		}
+	}
+	obj, _ := v.(map[string]any)
+	return obj
 }
 
 // jsonSchemaCompileError converts an error of the jsonschema library to an
 // error that is not retryable, as DDL statements would be retried otherwise.
+//
+// URLs in the schema might have credentials. So only the text of errors that are
+// known to not have a URL from the schema is used.
 func jsonSchemaCompileError(err error) error {
-	// Leave out the URL, it might have credentials.
-	if _, ok := err.(*jsonschema.LoadURLError); ok {
-		return types.ErrInvalidJSONType.GenWithStackByArgs(1, ast.JSONSchemaValid, "object without external references")
+	expected := "object with a valid schema"
+	switch e := err.(type) {
+	case *jsonschema.LoadURLError:
+		expected = "object without external references"
+	case *jsonschema.SchemaValidationError:
+		if verr, ok := e.Err.(*jsonschema.ValidationError); ok {
+			expected = fmt.Sprintf("object with a valid schema (%s)", jsonSchemaValidationErrorText(verr))
+		}
+	case *jsonschema.InvalidRegexError, *jsonschema.JSONPointerNotFoundError:
+		expected = fmt.Sprintf("object with a valid schema (%s)", err)
+	default:
+		expected = "object with a valid schema (invalid URL, identifier or reference)"
 	}
-	// Validation errors have one line for each nesting level, the last one has the cause.
-	msg := err.Error()
-	msg = strings.TrimLeft(msg[strings.LastIndexByte(msg, '\n')+1:], " -")
-	return types.ErrInvalidJSONType.GenWithStackByArgs(1, ast.JSONSchemaValid, fmt.Sprintf("object with a valid schema (%s)", msg))
+	return types.ErrInvalidJSONType.GenWithStackByArgs(1, ast.JSONSchemaValid, expected)
+}
+
+// jsonSchemaValidationErrorText returns the text for the innermost cause of err.
+func jsonSchemaValidationErrorText(err *jsonschema.ValidationError) string {
+	for len(err.Causes) > 0 {
+		err = err.Causes[len(err.Causes)-1]
+	}
+	location := err.InstanceLocation
+	// The keys of "$vocabulary" are URLs.
+	if i := slices.Index(location, "$vocabulary"); i >= 0 {
+		return fmt.Sprintf("at '/%s': invalid value", strings.Join(location[:i+1], "/"))
+	}
+	redact := false
+	switch k := err.ErrorKind.(type) {
+	case *kind.Format:
+		redact = k.Want != "regex"
+	case *kind.Pattern:
+		redact = true
+	}
+	if redact {
+		if len(location) == 0 {
+			// The name of a property is invalid, there is no location for these.
+			return "invalid property name"
+		}
+		return fmt.Sprintf("at '/%s': invalid value", strings.Join(location, "/"))
+	}
+	return err.Error()
 }
 
 type builtinJSONSchemaValidSig struct {

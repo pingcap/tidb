@@ -497,7 +497,12 @@ SELECT JSON_SCHEMA_VALID('{"properties": {"a": {"exclusiveMinimum": true}}}', '{
 SELECT JSON_SCHEMA_VALID('{"$schema": "http://json-schema.org/draft-04/schema#", "properties": {"a": {"minimum": 5, "exclusiveMinimum": true}}}', '{"a": 5}');
 -- error 3853
 SELECT JSON_SCHEMA_VALID('{"$ref": "http://example.com/schema.json"}', '{}');
+-- error 3853
 SELECT JSON_SCHEMA_VALID('{"$ref": "#"}', '{}');
+-- error 3853
+SELECT JSON_SCHEMA_VALID('{"not": {"$ref": "#"}}', '{}');
+-- error 3853
+SELECT JSON_SCHEMA_VALID('{"minLength": 9223372036854775808}', '"x"');
 
 # TestIssue54494
 # https://github.com/pingcap/tidb/issues/54494
