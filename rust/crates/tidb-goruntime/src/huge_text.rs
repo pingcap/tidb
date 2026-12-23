@@ -27,6 +27,12 @@
 //! mapping, as Chromium and HHVM do. Addresses and bytes are unchanged.
 //! The copy stays resident (the size of the code); `perf` cannot name
 //! symbols in it, so `TIDB_HUGE_TEXT=0` turns it off for a profiling run.
+//!
+//! The heap asks for huge pages too (`tidb-jemalloc`'s options), and those a
+//! server without clients does not need: one small object keeps its whole
+//! 2 MiB page resident, which made 61 MB of heap 169 MB on an idle server.
+//! [`hold_huge_heap`] keeps the heap on small pages from the start, and
+//! [`allow_huge_heap`] gives it huge ones when the first client logs in.
 
 /// The largest executable mapping of `exe` in `/proc/self/maps` text, as
 /// `(start, end)`.
@@ -75,9 +81,52 @@ pub fn back_text_with_huge_pages() -> Result<usize, String> {
     }
 }
 
+/// Whether [`hold_huge_heap`] still holds huge pages back.
+static HEAP_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// New memory of the process takes small pages until [`allow_huge_heap`]
+/// (Linux). Call it after [`back_text_with_huge_pages`], whose pages stay as
+/// they are. A process started with huge pages disabled is left alone.
+pub fn hold_huge_heap() {
+    #[cfg(target_os = "linux")]
+    if linux::huge_pages_disabled() == Some(false) && linux::disable_huge_pages(true) {
+        HEAP_HELD.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// New memory takes huge pages where the heap asks for them, from the first
+/// call on.
+pub fn allow_huge_heap() {
+    use std::sync::atomic::Ordering;
+    if HEAP_HELD.load(Ordering::Relaxed) && HEAP_HELD.swap(false, Ordering::AcqRel) {
+        #[cfg(target_os = "linux")]
+        linux::disable_huge_pages(false);
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{aligned_interior, executable_text};
+
+    const UNUSED: libc::c_ulong = 0;
+
+    /// Whether the process has huge pages disabled (`None`: the kernel does
+    /// not say).
+    pub(super) fn huge_pages_disabled() -> Option<bool> {
+        // SAFETY: reads a flag of this process.
+        match unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, UNUSED, UNUSED, UNUSED, UNUSED) } {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    /// Sets that flag; whether the kernel took it.
+    pub(super) fn disable_huge_pages(disable: bool) -> bool {
+        // SAFETY: a flag of this process that decides only which page size
+        // backs memory touched later.
+        unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, libc::c_ulong::from(disable), UNUSED, UNUSED, UNUSED) == 0 }
+    }
 
     fn read(path: &str) -> Result<String, String> {
         std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))
@@ -166,6 +215,22 @@ mod linux {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_heap_waits_for_the_first_client_to_take_huge_pages() {
+        assert_eq!(linux::huge_pages_disabled(), Some(false));
+        hold_huge_heap();
+        assert_eq!(linux::huge_pages_disabled(), Some(true));
+        allow_huge_heap();
+        assert_eq!(linux::huge_pages_disabled(), Some(false));
+        // A process that has them disabled for its own reasons stays so.
+        assert!(linux::disable_huge_pages(true));
+        hold_huge_heap();
+        allow_huge_heap();
+        assert_eq!(linux::huge_pages_disabled(), Some(true));
+        assert!(linux::disable_huge_pages(false));
+    }
 
     #[test]
     fn the_code_range_and_its_huge_page_interior() {

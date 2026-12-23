@@ -1634,6 +1634,8 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         close: close.clone(),
     };
     events.info.connection_info.auth_method = session_context.identity.auth_plugin().to_owned();
+    // The server has work now (see `hold_huge_heap`).
+    tidb_goruntime::huge_text::allow_huge_heap();
     let mut engine = match factory.open_session(session_context.clone()) {
         Ok(session) => {
             // Go `server.go:1329`-adjacent TLS accounting: every TLS

@@ -38,6 +38,9 @@ fn main() -> ExitCode {
     if let Err(reason) = tidb_goruntime::huge_text::back_text_with_huge_pages() {
         eprintln!("the program's code stays on small pages: {reason}");
     }
+    // The heap takes huge pages when a client logs in; idle, it would only
+    // keep more memory resident.
+    tidb_goruntime::huge_text::hold_huge_heap();
     // First, before any thread exists: Go's background work runs on growable
     // goroutine stacks, and this gives every thread the same headroom.
     tidb_worker_stack::install_as_default_thread_stack();
