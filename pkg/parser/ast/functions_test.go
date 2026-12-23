@@ -269,3 +269,17 @@ func TestRestoreWithError(t *testing.T) {
 		require.Error(t, extractNodeFunc(stmt).Restore(format.NewRestoreCtx(format.DefaultRestoreFlags, &sb)))
 	}
 }
+
+func TestRestoreShowWithFilterError(t *testing.T) {
+	for _, sql := range []string{
+		"show affinity where json_memberof()",
+		"show import jobs where json_memberof()",
+		"show import groups where json_memberof()",
+		"show distribution jobs where json_memberof()",
+	} {
+		stmt, err := parser.New().ParseOneStmt(sql, "", "")
+		require.NoError(t, err, sql)
+		var sb strings.Builder
+		require.Error(t, stmt.Restore(format.NewRestoreCtx(format.DefaultRestoreFlags, &sb)), sql)
+	}
+}
