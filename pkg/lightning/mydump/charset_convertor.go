@@ -140,18 +140,27 @@ func (cc *CharsetConvertor) unescapeBinary(input string, escChar byte) string {
 	if cc == nil || (cc.sourceCharacterSet != config.GBK && cc.sourceCharacterSet != config.GB18030) {
 		return unescapeByChar(input, escChar)
 	}
-	if strings.IndexByte(input, escChar) < 0 {
-		return input
-	}
 
 	enc := charset.FindEncoding(cc.sourceCharacterSet.String())
 	var result strings.Builder
 	result.Grow(len(input))
 	for len(input) > 0 {
 		if input[0] == escChar && len(input) > 1 {
-			result.WriteByte(escapedCharToByte(input[1]))
-			input = input[2:]
-			continue
+			input = input[1:]
+			// An escaped lead byte still starts a multibyte character.
+			// GBK and GB18030 share the same lead byte range.
+			if input[0] < 0x81 || input[0] > 0xfe {
+				result.WriteByte(escapedCharToByte(input[0]))
+				input = input[1:]
+				continue
+			}
+			// A separately escaped trail belongs to this character too.
+			if len(input) > 2 && input[1] == escChar {
+				result.WriteByte(input[0])
+				result.WriteByte(escapedCharToByte(input[2]))
+				input = input[3:]
+				continue
+			}
 		}
 		// A GBK/GB18030 character can contain a backslash as its second byte.
 		// Only interpret escapes between characters, not inside them.

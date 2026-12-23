@@ -691,8 +691,12 @@ func (parser *CSVParser) ReadRow() error {
 			// could have replaced invalid bytes.
 			if parser.charsetConvertor.precheck(f.content) {
 				unescaped = f.content
-				if len(parser.escapedBy) > 0 {
+				if len(parser.escapedBy) > 0 && strings.IndexByte(unescaped, parser.escapedBy[0]) >= 0 {
 					unescaped = parser.charsetConvertor.unescapeBinary(unescaped, parser.escapedBy[0])
+				} else if len(unescaped) < len(parser.recordBuffer)/8 {
+					// A small raw field can outlive the other fields. Don't let it
+					// pin the entire record when LOAD DATA discards the rest.
+					unescaped = strings.Clone(unescaped)
 				}
 			}
 			row.Row[i].SetString(unescaped, "binary")
