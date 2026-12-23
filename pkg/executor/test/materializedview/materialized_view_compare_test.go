@@ -253,7 +253,7 @@ func testCompareMaterializedViewSnapshotRestored(t *testing.T) {
 	for range 16 {
 		resource, err := pool.Get()
 		require.NoError(t, err)
-		defer pool.Put(resource)
+		t.Cleanup(func() { pool.Put(resource) })
 		vars := resource.(sessionctx.Context).GetSessionVars()
 		snapshot, _ := vars.GetSystemVar(vardef.TiDBSnapshot)
 		require.Empty(t, snapshot)
