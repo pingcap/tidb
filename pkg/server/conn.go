@@ -2838,28 +2838,30 @@ func (cc *clientConn) handleChangeUser(ctx context.Context, data []byte) error {
 
 func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 	oldResourceGroup := cc.currentResourceGroupName()
-	user := cc.ctx.GetSessionVars().User
-	err := cc.ctx.Close()
-	if err != nil {
-		logutil.Logger(ctx).Debug("close old context failed", zap.Error(err))
+	oldCtx := cc.getCtx()
+	if oldCtx == nil || oldCtx.GetSessionVars().User == nil {
+		return errors.New("Could not reset connection")
 	}
+
 	tidbCtx, err := cc.server.driver.OpenCtx(cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
 	if err != nil {
 		return err
 	}
+	// Keep the old session until both account and database restoration succeed.
+	resetUser := *oldCtx.GetSessionVars().User
+	if err := tidbCtx.ResetConnection(ctx, &resetUser, cc.dbname); err != nil {
+		if closeErr := tidbCtx.Close(); closeErr != nil {
+			logutil.Logger(ctx).Debug("close new context failed", zap.Error(closeErr))
+		}
+		return err
+	}
+
+	tidbCtx.SetSessionManager(cc.server)
 	cc.SetCtx(tidbCtx)
 	cc.moveResourceGroupCounter(oldResourceGroup)
-	if !cc.ctx.AuthWithoutVerification(ctx, user) {
-		return errors.New("Could not reset connection")
+	if err = oldCtx.Close(); err != nil {
+		logutil.Logger(ctx).Debug("close old context failed", zap.Error(err))
 	}
-	if cc.dbname != "" { // Restore the current DB
-		_, err = cc.useDB(context.Background(), cc.dbname)
-		if err != nil {
-			return err
-		}
-	}
-	cc.ctx.SetSessionManager(cc.server)
-
 	return cc.handleCommonConnectionReset(ctx)
 }
 

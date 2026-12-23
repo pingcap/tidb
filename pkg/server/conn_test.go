@@ -447,6 +447,12 @@ func TestChangeUserAndResetSessionResourceGroupCounter(t *testing.T) {
 	require.NoError(t, changeUser("u_rg", ""))
 	requireCounter(1, 0)
 
+	for range 2 {
+		require.NoError(t, cc.dispatch(context.Background(), packetio.Command{Type: mysql.ComResetConnection}))
+		require.Equal(t, "rg_test", cc.currentResourceGroupName())
+		requireCounter(1, 0)
+	}
+
 	// Authentication succeeds and binds the group, then useDB fails and the old session is restored.
 	require.Error(t, changeUser("u_rg", "no_such_db"))
 	require.Equal(t, "u_rg", cc.user)
@@ -456,8 +462,137 @@ func TestChangeUserAndResetSessionResourceGroupCounter(t *testing.T) {
 	require.Equal(t, "u_rg", cc.user)
 	requireCounter(1, 0)
 
+	// Restore the database while the privilege cache still references a dropped group.
+	tk.MustExec("grant select on test.* to u_rg")
+	require.NoError(t, changeUser("u_rg", "test"))
+	tk.MustExec("update mysql.user set user_attributes = json_remove(user_attributes, '$.resource_group') where user = 'u_rg'")
+	tk.MustExec("drop resource group rg_test")
+	require.NoError(t, cc.dispatch(context.Background(), packetio.Command{Type: mysql.ComResetConnection}))
+	require.Equal(t, resourcegroup.DefaultResourceGroupName, cc.currentResourceGroupName())
+	requireCounter(0, 1)
+
 	require.NoError(t, changeUser("root", ""))
 	requireCounter(0, 1)
+}
+
+func newResetTestConn(t *testing.T, store kv.Storage, user string) MockConn {
+	t.Helper()
+	server := CreateMockServer(t, store)
+	t.Cleanup(server.Close)
+	conn := CreateMockConn(t, server)
+	metrics.ConnGauge.WithLabelValues(resourcegroup.DefaultResourceGroupName).Inc()
+	t.Cleanup(conn.Close)
+	require.NoError(t, conn.Context().Auth(&auth.UserIdentity{Username: user, Hostname: "localhost"}, nil, nil, nil))
+	return conn
+}
+
+func TestFailedResetConnectionDoesNotBypassPrivilege(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE TABLE test.reset_priv(id INT)")
+	tk.MustExec("CREATE USER 'reset_priv'@'localhost'")
+	conn := newResetTestConn(t, store, "reset_priv")
+	old := conn.Context()
+	checkDenied := func() {
+		testkit.NewTestKitWithSession(t, store, conn.Context().Session).MustGetErrCode("SELECT * FROM test.reset_priv", mysql.ErrTableaccessDenied)
+	}
+	checkDenied()
+	tk.MustExec("DROP USER 'reset_priv'@'localhost'")
+	require.Error(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
+	require.Same(t, old, conn.Context())
+	checkDenied()
+}
+
+func TestResetConnectionKeepsAuthenticatedAccount(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE USER 'reset_host'@'%'")
+	conn := newResetTestConn(t, store, "reset_host")
+	tk.MustExec("CREATE USER 'reset_host'@'localhost'")
+	require.NoError(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
+	require.Equal(t, "%", conn.Context().GetSessionVars().User.AuthHostname)
+
+	tk.MustExec("DROP USER 'reset_host'@'%'")
+	require.Error(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
+}
+
+func TestResetConnectionRejectsLockedAccount(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE USER 'reset_lock'@'localhost'")
+	conn := newResetTestConn(t, store, "reset_lock")
+	old := conn.Context()
+	tk.MustExec("ALTER USER 'reset_lock'@'localhost' ACCOUNT LOCK")
+	require.Error(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
+	require.Same(t, old, conn.Context())
+}
+
+func TestResetConnectionChecksAutoLock(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE USER 'reset_auto'@'%' FAILED_LOGIN_ATTEMPTS 3 PASSWORD_LOCK_TIME UNBOUNDED")
+	// Re-matching the authenticated host '%' as a client address would select '_'.
+	tk.MustExec("CREATE USER 'reset_auto'@'_'")
+	conn := newResetTestConn(t, store, "reset_auto")
+
+	// Update storage without refreshing the privilege cache to simulate a delayed notification.
+	tk.MustExec("UPDATE mysql.user SET user_attributes = JSON_SET(user_attributes, '$.Password_locking.failed_login_count', 1) WHERE user = 'reset_auto' AND host = '%'")
+	require.NoError(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
+	tk.MustQuery("SELECT user_attributes->>'$.Password_locking.failed_login_count' FROM mysql.user WHERE user = 'reset_auto' AND host = '%'").Check(testkit.Rows("1"))
+	tk.MustExec("UPDATE mysql.user SET user_attributes = JSON_SET(user_attributes, '$.Password_locking.auto_account_locked', 'Y') WHERE user = 'reset_auto' AND host = '%'")
+	old := conn.Context()
+	require.Error(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
+	require.Same(t, old, conn.Context())
+}
+
+func TestResetConnectionWithLockedUserRow(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("SET GLOBAL innodb_lock_wait_timeout = 1")
+	tk.MustExec("CREATE USER 'reset_txn'@'localhost' FAILED_LOGIN_ATTEMPTS 3 PASSWORD_LOCK_TIME 1")
+	tk.MustExec("GRANT SELECT, UPDATE ON mysql.user TO 'reset_txn'@'localhost'")
+	conn := newResetTestConn(t, store, "reset_txn")
+	tk.SetSession(conn.Context().Session)
+	tk.MustExec("BEGIN PESSIMISTIC")
+	tk.MustQuery("SELECT user FROM mysql.user WHERE user = 'reset_txn' AND host = 'localhost' FOR UPDATE").Check(testkit.Rows("reset_txn"))
+
+	require.NoError(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
+	require.False(t, conn.Context().GetSessionVars().InTxn())
+	// A new login needs the row lock that the old transaction held.
+	newResetTestConn(t, store, "reset_txn")
+}
+
+func TestResetConnectionRestoresPasswordSandbox(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE USER 'reset_pwd'@'localhost'")
+	tk.MustExec("GRANT SELECT ON test.* TO 'reset_pwd'@'localhost'")
+	originSandbox := vardef.IsSandBoxModeEnabled.Swap(true)
+	t.Cleanup(func() { vardef.IsSandBoxModeEnabled.Store(originSandbox) })
+
+	conn := newResetTestConn(t, store, "reset_pwd")
+	ctx := context.Background()
+	require.NoError(t, conn.Dispatch(ctx, append([]byte{mysql.ComInitDB}, "test"...)))
+	tk.MustExec("ALTER USER 'reset_pwd'@'localhost' PASSWORD EXPIRE")
+	require.NoError(t, conn.Dispatch(ctx, []byte{mysql.ComResetConnection}))
+	require.True(t, conn.Context().InSandBoxMode())
+	require.Equal(t, "test", conn.Context().GetSessionVars().CurrentDB)
+	require.True(t, servererr.ErrMustChangePassword.Equal(conn.HandleQuery(ctx, "SELECT 1")))
+	require.True(t, servererr.ErrMustChangePassword.Equal(conn.HandleQuery(ctx, "USE test")))
+}
+
+func TestResetConnectionRestoreDBFailure(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE USER 'reset_db'@'localhost'")
+	tk.MustExec("GRANT SELECT ON test.* TO 'reset_db'@'localhost'")
+	conn := newResetTestConn(t, store, "reset_db")
+	ctx := context.Background()
+	require.NoError(t, conn.Dispatch(ctx, append([]byte{mysql.ComInitDB}, "test"...)))
+	old := conn.Context()
+	tk.MustExec("REVOKE SELECT ON test.* FROM 'reset_db'@'localhost'")
+	require.Error(t, conn.Dispatch(ctx, []byte{mysql.ComResetConnection}))
+	require.Same(t, old, conn.Context())
 }
 
 func TestMalformHandshakeHeader(t *testing.T) {

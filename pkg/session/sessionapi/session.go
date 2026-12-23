@@ -76,7 +76,7 @@ type Session interface {
 	SetSessionManager(sessmgr.Manager)
 	Close()
 	Auth(user *auth.UserIdentity, auth, salt []byte, authConn conn.AuthConn) error
-	AuthWithoutVerification(ctx context.Context, user *auth.UserIdentity) bool
+	ResetConnection(ctx context.Context, user *auth.UserIdentity, dbName string) error
 	AuthPluginForUser(ctx context.Context, user *auth.UserIdentity) (string, error)
 	MatchIdentity(ctx context.Context, username, remoteHost string) (*auth.UserIdentity, error)
 	// Return the information of the txn current running
