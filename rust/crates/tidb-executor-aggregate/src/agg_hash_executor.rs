@@ -691,12 +691,13 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         recover_hash_agg(&base.output_ch, || {
             let child = self.stmt_child().as_mut();
             first = fetcher.fetch(child);
-            more = first.is_some();
-            if more && fetcher.inputs < fetcher.workers.len() {
-                more = false;
+            // Set last: after a fetch that panicked there is no more input.
+            more = if first.is_some() && fetcher.inputs < fetcher.workers.len() {
                 second = fetcher.fetch(child);
-                more = second.is_some();
-            }
+                second.is_some()
+            } else {
+                first.is_some()
+            };
         });
 
         if !more && first.as_ref().is_none_or(|input| input.chk.num_rows() <= self.meta.max_chunk_size()) {
