@@ -20,7 +20,7 @@ package syssession
 func NewSessionForTest(sctx SessionContext) (*Session, error) {
 	se := &Session{}
 	var err error
-	se.internal, err = newInternalSession(sctx, se)
+	se.internal, err = newInternalSession(sctx, se, SessionContext.Close)
 	if err != nil {
 		return nil, err
 	}

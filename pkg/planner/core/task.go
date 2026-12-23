@@ -33,6 +33,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/fixcontrol"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/intest"
@@ -867,6 +868,7 @@ func attach2Task4NominalSort(pp base.PhysicalPlan, tasks ...base.Task) base.Task
 }
 
 func getPushedDownTopN(p *physicalop.PhysicalTopN, childPlan base.PhysicalPlan, storeTp kv.StoreType) (topN, newGlobalTopN *physicalop.PhysicalTopN) {
+	p.SCtx().GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix56318, "ON")
 	fixValue := fixcontrol.GetBoolWithDefault(p.SCtx().GetSessionVars().GetOptimizerFixControlMap(), fixcontrol.Fix56318, true)
 	// HeavyFunctionOptimize: if TopN's ByItems is a HeavyFunction (currently mainly for Vector Search), we will change
 	// the ByItems in order to reuse the function result.
@@ -883,6 +885,9 @@ func getPushedDownTopN(p *physicalop.PhysicalTopN, childPlan base.PhysicalPlan, 
 		}
 		newGlobalTopN = x.(*physicalop.PhysicalTopN)
 		// the projecton's construction cannot be create if the AllowProjectionPushDown is disable.
+		if storeTp == kv.TiKV {
+			p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptProjectionPushDown)
+		}
 		if storeTp == kv.TiKV && !p.SCtx().GetSessionVars().AllowProjectionPushDown {
 			newGlobalTopN = nil
 		}
@@ -1226,7 +1231,7 @@ func pushLimitDownToTiDBCop(p *physicalop.PhysicalTopN, copTsk *physicalop.CopTa
 	if tblScan.HandleCols == nil {
 		return nil, false
 	}
-	if len(colsProp.SortItems) != 1 || !colsProp.SortItems[0].Col.Equal(p.SCtx().GetExprCtx().GetEvalCtx(), tblScan.HandleCols.GetCol(0)) {
+	if len(colsProp.SortItems) != 1 || colsProp.SortItems[0].NullsHigh || !colsProp.SortItems[0].Col.Equal(p.SCtx().GetExprCtx().GetEvalCtx(), tblScan.HandleCols.GetCol(0)) {
 		return nil, false
 	}
 	if selOnTblScan != nil && tblScan.StatsInfo().RowCount > 0 {

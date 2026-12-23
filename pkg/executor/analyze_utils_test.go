@@ -52,6 +52,8 @@ func TestCollectStatsDeltaFlushObjectsForAnalyzeDottedNames(t *testing.T) {
 			{AnalyzeInfo: core.AnalyzeInfo{DBName: "a", TableName: "b.c"}},
 			// Keep the duplicate target deduped.
 			{AnalyzeInfo: core.AnalyzeInfo{DBName: "a", TableName: "b.c"}},
+			// FLUSH STATS_DELTA treats both names as case-insensitive.
+			{AnalyzeInfo: core.AnalyzeInfo{DBName: "A", TableName: "B.C"}},
 		},
 	}
 

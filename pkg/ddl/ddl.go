@@ -277,6 +277,7 @@ type ddl struct {
 	minJobIDRefresher             *systable.MinJobIDRefresher
 	eventPublishStore             notifier.Store
 	storageClassTransitionManager *storageClassTransitionManager
+	affinityReconciler            *affinityReconciler
 
 	executor     *executor
 	jobSubmitter *JobSubmitter
@@ -480,7 +481,7 @@ func (dc *ddlCtx) getResourceGroupTaggerForTopSQL(jobID int64) *kv.ResourceGroup
 	return ctx.getResourceGroupTaggerForTopSQL()
 }
 
-func (dc *ddlCtx) setAnalyzeDoneCh(jobID int64, ch chan error) {
+func (dc *ddlCtx) setRunningAnalyze(jobID int64, ch chan error, cancel context.CancelFunc) {
 	dc.jobCtx.Lock()
 	defer dc.jobCtx.Unlock()
 	ctx, exists := dc.jobCtx.jobCtxMap[jobID]
@@ -489,6 +490,7 @@ func (dc *ddlCtx) setAnalyzeDoneCh(jobID int64, ch chan error) {
 		dc.jobCtx.jobCtxMap[jobID] = ctx
 	}
 	ctx.analyzeDone = ch
+	ctx.analyzeCancel = cancel
 }
 
 func (dc *ddlCtx) getAnalyzeDoneCh(jobID int64) chan error {
@@ -501,77 +503,12 @@ func (dc *ddlCtx) getAnalyzeDoneCh(jobID int64) chan error {
 	return ctx.analyzeDone
 }
 
-// setAnalyzeStartTime sets the analyze start time for a given job ID.
-func (dc *ddlCtx) setAnalyzeStartTime(jobID int64, t time.Time) {
-	dc.jobCtx.Lock()
-	defer dc.jobCtx.Unlock()
-	ctx, exists := dc.jobCtx.jobCtxMap[jobID]
-	if !exists {
-		ctx = NewReorgContext()
-		dc.jobCtx.jobCtxMap[jobID] = ctx
-	}
-	ctx.analyzeStartTime = t
-}
-
-// getAnalyzeStartTime returns the analyze start time for a given job ID. If not set, returns zero time and false.
-func (dc *ddlCtx) getAnalyzeStartTime(jobID int64) (time.Time, bool) {
-	dc.jobCtx.RLock()
-	defer dc.jobCtx.RUnlock()
-	ctx, exists := dc.jobCtx.jobCtxMap[jobID]
-	if !exists {
-		return time.Time{}, false
-	}
-	t := ctx.analyzeStartTime
-	return t, !t.IsZero()
-}
-
-// clearAnalyzeStartTime clears the analyze start time for a given job ID.
-func (dc *ddlCtx) clearAnalyzeStartTime(jobID int64) {
-	dc.jobCtx.Lock()
-	defer dc.jobCtx.Unlock()
-	if ctx, exists := dc.jobCtx.jobCtxMap[jobID]; exists {
-		ctx.analyzeStartTime = time.Time{}
-	}
-}
-
-// setAnalyzeCumulativeTimeout sets the computed cumulative timeout for analyze for a given job ID.
-func (dc *ddlCtx) setAnalyzeCumulativeTimeout(jobID int64, dur time.Duration) {
-	dc.jobCtx.Lock()
-	defer dc.jobCtx.Unlock()
-	ctx, exists := dc.jobCtx.jobCtxMap[jobID]
-	if !exists {
-		ctx = NewReorgContext()
-		dc.jobCtx.jobCtxMap[jobID] = ctx
-	}
-	ctx.analyzeCumulativeTimeout = dur
-}
-
-// getAnalyzeCumulativeTimeout returns the stored analyze cumulative timeout and true if set.
-func (dc *ddlCtx) getAnalyzeCumulativeTimeout(jobID int64) (time.Duration, bool) {
-	dc.jobCtx.RLock()
-	defer dc.jobCtx.RUnlock()
-	ctx, exists := dc.jobCtx.jobCtxMap[jobID]
-	if !exists {
-		return 0, false
-	}
-	if ctx.analyzeCumulativeTimeout == 0 {
-		return 0, false
-	}
-	return ctx.analyzeCumulativeTimeout, true
-}
-
-// clearAnalyzeCumulativeTimeout clears the stored analyze cumulative timeout for a given job ID.
-func (dc *ddlCtx) clearAnalyzeCumulativeTimeout(jobID int64) {
-	dc.jobCtx.Lock()
-	defer dc.jobCtx.Unlock()
-	if ctx, exists := dc.jobCtx.jobCtxMap[jobID]; exists {
-		ctx.analyzeCumulativeTimeout = 0
-	}
-}
-
 func (dc *ddlCtx) removeJobCtx(job *model.Job) {
 	dc.jobCtx.Lock()
 	defer dc.jobCtx.Unlock()
+	if ctx, exists := dc.jobCtx.jobCtxMap[job.ID]; exists && ctx.analyzeCancel != nil {
+		ctx.analyzeCancel()
+	}
 	delete(dc.jobCtx.jobCtxMap, job.ID)
 }
 
@@ -802,6 +739,7 @@ func newDDL(ctx context.Context, options ...Option) (*ddl, *executor) {
 		eventPublishStore: opt.EventPublishStore,
 	}
 	d.storageClassTransitionManager = newStorageClassTransitionManager(d)
+	d.affinityReconciler = newAffinityReconciler(d)
 
 	taskexecutor.RegisterTaskType(proto.Backfill,
 		func(ctx context.Context, task *proto.Task, param taskexecutor.Param) taskexecutor.TaskExecutor {
