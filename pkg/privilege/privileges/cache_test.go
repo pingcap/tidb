@@ -423,6 +423,23 @@ func TestFindAllUserEffectiveRoles(t *testing.T) {
 	require.Equal(t, 2, len(ret))
 	require.Equal(t, "r_1", ret[0].Username)
 	require.Equal(t, "r_3", ret[1].Username)
+
+	t.Run("account host match", func(t *testing.T) {
+		tk.MustExec(`CREATE USER 'u_host'@'%', 'u_host'@'127.0.0.1'`)
+		tk.MustExec(`GRANT BACKUP_ADMIN ON *.* TO 'u_host'@'%'`)
+
+		p2 := privileges.NewMySQLPrivilege()
+		require.NoError(t, p2.LoadAll(se.GetSQLExecutor()))
+		require.False(t, p2.HasExplicitlyGrantedDynamicPrivilege(nil, "u_host", "127.0.0.1", "BACKUP_ADMIN", false))
+		require.True(t, p2.HasExplicitlyGrantedDynamicPrivilege(nil, "u_host", "%", "BACKUP_ADMIN", false))
+
+		tk.MustExec(`DROP USER 'u_host'@'127.0.0.1'`)
+		p3 := privileges.NewMySQLPrivilege()
+		require.NoError(t, p3.LoadAll(se.GetSQLExecutor()))
+		require.False(t, p3.HasExplicitlyGrantedDynamicPrivilege(nil, "u_host", "127.0.0.1", "BACKUP_ADMIN", false))
+
+		tk.MustExec(`DROP USER 'u_host'@'%'`)
+	})
 }
 
 func TestSortUserTable(t *testing.T) {
