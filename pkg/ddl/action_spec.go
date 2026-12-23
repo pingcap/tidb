@@ -183,7 +183,7 @@ func buildActionSpecs() *[256]actionSpec {
 			needGC:     gcUnlessCancelled,
 		},
 		model.ActionAddIndex: {
-			mscStep:    stageWithBackfill,
+			mscStep:    runAddIndexStep,
 			runStep:    runAddIndexStep,
 			cancelStep: statelessStep(rollingbackAddIndex),
 			needGC:     gcUnlessCancelled,
@@ -212,7 +212,7 @@ func buildActionSpecs() *[256]actionSpec {
 			needGC:     gcUnlessCancelled,
 		},
 		model.ActionModifyColumn: {
-			mscStep:    stageWithBackfill,
+			mscStep:    (*worker).onModifyColumn,
 			runStep:    (*worker).onModifyColumn,
 			cancelStep: statelessStep(rollingbackModifyColumn),
 			needGC:     gcUnlessCancelled,
@@ -318,7 +318,7 @@ func buildActionSpecs() *[256]actionSpec {
 			needGC:     noGC,
 		},
 		model.ActionAddPrimaryKey: {
-			mscStep:    stageWithBackfill,
+			mscStep:    runAddPrimaryKeyStep,
 			runStep:    runAddPrimaryKeyStep,
 			cancelStep: statelessStep(rollingbackAddIndex),
 			needGC:     gcUnlessCancelled,

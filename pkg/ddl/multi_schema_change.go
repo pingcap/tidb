@@ -133,9 +133,9 @@ func deferAfterCheck(fn mscPrecheckFunc) actionStepFunc {
 			return 0, err
 		}
 		if done {
-			// IF EXISTS converts a missing object's cancellation into a warning.
+			// Finish no-op prechecks and clear JobStateCancelled set before IF EXISTS handling.
 			job.State = model.JobStateDone
-		} else if job.IsRunning() {
+		} else {
 			job.MarkNonRevertible()
 			failpoint.InjectCall("afterMultiSchemaPrecheck", job, &err)
 		}
@@ -149,20 +149,9 @@ func stageToWriteReorg(w *worker, jobCtx *jobContext, job *model.Job) (int64, er
 		job.MarkNonRevertible()
 		return 0, nil
 	}
-	ver, err := stageWithBackfill(w, jobCtx, job)
-	if err == nil && job.IsRunning() && job.SchemaState == model.StateWriteReorganization {
+	ver, err := getActionSpecs()[job.Type].runStep(w, jobCtx, job)
+	if err == nil && job.SchemaState == model.StateWriteReorganization {
 		job.MarkNonRevertible()
-	}
-	return ver, err
-}
-
-func stageWithBackfill(w *worker, jobCtx *jobContext, job *model.Job) (int64, error) {
-	spec := getActionSpecs()[job.Type]
-	ver, err := spec.runStep(w, jobCtx, job)
-	// A no-op can finish without publishing a schema version.
-	if err == nil && job.SchemaState == model.StatePublic && !(job.IsDone() && ver == 0) {
-		job.State = model.JobStateCancelling
-		return 0, dbterror.ErrInvalidDDLJob.GenWithStack("multi-schema action %v became public during revertible staging", job.Type)
 	}
 	return ver, err
 }
@@ -227,7 +216,7 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 			prevSubState := sub.State
 			prevSnapshotVer := sub.SnapshotVer
 			proxyJob := sub.ToProxyJob(job, i)
-			res := w.runJobStepWith(jobCtx, &proxyJob, stageMultiSchemaSubJob)
+			res := w.runOneJobStep(jobCtx, &proxyJob)
 			subKeptRollback := res.outcome != nil && !res.outcome.discardWrites
 			ver, err = res.ver, res.err
 			updateParentJobFromProxy(job, &proxyJob)
