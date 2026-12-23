@@ -32,6 +32,9 @@ var cloudSuffixes = []string{
 	".volces.com", ".volces.cn", ".ivolces.com", ".ivolces.cn",
 	".aliyuncs.com",
 	".myqcloud.com", ".tencentcos.cn",
+	".myhuaweicloud.com", ".myhwclouds.com",
+	".bcebos.com",
+	".bytepluses.com", ".bytepluses.com.cn", ".ibytepluses.com", ".ibytepluses.com.cn",
 }
 
 var domainLabel = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)

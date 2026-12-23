@@ -4905,6 +4905,23 @@ func (b *PlanBuilder) buildSelectPlanOfInsert(ctx context.Context, insert *ast.I
 }
 
 func (b *PlanBuilder) buildLoadData(ctx context.Context, ld *ast.LoadDataStmt) (base.Plan, error) {
+	// LOCAL paths name client files and must not be interpreted as storage URLs.
+	if ld.FileLocRef == ast.FileLocServerOrRemote {
+		u, err := objstore.ParseRawURL(ld.Path)
+		if err != nil {
+			return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(importdef.ImportIntoDataSource, "invalid storage URL")
+		}
+		if !objstore.IsLocal(u) {
+			allowed, err := sem.IsAllowedCloudStorageEndpoint(u)
+			if err != nil {
+				return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(importdef.ImportIntoDataSource, "invalid storage URL query")
+			}
+			if !allowed {
+				return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("LOAD DATA with a storage endpoint outside the allowed domains")
+			}
+		}
+	}
+
 	mockTablePlan := logicalop.LogicalTableDual{}.Init(b.ctx, b.getSelectOffset())
 	var (
 		err     error

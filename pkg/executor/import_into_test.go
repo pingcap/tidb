@@ -158,12 +158,18 @@ func TestImportIntoEndpointDomains(t *testing.T) {
 				"https://ks3-cn-beijing.ksyuncs.com", "https://tos-cn-beijing.ivolces.com",
 				"https://tos-cn-shanghai.volces.com", "https://oss-cn-hangzhou.aliyuncs.com",
 				"https://cos.ap-beijing.myqcloud.com", "https://cos.ap-beijing.tencentcos.cn",
+				"https://obs.ap-southeast-1.myhuaweicloud.com", "https://obs.cn-north-1.myhwclouds.com",
+				"https://s3.bj.bcebos.com",
+				"https://tos-s3-ap-southeast-1.bytepluses.com", "https://tos-s3-ap-southeast-1.ibytepluses.com",
+				"https://tos-s3-cn-beijing.bytepluses.com.cn", "https://tos-s3-cn-beijing.ibytepluses.com.cn",
 				"http%3A%2F%2FS3.AMAZONAWS.COM%3A8080%2F",
 			} {
 				checkSource(t, source+endpoint, true)
 			}
 			for _, endpoint := range []string{
 				custom, "http://127.0.0.1", "http://[::1]", "https://amazonaws.com",
+				"https://myhuaweicloud.com", "https://myhwclouds.com", "https://bcebos.com",
+				"https://bytepluses.com", "https://ibytepluses.com", "https://bytepluses.com.cn", "https://ibytepluses.com.cn",
 				"https://s3.amazonaws.com.example.org", "https://fakeamazonaws.com",
 				"https://s3.amazonaws.com@other.example.org", "https://other.example.org/s3.amazonaws.com",
 				"https://s3.amazonaws.com&ENDPOINT=http://localhost",
