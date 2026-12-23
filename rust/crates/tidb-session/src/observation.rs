@@ -1125,8 +1125,8 @@ impl Session {
     /// as `CRUCIAL OPERATION`; any other goes to the general log
     /// (`logGeneralQuery`) while `tidb_general_log` is on.
     fn log_stmt(&self, observation: &StatementObservation) {
-        let schema_version = self.cluster_schema_version_now();
         if observation.crucial {
+            let schema_version = self.cluster_schema_version_now();
             let mut fields = vec![
                 tidb_log::Field::new("conn", tidb_log::Value::U64(self.connection_id())),
                 tidb_log::Field::new("schemaVersion", tidb_log::Value::I64(schema_version)),
@@ -1151,16 +1151,17 @@ impl Session {
             tidb_logutil::bg_logger().info("CRUCIAL OPERATION", &fields);
             return;
         }
-        self.log_general_query(observation, schema_version);
+        self.log_general_query(observation);
     }
 
     /// Go `logGeneralQuery`: one `GENERAL_LOG` entry per user statement.
-    fn log_general_query(&self, observation: &StatementObservation, schema_version: i64) {
+    fn log_general_query(&self, observation: &StatementObservation) {
         // Go `vardef.ProcessGeneralLog.Load()`.
         if !tidb_vardef::PROCESS_GENERAL_LOG.load(std::sync::atomic::Ordering::SeqCst) || self.vars.restricted_sql
         {
             return;
         }
+        let schema_version = self.cluster_schema_version_now();
         let mut query = tidb_variable::slow_log::query_replacer(&self.text_to_log(observation, false));
         let mode = self.redact_log_mode();
         if mode != "ON" {

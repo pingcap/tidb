@@ -1449,7 +1449,8 @@ pub struct StatementRunaway {
     /// `None` when resource control is off or the node has no runaway
     /// manager (Go's `EnableResourceControl && rm != nil`).
     deriver: Option<RunawayDeriver>,
-    checker: std::sync::OnceLock<Option<Arc<dyn tidb_kv::RunawayChecker>>>,
+    /// Set only for a statement that has one: most have none.
+    checker: std::sync::OnceLock<Arc<dyn tidb_kv::RunawayChecker>>,
     switch_group: std::sync::OnceLock<String>,
 }
 
@@ -1469,7 +1470,7 @@ impl StatementRunaway {
     /// The derived checker, if any.
     #[must_use]
     pub fn checker(&self) -> Option<Arc<dyn tidb_kv::RunawayChecker>> {
-        self.checker.get().cloned().flatten()
+        self.checker.get().cloned()
     }
 }
 
@@ -7877,7 +7878,7 @@ impl StmtContext {
     /// Go `StmtCtx.RunawayChecker`.
     #[must_use]
     pub fn runaway_checker(&self) -> Option<Arc<dyn tidb_kv::RunawayChecker>> {
-        self.runaway.checker.get().cloned().flatten()
+        self.runaway.checker()
     }
 
     /// Go `StatementContext.SQLDigest`'s digest, in hex.
@@ -7915,22 +7916,24 @@ impl StmtContext {
         let Some(deriver) = &self.runaway.deriver else {
             return Ok(());
         };
-        let _ = self.runaway.plan_digest.set(Arc::clone(plan_digest));
-        let checker = self
-            .runaway
-            .checker
-            .get_or_init(|| {
-                deriver.manager.derive_checker(
+        // A cached plan has set the same digest already.
+        if self.plan_digest().is_empty() {
+            let _ = self.runaway.plan_digest.set(Arc::clone(plan_digest));
+        }
+        let checker = match self.runaway.checker.get() {
+            Some(checker) => checker,
+            None => {
+                let Some(derived) = deriver.manager.derive_checker(
                     &self.scope.resource_group_name,
                     self.runaway.source.as_ref().map_or("", |source| &source.text),
                     self.sql_digest(),
                     plan_digest,
                     deriver.start_time,
-                )
-            })
-            .clone();
-        let Some(checker) = checker else {
-            return Ok(());
+                ) else {
+                    return Ok(());
+                };
+                self.runaway.checker.get_or_init(|| derived)
+            }
         };
         let switch_group_name = checker.before_executor()?;
         if !switch_group_name.is_empty() {
