@@ -5260,7 +5260,6 @@ pub struct CleanupLocks<P: Plan, PdC: PdClient> {
     pub keyspace: Keyspace,
     pub keyspace_name: Option<String>,
     pub rpc_interceptor: Option<RpcInterceptorChain>,
-    pub resource_group_name: Option<String>,
     pub resource_control: Option<ResourceGroupControllerHandle>,
     pub backoff: Backoff,
 }
@@ -5276,7 +5275,6 @@ impl<P: Plan, PdC: PdClient> Clone for CleanupLocks<P, PdC> {
             keyspace: self.keyspace,
             keyspace_name: self.keyspace_name.clone(),
             rpc_interceptor: self.rpc_interceptor.clone(),
-            resource_group_name: self.resource_group_name.clone(),
             resource_control: self.resource_control.clone(),
             backoff: self.backoff.clone(),
         }
@@ -5295,7 +5293,6 @@ where
         let mut inner = self.inner.clone();
         let mut context = self.ctx.clone();
         context.rpc_interceptor = self.rpc_interceptor.clone();
-        context.resource_group_name = self.resource_group_name.clone();
         context.resource_control = self.resource_control.clone();
         let mut lock_resolver = crate::transaction::LockResolver::new(context);
         let region = &self.store.as_ref().unwrap().region_with_leader;

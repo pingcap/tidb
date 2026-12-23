@@ -49,7 +49,6 @@ pub struct PlanBuilder<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> {
     plan: P,
     keyspace_name: Option<String>,
     rpc_interceptor: Option<RpcInterceptorChain>,
-    resource_group_name: Option<String>,
     resource_control: Option<ResourceGroupControllerHandle>,
     ru_details: Option<Arc<crate::RuDetails>>,
     phantom: PhantomData<Ph>,
@@ -124,7 +123,6 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
             },
             keyspace_name: None,
             rpc_interceptor: None,
-            resource_group_name: None,
             resource_control: None,
             ru_details: None,
             phantom: PhantomData,
@@ -349,7 +347,6 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
             },
             keyspace_name: self.keyspace_name,
             rpc_interceptor: self.rpc_interceptor,
-            resource_group_name: self.resource_group_name,
             resource_control: self.resource_control,
             ru_details: self.ru_details,
             phantom: PhantomData,
@@ -430,7 +427,6 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         self.plan
             .request
             .set_resource_group_name(resource_group_name.as_ref());
-        self.resource_group_name = Some(resource_group_name.as_ref().to_owned());
     }
 
     /// Attach a PD resource-group controller to every physical TiKV RPC.
@@ -552,7 +548,6 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
             },
             keyspace_name: self.keyspace_name,
             rpc_interceptor: self.rpc_interceptor,
-            resource_group_name: self.resource_group_name,
             resource_control: self.resource_control,
             ru_details: self.ru_details,
             phantom: PhantomData,
@@ -623,7 +618,6 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
             },
             keyspace_name: self.keyspace_name,
             rpc_interceptor: self.rpc_interceptor,
-            resource_group_name: self.resource_group_name,
             resource_control: self.resource_control,
             ru_details: self.ru_details,
             phantom: PhantomData,
@@ -694,7 +688,10 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
                 keyspace_name: self.keyspace_name.clone(),
                 resolve_locks_context: {
                     resolve_locks_context.rpc_interceptor = self.rpc_interceptor.clone();
-                    resolve_locks_context.resource_group_name = self.resource_group_name.clone();
+                    resolve_locks_context.resource_group_name =
+                        crate::util::resolver_resource_group_name(
+                            &resolve_locks_context.trace_context,
+                        );
                     resolve_locks_context.resource_control = self.resource_control.clone();
                     resolve_locks_context.ru_details = self.ru_details.clone();
                     resolve_locks_context
@@ -705,7 +702,6 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
             },
             keyspace_name: self.keyspace_name,
             rpc_interceptor: self.rpc_interceptor,
-            resource_group_name: self.resource_group_name,
             resource_control: self.resource_control,
             ru_details: self.ru_details,
             phantom: PhantomData,
@@ -757,7 +753,6 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
             },
             keyspace_name: self.keyspace_name,
             rpc_interceptor: self.rpc_interceptor,
-            resource_group_name: self.resource_group_name,
             resource_control: self.resource_control,
             ru_details: self.ru_details,
             phantom: PhantomData,
@@ -777,6 +772,7 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
     {
         let mut ctx = ctx;
         ctx.trace_context = crate::trace::current_trace_context();
+        ctx.resource_group_name = crate::util::resolver_resource_group_name(&ctx.trace_context);
         if ctx.ru_details.is_none() {
             ctx.ru_details = self.ru_details.clone();
         }
@@ -792,12 +788,10 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
                 keyspace,
                 keyspace_name: self.keyspace_name.clone(),
                 rpc_interceptor: self.rpc_interceptor.clone(),
-                resource_group_name: self.resource_group_name.clone(),
                 resource_control: self.resource_control.clone(),
             },
             keyspace_name: self.keyspace_name,
             rpc_interceptor: self.rpc_interceptor,
-            resource_group_name: self.resource_group_name,
             resource_control: self.resource_control,
             ru_details: self.ru_details,
             phantom: PhantomData,
@@ -820,7 +814,6 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
             },
             keyspace_name: self.keyspace_name,
             rpc_interceptor: self.rpc_interceptor,
-            resource_group_name: self.resource_group_name,
             resource_control: self.resource_control,
             ru_details: self.ru_details,
             phantom: PhantomData,
@@ -843,7 +836,6 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
             },
             keyspace_name: self.keyspace_name,
             rpc_interceptor: self.rpc_interceptor,
-            resource_group_name: self.resource_group_name,
             resource_control: self.resource_control,
             ru_details: self.ru_details,
             phantom: PhantomData,
@@ -864,7 +856,6 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
             },
             keyspace_name: self.keyspace_name,
             rpc_interceptor: self.rpc_interceptor,
-            resource_group_name: self.resource_group_name,
             resource_control: self.resource_control,
             ru_details: self.ru_details,
             phantom: PhantomData,
@@ -886,7 +877,6 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
             },
             keyspace_name: self.keyspace_name,
             rpc_interceptor: self.rpc_interceptor,
-            resource_group_name: self.resource_group_name,
             resource_control: self.resource_control,
             ru_details: self.ru_details,
             phantom: PhantomData,
@@ -1126,7 +1116,6 @@ where
             },
             keyspace_name: self.keyspace_name,
             rpc_interceptor: self.rpc_interceptor,
-            resource_group_name: self.resource_group_name,
             resource_control: self.resource_control,
             ru_details: self.ru_details,
             phantom: PhantomData,
@@ -1216,7 +1205,6 @@ impl<PdC: PdClient, R: KvRequest> PlanBuilder<PdC, Dispatch<R>, NoTarget> {
             self.pd_client,
             self.keyspace_name,
             self.rpc_interceptor,
-            self.resource_group_name,
             self.resource_control,
             self.ru_details,
         )
@@ -1241,7 +1229,6 @@ where
             },
             keyspace_name: self.keyspace_name,
             rpc_interceptor: self.rpc_interceptor,
-            resource_group_name: self.resource_group_name,
             resource_control: self.resource_control,
             ru_details: self.ru_details,
             phantom: PhantomData,
@@ -1263,7 +1250,6 @@ where
             },
             keyspace_name: self.keyspace_name,
             rpc_interceptor: self.rpc_interceptor,
-            resource_group_name: self.resource_group_name,
             resource_control: self.resource_control,
             ru_details: self.ru_details,
             phantom: PhantomData,
@@ -1286,7 +1272,6 @@ where
             },
             keyspace_name: self.keyspace_name,
             rpc_interceptor: self.rpc_interceptor,
-            resource_group_name: self.resource_group_name,
             resource_control: self.resource_control,
             ru_details: self.ru_details,
             phantom: PhantomData,
@@ -1307,7 +1292,6 @@ where
             },
             keyspace_name: self.keyspace_name,
             rpc_interceptor: self.rpc_interceptor,
-            resource_group_name: self.resource_group_name,
             resource_control: self.resource_control,
             ru_details: self.ru_details,
             phantom: PhantomData,
@@ -1325,7 +1309,6 @@ where
             plan: ExtractError { inner: self.plan },
             keyspace_name: self.keyspace_name,
             rpc_interceptor: self.rpc_interceptor,
-            resource_group_name: self.resource_group_name,
             resource_control: self.resource_control,
             ru_details: self.ru_details,
             phantom: self.phantom,
@@ -1339,7 +1322,6 @@ fn set_single_region_store<PdC: PdClient, R: KvRequest>(
     pd_client: Arc<PdC>,
     keyspace_name: Option<String>,
     rpc_interceptor: Option<RpcInterceptorChain>,
-    resource_group_name: Option<String>,
     resource_control: Option<ResourceGroupControllerHandle>,
     ru_details: Option<Arc<crate::RuDetails>>,
 ) -> Result<PlanBuilder<PdC, Dispatch<R>, Targetted>> {
@@ -1372,7 +1354,6 @@ fn set_single_region_store<PdC: PdClient, R: KvRequest>(
         pd_client,
         keyspace_name,
         rpc_interceptor,
-        resource_group_name,
         resource_control,
         ru_details,
         phantom: PhantomData,

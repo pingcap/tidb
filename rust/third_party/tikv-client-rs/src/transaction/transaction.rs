@@ -18085,6 +18085,83 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 
+    // client-go's resolver requests carry `ResourceGroupNameFromCtx`, also
+    // when a read met the lock: the read's own group is not charged for them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reads_lock_resolution_does_not_take_its_resource_group() {
+        fn group(context: &Option<kvrpcpb::Context>) -> Option<String> {
+            let control = context.as_ref()?.resource_control_context.as_ref()?;
+            Some(control.resource_group_name.clone()).filter(|name| !name.is_empty())
+        }
+        fn locked(key: &[u8], lock_version: u64) -> Box<kvrpcpb::KeyError> {
+            Box::new(kvrpcpb::KeyError {
+                locked: Some(kvrpcpb::LockInfo {
+                    key: key.to_vec(),
+                    primary_lock: key.to_vec(),
+                    lock_version,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        }
+        let groups = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&groups);
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |request: &dyn Any| {
+                let mut groups = captured.lock().unwrap();
+                if let Some(request) = request.downcast_ref::<kvrpcpb::GetRequest>() {
+                    groups.push(("get", group(&request.context)));
+                    let retry = request.context.as_ref().unwrap().is_retry_request;
+                    return Ok(Box::new(kvrpcpb::GetResponse {
+                        error: (!retry).then(|| locked(b"get", 2)),
+                        not_found: retry,
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if let Some(request) = request.downcast_ref::<kvrpcpb::BatchGetRequest>() {
+                    groups.push(("batch get", group(&request.context)));
+                    let retry = request.context.as_ref().unwrap().is_retry_request;
+                    let pairs = (!retry).then(|| kvrpcpb::KvPair {
+                        key: b"batch".to_vec(),
+                        error: Some(locked(b"batch", 3)),
+                        ..Default::default()
+                    });
+                    return Ok(Box::new(kvrpcpb::BatchGetResponse {
+                        pairs: pairs.into_iter().collect(),
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                if let Some(request) = request.downcast_ref::<kvrpcpb::CheckTxnStatusRequest>() {
+                    groups.push(("check", group(&request.context)));
+                    return Ok(Box::new(kvrpcpb::CheckTxnStatusResponse {
+                        commit_version: request.lock_ts + 100,
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                panic!("unexpected request while a read resolves its lock");
+            },
+        )));
+        let mut transaction = Transaction::new(
+            Timestamp::from_version(20),
+            pd_client,
+            TransactionOptions::new_optimistic().read_only(),
+            Keyspace::Disable,
+        );
+        transaction.set_resource_group_name("rg1");
+        for (key, name) in [("get", "get"), ("batch", "batch get")] {
+            if name == "get" {
+                assert_eq!(transaction.get(key.to_owned()).await.unwrap(), None);
+            } else {
+                assert_eq!(transaction.batch_get(vec![key.to_owned()]).await.unwrap().count(), 0);
+            }
+            let read = Some("rg1".to_owned());
+            assert_eq!(
+                std::mem::take(&mut *groups.lock().unwrap()),
+                [(name, read.clone()), ("check", None), (name, read)],
+            );
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn source_snapshot_resource_group_tagger_tags_each_read_and_yields_to_static_tag() {
         let tagged_requests = Arc::new(Mutex::new(Vec::new()));
