@@ -416,6 +416,11 @@ func (e *BaseExecutor) ReleaseSysSession(ctx context.Context, sctx sessionctx.Co
 	sysSessionPool.Put(sctx.(pools.Resource))
 }
 
+// DestroySysSession discards a system session whose state cannot be safely reused.
+func (e *BaseExecutor) DestroySysSession(sctx sessionctx.Context) {
+	domain.GetDomain(e.Ctx()).SysSessionPool().Destroy(sctx.(pools.Resource))
+}
+
 // TryNewCacheChunk tries to get a cached chunk
 func TryNewCacheChunk(e Executor) *chunk.Chunk {
 	return e.NewChunk()

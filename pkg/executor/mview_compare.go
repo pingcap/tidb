@@ -411,9 +411,14 @@ func (e *CompareMaterializedViewExec) openCompareMaterializedViewSnapshotSession
 		return nil, nil, err
 	}
 	return sctx, func() error {
-		restoreErr := restore()
+		if err := restore(); err != nil {
+			// ROLLBACK does not reset tidb_snapshot for the next borrower.
+			e.DestroySysSession(sctx)
+			logutil.BgLogger().Warn("failed to restore tidb_snapshot after COMPARE MATERIALIZED VIEW", zap.Error(err))
+			return err
+		}
 		e.ReleaseSysSession(ctx, sctx)
-		return restoreErr
+		return nil
 	}, nil
 }
 
@@ -603,6 +608,9 @@ func prepareCompareMaterializedViewSnapshotSession(
 	}
 
 	return func() error {
+		failpoint.Inject("mockCompareMaterializedViewSnapshotRestoreError", func() {
+			failpoint.Return(errors.New("mock compare materialized view snapshot restore error"))
+		})
 		return setCompareMaterializedViewSnapshot(sctx, origSnapshotTS)
 	}, nil
 }

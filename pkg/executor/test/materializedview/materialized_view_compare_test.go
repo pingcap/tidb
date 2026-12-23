@@ -77,6 +77,7 @@ func TestCompareMaterializedView(t *testing.T) {
 	t.Run("PrivilegeSkeleton", testCompareMaterializedViewPrivilegeSkeleton)
 	t.Run("PrivilegeCheckBeforeSnapshotResolution", testCompareMaterializedViewPrivilegeCheckBeforeSnapshotResolution)
 	t.Run("SummaryAndOutput", testCompareMaterializedViewSummaryAndOutput)
+	t.Run("SnapshotRestoreFailure", testCompareMaterializedViewSnapshotRestoreFailure)
 	t.Run("StaleReadOnlyTransaction", testCompareMaterializedViewStaleReadOnlyTransaction)
 	t.Run("UsesSnapshotMetadataAfterOutOfPlaceCutover", testCompareMaterializedViewUsesSnapshotMetadataAfterOutOfPlaceCutover)
 	t.Run("OutputWriterBatchesByTxnSize", testCompareMaterializedViewOutputWriterBatchesByTxnSize)
@@ -225,6 +226,31 @@ func testCompareMaterializedViewSummaryAndOutput(t *testing.T) {
 			"2 20 1 mview_vacuum",
 			"3 30 1 mview_excessive",
 		))
+}
+
+func testCompareMaterializedViewSnapshotRestoreFailure(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_compare_restore (a int not null)")
+	tk.MustExec("insert into t_compare_restore values (1)")
+	tk.MustExec("create materialized view log on t_compare_restore (a)")
+	tk.MustExec("create materialized view mv_compare_restore (a, cnt) as select a, count(*) from t_compare_restore group by a")
+	ts := nextCompareTimestamp(t, tk)
+
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockCompareMaterializedViewSnapshotRestoreError", "return(true)")
+	tk.MustQuery(fmt.Sprintf("compare materialized view mv_compare_restore as of timestamp '%s'", ts)).Rows()
+
+	// Hold each session until the end so we check distinct borrowers.
+	pool := dom.SysSessionPool()
+	for range 16 {
+		resource, err := pool.Get()
+		require.NoError(t, err)
+		defer pool.Put(resource)
+		vars := resource.(sessionctx.Context).GetSessionVars()
+		require.Zero(t, vars.SnapshotTS)
+		require.Nil(t, vars.SnapshotInfoschema)
+	}
 }
 
 func testCompareMaterializedViewStaleReadOnlyTransaction(t *testing.T) {
