@@ -114,6 +114,20 @@ impl Key {
         self.next()
     }
 
+    /// [`Self::prefix_next`] of `bytes[from..]`, in place: what precedes it
+    /// stays, as a bound encoded behind its key prefix needs.
+    pub fn advance_suffix(bytes: &mut Vec<u8>, from: usize) {
+        for byte in bytes[from..].iter_mut().rev() {
+            *byte = byte.wrapping_add(1);
+            if *byte != 0 {
+                return;
+            }
+        }
+        // Every byte carried: the key itself with a zero byte.
+        bytes[from..].fill(u8::MAX);
+        bytes.push(0);
+    }
+
     fn prefix_next_long_carry(&self) -> Self {
         let (_, words) = self.0.as_rchunks::<8>();
         let carry_words = words
@@ -440,6 +454,17 @@ mod tests {
             [255, 0]
         );
         assert_eq!(Key::from_bytes(Vec::new()).prefix_next().as_bytes(), [0]);
+    }
+
+    #[test]
+    fn a_suffix_advances_in_place_as_its_prefix_next() {
+        for suffix in [&[][..], &[1], &[0, 255], &[123, 123, 255, 255], &[255], &[255; 9], &[7, 255, 255, 255, 255, 255, 255, 255, 255]] {
+            for prefix in [&[][..], b"t\xff"] {
+                let mut key = [prefix, suffix].concat();
+                Key::advance_suffix(&mut key, prefix.len());
+                assert_eq!(key, [prefix, Key::from_bytes(suffix).prefix_next().as_bytes()].concat(), "{suffix:?}");
+            }
+        }
     }
 
     #[test]

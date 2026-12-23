@@ -24,7 +24,7 @@ use tidb_ranger::points::{full_int_range, full_not_null_range, full_range};
 use tidb_ranger::types::Range;
 use std::sync::Arc;
 use prost::bytes::Bytes;
-use tidb_tablecodec::table_key::encode_index_seek_key;
+use tidb_tablecodec::table_key::{append_index_key_prefix, encode_index_seek_key, INDEX_KEY_PREFIX_LEN};
 use tidb_codec::encode_key;
 use tidb_tablecodec::table_key::encode_row_key;
 use tidb_datatype::Datum;
@@ -726,9 +726,16 @@ pub fn index_ranges_to_kv_ranges_with_mem_tracker(
     let _ = mem_tracker.consume(KEY_RANGE_SIZE * ranges.len() as i64);
     let mut key_ranges = Vec::with_capacity(ranges.len());
     for (i, range) in ranges.iter().enumerate() {
-        let (low, high) = encode_index_key(location, range)?;
-        let start_key = encode_index_seek_key(table_id, index_id, &low);
-        let end_key = encode_index_seek_key(table_id, index_id, &high);
+        // Each bound goes straight behind its key's prefix.
+        let bound = |values: &[Datum], advance: bool| -> Result<Vec<u8>, KvRequestBuildError> {
+            let encoded = tidb_codec::pre_realloc_size(values, true).unwrap_or(0);
+            let mut key = Vec::with_capacity(INDEX_KEY_PREFIX_LEN + encoded);
+            append_index_key_prefix(&mut key, table_id, index_id);
+            append_index_bound(&mut key, location, values, advance)?;
+            Ok(key)
+        };
+        let start_key = bound(&range.low_val, range.low_exclude)?;
+        let end_key = bound(&range.high_val, !range.high_exclude)?;
         if i == 0 {
             // `EncodeIndexSeekKey` makes its key at exactly its length.
             let (low_cap, high_cap) = encoded_index_key_capacities(location, range)?;
@@ -826,19 +833,31 @@ fn encode_index_key(
     location: Option<&tidb_datatype::SessionTimeZone>,
     range: &Range,
 ) -> Result<(Vec<u8>, Vec<u8>), KvRequestBuildError> {
-    let encode = |values: &[tidb_datatype::Datum]| match location {
-        Some(zone) => tidb_codec::encode_key_in_timezone(zone, values),
-        None => encode_key(values),
-    };
-    let mut low = encode(&range.low_val).map_err(|_| KvRequestBuildError::RangeEncoding)?;
-    if range.low_exclude {
-        low = Key::from_bytes(low).prefix_next().into_bytes();
-    }
-    let mut high = encode(&range.high_val).map_err(|_| KvRequestBuildError::RangeEncoding)?;
-    if !range.high_exclude {
-        high = Key::from_bytes(high).prefix_next().into_bytes();
-    }
+    let (mut low, mut high) = (Vec::new(), Vec::new());
+    append_index_bound(&mut low, location, &range.low_val, range.low_exclude)?;
+    append_index_bound(&mut high, location, &range.high_val, !range.high_exclude)?;
     Ok((low, high))
+}
+
+/// Appends one bound's mem-comparable encoding to `key`, `advance`d by Go's
+/// `PrefixNext`.
+fn append_index_bound(
+    key: &mut Vec<u8>,
+    location: Option<&tidb_datatype::SessionTimeZone>,
+    values: &[Datum],
+    advance: bool,
+) -> Result<(), KvRequestBuildError> {
+    let from = key.len();
+    match location {
+        Some(zone) => tidb_codec::Encoder::new(tidb_datatype::new_collation_enabled())
+            .append_key_in_timezone(zone, key, values),
+        None => encode_key(values).map(|encoded| key.extend_from_slice(&encoded)),
+    }
+    .map_err(|_| KvRequestBuildError::RangeEncoding)?;
+    if advance {
+        Key::advance_suffix(key, from);
+    }
+    Ok(())
 }
 
 /// Go `CommonHandleRangesToKVRanges` for one physical table: each range's
