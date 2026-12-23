@@ -325,7 +325,7 @@ struct LazyEntry {
 #[derive(Debug)]
 pub(crate) struct LazyPlannerSchema {
     source: infoschema_v2::InfoSchemaV2,
-    entries: infoschema_v2::BorrowCache<LazyEntry>,
+    entries: infoschema_v2::BorrowCache<CatalogTableKey, LazyEntry>,
     /// How many tables `entries` has converted.
     pub(crate) converted: std::sync::atomic::AtomicUsize,
 }

@@ -51,7 +51,7 @@ fn next_metadata_version() -> u64 {
 /// The folded schema/table identity, corresponding to Go's two `CIStr.L`
 /// fields. Construct once when resolving retained plan metadata; raw-name
 /// catalog entrypoints normalize through the same constructor.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CatalogTableKey {
     database: String,
     table: String,
@@ -2568,6 +2568,12 @@ impl SessionExtendedInfoSchema {
         });
         local.or_else(|| self.mdl_table_by_id(physical_id)).or_else(|| {
             if let Some(v2) = self.v2() {
+                if let Some((key, table)) = self.v2_pins.get_entry_by_id(v2, physical_id).ok()? {
+                    return match self.stored_table_or(key, &table.table) {
+                        (database, TableEntry::Kv(table)) => Some((database, table)),
+                        _ => None,
+                    };
+                }
                 let Some(item) = v2.table_item_by_partition_id(physical_id).or_else(|| v2.table_item_by_id(physical_id)) else {
                     // Go `SessionExtendedInfoSchema.TableByID` reads `MdlTables`
                     // first: a table the transaction pinned that its snapshot
@@ -2592,6 +2598,9 @@ impl SessionExtendedInfoSchema {
                     .v2_pins
                     .get_entry_by_strs(v2, db_lower, tbl_lower, false)
                     .ok()??;
+                if item.table_id == physical_id {
+                    self.v2_pins.remember_id(physical_id, key);
+                }
                 return match table.table.as_ref() {
                     TableEntry::Kv(table) => Some((key.database.as_str(), table)),
                     _ => None,
@@ -2603,6 +2612,16 @@ impl SessionExtendedInfoSchema {
                 _ => None,
             }
         })
+    }
+
+    /// The entry this image itself stores under `key` (a table its
+    /// transaction took from a newer schema), else `pinned`, V2's.
+    fn stored_table_or<'a>(&'a self, key: &'a CatalogTableKey, pinned: &'a Arc<TableEntry>) -> (&'a str, &'a TableEntry) {
+        self.schema
+            .databases
+            .get_key_value(&key.database)
+            .and_then(|(name, database)| Some((name.as_str(), &**database.tables.get(&key.table)?)))
+            .unwrap_or((&key.database, pinned))
     }
 
     fn v1_table_entry_by_id(&self, id: i64) -> Option<(&str, &Database, &TableEntry)> {

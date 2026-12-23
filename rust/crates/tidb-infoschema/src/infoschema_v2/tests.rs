@@ -1899,3 +1899,36 @@ fn a_borrowed_name_lookup_answers_like_the_owned_key() {
     assert_eq!(index.get_by_name("db", "t", 4), Some(30));
     assert_eq!(index.get_by_name("db", "t", 5), None);
 }
+
+/// A table looked up by ID is filed in the image's shared pins: every later
+/// reader of the image finds it there while the V2 cache keeps the table,
+/// not in the V2 indexes, and an ID with no table is never filed.
+#[test]
+fn a_table_id_is_resolved_once_per_image() {
+    let store = Arc::new(Store::default());
+    store.tables.lock().unwrap().insert((1, 10), table(10, "test"));
+    let mut db = database(1, "testDB");
+    db.table_name2id = Some(GoShared::new(BTreeMap::from([("test".to_owned(), 10)])));
+    let mut published =
+        crate::SessionExtendedInfoSchema::init_with_db_infos(vec![GoShared::new(db)], vec![], vec![], 2);
+    published.set_schema_ts(42);
+    let data = Arc::new(Data::new());
+    published.init_with_db_infos_v2(Arc::clone(&data), store, 1 << 20);
+    let first = published.clone();
+    // By name first, as a statement is planned: only that fills the cache.
+    assert!(first.get_in("testdb", "test").is_some());
+    let (database, found) = first.table_by_id(10).expect("by id");
+    assert_eq!((database, found.table_id()), ("testdb", 10));
+    assert!(first.table_by_id(11).is_none());
+    let found = Arc::clone(found);
+    let later = published.clone();
+    // The indexes stay locked for writing: a lookup that needs them blocks.
+    let indexes = data.indexes.write().unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(later.table_by_id(10).map(|(_, table)| Arc::clone(table)));
+    });
+    let answered = receiver.recv_timeout(std::time::Duration::from_secs(10));
+    drop(indexes);
+    assert!(Arc::ptr_eq(&answered.expect("answered from the pins").expect("filed"), &found));
+}
