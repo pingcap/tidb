@@ -250,27 +250,35 @@ impl tonic::codegen::Body for H2Body {
 /// the end of the stream.
 async fn send_body(mut body: Body, mut send: h2::SendStream<Bytes>) -> Result<(), Status> {
     use tonic::codegen::Body as _;
-    loop {
-        match std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
-            None => return send.send_data(Bytes::new(), true).map_err(unavailable),
-            Some(Err(error)) => {
-                send.send_reset(h2::Reason::CANCEL);
-                return Err(Status::from_error(error.into()));
-            }
+    // grpc-go writes a unary request with Last set. Tonic reports the end
+    // on the next poll. Put END_STREAM on the data itself when possible:
+    // a fast peer can already have closed the stream by a second write.
+    let mut data = Bytes::new();
+    std::future::poll_fn(|cx| loop {
+        let next = Pin::new(&mut body).poll_frame(cx);
+        let end = matches!(next, Poll::Ready(None));
+        // Flush even on Pending: a streaming caller may need a response
+        // before it can produce its next message.
+        if end || !data.is_empty() {
+            send.send_data(std::mem::take(&mut data), end).map_err(unavailable)?;
+        }
+        match std::task::ready!(next) {
             Some(Ok(frame)) => match frame.into_data() {
-                Ok(data) => {
-                    if !data.is_empty() {
-                        send.send_data(data, false).map_err(unavailable)?;
-                    }
-                }
+                Ok(chunk) => data = chunk,
                 Err(frame) => {
                     if let Ok(trailers) = frame.into_trailers() {
-                        return send.send_trailers(trailers).map_err(unavailable);
+                        return Poll::Ready(send.send_trailers(trailers).map_err(unavailable));
                     }
                 }
             },
+            Some(Err(error)) => {
+                send.send_reset(h2::Reason::CANCEL);
+                return Poll::Ready(Err(Status::from_error(error.into())));
+            }
+            None => return Poll::Ready(Ok(())),
         }
-    }
+    })
+    .await
 }
 
 struct Slot {
@@ -425,5 +433,71 @@ fn channel(slot: Slot) -> Channel {
             let slot = Arc::clone(&slot);
             Box::pin(async move { slot.open(req).await })
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Tonic's client encoder returns the end on the poll after the data.
+    // An open request stream can instead return Pending between messages.
+    struct Frames(tokio::sync::mpsc::UnboundedReceiver<http_body::Frame<Bytes>>);
+
+    impl http_body::Body for Frames {
+        type Data = Bytes;
+        type Error = Status;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Bytes>, Status>>> {
+            self.0.poll_recv(cx).map(|frame| frame.map(Ok))
+        }
+    }
+
+    async fn stream() -> (h2::SendStream<Bytes>, h2::RecvStream, h2::client::ResponseFuture) {
+        let (client, server) = tokio::io::duplex(65536);
+        let (mut client, driver) = h2::client::handshake(client).await.unwrap();
+        tokio::spawn(driver);
+        let mut peer = h2::server::handshake(server).await.unwrap();
+        let request = Request::post("http://localhost/test").body(()).unwrap();
+        let (response, send) = client.send_request(request, false).unwrap();
+        let (request, respond) = peer.accept().await.unwrap().unwrap();
+        tokio::spawn(async move {
+            let _respond = respond;
+            while peer.accept().await.is_some() {}
+        });
+        (send, request.into_body(), response)
+    }
+
+    #[tokio::test]
+    async fn unary_data_ends_the_request_without_a_second_frame() {
+        let (send, mut recv, _response) = stream().await;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(http_body::Frame::data(Bytes::from_static(b"query"))).unwrap();
+        drop(tx);
+        send_body(Body::new(Frames(rx)), send).await.unwrap();
+        assert_eq!(recv.data().await.unwrap().unwrap(), "query");
+        assert!(recv.data().await.is_none(), "extra DATA after the unary message");
+    }
+
+    #[tokio::test]
+    async fn streaming_data_reaches_the_peer_before_the_next_message() {
+        let (send, mut recv, _response) = stream().await;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let writer = tokio::spawn(send_body(Body::new(Frames(rx)), send));
+        tx.send(http_body::Frame::data(Bytes::from_static(b"first"))).unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), recv.data()).await.unwrap();
+        assert_eq!(first.unwrap().unwrap(), "first");
+        assert!(!recv.is_end_stream());
+        tx.send(http_body::Frame::data(Bytes::from_static(b"second"))).unwrap();
+        let mut trailers = hyper::HeaderMap::new();
+        trailers.insert("x-test", header::HeaderValue::from_static("end"));
+        tx.send(http_body::Frame::trailers(trailers.clone())).unwrap();
+        writer.await.unwrap().unwrap();
+        assert_eq!(recv.data().await.unwrap().unwrap(), "second");
+        assert!(recv.data().await.is_none());
+        assert_eq!(recv.trailers().await.unwrap().unwrap(), trailers);
     }
 }
