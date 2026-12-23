@@ -865,6 +865,7 @@ const (
 	ErrInvalidJSONPathArrayCell                              = 3165
 	ErrInvalidEncryptionOption                               = 3184
 	ErrTooLongValueForType                                   = 3505
+	ErrUnexpectedGeometryType                                = 3516
 	ErrPKIndexCantBeInvisible                                = 3522
 	ErrGrantRole                                             = 3523
 	ErrRoleNotGranted                                        = 3530
@@ -912,7 +913,10 @@ const (
 	ErrWrongSRIDForColumn                                    = 3643
 	ErrBadNullNotIgnored                                     = 3673
 	ErrInvalidDefaultUTF8MB4Collation                        = 3721
+	ErrSRSNotGeographic                                      = 3726
 	ErrForeignKeyCannotDropParent                            = 3730
+	ErrGeometryParamLongitudeOutOfRange                      = 3731
+	ErrGeometryParamLatitudeOutOfRange                       = 3732
 	ErrForeignKeyCannotUseVirtualColumn                      = 3733
 	ErrForeignKeyNoColumnInParent                            = 3734
 	ErrDataTruncatedFunctionalIndex                          = 3751

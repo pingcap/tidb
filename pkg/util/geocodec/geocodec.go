@@ -288,6 +288,10 @@ type validator struct {
 	// fix, if set, gets each POINT EMPTY as emptyPointNaN, at c.buf's offsets; it may be c.buf.
 	fix []byte
 
+	// visit, if set, gets each position until it returns an error, kept in visitErr.
+	visit    func(x, y float64) error
+	visitErr error
+
 	// broken is reported only after the whole value is read, so ErrTooDeep comes first.
 	broken  bool
 	rewrite bool
@@ -377,8 +381,15 @@ func (v *validator) point(size int) error {
 	return nil
 }
 
-// positions widens the envelope over the positions just read, if bare.
+// positions gives the positions just read to visit, and widens the envelope over them if bare.
 func (v *validator) positions(coords []byte, size int) {
+	if v.visit != nil {
+		for i := 0; i < len(coords) && v.visitErr == nil; i += size {
+			x := math.Float64frombits(binary.LittleEndian.Uint64(coords[i:]))
+			y := math.Float64frombits(binary.LittleEndian.Uint64(coords[i+8:]))
+			v.visitErr = v.visit(x, y)
+		}
+	}
 	if !v.bare {
 		return
 	}
