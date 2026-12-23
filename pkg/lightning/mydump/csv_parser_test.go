@@ -1570,6 +1570,26 @@ func TestCharsetConversion(t *testing.T) {
 			expected: []types.Datum{binaryDatum("\x81\x30\x81\x30\n"), types.NewStringDatum("x")},
 		},
 		{
+			name: "gb18030_custom_escaped_fourth", charset: "gb18030", escapedBy: "1", input: "1\x81\x30\x81\x31\x32,x\n",
+			expected: []types.Datum{binaryDatum("\x81\x30\x81\x32"), types.NewStringDatum("x")},
+		},
+		{
+			name: "gb18030_escaped_fourth", charset: "gb18030", escapedBy: `\`, input: "\\\x81\x30\x81\\1,x\n",
+			expected: []types.Datum{binaryDatum("\x81\x30\x81\x31"), types.NewStringDatum("x")},
+		},
+		{
+			name: "gb18030_escaped_trails", charset: "gb18030", escapedBy: `\`, input: "\\\x81\x30\\\x81\\1\\n,x\n",
+			expected: []types.Datum{binaryDatum("\x81\x30\x81\x31\n"), types.NewStringDatum("x")},
+		},
+		{
+			name: "gb18030_unescaped_fourth", charset: "gb18030", escapedBy: "1", input: "\x81\x30\x81\x31\x32,x\n",
+			expected: []types.Datum{binaryDatum("\x81\x30\x81\x31\x32"), types.NewStringDatum("x")},
+		},
+		{
+			name: "gb18030_escaped_invalid_third", charset: "gb18030", escapedBy: `\`, input: "\\\x81\x30x\x81\\n,x\n",
+			expected: []types.Datum{binaryDatum("\x81\x30x\x81\\n"), types.NewStringDatum("x")},
+		},
+		{
 			name: "gb18030_escaped_truncated_lead", charset: "gb18030", escapedBy: `\`, input: "\\\x81\x30\x81,x\n",
 			expected: []types.Datum{binaryDatum("\x81\x30\x81"), types.NewStringDatum("x")},
 		},
