@@ -762,11 +762,17 @@ impl SortPartition {
                 req.append_row(chunk.get_row(self.disk_row));
                 self.disk_row += 1;
             } else {
-                let Some(row) = self.rows.get(self.cursor) else {
+                // The rows of one output chunk go in column by column.
+                let unread = &self.rows[self.cursor..];
+                let rows: Vec<_> = unread[..unread.len().min(limit - req.num_rows())]
+                    .iter()
+                    .map(|row| row.of(&self.chunks))
+                    .collect();
+                if rows.is_empty() {
                     break;
-                };
-                req.append_row(row.of(&self.chunks));
-                self.cursor += 1;
+                }
+                req.append_rows(&rows);
+                self.cursor += rows.len();
             }
         }
         Ok(())
