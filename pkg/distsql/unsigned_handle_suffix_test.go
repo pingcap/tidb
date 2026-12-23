@@ -185,6 +185,48 @@ func TestUnsignedIntHandleSuffixKVRanges(t *testing.T) {
 			}},
 			expected: allHandles,
 		},
+		{
+			// NOT IN produces (NULL, 7): excluding the NULL sentinel must keep handle 0.
+			name: "exclusive NULL lower bound keeps zero",
+			ranges: []*ranger.Range{{
+				LowVal:      []types.Datum{types.NewIntDatum(5), {}},
+				HighVal:     []types.Datum{types.NewIntDatum(5), types.NewUintDatum(7)},
+				LowExclude:  true,
+				HighExclude: true,
+				Collators:   collate.GetBinaryCollatorSlice(2),
+			}},
+			expected: []uint64{0},
+		},
+		{
+			name: "exclusive MinNotNull lower bound keeps zero",
+			ranges: []*ranger.Range{{
+				LowVal:     []types.Datum{types.NewIntDatum(5), types.MinNotNullDatum()},
+				HighVal:    []types.Datum{types.NewIntDatum(5), types.NewUintDatum(7)},
+				LowExclude: true,
+				Collators:  collate.GetBinaryCollatorSlice(2),
+			}},
+			expected: []uint64{0, 7},
+		},
+		{
+			name: "exclusive zero lower bound skips zero",
+			ranges: []*ranger.Range{{
+				LowVal:     []types.Datum{types.NewIntDatum(5), types.NewUintDatum(0)},
+				HighVal:    []types.Datum{types.NewIntDatum(5), types.NewUintDatum(7)},
+				LowExclude: true,
+				Collators:  collate.GetBinaryCollatorSlice(2),
+			}},
+			expected: []uint64{7},
+		},
+		{
+			name: "exclusive MaxValue upper bound keeps the largest handle",
+			ranges: []*ranger.Range{{
+				LowVal:      []types.Datum{types.NewIntDatum(5), types.NewUintDatum(math.MaxInt64 + 3)},
+				HighVal:     []types.Datum{types.NewIntDatum(5), types.MaxValueDatum()},
+				HighExclude: true,
+				Collators:   collate.GetBinaryCollatorSlice(2),
+			}},
+			expected: []uint64{math.MaxInt64 + 3, math.MaxUint64},
+		},
 	}
 
 	for _, c := range cases {

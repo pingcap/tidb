@@ -682,22 +682,29 @@ func unsignedHandleBounds(ran *ranger.Range, handleDim int) (low, high uint64, o
 	low, high = 0, math.MaxUint64
 	if handleDim < len(ran.LowVal) {
 		val := ran.LowVal[handleDim]
+		// valueBound reports whether low is an actual handle value, so that an exclusive
+		// bound steps past it. A sentinel or negative bound lies below the whole domain,
+		// so excluding it still starts at 0.
+		valueBound := true
 		switch val.Kind() {
 		case types.KindUint64:
 			low = val.GetUint64()
 		case types.KindInt64:
 			// Not produced by ranger for an unsigned column, but a negative bound can
 			// only mean "from the start of the domain".
-			if v := val.GetInt64(); v > 0 {
+			if v := val.GetInt64(); v >= 0 {
 				low = uint64(v)
+			} else {
+				valueBound = false
 			}
 		case types.KindMaxValue:
 			low = math.MaxUint64
 		default:
 			// NULL and MinNotNull both start at the beginning of the domain: the handle
 			// column is NOT NULL.
+			valueBound = false
 		}
-		if ran.LowExclude && handleDim == len(ran.LowVal)-1 {
+		if valueBound && ran.LowExclude && handleDim == len(ran.LowVal)-1 {
 			if low == math.MaxUint64 {
 				return 0, 0, false
 			}
@@ -706,6 +713,7 @@ func unsignedHandleBounds(ran *ranger.Range, handleDim int) (low, high uint64, o
 	}
 	if handleDim < len(ran.HighVal) {
 		val := ran.HighVal[handleDim]
+		highSentinel := false
 		switch val.Kind() {
 		case types.KindUint64:
 			high = val.GetUint64()
@@ -717,12 +725,15 @@ func unsignedHandleBounds(ran *ranger.Range, handleDim int) (low, high uint64, o
 			}
 			high = uint64(v)
 		case types.KindMaxValue:
+			// +inf lies above the whole domain, so excluding it still reaches the
+			// largest handle.
 			high = math.MaxUint64
+			highSentinel = true
 		default:
 			// A NULL or MinNotNull upper bound selects nothing on a NOT NULL column.
 			return 0, 0, false
 		}
-		if ran.HighExclude && handleDim == len(ran.HighVal)-1 {
+		if !highSentinel && ran.HighExclude && handleDim == len(ran.HighVal)-1 {
 			if high == 0 {
 				return 0, 0, false
 			}
@@ -913,12 +924,6 @@ func IndexRangesToKVRangesForTables(dctx *distsqlctx.DistSQLContext, tids []int6
 	return indexRangesToKVRangesForTablesWithInterruptSignal(dctx, tids, idxID, ranges, nil, nil, handleDim)
 }
 
-// IndexRangesToKVRangesForTablesWithInterruptSignal converts indexes ranges to "KeyRange".
-// The process can be interrupted by set `interruptSignal` to true.
-func indexRangesToKVRangesForTablesWithInterruptSignal(dctx *distsqlctx.DistSQLContext, tids []int64, idxID int64, ranges []*ranger.Range, memTracker *memory.Tracker, interruptSignal *atomic.Value, handleDim int) (*kv.KeyRanges, error) {
-	return indexRangesToKVWithoutSplit(dctx, tids, idxID, ranges, memTracker, interruptSignal, handleDim)
-}
-
 // CommonHandleRangesToKVRanges converts common handle ranges to "KeyRange".
 func CommonHandleRangesToKVRanges(dctx *distsqlctx.DistSQLContext, tids []int64, ranges []*ranger.Range) (*kv.KeyRanges, error) {
 	rans := make([]*ranger.Range, 0, len(ranges))
@@ -973,7 +978,11 @@ func VerifyTxnScope(txnScope string, physicalTableID int64, is infoschema.MetaOn
 	return true
 }
 
-func indexRangesToKVWithoutSplit(dctx *distsqlctx.DistSQLContext, tids []int64, idxID int64, ranges []*ranger.Range, memTracker *memory.Tracker, interruptSignal *atomic.Value, handleDim int) (*kv.KeyRanges, error) {
+// indexRangesToKVRangesForTablesWithInterruptSignal converts index ranges to "KeyRange"
+// for each of tids. Ranges over an appended unsigned handle (handleDim) are first
+// rewritten to the physical handle encoding, which may split a range at math.MaxInt64.
+// The process can be interrupted by setting `interruptSignal` to true.
+func indexRangesToKVRangesForTablesWithInterruptSignal(dctx *distsqlctx.DistSQLContext, tids []int64, idxID int64, ranges []*ranger.Range, memTracker *memory.Tracker, interruptSignal *atomic.Value, handleDim int) (*kv.KeyRanges, error) {
 	ranges, wrappedHandle := rewriteUnsignedIntHandleSuffix(ranges, handleDim)
 	krs := make([][]kv.KeyRange, len(tids))
 	for i := range krs {

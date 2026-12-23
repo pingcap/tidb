@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package rule
+package index
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -23,6 +24,18 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/stretchr/testify/require"
 )
+
+// explainHas reports whether any column of the EXPLAIN rows contains substr.
+func explainHas(rows [][]any, substr string) bool {
+	for _, row := range rows {
+		for _, col := range row {
+			if s, ok := col.(string); ok && strings.Contains(s, substr) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // createUnsignedHandleTable creates a table whose clustered primary key is an unsigned
 // integer handle, plus rows on both sides of the math.MaxInt64 boundary. The physical key
@@ -94,6 +107,17 @@ func TestUnsignedIntHandleIndexRanges(t *testing.T) {
 
 	// The maximum handle value is reachable.
 	tk.MustQuery("select b from t_uh use index(ia) where a = 5 and id = 18446744073709551615").Check(testkit.Rows("8"))
+
+	// NOT IN starts its first interval at an exclusive NULL lower bound, which must still
+	// include the smallest handle, 0.
+	tk.MustExec("insert into t_uh values (0, 5, 10)")
+	rows = tk.MustQuery("explain format = 'plan_tree' select b from t_uh use index(ia) where a = 5 and id not in (7, 11)").Rows()
+	require.True(t, explainHas(rows, "range:(5 NULL,5 7), (5 7,5 11), (5 11,5 +inf]"),
+		"expected the NOT IN predicate to become handle ranges, got %v", rows)
+	tk.MustQuery("select b from t_uh use index(ia) where a = 5 and id not in (7, 11) order by b").
+		Check(testkit.Rows("3", "4", "5", "6", "7", "8", "10"))
+	tk.MustQuery("select b from t_uh use index(ia) where a = 5 and id < 7 order by b").Check(testkit.Rows("10"))
+	tk.MustExec("delete from t_uh where id = 0")
 
 	// Nothing outside the predicate leaks in when several index prefixes are scanned.
 	tk.MustQuery("select b from t_uh use index(ia) where a in (5, 6) and id > 25 order by b").
