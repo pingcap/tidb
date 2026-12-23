@@ -115,6 +115,14 @@ pub struct StatementPhases {
 }
 
 impl StatementPhases {
+    /// Starts the next statement's phases in this one's place, keeping the
+    /// room its table list took (Go resets its cached `StmtCtx`).
+    pub fn reset(&mut self, parse: Duration) {
+        let mut tables = std::mem::take(&mut self.tables);
+        tables.clear();
+        *self = Self { parse, parse_before_start: parse, tables, ..Self::default() };
+    }
+
     /// Go `SetSlowLogItems` / `SummaryStmt`: `ExecRetryTime = TimeTotal -
     /// DurationParse - DurationCompile - time.Since(retryStartTime)`, the
     /// time the failed attempts took; zero without a retry.

@@ -1101,7 +1101,7 @@ impl<S: PdClient> TikvTxn<S> {
     pub fn lock_keys_in_statement(
         &mut self,
         lock_ctx: &mut tidb_kv::LockCtx,
-        keys: &[Vec<u8>],
+        keys: &[impl AsRef<[u8]>],
         call: &tidb_gocontext::Context,
     ) -> Result<tidb_kv::transaction::AcquiredLocks, Box<dyn std::error::Error + Send + Sync>> {
         self.calls.set(call);
@@ -1113,16 +1113,11 @@ impl<S: PdClient> TikvTxn<S> {
         let result = self.lock_keys(lock_ctx, keys);
         self.max_conflict_ts = self.max_conflict_ts.max(lock_ctx.max_locked_with_conflict_ts);
         result?;
-        let mut values = std::collections::BTreeMap::new();
-        if lock_ctx.return_values {
-            for key in keys {
-                if let Some(value) = lock_ctx.returned_value(key) {
-                    if !value.already_locked && value.locked_with_conflict_ts == 0 {
-                        values.insert(key.clone(), value.exists.then(|| value.value.clone()));
-                    }
-                }
-            }
-        }
+        let values = if lock_ctx.return_values {
+            lock_ctx.take_values_not_locked().collect()
+        } else {
+            std::collections::BTreeMap::new()
+        };
         Ok(tidb_kv::transaction::AcquiredLocks {
             for_update_ts: lock_ctx.for_update_ts,
             values,
@@ -1135,12 +1130,15 @@ impl<S: PdClient> TikvTxn<S> {
     pub fn lock_keys(
         &mut self,
         lock_ctx: &mut tidb_kv::LockCtx,
-        keys: &[Vec<u8>],
+        keys: &[impl AsRef<[u8]>],
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // client-go's `LockKeys` runs on the statement's goroutine: without
         // a trace span to carry into the client, the lock chain runs
         // synchronously and parks the goroutine on its sends.
-        let result = self.run(|transaction| transaction.lock_keys_with_context_blocking(lock_ctx, keys.to_vec()));
+        // The lock's one copy of its keys: the request owns them.
+        let result = self.run(|transaction| {
+            transaction.lock_keys_with_context_blocking(lock_ctx, keys.iter().map(|key| key.as_ref().to_vec()))
+        });
         result.map_err(|error| self.extract_key_err(crate::TikvTransactionError::Client(error)))?;
         generate_write_conflict_for_locked_with_conflict(self.start_ts, lock_ctx, keys)
     }
@@ -1161,7 +1159,7 @@ impl<S: PdClient> TikvTxn<S> {
 fn generate_write_conflict_for_locked_with_conflict(
     start_ts: u64,
     lock_ctx: &tidb_kv::LockCtx,
-    keys: &[Vec<u8>],
+    keys: &[impl AsRef<[u8]>],
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let max = lock_ctx.max_locked_with_conflict_ts;
     if max == 0 {
@@ -1172,10 +1170,10 @@ fn generate_write_conflict_for_locked_with_conflict(
         .iter()
         .find(|key| {
             lock_ctx
-                .returned_value(key)
+                .returned_value(key.as_ref())
                 .is_some_and(|value| value.locked_with_conflict_ts >= max)
         })
-        .map_or_else(|| ("<unknown>".to_owned(), String::new()), |key| crate::txn_error::pretty_write_key(key));
+        .map_or_else(|| ("<unknown>".to_owned(), String::new()), |key| crate::txn_error::pretty_write_key(key.as_ref()));
     // TODO in Go too: the primary is not exported here.
     Err(Box::new(tidb_kv::ERR_WRITE_CONFLICT.fast_gen_by_args(&[
         start_ts.into(),

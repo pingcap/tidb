@@ -550,7 +550,7 @@ pub trait OpenClusterTransaction: Send {
     fn lock_keys(
         &self,
         _lock_ctx: &mut tidb_kv::LockCtx,
-        _keys: Vec<Vec<u8>>,
+        _keys: &[tidb_kv::Key],
         _duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
     ) -> Result<LockKeysOutcome, String> {
         Err("only a pessimistic transaction locks statement keys".to_owned())
@@ -1370,7 +1370,7 @@ where
     fn lock_keys(
         &self,
         lock_ctx: &mut tidb_kv::LockCtx,
-        keys: Vec<Vec<u8>>,
+        keys: &[tidb_kv::Key],
         duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
     ) -> Result<LockKeysOutcome, String> {
         SessionTransaction::lock_keys(self, lock_ctx, keys, duplicate_hints).map_err(|error| error.to_string())

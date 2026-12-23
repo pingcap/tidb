@@ -612,7 +612,7 @@ impl OpenClusterTransaction for LazyClusterTransaction {
     fn lock_keys(
         &self,
         lock_ctx: &mut tidb_kv::LockCtx,
-        keys: Vec<Vec<u8>>,
+        keys: &[tidb_kv::Key],
         duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
     ) -> Result<LockKeysOutcome, String> {
         // Go `LazyTxn.LockKeysFunc`.

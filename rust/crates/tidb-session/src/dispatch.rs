@@ -1248,13 +1248,6 @@ impl Session {
         Some((walked, scan, kept))
     }
 
-    /// Records one cached point read's table on the transaction's metadata-
-    /// lock map when it runs INSIDE an explicit transaction. The ordinary
-    /// funnel does this from its single preprocess walk; the cached arm skips
-    /// that walk (which is its whole point), and a read under autocommit
-    /// records nothing anyway (`IsAutoCommitTxn && IsReadOnly`). Skipping the
-    /// RECORD here would let a DDL slip past a live transaction's reader.
-
     /// Go `preprocess.go:2243-2270`: as a statement's tables are bound, each
     /// is recorded on the transaction as `table id -> the LATEST domain
     /// schema version` at first use, and the metadata-lock gate blocks a DDL
@@ -1312,11 +1305,6 @@ impl Session {
         Ok(())
     }
 
-    /// [`Self::record_mdl_related_tables`] for a statement whose single table
-    /// name the cached plan already carries. A cached point read is a
-    /// SELECT: under autocommit it records nothing (the read-only rule
-    /// above), and inside an explicit transaction it records exactly that
-    /// one table.
     /// Go `GetPlanFromPlanCache` step 3 for a prepared statement run inside a
     /// transaction: each of its tables passes
     /// `tryLockMDLAndUpdateSchemaIfNecessary` before the cached plan is looked
@@ -1358,6 +1346,12 @@ impl Session {
         Ok(())
     }
 
+    /// [`Self::record_mdl_related_tables`] for a statement whose table names
+    /// the cached plan already carries, which skips the ordinary funnel's
+    /// preprocess walk: under autocommit it records nothing (the read-only
+    /// rule above); inside an explicit transaction it records those names,
+    /// or a DDL would slip past the transaction's reader.
+    ///
     /// Returns whether a table changed since the transaction began was
     /// swapped in: Go's `GetPlanFromPlanCache` step 3 then finds the cached
     /// plan's `RelateVersion` stale (`schemaNotMatch`) and replans.

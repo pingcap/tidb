@@ -120,15 +120,11 @@ impl StatementLocker {
         // Go `doLockKeys`: "Skip the temporary table keys."
         let keys = tidb_tblctx::temporary_table::filter_temporary_table_keys(
             self.ctx.txn_temporary_tables(),
-            keys.iter().collect::<Vec<_>>(),
+            keys.iter().map(|key| tidb_kv::Key::from_bytes(key.clone())).collect::<Vec<_>>(),
         );
         if keys.is_empty() {
             return Ok(());
         }
-        let keys: Vec<tidb_kv::Key> = keys
-            .into_iter()
-            .map(|key| tidb_kv::Key::from_bytes(key.clone()))
-            .collect();
         if let Some(state) = &self.lock_state {
             state.set(true);
         }

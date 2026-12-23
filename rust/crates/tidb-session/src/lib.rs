@@ -2037,14 +2037,14 @@ impl Session {
     #[must_use]
     pub fn table_delta_savepoint(
         &self,
-    ) -> tidb_variable::table_delta::TableDeltas {
+    ) -> tidb_variable::table_delta::TableDeltaSavepoint {
         self.transaction_table_delta.snapshot()
     }
 
     /// Restores Go's table-delta part of one transaction savepoint.
     pub fn restore_table_delta_savepoint(
         &self,
-        savepoint: tidb_variable::table_delta::TableDeltas,
+        savepoint: tidb_variable::table_delta::TableDeltaSavepoint,
     ) {
         self.transaction_table_delta.restore(savepoint);
     }
@@ -4405,14 +4405,33 @@ impl Session {
     pub(crate) fn pipelined_dml_decision(&self) -> Arc<dyn tidb_sessionctx::SessionTxnFuture> {
         let decision = PipelinedDmlDecision::from_session(self);
         let mut cached = self.statement_handles.pipelined_dml_decision.borrow_mut();
-        // The facts rarely change between statements: the previous decision
-        // serves when they are the same.
+        // Go decides over the session itself: the previous statement's
+        // decision is written over in place once nothing else holds it.
+        if let Some(kept) = cached.as_mut() {
+            if let Some(slot) = Arc::get_mut(kept) {
+                *slot = decision;
+                return Arc::clone(kept) as Arc<dyn tidb_sessionctx::SessionTxnFuture>;
+            }
+        }
         if let Some(kept) = cached.as_ref().filter(|kept| kept.same_facts(&decision)) {
             return Arc::clone(kept) as Arc<dyn tidb_sessionctx::SessionTxnFuture>;
         }
         let decision = Arc::new(decision);
         *cached = Some(Arc::clone(&decision));
         decision
+    }
+}
+
+impl StatementHandles {
+    /// The kept decision lets go of the ended statement's phases: even a weak
+    /// reference keeps the next statement from resetting them in place.
+    pub(crate) fn release_decision_phases(&mut self) {
+        let slot = self.pipelined_dml_decision.get_mut();
+        match slot.as_mut().map(Arc::get_mut) {
+            Some(Some(decision)) => decision.phases = None,
+            Some(None) => *slot = None,
+            None => {}
+        }
     }
 }
 

@@ -629,7 +629,7 @@ pub struct AllocatorRuntimeStats {
     /// Go `*txnsnapshot.SnapshotRuntimeStats`.
     snapshot: Arc<tikv_client::SnapshotRuntimeStats>,
     /// Go `*execdetails.RuntimeStatsWithCommit`, created by the first commit.
-    commit: tidb_goruntime::sync::Mutex<Option<tidb_execdetails::runtime_stats::RuntimeStatsWithCommit>>,
+    commit: tidb_goruntime::sync::Mutex<Option<Box<tidb_execdetails::runtime_stats::RuntimeStatsWithCommit>>>,
     alloc_count: std::sync::atomic::AtomicUsize,
     rebase_count: std::sync::atomic::AtomicUsize,
 }
@@ -683,7 +683,7 @@ impl AllocatorRuntimeStats {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match mine.as_mut() {
-                Some(mine) => mine.merge(&theirs),
+                Some(mine) => mine.merge(&*theirs),
                 None => *mine = Some(theirs),
             }
         }

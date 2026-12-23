@@ -5752,7 +5752,7 @@ pub(crate) fn prepare_execution_plan(
     ctx.drain_fold_warnings();
     record_tiflash_contained(plan, ctx);
     prepare_execution_plan_node(plan, catalog, ctx, true)?;
-    if ctx.mem_table_retrieval().has_pending() {
+    if crate::mem_table_retrieval::has_pending_retrieval(ctx) {
         return Err(DriverError::MemTableRetrievalNeeded);
     }
     Ok(())
@@ -8644,10 +8644,8 @@ pub(crate) fn execute_dml_source_writing(
     ) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
     let root = build_prepared_dml_source(physical, catalog, ctx)?;
-    let field_types = root.ret_field_types().to_vec();
     super::visit_executor_rows_writing(
         root,
-        &field_types,
         ctx,
         &ctx.statement_memory(),
         dml,

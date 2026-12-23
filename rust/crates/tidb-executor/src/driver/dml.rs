@@ -3193,7 +3193,6 @@ fn run_update_with_physical(
     let physical = physical_source
         .ok_or_else(|| DriverError::unsupported("UPDATE has no retained physical child"))?;
     let mut matched = 0u64;
-    let mut rewrites = Vec::new();
     let fk = std::cell::RefCell::new(crate::foreign_key::WithForeignKeyTrigger::build(
         fk_triggers,
         catalog,
@@ -3219,69 +3218,8 @@ fn run_update_with_physical(
     // next, and asks its source for the next chunk only afterwards: row 1's
     // write error or `HandleBadNull` warning comes before row 2's cast
     // warning, and the source's `SelectLockExec` locks after the last chunk's
-    // writes. Assignments that read the catalog (a correlated subquery)
-    // instead see the whole statement snapshot first.
-    if writes_stored_columns {
-        let mut row_index = 0usize;
-        stream_physical_write_rows(
-            physical,
-            catalog,
-            &database,
-            &name,
-            ctx,
-            dml,
-            None,
-            |catalog, row, _, physical_row| {
-                let handle = extra_handle_value(&row.id);
-                let mut new_row = UpdateRowEvaluator {
-                    field_types: &field_types,
-                    stored_meta: &stored_meta,
-                    visible_offsets: &visible_offsets,
-                    set_exprs: &set_exprs,
-                    ctx,
-                    on_update_now: &on_update_now,
-                    stored_handle_slot,
-                }
-                .compute(&row.stored, handle, Some(physical_row), &mut matched)?;
-                collect_stats.before_write();
-                let outcome = records.write(
-                    catalog,
-                    &database,
-                    &name,
-                    &row.id,
-                    &row.stored,
-                    &mut new_row,
-                    partition_ids.as_deref(),
-                    update.ignore,
-                    GeneratedWrite::Update { row_index },
-                    &assigned_offsets,
-                    ctx,
-                )?;
-                row_index += 1;
-                record_updated_row_key(&mut updated_row_keys, &row.id, outcome, dml)
-            },
-        )?;
-        drop(records);
-        // Go `UpdateExec.Close`: the first matched rows of the target table.
-        record_write_cpu_work_in(dml, catalog, &database, &name, matched);
-        return Ok(UpdateWritten {
-            matched,
-            fk: fk.into_inner(),
-        });
-    }
-    let PhysicalWriteRows {
-        rows,
-        field_types: physical_field_types,
-    } = execute_physical_write_rows(
-        physical,
-        catalog,
-        &database,
-        &name,
-        ctx,
-        dml,
-        None,
-    )?;
-    let row_evaluator = UpdateRowEvaluator {
+    // writes.
+    let evaluator = UpdateRowEvaluator {
         field_types: &field_types,
         stored_meta: &stored_meta,
         visible_offsets: &visible_offsets,
@@ -3290,40 +3228,44 @@ fn run_update_with_physical(
         on_update_now: &on_update_now,
         stored_handle_slot,
     };
-    for row in rows {
-        let handle = extra_handle_value(&row.id);
-        let physical_chunk = row_chunk(&row.output, &physical_field_types)?;
-        let new_row = row_evaluator.compute(
-            &row.stored,
-            handle,
-            Some(physical_chunk.get_row(0)),
-            &mut matched,
-        )?;
-        rewrites.push((row.id, row.stored, new_row));
-    }
+    let mut row_index = 0usize;
+    stream_physical_write_rows(
+        physical,
+        catalog,
+        &database,
+        &name,
+        ctx,
+        dml,
+        None,
+        |catalog, row, physical_row| {
+            let handle = extra_handle_value(&row.id);
+            let mut new_row = evaluator.compute(&row.stored, handle, physical_row, &mut matched)?;
+            if !writes_stored_columns {
+                return Ok(());
+            }
+            collect_stats.before_write();
+            let outcome = records.write(
+                catalog,
+                &database,
+                &name,
+                &row.id,
+                &row.stored,
+                &mut new_row,
+                partition_ids.as_deref(),
+                update.ignore,
+                GeneratedWrite::Update { row_index },
+                &assigned_offsets,
+                ctx,
+            )?;
+            row_index += 1;
+            record_updated_row_key(&mut updated_row_keys, &row.id, outcome, dml)
+        },
+    )?;
+    drop(records);
     if !writes_stored_columns {
         // Go assignFlag excludes the extra handle from each writable table range.
         matched = 0;
-        rewrites.clear();
     }
-    for (row_index, (id, old_row, mut new_row)) in rewrites.into_iter().enumerate() {
-        collect_stats.before_write();
-        let outcome = records.write(
-            catalog,
-            &database,
-            &name,
-            &id,
-            &old_row,
-            &mut new_row,
-            partition_ids.as_deref(),
-            update.ignore,
-            GeneratedWrite::Update { row_index },
-            &assigned_offsets,
-            ctx,
-        )?;
-        record_updated_row_key(&mut updated_row_keys, &id, outcome, dml)?;
-    }
-    drop(records);
     // Go `UpdateExec.Close`: the first matched rows of the target table.
     record_write_cpu_work_in(dml, catalog, &database, &name, matched);
     Ok(UpdateWritten {
@@ -3466,7 +3408,7 @@ impl UpdateRowEvaluator<'_> {
         &self,
         row: &[Datum],
         handle: Option<i64>,
-        physical_row: Option<tidb_chunk::row::Row<'_>>,
+        physical_row: tidb_chunk::row::Row<'_>,
         matched: &mut u64,
     ) -> Result<Vec<Datum>, DriverError> {
         // The visible row the implicit clock evaluates over, built only when
@@ -3496,14 +3438,7 @@ impl UpdateRowEvaluator<'_> {
         let mut new_row = row.to_vec();
         for (offset, expr) in self.set_exprs {
             let value = expr
-                .eval(
-                    self.ctx,
-                    physical_row.ok_or_else(|| {
-                        DriverError::unsupported(
-                            "a planned UPDATE expression has no physical input row",
-                        )
-                    })?,
-                )
+                .eval(self.ctx, physical_row)
                 .map_err(|error| DriverError::Exec(ExecError::Eval(error)))?;
             // ExtraHandleID has no column metadata in Go composeNewRow:
             // evaluate it, but neither cast it nor put it in the writable row.
@@ -3762,7 +3697,7 @@ fn run_delete_with_physical(
         ctx,
         dml,
         delete_col_pos,
-        |catalog, row, _, _| {
+        |catalog, row, _| {
             processed_rows += 1;
             // Go `DeleteExec.removeRow`'s `AddAffectedRows(1)`.
             if records.write(
@@ -3798,12 +3733,6 @@ fn run_delete_with_physical(
 struct PhysicalWriteRow {
     id: TableHandle,
     stored: Vec<Datum>,
-    output: Vec<Datum>,
-}
-
-struct PhysicalWriteRows {
-    rows: Vec<PhysicalWriteRow>,
-    field_types: Vec<FieldType>,
 }
 
 /// How a row of a single-table write's source becomes the record the write
@@ -3812,7 +3741,6 @@ struct PhysicalWriteRows {
 /// It owns what it needs of the table, so a write can apply each row to the
 /// catalog while the source executor is still delivering the next ones.
 struct PhysicalWriteShape {
-    field_types: Vec<FieldType>,
     table: Arc<tidb_table::tables::TableCommon>,
     stored_width: usize,
     expected_width: usize,
@@ -3831,17 +3759,11 @@ impl PhysicalWriteShape {
         name: &str,
         pruning: Option<&tidb_planner_core_operator_physicalop::DeleteColPos>,
     ) -> Result<Self, DriverError> {
-        let field_types = physical
+        let read_width = physical
             .schema()
             .ok_or_else(|| DriverError::unsupported("a physical write child has no schema"))?
             .columns
-            .iter()
-            .map(|column| {
-                column.ret_type.as_deref().cloned().ok_or_else(|| {
-                    DriverError::unsupported("a physical write child has an untyped column")
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            .len();
         let table = catalog.get_in(database, name).ok_or_else(|| {
             DriverError::from(
                 tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
@@ -3859,12 +3781,11 @@ impl PhysicalWriteShape {
         // A pruned DELETE read carries only the kept columns (see
         // [`DeletePruning`]); a plan cached before the decision changed carries
         // them all, which the row width tells apart.
-        let pruning = pruning.filter(|pruning| field_types.len() == pruning.width());
+        let pruning = pruning.filter(|pruning| read_width == pruning.width());
         let expected_width =
             pruning.map_or(stored_width + usize::from(has_extra_handle), |p| p.width());
         let extra_position = pruning.map_or(stored_width, |p| p.kept.len());
         Ok(Self {
-            field_types,
             table: table.clone(),
             stored_width,
             expected_width,
@@ -3884,7 +3805,7 @@ impl PhysicalWriteShape {
         }
     }
 
-    fn row(&self, row: Vec<Datum>, ctx: &crate::StmtContext) -> Result<PhysicalWriteRow, DriverError> {
+    fn row(&self, mut row: Vec<Datum>, ctx: &crate::StmtContext) -> Result<PhysicalWriteRow, DriverError> {
         let table = &self.table;
         if row.len() < self.expected_width {
             return Err(DriverError::unsupported(format!(
@@ -3932,11 +3853,14 @@ impl PhysicalWriteShape {
         // A pruned column is NULL here: removing a record reads only the
         // handle's and the indexes' columns.
         let stored = match &self.kept {
-            None => row[..self.stored_width].to_vec(),
+            None => {
+                row.truncate(self.stored_width);
+                row
+            }
             Some(kept) => {
                 let mut stored = vec![Datum::Null; self.stored_width];
-                for (position, offset) in kept.iter().enumerate() {
-                    stored[*offset] = row[position].clone();
+                for (offset, value) in kept.iter().zip(row) {
+                    stored[*offset] = value;
                 }
                 stored
             }
@@ -3944,45 +3868,14 @@ impl PhysicalWriteShape {
         Ok(PhysicalWriteRow {
             id,
             stored,
-            output: row,
         })
     }
-}
-
-/// The rows a single-table write changes, all read before the first write.
-/// Only an assignment that reads the catalog needs this; every other write
-/// applies each row as the source delivers it ([`stream_physical_write_rows`]).
-fn execute_physical_write_rows(
-    physical: &tidb_planner_core_operator_physicalop::PhysicalPlan,
-    catalog: &mut SessionExtendedInfoSchema,
-    database: &str,
-    name: &str,
-    ctx: &crate::StmtContext,
-    dml: &super::physical_builder::DmlExec,
-    pruning: Option<&tidb_planner_core_operator_physicalop::DeleteColPos>,
-) -> Result<PhysicalWriteRows, DriverError> {
-    let mut rows = Vec::new();
-    let field_types = stream_physical_write_rows(
-        physical,
-        catalog,
-        database,
-        name,
-        ctx,
-        dml,
-        pruning,
-        |_, row, _, _| {
-            rows.push(row);
-            Ok(())
-        },
-    )?;
-    Ok(PhysicalWriteRows { rows, field_types })
 }
 
 /// Go `UpdateExec.updateRows` / `DeleteExec.deleteSingleTableByChunk`'s
 /// loop: `apply` writes each row the source delivers before the source is
 /// asked for the next chunk, so what the source does when it is drained (a
-/// `SelectLockExec`'s lock) comes after the last chunk's writes. Returns the
-/// source's column types. `dml` is the write executor the loop runs as.
+/// `SelectLockExec`'s lock) comes after the last chunk's writes. `dml` is the write executor the loop runs as.
 /// Go `recordWriteCPUWork(e.writeStats, tbl, rows)` for the table the
 /// catalog names `database`.`name`.
 pub(crate) fn record_write_cpu_work_in(
@@ -4008,10 +3901,9 @@ fn stream_physical_write_rows(
     mut apply: impl FnMut(
         &mut SessionExtendedInfoSchema,
         PhysicalWriteRow,
-        &[FieldType],
         tidb_chunk::row::Row<'_>,
     ) -> Result<(), DriverError>,
-) -> Result<Vec<FieldType>, DriverError> {
+) -> Result<(), DriverError> {
     let shape = PhysicalWriteShape::new(physical, catalog, database, name, pruning)?;
     super::physical_builder::execute_dml_source_writing(
         physical,
@@ -4020,10 +3912,9 @@ fn stream_physical_write_rows(
         dml,
         |catalog, row, chunk_row| {
             let row = shape.row(row, ctx)?;
-            apply(catalog, row, &shape.field_types, chunk_row)
+            apply(catalog, row, chunk_row)
         },
-    )?;
-    Ok(shape.field_types)
+    )
 }
 
 /// A one-row chunk holding `row`, so an expression can be evaluated over it.

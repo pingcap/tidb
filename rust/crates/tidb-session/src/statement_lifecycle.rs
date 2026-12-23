@@ -962,7 +962,7 @@ impl tidb_executor::adapter::PessimisticDmlSession for StatementLifecycle<'_> {
     fn lock_txn_keys(
         &self,
         lock_ctx: &mut tidb_kv::LockCtx,
-        keys: Vec<Vec<u8>>,
+        keys: &[tidb_kv::Key],
         duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
     ) -> Option<Result<LockKeysOutcome, String>> {
         Some(self.txn.current()?.lock_keys(lock_ctx, keys, duplicate_hints))

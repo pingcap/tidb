@@ -190,7 +190,7 @@ fn acquire_statement_locks<S: StoreClient>(
     transaction: &mut TikvTxn<S>,
     lock_cache: &tidb_kv::pessimistic_lock_cache::PessimisticLockCache,
     lock_ctx: &mut tidb_kv::LockCtx,
-    keys: &[Vec<u8>],
+    keys: &[Key],
     duplicate_hints: &TableInfoCache,
     call: &tidb_gocontext::Context,
 ) -> LockKeysOutcome {
@@ -720,7 +720,7 @@ fn lock_pessimistic<S: StoreClient>(
     fair_locking: bool,
     lock_cache: &tidb_kv::pessimistic_lock_cache::PessimisticLockCache,
     lock_ctx: &mut tidb_kv::LockCtx,
-    keys: &[Vec<u8>],
+    keys: &[Key],
     duplicate_hints: &TableInfoCache,
 ) -> Option<LockKeysOutcome> {
     arm_fair_locking(state, fair_locking);
@@ -1092,7 +1092,7 @@ impl<S: StoreClient> SessionTransaction<S> {
     pub fn lock_keys(
         &self,
         lock_ctx: &mut tidb_kv::LockCtx,
-        keys: Vec<Vec<u8>>,
+        keys: &[Key],
         duplicate_hints: TableInfoCache,
     ) -> Result<LockKeysOutcome, StorageError> {
         let mut state = self
@@ -1104,7 +1104,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             self.shared.fair_locking.load(std::sync::atomic::Ordering::Acquire),
             &self.shared.pessimistic_lock_cache,
             lock_ctx,
-            &keys,
+            keys,
             &duplicate_hints,
         );
         match (outcome, &*state) {
@@ -1858,7 +1858,6 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         if keys.is_empty() {
             return Ok(());
         }
-        let keys: Vec<Vec<u8>> = keys.iter().map(|key| key.as_bytes().to_vec()).collect();
         let mut state = self
             .shared.state
             .lock()
@@ -1872,7 +1871,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
             // As Go's `LockKeys`: no deadline beyond each RPC's own.
             let call = tidb_gocontext::Context::background();
             return transaction
-                .lock_keys_in_statement(lock_ctx, &keys, &call)
+                .lock_keys_in_statement(lock_ctx, keys, &call)
                 .map(|_| ())
                 .map_err(|failure| StorageError::Backend(format!("{failure:?}")));
         }
@@ -1896,7 +1895,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
             self.shared.fair_locking.load(std::sync::atomic::Ordering::Acquire),
             &self.shared.pessimistic_lock_cache,
             lock_ctx,
-            &keys,
+            keys,
             &hints,
         )
         .expect("checked pessimistic above");

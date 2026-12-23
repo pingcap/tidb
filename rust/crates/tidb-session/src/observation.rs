@@ -211,11 +211,10 @@ impl Session {
 
 
 
-    /// The session's observation of the running statement: one object
-    /// for its phase boundaries and its Top SQL registration.
     /// The kept hooks let go of the ended statement's phases, so the session
     /// alone holds them and the next statement resets them in place.
     fn release_statement_hooks_phases(&mut self) {
+        self.statement_handles.release_decision_phases();
         let slot = self.statement_handles.statement_hooks.get_mut();
         match slot.as_mut().map(Arc::get_mut) {
             Some(Some(hooks)) => hooks.phases = None,
@@ -405,14 +404,18 @@ impl Session {
             record_last_query: false,
             crucial: false,
             select_kind_select: false,
-            phases: reset_or_new(
-                spent.as_mut().map(|spent| &mut spent.phases),
-                Mutex::new(StatementPhases {
-                    parse,
-                    parse_before_start: parse,
-                    ..StatementPhases::default()
-                }),
-            ),
+            phases: {
+                let mut phases = spent.map(|spent| spent.phases).unwrap_or_default();
+                match tidb_hack::shared::unique_mut(&mut phases) {
+                    Some(slot) => slot.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).reset(parse),
+                    None => {
+                        let mut fresh = StatementPhases::default();
+                        fresh.reset(parse);
+                        phases = Arc::new(Mutex::new(fresh));
+                    }
+                }
+                phases
+            },
         });
         self.publish_statement_kv_context();
         self.attach_and_register_top_sql_info();

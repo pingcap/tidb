@@ -364,7 +364,7 @@ pub trait PessimisticDmlSession {
     fn lock_txn_keys(
         &self,
         lock_ctx: &mut tidb_kv::LockCtx,
-        keys: Vec<Vec<u8>>,
+        keys: &[tidb_kv::Key],
         duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
     ) -> Option<Result<tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome, String>>;
 
@@ -400,7 +400,7 @@ pub trait PessimisticDmlSession {
         // them in share mode after the exclusive locks, except a key this
         // transaction wrote (`moveWrittenSharedLockKeysToExclusive`).
         let mut shared_keys = Vec::new();
-        if self.foreign_key_check_in_shared_lock() {
+        if !taken.unchanged_shared.is_empty() && self.foreign_key_check_in_shared_lock() {
             let exclusive: std::collections::BTreeSet<Vec<u8>> = keys.iter().cloned().collect();
             for key in taken.unchanged_shared {
                 if exclusive.contains(&key) {
@@ -464,7 +464,10 @@ pub trait PessimisticDmlSession {
         use tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome;
         // Go `tryLockKeys`' `filterTemporaryTableKeys`: a temporary table's
         // rows are never locked in the store.
-        let keys = tidb_tblctx::temporary_table::filter_temporary_table_keys(self.statement_temporary_tables(), keys);
+        let keys = tidb_tblctx::temporary_table::filter_temporary_table_keys(
+            self.statement_temporary_tables(),
+            keys.into_iter().map(tidb_kv::Key::from).collect::<Vec<_>>(),
+        );
         if self.statement_txn_pessimistic().is_none() {
             return Ok(PessimisticStep::Done);
         }
@@ -484,7 +487,7 @@ pub trait PessimisticDmlSession {
         };
         let mut lock_ctx = crate::select_lock::new_lock_ctx(for_update_ts, Some(&kv_context), wait, shared);
         self.publish_lock_waiting(true);
-        let lock_result = self.lock_txn_keys(&mut lock_ctx, keys, duplicate_hints);
+        let lock_result = self.lock_txn_keys(&mut lock_ctx, &keys, duplicate_hints);
         self.publish_lock_waiting(false);
         let outcome = match lock_result {
             None => return Ok(PessimisticStep::Done),

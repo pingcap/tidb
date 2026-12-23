@@ -123,30 +123,30 @@ mod counting {
     thread_local! {
         static TRACING: Cell<bool> = const { Cell::new(false) };
         static IN_TRACE: Cell<bool> = const { Cell::new(false) };
-        static TRACES: std::cell::RefCell<Vec<std::backtrace::Backtrace>> =
+        static TRACES: std::cell::RefCell<Vec<(usize, std::backtrace::Backtrace)>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    /// Runs `f`, capturing one backtrace per allocation this thread makes
-    /// meanwhile (the allocations the capture itself makes are not traced).
-    pub fn trace_sites(f: impl FnOnce()) -> Vec<std::backtrace::Backtrace> {
+    /// Runs `f`, capturing the size and backtrace of each allocation this
+    /// thread makes meanwhile (the allocations the capture itself makes are not traced).
+    pub fn trace_sites(f: impl FnOnce()) -> Vec<(usize, std::backtrace::Backtrace)> {
         TRACING.with(|t| t.set(true));
         f();
         TRACING.with(|t| t.set(false));
         TRACES.with(|t| std::mem::take(&mut *t.borrow_mut()))
     }
 
-    fn trace() {
+    fn trace(bytes: usize) {
         if TRACING.try_with(Cell::get).unwrap_or(false) && !IN_TRACE.try_with(Cell::get).unwrap_or(true) {
             IN_TRACE.with(|t| t.set(true));
             let bt = std::backtrace::Backtrace::force_capture();
-            let _ = TRACES.try_with(|t| t.borrow_mut().push(bt));
+            let _ = TRACES.try_with(|t| t.borrow_mut().push((bytes, bt)));
             IN_TRACE.with(|t| t.set(false));
         }
     }
 
     fn count(bytes: usize) {
-        trace();
+        trace(bytes);
         // `try_with`: a thread's last frees and allocations can run after
         // its locals are gone.
         let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));

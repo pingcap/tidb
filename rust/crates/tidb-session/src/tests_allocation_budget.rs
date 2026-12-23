@@ -607,8 +607,9 @@ fn allocation_sites_of_a_statement() {
             .any(|part| frame.contains(part))
     };
     let first_party = |frame: &str| frame.contains("tidb_") || frame.contains("tikv_client");
-    let mut by_site: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for trace in &traces {
+    let mut by_site: std::collections::HashMap<String, std::collections::BTreeMap<usize, usize>> =
+        std::collections::HashMap::new();
+    for (bytes, trace) in &traces {
         let text = trace.to_string();
         let frames: Vec<&str> = text
             .lines()
@@ -630,15 +631,19 @@ fn allocation_sites_of_a_statement() {
                 .take(3)
                 .copied()
                 .collect();
-            eprintln!("CHAIN {}\n    allocates via {}", chain.join("\n    <- "), below.join(" <- "));
+            eprintln!("CHAIN {}\n    allocates {bytes} bytes via {}", chain.join("\n    <- "), below.join(" <- "));
         }
-        *by_site.entry(site.to_owned()).or_default() += 1;
+        *by_site.entry(site.to_owned()).or_default().entry(*bytes).or_default() += 1;
     }
     let mut sites: Vec<_> = by_site.into_iter().collect();
-    sites.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let total = |sizes: &std::collections::BTreeMap<usize, usize>| sizes.values().sum::<usize>();
+    sites.sort_by(|a, b| total(&b.1).cmp(&total(&a.1)).then_with(|| a.0.cmp(&b.0)));
     eprintln!("{:.1} allocations per statement: {sql}", traces.len() as f64 / RUNS as f64);
-    for (site, count) in sites {
-        eprintln!("{:6.1} {site}", count as f64 / RUNS as f64);
+    // Each site with what it allocates: `count x bytes` of each size.
+    for (site, sizes) in sites {
+        let per_run = |count: usize| count as f64 / RUNS as f64;
+        let each: Vec<_> = sizes.iter().map(|(bytes, count)| format!("{}x{bytes}", per_run(*count))).collect();
+        eprintln!("{:6.1} {site}  [{}]", per_run(total(&sizes)), each.join(" "));
     }
 }
 

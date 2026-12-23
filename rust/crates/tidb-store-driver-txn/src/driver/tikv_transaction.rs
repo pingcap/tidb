@@ -529,8 +529,9 @@ impl<PdC: PdClient> TikvTxn<PdC> {
             context.init_return_values(keys.len());
         }
         context.lock_expired = lock_expired;
-        let raw: Vec<Vec<u8>> = keys.iter().map(|key| key.as_bytes().to_vec()).collect();
-        self.run(|transaction| transaction.lock_keys_with_context_blocking(&mut context, raw.clone()))?;
+        self.run(|transaction| {
+            transaction.lock_keys_with_context_blocking(&mut context, keys.iter().map(|key| key.as_bytes().to_vec()))
+        })?;
         let values = if return_values {
             keys.iter()
                 .map(|key| {

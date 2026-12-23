@@ -87,8 +87,7 @@ impl PointLock {
         only_if_exists: bool,
     ) -> Result<(), ExecError> {
         // Go `doLockKeys`: "Skip the temporary table keys."
-        let keys = tidb_tblctx::temporary_table::filter_temporary_table_keys(&self.temporary_tables, keys.to_vec());
-        let keys = keys.as_slice();
+        let keys = tidb_tblctx::temporary_table::filter_temporary_table_keys(&self.temporary_tables, keys);
         if keys.is_empty() {
             return Ok(());
         }
@@ -104,7 +103,7 @@ impl PointLock {
                     crate::select_lock::new_lock_ctx(for_update_ts, self.kv_context.as_ref(), self.wait, false);
                 lock_ctx.init_return_values(keys.len());
                 lock_ctx.lock_only_if_exists = only_if_exists;
-                store.lock_keys(&mut lock_ctx, keys)
+                store.lock_keys(&mut lock_ctx, &keys)
             })
             .map_err(tidb_table::tables::KvTableError::from);
         if let Some(state) = &self.lock_state {

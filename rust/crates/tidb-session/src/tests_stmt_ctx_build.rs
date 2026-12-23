@@ -620,6 +620,25 @@ fn a_text_statements_kept_brief_plan_holds_no_statement_observation() {
     }
 }
 
+/// Go resets one `StatementContext` per session in place
+/// (`ResetContextOfStmt`): a write's transaction decision, kept for the next
+/// statement, must not hold the ended statement's phases, or every write
+/// allocates its own.
+#[test]
+fn a_prepared_write_resets_the_previous_statements_phases_in_place() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE kept_phases (id INT PRIMARY KEY, c1 INT)").unwrap();
+    session.run("INSERT INTO kept_phases VALUES (1, 1)").unwrap();
+    let prepared = session.prepare_stmt("UPDATE kept_phases SET c1 = c1 + 1 WHERE id = ?").unwrap();
+    session.run("BEGIN PESSIMISTIC").unwrap();
+    for _ in 0..2 {
+        session.execute_prepared_stmt(&prepared, &[tidb_param::PreparedValue::SignedLongLong(1)]).unwrap();
+        let spent = session.statement_handles.spent_observation.as_mut().unwrap();
+        assert!(tidb_hack::shared::unique_mut(&mut spent.phases).is_some());
+    }
+    session.run("COMMIT").unwrap();
+}
+
 /// Go has one `SessionVars` whatever the statement: a write plans its reads
 /// under the session's `tidb_opt_enable_mpp_shared_cte_execution`
 /// (`buildWith`), and a read-shaped context (`EXPLAIN` of a write, DDL)
