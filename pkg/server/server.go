@@ -982,19 +982,37 @@ func (cc *clientConn) logConnectionEvent(ctx context.Context, event string) {
 	if !vardef.EnableConnectionEventLog.Load() {
 		return
 	}
+	connType, tlsState := cc.connTypeAndTLSState()
+	var tlsVersion, cipherSuite string
+	if tlsState != nil {
+		tlsVersion = tlsutil.VersionName(tlsState.Version)
+		cipherSuite = tlsutil.CipherSuiteName(tlsState.CipherSuite)
+	}
 	logutil.Logger(ctx).Info("connection event",
 		zap.String("event", event),
 		zap.Stringer("user", cc.getCtx().GetSessionVars().User),
-		zap.String("remoteAddr", cc.bufReadConn.RemoteAddr().String()))
+		zap.String("remoteAddr", cc.bufReadConn.RemoteAddr().String()),
+		zap.String("connectionType", connType),
+		zap.String("tlsVersion", tlsVersion),
+		zap.String("cipherSuite", cipherSuite))
+}
+
+// connTypeAndTLSState returns the connection type, and the TLS state when the
+// connection uses TLS (nil otherwise).
+func (cc *clientConn) connTypeAndTLSState() (string, *tls.ConnectionState) {
+	if cc.isUnixSocket {
+		return variable.ConnTypeUnixSocket, nil
+	}
+	if tlsState := cc.getTLSState(); tlsState != nil {
+		return variable.ConnTypeTLS, tlsState
+	}
+	return variable.ConnTypeSocket, nil
 }
 
 func (cc *clientConn) connectInfo() *variable.ConnectionInfo {
-	connType := variable.ConnTypeSocket
+	connType, tlsState := cc.connTypeAndTLSState()
 	sslVersion := ""
-	if cc.isUnixSocket {
-		connType = variable.ConnTypeUnixSocket
-	} else if tlsState := cc.getTLSState(); tlsState != nil {
-		connType = variable.ConnTypeTLS
+	if tlsState != nil {
 		sslVersionNum := tlsState.Version
 		switch sslVersionNum {
 		case tls.VersionTLS12:
