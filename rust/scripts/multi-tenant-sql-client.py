@@ -570,14 +570,64 @@ class TenantSQLTests(unittest.TestCase):
             self.assertIn(("RANGE TiDB_GLOBAL", "FOLLOWERS=%d" % (index + 1)),
                           [row[:2] for row in cursor.fetchall()])
 
+    def test_region_tables_are_tenant_local(self):
+        """A tenant sees its own table's region and no region outside its
+        keyspace, with no filter, by store and by the peer's region ID."""
+        columns = "SELECT region_id, start_key, end_key FROM information_schema.tikv_region_status"
+        own = []
+        for index, cursor in enumerate(self.clients):
+            low, high = (bound.upper() for bound in keyspace_range(self.keyspace_id(self.tenants[index])))
+            cursor.execute(columns)
+            rows = cursor.fetchall()
+            self.assertTrue(rows, self.tenants[index])
+            for region, start, end in rows:
+                self.assertTrue(low <= start < end <= high, (self.tenants[index], region, start, end))
+            cursor.execute(columns + " WHERE db_name = %s AND table_name = 't' AND is_index = 0", (self.schema,))
+            self.assertTrue(cursor.fetchall(), "%s finds no region of its own table" % self.tenants[index])
+            cursor.execute("SELECT DISTINCT region_id FROM information_schema.tikv_region_peers")
+            own.append({region for (region,) in cursor.fetchall()})
+            self.assertEqual(own[-1], {region for region, _, _ in rows})
+        # A region both keyspaces have keys in is each one's.
+        for index, cursor in enumerate(self.clients):
+            for region in sorted(own[1 - index] - own[index])[:3]:
+                cursor.execute("SELECT * FROM information_schema.tikv_region_peers WHERE region_id = %s", (region,))
+                self.assertEqual(cursor.fetchall(), (), self.tenants[index])
+
+    def test_hot_regions_are_tenant_local(self):
+        for cursor in self.clients:
+            cursor.execute("SELECT DISTINCT db_name FROM information_schema.tidb_hot_regions")
+            hot = {name for (name,) in cursor.fetchall() if name}
+            cursor.execute("SELECT DISTINCT db_name FROM information_schema.tidb_hot_regions_history "
+                           "WHERE update_time > NOW() - INTERVAL 1 HOUR AND update_time < NOW()")
+            hot |= {name for (name,) in cursor.fetchall() if name}
+            cursor.execute("SELECT schema_name FROM information_schema.schemata")
+            self.assertLessEqual({name.lower() for name in hot}, {name.lower() for (name,) in cursor.fetchall()})
+
+    def test_table_distribution_is_tenant_local(self):
+        """Both tenants distribute a table of the same name at once; each
+        lists and cancels only its own job, and PD keeps the job over the
+        tenant's own key range."""
+        jobs = []
+        for cursor in self.clients:
+            cursor.execute("DISTRIBUTE TABLE t RULE = 'leader-scatter' ENGINE = 'tikv'")
+            jobs.append(cursor.fetchall()[0][0])
+        self.assertNotEqual(jobs[0], jobs[1])
+        for index, cursor in enumerate(self.clients):
+            cursor.execute("SHOW DISTRIBUTION JOBS")
+            rows = cursor.fetchall()
+            listed = {row[0]: row[1:3] for row in rows}
+            self.assertEqual(listed.get(jobs[index]), (self.schema, "t"))
+            self.assertNotIn(jobs[1 - index], listed)
+            with self.assertRaises(pymysql.err.MySQLError):
+                cursor.execute("CANCEL DISTRIBUTION JOB %d" % jobs[1 - index])
+            cursor.execute("SHOW TABLE t DISTRIBUTIONS")
+            self.assertTrue(cursor.fetchall())
+
     def test_pd_objects_without_a_keyspace_are_refused(self):
-        """TiFlash rules and PD's schedulers and affinity groups are keyed by
-        bare table IDs or keyspace-less ranges: refused per tenant."""
+        """TiFlash rules and PD's affinity groups are keyed by bare table IDs:
+        refused per tenant."""
         for cursor in self.clients:
             for sql in ("ALTER TABLE t SET TIFLASH REPLICA 1",
-                        "DISTRIBUTE TABLE t RULE = 'leader-scatter' ENGINE = 'tikv'",
-                        "SHOW DISTRIBUTION JOBS",
-                        "SHOW TABLE t DISTRIBUTIONS",
                         "SHOW AFFINITY"):
                 with self.assertRaises(pymysql.err.MySQLError) as raised:
                     cursor.execute(sql)
