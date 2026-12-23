@@ -1542,7 +1542,7 @@ func buildMaskingExprsForPointGet(
 		return nil, nil
 	}
 	sv := sctx.GetSessionVars()
-	if sv != nil && sv.InRestrictedSQL {
+	if sv != nil && sv.SkipMaskingPolicy() {
 		return nil, nil
 	}
 	if !infoschema.MaskingPoliciesLoaded(is) {

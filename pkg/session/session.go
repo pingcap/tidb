@@ -1952,10 +1952,13 @@ func (s *session) ExecuteInternal(ctx context.Context, sql string, args ...any) 
 }
 
 func (s *session) executeInternalImpl(ctx context.Context, sql string, args ...any) (rs sqlexec.RecordSet, err error) {
-	origin := s.sessionVars.InRestrictedSQL
+	origin, originInTraceStmt := s.sessionVars.InRestrictedSQL, s.sessionVars.InTraceStmt
 	s.sessionVars.InRestrictedSQL = true
+	// Internal SQL that a traced statement runs is not a statement of the user.
+	s.sessionVars.InTraceStmt = false
 	defer func() {
 		s.sessionVars.InRestrictedSQL = origin
+		s.sessionVars.InTraceStmt = originInTraceStmt
 		// Restore the goroutine label by using the original ctx after execution is finished.
 		pprof.SetGoroutineLabels(ctx)
 	}()
@@ -2492,10 +2495,13 @@ func (s *session) ExecRestrictedSQL(ctx context.Context, opts []sqlexec.OptionFu
 
 // ExecuteInternalStmt execute internal stmt
 func (s *session) ExecuteInternalStmt(ctx context.Context, stmtNode ast.StmtNode) (sqlexec.RecordSet, error) {
-	origin := s.sessionVars.InRestrictedSQL
+	origin, originInTraceStmt := s.sessionVars.InRestrictedSQL, s.sessionVars.InTraceStmt
 	s.sessionVars.InRestrictedSQL = true
+	// Internal SQL that a traced statement runs is not a statement of the user.
+	s.sessionVars.InTraceStmt = false
 	defer func() {
 		s.sessionVars.InRestrictedSQL = origin
+		s.sessionVars.InTraceStmt = originInTraceStmt
 		// Restore the goroutine label by using the original ctx after execution is finished.
 		pprof.SetGoroutineLabels(ctx)
 	}()

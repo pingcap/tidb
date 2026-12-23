@@ -8,9 +8,10 @@ go_test(
         "restrict_test.go",
     ],
     flaky = True,
-    shard_count = 19,
+    shard_count = 20,
     deps = [
         "//pkg/errno",
+        "//pkg/kv",
         "//pkg/parser/auth",
         "//pkg/planner/core",
         "//pkg/planner/core/base",

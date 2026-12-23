@@ -941,6 +941,11 @@ type SessionVars struct {
 	// InRestrictedSQL indicates if the session is handling restricted SQL execution.
 	InRestrictedSQL bool
 
+	// InTraceStmt indicates if the session is executing the statement of a user
+	// under TRACE. TRACE also sets InRestrictedSQL, but the statement still has to
+	// follow the privileges of the user, see SkipMaskingPolicy.
+	InTraceStmt bool
+
 	// InExplainExplore indicates if this statement is under EXPLAIN EXPLORE.
 	InExplainExplore bool
 
@@ -4166,6 +4171,14 @@ func ToTiPBTiFlashPreAggMode(mode string) (tipb.TiFlashPreAggMode, bool) {
 	default:
 		return tipb.TiFlashPreAggMode_ForcePreAgg, false
 	}
+}
+
+// SkipMaskingPolicy indicates whether column masking policies, including their
+// RESTRICT ON settings, do not apply to the current statement. Only internal SQL
+// is exempt. A statement under TRACE is a user statement, although it runs with
+// InRestrictedSQL.
+func (s *SessionVars) SkipMaskingPolicy() bool {
+	return s.InRestrictedSQL && !s.InTraceStmt
 }
 
 // UseLowResolutionTSO indicates whether low resolution tso could be used for execution.

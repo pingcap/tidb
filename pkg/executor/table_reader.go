@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"fmt"
 	"slices"
 	"time"
 	"unsafe"
@@ -379,7 +380,16 @@ func (e *TableReaderExecutor) Next(ctx context.Context, req *chunk.Chunk) error 
 			tableName = meta.Name.L
 		}
 		return tableName
-	}), e.ranges)
+	}), stringutil.StringerFunc(func() string {
+		// The ranges may contain original values of masked columns, so they are
+		// redacted in the same way as in the plan.
+		redact := e.ectx.GetEvalCtx().GetTiDBRedactLog()
+		ranges := make([]string, 0, len(e.ranges))
+		for _, ran := range e.ranges {
+			ranges = append(ranges, ran.Redact(redact))
+		}
+		return fmt.Sprint(ranges)
+	}))
 	if err := e.resultHandler.nextChunk(ctx, req); err != nil {
 		return err
 	}
