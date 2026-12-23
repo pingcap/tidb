@@ -2778,6 +2778,8 @@ pub struct StmtContextData {
     request_source: tidb_kv::RequestSource,
     /// Go `SessionVars.GetReplicaRead()` for this statement.
     replica_read: ReplicaReadType,
+    /// Go `txnManager.GetReadReplicaScope()` where the transaction provider
+    /// fixes it (a stale read's); `None` follows `replica_read`.
     read_replica_scope: Option<String>,
     is_staleness: bool,
     /// Go `StmtCtx.Priority` (`mysql.PriorityEnum`): the statement's own
@@ -4222,8 +4224,8 @@ context_configuration! {
 
     /// Retains the transaction provider's scope and stale-read mode.
     #[must_use]
-    pub fn with_read_consistency(mut self, scope: impl Into<String>, is_staleness: bool) -> Self {
-        self.read_replica_scope = Some(scope.into());
+    pub fn with_read_consistency(mut self, scope: Option<String>, is_staleness: bool) -> Self {
+        self.read_replica_scope = scope;
         self.is_staleness = is_staleness;
         self
     }

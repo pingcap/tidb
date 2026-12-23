@@ -619,3 +619,30 @@ fn a_text_statements_kept_brief_plan_holds_no_statement_observation() {
         assert_eq!(std::sync::Arc::strong_count(&spent.cop_stats), 1, "{sql}: cop stats");
     }
 }
+
+/// Go has one `SessionVars` whatever the statement: a write plans its reads
+/// under the session's `tidb_opt_enable_mpp_shared_cte_execution`
+/// (`buildWith`), and a read-shaped context (`EXPLAIN` of a write, DDL)
+/// carries the session's write settings.
+#[test]
+fn reads_and_writes_take_the_same_session_settings() {
+    let mut session = Session::new();
+    for sql in [
+        "SET tidb_opt_enable_mpp_shared_cte_execution = ON",
+        "SET foreign_key_checks = OFF",
+        "SET auto_increment_increment = 7",
+        "SET auto_increment_offset = 3",
+        "SET tidb_constraint_check_in_place = ON",
+        "SET tidb_enable_mutation_checker = ON",
+    ] {
+        session.run(sql).unwrap();
+    }
+    for is_dml in [false, true] {
+        let ctx = session.statement_context(is_dml);
+        assert!(ctx.enable_mpp_shared_cte_execution(), "is_dml={is_dml}");
+        assert!(!ctx.foreign_key_checks(), "is_dml={is_dml}");
+        assert_eq!(ctx.auto_increment_step(), (7, 3), "is_dml={is_dml}");
+        assert!(ctx.constraint_check_in_place(), "is_dml={is_dml}");
+        assert!(tidb_tblctx::MutateContext::enable_mutation_checker(&ctx), "is_dml={is_dml}");
+    }
+}

@@ -875,8 +875,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// while its default checks still consult the captured strict/date modes
     /// and session time zone.
     fn ddl_statement_context(&self) -> crate::StmtContext {
-        // Go DDL reads `SessionVars.ForeignKeyChecks` (`checkTableForeignKeysValid`,
-        // `CreateTableArgs.FKCheck`); the read-shaped context leaves it at ON.
         // `metabuild.WithClusteredIndexDefMode` reads `@@tidb_enable_clustered_index`.
         // `metabuild.WithShardRowIDBits` / `WithPreSplitRegions` read
         // `@@tidb_shard_row_id_bits` / `@@tidb_pre_split_regions`
@@ -891,7 +889,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         let context = self
             .statement_context(false)
             .with_ddl_enable_row_level_checksum(self.session_vars().enable_row_level_checksum)
-            .with_foreign_key_checks(self.foreign_key_checks())
             .with_clustered_index_def_mode(self.clustered_index_mode())
             .with_shard_row_id_defaults(
                 uint_var(tidb_vardef::tidb_vars::TIDB_SHARD_ROW_ID_BITS),
@@ -1855,9 +1852,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             .with_skip_utf8mb4_check(!check_mb4);
         let zone = snapshot.time_zone.clone();
         let sql_mode = snapshot.sql_mode;
-        let stats_load_sync_wait_ms = snapshot.stats_load_sync_wait_ms;
-        let stats_load_pseudo_timeout = snapshot.stats_load_pseudo_timeout;
-        let enable_mpp_shared_cte_execution = snapshot.enable_mpp_shared_cte_execution;
         let allow_in_subq_to_join_and_agg =
             if self.stmt_hints_ref().has_allow_in_subq_to_join_and_agg_hint {
                 self.stmt_hints_ref().allow_in_subq_to_join_and_agg
@@ -1869,10 +1863,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         } else {
             snapshot.max_execution_time_ms
         };
-        let constraint_check_in_place = snapshot.constraint_check_in_place;
-        // Not sysvars: read per statement, never from the generation cache.
-        let (in_mview_maintenance, in_restricted_sql) =
-            (self.session_vars().in_mview_maintenance, self.session_vars().restricted_sql);
         let mut index_lookup_push_down_session = snapshot.index_lookup_push_down_session;
         // Transaction state is not part of the variable-table generation
         // that keys `StatementVarSnapshot`, so read it at every statement
@@ -1896,11 +1886,8 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         // replica preference. tidb_snapshot uses the ordinary provider even
         // though this adapter shares the historical catalog implementation.
         let is_staleness = self.session_vars().snapshot_ts() == 0 && self.txn_is_stale_read();
-        let read_replica_scope = if is_staleness || replica_read.is_closest_read() {
-            tidb_config::config_tree::config::get_txn_scope_from_config()
-        } else {
-            "global".into()
-        };
+        let read_replica_scope =
+            is_staleness.then(tidb_config::config_tree::config::get_txn_scope_from_config);
         // Go's TiFlash fallback re-runs a statement with TiFlash deleted from
         // `IsolationReadEngines`.
         let fallback_isolation_read_engines: Option<Arc<str>> = if self.tiflash_fallback() {
@@ -1916,8 +1903,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         } else {
             None
         };
-        let hashagg_partial_concurrency = snapshot.hashagg_partial_concurrency;
-        let hashagg_final_concurrency = snapshot.hashagg_final_concurrency;
         let (oom_action, tmp_storage_on_oom) = self.session_vars().statement_memory_policy();
         let optimizer_cost_env = self.optimizer_cost_env(mem_quota, tmp_storage_on_oom);
         let result_authority = self.build_statement_result_authority(
@@ -2017,412 +2002,159 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             locked_tables: self.locked_tables(),
             ddl_sql_mode: sql_mode.0,
         };
-        if !is_dml {
-            let cache = self
-                .session_vars()
-                .get_or_init_cached_stmt_ctx(tidb_sessionctx::CachedStmtCtx::new);
-            let base = cache.acquire_for_query(statement_memory, session_state);
-            let query_ctx = base
+        let cache = self
+            .session_vars()
+            .get_or_init_cached_stmt_ctx(tidb_sessionctx::CachedStmtCtx::new);
+        // A read and a write differ in their error levels alone (Go's
+        // per-statement arms of `ResetContextOfStmt`); every setting below is
+        // the session's, whichever statement reads it.
+        let base = if is_dml {
+            cache.acquire_for_dml(
+                sql_mode.has_error_for_division_by_zero_mode(),
+                sql_mode.has_strict_mode(),
+                ignore_err,
+                statement_memory,
+                session_state,
+            )
+        } else {
+            cache.acquire_for_query(statement_memory, session_state)
+        };
+        let vars = self.session_vars();
+        let from_client = vars.connection_id.is_some_and(|id| id > 0);
+        let in_transaction = self.in_transaction();
+        let in_multi_statement_txn = !self.is_autocommit() || in_transaction;
+        let txn_mode_is_pessimistic = self.statement_txn_mode().is_pessimistic();
+        let (increment, offset) = snapshot.extra.auto_increment_step;
+        let context = base
             .configure(|ctx| {
+                if !is_dml {
+                    // A read's error levels do not depend on the mode, but DDL
+                    // takes this same context and Go's DDL checks DO read
+                    // `SQLMode.HasStrictMode()`. See `StmtContext::with_strict`.
+                    let _ = ctx.with_strict(sql_mode.has_strict_mode());
+                }
                 let _ = ctx
                     .with_stmt_vars(Arc::clone(&snapshot.stmt_vars))
                     // A GLOBAL `SET` changes it without a new variable-table
                     // generation, so it is read for every statement.
-                    .with_enable_redact_log(self.session_vars().enable_redact_log())
-                    
-                    // A read's error levels do not depend on the mode, but DDL
-                    // takes this same context and Go's DDL checks DO read
-                    // `SQLMode.HasStrictMode()`. See `StmtContext::with_strict`.
-                    .with_strict(sql_mode.has_strict_mode())
-                    // Go's DDL reads `@@tidb_allow_remove_auto_inc` from the
-                    // session (`GetModifiableColumnJob`), whatever context
-                    // the statement takes.
-                    .with_allow_remove_auto_inc(self.allow_remove_auto_inc())
+                    .with_enable_redact_log(vars.enable_redact_log())
                     .with_string_type_flags(string_type_flags)
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                
-                .with_mview_maintenance(in_mview_maintenance, in_restricted_sql)
-                    
-                    
-                    
-                    
-                    .with_index_lookup_push_down_session(index_lookup_push_down_session)
-                    
-                    .with_optimizer_cost_env(optimizer_cost_env.clone())
-                    
-                    .with_hashagg_concurrency(
-                        hashagg_partial_concurrency,
-                        hashagg_final_concurrency,
-                    )
-                    
-                    
-                    
-                    .with_index_merge(index_merge)
-                    .with_no_index_merge_hint(self.stmt_hints_ref().no_index_merge_hint)
-                    .refresh_pushdown_blacklists(self.pushdown_blacklists())
-                    .with_request_source(session_request_source(self.session_vars()))
+                    .with_mview_maintenance(vars.in_mview_maintenance, vars.restricted_sql)
+                    .with_request_source(session_request_source(vars))
                     .with_kv_exec_counter(self.statement_kv_exec_counter())
                     .with_keys_read(crate::KeysReadBudget::new(
-                        Arc::clone(&self.statement_keys_read_ref()),
-                        self.session_vars().max_keys_read(*self.statement_in_select_ref()),
+                        Arc::clone(self.statement_keys_read_ref()),
+                        vars.max_keys_read(*self.statement_in_select_ref()),
                     ))
-                    
-                    
-                    
                     .with_brief_binary_plan(!self.binary_prepared_execution_ref())
                     .with_in_execute(*self.in_execute_ref())
-                    
-                    
-                    
-                    
-                    
-                    
-                    .with_primary_key_required(
-                        !self.session_vars().restricted_sql && snapshot.primary_key_required,
-                    )
-                    
-                    
+                    .with_primary_key_required(!vars.restricted_sql && snapshot.primary_key_required)
+                    // The session's identity.
                     .with_current_db(current_db)
-                    .with_user(self.session_vars().current_user.as_ref(), self.session_vars().login_user.as_ref())
-                    .with_connection_info(self.session_vars().connection_info.as_ref(), &self.session_vars().auth_plugin)
-                    .with_active_roles(
-                        self.session_vars().current_user
-                            .as_ref()
-                            .map(|_| &self.session_vars().active_roles),
-                    )
-                    .with_connection_id(self.session_vars().connection_id)
-                    .with_selected_lock_keys(self.selected_lock_keys_ref().clone())
-                    .with_pessimistic_transaction(self.statement_is_pessimistic())
-                    .with_in_transaction(!self.is_autocommit() || self.in_transaction())
-                    .with_txn_is_explicit(self.server_status_in_trans())
-                    .with_optimistic_transaction(
-                        (!self.is_autocommit() || self.in_transaction())
-                            && !self.statement_txn_mode().is_pessimistic(),
-                    )
-                    
+                    .with_user(vars.current_user.as_ref(), vars.login_user.as_ref())
+                    .with_connection_info(vars.connection_info.as_ref(), &vars.auth_plugin)
+                    .with_active_roles(vars.current_user.as_ref().map(|_| &vars.active_roles))
+                    .with_connection_id(vars.connection_id)
                     .with_user_vars(self.user_vars().clone())
                     .with_readonly_user_vars(Arc::clone(self.readonly_user_vars_ref()))
-                    .with_previous_statement(self.session_vars().last_insert_id, self.session_vars().prev_row_count)
-                    .with_last_found_rows(self.session_vars().last_found_rows)
+                    .with_previous_statement(vars.last_insert_id, vars.prev_row_count)
+                    .with_last_found_rows(vars.last_found_rows)
                     .with_client_found_rows(
-                    self.session_vars().client_capability & tidb_mysql::consts::ClientFoundRows != 0,
-                )
+                        vars.client_capability & tidb_mysql::consts::ClientFoundRows != 0,
+                    )
+                    .with_lazy_clock(self.stale_tso_timestamp().or(snapshot.timestamp), zone)
+                    // The transaction.
+                    .with_selected_lock_keys(self.selected_lock_keys_ref().clone())
+                    .with_pessimistic_transaction(self.statement_is_pessimistic())
+                    .with_in_transaction(in_multi_statement_txn)
+                    .with_txn_is_explicit(self.server_status_in_trans())
+                    .with_optimistic_transaction(in_multi_statement_txn && !txn_mode_is_pessimistic)
+                    .with_table_delta(Arc::clone(self.transaction_table_delta_ref()))
+                    .with_rc_check_ts(self.stmt_rc_check_ts())
+                    .with_txn_plan_advisor(self.txn_plan_advisor())
+                    .with_lock_unchanged_keys(snapshot.extra.lock_unchanged_keys)
+                    // The optimizer.
+                    .refresh_pushdown_blacklists(self.pushdown_blacklists())
+                    .with_optimizer_cost_env(optimizer_cost_env)
+                    .with_hashagg_concurrency(
+                        snapshot.hashagg_partial_concurrency,
+                        snapshot.hashagg_final_concurrency,
+                    )
+                    .with_index_merge(index_merge)
+                    .with_no_index_merge_hint(self.stmt_hints_ref().no_index_merge_hint)
+                    .with_index_lookup_push_down_session(index_lookup_push_down_session)
+                    .with_enable_mpp_shared_cte_execution(snapshot.enable_mpp_shared_cte_execution)
+                    .with_allow_in_subq_to_join_and_agg(allow_in_subq_to_join_and_agg)
+                    .with_tiflash_fine_grained_shuffle(
+                        snapshot.extra.tiflash_fine_grained_shuffle_session,
+                        self.tiflash_cluster_info(),
+                    )
+                    .with_stats_load_policy(
+                        snapshot.stats_load_sync_wait_ms,
+                        snapshot.stats_load_pseudo_timeout,
+                        max_execution_time_ms,
+                    )
+                    // The statement's reads.
+                    .with_replica_read(replica_read)
+                    .with_read_consistency(read_replica_scope, is_staleness)
+                    .with_tiflash_replica_read(vars.tiflash_replica_read())
+                    .with_weak_consistency(self.stmt_weak_consistency())
+                    .with_query_cop_store_limit(vars.query_cop_store_limit() as isize)
+                    // Its writes.
+                    .with_auto_increment_step(increment, offset)
+                    .with_foreign_key_checks(snapshot.extra.foreign_key_checks)
+                    .with_enable_check_constraint(self.enable_check_constraint())
+                    .with_row_encoding_config(row_encoding_config_from(vars, snapshot))
+                    .with_constraint_check_in_place(snapshot.constraint_check_in_place)
+                    .with_enable_mutation_checker(snapshot.extra.enable_mutation_checker)
+                    .with_pessimistic_check_in_prewrite(
+                        in_transaction
+                            && from_client
+                            && !vars.restricted_sql
+                            && !self.pessimistic_constraint_check_in_place(),
+                    )
+                    // Go `optimizeDupKeyCheckForNormalInsert` + `getPessimisticLazyCheckMode`
+                    // (`pkg/executor/insert.go:331-337,347-350`): normal INSERT uses
+                    // `DupKeyCheckLazy` whenever constraint checks are disabled OR the
+                    // statement transaction is pessimistic. The Go auto-commit path still
+                    // opens a pessimistic transaction under the default `tidb_txn_mode`,
+                    // so the Rust context must carry that mode before `Txn()` is opened.
+                    .with_pessimistic_lazy_dup_check(txn_mode_is_pessimistic && from_client)
+                    // Its DDL.
+                    .with_allow_remove_auto_inc(snapshot.extra.allow_remove_auto_inc)
+                    .with_enable_mview(vars.enable_mview())
+                    .with_placement_mode_ignore(snapshot.extra.placement_mode_ignore)
                     .with_ddl_job_context(
                         snapshot.ddl_cdc_write_source,
                         snapshot.ddl_reorg_priority,
                         snapshot.ddl_session_alias.clone(),
                         Vec::new(),
                     )
-                    
-                    
-                    
-                    
-                    .with_stats_load_policy(
-                        stats_load_sync_wait_ms,
-                        stats_load_pseudo_timeout,
-                        max_execution_time_ms,
-                    )
-                    
+                    // What it records.
                     .with_column_stats_usage(self.column_stats_usage_updater())
                     .with_index_usage_collector_of(
                         self.session_index_usage_collector_ref().as_ref().filter(|_| collect_execution_info),
                     )
-                    .with_executor_runtime_stats_source(runtime_stats_source.clone())
-                    .with_ruv2_metrics(self.statement_ruv2_metrics())
-                    .with_table_delta(std::sync::Arc::clone(&self.transaction_table_delta_ref()))
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    
-                    .with_enable_mpp_shared_cte_execution(enable_mpp_shared_cte_execution)
-                    
-                    
-                    
-                
-                    .with_allow_in_subq_to_join_and_agg(allow_in_subq_to_join_and_agg)
-                    
-                    
-                    .with_query_cop_store_limit(self.session_vars().query_cop_store_limit() as isize)
-                    .with_enable_check_constraint(self.enable_check_constraint())
-                .with_enable_mview(self.session_vars().enable_mview())
-                    .with_placement_mode_ignore(self.placement_mode_ignore())
-                    .with_lock_unchanged_keys(self.lock_unchanged_keys())
-                    .with_rc_check_ts(self.stmt_rc_check_ts())
-                    .with_txn_plan_advisor(self.txn_plan_advisor())
-                    
-                    
-                    
-                    .with_tiflash_fine_grained_shuffle(
-                        snapshot.extra.tiflash_fine_grained_shuffle_session,
-                        self.tiflash_cluster_info(),
-                    )
-                    .with_weak_consistency(self.stmt_weak_consistency())
-                    
-                    .with_row_encoding_config(row_encoding_config_from(self.session_vars(), snapshot))
-                    
-                    
-                    .with_replica_read(replica_read)
-                    .with_read_consistency(read_replica_scope, is_staleness)
-                    
-                    
-                    
-                    
-                    .with_tiflash_replica_read(self.session_vars().tiflash_replica_read())
-                    .with_lazy_clock(self.stale_tso_timestamp().or(snapshot.timestamp), zone);
-                self.read_latest_index_schema(&mut |schema| {
-                let _ = ctx.with_latest_schema(schema);
-            });
-                if let Some(parameters) = &self.prepared_params_ref() {
+                    .with_executor_runtime_stats_source(runtime_stats_source)
+                    .with_ruv2_metrics(self.statement_ruv2_metrics());
+                if let Some(parameters) = self.prepared_params_ref() {
                     let _ = ctx.with_prepared_params(Arc::clone(parameters));
                 }
+                self.read_latest_index_schema(&mut |schema| {
+                    let _ = ctx.with_latest_schema(schema);
+                });
             })
-            .with_process_plan_info_sink(Arc::clone(&self.process_plan_info_ref()))
+            .with_process_plan_info_sink(Arc::clone(self.process_plan_info_ref()))
             .with_statement_hooks(self.statement_hooks())
-            .with_cop_response_sink(cop_response_sink.clone());
-            // Go `ResetContextOfStmt`'s `default` branch for a `DoStmt`,
-            // which Rust runs as a projection query:
-            // `WithIgnoreTruncateErr(true)`, so a truncation in its
-            // expressions neither errors nor warns.
-            if self.session_vars().stmt_type_is_do {
-                return query_ctx.with_truncate_level(tidb_exprctx::ErrorLevel::Ignore);
-            }
-            return query_ctx;
+            .with_cop_response_sink(cop_response_sink);
+        // Go `ResetContextOfStmt`'s `default` branch for a `DoStmt`,
+        // which Rust runs as a projection query:
+        // `WithIgnoreTruncateErr(true)`, so a truncation in its
+        // expressions neither errors nor warns.
+        if !is_dml && vars.stmt_type_is_do {
+            return context.with_truncate_level(tidb_exprctx::ErrorLevel::Ignore);
         }
-        let (increment, offset) = snapshot.extra.auto_increment_step;
-        let cache = self
-            .session_vars()
-            .get_or_init_cached_stmt_ctx(tidb_sessionctx::CachedStmtCtx::new);
-        let base = cache.acquire_for_dml(
-            sql_mode.has_error_for_division_by_zero_mode(),
-            sql_mode.has_strict_mode(),
-            ignore_err,
-            statement_memory,
-            session_state,
-        );
-        base
-        .configure(|ctx| {
-            let _ = ctx
-                .with_stmt_vars(Arc::clone(&snapshot.stmt_vars))
-                    // A GLOBAL `SET` changes it without a new variable-table
-                    // generation, so it is read for every statement.
-                    .with_enable_redact_log(self.session_vars().enable_redact_log())
-                
-                .with_string_type_flags(string_type_flags)
-                // Go's optimizer checks the rule blacklist and
-                // `AllowDeriveTopN`, and `SetFromSessionVars` sets the scan
-                // concurrency, store batch size, rate-limit action and TiFlash
-                // replica read, for every statement's plan and requests, a
-                // write's read among them.
-                .refresh_pushdown_blacklists(self.pushdown_blacklists())
-                
-                
-                
-                
-                .with_tiflash_replica_read(self.session_vars().tiflash_replica_read())
-                .with_request_source(session_request_source(self.session_vars()))
-                .with_kv_exec_counter(self.statement_kv_exec_counter())
-                .with_keys_read(crate::KeysReadBudget::new(
-                    Arc::clone(&self.statement_keys_read_ref()),
-                    self.session_vars().max_keys_read(*self.statement_in_select_ref()),
-                ))
-                
-                
-                
-                .with_brief_binary_plan(!self.binary_prepared_execution_ref())
-                .with_in_execute(*self.in_execute_ref())
-                
-                
-                
-                .with_primary_key_required(
-                    !self.session_vars().restricted_sql && snapshot.primary_key_required,
-                )
-                
-                
-                .with_current_db(current_db)
-                .with_user(
-                    self.session_vars().current_user.as_ref(),
-                    self.session_vars().login_user.as_ref(),
-                )
-                .with_connection_info(
-                    self.session_vars().connection_info.as_ref(),
-                    &self.session_vars().auth_plugin,
-                )
-                .with_active_roles(
-                    self.session_vars().current_user
-                        .as_ref()
-                        .map(|_| &self.session_vars().active_roles),
-                )
-                .with_connection_id(self.session_vars().connection_id)
-                .with_selected_lock_keys(self.selected_lock_keys_ref().clone())
-                .with_pessimistic_transaction(self.statement_is_pessimistic())
-                .with_in_transaction(!self.is_autocommit() || self.in_transaction())
-                .with_txn_is_explicit(self.server_status_in_trans())
-                .with_optimistic_transaction(
-                    (!self.is_autocommit() || self.in_transaction())
-                        && !self.statement_txn_mode().is_pessimistic(),
-                )
-                
-                .with_user_vars(self.user_vars().clone())
-                    .with_readonly_user_vars(Arc::clone(self.readonly_user_vars_ref()))
-                .with_previous_statement(self.session_vars().last_insert_id, self.session_vars().prev_row_count)
-                .with_last_found_rows(self.session_vars().last_found_rows)
-                .with_client_found_rows(
-                    self.session_vars().client_capability & tidb_mysql::consts::ClientFoundRows != 0,
-                )
-                
-                
-                
-                
-                
-                
-                
-                
-                
-                
-                
-                
-                .with_replica_read(replica_read)
-                
-                .with_lazy_clock(self.stale_tso_timestamp().or(snapshot.timestamp), zone)
-                .with_ddl_job_context(
-                    snapshot.ddl_cdc_write_source,
-                    snapshot.ddl_reorg_priority,
-                    snapshot.ddl_session_alias.clone(),
-                    Vec::new(),
-                )
-                
-                
-                
-                
-                .with_stats_load_policy(
-                    stats_load_sync_wait_ms,
-                    stats_load_pseudo_timeout,
-                    max_execution_time_ms,
-                )
-                
-                .with_column_stats_usage(self.column_stats_usage_updater())
-                .with_index_usage_collector_of(
-                    self.session_index_usage_collector_ref().as_ref().filter(|_| collect_execution_info),
-                )
-                .with_executor_runtime_stats_source(runtime_stats_source.clone())
-                    .with_ruv2_metrics(self.statement_ruv2_metrics())
-                .with_table_delta(std::sync::Arc::clone(&self.transaction_table_delta_ref()))
-                
-                
-                    
-                
-                
-                
-                
-                
-                
-                
-                
-                
-                
-                .with_allow_in_subq_to_join_and_agg(allow_in_subq_to_join_and_agg)
-                
-                
-                .with_query_cop_store_limit(self.session_vars().query_cop_store_limit() as isize)
-                .with_auto_increment_step(increment, offset)
-                .with_foreign_key_checks(self.foreign_key_checks())
-                .with_enable_check_constraint(self.enable_check_constraint())
-                .with_enable_mview(self.session_vars().enable_mview())
-                .with_placement_mode_ignore(self.placement_mode_ignore())
-                    .with_lock_unchanged_keys(self.lock_unchanged_keys())
-                    .with_rc_check_ts(self.stmt_rc_check_ts())
-                    .with_txn_plan_advisor(self.txn_plan_advisor())
-                    
-                    
-                    
-                    .with_tiflash_fine_grained_shuffle(
-                        snapshot.extra.tiflash_fine_grained_shuffle_session,
-                        self.tiflash_cluster_info(),
-                    )
-                    .with_weak_consistency(self.stmt_weak_consistency())
-                    
-                    .with_row_encoding_config(row_encoding_config_from(self.session_vars(), snapshot))
-                .with_constraint_check_in_place(constraint_check_in_place)
-                .with_enable_mutation_checker(snapshot.extra.enable_mutation_checker)
-                
-                .with_pessimistic_check_in_prewrite(
-                    !self.pessimistic_constraint_check_in_place()
-                        && self.in_transaction()
-                        && !self.session_vars().restricted_sql
-                        && self.session_vars().connection_id.is_some_and(|id| id > 0),
-                )
-                // Go `optimizeDupKeyCheckForNormalInsert` + `getPessimisticLazyCheckMode`
-                // (`pkg/executor/insert.go:331-337,347-350`): normal INSERT uses
-                // `DupKeyCheckLazy` whenever constraint checks are disabled OR the
-                // statement transaction is pessimistic. The Go auto-commit path still
-                // opens a pessimistic transaction under the default `tidb_txn_mode`,
-                // so the Rust context must carry that mode before `Txn()` is opened.
-                .with_pessimistic_lazy_dup_check(
-                    self.statement_txn_mode().is_pessimistic()
-                        && self.session_vars().connection_id.is_some_and(|id| id > 0),
-                )
-                .with_allow_remove_auto_inc(self.allow_remove_auto_inc())
-                
-                
-                
-                
-                
-                
-                
-                
-                
-                
-                
-                
-                
-                
-                
-                .with_mview_maintenance(in_mview_maintenance, in_restricted_sql)
-                
-                
-                
-                
-                .with_index_lookup_push_down_session(index_lookup_push_down_session)
-                
-                .with_optimizer_cost_env(optimizer_cost_env)
-                
-                .with_hashagg_concurrency(hashagg_partial_concurrency, hashagg_final_concurrency)
-                
-                
-                
-                .with_index_merge(index_merge)
-                .with_no_index_merge_hint(self.stmt_hints_ref().no_index_merge_hint)
-                
-                
-                ;
-            if let Some(parameters) = &self.prepared_params_ref() {
-                let _ = ctx.with_prepared_params(Arc::clone(parameters));
-            }
-            self.read_latest_index_schema(&mut |schema| {
-                let _ = ctx.with_latest_schema(schema);
-            });
-        })
-        .with_process_plan_info_sink(Arc::clone(&self.process_plan_info_ref()))
-        .with_statement_hooks(self.statement_hooks())
-        .with_cop_response_sink(cop_response_sink.clone())
+        context
     }
 
     /// Go `SessionVars.ForeignKeyChecks`, read off `@@foreign_key_checks`.
