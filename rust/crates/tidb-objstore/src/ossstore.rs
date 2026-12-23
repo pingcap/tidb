@@ -366,7 +366,7 @@ pub(crate) fn new_oss_storage(ctx: &Context, s3: &S3, opts: &Options) -> Result<
         class: s3.storage_class.clone(),
     };
     let op = {
-        let _guard = RUNTIME.enter();
+        let _guard = tidb_goruntime::proc::enter(RUNTIME.handle());
         let mut builder = opendal::services::Oss::default().skip_signature().bucket(bucket).endpoint(&data_endpoint);
         if path_style {
             builder = builder.addressing_style("path");
@@ -418,7 +418,7 @@ mod tests {
     /// Go `newOSSStorageForTest`: an OSS storage that sends no request.
     fn new_oss_storage_for_test(s3: &tidb_proto::backup::S3) -> super::CloudStorage {
         let op = {
-            let _guard = super::RUNTIME.enter();
+            let _guard = tidb_goruntime::proc::enter(super::RUNTIME.handle());
             opendal::Operator::new(
                 opendal::services::Oss::default().skip_signature().bucket(&s3.bucket).endpoint("http://127.0.0.1:1"),
             )

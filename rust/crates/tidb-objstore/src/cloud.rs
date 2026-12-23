@@ -581,7 +581,7 @@ pub fn new_s3_storage(ctx: &Context, s3: &S3, opts: &Options) -> Result<CloudSto
     let credentials = crate::s3client::credentials(s3, region, opts, &http, ks3)?;
     let endpoint = crate::s3client::configured_endpoint(s3, opts);
     let build = |region: &str| -> Result<opendal::Operator> {
-        let _guard = RUNTIME.enter();
+        let _guard = tidb_goruntime::proc::enter(RUNTIME.handle());
         // The transport adds Go's canned ACL and signs (SigV4, or KS3's V2).
         let transport = crate::s3_transport::Transport {
             sender: opendal_http_transport_reqwest::ReqwestTransport::new(http.clone()),
@@ -753,7 +753,7 @@ pub fn new_gcs_storage(ctx: &Context, gcs: &Gcs, opts: &Options) -> Result<Cloud
         builder = builder.default_storage_class(&gcs.storage_class);
     }
     let op = {
-        let _guard = RUNTIME.enter();
+        let _guard = tidb_goruntime::proc::enter(RUNTIME.handle());
         opendal::Operator::new(builder)
             .map_err(|e| native_error(&e))?
             .with_context(opendal::OperationContext::new().with_http_transport(opendal::HttpTransporter::new(
@@ -905,7 +905,7 @@ pub fn new_azure_blob_storage(ctx: &Context, az: &AzureBlobStorage, opts: &Optio
     }
     let data_endpoint = data_endpoint.as_str().trim_end_matches('/').to_owned();
     let op = {
-        let _guard = RUNTIME.enter();
+        let _guard = tidb_goruntime::proc::enter(RUNTIME.handle());
         // The transport authenticates every request; `opendal` signs none
         // and consults no ambient credential chain.
         let mut builder = opendal::services::Azblob::default()

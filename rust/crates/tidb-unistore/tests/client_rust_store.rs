@@ -228,3 +228,33 @@ async fn gc_lock_resolution_clears_an_abandoned_lock_through_the_embedded_store(
     );
     reader.rollback().await.unwrap();
 }
+
+/// A goroutine's timestamp request may park on the oracle (its lock is
+/// contended, or it waits): it holds no tokio runtime guard meanwhile. One
+/// left on the worker thread interleaved with the next goroutine's and ended
+/// the worker, stranding every goroutine pinned to it.
+#[test]
+fn a_timestamp_request_that_parks_holds_no_runtime_guard() {
+    use tidb_unistore_tikv::{
+        kv_handler::KvHandler, mvcc_store::MvccStore, region_manager::MockRegionManager, tso::Tso,
+    };
+    let rm = Arc::new(MockRegionManager::new_mock_region_manager());
+    let tso = Arc::new(Tso::with_clock(|| {
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
+        1
+    }));
+    let handler = Arc::new(KvHandler::new(MvccStore::with_pd(Arc::clone(&tso)), Arc::clone(&rm)));
+    let (rpc, pd, cluster) = tidb_unistore::mock::over(handler, rm, tso, Vec::new()).unwrap();
+    bootstrap_with_single_store(&cluster);
+    let store = Arc::new(tidb_unistore::mock::new_test_tikv_store(&rpc, pd, Config::default()).unwrap());
+    let requests = (0..8)
+        .map(|_| {
+            let store = Arc::clone(&store);
+            tidb_goruntime::go::spawn(move || store.get_timestamp_async().wait().unwrap())
+        })
+        .collect::<Vec<_>>();
+    let mut timestamps = requests.into_iter().map(|request| request.join().unwrap()).collect::<Vec<_>>();
+    timestamps.sort_unstable();
+    timestamps.dedup();
+    assert_eq!(timestamps.len(), 8);
+}

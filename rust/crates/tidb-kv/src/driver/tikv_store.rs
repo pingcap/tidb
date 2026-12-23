@@ -725,10 +725,11 @@ impl<PdC: PdClient> TikvStore<PdC> {
         let option = tikv_client::oracle::OracleOption {
             txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.into(),
         };
-        let _runtime = self.runtime.enter();
         StoreTimestampFuture {
             runtime: Arc::clone(&self.runtime),
-            future: self.store.get_oracle().get_low_resolution_timestamp_async(&option),
+            future: tikv_client::transaction::in_runtime_unless_goroutine(&self.runtime, || {
+                self.store.get_oracle().get_low_resolution_timestamp_async(&option)
+            }),
         }
     }
 
@@ -749,12 +750,13 @@ impl<PdC: PdClient> TikvStore<PdC> {
         let option = tikv_client::oracle::OracleOption {
             txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.into(),
         };
-        // The request is handed to the TSO dispatcher here; a retry's timer
-        // belongs to the store runtime.
-        let _runtime = self.runtime.enter();
+        // The request is handed to the TSO dispatcher here, whose locks may
+        // park a goroutine: it holds no runtime guard.
         StoreTimestampFuture {
             runtime: Arc::clone(&self.runtime),
-            future: self.store.get_oracle().get_timestamp_async(&option),
+            future: tikv_client::transaction::in_runtime_unless_goroutine(&self.runtime, || {
+                self.store.get_oracle().get_timestamp_async(&option)
+            }),
         }
     }
 

@@ -68,7 +68,7 @@ pub fn start_resource_groups_controller_over<PdC: tikv_client::PdClient>(
             RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string()))
         })?;
     {
-        let _runtime = store.runtime().enter();
+        let _runtime = tidb_goruntime::proc::enter(store.runtime().handle());
         controller.start();
     }
     tikv_client::set_resource_control_interceptor(controller.clone());
@@ -133,7 +133,7 @@ impl<PdC: tikv_client::PdClient> tidb_resourcegroup_runaway::ResourceGroupsContr
         // Go's lookup is the controller's cache first, which resolves on the
         // first poll; only a miss waits for the resource manager.
         let cached = {
-            let _runtime = self.store.runtime().enter();
+            let _runtime = tidb_goruntime::proc::enter(self.store.runtime().handle());
             self.controller.get_resource_group(name).now_or_never()
         };
         cached
