@@ -1087,17 +1087,24 @@ func checkBindingPrivileges(sctx sessionctx.Context, stmt ast.StmtNode) (retErr 
 	for _, warn := range warns {
 		sc.AppendWarning(warn)
 	}
+	type savedVar struct{ name, value string }
+	savedVars := make([]savedVar, 0, len(stmtHints.SetVars))
+	defer func() {
+		// Undo successful assignments in reverse order, even if one restore fails.
+		for i := len(savedVars) - 1; i >= 0; i-- {
+			v := savedVars[i]
+			if err := vars.SetSystemVar(v.name, v.value); err != nil && retErr == nil {
+				retErr = err
+			}
+		}
+	}()
 	for name, val := range stmtHints.SetVars {
 		old, err := vars.SetSystemVarWithOldStateAsRet(name, val)
 		if err != nil {
 			sc.AppendWarning(err)
 			continue
 		}
-		defer func() {
-			if err := vars.SetSystemVar(name, old); err != nil && retErr == nil {
-				retErr = err
-			}
-		}()
+		savedVars = append(savedVars, savedVar{name, old})
 	}
 	hintProcessor := hint.NewQBHintHandler(sc)
 	ast.Walk(stmt, hintProcessor)
