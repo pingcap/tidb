@@ -151,14 +151,17 @@ func TestMaskingPolicy(t *testing.T) {
 	err = m.CreateMaskingPolicy(policy)
 	require.Error(t, err)
 	require.True(t, meta.ErrMaskingPolicyExists.Equal(err))
-	require.ErrorContains(t, err, "masking policy already exists")
-	require.ErrorContains(t, err, "masking policy id : 1 already exists")
+	require.EqualError(t, err, "[meta:8268]masking policy id : 1 already exists")
 
 	_, err = m.GetMaskingPolicy(2)
 	require.Error(t, err)
 	require.True(t, meta.ErrMaskingPolicyNotExists.Equal(err))
-	require.ErrorContains(t, err, "masking policy doesn't exist")
-	require.ErrorContains(t, err, "masking policy id : 2 doesn't exist")
+	require.EqualError(t, err, "[meta:8269]masking policy id : 2 doesn't exist")
+
+	err = m.UpdateMaskingPolicy(&model.MaskingPolicyInfo{ID: 2})
+	require.Error(t, err)
+	require.True(t, meta.ErrMaskingPolicyNotExists.Equal(err))
+	require.EqualError(t, err, "[meta:8269]masking policy id : 2 doesn't exist")
 
 	val, err := m.GetMaskingPolicy(1)
 	require.NoError(t, err)
@@ -237,6 +240,46 @@ func TestResourceGroup(t *testing.T) {
 	m.DropResourceGroup(groupID)
 	_, err = m.GetResourceGroup(groupID)
 	require.Error(t, err)
+}
+
+type cancelingMetaSnapshot struct {
+	kv.Snapshot
+	cancel        context.CancelFunc
+	cancelOnBatch bool
+}
+
+func (*cancelingMetaSnapshot) SetOption(int, any) {}
+
+func (s *cancelingMetaSnapshot) cancelRead(ctx context.Context) error {
+	// Cancel only after the storage read starts, past GetTables' entry check.
+	s.cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return errors.New("metadata read did not observe cancellation")
+}
+
+func (s *cancelingMetaSnapshot) Get(ctx context.Context, _ kv.Key, _ ...kv.GetOption) (kv.ValueEntry, error) {
+	if s.cancelOnBatch {
+		return kv.ValueEntry{Value: []byte("{}")}, nil
+	}
+	return kv.ValueEntry{}, s.cancelRead(ctx)
+}
+
+func (s *cancelingMetaSnapshot) BatchGet(ctx context.Context, _ []kv.Key, _ ...kv.BatchGetOption) (map[string]kv.ValueEntry, error) {
+	return nil, s.cancelRead(ctx)
+}
+
+func TestGetTablesCancellation(t *testing.T) {
+	for _, phase := range []string{"database", "tables"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			m := meta.NewReader(&cancelingMetaSnapshot{cancel: cancel, cancelOnBatch: phase == "tables"})
+			_, err := m.GetTables(ctx, 1, []int64{2})
+			require.ErrorIs(t, err, context.Canceled)
+		})
+	}
 }
 
 func TestMeta(t *testing.T) {

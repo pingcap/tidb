@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/mock"
@@ -285,6 +286,39 @@ func TestMergeCreateTableJobsOfSameSchema(t *testing.T) {
 }
 
 func TestMergeCreateTableJobs(t *testing.T) {
+	t.Run("captured week formats are preserved", func(t *testing.T) {
+		jobs := make([]*JobWrapper, 0, 4)
+		for i, mode := range []string{"", "0", "3", "3"} {
+			job := &model.Job{
+				Version:    model.GetJobVerInUse(),
+				SchemaName: "db",
+				Type:       model.ActionCreateTable,
+			}
+			if mode != "" {
+				job.SessionVars = map[string]string{"default_week_format": mode}
+			}
+			jobs = append(jobs, NewJobWrapperWithArgs(job, &model.CreateTableArgs{
+				TableInfo: &model.TableInfo{Name: ast.NewCIStr(fmt.Sprintf("t%d", i))},
+			}, false))
+		}
+		merged, err := mergeCreateTableJobs(jobs)
+		require.NoError(t, err)
+		require.Len(t, merged, 3)
+		groups := make(map[string][]string)
+		for _, job := range merged {
+			mode := job.SessionVars["default_week_format"]
+			if job.Type == model.ActionCreateTables {
+				for _, arg := range job.JobArgs.(*model.BatchCreateTableArgs).Tables {
+					groups[mode] = append(groups[mode], arg.TableInfo.Name.L)
+				}
+			} else {
+				groups[mode] = append(groups[mode], job.JobArgs.(*model.CreateTableArgs).TableInfo.Name.L)
+			}
+		}
+		require.Equal(t, []string{"t0"}, groups[""])
+		require.Equal(t, []string{"t1"}, groups["0"])
+		require.ElementsMatch(t, []string{"t2", "t3"}, groups["3"])
+	})
 	t.Run("replica writer bypass is not shared across jobs", func(t *testing.T) {
 		jobs := make([]*JobWrapper, 0, 3)
 		for i, check := range []bool{false, true, true} {
@@ -539,6 +573,209 @@ func TestMaterializedViewPartitionDependencyConstraints(t *testing.T) {
 		}
 		require.NoError(t, checkTableMaterializedViewConstraints(maintenanceVars, shadowTable, "DROP TABLE"))
 		require.NoError(t, CheckIndexOperationMaterializedViewConstraints(maintenanceVars, shadowTable, "DROP INDEX", false))
+	})
+}
+
+func TestBuildTableInfoWithLikeIsolation(t *testing.T) {
+	t.Run("constraints filtered and cloned without mutating source", func(t *testing.T) {
+		src := &model.TableInfo{
+			Name: ast.NewCIStr("base"),
+			Constraints: []*model.ConstraintInfo{
+				{
+					ID:             2,
+					Name:           ast.NewCIStr("base_chk_2"),
+					Table:          ast.NewCIStr("base"),
+					ConstraintCols: []ast.CIStr{ast.NewCIStr("b")},
+					Enforced:       true,
+					ExprString:     "b > 0",
+					State:          model.StatePublic,
+				},
+				{
+					ID:             3,
+					Name:           ast.NewCIStr("base_chk_1"),
+					Table:          ast.NewCIStr("base"),
+					ConstraintCols: []ast.CIStr{ast.NewCIStr("a")},
+					Enforced:       false,
+					ExprString:     "a > 0",
+					State:          model.StatePublic,
+				},
+				{
+					ID:             4,
+					Name:           ast.NewCIStr("pending_chk"),
+					Table:          ast.NewCIStr("base"),
+					ConstraintCols: []ast.CIStr{ast.NewCIStr("c")},
+					Enforced:       true,
+					ExprString:     "c > 0",
+					State:          model.StateWriteOnly,
+				},
+			},
+			Lock: &model.TableLockInfo{
+				Tp:       ast.TableLockWrite,
+				Sessions: []model.SessionInfo{{ServerID: "s1", SessionID: 42}},
+				State:    model.TableLockStatePublic,
+			},
+			ExchangePartitionInfo: &model.ExchangePartitionInfo{
+				ExchangePartitionTableID: 100,
+				ExchangePartitionDefID:   200,
+			},
+		}
+
+		likeInfo, err := BuildTableInfoWithLike(
+			ast.Ident{Schema: ast.NewCIStr("other"), Name: ast.NewCIStr("base")},
+			src,
+			&ast.CreateTableStmt{},
+		)
+		require.NoError(t, err)
+
+		// Source constraints and runtime state must remain untouched.
+		require.Len(t, src.Constraints, 3)
+		require.Equal(t, "base_chk_2", src.Constraints[0].Name.O)
+		require.Equal(t, "base", src.Constraints[0].Table.O)
+		require.Equal(t, "base_chk_1", src.Constraints[1].Name.O)
+		require.Equal(t, "pending_chk", src.Constraints[2].Name.O)
+		require.NotNil(t, src.Lock)
+		require.NotNil(t, src.ExchangePartitionInfo)
+
+		// Target keeps only public constraints (including public NOT ENFORCED)
+		// with cloned structs, and clears source runtime instance state.
+		require.Len(t, likeInfo.Constraints, 2)
+		require.Equal(t, "base_chk_1", likeInfo.Constraints[0].Name.O)
+		require.Equal(t, "b > 0", likeInfo.Constraints[0].ExprString)
+		require.True(t, likeInfo.Constraints[0].Enforced)
+		require.Equal(t, "base_chk_2", likeInfo.Constraints[1].Name.O)
+		require.Equal(t, "a > 0", likeInfo.Constraints[1].ExprString)
+		require.False(t, likeInfo.Constraints[1].Enforced)
+		require.NotSame(t, src.Constraints[0], likeInfo.Constraints[0])
+		require.NotSame(t, src.Constraints[1], likeInfo.Constraints[1])
+		likeInfo.Constraints[0].ConstraintCols[0] = ast.NewCIStr("mutated")
+		require.Equal(t, "b", src.Constraints[0].ConstraintCols[0].O)
+		require.Nil(t, likeInfo.Lock)
+		require.Nil(t, likeInfo.ExchangePartitionInfo)
+	})
+
+	t.Run("list partition validation does not mutate source InValues", func(t *testing.T) {
+		col := &model.ColumnInfo{
+			ID:     1,
+			Name:   ast.NewCIStr("a"),
+			Offset: 0,
+			State:  model.StatePublic,
+		}
+		col.FieldType = *types.NewFieldType(mysql.TypeLong)
+		src := &model.TableInfo{
+			Name:    ast.NewCIStr("list_src"),
+			Columns: []*model.ColumnInfo{col},
+			Partition: &model.PartitionInfo{
+				Type:    ast.PartitionTypeList,
+				Expr:    "`a`",
+				Enable:  true,
+				Columns: nil,
+				Definitions: []model.PartitionDefinition{
+					{
+						ID:       1,
+						Name:     ast.NewCIStr("p0"),
+						InValues: [][]string{{"1 + 1"}, {"3"}},
+					},
+				},
+			},
+		}
+
+		likeInfo, err := BuildTableInfoWithLike(
+			ast.Ident{Schema: ast.NewCIStr("test"), Name: ast.NewCIStr("list_dst")},
+			src,
+			&ast.CreateTableStmt{},
+		)
+		require.NoError(t, err)
+		require.NoError(t, checkPartitionDefinitionConstraints(mock.NewContext().GetExprCtx(), likeInfo))
+		require.Equal(t, [][]string{{"2"}, {"3"}}, likeInfo.Partition.Definitions[0].InValues)
+		require.Equal(t, [][]string{{"1 + 1"}, {"3"}}, src.Partition.Definitions[0].InValues)
+	})
+
+	t.Run("range partition preserves nil InValues", func(t *testing.T) {
+		src := &model.TableInfo{
+			Name: ast.NewCIStr("range_src"),
+			Partition: &model.PartitionInfo{
+				Type:   ast.PartitionTypeRange,
+				Enable: true,
+				Definitions: []model.PartitionDefinition{
+					{ID: 1, Name: ast.NewCIStr("p0"), LessThan: []string{"10"}},
+				},
+			},
+		}
+		likeInfo, err := BuildTableInfoWithLike(
+			ast.Ident{Schema: ast.NewCIStr("test"), Name: ast.NewCIStr("range_dst")},
+			src,
+			&ast.CreateTableStmt{},
+		)
+		require.NoError(t, err)
+		require.Nil(t, likeInfo.Partition.Definitions[0].InValues)
+		likeInfo.Partition.Definitions[0].LessThan[0] = "20"
+		require.Equal(t, []string{"10"}, src.Partition.Definitions[0].LessThan)
+	})
+
+	t.Run("in-flight partition DDL state cleared without mutating source", func(t *testing.T) {
+		src := &model.TableInfo{
+			Name: ast.NewCIStr("part_src"),
+			ExchangePartitionInfo: &model.ExchangePartitionInfo{
+				ExchangePartitionTableID: 10,
+				ExchangePartitionDefID:   20,
+			},
+			Partition: &model.PartitionInfo{
+				Type:                      ast.PartitionTypeRange,
+				Expr:                      "`id`",
+				Enable:                    true,
+				Num:                       2,
+				Definitions:               []model.PartitionDefinition{{ID: 1, Name: ast.NewCIStr("p0"), LessThan: []string{"10"}}},
+				AddingDefinitions:         []model.PartitionDefinition{{ID: 2, Name: ast.NewCIStr("p1"), LessThan: []string{"20"}}},
+				DroppingDefinitions:       []model.PartitionDefinition{{ID: 3, Name: ast.NewCIStr("p2"), LessThan: []string{"30"}}},
+				NewPartitionIDs:           []int64{4},
+				OriginalPartitionIDsOrder: []int64{1, 3},
+				States:                    []model.PartitionState{{ID: 2, State: model.StateWriteOnly}},
+				DDLAction:                 model.ActionExchangeTablePartition,
+				DDLState:                  model.StateWriteOnly,
+				NewTableID:                99,
+				DDLType:                   ast.PartitionTypeHash,
+				DDLExpr:                   "`id`",
+				DDLColumns:                []ast.CIStr{ast.NewCIStr("id")},
+				DDLUpdateIndexes:          []model.UpdateIndexInfo{{IndexName: "idx", Global: true}},
+				DDLChangedIndex:           map[int64]bool{1: true},
+			},
+		}
+
+		likeInfo, err := BuildTableInfoWithLike(
+			ast.Ident{Schema: ast.NewCIStr("test"), Name: ast.NewCIStr("part_dst")},
+			src,
+			&ast.CreateTableStmt{},
+		)
+		require.NoError(t, err)
+
+		// Target must not inherit any in-flight partition DDL metadata.
+		require.Nil(t, likeInfo.ExchangePartitionInfo)
+		require.NotNil(t, likeInfo.Partition)
+		require.Equal(t, ast.PartitionTypeRange, likeInfo.Partition.Type)
+		require.Equal(t, "`id`", likeInfo.Partition.Expr)
+		require.True(t, likeInfo.Partition.Enable)
+		require.Equal(t, uint64(2), likeInfo.Partition.Num)
+		require.Len(t, likeInfo.Partition.Definitions, 1)
+		require.Equal(t, model.ActionNone, likeInfo.Partition.DDLAction)
+		require.Equal(t, model.StateNone, likeInfo.Partition.DDLState)
+		require.Equal(t, ast.PartitionTypeNone, likeInfo.Partition.DDLType)
+		require.Empty(t, likeInfo.Partition.DDLExpr)
+		require.Nil(t, likeInfo.Partition.DDLColumns)
+		require.Zero(t, likeInfo.Partition.NewTableID)
+		require.Nil(t, likeInfo.Partition.DDLChangedIndex)
+		require.Nil(t, likeInfo.Partition.AddingDefinitions)
+		require.Nil(t, likeInfo.Partition.DroppingDefinitions)
+		require.Nil(t, likeInfo.Partition.NewPartitionIDs)
+		require.Nil(t, likeInfo.Partition.OriginalPartitionIDsOrder)
+		require.Nil(t, likeInfo.Partition.DDLUpdateIndexes)
+		require.Nil(t, likeInfo.Partition.States)
+
+		// Source partition metadata must remain untouched.
+		require.Equal(t, model.ActionExchangeTablePartition, src.Partition.DDLAction)
+		require.Equal(t, model.StateWriteOnly, src.Partition.DDLState)
+		require.Len(t, src.Partition.AddingDefinitions, 1)
+		require.Len(t, src.Partition.DroppingDefinitions, 1)
+		require.Len(t, src.Partition.States, 1)
 	})
 }
 

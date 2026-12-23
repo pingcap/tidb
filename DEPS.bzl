@@ -453,6 +453,13 @@ def go_deps():
         version = "v2.2.1",
     )
     go_repository(
+        name = "com_github_avast_retry_go",
+        build_file_proto_mode = "disable_global",
+        importpath = "github.com/avast/retry-go",
+        sum = "h1:4SOWQ7Qs+oroOTQOYnAHqelpCO0biHSxpiH9JdtuBj0=",
+        version = "v3.0.0+incompatible",
+    )
+    go_repository(
         name = "com_github_aws_aws_sdk_go",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/aws/aws-sdk-go",
@@ -2891,22 +2898,23 @@ def go_deps():
         name = "com_github_jfcg_rng",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/jfcg/rng",
-        sum = "h1:wCAgNN4UaNAL7pMHNkXjHzPuNkNmvVa0vzk5ntYl9gY=",
-        version = "v1.0.4",
+        sum = "h1:Ii8j26J7OB257wwkV5Lnv0nPIzlSXHKmW6ON3TESPPM=",
+        version = "v1.2.1",
     )
     go_repository(
-        name = "com_github_jfcg_sixb",
+        name = "com_github_jfcg_sixb_v3",
         build_file_proto_mode = "disable_global",
-        importpath = "github.com/jfcg/sixb",
-        sum = "h1:BKPp/mIFCkKnnqhbgasI4wO/BYas6NHNcUCowUfTzSI=",
-        version = "v1.3.8",
+        importpath = "github.com/jfcg/sixb/v3",
+        sum = "h1:XNrHKvLE8vFEV7XTzchItp1ynOu/NOEorE8kpJ4zFls=",
+        version = "v3.0.0",
     )
     go_repository(
         name = "com_github_jfcg_sorty_v2",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/jfcg/sorty/v2",
-        sum = "h1:EjrVSL3cDRxBt/ehiYCIv10F7YHYbTzEmdv7WbkkN1k=",
-        version = "v2.1.0",
+        replace = "github.com/D3Hunter/sorty/v2",
+        sum = "h1:mOTYJgqPmXX2MwWzxikiP2gMiqoDv54WP4txBpdEhbQ=",
+        version = "v2.1.4-0.20261214052534-fd8350814444",
     )
     go_repository(
         name = "com_github_jgautheron_goconst",
@@ -4113,8 +4121,8 @@ def go_deps():
         name = "com_github_pingcap_metering_sdk",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/pingcap/metering_sdk",
-        sum = "h1:8gzQg9J2ENtsZKgXpum7Set5Ga/crKGqap5nlGoqAZQ=",
-        version = "v0.0.0-20260814062708-9e3b68cd9adf",
+        sum = "h1:ZGvCoF2XvB5oxD5pQNl0jIH2E3lswpHtAP1NHNCi4ME=",
+        version = "v0.0.0-20261118092607-18aaee053664",
     )
     go_repository(
         name = "com_github_pingcap_sysutil",
@@ -4127,8 +4135,8 @@ def go_deps():
         name = "com_github_pingcap_tipb",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/pingcap/tipb",
-        sum = "h1:cUXlcHgqq/LfYp/pXVpreJt8994mB9creB/NtPR7xrY=",
-        version = "v0.0.0-20261015020031-7adb3bb014c4",
+        sum = "h1:DS5vPCgwzNu3Tp61K2KBicIgy3Ny1qwoLixepAnJsls=",
+        version = "v0.0.0-20261119104349-50c2ce536d1a",
     )
     go_repository(
         name = "com_github_pkg_browser",
@@ -4884,16 +4892,16 @@ def go_deps():
         build_tags = ["nextgen", "intest"],
         build_file_proto_mode = "disable_global",
         importpath = "github.com/tikv/client-go/v2",
-        sum = "h1:ghGOAXTLSkpVZQHpgVnZXiktcMZMxMQwhFT/YwLxYiU=",
-        version = "v2.0.8-0.20261118060352-2e737721f509",
+        sum = "h1:6Su5OIUtDHDQHz74G7X0ThfnHV3Qna9Y8wPzoltG1kI=",
+        version = "v2.0.8-0.20261210061849-fd38ce5d11a7",
     )
     go_repository(
         name = "com_github_tikv_pd_client",
         build_tags = ["nextgen", "intest"],
         build_file_proto_mode = "disable_global",
         importpath = "github.com/tikv/pd/client",
-        sum = "h1:MNQV0KF3mmTrvMSN6ysujB3R1guH3WS3RpY5DWnIf3s=",
-        version = "v0.0.0-20261106103153-dbc621c03214",
+        sum = "h1:R0Ijy0sooyj8RzU0f8L0KfZ2raeI3rlXD+irzkPy4kE=",
+        version = "v0.0.0-20261208034717-d5c1ba0823cb",
     )
     go_repository(
         name = "com_github_timakin_bodyclose",
@@ -5069,6 +5077,27 @@ def go_deps():
         importpath = "github.com/vmihailenco/tagparser/v2",
         sum = "h1:y09buUbR+b5aycVFQs/g70pqKVZNBmxwAhO7/IwNM9g=",
         version = "v2.0.0",
+    )
+    go_repository(
+        name = "com_github_volcengine_ve_tos_golang_sdk_v2",
+        build_file_proto_mode = "disable_global",
+        importpath = "github.com/volcengine/ve-tos-golang-sdk/v2",
+        sum = "h1:SgeT0P7CWZew0z5iKAZo4zmeyMocZcvYAwNezupwgxE=",
+        version = "v2.9.2",
+    )
+    go_repository(
+        name = "com_github_volcengine_volc_sdk_golang",
+        build_file_proto_mode = "disable_global",
+        importpath = "github.com/volcengine/volc-sdk-golang",
+        sum = "h1:anOslb2Qp6ywnsbyq9jqR0ljuO63kg9PY+4OehIk5R8=",
+        version = "v1.0.23",
+    )
+    go_repository(
+        name = "com_github_volcengine_volcengine_go_sdk",
+        build_file_proto_mode = "disable_global",
+        importpath = "github.com/volcengine/volcengine-go-sdk",
+        sum = "h1:TK5yfSmLgeWZ0ufO2tBzIS6KdSu1b/A8D/soTXAuRhg=",
+        version = "v1.2.24",
     )
     go_repository(
         name = "com_github_vultr_govultr_v3",

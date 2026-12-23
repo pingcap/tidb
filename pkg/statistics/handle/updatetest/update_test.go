@@ -714,27 +714,23 @@ func TestMergeTopN(t *testing.T) {
 			}
 			topNs = append(topNs, topN)
 		}
-		topN, remainTopN := statistics.MergeTopN(topNs, uint32(n))
-		cnt := len(topN.TopN)
-		var minTopNCnt uint64
+		topN := statistics.MergeTopN(topNs, uint32(n))
+		require.Len(t, topN.TopN, min(n, len(res)))
+		inTopN := make(map[int]struct{}, len(topN.TopN))
+		minTopNCnt := topN.TopN[0].Count
 		for _, topNMeta := range topN.TopN {
 			val, err := strconv.Atoi(string(topNMeta.Encoded))
 			require.NoError(t, err)
 			require.Equal(t, res[val], topNMeta.Count)
-			minTopNCnt = topNMeta.Count
+			inTopN[val] = struct{}{}
+			minTopNCnt = min(minTopNCnt, topNMeta.Count)
 		}
-		if remainTopN != nil {
-			cnt += len(remainTopN)
-			for _, remainTopNMeta := range remainTopN {
-				val, err := strconv.Atoi(string(remainTopNMeta.Encoded))
-				require.NoError(t, err)
-				require.Equal(t, res[val], remainTopNMeta.Count)
-				// The count of value in remainTopN may equal to the min count of value in TopN.
-				ok = minTopNCnt >= remainTopNMeta.Count
-				require.Equal(t, true, ok)
+		for val, cnt := range res {
+			if _, ok := inTopN[val]; !ok {
+				// The count of a value outside TopN may equal to the min count of value in TopN.
+				require.LessOrEqual(t, cnt, minTopNCnt)
 			}
 		}
-		require.Equal(t, len(res), cnt)
 	}
 }
 

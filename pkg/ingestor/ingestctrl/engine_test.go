@@ -31,13 +31,17 @@ import (
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/google/uuid"
+	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/lightning/backend"
+	"github.com/pingcap/tidb/pkg/lightning/backend/kv"
 	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/lightning/membuf"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/oracle"
+	"go.uber.org/atomic"
 )
 
 func makePebbleDB(t *testing.T, opt *pebble.Options) (*pebble.DB, string) {
@@ -48,6 +52,188 @@ func makePebbleDB(t *testing.T, opt *pebble.Options) (*pebble.DB, string) {
 	err = os.Mkdir(tmpPath, 0o755)
 	require.NoError(t, err)
 	return db, tmpPath
+}
+
+func TestSSTIngestDiskHeadroom(t *testing.T) {
+	const storageSize = "github.com/pingcap/tidb/pkg/lightning/common/GetStorageSize"
+	for _, tc := range []struct {
+		name        string
+		probeFails  bool
+		mergeFails  bool
+		removeInput bool
+		singleFile  bool
+		wantErr     string
+	}{
+		{name: "insufficient space"},
+		{name: "disk probe fails", probeFails: true},
+		{name: "single SST", singleFile: true},
+		{name: "merge fails", mergeFails: true, wantErr: "mocked error in mergeSSTs"},
+		{name: "direct ingestion fails", removeInput: true, wantErr: "input-0.sst"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, dir := makePebbleDB(t, &pebble.Options{DisableWAL: true})
+			defer func() { require.NoError(t, db.Close()) }()
+			ctx, cancel := context.WithCancel(context.Background())
+			e := &Engine{
+				ctx: ctx, cancel: cancel, sstDir: dir,
+				sstMetasChan: make(chan metaOrFlush, 3),
+				config: backend.LocalEngineConfig{
+					Compact:            true,
+					CompactThreshold:   math.MaxInt64,
+					CompactConcurrency: 1,
+					SkipMergeOnLowDisk: true,
+				},
+				logger: log.L(),
+			}
+			e.db.Store(db)
+			e.sstIngester = e.newDBSSTIngester()
+			if tc.probeFails {
+				e.sstDir = filepath.Join(dir, "missing")
+				_, err := common.GetStorageSize(e.sstDir)
+				require.Error(t, err)
+			} else if tc.mergeFails {
+				testfailpoint.Enable(t, storageSize, "return(1073741824)")
+				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/mockErrInMergeSSTs", "return(true)")
+			} else {
+				testfailpoint.Enable(t, storageSize, "return(1)")
+			}
+
+			e.wg.Add(1)
+			go e.ingestSSTLoop()
+			defer func() {
+				cancel()
+				e.wg.Wait()
+			}()
+
+			keys := []string{"b", "a", "a"}
+			if tc.singleFile {
+				keys = keys[:1]
+			}
+			for i, key := range keys {
+				path := filepath.Join(dir, fmt.Sprintf("input-%d.sst", i))
+				writer, err := newSSTWriter(path, 16*1024)
+				require.NoError(t, err)
+				sw := &sstWriter{sstMeta: &sstMeta{path: path}, writer: writer}
+				require.NoError(t, sw.writeKVs([]common.KvPair{{Key: []byte(key), Val: []byte("value")}}))
+				meta, err := sw.close()
+				require.NoError(t, err)
+				if tc.removeInput && i == 0 {
+					require.NoError(t, os.Remove(path))
+				}
+				e.pendingFileSize.Add(meta.fileSize)
+				_, err = e.enqueueSST(ctx, meta)
+				require.NoError(t, err)
+			}
+			flushCtx, stopFlush := context.WithTimeout(context.Background(), 10*time.Second)
+			defer stopFlush()
+			err := e.flushEngineWithoutLock(flushCtx)
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				require.ErrorContains(t, e.ingestErr.Get(), tc.wantErr)
+				require.Zero(t, e.finishedMetaSeq.Load())
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, e.ingestErr.Get())
+			require.Zero(t, e.pendingFileSize.Load())
+			require.Equal(t, int32(len(keys)), e.finishedMetaSeq.Load())
+			// Merging coalesces overlapping keys, while direct ingestion processes all input KVs.
+			require.Equal(t, int64(len(keys)), e.Length.Load())
+			for _, key := range keys {
+				value, closer, err := db.Get([]byte(key))
+				require.NoError(t, err)
+				require.Equal(t, []byte("value"), value)
+				require.NoError(t, closer.Close())
+			}
+		})
+	}
+
+	t.Run("concurrent reservations preserve headroom", func(t *testing.T) {
+		testfailpoint.Enable(t, storageSize, "return(100)")
+		dir := t.TempDir()
+		release, err := reserveSSTMergeDiskSpace(dir, 45, 45)
+		require.NoError(t, err)
+		t.Cleanup(release.release)
+		_, err = reserveSSTMergeDiskSpace(dir, 45, 45)
+		require.ErrorContains(t, err, "insufficient disk space for SST merge")
+	})
+
+	t.Run("processed KV bytes free space for another merge", func(t *testing.T) {
+		const mib = 1 << 20
+		testfailpoint.Enable(t, storageSize, "return(419430400)")
+		dir := t.TempDir()
+		first, err := reserveSSTMergeDiskSpace(dir, 200*mib, 200*mib)
+		require.NoError(t, err)
+		t.Cleanup(first.release)
+		_, err = reserveSSTMergeDiskSpace(dir, 200*mib, 200*mib)
+		require.ErrorContains(t, err, "insufficient disk space for SST merge")
+
+		first.advance(100 * mib)
+		second, err := reserveSSTMergeDiskSpace(dir, 200*mib, 200*mib)
+		require.NoError(t, err)
+		second.release()
+		first.release()
+		third, err := reserveSSTMergeDiskSpace(dir, 300*mib, 300*mib)
+		require.NoError(t, err)
+		third.release()
+	})
+}
+
+func TestSSTMergeReleasesDiskReservation(t *testing.T) {
+	const storageSize = "github.com/pingcap/tidb/pkg/lightning/common/GetStorageSize"
+	for _, tc := range []struct {
+		name             string
+		removeFirstInput bool
+	}{
+		{name: "successful merge"},
+		{name: "failure after reservation", removeFirstInput: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			metas := make([]*sstMeta, 0, 2)
+			var budget uint64
+			for i, key := range []string{"a", "b"} {
+				path := filepath.Join(dir, fmt.Sprintf("input-%d.sst", i))
+				writer, err := newSSTWriter(path, 16*1024)
+				require.NoError(t, err)
+				sw := &sstWriter{sstMeta: &sstMeta{path: path}, writer: writer}
+				require.NoError(t, sw.writeKVs([]common.KvPair{{Key: []byte(key), Val: []byte("value")}}))
+				meta, err := sw.close()
+				require.NoError(t, err)
+				metas = append(metas, meta)
+				budget += uint64(meta.fileSize)
+			}
+			testfailpoint.Enable(t, storageSize, fmt.Sprintf("return(%d)", 2*budget))
+			e := &Engine{config: backend.LocalEngineConfig{SkipMergeOnLowDisk: true}, logger: log.L()}
+			e.pendingFileSize.Store(int64(budget))
+			if tc.removeFirstInput {
+				require.NoError(t, os.Remove(metas[0].path))
+			}
+			merged, err := e.newDBSSTIngester().mergeSSTs(metas, dir, 16*1024)
+			if tc.removeFirstInput {
+				require.ErrorContains(t, err, "input-0.sst")
+				require.Nil(t, merged)
+			} else {
+				require.NoError(t, err)
+				require.NotNil(t, merged)
+				// Source SST removal runs asynchronously after a successful merge.
+				require.Eventually(t, func() bool {
+					if e.pendingFileSize.Load() != 0 {
+						return false
+					}
+					for _, meta := range metas {
+						if _, err := os.Stat(meta.path); !os.IsNotExist(err) {
+							return false
+						}
+					}
+					return true
+				}, 5*time.Second, 10*time.Millisecond)
+			}
+			reservation, err := reserveSSTMergeDiskSpace(dir, budget, budget)
+			require.NoError(t, err)
+			reservation.release()
+		})
+	}
 }
 
 func TestAppendRowsSortedWithReusedKeyBuffer(t *testing.T) {
@@ -65,16 +251,102 @@ func TestAppendRowsSortedWithReusedKeyBuffer(t *testing.T) {
 		{Key: []byte("b"), Val: []byte("2"), RowID: common.EncodeIntRowID(1)},
 	}
 
+	w.Lock()
+	defer w.Unlock()
 	var expectedSize int64
 	for _, pair := range kvs {
 		require.NoError(t, w.appendRowsSorted([]common.KvPair{pair}))
 		expectedSize += int64(keyAdapter.EncodedLen(pair.Key, pair.RowID) + len(pair.Val))
 	}
 
-	meta, err := w.writer.Load().close()
+	meta, err := w.writer.close()
 	require.NoError(t, err)
 	require.Equal(t, int64(len(kvs)), meta.totalCount)
 	require.Equal(t, expectedSize, meta.totalSize)
+}
+
+func TestWriterConcurrentAppendFlush(t *testing.T) {
+	const rowCount = 128
+	ctx := context.Background()
+	w := &Writer{
+		engine: &Engine{
+			ctx:          ctx,
+			sstDir:       t.TempDir(),
+			sstMetasChan: make(chan metaOrFlush, rowCount),
+			keyAdapter:   common.NoopKeyAdapter{},
+			logger:       log.L(),
+		},
+		isKVSorted: true,
+		tikvCodec:  keyspace.CodecV1,
+	}
+	appendRow := func(i int) error {
+		rows := kv.MakeRowsFromKvPairs([]common.KvPair{{
+			Key: []byte(fmt.Sprintf("%08d", i)), Val: []byte("value"),
+		}})
+		return w.AppendRows(ctx, nil, rows)
+	}
+	require.NoError(t, appendRow(0))
+
+	// Start both goroutines while holding the mutex. The seeded row makes the
+	// first flush nonempty, and later appends run after that flush completes.
+	w.Lock()
+	ready := make(chan struct{}, 2)
+	firstFlushDone := make(chan struct{})
+	errs := make(chan error, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		ready <- struct{}{}
+		if err := appendRow(1); err != nil {
+			errs <- err
+			return
+		}
+		<-firstFlushDone
+		for i := 2; i < rowCount; i++ {
+			if err := appendRow(i); err != nil {
+				errs <- err
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		ready <- struct{}{}
+		_ = w.EstimatedSize()
+		err := w.flush(ctx)
+		close(firstFlushDone)
+		if err != nil {
+			errs <- err
+			return
+		}
+		for range rowCount - 1 {
+			// Size estimates are read without taking the writer mutex.
+			_ = w.EstimatedSize()
+			if err := w.flush(ctx); err != nil {
+				errs <- err
+				return
+			}
+		}
+	}()
+	<-ready
+	<-ready
+	w.Unlock()
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	require.NoError(t, w.flush(ctx))
+
+	close(w.engine.sstMetasChan)
+	var totalCount, totalSize int64
+	for m := range w.engine.sstMetasChan {
+		totalCount += m.meta.totalCount
+		totalSize += m.meta.totalSize
+	}
+	require.EqualValues(t, rowCount, totalCount)
+	require.EqualValues(t, rowCount*(8+len("value")), totalSize)
 }
 
 func TestSSTWriterWriteKVsWithReusedKeyBuffer(t *testing.T) {
@@ -151,6 +423,31 @@ func TestGetEngineSizeWhenImport(t *testing.T) {
 	require.NoError(t, f.Close())
 }
 
+func TestEngineSizeDuringDirectIngest(t *testing.T) {
+	db, dir := makePebbleDB(t, nil)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	e := &Engine{sstDir: dir, logger: log.L()}
+	e.db.Store(db)
+	e.sstIngester = e.newDBSSTIngester()
+
+	w := &Writer{engine: e}
+	sw, err := w.createSSTWriter()
+	require.NoError(t, err)
+	require.NoError(t, sw.writeKVs([]common.KvPair{{Key: []byte("key"), Val: []byte("value")}}))
+	meta, err := sw.close()
+	require.NoError(t, err)
+	e.pendingFileSize.Store(meta.fileSize)
+
+	// Finish ingestion after Pebble's snapshot, so only the pending bytes can cover this SST.
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/afterEnginePebbleMetrics", func() {
+		require.NoError(t, e.batchIngestSSTs([]*sstMeta{meta}, false))
+	})
+	size := e.getEngineFileSize()
+	require.Zero(t, e.pendingFileSize.Load())
+	require.Equal(t, meta.fileSize, db.Metrics().Total().Size)
+	require.Equal(t, meta.fileSize, size.DiskSize)
+}
+
 func TestIngestSSTWithClosedEngine(t *testing.T) {
 	opt := &pebble.Options{
 		MemTableSize:             1024 * 1024,
@@ -175,7 +472,7 @@ func TestIngestSSTWithClosedEngine(t *testing.T) {
 	}
 	f.TS = oracle.GoTimeToTS(time.Now())
 	f.db.Store(db)
-	f.sstIngester = dbSSTIngester{e: f}
+	f.sstIngester = f.newDBSSTIngester()
 	sstPath := path.Join(tmpPath, uuid.New().String()+".sst")
 	file, err := vfs.Default.Create(sstPath)
 	require.NoError(t, err)
@@ -200,6 +497,45 @@ func TestIngestSSTWithClosedEngine(t *testing.T) {
 			path: sstPath,
 		},
 	}), errorEngineClosed)
+}
+
+func TestDBSSTIngesterUsesCurrentDB(t *testing.T) {
+	firstDB, sstDir := makePebbleDB(t, nil)
+	t.Cleanup(func() { require.NoError(t, firstDB.Close()) })
+	secondDB, _ := makePebbleDB(t, nil)
+	t.Cleanup(func() { require.NoError(t, secondDB.Close()) })
+
+	var db atomic.Pointer[pebble.DB]
+	var pendingFileSize atomic.Int64
+	ingester := dbSSTIngester{db: &db, logger: log.L(), pendingFileSize: &pendingFileSize}
+	writeSST := func(key string) *sstMeta {
+		sstPath := filepath.Join(sstDir, key+".sst")
+		writer, err := newSSTWriter(sstPath, 0)
+		require.NoError(t, err)
+		sw := &sstWriter{sstMeta: &sstMeta{path: sstPath}, writer: writer, logger: log.L()}
+		require.NoError(t, sw.writeKVs([]common.KvPair{{Key: []byte(key), Val: []byte("value")}}))
+		meta, err := sw.close()
+		require.NoError(t, err)
+		return meta
+	}
+
+	db.Store(firstDB)
+	require.NoError(t, ingester.ingest([]*sstMeta{writeSST("first")}))
+	db.Store(secondDB)
+	require.NoError(t, ingester.ingest([]*sstMeta{writeSST("second")}))
+
+	_, closer, err := firstDB.Get([]byte("second"))
+	if closer != nil {
+		require.NoError(t, closer.Close())
+	}
+	require.ErrorIs(t, err, pebble.ErrNotFound)
+	value, closer, err := secondDB.Get([]byte("second"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("value"), value)
+	require.NoError(t, closer.Close())
+
+	db.Store(nil)
+	require.ErrorIs(t, ingester.ingest([]*sstMeta{writeSST("closed")}), errorEngineClosed)
 }
 
 func TestGetFirstAndLastKey(t *testing.T) {

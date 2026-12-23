@@ -18,6 +18,28 @@ import (
 	"fmt"
 )
 
+// HistogramOptions holds the limits and the adjustments allowed for one
+// physical target. Workers must not infer the policy from process globals:
+// the statement may belong to another keyspace or predate a settings change.
+type HistogramOptions struct {
+	NumBuckets           uint64
+	NumTopN              uint64
+	AllowTopNPruning     bool
+	AllowBucketReduction bool
+}
+
+// AnalyzeOptions holds the resolved execution options for a table or partition.
+// A negative rate requests automatic selection. NumSamples takes precedence
+// over SampleRate when nonzero.
+type AnalyzeOptions struct {
+	Histogram     HistogramOptions
+	NumSamples    uint64
+	SampleRate    float64
+	NDVRate       float64
+	CMSketchWidth uint64
+	CMSketchDepth uint64
+}
+
 // NonPartitionTableID is the partition id for non-partition table.
 const NonPartitionTableID = -1
 
@@ -66,7 +88,6 @@ func (h *AnalyzeTableID) Equals(t *AnalyzeTableID) bool {
 // Also represents the list of analyze result for all indexes when idIndex is 1.
 type AnalyzeResult struct {
 	Hist    []*Histogram
-	Cms     []*CMSketch
 	TopNs   []*TopN
 	Fms     []*FMSketch
 	IsIndex int

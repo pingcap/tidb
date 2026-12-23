@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/tidb/pkg/ingestor/errdef"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/lightning/common"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
 	utilmock "github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/prometheus/client_golang/prometheus"
@@ -177,6 +178,7 @@ func TestSchedulerOnNextStage(t *testing.T) {
 	schExt.EXPECT().OnNextSubtasksBatch(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 		Return(subtaskMetas, nil)
 	taskMgr.EXPECT().GetUsedSlotsOnNodes(gomock.Any()).Return(nil, nil)
+	taskMgr.EXPECT().GetActiveSubtasks(gomock.Any(), task.ID).Return(nil, nil)
 	taskMgr.EXPECT().SwitchTaskStepInBatch(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 	kv.TxnTotalSizeLimit.Store(1)
 	require.NoError(t, sch.Switch2NextStep())
@@ -187,6 +189,7 @@ func TestSchedulerOnNextStage(t *testing.T) {
 	schExt.EXPECT().OnNextSubtasksBatch(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 		Return(subtaskMetas, nil)
 	taskMgr.EXPECT().GetUsedSlotsOnNodes(gomock.Any()).Return(nil, nil)
+	taskMgr.EXPECT().GetActiveSubtasks(gomock.Any(), task.ID).Return(nil, nil)
 	taskMgr.EXPECT().SwitchTaskStepInBatch(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 		Return(errors.Annotatef(storage.ErrUnstableSubtasks, "expected %d, got %d",
 			2, 100))
@@ -208,6 +211,230 @@ func TestSchedulerOnNextStage(t *testing.T) {
 	kv.TxnTotalSizeLimit.Store(config.DefTxnTotalSizeLimit)
 	require.NoError(t, sch.Switch2NextStep())
 	require.True(t, ctrl.Satisfied())
+}
+
+func TestSchedulerScheduleSubtasksToNodesWithEnoughSlots(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		nodes        []string
+		maxNodeCount int
+		usedSlots    map[string]int
+		execIDs      []string
+	}{
+		{
+			name:         "only one node has enough slots",
+			nodes:        []string{"n1", "n2", "n3"},
+			maxNodeCount: 1,
+			usedSlots:    map[string]int{"n1": 3, "n2": 1},
+			execIDs:      []string{"n3", "n3"},
+		},
+		{
+			name:         "cap nodes after filtering",
+			nodes:        []string{"n1", "n2", "n3"},
+			maxNodeCount: 1,
+			usedSlots:    map[string]int{"n1": 3},
+			execIDs:      []string{"n2", "n2"},
+		},
+		{
+			name:         "cap nodes after filtering with max node count 2",
+			nodes:        []string{"n1", "n2", "n3", "n4"},
+			maxNodeCount: 2,
+			usedSlots:    map[string]int{"n1": 3, "n3": 3},
+			execIDs:      []string{"n2", "n4"},
+		},
+		{
+			name:         "cap fallback when all nodes are full",
+			nodes:        []string{"n1", "n2", "n3"},
+			maxNodeCount: 1,
+			usedSlots:    map[string]int{"n1": 3, "n2": 3, "n3": 3},
+			execIDs:      []string{"n1", "n1"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+			taskMgr := mock.NewMockTaskManager(ctrl)
+			schExt := schmock.NewMockExtension(ctrl)
+			task := proto.Task{
+				TaskBase: proto.TaskBase{
+					ID:            1,
+					State:         proto.TaskStatePending,
+					Step:          proto.StepInit,
+					RequiredSlots: 3,
+					MaxNodeCount:  tc.maxNodeCount,
+				},
+			}
+			sch := createScheduler(&task, true, taskMgr, ctrl)
+			sch.Extension = schExt
+			sch.slotMgr.updateCapacity(3)
+			managedNodes := make([]proto.ManagedNode, 0, len(tc.nodes))
+			for _, id := range tc.nodes {
+				managedNodes = append(managedNodes, proto.ManagedNode{ID: id})
+			}
+			sch.nodeMgr.nodes.Store(&managedNodes)
+
+			schExt.EXPECT().GetNextStep(gomock.Any()).Return(proto.StepOne)
+			schExt.EXPECT().GetEligibleInstances(gomock.Any(), gomock.Any()).Return(nil, nil)
+			schExt.EXPECT().OnNextSubtasksBatch(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, _ storage.TaskHandle, _ *proto.Task, nodeCnt int, _ proto.Step) ([][]byte, error) {
+					require.Equal(t, tc.maxNodeCount, nodeCnt)
+					return [][]byte{[]byte(`{}`), []byte(`{}`)}, nil
+				})
+			taskMgr.EXPECT().GetUsedSlotsOnNodes(gomock.Any()).Return(tc.usedSlots, nil)
+			var execIDs []string
+			taskMgr.EXPECT().SwitchTaskStep(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, _ *proto.Task, _ proto.TaskState, _ proto.Step, subtasks []*proto.Subtask) error {
+					for _, st := range subtasks {
+						execIDs = append(execIDs, st.ExecID)
+					}
+					return nil
+				})
+			require.NoError(t, sch.Switch2NextStep())
+			require.Equal(t, tc.execIDs, execIDs)
+			require.True(t, ctrl.Satisfied())
+		})
+	}
+}
+
+func TestSchedulerBatchRecoveryKeepsMaxNodeCount(t *testing.T) {
+	bak := kv.TxnTotalSizeLimit.Load()
+	t.Cleanup(func() {
+		kv.TxnTotalSizeLimit.Store(bak)
+	})
+	kv.TxnTotalSizeLimit.Store(1)
+
+	for _, tc := range []struct {
+		name               string
+		nodes              []string
+		maxNodeCount       int
+		usedSlots          map[string]int
+		existing           []*proto.SubtaskBase
+		subtaskCnt         int
+		wantNewExecIDs     []string
+		wantDistinctExecID []string
+	}{
+		{
+			name:         "keep existing host for max node count 1",
+			nodes:        []string{"n1", "n2"},
+			maxNodeCount: 1,
+			usedSlots:    map[string]int{"n1": 3},
+			existing: []*proto.SubtaskBase{
+				{ID: 1, Step: proto.StepOne, ExecID: "n1", State: proto.SubtaskStatePending, Ordinal: 1},
+				{ID: 2, Step: proto.StepOne, ExecID: "n1", State: proto.SubtaskStatePending, Ordinal: 2},
+			},
+			subtaskCnt:         4,
+			wantNewExecIDs:     []string{"n1", "n1"},
+			wantDistinctExecID: []string{"n1"},
+		},
+		{
+			name:         "keep existing host and fill remaining cap from free nodes",
+			nodes:        []string{"n1", "n2", "n3"},
+			maxNodeCount: 2,
+			usedSlots:    map[string]int{"n1": 3, "n2": 3},
+			existing: []*proto.SubtaskBase{
+				{ID: 1, Step: proto.StepOne, ExecID: "n1", State: proto.SubtaskStatePending, Ordinal: 1},
+			},
+			subtaskCnt:         4,
+			wantNewExecIDs:     []string{"n3", "n1", "n3"},
+			wantDistinctExecID: []string{"n1", "n3"},
+		},
+		{
+			name:         "keep existing hosts at max node count without adding idle node",
+			nodes:        []string{"n1", "n2", "n3"},
+			maxNodeCount: 2,
+			usedSlots:    map[string]int{"n1": 3, "n2": 3},
+			existing: []*proto.SubtaskBase{
+				{ID: 1, Step: proto.StepOne, ExecID: "n1", State: proto.SubtaskStatePending, Ordinal: 1},
+				{ID: 2, Step: proto.StepOne, ExecID: "n2", State: proto.SubtaskStatePending, Ordinal: 2},
+			},
+			subtaskCnt:         4,
+			wantNewExecIDs:     []string{"n1", "n2"},
+			wantDistinctExecID: []string{"n1", "n2"},
+		},
+		{
+			name:         "ignore dead existing host on recovery",
+			nodes:        []string{"n2", "n3"},
+			maxNodeCount: 1,
+			usedSlots:    map[string]int{"n1": 3},
+			existing: []*proto.SubtaskBase{
+				{ID: 1, Step: proto.StepOne, ExecID: "n1", State: proto.SubtaskStatePending, Ordinal: 1},
+			},
+			subtaskCnt:         3,
+			wantNewExecIDs:     []string{"n2", "n2"},
+			wantDistinctExecID: []string{"n1", "n2"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+			taskMgr := mock.NewMockTaskManager(ctrl)
+			schExt := schmock.NewMockExtension(ctrl)
+			task := proto.Task{
+				TaskBase: proto.TaskBase{
+					ID:            1,
+					State:         proto.TaskStatePending,
+					Step:          proto.StepInit,
+					RequiredSlots: 3,
+					MaxNodeCount:  tc.maxNodeCount,
+				},
+			}
+			sch := createScheduler(&task, true, taskMgr, ctrl)
+			sch.Extension = schExt
+			sch.slotMgr.updateCapacity(3)
+			managedNodes := make([]proto.ManagedNode, 0, len(tc.nodes))
+			for _, id := range tc.nodes {
+				managedNodes = append(managedNodes, proto.ManagedNode{ID: id})
+			}
+			sch.nodeMgr.nodes.Store(&managedNodes)
+
+			metas := make([][]byte, tc.subtaskCnt)
+			for i := range metas {
+				metas[i] = fmt.Appendf(nil, `{"i":%d}`, i+1)
+			}
+			schExt.EXPECT().GetNextStep(gomock.Any()).Return(proto.StepOne)
+			schExt.EXPECT().GetEligibleInstances(gomock.Any(), gomock.Any()).Return(nil, nil)
+			schExt.EXPECT().OnNextSubtasksBatch(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+				Return(metas, nil)
+			taskMgr.EXPECT().GetUsedSlotsOnNodes(gomock.Any()).Return(tc.usedSlots, nil)
+			taskMgr.EXPECT().GetActiveSubtasks(gomock.Any(), task.ID).Return(tc.existing, nil)
+
+			var inserted []*proto.Subtask
+			taskMgr.EXPECT().SwitchTaskStepInBatch(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, _ *proto.Task, _ proto.TaskState, _ proto.Step, subtasks []*proto.Subtask) error {
+					inserted = append(inserted, subtasks[len(tc.existing):]...)
+					return nil
+				})
+			require.NoError(t, sch.Switch2NextStep())
+
+			var ordinals []int
+			distinctSet := make(map[string]struct{})
+			var distinct []string
+			for _, st := range tc.existing {
+				ordinals = append(ordinals, st.Ordinal)
+				if _, ok := distinctSet[st.ExecID]; !ok {
+					distinctSet[st.ExecID] = struct{}{}
+					distinct = append(distinct, st.ExecID)
+				}
+			}
+			newExecIDs := make([]string, 0, len(inserted))
+			for _, st := range inserted {
+				ordinals = append(ordinals, st.Ordinal)
+				newExecIDs = append(newExecIDs, st.ExecID)
+				if _, ok := distinctSet[st.ExecID]; !ok {
+					distinctSet[st.ExecID] = struct{}{}
+					distinct = append(distinct, st.ExecID)
+				}
+			}
+			wantOrdinals := make([]int, tc.subtaskCnt)
+			for i := range wantOrdinals {
+				wantOrdinals[i] = i + 1
+			}
+			require.Equal(t, wantOrdinals, ordinals)
+			require.Equal(t, tc.wantNewExecIDs, newExecIDs)
+			require.Equal(t, tc.wantDistinctExecID, distinct)
+			require.True(t, ctrl.Satisfied())
+		})
+	}
 }
 
 func TestGetEligibleNodes(t *testing.T) {
@@ -420,6 +647,7 @@ func TestSchedulerNotAllocateSlots(t *testing.T) {
 		return &cloneTask.TaskBase, nil
 	})
 
+	taskMgr.EXPECT().CancelPausedSubtasks(gomock.Any(), cloneTask.ID).Return(nil)
 	taskMgr.EXPECT().GetSubtaskCntGroupByStates(gomock.Any(), cloneTask.ID, cloneTask.Step).Return(map[proto.SubtaskState]int64{
 		proto.SubtaskStatePending: 0,
 		proto.SubtaskStateRunning: 0}, nil)
@@ -561,6 +789,18 @@ func TestSchedulerMaintainTaskFields(t *testing.T) {
 	t.Run("test onResuming", func(t *testing.T) {
 		scheduler.task.Store(&schTask)
 
+		// finish resuming once paused subtasks are 0 even if running subtasks remain
+		taskMgr.EXPECT().GetSubtaskCntGroupByStates(gomock.Any(), task.ID, gomock.Any()).Return(map[proto.SubtaskState]int64{
+			proto.SubtaskStateRunning: 1,
+		}, nil)
+		taskMgr.EXPECT().ResumedTask(gomock.Any(), task.ID).Return(nil)
+		require.NoError(t, scheduler.onResuming())
+		tmpTask := task
+		tmpTask.State = proto.TaskStateRunning
+		require.Equal(t, *scheduler.getTaskClone(), tmpTask)
+		require.True(t, ctrl.Satisfied())
+
+		scheduler.task.Store(&schTask)
 		taskMgr.EXPECT().GetSubtaskCntGroupByStates(gomock.Any(), task.ID, gomock.Any()).Return(nil, nil)
 		taskMgr.EXPECT().ResumedTask(gomock.Any(), task.ID).Return(fmt.Errorf("resume err"))
 		require.ErrorContains(t, scheduler.onResuming(), "resume err")
@@ -571,7 +811,7 @@ func TestSchedulerMaintainTaskFields(t *testing.T) {
 		taskMgr.EXPECT().GetSubtaskCntGroupByStates(gomock.Any(), task.ID, gomock.Any()).Return(nil, nil)
 		taskMgr.EXPECT().ResumedTask(gomock.Any(), task.ID).Return(nil)
 		require.NoError(t, scheduler.onResuming())
-		tmpTask := task
+		tmpTask = task
 		tmpTask.State = proto.TaskStateRunning
 		require.Equal(t, *scheduler.getTaskClone(), tmpTask)
 		require.True(t, ctrl.Satisfied())
@@ -580,17 +820,38 @@ func TestSchedulerMaintainTaskFields(t *testing.T) {
 	t.Run("test onReverting", func(t *testing.T) {
 		scheduler.task.Store(&schTask)
 
-		taskMgr.EXPECT().GetSubtaskCntGroupByStates(gomock.Any(), task.ID, gomock.Any()).Return(nil, nil)
-		schExt.EXPECT().OnDone(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
-		taskMgr.EXPECT().RevertedTask(gomock.Any(), task.ID).Return(fmt.Errorf("reverted err"))
+		// paused subtasks must be drained before checking current step or calling OnDone/RevertedTask
+		taskMgr.EXPECT().CancelPausedSubtasks(gomock.Any(), task.ID).Return(fmt.Errorf("cancel paused err"))
+		require.ErrorContains(t, scheduler.onReverting(), "cancel paused err")
+		require.Equal(t, *scheduler.getTaskClone(), task)
+		require.True(t, ctrl.Satisfied())
+
+		gomock.InOrder(
+			taskMgr.EXPECT().CancelPausedSubtasks(gomock.Any(), task.ID).Return(nil),
+			taskMgr.EXPECT().GetSubtaskCntGroupByStates(gomock.Any(), task.ID, task.Step).Return(nil, nil),
+			schExt.EXPECT().OnDone(gomock.Any(), gomock.Any(), gomock.Any()).Return(fmt.Errorf("on done err")),
+		)
+		require.ErrorContains(t, scheduler.onReverting(), "on done err")
+		require.Equal(t, *scheduler.getTaskClone(), task)
+		require.True(t, ctrl.Satisfied())
+
+		gomock.InOrder(
+			taskMgr.EXPECT().CancelPausedSubtasks(gomock.Any(), task.ID).Return(nil),
+			taskMgr.EXPECT().GetSubtaskCntGroupByStates(gomock.Any(), task.ID, task.Step).Return(nil, nil),
+			schExt.EXPECT().OnDone(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil),
+			taskMgr.EXPECT().RevertedTask(gomock.Any(), task.ID).Return(fmt.Errorf("reverted err")),
+		)
 		require.ErrorContains(t, scheduler.onReverting(), "reverted err")
 		require.Equal(t, *scheduler.getTaskClone(), task)
 		require.True(t, ctrl.Satisfied())
 
 		// revert task successfully
-		taskMgr.EXPECT().GetSubtaskCntGroupByStates(gomock.Any(), task.ID, gomock.Any()).Return(nil, nil)
-		schExt.EXPECT().OnDone(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
-		taskMgr.EXPECT().RevertedTask(gomock.Any(), task.ID).Return(nil)
+		gomock.InOrder(
+			taskMgr.EXPECT().CancelPausedSubtasks(gomock.Any(), task.ID).Return(nil),
+			taskMgr.EXPECT().GetSubtaskCntGroupByStates(gomock.Any(), task.ID, task.Step).Return(nil, nil),
+			schExt.EXPECT().OnDone(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil),
+			taskMgr.EXPECT().RevertedTask(gomock.Any(), task.ID).Return(nil),
+		)
 		require.NoError(t, scheduler.onReverting())
 		tmpTask := task
 		tmpTask.State = proto.TaskStateReverted
@@ -964,4 +1225,51 @@ func TestOnTaskFinished(t *testing.T) {
 	require.EqualValues(t, map[string]int{
 		metricStateAll: 8, "succeed": 1, "failed": 3, "cancelled": 1, "data-error": 3,
 	}, collectMetricsFn())
+}
+
+func TestDXFTaskConcurrencyLimit(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	taskMgr := mock.NewMockTaskManager(ctrl)
+	mgr := NewManager(context.Background(), &storeWithKS{}, taskMgr, "owner", proto.NodeResourceForTest)
+	expectRuntimeFromNewSession(ctrl, taskMgr, newRuntimeWithStore(t, ctrl, mgr.store))
+	defer mgr.Stop()
+	defer RegisterSchedulerFactory(proto.ImportInto, getSchedulerFactory(proto.ImportInto))
+
+	nodes := make([]proto.ManagedNode, 16)
+	for i := range nodes {
+		nodes[i] = proto.ManagedNode{ID: fmt.Sprintf("node-%d", i), CPUCount: 64}
+	}
+	mgr.nodeMgr.nodes.Store(&nodes)
+	mgr.slotMgr.updateCapacity(64)
+	taskMgr.EXPECT().GetUsedSlotsOnNodes(gomock.Any()).Return(nil, nil).AnyTimes()
+	RegisterSchedulerFactory(proto.ImportInto, func(ctx context.Context, task *proto.Task, _ Param) Scheduler {
+		sch := mock.NewMockScheduler(ctrl)
+		sch.EXPECT().GetTask().Return(task).AnyTimes()
+		sch.EXPECT().Init().Return(nil)
+		sch.EXPECT().ScheduleTask().Do(func() { <-ctx.Done() })
+		sch.EXPECT().Close()
+		return sch
+	})
+	tasks := make([]*proto.TaskBase, 0, 65)
+	for i := 1; i <= 65; i++ {
+		task := &proto.TaskBase{ID: int64(i), Type: proto.ImportInto, State: proto.TaskStatePending, RequiredSlots: 16}
+		tasks = append(tasks, task)
+		if i <= 64 {
+			taskMgr.EXPECT().GetTaskByID(gomock.Any(), task.ID).Return(&proto.Task{TaskBase: *task}, nil)
+		}
+	}
+	require.NoError(t, mgr.startSchedulers(tasks))
+	require.Equal(t, 16, mgr.getSchedulerCount())
+	defer vardef.DXFTaskConcurrencyLimit.Store(vardef.DXFTaskConcurrencyLimit.Swap(64))
+	taskMgr.EXPECT().GetTopUnfinishedTasks(gomock.Any()).Return(tasks, nil)
+	pending, err := mgr.getSchedulableTasks(mgr.ctx)
+	require.NoError(t, err)
+	require.Len(t, pending, 49)
+	require.NoError(t, mgr.startSchedulers(pending))
+	require.Equal(t, 64, mgr.getSchedulerCount())
+	vardef.DXFTaskConcurrencyLimit.Store(0)
+	taskMgr.EXPECT().GetTopNoNeedResourceTasks(gomock.Any()).Return(nil, nil)
+	_, err = mgr.getSchedulableTasks(mgr.ctx)
+	require.NoError(t, err)
+	require.Equal(t, 64, mgr.getSchedulerCount())
 }
