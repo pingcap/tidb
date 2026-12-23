@@ -11,15 +11,22 @@ go_library(
     deps = [
         "//pkg/config",
         "//pkg/parser/charset",
+        "//pkg/util",
     ],
 )
 
 go_test(
     name = "util_test",
     timeout = "short",
-    srcs = ["util_test.go"],
+    srcs = [
+        "buffered_read_conn_test.go",
+        "util_test.go",
+    ],
     embed = [":util"],
     flaky = True,
-    shard_count = 3,
-    deps = ["@com_github_stretchr_testify//require"],
+    shard_count = 12,
+    deps = [
+        "//pkg/server/internal/testutil",
+        "@com_github_stretchr_testify//require",
+    ],
 )

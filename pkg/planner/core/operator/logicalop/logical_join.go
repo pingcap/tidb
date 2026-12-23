@@ -35,6 +35,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/funcdep"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/planner/util"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/types"
 	utilhint "github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/pingcap/tidb/pkg/util/intest"
@@ -98,10 +99,11 @@ type LogicalJoin struct {
 	// It is built once during join construction and then treated as immutable.
 	RedundantColsToOutputIdx map[int64]int
 
-	// PreferCorrelate is set to true when this SemiJoin originated from a non-correlated
-	// IN subquery during the correlate alternative round, indicating that the CorrelateSolver
-	// should convert it back to a correlated Apply with index lookups.
+	// PreferCorrelate marks an IN or NOT IN join for conversion to a correlated Apply.
 	PreferCorrelate bool
+	// CanTreatUnknownAsFalse allows CorrelateSolver to treat an IN result of
+	// UNKNOWN as FALSE when doing so preserves the rows that pass the filter.
+	CanTreatUnknownAsFalse bool
 
 	// EqualCondOutCnt indicates the estimated count of joined rows after evaluating `EqualConditions`.
 	EqualCondOutCnt float64
@@ -149,6 +151,9 @@ func (p *LogicalJoin) ExplainInfo() string {
 func (p *LogicalJoin) ReplaceExprColumns(replace map[string]*expression.Column) {
 	for i, equalExpr := range p.EqualConditions {
 		p.EqualConditions[i] = ruleutil.ResolveExprAndReplace(equalExpr, replace).(*expression.ScalarFunction)
+	}
+	for i, eq := range p.NAEQConditions {
+		p.NAEQConditions[i] = ruleutil.ResolveExprAndReplace(eq, replace).(*expression.ScalarFunction)
 	}
 	for i, leftExpr := range p.LeftConditions {
 		p.LeftConditions[i] = ruleutil.ResolveExprAndReplace(leftExpr, replace)
@@ -414,22 +419,17 @@ func (p *LogicalJoin) BuildKeyInfo(selfSchema *expression.Schema, childSchema []
 		if len(p.EqualConditions) == 0 {
 			return
 		}
-		// Extract all left and right columns from equal conditions
-		leftCols := make([]*expression.Column, 0, len(p.EqualConditions))
-		rightCols := make([]*expression.Column, 0, len(p.EqualConditions))
-		for _, expr := range p.EqualConditions {
-			l, r := expression.ExtractColumnsFromColOpCol(expr)
-			leftCols = append(leftCols, l)
-			rightCols = append(rightCols, r)
+		var leftCols, rightCols intset.FastIntSet
+		for _, eq := range p.EqualConditions {
+			l, r := expression.ExtractColumnsFromColOpCol(eq)
+			if expression.JoinKeyCollationCompatible(eq, l) {
+				leftCols.Insert(int(l.UniqueID))
+			}
+			if expression.JoinKeyCollationCompatible(eq, r) {
+				rightCols.Insert(int(r.UniqueID))
+			}
 		}
-		checkColumnsMatchPKOrUK := func(cols []*expression.Column, pkOrUK []expression.KeyInfo) bool {
-			if len(pkOrUK) == 0 {
-				return false
-			}
-			colSet := intset.NewFastIntSet()
-			for _, col := range cols {
-				colSet.Insert(int(col.UniqueID))
-			}
+		checkColumnsMatchPKOrUK := func(colSet *intset.FastIntSet, pkOrUK []expression.KeyInfo) bool {
 			// Check if any key is a subset of the join key columns
 			// A match is considered valid if join key columns contain all columns of any PKOrUK
 			for _, key := range pkOrUK {
@@ -446,8 +446,8 @@ func (p *LogicalJoin) BuildKeyInfo(selfSchema *expression.Schema, childSchema []
 			}
 			return false
 		}
-		lOk := checkColumnsMatchPKOrUK(leftCols, childSchema[0].PKOrUK)
-		rOk := checkColumnsMatchPKOrUK(rightCols, childSchema[1].PKOrUK)
+		lOk := checkColumnsMatchPKOrUK(&leftCols, childSchema[0].PKOrUK)
+		rOk := checkColumnsMatchPKOrUK(&rightCols, childSchema[1].PKOrUK)
 
 		// When both sides match different unique keys (e.g., left side matches unique key setA, right side matches unique key setB),
 		// we can derive additional functional dependencies through join conditions:
@@ -774,7 +774,7 @@ func (p *LogicalJoin) GetJoinChildStatsAndSchema() (stats0, stats1 *property.Sta
 
 // *************************** end implementation of logicalPlan interface ***************************
 
-// IsNAAJ checks if the join is a non-adjacent-join.
+// IsNAAJ reports whether the semi join uses null-aware equality keys.
 func (p *LogicalJoin) IsNAAJ() bool {
 	return len(p.NAEQConditions) > 0
 }
@@ -1752,7 +1752,6 @@ func (p *LogicalJoin) SetPreferredJoinType() {
 func (p *LogicalJoin) updateEQCond() {
 	lChild, rChild := p.Children()[0], p.Children()[1]
 	var lKeys, rKeys []expression.Expression
-	var lNAKeys, rNAKeys []expression.Expression
 	// We need two steps here:
 	// step1: try best to extract normal EQ condition from OtherCondition to join EqualConditions.
 	for i := len(p.OtherConditions) - 1; i >= 0; i-- {
@@ -1864,34 +1863,51 @@ func (p *LogicalJoin) updateEQCond() {
 	}
 	adjustKeyForm(lKeys, rKeys, false)
 
-	// Step2: when step1 is finished, then we can determine whether we need to extract NA-EQ from OtherCondition to NAEQConditions.
-	// when there are still no EqualConditions, let's try to be a NAAJ.
-	// todo: by now, when there is already a normal EQ condition, just keep NA-EQ as other-condition filters above it.
-	// eg: select * from stu where stu.name not in (select name from exam where exam.stu_id = stu.id);
-	// combination of <stu.name NAEQ exam.name> and <exam.stu_id EQ stu.id> for join key is little complicated for now.
-	canBeNAAJ := (p.JoinType == base.AntiSemiJoin || p.JoinType == base.AntiLeftOuterSemiJoin) && len(p.EqualConditions) == 0
-	if canBeNAAJ && p.SCtx().GetSessionVars().OptimizerEnableNAAJ {
-		var otherCond expression.CNFExprs
-		for i := range p.OtherConditions {
-			eqCond, ok := p.OtherConditions[i].(*expression.ScalarFunction)
-			if ok && eqCond.FuncName.L == ast.EQ && expression.IsEQCondFromIn(eqCond) {
-				// here must be a EQCondFromIn.
-				lExpr, rExpr := eqCond.GetArgs()[0], eqCond.GetArgs()[1]
-				if expression.ExprFromSchema(lExpr, lChild.Schema()) && expression.ExprFromSchema(rExpr, rChild.Schema()) {
-					lNAKeys = append(lNAKeys, lExpr)
-					rNAKeys = append(rNAKeys, rExpr)
-				} else if expression.ExprFromSchema(lExpr, rChild.Schema()) && expression.ExprFromSchema(rExpr, lChild.Schema()) {
-					lNAKeys = append(lNAKeys, rExpr)
-					rNAKeys = append(rNAKeys, lExpr)
-				}
-				continue
-			}
-			otherCond = append(otherCond, p.OtherConditions[i])
-		}
-		p.OtherConditions = otherCond
-		// here is for cases like: select (a+1, b*3) not in (select a,b from t2) from t1.
-		adjustKeyForm(lNAKeys, rNAKeys, true)
+	// step2: if no normal EqualConditions were extracted, try to extract IN equalities
+	// from OtherConditions into NAEQConditions for null-aware semi joins.
+	//
+	// Keep LeftOuterSemiJoin LogicalApply on its existing path: Apply evaluates each
+	// outer row directly and moves any NA keys back into other conditions anyway.
+	if _, isApply := p.Self().(*LogicalApply); isApply && p.JoinType == base.LeftOuterSemiJoin {
+		return
 	}
+	// If regular EqualConditions (e.g. a correlation predicate) already supply hash
+	// keys, leave IN comparisons in OtherConditions instead of mixing normal and NA keys.
+	canUseNAKeys := p.JoinType == base.LeftOuterSemiJoin || p.JoinType == base.AntiSemiJoin || p.JoinType == base.AntiLeftOuterSemiJoin
+	if !canUseNAKeys || len(p.EqualConditions) != 0 || !p.SCtx().GetSessionVars().OptimizerEnableNAAJ {
+		return
+	}
+	// All IN equalities must move into NAEQConditions together: null-aware joins
+	// evaluate remaining OtherConditions as subquery WHERE filters, so splitting a
+	// multi-column IN across NAEQConditions and OtherConditions (e.g. when a side
+	// does not bind cleanly to one child or has mutable effects that adjustKeyForm
+	// would push back to OtherConditions) would break three-valued IN semantics.
+	lNAKeys := make([]expression.Expression, 0, len(p.OtherConditions))
+	rNAKeys := make([]expression.Expression, 0, len(p.OtherConditions))
+	var otherCond expression.CNFExprs
+	for _, cond := range p.OtherConditions {
+		if !expression.IsEQCondFromIn(cond) {
+			otherCond = append(otherCond, cond)
+			continue
+		}
+		args := cond.(*expression.ScalarFunction).GetArgs()
+		lExpr, rExpr := args[0], args[1]
+		if !expression.ExprFromSchema(lExpr, lChild.Schema()) || !expression.ExprFromSchema(rExpr, rChild.Schema()) {
+			lExpr, rExpr = rExpr, lExpr
+			if !expression.ExprFromSchema(lExpr, lChild.Schema()) || !expression.ExprFromSchema(rExpr, rChild.Schema()) {
+				// Decorrelation can turn l.b IN (SELECT r.b + l.a FROM r)
+				// into an equality whose right operand needs both children.
+				return
+			}
+		}
+		if expression.IsMutableEffectsExpr(lExpr) || expression.IsMutableEffectsExpr(rExpr) {
+			return
+		}
+		lNAKeys = append(lNAKeys, lExpr)
+		rNAKeys = append(rNAKeys, rExpr)
+	}
+	p.OtherConditions = otherCond
+	adjustKeyForm(lNAKeys, rNAKeys, true)
 }
 
 func isCastWrappedJoinKey(expr expression.Expression, originalCol *expression.Column) bool {
@@ -1968,6 +1984,7 @@ func (p *LogicalJoin) outerJoinPropConst(predicates []expression.Expression, vai
 	exprCtx := p.SCtx().GetExprCtx()
 	outerTableSchema := outerTable.Schema()
 	innerTableSchema := innerTable.Schema()
+	p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptAlwaysKeepJoinKey)
 	joinConds, predicates = expression.PropConstForOuterJoin(exprCtx, joinConds, predicates, outerTableSchema,
 		innerTableSchema, p.SCtx().GetSessionVars().AlwaysKeepJoinKey, nullSensitive, vaildExprFunc)
 	p.AttachOnConds(joinConds)

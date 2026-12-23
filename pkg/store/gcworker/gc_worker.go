@@ -37,6 +37,7 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl/label"
 	"github.com/pingcap/tidb/pkg/ddl/placement"
 	"github.com/pingcap/tidb/pkg/ddl/util"
+	"github.com/pingcap/tidb/pkg/domain/affinity"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/extworkload"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -77,6 +78,7 @@ type GCWorker struct {
 	tikvStore            tikv.Storage
 	pdClient             pd.Client
 	pdGCControllerClient pdgc.InternalController
+	disableGC            bool // Snapshot of the disable-gc startup setting.
 	gcIsRunning          bool
 	lastFinish           time.Time
 	cancel               context.CancelFunc
@@ -115,6 +117,7 @@ func NewGCWorker(store kv.Storage, pdClient pd.Client) (*GCWorker, error) {
 		tikvStore:            tikvStore,
 		pdClient:             gcPDClient,
 		pdGCControllerClient: gcPDClient.GetGCInternalController(keyspaceID),
+		disableGC:            config.GetGlobalConfig().DisableGC,
 		gcIsRunning:          false,
 		lastFinish:           time.Now(),
 		regionLockResolver:   tikv.NewRegionLockResolver(resolverIdentifier, tikvStore),
@@ -521,7 +524,11 @@ func (w *GCWorker) checkPrepare(ctx context.Context) (bool, uint64, error) {
 	}
 
 	if !enable {
-		logutil.Logger(ctx).Warn("gc status is disabled.", zap.String("category", "gc worker"))
+		reason := vardef.TiDBGCEnable
+		if w.disableGC {
+			reason = "disable-gc"
+		}
+		logutil.Logger(ctx).Warn("gc status is disabled.", zap.String("category", "gc worker"), zap.String("reason", reason))
 		return false, 0, nil
 	}
 	now, err := w.getOracleTime()
@@ -556,6 +563,9 @@ func (w *GCWorker) getOracleTime() (time.Time, error) {
 }
 
 func (w *GCWorker) checkGCEnable() (bool, error) {
+	if w.disableGC {
+		return false, nil
+	}
 	return w.loadBooleanWithDefault(gcEnableKey, gcDefaultEnableValue)
 }
 
@@ -897,6 +907,9 @@ func (w *GCWorker) deleteRanges(
 	}
 	// Cache table ids on which placement rules have been GC-ed, to avoid redundantly GC the same table id multiple times.
 	var gcPlacementRuleCache sync.Map
+	// Cache per-job affinity GC state so concurrent ranges of a multi-range job
+	// (such as DROP DATABASE) query and delete the job's affinity groups once.
+	var gcAffinityJobCache sync.Map
 
 	logutil.Logger(ctx).Info("start delete ranges", zap.String("category", "gc worker"),
 		zap.String("uuid", w.uuid),
@@ -947,6 +960,14 @@ func (w *GCWorker) deleteRanges(
 		// We only delete rules, so concurrently updating rules should not return errors.
 		if err := w.doGCLabelRules(r); err != nil {
 			logutil.Logger(ctx).Error("gc label rules failed on range", zap.String("category", "gc worker"),
+				zap.String("uuid", w.uuid),
+				zap.Int64("jobID", r.JobID),
+				zap.Int64("elementID", r.ElementID),
+				zap.Error(err))
+			return
+		}
+		if err := w.doGCAffinityGroups(ctx, se, r, &gcAffinityJobCache); err != nil {
+			logutil.Logger(ctx).Warn("gc affinity groups failed on range", zap.String("category", "gc worker"),
 				zap.String("uuid", w.uuid),
 				zap.Int64("jobID", r.JobID),
 				zap.Int64("elementID", r.ElementID),
@@ -1710,14 +1731,22 @@ func doGCPlacementRules(se sessionapi.Session, _ uint64,
 				}
 				mockJ.FillFinishedArgs(&model.DropTableArgs{})
 			} else if strings.HasPrefix(x, "mview-cutover:") {
-				ids := strings.Split(strings.TrimPrefix(x, "mview-cutover:"), ":")
-				if len(ids) != 2 {
+				values := strings.Split(strings.TrimPrefix(x, "mview-cutover:"), ":")
+				if len(values) < 2 || len(values) > 4 {
 					return
 				}
-				oldMViewID, oldErr := strconv.ParseInt(ids[0], 10, 64)
-				shadowTableID, shadowErr := strconv.ParseInt(ids[1], 10, 64)
+				oldMViewID, oldErr := strconv.ParseInt(values[0], 10, 64)
+				shadowTableID, shadowErr := strconv.ParseInt(values[1], 10, 64)
 				if oldErr != nil || shadowErr != nil {
 					return
+				}
+				var oldMLogID int64
+				if len(values) >= 3 {
+					var logErr error
+					oldMLogID, logErr = strconv.ParseInt(values[2], 10, 64)
+					if logErr != nil {
+						return
+					}
 				}
 				mockJ = &model.Job{
 					Version: model.GetJobVerInUse(),
@@ -1725,8 +1754,21 @@ func doGCPlacementRules(se sessionapi.Session, _ uint64,
 					Type:    model.ActionMViewRefreshOutOfPlaceCutover,
 					TableID: oldMViewID,
 				}
+				var newMLogID int64
+				if len(values) == 4 {
+					var logErr error
+					newMLogID, logErr = strconv.ParseInt(values[3], 10, 64)
+					if logErr != nil {
+						return
+					}
+					mockJ.State = model.JobStateCancelled
+				}
 				mockJ.FillArgs(&model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs{
-					OldMViewID: oldMViewID, ShadowTableID: shadowTableID, BuildReadTSO: 1,
+					OldMViewID:    oldMViewID,
+					ShadowTableID: shadowTableID,
+					OldMLogID:     oldMLogID,
+					NewMLogID:     newMLogID,
+					BuildReadTSO:  1,
 				})
 			}
 		default:
@@ -1775,7 +1817,16 @@ func doGCPlacementRules(se sessionapi.Session, _ uint64,
 		if err2 != nil {
 			return err2
 		}
-		physicalTableIDs = append(physicalTableIDs, args.OldMViewID)
+		if historyJob.IsCancelled() {
+			if args.NewMLogID != 0 {
+				physicalTableIDs = append(physicalTableIDs, args.NewMLogID)
+			}
+		} else {
+			physicalTableIDs = append(physicalTableIDs, args.OldMViewID)
+			if args.OldMLogID != 0 {
+				physicalTableIDs = append(physicalTableIDs, args.OldMLogID)
+			}
+		}
 	case model.ActionTruncateTable, model.ActionTruncateTablePartition:
 		var args *model.TruncateTableArgs
 		args, err = model.GetFinishedTruncateTableArgs(historyJob)
@@ -1890,6 +1941,51 @@ func (w *GCWorker) doGCLabelRules(dr util.DelRangeTask) (err error) {
 		err = infosync.UpdateLabelRules(context.TODO(), patch)
 	}
 	return
+}
+
+type gcAffinityJobState struct {
+	mu    sync.Mutex
+	tried bool
+	err   error
+}
+
+func (w *GCWorker) doGCAffinityGroups(ctx context.Context, se sessionapi.Session, dr util.DelRangeTask, gcAffinityJobCache *sync.Map) (retErr error) {
+	v, _ := gcAffinityJobCache.LoadOrStore(dr.JobID, &gcAffinityJobState{})
+	state := v.(*gcAffinityJobState)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.tried {
+		return state.err
+	}
+	defer func() {
+		state.tried = true
+		state.err = retErr
+	}()
+
+	var historyJob *model.Job
+	failpoint.InjectCall("mockGCAffinityHistoryJob", dr.JobID, &historyJob)
+	if historyJob == nil {
+		failpoint.Inject("mockHistoryJobForGC", func() {
+			failpoint.Return(nil)
+		})
+		failpoint.Inject("mockHistoryJob", func() {
+			failpoint.Return(nil)
+		})
+		var err error
+		historyJob, err = ddl.GetHistoryJobByID(se, dr.JobID)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if historyJob == nil {
+			return dbterror.ErrDDLJobNotFound.GenWithStackByArgs(dr.JobID)
+		}
+	}
+
+	groupIDs, err := ddl.ResolveRetiredAffinityGroupIDs(ctx, w.store.GetCodec(), historyJob)
+	if err != nil || len(groupIDs) == 0 {
+		return errors.Trace(err)
+	}
+	return errors.Trace(affinity.DeleteGroups(ctx, groupIDs))
 }
 
 func getGCRules(ids []int64, rules map[string]*label.Rule) []string {

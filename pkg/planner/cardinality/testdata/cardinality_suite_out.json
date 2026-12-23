@@ -721,16 +721,16 @@
       {
         "SQL": "explain format = 'brief' select * from t where b like '%111%'",
         "Result": [
-          "TableReader 4.00 root  data:Selection",
-          "└─Selection 4.00 cop[tikv]  like(test.t.b, \"%111%\", 92)",
+          "TableReader 30.00 root  data:Selection",
+          "└─Selection 30.00 cop[tikv]  like(test.t.b, \"%111%\", 92)",
           "  └─TableFullScan 40.00 cop[tikv] table:t keep order:false"
         ]
       },
       {
         "SQL": "explain format = 'brief' select * from t where b not like '%111%'",
         "Result": [
-          "TableReader 36.00 root  data:Selection",
-          "└─Selection 36.00 cop[tikv]  not(like(test.t.b, \"%111%\", 92))",
+          "TableReader 7.00 root  data:Selection",
+          "└─Selection 7.00 cop[tikv]  not(like(test.t.b, \"%111%\", 92))",
           "  └─TableFullScan 40.00 cop[tikv] table:t keep order:false"
         ]
       },
@@ -753,96 +753,96 @@
       {
         "SQL": "explain format = 'brief' select * from t where ifnull(b, '1111') like '%111%'",
         "Result": [
-          "TableReader 4.00 root  data:Selection",
-          "└─Selection 4.00 cop[tikv]  like(ifnull(test.t.b, \"1111\"), \"%111%\", 92)",
+          "TableReader 2.88 root  data:Selection",
+          "└─Selection 2.88 cop[tikv]  like(ifnull(test.t.b, \"1111\"), \"%111%\", 92)",
           "  └─TableFullScan 40.00 cop[tikv] table:t keep order:false"
         ]
       },
       {
         "SQL": "explain format = 'brief' select * from t where b like '%111%' and f like '%111%'",
         "Result": [
-          "TableReader 3.00 root  data:Selection",
-          "└─Selection 3.00 cop[tikv]  like(test.t.b, \"%111%\", 92), like(test.t.f, \"%111%\", 92)",
+          "TableReader 22.50 root  data:Selection",
+          "└─Selection 22.50 cop[tikv]  like(test.t.b, \"%111%\", 92), like(test.t.f, \"%111%\", 92)",
           "  └─TableFullScan 40.00 cop[tikv] table:t keep order:false"
         ]
       },
       {
         "SQL": "explain format = 'brief' select * from t where b like '%111%' or f like '%111%'",
         "Result": [
-          "TableReader 31.00 root  data:Selection",
-          "└─Selection 31.00 cop[tikv]  or(like(test.t.b, \"%111%\", 92), like(test.t.f, \"%111%\", 92))",
+          "TableReader 37.50 root  data:Selection",
+          "└─Selection 37.50 cop[tikv]  or(like(test.t.b, \"%111%\", 92), like(test.t.f, \"%111%\", 92))",
           "  └─TableFullScan 40.00 cop[tikv] table:t keep order:false"
         ]
       },
       {
         "SQL": "explain format = 'brief' select * from t where c like '%111%'",
         "Result": [
-          "TableReader 4.00 root  data:Selection",
-          "└─Selection 4.00 cop[tikv]  like(test.t.c, \"%111%\", 92)",
+          "TableReader 30.00 root  data:Selection",
+          "└─Selection 30.00 cop[tikv]  like(test.t.c, \"%111%\", 92)",
           "  └─TableFullScan 40.00 cop[tikv] table:t keep order:false"
         ]
       },
       {
         "SQL": "explain format = 'brief' select * from t where c not like '%111%'",
         "Result": [
-          "TableReader 36.00 root  data:Selection",
-          "└─Selection 36.00 cop[tikv]  not(like(test.t.c, \"%111%\", 92))",
+          "TableReader 7.00 root  data:Selection",
+          "└─Selection 7.00 cop[tikv]  not(like(test.t.c, \"%111%\", 92))",
           "  └─TableFullScan 40.00 cop[tikv] table:t keep order:false"
         ]
       },
       {
         "SQL": "explain format = 'brief' select * from t where ifnull(c, '1111') like '%111%'",
         "Result": [
-          "TableReader 4.00 root  data:Selection",
-          "└─Selection 4.00 cop[tikv]  like(ifnull(test.t.c, \"1111\"), \"%111%\", 92)",
+          "TableReader 2.88 root  data:Selection",
+          "└─Selection 2.88 cop[tikv]  like(ifnull(test.t.c, \"1111\"), \"%111%\", 92)",
           "  └─TableFullScan 40.00 cop[tikv] table:t keep order:false"
         ]
       },
       {
         "SQL": "explain format = 'brief' select * from t where d like '%111%'",
         "Result": [
-          "TableReader 4.00 root  data:Selection",
-          "└─Selection 4.00 cop[tikv]  like(test.t.d, \"%111%\", 92)",
+          "TableReader 2.88 root  data:Selection",
+          "└─Selection 2.88 cop[tikv]  like(test.t.d, \"%111%\", 92)",
           "  └─TableFullScan 40.00 cop[tikv] table:t keep order:false"
         ]
       },
       {
         "SQL": "explain format = 'brief' select * from t where d not like '%111%'",
         "Result": [
-          "TableReader 36.00 root  data:Selection",
-          "└─Selection 36.00 cop[tikv]  not(like(test.t.d, \"%111%\", 92))",
+          "TableReader 37.12 root  data:Selection",
+          "└─Selection 37.12 cop[tikv]  not(like(test.t.d, \"%111%\", 92))",
           "  └─TableFullScan 40.00 cop[tikv] table:t keep order:false"
         ]
       },
       {
         "SQL": "explain format = 'brief' select * from t where ifnull(c, '1111') like '%111%'",
         "Result": [
-          "TableReader 4.00 root  data:Selection",
-          "└─Selection 4.00 cop[tikv]  like(ifnull(test.t.c, \"1111\"), \"%111%\", 92)",
+          "TableReader 2.88 root  data:Selection",
+          "└─Selection 2.88 cop[tikv]  like(ifnull(test.t.c, \"1111\"), \"%111%\", 92)",
           "  └─TableFullScan 40.00 cop[tikv] table:t keep order:false"
         ]
       },
       {
         "SQL": "explain format = 'brief' select * from t where e like '%111%'",
         "Result": [
-          "TableReader 4.00 root  data:Selection",
-          "└─Selection 4.00 cop[tikv]  like(test.t.e, \"%111%\", 92)",
+          "TableReader 2.88 root  data:Selection",
+          "└─Selection 2.88 cop[tikv]  like(test.t.e, \"%111%\", 92)",
           "  └─TableFullScan 40.00 cop[tikv] table:t keep order:false"
         ]
       },
       {
         "SQL": "explain format = 'brief' select * from t where e not like '%111%'",
         "Result": [
-          "TableReader 36.00 root  data:Selection",
-          "└─Selection 36.00 cop[tikv]  not(like(test.t.e, \"%111%\", 92))",
+          "TableReader 37.12 root  data:Selection",
+          "└─Selection 37.12 cop[tikv]  not(like(test.t.e, \"%111%\", 92))",
           "  └─TableFullScan 40.00 cop[tikv] table:t keep order:false"
         ]
       },
       {
         "SQL": "explain format = 'brief' select * from t where ifnull(e, '1111') like '%111%'",
         "Result": [
-          "TableReader 4.00 root  data:Selection",
-          "└─Selection 4.00 cop[tikv]  like(ifnull(test.t.e, \"1111\"), \"%111%\", 92)",
+          "TableReader 2.88 root  data:Selection",
+          "└─Selection 2.88 cop[tikv]  like(ifnull(test.t.e, \"1111\"), \"%111%\", 92)",
           "  └─TableFullScan 40.00 cop[tikv] table:t keep order:false"
         ]
       }

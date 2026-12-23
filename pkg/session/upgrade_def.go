@@ -540,6 +540,22 @@ const (
 
 	// version318 adds tidb_opt_range_max_count.
 	version318 = 318
+
+	// version319 adds ndv_rate to mysql.analyze_options and keeps sampled NDV
+	// off on upgraded clusters.
+	version319 = 319
+
+	// version320 adds restore name routing identity to mysql.tidb_restore_registry.
+	version320 = 320
+
+	// version321 creates the materialized view input-log baseline table.
+	version321 = 321
+
+	// version322 creates storage-class transition history for legacy NextGen keyspaces.
+	version322 = 322
+
+	// version323 sets tidb_enable_dist_task_auto_analyze to OFF for upgraded clusters.
+	version323 = 323
 )
 
 // versionedUpgradeFunction is a struct that holds the upgrade function related
@@ -553,7 +569,7 @@ type versionedUpgradeFunction struct {
 
 // currentBootstrapVersion is defined as a variable, so we can modify its value for testing.
 // please make sure this is the largest version
-var currentBootstrapVersion int64 = version318
+var currentBootstrapVersion int64 = version323
 
 var (
 	// this list must be ordered by version in ascending order, and the function
@@ -746,6 +762,11 @@ var (
 		{version: version316, fn: upgradeToVer316},
 		{version: version317, fn: upgradeToVer317},
 		{version: version318, fn: upgradeToVer318},
+		{version: version319, fn: upgradeToVer319},
+		{version: version320, fn: upgradeToVer320},
+		{version: version321, fn: upgradeToVer321},
+		{version: version322, fn: upgradeToVer322},
+		{version: version323, fn: upgradeToVer323},
 	}
 )
 
@@ -2364,4 +2385,46 @@ func upgradeToVer317(s sessionapi.Session, _ int64) {
 
 func upgradeToVer318(s sessionapi.Session, _ int64) {
 	initGlobalVariableIfNotExists(s, vardef.TiDBOptRangeMaxCount, vardef.DefTiDBOptRangeMaxCount)
+}
+
+func upgradeToVer319(s sessionapi.Session, _ int64) {
+	doReentrantDDL(s, "ALTER TABLE mysql.analyze_options ADD COLUMN IF NOT EXISTS ndv_rate DOUBLE NOT NULL DEFAULT -1")
+	// Keep sampled NDV off on upgraded clusters: old TiDB cannot read sampled
+	// sketches, so it is turned on only after every node is upgraded.
+	initGlobalVariableIfNotExists(s, vardef.TiDBAnalyzeSampledNDVThreshold, 0)
+}
+
+func upgradeToVer320(s sessionapi.Session, _ int64) {
+	doReentrantDDL(s, "ALTER TABLE mysql.tidb_restore_registry ADD COLUMN source_filter_strings MEDIUMTEXT NOT NULL DEFAULT '' AFTER filter_hash", infoschema.ErrColumnExists)
+	doReentrantDDL(s, "ALTER TABLE mysql.tidb_restore_registry ADD COLUMN route_strings MEDIUMTEXT NOT NULL DEFAULT '' AFTER source_filter_strings", infoschema.ErrColumnExists)
+	doReentrantDDL(s, "ALTER TABLE mysql.tidb_restore_registry ADD COLUMN route_hash VARCHAR(64) NOT NULL DEFAULT '' AFTER route_strings", infoschema.ErrColumnExists)
+	doReentrantDDL(s, `ALTER TABLE mysql.tidb_restore_registry
+		ADD UNIQUE INDEX unique_registration_params_v2 (
+			filter_hash, route_hash, start_ts, restored_ts, upstream_cluster_id, with_sys_table, cmd(256))`, dbterror.ErrDupKeyName)
+	doReentrantDDL(s, "ALTER TABLE mysql.tidb_restore_registry DROP INDEX unique_registration_params", dbterror.ErrCantDropFieldOrKey)
+}
+
+func upgradeToVer321(s sessionapi.Session, _ int64) {
+	doReentrantDDL(s, metadef.CreateTiDBMViewFastRefreshSourceInfoTable)
+}
+
+func upgradeToVer322(s sessionapi.Session, _ int64) {
+	if kerneltype.IsClassic() {
+		return
+	}
+	store := s.GetStore()
+	ver, err := store.CurrentVersion(kv.GlobalTxnScope)
+	terror.MustNil(err)
+	isLegacyNextGen, err := meta.NewReader(store.GetSnapshot(ver)).IsLegacyNextGen()
+	terror.MustNil(err)
+	if isLegacyNextGen {
+		// Legacy keyspaces skip the reserved-ID NextGen schema bootstrap.
+		doReentrantDDL(s, metadef.CreateTiDBStorageClassTransitionHistoryTable)
+	}
+}
+
+func upgradeToVer323(s sessionapi.Session, _ int64) {
+	// Keep auto-analyze on the stats owner in upgraded clusters: a node of an
+	// old version cannot run the tasks, so only new clusters get the ON default.
+	initGlobalVariableIfNotExists(s, vardef.TiDBEnableDistTaskAutoAnalyze, vardef.Off)
 }

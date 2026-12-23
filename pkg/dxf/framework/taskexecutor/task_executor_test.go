@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/execute"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
 	utilmock "github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
@@ -82,6 +83,14 @@ func setDetectParamModifyInterval(t *testing.T, newInterval time.Duration) {
 		DetectParamModifyInterval = bak
 	})
 	DetectParamModifyInterval = newInterval
+}
+
+func disableCheckBalanceSubtask(t *testing.T) {
+	bak := checkBalanceSubtaskInterval
+	t.Cleanup(func() {
+		checkBalanceSubtaskInterval = bak
+	})
+	checkBalanceSubtaskInterval = time.Hour
 }
 
 // StepExecWrap wraps mock step executor and StepExecFrameworkInfo, so we can
@@ -619,6 +628,117 @@ func TestTaskExecutorRun(t *testing.T) {
 		require.True(t, e.ctrl.Satisfied())
 	})
 
+	t.Run("drain finishes current subtask and exits before next pending subtask", func(t *testing.T) {
+		e := newTaskExecutorRunEnv(t)
+		disableCheckBalanceSubtask(t)
+		e.taskTable.EXPECT().GetTaskByID(gomock.Any(), e.task1.ID).Return(e.task1, nil)
+		e.taskTable.EXPECT().GetFirstSubtaskInStates(gomock.Any(), "id", e.task1.ID, proto.StepOne,
+			unfinishedNormalSubtaskStates...).Return(e.pendingSubtask1, nil)
+		e.taskExecExt.EXPECT().GetStepExecutor(gomock.Any()).Return(e.stepExecutor, nil)
+		e.stepExecutor.EXPECT().Init(gomock.Any()).Return(nil)
+		e.taskTable.EXPECT().StartSubtask(gomock.Any(), e.pendingSubtask1.ID, "id").Return(nil)
+		e.stepExecutor.EXPECT().RunSubtask(gomock.Any(), e.pendingSubtask1).DoAndReturn(func(ctx context.Context, _ *proto.Subtask) error {
+			e.taskExecutor.Drain()
+			// Drain must not cancel the running subtask's context.
+			require.NoError(t, ctx.Err())
+			return nil
+		})
+		e.taskTable.EXPECT().FinishSubtask(gomock.Any(), "id", e.pendingSubtask1.ID, gomock.Any()).Return(nil)
+		e.taskTable.EXPECT().GetSubtasksByExecIDAndStepAndStates(
+			gomock.Any(), "id", e.task1.ID, proto.StepOne, proto.SubtaskStateRunning).Return(nil, nil)
+		e.stepExecutor.EXPECT().Cleanup(gomock.Any()).Return(nil)
+		// Run returns immediately on the next loop iteration without querying GetTaskByID again.
+		e.taskExecutor.Run()
+		require.True(t, e.ctrl.Satisfied())
+	})
+
+	t.Run("drain before runSubtask skips starting pending subtask", func(t *testing.T) {
+		e := newTaskExecutorRunEnv(t)
+		e.taskTable.EXPECT().GetTaskByID(gomock.Any(), e.task1.ID).Return(e.task1, nil)
+		e.taskTable.EXPECT().GetFirstSubtaskInStates(gomock.Any(), "id", e.task1.ID, proto.StepOne,
+			unfinishedNormalSubtaskStates...).Return(e.pendingSubtask1, nil)
+		e.taskExecExt.EXPECT().GetStepExecutor(gomock.Any()).Return(e.stepExecutor, nil)
+		e.stepExecutor.EXPECT().Init(gomock.Any()).DoAndReturn(func(context.Context) error {
+			e.taskExecutor.Drain()
+			return nil
+		})
+		e.taskTable.EXPECT().GetSubtasksByExecIDAndStepAndStates(
+			gomock.Any(), "id", e.task1.ID, proto.StepOne, proto.SubtaskStateRunning).Return(nil, nil)
+		e.stepExecutor.EXPECT().Cleanup(gomock.Any()).Return(nil)
+		e.taskExecutor.Run()
+		require.True(t, e.ctrl.Satisfied())
+	})
+
+	t.Run("drain after retryable error demotes running subtask back to pending", func(t *testing.T) {
+		origRetry := scheduler.RetrySQLInterval
+		scheduler.RetrySQLInterval = time.Millisecond
+		t.Cleanup(func() {
+			scheduler.RetrySQLInterval = origRetry
+		})
+		e := newTaskExecutorRunEnv(t)
+		disableCheckBalanceSubtask(t)
+		nonIdempotentRunning := &proto.Subtask{SubtaskBase: proto.SubtaskBase{
+			ID: 3, Type: e.task1.Type, Step: proto.StepOne, State: proto.SubtaskStateRunning, ExecID: "id"}}
+		e.taskTable.EXPECT().GetTaskByID(gomock.Any(), e.task1.ID).Return(e.task1, nil)
+		e.taskTable.EXPECT().GetFirstSubtaskInStates(gomock.Any(), "id", e.task1.ID, proto.StepOne,
+			unfinishedNormalSubtaskStates...).Return(e.pendingSubtask1, nil)
+		e.taskExecExt.EXPECT().GetStepExecutor(gomock.Any()).Return(e.stepExecutor, nil)
+		e.stepExecutor.EXPECT().Init(gomock.Any()).Return(nil)
+		e.taskTable.EXPECT().StartSubtask(gomock.Any(), e.pendingSubtask1.ID, "id").Return(nil)
+		retryErr := errors.New("transient error")
+		e.stepExecutor.EXPECT().RunSubtask(gomock.Any(), e.pendingSubtask1).DoAndReturn(func(context.Context, *proto.Subtask) error {
+			e.taskExecutor.Drain()
+			return retryErr
+		})
+		e.taskExecExt.EXPECT().IsRetryableError(retryErr).Return(true)
+		// The first reset attempt fails and is retried before releasing slots, and
+		// non-idempotent running subtasks are left untouched.
+		e.taskTable.EXPECT().GetSubtasksByExecIDAndStepAndStates(
+			gomock.Any(), "id", e.task1.ID, proto.StepOne, proto.SubtaskStateRunning).
+			Return([]*proto.Subtask{e.runningSubtask2, nonIdempotentRunning}, nil).Times(2)
+		e.taskExecExt.EXPECT().IsIdempotent(e.runningSubtask2).Return(true).Times(2)
+		e.taskExecExt.EXPECT().IsIdempotent(nonIdempotentRunning).Return(false).Times(2)
+		toPending := []*proto.SubtaskBase{&e.runningSubtask2.SubtaskBase}
+		e.taskTable.EXPECT().RunningSubtasksBack2Pending(gomock.Any(), toPending).Return(errors.New("transient sql err"))
+		e.taskTable.EXPECT().RunningSubtasksBack2Pending(gomock.Any(), toPending).Return(nil)
+		e.stepExecutor.EXPECT().Cleanup(gomock.Any()).Return(nil)
+		e.taskExecutor.Run()
+		require.True(t, e.ctrl.Satisfied())
+	})
+
+	t.Run("drain wakes up idle backoff immediately", func(t *testing.T) {
+		e := newTaskExecutorRunEnv(t)
+		defer e.taskExecutor.Cancel()
+		origCheck, origMax := SubtaskCheckInterval, MaxSubtaskCheckInterval
+		SubtaskCheckInterval, MaxSubtaskCheckInterval = 10*time.Second, 10*time.Second
+		t.Cleanup(func() {
+			SubtaskCheckInterval, MaxSubtaskCheckInterval = origCheck, origMax
+		})
+		enteredBackoff := make(chan struct{})
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/beforeRunBackoff", func() {
+			close(enteredBackoff)
+		})
+		e.taskTable.EXPECT().GetSubtasksByExecIDAndStepAndStates(
+			gomock.Any(), "id", e.task1.ID, proto.StepOne, proto.SubtaskStateRunning).Return(nil, nil)
+		done := make(chan struct{})
+		go func() {
+			e.taskExecutor.Run()
+			close(done)
+		}()
+		select {
+		case <-enteredBackoff:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for Run to reach idle backoff")
+		}
+		e.taskExecutor.Drain()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Drain did not wake up idle backoff")
+		}
+		require.True(t, e.ctrl.Satisfied())
+	})
+
 	t.Run("subtask scheduled away right before we start it", func(t *testing.T) {
 		e := newTaskExecutorRunEnv(t)
 		e.taskTable.EXPECT().GetTaskByID(gomock.Any(), e.task1.ID).Return(e.task1, nil)
@@ -942,6 +1062,14 @@ func TestTaskExecutorRun(t *testing.T) {
 }
 
 func TestDetectAndHandleParamModify(t *testing.T) {
+	newResourceModifyEnv := func(t *testing.T) *taskExecutorRunEnv {
+		env := newTaskExecutorRunEnv0(t)
+		taskExecutor := env.taskExecutor
+		execute.SetFrameworkInfo(env.stepExecutor, taskExecutor.task.Load(),
+			taskExecutor.nodeRc.GetStepResource(taskExecutor.GetTaskBase()),
+			env.taskTable.UpdateSubtaskCheckpoint, env.taskTable.GetSubtaskCheckpoint)
+		return env
+	}
 	newTestEnv := func(t *testing.T, dur time.Duration) *taskExecutorRunEnv {
 		env := newTaskExecutorRunEnv0(t)
 		setDetectParamModifyInterval(t, dur)
@@ -978,7 +1106,7 @@ func TestDetectAndHandleParamModify(t *testing.T) {
 	})
 
 	t.Run("required slots become smaller, but failed to reduce resource usage", func(t *testing.T) {
-		env := newTaskExecutorRunEnv0(t)
+		env := newResourceModifyEnv(t)
 		taskExecutor := env.taskExecutor
 		taskExecutor.stepExec = env.stepExecutor
 		taskExecutor.slotMgr.alloc(taskExecutor.GetTaskBase())
@@ -990,11 +1118,12 @@ func TestDetectAndHandleParamModify(t *testing.T) {
 		env.stepExecutor.EXPECT().ResourceModified(gomock.Any(), gomock.Any()).Return(errors.New("some error"))
 		require.NoError(t, taskExecutor.detectAndHandleParamModify(context.Background()))
 		require.Equal(t, oldTask, taskExecutor.task.Load())
+		require.Equal(t, taskExecutor.nodeRc.GetStepResource(&oldTask.TaskBase), env.stepExecutor.GetResource())
 		require.Equal(t, 6, taskExecutor.slotMgr.availableSlots())
 	})
 
 	t.Run("required slots become smaller, apply successfully", func(t *testing.T) {
-		env := newTaskExecutorRunEnv0(t)
+		env := newResourceModifyEnv(t)
 		taskExecutor := env.taskExecutor
 		taskExecutor.stepExec = env.stepExecutor
 		taskExecutor.slotMgr.alloc(taskExecutor.GetTaskBase())
@@ -1006,11 +1135,12 @@ func TestDetectAndHandleParamModify(t *testing.T) {
 		env.stepExecutor.EXPECT().ResourceModified(gomock.Any(), gomock.Any()).Return(nil)
 		require.NoError(t, taskExecutor.detectAndHandleParamModify(context.Background()))
 		require.Equal(t, &latestTask, taskExecutor.task.Load())
+		require.Equal(t, taskExecutor.nodeRc.GetStepResource(&latestTask.TaskBase), env.stepExecutor.GetResource())
 		require.Equal(t, 12, taskExecutor.slotMgr.availableSlots())
 	})
 
 	t.Run("required slots become larger, but not enough slots for exchange", func(t *testing.T) {
-		env := newTaskExecutorRunEnv0(t)
+		env := newResourceModifyEnv(t)
 		taskExecutor := env.taskExecutor
 		taskExecutor.stepExec = env.stepExecutor
 		taskExecutor.slotMgr.alloc(taskExecutor.GetTaskBase())
@@ -1024,11 +1154,12 @@ func TestDetectAndHandleParamModify(t *testing.T) {
 		env.taskTable.EXPECT().GetTaskByID(gomock.Any(), latestTask.ID).Return(&latestTask, nil)
 		require.NoError(t, taskExecutor.detectAndHandleParamModify(context.Background()))
 		require.Equal(t, oldTask, taskExecutor.task.Load())
+		require.Equal(t, taskExecutor.nodeRc.GetStepResource(&oldTask.TaskBase), env.stepExecutor.GetResource())
 		require.Equal(t, 2, taskExecutor.slotMgr.availableSlots())
 	})
 
 	t.Run("required slots become larger, but failed to notify application", func(t *testing.T) {
-		env := newTaskExecutorRunEnv0(t)
+		env := newResourceModifyEnv(t)
 		taskExecutor := env.taskExecutor
 		taskExecutor.stepExec = env.stepExecutor
 		taskExecutor.slotMgr.alloc(taskExecutor.GetTaskBase())
@@ -1043,11 +1174,12 @@ func TestDetectAndHandleParamModify(t *testing.T) {
 		env.stepExecutor.EXPECT().ResourceModified(gomock.Any(), gomock.Any()).Return(errors.New("some error"))
 		require.NoError(t, taskExecutor.detectAndHandleParamModify(context.Background()))
 		require.Equal(t, oldTask, taskExecutor.task.Load())
+		require.Equal(t, taskExecutor.nodeRc.GetStepResource(&oldTask.TaskBase), env.stepExecutor.GetResource())
 		require.Equal(t, 2, taskExecutor.slotMgr.availableSlots())
 	})
 
 	t.Run("required slots become larger, apply successfully", func(t *testing.T) {
-		env := newTaskExecutorRunEnv0(t)
+		env := newResourceModifyEnv(t)
 		taskExecutor := env.taskExecutor
 		taskExecutor.stepExec = env.stepExecutor
 		taskExecutor.slotMgr.alloc(taskExecutor.GetTaskBase())
@@ -1062,6 +1194,7 @@ func TestDetectAndHandleParamModify(t *testing.T) {
 		env.stepExecutor.EXPECT().ResourceModified(gomock.Any(), gomock.Any()).Return(nil)
 		require.NoError(t, taskExecutor.detectAndHandleParamModify(context.Background()))
 		require.Equal(t, &latestTask, taskExecutor.task.Load())
+		require.Equal(t, taskExecutor.nodeRc.GetStepResource(&latestTask.TaskBase), env.stepExecutor.GetResource())
 		require.Equal(t, 0, taskExecutor.slotMgr.availableSlots())
 	})
 
@@ -1092,7 +1225,7 @@ func TestDetectAndHandleParamModify(t *testing.T) {
 	})
 
 	t.Run("both meta and required slots modified, both failed to apply", func(t *testing.T) {
-		env := newTaskExecutorRunEnv0(t)
+		env := newResourceModifyEnv(t)
 		taskExecutor := env.taskExecutor
 		taskExecutor.stepExec = env.stepExecutor
 		taskExecutor.slotMgr.alloc(taskExecutor.GetTaskBase())
@@ -1109,11 +1242,12 @@ func TestDetectAndHandleParamModify(t *testing.T) {
 		env.stepExecutor.EXPECT().TaskMetaModified(gomock.Any(), gomock.Any()).Return(errors.New("some error"))
 		require.ErrorContains(t, taskExecutor.detectAndHandleParamModify(context.Background()), "failed to apply task param modification")
 		require.Equal(t, oldTask, taskExecutor.task.Load())
+		require.Equal(t, taskExecutor.nodeRc.GetStepResource(taskExecutor.GetTaskBase()), env.stepExecutor.GetResource())
 		require.Equal(t, 2, taskExecutor.slotMgr.availableSlots())
 	})
 
 	t.Run("both meta and required slots modified, apply required slots success, but failed to apply meta", func(t *testing.T) {
-		env := newTaskExecutorRunEnv0(t)
+		env := newResourceModifyEnv(t)
 		taskExecutor := env.taskExecutor
 		taskExecutor.stepExec = env.stepExecutor
 		taskExecutor.slotMgr.alloc(taskExecutor.GetTaskBase())
@@ -1133,11 +1267,12 @@ func TestDetectAndHandleParamModify(t *testing.T) {
 		require.Empty(t, taskExecutor.task.Load().Meta)
 		oldTask.RequiredSlots = latestTask.RequiredSlots
 		require.Equal(t, oldTask, taskExecutor.task.Load())
+		require.Equal(t, taskExecutor.nodeRc.GetStepResource(taskExecutor.GetTaskBase()), env.stepExecutor.GetResource())
 		require.Equal(t, 0, taskExecutor.slotMgr.availableSlots())
 	})
 
 	t.Run("both meta and required slots modified, apply meta success, but failed to apply required slots", func(t *testing.T) {
-		env := newTaskExecutorRunEnv0(t)
+		env := newResourceModifyEnv(t)
 		taskExecutor := env.taskExecutor
 		taskExecutor.stepExec = env.stepExecutor
 		taskExecutor.slotMgr.alloc(taskExecutor.GetTaskBase())
@@ -1157,11 +1292,12 @@ func TestDetectAndHandleParamModify(t *testing.T) {
 		require.Equal(t, oldTask.RequiredSlots, taskExecutor.task.Load().RequiredSlots)
 		oldTask.Meta = latestTask.Meta
 		require.Equal(t, oldTask, taskExecutor.task.Load())
+		require.Equal(t, taskExecutor.nodeRc.GetStepResource(taskExecutor.GetTaskBase()), env.stepExecutor.GetResource())
 		require.Equal(t, 2, taskExecutor.slotMgr.availableSlots())
 	})
 
 	t.Run("both meta and required slots modified, both apply success", func(t *testing.T) {
-		env := newTaskExecutorRunEnv0(t)
+		env := newResourceModifyEnv(t)
 		taskExecutor := env.taskExecutor
 		taskExecutor.stepExec = env.stepExecutor
 		taskExecutor.slotMgr.alloc(taskExecutor.GetTaskBase())
@@ -1178,6 +1314,7 @@ func TestDetectAndHandleParamModify(t *testing.T) {
 		env.stepExecutor.EXPECT().TaskMetaModified(gomock.Any(), gomock.Any()).Return(nil)
 		require.NoError(t, taskExecutor.detectAndHandleParamModify(context.Background()))
 		require.Equal(t, &latestTask, taskExecutor.task.Load())
+		require.Equal(t, taskExecutor.nodeRc.GetStepResource(&latestTask.TaskBase), env.stepExecutor.GetResource())
 		require.Equal(t, 0, taskExecutor.slotMgr.availableSlots())
 	})
 }

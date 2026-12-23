@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
@@ -46,8 +47,6 @@ var (
 	defaultHistorySubtaskTableGcInterval = 24 * time.Hour
 	// DefaultCleanUpInterval is the interval of task cleanup.
 	DefaultCleanUpInterval = 10 * time.Minute
-	// DefaultExpiredFileCleanInterval is the interval of owner-side expired-file cleanup.
-	DefaultExpiredFileCleanInterval = 3 * time.Hour
 	// metric scraping mostly happens at 15s intervals, it's meaningless to update
 	// internal collected date more frequently, so we align with that.
 	defaultCollectMetricsInterval = 15 * time.Second
@@ -176,9 +175,7 @@ func (sm *Manager) Start() {
 	sm.wg.Run(sm.scheduleTaskLoop)
 	sm.wg.Run(sm.gcSubtaskHistoryTableLoop)
 	sm.wg.Run(sm.cleanTaskLoop)
-	if kerneltype.IsNextGen() {
-		sm.wg.Run(sm.expiredFileCleanLoop)
-	}
+	sm.startDaemons()
 	sm.wg.Run(sm.collectLoop)
 	sm.wg.Run(func() {
 		sm.nodeMgr.maintainLiveNodesLoop(sm.ctx, sm.taskMgr)
@@ -190,6 +187,25 @@ func (sm *Manager) Start() {
 		sm.balancer.balanceLoop(sm.ctx, sm)
 	})
 	sm.initialized = true
+}
+
+func (sm *Manager) startDaemons() {
+	for name, factory := range getDaemonFactories() {
+		logger := sm.logger.With(zap.String("daemon", name))
+		daemon := factory(DaemonParam{
+			Store:       sm.store,
+			TaskManager: sm.taskMgr,
+			Logger:      logger,
+		})
+		if daemon == nil {
+			continue
+		}
+		sm.wg.Run(func() {
+			logger.Info("daemon started")
+			defer logger.Info("daemon stopped")
+			daemon.Run(sm.ctx)
+		})
+	}
 }
 
 // Cancel cancels the scheduler manager.
@@ -252,7 +268,7 @@ func (sm *Manager) getSchedulableTasks(ctx context.Context) ([]*proto.TaskBase, 
 	defer r.End()
 	getTasksFn := sm.taskMgr.GetTopUnfinishedTasks
 	taskCnt := sm.getSchedulerCount()
-	maxConcurrentTask := proto.GetMaxConcurrentTask()
+	maxConcurrentTask := max(proto.GetMaxConcurrentTask(), int(vardef.DXFTaskConcurrencyLimit.Load()))
 	if taskCnt >= maxConcurrentTask {
 		// when we have reached the limit of concurrent tasks, we only handle
 		// tasks in states that don't need resources, e.g. reverting/cancelling/
@@ -300,7 +316,7 @@ func (sm *Manager) startSchedulers(schedulableTasks []*proto.TaskBase) error {
 		switch task.State {
 		case proto.TaskStatePending, proto.TaskStateRunning, proto.TaskStateResuming:
 			taskCnt := sm.getSchedulerCount()
-			if taskCnt >= proto.GetMaxConcurrentTask() {
+			if taskCnt >= max(proto.GetMaxConcurrentTask(), int(vardef.DXFTaskConcurrencyLimit.Load())) {
 				continue
 			}
 			reservedExecID, ok = sm.slotMgr.canReserve(task)
@@ -422,49 +438,6 @@ func (sm *Manager) cleanTaskLoop() {
 			sm.drainCleanTaskBatches()
 		case <-ticker.C:
 			sm.drainCleanTaskBatches()
-		}
-	}
-}
-
-func (sm *Manager) expiredFileCleanLoop() {
-	sm.logger.Info("expired file cleanup loop start")
-	defer sm.logger.Info("expired file cleanup loop exits")
-	sm.runExpiredFileClean()
-	ticker := time.NewTicker(DefaultExpiredFileCleanInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-sm.ctx.Done():
-			return
-		case <-ticker.C:
-			sm.runExpiredFileClean()
-		}
-	}
-}
-
-func (sm *Manager) runExpiredFileClean() {
-	// NextGen deployments use one cluster-wide cloud storage URI for global sort,
-	// so the current global setting covers the conflict files from every task.
-	cloudStorageURI := handle.GetCloudStorageURI(sm.ctx, sm.store)
-	if cloudStorageURI == "" {
-		return
-	}
-
-	factories := getCleanerFactories()
-	for _, factory := range factories {
-		cleaner, ok := factory.ctor().(ExpiredFileCleaner)
-		if !ok {
-			continue
-		}
-		if err := cleaner.CleanExpiredFiles(sm.ctx, sm.taskMgr, cloudStorageURI); err != nil {
-			if sm.ctx.Err() != nil {
-				return
-			}
-			// Expired-file cleanup is owner-wide rather than task-specific.
-			dxfmetric.ScheduleEventCounter.WithLabelValues("-", dxfmetric.EventExpiredFileCleanupFailed).Inc()
-			sm.logger.Warn("expired file cleanup failed",
-				zap.Stringer("task-type", factory.taskType),
-				zap.Error(errors.Trace(err)))
 		}
 	}
 }

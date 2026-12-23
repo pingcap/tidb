@@ -393,7 +393,7 @@ func (c *jsonUnquoteFunctionClass) getFunction(ctx BuildContext, args []Expressi
 	}
 	bf.tp.SetFlen(args[0].GetType(ctx.GetEvalCtx()).GetFlen())
 	bf.tp.AddFlag(mysql.BinaryFlag)
-	DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[0])
+	args[0] = DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[0])
 	sig := &builtinJSONUnquoteSig{bf}
 	sig.setPbCode(tipb.ScalarFuncSig_JsonUnquoteSig)
 	return sig, nil
@@ -448,7 +448,7 @@ func (c *jsonSetFunctionClass) getFunction(ctx BuildContext, args []Expression) 
 		return nil, err
 	}
 	for i := 2; i < len(args); i += 2 {
-		DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[i])
+		args[i] = DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[i])
 	}
 	sig := &builtinJSONSetSig{bf}
 	sig.setPbCode(tipb.ScalarFuncSig_JsonSetSig)
@@ -494,7 +494,7 @@ func (c *jsonInsertFunctionClass) getFunction(ctx BuildContext, args []Expressio
 		return nil, err
 	}
 	for i := 2; i < len(args); i += 2 {
-		DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[i])
+		args[i] = DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[i])
 	}
 	sig := &builtinJSONInsertSig{bf}
 	sig.setPbCode(tipb.ScalarFuncSig_JsonInsertSig)
@@ -540,7 +540,7 @@ func (c *jsonReplaceFunctionClass) getFunction(ctx BuildContext, args []Expressi
 		return nil, err
 	}
 	for i := 2; i < len(args); i += 2 {
-		DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[i])
+		args[i] = DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[i])
 	}
 	sig := &builtinJSONReplaceSig{bf}
 	sig.setPbCode(tipb.ScalarFuncSig_JsonReplaceSig)
@@ -710,7 +710,7 @@ func (c *jsonObjectFunctionClass) getFunction(ctx BuildContext, args []Expressio
 		return nil, err
 	}
 	for i := 1; i < len(args); i += 2 {
-		DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[i])
+		args[i] = DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[i])
 	}
 	sig := &builtinJSONObjectSig{bf}
 	sig.setPbCode(tipb.ScalarFuncSig_JsonObjectSig)
@@ -782,7 +782,7 @@ func (c *jsonArrayFunctionClass) getFunction(ctx BuildContext, args []Expression
 		return nil, err
 	}
 	for i := range args {
-		DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[i])
+		args[i] = DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[i])
 	}
 	sig := &builtinJSONArraySig{bf}
 	sig.setPbCode(tipb.ScalarFuncSig_JsonArraySig)
@@ -957,7 +957,7 @@ func (c *jsonMemberOfFunctionClass) getFunction(ctx BuildContext, args []Express
 	if err != nil {
 		return nil, err
 	}
-	DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[0])
+	args[0] = DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[0])
 	sig := &builtinJSONMemberOfSig{bf}
 	sig.setPbCode(tipb.ScalarFuncSig_JsonMemberOfSig)
 	return sig, nil
@@ -1254,7 +1254,7 @@ func (c *jsonArrayAppendFunctionClass) getFunction(ctx BuildContext, args []Expr
 		return nil, err
 	}
 	for i := 2; i < len(args); i += 2 {
-		DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[i])
+		args[i] = DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[i])
 	}
 	sig := &builtinJSONArrayAppendSig{bf}
 	sig.setPbCode(tipb.ScalarFuncSig_JsonArrayAppendSig)
@@ -1358,7 +1358,7 @@ func (c *jsonArrayInsertFunctionClass) getFunction(ctx BuildContext, args []Expr
 		return nil, err
 	}
 	for i := 2; i < len(args); i += 2 {
-		DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[i])
+		args[i] = DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[i])
 	}
 	sig := &builtinJSONArrayInsertSig{bf}
 	sig.setPbCode(tipb.ScalarFuncSig_JsonArrayInsertSig)
@@ -1589,7 +1589,7 @@ func (c *jsonQuoteFunctionClass) getFunction(ctx BuildContext, args []Expression
 	if err != nil {
 		return nil, err
 	}
-	DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[0])
+	args[0] = DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[0])
 	bf.tp.AddFlag(mysql.BinaryFlag)
 	bf.tp.SetFlen(args[0].GetType(ctx.GetEvalCtx()).GetFlen()*6 + 2)
 	sig := &builtinJSONQuoteSig{bf}
