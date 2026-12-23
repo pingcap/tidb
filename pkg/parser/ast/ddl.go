@@ -803,7 +803,8 @@ func (n *FullTextParserSpec) ValidateParams() string {
 		if n.Ngram != nil {
 			return "fulltext parser PATH_HIERARCHY does not support NGRAM parameters"
 		}
-	case FullTextParserTypeStandardV1, FullTextParserTypeMultilingualV1, FullTextParserTypeExactV1:
+	case FullTextParserTypeStandardV1, FullTextParserTypeMultilingualV1,
+		FullTextParserTypeJapaneseV1, FullTextParserTypeExactV1:
 		if n.Ngram != nil || n.PathHierarchy != nil {
 			return "fulltext parser " + n.ParserType.SQLName() + " does not support parameters"
 		}
@@ -987,7 +988,7 @@ type IndexOption struct {
 // so an older TiDB binary can execute a legacy shared-parser FULLTEXT DDL job.
 // The old implementation only supports STANDARD and MULTILINGUAL.
 //
-// For NGRAM/PATH_HIERARCHY/EXACT or for column-level parsers the legacy field
+// For other parsers or column-level definitions, the legacy field
 // is cleared, so an older owner that ignores FullTextParser and the typed parts
 // would build the index with STANDARD silently during a rolling upgrade. Such
 // jobs are only safe once every TiDB server understands the typed form, so
