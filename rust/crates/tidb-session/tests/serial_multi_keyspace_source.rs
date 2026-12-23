@@ -438,38 +438,6 @@ fn two_keyspaces_keep_their_own_import_jobs() {
     tidb_dxf_importinto::set_import_store(None);
 }
 
-/// A multi-keyspace node refuses the DDL whose effect PD keeps by bare
-/// object IDs -- TiFlash replicas -- with `ER_NOT_SUPPORTED_YET` (1235)
-/// before any PD client is called (design §10 phase 2).
-#[test]
-fn a_multi_keyspace_node_refuses_pd_backed_ddl() {
-    if !tidb_config_kerneltype::is_next_gen() {
-        // Multi-keyspace serving is nextgen only.
-        return;
-    }
-    let _modes = ProcessModes::set(tidb_keyspace::SYSTEM, tidb_config_deploymode::get(), false);
-    let store = MockStoreDomain::create().unwrap();
-    let mut session = store.new_session().unwrap();
-    for sql in ["use test", "create table t (a int) partition by range (a) (partition p0 values less than (10))"] {
-        session.run(sql).unwrap();
-    }
-
-    let statements = [
-        "alter database test set tiflash replica 1",
-        "alter table t set tiflash replica 1",
-    ];
-    tidb_keyspace::set_multi_keyspace_mode(true);
-    for sql in statements {
-        let (code, message) = refusal(&mut session, sql).unwrap_or_else(|| panic!("{sql} ran"));
-        assert_eq!(code, 1235, "{sql}: {message}");
-        assert!(message.ends_with("on a multi-keyspace node'"), "{sql}: {message}");
-    }
-    // The tenant's other DDL runs.
-    assert_eq!(refusal(&mut session, "create table t4 (a int) auto_id_cache = 100"), None);
-    assert_eq!(refusal(&mut session, "alter table t4 add column b int"), None);
-    tidb_keyspace::set_multi_keyspace_mode(false);
-}
-
 /// Two keyspaces of one node fill `AUTO_ID_CACHE=1` tables of the same ID at
 /// once (design §6.9): each keyspace's IDs count from 1 without a gap or a
 /// duplicate, and a rebase in one does not move the other.
@@ -520,120 +488,174 @@ fn two_keyspaces_allocate_auto_id_cache_1_ids_at_once() {
     tidb_keyspace::set_multi_keyspace_mode(false);
 }
 
-/// A TiFlash replica manager that counts its PD calls over another one.
-struct CountingTiFlash {
-    calls: std::sync::atomic::AtomicUsize,
-    inner: std::sync::Arc<dyn tidb_domain_infosync::tiflash_manager::TiFlashReplicaManager>,
+/// A keyspace's TiFlash replica manager over the PD both keyspaces reach: it
+/// keeps each rule there as the real manager writes it
+/// (`tiflash_keyspace::encode_rule`), and answers the rest from its own mock
+/// TiFlash.
+struct SharedPdTiFlash {
+    codec: tikv_client::request::ApiV2Codec,
+    pd: std::sync::Arc<tidb_goruntime::sync::Mutex<std::collections::BTreeMap<String, tikv_client::pd_http::Rule>>>,
+    own: tidb_domain_infosync::tiflash_manager::MockTiFlashReplicaManagerCtx,
 }
 
-impl CountingTiFlash {
-    fn calls(&self) -> usize {
-        self.calls.load(std::sync::atomic::Ordering::SeqCst)
-    }
-    fn count(&self) {
-        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-impl tidb_domain_infosync::tiflash_manager::TiFlashReplicaManager for CountingTiFlash {
+impl tidb_domain_infosync::tiflash_manager::TiFlashReplicaManager for SharedPdTiFlash {
     fn set_tiflash_group_config(&self) -> Result<(), String> {
-        self.count();
-        self.inner.set_tiflash_group_config()
+        self.own.set_tiflash_group_config()
     }
     fn set_placement_rule(&self, rule: &tikv_client::pd_http::Rule) -> Result<(), String> {
-        self.count();
-        self.inner.set_placement_rule(rule)
+        let encoded = tidb_domain_infosync::tiflash_keyspace::encode_rule(Some(&self.codec), rule);
+        if encoded.count == 0 {
+            self.pd.lock().unwrap().remove(&encoded.id);
+        } else {
+            self.pd.lock().unwrap().insert(encoded.id.clone(), encoded);
+        }
+        self.own.set_placement_rule(rule)
     }
     fn set_placement_rule_batch(&self, rules: &[tikv_client::pd_http::Rule]) -> Result<(), String> {
-        self.count();
-        self.inner.set_placement_rule_batch(rules)
+        rules.iter().try_for_each(|rule| self.set_placement_rule(rule))
     }
     fn get_placement_rule(&self, table_id: i64) -> Result<tikv_client::pd_http::Rule, String> {
-        self.count();
-        self.inner.get_placement_rule(table_id)
+        let id = tidb_domain_infosync::tiflash_keyspace::rule_id(Some(&self.codec), table_id);
+        Ok(self.pd.lock().unwrap().get(&id).cloned().unwrap_or_default())
     }
     fn post_accelerate_schedule_batch(&self, table_ids: &[i64]) -> Result<(), String> {
-        self.count();
-        self.inner.post_accelerate_schedule_batch(table_ids)
+        self.own.post_accelerate_schedule_batch(table_ids)
     }
     fn update_tiflash_progress_cache(&self, table_id: i64, progress: f64) {
-        self.inner.update_tiflash_progress_cache(table_id, progress);
+        self.own.update_tiflash_progress_cache(table_id, progress);
     }
     fn get_tiflash_progress_from_cache(&self, table_id: i64) -> Option<f64> {
-        self.inner.get_tiflash_progress_from_cache(table_id)
+        self.own.get_tiflash_progress_from_cache(table_id)
     }
     fn delete_tiflash_progress_from_cache(&self, table_id: i64) {
-        self.inner.delete_tiflash_progress_from_cache(table_id);
+        self.own.delete_tiflash_progress_from_cache(table_id);
     }
     fn clean_tiflash_progress_cache(&self) {
-        self.inner.clean_tiflash_progress_cache();
+        self.own.clean_tiflash_progress_cache();
     }
     fn get_stores_stat(&self) -> Result<tikv_client::pd_http::StoresInfo, String> {
-        self.count();
-        self.inner.get_stores_stat()
+        self.own.get_stores_stat()
     }
     fn sync_tiflash_table_schema(&self, table_id: i64, stores: &[tikv_client::pd_http::StoreInfo]) -> Result<(), String> {
-        self.count();
-        self.inner.sync_tiflash_table_schema(table_id, stores)
+        self.own.sync_tiflash_table_schema(table_id, stores)
     }
     fn get_region_count_from_pd(&self, table_id: i64) -> Result<i64, String> {
-        self.count();
-        self.inner.get_region_count_from_pd(table_id)
-    }
-    fn calculate_tiflash_progress(
-        &self,
-        table_id: i64,
-        replica_count: u64,
-        tiflash_stores: &[tikv_client::pd_http::StoreInfo],
-    ) -> Result<(f64, f64), String> {
-        self.count();
-        self.inner.calculate_tiflash_progress(table_id, replica_count, tiflash_stores)
+        self.own.get_region_count_from_pd(table_id)
     }
 }
 
-/// Inherited TiFlash replicas on a multi-keyspace node (design §10 phase
-/// 2): a table whose TiFlash replica was set before keeps it in its
-/// TableInfo, and a partition change or TRUNCATE would configure its new IDs
-/// in PD inside the step, under rule IDs that carry no keyspace: refused
-/// with 1235 before any TiFlash manager call. A single-keyspace node makes
-/// the calls as before.
+/// Go `ddl.PollTiFlashInterval` until dropped.
+struct PollInterval(std::time::Duration);
+
+impl PollInterval {
+    fn set(interval: std::time::Duration) -> Self {
+        let previous = tidb_ddl::tiflash_replica_manager::poll_tiflash_interval();
+        tidb_ddl::tiflash_replica_manager::set_poll_tiflash_interval(interval);
+        Self(previous)
+    }
+}
+
+impl Drop for PollInterval {
+    fn drop(&mut self) {
+        tidb_ddl::tiflash_replica_manager::set_poll_tiflash_interval(self.0);
+    }
+}
+
+/// TiFlash replicas of two keyspaces on one node (design §6.2), at the same
+/// time and with the same table IDs. Each keyspace's rules carry its
+/// keyspace in PD, its own poller makes its tables available, and a
+/// partition change, TRUNCATE or `SET TIFLASH REPLICA 0` in one leaves the
+/// other's rules, availability and progress.
 #[test]
-fn a_multi_keyspace_node_writes_no_inherited_tiflash_rules() {
+fn two_keyspaces_keep_their_own_tiflash_replicas() {
     if !tidb_config_kerneltype::is_next_gen() {
         // Multi-keyspace serving is nextgen only.
         return;
     }
-    let _modes = ProcessModes::set(tidb_keyspace::SYSTEM, tidb_config_deploymode::get(), false);
-    let tenant = MockStoreDomain::create_with_mock_tiflash(1).unwrap();
-    let tiflash = std::sync::Arc::new(CountingTiFlash {
-        calls: std::sync::atomic::AtomicUsize::new(0),
-        inner: tenant.info_syncer().tiflash_replica_manager(),
+    let _modes = ProcessModes::set("ks_a", tidb_config_deploymode::get(), false);
+    let _interval = PollInterval::set(std::time::Duration::from_millis(50));
+    let system = MockStoreDomain::create_for_keyspace(tidb_keyspace::SYSTEM).unwrap();
+    let pd = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let open = |keyspace| {
+        use tidb_domain_infosync::tiflash_manager::{MockTiFlash, MockTiFlashReplicaManagerCtx, TiFlashReplicaManager as _};
+        let store = tidb_session::domain::mock_store::MockTenant::open_with_mock_tiflash(keyspace, &system, None, 2).unwrap();
+        let own = MockTiFlashReplicaManagerCtx::default();
+        own.set_mock_tiflash(std::sync::Arc::new(MockTiFlash::new()));
+        let manager = SharedPdTiFlash { codec: keyspace_codec(&store), pd: pd.clone(), own };
+        store.info_syncer().init_tiflash_replica_manager(Some(std::sync::Arc::new(manager)));
+        store
+    };
+    let tenants = [("a", 1, open("ks_a")), ("b", 2, open("ks_b"))];
+    let rules = |store: &MockStoreDomain| -> std::collections::BTreeMap<String, i64> {
+        let codec = keyspace_codec(store);
+        let prefix = format!("keyspace-{}-", codec.keyspace_id());
+        let (first, last) = codec.encode_range(&[], &[0xff]);
+        let own: Vec<_> = pd.lock().unwrap().values().filter(|rule| rule.id.starts_with(&prefix)).cloned().collect();
+        own.into_iter()
+            .map(|rule| {
+                assert!(first <= rule.start_key && rule.start_key < rule.end_key && rule.end_key <= last, "{rule:?}");
+                (rule.id[prefix.len()..].to_owned(), rule.count)
+            })
+            .collect()
+    };
+    let rule = |session: &mut Session, table: &str, partition: Option<&str>| {
+        format!("table-{}-r", physical_id(session, table, partition))
+    };
+    let replica = |session: &mut Session, table: &str| {
+        row_text(session.run(&format!(
+            "select replica_count, available, progress from information_schema.tiflash_replica where table_name = '{table}'"
+        )))
+    };
+    let node = SharedNode::start();
+    std::thread::scope(|scope| {
+        for (tag, count, store) in &tenants {
+            scope.spawn(move || {
+                let mut session = store.new_session().unwrap();
+                for sql in [
+                    "use test".to_owned(),
+                    "create table t (a int)".to_owned(),
+                    "create table ft (a int) partition by range (a) (partition p0 values less than (10))".to_owned(),
+                    format!("alter table t set tiflash replica {count}"),
+                    format!("alter table ft set tiflash replica {count}"),
+                ] {
+                    session.run(&sql).unwrap_or_else(|error| panic!("{tag}: {sql}: {error:?}"));
+                }
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                for table in ["t", "ft"] {
+                    while replica(&mut session, table)[0][1] != "1" {
+                        assert!(std::time::Instant::now() < deadline, "{tag}'s {table} is not available: {:?}", replica(&mut session, table));
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    assert_eq!(replica(&mut session, table)[0][0], count.to_string(), "{tag}");
+                }
+            });
+        }
     });
-    tenant.info_syncer().init_tiflash_replica_manager(Some(tiflash.clone()));
+    let [(_, _, a_store), (_, _, b_store)] = &tenants;
+    let (mut a, mut b) = (a_store.new_session().unwrap(), b_store.new_session().unwrap());
+    let names = |session: &mut Session| [rule(session, "t", None), rule(session, "ft", Some("p0"))];
+    let (a_names, b_names) = (names(&mut a), names(&mut b));
+    assert_eq!(a_names, b_names, "the keyspaces' table IDs do not collide");
+    let b_rules: std::collections::BTreeMap<_, _> = b_names.iter().map(|name| (name.clone(), 2)).collect();
+    assert_eq!(rules(b_store), b_rules);
+    assert_eq!(rules(a_store), a_names.iter().map(|name| (name.clone(), 1)).collect());
 
-    // Single-keyspace: the TiFlash replica reaches PD.
-    let mut a = tenant.new_session().unwrap();
-    for sql in [
-        "use test",
-        "create table ft (a int) partition by range (a) (partition p0 values less than (10))",
-        "alter table ft set tiflash replica 1",
-    ] {
+    // One keyspace's changes: a new partition, a TRUNCATE, no replica.
+    for sql in ["use test", "alter table ft add partition (partition p1 values less than (20))", "truncate table t"] {
         a.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
     }
-    assert!(tiflash.calls() > 0);
-    let tiflash_calls = tiflash.calls();
-
-    tidb_keyspace::set_multi_keyspace_mode(true);
-    // The inherited TiFlash replica: refused before the manager is called.
-    for sql in ["alter table ft add partition (partition p1 values less than (20))", "truncate table ft"] {
-        let (code, message) = refusal(&mut a, sql).unwrap_or_else(|| panic!("{sql} ran"));
-        assert_eq!(code, 1235, "{sql}: {message}");
-        assert!(message.ends_with("TIFLASH REPLICA on a multi-keyspace node'"), "{sql}: {message}");
+    let own = rules(a_store);
+    for name in [rule(&mut a, "ft", Some("p1")), rule(&mut a, "t", None)] {
+        assert_eq!(own.get(&name), Some(&1), "{name}: {own:?}");
     }
-    assert_eq!(tiflash.calls(), tiflash_calls, "no TiFlash manager call in multi-keyspace mode");
-    assert_eq!(row_text(a.run("select count(*) from mysql.tidb_ddl_job")), [["0"]]);
-
-    tidb_keyspace::set_multi_keyspace_mode(false);
+    assert_eq!(rules(b_store), b_rules, "ks_a's DDL changed ks_b's rules");
+    let table = rule(&mut a, "t", None);
+    a.run("alter table t set tiflash replica 0").unwrap();
+    assert!(!rules(a_store).contains_key(&table));
+    assert!(replica(&mut a, "t").is_empty());
+    assert_eq!(rules(b_store), b_rules);
+    assert_eq!(replica(&mut b, "t")[0][..2], ["2", "1"]);
+    drop(node);
 }
 
 /// A tenant of a multi-keyspace node sets its keyspace's GLOBAL variables
@@ -793,13 +815,12 @@ fn before_resumed_step(
 
 /// A materialized view's out-of-place cutover job, DONE and persisted, is
 /// finished by a separate step that cleans up after the old MV ID (Go
-/// `transitOneJobStep`'s done branch). On a multi-keyspace node that
-/// cleanup deletes the tenant's own refresh alert, but neither the PD
-/// affinity group nor the process-wide TiFlash progress entries, which are
-/// named by bare table IDs another tenant may also use (design §10 phase 2).
-/// A single-keyspace node does both as before.
+/// `transitOneJobStep`'s done branch). On a multi-keyspace node, as on a
+/// single-keyspace one, that cleanup deletes the tenant's own refresh alert
+/// and TiFlash progress entry; another keyspace's entry for the same table
+/// ID stays (design §6.2).
 #[test]
-fn a_multi_keyspace_node_leaves_pd_and_tiflash_progress_alone_after_a_cutover() {
+fn a_cutover_cleans_up_its_own_keyspaces_tiflash_progress_only() {
     if !tidb_config_kerneltype::is_next_gen() {
         // Multi-keyspace serving is nextgen only.
         return;
@@ -853,10 +874,12 @@ fn a_multi_keyspace_node_leaves_pd_and_tiflash_progress_alone_after_a_cutover() 
     let affinity_calls = affinity.calls();
 
     // Multi-keyspace: another keyspace's progress entry for the same ID survives.
+    let other = tidb_domain_infosync::info_syncer::InfoSyncer::new(7);
     tidb_keyspace::set_multi_keyspace_mode(true);
     let old = physical_id(&mut session, "mv", None);
     session.run(&alert(old)).unwrap();
     tidb_domain_infosync::info_syncer::update_tiflash_progress_cache(old, 0.5);
+    other.tiflash_replica_manager().update_tiflash_progress_cache(old, 0.25);
     assert_eq!(refusal(&mut session, "refresh materialized view mv complete out of place"), None);
     assert_ne!(physical_id(&mut session, "mv", None), old);
     assert_eq!(
@@ -866,73 +889,96 @@ fn a_multi_keyspace_node_leaves_pd_and_tiflash_progress_alone_after_a_cutover() 
         [["synced"]]
     );
     assert_eq!(alerts(&mut session, old), [["0"]], "the tenant's own alert is cleaned up");
-    assert_eq!(cache(old), Some(0.5), "another keyspace's progress entry survives");
-    assert_eq!(affinity.calls(), affinity_calls, "no affinity call in multi-keyspace mode");
+    assert_eq!(cache(old), None, "the tenant's own progress entry is cleaned up");
+    assert_eq!(
+        other.tiflash_replica_manager().get_tiflash_progress_from_cache(old),
+        Some(0.25),
+        "another keyspace's progress entry survives"
+    );
+    // As on a single-keyspace node, the old group waits for delete-range GC.
+    assert_eq!(affinity.calls(), affinity_calls);
 
     tidb_keyspace::set_multi_keyspace_mode(false);
-    tidb_domain_infosync::info_syncer::delete_tiflash_progress_from_cache(old);
     tidb_domain_affinity::init_manager(None);
 }
 
-/// PD names a table's affinity groups by its bare table ID, which another
-/// tenant on a multi-keyspace node may also use: a DDL job there makes no
-/// affinity call (design §10 phase 2). A step that would create or replace a
-/// group is refused with 1235 and leaves the table as it was; one that only
-/// drops them skips PD. A single-keyspace node creates the groups.
+/// Affinity groups of two keyspaces on one node (design §6.2), under the
+/// same table IDs: PD keeps each as `_tidb_ks<keyspace ID>_...`, SHOW
+/// AFFINITY lists the session keyspace's, and one keyspace's TRUNCATE or
+/// `AFFINITY = ''` leaves the other's groups.
 #[test]
-fn a_multi_keyspace_node_makes_no_affinity_call() {
+fn two_keyspaces_keep_their_own_affinity_groups() {
     if !tidb_config_kerneltype::is_next_gen() {
         // Multi-keyspace serving is nextgen only.
         return;
     }
-    let _modes = ProcessModes::set(tidb_keyspace::SYSTEM, tidb_config_deploymode::get(), false);
-    let store = MockStoreDomain::create().unwrap();
-    let mut session = store.new_session().unwrap();
-    session.run("use test").unwrap();
-    let affinity = std::sync::Arc::new(CountingAffinity::default());
-    tidb_domain_affinity::init_manager(Some(affinity.clone()));
-    for sql in [
-        "create table kept (a int) affinity = 'table'",
-        "create table dropped (a int) affinity = 'table'",
-        "insert into kept values (1)",
-    ] {
-        session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    let _modes = ProcessModes::set("ks_a", tidb_config_deploymode::get(), false);
+    let system = MockStoreDomain::create_for_keyspace(tidb_keyspace::SYSTEM).unwrap();
+    let open = |keyspace| tidb_session::domain::mock_store::MockTenant::open(keyspace, &system, None).unwrap();
+    let stores = [open("ks_a"), open("ks_b")];
+    // The PD both keyspaces reach.
+    let pd = std::sync::Arc::new(CountingAffinity::default());
+    for store in &stores {
+        store.info_syncer().init_affinity_manager(Some(pd.clone()));
     }
-    let calls = affinity.calls();
-    assert!(calls > 0, "a single-keyspace node creates the groups");
-
-    tidb_keyspace::set_multi_keyspace_mode(true);
-    let id = physical_id(&mut session, "kept", None);
-    for sql in [
-        "create table refused (a int) affinity = 'table'",
-        "alter table kept affinity = ''",
-        "truncate table kept",
-    ] {
-        let (code, message) = refusal(&mut session, sql).unwrap_or_else(|| panic!("{sql} ran"));
-        assert_eq!(code, 1235, "{sql}: {message}");
-        assert!(message.ends_with("AFFINITY on a multi-keyspace node'"), "{sql}: {message}");
+    let groups = |store: &MockStoreDomain| -> Vec<String> {
+        use tidb_domain_affinity::Manager as _;
+        let prefix = format!("_tidb_ks{}_", keyspace_codec(store).keyspace_id());
+        let mut ids = pd.1.get_affinity_groups_by_prefix(&prefix)
+            .unwrap()
+            .into_keys()
+            .map(|id| id[prefix.len()..].to_owned())
+            .collect::<Vec<_>>();
+        ids.sort();
+        ids
+    };
+    let node = SharedNode::start();
+    std::thread::scope(|scope| {
+        for store in &stores {
+            scope.spawn(move || {
+                let mut session = store.new_session().unwrap();
+                for sql in [
+                    "use test",
+                    "create table t (a int) affinity = 'table'",
+                    "create table p (a int) affinity = 'partition' partition by hash (a) partitions 2",
+                ] {
+                    session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+                }
+            });
+        }
+    });
+    let [mut a, mut b] = [0, 1].map(|index: usize| stores[index].new_session().unwrap());
+    let shown = |session: &mut Session| {
+        row_text(session.run("show affinity")).into_iter().map(|row| format!("{}.{}", row[0], row[1])).collect::<Vec<_>>()
+    };
+    assert_eq!(physical_id(&mut a, "t", None), physical_id(&mut b, "t", None), "the keyspaces' table IDs do not collide");
+    let b_groups = groups(&stores[1]);
+    assert_eq!(b_groups.len(), 3, "{b_groups:?}");
+    assert_eq!(groups(&stores[0]), b_groups, "the same IDs in each keyspace");
+    for session in [&mut a, &mut b] {
+        assert_eq!(shown(session), ["test.p", "test.p", "test.t"]);
     }
-    assert_eq!(refusal(&mut session, "drop table dropped"), None);
-    assert_eq!(physical_id(&mut session, "kept", None), id);
-    assert_eq!(row_text(session.run("select a from kept")), [["1"]]);
-    assert_eq!(row_text(session.run("show tables")), [["kept"]]);
-    assert_eq!(row_text(session.run("select count(*) from mysql.tidb_ddl_job")), [["0"]]);
-    assert_eq!(affinity.calls(), calls, "no affinity call in multi-keyspace mode");
 
-    tidb_keyspace::set_multi_keyspace_mode(false);
+    a.run("use test").unwrap();
+    a.run("truncate table t").unwrap();
+    let truncated = format!("t_{}", physical_id(&mut a, "t", None));
+    assert!(groups(&stores[0]).contains(&truncated) && !b_groups.contains(&truncated));
+    a.run("alter table p affinity = ''").unwrap();
+    assert!(groups(&stores[0]).iter().all(|id| id.starts_with("t_")), "{:?}", groups(&stores[0]));
+    assert_eq!(shown(&mut a), ["test.t"]);
+    assert_eq!(groups(&stores[1]), b_groups, "ks_a's DDL changed ks_b's groups");
+    assert_eq!(shown(&mut b), ["test.p", "test.p", "test.t"]);
+    drop(node);
     tidb_domain_affinity::init_manager(None);
 }
 
 /// An ADD PARTITION of a table with an available TiFlash replica, saved in
-/// its REPLICA_ONLY state by a single-keyspace node, would check the new
-/// partitions' replication in PD and write their progress into the
-/// process-wide cache by bare partition ID. Resumed on a multi-keyspace node
-/// the step is refused with 1235 before either: the job is cancelled and
-/// rolled back, the table keeps its partitions, and another keyspace's cache
-/// entry for the same partition ID survives. A single-keyspace node writes
-/// the entry as before.
+/// its REPLICA_ONLY state by a single-keyspace node, checks the new
+/// partitions' replication in PD and writes their progress into its
+/// keyspace's cache. Resumed on a multi-keyspace node the job finishes, and
+/// another keyspace's entry for the same partition ID survives (design §6.2).
 #[test]
-fn a_resumed_add_partition_writes_no_tiflash_progress_on_a_multi_keyspace_node() {
+fn a_resumed_add_partition_writes_its_own_keyspaces_tiflash_progress() {
     if !tidb_config_kerneltype::is_next_gen() {
         // Multi-keyspace serving is nextgen only.
         return;
@@ -950,7 +996,7 @@ fn a_resumed_add_partition_writes_no_tiflash_progress_on_a_multi_keyspace_node()
     use tidb_session::domain::cluster_session_node::DomainTestSessions as _;
     store.factory().update_table_replica_info(physical_id(&mut session, "ft", Some("p0")), true).unwrap();
     // The mock's regions have no TiFlash peers: Go's failpoint reports the
-    // new partitions replicated, so only the guard keeps the cache write out.
+    // new partitions replicated.
     let _replicated = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockWaitTiFlashReplicaOK", "return(true)");
     let cache = |id| tidb_domain_infosync::info_syncer::get_tiflash_progress_from_cache(id);
 
@@ -961,7 +1007,8 @@ fn a_resumed_add_partition_writes_no_tiflash_progress_on_a_multi_keyspace_node()
 
     // Saved at REPLICA_ONLY, resumed on a multi-keyspace node.
     let adding = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
-    let seeded = adding.clone();
+    let other = std::sync::Arc::new(tidb_domain_infosync::info_syncer::InfoSyncer::new(7));
+    let (seeded, seeded_in) = (adding.clone(), other.clone());
     let _resume = before_resumed_step(
         tidb_model::ActionType::ACTION_ADD_TABLE_PARTITION,
         |job| job.schema_state == tidb_model::SchemaState::REPLICA_ONLY && job.is_running(),
@@ -970,31 +1017,30 @@ fn a_resumed_add_partition_writes_no_tiflash_progress_on_a_multi_keyspace_node()
             let part_info = args.read().part_info.get().unwrap().read().clone_like_go();
             for definition in part_info.definitions.snapshot() {
                 // Another keyspace's table with the same partition ID.
-                tidb_domain_infosync::info_syncer::update_tiflash_progress_cache(definition.id, 0.25);
+                seeded_in.tiflash_replica_manager().update_tiflash_progress_cache(definition.id, 0.25);
                 seeded.lock().unwrap().push(definition.id);
             }
         },
     );
-    let (code, message) = refusal(&mut session, "alter table ft add partition (partition p2 values less than (30))")
-        .expect("the resumed ADD PARTITION is refused");
-    assert_eq!(code, 1235, "{message}");
-    assert!(message.ends_with("TIFLASH REPLICA on a multi-keyspace node'"), "{message}");
+    session.run("alter table ft add partition (partition p2 values less than (30))").unwrap();
     let adding = adding.lock().unwrap().clone();
     assert!(!adding.is_empty(), "the job reached REPLICA_ONLY");
     for id in &adding {
-        assert_eq!(cache(*id), Some(0.25), "another keyspace's progress entry survives");
+        assert_eq!(cache(*id), Some(1.0), "the tenant's own progress");
+        let others = other.tiflash_replica_manager().get_tiflash_progress_from_cache(*id);
+        assert_eq!(others, Some(0.25), "another keyspace's progress entry survives");
     }
     assert_eq!(
         row_text(session.run(
             "select state from information_schema.ddl_jobs where job_type = 'add partition' order by job_id desc limit 1"
         )),
-        [["rollback done"]]
+        [["synced"]]
     );
     assert_eq!(
         row_text(session.run(
             "select group_concat(partition_name order by partition_ordinal_position) from information_schema.partitions where table_schema = 'test' and table_name = 'ft'"
         )),
-        [["p0,p1"]]
+        [["p0,p1,p2"]]
     );
     assert_eq!(row_text(session.run("select count(*) from mysql.tidb_ddl_job")), [["0"]]);
 
@@ -1005,14 +1051,11 @@ fn a_resumed_add_partition_writes_no_tiflash_progress_on_a_multi_keyspace_node()
 }
 
 /// A columnar index job, saved in WRITE_REORGANIZATION with its snapshot
-/// version set by a single-keyspace node, would poll the index build's
-/// progress by bare table and index IDs and could make the index public on
-/// another tenant's progress. Resumed on a multi-keyspace node the step is
-/// refused with 1235 before the poll: the job is cancelled and rolled back,
-/// and the index does not exist. The poll here is the mock that reports the
-/// build done, so without the guard the index would become public.
+/// version set by a single-keyspace node, polls the index build's progress
+/// in its own keyspace (design §6.2). Resumed on a multi-keyspace node the
+/// job finishes and the index is public.
 #[test]
-fn a_resumed_columnar_index_does_not_poll_progress_on_a_multi_keyspace_node() {
+fn a_resumed_columnar_index_finishes_on_a_multi_keyspace_node() {
     if !tidb_config_kerneltype::is_next_gen() {
         // Multi-keyspace serving is nextgen only.
         return;
@@ -1036,22 +1079,18 @@ fn a_resumed_columnar_index_does_not_poll_progress_on_a_multi_keyspace_node() {
         },
         |_| {},
     );
-    let (code, message) =
-        refusal(&mut session, "alter table vt add vector index vidx((vec_cosine_distance(c))) using hnsw")
-            .expect("the resumed columnar index is refused");
-    assert_eq!(code, 1235, "{message}");
-    assert!(message.ends_with("COLUMNAR INDEX on a multi-keyspace node'"), "{message}");
+    session.run("alter table vt add vector index vidx((vec_cosine_distance(c))) using hnsw").unwrap();
     assert_eq!(
         row_text(session.run(
             "select state from information_schema.ddl_jobs where job_type = 'add columnar index' order by job_id desc limit 1"
         )),
-        [["rollback done"]]
+        [["synced"]]
     );
     assert_eq!(
         row_text(session.run(
             "select count(*) from information_schema.tidb_indexes where table_schema = 'test' and table_name = 'vt' and key_name = 'vidx'"
         )),
-        [["0"]]
+        [["1"]]
     );
     assert_eq!(row_text(session.run("select count(*) from mysql.tidb_ddl_job")), [["0"]]);
     tidb_keyspace::set_multi_keyspace_mode(false);
@@ -2178,29 +2217,6 @@ fn each_keyspace_statement_reads_its_own_ru_version() {
     drop(a_session);
     drop(a);
     assert!(!explain_analyze_reports_ru(&mut b_session), "closing keyspace A changed keyspace B's RU version");
-}
-
-/// PD's affinity groups name tables by their ID alone, which collides across
-/// keyspaces, so SHOW AFFINITY is refused (1235) on a multi-keyspace node
-/// (design §6.2). A single-keyspace node runs it (here it fails without a PD
-/// HTTP client, as in Go).
-#[test]
-fn a_multi_keyspace_node_refuses_show_affinity() {
-    if !tidb_config_kerneltype::is_next_gen() {
-        // Multi-keyspace serving is nextgen only.
-        return;
-    }
-    let _modes = ProcessModes::set(tidb_keyspace::SYSTEM, tidb_config_deploymode::get(), false);
-    let store = MockStoreDomain::create().unwrap();
-    let mut session = store.new_session().unwrap();
-    if let Some((code, message)) = refusal(&mut session, "show affinity") {
-        assert_ne!(code, 1235, "{message}");
-    }
-    tidb_keyspace::set_multi_keyspace_mode(true);
-    let (code, message) = refusal(&mut session, "show affinity").expect("show affinity ran");
-    assert_eq!(code, 1235, "{message}");
-    assert!(message.ends_with("on a multi-keyspace node'"), "{message}");
-    tidb_keyspace::set_multi_keyspace_mode(false);
 }
 
 /// PD's balance-range scheduler and its regions, which every keyspace

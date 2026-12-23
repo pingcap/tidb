@@ -1266,6 +1266,7 @@ impl GcJobContext {
                 );
                 return;
             }
+            let _info_syncer = self.deps.rules.info_syncer().map(tidb_domain_infosync::info_syncer::enter);
             if let Err(error) = do_gc_affinity_groups(
                 session.as_mut(),
                 &affinity_codec,
@@ -2161,13 +2162,6 @@ pub(crate) fn do_gc_affinity_groups(
     range: &DelRangeTask,
     gc_affinity_job_cache: &GcAffinityJobCache,
 ) -> GcResult<()> {
-    // A multi-keyspace node leaves PD's affinity groups alone, as it does
-    // the TiFlash rules (`node.rs`'s `skip_pd_rule_cleanup`): the groups are
-    // named by bare table IDs, so a tenant's cleanup could delete another
-    // keyspace's (design §10 phase 2).
-    if tidb_keyspace::is_multi_keyspace_mode() {
-        return Ok(());
-    }
     let job_state = {
         let mut cache = gc_affinity_job_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         Arc::clone(

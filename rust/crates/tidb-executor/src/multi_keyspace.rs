@@ -16,11 +16,10 @@
 //! keyspace (`rust/docs/design/2026-11-24-multi-keyspace-server.md`, §10
 //! phase 2, "unsupported operations are rejected").
 //!
-//! They check here first: the DDL whose effect PD keeps by bare object IDs
-//! (TiFlash replicas, FLASHBACK CLUSTER's schedule limits), and the statements
-//! that read or change PD's cluster-wide schedulers and affinity groups by keyspace-less
-//! ranges and bare table IDs (DISTRIBUTE TABLE and its jobs, SHOW TABLE
-//! DISTRIBUTIONS, SHOW AFFINITY).
+//! They check here first: FLASHBACK CLUSTER, which closes PD's schedule limits,
+//! and the statements that read or change PD's cluster-wide schedulers by
+//! keyspace-less ranges (DISTRIBUTE TABLE and its jobs, SHOW TABLE
+//! DISTRIBUTIONS).
 
 use crate::DriverError;
 
@@ -40,27 +39,16 @@ pub fn refuse_on_multi_keyspace_node(feature: &str) -> Result<(), DriverError> {
 }
 
 /// The PD-backed part of `ddl`, if any: the feature a multi-keyspace node
-/// refuses for it (design §10 phase 2): TiFlash replicas and FLASHBACK
-/// CLUSTER's schedule limits (phase 3b).
+/// refuses for it (design §10 phase 2). FLASHBACK CLUSTER closes and restores
+/// PD's schedule limits, which are the whole cluster's.
 #[must_use]
 pub fn pd_backed_ddl_feature(ddl: &tidb_ast::DdlStmt) -> Option<&'static str> {
-    use tidb_ast::{AlterTableAction, DatabaseOption, DdlStmt};
-    let database_options = |options: &[DatabaseOption]| {
-        options.iter().find_map(|option| match option {
-            DatabaseOption::SetTiFlashReplica { .. } => Some("SET TIFLASH REPLICA"),
-            _ => None,
-        })
-    };
     match ddl {
-        // Closes and restores PD's schedule limits for the whole cluster.
-        DdlStmt::FlashbackToTimestamp(flashback) if flashback.tables.is_empty() && flashback.database_name.is_empty() => {
+        tidb_ast::DdlStmt::FlashbackToTimestamp(flashback)
+            if flashback.tables.is_empty() && flashback.database_name.is_empty() =>
+        {
             Some("FLASHBACK CLUSTER")
         }
-        DdlStmt::CreateDatabase { options, .. } | DdlStmt::AlterDatabase { options, .. } => database_options(options),
-        DdlStmt::AlterTable(alter) => alter.actions.iter().find_map(|action| match action {
-            AlterTableAction::SetTiFlashReplica { .. } => Some("SET TIFLASH REPLICA"),
-            _ => None,
-        }),
         _ => None,
     }
 }

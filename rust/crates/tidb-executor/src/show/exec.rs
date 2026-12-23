@@ -283,9 +283,6 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 };
             }
         }
-        // PD's affinity groups are named by bare table IDs, which another
-        // keyspace on this node may also use.
-        crate::multi_keyspace::refuse_on_multi_keyspace_node("SHOW AFFINITY")?;
         // Query only the groups of the tables the SHOW filters and the
         // privileges admit.
         let group_ids: Vec<String> = infos.iter().map(|info| info.group_id.clone()).collect();

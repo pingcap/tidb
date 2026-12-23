@@ -36,10 +36,24 @@ impl MockTenant {
         system: &Arc<MockStoreDomain>,
         import_store: Option<Arc<dyn tidb_dxf_importinto::ImportStore>>,
     ) -> Result<Self, String> {
+        Self::open_with_mock_tiflash(keyspace, system, import_store, 0)
+    }
+
+    /// [`Self::open`] over a store with `mock_tiflash` TiFlash stores.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    pub fn open_with_mock_tiflash(
+        keyspace: &str,
+        system: &Arc<MockStoreDomain>,
+        import_store: Option<Arc<dyn tidb_dxf_importinto::ImportStore>>,
+        mock_tiflash: usize,
+    ) -> Result<Self, String> {
         let users = super::ConfiguredUserStore::parse("root\t%\tmysql_native_password\t\n")
             .map_err(|error| format!("configured user store: {error:?}"))?
             .with_global_vars(tidb_domain::global_sysvars::GlobalSysvars::new().with_keyspace_vardef());
-        let store = MockStoreDomain::create_for_keyspace_with(keyspace, users)?;
+        let store = MockStoreDomain::create_for_keyspace_with(keyspace, users, mock_tiflash)?;
         let manager = |of: &Arc<MockStoreDomain>| {
             Arc::new(tidb_dxf_storage::TaskManager::new(of.stack.factory.dxf_session_pool()))
         };

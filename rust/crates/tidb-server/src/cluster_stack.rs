@@ -1241,7 +1241,7 @@ fn new_cluster_domain(
     let pd_http_client = authority.tikv_store().pd_http_client();
     // Go `InfoSyncer` init's `affinity.InitManager(is.pdHTTPCli)`: the DDL
     // job workers create and delete PD affinity groups through it.
-    tidb_domain_affinity::init_manager(pd_http_client.as_ref().map(|client| {
+    info_syncer.init_affinity_manager(pd_http_client.as_ref().map(|client| {
         Arc::new(tidb_domain_infosync::pd_affinity_client::PdHttpAffinityClient::new(
             client,
         )) as Arc<dyn tidb_domain_affinity::PdAffinityClient>
@@ -1281,7 +1281,8 @@ fn new_cluster_domain(
         Arc::new(tidb_domain_infosync::tiflash_manager::TiFlashReplicaManagerCtx::new(
             client,
             &config.cluster_security,
-        ))
+        )
+        .with_codec(info_syncer.codec().cloned()))
             as Arc<dyn tidb_domain_infosync::tiflash_manager::TiFlashReplicaManager>
     }));
     // One DDL-gated worker. Its guard joins before the node releases DDL/PD.
@@ -1289,6 +1290,10 @@ fn new_cluster_domain(
         Arc::clone(&catalog),
         pd_http_client,
         cluster_ddl.clone(),
+        tidb_ddl::tiflash_replica_manager::KeyspaceScope {
+            info_syncer: Arc::clone(info_syncer),
+            vardef: users.global_vars().vardef(),
+        },
     );
     let global_config_keeper =
         tidb_session::domain::global_config_sync::GlobalConfigKeeper::start(Some(authority.tikv_store().clone()))

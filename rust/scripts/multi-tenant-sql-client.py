@@ -623,16 +623,6 @@ class TenantSQLTests(unittest.TestCase):
             cursor.execute("SHOW TABLE t DISTRIBUTIONS")
             self.assertTrue(cursor.fetchall())
 
-    def test_pd_objects_without_a_keyspace_are_refused(self):
-        """TiFlash rules and PD's affinity groups are keyed by bare table IDs:
-        refused per tenant."""
-        for cursor in self.clients:
-            for sql in ("ALTER TABLE t SET TIFLASH REPLICA 1",
-                        "SHOW AFFINITY"):
-                with self.assertRaises(pymysql.err.MySQLError) as raised:
-                    cursor.execute(sql)
-                self.assertEqual(raised.exception.args[0], 1235, sql)
-
 
 def is_split_decode_error(error):
     """The client-visible error of a read that met a region split whose new

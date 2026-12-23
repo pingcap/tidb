@@ -77,6 +77,7 @@ mod statement_ru_result;
 mod runtime_stats_groups;
 pub mod table_privilege;
 pub mod tenant_storage;
+mod tiflash_system_table_keyspace;
 pub mod compiler;
 pub mod blacklist;
 pub mod index_advisor;
