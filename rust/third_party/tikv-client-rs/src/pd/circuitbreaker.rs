@@ -215,7 +215,9 @@ impl CircuitBreaker {
                 &inner.settings,
             )));
         }
-        log::debug!(config:% = inner.settings.go_reflect(); "circuit breaker settings changed");
+        let settings = inner.settings;
+        drop(inner); // An embedder's logger may park.
+        log::debug!(config:% = settings.go_reflect(); "circuit breaker settings changed");
     }
 
     /// Execute a synchronous call, preserving its returned error or panic.
@@ -260,6 +262,9 @@ impl CircuitBreaker {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = clock(); // Sample after acquiring the owner lock, as in Go.
         let settings = inner.settings;
+        // What moved the breaker, logged once both locks are released: an
+        // embedder's logger may park the calling goroutine.
+        let mut moved = None;
         let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
         let transition = match state.state_type {
             StateType::CLOSED if state.expired(now) => {
@@ -274,7 +279,7 @@ impl CircuitBreaker {
                 if settings.error_rate_threshold_pct > 0 && total > 0 {
                     let rate = state.failure_count.wrapping_mul(100) / total;
                     if total >= minimum && rate >= settings.error_rate_threshold_pct {
-                        log::error!(name:% = self.name, "observed-err-rate-pct" = rate, config:% = settings.go_reflect(); "circuit breaker tripped and starting to fail all requests");
+                        moved = Some(Moved::Tripped(rate));
                         Some((StateType::OPEN, false))
                     } else {
                         Some((StateType::CLOSED, true))
@@ -288,7 +293,7 @@ impl CircuitBreaker {
                 Some((StateType::CLOSED, true))
             }
             StateType::OPEN if state.expired(now) => {
-                log::info!(name:% = self.name, config:% = settings.go_reflect(); "circuit breaker cooldown period is over. Transitioning to half-open state to test the service");
+                moved = Some(Moved::HalfOpen);
                 Some((StateType::HALF_OPEN, true))
             }
             StateType::OPEN => return Err(super::errs::ERR_CIRCUIT_BREAKER_OPEN.error().into()),
@@ -296,11 +301,11 @@ impl CircuitBreaker {
                 Some((StateType::CLOSED, true))
             }
             StateType::HALF_OPEN if state.failure_count > 0 => {
-                log::error!(name:% = self.name, config:% = settings.go_reflect(); "circuit breaker goes from half-open to open again as errors persist and continue to fail all requests");
+                moved = Some(Moved::Reopened);
                 Some((StateType::OPEN, false))
             }
             StateType::HALF_OPEN if state.success_count == settings.half_open_success_count => {
-                log::info!(name:% = self.name, config:% = settings.go_reflect(); "circuit breaker is closed and start allowing all requests");
+                moved = Some(Moved::Closed);
                 Some((StateType::CLOSED, true))
             }
             StateType::HALF_OPEN if state.pending_count < settings.half_open_success_count => {
@@ -313,13 +318,29 @@ impl CircuitBreaker {
             _ => panic!("unknown state"),
         };
         drop(state);
+        let mut admitted = true;
         if let Some((kind, allowed)) = transition {
             inner.state = Arc::new(Mutex::new(State::new(now, kind, &settings)));
-            if !allowed {
-                return Err(super::errs::ERR_CIRCUIT_BREAKER_OPEN.error().into());
-            }
+            admitted = allowed;
         }
-        Ok(inner.state.clone())
+        let state = inner.state.clone();
+        drop(inner);
+        if let Some(moved) = moved {
+            self.log_moved(moved, &settings);
+        }
+        if !admitted {
+            return Err(super::errs::ERR_CIRCUIT_BREAKER_OPEN.error().into());
+        }
+        Ok(state)
+    }
+
+    fn log_moved(&self, moved: Moved, settings: &Settings) {
+        match moved {
+            Moved::Tripped(rate) => log::error!(name:% = self.name, "observed-err-rate-pct" = rate, config:% = settings.go_reflect(); "circuit breaker tripped and starting to fail all requests"),
+            Moved::HalfOpen => log::info!(name:% = self.name, config:% = settings.go_reflect(); "circuit breaker cooldown period is over. Transitioning to half-open state to test the service"),
+            Moved::Reopened => log::error!(name:% = self.name, config:% = settings.go_reflect(); "circuit breaker goes from half-open to open again as errors persist and continue to fail all requests"),
+            Moved::Closed => log::info!(name:% = self.name, config:% = settings.go_reflect(); "circuit breaker is closed and start allowing all requests"),
+        }
     }
 
     fn on_result(&self, state: &StateHandle, overloaded: Overloading, error: bool) {
@@ -341,6 +362,14 @@ impl CircuitBreaker {
             .unwrap_or_else(|e| e.into_inner())
             .on_result(overloaded);
     }
+}
+
+/// A breaker transition client-go logs.
+enum Moved {
+    Tripped(u32),
+    HalfOpen,
+    Reopened,
+    Closed,
 }
 
 struct Admission<'a> {

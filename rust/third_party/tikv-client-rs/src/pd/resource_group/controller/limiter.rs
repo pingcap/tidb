@@ -385,6 +385,7 @@ impl Limiter {
             wait_duration = duration_from_tokens(state.fill_rate, -tokens);
         }
 
+        let mut refused = None;
         let reserved = max_future_reserve.is_some_and(|max| wait_duration <= max);
         let mut reservation = Reservation {
             reserved,
@@ -401,23 +402,18 @@ impl Limiter {
             state.tokens = tokens;
             self.maybe_notify(&mut state);
         } else {
-            // Log when the limiter cannot reserve for a while.
+            // Log when the limiter cannot reserve for a while; written once
+            // the lock is released, as an embedder's logger may park.
             if state.last.elapsed() > RESERVE_WARN_LOG_INTERVAL {
-                log::warn!(
-                    "need-wait-duration":% = go_duration_string(duration_nanos(wait_duration)),
-                    "max-wait-duration":% = max_future_reserve
-                        .map(|max| go_duration_string(duration_nanos(max)))
-                        .unwrap_or_else(|| "negative".to_owned()),
-                    "current-ltb-tokens" = state.tokens,
-                    "current-ltb-rate" = state.fill_rate,
-                    "request-tokens" = n,
-                    "notify-threshold" = state.notify_threshold,
-                    "is-low-process" = state.is_low_process,
-                    burst = state.burst,
-                    "remaining-notify-times" = state.remaining_notify_times,
-                    name = state.name.as_str();
-                    "[resource group controller] cannot reserve enough tokens"
-                );
+                refused = Some((
+                    state.tokens,
+                    state.fill_rate,
+                    state.notify_threshold,
+                    state.is_low_process,
+                    state.burst,
+                    state.remaining_notify_times,
+                    state.name.clone(),
+                ));
             }
             state.update_last(last);
             if state.fill_rate == 0.0 {
@@ -429,6 +425,24 @@ impl Limiter {
                 state.remaining_notify_times -= 1;
                 self.notify_locked(&mut state);
             }
+        }
+        drop(state);
+        if let Some((tokens, rate, threshold, low_process, burst, notify_times, name)) = refused {
+            log::warn!(
+                "need-wait-duration":% = go_duration_string(duration_nanos(wait_duration)),
+                "max-wait-duration":% = max_future_reserve
+                    .map(|max| go_duration_string(duration_nanos(max)))
+                    .unwrap_or_else(|| "negative".to_owned()),
+                "current-ltb-tokens" = tokens,
+                "current-ltb-rate" = rate,
+                "request-tokens" = n,
+                "notify-threshold" = threshold,
+                "is-low-process" = low_process,
+                burst = burst,
+                "remaining-notify-times" = notify_times,
+                name = name.as_str();
+                "[resource group controller] cannot reserve enough tokens"
+            );
         }
         reservation
     }

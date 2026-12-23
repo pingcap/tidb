@@ -331,20 +331,23 @@ impl RouterServiceDiscovery {
                 ),
             }
         }
-        let clients = {
+        // Logged after the lock: an embedder's logger may park.
+        let (clients, stale) = {
             let mut nodes = self.nodes.lock().unwrap();
             let stale = nodes
                 .keys()
                 .filter(|url| !url_set.contains(url))
                 .cloned()
                 .collect::<Vec<_>>();
-            for url in stale {
-                nodes.remove(&url);
-                (self.remove_conn)(&url);
-                log::info!(url = url.as_str(); "[router service] removed stale node");
+            for url in &stale {
+                nodes.remove(url);
+                (self.remove_conn)(url);
             }
-            nodes.values().cloned().collect::<Vec<_>>()
+            (nodes.values().cloned().collect::<Vec<_>>(), stale)
         };
+        for url in &stale {
+            log::info!(url = url.as_str(); "[router service] removed stale node");
+        }
         log::info!(
             urls:serde = urls,
             "clients-length" = clients.len();

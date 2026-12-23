@@ -1018,27 +1018,31 @@ impl CachedStore {
         self.resolve_state.store(state as u8, Ordering::Release);
     }
 
-    /// client-go `changeResolveStateTo`: move `from` to `to`, logging the
-    /// transition as client-go does; `false` when another state intervened.
-    fn change_resolve_state(&self, from: StoreResolveState, to: StoreResolveState) -> bool {
+    /// client-go `changeResolveStateTo`: move `from` to `to`; `None` when
+    /// nothing moved, the state being `to` already (client-go logs nothing
+    /// then) or another one. The caller logs the change
+    /// ([`StoreChange::log`]) once it has released the store cache.
+    fn change_resolve_state(
+        &self,
+        from: StoreResolveState,
+        to: StoreResolveState,
+    ) -> Option<StoreChange> {
+        if from == to {
+            return None;
+        }
         match self.resolve_state.compare_exchange(
             from as u8,
             to as u8,
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
-            Ok(_) => {
-                log::info!(
-                    store = self.meta.id,
-                    addr = self.meta.address.as_str(),
-                    from = from.go_name(),
-                    to = to.go_name(),
-                    "liveness-state" = self.go_liveness();
-                    "change store resolve state"
-                );
-                true
-            }
-            Err(current) => current == to as u8,
+            Ok(_) => Some(StoreChange::ResolveState {
+                store: Arc::clone(&self.meta),
+                from,
+                to,
+                liveness: self.go_liveness(),
+            }),
+            Err(_) => None,
         }
     }
 
@@ -1051,9 +1055,8 @@ impl CachedStore {
         }
     }
 
-    fn mark_need_check(&self) -> bool {
-        self.resolve_state() != StoreResolveState::NeedCheck
-            && self.change_resolve_state(StoreResolveState::Resolved, StoreResolveState::NeedCheck)
+    fn mark_need_check(&self) -> Option<StoreChange> {
+        self.change_resolve_state(StoreResolveState::Resolved, StoreResolveState::NeedCheck)
     }
 
     fn update_metadata(&mut self, meta: Store) {
@@ -1080,6 +1083,54 @@ impl CachedStore {
             && self.endpoint_type == EndpointType::TiKv
         {
             crate::stats::set_store_liveness(self.meta.id, self.liveness.load(Ordering::Acquire));
+        }
+    }
+}
+
+/// What client-go logs of a store's change, made under the store cache's
+/// lock and logged after its release: an embedder's logger may park the
+/// calling goroutine, and that lock blocks whole threads, so a goroutine
+/// parked holding it can stop every worker that would resume it.
+enum StoreChange {
+    ResolveState {
+        store: Arc<Store>,
+        from: StoreResolveState,
+        to: StoreResolveState,
+        liveness: &'static str,
+    },
+    Metadata {
+        old: Arc<Store>,
+        new: Arc<Store>,
+        old_liveness: &'static str,
+    },
+    Removed(Arc<Store>),
+}
+
+impl StoreChange {
+    fn log(&self) {
+        match self {
+            Self::ResolveState { store, from, to, liveness } => log::info!(
+                store = store.id,
+                addr = store.address.as_str(),
+                from = from.go_name(),
+                to = to.go_name(),
+                "liveness-state" = *liveness;
+                "change store resolve state"
+            ),
+            Self::Metadata { old, new, old_liveness } => log::info!(
+                store = new.id,
+                "old-addr" = old.address.as_str(),
+                "old-labels":% = go_store_labels(&old.labels),
+                "old-liveness" = *old_liveness,
+                "new-addr" = new.address.as_str(),
+                "new-labels":% = go_store_labels(&new.labels);
+                "store metadata(address or labels) changed, updating store"
+            ),
+            Self::Removed(store) => log::info!(
+                store = store.id,
+                addr = store.address.as_str();
+                "invalidate regions in removed store"
+            ),
         }
     }
 }
@@ -1740,23 +1791,35 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 return Err(error);
             }
         };
+        let (updated, change) =
+            self.update_cached_store(store_id, store, advance_epoch_for_tombstone)?;
+        if let Some(change) = change {
+            change.log();
+        }
+        Ok(updated)
+    }
+
+    /// Applies PD's answer for `store_id` to its cached store: the store now
+    /// cached (`None` once removed), and the change to log.
+    fn update_cached_store(
+        &self,
+        store_id: StoreId,
+        store: Option<Store>,
+        advance_epoch_for_tombstone: bool,
+    ) -> Result<(Option<Arc<Store>>, Option<StoreChange>)> {
         let mut cache = self.store_cache.write().unwrap();
         let cached = cache
             .entry(store_id)
             .or_insert_with(|| CachedStore::unresolved(store_id));
         let Some(store) = store.filter(|store| !is_tombstone_store(store)) else {
-            if advance_epoch_for_tombstone && cached.resolve_state() != StoreResolveState::Tombstone
-            {
-                log::info!(
-                    store = store_id,
-                    addr = cached.meta.address.as_str();
-                    "invalidate regions in removed store"
-                );
+            let removed = advance_epoch_for_tombstone
+                && cached.resolve_state() != StoreResolveState::Tombstone;
+            if removed {
                 cached.epoch.fetch_add(1, Ordering::AcqRel);
             }
             cached.set_resolve_state(StoreResolveState::Tombstone);
             cached.health_check_running.store(false, Ordering::Release);
-                return Ok(None);
+            return Ok((None, removed.then(|| StoreChange::Removed(Arc::clone(&cached.meta)))));
         };
         if store.address.is_empty() {
             return Err(Error::StringError(format!(
@@ -1764,29 +1827,21 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             )));
         }
         let previous = cached.resolve_state();
-        if previous == StoreResolveState::Unresolved {
+        let change = if previous == StoreResolveState::Unresolved {
             cached.update_metadata(store);
-            cached.change_resolve_state(previous, StoreResolveState::Resolved);
+            cached.change_resolve_state(previous, StoreResolveState::Resolved)
         } else if cached.meta.address != store.address
             || !store_labels_are_same(&cached.meta.labels, &store.labels)
         {
-            log::info!(
-                store = store_id,
-                "old-addr" = cached.meta.address.as_str(),
-                "old-labels":% = go_store_labels(&cached.meta.labels),
-                "old-liveness" = cached.go_liveness(),
-                "new-addr" = store.address.as_str(),
-                "new-labels":% = go_store_labels(&store.labels);
-                "store metadata(address or labels) changed, updating store"
-            );
+            let (old, old_liveness) = (Arc::clone(&cached.meta), cached.go_liveness());
             cached.update_metadata(store);
-            cached.set_resolve_state(StoreResolveState::Resolved);
+            Some(StoreChange::Metadata { old, new: Arc::clone(&cached.meta), old_liveness })
         } else {
-            cached.change_resolve_state(previous, StoreResolveState::Resolved);
-        }
+            cached.change_resolve_state(previous, StoreResolveState::Resolved)
+        };
         cached.set_resolve_state(StoreResolveState::Resolved);
         cached.update_liveness_metric();
-        Ok(Some(Arc::clone(&cached.meta)))
+        Ok((Some(Arc::clone(&cached.meta)), change))
     }
 
     // Retrieve cache entry by key. If there's no entry, query PD and update cache.
@@ -3398,16 +3453,18 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     /// Source `markStoreNeedCheck` retains the old address and all runtime
     /// state while scheduling an immediate PD metadata check.
     pub(crate) fn mark_store_need_check(&self, store_id: StoreId) -> bool {
-        let changed = self
+        let change = self
             .store_cache
             .read()
             .unwrap()
             .get(&store_id)
-            .is_some_and(CachedStore::mark_need_check);
-        if changed {
-            self.store_check_notify.notify_one();
-        }
-        changed
+            .and_then(CachedStore::mark_need_check);
+        let Some(change) = change else {
+            return false;
+        };
+        change.log();
+        self.store_check_notify.notify_one();
+        true
     }
 
     pub async fn read_through_all_stores(&self) -> Result<Vec<Store>> {
@@ -6754,6 +6811,52 @@ mod test {
         assert_eq!(health.detail().tikv_side_slow_score, 80);
         health.tick(start + Duration::from_secs(15));
         assert_eq!(health.detail().tikv_side_slow_score, 75);
+    }
+
+    /// An embedder's logger may park the calling goroutine (TiDB's waits for
+    /// its sink's lock). The store cache's lock blocks whole threads, so a
+    /// log call made while it is held can leave every worker waiting for a
+    /// goroutine none of them can run: the 15-second store refresh froze a
+    /// server that way. No store transition logs under the lock.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn store_transitions_log_after_releasing_the_store_cache() -> Result<()> {
+        let client = Arc::new(MockRetryClient::default());
+        client.stores.lock().await.push(metapb::Store {
+            id: 7,
+            address: "old-address".into(),
+            ..Default::default()
+        });
+        let cache = Arc::new(RegionCache::new(client.clone()));
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        crate::logutil::test_capture::observe({
+            let (cache, seen) = (Arc::downgrade(&cache), seen.clone());
+            move |line| {
+                let Some(cache) = cache.upgrade() else { return };
+                let free = cache.store_cache.try_write().is_ok();
+                seen.lock().unwrap().push((line.to_owned(), free));
+            }
+        });
+        cache.shared_store_by_id(7).await?; // resolved for the first time
+        let resolved = seen.lock().unwrap().len();
+        cache.refresh_store_by_id(7).await?; // resolved again, unchanged
+        assert_eq!(seen.lock().unwrap().len(), resolved, "client-go logs no change that is none");
+        assert!(cache.mark_store_need_check(7));
+        client.stores.lock().await[0].address = "new-address".into();
+        cache.refresh_store_by_id(7).await?; // a new address
+        client.stores.lock().await[0].state = metapb::StoreState::Tombstone.into();
+        cache.refresh_store_by_id(7).await?; // removed
+        let seen = seen.lock().unwrap().clone();
+        for expected in [
+            "change store resolve state",
+            "store metadata(address or labels) changed",
+            "invalidate regions in removed store",
+        ] {
+            assert!(seen.iter().any(|(line, _)| line.contains(expected)), "{expected}: {seen:?}");
+        }
+        let held: Vec<_> = seen.iter().filter(|(_, free)| !free).map(|(line, _)| line).collect();
+        assert!(held.is_empty(), "logged while holding the store cache: {held:#?}");
+        Ok(())
     }
 
     #[tokio::test]
