@@ -2774,7 +2774,9 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         if non_evaled {
             return self.non_evaled_subquery(&schema, kind, negated, evaluated);
         }
-        if evaluated.column_ids.len() != schema.len() {
+        // EXISTS only consumes has_row. Optimization can prune the child’s
+        // output columns before the evaluator allocates their IDs.
+        if kind == SubqueryKind::Scalar && evaluated.column_ids.len() != schema.len() {
             return Err(PlanError::internal(
                 "uncorrelated subquery allocated the wrong number of output columns",
             ));
