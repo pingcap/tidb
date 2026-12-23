@@ -3714,6 +3714,8 @@ func (n *ShowStmt) Restore(ctx *format.RestoreCtx) error {
 			ctx.WriteKeyWord("REPLICA STATUS")
 		case ShowStorageClassTransitions:
 			ctx.WriteKeyWord("STORAGE_CLASS TRANSITIONS")
+		case ShowAffinity:
+			ctx.WriteKeyWord("AFFINITY")
 		case ShowAffinityTableGroups:
 			ctx.WriteKeyWord("AFFINITY TABLE GROUPS")
 		default:
