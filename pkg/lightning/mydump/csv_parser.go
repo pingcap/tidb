@@ -675,11 +675,13 @@ func (parser *CSVParser) ReadRow() error {
 		if isNull {
 			row.Row[i].SetNull()
 		} else if i < len(parser.binaryColumns) && parser.binaryColumns[i] {
-			// Keep the decoded value only for NULL detection above. Re-encoding it
-			// cannot recover invalid source bytes replaced during decoding.
-			unescaped = f.content
-			if len(parser.escapedBy) > 0 {
-				unescaped = parser.charsetConvertor.unescapeBinary(unescaped, parser.escapedBy[0])
+			// Only unescape the source bytes again if decoding for NULL detection
+			// could have replaced invalid bytes.
+			if parser.charsetConvertor.precheck(f.content) {
+				unescaped = f.content
+				if len(parser.escapedBy) > 0 {
+					unescaped = parser.charsetConvertor.unescapeBinary(unescaped, parser.escapedBy[0])
+				}
 			}
 			row.Row[i].SetString(unescaped, "binary")
 		} else {

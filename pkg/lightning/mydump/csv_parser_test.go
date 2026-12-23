@@ -1587,6 +1587,29 @@ func TestCharsetConversion(t *testing.T) {
 	}
 }
 
+func TestCSVParserBinaryUnescapeAllocations(t *testing.T) {
+	const runs = 100
+	// AllocsPerRun reads one warm-up row before each measurement.
+	input := strings.Repeat("a\\0b\\n\n", 2*(runs+1))
+	cfg := config.CSVConfig{FieldsTerminatedBy: ",", FieldsEscapedBy: `\`}
+	for _, source := range []string{"binary", "utf8mb4", "ascii"} {
+		t.Run(source, func(t *testing.T) {
+			cc, err := mydump.NewCharsetConvertor(source, "")
+			require.NoError(t, err)
+			p, err := mydump.NewCSVParser(context.Background(), &cfg, mydump.NewStringReader(input), int64(len(input)), ioWorkersForCSV, false, cc)
+			require.NoError(t, err)
+			defer p.Close()
+
+			readRow := func() { require.NoError(t, p.ReadRow()) }
+			textAllocs := testing.AllocsPerRun(runs, readRow)
+			p.SetBinaryColumns([]bool{true})
+			binaryAllocs := testing.AllocsPerRun(runs, readRow)
+			require.Equal(t, types.NewCollationStringDatum("a\x00b\n", "binary"), p.LastRow().Row[0])
+			require.LessOrEqual(t, binaryAllocs, textAllocs)
+		})
+	}
+}
+
 func BenchmarkCSVParserUnescape(b *testing.B) {
 	const rowsPerParser = 4096
 
