@@ -336,6 +336,14 @@ struct PercentileSamples<T> {
 }
 
 impl<T: CanGetFloat64> PercentileSamples<T> {
+    fn push(&mut self, value: T) {
+        if self.values.capacity() == 0 {
+            // A scan's tasks usually number more than the 4 a vector starts at.
+            self.values.reserve(16);
+        }
+        self.values.push(value);
+    }
+
     #[expect(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
@@ -425,7 +433,7 @@ impl<T: CanGetFloat64 + Clone + Default> Percentile<T> {
         }
         match &mut samples.dt {
             None => {
-                samples.values.push(value);
+                samples.push(value);
                 if samples.values.len() >= MAX_DETAILS_NUMS_FOR_ONE_QUERY {
                     let mut dt = TDigest::default();
                     for v in &samples.values {
@@ -547,7 +555,7 @@ impl Percentile<DurationWithAddr> {
         }
         match &mut samples.dt {
             None => {
-                samples.values.push(DurationWithAddr {
+                samples.push(DurationWithAddr {
                     d,
                     addr: String::new(),
                 });
