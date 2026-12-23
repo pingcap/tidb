@@ -2,7 +2,9 @@
 
 Use this setting on a Classic TiFlash replica when selective substring searches
 read large text columns. Use TiDB and TiFlash builds that both support
-column-level N-gram Bloom filters.
+column-level N-gram Bloom filters. Both components must agree on schema
+action `97` for SET and UNSET and DAG flag bit `13` (`8192`) to disable
+pruning. TiDB uses the same action number in DDL history and schema diffs.
 
 A summary can rule out a Stable pack. TiFlash still
 evaluates the original SQL predicate on the remaining rows. Delta rows remain

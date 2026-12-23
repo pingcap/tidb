@@ -246,7 +246,7 @@ func TestTiFlashNGramBloomSwitch(t *testing.T) {
 			baseFlags := tk.Session().GetSessionVars().StmtCtx.PushDownFlags()
 			require.Equal(t, shortCircuit, baseFlags&model.FlagEnableTiKVShortCircuitExpression != 0)
 			require.Equal(t, baseFlags, flags(kv.TiKV))
-			want := baseFlags &^ model.FlagEnableTiKVShortCircuitExpression
+			want := baseFlags
 			if !enabled {
 				want |= model.FlagDisableTiFlashNGramBloom
 			}

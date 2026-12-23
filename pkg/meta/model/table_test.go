@@ -49,8 +49,8 @@ func checkOffsets(t *testing.T, tbl *TableInfo, ids ...int) {
 }
 
 func TestTiFlashNgramBloomTableInfo(t *testing.T) {
-	// Keep in sync with TiDBTableInfoTest.NGramBloomTiDBWire in TiFlash.
-	require.EqualValues(t, 4096, FlagDisableTiFlashNGramBloom)
+	// Keep in sync with TiDBTableInfoTest.NGramBloomColumns in TiFlash.
+	require.EqualValues(t, 8192, FlagDisableTiFlashNGramBloom)
 	table := TableInfo{
 		ID: 113, Name: ast.NewCIStr("t_plan"), State: StatePublic,
 		TiFlashReplica:    &TiFlashReplicaInfo{Count: 1},

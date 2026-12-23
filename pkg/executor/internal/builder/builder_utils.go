@@ -76,9 +76,6 @@ func ConstructDAGReq(ctx sessionctx.Context, plans []plannercore.PhysicalPlan, s
 		dagReq.DivPrecisionIncrement = &divPrecIncr
 	}
 	if storeType == kv.TiFlash {
-		// PushDownFlags includes the TiKV short-circuit bit. TiFlash interprets
-		// the same bit as disabling Bloom pruning, independently of that setting.
-		dagReq.Flags &^= model.FlagEnableTiKVShortCircuitExpression
 		if !ctx.GetSessionVars().EnableTiFlashNGramBloom {
 			dagReq.Flags |= model.FlagDisableTiFlashNGramBloom
 		}
