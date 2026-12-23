@@ -714,7 +714,7 @@ fn goroutines_parking_in_reads_hold_no_runtime_guard() {
     }
 }
 
-/// Wall time per statement of the sysbench OLTP statement shapes, prepared,
+/// Time, instructions and allocations per statement of the sysbench OLTP statement shapes, prepared,
 /// on a goroutine over the in-process store: the local yardstick for generic
 /// per-statement work (`STMT_LOOPS` iterations, default 20000; run it with
 /// the `bench` profile, which optimizes as a release build does).
@@ -787,31 +787,40 @@ fn sysbench_statement_shapes_cost_on_a_goroutine() {
         for i in 0..loops / 10 {
             run(&mut session, i);
         }
-        let started = std::time::Instant::now();
-        for i in 0..loops {
-            run(&mut session, i);
-        }
-        let us = started.elapsed().as_secs_f64() * 1e6 / loops as f64;
+        let cost = statement_cost(loops, |i| run(&mut session, i));
         let name = if shape == 7 { "delete+insert" } else { name };
-        report.push_str(&format!("{us:>9.2} us  {name}\n"));
+        report.push_str(&format!("{cost}  {name}\n"));
     }
     // sysbench's write transaction: BEGIN, two updates, delete + insert, COMMIT.
     if only.as_ref().is_some_and(|only| !only.split(',').any(|only| only == "write")) {
         eprint!("{report}");
         return;
     }
-    let started = std::time::Instant::now();
-    for i in 0..loops / 4 {
+    let cost = statement_cost(loops / 4, |i| {
         session.run("begin").unwrap();
         drop(session.execute_prepared_stmt(&prepared[5], &params(5, i)).unwrap());
         drop(session.execute_prepared_stmt(&prepared[6], &params(6, i)).unwrap());
         drop(session.execute_prepared_stmt(&prepared[7], &params(7, i)).unwrap());
         drop(session.execute_prepared_stmt(&prepared[8], &params(8, i)).unwrap());
         session.run("commit").unwrap();
-    }
-    let us = started.elapsed().as_secs_f64() * 1e6 / (loops / 4) as f64;
-    report.push_str(&format!("{us:>9.2} us  write transaction\n"));
+    });
+    report.push_str(&format!("{cost}  write transaction\n"));
     eprint!("{report}");
+}
+
+/// Runs `run` `loops` times: its mean time, instructions (the whole
+/// process's, see [`tidb_jemalloc::process_instructions`]) and allocations.
+fn statement_cost(loops: usize, mut run: impl FnMut(usize)) -> String {
+    let (instructions, allocations) = (tidb_jemalloc::process_instructions(), tidb_jemalloc::thread_allocations());
+    let started = std::time::Instant::now();
+    (0..loops).for_each(&mut run);
+    let us = started.elapsed().as_secs_f64() * 1e6 / loops as f64;
+    let each = |after: u64, before: u64| (after - before) as f64 / loops as f64;
+    format!(
+        "{us:>9.2} us {:>9.0} instructions {:>6.1} allocations",
+        each(tidb_jemalloc::process_instructions(), instructions),
+        each(tidb_jemalloc::thread_allocations(), allocations)
+    )
 }
 
 /// The locks two sessions' statements share (not run by default): the

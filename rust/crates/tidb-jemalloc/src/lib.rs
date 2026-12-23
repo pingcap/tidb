@@ -60,7 +60,9 @@ mod malloc_conf {
 }
 
 #[cfg(feature = "count-allocations")]
-pub use counting::{exchange_thread_counts, thread_allocated_bytes, thread_allocations, trace_sites};
+pub use counting::{
+    exchange_thread_counts, process_instructions, thread_allocated_bytes, thread_allocations, trace_sites,
+};
 
 /// Test builds only: jemalloc behind a per-thread allocation counter, read by
 /// the allocation-budget tests ([`thread_allocations`]).
@@ -97,6 +99,25 @@ mod counting {
             ALLOCATIONS.with(|count| count.replace(counts.0)),
             ALLOCATED_BYTES.with(|total| total.replace(counts.1)),
         )
+    }
+
+    /// The instructions this process has run so far, user and kernel, or 0
+    /// where the kernel does not say (it does on macOS): unlike time, a
+    /// benchmark's instructions repeat on a busy machine.
+    #[must_use]
+    pub fn process_instructions() -> u64 {
+        #[cfg(target_os = "macos")]
+        {
+            let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
+            // SAFETY: `usage` is a zeroed `rusage_info_v4`, the struct
+            // `RUSAGE_INFO_V4` asks the kernel to fill, valid when all zero.
+            unsafe {
+                libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, usage.as_mut_ptr().cast());
+                usage.assume_init().ri_instructions
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        0
     }
 
     thread_local! {
