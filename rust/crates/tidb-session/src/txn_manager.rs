@@ -552,9 +552,8 @@ impl TxnManager {
         if self.explicit().is_some() {
             return None;
         }
-        let pipelined = self.buffer.is_pipelined();
         let entered = self.txn.take()?;
-        self.implicit_txn_pipelined = pipelined;
+        self.implicit_txn_pipelined = self.buffer.is_pipelined();
         Some(entered.provider.into_txn())
     }
 
@@ -636,7 +635,7 @@ impl TxnManager {
         let pending = self.transactions.prepare_stale_read(ts, resource_group, options.clone());
         let opener: TransactionOpener = Box::new(move |_options| pending.and_then(|pending| pending.wait()));
         let txn: Box<dyn OpenClusterTransaction> =
-            Box::new(LazyClusterTransaction::new_implicit_read(options, self.buffer.clone(), opener));
+            Box::new(LazyClusterTransaction::new_implicit_read(options, opener));
         debug_assert!(self.txn.is_none(), "a transaction entered over another");
         self.could_retry = false;
         self.txn = Some(EnteredTxn {
@@ -1025,20 +1024,21 @@ impl TxnManager {
             .filter(|transaction| !transaction.is_read_only() || !self.buffer.is_empty());
         // Go's autocommit `CommitTxn`, which a failed commit has run too.
         session.set_txn_isolation_level_one_shot_state_for_next_txn();
-        let write_details = self.buffer_write_details();
-        self.autocommit_txn_bytes = self.buffer.staged_bytes();
-        // Go `autoCommitAfterStmt` -> `LazyTxn.Commit`: the transaction is
-        // committing from here on.
-        session.publish_transaction_committing();
-        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockSlowCommit");
         let Some(mut transaction) = transaction else {
             // Go `doCommitWithRetry` returns for a transaction that is not
             // valid: a statement that entered none staged nothing (a write
             // activates the transaction it stages in).
             debug_assert!(self.buffer.is_empty(), "writes staged outside a transaction");
+            self.autocommit_txn_bytes = 0;
             session.finish_txn_fair_locking(true);
             return Ok(());
         };
+        let write_details = self.buffer_write_details();
+        self.autocommit_txn_bytes = write_details.0.unsigned_abs();
+        // Go `autoCommitAfterStmt` -> `LazyTxn.Commit`: the transaction is
+        // committing from here on.
+        session.publish_transaction_committing();
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockSlowCommit");
         // Built only now: a statement that commits nothing needs none.
         let hooks = hooks.build(session);
         let hooks = hooks.as_ref();

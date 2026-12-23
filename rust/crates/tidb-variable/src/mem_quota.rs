@@ -238,12 +238,11 @@ pub struct SessionMemory {
 struct SessionRoots {
     session: Arc<Tracker>,
     disk_session: Arc<Tracker>,
+    /// Go `GlobalMemArbitrator()`: the process's, which every statement asks
+    /// about.
+    arbitrator: std::sync::OnceLock<Arc<tidb_memory::MemArbitrator>>,
 }
 
-/// Whether statements register with `arbitrator`.
-fn arbitrates(arbitrator: &Arc<tidb_memory::MemArbitrator>) -> bool {
-    arbitrator.work_mode() != tidb_memory::ArbitratorWorkMode::Disable
-}
 
 /// The process's spill storage behind the session's own handle: every
 /// statement takes and drops one, and a count of the storage's own would be
@@ -254,7 +253,6 @@ type SessionSpillStorage = Arc<Arc<SpillStorage>>;
 struct SessionMemoryConfig {
     log_hook: Option<OomLogHook>,
     spill_storage: Option<SessionSpillStorage>,
-    arbitrator: Option<Arc<tidb_memory::MemArbitrator>>,
     tmp_storage_on_oom: bool,
     oom_action: OomAction,
     /// The `CANCEL` action the last statement installed on the session
@@ -302,11 +300,10 @@ impl SessionMemory {
         disk_session.session_id.store(connection_id, SeqCst);
 
         Self {
-            roots: Arc::new(SessionRoots { session, disk_session }),
+            roots: Arc::new(SessionRoots { session, disk_session, arbitrator: std::sync::OnceLock::new() }),
             config: Arc::new(Mutex::new(SessionMemoryConfig {
                 log_hook: None,
                 spill_storage: None,
-                arbitrator: None,
                 tmp_storage_on_oom: true,
                 oom_action,
                 cancel_action: None,
@@ -401,10 +398,19 @@ impl SessionMemory {
         refresh_global_disk_attachment(&self.roots.disk_session, tmp_storage_on_oom, storage.as_ref());
     }
 
-    /// Replaces the global arbitrator used by future statements without
-    /// moving this connection's persistent tracker roots.
+    /// Installs the process's arbitrator (Go `GlobalMemArbitrator()`), once
+    /// for the connection's life.
     pub fn set_mem_arbitrator(&self, arbitrator: Arc<tidb_memory::MemArbitrator>) {
-        self.config.lock().unwrap().arbitrator = Some(arbitrator);
+        let installed = self.roots.arbitrator.set(arbitrator);
+        assert!(installed.is_ok(), "a session's memory arbitrator is installed once");
+    }
+
+    /// The arbitrator statements register with, unless it is disabled.
+    fn active_arbitrator(&self) -> Option<&Arc<tidb_memory::MemArbitrator>> {
+        self.roots
+            .arbitrator
+            .get()
+            .filter(|arbitrator| arbitrator.work_mode() != tidb_memory::ArbitratorWorkMode::Disable)
     }
 
     /// Updates only the future-statement spill decision.
@@ -426,12 +432,7 @@ impl SessionMemory {
     /// Whether statements register with the process memory arbitrator
     /// (Go: `GlobalMemArbitrator() != nil && mode != disable`).
     pub fn arbitrator_enabled(&self) -> bool {
-        self.config
-            .lock()
-            .unwrap()
-            .arbitrator
-            .as_ref()
-            .is_some_and(arbitrates)
+        self.active_arbitrator().is_some()
     }
 
     /// Starts one statement with its session-local global-memory-arbitration
@@ -466,16 +467,10 @@ impl SessionMemory {
         digest_key: &str,
     ) -> StatementMemory {
         let connection_id = self.roots.session.session_id.load(SeqCst);
-        let (tmp_storage_on_oom, spill_storage, arbitrator) = {
+        let (tmp_storage_on_oom, spill_storage) = {
             let mut config = self.config.lock().unwrap();
             install_oom_action(&self.roots.session, config.oom_action, connection_id, &mut config);
-            (
-                config.tmp_storage_on_oom,
-                config.spill_storage.clone(),
-                // The arbitrator's count is shared by every connection: it is
-                // written only while statements register with it.
-                wait_averse.and(config.arbitrator.as_ref()).filter(|arbitrator| arbitrates(arbitrator)).cloned(),
-            )
+            (config.tmp_storage_on_oom, config.spill_storage.clone())
         };
         if self.query_cancellation.requested() {
             self.roots.session.killer.send_kill_signal(KillSignal::QueryInterrupted);
@@ -487,11 +482,11 @@ impl SessionMemory {
         disk_stmt.session_id.store(connection_id, SeqCst);
         disk_stmt.attach_to(&self.roots.disk_session);
 
-        // The configuration's handle moves into the registration: the
-        // arbitrator's count is shared by every connection.
-        if let (Some(arbitrator), Some(wait_averse)) = (arbitrator, wait_averse) {
+        // The arbitrator's count is shared by every connection: it is
+        // written only while statements register with it.
+        if let (Some(arbitrator), Some(wait_averse)) = (self.active_arbitrator(), wait_averse) {
             let _ = stmt.init_mem_arbitrator(
-                arbitrator,
+                Arc::clone(arbitrator),
                 Arc::clone(&self.roots.session.killer),
                 tidb_memory::ArbitrationPriority::Medium,
                 wait_averse,

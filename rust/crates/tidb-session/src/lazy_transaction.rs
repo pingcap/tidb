@@ -120,6 +120,25 @@ struct Pending {
     open: Option<Box<dyn OpenClusterTransaction>>,
 }
 
+impl Pending {
+    /// A transaction just entered, with no future yet.
+    fn new(options: SessionTransactionOptions, buffer: Option<MutationBuffer>) -> Self {
+        Self {
+            opener: None,
+            oracle_future: None,
+            constant_future: None,
+            options,
+            resource_group: None,
+            assertion_level: None,
+            buffer,
+            checker: None,
+            fair_locking_on_valid: None,
+            failed: None,
+            open: None,
+        }
+    }
+}
+
 struct Shared {
     pessimistic: bool,
     created_at: Instant,
@@ -262,12 +281,6 @@ impl TxnFuturePreparer for Shared {
     }
 }
 
-/// The opener slot of a transaction entered unprepared, replaced before
-/// any activation (`Shared::prepare_in`).
-fn unprepared_opener() -> TransactionOpener {
-    Box::new(|_| Err("the unprepared transaction has no opener".to_owned()))
-}
-
 /// A transaction that has entered but not yet activated; see the module
 /// documentation.
 pub struct LazyClusterTransaction {
@@ -283,24 +296,16 @@ impl LazyClusterTransaction {
         buffer: MutationBuffer,
         opener: TransactionOpener,
     ) -> Self {
+        Self::entered(pessimistic, Pending { opener: Some(Opener::Future(opener)), ..Pending::new(options, Some(buffer)) })
+    }
+
+    fn entered(pessimistic: bool, state: Pending) -> Self {
         Self {
             shared: Arc::new(Shared {
                 pessimistic,
                 created_at: Instant::now(),
                 statements: std::sync::atomic::AtomicU64::new(0),
-                state: Mutex::new(Pending {
-                    opener: Some(Opener::Future(opener)),
-                    oracle_future: None,
-                    constant_future: None,
-                    options,
-                    resource_group: None,
-                    assertion_level: None,
-                    buffer: Some(buffer),
-                    checker: None,
-                    fair_locking_on_valid: None,
-                    failed: None,
-                    open: None,
-                }),
+                state: Mutex::new(state),
             }),
         }
     }
@@ -308,10 +313,8 @@ impl LazyClusterTransaction {
     /// An autocommit read's implicit transaction: it never takes the SQL
     /// buffer over (a read stages nothing; a commit is handed the buffer).
     #[must_use]
-    pub fn new_implicit_read(options: SessionTransactionOptions, buffer: MutationBuffer, opener: TransactionOpener) -> Self {
-        let transaction = Self::new(false, options, buffer, opener);
-        transaction.shared.state().buffer = None;
-        transaction
+    pub fn new_implicit_read(options: SessionTransactionOptions, opener: TransactionOpener) -> Self {
+        Self::entered(false, Pending { opener: Some(Opener::Future(opener)), ..Pending::new(options, None) })
     }
 
     /// Go `EnterNewTxnBeforeStmt`: an autocommit statement's implicit
@@ -327,7 +330,10 @@ impl LazyClusterTransaction {
         oracle: OracleFuture,
         constant: Option<ConstantFuture>,
     ) -> Self {
-        Self::new(pessimistic, options, buffer, unprepared_opener()).unprepared(oracle, constant)
+        Self::entered(
+            pessimistic,
+            Pending { oracle_future: Some(oracle), constant_future: constant, ..Pending::new(options, Some(buffer)) },
+        )
     }
 
     /// Go `EnterNewTxn(EnterNewTxnBeforeStmt)` for an `autocommit = 0`
@@ -340,17 +346,7 @@ impl LazyClusterTransaction {
         buffer: MutationBuffer,
         oracle: OracleFuture,
     ) -> Self {
-        Self::new(pessimistic, options, buffer, unprepared_opener()).unprepared(oracle, None)
-    }
-
-    fn unprepared(self, oracle: OracleFuture, constant: Option<ConstantFuture>) -> Self {
-        {
-            let mut state = self.shared.state();
-            state.opener = None;
-            state.oracle_future = Some(oracle);
-            state.constant_future = constant;
-        }
-        self
+        Self::new_unprepared_implicit(pessimistic, options, buffer, oracle, None)
     }
 
     /// A snapshot that opens the transaction at its first read and is then
@@ -685,8 +681,8 @@ impl LazySnapshot {
         if let Some(options) = pending.read_options.take() {
             snapshot.set_snapshot_read_options(options);
         }
-        if let Some(context) = &pending.kv_context {
-            snapshot.set_statement_kv_context(context);
+        if let Some(context) = pending.kv_context.take() {
+            snapshot.set_statement_kv_context(&context);
         }
         // Set under the lock, so a setter that takes it next finds it.
         let _ = self.opened.set(snapshot);
@@ -705,6 +701,10 @@ impl fmt::Debug for LazySnapshot {
 
 impl ClusterSnapshot for LazySnapshot {
     fn set_snapshot_read_options(&self, options: tidb_kv::SnapshotReadOptions) {
+        if let Some(opened) = self.opened.get() {
+            opened.set_snapshot_read_options(options);
+            return;
+        }
         let mut pending = self.pending();
         // Kept only for the open still to come.
         match self.opened.get() {
@@ -714,11 +714,16 @@ impl ClusterSnapshot for LazySnapshot {
     }
 
     fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
-        let mut pending = self.pending();
         if let Some(opened) = self.opened.get() {
             opened.set_statement_kv_context(context);
+            return;
         }
-        pending.kv_context = Some(context.clone());
+        let mut pending = self.pending();
+        // Kept only for the open still to come.
+        match self.opened.get() {
+            Some(opened) => opened.set_statement_kv_context(context),
+            None => pending.kv_context = Some(context.clone()),
+        }
     }
 
     fn stmt_for_update_ts(&self) -> Result<u64, StorageError> {

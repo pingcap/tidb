@@ -162,6 +162,16 @@ impl StatementLifecycle<'_> {
         }
     }
 
+    /// What the open transaction has staged, for the process list. An
+    /// autocommit statement's transaction ended with it
+    /// ([`Self::end_statement_scope`]), so its row shows none.
+    fn publish_buffer_metrics(&self) {
+        if self.txn.explicit().is_some() {
+            let (keys, bytes) = self.txn.buffer().len_and_footprint();
+            self.session.publish_transaction_buffer_metrics(keys, bytes);
+        }
+    }
+
     /// The statement lifecycle proper: savepoint, attempt, replay budget.
     pub fn with_bound_statement<T>(
         &mut self,
@@ -262,10 +272,7 @@ impl StatementLifecycle<'_> {
             .retry_auto_ids()
             .write()
             .clean();
-        self.session.publish_transaction_buffer_metrics(
-            self.txn.buffer().len(),
-            self.txn.buffer().memory_footprint(),
-        );
+        self.publish_buffer_metrics();
         // Go charges the statement's lock activity to the dashboard families
         // once per statement (`adapter.go:580-593`): keys locked and the
         // pessimistic retry count, only when a lock actually happened.
@@ -760,10 +767,7 @@ impl StatementLifecycle<'_> {
             .retry_auto_ids()
             .write()
             .clean();
-        self.session.publish_transaction_buffer_metrics(
-            self.txn.buffer().len(),
-            self.txn.buffer().memory_footprint(),
-        );
+        self.publish_buffer_metrics();
         result
     }
 
