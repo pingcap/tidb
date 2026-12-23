@@ -17,6 +17,12 @@ package expression
 import (
 	"fmt"
 	"hash/crc32"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/pingcap/failpoint"
@@ -1492,6 +1498,57 @@ func TestJSONSchemaValid(t *testing.T) {
 		// properties, pattern
 		{[]any{`{"properties": {"a": {"type": "string", "pattern": "^a"}}}`, `{"a": "abc"}`}, 1},
 		{[]any{`{"properties": {"a": {"type": "string", "pattern": "^a"}}}`, `{"a": "cba"}`}, 0},
+
+		// additionalProperties
+		{[]any{`{"properties": {"a": {}}, "additionalProperties": false}`, `{"a": 1}`}, 1},
+		{[]any{`{"properties": {"a": {}}, "additionalProperties": false}`, `{"a": 1, "b": 1}`}, 0},
+		{[]any{`{"patternProperties": {"^a": {}}, "additionalProperties": false}`, `{"a": 1}`}, 1},
+		{[]any{`{"patternProperties": {"^a": {}}, "additionalProperties": false}`, `{"a": 1, "b": 1}`}, 0},
+		{[]any{`{"patternProperties": {"^a": {"type": "number"}}}`, `{"a": "x"}`}, 0},
+		{[]any{`{"additionalProperties": {"type": "number"}}`, `{"a": 1}`}, 1},
+		{[]any{`{"additionalProperties": {"type": "number"}}`, `{"a": "x"}`}, 0},
+
+		// GO-2026-6941: names in a nested object must not count as evaluated in its parent
+		{[]any{`{"properties": {"a": {"properties": {"b": {}}}}, "additionalProperties": false}`, `{"a": {"b": 1}}`}, 1},
+		{[]any{`{"properties": {"a": {"properties": {"b": {}}}}, "additionalProperties": false}`, `{"a": {"b": 1}, "b": 1}`}, 0},
+		{[]any{`{"properties": {"a": {"properties": {"b": {}}}}, "unevaluatedProperties": false}`, `{"a": {"b": 1}, "b": 1}`}, 0},
+		{[]any{`{"properties": {"a": {"items": {"properties": {"b": {}}}}}, "additionalProperties": false}`, `{"a": [{"b": 1}], "b": 1}`}, 0},
+		{[]any{`{"patternProperties": {"^a": {"properties": {"b": {}}}}, "additionalProperties": false}`, `{"a": {"b": 1}, "b": 1}`}, 0},
+		{[]any{`{"additionalProperties": {"properties": {"b": {}}}, "unevaluatedProperties": false}`, `{"a": {"b": 1}, "b": {}}`}, 1},
+		// the result used to depend on the order in which the properties were validated
+		{[]any{`{"additionalProperties": {"type": "object", "properties": {"a": {}, "c": {}}}}`, `{"a": {"c": 1}, "c": 1}`}, 0},
+		{[]any{`{"additionalProperties": {"type": "object", "properties": {"a": {}, "c": {}}}}`, `{"a": {"c": 1}, "c": {"a": 1}}`}, 1},
+
+		// names in the parent must not count as evaluated in a nested object
+		{[]any{`{"patternProperties": {"^a": {"additionalProperties": false}}}`, `{"a": {}}`}, 1},
+		{[]any{`{"patternProperties": {"^a": {"additionalProperties": false}}}`, `{"a": {"a": 1}}`}, 0},
+
+		// subschemas for the same object still count as evaluated
+		{[]any{`{"allOf": [{"properties": {"a": {}}}], "properties": {"b": {}}, "unevaluatedProperties": false}`, `{"a": 1, "b": 1}`}, 1},
+		{[]any{`{"allOf": [{"properties": {"a": {}}}], "properties": {"b": {}}, "unevaluatedProperties": false}`, `{"a": 1, "c": 1}`}, 0},
+
+		// properties of other subschemas are additional for additionalProperties
+		{[]any{`{"allOf": [{"properties": {"a": {}}}], "additionalProperties": false}`, `{"a": 1}`}, 0},
+
+		// format
+		{[]any{`{"format": "date-time"}`, `"2026-12-23T10:00:00Z"`}, 1},
+		{[]any{`{"format": "date-time"}`, `"foobar"`}, 0},
+
+		// draft 4, as used by MySQL
+		{[]any{`{"$schema": "http://json-schema.org/draft-04/schema#", "minimum": 0, "exclusiveMinimum": true}`, `0`}, 0},
+		{[]any{`{"$schema": "http://json-schema.org/draft-04/schema#", "minimum": 0, "exclusiveMinimum": true}`, `1`}, 1},
+
+		// recursive references
+		{[]any{`{"$ref": "#"}`, `{}`}, 0},
+		{[]any{`{"anyOf": [{"$ref": "#"}, {"type": "string"}]}`, `{}`}, 0},
+		{[]any{`{"properties": {"a": {"$ref": "#"}}, "additionalProperties": false}`, `{"a": {"a": {}}}`}, 1},
+		{[]any{`{"properties": {"a": {"$ref": "#"}}, "additionalProperties": false}`, `{"a": {"b": {}}}`}, 0},
+
+		// references
+		{[]any{`{"properties": {"a": {"type": "number"}, "b": {"$ref": "#/properties/a"}}}`, `{"b": 1}`}, 1},
+		{[]any{`{"properties": {"a": {"type": "number"}, "b": {"$ref": "#/properties/a"}}}`, `{"b": "x"}`}, 0},
+		{[]any{`{"patternProperties": {"a": {"type": "number"}}, "properties": {"b": {"$ref": "#/patternProperties/a"}}}`, `{"b": "x"}`}, 0},
+		{[]any{`{"additionalProperties": {"type": "number"}, "properties": {"b": {"$ref": "#/additionalProperties"}}}`, `{"b": "x"}`}, 0},
 	}
 	dtbl := tblToDtbl(tbl)
 	for _, tt := range dtbl {
@@ -1513,6 +1570,44 @@ func TestJSONSchemaValid(t *testing.T) {
 			)
 		}
 	}
+}
+
+func TestJSONSchemaValidInvalidSchema(t *testing.T) {
+	ctx := createContext(t)
+	fc := funcs[ast.JSONSchemaValid]
+
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+	schemaFile := filepath.Join(t.TempDir(), "schema.json")
+	require.NoError(t, os.WriteFile(schemaFile, []byte(`{}`), 0o600))
+	urlWithPassword := strings.Replace(server.URL, "http://", "http://user:secret@", 1)
+
+	for _, tt := range []struct {
+		schema string
+		errMsg string
+	}{
+		{`1`, "an object is required"},
+		{`[]`, "an object is required"},
+		{`{"type": "foobar"}`, "an object with a valid schema (at '/type'"},
+		{`{"properties": {"a": null}}`, "an object with a valid schema (at '/properties/a'"},
+		{`{"properties": {"a": {"exclusiveMinimum": true}}}`, "an object with a valid schema (at '/properties/a/exclusiveMinimum': got boolean, want number) is required"},
+		{`{"$ref": "#/$defs/a"}`, "an object with a valid schema ("},
+		{`{"$ref": "` + urlWithPassword + `"}`, "an object without external references is required"},
+		{`{"$schema": "` + urlWithPassword + `"}`, "an object without external references is required"},
+		{`{"$ref": "file://` + schemaFile + `"}`, "an object without external references is required"},
+	} {
+		f, err := fc.getFunction(ctx, datumsToConstants(types.MakeDatums(tt.schema, `{}`)))
+		require.NoError(t, err)
+		_, err = evalBuiltinFunc(f, ctx, chunk.Row{})
+		require.ErrorContains(t, err, tt.errMsg, tt.schema)
+		require.True(t, types.ErrInvalidJSONType.Equal(err), tt.schema)
+		require.NotContains(t, err.Error(), "secret")
+	}
+	require.Zero(t, requests.Load())
 }
 
 // TestJSONSchemaValidCache is to test if the cached schema is used

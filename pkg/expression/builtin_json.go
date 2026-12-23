@@ -16,7 +16,6 @@ package expression
 
 import (
 	"bytes"
-	"context"
 	goJSON "encoding/json"
 	"fmt"
 	"hash/crc32"
@@ -32,7 +31,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tipb/go-tipb"
-	"github.com/qri-io/jsonschema"
+	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 var (
@@ -2053,10 +2052,65 @@ func (c *jsonSchemaValidFunctionClass) getFunction(ctx BuildContext, args []Expr
 	return sig, nil
 }
 
+// jsonSchemaURL is the base URL of the schemas that are passed to JSON_SCHEMA_VALID().
+const jsonSchemaURL = "mem:///schema"
+
+// jsonSchemaNoLoader rejects references to other documents. The schema is user
+// input, so it must not make the server read files or send network requests.
+type jsonSchemaNoLoader struct{}
+
+// Load implements the jsonschema.URLLoader interface.
+func (jsonSchemaNoLoader) Load(string) (any, error) {
+	return nil, errors.New("external references are not supported")
+}
+
+func compileJSONSchema(schema types.BinaryJSON) (*jsonschema.Schema, error) {
+	schemaBin, err := schema.MarshalJSON()
+	if err != nil {
+		return nil, err
+	}
+	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(schemaBin))
+	if err != nil {
+		return nil, err
+	}
+	switch doc.(type) {
+	case map[string]any, bool:
+	default:
+		return nil, types.ErrInvalidJSONType.GenWithStackByArgs(1, ast.JSONSchemaValid, "object")
+	}
+
+	compiler := jsonschema.NewCompiler()
+	// The default for schemas without "$schema".
+	compiler.DefaultDraft(jsonschema.Draft2019)
+	compiler.AssertFormat()
+	compiler.UseLoader(jsonSchemaNoLoader{})
+	if err := compiler.AddResource(jsonSchemaURL, doc); err != nil {
+		return nil, jsonSchemaCompileError(err)
+	}
+	compiled, err := compiler.Compile(jsonSchemaURL)
+	if err != nil {
+		return nil, jsonSchemaCompileError(err)
+	}
+	return compiled, nil
+}
+
+// jsonSchemaCompileError converts an error of the jsonschema library to an
+// error that is not retryable, as DDL statements would be retried otherwise.
+func jsonSchemaCompileError(err error) error {
+	// Leave out the URL, it might have credentials.
+	if _, ok := err.(*jsonschema.LoadURLError); ok {
+		return types.ErrInvalidJSONType.GenWithStackByArgs(1, ast.JSONSchemaValid, "object without external references")
+	}
+	// Validation errors have one line for each nesting level, the last one has the cause.
+	msg := err.Error()
+	msg = strings.TrimLeft(msg[strings.LastIndexByte(msg, '\n')+1:], " -")
+	return types.ErrInvalidJSONType.GenWithStackByArgs(1, ast.JSONSchemaValid, fmt.Sprintf("object with a valid schema (%s)", msg))
+}
+
 type builtinJSONSchemaValidSig struct {
 	baseBuiltinFunc
 
-	schemaCache builtinFuncCache[jsonschema.Schema]
+	schemaCache builtinFuncCache[*jsonschema.Schema]
 }
 
 func (b *builtinJSONSchemaValidSig) Clone() builtinFunc {
@@ -2066,7 +2120,7 @@ func (b *builtinJSONSchemaValidSig) Clone() builtinFunc {
 }
 
 func (b *builtinJSONSchemaValidSig) evalInt(ctx EvalContext, row chunk.Row) (res int64, isNull bool, err error) {
-	var schema jsonschema.Schema
+	var schema *jsonschema.Schema
 
 	// First argument is the schema
 	schemaData, schemaIsNull, err := b.args[0].EvalJSON(ctx, row)
@@ -2078,40 +2132,17 @@ func (b *builtinJSONSchemaValidSig) evalInt(ctx EvalContext, row chunk.Row) (res
 	}
 
 	if b.args[0].ConstLevel() >= ConstOnlyInContext {
-		schema, err = b.schemaCache.getOrInitCache(ctx, func() (jsonschema.Schema, error) {
+		schema, err = b.schemaCache.getOrInitCache(ctx, func() (*jsonschema.Schema, error) {
 			failpoint.Inject("jsonSchemaValidDisableCacheRefresh", func() {
-				failpoint.Return(jsonschema.Schema{}, errors.New("Cache refresh disabled by failpoint"))
+				failpoint.Return(nil, errors.New("Cache refresh disabled by failpoint"))
 			})
-			dataBin, err := schemaData.MarshalJSON()
-			if err != nil {
-				return jsonschema.Schema{}, err
-			}
-			if err := goJSON.Unmarshal(dataBin, &schema); err != nil {
-				if _, ok := err.(*goJSON.UnmarshalTypeError); ok {
-					return jsonschema.Schema{},
-						types.ErrInvalidJSONType.GenWithStackByArgs(1, "json_schema_valid", "object")
-				}
-				return jsonschema.Schema{},
-					types.ErrInvalidJSONType.GenWithStackByArgs(1, "json_schema_valid", err)
-			}
-			return schema, nil
+			return compileJSONSchema(schemaData)
 		})
-		if err != nil {
-			return res, false, err
-		}
 	} else {
-		dataBin, err := schemaData.MarshalJSON()
-		if err != nil {
-			return res, false, err
-		}
-		if err := goJSON.Unmarshal(dataBin, &schema); err != nil {
-			if _, ok := err.(*goJSON.UnmarshalTypeError); ok {
-				return res, false,
-					types.ErrInvalidJSONType.GenWithStackByArgs(1, "json_schema_valid", "object")
-			}
-			return res, false,
-				types.ErrInvalidJSONType.GenWithStackByArgs(1, "json_schema_valid", err)
-		}
+		schema, err = compileJSONSchema(schemaData)
+	}
+	if err != nil {
+		return res, false, err
 	}
 
 	// Second argument is the JSON document
@@ -2126,11 +2157,11 @@ func (b *builtinJSONSchemaValidSig) evalInt(ctx EvalContext, row chunk.Row) (res
 	if err != nil {
 		return res, false, err
 	}
-	errs, err := schema.ValidateBytes(context.Background(), docDataBin)
+	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(docDataBin))
 	if err != nil {
 		return res, false, err
 	}
-	if len(errs) > 0 {
+	if err := schema.Validate(doc); err != nil {
 		return res, false, nil
 	}
 	res = 1
