@@ -13,13 +13,10 @@ go_test(
     deps = [
         "//pkg/config",
         "//pkg/domain",
-        "//pkg/executor/internal/builder",
         "//pkg/executor/mppcoordmanager",
         "//pkg/kv",
         "//pkg/meta/autoid",
-        "//pkg/meta/model",
         "//pkg/parser/terror",
-        "//pkg/planner/core/base",
         "//pkg/planner/core/operator/physicalop",
         "//pkg/store/mockstore",
         "//pkg/store/mockstore/unistore",
