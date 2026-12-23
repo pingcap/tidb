@@ -23,6 +23,8 @@
 //! versions exact while leaving cache lookup, retries, endpoint selection,
 //! and RPC dispatch to the separate TiKV transport owner.
 
+mod partition;
+
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -384,7 +386,7 @@ fn build_sorted_region_tasks(
             }
             // If this is a paging request, the paging size starts at
             // minPagingSize and grows every task.
-            let mut paging_size = if metadata.paging.enabled { metadata.paging.min_size } else { 0 };
+            let mut paging_size = 0;
             let response_channel_capacity = if metadata.keep_order {
                 if metadata.paging.enabled || metadata.paging.size_bytes > 0 {
                     18
@@ -396,8 +398,19 @@ fn build_sorted_region_tasks(
             };
             let r_len = fragments.len();
             let mut i = 0;
+            let mut partition_end = 0;
             while i < r_len {
-                let next_i = (i + ranges_per_task_limit).min(r_len);
+                if i == partition_end {
+                    partition_end = if metadata.request_type == tidb_kv::RequestType::Dag && hints.is_none() {
+                        partition::record_group_end(&fragments, i, r_len)
+                    } else {
+                        r_len
+                    };
+                    if metadata.paging.enabled {
+                        paging_size = metadata.paging.min_size;
+                    }
+                }
+                let next_i = (i + ranges_per_task_limit).min(partition_end);
                 let row_count_hint = hints.map_or(-1, |hints| {
                     row_count_hint(
                         fragments.ref_at(i).start_key.as_bytes(),
