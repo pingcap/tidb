@@ -200,7 +200,7 @@ func TestServerHelperLoadAllTiDBMLogPurge(t *testing.T) {
 			types.NewIntDatum(nextPurgeSec2),
 			types.NewIntDatum(0),
 		}).ToRow(),
-		// Invalid row with NULL NEXT_PURGE_UNIX_SECONDS should be ignored.
+		// NULL schedules are skipped unless the owner can repair them.
 		chunk.MutRowFromDatums([]types.Datum{
 			types.NewDatum(nil),
 			types.NewIntDatum(203),
@@ -208,7 +208,9 @@ func TestServerHelperLoadAllTiDBMLogPurge(t *testing.T) {
 	}
 	pool := recordingSessionPool{se: se}
 
-	got, err := (&serviceHelper{}).LoadAllTiDBMVLogPurge(context.Background(), pool)
+	_, logTable := buildMockMVBaseAndMVLogTables(101, 203)
+	withMockInfoSchema(t, logTable)
+	got, err := (&serviceHelper{}).LoadAllTiDBMVLogPurge(context.Background(), pool, func(int64) bool { return false })
 	require.NoError(t, err)
 	require.Equal(t, []string{testSQLFetchMVLogPurge}, se.executedRestrictedSQL)
 	require.Len(t, got, 2)
@@ -224,6 +226,15 @@ func TestServerHelperLoadAllTiDBMLogPurge(t *testing.T) {
 	expect202 := time.Unix(nextPurgeSec2, 0)
 	require.Equal(t, expect202, l202.nextPurge)
 	require.Equal(t, expect202.UnixMilli(), l202.orderTs)
+
+	// Another session populated NEXT between the scan and the locking read.
+	se.executedRestrictedSQL = nil
+	se.restrictedRows[testSQLLockPurgeNextTime] = []chunk.Row{chunk.MutRowFromValues(int64(900)).ToRow()}
+	got, err = (&serviceHelper{}).LoadAllTiDBMVLogPurge(context.Background(), pool, func(id int64) bool { return id == 203 })
+	require.NoError(t, err)
+	require.Equal(t, []string{testSQLFetchMVLogPurge, testSQLLockPurgeNextTime}, se.executedRestrictedSQL)
+	require.NotNil(t, got[203])
+	require.Equal(t, time.Unix(900, 0), got[203].nextPurge)
 }
 
 func TestServerHelperLoadAllTiDBMVRefresh(t *testing.T) {
@@ -254,7 +265,7 @@ func TestServerHelperLoadAllTiDBMVRefresh(t *testing.T) {
 			types.NewIntDatum(0),
 			types.NewIntDatum(323456789),
 		}).ToRow(),
-		// Invalid row with NULL NEXT_REFRESH_UNIX_SECONDS should be ignored.
+		// Read-only loads skip NULL schedules.
 		chunk.MutRowFromDatums([]types.Datum{
 			types.NewDatum(nil),
 			types.NewIntDatum(103),
@@ -263,7 +274,7 @@ func TestServerHelperLoadAllTiDBMVRefresh(t *testing.T) {
 	}
 	pool := recordingSessionPool{se: se}
 
-	got, err := (&serviceHelper{}).LoadAllTiDBMVRefresh(context.Background(), pool)
+	got, err := (&serviceHelper{}).LoadAllTiDBMVRefresh(context.Background(), pool, nil)
 	require.NoError(t, err)
 	require.Equal(t, []string{testSQLFetchMVRefresh}, se.executedRestrictedSQL)
 	require.Len(t, got, 2)

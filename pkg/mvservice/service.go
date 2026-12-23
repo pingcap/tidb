@@ -417,7 +417,7 @@ func (t *MVService) maybeLogRefreshAlertTasks(now time.Time) {
 }
 
 func (t *MVService) refreshAllMVRefreshAlertTasks() error {
-	newPending, err := t.mh.LoadAllTiDBMVRefresh(t.ctx, t.sysSessionPool)
+	newPending, err := t.mh.LoadAllTiDBMVRefresh(t.ctx, t.sysSessionPool, nil)
 	if err != nil {
 		fields := append(t.runtimeLogFields(), zap.Error(err))
 		logutil.BgLogger().Warn("fetch all materialized view refresh alert tasks failed", fields...)
@@ -1252,7 +1252,7 @@ func (t *MVService) fetchAllTiDBMVLogPurge() (map[int64]*mlogPurgeTask, error) {
 		t.mh.observeTaskDuration(mvFetchTypeMLogPurge, result, mvsSince(start))
 	}()
 
-	newPending, err := t.mh.LoadAllTiDBMVLogPurge(t.ctx, t.sysSessionPool)
+	newPending, err := t.mh.LoadAllTiDBMVLogPurge(t.ctx, t.sysSessionPool, t.sch.AvailableInt64)
 	if err != nil {
 		result = mvDurationResultFailed
 		fields := append(t.runtimeLogFields(), zap.Error(err))
@@ -1347,7 +1347,7 @@ func (t *MVService) fetchAllTiDBMVRefresh() (map[int64]*mviewTask, error) {
 		t.mh.observeTaskDuration(mvFetchTypeMViewRefresh, result, mvsSince(start))
 	}()
 
-	newPending, err := t.mh.LoadAllTiDBMVRefresh(t.ctx, t.sysSessionPool)
+	newPending, err := t.mh.LoadAllTiDBMVRefresh(t.ctx, t.sysSessionPool, t.sch.AvailableInt64)
 	if err != nil {
 		result = mvDurationResultFailed
 		fields := append(t.runtimeLogFields(), zap.Error(err))
