@@ -24,7 +24,6 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
-	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/util/intest"
@@ -1133,26 +1132,6 @@ type MultiSchemaInfo struct {
 
 	// SkipVersion is used to control whether generating a new schema version for a sub-job.
 	SkipVersion bool `json:"-"`
-
-	AddColumns    []ast.CIStr `json:"-"`
-	DropColumns   []ast.CIStr `json:"-"`
-	ModifyColumns []ast.CIStr `json:"-"`
-	AddIndexes    []ast.CIStr `json:"-"`
-	DropIndexes   []ast.CIStr `json:"-"`
-	AlterIndexes  []ast.CIStr `json:"-"`
-
-	AddForeignKeys []AddForeignKeyInfo `json:"-"`
-
-	RelativeColumns []ast.CIStr `json:"-"`
-	PositionColumns []ast.CIStr `json:"-"`
-
-	InvolvingSchemaInfo []InvolvingSchemaInfo `json:"-"`
-}
-
-// AddForeignKeyInfo contains foreign key information.
-type AddForeignKeyInfo struct {
-	Name ast.CIStr
-	Cols []ast.CIStr
 }
 
 // NewMultiSchemaInfo new a MultiSchemaInfo.
