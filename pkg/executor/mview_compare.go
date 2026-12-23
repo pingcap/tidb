@@ -41,6 +41,7 @@ import (
 	mvmerge "github.com/pingcap/tidb/pkg/planner/mview"
 	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/sessiontxn/staleread"
 	"github.com/pingcap/tidb/pkg/table"
@@ -411,14 +412,9 @@ func (e *CompareMaterializedViewExec) openCompareMaterializedViewSnapshotSession
 		return nil, nil, err
 	}
 	return sctx, func() error {
-		if err := restore(); err != nil {
-			// ROLLBACK does not reset tidb_snapshot for the next borrower.
-			e.DestroySysSession(sctx)
-			logutil.BgLogger().Warn("failed to restore tidb_snapshot after COMPARE MATERIALIZED VIEW", zap.Error(err))
-			return err
-		}
+		restoreErr := restore()
 		e.ReleaseSysSession(ctx, sctx)
-		return nil
+		return restoreErr
 	}, nil
 }
 
@@ -601,17 +597,19 @@ func prepareCompareMaterializedViewSnapshotSession(
 	snapshotTS uint64,
 ) (func() error, error) {
 	sessVars := sctx.GetSessionVars()
-	origSnapshotTS := sessVars.SnapshotTS
+	origSnapshot, _ := sessVars.GetSystemVar(vardef.TiDBSnapshot)
+	origSnapshotTS, origSnapshotIS := sessVars.SnapshotTS, sessVars.SnapshotInfoschema
 
 	if err := setCompareMaterializedViewSnapshot(sctx, snapshotTS); err != nil {
 		return nil, err
 	}
 
 	return func() error {
-		failpoint.Inject("mockCompareMaterializedViewSnapshotRestoreError", func() {
-			failpoint.Return(errors.New("mock compare materialized view snapshot restore error"))
-		})
-		return setCompareMaterializedViewSnapshot(sctx, origSnapshotTS)
+		// Restore the cached variable and the effective snapshot in memory. A failed
+		// SET statement could otherwise leave the pooled session on the COMPARE snapshot.
+		err := sessVars.SetSystemVar(vardef.TiDBSnapshot, origSnapshot)
+		sessVars.SnapshotTS, sessVars.SnapshotInfoschema = origSnapshotTS, origSnapshotIS
+		return err
 	}, nil
 }
 
