@@ -676,6 +676,10 @@ impl HistogramShard {
 #[derive(Debug)]
 struct ShardedHistogramValue {
     upper_bounds: Box<[f64]>,
+    /// The first bound, when each bound is exactly twice the one before
+    /// (Go `prometheus.ExponentialBuckets(start, 2, n)`): a value's bucket is
+    /// then its exponent, with no bound read.
+    doubling_from: Option<f64>,
     shards: thread_shards::ThreadShards<HistogramShard>,
 }
 
@@ -684,16 +688,41 @@ impl ShardedHistogramValue {
         let count = upper_bounds.len();
         Self {
             upper_bounds: upper_bounds.to_vec().into_boxed_slice(),
+            doubling_from: upper_bounds.first().copied().filter(|first| {
+                first.is_normal()
+                    && *first > 0.0
+                    && upper_bounds.windows(2).all(|pair| pair[1] == pair[0] * 2.0)
+            }),
             shards: thread_shards::ThreadShards::new(HistogramShard::new(count)),
         }
     }
 
-    fn observe(&self, value: f64) {
-        let idx = if value.is_nan() {
-            self.upper_bounds.len()
-        } else {
-            self.upper_bounds.partition_point(|&bound| value > bound)
+    /// The first bucket whose bound is not below `value`; past the last one
+    /// for a value above every bound, and for a NaN.
+    fn bucket_of(&self, value: f64) -> usize {
+        let count = self.upper_bounds.len();
+        if value.is_nan() {
+            return count;
+        }
+        let Some(first) = self.doubling_from else {
+            return self.upper_bounds.partition_point(|&bound| value > bound);
         };
+        if value <= first {
+            return 0;
+        }
+        // `value` is at least `first * 2^exponent` but for the division's
+        // rounding, which can only reach a power of two, so one comparison
+        // with that (exact) bound settles it.
+        let exponent = ((value / first).to_bits() >> 52) as usize - 1023;
+        if exponent >= count {
+            return count;
+        }
+        let bound = first * f64::from_bits((exponent as u64 + 1023) << 52);
+        exponent + usize::from(value > bound)
+    }
+
+    fn observe(&self, value: f64) {
+        let idx = self.bucket_of(value);
         let count = self.upper_bounds.len();
         self.shards.with(
             || HistogramShard::new(count),
@@ -2437,5 +2466,28 @@ mod tests {
             first.counter("TiKVTxnWriteConflictCounter").unwrap().get(),
             1.0
         );
+    }
+
+    /// Doubling bounds find a value's bucket from its exponent; the answer is
+    /// the search's, at every bound, on either side of it and past both ends.
+    #[test]
+    fn a_doubling_histogram_puts_each_value_in_the_bucket_a_search_finds() {
+        for (start, count) in [(0.0005, 29), (0.0001, 25), (1.0, 30), (0.3, 1), (1e-300, 20)] {
+            let bounds: Vec<f64> = (0..count).map(|i| start * 2f64.powi(i)).collect();
+            let histogram = super::ShardedHistogramValue::new(&bounds);
+            assert!(histogram.doubling_from.is_some(), "{start} x {count}");
+            let mut values = vec![-1.0, 0.0, f64::MIN_POSITIVE, f64::INFINITY, f64::NEG_INFINITY, f64::MAX];
+            for &bound in &bounds {
+                values.extend([bound.next_down(), bound, bound.next_up(), bound * 1.5, bound / 3.0]);
+            }
+            for value in values {
+                let searched = bounds.partition_point(|&bound| value > bound);
+                assert_eq!(histogram.bucket_of(value), searched, "{value:e} from {start}");
+            }
+            assert_eq!(histogram.bucket_of(f64::NAN), bounds.len());
+        }
+        let linear = super::ShardedHistogramValue::new(&[1.0, 2.0, 3.0]);
+        assert!(linear.doubling_from.is_none());
+        assert_eq!([0.5, 2.0, 2.5, 9.0].map(|value| linear.bucket_of(value)), [0, 1, 2, 3]);
     }
 }
