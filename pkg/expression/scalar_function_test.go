@@ -398,3 +398,86 @@ func setupStarterFTSTest(t *testing.T) {
 		require.NoError(t, deploymode.Set(originalMode))
 	})
 }
+
+func TestScalarFunctionCloneWithArgs(t *testing.T) {
+	a := &Column{
+		UniqueID: 1,
+		RetType:  types.NewFieldType(mysql.TypeDouble),
+	}
+	b := &Column{
+		UniqueID: 2,
+		RetType:  types.NewFieldType(mysql.TypeDouble),
+	}
+
+	sf := newFunctionWithMockCtx(ast.Plus, a, b).(*ScalarFunction)
+	sf.HashCode()
+	sf.CanonicalHashCode()
+
+	deepCloned := sf.Clone().(*ScalarFunction)
+	require.NotSame(t, sf.GetArgs()[0], deepCloned.GetArgs()[0])
+	require.NotSame(t, sf.GetArgs()[1], deepCloned.GetArgs()[1])
+	require.Equal(t, sf.HashCode(), deepCloned.HashCode())
+	require.Equal(t, sf.CanonicalHashCode(), deepCloned.CanonicalHashCode())
+
+	cloneArg0 := a.Clone()
+	cloneArg1 := b.Clone()
+	cloneArgs := []Expression{cloneArg0, cloneArg1}
+	cloned := sf.CloneWithArgs(cloneArgs).(*ScalarFunction)
+
+	cloneArgs[0] = b
+	require.Same(t, cloneArg0, cloned.GetArgs()[0])
+	require.Same(t, cloneArg1, cloned.GetArgs()[1])
+	require.Same(t, a, sf.GetArgs()[0])
+	require.Same(t, b, sf.GetArgs()[1])
+	require.Equal(t, sf.HashCode(), cloned.HashCode())
+	require.Equal(t, sf.CanonicalHashCode(), cloned.CanonicalHashCode())
+
+	differentArg := b.Clone()
+	different := sf.CloneWithArgs([]Expression{differentArg, b.Clone()}).(*ScalarFunction)
+	require.NotEqual(t, sf.HashCode(), different.HashCode())
+
+	t.Run("explicit charset", func(t *testing.T) {
+		ctx := createContext(t)
+		tp := types.NewFieldType(mysql.TypeVarString)
+		tp.SetCharset("utf8mb4")
+		tp.SetCollate("utf8mb4_bin")
+		cast, err := BuildCastFunctionWithCheck(ctx, a, tp, false, true)
+		require.NoError(t, err)
+		original := cast.(*ScalarFunction)
+		require.True(t, original.IsExplicitCharset())
+		require.True(t, original.CloneWithArgs(original.GetArgs()).IsExplicitCharset())
+	})
+
+	t.Run("IN with equivalent arguments", func(t *testing.T) {
+		ctx := createContext(t)
+		col := &Column{UniqueID: 1, RetType: types.NewFieldType(mysql.TypeLonglong)}
+		in, err := NewFunctionBase(ctx, ast.In, types.NewFieldType(mysql.TypeLonglong), NewOne(), col, NewOne())
+		require.NoError(t, err)
+		original := in.(*ScalarFunction)
+		resolved := col.Clone().(*Column)
+		resolved.Index = 1
+		args := original.GetArgs()
+		cloned := original.CloneWithArgs([]Expression{args[0], resolved, args[2].Clone()})
+		sig := cloned.(*ScalarFunction).Function.(*builtinInIntSig)
+		require.NotEmpty(t, sig.hashSet)
+		require.Equal(t, []int{1}, sig.nonConstArgsIdx)
+	})
+
+	t.Run("IN list metadata", func(t *testing.T) {
+		ctx := createContext(t)
+		for _, tp := range []byte{mysql.TypeLonglong, mysql.TypeDouble, mysql.TypeNewDecimal,
+			mysql.TypeVarchar, mysql.TypeDatetime, mysql.TypeDuration} {
+			col := &Column{UniqueID: 1, RetType: types.NewFieldType(tp)}
+			if tp == mysql.TypeVarchar {
+				col.RetType.SetCharset("utf8mb4")
+				col.RetType.SetCollate("utf8mb4_bin")
+			}
+			in, err := NewFunctionBase(ctx, ast.In, types.NewFieldType(mysql.TypeLonglong), col, col.Clone())
+			require.NoError(t, err)
+			original := in.(*ScalarFunction)
+			require.True(t, original.HasLeafOnlyInList(), "type %d", tp)
+			cloned := original.CloneWithArgs(original.GetArgs()).(*ScalarFunction)
+			require.True(t, cloned.HasLeafOnlyInList(), "type %d", tp)
+		}
+	})
+}
