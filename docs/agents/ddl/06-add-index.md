@@ -92,7 +92,7 @@ TiDB applies `tidb_ddl_reorg_task_concurrency_limit` (0–128) to **all** reorg 
 
 Account for load on the DDL owner before choosing a batch size.
 
-- Avoid overlapping the batch with local reorg jobs. Local ingest readers and writers share the DDL owner's pool of 512 sessions. Too many concurrent local builds can exhaust the pool and stall DDL. The DXF task limit cannot protect that pool.
+- Avoid overlapping the batch with local reorg jobs. Local ingest readers and writers share the DDL owner's pool of up to 1024 sessions. Too many concurrent local builds can exhaust the pool and stall DDL. The DXF task limit cannot protect that pool.
 - For **unique indexes with DXF local sorting**, the DDL owner checks for duplicates on TiKV after distributed backfill. Each job can check up to twice its `tidb_ddl_reorg_worker_cnt` Regions concurrently, outside DXF slot accounting. Start with a smaller batch of unique indexes and monitor the owner and TiKV during this phase. Non-unique indexes and DXF global sorting skip this owner-side check.
 - With `tidb_stats_update_during_ddl = ON` and `tidb_analyze_version = 2`, the owner can run `ANALYZE` after backfill on non-partitioned tables, even for non-unique indexes. These scans run outside DXF slot accounting. Each job uses the submitting session's `tidb_distsql_scan_concurrency` (default 15). If statistics can wait, keep `tidb_stats_update_during_ddl` at its default of `OFF` for the batch. Otherwise, allow for overlapping scans when sizing the batch.
 
