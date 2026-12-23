@@ -4041,16 +4041,12 @@ func (er *expressionRewriter) findFieldName(v *ast.ColumnName) (int, error) {
 	return expression.FindFieldName(er.names, v)
 }
 
-// SQL expressions can be resolved before or after the lock plan requests a
-// row version. In either order the explicit reference takes precedence.
+// An explicit reference must read the table version even on a covering index.
 func (er *expressionRewriter) markExplicitCommitTS(col *expression.Column) {
-	if col.ID != model.ExtraCommitTSID || er.planCtx == nil {
-		return
-	}
-	sources := er.planCtx.builder.rowVersionSources
-	if ds := sources[col.UniqueID]; ds != nil {
-		ds.InternalRowVersion = false
-		delete(sources, col.UniqueID)
+	if col.ID == model.ExtraCommitTSID && er.planCtx != nil {
+		if ds := er.planCtx.builder.rowVersionSources[col.UniqueID]; ds != nil {
+			ds.InternalRowVersion = false
+		}
 	}
 }
 

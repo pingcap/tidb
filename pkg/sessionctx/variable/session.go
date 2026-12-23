@@ -202,16 +202,9 @@ type TxnCtxNeedToRestore struct {
 	InsertTTLRowsCount int
 }
 
-// RowVersions tracks the committed inputs of SQL statements in one transaction.
-type RowVersions interface {
-	kv.RowVersionObserver
-	FinishStatement(commit bool, participates func([]byte) bool)
-	Checkpoint() func()
-}
-
 // TxnCtxNoNeedToRestore stores transaction variables which do not need to restored when rolling back to a savepoint.
 type TxnCtxNoNeedToRestore struct {
-	RowVersions RowVersions
+	RowVersions kv.RowVersions
 	forUpdateTS uint64
 	Binlog      any
 	InfoSchema  any

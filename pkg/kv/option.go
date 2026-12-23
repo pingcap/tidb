@@ -129,9 +129,11 @@ const (
 	ExpectedRowVersions
 )
 
-// RowVersionObserver records the committed input of a table mutation.
-type RowVersionObserver interface {
+// RowVersions tracks committed row inputs across statements and savepoints.
+type RowVersions interface {
 	Observe(key []byte, commitTS uint64) error
+	FinishStatement(commit bool, participates func([]byte) bool)
+	Checkpoint() func()
 }
 
 // TxnSizeLimits is the argument type for `SizeLimits` option

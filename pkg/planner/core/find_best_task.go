@@ -3536,6 +3536,13 @@ func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 	}
 	if cop.NeedExtraProj {
 		cop.OriginSchema = ds.Schema()
+	} else if path.IsSingleScan && accessesCommitTS {
+		// Only the table has a row version. Project NULL at the root for a covering lock read.
+		cop.NeedExtraProj, cop.OriginSchema = true, is.DataSourceSchema
+		cols := slices.DeleteFunc(slices.Clone(is.DataSourceSchema.Columns), func(c *expression.Column) bool {
+			return c.ID == model.ExtraCommitTSID
+		})
+		is.DataSourceSchema = expression.NewSchema(cols...)
 	}
 	// prop.IsSortItemEmpty() would always return true when coming to here,
 	// so we can just use prop.ExpectedCnt as parameter of AddPushedDownSelection.

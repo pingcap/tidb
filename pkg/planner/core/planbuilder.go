@@ -1758,11 +1758,10 @@ func (b *PlanBuilder) buildSelectLock(src base.LogicalPlan, lock *ast.SelectLock
 				if ds == nil {
 					continue
 				}
-				version := ds.TblColsByID[model.ExtraCommitTSID]
-				b.markInternalRowVersion(version)
-				// Eligible locking reads include FOR SHARE promoted to FOR UPDATE.
-				ds.AllowIndexOnlyLock = vars.StmtCtx.InSelectStmt
-				selectLock.RowVersionCols[id] = logicalop.LockRowSource{Version: version, Partition: ds.TblColsByID[model.ExtraPhysTblID]}
+				selectLock.RowVersionCols[id] = logicalop.LockRowSource{
+					Version:   ds.TblColsByID[model.ExtraCommitTSID],
+					Partition: ds.TblColsByID[model.ExtraPhysTblID],
+				}
 				// SelectLock observes this alias before locking. UPDATE/DELETE
 				// must not register the same input again.
 				delete(b.rowVersionSources, id)
@@ -1776,12 +1775,6 @@ func (b *PlanBuilder) buildSelectLock(src base.LogicalPlan, lock *ast.SelectLock
 func (b *PlanBuilder) initRowVersionSources() {
 	if kv.EnableExpectedRowVersion && b.rowVersionSources == nil {
 		b.rowVersionSources = make(map[int64]*logicalop.DataSource)
-	}
-}
-
-func (b *PlanBuilder) markInternalRowVersion(col *expression.Column) {
-	if ds := b.rowVersionSources[col.UniqueID]; ds != nil {
-		ds.InternalRowVersion = true
 	}
 }
 

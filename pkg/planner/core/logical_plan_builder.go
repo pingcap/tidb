@@ -5621,6 +5621,7 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 	if !tbl.Type().IsClusterTable() {
 		commitTSCol := ds.NewExtraCommitTSSchemaCol()
 		if b.rowVersionSources != nil && tableInfo.TempTableType == model.TempTableNone {
+			ds.InternalRowVersion = true // Cleared if SQL references this alias's commit TS.
 			b.rowVersionSources[handleCols.GetCol(0).UniqueID] = ds
 			b.rowVersionSources[commitTSCol.UniqueID] = ds
 		}
@@ -6232,14 +6233,6 @@ func buildColumns2HandleWithWrtiableColumns(
 	return cols2Handles, nil
 }
 
-// A single-table pessimistic DML can lock rows as it reads them.
-func (b *PlanBuilder) buildDMLSelectLock(p base.LogicalPlan, singleTable bool) (base.LogicalPlan, error) {
-	if !singleTable || !b.ctx.GetSessionVars().TxnCtx.IsPessimistic {
-		return p, nil
-	}
-	return b.buildSelectLock(p, &ast.SelectLockInfo{LockType: ast.SelectLockForUpdate})
-}
-
 // buildUpdateTblColPosInfos resolves the handle columns against the current UPDATE input schema and
 // rebuilds the alias/range-scoped writable-column layout for that schema.
 func buildUpdateTblColPosInfos(
@@ -6494,9 +6487,18 @@ func (b *PlanBuilder) buildUpdate(ctx context.Context, update *ast.UpdateStmt) (
 			return nil, err
 		}
 	}
-	p, err = b.buildDMLSelectLock(p, update.TableRefs.TableRefs.Right == nil)
-	if err != nil {
-		return nil, err
+	if b.ctx.GetSessionVars().TxnCtx.IsPessimistic {
+		if update.TableRefs.TableRefs.Right == nil {
+			// buildSelectLock is an optimization that can reduce RPC call.
+			// We only need do this optimization for single table update which is the most common case.
+			// When TableRefs.Right is nil, it is single table update.
+			p, err = b.buildSelectLock(p, &ast.SelectLockInfo{
+				LockType: ast.SelectLockForUpdate,
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	if update.Order != nil {
@@ -6564,10 +6566,7 @@ func (b *PlanBuilder) buildUpdate(ctx context.Context, update *ast.UpdateStmt) (
 	for i, col := range p.Schema().Columns {
 		// The commit timestamp is outside the writable row, but assignments may read it.
 		_, updated := updatedAliases[p.OutputNames()[i].TblName.L]
-		if colRef.Has(int(col.UniqueID)) || (updated && col.ID != model.ExtraCommitTSID) {
-			used.Set(uint(i))
-		} else if updated && kv.EnableExpectedRowVersion {
-			b.markInternalRowVersion(col)
+		if colRef.Has(int(col.UniqueID)) || (updated && (kv.EnableExpectedRowVersion || col.ID != model.ExtraCommitTSID)) {
 			used.Set(uint(i))
 		}
 	}
@@ -6943,9 +6942,15 @@ func (b *PlanBuilder) buildDelete(ctx context.Context, ds *ast.DeleteStmt) (base
 			return nil, err
 		}
 	}
-	p, err = b.buildDMLSelectLock(p, !ds.IsMultiTable)
-	if err != nil {
-		return nil, err
+	if b.ctx.GetSessionVars().TxnCtx.IsPessimistic {
+		if !ds.IsMultiTable {
+			p, err = b.buildSelectLock(p, &ast.SelectLockInfo{
+				LockType: ast.SelectLockForUpdate,
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	if ds.Order != nil {
@@ -7113,7 +7118,6 @@ func (b *PlanBuilder) buildDelete(ctx context.Context, ds *ast.DeleteStmt) (base
 				if idx < 0 || idx >= len(preProjNames) {
 					return nil, errors.New("delete input lost table row version")
 				}
-				b.markInternalRowVersion(version)
 				finalProjCols = append(finalProjCols, version)
 				finalProjNames = append(finalProjNames, preProjNames[idx])
 				info.RowVersionOrdinal = len(finalProjCols)

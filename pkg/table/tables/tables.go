@@ -751,7 +751,7 @@ func GetInputRow(ctx context.Context, txn kv.Transaction, t table.Table, key kv.
 	}
 	entry, err = txn.GetSnapshot().Get(ctx, key, kv.WithReturnCommitTS())
 	if (err == nil && entry.CommitTS != 0) || kv.IsErrNotFound(err) {
-		if recordErr := versions.(kv.RowVersionObserver).Observe(key, entry.CommitTS); recordErr != nil {
+		if recordErr := versions.(kv.RowVersions).Observe(key, entry.CommitTS); recordErr != nil {
 			return kv.ValueEntry{}, recordErr
 		}
 	}
