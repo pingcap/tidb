@@ -958,9 +958,6 @@ use tidb_charset::Collation;
         if extractor.skip_request {
             return Ok(Vec::new());
         }
-        // PD's hot regions are every keyspace's, matched to this catalog by
-        // table ID, which collides across keyspaces (phase 3b).
-        crate::multi_keyspace::refuse_on_multi_keyspace_node("TIDB_HOT_REGIONS_HISTORY")?;
         if !self.process_scoped {
             return Err(DriverError::from(
                 tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED

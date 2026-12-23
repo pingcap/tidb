@@ -1540,7 +1540,6 @@ fn a_tenant_reads_only_its_own_diagnostics() {
         "select * from metrics_schema.up",
         "select * from information_schema.cluster_log where time > '2026-01-01 00:00:00' and time < '2027-01-01 00:00:00'",
         "flush client_errors_summary",
-        "select * from information_schema.tidb_hot_regions",
         "select * from performance_schema.tidb_profile_cpu",
     ] {
         let (code, message) = refusal(&mut b, sql).unwrap_or_else(|| panic!("{sql} ran"));
@@ -2072,16 +2071,12 @@ fn each_keyspace_statement_reads_its_own_ru_version() {
     assert!(!explain_analyze_reports_ru(&mut b_session), "closing keyspace A changed keyspace B's RU version");
 }
 
-/// The statements that read or change PD's cluster-wide schedulers and
-/// affinity groups by keyspace-less key ranges and bare table IDs are
-/// refused (1235) on a multi-keyspace node (design §6.2): DISTRIBUTE TABLE
-/// creates a scheduler job over keyspace-less ranges, its job statements
-/// list and cancel every keyspace's jobs, SHOW TABLE DISTRIBUTIONS reads
-/// keyspace-less ranges, and SHOW AFFINITY reads groups another keyspace's
-/// table of the same ID may own. A single-keyspace node runs them (here
-/// they fail without a PD HTTP client, as in Go).
+/// PD's affinity groups name tables by their ID alone, which collides across
+/// keyspaces, so SHOW AFFINITY is refused (1235) on a multi-keyspace node
+/// (design §6.2). A single-keyspace node runs it (here it fails without a PD
+/// HTTP client, as in Go).
 #[test]
-fn a_multi_keyspace_node_refuses_cluster_wide_pd_statements() {
+fn a_multi_keyspace_node_refuses_show_affinity() {
     if !tidb_config_kerneltype::is_next_gen() {
         // Multi-keyspace serving is nextgen only.
         return;
@@ -2089,28 +2084,139 @@ fn a_multi_keyspace_node_refuses_cluster_wide_pd_statements() {
     let _modes = ProcessModes::set(tidb_keyspace::SYSTEM, tidb_config_deploymode::get(), false);
     let store = MockStoreDomain::create().unwrap();
     let mut session = store.new_session().unwrap();
-    for sql in ["use test", "create table t (a int)"] {
-        session.run(sql).unwrap();
-    }
-    let statements = [
-        "distribute table t rule = 'leader-scatter' engine = 'tikv'",
-        "show distribution jobs",
-        "cancel distribution job 1",
-        "show table t distributions",
-        "show affinity",
-    ];
-    for sql in statements {
-        if let Some((code, message)) = refusal(&mut session, sql) {
-            assert_ne!(code, 1235, "{sql}: {message}");
-        }
+    if let Some((code, message)) = refusal(&mut session, "show affinity") {
+        assert_ne!(code, 1235, "{message}");
     }
     tidb_keyspace::set_multi_keyspace_mode(true);
-    for sql in statements {
-        let (code, message) = refusal(&mut session, sql).unwrap_or_else(|| panic!("{sql} ran"));
-        assert_eq!(code, 1235, "{sql}: {message}");
-        assert!(message.ends_with("on a multi-keyspace node'"), "{sql}: {message}");
-    }
+    let (code, message) = refusal(&mut session, "show affinity").expect("show affinity ran");
+    assert_eq!(code, 1235, "{message}");
+    assert!(message.ends_with("on a multi-keyspace node'"), "{message}");
     tidb_keyspace::set_multi_keyspace_mode(false);
+}
+
+/// PD's balance-range scheduler and its regions, which every keyspace
+/// reaches: one list of jobs, whose unfinished aliases differ, and one
+/// answer per key range it knows.
+#[derive(Default)]
+struct SharedPdScheduler {
+    jobs: tidb_goruntime::sync::Mutex<Vec<serde_json::Value>>,
+    distributions: tidb_goruntime::sync::Mutex<Vec<(Vec<u8>, Vec<u8>, u64)>>,
+}
+
+impl tidb_domain_infosync::pd_http::PdHttpClient for SharedPdScheduler {
+    fn get_region_distribution_by_key_range(
+        &self,
+        range: &tikv_client::pd_http::KeyRange,
+        _engine: &str,
+    ) -> Result<tikv_client::pd_http::RegionDistributions, String> {
+        let known = self.distributions.lock().unwrap();
+        let (_, _, store_id) = known
+            .iter()
+            .find(|(start, end, _)| *start == range.start_key && *end == range.end_key)
+            .ok_or_else(|| format!("no keyspace's table has the range {range:?}"))?;
+        Ok(tikv_client::pd_http::RegionDistributions {
+            region_distributions: vec![tikv_client::pd_http::RegionDistribution {
+                store_id: *store_id,
+                engine_type: "tikv".to_owned(),
+                ..Default::default()
+            }],
+        })
+    }
+
+    fn get_scheduler_config(&self, _name: &str) -> Result<serde_json::Value, String> {
+        Ok(self.jobs.lock().unwrap().clone().into())
+    }
+
+    fn create_scheduler_with_input(
+        &self,
+        _name: &str,
+        input: &mut std::collections::HashMap<String, serde_json::Value>,
+    ) -> Result<(), String> {
+        let mut jobs = self.jobs.lock().unwrap();
+        if jobs.iter().any(|job| job["alias"] == input["alias"] && job["status"] != "cancelled") {
+            return Err("the alias has an unfinished job".to_owned());
+        }
+        let mut job = serde_json::json!({ "job-id": jobs.len() + 1, "status": "pending" });
+        for (key, value) in input.iter() {
+            job[key.as_str()] = value.clone();
+        }
+        jobs.push(job);
+        Ok(())
+    }
+
+    fn cancel_scheduler_job(&self, _name: &str, job_id: u64) -> Result<(), String> {
+        let mut jobs = self.jobs.lock().unwrap();
+        let job = jobs.iter_mut().find(|job| job["job-id"] == job_id).ok_or("no such job")?;
+        job["status"] = "cancelled".into();
+        Ok(())
+    }
+}
+
+/// Two keyspaces distribute the same table name with the same table ID at
+/// once: PD gets each keyspace's own key range, and each keyspace lists and
+/// cancels only its own jobs and reads only its own regions' distribution
+/// (design §6.2).
+#[test]
+fn two_keyspaces_distribute_their_own_tables() {
+    if !tidb_config_kerneltype::is_next_gen() {
+        // Multi-keyspace serving is nextgen only.
+        return;
+    }
+    let _modes = ProcessModes::set(tidb_keyspace::SYSTEM, tidb_config_deploymode::get(), false);
+    let stores = ["ks_a", "ks_b"].map(|keyspace| MockStoreDomain::create_for_keyspace(keyspace).unwrap());
+    tidb_keyspace::set_multi_keyspace_mode(true);
+    let pd = std::sync::Arc::new(SharedPdScheduler::default());
+    let mut sessions = Vec::new();
+    for store in &stores {
+        store.info_syncer().init_pd_http_cli(Some(pd.clone()));
+        let mut session = store.new_session().unwrap();
+        for sql in ["use test", "create table t (a int)"] {
+            session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        }
+        sessions.push(session);
+    }
+    let table_id = physical_id(&mut sessions[0], "t", None);
+    assert_eq!(physical_id(&mut sessions[1], "t", None), table_id, "the table IDs collide");
+    let ranges = stores.each_ref().map(|store| {
+        keyspace_codec(store).encode_region_range(
+            &tidb_tablecodec::table_key::gen_table_prefix(table_id),
+            &tidb_tablecodec::table_key::gen_table_prefix(table_id + 1),
+        )
+    });
+    assert_ne!(ranges[0], ranges[1]);
+
+    let distribute = "distribute table t rule = 'leader-scatter' engine = 'tikv'";
+    assert_eq!(row_text(sessions[0].run(distribute)), [["1"]]);
+    assert_eq!(row_text(sessions[1].run(distribute)), [["2"]]);
+    for (job, (start, end)) in pd.jobs.lock().unwrap().iter().zip(&ranges) {
+        let (start, end) = tikv_client::pd_http::KeyRange::new(start.clone(), end.clone()).escape_as_utf8_str();
+        assert_eq!((job["start-key"].as_str(), job["end-key"].as_str()), (Some(&*start), Some(&*end)));
+    }
+    // An alias still allows one unfinished job in its own keyspace.
+    let again = refusal(&mut sessions[0], distribute).expect("a second unfinished job");
+    assert!(again.1.contains("unfinished"), "{again:?}");
+
+    let jobs = |session: &mut Session| -> Vec<Vec<String>> {
+        let rows = row_text(session.run("show distribution jobs"));
+        rows.into_iter().map(|row| [0, 1, 2, 6].map(|column| row[column].clone()).to_vec()).collect()
+    };
+    assert_eq!(jobs(&mut sessions[0]), [["1", "test", "t", "pending"]]);
+    assert_eq!(jobs(&mut sessions[1]), [["2", "test", "t", "pending"]]);
+    assert!(row_text(sessions[0].run("show distribution job 2")).is_empty());
+
+    // One keyspace cannot cancel the other's job.
+    assert!(refusal(&mut sessions[0], "cancel distribution job 2").is_some());
+    assert_eq!(jobs(&mut sessions[1])[0][3], "pending");
+    assert_eq!(refusal(&mut sessions[1], "cancel distribution job 2"), None);
+    assert_eq!(jobs(&mut sessions[1])[0][3], "cancelled");
+    assert_eq!(jobs(&mut sessions[0])[0][3], "pending");
+
+    *pd.distributions.lock().unwrap() =
+        ranges.iter().zip([4, 5]).map(|((start, end), store)| (start.clone(), end.clone(), store)).collect();
+    for (session, store_id) in sessions.iter_mut().zip(["4", "5"]) {
+        let rows = row_text(session.run("show table t distributions"));
+        assert_eq!((rows.len(), &rows[0][1][..]), (1, store_id));
+    }
 }
 
 /// An unqualified `TiDB_GLOBAL` bundle a Go or older node left in PD (Go
