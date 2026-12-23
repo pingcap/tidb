@@ -110,10 +110,14 @@ kvproto changes (`proto/kvrpcpb.proto`):
 message PessimisticLockRequest {
   // ...
   PessimisticLockWakeUpMode wake_up_mode = 14;
+  bool is_shared_lock_upgrade = 15;
   // If set to true, keys locked by other transactions are skipped instead of waited
   // for or reported as errors. Only allowed with WakeUpModeNormal; incompatible with
   // allow_lock_with_conflict. The response carries per-key results in `results`.
-  bool skip_locked = 15;
+  bool skip_locked = 16;
+  // Only with skip_locked. Stop after this many keys of the request are locked; the
+  // keys after that are reported as LockResultNotAttempted. 0 means no limit.
+  uint32 skip_locked_limit = 17;
 }
 
 enum PessimisticLockKeyResultType {
@@ -123,6 +127,8 @@ enum PessimisticLockKeyResultType {
   // The key was locked by another transaction and was skipped. Only used when
   // skip_locked is set.
   LockResultSkipped = 3;
+  // The key was not looked at because skip_locked_limit keys were already locked.
+  LockResultNotAttempted = 4;
 }
 
 message PessimisticLockKeyResult {
@@ -147,6 +153,33 @@ by TiKV, it only becomes resolvable, and today the transactions that resolve it 
 the ones blocked on it. Without the lock info, a table read only by skip-locked
 statements would keep skipping a row whose owner is gone until GC resolves the lock
 (at least `tidb_gc_life_time`, 10 minutes by default).
+
+Two additions let a skip-locked statement send its candidate keys in batches. Without
+them a queue pop sends one lock request per skipped row (see
+[Benchmark results](#benchmark-results-prototype)).
+
+- **Lock limit**: with `skip_locked_limit = n`, TiKV walks the keys in request order
+  and stops once `n` of them have the result `LockResultNormal`. The keys after that
+  get `LockResultNotAttempted`: no lock is written for them and they are not checked
+  for locks or write conflicts. A caller that needs `n` rows can send more than `n`
+  candidates without locking more than `n`.
+- **Primary selected by TiKV**: a skip-locked request may leave `primary_lock` empty.
+  TiKV then uses the first key it locks in the request as the primary of every lock
+  the request writes, and the client reads it from `results` (the first
+  `LockResultNormal`). If no key is locked, nothing is written and the transaction
+  still has no primary. A request without `skip_locked` and without a primary is
+  rejected. This replaces the search for a primary with single-key requests.
+
+A request without a primary must not be sent a second time when the outcome of the
+first is unknown (an RPC error after the request may have reached TiKV): the first
+attempt may have locked a key that the second one finds first in a different order
+(a key skipped before can be free now), and the transaction would then hold locks
+that point at two primaries. Before sending again, client-go rolls back the keys of
+the request and waits for the rollback. Region errors are not affected, because the
+request was not executed. A first attempt that TiKV executes late, after the
+rollback, can leave a lock the client does not know about; it refers to itself as
+the primary and is removed by other transactions when its TTL expires. This rule is
+not covered by the prototype and is to be verified in the TiKV and client-go PRs.
 
 Two contract details implementations must uphold:
 
@@ -173,13 +206,18 @@ In `AcquirePessimisticLock::process_write`:
   continue **without** converting the shared locks to shrink-only — a skip-locked
   reader must not mutate other transactions' lock state.
 - All other errors (e.g. `WriteConflict`) fail the request unchanged.
+- With `skip_locked_limit`, the loop counts the keys it locked and pushes
+  `PessimisticLockKeyResult::NotAttempted` for the rest once the limit is reached.
+- With an empty primary, the loop passes the current key as the primary until one
+  key is locked, and that key for the rest of the request.
 - Because nothing enters `encountered_locks`, the scheduler's lock-waiting paths
   (`on_wait_for_lock`, waiter manager, deadlock detector) are never involved, and the
   resumable command needs no changes.
 
-`PessimisticLockKeyResult` gains a `Skipped` variant, mapped to `LockResultSkipped` in
-`into_pb`. The gRPC layer routes skip-locked responses through the per-key `results`
-field (as `WakeUpModeForceLock` does today).
+`PessimisticLockKeyResult` gains the variants `Skipped` and `NotAttempted`, mapped to
+`LockResultSkipped` and `LockResultNotAttempted` in `into_pb`. The gRPC layer routes
+skip-locked responses through the per-key `results` field (as `WakeUpModeForceLock`
+does today).
 
 ### Transaction Client (client-go)
 
@@ -207,12 +245,19 @@ field (as `WakeUpModeForceLock` does today).
   counted into `lockedCnt` (mirrors `LockOnlyIfExists`).
 - **Primary key safety**: secondary pessimistic locks refer to the primary for
   transaction status, so a skipped primary with locked secondaries would let other
-  transactions resolve those locks as rolled back. When the primary is tentatively
-  selected among the keys of the current call, the client locks candidate primaries
-  one by one (skip-locked, single-key requests) until one is acquired, then locks the
-  remaining keys in one batch; if all keys are skipped, the primary selection is
-  reverted and nothing is locked. The TTL keepalive is only started when the primary
-  key was actually locked.
+  transactions resolve those locks as rolled back. The client therefore does not
+  select a primary before it knows which key is locked. While the transaction has no
+  primary, a skip-locked call sends its requests without one and TiKV makes the first
+  key it locks the primary (see Protocol). The client sends the keys one region at a
+  time, takes the primary from the results and uses it for the following requests.
+  If all keys are skipped, the transaction still has no primary. The TTL keepalive
+  starts when a primary is known.
+- `kv.LockCtx` gains `SkipLockedLimit`, and `kv.ReturnedValue` gains `NotAttempted`.
+  The limit counts over the whole call. With a limit the client keeps the order of
+  the keys given by the caller instead of sorting them, sends the regions in that
+  order, lowers the limit by the number of keys locked so far and reports the keys
+  of the regions it did not send as `NotAttempted`. `NotAttempted` keys are treated
+  like skipped keys in the accounting above.
 - New public API `KVTxn.PessimisticRollbackKeys(ctx, keys)`: statement-scope rollback
   of locks on specific keys (async, like the internal failure cleanup), reverting
   membuffer lock flags and `lockedCnt`. Needed by TiDB's unique-index executors: if
@@ -261,9 +306,10 @@ field (as `WakeUpModeForceLock` does today).
   the primary selection is reverted and the next row is tried. Once a row is
   locked completely, the primary is one of its keys, and the remaining rows are
   locked in one batch; a partner key rolled back from then on is never the
-  primary. The cost is the same as for the candidate search above: `k` skipped
-  rows before the first locked one cost about `2k` sequential RPCs. Statements of
-  a transaction that already has a primary are not affected.
+  primary. `k` skipped rows before the first locked one cost about `2k` sequential
+  RPCs. Statements of a transaction that already has a primary are not affected.
+  `SkipLockedLimit` is not used on this path: the limit counts keys, and a row
+  here needs two.
 - New read-only accessor on `KVTxn` that tells whether the transaction has
   selected a primary, for the rule above. The state lives in the committer and is
   only reachable through the test probes today. The caller cannot track it by
@@ -293,18 +339,21 @@ Executor:
 
 - `SelectLockExec` in skip-locked mode locks candidate rows incrementally instead of
   streaming rows up before locking at end-of-stream (which cannot filter): it consumes
-  the child through a cursor, locks only as many candidate rows as the output chunk
-  still requires in each skip-locked `LockKeys` call (`LockCtx.SkipLocked`), emits the
-  acquired rows, and repeats for the shortfall until the requirement is filled or the
-  child is exhausted. Examined rows get locked whether or not a Limit above ends up
-  returning them (as in MySQL); unexamined rows stay unlocked, so concurrent
-  `LIMIT 1` queue workers pop disjoint rows while each locks only the row it returns.
+  the child through a cursor, passes the candidate rows it has buffered to one
+  skip-locked `LockKeys` call (`LockCtx.SkipLocked`) with `SkipLockedLimit` set to the
+  number of rows the output chunk still requires, emits the acquired rows, and repeats
+  for the shortfall until the requirement is filled or the child is exhausted. Rows
+  reported as `NotAttempted` stay in the buffer and are the first candidates of the
+  next call. No more rows are locked than the output requires, so concurrent
+  `LIMIT 1` queue workers pop disjoint rows while each locks only the row it returns,
+  and the rows skipped on the way cost one lock request per buffered chunk and
+  region instead of one per row.
   `SelectLockExec` itself holds no statement-wide buffer — its memory use is bounded
   by a single chunk. (This bound is scoped to the lock operator: the no-index TopN
   fallback above it retains up to `Offset + Count` rows in its heap, with spilling
-  governed by `tidb_enable_tmp_storage_on_oom` as for any TopN.) The lock batch size
+  governed by `tidb_enable_tmp_storage_on_oom` as for any TopN.) The lock limit
   follows the parent's required rows, which `SelectLockExec` preserves across its
-  chunk reset, so a `LIMIT 1` locks one candidate per batch.
+  chunk reset, so a `LIMIT 1` locks one row.
   `runPessimisticSelectForUpdate` drains the executor before returning results to the
   client, so no skipped row can escape before locks resolve.
 - `PointGet`/`BatchPointGet`: a skipped row/index key produces no output row and does
@@ -393,14 +442,21 @@ unsafe-for-SBR warning.
 - TiKV unit tests: multi-key partial skip ([Normal, Skipped, Normal] with only
   unskipped locks written), same-txn re-lock not skipped, optimistic-lock conflicts
   skipped, shared locks skipped without shrink-only conversion, `return_values` on
-  skipped keys, WriteConflict still failing the request, illegal combination rejected.
+  skipped keys, WriteConflict still failing the request, illegal combination rejected,
+  `skip_locked_limit` ([Skipped, Normal, NotAttempted] with a limit of 1, and no check
+  of the keys not attempted), a request without a primary (the first locked key is the
+  primary of all locks of the request; nothing is written if every key is skipped;
+  rejected without `skip_locked`).
 - client-go integration tests (unistore + real TiKV): two-session skip scenarios,
   partial skip, commit excludes skipped keys, `PessimisticRollbackKeys` releases only
   targeted keys, rollback of the primary (the only lock: released and the primary
   selection reverted; with other locks: kept, and those locks survive a resolve
-  attempt by another transaction after their TTL), skipped-primary handling
-  (primary reselection; all-skipped resets
-  primary), old-TiKV backstop via mock RPC, abandoned-lock handling (a lock whose
+  attempt by another transaction after their TTL), primary selected by TiKV (the
+  transaction commits with the key reported as locked first; all keys skipped leaves
+  no primary; keys in several regions; the keys of a request without a primary are
+  rolled back before it is sent again after an RPC error), `SkipLockedLimit` over
+  several regions in the order given by the caller, old-TiKV backstop via mock RPC,
+  abandoned-lock handling (a lock whose
   owner stopped without rolling back is skipped until its TTL expires, then
   resolved, and a later skip-locked statement locks the row without waiting for GC;
   a live lock is left alone).
@@ -443,15 +499,73 @@ unsafe-for-SBR warning.
   that pop and commit quickly make it more likely, so throughput alone does not
   show the cost.
 
+### Benchmark results (prototype)
+
+The queue-pop benchmark was run on a prototype to decide the lock limit and the
+primary selection in the Protocol section.
+
+Setup: one machine with 10 cores running one TiDB, one TiKV and the load driver;
+the queue table in one region; a sleep of 0.5 ms in client-go before each TiKV RPC
+in place of the network round trip. Each worker repeats `BEGIN`, `SELECT id FROM q
+WHERE id > ? ORDER BY id LIMIT n FOR UPDATE SKIP LOCKED`, a hold time, `DELETE` of
+the popped rows, `COMMIT`, for 20 seconds. The lower bound on `id` keeps the scan
+off the rows deleted earlier in the run, whose cost is not related to this feature.
+The table and the lock CF are compacted after the load.
+
+"Before" is the design without the two additions: the lock batch has the size of
+the rows still required, and a transaction without a primary tries candidate keys
+one by one. "After" adds the lock limit and the primary selected by TiKV.
+
+`LIMIT 1`, hold time 10 ms (rows per second, lock RPCs and statement retries per
+transaction):
+
+| Workers | Before: rows/s | lock RPCs | retries | After: rows/s | lock RPCs | retries |
+|---|---|---|---|---|---|---|
+| 8 | 400 | 7.4 | 0.33 | 367 | 1.0 | 0.01 |
+| 16 | 507 | 13.2 | 1.22 | 835 | 1.3 | 0.26 |
+| 32 | 569 | 20.9 | 3.36 | 1270 | 1.7 | 0.69 |
+| 64 | 527 | 35.0 | 4.53 | 1219 | 2.8 | 1.30 |
+
+Other conditions (rows per second):
+
+| Condition | Workers | Before | After |
+|---|---|---|---|
+| `LIMIT 1`, hold 100 ms (at most 320 rows/s) | 32 | 228 | 261 |
+| `LIMIT 1`, hold 100 ms (at most 640 rows/s) | 64 | 348 | 522 |
+| `LIMIT 10`, hold 10 ms | 8 | 1020 | 4255 |
+| `LIMIT 10`, hold 10 ms | 16 | 916 | 6856 |
+| `LIMIT 10`, hold 10 ms | 32 | 834 | 8114 |
+| `LIMIT 10`, hold 10 ms | 64 | 741 | 5982 |
+
+- With the same driver, `FOR UPDATE NOWAIT` with a retry by the application and plain
+  `FOR UPDATE` stay between 50 and 75 rows per second for 4 to 64 workers
+  (`LIMIT 1`, hold 10 ms).
+- Before: the lock RPCs grow with the number of workers, because every skipped row
+  is one request, and a larger `LIMIT` does not help, because a queue pop is the
+  first locking statement of its transaction. The pop takes longer, more rows are
+  committed by other workers in the meantime, and the statement is retried more
+  often. With `LIMIT 10` and 32 workers, 4 statements failed with "pessimistic lock
+  retry limit reached".
+- After: a transaction sends at most 2.8 lock requests with `LIMIT 1` and at most
+  6.4 with `LIMIT 10`, retries included. A retry is still a full re-execution, but
+  it is one scan and a few lock requests. No statement failed.
+- No row was returned to two workers in any run.
+
+Limits of the measurement: CPU usage was recorded for the "After" runs of the
+second table only. There the machine was at about 900% of 1000% with 32 workers
+and more, so those rows show the limit of the machine at least as much as the
+design. The prototype handles ascending scans in one region only, and it does not
+implement the rule for sending a request without a primary a second time.
+
 ## Impacts & Risks
 
-- Each incremental skip-locked lock batch is a separate `LockKeys` round trip; a scan
-  over a heavily locked region issues more, smaller pessimistic lock RPCs than the
-  wait-based lock types. The batch size follows the parent's required rows, so a
-  `LIMIT 1` queue worker behind `k` locked rows sends about `k` sequential
-  single-key RPCs, and with `N` workers the total grows with `N²`. This is the main
-  use case, so the cost is measured by the queue benchmark and a protocol
-  extension is kept open (see Unresolved Questions).
+- A skip-locked statement sends one lock request per buffered candidate chunk and
+  region. Rows skipped before the first locked row no longer cost one request each
+  (see [Benchmark results](#benchmark-results-prototype)). The unique-index path
+  for a transaction without a primary still goes row by row.
+- A `WriteConflict` on one key retries the whole statement (Semantics 2). With
+  short hold times it is the main cost left: in the benchmark, 64 workers with a
+  hold time of 10 ms retry 1.3 times per transaction.
 - RPC-retry idempotency: a re-sent skip-locked request does not skip a key that the
   lost first attempt locked. The lock belongs to the same transaction, so the retry
   reports the key as locked (Semantics 3), and the client acts on the retry's
@@ -474,26 +588,31 @@ unsafe-for-SBR warning.
 - Alternative considered: client-side emulation with per-key NOWAIT requests.
   Rejected: N round trips, statement-level failure semantics of NOWAIT, and no way to
   distinguish "locked" from other failures reliably.
+- Alternative considered: skipping a key with a write conflict instead of retrying
+  the statement (a new per-key result for "a commit newer than `for_update_ts`").
+  Rejected. Measured on the prototype together with the lock limit, it removes the
+  retries and gains 6% at 16 workers and 11% at 32 workers (`LIMIT 1`, hold time
+  10 ms), but it loses at high load: with 64 workers it drops from 1219 to 866 rows
+  per second, and `LIMIT 10` with 32 workers drops from 8114 to 2693. The statement
+  keeps its snapshot, so every row consumed by other workers since it started shows
+  up as a conflict and has to be walked over; a retry reads a new snapshot instead.
+  It would also change Semantics 2.
+- Alternative considered: locking a larger batch and rolling back the surplus
+  without a protocol change. Rejected: the surplus locks make other workers skip
+  rows that are free.
 
 ## Unresolved Questions
 
 - Whether TiKV's in-memory pessimistic lock optimization needs a separate audit for
   skipped keys (no lock is written, so presumably not).
 - Exact minimum TiKV version constant (set when the TiKV PR lands in a release).
-- Whether the request should carry a "stop after N keys are locked" limit, so that
-  TiKV walks a larger candidate batch in one RPC instead of the client sending one
-  small batch per round trip. To be decided from the queue benchmark (lock RPCs per
-  statement against the number of workers) before the kvproto change is merged,
-  because adding it later needs a second TiKV version gate. A limit field alone is
-  not enough:
-    - The request names the primary key. A queue pop is usually the first locking
-      statement of its transaction, so the primary is not known until a key is
-      locked. TiKV would have to make the first locked key of the request the
-      primary.
-    - Keys after the limit need a result of their own ("not attempted"), distinct
-      from `LockResultSkipped`.
-    - client-go groups keys by region. To keep "the first N in candidate order", a
-      request can only cover a run of consecutive candidates in one region.
-
-  Locking a larger batch and rolling back the surplus without a protocol change is
-  not an option: the surplus locks make other workers skip rows that are free.
+- How client-go sends a request without a primary a second time (see Protocol). The
+  rule there is not prototyped. The alternative is that TiKV, before it locks
+  anything, looks for a lock of the same transaction on the keys of the request and
+  uses its primary.
+- `skip_locked` together with `is_shared_lock_upgrade` (added to the request for
+  `SELECT ... FOR SHARE` after this document was written): a skip-locked statement
+  on a row the transaction holds in shared mode. Not defined yet.
+- Whether the unique-index path of a transaction without a primary can use batches
+  as well. It needs the index key and the row key of a row to be locked together
+  or not at all, and the two keys are usually in different regions.
