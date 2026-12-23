@@ -126,6 +126,17 @@ impl LockContext {
         self.values.lock().unwrap().get(key).cloned()
     }
 
+    /// client-go `LockCtx.IterateValuesNotLocked` for a caller that keeps
+    /// what it is handed: each key this lock newly locked, at no newer
+    /// commit, with its value (`None` when the key does not exist). The keys
+    /// and values are moved out of the context, not copied.
+    pub fn take_values_not_locked(&mut self) -> impl Iterator<Item = (Vec<u8>, Option<Vec<u8>>)> {
+        std::mem::take(self.values.get_mut().unwrap())
+            .into_iter()
+            .filter(|(_, value)| !value.already_locked && value.locked_with_conflict_ts == 0)
+            .map(|(key, value)| (key, value.exists.then_some(value.value)))
+    }
+
     /// client-go `collectAggressiveLockingStats`' count over `lockCtx.Values`:
     /// the keys locked despite a newer committed version.
     pub fn locked_with_conflict_count(&self) -> usize {

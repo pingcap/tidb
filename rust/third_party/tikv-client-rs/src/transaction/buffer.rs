@@ -351,6 +351,11 @@ impl Buffer {
         })
     }
 
+    /// Whether [`Self::get_primary_key`] names one, without copying it.
+    pub(crate) fn has_primary_key(&self) -> bool {
+        self.primary_key.is_some() || self.memdb.managed_pipelined_metadata().primary_key.is_some()
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.memdb.len()
     }

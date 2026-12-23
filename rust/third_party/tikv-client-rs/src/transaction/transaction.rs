@@ -761,8 +761,28 @@ type TxnFileResourceAccounting = (
     ResourceControlRequestInfo,
 );
 
+/// What a transaction's 2PC reads of its `KVTxn`. client-go's committer
+/// points at the transaction; here they share one value, which a setter
+/// copies only while a committer still holds it.
+#[derive(Clone, Default)]
+struct CommitSettings(Arc<CommitSettingsFields>);
+
+impl std::ops::Deref for CommitSettings {
+    type Target = CommitSettingsFields;
+
+    fn deref(&self) -> &CommitSettingsFields {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for CommitSettings {
+    fn deref_mut(&mut self) -> &mut CommitSettingsFields {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
 #[derive(Clone)]
-struct CommitSettings {
+struct CommitSettingsFields {
     variables: Arc<Variables>,
     force_sync_log: bool,
     causal_consistency: bool,
@@ -790,7 +810,7 @@ struct CommitSettings {
     commit_wait_until_tso_timeout: Duration,
 }
 
-impl Default for CommitSettings {
+impl Default for CommitSettingsFields {
     fn default() -> Self {
         Self {
             variables: crate::kv::default_variables(),
@@ -820,7 +840,7 @@ impl Default for CommitSettings {
     }
 }
 
-impl CommitSettings {
+impl CommitSettingsFields {
     fn decorate_request_context(&self, context: &mut kvrpcpb::Context, timeout: Duration) {
         context.sync_log = self.force_sync_log;
         context.disk_full_opt = self.disk_full_option as i32;
@@ -4631,7 +4651,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                 }
                 .into());
             }
-            if self.buffer.get_primary_key().is_none() && pending.len() + upgrade_keys.len() > 1 {
+            if !self.buffer.has_primary_key() && pending.len() + upgrade_keys.len() > 1 {
                 return Err(crate::error::LockOnlyIfExistsNoPrimaryKeyError {
                     start_timestamp: self.timestamp.version(),
                     for_update_timestamp: context.for_update_ts,
@@ -4673,13 +4693,13 @@ impl<PdC: PdClient> Transaction<PdC> {
         }
         self.committer_initialized = true;
 
-        if context.in_share_mode && self.buffer.get_primary_key().is_none() {
+        if context.in_share_mode && !self.buffer.has_primary_key() {
             return Err(Error::StringError(
                 "pessimistic lock in share mode requires primary key to be selected".to_owned(),
             ));
         }
         if !upgrade_keys.is_empty() {
-            if self.buffer.get_primary_key().is_none() && pending.is_empty() {
+            if !self.buffer.has_primary_key() && pending.is_empty() {
                 return Err(Error::StringError(
                     "pessimistic lock in share mode requires primary key to be selected".to_owned(),
                 ));
@@ -4720,13 +4740,13 @@ impl<PdC: PdClient> Transaction<PdC> {
             ..Default::default()
         });
         if self.aggressive_locking.is_some() && pending.len() == 1 {
-            let key = pending[0].clone();
-            let assigned_primary = if self.buffer.get_primary_key().is_none() {
+            let key = &pending[0];
+            let assigned_primary = if !self.buffer.has_primary_key() {
                 let primary = self
                     .aggressive_locking
                     .as_ref()
                     .and_then(|aggressive| aggressive.last_primary_key.as_ref())
-                    .filter(|previous| *previous == &key)
+                    .filter(|previous| *previous == key)
                     .cloned()
                     .unwrap_or_else(|| key.clone());
                 self.buffer.primary_key_or(&primary);
@@ -4743,7 +4763,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             if let Some(entry) = self
                 .aggressive_locking
                 .as_ref()
-                .and_then(|aggressive| aggressive.previous.get(&key))
+                .and_then(|aggressive| aggressive.previous.get(key))
             {
                 if context.for_update_ts < entry.value.locked_with_conflict_ts {
                     return Err(Error::StringError(format!(
@@ -4764,7 +4784,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                 });
                 let can_try_skip = !aggressive.assigned_primary_key
                     || aggressive.last_primary_key == aggressive.primary_key;
-                let reused = aggressive.previous.remove(&key);
+                let reused = aggressive.previous.remove(key);
                 (previous_lock_is_fresh, can_try_skip, reused)
             };
             if let Some(mut entry) = reused {
@@ -4784,7 +4804,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                         .as_mut()
                         .expect("aggressive locking checked above")
                         .current
-                        .insert(key, entry);
+                        .insert(key.clone(), entry);
                     // client-go: every key was filtered, so no RPC is sent.
                     crate::metrics::add_shortcut_counter("AggressiveLockedKeysDerived", 1.0);
                     crate::metrics::add_shortcut_counter("AggressiveLockedKeysNew", 0.0);
@@ -4827,10 +4847,13 @@ impl<PdC: PdClient> Transaction<PdC> {
             // client-go `filterAggressiveLockedKeys` kept every key.
             crate::metrics::add_shortcut_counter("AggressiveLockedKeysDerived", 0.0);
             crate::metrics::add_shortcut_counter("AggressiveLockedKeysNew", pending.len() as f64);
-            pending.clone()
+            // The keys themselves are read back only to count the ones a
+            // `LockOnlyIfExists` lock skipped.
+            let named = if context.lock_only_if_exists { pending.clone() } else { Vec::new() };
+            (pending.len(), named)
         });
         self.pessimistic_lock_with_context_options_blocking(pending, lock_type, wake_up_mode, context)?;
-        if let Some(keys) = aggressive_keys {
+        if let Some((lock_keys, keys)) = aggressive_keys {
             // client-go `lockKeys`: a `LockOnlyIfExists` key whose value does
             // not exist was not locked.
             let skipped_lock_keys = if context.lock_only_if_exists {
@@ -4845,7 +4868,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             } else {
                 0
             };
-            Self::collect_aggressive_locking_stats(context, keys.len(), skipped_lock_keys, 0, wake_up_mode);
+            Self::collect_aggressive_locking_stats(context, lock_keys, skipped_lock_keys, 0, wake_up_mode);
         }
         if self.is_pipelined() {
             crate::go::block_on(Box::pin(self.maybe_flush_pipelined(false)))?;
@@ -13191,11 +13214,11 @@ mod tests {
 
         let lag_rpc = Arc::new(MockPdClient::default());
         lag_rpc.set_timestamp(Timestamp::from_version(1));
-        let mut settings = CommitSettings {
+        let mut settings = CommitSettings(Arc::new(super::CommitSettingsFields {
             commit_wait_until_tso: 2,
             commit_wait_until_tso_timeout: Duration::ZERO,
             ..Default::default()
-        };
+        }));
         let committer = source_test_committer(
             lag_rpc,
             Some(Key::from(b"key".to_vec())),
@@ -13858,10 +13881,10 @@ mod tests {
                     Some(Key::from(b"k".to_vec())),
                     vec![source_test_mutation("k", kvrpcpb::Op::Put)],
                     options,
-                    CommitSettings {
+                    CommitSettings(Arc::new(super::CommitSettingsFields {
                         variables: Arc::clone(&variables),
                         ..Default::default()
-                    },
+                    })),
                 )
                 .with_pessimistic_lock_keys(BTreeSet::from([b"k".to_vec()]));
                 committer
@@ -13959,10 +13982,10 @@ mod tests {
             Some(Key::from(b"k".to_vec())),
             vec![source_test_mutation("k", kvrpcpb::Op::Put)],
             TransactionOptions::new_optimistic(),
-            CommitSettings {
+            CommitSettings(Arc::new(super::CommitSettingsFields {
                 variables: Arc::new(variables),
                 ..Default::default()
-            },
+            })),
         );
         let operation = crate::async_util::Cancellation::default();
         let scoped = crate::async_util::with_background_rpc_context(operation.clone(), async {
@@ -15301,10 +15324,10 @@ mod tests {
                 ))
             },
         )));
-        let mut settings = CommitSettings {
+        let mut settings = CommitSettings(Arc::new(super::CommitSettingsFields {
             prewrite_lock_policy: PrewriteEncounterLockPolicy::NoResolve,
             ..Default::default()
-        };
+        }));
         let mut committer = source_test_committer(
             rpc,
             Some(Key::from(b"key".to_vec())),
