@@ -1078,18 +1078,24 @@ impl<'sql> Parser<'sql> {
     /// owned integer-overflow boundary without inventing a narrower AST.
     fn parse_limit_option(&mut self) -> PResult<Expr> {
         let start = self.peek().offset;
+        let end = self.peek().end_offset;
         let expr = self.parse_expr(prec::NONE)?;
+        // Go parseLimitOption reports the invalid token itself, even
+        // when a comma or OFFSET follows the out-of-range literal.
+        let overflow = || crate::ParseError {
+            near_offset: start,
+            offset: end,
+            ..self.err_here("LIMIT value out of range")
+        };
         match &expr {
             Expr::Int(digits) => {
-                digits
-                    .parse::<u64>()
-                    .map_err(|_| self.err_here("LIMIT value out of range"))?;
+                digits.parse::<u64>().map_err(|_| overflow())?;
             }
             // The lexer classifies an integer that overflows u64 as a
             // decimal literal, mirroring Go's scanner's `toDecimal` fallback.
             // LIMIT accepts only an unsigned integer literal at this grammar
             // boundary, so reject that overflow token before it can restore.
-            Expr::Decimal(_) => return Err(self.err_here("LIMIT value out of range")),
+            Expr::Decimal(_) => return Err(overflow()),
             // `LIMIT -1`: go's grammar takes a positive integer here, so the
             // minus is a syntax error at this boundary, not a later planner
             // refusal. Go's `near` excerpt points AT the `-1` token, so the

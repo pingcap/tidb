@@ -234,6 +234,23 @@ fn clauses() {
     );
 }
 
+#[test]
+fn aggregate_arity_error_points_to_the_first_comma() {
+    for sql in [
+        "select count(c,d) from t",
+        "select count(all c,d,e) from t",
+        "select sum(a, b) over () from t",
+    ] {
+        let comma = sql.find(',').unwrap();
+        let error = parse(sql).unwrap_err();
+        assert_eq!(
+            error.compatibility_message(sql),
+            format!("line 1 column {} near \"{}\" ", comma + 1, &sql[comma..]),
+        );
+    }
+    assert!(parse("select count(distinct a,b) from t").is_ok());
+}
+
 /// Direct vectors from Go's `pkg/parser/parser_test.go` LIMIT boundary cases:
 /// the maximum unsigned 64-bit literal is valid, while the next value is a
 /// parse error in every LIMIT/OFFSET position.
@@ -244,12 +261,19 @@ fn limit_uint64_boundary_matches_go() {
         "SELECT * FROM `t` LIMIT 18446744073709551615"
     );
     for sql in [
+        "select * from select_limit limit 18446744073709551616 offset 3",
         "select * from t limit 18446744073709551616 offset 3",
         "select * from t limit 10 offset 18446744073709551616",
         "select * from t limit 18446744073709551616, 10",
         "select * from t limit 10, 18446744073709551616",
     ] {
-        assert!(parse(sql).is_err(), "{sql}");
+        let literal = "18446744073709551616";
+        let start = sql.find(literal).unwrap();
+        let error = parse(sql).unwrap_err();
+        assert_eq!(
+            error.compatibility_message(sql),
+            format!("line 1 column {} near \"{}\" ", start + literal.len(), &sql[start..]),
+        );
     }
 }
 
