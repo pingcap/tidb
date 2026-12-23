@@ -1246,11 +1246,11 @@ fn retrieval_error(error: DriverError) -> crate::ExecError {
 /// Go's executors take the plan's `*IndexInfo`; a plan here names its index
 /// by id, so a session's hypothetical index (which only a plain EXPLAIN
 /// builds) joins the table it indexes for the build.
-fn table_with_plan_index(
-    mut table: Arc<crate::TableCommon>,
+fn table_with_plan_index<'a>(
+    mut table: std::borrow::Cow<'a, Arc<crate::TableCommon>>,
     index_id: Option<i64>,
     ctx: &crate::StmtContext,
-) -> Result<Arc<crate::TableCommon>, DriverError> {
+) -> Result<std::borrow::Cow<'a, Arc<crate::TableCommon>>, DriverError> {
     let Some(index_id) = index_id else {
         return Ok(table);
     };
@@ -1262,7 +1262,7 @@ fn table_with_plan_index(
     };
     let index = tidb_table::table_from_meta::kv_index(&tidb_model::GoShared::new(hypo.clone()), table.deletable_columns())
         .map_err(DriverError::unsupported)?;
-    Arc::make_mut(&mut table).add_index(index, false);
+    Arc::make_mut(table.to_mut()).add_index(index, false);
     Ok(table)
 }
 
@@ -2288,10 +2288,10 @@ fn index_join_probe_key_domains(
     let table_id = join.inner_access_table_id.ok_or_else(|| {
         DriverError::unsupported("a physical index join has no retained inner table ID")
     })?;
-    let table = catalog.physical_kv_table_by_id(table_id).ok_or_else(|| {
+    let table = catalog.physical_kv_table_ref_by_id(table_id).ok_or_else(|| {
         DriverError::unsupported("a physical index-join table ID is absent from the catalog")
     })?;
-    let table = table_with_plan_index(table, join.inner_access_index_id, ctx)?;
+    let table = table_with_plan_index(table, join.inner_access_index_id, ctx)?.into_owned();
     let object_types = if let Some(index_id) = join.inner_access_index_id {
         let index = table
             .plan_indexes()
@@ -4979,7 +4979,7 @@ pub(super) fn point_plan_prefetch_keys(
                 return Ok((idx_keys, row_keys));
             };
             let table = catalog
-                .physical_kv_table_by_id(physical_id)
+                .physical_kv_table_ref_by_id(physical_id)
                 .ok_or_else(|| DriverError::unsupported("physical point-get table ID is absent"))?;
             let table = table_with_plan_index(table, point.index_id, ctx)?;
             if let Some(index_id) = point.index_id {
@@ -4997,7 +4997,7 @@ pub(super) fn point_plan_prefetch_keys(
         }
         PhysicalPlan::BatchPointGet(batch) => {
             let table = catalog
-                .physical_kv_table_by_id(batch.table_id)
+                .physical_kv_table_ref_by_id(batch.table_id)
                 .ok_or_else(|| DriverError::unsupported("physical batch-point table ID is absent"))?;
             let table = table_with_plan_index(table, batch.index_id, ctx)?;
             if let Some(index_id) = batch.index_id {
@@ -5037,9 +5037,9 @@ fn build_point_get(
         )));
     };
     let table = catalog
-        .physical_kv_table_by_id(physical_id)
+        .physical_kv_table_ref_by_id(physical_id)
         .ok_or_else(|| DriverError::unsupported("physical point-get table ID is absent"))?;
-    let table = table_with_plan_index(table, point.index_id, ctx)?;
+    let table = table_with_plan_index(table, point.index_id, ctx)?.into_owned();
     let snapshot_stats =
         configure_point_snapshot_read(ctx, plan.point_avg_row_size(true), snapshot_stats);
     if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertPointReplicaOption") {
@@ -5131,9 +5131,9 @@ fn build_batch_point_get(
     snapshot_stats: Option<Arc<tikv_client::SnapshotRuntimeStats>>,
 ) -> Result<Box<dyn Executor>, DriverError> {
     let table = catalog
-        .physical_kv_table_by_id(batch.table_id)
+        .physical_kv_table_ref_by_id(batch.table_id)
         .ok_or_else(|| DriverError::unsupported("physical batch-point table ID is absent"))?;
-    let table = table_with_plan_index(table, batch.index_id, ctx)?;
+    let table = table_with_plan_index(table, batch.index_id, ctx)?.into_owned();
     if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertBatchPointReplicaOption") {
         let assert_scope = val.string();
         if ctx.replica_read().is_closest_read() && assert_scope != ctx.read_replica_scope() {
@@ -8403,7 +8403,7 @@ fn build_kept_point_get(
     ctx: &crate::StmtContext,
     read: &crate::StmtContext,
 ) -> Result<(Box<dyn Executor>, Option<Arc<PointGetMemo>>), DriverError> {
-    let memo = match catalog.physical_kv_table_by_id(point.table_id) {
+    let memo = match catalog.physical_kv_table_ref_by_id(point.table_id) {
         Some(table) if table.read_meta().get_partition_info().is_none() => {
             let table = table_with_plan_index(table, point.index_id, read)?;
             Some((point_get_memo(&point.exec_memo, &*plan_schema(plan)?, &table)?, table))
@@ -8414,7 +8414,7 @@ fn build_kept_point_get(
         return Ok((build(plan, catalog, ctx)?, None));
     };
     if let Some(mut kept) = memo.take_executor() {
-        if recreate_point_get(kept.as_mut(), plan, point, table, read)? {
+        if recreate_point_get(kept.as_mut(), plan, point, &table, read)? {
             #[cfg(any(test, feature = "test-util"))]
             POINT_GET_EXECUTORS_RECREATED.with(|count| count.set(count.get() + 1));
             return Ok((kept, Some(memo)));
@@ -8437,7 +8437,7 @@ fn recreate_point_get(
     kept: &mut dyn Executor,
     plan: &PhysicalPlan,
     point: &PointGetPlan,
-    table: Arc<crate::TableCommon>,
+    table: &Arc<crate::TableCommon>,
     ctx: &crate::StmtContext,
 ) -> Result<bool, DriverError> {
     let source = ctx.executor_runtime_stats_source().cloned();
@@ -8451,7 +8451,7 @@ fn recreate_point_get(
     }
     let (handle, idx) = match point.index_id {
         Some(index_id) => {
-            let mut values = unique_index_point_values(&table, index_id, &point.ranges, ctx, false, false, false)?;
+            let mut values = unique_index_point_values(table, index_id, &point.ranges, ctx, false, false, false)?;
             if values.len() != 1 {
                 return Err(DriverError::unsupported(
                     "a physical unique-index PointGet does not retain exactly one key",
@@ -8460,7 +8460,7 @@ fn recreate_point_get(
             (None, values.pop().map(|values| (index_id, values)))
         }
         None => {
-            let mut handles = point_handles(&table, &point.ranges, ctx)?;
+            let mut handles = point_handles(table, &point.ranges, ctx)?;
             if handles.len() != 1 {
                 return Err(DriverError::unsupported(
                     "a physical PointGet does not retain exactly one key",
@@ -8481,10 +8481,10 @@ fn recreate_point_get(
         registration: point_snapshot_registration(ctx, snapshot_stats.as_ref()),
         point: Some(crate::point_get::PointGetInit {
             alloc_pool: ctx.chunk_allocator(),
-            store: point_store(&table, ctx),
+            store: point_store(table, ctx),
             consistency_report: (point.index_id.is_some() && !ctx.weak_consistency())
                 .then(|| crate::admin_check::ReportContext::of(ctx)),
-            table,
+            table: Arc::as_ptr(table),
             handle,
             idx,
             lock: point_lock(point.lock, point.select_lock, ctx),

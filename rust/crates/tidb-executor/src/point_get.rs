@@ -164,9 +164,10 @@ pub(crate) struct KillerCheckRecreate {
 /// Go `PointGetExecutor.Init(p)` plus `InitSnapshotWithSessCtx`: what the
 /// rebound plan and the statement give the kept reader.
 pub(crate) struct PointGetInit {
-    /// The table the plan reads, as the statement's catalog has it; a
-    /// reader kept over another one is not reused.
-    pub(crate) table: std::sync::Arc<TableCommon>,
+    /// Which table the plan reads, as the statement's catalog has it: only
+    /// compared with the table the kept reader holds; a reader kept over
+    /// another one is not reused.
+    pub(crate) table: *const TableCommon,
     pub(crate) alloc_pool: Option<std::sync::Arc<dyn tidb_chunk::alloc::Allocator>>,
     pub(crate) store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
     pub(crate) handle: Option<TableHandle>,
@@ -565,7 +566,7 @@ impl Executor for PointGetExecutor {
             (None, None) => self.handle.is_some() && handle.is_some(),
             _ => false,
         };
-        if !same_key_kind || !std::sync::Arc::ptr_eq(&self.table, &table) || self.partition_names.is_some() {
+        if !same_key_kind || !std::ptr::eq(std::sync::Arc::as_ptr(&self.table), table) || self.partition_names.is_some() {
             return false;
         }
         self.meta.set_alloc_pool(alloc_pool);

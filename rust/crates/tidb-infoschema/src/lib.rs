@@ -2722,12 +2722,20 @@ impl SessionExtendedInfoSchema {
     /// either. Only the partitioned branch pays `Arc::make_mut`'s clone,
     /// since restricting reads to one partition needs an independent copy.
     pub fn physical_kv_table_by_id(&self, physical_id: i64) -> Option<Arc<crate::TableCommon>> {
+        self.physical_kv_table_ref_by_id(physical_id).map(std::borrow::Cow::into_owned)
+    }
+
+    /// [`Self::physical_kv_table_by_id`] without a handle of its own where
+    /// the catalog has the table as it is read: every session holds the same
+    /// table, so taking and dropping a handle writes a line all of them share.
+    pub fn physical_kv_table_ref_by_id(&self, physical_id: i64) -> Option<std::borrow::Cow<'_, Arc<crate::TableCommon>>> {
         let (_, table) = self.table_by_id(physical_id)?;
-        let mut physical = Arc::clone(table);
-        if table.table_id() != physical_id {
-            Arc::make_mut(&mut physical).restrict_read_to_partitions(&[physical_id]);
+        if table.table_id() == physical_id {
+            return Some(std::borrow::Cow::Borrowed(table));
         }
-        Some(physical)
+        let mut physical = Arc::clone(table);
+        Arc::make_mut(&mut physical).restrict_read_to_partitions(&[physical_id]);
+        Some(std::borrow::Cow::Owned(physical))
     }
 
     /// Resolves a logical or partition table ID to its owning database name.
