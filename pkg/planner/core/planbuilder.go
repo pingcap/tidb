@@ -368,10 +368,6 @@ type PlanBuilder struct {
 	// disableSubQueryPreprocessing indicates whether to pre-process uncorrelated sub-queries in rewriting stage.
 	disableSubQueryPreprocessing bool
 
-	// definerViewPriv is non-nil while the body of a SQL SECURITY DEFINER view is
-	// being built, and carries the identity its subqueries must be verified against.
-	definerViewPriv *definerViewPrivCheck
-
 	// noDecorrelate indicates whether decorrelation should be disabled for correlated aggregates in subqueries
 	noDecorrelate bool
 
@@ -487,13 +483,6 @@ func (b *PlanBuilder) GetVisitInfo() []visitInfo {
 	return b.visitInfo
 }
 
-// definerViewPrivCheck describes how the body of a SQL SECURITY DEFINER view is
-// verified: with the definer's privileges, raising viewErr when they are missing.
-type definerViewPrivCheck struct {
-	definer *auth.UserIdentity
-	viewErr error
-}
-
 // checkSubQueryPrivilege checks the privileges collected since mark before a
 // non-correlated subquery is pre-evaluated during plan building. The
 // statement-level CheckPrivilege runs only after the whole plan is built, so
@@ -506,19 +495,6 @@ type definerViewPrivCheck struct {
 func (b *PlanBuilder) checkSubQueryPrivilege(ctx context.Context, mark int) error {
 	pm := privilege.GetPrivilegeManager(b.ctx)
 	if pm == nil {
-		return nil
-	}
-	if dv := b.definerViewPriv; dv != nil {
-		// A DEFINER view runs with its definer's privileges, and its body is
-		// verified against that identity once built. Apply the same predicate
-		// here so a body that would be rejected cannot observe the subquery
-		// first. The delta is a subset of what that later check covers, so this
-		// cannot deny anything the later check would accept.
-		for _, v := range b.visitInfo[mark:] {
-			if !pm.RequestVerificationWithUser(ctx, v.db, v.table, v.column, v.privilege, dv.definer) {
-				return dv.viewErr
-			}
-		}
 		return nil
 	}
 	vs := make([]visitInfo, 0, len(b.visitInfo)-mark)
