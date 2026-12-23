@@ -133,7 +133,7 @@ fn new_extraction_worker(controller: Option<Arc<AdaptiveLimitController>>, batch
         client: Arc::new(NoClient),
         table_plans: Vec::new(),
         table_plan_ids: Arc::default(),
-        table_info: tidb_model::TableInfo::default(),
+        table_info: tidb_model::GoShared::new(tidb_model::TableInfo::default()),
         primary_key_index: None,
         codec_table_info: tidb_tablecodec::TableInfo::default(),
         handle_cols: vec![handle_column()],
@@ -150,7 +150,7 @@ fn new_extraction_worker(controller: Option<Arc<AdaptiveLimitController>>, batch
         mem_tracker: tidb_memory::Tracker::new(-1, -1),
         table_reader_meta: int_meta(),
         stats: None,
-        index: tidb_model::IndexInfo::default(),
+        index: tidb_model::GoShared::new(tidb_model::IndexInfo::default()),
         check_index_value: None,
     });
     IndexWorker {

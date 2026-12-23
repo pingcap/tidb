@@ -2545,7 +2545,7 @@ impl DataReaderBuilder {
             .map(|(off, key)| (*off, key.id))
             .collect();
         key_col_ids.sort_unstable();
-        let table_info = table.read_meta().clone();
+        let table_info = table.read_meta();
         let global_index = usage_index_id.is_some_and(|index_id| {
             table_info.indices.iter_deref().any(|index| index.read().id == index_id && index.read().global)
         });
@@ -2797,7 +2797,7 @@ impl DataReaderBuilder {
                 if let Some(table) = &self.partitioned {
                     // Go `buildPartitionedTableReaderKVRangesForIndexJoin`
                     // over the condition-pruned partitions.
-                    let table_info = table.read_meta().clone();
+                    let table_info = table.read_meta();
                     let used = crate::index_reader::get_partition_ids_after_pruning(
                         &self.is,
                         &table_info,
@@ -2882,7 +2882,7 @@ impl DataReaderBuilder {
         plan_part_info: Option<&tidb_planner_core_operator_physicalop::PhysPlanPartInfo>,
         probes: &tidb_executor_join::index_lookup::IndexJoinProbes,
     ) -> Result<(Vec<i64>, bool, Vec<Option<i64>>), crate::ExecError> {
-        let table_info = table.read_meta().clone();
+        let table_info = table.read_meta();
         let cond_prune_result =
             crate::index_reader::get_partition_ids_after_pruning(&self.is, &table_info, plan_part_info, &self.ctx)?;
         if probes.keys.is_empty() {
@@ -5538,7 +5538,7 @@ fn build_index_merge_reader(
     let client = crate::statement_store(ctx)
         .client()
         .ok_or_else(|| DriverError::unsupported("the store has no coprocessor client"))?;
-    let table_info = table.read_meta().clone();
+    let table_info = table.read_meta();
     // Go `v.HandleCols`.
     let handle_cols = reader
         .handle_cols
@@ -5650,7 +5650,7 @@ fn build_index_merge_reader(
     }
     // Go `buildFinalTableReader`.
     if let PhysicalPlan::TableScan(ts) = table_scan {
-        let table_info = table.read_meta().clone();
+        let table_info = table.read_meta();
         let keep_order = if reader.keep_order {
             // Go `v.HandleCols`, resolved over the reader's schema.
             let handle_cols = reader
@@ -7180,7 +7180,7 @@ fn build_with_state(
 /// needs it.
 fn build_mem_table_reader(
     mem_buf_snap: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>,
-    table: tidb_model::TableInfo,
+    table: tidb_model::GoShared<tidb_model::TableInfo>,
     conditions: Vec<tidb_expr::expression::Expression>,
     schema: &Schema,
     ctx: &crate::StmtContext,
@@ -7201,7 +7201,7 @@ fn build_mem_table_reader(
         } else {
             return Err(crate::ExecError::internal("unexpected union scan children"));
         };
-        let decoder = crate::mem_reader::MemTableDecoder::new(&table, columns, ctx.session_zone());
+        let decoder = crate::mem_reader::MemTableDecoder::new(&table.read(), columns, ctx.session_zone());
         let kv_ranges = kv_ranges
             .iter()
             .map(|range| (range.start_key.clone(), range.end_key.clone()))
@@ -7309,7 +7309,8 @@ fn build_mem_index_merge_reader(
     keep_order: bool,
 ) -> Result<crate::union_scan::BuildAddedRows, DriverError> {
     let conditions = resolve_expressions(&conditions, schema)?;
-    let table_info = table.read_meta().clone();
+    let table_meta = table.meta();
+    let table_info = table.read_meta();
     let columns = merge
         .table_plan
         .as_deref()
@@ -7383,7 +7384,7 @@ fn build_mem_index_merge_reader(
                     false,
                 ))),
                 None => crate::mem_reader::MemReader::Table(Box::new(crate::mem_reader::MemTableReader::new(
-                    crate::mem_reader::MemTableDecoder::new(&table_info, &columns, ctx.session_zone()),
+                    crate::mem_reader::MemTableDecoder::new(&table_meta.read(), &columns, ctx.session_zone()),
                     Vec::new(),
                     conditions.clone(),
                     ctx.clone(),
@@ -7424,7 +7425,7 @@ fn build_mem_index_merge_reader(
             tidb_distsql::table_handles_to_kv_ranges(if partition_mode { 0 } else { physical_table_id }, &handles);
         // Go's memTableReader here keeps no order; the merge sorts.
         let mut mem_tbl_reader = crate::mem_reader::MemTableReader::new(
-            crate::mem_reader::MemTableDecoder::new(&table_info, &columns, ctx.session_zone()),
+            crate::mem_reader::MemTableDecoder::new(&table_meta.read(), &columns, ctx.session_zone()),
             tbl_kv_ranges.into_iter().map(|range| (range.start_key, range.end_key)).collect(),
             conditions.clone(),
             ctx.clone(),
@@ -7443,7 +7444,7 @@ fn build_mem_index_merge_reader(
 /// reads, over its `kvRanges`, each decoded to its `outputColumns`.
 fn build_mem_index_reader(
     mem_buf_snap: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>,
-    table: tidb_model::TableInfo,
+    table: &tidb_model::TableInfo,
     index_id: i64,
     conditions: Vec<tidb_expr::expression::Expression>,
     schema: &Schema,
@@ -7457,7 +7458,7 @@ fn build_mem_index_reader(
         .find(|index| index.read().id == index_id)
         .map(|index| index.read().clone())
         .ok_or_else(|| DriverError::unsupported("a union scan's index is absent from its table"))?;
-    let meta = crate::mem_reader::IndexDecodeMeta::new(&table, &index, tidb_datatype::new_collation_enabled());
+    let meta = crate::mem_reader::IndexDecodeMeta::new(table, &index, tidb_datatype::new_collation_enabled());
     // Go `us.physTblIDIdx`: the last `_tidb_tid` column.
     let phys_tbl_id_idx =
         schema.columns.iter().rposition(|column| column.id == tidb_model::column::EXTRA_PHYS_TBL_ID);
@@ -7496,7 +7497,7 @@ fn build_mem_index_reader(
 /// its `columns`.
 fn build_mem_index_lookup_reader(
     mem_buf_snap: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>,
-    table: tidb_model::TableInfo,
+    table: tidb_model::GoShared<tidb_model::TableInfo>,
     index_id: i64,
     conditions: Vec<tidb_expr::expression::Expression>,
     schema: &Schema,
@@ -7505,12 +7506,13 @@ fn build_mem_index_lookup_reader(
 ) -> Result<crate::union_scan::BuildAddedRows, DriverError> {
     let conditions = resolve_expressions(&conditions, schema)?;
     let index = table
+        .read()
         .indices
         .iter_deref()
         .find(|index| index.read().id == index_id)
         .map(|index| index.read().clone())
         .ok_or_else(|| DriverError::unsupported("a union scan's index is absent from its table"))?;
-    let meta = crate::mem_reader::IndexDecodeMeta::new(&table, &index, tidb_datatype::new_collation_enabled());
+    let meta = crate::mem_reader::IndexDecodeMeta::new(&table.read(), &index, tidb_datatype::new_collation_enabled());
     let ctx = ctx.clone();
     Ok(Box::new(move |child: &mut dyn Executor, compare: &crate::union_scan::CompareExec| {
         let internal = |error: crate::mem_reader::MemReaderError| crate::ExecError::internal(format!("{error:?}"));
@@ -7570,7 +7572,7 @@ fn build_mem_index_lookup_reader(
         }
         // Go reverses the ranges for a descending read; `MemTableReader::new`
         // does that.
-        let decoder = crate::mem_reader::MemTableDecoder::new(&table, columns, ctx.session_zone());
+        let decoder = crate::mem_reader::MemTableDecoder::new(&table.read(), columns, ctx.session_zone());
         let mut mem_reader = crate::mem_reader::MemTableReader::new(
             decoder,
             tbl_kv_ranges,
@@ -8006,7 +8008,7 @@ fn build_union_scan_from_reader(
         )?,
         PhysicalPlan::IndexLookUpReader(_) => build_mem_index_lookup_reader(
             Arc::clone(&mem_snapshot),
-            table.read_meta().clone(),
+            table.meta(),
             reader.index_id.ok_or_else(|| DriverError::unsupported("an index lookup's union scan has no index"))?,
             union_scan_conditions,
             &schema,
@@ -8015,7 +8017,7 @@ fn build_union_scan_from_reader(
         )?,
         PhysicalPlan::IndexReader(_) => build_mem_index_reader(
             Arc::clone(&mem_snapshot),
-            table.read_meta().clone(),
+            &table.read_meta(),
             reader.index_id.ok_or_else(|| DriverError::unsupported("an index reader's union scan has no index"))?,
             union_scan_conditions,
             &schema,
@@ -8024,7 +8026,7 @@ fn build_union_scan_from_reader(
         )?,
         _ => build_mem_table_reader(
             Arc::clone(&mem_snapshot),
-            table.read_meta().clone(),
+            table.meta(),
             union_scan_conditions,
             &schema,
             ctx,
