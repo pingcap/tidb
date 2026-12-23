@@ -268,6 +268,16 @@ func TestExplainExploreStaleBinding(t *testing.T) {
 	for _, plan := range plans {
 		require.Equal(t, "generated", plan.Source, "only newly generated plans should remain")
 	}
+
+	tk.MustExec("drop table t")
+	plans, err = handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), digest, false)
+	require.NoError(t, err)
+	require.Empty(t, plans)
+	// A missing table in the caller's SQL must still fail.
+	_, err = handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), "select * from t where a=1", false)
+	var sqlErr *errors.Error
+	require.ErrorAs(t, err, &sqlErr)
+	require.EqualValues(t, mysql.ErrNoSuchTable, sqlErr.Code())
 }
 
 type exploreCountingSessionPool struct {
@@ -310,6 +320,48 @@ func TestExplainExploreWildcardMetadata(t *testing.T) {
 			// One metadata read and one template check; a stats lookup would acquire another session.
 			require.Equal(t, 2, pool.gets)
 		}
+	}
+}
+
+func TestExplainExploreWildcardPrivileges(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table c (a int)")
+	tk.MustExec("create global binding using select * from *.t")
+	digest := tk.MustQuery("show global bindings").Rows()[0][9].(string)
+	handle := bindinfo.NewBindingHandle(&mockSessionPool{tk.Session()})
+	tk.MustExec("create user 'reader'@'%'")
+	reader := testkit.NewTestKit(t, store)
+	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "reader", Hostname: "%"}, nil, nil, nil))
+
+	for _, tc := range []struct {
+		name   string
+		sql    string
+		denied bool
+	}{
+		{"existing table", "select * from *.t, test.c", true},
+		{"missing table", "select * from *.t, test.missing", true},
+		{"CTE shadows table", "with c as (select * from *.t) select * from C", false},
+		{"earlier CTE", "with c as (select * from *.t), d as (select * from c) select * from d", false},
+		{"qualified table", "with c as (select * from *.t) select * from test.c", true},
+		{"nonrecursive definition", "with c as (select * from *.t, c) select * from c", true},
+		{"recursive definition", "with recursive c as (select * from *.t union all select * from c) select * from c", false},
+		{"inner scope", "select * from (with c as (select * from *.t) select * from c) d, c", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tk.MustExec("update mysql.bind_info set bind_sql = ?, default_db = 'test' where sql_digest = ?", tc.sql, digest)
+			plans, err := handle.ExplorePlansForSQL(reader.Session().GetPlanCtx(), digest, false)
+			if tc.denied {
+				require.True(t, errors.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "got %v", err)
+				require.Empty(t, plans)
+				// Authorized callers can still inspect metadata for stale templates.
+				plans, err = handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), digest, false)
+			}
+			require.NoError(t, err)
+			require.Len(t, plans, 1)
+			require.Equal(t, tc.sql, plans[0].BindSQL)
+		})
 	}
 }
 

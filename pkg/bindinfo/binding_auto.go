@@ -152,24 +152,22 @@ func (ba *bindingAuto) checkSQLPrivileges(stmtSCtx base.PlanContext, db string, 
 	})
 }
 
-// checkBindingTemplatePrivileges follows SHOW BINDINGS visibility rules. A wildcard
-// template has no concrete plan; only its existing, concrete table references need SELECT.
+// A wildcard template has no concrete plan. Check SELECT on every concrete table
+// without consulting the schema, so access denial cannot reveal table existence.
 func checkBindingTemplatePrivileges(sctx sessionctx.Context, stmt ast.StmtNode) error {
 	pm := privilege.GetPrivilegeManager(sctx)
 	if pm == nil {
 		return nil
 	}
 	vars := sctx.GetSessionVars()
-	is := sctx.GetLatestInfoSchema()
-	for _, table := range CollectTableNames(stmt) {
-		if table.Schema.L == "*" {
-			continue
-		}
+	var collector templateTableCollector
+	ast.Walk(stmt, &collector)
+	for _, table := range collector.tables {
 		db := table.Schema
 		if db.L == "" {
 			db = ast.NewCIStr(vars.CurrentDB)
 		}
-		if !is.TableExists(db, table.Name) || pm.RequestVerification(vars.ActiveRoles, db.L, table.Name.L, "", mysql.SelectPriv) {
+		if pm.RequestVerification(vars.ActiveRoles, db.L, table.Name.L, "", mysql.SelectPriv) {
 			continue
 		}
 		if user := vars.User; user != nil {
@@ -178,6 +176,47 @@ func checkBindingTemplatePrivileges(sctx sessionctx.Context, stmt ast.StmtNode) 
 		return plannererrors.ErrPrivilegeCheckFail.GenWithStackByArgs(mysql.SelectPriv.String())
 	}
 	return nil
+}
+
+// templateTableCollector excludes wildcard schemas and unqualified references
+// to visible CTEs without changing table collection for binding matching.
+type templateTableCollector struct {
+	tables       []*ast.TableName
+	ctes         []string
+	scopeOffsets []int
+}
+
+func (c *templateTableCollector) Enter(n ast.Node) bool {
+	switch node := n.(type) {
+	case *ast.SelectStmt, *ast.SetOprStmt, *ast.SetOprSelectList:
+		c.scopeOffsets = append(c.scopeOffsets, len(c.ctes))
+	case *ast.CommonTableExpression:
+		// Only recursive CTEs are visible inside their own definition.
+		if node.IsRecursive {
+			c.ctes = append(c.ctes, node.Name.L)
+		}
+	case *ast.TableName:
+		if node.Schema.L == "*" || (node.Schema.L == "" && slices.Contains(c.ctes, node.Name.L)) {
+			return true
+		}
+		c.tables = append(c.tables, node)
+		return true
+	}
+	return false
+}
+
+func (c *templateTableCollector) Leave(n ast.Node) bool {
+	switch node := n.(type) {
+	case *ast.CommonTableExpression:
+		if !node.IsRecursive {
+			c.ctes = append(c.ctes, node.Name.L)
+		}
+	case *ast.SelectStmt, *ast.SetOprStmt, *ast.SetOprSelectList:
+		last := len(c.scopeOffsets) - 1
+		c.ctes = c.ctes[:c.scopeOffsets[last]]
+		c.scopeOffsets = c.scopeOffsets[:last]
+	}
+	return true
 }
 
 // runToGetExecInfo runs these plans to get their execution info.
@@ -283,11 +322,13 @@ func (ba *bindingAuto) getBindingPlanInfo(stmtSCtx base.PlanContext, currentDB, 
 			}
 			return nil
 		}); err != nil {
-			// An index can be dropped while its binding remains stored. Only skip this
-			// known stale-binding error; authorization and unexpected errors remain fatal.
-			if errors.ErrorEqual(err, plannererrors.ErrKeyDoesNotExist) {
-				bindingLogger().Warn("skipping historical binding that references a missing index")
-				continue
+			// The schema and planner layers report missing tables with different error classes.
+			if cause, ok := errors.Cause(err).(*errors.Error); ok {
+				switch cause.Code() {
+				case mysql.ErrKeyDoesNotExist, mysql.ErrNoSuchTable, mysql.ErrBadTable:
+					bindingLogger().Warn("skipping historical binding that references a missing table or index")
+					continue
+				}
 			}
 			return nil, err
 		}
