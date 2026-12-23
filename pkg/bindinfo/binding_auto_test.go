@@ -190,6 +190,7 @@ func TestCheckBindingPrivileges(t *testing.T) {
 func TestExplainExploreBindings(t *testing.T) {
 	t.Run("PrivilegeGuard", testExplainExplorePrivilegeGuard)
 	t.Run("StaleBinding", testExplainExploreStaleBinding)
+	t.Run("StaleView", testExplainExploreStaleView)
 	t.Run("WildcardMetadata", testExplainExploreWildcardMetadata)
 	t.Run("WildcardPrivileges", testExplainExploreWildcardPrivileges)
 }
@@ -287,13 +288,25 @@ func testExplainExploreStaleBinding(t *testing.T) {
 	require.EqualValues(t, mysql.ErrNoSuchTable, sqlErr.Code())
 
 	tk.MustExec("create table tcol (a int, b int)")
-	tk.MustExec("create global binding using select b from tcol")
-	digest = tk.MustQuery("select sql_digest from mysql.bind_info where bind_sql like '%tcol%'").Rows()[0][0].(string)
+	tk.MustExec("create global binding using select b from Tcol")
+	digest = tk.MustQuery("select sql_digest from mysql.bind_info where lower(bind_sql) like '%tcol%'").Rows()[0][0].(string)
+	tk.MustExec("create user 'reader'@'%'")
+	reader := testkit.NewTestKit(t, store)
+	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "reader", Hostname: "%"}, nil, nil, nil))
+	denialMessage := func() string {
+		t.Helper()
+		plans, err := handle.ExplorePlansForSQL(reader.Session().GetPlanCtx(), digest, false)
+		require.True(t, plannererrors.ErrTableaccessDenied.Equal(err), "got %v", err)
+		require.Empty(t, plans)
+		return err.Error()
+	}
+	denied := denialMessage()
 	plans, err = handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), digest, false)
 	require.NoError(t, err)
 	require.Len(t, plans, 1)
 
 	tk.MustExec("alter table tcol drop column b")
+	require.Equal(t, denied, denialMessage())
 	plans, err = handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), digest, false)
 	require.NoError(t, err)
 	require.Empty(t, plans)
@@ -301,6 +314,39 @@ func testExplainExploreStaleBinding(t *testing.T) {
 	_, err = handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), "select b from tcol", false)
 	require.ErrorAs(t, err, &sqlErr)
 	require.EqualValues(t, mysql.ErrBadField, sqlErr.Code())
+}
+
+func testExplainExploreStaleView(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int, b int)")
+	tk.MustExec("create user 'view_owner'@'%'")
+	tk.MustExec("grant select on test.t to 'view_owner'@'%'")
+	tk.MustExec("create definer='view_owner'@'%' view v as select b from t")
+	tk.MustExec("create view outer_v as select * from v")
+	tk.MustExec("create global binding using select * from outer_v")
+	digest := tk.MustQuery("show global bindings").Rows()[0][9].(string)
+	tk.MustExec("create global binding using select a from t")
+	// Give the valid binding the same lookup digest as the view binding.
+	tk.MustExec("update mysql.bind_info set sql_digest = ? where bind_sql like '%`t`%'", digest)
+	handle := bindinfo.NewBindingHandle(&mockSessionPool{tk.Session()})
+	plans, err := handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), digest, false)
+	require.NoError(t, err)
+	require.Len(t, plans, 2)
+
+	tk.MustExec("revoke select on test.t from 'view_owner'@'%'")
+	plans, err = handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), digest, false)
+	require.True(t, plannererrors.ErrViewInvalid.Equal(err), "got %v", err)
+	require.Empty(t, plans)
+
+	tk.MustExec("grant select on test.t to 'view_owner'@'%'")
+	tk.MustExec("alter table t drop column b")
+	tk.MustGetErrCode("select * from outer_v", mysql.ErrViewInvalid)
+	plans, err = handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), digest, false)
+	require.NoError(t, err)
+	require.Len(t, plans, 1)
+	require.Contains(t, plans[0].BindSQL, "`t`")
 }
 
 type exploreCountingSessionPool struct {

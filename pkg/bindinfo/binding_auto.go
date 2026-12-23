@@ -152,9 +152,9 @@ func (ba *bindingAuto) checkSQLPrivileges(stmtSCtx base.PlanContext, db string, 
 	})
 }
 
-// A wildcard template has no concrete plan. Check SELECT on every concrete table
-// without consulting the schema, so access denial cannot reveal table existence.
-func checkBindingTemplatePrivileges(sctx sessionctx.Context, stmt ast.StmtNode) error {
+// Templates and stale bindings may have no plan to collect privileges from.
+// Check SELECT on every concrete table without consulting the schema.
+func checkBindingTablePrivileges(sctx base.PlanContext, defaultDB string, stmt ast.StmtNode) error {
 	pm := privilege.GetPrivilegeManager(sctx)
 	if pm == nil {
 		return nil
@@ -165,13 +165,14 @@ func checkBindingTemplatePrivileges(sctx sessionctx.Context, stmt ast.StmtNode) 
 	for _, table := range collector.tables {
 		db := table.Schema
 		if db.L == "" {
-			db = ast.NewCIStr(vars.CurrentDB)
+			db = ast.NewCIStr(defaultDB)
 		}
 		if pm.RequestVerification(vars.ActiveRoles, db.L, table.Name.L, "", mysql.SelectPriv) {
 			continue
 		}
 		if user := vars.User; user != nil {
-			return plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user.AuthUsername, user.AuthHostname, table.Name.O)
+			// Match the planner's denial even for mixed-case table names.
+			return plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user.AuthUsername, user.AuthHostname, table.Name.L)
 		}
 		return plannererrors.ErrPrivilegeCheckFail.GenWithStackByArgs(mysql.SelectPriv.String())
 	}
@@ -308,7 +309,7 @@ func (ba *bindingAuto) getBindingPlanInfo(stmtSCtx base.PlanContext, currentDB, 
 			defer inheritExplorePrivileges(sctx, stmtSCtx)()
 			sctx.GetSessionVars().CurrentDB = binding.Db
 			if isTemplate {
-				if err := checkBindingTemplatePrivileges(sctx, stmt); err != nil {
+				if err := checkBindingTablePrivileges(stmtSCtx, binding.Db, stmt); err != nil {
 					return err
 				}
 			} else if err := CheckBindingPrivileges(sctx, stmt); err != nil {
@@ -322,15 +323,18 @@ func (ba *bindingAuto) getBindingPlanInfo(stmtSCtx base.PlanContext, currentDB, 
 			}
 			return nil
 		}); err != nil {
-			// The schema and planner layers report missing tables with different error classes.
-			if cause, ok := errors.Cause(err).(*errors.Error); ok {
-				switch cause.Code() {
-				case mysql.ErrKeyDoesNotExist, mysql.ErrNoSuchTable, mysql.ErrBadTable, mysql.ErrBadField:
-					bindingLogger().Warn("skipping historical binding that references a missing table, index, or column")
-					continue
+			if !plannererrors.IsMissingSchemaObject(err) {
+				return nil, err
+			}
+			// A failed build may never reach the planner's privilege checks.
+			// Only fall back on schema errors so successful builds keep their normal checks.
+			if !isTemplate {
+				if err := checkBindingTablePrivileges(stmtSCtx, binding.Db, stmt); err != nil {
+					return nil, err
 				}
 			}
-			return nil, err
+			bindingLogger().Warn("skipping historical binding that references a missing schema object")
+			continue
 		}
 		if isTemplate {
 			// A stored digest does not identify an authorized instantiation of the template.

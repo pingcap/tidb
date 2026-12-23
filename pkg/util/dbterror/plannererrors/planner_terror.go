@@ -15,9 +15,41 @@
 package plannererrors
 
 import (
+	"github.com/pingcap/errors"
 	mysql "github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 )
+
+// A stale definition and a definer privilege denial both report ErrViewInvalid.
+// Keep the distinction internal while preserving the SQL error and its message.
+type staleViewError struct{ error }
+
+func (e staleViewError) Cause() error  { return e.error }
+func (e staleViewError) Unwrap() error { return e.error }
+
+// NewStaleViewError reports a view whose definition no longer matches the schema.
+func NewStaleViewError(db, view string) error {
+	return staleViewError{ErrViewInvalid.GenWithStackByArgs(db, view)}
+}
+
+// IsMissingSchemaObject recognizes missing tables, indexes and columns, including
+// those referenced through a stale view definition.
+func IsMissingSchemaObject(err error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		switch e := err.(type) {
+		case staleViewError:
+			return true
+		case *errors.Error:
+			// Schema and planner errors can have different classes for the same code.
+			switch e.Code() {
+			case mysql.ErrKeyDoesNotExist, mysql.ErrNoSuchTable, mysql.ErrBadTable, mysql.ErrBadField:
+				return true
+			}
+			return false
+		}
+	}
+	return false
+}
 
 // error definitions.
 var (
