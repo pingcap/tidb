@@ -3637,12 +3637,24 @@ fn cluster_create_default_admission_uses_the_captured_date_modes() {
 
 #[test]
 fn cluster_create_preserves_coded_default_errors() {
+    for name in ["UUID_V4", "UUID_V7", "AbS", "abs"] {
+        let args = if name.eq_ignore_ascii_case("abs") { "1" } else { "" };
+        let sql = format!("CREATE TABLE u6.t (a INT DEFAULT ({name}({args})))");
+        let error = refusal_of(&statement(&sql));
+        assert_eq!((error.code, error.state), (3770, "HY000"), "{sql}");
+        assert_eq!(
+            error.message,
+            format!("Default value expression of column 'a' contains a disallowed function: `{name}`."),
+            "{sql}"
+        );
+    }
+
     for (sql, code, state, message) in [
         (
             "CREATE TABLE u6.t (a INT DEFAULT (ABS(1)))",
             3770,
             "HY000",
-            "Default value expression of column 'a' contains a disallowed function: `abs`.",
+            "Default value expression of column 'a' contains a disallowed function: `ABS`.",
         ),
         (
             "CREATE TABLE u6.t (ts TIMESTAMP(3) DEFAULT CURRENT_TIMESTAMP)",

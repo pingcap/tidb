@@ -384,7 +384,7 @@ fn create_default_errors_reach_the_client_unchanged() {
             "CREATE TABLE bad_function (a INT DEFAULT (ABS(1)))",
             3770,
             *b"HY000",
-            "Default value expression of column 'a' contains a disallowed function: `abs`.",
+            "Default value expression of column 'a' contains a disallowed function: `ABS`.",
         ),
         (
             "CREATE TABLE bad_fsp (ts TIMESTAMP(3) DEFAULT CURRENT_TIMESTAMP)",
