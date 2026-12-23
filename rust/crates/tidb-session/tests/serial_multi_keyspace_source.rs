@@ -282,13 +282,56 @@ fn refusal(session: &mut Session, sql: &str) -> Option<(u16, String)> {
     })
 }
 
-/// A multi-keyspace node refuses PLAN REPLAYER with `ER_NOT_SUPPORTED_YET`
-/// (1235) before it reaches the process-wide external storage, and a
-/// session without a keyspace runtime's own BRIE jobs never reaches the
-/// process's (design §6.10). A single-keyspace node runs the same
-/// statements as before.
+/// Two tenants dump a plan at once: each archive goes to the storage under
+/// its own keyspace's name, records its own keyspace's status and leaves
+/// the server's configuration out (design §6.10).
 #[test]
-fn a_multi_keyspace_node_refuses_plan_replayer_and_the_process_brie_queue() {
+fn two_keyspaces_keep_their_own_plan_replayer_files() {
+    use tidb_session::domain::mock_store::MockTenant;
+    if !tidb_config_kerneltype::is_next_gen() {
+        // Multi-keyspace serving is nextgen only.
+        return;
+    }
+    let _modes = ProcessModes::set("ks_a", tidb_config_deploymode::get(), false);
+    let system = MockStoreDomain::create_for_keyspace(tidb_keyspace::SYSTEM).unwrap();
+    let tenants = ["ks_a", "ks_b"].map(|keyspace| (keyspace, MockTenant::open(keyspace, &system, None).unwrap()));
+    tidb_keyspace::set_multi_keyspace_mode(true);
+    let tokens = std::thread::scope(|scope| {
+        let dumps = tenants.each_ref().map(|(keyspace, tenant)| {
+            scope.spawn(move || {
+                let mut session = tenant.new_session().unwrap();
+                session.run("use test").unwrap();
+                session.run(&format!("create table of_{keyspace} (a int)")).unwrap();
+                let dumped = row_text(session.run(&format!("plan replayer dump explain select a from of_{keyspace}")));
+                let token = dumped[0][1].clone();
+                assert_eq!(row_text(session.run("select @@tidb_last_plan_replayer_token")), [[token.clone()]]);
+                assert_eq!(row_text(session.run("select token from mysql.plan_replayer_status")), [[token.clone()]]);
+                token
+            })
+        });
+        dumps.map(|dump| dump.join().unwrap())
+    });
+    let context = tidb_gocontext::Context::background();
+    for ((keyspace, _), token) in tenants.iter().zip(&tokens) {
+        let path = format!("replayer/{token}");
+        let storage = tidb_planner_extstore::keyspaces::storage_for_download(&path).unwrap();
+        assert!(storage.uri().trim_end_matches('/').ends_with(keyspace), "{}", storage.uri());
+        let archive = storage.read_file(&context, &path).unwrap();
+        let files = tidb_replayer::zip::read_zip(&archive).unwrap();
+        let file = |name: &str| files.iter().find(|(file, _)| file == name).map(|(_, content)| content);
+        assert!(file(&format!("schema/test.of_{keyspace}.schema.txt")).is_some(), "{keyspace}'s schema");
+        assert!(file("config.toml").unwrap().starts_with(b"# Withheld"), "the server's configuration");
+        storage.delete_file(&context, &path).unwrap();
+    }
+    tidb_keyspace::set_multi_keyspace_mode(false);
+}
+
+/// On a multi-keyspace node a session without a keyspace runtime's own
+/// BRIE jobs never reaches the process's (design §6.10), and storage a
+/// tenant may not use is refused with `ER_NOT_SUPPORTED_YET` (1235). A
+/// single-keyspace node runs the same statements as before.
+#[test]
+fn a_multi_keyspace_node_refuses_the_process_brie_queue() {
     if !tidb_config_kerneltype::is_next_gen() {
         // Multi-keyspace serving is nextgen only (a classic store names no
         // keyspace for the session to act for).
@@ -310,7 +353,6 @@ fn a_multi_keyspace_node_refuses_plan_replayer_and_the_process_brie_queue() {
     let refused = [
         "backup database * to 'local:///tmp/br-multi-keyspace'",
         "restore database * from 's3://bucket/br-multi-keyspace'",
-        "plan replayer dump explain select a from t",
     ];
     let brie_queue = &*tidb_executor::brie::GLOBAL_BRIE_QUEUE;
     let brie_accesses = brie_queue.accesses();

@@ -933,7 +933,7 @@ fn handle_download_file(file: &DownloadFile, is_forwarded: bool, routes: &Status
     let address = config.advertise_address.clone();
     let status_port = config.status.status_port;
     let local_addr = tidb_domain::plan_replayer::join_host_port(&address, status_port as u64);
-    let storage = match tidb_planner_extstore::get_global_ext_storage() {
+    let storage = match tidb_planner_extstore::keyspaces::storage_for_download(&file.file_path) {
         Ok(storage) => storage,
         Err(error) => return write_error(error),
     };

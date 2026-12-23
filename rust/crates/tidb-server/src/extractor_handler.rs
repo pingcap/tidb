@@ -64,6 +64,8 @@ pub fn extract_task_serve_response(
     let Some(handler) = handler else {
         return Some(write_error("the extract handle is not set up".to_owned()));
     };
+    // The handle is the configured keyspace's, whose scope is the process's.
+    let _keyspace = tidb_vardef::snapshot::enter(tidb_vardef::snapshot::process());
     let name = match handler.extract_task(&task) {
         Ok(name) => name,
         Err(error) => {
