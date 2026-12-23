@@ -155,7 +155,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         reported
             .map(|warning| {
                 vec![
-                    Datum::Bytes(warning.level.as_str().as_bytes().to_vec()),
+                    Datum::Bytes(warning.level.as_bytes().to_vec()),
                     Datum::Int(i64::from(warning.code())),
                     // A message quoting the client's SQL (a parse error's
                     // `near` text) carries a byte that is not UTF-8 as its

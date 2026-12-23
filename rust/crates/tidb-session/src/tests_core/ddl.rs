@@ -1216,7 +1216,7 @@ fn if_exists_demotes_the_error_it_swallowed_to_a_note() {
         session
             .warnings()
             .iter()
-            .map(|w| format!("{}|{}|{}", w.level.as_str(), w.code(), w.message()))
+            .map(|w| format!("{}|{}|{}", w.level, w.code(), w.message()))
             .collect()
     };
 
@@ -1321,7 +1321,7 @@ fn an_executor_tier_if_exists_keeps_its_note_level() {
         session
             .warnings()
             .iter()
-            .map(|w| format!("{}|{}|{}", w.level.as_str(), w.code(), w.message()))
+            .map(|w| format!("{}|{}|{}", w.level, w.code(), w.message()))
             .collect()
     };
     session

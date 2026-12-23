@@ -295,7 +295,7 @@ impl MppWarningSink for tidb_sessionctx::StmtContext {
         self.append_warning_parts(1105, message);
     }
 
-    fn append_planner_note(&self, message: &str) {
+    fn append_planner_note(&self, message: String) {
         tidb_sessionctx::StmtContext::append_planner_note(self, message);
     }
 
@@ -407,7 +407,7 @@ mod tests {
             }
             fn set_hint_warning(&self, _message: &str) {}
             fn append_warning(&self, _message: &str) {}
-            fn append_planner_note(&self, _message: &str) {}
+            fn append_planner_note(&self, _message: String) {}
             fn new_collation_enabled(&self) -> bool {
                 true
             }
@@ -493,7 +493,7 @@ pub trait MppWarningSink: PushDownWarningSink {
 
     /// A planner note: Go `AppendNote` under `EXPLAIN FORMAT='verbose'`
     /// (`InVerboseExplain`), `AppendExtraNote` otherwise.
-    fn append_planner_note(&self, message: &str);
+    fn append_planner_note(&self, message: String);
 
     /// Go `collate.NewCollationEnabled()`.
     fn new_collation_enabled(&self) -> bool;

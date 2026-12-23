@@ -510,7 +510,7 @@ pub trait StatisticsLoadRequester {
 pub trait DeriveStatsSink: PushDownWarningSink {
     /// `derivePathStatsAndTryHeuristics`' note: Go `StatementContext.AppendNote` under
     /// `InVerboseExplain`, `AppendExtraNote` otherwise.
-    fn append_planner_note(&self, message: &str);
+    fn append_planner_note(&self, message: String);
 
     /// Go `StatementContext.SetIndexForce`, from `getGeneralAttributesFromPaths`.
     fn set_index_force(&self);
@@ -545,7 +545,7 @@ pub fn push_down_reporter(session: Option<&dyn PushDownWarningSink>) -> impl Fn(
 
 /// The statement context is where Go's `deriveStats4DataSource` writes.
 impl DeriveStatsSink for tidb_sessionctx::StmtContext {
-    fn append_planner_note(&self, message: &str) {
+    fn append_planner_note(&self, message: String) {
         tidb_sessionctx::StmtContext::append_planner_note(self, message);
     }
 

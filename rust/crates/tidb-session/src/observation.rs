@@ -1472,7 +1472,7 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
         self.warnings
             .iter()
             .map(|warning| tidb_variable::slow_log::JSONSQLWarnForSlowLog {
-                level: warning.level.clone(),
+                level: warning.level.to_string(),
                 message: warning.message().to_owned(),
                 is_extra: false,
             })

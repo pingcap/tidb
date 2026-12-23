@@ -97,7 +97,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 if let [name] = table.name.as_slice() {
                     if delete.with.as_ref().is_some_and(|with| {
                         with.ctes.iter().any(|cte| {
-                            tidb_hack::go_lower_eq(&cte.name, name)
+                            tidb_mysql::lowercase_equal(&cte.name, name)
                         })
                     }) {
                         return Err(PlanError::from(

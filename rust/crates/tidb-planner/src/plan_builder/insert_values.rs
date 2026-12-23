@@ -288,7 +288,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     let found = table
                         .columns
                         .iter()
-                        .find(|column| tidb_hack::go_lower_eq(column.read().name.original(), written))
+                        .find(|column| tidb_mysql::lowercase_equal(column.read().name.original(), written))
                         .ok_or_else(|| {
                             PlanError::from(
                                 tidb_plannererrors::ERR_UNKNOWN_COLUMN
@@ -299,7 +299,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                             )
                         })?;
                     // `DEFAULT(generated column)` only for the same column.
-                    let same = tidb_hack::go_lower_eq(found.read().name.original(), column_name);
+                    let same = tidb_mysql::lowercase_equal(found.read().name.original(), column_name);
                     if !same && (generated || found.read().is_generated()) {
                         return Err(PlanError::from(
                             tidb_plannererrors::ERR_BAD_GENERATED_COLUMN
@@ -440,7 +440,7 @@ pub fn resolve_insert_target(
         && heap
         && !table.is_memory_table
         && named()
-            .any(|name| tidb_hack::go_lower_eq(name, &tidb_model::column::EXTRA_HANDLE_NAME)))
+            .any(|name| tidb_mysql::lowercase_equal(name, &tidb_model::column::EXTRA_HANDLE_NAME)))
     .then(|| {
         columns.push((
             tidb_model::column::EXTRA_HANDLE_NAME.to_owned(),
@@ -454,7 +454,7 @@ pub fn resolve_insert_target(
             .map(|name| {
                 columns
                     .iter()
-                    .position(|(candidate, _)| tidb_hack::go_lower_eq(candidate, name))
+                    .position(|(candidate, _)| tidb_mysql::lowercase_equal(candidate, name))
                     .ok_or_else(|| {
                         PlanError::from(
                             tidb_plannererrors::ERR_UNKNOWN_COLUMN

@@ -27,6 +27,13 @@ pub(crate) mod indexmerge_unfinished_path;
 pub(crate) mod mv_index;
 pub(crate) mod ordinary;
 
+/// `isolation-read.engines` when the session names none.
+const DEFAULT_ENGINES: &str = "tikv,tiflash,tidb";
+
+fn has_engine(value: &str, name: &str) -> bool {
+    value.split(',').any(|engine| engine.trim().eq_ignore_ascii_case(name))
+}
+
 /// Go `SessionVars.GetIsolationReadEngines()` with the statement state
 /// `FilterPathByIsolationRead` reports.
 #[derive(Clone, Debug)]
@@ -35,8 +42,10 @@ pub struct IsolationRead {
     pub tikv: bool,
     /// TiFlash is among the engines.
     pub tiflash: bool,
+    /// TiDB is among the engines.
+    pub tidb: bool,
     /// The `tidb_isolation_read_engines` value.
-    pub value: String,
+    pub value: std::borrow::Cow<'static, str>,
     /// Go `StmtCtx.TiFlashEngineRemovedDueToStrictSQLMode`.
     pub tiflash_engine_removed_due_to_strict_sql_mode: bool,
 }
@@ -52,14 +61,22 @@ impl IsolationRead {
     /// the variable's validation never lets a session blank.
     #[must_use]
     pub fn new(value: &str, tiflash_engine_removed_due_to_strict_sql_mode: bool) -> Self {
-        let value = if value.is_empty() { "tikv,tiflash,tidb" } else { value };
-        let has = |name: &str| value.split(',').any(|engine| engine.trim().eq_ignore_ascii_case(name));
+        let value: std::borrow::Cow<'static, str> =
+            if value.is_empty() { DEFAULT_ENGINES.into() } else { value.to_owned().into() };
         Self {
-            tikv: has("tikv"),
-            tiflash: has("tiflash") && !tiflash_engine_removed_due_to_strict_sql_mode,
-            value: value.to_owned(),
+            tikv: has_engine(&value, "tikv"),
+            tidb: has_engine(&value, "tidb"),
+            tiflash: Self::reads_tiflash(&value, tiflash_engine_removed_due_to_strict_sql_mode),
+            value,
             tiflash_engine_removed_due_to_strict_sql_mode,
         }
+    }
+
+    /// [`Self::tiflash`] of `value` alone.
+    #[must_use]
+    pub fn reads_tiflash(value: &str, removed_due_to_strict_sql_mode: bool) -> bool {
+        let value = if value.is_empty() { DEFAULT_ENGINES } else { value };
+        !removed_due_to_strict_sql_mode && has_engine(value, "tiflash")
     }
 
     /// Whether the engines admit `path`'s store.

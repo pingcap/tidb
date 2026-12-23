@@ -731,8 +731,6 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// Go `SessionVars.RaiseWarningWhenMPPEnforced`'s sink. `None` raises
     /// nothing, as a builder without a session.
     pub mpp_warning_sink: Option<&'a dyn tidb_planner_core_operator_physicalop::enforce::MppWarningSink>,
-    /// Go `StmtCtx.TiFlashEngineRemovedDueToStrictSQLMode`.
-    pub tiflash_engine_removed_due_to_strict_sql_mode: bool,
     /// Go `evalFieldDefaultValue`, installed by the executor. `None` keeps a
     /// query's `DEFAULT(column)` unsupported, as Go's is without a plan.
     pub default_evaluator: Option<DefaultEvaluator<'a>>,
@@ -958,14 +956,8 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// Go `SessionVars.BuildParserConfig()`, which `BuildDataSourceFromView`
     /// sets on the parser of a stored view body.
     pub parser_config: tidb_parser::ParserConfig,
-    /// Whether `SessionVars.IsolationReadEngines` contains TiKV.
-    pub tikv_in_isolation_read: bool,
-    /// Whether `SessionVars.IsolationReadEngines` contains TiFlash.
-    pub tiflash_in_isolation_read: bool,
-    /// Whether `SessionVars.IsolationReadEngines` contains TiDB.
-    pub tidb_in_isolation_read: bool,
-    /// Canonical session-variable value used by isolation-read diagnostics.
-    pub isolation_read_engines_value: String,
+    /// Go `SessionVars.GetIsolationReadEngines()`.
+    pub isolation_read: crate::access_path::IsolationRead,
     /// Session/transaction facts used by Go's index-lookup-pushdown gates.
     pub index_lookup_push_down_session: tidb_sessionctx::IndexLookupPushDownSession,
     /// Go `b.ctx.GetSessionVars().EnableSkewDistinctAgg`
@@ -1988,7 +1980,6 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             resolve_names_only: false,
             session_ctx: None,
             mpp_warning_sink: None,
-            tiflash_engine_removed_due_to_strict_sql_mode: false,
             default_evaluator: None,
             insert_default_evaluator: None,
             values_scope: None,
@@ -2062,10 +2053,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             explain_non_evaled_sub_query: false,
             view_depth: 0,
             parser_config: tidb_parser::ParserConfig::default(),
-            tikv_in_isolation_read: true,
-            tiflash_in_isolation_read: true,
-            tidb_in_isolation_read: true,
-            isolation_read_engines_value: "tikv,tiflash,tidb".to_owned(),
+            isolation_read: crate::access_path::IsolationRead::default(),
             index_lookup_push_down_session: Default::default(),
             enable_skew_distinct_agg: false,
             enable_force_inline_cte: false,
@@ -2097,16 +2085,10 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         if engines.is_empty() {
             return;
         }
-        self.isolation_read_engines_value = engines.to_owned();
-        self.tikv_in_isolation_read = engines
-            .split(',')
-            .any(|engine| engine.trim().eq_ignore_ascii_case("tikv"));
-        self.tiflash_in_isolation_read = engines
-            .split(',')
-            .any(|engine| engine.trim().eq_ignore_ascii_case("tiflash"));
-        self.tidb_in_isolation_read = engines
-            .split(',')
-            .any(|engine| engine.trim().eq_ignore_ascii_case("tidb"));
+        self.isolation_read = crate::access_path::IsolationRead::new(
+            engines,
+            self.isolation_read.tiflash_engine_removed_due_to_strict_sql_mode,
+        );
     }
 
     /// Installs Go's `EvalSubqueryFirstRow` function variable, which the
@@ -2142,9 +2124,9 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
     /// Go `Optimize`'s removal of TiFlash from the isolation read engines
     /// for a statement that is not read-only under a strict `sql_mode`.
     pub fn set_tiflash_engine_removed_due_to_strict_sql_mode(&mut self, removed: bool) {
-        self.tiflash_engine_removed_due_to_strict_sql_mode = removed;
+        self.isolation_read.tiflash_engine_removed_due_to_strict_sql_mode = removed;
         if removed {
-            self.tiflash_in_isolation_read = false;
+            self.isolation_read.tiflash = false;
         }
     }
 
@@ -4394,8 +4376,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             table.is_partitioned() && self.partition_processor_enabled,
             data_source.force_no_index_lookup_push_down,
             self.index_lookup_push_down_session,
-            self.tikv_in_isolation_read,
-            &self.isolation_read_engines_value,
+            self.isolation_read.tikv,
+            &self.isolation_read.value,
             &mut |code, message| ctx.append_warning(code, &message),
         )?;
         // Go `buildDataSource`: an index merge hint naming an index the
@@ -4436,17 +4418,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let is_for_update_read_in_explicit_txn = self.is_for_update_read && self.ctx.txn_is_explicit();
         // "Skip storage engine check for CreateView."
         if !is_for_update_read_in_explicit_txn && !self.can_expand_ast {
-            let isolation_read = crate::access_path::IsolationRead {
-                tikv: self.tikv_in_isolation_read,
-                tiflash: self.tiflash_in_isolation_read,
-                value: self.isolation_read_engines_value.clone(),
-                tiflash_engine_removed_due_to_strict_sql_mode: self.tiflash_engine_removed_due_to_strict_sql_mode,
-            };
             crate::access_path::filter_path_by_isolation_read(
                 &mut paths,
                 &table.table_name(),
                 &data_source.db_name,
-                &isolation_read,
+                &self.isolation_read,
                 self.mpp_warning_sink,
             )?;
         }
@@ -4598,13 +4574,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 
     fn isolation_read_engines_display(&self) -> String {
         let mut engines = Vec::new();
-        if self.tikv_in_isolation_read {
+        if self.isolation_read.tikv {
             engines.push("0:{}");
         }
-        if self.tiflash_in_isolation_read {
+        if self.isolation_read.tiflash {
             engines.push("1:{}");
         }
-        if self.tidb_in_isolation_read {
+        if self.isolation_read.tidb {
             engines.push("2:{}");
         }
         format!("map[{}]", engines.join(" "))

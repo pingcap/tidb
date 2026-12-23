@@ -563,7 +563,7 @@ fn derive_path_stats_and_try_heuristics(
         )
     };
     if let Some(sink) = env.rule_context.and_then(|context| context.derive_stats_sink) {
-        sink.append_planner_note(&note);
+        sink.append_planner_note(note);
     }
     ds.possible_access_paths = Some(possible);
     Ok(())

@@ -53,7 +53,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             if select.with.as_ref().is_some_and(|with| {
                 with.ctes
                     .iter()
-                    .any(|cte| tidb_hack::go_lower_eq(&cte.name, name))
+                    .any(|cte| tidb_mysql::lowercase_equal(&cte.name, name))
             }) {
                 return None;
             }

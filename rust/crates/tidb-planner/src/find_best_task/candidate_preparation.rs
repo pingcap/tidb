@@ -48,7 +48,8 @@ pub(super) fn prepare_ordinary_paths<'a>(
         return None;
     }
     ds.possible_access_paths.as_ref()?;
-    let mut candidates = Vec::with_capacity(paths.len());
+    let mut skyline = Vec::with_capacity(paths.len());
+    let mut idx_missing_stats = false;
     for &path in paths {
         if path.store_type != tidb_kv::store_type::StoreType::TiFlash && prop.is_flash_prop() {
             continue;
@@ -149,16 +150,9 @@ pub(super) fn prepare_ordinary_paths<'a>(
             None => None,
         };
         let flags = range_scan_flags(ds, path, prop, ctx, metrics.as_ref());
-        candidates.push((path, metrics, flags));
-    }
-    // Go `skylinePruning` reads `GetAllowPreferRangeScan`.
-    crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_PREFER_RANGE_SCAN);
-    let mut skyline = Vec::with_capacity(candidates.len());
-    let mut idx_missing_stats = false;
-    for candidate in candidates {
         let (_, missing, _) = super::candidate::insert_skyline_candidate(
             &mut skyline,
-            candidate,
+            (path, metrics, flags),
             |candidate| candidate.1.as_ref(),
             table_pseudo,
             prop.expected_cnt,
@@ -168,6 +162,8 @@ pub(super) fn prepare_ordinary_paths<'a>(
         );
         idx_missing_stats |= missing;
     }
+    // Go `skylinePruning` reads `GetAllowPreferRangeScan`.
+    crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_PREFER_RANGE_SCAN);
     Some(PreparedOrdinaryPaths {
         range_flags: skyline.iter().map(|candidate| candidate.2).collect(),
         paths: skyline.into_iter().map(|candidate| candidate.0).collect(),

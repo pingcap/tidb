@@ -234,13 +234,6 @@ pub fn go_to_lower_cow(input: &str) -> std::borrow::Cow<'_, str> {
     tidb_mysql::to_lowercase_cow(input)
 }
 
-/// Whether two names are one under Go's `CIStr.L`, whose lowercase forms are
-/// compared; a name already in lowercase is not copied.
-#[inline]
-pub fn go_lower_eq(left: impl AsRef<str>, right: impl AsRef<str>) -> bool {
-    go_to_lower_cow(left.as_ref()) == go_to_lower_cow(right.as_ref())
-}
-
 /// Go `strings.ToUpper`: the per-rune SIMPLE uppercase mapping
 /// (`unicode.ToUpper`). Rust's full uppercase expands 102 code points
 /// to multiple characters (`ß` -> `SS`, the Latin and Armenian

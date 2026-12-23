@@ -43,7 +43,7 @@ pub(super) fn is_cte(update: &UpdateStmt, table: &TableRef) -> bool {
     update.with.as_ref().is_some_and(|with| {
         with.ctes
             .iter()
-            .any(|cte| tidb_hack::go_lower_eq(&cte.name, name))
+            .any(|cte| tidb_mysql::lowercase_equal(&cte.name, name))
     })
 }
 
@@ -114,7 +114,7 @@ impl<S: TableSource, C: tidb_exprctx::Columns> PlanBuilder<'_, S, C> {
                     .as_deref()
                     .or_else(|| table.name.last().map(|part| part.as_str()))
                     .unwrap_or_default();
-                if tidb_hack::go_lower_eq(visible, &name.table.lower) {
+                if tidb_mysql::lowercase_equal(visible, &name.table.lower) {
                     break;
                 }
                 continue;
@@ -124,8 +124,8 @@ impl<S: TableSource, C: tidb_exprctx::Columns> PlanBuilder<'_, S, C> {
             // Go `updatableTableListResolver.Leave` lists an aliased table
             // under its alias with `Schema` blanked, and `buildUpdateLists`
             // skips the schema check for a blank one.
-            if !tidb_hack::go_lower_eq(visible, &name.table.lower)
-                || (table.alias.is_none() && !tidb_hack::go_lower_eq(&database, &name.database.lower))
+            if !tidb_mysql::lowercase_equal(visible, &name.table.lower)
+                || (table.alias.is_none() && !tidb_mysql::lowercase_equal(&database, &name.database.lower))
             {
                 continue;
             }
@@ -217,9 +217,9 @@ impl<S: TableSource, C: tidb_exprctx::Columns> PlanBuilder<'_, S, C> {
                 self.updatable_table_of(update, &tables, &plan.output_names()[index].names)?;
             // One write target per table column, compared as Go's `.L` names.
             if !targets.iter().any(|existing| {
-                tidb_hack::go_lower_eq(&existing.database, &target.database)
-                    && tidb_hack::go_lower_eq(&existing.table, &target.table)
-                    && tidb_hack::go_lower_eq(&existing.column, &target.column)
+                tidb_mysql::lowercase_equal(&existing.database, &target.database)
+                    && tidb_mysql::lowercase_equal(&existing.table, &target.table)
+                    && tidb_mysql::lowercase_equal(&existing.column, &target.column)
             }) {
                 targets.push(target);
             }

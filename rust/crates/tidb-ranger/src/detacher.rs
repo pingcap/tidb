@@ -539,10 +539,10 @@ fn exclude_to_include_for_int_point(mut p: Point) -> Option<Point> {
 /// Go `allSinglePoints`: `None` when any interval is longer than a point;
 /// otherwise the satisfiable single points.
 fn all_single_points(
-    points: Vec<Point>,
+    points: super::points::Points,
     collation: tidb_charset::Collation,
-) -> Option<Vec<Point>> {
-    let mut result = Vec::with_capacity(points.len());
+) -> Option<super::points::Points> {
+    let mut result = super::points::Points::with_capacity(points.len());
     let mut iter = points.into_iter();
     while let (Some(left_raw), Some(right_raw)) = (iter.next(), iter.next()) {
         let Some(left) = exclude_to_include_for_int_point(left_raw) else {
@@ -758,7 +758,7 @@ fn extract_eq_and_in<'a>(
     // detach sees.
     let mut accesses: smallvec::SmallVec<[Option<Condition<'a>>; 4]> = smallvec::SmallVec::new();
     accesses.resize_with(cols.len(), || None);
-    let mut points: smallvec::SmallVec<[Vec<Point>; 4]> = smallvec::SmallVec::from_elem(Vec::new(), cols.len());
+    let mut points: smallvec::SmallVec<[super::points::Points; 4]> = smallvec::SmallVec::from_elem(super::points::Points::new(), cols.len());
     let mut merged: smallvec::SmallVec<[bool; 4]> = smallvec::SmallVec::from_elem(false, cols.len());
     let mut new_conditions = Vec::with_capacity(conditions.len());
     let mut column_values: Vec<Option<ValueInfo>> = vec![None; cols.len()];

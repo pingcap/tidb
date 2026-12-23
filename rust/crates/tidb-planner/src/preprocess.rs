@@ -986,7 +986,7 @@ impl Preprocessor<'_> {
                     let source = match name.as_slice() {
                         [single] => tables
                             .iter()
-                            .find(|(_, alias)| tidb_hack::go_lower_eq(&alias, &single))
+                            .find(|(_, alias)| tidb_mysql::lowercase_equal(&alias, &single))
                             .map(|(path, _)| path.clone()),
                         _ => None,
                     };

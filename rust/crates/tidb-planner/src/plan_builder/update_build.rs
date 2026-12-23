@@ -324,7 +324,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                             .as_deref()
                             .or_else(|| candidate.name.last().map(|part| part.as_str()))
                             .unwrap_or_default();
-                        tidb_hack::go_lower_eq(visible, &alias.0)
+                        tidb_mysql::lowercase_equal(visible, &alias.0)
                     });
                     tables.push(UpdateTablePos {
                         table_id: table.table_id(),

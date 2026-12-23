@@ -3741,7 +3741,7 @@ fn find_best_task_4_logical_data_source_without_enforcer(
     let task = find_best_task_4_logical_data_source_paths(ds, prop, ctx, &mut pruning_info)?;
     // Go's deferred `getPruningInfo` note, raised only for a valid task.
     if let (Some(info), false, Some(sink)) = (pruning_info, task.invalid(), ctx.mpp_warning_sink) {
-        sink.append_planner_note(&info);
+        sink.append_planner_note(info);
     }
     Ok(task)
 }
@@ -6784,7 +6784,7 @@ mod tests {
             self.0.borrow_mut().push(message.to_owned());
         }
 
-        fn append_planner_note(&self, _message: &str) {}
+        fn append_planner_note(&self, _message: String) {}
 
         fn new_collation_enabled(&self) -> bool {
             true

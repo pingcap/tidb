@@ -169,7 +169,7 @@ fn reported(session: &Session) -> Vec<(&str, u16, String)> {
         .iter()
         .map(|warning| {
             (
-                warning.level.as_str(),
+                &*warning.level,
                 warning.code(),
                 warning.message().to_owned(),
             )
@@ -724,7 +724,7 @@ fn the_warning_channel_can_already_carry_both_captured_hint_warnings() {
         .iter()
         .map(|warning| {
             (
-                warning.level.as_str(),
+                &*warning.level,
                 warning.code(),
                 warning.message(),
             )

@@ -1756,30 +1756,30 @@ fn empty_isolation_read_engines_keeps_the_config_default() {
 
     // A real value applies.
     builder.set_isolation_read_engines("tikv");
-    assert_eq!(builder.isolation_read_engines_value, "tikv");
-    assert!(builder.tikv_in_isolation_read);
-    assert!(!builder.tiflash_in_isolation_read);
+    assert_eq!(builder.isolation_read.value, "tikv");
+    assert!(builder.isolation_read.tikv);
+    assert!(!builder.isolation_read.tiflash);
 
     // An empty value is "unset": nothing changes — the previous setting
     // survives and no blank can blank every access path into
     // "No access path ... 'tidb_isolation_read_engines' = ''".
     builder.set_isolation_read_engines("");
     assert_eq!(
-        builder.isolation_read_engines_value, "tikv",
+        builder.isolation_read.value, "tikv",
         "empty must leave the last real setting untouched"
     );
-    assert!(builder.tikv_in_isolation_read);
-    assert!(!builder.tiflash_in_isolation_read);
+    assert!(builder.isolation_read.tikv);
+    assert!(!builder.isolation_read.tiflash);
 
     // From a fresh builder the empty value likewise keeps the config default
     // triple, which is what the driver tests' bare StmtContext relies on.
     let harness = Harness::new();
     let mut fresh = harness.builder();
     fresh.set_isolation_read_engines("");
-    assert_eq!(fresh.isolation_read_engines_value, "tikv,tiflash,tidb");
-    assert!(fresh.tikv_in_isolation_read);
-    assert!(fresh.tiflash_in_isolation_read);
-    assert!(fresh.tidb_in_isolation_read);
+    assert_eq!(fresh.isolation_read.value, "tikv,tiflash,tidb");
+    assert!(fresh.isolation_read.tikv);
+    assert!(fresh.isolation_read.tiflash);
+    assert!(fresh.isolation_read.tidb);
 }
 
 /// Go testkit `zzprobe/e05.TestImportIntoPlanFields`, compiled through

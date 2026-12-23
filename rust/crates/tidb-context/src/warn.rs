@@ -68,7 +68,7 @@ impl From<&str> for WarnErr {
 #[derive(Clone, Debug)]
 pub struct SqlWarn {
     /// The `SHOW WARNINGS` level.
-    pub level: String,
+    pub level: std::borrow::Cow<'static, str>,
     /// The warning payload.
     pub err: WarnErr,
 }
@@ -80,7 +80,7 @@ impl SqlWarn {
     #[must_use]
     pub fn new(level: super::WarningLevel, err: WarnErr) -> Self {
         Self {
-            level: level.as_str().to_owned(),
+            level: level.as_str().into(),
             err,
         }
     }
@@ -141,7 +141,7 @@ impl SqlWarn {
     /// The level as `SHOW WARNINGS` prints it.
     #[must_use]
     pub fn warning_level(&self) -> super::WarningLevel {
-        match self.level.as_str() {
+        match &*self.level {
             WARN_LEVEL_ERROR => super::WarningLevel::Error,
             WARN_LEVEL_NOTE => super::WarningLevel::Note,
             _ => super::WarningLevel::Warning,
@@ -195,7 +195,7 @@ impl Eq for SqlWarn {}
 #[derive(Serialize, Deserialize)]
 struct JsonSqlWarn {
     #[serde(default)]
-    level: String,
+    level: std::borrow::Cow<'static, str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     err: Option<TerrorError>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -327,7 +327,7 @@ impl StaticWarnHandler {
         let mut warnings = self.warnings.lock().unwrap();
         if warnings.len() < u16::MAX as usize {
             warnings.push(SqlWarn {
-                level: level.to_string(),
+                level: level.to_string().into(),
                 err,
             });
         }
@@ -456,7 +456,7 @@ mod tests {
 
     fn warn(level: &str, err: WarnErr) -> SqlWarn {
         SqlWarn {
-            level: level.to_string(),
+            level: level.to_string().into(),
             err,
         }
     }

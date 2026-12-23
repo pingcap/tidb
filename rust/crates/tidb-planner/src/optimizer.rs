@@ -409,11 +409,10 @@ pub fn prepare_possible_properties_for<C: OptimizeContext>(
     ctx: &C,
     plan: LogicalPlan,
 ) -> LogicalPlan {
-    let tiflash_in_isolation_read = crate::access_path::IsolationRead::new(
+    let tiflash_in_isolation_read = crate::access_path::IsolationRead::reads_tiflash(
         ctx.isolation_read_engines(),
         ctx.tiflash_engine_removed_due_to_strict_sql_mode(),
-    )
-    .tiflash;
+    );
     prepare_possible_properties(
         plan,
         tiflash_in_isolation_read,
@@ -563,11 +562,10 @@ pub fn physical_optimize<C: OptimizeContext>(
     .with_enable_late_materialization(optimizer_cost_env.session.enable_late_materialization)
     .with_mpp_join_inputs(
         optimizer_cost_env.session.mpp_join,
-        crate::access_path::IsolationRead::new(
+        crate::access_path::IsolationRead::reads_tiflash(
             ctx.isolation_read_engines(),
             ctx.tiflash_engine_removed_due_to_strict_sql_mode(),
-        )
-        .tiflash,
+        ),
         ctx.tiflash_engine_removed_due_to_strict_sql_mode(),
         optimizer_cost_env.session.enable_chunk_rpc,
     )

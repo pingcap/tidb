@@ -8291,11 +8291,11 @@ impl StmtContext {
     /// A planner note: Go `AppendNote` when the statement is
     /// `EXPLAIN FORMAT='verbose'` (`InVerboseExplain`), else `AppendExtraNote`,
     /// which only the slow log and statement summary read.
-    pub fn append_planner_note(&self, message: &str) {
+    pub fn append_planner_note(&self, message: String) {
         if self.in_explain_stmt
             && matches!(self.explain_format, Some(crate::explain_format::ExplainFormat::Verbose))
         {
-            self.append_note_parts(1105, message);
+            self.append_note_parts(1105, &message);
         } else {
             self.append_extra_leveled(WarningLevel::Note, 1105, message);
         }
@@ -8794,7 +8794,7 @@ impl StmtContext {
         });
     }
 
-    fn append_extra_leveled(&self, level: WarningLevel, code: u16, message: &str) {
+    fn append_extra_leveled(&self, level: WarningLevel, code: u16, message: impl Into<String>) {
         self.cells.extra_warnings.with(|warnings| {
             if warnings.len() < MAX_WARNING_COUNT {
                 warnings.push(SqlWarn::with_code(level, code, message));
