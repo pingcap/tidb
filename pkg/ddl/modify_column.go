@@ -547,10 +547,44 @@ func (w *worker) finishModifyColumnWithoutReorg(
 		return ver, errors.Trace(err)
 	}
 
-	job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
+	finishTableJobWithMViewChanges(job, model.StatePublic, ver, tblInfo, mvRelatedInfos)
 	// For those column-type-change type which doesn't need reorg data, we should also mock the job args for delete range.
 	job.FillFinishedArgs(&model.ModifyColumnArgs{})
 	return ver, nil
+}
+
+// MODIFY COLUMN sub-jobs share the parent's BinlogInfo. Keep the latest version
+// of each changed MV or log, including tables changed only by an earlier sub-job.
+func finishTableJobWithMViewChanges(
+	job *model.Job, state model.SchemaState, ver int64, base *model.TableInfo, changed []schemaIDAndTableInfo,
+) {
+	infos := job.BinlogInfo.MultipleTableInfos
+	if len(infos) == 0 && len(changed) == 0 {
+		job.FinishTableJob(model.JobStateDone, state, ver, base)
+		return
+	}
+
+	// FinishMultipleTableJob uses the last entry as the primary TableInfo.
+	// Refresh it even when a later sub-job changes only the base table.
+	if n := len(infos); n == 0 {
+		infos = make([]*model.TableInfo, 0, len(changed)+1)
+	} else if infos[n-1].ID == job.TableID {
+		infos = infos[:n-1]
+	}
+	if len(changed) > 0 {
+		positions := make(map[int64]int, len(infos))
+		for i, info := range infos {
+			positions[info.ID] = i
+		}
+		for _, info := range changed {
+			if i, ok := positions[info.tblInfo.ID]; ok {
+				infos[i] = info.tblInfo
+			} else {
+				infos = append(infos, info.tblInfo)
+			}
+		}
+	}
+	job.FinishMultipleTableJob(model.JobStateDone, state, ver, append(infos, base))
 }
 
 type mvColumnChange struct {

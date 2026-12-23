@@ -105,7 +105,7 @@ func TestNestedMaterializedViewModifyColumn(t *testing.T) {
 }
 
 func TestNestedMaterializedViewModifyColumnAggregates(t *testing.T) {
-	store := testkit.CreateMockStore(t)
+	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := newMViewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("create table t (a int not null, b int not null, v int not null, index idx_ab(a, b))")
@@ -118,6 +118,20 @@ func TestNestedMaterializedViewModifyColumnAggregates(t *testing.T) {
 	tk.MustExec("create materialized view mv3 (a, n, cnt) as select a, count(mn), count(1) from mv2 where mx > 100 group by a")
 	tk.MustExec("create materialized view sibling (a, cnt) as select a, count(1) from mv1 where hi > 100 group by a")
 	tk.MustExec("alter table t modify column v bigint not null")
+	jobID, err := strconv.ParseInt(fmt.Sprint(tk.MustQuery("admin show ddl jobs 1").Rows()[0][0]), 10, 64)
+	require.NoError(t, err)
+	job, err := ddl.GetHistoryJobByID(tk.Session(), jobID)
+	require.NoError(t, err)
+	require.Equal(t, job.TableID, job.BinlogInfo.TableInfo.ID)
+	var names []string
+	for _, info := range job.BinlogInfo.MultipleTableInfos {
+		names = append(names, info.Name.L)
+		current, ok := dom.InfoSchema().TableInfoByID(info.ID)
+		require.True(t, ok)
+		require.Equal(t, current.Columns, info.Columns, info.Name.L)
+	}
+	// mv3 and sibling depend on the widened columns but their output types are unchanged.
+	require.ElementsMatch(t, []string{"t", "$mlog$t", "mv1", "$mlog$mv1", "mv2", "$mlog$mv2"}, names)
 	tk.MustQuery("select table_name, column_name, data_type from information_schema.columns where table_schema = 'test' and column_name in ('lo','hi','mn','mx') order by table_name, ordinal_position").Check(testkit.Rows(
 		"$mlog$mv1 lo bigint", "$mlog$mv1 hi bigint", "$mlog$mv2 mn bigint", "$mlog$mv2 mx bigint",
 		"mv1 lo bigint", "mv1 hi bigint", "mv2 mn bigint", "mv2 mx bigint",

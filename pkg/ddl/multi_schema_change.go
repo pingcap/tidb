@@ -893,6 +893,6 @@ func finishMultiSchemaJob(job *model.Job, t *meta.Mutator) (ver int64, err error
 	if err != nil {
 		return 0, err
 	}
-	job.FinishTableJob(model.JobStateDone, model.StateNone, ver, tblInfo)
+	finishTableJobWithMViewChanges(job, model.StateNone, ver, tblInfo, nil)
 	return 0, err
 }

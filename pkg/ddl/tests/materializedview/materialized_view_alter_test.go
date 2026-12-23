@@ -114,14 +114,16 @@ func TestAlterMaterializedViewRefreshUpdatesNextUnixSecondsWithAlterPrivilegeOnl
 }
 
 func TestMaterializedViewBaseModifyColumnMultiSchemaInvolvingSchemaInfo(t *testing.T) {
-	store := testkit.CreateMockStore(t)
+	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := newMViewTestKit(t, store)
 	tk.MustExec("use test")
 
-	tk.MustExec("create table t_multi_schema (a int not null, b int not null)")
+	tk.MustExec("create table t_multi_schema (a int not null, b int not null, c int not null)")
 	tk.MustExec("create materialized view log on t_multi_schema (a, b)")
 	tk.MustExec("create materialized view mv_multi_schema (a, b, cnt) as select a, b, count(1) from t_multi_schema group by a, b")
-	tk.MustExec("alter table t_multi_schema modify column a bigint not null, modify column b bigint not null")
+	// Only the first sub-job updates mv_a. The last one updates just the base table.
+	tk.MustExec("create materialized view mv_a (a, cnt) as select a, count(1) from t_multi_schema group by a")
+	tk.MustExec("alter table t_multi_schema modify column a bigint not null, modify column b bigint not null, modify column c bigint not null")
 
 	var historyJob *model.Job
 	require.NoError(t, kv.RunInNewTxn(context.Background(), store, false, func(ctx context.Context, txn kv.Transaction) error {
@@ -139,6 +141,16 @@ func TestMaterializedViewBaseModifyColumnMultiSchemaInvolvingSchemaInfo(t *testi
 		return nil
 	}))
 	require.NotNil(t, historyJob)
+	require.Equal(t, historyJob.TableID, historyJob.BinlogInfo.TableInfo.ID)
+	var names []string
+	for _, info := range historyJob.BinlogInfo.MultipleTableInfos {
+		names = append(names, info.Name.L)
+		current, ok := dom.InfoSchema().TableInfoByID(info.ID)
+		require.True(t, ok)
+		require.Equal(t, current.Columns, info.Columns, info.Name.L)
+	}
+	require.ElementsMatch(t, []string{"t_multi_schema", "$mlog$t_multi_schema", "mv_multi_schema", "mv_a"}, names)
+	tk.MustQuery(fmt.Sprintf("select distinct table_name from information_schema.ddl_jobs where job_id = %d", historyJob.ID)).Check(testkit.Rows("t_multi_schema"))
 	involving := make(map[string]struct{}, len(historyJob.GetInvolvingSchemaInfo()))
 	for _, info := range historyJob.GetInvolvingSchemaInfo() {
 		involving[info.Database+"\x00"+info.Table] = struct{}{}
@@ -147,6 +159,7 @@ func TestMaterializedViewBaseModifyColumnMultiSchemaInvolvingSchemaInfo(t *testi
 		"test\x00t_multi_schema":       {},
 		"test\x00$mlog$t_multi_schema": {},
 		"test\x00mv_multi_schema":      {},
+		"test\x00mv_a":                 {},
 	}, involving)
 
 	showCreate := tk.MustQuery("show create table t_multi_schema").Rows()[0][1].(string)
@@ -404,6 +417,7 @@ func TestAlterTableWithMaterializedViewDependencies(t *testing.T) {
 	tk.MustExec("alter table t modify column a bigint not null")
 	jobs := tk.MustQuery("admin show ddl jobs where JOB_TYPE='modify column'").Rows()
 	require.NotEmpty(t, jobs)
+	require.Equal(t, "t", jobs[0][2])
 	jobID, err := strconv.ParseInt(fmt.Sprint(jobs[0][0]), 10, 64)
 	require.NoError(t, err)
 	historyJob, err := ddl.GetHistoryJobByID(tk.Session(), jobID)
@@ -466,6 +480,11 @@ func TestAlterTableWithMaterializedViewDependencies(t *testing.T) {
 	err = tk.ExecToErr("alter table t_blob change column logged logged blob")
 	require.ErrorContains(t, err, "does not support BLOB column logged")
 	tk.MustExec("alter table t_blob modify column untracked blob")
+	jobID, err = strconv.ParseInt(fmt.Sprint(tk.MustQuery("admin show ddl jobs 1").Rows()[0][0]), 10, 64)
+	require.NoError(t, err)
+	historyJob, err = ddl.GetHistoryJobByID(tk.Session(), jobID)
+	require.NoError(t, err)
+	require.Nil(t, historyJob.BinlogInfo.MultipleTableInfos)
 }
 
 func TestMaterializedViewDDLProtectsGroupKeyIndex(t *testing.T) {
@@ -740,6 +759,10 @@ func TestMaterializedViewModifyColumnFilterOnly(t *testing.T) {
 	require.NoError(t, err)
 	job, err := ddl.GetHistoryJobByID(tk.Session(), jobID)
 	require.NoError(t, err)
+	require.Equal(t, job.TableID, job.BinlogInfo.TableInfo.ID)
+	require.Len(t, job.BinlogInfo.MultipleTableInfos, 2)
+	require.Equal(t, mlogID, job.BinlogInfo.MultipleTableInfos[0].ID)
+	require.Equal(t, job.BinlogInfo.TableInfo, job.BinlogInfo.MultipleTableInfos[1])
 	require.NoError(t, kv.RunInNewTxn(ctx, store, false, func(_ context.Context, txn kv.Transaction) error {
 		diff, err := meta.NewMutator(txn).GetSchemaDiff(job.BinlogInfo.SchemaVersion)
 		require.NoError(t, err)
