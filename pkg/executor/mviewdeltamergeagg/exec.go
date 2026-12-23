@@ -1564,7 +1564,7 @@ func (e *Exec) validateMinMaxBatchSchemaTypes(
 					resultColIdx,
 				)
 			}
-			if !outputTp.Equal(batchTypes[resultColIdx]) {
+			if !MatchesOutputType(outputTp, batchTypes[resultColIdx]) {
 				return errors.Errorf(
 					"min/max batch result type mismatch for mapping %d output position %d: output=%s result=%s",
 					mappingIdx,
