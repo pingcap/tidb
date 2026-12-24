@@ -223,6 +223,10 @@ func TestImportIntoEndpointDomains(t *testing.T) {
 				admin.MustExec("set global tidb_cloud_storage_allowed_endpoints = ''")
 				checkSource(t, source+"http://127.0.0.1:9000", false)
 			}
+			admin.MustExec("set global tidb_cloud_storage_allowed_endpoints = 'db-tc'")
+			checkSource(t, source+"http://DB-TC:9000", true)
+			checkSource(t, source+"http://other.db-tc:9000", false)
+			checkSource(t, source+"http://db-tc.default.svc.cluster.local:9000", false)
 			admin.MustExec("set global tidb_cloud_storage_allowed_endpoints = '*'")
 			checkSource(t, source+custom, true)
 			checkSource(t, source+"http://localhost:9000", true)

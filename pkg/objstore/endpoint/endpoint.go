@@ -60,8 +60,9 @@ func Normalize(value string) (string, bool) {
 			patterns[i] = ip.String()
 			continue
 		}
-		domain := strings.TrimPrefix(pattern, "*.")
-		if !strings.Contains(domain, ".") || !validHostname(domain) {
+		// Exact hosts can be single-label service names. Wildcards need a dotted suffix.
+		domain, wildcard := strings.CutPrefix(pattern, "*.")
+		if (wildcard && !strings.Contains(domain, ".")) || !validHostname(domain) {
 			return "", false
 		}
 		patterns[i] = strings.ToLower(pattern)

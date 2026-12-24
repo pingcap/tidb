@@ -138,6 +138,8 @@ func TestCloudStorageAllowedEndpoints(t *testing.T) {
 	for _, tc := range []struct{ value, want string }{
 		{"", ""},
 		{"*", "*"},
+		{" DB-TC ", "db-tc"},
+		{"db-tc, *.Svc.Cluster.Local", "db-tc,*.svc.cluster.local"},
 		{"example.com, * ,foo.example", "example.com,*,foo.example"},
 		{"Storage.Example.COM, *.Private.Example,127.0.0.1,::1", "storage.example.com,*.private.example,127.0.0.1,::1"},
 	} {
@@ -146,7 +148,8 @@ func TestCloudStorageAllowedEndpoints(t *testing.T) {
 		require.Equal(t, tc.want, value)
 	}
 	for _, value := range []string{
-		"**", "*.com", "*.*.example.com", "*.bad..com", "*.127.0.0.1", "*.example.com:443",
+		"**", "*.com", "*.local", "*.db-tc", "*.*.example.com", "*.bad..com", "*.127.0.0.1", "*.example.com:443",
+		"-db", "db-", "db_tc", "123", "db-tc:9000",
 		"*.example.com/path", "example.com,", ",example.com", "*,bad..example",
 		"https://user:secret-value@example.com", "fe80::1%en0",
 	} {
