@@ -37,7 +37,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/metapb"
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
 	"github.com/pingcap/tidb/pkg/config"
-	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/domain/serverinfo"
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/kv"
 	tidbmetrics "github.com/pingcap/tidb/pkg/metrics"
@@ -90,6 +90,16 @@ type CopClient struct {
 	kv.RequestTypeSupportedChecker
 	store           *Store
 	replicaReadSeed uint32
+	getTiDBServers  tidbServersGetter
+}
+
+// tidbServersGetter returns the servers that get the requests of store type TiDB.
+type tidbServersGetter func(context.Context) (map[string]*serverinfo.ServerInfo, error)
+
+// SetTiDBServersGetter replaces the getter of the servers that get the requests of store type TiDB.
+// The default is the servers of this process's keyspace, which is wrong for a store of another keyspace.
+func (c *CopClient) SetTiDBServersGetter(getter func(context.Context) (map[string]*serverinfo.ServerInfo, error)) {
+	c.getTiDBServers = getter
 }
 
 // Send builds the request and gets the coprocessor iterator response.
@@ -175,6 +185,8 @@ func (c *CopClient) BuildCopIterator(ctx context.Context, req *kv.Request, vars 
 		eventCb:  eventCb,
 		respChan: req.KeepOrder,
 		elapsed:  &elapsed,
+
+		getTiDBServers: c.getTiDBServers,
 	}
 	buildTaskFunc := func(ranges []kv.KeyRange, hints []int) error {
 		keyRanges := NewKeyRanges(ranges)
@@ -390,6 +402,8 @@ type buildCopTaskOpt struct {
 	skipBuckets bool
 	// exceedsBoundRetry propagates bounded retry attempts to generated tasks.
 	exceedsBoundRetry int
+	// getTiDBServers is necessary only for a request of store type TiDB.
+	getTiDBServers tidbServersGetter
 }
 
 const (
@@ -549,7 +563,7 @@ func buildCopTasks(bo *Backoffer, ranges *KeyRanges, opt *buildCopTaskOpt) ([]*c
 	reordered := ensureMonotonicKeyRanges(ctx, ranges)
 	cmdType := tikvrpc.CmdCop
 	if req.StoreType == kv.TiDB {
-		return buildTiDBMemCopTasks(ranges, req)
+		return buildTiDBMemCopTasks(ranges, req, opt.getTiDBServers)
 	}
 	rangesLen := ranges.Len()
 	// something went wrong, disable hints to avoid out of range index.
@@ -914,8 +928,8 @@ func (b *batchStoreTaskBuilder) build() []*copTask {
 	return b.tasks
 }
 
-func buildTiDBMemCopTasks(ranges *KeyRanges, req *kv.Request) ([]*copTask, error) {
-	servers, err := infosync.GetAllServerInfo(context.Background())
+func buildTiDBMemCopTasks(ranges *KeyRanges, req *kv.Request, getServers tidbServersGetter) ([]*copTask, error) {
+	servers, err := getServers(context.Background())
 	if err != nil {
 		return nil, err
 	}

@@ -798,6 +798,11 @@ func (m *SessionManager) GlobalVarAccessor() variable.GlobalVarAccessor {
 	return m.globalVarCache
 }
 
+// ServerInfoSyncer returns the syncer of the server info in the target keyspace.
+func (m *SessionManager) ServerInfoSyncer() *serverinfo.Syncer {
+	return m.svrInfoSyncer
+}
+
 // SysSessionPool returns the session pool used by the session manager.
 func (m *SessionManager) SysSessionPool() util.DestroyableSessionPool {
 	return m.sessPool

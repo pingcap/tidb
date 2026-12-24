@@ -282,7 +282,7 @@ func TestAnalyzeUserTableOnServiceNode(t *testing.T) {
 	userTK.MustExec("create table sn (a int primary key, b int, index ib(b))")
 	userTK.MustExec("insert into sn values (1, 1), (2, 2), (3, 3)")
 	// The user TiDB still holds the stats delta of these rows. Register its RPC server, so that the
-	// service node can reach it.
+	// service node makes it flush the delta before the statement reads.
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	rpcServer := server.NewRPCServer(config.GetGlobalConfig(), userDom, &testkit.MockSessionManager{})
@@ -300,9 +300,9 @@ func TestAnalyzeUserTableOnServiceNode(t *testing.T) {
 	require.NoError(t, err)
 	snID, snRef := tableRef("sn")
 	require.NoError(t, run(snRef, "analyze table %n.%n", "test", "sn"))
-	// The statement does not flush the delta, so TiDB adds its rows again.
+	// A delta that was not flushed before the statement would add its rows again.
 	require.NoError(t, userDom.StatsHandle().Usage().DumpStatsDeltaToKV(true))
-	userTK.MustQuery("select count, modify_count from mysql.stats_meta where table_id = ?", snID).Check(testkit.Rows("6 3"))
+	userTK.MustQuery("select count, modify_count from mysql.stats_meta where table_id = ?", snID).Check(testkit.Rows("3 0"))
 	var written atomic.Bool
 	writeErr := make(chan error, 1)
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/analyzeBeforeSendToSaveResults", func() {
