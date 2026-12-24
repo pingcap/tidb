@@ -158,6 +158,8 @@ Two additions let a skip-locked statement send its candidate keys in batches. Wi
 them a queue pop sends one lock request per skipped row (see
 [Benchmark results](#benchmark-results-prototype)).
 
+![Lock requests of one queue pop without and with the two additions](./imgs/skip-locked-batch-requests.png)
+
 - **Lock limit**: with `skip_locked_limit = n`, TiKV walks the keys in request order
   and stops once `n` of them have the result `LockResultNormal`. The keys after that
   get `LockResultNotAttempted`: no lock is written for them and they are not checked
