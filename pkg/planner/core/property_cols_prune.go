@@ -25,12 +25,12 @@ func preparePossibleProperties(lp base.LogicalPlan) *base.PossiblePropertiesInfo
 	childrenProperties := make([]*base.PossiblePropertiesInfo, 0, len(lp.Children()))
 	for _, child := range lp.Children() {
 		if ds, ok := child.(*logicalop.DataSource); ok {
-			// Only these consumers can use a narrower ordinary index reader.
+			// Only these consumers can accept a narrower scan output.
 			// Pass-through and positional consumers keep the full child schema.
 			switch lp.(type) {
 			case *logicalop.LogicalProjection, *logicalop.LogicalAggregation, *logicalop.LogicalJoin,
 				*logicalop.LogicalTopN, *logicalop.LogicalLimit:
-				ds.PartialIndexParentSchema = lp.Schema()
+				ds.PostPruningParentSchema = lp.Schema()
 			}
 		}
 		childProps := preparePossibleProperties(child)

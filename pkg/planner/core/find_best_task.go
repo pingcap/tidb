@@ -3843,8 +3843,7 @@ func convertToBatchPointGet(ds *logicalop.DataSource, prop *property.PhysicalPro
 // on this physical candidate. The logical schema and other access paths still
 // use the original column, including indexes on the generated value.
 func expandMPPVirtualColumnFilters(ts *physicalop.PhysicalTableScan, ds *logicalop.DataSource) {
-	// Without column pruning, we cannot tell whether a parent needs the virtual column.
-	if ds.ColsRequiringFullLen == nil || !expression.ContainVirtualColumn(ts.FilterCondition) {
+	if !expression.ContainVirtualColumn(ts.FilterCondition) {
 		return
 	}
 	virtualCols := make([]*expression.Column, 0, len(ts.Schema().Columns))
@@ -3860,9 +3859,7 @@ func expandMPPVirtualColumnFilters(ts *physicalop.PhysicalTableScan, ds *logical
 		if col.VirtualExpr == nil {
 			continue
 		}
-		if slices.ContainsFunc(ds.ColsRequiringFullLen, func(used *expression.Column) bool {
-			return used.UniqueID == col.UniqueID
-		}) {
+		if !ds.CanPruneFilterOnlyColumn(col) {
 			return
 		}
 		replacement, ok := mppVirtualColumnExpr(exprCtx, col, mppVersion)

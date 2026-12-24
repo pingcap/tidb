@@ -383,4 +383,24 @@ func TestMPPVirtualIntegerFilter(t *testing.T) {
 	require.NotRegexp(t, `Selection[^]]*mpp\[tiflash\][^]]*abs\(`, narrow)
 	projected := fmt.Sprint(tk.MustQuery("explain format='brief' select b from t where b = 2").Rows())
 	require.NotRegexp(t, `Selection[^]]*mpp\[tiflash\][^]]*abs\(`, projected)
+
+	// Limit and Join may choose the virtual column as an output placeholder
+	// after the DataSource has recorded the columns requested by its parent.
+	for _, tc := range []struct {
+		name, query, expected string
+	}{
+		{"Limit", "select 1 from t where alias_col <> 0 limit 1", "1"},
+		{"CrossJoin", "select count(*) from t x cross join t y where x.alias_col <> 0 and y.alias_col <> 0", "4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("set tidb_allow_mpp=on, tidb_allow_tiflash_cop=off, tidb_enforce_mpp=on")
+			tk.MustExec("set tidb_isolation_read_engines='tiflash,tidb', tidb_opt_broadcast_cartesian_join=2")
+			for _, version := range []int{3, 4} {
+				tk.MustExec(fmt.Sprintf("set mpp_version=%d", version))
+				tk.MustQuery(tc.query).Check(testkit.Rows(tc.expected))
+			}
+		})
+	}
 }

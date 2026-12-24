@@ -135,12 +135,12 @@ type DataSource struct {
 	// It is used to decide whether single scan is enough when reading from an index.
 	ColsRequiringFullLen []*expression.Column
 
-	// PartialIndexParentSchema is set after logical pruning for direct consumers
+	// PostPruningParentSchema is set after logical pruning for direct consumers
 	// that resolve their inputs by column ID. Their output may include a
 	// placeholder chosen after PruneColumns recorded ColsRequiringFullLen.
 	// TODO: Remove this field once DataSource tracks columns used internally
 	// separately from its required output columns, including parent-selected placeholders.
-	PartialIndexParentSchema *expression.Schema
+	PostPruningParentSchema *expression.Schema
 
 	// AccessPathMinSelectivity is the minimal selectivity among the access paths.
 	// It's calculated after we generated the access paths and estimated row count for them, and before entering findBestTask.
@@ -1018,12 +1018,24 @@ func (ds *DataSource) HasMatchedNotNullNonKeyPredicate(index *model.IndexInfo) b
 	return false
 }
 
+// CanPruneFilterOnlyColumn reports whether a scan can omit col from its output
+// once the access path has handled all filters that reference it. The parent
+// may have picked col as a placeholder after DataSource.PruneColumns ran.
+func (ds *DataSource) CanPruneFilterOnlyColumn(col *expression.Column) bool {
+	if ds.PostPruningParentSchema == nil || ds.ColsRequiringFullLen == nil {
+		return false
+	}
+	return !ds.PostPruningParentSchema.Contains(col) && !slices.ContainsFunc(ds.ColsRequiringFullLen, func(used *expression.Column) bool {
+		return used.UniqueID == col.UniqueID
+	})
+}
+
 // NotNullIndexSchema returns the ordinary index reader's output when the
 // only unavailable column is used exclusively by the index's IS NOT NULL
 // predicate. A nil result keeps the original lookup path.
 func (ds *DataSource) NotNullIndexSchema(path *util.AccessPath) *expression.Schema {
 	predicate := path.NotNullPredicate
-	if predicate == nil || ds.PartialIndexParentSchema == nil || ds.ColsRequiringFullLen == nil {
+	if predicate == nil {
 		return nil
 	}
 	if len(path.TableFilters) != 1 || !predicate.Equals(path.TableFilters[0]) {
@@ -1036,7 +1048,7 @@ func (ds *DataSource) NotNullIndexSchema(path *util.AccessPath) *expression.Sche
 	col := notNullIndexColumn(predicate)
 	schema := ds.Schema()
 	pos := schema.ColumnIndex(col)
-	if pos < 0 || ds.PartialIndexParentSchema.Contains(col) || expression.NewSchema(ds.ColsRequiringFullLen...).Contains(col) {
+	if pos < 0 || !ds.CanPruneFilterOnlyColumn(col) {
 		return nil
 	}
 	// The reader must still return at least one column.
