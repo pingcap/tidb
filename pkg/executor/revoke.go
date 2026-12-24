@@ -202,6 +202,26 @@ func (e *RevokeExec) revokeOneUser(ctx context.Context, internalSession sessionc
 		}
 	}
 
+	if e.Level.Level == ast.GrantLevelTable {
+		var tbl table.Table
+		for _, priv := range e.Privs {
+			if priv.Priv == mysql.UsagePriv && len(priv.Cols) > 0 {
+				if tbl == nil {
+					var err error
+					_, tbl, err = getTargetSchemaAndTable(ctx, e.Ctx(), dbName, e.Level.TableName, e.is)
+					if err != nil {
+						return err
+					}
+				}
+				for _, c := range priv.Cols {
+					if table.FindCol(tbl.Cols(), c.Name.L) == nil {
+						return errors.Errorf("Unknown column: %s", c.Name.O)
+					}
+				}
+			}
+		}
+	}
+
 	for _, priv := range e.Privs {
 		err := e.revokePriv(ctx, internalSession, priv, user, host)
 		if err != nil {

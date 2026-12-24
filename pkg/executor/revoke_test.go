@@ -272,8 +272,14 @@ func TestRevokeScopedUsage(t *testing.T) {
 	tk.MustQuery(`SELECT Table_name FROM mysql.tables_priv WHERE User='u_usage' AND Host='localhost'`).Check(testkit.Rows())
 	tk.MustQuery(`SELECT Column_name FROM mysql.columns_priv WHERE User='u_usage' AND Host='localhost'`).Check(testkit.Rows())
 
+	// Column-scoped REVOKE USAGE still validates target table and column existence.
+	err := tk.ExecToErr(`REVOKE USAGE (c_missing) ON usage_db.t1 FROM 'u_usage'@'localhost'`)
+	require.ErrorContains(t, err, "Unknown column: c_missing")
+	err = tk.ExecToErr(`REVOKE USAGE (c1) ON usage_db.missing_tbl FROM 'u_usage'@'localhost'`)
+	require.ErrorContains(t, err, "Table 'usage_db.missing_tbl' doesn't exist")
+
 	// Revoking actual privileges (or mixed USAGE + actual privileges / GRANT OPTION) without an existing row must still fail.
-	err := tk.ExecToErr(`REVOKE SELECT ON usage_db.* FROM 'u_usage'@'localhost'`)
+	err = tk.ExecToErr(`REVOKE SELECT ON usage_db.* FROM 'u_usage'@'localhost'`)
 	require.ErrorContains(t, err, "There is no such grant defined for user 'u_usage' on host 'localhost' on database usage_db")
 	err = tk.ExecToErr(`REVOKE SELECT ON usage_db.t1 FROM 'u_usage'@'localhost'`)
 	require.ErrorContains(t, err, "There is no such grant defined for user 'u_usage' on host 'localhost' on table usage_db.t1")
