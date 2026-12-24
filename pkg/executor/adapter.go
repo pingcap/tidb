@@ -55,6 +55,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	"github.com/pingcap/tidb/pkg/plugin"
+	"github.com/pingcap/tidb/pkg/resourcegroup"
 	"github.com/pingcap/tidb/pkg/resourcegroup/runaway"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/sessionstates"
@@ -2882,6 +2883,25 @@ func (*subqueryKeyCounter) BeforeCopRequest(*tikvrpc.Request) error { return nil
 func (*subqueryKeyCounter) CheckAction() rmpb.RunawayAction         { return rmpb.RunawayAction_NoneAction }
 func (*subqueryKeyCounter) CheckRuleKillAction() (string, bool)     { return "", false }
 func (*subqueryKeyCounter) ResetTotalProcessedKeys()                {}
+func (c *subqueryKeyCounter) ProcessedKeys() int64                  { return c.keys.Load() }
+
+type writeRetryKey struct{}
+
+type writeRetryUsage struct {
+	ru   *util.RUDetails
+	keys int64
+}
+
+// WithWriteRetryUsage saves work from the failed attempt. Only prepareRunaway
+// knows whether the new plan and effective DML mode qualify for write checks.
+func WithWriteRetryUsage(ctx, previous context.Context, checker resourcegroup.RunawayChecker) context.Context {
+	var usage writeRetryUsage
+	usage.ru, _ = previous.Value(util.RUDetailsCtxKey).(*util.RUDetails)
+	if w, ok := checker.(resourcegroup.WriteRunawayChecker); ok {
+		usage.keys = w.ProcessedKeys()
+	}
+	return context.WithValue(ctx, writeRetryKey{}, usage)
+}
 
 // supportsWriteRunaway limits the pre-commit runaway check to a single buffered autocommit DML statement.
 func (a *ExecStmt) supportsWriteRunaway(ctx context.Context) bool {
@@ -2946,11 +2966,19 @@ func (a *ExecStmt) prepareRunaway(ctx context.Context, rm *runaway.Manager) (con
 		sc.RunawayChecker = checker
 		return ctx, nil
 	}
+	// Transaction replay already reuses the previous checker and RU. Only
+	// a new ExecStmt needs the usage saved by the server.
+	var prior writeRetryUsage
 	if ru == nil {
 		ru, _ = ctx.Value(util.RUDetailsCtxKey).(*util.RUDetails)
+		prior, _ = ctx.Value(writeRetryKey{}).(writeRetryUsage)
 	}
 	if ru == nil {
 		ru = util.NewRUDetails()
+	}
+	// Binary prepared execution already shares the same counter.
+	if prior.ru != nil && prior.ru != ru {
+		ru.Merge(prior.ru)
 	}
 	w := checker.NewWriteChecker(ctx, ru, func() {
 		// The background monitor runs in a separate goroutine, so it cannot
@@ -2961,8 +2989,12 @@ func (a *ExecStmt) prepareRunaway(ctx context.Context, rm *runaway.Manager) (con
 	// Replacing the counter transfers planning work once, even on a retry.
 	pending, _ := sc.RunawayChecker.(*subqueryKeyCounter)
 	a.writeRunaway, sc.RunawayChecker = w, w
-	if pending != nil {
-		if err := w.CheckThresholds(nil, pending.keys.Load(), nil); err != nil {
+	if pending != nil || prior.keys > 0 {
+		keys := prior.keys
+		if pending != nil {
+			keys += pending.ProcessedKeys()
+		}
+		if err := w.CheckThresholds(nil, keys, nil); err != nil {
 			return ctx, err
 		}
 	}

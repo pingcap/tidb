@@ -304,6 +304,16 @@ func TestAutocommitWriteRunaway(t *testing.T) {
 			defer tk.MustExec("set @@tidb_enable_collect_execution_info = @saved_collect")
 			for _, mode := range []string{"on", "off"} {
 				tk.MustExec("set @@tidb_enable_collect_execution_info = " + mode)
+				// Ordinary reads and explicit transactions retain the legacy
+				// behavior. Only buffered writes count scans with collection off.
+				if mode == "off" {
+					tk.MustQuery("select sum(id) from scalar_src").Check(testkit.Rows("7260"))
+					tk.MustExec("begin")
+					tk.MustExec("insert into scalar_dst select id from scalar_src")
+					tk.MustExec("rollback")
+				} else {
+					require.ErrorContains(t, tk.QueryToErr("select sum(id) from scalar_src"), "ProcessedKeys = 120(100)")
+				}
 				tk.MustGetErrCode("insert into scalar_dst values ((select sum(id) from scalar_src))", mysql.ErrResourceGroupQueryRunawayInterrupted)
 				// Combine 60 keys from optimization and 60 from execution.
 				tk.MustGetErrCode("insert into scalar_dst select (select sum(id) from scalar_src where id <= 60) from scalar_src where id > 60", mysql.ErrResourceGroupQueryRunawayInterrupted)

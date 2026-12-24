@@ -119,7 +119,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/traceevent"
 	"github.com/pingcap/tidb/pkg/util/tracing"
 	"github.com/prometheus/client_golang/prometheus"
-	clientutil "github.com/tikv/client-go/v2/util"
 	"go.uber.org/zap"
 )
 
@@ -1979,13 +1978,7 @@ func (cc *clientConn) handleQuery(ctx context.Context, sql string) (err error) {
 			// Save the point plan in Session, so we don't need to build the point plan again.
 			cc.ctx.SetValue(plannercore.PointPlanKey, plannercore.PointPlanVal{Plan: pointPlans[i]})
 		}
-		// Write admission counts work from failed attempts. Text reads have
-		// always started each TiFlash fallback or RC retry with fresh RU.
-		stmtCtx := ctx
-		if shouldShareWriteRU(stmt, sessVars) {
-			stmtCtx = context.WithValue(ctx, clientutil.RUDetailsCtxKey, clientutil.NewRUDetails())
-		}
-		err = cc.runStmtWithRetry(stmtCtx, func(tiFlashErr error) (stmtRetrySafety, error) {
+		err = cc.runStmtWithRetry(ctx, func(stmtCtx context.Context, tiFlashErr error) (stmtRetrySafety, error) {
 			warns := parserWarns
 			if tiFlashErr != nil {
 				// Text execution attaches fallback and parser warnings before writing results.
@@ -2003,25 +1996,6 @@ func (cc *clientConn) handleQuery(ctx context.Context, sql string) (err error) {
 	}
 
 	return err
-}
-
-func shouldShareWriteRU(stmt ast.StmtNode, vars *variable.SessionVars) bool {
-	if execute, ok := stmt.(*ast.ExecuteStmt); ok {
-		stmt = preparedStmtNode(execute, vars)
-	}
-	switch stmt.(type) {
-	case *ast.InsertStmt, *ast.UpdateStmt, *ast.DeleteStmt:
-		return vars.IsAutocommit() && !vars.InTxn()
-	}
-	return false
-}
-
-func preparedStmtNode(execute *ast.ExecuteStmt, vars *variable.SessionVars) ast.StmtNode {
-	prepared, err := plannercore.GetPreparedStmt(execute, vars)
-	if err != nil || prepared.PreparedAst == nil {
-		return nil
-	}
-	return prepared.PreparedAst.Stmt
 }
 
 // prefetchPointPlanKeys extracts the point keys in multi-statement query,
@@ -2250,10 +2224,11 @@ unwrapStmt:
 	for {
 		switch wrappedStmt := stmt.(type) {
 		case *ast.ExecuteStmt:
-			stmt = preparedStmtNode(wrappedStmt, sessVars)
-			if stmt == nil {
+			prepared, err := plannercore.GetPreparedStmt(wrappedStmt, sessVars)
+			if err != nil || prepared.PreparedAst == nil {
 				return false
 			}
+			stmt = prepared.PreparedAst.Stmt
 		case *ast.TraceStmt:
 			stmt = wrappedStmt.Stmt
 		case *ast.ExplainStmt:
@@ -2292,7 +2267,6 @@ func (cc *clientConn) handleStmt(
 	ctx context.Context, stmt ast.StmtNode,
 	warns []contextutil.SQLWarn, lastStmt bool,
 ) (stmtRetrySafety, error) {
-	ctx = execdetails.ContextWithMissingExecDetailsInitialized(ctx)
 	reg := trace.StartRegion(ctx, "ExecuteStmt")
 	cc.audit(context.Background(), plugin.Starting)
 	retrySafety := stmtRetrySafe

@@ -1763,6 +1763,32 @@ func TestTiFlashFallback(t *testing.T) {
 
 	require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/store/mockstore/unistore/BatchCopRpcErrtiflash0", "return(\"tiflash0\")"))
 	testFallbackWork(t, tk, cc, "select count(*) from t")
+	if kerneltype.IsClassic() {
+		t.Run("write processed keys", func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("set sql_mode='', tidb_allow_fallback_to_tikv='tiflash', tidb_allow_batch_cop=1, tidb_allow_mpp=0, tidb_allow_tiflash_cop=on")
+			tk.MustExec("create table keysrc(id int primary key)")
+			tk.MustExec("insert into keysrc with recursive s(n) as (select 1 union all select n+1 from s where n < 30) select n from s")
+			tk.MustExec("create table dst(id int)")
+			tk.MustExec("create resource group key_rg ru_per_sec=10000 query_limit=(processed_keys=100 action=kill)")
+			tk.MustExec("set resource group key_rg")
+			conn := &clientConn{
+				alloc:      arena.NewAllocator(1024),
+				chunkAlloc: chunk.NewAllocator(),
+				pkt:        packetio.NewForTest(bufio.NewWriter(bytes.NewBuffer(nil))),
+			}
+			conn.SetCtx(&TiDBContext{Session: tk.Session(), stmts: make(map[int]*TiDBStatement)})
+			// The scalar subquery scans 30 keys before the timeout. Fallback
+			// scans those 30 again and another 50 from t.
+			sql := "insert into dst select /*+ read_from_storage(tiflash[t]) */ sum(a)+(select sum(id) from keysrc) from t"
+			require.ErrorContains(t, conn.handleQuery(t.Context(), sql), "ProcessedKeys = 110(100)")
+			stmt, _, _, err := conn.ctx.Prepare(sql)
+			require.NoError(t, err)
+			require.ErrorContains(t, conn.executePlanCacheStmt(t.Context(), stmt, nil, false), "ProcessedKeys = 110(100)")
+			tk.MustQuery("select * from dst").Check(testkit.Rows())
+		})
+	}
 	require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/store/mockstore/unistore/BatchCopRpcErrtiflash0"))
 
 	require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/store/mockstore/unistore/batchCopRecvTimeout", "return(true)"))

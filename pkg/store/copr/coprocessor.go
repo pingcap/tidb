@@ -2930,6 +2930,9 @@ func (worker *copIteratorWorker) getLockResolverDetails() *util.ResolveLockDetai
 func (worker *copIteratorWorker) handleCollectExecutionInfo(bo *Backoffer, rpcCtx *tikv.RPCContext, resp *copResponse) error {
 	if worker.stats != nil {
 		worker.collectCopRuntimeStats(bo, rpcCtx, resp)
+	} else if _, ok := worker.req.RunawayChecker.(resourcegroup.WriteRunawayChecker); !ok {
+		// Preserve the legacy read path when execution statistics are off.
+		return nil
 	}
 	if checker := worker.req.RunawayChecker; checker != nil {
 		// Charge each response once, even when execution statistics are disabled.

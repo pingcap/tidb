@@ -112,7 +112,7 @@ func (w *WriteChecker) observe(remaining float64) {
 		return
 	}
 	now := time.Now()
-	cause := w.exceedsThresholds(now, w.RUDetails, atomic.LoadInt64(&w.totalProcessedKeys))
+	cause := w.exceedsThresholds(now, w.RUDetails, w.ProcessedKeys())
 	if cause == "" && remaining > 0 && w.ruThreshold > 0 {
 		actual := w.RUDetails.RRU() + w.RUDetails.WRU()
 		if actual+remaining >= float64(w.ruThreshold) {
@@ -202,6 +202,11 @@ func (w *WriteChecker) BeforeCopRequest(req *tikvrpc.Request) error {
 	}
 	w.setCopDeadline(req, time.Now())
 	return w.killErrorLocked()
+}
+
+// ProcessedKeys returns the scan count to carry into a statement retry.
+func (w *WriteChecker) ProcessedKeys() int64 {
+	return atomic.LoadInt64(&w.totalProcessedKeys)
 }
 
 // ResetTotalProcessedKeys is a no-op for writes. Each Cop iterator calls it

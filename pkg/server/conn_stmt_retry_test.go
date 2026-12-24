@@ -120,7 +120,7 @@ func TestRunStmtWithRetry(t *testing.T) {
 			cc := &clientConn{}
 			cc.SetCtx(&TiDBContext{Session: &stmtAttemptSession{vars: vars}})
 			attempts := 0
-			err := cc.runStmtWithRetry(ctx, func(fallbackErr error) (stmtRetrySafety, error) {
+			err := cc.runStmtWithRetry(ctx, func(_ context.Context, fallbackErr error) (stmtRetrySafety, error) {
 				attempts++
 				if attempts == 1 {
 					require.Nil(t, fallbackErr)
@@ -179,7 +179,7 @@ func TestRunStmtWithRetryRestoresState(t *testing.T) {
 					retryErr := errors.New("retry failed")
 					attempts := 0
 					run := func() {
-						err := cc.runStmtWithRetry(context.Background(), func(fallbackErr error) (stmtRetrySafety, error) {
+						err := cc.runStmtWithRetry(context.Background(), func(_ context.Context, fallbackErr error) (stmtRetrySafety, error) {
 							attempts++
 							if attempts == 1 {
 								return stmtRetrySafe, storeerr.ErrTiFlashServerTimeout
@@ -296,8 +296,12 @@ func TestRunawayReadRetry(t *testing.T) {
 	tk.MustExec("use test")
 	tk.MustExec("create resource group retry_rg ru_per_sec=10000 query_limit=(ru=100 action=kill)")
 	tk.MustExec("create table src(id int primary key)")
-	tk.MustExec("insert into src values (1)")
-	for _, scenario := range []string{"text-tiflash", "execute-tiflash", "text-rc-check-ts", "binary-tiflash"} {
+	tk.MustExec("insert into src values (1), (2), (3)")
+	scenarios := []string{"text-tiflash", "execute-tiflash", "text-rc-check-ts", "binary-tiflash"}
+	if kerneltype.IsClassic() {
+		scenarios = append(scenarios, "pipelined", "batch-insert", "batch-delete")
+	}
+	for _, scenario := range scenarios {
 		t.Run(scenario, func(t *testing.T) {
 			tk := testkit.NewTestKit(t, store)
 			tk.MustExec("use test")
@@ -312,6 +316,25 @@ func TestRunawayReadRetry(t *testing.T) {
 				tk.MustExec("set tx_isolation='READ-COMMITTED'")
 				tk.MustExec("begin pessimistic")
 				defer tk.MustExec("rollback")
+			case "pipelined":
+				tk.MustExec("set sql_mode=''")
+				tk.MustExec("create table pipelined_dst(id int)")
+				tk.MustExec("set tidb_dml_type='bulk', tidb_constraint_check_in_place=off")
+				sql = "insert into pipelined_dst select id from src"
+			case "batch-insert", "batch-delete":
+				tk.MustExec("set sql_mode=''")
+				tk.MustExec("set @saved_batch = @@global.tidb_enable_batch_dml")
+				tk.MustExec("set global tidb_enable_batch_dml=on")
+				defer tk.MustExec("set global tidb_enable_batch_dml=@saved_batch")
+				tk.MustExec("set tidb_batch_insert=on, tidb_batch_delete=on, tidb_dml_batch_size=2")
+				if scenario == "batch-insert" {
+					tk.MustExec("create table batch_dst(id int)")
+					sql = "insert into batch_dst select id from src"
+				} else {
+					tk.MustExec("create table batch_src like src")
+					tk.MustExec("insert into batch_src select id from src")
+					sql = "delete from batch_src where id > 0"
+				}
 			}
 			se := &stmtAttemptSession{Session: tk.Session(), vars: tk.Session().GetSessionVars()}
 			attempts := 0
@@ -561,8 +584,8 @@ func TestLoadDataLocalRetrySafety(t *testing.T) {
 			if tt.local {
 				stmt.FileLocRef = ast.FileLocClient
 			}
-			err := cc.runStmtWithRetry(context.Background(), func(error) (stmtRetrySafety, error) {
-				safety, err := cc.handleStmt(context.Background(), stmt, nil, true)
+			err := cc.runStmtWithRetry(context.Background(), func(ctx context.Context, _ error) (stmtRetrySafety, error) {
+				safety, err := cc.handleStmt(ctx, stmt, nil, true)
 				require.Equal(t, stmtRetrySafety(!tt.local), safety)
 				return safety, err
 			})
