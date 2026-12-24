@@ -79,6 +79,10 @@ func (e *TraceExec) Next(ctx context.Context, req *chunk.Chunk) error {
 	// For audit log plugin to set the correct statement.
 	stmtCtx := e.Ctx().GetSessionVars().StmtCtx
 	defer func() {
+		// Hand over the SET_VAR restore info of the traced statement, otherwise the hinted values leak into the session.
+		for name, val := range e.Ctx().GetSessionVars().StmtCtx.SetVarHintRestore {
+			stmtCtx.AddSetVarHintRestore(name, val)
+		}
 		e.Ctx().GetSessionVars().StmtCtx = stmtCtx
 	}()
 

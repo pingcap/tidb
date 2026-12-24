@@ -57,6 +57,25 @@ func TestTraceExec(t *testing.T) {
 	tk.MustExec("trace format='log' insert into trace (c1, c2, c3) values (1, 2, 3)")
 	rows = tk.MustQuery("trace format='log' select * from trace where id = 0;").Rows()
 	require.GreaterOrEqual(t, len(rows), 1)
+
+	// SET_VAR hints only affect the traced statement, see issue #74681.
+	tk.MustExec("create session binding for select c2 from trace where c2 = 1 using select /*+ SET_VAR(tidb_max_keys_read=999) */ c2 from trace where c2 = 1")
+	for _, sql := range []string{
+		"trace format='row' select /*+ SET_VAR(tidb_max_keys_read=999) */ * from trace",
+		"trace format='json' select /*+ SET_VAR(tidb_max_keys_read=999) */ * from trace",
+		"trace format='log' select /*+ SET_VAR(tidb_max_keys_read=999) */ * from trace",
+		// The traced statement fails after the hint has been applied.
+		"trace select /*+ SET_VAR(tidb_max_keys_read=999) */ no_such_column from trace",
+		// The hint comes from a binding.
+		"trace select c2 from trace where c2 = 1",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			tk := testkit.NewTestKitWithSession(t, store, tk.Session())
+			tk.MustExec("set @@session.tidb_max_keys_read = 7")
+			tk.MustQuery(sql)
+			tk.MustQuery("select @@session.tidb_max_keys_read").Check(testkit.Rows("7"))
+		})
+	}
 }
 
 func rowsOrdered(rows [][]any) bool {
