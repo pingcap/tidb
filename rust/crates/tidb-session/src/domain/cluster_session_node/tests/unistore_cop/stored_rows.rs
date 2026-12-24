@@ -32,6 +32,9 @@ go_answers! { "stored_rows_go.txt":
     interval_amount_formats,
     interval_arithmetic_of_columns,
     invalid_date_arithmetic,
+    /// A locking read that fails under lazy uniqueness checking keeps the
+    /// transaction; only a failed write ends it.
+    lazy_uniqueness_locking_read,
     partition_columns,
     renamed_parent,
     row_id,

@@ -651,3 +651,22 @@ select id from yy where yn = date'2024-01-02' order by id
 delete from yy where yn > date'2024-01-02'
 select id from yy order by id
 => RS 1;2;3;4
+## lazy_uniqueness_locking_read
+create database ld
+use ld
+create table l(a int primary key, b int, unique key(b))
+insert into l values(1,1),(2,2),(3,3)
+set tidb_constraint_check_in_place_pessimistic=0
+begin pessimistic
+insert into l values(10,10)
+select (select a from l) from l for update
+=> ERR 1242 Subquery returns more than 1 row
+select count(*) from l
+=> RS 4
+explain analyze select a from l where b = (select a from l) for update
+=> ERR 1242 Subquery returns more than 1 row
+select count(*) from l
+=> RS 4
+commit
+select count(*) from l
+=> RS 4

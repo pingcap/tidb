@@ -46,6 +46,9 @@ go_answers! { "expression_answers_go.txt":
     timestampadd_forms,
     utf8mb4_hex,
     wrong_clock_values,
+    /// DATE_ADD of a zero month or day: the row body of the string signature
+    /// has its own check, the others fail in `GoTime`.
+    zero_month_arithmetic,
 }
 
 /// Go recovers a panic in `optimizeNoCache` and in `exec.Next`, and the

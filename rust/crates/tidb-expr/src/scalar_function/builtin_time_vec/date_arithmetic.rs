@@ -23,6 +23,17 @@ pub(in crate::scalar_function) fn eval_row(
     if date.is_null() {
         return Ok(Datum::Null);
     }
+    // Only the row body of `builtinAddSubDateAsStringSig` checks this.
+    let as_string = function.get_static_type().is_some_and(|field| field.eval_type() == EvalType::String);
+    if let Datum::Time(time) = &date {
+        if as_string && time.invalid_zero() {
+            crate::expression_errors::handle_truncate(
+                ctx,
+                &tidb_datatype::types_errors::wrong_value_text("datetime", time),
+            )?;
+            return Ok(Datum::Null);
+        }
+    }
     let amount_field = function.args[1].static_type().expect("interval type");
     let mut amount = super::super::eval_numeric_row(&function.args[1], ctx, row, amount_field.eval_type())?;
     if amount_field.is_unsigned() {
@@ -442,7 +453,7 @@ fn shift_time(
         Err(_) => {
             crate::expression_errors::handle_truncate(
                 ctx,
-                &tidb_datatype::types_errors::wrong_value_text("time", &time),
+                &tidb_datatype::types_errors::wrong_value_text("time", time.core_time()),
             )?;
             return Ok(None);
         }

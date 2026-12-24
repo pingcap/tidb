@@ -2043,3 +2043,26 @@ select date_add(123, interval 1 day)
 => RS 2000-01-24
 show warnings
 => RS 
+## zero_month_arithmetic
+create database dd
+use dd
+create table z(id int primary key, s varchar(30), dt datetime)
+set sql_mode=''
+insert into z values(1,'2020-00-01','2020-00-01'),(2,'2020-01-00 01:02:03','2020-01-00 01:02:03'),(3,'2020-01-31','2020-01-31')
+select date_add('2020-00-01',interval 1 day), date_sub('2020-01-00 01:02:03',interval 1 hour), date_add(20200001,interval 1 day)
+=> RS NULL|NULL|NULL
+show warnings
+=> RS Warning|1292|Incorrect datetime value: '2020-00-01';Warning|1292|Incorrect datetime value: '2020-01-00 01:02:03.000000';Warning|1292|Incorrect datetime value: '2020-00-01'
+select date_add(cast('2020-00-01' as datetime),interval 1 day)
+=> RS NULL
+show warnings
+=> RS Warning|1292|Incorrect time value: '{2020 0 1 0 0 0 0}'
+select id, date_add(s,interval 1 day), date_add(dt,interval 1 day), date_add(dt,interval '1' day) from z order by id
+=> RS 1|NULL|NULL|NULL;2|NULL|NULL|NULL;3|2020-02-01|2020-02-01 00:00:00|2020-02-01 00:00:00
+show warnings
+=> RS Warning|1292|Incorrect time value: '{2020 0 1 0 0 0 0}';Warning|1292|Incorrect time value: '{2020 1 0 1 2 3 0}';Warning|1292|Incorrect time value: '{2020 0 1 0 0 0 0}';Warning|1292|Incorrect time value: '{2020 1 0 1 2 3 0}';Warning|1292|Incorrect time value: '{2020 0 1 0 0 0 0}';Warning|1292|Incorrect time value: '{2020 1 0 1 2 3 0}'
+set sql_mode='STRICT_TRANS_TABLES,NO_ZERO_IN_DATE'
+select date_add('2020-00-01',interval 1 day)
+=> RS NULL
+show warnings
+=> RS Warning|1292|Incorrect datetime value: '2020-00-01'

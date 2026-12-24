@@ -293,7 +293,7 @@ impl StatementLifecycle<'_> {
         self.publish_buffer_metrics();
         self.session.finish_statement_lock_details(outcome.is_ok());
         if outcome.is_err()
-            && (is_dml || shape == StatementReadShape::LockingRead)
+            && is_dml
             && self
                 .txn
                 .explicit()
@@ -301,7 +301,8 @@ impl StatementLifecycle<'_> {
             && self.session.in_transaction()
             && !self.session.pessimistic_constraint_check_in_place()
         {
-            // Go handlePessimisticDML: with deferred uniqueness we cannot
+            // Go handlePessimisticDML, which a locking read does not enter
+            // (`handlePessimisticSelectForUpdate`): with deferred uniqueness we cannot
             // identify which earlier statement caused the terminal failure.
             // End the SQL and native owners after releasing the statement stage.
             // Go `RollbackTxn`: the session half, then the store's.
