@@ -4601,7 +4601,31 @@ func (b *PlanBuilder) buildSelectPlanOfInsert(ctx context.Context, insert *ast.I
 	return nil
 }
 
+func (b *PlanBuilder) parseImportSource(path string) (*url.URL, error) {
+	u, err := objstore.ParseRawURL(path)
+	if err != nil {
+		return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(importdef.ImportIntoDataSource, "invalid storage URL")
+	}
+	if !objstore.IsLocal(u) {
+		allowed, err := objstore.IsAllowedEndpoint(u, b.ctx.GetSessionVars().GlobalVarsAccessor)
+		if err != nil {
+			return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(importdef.ImportIntoDataSource, "invalid storage URL query")
+		}
+		if !allowed {
+			return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(importdef.ImportIntoDataSource, "storage endpoint is not allowed by "+vardef.TiDBCloudStorageAllowedEndpoints)
+		}
+	}
+	return u, nil
+}
+
 func (b *PlanBuilder) buildLoadData(ctx context.Context, ld *ast.LoadDataStmt) (base.Plan, error) {
+	// LOCAL paths name client files and must not be interpreted as storage URLs.
+	if ld.FileLocRef == ast.FileLocServerOrRemote {
+		if _, err := b.parseImportSource(ld.Path); err != nil {
+			return nil, err
+		}
+	}
+
 	mockTablePlan := logicalop.LogicalTableDual{}.Init(b.ctx, b.getSelectOffset())
 	var (
 		err     error
@@ -4850,9 +4874,15 @@ func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStm
 	)
 
 	if ld.Select == nil {
+<<<<<<< HEAD
 		u, err := url.Parse(ld.Path)
 		if err != nil {
 			return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(ImportIntoDataSource, err.Error())
+=======
+		u, err := b.parseImportSource(ld.Path)
+		if err != nil {
+			return nil, err
+>>>>>>> c7dce8a94f0 (executor, session: share an endpoint allowlist for IMPORT INTO and LOAD DATA (#75237))
 		}
 		importFromServer = objstore.IsLocal(u)
 		if semv1.IsEnabled() {
@@ -4860,10 +4890,15 @@ func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStm
 				return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("IMPORT INTO from server disk")
 			}
 		}
+<<<<<<< HEAD
 		// a nextgen cluster might be shared by multiple tenants, and they might
 		// share the same AWS role to access import-into source data bucket, this
 		// external ID can be used to restrict the access only to the current tenant.
 		// when SEM enabled, we need set it.
+=======
+		// A NextGen cluster might be shared by multiple tenants that use the
+		// same AWS role. The external ID restricts access to the intended tenant.
+>>>>>>> c7dce8a94f0 (executor, session: share an endpoint allowlist for IMPORT INTO and LOAD DATA (#75237))
 		if kerneltype.IsNextGen() && sem.IsEnabled() && objstore.IsS3Like(u) {
 			if err := checkNextGenS3PathWithSem(u); err != nil {
 				return nil, err

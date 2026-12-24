@@ -91,6 +91,130 @@ func TestSecurityEnhancedMode(t *testing.T) {
 	}
 }
 
+<<<<<<< HEAD
+=======
+func TestImportIntoEndpointDomains(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("create table test.t (id int)")
+	// An unknown option stops accepted sources before any storage access.
+	checkSource := func(t *testing.T, uri string, allowed bool) {
+		t.Helper()
+		sql := "IMPORT INTO test.t FROM '" + uri + "' WITH unknown_option=1"
+		if allowed {
+			require.ErrorIs(t, tk.QueryToErr(sql), exeerrors.ErrUnknownOption, objstore.RedactURL(uri))
+		} else {
+			err := tk.ExecToErr(sql)
+			require.ErrorIs(t, err, exeerrors.ErrLoadDataInvalidURI, objstore.RedactURL(uri))
+			require.ErrorContains(t, err, vardef.TiDBCloudStorageAllowedEndpoints)
+			require.NotContains(t, err.Error(), "secret-value")
+		}
+	}
+	const source = "s3://bucket/data.csv?access-key=ak&secret-access-key=secret-value&endpoint="
+	const custom = "https://bucket.region.example.com"
+	admin := testkit.NewTestKit(t, store)
+	for _, version := range []string{"disabled", "v1", "v2"} {
+		t.Run(version, func(t *testing.T) {
+			if fns, ok := semTestPatternFns[version]; ok {
+				fns[0](t, tk)
+				t.Cleanup(func() { fns[1](t, tk) })
+			}
+			checkSource(t, "gs://bucket/data.csv", true)
+			checkSource(t, source, true)
+			for _, scheme := range []string{"azure", "azblob"} {
+				checkSource(t, scheme+"://bucket/data.csv?account-name=account123&sas-token=secret-value", true)
+				checkSource(t, scheme+"://bucket/data.csv?account-name=invalid_name&sas-token=secret-value", false)
+			}
+			err := tk.ExecToErr("IMPORT INTO test.t FROM 's3://bucket/%zz?secret-access-key=secret-value'")
+			require.ErrorIs(t, err, exeerrors.ErrLoadDataInvalidURI)
+			require.NotContains(t, err.Error(), "secret-value")
+			const malformed = "gs://bucket/data.csv?region=%zz&secret-access-key=secret-value"
+			t.Run("malformed source query", func(t *testing.T) {
+				err := tk.ExecToErr("IMPORT INTO test.t FROM '" + malformed + "'")
+				require.ErrorIs(t, err, exeerrors.ErrLoadDataInvalidURI)
+				require.NotContains(t, err.Error(), "secret-value")
+			})
+			checkSource(t, source+"https://storage.googleapis.com", true)
+			checkSource(t, source+"https://oss-cn-hangzhou.aliyuncs.com", true)
+			checkSource(t, source+"http%3A%2F%2FSTORAGE.GOOGLEAPIS.COM%3A8080%2F", true)
+			for _, endpoint := range []string{
+				"https://s3.us-east-1.amazonaws.com", "https://s3.cn-north-1.amazonaws.com.cn",
+				"https://account.blob.core.windows.net", "https://ks3-cn-beijing.ksyuncs.com",
+				"https://tos-cn-beijing.ivolces.com", "https://tos-cn-shanghai.volces.com",
+				"https://cos.ap-beijing.myqcloud.com", "https://cos.ap-beijing.tencentcos.cn",
+				"https://obs.ap-southeast-1.myhuaweicloud.com", "https://obs.cn-north-1.myhwclouds.com",
+				"https://s3.bj.bcebos.com", "https://tos-s3-ap-southeast-1.bytepluses.com",
+				custom, "http://127.0.0.1", "http://[::1]", "https://aliyuncs.com",
+				"https://storage.googleapis.com.example.org", "https://oss-cn-hangzhou.aliyuncs.com.example.org",
+				"https://storage.googleapis.com@other.example.org", "https://other.example.org/storage.googleapis.com",
+				"https://storage.googleapis.com&ENDPOINT=http://localhost",
+				"https://storage.googleapis.com&endpoint=http://localhost", "https://%25zz",
+				"https://user:secret-value@storage.googleapis.com", "file://storage.googleapis.com",
+			} {
+				checkSource(t, source+endpoint, false)
+			}
+			checkSource(t, "gs://bucket/data.csv?endpoint=https://storage.googleapis.com", false)
+			checkSource(t, "oss://bucket/data.csv?endpoint=https://oss-cn-hangzhou.aliyuncs.com", false)
+			checkSource(t, "gcs://bucket/data.csv?EndPoint="+custom, false)
+			checkSource(t, "azblob://bucket/data.csv?%65ndpoint="+custom, false)
+			if kerneltype.IsClassic() || version == "disabled" {
+				err := tk.QueryToErr("IMPORT INTO test.t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='azblob://sort?account-name=invalid_name&sas-token=secret-value'")
+				require.ErrorIs(t, err, exeerrors.ErrLoadDataInvalidURI)
+				require.NotContains(t, err.Error(), "secret-value")
+				t.Run("malformed sort query", func(t *testing.T) {
+					err := tk.QueryToErr("IMPORT INTO test.t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='" + malformed + "'")
+					require.ErrorIs(t, err, exeerrors.ErrInvalidOptionVal)
+					require.NotContains(t, err.Error(), "secret-value")
+				})
+				for _, endpoint := range []string{custom, "https://s3.amazonaws.com"} {
+					err = tk.QueryToErr("IMPORT INTO test.t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='s3://sort?endpoint=" + endpoint + "'")
+					require.ErrorIs(t, err, exeerrors.ErrLoadDataInvalidURI)
+					require.ErrorContains(t, err, vardef.TiDBCloudStorageAllowedEndpoints)
+				}
+			}
+			admin.MustExec("set global tidb_cloud_storage_allowed_endpoints = '*.internal.example, *.Example.COM'")
+			t.Cleanup(func() { admin.MustExec("set global tidb_cloud_storage_allowed_endpoints = default") })
+			checkSource(t, source+custom, true)
+			checkSource(t, source+"https://storage.internal.example:8443", true)
+			checkSource(t, source+"https://storage.googleapis.com", true)
+			checkSource(t, source+"https://s3.amazonaws.com", false)
+			checkSource(t, "gs://bucket/data.csv?endpoint="+custom, true)
+			checkSource(t, source+"https://example.com", false)
+			checkSource(t, source+"https://notexample.com", false)
+			checkSource(t, source+"https://storage.example.com.other.org", false)
+			checkSource(t, source+custom+"&ENDPOINT=http://localhost", false)
+			if version == "disabled" {
+				// A later invalid option stops execution before storage access.
+				err := tk.QueryToErr("IMPORT INTO test.t FROM 'gs://bucket/data.csv' WITH cloud_storage_uri='s3://sort?endpoint=" + custom + "', __max_engine_size='invalid'")
+				require.ErrorIs(t, err, exeerrors.ErrInvalidOptionVal)
+				require.ErrorContains(t, err, "__max_engine_size")
+				tk.MustQuery("select @@global.tidb_cloud_storage_allowed_endpoints").Check(testkit.Rows("*.internal.example,*.example.com"))
+				require.ErrorIs(t, admin.ExecToErr("set global tidb_cloud_storage_allowed_endpoints = '*,bad..example'"), variable.ErrWrongValueForVar)
+				checkSource(t, source+custom, true)
+				admin.MustExec("set global tidb_cloud_storage_allowed_endpoints = '127.0.0.1,::1'")
+				checkSource(t, source+"http://127.0.0.1:9000", true)
+				checkSource(t, source+"http://127.0.0.2:9000", false)
+				checkSource(t, source+"http://[::1]:9000", true)
+				checkSource(t, source+"http://[::2]:9000", false)
+				admin.MustExec("set global tidb_cloud_storage_allowed_endpoints = ''")
+				checkSource(t, source+"http://127.0.0.1:9000", false)
+			}
+			admin.MustExec("set global tidb_cloud_storage_allowed_endpoints = 'db-tc'")
+			checkSource(t, source+"http://DB-TC:9000", true)
+			checkSource(t, source+"http://other.db-tc:9000", false)
+			checkSource(t, source+"http://db-tc.default.svc.cluster.local:9000", false)
+			admin.MustExec("set global tidb_cloud_storage_allowed_endpoints = '*'")
+			checkSource(t, source+custom, true)
+			checkSource(t, source+"http://localhost:9000", true)
+			checkSource(t, source+"http://127.0.0.1:9000", true)
+			checkSource(t, source+"https://user:secret-value@storage.example.org", false)
+			checkSource(t, source+"file://storage.example.org", false)
+			checkSource(t, "azblob://bucket/data.csv?account-name=invalid_name&sas-token=secret-value", false)
+		})
+	}
+}
+
+>>>>>>> c7dce8a94f0 (executor, session: share an endpoint allowlist for IMPORT INTO and LOAD DATA (#75237))
 func TestClassicS3ExternalID(t *testing.T) {
 	if kerneltype.IsNextGen() {
 		t.Skip("only for classic")

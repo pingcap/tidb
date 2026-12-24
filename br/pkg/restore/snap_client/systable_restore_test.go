@@ -393,7 +393,11 @@ func TestCheckPrivilegeTableRowsCollateCompatibility(t *testing.T) {
 //
 // The above variables are in the file br/pkg/restore/systable_restore.go
 func TestMonitorTheSystemTableIncremental(t *testing.T) {
+<<<<<<< HEAD
 	require.Equal(t, int64(256), session.CurrentBootstrapVersion)
+=======
+	require.Equal(t, int64(324), session.CurrentBootstrapVersion)
+>>>>>>> c7dce8a94f0 (executor, session: share an endpoint allowlist for IMPORT INTO and LOAD DATA (#75237))
 }
 
 func TestIsStatsTemporaryTable(t *testing.T) {

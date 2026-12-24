@@ -53,6 +53,14 @@ type Config struct {
 
 	// RestrictedSQL contains restricted SQL statements and rules
 	RestrictedSQL SQLRestriction `json:"restricted_sql"`
+<<<<<<< HEAD
+=======
+
+	// RestrictedHints is the list of optimizer hints stripped from queries and
+	// bindings with a warning. A hint that overrides a system variable (see
+	// hintGuardVars) is only stripped while that variable is hidden or read-only.
+	RestrictedHints []string `json:"restricted_hints,omitempty"`
+>>>>>>> c7dce8a94f0 (executor, session: share an endpoint allowlist for IMPORT INTO and LOAD DATA (#75237))
 }
 
 // TableRestriction defines the configuration for a restricted table
