@@ -104,7 +104,7 @@ require (
 	github.com/pingcap/errors v0.11.5-0.20260508054701-306e305bcf41
 	github.com/pingcap/failpoint v0.0.0-20240528011301-b51a646c7c86
 	github.com/pingcap/fn v1.0.0
-	github.com/pingcap/kvproto v0.0.0-20261222101512-3f076c193c82
+	github.com/pingcap/kvproto v0.0.0-20261224171743-7c12e0e7ce17
 	github.com/pingcap/log v1.1.1-0.20261007233122-0034994d1a22
 	github.com/pingcap/metering_sdk v0.0.0-20261118092607-18aaee053664
 	github.com/pingcap/sysutil v1.0.1-0.20240311050922-ae81ee01f3a5
@@ -383,6 +383,6 @@ replace (
 	sourcegraph.com/sourcegraph/appdash-data => github.com/sourcegraph/appdash-data v0.0.0-20151005221446-73f23eafcf67
 )
 
-replace github.com/pingcap/kvproto v0.0.0-20261222101512-3f076c193c82 => github.com/exit-code-1/kvproto v0.0.0-20261222101512-3f076c193c82
+replace github.com/pingcap/kvproto v0.0.0-20261224171743-7c12e0e7ce17 => github.com/exit-code-1/kvproto v0.0.0-20261224171743-7c12e0e7ce17
 
-replace github.com/tikv/client-go/v2 v2.0.8-0.20261210061849-fd38ce5d11a7 => github.com/exit-code-1/client-go/v2 v2.0.0-20261224094756-411a07439ff1
+replace github.com/tikv/client-go/v2 v2.0.8-0.20261210061849-fd38ce5d11a7 => github.com/exit-code-1/client-go/v2 v2.0.0-20261224172317-32e87a0c0f70
