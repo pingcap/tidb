@@ -371,7 +371,7 @@ fn generate_and_index_merge_for_normal_index(
             let access_hashes = path
                 .access_conds
                 .iter()
-                .map(Expression::canonical_hash_code)
+                .map(Expression::hash_code_bytes)
                 .collect::<Vec<_>>();
             if access_hashes.iter().all(|hash| used_access.contains_key(hash)) {
                 continue;
@@ -395,10 +395,10 @@ fn generate_and_index_merge_for_normal_index(
         let covered_conditions = path.access_conds.iter().chain(&path.index_filters);
         let not_covered_hashes = not_covered
             .iter()
-            .map(Expression::canonical_hash_code)
+            .map(Expression::hash_code_bytes)
             .collect::<HashSet<_>>();
         for condition in covered_conditions {
-            let hash = condition.canonical_hash_code();
+            let hash = condition.hash_code_bytes();
             if !not_covered_hashes.contains(&hash) {
                 covered.insert(hash);
             }
@@ -411,7 +411,7 @@ fn generate_and_index_merge_for_normal_index(
     if partials.is_empty() || (partials.len() == 1 && !composed_with_mv_index) {
         return None;
     }
-    final_filters.retain(|condition| covered.insert(condition.canonical_hash_code()));
+    final_filters.retain(|condition| covered.insert(condition.hash_code_bytes()));
     if tidb_expr::expr_util::predicates::maybe_over_optimized_4_plan_cache(
         use_plan_cache,
         &partial_filters,

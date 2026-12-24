@@ -415,8 +415,10 @@ impl KvTableBackfill for TableCommon {
             let mut pending = Vec::with_capacity(entries.len());
             for entry in entries {
                 if index.read().unique {
+                    // The row a key belongs to: a global index's entry names its
+                    // partition too, since partitions number rows on their own.
                     let existing = match filed.get(&entry.key) {
-                        Some(owner) => Some(owner.clone()),
+                        Some(owner) => Some((owner.clone(), physical_id)),
                         None => match store.get(&Key::from_bytes(entry.key.clone())) {
                             Ok(value) if !value.is_empty() => {
                                 if entry.distinct {
@@ -430,9 +432,9 @@ impl KvTableBackfill for TableCommon {
                                                     "index value contains no handle".to_owned(),
                                                 )
                                             })?;
-                                    Some(convert_handle(&stored))
+                                    Some((convert_handle(&stored), stored.partition_id().unwrap_or(physical_id)))
                                 } else {
-                                    Some(handle.clone())
+                                    Some((handle.clone(), physical_id))
                                 }
                             }
                             Ok(_) | Err(tidb_kv::storage::StorageError::NotFound) => None,
@@ -440,7 +442,7 @@ impl KvTableBackfill for TableCommon {
                         },
                     };
                     match existing {
-                        Some(owner) if entry.distinct && owner != *handle => {
+                        Some((owner, partition)) if entry.distinct && (owner != *handle || partition != physical_id) => {
                             return Err(KvTableError::Mysql(
                                 tidb_terror::MysqlError::from_terror(
                                     &tidb_kv::kv_errors::ERR_KEY_EXISTS.fast_gen_by_args(

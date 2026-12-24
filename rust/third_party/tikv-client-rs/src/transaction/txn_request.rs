@@ -478,6 +478,15 @@ impl Shardable for TxnRequest {
         with_command!(self, request => request.absorbs_forked_backoff())
     }
 
+    fn primary_goes_first(&self, shard: &TxnShard) -> bool {
+        match (self, shard) {
+            (Self::PessimisticLock(request), TxnShard::PessimisticLock(shard)) => request.primary_goes_first(shard),
+            (Self::Prewrite(request), TxnShard::Prewrite(shard)) => request.primary_goes_first(shard),
+            (Self::Commit(request), TxnShard::Commit(shard)) => request.primary_goes_first(shard),
+            _ => unreachable!("{MISMATCH}"),
+        }
+    }
+
     fn retries_undetermined_result(&self) -> bool {
         with_command!(self, request => request.retries_undetermined_result())
     }

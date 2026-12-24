@@ -1149,10 +1149,12 @@ fn check_and_apply_auto_random_bits<S: MetaSnapshot>(
     };
     // `idAcc.Inc(1)` first, against concurrent DML, then `Get`.
     let current = read_auto_id(snapshot, &counter_key)?.wrapping_add(1);
-    counter_writes.push(BufferMutation::set(
-        counter_key.clone(),
-        value::encode_int_value(current),
-    )?);
+    if !converted {
+        counter_writes.push(BufferMutation::set(
+            counter_key.clone(),
+            value::encode_int_value(current),
+        )?);
+    }
     let used_bits = u64::from(64 - (current as u64).leading_zeros());
     if used_bits > incremental_bits {
         let overflow = used_bits - incremental_bits;
@@ -1170,20 +1172,16 @@ fn check_and_apply_auto_random_bits<S: MetaSnapshot>(
     if !converted {
         return Ok(());
     }
-    // The AUTO_RANDOM allocator's `Rebase(nextAutoIncID)`.
-    let row_id_key = key::auto_table_id_kv_key(database_id, info.id);
-    let next = if row_id_key == counter_key {
-        current
-    } else {
-        read_auto_id(snapshot, &row_id_key)?
-    };
+    // Go `applyNewAutoRandomBits`: the AUTO_RANDOM allocator takes the
+    // AUTO_INCREMENT counter over, which is then deleted.
     let random_key = key::auto_random_table_id_kv_key(database_id, info.id);
-    if next > read_auto_id(snapshot, &random_key)? {
+    if current > read_auto_id(snapshot, &random_key)? {
         counter_writes.push(BufferMutation::set(
             random_key,
-            value::encode_int_value(next),
+            value::encode_int_value(current),
         )?);
     }
+    counter_writes.push(BufferMutation::delete(counter_key)?);
     Ok(())
 }
 

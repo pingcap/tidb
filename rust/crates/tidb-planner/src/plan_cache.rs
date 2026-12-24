@@ -1520,6 +1520,17 @@ impl ResolvedTables {
             resolved.has_temporary |= table.temp_table_type() != tidb_model::TempTableType::NONE;
             resolved.all_stored &= !info.is_view();
         }
+        // The tables a transaction took from a newer schema without naming
+        // them -- a foreign key's child or parent -- are built into the plan
+        // too (Go `PinAndCheckCachedPlanFKTables` refuses such an entry).
+        resolved.relate_version.extend(catalog.mdl_tables().filter_map(|entry| match entry {
+            tidb_infoschema::TableEntry::Kv(table) => {
+                let info = table.read_meta();
+                Some((info.id, info.revision))
+            }
+            _ => None,
+        }));
+        resolved.relate_version.extend(catalog.gone_foreign_key_tables().iter().map(|id| (*id, u64::MAX)));
         resolved.relate_version.sort_unstable();
         resolved.relate_version.dedup();
         resolved

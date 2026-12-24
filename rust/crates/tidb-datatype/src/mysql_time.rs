@@ -86,6 +86,9 @@ pub enum TimeError {
     ZeroDate,
     /// Month/day fields do not form an accepted MySQL date.
     InvalidDate,
+    /// An interval amount has a fraction its unit drops (Go
+    /// `ErrTruncatedWrongVal`).
+    Truncated,
     /// A delimited date part is not an integer: the `strconv.Atoi` error Go's
     /// `scanTimeArgs` returns as is (its text, `strconv.Atoi: parsing "01x":
     /// invalid syntax`), which a string-to-time cast reports as
@@ -108,6 +111,7 @@ impl fmt::Display for TimeError {
             Self::ZeroInDate => formatter.write_str("zero month or day in date"),
             Self::ZeroDate => formatter.write_str("zero date"),
             Self::InvalidDate => formatter.write_str("invalid MySQL date"),
+            Self::Truncated => formatter.write_str("truncated interval amount"),
             Self::Syntax(message) => formatter.write_str(message),
             Self::InvalidClock => formatter.write_str("invalid MySQL clock"),
             Self::TimestampOutOfRange => formatter.write_str("timestamp is out of range"),

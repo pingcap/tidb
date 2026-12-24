@@ -5797,11 +5797,15 @@ fn exchange_field_type_compatible(left: &FieldType, right: &FieldType) -> bool {
         | FieldTypeFlags::ZEROFILL
         | FieldTypeFlags::BINARY
         | FieldTypeFlags::PRI_KEY;
+    // Integer display widths may differ; a BIT length may not, even when both
+    // lengths take the same number of bytes.
+    let length_compatible = left.flen() == right.flen()
+        || (left.code() != tidb_datatype::FieldTypeCode::Bit && left.storage_length() != tidb_datatype::VAR_STORAGE_LEN);
     left.code() == right.code()
         && left.decimal() == right.decimal()
         && left.charset_name() == right.charset_name()
         && left.collation_name() == right.collation_name()
-        && (left.flen() == right.flen() || left.storage_length() != tidb_datatype::VAR_STORAGE_LEN)
+        && length_compatible
         && left.flags() & COMPARED_FLAGS == right.flags() & COMPARED_FLAGS
         && left.elems_snapshot() == right.elems_snapshot()
 }

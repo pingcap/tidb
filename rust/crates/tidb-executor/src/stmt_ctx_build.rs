@@ -1858,8 +1858,13 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         let string_type_flags = snapshot
             .string_type_flags
             .with_skip_utf8mb4_check(!check_mb4);
-        let zone = snapshot.time_zone.clone();
-        let sql_mode = snapshot.sql_mode;
+        // Go's `ResetContextOfStmt` sets the statement's error levels, type
+        // flags and time zone before `SET_VAR` hints apply. A write converts
+        // under them; what reads the variable itself follows the hint.
+        let (sql_mode, zone) = match self.before_set_var_hint().filter(|_| is_dml) {
+            Some((sql_mode, zone)) => (*sql_mode, zone.clone()),
+            None => (snapshot.sql_mode, snapshot.time_zone.clone()),
+        };
         let allow_in_subq_to_join_and_agg =
             if self.stmt_hints_ref().has_allow_in_subq_to_join_and_agg_hint {
                 self.stmt_hints_ref().allow_in_subq_to_join_and_agg
@@ -2013,7 +2018,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 session_txn_future: self.session_txn_future(),
             }),
             locked_tables: self.locked_tables(),
-            ddl_sql_mode: sql_mode.0,
+            ddl_sql_mode: snapshot.sql_mode.0,
         };
         let cache = self
             .session_vars()
@@ -2624,6 +2629,10 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn column_stats_usage_updater(&self) -> Option<&tidb_sessionctx::ColStatsUsageUpdater>;
     /// Go `SessionVars` / `StmtCtx` state `stmt_hints`, read.
     fn stmt_hints_ref(&self) -> &tidb_hint::StmtHints;
+
+    /// `sql_mode` and the time zone the statement began with, when a
+    /// `SET_VAR` hint replaced one of them.
+    fn before_set_var_hint(&self) -> Option<&(tidb_mysql::SqlMode, crate::SessionTimeZone)>;
     /// Go `SessionVars` / `StmtCtx` state `stmt_hints`, mutably.
     fn stmt_hints_mut(&mut self) -> &mut tidb_hint::StmtHints;
     /// Go `SessionVars` / `StmtCtx` state `transaction_table_delta`, read.

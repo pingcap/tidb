@@ -49,7 +49,7 @@ pub(crate) fn eval_unary(
     }
     // Logical NOT is three-valued truthiness, shared by Int and Decimal.
     if let Not | NotKeyword = op {
-        return match truthy_of(&v)? {
+        return match logic_operand(&v, ctx)? {
             Some(t) => Ok(bool_int(!t)),
             None => Ok(Datum::Null),
         };
@@ -1303,27 +1303,27 @@ fn string_compare(
     })
 }
 
+/// Go `wrapWithIsTrue`: a string operand of a logical operator is cast to
+/// DOUBLE, whose truncation the statement context warns about or refuses.
+fn logic_operand(
+    value: &Datum,
+    ctx: &dyn tidb_exprctx::context::Columns,
+) -> Result<Option<bool>, EvalError> {
+    if matches!(value, Datum::String(_) | Datum::Bytes(_)) {
+        return Ok(crate::math_fn::numeric_arg(value, ctx)?.map(|value| value != 0.0));
+    }
+    truthy_of(value)
+}
+
 /// FALSE dominates; otherwise NULL propagates if either side is unknown.
 /// Also called directly from `crate::eval_in`'s `BETWEEN` handling (`x >= lo
 /// AND x <= hi`), not just from `eval_binary`'s `LogicAnd` arm.
-/// go `ToBool`'s string path parses the leading float and raises
-/// `Truncated incorrect DOUBLE value` when the text is not fully numeric;
-/// the logical operators' truthiness coercion carries that warning.
-fn warn_string_double_truncation(values: &[&Datum], ctx: &dyn tidb_exprctx::context::Columns) {
-    for value in values {
-        if matches!(value, Datum::String(_) | Datum::Bytes(_)) {
-            let _ = crate::math_fn::numeric_arg(value, ctx);
-        }
-    }
-}
-
 pub(crate) fn logic_and(
     l: Datum,
     r: Datum,
     ctx: &dyn tidb_exprctx::context::Columns,
 ) -> Result<Datum, EvalError> {
-    warn_string_double_truncation(&[&l, &r], ctx);
-    Ok(match (truthy_of(&l)?, truthy_of(&r)?) {
+    Ok(match (logic_operand(&l, ctx)?, logic_operand(&r, ctx)?) {
         (Some(false), _) | (_, Some(false)) => Datum::Int(0),
         (Some(true), Some(true)) => Datum::Int(1),
         _ => Datum::Null,
@@ -1331,9 +1331,8 @@ pub(crate) fn logic_and(
 }
 
 fn logic_or(l: Datum, r: Datum, ctx: &dyn tidb_exprctx::context::Columns) -> Result<Datum, EvalError> {
-    warn_string_double_truncation(&[&l, &r], ctx);
     // TRUE dominates; otherwise NULL propagates if either side is unknown.
-    Ok(match (truthy_of(&l)?, truthy_of(&r)?) {
+    Ok(match (logic_operand(&l, ctx)?, logic_operand(&r, ctx)?) {
         (Some(true), _) | (_, Some(true)) => Datum::Int(1),
         (Some(false), Some(false)) => Datum::Int(0),
         _ => Datum::Null,
@@ -1341,8 +1340,7 @@ fn logic_or(l: Datum, r: Datum, ctx: &dyn tidb_exprctx::context::Columns) -> Res
 }
 
 fn logic_xor(l: Datum, r: Datum, ctx: &dyn tidb_exprctx::context::Columns) -> Result<Datum, EvalError> {
-    warn_string_double_truncation(&[&l, &r], ctx);
-    Ok(match (truthy_of(&l)?, truthy_of(&r)?) {
+    Ok(match (logic_operand(&l, ctx)?, logic_operand(&r, ctx)?) {
         (Some(a), Some(b)) => bool_int(a ^ b),
         _ => Datum::Null,
     })

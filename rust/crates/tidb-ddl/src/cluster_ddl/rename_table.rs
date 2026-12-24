@@ -513,10 +513,9 @@ fn adjust_foreign_key_child_table_info_after_rename_table(
     old_table_name: &CiString,
     new_schema_id: i64,
 ) -> Result<(), DdlPlanError> {
-    if !tidb_ddl_build::table_lifecycle::rename_changes_fk_reference(
-        old_table_name.original(),
-        info.new_table_name.original(),
-    ) {
+    // A rename into another database changes the reference too, whatever the
+    // table's name (f9b84cb9289).
+    if !tidb_vardef::ENABLE_FOREIGN_KEY.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(());
     }
     let Some(new_database) = catalog.schema_by_id(new_schema_id) else {

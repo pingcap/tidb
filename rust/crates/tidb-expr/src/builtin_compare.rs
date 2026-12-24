@@ -170,7 +170,12 @@ fn refine_compared_constant(
                 return Some((folded, false));
             }
             let value = folded.eval_in(ctx).ok()?;
-            convert_refinement_constant(ctx, target, &folded, &value, ctx.type_flags())
+            // Go `tryToConvertConstantInt` answers its own argument, here the
+            // CEIL or FLOOR result, when the value has no such integer.
+            Some(
+                convert_refinement_constant(ctx, target, &folded, &value, ctx.type_flags())
+                    .unwrap_or((folded, false)),
+            )
         }
         "eq" | "nulleq" => {
             match con.get_type(ctx).ok()?.eval_type() {

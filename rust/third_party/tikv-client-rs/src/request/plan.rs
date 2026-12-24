@@ -2438,6 +2438,20 @@ where
             )
             .await;
         }
+        if let Some(primary) = Self::primary_shard(current_plan, &shards) {
+            return Box::pin(Self::primary_first_handler(
+                pd_client,
+                current_plan,
+                shards,
+                primary,
+                backoff,
+                permits,
+                in_flight,
+                preserve_region_results,
+                one_region,
+            ))
+            .await;
+        }
         let permits = permits.cloned().or_else(|| in_flight.semaphore());
         let (forked, cancel) = backoff.fork();
         let snapshot = snapshot_region_scope.is_some();
@@ -2524,6 +2538,19 @@ where
                 pd_client, plan, region, backoff, permits, in_flight, preserve_region_results, one_region, false,
             );
         }
+        if let Some(primary) = Self::primary_shard(current_plan, &shards) {
+            return crate::go::block_on(Box::pin(Self::primary_first_handler(
+                pd_client,
+                current_plan,
+                shards,
+                primary,
+                backoff,
+                permits,
+                in_flight,
+                preserve_region_results,
+                one_region,
+            )));
+        }
         let permits = permits.cloned().or_else(|| in_flight.semaphore());
         let (forked, cancel) = backoff.fork();
         let snapshot = snapshot_region_scope.is_some();
@@ -2587,6 +2614,57 @@ where
             Self::record_shard_result(&mut state, current_plan, joined?);
         }
         Self::finish_shard_results(state, backoff, &cancel, preserve_region_results)
+    }
+
+    /// The shard that must finish before the others start.
+    fn primary_shard(plan: &P, shards: &[Result<(P::Shard, RegionWithLeader)>]) -> Option<usize> {
+        shards
+            .iter()
+            .position(|shard| shard.as_ref().is_ok_and(|(shard, _)| plan.primary_goes_first(shard)))
+    }
+
+    /// client-go `doActionOnGroupMutations` over a group that holds the
+    /// primary key: its batch first, and the others only once it succeeded.
+    /// Only a batch whose region split comes here, so they go one by one.
+    #[allow(clippy::too_many_arguments)]
+    async fn primary_first_handler(
+        pd_client: &Arc<PdC>,
+        current_plan: &P,
+        shards: Vec<Result<(P::Shard, RegionWithLeader)>>,
+        primary: usize,
+        backoff: &mut R,
+        permits: Option<&Arc<Semaphore>>,
+        in_flight: InFlight,
+        preserve_region_results: bool,
+        one_region: Option<bool>,
+    ) -> Result<<Self as Plan>::Result> {
+        let mut shards = shards.into_iter().map(Some).collect::<Vec<_>>();
+        let mut results = shards.iter().map(|_| Vec::new()).collect::<Vec<_>>();
+        for idx in std::iter::once(primary).chain((0..results.len()).filter(|idx| *idx != primary)) {
+            let (shard, region) = shards[idx]
+                .take()
+                .expect("each shard runs once")
+                .expect("all shard lookups were validated before dispatch");
+            let mut plan = current_plan.clone_then_apply_shard(shard);
+            let result = Self::traced_single_shard_handler(
+                pd_client,
+                &mut plan,
+                region,
+                backoff,
+                permits,
+                in_flight,
+                preserve_region_results,
+                one_region,
+                false,
+                None,
+            )
+            .await;
+            if multi_region_shard_error(&result).is_some() {
+                return result;
+            }
+            results[idx] = result?;
+        }
+        Ok(results.into_iter().flatten().collect())
     }
 
     /// client-go's `bo` ctx for this request: the retry state's own

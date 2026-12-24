@@ -47,8 +47,8 @@ impl<'s> ClusterServerSession<'s> {
                 Ok(NonTransactionalStep::ShardSelect(select)) => {
                     NonTransactionalInput::ShardRows(self.non_transactional_rows(&select))
                 }
-                Ok(NonTransactionalStep::Job(job)) => {
-                    NonTransactionalInput::JobDone(self.non_transactional_job(&job))
+                Ok(NonTransactionalStep::Job(sql, job)) => {
+                    NonTransactionalInput::JobDone(self.non_transactional_job(&sql, &job))
                 }
             };
         };
@@ -79,7 +79,8 @@ impl<'s> ClusterServerSession<'s> {
 
     /// One job's DML as a statement of its own, published on success when
     /// the session is auto-committing.
-    fn non_transactional_job(&mut self, sql: &str) -> Result<(), DriverError> {
-        self.execute_internal(sql).map(|_| ()).map_err(driver_error)
+    fn non_transactional_job(&mut self, sql: &str, job: &tidb_ast::Stmt) -> Result<(), DriverError> {
+        self.session.reset_context_of_parsed_stmt(sql, job)?;
+        self.execute_internal_stmt(sql, job).map(|_| ()).map_err(driver_error)
     }
 }

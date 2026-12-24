@@ -35,7 +35,7 @@ use tidb_datatype::{Datum, FieldType};
 use tidb_expr::evaluator::{vectorizable, vectorized_filter_consider_null_in_place};
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
-use tidb_expr::truthy_of;
+use tidb_expr::truthy_in;
 use tidb_exprctx::Columns;
 use tidb_memory::Tracker;
 
@@ -118,7 +118,7 @@ impl<C: Columns> SelectionExec<C> {
                 continue;
             }
             let value = filter.eval(&self.ctx, row)?;
-            if truthy_of(&value)? != Some(true) {
+            if truthy_in(&value, &self.ctx)? != Some(true) {
                 return Ok(false);
             }
         }

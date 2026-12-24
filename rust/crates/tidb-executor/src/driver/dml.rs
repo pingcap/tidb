@@ -20,7 +20,7 @@
 
 pub use tidb_planner::plan_cache::{PlanCacheExecution, PlanCacheStmt, build_prepared_dml_plan};
 pub(crate) use tidb_planner::dml_optimize::*;
-use crate::KvTableReader;
+use crate::RowDecodeContextExt;
 use super::*;
 use tidb_table::tables::AutoRandomError;
 use tidb_table::tables::AutoRandom;
@@ -803,6 +803,13 @@ pub fn check_and_insert_one_batch(
     ctx: &crate::StmtContext,
 ) -> Result<(LoadDataCounts, Option<u64>), DriverError> {
     let mut counts = LoadDataCounts::default();
+    // Go `batchCheckAndInsert`'s and the normal arm's `Txn(true)`: the rows
+    // are staged in an open transaction. A start timestamp of zero is an
+    // activation that failed, which the second call reports.
+    let store = crate::statement_store_ref(ctx);
+    if store.start_ts() == 0 {
+        store.stmt_for_update_ts()?;
+    }
     // Go's LOAD DATA `InsertValues` carries no foreign-key checks.
     let (_, first_allocated) = run_insert_rows(
         insert,
@@ -1698,15 +1705,11 @@ fn run_insert_rows(
             }
         }
         // Go `optimizeDupKeyCheckForNormalInsert` (`pkg/executor/insert.go`):
-        // only a NORMAL insert -- no REPLACE, no ON DUPLICATE KEY, no IGNORE --
-        // may defer its duplicate key check to the pessimistic lock / prewrite
-        // constraint check. The moment a statement must RESOLVE a conflict rather
-        // than report one, every prior read stays eager, exactly as Go keeps the
-        // in-place mode for those statements.
-        let lazy_dup_check = (!ctx.constraint_check_in_place() || ctx.pessimistic_lazy_dup_check())
-            && !insert.replace
-            && !has_on_duplicate
-            && !insert.ignore;
+        // the row write defers its duplicate key check to the pessimistic lock /
+        // prewrite constraint check. REPLACE and ON DUPLICATE KEY UPDATE have
+        // resolved their conflicts by then and add the row the same way.
+        let lazy_dup_check =
+            (!ctx.constraint_check_in_place() || ctx.pessimistic_lazy_dup_check()) && !insert.ignore;
         // Go resolves a conflict per row, before the row is written, only when
         // the statement needs the conflicting handle: REPLACE deletes every row
         // it collides with, ON DUPLICATE KEY UPDATE applies its assignments to
@@ -1768,7 +1771,7 @@ fn run_insert_rows(
                     batch_started = insert_stats.map(|_| std::time::Instant::now());
                     let rows = new_rows[batch_start..end]
                         .iter()
-                        .map(|candidate| split_candidate(candidate, extra_handle_offset, ctx))
+                        .map(|candidate| split_candidate(candidate, extra_handle_offset, ctx).0)
                         .collect::<Vec<_>>();
                     // Go `InsertExec.exec` / `ReplaceExec.exec`, after
                     // `AddRecordRows`.
@@ -1780,7 +1783,7 @@ fn run_insert_rows(
                     if fk_checks_batch && fk.borrow().has_triggers(&database, &table_name) {
                         let mut checked: Vec<_> = rows
                             .iter()
-                            .map(|(row, _)| crate::foreign_key::ToBeCheckedRow {
+                            .map(|row| crate::foreign_key::ToBeCheckedRow {
                                 row: row.to_vec(),
                                 ignored: false,
                             })
@@ -1802,7 +1805,7 @@ fn run_insert_rows(
                             )
                         });
                     }
-                    if resolves_conflicts && !lazy_dup_check {
+                    if resolves_conflicts {
                         let table = target(catalog, &database, &table_name);
                         let prefetch_start = std::time::Instant::now();
                         if has_on_duplicate || insert.replace {
@@ -1863,16 +1866,14 @@ fn run_insert_rows(
                     continue;
                 }
             }
-            // A lazy normal insert reads nothing here -- Go's addRecord never
-            // resolves conflicts it only reports, and the deferred check needs no
-            // old-row handles.
-            let conflicts = if lazy_dup_check || !resolves_conflicts {
+            // A normal insert reads nothing here: Go's addRecord never resolves
+            // conflicts it only reports.
+            let conflicts = if !resolves_conflicts {
                 Vec::new()
             } else {
-                match crate::with_statement_store_ref(ctx, &target(catalog, &database, &table_name), |table, store| table.row_conflicts_with_row_id(store, row,
-                    written_row_id,
-                    ctx,
-                )) {
+                match crate::with_statement_store_ref(ctx, &target(catalog, &database, &table_name), |table, store| {
+                    table.insert_row_conflicts(store, row, ctx)
+                }) {
                     Ok(conflicts) => conflicts,
                     Err(error) => {
                         handle_partition_write_error(kv_write_error(error), partition_warns, ctx)?;
@@ -1899,9 +1900,13 @@ fn run_insert_rows(
                             let handle = &conflict.handle;
                             let table = target(catalog, &database, &table_name);
                             let existing = table
-                                .get_row_by_handle(crate::statement_store_ref(ctx), handle, &ctx.session_zone())
+                                .conflicting_row(
+                                    crate::statement_store_ref(ctx),
+                                    conflict,
+                                    &tidb_table::tables::RowDecodeContext::legacy_default(&ctx.session_zone()),
+                                )
                                 .map_err(|e| kv_read_error("row read failed", e))?;
-                            if existing.as_deref() == Some(row) {
+                            if update_record::equal_datums_as_binary(&existing, row)? {
                                 // Go `removeRow`: the identical row stays, its keys
                                 // locked as an unchanged row's.
                                 let mut key_set = update_record::LOCK_ROW_KEY;
@@ -1927,7 +1932,7 @@ fn run_insert_rows(
                                 &database,
                                 &table_name,
                                 &handle,
-                                existing.as_deref().expect("conflicting row exists"),
+                                &existing,
                                 insert.ignore,
                                 ctx,
                             )?;
@@ -1940,7 +1945,7 @@ fn run_insert_rows(
                             }
                         }
                         conflicts = crate::with_statement_store_ref(ctx, &target(catalog, &database, &table_name), |table, store| {
-                                table.row_conflicts_with_row_id(store, row, written_row_id, ctx)
+                                table.insert_row_conflicts(store, row, ctx)
                             })
                             .map_err(kv_write_error)?;
                     }
@@ -1960,7 +1965,7 @@ fn run_insert_rows(
                     let applied = apply_on_duplicate(
                         catalog,
                         &database,
-                        &conflicts[0].handle,
+                        &conflicts[0],
                         candidate_values,
                         source_extras.get(position).map_or(&[][..], Vec::as_slice),
                         &prepared_on_duplicate,
@@ -2600,7 +2605,7 @@ struct PreparedOnDuplicate {
 fn apply_on_duplicate(
     catalog: &mut SessionExtendedInfoSchema,
     database: &str,
-    handle: &tidb_table::tables::TableHandle,
+    conflict: &tidb_table::tables::RowConflict,
     candidate: &[Datum],
     extras: &[Datum],
     prepared: &PreparedOnDuplicate,
@@ -2617,12 +2622,14 @@ fn apply_on_duplicate(
     };
     let auto_increment_offset = table.auto_increment_column_offset();
     let store = crate::statement_store(ctx);
-    let Some(existing) = table
-        .get_row_by_handle(&*store, handle, &ctx.session_zone())
-        .map_err(|e| kv_read_error("row read failed", e))?
-    else {
-        return Ok(OnDuplicateApplied::default());
-    };
+    let handle = &conflict.handle;
+    let existing = table
+        .conflicting_row(
+            &*store,
+            conflict,
+            &tidb_table::tables::RowDecodeContext::legacy_default(&ctx.session_zone()),
+        )
+        .map_err(|e| kv_read_error("row read failed", e))?;
     let field_types: Vec<FieldType> = column_list.iter().map(|(_, ft)| ft.clone()).collect();
     let extra_handle = prepared.extra_handle;
     let sql_row = |row: &[Datum]| {

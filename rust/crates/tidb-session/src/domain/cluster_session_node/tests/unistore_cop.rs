@@ -103,8 +103,10 @@ mod prepared_values;
 mod query_results;
 mod primary_keys;
 mod repair_table;
+mod schema_in_transaction;
 mod schema_read_only;
 mod storage_class_interval;
+mod stored_rows;
 mod ttl_scan_planner_contracts;
 mod select_clauses;
 mod select_into;
@@ -4642,6 +4644,27 @@ fn load_data_local_answers_like_go() {
 #[test]
 fn load_data_casts_and_refusals_answer_like_go() {
     run_load_data_cases(LOAD_DATA_CAST_CASES, 1933);
+}
+
+/// Go `tableVisCols2FieldMappings` keeps the column itself, so a hidden
+/// index column before it does not shift the file's fields.
+#[test]
+fn load_data_skips_a_hidden_index_column() {
+    run_load_data_cases(
+        &[
+            ("ex", "create table lh(a int, key((a+1)))", b"", "", ""),
+            ("ex", "alter table lh add column c int default 7", b"", "", ""),
+            (
+                "ld",
+                "load data local infile '/tmp/h.txt' into table lh",
+                b"1\t2\n3\t4\n",
+                "ok affected=2 msg=\"Records: 2  Deleted: 0  Skipped: 0  Warnings: 0\"",
+                "",
+            ),
+            ("q", "select a,c from lh order by a", b"", "[[1 2] [3 4]]", ""),
+        ],
+        1934,
+    );
 }
 
 /// Go `TestLoadDataLocalPessimisticRetryDesync` (2964713e267): a retryable

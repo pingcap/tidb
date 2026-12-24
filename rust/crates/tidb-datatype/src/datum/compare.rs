@@ -421,6 +421,12 @@ fn string_comparison_event(left: &Datum, right: &Datum) -> Option<String> {
         (_, Datum::Bytes(value)) => Some(value.as_slice()),
         _ => None,
     }?;
+    // Go `ParseDuration` answers a clamped or cut value beside its error.
+    if matches!(left, Datum::Duration(_)) || matches!(right, Datum::Duration(_)) {
+        return parse_duration(bytes, 6).ok().and_then(|parsed| parsed.event()).map(|_| {
+            format!("Truncated incorrect time value: '{}'", String::from_utf8_lossy(bytes))
+        });
+    }
     let is_decimal = matches!(left, Datum::Decimal(_)) || matches!(right, Datum::Decimal(_));
     if is_decimal {
         return decimal_from_bytes(bytes)

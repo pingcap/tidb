@@ -8,6 +8,32 @@ use std::fmt::Write;
 use tidb_chunk::{chunk::Chunk, column::Column, row::Row};
 use tidb_datatype::{Datum, EvalType, FieldType, Time, TimeType};
 
+/// Go `builtinAddSubDate{AsString,DatetimeAny,DurationAny}Sig.eval*`: the date
+/// is read, then the interval, then the operation runs.
+pub(in crate::scalar_function) fn eval_row(
+    function: &ScalarFunction,
+    unit: &str,
+    subtract: bool,
+    ctx: &dyn Columns,
+    row: Row<'_>,
+) -> Result<Datum, EvalError> {
+    let date_field = function.args[0].static_type().expect("date input type");
+    let value = super::super::eval_numeric_row(&function.args[0], ctx, row, date_field.eval_type())?;
+    let date = date(unit, value, ctx)?;
+    if date.is_null() {
+        return Ok(Datum::Null);
+    }
+    let amount_field = function.args[1].static_type().expect("interval type");
+    let mut amount = super::super::eval_numeric_row(&function.args[1], ctx, row, amount_field.eval_type())?;
+    if amount_field.is_unsigned() {
+        if let Datum::Int(bits) = amount {
+            amount = Datum::UInt(bits as u64);
+        }
+    }
+    let interval = interval(unit, amount, amount_field.decimal(), ctx)?;
+    operation(function, unit, subtract, date, interval, ctx)
+}
+
 /// Go `builtinAddSubDate{AsString,DatetimeAny,DurationAny}Sig.vecEval*`.
 pub(super) fn eval(
     function: &ScalarFunction,
@@ -282,7 +308,10 @@ fn date(unit: &str, value: Datum, ctx: &dyn Columns) -> Result<Datum, EvalError>
                     .next()
                     .unwrap_or("")
                     .to_owned(),
-                _ => value.sql_string().unwrap_or_default(),
+                _ => crate::time_fn::calendar::go_parse_time_error_value(
+                    &value.sql_string().unwrap_or_default(),
+                    ctx,
+                ),
             };
             crate::expression_errors::handle_truncate(
                 ctx,
@@ -296,7 +325,7 @@ fn date(unit: &str, value: Datum, ctx: &dyn Columns) -> Result<Datum, EvalError>
     };
     if matches!(value, Datum::String(_) | Datum::Bytes(_))
         && ctx.date_modes().no_zero_date
-        && time.invalid_zero()
+        && (time.core_time().year() == 0 || time.invalid_zero())
     {
         crate::expression_errors::handle_truncate(
             ctx,
@@ -335,6 +364,13 @@ fn operation(
         };
         let interval_value = match tidb_datatype::extract_duration_value(unit, &interval) {
             Ok(value) => value,
+            Err(tidb_datatype::TimeError::OutOfRange(_)) => {
+                return crate::time_fn::calendar::field_overflow("time", ctx);
+            }
+            Err(tidb_datatype::TimeError::Truncated) => {
+                truncated(&interval, ctx)?;
+                return Ok(Datum::Null);
+            }
             Err(_) => {
                 crate::expression_errors::handle_truncate(
                     ctx,
@@ -383,20 +419,17 @@ fn shift_time(
     fsp: i64,
     ctx: &dyn Columns,
 ) -> Result<Option<Time>, EvalError> {
-    let parts = match tidb_datatype::parse_duration_value(unit, interval) {
-        Ok(parts) => parts,
-        Err(_) => {
-            crate::expression_errors::handle_truncate(
-                ctx,
-                &format!("Incorrect datetime value: '{interval}'"),
-            )?;
-            return Ok(None);
-        }
-    };
+    let parts = tidb_datatype::parse_duration_value(unit, interval)
+        .map_err(|error| EvalError::Raw(error.to_string()))?;
+    // Once the error is a warning, Go goes on with the value beside it.
+    if parts.invalid {
+        crate::expression_errors::handle_truncate(
+            ctx,
+            &format!("Incorrect datetime value: '{interval}'"),
+        )?;
+    }
     if parts.truncated {
-        let error = tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL
-            .gen_with_stack_by_args(&[tidb_mysql::errors::FormatArg::from(interval)]);
-        crate::expression_errors::handle_truncate(ctx, error.message())?;
+        truncated(interval, ctx)?;
     }
     let base = match time.go_time(&chrono::Utc) {
         Ok(base) => base,
@@ -439,6 +472,14 @@ fn shift_time(
     time.set_fsp(fsp)
         .map_err(|error| EvalError::Raw(error.to_string()))?;
     Ok(Some(time))
+}
+
+/// Go `handleInvalidTimeError(ErrTruncatedWrongVal(format))`: an interval
+/// amount with a fraction its unit drops.
+fn truncated(interval: &str, ctx: &dyn Columns) -> Result<(), EvalError> {
+    let error = tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL
+        .gen_with_stack_by_args(&[tidb_mysql::errors::FormatArg::from(interval)]);
+    crate::expression_errors::handle_truncate(ctx, error.message())
 }
 
 /// Go `handleInvalidTimeError(ErrDatetimeFunctionOverflow("datetime"))`.

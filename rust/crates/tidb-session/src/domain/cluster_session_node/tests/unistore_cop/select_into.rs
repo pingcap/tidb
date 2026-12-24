@@ -504,3 +504,21 @@ fn test_year_type() {
     );
     cmp_and_rm(b"2010\n2011\n2012\n2030\n", &outfile);
 }
+
+/// Go writes `row.GetMyDecimal(j).String()`, which rounds to the result's
+/// scale, as the client receives it.
+#[test]
+fn an_outfile_rounds_decimals_as_the_result_does() {
+    let outfile = random_select_file_path("RoundedDecimals");
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 7);
+    exec_all(&mut tk, &[
+        "create table od(a int,d decimal(20,2))",
+        "insert into od values(1,10),(2,7),(3,1)",
+        &format!("select d/3, a/7, 1/3, avg(d)/3, sum(d)/7 from od group by d,a order by a into outfile '{outfile}'"),
+    ]);
+    cmp_and_rm(
+        b"3.333333\t0.1429\t0.3333\t3.3333333333\t1.428571\n2.333333\t0.2857\t0.3333\t2.3333333333\t1.000000\n0.333333\t0.4286\t0.3333\t0.3333333333\t0.142857\n",
+        &outfile,
+    );
+}

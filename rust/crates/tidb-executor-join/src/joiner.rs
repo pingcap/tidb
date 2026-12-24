@@ -188,7 +188,7 @@ pub fn eval_bool<C: Columns>(
             has_null = true;
             continue;
         }
-        if tidb_expr::truthy_of(&data)? != Some(true) {
+        if tidb_expr::truthy_in(&data, ctx)? != Some(true) {
             return Ok((false, false));
         }
     }

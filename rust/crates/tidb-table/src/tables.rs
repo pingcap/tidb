@@ -867,6 +867,9 @@ fn read_stored_record(
 pub struct RowConflict {
     /// The conflicting row's handle.
     pub handle: TableHandle,
+    /// The table or partition holding the conflicting row: hidden row ids of
+    /// different partitions may be equal (EXCHANGE PARTITION).
+    pub physical_id: i64,
     /// The constraint error the conflict reports.
     pub error: KvTableError,
     /// Whether the candidate's own record key collided (Go's
@@ -1474,15 +1477,19 @@ impl TableCommon {
             return Ok(self.table_id);
         }
         // Go `locatePartition`: `pi.Definitions[idx].ID`.
-        let (_, id) = self.locate_partition_idx(row, ctx).map_err(routing_error)?;
+        let (_, id) = self.locate_partition_idx(row, false, ctx).map_err(routing_error)?;
         Ok(id)
     }
 
     /// Go `locatePartitionIdx`, with the definition the ordinal names in
-    /// `TableInfo.Partition.Definitions`.
+    /// `TableInfo.Partition.Definitions`. A row of a partition being dropped
+    /// is refused, except that a read (`for_read`) looks for it in the
+    /// partition taking the range over
+    /// (`ReplaceWithOverlappingPartitionIdx`).
     fn locate_partition_idx(
         &self,
         row: &[Datum],
+        for_read: bool,
         ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<(usize, i64), crate::partition_routing::RoutingError> {
         let partition = self
@@ -1497,7 +1504,7 @@ impl TableCommon {
         let pi = pi.read();
         // Go passes `pi.Num`; the definition count is the same number for
         // every enabled partitioning this tier writes.
-        pi.definitions.with_visible(|definitions| {
+        let (mut idx, mut id) = pi.definitions.with_visible(|definitions| {
             let idx = partition.locate_partition_common(
                 definitions.len() as u64,
                 row,
@@ -1505,7 +1512,19 @@ impl TableCommon {
                 ctx,
             )?;
             Ok((idx, definitions[idx].id))
-        })
+        })?;
+        if pi.can_have_overlapping_dropping_partition() && pi.is_dropping(idx as isize) {
+            let overlapping = if for_read { pi.get_overlapping_dropping_partition_idx(idx as isize) } else { -1 };
+            let Ok(overlapping) = usize::try_from(overlapping) else {
+                return Err(crate::partition_routing::RoutingError::NoPartitionForValue(format!(
+                    "matching a partition being dropped, '{}'",
+                    pi.definitions.with_visible(|definitions| definitions[idx].name.original().to_owned())
+                )));
+            };
+            idx = overlapping;
+            id = pi.definitions.with_visible(|definitions| definitions[idx].id);
+        }
+        Ok((idx, id))
     }
 
     /// Encodes the selected row's lock identity without rereading storage.
@@ -1601,7 +1620,7 @@ impl TableCommon {
         ctx: &dyn tidb_exprctx::Columns,
     ) -> Option<(usize, i64)> {
         self.partition.as_ref()?;
-        let (ordinal, id) = self.locate_partition_idx(row, ctx).ok()?;
+        let (ordinal, id) = self.locate_partition_idx(row, true, ctx).ok()?;
         self.record_physical_ids()
             .contains(&id)
             .then_some((ordinal, id))
@@ -3133,27 +3152,46 @@ impl TableCommon {
         row: &[Datum],
         ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<Vec<RowConflict>, KvTableError> {
-        self.row_conflicts_reported_as(store, row, None, ctx, DuplicateText::TableLayer)
+        self.row_conflicts_reported_as(store, row, ctx, DuplicateText::TableLayer)
     }
 
     /// An INSERT's conflicts, reported as Go's batch checker does
-    /// (`getKeysNeedCheckOneRow`); its candidate handle key also includes an
-    /// explicitly supplied heap ID.
-    pub fn row_conflicts_with_row_id(
+    /// (`getKeysNeedCheckOneRow`). A `_tidb_rowid` the statement supplies is
+    /// not among the checked keys; writing it reports the duplicate.
+    pub fn insert_row_conflicts(
         &self,
         store: &dyn TableStorage,
         row: &[Datum],
-        row_id: Option<i64>,
         ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<Vec<RowConflict>, KvTableError> {
-        self.row_conflicts_reported_as(store, row, row_id, ctx, DuplicateText::BatchChecker)
+        self.row_conflicts_reported_as(store, row, ctx, DuplicateText::BatchChecker)
+    }
+
+    /// Go `getOldRow`: the stored row `conflict` names, read from its own
+    /// partition.
+    ///
+    /// # Errors
+    ///
+    /// The key names no stored row.
+    pub fn conflicting_row(
+        &self,
+        store: &dyn TableStorage,
+        conflict: &RowConflict,
+        context: &RowDecodeContext,
+    ) -> Result<Vec<Datum>, KvTableError> {
+        match read_stored_record_one(store, conflict.physical_id, &conflict.handle)? {
+            Some((_, entry)) => self.decode_row_entry(&conflict.handle, &entry, context),
+            None => Err(KvTableError::Decode(format!(
+                "can not be duplicated row, due to old row not found. handle {:?} not found",
+                conflict.handle
+            ))),
+        }
     }
 
     fn row_conflicts_reported_as(
         &self,
         store: &dyn TableStorage,
         row: &[Datum],
-        row_id: Option<i64>,
         ctx: &dyn tidb_exprctx::Columns,
         text: DuplicateText,
     ) -> Result<Vec<RowConflict>, KvTableError> {
@@ -3161,31 +3199,27 @@ impl TableCommon {
         let physical_id = self.record_physical_id(row, ctx)?;
         let mut found: Vec<RowConflict> = Vec::new();
         let clustered = self.pk_handle_offset.is_some() || !self.common_handle_offsets.is_empty();
-        let candidate_handle = if clustered {
-            Some(self.handle_of_row(row, &zone, 0, None)?)
-        } else {
-            row_id.map(TableHandle::Int)
-        };
-        if let Some(handle) = candidate_handle {
+        if clustered {
+            let handle = self.handle_of_row(row, &zone, 0, None)?;
             if read_stored_record_one(&*store, physical_id, &handle)?.is_some() {
                 // Go `getKeysNeedCheckOneRow`: a common handle reports its
                 // columns' row values through `dataToStrings`, an integer
                 // handle its value.
                 let value = match (text, self.pk_handle_offset) {
-                    (DuplicateText::TableLayer, _) if clustered => clustered_key_text(self, row),
+                    (DuplicateText::TableLayer, _) => clustered_key_text(self, row),
                     (DuplicateText::BatchChecker, Some(offset)) => {
                         datum_text(row.get(offset).unwrap_or(&Datum::Null))
                     }
-                    (DuplicateText::BatchChecker, None) if clustered => batch_check_key_text(
+                    (DuplicateText::BatchChecker, None) => batch_check_key_text(
                         self.common_handle_offsets
                             .iter()
                             .map(|offset| row.get(*offset).unwrap_or(&Datum::Null)),
                     ),
-                    _ => row_id.expect("explicit heap handle").to_string(),
                 };
                 found.push(RowConflict {
                     key: encode_row_key_with_handle(physical_id, &handle.record_handle()),
                     handle,
+                    physical_id,
                     error: KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
                         &tidb_kv::kv_errors::ERR_KEY_EXISTS.fast_gen_by_args(&[
                             value.into(),
@@ -3219,12 +3253,19 @@ impl TableCommon {
                     Some(nonpublic) => nonpublic.check_key(key)?,
                     None => key,
                 };
-                let Some(handle) = self.fetch_duplicated_handle(store, &key)? else {
+                let Some(duplicated) = self.fetch_duplicated_handle(store, &key)? else {
                     continue;
                 };
-                if !found.iter().any(|conflict| conflict.handle == handle) {
+                let handle = index_entries::convert_handle(&duplicated);
+                // A global index's entry names its row's partition.
+                let physical_id = duplicated.partition_id().unwrap_or(physical_id);
+                if !found
+                    .iter()
+                    .any(|conflict| conflict.handle == handle && conflict.physical_id == physical_id)
+                {
                     found.push(RowConflict {
                         handle,
+                        physical_id,
                         error: KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
                             &tidb_kv::kv_errors::ERR_KEY_EXISTS.fast_gen_by_args(&[
                                 // Both renderings read the key's values: Go's
@@ -3252,28 +3293,25 @@ impl TableCommon {
     }
 
     /// Go `getKeysNeedCheckOneRow`'s keys for one INSERT row: the record key
-    /// of its handle (a clustered handle, or an explicitly supplied heap ID)
-    /// and the key of every distinct unique-index entry it would file.
+    /// of its clustered handle and the key of every distinct unique-index
+    /// entry it would file.
     fn insert_check_keys(
         &self,
         row: &[Datum],
-        row_id: Option<i64>,
         ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<(Option<Key>, Vec<Key>), KvTableError> {
         let zone = ctx.time_zone();
         let physical_id = self.record_physical_id(row, ctx)?;
         let clustered = self.pk_handle_offset.is_some() || !self.common_handle_offsets.is_empty();
-        let handle = if clustered {
-            Some(self.handle_of_row(row, &zone, 0, None)?)
-        } else {
-            row_id.map(TableHandle::Int)
-        };
-        let handle_key = handle.map(|handle| {
-            Key::from_bytes(encode_row_key_with_handle(
+        let handle_key = if clustered {
+            let handle = self.handle_of_row(row, &zone, 0, None)?;
+            Some(Key::from_bytes(encode_row_key_with_handle(
                 physical_id,
                 &handle.record_handle(),
-            ))
-        });
+            )))
+        } else {
+            None
+        };
         let mut unique_keys = Vec::new();
         for (index, nonpublic) in self.writable_unique_check_indexes() {
             if !index.read().unique
@@ -3302,16 +3340,16 @@ impl TableCommon {
     pub fn prefetch_unique_indices(
         &self,
         store: &dyn TableStorage,
-        rows: &[(&[Datum], Option<i64>)],
+        rows: &[&[Datum]],
         ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<std::collections::HashMap<Key, Vec<u8>>, KvTableError> {
         let _region = tidb_tracing::start_thread_region_ex("prefetchUniqueIndices");
         let mut keys = Vec::new();
-        for (row, row_id) in rows {
+        for row in rows {
             // A row whose keys cannot be built (Go `getKeysNeedCheckOneRow`
             // marks an unroutable row `ignored`) is left to its own check,
             // which reports it; the prefetch only fills the cache.
-            let Ok((handle_key, unique_keys)) = self.insert_check_keys(row, *row_id, ctx) else {
+            let Ok((handle_key, unique_keys)) = self.insert_check_keys(row, ctx) else {
                 continue;
             };
             keys.extend(handle_key);
@@ -3328,17 +3366,17 @@ impl TableCommon {
     pub fn prefetch_conflicted_old_rows(
         &self,
         store: &dyn TableStorage,
-        rows: &[(&[Datum], Option<i64>)],
+        rows: &[&[Datum]],
         values: &std::collections::HashMap<Key, Vec<u8>>,
         ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<(), KvTableError> {
         let _region = tidb_tracing::start_thread_region_ex("prefetchConflictedOldRows");
         let mut keys = Vec::new();
-        for (row, row_id) in rows {
+        for row in rows {
             let Ok(physical_id) = self.record_physical_id(row, ctx) else {
                 continue;
             };
-            let Ok((_, unique_keys)) = self.insert_check_keys(row, *row_id, ctx) else {
+            let Ok((_, unique_keys)) = self.insert_check_keys(row, ctx) else {
                 continue;
             };
             for key in unique_keys {
@@ -3357,6 +3395,7 @@ impl TableCommon {
                     .ok_or_else(|| {
                         KvTableError::Decode("index value contains no handle".to_owned())
                     })?;
+                let physical_id = handle.partition_id().unwrap_or(physical_id);
                 let handle = index_entries::convert_handle(&handle);
                 keys.push(Key::from_bytes(encode_row_key_with_handle(
                     physical_id,
@@ -4142,6 +4181,7 @@ impl TableCommon {
         // Go `adjustImplicitRowID`: a written `_tidb_rowid` becomes the
         // record handle (rebasing the shared id counter), anything else asks
         // for an allocated one. See [`Self::insert_row_with_row_id`].
+        let writes_row_id = row_id.is_some();
         let explicit_handle = match row_id {
             Some(0) => Some(TableHandle::Int(0)),
             Some(value) => {
@@ -4191,7 +4231,8 @@ impl TableCommon {
         let value = self.encode_row_value(row, &zone, row_encoding, &handle)?;
         // Go attaches the presumption with the encoded write. A failed
         // encode must leave no deferred presumption behind.
-        if set_presume {
+        // `addRecord` names no table for a written `_tidb_rowid`.
+        if set_presume && !writes_row_id {
             self.cache_table_info_for(store, &key);
         }
         let pessimistic = stats_ctx.is_some_and(|ctx| ctx.pessimistic_transaction());
@@ -4411,7 +4452,10 @@ impl TableCommon {
                 None => self.read_row(store, handle, &RowDecodeContext::for_write(ctx))?,
             };
             match old {
-                Some(old) => self.update_write_rows(store, handle, &old, row, ctx)?,
+                Some(old) => {
+                    let physical_id = self.record_physical_id(&old, ctx)?;
+                    self.update_write_rows(store, physical_id, handle, &old, row, ctx)?
+                }
                 None => None,
             }
         };
@@ -4729,7 +4773,7 @@ impl TableCommon {
         {
             if let Some(row) = self.read_row(store, handle, &RowDecodeContext::for_write(ctx))? {
                 // Go removes the `DeletableCols` row.
-                let row = self.delete_write_row(store, handle, &row, ctx)?.unwrap_or(row);
+                let row = self.delete_write_row(store, physical_id, handle, &row, ctx)?.unwrap_or(row);
                 self.delete_index_entries(store, &row, handle, physical_id, &ctx.session_zone())?;
                 removed_row = Some(row);
             }
@@ -4795,7 +4839,7 @@ impl TableCommon {
             &handle.record_handle(),
         ));
         // Go removes the `DeletableCols` row.
-        let write_row = self.delete_write_row(store, handle, old_row, ctx)?;
+        let write_row = self.delete_write_row(store, physical_id, handle, old_row, ctx)?;
         let old_row = write_row.as_deref().unwrap_or(old_row);
         if !self.indexes.is_empty() || !self.nonpublic_indexes.is_empty() {
             self.delete_index_entries(store, old_row, handle, physical_id, &zone)?;

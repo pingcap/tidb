@@ -148,7 +148,7 @@ impl PreparedOnUpdateNow {
         ctx: &crate::StmtContext,
         row: Option<tidb_chunk::row::Row<'_>>,
     ) -> Result<bool, DriverError> {
-        if new_row == old_row {
+        if super::update_record::equal_datums_as_binary(old_row, new_row)? {
             return Ok(false);
         }
         if self.columns.is_empty() {

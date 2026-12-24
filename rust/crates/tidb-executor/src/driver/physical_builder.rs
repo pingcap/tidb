@@ -4954,15 +4954,18 @@ fn with_select_lock(
 /// point plan locks its record keys with inside `Next`, before reading them.
 /// `None` outside a pessimistic transaction's statement (which has no
 /// selected-lock owner) and for a plan that does not lock. A locking
-/// SELECT's own `NOWAIT` / `WAIT n` choose the wait.
+/// SELECT's own `NOWAIT` / `WAIT n` choose the wait. A temporary table's
+/// keys are never locked: its rows are this session's alone, and a local
+/// one's are not in the store at all.
 fn point_lock(
+    table: &tidb_table::tables::TableCommon,
     lock: bool,
     select_lock: Option<(tidb_planner_core_operator_logicalop::SelectLockType, u64)>,
     ctx: &crate::StmtContext,
 ) -> Option<crate::access_path::PointLock> {
     use tidb_planner_core_operator_logicalop::SelectLockType;
     use tidb_kv::transaction::LockWaitTime;
-    if !lock {
+    if !lock || table.is_temporary() {
         return None;
     }
     let selected = ctx.selected_lock_keys()?;
@@ -5123,7 +5126,7 @@ fn build_point_get(
                 RowDecodeContext::for_query(ctx),
             )
             .with_partition_names(allowed)
-            .with_lock(point_lock(point.lock, point.select_lock, ctx))
+            .with_lock(point_lock(&table, point.lock, point.select_lock, ctx))
             .with_masking(point.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone())))
             .with_consistency_report((!ctx.weak_consistency()).then(|| crate::admin_check::ReportContext::of(ctx))),
         );
@@ -5152,7 +5155,7 @@ fn build_point_get(
             output.clone(),
             RowDecodeContext::for_query(ctx),
         )
-        .with_lock(point_lock(point.lock, point.select_lock, ctx))
+        .with_lock(point_lock(&table, point.lock, point.select_lock, ctx))
             .with_masking(point.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone()))),
     );
     Ok(wrap_point_index_usage(
@@ -5219,7 +5222,7 @@ fn build_batch_point_get(
                 RowDecodeContext::for_query(ctx),
             )
             .with_partition_names(allowed)
-            .with_lock(point_lock(batch.lock, batch.select_lock, ctx))
+            .with_lock(point_lock(&table, batch.lock, batch.select_lock, ctx))
             .with_masking(batch.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone())))
             .with_consistency_report((!ctx.weak_consistency()).then(|| crate::admin_check::ReportContext::of(ctx))),
         );
@@ -5270,7 +5273,7 @@ fn build_batch_point_get(
             RowDecodeContext::for_query(ctx),
         )
         .with_partition_ids(partition_ids)
-        .with_lock(point_lock(batch.lock, batch.select_lock, ctx))
+        .with_lock(point_lock(&table, batch.lock, batch.select_lock, ctx))
             .with_masking(batch.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone()))),
     );
     Ok(wrap_point_index_usage(
@@ -7926,14 +7929,8 @@ fn build_union_scan_from_reader(
                 .column_offsets
                 .iter()
                 .filter_map(|offset| {
-                    let name = table.columns().get(*offset)?.read().name.original().to_owned();
-                    schema.columns.iter().position(|column| {
-                        column
-                            .orig_name
-                            .rsplit('.')
-                            .next()
-                            .is_some_and(|column_name| column_name.go_lower_eq(&name))
-                    })
+                    let id = table.columns().get(*offset)?.read().id;
+                    schema.columns.iter().position(|column| column.id == id)
                 })
                 .collect::<Vec<_>>()
         })
@@ -8488,7 +8485,7 @@ fn recreate_point_get(
             table: Arc::as_ptr(table),
             handle,
             idx,
-            lock: point_lock(point.lock, point.select_lock, ctx),
+            lock: point_lock(table, point.lock, point.select_lock, ctx),
             decode_context: RowDecodeContext::for_query(ctx),
             masking: point.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone())),
         }),

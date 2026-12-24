@@ -506,6 +506,9 @@ pub struct SessionExtendedInfoSchema {
     /// [`Self::update_table_info`] took from a newer schema, with their
     /// folded database. `TableByID` reads them before the shared schema.
     mdl_tables: Vec<(CatalogTableKey, Arc<TableEntry>)>,
+    /// The foreign-key tables of this image the latest schema has no more
+    /// ([`Self::set_foreign_key_table_gone`]).
+    gone_foreign_key_tables: Vec<i64>,
 }
 
 impl SessionExtendedInfoSchema {
@@ -1027,6 +1030,7 @@ impl SessionExtendedInfoSchema {
             statistics_schemas: Arc::default(),
             mdl_policy_schemas: Vec::new(),
             mdl_tables: Vec::new(),
+            gone_foreign_key_tables: Vec::new(),
         };
         catalog
     }
@@ -1873,6 +1877,27 @@ impl SessionExtendedInfoSchema {
         self.schema
             .masking_policies
             .masking_policy_by_table_column(ctx, table_id, column_id)
+    }
+
+    /// Every table a transaction took from a newer schema.
+    pub fn mdl_tables(&self) -> impl Iterator<Item = &TableEntry> {
+        self.mdl_tables.iter().map(|(_, entry)| &**entry)
+    }
+
+    /// Go `buildOnDeleteOrUpdateFKTrigger` / `buildFKCheckOnModifyChildTable`
+    /// plan nothing for a table the latest schema has dropped, though the
+    /// transaction's own schema still names it.
+    pub fn set_foreign_key_table_gone(&mut self, table_id: i64) {
+        if !self.gone_foreign_key_tables.contains(&table_id) {
+            self.gone_foreign_key_tables.push(table_id);
+            self.start_new_image();
+        }
+    }
+
+    /// The tables [`Self::set_foreign_key_table_gone`] marked.
+    #[must_use]
+    pub fn gone_foreign_key_tables(&self) -> &[i64] {
+        &self.gone_foreign_key_tables
     }
 
     /// Go `MdlTables.TableByID`.

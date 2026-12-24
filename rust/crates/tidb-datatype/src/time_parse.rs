@@ -54,6 +54,11 @@ pub struct ParsedInterval {
     pub fsp: u8,
     /// Whether TiDB returns the value together with a truncation diagnostic.
     pub truncated: bool,
+    /// Whether TiDB returns the value together with `ErrWrongValue`: the text
+    /// has too many fields (the value is zero) or a field no int64 holds (the
+    /// field is the nearest int64). A caller that ignores the error uses the
+    /// value.
+    pub invalid: bool,
 }
 
 /// A source return value paired with the error Go returns beside it.
@@ -467,8 +472,21 @@ fn parse_interval_value(
 /// Parses a MySQL interval and validates that it fits the TIME domain.
 pub fn extract_duration_value(unit: &str, format: &str) -> Result<crate::MySqlDuration, TimeError> {
     let parsed = parse_interval_value(unit, format, true)?;
-    if parsed.truncated {
+    // Go `parseSingleTimeValue`'s strict checks come before its parse error.
+    // Its MICROSECOND bound is `TimeMaxValueSeconds * 1000`, as written there.
+    let single_out_of_range = with_uppercase_unit(unit, |unit| {
+        unit == b"MICROSECOND"
+            && parsed.days.wrapping_mul(86_400_000_000).wrapping_add(parsed.nanoseconds / 1_000).unsigned_abs()
+                > 3_020_399_000
+    });
+    if single_out_of_range {
+        return Err(TimeError::OutOfRange("time"));
+    }
+    if parsed.invalid {
         return Err(TimeError::InvalidDate);
+    }
+    if parsed.truncated {
+        return Err(TimeError::Truncated);
     }
     if parsed.years != 0 {
         return Err(TimeError::OutOfRange("time"));
@@ -495,9 +513,7 @@ fn parse_single_interval(
 ) -> Result<ParsedInterval, TimeError> {
     let format = format.trim();
     let (integer_text, fraction_text) = format.split_once('.').unwrap_or((format, ""));
-    let integer = integer_text
-        .parse::<i64>()
-        .map_err(|_| TimeError::InvalidDate)?;
+    let (integer, invalid) = parse_int_saturating(integer_text);
     let sign = if format.starts_with('-') { -1 } else { 1 };
     let mut fraction = 0;
     let mut fraction_len = 0;
@@ -506,12 +522,7 @@ fn parse_single_interval(
         fraction_len += 1;
     }
     fraction *= sign * [1_000_000, 100_000, 10_000, 1_000, 100, 10, 1][fraction_len];
-    let rounded = integer
-        + if fraction.unsigned_abs() >= 500_000 {
-            sign
-        } else {
-            0
-        };
+    let rounded = integer.wrapping_add(if fraction.unsigned_abs() >= 500_000 { sign } else { 0 });
     let truncated = !fraction_text.is_empty() && !allows_fraction;
     let mut parsed = ParsedInterval {
         years: 0,
@@ -519,7 +530,9 @@ fn parse_single_interval(
         days: 0,
         nanoseconds: 0,
         fsp: 0,
-        truncated,
+        // Go keeps the first error, and a bad integer comes first.
+        truncated: truncated && !invalid,
+        invalid,
     };
     match unit {
         b"MICROSECOND" => {
@@ -541,9 +554,9 @@ fn parse_single_interval(
             parsed.nanoseconds = rounded % 24 * 3_600_000_000_000;
         }
         b"DAY" => parsed.days = rounded,
-        b"WEEK" => parsed.days = rounded * 7,
+        b"WEEK" => parsed.days = rounded.wrapping_mul(7),
         b"MONTH" => parsed.months = rounded,
-        b"QUARTER" => parsed.months = rounded * 3,
+        b"QUARTER" => parsed.months = rounded.wrapping_mul(3),
         b"YEAR" => parsed.years = rounded,
         _ => unreachable!("single interval unit was matched by caller"),
     }
@@ -558,12 +571,22 @@ fn parse_composite_interval(
     let negative = format.trim_start().starts_with('-');
     let matches = numeric_fields_in_text(format);
     if matches.len() > maximum_fields {
-        return Err(TimeError::InvalidDate);
+        return Ok(ParsedInterval {
+            years: 0,
+            months: 0,
+            days: 0,
+            nanoseconds: 0,
+            fsp: 0,
+            truncated: false,
+            invalid: true,
+        });
     }
+    let mut invalid = false;
     let mut fields = [0_i64; 7];
     let mut index = final_index;
     for value in matches.iter().rev() {
-        let parsed = value.parse::<i64>().map_err(|_| TimeError::InvalidDate)?;
+        let (parsed, bad) = parse_int_saturating(value);
+        invalid |= bad;
         fields[index] = if negative { -parsed } else { parsed };
         if index == 0 {
             break;
@@ -576,17 +599,39 @@ fn parse_composite_interval(
         while value.len() < 6 {
             value.push('0');
         }
-        fields[6] = value.parse::<i64>().map_err(|_| TimeError::InvalidDate)? * sign;
+        let (value, bad) = parse_int_saturating(&value);
+        invalid |= bad;
+        fields[6] = value * sign;
     }
-    let seconds = fields[3] * 3_600 + fields[4] * 60 + fields[5];
+    let seconds = fields[3]
+        .wrapping_mul(3_600)
+        .wrapping_add(fields[4].wrapping_mul(60))
+        .wrapping_add(fields[5]);
     Ok(ParsedInterval {
         years: fields[0],
         months: fields[1],
-        days: fields[2] + seconds / 86_400,
-        nanoseconds: seconds % 86_400 * 1_000_000_000 + fields[6] * 1_000,
+        days: fields[2].wrapping_add(seconds / 86_400),
+        nanoseconds: (seconds % 86_400 * 1_000_000_000).wrapping_add(fields[6].wrapping_mul(1_000)),
         fsp: if final_index == 6 { 6 } else { 0 },
         truncated: false,
+        invalid,
     })
+}
+
+/// Go `strconv.ParseInt(text, 10, 64)`: the value it returns, and whether it
+/// returns an error beside it (the nearest int64 out of range, else 0).
+fn parse_int_saturating(text: &str) -> (i64, bool) {
+    match text.parse::<i64>() {
+        Ok(value) => (value, false),
+        Err(error) => (
+            match error.kind() {
+                std::num::IntErrorKind::PosOverflow => i64::MAX,
+                std::num::IntErrorKind::NegOverflow => i64::MIN,
+                _ => 0,
+            },
+            true,
+        ),
+    }
 }
 
 fn numeric_fields_in_text(input: &str) -> Vec<&str> {

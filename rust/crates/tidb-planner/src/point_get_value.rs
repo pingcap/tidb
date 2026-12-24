@@ -285,7 +285,8 @@ pub fn convert_constant_without_statement(
 /// `compare_with_context` hands the comparison's own truncation -- the string
 /// operand read as a number -- back for the caller's policy, which in Go is
 /// the `HandleTruncate` inside `StrToFloat`: a warning, nothing, or the error
-/// that refuses the pair. Any other comparison error refuses it directly.
+/// that refuses the pair. Any other comparison error, a time or duration text
+/// that does not parse among them, refuses it directly.
 fn compares_equal(
     ctx: &dyn Columns,
     converted: &Datum,
@@ -299,7 +300,8 @@ fn compares_equal(
     match error {
         None => {}
         Some(tidb_datatype::DatumValueError::Comparison(message))
-            if message.starts_with("Truncated incorrect ") =>
+            if message.starts_with("Truncated incorrect DOUBLE value")
+                || message.starts_with("Truncated incorrect DECIMAL value") =>
         {
             if tidb_expr::expression_errors::handle_truncate(ctx, &message).is_err() {
                 return false;

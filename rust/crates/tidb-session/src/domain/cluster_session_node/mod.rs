@@ -1478,6 +1478,14 @@ impl<'s> ClusterServerSession<'s> {
         stmt: &Stmt,
     ) -> Result<WriteOutcome, SqlQueryError> {
         if Session::simple_exec_new_txn_in_stmt(stmt) {
+            // `GrantExec` checks its table first: a GRANT refused there does
+            // not commit the open transaction.
+            if let Stmt::Admin(admin) = stmt {
+                if let tidb_ast::AdminStmt::Grant(grant) = &**admin {
+                    tidb_executor::simple::account::AccountExec::check_grant_table_level(&*self.session, grant)
+                        .map_err(map_error)?;
+                }
+            }
             self.new_txn_in_stmt()?;
             self.record_new_txn_in_stmt();
         }
@@ -2932,6 +2940,26 @@ impl<'s> ClusterServerSession<'s> {
         ),
         SqlQueryError,
     > {
+        let stmt = self
+            .session
+            .parse_at_statement_boundary(sql)
+            .map_err(map_error)?;
+        self.execute_internal_stmt(sql, &stmt)
+    }
+
+    /// [`Self::execute_internal_fields`] of a statement whose boundary is
+    /// already open (Go `ExecuteInternalStmt`).
+    pub(super) fn execute_internal_stmt(
+        &mut self,
+        sql: &str,
+        stmt: &Stmt,
+    ) -> Result<
+        (
+            Vec<Vec<tidb_datatype::Datum>>,
+            Vec<tidb_executor::adapter::ResultFieldMetadata>,
+        ),
+        SqlQueryError,
+    > {
         // Go `ExecuteInternalStmt` defers SetGoroutineLabels(ctx), including
         // errors and panics. Internal system-table SQL must not replace the
         // enclosing DDL job's profiling identity after it returns.
@@ -2942,11 +2970,7 @@ impl<'s> ClusterServerSession<'s> {
             }
         }
         let _labels = RestoreLabels(tidb_cpuprofile::labels::goroutine_labels());
-        let stmt = self
-            .session
-            .parse_at_statement_boundary(sql)
-            .map_err(map_error)?;
-        let Some(mut result) = self.reborrow().execute_stmt(sql, &stmt)? else {
+        let Some(mut result) = self.reborrow().execute_stmt(sql, stmt)? else {
             return Ok((Vec::new(), Vec::new()));
         };
         let to_sql_error = |error: tidb_terror::MysqlError| SqlQueryError::from(error);

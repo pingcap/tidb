@@ -88,7 +88,7 @@ impl<'a> UpdateRecords<'a> {
                     .gen_with_stack_by_args(&[(&database).into(), (&name).into()]),
             )
         })?;
-        if old == new {
+        if equal_datums_as_binary(old, new)? {
             if let TableEntry::Kv(kv) = entry {
                 let mut key_set = LOCK_ROW_KEY;
                 if ctx.lock_unchanged_keys() {
@@ -183,8 +183,10 @@ impl<'a> UpdateRecords<'a> {
                 if ignore {
                     match crate::with_statement_store_ref(ctx, kv, |table, store| table.row_conflicts(store, new, ctx)) {
                         Ok(conflicts) => {
-                            if let Some(conflict) =
-                                conflicts.into_iter().find(|c| c.handle != *handle)
+                            let own = kv.locate_partition(old, ctx).map_err(kv_write_error)?;
+                            if let Some(conflict) = conflicts
+                                .into_iter()
+                                .find(|c| c.handle != *handle || c.physical_id != own)
                             {
                                 return ignored_write_error(
                                     kv_write_error(conflict.error),
@@ -229,7 +231,10 @@ impl<'a> UpdateRecords<'a> {
                     mlog.add_record(&*store, new, true, had_removed_conflict, false, ctx)
                 })
             } else {
-                mlog.update_record(&*store, old, new, &|offset| old.get(offset) != new.get(offset), false, ctx)
+                mlog.update_record(&*store, old, new, &|offset| match (old.get(offset), new.get(offset)) {
+                    (Some(old), Some(new)) => !equal_datum_as_binary(old, new).unwrap_or(false),
+                    (old, new) => old.is_some() != new.is_some(),
+                }, false, ctx)
             };
             logged.map_err(kv_write_error)?;
         }
@@ -254,6 +259,33 @@ impl<'a> UpdateRecords<'a> {
         ctx.add_updated_rows(1);
         Ok(UpdateOutcome::Changed)
     }
+}
+
+/// Go `Datum.Compare` with the binary collator, which decides whether a
+/// column's value changed: `1.0` for a stored `1.00`, or a JSON `1` for `1.0`,
+/// is no change.
+fn equal_datum_as_binary(left: &Datum, right: &Datum) -> Result<bool, DriverError> {
+    if left == right {
+        return Ok(true);
+    }
+    Ok(left
+        .compare(right, tidb_charset::Collation::Binary)
+        .map_err(|error| DriverError::unsupported(error.to_string()))?
+        .is_eq())
+}
+
+/// Go `InsertValues.equalDatumsAsBinary`: whether two rows of a table hold
+/// the same values.
+pub(crate) fn equal_datums_as_binary(left: &[Datum], right: &[Datum]) -> Result<bool, DriverError> {
+    if left.len() != right.len() {
+        return Ok(false);
+    }
+    for (left, right) in left.iter().zip(right) {
+        if !equal_datum_as_binary(left, right)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Go `lockRowKey` / `lockUniqueKeys`: which keys

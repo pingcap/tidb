@@ -2887,7 +2887,7 @@ fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
 }
 
 #[test]
-fn rename_owner_batch_schema_only_move_keeps_source_fk_policy() {
+fn a_parent_renamed_into_another_database_keeps_its_foreign_keys() {
     let mut session = Session::new();
     session.run("CREATE DATABASE destination").unwrap();
     session
@@ -2897,13 +2897,13 @@ fn rename_owner_batch_schema_only_move_keeps_source_fk_policy() {
         .run("CREATE TABLE child (id INT, FOREIGN KEY fk(id) REFERENCES parent(id))")
         .unwrap();
     let before = rows(&mut session, "SHOW CREATE TABLE child");
+    let moved = before[0][1].replace("`parent`", "`destination`.`parent`");
     session
         .run("RENAME TABLE parent TO destination.parent")
         .unwrap();
     assert_eq!(
         rows(&mut session, "SHOW CREATE TABLE child"),
-        before,
-        "Go skips FK adjustment when the table name is unchanged"
+        vec![vec!["child".to_owned(), moved]],
     );
 }
 

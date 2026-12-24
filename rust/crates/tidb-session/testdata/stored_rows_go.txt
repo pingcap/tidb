@@ -1,0 +1,651 @@
+## auto_increment_offset
+create table t(id int auto_increment, v int, key(id))
+insert into t(v) values(1),(2),(3),(4),(5),(6),(7),(8),(9),(10),(11),(12)
+alter table t auto_id_cache 100
+set auto_increment_increment=5, auto_increment_offset=3
+insert into t(v) values(100),(101)
+select id,v from t where v>=100 order by v
+=> RS 30003|100;30008|101
+select count(*) from t group by id having count(*)>1
+=> RS 
+## cleanup_global_index
+create table g(a int primary key nonclustered, b int, c varchar(20), unique key gb(b) global, key gc(c) global) partition by hash(a) partitions 3
+insert into g values(1,1,'a'),(2,2,'b'),(3,3,'c'),(4,null,null),(5,5,'d')
+admin cleanup index g gb
+=> RS 0
+select a from g where b=1
+=> RS 1
+admin cleanup index g gc
+=> RS 0
+admin recover index g gb
+=> RS 0|5
+admin check table g
+## create_with_global_indexes
+create table gi(a int, b int, primary key(b), unique key ua(b,a)) partition by hash(a) partitions 3 update indexes (`primary` global)
+=> ERR 1503 A CLUSTERED INDEX must include all columns in the table's partitioning function
+create table gi(a int, b int, c int, primary key(b) nonclustered, unique key uc(c)) partition by hash(a) partitions 3 update indexes (`primary` global, uc global)
+insert into gi values(1,1,1),(2,2,2),(3,3,3)
+insert into gi values(4,1,4)
+=> ERR 1062 Duplicate entry '1' for key 'gi.PRIMARY'
+insert into gi values(4,4,2)
+=> ERR 1062 Duplicate entry '2' for key 'gi.uc'
+select * from gi order by a
+=> RS 1|1|1;2|2|2;3|3|3
+create table gl(a int, b int, unique key ub(b)) partition by hash(a) partitions 3 update indexes (ub local)
+=> ERR 8264 Global Index is needed for index 'ub', since the unique index is not including all partitioning columns, and GLOBAL is not given as IndexOption
+create table gm(a int, b int, unique key ub(b)) partition by hash(a) partitions 3 update indexes (nosuch global)
+=> ERR 1280 Incorrect index name 'nosuch'
+create table gn(a int, b int, unique key ub(b)) update indexes (ub global)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 54 near "update indexes (ub global)" 
+## exchange_conflicts
+create table t(id int, b int, d int, unique key ug(d,id)) partition by range(id) (partition p0 values less than (100), partition p1 values less than (200))
+create table x(id int, b int, d int, unique key ug(d,id))
+insert into x values(101,1001,1),(102,1002,2),(103,1003,3)
+insert into t values(1,1,11),(2,2,12),(3,3,13)
+alter table t exchange partition p1 with table x
+insert into t values(101,7,1) on duplicate key update b=777
+select * from t order by id
+=> RS 1|1|11;2|2|12;3|3|13;101|777|1;102|1002|2;103|1003|3
+replace into t values(102,9,2)
+select * from t order by id
+=> RS 1|1|11;2|2|12;3|3|13;101|777|1;102|9|2;103|1003|3
+insert ignore into t values(103,9,3) on duplicate key update id=id+0,b=b+1
+select * from t order by id
+=> RS 1|1|11;2|2|12;3|3|13;101|777|1;102|9|2;103|1004|3
+update t set b=5 where id=1
+delete from t where id=103
+select * from t order by id
+=> RS 1|5|11;2|2|12;3|3|13;101|777|1;102|9|2
+admin check table t
+create table gt(id int, b int, d int) partition by range(id) (partition p0 values less than (100), partition p1 values less than (200))
+create table gx(id int, b int, d int)
+insert into gx values(101,1001,1),(102,1002,2),(103,1003,3)
+insert into gt values(1,1,11),(2,2,12),(3,3,13)
+alter table gt exchange partition p1 with table gx
+create unique index gu on gt(d) global
+insert into gt values(5,5,1) on duplicate key update b=b+7
+select * from gt order by id
+=> RS 1|1|11;2|2|12;3|3|13;101|1008|1;102|1002|2;103|1003|3
+replace into gt values(6,6,2)
+select * from gt order by id
+=> RS 1|1|11;2|2|12;3|3|13;6|6|2;101|1008|1;103|1003|3
+insert into gt values(104,7,3) on duplicate key update id=4, b=9
+select * from gt order by id
+=> RS 1|1|11;2|2|12;3|3|13;4|9|3;6|6|2;101|1008|1
+update ignore gt set d=11 where id=101
+show warnings
+=> RS Warning|1062|Duplicate entry '11' for key 'gt.gu'
+update gt set d=1 where id=1
+=> ERR 1062 Duplicate entry '1' for key 'gt.gu'
+select * from gt order by id
+=> RS 1|1|11;2|2|12;3|3|13;4|9|3;6|6|2;101|1008|1
+admin check table gt
+## exchange_dropped_column
+create table cp(a int, b int) partition by hash(a) partitions 1
+create table cn(a int, b int, c int)
+insert into cn values(1,1,77),(2,2,88)
+alter table cn drop column c
+alter table cp exchange partition p0 with table cn
+alter table cp add column d int
+select * from cp order by a
+=> RS 1|1|NULL;2|2|NULL
+alter table cp add index kd(d)
+admin check table cp
+## exchange_hash
+create table hp(k bigint unsigned) partition by hash(k) partitions 4
+create table hn(k bigint unsigned)
+insert into hn values(18446744073709551615)
+alter table hp exchange partition p3 with table hn
+=> ERR 1737 Found a row that does not match the partition
+alter table hp exchange partition p1 with table hn
+select count(*) from hp where k=18446744073709551615
+=> RS 1
+create table sp(k int) partition by hash(k) partitions 4
+create table sn(k int)
+insert into sn values(-3),(5),(null)
+alter table sp exchange partition p3 with table sn
+=> ERR 1737 Found a row that does not match the partition
+alter table sp exchange partition p1 with table sn
+=> ERR 1737 Found a row that does not match the partition
+alter table sp exchange partition p0 with table sn
+=> ERR 1737 Found a row that does not match the partition
+delete from sn where k is null
+alter table sp exchange partition p1 with table sn
+=> ERR 1737 Found a row that does not match the partition
+select k from sp order by k
+=> RS 
+create table bp(a bit(64)) partition by hash(a) partitions 4
+create table bn(a bit(63))
+alter table bp exchange partition p0 with table bn
+=> ERR 1736 Tables have different definitions
+## exchange_ids
+create table p3 (a int) partition by hash(a) partitions 1
+create table n3 (a int)
+insert into p3 values (1),(2)
+insert into n3 values (1),(2),(3),(4),(5),(6)
+alter table p3 exchange partition p0 with table n3
+insert into p3 values (7),(8),(9)
+select count(*),count(distinct _tidb_rowid) from p3
+=> RS 9|9
+create table pa (id int auto_increment, v int, primary key(id) nonclustered) partition by hash(id) partitions 1
+create table na (id int auto_increment, v int, primary key(id) nonclustered)
+insert into pa(v) values (1),(2)
+insert into na(v) values (1),(2),(3),(4),(5),(6)
+alter table pa exchange partition p0 with table na
+insert into pa(v) values (7),(8),(9)
+select count(*),count(distinct id) from pa
+=> RS 9|9
+## failed_grant
+create table t(a int)
+create user u
+begin
+insert into t values (1)
+grant select on nosuch.t to u
+=> ERR 1146 Table 'nosuch.t' doesn't exist
+grant select on test.nosuch to u
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+rollback
+select * from t
+=> RS 
+begin
+insert into t values (2)
+grant select on test.t to u
+rollback
+select * from t
+=> RS 2
+## global_unique_index
+create table t(a int,b int) partition by hash(a) partitions 2
+create table t2(a int,b int)
+insert into t values(1,5)
+insert into t2 values(2,5)
+alter table t exchange partition p0 with table t2
+alter table t add unique index ub(b) global
+=> ERR 1062 Duplicate entry '5' for key 't.ub'
+update t set b=6 where a=2
+alter table t add unique index ub(b) global
+select a from t use index(ub) where b>0 order by a
+=> RS 1;2
+admin check table t
+create table u4(a int, b int, primary key(a) nonclustered) partition by hash(b) partitions 2 update indexes (`primary` global)
+insert into u4 values (1,1)
+insert into u4 values (1,2)
+=> ERR 1062 Duplicate entry '1' for key 'u4.PRIMARY'
+create table u5(a int, b int, unique key ua(a)) partition by hash(b) partitions 2 update indexes (ua global)
+insert into u5 values (1,1)
+insert into u5 values (1,2)
+=> ERR 1062 Duplicate entry '1' for key 'u5.ua'
+show create table u5
+=> RS u5|CREATE TABLE `u5` (\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL,\n  UNIQUE KEY `ua` (`a`) /*T![global_index] GLOBAL */\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY HASH (`b`) PARTITIONS 2
+## intersection_filters
+create table t(id int primary key, a int, b int, c varchar(20), key ia(a), key ib(b))
+insert into t values(1,1,1,'x'),(2,1,1,null),(3,1,1,'q'),(4,1,1,'zz')
+select /*+ use_index_merge(t,ia,ib) */ id from t where a=1 and b=1 and c is not null and c not like 'x%' order by id
+=> RS 3;4
+update /*+ use_index_merge(t,ia,ib) */ t set b=b+10 where a=1 and b=1 and c not in ('x','y') and c not like 'z%'
+select id,b from t order by id
+=> RS 1|1;2|1;3|11;4|1
+create table mj(id int primary key, a int, j json, c varchar(20), d varchar(20), key mja(a,(cast(j as signed array))))
+insert into mj values(1,1,'[1,2]','x','p'),(2,1,'[1,2,3]','q','p'),(3,1,'[1,2]','q','xx'),(4,1,'[1]','q','p')
+select /*+ use_index_merge(mj,mja) */ id from mj where a=1 and json_contains(j,'[1,2]') and c not like 'x%' and d not like 'x%' order by id
+=> RS 2
+select /*+ use_index_merge(t,ia,ib) */ id from t where (a=1 or b=11) and c not like 'x%' and c not like 'z%' order by id
+=> RS 3
+## interval_amount_formats
+create table q(id int primary key,s varchar(40),d date,dt datetime(3),tm time(1), iv varchar(30), n double, dc decimal(30,3), u bigint unsigned, i bigint)
+insert into q values(1,'2020-01-31','2020-01-31','2020-01-31 10:20:30.123','10:00:00.5','1:2:3',1.5,2.5,18446744073709551615,3)
+select date_add(s,interval iv hour_minute),date_add(d,interval iv hour_minute),date_add(dt,interval iv hour_minute),date_add(tm,interval iv hour_minute) from q
+=> RS 2020-01-31 00:00:00|2020-01-31 00:00:00|2020-01-31 10:20:30.123|NULL
+show warnings
+=> RS Warning|1292|Incorrect datetime value: '1:2:3';Warning|1292|Incorrect datetime value: '1:2:3';Warning|1292|Incorrect datetime value: '1:2:3';Warning|1292|Incorrect datetime value: '1:2:3'
+select date_add('2020-01-31',interval '1:2:3' hour_minute)
+=> RS 2020-01-31 00:00:00
+show warnings
+=> RS Warning|1292|Incorrect datetime value: '1:2:3'
+select date_add(s,interval '99999999999999999999:1' hour_minute),date_add(d,interval '99999999999999999999' day) from q
+=> RS 2020-01-30 23:01:00|NULL
+show warnings
+=> RS Warning|1292|Incorrect datetime value: '99999999999999999999';Warning|1292|Incorrect datetime value: '99999999999999999999:1';Warning|1441|Datetime function: datetime field overflow
+select date_add('2020-01-31',interval '99999999999999999999' day)
+=> RS NULL
+show warnings
+=> RS Warning|1292|Incorrect datetime value: '99999999999999999999';Warning|1441|Datetime function: datetime field overflow
+select date_add('2020-01-31',interval '-99999999999999999999' day)
+=> RS NULL
+show warnings
+=> RS Warning|1292|Incorrect datetime value: '-99999999999999999999';Warning|1441|Datetime function: datetime field overflow
+select date_add(s,interval u day),date_add(dt,interval u second) from q
+=> RS NULL|NULL
+show warnings
+=> RS Warning|1292|Incorrect datetime value: '18446744073709551615';Warning|1292|Incorrect datetime value: '18446744073709551615';Warning|1441|Datetime function: datetime field overflow;Warning|1441|Datetime function: datetime field overflow
+select date_add('2020-01-31',interval 18446744073709551615 day)
+=> RS NULL
+show warnings
+=> RS Warning|1292|Incorrect datetime value: '18446744073709551615';Warning|1441|Datetime function: datetime field overflow
+select date_add(s,interval n day),date_add(d,interval n hour),date_add(dt,interval n second),date_add(tm,interval n second),date_add(tm,interval n hour) from q
+=> RS 2020-02-02|2020-01-31 02:00:00|2020-01-31 10:20:31.623000|10:00:02.000000|NULL
+show warnings
+=> RS Warning|1292|Truncated incorrect 1.5 value: '%!s(MISSING)';Warning|1292|Truncated incorrect 1.5 value: '%!s(MISSING)';Warning|1292|Truncated incorrect 1.5 value: '%!s(MISSING)'
+select date_add(s,interval dc day),date_add(d,interval dc hour),date_add(dt,interval dc second),date_add(tm,interval dc second),date_add(tm,interval dc minute_second) from q
+=> RS 2020-02-03|2020-01-31 03:00:00|2020-01-31 10:20:32.623|10:00:03.000|10:10:20.5
+select date_add('2020-01-31',interval 1.5 day),date_add('2020-01-31',interval 1.5e0 day),date_add('2020-01-31',interval 1.5e0 hour),date_add('2020-01-31',interval 1.5 second)
+=> RS 2020-02-02|2020-02-02|2020-01-31 02:00:00|2020-01-31 00:00:01.500000
+show warnings
+=> RS Warning|1292|Truncated incorrect 1.5 value: '%!s(MISSING)';Warning|1292|Truncated incorrect 1.5 value: '%!s(MISSING)'
+select date_add(tm,interval 4000000000 microsecond) from q
+=> RS NULL
+show warnings
+=> RS Warning|1441|Datetime function: time field overflow
+select date_add('10:00:00',interval 1 hour)
+=> RS NULL
+show warnings
+=> RS Warning|1292|Incorrect datetime value: '10:00:00'
+select date_add(time'10:00:00',interval 4000000000 microsecond)
+=> RS NULL
+show warnings
+=> RS Warning|1441|Datetime function: time field overflow
+select date_add(time'10:00:00',interval '1:2:3' hour_minute)
+=> RS NULL
+show warnings
+=> RS Warning|1292|Incorrect datetime value: '1:2:3'
+select date_add(time'10:00:00',interval '1.5' second),date_add(time'10:00:00',interval '1:1.5' minute_microsecond)
+=> RS 10:00:01.500000|10:01:01.500000
+select date_add('0000-01-01',interval 1 day),date_add('0001-01-01',interval -1 day),date_add('0001-01-01',interval -1 year)
+=> RS NULL|0000-00-00|0000-00-00
+show warnings
+=> RS Warning|1292|Incorrect datetime value: '0000-01-01'
+select date_add('20200131',interval 1 day),date_add('2020-1-31 1:2',interval 1 day),date_add('2020-01-31T01:02:03',interval 1 day),date_add('2020/01/31',interval 1 hour),date_add('200131',interval 1 month)
+=> RS 2020-02-01|2020-02-01 01:02:00|2020-02-01 01:02:03|2020-01-31 01:00:00|2020-02-29
+show warnings
+=> RS 
+select date_add('2020-01-31 10:11:12.1234567',interval 1 day),date_add('2020-01-31 10:11:12+08:00',interval 1 day)
+=> RS 2020-02-01 10:11:12.123457|2020-02-01 10:11:12
+select date_add(20200131,interval 1 day),date_add(20200131101112,interval 1 day),date_add(20200131101112.5,interval 1 day),date_add(20200131.5e0,interval 1 hour)
+=> RS 2020-02-01|2020-02-01 10:11:12|2020-02-01 10:11:12.500000|2020-01-31 01:00:00
+select date_add(b'1',interval 1 day),date_add(x'3230323030313331',interval 1 day)
+=> RS NULL|2020-02-01
+show warnings
+=> RS Warning|1292|Incorrect datetime value: ''
+select date_add(null,interval 1 day),date_add('abc',interval null day),date_add('2020-01-01',interval null day)
+=> RS NULL|NULL|NULL
+show warnings
+=> RS Warning|1292|Incorrect datetime value: 'abc'
+select date_add('2020-01-31',interval '' day),date_add('2020-01-31',interval ' 1 ' day),date_add('2020-01-31',interval '1.9' day)
+=> RS 2020-01-31|2020-02-01|2020-02-01
+show warnings
+=> RS Warning|1292|Truncated incorrect DECIMAL value: '';Warning|1292|Truncated incorrect DECIMAL value: '1.9'
+select date_add('2020-01-31',interval 1 quarter),date_add('2020-01-31',interval '1-1' year_month),date_add('2020-01-31',interval -1 week)
+=> RS 2020-04-30|2021-02-28|2020-01-24
+select date_add('2020-12-31 23:59:59',interval 1 second),date_add('2020-12-31 23:59:59.5',interval 1 second),date_add('2020-12-31 23:59:59',interval 1 microsecond)
+=> RS 2021-01-01 00:00:00|2021-01-01 00:00:00.500000|2020-12-31 23:59:59.000001
+select date_add('2020-02-30',interval 1 day),date_add('2020-13-01',interval 1 day),date_add('',interval 1 day)
+=> RS NULL|NULL|NULL
+show warnings
+=> RS Warning|1292|Incorrect datetime value: '';Warning|1292|Incorrect datetime value: '2020-13-1';Warning|1292|Incorrect datetime value: '2020-2-30'
+select adddate('2020-01-31',1),subdate('2020-01-31 10:00:00',interval 1 hour),adddate(d,1),adddate(tm,interval 1 hour) from q
+=> RS 2020-02-01|2020-01-31 09:00:00|2020-02-01|11:00:00.5
+select '2020-01-31' + interval 1 day, interval 1 day + '2020-01-31', '2020-01-31' - interval 1 day
+=> RS 2020-02-01|2020-02-01|2020-01-30
+select date_add('2020-01-31 00:00:00',interval 9223372036854775807 second),date_add('2020-01-31',interval 9223372036854775807 microsecond)
+=> RS NULL|NULL
+show warnings
+=> RS Warning|1441|Datetime function: datetime field overflow;Warning|1441|Datetime function: datetime field overflow
+select date_add('2020-01-31',interval 106752 day),date_add('2020-01-31',interval 9223372037 second),date_add('2020-01-31',interval 300000000 minute)
+=> RS 2312-05-12|2312-05-11 23:47:17|2590-06-24 08:00:00
+select date_add('2020-01-01 1:99:0',interval 1 day)
+=> RS NULL
+show warnings
+=> RS Warning|1292|Incorrect datetime value: '2020-01-01 1:99:0'
+select date_add('2020-01-01 1:9:0x',interval 1 day)
+=> ERR 1105 strconv.Atoi: parsing "0x": invalid syntax
+show warnings
+=> RS 
+select date_add('01x-01-01',interval 1 day)
+=> RS NULL
+## interval_arithmetic_of_columns
+create table q(id int primary key,s varchar(40),tm time, big time, n double)
+insert into q values(1,'x','10:00:00','838:00:00',900)
+select date_add(tm,interval '900:0' hour_minute) from q
+=> RS NULL
+show warnings
+=> RS Warning|1441|Datetime function: time field overflow
+select date_add(big,interval 10 hour) from q
+=> RS 848:00:00
+select date_add(big,interval '10:0' hour_minute) from q
+=> RS 848:00:00
+select date_add(big,interval 800 hour) from q
+=> RS 1638:00:00
+select date_add(tm,interval 900 hour) from q
+=> RS NULL
+show warnings
+=> RS Warning|1441|Datetime function: time field overflow
+select date_add(tm,interval n hour) from q
+=> RS NULL
+show warnings
+=> RS Warning|1441|Datetime function: time field overflow
+select date_add(tm,interval 9999999 second) from q
+=> RS NULL
+show warnings
+=> RS Warning|1441|Datetime function: time field overflow
+select date_add(tm,interval '1-1' year_month) from q
+=> RS 2028-01-24 10:00:00
+show warnings
+=> RS 
+select date_add(tm,interval '1 25' day_hour) from q
+=> RS 2026-12-26 11:00:00
+select date_add(tm,interval '99 1' day_hour) from q
+=> RS 2027-04-02 11:00:00
+show warnings
+=> RS 
+update q set s=date_add(tm,interval 900 hour)
+=> ERR 1441 Datetime function: time field overflow
+update q set s=date_add(big,interval 10 hour)
+update q set s=date_add(tm,interval '99 1' day_hour)
+update q set s=timestampadd(day,1,'abc')
+=> ERR 1292 Incorrect datetime value: 'abc'
+update q set s=timestampadd(day,1,'0000-00-00')
+=> ERR 1292 Incorrect datetime value: '0000-00-00 00:00:00.000000'
+update q set s=timestampadd(day,1,'2020-00-01')
+=> ERR 1292 Incorrect datetime value: '2020-00-01'
+update q set s=maketime(1,2,'x')
+=> ERR 1292 Truncated incorrect DOUBLE value: 'x'
+update q set s=addtime('abc','1:0:0')
+update q set s=addtime('2020-01-01 00:00:00','abc')
+update q set s=addtime('1:0:0','abc')
+update q set s=subtime('zz:0:0','1:0:0')
+update q set s=timediff('2020-01-01 00:00:00x','2020-01-01 00:00:00')
+=> ERR 1292 Truncated incorrect time value: '2020-01-01 00:00:00x'
+update q set s=date_add(99999999999999,interval 1 day)
+=> ERR 1292 Incorrect time value: '99999999999999'
+update q set s=date_add(18446744073709551615,interval 1 day)
+=> ERR 1292 Incorrect time value: '-1'
+update q set s=date_add(1.5,interval 1 day)
+=> ERR 1292 Incorrect time value: '1'
+update q set s=date_add('0000-00-00',interval 1 day)
+=> ERR 1292 Incorrect datetime value: '0000-00-00'
+update q set s=date_add('2020-00-01',interval 1 day)
+=> ERR 1292 Incorrect datetime value: '2020-00-01'
+update q set s=date_add('9999-12-31',interval 1 day)
+=> ERR 1441 Datetime function: datetime field overflow
+update q set s=date_add('2020-01-01',interval '1x' day)
+=> ERR 1292 Truncated incorrect DECIMAL value: '1x'
+update q set s=date_add('2020-01-01',interval 'x' second)
+=> ERR 1292 Truncated incorrect DECIMAL value: 'x'
+update q set s=date_add('2020-01-01',interval '1:x' minute_second)
+update q set s=date_add('2020-01-01 1:99:0',interval 1 hour)
+=> ERR 1292 Incorrect datetime value: '2020-01-01 1:99:0'
+update q set s=date_add('2020-01-01 1:99:0',interval '1:1' minute_second)
+=> ERR 1292 Incorrect datetime value: '2020-01-01 1:99:0'
+select date_add('2020-01-01 1:99:0',interval 1 hour)
+=> RS NULL
+show warnings
+=> RS Warning|1292|Incorrect datetime value: '2020-01-01 1:99:0'
+select id,s from q
+=> RS 1|2020-01-01 00:00:01
+## invalid_date_arithmetic
+create table q(id int primary key,s varchar(40),t varchar(20),i int,tm time)
+insert into q values(1,'old','abc',3,'10:00:00')
+update q set s=date_add(t,interval 1 year)
+=> ERR 1292 Incorrect datetime value: 'abc'
+insert into q(id,s) values(2,date_add('abc',interval 1 year))
+=> ERR 1292 Incorrect datetime value: 'abc'
+update q set s=t + interval 1 day
+=> ERR 1292 Incorrect datetime value: 'abc'
+update q set s=date_sub(t,interval '1:1' hour_minute)
+=> ERR 1292 Incorrect datetime value: 'abc'
+update q set s=date_add(i,interval 1 day)
+=> ERR 1292 Incorrect time value: '3'
+delete from q where date_add(t,interval 1 year) is null
+=> ERR 1292 Incorrect datetime value: 'abc'
+update q set s=date_add(tm,interval '900:0' hour_minute)
+=> ERR 1441 Datetime function: time field overflow
+select id,s from q
+=> RS 1|old
+set sql_mode=''
+update q set s=date_add(t,interval 1 year)
+show warnings
+=> RS Warning|1292|Incorrect datetime value: 'abc'
+select id,s from q
+=> RS 1|NULL
+select date_add('abc',interval 1 year)
+=> RS NULL
+show warnings
+=> RS Warning|1292|Incorrect datetime value: 'abc'
+## partition_columns
+create table d1(`x.a` int, a int) partition by hash(a) partitions 4
+insert into d1 values(1,2),(2,1),(3,3),(1,0),(5,5)
+select * from d1 where `x.a`=1 order by a
+=> RS 1|0;1|2
+create table d2(`x.a` int, a int) partition by range columns(a) (partition p0 values less than(2), partition p1 values less than(4), partition p2 values less than(maxvalue))
+insert into d2 values(1,5),(2,1),(5,0)
+select * from d2 where `x.a`=1
+=> RS 1|5
+select * from d2 where `x.a`=5
+=> RS 5|0
+create table d3(`x.a` int, a int) partition by list columns(a) (partition p0 values in(1,2), partition p1 values in(3,4))
+insert into d3 values(1,3),(3,1)
+select * from d3 where `x.a`=1
+=> RS 1|3
+select * from d3 where `x.a`=3
+=> RS 3|1
+update d1 set a=a+4 where `x.a`=1
+delete from d1 where `x.a`=1
+select * from d1 order by a
+=> RS 2|1;3|3;5|5
+## renamed_parent
+create database d2
+create table par (id int primary key)
+create table chi (a int, key(a), constraint fk1 foreign key (a) references par(id))
+insert into par values (1),(2)
+insert into chi values (1)
+rename table par to d2.par
+insert into chi values (9)
+=> ERR 1452 Cannot add or update a child row: a foreign key constraint fails (`test`.`chi`, CONSTRAINT `fk1` FOREIGN KEY (`a`) REFERENCES `d2`.`par` (`id`))
+delete from d2.par where id=1
+=> ERR 1451 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`chi`, CONSTRAINT `fk1` FOREIGN KEY (`a`) REFERENCES `d2`.`par` (`id`))
+truncate table d2.par
+=> ERR 1701 Cannot truncate a table referenced in a foreign key constraint (`test`.`chi` CONSTRAINT `fk1`)
+drop table d2.par
+=> ERR 3730 Cannot drop table 'par' referenced by a foreign key constraint 'fk1' on table 'chi'.
+show create table chi
+=> RS chi|CREATE TABLE `chi` (\n  `a` int DEFAULT NULL,\n  KEY `a` (`a`),\n  CONSTRAINT `fk1` FOREIGN KEY (`a`) REFERENCES `d2`.`par` (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+select unique_constraint_schema,referenced_table_name from information_schema.referential_constraints where constraint_schema='test'
+=> RS d2|par
+rename table chi to d2.chi
+insert into d2.chi values (9)
+=> ERR 1452 Cannot add or update a child row: a foreign key constraint fails (`d2`.`chi`, CONSTRAINT `fk1` FOREIGN KEY (`a`) REFERENCES `par` (`id`))
+rename table d2.par to test.par2
+insert into d2.chi values (9)
+=> ERR 1452 Cannot add or update a child row: a foreign key constraint fails (`d2`.`chi`, CONSTRAINT `fk1` FOREIGN KEY (`a`) REFERENCES `test`.`par2` (`id`))
+show create table d2.chi
+=> RS chi|CREATE TABLE `chi` (\n  `a` int DEFAULT NULL,\n  KEY `a` (`a`),\n  CONSTRAINT `fk1` FOREIGN KEY (`a`) REFERENCES `test`.`par2` (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+## row_id
+set tidb_opt_write_row_id=1
+create table r(a int)
+insert into r(a,_tidb_rowid) values(1,1)
+replace into r(a,_tidb_rowid) values(2,1)
+=> ERR 1062 Duplicate entry '7480000000000000805f728000000000000001' for key 'UNKNOWN'
+insert into r(a,_tidb_rowid) values(3,1) on duplicate key update a=9
+=> ERR 1062 Duplicate entry '7480000000000000805f728000000000000001' for key 'UNKNOWN'
+select a,_tidb_rowid from r
+=> RS 1|1
+replace into r(a,_tidb_rowid) values(5,2)
+select a,_tidb_rowid from r order by a
+=> RS 1|1;5|2
+insert into r(a) values(1) on duplicate key update _tidb_rowid=9
+=> ERR 1054 Unknown column '_tidb_rowid' in 'field list'
+## sequence_rename
+create sequence n7 nocache
+select nextval(n7),nextval(n7)
+=> RS 1|2
+create database dseq
+rename table n7 to dseq.n9
+select nextval(dseq.n9),nextval(dseq.n9),nextval(dseq.n9)
+=> RS 3|4|5
+alter sequence dseq.n9 maxvalue 1000
+select nextval(dseq.n9)
+=> RS 6
+## set_var_hint
+set time_zone='+08:00'
+create table c1(a int primary key, b int, t timestamp null)
+insert /*+ set_var(time_zone='+01:00') */ into c1(a,t) values(5,'2020-01-01')
+update /*+ set_var(time_zone='+01:00') */ c1 set b=1,t='2020-01-02' where a=5
+select t from c1 where a=5
+=> RS 2020-01-02 00:00:00
+prepare s from "insert /*+ set_var(time_zone='+01:00') */ into c1(a,t) values(6,'2020-01-01')"
+execute s
+select t from c1 where a=6
+=> RS 2020-01-01 00:00:00
+replace /*+ set_var(sql_mode='') */ into c1(a,b) values(10,'x')
+=> ERR 1366 Incorrect int value: 'x' for column 'b' at row 1
+update /*+ set_var(sql_mode='') */ c1 set b=1 where a='x'
+=> ERR 1292 Truncated incorrect DOUBLE value: 'x'
+delete /*+ set_var(sql_mode='') */ from c1 where a='x'
+=> ERR 1292 Truncated incorrect DOUBLE value: 'x'
+select /*+ set_var(time_zone='+01:00') */ t from c1 where a=6
+=> RS 2019-12-31 17:00:00
+set sql_mode=''
+insert /*+ set_var(sql_mode='STRICT_TRANS_TABLES') */ into c1(a,b) values(11,'x')
+show warnings
+=> RS Warning|1366|Incorrect int value: 'x' for column 'b' at row 1
+select a,b from c1 order by a
+=> RS 5|1;6|NULL;11|0
+## string_condition
+create table e1(id int primary key,u int unique,s varchar(20),i int,vb varbinary(20))
+insert into e1 values(1,1,'5x',1,'5x'),(2,2,'0x',2,'0x'),(3,3,'7',3,'7')
+update e1 set i=50 where id=1 and s
+=> ERR 1292 Truncated incorrect DOUBLE value: '5x'
+delete from e1 where u=1 and s
+=> ERR 1292 Truncated incorrect DOUBLE value: '5x'
+insert into e1 select id+10,id+10,s,i,vb from e1 where id=1 and s
+=> ERR 1292 Truncated incorrect DOUBLE value: '5x'
+update e1 set i=50 where id=1 and concat(s)
+=> ERR 1292 Truncated incorrect DOUBLE value: '5x'
+update e1 set i=50 where id=1 and vb
+=> ERR 1292 Truncated incorrect DOUBLE value: '5x'
+update e1 set i=50 where id=1 and (s and u)
+=> ERR 1292 Truncated incorrect DOUBLE value: '5x'
+update e1 set i=50 where id=1 and not s
+=> ERR 1292 Truncated incorrect DOUBLE value: '5x'
+delete e1 from e1 join (select 1 x) y on e1.id=1 and e1.s
+=> ERR 1292 Truncated incorrect DOUBLE value: '5x'
+select id,i from e1 order by id
+=> RS 1|1;2|2;3|3
+update e1 set i=30 where id=3 and s
+select id from e1 where id=2 and s
+=> RS 
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: '0x'
+select id from e1 where id=1 and s
+=> RS 1
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: '5x'
+select count(*) c, s from e1 where id=1 group by s having s
+=> RS 1|5x
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: '5x'
+select a.id from e1 a left join e1 b on a.id=b.id and a.s where a.id=1
+=> RS 1
+show warnings
+=> RS 
+set sql_mode=''
+update e1 set i=50 where id=1 and s
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: '5x'
+select id,i from e1 order by id
+=> RS 1|50;2|2;3|30
+## temporary_table_keys
+create table norm(id int primary key)
+create temporary table n1 (id int primary key, a int, u int, unique key(u))
+insert into n1 values (1,10,1),(2,20,2)
+begin
+insert into norm values (1)
+update n1 set a=11 where id=1
+commit
+begin
+insert into norm values (2)
+update n1 set a=a+1 where id in (1,2)
+commit
+begin
+select a from n1 where u=1 for update
+=> RS 12
+update n1 set a=a+1 where u=1
+insert into norm values (3)
+commit
+begin
+delete from n1 where id=2
+insert into n1 values (2,5,2)
+insert into norm values (4)
+commit
+select * from n1 order by id
+=> RS 1|13|1;2|5|2
+select * from norm
+=> RS 1;2;3;4
+## time_key
+create table t1(a time, b int, unique key(a))
+insert into t1 values('00:20:20',1),('838:59:59',2),('01:00:00',3)
+delete from t1 where a='999:00:00'
+=> ERR 1292 Truncated incorrect time value: '999:00:00'
+delete from t1 where a='2020-01-01'
+=> ERR 1292 Truncated incorrect time value: '2020-01-01'
+update t1 set b=9 where a='01:00:00x'
+=> ERR 1292 Truncated incorrect time value: '01:00:00x'
+delete from t1 where a in ('999:00:00','01:00:00')
+=> ERR 1292 Truncated incorrect time value: '999:00:00'
+prepare s from 'delete from t1 where a=?'
+set @x='01:00:00x'
+execute s using @x
+=> ERR 1292 Truncated incorrect time value: '01:00:00x'
+select b from t1 order by b
+=> RS 1;2;3
+create table t2(a time primary key, b int)
+insert into t2 values('00:20:20',1),('838:59:59',2)
+delete from t2 where a='999:00:00'
+=> ERR 1292 Truncated incorrect time value: '999:00:00'
+select b from t2 where a='999:00:00'
+=> RS 2
+show warnings
+=> RS Warning|1292|Truncated incorrect time value: '999:00:00'
+select b from t2 where a='00:20:20'
+=> RS 1
+delete from t2 where a='00:20:20'
+select b from t2 order by b
+=> RS 2
+## unchanged_row
+create table j(id int primary key, v json, ts timestamp default '2020-01-01 00:00:00' on update current_timestamp, f float, d decimal(10,2))
+insert into j(id,v,f,d) values(1,'1',0,1)
+update j set v='1.0' where id=1
+select row_count()
+=> RS 0
+select v,ts from j
+=> RS 1|2020-01-01 00:00:00
+insert into j(id,v) values(1,'1') on duplicate key update v='1.0'
+select row_count()
+=> RS 0
+update j set f=-0.0 where id=1
+select row_count()
+=> RS 0
+select v,ts,f from j
+=> RS 1|2020-01-01 00:00:00|0
+create table rj(id int primary key, v json)
+insert into rj values(1,'1')
+replace into rj values(1,'1.0')
+select row_count()
+=> RS 1
+select v from rj
+=> RS 1
+## year_comparison
+create table yy(id int primary key, y year, yn year not null)
+insert into yy values(1,2001,2001),(2,0,0),(3,2155,2155),(4,2024,2024)
+select id from yy where y < date'2024-01-02' order by id
+=> RS 1;2;3;4
+select id from yy where yn > timestamp'2024-01-02 03:04:05' order by id
+=> RS 
+select id from yy where yn >= date'2024-01-02' order by id
+=> RS 
+select id from yy where y <= timestamp'2024-01-02 03:04:05' order by id
+=> RS 1;2;3;4
+select id from yy where yn = date'2024-01-02' order by id
+=> RS 
+delete from yy where yn > date'2024-01-02'
+select id from yy order by id
+=> RS 1;2;3;4

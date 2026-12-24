@@ -1128,6 +1128,15 @@ impl Shardable for kvrpcpb::CommitRequest {
         false
     }
 
+    // A primary batch whose region split since it was grouped: a secondary
+    // committed ahead of the primary could outlive a transaction whose
+    // primary is then refused.
+    fn primary_goes_first(&self, shard: &Self::Shard) -> bool {
+        self.commit_role == kvrpcpb::CommitRole::Primary as i32
+            && !self.use_async_commit
+            && shard.iter().any(|key| *key == self.primary_key)
+    }
+
     fn apply_shard(&mut self, shard: Self::Shard) {
         if !self.primary_key.is_empty() {
             self.commit_role = if shard.iter().any(|key| key == &self.primary_key) {
@@ -1481,6 +1490,10 @@ impl Shardable for kvrpcpb::PessimisticLockRequest {
     // client-go's 2PC batch executor keeps each batch's Backoffer apart.
     fn absorbs_forked_backoff(&self) -> bool {
         false
+    }
+
+    fn primary_goes_first(&self, (mutations, _): &Self::Shard) -> bool {
+        mutations.iter().any(|mutation| mutation.key == self.primary_lock)
     }
 
     fn apply_shard(&mut self, shard: Self::Shard) {

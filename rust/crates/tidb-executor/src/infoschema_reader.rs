@@ -773,12 +773,16 @@ for foreign_key in table.read_meta().foreign_keys.iter_deref() {
             if foreign_key.state != tidb_model::SchemaState::PUBLIC {
                 continue;
             }
+            let ref_schema = match foreign_key.ref_schema.original() {
+                "" => schema.as_str(),
+                ref_schema => ref_schema,
+            };
             rows.push(vec![
                 text(CATALOG),
                 text(&schema),
                 text(foreign_key.name.original()),
                 text(CATALOG),
-                text(&schema),
+                text(ref_schema),
                 text("PRIMARY"),
                 text("NONE"),
                 text(referential_rule(foreign_key.on_update)),

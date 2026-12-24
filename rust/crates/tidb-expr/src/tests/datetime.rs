@@ -1476,3 +1476,31 @@ fn timestamp_numeric_and_string_fraction_use_distinct_parsers() {
     assert_eq!(e("timestamp(20240315.5)"), "STR:2024-03-15 00:00:00.0");
     assert_eq!(e("timestamp('20240315.5')"), "STR:2024-03-15 05:00:00.0");
 }
+
+/// An amount too large for the calendar is NULL for every unit, not an
+/// overflow (`tests/integrationtest/r/expression/time.result`).
+#[test]
+fn an_interval_amount_too_large_to_compute_is_null() {
+    for unit in ["day", "week", "month", "year", "quarter", "hour", "minute", "second", "microsecond"] {
+        for function in ["date_add", "date_sub"] {
+            for amount in ["9223372036854775807", "-9223372036854775808", "9223372036854775808"] {
+                let sql = format!("{function}('1000-01-01 00:00:00', interval {amount} {unit})");
+                assert_eq!(e(&sql), "NULL", "{sql}");
+            }
+        }
+    }
+    assert_eq!(e("date_add('1000-01-01 00:00:00', interval 1 day)"), "STR:1000-01-02 00:00:00");
+    assert_eq!(e("date_add('1000-01-01 00:00:00', interval 1 year)"), "STR:1001-01-01 00:00:00");
+}
+
+#[test]
+fn a_microsecond_interval_keeps_six_digits() {
+    for (sql, expected) in [
+        ("date_add('2026-07-25 10:00:00', interval 1500000 microsecond)", "STR:2026-07-25 10:00:01.500000"),
+        ("date_add('2026-07-25 10:00:00', interval 499999 microsecond)", "STR:2026-07-25 10:00:00.499999"),
+        ("date_sub('2026-07-25 10:00:00', interval 1500000 microsecond)", "STR:2026-07-25 09:59:58.500000"),
+        ("date_add('2026-07-25 10:00:00.250000', interval 500000 microsecond)", "STR:2026-07-25 10:00:00.750000"),
+    ] {
+        assert_eq!(e(sql), expected, "{sql}");
+    }
+}

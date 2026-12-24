@@ -1342,11 +1342,18 @@ fn send_pessimistic_lock_first_blocking<PdC: PdClient>(
 /// Both interceptor forms observe the same result.
 struct PrimaryCommitAmbiguity {
     tracked_undetermined: Arc<atomic::AtomicBool>,
+    /// client-go `c.mu.committed`: the primary's batch succeeded, whatever
+    /// becomes of a batch its region's split left to commit after it.
+    committed: Arc<atomic::AtomicBool>,
 }
 
 impl PrimaryCommitAmbiguity {
     fn observe(&self, request: &dyn crate::store::Request, result: &crate::interceptor::RpcDispatchResult) {
-        if request.as_any().downcast_ref::<kvrpcpb::CommitRequest>().is_none() {
+        let is_primary = request
+            .as_any()
+            .downcast_ref::<kvrpcpb::CommitRequest>()
+            .is_some_and(|request| request.commit_role == kvrpcpb::CommitRole::Primary as i32);
+        if !is_primary {
             return;
         }
         match result {
@@ -1363,6 +1370,9 @@ impl PrimaryCommitAmbiguity {
                         self.tracked_undetermined.store(true, atomic::Ordering::SeqCst);
                     } else if response.region_error.is_none() {
                         self.tracked_undetermined.store(false, atomic::Ordering::SeqCst);
+                        if response.error.is_none() {
+                            self.committed.store(true, atomic::Ordering::SeqCst);
+                        }
                     }
                 }
             }
@@ -11611,8 +11621,9 @@ impl<PdC: PdClient> Committer<PdC> {
         *retained_request = Some(req.clone());
         let primary_undetermined = Arc::new(atomic::AtomicBool::new(self.undetermined));
         let tracked_undetermined = Arc::clone(&primary_undetermined);
+        let primary_committed = Arc::new(atomic::AtomicBool::new(false));
         let ambiguity_interceptor: crate::interceptor::RpcInterceptorHandle =
-            Arc::new(PrimaryCommitAmbiguity { tracked_undetermined });
+            Arc::new(PrimaryCommitAmbiguity { tracked_undetermined, committed: Arc::clone(&primary_committed) });
         let mut rpc_interceptor = RpcInterceptorChain::new();
         rpc_interceptor.link(ambiguity_interceptor);
         if let Some(existing) = self.rpc_interceptor.clone() {
@@ -11621,14 +11632,25 @@ impl<PdC: PdClient> Committer<PdC> {
         let result = self
             .commit_primary_send_blocking(req, rpc_interceptor, source_retry_owner);
         self.undetermined = primary_undetermined.load(atomic::Ordering::SeqCst);
-        if let Err(error) = &result {
-            if has_undetermined_region_error(error) {
-                self.undetermined = true;
+        match result {
+            Ok(_) => Ok(commit_version),
+            // client-go `execute`: "got some exceptions, but 2PC was
+            // successful"; readers resolve the locks left behind.
+            Err(error) if primary_committed.load(atomic::Ordering::SeqCst) => {
+                log::debug!(
+                    txnStartTS = self.start_version.version(),
+                    error:% = error;
+                    "got some exceptions, but 2PC was successful"
+                );
+                Ok(commit_version)
+            }
+            Err(error) => {
+                if has_undetermined_region_error(&error) {
+                    self.undetermined = true;
+                }
+                Err(error)
             }
         }
-        result?;
-
-        Ok(commit_version)
     }
 
     /// [`Self::commit_primary_send`] run on the caller's goroutine (Part F).

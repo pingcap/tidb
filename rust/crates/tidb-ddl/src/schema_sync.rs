@@ -141,11 +141,33 @@ impl ConnPinSlot {
         entry.tables.get(&table_id).copied()
     }
 
-    /// Go `preprocess.go:2270`'s store: first use wins.
+    /// The version the table was first bound at. An unbound table is stored
+    /// at 0 first, as Go does before it reads the latest schema: "We need to
+    /// write 0 to the map to block the txn", or a DDL this node acknowledges
+    /// between that read and the store would miss it.
+    pub fn reserve_table_use(&self, table_id: i64) -> Option<i64> {
+        let mut entry = self.lock();
+        if entry.count == 0 {
+            return None;
+        }
+        let version = *entry.tables.entry(table_id).or_insert(0);
+        (version != 0).then_some(version)
+    }
+
+    /// Go `GetRelatedTableForMDL().Delete(tableID)`: the table's use failed.
+    pub fn forget_table_use(&self, table_id: i64) {
+        self.lock().tables.remove(&table_id);
+    }
+
+    /// Go `preprocess.go:2270`'s store: first use wins over all but a
+    /// reservation ([`Self::reserve_table_use`]).
     pub fn record_table_use(&self, table_id: i64, version: i64) {
         let mut entry = self.lock();
         if entry.count > 0 {
-            entry.tables.entry(table_id).or_insert(version);
+            let used = entry.tables.entry(table_id).or_insert(version);
+            if *used == 0 {
+                *used = version;
+            }
         }
     }
 

@@ -344,9 +344,9 @@ pub(super) fn converge_union_index_merge_path<'a>(
                     filter,
                     ctx.opt_prefix_index_single_scan,
                 ) && !lead.table_filters.iter().any(|condition| {
-                    condition.canonical_hash_code() == filter.canonical_hash_code()
+                    condition.hash_code_bytes() == filter.hash_code_bytes()
                 }) && lead.access_conds.iter().any(|condition| {
-                    condition.canonical_hash_code() == filter.canonical_hash_code()
+                    condition.hash_code_bytes() == filter.hash_code_bytes()
                 })
             })
         })

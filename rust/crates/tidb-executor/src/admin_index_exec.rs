@@ -552,7 +552,7 @@ pub(crate) struct CleanupIndexExec {
     columns: Vec<GoShared<ColumnInfo>>,
     handle_cols: HandleCols,
     /// Go `idxValues`: each handle's index values, in scan order.
-    idx_values: Vec<(TableHandle, Vec<Vec<Datum>>)>,
+    idx_values: Vec<(TableHandle, i64, Vec<Vec<Datum>>)>,
     batch_size: u64,
     last_idx_key: Vec<u8>,
     scan_row_cnt: u64,
@@ -721,16 +721,21 @@ impl CleanupIndexExec {
             for i in 0..chunk.num_rows() {
                 let row = chunk.get_row(i);
                 let values: Vec<Datum> = types.iter().enumerate().map(|(col, tp)| row.get_datum(col, tp)).collect();
-                let handle_row = if self.index.read().global { &values[..values.len() - 1] } else { &values[..] };
+                // A global index entry ends with the partition of its row: two
+                // partitions may hold the same handle.
+                let (handle_row, physical_id) = match values.split_last() {
+                    Some((Datum::Int(partition_id), row)) if self.index.read().global => (row, *partition_id),
+                    _ => (&values[..], self.physical_id),
+                };
                 let handle = self.handle_cols.build_handle(&self.table, handle_row, &zone)?;
                 let idx_vals: Vec<Datum> = values[..idx_col_len].to_vec();
-                match self.idx_values.iter_mut().find(|(h, _)| *h == handle) {
-                    Some((_, group)) => group.push(idx_vals.clone()),
-                    None => self.idx_values.push((handle.clone(), vec![idx_vals.clone()])),
+                match self.idx_values.iter_mut().find(|(h, id, _)| *h == handle && *id == physical_id) {
+                    Some((_, _, group)) => group.push(idx_vals.clone()),
+                    None => self.idx_values.push((handle.clone(), physical_id, vec![idx_vals.clone()])),
                 }
                 let (idx_key, _) = self
                     .table
-                    .gen_index_key(self.index.read().id, idx_vals, Some(&handle), self.physical_id, &zone)
+                    .gen_index_key(self.index.read().id, idx_vals, Some(&handle), physical_id, &zone)
                     .map_err(kv_error)?;
                 self.scan_row_cnt += 1;
                 self.last_idx_key = idx_key;
@@ -746,7 +751,7 @@ impl CleanupIndexExec {
         let keys: Vec<Key> = self
             .idx_values
             .iter()
-            .map(|(handle, _)| Key::from_bytes(tidb_tablecodec::table_key::encode_row_key(self.physical_id, &encoded_handle(handle))))
+            .map(|(handle, physical_id, _)| Key::from_bytes(tidb_tablecodec::table_key::encode_row_key(*physical_id, &encoded_handle(handle))))
             .collect();
         let values = store.batch_get(&keys).map_err(storage_error)?;
         Ok((keys, values))
@@ -760,14 +765,14 @@ impl CleanupIndexExec {
         values: &HashMap<Key, Vec<u8>>,
     ) -> Result<(), ExecError> {
         let zone = tidb_exprctx::Columns::time_zone(&self.admin.ctx);
-        for (key, (handle, group)) in keys.iter().zip(&self.idx_values) {
+        for (key, (handle, physical_id, group)) in keys.iter().zip(&self.idx_values) {
             if values.contains_key(key) {
                 continue;
             }
             for handle_idx_vals in group {
                 let (idx_key, _) = self
                     .table
-                    .gen_index_key(self.index.read().id, handle_idx_vals.clone(), Some(handle), self.physical_id, &zone)
+                    .gen_index_key(self.index.read().id, handle_idx_vals.clone(), Some(handle), *physical_id, &zone)
                     .map_err(kv_error)?;
                 store.delete(Key::from_bytes(idx_key)).map_err(storage_error)?;
                 self.remove_cnt += 1;

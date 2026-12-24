@@ -2174,7 +2174,7 @@ impl PbBuiltin {
                 };
                 let unit = std::str::from_utf8(&unit)
                     .map_err(|_| EvalError::Unsupported("invalid date interval unit"))?;
-                function.eval_date_arithmetic(unit, subtract, ctx, row)
+                super::builtin_time_vec::eval_date_arithmetic(function, unit, subtract, ctx, row)
             }
             Kernel::Cast { source, target, .. } => {
                 if args.len() != 1 {

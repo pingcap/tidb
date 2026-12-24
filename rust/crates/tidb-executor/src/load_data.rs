@@ -215,25 +215,25 @@ pub fn build_load_data(
 
     // Go `buildFieldMappings`: an unknown column maps to nothing here and
     // fails in `buildInsertColumns`.
-    let visible: Vec<_> = table.visible_columns().into_iter().map(|(_, column)| column).collect();
+    let visible = table.visible_columns();
     let find_visible = |wanted: &str| {
         visible
             .iter()
-            .position(|column| column.read().name.original().go_equal_fold(wanted))
+            .find(|(_, column)| column.read().name.original().go_equal_fold(wanted))
     };
     let mut field_mappings = Vec::new();
     let mut column_names: Vec<String> = Vec::new();
     if load.columns_and_user_vars.is_empty() {
-        for (offset, column) in visible.iter().enumerate() {
-            field_mappings.push(FieldMapping::Column { offset });
+        for (offset, column) in &visible {
+            field_mappings.push(FieldMapping::Column { offset: *offset });
             column_names.push(column.read().name.original().to_owned());
         }
     } else {
         for item in &load.columns_and_user_vars {
             match item {
                 ColumnOrUserVar::Column(name) => {
-                    if let Some(offset) = find_visible(name) {
-                        field_mappings.push(FieldMapping::Column { offset });
+                    if let Some((offset, _)) = find_visible(name) {
+                        field_mappings.push(FieldMapping::Column { offset: *offset });
                     } else {
                         field_mappings.push(FieldMapping::UserVar(String::new()));
                     }
@@ -258,7 +258,7 @@ pub fn build_load_data(
         // Go `table.FindCols`: `_tidb_rowid` is the extra handle column of a
         // table without an integer primary-key handle.
         let found = find_visible(name)
-            .map(|offset| visible[offset].read().name.original().to_owned())
+            .map(|(_, column)| column.read().name.original().to_owned())
             .or_else(|| {
                 (!pk_is_handle && name.eq_ignore_ascii_case("_tidb_rowid"))
                     .then(|| "_tidb_rowid".to_owned())

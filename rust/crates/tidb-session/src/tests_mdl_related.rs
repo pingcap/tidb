@@ -150,3 +150,49 @@ fn an_execute_in_a_transaction_locks_the_tables_prepare_named() {
     assert!(kept(&session, after).is_some(), "the new schema version preprocesses again");
     session.run("COMMIT").unwrap();
 }
+
+/// Go `tryLockMDLAndUpdateSchemaIfNecessary`: "We need to write 0 to the map
+/// to block the txn", before the latest schema is read: a DDL whose version
+/// this node acknowledges meanwhile must see the table in use.
+#[test]
+fn a_table_blocks_ddl_before_its_latest_definition_is_read() {
+    struct Latest {
+        schema: Arc<tidb_infoschema::SessionExtendedInfoSchema>,
+        registry: Arc<tidb_ddl::schema_sync::SchemaPinRegistry>,
+        table_id: i64,
+        blocked: Mutex<Vec<bool>>,
+    }
+    impl Latest {
+        fn note(&self) {
+            self.blocked.lock().unwrap().push(self.registry.blocks(1, &[self.table_id]));
+        }
+    }
+    impl crate::LatestInfoSchema for Latest {
+        fn latest(&self) -> Arc<tidb_infoschema::SessionExtendedInfoSchema> {
+            self.note();
+            Arc::clone(&self.schema)
+        }
+        fn version_of_image(&self, image: &tidb_infoschema::CatalogImage) -> Option<i64> {
+            self.note();
+            self.schema.version_of_image(image)
+        }
+        fn table_from_meta(&self, _: &tidb_model::TableInfo, _: i64) -> Result<tidb_table::tables::TableCommon, String> {
+            unreachable!("no index changed")
+        }
+    }
+    let registry = Arc::new(tidb_ddl::schema_sync::SchemaPinRegistry::default());
+    let _pin = tidb_ddl::schema_sync::SchemaPinGuard::hold(&registry.connection(7), 1);
+    let mut session = Session::new();
+    session.set_mdl_related_table_sink(Arc::new(tidb_domain_core::schema_sync::ConnectionMdlSink::new(Arc::clone(&registry), 7)));
+    session.run("create table t_reserved (a int primary key)").unwrap();
+    let schema = Arc::new(session.lock_catalog().unwrap().clone());
+    let table_id = schema.related_table_id_for_mdl("test", "t_reserved").unwrap().unwrap();
+    let latest = Arc::new(Latest { schema, registry: Arc::clone(&registry), table_id, blocked: Mutex::default() });
+    session.set_latest_info_schema(latest.clone());
+    session.run("begin").unwrap();
+    latest.blocked.lock().unwrap().clear();
+    session.run("select * from t_reserved").unwrap();
+    let blocked = latest.blocked.lock().unwrap().clone();
+    // The planner reads the latest schema again once the table is bound.
+    assert_eq!(blocked.first(), Some(&true), "{blocked:?}");
+}

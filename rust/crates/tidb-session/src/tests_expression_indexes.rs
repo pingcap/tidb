@@ -1399,24 +1399,20 @@ fn dml_identity_batch_explicit_handle_survives_generated_tail() {
     admin_check(&mut s, "t", "explicit handle beside generated index column");
     s.run("INSERT INTO t(_tidb_rowid,a,v) SELECT 8,2,20")
         .unwrap();
-    s.run("REPLACE INTO t(_tidb_rowid,a,v) VALUES(7,3,30)")
-        .unwrap();
+    // Go resolves conflicts only on the table's own keys
+    // (`getKeysNeedCheckOneRow`): a written `_tidb_rowid` that exists is
+    // refused by every form of the statement.
+    for sql in [
+        "REPLACE INTO t(_tidb_rowid,a,v) VALUES(7,3,30)",
+        "INSERT INTO t(_tidb_rowid,a,v) VALUES(7,3,30)",
+        "INSERT INTO t(_tidb_rowid,a,v) VALUES(7,3,40) ON DUPLICATE KEY UPDATE v=VALUES(v)",
+    ] {
+        let error = s.run(sql).unwrap_err().to_mysql_error();
+        assert_eq!(error.code, 1062, "{sql}: {}", error.message);
+    }
     assert_eq!(
         rows(&mut s, "SELECT _tidb_rowid,a,v FROM t ORDER BY _tidb_rowid"),
-        vec![vec!["7", "3", "30"], vec!["8", "2", "20"]]
-    );
-    s.run("REPLACE INTO t(_tidb_rowid,a,v) VALUES(7,3,30)")
-        .unwrap();
-    s.run("INSERT IGNORE INTO t(_tidb_rowid,a,v) VALUES(7,99,99)")
-        .unwrap();
-    assert_eq!(
-        rows(&mut s, "SELECT a,v FROM t WHERE _tidb_rowid=7"),
-        vec![vec!["3", "30"]]
-    );
-    s.run("INSERT INTO t(_tidb_rowid,a,v) VALUES(7,3,40) ON DUPLICATE KEY UPDATE v=VALUES(v)+VALUES(_tidb_rowid)-_tidb_rowid").unwrap();
-    assert_eq!(
-        rows(&mut s, "SELECT a,v FROM t WHERE _tidb_rowid=7"),
-        vec![vec!["3", "40"]]
+        vec![vec!["7", "1", "10"], vec!["8", "2", "20"]]
     );
     admin_check(&mut s, "t", "explicit handle conflict consumers");
 }

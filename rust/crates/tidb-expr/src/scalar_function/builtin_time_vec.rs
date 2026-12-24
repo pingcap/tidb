@@ -97,6 +97,17 @@ pub(super) fn supported(function: &ScalarFunction) -> bool {
         )
 }
 
+/// Go `builtinAddSubDate*Sig.eval*` for one row.
+pub(super) fn eval_date_arithmetic(
+    function: &ScalarFunction,
+    unit: &str,
+    subtract: bool,
+    ctx: &dyn Columns,
+    row: tidb_chunk::row::Row<'_>,
+) -> Result<Datum, EvalError> {
+    date_arithmetic::eval_row(function, unit, subtract, ctx, row)
+}
+
 /// Go `builtin{Month,Date,Week,Timestamp,Extract,...}Sig.vecEval*`.
 pub(super) fn eval(
     function: &ScalarFunction,

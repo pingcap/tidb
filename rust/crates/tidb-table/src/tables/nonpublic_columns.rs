@@ -252,6 +252,7 @@ impl TableCommon {
     fn stored_nonpublic_values(
         &self,
         store: &dyn TableStorage,
+        physical_id: i64,
         handle: &TableHandle,
         old: &[Datum],
         ctx: Option<&dyn tidb_tblctx::MutateContext>,
@@ -268,7 +269,7 @@ impl TableCommon {
             .iter()
             .map(|(_, column)| (column.read().id, column.read().field_type.clone()))
             .collect();
-        let stored = match self.stored_record(store, handle)? {
+        let stored = match super::read_stored_record_one(store, physical_id, handle)? {
             Some((_, entry)) => {
                 tidb_tablecodec::decode_owned_table_row_to_map(entry, &types, Some(zone))
                     .map_err(|error| KvTableError::Decode(format!("{error:?}")))?
@@ -308,6 +309,7 @@ impl TableCommon {
     pub(crate) fn update_write_rows(
         &self,
         store: &dyn TableStorage,
+        physical_id: i64,
         handle: &TableHandle,
         old: &[Datum],
         new: &[Datum],
@@ -318,7 +320,7 @@ impl TableCommon {
         }
         let flags = ctx.write_conversion_flags();
         let zone = ctx.session_zone();
-        let stored = self.stored_nonpublic_values(store, handle, old, Some(ctx), flags, &zone)?;
+        let stored = self.stored_nonpublic_values(store, physical_id, handle, old, Some(ctx), flags, &zone)?;
         let mut old_row = self.public_write_row(old);
         let mut new_row = self.public_write_row(new);
         let columns = Arc::clone(&self.columns);
@@ -359,6 +361,7 @@ impl TableCommon {
     pub(crate) fn delete_write_row(
         &self,
         store: &dyn TableStorage,
+        physical_id: i64,
         handle: &TableHandle,
         old: &[Datum],
         ctx: &dyn tidb_tblctx::MutateContext,
@@ -369,6 +372,7 @@ impl TableCommon {
         let zone = ctx.session_zone();
         let stored = self.stored_nonpublic_values(
             store,
+            physical_id,
             handle,
             old,
             Some(ctx),

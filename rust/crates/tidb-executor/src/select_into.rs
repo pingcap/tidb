@@ -262,7 +262,7 @@ impl SelectIntoExec {
                         dump_real_outfile(&mut self.real_buf, &mut self.field_buf, row.get_float64(j), col);
                     }
                     FieldTypeCode::NewDecimal => {
-                        self.field_buf.extend_from_slice(&row.get_my_decimal(j).to_string_bytes());
+                        self.field_buf.extend_from_slice(&row.get_my_decimal(j).to_result_string_bytes());
                     }
                     FieldTypeCode::String
                     | FieldTypeCode::VarString

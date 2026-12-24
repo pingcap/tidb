@@ -88,6 +88,12 @@ fn go_time_string(time: std::time::SystemTime) -> String {
 /// Go `ToTiDBErr`.
 #[must_use]
 pub fn to_tidb_err(err: &(dyn std::error::Error + 'static)) -> ConvertedDriverError {
+    // Go tests this last. Its undetermined error is the bare
+    // `ErrResultUndetermined`; the client's carries the failure that left the
+    // result unknown, which the tests below would report as the outcome.
+    if tikverr::is_error_undetermined(err) {
+        return ConvertedDriverError::Terror(ERR_RESULT_UNDETERMINED.clone());
+    }
     if tikverr::is_not_found(err) {
         return ConvertedDriverError::Terror(ERR_NOT_EXIST.clone());
     }
@@ -205,9 +211,6 @@ pub fn to_tidb_err(err: &(dyn std::error::Error + 'static)) -> ConvertedDriverEr
     }
     if is(err, StaticError::Unknown) {
         return catalog_error(TerrorClass::TiKv, tidb::errcode::ErrUnknown, tidb::errname::ErrUnknown, &[]);
-    }
-    if tikverr::is_error_undetermined(err) {
-        return ConvertedDriverError::Terror(ERR_RESULT_UNDETERMINED.clone());
     }
     if let Some(missing) = find::<tikv_client::pd_errs::ClientGetResourceGroupError>(err) {
         return catalog_error(

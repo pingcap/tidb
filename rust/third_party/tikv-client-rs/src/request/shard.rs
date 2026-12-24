@@ -137,6 +137,10 @@ macro_rules! impl_inner_shardable {
             self.inner.absorbs_forked_backoff()
         }
 
+        fn primary_goes_first(&self, shard: &Self::Shard) -> bool {
+            self.inner.primary_goes_first(shard)
+        }
+
         fn retries_undetermined_result(&self) -> bool {
             self.inner.retries_undetermined_result()
         }
@@ -328,6 +332,13 @@ pub trait Shardable {
     /// not.
     fn absorbs_forked_backoff(&self) -> bool {
         true
+    }
+
+    /// client-go `doActionOnGroupMutations`: whether `shard` holds the
+    /// transaction's primary key and the action must finish there before it
+    /// starts on the other batches.
+    fn primary_goes_first(&self, _shard: &Self::Shard) -> bool {
+        false
     }
 
     /// Whether the caller retries an `UndeterminedResult` region error like
@@ -772,6 +783,10 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
         self.request.absorbs_forked_backoff()
     }
 
+    fn primary_goes_first(&self, shard: &Self::Shard) -> bool {
+        self.request.primary_goes_first(shard)
+    }
+
     fn retries_undetermined_result(&self) -> bool {
         self.request.retries_undetermined_result()
     }
@@ -984,6 +999,10 @@ impl<P: Plan + Shardable> Shardable for PreserveShard<P> {
         self.inner.absorbs_forked_backoff()
     }
 
+    fn primary_goes_first(&self, shard: &Self::Shard) -> bool {
+        self.inner.primary_goes_first(shard)
+    }
+
     fn retries_undetermined_result(&self) -> bool {
         self.inner.retries_undetermined_result()
     }
@@ -1128,6 +1147,10 @@ impl<P: Plan + Shardable, PdC: PdClient> Shardable for CleanupLocks<P, PdC> {
 
     fn absorbs_forked_backoff(&self) -> bool {
         self.inner.absorbs_forked_backoff()
+    }
+
+    fn primary_goes_first(&self, shard: &Self::Shard) -> bool {
+        self.inner.primary_goes_first(shard)
     }
 
     fn retries_undetermined_result(&self) -> bool {

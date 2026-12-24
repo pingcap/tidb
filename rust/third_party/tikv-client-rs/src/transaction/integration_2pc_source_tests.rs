@@ -2232,6 +2232,59 @@ fn the_primary_commit_batch_holds_the_primary_regions_keys_like_client_go() {
     });
 }
 
+/// client-go `doActionOnGroupMutations`: when the primary's region split since
+/// its batch was grouped, the primary's half commits first, and nothing else
+/// commits when it is refused.
+#[test]
+#[serial_test::serial]
+fn a_split_primary_batch_commits_its_primary_first() {
+    source_2pc_run(|| async move {
+        for primary_is_locked in [true, false] {
+            let name = format!("split-primary-{primary_is_locked}");
+            let secondary = source_2pc_key(&name, "a");
+            let primary = source_2pc_key(&name, "b");
+            let (cluster, pd) = source_2pc_store_with_splits(&[]);
+            let start_ts = crate::pd::PdClient::get_timestamp(pd.clone()).await.unwrap().version();
+            let mutations = [&secondary, &primary]
+                .into_iter()
+                .map(|key| kvrpcpb::Mutation {
+                    op: kvrpcpb::Op::Put as i32,
+                    key: key.clone(),
+                    value: vec![1],
+                    ..Default::default()
+                })
+                .collect();
+            let mut committer = source_2pc_committer(
+                pd.clone(),
+                start_ts,
+                Some(Key::from(primary.clone())),
+                mutations,
+                TransactionOptions::new_optimistic().heartbeat_option(HeartbeatOption::NoHeartbeat),
+            );
+            committer.prewrite().await.unwrap();
+            // The region splits once the primary's batch is on its way.
+            let (splitting, split_key) = (cluster.clone(), primary.clone());
+            let split = std::sync::Once::new();
+            let mut interceptors = crate::RpcInterceptorChain::new();
+            interceptors.link(crate::interceptor::new_rpc_interceptor("split-region", move |_, _, next| {
+                split.call_once(|| {
+                    let region = splitting.all_regions()[0].meta.id;
+                    let ids = splitting.alloc_ids(2);
+                    splitting.split(region, ids[0], &split_key, &[ids[1]], ids[1]);
+                });
+                Box::pin(async move { next().await })
+            }));
+            committer.rpc_interceptor = Some(interceptors);
+            if !primary_is_locked {
+                cluster.engine().rollback(&[primary.clone()], start_ts).unwrap();
+            }
+            assert_eq!(committer.commit_primary().await.is_ok(), primary_is_locked);
+            let secondary = cluster.engine().mvcc_get_by_key(&secondary);
+            assert_eq!(secondary.lock.is_none(), primary_is_locked, "{secondary:?}");
+        }
+    });
+}
+
 #[test]
 #[serial_test::serial]
 #[allow(non_snake_case)]

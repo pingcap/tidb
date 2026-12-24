@@ -849,8 +849,8 @@ fn generate_mv_index_merge_partial_paths_for_and(
         // Every hash code, before the access filters are mutated.
         let mut all_hash_codes = access_filters
             .iter()
-            .map(Expression::canonical_hash_code)
-            .chain(mutations.iter().skip(1).map(Expression::canonical_hash_code))
+            .map(Expression::hash_code_bytes)
+            .chain(mutations.iter().skip(1).map(Expression::hash_code_bytes))
             .collect::<Vec<_>>();
         let mut paths_for_index = Vec::new();
         for mutation in &mutations {
@@ -873,7 +873,7 @@ fn generate_mv_index_merge_partial_paths_for_and(
             // intersection: And(p1, p2, Or(p3)) => And(p1, p2, p3).
             if partials.len() == 1 || is_intersection {
                 for filter in &access_filters {
-                    used_access_conds.insert(filter.canonical_hash_code(), filter.clone());
+                    used_access_conds.insert(filter.hash_code_bytes(), filter.clone());
                 }
                 paths_for_index.extend(partials);
             }
@@ -950,7 +950,7 @@ pub(crate) fn generate_and_index_merge_4_composed_index(
     combined.extend(mv_partials);
     let remained = filters
         .iter()
-        .filter(|filter| !used_access.contains_key(&filter.canonical_hash_code()))
+        .filter(|filter| !used_access.contains_key(&filter.hash_code_bytes()))
         .cloned()
         .collect::<Vec<_>>();
     // Index filters for each path; an intersection needs a filter on only
@@ -960,13 +960,13 @@ pub(crate) fn generate_and_index_merge_4_composed_index(
         let (index_filters, _) =
             split_index_filter_conditions(ds, &partial.index.clone().expect("an index merge partial reads an index"), remained.clone(), ctx);
         for filter in &index_filters {
-            in_index_filter.insert(filter.canonical_hash_code());
+            in_index_filter.insert(filter.hash_code_bytes());
         }
         partial.index_filters.extend(index_filters);
     }
     let table_filters = remained
         .into_iter()
-        .filter(|filter| !in_index_filter.contains(&filter.canonical_hash_code()))
+        .filter(|filter| !in_index_filter.contains(&filter.hash_code_bytes()))
         .collect();
     Ok(Some(build_partial_path_up_for_mv_index(
         ds,
