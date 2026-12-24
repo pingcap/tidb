@@ -57,6 +57,7 @@ type infosSchemaClusterTableSuite struct {
 	mockAddr   string
 	listenAddr string
 	startTime  time.Time
+	hotRegions []uint64
 }
 
 func createInfosSchemaClusterTableSuite(t *testing.T) *infosSchemaClusterTableSuite {
@@ -157,6 +158,15 @@ func (s *infosSchemaClusterTableSuite) setUpMockPDHTTPServer() (*httptest.Server
 	router.Handle(pd.Regions, fn.Wrap(func() (*pd.RegionsInfo, error) {
 		return regionsResp(1, "", ""), nil
 	}))
+	hotRegionsResp := fn.Wrap(func() (*pd.StoreHotPeersInfos, error) {
+		stats := make([]pd.HotPeerStatShow, 0, len(s.hotRegions))
+		for _, regionID := range s.hotRegions {
+			stats = append(stats, pd.HotPeerStatShow{RegionID: regionID, IsLeader: true, HotDegree: 1, ByteRate: 100})
+		}
+		return &pd.StoreHotPeersInfos{AsLeader: pd.StoreHotPeersStat{1: {Count: len(stats), Stats: stats}}}, nil
+	})
+	router.Handle(pd.HotRead, hotRegionsResp)
+	router.Handle(pd.HotWrite, hotRegionsResp)
 	router.HandleFunc("/pd/api/v1/regions/key", func(w http.ResponseWriter, r *http.Request) {
 		startKey := strings.ToUpper(hex.EncodeToString([]byte(r.URL.Query().Get("key"))))
 		endKey := strings.ToUpper(hex.EncodeToString([]byte(r.URL.Query().Get("end_key"))))
@@ -445,6 +455,36 @@ func TestTikvRegionStatus(t *testing.T) {
 
 	// Run the query to ensure virtual schemas are excluded and expect no rows to be returned
 	tk.MustQuery(`SELECT DB_NAME FROM information_schema.TIKV_REGION_STATUS WHERE DB_NAME IN ('INFORMATION_SCHEMA', 'METRICS_SCHEMA', 'PERFORMANCE_SCHEMA')`).Check(testkit.Rows())
+}
+
+func TestTiDBHotRegionsPrivilege(t *testing.T) {
+	s := createInfosSchemaClusterTableSuite(t)
+	root := testkit.NewTestKit(t, s.store)
+	root.MustExec("use test")
+	root.MustExec("create table hot_t (a int primary key)")
+	root.MustExec("create table hot_p (a int primary key) partition by hash(a) partitions 2")
+	root.MustQuery("split table hot_t between (0) and (30000) regions 3")
+	root.MustQuery("split table hot_p between (0) and (30000) regions 3")
+	for _, target := range []string{"hot_t", "hot_p partition (p0)"} {
+		// The first and the last region can also contain the data of a different table.
+		rows := root.MustQuery("show table " + target + " regions").Rows()
+		require.Greater(t, len(rows), 2)
+		regionID, err := strconv.ParseUint(rows[1][0].(string), 10, 64)
+		require.NoError(t, err)
+		s.hotRegions = append(s.hotRegions, regionID)
+	}
+
+	root.MustExec("create user hot_user")
+	tk := testkit.NewTestKit(t, s.store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "hot_user", Hostname: "%"}, nil, nil, nil))
+	hotSQL := "select db_name, table_name, type from information_schema.tidb_hot_regions order by table_name, type"
+	allRows := testkit.Rows("test hot_p(p0) read", "test hot_p(p0) write", "test hot_t read", "test hot_t write")
+	root.MustQuery(hotSQL).Check(allRows)
+	tk.MustQuery(hotSQL).Check(testkit.Rows())
+	root.MustExec("grant select on test.hot_t to hot_user")
+	tk.MustQuery(hotSQL).Check(testkit.Rows("test hot_t read", "test hot_t write"))
+	root.MustExec("grant select on test.hot_p to hot_user")
+	tk.MustQuery(hotSQL).Check(allRows)
 }
 
 func TestTableStorageStats(t *testing.T) {

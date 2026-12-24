@@ -2324,18 +2324,31 @@ func (e *memtableRetriever) setDataForTiDBHotRegions(ctx context.Context, sctx s
 	if err != nil {
 		return err
 	}
-	e.setDataForHotRegionByMetrics(metrics, "read")
+	e.setDataForHotRegionByMetrics(sctx, is, metrics, "read")
 	metrics, err = tikvHelper.ScrapeHotInfo(ctx, helper.HotWrite, is, nil)
 	if err != nil {
 		return err
 	}
-	e.setDataForHotRegionByMetrics(metrics, "write")
+	e.setDataForHotRegionByMetrics(sctx, is, metrics, "write")
 	return nil
 }
 
-func (e *memtableRetriever) setDataForHotRegionByMetrics(metrics []helper.HotTableIndex, tp string) {
+func (e *memtableRetriever) setDataForHotRegionByMetrics(sctx sessionctx.Context, is infoschema.InfoSchema, metrics []helper.HotTableIndex, tp string) {
+	checker := privilege.GetPrivilegeManager(sctx)
+	activeRoles := sctx.GetSessionVars().ActiveRoles
 	rows := make([][]types.Datum, 0, len(metrics))
 	for _, tblIndex := range metrics {
+		// The names are empty if the region does not belong to a table.
+		if checker != nil && tblIndex.DbName != "" {
+			tableName := tblIndex.TableName
+			// For a partition, tblIndex.TableName is not the name of the table, but for example t(p0).
+			if tbl, _, _ := is.FindTableByPartitionID(tblIndex.TableID); tbl != nil {
+				tableName = tbl.Meta().Name.O
+			}
+			if !checker.RequestVerification(activeRoles, tblIndex.DbName, tableName, "", mysql.AllPrivMask) {
+				continue
+			}
+		}
 		row := make([]types.Datum, len(infoschema.TableTiDBHotRegionsCols))
 		if tblIndex.IndexName != "" {
 			row[1].SetInt64(tblIndex.IndexID)
