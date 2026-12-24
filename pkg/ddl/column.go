@@ -1037,20 +1037,27 @@ func checkNewAutoRandomBits(ids meta.AutoIDAccessors, tblInfo *model.TableInfo, 
 	if err != nil {
 		return errors.Trace(err)
 	}
-	next := uint64(current) + 1
+	_, err = checkAutoRandomMigration(ids, tblInfo, oldCol, args, uint64(current)+1)
+	return err
+}
+
+func checkAutoRandomMigration(
+	ids meta.AutoIDAccessors, tblInfo *model.TableInfo, oldCol *model.ColumnInfo, args *model.ModifyColumnArgs, next uint64,
+) (rebase bool, err error) {
 	if err := checkAutoRandomOverflow(tblInfo, oldCol, args, next); err != nil {
-		return err
+		return false, err
 	}
-	if mysql.HasAutoIncrementFlag(oldCol.GetFlag()) {
-		currentRand, err := ids.RandomID().Get()
-		if err != nil {
-			return errors.Trace(err)
-		}
-		if !shouldRebaseAutoRandom(currentRand, int64(next), args.Column) {
-			return checkAutoRandomOverflow(tblInfo, oldCol, args, uint64(currentRand)+1)
-		}
+	if !mysql.HasAutoIncrementFlag(oldCol.GetFlag()) {
+		return false, nil
 	}
-	return nil
+	currentRand, err := ids.RandomID().Get()
+	if err != nil {
+		return false, errors.Trace(err)
+	}
+	if shouldRebaseAutoRandom(currentRand, int64(next), args.Column) {
+		return true, nil
+	}
+	return false, checkAutoRandomOverflow(tblInfo, oldCol, args, uint64(currentRand)+1)
 }
 
 func shouldRebaseAutoRandom(current, next int64, target *model.ColumnInfo) bool {
@@ -1107,28 +1114,21 @@ func applyNewAutoRandomBits(ids meta.AutoIDAccessors, tblInfo *model.TableInfo, 
 	if err != nil {
 		return errors.Trace(err)
 	}
-	if err := checkAutoRandomOverflow(tblInfo, oldCol, args, uint64(next)); err != nil {
+	if mysql.HasAutoIncrementFlag(oldCol.GetFlag()) {
+		// Accessors share a mutable key selector. Finish using src before selecting RandomID.
+		if err := src.Del(); err != nil {
+			return errors.Trace(err)
+		}
+	}
+	rebase, err := checkAutoRandomMigration(ids, tblInfo, oldCol, args, uint64(next))
+	if err != nil {
 		return err
 	}
 	tblInfo.AutoRandomBits = args.NewShardBits
-	if !mysql.HasAutoIncrementFlag(oldCol.GetFlag()) {
-		return nil
+	if rebase {
+		return errors.Trace(ids.RandomID().Put(next))
 	}
-
-	// Accessors share a mutable key selector. Finish using src before selecting RandomID.
-	if err := src.Del(); err != nil {
-		return errors.Trace(err)
-	}
-	dst := ids.RandomID()
-	current, err := dst.Get()
-	if err != nil {
-		return errors.Trace(err)
-	}
-	if shouldRebaseAutoRandom(current, next, args.Column) {
-		return errors.Trace(dst.Put(next))
-	}
-	// The first allocation will advance the retained RandomID.
-	return checkAutoRandomOverflow(tblInfo, oldCol, args, uint64(current)+1)
+	return nil
 }
 
 // checkForNullValue ensure there are no null values of the column of this table.
