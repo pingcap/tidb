@@ -214,7 +214,7 @@ impl ParamValue {
     pub fn downcast_mut<T: std::any::Any>(&mut self) -> Option<&mut T> {
         // Two loads, not `Arc::get_mut`'s compare-and-swap: every execute
         // binds its markers here.
-        tidb_hack::shared::unique_mut(&mut self.0)?.as_any_mut().downcast_mut()
+        std::sync::Arc::get_mut(&mut self.0)?.as_any_mut().downcast_mut()
     }
 }
 

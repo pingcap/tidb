@@ -1576,7 +1576,7 @@ impl ClusterTableStorage {
     /// reads through while a statement has it bound.
     #[must_use]
     pub fn with_read_view_slot(mut self, slot: Arc<SwappableSnapshot>) -> Self {
-        tidb_hack::shared::make_mut(&mut self.shared).read_view_slot = Some(slot);
+        Arc::make_mut(&mut self.shared).read_view_slot = Some(slot);
         self
     }
 
@@ -1613,7 +1613,7 @@ impl ClusterTableStorage {
     /// TiFlash for.
     #[must_use]
     pub fn with_mpp_client(mut self, mpp: Arc<dyn tidb_kv::MppClient>) -> Self {
-        tidb_hack::shared::make_mut(&mut self.shared).mpp_client = Some(mpp);
+        Arc::make_mut(&mut self.shared).mpp_client = Some(mpp);
         self
     }
 
@@ -1626,14 +1626,14 @@ impl ClusterTableStorage {
     /// the executor's remote scan for how the two are merged.
     #[must_use]
     pub fn with_client(mut self, client: Arc<dyn tidb_kv::Client>) -> Self {
-        tidb_hack::shared::make_mut(&mut self.shared).client = Some(client);
+        Arc::make_mut(&mut self.shared).client = Some(client);
         self
     }
 
     /// Gives this session's tables the node's storage (Go `sctx.GetStore()`).
     #[must_use]
     pub fn with_kv_storage(mut self, storage: Arc<dyn tidb_kv::storage::KvStorage>) -> Self {
-        tidb_hack::shared::make_mut(&mut self.shared).kv_storage = Some(storage);
+        Arc::make_mut(&mut self.shared).kv_storage = Some(storage);
         self
     }
 

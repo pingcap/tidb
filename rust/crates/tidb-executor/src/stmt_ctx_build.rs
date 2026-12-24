@@ -395,7 +395,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 if env.session.mem_quota != mem_quota
                     || env.session.enable_tmp_storage_on_oom != tmp_storage_on_oom
                 {
-                    let updated = tidb_hack::shared::make_mut(env);
+                    let updated = Arc::make_mut(env);
                     updated.session.mem_quota = mem_quota;
                     updated.session.enable_tmp_storage_on_oom = tmp_storage_on_oom;
                 }
@@ -1139,7 +1139,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         self.read_domain_latest_index_schema(&mut |schema| latest = schema.cloned());
         let mut schema = latest?;
         for (_, _, table) in self.local_temporary_tables_ref() {
-            tidb_hack::shared::make_mut(&mut schema).table_indexes.insert(
+            Arc::make_mut(&mut schema).table_indexes.insert(
                 table.table_id(),
                 table.read_meta().indices.iter_deref().collect(),
             );

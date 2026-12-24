@@ -21,6 +21,44 @@
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
+/// The value of a handle that is its allocation's only reference.
+///
+/// `Arc::get_mut` proves the same with a compare-and-swap on the weak count.
+/// It must: a `Weak` on another thread can become a second strong reference
+/// between a load of one count and a load of the other. [`Shared`] and
+/// [`SharedList`] keep their `Arc` to themselves and never make a `Weak`, so
+/// one load of the strong count is enough, and they only call this.
+fn sole_mut<T>(arc: &mut Arc<T>) -> Option<&mut T> {
+    if Arc::strong_count(arc) != 1 {
+        return None;
+    }
+    // The last other holder's drop (a release decrement) happens before this
+    // holder's writes, as `Arc::get_mut`'s acquire orders it.
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+    debug_assert!(Arc::get_mut(arc).is_some(), "a shared handle's allocation has a Weak");
+    // SAFETY: no `Weak` exists (above), so the one strong reference is
+    // `arc`, and its `&mut` borrow keeps any other from being made while the
+    // returned borrow lives.
+    Some(unsafe { &mut *Arc::as_ptr(arc).cast_mut() })
+}
+
+/// `Arc::make_mut` for the handles of this module: a sole holder writes in
+/// place, another holder's value is copied first.
+fn make_mut<T: Clone>(arc: &mut Arc<T>) -> &mut T {
+    if Arc::strong_count(arc) != 1 {
+        copy_shared(arc);
+    }
+    sole_mut(arc).expect("a fresh copy has one holder")
+}
+
+/// Its own function, so the copy of `T` is compiled once instead of into
+/// every writer.
+#[cold]
+#[inline(never)]
+fn copy_shared<T: Clone>(arc: &mut Arc<T>) {
+    *arc = Arc::new(T::clone(arc));
+}
+
 /// A copy-on-write shared value: [`Clone`] copies a pointer, [`DerefMut`]
 /// copies the value first when another holder shares it.
 #[derive(Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -36,6 +74,11 @@ impl<T> Shared<T> {
     #[must_use]
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// The value, when no other handle shares it (`Arc::get_mut`).
+    pub fn get_mut(this: &mut Self) -> Option<&mut T> {
+        sole_mut(&mut this.0)
     }
 }
 
@@ -300,28 +343,21 @@ impl<T: std::fmt::Debug> std::fmt::Debug for SharedList<T> {
 
 #[cfg(test)]
 mod tests {
-    /// `unique_mut` writes through a sole holder, refuses while another
-    /// strong or weak reference exists, and allows again once it is gone.
-    #[test]
-    fn unique_mut_is_get_mut_without_its_swap() {
-        let mut only = std::sync::Arc::new(1);
-        *super::unique_mut(&mut only).unwrap() += 1;
-        assert_eq!(*only, 2);
-        let other = std::sync::Arc::clone(&only);
-        assert!(super::unique_mut(&mut only).is_none());
-        drop(other);
-        let weak = std::sync::Arc::downgrade(&only);
-        assert!(super::unique_mut(&mut only).is_none());
-        drop(weak);
-        *super::unique_mut(&mut only).unwrap() += 1;
-        assert_eq!(*only, 3);
-        // Another thread's last clone dropped: its writes are seen.
-        let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut mine = std::sync::Arc::clone(&shared);
-        std::thread::spawn(move || shared.lock().unwrap().push(7)).join().unwrap();
-        assert_eq!(super::unique_mut(&mut mine).unwrap().get_mut().unwrap(), &[7]);
-    }
     use super::{Shared, SharedList};
+
+    #[test]
+    fn a_shared_value_is_written_in_place_only_by_its_sole_holder() {
+        let mut only = Shared::new(vec![1]);
+        Shared::get_mut(&mut only).unwrap().push(2);
+        let other = only.clone();
+        assert!(Shared::get_mut(&mut only).is_none());
+        only.push(3);
+        assert_eq!((&*other, &*only), (&vec![1, 2], &vec![1, 2, 3]));
+        // The last other holder dropped on another thread.
+        let mut mine = other.clone();
+        std::thread::spawn(move || drop(other)).join().unwrap();
+        assert!(Shared::get_mut(&mut mine).is_some());
+    }
 
     #[test]
     fn an_empty_list_is_unallocated_and_a_write_copies_a_shared_one() {
@@ -356,73 +392,6 @@ mod tests {
         let before = std::ptr::from_ref(&*only);
         only.push(2);
         assert_eq!(std::ptr::from_ref(&*only), before, "a sole holder writes in place");
-    }
-}
-
-/// `Arc::get_mut` decided by two loads: a holder of `&mut Arc<T>` whose
-/// allocation has one strong reference and no `Weak` is its only holder, and
-/// no other can appear (a clone or a downgrade needs a reference this one
-/// excludes). `Arc::get_mut` proves the same with a compare-and-swap on the
-/// weak count, which a statement context paid once per reused cell.
-/// Allocations that do have a `Weak` take `Arc::get_mut`.
-pub fn unique_mut<T: ?Sized>(arc: &mut Arc<T>) -> Option<&mut T> {
-    if Arc::strong_count(arc) == 1 && Arc::weak_count(arc) == 0 {
-        // The last other holder's drop (a release decrement) happens before
-        // this holder's writes, as `Arc::get_mut`'s acquire orders it.
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-        debug_assert!(Arc::get_mut(arc).is_some(), "unique_mut on a shared Arc");
-        // SAFETY: the counts above make `arc` the allocation's only
-        // reference, strong or weak, and the `&mut` borrow keeps it so for the
-        // returned borrow's lifetime: no other thread can read or write `T`.
-        Some(unsafe { &mut *Arc::as_ptr(arc).cast_mut() })
-    } else {
-        Arc::get_mut(arc)
-    }
-}
-
-/// `Arc::make_mut` decided by [`unique_mut`]'s two loads: a sole holder
-/// writes in place with no compare-and-swap on the shared counts (std's
-/// `make_mut` swaps the strong count to zero and back on every call); a
-/// shared value is cloned by `Arc::make_mut` as before.
-pub fn make_mut<T: Clone>(arc: &mut Arc<T>) -> &mut T {
-    if Arc::strong_count(arc) == 1 && Arc::weak_count(arc) == 0 {
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-        debug_assert!(Arc::get_mut(arc).is_some(), "make_mut on a shared Arc");
-        // SAFETY: as in `unique_mut`: `arc` is the allocation's only
-        // reference and the `&mut` borrow keeps it so.
-        return unsafe { &mut *Arc::as_ptr(arc).cast_mut() };
-    }
-    make_mut_shared(arc)
-}
-
-/// [`make_mut`] of a value with another holder. Its own function, so the
-/// copy of `T` is compiled once instead of into every writer.
-#[cold]
-#[inline(never)]
-fn make_mut_shared<T: Clone>(arc: &mut Arc<T>) -> &mut T {
-    Arc::make_mut(arc)
-}
-
-#[cfg(test)]
-mod make_mut_tests {
-    use std::sync::Arc;
-
-    /// A sole holder writes in place; a shared value is copied first and
-    /// the other holder keeps the old one, as `Arc::make_mut`.
-    #[test]
-    fn writes_in_place_alone_and_copies_when_shared() {
-        let mut only = Arc::new(vec![1]);
-        let before = Arc::as_ptr(&only);
-        super::make_mut(&mut only).push(2);
-        assert_eq!(Arc::as_ptr(&only), before);
-        let other = Arc::clone(&only);
-        super::make_mut(&mut only).push(3);
-        assert!(!Arc::ptr_eq(&only, &other));
-        assert_eq!(*other, vec![1, 2]);
-        assert_eq!(*only, vec![1, 2, 3]);
-        let weak = Arc::downgrade(&only);
-        super::make_mut(&mut only).push(4);
-        assert!(weak.upgrade().is_none(), "a value with a Weak is copied, as std does");
     }
 }
 

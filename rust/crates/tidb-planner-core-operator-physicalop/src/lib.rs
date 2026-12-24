@@ -118,12 +118,12 @@ pub struct BasePhysicalPlan {
 /// plans and the process list share subtrees as Go's pointers do.
 ///
 /// [`DerefMut`]: std::ops::DerefMut
-pub struct PlanBox<T>(std::sync::Arc<T>);
+pub struct PlanBox<T>(tidb_hack::shared::Shared<T>);
 
 impl<T> PlanBox<T> {
     /// Holds `op` unshared.
     pub fn new(op: T) -> Self {
-        Self(std::sync::Arc::new(op))
+        Self(tidb_hack::shared::Shared::new(op))
     }
 
     /// The operator by value: moved out when unshared, copied otherwise.
@@ -131,18 +131,18 @@ impl<T> PlanBox<T> {
     where
         T: Clone,
     {
-        std::sync::Arc::unwrap_or_clone(this.0)
+        this.0.into_inner()
     }
 
     /// Whether `a` and `b` are the same operator.
     pub fn ptr_eq(a: &Self, b: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&a.0, &b.0)
+        a.0.ptr_eq(&b.0)
     }
 }
 
 impl<T> Clone for PlanBox<T> {
     fn clone(&self) -> Self {
-        Self(std::sync::Arc::clone(&self.0))
+        Self(self.0.clone())
     }
 }
 
@@ -156,7 +156,7 @@ impl<T> std::ops::Deref for PlanBox<T> {
 
 impl<T: Clone> std::ops::DerefMut for PlanBox<T> {
     fn deref_mut(&mut self) -> &mut T {
-        tidb_hack::shared::make_mut(&mut self.0)
+        &mut self.0
     }
 }
 
@@ -6598,11 +6598,6 @@ impl PhysicalPlan {
         }
     }
 
-    /// Copy-on-write access to a shared plan: `plan` itself when nothing else
-    /// holds it, else a [`Self::deep_clone`] (no recursion) put in its place.
-    /// A cached plan is rebuilt in place for each execution while the process
-    /// list keeps the previous execution's tree only if someone still reads
-    /// it (Go shares the plan pointer).
     /// How many plan trees [`Self::deep_clone`] has copied in this process
     /// (a statement path that shares its plan copies none).
     #[must_use]
@@ -6610,12 +6605,16 @@ impl PhysicalPlan {
         DEEP_CLONES.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The plan behind `plan`, deep-cloned first when it is shared.
+    /// Copy-on-write access to a shared plan: `plan` itself when nothing else
+    /// holds it, else a [`Self::deep_clone`] (no recursion) put in its place.
+    /// A cached plan is rebuilt in place for each execution while the process
+    /// list keeps the previous execution's tree only if someone still reads
+    /// it (Go shares the plan pointer).
     pub fn make_unique(plan: &mut std::sync::Arc<Self>) -> &mut Self {
-        if tidb_hack::shared::unique_mut(plan).is_none() {
+        if std::sync::Arc::get_mut(plan).is_none() {
             *plan = std::sync::Arc::new(plan.deep_clone());
         }
-        tidb_hack::shared::unique_mut(plan).expect("a fresh copy is unique")
+        std::sync::Arc::get_mut(plan).expect("a fresh copy is unique")
     }
 
     /// A deep copy of this subtree, built without recursion; see

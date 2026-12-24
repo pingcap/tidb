@@ -345,7 +345,7 @@ impl Session {
             Arc::clone(&source),
             self.runaway_deriver(start_time),
         );
-        match tidb_hack::shared::unique_mut(&mut self.statement_runaway) {
+        match std::sync::Arc::get_mut(&mut self.statement_runaway) {
             Some(slot) => *slot = runaway,
             None => self.statement_runaway = Arc::new(runaway),
         }
@@ -371,7 +371,7 @@ impl Session {
             binding: Default::default(),
             kv_exec_counter: Default::default(),
             cop_stats: {
-                match tidb_hack::shared::unique_mut(&mut spent_cop_stats) {
+                match std::sync::Arc::get_mut(&mut spent_cop_stats) {
                     Some(slot) => slot.reset(Arc::clone(&ru_details)),
                     None => {
                         spent_cop_stats = Arc::new(tidb_executor::statement_cop_stats::StatementCopStats::with_ru_details(
@@ -388,7 +388,7 @@ impl Session {
             crucial: false,
             select_kind_select: false,
             phases: {
-                match tidb_hack::shared::unique_mut(&mut phases) {
+                match std::sync::Arc::get_mut(&mut phases) {
                     Some(slot) => slot.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).reset(parse),
                     None => {
                         let mut fresh = StatementPhases::default();
