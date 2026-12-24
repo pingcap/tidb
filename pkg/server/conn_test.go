@@ -45,6 +45,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/resourcegroup"
+	servererr "github.com/pingcap/tidb/pkg/server/err"
 	"github.com/pingcap/tidb/pkg/server/internal"
 	"github.com/pingcap/tidb/pkg/server/internal/handshake"
 	"github.com/pingcap/tidb/pkg/server/internal/parse"
@@ -64,11 +65,8 @@ import (
 	"github.com/pingcap/tidb/pkg/util/breakpoint"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
-<<<<<<< HEAD
-=======
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/memory"
->>>>>>> 82cc318b3fc (test: stabilize flaky TestChangeUserAndResetSessionResourceGroupCounter (#75314))
 	"github.com/pingcap/tidb/pkg/util/metricsutil"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
 	"github.com/pingcap/tidb/pkg/util/sem"
@@ -79,6 +77,8 @@ import (
 	"github.com/stretchr/testify/require"
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/testutils"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 type Issue33699CheckType struct {
@@ -274,7 +274,7 @@ func TestChangeUserAndResetSessionResourceGroupCounter(t *testing.T) {
 	requireCounter(1, 0)
 
 	for range 2 {
-		require.NoError(t, cc.dispatch(context.Background(), packetio.Command{Type: mysql.ComResetConnection}))
+		require.NoError(t, cc.dispatch(context.Background(), []byte{mysql.ComResetConnection}))
 		require.Equal(t, "rg_test", cc.currentResourceGroupName())
 		requireCounter(1, 0)
 	}
@@ -293,7 +293,7 @@ func TestChangeUserAndResetSessionResourceGroupCounter(t *testing.T) {
 	require.NoError(t, changeUser("u_rg", "test"))
 	tk.MustExec("update mysql.user set user_attributes = json_remove(user_attributes, '$.resource_group') where user = 'u_rg'")
 	tk.MustExec("drop resource group rg_test")
-	require.NoError(t, cc.dispatch(context.Background(), packetio.Command{Type: mysql.ComResetConnection}))
+	require.NoError(t, cc.dispatch(context.Background(), []byte{mysql.ComResetConnection}))
 	require.Equal(t, resourcegroup.DefaultResourceGroupName, cc.currentResourceGroupName())
 	requireCounter(0, 1)
 
@@ -389,6 +389,7 @@ func TestResetConnectionKeepsMemoryPool(t *testing.T) {
 	t.Cleanup(memory.CleanupGlobalMemArbitratorForTest)
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
+	require.True(t, memory.SetGlobalMemArbitratorWorkMode(memory.ArbitratorModeStandardName))
 	tk.MustExec("CREATE USER 'reset_pool'@'localhost'")
 	conn := newResetTestConn(t, store, "reset_pool")
 	arb := memory.GlobalMemArbitrator()

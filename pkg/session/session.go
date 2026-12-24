@@ -27,11 +27,6 @@ import (
 	stderrs "errors"
 	"fmt"
 	"iter"
-<<<<<<< HEAD
-	"math"
-=======
-	"maps"
->>>>>>> 82cc318b3fc (test: stabilize flaky TestChangeUserAndResetSessionResourceGroupCounter (#75314))
 	"math/rand"
 	"regexp"
 	"runtime/pprof"
