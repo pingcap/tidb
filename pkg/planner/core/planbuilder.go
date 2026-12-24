@@ -6383,6 +6383,45 @@ func getHintedStmtThroughPlanDigest(ctx base.PlanContext, planDigest string) (st
 	return
 }
 
+// checkExplorePrivileges builds only the logical plan in the caller's session.
+// Leaving TargetPlan unset keeps EXPLAIN ANALYZE from executing an extra plan.
+func (e *Explain) checkExplorePrivileges(stmt ast.StmtNode, db string) error {
+	sctx, err := AsSctx(e.SCtx())
+	if err != nil {
+		return err
+	}
+	pm := privilege.GetPrivilegeManager(sctx)
+	if pm == nil {
+		return plannererrors.ErrPrivilegeCheckFail.GenWithStackByArgs("EXPLAIN EXPLORE")
+	}
+	vars := sctx.GetSessionVars()
+	savedDB := vars.CurrentDB
+	defer func() { vars.CurrentDB = savedDB }()
+	vars.CurrentDB = db
+	defer vars.PlannerSelectBlockAsName.Store(vars.PlannerSelectBlockAsName.Load())
+	defer e.SCtx().SetReadonlyUserVarMap(e.SCtx().GetReadonlyUserVarMap())
+
+	// The pool cannot see the caller's local temporary tables. Resolve the
+	// same persistent objects that the pool will use, even for shadowed names.
+	is := sctx.GetLatestISWithoutSessExt().(infoschema.InfoSchema)
+	ctx := sctx.GetTraceCtx()
+	node := resolve.NewNodeW(stmt)
+	// A stored binding may contain parameter markers.
+	if err := Preprocess(ctx, sctx, node, InPrepare, useProvidedInfoSchemaAsIs,
+		WithPreprocessorReturn(&PreprocessorReturn{InfoSchema: is})); err != nil {
+		return err
+	}
+	processor := hint.NewQBHintHandler(nil)
+	ast.Walk(stmt, processor)
+	// Do not evaluate uncorrelated subqueries while collecting privileges.
+	builder := NewPlanBuilder(PlanBuilderOptNoExecution{}, planBuilderOptUseProvidedInfoSchemaAsIs{})
+	builder.Init(e.SCtx(), is, processor)
+	if _, err := builder.Build(ctx, node); err != nil {
+		return err
+	}
+	return CheckPrivilege(vars.ActiveRoles, pm, VisitInfo4PrivCheck(ctx, is, stmt, builder.GetVisitInfo()))
+}
+
 func (b *PlanBuilder) buildExplain(ctx context.Context, explain *ast.ExplainStmt) (base.Plan, error) {
 	if show, ok := explain.Stmt.(*ast.ShowStmt); ok {
 		return b.buildShow(ctx, show)
