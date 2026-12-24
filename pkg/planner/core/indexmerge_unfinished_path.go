@@ -494,14 +494,18 @@ func buildIntoAccessPath(
 }
 
 func cmpAlternatives(ds *logicalop.DataSource) func(lhs, rhs []*util.AccessPath) int {
-	tc := ds.SCtx().GetSessionVars().StmtCtx.TypeCtx()
 	allPointOrEmptyRange := func(paths []*util.AccessPath) bool {
-		// Prefer empty ranges and complete points on a table or unique index.
+		// Prefer the path with empty range or all point ranges.
 		for _, path := range paths {
-			if len(path.Ranges) == 0 {
-				continue
-			}
-			if !path.OnlyPointRange(tc, ds.TableInfo) || (!path.IsTablePath() && !path.Index.Unique) {
+			// 1. It's not empty range.
+			if len(path.Ranges) > 0 &&
+				// 2-1. It's not point range on table path.
+				((path.IsTablePath() &&
+					!path.OnlyPointRange(ds.SCtx().GetSessionVars().StmtCtx.TypeCtx(), ds.TableInfo)) ||
+					// 2-2. It's not point range on unique index.
+					(!path.IsTablePath() &&
+						len(path.Ranges) > 0 &&
+						!(path.OnlyPointRange(ds.SCtx().GetSessionVars().StmtCtx.TypeCtx(), ds.TableInfo) && path.Index.Unique))) {
 				return false
 			}
 		}
