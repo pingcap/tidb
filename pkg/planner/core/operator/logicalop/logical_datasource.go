@@ -121,6 +121,11 @@ type DataSource struct {
 	// It is used to decide whether single scan is enough when reading from an index.
 	ColsRequiringFullLen []*expression.Column
 
+	// PostPruningParentSchema records the output of direct consumers that
+	// resolve inputs by column ID. It can include a placeholder selected
+	// after PruneColumns recorded ColsRequiringFullLen.
+	PostPruningParentSchema *expression.Schema
+
 	// AccessPathMinSelectivity is the minimal selectivity among the access paths.
 	// It's calculated after we generated the access paths and estimated row count for them, and before entering findBestTask.
 	// It considers CountAfterIndex for index paths and CountAfterAccess for table paths and index merge paths.
@@ -241,6 +246,18 @@ func (ds *DataSource) PredicatePushDown(predicates []expression.Expression, opt 
 	ds.PushedDownConds, predicates = expression.PushDownExprs(util.GetPushDownCtx(ds.SCtx()), predicates, kv.UnSpecified)
 	appendDataSourcePredicatePushDownTraceStep(ds, opt)
 	return predicates, ds
+}
+
+// CanPruneFilterOnlyColumn reports whether a scan can omit col from its output
+// once the access path has handled all filters that reference it. The parent
+// may have picked col as a placeholder after DataSource.PruneColumns ran.
+func (ds *DataSource) CanPruneFilterOnlyColumn(col *expression.Column) bool {
+	if ds.PostPruningParentSchema == nil || ds.ColsRequiringFullLen == nil {
+		return false
+	}
+	return !ds.PostPruningParentSchema.Contains(col) && !slices.ContainsFunc(ds.ColsRequiringFullLen, func(used *expression.Column) bool {
+		return used.UniqueID == col.UniqueID
+	})
 }
 
 // PruneColumns implements base.LogicalPlan.<2nd> interface.
