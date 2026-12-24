@@ -387,7 +387,7 @@ func (lm *LogFileManager) GetCompactionIter(ctx context.Context) iter.TryNextor[
 }
 
 func (lm *LogFileManager) GetIngestedSSTs(ctx context.Context) iter.TryNextor[SSTs] {
-	return iter.FlatMap(lm.withMigrations.IngestedSSTs(ctx, lm.storage), func(c *backuppb.IngestedSSTs) iter.TryNextor[SSTs] {
+	return iter.FlatMap(lm.withMigrations.IngestedSSTs(ctx, lm.storage, lm.metadataDownloadBatchSize), func(c *backuppb.IngestedSSTs) iter.TryNextor[SSTs] {
 		remap := map[int64]int64{}
 		for _, r := range c.RewrittenTables {
 			remap[r.AncestorUpstream] = r.Upstream

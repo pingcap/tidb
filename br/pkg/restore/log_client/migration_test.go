@@ -518,7 +518,7 @@ func TestNotRestoreIncomplete(t *testing.T) {
 	wm.AddIngestedSSTs(pef(t, ebk, 0, strg))
 	wm.SetRestoredTS(91)
 
-	assertFullBackupPfxs(t, wm.IngestedSSTs(ctx, strg))
+	assertFullBackupPfxs(t, wm.IngestedSSTs(ctx, strg, 0))
 }
 
 func TestRestoreSegmented(t *testing.T) {
@@ -532,7 +532,7 @@ func TestRestoreSegmented(t *testing.T) {
 	wm.AddIngestedSSTs(pef(t, ebk2, 1, strg))
 	wm.SetRestoredTS(91)
 
-	assertFullBackupPfxs(t, wm.IngestedSSTs(ctx, strg), "001", "002")
+	assertFullBackupPfxs(t, wm.IngestedSSTs(ctx, strg, 1), "001", "002")
 }
 
 func TestFilteredOut(t *testing.T) {
@@ -549,7 +549,7 @@ func TestFilteredOut(t *testing.T) {
 	wm.SetRestoredTS(89)
 	wm.SetStartTS(42)
 
-	assertFullBackupPfxs(t, wm.IngestedSSTs(ctx, strg))
+	assertFullBackupPfxs(t, wm.IngestedSSTs(ctx, strg, 2))
 }
 
 func TestMultiRestores(t *testing.T) {
@@ -570,7 +570,7 @@ func TestMultiRestores(t *testing.T) {
 	wm.AddIngestedSSTs(pef(t, ebka2, 4, strg))
 	wm.SetRestoredTS(91)
 
-	assertFullBackupPfxs(t, wm.IngestedSSTs(ctx, strg), "101", "102", "001", "002")
+	assertFullBackupPfxs(t, wm.IngestedSSTs(ctx, strg, 2), "101", "102", "001", "002")
 }
 
 func TestMultiFilteredOutOne(t *testing.T) {
@@ -591,7 +591,7 @@ func TestMultiFilteredOutOne(t *testing.T) {
 	wm.AddIngestedSSTs(pef(t, ebka2, 4, strg))
 	wm.SetRestoredTS(89)
 
-	assertFullBackupPfxs(t, wm.IngestedSSTs(ctx, strg), "101", "102")
+	assertFullBackupPfxs(t, wm.IngestedSSTs(ctx, strg, 2), "101", "102")
 }
 
 func TestError(t *testing.T) {
@@ -607,6 +607,6 @@ func TestError(t *testing.T) {
 		*err = errors.New("not my fault")
 	})
 
-	it := wm.IngestedSSTs(ctx, strg)
+	it := wm.IngestedSSTs(ctx, strg, 1)
 	require.ErrorContains(t, it.TryNext(ctx).Err, "not my fault")
 }
