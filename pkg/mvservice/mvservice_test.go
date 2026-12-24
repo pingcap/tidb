@@ -141,14 +141,14 @@ func TestMVServiceUpdateConfigs(t *testing.T) {
 	t.Run("fetch_interval", func(t *testing.T) {
 		svc := NewMVService(context.Background(), mockSessionPool{}, &mockMVServiceHelper{}, DefaultMVServiceConfig())
 
-		err := svc.setFetchInterval(2 * time.Second)
+		err := svc.SetFetchInterval(2 * time.Second)
 		require.NoError(t, err)
 		require.Equal(t, 2*time.Second, svc.fetchInterval())
 
-		err = svc.setFetchInterval(0)
+		err = svc.SetFetchInterval(0)
 		require.Error(t, err)
 
-		err = svc.setFetchInterval(500 * time.Microsecond)
+		err = svc.SetFetchInterval(500 * time.Microsecond)
 		require.Error(t, err)
 	})
 

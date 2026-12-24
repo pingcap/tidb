@@ -1189,7 +1189,8 @@ func withLockedMVSchedule(ctx context.Context, sctx sessionctx.Context, objectID
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = sqlExec.ExecuteInternal(ctx, "ROLLBACK")
+			// Cancellation must not leave a transaction open on the pooled session.
+			_, _ = sqlExec.ExecuteInternal(context.WithoutCancel(ctx), "ROLLBACK")
 		}
 	}()
 
@@ -1518,6 +1519,8 @@ func loadMVSchedule(ctx context.Context, sctx sessionctx.Context, row chunk.Row,
 }
 
 func deriveMissingMVSchedule(ctx context.Context, sctx sessionctx.Context, start, next string, mode mysql.SQLMode) (*int64, error) {
+	// Only repair recurring schedules. If NEXT evaluates to NULL, re-evaluating
+	// a relative START WITH could restart a schedule that has already finished.
 	nextAt, _, err := expression.DeriveMaterializedScheduleNextTime(ctx, sctx, next, mode)
 	if err != nil || nextAt == nil {
 		return nil, err
