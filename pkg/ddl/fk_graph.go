@@ -74,10 +74,17 @@ func (g fkGraph) incomingRefs(schema, name string) []*model.ReferredFKInfo {
 	return g.is.GetTableReferredForeignKeys(schema, name)
 }
 
-func (g fkGraph) hasLiveIncoming(schema, name string) bool {
-	return slices.ContainsFunc(g.incomingRefs(schema, name), func(ref *model.ReferredFKInfo) bool {
-		return g.is.TableExists(ref.ChildSchema, ref.ChildTable)
-	})
+func isFKTableMissing(err error) bool {
+	return infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err)
+}
+
+// TableExists treats a failed cache refill as a missing child.
+func (g fkGraph) childExists(ref *model.ReferredFKInfo) (bool, error) {
+	_, err := g.is.TableInfoByName(ref.ChildSchema, ref.ChildTable)
+	if isFKTableMissing(err) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // A rename chain can return to the same lookup key with different casing.
@@ -190,6 +197,7 @@ func (g fkGraph) affectedChildren(targets []ast.Ident, renamedCol string) []mode
 	if !vardef.EnableForeignKey.Load() {
 		return nil
 	}
+	seen := make(map[fkTable]struct{})
 	var result []model.InvolvingSchemaInfo
 	for _, target := range targets {
 		for _, ref := range g.incomingRefs(target.Schema.L, target.Name.L) {
@@ -198,7 +206,12 @@ func (g fkGraph) affectedChildren(targets []ast.Ident, renamedCol string) []mode
 			}) {
 				continue
 			}
-			result = appendInvolvingSchemaInfo(result, model.InvolvingSchemaInfo{
+			child := fkTable{ref.ChildSchema.L, ref.ChildTable.L}
+			if _, ok := seen[child]; ok {
+				continue
+			}
+			seen[child] = struct{}{}
+			result = append(result, model.InvolvingSchemaInfo{
 				Database: ref.ChildSchema.L,
 				Table:    ref.ChildTable.L,
 			})
@@ -208,7 +221,7 @@ func (g fkGraph) affectedChildren(targets []ast.Ident, renamedCol string) []mode
 }
 
 // References inside the target set, including self-references, do not block the drop.
-func (g fkGraph) firstExternalIncoming(targets []ast.Ident) (ast.CIStr, *model.ReferredFKInfo) {
+func (g fkGraph) firstExternalIncoming(targets []ast.Ident) (ast.CIStr, *model.ReferredFKInfo, error) {
 	dropping := make(map[fkTable]struct{}, len(targets))
 	for _, target := range targets {
 		dropping[fkTable{target.Schema.L, target.Name.L}] = struct{}{}
@@ -216,22 +229,30 @@ func (g fkGraph) firstExternalIncoming(targets []ast.Ident) (ast.CIStr, *model.R
 	for _, target := range targets {
 		for _, ref := range g.incomingRefs(target.Schema.L, target.Name.L) {
 			_, internal := dropping[fkTable{ref.ChildSchema.L, ref.ChildTable.L}]
-			if !internal && g.is.TableExists(ref.ChildSchema, ref.ChildTable) {
-				return target.Name, ref
+			if internal {
+				continue
+			}
+			exists, err := g.childExists(ref)
+			if err != nil || exists {
+				return target.Name, ref, err
 			}
 		}
 	}
-	return ast.CIStr{}, nil
+	return ast.CIStr{}, nil, nil
 }
 
 // Each DROP uses its own job. Prove that the entire order exists before submitting any job.
 func (g fkGraph) planDrop(
 	objects []*ast.TableName, idents []ast.Ident, fkCheck bool,
 ) ([]*ast.TableName, error) {
-	if !fkCheck {
+	if !fkCheck || !vardef.EnableForeignKey.Load() {
 		return objects, nil
 	}
-	if name, ref := g.firstExternalIncoming(idents); ref != nil {
+	name, ref, err := g.firstExternalIncoming(idents)
+	if err != nil {
+		return nil, err
+	}
+	if ref != nil {
 		return nil, dbterror.ErrForeignKeyCannotDropParent.GenWithStackByArgs(
 			name, ref.ChildFKName, ref.ChildTable,
 		)
@@ -280,7 +301,7 @@ func (g fkGraph) planDrop(
 
 func (g fkGraph) parentForAddFK(childID int64, fk *model.FKInfo) (schemaIDAndTableInfo, error) {
 	parent, err := g.is.TableInfoByName(fk.RefSchema, fk.RefTable)
-	if infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err) {
+	if isFKTableMissing(err) {
 		return schemaIDAndTableInfo{}, nil
 	}
 	if err != nil {
@@ -293,10 +314,18 @@ func (g fkGraph) parentForAddFK(childID int64, fk *model.FKInfo) (schemaIDAndTab
 	return schemaIDAndTableInfo{schemaID: db.ID, tblInfo: parent}, nil
 }
 
+func (g fkGraph) relatedTable(schema, table ast.CIStr) (*model.TableInfo, error) {
+	tbl, err := g.is.TableInfoByName(schema, table)
+	if err != nil && !isFKTableMissing(err) {
+		return nil, fkLookupError{err}
+	}
+	return tbl, err
+}
+
 // oppositeColumn resolves only the endpoint needed by a column change.
 func (g fkGraph) oppositeColumn(edge fkEdge, i int) (*model.ColumnInfo, error) {
 	if fk := edge.outgoing; fk != nil {
-		parent, err := g.is.TableInfoByName(fk.RefSchema, fk.RefTable)
+		parent, err := g.relatedTable(fk.RefSchema, fk.RefTable)
 		if err != nil {
 			return nil, err
 		}
@@ -307,7 +336,7 @@ func (g fkGraph) oppositeColumn(edge fkEdge, i int) (*model.ColumnInfo, error) {
 		return col, nil
 	}
 	child, fk, err := g.childConstraint(edge.child)
-	if infoschema.ErrTableNotExists.Equal(err) || infoschema.ErrDatabaseNotExists.Equal(err) {
+	if isFKTableMissing(err) {
 		return nil, nil
 	}
 	if err != nil || fk == nil {
@@ -317,7 +346,7 @@ func (g fkGraph) oppositeColumn(edge fkEdge, i int) (*model.ColumnInfo, error) {
 }
 
 func (g fkGraph) childConstraint(ref *model.ReferredFKInfo) (*model.TableInfo, *model.FKInfo, error) {
-	child, err := g.is.TableInfoByName(ref.ChildSchema, ref.ChildTable)
+	child, err := g.relatedTable(ref.ChildSchema, ref.ChildTable)
 	if err != nil {
 		return nil, nil, err
 	}

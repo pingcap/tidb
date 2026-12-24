@@ -15,6 +15,8 @@
 package ddl
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/infoschema"
@@ -410,6 +412,19 @@ func TestForeignKeyLifecycle(t *testing.T) {
 	}
 }
 
+type fkLookupFailure struct {
+	infoschema.InfoSchema
+	err error
+}
+
+func (is fkLookupFailure) TableInfoByName(_, _ ast.CIStr) (*model.TableInfo, error) {
+	return nil, is.err
+}
+
+func (is fkLookupFailure) SchemaSimpleTableInfos(context.Context, ast.CIStr) ([]*model.TableNameInfo, error) {
+	return nil, is.err
+}
+
 func TestValidateTableTransitionGuard(t *testing.T) {
 	defer vardef.EnableForeignKey.Store(vardef.EnableForeignKey.Load())
 	vardef.EnableForeignKey.Store(true)
@@ -437,6 +452,112 @@ func TestValidateTableTransitionGuard(t *testing.T) {
 	ref := &model.ReferredFKInfo{
 		ChildSchema: name("test"), ChildTable: child.Name, ChildFKName: name("fk"), Cols: []ast.CIStr{col.Name},
 	}
+	t.Run("AffectedChildren", func(t *testing.T) {
+		other := *ref
+		other.ChildSchema = name("other")
+		graph := fkGraph{is: &recoverTableForeignKeyInfoSchema{
+			referred: []*model.ReferredFKInfo{ref, &other, ref},
+		}}
+		targets := []ast.Ident{{Schema: name("test"), Name: parent.Name}}
+		children := graph.affectedChildren(targets, "a")
+		first := model.InvolvingSchemaInfo{
+			Database: "test",
+			Table:    "c",
+		}
+		second := first
+		second.Database = "other"
+		require.Equal(t, []model.InvolvingSchemaInfo{first, second}, children)
+		shared := second
+		shared.Mode = model.SharedInvolving
+		policy := model.InvolvingSchemaInfo{Policy: "p"}
+		group := model.InvolvingSchemaInfo{ResourceGroup: "g"}
+		dst := []model.InvolvingSchemaInfo{shared, policy, shared}
+		got := appendInvolvingSchemaInfo(dst, append(children, group, shared, first)...)
+		require.Equal(t, []model.InvolvingSchemaInfo{second, policy, first, group}, got)
+	})
+	t.Run("RetryRelatedTableLookup", func(t *testing.T) {
+		failure := fkLookupFailure{
+			InfoSchema: is,
+			err:        errors.New("transient metadata read"),
+		}
+		for _, old := range []*model.TableInfo{parent, child} {
+			is.referred = nil
+			if old == parent {
+				is.referred = []*model.ReferredFKInfo{ref}
+			}
+			next := old.Clone()
+			next.Columns[0].SetFlen(20)
+			op := fkOpTransition{
+				schema: "test",
+				oldTbl: old,
+				newTbl: next,
+			}
+			job := &model.Job{
+				Type:        model.ActionModifyColumn,
+				State:       model.JobStateRunning,
+				SchemaState: model.StateWriteOnly,
+			}
+			require.Same(t, failure.err, validateFK(failure, nil, op))
+			err := validateFK(failure, job, op)
+			require.False(t, isFKError(err))
+			require.Same(t, failure.err, err)
+			require.Same(t, failure.err, handleFKError(job, job.SchemaState, err))
+			require.Equal(t, model.JobStateRunning, job.State)
+			require.NoError(t, validateFK(is, job, op))
+		}
+	})
+	t.Run("AddAndDropLookupErrors", func(t *testing.T) {
+		failure := fkLookupFailure{
+			InfoSchema: is,
+			err:        errors.New("transient metadata read"),
+		}
+		add := fkOpAdd{
+			schema:  "test",
+			tbl:     child,
+			edge:    child.ForeignKeys[0],
+			fkCheck: true,
+		}
+		drop := fkOpDrop{
+			action:  model.ActionDropSchema,
+			ctx:     t.Context(),
+			schema:  name("test"),
+			fkCheck: true,
+		}
+		job := &model.Job{Type: model.ActionDropSchema}
+		require.Same(t, failure.err, validateFK(failure, job, drop))
+		job = &model.Job{Type: model.ActionAddForeignKey}
+		for _, enabled := range []bool{false, true} {
+			add.fkCheck = enabled
+			require.Same(t, failure.err, validateFK(failure, job, add))
+		}
+		is.referred = []*model.ReferredFKInfo{ref}
+		defer func() { is.referred = nil }()
+		create := fkOpAdd{
+			schema:  "test",
+			tbl:     parent,
+			fkCheck: true,
+		}
+		require.Same(t, failure.err, validateFK(failure, &model.Job{Type: model.ActionCreateTable}, create))
+		require.Same(t, failure.err, validateFK(failure, nil, fkOpIsolate{
+			schema: "test",
+			tbl:    parent,
+			action: model.ActionAlterTTLInfo,
+		}))
+		require.Same(t, failure.err, validateFK(failure, nil, fkOpDrop{
+			targets: []ast.Ident{{Schema: name("test"), Name: parent.Name}},
+			action:  model.ActionDropTable,
+			fkCheck: true,
+		}))
+		for _, missing := range []error{infoschema.ErrTableNotExists, infoschema.ErrDatabaseNotExists} {
+			failure.err = missing
+			add.fkCheck = true
+			err := validateFK(failure, job, add)
+			require.True(t, isFKError(err))
+			require.ErrorIs(t, err, infoschema.ErrForeignKeyCannotOpenParent)
+			add.fkCheck = false
+			require.NoError(t, validateFK(failure, job, add))
+		}
+	})
 	t.Run("missing child table", func(t *testing.T) {
 		graph := fkGraph{is: infoschema.MockInfoSchema([]*model.TableInfo{parent})}
 		other, err := graph.oppositeColumn(fkEdge{child: ref}, 0)

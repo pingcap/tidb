@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -472,6 +473,30 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 	}
 
 	const beforeStep = "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep"
+	t.Run("ModifyColumnLookupRetry", func(t *testing.T) {
+		tk := newSession(t)
+		tk.MustExec("create table p(a varchar(10) primary key)")
+		tk.MustExec("create table c(a varchar(10), foreign key(a) references p(a))")
+		ok, v2 := infoschema.IsV2(dom.InfoSchema())
+		require.True(t, ok)
+		var injected, retried atomic.Bool
+		testfailpoint.EnableCall(t, beforeStep, func(job *model.Job) {
+			if job.Type != model.ActionModifyColumn {
+				return
+			}
+			if injected.CompareAndSwap(false, true) {
+				v2.EvictTable(ast.NewCIStr("test"), ast.NewCIStr("p"))
+				testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/infoschema/mockLoadTableInfoError", "1*return(true)")
+			} else if job.Error != nil && strings.Contains(job.Error.Error(), "mockLoadTableInfoError") {
+				retried.Store(true)
+			}
+		})
+		tk.MustExec("alter table c modify column a varchar(20)")
+		require.True(t, retried.Load())
+		tk.MustQuery("select character_maximum_length from information_schema.columns " +
+			"where table_schema='test' and table_name='c' and column_name='a'").Check(testkit.Rows("20"))
+	})
+
 	t.Run("ModifyColumnReorgRollback", func(t *testing.T) {
 		tk := newSession(t)
 		tk.MustExec("create table p(d decimal(10,2), key(d))")
@@ -610,9 +635,12 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 		tk.MustExec("drop table test.p, fk_other.p")
 		tk.MustExec("create table self_ref(id int primary key, pid int, foreign key(pid) references self_ref(id))")
 		tk.MustExec("drop table if exists self_ref,self_ref")
-		tk.MustExec("create table a(id int primary key, pid int)")
-		tk.MustExec("create table b(id int primary key, pid int, foreign key(pid) references a(id))")
-		tk.MustExec("alter table a add foreign key(pid) references b(id)")
+		createCycle := func() {
+			tk.MustExec("create table a(id int primary key, pid int)")
+			tk.MustExec("create table b(id int primary key, pid int, foreign key(pid) references a(id))")
+			tk.MustExec("alter table a add foreign key(pid) references b(id)")
+		}
+		createCycle()
 		tk.MustExec("create table unrelated(id int primary key)")
 		const drop = "drop table if exists unrelated,a,a,b"
 		require.ErrorContains(t, tk.ExecToErr(drop), "[ddl:3730]")
@@ -622,6 +650,15 @@ func TestForeignKeyDDLBoundaries(t *testing.T) {
 		defer tk.MustExec("set foreign_key_checks=1")
 		tk.MustExec(drop)
 		tk.MustQuery(targets).Check(testkit.Rows())
+
+		if kerneltype.IsClassic() {
+			tk.MustExec("set foreign_key_checks=1")
+			createCycle()
+			tk.MustExec("set global tidb_enable_foreign_key=0")
+			defer tk.MustExec("set global tidb_enable_foreign_key=1")
+			tk.MustExec("drop table a,b")
+			tk.MustQuery(targets).Check(testkit.Rows())
+		}
 	})
 
 	t.Run("ForeignKeyDropConcurrentRename", func(t *testing.T) {
