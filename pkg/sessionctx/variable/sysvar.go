@@ -3456,7 +3456,7 @@ var defaultSysVars = []*SysVar{
 			normalized, ok := endpoint.Normalize(value)
 			if !ok {
 				// Invalid entries may be URLs containing credentials.
-				return "", ErrWrongValueForVar.GenWithStackByArgs(vardef.TiDBCloudStorageAllowedEndpoints, "expected comma-separated hosts or wildcard domains like *.example.com")
+				return "", ErrWrongValueForVar.GenWithStackByArgs(vardef.TiDBCloudStorageAllowedEndpoints, "expected comma-separated hosts, wildcard domains like *.example.com, or *")
 			}
 			return normalized, nil
 		}},

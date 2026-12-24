@@ -38,8 +38,8 @@ var cloudSuffixes = []string{
 
 var domainLabel = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
 
-func validDomain(domain string) bool {
-	if len(domain) > 253 || !strings.Contains(domain, ".") {
+func validHostname(domain string) bool {
+	if len(domain) > 253 {
 		return false
 	}
 	for label := range strings.SplitSeq(domain, ".") {
@@ -52,8 +52,8 @@ func validDomain(domain string) bool {
 	return strings.Trim(last, "0123456789") != ""
 }
 
-// Normalize validates a comma-separated list of exact hosts and wildcard domains.
-// Only an empty list selects just the built-in endpoints.
+// Normalize validates every entry, even when "*" already matches all hosts.
+// An empty list selects just the built-in endpoints.
 func Normalize(value string) (string, bool) {
 	if value == "" {
 		return "", true
@@ -61,11 +61,16 @@ func Normalize(value string) (string, bool) {
 	patterns := strings.Split(value, ",")
 	for i, pattern := range patterns {
 		pattern = strings.TrimSpace(pattern)
+		if pattern == "*" {
+			patterns[i] = pattern
+			continue
+		}
 		if ip, err := netip.ParseAddr(pattern); err == nil && ip.Zone() == "" {
 			patterns[i] = ip.String()
 			continue
 		}
-		if !validDomain(strings.TrimPrefix(pattern, "*.")) {
+		domain := strings.TrimPrefix(pattern, "*.")
+		if !strings.Contains(domain, ".") || !validHostname(domain) {
 			return "", false
 		}
 		patterns[i] = strings.ToLower(pattern)
@@ -74,7 +79,8 @@ func Normalize(value string) (string, bool) {
 }
 
 // Allowed matches the endpoint hostname against the built-ins and normalized
-// additional hosts. A wildcard matches subdomains at any depth, never the apex.
+// additional hosts. "*" matches all valid hosts, including IPs and single-label
+// names. "*.example.com" matches subdomains at any depth, never the apex.
 func Allowed(raw, additional string) bool {
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil {
@@ -87,7 +93,7 @@ func Allowed(raw, additional string) bool {
 		}
 		host = ip.String()
 	} else {
-		if strings.HasPrefix(u.Host, "[") || !validDomain(host) {
+		if strings.HasPrefix(u.Host, "[") || !validHostname(host) {
 			return false
 		}
 		host = strings.ToLower(host)
@@ -101,7 +107,7 @@ func Allowed(raw, additional string) bool {
 		}
 	}
 	for pattern := range strings.SplitSeq(additional, ",") {
-		if host == pattern || strings.HasPrefix(pattern, "*.") && strings.HasSuffix(host, pattern[1:]) {
+		if pattern == "*" || host == pattern || strings.HasPrefix(pattern, "*.") && strings.HasSuffix(host, pattern[1:]) {
 			return true
 		}
 	}

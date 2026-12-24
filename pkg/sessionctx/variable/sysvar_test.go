@@ -137,6 +137,8 @@ func TestCloudStorageAllowedEndpoints(t *testing.T) {
 
 	for _, tc := range []struct{ value, want string }{
 		{"", ""},
+		{"*", "*"},
+		{"example.com, * ,foo.example", "example.com,*,foo.example"},
 		{"Storage.Example.COM, *.Private.Example,127.0.0.1,::1", "storage.example.com,*.private.example,127.0.0.1,::1"},
 	} {
 		value, err := sv.Validate(vars, tc.value, vardef.ScopeGlobal)
@@ -144,8 +146,8 @@ func TestCloudStorageAllowedEndpoints(t *testing.T) {
 		require.Equal(t, tc.want, value)
 	}
 	for _, value := range []string{
-		"*", "*.com", "*.*.example.com", "*.bad..com", "*.127.0.0.1", "*.example.com:443",
-		"*.example.com/path", "example.com,", ",example.com", "example.com,*,foo.example",
+		"**", "*.com", "*.*.example.com", "*.bad..com", "*.127.0.0.1", "*.example.com:443",
+		"*.example.com/path", "example.com,", ",example.com", "*,bad..example",
 		"https://user:secret-value@example.com", "fe80::1%en0",
 	} {
 		_, err := sv.Validate(vars, value, vardef.ScopeGlobal)

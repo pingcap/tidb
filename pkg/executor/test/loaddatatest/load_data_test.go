@@ -687,6 +687,9 @@ func TestLoadDataEndpointDomains(t *testing.T) {
 				checkSource(t, path, false, exeerrors.ErrLoadDataInvalidURI)
 			}
 			checkSource(t, "s3://bucket/data.csv?region=%zz&secret-access-key=secret-value", false, exeerrors.ErrLoadDataInvalidURI)
+			tk.MustExec("set global tidb_cloud_storage_allowed_endpoints = 'storage.example.com, *'")
+			checkSource(t, source+"https://storage.example.org", false, nil)
+			checkSource(t, source+"https://storage.example.org&endpoint=file://storage.example.com", false, exeerrors.ErrLoadDataInvalidURI)
 		})
 	}
 }

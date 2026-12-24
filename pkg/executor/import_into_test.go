@@ -214,7 +214,7 @@ func TestImportIntoEndpointDomains(t *testing.T) {
 				require.ErrorIs(t, err, exeerrors.ErrInvalidOptionVal)
 				require.ErrorContains(t, err, "__max_engine_size")
 				tk.MustQuery("select @@global.tidb_cloud_storage_allowed_endpoints").Check(testkit.Rows("*.internal.example,*.example.com"))
-				require.ErrorIs(t, admin.ExecToErr("set global tidb_cloud_storage_allowed_endpoints = '*'"), variable.ErrWrongValueForVar)
+				require.ErrorIs(t, admin.ExecToErr("set global tidb_cloud_storage_allowed_endpoints = '*,bad..example'"), variable.ErrWrongValueForVar)
 				checkSource(t, source+custom, true)
 				admin.MustExec("set global tidb_cloud_storage_allowed_endpoints = '127.0.0.1,::1'")
 				checkSource(t, source+"http://127.0.0.1:9000", true)
@@ -224,6 +224,13 @@ func TestImportIntoEndpointDomains(t *testing.T) {
 				admin.MustExec("set global tidb_cloud_storage_allowed_endpoints = ''")
 				checkSource(t, source+"http://127.0.0.1:9000", false)
 			}
+			admin.MustExec("set global tidb_cloud_storage_allowed_endpoints = '*'")
+			checkSource(t, source+custom, true)
+			checkSource(t, source+"http://localhost:9000", true)
+			checkSource(t, source+"http://127.0.0.1:9000", true)
+			checkSource(t, source+"https://user:secret-value@storage.example.org", false)
+			checkSource(t, source+"file://storage.example.org", false)
+			checkSource(t, "azblob://bucket/data.csv?account-name=invalid_name&sas-token=secret-value", false)
 		})
 	}
 }

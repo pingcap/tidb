@@ -553,6 +553,47 @@ func TestUpgradeToVer283BackfillsAnalyzeDefaultOptions(t *testing.T) {
 	}
 }
 
+func TestCloudStorageAllowedEndpointsClusterDefaults(t *testing.T) {
+	for _, tc := range []struct{ name, setup, want string }{
+		{"missing", "delete from mysql.global_variables where variable_name='tidb_cloud_storage_allowed_endpoints'", "*"},
+		{"empty", "set global tidb_cloud_storage_allowed_endpoints = ''", ""},
+		{"configured", "set global tidb_cloud_storage_allowed_endpoints = '*.example.com'", "*.example.com"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, dom := CreateStoreAndBootstrap(t)
+			defer func() { require.NoError(t, store.Close()) }()
+			se := CreateSessionAndSetID(t, store)
+			assertValue := func(expected string) {
+				t.Helper()
+				res := MustExecToRecodeSet(t, se, "select variable_value, @@global.tidb_cloud_storage_allowed_endpoints from mysql.global_variables where variable_name='tidb_cloud_storage_allowed_endpoints'")
+				defer func() { require.NoError(t, res.Close()) }()
+				chk := res.NewChunk(nil)
+				require.NoError(t, res.Next(context.Background(), chk))
+				require.Equal(t, 1, chk.NumRows())
+				require.Equal(t, expected, chk.GetRow(0).GetString(0))
+				require.Equal(t, expected, chk.GetRow(0).GetString(1))
+			}
+			assertValue("")
+			MustExec(t, se, tc.setup)
+			RevertVersionAndVariables(t, se, version323)
+			txn, err := store.Begin()
+			require.NoError(t, err)
+			require.NoError(t, meta.NewMutator(txn).FinishBootstrap(version323))
+			require.NoError(t, txn.Commit(context.Background()))
+			store.SetOption(StoreBootstrappedKey, nil)
+			se.Close()
+			dom.Close()
+
+			dom, err = BootstrapSession(store)
+			require.NoError(t, err)
+			defer dom.Close()
+			se = CreateSessionAndSetID(t, store)
+			defer se.Close()
+			assertValue(tc.want)
+		})
+	}
+}
+
 func insertBindingWithOldDigest(t *testing.T, se sessionapi.Session, bindSQL, createTime, updateTime, planDigest string) string {
 	originalSQL, sqlDigest := normalizeBindingDigestBeforeVer282(t, bindSQL, "test")
 	MustExec(t, se, `insert into mysql.bind_info
