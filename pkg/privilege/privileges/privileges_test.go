@@ -1507,6 +1507,12 @@ func TestDynamicPrivs(t *testing.T) {
 	rootTk.MustExec("GRANT ROLE_ADMIN ON *.* TO notsuper")
 	tk.MustExec("GRANT anyrolename TO otheruser")
 
+	// test PLACEMENT_ADMIN
+	err = tk.ExecToErr("ALTER RANGE global PLACEMENT POLICY = default")
+	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the SUPER or PLACEMENT_ADMIN privilege(s) for this operation")
+	rootTk.MustExec("GRANT PLACEMENT_ADMIN ON *.* TO notsuper")
+	tk.MustExec("ALTER RANGE global PLACEMENT POLICY = default")
+
 	// revoke SYSTEM_VARIABLES_ADMIN, confirm it is dropped
 	rootTk.MustExec("REVOKE SYSTEM_VARIABLES_AdmIn ON *.* FROM notsuper")
 	err = tk.ExecToErr("SET GLOBAL wait_timeout = 86000")
