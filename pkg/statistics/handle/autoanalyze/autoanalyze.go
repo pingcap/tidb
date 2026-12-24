@@ -20,6 +20,7 @@ import (
 	"net"
 	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -427,13 +428,20 @@ func insertAnalyzeJob(sctx sessionctx.Context, job *statistics.AnalyzeJob, insta
 }
 
 func TruncateJobInfo(jobInfo string, maxLen int) string {
+	if maxLen <= 0 {
+		return ""
+	}
 	if len(jobInfo) <= maxLen {
 		return jobInfo
 	}
 	const sep = "..."
 	const keepEnd = 256
 	if maxLen <= len(sep)+keepEnd {
-		return jobInfo[:maxLen]
+		end := min(maxLen, len(jobInfo))
+		for end > 0 && !utf8.ValidString(jobInfo[:end]) {
+			end--
+		}
+		return jobInfo[:end]
 	}
 	keepStart := maxLen - len(sep) - keepEnd
 
@@ -450,7 +458,11 @@ func TruncateJobInfo(jobInfo string, maxLen int) string {
 	head := jobInfo[:keepStart]
 	tail := jobInfo[endStart:]
 	if len(head)+len(sep)+len(tail) > maxLen {
-		return jobInfo[:maxLen]
+		end := min(maxLen, len(jobInfo))
+		for end > 0 && !utf8.ValidString(jobInfo[:end]) {
+			end--
+		}
+		return jobInfo[:end]
 	}
 	return head + sep + tail
 }
