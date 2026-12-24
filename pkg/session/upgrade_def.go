@@ -43,6 +43,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	utilparser "github.com/pingcap/tidb/pkg/util/parser"
+	sem "github.com/pingcap/tidb/pkg/util/sem/compat"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/pingcap/tidb/pkg/util/timeutil"
 	"go.uber.org/zap"
@@ -557,7 +558,7 @@ const (
 	// version323 sets tidb_enable_dist_task_auto_analyze to OFF for upgraded clusters.
 	version323 = 323
 
-	// version324 preserves access to custom storage endpoints for upgraded clusters.
+	// version324 preserves access to custom storage endpoints on classic clusters without SEM.
 	version324 = 324
 )
 
@@ -2434,9 +2435,8 @@ func upgradeToVer323(s sessionapi.Session, _ int64) {
 }
 
 func upgradeToVer324(s sessionapi.Session, _ int64) {
-	if kerneltype.IsClassic() {
+	if kerneltype.IsClassic() && !sem.IsEnabled() {
 		// Existing IMPORT INTO and LOAD DATA jobs may use private storage endpoints.
-		// Fresh clusters use only the built-in list until an administrator extends it.
 		initGlobalVariableIfNotExists(s, vardef.TiDBCloudStorageAllowedEndpoints, "*")
 	}
 }

@@ -24,8 +24,10 @@ import (
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/format"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/session/sessionapi"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	sem "github.com/pingcap/tidb/pkg/util/sem/compat"
 	"github.com/stretchr/testify/require"
 )
 
@@ -554,14 +556,20 @@ func TestUpgradeToVer283BackfillsAnalyzeDefaultOptions(t *testing.T) {
 }
 
 func TestCloudStorageAllowedEndpointsClusterDefaults(t *testing.T) {
+	const removeSetting = "delete from mysql.global_variables where variable_name='tidb_cloud_storage_allowed_endpoints'"
 	missingValue := ""
 	if kerneltype.IsClassic() {
 		missingValue = "*"
 	}
-	for _, tc := range []struct{ name, setup, want string }{
-		{"missing", "delete from mysql.global_variables where variable_name='tidb_cloud_storage_allowed_endpoints'", missingValue},
-		{"empty", "set global tidb_cloud_storage_allowed_endpoints = ''", ""},
-		{"configured", "set global tidb_cloud_storage_allowed_endpoints = '*.example.com'", "*.example.com"},
+	for _, tc := range []struct {
+		name, setup, semVersion, want string
+		expectRow                     bool
+	}{
+		{"missing", removeSetting, "", missingValue, kerneltype.IsClassic()},
+		{"missing with SEM v1", removeSetting, sem.V1, "", false},
+		{"missing with SEM v2", removeSetting, sem.V2, "", false},
+		{"empty", "set global tidb_cloud_storage_allowed_endpoints = ''", "", "", true},
+		{"configured", "set global tidb_cloud_storage_allowed_endpoints = '*.example.com'", "", "*.example.com", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, dom := CreateStoreAndBootstrap(t)
@@ -592,14 +600,18 @@ func TestCloudStorageAllowedEndpointsClusterDefaults(t *testing.T) {
 			se.Close()
 			dom.Close()
 
+			if tc.semVersion != "" {
+				origVersion := mysql.TiDBReleaseVersion
+				defer func() { mysql.TiDBReleaseVersion = origVersion }()
+				defer sem.SwitchToSEMForTest(t, tc.semVersion)()
+			}
 			dom, err = BootstrapSession(store)
 			require.NoError(t, err)
 			defer dom.Close()
 			se = CreateSessionAndSetID(t, store)
 			defer se.Close()
-			expectRow := kerneltype.IsClassic() || tc.name != "missing"
-			assertValue(tc.want, expectRow)
-			if !expectRow {
+			assertValue(tc.want, tc.expectRow)
+			if !tc.expectRow {
 				res := MustExecToRecodeSet(t, se, "select @@global.tidb_cloud_storage_allowed_endpoints")
 				defer func() { require.NoError(t, res.Close()) }()
 				chk := res.NewChunk(nil)
