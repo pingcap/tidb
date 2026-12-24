@@ -69,6 +69,17 @@ func NewKS3Storage(
 	backend *backuppb.S3,
 	opts *storeapi.Options,
 ) (obj *KS3Storage, errRet error) {
+<<<<<<< HEAD
+=======
+	// The KS3 SDK cannot resolve KS3 endpoints from a region alone.
+	if backend.Endpoint == "" {
+		return nil, errors.Annotate(berrors.ErrStorageInvalidConfig, "KS3 endpoint is required")
+	}
+	if _, err := url.Parse(backend.Endpoint); err != nil {
+		// Discard the URL-bearing parser error before entering the SDK.
+		return nil, errors.Annotate(berrors.ErrStorageInvalidConfig, "invalid KS3 endpoint URL")
+	}
+>>>>>>> c7dce8a94f0 (executor, session: share an endpoint allowlist for IMPORT INTO and LOAD DATA (#75237))
 	qs := *backend
 	awsConfig := aws.DefaultConfig
 	awsConfig.S3ForcePathStyle = qs.ForcePathStyle
@@ -77,9 +88,7 @@ func NewKS3Storage(
 	}
 	awsConfig.Region = qs.Region
 
-	if qs.Endpoint != "" {
-		awsConfig.Endpoint = qs.Endpoint
-	}
+	awsConfig.Endpoint = qs.Endpoint
 	if opts.HTTPClient != nil {
 		awsConfig.HTTPClient = opts.HTTPClient
 	}

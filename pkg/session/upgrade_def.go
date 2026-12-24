@@ -43,6 +43,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	utilparser "github.com/pingcap/tidb/pkg/util/parser"
+	sem "github.com/pingcap/tidb/pkg/util/sem/compat"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/pingcap/tidb/pkg/util/timeutil"
 	"go.uber.org/zap"
@@ -534,6 +535,37 @@ const (
 	// ...
 	// [version287, version315] is the version range reserved for release-nextgen-202609.
 	// ...
+<<<<<<< HEAD
+=======
+
+	// version316 creates materialized view maintenance system tables.
+	version316 = 316
+
+	// version317 adds the OPERATE VIEW static privilege.
+	version317 = 317
+
+	// version318 adds tidb_opt_range_max_count.
+	version318 = 318
+
+	// version319 adds ndv_rate to mysql.analyze_options and keeps sampled NDV
+	// off on upgraded clusters.
+	version319 = 319
+
+	// version320 adds restore name routing identity to mysql.tidb_restore_registry.
+	version320 = 320
+
+	// version321 creates the materialized view input-log baseline table.
+	version321 = 321
+
+	// version322 creates storage-class transition history for legacy NextGen keyspaces.
+	version322 = 322
+
+	// version323 sets tidb_enable_dist_task_auto_analyze to OFF for upgraded clusters.
+	version323 = 323
+
+	// version324 preserves access to custom storage endpoints on classic clusters without SEM.
+	version324 = 324
+>>>>>>> c7dce8a94f0 (executor, session: share an endpoint allowlist for IMPORT INTO and LOAD DATA (#75237))
 )
 
 // versionedUpgradeFunction is a struct that holds the upgrade function related
@@ -547,7 +579,11 @@ type versionedUpgradeFunction struct {
 
 // currentBootstrapVersion is defined as a variable, so we can modify its value for testing.
 // please make sure this is the largest version
+<<<<<<< HEAD
 var currentBootstrapVersion int64 = version286
+=======
+var currentBootstrapVersion int64 = version324
+>>>>>>> c7dce8a94f0 (executor, session: share an endpoint allowlist for IMPORT INTO and LOAD DATA (#75237))
 
 var (
 	// this list must be ordered by version in ascending order, and the function
@@ -737,7 +773,19 @@ var (
 		{version: version283, fn: upgradeToVer283},
 		{version: version284, fn: upgradeToVer284},
 		{version: version285, fn: upgradeToVer285},
+<<<<<<< HEAD
 		{version: version286, fn: upgradeToVer286},
+=======
+		{version: version316, fn: upgradeToVer316},
+		{version: version317, fn: upgradeToVer317},
+		{version: version318, fn: upgradeToVer318},
+		{version: version319, fn: upgradeToVer319},
+		{version: version320, fn: upgradeToVer320},
+		{version: version321, fn: upgradeToVer321},
+		{version: version322, fn: upgradeToVer322},
+		{version: version323, fn: upgradeToVer323},
+		{version: version324, fn: upgradeToVer324},
+>>>>>>> c7dce8a94f0 (executor, session: share an endpoint allowlist for IMPORT INTO and LOAD DATA (#75237))
 	}
 )
 
@@ -2353,3 +2401,19 @@ func upgradeToVer286(s sessionapi.Session, _ int64) {
 		doReentrantDDL(s, metadef.CreateTiDBStorageClassTransitionHistoryTable)
 	}
 }
+<<<<<<< HEAD
+=======
+
+func upgradeToVer323(s sessionapi.Session, _ int64) {
+	// Keep auto-analyze on the stats owner in upgraded clusters: a node of an
+	// old version cannot run the tasks, so only new clusters get the ON default.
+	initGlobalVariableIfNotExists(s, vardef.TiDBEnableDistTaskAutoAnalyze, vardef.Off)
+}
+
+func upgradeToVer324(s sessionapi.Session, _ int64) {
+	if kerneltype.IsClassic() && !sem.IsEnabled() {
+		// Existing IMPORT INTO and LOAD DATA jobs may use private storage endpoints.
+		initGlobalVariableIfNotExists(s, vardef.TiDBCloudStorageAllowedEndpoints, "*")
+	}
+}
+>>>>>>> c7dce8a94f0 (executor, session: share an endpoint allowlist for IMPORT INTO and LOAD DATA (#75237))

@@ -233,6 +233,7 @@ go_test(
         "//pkg/util/diagclient",
         "//pkg/util/logutil",
         "//pkg/util/memory",
+        "//pkg/util/sem/compat",
         "//pkg/util/sqlexec",
         "//pkg/util/sqlkiller",
         "@com_github_pingcap_errors//:errors",

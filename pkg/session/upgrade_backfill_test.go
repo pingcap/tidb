@@ -24,8 +24,10 @@ import (
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/format"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/session/sessionapi"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	sem "github.com/pingcap/tidb/pkg/util/sem/compat"
 	"github.com/stretchr/testify/require"
 )
 
@@ -383,6 +385,74 @@ func TestUpgradeToVer283BackfillsAnalyzeDefaultOptions(t *testing.T) {
 		require.Equal(t, 1, chk.NumRows())
 		require.Equal(t, variable.value, chk.GetRow(0).GetString(0))
 		require.NoError(t, res.Close())
+	}
+}
+
+func TestCloudStorageAllowedEndpointsClusterDefaults(t *testing.T) {
+	const removeSetting = "delete from mysql.global_variables where variable_name='tidb_cloud_storage_allowed_endpoints'"
+	missingValue := ""
+	if kerneltype.IsClassic() {
+		missingValue = "*"
+	}
+	for _, tc := range []struct {
+		name, setup, semVersion, want string
+		expectRow                     bool
+	}{
+		{"missing", removeSetting, "", missingValue, kerneltype.IsClassic()},
+		{"missing with SEM v1", removeSetting, sem.V1, "", false},
+		{"missing with SEM v2", removeSetting, sem.V2, "", false},
+		{"empty", "set global tidb_cloud_storage_allowed_endpoints = ''", "", "", true},
+		{"configured", "set global tidb_cloud_storage_allowed_endpoints = '*.example.com'", "", "*.example.com", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, dom := CreateStoreAndBootstrap(t)
+			defer func() { require.NoError(t, store.Close()) }()
+			se := CreateSessionAndSetID(t, store)
+			assertValue := func(expected string, expectRow bool) {
+				t.Helper()
+				res := MustExecToRecodeSet(t, se, "select variable_value, @@global.tidb_cloud_storage_allowed_endpoints from mysql.global_variables where variable_name='tidb_cloud_storage_allowed_endpoints'")
+				defer func() { require.NoError(t, res.Close()) }()
+				chk := res.NewChunk(nil)
+				require.NoError(t, res.Next(context.Background(), chk))
+				if !expectRow {
+					require.Equal(t, 0, chk.NumRows())
+					return
+				}
+				require.Equal(t, 1, chk.NumRows())
+				require.Equal(t, expected, chk.GetRow(0).GetString(0))
+				require.Equal(t, expected, chk.GetRow(0).GetString(1))
+			}
+			assertValue("", true)
+			MustExec(t, se, tc.setup)
+			RevertVersionAndVariables(t, se, version323)
+			txn, err := store.Begin()
+			require.NoError(t, err)
+			require.NoError(t, meta.NewMutator(txn).FinishBootstrap(version323))
+			require.NoError(t, txn.Commit(context.Background()))
+			store.SetOption(StoreBootstrappedKey, nil)
+			se.Close()
+			dom.Close()
+
+			if tc.semVersion != "" {
+				origVersion := mysql.TiDBReleaseVersion
+				defer func() { mysql.TiDBReleaseVersion = origVersion }()
+				defer sem.SwitchToSEMForTest(t, tc.semVersion)()
+			}
+			dom, err = BootstrapSession(store)
+			require.NoError(t, err)
+			defer dom.Close()
+			se = CreateSessionAndSetID(t, store)
+			defer se.Close()
+			assertValue(tc.want, tc.expectRow)
+			if !tc.expectRow {
+				res := MustExecToRecodeSet(t, se, "select @@global.tidb_cloud_storage_allowed_endpoints")
+				defer func() { require.NoError(t, res.Close()) }()
+				chk := res.NewChunk(nil)
+				require.NoError(t, res.Next(context.Background(), chk))
+				require.Equal(t, 1, chk.NumRows())
+				require.Empty(t, chk.GetRow(0).GetString(0))
+			}
+		})
 	}
 }
 
