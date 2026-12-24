@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/executor"
+	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/stretchr/testify/require"
@@ -242,4 +243,30 @@ func TestRevokeColumnScope(t *testing.T) {
 		tk.MustQuery(`SELECT Column_name FROM mysql.columns_priv WHERE User='testColCaseSchemaRevoke' AND Host='%' AND DB='test' AND Table_name='issue68406_revoke_col'`).
 			Check(testkit.Rows())
 	})
+}
+
+func TestRevokeMemSchemaLegacyGrants(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	rootTk := testkit.NewTestKit(t, store)
+	require.NoError(t, rootTk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+
+	rootTk.MustExec(`CREATE USER 'legacy_u'@'%', 'u_zero'@'%'`)
+	rootTk.MustExec(`INSERT INTO mysql.db (Host, DB, User, Select_priv) VALUES ('%', 'INFORMATION_SCHEMA', 'legacy_u', 'Y')`)
+	rootTk.MustExec(`INSERT INTO mysql.db (Host, DB, User, Create_tmp_table_priv) VALUES ('%', 'PERFORMANCE_SCHEMA', 'legacy_u', 'Y')`)
+	rootTk.MustExec(`FLUSH PRIVILEGES`)
+
+	// Unprivileged user cannot revoke pre-existing memory-schema grants.
+	zeroTk := testkit.NewTestKit(t, store)
+	require.NoError(t, zeroTk.Session().Auth(&auth.UserIdentity{Username: "u_zero", Hostname: "%"}, nil, nil, nil))
+	require.Error(t, zeroTk.ExecToErr(`REVOKE SELECT ON information_schema.* FROM 'legacy_u'@'%'`))
+	require.Error(t, zeroTk.ExecToErr(`REVOKE CREATE TEMPORARY TABLES ON performance_schema.* FROM 'legacy_u'@'%'`))
+
+	// root cannot issue new grants on information_schema or restricted grants on performance_schema.
+	require.Error(t, rootTk.ExecToErr(`GRANT SELECT ON information_schema.* TO 'legacy_u'@'%'`))
+	require.Error(t, rootTk.ExecToErr(`GRANT CREATE TEMPORARY TABLES ON performance_schema.* TO 'legacy_u'@'%'`))
+
+	// root can revoke pre-existing grants on both schemas.
+	rootTk.MustExec(`REVOKE SELECT ON information_schema.* FROM 'legacy_u'@'%'`)
+	rootTk.MustExec(`REVOKE CREATE TEMPORARY TABLES ON performance_schema.* FROM 'legacy_u'@'%'`)
+	rootTk.MustQuery(`SELECT DB FROM mysql.db WHERE User='legacy_u' AND Host='%'`).Check(testkit.Rows())
 }
