@@ -149,6 +149,18 @@ func (m *memIndexReader) getTypes() []*types.FieldType {
 	return tps
 }
 
+func (m *memIndexReader) matchGlobalIndexPartition(value []byte) (bool, error) {
+	if !m.index.Global {
+		return true, nil
+	}
+	_, pid, err := codec.DecodeInt(tablecodec.SplitIndexValue(value).PartitionID)
+	if err != nil {
+		return false, err
+	}
+	_, exists := m.partitionIDMap[pid]
+	return exists, nil
+}
+
 func (m *memIndexReader) getMemRows(ctx context.Context) ([][]types.Datum, error) {
 	defer tracing.StartRegion(ctx, "memIndexReader.getMemRows").End()
 	tps := m.getTypes()
@@ -157,6 +169,10 @@ func (m *memIndexReader) getMemRows(ctx context.Context) ([][]types.Datum, error
 
 	mutableRow := chunk.MutRowFromTypes(m.retFieldTypes)
 	err := iterTxnMemBuffer(m.ctx, m.cacheTable, m.kvRanges, m.desc, func(key, value []byte) error {
+		ok, err := m.matchGlobalIndexPartition(value)
+		if err != nil || !ok {
+			return err
+		}
 		data, err := m.decodeIndexKeyValue(key, value, tps, colInfos)
 		if err != nil {
 			return err
@@ -215,11 +231,22 @@ func (m *memIndexReader) decodeIndexKeyValue(key, value []byte, tps []*types.Fie
 
 	ds := m.resultRows[:0]
 	for i, offset := range m.outputOffset {
-		// The `value` slice doesn't contain the value of `physTblID`, it fills by `tablecodec.DecodeKeyHead` function.
-		// For example, the schema is `[a, b, physTblID, c]`, `value` is `[v_a, v_b, v_c]`, `outputOffset` is `[0, 1, 2, 3]`
+		// The `values` slice doesn't contain `physTblID`. For local indexes it is decoded from the key head,
+		// whereas for global indexes the key head holds the logical table ID and the physical partition ID
+		// is stored in the index value.
+		// For example, the schema is `[a, b, physTblID, c]`, `values` is `[v_a, v_b, v_c]`, `outputOffset` is `[0, 1, 2, 3]`
 		// when we want the value of `c`, we should recalculate the offset of `c` by `offset - 1`.
 		if m.physTblIDIdx == i {
-			tid, _, _, _ := tablecodec.DecodeKeyHead(key)
+			var tid int64
+			if m.index.Global {
+				var err error
+				_, tid, err = codec.DecodeInt(tablecodec.SplitIndexValue(value).PartitionID)
+				if err != nil {
+					return nil, err
+				}
+			} else {
+				tid, _, _, _ = tablecodec.DecodeKeyHead(key)
+			}
 			ds = append(ds, types.NewIntDatum(tid))
 			continue
 		}
@@ -997,15 +1024,13 @@ func (iter *memRowsIterForIndex) Next() ([]types.Datum, error) {
 			continue
 		}
 
-		// filter key/value by partitition id
-		if iter.index.Global {
-			_, pid, err := codec.DecodeInt(tablecodec.SplitIndexValue(value).PartitionID)
-			if err != nil {
-				return nil, err
-			}
-			if _, exists := iter.partitionIDMap[pid]; !exists {
-				continue
-			}
+		// filter key/value by partition id
+		ok, err := iter.matchGlobalIndexPartition(value)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
 		}
 
 		data, err := iter.memIndexReader.decodeIndexKeyValue(key, value, iter.tps, iter.colInfos)
