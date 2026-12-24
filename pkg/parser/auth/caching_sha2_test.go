@@ -80,6 +80,18 @@ func TestCheckShaPasswordIterationsInvalid(t *testing.T) {
 	require.Error(t, err)
 }
 
+// A hash whose last field is shorter than the salt must be rejected with an
+// error, not panic while slicing the salt.
+func TestCheckShaPasswordSaltTooShort(t *testing.T) {
+	for _, plugin := range []string{mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password} {
+		for _, pwhash := range []string{"$A$005$", "$A$005$short", "$A$005$" + strings.Repeat("s", SALT_LENGTH-1)} {
+			ok, err := CheckHashingPassword([]byte(pwhash), "foobar", plugin)
+			require.Error(t, err, "%s %q", plugin, pwhash)
+			require.False(t, ok, "%s %q", plugin, pwhash)
+		}
+	}
+}
+
 // The output from NewHashPassword is not stable as the hash is based on the generated salt.
 // This is why CheckHashingPassword is used here.
 func TestNewSha2Password(t *testing.T) {

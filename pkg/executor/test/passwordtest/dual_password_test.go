@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -49,6 +50,7 @@ import (
 //	SHOW CREATE USER redaction       TestDualPasswordShowCreateUserHidesSecondary
 //	secondary login / empty primary  TestDualPasswordSecondaryLoginWithEmptyPrimary
 //	caching_sha2 storage format      TestDualPasswordCachingSha2PasswordStorage
+//	malformed secondary hash         TestLoginWithMalformedHashingPasswordHash (password_management_test.go)
 //	legacy empty-plugin resolution   TestDualPasswordLegacyEmptyPlugin{AcceptsNative,HonorsDefaultPlugin,RejectsLDAPDefault}
 //	DISCARD edge cases               TestDualPasswordDiscardNoopOnIncapablePlugin, TestDualPasswordDiscardCollapsesEmptyAttributesToNull
 
@@ -298,6 +300,38 @@ func TestDualPasswordCrossUserRequiresCreateUser(t *testing.T) {
 	require.Error(t, authAs(t, tk, "dpvictim_ap", "%", "v2"))
 }
 
+// TestAlterUserDeniedWithoutLockingTargetRow guards that an ALTER USER rejected
+// for lacking CREATE USER fails before the locking read of the target row.
+func TestAlterUserDeniedWithoutLockingTargetRow(t *testing.T) {
+	tk := rootTK(t)
+
+	tk.MustExec("DROP USER IF EXISTS dplockvictim, dplockplain")
+	tk.MustExec("CREATE USER dplockvictim IDENTIFIED BY 'v1'")
+	tk.MustExec("CREATE USER dplockplain IDENTIFIED BY 'a1'")
+	plainTK := testkit.NewTestKit(t, tk.Session().GetStore())
+	require.NoError(t, plainTK.Session().Auth(&auth.UserIdentity{Username: "dplockplain", Hostname: "%"}, sha1Password("a1"), nil, nil))
+
+	tk.MustExec("BEGIN PESSIMISTIC")
+	tk.MustQuery("SELECT User FROM mysql.user WHERE User = 'dplockvictim' AND Host = '%' FOR UPDATE").Check(testkit.Rows("dplockvictim"))
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- plainTK.ExecToErr("ALTER USER dplockvictim IDENTIFIED BY 'v2'")
+	}()
+	var err error
+	blocked := false
+	select {
+	case err = <-errCh:
+	case <-time.After(10 * time.Second):
+		blocked = true
+	}
+	tk.MustExec("ROLLBACK")
+	if blocked {
+		err = <-errCh
+	}
+	require.False(t, blocked, "the denied ALTER USER waited for the target row lock: %v", err)
+	require.ErrorContains(t, err, "CREATE USER")
+}
+
 // TestDualPasswordRejectsEmptyPrimary guards the MySQL-compatible
 // ER_SECOND_PASSWORD_CANNOT_BE_EMPTY (3878) path: a user with an empty current
 // primary password must not be allowed to promote it to the secondary slot.
@@ -310,6 +344,16 @@ func TestDualPasswordRejectsEmptyPrimary(t *testing.T) {
 	err := tk.ExecToErr("ALTER USER dpemptyprim IDENTIFIED BY 'new' RETAIN CURRENT PASSWORD")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "Empty password can not be retained as second password")
+
+	// When the new password is empty too, MySQL still reports 3878 and not
+	// ER_CURRENT_PASSWORD_CANNOT_BE_RETAINED (3895): it tests the current
+	// password first. SET PASSWORD takes a separate executor path.
+	for _, sql := range []string{
+		"ALTER USER dpemptyprim IDENTIFIED BY '' RETAIN CURRENT PASSWORD",
+		"SET PASSWORD FOR dpemptyprim = '' RETAIN CURRENT PASSWORD",
+	} {
+		require.ErrorContains(t, tk.ExecToErr(sql), "Empty password can not be retained as second password", sql)
+	}
 }
 
 func TestDualPasswordShowCreateUserHidesSecondary(t *testing.T) {
