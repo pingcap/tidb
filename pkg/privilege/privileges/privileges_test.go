@@ -1350,6 +1350,8 @@ func TestAdminCommand(t *testing.T) {
 		"ADMIN FLUSH BINDINGS",
 		"ADMIN RELOAD BINDINGS",
 		"ADMIN RELOAD CLUSTER BINDINGS",
+		"ADMIN RELOAD EXPR_PUSHDOWN_BLACKLIST",
+		"ADMIN RELOAD OPT_RULE_BLACKLIST",
 	}
 	for _, sql := range superOnly {
 		require.True(t, terror.ErrorEqual(tk.ExecToErr(sql), plannererrors.ErrPrivilegeCheckFail), sql)
