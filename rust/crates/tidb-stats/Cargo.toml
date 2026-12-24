@@ -27,7 +27,7 @@ tidb-memory = { path = "../tidb-memory" }
 tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 chrono.workspace = true
-chrono-tz.workspace = true
+tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }
 tidb-chunk = { path = "../tidb-chunk" }
 tidb-codec = { path = "../tidb-codec" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }

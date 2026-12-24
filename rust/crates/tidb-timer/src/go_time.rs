@@ -72,7 +72,7 @@ impl GoTime {
     pub fn zero() -> Self {
         Self {
             instant: zero_instant(),
-            location: TimeZone::Named(chrono_tz::Tz::UTC),
+            location: TimeZone::Named(tidb_go_zoneinfo::Location::UTC),
         }
     }
 
@@ -303,8 +303,8 @@ impl GoTime {
 
     fn from_local(naive: NaiveDateTime, location: &TimeZone) -> Self {
         let instant = match location {
-            TimeZone::Local => resolve_local(&Local, naive),
-            TimeZone::Named(zone) => resolve_local(zone, naive),
+            TimeZone::Local => tidb_go_zoneinfo::date(&Local, naive).to_utc(),
+            TimeZone::Named(zone) => tidb_go_zoneinfo::date(zone, naive).to_utc(),
             TimeZone::Fixed { offset_secs, .. } => {
                 Utc.from_utc_datetime(&(naive - Duration::seconds(i64::from(*offset_secs))))
             }
@@ -312,21 +312,6 @@ impl GoTime {
         Self {
             instant,
             location: location.clone(),
-        }
-    }
-}
-
-/// Maps a local wall clock onto an instant, preferring the earlier offset for
-/// ambiguous times and stepping forward across a spring-forward gap.
-fn resolve_local<Tz: chrono::TimeZone>(zone: &Tz, naive: NaiveDateTime) -> DateTime<Utc> {
-    match zone.from_local_datetime(&naive).earliest() {
-        Some(resolved) => resolved.with_timezone(&Utc),
-        None => {
-            let shifted = naive + Duration::hours(1);
-            zone.from_local_datetime(&shifted)
-                .earliest()
-                .map(|resolved| resolved.with_timezone(&Utc))
-                .unwrap_or_else(|| Utc.from_utc_datetime(&naive))
         }
     }
 }
@@ -340,7 +325,7 @@ mod tests {
         assert!(GoTime::zero().is_zero());
         assert!(!GoTime::now().is_zero());
 
-        let base = GoTime::from_unix(0, 0).in_location(&TimeZone::Named(chrono_tz::Tz::UTC));
+        let base = GoTime::from_unix(0, 0).in_location(&TimeZone::Named(tidb_go_zoneinfo::Location::UTC));
         assert_eq!(base.unix(), 0);
         assert_eq!(base.add(HOUR).unix(), 3600);
         assert_eq!(base.add(HOUR).sub(&base), HOUR);
@@ -348,7 +333,7 @@ mod tests {
 
     #[test]
     fn date_normalizes_like_go() {
-        let utc = TimeZone::Named(chrono_tz::Tz::UTC);
+        let utc = TimeZone::Named(tidb_go_zoneinfo::Location::UTC);
         // Go: time.Date(2021, 13, 1, ...) == 2022-01-01.
         let rolled = GoTime::date(2021, 13, 1, 0, 0, 0, 0, &utc);
         assert_eq!((rolled.year(), rolled.month(), rolled.day()), (2022, 1, 1));
@@ -359,7 +344,7 @@ mod tests {
 
     #[test]
     fn weekday_is_sunday_based() {
-        let utc = TimeZone::Named(chrono_tz::Tz::UTC);
+        let utc = TimeZone::Named(tidb_go_zoneinfo::Location::UTC);
         // 2021-11-21 was a Sunday.
         assert_eq!(GoTime::date(2021, 11, 21, 0, 0, 0, 0, &utc).weekday(), 0);
         assert_eq!(GoTime::date(2021, 11, 19, 0, 0, 0, 0, &utc).weekday(), 5);

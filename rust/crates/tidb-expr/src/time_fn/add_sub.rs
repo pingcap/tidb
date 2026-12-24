@@ -43,9 +43,9 @@ pub(crate) fn is_duration(value: &[u8]) -> bool {
 
 /// Go `getFsp4TimeAddSub`: `MaxFsp` for a fraction that is not zero, `MinFsp`
 /// otherwise.
-pub(crate) fn get_fsp_4_time_add_sub(value: &str) -> i64 {
-    match value.split_once('.') {
-        Some((_, fraction)) if fraction.bytes().any(|digit| digit != b'0') => {
+pub(crate) fn get_fsp_4_time_add_sub(value: &[u8]) -> i64 {
+    match value.iter().position(|byte| *byte == b'.') {
+        Some(dot) if value[dot + 1..].iter().any(|digit| *digit != b'0') => {
             tidb_datatype::MAX_FSP
         }
         _ => tidb_datatype::MIN_FSP,

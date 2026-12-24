@@ -12,54 +12,31 @@
 // limitations under the License.
 
 //! `CONVERT_TZ(dt, from_tz, to_tz)`, transcreated from `builtinConvertTzSig`
-//! (`pkg/expression/builtin_time.go`), `expression.timeZone2int`
-//! (`util.go`), and `CoreTime.GoTime`/`AdjustedGoTime`
-//! (`pkg/types/core_time.go`). Named zones use `chrono-tz`'s compiled IANA
-//! data — the same tzdata Go's `time.LoadLocation` reads.
+//! (`pkg/expression/builtin_time.go`) and `expression.timeZone2int`
+//! (`util.go`).
 //!
-//! Behavior pinned against goeval (TiDB's production engine), not assumed:
-//! - the fractional seconds pass through a normal conversion. A clock in a
-//!   gap snaps to the exact transition and uses its fractional seconds;
-//! - a wall clock the DST fall-back REPEATS names two instants, and Go
-//!   picks neither "the earlier" nor "the later" as a rule — it runs
-//!   `time.Date`, whose answer is the earlier instant in `US/Eastern` and
-//!   the later one in `Europe/Paris`;
-//! - a NONEXISTENT local time (DST spring-forward gap) resolves to the
-//!   transition instant itself — Go's `AdjustedGoTime` picks the closest
-//!   zone bound, and inside a normal (≤4h) gap that is the transition;
-//!   a gap wider than 4 hours is an error, surfaced as NULL like every
-//!   other conversion failure in the source evaluator;
-//! - `''`/unknown zones, out-of-range offsets (`+14:01`, `+13:60`), NULL
-//!   arguments, and zero/invalid datetimes are all NULL;
-//! - `SYSTEM` maps to the process-local zone, matching Go's `time.Local`.
+//! - A clock that the daylight saving fall-back repeats names the instant that
+//!   Go's `time.Date` picks: the earlier one in `US/Eastern`, the later one in
+//!   `Europe/Paris`.
+//! - A clock inside a spring-forward gap is the transition itself, without the
+//!   fraction (`AdjustedGoTime`); in a gap wider than four hours it is NULL,
+//!   like every other failure here: unknown zones, offsets out of range
+//!   (`+14:01`, `+13:60`), and zero or invalid dates.
+//! - `SYSTEM` is the process-local zone, as Go's `time.Local`.
 
-use std::str::FromStr;
 use std::sync::LazyLock;
 
-use chrono::{
-    DateTime, FixedOffset, Local, LocalResult, NaiveDate, NaiveDateTime, TimeZone as _, Utc,
-};
-use chrono_tz::Tz;
 use regex::Regex;
-use tidb_datatype::{Time, TimeType, core_time_from_datetime};
-
-use super::calendar::{parse_date_ymd, parse_time_with_fraction};
-use crate::coerce::coerce_str;
-use crate::{Datum, EvalError};
+use tidb_datatype::{core_time_from_datetime, SessionTimeZone, Time, TimeType};
+use tidb_go_zoneinfo::Location;
 
 /// Go `convertTzFunctionClass`'s `tzRegex`.
 static TZ_OFFSET_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(^[-+](0?[0-9]|1[0-3]):[0-5]?[0-9]$)|(^\+14:00?$)").unwrap());
 
-pub(crate) enum ConvTz {
-    Fixed(i32),
-    Named(Tz),
-    System,
-}
-
 /// Resolves a CONVERT_TZ zone argument; `None` means the Go evaluator would
 /// return NULL.
-pub(crate) fn parse_conv_tz(s: &str) -> Option<ConvTz> {
+pub(crate) fn parse_conv_tz(s: &str) -> Option<SessionTimeZone> {
     if s.is_empty() {
         return None;
     }
@@ -70,153 +47,50 @@ pub(crate) fn parse_conv_tz(s: &str) -> Option<ConvTz> {
         let (h, m) = body.split_once(':').expect("regex guarantees a colon");
         let h: i32 = h.parse().expect("regex guarantees digits");
         let m: i32 = m.parse().expect("regex guarantees digits");
-        return Some(ConvTz::Fixed(sign * (h * 3600 + m * 60)));
+        return Some(SessionTimeZone::Fixed {
+            name: "".into(),
+            offset_secs: sign * (h * 3600 + m * 60),
+        });
     }
     if s == "Local" || s.eq_ignore_ascii_case("SYSTEM") {
-        return Some(ConvTz::System);
+        return Some(SessionTimeZone::Local);
     }
-    Tz::from_str(s).ok().map(ConvTz::Named)
+    Location::load(s).ok().map(SessionTimeZone::Named)
 }
 
-pub(crate) fn convert_packed(time: Time, from: &ConvTz, to: &ConvTz, fsp: i64) -> Option<Time> {
-    let wall = time.core_time().to_datetime(&Utc).ok()?.naive_utc();
-    let instant = match from {
-        ConvTz::Fixed(offset) => (wall - chrono::Duration::seconds(i64::from(*offset))).and_utc(),
-        ConvTz::Named(tz) => super::session_tz::named_wall_clock(tz, wall, true)?,
-        ConvTz::System => local_to_instant(wall, from)?,
-    };
-    let core = match to {
-        ConvTz::Fixed(offset) => {
-            core_time_from_datetime(instant + chrono::Duration::seconds(i64::from(*offset)))
-        }
-        ConvTz::Named(tz) => {
-            core_time_from_datetime(super::session_tz::named_to_local(tz, instant).and_utc())
-        }
-        ConvTz::System => core_time_from_datetime(instant.with_timezone(&Local)),
-    };
+/// Go `builtinConvertTzSig.convertTz`.
+pub(crate) fn convert_tz(
+    time: Time,
+    from: &SessionTimeZone,
+    to: &SessionTimeZone,
+    fsp: i64,
+) -> Option<Time> {
+    let instant = time.core_time().adjusted_datetime(from).ok()?;
+    let core = core_time_from_datetime(instant.with_timezone(to));
     Time::new(core, TimeType::DateTime, fsp).ok()
-}
-
-/// Interprets `naive` as a local time in `tz`; `None` is NULL.
-///
-/// A named zone is Go's `time.Date`, which
-/// [`super::session_tz::local_to_instant`] already models as the single rule
-/// it is; a fixed offset has no transitions, so the wall clock names exactly
-/// one instant.
-fn local_to_instant(naive: NaiveDateTime, tz: &ConvTz) -> Option<DateTime<Utc>> {
-    match tz {
-        ConvTz::Fixed(offset) => {
-            let offset = FixedOffset::east_opt(*offset)?;
-            Some(
-                offset
-                    .from_local_datetime(&naive)
-                    .single()?
-                    .with_timezone(&Utc),
-            )
-        }
-        ConvTz::Named(tz) => super::session_tz::named_wall_clock(tz, naive, true),
-        ConvTz::System => match Local.from_local_datetime(&naive) {
-            LocalResult::Single(value) => Some(value.with_timezone(&Utc)),
-            // Go's `time.Date` selects the post-transition occurrence for
-            // the process-local fall-back overlap (the same normal-time
-            // choice its Europe/Amsterdam source rows pin).
-            LocalResult::Ambiguous(_, later) => Some(later.with_timezone(&Utc)),
-            LocalResult::None => None,
-        },
-    }
-}
-
-/// Parses `YYYY-MM-DD[ HH:MM[:SS[.frac]]]` into calendar fields plus the
-/// verbatim fraction text; the crate's canonical datetime-string forms.
-pub(super) fn parse_datetime(s: &str) -> Option<(NaiveDateTime, String)> {
-    let input = s.trim();
-    let (year, month, day) = parse_date_ymd(input)?;
-    let date = NaiveDate::from_ymd_opt(i32::try_from(year).ok()?, month, day)?;
-
-    let time_text = input
-        .split_once(char::is_whitespace)
-        .map(|(_, time)| time.trim());
-    let (h, mi, sec, frac) = match time_text {
-        None | Some("") => (0, 0, 0, String::new()),
-        Some(t) => parse_time_with_fraction(t)?,
-    };
-    let micros: u32 = if frac.is_empty() {
-        0
-    } else {
-        format!("{frac:0<6}").parse().ok()?
-    };
-    Some((date.and_hms_micro_opt(h, mi, sec, micros)?, frac))
-}
-
-/// `CONVERT_TZ(dt, from_tz, to_tz)`.
-pub(crate) fn convert_tz(vals: &[Datum]) -> Result<Datum, EvalError> {
-    if vals.len() != 3 {
-        return Err(EvalError::Unsupported("bad function arity"));
-    }
-    let (Some(dt), Some(from_s), Some(to_s)) = (
-        coerce_str(&vals[0])?,
-        coerce_str(&vals[1])?,
-        coerce_str(&vals[2])?,
-    ) else {
-        return Ok(Datum::Null);
-    };
-
-    let Some((naive, frac)) = parse_datetime(&dt) else {
-        return Ok(Datum::Null);
-    };
-    let (Some(from_tz), Some(to_tz)) = (parse_conv_tz(&from_s), parse_conv_tz(&to_s)) else {
-        return Ok(Datum::Null);
-    };
-
-    let Some(instant) = local_to_instant(naive, &from_tz) else {
-        return Ok(Datum::Null);
-    };
-
-    let local = match &to_tz {
-        ConvTz::Fixed(offset) => {
-            let Some(offset) = FixedOffset::east_opt(*offset) else {
-                return Ok(Datum::Null);
-            };
-            instant.with_timezone(&offset).naive_local()
-        }
-        ConvTz::Named(tz) => super::session_tz::named_to_local(tz, instant),
-        ConvTz::System => instant.with_timezone(&Local).naive_local(),
-    };
-
-    use chrono::{Datelike, Timelike};
-    let mut out = format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        local.year(),
-        local.month(),
-        local.day(),
-        local.hour(),
-        local.minute(),
-        local.second()
-    );
-    if !frac.is_empty() {
-        out.push('.');
-        if local.nanosecond() == 0 && naive.nanosecond() != 0 {
-            out.push_str(&"000000"[..frac.len().min(6)]);
-        } else {
-            out.push_str(&frac);
-        }
-    }
-    Ok(Datum::new_string_datum(out))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::convert_tz;
     use crate::Datum;
-    use chrono::{Local, LocalResult, NaiveDateTime, TimeZone as _};
-    use chrono_tz::Tz;
+    use chrono::{Local, NaiveDateTime, TimeZone as _};
+    use tidb_go_zoneinfo::Location;
 
     fn s(v: &str) -> Datum {
         Datum::new_string_datum(v.to_string())
     }
 
+    /// The function's answer as text; `Datum::Null` is NULL.
+    fn convert_tz(args: &[Datum]) -> Datum {
+        let answer = crate::tests::builtin("convert_tz", args).unwrap();
+        match answer {
+            Datum::Null => Datum::Null,
+            answer => s(&answer.sql_string().unwrap()),
+        }
+    }
+
     fn call(dt: &str, from: &str, to: &str) -> Datum {
-        convert_tz(&[s(dt), s(from), s(to)]).unwrap()
+        convert_tz(&[s(dt), s(from), s(to)])
     }
 
     /// Exact Go `TestConvertTz` scalar matrix. The two `SYSTEM` rows below
@@ -408,7 +282,7 @@ mod tests {
             (s("2004-00-01 12:00:00"), s("GMT"), s("MET"), None),
         ];
         for (date, from, to, expected) in rows {
-            let actual = convert_tz(&[date, from, to]).unwrap();
+            let actual = convert_tz(&[date, from, to]);
             assert_eq!(
                 actual,
                 expected.map_or(Datum::Null, s),
@@ -418,7 +292,7 @@ mod tests {
 
         let wall =
             NaiveDateTime::parse_from_str("2021-10-22 10:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
-        let tallinn: Tz = "Europe/Tallinn".parse().unwrap();
+        let tallinn: Location = "Europe/Tallinn".parse().unwrap();
         let tallinn_instant = tallinn.from_local_datetime(&wall).single().unwrap();
         let to_system = tallinn_instant
             .with_timezone(&Local)
@@ -429,11 +303,7 @@ mod tests {
             s(&to_system)
         );
 
-        let local_instant = match Local.from_local_datetime(&wall) {
-            LocalResult::Single(value) => value,
-            LocalResult::Ambiguous(_, later) => later,
-            LocalResult::None => panic!("source SYSTEM test wall clock must exist"),
-        };
+        let local_instant = tidb_go_zoneinfo::date(&Local, wall);
         let from_system = local_instant
             .with_timezone(&tallinn)
             .format("%Y-%m-%d %H:%M:%S")
@@ -606,7 +476,7 @@ mod tests {
             );
         }
         assert_eq!(
-            convert_tz(&[Datum::Null, s("+00:00"), s("+10:00")]).unwrap(),
+            convert_tz(&[Datum::Null, s("+00:00"), s("+10:00")]),
             Datum::Null
         );
     }

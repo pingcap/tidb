@@ -34,7 +34,6 @@ use std::fmt::Write as _;
 use std::sync::LazyLock;
 
 use chrono::{Datelike as _, Offset as _, TimeZone as _, Timelike as _};
-use chrono_tz::OffsetName as _;
 
 /// A clock Go parsed from a layout.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -352,21 +351,16 @@ fn decimal_pair(tens: u8, ones: u8) -> Option<i32> {
 /// fraction without trailing zeros and the zone named by its abbreviation
 /// (`PST`, or a numeric `-03` for a zone the database names that way).
 #[must_use]
-pub fn go_time_string_in(time: chrono::DateTime<chrono_tz::Tz>) -> String {
+pub fn go_time_string_in(time: chrono::DateTime<tidb_go_zoneinfo::Location>) -> String {
     let offset = time.offset();
     let mut out = format_time(time.naive_utc(), offset.fix());
     out.push(' ');
-    if let Some(name) = offset.abbreviation() {
-        out.push_str(name);
-    } else {
-        // chrono-tz renders numeric names such as "-02" through Display.
-        write!(out, "{offset}").expect("writing to a String succeeds");
-    }
+    out.push_str(offset.abbreviation());
     out
 }
 
 // Like Go's time.Local, resolve the process zone once, on first use.
-static LOCAL_ZONE: LazyLock<Option<chrono_tz::Tz>> =
+static LOCAL_ZONE: LazyLock<Option<tidb_go_zoneinfo::Location>> =
     LazyLock::new(|| tidb_timeutil::infer_system_tz().parse().ok());
 
 /// [`go_time_string_in`] in the process's local zone, which is what Go's
@@ -470,7 +464,7 @@ mod tests {
     #[test]
     fn time_string_matches_go_in_a_named_zone() {
         use chrono::TimeZone as _;
-        let zone = chrono_tz::America::Los_Angeles;
+        let zone = tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap();
         assert_eq!(
             go_time_string_in(zone.timestamp_millis_opt(946_713_600_000).unwrap()),
             "2000-01-01 00:00:00 -0800 PST"
@@ -481,7 +475,7 @@ mod tests {
         );
         assert_eq!(
             go_time_string_in(
-                chrono_tz::UTC
+                tidb_go_zoneinfo::Location::UTC
                     .timestamp_millis_opt(946_684_800_001)
                     .unwrap()
             ),
@@ -489,7 +483,7 @@ mod tests {
         );
         assert_eq!(
             go_time_string_in(
-                chrono_tz::America::Sao_Paulo
+                tidb_go_zoneinfo::Location::load("America/Sao_Paulo").unwrap()
                     .timestamp_millis_opt(946_684_800_000)
                     .unwrap()
             ),
@@ -502,17 +496,17 @@ mod tests {
         use chrono::TimeZone as _;
         let dates = [
             (
-                chrono_tz::UTC,
+                tidb_go_zoneinfo::Location::UTC,
                 253_402_300_800,
                 "10000-01-01 00:00:00.000000001 +0000 UTC",
             ),
             (
-                chrono_tz::UTC,
+                tidb_go_zoneinfo::Location::UTC,
                 -62_198_755_200,
                 "-0001-01-01 00:00:00.000000001 +0000 UTC",
             ),
             (
-                chrono_tz::America::Los_Angeles,
+                tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap(),
                 -2_840_140_800,
                 "1879-12-31 16:07:02.000000001 -0752 LMT",
             ),

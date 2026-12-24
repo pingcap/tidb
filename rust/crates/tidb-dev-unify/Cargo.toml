@@ -14,7 +14,7 @@ adler2 = { version = "=2.0.1", default-features = false }
 aead = { version = "=0.6.1", default-features = false, features = ["alloc"] }
 aes = { version = "=0.9.1", default-features = false }
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc"] }
-ahash = { version = "=0.8.17", features = ["getrandom", "runtime-rng", "serde", "std"] }
+ahash = { version = "=0.8.17", default-features = false, features = ["getrandom", "runtime-rng"] }
 aho-corasick = { version = "=1.1.4", default-features = false, features = ["perf-literal", "std"] }
 aligned-vec = { version = "=0.6.4", features = ["std"] }
 alloc-no-stdlib = { version = "=2.0.4", default-features = false }
@@ -59,13 +59,9 @@ base16ct = { version = "=1.0.0", default-features = false }
 base64 = { version = "=0.23.1", features = ["alloc", "simd-unsafe", "std"] }
 base64-simd = { version = "=0.8.0", features = ["alloc", "detect", "std"] }
 base64ct = { version = "=1.8.3", default-features = false, features = ["alloc"] }
-bit-set = { version = "=0.8.0", default-features = false, features = ["std"] }
-bit-vec = { version = "=0.8.0", default-features = false, features = ["std"] }
 block-buffer = { version = "=0.12.1", default-features = false, features = ["zeroize"] }
-borrow-or-share = { version = "=0.2.4", default-features = false, features = ["alloc"] }
 brotli = { version = "=8.0.4", default-features = false, features = ["alloc-stdlib", "std"] }
 brotli-decompressor = { version = "=5.0.3", default-features = false, features = ["alloc-stdlib", "std"] }
-bytecount = { version = "=0.6.9", default-features = false, features = ["runtime-dispatch-simd"] }
 byteorder = { version = "=1.5.0", features = ["std"] }
 bytes = { version = "=1.12.1", features = ["std"] }
 bytes-utils = { version = "=0.1.4", features = ["std"] }
@@ -104,7 +100,6 @@ dyn-clone = { version = "=1.0.20", default-features = false }
 ecdsa = { version = "=0.17.1", default-features = false, features = ["algorithm", "der", "digest"] }
 either = { version = "=1.16.0", features = ["std"] }
 elliptic-curve = { version = "=0.14.3", default-features = false, features = ["arithmetic", "digest", "ff", "group", "sec1"] }
-email_address = { version = "=0.2.9", features = ["serde", "serde_support"] }
 encoding_rs = { version = "=0.8.35", features = ["alloc"] }
 equator = { version = "=0.4.2", default-features = false }
 erased-serde = { version = "=0.4.10", default-features = false, features = ["alloc", "std"] }
@@ -112,12 +107,10 @@ errno = { version = "=0.3.14", features = ["std"] }
 event-listener = { version = "=5.4.2", features = ["parking", "std"] }
 event-listener-strategy = { version = "=0.5.4", default-features = false, features = ["std"] }
 fail = { path = "../../third_party/patched/fail", default-features = false, features = ["failpoints"] }
-fancy-regex = { version = "=0.21.0", features = ["perf", "std", "unicode", "variable-lookbehinds"] }
 farmhash = { version = "=1.1.5", default-features = false }
 ff = { version = "=0.14.0", default-features = false }
 findshlibs = { version = "=0.10.2", default-features = false }
 flate2 = { version = "=1.1.10", features = ["any_impl", "any_zlib", "miniz_oxide", "runtime_detection", "rust_backend", "zlib-rs"] }
-fluent-uri = { version = "=0.4.1", features = ["alloc", "impl-error", "serde", "std"] }
 fnv = { version = "=1.0.7", features = ["std"] }
 foldhash-0_2_0 = { version = "=0.2.0", features = ["std"], package = "foldhash" }
 foreign-types = { version = "=0.3.2", default-features = false }
@@ -165,13 +158,9 @@ inout = { version = "=0.2.2", default-features = false }
 integer-encoding = { version = "=3.0.4", default-features = false }
 ipnet = { version = "=2.12.0", features = ["std"] }
 itoa = { version = "=1.0.18", default-features = false }
-jiff = { version = "=1.1.1", features = ["alloc", "perf-inline", "serde", "std", "tz-fat", "tz-system", "tzdb-bundle-always", "tzdb-bundle-platform", "tzdb-concatenated", "tzdb-zoneinfo"] }
+jiff = { version = "=1.1.1", features = ["alloc", "perf-inline", "serde", "std", "tz-fat", "tz-system", "tzdb-bundle-platform", "tzdb-concatenated", "tzdb-zoneinfo"] }
 jiff-core = { version = "=1.1.1", default-features = false, features = ["alloc", "std", "tz-fat"] }
 jiff-tzdb = { version = "=1.0.0", default-features = false }
-jsonschema = { version = "=0.66.1", default-features = false, features = ["reqwest", "resolve-file", "resolve-http", "tls-ring"] }
-jsonschema-graph = { version = "=0.66.1", default-features = false }
-jsonschema-regex = { version = "=0.66.1", default-features = false }
-jsonschema-value = { version = "=0.66.1", features = ["serde_json"] }
 lazy_static = { version = "=1.5.0", default-features = false }
 libc = { version = "=0.2.186", features = ["extra_traits", "std"] }
 libm = { version = "=0.2.16", features = ["arch"] }
@@ -185,7 +174,6 @@ matchit = { version = "=0.8.4" }
 md-5 = { version = "=0.11.0", features = ["alloc", "oid"] }
 memmap2 = { version = "=0.9.12", default-features = false }
 memoffset = { version = "=0.9.1" }
-micromap = { version = "=0.3.0" }
 mime = { version = "=0.3.17", default-features = false }
 miniz_oxide = { version = "=0.9.1", features = ["simd", "simd-adler32", "with-alloc"] }
 mio = { version = "=1.2.2", default-features = false, features = ["net", "os-ext", "os-poll"] }
@@ -242,10 +230,8 @@ quick-xml = { version = "=0.42.0", features = ["overlapped-lists", "serde", "ser
 rand = { version = "=0.10.2", features = ["alloc", "std", "std_rng", "sys_rng", "thread_rng"] }
 rand_core = { version = "=0.10.1", default-features = false }
 rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
-ref-cast = { version = "=1.0.26", default-features = false }
-referencing = { version = "=0.66.1" }
 regex = { version = "=1.13.2", features = ["perf", "perf-backtrack", "perf-cache", "perf-dfa", "perf-inline", "perf-literal", "perf-onepass", "std", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment"] }
-regex-automata = { version = "=0.4.19", default-features = false, features = ["alloc", "dfa-onepass", "dfa-search", "hybrid", "meta", "nfa", "nfa-backtrack", "nfa-pikevm", "nfa-thompson", "perf", "perf-inline", "perf-literal", "perf-literal-multisubstring", "perf-literal-substring", "std", "syntax", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment", "unicode-word-boundary"] }
+regex-automata = { version = "=0.4.19", default-features = false, features = ["alloc", "dfa-onepass", "hybrid", "meta", "nfa-backtrack", "nfa-pikevm", "nfa-thompson", "perf-inline", "perf-literal", "perf-literal-multisubstring", "perf-literal-substring", "std", "syntax", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment", "unicode-word-boundary"] }
 regex-lite = { version = "=0.1.9", features = ["std", "string"] }
 regex-syntax = { version = "=0.8.12", features = ["std", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment"] }
 reqsign = { version = "=0.21.0", default-features = false, features = ["azure", "default-crypto", "google"] }
@@ -259,7 +245,7 @@ reqsign-crypto-rustcrypto = { version = "=1.0.0", features = ["aes-gcm", "p256",
 reqsign-file-read-tokio = { version = "=4.0.0", default-features = false }
 reqsign-google = { version = "=4.0.0" }
 reqsign-http-send-reqwest = { version = "=5.0.0", default-features = false }
-reqwest = { version = "=0.13.5", default-features = false, features = ["__rustls", "__rustls-aws-lc-rs", "__tls", "blocking", "deflate", "form", "gzip", "http2", "json", "rustls", "rustls-no-provider", "stream"] }
+reqwest = { version = "=0.13.5", default-features = false, features = ["__rustls", "__rustls-aws-lc-rs", "__tls", "blocking", "deflate", "form", "gzip", "json", "rustls", "stream"] }
 rfc6979 = { version = "=0.6.0", default-features = false }
 ring = { path = "../../third_party/patched/ring", features = ["alloc", "dev_urandom_fallback"] }
 roxmltree = { version = "=0.20.0", features = ["positions", "std"] }
@@ -279,7 +265,7 @@ scopeguard = { version = "=1.2.0", default-features = false }
 sec1 = { version = "=0.8.1", features = ["ctutils", "der", "point", "subtle", "zeroize"] }
 security-framework = { version = "=3.7.0", features = ["OSX_10_14", "alpn", "session-tickets"] }
 security-framework-sys = { version = "=2.17.0", features = ["OSX_10_13"] }
-serde = { version = "=1.0.229", features = ["alloc", "derive", "serde_derive", "std"] }
+serde = { version = "=1.0.229", features = ["derive", "serde_derive", "std"] }
 serde_core = { version = "=1.0.229", features = ["alloc", "result", "std"] }
 serde_fmt = { version = "=1.1.0", default-features = false }
 serde_ignored = { version = "=0.1.14", default-features = false }
@@ -305,7 +291,6 @@ spin = { version = "=0.10.1", features = ["barrier", "lazy", "lock_api", "mutex"
 spki = { version = "=0.8.1", default-features = false, features = ["alloc", "pem", "std"] }
 stable_deref_trait = { version = "=1.2.1", features = ["alloc", "std"] }
 stacker = { version = "=0.1.25", default-features = false }
-strum = { version = "=0.28.0", features = ["derive", "std", "strum_macros"] }
 subtle = { version = "=2.6.1", features = ["const-generics", "i128", "std"] }
 symbolic-common = { version = "=12.18.3", default-features = false }
 symbolic-demangle = { version = "=12.18.3", default-features = false, features = ["cpp", "cpp_demangle", "rust", "rustc-demangle"] }
@@ -349,7 +334,6 @@ url = { version = "=2.5.8", features = ["std"] }
 urlencoding = { version = "=2.1.3", default-features = false }
 utf8_iter = { version = "=1.0.4", default-features = false }
 uuid = { version = "=1.29.0", features = ["rng", "serde", "sha1", "std", "v4", "v5"] }
-uuid-simd = { version = "=0.8.0", default-features = false, features = ["alloc", "detect", "std"] }
 value-bag = { version = "=1.14.1", default-features = false, features = ["alloc", "error", "error-core", "inline-i128", "serde", "serde1", "std", "value-bag-serde1"] }
 value-bag-serde1 = { version = "=1.14.1", default-features = false, features = ["alloc", "std"] }
 vsimd = { version = "=0.8.0", default-features = false, features = ["alloc", "detect", "std"] }
@@ -445,7 +429,6 @@ prost-types = { version = "=0.14.4", features = ["std"] }
 pulldown-cmark = { version = "=0.13.4", default-features = false }
 pulldown-cmark-to-cmark = { version = "=22.0.0", default-features = false }
 quote = { version = "=1.0.46", features = ["proc-macro"] }
-ref-cast-impl = { version = "=1.0.26", default-features = false }
 regex = { version = "=1.13.2", default-features = false, features = ["std", "unicode-bool", "unicode-perl"] }
 regex-automata = { version = "=0.4.19", default-features = false, features = ["alloc", "meta", "nfa-pikevm", "nfa-thompson", "std", "syntax", "unicode-bool", "unicode-perl", "unicode-word-boundary"] }
 regex-syntax = { version = "=0.8.12", default-features = false, features = ["std", "unicode-bool", "unicode-perl"] }
@@ -458,7 +441,6 @@ seq-macro = { version = "=0.3.6", default-features = false }
 serde_derive = { version = "=1.0.229" }
 shlex-1_3_0 = { version = "=1.3.0", features = ["std"], package = "shlex" }
 shlex-2_0_1 = { version = "=2.0.1", features = ["std"], package = "shlex" }
-strum_macros = { version = "=0.28.0", default-features = false }
 syn-2_0_118 = { version = "=2.0.118", features = ["clone-impls", "derive", "extra-traits", "fold", "full", "parsing", "printing", "proc-macro", "visit", "visit-mut"], package = "syn" }
 syn-3_0_3 = { version = "=3.0.3", features = ["clone-impls", "derive", "extra-traits", "full", "parsing", "printing", "proc-macro", "visit-mut"], package = "syn" }
 synstructure = { version = "=0.13.2", features = ["proc-macro"] }

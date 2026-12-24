@@ -30,7 +30,7 @@ use tidb_goruntime::sync::Mutex;
 use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Local, LocalResult, NaiveDate, Offset, TimeZone};
+use chrono::{DateTime, Local, NaiveDate, TimeZone};
 use tidb_owner::Manager;
 use tidb_pd_client::{EtcdClient, EtcdWatcher};
 use tidb_stmtsummary::statement_summary::STMT_SUMMARY_BY_DIGEST_MAP;
@@ -384,29 +384,7 @@ where
     let naive = day
         .and_hms_opt(hour, 0, 0)
         .expect("the requested hour is a valid naive time");
-    match timezone.from_local_datetime(&naive) {
-        LocalResult::Single(value) | LocalResult::Ambiguous(value, _) => value,
-        LocalResult::None => {
-            // Go `time.Date` resolves a skipped wall-clock time with one of the
-            // offsets adjacent to the transition. Its current implementation
-            // uses the post-transition offset for a spring-forward gap.
-            let offset = (1..=24 * 60)
-                .find_map(|minutes| {
-                    let candidate = naive.checked_add_signed(chrono::Duration::minutes(minutes))?;
-                    match timezone.from_local_datetime(&candidate) {
-                        LocalResult::Single(value) | LocalResult::Ambiguous(value, _) => {
-                            Some(value.offset().fix().local_minus_utc())
-                        }
-                        LocalResult::None => None,
-                    }
-                })
-                .expect("a timezone must contain a valid local time within one day");
-            let utc = naive
-                .checked_sub_signed(chrono::Duration::seconds(i64::from(offset)))
-                .expect("timezone conversion is in range");
-            timezone.from_utc_datetime(&utc)
-        }
-    }
+    tidb_go_zoneinfo::date(timezone, naive)
 }
 
 /// Go `validateDest`.

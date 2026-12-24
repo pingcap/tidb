@@ -978,8 +978,7 @@ pub(super) fn decimal_from_bytes(bytes: &[u8]) -> Result<Converted<Decimal>, Dat
     // non-numeric byte; it does not require the source `string` to be UTF-8.
     // Decimal comparison/conversion therefore keeps the best-effort zero (or
     // numeric prefix) and its truncation event for arbitrary octets.
-    let text = String::from_utf8_lossy(bytes);
-    Ok(crate::convert::decimal_from_text(&text))
+    Ok(crate::convert::decimal_from_text(bytes))
 }
 
 /// Deep-copies a datum row.
@@ -1372,7 +1371,7 @@ mod tests {
     #[test]
     fn test_datums_to_string() {
         let zero_time = Datum::new_time(
-            parse_datetime("0000-00-00 00:00:00", &chrono_tz::UTC, true, false)
+            parse_datetime("0000-00-00 00:00:00", &tidb_go_zoneinfo::Location::UTC, true, false)
                 .unwrap()
                 .time,
         );

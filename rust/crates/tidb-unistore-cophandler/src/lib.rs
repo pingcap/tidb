@@ -124,7 +124,7 @@ impl TimeZoneSpec {
             }),
             Self::System => Ok(tidb_datatype::SessionTimeZone::Local),
             Self::Named(name) => name
-                .parse::<chrono_tz::Tz>()
+                .parse::<tidb_go_zoneinfo::Location>()
                 .map(tidb_datatype::SessionTimeZone::Named)
                 .map_err(|error| error.to_string()),
         }
@@ -1342,25 +1342,6 @@ fn collation_of(expr: &tipb::Expr) -> i32 {
     tidb_datatype::restore_collation_id_if_needed(protocol)
 }
 
-/// One condition of Go `selExec`'s filter over one row, Go `EvalBool`: a
-/// NULL rejects the row and any other value is its `Datum.ToBool`.
-pub(crate) fn condition_holds(
-    condition: &SimpleExpr,
-    row: &[tidb_datatype::Datum],
-    sctx: &RequestEvalContext,
-) -> Result<bool, CopExecError> {
-    // A builtin condition's evaluation error keeps its terror code for
-    // `SelectResponse.error`.
-    let value = match condition {
-        SimpleExpr::Shared(shared) => eval_shared(shared, row)?,
-        leaf => eval_datum(leaf, row)?,
-    };
-    if value.is_null() {
-        return Ok(false);
-    }
-    Ok(sctx.condition_value(&value)? != 0)
-}
-
 /// A pushed-down expression's value over one row as a filter reads it:
 /// MySQL's three-valued int, with NULL as `None`.
 #[cfg(test)]
@@ -1553,7 +1534,7 @@ mod tests {
         );
         assert_eq!(
             context.time_zone.resolve().expect("named zone"),
-            tidb_datatype::SessionTimeZone::Named(chrono_tz::Asia::Shanghai)
+            tidb_datatype::SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("Asia/Shanghai").unwrap())
         );
         assert!(TimeZoneSpec::Named("Not/AZone".to_owned())
             .resolve()

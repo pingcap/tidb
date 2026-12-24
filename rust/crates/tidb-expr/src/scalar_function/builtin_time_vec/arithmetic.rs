@@ -163,10 +163,10 @@ pub(super) fn shift_datetime(
 #[cold]
 pub(super) fn check_error(time: Time, zone: &SessionTimeZone) -> tidb_terror::TerrorError {
     let core = time.core_time();
-    if time.kind() == TimeType::Timestamp
-        && core.to_datetime(zone).is_err()
-        && core.adjusted_datetime(zone).is_ok()
-    {
+    if matches!(
+        time.validate(true, true, zone),
+        Err(tidb_datatype::TimeError::TimestampInDSTTransition(_))
+    ) {
         return types_errors::ERR_TIMESTAMP_IN_DST_TRANSITION
             .fast_gen_by_args(&[core.to_string().into(), zone.dag_zone().0.into()]);
     }

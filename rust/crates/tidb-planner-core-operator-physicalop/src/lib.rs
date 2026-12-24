@@ -39,6 +39,8 @@
 //! * `MemoryUsage` returns a source-shaped estimate over the Rust layout; see
 //!   [`tidb_planner_core_base`].
 
+#![recursion_limit = "256"]
+
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;

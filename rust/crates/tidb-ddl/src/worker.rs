@@ -5287,7 +5287,7 @@ mod reorg_context_tests {
                 name: ("+08:00".to_owned()).into(),
                 offset_secs: 8 * 3600,
             },
-            SessionTimeZone::Named(chrono_tz::America::New_York),
+            SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("America/New_York").unwrap()),
         ];
         for mode in modes {
             let sql_mode = tidb_mysql::get_sql_mode(mode).expect("a valid SQL mode").0;

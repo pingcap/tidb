@@ -538,8 +538,9 @@ fn insert_select_keeps_raw_cast_warnings() {
         )]
     );
     session.run("set sql_mode = default").unwrap();
+    // The error stays raw too: only LOAD DATA completes it.
     assert!(error_of(&mut session, "insert into tu (a) select -1")
-        .contains("Out of range value for column 'a' at row 1"));
+        .contains("constant -1 overflows bigint"));
 }
 
 /// Go lexer `toDecimal`: a numeric literal whose integer part overflows

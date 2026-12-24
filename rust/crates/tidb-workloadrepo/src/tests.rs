@@ -373,7 +373,7 @@ fn test_calc_next_tick() {
         .unwrap();
     assert_eq!(calc_next_tick(before_two), Duration::from_nanos(1));
 
-    let pacific = chrono_tz::America::Los_Angeles;
+    let pacific = tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap();
     let spring_forward = NaiveDate::from_ymd_opt(2024, 3, 10).unwrap();
     let normalized = date_at_two(&pacific, spring_forward);
     assert_eq!(normalized.to_rfc3339(), "2024-03-10T01:00:00-08:00");

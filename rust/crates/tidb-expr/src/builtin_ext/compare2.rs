@@ -554,7 +554,7 @@ pub(crate) fn time_conversion_for_gl(
     original: Vec<u8>,
     ctx: &dyn crate::Columns,
 ) -> Result<Vec<u8>, EvalError> {
-    let value = &*crate::string_signature::go_utf8_text(&original);
+    let value = &*tidb_goruntime::go_utf8_text(&original);
     let (kind, fsp) = if cmp_as_date {
         // `types.ParseDate` asks for `MinFsp`; a DATE carries no fraction.
         (tidb_datatype::TimeType::Date, 0)

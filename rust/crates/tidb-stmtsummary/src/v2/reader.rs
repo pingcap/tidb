@@ -2311,12 +2311,12 @@ mod rotation_time_zone_tests {
             filename[..filename.len() - ext.len()].to_owned()
         };
         for (name, zone, stamp, unbounded) in [
-            ("NewYorkFold", chrono_tz::America::New_York, "2024-11-03T01-45-00.000", true),
-            ("NewYorkGap", chrono_tz::America::New_York, "2024-03-10T02-30-00.000", true),
-            ("LordHoweFold", chrono_tz::Australia::Lord_Howe, "2024-04-07T01-45-00.000", true),
-            ("LordHoweGap", chrono_tz::Australia::Lord_Howe, "2024-10-06T02-15-00.000", true),
-            ("NewYorkAfterFold", chrono_tz::America::New_York, "2024-11-03T03-45-00.000", false),
-            ("UTC", chrono_tz::UTC, "2024-11-03T01-45-00.000", false),
+            ("NewYorkFold", tidb_go_zoneinfo::Location::load("America/New_York").unwrap(), "2024-11-03T01-45-00.000", true),
+            ("NewYorkGap", tidb_go_zoneinfo::Location::load("America/New_York").unwrap(), "2024-03-10T02-30-00.000", true),
+            ("LordHoweFold", tidb_go_zoneinfo::Location::load("Australia/Lord_Howe").unwrap(), "2024-04-07T01-45-00.000", true),
+            ("LordHoweGap", tidb_go_zoneinfo::Location::load("Australia/Lord_Howe").unwrap(), "2024-10-06T02-15-00.000", true),
+            ("NewYorkAfterFold", tidb_go_zoneinfo::Location::load("America/New_York").unwrap(), "2024-11-03T03-45-00.000", false),
+            ("UTC", tidb_go_zoneinfo::Location::UTC, "2024-11-03T01-45-00.000", false),
         ] {
             let path = std::path::PathBuf::from(format!("/tmp/{prefix}-{stamp}.log"));
             let end = parse_end_ts_in(&path, &zone).unwrap();

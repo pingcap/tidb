@@ -1192,7 +1192,7 @@ mod tests {
             .unwrap(),
         );
         let utc = SessionTimeZone::utc();
-        let los_angeles = SessionTimeZone::Named(chrono_tz::America::Los_Angeles);
+        let los_angeles = SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap());
         for (consumer, expected) in [
             (&utc, Datum::Int(20_110_313_020_000)),
             (&los_angeles, Datum::Int(20_110_313_030_000)),
@@ -1244,7 +1244,7 @@ mod tests {
             .unwrap(),
         );
         let field_type = FieldType::new(FieldTypeCode::Timestamp);
-        let system_zone = SessionTimeZone::Named(chrono_tz::America::Los_Angeles);
+        let system_zone = SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap());
         let warnings = Warnings::default();
         let converted = materialize_stored_literal_with_system_zone(
             &stored,
@@ -1276,7 +1276,7 @@ mod tests {
             .unwrap(),
         );
         let field_type = FieldType::new(FieldTypeCode::Timestamp);
-        let system_zone = SessionTimeZone::Named(chrono_tz::America::Los_Angeles);
+        let system_zone = SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap());
         let warnings = Warnings::default();
         let error = materialize_stored_literal_with_system_zone(
             &stored,

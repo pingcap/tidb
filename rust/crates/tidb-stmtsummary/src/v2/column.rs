@@ -564,7 +564,7 @@ mod tests {
 
         fn time_location(&self) -> SessionTimeZone {
             // Go `time.LoadLocation("Asia/Shanghai")`.
-            SessionTimeZone::Named(chrono_tz::Tz::Asia__Shanghai)
+            SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("Asia/Shanghai").unwrap())
         }
     }
 

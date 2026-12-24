@@ -329,7 +329,7 @@ fn test_timer_update() {
     let record = update.apply(&tm).unwrap();
     assert!(record.spec.enable);
     assert_eq!(record.spec.time_zone, "UTC");
-    assert_eq!(record.location, Some(TimeZone::Named(chrono_tz::Tz::UTC)));
+    assert_eq!(record.location, Some(TimeZone::Named(tidb_go_zoneinfo::Location::UTC)));
     assert_eq!(record.spec.sched_policy_type, SchedPolicyType::interval());
     assert_eq!(record.spec.sched_policy_expr, "5h");
     assert_eq!(record.spec.watermark, now);

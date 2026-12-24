@@ -124,7 +124,7 @@ fn parse_decimal_param<'c>(
 ) -> Result<Datum, tidb_terror::TerrorError> {
     use tidb_datatype::{types_errors, DecimalParseError};
     let text = String::from_utf8_lossy(digits);
-    let (value, error) = tidb_datatype::Decimal::parse_mysql(&text);
+    let (value, error) = tidb_datatype::Decimal::parse_mysql(&*text);
     let Some(error) = error else {
         return Ok(Datum::Decimal(value));
     };

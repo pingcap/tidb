@@ -414,13 +414,14 @@ impl<'a> MppExecBuilder<'a> {
     /// Go `buildMPPSel`.
     fn build_mpp_sel(&mut self, sel: &tipb::Selection) -> Result<SelExec<'a>, String> {
         let ch_exec = self.build_mpp_executor(body(sel.child.as_deref(), "selection child")?)?;
-        let ctx = self.child_ctx(ch_exec.as_ref());
+        let field_types = ch_exec.get_field_types().to_vec();
         let conditions = sel
             .conditions
             .iter()
-            .map(|pb_expr| convert_expr_with_context(pb_expr, &ctx))
+            .map(|pb_expr| {
+                tidb_expr::distsql_builtin::pb_to_expr_in(pb_expr, &field_types, &self.sctx.zone)
+            })
             .collect::<Result<Vec<_>, _>>()?;
-        let field_types = ch_exec.get_field_types().to_vec();
         Ok(SelExec {
             base: self.base(vec![ch_exec], field_types),
             conditions,

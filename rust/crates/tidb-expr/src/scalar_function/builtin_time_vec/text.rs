@@ -13,6 +13,7 @@ use tidb_datatype::{
     types_errors, Datum, DurationParseError, EvalType, FieldTypeFlags, MySqlDuration, SessionTimeZone,
     Time, TimeType,
 };
+use tidb_goruntime::go_unicode::trim_space;
 use tidb_proto::tipb::ScalarFuncSig;
 
 pub(super) fn time(
@@ -27,7 +28,7 @@ pub(super) fn time(
     result.with_fixed_cells_mut(|output, bitmap| {
         for (row, output) in output.iter_mut().enumerate() {
             if let Some(text) = text.bytes(row) {
-                *output = time_text(&String::from_utf8_lossy(text), ctx)?
+                *output = time_text(text, ctx)?
                     .nanoseconds()
                     .to_ne_bytes();
             } else {
@@ -216,7 +217,6 @@ fn parse_operand(text: &[u8], ctx: &dyn Columns) -> Option<MySqlDuration> {
     if !add_sub::is_duration(text) {
         return None;
     }
-    let text = std::str::from_utf8(text).expect("duration pattern is ASCII");
     let fsp = i64::from(tidb_datatype::get_fsp(text));
     parse_text_duration(text, fsp, ctx)
 }
@@ -224,13 +224,12 @@ fn parse_operand(text: &[u8], ctx: &dyn Columns) -> Option<MySqlDuration> {
 /// The second operand of `builtin{Add,Sub}StringAndStringSig`, which needs no
 /// duration pattern.
 fn parse_string_operand(text: &[u8], ctx: &dyn Columns) -> Option<MySqlDuration> {
-    let text = String::from_utf8_lossy(text);
-    let fsp = i64::from(add_sub::get_fsp_4_time_add_sub(&text));
-    parse_text_duration(&text, fsp, ctx)
+    let fsp = i64::from(add_sub::get_fsp_4_time_add_sub(text));
+    parse_text_duration(text, fsp, ctx)
 }
 
 pub(super) fn parse_text_duration(
-    text: &str,
+    text: &[u8],
     fsp: i64,
     ctx: &dyn Columns,
 ) -> Option<MySqlDuration> {
@@ -241,8 +240,8 @@ pub(super) fn parse_text_duration(
     None
 }
 
-pub(super) fn read_duration_text(text: &str, fsp: i64, ctx: &dyn Columns) -> Option<MySqlDuration> {
-    match tidb_datatype::parse_duration(text.trim().as_bytes(), fsp) {
+pub(super) fn read_duration_text(text: &[u8], fsp: i64, ctx: &dyn Columns) -> Option<MySqlDuration> {
+    match tidb_datatype::parse_duration(trim_space(text), fsp) {
         Ok(parsed) if parsed.event().is_none() => {
             return Some(MySqlDuration::from_raw_parts(
                 parsed.nanoseconds(),
@@ -262,8 +261,8 @@ pub(super) fn read_duration_text(text: &str, fsp: i64, ctx: &dyn Columns) -> Opt
 }
 
 #[cold]
-pub(super) fn duration_parse_error(text: &str) -> tidb_terror::TerrorError {
-    types_errors::ERR_TRUNCATED_WRONG_VAL.generate(tidb_datatype::types_errors::truncated_wrong_value_text("time", &text))
+pub(super) fn duration_parse_error(text: &[u8]) -> tidb_terror::TerrorError {
+    types_errors::ERR_TRUNCATED_WRONG_VAL.generate(tidb_datatype::types_errors::truncated_wrong_value_text("time", std::string::String::from_utf8_lossy(text)))
 }
 
 pub(super) fn string_arithmetic(
@@ -324,8 +323,7 @@ fn shift_text(
     ctx: &dyn Columns,
 ) -> Result<bool, EvalError> {
     if add_sub::is_duration(left) {
-        let text = std::str::from_utf8(left).expect("duration pattern is ASCII");
-        let Some(duration) = parse_text_duration(text, 6, ctx) else {
+        let Some(duration) = parse_text_duration(left, 6, ctx) else {
             return Ok(false);
         };
         let nanos = shift_duration(duration.nanoseconds(), delta, subtract)?;
@@ -341,8 +339,7 @@ fn shift_text(
         duration.append_duration_format(pattern, output);
         return Ok(true);
     }
-    let text = String::from_utf8_lossy(left);
-    let Some(time) = parse_arithmetic_date(&text, zone, ctx) else {
+    let Some(time) = parse_arithmetic_date(left, zone, ctx) else {
         return Ok(false);
     };
     let delta = if subtract {
@@ -373,14 +370,14 @@ pub(super) fn append_datetime(time: Time, fsp: u8, output: &mut String) {
     }
 }
 
-fn parse_arithmetic_date(text: &str, zone: &SessionTimeZone, ctx: &dyn Columns) -> Option<Time> {
+fn parse_arithmetic_date(text: &[u8], zone: &SessionTimeZone, ctx: &dyn Columns) -> Option<Time> {
     let flags = ctx.type_flags();
     match tidb_datatype::parse_time_with_flags(text, TimeType::DateTime, 6, false, flags, zone) {
         Ok(parsed) => {
             if parsed.truncated {
                 ctx.append_go_warning(
                     &types_errors::ERR_TRUNCATED_WRONG_VAL,
-                    &tidb_datatype::types_errors::truncated_wrong_value_text("datetime", &text),
+                    &tidb_datatype::types_errors::truncated_wrong_value_text("datetime", String::from_utf8_lossy(text)),
                 );
             }
             Some(parsed.time)
@@ -396,7 +393,7 @@ fn parse_arithmetic_date(text: &str, zone: &SessionTimeZone, ctx: &dyn Columns) 
 /// Go `types.ParseTime`'s refusal of `text`.
 #[cold]
 pub(super) fn datetime_parse_error(
-    text: &str,
+    text: &[u8],
     fsp: i64,
     is_float: bool,
     flags: tidb_datatype::ConversionFlags,
@@ -436,7 +433,7 @@ pub(super) fn difference(
     let zone = ctx.time_zone();
     let read = |bytes: &[u8], kind| match kind {
         String => time_diff::convert_string_to_duration(
-            &std::string::String::from_utf8_lossy(bytes),
+            bytes,
             fsp,
             &zone,
             ctx,

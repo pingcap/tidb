@@ -228,7 +228,7 @@ pub use time_parse::{
     is_date_format, is_date_unit, is_microsecond_unit, parse_date_format, parse_datetime,
     parse_duration_value, parse_time, parse_time_from_decimal, parse_time_from_float64,
     parse_time_error_text, parse_time_from_int64, parse_time_from_num, parse_time_from_year,
-    parse_time_num_error_text, parse_time_with_flags,
+    numeric_dst_clock_text, parse_time_num_error_text, parse_time_with_flags,
     parse_year, time_from_days,
     timestamp_diff, ParsedInterval, ParsedTime,
 };

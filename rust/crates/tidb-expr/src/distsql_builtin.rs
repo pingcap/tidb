@@ -538,7 +538,7 @@ mod tests {
         use tidb_datatype::{SessionTimeZone, Time, TimeType};
         for (zone, hour) in [
             (SessionTimeZone::utc(), 3),
-            (SessionTimeZone::Named(chrono_tz::Asia::Shanghai), 11),
+            (SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("Asia/Shanghai").unwrap()), 11),
             (
                 SessionTimeZone::Fixed {
                     name: "".into(),

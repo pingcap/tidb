@@ -281,15 +281,38 @@ pub trait CastCompletion {
         column: &str,
         row_index: usize,
     ) -> MysqlError;
+    /// Completes the error a conversion returned beside a value that the
+    /// statement then keeps, with the error as a warning (IGNORE).
+    fn complete_ignored_error(
+        &self,
+        error: tidb_mysql::errors::SqlError,
+        source: &Datum,
+        field_type: &FieldType,
+        column: &str,
+        row_index: usize,
+    ) -> MysqlError {
+        self.complete_error(error, source, field_type, column, row_index)
+    }
+    /// The row index the caller's error handler names.
+    fn handled_row(&self, row_index: usize) -> usize {
+        row_index
+    }
     /// Whether warnings name the converted value rather than the source
     /// (`doDupRowUpdate` completes them after the cast).
     fn warns_with_converted_value(&self) -> bool {
         false
     }
     /// Whether `ErrTimestampInDSTTransition` reaches the caller
-    /// (`InsertValues.handleErr`'s TIMESTAMP arm).
+    /// (`InsertValues.handleErr`'s TIMESTAMP arm). `getRow` returns the bare
+    /// error where that arm refuses the row: see `returns_handled_error`.
     fn completes_dst_transition(&self) -> bool {
         false
+    }
+    /// Whether the caller's error is the completed one: `getRow` completes an
+    /// INSERT ... SELECT row's error only to decide what to do with it, and
+    /// then returns the bare one.
+    fn returns_handled_error(&self) -> bool {
+        true
     }
 }
 
@@ -442,9 +465,11 @@ fn cast_contextual_value(
             // `ConvertTo` failed outright: the producer's error is what the
             // statement caller completes, as for any other conversion error.
             let producer = conversion_failure(source, field).to_sql_error();
-            return Err(CastError::Column(
-                completion.complete_error(producer, source, field, column, row),
-            ));
+            return Err(CastError::Column(if force_ignore {
+                completion.complete_ignored_error(producer, source, field, column, row)
+            } else {
+                completion.complete_error(producer, source, field, column, row)
+            }));
         }
     };
     if let Datum::Time(time) = converted.value {
@@ -475,53 +500,52 @@ fn cast_contextual_value(
                 ])
                 .to_sql_error();
         }
-        if !flags.ignore_truncate_err() {
-            if flags.truncate_as_warning()
-                && raw.code == 8179
-                && completion.completes_dst_transition()
-                && field.code() == tidb_datatype::FieldTypeCode::Timestamp
-            {
-                // Go `HandleTruncate` does not absorb
-                // `ErrTimestampInDSTTransition`, so `InsertValues.handleErr`
-                // sees it: a TIMESTAMP column keeps the timestamp already
-                // adjusted past the gap and warns `ErrTruncateWrongInsertValue`
-                // (1292), the same diagnostic strict mode raises below.
-                let reported = dst_transition_error(source, column, row);
-                ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            reported.code,
-            reported.message.clone(),
-            reported.identity,
-        ));
-            } else if flags.truncate_as_warning() {
-                let reported = completion.complete_warning(
-                    raw,
-                    if completion.warns_with_converted_value() {
-                        &converted.value
-                    } else {
-                        source
-                    },
-                    field,
-                    column,
-                    row,
-                );
-                ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            reported.code,
-            reported.message.clone(),
-            reported.identity,
-        ));
-            } else if !force_ignore {
-                if raw.code == 8179
-                    && completion.completes_dst_transition()
-                    && field.code() == tidb_datatype::FieldTypeCode::Timestamp
-                {
-                    return Err(CastError::Column(dst_transition_error(source, column, row)));
+        let warn = |reported: MysqlError| {
+            ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
+                tidb_context::WarningLevel::Warning,
+                reported.code,
+                reported.message.clone(),
+                reported.identity,
+            ));
+        };
+        if raw.code == tidb_errno::errcode::ErrTimeStampInDSTTransition {
+            // Go `HandleTruncate` returns this one in every mode. Only
+            // `InsertValues.handleErr` keeps the timestamp, already adjusted
+            // past the gap, and reports `ErrTruncateWrongInsertValue`.
+            if !completion.completes_dst_transition() {
+                if force_ignore {
+                    return Ok(truncate_trailing_spaces(converted.value, field));
                 }
                 return Err(CastError::Column(
                     completion.complete_error(raw, source, field, column, row),
                 ));
+            } else {
+                let row = completion.handled_row(row);
+                let handled = dst_transition_error(source, column, row);
+                if flags.truncate_as_warning() {
+                    warn(handled);
+                } else if completion.returns_handled_error() {
+                    return Err(CastError::Column(handled));
+                } else {
+                    return Err(CastError::Column(MysqlError::from_sql_error(raw)));
+                }
             }
+        } else if !tidb_datatype::is_truncation_error_code(raw.code) {
+            // Go `HandleTruncate` returns any other error whatever the flags.
+            return Err(CastError::Column(if force_ignore {
+                completion.complete_ignored_error(raw, source, field, column, row)
+            } else {
+                completion.complete_error(raw, source, field, column, row)
+            }));
+        } else if flags.ignore_truncate_err() {
+        } else if flags.truncate_as_warning() {
+            let named =
+                if completion.warns_with_converted_value() { &converted.value } else { source };
+            warn(completion.complete_warning(raw, named, field, column, row));
+        } else if !force_ignore {
+            return Err(CastError::Column(
+                completion.complete_error(raw, source, field, column, row),
+            ));
         }
     }
     Ok(truncate_trailing_spaces(converted.value, field))
@@ -697,6 +721,19 @@ fn apply_zero_date(
                 completion.complete_warning(
                     wrong_value_for(&value),
                     &value,
+                    field_type,
+                    column,
+                    row_index,
+                )
+            } else if ctx.strict_sql_mode()
+                && was_invalid
+                && field_type.code() == tidb_datatype::FieldTypeCode::Timestamp
+                && !converted.is_zero()
+            {
+                // Go returns this one beside the zero value even under IGNORE.
+                completion.complete_ignored_error(
+                    wrong_value_for(source),
+                    source,
                     field_type,
                     column,
                     row_index,

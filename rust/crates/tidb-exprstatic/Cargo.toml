@@ -28,7 +28,7 @@ tidb-mysql = { path = "../tidb-mysql" }
 tidb-parser = { path = "../tidb-parser" }
 tidb-vardef = { path = "../tidb-vardef" }
 chrono = { workspace = true }
-chrono-tz = { workspace = true }
+tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }

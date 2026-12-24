@@ -1637,10 +1637,10 @@ where
 /// `tm.timezone() == tz`.
 #[test]
 fn test_eval_ttl_expire_time() {
-    let tz_shanghai = chrono_tz::Asia::Shanghai;
-    let tz_berlin = chrono_tz::Europe::Berlin;
+    let tz_shanghai = tidb_go_zoneinfo::Location::load("Asia/Shanghai").unwrap();
+    let tz_berlin = tidb_go_zoneinfo::Location::load("Europe/Berlin").unwrap();
 
-    let epoch = |zone: chrono_tz::Tz| zone.timestamp_millis_opt(0).single().unwrap();
+    let epoch = |zone: tidb_go_zoneinfo::Location| zone.timestamp_millis_opt(0).single().unwrap();
 
     let tm = eval_expire_time(&epoch(tz_shanghai), "1", TimeUnitType::Day).unwrap();
     assert_eq!(tm.timestamp(), -86400);
@@ -1673,7 +1673,7 @@ fn test_eval_ttl_expire_time() {
     // When local standard time was about to reach Sunday, 10 March 2024,
     // 02:00:00 clocks were turned forward 1 hour to Sunday, 10 March 2024,
     // 03:00:00 local daylight time instead.
-    let tz_los_angeles = chrono_tz::America::Los_Angeles;
+    let tz_los_angeles = tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap();
     let now = parse_in_location("2024-03-11 19:49:59", &tz_los_angeles);
     let tm = eval_expire_time(&now, "90", TimeUnitType::Minute).unwrap();
     assert_eq!(format_date_time(&tm), "2024-03-11 18:19:59");

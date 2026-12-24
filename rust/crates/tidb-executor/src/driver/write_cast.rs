@@ -356,10 +356,11 @@ pub enum CastShape {
     /// `completeInsertErr`: the column and the row are appended, and the code
     /// becomes 1366 / 1265 / 1406 / 1264 accordingly.
     InsertRow,
-    /// `InsertValues.getRow` for INSERT ... SELECT: the error `CastValue`
-    /// returns is completed as [`Self::InsertRow`] completes it, but the
-    /// warnings it appended stay raw (`constant -1 overflows bigint`), since
-    /// only `evalRow` re-completes them.
+    /// `InsertValues.getRow` for INSERT ... SELECT: the statement fails with
+    /// `CastValue`'s own error, and the warnings it appended stay raw too
+    /// (`constant -1 overflows bigint`), since only `evalRow` re-completes
+    /// them. Only an error that IGNORE turns into a warning is completed, one
+    /// row late, because the row is already counted.
     InsertSelectRow,
     /// `handleUpdateError`: `table.CastValue`'s own error, except for
     /// `ErrDataTooLong` and `ErrOverflow`, which keep the decorated form.
@@ -398,15 +399,6 @@ pub fn cast_value_shaped(
 }
 
 impl CastShape {
-    /// Every later decision is the one an INSERT's returned error takes.
-    fn error_shape(self) -> Self {
-        if self == Self::InsertSelectRow {
-            Self::InsertRow
-        } else {
-            self
-        }
-    }
-
     fn warning_shape(self) -> Self {
         match self {
             Self::OnDuplicateAssignment | Self::GeneratedOnDuplicate => Self::InsertRow,
@@ -428,7 +420,7 @@ impl CastCompletion for CastShape {
         column: &str,
         row_index: usize,
     ) -> MysqlError {
-        complete_typed_cast(error, source, field_type, column, row_index, self.error_shape())
+        complete_typed_cast(error, source, field_type, column, row_index, *self)
     }
 
     fn complete_warning(
@@ -442,6 +434,27 @@ impl CastCompletion for CastShape {
         complete_typed_cast(error, source, field_type, column, row_index, self.warning_shape())
     }
 
+    fn complete_ignored_error(
+        &self,
+        error: tidb_mysql::errors::SqlError,
+        source: &Datum,
+        field_type: &FieldType,
+        column: &str,
+        row_index: usize,
+    ) -> MysqlError {
+        let shape = if *self == Self::InsertSelectRow { Self::InsertRow } else { *self };
+        complete_typed_cast(error, source, field_type, column, self.handled_row(row_index), shape)
+    }
+
+    fn handled_row(&self, row_index: usize) -> usize {
+        // `getRow` passes `e.rowCount`, which counts the row already.
+        row_index + usize::from(*self == Self::InsertSelectRow)
+    }
+
+    fn returns_handled_error(&self) -> bool {
+        *self != Self::InsertSelectRow
+    }
+
     /// ODKU preserves raw errors but completes warnings using the converted
     /// value.
     fn warns_with_converted_value(&self) -> bool {
@@ -449,7 +462,7 @@ impl CastCompletion for CastShape {
     }
 
     fn completes_dst_transition(&self) -> bool {
-        self.error_shape() == Self::InsertRow
+        matches!(self, Self::InsertRow | Self::InsertSelectRow)
     }
 }
 
@@ -989,7 +1002,7 @@ use tidb_charset::Collation;
     #[test]
     fn timestamp_dst_gap_keeps_table_warning_and_strict_insert_diagnostic() {
         let field_type = FieldType::new(FieldTypeCode::Timestamp);
-        let zone = tidb_datatype::SessionTimeZone::Named(chrono_tz::America::Los_Angeles);
+        let zone = tidb_datatype::SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap());
         let input = Datum::new_string_datum("2018-03-11 02:00:16");
 
         let lenient = crate::StmtContext::for_dml(false, false, false).with_time_zone(zone.clone());

@@ -20,6 +20,7 @@
 //! cannot represent that domain, so metadata and ENUM/SET values use this
 //! dependency-leaf representation instead.
 
+use std::borrow::Cow;
 use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::fmt;
@@ -234,6 +235,15 @@ where
 {
     GoChars {
         remaining: input.as_go_bytes(),
+    }
+}
+
+/// Go's `string([]rune(bytes))`, borrowing memory when UTF-8 is already valid.
+#[must_use]
+pub fn go_utf8_text(bytes: &[u8]) -> Cow<'_, str> {
+    match simdutf8::basic::from_utf8(bytes) {
+        Ok(text) => Cow::Borrowed(text),
+        Err(_) => Cow::Owned(decode_go_utf8_lossy(bytes)),
     }
 }
 

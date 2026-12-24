@@ -18,7 +18,7 @@ tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-timeutil = { path = "../tidb-timeutil" }
 chrono.workspace = true
-chrono-tz.workspace = true
+tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }
 getrandom.workspace = true
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-log = { path = "../tidb-log" }

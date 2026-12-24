@@ -67,7 +67,13 @@ pub const fn is_digit_byte(b: u8) -> bool {
 pub fn trim_space(text: &[u8]) -> &[u8] {
     match std::str::from_utf8(text) {
         Ok(text) => text.trim().as_bytes(),
-        // An invalid sequence is no space; only the ASCII ones are cut here.
-        Err(_) => text.trim_ascii(),
+        // An invalid sequence is no space: the ends are cut up to one.
+        Err(error) => {
+            let head = std::str::from_utf8(&text[..error.valid_up_to()]).unwrap_or_default();
+            let tail = text.utf8_chunks().last().filter(|chunk| chunk.invalid().is_empty());
+            let tail = tail.map_or("", |chunk| chunk.valid());
+            let start = head.len() - head.trim_start().len();
+            &text[start..text.len() - (tail.len() - tail.trim_end().len())]
+        }
     }
 }

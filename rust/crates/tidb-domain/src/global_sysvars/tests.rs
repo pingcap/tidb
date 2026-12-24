@@ -703,7 +703,7 @@ mod session_vars {
         vars.set_system("time_zone", "UTC".to_owned()).unwrap();
         assert_eq!(
             vars.session_time_zone(),
-            tidb_datatype::SessionTimeZone::Named(chrono_tz::Tz::UTC)
+            tidb_datatype::SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC)
         );
         vars.restore_system(restore);
         assert_eq!(
@@ -720,7 +720,7 @@ mod session_vars {
         inherited.seed_from_globals(Arc::new(globals)).unwrap();
         assert_eq!(
             inherited.session_time_zone(),
-            tidb_datatype::SessionTimeZone::Named(chrono_tz::Tz::UTC)
+            tidb_datatype::SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC)
         );
     }
 

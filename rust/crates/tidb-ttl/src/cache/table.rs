@@ -1452,7 +1452,7 @@ fn truncate_to_second<Tz: chrono::TimeZone>(value: DateTime<Tz>) -> DateTime<Tz>
 /// offset at the NEW instant — which is the entire point of the "avoid time
 /// shift caused by DST" comment this function is built around. `chrono`
 /// reconstructs a `DateTime`'s zone from its `Offset`, so that property holds
-/// only for a `Tz` whose `Offset` carries the zone back: `chrono_tz::Tz` (Go's
+/// only for a `Tz` whose `Offset` carries the zone back: `tidb_go_zoneinfo::Location` (Go's
 /// `time.LoadLocation`), [`chrono::FixedOffset`] (Go's `time.FixedZone`),
 /// `Utc` and `Local` all do.
 ///

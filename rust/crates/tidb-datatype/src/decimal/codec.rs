@@ -270,6 +270,7 @@ fn decode_small_coefficient(
         digits: DecimalDigits::from_ascii(digits),
         scale: scale as u32,
         storage_scale: scale as u32,
+        hidden_digits: 0,
         declared_shape: None,
     })
 }
@@ -353,6 +354,7 @@ fn decode_coefficient(
         })),
         scale: fraction_digits as u32,
         storage_scale: fraction_digits as u32,
+        hidden_digits: 0,
         declared_shape: None,
     })
 }

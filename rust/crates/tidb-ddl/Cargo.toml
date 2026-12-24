@@ -132,7 +132,7 @@ tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-planner-init = { path = "../tidb-planner-init" }
 tidb-session = { path = "../tidb-session", features = ["failpoints", "testkit"] }
 tidb-planner = { path = "../tidb-planner", features = ["test-util"] }
-chrono-tz.workspace = true
+tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 # The tests build sessions and data checks over the executor, as the node does.
 tidb-executor = { path = "../tidb-executor", features = ["test-util"] }

@@ -30,7 +30,7 @@ path = "tests/all.rs"
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
-chrono-tz.workspace = true
+tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-model = { path = "../tidb-model" }
 tidb-resolve = { path = "../tidb-resolve" }

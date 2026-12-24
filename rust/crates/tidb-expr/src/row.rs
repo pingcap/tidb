@@ -96,7 +96,7 @@ use tidb_charset::Collation;
     #[test]
     fn invalid_temporal_comparison_returns_an_error_instead_of_panicking() {
         let time = Datum::new_time(
-            parse_datetime("2026-08-14 12:00:00", &chrono_tz::UTC, true, false)
+            parse_datetime("2026-08-14 12:00:00", &tidb_go_zoneinfo::Location::UTC, true, false)
                 .unwrap()
                 .time,
         );

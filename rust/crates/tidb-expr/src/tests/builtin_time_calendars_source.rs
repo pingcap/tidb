@@ -807,7 +807,7 @@ fn with_time_zone_clock_builtins_render_the_session_zone() {
         }
 
         fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
-            tidb_datatype::SessionTimeZone::Named(chrono_tz::Asia::Tokyo)
+            tidb_datatype::SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("Asia/Tokyo").unwrap())
         }
     }
 

@@ -39,7 +39,7 @@ use std::borrow::Cow;
 
 use tidb_datatype::Datum;
 use tidb_charset::Collation;
-use tidb_goruntime::decode_go_utf8_lossy;
+use tidb_goruntime::{decode_go_utf8_lossy, go_utf8_text};
 
 use crate::coerce::coerce_str_bytes;
 use crate::EvalError;
@@ -181,14 +181,6 @@ impl<'a> StrUnits<'a> {
             Self::Binary(_) => Datum::new_bytes_datum(bytes),
             Self::Text(_) => Datum::new_string_datum(bytes),
         }
-    }
-}
-
-/// Go's `string([]rune(bytes))`, borrowing memory when UTF-8 is already valid.
-pub(crate) fn go_utf8_text(bytes: &[u8]) -> Cow<'_, str> {
-    match simdutf8::basic::from_utf8(bytes) {
-        Ok(text) => Cow::Borrowed(text),
-        Err(_) => Cow::Owned(decode_go_utf8_lossy(bytes)),
     }
 }
 

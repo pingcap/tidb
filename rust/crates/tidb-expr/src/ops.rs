@@ -1152,14 +1152,13 @@ fn time_compare_ordering(
     ctx: &dyn tidb_exprctx::context::Columns,
 ) -> Result<Option<std::cmp::Ordering>, EvalError> {
     let text = match other {
-        Datum::String(value) => String::from_utf8_lossy(value.bytes()).into_owned(),
-        Datum::Bytes(value) => String::from_utf8_lossy(value).into_owned(),
+        Datum::String(_) | Datum::Bytes(_) => std::borrow::Cow::Borrowed(other.go_bytes()),
         // Go parses a numeric operand through its digits, so 20241231 is a
         // date and 20240615100000 a datetime.
-        Datum::Int(value) => value.to_string(),
-        Datum::UInt(value) => value.to_string(),
-        Datum::Decimal(value) => value.to_string(),
-        Datum::Real(value) => value.to_string(),
+        Datum::Int(value) => std::borrow::Cow::Owned(value.to_string().into_bytes()),
+        Datum::UInt(value) => std::borrow::Cow::Owned(value.to_string().into_bytes()),
+        Datum::Decimal(value) => std::borrow::Cow::Owned(value.to_string().into_bytes()),
+        Datum::Real(value) => std::borrow::Cow::Owned(value.to_string().into_bytes()),
         _ => {
             return Err(EvalError::Unsupported(
                 "comparing a time with this datum kind",
@@ -1178,7 +1177,7 @@ fn time_compare_ordering(
         Err(_) => {
             ctx.append_go_warning(
                 &tidb_datatype::types_errors::ERR_WRONG_VALUE,
-                &tidb_datatype::types_errors::wrong_value_text("datetime", &text),
+                &tidb_datatype::types_errors::wrong_value_text("datetime", String::from_utf8_lossy(&text)),
             );
             Ok(None)
         }
@@ -1942,7 +1941,7 @@ use tidb_charset::Collation;
             Ok("2.00".to_owned())
         );
         let date = Datum::Time(
-            tidb_datatype::str_to_datetime("2021-01-01", 0, &chrono_tz::Tz::UTC)
+            tidb_datatype::str_to_datetime("2021-01-01", 0, &tidb_go_zoneinfo::Location::UTC)
                 .expect("literal date")
                 .value,
         );

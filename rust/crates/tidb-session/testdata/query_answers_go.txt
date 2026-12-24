@@ -1018,3 +1018,852 @@ explain format='plan_tree' select * from (select a+1 as x, b from t order by (se
 insert into t values (1,1),(2,2)
 select * from (select * from t order by (select a from t)) t
 => ERR 1242 Subquery returns more than 1 row
+## a_clock_in_a_daylight_saving_gap
+set time_zone='Europe/Amsterdam'
+create table ts(id int primary key, a timestamp null, b int)
+insert into ts values (1,'2020-01-01 00:00:00',1),(2,'2020-01-02 00:00:00',2)
+set sql_mode=''
+update ts set a='2024-03-31 02:31:00'
+=> ERR 8179 Timestamp is not valid, since it is in Daylight Saving Time transition '2024-03-31 02:31:00' for time zone 'Europe/Amsterdam'
+update ts set a='2024-03-31 02:31:00' where id=1
+=> ERR 8179 Timestamp is not valid, since it is in Daylight Saving Time transition '2024-03-31 02:31:00' for time zone 'Europe/Amsterdam'
+update ignore ts set a='2024-03-31 02:31:00' where id=1
+=> ERR 8179 Timestamp is not valid, since it is in Daylight Saving Time transition '2024-03-31 02:31:00' for time zone 'Europe/Amsterdam'
+update ts set a='2024-03-31 02:31:00' where id+0=1
+=> ERR 8179 Timestamp is not valid, since it is in Daylight Saving Time transition '2024-03-31 02:31:00' for time zone 'Europe/Amsterdam'
+insert into ts values (1,null,1) on duplicate key update a='2024-03-31 02:31:00'
+=> ERR 8179 Timestamp is not valid, since it is in Daylight Saving Time transition '2024-03-31 02:31:00' for time zone 'Europe/Amsterdam'
+insert ignore into ts values (1,null,1) on duplicate key update a='2024-03-31 02:31:00'
+=> ERR 8179 Timestamp is not valid, since it is in Daylight Saving Time transition '2024-03-31 02:31:00' for time zone 'Europe/Amsterdam'
+select * from ts
+=> RS 1|2020-01-01 00:00:00|1;2|2020-01-02 00:00:00|2
+insert into ts values (3,'2024-03-31 02:31:00',3)
+show warnings
+=> RS Warning|1292|Incorrect timestamp value: '2024-03-31 02:31:00' for column 'a' at row 1
+select * from ts where id=3
+=> RS 3|2024-03-31 03:00:00|3
+set sql_mode=default
+update ts set a='2024-03-31 02:31:00' where id=1
+=> ERR 8179 Timestamp is not valid, since it is in Daylight Saving Time transition '2024-03-31 02:31:00' for time zone 'Europe/Amsterdam'
+insert into ts values (4,'2024-03-31 02:31:00',3)
+=> ERR 1292 Incorrect timestamp value: '2024-03-31 02:31:00' for column 'a' at row 1
+insert ignore into ts values (4,'2024-03-31 02:31:00',3)
+show warnings
+=> RS Warning|1292|Incorrect timestamp value: '2024-03-31 02:31:00' for column 'a' at row 1
+select * from ts
+=> RS 1|2020-01-01 00:00:00|1;2|2020-01-02 00:00:00|2;3|2024-03-31 03:00:00|3;4|2024-03-31 03:00:00|3
+set time_zone='America/New_York'
+create table n(id int primary key,t timestamp null,b bigint,d decimal(30,2),dt datetime)
+insert ignore into n(id,t) values(3,20230312023000)
+show warnings
+=> RS Warning|1292|Incorrect timestamp value: '20230312023000' for column 't' at row 1
+set sql_mode=''
+insert into n(id,t) values(12,20230312023000)
+show warnings
+=> RS 
+insert into n(id,b,d,dt) values(20,20230312023000,20230312023000.5,'2023-03-12 02:30:00')
+insert into n(id,t) select 21,b from n where id=20
+show warnings
+=> RS 
+insert into n(id,t) select 22,d from n where id=20
+show warnings
+=> RS Warning|1292|Incorrect timestamp value: '20230312023000.50'
+insert into n(id,t) select 23,dt from n where id=20
+show warnings
+=> RS Warning|8179|Timestamp is not valid, since it is in Daylight Saving Time transition '{2023 3 12 2 30 0 0}' for time zone 'America/New_York'
+select id,t from n
+=> RS 12|0000-00-00 00:00:00;20|NULL;21|0000-00-00 00:00:00;22|0000-00-00 00:00:00;23|2023-03-12 03:00:00;3|0000-00-00 00:00:00
+insert into n(id) values(12) on duplicate key update t=20230312023000
+show warnings
+=> RS 
+update n set t=20230312023000 where id+0=3
+show warnings
+=> RS 
+update n set t=20230312023000 where id=3
+=> ERR 8179 Timestamp is not valid, since it is in Daylight Saving Time transition '{2023 3 12 2 30 0 0}' for time zone 'America/New_York'
+show warnings
+=> RS Error|8179|Timestamp is not valid, since it is in Daylight Saving Time transition '{2023 3 12 2 30 0 0}' for time zone 'America/New_York'
+update n set t=b where id=20
+=> ERR 8179 Timestamp is not valid, since it is in Daylight Saving Time transition '{2023 3 12 2 30 0 0}' for time zone 'America/New_York'
+update n set t=d where id=20
+update n set t=dt where id=20
+update ignore n set t=dt where id=20
+select id,t from n
+=> RS 12|0000-00-00 00:00:00;20|2023-03-12 03:00:00;21|0000-00-00 00:00:00;22|0000-00-00 00:00:00;23|2023-03-12 03:00:00;3|0000-00-00 00:00:00
+set sql_mode='STRICT_TRANS_TABLES'
+insert into n(id,t) values(13,20230312023000)
+show warnings
+=> RS 
+insert into n(id,t) select 24,b from n where id=20
+update n set t=20230312023000 where id+0=12
+insert into n(id) values(12) on duplicate key update t=20230312023000
+select id,t from n
+=> RS 12|0000-00-00 00:00:00;13|0000-00-00 00:00:00;20|2023-03-12 03:00:00;21|0000-00-00 00:00:00;22|0000-00-00 00:00:00;23|2023-03-12 03:00:00;24|0000-00-00 00:00:00;3|0000-00-00 00:00:00
+set sql_mode=default
+insert into n(id) values(12) on duplicate key update t=20230312023000
+=> ERR 1292 Incorrect timestamp value: '20230312023000'
+insert into n(id,t) values(14,20230312023000)
+=> ERR 1292 Incorrect timestamp value: '20230312023000' for column 't' at row 1
+insert into n(id,t) select 25,b from n where id=20
+=> ERR 1292 Incorrect timestamp value: '20230312023000'
+insert ignore into n(id,t) select 25,b from n where id=20
+update n set t=20230312023000 where id=12
+=> ERR 8179 Timestamp is not valid, since it is in Daylight Saving Time transition '{2023 3 12 2 30 0 0}' for time zone 'America/New_York'
+select id,t from n
+=> RS 12|0000-00-00 00:00:00;13|0000-00-00 00:00:00;20|2023-03-12 03:00:00;21|0000-00-00 00:00:00;22|0000-00-00 00:00:00;23|2023-03-12 03:00:00;24|0000-00-00 00:00:00;25|0000-00-00 00:00:00;3|0000-00-00 00:00:00
+## a_gap_after_the_last_timestamp
+set time_zone='America/New_York'
+create table w(id int primary key, t timestamp null, k int, key(t))
+create table z(id int primary key, a datetime, f datetime(1))
+insert into z values (1,'2050-03-13 02:30:00','2038-01-18 22:14:07.5')
+insert into w values (5,cast('2050-03-13 02:30:00' as datetime),1)
+=> ERR 1292 Incorrect timestamp value: '2050-03-13 02:30:00' for column 't' at row 1
+insert into w select id,a,1 from z
+=> ERR 1292 Incorrect timestamp value: '2050-03-13 02:30:00'
+insert into w(id) values (20)
+update w set t=cast('2050-03-13 02:30:00' as datetime) where id=20
+=> ERR 1292 Incorrect time value: '{2050 3 13 2 30 0 0}'
+update w set t=cast('2050-03-13 02:30:00' as datetime) where id+0=20
+=> ERR 1292 Incorrect timestamp value: '2050-03-13 02:30:00'
+insert ignore into w values (5,cast('2050-03-13 02:30:00' as datetime),1)
+show warnings
+=> RS Warning|1292|Incorrect timestamp value: '2050-03-13 02:30:00' for column 't' at row 1
+insert ignore into w select 6,a,1 from z
+show warnings
+=> RS Warning|1292|Incorrect timestamp value: '2050-03-13 02:30:00' for column 't' at row 2
+update ignore w set t=cast('2050-03-13 02:30:00' as datetime) where id=20
+show warnings
+=> RS Warning|1292|Incorrect time value: '{2050 3 13 2 30 0 0}'
+select * from w
+=> RS 20|NULL|NULL;5|0000-00-00 00:00:00|1;6|0000-00-00 00:00:00|1
+update w set t=cast('2038-01-18 22:14:07.5' as datetime(1)) where id=20
+select * from w where id=20
+=> RS 20|2038-01-18 22:14:08|NULL
+insert into w values (7,cast('2038-01-18 22:14:07.5' as datetime(1)),1)
+insert into w select 8,f,1 from z
+update w set t=(select f from z) where id=20
+select * from w
+=> RS 20|2038-01-18 22:14:08|NULL;5|0000-00-00 00:00:00|1;6|0000-00-00 00:00:00|1;7|2038-01-18 22:14:08|1;8|2038-01-18 22:14:08|1
+create table e(id int primary key,ts timestamp)
+insert into e values (1,'2023-03-10 02:30:00')
+select timestampadd(year,24,ts) from e
+=> RS NULL
+show warnings
+=> RS Warning|1292|Incorrect time value: '{2047 3 10 2 30 0 0}'
+select timestampadd(year,2,ts) from e
+=> RS 2025-03-10 02:30:00
+select date_add(ts, interval 24 year) from e
+=> RS 2047-03-10 02:30:00
+select timestampadd(day,2,ts) from e
+=> ERR 8179 Timestamp is not valid, since it is in Daylight Saving Time transition '{2023 3 12 2 30 0 0}' for time zone 'America/New_York'
+## a_timestamp_out_of_its_range
+set time_zone='+00:00'
+set sql_mode=''
+create table e(id int primary key,k timestamp null)
+insert into e(id) values(1)
+update e set k='1960-01-01' where id=1
+show warnings
+=> RS Warning|1292|Incorrect time value: '{1960 1 1 0 0 0 0}'
+select k from e
+=> RS NULL
+update e set k='2039-01-01' where id=1
+show warnings
+=> RS Warning|1292|Incorrect time value: '{2039 1 1 0 0 0 0}'
+select k from e
+=> RS NULL
+update e set k=19600101 where id=1
+show warnings
+=> RS Warning|1292|Incorrect time value: '{1960 1 1 0 0 0 0}'
+select k from e
+=> RS NULL
+update e set k='2020-02-30' where id=1
+show warnings
+=> RS Warning|1292|Incorrect time value: '{2020 2 30 0 0 0 0}'
+select k from e
+=> RS NULL
+update e set k='1960-01-01' where id+0=1
+show warnings
+=> RS Warning|1292|Incorrect timestamp value: '1960-01-01'
+select k from e
+=> RS 0000-00-00 00:00:00
+update e set k=19600101 where id+0=1
+select k from e
+=> RS 0000-00-00 00:00:00
+update e set k='2024-13-31 02:31:00' where id=1
+show warnings
+=> RS Warning|1292|Incorrect time value: '{2024 13 31 2 31 0 0}'
+select k from e
+=> RS NULL
+update e set k='2024-13-31 02:31:00' where id+0=1
+show warnings
+=> RS Warning|1292|Incorrect timestamp value: '2024-13-31 02:31:00'
+select k from e
+=> RS 0000-00-00 00:00:00
+insert into e values (2,'2024-13-31 02:31:00')
+show warnings
+=> RS Warning|1292|Incorrect timestamp value: '2024-13-31 02:31:00' for column 'k' at row 1
+set sql_mode=default
+update e set k='1960-01-01' where id=1
+=> ERR 1292 Incorrect time value: '{1960 1 1 0 0 0 0}'
+update e set k='1960-01-01' where id+0=1
+=> ERR 1292 Incorrect timestamp value: '1960-01-01'
+update ignore e set k='1960-01-01' where id=1
+show warnings
+=> RS Warning|1292|Incorrect time value: '{1960 1 1 0 0 0 0}'
+select k from e
+=> RS 0000-00-00 00:00:00;NULL
+update ignore e set k='2039-01-01' where id+0=1
+show warnings
+=> RS Warning|1292|Incorrect timestamp value: '2039-01-01'
+select k from e
+=> RS 0000-00-00 00:00:00;0000-00-00 00:00:00
+insert into e(id) values (1) on duplicate key update k='1960-01-01'
+=> ERR 1292 Incorrect timestamp value: '1960-01-01'
+insert into e(id,k) values (4,1.5e0)
+=> ERR 1105 cannot convert datum from double to type timestamp
+insert ignore into e(id,k) values (4,1.5e0)
+show warnings
+=> RS Warning|1105|cannot convert datum from double to type timestamp
+select * from e
+=> RS 1|0000-00-00 00:00:00;2|0000-00-00 00:00:00;4|NULL
+## time_values_compare_with_their_fraction
+create table t(id int primary key, a time(6), b time(6), c time)
+insert into t values (1,'12:00:00.7','12:00:00.5','12:00:00'),(2,'12:00:00.5','12:00:00.7','12:00:01'),(3,null,'12:00:00.7',null),(4,'00:00:00.5','-00:00:00.5','00:00:00')
+select id,greatest(a,b),least(a,b),greatest(a,c),least(c,b,a) from t
+=> RS 1|12:00:00.700000|12:00:00.500000|12:00:00.700000|12:00:00.000000;2|12:00:00.700000|12:00:00.500000|12:00:01.000000|12:00:00.500000;3|NULL|NULL|NULL|NULL;4|00:00:00.500000|-00:00:00.500000|00:00:00.500000|-00:00:00.500000
+select id from t where greatest(a,b)=a
+=> RS 1;4
+select id from t where a>b
+=> RS 1;4
+select id,interval(a,b,c),a<=>b,nullif(a,b) from t
+=> RS 1|2|0|12:00:00.700000;2|0|0|12:00:00.500000;3|-1|0|NULL;4|2|0|00:00:00.500000
+select greatest(cast('12:00:00.7' as time(6)),cast('12:00:00.5' as time(6)))
+=> RS 12:00:00.700000
+set tidb_enable_vectorized_expression=0
+select id,greatest(a,b),least(a,b),greatest(a,c),least(c,b,a) from t
+=> RS 1|12:00:00.700000|12:00:00.500000|12:00:00.700000|12:00:00.000000;2|12:00:00.700000|12:00:00.500000|12:00:01.000000|12:00:00.500000;3|NULL|NULL|NULL|NULL;4|00:00:00.500000|-00:00:00.500000|00:00:00.500000|-00:00:00.500000
+## convert_tz_of_the_last_days
+create table t(id int primary key,d datetime)
+insert into t values (1,'9999-12-31'),(2,'9999-12-31 10:00:00'),(3,'9999-12-30 23:59:59'),(4,'2150-07-01 12:00:00'),(5,'2150-03-08 02:30:00'),(6,'2150-11-01 01:30:00')
+select id,convert_tz(d,'UTC','Asia/Shanghai') from t
+=> RS 1|9999-12-31 08:00:00.000000;2|9999-12-31 18:00:00.000000;3|9999-12-31 07:59:59.000000;4|2150-07-01 20:00:00.000000;5|2150-03-08 10:30:00.000000;6|2150-11-01 09:30:00.000000
+select id,convert_tz(d,'Asia/Shanghai','UTC') from t
+=> RS 1|9999-12-30 16:00:00.000000;2|9999-12-31 02:00:00.000000;3|9999-12-30 15:59:59.000000;4|2150-07-01 04:00:00.000000;5|2150-03-07 18:30:00.000000;6|2150-10-31 17:30:00.000000
+select id,convert_tz(d,'UTC','UTC') from t
+=> RS 1|9999-12-31 00:00:00.000000;2|9999-12-31 10:00:00.000000;3|9999-12-30 23:59:59.000000;4|2150-07-01 12:00:00.000000;5|2150-03-08 02:30:00.000000;6|2150-11-01 01:30:00.000000
+select id,convert_tz(d,'America/New_York','UTC') from t
+=> RS 1|9999-12-31 05:00:00.000000;2|9999-12-31 15:00:00.000000;3|9999-12-31 04:59:59.000000;4|2150-07-01 16:00:00.000000;5|2150-03-08 07:00:00.000000;6|2150-11-01 05:30:00.000000
+select id,convert_tz(d,'UTC','America/New_York') from t
+=> RS 1|9999-12-30 19:00:00.000000;2|9999-12-31 05:00:00.000000;3|9999-12-30 18:59:59.000000;4|2150-07-01 08:00:00.000000;5|2150-03-07 21:30:00.000000;6|2150-10-31 21:30:00.000000
+select id,convert_tz(d,'+08:00','America/New_York') from t
+=> RS 1|9999-12-30 11:00:00.000000;2|9999-12-30 21:00:00.000000;3|9999-12-30 10:59:59.000000;4|2150-07-01 00:00:00.000000;5|2150-03-07 13:30:00.000000;6|2150-10-31 13:30:00.000000
+select id from t where convert_tz(d,'Asia/Shanghai','UTC')>'2020-01-01'
+=> RS 1;2;3;4;5;6
+select convert_tz('9999-12-31 23:59:59','UTC','UTC'),convert_tz('9999-12-31 00:00:00','UTC','America/New_York')
+=> RS 9999-12-31 23:59:59|9999-12-30 19:00:00
+select convert_tz('9999-12-31 23:59:59','UTC','Asia/Tokyo'),convert_tz('9999-12-31 23:59:59','+00:00','+08:00')
+=> RS 10000-01-01 08:59:59|10000-01-01 07:59:59
+select convert_tz('0001-01-01 00:00:00','UTC','Asia/Tokyo'),convert_tz('1800-01-01 00:00:00','UTC','Asia/Tokyo'),convert_tz('0000-01-01 00:00:00','UTC','Asia/Tokyo')
+=> RS 0001-01-01 09:18:59|1800-01-01 09:18:59|0000-01-01 09:18:59
+set time_zone='America/New_York'
+select unix_timestamp('2150-07-01 12:00:00'),unix_timestamp('2150-03-08 02:30:00'),unix_timestamp('2150-11-01 01:30:00'),from_unixtime(5695988400)
+=> RS 5695977600|5686009200|5706567000|2150-07-01 15:00:00
+select convert_tz('2024-01-01 00:00:00','utc','Asia/Tokyo') is null,convert_tz('2024-01-01 00:00:00','Not/AZone','Asia/Tokyo')
+=> RS 0|NULL
+## str_to_date_with_trailing_blanks
+select str_to_date('5 ','%T'),str_to_date('10:11 ','%T'),str_to_date('5:06 ','%r'),str_to_date('2020-01-01 10:11 ','%Y-%m-%d %T')
+=> RS 05:00:00|10:11:00|05:06:00|2020-01-01 10:11:00
+select str_to_date('11 ','%r'),str_to_date('11:12 ','%T'),str_to_date('11:12:13 ','%T'),str_to_date('11: ','%T'),str_to_date('11 :12','%T'),str_to_date('11','%T')
+=> RS 11:00:00|11:12:00|11:12:13|11:00:00|11:12:00|11:00:00
+show warnings
+=> RS 
+create table t(a varchar(30),f varchar(30))
+insert into t values ('5 ','%T'),('10:11 ','%T'),('5:06 ','%r'),('5:06 PM','%r'),('5:06 x','%r')
+select str_to_date(a,f) from t
+=> RS NULL;NULL;NULL;NULL;NULL
+## timediff_of_a_zero_timestamp
+set sql_mode=''
+create table t(id int primary key,a timestamp null,b timestamp null,d int)
+insert into t values (1,'2020-01-01 00:00:00','0000-00-00 00:00:00',0),(2,'0000-00-00 00:00:00','0000-00-00 00:00:00',0),(3,'0000-00-00 00:00:00','2020-01-01 00:00:00',0)
+select id,timediff(a,b) from t
+=> RS 1|838:59:59;2|00:00:00;3|-838:59:59
+select id from t where timediff(a,b)='00:00:00'
+=> RS 2
+update t set d=timediff(a,b)
+select * from t
+=> RS 1|2020-01-01 00:00:00|0000-00-00 00:00:00|8385959;2|0000-00-00 00:00:00|0000-00-00 00:00:00|0;3|0000-00-00 00:00:00|2020-01-01 00:00:00|-8385959
+## a_product_keeps_its_digits
+create table t(x decimal(40,20),y decimal(40,20))
+insert into t values (1234.12345678901234567891,98765.43210987654321098765)
+select x*y*1000,x*y,x*y=round(x*y,30),x*y*y,x/y*1000,x*y+1 from t
+=> RS 121888736486.701356501882244324429879443911|121888736.486701356501882244324429879444|0|12038393728435.934751408137272467634656579858|12.495499998583006250017802|121888737.486701356501882244324429879444
+select * from t where x*y=round(x*y,30)
+=> RS 
+select 1234.12345678901234567891*98765.43210987654321098765*1000,1234.12345678901234567891*98765.43210987654321098765
+=> RS 121888736486.701356501882244324429879443911|121888736.486701356501882244324429879444
+select sum(x*y),sum(x*y)*1000,avg(x*y) from t
+=> RS 121888736.486701356501882244324429879444|121888736486.701356501882244324429879444000|121888736.486701356501882244324429879444
+create table r(a decimal(65,30))
+insert into r select x*y*1000 from t
+select * from r
+=> RS 121888736486.701356501882244324429879443911
+## date_joined_with_year
+create table t(id int primary key,y year,da date)
+insert into t values (1,2024,'2024-01-01')
+select id from t where da=y and y=20240102
+=> RS 
+select id from t where da=y and y=99999
+=> RS 
+select id from t where da=y and y=16384
+=> RS 
+select id from t where da=y and y=2024
+=> RS 
+select id from t where da=y
+=> RS 
+## bytes_that_are_not_utf8_as_values
+create table src(a int primary key, b varbinary(40))
+insert into src values (1,'12x'),(2,x'3132ff'),(3,x'ff3132'),(4,x'323032342d30312d30312031323a33343a3536ff'),(5,x'323032342d30312d3031ff'),(6,x'31322e35ff')
+create table d(a int primary key,i int,t tinyint,y year,f double,g float,dt datetime,ts timestamp null,da date,tm time,dc decimal(10,2),c varchar(40),bt bit(8),u bigint unsigned)
+insert ignore into d(a,i) select a,b from src
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: '12.5�';Warning|1292|Truncated incorrect DOUBLE value: '12x';Warning|1292|Truncated incorrect DOUBLE value: '12�';Warning|1292|Truncated incorrect DOUBLE value: '2024-01-01 12:34:56�';Warning|1292|Truncated incorrect DOUBLE value: '2024-01-01�';Warning|1292|Truncated incorrect DOUBLE value: '�12'
+insert ignore into d(a,t) select a+10,b from src
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: '12.5�';Warning|1292|Truncated incorrect DOUBLE value: '12x';Warning|1292|Truncated incorrect DOUBLE value: '12�';Warning|1292|Truncated incorrect DOUBLE value: '2024-01-01 12:34:56�';Warning|1292|Truncated incorrect DOUBLE value: '2024-01-01�';Warning|1292|Truncated incorrect DOUBLE value: '�12';Warning|1690|constant 2024 overflows tinyint;Warning|1690|constant 2024 overflows tinyint
+insert ignore into d(a,y) select a+20,b from src
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: '12.5�';Warning|1292|Truncated incorrect DOUBLE value: '12x';Warning|1292|Truncated incorrect DOUBLE value: '12�';Warning|1292|Truncated incorrect DOUBLE value: '2024-01-01 12:34:56�';Warning|1292|Truncated incorrect DOUBLE value: '2024-01-01�';Warning|1292|Truncated incorrect DOUBLE value: '�12'
+insert ignore into d(a,f) select a+30,b from src
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: '12.5�';Warning|1292|Truncated incorrect DOUBLE value: '12x';Warning|1292|Truncated incorrect DOUBLE value: '12�';Warning|1292|Truncated incorrect DOUBLE value: '2024-01-01 12:34:56�';Warning|1292|Truncated incorrect DOUBLE value: '2024-01-01�';Warning|1292|Truncated incorrect DOUBLE value: '�12'
+insert ignore into d(a,g) select a+40,b from src
+insert ignore into d(a,dt) select a+50,b from src
+show warnings
+=> RS Warning|1292|Incorrect datetime value: '12.5�';Warning|1292|Incorrect datetime value: '12x';Warning|1292|Incorrect datetime value: '12�';Warning|1292|Incorrect datetime value: '2024-01-01 12:34:56�';Warning|1292|Incorrect datetime value: '2024-01-01�';Warning|1292|Incorrect datetime value: '�12';Warning|1292|Truncated incorrect datetime value: '12.5�'
+insert ignore into d(a,ts) select a+60,b from src
+insert ignore into d(a,da) select a+70,b from src
+insert ignore into d(a,tm) select a+80,b from src
+show warnings
+=> RS Warning|1292|Truncated incorrect time value: '12.5�';Warning|1292|Truncated incorrect time value: '12x';Warning|1292|Truncated incorrect time value: '12�';Warning|1292|Truncated incorrect time value: '2024-01-01 12:34:56�';Warning|1292|Truncated incorrect time value: '2024-01-01�';Warning|1292|Truncated incorrect time value: '�12'
+insert ignore into d(a,dc) select a+90,b from src
+insert ignore into d(a,u) select a+100,b from src
+select a,i,t,y,f,g,dt,ts,da,tm,dc,u from d
+=> RS 101|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|12;102|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|12;103|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|0;104|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|2024;105|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|2024;106|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|13;11|NULL|12|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL;12|NULL|12|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL;13|NULL|0|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL;14|NULL|127|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL;15|NULL|127|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL;16|NULL|13|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL;1|12|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL;21|NULL|NULL|2012|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL;22|NULL|NULL|2012|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL;23|NULL|NULL|0|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL;24|NULL|NULL|2024|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL;25|NULL|NULL|2024|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL;26|NULL|NULL|2013|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL;2|12|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL;31|NULL|NULL|NULL|12|NULL|NULL|NULL|NULL|NULL|NULL|NULL;32|NULL|NULL|NULL|12|NULL|NULL|NULL|NULL|NULL|NULL|NULL;33|NULL|NULL|NULL|0|NULL|NULL|NULL|NULL|NULL|NULL|NULL;34|NULL|NULL|NULL|2024|NULL|NULL|NULL|NULL|NULL|NULL|NULL;35|NULL|NULL|NULL|2024|NULL|NULL|NULL|NULL|NULL|NULL|NULL;36|NULL|NULL|NULL|12.5|NULL|NULL|NULL|NULL|NULL|NULL|NULL;3|0|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL;41|NULL|NULL|NULL|NULL|12|NULL|NULL|NULL|NULL|NULL|NULL;42|NULL|NULL|NULL|NULL|12|NULL|NULL|NULL|NULL|NULL|NULL;43|NULL|NULL|NULL|NULL|0|NULL|NULL|NULL|NULL|NULL|NULL;44|NULL|NULL|NULL|NULL|2024|NULL|NULL|NULL|NULL|NULL|NULL;45|NULL|NULL|NULL|NULL|2024|NULL|NULL|NULL|NULL|NULL|NULL;46|NULL|NULL|NULL|NULL|12.5|NULL|NULL|NULL|NULL|NULL|NULL;4|2024|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL;51|NULL|NULL|NULL|NULL|NULL|0000-00-00 00:00:00|NULL|NULL|NULL|NULL|NULL;52|NULL|NULL|NULL|NULL|NULL|0000-00-00 00:00:00|NULL|NULL|NULL|NULL|NULL;53|NULL|NULL|NULL|NULL|NULL|0000-00-00 00:00:00|NULL|NULL|NULL|NULL|NULL;54|NULL|NULL|NULL|NULL|NULL|0000-00-00 00:00:00|NULL|NULL|NULL|NULL|NULL;55|NULL|NULL|NULL|NULL|NULL|0000-00-00 00:00:00|NULL|NULL|NULL|NULL|NULL;56|NULL|NULL|NULL|NULL|NULL|0000-00-00 00:00:00|NULL|NULL|NULL|NULL|NULL;5|2024|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL;61|NULL|NULL|NULL|NULL|NULL|NULL|0000-00-00 00:00:00|NULL|NULL|NULL|NULL;62|NULL|NULL|NULL|NULL|NULL|NULL|0000-00-00 00:00:00|NULL|NULL|NULL|NULL;63|NULL|NULL|NULL|NULL|NULL|NULL|0000-00-00 00:00:00|NULL|NULL|NULL|NULL;64|NULL|NULL|NULL|NULL|NULL|NULL|0000-00-00 00:00:00|NULL|NULL|NULL|NULL;65|NULL|NULL|NULL|NULL|NULL|NULL|0000-00-00 00:00:00|NULL|NULL|NULL|NULL;66|NULL|NULL|NULL|NULL|NULL|NULL|0000-00-00 00:00:00|NULL|NULL|NULL|NULL;6|13|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL;71|NULL|NULL|NULL|NULL|NULL|NULL|NULL|0000-00-00|NULL|NULL|NULL;72|NULL|NULL|NULL|NULL|NULL|NULL|NULL|0000-00-00|NULL|NULL|NULL;73|NULL|NULL|NULL|NULL|NULL|NULL|NULL|0000-00-00|NULL|NULL|NULL;74|NULL|NULL|NULL|NULL|NULL|NULL|NULL|0000-00-00|NULL|NULL|NULL;75|NULL|NULL|NULL|NULL|NULL|NULL|NULL|0000-00-00|NULL|NULL|NULL;76|NULL|NULL|NULL|NULL|NULL|NULL|NULL|0000-00-00|NULL|NULL|NULL;81|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|00:00:12|NULL|NULL;82|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|00:00:12|NULL|NULL;83|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|00:00:00|NULL|NULL;84|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|00:00:00|NULL|NULL;85|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|00:20:24|NULL|NULL;86|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|00:00:13|NULL|NULL;91|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|12.00|NULL;92|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|12.00|NULL;93|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|0.00|NULL;94|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|2024.00|NULL;95|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|2024.00|NULL;96|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|12.50|NULL
+insert into d(a,i) select 200,b from src where a=2
+=> ERR 1292 Truncated incorrect DOUBLE value: '12�'
+insert into d(a,f) select 200,b from src where a=2
+=> ERR 1292 Truncated incorrect DOUBLE value: '12�'
+insert into d(a,dt) select 200,b from src where a=4
+=> ERR 1292 Incorrect datetime value: '2024-01-01 12:34:56�'
+insert into d(a,tm) select 200,b from src where a=2
+=> ERR 1292 Truncated incorrect time value: '12�'
+insert into d(a,y) select 200,b from src where a=2
+=> ERR 1292 Truncated incorrect DOUBLE value: '12�'
+set sql_mode=''
+insert into d(a,i) select a+200,b from src
+insert into d(a,t) select a+210,b from src
+insert into d(a,y) select a+220,b from src
+insert into d(a,f) select a+230,b from src
+insert into d(a,dt) select a+240,b from src
+insert into d(a,tm) select a+250,b from src
+show warnings
+=> RS Warning|1292|Truncated incorrect time value: '12.5�';Warning|1292|Truncated incorrect time value: '12x';Warning|1292|Truncated incorrect time value: '12�';Warning|1292|Truncated incorrect time value: '2024-01-01 12:34:56�';Warning|1292|Truncated incorrect time value: '2024-01-01�';Warning|1292|Truncated incorrect time value: '�12'
+select a,i,t,y,f,dt,tm from d where a>200
+=> RS 201|12|NULL|NULL|NULL|NULL|NULL;202|12|NULL|NULL|NULL|NULL|NULL;203|0|NULL|NULL|NULL|NULL|NULL;204|2024|NULL|NULL|NULL|NULL|NULL;205|2024|NULL|NULL|NULL|NULL|NULL;206|13|NULL|NULL|NULL|NULL|NULL;211|NULL|12|NULL|NULL|NULL|NULL;212|NULL|12|NULL|NULL|NULL|NULL;213|NULL|0|NULL|NULL|NULL|NULL;214|NULL|127|NULL|NULL|NULL|NULL;215|NULL|127|NULL|NULL|NULL|NULL;216|NULL|13|NULL|NULL|NULL|NULL;221|NULL|NULL|2012|NULL|NULL|NULL;222|NULL|NULL|2012|NULL|NULL|NULL;223|NULL|NULL|0|NULL|NULL|NULL;224|NULL|NULL|2024|NULL|NULL|NULL;225|NULL|NULL|2024|NULL|NULL|NULL;226|NULL|NULL|2013|NULL|NULL|NULL;231|NULL|NULL|NULL|12|NULL|NULL;232|NULL|NULL|NULL|12|NULL|NULL;233|NULL|NULL|NULL|0|NULL|NULL;234|NULL|NULL|NULL|2024|NULL|NULL;235|NULL|NULL|NULL|2024|NULL|NULL;236|NULL|NULL|NULL|12.5|NULL|NULL;241|NULL|NULL|NULL|NULL|0000-00-00 00:00:00|NULL;242|NULL|NULL|NULL|NULL|0000-00-00 00:00:00|NULL;243|NULL|NULL|NULL|NULL|0000-00-00 00:00:00|NULL;244|NULL|NULL|NULL|NULL|0000-00-00 00:00:00|NULL;245|NULL|NULL|NULL|NULL|0000-00-00 00:00:00|NULL;246|NULL|NULL|NULL|NULL|0000-00-00 00:00:00|NULL;251|NULL|NULL|NULL|NULL|NULL|00:00:12;252|NULL|NULL|NULL|NULL|NULL|00:00:12;253|NULL|NULL|NULL|NULL|NULL|00:00:00;254|NULL|NULL|NULL|NULL|NULL|00:00:00;255|NULL|NULL|NULL|NULL|NULL|00:20:24;256|NULL|NULL|NULL|NULL|NULL|00:00:13
+update d set i=(select b from src where a=2) where a=1
+update d set tm=(select b from src where a=2) where a=1
+update d set dt=(select b from src where a=4) where a=1
+update d,src set d.i=src.b where d.a=src.a
+select a,i,dt,tm from d where a<10
+=> RS 1|12|0000-00-00 00:00:00|00:00:12;2|12|NULL|NULL;3|0|NULL|NULL;4|2024|NULL|NULL;5|2024|NULL|NULL;6|13|NULL|NULL
+set sql_mode=default
+update ignore d,src set d.i=src.b where d.a=src.a
+update d,src set d.i=src.b where d.a=src.a
+=> ERR 1292 Truncated incorrect DOUBLE value: '12x'
+select a,i,dt,tm from d where a<10
+=> RS 1|12|0000-00-00 00:00:00|00:00:12;2|12|NULL|NULL;3|0|NULL|NULL;4|2024|NULL|NULL;5|2024|NULL|NULL;6|13|NULL|NULL
+insert into d(a,i) values (300,x'3132ff')
+insert into d(a,i) values (300,'12')  on duplicate key update i=x'3132ff'
+## modify_bytes_that_are_not_utf8
+set sql_mode=''
+create table m(id int primary key,v varbinary(10))
+insert into m values (1,x'3132ff'),(2,x'ff')
+alter table m modify v int
+show warnings
+=> RS Warning|1292|2 warnings with this error code, first warning: Truncated incorrect DOUBLE value: '12�'
+select * from m
+=> RS 1|12;2|0
+create table m2(id int primary key,v varbinary(30))
+insert into m2 values (1,x'323032342d30312d3031ff'),(2,x'ff')
+alter table m2 modify v datetime
+select * from m2
+=> RS 1|0000-00-00 00:00:00;2|0000-00-00 00:00:00
+set sql_mode=default
+create table m3(id int primary key,v varbinary(30))
+insert into m3 values (1,x'3132ff')
+alter table m3 modify v int
+=> ERR 1292 Truncated incorrect DOUBLE value: '12�'
+alter table m3 modify v datetime
+=> ERR 1292 Incorrect datetime value: '12�'
+## casts_of_bytes_that_are_not_utf8
+create table s(a int primary key,b varbinary(40))
+insert into s values (1,x'323032342d30312d30312031323a33343a3536ff'),(2,x'323032342d30312d30312031323a33343a3536efbfbd'),(3,x'323032342d30312d3031ff'),(4,'2024-01-01 12:34:56x'),(5,x'31323a33343a3536ff'),(6,x'3132ff')
+select cast(x'323032342d30312d30312031323a33343a3536ff' as datetime)
+=> RS NULL
+select a,cast(b as datetime) from s
+=> RS 1|NULL;2|2024-01-01 12:34:56;3|NULL;4|NULL;5|NULL;6|NULL
+show warnings
+=> RS Warning|1292|Incorrect time value: '12�';Warning|1292|Truncated incorrect datetime value: '2024-01-01 12:34:56�';Warning|8034|Incorrect datetime value: '12:34:56�';Warning|8034|Incorrect datetime value: '2024-01-01 12:34:56x';Warning|8034|Incorrect datetime value: '2024-01-01 12:34:56�';Warning|8034|Incorrect datetime value: '2024-01-01�'
+select a,cast(b as date) from s
+=> RS 1|NULL;2|2024-01-01;3|NULL;4|NULL;5|NULL;6|NULL
+select a,cast(b as time) from s
+=> RS 1|NULL;2|12:34:56;3|00:20:24;4|NULL;5|12:34:56;6|00:00:12
+show warnings
+=> RS Warning|1292|Truncated incorrect datetime value: '2024-01-01 12:34:56�';Warning|1292|Truncated incorrect time value: '12:34:56�';Warning|1292|Truncated incorrect time value: '12�';Warning|1292|Truncated incorrect time value: '2024-01-01 12:34:56x';Warning|1292|Truncated incorrect time value: '2024-01-01 12:34:56�';Warning|1292|Truncated incorrect time value: '2024-01-01�'
+select a,cast(b as signed),cast(b as double),cast(b as decimal(10,2)),cast(b as unsigned) from s
+=> RS 1|2024|2024|2024.00|2024;2|2024|2024|2024.00|2024;3|2024|2024|2024.00|2024;4|2024|2024|2024.00|2024;5|12|12|12.00|12;6|12|12|12.00|12
+show warnings
+=> RS Warning|1265|Data truncated for column '%s' at row %d;Warning|1265|Data truncated for column '%s' at row %d;Warning|1265|Data truncated for column '%s' at row %d;Warning|1265|Data truncated for column '%s' at row %d;Warning|1265|Data truncated for column '%s' at row %d;Warning|1265|Data truncated for column '%s' at row %d;Warning|1292|Truncated incorrect DOUBLE value: '12:34:56�';Warning|1292|Truncated incorrect DOUBLE value: '12�';Warning|1292|Truncated incorrect DOUBLE value: '2024-01-01 12:34:56x';Warning|1292|Truncated incorrect DOUBLE value: '2024-01-01 12:34:56�';Warning|1292|Truncated incorrect DOUBLE value: '2024-01-01 12:34:56�';Warning|1292|Truncated incorrect DOUBLE value: '2024-01-01�';Warning|1292|Truncated incorrect INTEGER value: '12:34:56�';Warning|1292|Truncated incorrect INTEGER value: '12:34:56�';Warning|1292|Truncated incorrect INTEGER value: '12�';Warning|1292|Truncated incorrect INTEGER value: '12�';Warning|1292|Truncated incorrect INTEGER value: '2024-01-01 12:34:56x';Warning|1292|Truncated incorrect INTEGER value: '2024-01-01 12:34:56x';Warning|1292|Truncated incorrect INTEGER value: '2024-01-01 12:34:56�';Warning|1292|Truncated incorrect INTEGER value: '2024-01-01 12:34:56�';Warning|1292|Truncated incorrect INTEGER value: '2024-01-01 12:34:56�';Warning|1292|Truncated incorrect INTEGER value: '2024-01-01 12:34:56�';Warning|1292|Truncated incorrect INTEGER value: '2024-01-01�';Warning|1292|Truncated incorrect INTEGER value: '2024-01-01�'
+select a from s where cast(b as datetime)='2024-01-01 12:34:56'
+=> RS 2
+select a,time(b) from s
+=> RS 1|00:00:00.000000;2|12:34:56.000000;3|00:20:24.000000;4|00:00:00.000000;5|12:34:56.000000;6|00:00:12.000000
+select a,hour(b),minute(b) from s
+=> RS 1|NULL|NULL;2|12|34;3|0|20;4|NULL|NULL;5|12|34;6|0|0
+select a,unix_timestamp(b) from s
+=> RS 1|NULL;2|1704083696.000000;3|NULL;4|NULL;5|NULL;6|NULL
+select a,date(b),year(b),dayofmonth(b) from s
+=> RS 1|NULL|NULL|NULL;2|2024-01-01|2024|1;3|NULL|NULL|NULL;4|NULL|NULL|NULL;5|NULL|NULL|NULL;6|NULL|NULL|NULL
+select a,timestamp(b) from s
+=> ERR 1105 strconv.Atoi: parsing "56\xff": invalid syntax
+select a,b+0 from s
+=> RS 1|2024;2|2024;3|2024;4|2024;5|12;6|12
+select date_add(b, interval 1 day) from s where a=1
+=> ERR 1105 strconv.Atoi: parsing "56\xff": invalid syntax
+select date_add(b, interval 1 day) from s where a=2
+=> RS 2024-01-02 12:34:56
+select date_add(b, interval 1 day) from s where a=4
+=> ERR 1105 strconv.Atoi: parsing "56x": invalid syntax
+select date_sub(b, interval 1 day) from s where a=3
+=> ERR 1105 strconv.Atoi: parsing "01\xff": invalid syntax
+select a,datediff(b,'2023-01-01'),to_days(b) from s
+=> RS 1|NULL|NULL;2|365|739251;3|NULL|NULL;4|NULL|NULL;5|NULL|NULL;6|NULL|NULL
+select a,addtime('10:00:00',b),timediff(b,'10:00:00') from s
+=> RS 1|NULL|-10:00:00.000000;2|NULL|NULL;3|NULL|-09:39:36.000000;4|NULL|-10:00:00.000000;5|NULL|02:34:56.000000;6|NULL|-09:59:48.000000
+select a,date_format(b,'%Y %H') from s
+=> RS 1|NULL;2|2024 12;3|NULL;4|NULL;5|NULL;6|NULL
+select a,time_to_sec(b),time_format(b,'%H') from s
+=> RS 1|NULL|NULL;2|45296|12;3|1224|00;4|NULL|NULL;5|45296|12;6|12|00
+set tidb_enable_vectorized_expression=0
+select a,cast(b as datetime),cast(b as time),time(b),hour(b),unix_timestamp(b),cast(b as signed) from s
+=> ERR 1105 strconv.Atoi: parsing "56\xff": invalid syntax
+## bytes_that_are_not_utf8_as_a_condition
+create table u(a int primary key,d varbinary(10),e blob)
+insert into u values (1,x'ff31',x'ff31'),(2,x'31ff',x'31ff'),(3,'0','0'),(4,x'00ff',x'00ff')
+select a from u where d
+=> RS 2
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: '';Warning|1292|Truncated incorrect DOUBLE value: '1�';Warning|1292|Truncated incorrect DOUBLE value: '�1'
+select a from u where e
+=> RS 2
+select a from u where d and a
+=> RS 2
+select a from u where concat(d)
+=> RS 2
+select a from u where nullif(d,'0')
+=> RS 2
+select a from u where not d
+=> RS 1;3;4
+select a from u where d or a=3
+=> RS 2;3
+select a from u where d+0
+=> RS 2
+select a from u where if(d,1,0)
+=> RS 2
+select a from u group by a having max(d)
+=> RS 2
+select sum(d),avg(d) from u
+=> RS 1|0.25
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: '';Warning|1292|Truncated incorrect DOUBLE value: '';Warning|1292|Truncated incorrect DOUBLE value: '1�';Warning|1292|Truncated incorrect DOUBLE value: '1�';Warning|1292|Truncated incorrect DOUBLE value: '�1';Warning|1292|Truncated incorrect DOUBLE value: '�1'
+select sum(e),avg(e),var_pop(d),bit_or(d) from u
+=> RS 1|0.25|0.1875|1
+select a from u where d xor 1
+=> RS 1;3;4
+select a from u where d=1
+=> RS 2
+select a from u u1 where exists (select 1 from u u2 where u1.d and u1.a=u2.a)
+=> RS 2
+prepare s from 'select a from u where ? and a=1'
+set @b=x'31ff'
+execute s using @b
+=> RS 1
+update u set a=a+10 where d
+=> ERR 1292 Truncated incorrect DOUBLE value: '�1'
+delete from u where d
+=> ERR 1292 Truncated incorrect DOUBLE value: '�1'
+set sql_mode=''
+update u set a=a+10 where d
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: '';Warning|1292|Truncated incorrect DOUBLE value: '1�';Warning|1292|Truncated incorrect DOUBLE value: '�1'
+delete from u where d
+select a from u
+=> RS 1;3;4
+## json_schema_valid_keywords
+select json_schema_valid('{"definitions":{"x":{"type":"string"}},"properties":{"a":{"$ref":"#/definitions/x"}}}','{"a":1}'),json_schema_valid('{"definitions":{"x":{"type":"string"}},"properties":{"a":{"$ref":"#/definitions/x"}}}','{"a":"1"}')
+=> RS 0|0
+select json_schema_valid('{"$ref":"#/definitions/x","definitions":{"x":{"type":"string"}}}','1'),json_schema_valid('{"$ref":"#/definitions/x","definitions":{"x":{"type":"string"}}}','"1"')
+=> RS 0|0
+select json_schema_valid('{"$defs":{"x":{"type":"string"}},"properties":{"a":{"$ref":"#/$defs/x"}}}','{"a":1}')
+=> RS 0
+select json_schema_valid('{"$ref":"http://example.com/x"}','1')
+=> RS 0
+select json_schema_valid('{"$ref":"#/definitions/none"}','1')
+=> RS 0
+select json_schema_valid('{"dependencies":{"a":["b"]}}','{"a":1}'),json_schema_valid('{"dependencies":{"a":["b"]}}','{"a":1,"b":1}'),json_schema_valid('{"dependentRequired":{"a":["b"]}}','{"a":1}'),json_schema_valid('{"dependentSchemas":{"a":{"required":["b"]}}}','{"a":1}')
+=> RS 1|1|0|0
+select json_schema_valid('{"contains":{"type":"integer"},"minContains":0}','["a"]'),json_schema_valid('{"contains":{"type":"integer"},"minContains":2}','[1,"a"]'),json_schema_valid('{"contains":{"type":"integer"},"maxContains":1}','[1,2]'),json_schema_valid('{"contains":{"type":"integer"}}','["a"]')
+=> RS 0|0|0|0
+select json_schema_valid('{"format":"uuid"}','"abc"'),json_schema_valid('{"format":"date"}','"abc"'),json_schema_valid('{"format":"email"}','"abc"'),json_schema_valid('{"format":"date-time"}','"abc"'),json_schema_valid('{"format":"ipv4"}','"abc"')
+=> RS 1|0|0|0|0
+select json_schema_valid('{"type":"integer"}','12345678901234567890123'),json_schema_valid('{"type":"integer"}','1.0'),json_schema_valid('{"type":"integer"}','1.5'),json_schema_valid('{"type":"number"}','1'),json_schema_valid('{"type":"integer"}','1e30')
+=> RS 0|1|0|1|0
+select json_schema_valid('{"minimum":9007199254740993}','9007199254740992'),json_schema_valid('{"maximum":9007199254740992}','9007199254740993'),json_schema_valid('{"exclusiveMinimum":1}','1'),json_schema_valid('{"exclusiveMaximum":1}','1'),json_schema_valid('{"multipleOf":0.1}','0.3'),json_schema_valid('{"multipleOf":2}','3')
+=> RS 1|1|0|0|0|0
+select json_schema_valid('{"allOf":[]}','1')
+=> RS 1
+select json_schema_valid('{"anyOf":[]}','1')
+=> RS 0
+select json_schema_valid('{"oneOf":[]}','1')
+=> RS 0
+select json_schema_valid('{"minLength":-1}','"a"')
+=> RS 1
+select json_schema_valid('{"maxLength":-1}','"a"')
+=> RS 0
+select json_schema_valid('{"minLength":1.5}','"a"')
+=> ERR 3853 Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling minLength from json: json: cannot unmarshal number 1.5 into Go value of type jsonschema.MinLength is required.
+select json_schema_valid('{"minItems":-1}','[]')
+=> RS 1
+select json_schema_valid('{"type":"nosuch"}','1')
+=> ERR 3853 Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling type from json: "nosuch" is not a valid type is required.
+select json_schema_valid('{"type":["integer","string"]}','1'),json_schema_valid('{"type":["integer","string"]}','null')
+=> RS 1|0
+select json_schema_valid('{"type":[]}','1')
+=> ERR 1105 runtime error: slice bounds out of range [:-1]
+select json_schema_valid('{"required":"a"}','{}')
+=> ERR 3853 Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling required from json: json: cannot unmarshal string into Go value of type jsonschema.Required is required.
+select json_schema_valid('{"required":["a","a"]}','{}')
+=> RS 0
+select json_schema_valid('{"enum":[]}','1')
+=> ERR 1105 runtime error: slice bounds out of range [:-1]
+select json_schema_valid('{"enum":[1,"a",null]}','null'),json_schema_valid('{"enum":[1.0]}','1'),json_schema_valid('{"const":1}','1.0'),json_schema_valid('{"const":{"a":1}}','{"a":1}')
+=> RS 1|1|1|1
+select json_schema_valid('{"pattern":"("}','"a"')
+=> ERR 3853 Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling pattern from json: error parsing regexp: missing closing ): `(` is required.
+select json_schema_valid('{"pattern":"^a"}','"ba"'),json_schema_valid('{"pattern":"^a"}','"ab"'),json_schema_valid('{"pattern":"^a"}','1')
+=> RS 0|1|1
+select json_schema_valid('{"not":{"type":"integer"}}','1'),json_schema_valid('{"if":{"type":"integer"},"then":{"minimum":5},"else":{"type":"string"}}','1'),json_schema_valid('{"if":{"type":"integer"},"then":{"minimum":5},"else":{"type":"string"}}','null')
+=> RS 0|0|0
+select json_schema_valid('{"properties":{"a":{"type":"integer"}},"additionalProperties":false}','{"b":1}'),json_schema_valid('{"patternProperties":{"^a":{"type":"integer"}}}','{"ab":"1"}'),json_schema_valid('{"propertyNames":{"maxLength":1}}','{"ab":1}'),json_schema_valid('{"minProperties":1}','{}'),json_schema_valid('{"maxProperties":1}','{"a":1,"b":2}')
+=> RS 0|0|0|0|0
+select json_schema_valid('{"items":{"type":"integer"}}','["a"]'),json_schema_valid('{"items":[{"type":"integer"}]}','["a"]'),json_schema_valid('{"prefixItems":[{"type":"integer"}]}','["a"]'),json_schema_valid('{"items":[{"type":"integer"}],"additionalItems":false}','[1,2]'),json_schema_valid('{"uniqueItems":true}','[1,1]'),json_schema_valid('{"uniqueItems":true}','[1,1.0]')
+=> RS 0|0|1|0|0|0
+select json_schema_valid('{"unevaluatedProperties":false}','{"a":1}'),json_schema_valid('{"unevaluatedItems":false}','[1]')
+=> RS 0|0
+select json_schema_valid('true','1'),json_schema_valid('false','1')
+=> RS 1|0
+select json_schema_valid('1','1')
+=> ERR 3853 Invalid JSON type in argument 1 to function json_schema_valid; an object is required.
+select json_schema_valid('[]','1')
+=> ERR 3853 Invalid JSON type in argument 1 to function json_schema_valid; an object is required.
+select json_schema_valid('{"properties":{"a":true}}','{"a":1}'),json_schema_valid('{"properties":{"a":false}}','{"a":1}')
+=> RS 1|0
+select json_schema_valid('{"properties":{"a":1}}','{"a":1}')
+=> ERR 3853 Invalid JSON type in argument 1 to function json_schema_valid; an error unmarshaling properties from json: json: cannot unmarshal number into Go value of type jsonschema._schema is required.
+select json_schema_valid('{"minLength":2}','"é"'),json_schema_valid('{"maxLength":1}','"é"'),json_schema_valid('{"nosuch":1}','1')
+=> RS 0|1|1
+create table t(id int primary key,s json,d json)
+insert into t values (1,'{"type":"integer"}','1'),(2,'{"type":"integer"}','"a"'),(3,null,'1'),(4,'{"minLength":-1}','"a"')
+select id,json_schema_valid('{"type":"integer"}',d) from t
+=> RS 1|1;2|0;3|1;4|0
+select id,json_schema_valid(s,d) from t where id<4
+=> RS 1|1;2|0;3|NULL
+select id,json_schema_valid(s,d) from t
+=> RS 1|1;2|0;3|NULL;4|1
+## group_concat_orders_as_datums_compare
+create table j(id int primary key,j json,b bit(10))
+insert into j values (10,'1',0),(27,'2',1),(36,'"a"',65),(44,'[1]',1023),(49,null,null)
+select group_concat(id order by j,id) from j
+=> RS 10,27,36,44,49
+select group_concat(id order by j desc,id) from j
+=> RS 49,44,36,27,10
+select group_concat(id order by b,id) from j
+=> RS 49,10,27,44,36
+select group_concat(id order by b desc,id) from j
+=> RS 36,44,27,10,49
+select id from j order by j,id
+=> RS 10;27;36;44;49
+select id from j order by b,id
+=> RS 10;27;36;44;49
+select group_concat(distinct id order by j,id) from j
+=> RS 10,27,36,44,49
+set group_concat_max_len=5
+select group_concat(id order by j,id) from j
+=> RS 10,27
+## arguments_that_are_not_needed
+create table t(id int primary key, z varchar(20), s varchar(20), r varchar(200), n int)
+insert into t values (1,null,'abc',null,null)
+update t set r=concat(z,s+0) where id=1
+update t set r=elt(1,'ok',s+0)
+select r from t
+=> RS ok
+update t set r=elt(2,s+0,'two')
+update t set r=make_set(1,'a',s+0)
+update t set r=make_set(2,'a',s+0)
+=> ERR 1292 Truncated incorrect DOUBLE value: 'abc'
+select r from t
+=> RS a
+insert into t(id) values (1) on duplicate key update r=elt(1,'dup',s+0)
+select r from t
+=> RS dup
+update t set r=concat_ws(z,s+0,'a')
+update t set r=concat_ws(',','a',s+0)
+=> ERR 1292 Truncated incorrect DOUBLE value: 'abc'
+update t set r=greatest(z,s+0)
+update t set r=least(n,s+0)
+update t set r=lpad(z,s+0,'a')
+update t set r=lpad('a',n,s+0)
+update t set r=rpad(z,s+0,'a')
+update t set r=insert(z,s+0,1,'a')
+update t set r=insert('abc',n,s+0,'a')
+update t set r=replace(z,s+0,'a')
+update t set r=locate(z,s+0)
+update t set r=instr(z,s+0)
+update t set r=left(z,s+0)
+update t set r=right(z,s+0)
+update t set r=repeat(z,s+0)
+update t set r=substring_index(z,s+0,1)
+update t set r=find_in_set(z,s+0)
+update t set r=strcmp(z,s+0)
+update t set r=export_set(n,s+0,'a')
+update t set r=format(n,s+0)
+update t set r=pow(n,s+0)
+update t set r=atan2(n,s+0)
+update t set r=log(n,s+0)
+update t set r=timestampdiff(day,z,s+0)
+update t set r=datediff(z,s+0)
+update t set r=date_format(z,s+0)
+update t set r=str_to_date(z,s+0)
+update t set r=makedate(n,s+0)
+update t set r=maketime(n,s+0,1)
+update t set r=period_add(n,s+0)
+update t set r=timediff(z,s+0)
+update t set r=addtime(z,s+0)
+update t set r=subtime(z,s+0)
+update t set r=week(z,s+0)
+update t set r=time_format(z,s+0)
+update t set r=sha2(z,s+0)
+update t set r=json_set(z,'$.a',s+0)
+update t set r=json_search(z,'one',s+0)
+update t set r=uuid_to_bin(z,s+0)
+update t set r=concat(s+0,z)
+=> ERR 1292 Truncated incorrect DOUBLE value: 'abc'
+update t set r=concat('a',z,s+0)
+update t set r=mod(n,s+0)
+=> ERR 1292 Truncated incorrect DOUBLE value: 'abc'
+update t set r=round(n,s+0)
+update t set r=truncate(n,s+0)
+update t set r=conv(z,s+0,10)
+=> ERR 1292 Truncated incorrect DOUBLE value: 'abc'
+update t set r=trim(z from s+0)
+=> ERR 1292 Truncated incorrect DOUBLE value: 'abc'
+update t set r=regexp_like(z,s+0)
+update t set r=regexp_replace(z,s+0,'a')
+update t set r=z like s+0
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 24 near "+0" 
+update t set r=field(z,s+0)
+update t set r=field('a','a',s+0)
+=> ERR 1292 Truncated incorrect DOUBLE value: 'a'
+update t set r=interval(n,s+0)
+update t set r=json_extract(z,s+0)
+update t set r=json_contains(z,s+0)
+=> ERR 3146 Invalid data type for JSON data in argument 2 to function json_contains; a JSON string or JSON type is required.
+update t set r=json_object(z,s+0)
+=> ERR 3158 JSON documents may not contain NULL member names.
+update t set r=json_array(z,s+0)
+=> ERR 1292 Truncated incorrect DOUBLE value: 'abc'
+update t set r=convert_tz(z,s+0,'UTC')
+update t set r=from_unixtime(n,s+0)
+=> ERR 1292 Truncated incorrect DOUBLE value: 'abc'
+update t set r=aes_encrypt(z,s+0)
+update t set r=weight_string(z)
+update t set r=char(n,s+0)
+=> ERR 1292 Truncated incorrect DOUBLE value: 'abc'
+update t set r=date_add(z,interval s+0 day)
+update t set r=n between s+0 and 1
+=> ERR 1292 Truncated incorrect DOUBLE value: 'abc'
+update t set r=n in (1,s+0)
+=> ERR 1292 Truncated incorrect DOUBLE value: 'abc'
+update t set r=1 in (1,s+0)
+update t set r=period_diff(n,s+0)
+update t set r=substring(z,s+0)
+update t set r=substring(z,1,s+0)
+update t set r=mid(z,1,s+0)
+update t set r=space(n)
+update t set r=password(z)
+update t set r=vec_l2_distance(z,s+0)
+update t set r=n<<(s+0)
+update t set r=n&(s+0)
+create table g(id int primary key, z varchar(20), s varchar(20), c varchar(40) as (elt(1,'gen',s+0)) stored)
+insert into g(id,z,s) values (1,null,'abc')
+select * from g
+=> RS 1|NULL|abc|gen
+set tidb_enable_vectorized_expression=0
+select elt(2,exp(1000),s),concat(z,exp(1000)),make_set(1,'a',exp(1000)) from t
+=> RS abc|NULL|a
+select lpad(z,exp(1000),'a') from t
+=> RS NULL
+## composite_intervals_of_the_smallest_integer
+select date_add('2020-01-01',interval -9223372036854775808 day_hour),date_add('2020-01-01',interval -9223372036854775809 day_hour),date_add('2020-01-01',interval 9223372036854775807 day_hour)
+=> RS 2020-01-01 00:00:00|2020-01-01 00:00:00|2019-12-31 23:00:00
+show warnings
+=> RS Warning|1292|Incorrect datetime value: '-9223372036854775809'
+select date_add('2020-01-01',interval '-9223372036854775808' hour_minute),date_add('2020-01-01',interval '0:-9223372036854775808' hour_minute),date_add('2020-01-01',interval '-9223372036854775808' minute_second)
+=> RS 2020-01-01 00:00:00|2019-12-31 23:59:00|NULL
+show warnings
+=> RS Warning|1292|Incorrect datetime value: '0:-9223372036854775808';Warning|1441|Datetime function: datetime field overflow
+## a_warning_names_the_member
+create table t(id int primary key,e enum('a','2','c3'),s set('x','20240101'))
+insert into t values (1,1,1),(2,2,2),(3,3,3)
+select cast(e as date),cast(s as date) from t
+=> RS NULL|2024-01-01;NULL|NULL;NULL|NULL
+show warnings
+=> RS Warning|1292|Incorrect datetime value: 'a';Warning|1292|Incorrect datetime value: 'c3';Warning|1292|Incorrect datetime value: 'x';Warning|1292|Incorrect datetime value: 'x,20240101';Warning|1292|Incorrect time value: '2'
+select cast(e as time),cast(s as datetime) from t
+=> RS 00:00:02|2024-01-01 00:00:00;NULL|NULL;NULL|NULL
+show warnings
+=> RS Warning|1292|Incorrect datetime value: 'x';Warning|1292|Incorrect datetime value: 'x,20240101';Warning|1292|Truncated incorrect time value: 'a';Warning|1292|Truncated incorrect time value: 'c3'
+set tidb_enable_vectorized_expression=0
+select cast(e as date),cast(s as date) from t
+=> RS NULL|2024-01-01;NULL|NULL;NULL|NULL
+show warnings
+=> RS Warning|1292|Incorrect datetime value: 'a';Warning|1292|Incorrect datetime value: 'c3';Warning|1292|Incorrect datetime value: 'x';Warning|1292|Incorrect datetime value: 'x,20240101';Warning|1292|Incorrect time value: '2'
+select cast(e as time),cast(s as datetime) from t
+=> RS 00:00:02|2024-01-01 00:00:00;NULL|NULL;NULL|NULL
+show warnings
+=> RS Warning|1292|Incorrect datetime value: 'x';Warning|1292|Incorrect datetime value: 'x,20240101';Warning|1292|Truncated incorrect time value: 'a';Warning|1292|Truncated incorrect time value: 'c3'
+## text_cut_while_it_is_read
+create table t(id int primary key auto_increment,a datetime,b timestamp null,c date,d time)
+insert ignore into t(a) values ('20240102.12345678')
+show warnings
+=> RS Warning|1292|Incorrect datetime value: '20240102.12345678' for column 'a' at row 1
+insert ignore into t(a) values ('12:34:56.7 a')
+show warnings
+=> RS Warning|1292|Incorrect datetime value: '12:34:56.7 a' for column 'a' at row 1;Warning|1292|Incorrect datetime value: '12:34:56.7 a' for column 'a' at row 1
+insert ignore into t(a) values ('240102.12345678'),('24010.12345678'),('20240102030405.12345678')
+show warnings
+=> RS Warning|1292|Incorrect datetime value: '24010.12345678' for column 'a' at row 2;Warning|1292|Incorrect datetime value: '24010.12345678' for column 'a' at row 2;Warning|1292|Incorrect datetime value: '240102.12345678' for column 'a' at row 1
+insert ignore into t(b) values ('20240102.12345678')
+show warnings
+=> RS Warning|1292|Incorrect timestamp value: '20240102.12345678' for column 'b' at row 1
+insert ignore into t(c) values ('20240102.12345678'),('12:34:56.7 a'),('2024-01-02abc')
+show warnings
+=> RS Warning|1292|Incorrect date value: '12:34:56.7 a' for column 'c' at row 2;Warning|1292|Incorrect date value: '12:34:56.7 a' for column 'c' at row 2;Warning|1292|Incorrect date value: '2024-01-02abc' for column 'c' at row 3;Warning|1292|Incorrect date value: '20240102.12345678' for column 'c' at row 1
+insert ignore into t(d) values ('2024-01-02 03:04:05abc')
+show warnings
+=> RS Warning|1292|Incorrect time value: '2024-01-02 03:04:05abc' for column 'd' at row 1
+insert ignore into t(d) values ('2024-01-02 03:04:05.abc')
+show warnings
+=> RS Warning|1292|Incorrect time value: '2024-01-02 03:04:05.abc' for column 'd' at row 1
+insert ignore into t(d) values ('12:34:56abc'),('12:34:56.7abc'),('20240102030405.12345678')
+show warnings
+=> RS Warning|1292|Incorrect time value: '12:34:56.7abc' for column 'd' at row 2;Warning|1292|Incorrect time value: '12:34:56abc' for column 'd' at row 1
+select * from t
+=> RS 10|NULL|NULL|NULL|03:04:05;11|NULL|NULL|NULL|03:04:05;12|NULL|NULL|NULL|12:34:56;13|NULL|NULL|NULL|00:00:00;14|NULL|NULL|NULL|03:04:05;1|2024-01-02 12:34:56|NULL|NULL|NULL;2|0000-00-00 00:00:00|NULL|NULL|NULL;3|2024-01-02 12:34:56|NULL|NULL|NULL;4|0000-00-00 00:00:00|NULL|NULL|NULL;5|2024-01-02 03:04:05|NULL|NULL|NULL;6|NULL|2024-01-02 12:34:56|NULL|NULL;7|NULL|NULL|2024-01-02|NULL;8|NULL|NULL|0000-00-00|NULL;9|NULL|NULL|0000-00-00|NULL
+insert into t(d) values ('2024-01-02 03:04:05abc')
+insert into t(a) values ('20240102.12345678')
+create table m(id int primary key,v varchar(40))
+insert into m values (1,'20240102.12345678'),(2,'12:34:56.7 a'),(3,'2024-01-02 03:04:05')
+set sql_mode=''
+alter table m modify v datetime
+show warnings
+=> RS Warning|1292|2 warnings with this error code, first warning: Truncated incorrect datetime value: '20240102.12345678'
+select * from m
+=> RS 1|2024-01-02 12:34:56;2|0000-00-00 00:00:00;3|2024-01-02 03:04:05
+create table m2(id int primary key,v bigint)
+insert into m2 values (1,0),(2,20240102)
+alter table m2 modify v datetime
+show warnings
+=> RS 
+select * from m2
+=> RS 1|0000-00-00 00:00:00;2|2024-01-02 00:00:00
+## conditions_and_defaults_in_the_store
+set sql_mode=''
+create table z(id int primary key,dt datetime)
+insert into z values (1,'0000-00-00'),(2,'2024-00-01')
+select id,date(dt) from z
+=> RS 1|0000-00-00;2|2024-00-01
+select id from z where date(dt)=0
+=> RS 1
+select id from z where date(dt) is null
+=> RS 
+select id from z where dayofmonth(dt)=0
+=> RS 1
+update z set id=id+10 where date(dt)=0
+select id from z
+=> RS 11;2
+create table en(id int primary key,e enum('a','','0','1b'))
+insert into en values (1,99),(2,1),(3,2),(4,3),(5,4)
+show warnings
+=> RS Warning|1265|Data truncated for column 'e' at row 1
+select id from en where e
+=> RS 1;2;3;4;5
+select id from (select * from en order by id limit 10) x where e
+=> RS 1;2;3;4;5
+select id from en where not e
+=> RS 1
+create table ma(id int primary key, ts timestamp(3) null, tm time(6), dt datetime(2), tm1 time(1))
+insert into ma values (1,'2020-01-01 01:01:01.125','01:01:01.123456','2020-01-01 01:01:01.25','01:01:01.5')
+select max(coalesce(dt,ts)),max(if(id,tm1,tm)),min(case when id=1 then tm1 else tm end),max(ifnull(dt,ts)) from ma
+=> RS 2020-01-01 01:01:01.250|01:01:01.500000|01:01:01.500000|2020-01-01 01:01:01.250
+select max(coalesce(dt,ts)),max(if(id,tm1,tm)) from ma group by id
+=> RS 2020-01-01 01:01:01.250|01:01:01.500000
+select max(greatest(dt,ts)),max(greatest(tm1,tm)) from ma
+=> RS 2020-01-01 01:01:01.25|01:01:01.500000
+create table d2(a int primary key,b int)
+insert into d2 values(1,1),(2,2)
+alter table d2 add column f float default 1.5
+alter table d2 add column ts timestamp default '2024-01-01 12:00:00'
+alter table d2 add column e enum('a','b') default 'b'
+alter table d2 add column dt datetime(3) default '2024-01-01 12:00:00.125'
+alter table d2 add column bt bit(10) default b'1000001'
+alter table d2 add column st set('x','y') default 'x,y'
+alter table d2 add column de decimal(10,3) default 1.25
+alter table d2 add column ye year default 2024
+alter table d2 add column ti time(2) default '-10:11:12.5'
+alter table d2 add column vc varchar(10) default 'abc'
+alter table d2 add column db double default -2.5
+alter table d2 add column bu bigint unsigned default 18446744073709551615
+alter table d2 add column da date default '2024-02-29'
+select a,f,ts,e,dt,bt+0,st,de,ye,ti,vc,db,bu,da from d2 where b>0
+=> RS 1|1.5|2024-01-01 12:00:00|b|2024-01-01 12:00:00.125|65|x,y|1.250|2024|-10:11:12.50|abc|-2.5|18446744073709551615|2024-02-29;2|1.5|2024-01-01 12:00:00|b|2024-01-01 12:00:00.125|65|x,y|1.250|2024|-10:11:12.50|abc|-2.5|18446744073709551615|2024-02-29
+select a from d2 where f=1.5
+=> RS 1;2
+select a from d2 where ts='2024-01-01 12:00:00'
+=> RS 1;2
+select a from d2 where e='b'
+=> RS 1;2
+select a from d2 where dt='2024-01-01 12:00:00.125'
+=> RS 1;2
+select a from d2 where bt=65
+=> RS 1;2
+select a from d2 where db<0 and bu>1 and da='2024-02-29' and st='x,y' and ye=2024
+=> RS 1;2
+select max(f),min(ts),max(e),min(dt),sum(bt),max(da),sum(de) from d2
+=> RS 1.5|2024-01-01 12:00:00|b|2024-01-01 12:00:00.125|130|2024-02-29|2.500
+update d2 set b=9 where ts='2024-01-01 12:00:00'
+select a,b from d2
+=> RS 1|9;2|9
+delete from d2 where e='b' and dt='2024-01-01 12:00:00.125'
+select a from d2
+=> RS 

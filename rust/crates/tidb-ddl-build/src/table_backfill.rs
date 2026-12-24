@@ -790,7 +790,11 @@ impl KvTableBackfill for TableCommon {
             != tidb_datatype::FieldTypeCode::Timestamp)
             .then(|| tidb_table::tables::null_timestamp_substitute(&target.read().field_type, cast_context))
             .flatten();
-        let flags = cast_context.reorg_type_flags_with_sql_mode();
+        // Go `newBackfillCtx(..., isUpdateColumn: true)`: only a strict mode
+        // refuses a zero number for a date.
+        let flags = cast_context
+            .reorg_type_flags_with_sql_mode()
+            .with_ignore_zero_date_err(!cast_context.strict_sql_mode());
         let checksum_needed =
             tidb_vardef::ENABLE_ROW_LEVEL_CHECKSUM.load(std::sync::atomic::Ordering::SeqCst);
         let statement_warnings = cast_context.take_warnings();

@@ -807,7 +807,11 @@ pub(crate) fn cast_to_duration_in(
     fsp: i64,
     vectorized: bool,
 ) -> Result<Datum, EvalError> {
-    let input = String::from_utf8_lossy(&datum_binary_bytes(v)?).into_owned();
+    let input = match v.as_raw_bytes() {
+        Some(bytes) => std::borrow::Cow::Borrowed(bytes),
+        None => std::borrow::Cow::Owned(datum_binary_bytes(v)?),
+    };
+    let shown = || String::from_utf8_lossy(&input);
     let target = FieldType::new(FieldTypeCode::Duration).with_decimal(fsp);
     let source_eval_type = source.map(FieldType::eval_type);
 
@@ -847,7 +851,7 @@ pub(crate) fn cast_to_duration_in(
                 return Ok(Datum::Duration(value));
             }
             _ => {
-                crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text(if vectorized { "time" } else { "TIME" }, &input))?;
+                crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text(if vectorized { "time" } else { "TIME" }, shown()))?;
                 return Ok(Datum::Null);
             }
         }
@@ -896,14 +900,14 @@ pub(crate) fn cast_to_duration_in(
     match converted {
         Ok((value, None | Some(ScalarConversionEvent::RoundedToScale))) => Ok(value),
         Ok((value, Some(_))) => {
-            crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("time", &input))?;
+            crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("time", shown()))?;
             Ok(if numeric { Datum::Null } else { value })
         }
         Err(DatumValueError::Unsupported(_, _)) => {
             Err(EvalError::Unsupported("CAST AS TIME source datum"))
         }
         Err(_) => {
-            crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("time", &input))?;
+            crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("time", shown()))?;
             Ok(Datum::Null)
         }
     }
@@ -969,10 +973,9 @@ fn year_zero_string(value: &Datum, source: Option<&tidb_datatype::FieldType>) ->
     matches!(value, Datum::Int(0) | Datum::UInt(0)).then(|| "0000".to_owned())
 }
 
-/// A string value as the text Go's numeric and temporal parsers scan. Go scans
-/// the bytes; the parsers here take `str`, and no byte that is invalid UTF-8 is
-/// part of a number or a time, so decoding it as U+FFFD stops them where Go
-/// stops.
+/// A string value as the text the integer and decimal prefix scanners read. Go
+/// scans the bytes; no byte that is invalid UTF-8 is part of a number, so
+/// decoding it as U+FFFD stops them where Go stops.
 fn string_text(value: &Datum) -> Option<std::borrow::Cow<'_, str>> {
     match value {
         Datum::String(value) => Some(String::from_utf8_lossy(value.bytes())),
@@ -1547,12 +1550,13 @@ pub(crate) fn str_to_real_for_cast(v: &Datum, ctx: &dyn crate::Columns) -> Resul
             _ => Err(EvalError::Unsupported("JSON real conversion result")),
         };
     }
-    let Some(text) = string_text(v) else {
+    let (Datum::String(_) | Datum::Bytes(_)) = v else {
         return Ok(to_f64_for_cast(v));
     };
-    let converted = tidb_datatype::str_to_float(&text, true);
+    let text = v.go_bytes();
+    let converted = tidb_datatype::str_to_float(text, true);
     if converted.event.is_some() {
-        crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("DOUBLE", tidb_datatype::float_warning_input(&text)))?;
+        crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("DOUBLE", tidb_datatype::float_warning_input(text)))?;
     }
     Ok(converted.value)
 }
@@ -1576,7 +1580,7 @@ pub(crate) fn to_f64_for_cast(v: &Datum) -> f64 {
 /// own truncation warning lands on the statement.
 pub(crate) fn parse_duration(
     ctx: &dyn crate::Columns,
-    input: &str,
+    input: impl AsRef<[u8]>,
     fsp: i64,
 ) -> Result<tidb_datatype::Converted<tidb_datatype::MySqlDuration>, tidb_datatype::DurationValueError> {
     tidb_datatype::parse_duration_in_context(
@@ -1838,7 +1842,7 @@ fn cast_to_time_value_in(
             })
             .ok());
     }
-    let Some(s) = coerce_str(v)? else {
+    let Some(s) = crate::coerce::borrow_str_bytes(v)? else {
         return Ok(None);
     };
     let modes = ctx.date_modes();
@@ -1853,11 +1857,26 @@ fn cast_to_time_value_in(
     // where TiDB answers `2012-12-12 00:00:00` and `2000-01-11 00:00:00`
     // (`expression/cast`). The parser choice mirrors `Datum::convert_to_time`,
     // the faithful write-path port.
+    let shown = || String::from_utf8_lossy(&s);
+    let dst_transition = |clock: &str| {
+        EvalError::Conversion(
+            tidb_datatype::types_errors::ERR_TIMESTAMP_IN_DST_TRANSITION
+                .fast_gen_by_args(&[clock.into(), ctx.time_zone().dag_zone().0.into()]),
+        )
+    };
     let parsed = parse_time_by_source(v, &s, kind, fsp, ctx.type_flags(), &ctx.time_zone());
     let (time, truncated, dst_adjusted) = match parsed {
         Ok(parsed) => parsed,
         // Go `builtinCastStringAsTimeSig.evalTime`: a `ParseTime` failure
         // inside strconv is returned as is.
+        // `ParseTimeFromNum`: `handleInvalidTimeError` returns it as is.
+        Err(Some(tidb_datatype::TimeError::TimestampInDSTTransition(_))) => {
+            return Err(dst_transition(&match v {
+                Datum::Int(number) => tidb_datatype::numeric_dst_clock_text(*number),
+                Datum::UInt(number) => tidb_datatype::numeric_dst_clock_text(*number as i64),
+                _ => shown().into_owned(),
+            }));
+        }
         Err(Some(tidb_datatype::TimeError::Syntax(message)))
             if !vectorized && matches!(v, Datum::String(_) | Datum::Bytes(_)) =>
         {
@@ -1870,7 +1889,7 @@ fn cast_to_time_value_in(
             handle_invalid_time_error(
                 ctx,
                 tidb_errno::errcode::ErrIncorrectDatetimeValue,
-                &tidb_datatype::types_errors::wrong_value_text("datetime", &s),
+                &tidb_datatype::types_errors::wrong_value_text("datetime", shown()),
             )?;
             return Ok(None);
         }
@@ -1879,9 +1898,11 @@ fn cast_to_time_value_in(
             // REAL read the text (`ParseTime`, `ParseTimeFromFloatString`),
             // the integers their value (a u64 overflow reads -1).
             let is_float = matches!(v, Datum::Decimal(_) | Datum::Real(_) | Datum::Float32(_));
-            if is_float || matches!(v, Datum::String(_) | Datum::Bytes(_)) {
+            if is_float
+                || matches!(v, Datum::String(_) | Datum::Bytes(_) | Datum::Enum(..) | Datum::Set(..))
+            {
                 let message = tidb_datatype::parse_time_error_text(
-                    &s,
+                    s.as_ref(),
                     kind,
                     fsp.unwrap_or(0),
                     is_float,
@@ -1903,7 +1924,7 @@ fn cast_to_time_value_in(
                         ctx.type_flags(),
                         &ctx.time_zone(),
                     ),
-                    Err(_) => tidb_datatype::types_errors::wrong_value_text("time", &s),
+                    Err(_) => tidb_datatype::types_errors::wrong_value_text("time", shown()),
                 };
                 handle_invalid_time_error(
                     ctx,
@@ -1917,16 +1938,13 @@ fn cast_to_time_value_in(
     if truncated {
         ctx.append_go_warning(
             &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
-            &tidb_datatype::types_errors::truncated_wrong_value_text("datetime", &s),
+            &tidb_datatype::types_errors::truncated_wrong_value_text("datetime", shown()),
         );
     }
     if dst_adjusted {
         // handleInvalidTimeError does not downgrade the DST error. Unlike
         // Time.Convert's warning, ParseTime's returned error fails this cast.
-        return Err(EvalError::Conversion(
-            tidb_datatype::types_errors::ERR_TIMESTAMP_IN_DST_TRANSITION
-                .fast_gen_by_args(&[s.into(), ctx.time_zone().dag_zone().0.into()]),
-        ));
+        return Err(dst_transition(&shown()));
     }
     // Go's SECOND check is the STRING signature's ALONE
     // (`builtinCastStringAsTimeSig`: `res.IsZero() && HasNoZeroDateMode()`).
@@ -2257,7 +2275,7 @@ fn year_source_value(v: &Datum, source: Option<&tidb_datatype::FieldType>) -> Op
 /// `set_kind` -- exactly what `convert_to_time` does after those two parsers.
 fn parse_time_by_source(
     v: &Datum,
-    text: &str,
+    text: &[u8],
     kind: tidb_datatype::TimeType,
     fsp: Option<i64>,
     flags: ConversionFlags,
@@ -2948,7 +2966,7 @@ mod tests {
         }
         let utc = Zoned(tidb_datatype::SessionTimeZone::utc());
         let la = Zoned(tidb_datatype::SessionTimeZone::Named(
-            chrono_tz::America::Los_Angeles,
+            tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap(),
         ));
         for (input, in_utc, in_la) in [
             (
@@ -3000,7 +3018,7 @@ mod tests {
         }
 
         let ctx = ZonedWarnings {
-            zone: tidb_datatype::SessionTimeZone::Named(chrono_tz::America::Los_Angeles),
+            zone: tidb_datatype::SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap()),
             warnings: RefCell::new(Vec::new()),
         };
         let got = cast_to_time(

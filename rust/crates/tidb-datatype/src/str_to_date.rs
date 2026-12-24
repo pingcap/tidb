@@ -316,9 +316,6 @@ fn parse_compound_time<'a>(
     } else {
         hour as u8
     };
-    if remaining.is_empty() {
-        return Ok(remaining);
-    }
     remaining = parse_separator(remaining)?;
     if remaining.is_empty() {
         return Ok(remaining);
@@ -329,9 +326,6 @@ fn parse_compound_time<'a>(
     }
     parsed.minute = minute as u8;
     remaining = next;
-    if remaining.is_empty() {
-        return Ok(remaining);
-    }
     remaining = parse_separator(remaining)?;
     if remaining.is_empty() {
         return Ok(remaining);
@@ -355,8 +349,12 @@ fn parse_compound_time<'a>(
     }
 }
 
+/// Go `parseSep`: an empty rest, blanks aside, ends the clock.
 fn parse_separator(input: &[u8]) -> Result<&[u8], TimeError> {
     let input = skip_whitespace(input);
+    if input.is_empty() {
+        return Ok(input);
+    }
     let Some(input) = input.strip_prefix(b":") else {
         return Err(TimeError::InvalidClock);
     };
@@ -505,7 +503,7 @@ mod tests {
     use super::*;
 
     fn parse(input: &str, format: &str, allow_invalid: bool) -> Result<CoreTime, TimeError> {
-        Time::str_to_date(input, format, true, allow_invalid, &chrono_tz::UTC)
+        Time::str_to_date(input, format, true, allow_invalid, &tidb_go_zoneinfo::Location::UTC)
             .map(|(time, _)| time.core_time())
     }
 
@@ -824,10 +822,10 @@ mod tests {
     /// caller explicitly allows zero-in-date values.
     #[test]
     fn str_to_date_zero_in_date_flag_is_not_hardcoded() {
-        let refused = Time::str_to_date("2013-05", "%Y-%m", false, false, &chrono_tz::UTC);
+        let refused = Time::str_to_date("2013-05", "%Y-%m", false, false, &tidb_go_zoneinfo::Location::UTC);
         assert_eq!(refused, Err(TimeError::ZeroInDate));
 
-        let accepted = Time::str_to_date("2013-05", "%Y-%m", true, false, &chrono_tz::UTC)
+        let accepted = Time::str_to_date("2013-05", "%Y-%m", true, false, &tidb_go_zoneinfo::Location::UTC)
             .expect("IgnoreZeroInDate keeps the partial date");
         assert_eq!(accepted.0.to_string(), "2013-05-00 00:00:00");
     }

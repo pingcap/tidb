@@ -63,15 +63,14 @@ impl RequestEvalContext {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn condition_value(&self, value: &Datum) -> Result<i128, super::CopExecError> {
         let converted = value.to_bool().map_err(|err| format!("{err:?}"))?;
         if converted.event.is_some() {
-            let text = match value {
-                Datum::String(value) => value.as_utf8().map_err(|err| err.to_string())?,
-                Datum::Bytes(value) => std::str::from_utf8(value).map_err(|err| err.to_string())?,
-                _ => return Err("unsupported condition conversion event".to_owned().into()),
+            let (Datum::String(_) | Datum::Bytes(_)) = value else {
+                return Err("unsupported condition conversion event".to_owned().into());
             };
-            tidb_expr::expression_errors::handle_truncate(self, &tidb_datatype::types_errors::truncated_wrong_value_text("DOUBLE", tidb_datatype::float_warning_input(text)))?;
+            tidb_expr::expression_errors::handle_truncate(self, &tidb_datatype::types_errors::truncated_wrong_value_text("DOUBLE", tidb_datatype::float_warning_input(value.go_bytes())))?;
         }
         Ok(i128::from(converted.value))
     }
@@ -100,6 +99,10 @@ impl Columns for RequestEvalContext {
     }
     fn time_zone(&self) -> SessionTimeZone {
         self.zone.clone()
+    }
+    /// The session Go's cophandler evaluates in has an empty `sql_mode`.
+    fn date_modes(&self) -> tidb_datatype::DateModes {
+        tidb_datatype::DateModes::default()
     }
     fn div_precision_increment(&self) -> u32 {
         self.division_precision
@@ -187,7 +190,7 @@ mod tests {
     }
     fn context(flags: u64) -> Arc<RequestEvalContext> {
         Arc::new(RequestEvalContext::new(
-            SessionTimeZone::Named(chrono_tz::Asia::Shanghai),
+            SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("Asia/Shanghai").unwrap()),
             8,
             flags,
         ))
@@ -408,7 +411,7 @@ mod timestamp_decode_tests {
             ..Default::default()
         };
         let ctx = Arc::new(RequestEvalContext::new(
-            SessionTimeZone::Named(chrono_tz::Asia::Shanghai),
+            SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("Asia/Shanghai").unwrap()),
             4,
             0,
         ));
@@ -484,7 +487,7 @@ mod child_error_tests {
             ..Default::default()
         };
         let ctx = Arc::new(RequestEvalContext::new(
-            SessionTimeZone::Named(chrono_tz::UTC),
+            SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC),
             4,
             0,
         ));

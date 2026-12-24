@@ -217,6 +217,23 @@ fn field_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) 
     crate::string_fn::field_with_collation(values, function.derived_collation(), ctx)
 }
 
+/// The row form of [`field_method`]: FIELD stops at the first argument that
+/// equals the needle.
+fn field_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
+    let needle = signature_argument(function.args[0].eval_arg(ctx, row)?);
+    if needle.is_null() {
+        return Ok(Datum::Int(0));
+    }
+    let mut pair = [needle, Datum::Null];
+    for (index, arg) in function.args.iter().enumerate().skip(1) {
+        pair[1] = signature_argument(arg.eval_arg(ctx, row)?);
+        if field_method(function, &pair, ctx)? == Datum::Int(1) {
+            return Ok(Datum::Int(index as i64));
+        }
+    }
+    Ok(Datum::Int(0))
+}
+
 /// Go `builtinHexStrArgSig` / `builtinHexIntArgSig` over the argument's type.
 fn hex_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
     crate::string_fn::hex_with_type(values, function.args.first().and_then(Expression::static_type), ctx)
@@ -398,14 +415,36 @@ fn utc_time_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Column
 /// NULL at the first that is NULL or fails, the error dropped: a strict
 /// write stores NULL where other builtins fail.
 fn convert_tz_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
-    let mut values = Vec::with_capacity(function.args.len());
-    for argument in &function.args {
-        match argument.eval_arg(ctx, row) {
-            Ok(Datum::Null) | Err(_) => return Ok(Datum::Null),
-            Ok(value) => values.push(value),
-        }
+    use crate::time_fn::convert_tz::{convert_tz, parse_conv_tz};
+    let [time, from, to] = function.args.as_slice() else {
+        return Err(EvalError::Unsupported("bad function arity"));
+    };
+    let Ok(Some(time)) = time.eval_arg(ctx, row).and_then(|value| crate::arg_eval_type::eval_time(&value)) else {
+        return Ok(Datum::Null);
+    };
+    if time.invalid_zero() {
+        crate::cast::handle_invalid_time_error(
+            ctx,
+            tidb_errno::errcode::ErrTruncatedWrongValue,
+            &tidb_datatype::types_errors::wrong_value_text("datetime", &time.to_string()),
+        )?;
+        return Ok(Datum::Null);
     }
-    temporal_of_ret_type(function, crate::time_fn::convert_tz::convert_tz(&values)?, ctx)
+    let mut zones = [None, None];
+    for (zone, argument) in zones.iter_mut().zip([from, to]) {
+        let Ok(name) = argument.eval_arg(ctx, row) else {
+            return Ok(Datum::Null);
+        };
+        let Some(name) = crate::arg_eval_type::eval_string_bytes(&name)? else {
+            return Ok(Datum::Null);
+        };
+        *zone = std::str::from_utf8(name).ok().and_then(parse_conv_tz);
+    }
+    let [Some(from), Some(to)] = zones else {
+        return Ok(Datum::Null);
+    };
+    let fsp = function.get_static_type().expect("CONVERT_TZ type").decimal();
+    Ok(convert_tz(time, &from, &to, fsp).map_or(Datum::Null, Datum::Time))
 }
 
 /// Go `builtinGreatest*Sig`: the string signature compares under the
@@ -669,6 +708,36 @@ fn convert_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Re
         ctx.connection_charset_info(),
     );
     crate::convert_charset::convert_using(&value, &string_type, &target)
+}
+
+/// Go `builtinCoalesceTimeSig` and `builtinCoalesceDurationSig` stamp the
+/// value they pick with the result's precision (`SetFsp`), without rounding.
+fn coalesce_precision(function: &ScalarFunction, mut value: Datum) -> Datum {
+    let fsp = || match function.get_static_type().map(tidb_datatype::FieldType::decimal) {
+        None | Some(tidb_datatype::UNSPECIFIED_LENGTH) => 0,
+        Some(decimal) => decimal,
+    };
+    match &mut value {
+        Datum::Time(time) => {
+            let _ = time.set_fsp(fsp());
+        }
+        Datum::Duration(duration) => {
+            *duration = tidb_datatype::MySqlDuration::from_raw_parts(duration.nanoseconds(), fsp());
+        }
+        _ => {}
+    }
+    value
+}
+
+/// What a kernel sees for an argument that Go's `evalX` returns before
+/// evaluating: NULL, or an empty binary string where only the type matters
+/// (`builtinEltSig` is binary when any candidate is).
+fn unread_argument(arg: &Expression) -> Datum {
+    if arg.static_type().is_some_and(FieldType::is_binary_string) {
+        Datum::new_bytes_datum(Vec::new())
+    } else {
+        Datum::Null
+    }
 }
 
 /// An argument as the signature's `Eval{Int,Real}` reads it. The build casts
@@ -1637,6 +1706,7 @@ impl PbBuiltin {
                     EvalType::Datetime | EvalType::Timestamp => {
                         let (tp, fsp) = match field.code() {
                             tidb_datatype::FieldTypeCode::Date => (tidb_datatype::TimeType::Date, 0),
+                            tidb_datatype::FieldTypeCode::Timestamp => (tidb_datatype::TimeType::Timestamp, fsp),
                             _ => (tidb_datatype::TimeType::DateTime, fsp),
                         };
                         crate::cast::cast_to_time_in(&value, args[0].static_type(), ctx, tp, fsp, vectorized)
@@ -1648,6 +1718,41 @@ impl PbBuiltin {
                     _ => Err(EvalError::Unsupported("protobuf cast target")),
                 }
     }
+
+    /// Whether Go's row evaluator returns at a NULL argument `index` without
+    /// evaluating the arguments after it. Nearly every one does.
+    fn null_ends_arguments(self, function: &ScalarFunction, index: usize) -> bool {
+        use ScalarFuncSig::*;
+        match self.signature {
+            // Go `builtinNameConst*Sig`s have no signature of their own and
+            // read the second argument alone.
+            _ if function.func_name.lowercase() == "name_const" => false,
+            // FROM_UNIXTIME reads its format first.
+            Char | JsonMergePatchSig | JsonArraySig | FromUnixTime2Arg => false,
+            JsonObjectSig => index % 2 == 0,
+            ConcatWs | MakeSet => index == 0,
+            JsonSetSig | JsonInsertSig | JsonReplaceSig | JsonArrayInsertSig
+            | JsonArrayAppendSig => index == 0 || index % 2 == 1,
+            JsonSearchSig => index != 3,
+            _ => true,
+        }
+    }
+
+    /// Whether Go evaluates argument `index` given the ones before it: ELT and
+    /// MAKE_SET read only the arguments that the first one picks.
+    fn reads_argument(self, values: &[Datum], index: usize) -> bool {
+        let Some(first) = values.first() else {
+            return true;
+        };
+        match self.signature {
+            ScalarFuncSig::Elt => usize::try_from(crate::cast::to_i64_signed(first)) == Ok(index),
+            ScalarFuncSig::MakeSet => {
+                index <= 64 && crate::cast::to_i64_signed(first) & (1 << (index - 1)) != 0
+            }
+            _ => true,
+        }
+    }
+
 
     fn eval_borrowed_string(
         self,
@@ -1907,7 +2012,7 @@ impl PbBuiltin {
                 for index in 0..args.len() {
                     let value = typed_argument(index, domain)?;
                     if !value.is_null() {
-                        return Ok(value);
+                        return Ok(coalesce_precision(function, value));
                     }
                 }
                 Ok(Datum::Null)
@@ -2105,6 +2210,14 @@ impl PbBuiltin {
                 };
                 self.cast_value(function, value, ctx)
             }
+            Kernel::Method(_)
+                if matches!(
+                    self.signature,
+                    ScalarFuncSig::FieldInt | ScalarFuncSig::FieldReal | ScalarFuncSig::FieldString
+                ) =>
+            {
+                field_row(function, ctx, row)
+            }
             Kernel::Regexp => function.eval_regexp_like(ctx, row),
             Kernel::RegexpFamily(name) if args.len() <= 6 => {
                 if let Some(result) = self.eval_borrowed_string(function, ctx, row)? {
@@ -2142,15 +2255,24 @@ impl PbBuiltin {
                     return Ok(result);
                 }
                 let mut values = Vec::with_capacity(args.len());
-                for arg in args {
+                for (index, arg) in args.iter().enumerate() {
+                    if !self.reads_argument(&values, index) {
+                        values.push(unread_argument(arg));
+                        continue;
+                    }
                     let value = signature_argument(arg.eval_arg(ctx, row)?);
+                    let null = value.is_null();
                     // The root tier's evaluators read a NULL argument
                     // themselves: Go `builtinConcatWSSig` skips a NULL member
                     // and `builtinWeekWithModeSig` reads a NULL mode as 0.
-                    if value.is_null() && !matches!(kernel, Kernel::Json | Kernel::Values(_) | Kernel::Method(_)) {
+                    if null && !matches!(kernel, Kernel::Json | Kernel::Values(_) | Kernel::Method(_)) {
                         return Ok(Datum::Null);
                     }
                     values.push(value);
+                    if null && self.null_ends_arguments(function, index) {
+                        values.extend(args[index + 1..].iter().map(unread_argument));
+                        break;
+                    }
                 }
                 let result = self.eval_values(function, values, ctx)?;
                 match self.signature {

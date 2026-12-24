@@ -81,9 +81,8 @@ fn note_string_truncation(ctx: &dyn Columns, datum: &Datum) -> Result<(), ()> {
             return Ok(());
         }
     };
-    let text = String::from_utf8_lossy(bytes);
-    let text = tidb_datatype::float_warning_input(&text);
-    if tidb_datatype::str_to_float(text, false).event.is_none() {
+    let text = tidb_datatype::float_warning_input(bytes);
+    if tidb_datatype::str_to_float(&*text, false).event.is_none() {
         return Ok(());
     }
     crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("DOUBLE", &text))
@@ -1005,7 +1004,7 @@ mod tests {
                 "2011-11-06 02:00:00",
             ),
             (
-                tidb_datatype::SessionTimeZone::Named(chrono_tz::America::Los_Angeles),
+                tidb_datatype::SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap()),
                 "2011-03-13 03:00:00",
                 "2011-11-06 01:00:00",
             ),

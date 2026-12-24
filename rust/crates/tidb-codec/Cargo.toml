@@ -40,7 +40,7 @@ tidb-charset = { path = "../tidb-charset" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-chunk = { path = "../tidb-chunk" }
 chrono.workspace = true
-chrono-tz.workspace = true
+tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }
 tidb-datatype = { path = "../tidb-datatype" }
 
 [[test]]

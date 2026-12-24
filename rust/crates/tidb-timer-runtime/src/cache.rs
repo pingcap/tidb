@@ -43,7 +43,7 @@ pub enum RuntimeProcStatus {
 /// The sentinel Go writes as `time.Date(2999, 1, 1, 0, 0, 0, 0, time.UTC)`:
 /// "far enough in the future that this timer is never up".
 pub fn never_try_trigger_time() -> GoTime {
-    GoTime::date(2999, 1, 1, 0, 0, 0, 0, &TimeZone::Named(chrono_tz::Tz::UTC))
+    GoTime::date(2999, 1, 1, 0, 0, 0, 0, &TimeZone::Named(tidb_go_zoneinfo::Location::UTC))
 }
 
 /// Go `timerCacheItem`.

@@ -872,7 +872,7 @@ impl SessionContext for MockSession {
     }
 
     fn location(&self) -> TimeZone {
-        TimeZone::Named(chrono_tz::Tz::UTC)
+        TimeZone::Named(tidb_go_zoneinfo::Location::UTC)
     }
 
     fn get_global_system_var(&self, _name: &str) -> Result<String> {

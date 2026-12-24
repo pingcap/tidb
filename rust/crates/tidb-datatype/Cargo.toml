@@ -22,7 +22,7 @@ tidb-context = { path = "../tidb-context" }
 tidb-mysql = { path = "../tidb-mysql" }
 bytes.workspace = true
 chrono.workspace = true
-chrono-tz.workspace = true
+tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }
 itoa = "1"
 memchr = "2"
 num-bigint = "0.4"

@@ -51,14 +51,14 @@ impl Datum {
             // the lossy view reads the same value (`WHERE from_base64('test')`
             // is false, not an error).
             Self::String(value) => {
-                let parsed = str_to_float(&String::from_utf8_lossy(value.bytes()), false);
+                let parsed = str_to_float(value.bytes(), false);
                 Converted {
                     value: i64::from(parsed.value != 0.0),
                     event: parsed.event,
                 }
             }
             Self::Bytes(value) => {
-                let parsed = str_to_float(&String::from_utf8_lossy(value), false);
+                let parsed = str_to_float(value, false);
                 Converted {
                     value: i64::from(parsed.value != 0.0),
                     event: parsed.event,
@@ -143,8 +143,8 @@ impl Datum {
                         .then_some(ScalarConversionEvent::Truncated),
                 }
             }
-            Self::String(value) => str_to_int(value.as_utf8()?, false),
-            Self::Bytes(value) => str_to_int(std::str::from_utf8(value)?, false),
+            Self::String(value) => str_to_int(value.bytes(), false),
+            Self::Bytes(value) => str_to_int(value, false),
             // Go `toSignedInteger`'s temporal arms round the TEMPORAL value
             // to `DefaultFsp` FIRST and only then render it as a number, so a
             // fractional carry propagates through the sexagesimal fields
@@ -215,8 +215,8 @@ impl Datum {
                 value: f64::from(*value as f32),
                 event: None,
             },
-            Self::String(value) => str_to_float(value.as_utf8()?, false),
-            Self::Bytes(value) => str_to_float(std::str::from_utf8(value)?, false),
+            Self::String(value) => str_to_float(value.bytes(), false),
+            Self::Bytes(value) => str_to_float(value, false),
             Self::Time(value) => Converted {
                 value: value.to_number().to_f64(),
                 event: None,
@@ -384,10 +384,8 @@ impl Datum {
             Self::UInt(value) => BinaryJSONValue::Uint64(*value),
             Self::Real(value) | Self::Float32(value) => BinaryJSONValue::Float64(*value),
             Self::Decimal(value) => BinaryJSONValue::Float64(value.to_f64()),
-            Self::String(value) => BinaryJSONValue::String(value.as_utf8()?.to_owned()),
-            Self::Bytes(value) => BinaryJSONValue::String(std::str::from_utf8(value)?.to_owned()),
-            Self::BinaryLiteral(value) | Self::Bit(value) => {
-                BinaryJSONValue::String(std::str::from_utf8(value.as_bytes())?.to_owned())
+            Self::String(_) | Self::Bytes(_) | Self::BinaryLiteral(_) | Self::Bit(_) => {
+                BinaryJSONValue::String(tidb_goruntime::go_utf8_text(self.go_bytes()).into_owned())
             }
             Self::Null => BinaryJSONValue::Null,
             Self::Time(value) => BinaryJSONValue::Time(*value),
@@ -567,7 +565,7 @@ mod tests {
             false,
             true,
             false,
-            &chrono_tz::UTC,
+            &tidb_go_zoneinfo::Location::UTC,
         )
         .unwrap()
         .time;

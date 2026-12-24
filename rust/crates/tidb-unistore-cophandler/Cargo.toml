@@ -22,7 +22,7 @@ tidb-unistore-dbreader = { path = "../tidb-unistore-dbreader" }
 tidb-unistore-kverrors = { path = "../tidb-unistore-kverrors" }
 tidb-rowcodec = { path = "../tidb-rowcodec" }
 chrono.workspace = true
-chrono-tz.workspace = true
+tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }
 tidb-codec = { path = "../tidb-codec" }
 tidb-context = { path = "../tidb-context" }
 tidb-chunk = { path = "../tidb-chunk" }

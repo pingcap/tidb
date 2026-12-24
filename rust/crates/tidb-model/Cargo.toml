@@ -29,7 +29,7 @@ tidb-mysql = { path = "../tidb-mysql" }
 tidb-parser = { path = "../tidb-parser" }
 tidb-lexer = { path = "../tidb-lexer" }
 chrono = { workspace = true }
-chrono-tz = { workspace = true }
+tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }
 serde = { workspace = true }
 # Go's interface{} decoder requires correctly rounded binary64 values for every
 # JSON number, including hard decimals. Keep that behavior local to model JSON.

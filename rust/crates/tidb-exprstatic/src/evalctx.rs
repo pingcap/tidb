@@ -384,7 +384,7 @@ impl EvalContext {
             warn_handler: Arc::new(StaticWarnHandler::new(0)),
             sql_mode: default_sql_mode(),
             flags: STRICT_FLAGS,
-            location: TimeZone::Named(chrono_tz::Tz::UTC),
+            location: TimeZone::Named(tidb_go_zoneinfo::Location::UTC),
             level_map: LevelMap::strict(),
             current_db: String::new(),
             current_time: Arc::new(TimeOnce::new(None)),
@@ -949,7 +949,7 @@ mod tests {
     // Go `checkDefaultStaticEvalCtx`.
     fn check_default_static_eval_ctx(ctx: &EvalContext) {
         assert_eq!(ctx.sql_mode(), get_sql_mode(DefaultSQLMode).unwrap());
-        assert_eq!(*ctx.location(), TimeZone::Named(chrono_tz::Tz::UTC));
+        assert_eq!(*ctx.location(), TimeZone::Named(tidb_go_zoneinfo::Location::UTC));
         assert_eq!(ctx.type_flags(), STRICT_FLAGS);
         assert_eq!(ctx.type_ctx().flags(), STRICT_FLAGS);
         assert_eq!(ctx.type_ctx().location().name(), "UTC");
@@ -1142,7 +1142,7 @@ mod tests {
         // The third succeeds.
         let got = ctx.current_time().unwrap();
         assert_eq!(got.timestamp_nanos_opt(), time.timestamp_nanos_opt());
-        assert_eq!(*ctx.location(), TimeZone::Named(chrono_tz::Tz::UTC));
+        assert_eq!(*ctx.location(), TimeZone::Named(tidb_go_zoneinfo::Location::UTC));
         assert_eq!(calls.load(Ordering::SeqCst), 3);
 
         // And is cached: the inner function is not called again.
@@ -1437,7 +1437,7 @@ mod tests {
                     .with_skip_ascii_check(true),
             ),
             with_err_level_map(LevelMap::strict()),
-            with_location(TimeZone::Named(chrono_tz::Tz::UTC)),
+            with_location(TimeZone::Named(tidb_go_zoneinfo::Location::UTC)),
             with_current_db("db1"),
             with_current_time(Arc::new(|| Ok(Utc::now()))),
             with_max_allowed_packet(12345),

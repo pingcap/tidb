@@ -38,6 +38,7 @@ tidb-context = { path = "../tidb-context" }
 tidb-config = { path = "../tidb-config" }
 tidb-config-deploymode = { path = "../tidb-config-deploymode" }
 tidb-encrypt = { path = "../tidb-encrypt" }
+tidb-go-jsonschema = { path = "../tidb-go-jsonschema" }
 tidb-go-regexp = { path = "../tidb-go-regexp" }
 tidb-mathutil = { path = "../tidb-mathutil" }
 tidb-password-validation = { path = "../tidb-password-validation" }
@@ -68,14 +69,11 @@ simdutf8 = { version = "0.1.5", features = ["aarch64_neon"] }
 base64-simd = "0.8"
 getrandom = { workspace = true }
 chrono = { workspace = true }
-chrono-tz = { workspace = true }
-jiff = { version = "1", features = ["tzdb-bundle-always"] }
+tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }
 regex = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
 serde_json = { workspace = true }
-jsonschema = { workspace = true }
-reqwest = { workspace = true }
 prost = { workspace = true }
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]

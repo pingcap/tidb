@@ -60,7 +60,7 @@ pub(super) fn read_global(state: &ClusterStatsSessionState, name: &str) -> Resul
 fn location_of(state: &ClusterStatsSessionState) -> TimeZone {
     state
         .with_session(|session| Ok(time_zone_of(session.session.vars().session_time_zone())))
-        .unwrap_or(TimeZone::Named(chrono_tz::Tz::UTC))
+        .unwrap_or(TimeZone::Named(tidb_go_zoneinfo::Location::UTC))
 }
 
 impl tidb_timer_tablestore::store::SessionContext for ClusterStatsSessionContext {

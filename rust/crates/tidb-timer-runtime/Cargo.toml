@@ -16,7 +16,7 @@ tidb-timer = { path = "../tidb-timer" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-timeutil = { path = "../tidb-timeutil" }
 chrono.workspace = true
-chrono-tz.workspace = true
+tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }
 tidb-log = { path = "../tidb-log" }
 
 [[test]]

@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 
 /// Go `time.UTC`, the zone these source tests encode and decode in.
-const UTC: tidb_datatype::SessionTimeZone = tidb_datatype::SessionTimeZone::Named(chrono_tz::UTC);
+const UTC: tidb_datatype::SessionTimeZone = tidb_datatype::SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC);
 use tidb_codec::{cut_one, decode_int, decode_one, encode_bytes, encode_int, encode_key, encode_value, Encoder, BYTES_FLAG, DECIMAL_FLAG};
 use tidb_tablecodec::table_key::decode_table_id;
 use tidb_rowcodec::{encode_row, ColumnInfo};

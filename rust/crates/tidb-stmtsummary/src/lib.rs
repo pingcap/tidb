@@ -96,7 +96,7 @@
 //!   Go's `types.NewDatum(any)` would build from its `any`.
 //!
 //!   [`Datum`]: tidb_datatype::Datum
-//! - `*time.Location` narrows to `chrono_tz::Tz`; `[]*model.ColumnInfo` and
+//! - `*time.Location` narrows to `tidb_go_zoneinfo::Location`; `[]*model.ColumnInfo` and
 //!   `*auth.UserIdentity` are the real `tidb_model::ColumnInfo` and
 //!   `tidb_parser::auth::UserIdentity`.
 //! - `logutil.BgLogger()` has no boundary here: a `plancodec::DecodePlan`

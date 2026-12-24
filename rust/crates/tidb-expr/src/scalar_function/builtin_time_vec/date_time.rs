@@ -89,7 +89,6 @@ pub(super) fn parse_operand(text: &[u8], ctx: &dyn Columns) -> Option<MySqlDurat
     if !add_sub::is_duration(text) {
         return None;
     }
-    let text = std::str::from_utf8(text).expect("duration pattern is ASCII");
     let fsp = i64::from(add_sub::get_fsp_4_time_add_sub(text));
     text::parse_text_duration(text, fsp, ctx)
 }
@@ -140,7 +139,6 @@ fn add_clock_text(
     if time.core_time().year() == 0 || !add_sub::is_duration(text) {
         return Ok(None);
     }
-    let text = std::str::from_utf8(text).expect("duration pattern is ASCII");
     let fsp = i64::from(tidb_datatype::get_fsp(text));
     let Some(delta) = text::read_duration_text(text, fsp, ctx) else {
         ctx.handle_truncate_error(text::duration_parse_error(text))?;
@@ -405,7 +403,7 @@ fn parse_timestamp(
                 );
                 return Ok(Time::new(core, TimeType::DateTime, i64::from(time.fsp())).ok());
             }
-            std::borrow::Cow::Owned(time.to_string())
+            std::borrow::Cow::Owned(time.to_string().into_bytes())
         }
         EvalType::Int => {
             let value = i64::from_ne_bytes(bytes.try_into().expect("BIGINT cell width"));
@@ -420,9 +418,9 @@ fn parse_timestamp(
             ) {
                 return Ok(Some(parsed.time));
             }
-            std::borrow::Cow::Owned(value.to_string())
+            std::borrow::Cow::Owned(value.to_string().into_bytes())
         }
-        _ => String::from_utf8_lossy(bytes),
+        _ => std::borrow::Cow::Borrowed(bytes),
     };
     let fsp = i64::from(tidb_datatype::get_fsp(&text));
     match tidb_datatype::parse_time_with_flags(
@@ -437,7 +435,7 @@ fn parse_timestamp(
             if parsed.truncated {
                 ctx.append_go_warning(
                     &types_errors::ERR_TRUNCATED_WRONG_VAL,
-                    &tidb_datatype::types_errors::truncated_wrong_value_text("datetime", &text),
+                    &tidb_datatype::types_errors::truncated_wrong_value_text("datetime", String::from_utf8_lossy(&text)),
                 );
             }
             Ok(Some(parsed.time))

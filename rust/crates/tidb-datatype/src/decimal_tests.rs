@@ -1473,7 +1473,7 @@ fn test_from_string_my_decimal() {
             Some(DecimalParseError::Truncated),
         ),
     ] {
-        let (decimal, actual_error) = Decimal::parse_mysql_with_word_limit(input, 1);
+        let (decimal, actual_error) = Decimal::parse_mysql_with_word_limit(input.as_bytes(), 1);
         assert_eq!(actual_error, error, "{input}");
         assert_eq!(decimal.to_string(), output, "{input}");
     }

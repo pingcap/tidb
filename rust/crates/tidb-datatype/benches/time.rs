@@ -37,7 +37,7 @@ fn main() {
         return;
     }
 
-    let timezone = chrono_tz::UTC;
+    let timezone = tidb_go_zoneinfo::Location::UTC;
     let time = Time::new(
         CoreTime::from_date(2017, 1, 18, 0, 0, 0, 0),
         TimeType::Timestamp,

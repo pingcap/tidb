@@ -21,7 +21,7 @@ use std::any::Any;
 use std::borrow::Cow;
 
 use chrono::{TimeZone, Utc};
-use chrono_tz::Tz;
+use tidb_go_zoneinfo::Location;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{
     parse_enum_value, parse_set_value, peek_vector_float32, BinaryJSON, BinaryLiteral, BinaryLiteralWidth, Datum,
@@ -118,8 +118,8 @@ fn timezone_is_utc<TZ: TimeZone + 'static>(timezone: &TZ) -> bool {
     let timezone = timezone as &dyn Any;
     timezone.is::<Utc>()
         || timezone
-            .downcast_ref::<Tz>()
-            .is_some_and(|timezone| *timezone == Tz::UTC)
+            .downcast_ref::<Location>()
+            .is_some_and(|timezone| *timezone == Location::UTC)
         || timezone
             .downcast_ref::<SessionTimeZone>()
             .is_some_and(SessionTimeZone::is_utc)

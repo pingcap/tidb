@@ -290,17 +290,18 @@ pub(crate) fn time(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, EvalErro
     let Some(value) = crate::arg_eval_type::eval_string_bytes(&vals[0])? else {
         return Ok(Datum::Null);
     };
-    time_text(&String::from_utf8_lossy(value), cols).map(Datum::Duration)
+    time_text(value, cols).map(Datum::Duration)
 }
 
-pub(crate) fn time_text(value: &str, cols: &dyn Columns) -> Result<tidb_datatype::MySqlDuration, EvalError> {
+pub(crate) fn time_text(value: &[u8], cols: &dyn Columns) -> Result<tidb_datatype::MySqlDuration, EvalError> {
     use tidb_datatype::{DurationParseError, MySqlDuration};
     // Counted from the FIRST dot, unlike `types.GetFsp`.
     let fsp = value
-        .find('.')
+        .iter()
+        .position(|byte| *byte == b'.')
         .map_or(0, |dot| (value.len() - dot - 1).min(6) as i64);
-    let trimmed = value.trim();
-    let (duration, truncated) = match tidb_datatype::parse_duration(trimmed.as_bytes(), fsp) {
+    let trimmed = tidb_goruntime::go_unicode::trim_space(value);
+    let (duration, truncated) = match tidb_datatype::parse_duration(trimmed, fsp) {
         Ok(parsed) => (
             MySqlDuration::from_raw_parts(parsed.nanoseconds(), parsed.fsp()),
             parsed.event().is_some(),
@@ -313,7 +314,7 @@ pub(crate) fn time_text(value: &str, cols: &dyn Columns) -> Result<tidb_datatype
     };
     if truncated {
         cols.handle_truncate_error(tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL.generate(
-            tidb_datatype::types_errors::truncated_wrong_value_text("time", &value),
+            tidb_datatype::types_errors::truncated_wrong_value_text("time", String::from_utf8_lossy(value)),
         ))?;
     }
     Ok(duration)

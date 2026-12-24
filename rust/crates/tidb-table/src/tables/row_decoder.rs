@@ -1107,7 +1107,7 @@ mod tests {
         let columns: Vec<_> = ids.iter().zip(&types).map(|(id, field)| column(*id, field.clone())).collect();
         let nulls = vec![Datum::Null; types.len()];
         let handle = TableHandle::Int(7);
-        for zone in [SessionTimeZone::utc(), SessionTimeZone::Named(chrono_tz::Tz::Asia__Shanghai)] {
+        for zone in [SessionTimeZone::utc(), SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("Asia/Shanghai").unwrap())] {
             let table = TableCommon::new(21, columns.clone());
             let values = decoded_both_ways(&table, &handle, &encode(&zone, &ids, &stored), &zone);
             for ((value, stored), field) in values.iter().zip(&stored).zip(&types) {

@@ -52,7 +52,7 @@ use tidb_unistore_dbreader::{
 };
 
 use crate::eval_context::RequestEvalContext;
-use crate::{condition_holds, CopExecError, RegionAggregator, SimpleExpr, TopNSpec};
+use crate::{CopExecError, RegionAggregator, SimpleExpr, TopNSpec};
 
 /// Go `DefaultBatchSize`: the capacity of every chunk an executor allocates.
 pub(crate) const DEFAULT_BATCH_SIZE: usize = 32;
@@ -419,15 +419,14 @@ impl TableRowDecoder {
             } else if !column.default_val().is_empty() {
                 // Go's decoder default: a row written before the column
                 // existed answers the encoded origin default.
-                match tidb_codec::decode(column.default_val(), 1) {
-                    Ok(mut datums) if !datums.is_empty() => row.push(datums.remove(0)),
-                    _ => {
-                        return Err(other(format!(
-                            "invalid default value bytes for column {}",
-                            column.column_id()
-                        )))
-                    }
-                }
+                row.push(
+                    tidb_tablecodec::decode_column_value(
+                        column.default_val(),
+                        &self.column_types[&column.column_id()],
+                        Some(&self.time_zone),
+                    )
+                    .map_err(|err| other(format!("decode default value failed: {err:?}")))?,
+                );
             } else {
                 row.push(Datum::Null);
             }
@@ -1644,7 +1643,7 @@ impl<'a> MppExec<'a> for AggExec<'a> {
 /// Go `selExec`.
 pub(crate) struct SelExec<'a> {
     pub(crate) base: BaseMppExec<'a>,
-    pub(crate) conditions: Vec<SimpleExpr>,
+    pub(crate) conditions: Vec<tidb_expr::expression::Expression>,
 }
 
 impl<'a> MppExec<'a> for SelExec<'a> {
@@ -1669,18 +1668,21 @@ impl<'a> MppExec<'a> for SelExec<'a> {
                 Some(chk) if !chk.is_empty() => chk,
                 _ => break,
             };
-            // Go `expression.VectorizedFilter`: each condition over the
-            // chunk's rows the earlier ones kept, so a later condition never
-            // sees a rejected row and the first error is the earliest
-            // condition's.
-            let mut selected = vec![true; chk.len()];
-            for condition in &self.conditions {
-                for (row, keep) in chk.iter().zip(selected.iter_mut()) {
-                    if *keep {
-                        *keep = condition_holds(condition, row, &self.base.sctx)?;
-                    }
+            let types = self.base.children[0].get_field_types();
+            let mut input = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(types, chk.len());
+            for row in &chk {
+                for (index, value) in row.iter().enumerate() {
+                    input.append_datum(index, value);
                 }
             }
+            let selected = tidb_expr::evaluator::vectorized_filter_in_place(
+                self.base.sctx.as_ref(),
+                true,
+                &self.conditions,
+                &mut input,
+                Vec::new(),
+            )
+            .map_err(CopExecError::from)?;
             for (row, keep) in chk.into_iter().zip(selected) {
                 if keep {
                     ret.push(row);

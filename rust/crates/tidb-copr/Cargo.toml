@@ -64,7 +64,7 @@ tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-sessionctx = { path = "../tidb-sessionctx", features = ["test-util"] }
 tidb-infoschema-perfschema = { path = "../tidb-infoschema-perfschema" }
 tidb-table = { path = "../tidb-table", features = ["test-util"] }
-chrono-tz.workspace = true
+tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-model = { path = "../tidb-model" }

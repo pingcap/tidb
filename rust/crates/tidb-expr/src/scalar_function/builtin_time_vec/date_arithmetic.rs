@@ -291,8 +291,7 @@ fn date(unit: &str, value: Datum, ctx: &dyn Columns) -> Result<Datum, EvalError>
             tidb_datatype::parse_time_from_decimal(number, zero, invalid, &zone)
         }
         value => {
-            let bytes = crate::arg_eval_type::eval_string(value)?.expect("date string");
-            let text = tidb_goruntime::GoString::from_bytes(bytes).to_utf8_lossy_go();
+            let text = crate::arg_eval_type::eval_string(value)?.expect("date string");
             let kind = if !clock && tidb_datatype::is_date_format(&text) {
                 TimeType::Date
             } else {
@@ -327,8 +326,7 @@ fn date(unit: &str, value: Datum, ctx: &dyn Columns) -> Result<Datum, EvalError>
                     }
                 }
                 _ => {
-                    let bytes = crate::arg_eval_type::eval_string(&value)?.expect("date string");
-                    let text = tidb_goruntime::GoString::from_bytes(bytes).to_utf8_lossy_go();
+                    let text = crate::arg_eval_type::eval_string(&value)?.expect("date string");
                     tidb_datatype::parse_time_error_text(
                         &text,
                         TimeType::DateTime,

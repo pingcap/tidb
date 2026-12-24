@@ -741,13 +741,14 @@ fn hhmmss_add_overflow(hhmmss: &mut [i64; 3]) {
 
 /// Parses the complete Go `ParseDuration` surface, including datetime fallback.
 pub fn parse_mysql_duration<TZ: TimeZone>(
-    input: &str,
+    input: impl AsRef<[u8]>,
     target_fsp: i64,
     timezone: &TZ,
     allow_zero_in_date: bool,
     allow_invalid_date: bool,
 ) -> Result<ParsedDuration, DurationValueError> {
-    match parse_duration(input.as_bytes(), target_fsp) {
+    let input = input.as_ref();
+    match parse_duration(input, target_fsp) {
         Ok(parsed) => Ok(parsed),
         Err(DurationParseError::DateTimeFallback(_)) => {
             // Go ParseDuration parses at the input's precision, extracts the

@@ -14,7 +14,10 @@
 
 //! Scalar conversion primitives transcreated from `pkg/types/convert.go`.
 
+use std::borrow::Cow;
 use std::fmt;
+
+use tidb_goruntime::go_unicode::trim_space;
 
 use crate::datum_convert::diagnostics::Diagnostics;
 
@@ -354,11 +357,16 @@ pub struct NumericPrefix {
 
 /// Returns the subject Go includes in a `Truncated incorrect DOUBLE value`
 /// diagnostic. `StrToFloat` trims Unicode whitespace before
-/// `getValidFloatPrefix`, and that helper shortens the same subject at the
-/// first NUL byte before formatting the error.
-pub fn float_warning_input(input: &str) -> &str {
-    let nul_cut = input.trim().split('\0').next().unwrap_or_default();
-    warning_subject_byte_cap(nul_cut)
+/// `getValidFloatPrefix`, and that helper shortens the same subject to the
+/// number it has read when it meets a NUL byte.
+pub fn float_warning_input(input: &(impl AsRef<[u8]> + ?Sized)) -> Cow<'_, str> {
+    let input = trim_space(input.as_ref());
+    let nul_cut = &input[..scan_float_prefix(input).effective_len];
+    // An input that is not UTF-8 is decoded after the cut, and only then grows.
+    match String::from_utf8_lossy(nul_cut) {
+        Cow::Borrowed(text) => Cow::Borrowed(warning_subject_byte_cap(text)),
+        Cow::Owned(_) => String::from_utf8_lossy(&nul_cut[..nul_cut.len().min(128)]),
+    }
 }
 
 /// Go's `ErrTruncatedWrongVal` template caps the quoted subject at 128 bytes
@@ -386,21 +394,22 @@ impl NumericPrefix {
     }
 }
 
-/// `getValidFloatPrefix` without hiding its truncation event in an error.
-pub fn valid_float_prefix(input: &str, is_function_cast: bool) -> NumericPrefix {
-    if is_function_cast && input.is_empty() {
-        return NumericPrefix {
-            value: "0".to_owned(),
-            truncated: false,
-        };
-    }
+/// What the loop of Go `getValidFloatPrefix` finds.
+struct FloatPrefix {
+    /// `validLen`.
+    valid_len: usize,
+    /// The length `s` is left with: a NUL byte cuts it to the valid part.
+    effective_len: usize,
+    /// The exponent is the last byte, which Go accepts and drops.
+    ends_with_exponent: bool,
+}
 
-    let bytes = input.as_bytes();
+fn scan_float_prefix(bytes: &[u8]) -> FloatPrefix {
     let mut saw_dot = false;
     let mut saw_digit = false;
-    let mut valid_len = 0;
     let mut exponent_index: Option<usize> = None;
-    let mut effective_len = bytes.len();
+    let mut prefix =
+        FloatPrefix { valid_len: 0, effective_len: bytes.len(), ends_with_exponent: false };
     for (index, byte) in bytes.iter().copied().enumerate() {
         match byte {
             b'+' | b'-'
@@ -410,35 +419,53 @@ pub fn valid_float_prefix(input: &str, is_function_cast: bool) -> NumericPrefix 
             b'.' => {
                 saw_dot = true;
                 if saw_digit {
-                    valid_len = index + 1;
+                    prefix.valid_len = index + 1;
                 }
             }
             b'e' | b'E' if !saw_digit || exponent_index.is_some() => break,
             b'e' | b'E' => {
                 exponent_index = Some(index);
-                if index + 1 == bytes.len() {
-                    return NumericPrefix {
-                        value: input[..index].to_owned(),
-                        truncated: false,
-                    };
-                }
+                prefix.ends_with_exponent = index + 1 == bytes.len();
             }
             0 => {
-                effective_len = valid_len;
+                prefix.effective_len = prefix.valid_len;
                 break;
             }
             b'0'..=b'9' => {
                 saw_digit = true;
-                valid_len = index + 1;
+                prefix.valid_len = index + 1;
             }
             _ => break,
         }
+    }
+    prefix
+}
+
+/// `getValidFloatPrefix` without hiding its truncation event in an error.
+pub fn valid_float_prefix(input: impl AsRef<[u8]>, is_function_cast: bool) -> NumericPrefix {
+    let bytes = input.as_ref();
+    let text = |length: usize| {
+        std::str::from_utf8(&bytes[..length]).expect("a numeric prefix is ASCII").to_owned()
+    };
+    if is_function_cast && bytes.is_empty() {
+        return NumericPrefix {
+            value: "0".to_owned(),
+            truncated: false,
+        };
+    }
+
+    let FloatPrefix { valid_len, effective_len, ends_with_exponent } = scan_float_prefix(bytes);
+    if ends_with_exponent {
+        return NumericPrefix {
+            value: text(bytes.len() - 1),
+            truncated: false,
+        };
     }
     NumericPrefix {
         value: if valid_len == 0 {
             "0".to_owned()
         } else {
-            input[..valid_len].to_owned()
+            text(valid_len)
         },
         truncated: valid_len == 0 || valid_len != effective_len,
     }
@@ -478,7 +505,7 @@ pub fn round_integer_string(next_fraction_digit: u8, integer: &str) -> String {
 /// by the Go caller for an exponent too large to materialize.
 pub fn float_string_to_integer_string(
     valid_float: &str,
-    original: &str,
+    original: impl AsRef<[u8]>,
 ) -> Result<String, (String, ScalarConversionError)> {
     let bytes = valid_float.as_bytes();
     let dot_index = bytes.iter().position(|byte| *byte == b'.');
@@ -527,7 +554,7 @@ pub fn float_string_to_integer_string(
             } else {
                 u64::MAX.to_string()
             };
-            (saturated, overflow(original, FieldTypeCode::LongLong))
+            (saturated, overflow(String::from_utf8_lossy(original.as_ref()), FieldTypeCode::LongLong))
         })?;
     integer_count += exponent;
     if exponent >= 0 && !(0..=21).contains(&integer_count) {
@@ -536,7 +563,7 @@ pub fn float_string_to_integer_string(
         } else {
             u64::MAX.to_string()
         };
-        return Err((saturated, overflow(original, FieldTypeCode::LongLong)));
+        return Err((saturated, overflow(String::from_utf8_lossy(original.as_ref()), FieldTypeCode::LongLong)));
     }
     if integer_count <= 0 {
         let mut integer = "0".to_owned();
@@ -633,9 +660,9 @@ pub fn valid_integer_prefix(
 /// sign is never the accepted prefix on its own. Returns the prefix and
 /// whether the scan consumed the whole input, which is the `validLen == 0 ||
 /// validLen != len(str)` condition Go hands to `Context.HandleTruncate`.
-fn function_cast_integer_prefix(input: &str) -> (String, bool) {
+fn function_cast_integer_prefix(input: &[u8]) -> (String, bool) {
     let mut valid_len = 0;
-    for (index, byte) in input.bytes().enumerate() {
+    for (index, byte) in input.iter().copied().enumerate() {
         if matches!(byte, b'+' | b'-') && index == 0 {
             continue;
         }
@@ -649,13 +676,13 @@ fn function_cast_integer_prefix(input: &str) -> (String, bool) {
     let prefix = if valid_len == 0 {
         "0".to_owned()
     } else {
-        input[..valid_len].to_owned()
+        std::str::from_utf8(&input[..valid_len]).expect("a numeric prefix is ASCII").to_owned()
     };
     (prefix, consumed_all)
 }
 
 /// `StrToInt`, preserving the best-effort value and truncation/overflow event.
-pub fn str_to_int(input: &str, is_function_cast: bool) -> Converted<i64> {
+pub fn str_to_int(input: impl AsRef<[u8]>, is_function_cast: bool) -> Converted<i64> {
     str_to_int_with_truncate_policy(input, is_function_cast, true)
 }
 
@@ -666,12 +693,12 @@ pub fn str_to_int(input: &str, is_function_cast: bool) -> Converted<i64> {
 /// decimal point or exponent into the BIGINT overflow result. When truncation
 /// is ignored or becomes a warning, Go continues through `floatStrToIntStr`.
 pub(crate) fn str_to_int_with_truncate_policy(
-    input: &str,
+    input: impl AsRef<[u8]>,
     is_function_cast: bool,
     truncate_as_warning: bool,
 ) -> Converted<i64> {
     str_to_int_reported(
-        input,
+        input.as_ref(),
         is_function_cast,
         truncate_as_warning,
         &mut crate::datum_convert::diagnostics::Diagnostics::new(None),
@@ -679,12 +706,12 @@ pub(crate) fn str_to_int_with_truncate_policy(
 }
 
 pub(crate) fn str_to_int_reported(
-    input: &str,
+    input: &[u8],
     is_function_cast: bool,
     truncate_as_warning: bool,
     diagnostics: &mut crate::datum_convert::diagnostics::Diagnostics<'_, '_>,
 ) -> Converted<i64> {
-    let input = input.trim();
+    let input = trim_space(input);
     let float = valid_float_prefix(input, is_function_cast);
     if float.truncated() {
         diagnostics.truncated_numeric_input(input);
@@ -737,7 +764,7 @@ pub(crate) fn str_to_int_reported(
 }
 
 /// `StrToUint`, including the source rule that only negative zero is valid.
-pub fn str_to_uint(input: &str, is_function_cast: bool) -> Converted<u64> {
+pub fn str_to_uint(input: impl AsRef<[u8]>, is_function_cast: bool) -> Converted<u64> {
     str_to_uint_with_truncate_policy(input, is_function_cast, true)
 }
 
@@ -745,12 +772,12 @@ pub fn str_to_uint(input: &str, is_function_cast: bool) -> Converted<u64> {
 /// [`str_to_int_with_truncate_policy`] for why strict truncation keeps the
 /// unrounded float prefix.
 pub(crate) fn str_to_uint_with_truncate_policy(
-    input: &str,
+    input: impl AsRef<[u8]>,
     is_function_cast: bool,
     truncate_as_warning: bool,
 ) -> Converted<u64> {
     str_to_uint_reported(
-        input,
+        input.as_ref(),
         is_function_cast,
         truncate_as_warning,
         &mut crate::datum_convert::diagnostics::Diagnostics::new(None),
@@ -758,12 +785,12 @@ pub(crate) fn str_to_uint_with_truncate_policy(
 }
 
 pub(crate) fn str_to_uint_reported(
-    input: &str,
+    input: &[u8],
     is_function_cast: bool,
     truncate_as_warning: bool,
     diagnostics: &mut crate::datum_convert::diagnostics::Diagnostics<'_, '_>,
 ) -> Converted<u64> {
-    let input = input.trim();
+    let input = trim_space(input);
     let float = valid_float_prefix(input, is_function_cast);
     if float.truncated() {
         diagnostics.truncated_numeric_input(input);
@@ -782,7 +809,7 @@ pub(crate) fn str_to_uint_reported(
             Err((value, error)) => {
                 diagnostics.error(|| {
                     crate::types_errors::ERR_OVERFLOW
-                        .generate(crate::types_errors::overflow_text("BIGINT", &input))
+                        .generate(crate::types_errors::overflow_text("BIGINT", String::from_utf8_lossy(input)))
                 });
                 prefix_error = Some(ScalarConversionEvent::Overflow(error));
                 value
@@ -840,20 +867,20 @@ pub(crate) fn str_to_uint_reported(
 }
 
 /// `StrToFloat`.
-pub fn str_to_float(input: &str, is_function_cast: bool) -> Converted<f64> {
+pub fn str_to_float(input: impl AsRef<[u8]>, is_function_cast: bool) -> Converted<f64> {
     str_to_float_reported(
-        input,
+        input.as_ref(),
         is_function_cast,
         &mut crate::datum_convert::diagnostics::Diagnostics::new(None),
     )
 }
 
 pub(crate) fn str_to_float_reported(
-    input: &str,
+    input: &[u8],
     is_function_cast: bool,
     diagnostics: &mut crate::datum_convert::diagnostics::Diagnostics<'_, '_>,
 ) -> Converted<f64> {
-    let input = input.trim();
+    let input = trim_space(input);
     let prefix = valid_float_prefix(input, is_function_cast);
     if prefix.truncated() {
         diagnostics.truncated_numeric_input(input);
@@ -862,7 +889,7 @@ pub(crate) fn str_to_float_reported(
         Ok(value) if value.is_infinite() => {
             // StrToFloat routes its range error independently of the prefix
             // error. Warning mode must retain both in their original order.
-            diagnostics.truncated_numeric_input(input);
+            diagnostics.numeric_input_out_of_range(input);
             Converted::truncated(if value.is_sign_positive() {
                 f64::MAX
             } else {
@@ -880,7 +907,7 @@ pub(crate) fn str_to_float_reported(
 
 /// `StrToDateTime`.
 pub fn str_to_datetime<TZ: chrono::TimeZone>(
-    input: &str,
+    input: impl AsRef<[u8]>,
     fsp: i64,
     timezone: &TZ,
 ) -> Result<Converted<Time>, crate::TimeError> {
@@ -897,7 +924,7 @@ pub fn str_to_datetime<TZ: chrono::TimeZone>(
 /// Unlike StrToDuration, this always produces TIME and rounds after extracting
 /// a datetime fallback's clock. The caller owns warning/error and NULL policy.
 pub fn parse_duration_with_flags<TZ: chrono::TimeZone>(
-    input: &str,
+    input: impl AsRef<[u8]>,
     fsp: i64,
     flags: ConversionFlags,
     timezone: &TZ,
@@ -910,12 +937,13 @@ pub fn parse_duration_with_flags<TZ: chrono::TimeZone>(
 /// drop as "Truncated incorrect datetime value" and the duration still
 /// parses. `append_warning` receives that message.
 pub fn parse_duration_in_context<TZ: chrono::TimeZone>(
-    input: &str,
+    input: impl AsRef<[u8]>,
     fsp: i64,
     flags: ConversionFlags,
     timezone: &TZ,
     append_warning: impl FnOnce(&str),
 ) -> Result<Converted<MySqlDuration>, crate::DurationValueError> {
+    let input = input.as_ref();
     let parsed = parse_mysql_duration(
         input,
         fsp,
@@ -924,7 +952,7 @@ pub fn parse_duration_in_context<TZ: chrono::TimeZone>(
         flags.ignore_invalid_date_err(),
     )?;
     if parsed.datetime_truncated() {
-        append_warning(&crate::types_errors::truncated_wrong_value_text("datetime", input.trim()));
+        append_warning(&crate::types_errors::truncated_wrong_value_text("datetime", String::from_utf8_lossy(trim_space(input))));
     }
     let value = MySqlDuration::from_nanoseconds(parsed.nanoseconds(), parsed.fsp())
         .map_err(crate::DurationParseError::InvalidFsp)
@@ -937,13 +965,14 @@ pub fn parse_duration_in_context<TZ: chrono::TimeZone>(
 
 /// `StrToDuration`.
 pub fn str_to_duration<TZ: chrono::TimeZone>(
-    input: &str,
+    input: impl AsRef<[u8]>,
     fsp: i64,
     timezone: &TZ,
 ) -> Result<Converted<DurationOrTime>, crate::DurationValueError> {
-    let input = input.trim();
-    let unsigned = input.strip_prefix('-').unwrap_or(input);
-    let integer_length = unsigned.find('.').unwrap_or(unsigned.len());
+    let input = trim_space(input.as_ref());
+    let unsigned = input.strip_prefix(b"-").unwrap_or(input);
+    let integer_length =
+        unsigned.iter().position(|byte| *byte == b'.').unwrap_or(unsigned.len());
     if integer_length >= 12 {
         if let Ok(parsed) = str_to_datetime(input, fsp, timezone) {
             return Ok(Converted {
@@ -961,7 +990,7 @@ pub fn str_to_duration<TZ: chrono::TimeZone>(
         event: parsed.event().and_then(|event| match event {
             crate::DurationParseEvent::Truncated => Some(ScalarConversionEvent::Truncated),
             crate::DurationParseEvent::Overflow(_) => Some(ScalarConversionEvent::Overflow(
-                overflow(input, FieldTypeCode::Duration),
+                overflow(String::from_utf8_lossy(input), FieldTypeCode::Duration),
             )),
             crate::DurationParseEvent::DateTimeFallback(_) => None,
         }),
@@ -987,7 +1016,7 @@ pub fn number_to_duration(
                 false,
                 false,
                 true,
-                &chrono_tz::UTC,
+                &tidb_go_zoneinfo::Location::UTC,
             ) {
                 return parsed.time.to_duration().map(Converted::exact);
             }
@@ -1146,10 +1175,9 @@ pub(crate) fn json_to_int_reported(
             }
         }
         JSON_TYPE_CODE_STRING => {
-            let text = std::str::from_utf8(json.as_string().expect("validated binary JSON string"))
-                .unwrap_or("");
+            let text = json.as_string().expect("validated binary JSON string");
             let warn = flags.truncate_as_warning() || flags.ignore_truncate_err();
-            return if text.len() > 1 && text.starts_with('-') {
+            return if text.len() > 1 && text.starts_with(b"-") {
                 str_to_int_reported(text, false, warn, diagnostics)
             } else {
                 let converted = str_to_uint_reported(text, false, warn, diagnostics);
@@ -1205,8 +1233,7 @@ pub(crate) fn json_to_float_reported(
             Converted::exact(json.as_f64().expect("validated binary JSON float"))
         }
         JSON_TYPE_CODE_STRING => {
-            let text = std::str::from_utf8(json.as_string().expect("validated binary JSON string"))
-                .unwrap_or("");
+            let text = json.as_string().expect("validated binary JSON string");
             str_to_float_reported(text, false, diagnostics)
         }
         _ => Converted::truncated(0.0),
@@ -1227,12 +1254,13 @@ pub(crate) fn json_to_float_reported(
 /// only by `convertDecimalStrToUint`) and materializes the exponent as literal
 /// zeros, so routing decimals through it turned `'1e9223372036854775807'` into a
 /// 9.2-exabyte allocation instead of Go's clamped 81 nines plus `ErrOverflow`.
-pub(crate) fn decimal_from_text(text: &str) -> Converted<Decimal> {
+pub(crate) fn decimal_from_text(text: impl AsRef<[u8]>) -> Converted<Decimal> {
+    let text = text.as_ref();
     let (value, error) = Decimal::parse_mysql(text);
     let event = match error {
         None => None,
         Some(crate::DecimalParseError::Overflow) => Some(ScalarConversionEvent::Overflow(
-            overflow(text, FieldTypeCode::NewDecimal),
+            overflow(String::from_utf8_lossy(text), FieldTypeCode::NewDecimal),
         )),
         Some(_) => Some(ScalarConversionEvent::Truncated),
     };
@@ -1558,6 +1586,9 @@ mod tests {
         assert_eq!(float_warning_input("\0 12"), "");
         assert_eq!(float_warning_input(" 12\0suffix "), "12");
         assert_eq!(float_warning_input(" 12abc "), "12abc");
+        // Only a NUL byte that the scan reaches cuts the text.
+        assert_eq!(float_warning_input("12x\0y"), "12x\0y");
+        assert_eq!(float_warning_input("+\0y"), "");
     }
 
     /// `pkg/types/convert_test.go:843` `TestGetValidInt`, first table: the
@@ -1949,7 +1980,7 @@ mod tests {
             ("00:00:00.000000", 6, true),
             ("00:00:00", 0, true),
         ] {
-            let actual = str_to_duration(input, fsp, &chrono_tz::UTC).unwrap();
+            let actual = str_to_duration(input, fsp, &tidb_go_zoneinfo::Location::UTC).unwrap();
             assert_eq!(
                 matches!(actual.value, DurationOrTime::Duration(_)),
                 is_duration,
@@ -2065,7 +2096,7 @@ mod tests {
             false,
             true,
             false,
-            &chrono_tz::UTC,
+            &tidb_go_zoneinfo::Location::UTC,
         )
         .unwrap()
         .time;

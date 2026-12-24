@@ -111,30 +111,7 @@ fn with_regexp_flags<T>(
     }
 
     evaluate(pattern, case_insensitive, multi_line, dot_matches_new_line)
-        .map_err(|error| err_regexp(&go_compile_error_text(pattern, &error)))
-}
-
-/// Go's `regexp.Compile` error text (`error parsing regexp: <code>: `<arg>``)
-/// for the failures this compatibility layer can name; anything else keeps the
-/// underlying reason after Go's prefix.
-fn go_compile_error_text(pattern: &str, reason: &str) -> String {
-    let code = if reason.contains("unclosed group") {
-        format!("missing closing ): `{pattern}`")
-    } else if reason.contains("unopened group") {
-        format!("unexpected ): `{pattern}`")
-    } else if reason.contains("incomplete escape sequence") || reason == "trailing backslash" {
-        "trailing backslash at end of expression: ``".to_owned()
-    } else if reason.contains("unclosed character class") {
-        let tail = pattern.rfind('[').map_or(pattern, |at| &pattern[at..]);
-        format!("missing closing ]: `{tail}`")
-    } else if reason.contains("repetition operator missing expression") {
-        "missing argument to repetition operator".to_owned()
-    } else if reason.contains("invalid repeat count") || reason.contains("repetition quantifier exceeds") {
-        "invalid repeat count".to_owned()
-    } else {
-        reason.lines().last().unwrap_or(reason).trim().to_owned()
-    };
-    format!("error parsing regexp: {code}")
+        .map_err(|error| err_regexp(&tidb_go_regexp::error_text(pattern, &error)))
 }
 
 /// Compiles one of TiDB's RE2-compatible regular expressions for the scalar

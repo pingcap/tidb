@@ -174,7 +174,7 @@ reqwest = { workspace = true, features = ["blocking"] }
 signal-hook = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
-chrono-tz = { workspace = true }
+tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }
 flate2 = { workspace = true }
 zstd.workspace = true
 snap.workspace = true

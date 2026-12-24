@@ -498,7 +498,7 @@ fn source_decimal_histogram_probes() {
 }
 
 fn parse_naive_datetime(text: &str) -> tidb_datatype::Time {
-    tidb_datatype::parse_datetime(text, &chrono_tz::UTC, false, false)
+    tidb_datatype::parse_datetime(text, &tidb_go_zoneinfo::Location::UTC, false, false)
         .expect("valid fixture datetime literal")
         .time
 }

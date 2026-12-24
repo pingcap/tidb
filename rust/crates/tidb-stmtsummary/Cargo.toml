@@ -19,7 +19,7 @@ tidb-plancodec = { path = "../tidb-plancodec" }
 tidb-redact = { path = "../tidb-redact" }
 tidb-ppcpuusage = { path = "../tidb-ppcpuusage" }
 chrono.workspace = true
-chrono-tz.workspace = true
+tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }
 serde.workspace = true
 serde_json.workspace = true
 tidb-config = { path = "../tidb-config" }

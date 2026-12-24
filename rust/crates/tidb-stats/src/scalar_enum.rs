@@ -14,7 +14,7 @@
 
 //! Small discrete-range enumeration from `pkg/statistics/scalar.go`.
 
-use chrono_tz::UTC;
+use tidb_go_zoneinfo::Location;
 use tidb_datatype::{CoreTime, Datum, MySqlDuration, TimeType};
 
 /// Go `maxNumStep`: ten or more returned values are not enumerated.
@@ -122,11 +122,11 @@ pub fn enum_range_values(
                 (date, 86_400_000_000_000_i64)
             } else {
                 (
-                    low.round_frac(i64::from(fsp), &UTC).ok()?,
+                    low.round_frac(i64::from(fsp), &Location::UTC).ok()?,
                     10_i64.pow(u32::from(6 - fsp)) * 1_000,
                 )
             };
-            let difference = high.sub(low, &UTC).ok()?.nanoseconds();
+            let difference = high.sub(low, &Location::UTC).ok()?.nanoseconds();
             let remaining = difference
                 .wrapping_div(step)
                 .wrapping_add(1)

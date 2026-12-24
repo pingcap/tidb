@@ -22,6 +22,8 @@
 //! once a name has reached a table, it binds the column references in that
 //! table's scope.
 
+#![recursion_limit = "256"]
+
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;

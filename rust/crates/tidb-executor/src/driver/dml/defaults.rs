@@ -275,7 +275,7 @@ mod source_tests {
         expected: Expected,
     ) {
         let ctx = crate::StmtContext::for_dml(false, strict, false).with_time_zone(
-            tidb_datatype::SessionTimeZone::Named(chrono_tz::America::Los_Angeles),
+            tidb_datatype::SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap()),
         );
         let meta = ColumnDefaultMeta {
             default_value,

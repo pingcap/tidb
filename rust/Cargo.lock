@@ -62,7 +62,6 @@ dependencies = [
  "const-random",
  "getrandom 0.4.3",
  "once_cell",
- "serde",
  "version_check",
  "zerocopy",
 ]
@@ -821,21 +820,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bit-set"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08807e080ed7f9d5433fa9b275196cfc35414f66a0c79d864dc51a0d825231a3"
-dependencies = [
- "bit-vec 0.8.0",
-]
-
-[[package]]
-name = "bit-vec"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
-
-[[package]]
 name = "bit-vec"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -859,12 +843,6 @@ dependencies = [
  "hybrid-array",
  "zeroize",
 ]
-
-[[package]]
-name = "borrow-or-share"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
 
 [[package]]
 name = "brotli"
@@ -892,12 +870,6 @@ name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
-
-[[package]]
-name = "bytecount"
-version = "0.6.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "175812e0be2bccb6abe50bb8d566126198344f707e304f45c648fd8f2cc0365e"
 
 [[package]]
 name = "byteorder"
@@ -1471,15 +1443,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "email_address"
-version = "0.2.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e079f19b08ca6239f47f8ba8509c11cf3ea30095831f7fed61441475edd8c449"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "encoding_rs"
 version = "0.8.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1565,17 +1528,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fancy-regex"
-version = "0.21.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4c0c707940e9d2a4b631e00c38ca68e562893adadfb411ec81e4dad22e052f2"
-dependencies = [
- "bit-set",
- "regex-automata",
- "regex-syntax",
-]
-
-[[package]]
 name = "farmhash"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1630,17 +1582,6 @@ dependencies = [
  "crc32fast",
  "miniz_oxide",
  "zlib-rs",
-]
-
-[[package]]
-name = "fluent-uri"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc74ac4d8359ae70623506d512209619e5cf8f347124910440dbc221714b328e"
-dependencies = [
- "borrow-or-share",
- "ref-cast",
- "serde",
 ]
 
 [[package]]
@@ -2275,7 +2216,6 @@ checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
 dependencies = [
  "jiff-core",
  "jiff-static",
- "jiff-tzdb",
  "jiff-tzdb-platform",
  "js-sys",
  "log",
@@ -2363,71 +2303,6 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "jsonschema"
-version = "0.66.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c61a58bdc092eb91bc2b8753f82109b0a317b892cc74da6e56141375da9326b"
-dependencies = [
- "ahash",
- "bytecount",
- "data-encoding",
- "email_address",
- "fancy-regex",
- "itoa",
- "jsonschema-graph",
- "jsonschema-regex",
- "jsonschema-value",
- "num-bigint",
- "num-integer",
- "num-traits",
- "percent-encoding",
- "referencing",
- "regex",
- "reqwest",
- "rustls",
- "serde",
- "serde_json",
- "strum",
- "unicode-general-category",
- "uuid-simd",
-]
-
-[[package]]
-name = "jsonschema-graph"
-version = "0.66.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad5e5b98294f58c524d65562fed8c6d50c6326f4d85bccebe2407e96a004a393"
-dependencies = [
- "ahash",
- "jsonschema-value",
- "referencing",
- "serde_json",
-]
-
-[[package]]
-name = "jsonschema-regex"
-version = "0.66.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f85528c391db0b0197f06b8ebae6e75896619651f94af94d0328488bbda0cad5"
-dependencies = [
- "regex-syntax",
-]
-
-[[package]]
-name = "jsonschema-value"
-version = "0.66.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a339befdd8d68a7f4c4d0a68cd31daf31808a292395a9a48d193c7cd02fa066"
-dependencies = [
- "ahash",
- "bytecount",
- "memchr",
- "num-traits",
- "serde_json",
- "zmij",
 ]
 
 [[package]]
@@ -2566,12 +2441,6 @@ checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
 ]
-
-[[package]]
-name = "micromap"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2a86d3146ed3995b5913c414f6664344b9617457320782e64f0bb44afd49d74"
 
 [[package]]
 name = "mime"
@@ -3512,42 +3381,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ref-cast"
-version = "1.0.26"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "216e8f773d7923bcba9ceb86a86c93cabb3903a11872fc3f138c49630e50b96d"
-dependencies = [
- "ref-cast-impl",
-]
-
-[[package]]
-name = "ref-cast-impl"
-version = "1.0.26"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c9283685feec7d69af75fb0e858d5e7378f33fe4fc699383b2916ab9273e03c"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.3",
-]
-
-[[package]]
-name = "referencing"
-version = "0.66.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfcf808dd79a497cf7fac45f1035de324b0a5e2b1da251f63bc7aef1590e6fd5"
-dependencies = [
- "ahash",
- "fluent-uri",
- "hashbrown 0.17.1",
- "itoa",
- "micromap",
- "parking_lot",
- "percent-encoding",
- "serde_json",
-]
-
-[[package]]
 name = "regex"
 version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3772,7 +3605,6 @@ dependencies = [
  "futures-channel",
  "futures-core",
  "futures-util",
- "h2",
  "http",
  "http-body",
  "http-body-util",
@@ -4347,27 +4179,6 @@ dependencies = [
  "libc",
  "psm",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "strum"
-version = "0.28.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9628de9b8791db39ceda2b119bbe13134770b56c138ec1d3af810d045c04f9bd"
-dependencies = [
- "strum_macros",
-]
-
-[[package]]
-name = "strum_macros"
-version = "0.28.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab85eea0270ee17587ed4156089e10b9e6880ee688791d45a905f5b1ca36f664"
-dependencies = [
- "heck",
- "proc-macro2",
- "quote",
- "syn 2.0.118",
 ]
 
 [[package]]
@@ -5173,7 +4984,6 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "chrono",
- "chrono-tz",
  "crc32fast",
  "tidb-allocator-stats",
  "tidb-cgroup",
@@ -5184,6 +4994,7 @@ dependencies = [
  "tidb-disk",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-go-zoneinfo",
  "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
@@ -5298,7 +5109,6 @@ dependencies = [
 name = "tidb-copr"
 version = "0.0.0"
 dependencies = [
- "chrono-tz",
  "futures",
  "prost",
  "tidb-allocator-stats",
@@ -5330,6 +5140,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-fastrand",
  "tidb-go-strconv",
+ "tidb-go-zoneinfo",
  "tidb-gocontext",
  "tidb-goruntime",
  "tidb-infoschema",
@@ -5476,7 +5287,6 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "chrono",
- "chrono-tz",
  "itoa",
  "memchr",
  "num-bigint",
@@ -5497,6 +5307,7 @@ dependencies = [
  "tidb-errno",
  "tidb-failpoint",
  "tidb-go-strconv",
+ "tidb-go-zoneinfo",
  "tidb-goruntime",
  "tidb-hack",
  "tidb-intest",
@@ -5533,7 +5344,6 @@ version = "0.0.0"
 dependencies = [
  "base64",
  "chrono",
- "chrono-tz",
  "foldhash 0.2.0",
  "hex",
  "serde",
@@ -5597,6 +5407,7 @@ dependencies = [
  "tidb-go-rand",
  "tidb-go-strconv",
  "tidb-go-time-layout",
+ "tidb-go-zoneinfo",
  "tidb-gocontext",
  "tidb-goruntime",
  "tidb-hack",
@@ -6316,14 +6127,10 @@ dependencies = [
  "base64-simd",
  "base64ct",
  "bindgen",
- "bit-set",
- "bit-vec 0.8.0",
  "bitflags",
  "block-buffer",
- "borrow-or-share",
  "brotli",
  "brotli-decompressor",
- "bytecount",
  "byteorder",
  "bytes",
  "bytes-utils",
@@ -6372,7 +6179,6 @@ dependencies = [
  "ecdsa",
  "either",
  "elliptic-curve",
- "email_address",
  "encoding_rs",
  "equator",
  "equator-macro",
@@ -6382,7 +6188,6 @@ dependencies = [
  "event-listener",
  "event-listener-strategy",
  "fail",
- "fancy-regex",
  "farmhash",
  "fastrand",
  "ff",
@@ -6390,7 +6195,6 @@ dependencies = [
  "findshlibs",
  "fixedbitset",
  "flate2",
- "fluent-uri",
  "fnv",
  "foldhash 0.1.5",
  "foldhash 0.2.0",
@@ -6451,10 +6255,6 @@ dependencies = [
  "jiff-core",
  "jiff-tzdb",
  "jobserver",
- "jsonschema",
- "jsonschema-graph",
- "jsonschema-regex",
- "jsonschema-value",
  "lazy_static",
  "libc",
  "libloading",
@@ -6471,7 +6271,6 @@ dependencies = [
  "memchr",
  "memmap2",
  "memoffset",
- "micromap",
  "mime",
  "minimal-lexical",
  "miniz_oxide",
@@ -6546,9 +6345,6 @@ dependencies = [
  "rand",
  "rand_core",
  "rcgen",
- "ref-cast",
- "ref-cast-impl",
- "referencing",
  "regex",
  "regex-automata",
  "regex-lite",
@@ -6618,8 +6414,6 @@ dependencies = [
  "spki",
  "stable_deref_trait",
  "stacker",
- "strum",
- "strum_macros",
  "subtle",
  "symbolic-common",
  "symbolic-demangle",
@@ -6679,7 +6473,6 @@ dependencies = [
  "urlencoding",
  "utf8_iter",
  "uuid",
- "uuid-simd",
  "value-bag",
  "value-bag-serde1",
  "vcpkg",
@@ -6803,7 +6596,6 @@ version = "0.0.0"
 dependencies = [
  "base64",
  "chrono",
- "chrono-tz",
  "getrandom 0.4.3",
  "prometheus",
  "serde",
@@ -6828,6 +6620,7 @@ dependencies = [
  "tidb-globalconn",
  "tidb-go-http",
  "tidb-go-net",
+ "tidb-go-zoneinfo",
  "tidb-gocontext",
  "tidb-goruntime",
  "tidb-intest",
@@ -8238,7 +8031,6 @@ version = "0.0.0"
 dependencies = [
  "base64",
  "chrono",
- "chrono-tz",
  "flate2",
  "futures",
  "hex",
@@ -8325,6 +8117,7 @@ dependencies = [
  "tidb-go-http",
  "tidb-go-strconv",
  "tidb-go-url",
+ "tidb-go-zoneinfo",
  "tidb-gocontext",
  "tidb-goruntime",
  "tidb-hack",
@@ -9195,17 +8988,13 @@ dependencies = [
  "aws-lc-rs",
  "base64-simd",
  "chrono",
- "chrono-tz",
  "crc32fast",
  "flate2",
  "getrandom 0.4.3",
- "jiff",
- "jsonschema",
  "md-5",
  "memchr",
  "prost",
  "regex",
- "reqwest",
  "serde_json",
  "sha1",
  "sha2",
@@ -9233,7 +9022,9 @@ dependencies = [
  "tidb-exprstatic",
  "tidb-extension",
  "tidb-failpoint",
+ "tidb-go-jsonschema",
  "tidb-go-regexp",
+ "tidb-go-zoneinfo",
  "tidb-goruntime",
  "tidb-hack",
  "tidb-infoschema-context",
@@ -9394,7 +9185,6 @@ name = "tidb-exprstatic"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "chrono-tz",
  "tidb-allocator-stats",
  "tidb-cgroup",
  "tidb-charset",
@@ -9407,6 +9197,7 @@ dependencies = [
  "tidb-exprctx",
  "tidb-expropt",
  "tidb-failpoint",
+ "tidb-go-zoneinfo",
  "tidb-goruntime",
  "tidb-hack",
  "tidb-infoschema-context",
@@ -9791,6 +9582,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tidb-go-jsonschema"
+version = "0.0.0"
+dependencies = [
+ "reqwest",
+ "serde_json",
+ "tidb-dev-unify",
+ "tidb-go-regexp",
+ "tidb-go-url",
+ "tidb-goruntime",
+ "tidb-jemalloc",
+]
+
+[[package]]
 name = "tidb-go-net"
 version = "0.0.0"
 dependencies = [
@@ -9848,11 +9652,11 @@ name = "tidb-go-time-layout"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "chrono-tz",
  "tidb-allocator-stats",
  "tidb-cgroup",
  "tidb-dev-unify",
  "tidb-failpoint",
+ "tidb-go-zoneinfo",
  "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
@@ -9872,6 +9676,17 @@ dependencies = [
  "serde_json",
  "tidb-dev-unify",
  "tidb-go-strconv",
+ "tidb-jemalloc",
+]
+
+[[package]]
+name = "tidb-go-zoneinfo"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "jiff-tzdb",
+ "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
 ]
 
@@ -11341,7 +11156,6 @@ name = "tidb-model"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "chrono-tz",
  "foldhash 0.2.0",
  "memchr",
  "serde",
@@ -11354,6 +11168,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-errno",
  "tidb-failpoint",
+ "tidb-go-zoneinfo",
  "tidb-goruntime",
  "tidb-hack",
  "tidb-intest",
@@ -14055,7 +13870,6 @@ dependencies = [
  "async-trait",
  "base64",
  "chrono",
- "chrono-tz",
  "foldhash 0.2.0",
  "futures",
  "nix",
@@ -14148,6 +13962,7 @@ dependencies = [
  "tidb-globalconn",
  "tidb-go-net",
  "tidb-go-rand",
+ "tidb-go-zoneinfo",
  "tidb-gocontext",
  "tidb-gomock",
  "tidb-goruntime",
@@ -14752,7 +14567,6 @@ name = "tidb-stats"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "chrono-tz",
  "hashbrown 0.17.1",
  "tidb-allocator-stats",
  "tidb-ast",
@@ -14775,6 +14589,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-fastrand",
  "tidb-generic",
+ "tidb-go-zoneinfo",
  "tidb-goruntime",
  "tidb-infoschema-issyncer",
  "tidb-intest",
@@ -15904,7 +15719,6 @@ name = "tidb-stmtsummary"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "chrono-tz",
  "serde",
  "serde_json",
  "tempfile",
@@ -15919,6 +15733,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-execdetails",
  "tidb-failpoint",
+ "tidb-go-zoneinfo",
  "tidb-gocontext",
  "tidb-goruntime",
  "tidb-hack",
@@ -16283,7 +16098,6 @@ name = "tidb-table"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "chrono-tz",
  "crc32fast",
  "serde_json",
  "smallvec",
@@ -16307,6 +16121,7 @@ dependencies = [
  "tidb-exprctx",
  "tidb-exprstatic",
  "tidb-failpoint",
+ "tidb-go-zoneinfo",
  "tidb-goruntime",
  "tidb-hack",
  "tidb-intest",
@@ -16401,7 +16216,6 @@ name = "tidb-tablecodec"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "chrono-tz",
  "prost",
  "simdutf8",
  "smallvec",
@@ -16416,6 +16230,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-errno",
  "tidb-failpoint",
+ "tidb-go-zoneinfo",
  "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
@@ -16699,7 +16514,6 @@ name = "tidb-timer"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "chrono-tz",
  "getrandom 0.4.3",
  "tidb-allocator-stats",
  "tidb-cgroup",
@@ -16708,6 +16522,7 @@ dependencies = [
  "tidb-disk",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-go-zoneinfo",
  "tidb-gocontext",
  "tidb-goruntime",
  "tidb-intest",
@@ -16740,7 +16555,6 @@ name = "tidb-timer-runtime"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "chrono-tz",
  "tidb-allocator-stats",
  "tidb-cgroup",
  "tidb-copr",
@@ -16748,6 +16562,7 @@ dependencies = [
  "tidb-disk",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-go-zoneinfo",
  "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
@@ -16778,7 +16593,6 @@ name = "tidb-timer-tablestore"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "chrono-tz",
  "tidb-allocator-stats",
  "tidb-ast",
  "tidb-cgroup",
@@ -16788,6 +16602,7 @@ dependencies = [
  "tidb-disk",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-go-zoneinfo",
  "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
@@ -16825,7 +16640,6 @@ name = "tidb-timeutil"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "chrono-tz",
  "tidb-allocator-stats",
  "tidb-cgroup",
  "tidb-datatype",
@@ -16833,6 +16647,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-errno",
  "tidb-failpoint",
+ "tidb-go-zoneinfo",
  "tidb-gocontext",
  "tidb-goruntime",
  "tidb-intest",
@@ -17021,7 +16836,6 @@ name = "tidb-ttl"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "chrono-tz",
  "serde",
  "serde_json",
  "tidb-allocator-stats",
@@ -17048,6 +16862,7 @@ dependencies = [
  "tidb-expression-aggregation",
  "tidb-exprstatic",
  "tidb-failpoint",
+ "tidb-go-zoneinfo",
  "tidb-gocontext",
  "tidb-goruntime",
  "tidb-infoschema-issyncer",
@@ -17281,7 +17096,6 @@ name = "tidb-unistore-cophandler"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "chrono-tz",
  "flate2",
  "prost",
  "tidb-allocator-stats",
@@ -17299,6 +17113,7 @@ dependencies = [
  "tidb-exprctx",
  "tidb-expression-aggregation",
  "tidb-failpoint",
+ "tidb-go-zoneinfo",
  "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
@@ -17757,7 +17572,6 @@ name = "tidb-workloadrepo"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "chrono-tz",
  "tidb-allocator-stats",
  "tidb-breakpoint",
  "tidb-build-tags",
@@ -17781,6 +17595,7 @@ dependencies = [
  "tidb-executor",
  "tidb-expression-aggregation",
  "tidb-failpoint",
+ "tidb-go-zoneinfo",
  "tidb-goruntime",
  "tidb-infoschema",
  "tidb-infoschema-issyncer",
@@ -18393,16 +18208,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "uuid-simd"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23b082222b4f6619906941c17eb2297fff4c2fb96cb60164170522942a200bd8"
-dependencies = [
- "outref",
- "vsimd",
-]
-
-[[package]]
 name = "value-bag"
 version = "1.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -18903,7 +18708,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b5f6765e852b9b4dc8e2a76843e4d64d1cea8e79bcde0b6901aea8e7c7f08282"
 dependencies = [
- "bit-vec 0.9.1",
+ "bit-vec",
  "time",
 ]
 

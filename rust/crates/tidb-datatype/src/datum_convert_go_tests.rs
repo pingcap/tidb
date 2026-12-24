@@ -1000,7 +1000,7 @@ fn test_to_int64() {
 /// forward), and `2011-11-06 01:00:00` is the repeated hour (fall back).
 #[test]
 fn session_zone_reaches_signed_and_duration_conversion() {
-    let la = SessionTimeZone::Named(chrono_tz::America::Los_Angeles);
+    let la = SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap());
     let utc = SessionTimeZone::utc();
     let long_long = FieldType::new(FieldTypeCode::LongLong);
 

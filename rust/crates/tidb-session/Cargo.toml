@@ -144,7 +144,7 @@ tidb-gcutil = { path = "../tidb-gcutil" }
 tidb-hint = { path = "../tidb-hint" }
 tidb-ast = { path = "../tidb-ast" }
 chrono = { workspace = true }
-chrono-tz = { workspace = true }
+tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-hack = { path = "../tidb-hack" }
 tidb-chunk = { path = "../tidb-chunk" }

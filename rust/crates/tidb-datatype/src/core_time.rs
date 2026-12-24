@@ -16,8 +16,8 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use chrono::{
-    DateTime, Datelike, Duration as ChronoDuration, LocalResult, NaiveDate, NaiveDateTime,
-    TimeZone, Timelike,
+    DateTime, Datelike, Duration as ChronoDuration, NaiveDate, NaiveDateTime,
+    TimeZone,
 };
 
 const YEAR_OFFSET: u64 = 50;
@@ -156,13 +156,32 @@ impl CoreTime {
         resolve_local_datetime(timezone, self.naive_datetime()?, false)
     }
 
-    /// Converts through an IANA timezone and moves a spring-forward gap to its
-    /// closest valid upper boundary.
+    /// Converts through an IANA timezone and moves a clock inside a
+    /// spring-forward gap to the transition (Go `AdjustedGoTime`).
     pub fn adjusted_datetime<TZ: TimeZone>(
         self,
         timezone: &TZ,
     ) -> Result<DateTime<TZ>, TimeConversionError> {
         resolve_local_datetime(timezone, self.naive_datetime()?, true)
+    }
+
+    /// The `time.Time` that Go `CoreTime.GoTime` returns, beside an error or
+    /// not: `gotime.Date` carries a zero month or day into the previous one.
+    pub fn go_datetime<TZ: TimeZone>(self, timezone: &TZ) -> DateTime<TZ> {
+        let month = i32::from(self.month()) - 1;
+        let first = NaiveDate::from_ymd_opt(
+            self.year() + month.div_euclid(12),
+            month.rem_euclid(12) as u32 + 1,
+            1,
+        )
+        .expect("a packed year and a normalized month");
+        let clock = first.and_time(chrono::NaiveTime::MIN)
+            + ChronoDuration::days(i64::from(self.day()) - 1)
+            + ChronoDuration::hours(self.hour().into())
+            + ChronoDuration::minutes(self.minute().into())
+            + ChronoDuration::seconds(self.second().into())
+            + ChronoDuration::microseconds(self.microsecond().into());
+        tidb_go_zoneinfo::date(timezone, clock)
     }
 
     /// Returns the week under MySQL's mode rules.
@@ -495,120 +514,59 @@ impl fmt::Display for Weekday {
     }
 }
 
+/// Go `CoreTime.GoTime`, and with `adjust_gap` `CoreTime.AdjustedGoTime`: a
+/// clock that the zone skips is an error, or else the nearest transition.
 fn resolve_local_datetime<TZ: TimeZone>(
     timezone: &TZ,
     naive: NaiveDateTime,
     adjust_gap: bool,
 ) -> Result<DateTime<TZ>, TimeConversionError> {
-    match timezone.from_local_datetime(&naive) {
-        LocalResult::Single(value) => Ok(value),
-        // A wall-clock time the fall-back repeats has TWO instants, and which
-        // one Go picks is neither "the earlier" nor "the later" -- see
-        // [`resolve_repeated_local_datetime`].
-        LocalResult::Ambiguous(_, later) => {
-            Ok(resolve_repeated_local_datetime(timezone, naive).unwrap_or(later))
-        }
-        LocalResult::None if !adjust_gap => Err(TimeConversionError::NonexistentLocalTime),
-        LocalResult::None => {
-            let transition_search = naive.with_nanosecond(0).expect("zero nanosecond is valid");
-            for seconds in 1..=4 * 60 * 60 {
-                let candidate = transition_search + ChronoDuration::seconds(seconds);
-                match timezone.from_local_datetime(&candidate) {
-                    LocalResult::Single(value) => return Ok(value),
-                    LocalResult::Ambiguous(_, later) => {
-                        return Ok(
-                            resolve_repeated_local_datetime(timezone, candidate).unwrap_or(later)
-                        )
-                    }
-                    LocalResult::None => {}
-                }
-            }
-            Err(TimeConversionError::TransitionOutOfRange)
-        }
+    let instant = tidb_go_zoneinfo::date(timezone, naive);
+    if instant.naive_local() == naive {
+        return Ok(instant);
     }
+    if !adjust_gap {
+        return Err(TimeConversionError::NonexistentLocalTime);
+    }
+    let instant = instant.naive_utc();
+    // Go refuses a transition that is more than four hours away.
+    let reach = ChronoDuration::hours(4);
+    let start = transition_between(timezone, instant - reach, instant);
+    let end = transition_between(timezone, instant, instant + reach);
+    let nearest = match (start, end) {
+        (Some(start), Some(end)) if end - instant < instant - start => end,
+        (Some(start), _) => start,
+        (None, Some(end)) => end,
+        (None, None) => return Err(TimeConversionError::TransitionOutOfRange),
+    };
+    Ok(timezone.from_utc_datetime(&nearest))
 }
 
-/// The instant Go's `time.Date` picks for a wall-clock time the daylight-saving
-/// fall-back REPEATS.
-///
-/// The two candidates are real instants an hour apart, and Go picks neither
-/// "the earlier" nor "the later" as a rule -- captured from TiDB, the same
-/// question answers differently in two zones:
-///
-/// ```text
-/// SET time_zone='America/Los_Angeles'; INSERT ... '2021-11-07 01:30:00'
-///   read at +00:00 -> 2021-11-07 08:30:00     the EARLIER instant (PDT, -7)
-/// SET time_zone='Europe/London';       INSERT ... '2021-10-31 01:30:00'
-///   read at +00:00 -> 2021-10-31 01:30:00     the LATER instant (GMT, +0)
-/// ```
-///
-/// The rule that produces both is `time.Date` itself (Go `src/time/time.go`):
-/// it reads the wall clock AS IF it were already UTC, looks up the offset in
-/// force at that instant, subtracts it, and only re-looks-up when the result
-/// lands outside the zone period it started in.
-///
-/// ```go
-/// unix := ...                                  // the local clock read as UTC
-/// _, offset, start, end, _ := loc.lookup(unix)
-/// if offset != 0 {
-///     switch utc := unix - int64(offset); {
-///     case utc < start: _, offset, _, _, _ = loc.lookup(start - 1)
-///     case utc >= end:  _, offset, _, _, _ = loc.lookup(end)
-///     }
-///     unix -= int64(offset)
-/// }
-/// ```
-///
-/// London takes the `offset != 0` guard's false branch -- the offset in force
-/// at `2021-10-31 01:30 UTC` is GMT's zero -- and keeps the wall clock as the
-/// instant, which is the later of the two. Los Angeles is eight hours behind,
-/// so reading `2021-11-07 01:30` as UTC lands well before the 09:00 UTC
-/// transition, and the still-in-force PDT offset gives the earlier instant.
-///
-/// `None` when the instant is outside the representable range; the caller
-/// falls back to `chrono`'s later candidate rather than failing a conversion
-/// over a value that has two valid answers.
-fn resolve_repeated_local_datetime<TZ: TimeZone>(
+/// The second at which the offset in force at `after` starts, when the one at
+/// `before` is another.
+fn transition_between<TZ: TimeZone>(
     timezone: &TZ,
-    naive: NaiveDateTime,
-) -> Option<DateTime<TZ>> {
-    let offset_at = |seconds: i64| -> Option<i64> {
-        let instant = DateTime::from_timestamp(seconds, 0)?;
-        Some(i64::from(
-            chrono::Offset::fix(&timezone.offset_from_utc_datetime(&instant.naive_utc()))
-                .local_minus_utc(),
-        ))
+    before: NaiveDateTime,
+    after: NaiveDateTime,
+) -> Option<NaiveDateTime> {
+    let offset_at = |second: i64| {
+        let instant = DateTime::from_timestamp(second, 0)?.naive_utc();
+        Some(chrono::Offset::fix(&timezone.offset_from_utc_datetime(&instant)))
     };
-    let unix = naive.and_utc().timestamp();
-    let mut offset = offset_at(unix)?;
-    if offset != 0 {
-        let utc = unix - offset;
-        // Go compares `utc` against the bounds of the period `unix` sits in.
-        // The two are at most one zone offset apart, so a bound can only fall
-        // BETWEEN them -- and if none does, `utc` is inside the period and Go
-        // keeps the offset it already has.
-        let (low, high) = if utc < unix { (utc, unix) } else { (unix, utc) };
-        if offset_at(low)? != offset_at(high)? {
-            // The first instant of the later of the two periods, which is
-            // Go's `start` when it lies above `utc` and its `end` when below.
-            let (mut before, mut after) = (low, high);
-            while after - before > 1 {
-                let middle = before + (after - before) / 2;
-                if offset_at(middle)? == offset_at(high)? {
-                    after = middle;
-                } else {
-                    before = middle;
-                }
-            }
-            offset = if utc < unix {
-                offset_at(after - 1)?
-            } else {
-                offset_at(after)?
-            };
+    let (mut before, mut after) = (before.and_utc().timestamp(), after.and_utc().timestamp());
+    let new = offset_at(after)?;
+    if offset_at(before)? == new {
+        return None;
+    }
+    while after - before > 1 {
+        let middle = before + (after - before) / 2;
+        if offset_at(middle)? == new {
+            after = middle;
+        } else {
+            before = middle;
         }
     }
-    let instant = DateTime::from_timestamp(unix - offset, naive.nanosecond())?;
-    Some(instant.with_timezone(timezone))
+    Some(DateTime::from_timestamp(after, 0)?.naive_utc())
 }
 
 /// Units accepted by MySQL `TIMESTAMPDIFF`.
@@ -898,7 +856,7 @@ fn timestamp_diff(interval: TimestampInterval, start: CoreTime, end: CoreTime) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Datelike, Offset};
+    use chrono::{Datelike, Offset, Timelike};
 
     #[test]
     fn test_compare_packed_fields_matches_go_order() {
@@ -1367,7 +1325,7 @@ mod tests {
                 3_600,
             ),
         ] {
-            let timezone: chrono_tz::Tz = zone.parse().unwrap();
+            let timezone: tidb_go_zoneinfo::Location = zone.parse().unwrap();
             let value = input.adjusted_datetime(&timezone).unwrap();
             assert_eq!(
                 (value.year(), value.month(), value.day()),
@@ -1383,14 +1341,14 @@ mod tests {
             assert_eq!(value.offset().fix().local_minus_utc(), expected_offset);
         }
 
-        let timezone: chrono_tz::Tz = "Europe/Amsterdam".parse().unwrap();
+        let timezone: tidb_go_zoneinfo::Location = "Europe/Amsterdam".parse().unwrap();
         let gap = CoreTime::from_date(2020, 3, 29, 2, 45, 0, 0);
         assert_eq!(
             gap.to_datetime(&timezone),
             Err(TimeConversionError::NonexistentLocalTime)
         );
         assert_eq!(
-            CoreTime::from_date(2020, 2, 31, 2, 35, 0, 0).adjusted_datetime(&chrono_tz::UTC),
+            CoreTime::from_date(2020, 2, 31, 2, 35, 0, 0).adjusted_datetime(&tidb_go_zoneinfo::Location::UTC),
             Err(TimeConversionError::InvalidCalendar)
         );
     }

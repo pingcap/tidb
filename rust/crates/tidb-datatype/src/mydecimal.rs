@@ -402,6 +402,30 @@ impl MyDecimal {
         value
     }
 
+    /// The value with every digit of its last fraction word counted, and how
+    /// many of them `digitsFrac` leaves out. Only a product has such digits:
+    /// `DecimalMul` cuts `digitsFrac` to 31 and keeps the whole word, which
+    /// later arithmetic reads.
+    pub(crate) fn with_hidden_digits(mut self) -> (Self, u8) {
+        if self.digits_frac != crate::decimal::MAX_PRODUCT_FRACTION as i8 {
+            return (self, 0);
+        }
+        let words = digits_to_words(self.digits_int.into()) + digits_to_words(self.digits_frac.into());
+        let hidden = digits_to_words(self.digits_frac.into()) * DIGITS_PER_WORD
+            - i32::from(self.digits_frac);
+        if self.word_buf[words as usize - 1] % POWERS10[hidden as usize] == 0 {
+            return (self, 0);
+        }
+        self.digits_frac += hidden as i8;
+        (self, hidden as u8)
+    }
+
+    /// Undoes [`Self::with_hidden_digits`].
+    pub(crate) fn hide_digits(mut self, hidden: u8) -> Self {
+        self.digits_frac -= hidden as i8;
+        self
+    }
+
     /// Builds the Go `MyDecimal` layout from an already normalized decimal
     /// coefficient. This is the allocation-free counterpart of parsing the
     /// canonical text form: `coefficient` is an unsigned digit string whose
