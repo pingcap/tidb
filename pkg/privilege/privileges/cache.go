@@ -1633,6 +1633,43 @@ func (p *MySQLPrivilege) matchColumns(user, host, db, table, column string, allo
 	return nil
 }
 
+func (p *MySQLPrivilege) matchColumnPrivs(user, host, db, table, column string, allowWildcard bool) mysql.PrivilegeType {
+	if !allowWildcard || column != "*" {
+		if columnRecord := p.matchColumns(user, host, db, table, column, allowWildcard); columnRecord != nil {
+			return columnRecord.ColumnPriv
+		}
+		return 0
+	}
+
+	var priv mysql.PrivilegeType
+	collect := func(records []columnsPrivRecord) {
+		for i := range records {
+			record := &records[i]
+			if !record.baseRecord.match(user, host) ||
+				!strings.EqualFold(record.DB, db) ||
+				!strings.EqualFold(record.TableName, table) {
+				continue
+			}
+			if strings.EqualFold(record.ColumnName, column) {
+				priv |= record.ColumnPriv
+			} else if record.ColumnPriv&mysql.SelectPriv > 0 {
+				priv |= mysql.SelectPriv
+			}
+		}
+	}
+	if p.ColumnsPrivMap != nil {
+		if records, exists := p.ColumnsPrivMap[user]; exists {
+			collect(records)
+		}
+		return priv
+	}
+
+	if item, exists := p.columnsPriv.Get(itemColumnsPriv{username: user}); exists {
+		collect(item.data)
+	}
+	return priv
+}
+
 // HasExplicitlyGrantedDynamicPrivilege checks if a user has a DYNAMIC privilege
 // without accepting SUPER privilege as a fallback.
 func (p *MySQLPrivilege) HasExplicitlyGrantedDynamicPrivilege(activeRoles []*auth.RoleIdentity, user, host, privName string, withGrant bool) bool {
@@ -1739,10 +1776,7 @@ func (p *MySQLPrivilege) requestVerification(activeRoles []*auth.RoleIdentity, u
 
 	if column != "" {
 		for _, r := range roleList {
-			columnRecord := p.matchColumns(r.Username, r.Hostname, db, table, column, allowWildcardColumn)
-			if columnRecord != nil {
-				columnPriv |= columnRecord.ColumnPriv
-			}
+			columnPriv |= p.matchColumnPrivs(r.Username, r.Hostname, db, table, column, allowWildcardColumn)
 		}
 		if columnPriv&priv > 0 {
 			return true
