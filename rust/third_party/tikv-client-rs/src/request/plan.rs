@@ -1447,7 +1447,29 @@ impl<Req: KvRequest + StoreRequest> StoreRequest for Dispatch<Req> {
     }
 }
 
-pub(crate) const MULTI_REGION_CONCURRENCY: usize = 16;
+/// How many of a request's region batches are sent at once.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum InFlight {
+    /// client-go's reads and raw requests: a goroutine per batch, no limit.
+    All,
+    /// client-go `twoPhaseCommitter.calcActionConcurrency`: the committer
+    /// concurrency of the global configuration.
+    Committer,
+    /// `calcActionConcurrency` of a pipelined flush: the transaction's own.
+    AtMost(usize),
+}
+
+impl InFlight {
+    fn semaphore(self) -> Option<Arc<Semaphore>> {
+        let limit = match self {
+            InFlight::All => return None,
+            InFlight::Committer => crate::config::with_global_config(|config| config.committer_concurrency),
+            InFlight::AtMost(limit) => limit,
+        };
+        Some(Arc::new(Semaphore::new(limit.clamp(1, Semaphore::MAX_PERMITS))))
+    }
+}
+
 const MULTI_STORES_CONCURRENCY: usize = 16;
 
 pub(crate) fn is_batch_transport_error(e: &Error) -> bool {
@@ -2033,8 +2055,7 @@ pub struct RetryableMultiRegion<P: Plan, PdC: PdClient, R: RegionRetryState = Ba
     /// If true, return Ok and preserve all regions' results, even if some of them are Err.
     /// Otherwise, return the first Err if there is any.
     pub preserve_region_results: bool,
-    /// Maximum number of region shards dispatched concurrently.
-    pub concurrency: usize,
+    pub(crate) in_flight: InFlight,
     /// Snapshot scanner refills select exactly one boundary region. `true`
     /// selects the last (reverse) shard and `false` the first (forward) shard.
     pub(crate) one_region: Option<bool>,
@@ -2375,7 +2396,7 @@ where
         current_plan: &mut P,
         backoff: &mut R,
         permits: Option<&Arc<Semaphore>>,
-        concurrency: usize,
+        in_flight: InFlight,
         preserve_region_results: bool,
         one_region: Option<bool>,
         snapshot_region_scope: Option<bool>,
@@ -2409,7 +2430,7 @@ where
                 region,
                 backoff,
                 permits,
-                concurrency,
+                in_flight,
                 preserve_region_results,
                 one_region,
                 false,
@@ -2417,14 +2438,7 @@ where
             )
             .await;
         }
-        let owned_permits;
-        let permits = match permits {
-            Some(permits) => permits,
-            None => {
-                owned_permits = Arc::new(Semaphore::new(concurrency));
-                &owned_permits
-            }
-        };
+        let permits = permits.cloned().or_else(|| in_flight.semaphore());
         let (forked, cancel) = backoff.fork();
         let snapshot = snapshot_region_scope.is_some();
         let mut backoffs = ShardBackoffs { forked: Some(forked), shards_len, snapshot };
@@ -2448,8 +2462,8 @@ where
                             &mut clone,
                             region,
                             &mut backoff,
-                            Some(&permits),
-                            concurrency,
+                            permits.as_ref(),
+                            in_flight,
                             preserve_region_results,
                             one_region,
                             record_async_batch_get_metric,
@@ -2479,7 +2493,7 @@ where
         current_plan: &mut P,
         backoff: &mut R,
         permits: Option<&Arc<Semaphore>>,
-        concurrency: usize,
+        in_flight: InFlight,
         preserve_region_results: bool,
         one_region: Option<bool>,
         snapshot_region_scope: Option<bool>,
@@ -2507,17 +2521,10 @@ where
             // Get, one-region BatchGet, and scanner refills use their owning
             // backoffer directly in client-go. Forking is fanout-only.
             return Self::run_shard_blocking(
-                pd_client, plan, region, backoff, permits, concurrency, preserve_region_results, one_region, false,
+                pd_client, plan, region, backoff, permits, in_flight, preserve_region_results, one_region, false,
             );
         }
-        let owned_permits;
-        let permits = match permits {
-            Some(permits) => permits,
-            None => {
-                owned_permits = Arc::new(Semaphore::new(concurrency));
-                &owned_permits
-            }
-        };
+        let permits = permits.cloned().or_else(|| in_flight.semaphore());
         let (forked, cancel) = backoff.fork();
         let snapshot = snapshot_region_scope.is_some();
         let mut backoffs = ShardBackoffs { forked: Some(forked), shards_len, snapshot };
@@ -2549,8 +2556,8 @@ where
                             &mut clone,
                             region,
                             &mut backoff,
-                            Some(&permits),
-                            concurrency,
+                            permits.as_ref(),
+                            in_flight,
                             preserve_region_results,
                             one_region,
                             record_async_batch_get_metric,
@@ -2568,8 +2575,8 @@ where
                 &mut clone,
                 region,
                 &mut backoff,
-                Some(permits),
-                concurrency,
+                permits.as_ref(),
+                in_flight,
                 preserve_region_results,
                 one_region,
                 record_async_batch_get_metric,
@@ -2606,7 +2613,7 @@ where
         region: RegionWithLeader,
         backoff: &mut R,
         permits: Option<&Arc<Semaphore>>,
-        concurrency: usize,
+        in_flight: InFlight,
         preserve_region_results: bool,
         one_region: Option<bool>,
         async_send: bool,
@@ -2622,7 +2629,7 @@ where
             region,
             backoff,
             permits,
-            concurrency,
+            in_flight,
             preserve_region_results,
             one_region,
             async_send,
@@ -2712,7 +2719,7 @@ where
         region: RegionWithLeader,
         backoff: &mut R,
         permits: Option<&Arc<Semaphore>>,
-        concurrency: usize,
+        in_flight: InFlight,
         preserve_region_results: bool,
         one_region: Option<bool>,
         async_send: bool,
@@ -2757,7 +2764,7 @@ where
                         backoff,
                         region_miss,
                         permits,
-                        concurrency,
+                        in_flight,
                         preserve_region_results,
                         one_region,
                         batch_region,
@@ -2791,7 +2798,7 @@ where
         backoff: &'a mut R,
         region_miss: Option<(RetryConfig, String, Error)>,
         permits: Option<&'a Arc<Semaphore>>,
-        concurrency: usize,
+        in_flight: InFlight,
         preserve_region_results: bool,
         one_region: Option<bool>,
         batch_region: crate::region::RegionVerId,
@@ -2815,7 +2822,7 @@ where
                 plan,
                 backoff,
                 permits,
-                concurrency,
+                in_flight,
                 preserve_region_results,
                 one_region,
                 None,
@@ -3875,7 +3882,7 @@ impl<P: Plan, PdC: PdClient, R: RegionRetryState> Clone for RetryableMultiRegion
             pd_client: self.pd_client.clone(),
             backoff: self.backoff.clone(),
             preserve_region_results: self.preserve_region_results,
-            concurrency: self.concurrency,
+            in_flight: self.in_flight,
             one_region: self.one_region,
             snapshot_region_scope: self.snapshot_region_scope,
             snapshot_async_batch_get: self.snapshot_async_batch_get,
@@ -3921,7 +3928,6 @@ where
         first: FirstAttempt<P::Result>,
     ) -> impl Future<Output = Result<Vec<Result<P::Result>>>> + Send {
         async move {
-            let concurrency = self.concurrency.max(1);
             let slot = Self::bo_span_slot(&self.backoff, &self.inner).await;
             let result = crate::trace::with_bo_span_slot(slot, async {
                 self.inner.set_async_batch_get_metrics(false);
@@ -3935,7 +3941,7 @@ where
                     region,
                     &mut self.backoff,
                     None,
-                    concurrency,
+                    self.in_flight,
                     self.preserve_region_results,
                     self.one_region,
                     false,
@@ -3962,11 +3968,6 @@ where
     pub(crate) fn execute_once_with_target_blocking(
         mut self,
     ) -> Result<(Vec<Result<P::Result>>, Option<crate::store::StoreAddr>)> {
-        let concurrency = if self.snapshot_region_scope.is_some() {
-            Semaphore::MAX_PERMITS
-        } else {
-            self.concurrency.max(1)
-        };
         let slot = crate::go::block_on(Self::bo_span_slot(&self.backoff, &self.inner));
         if self.inner.point_key().is_some() || slot.is_traced() || crate::trace::client_span_scope_present() {
             return crate::go::block_on(self.execute_once_with_target());
@@ -3976,7 +3977,7 @@ where
             &mut self.inner,
             &mut self.backoff,
             None,
-            concurrency,
+            self.in_flight,
             self.preserve_region_results,
             self.one_region,
             self.snapshot_region_scope,
@@ -3994,14 +3995,6 @@ where
         // one `self` it captured and lends its plan and backoff below,
         // where an `async fn` would also hold a moved copy of its argument.
         async move {
-            // The generic Rust plan caps multi-region concurrency. client-go's
-            // snapshot BatchGet sends every initial region batch concurrently;
-            // its optional worker pool applies only to callback retry work.
-            let concurrency = if self.snapshot_region_scope.is_some() {
-                Semaphore::MAX_PERMITS
-            } else {
-                self.concurrency.max(1)
-            };
             // Region location and every send below run with client-go's
             // `bo.GetCtx()`.
             let slot = Self::bo_span_slot(&self.backoff, &self.inner).await;
@@ -4022,7 +4015,7 @@ where
                             region,
                             &mut self.backoff,
                             None,
-                            concurrency,
+                            self.in_flight,
                             self.preserve_region_results,
                             self.one_region,
                             false,
@@ -4040,7 +4033,7 @@ where
                             &mut self.inner,
                             &mut self.backoff,
                             None,
-                            concurrency,
+                            self.in_flight,
                             self.preserve_region_results,
                             self.one_region,
                             self.snapshot_region_scope,
@@ -8170,7 +8163,7 @@ mod test {
             pd_client: Arc::new(MockPdClient::default()),
             backoff: Backoff::no_backoff(),
             preserve_region_results: false,
-            concurrency: MULTI_REGION_CONCURRENCY,
+            in_flight: InFlight::Committer,
             one_region: None,
             snapshot_region_scope: None,
             snapshot_async_batch_get: false,
@@ -8225,7 +8218,7 @@ mod test {
             pd_client: Arc::new(MockPdClient::default()),
             backoff: Backoff::no_backoff(),
             preserve_region_results: false,
-            concurrency: MULTI_REGION_CONCURRENCY,
+            in_flight: InFlight::Committer,
             one_region: None,
             snapshot_region_scope: None,
             snapshot_async_batch_get: false,
@@ -8278,7 +8271,7 @@ mod test {
                 pd_client: Arc::new(MockPdClient::default()),
                 backoff: Backoff::no_backoff(),
                 preserve_region_results: false,
-                concurrency: MULTI_REGION_CONCURRENCY,
+                in_flight: InFlight::Committer,
                 one_region: None,
                 snapshot_region_scope: None,
                 snapshot_async_batch_get: false,
@@ -8298,7 +8291,7 @@ mod test {
             pd_client: Arc::new(MockPdClient::default()),
             backoff: Backoff::no_backoff(),
             preserve_region_results: false,
-            concurrency: MULTI_REGION_CONCURRENCY,
+            in_flight: InFlight::Committer,
             one_region: None,
             snapshot_region_scope: None,
             snapshot_async_batch_get: false,
@@ -8405,7 +8398,7 @@ mod test {
             pd_client: Arc::new(MockPdClient::default()),
             backoff: retry,
             preserve_region_results: false,
-            concurrency: MULTI_REGION_CONCURRENCY,
+            in_flight: InFlight::Committer,
             one_region: None,
             snapshot_region_scope: None,
             snapshot_async_batch_get: false,
@@ -8432,7 +8425,7 @@ mod test {
             pd_client: Arc::new(MockPdClient::default()),
             backoff: retry,
             preserve_region_results: false,
-            concurrency: MULTI_REGION_CONCURRENCY,
+            in_flight: InFlight::Committer,
             one_region: None,
             snapshot_region_scope: Some(false),
             snapshot_async_batch_get: false,
@@ -8458,7 +8451,7 @@ mod test {
             pd_client: Arc::new(MockPdClient::default()),
             backoff: retry,
             preserve_region_results: false,
-            concurrency: MULTI_REGION_CONCURRENCY,
+            in_flight: InFlight::Committer,
             // Scanner routing narrows the candidate regions before dispatch.
             one_region: Some(false),
             snapshot_region_scope: None,
@@ -8486,7 +8479,7 @@ mod test {
                 backoff_completed: Arc::new(AtomicUsize::new(0)),
             },
             preserve_region_results: false,
-            concurrency: MULTI_REGION_CONCURRENCY,
+            in_flight: InFlight::Committer,
             one_region: None,
             snapshot_region_scope: None,
             snapshot_async_batch_get: false,
@@ -8515,7 +8508,7 @@ mod test {
                 backoff_completed: Arc::new(AtomicUsize::new(0)),
             },
             preserve_region_results: false,
-            concurrency: MULTI_REGION_CONCURRENCY,
+            in_flight: InFlight::Committer,
             one_region: None,
             snapshot_region_scope: None,
             snapshot_async_batch_get: false,
@@ -8549,7 +8542,7 @@ mod test {
                     backoff_completed: backoff_completed.clone(),
                 },
                 preserve_region_results: false,
-                concurrency: 1,
+                in_flight: InFlight::All,
                 one_region: None,
                 snapshot_region_scope: Some(false),
                 snapshot_async_batch_get: false,
@@ -8581,9 +8574,7 @@ mod test {
                 backoff_completed: backoff_completed.clone(),
             },
             preserve_region_results: false,
-            // Snapshot BatchGet dispatches all initial regions even when the
-            // generic multi-region cap is smaller than the shard count.
-            concurrency: 1,
+            in_flight: InFlight::All,
             one_region: None,
             snapshot_region_scope: Some(false),
             snapshot_async_batch_get: false,

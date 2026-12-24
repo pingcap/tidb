@@ -394,11 +394,15 @@ set_global! {
     set_tidb_enable_ts_validation => |s| {
         tikv_client::oracle::oracles::ENABLE_TS_VALIDATION.store(on(s), SeqCst);
     };
-    // Go: `tikvutil.CommitterConcurrency.Store(int32(TidbOptInt64(val, def)))`.
-    set_tidb_committer_concurrency => |s| tidb_tikvutil::COMMITTER_CONCURRENCY.store(
-        crate::varsutil::tidb_opt_int64(s, tidb_vardef::defaults::DEF_TIDB_COMMITTER_CONCURRENCY) as i32,
-        SeqCst,
-    );
+    // Go: `tikvutil.CommitterConcurrency.Store(int32(TidbOptInt64(val, def)))`,
+    // then `tikvcfg.StoreGlobalConfig(config.GetGlobalConfig().GetTiKVConfig())`:
+    // the committer reads the client's configuration.
+    set_tidb_committer_concurrency => |s| {
+        let value = crate::varsutil::tidb_opt_int64(s, tidb_vardef::defaults::DEF_TIDB_COMMITTER_CONCURRENCY) as i32;
+        tidb_tikvutil::COMMITTER_CONCURRENCY.store(value, SeqCst);
+        tidb_config::tikvcfg::store_global_config(tidb_config::config_tree::config::get_global_config().get_tikv_config());
+        let _ = tikv_client::config::update_global(|config| config.committer_concurrency = value.max(1) as usize);
+    };
 }
 
 get_global! {

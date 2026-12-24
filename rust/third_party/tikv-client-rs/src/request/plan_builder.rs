@@ -12,7 +12,7 @@ use crate::backoff::Backoff;
 use crate::interceptor::RpcInterceptorChain;
 use crate::kv::ReplicaReadConfig;
 use crate::pd::PdClient;
-use crate::request::plan::{CleanupLocks, RegionRetryState, RetryableAllStores};
+use crate::request::plan::{CleanupLocks, InFlight, RegionRetryState, RetryableAllStores};
 use crate::request::plan::{SnapshotLockBackoff, SnapshotRegionBackoff};
 use crate::request::shard::HasNextBatch;
 use crate::request::Dispatch;
@@ -955,7 +955,7 @@ where
         self,
         backoff: Backoff,
     ) -> PlanBuilder<PdC, RetryableMultiRegion<P, PdC>, Targetted> {
-        self.make_retry_multi_region(backoff, false)
+        self.make_retry_multi_region(backoff, false, InFlight::Committer)
     }
 
     /// Preserve all results, even some of them are Err.
@@ -964,7 +964,7 @@ where
         self,
         backoff: Backoff,
     ) -> PlanBuilder<PdC, RetryableMultiRegion<P, PdC>, Targetted> {
-        self.make_retry_multi_region(backoff, true)
+        self.make_retry_multi_region(backoff, true, InFlight::Committer)
     }
 
     /// Split and retry a request with a caller-owned region concurrency cap.
@@ -973,7 +973,7 @@ where
         backoff: Backoff,
         concurrency: usize,
     ) -> PlanBuilder<PdC, RetryableMultiRegion<P, PdC>, Targetted> {
-        self.make_retry_multi_region_with_concurrency(backoff, false, concurrency)
+        self.make_retry_multi_region(backoff, false, InFlight::AtMost(concurrency))
     }
 
     /// Retry a snapshot read with the ordinary schedule while optionally
@@ -991,7 +991,7 @@ where
         );
         let snapshot_backoff = SnapshotRegionBackoff::new(backoff, stats, variables);
         self.plan.set_snapshot_retry_owner(snapshot_backoff.owner());
-        self.make_retry_multi_region(snapshot_backoff, false)
+        self.make_retry_multi_region(snapshot_backoff, false, InFlight::All)
     }
 
     /// Use client-go's cumulative retry accounting for a request path that
@@ -1000,7 +1000,7 @@ where
         self,
         backoff: RetryBackoffer,
     ) -> PlanBuilder<PdC, RetryableMultiRegion<P, PdC, RetryBackoffer>, Targetted> {
-        self.make_retry_multi_region(backoff, false)
+        self.make_retry_multi_region(backoff, false, InFlight::All)
     }
 
     /// client-go `RegionRequestSender.SendReq`'s retry: the sender's own
@@ -1013,7 +1013,7 @@ where
         RetryableMultiRegion<P, PdC, crate::request::plan::SenderBackoffer>,
         Targetted,
     > {
-        self.make_retry_multi_region(backoff, false)
+        self.make_retry_multi_region(backoff, false, InFlight::All)
     }
 
     /// Share one client-go cumulative Backoffer across mutation region retries
@@ -1035,6 +1035,7 @@ where
         self.make_retry_multi_region(
             SnapshotRegionBackoff::with_owner(legacy_backoff, owner),
             false,
+            InFlight::Committer,
         )
     }
 
@@ -1057,6 +1058,7 @@ where
         self.make_retry_multi_region(
             SnapshotRegionBackoff::with_owner(legacy_backoff, owner),
             true,
+            InFlight::Committer,
         )
     }
 
@@ -1077,10 +1079,10 @@ where
             self.plan.mark_retry_request();
         }
         self.plan.set_snapshot_retry_owner(Arc::clone(&owner));
-        self.make_retry_multi_region_with_concurrency(
+        self.make_retry_multi_region(
             SnapshotRegionBackoff::with_owner(legacy_backoff, owner),
             false,
-            concurrency,
+            InFlight::AtMost(concurrency),
         )
     }
 
@@ -1088,19 +1090,7 @@ where
         self,
         backoff: R,
         preserve_region_results: bool,
-    ) -> PlanBuilder<PdC, RetryableMultiRegion<P, PdC, R>, Targetted> {
-        self.make_retry_multi_region_with_concurrency(
-            backoff,
-            preserve_region_results,
-            crate::request::plan::MULTI_REGION_CONCURRENCY,
-        )
-    }
-
-    fn make_retry_multi_region_with_concurrency<R: RegionRetryState>(
-        self,
-        backoff: R,
-        preserve_region_results: bool,
-        concurrency: usize,
+        in_flight: InFlight,
     ) -> PlanBuilder<PdC, RetryableMultiRegion<P, PdC, R>, Targetted> {
         PlanBuilder {
             pd_client: self.pd_client.clone(),
@@ -1109,7 +1099,7 @@ where
                 pd_client: self.pd_client,
                 backoff,
                 preserve_region_results,
-                concurrency: concurrency.max(1),
+                in_flight,
                 one_region: None,
                 snapshot_region_scope: None,
                 snapshot_async_batch_get: false,
@@ -1643,5 +1633,91 @@ mod tests {
         assert!(no_prefix.plan.v1_response_codec.is_none());
         assert!(v1.plan.env.response_codec.is_none());
         assert!(v1.plan.v1_response_codec.is_some());
+    }
+    /// A request of 40 region batches that all wait for each other, or note
+    /// how many were being sent at once.
+    #[derive(Clone)]
+    struct FortyBatches {
+        together: Option<Arc<tokio::sync::Barrier>>,
+        sending: Arc<std::sync::atomic::AtomicUsize>,
+        most: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Plan for FortyBatches {
+        type Result = kvrpcpb::BatchGetResponse;
+
+        async fn execute(&self) -> Result<Self::Result> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.most.fetch_max(self.sending.fetch_add(1, SeqCst) + 1, SeqCst);
+            match &self.together {
+                Some(together) => drop(together.wait().await),
+                None => tokio::time::sleep(std::time::Duration::from_millis(2)).await,
+            }
+            self.sending.fetch_sub(1, SeqCst);
+            Ok(kvrpcpb::BatchGetResponse::default())
+        }
+    }
+
+    impl Shardable for FortyBatches {
+        type Shard = ();
+
+        fn shards<'a>(
+            &self,
+            _: &'a Arc<impl PdClient>,
+        ) -> futures::stream::BoxStream<'a, Result<(Self::Shard, crate::region::RegionWithLeader)>> {
+            Box::pin(futures::stream::iter((0..40).map(|_| Ok(((), MockPdClient::region1())))))
+        }
+
+        fn apply_shard(&mut self, _: Self::Shard) {}
+
+        fn apply_store(&mut self, _: &RegionStore) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn forty_batches(together: bool) -> PlanBuilder<MockPdClient, FortyBatches, NoTarget> {
+        PlanBuilder {
+            pd_client: Arc::new(MockPdClient::default()),
+            plan: FortyBatches {
+                together: together.then(|| Arc::new(tokio::sync::Barrier::new(40))),
+                sending: Arc::default(),
+                most: Arc::default(),
+            },
+            keyspace_name: None,
+            rpc_interceptor: None,
+            resource_control: None,
+            ru_details: None,
+            phantom: PhantomData,
+        }
+    }
+
+    /// client-go `calcActionConcurrency`: a two-phase commit step sends up to
+    /// `CommitterConcurrency` (128) batches at once, and a raw request
+    /// (`Client.sendBatchReq`) all of them.
+    ///
+    /// A batch sent from the caller's goroutine holds a thread here: a
+    /// runtime with one for each.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 42)]
+    #[serial_test::serial]
+    async fn a_request_sends_as_many_batches_at_once_as_client_go() {
+        let limit = std::time::Duration::from_secs(5);
+        let commit = forty_batches(true).retry_multi_region(Backoff::no_backoff()).plan();
+        let sent = tokio::time::timeout(limit, commit.execute()).await;
+        assert_eq!(sent.expect("40 batches of a commit are sent together").unwrap().len(), 40);
+        let blocking = forty_batches(true).retry_multi_region(Backoff::no_backoff()).plan();
+        let sent = tokio::time::timeout(limit, tokio::task::spawn_blocking(|| blocking.execute_once_blocking())).await;
+        assert_eq!(sent.expect("and so from the caller's goroutine").unwrap().unwrap().len(), 40);
+
+        let restore = crate::config::update_global(|config| config.committer_concurrency = 3);
+        let commit = forty_batches(false).retry_multi_region(Backoff::no_backoff()).plan();
+        commit.execute().await.unwrap();
+        let raw = forty_batches(true)
+            .retry_multi_region_with_retry_backoffer(crate::retry::RetryBackoffer::new(Default::default(), 1_000))
+            .plan();
+        let sent = tokio::time::timeout(limit, raw.execute()).await;
+        restore();
+        assert_eq!(commit.inner.most.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(sent.expect("a raw request has no limit").unwrap().len(), 40);
     }
 }

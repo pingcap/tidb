@@ -1755,6 +1755,7 @@ fn committer_concurrency_updates_the_process_authority() {
     impl Drop for Restore {
         fn drop(&mut self) {
             tidb_tikvutil::COMMITTER_CONCURRENCY.store(self.0, std::sync::atomic::Ordering::SeqCst);
+            let _ = tikv_client::config::update_global(|config| config.committer_concurrency = self.0 as usize);
         }
     }
 
@@ -1781,6 +1782,11 @@ fn committer_concurrency_updates_the_process_authority() {
         tidb_tikvutil::COMMITTER_CONCURRENCY.load(std::sync::atomic::Ordering::SeqCst),
         1024,
         "the live atomic must follow the accepted GLOBAL assignment"
+    );
+    assert_eq!(
+        tikv_client::config::get_global_config().committer_concurrency,
+        1024,
+        "and the configuration the committer reads (Go `tikvcfg.StoreGlobalConfig`)"
     );
 
     let scratch = tidb_domain::global_sysvars::GlobalSysvars::from_cluster_rows([(
