@@ -25,30 +25,26 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/format"
+	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/util/fixcontrol"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
-	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/hint"
 )
 
 // PlanGenerator is used to generate new Plan Candidates for this specified query.
 type PlanGenerator interface {
-	Generate(defaultSchema, sql, charset, collation, redactLog string) (plans []*BindingPlanInfo, err error)
+	Generate(stmtSCtx base.PlanContext, sql string, analyze bool) (plans []*BindingPlanInfo, err error)
 }
 
 // planGenerator implements PlanGenerator.
 // It generates new plans via adjusting the optimizer variables and fixes.
-type planGenerator struct {
-	sPool util.DestroyableSessionPool
-}
+type planGenerator struct{}
 
 // Generate generates new plans for the given SQL statement.
-// redactLog is the caller's tidb_redact_log value. Plan text must follow it:
-// pooled sessions otherwise keep the process default, which does not match the
-// session that issued EXPLAIN EXPLORE.
-func (g *planGenerator) Generate(defaultSchema, sql, charset, collation, redactLog string) (plans []*BindingPlanInfo, err error) {
+func (*planGenerator) Generate(stmtSCtx base.PlanContext, sql string, analyze bool) (plans []*BindingPlanInfo, err error) {
 	// TODO: only support SQL starting with SELECT for now, support other types of SQLs later.
 	// TODO: make this check more strict.
 	sql = strings.TrimSpace(sql)
@@ -57,13 +53,14 @@ func (g *planGenerator) Generate(defaultSchema, sql, charset, collation, redactL
 		return nil, nil // not a SELECT statement
 	}
 
-	err = callWithSCtx(g.sPool, false, func(sctx sessionctx.Context) error {
-		vars := sctx.GetSessionVars()
-		origRedactLog := vars.EnableRedactLog
-		vars.EnableRedactLog = redactLog
-		defer func() { vars.EnableRedactLog = origRedactLog }()
+	// Reuse one disposable session across all states of this search.
+	err = WithExploreSession(stmtSCtx, true, func(sctx sessionctx.Context) error {
+		defaultSchema := sctx.GetSessionVars().CurrentDB
+		charset, collation := stmtSCtx.GetSessionVars().GetCharsetInfo()
 
-		genedPlans, err := generatePlanWithSCtx(sctx, defaultSchema, sql, charset, collation)
+		// EXPLAIN privileges have already been checked. ANALYZE must plan the
+		// SELECT as it will execute, without hypothetical indexes.
+		genedPlans, err := generatePlanWithSCtx(sctx, defaultSchema, sql, charset, collation, analyze)
 		if err != nil {
 			return err
 		}
@@ -71,7 +68,11 @@ func (g *planGenerator) Generate(defaultSchema, sql, charset, collation, redactL
 
 		for _, genedPlan := range genedPlans {
 			// TODO: construct bindingSQL in a more strict way.
-			bindingSQL := sql[:len(prefix)] + " /*+ " + genedPlan.planHints + " */ " + sql[len(prefix):]
+			bindingSQL := sql
+			// Plans such as TableDual have no hints. An empty hint comment is invalid.
+			if genedPlan.planHints != "" {
+				bindingSQL = sql[:len(prefix)] + " /*+ " + genedPlan.planHints + " */ " + sql[len(prefix):]
+			}
 			binding := &Binding{
 				OriginalSQL: sql,
 				BindSQL:     bindingSQL,
@@ -283,15 +284,16 @@ func newStateWithNewFix(old *state, fixID uint64, fixVal string) *state {
 	return newState
 }
 
-func generatePlanWithSCtx(sctx sessionctx.Context, defaultSchema, sql, charset, collation string) (plans []*genedPlan, err error) {
+func generatePlanWithSCtx(sctx sessionctx.Context, defaultSchema, sql, charset, collation string, analyze bool) (plans []*genedPlan, err error) {
 	p := parser.New()
 	stmt, err := p.ParseOneStmt(sql, charset, collation)
 	if err != nil {
 		return nil, err
 	}
-	sctx.GetSessionVars().CurrentDB = defaultSchema
-	// The session comes from a pool: put back everything plan generation changes on it, so the
-	// next user of the session does not inherit the explored values.
+	if err := PrepareExploreStmt(sctx, stmt, !analyze); err != nil {
+		return nil, err
+	}
+	// Reset the search settings before validating the generated bindings.
 	defer restoreExploredSettings(sctx.GetSessionVars())()
 	sctx.GetSessionVars().CostModelVersion = 2 // cost factor only works on cost-model v2
 	vars, fixes, err := RecordRelevantOptVarsAndFixes(sctx, stmt)
@@ -312,10 +314,28 @@ func generatePlanWithSCtx(sctx sessionctx.Context, defaultSchema, sql, charset, 
 	}
 	indexHintOptions := extractSelectIndexHints(sctx, defaultSchema, stmt)
 	possibleNoDecorrelateQBs := extractNoDecorrelateQBs(stmt)
-	return breadthFirstPlanSearch(sctx, stmt, vars, fixes, possibleLeading2, indexHintOptions, possibleNoDecorrelateQBs)
+	plans, err = breadthFirstPlanSearch(sctx, stmt, analyze, vars, fixes, possibleLeading2, indexHintOptions, possibleNoDecorrelateQBs)
+	if err != nil {
+		return nil, err
+	}
+	// Only the first hint comment takes effect. Preserve SET_VAR values verbatim
+	// because RestoreOptimizerHints lowercases even string literals.
+	for _, h := range hint.ExtractTableHintsFromStmtNode(stmt, nil) {
+		if h.HintName.L != "set_var" {
+			continue
+		}
+		var buf strings.Builder
+		if err := h.Restore(format.NewRestoreCtx(format.DefaultRestoreFlags, &buf)); err != nil {
+			return nil, err
+		}
+		for _, plan := range plans {
+			plan.planHints += " " + buf.String()
+		}
+	}
+	return plans, nil
 }
 
-func breadthFirstPlanSearch(sctx sessionctx.Context, stmt ast.StmtNode,
+func breadthFirstPlanSearch(sctx sessionctx.Context, stmt ast.StmtNode, analyze bool,
 	vars []string, fixes []uint64, possibleLeading2 [][2]*tableName, indexHintOptions [][]*indexHint, possibleNoDecorrelateQBs []ast.CIStr) (plans []*genedPlan, err error) {
 	// init BFS structures
 	visitedStates := make(map[string]struct{})  // map[encodedState]struct{}, all visited states
@@ -336,7 +356,7 @@ func breadthFirstPlanSearch(sctx sessionctx.Context, stmt ast.StmtNode,
 	maxPlans, maxExploreState := 30, 10000
 	for len(visitedPlans) < maxPlans && len(visitedStates) < maxExploreState && stateList.Len() > 0 {
 		currState := stateList.Remove(stateList.Front()).(*state)
-		plan, err := genPlanUnderState(sctx, stmt, currState, baseFixControl)
+		plan, err := genPlanUnderState(sctx, stmt, analyze, currState, baseFixControl)
 		if err != nil {
 			return nil, err
 		}
@@ -403,7 +423,12 @@ func breadthFirstPlanSearch(sctx sessionctx.Context, stmt ast.StmtNode,
 }
 
 // genPlanUnderState returns a plan generated under the given state (vars and fix-controls).
-func genPlanUnderState(sctx sessionctx.Context, stmt ast.StmtNode, state *state, baseFixControl map[uint64]string) (plan *genedPlan, err error) {
+func genPlanUnderState(sctx sessionctx.Context, stmt ast.StmtNode, analyze bool, state *state, baseFixControl map[uint64]string) (plan *genedPlan, err error) {
+	// Rendering can set EXPLAIN flags. Reset before applying this state's
+	// settings so restoring the previous SET_VAR values cannot overwrite them.
+	if err := PrepareExploreStmt(sctx, stmt, !analyze); err != nil {
+		return nil, err
+	}
 	for i, varName := range state.varNames {
 		ev, ok := exploreVars[varName]
 		if !ok {

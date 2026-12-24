@@ -15,17 +15,30 @@
 package bindinfo_test
 
 import (
+	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/ngaut/pools"
 	"github.com/pingcap/tidb/pkg/bindinfo"
+	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/privilege"
+	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
+	sem "github.com/pingcap/tidb/pkg/util/sem/compat"
+	semv2 "github.com/pingcap/tidb/pkg/util/sem/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -85,6 +98,16 @@ func TestExplainExploreBasic(t *testing.T) {
 	}
 
 	tk.MustExec(`create table t (a int, b int, c varchar(10), key(a))`)
+	// A truncation warning must neither hide a binding nor prevent plan generation.
+	const sql = "select * from t where 'x'"
+	tk.MustExec("create global binding using " + sql)
+	digest := tk.MustQuery("show global bindings").Rows()[0][9].(string)
+	t.Run("DigestWithWarning", func(t *testing.T) {
+		require.Len(t, tk.MustQuery("explain explore '"+digest+"'").Rows(), 1)
+	})
+	check("explain explore "+sql, 2)
+	check(`explain explore "select * from t where 'x' union all select * from t"`, 1)
+
 	check(`explain explore select a from t where b=1`, 1)
 	tk.MustExec(`create global binding using select a from t where b=1`)
 	check(`explain explore select a from t where b=1`, 2)
@@ -132,6 +155,402 @@ func TestExplainExploreIndexHints(t *testing.T) {
 	}
 	require.True(t, hasIndexA, "expected index a plan in explain explore output")
 	require.True(t, hasIndexB, "expected index b plan in explain explore output")
+}
+
+type exploreCountingSessionPool struct {
+	mockSessionPool
+	gets, failAt int
+}
+
+func (p *exploreCountingSessionPool) Get() (pools.Resource, error) {
+	p.gets++
+	if p.gets == p.failAt {
+		return nil, context.Canceled
+	}
+	return p.mockSessionPool.Get()
+}
+
+func TestExplainExplorePrivileges(t *testing.T) {
+	t.Run("Caller", testCheckBindingPrivileges)
+	t.Run("FilteredHistory", testExplainExploreBindings)
+	t.Run("SEM", testExplainExploreSEM)
+	t.Run("AnalyzeHypoIndex", testExplainExploreAnalyzeHypoIndex)
+	t.Run("ScalarSubquery", testExplainExploreScalarSubquery)
+	t.Run("DynamicPartitionPruning", testExplainExploreDynamicPartitionPruning)
+	t.Run("SetVar", testExplainExploreSetVar)
+	t.Run("BoundUpdate", testExplainExploreBoundUpdate)
+	t.Run("UpdateIgnore", testExplainExploreUpdateIgnore)
+	t.Run("InvalidSetVar", testExplainExploreInvalidSetVar)
+	t.Run("MetadataError", testExplainExploreMetadataError)
+	t.Run("SessionIsolation", testExplainExploreSessionIsolation)
+}
+
+func testCheckBindingPrivileges(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int)")
+	tk.MustExec("create view v as select a from t")
+	tk.MustExec("create global binding using select * from t where a=?")
+	digest := tk.MustQuery("show global bindings").Rows()[0][9].(string)
+	tk.MustExec("create user reader")
+	tk.MustExec("create role read_t")
+	tk.MustExec("grant select on test.t to read_t")
+	tk.MustExec("grant read_t to reader")
+	tk.MustExec("grant select on test.v to reader")
+	reader := testkit.NewTestKit(t, store)
+	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "reader", Hostname: "%"}, nil, nil, nil))
+	reader.MustExec("use test")
+	ctx := reader.Session().GetPlanCtx()
+
+	pooled := testkit.NewTestKit(t, store)
+	pooled.MustExec("use mysql")
+	vars := pooled.Session().GetSessionVars()
+	originalUser, originalRoles := vars.User, vars.ActiveRoles
+	originalManager := privilege.GetPrivilegeManager(pooled.Session())
+	pool := &exploreCountingSessionPool{mockSessionPool: mockSessionPool{pooled.Session()}}
+	handle := bindinfo.NewBindingHandle(pool)
+	checkRestored := func() {
+		t.Helper()
+		require.Same(t, originalManager, privilege.GetPrivilegeManager(pooled.Session()))
+		require.Equal(t, originalUser, vars.User)
+		require.Equal(t, originalRoles, vars.ActiveRoles)
+		require.Equal(t, "mysql", vars.CurrentDB)
+		require.False(t, vars.StmtCtx.InExplainStmt)
+	}
+
+	for _, planDigest := range []string{"", strings.Repeat("a", 64)} {
+		tk.MustExec("update mysql.bind_info set plan_digest = ? where sql_digest = ?", planDigest, digest)
+		reader.MustExec("set role none")
+		for _, analyze := range []bool{false, true} {
+			_, err := handle.ExplorePlansForSQL(ctx, "select * from t where a=1", analyze)
+			require.True(t, plannererrors.ErrTableaccessDenied.Equal(err), "got %v", err)
+			checkRestored()
+			pool.gets = 0
+			plans, err := handle.ExplorePlansForSQL(ctx, digest, analyze)
+			require.NoError(t, err)
+			require.Empty(t, plans)
+			require.Equal(t, 1, pool.gets) // Only the binding metadata read should use the pool.
+			checkRestored()
+		}
+		reader.MustExec("set role all")
+		plans, err := handle.ExplorePlansForSQL(ctx, digest, true)
+		require.NoError(t, err)
+		require.Len(t, plans, 1)
+		require.Equal(t, planDigest, plans[0].PlanDigest)
+		require.Zero(t, plans[0].ExecTimes)
+		checkRestored()
+	}
+	// Planning and executing user SQL must leave the metadata session alone.
+	pooled.MustExec("set sql_mode = ''")
+	pool.gets = 0
+	plans, err := handle.ExplorePlansForSQL(ctx, "select /*+ set_var(sql_mode='ONLY_FULL_GROUP_BY') */ * from t", true)
+	require.NoError(t, err)
+	require.NotEmpty(t, plans)
+	require.Equal(t, 1, pool.gets)
+	require.False(t, vars.SQLMode.HasOnlyFullGroupBy())
+	require.Empty(t, vars.StmtCtx.SetVarHintRestore)
+	checkRestored()
+
+	// Pool failures during metadata and stats retrieval must reach the caller.
+	for _, failAt := range []int{1, 2} {
+		pool.gets, pool.failAt = 0, failAt
+		_, err := handle.ExplorePlansForSQL(ctx, digest, false)
+		require.ErrorIs(t, err, context.Canceled)
+		checkRestored()
+	}
+
+	tk.MustExec("create global binding using select * from v")
+	err = reader.QueryToErr("explain explore 'select * from v'")
+	require.True(t, plannererrors.ErrViewNoExplain.Equal(err), "got %v", err)
+	tk.MustExec("grant show view on test.v to reader")
+	require.NotEmpty(t, reader.MustQuery("explain explore 'select * from v'").Rows())
+}
+
+func testExplainExploreBindings(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int)")
+	tk.MustExec("create table other (a int)")
+	tk.MustExec("create global binding using select * from t where a=1")
+	row := tk.MustQuery("show global bindings").Rows()[0]
+	digest := row[9].(string)
+	tk.MustExec("create global binding using select * from other where a=1")
+	tk.MustExec("create user reader")
+	tk.MustExec("grant select on test.t to reader")
+	reader := testkit.NewTestKit(t, store)
+	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "reader", Hostname: "%"}, nil, nil, nil))
+	reader.MustExec("use test")
+	// Put a second entry under both lookup keys to verify filtering per binding.
+	otherPlan := strings.Repeat("b", 64)
+	tk.MustExec("update mysql.bind_info set original_sql=?, sql_digest=?, plan_digest=? where bind_sql like '%other%'",
+		row[0], digest, otherPlan)
+	for _, sql := range []string{
+		"select * from test.other where a=?",
+		"select * from test.t use index (dropped) where a=1",
+		"select * from test.t group by 1, 2",
+		"select /*+ non_exist_hint() */ * from test.t",
+		"select * from *.t",
+		"select * from",
+	} {
+		tk.MustExec("update mysql.bind_info set bind_sql=? where plan_digest=?", sql, otherPlan)
+		rows := reader.MustQuery("explain explore '" + digest + "'").Rows()
+		require.Len(t, rows, 1)
+		require.Equal(t, "EXPLAIN ANALYZE "+row[1].(string), rows[0][12])
+		rows = reader.MustQuery("explain explore analyze select * from t where a=1").Rows()
+		require.Len(t, rows, 2)
+		require.Equal(t, "1", rows[1][5])
+		reader.MustQuery("show warnings").Check(testkit.Rows())
+	}
+
+	err := reader.QueryToErr("explain explore 'select * from t use index (dropped) where a=1'")
+	require.True(t, plannererrors.ErrKeyDoesNotExist.Equal(err), "got %v", err)
+	tk.MustExec("drop table t")
+	tk.MustQuery("explain explore '" + digest + "'").Check(testkit.Rows())
+}
+
+func testExplainExploreSEM(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	const sql = "select * from mysql.tidb"
+	tk.MustExec("create global binding using " + sql)
+	digest := tk.MustQuery("show global bindings").Rows()[0][9].(string)
+	tk.MustExec("create user reader, sem_admin")
+	tk.MustExec("grant select on mysql.tidb to reader, sem_admin")
+	tk.MustExec("grant restricted_tables_admin, restricted_sql_admin on *.* to sem_admin")
+	history := "explain explore '" + digest + "'"
+	login := func(t *testing.T, username string) *testkit.TestKit {
+		t.Helper()
+		user := testkit.NewTestKit(t, store)
+		require.NoError(t, user.Session().Auth(&auth.UserIdentity{Username: username, Hostname: "%"}, nil, nil, nil))
+		return user
+	}
+	require.Len(t, login(t, "reader").MustQuery(history).Rows(), 1)
+	for _, version := range []string{sem.V1, sem.V2} {
+		t.Run(version, func(t *testing.T) {
+			reader, admin := login(t, "reader"), login(t, "sem_admin")
+			defer func(old string) { mysql.TiDBReleaseVersion = old }(mysql.TiDBReleaseVersion)
+			defer sem.SwitchToSEMForTest(t, version)()
+			for _, query := range []string{"explain explore " + sql, "explain explore analyze '" + sql + "'"} {
+				err := reader.QueryToErr(query)
+				require.True(t, plannererrors.ErrTableaccessDenied.Equal(err), "got %v", err)
+				require.NotEmpty(t, admin.MustQuery(query).Rows())
+			}
+			reader.MustQuery(history).Check(testkit.Rows())
+			reader.MustQuery("show warnings").Check(testkit.Rows())
+			require.Len(t, admin.MustQuery(history).Rows(), 1)
+		})
+	}
+
+	t.Run("RestrictedSQL", func(t *testing.T) {
+		reader, admin := login(t, "reader"), login(t, "sem_admin")
+		require.NoError(t, semv2.EnableBy(&semv2.Config{
+			TiDBVersion:   "v0.0.0",
+			RestrictedSQL: semv2.SQLRestriction{SQL: []string{"SELECT"}},
+		}))
+		defer semv2.Disable()
+		err := reader.QueryToErr("explain explore '" + sql + "'")
+		require.True(t, plannererrors.ErrNotSupportedWithSem.Equal(err), "got %v", err)
+		reader.MustQuery(history).Check(testkit.Rows())
+		require.Len(t, admin.MustQuery(history).Rows(), 1)
+	})
+}
+
+func testExplainExploreAnalyzeHypoIndex(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t1 (a int, b int, c int)")
+	tk.MustExec("insert into t1 values (1, 2, 3)")
+	const sql = "select /*+ hypo_index(t1, idx_a, a), use_index(t1, idx_a) */ a from t1 where a=1"
+	rows := tk.MustQuery("explain explore analyze " + sql).Rows()
+	require.NotEmpty(t, rows)
+	for _, row := range rows {
+		require.Equal(t, "1", row[5])
+		require.Contains(t, row[2], "TableFullScan")
+	}
+	// Without execution, hypothetical indexes remain valid for exploration.
+	rows = tk.MustQuery("explain explore " + sql).Rows()
+	require.NotEmpty(t, rows)
+	require.Contains(t, rows[0][2], "IndexRangeScan")
+	require.Equal(t, "0", rows[0][5])
+}
+
+func testExplainExploreScalarSubquery(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int)")
+	tk.MustExec("insert into t values (1), (2)")
+	const sql = "select * from t where a=(select a from t limit 1)"
+	rows := tk.MustQuery("explain explore " + sql).Rows()
+	require.NotEmpty(t, rows)
+	require.Equal(t, "0", rows[0][5])
+	rows = tk.MustQuery("explain explore analyze " + sql).Rows()
+	require.NotEmpty(t, rows)
+	require.Equal(t, "1", rows[0][5])
+	require.Equal(t, "1", rows[0][7])
+}
+
+func testExplainExploreDynamicPartitionPruning(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int) partition by hash(a) partitions 2")
+	tk.MustExec("insert into t values (1), (2)")
+	tk.MustExec("analyze table t")
+	tk.MustQuery("explain format='brief' select * from t").CheckContain("partition:all")
+	for _, query := range []string{"explain explore select * from t", "explain explore analyze select * from t"} {
+		rows := tk.MustQuery(query).Rows()
+		require.NotEmpty(t, rows)
+		require.Contains(t, rows[0][2], "partition:all")
+		require.NotContains(t, rows[0][2], "PartitionUnion")
+	}
+}
+
+func testExplainExploreSetVar(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int, key i(a) invisible)")
+	const sql = "select /*+ set_var(tidb_opt_use_invisible_indexes=ON), set_var(time_zone='Asia/Shanghai') */ * from t use index(i) where a=1"
+	tk.MustExec("create global binding using " + sql)
+	digest := tk.MustQuery("show global bindings").Rows()[0][9].(string)
+	require.Len(t, tk.MustQuery("explain explore '"+digest+"'").Rows(), 1)
+	rows := tk.MustQuery("explain explore " + sql).Rows()
+	require.Len(t, rows, 2)
+	require.Contains(t, rows[1][1], "tidb_opt_use_invisible_indexes")
+	// Only the first hint comment in the generated SQL is effective.
+	require.Contains(t, strings.SplitN(rows[1][12].(string), "*/", 2)[0], "Asia/Shanghai")
+
+	err := tk.QueryToErr("explain explore " + sql + " and missing_col=1")
+	require.True(t, plannererrors.ErrUnknownColumn.Equal(err), "got %v", err)
+	require.False(t, tk.Session().GetSessionVars().OptimizerUseInvisibleIndexes)
+}
+
+func testExplainExploreBoundUpdate(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(a int, b int, key i(a) invisible)")
+	tk.MustExec("set tidb_opt_use_invisible_indexes=off")
+	const target = " t use index(i) set b=1 where a=1"
+	const explore = "explain explore 'update" + target + "'"
+	require.True(t, plannererrors.ErrKeyDoesNotExist.Equal(tk.QueryToErr(explore)))
+	tk.MustExec("create global binding using update /*+ set_var(tidb_opt_use_invisible_indexes=ON) */" + target)
+	for _, sql := range []string{"update" + target, "update /*+ set_var(tidb_opt_use_invisible_indexes=OFF) */" + target} {
+		tk.MustExec(sql)
+		tk.MustQuery("select @@last_plan_from_binding").Check(testkit.Rows("1"))
+		rows := tk.MustQuery("explain explore '" + sql + "'").Rows()
+		require.Len(t, rows, 1)
+		require.Contains(t, rows[0][1], "tidb_opt_use_invisible_indexes")
+		tk.MustQuery("select @@tidb_opt_use_invisible_indexes").Check(testkit.Rows("0"))
+	}
+	err := tk.QueryToErr("explain explore 'update t use index(missing) set b=1 where a=1'")
+	require.True(t, plannererrors.ErrKeyDoesNotExist.Equal(err), "got %v", err)
+
+	tk.MustExec("set tidb_use_plan_baselines=off")
+	const withBaseline = "update /*+ set_var(tidb_use_plan_baselines=ON) */" + target
+	tk.MustExec(withBaseline)
+	tk.MustQuery("select @@last_plan_from_binding").Check(testkit.Rows("1"))
+	require.Len(t, tk.MustQuery("explain explore '"+withBaseline+"'").Rows(), 1)
+	tk.MustQuery("select @@tidb_use_plan_baselines").Check(testkit.Rows("0"))
+	require.True(t, plannererrors.ErrKeyDoesNotExist.Equal(tk.QueryToErr(explore)))
+
+	// The session binding takes precedence and does not enable invisible indexes.
+	tk.MustExec("create session binding using update t use index(i) set b=1 where a=?")
+	err = tk.QueryToErr("explain explore '" + withBaseline + "'")
+	require.True(t, plannererrors.ErrKeyDoesNotExist.Equal(err), "got %v", err)
+	require.Len(t, tk.MustQuery("show session bindings").Rows(), 1)
+
+	tk.MustExec("create user 'reader'@'%'")
+	tk.MustExec("grant select on test.t to 'reader'@'%'")
+	reader := testkit.NewTestKit(t, store)
+	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "reader", Hostname: "%"}, nil, nil, nil))
+	reader.MustExec("use test")
+	err = reader.QueryToErr(explore)
+	require.True(t, plannererrors.ErrPrivilegeCheckFail.Equal(err), "got %v", err)
+	require.ErrorContains(t, err, mysql.UpdatePriv.String())
+}
+
+func testExplainExploreUpdateIgnore(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int)")
+	tk.MustExec("insert into t values (2)")
+	const sql = "update ignore t set a=1 where 'x'"
+	tk.MustExec("create global binding using " + sql)
+	digest := tk.MustQuery("show global bindings").Rows()[0][9].(string)
+	for _, query := range []string{`explain explore "` + sql + `"`, "explain explore '" + digest + "'",
+		`explain explore analyze "update ignore t set a=1 where '1'"`} {
+		rows := tk.MustQuery(query).Rows()
+		require.Len(t, rows, 1)
+		require.Equal(t, "0", rows[0][5])
+	}
+	tk.MustQuery("select a from t").Check(testkit.Rows("2"))
+}
+
+func testExplainExploreInvalidSetVar(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int)")
+	tk.MustExec("create global binding using select /*+ set_var(max_execution_time='oops') */ * from t")
+	digest := tk.MustQuery("show global bindings").Rows()[0][9].(string)
+	pooled := testkit.NewTestKit(t, store)
+	pooled.MustExec("set max_execution_time = 12345")
+	handle := bindinfo.NewBindingHandle(&mockSessionPool{pooled.Session()})
+	plans, err := handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), digest, false)
+	require.NoError(t, err)
+	require.Len(t, plans, 1)
+	require.EqualValues(t, 12345, pooled.Session().GetSessionVars().MaxExecutionTime)
+	require.Empty(t, pooled.Session().GetSessionVars().StmtCtx.SetVarHintRestore)
+}
+
+func testExplainExploreMetadataError(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int)")
+	tk.MustExec("create global binding using select * from t where a=?")
+	digest := tk.MustQuery("show global bindings").Rows()[0][9].(string)
+	query := "explain explore '" + digest + "'"
+	require.Len(t, tk.MustQuery(query).Rows(), 1)
+	ok, is := infoschema.IsV2(dom.InfoSchema())
+	require.True(t, ok)
+	is.EvictTable(ast.NewCIStr("test"), ast.NewCIStr("t"))
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/infoschema/mockLoadTableInfoError", "return(true)")
+	// History is best effort, but direct SQL must return the same metadata error.
+	tk.MustQuery(query).Check(testkit.Rows())
+	require.ErrorContains(t, tk.QueryToErr("explain explore 'select * from t where a=1'"), "mockLoadTableInfoError")
+}
+
+func testExplainExploreSessionIsolation(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	manager := dom.InfoSyncer().GetSessionManager()
+	var previous sessionctx.Context = tk.Session()
+	for _, want := range []error{context.Canceled, nil} {
+		err := bindinfo.WithExploreSession(tk.Session().GetPlanCtx(), false, func(work sessionctx.Context) error {
+			require.True(t, manager.ContainsInternalSession(work))
+			require.NotSame(t, previous, work)
+			previous = work
+			vars := work.GetSessionVars()
+			require.Zero(t, vars.SnapshotTS)
+			stmt, err := parser.New().ParseOneStmt("select * from mysql.tidb as of timestamp now(3) where variable_name=?", "", "")
+			require.NoError(t, err)
+			require.NoError(t, bindinfo.CheckBindingPrivileges(work, stmt))
+			require.False(t, vars.StmtCtx.IsStaleness)
+			require.False(t, vars.TxnCtx.IsStaleness)
+			require.Zero(t, vars.TxnCtx.StaleReadTs)
+			// Deliberately leave state behind on both success and failure.
+			require.NoError(t, vars.SetSystemVar(vardef.TiDBSnapshot, "12345"))
+			return want
+		})
+		require.ErrorIs(t, err, want)
+		require.NotNil(t, previous)
+		require.False(t, manager.ContainsInternalSession(previous))
+	}
+	require.Zero(t, tk.Session().GetSessionVars().SnapshotTS)
 }
 
 func TestExplainExploreIndexHintWithAlias(t *testing.T) {
@@ -264,7 +683,10 @@ func TestExplainExploreAnalyze(t *testing.T) {
 	tk.MustExec(`insert into t values (1, 2), (2, 3), (3, 4), (4, 5)`)
 
 	checkExecInfo := func(sql string, hasExecInfo bool) {
+		start := time.Now()
 		rs := tk.MustQuery(sql).Rows()
+		elapsed := time.Since(start)
+		require.NotEmpty(t, rs)
 		for _, row := range rs {
 			latency := row[4].(string)
 			execTimes := row[5].(string)
@@ -274,7 +696,10 @@ func TestExplainExploreAnalyze(t *testing.T) {
 				require.Equalf(t, "0", execTimes, "sql: %s", sql)
 				require.Equalf(t, "0", retRows, "sql: %s", sql)
 			} else {
-				require.NotEqualf(t, "0", latency, "sql: %s", sql)
+				latencyNS, err := strconv.ParseFloat(latency, 64)
+				require.NoError(t, err)
+				require.Positive(t, latencyNS)
+				require.LessOrEqualf(t, latencyNS, float64(elapsed), "sql: %s", sql)
 				require.NotEqualf(t, "0", execTimes, "sql: %s", sql)
 				require.NotEqualf(t, "0", retRows, "sql: %s", sql)
 			}

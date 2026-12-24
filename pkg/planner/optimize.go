@@ -1061,6 +1061,55 @@ func queryPlanCost(sctx sessionctx.Context, stmt ast.StmtNode) (float64, error) 
 	return core.GetPlanCost(pp, property.RootTaskType, costusage.NewDefaultPlanCostOption())
 }
 
+func checkBindingPrivileges(sctx sessionctx.Context, stmt ast.StmtNode) error {
+	// Also require SHOW VIEW during preflight for EXPLAIN EXPLORE ANALYZE.
+	if err := bindinfo.PrepareExploreStmt(sctx, stmt, true); err != nil {
+		return err
+	}
+	ctx := context.Background()
+	nodeW := resolve.NewNodeW(stmt)
+	ret := &core.PreprocessorReturn{}
+	vars := sctx.GetSessionVars()
+	sc := vars.StmtCtx
+	// Stored bindings may contain unbound parameters. Collect privileges from
+	// the logical plan without evaluating subqueries during authorization.
+	if err := core.Preprocess(ctx, sctx, nodeW, core.InPrepare, core.WithPreprocessorReturn(ret)); err != nil {
+		return err
+	}
+	applyHints := func(hints []*ast.TableOptimizerHint) {
+		stmtHints, _, warns := hint.ParseStmtHints(hints, setVarHintChecker,
+			hypoIndexChecker(ctx, ret.InfoSchema), vars.CurrentDB, byte(kv.ReplicaReadFollower))
+		sc.StmtHints = stmtHints
+		for _, warn := range warns {
+			sc.AppendWarning(warn)
+		}
+		for name, value := range stmtHints.SetVars {
+			if err := vars.SetSystemVar(name, value); err != nil {
+				sc.AppendWarning(err)
+			}
+		}
+	}
+	applyHints(hint.ExtractTableHintsFromStmtNode(stmt, sc))
+	// Match direct SQL after its SET_VAR hints can enable or disable baselines.
+	// Apply the binding's settings last, keeping the caller's explicit index
+	// names and privilege requirements. Historical candidates have no handle.
+	if binding, matched, _ := bindinfo.MatchSQLBinding(sctx, stmt); matched && binding.IsBindingEnabled() && binding.Hint != nil {
+		applyHints(binding.Hint.GetStmtHints())
+	}
+	hintProcessor := hint.NewQBHintHandler(sc)
+	ast.Walk(stmt, hintProcessor)
+	builder, _ := core.NewPlanBuilder(core.PlanBuilderOptNoExecution{}).Init(sctx.GetPlanCtx(), ret.InfoSchema, hintProcessor)
+	// Building also applies SEM and view-definer checks using the caller's manager.
+	if _, err := buildLogicalPlan(ctx, sctx.GetPlanCtx(), nodeW, builder); err != nil {
+		return err
+	}
+	if pm := privilege.GetPrivilegeManager(sctx); pm != nil {
+		visitInfo := core.VisitInfo4PrivCheck(ctx, ret.InfoSchema, stmt, builder.GetVisitInfo())
+		return core.CheckPrivilege(vars.ActiveRoles, pm, visitInfo)
+	}
+	return nil
+}
+
 func calculatePlanDigestFunc(sctx sessionctx.Context, stmt ast.StmtNode) (planDigest string, err error) {
 	ret := &core.PreprocessorReturn{}
 	nodeW := resolve.NewNodeW(stmt)
@@ -1162,5 +1211,6 @@ func init() {
 	bindinfo.CalculatePlanDigest = calculatePlanDigestFunc
 	bindinfo.RecordRelevantOptVarsAndFixes = recordRelevantOptVarsAndFixes
 	bindinfo.GenBriefPlanWithSCtx = genBriefPlanWithSCtx
+	bindinfo.CheckBindingPrivileges = checkBindingPrivileges
 	stmtctx.PlanIDFunc = planIDFunc
 }

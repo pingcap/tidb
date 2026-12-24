@@ -122,6 +122,7 @@ import (
 	"github.com/pingcap/tidb/pkg/table/temptable"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/telemetry"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/backoff"
 	"github.com/pingcap/tidb/pkg/util/chunk"
@@ -166,6 +167,53 @@ func init() {
 		if se, ok := ctx.(sessionapi.Session); ok {
 			se.Close()
 		}
+	}
+	bindinfo.WithExploreSession = func(caller base.PlanContext, useBindings bool, f func(sessionctx.Context) error) (err error) {
+		callerVars := caller.GetSessionVars()
+		if err := callerVars.SQLKiller.HandleSignal(); err != nil {
+			return err
+		}
+		resource, err := getSessionFactoryWithDom(caller.GetStore())(domain.GetDomain(caller))
+		if err != nil {
+			return err
+		}
+		defer resource.Close()
+		infosync.StoreInternalSession(resource)
+		defer infosync.DeleteInternalSession(resource)
+		defer func() {
+			if r := recover(); r != nil {
+				err = util.GetRecoverError(r)
+			}
+		}()
+		sctx := resource.(sessionctx.Context)
+		privilege.BindPrivilegeManager(sctx, privilege.GetPrivilegeManager(caller))
+		vars := sctx.GetSessionVars()
+		vars.User, vars.ActiveRoles = callerVars.User, callerVars.ActiveRoles
+		vars.CurrentDB, vars.EnableRedactLog = callerVars.CurrentDB, callerVars.EnableRedactLog
+		// Close owns the worker's session bindings. Borrow the caller's handle
+		// only while planning direct SQL so session bindings win over global ones.
+		const key = bindinfo.SessionBindInfoKeyType
+		defer sctx.SetValue(key, sctx.Value(key))
+		if useBindings {
+			vars.UsePlanBaselines, vars.EnableFuzzyBinding = callerVars.UsePlanBaselines, callerVars.EnableFuzzyBinding
+			sctx.SetValue(key, caller.Value(key))
+		} else {
+			// A stored or generated candidate must stand on its own, even if
+			// SET_VAR enables plan baselines again.
+			vars.UsePlanBaselines = false
+			sctx.ClearValue(key)
+		}
+		return f(sctx)
+	}
+	bindinfo.PrepareExploreStmt = func(worker sessionctx.Context, stmt ast.StmtNode, explain bool) error {
+		if explain {
+			stmt = &ast.ExplainStmt{Stmt: stmt, Format: types.ExplainFormatBrief}
+		}
+		ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnBindInfo)
+		if err := worker.(sessionapi.Session).PrepareTxnCtx(ctx, stmt); err != nil {
+			return err
+		}
+		return executor.ResetContextOfStmt(worker, stmt)
 	}
 }
 
