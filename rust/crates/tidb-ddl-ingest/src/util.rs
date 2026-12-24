@@ -9,10 +9,10 @@ pub fn try_convert_to_key_exists_err(
 ) -> Error {
     match error {
         Error::Backend(tidb_ingestor_ingestctrl::Error::Duplicate { key, value }) => {
-            gen_key_exists_err(key, value, index, table)
+            gen_key_exists_err(&key, &value, index, table)
         }
         error => match tidb_ingestor_simplesst::duplicate_key_and_value(&error) {
-            Some((key, value)) => gen_key_exists_err(key.to_vec(), value.to_vec(), index, table),
+            Some((key, value)) => gen_key_exists_err(key, value, index, table),
             None => error,
         },
     }
@@ -28,67 +28,16 @@ pub fn key_exists_err_of(
     table: &tidb_model::TableInfo,
 ) -> Option<Error> {
     let (key, value) = tidb_ingestor_simplesst::duplicate_key_and_value(error)?;
-    Some(gen_key_exists_err(key.to_vec(), value.to_vec(), index, table))
+    Some(gen_key_exists_err(key, value, index, table))
 }
 
-/// Go `ddlutil.GenKeyExistsErr`.
 fn gen_key_exists_err(
-    mut key: Vec<u8>,
-    value: Vec<u8>,
+    key: &[u8],
+    value: &[u8],
     index: &tidb_model::IndexInfo,
     table: &tidb_model::TableInfo,
 ) -> Error {
-    if key.len() > 4
-        && key[0] == b'x'
-        && !tidb_config::config_tree::config::get_global_keyspace_name().is_empty()
-    {
-        key.drain(..4);
-    }
-    let columns: Option<Vec<_>> = index
-        .columns
-        .iter_deref()
-        .map(|index_column| {
-            let index_column = index_column.read();
-            let offset = index_column.offset as usize;
-            if offset >= table.columns.len() {
-                return None;
-            }
-            let column = table.columns.get(offset).expect("nil pointer in Go slice");
-            let column = column.read();
-            let field_type = tidb_model::get_idx_changing_field_type(&index_column, &column);
-            Some(tidb_rowcodec::ColumnInfo {
-                id: column.id,
-                is_pk_handle: table.pk_is_handle
-                    && column.field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY),
-                virtual_generated: false,
-                field_type: field_type.clone(),
-            })
-        })
-        .collect();
-    let text = columns
-        .and_then(|columns| {
-            tidb_tablecodec::render_index_values_from_columns(
-                tidb_datatype::new_collation_enabled(),
-                Some(tidb_datatype::SessionTimeZone::utc_ref()),
-                &columns,
-                &key,
-                &value,
-            )
-            .ok()
-        })
-        .map(|mut values| {
-            if values.len() == 1 {
-                values.pop().expect("one index value")
-            } else {
-                values.join(&b'-')
-            }
-        })
-        .unwrap_or(key);
-    let index_name = format!("{}.{}", table.name.original(), index.name.original());
-    Error::Database(tidb_kv::kv_errors::ERR_KEY_EXISTS.fast_gen_by_args(&[
-        String::from_utf8_lossy(&text).into_owned().into(),
-        index_name.into(),
-    ]))
+    Error::Database(tidb_ddl_build::reorg_errors::gen_key_exists_err(key, value, index, table))
 }
 
 #[cfg(test)]
@@ -106,7 +55,7 @@ mod tests {
             .into(),
             ..Default::default()
         };
-        let error = gen_key_exists_err(b"raw-key".to_vec(), Vec::new(), &index, &table);
+        let error = gen_key_exists_err(b"raw-key", &[], &index, &table);
         assert_eq!(
             error.to_string(),
             "[kv:1062]Duplicate entry 'raw-key' for key '.'",

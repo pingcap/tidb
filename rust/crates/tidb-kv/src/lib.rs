@@ -142,7 +142,7 @@ pub use kv_contract::{
     DEFAULT_TXN_TOTAL_SIZE_LIMIT, GLOBAL_REPLICA_SCOPE, SUPER_LARGE_TXN_SIZE, UNCOMMITTED_INDEX_KV_FLAG,
 };
 pub use kv_request::{
-    AppendWarning, KvRequestMetadata, TransportBinding, TransportRequest, TransportRequestError,
+    AppendWarning, KvRequestMetadata, KvVars, TransportBinding, TransportRequest, TransportRequestError,
 };
 pub use kv_response::{
     CopInfo, LimiterWaitStats, StoreBatchCounts, QueryResponseError, QueryResultSubset, RequestStatsSample,

@@ -613,7 +613,7 @@ impl<'sql> Parser<'sql> {
                     self.advance();
                     Ok(Expr::Bool(false))
                 }
-                // These nine (unlike `NOW`/`CURDATE`/`CURTIME`) have a
+                // These ten (unlike `NOW`/`CURDATE`/`CURTIME`) have a
                 // special MySQL grammar rule allowing them bare, with no
                 // `()` at all — confirmed via `godump restore`
                 // (`select current_timestamp` parses and restores as
@@ -625,7 +625,7 @@ impl<'sql> Parser<'sql> {
                 // arm — it's caught earlier by `is_scalar_kw_func`.
                 b"CURRENT_TIMESTAMP" | b"CURRENT_DATE" | b"CURRENT_TIME" | b"UTC_DATE" | b"UTC_TIME"
                 | b"UTC_TIMESTAMP" | b"CURRENT_ROLE" | b"CURRENT_USER" | b"LOCALTIME"
-                | b"LOCALTIMESTAMP"
+                | b"LOCALTIMESTAMP" | b"TIDB_CURRENT_TSO"
                     if !(self.peek_n(1).kind == TokenKind::Op && self.peek_n(1).text == "(") =>
                 {
                     let name = tidb_ast::StrExt::to_ascii_uppercase_smolstr(&*t.text);

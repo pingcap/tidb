@@ -55,7 +55,7 @@ pub(crate) fn exchange_table_partition_job(
             .into(),
         ])));
     }
-    check_exchange_tables(&partitioned, &standalone)?;
+    check_exchange_partition(&partitioned, &standalone)?;
     let partition_name = partition.go_to_lower();
     // Go `tables.FindPartitionByName`.
     let partition_id = partitioned
@@ -77,6 +77,7 @@ pub(crate) fn exchange_table_partition_job(
                 ),
             )
         })?;
+    check_table_def_compatible(&partitioned, &standalone)?;
     let mut job = session_job(job_context, ActionType::ACTION_EXCHANGE_TABLE_PARTITION);
     job.schema_id = standalone_db_id;
     job.table_id = standalone.id;
@@ -107,13 +108,7 @@ pub(crate) fn exchange_table_partition_job(
             args: JobArgsValue::ExchangeTablePartition(Some(GoShared::new(args))),
             id_allocated: true,
         }),
-        // Go appends it once the job succeeded.
-        vec![tidb_context::SqlWarn::with_code(
-            WarningLevel::Warning,
-            1105,
-            "after the exchange, please analyze related table of the exchange to update statistics"
-                .to_owned(),
-        )],
+        Vec::new(),
     );
     Ok(Some(built))
 }
@@ -262,8 +257,7 @@ pub(super) fn on_exchange_table_partition(
     reorg_outcome: Option<&ReorgOutcome>,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let (raw_args, args) = exchange_args(active)?;
-    // `checkSchemaExistAndCancelNotExistJob` and the partitioned table's
-    // database.
+    check_schema_exist_and_cancel_not_exist_job(txn, active)?;
     if job_schema(txn, args.pt_schema_id)?.is_none() {
         return Err(cancel_ddl_job(
             active,
@@ -324,7 +318,8 @@ pub(super) fn on_exchange_table_partition(
                 ))),
             ));
         }
-        check_exchange_tables(&partitioned, &standalone)
+        check_exchange_partition(&partitioned, &standalone)
+            .and_then(|()| check_table_def_compatible(&partitioned, &standalone))
             .and_then(|()| {
                 check_exchange_partition_placement_policy(
                     txn,
@@ -433,12 +428,12 @@ pub(super) fn on_exchange_table_partition(
                     }),
                 });
             }
-            Some(ReorgResult::Checked(Some((code, message)))) => {
+            Some(ReorgResult::Checked(Some(error))) => {
                 active.job.state = JobState::ROLLINGBACK;
                 return Ok(PersistedDdlActionStep {
                     write: job_only_write(active.job.id, Vec::new()),
                     update_raw_args: false,
-                    run_error: Some(checked_refusal(*code, message.clone())),
+                    run_error: Some(reorg_failure(error.code, &error.message, error.identity)),
                     reorg: None,
                 });
             }

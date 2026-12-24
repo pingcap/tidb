@@ -526,7 +526,7 @@ mod tests {
             let mut definitions = partition.definitions.snapshot();
             crate::storage_class::rebuild_storage_class_for_partitions(
                 &info.engine_attribute,
-                &spec,
+                &spec.kind,
                 &partition.expr,
                 &mut definitions,
                 &ctx,

@@ -1178,15 +1178,12 @@ fn multi_schema_change_charset_options_share_go_resolution() {
 
 #[test]
 fn multi_schema_change_table_options_run_in_order() {
-    // Go `AlterTable`'s option loop runs AUTO_ID_CACHE's executor before it
-    // reaches COMPRESSION's `ErrUnsupportedAlterTableOption` (gorun).
+    // Go `AlterTable` refuses a COMPRESSION before it handles any option, so
+    // no option takes effect.
     let mut tk = TestKit::new();
     tk.must_exec("create table t (id int)");
-    let error = tk.must_get_err_code("alter table t auto_id_cache=1 compression='lz4'", 1105);
-    assert_eq!(
-        error.message,
-        "Can't Alter AUTO_ID_CACHE between 1 and non-1, the underlying implementation is different"
-    );
+    let error = tk.must_get_err_code("alter table t auto_id_cache=1 compression='lz4'", 8200);
+    assert_eq!(error.message, "This type of ALTER TABLE is currently unsupported");
     let error = tk.must_get_err_code("alter table t compression='lz4' auto_id_cache=1", 8200);
     assert_eq!(error.message, "This type of ALTER TABLE is currently unsupported");
 }

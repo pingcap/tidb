@@ -436,8 +436,10 @@ pub trait DdlExec {
                 let resolved = resolved.map_err(|e| SqlQueryError::from(e.to_mysql_error()))?;
                 let parts = match tidb_ddl::cluster_ddl::split_table_option_alter(&resolved) {
                     Some(parts) => {
-                        tidb_ddl::cluster_ddl::check_table_option_alter_admission(&resolved)
-                            .map_err(SqlQueryError::from)?;
+                        if let [tidb_ast::AlterTableAction::SetTableOptions { options }] = resolved.actions.as_slice() {
+                            tidb_ddl::cluster_ddl::check_alter_table_options(options)
+                                .map_err(SqlQueryError::from)?;
+                        }
                         parts
                     }
                     None => vec![resolved],
@@ -532,6 +534,7 @@ pub trait DdlExec {
             .and_then(|value| value.parse::<u32>().ok())
             .unwrap_or(4000);
         let killer = self.sql_killer();
+        let mut columnar_gate_checked = false;
         let (mut origin_version, mut pending_count, mut force_check) = (0_i64, 0_u32, false);
         for table in tables {
             let table = table.read();
@@ -557,6 +560,14 @@ pub trait DdlExec {
                 self.append_warning(tidb_context::WarningLevel::Note, error.code, error.message);
                 skipped += 1;
                 continue;
+            }
+            if count > 0 && !columnar_gate_checked {
+                let globals = self.session_vars().global_sysvar_accessor();
+                tidb_ddl::cluster_ddl::alter_table::check_columnar_storage_enabled(&|name| {
+                    globals.get_global_sysvar(name)
+                })
+                .map_err(|error| map_error(ddl_error(&error)))?;
+                columnar_gate_checked = true;
             }
             if (succeeded + failed) % CHECK_PENDING_TABLES_LIMIT == 0 || force_check {
                 let (finished, killed);

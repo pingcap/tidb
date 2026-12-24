@@ -1414,6 +1414,7 @@ impl<S: StoreClient + 'static> MergeTempIndexWorker<S> {
         let error = match step {
             Ok(BatchStep::Advanced { next_key, done, scanned, added, .. }) => {
                 self.total_count.fetch_add(scanned as i64, Ordering::SeqCst);
+                tidb_metrics::ddl_ingest_collector::ddl_set_temp_index_scan_and_merge(merge.physical_id, scanned, added);
                 return Ok(TempIdxResult { scan_count: scanned, add_count: added, next_key, done });
             }
             Ok(BatchStep::Interrupted) => PipelineError::Interrupted,

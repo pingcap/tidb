@@ -51,6 +51,9 @@ pub struct DdlStepWorker {
     pub auto_ids: Option<Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>>,
     /// Go `jobCtx.oldDDLCtx.startMode`.
     pub start_mode: crate::StartMode,
+    /// Whether this node still runs the job: Go `jobContext.ctx`, which ends
+    /// with the ownership or the DDL.
+    pub check_owner: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
     /// Go `jobContext`'s per-step state (`mustRollbackTxnOnError`,
     /// `multiSchemaDiff`). Fresh for each step.
     pub step_ctx: crate::job_txn::JobStepContextRef,

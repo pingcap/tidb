@@ -1260,8 +1260,8 @@ fn alter_table_parser_source_boundaries() {
             "ALTER TABLE `t` ORDER BY `a` DESC",
         ),
         (
-            "ALTER TABLE t ADD PARTITION (PARTITION p VALUES LESS THAN (a AND b))",
-            "ALTER TABLE `t` ADD PARTITION (PARTITION `p` VALUES LESS THAN (`a` AND `b`))",
+            "ALTER TABLE t ADD PARTITION (PARTITION p VALUES LESS THAN (a | b))",
+            "ALTER TABLE `t` ADD PARTITION (PARTITION `p` VALUES LESS THAN (`a`|`b`))",
         ),
         (
             "ALTER TABLE t ADD PARTITION (PARTITION p VALUES LESS THAN (1) (SUBPARTITION 's' COMMENT 'x'))",

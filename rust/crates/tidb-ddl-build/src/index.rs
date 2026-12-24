@@ -1409,7 +1409,8 @@ pub fn build_index_info(
     // Go `checkAddColumnTooManyColumns(len(t.Cols()) + len(hiddenCols))`
     // (`pkg/ddl/executor.go:4910`), before the key parts are built.
     crate::table_info_build::check_too_many_columns(public_columns + hidden_columns)?;
-    let (columns, offsets, prefix_lengths) = resolve_index_columns(info, &mut added)?;
+    let (columns, offsets, prefix_lengths) =
+        resolve_index_columns(info, &mut added, Some(&context.metabuild_context()))?;
     let indexed = columns
         .iter()
         .map(|column| IndexedTableColumn {
@@ -1475,6 +1476,7 @@ pub fn build_index_info(
 pub fn resolve_index_columns(
     info: &TableInfo,
     added: &mut IndexInfo,
+    ctx: Option<&tidb_metabuild::Context>,
 ) -> Result<(Vec<tidb_model::ColumnInfo>, Vec<usize>, Vec<i64>), DdlAdmissionError> {
     // Go's `IndexColumn.Offset` is a position in `TableInfo.Columns`, and the
     // loader reads it back that way, so it is resolved against the table
@@ -1511,10 +1513,10 @@ pub fn resolve_index_columns(
         })
         .collect::<Vec<_>>();
     // Go `idxInfo.Columns, idxInfo.MVIndex, err = buildIndexColumns(...)`
-    // over the table's columns, the new hidden ones included, run as the job
-    // worker runs it (Go's nil context).
+    // over the table's columns, the new hidden ones included; the job worker
+    // has no context (Go's nil one).
     let (index_columns, mv_index) = crate::index::build_index_columns(
-        None,
+        ctx,
         &columns,
         &specs,
         tidb_model::index::ColumnarIndexType::NA,

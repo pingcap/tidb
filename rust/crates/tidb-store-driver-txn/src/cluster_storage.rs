@@ -534,23 +534,26 @@ pub fn key_needs_pessimistic_lock(
     index_kv_is_unique(value) || flags.has_need_locked()
 }
 
+/// What client-go's `KVTxn.LockKeys` sets on a key it locks exclusively in an
+/// optimistic transaction.
+pub(crate) const OPTIMISTIC_LOCK_FLAGS: [tikv_client::kv::FlagsOp; 4] = [
+    tikv_client::kv::FlagsOp::SetKeyLocked,
+    tikv_client::kv::FlagsOp::DelNeedCheckExists,
+    tikv_client::kv::FlagsOp::SetKeyLockedValueExists,
+    tikv_client::kv::FlagsOp::SetKeyLockedInExclusiveMode,
+];
+
 impl MutationBuffer {
     /// Go `KVTxn.LockKeys` in an optimistic transaction: no lock request,
     /// only the buffer flags client-go's exclusive lock sets, so COMMIT
     /// prewrites each key as an `Op_Lock` mutation that conflicts with a
     /// write a peer committed after the transaction started.
     pub fn lock_keys_optimistically(&self, keys: &[Vec<u8>]) {
-        use tikv_client::kv::FlagsOp;
         self.state().memdb.write(|buffer| {
             for key in keys {
                 buffer.update_flags(
                     key,
-                    &[
-                        FlagsOp::SetKeyLocked,
-                        FlagsOp::DelNeedCheckExists,
-                        FlagsOp::SetKeyLockedValueExists,
-                        FlagsOp::SetKeyLockedInExclusiveMode,
-                    ],
+                    &OPTIMISTIC_LOCK_FLAGS,
                 );
             }
         });

@@ -18,15 +18,6 @@
 
 use super::*;
 
-/// Go `setStarterDeployModeForFTSTest`.
-fn set_starter_deploy_mode_for_fts_test() -> bool {
-    if !tidb_config_kerneltype::is_next_gen() {
-        return false;
-    }
-    tidb_config_deploymode::set(tidb_config_deploymode::Mode::Starter).unwrap();
-    true
-}
-
 /// Go `setupTiFlashFTSMatchWordTable`.
 fn setup_tiflash_fts_match_word_table(stack: &UnistoreClusterStack, session: &mut Session) {
     rows(session, "CREATE DATABASE IF NOT EXISTS test");
@@ -58,59 +49,20 @@ fn must_contain_err_msg(session: &mut Session, sql: &str, want: &str) {
     assert!(message.contains(want), "{sql}: {message}");
 }
 
-/// Go `TestFTSRequiresStarterMode`.
-#[test]
-fn fts_requires_starter_mode() {
-    if tidb_config_kerneltype::is_next_gen() {
-        tidb_config_deploymode::set(tidb_config_deploymode::Mode::Premium).unwrap();
-    }
-    let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(4300)).unwrap();
-    rows(&mut session, "CREATE DATABASE IF NOT EXISTS test");
-    rows(&mut session, "USE test");
-    must_contain_err_msg(
-        &mut session,
-        "create table fts_blocked(id int primary key, title text, fulltext key ft_title(title))",
-        "FULLTEXT index is only supported in starter deployment mode",
-    );
-    rows(&mut session, "create table fts_t(id int primary key, title text)");
-    must_contain_err_msg(
-        &mut session,
-        "alter table fts_t add fulltext index ft_title(title)",
-        "FULLTEXT index is only supported in starter deployment mode",
-    );
-    must_contain_err_msg(
-        &mut session,
-        "explain select * from fts_t where fts_match_word('hello', title)",
-        "FTS_MATCH_WORD() is only supported in starter deployment mode",
-    );
-}
-
 /// A table's FULLTEXT keys pass Go's `checkConstraintGrammar`,
 /// `checkIndexOptions`, `checkIndexSpecs`, `buildFullTextInfoWithCheck` and
 /// `checkColumnarIndexIfNeedTiFlashReplica`: each statement's outcome is the
-/// one a Go testkit gave over two mock TiFlash stores, first in the premium
-/// deployment and then in the starter one. The testkit prints `int(11)`
-/// where a server prints `int`.
+/// one a Go testkit gave over two mock TiFlash stores, the same in every
+/// kernel and deployment. The testkit prints `int(11)` where a server prints
+/// `int`.
 #[test]
 fn create_table_checks_its_full_text_keys_like_go() {
     let stack = super::tiflash_partition::tiflash_stack(2);
     let mut session = stack.factory.open_session(session_context(4304)).unwrap();
     rows(&mut session, "CREATE DATABASE IF NOT EXISTS test");
     rows(&mut session, "USE test");
-    let mut deployment = "classic";
-    let mut starter_statements = 0;
     for line in include_str!("../../../../../testdata/fts_create_table_go.txt").lines() {
-        let mut fields = line.splitn(3, " | ");
-        let (label, sql, want) = (fields.next().unwrap(), fields.next().unwrap(), fields.next().unwrap());
-        if label != deployment {
-            if !tidb_config_kerneltype::is_next_gen() {
-                break;
-            }
-            tidb_config_deploymode::set(tidb_config_deploymode::Mode::Starter).unwrap();
-            deployment = "starter";
-        }
-        starter_statements += usize::from(deployment == "starter");
+        let (sql, want) = line.split_once(" | ").unwrap();
         // Go master (dcce6845eaa) parses FULLTEXT key parts as
         // `FullTextIndexPartSpecification`s, so a prefix length, DESC or an
         // expression is a syntax error there; the hparser branch's grammar
@@ -123,7 +75,7 @@ fn create_table_checks_its_full_text_keys_like_go() {
             let (code, message) = query_error(&mut session, sql);
             let class_end = error.find(']').unwrap();
             let want_code: u16 = error[error.find(':').unwrap() + 1..class_end].parse().unwrap();
-            assert_eq!(code, want_code, "{deployment}: {sql}: {message}");
+            assert_eq!(code, want_code, "{sql}: {message}");
             format!("ERR {}{message}", &error[..=class_end])
         } else if want == "OK" {
             rows(&mut session, sql);
@@ -135,17 +87,13 @@ fn create_table_checks_its_full_text_keys_like_go() {
                 .collect();
             format!("ROWS {}", shown.join(" ;; "))
         };
-        assert_eq!(got, want, "{deployment}: {sql}");
+        assert_eq!(got, want, "{sql}");
     }
-    assert_eq!(starter_statements, if tidb_config_kerneltype::is_next_gen() { 23 } else { 0 });
 }
 
 /// Go `TestTiFlashFTSMatchWordPushDown`.
 #[test]
 fn tiflash_fts_match_word_push_down() {
-    if !set_starter_deploy_mode_for_fts_test() {
-        return;
-    }
     let suites: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../../../../../pkg/planner/core/testdata/fts_resolve_index_suite_out.json"
     ))
@@ -208,9 +156,6 @@ fn tiflash_fts_match_word_push_down() {
 /// Go `TestTiFlashFTSMatchWordPreparedPlanCache`.
 #[test]
 fn tiflash_fts_match_word_prepared_plan_cache() {
-    if !set_starter_deploy_mode_for_fts_test() {
-        return;
-    }
     let stack = super::tiflash_partition::tiflash_stack(2);
     let mut session = stack.factory.open_session(session_context(4302)).unwrap();
     setup_tiflash_fts_match_word_table(&stack, &mut session);
@@ -237,9 +182,6 @@ fn tiflash_fts_match_word_prepared_plan_cache() {
 /// Go `TestTiFlashFTSMatchWordDirtyTxn`.
 #[test]
 fn tiflash_fts_match_word_dirty_txn() {
-    if !set_starter_deploy_mode_for_fts_test() {
-        return;
-    }
     let stack = super::tiflash_partition::tiflash_stack(2);
     let mut session = stack.factory.open_session(session_context(4303)).unwrap();
     setup_tiflash_fts_match_word_table(&stack, &mut session);

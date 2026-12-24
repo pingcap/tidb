@@ -436,6 +436,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
             addr(&self.row_id_shards),
             addr(&self.planned_apply),
             self.phase_durations.identity(),
+            addr(&self.kv_vars().0),
             addr(&self.sql_cpu_usages),
             addr(&self.statement_plan_cache_unqualified),
             self.statement_kv_context.identity(),
@@ -598,6 +599,10 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
 
     fn statement_kv_context_cell(&self) -> tidb_kv::StatementKvContextCell {
         Session::statement_kv_context_cell(self)
+    }
+
+    fn kv_vars(&self) -> tidb_kv::KvVars {
+        Session::kv_vars(self)
     }
 
     fn statement_ruv2_metrics(&self) -> Option<std::sync::Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>> {
@@ -788,7 +793,7 @@ fn differing_session_handles(
             .and_then(|any| any.downcast_ref::<std::sync::Arc<tidb_stats_handle::StatsHandle>>())
             .map(std::sync::Arc::as_ptr)
     };
-    let checks: [(&'static str, bool); 25] = [
+    let checks: [(&'static str, bool); 26] = [
         ("current_tso", kept.current_tso.identity() == fresh.current_tso.identity()),
         ("breakpoint_notify_func", same(&kept.breakpoint_notify_func, &fresh.breakpoint_notify_func)),
         ("point_plan_val", same(&kept.point_plan_val, &fresh.point_plan_val)),
@@ -808,6 +813,7 @@ fn differing_session_handles(
         ("row_id_shards", std::sync::Arc::ptr_eq(&kept.row_id_shards, &fresh.row_id_shards)),
         ("planned_apply", std::sync::Arc::ptr_eq(&kept.planned_apply, &fresh.planned_apply)),
         ("phase_durations", kept.phase_durations.identity() == fresh.phase_durations.identity()),
+        ("kv_vars", std::sync::Arc::ptr_eq(&kept.kv_vars.0, &fresh.kv_vars.0)),
         ("sql_cpu_usages", same(&kept.sql_cpu_usages, &fresh.sql_cpu_usages)),
         ("plan_cache_unqualified", same(&kept.plan_cache_unqualified, &fresh.plan_cache_unqualified)),
         (

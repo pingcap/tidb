@@ -1249,6 +1249,9 @@ pub(crate) fn alter_table_set_ti_flash_replica<S: MetaSnapshot>(
             // Go `checkTiFlashReplicaCount`: with TiFlash enabled, no more
             // replicas than PD's TiFlash stores.
             check_tiflash_replica_count(*count, tiflash_stores)?;
+            if *count > 0 {
+                check_columnar_storage_enabled(&|name| job_context.get_global_var(name))?;
+            }
         }
         (
             ActionType::ACTION_SET_TI_FLASH_REPLICA,
@@ -1575,6 +1578,18 @@ impl AutoIdKind {
             Self::Random => info.is_auto_random_bit_col_unsigned(),
         }
     }
+
+    /// Whether Go `NewAllocatorsFromTblInfo` gives the table an allocator
+    /// that `Allocators.Get` answers for this kind.
+    fn has_allocator(self, info: &TableInfo) -> bool {
+        match self {
+            Self::Increment => {
+                (!info.sep_auto_inc() && !info.pk_is_handle && !info.is_common_handle)
+                    || info.get_auto_increment_col_info().is_some()
+            }
+            Self::Random => info.contains_auto_random_bits(),
+        }
+    }
 }
 
 /// The table's auto-increment allocator when the auto-ID service owns it
@@ -1635,6 +1650,9 @@ fn adjust_new_base_to_next_global_id<S: MetaSnapshot>(
     info: &TableInfo,
     new_base: i64,
 ) -> Result<i64, DdlPlanError> {
+    if !kind.has_allocator(info) {
+        return Ok(new_base);
+    }
     let next_global = (auto_increment_counter(snapshot, kind, db_id, info)? as u64).wrapping_add(1);
     Ok(u64::max(new_base as u64, next_global) as i64)
 }
@@ -1650,9 +1668,13 @@ fn rebase_auto_increment_counter<S: MetaSnapshot>(
     force: bool,
     mutations: &mut Vec<BufferMutation>,
 ) -> Result<(), DdlPlanError> {
+    if !kind.has_allocator(info) {
+        return Ok(());
+    }
     if force && new_base == 0 {
         return Err(DdlPlanError::from(
-            tidb_autoid::autoid_errors::ERR_AUTOINC_READ_FAILED.gen_with_stack_by_args(&[]),
+            tidb_autoid::autoid_errors::ERR_AUTOINC_READ_FAILED
+                .gen_with_stack("Cannot force rebase the next global ID to '0'"),
         ));
     }
     let new_end = new_base.wrapping_sub(1);
@@ -2423,9 +2445,13 @@ pub(super) fn plan_persisted_alter_table_job_step(
             let args = tidb_model::get_set_tiflash_replica_args(&mut active.job)
                 .map_err(|error| args_error(active, error))?
                 .ok_or_else(|| nil_args(active))?;
-            let (spec, reset_available) = {
+            tidb_failpoint::inject(
+                "github.com/pingcap/tidb/pkg/ddl/forceSetTiFlashReplicaSkipColumnarStorageGate",
+                |_| args.write().skip_columnar_storage_gate = true,
+            );
+            let (spec, reset_available, skip_columnar_storage_gate) = {
                 let args = args.read();
-                (args.tiflash_replica.clone(), args.reset_available)
+                (args.tiflash_replica.clone(), args.reset_available, args.skip_columnar_storage_gate)
             };
             if tidb_metadef::is_mem_or_sys_db(&active.job.schema_name.to_string().go_to_lower()) {
                 return Err(DdlPlanError::from(
@@ -2442,6 +2468,12 @@ pub(super) fn plan_persisted_alter_table_job_step(
             };
             check_tiflash_replica_count(spec.count, &stores)
                 .map_err(|error| cancel_ddl_job(active, error))?;
+            // Removing the replica, or repairing its placement rules, does not
+            // require Columnar Storage.
+            if spec.count > 0 && !skip_columnar_storage_gate {
+                check_columnar_storage_enabled(&|name| session.pool.get_global_var(name))
+                    .map_err(|error| cancel_ddl_job(active, error))?;
+            }
 
             // Go: the PD rules before the table info; a refusal cancels.
             let labels = spec.labels.clone().unwrap_or_default();
@@ -2738,6 +2770,85 @@ pub fn check_tiflash_replica_count(
         )));
     }
     Ok(())
+}
+
+/// Go `checkColumnarStorageEnabled`: whether the cluster allows creating
+/// TiFlash replicas. `get_global_var` is Go's `ctx.GetDomain().GetGlobalVar`.
+/// Only an explicit ON is accepted; a value that cannot be read is refused.
+///
+/// # Errors
+///
+/// Go's two refusals.
+pub fn check_columnar_storage_enabled(
+    get_global_var: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), DdlPlanError> {
+    const NAME: &str = tidb_vardef::tidb_vars::TIDB_COLUMNAR_STORAGE_ENABLED;
+    if !tidb_config::config_tree::config::get_global_config()
+        .cse
+        .is_columnar_store_enabled()
+    {
+        return Ok(());
+    }
+    let keyspace = tidb_keyspace::get_keyspace_name_by_settings();
+    let mut value = get_global_var(NAME);
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockColumnarStorageEnabledCheckFail", |_| value = None);
+    let Some(mut value) = value else {
+        tidb_ddl_logutil::ddl_logger()
+            .warn("failed to read tidb_columnar_storage_enabled for columnar storage check", &[]);
+        return Err(tidb_dbterror::ERR_TI_FLASH_COLUMNAR_STORAGE_CHECK_FAILED
+            .gen_with_stack_by_args(&[keyspace.into()])
+            .into());
+    };
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockColumnarStorageEnabledValue", |mocked| {
+        if let Some(mocked) = mocked.as_string() {
+            value = mocked;
+        }
+    });
+    if !tidb_vardef::option_values::tidb_opt_on(&value) {
+        tidb_ddl_logutil::ddl_logger().warn(
+            "columnar storage gate rejected tidb_columnar_storage_enabled value",
+            &[
+                tidb_log::Field::new("value", tidb_log::Value::Str(value.clone())),
+                tidb_log::Field::new("keyspace", tidb_log::Value::Str(keyspace.clone())),
+            ],
+        );
+        return Err(tidb_dbterror::ERR_TI_FLASH_COLUMNAR_STORAGE_NOT_ENABLED
+            .gen_with_stack_by_args(&[keyspace.into(), value.into()])
+            .into());
+    }
+    Ok(())
+}
+
+/// [`check_columnar_storage_enabled`] for a columnar index (Go
+/// `wrapColumnarStorageGateForColumnarIndex`).
+pub(super) fn check_columnar_storage_enabled_for_index(
+    get_global_var: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), DdlPlanError> {
+    check_columnar_storage_enabled(get_global_var).map_err(|error| {
+        if error.equal(&tidb_dbterror::ERR_TI_FLASH_COLUMNAR_STORAGE_NOT_ENABLED) {
+            tidb_dbterror::ERR_UNSUPPORTED_ADD_COLUMNAR_INDEX
+                .gen_with_stack_by_args(&["Columnar Storage is not enabled".into()])
+                .into()
+        } else {
+            error
+        }
+    })
+}
+
+/// Go `checkColumnarStorageEnabledForNewTable`: a table created with a
+/// TiFlash replica, its own or its columnar index's.
+pub(super) fn check_columnar_storage_enabled_for_new_table(
+    info: &TableInfo,
+    get_global_var: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), DdlPlanError> {
+    if !info.tiflash_replica.as_ref().is_some_and(|replica| replica.read().count > 0) {
+        return Ok(());
+    }
+    if info.indices.iter_deref().any(|index| index.read().is_columnar_index()) {
+        check_columnar_storage_enabled_for_index(get_global_var)
+    } else {
+        check_columnar_storage_enabled(get_global_var)
+    }
 }
 
 #[cfg(test)]

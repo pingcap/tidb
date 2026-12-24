@@ -483,6 +483,15 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         if tidb_kv::rpc::time_until_deadline(&self.shared.call).is_zero() {
             return Err("query deadline exceeded".to_owned().into());
         }
+        // Go `copIteratorWorker.finished`: a worker sends nothing more once
+        // the statement is killed, and its reader answers the kill's error.
+        let signal = self.shared.variables.as_ref().map_or(0, |vars| vars.killed.load(std::sync::atomic::Ordering::Acquire));
+        if signal != 0 {
+            return Err(tikv_client::Error::QueryInterruptedWithSignal(
+                tikv_client::error::QueryInterruptedWithSignalError { signal },
+            )
+            .into());
+        }
         Ok(())
     }
 

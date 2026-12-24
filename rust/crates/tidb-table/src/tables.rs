@@ -4293,6 +4293,7 @@ impl TableCommon {
             &handle,
             physical_id,
             &zone,
+            ctx.connection_id(),
             lazy_dup_check,
             pessimistic,
             check_in_prewrite,
@@ -4648,6 +4649,7 @@ impl TableCommon {
                             handle,
                             new_physical_id,
                             &zone,
+                            ctx.connection_id(),
                             lazy_dup_check,
                             pessimistic,
                             check_in_prewrite,
@@ -4657,12 +4659,13 @@ impl TableCommon {
                         }
                     }
                     Some(old) => {
-                        self.delete_index_entries(store, old, handle, old_physical_id, &zone)?;
+                        self.delete_index_entries(store, old, handle, old_physical_id, &zone, ctx.connection_id())?;
                         if let Err(error) = self.write_index_entries(store, 
                             row,
                             &new_handle,
                             new_physical_id,
                             &zone,
+                            ctx.connection_id(),
                             lazy_dup_check,
                             pessimistic,
                             check_in_prewrite,
@@ -4676,6 +4679,7 @@ impl TableCommon {
                             &new_handle,
                             new_physical_id,
                             &zone,
+                            ctx.connection_id(),
                             lazy_dup_check,
                             pessimistic,
                             check_in_prewrite,
@@ -4798,7 +4802,7 @@ impl TableCommon {
             if let Some(row) = self.read_row(store, handle, &RowDecodeContext::for_write(ctx))? {
                 // Go removes the `DeletableCols` row.
                 let row = self.delete_write_row(store, physical_id, handle, &row, ctx)?.unwrap_or(row);
-                self.delete_index_entries(store, &row, handle, physical_id, &ctx.session_zone())?;
+                self.delete_index_entries(store, &row, handle, physical_id, &ctx.session_zone(), ctx.connection_id())?;
                 removed_row = Some(row);
             }
         }
@@ -4866,7 +4870,7 @@ impl TableCommon {
         let write_row = self.delete_write_row(store, physical_id, handle, old_row, ctx)?;
         let old_row = write_row.as_deref().unwrap_or(old_row);
         if !self.indexes.is_empty() || !self.nonpublic_indexes.is_empty() {
-            self.delete_index_entries(store, old_row, handle, physical_id, &zone)?;
+            self.delete_index_entries(store, old_row, handle, physical_id, &zone, ctx.connection_id())?;
         }
         ctx.staged_writes().note_table(self.table_id);
         store

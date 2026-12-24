@@ -1140,6 +1140,22 @@ fn kv_vars_backoff_knobs_reach_the_transaction_options() {
     assert_eq!(options(&session).backoff_weight, 6);
 }
 
+/// Go `DistSQLContext.KVVars` (`SessionVars.KVVars`): one value for every
+/// statement until a variable changes it, with the session's kill signal.
+#[test]
+fn kv_vars_reach_the_statement_context() {
+    let mut session = Session::new();
+    let kept = session.kv_vars();
+    assert_eq!((kept.0.backoff_lock_fast, kept.0.backoff_weight), (10, 2));
+    session.run("SET tidb_distsql_scan_concurrency = 7").unwrap();
+    assert!(std::sync::Arc::ptr_eq(&kept.0, &session.kv_vars().0), "another variable replaces nothing");
+    session.run("SET tidb_backoff_lock_fast = 50").unwrap();
+    session.run("SET tidb_backoff_weight = 6").unwrap();
+    let vars = tidb_executor::stmt_ctx_build::build_statement_session_handles(&session).kv_vars;
+    assert_eq!((vars.0.backoff_lock_fast, vars.0.backoff_weight), (50, 6));
+    assert!(std::sync::Arc::ptr_eq(&vars.0.killed, &session.sql_killer().signal));
+}
+
 /// Go `TestTxnFileSysVars` (1f946991340): `tidb_enable_txn_file` (OFF) is
 /// the inverse of `KVVars.DisableTxnFile`, and `tidb_txn_file_min_mutation_size`
 /// (0 = the client config's threshold) refuses a nonzero size below 1 MiB,

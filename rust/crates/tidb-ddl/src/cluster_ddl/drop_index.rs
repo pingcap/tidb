@@ -76,6 +76,12 @@ pub(crate) fn drop_index_by_name<S: MetaSnapshot>(
                 ),
             ));
         }
+        // The context asks for a primary key only outside restricted SQL.
+        if job_context.metabuild_context().primary_key_required() {
+            return Err(DdlPlanError::from(
+                tidb_infoschema::infoschema_errors::ERR_TABLE_WITHOUT_PRIMARY_KEY.gen_with_stack_by_args(&[]),
+            ));
+        }
     }
     let Some(index) = index else {
         // Go `ErrCantDropFieldOrKey.GenWithStack("index %s doesn't exist")`,
@@ -259,6 +265,11 @@ pub(super) fn on_drop_index(
         }
         Err((_, error)) => return Err(error),
     };
+    if stored.table_cache_status_type != tidb_model::TableCacheStatusType::DISABLE {
+        return Err(tidb_dbterror::ERR_OPT_ON_CACHE_TABLE
+            .gen_with_stack_by_args(&["Drop Index".into()])
+            .into());
+    }
     let database_id = active.job.schema_id;
     let mut info = stored.clone_like_go();
     let indexes: Vec<GoShared<IndexInfo>> = indexes

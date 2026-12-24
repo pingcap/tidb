@@ -51,7 +51,7 @@ fn optimizer_hints() {
     );
     assert_eq!(
         r("select /*+ no_index_lookup_pushdown(t) */ a from t"),
-        "SELECT /*+ NO_INDEX_LOOKUP_PUSHDOWN(`t`)*/ `a` FROM `t`"
+        "SELECT /*+ NO_INDEX_LOOKUP_PUSHDOWN(`t` )*/ `a` FROM `t`"
     );
     // Argument-less hints ALWAYS restore with parens, regardless of
     // whether the source wrote them.

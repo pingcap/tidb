@@ -121,6 +121,10 @@ pub(super) fn create_table(
 ) -> Result<(), DdlPlanError> {
     let database_id = database.read().id;
     let schema = database.read().name.original().to_owned();
+    // CREATE TABLE, CREATE TABLE LIKE and BR's batch are checked again here.
+    let pool = txn.session().pool;
+    super::alter_table::check_columnar_storage_enabled_for_new_table(info, &|name| pool.get_global_var(name))
+        .map_err(|error| cancel_ddl_job(active, error))?;
     // Go: `checkTableNotExists`, then `checkConstraintNamesNotExists`, then
     // `checkTableForeignKeyValidInOwner` and `allocateFKIndexID`.
     info.state = SchemaState::NONE;

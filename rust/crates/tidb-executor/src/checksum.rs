@@ -81,6 +81,8 @@ struct RequestSettings {
     /// The statement ctx's values the requests carry: its `RUDetails`, which
     /// the sends charge, and its `StmtCtx.GetResourceGroupTagger`.
     kv_context: tidb_kv::StatementKvContext,
+    /// Go `SessionVars.KVVars`.
+    kv_vars: tidb_kv::KvVars,
 }
 
 /// Go `ChecksumTableExec`.
@@ -244,7 +246,8 @@ fn finish_request(
         })?;
     Ok(request
         .with_rpc_interceptor(settings.rpc_interceptor.clone())
-        .with_kv_context(settings.kv_context.clone()))
+        .with_kv_context(settings.kv_context.clone())
+        .with_variables(Arc::clone(&settings.kv_vars.0)))
 }
 
 /// Go `updateChecksumResponse`.
@@ -296,6 +299,7 @@ impl ChecksumTableExec {
                     .statement_kv_context()
                     .map(|context| context.get())
                     .unwrap_or_default(),
+                kv_vars: ctx.kv_vars().clone(),
             },
         }
     }
@@ -421,6 +425,7 @@ mod tests {
             statement: crate::StatementMemory::default(),
             rpc_interceptor: Default::default(),
             kv_context: Default::default(),
+            kv_vars: Default::default(),
         }
     }
 

@@ -1032,6 +1032,10 @@ pub fn run_persisted_ddl_job<S: StoreClient>(
         region_store: backfiller.region_store(),
         auto_ids: backfiller.auto_id_client(),
         start_mode: backfiller.start_mode(),
+        check_owner: {
+            let backfiller = backfiller.shared();
+            Arc::new(move || backfiller.check_owner())
+        },
         step_ctx: Default::default(),
         schema_ver: backfiller.schema_version_manager(),
         seq_allocator: backfiller.seq_allocator(),

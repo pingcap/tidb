@@ -713,6 +713,8 @@ pub struct DdlReorgVars {
     pub enable_ddl_analyze: String,
     /// `tidb_analyze_version`, as the job's session variable.
     pub analyze_version: String,
+    /// `tidb_distsql_scan_concurrency`, with which the job's ANALYZE scans.
+    pub dist_sql_scan_concurrency: i64,
     /// `tidb_scatter_region` (Go `getScatterScopeFromSessionctx`), as the
     /// job's session variable.
     pub scatter_region: String,
@@ -755,6 +757,7 @@ impl Default for DdlReorgVars {
             resource_group_name: String::new(),
             enable_ddl_analyze: "OFF".to_owned(),
             analyze_version: "2".to_owned(),
+            dist_sql_scan_concurrency: tidb_vardef::defaults::DEF_DIST_SQL_SCAN_CONCURRENCY,
             scatter_region: tidb_vardef::defaults::DEF_TIDB_SCATTER_REGION.to_owned(),
             time_zone_name: "UTC".to_owned(),
             time_zone_offset: 0,

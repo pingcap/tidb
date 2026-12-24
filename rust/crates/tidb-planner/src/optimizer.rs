@@ -225,8 +225,7 @@ pub struct OptimizeServices<'a> {
 /// Go `adjustOptimizationFlags` (`VolcanoOptimize`, run for the statement
 /// and for each CTE part): stable result mode adds `ResultReorder`, the
 /// `STRAIGHT_JOIN()` hint drops join reorder for the whole statement, an
-/// `FTS_MATCH_WORD()` under the starter deployment adds the four full-text
-/// index resolvers, the statistics points are on, and `FlagPruneColumnsAgain`
+/// `FTS_MATCH_WORD()` adds the four full-text index resolvers, the statistics points are on, and `FlagPruneColumnsAgain`
 /// follows.
 #[must_use]
 pub fn adjust_optimization_flags<C: OptimizeContext>(mut flags: u64, ctx: &C) -> u64 {
@@ -236,7 +235,7 @@ pub fn adjust_optimization_flags<C: OptimizeContext>(mut flags: u64, ctx: &C) ->
     if ctx.straight_join_order() {
         flags &= !flags::JOIN_REORDER;
     }
-    if ctx.fts_function_is_used() && tidb_config_deploymode::is_starter() {
+    if ctx.fts_function_is_used() {
         flags |= flags::FULL_TEXT_INDEX_RESOLVE_WHERE
             | flags::FULL_TEXT_INDEX_RESOLVE_TOPN
             | flags::FULL_TEXT_INDEX_RESOLVE_PROJECTION

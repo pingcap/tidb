@@ -222,6 +222,7 @@ impl TableCommon {
         row: &[Datum],
         handle: &TableHandle,
         zone: &SessionTimeZone,
+        connection_id: Option<u64>,
         lazy_dup_check: bool,
         pessimistic: bool,
         check_in_prewrite: bool,
@@ -251,6 +252,7 @@ impl TableCommon {
             handle,
             physical_id,
             zone,
+            connection_id,
             lazy_dup_check,
             pessimistic,
             check_in_prewrite,
@@ -273,8 +275,9 @@ impl TableCommon {
         row: &[Datum],
         handle: &TableHandle,
         zone: &SessionTimeZone,
+        connection_id: Option<u64>,
     ) -> Result<(), KvTableError> {
-        self.delete_index_entries(store, row, handle, physical_id, zone)?;
+        self.delete_index_entries(store, row, handle, physical_id, zone, connection_id)?;
         let key = Key::from_bytes(super::encode_row_key_with_handle(
             physical_id,
             &handle.record_handle(),
@@ -342,6 +345,7 @@ impl TableCommon {
             row,
             handle,
             zone,
+            ctx.connection_id(),
             lazy_dup_check,
             pessimistic,
             check_in_prewrite,
@@ -367,11 +371,11 @@ impl TableCommon {
         };
         let zone = ctx.session_zone();
         if self.clustered() {
-            return self.remove_record(store, target, row, handle, &zone);
+            return self.remove_record(store, target, row, handle, &zone, ctx.connection_id());
         }
         if let Some(copy) = self.partition_copy(store, target, handle)? {
             if self.copy_equals_row(handle, &copy, row, ctx)? {
-                return self.remove_record(store, target, row, handle, &zone);
+                return self.remove_record(store, target, row, handle, &zone, ctx.connection_id());
             }
         }
         Ok(())
@@ -475,7 +479,7 @@ impl TableCommon {
     ) -> Result<(), KvTableError> {
         let zone = ctx.session_zone();
         if let Some(from) = plan.remove_from {
-            self.remove_record(store, from, old_row, handle, &zone)?;
+            self.remove_record(store, from, old_row, handle, &zone, ctx.connection_id())?;
         }
         if let Some(to) = plan.add_to {
             self.add_partition_copy(store, 
@@ -483,6 +487,7 @@ impl TableCommon {
                 new_row,
                 &plan.copy_handle,
                 &zone,
+                ctx.connection_id(),
                 lazy_dup_check,
                 pessimistic,
                 check_in_prewrite,

@@ -139,6 +139,10 @@ pub(crate) fn modify_column_with_info<S: MetaSnapshot>(
             tidb_vardef::tidb_vars::TIDB_ANALYZE_VERSION.to_owned(),
             vars.analyze_version.clone().into(),
         ),
+        (
+            tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY.to_owned(),
+            vars.dist_sql_scan_concurrency.to_string().into(),
+        ),
     ])));
     // Go `initJobReorgMetaFromVariables`.
     job.reorg_meta = Some(GoShared::new(add_index::init_job_reorg_meta_from_variables(
@@ -210,6 +214,10 @@ pub(crate) fn rename_column<S: MetaSnapshot>(
         (
             tidb_vardef::tidb_vars::TIDB_ANALYZE_VERSION.to_owned(),
             vars.analyze_version.clone().into(),
+        ),
+        (
+            tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY.to_owned(),
+            vars.dist_sql_scan_concurrency.to_string().into(),
         ),
     ])));
     // Go `initJobReorgMetaFromVariables`.
@@ -1225,20 +1233,7 @@ fn get_modify_column_info(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     args: &mut tidb_model::ModifyColumnArgs,
 ) -> Result<ModifyTarget, DdlPlanError> {
-    let Some(database) = job_schema(txn, active.job.schema_id)?
-    else {
-        return Err(cancel_ddl_job(
-            active,
-            DdlPlanError::from(
-                tidb_dbterror::CLASS_SCHEMA
-                    .new_std(tidb_errno::errcode::ErrBadDB)
-                    .generate(format!(
-                        "Unknown database '(Schema ID {})'",
-                        active.job.schema_id
-                    )),
-            ),
-        ));
-    };
+    let database = check_schema_exist_and_cancel_not_exist_job(txn, active)?;
     let schema = database.read().name.original().to_owned();
     let info = checked_job_table(txn, active, true)?.read().clone_like_go();
     let old = if args.old_column_id > 0 {
@@ -1411,7 +1406,7 @@ fn check_request(
 fn checked_outcome(
     active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     outcome: Option<&ReorgOutcome>,
-) -> Option<Option<(u16, String)>> {
+) -> Option<Option<tidb_store_driver_error::pessimistic_lock_error::LockSqlError>> {
     match outcome {
         Some(ReorgOutcome {
             job_id,
@@ -2115,6 +2110,16 @@ fn finish_modify_column_without_reorg(
         active.job.state = JobState::ROLLINGBACK;
         return Err(error);
     }
+    // Go's `newCol` is the table's own column from here on, with the offset
+    // the move gave it.
+    let new = &target
+        .info
+        .columns
+        .iter_deref()
+        .find(|column| column.read().id == new.id)
+        .expect("the modified column is in the table")
+        .read()
+        .clone_like_go();
     // Go `syncMaskingPolicyForModifiedColumn`.
     if let Err(error) =
         super::masking_policy::sync_masking_policy_for_modified_column(txn, &target.info, &old, new)
@@ -2304,11 +2309,11 @@ fn do_modify_column_with_check(
             let step = check_request(active, target, new, check_value_range);
             Ok(with_args(active, args, step))
         }
-        Some(Some((code, message))) => {
+        Some(Some(error)) => {
             // Go: the check found a row that does not fit.
             active.job.state = JobState::ROLLINGBACK;
             active.job.fill_args(Some(GoShared::new(args.clone())));
-            Err(checked_refusal(code, message))
+            Err(reorg_failure(error.code, &error.message, error.identity))
         }
         Some(None) => {
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterDoModifyColumnSkipReorgCheck", &mut ());
@@ -2925,10 +2930,10 @@ fn do_modify_column_index_reorg(
                 let step = check_request(active, target, &new, true);
                 Ok(with_args(active, args, step))
             }
-            Some(Some((code, message))) => {
+            Some(Some(error)) => {
                 active.job.state = JobState::ROLLINGBACK;
                 active.job.fill_args(Some(GoShared::new(args.clone())));
-                Err(checked_refusal(code, message))
+                Err(reorg_failure(error.code, &error.message, error.identity))
             }
             Some(None) => {
                 update_object_state(None, &changing_indexes, SchemaState::WRITE_ONLY);
@@ -3213,10 +3218,10 @@ fn do_modify_column_type_with_data(
                         let step = check_request(active, target, &new, false);
                         return Ok(with_args(active, args, step));
                     }
-                    Some(Some((code, message))) => {
+                    Some(Some(error)) => {
                         active.job.state = JobState::ROLLINGBACK;
                         active.job.fill_args(Some(GoShared::new(args.clone())));
-                        return Err(checked_refusal(code, message));
+                        return Err(reorg_failure(error.code, &error.message, error.identity));
                     }
                     Some(None) => {}
                 }

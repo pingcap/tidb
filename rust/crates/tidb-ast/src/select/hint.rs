@@ -635,14 +635,16 @@ impl Hint {
                     out.push(' ');
                 }
                 table.restore_into(out);
-                if !indexes.is_empty() {
+                // Go writes the space with or without an index, except for
+                // NO_SKIP_SCAN.
+                if !indexes.is_empty() || self.lower_name() != "no_skip_scan" {
                     out.push(' ');
-                    for (i, idx) in indexes.iter().enumerate() {
-                        if i > 0 {
-                            out.push_str(", ");
-                        }
-                        out.push_str(&back_quote(idx));
+                }
+                for (i, idx) in indexes.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
                     }
+                    out.push_str(&back_quote(idx));
                 }
             }
             HintKind::SetVar { var_name, value } => {

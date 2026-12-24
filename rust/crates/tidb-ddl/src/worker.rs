@@ -744,6 +744,21 @@ fn detect_and_update_classic_compatibility_once(
     Ok(())
 }
 
+fn dead_table_lock_cleaner<S: StoreClient>(
+    scheduler: &PersistedDdlScheduler<S>,
+    submitter: crate::job_submitter::JobSubmitter,
+    info_cache: Arc<InfoCache>,
+) -> crate::dead_table_lock::DeadTableLockCleaner<S> {
+    crate::dead_table_lock::DeadTableLockCleaner {
+        ctx: scheduler.server_state_context.clone(),
+        info_cache,
+        submitter,
+        ddl_job_done_ch_map: Arc::clone(&scheduler.ddl_job_done_ch_map),
+        opener: Arc::clone(&scheduler.opener),
+        session_pool: Arc::clone(&scheduler.session_pool),
+    }
+}
+
 /// Go `CleanUpTempDirLoop`'s ticker.
 const CLEAN_UP_TEMP_DIR_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -1328,9 +1343,6 @@ where
                         if stop.load(Ordering::Acquire) {
                             break;
                         }
-                        if !crate::cluster_ddl::supports_persisted_ddl_job(job.type_) {
-                            continue;
-                        }
                         let target_pool = if reorg_job {
                             &reorg_worker_pool
                         } else {
@@ -1668,6 +1680,9 @@ where
     /// Go `ddl.Start`'s `CleanUpTempDirLoop`, while the ingest environment
     /// is initialized.
     clean_up_temp_dir_loop: Mutex<Option<(Sender<()>, JoinHandle<()>)>>,
+    /// Go `startCleanDeadTableLock`'s goroutine, which ends with the DDL's
+    /// context.
+    clean_dead_table_lock_loop: Mutex<Option<JoinHandle<()>>>,
     /// Go `detectAndUpdateJobVersion`'s background re-detection, while some
     /// peer is still older than job version 2 / global index V1.
     job_version_detector: Mutex<Option<(Sender<()>, JoinHandle<()>)>>,
@@ -1912,6 +1927,17 @@ where
                 }}),
             }
         ));
+        let clean_dead_table_lock_loop = match notifier.as_ref() {
+            Some(etcd) if tidb_config::config_tree::config::table_lock_enabled() => {
+                let cleaner = dead_table_lock_cleaner(&scheduler, submitter.clone(), Arc::clone(&catalog));
+                let (owner, etcd) = (Arc::clone(&owner), Arc::clone(etcd));
+                let worker = sql_worker_thread("ddl-clean-dead-table-lock")
+                    .spawn(move || cleaner.run(owner.as_ref(), &etcd))
+                    .map_err(|error| error.to_string())?;
+                Some(worker)
+            }
+            _ => None,
+        };
         start_owner(owner.as_ref(), campaign_owner, start_mode)?;
         let clean_up_temp_dir_loop = init_ingest_env(&scheduler.session_pool);
         Ok(Self {
@@ -1931,9 +1957,17 @@ where
             min_job_id_stop,
             min_job_id_worker: Mutex::new(Some(min_job_id_worker)),
             clean_up_temp_dir_loop: Mutex::new(clean_up_temp_dir_loop),
+            clean_dead_table_lock_loop: Mutex::new(clean_dead_table_lock_loop),
             job_version_detector: Mutex::new(job_version_detector),
             enable_tiflash_poll: AtomicBool::new(true),
         })
+    }
+
+    /// Test support: one round of Go `startCleanDeadTableLock` when only
+    /// `alive_servers` are alive.
+    pub fn clean_dead_table_lock_for_test(&self, alive_servers: &std::collections::HashSet<String>) {
+        dead_table_lock_cleaner(&self.scheduler, self.submitter.clone(), Arc::clone(&self.schema_sync.catalog))
+            .clean(alive_servers);
     }
 
     /// Go `EnableTiFlashPoll`.
@@ -3953,6 +3987,9 @@ where
         }
         if let Some((stop, worker)) = take_slot(&self.clean_up_temp_dir_loop) {
             let _ = stop.send(());
+            let _ = worker.join();
+        }
+        if let Some(worker) = take_slot(&self.clean_dead_table_lock_loop) {
             let _ = worker.join();
         }
         self.owner.break_campaign_loop();

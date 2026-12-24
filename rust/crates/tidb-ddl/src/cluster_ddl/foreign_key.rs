@@ -185,7 +185,7 @@ fn check_add_foreign_key_valid_in_owner(
 fn checked_outcome(
     active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     outcome: Option<&ReorgOutcome>,
-) -> Option<Option<(u16, String)>> {
+) -> Option<Option<tidb_store_driver_error::pessimistic_lock_error::LockSqlError>> {
     match outcome {
         Some(ReorgOutcome {
             job_id,
@@ -258,9 +258,9 @@ pub(super) fn on_create_foreign_key(
                         let check = foreign_key_check(&schema, &info, &fk);
                         return Ok(check_request(active, &info, check));
                     }
-                    Some(Some((code, message))) => {
+                    Some(Some(error)) => {
                         active.job.state = JobState::ROLLINGBACK;
-                        return Err(checked_refusal(code, message));
+                        return Err(reorg_failure(error.code, &error.message, error.identity));
                     }
                     Some(None) => {}
                 }

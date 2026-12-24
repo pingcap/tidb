@@ -992,6 +992,7 @@ impl TxnManager {
             session.vars.last_commit_ts = commit_ts;
             session.last_commit_ts_cell.store(commit_ts, std::sync::atomic::Ordering::Release);
         }
+        tidb_metrics::ddl_ingest_collector::ddl_commit_temp_index_write(session.connection_id());
         Ok(())
     }
 

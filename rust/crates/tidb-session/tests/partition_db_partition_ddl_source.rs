@@ -42,16 +42,10 @@ fn kv_table(tk: &TestKit, name: &str) -> TableCommon {
     }
 }
 
-/// Go `ast.ErrPartitionsMustBeDefined` (1492): this tier raises it from the
-/// parser layer, so the wire error is the syntax error carrying
-/// `[ddl:1492]` in its text.
+/// Go `ast.ErrPartitionsMustBeDefined` (1492).
 fn assert_partitions_must_be_defined(tk: &mut TestKit, sql: &str) {
-    let error = tk.must_exec_to_err(sql);
-    assert!(
-        error.message.contains("[ddl:1492]"),
-        "Go ErrPartitionsMustBeDefined row: {}",
-        error.error_string()
-    );
+    let error = tk.must_get_err_code(sql, 1492);
+    assert!(error.message.ends_with("partitions each partition must be defined"), "{}", error.message);
 }
 
 // --- TestSubPartitioning (pkg/ddl/tests/partition/db_partition_test.go:422) ---
@@ -114,8 +108,7 @@ fn sub_partitioning_hash_key_mix_errors_1500() {
 fn create_table_with_range_column_partition_error_matrix() {
     let mut tk = TestKit::new();
     // "create table t (id int) partition by range columns (id);" ->
-    // ast.ErrPartitionsMustBeDefined (1492); this tier raises the same
-    // code+message from the parser layer.
+    // ast.ErrPartitionsMustBeDefined (1492).
     assert_partitions_must_be_defined(&mut tk, "create table t (id int) partition by range columns (id)");
     let cases: &[(&str, u16)] = &[
         // "'2000-02-01'" then "'20000102'" -> ErrRangeNotIncreasing.

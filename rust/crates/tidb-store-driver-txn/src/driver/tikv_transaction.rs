@@ -323,9 +323,9 @@ impl<PdC: PdClient> TikvTxn<PdC> {
             }
             BufferMutationOp::Delete => self.delete(key.clone())?,
             BufferMutationOp::Lock => self
-                .mem_buffer_driver()
-                .backend_mut()
-                .update_flags(&key, &[FlagsOp::SetNeedLocked]),
+                .kv_txn
+                .get_mem_buffer()
+                .update_flags(key.as_bytes(), &crate::cluster_storage::OPTIMISTIC_LOCK_FLAGS),
         }
         if !self.get_flags(&key)?.has_assertion_flags() {
             self.update_assertion_flags(&key, mutation.assertion());

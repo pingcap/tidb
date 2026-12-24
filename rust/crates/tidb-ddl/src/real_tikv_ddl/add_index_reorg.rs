@@ -73,13 +73,15 @@ where
                 let step_cancelled = &step_cancelled;
                 let checker_pool = sess_pool.as_ref();
                 scope.spawn(move || {
-                    check_job_cancelled(
+                    let cause = check_job_cancelled(
                         reorg.job_id,
                         || latest_job(checker_pool, reorg.job_id),
                         CHECK_JOB_CANCELLED_INTERVAL,
                         stopped,
-                        step_cancelled,
-                    )
+                    );
+                    if cause.is_some() {
+                        step_cancelled.store(true, Ordering::SeqCst);
+                    }
                 });
                 let result = run_reorg(
                     opener,
@@ -115,9 +117,7 @@ where
                 Ok((answer, Vec::new()))
             })
             .and_then(|answer| match answer {
-                Ok(AddIndexReorgAnswer::Checked(found)) => Ok(ReorgResult::Checked(
-                    found.map(|error| (error.code, error.message)),
-                )),
+                Ok(AddIndexReorgAnswer::Checked(found)) => Ok(ReorgResult::Checked(found)),
                 Ok(_) => Err(ClusterDdlError::backfill_message(
                     "a column check answered something else".to_owned(),
                 )),
@@ -138,9 +138,7 @@ where
             })
             // Go `onCreateForeignKey` rolls the job back on any error the
             // check returns.
-            .map(|answer| {
-                ReorgResult::Checked(answer.err().map(|error| (error.code, error.message)))
-            })?
+            .map(|answer| ReorgResult::Checked(answer.err()))?
         }
         ReorgStageRequest::BuildMaterializedView(build) => {
             // Go `runReorgJob(..., buildCreateMaterializedViewData)`: an error
@@ -159,7 +157,14 @@ where
                     _ => Ok(()),
                 }
             };
-            match crate::cluster_ddl::materialized_view::build_create_materialized_view_data(sess_pool.as_ref(), build)
+            let built = with_step_ctx(sess_pool.as_ref(), build.job_id, check_owner, |ctx| {
+                crate::cluster_ddl::materialized_view::build_create_materialized_view_data(ctx, sess_pool.as_ref(), build)
+                    // Go `isCreateMaterializedViewCancelledErr` /
+                    // `isCreateMaterializedViewPausedErr`: a build its step's
+                    // context ended failed for that context's cause.
+                    .map_err(|error| step_ctx_cause(ctx).unwrap_or(error))
+            });
+            match built
                 .and_then(|read_ts| {
                     // Go master `finishCreateMaterializedViewBuild` (5c04db44fbc).
                     crate::cluster_ddl::materialized_view::finish_create_materialized_view_build(
@@ -187,9 +192,7 @@ where
             })
             // Go `onExchangeTablePartition` rolls the job back on any error
             // the validation returns.
-            .map(|answer| {
-                ReorgResult::Checked(answer.err().map(|error| (error.code, error.message)))
-            })?
+            .map(|answer| ReorgResult::Checked(answer.err()))?
         }
     };
     Ok(ReorgOutcome {
@@ -675,14 +678,14 @@ const CHECK_JOB_CANCELLED_INTERVAL: Duration = Duration::from_secs(2);
 /// Go `runOneJobStep`'s job-cancelled checker: every two seconds it asks
 /// `sysTblMgr.GetJobByID` for the job and cancels the step's context once
 /// the job is cancelling, cancelled, pausing or paused; it ends with the
-/// step, or when the job is gone.
+/// step, or when the job is gone. It answers the cause the step's context is
+/// cancelled with, if it is.
 fn check_job_cancelled(
     job_id: i64,
     get_job_by_id: impl Fn() -> Result<Option<tidb_model::Job>, ClusterDdlError>,
     interval: Duration,
     stopped: tidb_goruntime::chan::Receiver<()>,
-    step_cancelled: &AtomicBool,
-) {
+) -> Option<tidb_terror::MysqlError> {
     while let Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) = stopped.recv_timeout(interval) {
         match get_job_by_id() {
             Ok(Some(job)) => {
@@ -690,15 +693,19 @@ fn check_job_cancelled(
                 // checker holds only the job's id, so it passes the job it
                 // read.
                 tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/checkJobCancelled", &mut job.clone());
-                if matches!(
-                    job.state,
-                    JobState::CANCELLING | JobState::CANCELLED | JobState::PAUSING | JobState::PAUSED
-                ) {
-                    step_cancelled.store(true, Ordering::SeqCst);
-                    return;
+                match job.state {
+                    JobState::CANCELLING | JobState::CANCELLED => {
+                        return Some(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_CANCELLED_DDL_JOB));
+                    }
+                    JobState::PAUSING | JobState::PAUSED => {
+                        return Some(tidb_terror::MysqlError::from_terror(
+                            &tidb_dbterror::ERR_PAUSED_DDL_JOB.gen_with_stack_by_args(&[job_id.into()]),
+                        ));
+                    }
+                    _ => {}
                 }
             }
-            Ok(None) => return,
+            Ok(None) => return None,
             Err(error) => tidb_ddl_logutil::ddl_logger().error(
                 "get job failed, will retry later",
                 &[
@@ -708,6 +715,41 @@ fn check_job_cancelled(
             ),
         }
     }
+    None
+}
+
+/// Go `runOneJobStep`'s step context (`jobCtx.stepCtx`) around `work`, which
+/// waits or runs SQL under it: cancelled with its cause when the job is
+/// cancelled or paused, and when this node stops owning the DDL (the end of
+/// the context's parent).
+pub(crate) fn with_step_ctx<T>(
+    sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
+    job_id: i64,
+    check_owner: &(dyn Fn() -> Result<(), String> + Sync),
+    work: impl FnOnce(&tidb_gocontext::Context) -> T,
+) -> T {
+    let (ctx, cancel) = tidb_gocontext::Context::with_cancel_cause(&tidb_gocontext::Context::background());
+    tidb_goruntime::thread::scope(|scope| {
+        let (_stop_checking_job_cancelled, stopped) = tidb_goruntime::chan::unbounded::<()>();
+        scope.spawn(move || {
+            let get_job = || {
+                if check_owner().is_err() {
+                    cancel.cancel(Some(Arc::new(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_NOT_OWNER))));
+                    return Ok(None);
+                }
+                latest_job(sess_pool, job_id)
+            };
+            if let Some(cause) = check_job_cancelled(job_id, get_job, CHECK_JOB_CANCELLED_INTERVAL, stopped) {
+                cancel.cancel(Some(Arc::new(cause)));
+            }
+        });
+        work(&ctx)
+    })
+}
+
+/// Go `context.Cause(jobCtx.stepCtx)` of a cancelled step.
+fn step_ctx_cause(ctx: &tidb_gocontext::Context) -> Option<tidb_terror::MysqlError> {
+    ctx.cause()?.downcast_ref::<tidb_terror::MysqlError>().cloned()
 }
 
 /// Go `sysTblMgr.GetJobByID` on a session of the DDL pool.
@@ -990,7 +1032,17 @@ where
                     batch_size,
                     check_owner,
                     step_cancelled,
-                ),
+                )
+                // Go `AddIndexMergeDataInTxn`, after the batch.
+                .inspect(|step| {
+                    if let BatchStep::Advanced { scanned, added, .. } = step {
+                        tidb_metrics::ddl_ingest_collector::ddl_set_temp_index_scan_and_merge(
+                            reorg.table.id,
+                            *scanned,
+                            *added,
+                        );
+                    }
+                }),
                 None => run_batch(
                     opener,
                     backfiller,
@@ -1339,9 +1391,8 @@ mod tests {
         let run = |answers: Vec<Result<Option<tidb_model::Job>, ClusterDdlError>>| {
             let polls = std::cell::Cell::new(0);
             let answers = std::cell::RefCell::new(answers.into_iter());
-            let step_cancelled = AtomicBool::new(false);
             let (stop, stopped) = tidb_goruntime::chan::unbounded::<()>();
-            check_job_cancelled(
+            let cause = check_job_cancelled(
                 7,
                 || {
                     polls.set(polls.get() + 1);
@@ -1356,9 +1407,8 @@ mod tests {
                 },
                 Duration::from_millis(1),
                 stopped,
-                &step_cancelled,
             );
-            (step_cancelled.load(Ordering::SeqCst), polls.get())
+            (cause.is_some(), polls.get())
         };
         for state in [
             JobState::CANCELLING,

@@ -1188,7 +1188,7 @@ fn apply_rename_index(
         return Err(DdlPlanError::from(
             tidb_infoschema::infoschema_errors::ERR_KEY_NOT_EXISTS.gen_with_stack_by_args(&[
                 (from.to_owned()).into(),
-                (table.to_owned()).into(),
+                info.name.original().into(),
             ]),
         ));
     }
@@ -1296,7 +1296,7 @@ fn apply_index_visibility(
         return Err(DdlPlanError::from(
             tidb_infoschema::infoschema_errors::ERR_KEY_NOT_EXISTS.gen_with_stack_by_args(&[
                 (index.to_owned()).into(),
-                (table.to_owned()).into(),
+                info.name.original().into(),
             ]),
         ));
     };
@@ -1735,10 +1735,6 @@ fn locate_offset_to_move(
     }
 }
 
-/// A column / foreign-key / exchange-partition check's refusal, which crosses
-/// the reorg boundary as the wire triple (`LockSqlError`) and so has lost the
-/// Go identity it was raised with. The checks raise a closed set of Go errors;
-/// this names them, and any other number stays a plain refusal.
 /// A reorganization's failure as the job's error: its own Go identity when
 /// it carried one, else [`checked_refusal`]'s code table.
 pub(crate) fn reorg_failure(
@@ -1756,7 +1752,9 @@ pub(crate) fn reorg_failure(
     }
 }
 
-pub(crate) fn checked_refusal(code: u16, message: impl Into<String>) -> DdlPlanError {
+/// The Go error one of the reorganization's own checks raises under `code`; any
+/// other number stays a plain refusal.
+fn checked_refusal(code: u16, message: impl Into<String>) -> DdlPlanError {
     use tidb_table::table_errors as table;
     use tidb_kv::kv_errors as kv;
     use tidb_datatype::types_errors as types;
@@ -2642,77 +2640,6 @@ pub use recover_table::{
     SnapshotMetaAt,
 };
 
-/// Actions currently integrated into the persisted owner worker. Seed planners
-/// outside this set are not made live by the common lifecycle.
-pub fn supports_persisted_ddl_job(action: ActionType) -> bool {
-    matches!(
-        action,
-        ActionType::ACTION_ADD_CHECK_CONSTRAINT
-            | ActionType::ACTION_DROP_CHECK_CONSTRAINT
-            | ActionType::ACTION_ALTER_CHECK_CONSTRAINT
-            | ActionType::ACTION_CREATE_SCHEMA
-            | ActionType::ACTION_CREATE_TABLE
-            | ActionType::ACTION_CREATE_MATERIALIZED_VIEW_LOG
-            | ActionType::ACTION_ALTER_MATERIALIZED_VIEW_LOG_PURGE
-            | ActionType::ACTION_CREATE_MATERIALIZED_VIEW
-            | ActionType::ACTION_ALTER_MATERIALIZED_VIEW_REFRESH
-            | ActionType::ACTION_ALTER_MATERIALIZED_VIEW_ATTRIBUTES
-            | ActionType::ACTION_CREATE_TABLES
-            | ActionType::ACTION_RECOVER_TABLE
-            | ActionType::ACTION_FLASHBACK_CLUSTER
-            | ActionType::ACTION_RECOVER_SCHEMA
-            | ActionType::ACTION_RENAME_TABLE
-            | ActionType::ACTION_RENAME_TABLES
-            | ActionType::ACTION_DROP_SCHEMA
-            | ActionType::ACTION_DROP_TABLE
-            | ActionType::ACTION_DROP_VIEW
-            | ActionType::ACTION_DROP_SEQUENCE
-            | ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG
-            | ActionType::ACTION_DROP_MATERIALIZED_VIEW
-            | ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW
-            | ActionType::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW
-            | ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER
-            | ActionType::ACTION_ADD_INDEX
-            | ActionType::ACTION_ADD_PRIMARY_KEY
-            | ActionType::ACTION_ADD_COLUMNAR_INDEX
-            | ActionType::ACTION_DROP_INDEX
-            | ActionType::ACTION_DROP_PRIMARY_KEY
-            | ActionType::ACTION_TRUNCATE_TABLE
-            | ActionType::ACTION_ADD_COLUMN
-            | ActionType::ACTION_DROP_COLUMN
-            | ActionType::ACTION_MODIFY_COLUMN
-            | ActionType::ACTION_MULTI_SCHEMA_CHANGE
-            | ActionType::ACTION_ADD_FOREIGN_KEY
-            | ActionType::ACTION_CREATE_VIEW
-            | ActionType::ACTION_CREATE_SEQUENCE
-            | ActionType::ACTION_ALTER_SEQUENCE
-            | ActionType::ACTION_MODIFY_SCHEMA_CHARSET_AND_COLLATE
-            | ActionType::ACTION_MODIFY_SCHEMA_DEFAULT_PLACEMENT
-            | ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY
-            | ActionType::ACTION_CREATE_PLACEMENT_POLICY
-            | ActionType::ACTION_ALTER_PLACEMENT_POLICY
-            | ActionType::ACTION_DROP_PLACEMENT_POLICY
-            | ActionType::ACTION_CREATE_RESOURCE_GROUP
-            | ActionType::ACTION_ALTER_RESOURCE_GROUP
-            | ActionType::ACTION_DROP_RESOURCE_GROUP
-            | ActionType::ACTION_CREATE_MASKING_POLICY
-            | ActionType::ACTION_ALTER_MASKING_POLICY
-            | ActionType::ACTION_DROP_MASKING_POLICY
-            | ActionType::ACTION_LOCK_TABLE
-            | ActionType::ACTION_UNLOCK_TABLE
-            | ActionType::ACTION_ALTER_TABLE_MODE
-            | ActionType::ACTION_REFRESH_META
-            | ActionType::ACTION_REPAIR_TABLE
-            | ActionType::ACTION_ADD_TABLE_PARTITION
-            | ActionType::ACTION_DROP_TABLE_PARTITION
-            | ActionType::ACTION_TRUNCATE_TABLE_PARTITION
-            | ActionType::ACTION_EXCHANGE_TABLE_PARTITION
-            | ActionType::ACTION_REORGANIZE_PARTITION
-            | ActionType::ACTION_ALTER_TABLE_PARTITIONING
-            | ActionType::ACTION_REMOVE_PARTITIONING
-    ) || alter_table::ALTER_TABLE_ACTIONS.contains(&action)
-}
-
 /// Go `worker.transitOneJobStep`: recover the selected schema barrier,
 /// execute one action, then move a completed job to history after synchronization.
 /// A restarted owner supplies a fresh schema state and recovers the barrier.
@@ -2731,7 +2658,6 @@ pub fn plan_persisted_ddl_job_step<S: MetaSnapshot>(
         start_ts,
         schema_state,
         load_error_count_limit,
-        supports_persisted_ddl_job,
         |snapshot, catalog, active| {
             plan_persisted_action(
                 snapshot,
@@ -3044,7 +2970,11 @@ fn dispatch_persisted_action(
         action if alter_table::ALTER_TABLE_ACTIONS.contains(&action) => {
             alter_table::plan_persisted_alter_table_job_step(txn, catalog, active, start_ts)
         }
-        _ => unreachable!("supported action checked above"),
+        // Invalid job, cancel it.
+        action => Err(cancel_ddl_job(
+            active,
+            tidb_dbterror::ERR_INVALID_DDL_JOB.generate(format!("invalid ddl job type: {action}")),
+        )),
     }
 }
 
@@ -3129,15 +3059,13 @@ fn recover_schema_before_step<S: MetaSnapshot>(
     Ok((mdl_info, None))
 }
 
-// All persisted actions share the queue, MDL recovery and history owner. The
-// explicit action predicate keeps seed entrypoints out of live dispatch.
+// All persisted actions share the queue, MDL recovery and history owner.
 fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
     snapshot: &mut S,
     ddl_job_id: i64,
     start_ts: u64,
     schema_state: DdlJobSchemaState,
     load_error_count_limit: &dyn Fn() -> i64,
-    supports_action: impl FnOnce(ActionType) -> bool,
     plan_action: impl FnOnce(
         &mut S,
         &SessionExtendedInfoSchema,
@@ -3158,12 +3086,6 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
         job_w.job.as_ref().expect("delivered job").read().clone(),
     );
     let result = (|| {
-    if !supports_action(active.job.type_) {
-        return Err(DdlPlanError::Encode(format!(
-            "unsupported persisted DDL action {}",
-            active.job.type_
-        )));
-    }
     let (mdl_info, schema_sync) = recover_schema_before_step(
         snapshot,
         &active,
@@ -5041,17 +4963,7 @@ fn plan_cancel_persisted_ddl_job(
             active.job.schema_state == SchemaState::NONE
         }
         ActionType::ACTION_DROP_SCHEMA => {
-            let database = job_schema(txn, active.job.schema_id)?
-                .ok_or_else(|| {
-                    cancel_ddl_job(
-                        active,
-                        DdlPlanError::from(
-                            tidb_dbterror::CLASS_SCHEMA
-                                .new_std(tidb_errno::errcode::ErrDBDropExists)
-                                .generate("Can't drop database ''; database doesn't exist"),
-                        ),
-                    )
-                })?;
+            let database = check_schema_exist_and_cancel_not_exist_job(txn, active)?;
             let state = database.read().state;
             state == SchemaState::PUBLIC
         }
@@ -5586,22 +5498,26 @@ impl LabelRuleSteps {
 use tidb_ddl_build::session_pool::ForeignKeyCheck;
 
 
-/// Go `alterTable`'s `ast.AlterTableOption` prelude, before its option loop
-/// runs any option: the specification's ENGINE_ATTRIBUTE / STORAGE_CLASS
-/// options must parse and pass `checkStorageClassAdmission`, so no option of
-/// the statement takes effect when storage class is disabled.
+/// Go `alterTable`'s checks over one specification's table options before any
+/// of them can submit a job: ENGINE_ATTRIBUTE / STORAGE_CLASS, and COMPRESSION,
+/// which is accepted only as NONE.
 ///
 /// # Errors
-/// The engine attribute's format error, or the admission refusal.
-pub fn check_table_option_alter_admission(alter: &tidb_ast::AlterTableStmt) -> Result<(), tidb_terror::MysqlError> {
-    for action in &alter.actions {
-        if let tidb_ast::AlterTableAction::SetTableOptions { options } = action {
-            if let Some(engine_attribute) =
-                tidb_ddl_build::storage_class::get_engine_attribute_from_storage_class_table_options(options)?
-            {
-                tidb_ddl_build::storage_class::check_storage_class_admission(&engine_attribute, None)?;
-            }
-        }
+///
+/// The engine attribute's format error or admission refusal, or
+/// `ErrUnsupportedAlterTableOption`.
+pub fn check_alter_table_options(options: &[tidb_ast::TableOption]) -> Result<(), tidb_terror::MysqlError> {
+    if let Some(engine_attribute) =
+        tidb_ddl_build::storage_class::get_engine_attribute_from_storage_class_table_options(options)?
+    {
+        tidb_ddl_build::storage_class::check_storage_class_admission(&engine_attribute, None)?;
+    }
+    if options.iter().any(|option| {
+        matches!(option, tidb_ast::TableOption::Compression(value) if !value.eq_ignore_ascii_case("none"))
+    }) {
+        return Err(tidb_terror::MysqlError::from_terror(
+            &tidb_dbterror::ERR_UNSUPPORTED_ALTER_TABLE_OPTION.gen_with_stack_by_args(&[]),
+        ));
     }
     Ok(())
 }
@@ -5664,7 +5580,7 @@ pub fn split_table_option_alter(
                     ));
                 }
             }
-            TableOption::Engine(_) | TableOption::RowFormat(_) => {}
+            TableOption::Engine(_) | TableOption::RowFormat(_) | TableOption::Compression(_) => {}
             TableOption::EngineAttribute(_) | TableOption::StorageClass(_) => {
                 storage_class.push(option.clone());
             }
@@ -5804,8 +5720,8 @@ fn exchange_tiflash_compatible(left: &TableInfo, right: &TableInfo) -> bool {
     }
 }
 
-/// Pinned Go `checkExchangePartition` plus `checkTableDefCompatible`.
-fn check_exchange_tables(
+/// Go `checkExchangePartition`.
+fn check_exchange_partition(
     partitioned: &TableInfo,
     standalone: &TableInfo,
 ) -> Result<(), DdlPlanError> {
@@ -5849,7 +5765,11 @@ fn check_exchange_tables(
         .and_then(|()| {
             materialized_view::check_exchange_partition_materialized_view_constraints(standalone, "non-partitioned table")
         })
-        .map_err(DdlPlanError::from_mysql_error)?;
+        .map_err(DdlPlanError::from_mysql_error)
+}
+
+/// Go `checkTableDefCompatible`.
+fn check_table_def_compatible(partitioned: &TableInfo, standalone: &TableInfo) -> Result<(), DdlPlanError> {
     if standalone.temp_table_type != tidb_model::TempTableType::NONE {
         return Err(exchange_refusal(
             &tidb_dbterror::ERR_PARTITION_EXCHANGE_TEMP_TABLE,
@@ -6125,14 +6045,8 @@ fn build_create_table_info(
     // for a non-temporary table, the schema's default. A written `default`
     // is a reference there (cleared only by `handleTablePlacement`), so it
     // takes no default.
-    let written_policy = build
-        .create
-        .table_options
-        .iter()
-        .find_map(|option| match option {
-            tidb_ast::TableOption::PlacementPolicy(name) => Some(name.clone()),
-            _ => None,
-        });
+    let written_policy =
+        tidb_ddl_build::table_partition::written_placement_policy(&build.create.table_options);
     if let Some(name) = written_policy {
         info.placement_policy_ref = Some(tidb_model::GoShared::new(tidb_model::PolicyRefInfo {
             id: 0,
@@ -6337,6 +6251,19 @@ fn job_schema(
         .map_err(|error| job_meta_error(&meta, error))
 }
 
+/// Go `checkSchemaExistAndCancelNotExistJob`.
+fn check_schema_exist_and_cancel_not_exist_job(
+    txn: &mut JobTxn<'_>,
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+) -> Result<GoShared<DBInfo>, DdlPlanError> {
+    job_schema(txn, active.job.schema_id)?.ok_or_else(|| {
+        cancel_ddl_job(
+            active,
+            tidb_infoschema::infoschema_errors::ERR_DATABASE_DROP_EXISTS.gen_with_stack_by_args(&["".into()]),
+        )
+    })
+}
+
 /// go's note for one missing table: `Note | 1051 | Unknown table 'd.t'`.
 fn missing_table_note(schema: &str, table: &str) -> tidb_context::SqlWarn {
     crate::real_tikv_ddl::ddl_note(
@@ -6359,7 +6286,7 @@ fn refuse_non_base_table(
     Ok(())
 }
 
-fn locate_table<'catalog>(
+pub(crate) fn locate_table<'catalog>(
     catalog: &'catalog SessionExtendedInfoSchema,
     schema: &str,
     table: &str,
@@ -6533,7 +6460,7 @@ fn build_index_info(
         .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error.into())))?;
     let mut added = template.clone_like_go();
     added.name = CiString::new(name.to_owned());
-    tidb_ddl_build::index::resolve_index_columns(info, &mut added)
+    tidb_ddl_build::index::resolve_index_columns(info, &mut added, None)
         .map_err(DdlPlanError::Admission)?;
     tidb_ddl_build::table_info_build::build_index_condition(
         info,

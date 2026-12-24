@@ -963,6 +963,7 @@ pub(super) fn is_scalar_kw_func(name: &str) -> bool {
             | b"LOCALTIME"
             | b"LOCALTIMESTAMP"
             | b"CURRENT_USER"
+            | b"TIDB_CURRENT_TSO"
             // `COLLATION` is a lexer keyword (matching real TiDB) that
             // otherwise falls through `parse_prefix`'s keyword-in-
             // expression catch-all with no function-call treatment at
@@ -1023,7 +1024,7 @@ fn is_interval_unit(unit: &str) -> bool {
 pub(super) fn is_datetime_no_arg_func(name: &str) -> bool {
     matches!(
         crate::ascii_upper(&name).as_bytes(),
-        b"CURRENT_DATE" | b"UTC_DATE" | b"CURRENT_ROLE" | b"CURRENT_USER"
+        b"CURRENT_DATE" | b"UTC_DATE" | b"CURRENT_ROLE" | b"CURRENT_USER" | b"TIDB_CURRENT_TSO"
     )
 }
 
@@ -1042,6 +1043,7 @@ pub(super) fn is_datetime_precision_func(name: &str) -> bool {
             | b"UTC_TIMESTAMP"
             | b"CURRENT_ROLE"
             | b"CURRENT_USER"
+            | b"TIDB_CURRENT_TSO"
             | b"LOCALTIME"
             | b"LOCALTIMESTAMP"
             | b"CURTIME"

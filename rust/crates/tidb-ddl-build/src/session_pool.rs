@@ -98,6 +98,13 @@ pub trait DdlSysSession {
     ///
     /// The zone name is not one the session accepts.
     fn set_time_zone(&self, name: &str) -> Result<(), tidb_terror::MysqlError>;
+
+    /// Go `GetSessionVars().SetAnalyzeDistSQLScanConcurrency(n)`.
+    ///
+    /// # Errors
+    ///
+    /// The session's failure to set the variable.
+    fn set_analyze_dist_sql_scan_concurrency(&self, n: i64) -> Result<(), tidb_terror::MysqlError>;
 }
 
 /// Go `pkg/ddl/session.Pool` as the DDL package uses it: the sessions the
@@ -249,6 +256,12 @@ pub trait DdlSessionPool: Send + Sync {
         Err(tidb_terror::MysqlError::unknown(
             "this DDL session pool has no store",
         ))
+    }
+
+    /// Go `ctx.GetDomain().GetGlobalVar(name)` over one of the pool's
+    /// sessions; `None` without a running node.
+    fn get_global_var(&self, _name: &str) -> Option<String> {
+        None
     }
 
     /// Go `sess.NewSession(sessPool.Get())`: a system session of the pool

@@ -218,7 +218,7 @@ pub enum ReorgResult {
     Interrupted,
     /// A column check ran: `None` when every row fits, else the error Go's
     /// `checkModifyColumnData` answers (`checked == true`).
-    Checked(Option<(u16, String)>),
+    Checked(Option<tidb_store_driver_error::pessimistic_lock_error::LockSqlError>),
     /// An index reorganization (Go `addTableIndex`) returned this error,
     /// which the next step handles as Go's `runReorgJobAndHandleErr`.
     Error(DdlPlanError),
@@ -373,11 +373,8 @@ fn create_columnar_index(
             tidb_dbterror::ERR_UNSUPPORTED_INDEX_TYPE.gen_with_stack_by_args(&[tp.sql().into()]),
         ));
     };
-    if columnar_index_type == tidb_model::ColumnarIndexType::FULLTEXT {
-        tidb_ddl_build::table_info_build::check_full_text_supported_in_starter()
-            .map_err(DdlPlanError::Admission)?;
-    }
     check_table_type_for_columnar_index(stored)?;
+    super::alter_table::check_columnar_storage_enabled_for_index(&|name| context.0.get_global_var(name))?;
     let (index_name, warnings) =
         check_index_name_and_columns(stored, spec, columnar_index_type, if_not_exists)?;
     let index_name = CiString::new(index_name);
@@ -728,6 +725,10 @@ pub(crate) fn create_index_with_info<S: MetaSnapshot>(
     session_vars.insert(
         tidb_vardef::tidb_vars::TIDB_ANALYZE_VERSION.to_owned(),
         vars.analyze_version.clone().into(),
+    );
+    session_vars.insert(
+        tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY.to_owned(),
+        vars.dist_sql_scan_concurrency.to_string().into(),
     );
     job.session_vars = Some(GoShared::new(session_vars));
     job.reorg_meta = Some(GoShared::new(reorg_meta));
@@ -1210,11 +1211,8 @@ fn check_and_build_index_info(
                 ));
             }
             return Err(DdlPlanError::from(
-                tidb_dbterror::ERR_DUP_KEY_NAME.gen_with_stack_by_args(&[(arg
-                    .index_name
-                    .original()
-                    .to_owned())
-                .into()]),
+                tidb_dbterror::ERR_DUP_KEY_NAME
+                    .gen_with_stack(format!("index already exist {}", arg.index_name.original())),
             ));
         }
         return Ok(existing);
@@ -1559,6 +1557,13 @@ pub(super) fn on_create_columnar_index(
     let original_state = index.read().state;
     match original_state {
         SchemaState::NONE | SchemaState::DELETE_ONLY | SchemaState::WRITE_ONLY => {
+            // Refused before the first schema change: Columnar Storage may
+            // have been turned off since the job was submitted.
+            if original_state == SchemaState::NONE {
+                let pool = txn.session().pool;
+                super::alter_table::check_columnar_storage_enabled_for_index(&|name| pool.get_global_var(name))
+                    .map_err(|error| cancel_ddl_job(active, error))?;
+            }
             // none -> delete only -> write only -> reorganization
             let next = match original_state {
                 SchemaState::NONE => SchemaState::DELETE_ONLY,
@@ -1821,17 +1826,7 @@ fn check_primary_key_not_null(
     if !index.primary {
         return Ok(None);
     }
-    // Go `checkSchemaExistAndCancelNotExistJob`.
-    let Some(db_info) = job_schema(txn, active.job.schema_id)? else {
-        return Err(cancel_ddl_job(
-            active,
-            DdlPlanError::from(
-                tidb_dbterror::CLASS_SCHEMA
-                    .new_std(tidb_errno::errcode::ErrBadDB)
-                    .generate(format!("Unknown database '(Schema ID {})'", active.job.schema_id)),
-            ),
-        ));
-    };
+    let db_info = check_schema_exist_and_cancel_not_exist_job(txn, active)?;
     let db_name = db_info.read().name.lowercase().to_owned();
     let null_cols = get_null_col_infos(info, &index);
     if null_cols.is_empty() {

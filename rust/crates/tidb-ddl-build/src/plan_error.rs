@@ -205,6 +205,13 @@ pub fn ddl_job_error_to_sql_error(
     error: &tidb_terror::TerrorError,
 ) -> tidb_mysql::errors::SqlError {
     let code = u16::try_from(error.code().value()).unwrap_or(tidb_errno::errcode::ErrUnknown);
+    // A read the job ran failed in the coprocessor: a code ClassTiKV does not
+    // register reaches the client as 1105, as from any other statement.
+    let code = if error.identity().class() == tidb_terror::TerrorClass::TiKv {
+        tidb_dbterror::ErrClass::synthesize_tikv(code, "").code
+    } else {
+        code
+    };
     tidb_mysql::errors::SqlError {
         code,
         state: tidb_mysql::errors::mysql_state(code),

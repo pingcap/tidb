@@ -1684,6 +1684,33 @@ impl Session {
         }
     }
 
+    /// Go `SessionVars.KVVars`: the backoff knobs of the session's variables
+    /// and its kill signal and handler. One value until a variable changes
+    /// one of them.
+    pub(crate) fn kv_vars(&self) -> tidb_kv::KvVars {
+        let generation = self.vars.generation();
+        let mut cached = self.statement_handles.kv_vars.borrow_mut();
+        if let Some((kept_generation, kept)) = &*cached {
+            if *kept_generation == generation && Arc::ptr_eq(&kept.0.killed, &self.session_memory.sql_killer().signal) {
+                return kept.clone();
+            }
+        }
+        let kill_signal = self.kv_kill_signal();
+        let options = self.txn_options_from_vars();
+        let mut vars = tikv_client::Variables::new(kill_signal.killed);
+        vars.backoff_lock_fast = options.backoff_lock_fast;
+        vars.backoff_weight = options.backoff_weight;
+        vars.disable_txn_file = options.disable_txn_file;
+        vars.txn_file_min_mutation_size = options.txn_file_min_mutation_size;
+        vars.kill_signal_handler = Some(kill_signal.handler);
+        let kept = match cached.take() {
+            Some((_, kept)) if kept.same(&vars) => kept,
+            _ => tidb_kv::KvVars(Arc::new(vars)),
+        };
+        *cached = Some((generation, kept.clone()));
+        kept
+    }
+
     /// Starts the cancellation lifetime for the next wire command.
     #[must_use]
     pub fn begin_query_cancellation(&self) -> tidb_sqlkiller::StatementCancellation {
@@ -3617,14 +3644,18 @@ impl Session {
         // path may have already recorded it (HandleStatusErr in the
         // executor's own error handling). Skip the duplicate so SHOW
         // WARNINGS matches go's single row.
-        if self
-            .warnings
-            .last()
-            .map_or(false, |w| w.code() == code && w.message() == message)
-        {
+        if self.last_row_is_error(code, &message) {
             return;
         }
         self.append_sql_warning(SqlWarn::from_error(WarningLevel::Error, code, message, identity));
+    }
+
+    /// Whether the buffer ends with this error's own row. A warning that says
+    /// the same (a key too long under a lax SQL mode) is another row.
+    fn last_row_is_error(&self, code: u16, message: &str) -> bool {
+        self.warnings.last().is_some_and(|row| {
+            row.warning_level() == WarningLevel::Error && row.code() == code && row.message() == message
+        })
     }
 
     /// Clears the statement warning buffer (go `ResetContextOfStmt`'s
@@ -3737,10 +3768,7 @@ impl Session {
                 // error row (the SET arm's `handleErr` append through the
                 // delegated-account route); go's SHOW WARNINGS carries it
                 // once.
-                let duplicated = self.warnings.last().map_or(false, |w| {
-                    w.code() == reported.code && w.message() == reported.message
-                });
-                if !duplicated {
+                if !self.last_row_is_error(reported.code, &reported.message) {
                     error_row = Some(reported);
                 }
             }
@@ -4512,6 +4540,9 @@ pub(crate) struct StatementHandles {
     /// Go `vars.KVVars.Killed` / `KillSignalHandler = &vars.SQLKiller`,
     /// set once for the session's killer.
     pub(crate) kv_kill_signal: std::cell::RefCell<Option<tidb_store_driver_txn::session_commit_protocol::KvKillSignal>>,
+    /// Go `SessionVars.KVVars`, kept for the variable-table generation it was
+    /// last read at.
+    kv_vars: std::cell::RefCell<Option<(u64, tidb_kv::KvVars)>>,
     /// The last statement's sequence snapshot, which the next one over the
     /// same catalog image reuses (Go reads the session's infoschema in
     /// place).
@@ -4580,7 +4611,7 @@ pub(crate) struct StatementHandles {
     /// The statement contexts' shared session handles, with the identities
     /// of the session handles they were built from.
     pub(crate) session_handles:
-        std::cell::RefCell<Option<([usize; 25], std::sync::Arc<tidb_sessionctx::StmtSessionHandles>)>>,
+        std::cell::RefCell<Option<([usize; 26], std::sync::Arc<tidb_sessionctx::StmtSessionHandles>)>>,
     /// The statement chunk pool composed over the session's `chunk_alloc` (Go
     /// `SetAlloc`'s), kept across statements with its hook re-armed, keyed by
     /// the allocator it wraps.
@@ -4720,6 +4751,7 @@ impl Default for StatementHandles {
             txn_options_from_vars: Default::default(),
             pipelined_dml_decision: Default::default(),
             kv_kill_signal: Default::default(),
+            kv_vars: Default::default(),
             sequence_snapshot_cache: std::cell::RefCell::new(None),
             runaway_manager: std::cell::OnceCell::new(),
             ddl_owner_manager: None,

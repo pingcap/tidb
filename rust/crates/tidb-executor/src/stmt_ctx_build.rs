@@ -972,6 +972,10 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .session_vars()
                 .get_system(tidb_vars::TIDB_ANALYZE_VERSION)
                 .unwrap_or_else(|_| defaults.analyze_version.clone()),
+            dist_sql_scan_concurrency: int_var(
+                tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY,
+                defaults.dist_sql_scan_concurrency,
+            ),
             scatter_region: self
                 .session_vars()
                 .scatter_region().to_owned(),
@@ -2737,6 +2741,8 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// The session's statement ctx values, shared with the transactions and
     /// snapshots its statements use; see [`tidb_kv::StatementKvContextCell`].
     fn statement_kv_context_cell(&self) -> tidb_kv::StatementKvContextCell;
+    /// Go `SessionVars.KVVars`.
+    fn kv_vars(&self) -> tidb_kv::KvVars;
     /// Go `SessionVars.RUV2Metrics` of the running statement, which its
     /// executors record into; `None` outside a recorded statement.
     fn statement_ruv2_metrics(&self) -> Option<Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>> {
@@ -2891,6 +2897,7 @@ pub fn build_statement_session_handles<S: StmtCtxSession>(session: &S) -> tidb_s
         row_id_shards: Arc::clone(session.row_id_shards_ref()),
         planned_apply: Arc::clone(session.planned_apply_ref()),
         phase_durations: session.phase_durations_ref().clone(),
+        kv_vars: session.kv_vars(),
         sql_cpu_usages: Some(Arc::clone(session.sql_cpu_usages_ref())),
         plan_cache_unqualified: Some(Arc::clone(session.plan_cache_unqualified_ref())),
         statement_kv_context: Some(session.statement_kv_context_cell()),

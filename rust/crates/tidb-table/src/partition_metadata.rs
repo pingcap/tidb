@@ -323,8 +323,8 @@ pub fn partition_spec_from_metadata(
                 // this node could not open a table a Go cluster serves.
                 PartitionType::LIST => {
                     crate::partition_fold::build_list_values(
-                        &built,
                         &ast_definitions()?,
+                        crate::partition_fold::is_part_expr_unsigned(&built),
                         ctx,
                         // Go's loader runs no per-definition name or comment
                         // check.
@@ -446,7 +446,13 @@ fn load_range_bounds(
         bounds.push(match value {
             PartitionValue::MaxValue => RangeBound::MaxValue,
             PartitionValue::Expr(expr) => RangeBound::Value(
-                crate::partition_fold::fold_range_bound(expr, &definition.name, ctx)?.stored(),
+                crate::partition_fold::partition_value_int(expr, &definition.name, false, ctx)?
+                    .ok_or_else(|| {
+                        tidb_terror::MysqlError::from_terror(
+                            &tidb_dbterror::ERR_NOT_ALLOWED_TYPE_IN_PARTITION
+                                .gen_with_stack_by_args(&["NULL".into()]),
+                        )
+                    })?,
             ),
             PartitionValue::Default | PartitionValue::Tuple(_) => {
                 return Err(tidb_terror::MysqlError::from_terror(
@@ -531,7 +537,7 @@ fn load_range_columns_bounds(
             .map(|(value, field_type)| match value {
                 PartitionValue::MaxValue => Ok(RangeColumnBound::MaxValue),
                 PartitionValue::Expr(expr) => {
-                    crate::partition_fold::fold_range_column_value(expr, field_type, ctx)
+                    crate::partition_fold::check_and_convert_column_value(expr, field_type, ctx)
                         .map(RangeColumnBound::Value)
                         .map_err(|_| {
                             tidb_terror::MysqlError::from_terror(

@@ -2212,7 +2212,7 @@ fn explain_format_hint_reproduces_the_plan_like_go() {
     };
     assert_eq!(
         hint(&mut session, "SELECT * FROM hint_t1 WHERE a > 2 ORDER BY a"),
-        "use_index(@`sel_1` `test`.`hint_t1`), order_index(@`sel_1` `test`.`hint_t1` `primary`)"
+        "use_index(@`sel_1` `test`.`hint_t1` ), order_index(@`sel_1` `test`.`hint_t1` `primary`)"
     );
     assert_eq!(
         hint(&mut session, "SELECT b FROM hint_t1 WHERE b > 1"),
@@ -2232,7 +2232,7 @@ fn explain_format_hint_reproduces_the_plan_like_go() {
     );
     assert_eq!(
         hint(&mut session, "UPDATE hint_t1 SET c = 1 WHERE b = 2"),
-        "use_index(@`upd_1` `test`.`hint_t1`), no_order_index(@`upd_1` `test`.`hint_t1` `primary`)"
+        "use_index(@`upd_1` `test`.`hint_t1` ), no_order_index(@`upd_1` `test`.`hint_t1` `primary`)"
     );
     // A point get is a complete plan that needs no hint.
     assert_eq!(hint(&mut session, "SELECT * FROM hint_t1 WHERE a = 1"), "");

@@ -405,6 +405,11 @@ impl DdlSessionPool for NodeDdlSessionPool {
             .map_err(|error| MysqlError::from_parts(error.code, error.state, error.message))
     }
 
+    fn get_global_var(&self, name: &str) -> Option<String> {
+        let domain = self.domain.get().and_then(Weak::upgrade)?;
+        tidb_variable::GlobalSysvarAccessor::get_global_sysvar(&domain.global_vars, name)
+    }
+
     fn open_sql_session(&self) -> Result<tidb_ddl_session::DdlSession, MysqlError> {
         let domain = self
             .domain
@@ -598,6 +603,10 @@ impl DdlSessionPool for CrossKsDdlSessionPool {
 
     fn min_safe_ts(&self) -> u64 {
         self.resources.target.transactions.min_safe_ts("global")
+    }
+
+    fn get_global_var(&self, name: &str) -> Option<String> {
+        tidb_variable::GlobalSysvarAccessor::get_global_sysvar(&self.resources.target.global_vars, name)
     }
 
     fn open_sql_session(&self) -> Result<tidb_ddl_session::DdlSession, MysqlError> {

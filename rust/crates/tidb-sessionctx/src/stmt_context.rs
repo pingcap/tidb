@@ -1753,6 +1753,9 @@ pub struct StmtSessionHandles {
     /// Go `SessionVars.RewritePhaseInfo` / `DurationOptimizer`: the
     /// session's planning-phase clocks, which this statement's planner sets.
     pub phase_durations: tidb_variable::phase_durations::SessionPhaseDurations,
+    /// Go `SessionVars.KVVars`, which every request the statement sends to
+    /// the store takes: the backoff knobs and the session's kill signal.
+    pub kv_vars: tidb_kv::KvVars,
     /// Go `SessionVars.SQLCPUUsages`, which point readers charge their TiKV
     /// process time to.
     pub sql_cpu_usages: Option<Arc<tidb_ppcpuusage::SqlCpuUsages>>,
@@ -1804,6 +1807,7 @@ impl Default for StmtSessionHandles {
             row_id_shards: Arc::default(),
             planned_apply: Arc::default(),
             phase_durations: Default::default(),
+            kv_vars: Default::default(),
             sql_cpu_usages: None,
             plan_cache_unqualified: None,
             statement_kv_context: None,
@@ -5791,6 +5795,12 @@ impl StmtContext {
         self.ddl_reorg_vars.as_deref().unwrap_or(&DEFAULT)
     }
 
+    /// Go `ctx.GetDomain().GetGlobalVar(name)`; `None` outside a session.
+    #[must_use]
+    pub fn get_global_var(&self, name: &str) -> Option<String> {
+        self.handles.global_sysvars.as_ref()?.get_global_sysvar(name)
+    }
+
     /// Captures [`Self::ddl_reorg_vars`].
     #[must_use]
     pub fn with_ddl_reorg_vars(mut self, vars: DdlReorgVars) -> Self {
@@ -5964,6 +5974,12 @@ impl StmtContext {
     #[must_use]
     pub fn phase_durations(&self) -> &tidb_variable::phase_durations::SessionPhaseDurations {
         &self.handles.phase_durations
+    }
+
+    /// Go `DistSQLContext.KVVars` (`SessionVars.KVVars`).
+    #[must_use]
+    pub fn kv_vars(&self) -> &tidb_kv::KvVars {
+        &self.handles.kv_vars
     }
 
     /// The session's SQL CPU usages (Go `SessionVars.SQLCPUUsages`).

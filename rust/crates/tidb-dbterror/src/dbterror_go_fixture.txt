@@ -191,6 +191,8 @@ ErrColumnInChange8245ddl:8245column %s id %d does not exist, this column may 
 ErrAlterTiFlashModeForTableWithoutTiFlashReplica0ddl:0TiFlash mode will take effect after at least one TiFlash replica is set for the table
 ErrUnsupportedTiFlashOperationForSysOrMemTable8200ddl:8200Unsupported `set TiFlash replica` settings for system table and memory table
 ErrUnsupportedTiFlashOperationForUnsupportedCharsetTable8200ddl:8200Unsupported `set TiFlash replica` settings for table contains %s charset
+ErrTiFlashColumnarStorageCheckFailed8200ddl:8200Unsupported `set TiFlash replica` because the Columnar Storage status of cluster %s cannot be verified, please retry later
+ErrTiFlashColumnarStorageNotEnabled8200ddl:8200Unsupported `set TiFlash replica` because Columnar Storage is not enabled for cluster %s (tidb_columnar_storage_enabled=%q)
 ErrTiFlashBackfillIndex9014ddl:9014TiFlash backfill index failed: %s
 ErrDropIndexNeededInForeignKey1553ddl:1553Cannot drop index '%-.192s': needed in a foreign key constraint
 ErrForeignKeyCannotDropParent3730ddl:3730Cannot drop table '%s' referenced by a foreign key constraint '%s' on table '%s'.

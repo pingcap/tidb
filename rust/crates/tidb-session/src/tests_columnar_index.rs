@@ -62,11 +62,10 @@ fn a_columnar_index_is_checked_against_its_table_like_go() {
         error_of(&mut session, "create vector index idx on c ((vec_cosine_distance(v))) using hnsw"),
         (8242, "'create columnar index' is unsupported on cache tables.".to_owned())
     );
-    // Go `checkFullTextSupportedInStarter`, after the table is found.
     session.run("create table m(c text)").unwrap();
     assert_eq!(
         error_of(&mut session, "create fulltext index fi on m (c)"),
-        (8200, "FULLTEXT index is only supported in starter deployment mode".to_owned())
+        (8200, "Unsupported add columnar index: columnar replica must exist to create vector index, columnar index or fulltext index".to_owned())
     );
     let missing = (1146, "Table 'test.nosuch' doesn't exist".to_owned());
     assert_eq!(error_of(&mut session, "create fulltext index fi on nosuch (c)"), missing);
@@ -216,10 +215,8 @@ fn add_vector_index_simple_like_go() {
         rows(session, "show warnings"),
         [["Note", "1061", "Duplicate key name 'idx'"]]
     );
-    assert_eq!(
-        error_of(session, "alter table t add vector index if not exists idx((vec_cosine_distance(c))) USING HNSW;"),
-        (1061, "vector index vecIdx function vec_cosine_distance already exist on column c".to_owned())
-    );
+    // The index name already exists, so IF NOT EXISTS makes the statement a no-op.
+    exec(session, "alter table t add vector index if not exists idx((vec_cosine_distance(c))) USING HNSW;");
 
     // normal test cases
     exec(session, "drop table if exists t;");
@@ -389,10 +386,8 @@ fn add_columnar_index_simple_like_go() {
         rows(session, "show warnings"),
         [["Note", "1061", "Duplicate key name 'idx'"]]
     );
-    assert_eq!(
-        error_of(session, "alter table t add columnar index if not exists idx(c) USING INVERTED;"),
-        (1061, "inverted columnar index  already exist on column c".to_owned())
-    );
+    // The index name already exists, so IF NOT EXISTS makes the statement a no-op.
+    exec(session, "alter table t add columnar index if not exists idx(c) USING INVERTED;");
 
     // normal test cases
     exec(session, "drop table if exists t;");

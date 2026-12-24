@@ -2606,3 +2606,741 @@ select hex(right(index_comment,6)) from information_schema.statistics where tabl
 => RS 78787878EFBFBDEFBFBD
 select hex(right(table_comment,6)) from information_schema.tables where table_schema='test' and table_name='c1'
 => RS 78787878EFBFBDEFBFBD
+## list_partition_values_are_stored_as_integers
+set time_zone='-05:00'
+create table q1(ts timestamp not null, v int) partition by list(unix_timestamp(ts)) (partition p0 values in (unix_timestamp('2020-01-01 00:00:00')), partition pd default)
+show create table q1
+=> RS q1|CREATE TABLE `q1` (\n  `ts` timestamp NOT NULL,\n  `v` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY LIST (UNIX_TIMESTAMP(`ts`))\n(PARTITION `p0` VALUES IN (1577854800),\n PARTITION `pd` DEFAULT)
+insert into q1 values('2020-01-01 00:00:00',1)
+alter table q1 truncate partition p0
+select * from q1
+=> RS 
+set time_zone='+00:00'
+show create table q1
+=> RS q1|CREATE TABLE `q1` (\n  `ts` timestamp NOT NULL,\n  `v` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY LIST (UNIX_TIMESTAMP(`ts`))\n(PARTITION `p0` VALUES IN (1577854800),\n PARTITION `pd` DEFAULT)
+create table w1(a int) partition by list(a) (partition p0 values in (1,2))
+insert into w1 values(1),(2)
+alter table w1 add partition (partition p1 values in (unix_timestamp('2020-01-01 00:00:00')))
+select partition_name, partition_description from information_schema.partitions where table_name='w1' and table_schema=database() order by 1
+=> RS p0|1,2;p1|1577836800
+select * from w1
+=> RS 1;2
+create table w2(a int) partition by list(a) (partition p0 values in (year('2020-01-01'),(1+1),abs(-3),true,null),partition p1 values in (-5, 0x10, 3.0+1))
+=> ERR 1697 VALUES value for partition 'p1' must have type INT
+create table w3(a int) partition by list(a) (partition p0 values in (year('2020-01-01'),(1+1),abs(-3),true,null),partition p1 values in (-5))
+show create table w3
+=> RS w3|CREATE TABLE `w3` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY LIST (`a`)\n(PARTITION `p0` VALUES IN (2020,2,3,1,NULL),\n PARTITION `p1` VALUES IN (-5))
+select partition_name, partition_description from information_schema.partitions where table_name='w3' and table_schema=database() order by 1
+=> RS p0|2020,2,3,1,NULL;p1|-5
+create table w4 like w3
+show create table w4
+=> RS w4|CREATE TABLE `w4` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY LIST (`a`)\n(PARTITION `p0` VALUES IN (2020,2,3,1,NULL),\n PARTITION `p1` VALUES IN (-5))
+alter table w3 reorganize partition p1 into (partition p1 values in (-5, (3+4)))
+show create table w3
+=> RS w3|CREATE TABLE `w3` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY LIST (`a`)\n(PARTITION `p0` VALUES IN (2020,2,3,1,NULL),\n PARTITION `p1` VALUES IN (-5,7))
+alter table w3 partition by list(a) (partition p0 values in ((1+1), abs(-3), true, null, 2020, 7, -5))
+show create table w3
+=> RS w3|CREATE TABLE `w3` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY LIST (`a`)\n(PARTITION `p0` VALUES IN (2,3,1,NULL,2020,7,-5))
+create table w5(a int) partition by list(a) (partition p0 values in (year(now())))
+=> ERR 1564 This partition function is not allowed
+create table w5(a int) partition by list(a) (partition p0 values in (connection_id()))
+=> ERR 1564 This partition function is not allowed
+create table w5(a int) partition by list(a) (partition p0 values in (length(database())))
+=> ERR 1564 This partition function is not allowed
+create table w5(a int) partition by list(a) (partition p0 values in (unix_timestamp()))
+create table w5(a int) partition by list(a) (partition p0 values in ('1'))
+=> ERR 1697 VALUES value for partition 'p0' must have type INT
+create table w5(a int) partition by list(a) (partition p0 values in (1.5))
+=> ERR 1697 VALUES value for partition 'p0' must have type INT
+create table w5(a int) partition by list(a) (partition p0 values in (1,(0+1)))
+=> ERR 1495 Multiple definition of same constant in list partitioning
+create table w5(a int unsigned) partition by list(a) (partition p0 values in (-1))
+=> ERR 1563 Partition constant is out of partition function domain
+create table w5(a bigint unsigned) partition by list(a) (partition p0 values in (18446744073709551615, (9223372036854775807+1)))
+=> ERR 1690 BIGINT value is out of range in '(9223372036854775807 + 1)'
+create table w6(a bigint unsigned) partition by list(a) (partition p0 values in (18446744073709551615, 9223372036854775808))
+show create table w6
+=> RS w6|CREATE TABLE `w6` (\n  `a` bigint unsigned DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY LIST (`a`)\n(PARTITION `p0` VALUES IN (18446744073709551615,9223372036854775808))
+insert into w6 values (18446744073709551615)
+create table w7(a tinyint) partition by list(a) (partition p0 values in (1000))
+show create table w7
+=> RS w7|CREATE TABLE `w7` (\n  `a` tinyint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY LIST (`a`)\n(PARTITION `p0` VALUES IN (1000))
+create table w8(d date) partition by list(to_days(d)) (partition p0 values in (to_days('2020-01-01')), partition p1 values in (to_days('2020-01-02'), null))
+show create table w8
+=> RS w8|CREATE TABLE `w8` (\n  `d` date DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY LIST (TO_DAYS(`d`))\n(PARTITION `p0` VALUES IN (737790),\n PARTITION `p1` VALUES IN (737791,NULL))
+insert into w8 values('2020-01-01'),('2020-01-02'),(null)
+select * from w8 partition(p1)
+=> RS 2020-01-02;NULL
+## functions_in_partition_bounds
+create table k1(a int) partition by range(a) (partition p0 values less than (if(1,2,3)))
+=> ERR 1564 This partition function is not allowed
+create table k1(a int) partition by range(a) (partition p0 values less than (~1))
+=> ERR 1564 This partition function is not allowed
+create table k1(a int) partition by range(a) (partition p0 values less than (case when 1 then 2 else 3 end))
+=> ERR 1564 This partition function is not allowed
+create table k1(a int) partition by range(a) (partition p0 values less than (greatest(1,2)))
+=> ERR 1564 This partition function is not allowed
+create table k1(a int) partition by range(a) (partition p0 values less than (ifnull(1,2)))
+=> ERR 1564 This partition function is not allowed
+create table k1(a int) partition by range(a) (partition p0 values less than (length('abc')))
+=> ERR 1564 This partition function is not allowed
+create table k1(a int) partition by range(a) (partition p0 values less than (crc32('a')))
+=> ERR 1564 This partition function is not allowed
+create table k1(a int) partition by range(a) (partition p0 values less than (interval(1,2,3)))
+=> ERR 1564 This partition function is not allowed
+create table k1(a int) partition by range(a) (partition p0 values less than (5/2))
+=> ERR 1697 VALUES value for partition 'p0' must have type INT
+create table k1(a int) partition by range(a) (partition p0 values less than (5 div 2), partition p1 values less than (5 % 6), partition p2 values less than (-(-7)), partition p3 values less than (year('2020-01-01')))
+show create table k1
+=> RS k1|CREATE TABLE `k1` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY RANGE (`a`)\n(PARTITION `p0` VALUES LESS THAN (2),\n PARTITION `p1` VALUES LESS THAN (5),\n PARTITION `p2` VALUES LESS THAN (7),\n PARTITION `p3` VALUES LESS THAN (2020))
+create table k2(a varchar(10)) partition by range columns(a) (partition p0 values less than (concat('a','b')))
+=> ERR 1564 This partition function is not allowed
+create table k2(a varchar(10)) partition by range columns(a) (partition p0 values less than (upper('a')))
+=> ERR 1564 This partition function is not allowed
+create table k2(a datetime) partition by range columns(a) (partition p0 values less than (now()))
+=> ERR 1654 Partition column values of incorrect type
+create table k2(a int) partition by range columns(a) (partition p0 values less than (rand()))
+=> ERR 1654 Partition column values of incorrect type
+create table k2(a int) partition by range columns(a) (partition p0 values less than (5/2))
+=> ERR 1654 Partition column values of incorrect type
+create table k2(a int) partition by range columns(a) (partition p0 values less than (5+2))
+show create table k2
+=> RS k2|CREATE TABLE `k2` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY RANGE COLUMNS(`a`)\n(PARTITION `p0` VALUES LESS THAN (7))
+create table k3(a int) partition by range(a) (partition p0 values less than (@a))
+=> ERR 1564 This partition function is not allowed
+create table k3(a int) partition by list(a) (partition p0 values in (@a))
+=> ERR 1564 This partition function is not allowed
+create table k3(a int) partition by range columns(a) (partition p0 values less than (@a))
+=> ERR 1564 This partition function is not allowed
+create table k3(a int) partition by list columns(a) (partition p0 values in (@a))
+create table k3(a int) partition by range(a) (partition p0 values less than (!1))
+=> ERR 1564 This partition function is not allowed
+create table k3(a int) partition by range(a) (partition p0 values less than (1=1))
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 79 near "=1))" 
+create table k3(a int) partition by range(a) (partition p0 values less than (a))
+=> ERR 1054 Unknown column 'a' in 'expression'
+create table k3(a int) partition by range columns(a) (partition p0 values less than (a))
+=> ERR 1054 Unknown column 'a' in 'expression'
+create table k3(a int) partition by list columns(a) (partition p0 values in (a))
+=> ERR 1054 Unknown column 'a' in 'expression'
+create table k3(a int) partition by list(a) (partition p0 values in (a))
+=> ERR 1054 Unknown column 'a' in 'expression'
+create table k3(a int) partition by range(a) (partition p0 values less than ((select 1)))
+=> ERR 1105 planCtx is required when rewriting node: '*ast.SubqueryExpr'
+create table k3(a int) partition by range(a) (partition p0 values less than (1), partition p1 values less than (10))
+=> ERR 1050 Table 'test.k3' already exists
+alter table k3 add partition (partition p2 values less than (if(1,20,3)))
+=> ERR 1480 Only RANGE PARTITIONING can use VALUES LESS THAN in partition definition
+alter table k3 reorganize partition p1 into (partition p1 values less than (if(1,20,3)))
+=> ERR 1567 Incorrect partition name
+alter table k3 partition by range(a) (partition p1 values less than (if(1,20,3)))
+=> ERR 1564 This partition function is not allowed
+create table k4(a decimal(10,2)) partition by hash(a) partitions 2
+=> ERR 1659 Field 'a' is of a not allowed type for this type of partitioning
+create table k4(a decimal(10,2), b int primary key) partition by hash(a) partitions 2
+=> ERR 1503 A CLUSTERED INDEX must include all columns in the table's partitioning function
+create table k4(a int) partition by range(a-5) (partition p0 values less than (1))
+insert into k4 values(-2147483648)
+create table k5(a bigint unsigned) partition by range(a-5) (partition p0 values less than (1))
+insert into k5 values(1)
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(k5.a - 5)'
+## list_columns_value_types
+create table lc(a int) partition by list columns(a) (partition p0 values in ('1'))
+=> ERR 1654 Partition column values of incorrect type
+create table lc(a int) partition by list columns(a) (partition p0 values in (1.5))
+=> ERR 1654 Partition column values of incorrect type
+create table lc(a int) partition by list columns(a) (partition p0 values in (1e2))
+=> ERR 1654 Partition column values of incorrect type
+create table lc(a int) partition by list columns(a) (partition p0 values in (0x31))
+=> ERR 1654 Partition column values of incorrect type
+create table lc(a date) partition by list columns(a) (partition p0 values in (20200101))
+=> ERR 1654 Partition column values of incorrect type
+create table lc(a datetime) partition by list columns(a) (partition p0 values in (current_timestamp()))
+=> ERR 1654 Partition column values of incorrect type
+create table lc(a time) partition by list columns(a) (partition p0 values in ('10:00:00'),partition p1 values in (100000))
+=> ERR 1654 Partition column values of incorrect type
+create table lc(a varchar(10)) partition by list columns(a) (partition p0 values in (1))
+create table lc(a varchar(10)) partition by list columns(a) (partition p0 values in (concat('a','b')))
+=> ERR 1050 Table 'test.lc' already exists
+create table lc(a int) partition by list columns(a) (partition p0 values in (default(a)))
+=> ERR 1654 Partition column values of incorrect type
+create table lc(a int) partition by list columns(a) (partition p0 values in (1,2,null))
+=> ERR 1050 Table 'test.lc' already exists
+alter table lc add partition (partition p1 values in ('3'))
+alter table lc reorganize partition p0 into (partition p0 values in ('1',2,null))
+alter table lc add partition (partition p1 values in (3+4))
+=> ERR 1517 Duplicate partition name p1
+show create table lc
+=> RS lc|CREATE TABLE `lc` (\n  `a` varchar(10) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY LIST COLUMNS(`a`)\n(PARTITION `p0` VALUES IN ('1','2',NULL),\n PARTITION `p1` VALUES IN ('3'))
+create table lc2(a int, b varchar(10)) partition by list columns(a,b) (partition p0 values in ((1,'a'),(2,'b')), partition p1 values in (('3','c')))
+=> ERR 1654 Partition column values of incorrect type
+create table lc2(a int, b varchar(10)) partition by list columns(a,b) (partition p0 values in ((1,'a'),(2,'b')), partition p1 values in ((3,null)))
+show create table lc2
+=> RS lc2|CREATE TABLE `lc2` (\n  `a` int DEFAULT NULL,\n  `b` varchar(10) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY LIST COLUMNS(`a`,`b`)\n(PARTITION `p0` VALUES IN ((1,'a'),(2,'b')),\n PARTITION `p1` VALUES IN ((3,NULL)))
+create table lc3(a datetime) partition by list columns(a) (partition p0 values in ('2020-01-01 00:00:00','2020-01-02'))
+show create table lc3
+=> RS lc3|CREATE TABLE `lc3` (\n  `a` datetime DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY LIST COLUMNS(`a`)\n(PARTITION `p0` VALUES IN ('2020-01-01 00:00:00','2020-01-02 00:00:00'))
+create table lc4(a date) partition by list columns(a) (partition p0 values in ('2020-13-01'))
+=> ERR 1654 Partition column values of incorrect type
+## add_partition_errors
+create table r1(a int,b int) partition by range(a) (partition p0 values less than (10),partition p1 values less than (20))
+alter table r1 add partition (partition p5 values less than (1,2))
+=> ERR 1657 Cannot have more than one value for this type of RANGE partitioning
+create table rr(a int) partition by range(a) (partition p0 values less than (1,2))
+=> ERR 1657 Cannot have more than one value for this type of RANGE partitioning
+create table rr(a int) partition by range(a) (partition p0 values less than ())
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 78 near "))" 
+create table rr(a int) partition by range columns(a) (partition p0 values less than (1,2))
+=> ERR 1653 Inconsistency in usage of column lists for partitioning
+create table rr(a int) partition by range(a) (partition p0 values in (1))
+=> ERR 1480 Only LIST PARTITIONING can use VALUES IN in partition definition
+create table rr(a int) partition by range(a) (partition p0)
+=> ERR 1479 Syntax : RANGE PARTITIONING requires definition of VALUES LESS THAN for each partition
+create table rr(a int) partition by range(a)
+=> ERR 1492 For RANGE partitions each partition must be defined
+create table rr(a int) partition by list(a)
+=> ERR 1492 For LIST partitions each partition must be defined
+create table rr(a int) partition by list(a) (partition p0 values in ((1,2)))
+=> ERR 1658 Row expressions in VALUES IN only allowed for multi-field column partitioning
+alter table r1 add partition (partition p2 values less than (30) (subpartition s0, subpartition s1))
+show create table r1
+=> RS r1|CREATE TABLE `r1` (\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY RANGE (`a`)\n(PARTITION `p0` VALUES LESS THAN (10),\n PARTITION `p1` VALUES LESS THAN (20),\n PARTITION `p2` VALUES LESS THAN (30))
+alter table r1 add partition (partition p1 values less than (5))
+=> ERR 1517 Duplicate partition name p1
+alter table r1 add partition (partition p3 values less than (40), partition P3 values less than (50))
+=> ERR 1517 Duplicate partition name P3
+alter table r1 add partition (partition p2 values less than (30))
+=> ERR 1517 Duplicate partition name p2
+alter table r1 add partition if not exists (partition p2 values less than (40))
+show warnings
+=> RS Note|1517|Duplicate partition name p2
+alter table r1 reorganize partition
+=> ERR 8200 Unsupported REORGANIZE PARTITION of RANGE; not adjacent partitions
+alter table r1 exchange partition nosuch with table nosuch2
+=> ERR 1146 Table 'test.nosuch2' doesn't exist
+create table r2(a varchar(10))
+alter table r1 exchange partition nosuch with table r2
+=> ERR 1735 Unknown partition 'nosuch' in table 'r1'
+create table l1(a int) partition by list(a) (partition p1 values in (1), partition pd default)
+alter table l1 add partition (partition p1 values in (1))
+=> ERR 8200 Unsupported ADD List partition, already contains DEFAULT partition. Please use REORGANIZE PARTITION instead
+alter table l1 add partition (partition p3 values less than (6))
+=> ERR 1480 Only RANGE PARTITIONING can use VALUES LESS THAN in partition definition
+alter table l1 add partition (partition p3 values in ('x'))
+=> ERR 1697 VALUES value for partition 'p3' must have type INT
+alter table l1 add partition (partition p3 values in (3))
+=> ERR 8200 Unsupported ADD List partition, already contains DEFAULT partition. Please use REORGANIZE PARTITION instead
+alter table l1 reorganize partition p1 into (partition pd default)
+=> ERR 1517 Duplicate partition name pd
+alter table l1 reorganize partition p1 into (partition px default)
+=> ERR 1495 Multiple definition of same constant in list partitioning
+create table h1(a int) partition by hash(a) partitions 2
+alter table h1 add partition partitions 8193
+=> ERR 1499 Too many partitions (including subpartitions) were defined
+alter table h1 add partition (partition p1)
+=> ERR 1517 Duplicate partition name p1
+alter table h1 add partition if not exists (partition p1)
+=> ERR 1517 Duplicate partition name p1
+show create table h1
+=> RS h1|CREATE TABLE `h1` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY HASH (`a`) PARTITIONS 2
+alter table h1 add partition if not exists (partition px)
+create table l4(a int,b int) partition by hash(a) (partition p0, partition p2)
+alter table l4 add partition if not exists partitions 1
+=> ERR 1517 Duplicate partition name p2
+show create table l4
+=> RS l4|CREATE TABLE `l4` (\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY HASH (`a`)\n(PARTITION `p0`,\n PARTITION `p2`)
+create table l5(a int,b int) partition by key(a) partitions 2
+alter table l5 add partition if not exists (partition p1)
+=> ERR 1517 Duplicate partition name p1
+alter table h1 reorganize partition
+=> ERR 8200 Unsupported reorganize partition
+## placement_policy_given_twice
+create placement policy if not exists b6pa followers=1
+create placement policy if not exists b6pb followers=2
+create table pt(a int) placement policy b6pa placement policy b6pb
+show create table pt
+=> RS pt|CREATE TABLE `pt` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin /*T![placement] PLACEMENT POLICY=`b6pb` */
+create table pt2(a int) placement policy b6pa placement policy default
+show create table pt2
+=> RS pt2|CREATE TABLE `pt2` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table pt3(a int) partition by range(a) (partition p0 values less than (1) placement policy b6pa placement policy b6pb)
+show create table pt3
+=> RS pt3|CREATE TABLE `pt3` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY RANGE (`a`)\n(PARTITION `p0` VALUES LESS THAN (1) /*T![placement] PLACEMENT POLICY=`b6pb` */)
+alter table pt3 add partition (partition p1 values less than (10) placement policy b6pb placement policy b6pa)
+show create table pt3
+=> RS pt3|CREATE TABLE `pt3` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY RANGE (`a`)\n(PARTITION `p0` VALUES LESS THAN (1) /*T![placement] PLACEMENT POLICY=`b6pb` */,\n PARTITION `p1` VALUES LESS THAN (10) /*T![placement] PLACEMENT POLICY=`b6pa` */)
+alter table pt3 reorganize partition p1 into (partition p1 values less than (10) placement policy b6pa placement policy default)
+show create table pt3
+=> RS pt3|CREATE TABLE `pt3` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY RANGE (`a`)\n(PARTITION `p0` VALUES LESS THAN (1) /*T![placement] PLACEMENT POLICY=`b6pb` */,\n PARTITION `p1` VALUES LESS THAN (10))
+alter table pt placement policy b6pb placement policy b6pa
+show create table pt
+=> RS pt|CREATE TABLE `pt` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin /*T![placement] PLACEMENT POLICY=`b6pa` */
+drop table pt,pt2,pt3
+drop placement policy b6pa
+drop placement policy b6pb
+## interval_partition_columns
+create table li(a int) partition by range(a) interval (10) first partition less than (10) last partition less than (30)
+alter table li last partition less than (nosuch)
+=> ERR 1054 Unknown column 'nosuch' in 'expression'
+alter table li last partition less than (a)
+=> ERR 1054 Unknown column 'a' in 'expression'
+alter table li first partition less than (nosuch)
+=> ERR 1054 Unknown column 'nosuch' in 'expression'
+create table li2(a int) partition by range(a) interval (10) first partition less than (nosuch) last partition less than (30)
+=> ERR 1054 Unknown column 'nosuch' in 'expression'
+create table li2(a int) partition by range(a) interval (10) first partition less than (10) last partition less than (a)
+=> ERR 1054 Unknown column 'a' in 'expression'
+alter table li last partition less than (40)
+alter table li first partition less than (20)
+show create table li
+=> RS li|CREATE TABLE `li` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY RANGE (`a`)\n(PARTITION `P_LT_20` VALUES LESS THAN (20),\n PARTITION `P_LT_30` VALUES LESS THAN (30),\n PARTITION `P_LT_40` VALUES LESS THAN (40))
+## partition_index_name_errors
+create table T1(a int, b varchar(3000), key ka(a))
+alter table t1 rename index nosuch to x
+=> ERR 1176 Key 'nosuch' doesn't exist in table 'T1'
+alter table t1 alter index nosuch invisible
+=> ERR 1176 Key 'nosuch' doesn't exist in table 'T1'
+set sql_mode=''
+create index kb on t1(b)
+=> ERR 1071 Specified key was too long (12000 bytes); max key length is 3072 bytes
+show warnings
+=> RS Error|1071|Specified key was too long (12000 bytes); max key length is 3072 bytes;Warning|1071|Specified key was too long (12000 bytes); max key length is 3072 bytes
+alter table t1 add index kb2(b)
+=> ERR 1071 Specified key was too long (12000 bytes); max key length is 3072 bytes
+show warnings
+=> RS Error|1071|Specified key was too long (12000 bytes); max key length is 3072 bytes;Warning|1071|Specified key was too long (12000 bytes); max key length is 3072 bytes
+create unique index kb3 on t1(b)
+=> ERR 1071 Specified key was too long (12000 bytes); max key length is 3072 bytes
+show warnings
+=> RS Error|1071|Specified key was too long (12000 bytes); max key length is 3072 bytes;Warning|1071|Specified key was too long (12000 bytes); max key length is 3072 bytes
+## duplicate_values_named_by_add_unique_index
+create table u1(a int, j json)
+insert into u1 values(1,'[1,2]'),(2,'[2,3]')
+alter table u1 add unique index ((cast(j as signed array)))
+=> ERR 1062 Duplicate entry '2' for key 'u1.expression_index'
+create table u2(a int, j json)
+insert into u2 values(1,'["a","b"]'),(2,'["b","c"]')
+alter table u2 add unique index ((cast(j as char(10) array)))
+=> ERR 1062 Duplicate entry 'b' for key 'u2.expression_index'
+create table u3(a binary(4), b bit(16), c varchar(10) collate utf8mb4_general_ci, d varbinary(5), e enum('x','y'), f datetime, g decimal(5,2), h double, i year, k set('m','n'), l time(3))
+insert into u3 values('ab',5,'Abc','q','x','2020-01-01 01:02:03',1.5,2.5,2020,'m,n','01:02:03.5'),('ab',5,'aBC','q','x','2020-01-01 01:02:03',1.5,2.5,2020,'m,n','01:02:03.5')
+alter table u3 add unique index (a)
+=> ERR 1062 Duplicate entry 'ab\x00\x00' for key 'u3.a'
+alter table u3 add unique index (b)
+=> ERR 1062 Duplicate entry '\x00\x05' for key 'u3.b'
+alter table u3 add unique index (c)
+=> ERR 1062 Duplicate entry 'Abc' for key 'u3.c'
+alter table u3 add unique index (c,a)
+=> ERR 1062 Duplicate entry 'Abc-ab\x00\x00' for key 'u3.c'
+alter table u3 add unique index (c(2))
+=> ERR 1062 Duplicate entry 'Ab' for key 'u3.c'
+alter table u3 add unique index (d)
+=> ERR 1062 Duplicate entry 'q' for key 'u3.d'
+alter table u3 add unique index (e)
+=> ERR 1062 Duplicate entry 'x' for key 'u3.e'
+alter table u3 add unique index (f)
+=> ERR 1062 Duplicate entry '2020-01-01 01:02:03' for key 'u3.f'
+alter table u3 add unique index (g)
+=> ERR 1062 Duplicate entry '1.50' for key 'u3.g'
+alter table u3 add unique index (h)
+=> ERR 1062 Duplicate entry '2.5' for key 'u3.h'
+alter table u3 add unique index (i)
+=> ERR 1062 Duplicate entry '2020' for key 'u3.i'
+alter table u3 add unique index (k)
+=> ERR 1062 Duplicate entry 'm,n' for key 'u3.k'
+alter table u3 add unique index (l)
+=> ERR 1062 Duplicate entry '01:02:03.500' for key 'u3.l'
+alter table u3 add unique index ((lower(c)))
+=> ERR 1062 Duplicate entry 'abc' for key 'u3.expression_index'
+alter table u3 add unique index ((upper(c)), i)
+=> ERR 1062 Duplicate entry 'ABC-2020' for key 'u3.expression_index'
+create table u4(c varchar(10) collate utf8mb4_general_ci not null)
+insert into u4 values('Abc'),('aBC')
+alter table u4 add primary key (c)
+=> ERR 1062 Duplicate entry 'Abc' for key 'u4.PRIMARY'
+insert into u4 values('zz')
+create table u5(a int, b int) partition by hash(a) partitions 3
+insert into u5 values(1,7),(2,7)
+alter table u5 add unique index (b) global
+=> ERR 1062 Duplicate entry '7' for key 'u5.b'
+create table u6(a int, b int)
+insert into u6 values(1,null),(2,null),(3,4),(5,4)
+alter table u6 add unique index (b)
+=> ERR 1062 Duplicate entry '4' for key 'u6.b'
+alter table u6 add unique index (b,a)
+## alter_table_options_order_and_compression
+create table t(a int)
+alter table t comment 'y' compression 'zlib'
+=> ERR 8200 This type of ALTER TABLE is currently unsupported
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+alter table t comment 'x' auto_increment 100 compression 'none'
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='x'
+alter table t compression 'none'
+alter table t compression 'NONE'
+alter table t compression ''
+=> ERR 8200 This type of ALTER TABLE is currently unsupported
+alter table t compression 'lz4'
+=> ERR 8200 This type of ALTER TABLE is currently unsupported
+create table tc(a int) compression 'zlib'
+create table tc2(a int) compression 'none'
+show create table tc2
+=> RS tc2|CREATE TABLE `tc2` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMPRESSION='none'
+## auto_increment_of_a_table_without_an_allocator
+create table p1(a int primary key)
+alter table p1 auto_increment=0
+show warnings
+=> RS 
+alter table p1 auto_increment=100
+show warnings
+=> RS 
+alter table p1 auto_increment=50
+show warnings
+=> RS 
+show create table p1
+=> RS p1|CREATE TABLE `p1` (\n  `a` int NOT NULL,\n  PRIMARY KEY (`a`) /*T![clustered_index] CLUSTERED */\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+select auto_increment from information_schema.tables where table_name='p1' and table_schema=database()
+=> RS NULL
+alter table p1 force auto_increment=0
+show warnings
+=> RS 
+alter table p1 force auto_increment=7
+show create table p1
+=> RS p1|CREATE TABLE `p1` (\n  `a` int NOT NULL,\n  PRIMARY KEY (`a`) /*T![clustered_index] CLUSTERED */\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table p2(a varchar(10) primary key clustered)
+alter table p2 auto_increment=100
+alter table p2 auto_increment=50
+show warnings
+=> RS 
+show create table p2
+=> RS p2|CREATE TABLE `p2` (\n  `a` varchar(10) NOT NULL,\n  PRIMARY KEY (`a`) /*T![clustered_index] CLUSTERED */\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table p3(a varchar(10) primary key nonclustered)
+insert into p3 values('a')
+alter table p3 auto_increment=50000
+alter table p3 auto_increment=5
+show warnings
+=> RS Warning|1105|Can't reset AUTO_INCREMENT to 5 without FORCE option, using 50000 instead
+insert into p3 values('b')
+select _tidb_rowid>=50000 from p3 order by a
+=> RS 0;1
+create table p4(a int primary key auto_increment)
+alter table p4 auto_increment=100
+alter table p4 auto_increment=50
+show warnings
+=> RS Warning|1105|Can't reset AUTO_INCREMENT to 50 without FORCE option, using 100 instead
+alter table p4 force auto_increment=0
+=> ERR 1467 Cannot force rebase the next global ID to '0'
+show warnings
+=> RS Error|1467|Cannot force rebase the next global ID to '0'
+alter table p4 force auto_increment=50
+insert into p4 values()
+select a from p4
+=> RS 50
+create table p5(a bigint primary key auto_random)
+alter table p5 auto_increment=50
+show warnings
+=> RS 
+create table p6(a int primary key, b int auto_increment, key(b))
+alter table p6 auto_increment=100
+insert into p6(a) values(1)
+select a,b from p6
+=> RS 1|100
+## drop_primary_key_when_one_is_required
+create table pk1(a int, b varchar(10))
+alter table pk1 add primary key(a)
+set sql_require_primary_key=1
+alter table pk1 drop primary key
+=> ERR 3750 Unable to create or change a table without a primary key, when the system variable 'sql_require_primary_key' is set. Add a primary key to the table or unset this variable to avoid this message. Note that tables without a primary key can cause performance problems in row-based replication, so please consult your DBA before changing this setting.
+drop index `primary` on pk1
+=> ERR 3750 Unable to create or change a table without a primary key, when the system variable 'sql_require_primary_key' is set. Add a primary key to the table or unset this variable to avoid this message. Note that tables without a primary key can cause performance problems in row-based replication, so please consult your DBA before changing this setting.
+alter table pk1 drop primary key, add primary key(b)
+=> ERR 3750 Unable to create or change a table without a primary key, when the system variable 'sql_require_primary_key' is set. Add a primary key to the table or unset this variable to avoid this message. Note that tables without a primary key can cause performance problems in row-based replication, so please consult your DBA before changing this setting.
+create table pk2(a int primary key clustered)
+alter table pk2 drop primary key
+=> ERR 8200 Unsupported drop primary key when the table is using clustered index
+alter table pk1 drop index nosuch
+=> ERR 1091 index nosuch doesn't exist
+create table pk3(a int, unique key k(a))
+=> ERR 3750 Unable to create or change a table without a primary key, when the system variable 'sql_require_primary_key' is set. Add a primary key to the table or unset this variable to avoid this message. Note that tables without a primary key can cause performance problems in row-based replication, so please consult your DBA before changing this setting.
+set sql_require_primary_key=0
+create table pk3(a int, unique key k(a))
+set sql_require_primary_key=1
+alter table pk3 drop index k
+alter table pk3 drop primary key
+=> ERR 1091 Can't DROP 'PRIMARY'; check that column/key exists
+set sql_require_primary_key=0
+alter table pk1 drop primary key
+show create table pk1
+=> RS pk1|CREATE TABLE `pk1` (\n  `a` int NOT NULL,\n  `b` varchar(10) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+## alter_of_a_missing_sequence
+alter sequence if exists nosuch increment 2
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+alter sequence nosuch increment 2
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+create table notseq(a int)
+alter sequence notseq increment 2
+=> ERR 1347 'test.notseq' is not SEQUENCE
+alter sequence if exists notseq increment 2
+=> ERR 1347 'test.notseq' is not SEQUENCE
+create sequence sq
+alter sequence if exists sq increment 2
+select nextval(sq),nextval(sq)
+=> RS 1|3
+alter sequence if exists nodb.nosuch increment 2
+=> ERR 1146 Table 'nodb.nosuch' doesn't exist
+drop sequence if exists nosuch
+show warnings
+=> RS Note|4139|Unknown SEQUENCE: 'test.nosuch'
+## warnings_after_a_failed_exchange_partition
+create table ex(a int) partition by range(a) (partition p0 values less than (10), partition p1 values less than (20))
+create table ey(a int)
+insert into ey values (15)
+alter table ex exchange partition p0 with table ey
+=> ERR 1737 Found a row that does not match the partition
+show warnings
+=> RS Error|1737|Found a row that does not match the partition
+create table nn(a int)
+insert into nn values(null)
+alter table nn modify a int not null
+=> ERR 1265 Data truncated for column 'a' at row 1
+show warnings
+=> RS Error|1265|Data truncated for column 'a' at row 1
+create table du(a int)
+insert into du values(1),(1)
+alter table du add unique index(a)
+=> ERR 1062 Duplicate entry '1' for key 'du.a'
+show warnings
+=> RS Error|1062|Duplicate entry '1' for key 'du.a'
+alter table du drop column nosuch
+=> ERR 1091 Can't DROP 'nosuch'; check that column/key exists
+show warnings
+=> RS Error|1091|Can't DROP 'nosuch'; check that column/key exists
+## alter_specs_without_an_executor
+create table t(a int)
+alter table t secondary_load
+=> ERR 8200 Unsupported Unsupported/unknown ALTER TABLE specification
+alter table t secondary_unload
+=> ERR 8200 Unsupported Unsupported/unknown ALTER TABLE specification
+alter table t add column zz int, read only
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+alter table t read only
+alter table t read write
+alter table t add stats_extended s1 correlation(a,a)
+=> ERR 1105 Extended statistics feature has been removed
+alter table t drop stats_extended s1
+=> ERR 1105 Extended statistics feature has been removed
+alter table t drop stats_extended if exists s1
+=> ERR 1105 Extended statistics feature has been removed
+alter table t convert to character set default
+=> ERR 1105 Unknown charset 
+alter table t convert to charset default collate utf8mb4_bin
+=> ERR 1105 Unknown charset 
+alter table t force
+=> ERR 8200 Unsupported Unsupported/unknown ALTER TABLE specification
+alter table t engine=innodb
+alter table t order by a
+alter table t enable keys
+alter table t disable keys
+alter table t import tablespace
+=> ERR 8200 Unsupported Unsupported/unknown ALTER TABLE specification
+alter table t discard tablespace
+=> ERR 8200 Unsupported Unsupported/unknown ALTER TABLE specification
+alter table t with validation
+alter table t without validation
+alter table t import partition p0 tablespace
+=> ERR 8200 Unsupported Unsupported/unknown ALTER TABLE specification
+alter table t check partition all
+=> ERR 8200 Unsupported check partition
+alter table t optimize partition all
+=> ERR 8200 Unsupported optimize partition
+alter table t rebuild partition all
+=> ERR 8200 Unsupported rebuild partition
+alter table t repair partition all
+=> ERR 8200 Unsupported repair partition
+alter table t coalesce partition 1
+=> ERR 1505 Partition management on a not partitioned table is not possible
+alter table t remove partitioning
+=> ERR 1505 Partition management on a not partitioned table is not possible
+alter table t secondary_engine='x'
+=> ERR 8200 This type of ALTER TABLE is currently unsupported
+alter table t cache
+alter table t nocache
+alter table t lock=none
+alter table t algorithm=instant
+alter table t drop foreign key nosuch
+=> ERR 1091 Can't DROP 'nosuch'; check that column/key exists
+## fulltext_index_without_a_columnar_replica
+create table f2(a int, b text)
+create fulltext index i on f2(b)
+=> ERR 8200 Unsupported add columnar index: columnar replica must exist to create vector index, columnar index or fulltext index
+alter table f2 add fulltext index i(b)
+=> ERR 8200 Unsupported add columnar index: columnar replica must exist to create vector index, columnar index or fulltext index
+create table f1(a int, b text, fulltext index(b))
+=> ERR 8200 Unsupported add columnar index: unsupported TiFlash store count is 0
+create fulltext index i on f2(a)
+=> ERR 8200 Unsupported add columnar index: columnar replica must exist to create vector index, columnar index or fulltext index
+create fulltext index i on f2(b) with parser nosuch
+=> ERR 8200 Unsupported parser 'nosuch'
+create fulltext index i on f2(a,b)
+=> ERR 8200 Unsupported add columnar index: columnar replica must exist to create vector index, columnar index or fulltext index
+create fulltext index i on f2(nosuch)
+=> ERR 8200 Unsupported add columnar index: columnar replica must exist to create vector index, columnar index or fulltext index
+create vector index vi on f2((vec_cosine_distance(b))) using hnsw
+=> ERR 8200 Unsupported add columnar index: columnar replica must exist to create vector index, columnar index or fulltext index
+## pre_split_regions_on_temporary_tables
+create temporary table g2 (a int) pre_split_regions=2
+=> ERR 8006 `pre split regions` is unsupported on temporary tables.
+create temporary table g2 (a int) pre_split_regions=0
+=> ERR 8006 `pre split regions` is unsupported on temporary tables.
+create global temporary table g3 (a int) pre_split_regions=2 on commit delete rows
+=> ERR 8006 `pre split regions` is unsupported on temporary tables.
+create global temporary table g3 (a int) on commit delete rows pre_split_regions=0
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 80 near "pre_split_regions=0" 
+create temporary table g4 (a int) shard_row_id_bits=2
+=> ERR 8006 `shard_row_id_bits` is unsupported on temporary tables.
+create temporary table g5 (a int) shard_row_id_bits=0
+=> ERR 8006 `shard_row_id_bits` is unsupported on temporary tables.
+create table g6 (a int) shard_row_id_bits=2 pre_split_regions=2
+show create table g6
+=> RS g6|CREATE TABLE `g6` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin /*T! SHARD_ROW_ID_BITS=2 PRE_SPLIT_REGIONS=2 */
+## materialized_view_names_and_schemas
+set tidb_mview_enable=ON
+create database if not exists b6x
+create table t(a int,b varchar(20))
+create table b6x.t(a int,b varchar(20))
+insert into t values(1,'here')
+insert into b6x.t values(7,'there')
+create materialized view log on t(a,b)
+create materialized view log on b6x.t(a,b)
+create materialized view b6x.mv(x,y) as select a,count(1) from t group by a
+=> ERR 8200 CREATE MATERIALIZED VIEW only supports base table in the same schema
+create materialized view b6x.mv(x,y) as select a,count(1) from b6x.t group by a
+select * from b6x.mv
+=> RS 7|1
+create materialized view m6(x,X) as select a,count(1) from t group by a
+=> ERR 1110 Column 'X' specified twice
+create materialized view m6(x,x) as select a,count(1) from t group by a
+=> ERR 1060 Duplicate column name 'x'
+create materialized view m6(`_tidb_commit_ts`,y) as select a,count(1) from t group by a
+=> ERR 1060 Duplicate column name '_tidb_commit_ts'
+create materialized view m6(`_tidb_rowid`,y) as select a,count(1) from t group by a
+=> ERR 1166 Incorrect column name '_tidb_rowid'
+create materialized view m6(x) as select a,count(1) from t group by a
+=> ERR 1353 In definition of view, derived table or common table expression, SELECT list and column names list have different column counts
+drop materialized view b6x.mv
+drop database b6x
+## materialized_view_definitions
+set tidb_mview_enable=ON
+create table t(a int, b varchar(20), c int not null)
+insert into t values(1,'x',1),(1,'y',2),(2,'z',3)
+create materialized view log on t(a,b,c)
+create materialized view v1(x,y) as select a,count(1) from t group by 1
+show create materialized view v1
+=> RS v1|CREATE MATERIALIZED VIEW `v1` (`x`, `y`) REFRESH FAST AS SELECT `a`,COUNT(1) FROM `test`.`t` GROUP BY `a`|utf8mb4|utf8mb4_bin
+select * from v1
+=> RS 1|2;2|1
+create materialized view v2(x,y) as select a as k,count(1) from t group by k
+show create materialized view v2
+=> RS v2|CREATE MATERIALIZED VIEW `v2` (`x`, `y`) REFRESH FAST AS SELECT `a` AS `k`,COUNT(1) FROM `test`.`t` GROUP BY `a`|utf8mb4|utf8mb4_bin
+create materialized view v3(x,y) as select a,count(true) from t group by a
+show create materialized view v3
+=> RS v3|CREATE MATERIALIZED VIEW `v3` (`x`, `y`) REFRESH FAST AS SELECT `a`,COUNT(TRUE) FROM `test`.`t` GROUP BY `a`|utf8mb4|utf8mb4_bin
+create materialized view v3b(x,y) as select a,count(2) from t group by a
+=> ERR 8200 CREATE MATERIALIZED VIEW only supports count(*)/count(1)
+create materialized view v3c(x,y) as select a,count('1') from t group by a
+=> ERR 8200 CREATE MATERIALIZED VIEW only supports count(*)/count(1)
+create materialized view v3d(x,y) as select a,count(1.0) from t group by a
+=> ERR 8200 CREATE MATERIALIZED VIEW only supports count(*)/count(1)
+create materialized view v3e(x,y) as select a,count(null) from t group by a
+=> ERR 8200 CREATE MATERIALIZED VIEW only supports count(*)/count(1)
+create materialized view v4(x,y) as select a,count(1) from t where database()='x' group by a
+show create materialized view v4
+=> RS v4|CREATE MATERIALIZED VIEW `v4` (`x`, `y`) REFRESH FAST AS SELECT `a`,COUNT(1) FROM `test`.`t` WHERE DATABASE()='x' GROUP BY `a`|utf8mb4|utf8mb4_bin
+create materialized view v5(x,y) as select a,count(1) from t where version()='x' group by a
+create materialized view v6(x,y) as select a,count(1) from t where connection_id()=1 group by a
+create materialized view v7(x,y) as select a,count(1) from t where tidb_version()='x' group by a
+create materialized view v8(x,y) as select a,count(1) from t where row_count()=0 group by a
+create materialized view v9(x,y) as select a,count(1) from t where default(a) is null group by a
+create materialized view v10(x,y) as select a,count(1) from t where user()='x' group by a
+=> ERR 1105 Missing session variable when eval builtin
+create materialized view v11(x,y) as select a,count(1) from t where now()>'2020-01-01' group by a
+=> ERR 8200 CREATE MATERIALIZED VIEW WHERE clause must be deterministic
+create materialized view v12(x,y) as select a,count(1) from t where rand()>0 group by a
+=> ERR 8200 CREATE MATERIALIZED VIEW WHERE clause must be deterministic
+create materialized view v13(x,y) as select a,count(1) from t where @a=1 group by a
+=> ERR 1351 View's SELECT contains a variable or parameter
+create materialized view v14(x,y) as select a,count(1) from t group by 3
+=> ERR 1105 Unknown column '3' in 'group statement'
+create materialized view v15(x,y) as select a,count(1) from t group by nosuch
+=> ERR 1055 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.a' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+create materialized view v16(x,y) as select a+1,count(1) from t group by a+1
+=> ERR 8200 GROUP BY expression is not supported in CREATE MATERIALIZED VIEW
+create materialized view v17(x,y) as select a+1 as k,count(1) from t group by k
+=> ERR 8200 GROUP BY expression is not supported in CREATE MATERIALIZED VIEW
+create materialized view v18(x,y) as select a,count(1) from t group by 2
+=> ERR 1056 Can't group on 'count(1)'
+create materialized view v19(x,y) as select /*+ read_from_storage(tikv[t]) */ a,count(1) from t group by a
+show create materialized view v19
+=> RS v19|CREATE MATERIALIZED VIEW `v19` (`x`, `y`) REFRESH FAST AS SELECT /*+ READ_FROM_STORAGE(TIKV[`test`.`t`])*/ `a`,COUNT(1) FROM `test`.`t` GROUP BY `a`|utf8mb4|utf8mb4_bin
+create materialized view v20(x,y) as select /*+ use_index(t) hash_agg() */ a,count(1) from t group by a
+show create materialized view v20
+=> RS v20|CREATE MATERIALIZED VIEW `v20` (`x`, `y`) REFRESH FAST AS SELECT /*+ USE_INDEX(`test`.`t` ) HASH_AGG()*/ `a`,COUNT(1) FROM `test`.`t` GROUP BY `a`|utf8mb4|utf8mb4_bin
+create materialized view v21(x,y,z) as select a,sum(c),count(1) from t group by a
+alter table t modify column c int not null first
+=> ERR 8200 Unsupported MODIFY COLUMN on base table with materialized view dependencies does not support modifying columns used in non-direct SELECT expressions
+alter table t modify column c bigint not null
+=> ERR 8200 Unsupported MODIFY COLUMN on base table with materialized view dependencies does not support modifying columns used in non-direct SELECT expressions
+## materialized_view_build_errors
+set tidb_mview_enable=ON
+create table j(a int,b varchar(20))
+insert into j values(1,'abc')
+create materialized view log on j(a,b)
+create materialized view mj2(x,y) as select a,count(1) from j where b=1 group by a
+=> ERR 1292 Truncated incorrect DOUBLE value: 'abc'
+create materialized view mj2(x,y) as select a,count(1) from j where a+9223372036854775807>0 group by a
+=> ERR 1690 BIGINT value is out of range in '(Column#0 + 9223372036854775807)'
+create materialized view mj2(x,y) as select a,count(1) from j where json_extract(b,'$.a')=1 group by a
+=> ERR 1105 Invalid JSON text: The document root must not be followed by other values.
+create materialized view mj2(x,y) as select a,count(1) from j where 1/(a-1) group by a
+=> ERR 1365 Division by 0
+create materialized view log on j(a,b) purge start with a next now()+interval 1 day
+=> ERR 1050 Table 'test.$mlog$j' already exists
+create table j2(a int)
+create materialized view log on j2(a) purge start with a next now()+interval 1 day
+=> ERR 1054 Unknown column 'a' in 'expression'
+create materialized view log on j2(a) purge start with now() next (select 1)
+=> ERR 1105 planCtx is required when rewriting node: '*ast.SubqueryExpr'
+create materialized view mj3(x,y) refresh fast start with a next now() as select a,count(1) from j group by a
+=> ERR 1054 Unknown column 'a' in 'expression'
+create materialized view mj4(x,y) as select a,count(1) from j group by a
+set tidb_mview_maintain_isolation_read_engines='tiflash,tidb'
+refresh materialized view mj4 complete in place
+=> ERR 1815 Internal : No access path for table 'mj4' is found with 'tidb_isolation_read_engines' = 'tiflash,tidb', valid values can be 'tikv'. Please check tiflash replica.
+refresh materialized view mj4 complete out of place
+=> ERR 1815 Internal : No access path for table 'j' is found with 'tidb_isolation_read_engines' = 'tiflash,tidb', valid values can be 'tikv'. Please check tiflash replica.
+refresh materialized view mj4 fast
+=> ERR 1815 Internal : No access path for table '$mlog$j' is found with 'tidb_isolation_read_engines' = 'tiflash,tidb', valid values can be 'tikv'. Please check tiflash replica.
+set tidb_mview_maintain_isolation_read_engines='tikv,tiflash,tidb'
+refresh materialized view mj4 complete in place
+select * from mj4
+=> RS 1|1
+## reserved_words_of_functions_and_partition_values
+select tidb_current_tso, tidb_current_tso(), 1+tidb_current_tso
+=> RS 0|0|1
+select tidb_current_tso(1)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 25 near "1)" 
+select `tidb_current_tso`
+=> ERR 1054 Unknown column 'tidb_current_tso' in 'field list'
+create table ty(a int) partition by list(a) (partition p values in (1, maxvalue))
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 79 near "maxvalue))" 
+create table ty(a int) partition by list(a) (partition p values in (maxvalue))
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 76 near "maxvalue))" 
+create table ty(a int) partition by list(a) (partition p values in (1))
+alter table ty add partition (partition p1 values in (maxvalue, maxvalue))
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 62 near "maxvalue, maxvalue))" 
+create table tz(a int) partition by range(a) (partition p values less than (1 or 0))
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 80 near "or 0))" 
+alter table ty add partition (partition p1 values in (1 and 2))
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 59 near "and 2))" 

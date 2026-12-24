@@ -1700,6 +1700,17 @@ pub trait MviewRefreshExec: MvSession {
             };
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterInsertRefreshHistRunning", &mut ());
             tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/pauseRefreshMaterializedViewAfterInsertRefreshHistRunning", |_| {});
+            // Go master `checkMVRefreshCompleteInPlaceTarget`: "This zero-row
+            // read acquires MDL so the check and subsequent writes use the
+            // same table metadata version."
+            if mode == RefreshMaterializedViewMode::CompleteInPlace {
+                let args = [SqlArg::String(schema.as_bytes()), SqlArg::String(name.as_bytes())];
+                let checked = sys_sql(refresh, "SELECT 1 FROM %n.%n LIMIT 0", &args)
+                    .and_then(|_| self.recheck_refresh_target_under_lock(schema, name, mview_id, mode));
+                if let Err(error) = checked {
+                    return Err(finalize_failure(&mut hist, refresh, &mut txn_finished, error));
+                }
+            }
             // Go master `executeRefreshMaterializedViewDataChanges`: the data
             // changes run in materialized view maintenance.
             let original_maintenance = std::mem::replace(&mut refresh.vars_mut().in_mview_maintenance, true);

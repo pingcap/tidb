@@ -180,10 +180,13 @@ impl DomainSessions for Domain {
         let session = &mut opened;
         let identity = &context.identity;
         session.set_restricted_sql(identity.is_internal());
-        session.set_user(
-            format!("{}@{}", identity.username(), identity.host()),
-            format!("{}@{}", identity.username(), context.peer_addr.host()),
-        );
+        // Go's internal sessions have no `SessionVars.User`.
+        if !identity.is_internal() {
+            session.set_user(
+                format!("{}@{}", identity.username(), identity.host()),
+                format!("{}@{}", identity.username(), context.peer_addr.host()),
+            );
+        }
         session.set_client_capability(context.client_capability);
         session.set_tls_state(context.tls_state.clone());
         session.set_auth_plugin(identity.auth_plugin());
@@ -1436,7 +1439,28 @@ impl tidb_ddl_session::SessionContext for ClusterStatsSessionContext {
         arguments: &[tidb_sqlescape::SqlArg<'_>],
     ) -> Result<Option<Box<dyn tidb_sqlexec::RecordSet>>, tidb_sqlexec::SqlExecError> {
         let escaped = super::sql_with_params(query, arguments)?;
-        self.state.execute_internal(context, &escaped)
+        let Some(ctx) = context.as_any().downcast_ref::<tidb_gocontext::Context>().filter(|ctx| ctx.can_end()) else {
+            return self.state.execute_internal(context, &escaped);
+        };
+        // The end of the caller's context interrupts the statement, which
+        // then answers the context's error, as Go's executors and requests do.
+        let cancellation = self.with_session(|session| Ok(session.session.begin_query_cancellation()))?;
+        let result = tidb_goruntime::thread::scope(|scope| {
+            let (_finished, running) = tidb_goruntime::chan::unbounded::<()>();
+            let cancellation = &cancellation;
+            scope.spawn(move || {
+                tidb_goruntime::select! {
+                    recv(ctx.done()) -> _ => cancellation.cancel(),
+                    recv(running) -> _ => {}
+                }
+            });
+            self.state.execute_internal(context, &escaped)
+        });
+        cancellation.reset();
+        match (result, ctx.err()) {
+            (Err(_), Some(error)) => Err(Box::new(error)),
+            (result, _) => result,
+        }
     }
 
     fn set_autocommit(&self, enabled: bool) {

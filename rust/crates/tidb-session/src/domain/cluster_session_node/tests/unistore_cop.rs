@@ -58,6 +58,7 @@ mod cross_ks;
 mod ddl_analyze;
 mod ddl_delivery;
 mod ddl_executor;
+mod ddl_races;
 mod ddl_tests;
 mod dml;
 mod dxf_framework;

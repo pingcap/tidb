@@ -3455,6 +3455,14 @@ impl tidb_ddl_build::session_pool::DdlSysSession for SystemSqlExecutor {
             .set_session_sys_var("time_zone", name.to_owned())
             .map_err(|error| error.to_mysql_error())
     }
+
+    fn set_analyze_dist_sql_scan_concurrency(&self, n: i64) -> Result<(), tidb_terror::MysqlError> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_session_sys_var(tidb_vardef::tidb_vars::TIDB_ANALYZE_DIST_SQL_SCAN_CONCURRENCY, n.to_string())
+            .map_err(|error| error.to_mysql_error())
+    }
 }
 
 impl tidb_sqlexec::RestrictedSqlExecutor for SystemSqlExecutor {

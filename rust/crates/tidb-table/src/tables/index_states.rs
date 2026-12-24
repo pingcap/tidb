@@ -227,6 +227,15 @@ impl TableCommon {
         Ok((handle, Some(temp_raw)))
     }
 
+    /// Go `metrics.DDLAddOneTempIndexWrite(sctx.ConnectionID(), c.tblInfo.ID, doubleWrite)`.
+    fn add_one_temp_index_write(&self, connection_id: Option<u64>, double_write: bool) {
+        tidb_metrics::ddl_ingest_collector::ddl_add_one_temp_index_write(
+            connection_id.unwrap_or(0),
+            self.table_id,
+            double_write,
+        );
+    }
+
     /// Go `index.create` for a non-public index (never from backfill):
     /// assertions are skipped (`ignoreAssertion` for every non-public
     /// state), and a temporary key carries a history element.
@@ -239,6 +248,7 @@ impl TableCommon {
         handle: &TableHandle,
         physical_id: i64,
         zone: &SessionTimeZone,
+        connection_id: Option<u64>,
         lazy_dup_check: bool,
         pessimistic: bool,
         check_in_prewrite: bool,
@@ -285,6 +295,9 @@ impl TableCommon {
                 store
                     .set(Key::from_bytes(key), stored)
                     .map_err(KvTableError::from)?;
+                if key_is_temp {
+                    self.add_one_temp_index_write(connection_id, false);
+                }
                 if let Some(temp_key) = temp_key {
                     store
                         .set(
@@ -292,6 +305,7 @@ impl TableCommon {
                             encode_temp_value(&[], &element(false))?,
                         )
                         .map_err(KvTableError::from)?;
+                    self.add_one_temp_index_write(connection_id, true);
                 }
                 continue;
             }
@@ -324,6 +338,9 @@ impl TableCommon {
                 store
                     .set(Key::from_bytes(key), stored)
                     .map_err(KvTableError::from)?;
+                if key_is_temp {
+                    self.add_one_temp_index_write(connection_id, false);
+                }
                 if let Some(temp_key) = temp_key {
                     store
                         .set(
@@ -331,6 +348,7 @@ impl TableCommon {
                             encode_temp_value(&previous, &element(true))?,
                         )
                         .map_err(KvTableError::from)?;
+                    self.add_one_temp_index_write(connection_id, true);
                 }
                 continue;
             }
@@ -375,11 +393,13 @@ impl TableCommon {
         handle: &TableHandle,
         physical_id: i64,
         zone: &SessionTimeZone,
+        connection_id: Option<u64>,
     ) -> Result<(), KvTableError> {
         let kv_index = &index.index;
         let deleted_handle = txn_handle(handle)?;
         for (key, distinct) in self.index_keys_for_row(kv_index, row, handle, physical_id, zone)? {
             let (key, temp_key, key_version) = gen_temp_idx_key_by_state(index, key)?;
+            let double_write = key_version == TEMP_INDEX_KEY_TYPE_MERGE;
             let previous = match (&temp_key, kv_index.read().unique) {
                 (Some(temp_key), true) => self.get_key_in_txn(store, temp_key)?.unwrap_or_default(),
                 _ => Vec::new(),
@@ -446,6 +466,7 @@ impl TableCommon {
                         encode_temp_value(base, &element)?,
                     )
                     .map_err(KvTableError::from)?;
+                self.add_one_temp_index_write(connection_id, double_write);
             }
         }
         Ok(())
@@ -465,6 +486,7 @@ impl TableCommon {
         handle: &TableHandle,
         physical_id: i64,
         zone: &SessionTimeZone,
+        connection_id: Option<u64>,
         lazy_dup_check: bool,
         pessimistic: bool,
         check_in_prewrite: bool,
@@ -490,7 +512,7 @@ impl TableCommon {
                 continue;
             }
             if old_holds {
-                self.remove_nonpublic_index_entries(store, index, old_row, handle, physical_id, zone)?;
+                self.remove_nonpublic_index_entries(store, index, old_row, handle, physical_id, zone, connection_id)?;
             }
             if new_holds && index.is_index_writable() {
                 self.create_nonpublic_index_entries(store, 
@@ -499,6 +521,7 @@ impl TableCommon {
                     handle,
                     physical_id,
                     zone,
+                    connection_id,
                     lazy_dup_check,
                     pessimistic,
                     check_in_prewrite,

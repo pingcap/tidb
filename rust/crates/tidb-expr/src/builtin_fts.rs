@@ -37,11 +37,6 @@ impl FunctionClass for FtsMatchWordFunctionClass {
         ctx: &dyn BuildContext,
         args: Vec<Expression>,
     ) -> Result<BaseBuiltinFunc, EvalError> {
-        if !tidb_config_deploymode::is_starter() {
-            return Err(not_supported_yet(
-                "FTS_MATCH_WORD() is only supported in starter deployment mode",
-            ));
-        }
         let Expression::Constant(arg_against) = &args[0] else {
             return Err(not_supported_yet("match against a non-constant string"));
         };

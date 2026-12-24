@@ -256,21 +256,7 @@ pub(super) fn on_modify_schema_charset_and_collate(
                 DdlPlanError::Encode("ALTER DATABASE job has nil args".to_owned()),
             )
         })?;
-    // Go `checkSchemaExistAndCancelNotExistJob`.
-    let Some(database) = job_schema(txn, active.job.schema_id)?
-    else {
-        return Err(cancel_ddl_job(
-            active,
-            DdlPlanError::from(
-                tidb_dbterror::CLASS_SCHEMA
-                    .new_std(tidb_errno::errcode::ErrBadDB)
-                    .generate(format!(
-                        "Unknown database '(Schema ID {})'",
-                        active.job.schema_id
-                    )),
-            ),
-        ));
-    };
+    let database = check_schema_exist_and_cancel_not_exist_job(txn, active)?;
     let mut info = database.read().clone();
     let unchanged = if active.job.type_ == ActionType::ACTION_MODIFY_SCHEMA_CHARSET_AND_COLLATE {
         let (charset, collate) = {
@@ -466,11 +452,15 @@ pub fn modify_schema_read_only_state<S: MetaSnapshot>(
 /// a node that cannot answer is a warning rather than an error of a cluster
 /// information table.
 fn execute_read_only_txn_query(
+    ctx: &tidb_gocontext::Context,
     session: &tidb_ddl_session::DdlSession,
     sql: &str,
     label: &str,
 ) -> Result<Vec<Vec<tidb_datatype::Datum>>, DdlPlanError> {
-    let rows = tidb_ddl_build::session_pool::execute(session, sql, label, &[]).map_err(DdlPlanError::from_mysql_error)?;
+    let rows = session
+        .execute(ctx, sql, label, &[])
+        .map(Option::unwrap_or_default)
+        .map_err(|error| DdlPlanError::from_mysql_error(tidb_store_driver_error::sql_query_error::mysql_error_of(error)))?;
     let mut scan = ReadOnlyTxnScan { sql: sql.to_owned(), rows, warnings: session.session().statement_warnings() };
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterReadOnlyTxnQuery", &mut scan);
     match scan.warnings.first() {
@@ -495,6 +485,7 @@ pub struct ReadOnlyTxnScan {
 /// Go `getUncommittedTxnIDs`: the transactions other than the DDL's own,
 /// started before now, that touched a table of the database.
 fn get_uncommitted_txn_ids(
+    ctx: &tidb_gocontext::Context,
     txn: &mut JobTxn<'_>,
     pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     session: &tidb_ddl_session::DdlSession,
@@ -509,7 +500,7 @@ fn get_uncommitted_txn_ids(
         "SELECT RELATED_TABLE_IDS, ID FROM INFORMATION_SCHEMA.{trx_table_name} WHERE ID != {ddl_start_ts} AND ID < {curr_ts}"
     );
     let started = std::time::Instant::now();
-    let rows = execute_read_only_txn_query(session, &sql, "get uncommitted txn id")?;
+    let rows = execute_read_only_txn_query(ctx, session, &sql, "get uncommitted txn id")?;
     let query_dur = started.elapsed();
     let meta = txn.meta();
     let mut ids = std::collections::BTreeSet::new();
@@ -576,17 +567,7 @@ pub(super) fn on_modify_schema_read_only(
         let args = args.read();
         (args.read_only.get(), args.ddl_start_ts.get())
     };
-    // Go `checkSchemaExistAndCancelNotExistJob`.
-    let Some(database) = job_schema(txn, active.job.schema_id)? else {
-        return Err(cancel_ddl_job(
-            active,
-            DdlPlanError::from(
-                tidb_dbterror::CLASS_SCHEMA
-                    .new_std(tidb_errno::errcode::ErrBadDB)
-                    .generate(format!("Unknown database '(Schema ID {})'", active.job.schema_id)),
-            ),
-        ));
-    };
+    let database = check_schema_exist_and_cancel_not_exist_job(txn, active)?;
     let mut info = database.read().clone();
 
     if active.job.schema_state == SchemaState::NONE && info.read_only == read_only {
@@ -669,43 +650,51 @@ pub(super) fn on_modify_schema_read_only(
         SchemaState::PENDING_READ_ONLY => {
             let pool = sessions.sess_pool.as_ref();
             let session = pool.open_sql_session().map_err(DdlPlanError::from_mysql_error)?;
-            let mut uncommitted = get_uncommitted_txn_ids(txn, pool, &session, info.id, trx_table_name, ddl_start_ts);
-            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockErrorOnModifySchemaReadOnlyStatePendingReadOnly", |_| {
-                uncommitted = Err(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(
-                    "mock error at StatePendingReadOnly".to_owned(),
-                )));
-            });
-            let mut uncommitted = uncommitted?;
-            // Check and wait for every uncommitted transaction.
-            while !uncommitted.is_empty() {
-                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(300));
-                // The cluster table enumerates all connections even with an
-                // ID predicate, so confirm the whole pending set in one scan.
-                let ids = uncommitted.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
-                let rows = execute_read_only_txn_query(
-                    &session,
-                    &format!("SELECT ID FROM INFORMATION_SCHEMA.{trx_table_name} WHERE ID IN ({ids})"),
-                    "check if txns committed",
-                )?;
-                let active_ids: std::collections::BTreeSet<i64> = rows
-                    .iter()
-                    .filter_map(|row| row.first().map(tidb_datatype::Datum::get_int64))
-                    .collect();
-                uncommitted.retain(|txn_id| {
-                    let still_active = active_ids.contains(txn_id);
-                    if still_active {
-                        tidb_ddl_logutil::ddl_logger().info(
-                            "uncommitted txn block read only ddl",
-                            &[
-                                tidb_log::Field::new("txn ID", tidb_log::Value::I64(*txn_id)),
-                                tidb_log::Field::new("job ID", tidb_log::Value::I64(active.job.id)),
-                            ],
-                        );
-                    }
-                    still_active
+            let job_id = active.job.id;
+            crate::real_tikv_ddl::add_index_reorg::with_step_ctx(pool, job_id, sessions.check_owner.as_ref(), |ctx| {
+                let mut uncommitted = get_uncommitted_txn_ids(ctx, txn, pool, &session, info.id, trx_table_name, ddl_start_ts);
+                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockErrorOnModifySchemaReadOnlyStatePendingReadOnly", |_| {
+                    uncommitted = Err(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(
+                        "mock error at StatePendingReadOnly".to_owned(),
+                    )));
                 });
-                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/checkUncommittedTxns", &mut uncommitted);
-            }
+                let mut uncommitted = uncommitted?;
+                // Check and wait for every uncommitted transaction.
+                while !uncommitted.is_empty() {
+                    if ctx.sleep(std::time::Duration::from_millis(300)) {
+                        let error = ctx.err().map_or_else(String::new, |error| error.to_string());
+                        return Err(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error)));
+                    }
+                    // The cluster table enumerates all connections even with an
+                    // ID predicate, so confirm the whole pending set in one scan.
+                    let ids = uncommitted.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+                    let rows = execute_read_only_txn_query(
+                        ctx,
+                        &session,
+                        &format!("SELECT ID FROM INFORMATION_SCHEMA.{trx_table_name} WHERE ID IN ({ids})"),
+                        "check if txns committed",
+                    )?;
+                    let active_ids: std::collections::BTreeSet<i64> = rows
+                        .iter()
+                        .filter_map(|row| row.first().map(tidb_datatype::Datum::get_int64))
+                        .collect();
+                    uncommitted.retain(|txn_id| {
+                        let still_active = active_ids.contains(txn_id);
+                        if still_active {
+                            tidb_ddl_logutil::ddl_logger().info(
+                                "uncommitted txn block read only ddl",
+                                &[
+                                    tidb_log::Field::new("txn ID", tidb_log::Value::I64(*txn_id)),
+                                    tidb_log::Field::new("job ID", tidb_log::Value::I64(job_id)),
+                                ],
+                            );
+                        }
+                        still_active
+                    });
+                    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/checkUncommittedTxns", &mut uncommitted);
+                }
+                Ok::<_, DdlPlanError>(())
+            })?;
             let (schema_version, diff) = publish(txn, active, &info)?;
             active.job.finish_db_job(JobState::DONE, SchemaState::PUBLIC, schema_version, Some(GoShared::new(info)));
             let mut write = job_only_write(active.job.id, Vec::new());

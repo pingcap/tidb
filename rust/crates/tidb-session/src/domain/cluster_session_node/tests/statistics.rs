@@ -423,16 +423,17 @@ fn analyze_with_insert_and_select_on_the_table_reaches_the_seam() {
     );
 }
 
+/// Go `ExecStmt.Exec`: `tidb_sysproc_scan_concurrency` is for background
+/// ANALYZE only; the one a DDL waits for scans as the DDL set its session.
 #[test]
 fn analyze_scan_concurrency_uses_system_setting_only_for_auto_analyze() {
-    assert_eq!(
-        tidb_executor::analyze::exec::analyze_scan_concurrency_variable(false),
-        tidb_vardef::tidb_vars::TIDB_ANALYZE_DIST_SQL_SCAN_CONCURRENCY
-    );
-    assert_eq!(
-        tidb_executor::analyze::exec::analyze_scan_concurrency_variable(true),
-        tidb_vardef::tidb_vars::TIDB_SYS_PROC_SCAN_CONCURRENCY
-    );
+    let mut vars = tidb_variable::SessionVars::default();
+    vars.set_global_vars_accessor(Arc::new(tidb_variable::MockGlobalAccessor::new()));
+    vars.set_system(tidb_vardef::tidb_vars::TIDB_ANALYZE_DIST_SQL_SCAN_CONCURRENCY, "23".to_owned()).unwrap();
+    let scan = |restricted, ddl| tidb_executor::analyze::exec::analyze_scan_concurrency(&vars, restricted, ddl);
+    assert_eq!(scan(false, false), 23);
+    assert_eq!(scan(true, false), tidb_vardef::defaults::DEF_ANALYZE_DIST_SQL_SCAN_CONCURRENCY);
+    assert_eq!(scan(true, true), 23);
 }
 
 /// Go `LoadStatsExec` only parks the file request; the connection serves it

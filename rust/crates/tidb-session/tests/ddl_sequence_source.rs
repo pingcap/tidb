@@ -148,9 +148,10 @@ fn a_missing_sequence_is_4139_for_drop_and_1146_for_alter() {
         tk.must_get_err_code("alter sequence nosuch increment by 2", 1146).message,
         "Table 'test.nosuch' doesn't exist"
     );
-    // `IF EXISTS` silences both.
+    // `IF EXISTS` silences DROP; Go's planner refuses the ALTER before the
+    // executor reads its `IF EXISTS`.
     tk.must_exec("drop sequence if exists nosuch");
-    tk.must_exec("alter sequence if exists nosuch increment by 2");
+    tk.must_get_err_code("alter sequence if exists nosuch increment by 2", 1146);
 }
 
 /// `DROP SEQUENCE a, b` drops what it finds before reporting what it does not.

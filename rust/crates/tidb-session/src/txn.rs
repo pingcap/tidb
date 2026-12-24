@@ -1061,6 +1061,7 @@ impl Session {
                 process.transaction_finished();
             }
         }
+        tidb_metrics::ddl_ingest_collector::ddl_rollback_temp_index_write(self.connection_id());
     }
 
     /// Runs `body` over the catalog the open transaction reads: a stale

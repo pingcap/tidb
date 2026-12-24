@@ -214,7 +214,8 @@ pub fn broadcast(
         .set_start_ts(u64::MAX);
     let kv_req = builder
         .build_transport_request(ctx.statement_memory().coprocessor_request_cancellation())
-        .map_err(|error| DriverError::unsupported(format!("{error:?}")))?;
+        .map_err(|error| DriverError::unsupported(format!("{error:?}")))?
+        .with_variables(std::sync::Arc::clone(&ctx.kv_vars().0));
     let mut resp = viewer.tidb_store_reader(is, ctx).client.send(&kv_req);
     let result = loop {
         match resp.next() {

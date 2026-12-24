@@ -378,6 +378,7 @@ fn send_request(
     let request = builder
         .build_transport_request(statement.memory.coprocessor_request_cancellation())
         .map_err(|error| format!("{error:?}"))?
+        .with_variables(Arc::clone(&statement.kv_vars.0))
         .with_cop_lite_worker(Arc::clone(&statement.cop_lite_worker))
         .with_session_mem_tracker(Arc::clone(statement.memory.session_tracker()), statement.enabled_rate_limit_action)
         .with_rpc_interceptor(statement.rpc_interceptor.clone())

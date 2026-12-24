@@ -1951,6 +1951,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         output,
         close,
         client_registration: runtime.client_registration.take(),
+        connection_id,
     }
     .run(CommandContext {
         connection_id,
@@ -2032,6 +2033,7 @@ struct CommandConnection<S: QuerySession> {
     close: ConnectionClose,
     /// Go `s.clients[cc.connectionID]`, deleted by `clientConn.Close`.
     client_registration: Option<crate::sql_node::ActiveSocketRegistration>,
+    connection_id: u64,
 }
 
 /// Go `handleChangeUser` over the connection's command codec: the new
@@ -2305,6 +2307,7 @@ impl<S: QuerySession> Drop for CommandConnection<S> {
         // statements/session. Shutdown also retires retained raw clones (KILL
         // handles and test/session refs).
         drop(self.client_registration.take());
+        tidb_metrics::ddl_ingest_collector::ddl_clear_temp_index_write(self.connection_id);
         self.close.request();
     }
 }
@@ -2454,6 +2457,7 @@ fn run_connection_commands<S: QuerySession>(
         output,
         close,
         client_registration,
+        connection_id: _,
     } = connection;
     let client_registration = client_registration.as_ref();
     let CommandContext {

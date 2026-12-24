@@ -130,7 +130,6 @@ pub fn alter_sequence<E: ExecutorStore>(
             snapshot,
             &schema,
             &name,
-            statement.if_exists,
             &statement.options,
             context.as_ref(),
             start_ts,
@@ -752,6 +751,30 @@ pub fn create_schema_with_info<E: ExecutorStore>(
     )
 }
 
+/// What Go's executor warns once the statement's job has succeeded.
+fn after_job_warning(action: tidb_model::ActionType) -> Option<tidb_context::SqlWarn> {
+    let message = match action {
+        // Go `ExchangeTablePartition`.
+        tidb_model::ActionType::ACTION_EXCHANGE_TABLE_PARTITION => {
+            "after the exchange, please analyze related table of the exchange to update statistics"
+        }
+        // Go `ReorganizePartitions`.
+        tidb_model::ActionType::ACTION_REORGANIZE_PARTITION => {
+            "The statistics of related partitions will be outdated after reorganizing partitions. Please use 'ANALYZE TABLE' statement if you want to update it now"
+        }
+        // Go `AlterTablePartitioning`.
+        tidb_model::ActionType::ACTION_ALTER_TABLE_PARTITIONING => {
+            "The statistics of new partitions will be outdated after reorganizing partitions. Please use 'ANALYZE TABLE' statement if you want to update it now"
+        }
+        _ => return None,
+    };
+    Some(tidb_context::SqlWarn::with_code(
+        tidb_context::WarningLevel::Warning,
+        tidb_mysql::errors::errcode::ErrUnknown,
+        message.to_owned(),
+    ))
+}
+
 /// Go's `if onExist == OnExistIgnore && infoschema.ErrXxxExists.Equal(err)
 /// { AppendNote(err); err = nil }` after `DoDDLJobWrapper`.
 fn ignore_exists(
@@ -926,11 +949,21 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
                 if action == tidb_model::ActionType::ACTION_REORGANIZE_PARTITION {
                     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterReorganizePartition", &mut ());
                 }
-                let mut report = report?;
+                let mut report = match report {
+                    Ok(report) => report,
+                    Err(error) => {
+                        // Go's executor appended them before the job ran.
+                        for warning in executor_warnings {
+                            context.append_sql_warn(warning);
+                        }
+                        return Err(error);
+                    }
+                };
                 let (ClusterDdlReport::Applied { warnings, .. }
                 | ClusterDdlReport::AlreadySatisfied { warnings, .. }) = &mut report;
                 let job_warnings = std::mem::replace(warnings, executor_warnings);
                 warnings.extend(job_warnings);
+                warnings.extend(after_job_warning(action));
                 Ok(report)
             }
             None => Err(SqlQueryError::unknown("DDL executor built no job")),
@@ -1126,7 +1159,14 @@ fn drop_table_object<E: ExecutorStore>(
                 );
                 Ok(true)
             }
-            Err(error) if error.code == missing_error.to_sql_error().code => Ok(false),
+            // The job can find the table or the database gone too.
+            Err(error)
+                if error.code == missing_error.to_sql_error().code
+                    || error.code == tidb_mysql::errors::errcode::ErrNoSuchTable
+                    || error.code == tidb_mysql::errors::errcode::ErrBadDB =>
+            {
+                Ok(false)
+            }
             Err(error)
                 if object == ObjectType::Sequence
                     && if_exists
@@ -1515,7 +1555,7 @@ pub fn create_index<E: ExecutorStore>(
         keyspace: &keyspace,
         table_size: &table_size,
     };
-    executor.with_meta(context.as_ref(), |snapshot, start_ts, upgrading| {
+    let result = executor.with_meta(context.as_ref(), |snapshot, start_ts, upgrading| {
         let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
         let built = crate::cluster_ddl::create_index_job(
             snapshot,
@@ -1527,7 +1567,10 @@ pub fn create_index<E: ExecutorStore>(
             reorg_store,
         )?;
         crate::cluster_ddl::submit_built_job(snapshot, built, start_ts, upgrading)
-    })
+    });
+    // Another job may have added the index since the check.
+    let on_exist = if statement.if_not_exists { crate::OnExist::Ignore } else { crate::OnExist::Error };
+    ignore_exists(result, on_exist, &tidb_dbterror::ERR_DUP_KEY_NAME)
 }
 
 /// Go `executor.DropIndex`.
@@ -1727,21 +1770,49 @@ fn alter_table_allowing<E: ExecutorStore>(
             &mut has_null,
         )
     });
-    ignore_alter_table_race(result, &statement.actions)
+    // Go's HASH and KEY tables go through `hashPartitionManagement`, which
+    // knows no IF NOT EXISTS.
+    let hash_or_key = || {
+        split_name(&statement.name, current_db, "table").ok().is_some_and(|(schema, table)| {
+            crate::cluster_ddl::locate_table(&catalog, &schema, &table).is_ok_and(|(_, stored)| {
+                stored.read().partition.as_ref().is_some_and(|partition| {
+                    matches!(
+                        partition.read().partition_type,
+                        tidb_ast::PartitionType::HASH | tidb_ast::PartitionType::KEY
+                    )
+                })
+            })
+        })
+    };
+    ignore_alter_table_race(result, &statement.actions, hash_or_key)
 }
 
-/// Go `executor.ChangeColumn` / `ModifyColumn` / `AddTablePartitions` /
-/// `DropTablePartitions`: when a concurrent DDL races ahead after the
+/// Go `executor.ChangeColumn` / `ModifyColumn` / `createIndex` /
+/// `AddTablePartitions` / `DropTablePartitions`: when a concurrent DDL races ahead after the
 /// submitter's snapshot check, a guarded `IF EXISTS` / `IF NOT EXISTS`
 /// single-action `ALTER TABLE` records the error as a note instead of failing.
 fn ignore_alter_table_race(
     result: Result<ClusterDdlReport, SqlQueryError>,
     actions: &[tidb_ast::AlterTableAction],
+    hash_or_key: impl FnOnce() -> bool,
 ) -> Result<ClusterDdlReport, SqlQueryError> {
     let [action] = actions else {
         return result;
     };
     match action {
+        // Go passes `false` for a unique index.
+        tidb_ast::AlterTableAction::AddIndexConstraint(index)
+            if index.if_not_exists
+                && !matches!(
+                    index.kind,
+                    tidb_ast::IndexConstraintKind::PrimaryKey
+                        | tidb_ast::IndexConstraintKind::Unique
+                        | tidb_ast::IndexConstraintKind::UniqueKey
+                        | tidb_ast::IndexConstraintKind::UniqueIndex
+                ) =>
+        {
+            ignore_exists(result, crate::OnExist::Ignore, &tidb_dbterror::ERR_DUP_KEY_NAME)
+        }
         tidb_ast::AlterTableAction::ChangeColumn {
             if_exists: true, ..
         }
@@ -1755,7 +1826,7 @@ fn ignore_alter_table_race(
         tidb_ast::AlterTableAction::Partition(tidb_ast::AlterPartitionAction::Add {
             if_not_exists: true,
             ..
-        }) => ignore_exists(
+        }) if !hash_or_key() => ignore_exists(
             result,
             crate::OnExist::Ignore,
             &tidb_dbterror::ERR_SAME_NAME_PARTITION,
@@ -1919,12 +1990,25 @@ pub fn lock_tables<E: ExecutorStore>(
     if let Some(locks) = &session_locks {
         locks.add_table_lock(&lock_tables);
     }
-    let report = do_ddl_job_wrapper(executor, context, job)?;
+    let result = do_ddl_job_wrapper(executor, context, job);
     if let Some(locks) = &session_locks {
-        locks.release_table_locks(&unlock_tables);
-        locks.add_table_lock(&lock_tables);
+        match &result {
+            Ok(_) => {
+                locks.release_table_locks(&unlock_tables);
+                locks.add_table_lock(&lock_tables);
+            }
+            // The owner refuses a read-only schema before it changes any
+            // persisted lock: the session holds what it held.
+            Err(error) if error.identity == Some(tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.identity()) => {
+                locks.release_table_locks(&lock_tables);
+                locks.add_table_lock(&unlock_tables);
+            }
+            // Any other error may follow a partial run, so the provisional
+            // locks stay for the session's cleanup.
+            Err(_) => {}
+        }
     }
-    Ok(report)
+    result
 }
 
 /// Go `executor.UnlockTables`: none to unlock submits no job.
@@ -2085,7 +2169,7 @@ pub fn capture_ddl_job_for_test<R>(run: impl FnOnce() -> R) -> (R, Option<crate:
 /// Go `DoDDLJobWrapper` (3189a0ef128): the submitting session's week mode,
 /// for DDL replay consumers, which apply it before replaying the unchanged
 /// `job.Query`.
-fn add_default_week_format(spec: &mut tidb_ddl_jobsubmit::JobSpec, context: &dyn DdlSessionContext) {
+pub(crate) fn add_default_week_format(spec: &mut tidb_ddl_jobsubmit::JobSpec, context: &dyn DdlSessionContext) {
     let job = &mut spec.job;
     if job.session_vars.is_none() {
         job.session_vars = Some(tidb_model::GoShared::new(std::collections::BTreeMap::new()));
@@ -2108,6 +2192,8 @@ fn mark_check_schema_read_only(spec: &mut tidb_ddl_jobsubmit::JobSpec, context: 
         ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY
             | ActionType::ACTION_CREATE_SCHEMA
             | ActionType::ACTION_UPDATE_TI_FLASH_REPLICA_STATUS
+            // Restored metadata is published even in a read-only database.
+            | ActionType::ACTION_REFRESH_META
             | ActionType::ACTION_UNLOCK_TABLE
     ) && !context.has_explicit_replica_writer_admin();
     if job.check_schema_read_only {

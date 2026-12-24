@@ -642,6 +642,7 @@ where
                         resource_group,
                         in_restricted_sql: statement.auto_analyze,
                         runtime_stats: &statement.runtime_stats,
+                        kv_vars: statement.eval_context.kv_vars(),
                     };
                     match exec.analyze_index_ndv_push_down() {
                         Ok((null_count, sketch)) => {
@@ -779,7 +780,8 @@ where
     set_analyze_store_batch(&mut builder, store_batch_size).set_resource_group_name(resource_group);
     let request = builder
         .build_transport_request(cancellation)
-        .map_err(|e| error(format!("{e:?}")))?;
+        .map_err(|e| error(format!("{e:?}")))?
+        .with_variables(std::sync::Arc::clone(&statement.eval_context.kv_vars().0));
     tidb_failpoint::inject_call(
         "github.com/pingcap/tidb/pkg/executor/analyzeColumnsRequestBuilt",
         &mut request.metadata().clone(),

@@ -490,7 +490,7 @@ impl tikv_client::tikv::Client for RpcClient {
             );
         }
         if let Some(millis) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCSlowByInjestSleep") {
-            tokio::time::sleep(std::time::Duration::from_millis(millis.int().max(0) as u64)).await;
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(millis.int().max(0) as u64));
             return gen_region_error_resp(
                 req,
                 errorpb::Error { message: "Deadline is exceeded".to_owned(), ..errorpb::Error::default() },
@@ -498,7 +498,7 @@ impl tikv_client::tikv::Client for RpcClient {
         }
         if req.as_any().is::<coprocessor::Request>() {
             if let Some(millis) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCSlowCop") {
-                tokio::time::sleep(std::time::Duration::from_millis(millis.int().max(0) as u64)).await;
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(millis.int().max(0) as u64));
             }
         }
         // Go `select { case <-ctx.Done(): return nil, ctx.Err() }`: the

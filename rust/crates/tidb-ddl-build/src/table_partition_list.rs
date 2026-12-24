@@ -25,162 +25,86 @@ use tidb_datatype::FieldType;
 use tidb_table::partition_routing::PartitionKind;
 use tidb_terror::MysqlError;
 
-use tidb_table::partition_fold::fold_column_value;
+use tidb_table::partition_fold::check_and_convert_column_value;
 
-use tidb_hack::GoCaseCompare;
 
-/// Builds `LIST COLUMNS`' typed tuple key set.
+/// Builds `LIST COLUMNS`' typed tuple key set, beside the 1495 of a repeated
+/// value, which Go raises after its partition-level checks
+/// (`checkListPartitionValue`).
+///
+/// `definition_tail` runs after each definition's values, as Go's per-definition
+/// name check does.
 pub fn build_list_columns_values(
-    columns: &[tidb_ast::NamePath],
+    field_types: &[FieldType],
     definitions: &[PartitionDefinition],
-    names: &[String],
-    types: &[FieldType],
     ctx: &tidb_metabuild::Context,
     definition_tail: &mut dyn FnMut(usize) -> Result<(), MysqlError>,
-) -> Result<(Vec<String>, PartitionKind), MysqlError> {
-    if columns.is_empty() || definitions.is_empty() {
-        return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_ast::ast_errors::ERR_PARTITIONS_MUST_BE_DEFINED
-                .gen_with_stack_by_args(&["LIST".into()]),
-        ));
-    }
-    let mut dependency_names = Vec::with_capacity(columns.len());
-    let mut field_types = Vec::with_capacity(columns.len());
-    for path in columns {
-        let name = path.last().ok_or_else(|| {
-            tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_WRONG_TYPE_COLUMN_VALUE.gen_with_stack_by_args(&[]),
-            )
-        })?;
-        // Go `checkPartitionColumnsUnique`, from
-        // `checkPartitionDefinitionConstraints`.
-        if dependency_names
-                .iter()
-                .any(|candidate: &String| candidate.go_lower_eq(name))
-        {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_SAME_NAME_PARTITION_FIELD
-                    .gen_with_stack_by_args(&[(name.clone()).to_string().into()]),
-            ));
-        }
-        let offset = names
-            .iter()
-            .position(|candidate| candidate.go_lower_eq(name))
-            // Go `checkColumnsPartitionType` (`partition.go:787`) reports a
-            // column list's missing name as `ErrFieldNotFoundPart` (1488),
-            // not the 1054 the expression path raises.
-            .ok_or_else(|| {
-                tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_FIELD_NOT_FOUND_PART.gen_with_stack_by_args(&[]),
-                )
-            })?;
-        let field_type = types[offset].clone();
-        // Go `checkColumnsPartitionType` (`partition.go:642`).
-        if !list_columns_type_allowed(&field_type) {
-            return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_NOT_ALLOWED_TYPE_IN_PARTITION
-                    .gen_with_stack_by_args(&[(name.clone()).to_string().into()]),
-            ));
-        }
-        dependency_names.push(name.to_string());
-        field_types.push(field_type);
-    }
-
+) -> Result<(PartitionKind, Option<MysqlError>), MysqlError> {
     let mut values = Vec::new();
     let mut keys = HashMap::new();
     let mut default_partition = None;
+    let mut duplicate = None;
     for (ordinal, definition) in definitions.iter().enumerate() {
-        match &definition.clause {
-            PartitionDefinitionClause::Default => {
-                set_default_partition(&mut default_partition, ordinal)?;
-            }
-            PartitionDefinitionClause::In(items) => {
-                for item in items {
-                    if matches!(item, PartitionValue::Default) {
-                        set_default_partition(&mut default_partition, ordinal)?;
-                        continue;
+        definition
+            .clause
+            .validate(tidb_ast::PartitionType::LIST, field_types.len())
+            .map_err(|error| MysqlError::from_terror(&error.to_terror()))?;
+        let items = match &definition.clause {
+            PartitionDefinitionClause::In(items) => items.as_slice(),
+            _ => &[PartitionValue::Default],
+        };
+        for item in items {
+            let exprs: &[Expr] = match item {
+                PartitionValue::Expr(expr) => std::slice::from_ref(expr),
+                PartitionValue::Tuple(exprs) => exprs,
+                PartitionValue::Default => {
+                    if default_partition.replace(ordinal).is_some() {
+                        duplicate.get_or_insert_with(multiple_definition);
                     }
-                    let exprs: &[Expr] = match item {
-                        PartitionValue::Expr(expr) if field_types.len() == 1 => {
-                            std::slice::from_ref(expr)
-                        }
-                        PartitionValue::Tuple(exprs) if exprs.len() == field_types.len() => exprs,
-                        // Go's DDL validator owns tuple-shape errors and
-                        // reports ErrPartitionColumnList (1653), including
-                        // the scalar value supplied for a multi-column LIST
-                        // COLUMNS key.
-                        _ => {
-                            return Err(tidb_terror::MysqlError::from_terror(
-                                &tidb_ast::ast_errors::ERR_PARTITION_COLUMN_LIST
-                                    .gen_with_stack_by_args(&[]),
-                            ))
-                        }
-                    };
-                    let tuple = exprs
-                        .iter()
-                        .zip(&field_types)
-                        .map(|(expr, field_type)| fold_column_value(expr, field_type, ctx))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let key = tidb_codec::encode_key_in_timezone(
-                        &ctx.get_expr_ctx().get_eval_ctx().time_zone(),
-                        &tuple,
-                    )
-                    .map_err(|_| {
-                        tidb_terror::MysqlError::from_terror(
-                            &tidb_dbterror::ERR_WRONG_TYPE_COLUMN_VALUE
-                                .gen_with_stack_by_args(&[]),
-                        )
-                    })?;
-                    // Go `checkListPartitionValue`.
-                    if keys.insert(key, ordinal).is_some() {
-                        return Err(tidb_terror::MysqlError::from_terror(
-                            &tidb_dbterror::ERR_MULTIPLE_DEF_CONST_IN_LIST_PART
-                                .gen_with_stack_by_args(&[]),
-                        ));
-                    }
-                    values.push((tuple, ordinal));
+                    continue;
                 }
+                PartitionValue::MaxValue => {
+                    return Err(MysqlError::from_terror(
+                        &tidb_dbterror::ERR_WRONG_TYPE_COLUMN_VALUE.gen_with_stack_by_args(&[]),
+                    ))
+                }
+            };
+            let tuple = exprs
+                .iter()
+                .zip(field_types)
+                .map(|(expr, field_type)| check_and_convert_column_value(expr, field_type, ctx))
+                .collect::<Result<Vec<_>, _>>()?;
+            let key = tidb_codec::encode_key_in_timezone(
+                &ctx.get_expr_ctx().get_eval_ctx().time_zone(),
+                &tuple,
+            )
+            .map_err(|_| {
+                MysqlError::from_terror(
+                    &tidb_dbterror::ERR_WRONG_TYPE_COLUMN_VALUE.gen_with_stack_by_args(&[]),
+                )
+            })?;
+            if keys.insert(key, ordinal).is_some() {
+                duplicate.get_or_insert_with(multiple_definition);
             }
-            PartitionDefinitionClause::LessThan(_) => {
-                return Err(tidb_terror::MysqlError::from_terror(
-                    &tidb_ast::ast_errors::ERR_PARTITION_WRONG_VALUES
-                        .gen_with_stack_by_args(&["RANGE".into(), "LESS THAN".into()]),
-                ));
-            }
-            _ => {
-                return Err(tidb_terror::MysqlError::from_terror(
-                    &tidb_ast::ast_errors::ERR_PARTITIONS_MUST_BE_DEFINED
-                        .gen_with_stack_by_args(&["LIST".into()]),
-                ))
-            }
+            values.push((tuple, ordinal));
         }
         definition_tail(ordinal)?;
     }
     Ok((
-        dependency_names,
         PartitionKind::ListColumns {
             values,
             keys,
             default_partition,
-            field_types,
+            field_types: field_types.to_vec(),
         },
+        duplicate,
     ))
 }
 
-fn set_default_partition(
-    slot: &mut Option<usize>,
-    ordinal: usize,
-) -> Result<(), MysqlError> {
-    // A second DEFAULT is `ErrMultipleDefConstInListPart` from
-    // `formatListPartitionValue` (`ddl/partition.go:2010`), which
-    // `checkListPartitionValue` reaches.
-    if slot.replace(ordinal).is_some() {
-        return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_MULTIPLE_DEF_CONST_IN_LIST_PART
-                .gen_with_stack_by_args(&[]),
-        ));
-    }
-    Ok(())
+fn multiple_definition() -> MysqlError {
+    MysqlError::from_terror(
+        &tidb_dbterror::ERR_MULTIPLE_DEF_CONST_IN_LIST_PART.gen_with_stack_by_args(&[]),
+    )
 }
 
 /// Go `checkListColumnsTypeAndValuesMatch`'s type check: whether a LIST

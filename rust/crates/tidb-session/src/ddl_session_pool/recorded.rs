@@ -109,6 +109,7 @@ impl RecordedDdlSession {
                 region_store: None,
                 auto_ids: None,
                 start_mode: tidb_ddl::StartMode::Normal,
+            check_owner: Arc::new(|| Ok(())),
                 step_ctx: Default::default(),
                 // Go `jobContext.schemaVersionManager` over the session's
                 // store: a generated version lands in the store the

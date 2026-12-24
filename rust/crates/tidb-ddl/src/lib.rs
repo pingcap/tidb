@@ -57,6 +57,7 @@ pub use job_ctx::SchemaVersionManager;
 pub use job_submitter::LimitJobCh;
 pub mod job_txn;
 mod job_submitter;
+mod dead_table_lock;
 mod storage_class_interval_recalc;
 pub mod ddl_affinity;
 pub mod ddl_delete_range;

@@ -442,6 +442,12 @@ fn build_table_info_with_column_types(
                 })?);
             }
             TableOption::PreSplitRegions(value) => {
+                if temporary != tidb_model::TempTableType::NONE {
+                    return Err(DdlAdmissionError::from_terror(
+                        &tidb_dbterror::ERR_OPT_ON_TEMPORARY_TABLE
+                            .gen_with_stack_by_args(&["pre split regions".into()]),
+                    ));
+                }
                 pre_split_regions = Some(value.parse::<u64>().map_err(|_| {
                     DdlAdmissionError::plain("PRE_SPLIT_REGIONS needs an integer value")
                 })?);
@@ -749,7 +755,7 @@ fn build_table_info_with_column_types(
             let mut definitions = metadata.definitions.snapshot();
             crate::storage_class::rebuild_storage_class_for_partitions(
                 &table.engine_attribute,
-                &spec,
+                &spec.kind,
                 &metadata.expr,
                 &mut definitions,
                 context,
@@ -778,19 +784,6 @@ fn build_table_info_with_column_types(
                     .into();
             }
             table.partition = Some(GoShared::new(metadata.clone()));
-            // Go `buildTablePartitionInfo`.
-            if table
-                .indices
-                .iter_deref()
-                .any(|index| index.read().has_condition())
-            {
-                return Err(DdlAdmissionError::from_terror(
-                    &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX
-                        .gen_with_stack_by_args(&[
-                            "partial index is not supported on partitioned table".into(),
-                        ]),
-                ));
-            }
         }
     }
     // Go `validateTableAffinity`, right after `buildTablePartitionInfo`.
@@ -1721,22 +1714,6 @@ fn check_index_specs(tp: IndexType, parts: &[IndexPart]) -> Refusal<()> {
     }
 }
 
-/// Go `checkFullTextSupportedInStarter`.
-///
-/// # Errors
-/// A deployment that is not the starter one.
-pub fn check_full_text_supported_in_starter() -> Refusal<()> {
-    if !tidb_config_deploymode::is_starter() {
-        return Err(DdlAdmissionError::from_terror(
-            &tidb_dbterror::ERR_UNSUPPORTED_ADD_COLUMNAR_INDEX.fast_gen(
-                "FULLTEXT index is only supported in starter deployment mode",
-                &[],
-            ),
-        ));
-    }
-    Ok(())
-}
-
 /// Go `buildFullTextInfoWithCheck` (dcce6845eaa) for the generic,
 /// column-only projection: the hparser branch has no column-level parser
 /// grammar, so every column takes the index-level parser
@@ -1748,7 +1725,6 @@ fn build_full_text_info_with_check(
     table: &TableInfo,
 ) -> Refusal<tidb_model::index::FullTextIndexInfo> {
     use tidb_model::index::full_text_parser_type;
-    check_full_text_supported_in_starter()?;
     let refusal = |message: String| {
         Err(DdlAdmissionError::from_terror(
             &tidb_dbterror::ERR_UNSUPPORTED_ADD_COLUMNAR_INDEX.fast_gen_by_args(&[message.into()]),
@@ -4346,15 +4322,9 @@ mod full_text_tests {
 
     /// Go `TestBuildFullTextInfoLegacySharedParser` and
     /// `TestBuildFullTextInfoAllowsOverlappingIndexes` with the index-level
-    /// parser; starter mode is NextGen-only, as Go's `setupStarterFTSTest`
-    /// skips.
+    /// parser.
     #[test]
     fn test_build_full_text_info_shared_parser() {
-        if !tidb_config_kerneltype::is_next_gen() {
-            return;
-        }
-        let previous = tidb_config_deploymode::get();
-        tidb_config_deploymode::set(tidb_config_deploymode::Mode::Starter).unwrap();
         let mut table = TableInfo {
             name: tidb_ast::CiString::new("t"),
             ..Default::default()
@@ -4404,7 +4374,6 @@ mod full_text_tests {
         let mut desc = key_part("col1");
         desc.desc = true;
         assert!(refusal(&[desc], "").contains("fulltext index does not support DESC order"));
-        tidb_config_deploymode::set(previous).unwrap();
     }
 
     #[test]

@@ -312,3 +312,247 @@ fn mpp_full_outer_join_output_is_not_hash_partitioned() {
         "{plan:#?}"
     );
 }
+
+/// The table's TiFlash replica count, `None` without one.
+fn replica_count(tk: &TestKit, db: &str, table: &str) -> Option<u64> {
+    match tk.get_table_by_name(db, table) {
+        TableEntry::Kv(table) => table.tiflash_replica().map(|replica| replica.count),
+        _ => panic!("{table} is a stored table"),
+    }
+}
+
+fn set_columnar_store_type(kind: &str) {
+    tidb_config::config_tree::config::update_global(|conf| conf.cse.columnar_store_type = kind.to_owned());
+}
+
+const UNSUPPORTED_DDL_OPERATION: u16 = 8200;
+
+/// Go `TestColumnarStorageEnabledGate`.
+#[test]
+fn columnar_storage_enabled_gate() {
+    let mut tk = TestKit::new();
+    tk.must_exec("create table t_col(a int)");
+    tk.must_exec("create database db_col");
+    tk.must_exec("create table db_col.t1(a int)");
+    tk.must_exec("create table db_col.t2(a int)");
+    set_columnar_store_type("columnar");
+
+    // Default ON: SET TIFLASH REPLICA succeeds without an explicit SET GLOBAL.
+    tk.must_exec("alter table t_col set tiflash replica 1");
+    assert_eq!(replica_count(&tk, "test", "t_col"), Some(1));
+
+    // OFF + count>0: rejected, metadata unchanged, no job persisted.
+    tk.must_exec("set global tidb_columnar_storage_enabled = 'OFF'");
+    tk.must_get_err_code("alter table t_col set tiflash replica 2", UNSUPPORTED_DDL_OPERATION);
+    tk.must_contain_err_msg("alter table t_col set tiflash replica 2", "Columnar Storage is not enabled");
+    assert_eq!(replica_count(&tk, "test", "t_col"), Some(1));
+
+    tk.must_get_err_code("alter database db_col set tiflash replica 1", UNSUPPORTED_DDL_OPERATION);
+    tk.must_contain_err_msg("alter database db_col set tiflash replica 1", "Columnar Storage is not enabled");
+    assert_eq!(replica_count(&tk, "db_col", "t1"), None);
+    assert_eq!(replica_count(&tk, "db_col", "t2"), None);
+
+    // OFF + ALTER DATABASE is a no-op when every table already has the target replica count.
+    tk.must_exec("set global tidb_columnar_storage_enabled = 'ON'");
+    tk.must_exec("alter table db_col.t1 set tiflash replica 1");
+    tk.must_exec("alter table db_col.t2 set tiflash replica 1");
+    tk.must_exec("set global tidb_columnar_storage_enabled = 'OFF'");
+    tk.must_exec("alter database db_col set tiflash replica 1");
+    assert_eq!(replica_count(&tk, "db_col", "t1"), Some(1));
+    assert_eq!(replica_count(&tk, "db_col", "t2"), Some(1));
+    tk.must_get_err_code("alter database db_col set tiflash replica 2", UNSUPPORTED_DDL_OPERATION);
+
+    // OFF + count=0: cleanup is always allowed.
+    tk.must_exec("alter table t_col set tiflash replica 0");
+    assert_eq!(replica_count(&tk, "test", "t_col"), None);
+
+    // ON + count>0: succeeds.
+    tk.must_exec("set global tidb_columnar_storage_enabled = 'ON'");
+    tk.must_exec("alter table t_col set tiflash replica 1");
+    assert_eq!(replica_count(&tk, "test", "t_col"), Some(1));
+    tk.must_exec("alter table t_col set tiflash replica 0");
+
+    // both + OFF + count>0: rejected (replica availability depends on the columnar path).
+    set_columnar_store_type("both");
+    let _store_count = enable_failpoint("github.com/pingcap/tidb/pkg/infoschema/mockTiFlashStoreCount", "return(true)");
+    tk.must_exec("set global tidb_columnar_storage_enabled = 'OFF'");
+    tk.must_get_err_code("alter table t_col set tiflash replica 1", UNSUPPORTED_DDL_OPERATION);
+
+    // classic tiflash + OFF: gate is skipped, existing store-count check still applies.
+    set_columnar_store_type("tiflash");
+    tk.must_exec("alter table t_col set tiflash replica 1");
+    assert_eq!(replica_count(&tk, "test", "t_col"), Some(1));
+}
+
+/// Go `TestColumnarStorageEnabledGateFailClosed`.
+#[test]
+fn columnar_storage_enabled_gate_fail_closed() {
+    set_columnar_store_type("columnar");
+    let mut tk = TestKit::new();
+    tk.must_exec("create table t_fail(a int)");
+    let set_replica = "alter table t_fail set tiflash replica 1";
+
+    let check_fail =
+        enable_failpoint("github.com/pingcap/tidb/pkg/ddl/mockColumnarStorageEnabledCheckFail", "return(true)");
+    tk.must_get_err_code(set_replica, UNSUPPORTED_DDL_OPERATION);
+    tk.must_contain_err_msg(set_replica, "cannot be verified");
+    assert_eq!(replica_count(&tk, "test", "t_fail"), None);
+    drop(check_fail);
+
+    // Non-normalized cache values are not treated as enabled.
+    let value = "github.com/pingcap/tidb/pkg/ddl/mockColumnarStorageEnabledValue";
+    for raw in ["0", "off", "garbage", ""] {
+        let _value = enable_failpoint(value, &format!("return(\"{raw}\")"));
+        tk.must_get_err_code(set_replica, UNSUPPORTED_DDL_OPERATION);
+        tk.must_contain_err_msg(set_replica, "Columnar Storage is not enabled");
+    }
+    assert_eq!(replica_count(&tk, "test", "t_fail"), None);
+
+    // Rejected error includes the unexpected cached value for diagnosis.
+    let zero = enable_failpoint(value, "return(\"0\")");
+    tk.must_contain_err_msg(set_replica, "(tidb_columnar_storage_enabled=\"0\")");
+    drop(zero);
+
+    // "1" is an explicit opt-in, same as ON.
+    let one = enable_failpoint(value, "return(\"1\")");
+    tk.must_exec(set_replica);
+    assert_eq!(replica_count(&tk, "test", "t_fail"), Some(1));
+    drop(one);
+
+    // count=0 is not gated, so fail-closed does not block replica cleanup.
+    tk.must_exec("alter table t_fail set tiflash replica 0");
+}
+
+/// Turns `tidb_columnar_storage_enabled` off for a job of type `action` when
+/// it reaches the worker, after its submission found the switch on.
+fn switch_off_before_the_worker_runs(action: tidb_model::ActionType) -> tidb_failpoint::Guard {
+    tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |job| {
+        if job.downcast_ref::<tidb_model::Job>().expect("the step's job").type_ == action {
+            tidb_failpoint::enable(
+                "github.com/pingcap/tidb/pkg/ddl/mockColumnarStorageEnabledValue",
+                "return(\"OFF\")",
+            )
+            .unwrap();
+        }
+    })
+}
+
+/// Go `TestColumnarStorageEnabledGateJobSide`.
+#[test]
+fn columnar_storage_enabled_gate_job_side() {
+    set_columnar_store_type("columnar");
+    let mut tk = TestKit::new();
+    tk.must_exec("create table t_job(a int)");
+    let _off = switch_off_before_the_worker_runs(tidb_model::ActionType::ACTION_SET_TI_FLASH_REPLICA);
+    let error = tk.must_get_err_code("alter table t_job set tiflash replica 1", UNSUPPORTED_DDL_OPERATION);
+    assert!(error.message.contains("Columnar Storage is not enabled"), "{}", error.message);
+    assert_eq!(replica_count(&tk, "test", "t_job"), None);
+}
+
+/// Go `TestColumnarStorageEnabledGateSkipBypass`.
+#[test]
+fn columnar_storage_enabled_gate_skip_bypass() {
+    set_columnar_store_type("columnar");
+    let mut tk = TestKit::new();
+    tk.must_exec("create table t_skip_gate(a int)");
+    let _skip = enable_failpoint(
+        "github.com/pingcap/tidb/pkg/ddl/forceSetTiFlashReplicaSkipColumnarStorageGate",
+        "return(true)",
+    );
+    let _off = switch_off_before_the_worker_runs(tidb_model::ActionType::ACTION_SET_TI_FLASH_REPLICA);
+    tk.must_exec("alter table t_skip_gate set tiflash replica 1");
+    assert_eq!(replica_count(&tk, "test", "t_skip_gate"), Some(1));
+}
+
+/// Go `TestColumnarStorageEnabledGateCreateTableLike`.
+#[test]
+fn columnar_storage_enabled_gate_create_table_like() {
+    let mut tk = TestKit::new();
+    tk.must_exec("create table t_src(a int)");
+    tk.must_exec("create table t_plain(a int)");
+    set_columnar_store_type("columnar");
+    tk.must_exec("alter table t_src set tiflash replica 1");
+
+    tk.must_exec("set global tidb_columnar_storage_enabled = 'OFF'");
+    tk.must_get_err_code("create table t_like like t_src", UNSUPPORTED_DDL_OPERATION);
+    tk.must_contain_err_msg("create table t_like like t_src", "Columnar Storage is not enabled");
+    tk.must_query("show tables like 't_like'").check([] as [&str; 0]);
+    assert_eq!(replica_count(&tk, "test", "t_src"), Some(1));
+
+    // LIKE of a table without replica is not gated.
+    tk.must_exec("create table t_plain_like like t_plain");
+    assert_eq!(replica_count(&tk, "test", "t_plain_like"), None);
+
+    tk.must_exec("set global tidb_columnar_storage_enabled = 'ON'");
+    tk.must_exec("create table t_like like t_src");
+    let replica = kv_table(&tk, "t_like").tiflash_replica().unwrap();
+    assert_eq!((replica.count, replica.available), (1, false));
+
+    // classic tiflash + OFF: gate is skipped, LIKE still copies replica metadata.
+    set_columnar_store_type("tiflash");
+    let _store_count = enable_failpoint("github.com/pingcap/tidb/pkg/infoschema/mockTiFlashStoreCount", "return(true)");
+    tk.must_exec("set global tidb_columnar_storage_enabled = 'OFF'");
+    tk.must_exec("create table t_like_classic like t_src");
+    assert_eq!(replica_count(&tk, "test", "t_like_classic"), Some(1));
+}
+
+/// Go `TestColumnarStorageEnabledGateCreateTableLikeJobSide`.
+#[test]
+fn columnar_storage_enabled_gate_create_table_like_job_side() {
+    set_columnar_store_type("columnar");
+    let mut tk = TestKit::new();
+    tk.must_exec("create table t_src(a int)");
+    tk.must_exec("alter table t_src set tiflash replica 1");
+    let _off = switch_off_before_the_worker_runs(tidb_model::ActionType::ACTION_CREATE_TABLE);
+    let error = tk.must_get_err_code("create table t_like_job like t_src", UNSUPPORTED_DDL_OPERATION);
+    assert!(error.message.contains("Columnar Storage is not enabled"), "{}", error.message);
+    tk.must_query("show tables like 't_like_job'").check([] as [&str; 0]);
+}
+
+/// Go `TestColumnarStorageEnabledGateColumnarIndex`.
+#[test]
+fn columnar_storage_enabled_gate_columnar_index() {
+    const REFUSED: &str = "Unsupported add columnar index: Columnar Storage is not enabled";
+    set_columnar_store_type("columnar");
+    let mut tk = TestKit::new();
+    let create = "create table t_idx(a int, b int, columnar index idx(b) using inverted)";
+    let add = "alter table t_add add columnar index idx(a) using inverted";
+
+    tk.must_exec("set global tidb_columnar_storage_enabled = 'OFF'");
+    tk.must_get_err_code(create, UNSUPPORTED_DDL_OPERATION);
+    tk.must_contain_err_msg(create, REFUSED);
+    tk.must_query("show tables like 't_idx'").check([] as [&str; 0]);
+
+    tk.must_exec("set global tidb_columnar_storage_enabled = 'ON'");
+    tk.must_exec("create table t_add(a int, b int)");
+    tk.must_exec("alter table t_add set tiflash replica 1");
+    tk.must_exec("set global tidb_columnar_storage_enabled = 'OFF'");
+    tk.must_get_err_code(add, UNSUPPORTED_DDL_OPERATION);
+    tk.must_contain_err_msg(add, REFUSED);
+    assert_eq!(kv_table(&tk, "t_add").meta().read().indices.len(), 0);
+
+    tk.must_exec("set global tidb_columnar_storage_enabled = 'ON'");
+    tk.must_exec(create);
+    assert_eq!(replica_count(&tk, "test", "t_idx"), Some(1));
+    assert_eq!(kv_table(&tk, "t_idx").meta().read().indices.len(), 1);
+}
+
+/// Go `TestColumnarStorageEnabledGateColumnarIndexJobSide`.
+#[test]
+fn columnar_storage_enabled_gate_columnar_index_job_side() {
+    set_columnar_store_type("columnar");
+    let mut tk = TestKit::new();
+    tk.must_exec("create table t_add_job(a int, b vector(3))");
+    tk.must_exec("alter table t_add_job set tiflash replica 1");
+    let _off = switch_off_before_the_worker_runs(tidb_model::ActionType::ACTION_ADD_COLUMNAR_INDEX);
+    let error = tk.must_get_err_code(
+        "alter table t_add_job add vector index idx((vec_cosine_distance(b))) using hnsw",
+        UNSUPPORTED_DDL_OPERATION,
+    );
+    assert!(
+        error.message.contains("Unsupported add columnar index: Columnar Storage is not enabled"),
+        "{}",
+        error.message
+    );
+    assert_eq!(kv_table(&tk, "t_add_job").meta().read().indices.len(), 0);
+}

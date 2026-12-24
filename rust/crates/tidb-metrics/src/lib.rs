@@ -23,6 +23,7 @@ use tidb_jemalloc as _;
 pub mod bindinfo;
 pub mod client_go_metrics;
 pub mod ddl;
+pub mod ddl_ingest_collector;
 pub mod distsql;
 #[doc(hidden)]
 pub use prometheus::{Counter, Histogram};

@@ -1895,13 +1895,22 @@ fn ddl_session_sql<C: tidb_ddl_session::SessionContext + ?Sized>(
     sql: &str,
     args: &[tidb_sqlescape::SqlArg<'_>],
 ) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_terror::MysqlError> {
-    let context = tidb_sqlexec::BackgroundContext;
+    ddl_session_sql_ctx(&tidb_gocontext::Context::background(), session, sql, args)
+}
+
+/// [`ddl_session_sql`] under a context whose end interrupts the statement.
+fn ddl_session_sql_ctx<C: tidb_ddl_session::SessionContext + ?Sized>(
+    context: &tidb_gocontext::Context,
+    session: &C,
+    sql: &str,
+    args: &[tidb_sqlescape::SqlArg<'_>],
+) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_terror::MysqlError> {
     let record_set = session
-        .execute_internal(&context, tidb_ddl_session::INTERNAL_TXN_DDL, sql, args)
-        .map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))?;
+        .execute_internal(context, tidb_ddl_session::INTERNAL_TXN_DDL, sql, args)
+        .map_err(|error| crate::worker::executor_mview::cause_mysql_error(error.as_ref()))?;
     match record_set {
-        Some(mut record_set) => tidb_sqlexec::drain_record_set(&context, record_set.as_mut(), 8)
-            .map_err(|error| tidb_terror::MysqlError::unknown(error.to_string())),
+        Some(mut record_set) => tidb_sqlexec::drain_record_set(context, record_set.as_mut(), 8)
+            .map_err(|error| crate::worker::executor_mview::cause_mysql_error(error.as_ref())),
         None => Ok(Vec::new()),
     }
 }
@@ -2227,6 +2236,7 @@ pub fn definition_time_zone_value(zone: &tidb_model::TimeZoneLocation) -> String
 /// The session could not be set up, the build failed, or its read TS is
 /// unknown.
 pub fn build_create_materialized_view_data(
+    ctx: &tidb_gocontext::Context,
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     build: &MViewBuild,
 ) -> Result<u64, tidb_terror::MysqlError> {
@@ -2276,7 +2286,8 @@ pub fn build_create_materialized_view_data(
                 ],
             );
             let build_sql = if store_name == "TiKV" {
-                let options = ddl_session_sql(
+                let options = ddl_session_sql_ctx(
+                ctx,
                     &*session,
                     "SELECT @@SESSION.tidb_mview_maintain_import_threads, @@SESSION.tidb_mview_maintain_import_disk_quota",
                     &[],
@@ -2293,9 +2304,11 @@ pub fn build_create_materialized_view_data(
             } else {
                 build_create_materialized_view_insert_sql(&build.schema_name, &build.mview)?
             };
-            ddl_session_sql(&*session, &build_sql, &[])?;
+            check_materialized_view_column_names(&build.mview)?;
+            ddl_session_sql_ctx(ctx, &*session, &build_sql, &[])?;
             // Go `getCreateMaterializedViewBuildReadTS`.
-            let rows = ddl_session_sql(
+            let rows = ddl_session_sql_ctx(
+                ctx,
                 &*session,
                 "SELECT COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(@@tidb_last_query_info, '$.start_ts')) AS UNSIGNED), CAST(0 AS UNSIGNED))",
                 &[],
@@ -2320,6 +2333,27 @@ pub fn build_create_materialized_view_data(
     })();
     pool.put(session);
     result
+}
+
+/// What planning the build's INSERT refuses in the view's column names, which
+/// no CREATE TABLE checked: Go `buildResultSetNode`'s names, equal as written
+/// (the hidden commit-timestamp column among them), then `table.CheckOnce`'s,
+/// equal in lower case.
+fn check_materialized_view_column_names(mview: &TableInfo) -> Result<(), tidb_terror::MysqlError> {
+    let names: Vec<_> = mview.columns.iter_deref().map(|column| column.read().name.clone()).collect();
+    let mut written = std::collections::HashSet::from([tidb_model::column::EXTRA_COMMIT_TS_NAME]);
+    if let Some(name) = names.iter().find(|name| !written.insert(name.original())) {
+        return Err(tidb_terror::MysqlError::from_terror(
+            &tidb_plannererrors::ERR_DUP_FIELD_NAME.gen_with_stack_by_args(&[name.original().to_owned().into()]),
+        ));
+    }
+    let mut lower = std::collections::HashSet::new();
+    if let Some(name) = names.iter().find(|name| !lower.insert(name.lowercase())) {
+        return Err(tidb_terror::MysqlError::from_terror(
+            &tidb_table::table_errors::ERR_DUPLICATE_COLUMN.gen_with_stack_by_args(&[name.original().to_owned().into()]),
+        ));
+    }
+    Ok(())
 }
 
 fn datum_as_text(datum: &tidb_datatype::Datum) -> String {
@@ -2966,6 +3000,20 @@ pub(super) fn on_create_materialized_view(
             let read_ts = match outcome.map(|outcome| &outcome.result) {
                 None => build_read_ts,
                 Some(super::add_index::ReorgResult::Built(read_ts)) => *read_ts,
+                // Go: the step of a paused job ends as it is, and the job's
+                // next one builds again; a cancelled job rolls back without
+                // an error of its own.
+                Some(super::add_index::ReorgResult::Failed { identity: Some(identity), .. })
+                    if *identity == tidb_dbterror::ERR_PAUSED_DDL_JOB.identity() =>
+                {
+                    return Ok(super::add_index::action_step(job_only_write(active.job.id, Vec::new())));
+                }
+                Some(super::add_index::ReorgResult::Failed { identity: Some(identity), .. })
+                    if *identity == tidb_dbterror::ERR_CANCELLED_DDL_JOB.identity() =>
+                {
+                    active.job.state = JobState::ROLLINGBACK;
+                    return Ok(super::add_index::action_step(job_only_write(active.job.id, Vec::new())));
+                }
                 Some(super::add_index::ReorgResult::Failed { code, message, identity, .. }) => {
                     active.job.state = JobState::ROLLINGBACK;
                     return Err(DdlPlanError::from_mysql_error(
