@@ -6388,6 +6388,7 @@ func (b *PlanBuilder) buildExplain(ctx context.Context, explain *ast.ExplainStmt
 		defer sctx.GetSessionVars().ResetRelevantOptVarsAndFixes(false)
 	}
 	if explain.Stmt != nil && !explain.Explore {
+		origVisitInfo := b.visitInfo
 		nodeW := resolve.NewNodeWWithCtx(explain.Stmt, b.resolveCtx)
 		switch {
 		case b.hasUnboundParams:
@@ -6402,6 +6403,7 @@ func (b *PlanBuilder) buildExplain(ctx context.Context, explain *ast.ExplainStmt
 		}
 		if err != nil {
 			if !explain.Analyze && !stmtCtx.InExplainAnalyzeStmt && terror.ErrorEqual(err, plannererrors.ErrViewNoExplain) {
+				b.visitInfo = origVisitInfo
 				if privErr := b.checkExplainViewSelectPrivilege(ctx, explain.Stmt); privErr != nil {
 					return nil, privErr
 				}
@@ -6426,8 +6428,9 @@ func (b *PlanBuilder) buildExplain(ctx context.Context, explain *ast.ExplainStmt
 }
 
 type explainTopLevelViewCollector struct {
-	tables   []*ast.TableName
-	cteStack []map[string]struct{}
+	tables     []*ast.TableName
+	cteStack   []map[string]struct{}
+	skipTables map[*ast.TableName]struct{}
 }
 
 func (c *explainTopLevelViewCollector) isCTE(tn *ast.TableName) bool {
@@ -6471,6 +6474,15 @@ func (c *explainTopLevelViewCollector) Enter(n ast.Node) (ast.Node, bool) {
 		c.cteStack = append(c.cteStack, make(map[string]struct{}))
 	}
 	switch x := n.(type) {
+	case *ast.SelectStmt:
+		if x.LockInfo != nil {
+			if c.skipTables == nil {
+				c.skipTables = make(map[*ast.TableName]struct{}, len(x.LockInfo.Tables))
+			}
+			for _, t := range x.LockInfo.Tables {
+				c.skipTables[t] = struct{}{}
+			}
+		}
 	case *ast.CommonTableExpression:
 		if x.IsRecursive {
 			c.addCTE(x.Name.L)
@@ -6479,10 +6491,24 @@ func (c *explainTopLevelViewCollector) Enter(n ast.Node) (ast.Node, bool) {
 		if x.Select != nil {
 			x.Select.Accept(c)
 		}
+		for _, list := range x.Lists {
+			for _, expr := range list {
+				expr.Accept(c)
+			}
+		}
+		for _, assign := range x.OnDuplicate {
+			assign.Accept(c)
+		}
+		for _, field := range x.Returning {
+			field.Accept(c)
+		}
 		return n, true
 	case *ast.DeleteTableList:
 		return n, true
 	case *ast.TableName:
+		if _, skip := c.skipTables[x]; skip {
+			return n, true
+		}
 		if !c.isCTE(x) {
 			c.tables = append(c.tables, x)
 		}
