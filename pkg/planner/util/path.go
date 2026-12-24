@@ -478,7 +478,7 @@ func isColEqExpr(expr expression.Expression, col *expression.Column, checkFn fun
 }
 
 // OnlyPointRange checks whether every range is a point on the complete key.
-// Common-handle paths need tblInfo because their Index may be a columnar index.
+// Only common-handle paths require tblInfo.
 func (path *AccessPath) OnlyPointRange(tc types.Context, tblInfo *model.TableInfo) bool {
 	if path.IsIntHandlePath {
 		for _, ran := range path.Ranges {
@@ -490,6 +490,8 @@ func (path *AccessPath) OnlyPointRange(tc types.Context, tblInfo *model.TableInf
 	}
 	index := path.Index
 	if path.IsCommonHandlePath {
+		// path.Index may be the primary index or a columnar index (e.g., FTS or vector).
+		// In either case, the ranges are built from the primary index.
 		index = tblInfo.GetPrimaryKey()
 	}
 	for _, ran := range path.Ranges {
