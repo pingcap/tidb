@@ -1993,14 +1993,22 @@ func (b *PlanBuilder) buildDistinct(child base.LogicalPlan, length int) (*logica
 	if b.buildingCTE {
 		b.outerCTEs[len(b.outerCTEs)-1].containRecursiveForbiddenOperator = true
 	}
+<<<<<<< HEAD
 	plan4Agg := logicalop.LogicalAggregation{
 		AggFuncs:     make([]*aggregation.AggFuncDesc, 0, child.Schema().Len()),
 		GroupByItems: expression.Column2Exprs(child.Schema().Clone().Columns[:length]),
 	}.Init(b.ctx, child.QueryBlockOffset())
+=======
+	plan4Agg, err := logicalop.BuildDistinctForSchema(child, output, names, keys)
+	if err != nil {
+		return nil, err
+	}
+>>>>>>> 94809c2662e (planner: preserve outer row multiplicity when rewriting semi joins (#74928))
 	if hintinfo := b.TableHints(); hintinfo != nil {
 		plan4Agg.PreferAggType = hintinfo.PreferAggType
 		plan4Agg.PreferAggToCop = hintinfo.PreferAggToCop
 	}
+<<<<<<< HEAD
 	for _, col := range child.Schema().Columns {
 		aggDesc, err := aggregation.NewAggFuncDesc(b.ctx.GetExprCtx(), ast.AggFuncFirstRow, []expression.Expression{col}, false)
 		if err != nil {
@@ -2016,6 +2024,8 @@ func (b *PlanBuilder) buildDistinct(child base.LogicalPlan, length int) (*logica
 	for i, col := range plan4Agg.Schema().Columns {
 		col.RetType = plan4Agg.AggFuncs[i].RetTp
 	}
+=======
+>>>>>>> 94809c2662e (planner: preserve outer row multiplicity when rewriting semi joins (#74928))
 	return plan4Agg, nil
 }
 
