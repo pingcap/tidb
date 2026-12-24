@@ -1590,7 +1590,7 @@ impl Session {
             .map(|(_, catalog)| catalog);
         let read = provider(ts, self.current_resource_group(), schema)?;
         self.statement_snapshot = Some((ts, read));
-        match self.execute_parsed_statement_inner("", statement, None, None, None) {
+        match self.execute_parsed_statement_inner("", statement, None, None, None, None) {
             Ok(PendingExecution::Query(mut query)) => {
                 query.transaction_end = QueryTransactionEnd::SnapshotRead;
                 Ok(PendingExecution::Query(query))
@@ -1613,7 +1613,7 @@ impl Session {
         is_staleness: bool,
     ) -> Result<PendingExecution, DriverError> {
         self.open_stale_transaction(ts, is_staleness)?;
-        match self.execute_parsed_statement_inner("", stripped, None, None, None) {
+        match self.execute_parsed_statement_inner("", stripped, None, None, None, None) {
             Ok(PendingExecution::Query(mut query)) => {
                 query.transaction_end = if self.is_autocommit() || self.vars.snapshot_ts() != 0 {
                     QueryTransactionEnd::StaleRead
@@ -1906,7 +1906,7 @@ impl Session {
         // The pessimistic lock step and its retry are the store session's
         // statement loop (Go `handlePessimisticDML`, `StatementLifecycle`).
         let execution =
-            self.execute_parsed_statement_inner(sql, stmt, prepared, select_plan, dml_plan);
+            self.execute_parsed_statement_inner(sql, stmt, Some(&scan.table_names), prepared, select_plan, dml_plan);
         let execution = execution?;
         // Go runs a statement without a result set through
         // `handleNoDelayExecutor`, whose `TryNewCacheChunk` draws from the
@@ -2319,10 +2319,12 @@ impl Session {
     /// Go `Compiler.Compile`, `runStmt` and `ExecStmt.buildExecutor` for the
     /// statement: their `assertTxnManagerInCompile`, `...InRunStmt` and
     /// `...AfterBuildExecutor` checks around the planning and execution below.
+    /// `table_names` is what the statement's preprocessing found, when it ran.
     fn execute_parsed_statement_inner(
         &mut self,
         sql: &str,
         stmt: Stmt,
+        table_names: Option<&[(String, String)]>,
         prepared: Option<&[tidb_executor::table_privilege::TablePrivilegeRequest]>,
         select_plan: Option<RetainedSelectPlan<'_>>,
         dml_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
@@ -2340,7 +2342,7 @@ impl Session {
             self.record_assert("assertTxnManagerInRunStmt");
             check_run_stmt = true;
         });
-        let execution = self.plan_and_execute_parsed_statement(sql, stmt, prepared, select_plan, dml_plan);
+        let execution = self.plan_and_execute_parsed_statement(sql, stmt, table_names, prepared, select_plan, dml_plan);
         if execution.is_ok() && (check_compile || check_run_stmt) {
             self.assert_txn_manager_info_schema(None);
         }
@@ -2503,6 +2505,7 @@ impl Session {
         &mut self,
         sql: &str,
         mut stmt: Stmt,
+        table_names: Option<&[(String, String)]>,
         prepared: Option<&[tidb_executor::table_privilege::TablePrivilegeRequest]>,
         mut select_plan: Option<RetainedSelectPlan<'_>>,
         dml_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
@@ -2642,13 +2645,13 @@ impl Session {
             if let (Some(requests), true) = (prepared, dml_plan.is_some()) {
                 self.check_table_privilege_requests(requests)?;
             }
-            self.require_statement_table_privileges(&stmt)?;
+            self.require_statement_table_privileges(&stmt, table_names)?;
         } else if privileges_checked {
             // `compile_stmt` already ran Go's `CheckPrivilege` for it.
         } else if let Some(requests) = prepared {
             self.check_table_privilege_requests(requests)?;
         } else {
-            self.require_statement_table_privileges(&stmt)?;
+            self.require_statement_table_privileges(&stmt, table_names)?;
         }
         // Go `Compiler.Compile` and then `ExecStmt.Exec` for an INSERT /
         // UPDATE / DELETE that brought no cached plan: the compiled statement
