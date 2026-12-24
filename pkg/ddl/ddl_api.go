@@ -7645,6 +7645,9 @@ func (d *ddl) dropIndex(ctx sessionctx.Context, ti ast.Ident, indexName model.CI
 	if t.Meta().TableCacheStatusType != model.TableCacheStatusDisable {
 		return errors.Trace(dbterror.ErrOptOnCacheTable.GenWithStackByArgs("Drop Index"))
 	}
+	if handled, err := d.maybeRunGTOC9047Recovery(ctx, schema, t.Meta(), indexName, ifExists, isHypo); handled {
+		return errors.Trace(err)
+	}
 
 	if isHypo {
 		return d.dropHypoIndexFromCtx(ctx, ti.Schema, ti.Name, indexName, ifExists)
