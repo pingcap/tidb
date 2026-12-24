@@ -439,6 +439,17 @@ func TestFindAllUserEffectiveRoles(t *testing.T) {
 		require.False(t, p3.HasExplicitlyGrantedDynamicPrivilege(nil, "u_host", "127.0.0.1", "BACKUP_ADMIN", false))
 
 		tk.MustExec(`DROP USER 'u_host'@'%'`)
+
+		tk.MustExec("CREATE USER 'u_fold'@'localhost', 'u_fold'@'localho\u017ft'")
+		tk.MustExec("GRANT ROLE_ADMIN ON *.* TO 'u_fold'@'localhost'")
+		tk.MustExec("GRANT BACKUP_ADMIN ON *.* TO 'u_fold'@'localho\u017ft'")
+		p4 := privileges.NewMySQLPrivilege()
+		require.NoError(t, p4.LoadAll(se.GetSQLExecutor()))
+		require.False(t, p4.HasExplicitlyGrantedDynamicPrivilege(nil, "u_fold", "localhost", "BACKUP_ADMIN", false))
+		require.True(t, p4.HasExplicitlyGrantedDynamicPrivilege(nil, "u_fold", "LOCALHOST", "ROLE_ADMIN", false))
+		require.True(t, p4.HasExplicitlyGrantedDynamicPrivilege(nil, "u_fold", "localho\u017ft", "BACKUP_ADMIN", false))
+		require.False(t, p4.HasExplicitlyGrantedDynamicPrivilege(nil, "u_fold", "localho\u017ft", "ROLE_ADMIN", false))
+		tk.MustExec("DROP USER 'u_fold'@'localhost', 'u_fold'@'localho\u017ft'")
 	})
 }
 
