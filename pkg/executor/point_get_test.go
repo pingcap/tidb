@@ -23,6 +23,7 @@ import (
 
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
@@ -94,6 +95,139 @@ func TestReturnValues(t *testing.T) {
 	_, ok = txnCtx.GetKeyInPessimisticLockCache(rowKey)
 	require.True(t, ok)
 	tk.MustExec("rollback")
+}
+
+func TestPointGetLockCacheForNonExistingKeys(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk1 := testkit.NewTestKit(t, store)
+	tk2 := testkit.NewTestKit(t, store)
+	tk1.MustExec("use test")
+	tk2.MustExec("use test")
+
+	encodeUK := func(tk *testkit.TestKit, tblName string, idxID, val int64) []byte {
+		t.Helper()
+		tbl := external.GetTableByName(t, tk, "test", tblName)
+		encoded, err := codec.EncodeKey(tk.Session().GetSessionVars().StmtCtx.TimeZone(), nil, types.NewIntDatum(val))
+		require.NoError(t, err)
+		return tablecodec.EncodeIndexSeekKey(tbl.Meta().ID, idxID, encoded)
+	}
+
+	assertExplainContains := func(tk *testkit.TestKit, sql, expected string) {
+		t.Helper()
+		rows := tk.MustQuery("explain " + sql).Rows()
+		var buf strings.Builder
+		for _, row := range rows {
+			fmt.Fprintf(&buf, "%v\n", row)
+		}
+		require.Contains(t, buf.String(), expected, buf.String())
+	}
+
+	t.Run("RCPrimaryKeyMiss", func(t *testing.T) {
+		tk1.MustExec("drop table if exists t_rc_pk")
+		tk1.MustExec("create table t_rc_pk (id int primary key, v int)")
+		tbl := external.GetTableByName(t, tk1, "test", "t_rc_pk")
+		rowKey := tablecodec.EncodeRowKeyWithHandle(tbl.Meta().ID, kv.IntHandle(1))
+
+		tk1.MustExec("set session transaction_isolation = 'READ-COMMITTED'")
+		tk2.MustExec("set session transaction_isolation = 'READ-COMMITTED'")
+
+		tk1.MustExec("begin pessimistic")
+		assertExplainContains(tk1, "select * from t_rc_pk where id = 1 for update", "Point_Get")
+		tk1.MustQuery("select * from t_rc_pk where id = 1 for update").Check(testkit.Rows())
+		_, ok := tk1.Session().GetSessionVars().TxnCtx.GetKeyInPessimisticLockCache(rowKey)
+		require.False(t, ok, "unlocked RC PointGet miss must not be cached")
+
+		tk2.MustExec("begin pessimistic")
+		tk2.MustExec("insert into t_rc_pk values (1, 10)")
+		tk2.MustExec("commit")
+
+		tk1.MustQuery("select * from t_rc_pk where id in (1, 2)").Check(testkit.Rows("1 10"))
+		assertExplainContains(tk1, "update t_rc_pk set v = v + 1 where id in (1, 2)", "Batch_Point_Get")
+		tk1.MustExec("update t_rc_pk set v = v + 1 where id in (1, 2)")
+		require.Equal(t, uint64(1), tk1.Session().AffectedRows())
+		tk1.MustQuery("select * from t_rc_pk").Check(testkit.Rows("1 11"))
+		tk1.MustExec("commit")
+	})
+
+	t.Run("RCUniqueKeyMiss", func(t *testing.T) {
+		tk1.MustExec("drop table if exists t_rc_uk")
+		tk1.MustExec("create table t_rc_uk (id int primary key, u int unique, v int)")
+		tbl := external.GetTableByName(t, tk1, "test", "t_rc_uk")
+		ukID := tbl.Meta().Indices[0].ID
+		idxKey := encodeUK(tk1, "t_rc_uk", ukID, 100)
+
+		tk1.MustExec("set session transaction_isolation = 'READ-COMMITTED'")
+		tk2.MustExec("set session transaction_isolation = 'READ-COMMITTED'")
+
+		tk1.MustExec("begin pessimistic")
+		assertExplainContains(tk1, "select * from t_rc_uk where u = 100 for update", "Point_Get")
+		tk1.MustQuery("select * from t_rc_uk where u = 100 for update").Check(testkit.Rows())
+		_, ok := tk1.Session().GetSessionVars().TxnCtx.GetKeyInPessimisticLockCache(idxKey)
+		require.False(t, ok, "unlocked RC unique index PointGet miss must not be cached")
+
+		tk2.MustExec("begin pessimistic")
+		tk2.MustExec("insert into t_rc_uk values (1, 100, 10)")
+		tk2.MustExec("commit")
+
+		assertExplainContains(tk1, "update t_rc_uk set v = v + 1 where u in (100, 200)", "Batch_Point_Get")
+		tk1.MustExec("update t_rc_uk set v = v + 1 where u in (100, 200)")
+		require.Equal(t, uint64(1), tk1.Session().AffectedRows())
+		tk1.MustQuery("select * from t_rc_uk").Check(testkit.Rows("1 100 11"))
+		tk1.MustExec("commit")
+	})
+
+	t.Run("RCExistingKeyStillCached", func(t *testing.T) {
+		tk1.MustExec("drop table if exists t_rc_exist")
+		tk1.MustExec("create table t_rc_exist (id int primary key, u int unique, v int)")
+		tk1.MustExec("insert into t_rc_exist values (1, 100, 10)")
+		tbl := external.GetTableByName(t, tk1, "test", "t_rc_exist")
+		ukID := tbl.Meta().Indices[0].ID
+		idxKey := encodeUK(tk1, "t_rc_exist", ukID, 100)
+		rowKey := tablecodec.EncodeRowKeyWithHandle(tbl.Meta().ID, kv.IntHandle(1))
+
+		tk1.MustExec("set session transaction_isolation = 'READ-COMMITTED'")
+		tk1.MustExec("begin pessimistic")
+		tk1.MustQuery("select * from t_rc_exist where u = 100 for update").Check(testkit.Rows("1 100 10"))
+		txnCtx := tk1.Session().GetSessionVars().TxnCtx
+		cachedIdxVal, ok := txnCtx.GetKeyInPessimisticLockCache(idxKey)
+		require.True(t, ok)
+		require.NotEmpty(t, cachedIdxVal)
+		cachedRowVal, ok := txnCtx.GetKeyInPessimisticLockCache(rowKey)
+		require.True(t, ok)
+		require.NotEmpty(t, cachedRowVal)
+
+		// Repeating FOR UPDATE on the already-locked key must not clobber cached values.
+		tk1.MustQuery("select * from t_rc_exist where u = 100 for update").Check(testkit.Rows("1 100 10"))
+		cachedIdxVal2, ok := txnCtx.GetKeyInPessimisticLockCache(idxKey)
+		require.True(t, ok)
+		require.Equal(t, cachedIdxVal, cachedIdxVal2)
+		cachedRowVal2, ok := txnCtx.GetKeyInPessimisticLockCache(rowKey)
+		require.True(t, ok)
+		require.Equal(t, cachedRowVal, cachedRowVal2)
+		tk1.MustExec("rollback")
+	})
+
+	t.Run("RRMissStillCachedControl", func(t *testing.T) {
+		tk1.MustExec("drop table if exists t_rr_miss")
+		tk1.MustExec("create table t_rr_miss (id int primary key, u int unique, v int)")
+		tbl := external.GetTableByName(t, tk1, "test", "t_rr_miss")
+		ukID := tbl.Meta().Indices[0].ID
+		rowKey := tablecodec.EncodeRowKeyWithHandle(tbl.Meta().ID, kv.IntHandle(999))
+		idxKey := encodeUK(tk1, "t_rr_miss", ukID, 999)
+
+		tk1.MustExec("set session transaction_isolation = 'REPEATABLE-READ'")
+		tk1.MustExec("begin pessimistic")
+		tk1.MustQuery("select * from t_rr_miss where id = 999 for update").Check(testkit.Rows())
+		tk1.MustQuery("select * from t_rr_miss where u = 999 for update").Check(testkit.Rows())
+		txnCtx := tk1.Session().GetSessionVars().TxnCtx
+		val, ok := txnCtx.GetKeyInPessimisticLockCache(rowKey)
+		require.True(t, ok, "RR locks non-existing PK and caches nil")
+		require.Empty(t, val)
+		val, ok = txnCtx.GetKeyInPessimisticLockCache(idxKey)
+		require.True(t, ok, "RR locks non-existing UK and caches nil")
+		require.Empty(t, val)
+		tk1.MustExec("rollback")
+	})
 }
 
 func mustExecDDL(tk *testkit.TestKit, t *testing.T, sql string, dom *domain.Domain) {
