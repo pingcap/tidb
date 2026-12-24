@@ -21,7 +21,9 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/ngaut/pools"
 	"github.com/pingcap/errors"
 	ddlmock "github.com/pingcap/tidb/pkg/ddl/mock"
 	sess "github.com/pingcap/tidb/pkg/ddl/session"
@@ -32,6 +34,7 @@ import (
 	"github.com/pingcap/tidb/pkg/owner"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
@@ -960,5 +963,173 @@ func TestApplyStepOutcomeGuards(t *testing.T) {
 		restoredArgs, err := model.GetModifyTableEngineAttributeArgs(&persisted)
 		require.NoError(t, err)
 		require.Equal(t, `{"storage_class":"IA"}`, restoredArgs.EngineAttribute)
+	})
+}
+
+func TestCountForPanicEntryStatePolicy(t *testing.T) {
+	origLimit := vardef.GetDDLErrorCountLimit()
+	vardef.SetDDLErrorCountLimit(3)
+	t.Cleanup(func() { vardef.SetDDLErrorCountLimit(origLimit) })
+
+	ctx := context.Background()
+	resPool := pools.NewResourcePool(func() (pools.Resource, error) {
+		return nil, errors.New("test session pool unavailable")
+	}, 1, 1, 0)
+	pool := sess.NewSessionPool(resPool)
+	pool.Close()
+	unitWorker := &worker{sessPool: pool}
+	unitJobCtx := &jobContext{ctx: ctx, logger: zap.NewNop()}
+
+	t.Run("panic after in-memory transition to Rollingback restores entry RawArgs and persists Cancelling", func(t *testing.T) {
+		origWait := GetWaitTimeWhenErrorOccurred()
+		SetWaitTimeWhenErrorOccurred(time.Millisecond)
+		t.Cleanup(func() { SetWaitTimeWhenErrorOccurred(origWait) })
+
+		store, err := mockstore.NewMockStore()
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		ownerID := "panic-savepoint-owner"
+		ownerMgr := owner.NewMockManager(ctx, ownerID, store, ddlutil.DDLOwnerKey)
+		owner.MockGlobalStateEntry.OwnerKey(store.UUID(), ddlutil.DDLOwnerKey).SetOwner(ownerID)
+		t.Cleanup(func() {
+			owner.MockGlobalStateEntry.OwnerKey(store.UUID(), ddlutil.DDLOwnerKey).UnsetOwner(ownerID)
+		})
+
+		for idx, entryState := range []model.JobState{model.JobStateRunning, model.JobStateCancelling} {
+			entryJob := &model.Job{
+				ID:          int64(301 + idx),
+				Version:     model.JobVersion2,
+				Type:        model.ActionModifyEngineAttribute,
+				State:       entryState,
+				SchemaState: model.StateWriteOnly,
+			}
+			entryJob.FillArgs(&model.ModifyTableEngineAttributeArgs{EngineAttribute: `{"storage_class":"IA"}`})
+			entryBytes, err := entryJob.Encode(true)
+			require.NoError(t, err)
+			origRawArgs := append([]byte(nil), entryJob.RawArgs...)
+
+			baseCtx := mock.NewContext()
+			baseCtx.Store = store
+			rowCtx := &jobMetaRowContext{
+				Context: baseCtx,
+				rows:    map[int64][]byte{entryJob.ID: append([]byte(nil), entryBytes...)},
+			}
+			w, _ := newSavepointTestWorker(ctx, t, store, ownerMgr, rowCtx)
+			w.sessPool = pool
+
+			txn, err := w.prepareTxn(entryJob)
+			require.NoError(t, err)
+			jobW := model.NewJobW(entryJob, entryBytes)
+			sp, err := captureStepSavepoint(w.sess, txn, jobW)
+			require.NoError(t, err)
+
+			// Simulate convertJob2RollbackJob mutating State, SchemaState, and RawArgs in memory before panicking.
+			jobW.Job.State = model.JobStateRollingback
+			jobW.Job.SchemaState = model.StateDeleteOnly
+			jobW.Job.FillArgs(&model.ModifyTableEngineAttributeArgs{EngineAttribute: `{"storage_class":"STANDARD"}`})
+
+			jobCtx := &jobContext{
+				ctx:                  ctx,
+				logger:               zap.NewNop(),
+				metaMut:              meta.NewMutator(txn),
+				schemaVersionManager: &schemaVersionManager{},
+				unSyncedJobTracker:   &unSyncedJobTracker{unSyncedJobs: map[int64]struct{}{}},
+			}
+			w.countForPanic(jobCtx, jobW.Job, entryState)
+			require.Equal(t, model.JobStateCancelling, jobW.Job.State)
+			require.Equal(t, int64(1), jobW.Job.ErrorCount)
+
+			outcome := resolveStepOutcome(jobW.Job, runStepResult{panicked: true})
+			ver, err := w.applyStepOutcome(jobCtx, jobW, sp, outcome)
+			require.NoError(t, err)
+			require.Zero(t, ver)
+			require.Equal(t, 1, rowCtx.updateCount)
+
+			var persisted model.Job
+			require.NoError(t, persisted.Decode(rowCtx.rows[entryJob.ID]))
+			require.Equal(t, model.JobStateCancelling, persisted.State)
+			require.Equal(t, model.StateWriteOnly, persisted.SchemaState)
+			require.Equal(t, int64(1), persisted.ErrorCount)
+			require.Equal(t, string(origRawArgs), string(persisted.RawArgs))
+			restoredArgs, err := model.GetModifyTableEngineAttributeArgs(&persisted)
+			require.NoError(t, err)
+			require.Equal(t, `{"storage_class":"IA"}`, restoredArgs.EngineAttribute)
+		}
+	})
+
+	t.Run("applyStepOutcome paces retry when restoreJob fails after panic", func(t *testing.T) {
+		origWait := GetWaitTimeWhenErrorOccurred()
+		const retryWait = 40 * time.Millisecond
+		SetWaitTimeWhenErrorOccurred(retryWait)
+		t.Cleanup(func() { SetWaitTimeWhenErrorOccurred(origWait) })
+
+		store, err := mockstore.NewMockStore()
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		ownerID := "panic-restore-err-owner"
+		ownerMgr := owner.NewMockManager(ctx, ownerID, store, ddlutil.DDLOwnerKey)
+		owner.MockGlobalStateEntry.OwnerKey(store.UUID(), ddlutil.DDLOwnerKey).SetOwner(ownerID)
+		t.Cleanup(func() {
+			owner.MockGlobalStateEntry.OwnerKey(store.UUID(), ddlutil.DDLOwnerKey).UnsetOwner(ownerID)
+		})
+
+		w, _ := newSavepointTestWorker(ctx, t, store, ownerMgr, nil)
+		job := &model.Job{ID: 305, Version: model.JobVersion2, Type: model.ActionAddIndex, State: model.JobStateRollingback}
+		txn, err := w.prepareTxn(job)
+		require.NoError(t, err)
+		sp := &stepSavepoint{entryJobBytes: []byte("{invalid-json")}
+		jobCtx := &jobContext{
+			ctx:                  ctx,
+			logger:               zap.NewNop(),
+			metaMut:              meta.NewMutator(txn),
+			schemaVersionManager: &schemaVersionManager{},
+		}
+
+		start := time.Now()
+		_, err = w.applyStepOutcome(jobCtx, model.NewJobW(job, nil), sp, stepOutcome{
+			restoreEntryJob: true,
+			panicked:        true,
+			finish:          stepFinishUpdateJob,
+		})
+		require.Error(t, err)
+		require.GreaterOrEqual(t, time.Since(start), retryWait)
+	})
+
+	t.Run("already-persisted Rollingback job stays Rollingback until error limit", func(t *testing.T) {
+		job := &model.Job{
+			ID:          302,
+			Version:     model.JobVersion2,
+			Type:        model.ActionAddIndex,
+			State:       model.JobStateRollingback,
+			SchemaState: model.StateDeleteOnly,
+			ErrorCount:  1,
+		}
+		unitWorker.countForPanic(unitJobCtx, job, model.JobStateRollingback)
+		require.Equal(t, model.JobStateRollingback, job.State)
+		require.Equal(t, int64(2), job.ErrorCount)
+
+		unitWorker.countForPanic(unitJobCtx, job, model.JobStateRollingback)
+		require.Equal(t, model.JobStateRollingback, job.State)
+		require.Equal(t, int64(3), job.ErrorCount)
+
+		unitWorker.countForPanic(unitJobCtx, job, model.JobStateRollingback)
+		require.Equal(t, model.JobStateCancelled, job.State)
+		require.Equal(t, int64(4), job.ErrorCount)
+		require.NotNil(t, job.Error)
+		require.ErrorContains(t, job.Error, "panic in handling DDL logic and error count beyond the limitation 3, cancelled")
+	})
+
+	t.Run("pending schema read-only rollback stays recoverable beyond error limit", func(t *testing.T) {
+		job := &model.Job{
+			ID:          303,
+			Version:     model.JobVersion2,
+			Type:        model.ActionModifySchemaReadOnly,
+			State:       model.JobStateCancelling,
+			SchemaState: model.StatePendingReadOnly,
+			ErrorCount:  10,
+		}
+		unitWorker.countForPanic(unitJobCtx, job, model.JobStateCancelling)
+		require.Equal(t, model.JobStateCancelling, job.State)
+		require.Equal(t, int64(11), job.ErrorCount)
 	})
 }

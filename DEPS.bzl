@@ -2898,22 +2898,23 @@ def go_deps():
         name = "com_github_jfcg_rng",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/jfcg/rng",
-        sum = "h1:wCAgNN4UaNAL7pMHNkXjHzPuNkNmvVa0vzk5ntYl9gY=",
-        version = "v1.0.4",
+        sum = "h1:Ii8j26J7OB257wwkV5Lnv0nPIzlSXHKmW6ON3TESPPM=",
+        version = "v1.2.1",
     )
     go_repository(
-        name = "com_github_jfcg_sixb",
+        name = "com_github_jfcg_sixb_v3",
         build_file_proto_mode = "disable_global",
-        importpath = "github.com/jfcg/sixb",
-        sum = "h1:BKPp/mIFCkKnnqhbgasI4wO/BYas6NHNcUCowUfTzSI=",
-        version = "v1.3.8",
+        importpath = "github.com/jfcg/sixb/v3",
+        sum = "h1:XNrHKvLE8vFEV7XTzchItp1ynOu/NOEorE8kpJ4zFls=",
+        version = "v3.0.0",
     )
     go_repository(
         name = "com_github_jfcg_sorty_v2",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/jfcg/sorty/v2",
-        sum = "h1:EjrVSL3cDRxBt/ehiYCIv10F7YHYbTzEmdv7WbkkN1k=",
-        version = "v2.1.0",
+        replace = "github.com/D3Hunter/sorty/v2",
+        sum = "h1:mOTYJgqPmXX2MwWzxikiP2gMiqoDv54WP4txBpdEhbQ=",
+        version = "v2.1.4-0.20261214052534-fd8350814444",
     )
     go_repository(
         name = "com_github_jgautheron_goconst",
@@ -4891,8 +4892,8 @@ def go_deps():
         build_tags = ["nextgen", "intest"],
         build_file_proto_mode = "disable_global",
         importpath = "github.com/tikv/client-go/v2",
-        sum = "h1:HtfjNxOm+xBJ6tWROij1KzPqpuCF2+nlpOgFTCtn8ww=",
-        version = "v2.0.8-0.20261209112022-04ee9c45a7b9",
+        sum = "h1:6Su5OIUtDHDQHz74G7X0ThfnHV3Qna9Y8wPzoltG1kI=",
+        version = "v2.0.8-0.20261210061849-fd38ce5d11a7",
     )
     go_repository(
         name = "com_github_tikv_pd_client",

@@ -48,8 +48,12 @@ analysis is structured into three layers:
    UTF8/Latin1 -> UTF8MB4 widening), then classifies row storage by type family
    in `classifyByRowValue` / `classifyByStringRowValue` (integer ranges ignore
    display width; DECIMAL requires identical precision/scale/sign; ENUM/SET
-   preserve member ordinals; BINARY length changes require padding changes;
-   vector dimensions must match unless target is unconstrained). Nonbinary
+   preserve member ordinals; vector dimensions must match unless target is unconstrained).
+   For a FLOAT(M,D) or DOUBLE(M,D) target, reusing rows requires the same
+   floating-point type and signedness, an explicit source scale, and no
+   decrease in either integer digits (M-D) or fractional digits (D).
+   A BINARY(N) target requires a same-width BINARY source to reuse row bytes.
+   TEXT to CHAR requires row conversion to trim trailing spaces. Nonbinary
    CHAR/VARCHAR to TEXT/BLOB can skip data validation if the maximum source byte
    length fits the target byte limit. With the same charset, a conversion that
    requires validation checks the byte length of existing rows. For indexed
@@ -59,7 +63,9 @@ analysis is structured into three layers:
    routing non-integer/non-char types like `TEXT` with prefix indexes to
    `ModifyTypeReorg`). `isMetaOnlyChange`
    uses the same classification for dependent-object checks; nullability remains
-   a separate check.
+   a separate check. When a string conversion reuses rows, missing columns retain
+   the value decoded using the source column type, including CHAR trimming and
+   BINARY padding. The new SQL default applies to future inserts.
 2. **Support validation (`validateModifyColumn`)**: validates the target
    charset/collation pair, cross-type support (`isCrossTypeChangeSupported`), the
    GBK charset/collation change restriction, and primary-key restrictions
@@ -100,6 +106,20 @@ High-level rules (read `applyExecutionRestrictions` for the exact gates):
 Special-case: `VARCHAR` → `CHAR` may start as `ModifyTypePrecheck` and then “downgrade” to a no-reorg type if data is safe:
 
 - Precheck path: `pkg/ddl/modify_column.go:precheckForVarcharToChar`
+
+## Masking-policy column restrictions
+
+- `MODIFY COLUMN` and `CHANGE COLUMN` reject changes to type, length, precision,
+  charset, or collation on columns with enabled or disabled masking policies.
+  Submission and initial owner execution both check the restriction. Resolved
+  charset and collation names are compared case-insensitively. Pure
+  `RENAME COLUMN` preserves policy bindings.
+- Standalone `CONVERT TO` checks at submission and owner execution. It rejects
+  actual charset or collation changes to public character columns bound to a
+  masking policy.
+- For combined `ALTER`, the owner checks `CONVERT TO` at publication. A preceding
+  `DROP COLUMN` makes its column non-public before the check, while a later drop
+  leaves its column in scope. A rejection rolls back the entire `ALTER`.
 
 ## Partition-column compatibility gate
 
