@@ -108,9 +108,14 @@ require (
 	github.com/pingcap/metering_sdk v0.0.0-20260814062708-9e3b68cd9adf
 	github.com/pingcap/sysutil v1.0.1-0.20240311050922-ae81ee01f3a5
 	github.com/pingcap/tidb/pkg/parser v0.0.0-20211011031125-9b13dc409c5e
+<<<<<<< HEAD
 	github.com/pingcap/tipb v0.0.0-20261015020031-7adb3bb014c4
 	github.com/pkg/errors v0.9.1
 	github.com/prometheus/client_golang v1.23.2
+=======
+	github.com/pingcap/tipb v0.0.0-20260908093239-fed7bc47c39d
+	github.com/prometheus/client_golang v1.23.0
+>>>>>>> 304f32814d4 (executor, distsql: account for TiFlash MPP in statement RU (#71069))
 	github.com/prometheus/client_model v0.6.2
 	github.com/prometheus/common v0.67.5
 	github.com/prometheus/prometheus v0.311.3
