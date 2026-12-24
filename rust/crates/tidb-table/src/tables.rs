@@ -4199,9 +4199,7 @@ impl TableCommon {
         // Go `addRecord`: the record (`WriteMemBufferEncoded`), then
         // `addIndices`.
         if let Some(stats_ctx) = stats_ctx {
-            stats_ctx
-                .staged_writes()
-                .note(self.table_id, key.as_bytes());
+            stats_ctx.staged_writes().note_table(self.table_id);
         }
         store
             .set_with_flags(
@@ -4655,12 +4653,11 @@ impl TableCommon {
             tidb_kv::AssertionOp::AssertExist
         };
         if let Some(old_key) = old_key.filter(|old_key| *old_key != key) {
-            ctx.staged_writes().note(self.table_id, old_key.as_bytes());
             store
                 .delete_with_assertion(old_key, tidb_kv::AssertionOp::AssertExist)
                 .map_err(KvTableError::from)?;
         }
-        ctx.staged_writes().note(self.table_id, key.as_bytes());
+        ctx.staged_writes().note_table(self.table_id);
         store
             .set_with_flags(
                 key,
@@ -4746,7 +4743,7 @@ impl TableCommon {
                 removed_row = Some(row);
             }
         }
-        ctx.staged_writes().note(self.table_id, key.as_bytes());
+        ctx.staged_writes().note_table(self.table_id);
         store
             .delete_with_assertion(key, remove_record_assertion(ctx))
             .map_err(KvTableError::from)?;
@@ -4812,7 +4809,7 @@ impl TableCommon {
         if !self.indexes.is_empty() || !self.nonpublic_indexes.is_empty() {
             self.delete_index_entries(store, old_row, handle, physical_id, &zone)?;
         }
-        ctx.staged_writes().note(self.table_id, key.as_bytes());
+        ctx.staged_writes().note_table(self.table_id);
         store
             .delete_with_assertion(key, remove_record_assertion(ctx))
             .map_err(KvTableError::from)?;

@@ -716,7 +716,7 @@ impl MutationBuffer {
     pub fn has_keys_in_range(&self, start: &Key, end: &Key) -> bool {
         self.state()
             .memdb
-            .try_read(|b| b.iter(Some(start.as_bytes()), Some(end.as_bytes())).valid())
+            .try_read(|b| !b.is_empty() && b.iter(Some(start.as_bytes()), Some(end.as_bytes())).valid())
             .unwrap_or(false)
     }
     /// Go `MemBuffer.Staging()` for one table write (`AddRecord` /
@@ -873,28 +873,22 @@ impl MutationBuffer {
     /// Each staged key that has a value, read in place in the MemDB
     /// (no copy of the keys).
     pub fn for_each_staged_key(&self, mut visit: impl FnMut(&[u8])) {
-        let state = self.owned_state();
-        let mut iter = state.memdb.iter_with_flags(None, None);
-        while iter.valid() {
-            if iter.has_value() {
-                visit(iter.key());
-            }
-            iter.next().expect("MemDB iteration is local");
-        }
+        let walked: Result<(), std::convert::Infallible> = self.owned_state().memdb.read(|buffer| {
+            buffer.for_each_with_flags(|key, _, value| {
+                if value.is_some() {
+                    visit(key);
+                }
+                Ok(())
+            })
+        });
+        let Ok(()) = walked;
     }
 
     /// The staged keys that have a value, copied out, without their values.
     /// The commit reads them in place ([`Self::for_each_staged_key`]).
     pub fn staged_keys(&self) -> Vec<Key> {
-        let state = self.state();
-        let mut iter = state.memdb.iter_with_flags(None, None);
-        let mut keys = Vec::with_capacity(state.memdb.len());
-        while iter.valid() {
-            if iter.has_value() {
-                keys.push(Key::from_bytes(iter.key().to_vec()));
-            }
-            iter.next().expect("MemDB iteration is local");
-        }
+        let mut keys = Vec::with_capacity(self.len());
+        self.for_each_staged_key(|key| keys.push(Key::from_bytes(key.to_vec())));
         keys
     }
 

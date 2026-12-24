@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tikv_client::testutils::{bootstrap_with_single_store, new_mock_tikv, Keyspace, MockPdClient};
 use tikv_client::{FlagsOp, Timestamp, TimestampExt, Transaction, TransactionOptions};
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn transactional_get_distinguishes_missing_from_empty_value() {
     fn assert_pd_client<T: tikv_client::PdClient>() {}
     assert_pd_client::<MockPdClient>();
@@ -28,7 +28,7 @@ async fn transactional_get_distinguishes_missing_from_empty_value() {
     assert_eq!(transaction.get("missing".to_owned()).await.unwrap(), None);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn transaction_commits_direct_staged_memdb_writes_without_a_drain() {
     let (_client, cluster, pd) = new_mock_tikv("", None).unwrap();
     bootstrap_with_single_store(&cluster);
@@ -85,7 +85,7 @@ async fn transaction_commits_direct_staged_memdb_writes_without_a_drain() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn pd_routed_requests_share_the_mock_coprocessor_handler() {
     use tikv_client::proto::{coprocessor, kvrpcpb};
     use tikv_client::testutils::{CoprRpcHandler, RpcSession};
@@ -174,7 +174,7 @@ fn synchronous_injected_transaction_commits_and_rolls_back_the_native_buffer() {
     reader.rollback().unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn transaction_scans_do_not_populate_the_point_read_cache() {
     use tikv_client::PdClient;
     let (_, cluster, pd) = new_mock_tikv("", None).unwrap();

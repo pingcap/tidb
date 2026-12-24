@@ -114,72 +114,57 @@ fn commit_mutations_from_memdb_with_filter(
     let mut mutation_flags = Vec::with_capacity(capacity);
     let mut has_any_constraint_check = false;
     let mut extra_presume_key_not_exists_keys = BTreeSet::new();
-    let mut iterator = memdb.iter_with_flags(None, None);
-    while iterator.valid() {
-        let flags = iterator.flags();
+    let walked = memdb.for_each_with_flags(|key, flags, value| {
         if flags.has_need_constraint_check_in_prewrite() {
             has_any_constraint_check = true;
         }
-        let (operation, value) = if !iterator.has_value() {
-            (flags.has_locked().then(|| lock_operation(flags)), Vec::new())
-        } else {
-            let filter_key = filter.map(|_| iterator.key().to_vec());
-            let raw_value = iterator.value();
-            let unnecessary = if let Some(filter) = filter {
-                match filter.is_unnecessary_key_value(
-                    filter_key.as_deref().expect("filter key captured"),
-                    raw_value,
-                    flags.into(),
-                ) {
-                    Ok(unnecessary) => unnecessary,
-                    Err(error) => return Err((mutations, error)),
-                }
-            } else {
-                false
-            };
-            if !raw_value.is_empty() {
-                // client-go's MemDB-backed mutation retains the original value
-                // even when a filtered, already-locked write lowers to Op_Lock.
-                let op = if unnecessary {
-                    flags.has_locked().then(|| lock_operation(flags))
-                } else {
-                    Some(if flags.has_presume_key_not_exists() {
-                        kvrpcpb::Op::Insert
+        let locked = || flags.has_locked().then(|| lock_operation(flags));
+        let (operation, value) = match value {
+            None => (locked(), Vec::new()),
+            Some(value) => {
+                let unnecessary = match filter {
+                    Some(filter) => filter.is_unnecessary_key_value(key, value, flags.into())?,
+                    None => false,
+                };
+                if !value.is_empty() {
+                    // client-go's MemDB-backed mutation retains the original value
+                    // even when a filtered, already-locked write lowers to Op_Lock.
+                    let op = if unnecessary {
+                        locked()
                     } else {
-                        kvrpcpb::Op::Put
-                    })
-                };
-                let value = if op.is_some() {
-                    raw_value.to_vec()
+                        Some(if flags.has_presume_key_not_exists() {
+                            kvrpcpb::Op::Insert
+                        } else {
+                            kvrpcpb::Op::Put
+                        })
+                    };
+                    (op, if op.is_some() { value.to_vec() } else { Vec::new() })
+                } else if unnecessary {
+                    (None, Vec::new())
+                } else if !is_pessimistic && flags.has_presume_key_not_exists() {
+                    (Some(kvrpcpb::Op::CheckNotExists), Vec::new())
+                } else if flags.has_newly_inserted() {
+                    (locked(), Vec::new())
                 } else {
-                    Vec::new()
-                };
-                (op, value)
-            } else if unnecessary {
-                (None, Vec::new())
-            } else if !is_pessimistic && flags.has_presume_key_not_exists() {
-                (Some(kvrpcpb::Op::CheckNotExists), Vec::new())
-            } else if flags.has_newly_inserted() {
-                (flags.has_locked().then(|| lock_operation(flags)), Vec::new())
-            } else {
-                (Some(kvrpcpb::Op::Del), Vec::new())
+                    (Some(kvrpcpb::Op::Del), Vec::new())
+                }
             }
         };
         if let Some(operation) = operation {
             mutations.push(kvrpcpb::Mutation {
                 op: operation as i32,
-                key: encode_physical_key_bytes(iterator.key(), keyspace),
+                key: encode_physical_key_bytes(key, keyspace),
                 value,
                 assertion: MutationFlags::from(flags).assertion().to_proto() as i32,
             });
             mutation_flags.push(commit_flag_bits(flags));
         } else if flags.has_presume_key_not_exists() {
-            extra_presume_key_not_exists_keys
-                .insert(encode_physical_key_bytes(iterator.key(), keyspace));
+            extra_presume_key_not_exists_keys.insert(encode_physical_key_bytes(key, keyspace));
         }
-        iterator
-            .next()
-            .expect("owned MemDB iterator advances deterministically");
+        Ok(())
+    });
+    if let Err(error) = walked {
+        return Err((mutations, error));
     }
     Ok(CommitMutations {
         mutations,
@@ -205,19 +190,9 @@ fn proto_mutations_from_memdb_with_filter(
 /// builds the flush mutations. Rust's MemDB key domain is logical, so retaining
 /// those logical bounds lets the later region lookup encode them exactly once.
 pub(crate) fn memdb_key_bounds(memdb: &MemDb) -> Option<(Vec<u8>, Vec<u8>)> {
-    let mut iterator = memdb.iter_with_flags(None, None);
-    if !iterator.valid() {
-        return None;
-    }
-    let first = iterator.key().to_vec();
-    let mut last = first.clone();
-    while iterator.valid() {
-        last = iterator.key().to_vec();
-        iterator
-            .next()
-            .expect("a stable flushed MemDB iterator remains valid");
-    }
-    Some((first, last))
+    let iterator = memdb.iter_with_flags(None, None);
+    let reverse = memdb.iter_reverse_with_flags(None);
+    (iterator.valid() && reverse.valid()).then(|| (iterator.key().to_vec(), reverse.key().to_vec()))
 }
 
 /// A mutable-buffer getter that can report whether it has any entries.
@@ -602,17 +577,14 @@ impl Buffer {
 
     pub(crate) fn pessimistic_lock_keys(&self) -> BTreeSet<Vec<u8>> {
         let mut keys = BTreeSet::new();
-        let mut iterator = self.memdb.iter_with_flags(None, None);
-        while iterator.valid() {
-            if iterator.flags().has_locked() {
-                keys.insert(<Key as Into<Vec<u8>>>::into(
-                    self.physical_key(iterator.key()),
-                ));
-            }
-            iterator
-                .next()
-                .expect("owned MemDB iterator advances deterministically");
-        }
+        let walked: std::result::Result<(), std::convert::Infallible> =
+            self.memdb.for_each_with_flags(|key, flags, _| {
+                if flags.has_locked() {
+                    keys.insert(self.physical_key(key).into());
+                }
+                Ok(())
+            });
+        let Ok(()) = walked;
         keys
     }
 
