@@ -1879,7 +1879,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         // Go's `ResetContextOfStmt` sets the statement's error levels, type
         // flags and time zone before `SET_VAR` hints apply. A write converts
         // under them; what reads the variable itself follows the hint.
-        let (sql_mode, zone) = match self.before_set_var_hint().filter(|_| is_dml) {
+        let (sql_mode, zone) = match self.session_vars().before_set_var_hint().filter(|_| is_dml) {
             Some((sql_mode, zone)) => (*sql_mode, zone.clone()),
             None => (snapshot.sql_mode, snapshot.time_zone.clone()),
         };
@@ -2647,10 +2647,6 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn column_stats_usage_updater(&self) -> Option<&tidb_sessionctx::ColStatsUsageUpdater>;
     /// Go `SessionVars` / `StmtCtx` state `stmt_hints`, read.
     fn stmt_hints_ref(&self) -> &tidb_hint::StmtHints;
-
-    /// `sql_mode` and the time zone the statement began with, when a
-    /// `SET_VAR` hint replaced one of them.
-    fn before_set_var_hint(&self) -> Option<&(tidb_mysql::SqlMode, crate::SessionTimeZone)>;
     /// Go `SessionVars` / `StmtCtx` state `stmt_hints`, mutably.
     fn stmt_hints_mut(&mut self) -> &mut tidb_hint::StmtHints;
     /// Go `SessionVars` / `StmtCtx` state `transaction_table_delta`, read.

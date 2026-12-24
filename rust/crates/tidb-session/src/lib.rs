@@ -722,9 +722,6 @@ pub struct Session {
     /// hint overwrote for the duration of ONE statement, put back when that
     /// statement finishes whether it succeeded or failed.
     set_var_hint_restore: Vec<(String, Option<String>)>,
-    /// `sql_mode` and the time zone Go's `ResetContextOfStmt` read, when a
-    /// `SET_VAR` hint replaced one of them afterwards.
-    before_set_var_hint: Option<(tidb_mysql::SqlMode, tidb_datatype::SessionTimeZone)>,
     /// The class of the statement currently running, which decides what
     /// `ROW_COUNT()` reports next (Go's `StmtCtx.InSelectStmt` /
     /// `InInsertStmt` / `InUpdateStmt` / `InDeleteStmt` bits, read by
@@ -1271,7 +1268,6 @@ impl Session {
             plan_replayer_load_info: None,
             local_infile_accepted: false,
             set_var_hint_restore: Vec::new(),
-            before_set_var_hint: None,
             statement_kind: StatementKind::Other,
             statement_read_only: false,
             statement_in_select: false,

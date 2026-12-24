@@ -491,10 +491,6 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
             .as_ref()
     }
 
-    fn before_set_var_hint(&self) -> Option<&(tidb_mysql::SqlMode, tidb_datatype::SessionTimeZone)> {
-        self.before_set_var_hint.as_ref()
-    }
-
     fn stmt_hints_ref(&self) -> &tidb_hint::StmtHints {
         &self.stmt_hints
     }

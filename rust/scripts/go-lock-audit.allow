@@ -10,6 +10,7 @@ Cluster.delay_events  Go Cluster.delayMu
 CompressionEstimator.ratio  Go sync.Map: a lock in Go too
 CompressionEstimator.records  Go compressionEstimator.mu
 CorrelatedColumn.data  Go *types.Datum: Go hands it to one goroutine at a time; safe Rust needs a Sync cell (uncontended); an unsafe cell needs the same atomic check to stay sound
+CteStorages.producer  Go CTEStorages.initOnce (sync.Once): the first builder makes the producer while the others wait
 DomainMap.domains  Go domainMap.mu
 EntryMap.context_cache  Go sync.Map: a lock in Go too
 EntryMapShard.entries  Go entryMapShard embeds sync.RWMutex

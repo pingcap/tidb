@@ -531,8 +531,7 @@ impl Session {
     /// Finish/Close continue to use the producing statement's variables.
     pub fn restore_statement_variables(&mut self) {
         self.vars
-            .restore_system(std::mem::take(&mut self.set_var_hint_restore));
-        self.before_set_var_hint = None;
+            .restore_set_var_hints(std::mem::take(&mut self.set_var_hint_restore));
     }
 
     /// Go `ResetContextOfStmt`'s new `StmtCtx` carries a fresh

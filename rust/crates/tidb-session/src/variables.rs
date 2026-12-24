@@ -903,9 +903,7 @@ impl Session {
             let value = self.relaxed_noop_gated_value(&name, value);
             let snapshot = self.vars.snapshot_system(&name);
             let original_value = value.clone();
-            if self.before_set_var_hint.is_none() && matches!(name.as_str(), "sql_mode" | "time_zone") {
-                self.before_set_var_hint = Some((self.vars.sql_mode(), self.vars.session_time_zone()));
-            }
+            self.vars.note_set_var_hint(&name);
             match self.vars.set_system(&name, value) {
                 Ok(_) => {
                     // Go `StatementContext.AddSetVarHintRestore` stores the value that

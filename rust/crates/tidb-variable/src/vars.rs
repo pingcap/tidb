@@ -440,6 +440,8 @@ pub struct SessionVars {
     /// `Validation` / `SetSession` / `SetGlobal` hooks appended, which the
     /// session moves onto the statement (see `crate::set_hooks`).
     pub(crate) stmt_warnings: Vec<tidb_context::SqlWarn>,
+    /// See [`Self::before_set_var_hint`].
+    before_set_var_hint: Option<(tidb_mysql::SqlMode, tidb_datatype::SessionTimeZone)>,
     /// Go's typed `ServerStatusAutocommit` bit.
     ///
     /// The normalized system-variable text remains the SQL read authority;
@@ -1285,6 +1287,7 @@ impl Default for SessionVars {
             retry_limit: crate::vars_typed::registry_retry_limit(),
             batch_insert: crate::vars_typed::registry_batch_insert(),
             cdc_write_source: 0,
+            before_set_var_hint: None,
             low_resolution_tso: crate::vars_typed::registry_low_resolution_tso(),
             read_consistency_weak: crate::vars_typed::registry_read_consistency_weak(),
             plan_cache_strategy_hint_only: crate::vars_typed::registry_plan_cache_strategy_hint_only(),
@@ -2369,6 +2372,26 @@ impl SessionVars {
                 (key, previous)
             })
             .collect()
+    }
+
+    /// `sql_mode` and the time zone Go's `ResetContextOfStmt` read, when a
+    /// `SET_VAR` hint of the running statement replaced one of them since.
+    #[must_use]
+    pub const fn before_set_var_hint(&self) -> Option<&(tidb_mysql::SqlMode, tidb_datatype::SessionTimeZone)> {
+        self.before_set_var_hint.as_ref()
+    }
+
+    /// A `SET_VAR` hint is about to set `name`.
+    pub fn note_set_var_hint(&mut self, name: &str) {
+        if self.before_set_var_hint.is_none() && matches!(name, "sql_mode" | "time_zone") {
+            self.before_set_var_hint = Some((self.sql_mode(), self.session_time_zone()));
+        }
+    }
+
+    /// Ends the statement's `SET_VAR` hints: puts back what they replaced.
+    pub fn restore_set_var_hints(&mut self, replaced: Vec<(String, Option<String>)>) {
+        self.restore_system(replaced);
+        self.before_set_var_hint = None;
     }
 
     /// Puts back what [`Self::snapshot_system`] recorded: Go's
