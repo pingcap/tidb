@@ -1347,6 +1347,9 @@ func TestAdminCommand(t *testing.T) {
 	superOnly := []string{
 		"ADMIN PLUGINS ENABLE audit",
 		"ADMIN PLUGINS DISABLE audit",
+		"ADMIN FLUSH BINDINGS",
+		"ADMIN RELOAD BINDINGS",
+		"ADMIN RELOAD CLUSTER BINDINGS",
 	}
 	for _, sql := range superOnly {
 		require.True(t, terror.ErrorEqual(tk.ExecToErr(sql), plannererrors.ErrPrivilegeCheckFail), sql)
@@ -1355,6 +1358,10 @@ func TestAdminCommand(t *testing.T) {
 	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
 	tk.MustExec("ADMIN SHOW DDL JOBS")
 	for _, sql := range superOnly {
+		if sql == "ADMIN RELOAD CLUSTER BINDINGS" {
+			// Without other TiDB nodes to answer, this takes 40 seconds.
+			continue
+		}
 		// Some statements fail here for other reasons, for example the plugin does not exist.
 		require.False(t, terror.ErrorEqual(tk.ExecToErr(sql), plannererrors.ErrPrivilegeCheckFail), sql)
 	}
