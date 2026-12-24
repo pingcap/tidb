@@ -4154,24 +4154,7 @@ func (b *PlanBuilder) buildSimple(ctx context.Context, node ast.StmtNode) (base.
 			b.visitInfo = appendVisitInfoIsRestrictedUser(ctx, b.visitInfo, b.ctx, user.User, "RESTRICTED_USER_ADMIN")
 		}
 	case *ast.KillStmt:
-		// All users can kill their own connections regardless.
-		// If you have the SUPER privilege, you can kill all threads and statements unless SEM is enabled.
-		// In which case you require RESTRICTED_CONNECTION_ADMIN to kill connections that belong to RESTRICTED_USER_ADMIN users.
-		sm := b.ctx.GetSessionManager()
-		if sm != nil {
-			if pi, ok := sm.GetProcessInfo(raw.ConnectionID); ok {
-				loginUser := b.ctx.GetSessionVars().User
-				if pi.User != loginUser.Username {
-					err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or CONNECTION_ADMIN")
-					b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"CONNECTION_ADMIN"}, false, err)
-					b.visitInfo = appendVisitInfoIsRestrictedUser(ctx, b.visitInfo, b.ctx, &auth.UserIdentity{Username: pi.User, Hostname: pi.Host}, "RESTRICTED_CONNECTION_ADMIN")
-				}
-			} else if handleutil.GlobalAutoAnalyzeProcessList.Contains(raw.ConnectionID) {
-				// Only the users with SUPER or CONNECTION_ADMIN privilege can kill auto analyze.
-				err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or CONNECTION_ADMIN")
-				b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"CONNECTION_ADMIN"}, false, err)
-			}
-		}
+		b.visitInfo = appendVisitInfoForKill(ctx, b.visitInfo, b.ctx, raw.ConnectionID)
 	case *ast.UseStmt:
 		if raw.DBName == "" {
 			return nil, plannererrors.ErrNoDB
@@ -4290,6 +4273,29 @@ func collectVisitInfoFromRevokeStmt(ctx context.Context, sctx base.PlanContext, 
 		vi = appendVisitInfo(vi, mysql.GrantPriv, dbName, tableName, "", nil)
 	}
 	return vi, nil
+}
+
+// appendVisitInfoForKill adds the privileges that KILL requires for a connection of this TiDB.
+func appendVisitInfoForKill(ctx context.Context, visitInfo []visitInfo, sctx base.PlanContext, connID uint64) []visitInfo {
+	// All users can kill their own connections regardless.
+	// If you have the SUPER privilege, you can kill all threads and statements unless SEM is enabled.
+	// In which case you require RESTRICTED_CONNECTION_ADMIN to kill connections that belong to RESTRICTED_USER_ADMIN users.
+	sm := sctx.GetSessionManager()
+	if sm != nil {
+		if pi, ok := sm.GetProcessInfo(connID); ok {
+			loginUser := sctx.GetSessionVars().User
+			if pi.User != loginUser.Username {
+				err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or CONNECTION_ADMIN")
+				visitInfo = appendDynamicVisitInfo(visitInfo, []string{"CONNECTION_ADMIN"}, false, err)
+				visitInfo = appendVisitInfoIsRestrictedUser(ctx, visitInfo, sctx, &auth.UserIdentity{Username: pi.User, Hostname: pi.Host}, "RESTRICTED_CONNECTION_ADMIN")
+			}
+		} else if handleutil.GlobalAutoAnalyzeProcessList.Contains(connID) {
+			// Only the users with SUPER or CONNECTION_ADMIN privilege can kill auto analyze.
+			err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or CONNECTION_ADMIN")
+			visitInfo = appendDynamicVisitInfo(visitInfo, []string{"CONNECTION_ADMIN"}, false, err)
+		}
+	}
+	return visitInfo
 }
 
 // appendVisitInfoIsRestrictedUser appends additional visitInfo if the user has a
