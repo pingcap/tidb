@@ -186,7 +186,7 @@ func buildPKRangeProbes(sctx base.PlanContext, ts *physicalop.PhysicalTableScan,
 
 	var probes []*physicalop.PKRangeProbe
 	for _, idx := range tbl.Indices {
-		if !pkRangeProbeIndexUsable(tbl, idx) || !pkRangeProbeIndexHinted(ts, idx) {
+		if !pkRangeProbeIndexUsable(tbl, idx, ts) || !pkRangeProbeIndexHinted(ts, idx) {
 			continue
 		}
 		if probe := buildPKRangeProbe(tbl, idx, conds); probe != nil {
@@ -212,10 +212,15 @@ func pkRangeProbeScanRows(ts *physicalop.PhysicalTableScan) float64 {
 	return ts.StatsInfo().RowCount
 }
 
-// pkRangeProbeIndexUsable reports whether idx holds one entry per row, keyed
-// by the column values followed by, or mapping to, the row's handle.
-func pkRangeProbeIndexUsable(tbl *model.TableInfo, idx *model.IndexInfo) bool {
+// pkRangeProbeIndexUsable reports whether idx holds one entry per row the
+// scan ts can return, keyed by the column values followed by, or mapping to,
+// the row's handle. ts is nil when the reader has no table scan.
+func pkRangeProbeIndexUsable(tbl *model.TableInfo, idx *model.IndexInfo, ts *physicalop.PhysicalTableScan) bool {
 	if idx.State != model.StatePublic || idx.MVIndex || idx.Global || idx.IsColumnarIndex() {
+		return false
+	}
+	// A partial index holds only the rows that meet its condition.
+	if idx.HasCondition() && (ts == nil || !slices.Contains(ts.PKProbePartialIndexes, idx.ID)) {
 		return false
 	}
 	// A clustered primary key is the table itself.
@@ -410,7 +415,7 @@ func attachJoinKeyProbes(sctx base.PlanContext, join *physicalop.PhysicalIndexJo
 		return
 	}
 	for _, idx := range tbl.Indices {
-		if !pkRangeProbeIndexUsable(tbl, idx) || (ts != nil && !pkRangeProbeIndexHinted(ts, idx)) {
+		if !pkRangeProbeIndexUsable(tbl, idx, ts) || (ts != nil && !pkRangeProbeIndexHinted(ts, idx)) {
 			continue
 		}
 		probe, _ := pkRangeProbeFixedPrefix(tbl, idx, conds)

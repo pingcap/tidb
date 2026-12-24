@@ -146,6 +146,8 @@ type PhysicalTableScan struct {
 	// PKFilterHintIndexes are the indexes the hint names, empty for all.
 	PKFilterHinted      bool
 	PKFilterHintIndexes []ast.CIStr `plan-cache-clone:"shallow"`
+	// PKProbePartialIndexes are the partial indexes a probe may read, see DataSource.PKProbePartialIndexes.
+	PKProbePartialIndexes []int64 `plan-cache-clone:"shallow"`
 	// PKRangeProbes, when set, make the executor bound the handle range of the
 	// scan before reading it. See PKRangeProbe.
 	PKRangeProbes []*PKRangeProbe
@@ -384,6 +386,7 @@ func (p *PhysicalTableScan) Clone(newCtx base.PlanContext) (base.PhysicalPlan, e
 
 // SetPKFilterHints records the pk_filter hints that match the table of ds.
 func (p *PhysicalTableScan) SetPKFilterHints(ds *logicalop.DataSource) {
+	p.PKProbePartialIndexes = ds.PKProbePartialIndexes
 	for _, hint := range ds.PkFilterHints {
 		p.PKFilterHinted = true
 		p.PKFilterHintIndexes = append(p.PKFilterHintIndexes, hint.IndexHint.IndexNames...)

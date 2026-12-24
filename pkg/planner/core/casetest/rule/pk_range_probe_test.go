@@ -406,3 +406,31 @@ func TestJoinKeyProbe(t *testing.T) {
 			on c.tenant = h.tenant and c.sheet = h.sheet and c.row_id = h.id where h.tenant = 1 and h.sheet = 1 and c.val = 'hot'`), "join_key_probe")
 	})
 }
+
+// A partial index bounds only the statements that imply its condition.
+func TestPKRangeProbePartialIndex(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec(`create table t(a int primary key, b int, c int, key idx_b(b) where c is not null, key idx_ba(b, a) where c is not null)`)
+	// The rows with a c are 40 to 44 for b = 4; 45 to 49 have none.
+	tk.MustExec(`insert into t with recursive s(a) as (select 1 union all select a+1 from s where a < 100)
+		select a, a div 10, if(a % 10 < 5, a, null) from s`)
+
+	query := "select /*+ pk_filter(t), use_index(t, primary) */ a from t where b = 4"
+	require.NotContains(t, explainString(tk, query), "pk_range_probe")
+	tk.MustQuery(query).Sort().Check(testkit.Rows("40", "41", "42", "43", "44", "45", "46", "47", "48", "49"))
+
+	query = "select /*+ pk_filter(t), use_index(t, primary) */ a from t where b = 4 and c is not null"
+	require.Contains(t, explainString(tk, query), "pk_range_probe(idx_b, idx_ba)")
+	tk.MustQuery(query).Sort().Check(testkit.Rows("40", "41", "42", "43", "44"))
+	scanRows, _ := analyzeScan(t, tk, query)
+	require.Equal(t, "5", scanRows)
+
+	// A condition on c that depends on a parameter doesn't make the index usable for a cached plan.
+	tk.MustExec("prepare stmt from 'select /*+ pk_filter(t), use_index(t, primary) */ a from t where b = ? and (c > ? or ? = 0)'")
+	tk.MustExec("set @b = 4, @c = 0, @z = 1")
+	tk.MustQuery("execute stmt using @b, @c, @z").Sort().Check(testkit.Rows("40", "41", "42", "43", "44"))
+	tk.MustExec("set @z = 0")
+	tk.MustQuery("execute stmt using @b, @c, @z").Sort().Check(testkit.Rows("40", "41", "42", "43", "44", "45", "46", "47", "48", "49"))
+}
