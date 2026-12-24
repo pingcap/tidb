@@ -2412,6 +2412,7 @@ struct AggressiveLockingContext {
     last_primary_key: Option<Key>,
     attempt_start: Instant,
     last_attempt_start: Option<Instant>,
+    max_locked_with_conflict_ts: u64,
 }
 
 impl Default for AggressiveLockingContext {
@@ -2425,6 +2426,7 @@ impl Default for AggressiveLockingContext {
             last_primary_key: None,
             attempt_start: Instant::now(),
             last_attempt_start: None,
+            max_locked_with_conflict_ts: 0,
         }
     }
 }
@@ -4578,21 +4580,17 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// parking the goroutine.
     fn lock_keys_checked_blocking(&mut self, context: &mut LockContext, keys: Vec<Key>) -> Result<()> {
         let keyspace = self.store.keyspace;
-        let mut keys: Vec<Key> = keys
-            .into_iter()
-            .map(move |key| key.encode_keyspace(keyspace, KeyMode::Txn))
-            .collect();
-        keys.sort_unstable();
-        keys.dedup();
-
         let mut pending = Vec::with_capacity(keys.len());
         let mut upgrade_keys = Vec::new();
         for key in keys {
-            if let Some(entry) = self
-                .aggressive_locking
-                .as_ref()
-                .and_then(|aggressive| aggressive.current.get(&key))
-            {
+            let key = key.encode_keyspace(keyspace, KeyMode::Txn);
+            // A lock of the current stage, or of the previous one, which
+            // `filterAggressiveLockedKeys` may have to update.
+            let stage_lock = self.aggressive_locking.as_ref().and_then(|aggressive| {
+                let current = aggressive.current.get(&key).map(|entry| (entry, true));
+                current.or_else(|| aggressive.previous.get(&key).map(|entry| (entry, false)))
+            });
+            if let Some((entry, in_current_stage)) = stage_lock {
                 if self.buffer.needs_check_exists(&key) && entry.value.exists {
                     return Err(pessimistic_key_exists_error(&key, self.store.keyspace));
                 }
@@ -4605,6 +4603,9 @@ impl<PdC: PdClient> Transaction<PdC> {
                             ..Default::default()
                         },
                     );
+                }
+                if !in_current_stage {
+                    pending.push(key);
                 }
                 continue;
             }
@@ -4645,6 +4646,11 @@ impl<PdC: PdClient> Transaction<PdC> {
         }
         if pending.is_empty() && upgrade_keys.is_empty() {
             return Ok(());
+        }
+        // client-go `deduplicateKeys`.
+        for keys in [&mut pending, &mut upgrade_keys] {
+            keys.sort_unstable();
+            keys.dedup();
         }
 
         if context.lock_only_if_exists {
@@ -4836,9 +4842,6 @@ impl<PdC: PdClient> Transaction<PdC> {
                 self.buffer.reset_primary_key();
             }
         }
-        if self.aggressive_locking.is_some() && pending.len() > 1 && !self.try_done_aggressive_locking_sync() {
-            crate::go::block_on(Box::pin(self.done_aggressive_locking()))?;
-        }
         let wake_up_mode = if self.aggressive_locking.is_some() && pending.len() == 1 {
             kvrpcpb::PessimisticLockWakeUpMode::WakeUpModeForceLock
         } else {
@@ -4923,9 +4926,11 @@ impl<PdC: PdClient> Transaction<PdC> {
         self.pessimistic_lock_count = self
             .pessimistic_lock_count
             .saturating_sub(context.previous.len());
-        if let Err(error) = self.rollback_aggressive_keys_blocking(&context.previous) {
-            log::warn!(error:% = error; "[kv] pessimisticRollback failed.");
-        }
+        self.rollback_aggressive_keys(
+            context.previous.keys(),
+            context.max_locked_with_conflict_ts,
+            crate::trace::current_active_trace_context(),
+        );
         if context.assigned_primary_key {
             context.assigned_primary_key = false;
             context.last_assigned_primary_key = true;
@@ -4976,12 +4981,14 @@ impl<PdC: PdClient> Transaction<PdC> {
             self.reset_auto_heartbeat();
             self.buffer.reset_primary_key();
         }
-        let mut keys = context.previous;
-        keys.extend(context.current);
-        self.pessimistic_lock_count = self.pessimistic_lock_count.saturating_sub(keys.len());
-        if let Err(error) = self.rollback_aggressive_keys_blocking(&keys) {
-            log::warn!(error:% = error; "[kv] pessimisticRollback failed.");
-        }
+        self.pessimistic_lock_count = self
+            .pessimistic_lock_count
+            .saturating_sub(context.previous.len() + context.current.len());
+        self.rollback_aggressive_keys(
+            context.previous.keys().chain(context.current.keys()),
+            context.max_locked_with_conflict_ts,
+            None,
+        );
         Ok(())
     }
 
@@ -5060,38 +5067,24 @@ impl<PdC: PdClient> Transaction<PdC> {
         self.pessimistic_lock_count = self
             .pessimistic_lock_count
             .saturating_sub(context.previous.len());
-        if !context.previous.is_empty() {
-            if let Err(error) = self.rollback_aggressive_keys_blocking(&context.previous) {
-                log::warn!(error:% = error; "[kv] pessimisticRollback failed.");
-            }
-        }
+        self.rollback_aggressive_keys(context.previous.keys(), context.max_locked_with_conflict_ts, None);
         self.finish_aggressive_locking_current(context);
         Ok(())
     }
 
-    #[cfg(test)]
-    async fn rollback_aggressive_keys(
-        &mut self,
-        keys: &BTreeMap<Key, AggressiveLockEntry>,
-    ) -> Result<()> {
-        crate::go::run_sync(move || self.rollback_aggressive_keys_blocking(keys))
-    }
-
-    /// [`Self::rollback_aggressive_keys`] on the caller's goroutine.
-    fn rollback_aggressive_keys_blocking(
-        &mut self,
-        keys: &BTreeMap<Key, AggressiveLockEntry>,
-    ) -> Result<()> {
-        if keys.is_empty() {
-            return Ok(());
+    /// client-go `cleanupAggressiveLockingRedundantLocks` and the current
+    /// stage's half of `CancelAggressiveLocking`. `trace` is their `ctx`,
+    /// none for Go's `context.Background()`.
+    fn rollback_aggressive_keys<'k>(
+        &self,
+        keys: impl Iterator<Item = &'k Key>,
+        max_locked_with_conflict_ts: u64,
+        trace: Option<crate::trace::TraceContext>,
+    ) {
+        let keys: Vec<Key> = keys.cloned().collect();
+        if !keys.is_empty() {
+            self.async_pessimistic_rollback(keys, max_locked_with_conflict_ts, trace, None);
         }
-        let for_update_ts = keys
-            .values()
-            .map(|entry| &entry.actual_for_update_ts)
-            .max_by_key(|timestamp| timestamp.version())
-            .cloned()
-            .expect("non-empty keys");
-        self.pessimistic_lock_rollback_blocking(keys.keys().cloned(), self.timestamp.clone(), for_update_ts)
     }
 
     pub fn is_in_aggressive_locking_mode(&self) -> bool {
@@ -7021,6 +7014,10 @@ impl<PdC: PdClient> Transaction<PdC> {
             context.max_locked_with_conflict_ts = context
                 .max_locked_with_conflict_ts
                 .max(output.max_locked_with_conflict_ts);
+            if let Some(aggressive) = self.aggressive_locking.as_mut() {
+                aggressive.max_locked_with_conflict_ts =
+                    aggressive.max_locked_with_conflict_ts.max(context.max_locked_with_conflict_ts);
+            }
             for (key, value) in &output.returned_values {
                 let expose = value.locked_with_conflict_ts != 0
                     || context.return_values
@@ -7290,7 +7287,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     #[allow(clippy::too_many_arguments)]
     fn pessimistic_lock_failed(
         &mut self,
-        error: Error,
+        mut error: Error,
         locks: &[(Key, kvrpcpb::Assertion)],
         context: Option<&LockContext>,
         assigned_primary: bool,
@@ -7298,10 +7295,6 @@ impl<PdC: PdClient> Transaction<PdC> {
         requested_wait_timeout: i64,
         for_update_ts: Timestamp,
     ) -> Error {
-        if assigned_primary {
-            self.reset_auto_heartbeat();
-            self.buffer.reset_primary_key();
-        }
         // A failed client-go pessimistic-lock attempt removes every
         // provisional PresumeKeyNotExists marker in the attempted batch.
         // Keeping it would incorrectly lower a later write to Insert.
@@ -7337,7 +7330,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                     if let Ok(remaining) = deadline.duration_since(now) {
                         crate::go::block_on(Box::pin(crate::go::transport::sleep(remaining)));
                     }
-                    return crate::error::QueryInterruptedWithSignalError {
+                    error = crate::error::QueryInterruptedWithSignalError {
                         signal: MAX_EXECUTION_TIME_EXCEEDED_SIGNAL,
                     }
                     .into();
@@ -7373,19 +7366,26 @@ impl<PdC: PdClient> Transaction<PdC> {
         let definitive_single_key_failure = locks.len() == 1
             && (crate::error::is_write_conflict(&err) || crate::error::is_key_exists(&err));
         if !is_shared_lock_upgrade && !definitive_single_key_failure {
-            // The failure path's rollback: behind a box, off the lock
-            // call's future.
-            if let Err(rollback_error) = crate::go::block_on(Box::pin(self.pessimistic_lock_rollback(
-                locks.iter().map(|(key, _)| key.clone()),
-                self.timestamp.clone(),
-                for_update_ts,
-            )))
-            {
-                log::warn!(error:% = rollback_error; "[kv] pessimisticRollback failed.");
+            let max_locked_with_conflict_ts = context.map_or(0, |context| context.max_locked_with_conflict_ts);
+            let rolled_back = self.async_pessimistic_rollback(
+                locks.iter().map(|(key, _)| key.clone()).collect(),
+                for_update_ts.version().max(max_locked_with_conflict_ts),
+                crate::trace::current_active_trace_context(),
+                self.rpc_interceptor.clone(),
+            );
+            if deadlock_is_retryable {
+                // The statement is retried after the rollback, and a little
+                // later: the other transaction takes the lock first.
+                let _ = crate::go::block_on(rolled_back);
+                crate::go::block_on(Box::pin(crate::go::transport::sleep(Duration::from_millis(5))));
+                if crate::util::eval_failpoint_blocking("SingleStmtDeadLockRetrySleep", crate::util::FailpointValue).is_ok_and(|value| value.is_some()) {
+                    crate::go::block_on(Box::pin(crate::go::transport::sleep(Duration::from_millis(300))));
+                }
             }
         }
-        if deadlock_is_retryable {
-            crate::go::block_on(Box::pin(crate::go::transport::sleep(Duration::from_millis(5))));
+        if assigned_primary {
+            self.reset_auto_heartbeat();
+            self.buffer.reset_primary_key();
         }
         if let Some(deadlock) = deadlock {
             crate::error::DeadlockError {
@@ -7400,41 +7400,52 @@ impl<PdC: PdClient> Transaction<PdC> {
         }
     }
 
-    /// Rollback pessimistic lock
-    async fn pessimistic_lock_rollback(
-        &mut self,
-        keys: impl Iterator<Item = Key>,
-        start_version: Timestamp,
-        for_update_ts: Timestamp,
-    ) -> Result<()> {
-        crate::go::run_sync(move || self.pessimistic_lock_rollback_blocking(keys, start_version, for_update_ts))
+    /// client-go `KVTxn.asyncPessimisticRollback`: releases the pessimistic
+    /// locks of `keys` with a `for_update_ts` up to `specified_for_update_ts`
+    /// (the transaction's own, if later) on a goroutine of its own, under the
+    /// caller's `trace` ctx. The receiver ends with it (Go's `WaitGroup`).
+    fn async_pessimistic_rollback(
+        &self,
+        keys: Vec<Key>,
+        specified_for_update_ts: u64,
+        trace: Option<crate::trace::TraceContext>,
+        interceptor: Option<crate::interceptor::RpcInterceptorChain>,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let TransactionKind::Pessimistic(for_update_ts) = &self.options.kind else {
+            unreachable!("only a pessimistic transaction holds pessimistic locks");
+        };
+        let for_update_ts = Timestamp::from_version(for_update_ts.version().max(specified_for_update_ts));
+        let rollback = self.pessimistic_lock_rollback(keys, for_update_ts, interceptor);
+        let background = crate::async_util::background_rpc_cancellation();
+        let (done, wait) = tokio::sync::oneshot::channel();
+        crate::go::go_sync(move || {
+            let _done = done;
+            let run = || {
+                if let Err(error) = rollback() {
+                    log::warn!(error:% = error; "[kv] pessimisticRollback failed.");
+                }
+            };
+            let run = || match trace {
+                Some(trace) => crate::trace::with_trace_context_blocking(trace, run),
+                None => run(),
+            };
+            match background {
+                Some(owner) => crate::async_util::with_background_rpc_context_blocking(owner, run),
+                None => run(),
+            }
+        });
+        wait
     }
 
-    /// [`Self::pessimistic_lock_rollback`] on the caller's goroutine.
-    pub(crate) fn pessimistic_lock_rollback_blocking(
-        &mut self,
-        keys: impl Iterator<Item = Key>,
-        start_version: Timestamp,
+    /// client-go `pessimisticRollbackMutations` over a committer cloned for
+    /// the background.
+    fn pessimistic_lock_rollback(
+        &self,
+        keys: Vec<Key>,
         for_update_ts: Timestamp,
-    ) -> Result<()> {
-        let keys: Vec<_> = keys.into_iter().collect();
-        if keys.is_empty() {
-            return Ok(());
-        }
-
-        // Go `KVTxn.asyncPessimisticRollback`.
-        if let Some(value) = crate::util::eval_failpoint_blocking("beforeAsyncPessimisticRollback", crate::util::FailpointValue).ok().flatten() {
-            match value.as_string() {
-                Some("skip") => return Ok(()),
-                Some("delay") => crate::go::block_on(Box::pin(crate::go::transport::sleep(Duration::from_millis(rand::random::<u64>() % 2000)))),
-                _ => {},
-            }
-        }
-        let mut req = new_pessimistic_rollback_request(
-            keys.clone().into_iter(),
-            start_version.clone(),
-            for_update_ts,
-        );
+        interceptor: Option<crate::interceptor::RpcInterceptorChain>,
+    ) -> impl FnOnce() -> Result<()> + Send + 'static {
+        let mut req = new_pessimistic_rollback_request(keys.into_iter(), self.timestamp.clone(), for_update_ts);
         self.commit_settings
             .apply_pessimistic_rollback_request(&mut req, MAX_WRITE_EXECUTION_TIME);
         let source_retry_owner = self.options.source_retry_owner(|| {
@@ -7444,11 +7455,12 @@ impl<PdC: PdClient> Transaction<PdC> {
                 &self.commit_settings.variables,
             )
         });
+        let region_backoff = self.options.retry_options.region_backoff.clone();
         let plan = plan_with_keyspace_name(
             self.store.rpc.clone(),
             self.store.keyspace,
             self.store.keyspace_name.as_deref(),
-            self.rpc_interceptor.clone(),
+            interceptor,
             None,
             None,
             self.ru_details.clone(),
@@ -7456,33 +7468,34 @@ impl<PdC: PdClient> Transaction<PdC> {
             req,
         )
         .resolve_lock_with_context(
-            start_version,
+            self.timestamp.clone(),
             self.options.retry_options.lock_backoff.clone(),
             self.store.keyspace,
             self.lock_resolver_context().clone(),
         );
-        if let Some(owner) = source_retry_owner {
-            crate::go::block_on(plan.source_retry_owner(Arc::clone(&owner))
-                .retry_multi_region_with_source_retry_owner(
-                    self.options.retry_options.region_backoff.clone(),
-                    owner,
-                )
-                .extract_error()
-                .plan()
-                .execute_once())?;
-        } else {
-            crate::go::block_on(Box::pin(
-                plan.retry_multi_region(self.options.retry_options.region_backoff.clone())
-                    .extract_error()
-                    .plan()
-                    .execute_once(),
-            ))?;
+        move || {
+            if let Some(value) = crate::util::eval_failpoint_blocking("beforeAsyncPessimisticRollback", crate::util::FailpointValue).ok().flatten() {
+                match value.as_string() {
+                    Some("skip") => return Ok(()),
+                    Some("delay") => crate::go::block_on(Box::pin(crate::go::transport::sleep(Duration::from_millis(rand::random::<u64>() % 2000)))),
+                    _ => {},
+                }
+            }
+            match source_retry_owner {
+                Some(owner) => crate::go::block_on(Box::pin(
+                    plan.source_retry_owner(Arc::clone(&owner))
+                        .retry_multi_region_with_source_retry_owner(region_backoff, owner)
+                        .extract_error()
+                        .plan()
+                        .execute_once(),
+                ))
+                .map(drop),
+                None => crate::go::block_on(Box::pin(
+                    plan.retry_multi_region(region_backoff).extract_error().plan().execute_once(),
+                ))
+                .map(drop),
+            }
         }
-
-        for key in keys {
-            self.buffer.unlock(&key);
-        }
-        Ok(())
     }
 
     /// Checks if the transaction can perform arbitrary operations.
@@ -13892,13 +13905,11 @@ mod tests {
                 let mut transaction =
                     Transaction::new(Timestamp::from_version(1), rpc, options, Keyspace::Disable);
                 transaction.set_variables(Arc::clone(&variables));
-                transaction
-                    .pessimistic_lock_rollback(
-                        std::iter::once(Key::from(b"k".to_vec())),
-                        Timestamp::from_version(1),
-                        Timestamp::from_version(2),
-                    )
-                    .await
+                crate::go::run_sync(transaction.pessimistic_lock_rollback(
+                    vec![Key::from(b"k".to_vec())],
+                    Timestamp::from_version(2),
+                    None,
+                ))
             } else {
                 let committer = source_test_committer(
                     rpc,
@@ -14661,6 +14672,100 @@ mod tests {
         );
     }
 
+    /// Pessimistic rollbacks run in the background (client-go
+    /// `asyncPessimisticRollback`).
+    fn wait_for_rollbacks<T>(rollbacks: &Mutex<Vec<T>>, count: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while rollbacks.lock().unwrap().len() < count {
+            assert!(std::time::Instant::now() < deadline, "the rollback was not sent");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// client-go `lockKeys` rolls a failed lock back in the background; only
+    /// a retryable deadlock waits for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn source_a_failed_lock_waits_for_its_rollback_only_on_a_retryable_deadlock() {
+        for deadlock in [false, true] {
+            let rolled_back = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hook_rolled_back = Arc::clone(&rolled_back);
+            let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+                move |request: &dyn Any| {
+                    if request.is::<kvrpcpb::PessimisticRollbackRequest>() {
+                        std::thread::sleep(Duration::from_millis(300));
+                        hook_rolled_back.store(true, Ordering::SeqCst);
+                        return Ok(Box::<kvrpcpb::PessimisticRollbackResponse>::default() as Box<dyn Any>);
+                    }
+                    let error = if deadlock {
+                        kvrpcpb::KeyError {
+                            deadlock: Some(kvrpcpb::Deadlock {
+                                deadlock_key_hash: farmhash::fingerprint64(b"key"),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }
+                    } else {
+                        kvrpcpb::KeyError { abort: "aborted".to_owned(), ..Default::default() }
+                    };
+                    Ok(Box::new(kvrpcpb::PessimisticLockResponse { errors: vec![error], ..Default::default() })
+                        as Box<dyn Any>)
+                },
+            )));
+            let mut transaction = Transaction::new(
+                Timestamp::from_version(1),
+                rpc,
+                TransactionOptions::new_pessimistic()
+                    .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                    .drop_check(CheckLevel::None),
+                Keyspace::Disable,
+            );
+            let mut context = LockContext::new(2, 0, SystemTime::now());
+            transaction.lock_keys_with_context(&mut context, ["key".to_owned()]).await.unwrap_err();
+            assert_eq!(rolled_back.load(Ordering::SeqCst), deadlock);
+            while !rolled_back.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    /// client-go rolls back whatever a lock call may have locked, also when
+    /// `max_execution_time` ended it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn source_a_lock_ended_by_max_execution_time_is_rolled_back() {
+        let rollbacks = Arc::new(Mutex::new(Vec::new()));
+        let hook_rollbacks = Arc::clone(&rollbacks);
+        let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |request: &dyn Any| {
+                if let Some(request) = request.downcast_ref::<kvrpcpb::PessimisticRollbackRequest>() {
+                    hook_rollbacks.lock().unwrap().push(request.keys.clone());
+                    return Ok(Box::<kvrpcpb::PessimisticRollbackResponse>::default() as Box<dyn Any>);
+                }
+                std::thread::sleep(Duration::from_millis(60));
+                Ok(Box::new(kvrpcpb::PessimisticLockResponse {
+                    errors: vec![kvrpcpb::KeyError { abort: "aborted".to_owned(), ..Default::default() }],
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            },
+        )));
+        let mut transaction = Transaction::new(
+            Timestamp::from_version(1),
+            rpc,
+            TransactionOptions::new_pessimistic()
+                .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                .drop_check(CheckLevel::None),
+            Keyspace::Disable,
+        );
+        let mut context = LockContext::new(2, 0, SystemTime::now());
+        context.max_execution_deadline = Some(SystemTime::now() + Duration::from_millis(50));
+        let error = transaction
+            .lock_keys_with_context(&mut context, ["a".to_owned(), "b".to_owned()])
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::QueryInterruptedWithSignal(_)), "{error:?}");
+        wait_for_rollbacks(&rollbacks, 1);
+        assert_eq!(*rollbacks.lock().unwrap(), [vec![b"a".to_vec(), b"b".to_vec()]]);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn source_aggressive_invalid_conflict_is_retained_for_cancel_cleanup() {
         let rollbacks = Arc::new(Mutex::new(Vec::new()));
@@ -14709,6 +14814,7 @@ mod tests {
             .contains("LockedWithConflictTS(2) not greater than requested ForUpdateTS(2)"));
         assert!(transaction.is_in_aggressive_locking_stage("key".to_owned()));
         transaction.cancel_aggressive_locking().await.unwrap();
+        wait_for_rollbacks(&rollbacks, 1);
         assert_eq!(*rollbacks.lock().unwrap(), [(vec![b"key".to_vec()], 2)]);
     }
 
@@ -14789,6 +14895,7 @@ mod tests {
 
         let error = transaction.lock_keys(["key".to_owned()]).await.unwrap_err();
         assert!(matches!(error, Error::GrpcAPI(_)));
+        wait_for_rollbacks(&rollbacks, 1);
         assert_eq!(*rollbacks.lock().unwrap(), [vec![b"key".to_vec()]]);
         assert!(transaction.buffer.get_primary_key().is_none());
     }
