@@ -184,6 +184,131 @@ func TestCheckPrivilegeWithRoles(t *testing.T) {
 	tk.MustExec("SET ROLE r;")
 	tk.MustQuery("SELECT a FROM test.t;")
 	tk.MustGetErrCode("SELECT b FROM test.t;", mysql.ErrColumnaccessDenied)
+
+	t.Run("role account lookup", func(t *testing.T) {
+		rootTk.MustExec(`CREATE ROLE 'r_acct'@'%'`)
+		rootTk.MustExec(`GRANT SELECT ON test.* TO 'r_acct'@'%'`)
+		rootTk.MustExec(`CREATE USER 'role_acct'@'%', 'role_acct'@'127.0.0.1'`)
+		rootTk.MustExec(`GRANT ROLE_ADMIN, BACKUP_ADMIN ON *.* TO 'role_acct'@'%'`)
+		rootTk.MustExec(`GRANT 'r_acct'@'%' TO 'role_acct'@'%'`)
+		rootTk.MustExec(`SET DEFAULT ROLE 'r_acct'@'%' TO 'role_acct'@'%'`)
+
+		tkExact := testkit.NewTestKit(t, store)
+		require.NoError(t, tkExact.Session().Auth(&auth.UserIdentity{Username: "role_acct", Hostname: "127.0.0.1"}, nil, nil, nil))
+		pcExact := privilege.GetPrivilegeManager(tkExact.Session())
+		require.Empty(t, tkExact.Session().GetSessionVars().ActiveRoles)
+		require.Empty(t, pcExact.GetDefaultRoles("role_acct", "127.0.0.1"))
+		require.False(t, pcExact.HasExplicitlyGrantedDynamicPrivilege(nil, "ROLE_ADMIN", false))
+		require.False(t, pcExact.HasExplicitlyGrantedDynamicPrivilege(nil, "BACKUP_ADMIN", false))
+		require.False(t, pcExact.RequestDynamicVerification(nil, "ROLE_ADMIN", false))
+		require.False(t, pcExact.RequestDynamicVerification(nil, "BACKUP_ADMIN", false))
+		require.Error(t, tkExact.ExecToErr("GRANT 'r_acct'@'%' TO 'role_acct'@'127.0.0.1'"))
+		tkExact.MustQuery("SELECT GRANTEE, PRIVILEGE_TYPE FROM INFORMATION_SCHEMA.USER_PRIVILEGES ORDER BY GRANTEE, PRIVILEGE_TYPE").Check(testkit.Rows(
+			"'role_acct'@'127.0.0.1' USAGE",
+		))
+		require.False(t, pcExact.RequestDynamicVerificationWithUser("ROLE_ADMIN", false, &auth.UserIdentity{Username: "role_acct", Hostname: "127.0.0.1"}))
+		require.True(t, pcExact.RequestDynamicVerificationWithUser("ROLE_ADMIN", false, &auth.UserIdentity{Username: "role_acct", Hostname: "%"}))
+		require.True(t, pcExact.RequestDynamicVerificationWithUser("ROLE_ADMIN", false, &auth.UserIdentity{Username: "role_acct", Hostname: "10.0.0.1"}))
+
+		tkWild := testkit.NewTestKit(t, store)
+		require.NoError(t, tkWild.Session().Auth(&auth.UserIdentity{Username: "role_acct", Hostname: "10.0.0.1"}, nil, nil, nil))
+		pcWild := privilege.GetPrivilegeManager(tkWild.Session())
+		require.Len(t, tkWild.Session().GetSessionVars().ActiveRoles, 1)
+		require.True(t, pcWild.HasExplicitlyGrantedDynamicPrivilege(nil, "ROLE_ADMIN", false))
+		require.True(t, pcWild.HasExplicitlyGrantedDynamicPrivilege(nil, "BACKUP_ADMIN", false))
+		tkWild.MustQuery("SELECT GRANTEE, PRIVILEGE_TYPE FROM INFORMATION_SCHEMA.USER_PRIVILEGES ORDER BY GRANTEE, PRIVILEGE_TYPE").Check(testkit.Rows(
+			"'role_acct'@'%' BACKUP_ADMIN",
+			"'role_acct'@'%' ROLE_ADMIN",
+			"'role_acct'@'%' USAGE",
+		))
+
+		rootTk.MustExec(`GRANT BACKUP_ADMIN ON *.* TO 'role_acct'@'127.0.0.1'`)
+		require.True(t, pcExact.HasExplicitlyGrantedDynamicPrivilege(nil, "BACKUP_ADMIN", false))
+		require.False(t, pcExact.HasExplicitlyGrantedDynamicPrivilege(nil, "ROLE_ADMIN", false))
+
+		rootTk.MustExec(`CREATE USER 'role_case'@'example.com', 'role_case'@'%'`)
+		rootTk.MustExec(`GRANT ROLE_ADMIN ON *.* TO 'role_case'@'%'`)
+		rootTk.MustExec(`INSERT INTO mysql.global_grants (USER, HOST, PRIV, WITH_GRANT_OPTION) VALUES ('role_case', 'Example.COM', 'BACKUP_ADMIN', 'N')`)
+		rootTk.MustExec(`FLUSH PRIVILEGES`)
+		tkCase := testkit.NewTestKit(t, store)
+		require.NoError(t, tkCase.Session().Auth(&auth.UserIdentity{Username: "role_case", Hostname: "example.com"}, nil, nil, nil))
+		pcCase := privilege.GetPrivilegeManager(tkCase.Session())
+		require.True(t, pcCase.HasExplicitlyGrantedDynamicPrivilege(nil, "BACKUP_ADMIN", false))
+		require.False(t, pcCase.HasExplicitlyGrantedDynamicPrivilege(nil, "ROLE_ADMIN", false))
+		require.True(t, pcCase.RequestDynamicVerificationWithUser("BACKUP_ADMIN", false, &auth.UserIdentity{Username: "role_case", Hostname: "EXAMPLE.COM"}))
+		require.False(t, pcCase.RequestDynamicVerificationWithUser("ROLE_ADMIN", false, &auth.UserIdentity{Username: "role_case", Hostname: "EXAMPLE.COM"}))
+
+		rootTk.MustExec("CREATE USER 'role_unicode'@'localhost', 'role_unicode'@'localho\u017ft'")
+		rootTk.MustExec("GRANT BACKUP_ADMIN ON *.* TO 'role_unicode'@'localho\u017ft'")
+		tkUnicode := testkit.NewTestKit(t, store)
+		require.NoError(t, tkUnicode.Session().Auth(&auth.UserIdentity{Username: "role_unicode", Hostname: "localhost"}, nil, nil, nil))
+		pcUnicode := privilege.GetPrivilegeManager(tkUnicode.Session())
+		require.False(t, pcUnicode.HasExplicitlyGrantedDynamicPrivilege(nil, "BACKUP_ADMIN", false))
+		require.False(t, pcUnicode.RequestDynamicVerificationWithUser("BACKUP_ADMIN", false, &auth.UserIdentity{Username: "role_unicode", Hostname: "localhost"}))
+		require.True(t, pcUnicode.RequestDynamicVerificationWithUser("BACKUP_ADMIN", false, &auth.UserIdentity{Username: "role_unicode", Hostname: "localho\u017ft"}))
+
+		rootTk.MustExec(`CREATE DATABASE role_view_db`)
+		rootTk.MustExec(`CREATE TABLE role_view_db.t (a INT)`)
+		rootTk.MustExec(`INSERT INTO role_view_db.t VALUES (1)`)
+		rootTk.MustExec(`CREATE ROLE 'r_view'@'%'`)
+		rootTk.MustExec(`GRANT SELECT ON role_view_db.t TO 'r_view'@'%'`)
+		rootTk.MustExec(`CREATE USER 'role_view'@'%', 'role_view'@'127.0.0.1', 'role_invoker'@'%'`)
+		rootTk.MustExec(`GRANT 'r_view'@'%' TO 'role_view'@'%'`)
+		rootTk.MustExec(`SET DEFAULT ROLE 'r_view'@'%' TO 'role_view'@'%'`)
+		rootTk.MustExec(`GRANT CREATE VIEW ON role_view_db.* TO 'role_view'@'%', 'role_view'@'127.0.0.1'`)
+		rootTk.MustExec(`GRANT SELECT ON role_view_db.t TO 'role_view'@'127.0.0.1'`)
+		rootTk.MustExec(`GRANT SELECT ON role_view_db.* TO 'role_invoker'@'%'`)
+
+		tkViewWild := testkit.NewTestKit(t, store)
+		require.NoError(t, tkViewWild.Session().Auth(&auth.UserIdentity{Username: "role_view", Hostname: "10.0.0.2"}, nil, nil, nil))
+		tkViewWild.MustExec(`CREATE VIEW role_view_db.v_wild AS SELECT a FROM role_view_db.t`)
+
+		tkViewExact := testkit.NewTestKit(t, store)
+		require.NoError(t, tkViewExact.Session().Auth(&auth.UserIdentity{Username: "role_view", Hostname: "127.0.0.1"}, nil, nil, nil))
+		tkViewExact.MustExec(`CREATE VIEW role_view_db.v_exact AS SELECT a FROM role_view_db.t`)
+		rootTk.MustExec(`REVOKE SELECT ON role_view_db.t FROM 'role_view'@'127.0.0.1'`)
+
+		tkInvoker := testkit.NewTestKit(t, store)
+		require.NoError(t, tkInvoker.Session().Auth(&auth.UserIdentity{Username: "role_invoker", Hostname: "127.0.0.1"}, nil, nil, nil))
+		tkInvoker.MustQuery(`SELECT a FROM role_view_db.v_wild`).Check(testkit.Rows("1"))
+		require.Error(t, tkInvoker.ExecToErr(`SELECT a FROM role_view_db.v_exact`))
+
+		rootTk.MustExec(`CREATE USER 'role_empty'@'', 'role_empty'@'10.0.%'`)
+		rootTk.MustExec(`GRANT ROLE_ADMIN ON *.* TO 'role_empty'@'10.0.%'`)
+		require.False(t, pcExact.RequestDynamicVerificationWithUser("ROLE_ADMIN", false, &auth.UserIdentity{
+			Username:     "role_empty",
+			Hostname:     "10.0.1.2",
+			AuthUsername: "role_empty",
+			AuthHostname: "",
+		}))
+
+		rootTk.MustExec(`CREATE ROLE 'r_drop'@'%'`)
+		rootTk.MustExec(`CREATE USER 'role_drop'@'%', 'role_drop'@'127.0.0.1'`)
+		rootTk.MustExec(`GRANT SUPER, SELECT ON *.* TO 'role_drop'@'%'`)
+		rootTk.MustExec(`GRANT 'r_drop'@'%' TO 'role_drop'@'%'`)
+		tkDrop := testkit.NewTestKit(t, store)
+		require.NoError(t, tkDrop.Session().Auth(&auth.UserIdentity{Username: "role_drop", Hostname: "127.0.0.1"}, nil, nil, nil))
+		pcDrop := privilege.GetPrivilegeManager(tkDrop.Session())
+		rootTk.MustExec(`DROP USER 'role_drop'@'127.0.0.1'`)
+		require.False(t, pcDrop.RequestVerification(nil, "", "", "", mysql.SuperPriv))
+		require.False(t, pcDrop.RequestVerification(nil, "role_view_db", "t", "", mysql.SelectPriv))
+		require.False(t, pcDrop.RequestDynamicVerification(nil, "ROLE_ADMIN", false))
+		require.False(t, pcDrop.DBIsVisible(nil, "role_view_db"))
+		require.Error(t, tkDrop.ExecToErr(`SET ROLE 'r_drop'@'%'`))
+
+		rootTk.MustExec(`CREATE ROLE 'r_pat'@'%'`)
+		rootTk.MustExec(`CREATE USER 'role_pat'@'10.0._', 'role_pat'@'10.0.%'`)
+		rootTk.MustExec(`GRANT SUPER, SELECT ON *.* TO 'role_pat'@'10.0._'`)
+		rootTk.MustExec(`GRANT 'r_pat'@'%' TO 'role_pat'@'10.0._'`)
+		tkPat := testkit.NewTestKit(t, store)
+		require.NoError(t, tkPat.Session().Auth(&auth.UserIdentity{Username: "role_pat", Hostname: "10.0.123"}, nil, nil, nil))
+		pcPat := privilege.GetPrivilegeManager(tkPat.Session())
+		require.False(t, pcPat.RequestVerification(nil, "", "", "", mysql.SuperPriv))
+		require.False(t, pcPat.RequestVerification(nil, "role_view_db", "t", "", mysql.SelectPriv))
+		require.False(t, pcPat.RequestDynamicVerification(nil, "ROLE_ADMIN", false))
+		require.False(t, pcPat.DBIsVisible(nil, "role_view_db"))
+		require.Error(t, tkPat.ExecToErr(`SET ROLE 'r_pat'@'%'`))
+	})
 }
 
 // TestErrorMessage checks that the identity in error messages matches the mysql.user table one.
@@ -1744,6 +1869,24 @@ func TestInfoSchemaUserAttributes(t *testing.T) {
 	tk.MustQuery(`SELECT user FROM information_schema.user_attributes ORDER BY user`).Check(testkit.Rows(
 		"uacreateonly", "uanobody", "uaselectonmysql", "uaselectonmysqluser", "uavictim",
 	))
+
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec("GRANT CREATE USER ON *.* TO uasystemholder")
+	authLocalhost("uasystemholder")
+	tk.MustQuery(`SELECT user FROM information_schema.user_attributes ORDER BY user`).Check(testkit.Rows(
+		"root", "uacreateonly", "uanobody", "uaroot", "uaselectonmysql", "uaselectonmysqluser", "uasystemholder", "uavictim",
+	))
+
+	rootTk.MustExec(`CREATE USER 'ua_acct'@'%' ATTRIBUTE '{"k":"wild"}'`)
+	rootTk.MustExec(`CREATE USER 'ua_acct'@'127.0.0.1' ATTRIBUTE '{"k":"exact"}'`)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "ua_acct", Hostname: "127.0.0.1"}, nil, nil, nil))
+	tk.MustQuery(`SELECT user, host FROM information_schema.user_attributes ORDER BY user, host`).Check(testkit.Rows(
+		"ua_acct 127.0.0.1",
+	))
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "ua_acct", Hostname: "10.0.0.1"}, nil, nil, nil))
+	tk.MustQuery(`SELECT user, host FROM information_schema.user_attributes ORDER BY user, host`).Check(testkit.Rows(
+		"ua_acct %",
+	))
 }
 
 // Issues https://github.com/pingcap/tidb/issues/25972 and https://github.com/pingcap/tidb/issues/26451
@@ -2465,7 +2608,7 @@ func TestSQLVariableAccelerateUserCreationUpdate(t *testing.T) {
 	tk.MustExec("create user aaa")
 	handle := dom.PrivilegeHandle()
 	priv := handle.Get()
-	require.False(t, priv.RequestVerification(nil, "bbb", "%", "test", "", "", mysql.SelectPriv))
+	require.False(t, priv.RequestVerificationForTest(nil, "bbb", "%", "test", "", "", mysql.SelectPriv))
 
 	// 2. change the variable and check
 	tk.MustExec("set @@global.tidb_accelerate_user_creation_update = on")
@@ -2475,19 +2618,19 @@ func TestSQLVariableAccelerateUserCreationUpdate(t *testing.T) {
 	// trigger priv reload, but data for bbb is not really loaded
 	tk.MustExec("grant select on test.* to bbb")
 	priv = handle.Get()
-	require.True(t, priv.RequestVerification(nil, "bbb", "%", "test", "", "", mysql.SelectPriv))
+	require.True(t, priv.RequestVerificationForTest(nil, "bbb", "%", "test", "", "", mysql.SelectPriv))
 	tk1 := testkit.NewTestKit(t, store)
 	// if user bbb login, everything works as expected
 	require.NoError(t, tk1.Session().Auth(&auth.UserIdentity{Username: "bbb", Hostname: "localhost"}, nil, nil, nil))
 	priv = handle.Get()
-	require.True(t, priv.RequestVerification(nil, "bbb", "%", "test", "", "", mysql.SelectPriv))
+	require.True(t, priv.RequestVerificationForTest(nil, "bbb", "%", "test", "", "", mysql.SelectPriv))
 
 	// 3. change the variable and check again
 	tk.MustExec("set @@global.tidb_accelerate_user_creation_update = off")
 	tk.MustQuery("select @@global.tidb_accelerate_user_creation_update").Check(testkit.Rows("0"))
 	tk.MustExec("drop user aaa")
 	priv = handle.Get()
-	require.True(t, priv.RequestVerification(nil, "bbb", "%", "test", "", "", mysql.SelectPriv))
+	require.True(t, priv.RequestVerificationForTest(nil, "bbb", "%", "test", "", "", mysql.SelectPriv))
 }
 
 func TestSelectColumnPrivilege(t *testing.T) {
