@@ -187,18 +187,18 @@ type clientConn struct {
 	metricCache           generic.ScopedCache[[2]string, string, connSQLMetricObservers]
 	queryTotalOKCache     generic.ScopedCache[string, byte, prometheus.Counter]
 	queryBySQLTypeOKCache generic.ScopedCache[string, queryTotalSQLTypeKey, prometheus.Counter]
-	tlsConn               *tls.Conn               // TLS connection, nil if not TLS.
-	tlsConnState *tls.ConnectionState    // forwarded TLS state from gateway when starter mode is enabled.
-	server       *Server                 // a reference of server instance.
-	capability   uint32                  // client capability affects the way server handles client request.
-	connectionID uint64                  // atomically allocated by a global variable, unique in process scope.
-	user         string                  // user of the client.
-	dbname       string                  // default database name.
-	salt         []byte                  // random bytes used for authentication.
-	alloc        arena.Allocator         // an memory allocator for reducing memory allocation.
-	chunkAlloc   chunk.Allocator
-	lastCommand  packetio.Command // latest command, currently used for logging errors.
-	querySQLType string           // SQL type of the current command, if known.
+	tlsConn               *tls.Conn            // TLS connection, nil if not TLS.
+	tlsConnState          *tls.ConnectionState // forwarded TLS state from gateway when starter mode is enabled.
+	server                *Server              // a reference of server instance.
+	capability            uint32               // client capability affects the way server handles client request.
+	connectionID          uint64               // atomically allocated by a global variable, unique in process scope.
+	user                  string               // user of the client.
+	dbname                string               // default database name.
+	salt                  []byte               // random bytes used for authentication.
+	alloc                 arena.Allocator      // an memory allocator for reducing memory allocation.
+	chunkAlloc            chunk.Allocator
+	lastCommand           packetio.Command // latest command, currently used for logging errors.
+	querySQLType          string           // SQL type of the current command, if known.
 	// ShowProcess() and mysql.ComChangeUser both visit this field, ShowProcess() read information through
 	// the TiDBContext and mysql.ComChangeUser re-create it, so a lock is required here.
 	ctx struct {

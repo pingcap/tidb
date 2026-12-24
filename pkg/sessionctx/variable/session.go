@@ -1976,6 +1976,11 @@ type SessionVars struct {
 	// QueryDurationObsCache caches QueryDurationHistogram observers per SQL type
 	// under the session's active (dbName, resourceGroup) scope.
 	QueryDurationObsCache generic.ScopedCache[[2]string, string, interface{ Observe(float64) }]
+
+	// oomPanicAction and oomLogAction reuse session-level MemTracker OOM actions
+	// across statements instead of heap-allocating a new action per statement.
+	oomPanicAction memory.PanicOnExceed
+	oomLogAction   memory.LogOnExceed
 }
 
 // ResetRelevantOptVarsAndFixes resets the relevant optimizer variables and fixes.
@@ -3387,24 +3392,31 @@ type lazyTxnInfo struct {
 	encoded string
 	scope   string
 	startTS uint64
+	mu      sync.Mutex
 	pending bool
 }
 
 func (l *lazyTxnInfo) setPending(scope string, startTS uint64) {
+	l.mu.Lock()
 	l.encoded = ""
 	l.scope = scope
 	l.startTS = startTS
 	l.pending = true
+	l.mu.Unlock()
 }
 
 func (l *lazyTxnInfo) setEncoded(info string) {
+	l.mu.Lock()
 	l.encoded = info
 	l.scope = ""
 	l.startTS = 0
 	l.pending = false
+	l.mu.Unlock()
 }
 
 func (l *lazyTxnInfo) get() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.pending {
 		b, err := json.Marshal(lazyTxnInfoPayload{
 			TxnScope: l.scope,
@@ -3416,6 +3428,20 @@ func (l *lazyTxnInfo) get() string {
 		l.pending = false
 	}
 	return l.encoded
+}
+
+// InitOOMPanicAction resets and returns the session's reusable PanicOnExceed action.
+// Callers must unbind any previous action from MemTracker before resetting it.
+func (s *SessionVars) InitOOMPanicAction(logHook func(uint64)) *memory.PanicOnExceed {
+	s.oomPanicAction.Reset(s.ConnectionID, s.MemTracker.Killer, logHook)
+	return &s.oomPanicAction
+}
+
+// InitOOMLogAction resets and returns the session's reusable LogOnExceed action.
+// Callers must unbind any previous action from MemTracker before resetting it.
+func (s *SessionVars) InitOOMLogAction(logHook func(uint64)) *memory.LogOnExceed {
+	s.oomLogAction.Reset(s.ConnectionID, logHook)
+	return &s.oomLogAction
 }
 
 // SetPendingLastTxnInfo records pending transaction info without allocating or encoding JSON eagerly.

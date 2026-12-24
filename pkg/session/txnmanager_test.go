@@ -18,12 +18,14 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/pingcap/tidb/pkg/util/traceevent"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zapcore"
 )
@@ -184,4 +186,79 @@ func TestSlowTxnEventsResetReleasesSQL(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTxnEndDiagnosticsWhenTrackingDisabledAtStart(t *testing.T) {
+	store, dom := CreateStoreAndBootstrap(t)
+	t.Cleanup(func() {
+		dom.Close()
+		require.NoError(t, store.Close())
+	})
+	se, err := createSession(store)
+	require.NoError(t, err)
+	t.Cleanup(func() { se.Close() })
+	se.GetSessionVars().ConnectionID = 424242
+
+	MustExec(t, se, "begin")
+	manager := sessiontxn.GetTxnManager(se).(*txnManager)
+
+	// Simulate production transaction entry when SlowTxnThreshold == 0 and TxnLifecycle tracing is off.
+	manager.trackingEvents = false
+	clear(manager.events)
+	manager.events = manager.events[:0]
+	manager.enterTxnInstant = time.Now().Add(-20 * time.Millisecond)
+
+	// Statement event capture remains skipped while trackingEvents is false.
+	MustExec(t, se, "select 1")
+	require.Empty(t, manager.events)
+
+	// Enable TxnLifecycle tracing and SlowTxnThreshold mid-transaction before commit.
+	prevMode := traceevent.CurrentMode()
+	_, err = traceevent.SetMode(traceevent.ModeBase)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = traceevent.SetMode(prevMode)
+	})
+
+	var conf traceevent.FlightRecorderConfig
+	conf.Initialize()
+	conf.EnabledCategories = []string{"txn_lifecycle"}
+	require.NoError(t, traceevent.StartLogFlightRecorder(&conf))
+	t.Cleanup(func() {
+		if fr := traceevent.GetFlightRecorder(); fr != nil {
+			fr.Close()
+		}
+	})
+	traceevent.FlightRecorder().DiscardOrFlush()
+	se.GetSessionVars().SlowTxnThreshold = 5
+
+	MustExec(t, se, "commit")
+
+	events := traceevent.FlightRecorder().Snapshot()
+	var found bool
+	for _, ev := range events {
+		if ev.Name != "txn.end" {
+			continue
+		}
+		var connID uint64
+		var slow bool
+		var dur time.Duration
+		for _, f := range ev.Fields {
+			switch f.Key {
+			case "conn_id":
+				connID = uint64(f.Integer)
+			case "slow":
+				slow = f.Integer == 1
+			case "duration":
+				dur = time.Duration(f.Integer)
+			}
+		}
+		if connID == 424242 {
+			found = true
+			require.True(t, slow)
+			require.GreaterOrEqual(t, dur, 20*time.Millisecond)
+			break
+		}
+	}
+	require.True(t, found, "expected txn.end trace event even when trackingEvents started false")
 }

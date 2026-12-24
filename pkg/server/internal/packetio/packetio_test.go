@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -918,4 +919,58 @@ func TestPooledZstdEncoderHoldsTheTablesOfOneEncoder(t *testing.T) {
 	encoder.EncodeAll(bytes.Repeat([]byte("abc"), 1000), nil)
 	runtime.ReadMemStats(&after)
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(8<<20))
+}
+
+type deadlineCountingConn struct {
+	*testutil.BytesConn
+	deadlines []time.Time
+}
+
+func (c *deadlineCountingConn) SetReadDeadline(t time.Time) error {
+	c.deadlines = append(c.deadlines, t)
+	return nil
+}
+
+func TestPacketIOEnsureReadDeadline(t *testing.T) {
+	// Two small packets delivered in one read chunk:
+	// Packet 1 (seq 0): payload "hi" (len 2)
+	// Packet 2 (seq 1): payload "ok" (len 2)
+	raw := []byte{
+		2, 0, 0, 0, 'h', 'i',
+		2, 0, 0, 1, 'o', 'k',
+		2, 0, 0, 2, 'z', 'z',
+	}
+	conn := &deadlineCountingConn{BytesConn: &testutil.BytesConn{Buffer: *bytes.NewBuffer(raw)}}
+	pkt := New(util.NewBufferedReadConn(conn))
+
+	// Zero timeout disarms once on the first unbuffered read, skips buffered reads.
+	data, err := pkt.ReadPacket()
+	require.NoError(t, err)
+	require.Equal(t, []byte("hi"), data)
+	require.Len(t, conn.deadlines, 1)
+	require.True(t, conn.deadlines[0].IsZero())
+
+	// Second packet is already buffered in BufferedReadConn, so no SetReadDeadline call occurs.
+	pkt.SetReadTimeout(time.Second)
+	data, err = pkt.ReadPacket()
+	require.NoError(t, err)
+	require.Equal(t, []byte("ok"), data)
+	require.Len(t, conn.deadlines, 1)
+
+	// Drain remaining buffered packet cleanly.
+	data, err = pkt.ReadPacket()
+	require.NoError(t, err)
+	require.Equal(t, []byte("zz"), data)
+	require.Len(t, conn.deadlines, 1)
+
+	// Unbuffered read with positive timeout arms deadline; subsequent zero timeout disarms once.
+	conn2 := &deadlineCountingConn{BytesConn: &testutil.BytesConn{Buffer: *bytes.NewBuffer([]byte{1, 0, 0, 0, 'a'})}}
+	pkt.SetBufferedReadConn(util.NewBufferedReadConn(conn2))
+	pkt.SetSequence(0)
+	pkt.SetReadTimeout(time.Second)
+	data, err = pkt.ReadPacket()
+	require.NoError(t, err)
+	require.Equal(t, []byte("a"), data)
+	require.Len(t, conn2.deadlines, 1)
+	require.False(t, conn2.deadlines[0].IsZero())
 }

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -610,10 +611,22 @@ func TestSessionGetterFuncs(t *testing.T) {
 	require.Equal(t, vars.GetLastTxnInfo(), val)
 
 	vars.SetPendingLastTxnInfo("global", 12345)
-	val, err = vars.GetSessionOrGlobalSystemVar(context.Background(), vardef.TiDBLastTxnInfo)
-	require.NoError(t, err)
-	require.Contains(t, val, `"txn_scope":"global"`)
-	require.Contains(t, val, `"start_ts":12345`)
+	var wg sync.WaitGroup
+	results := make([]string, 8)
+	for i := range results {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			v, e := vars.GetSessionOrGlobalSystemVar(context.Background(), vardef.TiDBLastTxnInfo)
+			require.NoError(t, e)
+			results[idx] = v
+		}(i)
+	}
+	wg.Wait()
+	for _, r := range results {
+		require.Contains(t, r, `"txn_scope":"global"`)
+		require.Contains(t, r, `"start_ts":12345`)
+	}
 	vars.SetLastTxnInfo(`{"txn_scope":"local","start_ts":99}`)
 	val, err = vars.GetSessionOrGlobalSystemVar(context.Background(), vardef.TiDBLastTxnInfo)
 	require.NoError(t, err)

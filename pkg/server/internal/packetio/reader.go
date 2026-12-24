@@ -144,11 +144,14 @@ func (p *PacketIO) handleReadRequest(loop *packetReadLoop, kind packetReadKind) 
 	loop.wakeMu.Unlock()
 	result := packetReadResult{err: err}
 	if err == nil {
+		p.deadlineState = deadlineDisarmed
 		result = p.decodeRead(kind)
 	}
 	// Never leave wait_timeout armed during query execution. A permanent
 	// KILL interrupt cannot be cleared by this call.
-	if err := p.bufReadConn.SetReadDeadline(time.Time{}); result.err == nil {
+	if err := p.bufReadConn.SetReadDeadline(time.Time{}); err == nil {
+		p.deadlineState = deadlineDisarmed
+	} else if result.err == nil {
 		result.err = err
 	}
 	return result

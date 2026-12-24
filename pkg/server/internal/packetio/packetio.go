@@ -58,6 +58,14 @@ import (
 
 const defaultWriterSize = 16 * 1024
 
+type deadlineState uint8
+
+const (
+	deadlineUnknown deadlineState = iota
+	deadlineDisarmed
+	deadlineArmed
+)
+
 // PacketIO is a helper to read and write data in packet format.
 // MySQL Packets: https://dev.mysql.com/doc/internals/en/mysql-packet.html
 type PacketIO struct {
@@ -67,8 +75,6 @@ type PacketIO struct {
 	compressedWriter *compressedWriter
 	compressedReader *compressedReader
 	readTimeout      time.Duration
-	armedTimeout     time.Duration
-	deadlineArmed    bool
 	// maxAllowedPacket is the maximum size of one packet in ReadPacket.
 	maxAllowedPacket uint64
 	// accumulatedLength count the length of totally received 'payload' in ReadPacket.
@@ -77,12 +83,13 @@ type PacketIO struct {
 	zstdLevel            zstd.EncoderLevel
 	sequence             uint8
 	compressedSequence   uint8
+	deadlineState        deadlineState
 }
 
 // New creates a new PacketIO reading from the given *util.BufferedReadConn,
 // with the max allowed packet taken from the global config.
 func New(bufReadConn *util.BufferedReadConn) *PacketIO {
-	p := &PacketIO{sequence: 0, compressionAlgorithm: mysql.CompressionNone, compressedSequence: 0, zstdLevel: 3, armedTimeout: -1}
+	p := &PacketIO{sequence: 0, compressionAlgorithm: mysql.CompressionNone, compressedSequence: 0, zstdLevel: 3}
 	p.SetBufferedReadConn(bufReadConn)
 	p.SetMaxAllowedPacket(config.GetMaxAllowedPacket())
 	return p
@@ -140,8 +147,7 @@ func (p *PacketIO) SetCompressionAlgorithm(ca int) {
 func (p *PacketIO) SetBufferedReadConn(bufReadConn *util.BufferedReadConn) {
 	p.bufReadConn = bufReadConn
 	p.bufWriter = bufio.NewWriterSize(bufReadConn, defaultWriterSize)
-	p.deadlineArmed = false
-	p.armedTimeout = -1
+	p.deadlineState = deadlineUnknown
 }
 
 // SetReadTimeout sets the read timeout of PacketIO.
@@ -154,20 +160,18 @@ func (p *PacketIO) ensureReadDeadline(needed int) error {
 		return nil
 	}
 	if p.readTimeout <= 0 {
-		if p.deadlineArmed || p.armedTimeout < 0 {
+		if p.deadlineState != deadlineDisarmed {
 			if err := p.bufReadConn.SetReadDeadline(time.Time{}); err != nil {
 				return err
 			}
-			p.deadlineArmed = false
-			p.armedTimeout = 0
+			p.deadlineState = deadlineDisarmed
 		}
 		return nil
 	}
 	if err := p.bufReadConn.SetReadDeadline(time.Now().Add(p.readTimeout)); err != nil {
 		return err
 	}
-	p.deadlineArmed = true
-	p.armedTimeout = p.readTimeout
+	p.deadlineState = deadlineArmed
 	return nil
 }
 

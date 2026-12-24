@@ -199,7 +199,18 @@ func (m *txnManager) EnterNewTxn(ctx context.Context, r *sessiontxn.EnterNewTxnR
 	m.trackingEvents = intest.InTest || m.sctx.GetSessionVars().SlowTxnThreshold > 0 || traceevent.IsEnabled(traceevent.TxnLifecycle)
 	if m.trackingEvents {
 		m.resetEvents()
+		if m.lastInstant.IsZero() {
+			m.lastInstant = m.enterTxnInstant
+		}
 		m.recordEvent("enter txn")
+	} else {
+		if len(m.events) > 0 {
+			clear(m.events)
+			m.events = m.events[:0]
+			m.deferredSQLBytes = 0
+		}
+		m.enterTxnInstant = time.Now()
+		m.lastInstant = time.Time{}
 	}
 	return nil
 }
@@ -207,18 +218,22 @@ func (m *txnManager) EnterNewTxn(ctx context.Context, r *sessiontxn.EnterNewTxnR
 func (m *txnManager) OnTxnEnd() {
 	m.ctxProvider = nil
 	m.stmtNode = nil
-	if !m.trackingEvents {
+
+	threshold := m.sctx.GetSessionVars().SlowTxnThreshold
+	traceEnabled := traceevent.IsEnabled(traceevent.TxnLifecycle)
+	if !m.trackingEvents && threshold == 0 && !traceEnabled {
 		return
 	}
 
-	m.events = append(m.events, event{event: "txn end", duration: time.Since(m.lastInstant)})
+	if m.trackingEvents {
+		m.events = append(m.events, event{event: "txn end", duration: time.Since(m.lastInstant)})
+	}
 
 	duration := time.Since(m.enterTxnInstant)
-	threshold := m.sctx.GetSessionVars().SlowTxnThreshold
 	slow := threshold > 0 && uint64(duration.Milliseconds()) >= threshold
 
 	// Emit txn.end trace event
-	if traceevent.IsEnabled(traceevent.TxnLifecycle) {
+	if traceEnabled {
 		sessVars := m.sctx.GetSessionVars()
 		traceevent.TraceEvent(context.Background(), traceevent.TxnLifecycle, "txn.end",
 			zap.Duration("duration", duration),
@@ -236,13 +251,15 @@ func (m *txnManager) OnTxnEnd() {
 			zap.Objects("events", m.events),
 		)
 	}
-	// Release raw SQL retained for lazy redaction, including in the slice's backing array.
-	clear(m.events)
-	m.events = m.events[:0]
-	m.deferredSQLBytes = 0
+	if m.trackingEvents {
+		// Release raw SQL retained for lazy redaction, including in the slice's backing array.
+		clear(m.events)
+		m.events = m.events[:0]
+		m.deferredSQLBytes = 0
 
-	m.lastInstant = time.Now()
-	m.trackingEvents = false
+		m.lastInstant = time.Now()
+		m.trackingEvents = false
+	}
 }
 
 func (m *txnManager) GetCurrentStmt() ast.StmtNode {

@@ -94,12 +94,10 @@ func (d *ResultEncoder) CharsetName() string {
 func (d *ResultEncoder) CleanForReuse() {
 	d.dataEncoding = nil
 	d.dataIsBinary = false
-	if d.buffer != nil {
-		if d.buffer.Cap() <= 4096 {
-			d.buffer.Reset()
-		} else {
-			d.buffer = &bytes.Buffer{}
-		}
+	if d.buffer == nil || d.buffer.Cap() > 4096 {
+		d.buffer = &bytes.Buffer{}
+	} else {
+		d.buffer.Reset()
 	}
 	if cap(d.scratch) <= 4096 {
 		d.scratch = d.scratch[:0]
