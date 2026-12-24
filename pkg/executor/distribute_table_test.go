@@ -379,6 +379,12 @@ func TestShowTableDistributions(t *testing.T) {
 	tk.MustQuery("show table t1 distributions").Check(testkit.Rows("t1 1 tikv 1 3 100 10 1 "+
 		"1000 100 10 1000 10000 100", "t1 2 tikv 1 3 100 10 1 1000 100 10 1000 10000 100"))
 
+	user := newDistributionUser(t, store, tk)
+	require.EqualError(t, user.ExecToErr("show table test.t1 distributions"),
+		"[planner:1142]SHOW command denied to user 'dist_user'@'localhost' for table 't1'")
+	tk.MustExec("grant alter on test.t1 to 'dist_user'@'localhost'")
+	user.MustQuery("show table test.t1 distributions").Check(tk.MustQuery("show table t1 distributions").Rows())
+
 	// test for partition table distributions
 	tk.MustExec("create table tp1 (id int) PARTITION BY RANGE (id) (" +
 		"PARTITION p0 VALUES LESS THAN (100)," +
