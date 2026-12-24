@@ -426,14 +426,62 @@ func TestCreateMaterializedViewRejectsUnsupportedSelectClauses(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := newMViewTestKit(t, store)
 	tk.MustExec("use test")
-	tk.MustExec("create table t (a int not null, b int not null)")
+	tk.MustExec("create table t (a int not null, b int not null default 1, v int default null)")
 	tk.MustExec("create materialized view log on t (a, b)")
+	tk.MustExec("insert into t (a) values (1)")
+	tk.MustQuery("select b, default(b) from t").Check(testkit.Rows("1 1"))
+
+	tk.MustExec(`create table t_gen (
+		k int not null, v int default 1,
+		g int as (default(v)) virtual,
+		x int as (coalesce(default(v), 0)) virtual, h int as (x + 1) virtual,
+		s int as (default(v)) stored, i int as (s + 1) virtual)`)
+	tk.MustExec("create materialized view log on t_gen (k, v, g, h, s, i)")
+	tk.MustExec("insert into t_gen (k) values (1)")
+	// Stored values stop the dependency chain. The unused virtual columns must not block this view.
+	tk.MustExec("create materialized view mv_stored (k, cnt) as select k, count(1) from t_gen where s = 1 and i = 2 group by k")
+	tk.MustQuery("select * from mv_stored").Check(testkit.Rows("1 1"))
 
 	tests := []struct {
 		name    string
 		sql     string
 		errPart string
 	}{
+		{
+			name:    "default comparison",
+			sql:     "create materialized view mv_default_cmp (a, cnt) as select a, count(1) from t where b <=> default(b) group by a",
+			errPart: "does not support DEFAULT",
+		},
+		{
+			name:    "nested default on unlogged column",
+			sql:     "create materialized view mv_default_nested (a, cnt) as select a, count(1) from t where coalesce(default(v), 0) = 0 group by a",
+			errPart: "does not support DEFAULT",
+		},
+		{
+			name:    "default aggregate argument",
+			sql:     "create materialized view mv_default_agg (a, s, cnt) as select a, sum(default(b)), count(1) from t group by a",
+			errPart: "does not support DEFAULT",
+		},
+		{
+			name:    "default group key",
+			sql:     "create materialized view mv_default_key (a, cnt) as select default(b), count(1) from t group by default(b)",
+			errPart: "does not support DEFAULT",
+		},
+		{
+			name:    "default in virtual predicate column",
+			sql:     "create materialized view mv_gen_filter (k, cnt) as select k, count(1) from t_gen where v = 1 and g = 1 group by k",
+			errPart: "does not support DEFAULT",
+		},
+		{
+			name:    "default through an unlogged virtual column",
+			sql:     "create materialized view mv_gen_key (h, cnt) as select h, count(1) from t_gen group by h",
+			errPart: "does not support DEFAULT",
+		},
+		{
+			name:    "default in virtual aggregate input",
+			sql:     "create materialized view mv_gen_count (k, c, cnt) as select k, count(h), count(1) from t_gen group by k",
+			errPart: "does not support DEFAULT",
+		},
 		{
 			name:    "distinct",
 			sql:     "create materialized view mv_distinct (a, cnt) as select distinct a, count(1) from t group by a",

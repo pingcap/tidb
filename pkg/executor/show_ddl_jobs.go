@@ -218,7 +218,9 @@ func (e *DDLJobRetriever) appendJobToChunk(req *chunk.Chunk, job *model.Job, che
 				tableName = arg.NewTableName.L
 			}
 		}
-		if job.BinlogInfo.MultipleTableInfos != nil {
+		// ALTER targets the base table. Dependent MVs and logs in the job history
+		// must not change its displayed name or the table used for privilege checks.
+		if job.BinlogInfo.MultipleTableInfos != nil && job.Type != model.ActionModifyColumn && job.Type != model.ActionMultiSchemaChange {
 			tablenames := new(strings.Builder)
 			for i, affect := range job.BinlogInfo.MultipleTableInfos {
 				if i > 0 {
