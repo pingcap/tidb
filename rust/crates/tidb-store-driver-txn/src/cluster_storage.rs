@@ -61,7 +61,7 @@
 use tidb_kv::mem_buffer::MemBufferSnapshot;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError};
 use tidb_goruntime::sync::{Mutex, RwLock};
 
@@ -104,12 +104,14 @@ fn empty_memdb() -> &'static tikv_client::transaction::unionstore::MemDb {
     EMPTY.get_or_init(tikv_client::transaction::unionstore::MemDb::new)
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct NativeMemBuffer {
-    /// Lazily initialized only if an unbound buffer actually stages writes or
-    /// checkpoints. Read-only statements and bound transactions never allocate
-    /// a local MemDB.
+    /// The MemDB of a buffer that writes without a transaction, made by its
+    /// first write. A pending transaction has none, as in Go.
     local: OnceLock<Arc<tikv_client::transaction::unionstore::MemDb>>,
+    /// The stages taken before there is a MemDB: the ones a statement opened
+    /// while its transaction was pending (see [`init_stmt_buf`]).
+    pending_stages: AtomicUsize,
     bound: Option<(u64, NativeMemDb)>,
     /// The footprint hook a statement installed while its transaction was
     /// still pending: Go installs it right after `ActivateTxn`
@@ -129,7 +131,28 @@ fn buffer_error(error: Box<dyn std::error::Error + Send + Sync>) -> StorageError
 
 impl NativeMemBuffer {
     fn is_untouched(&self) -> bool {
-        self.bound.is_none() && self.pending_hook.is_none() && self.local.get().is_none()
+        self.bound.is_none()
+            && self.pending_hook.is_none()
+            && self.local.get().is_none()
+            && self.pending_stages.load(Ordering::Relaxed) == 0
+    }
+
+    fn local(&self) -> &tikv_client::transaction::unionstore::MemDb {
+        self.local.get_or_init(|| {
+            let local = new_local_memdb();
+            for _ in 0..self.pending_stages.load(Ordering::Relaxed) {
+                local.staging();
+            }
+            if let Some(hook) = &self.pending_hook {
+                local.set_memory_footprint_change_hook(Arc::clone(hook));
+            }
+            local
+        })
+    }
+
+    /// The pending stages, while no MemDB holds them.
+    fn pending(&self) -> Option<&AtomicUsize> {
+        (self.bound.is_none() && self.local.get().is_none()).then_some(&self.pending_stages)
     }
 
     fn local_or_empty(&self) -> &tikv_client::transaction::unionstore::MemDb {
@@ -167,7 +190,7 @@ impl NativeMemBuffer {
             Some((_, native)) => f(&native
                 .upgrade()
                 .expect("SQL buffer outlived its native transaction")),
-            None => f(self.local.get_or_init(new_local_memdb)),
+            None => f(self.local()),
         }
     }
     fn iter_with_flags(
@@ -182,7 +205,10 @@ impl NativeMemBuffer {
         self.try_read(|b| b.stages()).unwrap_or_default()
     }
     fn stage_count(&self) -> usize {
-        self.try_read(|b| b.stage_count()).unwrap_or(0)
+        match self.pending() {
+            Some(pending) => pending.load(Ordering::Relaxed),
+            None => self.read(|b| b.stage_count()),
+        }
     }
     /// Whether the bound native transaction already finished: its MemDB,
     /// and every write staged in it, went away with it.
@@ -207,16 +233,43 @@ impl NativeMemBuffer {
         self.write(|b| b.update_flags(key, flags))
     }
     fn staging(&self) -> usize {
-        self.write(|b| b.staging())
+        match self.pending() {
+            Some(pending) => pending.fetch_add(1, Ordering::Relaxed) + 1,
+            None => self.write(|b| b.staging()),
+        }
     }
     fn cleanup(&self, handle: usize) {
-        self.write(|b| b.cleanup(handle))
+        match self.pending() {
+            Some(pending) => Self::end_pending(pending, handle),
+            None => self.write(|b| b.cleanup(handle)),
+        }
     }
     fn release(&self, handle: usize) {
-        self.write(|b| b.release(handle))
+        match self.pending() {
+            Some(pending) => Self::end_pending(pending, handle),
+            None => self.write(|b| b.release(handle)),
+        }
+    }
+    /// Ends the newest pending stage, which holds nothing; the handle 0 and
+    /// one that already ended name none.
+    fn end_pending(pending: &AtomicUsize, handle: usize) {
+        let stages = pending.load(Ordering::Relaxed);
+        if handle != 0 && handle <= stages {
+            assert!(handle == stages, "cannot end staging buffer {handle} of {stages}");
+            pending.store(stages - 1, Ordering::Relaxed);
+        }
     }
     fn reset(&self) {
-        self.write(|b| b.reset())
+        match self.pending() {
+            Some(pending) => pending.store(0, Ordering::Relaxed),
+            None => self.write(|b| b.reset()),
+        }
+    }
+    /// Go `MemBuffer.InspectStage(h, f)`; a pending stage holds nothing.
+    fn inspect_stage(&self, handle: usize, inspect: impl FnMut(&[u8], tikv_client::kv::KeyFlags, &[u8])) {
+        if self.pending().is_none() {
+            self.read(|b| b.inspect_stage(handle, inspect));
+        }
     }
 }
 
@@ -266,30 +319,19 @@ impl TableInfoCache {
 }
 
 /// Go `LazyTxn.initStmtBuf` at the transaction's activation: a statement
-/// that took its staging handle while the transaction was still pending
-/// (`local` holds its stages and no write: Go activates before the first
-/// write, `Txn(true)`) gets the same handles on the transaction's MemDB
-/// `native`. A pipelined transaction takes no statement staging.
-pub fn init_stmt_buf(
-    native: &tikv_client::transaction::unionstore::MemDb,
-    local: &tikv_client::transaction::unionstore::MemDb,
-) {
-    assert!(
-        local.is_empty(),
-        "SQL writes staged before their transaction activated"
-    );
-    if native.is_managed_pipelined() {
+/// that opened `stages` while the transaction was still pending gets the
+/// same handles on the transaction's MemDB `native`. A pipelined transaction
+/// takes no statement staging.
+pub fn init_stmt_buf(native: &tikv_client::transaction::unionstore::MemDb, stages: usize) {
+    if stages == 0 || native.is_managed_pipelined() {
         return;
     }
-    let stages = local.stage_count();
-    if stages > 0 {
-        assert!(
-            native.stage_count() == 0,
-            "a statement staged before activation meets the transaction's own stages"
-        );
-        for _ in 0..stages {
-            native.staging();
-        }
+    assert!(
+        native.stage_count() == 0,
+        "a statement staged before activation meets the transaction's own stages"
+    );
+    for _ in 0..stages {
+        native.staging();
     }
 }
 
@@ -322,7 +364,7 @@ pub struct MutationBuffer {
     in_stmt_buf_cleanup: Arc<std::sync::atomic::AtomicBool>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct BufferState {
     memdb: NativeMemBuffer,
 }
@@ -515,13 +557,13 @@ impl MutationBuffer {
     }
 
     /// Binds this buffer to the native transaction `owner`. `adopt` runs
-    /// once against that transaction with the buffer's pending MemDB (see
-    /// [`init_stmt_buf`]) and answers the transaction's MemDB, or `None` when
+    /// once against that transaction with the number of stages the buffer
+    /// opened before (see [`init_stmt_buf`]) and answers the transaction's MemDB, or `None` when
     /// the transaction has already finished.
     pub fn bind_native(
         &self,
         owner: u64,
-        adopt: impl FnOnce(&tikv_client::transaction::unionstore::MemDb) -> Option<NativeMemDb>,
+        adopt: impl FnOnce(usize) -> Option<NativeMemDb>,
     ) {
         let state = self.owned_state();
         if state
@@ -536,7 +578,12 @@ impl MutationBuffer {
             state.memdb.bound.is_none(),
             "SQL buffer is still owned by another native transaction"
         );
-        let native = adopt(state.memdb.local_or_empty()).expect("cannot bind a finished transaction");
+        // Go activates before the first write (`Txn(true)`).
+        assert!(
+            state.memdb.is_empty(),
+            "SQL writes staged before their transaction activated"
+        );
+        let native = adopt(state.memdb.stage_count()).expect("cannot bind a finished transaction");
         if let Some(hook) = &state.memdb.pending_hook {
             if let Some(memdb) = native.upgrade() {
                 memdb.set_memory_footprint_change_hook(Arc::clone(hook));
@@ -544,7 +591,8 @@ impl MutationBuffer {
         }
         let mut bound = BufferState::default();
         bound.memdb.bound = Some((owner, native));
-        self.store_state(Arc::new(bound));
+        drop(state);
+        self.store_state(bound);
     }
     /// The bound native transaction's start timestamp and MemDB, if any: a
     /// session that serves another owner's transaction (Go's DDL step
@@ -694,16 +742,14 @@ impl MutationBuffer {
 
     /// Go `MemBuffer.InspectStage(h, f)`.
     pub fn inspect_stage(&self, handle: usize, inspect: &mut dyn FnMut(&Key, tidb_kv::KeyFlags, &[u8])) {
-        self.owned_state().memdb.read(|buffer| {
-            let mut current = Key::from_bytes(Vec::new());
-            buffer.inspect_stage(handle, |key, flags, value| {
-                current.assign(key);
-                inspect(
-                    &current,
-                    crate::driver::tikv_mem_buffer::to_driver_flags(flags),
-                    value,
-                );
-            });
+        let mut current = Key::from_bytes(Vec::new());
+        self.owned_state().memdb.inspect_stage(handle, |key, flags, value| {
+            current.assign(key);
+            inspect(
+                &current,
+                crate::driver::tikv_mem_buffer::to_driver_flags(flags),
+                value,
+            );
         });
     }
 
@@ -778,29 +824,26 @@ impl MutationBuffer {
         if checkpoint.native == 0 {
             return;
         }
-        self.state().memdb.write(|buffer| {
-            let mut keys = Vec::new();
-            buffer.inspect_stage(checkpoint.native, |key, flags, _| {
-                if flags.has_presume_key_not_exists() {
-                    keys.push(key.to_vec());
-                }
-            });
-            for key in keys {
-                buffer.update_flags(
-                    &key,
-                    &[tikv_client::kv::FlagsOp::SetPreviousPresumeKeyNotExists],
-                );
+        let state = self.state();
+        let mut keys = Vec::new();
+        state.memdb.inspect_stage(checkpoint.native, |key, flags, _| {
+            if flags.has_presume_key_not_exists() {
+                keys.push(key.to_vec());
             }
         });
+        for key in keys {
+            state
+                .memdb
+                .update_flags(&key, &[tikv_client::kv::FlagsOp::SetPreviousPresumeKeyNotExists]);
+        }
     }
 
     /// Ends a statement scope after its delta has been consumed. Outer SQL
     /// savepoints remain active; completed transaction scopes are already gone.
     pub fn release(&self, checkpoint: BufferCheckpoint) {
-        let state = self.owned_state();
-        if self.detach_finished(&state) {
+        let Some(state) = self.unfinished_state() else {
             return;
-        }
+        };
         while checkpoint.native != 0 && state.memdb.stage_count() >= checkpoint.native {
             let handle = state.memdb.stage_count();
             state.memdb.release(handle);
@@ -869,15 +912,13 @@ impl MutationBuffer {
         if checkpoint.native == 0 {
             return Vec::new();
         }
-        self.state().memdb.read(|buffer| {
-            let mut keys = Vec::new();
-            buffer.inspect_stage(checkpoint.native, |key, flags, value| {
-                if key_needs_pessimistic_lock(key, value, flags) {
-                    keys.push(key.to_vec());
-                }
-            });
-            keys
-        })
+        let mut keys = Vec::new();
+        self.state().memdb.inspect_stage(checkpoint.native, |key, flags, value| {
+            if key_needs_pessimistic_lock(key, value, flags) {
+                keys.push(key.to_vec());
+            }
+        });
+        keys
     }
     /// Number of native entries, including flags-only keys.
     pub fn len(&self) -> usize {
@@ -902,14 +943,21 @@ impl MutationBuffer {
     /// Go `txn.SetMemoryFootprintChangeHook`: `hook` hears the
     /// authoritative MemDB's footprint each time it changes.
     pub fn set_memory_footprint_change_hook(&self, hook: Arc<dyn Fn(u64) + Send + Sync>) {
-        let state = self.owned_state();
+        let state = self.state();
         state
             .memdb
-            .write(|buffer| buffer.set_memory_footprint_change_hook(Arc::clone(&hook)));
+            .try_read(|buffer| buffer.set_memory_footprint_change_hook(Arc::clone(&hook)));
         if state.memdb.bound.is_none() {
-            let mut pending = BufferState::clone(&state);
-            pending.memdb.pending_hook = Some(hook);
-            self.store_state(Arc::new(pending));
+            let pending = BufferState {
+                memdb: NativeMemBuffer {
+                    local: state.memdb.local.clone(),
+                    pending_stages: AtomicUsize::new(state.memdb.pending_stages.load(Ordering::Relaxed)),
+                    bound: None,
+                    pending_hook: Some(hook),
+                },
+            };
+            drop(state);
+            self.store_state(pending);
         }
     }
     /// Go `LazyTxn.inStmtBufCleanup`, shared with the footprint hook.
@@ -918,7 +966,8 @@ impl MutationBuffer {
     }
     /// Go `txn.MemHookSet`.
     pub fn memory_hook_is_set(&self) -> bool {
-        self.read_state().memdb.read(|buffer| buffer.memory_hook_is_set())
+        let state = self.read_state();
+        state.memdb.pending_hook.is_some() || state.memdb.read(|buffer| buffer.memory_hook_is_set())
     }
     /// Clears the completed transaction buffer and SQL metadata.
     ///
@@ -930,16 +979,15 @@ impl MutationBuffer {
     pub fn reset(&self) {
         let untouched = self.state().memdb.is_untouched();
         if !untouched {
-            self.store_state(Arc::default());
+            self.store_state(BufferState::default());
         }
         self.idx_name_cache.clear();
     }
     /// Rolls back through native staging while retaining the checkpoint for another retry.
     pub fn restore(&self, checkpoint: BufferCheckpoint) {
-        let state = self.owned_state();
-        if self.detach_finished(&state) {
+        let Some(state) = self.unfinished_state() else {
             return;
-        }
+        };
         // Go `LazyTxn.cleanupStmtBuf` skips a pipelined transaction: what it
         // flushed is the transaction's, which the statement's failure rolls
         // back as a whole.
@@ -995,21 +1043,28 @@ impl MutationBuffer {
         self.state.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn store_state(&self, next: Arc<BufferState>) {
-        *self.state.write().unwrap_or_else(PoisonError::into_inner) = next;
+    /// Replaces the binding, in place unless a reader holds the old one.
+    fn store_state(&self, next: BufferState) {
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        match Arc::get_mut(&mut state) {
+            Some(state) => *state = next,
+            None => *state = Arc::new(next),
+        }
     }
 
-    /// Drops the binding to a native transaction that has already finished
-    /// and reports whether it did. A statement whose lock or write request
-    /// fails terminally can end its transaction before the statement's own
-    /// rollback runs; the transaction's MemDB, and every write staged in it,
-    /// went away with it, so there is nothing left to roll back.
-    fn detach_finished(&self, state: &BufferState) -> bool {
-        let finished = state.memdb.finished();
-        if finished {
-            self.store_state(Arc::default());
+    /// The binding, or `None` once its native transaction has finished, which
+    /// drops the binding. A statement whose lock or write request fails
+    /// terminally can end its transaction before the statement's own rollback
+    /// runs; the transaction's MemDB, and every write staged in it, went away
+    /// with it, so there is nothing left to roll back.
+    fn unfinished_state(&self) -> Option<Arc<BufferState>> {
+        let state = self.owned_state();
+        if state.memdb.finished() {
+            drop(state);
+            self.store_state(BufferState::default());
+            return None;
         }
-        finished
+        Some(state)
     }
 }
 
@@ -2405,11 +2460,11 @@ mod tests {
 
         fn adopt(
             &self,
-        ) -> impl FnOnce(&tikv_client::transaction::unionstore::MemDb) -> Option<NativeMemDb> + '_ {
-            move |local| {
+        ) -> impl FnOnce(usize) -> Option<NativeMemDb> + '_ {
+            move |stages| {
                 let slot = self.0.lock().unwrap();
                 let native = slot.as_ref()?;
-                init_stmt_buf(native, local);
+                init_stmt_buf(native, stages);
                 Some(Arc::downgrade(native))
             }
         }
@@ -2469,6 +2524,13 @@ mod tests {
         // while the transaction was pending names the same stage after it.
         let buffer = MutationBuffer::new();
         let checkpoint = buffer.checkpoint();
+        buffer.set_memory_footprint_change_hook(Arc::new(|_| {}));
+        assert!(buffer.memory_hook_is_set());
+        buffer.restore(checkpoint);
+        assert!(buffer.pessimistic_keys_since(checkpoint).is_empty());
+        buffer.preserve_statement_presumptions(checkpoint);
+        // Go's pending `LazyTxn` has no MemDB.
+        assert!(buffer.state().memdb.local.get().is_none());
         let native = NativeTxn::new();
         buffer.bind_native(42, native.adopt());
         buffer.set(key(b"k"), b"v".to_vec()).unwrap();
@@ -2477,6 +2539,13 @@ mod tests {
         assert!(buffer.get(&key(b"k")).is_none());
         buffer.release(checkpoint);
         assert!(native.memdb().stages().is_empty());
+
+        // Stages opened before a write without a transaction roll it back.
+        let unbound = MutationBuffer::new();
+        let checkpoint = unbound.checkpoint();
+        unbound.set(key(b"k"), b"v".to_vec()).unwrap();
+        unbound.restore(checkpoint);
+        assert!(unbound.is_empty());
 
         // A write before activation is refused: Go activates first.
         let early = MutationBuffer::new();

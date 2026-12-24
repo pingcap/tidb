@@ -769,7 +769,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             .shared.bound_buffer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(buffer.clone());
-        buffer.bind_native(self.start_ts, |local| {
+        buffer.bind_native(self.start_ts, |stages| {
             let mut state = self
                 .shared.state
                 .lock()
@@ -777,7 +777,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             match &mut *state {
                 SessionTransactionState::Optimistic(transaction)
                 | SessionTransactionState::Pessimistic { transaction, .. } => {
-                    crate::cluster_storage::init_stmt_buf(transaction.mem_buffer(), local);
+                    crate::cluster_storage::init_stmt_buf(transaction.mem_buffer(), stages);
                     Some(Arc::downgrade(transaction.mem_buffer()))
                 }
                 SessionTransactionState::Finished => None,
