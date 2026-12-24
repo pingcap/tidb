@@ -232,7 +232,7 @@ func TestRunawayTiFlashFallback(t *testing.T) {
 	tk.MustExec("create resource group fallback_rg ru_per_sec=10000 query_limit=(ru=100 action=kill)")
 	tk.MustExec("create table src(id int primary key)")
 	tk.MustExec("insert into src values (1)")
-	for _, protocol := range []string{"text", "prepared"} {
+	for _, protocol := range []string{"text", "prepared", "execute"} {
 		t.Run(protocol, func(t *testing.T) {
 			tk := testkit.NewTestKit(t, store)
 			tk.MustExec("use test")
@@ -263,11 +263,16 @@ func TestRunawayTiFlashFallback(t *testing.T) {
 			cc.SetCtx(&TiDBContext{Session: se, stmts: make(map[int]*TiDBStatement)})
 			sql := "insert into dst_" + protocol + " select repeat('x', 28000) from src"
 			var err error
-			if protocol == "prepared" {
+			switch protocol {
+			case "prepared":
 				stmt, _, _, prepareErr := cc.ctx.Prepare(sql)
 				require.NoError(t, prepareErr)
 				err = cc.executePlanCacheStmt(t.Context(), stmt, nil, false)
-			} else {
+			case "execute":
+				tk.MustExec("set @stmt = ?", sql)
+				tk.MustExec("prepare p from @stmt")
+				err = cc.handleQuery(t.Context(), "execute p")
+			default:
 				err = cc.handleQuery(t.Context(), sql)
 			}
 			require.Equal(t, 2, attempts)
@@ -281,6 +286,67 @@ func TestRunawayTiFlashFallback(t *testing.T) {
 				require.NoError(t, cc.handleQuery(t.Context(), sql+"; "+sql))
 				tk.MustQuery("select count(*) from dst_text").Check(testkit.Rows("2"))
 			}
+		})
+	}
+}
+
+func TestRunawayReadRetry(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create resource group retry_rg ru_per_sec=10000 query_limit=(ru=100 action=kill)")
+	tk.MustExec("create table src(id int primary key)")
+	tk.MustExec("insert into src values (1)")
+	for _, scenario := range []string{"text-tiflash", "execute-tiflash", "text-rc-check-ts", "binary-tiflash"} {
+		t.Run(scenario, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("set tidb_allow_fallback_to_tikv='tiflash'")
+			tk.MustExec("set resource group retry_rg")
+			sql := "select sum(id) from src"
+			switch scenario {
+			case "execute-tiflash":
+				tk.MustExec("prepare p from '" + sql + "'")
+				sql = "execute p"
+			case "text-rc-check-ts":
+				tk.MustExec("set tx_isolation='READ-COMMITTED'")
+				tk.MustExec("begin pessimistic")
+				defer tk.MustExec("rollback")
+			}
+			se := &stmtAttemptSession{Session: tk.Session(), vars: tk.Session().GetSessionVars()}
+			attempts := 0
+			se.executeStmt = func(ctx context.Context, stmt ast.StmtNode) (sqlexec.RecordSet, error) {
+				attempts++
+				ru, ok := ctx.Value(clientutil.RUDetailsCtxKey).(*clientutil.RUDetails)
+				require.True(t, ok)
+				// Each attempt is below 100 RU. Only binary prepared reads
+				// have historically combined both attempts for this check.
+				if attempts == 1 {
+					ru.Merge(clientutil.NewRUDetailsWith(60, 0, 0))
+					if scenario == "text-rc-check-ts" {
+						se.vars.StmtCtx.RCCheckTS = true
+						return nil, kv.ErrWriteConflict
+					}
+					return nil, storeerr.ErrTiFlashServerTimeout
+				}
+				ru.Merge(clientutil.NewRUDetailsWith(50, 0, 0))
+				return tk.Session().ExecuteStmt(ctx, stmt)
+			}
+			cc := &clientConn{
+				alloc:      arena.NewAllocator(1024),
+				chunkAlloc: chunk.NewAllocator(),
+				pkt:        packetio.NewForTest(bufio.NewWriter(bytes.NewBuffer(nil))),
+			}
+			cc.SetCtx(&TiDBContext{Session: se, stmts: make(map[int]*TiDBStatement)})
+			if scenario == "binary-tiflash" {
+				stmt, _, _, err := cc.ctx.Prepare(sql)
+				require.NoError(t, err)
+				err = cc.executePlanCacheStmt(t.Context(), stmt, nil, false)
+				require.True(t, exeerrors.ErrResourceGroupQueryRunawayInterrupted.Equal(err), "%v", err)
+			} else {
+				require.NoError(t, cc.handleQuery(t.Context(), sql))
+			}
+			require.Equal(t, 2, attempts)
 		})
 	}
 }
