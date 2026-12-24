@@ -664,6 +664,11 @@ const (
 	// TiDBDDLReorgWorkerCount defines the count of ddl reorg workers.
 	TiDBDDLReorgWorkerCount = "tidb_ddl_reorg_worker_cnt"
 
+	// TiDBDDLReorgTaskConcurrencyLimit raises the number of concurrent DDL reorg jobs.
+	TiDBDDLReorgTaskConcurrencyLimit = "tidb_ddl_reorg_task_concurrency_limit"
+	// TiDBDXFTaskConcurrencyLimit raises the number of concurrent DXF tasks of all types.
+	TiDBDXFTaskConcurrencyLimit = "tidb_dxf_task_concurrency_limit"
+
 	// TiDBDDLFlashbackConcurrency defines the count of ddl flashback workers.
 	TiDBDDLFlashbackConcurrency = "tidb_ddl_flashback_concurrency"
 
@@ -1317,6 +1322,9 @@ const (
 	TiDBMaxAutoAnalyzeTime = "tidb_max_auto_analyze_time"
 	// TiDBAutoAnalyzeConcurrency is the concurrency of the auto analyze
 	TiDBAutoAnalyzeConcurrency = "tidb_auto_analyze_concurrency"
+	// TiDBEnableDistTaskAutoAnalyze indicates whether the stats owner runs the auto-analyze
+	// statements as DXF tasks.
+	TiDBEnableDistTaskAutoAnalyze = "tidb_enable_dist_task_auto_analyze"
 	// TiDBEnableDistTask indicates whether to enable the distributed execute background tasks(For example DDL, Import etc).
 	TiDBEnableDistTask = "tidb_enable_dist_task"
 	// TiDBMaxDistTaskNodes indicates the max node count that could be used by distributed execution framework.
@@ -1533,6 +1541,9 @@ const (
 	// MaxConfigurableConcurrency is the maximum number of "threads" (goroutines) that can be specified
 	// for any type of configuration item that has concurrent workers.
 	MaxConfigurableConcurrency = 256
+
+	// MaxDDLReorgTaskConcurrency caps the number of reorg workers on the DDL owner.
+	MaxDDLReorgTaskConcurrency = 128
 
 	// MaxShardRowIDBits is the maximum number of bits that can be used for row-id sharding.
 	MaxShardRowIDBits = 15
@@ -1842,6 +1853,7 @@ const (
 	DefTiDBMemOOMAction                               = "CANCEL"
 	DefTiDBMaxAutoAnalyzeTime                         = 12 * 60 * 60
 	DefTiDBAutoAnalyzeConcurrency                     = 3
+	DefTiDBEnableDistTaskAutoAnalyze                  = true
 	DefTiDBEnablePrepPlanCache                        = true
 	DefTiDBPrepPlanCacheSize                          = 100
 	DefTiDBSessionPlanCacheSize                       = 100
@@ -2093,11 +2105,14 @@ var (
 	InstancePlanCacheReservedPercentage = atomic.NewFloat64(0.1)
 	InstancePlanCacheMaxMemSize         = atomic.NewInt64(int64(DefTiDBInstancePlanCacheMaxMemSize))
 	EnableDistTask                      = atomic.NewBool(DefTiDBEnableDistTask)
+	DDLReorgTaskConcurrencyLimit        = atomic.NewInt32(0)
+	DXFTaskConcurrencyLimit             = atomic.NewInt32(0)
 	EnableFastCreateTable               = atomic.NewBool(DefTiDBEnableFastCreateTable)
 	EnableNoopVariables                 = atomic.NewBool(DefTiDBEnableNoopVariables)
 	enableMDL                           = atomic.NewBool(false)
 	AutoAnalyzePartitionBatchSize       = atomic.NewInt64(DefTiDBAutoAnalyzePartitionBatchSize)
 	AutoAnalyzeConcurrency              = atomic.NewInt32(DefTiDBAutoAnalyzeConcurrency)
+	EnableDistTaskAutoAnalyze           = atomic.NewBool(DefTiDBEnableDistTaskAutoAnalyze)
 	// TODO: set value by session variable
 	EnableWorkloadBasedLearning   = atomic.NewBool(DefTiDBEnableWorkloadBasedLearning)
 	WorkloadBasedLearningInterval = atomic.NewDuration(DefTiDBWorkloadBasedLearningInterval)

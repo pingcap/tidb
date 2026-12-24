@@ -74,6 +74,7 @@ go_library(
         "helper.go",
         "infer_pushdown.go",
         "inference_helper.go",
+        "predicate_compatibility.go",
         "scalar_function.go",
         "schema.go",
         "simple_rewriter.go",

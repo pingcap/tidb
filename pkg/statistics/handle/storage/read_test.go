@@ -176,6 +176,22 @@ func TestLoadStats(t *testing.T) {
 	topN := idx.TopN
 	require.Greater(t, float64(topN.TotalCount())+hg.TotalRowCount(), float64(0))
 	require.True(t, idx.IsFullLoad())
+
+	// The version lookup must agree with the cache when columns and indexes have different versions.
+	testKit.MustExec("update mysql.stats_histograms set stats_ver = 1 where table_id = ? and is_index = 0", tableInfo.ID)
+	h.ClearForTest()
+	require.NoError(t, h.Cache().Update(context.Background(), is, tableInfo.ID))
+	cached := h.GetPhysicalTableStats(tableInfo.ID, tableInfo).StatsVer
+	require.Equal(t, statistics.Version2, cached)
+	versions, err := storage.AnalyzedStatsVersions(testKit.Session(), []int64{tableInfo.ID})
+	require.NoError(t, err)
+	require.Equal(t, int64(cached), versions[tableInfo.ID])
+
+	// Histogram rows alone do not give a table an analyzed version.
+	testKit.MustExec("delete from mysql.stats_meta where table_id = ?", tableInfo.ID)
+	versions, err = storage.AnalyzedStatsVersions(testKit.Session(), []int64{tableInfo.ID})
+	require.NoError(t, err)
+	require.Empty(t, versions)
 }
 
 func TestReadColumnDistributionStatsUsesOneSnapshot(t *testing.T) {
