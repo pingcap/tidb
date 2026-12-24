@@ -574,29 +574,28 @@ impl<R: CopTaskSource + Send + 'static> WorkerGroup<R> {
             let available = self.available[lane].notified();
             tokio::pin!(available);
             available.as_mut().enable();
-            match self.claim_task(lane) {
-                TaskFinishAction::Next(index, source) => return Some((index, source)),
-                TaskFinishAction::Exit => return None,
-                TaskFinishAction::Wait => tidb_goruntime::proc::block_on(available),
+            let (task, exhausted) = {
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if self.closed.load(Ordering::Acquire) {
+                    return None;
+                }
+                self.admit_tasks(&mut state);
+                let task = state.waiting[lane]
+                    .take()
+                    .map(|index| (index, state.tasks[index].source.take().unwrap()));
+                // Receiving frees exactly this lane's slot. Refill it now
+                // rather than waking every worker to elect another sender.
+                self.admit_tasks(&mut state);
+                (task, state.next_task == state.tasks.len())
+            };
+            if task.is_some() {
+                return task;
             }
+            if exhausted {
+                return None;
+            }
+            tidb_goruntime::proc::block_on(available);
         }
-    }
-
-    /// The task ready for `lane`, if one is; `Exit` when none will come.
-    fn claim_task(&self, lane: usize) -> TaskFinishAction<R> {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if self.closed.load(Ordering::Acquire) {
-            return TaskFinishAction::Exit;
-        }
-        self.admit_tasks(&mut state);
-        let Some(index) = state.waiting[lane].take() else {
-            return if state.next_task == state.tasks.len() { TaskFinishAction::Exit } else { TaskFinishAction::Wait };
-        };
-        let source = state.tasks[index].source.take().unwrap();
-        // Receiving frees exactly this lane's slot. Refill it now
-        // rather than waking every worker to elect another sender.
-        self.admit_tasks(&mut state);
-        TaskFinishAction::Next(index, source)
     }
 
     fn wait_unordered_drain(&self, index: usize) -> bool {
@@ -654,15 +653,15 @@ impl<R: CopTaskSource + Send + 'static> WorkerGroup<R> {
 
     /// Go's unbuffered `!KeepOrder` `it.respCh <- resp` for a task with more
     /// pages: publishes the responses one RPC brought (a store batch) under
-    /// one lock. Its worker waits for the consumer to drain them
-    /// ([`Self::wait_unordered_drain`]) before the task's next RPC. A task's
-    /// last responses go with [`Self::finish_task_and_next`].
-    fn send_unordered(&self, index: usize, rows: &mut Vec<Row>) {
+    /// one lock, then waits for the consumer to drain them before the task's
+    /// next RPC. A task's last responses go with [`Self::finish_task_and_next`].
+    fn send_unordered(&self, index: usize, rows: &mut Vec<Row>) -> bool {
         let wake_reader = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if self.closed.load(Ordering::Acquire) {
                 drop(state);
-                return self.release_rows(rows);
+                self.release_rows(rows);
+                return false;
             }
             let was_empty = state.ready.is_empty();
             state.tasks[index].in_flight = rows.len();
@@ -672,6 +671,7 @@ impl<R: CopTaskSource + Send + 'static> WorkerGroup<R> {
         if wake_reader {
             self.ready.notify_one();
         }
+        self.wait_unordered_drain(index)
     }
 
     /// The charges of responses no consumer will take.
@@ -764,22 +764,6 @@ impl<R: CopTaskSource + Send + 'static> WorkerGroup<R> {
             self.ready.notify_one();
         }
         action
-    }
-
-    /// [`Self::finish_task_and_next`], the task's pending handles dropped
-    /// before its finish is published. It does not cancel the shared query or
-    /// another worker's task.
-    fn finish_source(
-        &self,
-        index: usize,
-        lane: usize,
-        source: R,
-        last: &mut Vec<Row>,
-        exit: &mut WorkerExit<R>,
-    ) -> TaskFinishAction<R> {
-        let limiter_wait = source.limiter_wait_stats();
-        drop(source);
-        self.finish_task_and_next(index, lane, limiter_wait, last, exit)
     }
 
     /// Go `Next` on a finished task: its token returns to `sendRate` unless
@@ -901,58 +885,60 @@ impl<R: CopTaskSource + Send + 'static> WorkerGroup<R> {
     }
 }
 
-/// The next responses of an unordered task, those one RPC brought (a store
-/// batch) together: `true` when none follows them.
-fn next_responses<R: CopTaskSource>(source: &mut R, responses: &mut Vec<Row>) -> bool {
-    let mut next = Some(recover(|| source.next()));
-    while let Some(response) = next {
-        let done = !matches!(response, Ok(Some(_)));
-        if let Some(response) = response.transpose() {
-            responses.push((response, source.take_response_charge()));
-        }
-        if done {
-            return true;
-        }
-        if responses.len() == 8 {
-            break;
-        }
-        next = recover(|| source.try_next_ready().transpose()).transpose();
-    }
-    false
-}
-
-/// Go `copIteratorWorker.run`, on a goroutine of its own. `resumed` is a task
-/// whose first page the reader itself asked for ([`ReaderWorker`]).
-fn run_worker<R: CopWorkerSource + Send + 'static>(mut exit: WorkerExit<R>, lane: usize, resumed: Option<(usize, R)>) {
+/// Go `copIteratorWorker.run`, on a goroutine of its own.
+fn run_worker<R: CopWorkerSource + Send + 'static>(mut exit: WorkerExit<R>, lane: usize) {
     let group = Arc::clone(&exit.group);
-    let mut responses: Vec<Row> = Vec::new();
-    let mut current = match resumed {
-        Some(task) => {
-            group.wait_unordered_drain(task.0);
-            Some(task)
-        }
-        None => group.next_task(lane),
-    };
+    let mut current = group.next_task(lane);
+    let mut ready_batch: Vec<Row> = Vec::new();
     while let Some((index, mut source)) = current {
         source.start_worker();
         while !group.closed.load(Ordering::Acquire) {
-            if !group.ordered {
-                if next_responses(&mut source, &mut responses) {
+            match recover(|| source.next()) {
+                Ok(Some(row)) if !group.ordered => {
+                    // The responses the same RPC already brought (a store
+                    // batch) go out under one lock and one wakeup.
+                    ready_batch.push((Ok(row), source.take_response_charge()));
+                    let mut task_done = false;
+                    while ready_batch.len() < 8 && !task_done {
+                        let mut ready = true;
+                        let more = recover(|| source.try_next_ready().unwrap_or_else(|| {
+                            ready = false;
+                            Ok(None)
+                        }));
+                        if !ready {
+                            break;
+                        }
+                        task_done = !matches!(more, Ok(Some(_)));
+                        if let Some(more) = more.transpose() {
+                            ready_batch.push((more, source.take_response_charge()));
+                        }
+                    }
+                    if task_done || !group.send_unordered(index, &mut ready_batch) {
+                        break;
+                    }
+                }
+                Ok(Some(row)) => {
+                    if !group.send_ordered(index, (Ok(row), source.take_response_charge())) {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    let row = (Err(error), source.take_response_charge());
+                    if group.ordered {
+                        group.send_ordered(index, row);
+                    } else {
+                        ready_batch.push(row);
+                    }
                     break;
                 }
-                group.send_unordered(index, &mut responses);
-                if !group.wait_unordered_drain(index) {
-                    break;
-                }
-                continue;
-            }
-            let Some(response) = recover(|| source.next()).transpose() else { break };
-            let failed = response.is_err();
-            if !group.send_ordered(index, (response, source.take_response_charge())) || failed {
-                break;
             }
         }
-        current = match group.finish_source(index, lane, source, &mut responses, &mut exit) {
+        // Drop this task's pending handles before publishing its finish.
+        // It does not cancel the shared query or another worker's task.
+        let limiter_wait = source.limiter_wait_stats();
+        drop(source);
+        current = match group.finish_task_and_next(index, lane, limiter_wait, &mut ready_batch, &mut exit) {
             TaskFinishAction::Next(next_index, next_source) => Some((next_index, next_source)),
             TaskFinishAction::Wait => group.next_task(lane),
             TaskFinishAction::Exit => return,
@@ -960,85 +946,15 @@ fn run_worker<R: CopWorkerSource + Send + 'static>(mut exit: WorkerExit<R>, lane
     }
 }
 
-fn go_worker<R: CopWorkerSource + Send + 'static>(exit: WorkerExit<R>, lane: usize, resumed: Option<(usize, R)>) {
-    // The worker carries the statement's profiler labels, as Go's does.
-    let worker = tidb_cpuprofile::labels::inherit(move || run_worker(exit, lane, resumed));
-    tidb_goruntime::proc::go_detached(COP_WORKER_STACK_BYTES, worker).expect("start a coprocessor worker goroutine");
-}
-
-/// One worker's part, done by the reader of an unordered read instead of a
-/// goroutine: a reader with nothing to take would only wait for a worker, so
-/// it asks for a response itself.
-///
-/// Only a read whose reader loses nothing by it has one: one with a worker
-/// for every task, where all first pages are asked for at once and the reader
-/// has none to take meanwhile (a task with more pages then goes on in a
-/// goroutine), or one of only small tasks, a page each.
-struct ReaderWorker<R: CopWorkerSource + Send + 'static> {
-    exit: WorkerExit<R>,
-    lane: usize,
-    small: bool,
-    current: Option<(usize, R)>,
-}
-
-impl<R: CopWorkerSource + Send + 'static> ReaderWorker<R> {
-    /// Publishes the next responses of its task, or claims one. `None` when
-    /// it did neither: its part is done, or has to wait for other workers.
-    fn step(mut self) -> (Option<Self>, bool) {
-        let group = Arc::clone(&self.exit.group);
-        let (index, mut source) = match self.current.take().map_or_else(
-            || group.claim_task(self.lane),
-            |(index, source)| TaskFinishAction::Next(index, source),
-        ) {
-            TaskFinishAction::Next(index, source) => (index, source),
-            TaskFinishAction::Wait => return (Some(self), false),
-            TaskFinishAction::Exit => return (None, false),
-        };
-        source.start_worker();
-        let mut responses = Vec::new();
-        if !next_responses(&mut source, &mut responses) {
-            group.send_unordered(index, &mut responses);
-            if self.small {
-                self.current = Some((index, source));
-                return (Some(self), true);
-            }
-            go_worker(self.exit, self.lane, Some((index, source)));
-            return (None, true);
-        }
-        match group.finish_source(index, self.lane, source, &mut responses, &mut self.exit) {
-            TaskFinishAction::Next(index, source) => self.current = Some((index, source)),
-            TaskFinishAction::Wait => {}
-            TaskFinishAction::Exit => return (None, true),
-        }
-        (Some(self), true)
-    }
-}
-
-struct ConcurrentResponse<R: CopWorkerSource + Send + 'static> {
+struct ConcurrentResponse<R: CopTaskSource + Send + 'static> {
     group: Arc<WorkerGroup<R>>,
-    worker: Option<ReaderWorker<R>>,
 }
 
-impl<R: CopWorkerSource + Send + 'static> ConcurrentResponse<R> {
-    fn close_group(&mut self) {
-        // The group waits for its workers, this reader's part among them.
-        self.worker = None;
-        self.group.close();
-    }
-}
-
-impl<R: CopWorkerSource + Send + 'static> tidb_kv::Response for ConcurrentResponse<R> {
+impl<R: CopTaskSource + Send + 'static> tidb_kv::Response for ConcurrentResponse<R> {
     fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
         let result = (|| loop {
             if let Some(result) = self.group.receive() {
                 return result;
-            }
-            if let Some(worker) = self.worker.take() {
-                let (worker, published) = worker.step();
-                self.worker = worker;
-                if published {
-                    continue;
-                }
             }
             // This reader has one consumer. Notify retains a permit if a
             // producer publishes between the queue check and this wait;
@@ -1047,13 +963,13 @@ impl<R: CopWorkerSource + Send + 'static> tidb_kv::Response for ConcurrentRespon
                 .map_err(completion_error)?;
         })();
         if !matches!(&result, Ok(Some(_))) {
-            self.close_group();
+            self.group.close();
         }
         result
     }
 
     fn close(&mut self) -> Result<(), QueryResponseError> {
-        self.close_group();
+        self.group.close();
         Ok(())
     }
 
@@ -1067,9 +983,9 @@ impl<R: CopWorkerSource + Send + 'static> tidb_kv::Response for ConcurrentRespon
 }
 
 
-impl<R: CopWorkerSource + Send + 'static> Drop for ConcurrentResponse<R> {
+impl<R: CopTaskSource + Send + 'static> Drop for ConcurrentResponse<R> {
     fn drop(&mut self) {
-        self.close_group();
+        self.group.close();
     }
 }
 
@@ -1127,8 +1043,6 @@ pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
         requested_concurrency.min(tasks.len() - small_count).max(1)
     };
     let workers = normal_workers + small_workers;
-    let task_count = tasks.len();
-    let only_small = small_workers > 0 && small_count == task_count;
     let group = Arc::new(WorkerGroup {
         spaces: (0..tasks.len())
             .map(|_| tokio::sync::Notify::new())
@@ -1154,7 +1068,7 @@ pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
             current: 0,
             retired: 0,
             destroyed: 0,
-            live_workers: if only_small { small_workers } else { workers },
+            live_workers: workers,
             limiter_wait,
         }),
         ready: tokio::sync::Notify::new(),
@@ -1168,17 +1082,12 @@ pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
         action_on_exceed,
         mem_tracker: mem_tracker.clone(),
     });
-    // Go starts a normal worker even when every task is small, for no task.
-    let first_worker = if only_small { normal_workers } else { 0 };
-    let reader_works = !ordered && !lite_fallback && (only_small || (small_workers == 0 && task_count <= workers));
-    let worker = reader_works.then(|| ReaderWorker {
-        exit: WorkerExit::new(Arc::clone(&group)),
-        lane: usize::from(only_small),
-        small: only_small,
-        current: None,
-    });
-    for index in first_worker + usize::from(reader_works)..workers {
-        go_worker(WorkerExit::new(Arc::clone(&group)), usize::from(index >= normal_workers), None);
+    for index in 0..workers {
+        let exit = WorkerExit::new(Arc::clone(&group));
+        let lane = usize::from(index >= normal_workers);
+        // The worker carries the statement's profiler labels, as Go's does.
+        let worker = tidb_cpuprofile::labels::inherit(move || run_worker(exit, lane));
+        tidb_goruntime::proc::go_detached(COP_WORKER_STACK_BYTES, worker).expect("start a coprocessor worker goroutine");
     }
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/ticase-4171").is_some_and(|val| val.bool()) {
         if let Some(tracker) = &mem_tracker {
@@ -1186,7 +1095,7 @@ pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
             let _ = tracker.consume(10 * super::MOCK_RESPONSE_SIZE_FOR_TEST);
         }
     }
-    Box::new(ConcurrentResponse { group, worker })
+    Box::new(ConcurrentResponse { group })
 }
 
 /// A wait on other threads: a tokio worker is handed back meanwhile.
@@ -1214,7 +1123,9 @@ pub(super) fn completion_error(error: tidb_gocontext::CtxError) -> QueryResponse
     }
 }
 
-fn recover<T>(next: impl FnOnce() -> Result<T, QueryResponseError>) -> Result<T, QueryResponseError> {
+fn recover(
+    next: impl FnOnce() -> Result<Option<QueryResultSubset>, QueryResponseError>,
+) -> Result<Option<QueryResultSubset>, QueryResponseError> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(next)).unwrap_or_else(|panic| {
         let message = panic
             .downcast_ref::<String>()
@@ -1265,10 +1176,6 @@ mod tests {
         taken: std::sync::atomic::AtomicUsize,
         most_ahead: std::sync::atomic::AtomicUsize,
         finished: std::sync::atomic::AtomicUsize,
-        /// Pages the reader itself asked for.
-        by_reader: std::sync::atomic::AtomicUsize,
-        /// Whether goroutines wait for the first of them.
-        reader_first: bool,
     }
 
     /// Tasks of so many pages each, over no store.
@@ -1279,28 +1186,16 @@ mod tests {
         task: crate::region_task::RegionTaskEnvelope,
         source: tidb_kv::RequestSource,
         worker: bool,
-        reader: std::thread::ThreadId,
     }
 
     impl PagedTasks {
         fn start(pages: &[usize], concurrency: usize) -> (Box<dyn tidb_kv::Response + Send>, Arc<Progress>) {
-            Self::start_with(pages, concurrency, -1, Progress::default())
-        }
-
-        /// Tasks of about `row_count_hint` rows each.
-        fn start_with(
-            pages: &[usize],
-            concurrency: usize,
-            row_count_hint: i64,
-            progress: Progress,
-        ) -> (Box<dyn tidb_kv::Response + Send>, Arc<Progress>) {
-            let progress = Arc::new(progress);
+            let progress = Arc::new(Progress::default());
             let tasks = Self {
                 pages: pages.to_vec(),
                 concurrency,
                 progress: Arc::clone(&progress),
-                task: crate::region_task::RegionTaskEnvelope { row_count_hint, ..Default::default() },
-                reader: std::thread::current().id(),
+                task: Default::default(),
                 source: Default::default(),
                 worker: false,
             };
@@ -1322,11 +1217,6 @@ mod tests {
                 return Ok(None);
             }
             self.pages[0] -= 1;
-            if std::thread::current().id() == self.reader {
-                self.progress.by_reader.fetch_add(1, Ordering::SeqCst);
-            } else if self.progress.reader_first {
-                wait_for(&self.progress.by_reader, 1);
-            }
             let pulled = self.progress.pulled.fetch_add(1, Ordering::SeqCst) + 1;
             let ahead = pulled - self.progress.taken.load(Ordering::SeqCst).min(pulled);
             self.progress.most_ahead.fetch_max(ahead, Ordering::SeqCst);
@@ -1376,7 +1266,6 @@ mod tests {
                     task: self.task.clone(),
                     source: self.source.clone(),
                     worker: false,
-                    reader: self.reader,
                 })
                 .collect()
         }
@@ -1384,7 +1273,7 @@ mod tests {
             &self.task
         }
         fn use_row_hints(&self) -> bool {
-            true
+            false
         }
         fn start_worker(&mut self) {
             self.worker = true;
@@ -1393,7 +1282,7 @@ mod tests {
 
     fn wait_for(count: &std::sync::atomic::AtomicUsize, want: usize) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while count.load(Ordering::SeqCst) < want {
+        while count.load(Ordering::SeqCst) != want {
             assert!(std::time::Instant::now() < deadline, "{} of {want}", count.load(Ordering::SeqCst));
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
@@ -1416,50 +1305,6 @@ mod tests {
         assert_eq!(drain(response, &progress), 6);
         assert_eq!(progress.finished.load(Ordering::SeqCst), 6);
         assert!(progress.most_ahead.load(Ordering::SeqCst) <= 2);
-    }
-
-    /// Of a read with a worker for every task, one is the reader until its
-    /// task turns out to have more pages.
-    #[test]
-    fn the_reader_does_one_workers_part() {
-        for pages in [1, 3] {
-            let reader_first = Progress { reader_first: true, ..Progress::default() };
-            let (response, progress) = PagedTasks::start_with(&[pages; 3], 3, -1, reader_first);
-            assert_eq!(drain(response, &progress), 3 * pages);
-            assert_eq!(progress.finished.load(Ordering::SeqCst), 3);
-            let by_reader = progress.by_reader.load(Ordering::SeqCst);
-            assert!(if pages == 1 { by_reader >= 1 } else { by_reader == 1 }, "{by_reader}");
-        }
-    }
-
-    /// Go's one worker for three small tasks is the reader; no other starts.
-    #[test]
-    fn a_reader_of_few_small_tasks_needs_no_worker() {
-        for pages in [1, 2] {
-            let (response, progress) = PagedTasks::start_with(&[pages; 3], 15, 1, Progress::default());
-            assert_eq!(drain(response, &progress), 3 * pages);
-            assert_eq!(progress.by_reader.load(Ordering::SeqCst), 3 * pages);
-        }
-        // Two for five: the reader and a goroutine.
-        let (response, progress) = PagedTasks::start_with(&[1; 5], 15, 1, Progress::default());
-        assert_eq!(drain(response, &progress), 5);
-        assert_eq!(progress.finished.load(Ordering::SeqCst), 5);
-    }
-
-    /// Closing waits for the workers, the reader's own part among them,
-    /// whether or not the read began.
-    #[test]
-    fn closing_ends_the_readers_part() {
-        for taken in 0..3 {
-            for hint in [-1, 1] {
-                let (mut response, _) = PagedTasks::start_with(&[4; 3], 3, hint, Progress::default());
-                for _ in 0..taken {
-                    assert!(response.next().unwrap().is_some());
-                }
-                response.close().unwrap();
-                assert!(response.next().unwrap().is_none());
-            }
-        }
     }
 
     /// Go's unbuffered `respCh`: a task's next page is not requested before

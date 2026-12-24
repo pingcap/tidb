@@ -22,4 +22,3 @@ Rules for performance work:
 | Run queues have priority classes. | `tidb-goruntime/src/proc.rs` | Orders the runtime's own work. | Not measured apart from the run queue it came with. | `9fa3d32535` |
 | Active start timestamps are registered in 32 shards; Go reads every session's start time. | `ACTIVE_START_TS` | One lock for every connection cost 15 us per read-only transaction. | Those 15 us. | `692f06cb7c` |
 | A session's statement contexts are a free list; Go alternates between two. | `CachedStmtCtxPool` | A context the process list still reads made every later statement build its own. | Prepared point read: 119 to 106 allocations. | `c4ce25a9f4` |
-| The reader of an unordered coprocessor read does one worker's part; Go starts a goroutine per task. | cop runtime in `tidb-copr` | The reader has nothing to take until the first response. | Not measured alone yet. | `3d29165a14` |
