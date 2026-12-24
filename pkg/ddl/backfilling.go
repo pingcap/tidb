@@ -985,6 +985,7 @@ func (dc *ddlCtx) writePhysicalTableRecord(
 	if err := dc.isReorgRunnable(ctx, false); err != nil {
 		return errors.Trace(err)
 	}
+	failpoint.InjectCall("beforeWritePhysicalTableRecord", reorgInfo.Job, startKey)
 	defer func() {
 		if err != nil && ctx.Err() != nil {
 			err = context.Cause(ctx)
