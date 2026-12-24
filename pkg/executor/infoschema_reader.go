@@ -2019,8 +2019,19 @@ func (e *memtableRetriever) setDataForProcessList(ctx sessionctx.Context) {
 
 func (e *memtableRetriever) setDataFromUserPrivileges(ctx sessionctx.Context) {
 	pm := privilege.GetPrivilegeManager(ctx)
+	if pm == nil {
+		return
+	}
+	var user, host string
+	if u := ctx.GetSessionVars().User; u != nil {
+		if len(u.AuthUsername) > 0 || len(u.AuthHostname) > 0 {
+			user, host = u.AuthUsername, u.AuthHostname
+		} else {
+			user, host = u.Username, u.Hostname
+		}
+	}
 	// The results depend on the user querying the information.
-	e.rows = pm.UserPrivilegesTable(ctx.GetSessionVars().ActiveRoles, ctx.GetSessionVars().User.Username, ctx.GetSessionVars().User.Hostname)
+	e.rows = pm.UserPrivilegesTable(ctx.GetSessionVars().ActiveRoles, user, host)
 }
 
 func (e *memtableRetriever) setDataForMetricTables() {

@@ -2738,3 +2738,261 @@ func TestInsertValuesSubqueryChecksSelectPrivilege(t *testing.T) {
 	tk.MustExec(`INSERT INTO insert_subq_atk.exfil VALUES (2, (SELECT secret FROM insert_subq_secret.victim WHERE id = 1))`)
 	rootTk.MustQuery(`SELECT v FROM insert_subq_atk.exfil WHERE id = 2`).Check(testkit.Rows("topsecret"))
 }
+
+func TestRoleInheritanceMixedCaseHost(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec(`CREATE DATABASE db_role_ci`)
+	rootTk.MustExec(`CREATE TABLE db_role_ci.t (a INT)`)
+	rootTk.MustExec(`INSERT INTO db_role_ci.t VALUES (42)`)
+	rootTk.MustExec(`CREATE ROLE 'r_parent'@'%'`)
+	rootTk.MustExec(`CREATE ROLE 'r_child'@'localhost'`)
+	rootTk.MustExec(`CREATE USER 'u_role_ci'@'localhost'`)
+	rootTk.MustExec(`GRANT SELECT ON db_role_ci.* TO 'r_parent'@'%'`)
+	rootTk.MustExec(`GRANT 'r_parent'@'%' TO 'r_child'@'localhost'`)
+	rootTk.MustExec(`GRANT 'r_child'@'localhost' TO 'u_role_ci'@'localhost'`)
+	rootTk.MustExec(`UPDATE mysql.user SET Host='LOCALHOST' WHERE User='r_child'`)
+	rootTk.MustExec(`UPDATE mysql.role_edges SET TO_HOST='LOCALHOST' WHERE TO_USER='r_child'`)
+	rootTk.MustExec(`UPDATE mysql.role_edges SET FROM_HOST='LOCALHOST' WHERE FROM_USER='r_child'`)
+	rootTk.MustExec(`FLUSH PRIVILEGES`)
+
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{
+		Username: "u_role_ci", Hostname: "localhost",
+		AuthUsername: "u_role_ci", AuthHostname: "localhost",
+	}, nil, nil, nil))
+
+	// Activating r_child with lowercase host must still resolve r_child@LOCALHOST
+	// and inherit privileges from r_parent.
+	tk.MustExec(`SET ROLE 'r_child'@'localhost'`)
+	tk.MustQuery(`SELECT a FROM db_role_ci.t`).Check(testkit.Rows("42"))
+
+	// SET ROLE ALL must continue supplying stored role identities and inherit r_parent.
+	tk.MustExec(`SET ROLE NONE`)
+	require.Error(t, tk.ExecToErr(`SELECT a FROM db_role_ci.t`))
+	tk.MustExec(`SET ROLE ALL`)
+	tk.MustQuery(`SELECT a FROM db_role_ci.t`).Check(testkit.Rows("42"))
+}
+
+func TestShowGrantsRoleMixedCaseHost(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec(`CREATE USER 'u_sg_ci'@'localhost'`)
+	rootTk.MustExec(`CREATE USER 'u_sg_ci'@'%'`)
+	rootTk.MustExec(`CREATE ROLE 'r_sg_1', 'r_sg_2', 'r_sg_other'`)
+	rootTk.MustExec(`GRANT 'r_sg_1' TO 'u_sg_ci'@'localhost'`)
+	rootTk.MustExec(`GRANT 'r_sg_2' TO 'u_sg_ci'@'localhost'`)
+	rootTk.MustExec(`GRANT 'r_sg_other' TO 'u_sg_ci'@'%'`)
+	rootTk.MustExec(`UPDATE mysql.role_edges SET TO_HOST='LOCALHOST' WHERE FROM_USER='r_sg_1' AND TO_USER='u_sg_ci'`)
+	rootTk.MustExec(`FLUSH PRIVILEGES`)
+	require.NoError(t, rootTk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "%"}, nil, nil, nil))
+
+	rootTk.MustQuery(`SHOW GRANTS FOR 'u_sg_ci'@'localhost'`).Check(testkit.Rows(
+		"GRANT USAGE ON *.* TO `u_sg_ci`@`localhost`",
+		"GRANT `r_sg_1`@`%`, `r_sg_2`@`%` TO `u_sg_ci`@`localhost`",
+	))
+
+	pm := privilege.GetPrivilegeManager(rootTk.Session())
+	grants, err := pm.ShowGrants(context.Background(), rootTk.Session(), &auth.UserIdentity{
+		Username: "u_sg_ci",
+		Hostname: "LOCALHOST",
+	}, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		"GRANT USAGE ON *.* TO `u_sg_ci`@`LOCALHOST`",
+		"GRANT `r_sg_1`@`%`, `r_sg_2`@`%` TO `u_sg_ci`@`LOCALHOST`",
+	}, grants)
+
+	// Duplicate grant differing only in TO_HOST case must be deduplicated deterministically.
+	rootTk.MustExec(`INSERT INTO mysql.role_edges (FROM_HOST, FROM_USER, TO_HOST, TO_USER) VALUES ('%', 'r_sg_1', 'localhost', 'u_sg_ci')`)
+	rootTk.MustExec(`FLUSH PRIVILEGES`)
+	rootTk.MustQuery(`SHOW GRANTS FOR 'u_sg_ci'@'localhost'`).Check(testkit.Rows(
+		"GRANT USAGE ON *.* TO `u_sg_ci`@`localhost`",
+		"GRANT `r_sg_1`@`%`, `r_sg_2`@`%` TO `u_sg_ci`@`localhost`",
+	))
+
+	// Duplicate role edges differing in both FROM_HOST and TO_HOST case must list the role only once deterministically.
+	rootTk.MustExec(`CREATE ROLE 'r_sg_local'@'localhost'`)
+	rootTk.MustExec(`INSERT INTO mysql.role_edges (FROM_HOST, FROM_USER, TO_HOST, TO_USER) VALUES ('localhost', 'r_sg_local', 'localhost', 'u_sg_ci')`)
+	rootTk.MustExec(`INSERT INTO mysql.role_edges (FROM_HOST, FROM_USER, TO_HOST, TO_USER) VALUES ('LOCALHOST', 'r_sg_local', 'LOCALHOST', 'u_sg_ci')`)
+	rootTk.MustExec(`FLUSH PRIVILEGES`)
+	rootTk.MustQuery(`SHOW GRANTS FOR 'u_sg_ci'@'localhost'`).Check(testkit.Rows(
+		"GRANT USAGE ON *.* TO `u_sg_ci`@`localhost`",
+		"GRANT `r_sg_1`@`%`, `r_sg_2`@`%`, `r_sg_local`@`localhost` TO `u_sg_ci`@`localhost`",
+	))
+}
+
+func TestRequestVerificationWithUserAuthIdentity(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec(`CREATE DATABASE db_definer_wild`)
+	rootTk.MustExec(`CREATE TABLE db_definer_wild.t (a INT)`)
+	rootTk.MustExec(`CREATE DATABASE db_definer_exact`)
+	rootTk.MustExec(`CREATE TABLE db_definer_exact.t (a INT)`)
+
+	rootTk.MustExec(`CREATE USER 'admin_def'@'%'`)
+	rootTk.MustExec(`CREATE USER 'admin_def'@'127.0.0.1'`)
+	rootTk.MustExec(`CREATE ROLE 'role_def_wild', 'role_def_exact'`)
+	rootTk.MustExec(`GRANT SELECT ON db_definer_wild.* TO 'role_def_wild'`)
+	rootTk.MustExec(`GRANT SELECT ON db_definer_exact.* TO 'role_def_exact'`)
+	rootTk.MustExec(`GRANT 'role_def_wild' TO 'admin_def'@'%'`)
+	rootTk.MustExec(`SET DEFAULT ROLE ALL TO 'admin_def'@'%'`)
+	rootTk.MustExec(`GRANT 'role_def_exact' TO 'admin_def'@'127.0.0.1'`)
+	rootTk.MustExec(`SET DEFAULT ROLE ALL TO 'admin_def'@'127.0.0.1'`)
+	rootTk.MustExec(`GRANT UPDATE ON *.* TO 'admin_def'@'%'`)
+	rootTk.MustExec(`GRANT SYSTEM_USER ON *.* TO 'admin_def'@'%'`)
+	rootTk.MustExec(`GRANT INSERT ON *.* TO 'admin_def'@'127.0.0.1'`)
+
+	pm := privilege.GetPrivilegeManager(rootTk.Session())
+	ctx := context.Background()
+
+	// Auth identity admin_def@% must be checked even when raw client hostname is 127.0.0.1.
+	authWild := &auth.UserIdentity{
+		Username:     "admin_def",
+		Hostname:     "127.0.0.1",
+		AuthUsername: "admin_def",
+		AuthHostname: "%",
+	}
+	require.True(t, pm.RequestVerificationWithUser(ctx, "db_definer_wild", "t", "", mysql.SelectPriv, authWild))
+	require.False(t, pm.RequestVerificationWithUser(ctx, "db_definer_exact", "t", "", mysql.SelectPriv, authWild))
+	require.True(t, pm.RequestVerificationWithUser(ctx, "db_definer_wild", "t", "", mysql.UpdatePriv, authWild))
+	require.False(t, pm.RequestVerificationWithUser(ctx, "db_definer_exact", "t", "", mysql.InsertPriv, authWild))
+	require.True(t, pm.RequestDynamicVerificationWithUser(ctx, "SYSTEM_USER", false, authWild))
+
+	// Auth identity admin_def@127.0.0.1 must be checked even when raw client hostname is %.
+	authExact := &auth.UserIdentity{
+		Username:     "admin_def",
+		Hostname:     "%",
+		AuthUsername: "admin_def",
+		AuthHostname: "127.0.0.1",
+	}
+	require.False(t, pm.RequestVerificationWithUser(ctx, "db_definer_wild", "t", "", mysql.SelectPriv, authExact))
+	require.True(t, pm.RequestVerificationWithUser(ctx, "db_definer_exact", "t", "", mysql.SelectPriv, authExact))
+	require.False(t, pm.RequestVerificationWithUser(ctx, "db_definer_wild", "t", "", mysql.UpdatePriv, authExact))
+	require.True(t, pm.RequestVerificationWithUser(ctx, "db_definer_exact", "t", "", mysql.InsertPriv, authExact))
+	require.False(t, pm.RequestDynamicVerificationWithUser(ctx, "SYSTEM_USER", false, authExact))
+
+	// Non-existent explicit AuthHostname must not fall back to wildcard host.
+	authMissing := &auth.UserIdentity{
+		Username:     "admin_def",
+		Hostname:     "127.0.0.1",
+		AuthUsername: "admin_def",
+		AuthHostname: "10.0.0.1",
+	}
+	require.False(t, pm.RequestVerificationWithUser(ctx, "db_definer_wild", "t", "", mysql.SelectPriv, authMissing))
+	require.False(t, pm.RequestVerificationWithUser(ctx, "db_definer_wild", "t", "", mysql.UpdatePriv, authMissing))
+	require.False(t, pm.RequestDynamicVerificationWithUser(ctx, "SYSTEM_USER", false, authMissing))
+
+	// Empty AuthHostname preserves matchUser fallback (used by explicit DEFINER='user'@'host').
+	rawClient := &auth.UserIdentity{
+		Username: "admin_def",
+		Hostname: "10.0.0.1",
+	}
+	require.True(t, pm.RequestVerificationWithUser(ctx, "db_definer_wild", "t", "", mysql.SelectPriv, rawClient))
+	require.True(t, pm.RequestVerificationWithUser(ctx, "db_definer_wild", "t", "", mysql.UpdatePriv, rawClient))
+	require.True(t, pm.RequestDynamicVerificationWithUser(ctx, "SYSTEM_USER", false, rawClient))
+}
+
+func TestRevokeRoleMixedCaseHost(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec(`CREATE USER 'u_rev_ci'@'localhost'`)
+	rootTk.MustExec(`CREATE ROLE 'r_rev_ci'@'localhost'`)
+	rootTk.MustExec(`GRANT 'r_rev_ci'@'localhost' TO 'u_rev_ci'@'localhost'`)
+	rootTk.MustExec(`SET DEFAULT ROLE 'r_rev_ci'@'localhost' TO 'u_rev_ci'@'localhost'`)
+	// Store uppercase host variants in role_edges and default_roles.
+	rootTk.MustExec(`UPDATE mysql.role_edges SET FROM_HOST='LOCALHOST', TO_HOST='LOCALHOST' WHERE FROM_USER='r_rev_ci' AND TO_USER='u_rev_ci'`)
+	rootTk.MustExec(`UPDATE mysql.default_roles SET DEFAULT_ROLE_HOST='LOCALHOST', HOST='LOCALHOST' WHERE DEFAULT_ROLE_USER='r_rev_ci' AND USER='u_rev_ci'`)
+	rootTk.MustExec(`FLUSH PRIVILEGES`)
+	require.NoError(t, rootTk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "%"}, nil, nil, nil))
+
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{
+		Username: "u_rev_ci", Hostname: "localhost",
+		AuthUsername: "u_rev_ci", AuthHostname: "localhost",
+	}, nil, nil, nil))
+	tk.MustExec(`SET ROLE 'r_rev_ci'@'localhost'`)
+
+	// Revoke using lowercase host must remove uppercase host rows in role_edges and default_roles.
+	rootTk.MustExec(`REVOKE 'r_rev_ci'@'localhost' FROM 'u_rev_ci'@'localhost'`)
+	rootTk.MustExec(`FLUSH PRIVILEGES`)
+
+	err := tk.ExecToErr(`SET ROLE 'r_rev_ci'@'localhost'`)
+	require.Error(t, err)
+	require.True(t, terror.ErrorEqual(err, exeerrors.ErrRoleNotGranted), "unexpected error: %v", err)
+	rootTk.MustQuery(`SHOW GRANTS FOR 'u_rev_ci'@'localhost'`).Check(testkit.Rows(
+		"GRANT USAGE ON *.* TO `u_rev_ci`@`localhost`",
+	))
+	rootTk.MustQuery(`SELECT COUNT(*) FROM mysql.role_edges WHERE FROM_USER='r_rev_ci' AND TO_USER='u_rev_ci'`).Check(testkit.Rows("0"))
+	rootTk.MustQuery(`SELECT COUNT(*) FROM mysql.default_roles WHERE DEFAULT_ROLE_USER='r_rev_ci' AND USER='u_rev_ci'`).Check(testkit.Rows("0"))
+
+	// EqualFold non-ASCII host pair (σ vs ς): LOWER() would not match under utf8_bin,
+	// so REVOKE must match in Go via strings.EqualFold and delete the exact primary key.
+	rootTk.MustExec(`CREATE USER 'u_sigma'@'ς'`)
+	rootTk.MustExec(`CREATE ROLE 'r_sigma'@'ς'`)
+	rootTk.MustExec(`INSERT INTO mysql.role_edges (FROM_HOST, FROM_USER, TO_HOST, TO_USER) VALUES ('σ', 'r_sigma', 'σ', 'u_sigma')`)
+	rootTk.MustExec(`INSERT INTO mysql.default_roles (HOST, USER, DEFAULT_ROLE_HOST, DEFAULT_ROLE_USER) VALUES ('σ', 'u_sigma', 'σ', 'r_sigma')`)
+	rootTk.MustExec(`FLUSH PRIVILEGES`)
+
+	tkSigma := testkit.NewTestKit(t, store)
+	require.NoError(t, tkSigma.Session().Auth(&auth.UserIdentity{
+		Username: "u_sigma", Hostname: "ς",
+		AuthUsername: "u_sigma", AuthHostname: "ς",
+	}, nil, nil, nil))
+	tkSigma.MustExec(`SET ROLE 'r_sigma'@'ς'`)
+
+	rootTk.MustExec(`REVOKE 'r_sigma'@'ς' FROM 'u_sigma'@'ς'`)
+	rootTk.MustExec(`FLUSH PRIVILEGES`)
+
+	err = tkSigma.ExecToErr(`SET ROLE 'r_sigma'@'ς'`)
+	require.Error(t, err)
+	require.True(t, terror.ErrorEqual(err, exeerrors.ErrRoleNotGranted), "unexpected error: %v", err)
+	rootTk.MustQuery(`SELECT COUNT(*) FROM mysql.role_edges WHERE FROM_USER='r_sigma' AND TO_USER='u_sigma'`).Check(testkit.Rows("0"))
+	rootTk.MustQuery(`SELECT COUNT(*) FROM mysql.default_roles WHERE DEFAULT_ROLE_USER='r_sigma' AND USER='u_sigma'`).Check(testkit.Rows("0"))
+}
+
+func TestSetRoleAllExceptMixedCaseHost(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec(`CREATE DATABASE db_exc`)
+	rootTk.MustExec(`CREATE TABLE db_exc.t_keep (a INT)`)
+	rootTk.MustExec(`CREATE TABLE db_exc.t_drop (a INT)`)
+	rootTk.MustExec(`INSERT INTO db_exc.t_keep VALUES (1)`)
+	rootTk.MustExec(`INSERT INTO db_exc.t_drop VALUES (2)`)
+
+	rootTk.MustExec(`CREATE USER 'u_exc_ci'@'localhost'`)
+	rootTk.MustExec(`CREATE ROLE 'r_keep'@'%'`)
+	rootTk.MustExec(`CREATE ROLE 'r_drop'@'localhost'`)
+	rootTk.MustExec(`GRANT SELECT ON db_exc.t_keep TO 'r_keep'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON db_exc.t_drop TO 'r_drop'@'localhost'`)
+	rootTk.MustExec(`GRANT 'r_keep'@'%' TO 'u_exc_ci'@'localhost'`)
+	rootTk.MustExec(`GRANT 'r_drop'@'localhost' TO 'u_exc_ci'@'localhost'`)
+	// Also store a duplicate case-variant edge to verify GetAllRoles deduplicates deterministically.
+	rootTk.MustExec(`INSERT INTO mysql.role_edges (FROM_HOST, FROM_USER, TO_HOST, TO_USER) VALUES ('LOCALHOST', 'r_drop', 'LOCALHOST', 'u_exc_ci')`)
+	rootTk.MustExec(`FLUSH PRIVILEGES`)
+
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{
+		Username: "u_exc_ci", Hostname: "localhost",
+		AuthUsername: "u_exc_ci", AuthHostname: "localhost",
+	}, nil, nil, nil))
+
+	pm := privilege.GetPrivilegeManager(tk.Session())
+	allRoles := pm.GetAllRoles("u_exc_ci", "localhost")
+	require.Equal(t, []*auth.RoleIdentity{
+		{Username: "r_drop", Hostname: "localhost"},
+		{Username: "r_keep", Hostname: "%"},
+	}, allRoles)
+
+	// Excluding r_drop with uppercase host must match the stored lowercase role edge.
+	tk.MustExec(`SET ROLE ALL EXCEPT 'r_drop'@'LOCALHOST'`)
+	tk.MustQuery(`SELECT a FROM db_exc.t_keep`).Check(testkit.Rows("1"))
+	require.Error(t, tk.ExecToErr(`SELECT a FROM db_exc.t_drop`))
+
+	// Excluding r_drop with lowercase host must also match when stored role host is uppercase.
+	rootTk.MustExec(`UPDATE mysql.user SET Host='LOCALHOST' WHERE User='r_drop'`)
+	rootTk.MustExec(`FLUSH PRIVILEGES`)
+	tk.MustExec(`SET ROLE ALL EXCEPT 'r_drop'@'localhost'`)
+	tk.MustQuery(`SELECT a FROM db_exc.t_keep`).Check(testkit.Rows("1"))
+	require.Error(t, tk.ExecToErr(`SELECT a FROM db_exc.t_drop`))
+}

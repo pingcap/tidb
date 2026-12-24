@@ -26,6 +26,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/google/btree"
 	"github.com/pingcap/errors"
@@ -261,19 +263,33 @@ type roleGraphEdgesTable struct {
 
 // Find method is used to find role from table
 func (g roleGraphEdgesTable) Find(user, host string) bool {
+	_, ok := g.find(user, host)
+	return ok
+}
+
+func (g roleGraphEdgesTable) find(user, host string) (*auth.RoleIdentity, bool) {
 	if g.roleList == nil {
-		return false
+		return nil, false
 	}
 	key := auth.RoleIdentity{
 		Username: user,
 		Hostname: host,
 	}
-	_, ok := g.roleList[key]
-	if !ok && key.Hostname == "" {
-		key.Hostname = "%"
-		_, ok = g.roleList[key]
+	if r, ok := g.roleList[key]; ok {
+		return r, true
 	}
-	return ok
+	if key.Hostname == "" {
+		key.Hostname = "%"
+		if r, ok := g.roleList[key]; ok {
+			return r, true
+		}
+	}
+	for k, r := range g.roleList {
+		if k.Username == user && (strings.EqualFold(k.Hostname, host) || (host == "" && k.Hostname == "%")) {
+			return r, true
+		}
+	}
+	return nil, false
 }
 
 type itemUser struct {
@@ -375,6 +391,7 @@ type MySQLPrivilege struct {
 	globalPriv  bTree[itemGlobalPriv]
 	dynamicPriv bTree[itemDynamicPriv]
 	roleGraph   map[auth.RoleIdentity]roleGraphEdgesTable
+	roleGraphCI map[auth.RoleIdentity]roleGraphEdgesTable
 }
 
 func newMySQLPrivilege() *MySQLPrivilege {
@@ -394,11 +411,74 @@ func newMySQLPrivilege() *MySQLPrivilege {
 func (p *MySQLPrivilege) FindAllUserEffectiveRoles(user, host string, activeRoles []*auth.RoleIdentity) []*auth.RoleIdentity {
 	grantedActiveRoles := make([]*auth.RoleIdentity, 0, len(activeRoles))
 	for _, role := range activeRoles {
-		if p.FindRole(user, host, role) {
-			grantedActiveRoles = append(grantedActiveRoles, role)
+		if resolved, ok := p.resolveGrantedRole(user, host, role, true); ok {
+			grantedActiveRoles = append(grantedActiveRoles, resolved)
 		}
 	}
 	return p.FindAllRole(grantedActiveRoles)
+}
+
+func (p *MySQLPrivilege) findAllUserEffectiveRolesExact(user, host string, activeRoles []*auth.RoleIdentity) []*auth.RoleIdentity {
+	grantedActiveRoles := make([]*auth.RoleIdentity, 0, len(activeRoles))
+	for _, role := range activeRoles {
+		if resolved, ok := p.resolveGrantedRole(user, host, role, false); ok {
+			grantedActiveRoles = append(grantedActiveRoles, resolved)
+		}
+	}
+	return p.FindAllRole(grantedActiveRoles)
+}
+
+// foldHostKey returns a canonical key such that foldHostKey(a) == foldHostKey(b)
+// if and only if strings.EqualFold(a, b).
+func foldHostKey(host string) string {
+	ascii := true
+	for i := 0; i < len(host); i++ {
+		if host[i] >= utf8.RuneSelf {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		return strings.ToUpper(host)
+	}
+	var b strings.Builder
+	b.Grow(len(host))
+	for _, r := range host {
+		minR := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f < minR {
+				minR = f
+			}
+		}
+		b.WriteRune(minR)
+	}
+	return b.String()
+}
+
+func (p *MySQLPrivilege) lookupRoleGraphEdges(user, host string) (roleGraphEdgesTable, bool) {
+	if p.roleGraphCI != nil {
+		key := auth.RoleIdentity{
+			Username: user,
+			Hostname: foldHostKey(host),
+		}
+		edgeTable, ok := p.roleGraphCI[key]
+		return edgeTable, ok
+	}
+	if len(p.roleGraph) == 0 {
+		return roleGraphEdgesTable{}, false
+	}
+	var merged roleGraphEdgesTable
+	for graphKey, edgeTable := range p.roleGraph {
+		if graphKey.Username == user && strings.EqualFold(graphKey.Hostname, host) {
+			if merged.roleList == nil {
+				merged.roleList = make(map[auth.RoleIdentity]*auth.RoleIdentity, len(edgeTable.roleList))
+			}
+			for k, v := range edgeTable.roleList {
+				merged.roleList[k] = v
+			}
+		}
+	}
+	return merged, len(merged.roleList) > 0
 }
 
 // FindAllRole is used to find all roles grant to this user.
@@ -406,16 +486,22 @@ func (p *MySQLPrivilege) FindAllRole(activeRoles []*auth.RoleIdentity) []*auth.R
 	queue, head := make([]*auth.RoleIdentity, 0, len(activeRoles)), 0
 	queue = append(queue, activeRoles...)
 	// Using breadth first search to find all roles grant to this user.
-	visited, ret := make(map[string]bool), make([]*auth.RoleIdentity, 0)
+	visited, ret := make(map[auth.RoleIdentity]bool), make([]*auth.RoleIdentity, 0)
+	roleVisitKey := func(r *auth.RoleIdentity) auth.RoleIdentity {
+		return auth.RoleIdentity{
+			Username: r.Username,
+			Hostname: foldHostKey(r.Hostname),
+		}
+	}
 	for head < len(queue) {
 		role := queue[head]
-		if _, ok := visited[role.String()]; !ok {
-			visited[role.String()] = true
+		visitKey := roleVisitKey(role)
+		if !visited[visitKey] {
+			visited[visitKey] = true
 			ret = append(ret, role)
-			key := *role
-			if edgeTable, ok := p.roleGraph[key]; ok {
+			if edgeTable, ok := p.lookupRoleGraphEdges(role.Username, role.Hostname); ok {
 				for _, v := range edgeTable.roleList {
-					if _, ok := visited[v.String()]; !ok {
+					if !visited[roleVisitKey(v)] {
 						queue = append(queue, v)
 					}
 				}
@@ -426,18 +512,38 @@ func (p *MySQLPrivilege) FindAllRole(activeRoles []*auth.RoleIdentity) []*auth.R
 	return ret
 }
 
+func (p *MySQLPrivilege) resolveGrantedRole(user, host string, role *auth.RoleIdentity, allowPatternMatch bool) (*auth.RoleIdentity, bool) {
+	if role == nil {
+		return nil, false
+	}
+	rec := p.connectionVerificationCaseInsensitive(user, host)
+	if rec == nil && allowPatternMatch {
+		rec = p.matchUser(user, host)
+	}
+	r := p.connectionVerificationCaseInsensitive(role.Username, role.Hostname)
+	if r == nil && role.Hostname == "" {
+		r = p.connectionVerificationCaseInsensitive(role.Username, "%")
+	}
+	if rec == nil || r == nil {
+		return nil, false
+	}
+	if edgeTable, ok := p.lookupRoleGraphEdges(rec.User, rec.Host); ok {
+		if _, found := edgeTable.find(r.User, r.Host); found {
+			return &auth.RoleIdentity{Username: r.User, Hostname: r.Host}, true
+		}
+	}
+	return nil, false
+}
+
 // FindRole is used to detect whether there is edges between users and roles.
 func (p *MySQLPrivilege) FindRole(user string, host string, role *auth.RoleIdentity) bool {
-	rec := p.matchUser(user, host)
-	r := p.matchUser(role.Username, role.Hostname)
-	if rec != nil && r != nil {
-		key := auth.RoleIdentity{
-			Username: rec.User,
-			Hostname: rec.Host,
-		}
-		return p.roleGraph[key].Find(role.Username, role.Hostname)
-	}
-	return false
+	_, ok := p.resolveGrantedRole(user, host, role, true)
+	return ok
+}
+
+func (p *MySQLPrivilege) findRoleExact(user string, host string, role *auth.RoleIdentity) bool {
+	_, ok := p.resolveGrantedRole(user, host, role, false)
+	return ok
 }
 
 func findRole(ctx context.Context, h *Handle, user string, host string, role *auth.RoleIdentity) bool {
@@ -672,6 +778,7 @@ func (p *MySQLPrivilege) merge(diff *MySQLPrivilege, userList map[string]struct{
 	ret.globalPriv.BTreeG = globalPriv
 
 	ret.roleGraph = diff.roleGraph
+	ret.roleGraphCI = diff.roleGraphCI
 	return ret
 }
 
@@ -688,6 +795,7 @@ func noSuchTable(err error) bool {
 // LoadRoleGraph loads the mysql.role_edges table from database.
 func (p *MySQLPrivilege) LoadRoleGraph(exec sqlexec.SQLExecutor) error {
 	p.roleGraph = make(map[auth.RoleIdentity]roleGraphEdgesTable)
+	p.roleGraphCI = make(map[auth.RoleIdentity]roleGraphEdgesTable)
 	err := loadTable(exec, sqlLoadRoleGraph, p.decodeRoleEdgesTable)
 	if err != nil {
 		return errors.Trace(err)
@@ -1295,12 +1403,27 @@ func (p *MySQLPrivilege) decodeRoleEdgesTable(row chunk.Row, fs []*resolve.Resul
 		Username: toUser,
 		Hostname: toHost,
 	}
+	fromRole := &auth.RoleIdentity{Username: fromUser, Hostname: fromHost}
 	roleGraph, ok := p.roleGraph[toKey]
 	if !ok {
 		roleGraph = roleGraphEdgesTable{roleList: make(map[auth.RoleIdentity]*auth.RoleIdentity)}
 		p.roleGraph[toKey] = roleGraph
 	}
-	roleGraph.roleList[fromKey] = &auth.RoleIdentity{Username: fromUser, Hostname: fromHost}
+	roleGraph.roleList[fromKey] = fromRole
+
+	if p.roleGraphCI == nil {
+		p.roleGraphCI = make(map[auth.RoleIdentity]roleGraphEdgesTable)
+	}
+	toKeyCI := auth.RoleIdentity{
+		Username: toUser,
+		Hostname: foldHostKey(toHost),
+	}
+	roleGraphCI, ok := p.roleGraphCI[toKeyCI]
+	if !ok {
+		roleGraphCI = roleGraphEdgesTable{roleList: make(map[auth.RoleIdentity]*auth.RoleIdentity)}
+		p.roleGraphCI[toKeyCI] = roleGraphCI
+	}
+	roleGraphCI.roleList[fromKey] = fromRole
 	return nil
 }
 
@@ -1416,6 +1539,10 @@ func (record *baseRecord) fullyMatch(user, host string) bool {
 	return record.User == user && record.Host == host
 }
 
+func (record *baseRecord) fullyMatchAccount(user, host string) bool {
+	return record.User == user && strings.EqualFold(record.Host, host)
+}
+
 func (record *dbRecord) match(user, host, db string) bool {
 	return record.baseRecord.match(user, host) &&
 		patternMatch(strings.ToUpper(db), record.dbPatChars, record.dbPatTypes)
@@ -1491,6 +1618,19 @@ func (p *MySQLPrivilege) connectionVerification(user, host string) *UserRecord {
 		for i := range records.data {
 			record := &records.data[i]
 			if record.Host == host { // exact match
+				return record
+			}
+		}
+	}
+	return nil
+}
+
+func (p *MySQLPrivilege) connectionVerificationCaseInsensitive(user, host string) *UserRecord {
+	records, exists := p.user.Get(itemUser{username: user})
+	if exists {
+		for i := range records.data {
+			record := &records.data[i]
+			if record.fullyMatchAccount(user, host) {
 				return record
 			}
 		}
@@ -1590,11 +1730,73 @@ func (p *MySQLPrivilege) MatchColumns(user, host, db, table, column string) *col
 	return nil
 }
 
+func (p *MySQLPrivilege) matchDBExact(user, host, db string) *dbRecord {
+	item, exists := p.db.Get(itemDB{username: user})
+	if exists {
+		records := item.data
+		for i := range records {
+			record := &records[i]
+			if record.fullyMatchAccount(user, host) &&
+				patternMatch(strings.ToUpper(db), record.dbPatChars, record.dbPatTypes) {
+				return record
+			}
+		}
+	}
+	return nil
+}
+
+func (p *MySQLPrivilege) matchTablesExact(user, host, db, table string) *tablesPrivRecord {
+	item, exists := p.tablesPriv.Get(itemTablesPriv{username: user})
+	if exists {
+		records := item.data
+		for i := range records {
+			record := &records[i]
+			if record.fullyMatchAccount(user, host) &&
+				strings.EqualFold(record.DB, db) &&
+				strings.EqualFold(record.TableName, table) {
+				return record
+			}
+		}
+	}
+	return nil
+}
+
+func (p *MySQLPrivilege) matchColumnsExact(user, host, db, table, column string) *columnsPrivRecord {
+	if p.ColumnsPrivMap != nil {
+		if records, exists := p.ColumnsPrivMap[user]; exists {
+			for i := range records {
+				record := &records[i]
+				if record.fullyMatchAccount(user, host) &&
+					strings.EqualFold(record.DB, db) &&
+					strings.EqualFold(record.TableName, table) &&
+					(strings.EqualFold(record.ColumnName, column) || column == "*" && (record.ColumnPriv&mysql.SelectPriv > 0)) {
+					return record
+				}
+			}
+		}
+		return nil
+	}
+
+	item, exists := p.columnsPriv.Get(itemColumnsPriv{username: user})
+	if exists {
+		for i := range item.data {
+			record := &item.data[i]
+			if record.fullyMatchAccount(user, host) &&
+				strings.EqualFold(record.DB, db) &&
+				strings.EqualFold(record.TableName, table) &&
+				(strings.EqualFold(record.ColumnName, column) || column == "*" && (record.ColumnPriv&mysql.SelectPriv > 0)) {
+				return record
+			}
+		}
+	}
+	return nil
+}
+
 // HasExplicitlyGrantedDynamicPrivilege checks if a user has a DYNAMIC privilege
 // without accepting SUPER privilege as a fallback.
 func (p *MySQLPrivilege) HasExplicitlyGrantedDynamicPrivilege(activeRoles []*auth.RoleIdentity, user, host, privName string, withGrant bool) bool {
 	privName = strings.ToUpper(privName)
-	roleList := p.FindAllUserEffectiveRoles(user, host, activeRoles)
+	roleList := p.findAllUserEffectiveRolesExact(user, host, activeRoles)
 	roleList = append(roleList, &auth.RoleIdentity{Username: user, Hostname: host})
 	// Loop through each of the roles and return on first match
 	// If grantable is required, ensure the record has the GrantOption set.
@@ -1604,7 +1806,7 @@ func (p *MySQLPrivilege) HasExplicitlyGrantedDynamicPrivilege(activeRoles []*aut
 		item, exists := p.dynamicPriv.Get(itemDynamicPriv{username: u})
 		if exists {
 			for _, record := range item.data {
-				if record.match(u, h) {
+				if record.fullyMatchAccount(u, h) {
 					if withGrant && !record.GrantOption {
 						continue
 					}
@@ -1620,6 +1822,14 @@ func (p *MySQLPrivilege) HasExplicitlyGrantedDynamicPrivilege(activeRoles []*aut
 
 // RequestDynamicVerification checks all roles for a specific DYNAMIC privilege.
 func (p *MySQLPrivilege) RequestDynamicVerification(activeRoles []*auth.RoleIdentity, user, host string, privName string, withGrant bool) bool {
+	return p.requestDynamicVerification(activeRoles, user, host, privName, withGrant, false)
+}
+
+func (p *MySQLPrivilege) requestDynamicVerificationExactAccount(activeRoles []*auth.RoleIdentity, user, host string, privName string, withGrant bool) bool {
+	return p.requestDynamicVerification(activeRoles, user, host, privName, withGrant, true)
+}
+
+func (p *MySQLPrivilege) requestDynamicVerification(activeRoles []*auth.RoleIdentity, user, host string, privName string, withGrant bool, exactUser bool) bool {
 	privName = strings.ToUpper(privName)
 	if p.HasExplicitlyGrantedDynamicPrivilege(activeRoles, user, host, privName, withGrant) {
 		return true
@@ -1634,36 +1844,58 @@ func (p *MySQLPrivilege) RequestDynamicVerification(activeRoles []*auth.RoleIden
 	// This may be changed in future, but will require a bootstrap task to assign all dynamic privileges
 	// to users with SUPER, otherwise tasks such as BACKUP and ROLE_ADMIN will start to fail.
 	// The visitInfo system will also need modification to support OR conditions.
-	if withGrant && !p.RequestVerification(activeRoles, user, host, "", "", "", mysql.GrantPriv) {
+	if withGrant && !p.requestVerification(activeRoles, user, host, "", "", "", mysql.GrantPriv, exactUser) {
 		return false
 	}
-	return p.RequestVerification(activeRoles, user, host, "", "", "", mysql.SuperPriv)
+	return p.requestVerification(activeRoles, user, host, "", "", "", mysql.SuperPriv, exactUser)
 }
 
 // RequestVerification checks whether the user have sufficient privileges to do the operation.
 // `column == "*"` means it matches ANY column in the table.
 func (p *MySQLPrivilege) RequestVerification(activeRoles []*auth.RoleIdentity, user, host, db, table, column string, priv mysql.PrivilegeType) bool {
+	return p.requestVerification(activeRoles, user, host, db, table, column, priv, false)
+}
+
+func (p *MySQLPrivilege) requestVerificationExactAccount(activeRoles []*auth.RoleIdentity, user, host, db, table, column string, priv mysql.PrivilegeType) bool {
+	return p.requestVerification(activeRoles, user, host, db, table, column, priv, true)
+}
+
+func (p *MySQLPrivilege) requestVerification(activeRoles []*auth.RoleIdentity, user, host, db, table, column string, priv mysql.PrivilegeType, exactUser bool) bool {
 	if priv == mysql.UsagePriv {
 		return true
 	}
 
-	roleList := p.FindAllUserEffectiveRoles(user, host, activeRoles)
-	roleList = append(roleList, &auth.RoleIdentity{Username: user, Hostname: host})
+	var roles []*auth.RoleIdentity
+	if exactUser {
+		roles = p.findAllUserEffectiveRolesExact(user, host, activeRoles)
+	} else {
+		roles = p.FindAllUserEffectiveRoles(user, host, activeRoles)
+	}
 
 	var userPriv, dbPriv, tablePriv, columnPriv mysql.PrivilegeType
-	for _, r := range roleList {
-		userRecord := p.matchUser(r.Username, r.Hostname)
-		if userRecord != nil {
-			userPriv |= userRecord.Privileges
+	var userRecord *UserRecord
+	if exactUser {
+		userRecord = p.connectionVerificationCaseInsensitive(user, host)
+	} else {
+		userRecord = p.matchUser(user, host)
+	}
+	if userRecord != nil {
+		userPriv |= userRecord.Privileges
+	}
+	for _, r := range roles {
+		if roleRecord := p.connectionVerificationCaseInsensitive(r.Username, r.Hostname); roleRecord != nil {
+			userPriv |= roleRecord.Privileges
 		}
 	}
 	if userPriv&priv > 0 {
 		return true
 	}
 
-	for _, r := range roleList {
-		dbRecord := p.matchDB(r.Username, r.Hostname, db)
-		if dbRecord != nil {
+	if dbRecord := p.matchDB(user, host, db); dbRecord != nil {
+		dbPriv |= dbRecord.Privileges
+	}
+	for _, r := range roles {
+		if dbRecord := p.matchDBExact(r.Username, r.Hostname, db); dbRecord != nil {
 			dbPriv |= dbRecord.Privileges
 		}
 	}
@@ -1671,9 +1903,14 @@ func (p *MySQLPrivilege) RequestVerification(activeRoles []*auth.RoleIdentity, u
 		return true
 	}
 
-	for _, r := range roleList {
-		tableRecord := p.matchTables(r.Username, r.Hostname, db, table)
-		if tableRecord != nil {
+	if tableRecord := p.matchTables(user, host, db, table); tableRecord != nil {
+		tablePriv |= tableRecord.TablePriv
+		if column != "" {
+			columnPriv |= tableRecord.TablePriv
+		}
+	}
+	for _, r := range roles {
+		if tableRecord := p.matchTablesExact(r.Username, r.Hostname, db, table); tableRecord != nil {
 			tablePriv |= tableRecord.TablePriv
 			if column != "" {
 				columnPriv |= tableRecord.TablePriv
@@ -1684,9 +1921,11 @@ func (p *MySQLPrivilege) RequestVerification(activeRoles []*auth.RoleIdentity, u
 		return true
 	}
 
-	for _, r := range roleList {
-		columnRecord := p.MatchColumns(r.Username, r.Hostname, db, table, column)
-		if columnRecord != nil {
+	if columnRecord := p.MatchColumns(user, host, db, table, column); columnRecord != nil {
+		columnPriv |= columnRecord.ColumnPriv
+	}
+	for _, r := range roles {
+		if columnRecord := p.matchColumnsExact(r.Username, r.Hostname, db, table, column); columnRecord != nil {
 			columnPriv |= columnRecord.ColumnPriv
 		}
 	}
@@ -1699,12 +1938,22 @@ func (p *MySQLPrivilege) RequestVerification(activeRoles []*auth.RoleIdentity, u
 
 // DBIsVisible checks whether the user can see the db.
 func (p *MySQLPrivilege) DBIsVisible(user, host, db string) bool {
-	if record := p.matchUser(user, host); record != nil {
-		if record.Privileges&globalDBVisible > 0 {
+	return p.dbIsVisible(user, host, db, false, false)
+}
+
+func (p *MySQLPrivilege) dbIsVisible(user, host, db string, exactUser, exactObject bool) bool {
+	var userRecord *UserRecord
+	if exactUser {
+		userRecord = p.connectionVerificationCaseInsensitive(user, host)
+	} else {
+		userRecord = p.matchUser(user, host)
+	}
+	if userRecord != nil {
+		if userRecord.Privileges&globalDBVisible > 0 {
 			return true
 		}
 		// For metrics_schema, `PROCESS` can also work.
-		if record.Privileges&mysql.ProcessPriv > 0 && strings.EqualFold(db, metadef.MetricSchemaName.O) {
+		if userRecord.Privileges&mysql.ProcessPriv > 0 && strings.EqualFold(db, metadef.MetricSchemaName.O) {
 			return true
 		}
 	}
@@ -1714,16 +1963,25 @@ func (p *MySQLPrivilege) DBIsVisible(user, host, db string) bool {
 		return true
 	}
 
-	if record := p.matchDB(user, host, db); record != nil {
-		if record.Privileges > 0 {
+	var dbRec *dbRecord
+	if exactObject {
+		dbRec = p.matchDBExact(user, host, db)
+	} else {
+		dbRec = p.matchDB(user, host, db)
+	}
+	if dbRec != nil {
+		if dbRec.Privileges > 0 {
 			return true
 		}
 	}
 
 	if item, exists := p.tablesPriv.Get(itemTablesPriv{username: user}); exists {
 		for _, record := range item.data {
-			if record.baseRecord.match(user, host) &&
-				strings.EqualFold(record.DB, db) {
+			hostMatched := record.baseRecord.match(user, host)
+			if exactObject {
+				hostMatched = record.fullyMatchAccount(user, host)
+			}
+			if hostMatched && strings.EqualFold(record.DB, db) {
 				if record.TablePriv != 0 || record.ColumnPriv != 0 {
 					return true
 				}
@@ -1733,8 +1991,11 @@ func (p *MySQLPrivilege) DBIsVisible(user, host, db string) bool {
 
 	if item, exists := p.columnsPriv.Get(itemColumnsPriv{username: user}); exists {
 		for _, record := range item.data {
-			if record.baseRecord.match(user, host) &&
-				strings.EqualFold(record.DB, db) {
+			hostMatched := record.baseRecord.match(user, host)
+			if exactObject {
+				hostMatched = record.fullyMatchAccount(user, host)
+			}
+			if hostMatched && strings.EqualFold(record.DB, db) {
 				if record.ColumnPriv != 0 {
 					return true
 				}
@@ -1753,14 +2014,14 @@ func (p *MySQLPrivilege) showGrants(ctx sessionctx.Context, user, host string, r
 	account := formatAccountName(user, host, sqlMode)
 	// Some privileges may granted from role inheritance.
 	// We should find these inheritance relationship.
-	allRoles := p.FindAllUserEffectiveRoles(user, host, roles)
+	allRoles := p.findAllUserEffectiveRolesExact(user, host, roles)
 	// Show global grants.
 	var currentPriv mysql.PrivilegeType
 	var userExists = false
 	// Check whether user exists.
 	if userList, ok := p.user.Get(itemUser{username: user}); ok {
 		for _, record := range userList.data {
-			if record.fullyMatch(user, host) {
+			if record.fullyMatchAccount(user, host) {
 				userExists = true
 				hasGlobalGrant = true
 				currentPriv |= record.Privileges
@@ -1775,7 +2036,7 @@ func (p *MySQLPrivilege) showGrants(ctx sessionctx.Context, user, host string, r
 	for _, r := range allRoles {
 		if userList, ok := p.user.Get(itemUser{username: r.Username}); ok {
 			for _, record := range userList.data {
-				if record.fullyMatch(r.Username, r.Hostname) {
+				if record.fullyMatchAccount(r.Username, r.Hostname) {
 					hasGlobalGrant = true
 					currentPriv |= record.Privileges
 				}
@@ -1809,11 +2070,11 @@ func (p *MySQLPrivilege) showGrants(ctx sessionctx.Context, user, host string, r
 	dbPrivTable := make(map[string]mysql.PrivilegeType)
 	p.db.Ascend(func(itm itemDB) bool {
 		for _, record := range itm.data {
-			if record.fullyMatch(user, host) {
+			if record.fullyMatchAccount(user, host) {
 				dbPrivTable[record.DB] |= record.Privileges
 			} else {
 				for _, r := range allRoles {
-					if record.baseRecord.match(r.Username, r.Hostname) {
+					if record.fullyMatchAccount(r.Username, r.Hostname) {
 						dbPrivTable[record.DB] |= record.Privileges
 					}
 				}
@@ -1848,11 +2109,11 @@ func (p *MySQLPrivilege) showGrants(ctx sessionctx.Context, user, host string, r
 	p.tablesPriv.Ascend(func(itm itemTablesPriv) bool {
 		for _, record := range itm.data {
 			recordKey := stringutil.Escape(record.DB, sqlMode) + "." + stringutil.Escape(record.TableName, sqlMode)
-			if user == record.User && host == record.Host {
+			if record.fullyMatchAccount(user, host) {
 				tablePrivTable[recordKey] |= record.TablePriv
 			} else {
 				for _, r := range allRoles {
-					if record.baseRecord.match(r.Username, r.Hostname) {
+					if record.fullyMatchAccount(r.Username, r.Hostname) {
 						tablePrivTable[recordKey] |= record.TablePriv
 					}
 				}
@@ -1901,26 +2162,27 @@ func (p *MySQLPrivilege) showGrants(ctx sessionctx.Context, user, host string, r
 	slices.Sort(gs[sortFromIdx:])
 
 	// Show role grants.
-	graphKey := auth.RoleIdentity{
-		Username: user,
-		Hostname: host,
-	}
-	edgeTable, ok := p.roleGraph[graphKey]
-	g = ""
-	if ok {
-		sortedRes := make([]string, 0, 10)
+	if edgeTable, ok := p.lookupRoleGraphEdges(user, host); ok && len(edgeTable.roleList) > 0 {
+		roleByKey := make(map[auth.RoleIdentity]auth.RoleIdentity, len(edgeTable.roleList))
 		for k := range edgeTable.roleList {
-			tmp := formatAccountName(k.Username, k.Hostname, sqlMode)
-			sortedRes = append(sortedRes, tmp)
-		}
-		slices.Sort(sortedRes)
-		for i, r := range sortedRes {
-			g += r
-			if i != len(sortedRes)-1 {
-				g += ", "
+			dedupKey := auth.RoleIdentity{
+				Username: k.Username,
+				Hostname: foldHostKey(k.Hostname),
+			}
+			chosen := k
+			if stored := p.connectionVerificationCaseInsensitive(k.Username, k.Hostname); stored != nil {
+				chosen = auth.RoleIdentity{Username: stored.User, Hostname: stored.Host}
+			}
+			if prev, exists := roleByKey[dedupKey]; !exists || chosen.Hostname < prev.Hostname {
+				roleByKey[dedupKey] = chosen
 			}
 		}
-		s := fmt.Sprintf(`GRANT %s TO %s`, g, account)
+		sortedRes := make([]string, 0, len(roleByKey))
+		for _, r := range roleByKey {
+			sortedRes = append(sortedRes, formatAccountName(r.Username, r.Hostname, sqlMode))
+		}
+		slices.Sort(sortedRes)
+		s := fmt.Sprintf(`GRANT %s TO %s`, strings.Join(sortedRes, ", "), account)
 		gs = append(gs, s)
 	}
 
@@ -1930,7 +2192,7 @@ func (p *MySQLPrivilege) showGrants(ctx sessionctx.Context, user, host string, r
 	dynamicPrivsMap := make(map[string]bool) // privName, grantable
 	if item, exists := p.dynamicPriv.Get(itemDynamicPriv{username: user}); exists {
 		for _, record := range item.data {
-			if record.fullyMatch(user, host) {
+			if record.fullyMatchAccount(user, host) {
 				dynamicPrivsMap[record.PrivilegeName] = record.GrantOption
 			}
 		}
@@ -1938,7 +2200,7 @@ func (p *MySQLPrivilege) showGrants(ctx sessionctx.Context, user, host string, r
 	for _, r := range allRoles {
 		if item, exists := p.dynamicPriv.Get(itemDynamicPriv{username: r.Username}); exists {
 			for _, record := range item.data {
-				if record.fullyMatch(r.Username, r.Hostname) {
+				if record.fullyMatchAccount(r.Username, r.Hostname) {
 					// If the record already exists in the map and it's grantable
 					// skip doing anything, because we might inherit a non-grantable permission
 					// from a role, and don't want to clobber the existing privilege.
@@ -2010,7 +2272,7 @@ func privOnColumnsToString(p privOnColumns) string {
 }
 
 func collectColumnGrant(record *columnsPrivRecord, user, host string, columnPrivTable map[string]privOnColumns, sqlMode mysql.SQLMode) bool {
-	if record.baseRecord.match(user, host) {
+	if record.fullyMatchAccount(user, host) {
 		recordKey := stringutil.Escape(record.DB, sqlMode) + "." + stringutil.Escape(record.TableName, sqlMode)
 
 		privColumns, ok := columnPrivTable[recordKey]
@@ -2070,23 +2332,40 @@ func (p *MySQLPrivilege) UserPrivilegesTable(activeRoles []*auth.RoleIdentity, u
 	// The SUPER privilege (or any other dynamic privilege) doesn't help here.
 	// This is verified against MySQL.
 	showOtherUsers := p.RequestVerification(activeRoles, user, host, mysql.SystemDB, "", "", mysql.SelectPriv)
+	return p.userPrivilegesTable(user, host, showOtherUsers)
+}
+
+func (p *MySQLPrivilege) userPrivilegesTable(user, host string, showOtherUsers bool) [][]types.Datum {
 	var rows [][]types.Datum
-	p.user.Ascend(func(itm itemUser) bool {
+	if showOtherUsers {
+		p.user.Ascend(func(itm itemUser) bool {
+			for _, u := range itm.data {
+				rows = appendUserPrivilegesTableRow(rows, u)
+			}
+			return true
+		})
+		p.dynamicPriv.Ascend(func(itm itemDynamicPriv) bool {
+			for _, dynamicPriv := range itm.data {
+				rows = appendDynamicPrivRecord(rows, dynamicPriv)
+			}
+			return true
+		})
+		return rows
+	}
+	if itm, exists := p.user.Get(itemUser{username: user}); exists {
 		for _, u := range itm.data {
-			if showOtherUsers || u.match(user, host) {
+			if u.fullyMatchAccount(user, host) {
 				rows = appendUserPrivilegesTableRow(rows, u)
 			}
 		}
-		return true
-	})
-	p.dynamicPriv.Ascend(func(itm itemDynamicPriv) bool {
+	}
+	if itm, exists := p.dynamicPriv.Get(itemDynamicPriv{username: user}); exists {
 		for _, dynamicPriv := range itm.data {
-			if showOtherUsers || dynamicPriv.match(user, host) {
+			if dynamicPriv.fullyMatchAccount(user, host) {
 				rows = appendDynamicPrivRecord(rows, dynamicPriv)
 			}
 		}
-		return true
-	})
+	}
 	return rows
 }
 
@@ -2132,7 +2411,7 @@ func (p *MySQLPrivilege) getDefaultRoles(user, host string) []*auth.RoleIdentity
 	ret := make([]*auth.RoleIdentity, 0)
 	if item, exists := p.defaultRoles.Get(itemDefaultRole{username: user}); exists {
 		for _, r := range item.data {
-			if r.match(user, host) {
+			if r.fullyMatchAccount(user, host) {
 				ret = append(ret, &auth.RoleIdentity{Username: r.DefaultRoleUser, Hostname: r.DefaultRoleHost})
 			}
 		}
@@ -2141,17 +2420,34 @@ func (p *MySQLPrivilege) getDefaultRoles(user, host string) []*auth.RoleIdentity
 }
 
 func (p *MySQLPrivilege) getAllRoles(user, host string) []*auth.RoleIdentity {
-	key := auth.RoleIdentity{
-		Username: user,
-		Hostname: host,
+	edgeTable, ok := p.lookupRoleGraphEdges(user, host)
+	if !ok || len(edgeTable.roleList) == 0 {
+		return make([]*auth.RoleIdentity, 0)
 	}
-	edgeTable, ok := p.roleGraph[key]
-	ret := make([]*auth.RoleIdentity, 0, len(edgeTable.roleList))
-	if ok {
-		for _, r := range edgeTable.roleList {
-			ret = append(ret, r)
+	roleByKey := make(map[auth.RoleIdentity]*auth.RoleIdentity, len(edgeTable.roleList))
+	for _, r := range edgeTable.roleList {
+		dedupKey := auth.RoleIdentity{
+			Username: r.Username,
+			Hostname: foldHostKey(r.Hostname),
+		}
+		chosen := r
+		if stored := p.connectionVerificationCaseInsensitive(r.Username, r.Hostname); stored != nil {
+			chosen = &auth.RoleIdentity{Username: stored.User, Hostname: stored.Host}
+		}
+		if prev, exists := roleByKey[dedupKey]; !exists || chosen.Hostname < prev.Hostname {
+			roleByKey[dedupKey] = chosen
 		}
 	}
+	ret := make([]*auth.RoleIdentity, 0, len(roleByKey))
+	for _, r := range roleByKey {
+		ret = append(ret, r)
+	}
+	slices.SortFunc(ret, func(a, b *auth.RoleIdentity) int {
+		if c := cmp.Compare(a.Username, b.Username); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Hostname, b.Hostname)
+	})
 	return ret
 }
 
@@ -2287,6 +2583,7 @@ func (h *Handle) updateUsers(userList []string) error {
 	p.globalVars = h.globalVars
 	// Load the full role edge table first.
 	p.roleGraph = make(map[auth.RoleIdentity]roleGraphEdgesTable)
+	p.roleGraphCI = make(map[auth.RoleIdentity]roleGraphEdgesTable)
 	err = loadTable(exec, sqlLoadRoleGraph, p.decodeRoleEdgesTable)
 	if err != nil {
 		return errors.Trace(err)

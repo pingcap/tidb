@@ -615,3 +615,31 @@ func (h *Handle) CheckFullData(t *testing.T, value bool) {
 }
 
 var NewMySQLPrivilege = newMySQLPrivilege
+
+func TestFoldHostKey(t *testing.T) {
+	// Kelvin sign (U+212A) folds to 'k'/'K' under strings.EqualFold, whereas strings.ToLower
+	// differs from min-orbit folding if ASCII and non-ASCII paths diverge.
+	require.Equal(t, foldHostKey("k"), foldHostKey("K"))
+	require.Equal(t, foldHostKey("K"), foldHostKey("k"))
+	require.Equal(t, foldHostKey("K"), foldHostKey("K"))
+	require.Equal(t, foldHostKey("ſ"), foldHostKey("s"))
+	require.Equal(t, foldHostKey("ſ"), foldHostKey("S"))
+	require.Equal(t, foldHostKey("localhost"), foldHostKey("LOCALHOST"))
+
+	p := newMySQLPrivilege()
+	p.roleGraph = make(map[auth.RoleIdentity]roleGraphEdgesTable)
+	p.roleGraphCI = make(map[auth.RoleIdentity]roleGraphEdgesTable)
+	roleEdge := &auth.RoleIdentity{Username: "r_kelvin", Hostname: "%"}
+	p.roleGraph[auth.RoleIdentity{Username: "u", Hostname: "K"}] = roleGraphEdgesTable{
+		roleList: map[auth.RoleIdentity]*auth.RoleIdentity{*roleEdge: roleEdge},
+	}
+	p.roleGraphCI[auth.RoleIdentity{Username: "u", Hostname: foldHostKey("K")}] = roleGraphEdgesTable{
+		roleList: map[auth.RoleIdentity]*auth.RoleIdentity{*roleEdge: roleEdge},
+	}
+
+	for _, host := range []string{"k", "K", "K"} {
+		edges, ok := p.lookupRoleGraphEdges("u", host)
+		require.True(t, ok, "host %q should match roleGraphCI", host)
+		require.True(t, edges.Find("r_kelvin", "%"))
+	}
+}

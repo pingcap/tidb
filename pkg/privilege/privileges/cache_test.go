@@ -593,3 +593,30 @@ func TestDBIsVisible(t *testing.T) {
 	require.True(t, isVisible)
 	tk.MustExec("delete from mysql.user")
 }
+
+func TestFindAllUserEffectiveRolesMixedCaseHost(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec(`CREATE USER 'u_ci'@'localhost'`)
+	tk.MustExec(`CREATE ROLE 'r_parent'@'%'`)
+	tk.MustExec(`CREATE ROLE 'r_child'@'localhost'`)
+	tk.MustExec(`GRANT 'r_parent'@'%' TO 'r_child'@'localhost'`)
+	tk.MustExec(`GRANT 'r_child'@'localhost' TO 'u_ci'@'localhost'`)
+	tk.MustExec(`UPDATE mysql.user SET Host='LOCALHOST' WHERE User='r_child'`)
+	tk.MustExec(`UPDATE mysql.role_edges SET TO_HOST='LOCALHOST' WHERE TO_USER='r_child'`)
+	tk.MustExec(`UPDATE mysql.role_edges SET FROM_HOST='LOCALHOST' WHERE FROM_USER='r_child'`)
+	tk.MustExec(`FLUSH PRIVILEGES`)
+
+	p := privileges.NewMySQLPrivilege()
+	require.NoError(t, p.LoadAll(tk.Session().GetSQLExecutor()))
+
+	ret := p.FindAllUserEffectiveRoles("u_ci", "localhost", []*auth.RoleIdentity{
+		{Username: "r_child", Hostname: "localhost"},
+	})
+	require.Len(t, ret, 2)
+	require.Equal(t, "r_child", ret[0].Username)
+	require.Equal(t, "LOCALHOST", ret[0].Hostname)
+	require.Equal(t, "r_parent", ret[1].Username)
+	require.Equal(t, "%", ret[1].Hostname)
+}
