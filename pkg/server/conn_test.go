@@ -70,6 +70,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/breakpoint"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
+	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/memory"
 	"github.com/pingcap/tidb/pkg/util/metricsutil"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
@@ -84,6 +85,8 @@ import (
 	"github.com/tikv/client-go/v2/testutils"
 	"github.com/tikv/client-go/v2/tikvrpc"
 	tikvutil "github.com/tikv/client-go/v2/util"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestMatchIdentityWithVariantsStarter(t *testing.T) {
@@ -613,8 +616,25 @@ func TestResetConnectionChecksAutoLock(t *testing.T) {
 	tk.MustQuery("SELECT user_attributes->>'$.Password_locking.failed_login_count' FROM mysql.user WHERE user = 'reset_auto' AND host = '%'").Check(testkit.Rows("1"))
 	tk.MustExec("UPDATE mysql.user SET user_attributes = JSON_SET(user_attributes, '$.Password_locking.auto_account_locked', 'Y') WHERE user = 'reset_auto' AND host = '%'")
 	old := conn.Context()
-	require.Error(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
-	require.Same(t, old, conn.Context())
+	checkResetFailure := func(cause string) {
+		t.Helper()
+		core, logs := observer.New(zap.WarnLevel)
+		ctx := logutil.WithLogger(context.Background(), zap.New(core))
+		require.EqualError(t, conn.Dispatch(ctx, []byte{mysql.ComResetConnection}), "Could not reset connection")
+		require.Same(t, old, conn.Context())
+		entries := logs.FilterMessage("account verification failed during connection reset").All()
+		require.Len(t, entries, 1)
+		fields := entries[0].ContextMap()
+		require.Equal(t, "reset_auto", fields["user"])
+		require.Equal(t, "%", fields["host"])
+		require.Contains(t, fields["error"], cause)
+		require.NotContains(t, fmt.Sprint(fields), "secret-lock-value")
+	}
+	checkResetFailure("Account is blocked")
+
+	// A timestamp parse error includes the raw value from mysql.user.
+	tk.MustExec("UPDATE mysql.user SET user_attributes = JSON_SET(user_attributes, '$.Password_locking.auto_locked_last_changed', 'secret-lock-value') WHERE user = 'reset_auto' AND host = '%'")
+	checkResetFailure("invalid password lock timestamp")
 }
 
 func TestResetConnectionWithLockedUserRow(t *testing.T) {

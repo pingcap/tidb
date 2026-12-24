@@ -4249,6 +4249,13 @@ func (s *session) ResetConnection(ctx context.Context, old sessionctx.Context, d
 	pm := privilege.GetPrivilegeManager(old)
 	info, err := pm.VerifyResetConnectionAccount(ctx, s, &user)
 	if err != nil {
+		// A timestamp parse error includes the raw value from mysql.user.
+		var parseErr *time.ParseError
+		if stderrs.As(err, &parseErr) {
+			err = errors.New("invalid password lock timestamp in mysql.user")
+		}
+		logutil.Logger(ctx).Warn("account verification failed during connection reset",
+			zap.String("user", user.AuthUsername), zap.String("host", user.AuthHostname), zap.Error(err))
 		return errors.New("Could not reset connection")
 	}
 	// Reuse the authenticated manager so the login plugin checks even the
