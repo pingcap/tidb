@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """The SQL of the tests behind each Go commit nobody recorded as ported.
 
-    go-commit-sql.py <go-tree> OUT [--base COMMIT] [--files REGEX]
+    go-commit-sql.py <go-tree> OUT [--base COMMIT] [--held] [--files REGEX]
 
 Lists the Go commits after COMMIT (default: the branch's merge base with Go
 master, as rust/docs/parity/go-master-drift.md names it) that change Go code
-the server runs and that no Rust commit message and no file under
+the server runs and that no commit to Rust code and no file under
 rust/docs/parity cites, by hash or by PR number, and writes the SQL of the tests they changed as
 OUT/<commit>-<test>.sql, one statement per line:
 
@@ -16,7 +16,9 @@ of a tests/integrationtest file only the added lines are taken. Statements that
 Go builds at run time, and those that change the server or need TiKV, TiFlash
 or a user, are left out. OUT/commits.tsv lists every commit with its number of
 statements: a commit with 0 has to be read. An uncited commit is a lead, not a
-proof; cite its SHA in the commit that ports it, or in the register.
+proof; cite its SHA in the commit that ports it, or in the register. --held
+rechecks what the register set aside: a title such as "test: stabilize ..." can
+hide a change to the server, so judge the diff.
 """
 
 import argparse
@@ -44,10 +46,12 @@ def git(tree, *args):
     return subprocess.run(["git", "-C", str(tree), *args], capture_output=True, text=True, errors="replace", check=False).stdout
 
 
-def cited():
-    """What a Rust commit or a parity file names: the first 9 digits of a commit, a PR as #N."""
-    text = git(ROOT, "log", "--format=%B") + "".join(
-        p.read_text(errors="replace") for p in PARITY.rglob("*") if p.suffix in (".md", ".tsv") and p.name != "go-audit.tsv")
+def cited(held):
+    """What a commit to Rust code or a parity file names: the first 9 digits of a commit, a PR as #N."""
+    parity = (p.read_text(errors="replace") for p in PARITY.rglob("*") if p.suffix in (".md", ".tsv") and p.name != "go-audit.tsv")
+    if held:
+        parity = (re.sub(r"^## Held\n.*?(?=^## |\Z)", "", text, flags=re.S | re.M) for text in parity)
+    text = git(ROOT, "log", "--format=%B", "--", "rust/crates", "rust/third_party") + "".join(parity)
     return {h[:9] for h in re.findall(r"\b[0-9a-f]{9,40}\b", text)} | set(re.findall(r"#\d{4,}", text))
 
 
@@ -119,13 +123,14 @@ def main():
     parser.add_argument("go_tree", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("--base")
+    parser.add_argument("--held", action="store_true", help="also the commits the register holds as ported or not applicable")
     parser.add_argument("--files", default="", help="only commits that change a Go file matching this")
     args = parser.parse_args()
     register = (PARITY / "go-master-drift.md").read_text(encoding="utf-8")
     base = args.base or re.search(r"merge-base \(([0-9a-f]{9,40})", register).group(1)
     if not git(args.go_tree, "rev-parse", "--verify", "-q", base + "^{commit}"):
         sys.exit(f"{args.go_tree} has no commit {base}")
-    known, total, wanted = cited(), 0, []
+    known, total, wanted = cited(args.held), 0, []
     for line in git(args.go_tree, "log", "--no-merges", "--format=%H\t%cs\t%s", f"{base}..HEAD", "--", *SERVER).splitlines():
         commit, date, title = line.split("\t", 2)
         total += 1
