@@ -305,7 +305,7 @@ struct Step {
 /// journal is planned against its snapshot and the intents commit. `scope`
 /// is the process the owner runs in.
 fn begin_step(tenant: &Tenant, owner: &str, scope: u32, planned: &[Planned]) -> Result<Step, String> {
-    let mut txn = tenant.opener.begin().map_err(|error| error.to_string())?;
+    let mut txn = *tenant.opener.begin().map_err(|error| error.to_string())?;
     let start_ts = txn.start_ts();
     let attempt = Attempt { op_id: format!("{owner}/1/{start_ts}"), owner: owner.to_owned(), job_id: 1, scope };
     let prepared = journal::plan(
@@ -614,7 +614,7 @@ fn an_untracked_rule_is_refused_before_the_cutover_and_restored_after_it() {
     assert_eq!(journal::seed_cutover(tenant.store.as_ref(), &objects).unwrap(), Some(1));
     for (key, value, before) in [(&key, &changed, Some(&original)), (&new_key, &created, None)] {
         let mut delivery = ExternalDelivery::default();
-        let txn_reader = &mut tenant.opener.begin().unwrap();
+        let txn_reader = &mut *tenant.opener.begin().unwrap();
         let start_ts = txn_reader.start_ts();
         delivery
             .prepare(
@@ -728,7 +728,7 @@ fn a_timed_out_first_step_write_is_reverted_when_it_lands() {
     tenant.cutover();
     let (key, value) = label(1, "t_late", "deny");
     let mut delivery = ExternalDelivery::default();
-    let txn_reader = &mut tenant.opener.begin().unwrap();
+    let txn_reader = &mut *tenant.opener.begin().unwrap();
     let start_ts = txn_reader.start_ts();
     delivery
         .prepare(
@@ -987,7 +987,7 @@ fn a_rule_held_back_at_the_cutover_refuses_writes_after_a_restart() {
         Arc::new(tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::clone(&tenant.opener), TIMEOUT));
     let step = |value: Option<PdValue>| {
         let mut delivery = ExternalDelivery::default();
-        let txn_reader = &mut tenant.opener.begin().unwrap();
+        let txn_reader = &mut *tenant.opener.begin().unwrap();
         let start_ts = txn_reader.start_ts();
         delivery
             .prepare(
@@ -1116,7 +1116,7 @@ fn the_cutover_reads_a_rules_table_ids_from_the_catalog() {
     let tenant = Tenant::new(&shared, 1);
     tidb_session::bootstrap_publish::publish_bootstrap(&tenant.opener, TIMEOUT).unwrap();
     let mut txn = tenant.opener.begin().unwrap();
-    let mut snapshot = TransactionMetaSnapshot::new(&mut txn, TIMEOUT);
+    let mut snapshot = TransactionMetaSnapshot::new(&mut *txn, TIMEOUT);
     let tables = super::pd_baseline::catalog_tables(&mut snapshot, "mysql").unwrap().expect("the mysql database");
     let job = tables.iter().find(|table| table.name == "tidb_ddl_job").expect("mysql.tidb_ddl_job");
     assert!(job.id > 0 && job.partitions.is_empty(), "{job:?}");

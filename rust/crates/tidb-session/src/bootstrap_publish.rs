@@ -175,7 +175,7 @@ fn publish<S: StoreClient>(
     // `resource_group_update` replays (multi-keyspace design §6.2).
     let mut mutations = write.mutations;
     mutations.extend(tidb_ddl::real_tikv_ddl::bootstrap_journal(
-        &mut TransactionMetaSnapshot::new(&mut transaction, timeout),
+        &mut TransactionMetaSnapshot::new(&mut *transaction, timeout),
         resource_group_update.as_ref().and_then(tidb_ddl::cluster_ddl::ResourceGroupUpdate::desired),
     )?);
     // Go `ToSQLError` of the commit's error, as `bootstrap(s)` reports it.

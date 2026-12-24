@@ -1886,7 +1886,7 @@ where
             let opener = Arc::clone(&opener);
             Arc::new(move |db: &str| {
                 let mut txn = opener.begin().map_err(|error| error.to_string())?;
-                let mut snapshot = tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot::new(&mut txn, timeout);
+                let mut snapshot = tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot::new(&mut *txn, timeout);
                 crate::real_tikv_ddl::pd_baseline::catalog_tables(&mut snapshot, db)
             })
         };

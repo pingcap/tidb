@@ -309,7 +309,7 @@ mod store_snapshot_tests {
 
     /// A store over an in-process mock TiKV holding `k` = `v1`, and the
     /// mock's engine.
-    fn store() -> (TikvStore<MockPdClient>, tikv_client::testutils::MockCluster) {
+    fn store() -> (Arc<TikvStore<MockPdClient>>, tikv_client::testutils::MockCluster) {
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread().worker_threads(2)
                 .enable_all()
@@ -333,7 +333,7 @@ mod store_snapshot_tests {
                 writer.commit().await.map(|_| ())
             })
             .expect("seed k");
-        (TikvStore::new(runtime, store), cluster)
+        (Arc::new(TikvStore::new(runtime, store)), cluster)
     }
 
     fn direct_get(
@@ -415,7 +415,7 @@ mod store_snapshot_tests {
     /// The read the max-TS point get made before: a read-only transaction
     /// at `read_ts` (`max_ts_snapshot`), one snapshot Get, the rollback.
     fn read_through_a_transaction(
-        store: &TikvStore<MockPdClient>,
+        store: &Arc<TikvStore<MockPdClient>>,
         read_ts: u64,
         key: &[u8],
         options: &tidb_kv::SnapshotReadOptions,
@@ -424,7 +424,7 @@ mod store_snapshot_tests {
         let mut txn = TikvTxn::new_opened(store, read_ts, true, 0)?;
         txn.set_snapshot_read_options(options);
         if let Some(name) = resource_group_name {
-            tidb_kv::new_txn::TxnResourceGroup::set_resource_group_name(&mut txn, name);
+            tidb_kv::new_txn::TxnResourceGroup::set_resource_group_name(&mut *txn, name);
         }
         let result = txn.snapshot_get(key, &call());
         txn.rollback()?;
@@ -622,7 +622,7 @@ mod store_snapshot_tests {
     }
 
     fn read_through_a_transaction_with_call(
-        store: &TikvStore<MockPdClient>,
+        store: &Arc<TikvStore<MockPdClient>>,
         options: &tidb_kv::SnapshotReadOptions,
         call: &tidb_gocontext::Context,
     ) -> Result<SnapshotGetResult, tidb_kv::Error> {
