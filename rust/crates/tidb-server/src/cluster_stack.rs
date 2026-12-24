@@ -1316,8 +1316,6 @@ fn new_cluster_domain(
     // The pool's sessions are the node's, so it is bound once the node's
     // session services are: the job scheduler takes one as soon as it can.
     ddl_session_pool.bind(&factory);
-    // Go's first schema load preloads the masking policies.
-    factory.catalog.warm_latest();
     let schema_sync_ack = start_mdl_check_loop(schema_sync_ack)?;
     tidb_session::domain::real_tikv_node::new_privilege_handle(&users, factory.advanced_sys_session_pool());
     Ok(ClusterDomain {

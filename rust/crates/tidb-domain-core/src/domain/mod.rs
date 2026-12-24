@@ -939,12 +939,18 @@ fn batch_fail_analyze_jobs(
 }
 
 impl Domain {
-    /// Binds the session layer's services to this node, once.
+    /// Binds the session layer's services to this node, once. Internal
+    /// sessions open from here on, so this is where the schemas start to be
+    /// warmed, the one loaded at start-up first: a reload that ran the
+    /// warm-up earlier would find no session to run it on.
     pub fn set_session_services(
         &self,
         services: Arc<dyn std::any::Any + Send + Sync>,
     ) -> Result<(), Arc<dyn std::any::Any + Send + Sync>> {
-        self.session_services.set(services)
+        self.session_services.set(services)?;
+        self.catalog.install_publish_hook(Box::new(masking_policy::preload_masking_policies));
+        self.catalog.warm_latest();
+        Ok(())
     }
 
     /// The session layer's services, as the type it bound them with.
@@ -1131,7 +1137,6 @@ impl Domain {
                 schema
             }
         }));
-        catalog.install_publish_hook(Box::new(masking_policy::preload_masking_policies));
         global_vars.register_set_global_hook(tidb_vardef::tidb_vars::TIDB_SCHEMA_CACHE_SIZE, Arc::new({
             let transactions = transactions.clone();
             let data = catalog.data.clone();

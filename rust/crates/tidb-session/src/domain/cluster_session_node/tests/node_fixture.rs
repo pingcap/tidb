@@ -298,6 +298,15 @@ impl std::ops::Deref for MockNode {
 }
 
 impl MockNode {
+    /// Go's mock store answers the node's DAGs with unistore's coprocessor
+    /// over the snapshot each request reads.
+    pub(super) fn coprocessor(&self) -> Arc<dyn tidb_kv::Client> {
+        let cluster = Arc::clone(&self.cluster);
+        Arc::new(tidb_store_driver_txn::cluster_storage_test_util::UnistoreCoprocessor::new(move |start_ts| {
+            cluster.rows_at(start_ts).into_iter().collect()
+        }))
+    }
+
     pub(super) fn start() -> Self {
         Self::over(loaded_catalog())
     }
@@ -318,6 +327,25 @@ impl MockNode {
     }
 }
 
+/// The public table a `CREATE TABLE` in `schema` defines.
+pub(super) fn created_table(schema: &str, sql: &str, id: i64) -> TableInfo {
+    let statement = tidb_parser::parse(sql).expect("fixture CREATE TABLE parses");
+    let tidb_ast::Stmt::Ddl(ddl) = statement else { panic!("not DDL: {sql}") };
+    let tidb_ast::DdlStmt::CreateTable(create) = &*ddl else { panic!("not CREATE TABLE: {sql}") };
+    let mut info = tidb_ddl_build::table_info_build::build_table_info_with_stmt(
+        create,
+        schema,
+        "utf8mb4",
+        "utf8mb4_bin",
+        &tidb_metabuild::Context::default(),
+        false,
+    )
+    .expect("fixture CREATE TABLE builds");
+    info.id = id;
+    info.state = SchemaState::PUBLIC;
+    info
+}
+
 /// One connection over a mock node whose `app` database also holds the
 /// tables `creates` define -- built by Go's `buildTableInfoWithStmt` and
 /// published as a `CREATE TABLE` job would: the fixture for a test whose
@@ -326,23 +354,7 @@ pub(super) fn open_session_with_tables(creates: &[&str]) -> (Session, MockNode) 
     let tables = creates
         .iter()
         .enumerate()
-        .map(|(offset, sql)| {
-            let statement = tidb_parser::parse(sql).expect("fixture CREATE TABLE parses");
-            let tidb_ast::Stmt::Ddl(ddl) = statement else { panic!("not DDL: {sql}") };
-            let tidb_ast::DdlStmt::CreateTable(create) = &*ddl else { panic!("not CREATE TABLE: {sql}") };
-            let mut info = tidb_ddl_build::table_info_build::build_table_info_with_stmt(
-                create,
-                "app",
-                "utf8mb4",
-                "utf8mb4_bin",
-                &tidb_metabuild::Context::default(),
-                false,
-            )
-            .expect("fixture CREATE TABLE builds");
-            info.id = 300 + offset as i64;
-            info.state = SchemaState::PUBLIC;
-            info
-        })
+        .map(|(offset, sql)| created_table("app", sql, 300 + offset as i64))
         .collect();
     let node = MockNode::over(loaded_catalog_with(tables));
     let session = open_session_on(&node);
@@ -487,9 +499,8 @@ fn open_session_on_with_context_and_seams_and_usage(
     analyze: Arc<dyn ClusterAnalyze>,
     context: SessionContext,
 ) -> (Session, Arc<tidb_stats_handle_usage::StatsUsageHandle>) {
-    let cluster = Arc::clone(&node.cluster);
     let factory = Domain::new(
-        Arc::new(MockTransactions(cluster)),
+        Arc::new(MockTransactions(Arc::clone(&node.cluster))),
         ddl,
         accounts,
         sysvars,
@@ -503,14 +514,7 @@ fn open_session_on_with_context_and_seams_and_usage(
         Arc::clone(&node.auto_ids) as _,
         crate::domain::cluster_session_node::open_pool_session,
     )
-    .with_kv_client({
-        // Go's mock store answers the node's DAGs with unistore's coprocessor
-        // over the snapshot each request reads.
-        let cluster = Arc::clone(&node.cluster);
-        Arc::new(tidb_store_driver_txn::cluster_storage_test_util::UnistoreCoprocessor::new(move |start_ts| {
-            cluster.rows_at(start_ts).into_iter().collect()
-        }))
-    })
+    .with_kv_client(node.coprocessor())
     .shared();
     crate::domain::cluster_session_node::NodeServices::new(analyze).bind(&factory);
     node.keep(&factory);
