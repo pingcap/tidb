@@ -910,12 +910,12 @@ func (p *Plan) initOptions(ctx context.Context, seCtx sessionctx.Context, option
 			if err != nil {
 				return exeerrors.ErrInvalidOptionVal.FastGenByArgs(opt.Name)
 			}
-			allowed, err := sem.IsAllowedCloudStorageEndpoint(u)
+			allowed, err := objstore.IsAllowedCloudStorageEndpoint(u, seCtx.GetSessionVars().GlobalVarsAccessor)
 			if err != nil {
 				return exeerrors.ErrInvalidOptionVal.FastGenByArgs(opt.Name)
 			}
 			if !allowed {
-				return plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("IMPORT INTO with a cloud_storage_uri endpoint outside the allowed domains")
+				return exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(opt.Name, "storage endpoint is not allowed by "+vardef.TiDBCloudStorageAllowedEndpoints)
 			}
 			b, err := objstore.ParseBackendFromURL(u, nil)
 			if err != nil {

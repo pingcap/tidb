@@ -34,7 +34,6 @@ go_test(
         "//pkg/types",
         "//pkg/util/dbterror",
         "//pkg/util/dbterror/exeerrors",
-        "//pkg/util/dbterror/plannererrors",
         "//pkg/util/gctuner",
         "//pkg/util/mock",
         "//pkg/util/sem",

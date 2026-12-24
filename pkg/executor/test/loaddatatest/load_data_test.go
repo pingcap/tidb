@@ -46,7 +46,6 @@ import (
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
-	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/gctuner"
 	mockctx "github.com/pingcap/tidb/pkg/util/mock"
 	semv1 "github.com/pingcap/tidb/pkg/util/sem"
@@ -622,18 +621,14 @@ func TestLoadDataEndpointDomains(t *testing.T) {
 	t.Cleanup(func() { tk.MustExec("drop table test.load_data_endpoints") })
 	const source = "s3://bucket/data.csv?secret-access-key=secret-value&endpoint="
 	const custom = "https://storage.example.com"
-	for _, mode := range []string{"disabled", "v1", "v2", "v2 additional domains"} {
+	for _, mode := range []string{"disabled", "v1", "v2"} {
 		t.Run(mode, func(t *testing.T) {
 			switch mode {
 			case "v1":
 				semv1.Enable()
 				t.Cleanup(semv1.Disable)
-			case "v2", "v2 additional domains":
-				cfg := &semv2.Config{TiDBVersion: "v0.0.0"}
-				if mode == "v2 additional domains" {
-					cfg.CloudStorageDomains = []string{"*.Example.COM"}
-				}
-				require.NoError(t, semv2.EnableBy(cfg))
+			case "v2":
+				require.NoError(t, semv2.EnableBy(&semv2.Config{TiDBVersion: "v0.0.0"}))
 				t.Cleanup(semv2.Disable)
 			}
 			// Compile only: accepted sources must not open a storage connection.
@@ -660,13 +655,9 @@ func TestLoadDataEndpointDomains(t *testing.T) {
 			}
 			checkSource(t, "gs://bucket/data.csv", false, nil)
 			checkSource(t, source, false, nil)
-			var accountErr error
-			if mode != "disabled" {
-				accountErr = plannererrors.ErrNotSupportedWithSem
-			}
 			for _, scheme := range []string{"azure", "azblob"} {
 				checkSource(t, scheme+"://bucket/data.csv?account-name=account123&sas-token=secret-value", false, nil)
-				checkSource(t, scheme+"://bucket/data.csv?account-name=invalid_name&sas-token=secret-value", false, accountErr)
+				checkSource(t, scheme+"://bucket/data.csv?account-name=invalid_name&sas-token=secret-value", false, exeerrors.ErrLoadDataInvalidURI)
 				checkSource(t, scheme+"://bucket/data.csv?account-name=invalid_name&sas-token=secret-value", true, nil)
 			}
 			for _, endpoint := range []string{
@@ -678,26 +669,24 @@ func TestLoadDataEndpointDomains(t *testing.T) {
 			} {
 				checkSource(t, source+endpoint, false, nil)
 			}
-			var customErr error
-			if mode == "v1" || mode == "v2" {
-				customErr = plannererrors.ErrNotSupportedWithSem
-			}
-			checkSource(t, source+custom, false, customErr)
+			checkSource(t, source+custom, false, exeerrors.ErrLoadDataInvalidURI)
 			checkSource(t, source+custom, true, nil)
 			checkSource(t, "/tmp/data%zz.csv?endpoint="+custom, true, nil)
 			checkSource(t, "s3://bucket/%zz?secret-access-key=secret-value", false, exeerrors.ErrLoadDataInvalidURI)
 			require.ErrorIs(t, tk.ExecToErr("LOAD DATA INFILE 'data.csv' INTO TABLE test.load_data_endpoints"), exeerrors.ErrLoadDataFromServerDisk)
-			if mode != "disabled" {
-				for _, path := range []string{
-					source + "https://storage.example.org",
-					"gs://bucket/data.csv?EndPoint=https://storage.example.org",
-					"azblob://bucket/data.csv?%65ndpoint=https://storage.example.org",
-					source + "https://s3.amazonaws.com&endpoint=https://storage.example.org",
-				} {
-					checkSource(t, path, false, plannererrors.ErrNotSupportedWithSem)
-				}
-				checkSource(t, "s3://bucket/data.csv?region=%zz&secret-access-key=secret-value", false, exeerrors.ErrLoadDataInvalidURI)
+			tk.MustExec("set global tidb_cloud_storage_allowed_endpoints = 'Storage.Example.COM'")
+			t.Cleanup(func() { tk.MustExec("set global tidb_cloud_storage_allowed_endpoints = default") })
+			checkSource(t, source+custom, false, nil)
+			for _, path := range []string{
+				source + "https://sub.storage.example.com",
+				source + "https://storage.example.org",
+				"gs://bucket/data.csv?EndPoint=https://storage.example.org",
+				"azblob://bucket/data.csv?%65ndpoint=https://storage.example.org",
+				source + "https://s3.amazonaws.com&endpoint=https://storage.example.org",
+			} {
+				checkSource(t, path, false, exeerrors.ErrLoadDataInvalidURI)
 			}
+			checkSource(t, "s3://bucket/data.csv?region=%zz&secret-access-key=secret-value", false, exeerrors.ErrLoadDataInvalidURI)
 		})
 	}
 }
