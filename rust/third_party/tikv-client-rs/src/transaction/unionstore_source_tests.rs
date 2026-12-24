@@ -1863,7 +1863,6 @@ fn source_pipelined_batch_get_refreshes_remote_cache() {
     db.configure_managed_pipelined_flush(|_, _, _| ManagedPipelinedFlushOutcome {
         metadata: ManagedPipelinedFlushMetadata::default(),
         result: Ok(()),
-        flush_duration: Duration::ZERO,
     });
     db.configure_managed_remote_batch_get({
         let remote = remote.clone();
@@ -1906,7 +1905,6 @@ fn source_pipelined_get_returns_the_store_error() {
     db.configure_managed_pipelined_flush(|_, _, _| ManagedPipelinedFlushOutcome {
         metadata: ManagedPipelinedFlushMetadata::default(),
         result: Ok(()),
-        flush_duration: Duration::ZERO,
     });
     db.configure_managed_remote_batch_get(|_| Err(crate::Error::StringError("region unavailable".to_owned())));
     let failed = |error: crate::Error| assert!(matches!(&error, crate::Error::StringError(text) if text == "region unavailable"), "{error:?}");

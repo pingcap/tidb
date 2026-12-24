@@ -191,22 +191,8 @@ fn region_topology(region: &tikv_client::RegionWithLeader) -> RegionTaskTopology
         });
     // Go `SplitKeyRangesByBuckets` over the cached region's buckets
     // (`loc.Buckets`, whose keys include the region's own bounds).
-    let (bucket_keys, buckets_version) = region.buckets.as_ref().map_or_else(
-        || (Vec::new(), 0),
-        |buckets| {
-            let keys = buckets
-                .keys
-                .iter()
-                .filter(|key| {
-                    key.as_slice() > region.region.start_key.as_slice()
-                        && (region.region.end_key.is_empty()
-                            || key.as_slice() < region.region.end_key.as_slice())
-                })
-                .map(Into::into)
-                .collect();
-            (keys, buckets.version)
-        },
-    );
+    let bucket_keys = region.bucket_keys_inside().map(Into::into).collect();
+    let buckets_version = region.buckets.as_ref().map_or(0, |buckets| buckets.version);
     RegionTaskTopology {
         region_id: region.region.id,
         region_epoch: Some(RegionTaskEpoch {

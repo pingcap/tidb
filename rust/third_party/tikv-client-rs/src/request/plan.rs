@@ -234,6 +234,9 @@ pub struct Dispatch<Req: KvRequest> {
     pub(crate) predicted_read_bytes: u64,
     pub(crate) store_token_count: Option<&'static AtomicI64>,
     pub(crate) store_token_store_id: StoreId,
+    /// client-go `RPCContext.ProxyStore`: the store a forwarded request is
+    /// physically sent to.
+    pub(crate) proxy_store_id: Option<StoreId>,
     pub(crate) logical_peer_id: Option<u64>,
     pub(crate) logical_store_id: Option<StoreId>,
     pub(crate) request_stale_read: bool,
@@ -1207,6 +1210,14 @@ impl<Req: KvRequest> Dispatch<Req> {
                 }
             }
         }
+        if let Some(proxy_store_id) = self.proxy_store_id {
+            crate::stats::increment_forward_request(
+                proxy_store_id,
+                self.store_token_store_id,
+                &request_command_name(request.label()),
+                result.is_ok(),
+            );
+        }
         // client-go `sendReqToRegion`: the whole `SendRequest` (resource
         // control wait included) is charged to the statement's
         // `ExecDetails.WaitKVRespDuration`, then the network collector charges
@@ -1440,6 +1451,7 @@ impl<Req: KvRequest + StoreRequest> StoreRequest for Dispatch<Req> {
         self.kv_client = Some(store.client.clone());
         self.target = (&store.target).into();
         self.forwarded_host.clear();
+        self.proxy_store_id = None;
         self.store_health = None;
         self.record_client_side_slow_score = false;
         self.physical_endpoint_type = crate::store::EndpointType::TiKv;
@@ -1464,13 +1476,42 @@ pub(crate) enum InFlight {
 }
 
 impl InFlight {
-    fn semaphore(self) -> Option<Arc<Semaphore>> {
+    fn tokens(self) -> Option<Arc<BatchTokens>> {
         let limit = match self {
             InFlight::All => return None,
             InFlight::Committer => crate::config::with_global_config(|config| config.committer_concurrency),
             InFlight::AtMost(limit) => limit,
         };
-        Some(Arc::new(Semaphore::new(limit.clamp(1, Semaphore::MAX_PERMITS))))
+        Some(Arc::new(BatchTokens {
+            semaphore: Semaphore::new(limit.clamp(1, Semaphore::MAX_PERMITS)),
+            waited_ns: std::sync::atomic::AtomicU64::new(0),
+        }))
+    }
+}
+
+/// client-go `batchExecutor`'s rate limiter: a token per batch in flight, and
+/// how long the batches waited for theirs, observed once all are done.
+pub(crate) struct BatchTokens {
+    semaphore: Semaphore,
+    waited_ns: std::sync::atomic::AtomicU64,
+}
+
+impl BatchTokens {
+    async fn acquire(&self) -> tokio::sync::SemaphorePermit<'_> {
+        let started = Instant::now();
+        let permit = self.semaphore.acquire().await.expect("the limiter is never closed");
+        self.waited_ns
+            .fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        permit
+    }
+}
+
+impl Drop for BatchTokens {
+    fn drop(&mut self) {
+        let waited_ns = *self.waited_ns.get_mut();
+        if waited_ns > 0 {
+            crate::stats::observe_token_wait(waited_ns);
+        }
     }
 }
 
@@ -2411,7 +2452,7 @@ where
         pd_client: &Arc<PdC>,
         current_plan: &mut P,
         backoff: &mut R,
-        permits: Option<&Arc<Semaphore>>,
+        permits: Option<&Arc<BatchTokens>>,
         in_flight: InFlight,
         preserve_region_results: bool,
         one_region: Option<bool>,
@@ -2468,7 +2509,7 @@ where
             ))
             .await;
         }
-        let permits = permits.cloned().or_else(|| in_flight.semaphore());
+        let permits = permits.cloned().or_else(|| in_flight.tokens());
         let (forked, cancel) = backoff.fork();
         let snapshot = snapshot_region_scope.is_some();
         let cancels_others = !snapshot && current_plan.failure_cancels_others();
@@ -2523,7 +2564,7 @@ where
         pd_client: &Arc<PdC>,
         current_plan: &mut P,
         backoff: &mut R,
-        permits: Option<&Arc<Semaphore>>,
+        permits: Option<&Arc<BatchTokens>>,
         in_flight: InFlight,
         preserve_region_results: bool,
         one_region: Option<bool>,
@@ -2568,7 +2609,7 @@ where
                 one_region,
             )));
         }
-        let permits = permits.cloned().or_else(|| in_flight.semaphore());
+        let permits = permits.cloned().or_else(|| in_flight.tokens());
         let (forked, cancel) = backoff.fork();
         let snapshot = snapshot_region_scope.is_some();
         let cancels_others = !snapshot && current_plan.failure_cancels_others();
@@ -2651,7 +2692,7 @@ where
         shards: Vec<Result<(P::Shard, RegionWithLeader)>>,
         primary: usize,
         backoff: &mut R,
-        permits: Option<&Arc<Semaphore>>,
+        permits: Option<&Arc<BatchTokens>>,
         in_flight: InFlight,
         preserve_region_results: bool,
         one_region: Option<bool>,
@@ -2708,13 +2749,20 @@ where
         plan: &mut P,
         region: RegionWithLeader,
         backoff: &mut R,
-        permits: Option<&Arc<Semaphore>>,
+        permits: Option<&Arc<BatchTokens>>,
         in_flight: InFlight,
         preserve_region_results: bool,
         one_region: Option<bool>,
         async_send: bool,
     ) -> Result<<Self as Plan>::Result> {
-        let first = match Self::send_shard_first(pd_client, plan, &region, backoff, permits.map(Arc::as_ref)) {
+        let first = match Self::send_shard_first(
+            pd_client,
+            plan,
+            &region,
+            backoff,
+            permits.map(Arc::as_ref),
+            async_send,
+        ) {
             ShardFirst::Done(result) => return result,
             ShardFirst::Answered(first) => Some(first),
             ShardFirst::NotSent => None,
@@ -2750,8 +2798,10 @@ where
         plan: &mut P,
         region: &RegionWithLeader,
         backoff: &R,
-        permits: Option<&Semaphore>,
+        permits: Option<&BatchTokens>,
+        async_send: bool,
     ) -> ShardFirst<P::Result> {
+        let stale_read = plan.replica_read_config().stale_read;
         if crate::trace::current_client_span_context().is_some()
             || plan.client_span_context().is_some()
             || crate::trace::is_category_enabled(crate::trace::Category::TransactionTwoPhaseCommit)
@@ -2763,6 +2813,7 @@ where
         // before each attempt once its query is killed.
         if plan.is_interruptible() {
             if let Err(error) = crate::go::block_on(backoff.check_killed()) {
+                crate::stats::observe_send_req_ctx(0, stale_read);
                 return ShardFirst::Done(Err(error));
             }
         }
@@ -2782,7 +2833,7 @@ where
             return ShardFirst::NotSent;
         }
         let permit = match permits {
-            Some(permits) => Some(crate::go::block_on(permits.acquire()).unwrap()),
+            Some(permits) => Some(crate::go::block_on(permits.acquire())),
             None => None,
         };
         let ctx = match backoff.request_cancellation() {
@@ -2794,7 +2845,10 @@ where
                 let store_id = region_store.target_peer.as_ref().map_or(0, |peer| peer.store_id);
                 match crate::go::block_on(crate::region_request::acquire_request_attempt_token(limiter, store_id, &ctx)) {
                     Ok(token) => token,
-                    Err(error) => return ShardFirst::Done(Err(error)),
+                    Err(error) => {
+                        crate::stats::observe_send_req_ctx(0, stale_read);
+                        return ShardFirst::Done(Err(error));
+                    }
                 }
             }
             None => None,
@@ -2802,12 +2856,16 @@ where
         let started_at = Instant::now();
         let result = plan.execute_attempt_blocking(&ctx);
         drop(permit);
+        if async_send {
+            count_async_send_req(&result);
+        }
         let mut response = match result {
             Ok(response) if !response.has_region_error() => response,
             result => {
                 return ShardFirst::Answered(FirstAttempt { region_store, result, hints: None, started_at, attempt_token });
             }
         };
+        crate::stats::observe_send_req_ctx(1, stale_read);
         if let Some(errors) = response.key_errors() {
             return ShardFirst::Done(Ok(vec![Err(Error::MultipleKeyErrors(errors))]));
         }
@@ -2824,7 +2882,7 @@ where
         plan: &mut P,
         region: RegionWithLeader,
         backoff: &mut R,
-        permits: Option<&Arc<Semaphore>>,
+        permits: Option<&Arc<BatchTokens>>,
         in_flight: InFlight,
         preserve_region_results: bool,
         one_region: Option<bool>,
@@ -2847,6 +2905,7 @@ where
             region,
             backoff,
             permits.map(Arc::as_ref),
+            async_send,
             first,
         );
         let outcome = if async_send {
@@ -2903,7 +2962,7 @@ where
         plan: &'a mut P,
         backoff: &'a mut R,
         region_miss: Option<(RetryConfig, String, Error)>,
-        permits: Option<&'a Arc<Semaphore>>,
+        permits: Option<&'a Arc<BatchTokens>>,
         in_flight: InFlight,
         preserve_region_results: bool,
         one_region: Option<bool>,
@@ -2947,27 +3006,40 @@ where
         plan: &mut P,
         mut region: RegionWithLeader,
         backoff: &mut R,
-        permits: Option<&Semaphore>,
+        permits: Option<&BatchTokens>,
+        async_send: bool,
         mut first: Option<FirstAttempt<P::Result>>,
     ) -> SendReqOutcome<<Self as Plan>::Result> {
-        loop {
+        let stale_read = plan.replica_read_config().stale_read;
+        // client-go `sendReqState.vars.sendTimes`.
+        let mut sends = 0;
+        // The caller's first send counted its own answer.
+        let async_send = async_send && first.is_none();
+        let outcome = loop {
             // Boxed: its state (about 4 KiB) would otherwise be part of, and
             // copied with, every future that awaits this handler.
-            match Box::pin(Self::send_req_once(pd_client, plan, region, backoff, permits, first.take())).await {
+            let pass =
+                Self::send_req_once(pd_client, plan, region, backoff, permits, async_send, &mut sends, first.take());
+            match Box::pin(pass).await {
                 ControlFlow::Continue(retry_region) => region = retry_region,
-                ControlFlow::Break(outcome) => return outcome,
+                ControlFlow::Break(outcome) => break outcome,
             }
-        }
+        };
+        crate::stats::observe_send_req_ctx(sends, stale_read);
+        outcome
     }
 
     /// One pass of the `SendReqCtx` loop (client-go `sendReqState.next`):
     /// `Continue` sends again on the returned region, `Break` is the outcome.
+    #[allow(clippy::too_many_arguments)]
     async fn send_req_once(
         pd_client: &Arc<PdC>,
         plan: &mut P,
         region: RegionWithLeader,
         backoff: &mut R,
-        permits: Option<&Semaphore>,
+        permits: Option<&BatchTokens>,
+        async_send: bool,
+        sends: &mut u32,
         mut first: Option<FirstAttempt<P::Result>>,
     ) -> ControlFlow<SendReqOutcome<<Self as Plan>::Result>, RegionWithLeader> {
         // A first attempt its caller already sent passed these checks there.
@@ -3074,6 +3146,11 @@ where
                 });
             }
             Err(err) => {
+                // The route opens the store's connection, which client-go
+                // does as part of the send.
+                if is_grpc_error(&err) {
+                    count_rpc_error(plan, &err, backoff.request_cancellation(), store_id);
+                }
                 return Box::pin(Self::handle_other_error(
                     pd_client,
                     plan,
@@ -3129,7 +3206,7 @@ where
 
         // limit concurrent requests (single-shard calls have no fanout)
         let permit = match permits {
-            Some(permits) => Some(permits.acquire().await.unwrap()),
+            Some(permits) => Some(permits.acquire().await),
             None => None,
         };
         let limiter = if first.is_none() { plan.request_attempt_limiter() } else { None };
@@ -3158,6 +3235,18 @@ where
         };
         let rpc_duration = rpc_started_at.elapsed();
         drop(permit);
+        *sends += 1;
+        if async_send && *sends == 1 {
+            count_async_send_req(&res);
+        }
+        if let Err(error) = &res {
+            count_rpc_error(
+                plan,
+                error,
+                backoff.request_cancellation(),
+                region_store.target_peer.as_ref().map(|peer| peer.store_id),
+            );
+        }
 
         if let Some(peer) = region_store.target_peer.as_ref() {
             plan.record_replica_attempted_time(peer.id, rpc_duration);
@@ -3168,7 +3257,11 @@ where
 
         let mut resp = match res {
             Ok(resp) => resp,
-            Err(e) if is_grpc_deadline_exceeded(&e) && source_configurable_read_timeout(plan) => {
+            Err(e)
+                if crate::region_request::load_shutting_down() == 0
+                    && is_grpc_deadline_exceeded(&e)
+                    && source_configurable_read_timeout(plan) =>
+            {
                 if let Some(peer) = region_store.target_peer.as_ref() {
                     plan.mark_replica_deadline_exceeded(peer.id);
                 }
@@ -3626,6 +3719,55 @@ fn source_batched_coprocessor_busy_is_terminal(
         && config.busy_threshold_ms != 0
         && is_read_request
         && is_batched_coprocessor_read
+}
+
+/// client-go `TiKVRPCErrorCounter`'s `type` of a failed send, as `send` and
+/// `onSendFail` tell the reasons apart.
+#[cold]
+fn count_rpc_error<P: Shardable>(
+    plan: &P,
+    error: &Error,
+    request_scope: Option<Cancellation>,
+    store_id: Option<StoreId>,
+) {
+    let ended = request_scope.and_then(|scope| scope.err());
+    let is_canceled_status = |error: &Error| match error {
+        Error::GrpcAPI(status) => status.code() == tonic::Code::Cancelled,
+        Error::Connection { source, .. } => {
+            matches!(&**source, Error::GrpcAPI(status) if status.code() == tonic::Code::Cancelled)
+        }
+        _ => false,
+    };
+    let label = if matches!(ended, Some(Error::ContextCanceled)) || matches!(error, Error::ContextCanceled) {
+        std::borrow::Cow::Borrowed("context-canceled")
+    } else if crate::region_request::load_shutting_down() > 0 {
+        "shutting-down".into()
+    } else if is_grpc_deadline_exceeded(error) && source_configurable_read_timeout(plan) {
+        format!("read-timeout-{}ms", plan.max_execution_duration_ms()).into()
+    } else if ended.is_some() && is_canceled_status(error) {
+        "grpc-canceled".into()
+    } else {
+        // Canceled without this side cancelling: keepalive, or a store that
+        // is exiting. The connection is closed and the request sent again.
+        if is_canceled_status(error) {
+            log::warn!(error:% = error; "receive a grpc cancel signal");
+        }
+        match crate::region_request::request_error_message(Some(error)) {
+            message if message.is_empty() => "unknown".into(),
+            message => message.into(),
+        }
+    };
+    crate::stats::increment_rpc_error(&label, store_id);
+}
+
+/// client-go `handleAsyncResponse`'s `AsyncSendReqCounter`.
+fn count_async_send_req<T: HasRegionError>(result: &Result<T>) {
+    crate::stats::increment_async_send_req(match result {
+        Ok(response) if response.has_region_error() => "region_error",
+        Ok(_) => "ok",
+        Err(error) if crate::pd_resource_group::controller::is_throttled_error(error) => "send_error",
+        Err(_) => "rpc_error",
+    });
 }
 
 fn is_selector_exhausted_error(error: &Error) -> bool {
@@ -4603,13 +4745,102 @@ impl<PdC: PdClient> Clone for ResolveLockEnv<PdC> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PrewriteLockConflict {
     pub(crate) caller_start_ts: u64,
-    pub(crate) no_resolve: bool,
+    pub(crate) policy: crate::transaction::PrewriteEncounterLockPolicy,
     pub(crate) optimistic: bool,
+    pub(crate) session: u64,
+    /// The generation of a pipelined flush, which has its own log lines.
+    pub(crate) flush_generation: Option<u64>,
 }
 
 impl PrewriteLockConflict {
     fn rejects(self, lock: &kvrpcpb::LockInfo) -> bool {
-        self.no_resolve || (self.optimistic && lock.lock_version > self.caller_start_ts)
+        self.policy == crate::transaction::PrewriteEncounterLockPolicy::NoResolve
+            || (self.optimistic && lock.lock_version > self.caller_start_ts)
+    }
+
+    /// client-go `extractKeyErrs`: logs the first lock of each transaction
+    /// met, and stops at a lock the prewrite must not wait for.
+    #[cold]
+    fn check(self, locks: &[kvrpcpb::LockInfo]) -> Result<()> {
+        let mut logged = Vec::new();
+        for lock in locks {
+            if !logged.contains(&lock.lock_version) {
+                logged.push(lock.lock_version);
+                self.log(lock);
+            }
+            if self.rejects(lock) {
+                return Err(crate::error::new_write_conflict_with_args(
+                    self.caller_start_ts,
+                    lock.lock_version,
+                    0,
+                    lock.key.clone(),
+                    kvrpcpb::write_conflict::Reason::Optimistic,
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    fn log(self, lock: &kvrpcpb::LockInfo) {
+        let text = crate::transaction::Lock::from_lock_info(lock);
+        if let Some(generation) = self.flush_generation {
+            log::info!(
+                txnID = self.caller_start_ts,
+                generation = generation,
+                lock:% = text;
+                "[pipelined dml] flush encounters lock. More locks belonging to the same transaction may be omitted"
+            );
+            return;
+        }
+        let shared = matches!(
+            kvrpcpb::Op::try_from(lock.lock_type),
+            Ok(kvrpcpb::Op::SharedLock | kvrpcpb::Op::SharedPessimisticLock)
+        );
+        log::info!(
+            session = self.session,
+            txnID = self.caller_start_ts,
+            lock:% = text,
+            policy:% = self.policy;
+            "prewrite encounters {}. More locks belonging to the same transaction may be omitted",
+            if shared { "shared lock" } else { "lock" }
+        );
+    }
+}
+
+/// client-go's `beforeSend` of a prewrite, and a pipelined flush's: warns each
+/// minute of a batch that keeps being sent again.
+struct SlowRequest {
+    conflict: PrewriteLockConflict,
+    attempts: usize,
+    begin: Instant,
+}
+
+impl SlowRequest {
+    const THRESHOLD: Duration = Duration::from_secs(60);
+
+    fn before_resend(&mut self, region: impl FnOnce() -> Option<RegionWithLeader>) {
+        self.attempts += 1;
+        if self.begin.elapsed() <= Self::THRESHOLD {
+            return;
+        }
+        self.begin = Instant::now();
+        let region = region().map(|region| region.ver_id().to_string()).unwrap_or_default();
+        match self.conflict.flush_generation {
+            Some(generation) => log::warn!(
+                startTS = self.conflict.caller_start_ts,
+                generation = generation,
+                region:% = region,
+                attempts = self.attempts;
+                "[pipelined dml] slow pipelined flush request"
+            ),
+            None => log::warn!(
+                startTS = self.conflict.caller_start_ts,
+                region:% = region,
+                attempts = self.attempts;
+                "slow prewrite request"
+            ),
+        }
     }
 }
 
@@ -4854,6 +5085,9 @@ where
         let mut resolving_locks_guard: Option<ResolvingLocksGuard> = None;
         let mut first_lock_txn_id = None;
         let mut clean_lock_retry_result = None;
+        let mut slow_request = self
+            .prewrite_lock_conflict
+            .map(|conflict| SlowRequest { conflict, attempts: 1, begin: Instant::now() });
         loop {
             if locks.is_empty() {
                 if let Some(clean) = clean_lock_retry_result {
@@ -4910,20 +5144,8 @@ where
                 }
             }
 
-            if let Some((policy, lock)) = self.prewrite_lock_conflict.and_then(|policy| {
-                locks
-                    .iter()
-                    .find(|lock| policy.rejects(lock))
-                    .map(|lock| (policy, lock))
-            }) {
-                return Err(crate::error::new_write_conflict_with_args(
-                    policy.caller_start_ts,
-                    lock.lock_version,
-                    0,
-                    lock.key.clone(),
-                    kvrpcpb::write_conflict::Reason::Optimistic,
-                )
-                .into());
+            if let Some(conflict) = self.prewrite_lock_conflict {
+                conflict.check(&locks)?;
             }
 
             // client-go's pessimistic-lock response handler deliberately does
@@ -5030,12 +5252,26 @@ where
             let lock_result = lock_result?;
             let live_locks = lock_result.live_locks;
             if clone.env.pessimistic_lock_wait.is_some() || !live_locks.is_empty() {
-                clone
+                let waited = clone
                     .wait_for_lock_retry(
                         Some(lock_result.ms_before_expired),
                         Error::ResolveLockError(live_locks),
                     )
-                    .await?;
+                    .await;
+                if let (Err(error), Some(PrewriteLockConflict { caller_start_ts, flush_generation: Some(generation), .. })) =
+                    (&waited, self.prewrite_lock_conflict)
+                {
+                    log::warn!(
+                        error:% = error,
+                        startTS = caller_start_ts,
+                        generation = generation;
+                        "[pipelined dml] backoff failed during flush"
+                    );
+                }
+                waited?;
+            }
+            if let Some(request) = &mut slow_request {
+                request.before_resend(|| clone.inner.lock_retry_region());
             }
             (result, request_lock_hints) = clone.execute_inner_retry().await?;
             locks = clone.take_result_locks(&mut result);
@@ -5607,6 +5843,38 @@ mod test {
         };
         assert!(region_error.execute().await.is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_batch_resent_for_a_minute_is_logged() {
+        crate::logutil::test_capture::install();
+        let mut request = SlowRequest {
+            conflict: PrewriteLockConflict {
+                caller_start_ts: 94_001,
+                policy: crate::transaction::PrewriteEncounterLockPolicy::TryResolve,
+                optimistic: true,
+                session: 0,
+                flush_generation: None,
+            },
+            attempts: 1,
+            begin: Instant::now(),
+        };
+        let logged = |generation: &str| {
+            crate::logutil::test_capture::lines()
+                .iter()
+                .filter(|line| line.starts_with("WARN") && line.contains("startTS=94001") && line.contains(generation))
+                .count()
+        };
+        request.before_resend(|| None);
+        assert_eq!(logged("slow prewrite request"), 0);
+        request.begin = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
+        request.before_resend(|| None);
+        request.before_resend(|| None);
+        assert_eq!(logged("slow prewrite request"), 1);
+        request.conflict.flush_generation = Some(5);
+        request.begin = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
+        request.before_resend(|| None);
+        assert_eq!(logged("[pipelined dml] slow pipelined flush request"), 1);
     }
 
     #[test]

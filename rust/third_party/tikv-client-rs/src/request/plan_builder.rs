@@ -93,6 +93,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 predicted_read_bytes: 0,
                 store_token_count: None,
                 store_token_store_id: 0,
+                proxy_store_id: None,
                 logical_peer_id: None,
                 logical_store_id: None,
                 request_stale_read: false,
@@ -946,15 +947,9 @@ where
     /// make that transaction commit successfully.
     pub(crate) fn prewrite_lock_conflict(
         mut self,
-        caller_start_ts: u64,
-        no_resolve: bool,
-        optimistic: bool,
+        conflict: crate::request::plan::PrewriteLockConflict,
     ) -> Self {
-        self.plan.prewrite_lock_conflict = Some(crate::request::plan::PrewriteLockConflict {
-            caller_start_ts,
-            no_resolve,
-            optimistic,
-        });
+        self.plan.prewrite_lock_conflict = Some(conflict);
         self
     }
 }
@@ -1342,6 +1337,7 @@ fn set_single_region_store<PdC: PdClient, R: KvRequest>(
     plan.request_stale_read = store.stale_read;
     plan.request_replica_read = store.is_replica_read();
     plan.store_token_store_id = store.target_peer.as_ref().map_or(0, |peer| peer.store_id);
+    plan.proxy_store_id = store.proxy_store_id();
     plan.store_token_count = store.store_token_count;
     if store.busy_threshold_disabled {
         plan.replica_selector_state.disable_busy_threshold();

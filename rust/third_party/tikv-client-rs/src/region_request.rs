@@ -160,10 +160,16 @@ pub(crate) fn request_error_message(error: Option<&Error>) -> String {
         return String::new();
     };
     let mut cause: &(dyn std::error::Error + 'static) = error;
-    while let Some(source) = cause.source() {
-        cause = source;
+    loop {
+        // grpc-go's status error has no cause of its own.
+        if let Some(status) = cause.downcast_ref::<tonic::Status>() {
+            return crate::pd::grpc_error_text(status);
+        }
+        match cause.source() {
+            Some(source) => cause = source,
+            None => return cause.to_string(),
+        }
     }
-    cause.to_string()
 }
 
 #[cfg(test)]
@@ -803,6 +809,11 @@ mod tests {
             version: 7,
         };
         assert_eq!(request_error_message(Some(&wrapped)), "root cause");
+        let status = Error::from(tonic::Status::unavailable("store went away"));
+        assert_eq!(
+            request_error_message(Some(&status)),
+            "rpc error: code = Unavailable desc = store went away"
+        );
     }
 
     fn source_rpc_context() -> RpcContext {

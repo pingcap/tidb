@@ -1342,7 +1342,7 @@ fn source_go_integration_tests_2pc_test_TestAggressiveLocking() {
 #[test]
 fn source_lock_keys_checks_the_locks_it_already_holds() {
     source_2pc_run(|| async move {
-        let (_cluster, pd) = source_integration_store();
+        let (cluster, pd) = source_integration_store();
         let keys = ["a", "b"].map(|name| source_2pc_key("held-duplicate", name));
         let mut seed = source_integration_transaction(&pd, false).await;
         for key in &keys {
@@ -1367,6 +1367,8 @@ fn source_lock_keys_checks_the_locks_it_already_holds() {
         assert!(crate::error::is_key_exists(&error), "{error:?}");
         transaction.cancel_aggressive_locking().await.unwrap();
         transaction.rollback().await.unwrap();
+        // The rollback gives its locks back in the background, as in Go.
+        source_2pc_wait_unlocked(&cluster, &keys[0]);
 
         // The caller's order, not the keys'.
         let mut transaction = source_2pc_pessimistic_transaction(&pd).await;

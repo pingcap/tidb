@@ -1370,12 +1370,23 @@ async fn probe_store_liveness(
     target: String,
     timeout: Duration,
 ) -> StoreLiveness {
+    let started = crate::util::monotonic::Instant::now();
+    let liveness = invoke_kv_status_api(security_mgr, &target, timeout).await;
+    crate::stats::observe_kv_status(&target, liveness == StoreLiveness::Reachable, started.elapsed());
+    liveness
+}
+
+async fn invoke_kv_status_api(
+    security_mgr: Arc<SecurityManager>,
+    target: &str,
+    timeout: Duration,
+) -> StoreLiveness {
     let request = async {
-        let channel = match security_mgr.connect(&target, |channel| channel).await {
+        let channel = match security_mgr.connect(target, |channel| channel).await {
             Ok(channel) => channel,
             Err(error) => {
                 log::info!(
-                    store = target.as_str(),
+                    store = target,
                     error:% = error;
                     "[health check] create grpc connection failed"
                 );
@@ -1386,7 +1397,7 @@ async fn probe_store_liveness(
             Ok(status) => status,
             Err(error) => {
                 log::info!(
-                    store = target.as_str(),
+                    store = target,
                     error:% = crate::Error::from(error);
                     "[health check] check health error"
                 );
@@ -1396,7 +1407,7 @@ async fn probe_store_liveness(
         let liveness = source_health_status_liveness(status);
         match liveness {
             StoreLiveness::Unknown => {
-                log::info!(store = target.as_str(); "[health check] check health returns unknown")
+                log::info!(store = target; "[health check] check health returns unknown")
             }
             StoreLiveness::Unreachable => log::info!(
                 status = health_serving_status_name(status);
@@ -1410,7 +1421,7 @@ async fn probe_store_liveness(
         Ok(liveness) => liveness,
         Err(_) => {
             log::info!(
-                store = target.as_str(),
+                store = target,
                 error = "context deadline exceeded";
                 "[health check] check health error"
             );
@@ -3178,7 +3189,9 @@ fn source_leader_fallback_uses_replica_read(
     selector_state.deadline_exceeded(leader_peer_id)
 }
 
+/// client-go `replicaSelector.next` with no replica left to try.
 fn selector_exhausted_error() -> crate::Error {
+    crate::stats::increment_replica_selector_failure("exhausted");
     crate::Error::RegionError(Box::new(errorpb::Error {
         epoch_not_match: Some(errorpb::EpochNotMatch::default()),
         ..Default::default()
@@ -3487,6 +3500,38 @@ pub mod test {
         assert_eq!(first, StoreLiveness::Reachable);
         assert_eq!(second, StoreLiveness::Reachable);
         assert_eq!(probes.load(Ordering::SeqCst), 1);
+    }
+
+    /// client-go `invokeKVStatusAPI`'s deferred metrics.
+    #[tokio::test]
+    async fn a_store_status_probe_records_its_result() {
+        let target = "127.0.0.1:1";
+        let now = || {
+            (
+                crate::stats::metric_now("TiKVStatusCounter", &["ok"]).0,
+                crate::stats::metric_now("TiKVStatusCounter", &["err"]).0,
+                crate::stats::metric_now("TiKVStatusDuration", &[target]).0,
+            )
+        };
+        let before = now();
+        let liveness = probe_store_liveness(
+            Arc::new(SecurityManager::default()),
+            target.to_owned(),
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_ne!(liveness, StoreLiveness::Reachable);
+        let after = now();
+        assert_eq!((after.0 - before.0, after.1 - before.1, after.2 - before.2), (0.0, 1.0, 1.0));
+    }
+
+    /// client-go `replicaSelector.next` without a replica left.
+    #[test]
+    fn an_exhausted_replica_selector_is_counted() {
+        let exhausted = || crate::stats::metric_now("TiKVReplicaSelectorFailureCounter", &["exhausted"]).0;
+        let before = exhausted();
+        let _ = selector_exhausted_error();
+        assert_eq!(exhausted() - before, 1.0);
     }
 
     #[tokio::test]

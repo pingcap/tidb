@@ -69,6 +69,7 @@ pub(crate) const COMMIT_MUTATION_FLAG_LOCKED: u8 = 1 << 0;
 pub(crate) const COMMIT_MUTATION_FLAG_CONSTRAINT_CHECK: u8 = 1 << 1;
 pub(crate) const COMMIT_MUTATION_FLAG_PRESUME_KEY_NOT_EXISTS: u8 = 1 << 2;
 pub(crate) const COMMIT_MUTATION_FLAG_LOCKED_VALUE_EXISTS: u8 = 1 << 3;
+pub(crate) const COMMIT_MUTATION_FLAG_ASSERT_UNKNOWN: u8 = 1 << 4;
 
 pub(crate) struct CommitMutations {
     pub(crate) mutations: Vec<kvrpcpb::Mutation>,
@@ -90,6 +91,9 @@ fn commit_flag_bits(flags: KeyFlags) -> u8 {
     }
     if flags.has_locked_value_exists() {
         bits |= COMMIT_MUTATION_FLAG_LOCKED_VALUE_EXISTS;
+    }
+    if flags.has_assert_unknown() {
+        bits |= COMMIT_MUTATION_FLAG_ASSERT_UNKNOWN;
     }
     bits
 }

@@ -169,7 +169,6 @@ pub(crate) struct ManagedPipelinedFlushMetadata {
 pub(crate) struct ManagedPipelinedFlushOutcome {
     pub metadata: ManagedPipelinedFlushMetadata,
     pub result: Result<(), PipelinedError>,
-    pub flush_duration: Duration,
 }
 
 struct ManagedPipelinedState {
@@ -187,8 +186,6 @@ struct ManagedPipelinedState {
     min_flush_keys: usize,
     min_flush_memory: u64,
     force_flush_memory: u64,
-    write_throttle_ratio: f64,
-    flush_duration_ewma_ms: f64,
     mem_change_hook: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     flush_wait_duration: Duration,
     started_at: Instant,
@@ -213,8 +210,6 @@ impl ManagedPipelinedState {
             min_flush_keys: flush_option.min_flush_keys,
             min_flush_memory: flush_option.min_flush_mem_size,
             force_flush_memory: flush_option.force_flush_mem_size_threshold,
-            write_throttle_ratio: 0.0,
-            flush_duration_ewma_ms: 0.0,
             mem_change_hook: None,
             flush_wait_duration: Duration::ZERO,
             started_at: Instant::now(),
@@ -339,17 +334,6 @@ impl MemDb {
         if let Some(mut state) = self.pipelined() {
             state.remote_batch_get = Some(Arc::new(remote_batch_get));
         }
-    }
-
-    pub(crate) fn set_managed_write_throttle_ratio(&self, ratio: f64) {
-        if let Some(mut state) = self.pipelined() {
-            state.write_throttle_ratio = ratio;
-        }
-    }
-
-    pub(crate) fn managed_flush_duration_ewma_ms(&self) -> f64 {
-        self.pipelined()
-            .map_or(0.0, |state| state.flush_duration_ewma_ms)
     }
 
     #[cfg(test)]
@@ -864,14 +848,6 @@ impl MemDb {
         let mut state = self.pipelined().expect("managed pipelined state remains installed");
         state.flush_wait_duration += started.elapsed();
         state.apply_metadata(outcome.metadata);
-        let elapsed_ms = outcome.flush_duration.as_secs_f64() * 1_000.0;
-        if elapsed_ms > 0.0 {
-            state.flush_duration_ewma_ms = if state.flush_duration_ewma_ms == 0.0 {
-                elapsed_ms
-            } else {
-                state.flush_duration_ewma_ms * 0.8 + elapsed_ms * 0.2
-            };
-        }
         let result = match outcome.result {
             Err(PipelinedError::KeyExists(mut error)) => {
                 if let Some(flushing) = &state.flushing {
@@ -923,18 +899,6 @@ impl MemDb {
                 .expect("managed pipelined state remains installed");
         }
 
-        let ratio = state.write_throttle_ratio;
-        let throttle_sleep = if (0.0..1.0).contains(&ratio) && ratio > 0.0 {
-            let sleep_ms = ratio / (1.0 - ratio) * state.flush_duration_ewma_ms;
-            if sleep_ms >= 1.0 {
-                Some(Duration::from_millis(sleep_ms as u64))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
         let old = Arc::new(MemDb {
             art: self.art.take_generation(),
             managed_pipelined: OnceLock::new(),
@@ -955,11 +919,10 @@ impl MemDb {
         is_flushing.store(true, Ordering::Release);
         let (sender, receiver) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || {
-            if let Some(duration) = throttle_sleep {
-                std::thread::sleep(duration);
-            }
             let _ = crate::util::eval_failpoint("beforePipelinedFlush", |_| ());
+            let timer = crate::stats::PipelinedFlushTimer::start(old.len(), old.size());
             let outcome = flush(generation, old, primary_key);
+            drop(timer);
             is_flushing.store(false, Ordering::Release);
             let _ = sender.send(outcome);
         });
@@ -2197,15 +2160,13 @@ impl PipelinedMemDb {
         let generation = self.generation;
         let flush = self.flush.clone();
         let is_flushing = self.is_flushing.clone();
-        let flush_len = old.len();
-        let flush_size = old.size();
         is_flushing.store(true, Ordering::Release);
         let (sender, receiver) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || {
             let _ = crate::util::eval_failpoint("beforePipelinedFlush", |_| ());
-            let started = Instant::now();
+            let timer = crate::stats::PipelinedFlushTimer::start(old.len(), old.size());
             let result = flush(generation, old);
-            crate::stats::observe_pipelined_flush(flush_len, flush_size, started.elapsed());
+            drop(timer);
             is_flushing.store(false, Ordering::Release);
             let _ = sender.send(result);
         });
@@ -3231,7 +3192,6 @@ mod tests {
                 .unwrap()
                 .recv_timeout(Duration::from_secs(10))
                 .map_err(|_| PipelinedError::message("nothing read the buffer during the wait")),
-            flush_duration: Duration::from_millis(1),
         });
         db.set(b"k", b"v").unwrap();
         assert!(db.flush(true).unwrap());

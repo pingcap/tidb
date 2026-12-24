@@ -662,6 +662,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
             predicted_read_bytes: self.predicted_read_bytes,
             store_token_count: self.store_token_count.clone(),
             store_token_store_id: self.store_token_store_id,
+            proxy_store_id: self.proxy_store_id,
             logical_peer_id: self.logical_peer_id,
             logical_store_id: self.logical_store_id,
             request_stale_read: self.request_stale_read,
@@ -687,6 +688,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
         self.resource_control_access_location = store.resource_control_access_location;
         self.store_token_count = store.store_token_count.clone();
         self.store_token_store_id = store.target_peer.as_ref().map_or(0, |peer| peer.store_id);
+        self.proxy_store_id = store.proxy_store_id();
         self.logical_peer_id = store.target_peer.as_ref().map(|peer| peer.id);
         self.logical_store_id = store.target_peer.as_ref().map(|peer| peer.store_id);
         self.request_stale_read = store.stale_read;
@@ -1510,6 +1512,7 @@ mod test {
             predicted_read_bytes: 0,
             store_token_count: None,
             store_token_store_id: 0,
+            proxy_store_id: None,
             logical_peer_id: None,
             logical_store_id: None,
             request_stale_read: false,
@@ -1576,6 +1579,7 @@ mod test {
             predicted_read_bytes: 0,
             store_token_count: None,
             store_token_store_id: 0,
+            proxy_store_id: None,
             logical_peer_id: None,
             logical_store_id: None,
             request_stale_read: false,
@@ -1656,6 +1660,7 @@ mod test {
             predicted_read_bytes: 0,
             store_token_count: None,
             store_token_store_id: 0,
+            proxy_store_id: None,
             logical_peer_id: None,
             logical_store_id: None,
             request_stale_read: false,
@@ -1726,6 +1731,7 @@ mod test {
             predicted_read_bytes: 0,
             store_token_count: None,
             store_token_store_id: 0,
+            proxy_store_id: None,
             logical_peer_id: None,
             logical_store_id: None,
             request_stale_read: false,

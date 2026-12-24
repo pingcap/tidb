@@ -82,6 +82,7 @@ pub use self::global_controller::{
     ResourceControlCreateOption, ResourceGroupKVInterceptor, ResourceGroupProvider,
     ResourceGroupRuntimeState, ResourceGroupsController, FROM_LOW_RU, FROM_PERIOD_REPORT,
 };
+pub(crate) use self::limiter::is_throttled_error;
 pub use self::limiter::{
     every, new_limiter, new_limiter_with_cfg, wait_reservations, FillRate, Limiter, LimiterOption,
     NotifyMsg, Reservation, TokenBucketReconfigureArgs, INF, INF_DURATION,

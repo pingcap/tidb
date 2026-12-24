@@ -254,6 +254,12 @@ impl RegionStore {
         region
     }
 
+    /// client-go `RPCContext.ProxyStore`: the store a forwarded request goes
+    /// through; `None` when it is sent to its own store.
+    pub(crate) fn proxy_store_id(&self) -> Option<StoreId> {
+        self.physical_store_id.filter(|_| !self.forwarded_host.is_empty())
+    }
+
     /// Source `tikvrpc.Request.ReplicaRead` is set only when a non-leader
     /// peer was selected. Forwarding a leader through a proxy is still a
     /// leader read and therefore remains false.
