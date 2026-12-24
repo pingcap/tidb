@@ -234,7 +234,7 @@ func (cc *clientConn) executePlanCacheStmt(ctx context.Context, stmt any, args [
 	cc.ctx.GetSessionVars().DurationParse = 0
 	ctx = execdetails.ContextWithInitializedExecDetails(ctx)
 
-	return cc.runStmtWithRetry(ctx, func(tiFlashErr error) (stmtRetrySafety, error) {
+	return cc.runStmtWithRetry(ctx, func(ctx context.Context, tiFlashErr error) (stmtRetrySafety, error) {
 		//nolint:forcetypeassert
 		safety, err := cc.executePreparedStmtAndWriteResult(ctx, stmt.(PreparedStatement), args, useCursor)
 		if tiFlashErr != nil {

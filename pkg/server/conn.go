@@ -1978,13 +1978,13 @@ func (cc *clientConn) handleQuery(ctx context.Context, sql string) (err error) {
 			// Save the point plan in Session, so we don't need to build the point plan again.
 			cc.ctx.SetValue(plannercore.PointPlanKey, plannercore.PointPlanVal{Plan: pointPlans[i]})
 		}
-		err = cc.runStmtWithRetry(ctx, func(tiFlashErr error) (stmtRetrySafety, error) {
+		err = cc.runStmtWithRetry(ctx, func(stmtCtx context.Context, tiFlashErr error) (stmtRetrySafety, error) {
 			warns := parserWarns
 			if tiFlashErr != nil {
 				// Text execution attaches fallback and parser warnings before writing results.
 				warns = append(warns, contextutil.SQLWarn{Level: contextutil.WarnLevelError, Err: tiFlashErr})
 			}
-			return cc.handleStmt(ctx, stmt, warns, i == len(stmts)-1)
+			return cc.handleStmt(stmtCtx, stmt, warns, i == len(stmts)-1)
 		})
 		if err != nil {
 			break
@@ -2267,7 +2267,6 @@ func (cc *clientConn) handleStmt(
 	ctx context.Context, stmt ast.StmtNode,
 	warns []contextutil.SQLWarn, lastStmt bool,
 ) (stmtRetrySafety, error) {
-	ctx = execdetails.ContextWithInitializedExecDetails(ctx)
 	reg := trace.StartRegion(ctx, "ExecuteStmt")
 	cc.audit(context.Background(), plugin.Starting)
 	retrySafety := stmtRetrySafe
