@@ -149,3 +149,27 @@ fn handle_backup_error_matches_go() {
         assert_eq!(res.reason, r["reason"].as_str().unwrap(), "{r}");
     }
 }
+
+/// Go `TestDecryptIVLength` (Go f7539bdeae).
+#[test]
+fn decrypt_checks_the_iv_length() {
+    use tidb_proto::encryptionpb::EncryptionMethod as Method;
+    for (method, key) in [(Method::Aes128Ctr, 16), (Method::Aes192Ctr, 24), (Method::Aes256Ctr, 32)] {
+        let cipher = backup::CipherInfo { cipher_type: method as i32, cipher_key: vec![0; key] };
+        let text = tidb_encrypt::aes_encrypt_with_ctr(b"data", &cipher.cipher_key, &[0; 16]).unwrap();
+        assert_eq!(super::decrypt(&text, Some(&cipher), &[0; 16]).unwrap(), b"data");
+        for size in [0, 12, 15, 17] {
+            assert_eq!(
+                super::decrypt(&text, Some(&cipher), &vec![0; size]).unwrap_err(),
+                format!("invalid IV length: expected 16, got {size}: [BR:Common:ErrInvalidArgument]invalid argument")
+            );
+        }
+    }
+    let cipher = |method: Method| backup::CipherInfo { cipher_type: method as i32, cipher_key: Vec::new() };
+    assert_eq!(super::decrypt(b"data", Some(&cipher(Method::Plaintext)), &[]).unwrap(), b"data");
+    assert_eq!(super::decrypt(b"data", None, &[]).unwrap(), b"data");
+    assert_eq!(
+        super::decrypt(b"data", Some(&cipher(Method::Unknown)), &[]).unwrap_err(),
+        "cipher type invalid UNKNOWN: [BR:Common:ErrInvalidArgument]invalid argument"
+    );
+}

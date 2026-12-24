@@ -210,10 +210,24 @@ pub struct ProcessArbitratorRegistration {
     installed: Weak<MemArbitrator>,
 }
 
-/// Registers the one arbitrator a TiDB server process owns.
+/// Go `globalArbitrator.runtimeHandler`: held by the one runtime tick that
+/// runs.
+struct RuntimeHandler {
+    heap_profiler: Option<super::heap_profile::HeapProfileCollector>,
+}
+
+static RUNTIME_HANDLER: Mutex<RuntimeHandler> = Mutex::new(RuntimeHandler { heap_profiler: None });
+/// Go `globalArbitrator.runtimeHandler.reset`: the arbitrator was disabled.
+static RUNTIME_HANDLER_RESET: AtomicBool = AtomicBool::new(false);
+
+/// Registers the one arbitrator a TiDB server process owns, which writes its
+/// heap profiles under `base_dir`.
 pub fn install_process_arbitrator(
     arbitrator: &Arc<MemArbitrator>,
+    base_dir: &std::path::Path,
 ) -> ProcessArbitratorRegistration {
+    RUNTIME_HANDLER.lock().expect("memory runtime handler lock poisoned").heap_profiler =
+        Some(super::heap_profile::HeapProfileCollector::new(base_dir));
     SERVER_MEMORY_LIMIT.store(arbitrator.limit_u64(), SeqCst);
     USING_GLOBAL_MEM_ARBITRATION.store(
         arbitrator.work_mode() != super::ArbitratorWorkMode::Disable,
@@ -234,6 +248,7 @@ impl Drop for ProcessArbitratorRegistration {
         if current.ptr_eq(&self.installed) {
             *current = Weak::new();
             USING_GLOBAL_MEM_ARBITRATION.store(false, SeqCst);
+            RUNTIME_HANDLER.lock().expect("memory runtime handler lock poisoned").heap_profiler = None;
         }
     }
 }
@@ -279,8 +294,12 @@ pub fn apply_process_memory_setting(name: &str, value: &str) -> Result<(), Strin
     match name.to_ascii_lowercase().as_str() {
         "tidb_mem_arbitrator_mode" => {
             let mode = parse_work_mode_text(value);
+            let disabled = mode == super::ArbitratorWorkMode::Disable;
+            if disabled && arbitrator.work_mode() != mode {
+                RUNTIME_HANDLER_RESET.store(true, SeqCst);
+            }
             arbitrator.set_work_mode(mode);
-            USING_GLOBAL_MEM_ARBITRATION.store(mode != super::ArbitratorWorkMode::Disable, SeqCst);
+            USING_GLOBAL_MEM_ARBITRATION.store(!disabled, SeqCst);
         }
         "tidb_mem_arbitrator_soft_limit" => {
             let (bytes, ratio, mode) = parse_soft_limit_text(value);
@@ -520,20 +539,76 @@ pub fn using_global_mem_arbitration() -> bool {
     USING_GLOBAL_MEM_ARBITRATION.load(SeqCst)
 }
 
-/// Refreshes the installed global arbitrator from current process memory.
+/// Go `HandleGlobalMemArbitratorRuntime`: refreshes the installed global
+/// arbitrator from current process memory, and profiles the heap when the
+/// limit is near.
 pub fn handle_global_mem_arbitrator_runtime() {
+    let Ok(mut handler) = RUNTIME_HANDLER.try_lock() else {
+        return;
+    };
+    if RUNTIME_HANDLER_RESET.swap(false, SeqCst) {
+        if let Some(profiler) = &mut handler.heap_profiler {
+            profiler.reset_trigger_state();
+        }
+    }
     let arbitrator = process_arbitrator()
         .lock()
         .expect("process memory arbitrator lock poisoned")
         .upgrade();
-    if let Some(arbitrator) = arbitrator {
-        arbitrator.handle_runtime_stats(read_mem_stats());
+    let Some(arbitrator) = arbitrator else {
+        return;
+    };
+    arbitrator.handle_runtime_stats(read_mem_stats());
+    if let Some(profiler) = handler.heap_profiler.as_mut().filter(|_| using_global_mem_arbitration()) {
+        if profiler.should_check() {
+            profiler.try_capture(&arbitrator);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go `TestHandleGlobalMemArbitratorRuntime` through the server's own
+    /// tick: memory above 70% of the limit leaves a heap profile, and turning
+    /// the arbitrator off and on starts its thresholds again.
+    #[test]
+    fn a_runtime_tick_near_the_limit_writes_a_heap_profile() {
+        struct NoRecorder;
+        impl crate::RecordMemState for NoRecorder {
+            fn load(&self) -> Result<Option<crate::RuntimeMemStateV1>, String> {
+                Ok(None)
+            }
+            fn store(&self, _: &crate::RuntimeMemStateV1) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let base = std::env::temp_dir().join(format!("mem-arbitrator-tick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // The sample alone: every byte in use is the failpoint's.
+        let stats = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/util/memory/ReadMemStats", "return(536870912)");
+        let used = read_mem_stats().heap_inuse;
+        let arbitrator = crate::MemArbitrator::new(used * 1000 / 750, 1, 3, 0, Box::new(NoRecorder));
+        arbitrator.set_work_mode(crate::ArbitratorWorkMode::Standard);
+        let registration = install_process_arbitrator(&arbitrator, &base);
+        let profiles = || {
+            std::fs::read_dir(base.join("heap_profiles")).map_or(0, |entries| {
+                entries.filter(|entry| entry.as_ref().unwrap().path().extension().is_some_and(|kind| kind == "pprof")).count()
+            })
+        };
+        handle_global_mem_arbitrator_runtime();
+        assert_eq!(profiles(), 1);
+        drop(stats);
+        for mode in ["disable", "standard"] {
+            apply_process_memory_setting("tidb_mem_arbitrator_mode", mode).unwrap();
+        }
+        assert!(RUNTIME_HANDLER_RESET.load(SeqCst));
+        handle_global_mem_arbitrator_runtime();
+        assert!(!RUNTIME_HANDLER_RESET.load(SeqCst));
+        drop(registration);
+        let _ = std::fs::remove_dir_all(&base);
+    }
     #[cfg(target_os = "macos")]
     use std::process::Command;
 

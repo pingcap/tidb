@@ -50,8 +50,8 @@ fn http_client_from_env(getenv: impl Fn(&str) -> Option<String>) -> Result<reqwe
 /// (`WithSharedConfigProfile`) wins; else `autoNewCred`'s static keys; else
 /// `LoadDefaultConfig`'s chain (environment, `AWS_PROFILE`, credential
 /// process, web identity, instance metadata). A role ARN assumes the role
-/// with those as its source. KS3 (`NewKS3Storage`) reads the static keys,
-/// the environment and the shared profile only.
+/// with those as its source. KS3 (`NewKS3Storage`) reads the static keys, then
+/// its SDK's `DefaultChainCredentials`.
 pub(crate) fn credentials(s3: &S3, region: &str, opts: &Options, http: &reqwest::Client, ks3: bool) -> Result<Credentials> {
     if opts.no_credentials {
         return Ok(None);
@@ -66,11 +66,12 @@ pub(crate) fn credentials(s3: &S3, region: &str, opts: &Options, http: &reqwest:
         }
         Arc::new(keys)
     } else if ks3 {
-        // KS3: the environment, then the shared profile.
+        // The environment, the shared profile, then the host's role.
         Arc::new(
             reqsign_core::ProvideCredentialChain::new()
                 .push(reqsign_aws_v4::EnvCredentialProvider::new())
-                .push(reqsign_aws_v4::ProfileCredentialProvider::new()),
+                .push(reqsign_aws_v4::ProfileCredentialProvider::new())
+                .push(crate::ks3::Ec2RoleProvider::default()),
         )
     } else {
         Arc::new(crate::cloud::RUNTIME.go_block_on(tidb_aws_sdk::ProfileCredentials::default_chain(region)))
@@ -128,6 +129,7 @@ pub(crate) fn bucket_endpoint(s3: &S3, region: &str, configured: Option<&str>) -
 }
 
 /// Go `s3Client`: what its `CopyObject` sends.
+#[derive(Clone)]
 pub(crate) struct S3Client {
     pub http: reqwest::Client,
     /// What credentials load and requests sign through.
@@ -150,6 +152,29 @@ pub(crate) struct S3Client {
 const NO_SUCH_KEY: &str = "NoSuchKey";
 
 impl S3Client {
+    /// Signs `request` as the storage's service checks it: SigV4, or KS3's V2.
+    async fn sign(
+        &self,
+        mut request: http::Request<Vec<u8>>,
+        credential: &tidb_aws_sdk::AwsCredential,
+    ) -> std::result::Result<http::Request<Vec<u8>>, ()> {
+        if !self.ks3 {
+            return crate::s3_transport::sign_v4(&self.ctx, &self.region, request, credential).await;
+        }
+        let url = reqwest::Url::parse(&request.uri().to_string()).map_err(|_| ())?;
+        let method = request.method().as_str().to_owned();
+        crate::s3_transport::sign_v2(
+            &method,
+            &url,
+            request.headers_mut(),
+            &self.bucket,
+            self.path_style,
+            credential,
+            chrono::Utc::now(),
+        )?;
+        Ok(request)
+    }
+
     /// One signed request of a permission check: its status and body.
     async fn send_check(&self, method: reqwest::Method, url: reqwest::Url) -> Result<(u16, Vec<u8>)> {
         use reqsign_core::ProvideCredential as _;
@@ -164,22 +189,10 @@ impl S3Client {
                 .await
                 .map_err(|_| Error::other("cannot load S3 credentials"))?
                 .ok_or_else(|| Error::other("S3 credentials not found"))?;
-            if self.ks3 {
-                crate::s3_transport::sign_v2(
-                    method.as_str(),
-                    &url,
-                    request.headers_mut(),
-                    &self.bucket,
-                    self.path_style,
-                    &credential,
-                    chrono::Utc::now(),
-                )
+            request = self
+                .sign(request, &credential)
+                .await
                 .map_err(|()| Error::other("signing failed"))?;
-            } else {
-                request = crate::s3_transport::sign_v4(&self.ctx, &self.region, request, &credential)
-                    .await
-                    .map_err(|()| Error::other("signing failed"))?;
-            }
         }
         let request = reqwest::Request::try_from(request).map_err(|_| Error::other("invalid request"))?;
         let response = self.http.execute(request).await.map_err(|_| Error::other("HTTP request failed"))?;
@@ -253,9 +266,16 @@ impl S3Client {
     }
     /// Go `s3Client.CopyObject`: a server-side copy of `from_key` in
     /// `from_bucket` to `to_key` in this bucket, under this storage's SSE
-    /// settings (a copy does not keep the source's encryption).
-    pub(crate) async fn copy_object(&self, from_bucket: &str, from_key: &str, to_key: &str) -> Result<()> {
-        let invalid = |what: &str| Error::other(format!("invalid S3 copy {what}"));
+    /// settings (a copy does not keep the source's encryption). The service's
+    /// refusal is its error code (empty when it names none) and the error.
+    pub(crate) async fn copy_object(
+        &self,
+        from_bucket: &str,
+        from_key: &str,
+        to_key: &str,
+    ) -> std::result::Result<(), (String, Error)> {
+        let unsent = |error: Error| (String::new(), error);
+        let invalid = |what: &str| unsent(Error::other(format!("invalid S3 copy {what}")));
         let target = format!("{}/{}", self.endpoint, opendal::raw::percent_encode_path(to_key));
         let mut req = http::Request::put(target).header(http::header::CONTENT_LENGTH, "0");
         // Go `path.Join(FromLoc.Bucket, fromKey)`.
@@ -276,15 +296,20 @@ impl S3Client {
             let credential = credentials
                 .provide_credential(&self.ctx)
                 .await
-                .map_err(|_| Error::other("cannot load the S3 credentials"))?;
+                .map_err(|_| unsent(Error::other("cannot load the S3 credentials")))?;
             if let Some(credential) = credential {
-                req = crate::s3_transport::sign_v4(&self.ctx, &self.region, req, &credential)
+                req = self
+                    .sign(req, &credential)
                     .await
-                    .map_err(|()| Error::other("cannot sign the S3 request"))?;
+                    .map_err(|()| unsent(Error::other("cannot sign the S3 request")))?;
             }
         }
         let req = reqwest::Request::try_from(req).map_err(|_| invalid("request"))?;
-        let resp = self.http.execute(req).await.map_err(|e| Error::other(format!("S3 CopyObject: {}", e.without_url())))?;
+        let resp = self
+            .http
+            .execute(req)
+            .await
+            .map_err(|e| unsent(Error::other(format!("S3 CopyObject: {}", e.without_url()))))?;
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         // A 200 can still carry an `<Error>` document.
@@ -295,7 +320,7 @@ impl S3Client {
             .split_once("<Code>")
             .and_then(|(_, rest)| rest.split_once("</Code>"))
             .map_or("", |(code, _)| code);
-        Err(Error::other(format!("S3 CopyObject: status {}, code {code}", status.as_u16())))
+        Err((code.to_owned(), Error::other(format!("S3 CopyObject: status {}, code {code}", status.as_u16()))))
     }
 }
 

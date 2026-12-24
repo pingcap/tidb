@@ -340,7 +340,7 @@ pub(super) static ENTRIES: [SysVarDef; 31] = [
         max_value: 0,
         possible_values: &[],
         auto_convert_negative_bool: false,
-        validation: Some(super::super::validation::tidb_enable_ddl),
+        validation: None,
         set_session: None,
         set_global: Some(super::super::process_hooks::set_tidb_enable_ddl),
         get_session: None,

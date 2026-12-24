@@ -1146,6 +1146,66 @@ where
         .map(|(response, _)| response)
 }
 
+/// client-go `tikvrpc.Request.RequestAttemptLimiter`: admits each physical
+/// RPC attempt of a request, retries included, to the store it goes to.
+pub trait RequestAttemptLimiter: Send + Sync {
+    /// Takes capacity for one attempt to `store_id`. The sender stops
+    /// waiting when the request's context ends.
+    fn acquire(&self, store_id: u64) -> AttemptAdmission<'_>;
+}
+
+/// What [`RequestAttemptLimiter::acquire`] answers: at once, or after a wait.
+pub enum AttemptAdmission<'a> {
+    /// The capacity taken, `None` where the store has no limit; an error
+    /// ends the request.
+    Now(crate::Result<Option<AttemptToken>>),
+    /// None is free yet.
+    Wait(futures::future::BoxFuture<'a, crate::Result<Option<AttemptToken>>>),
+}
+
+/// The capacity one attempt holds (client-go's `release` function): given
+/// back when dropped.
+pub struct AttemptToken(std::sync::Arc<dyn AttemptCapacity>);
+
+impl AttemptToken {
+    /// The token of one unit just taken from `capacity`.
+    #[must_use]
+    pub fn new(capacity: std::sync::Arc<dyn AttemptCapacity>) -> Self {
+        Self(capacity)
+    }
+}
+
+impl Drop for AttemptToken {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// Where an [`AttemptToken`] came from.
+pub trait AttemptCapacity: Send + Sync {
+    /// Gives one unit back.
+    fn release(&self);
+}
+
+/// client-go `sendReqState.acquireRequestAttemptToken`.
+pub(crate) async fn acquire_request_attempt_token(
+    limiter: std::sync::Arc<dyn RequestAttemptLimiter>,
+    store_id: u64,
+    ctx: &crate::context::Context,
+) -> crate::Result<Option<AttemptToken>> {
+    if let Some(error) = ctx.err() {
+        return Err(error);
+    }
+    match limiter.acquire(store_id) {
+        AttemptAdmission::Now(admitted) => admitted,
+        AttemptAdmission::Wait(admitted) => tokio::select! {
+            biased;
+            _ = ctx.done() => Err(ctx.err().unwrap_or(Error::ContextCanceled)),
+            admitted = admitted => admitted,
+        },
+    }
+}
+
 /// client-go `RegionRequestSender.SendReqCtx`: [`send_req`], with the
 /// address of the store that answered (`rpcCtx.Addr`), which callers report
 /// in per-store runtime statistics and TopSQL's KV-exec counter. `None` when
@@ -1162,11 +1222,13 @@ where
     Req: crate::request::KvRequest + crate::request::Shardable<Shard = ()>,
     Req::Response: crate::store::HasRegionError,
 {
-    send_req_ctx_with_stats(pd_client, keyspace, request, backoffer, timeout, None, 0).await
+    send_req_ctx_with_stats(pd_client, keyspace, request, backoffer, timeout, None, 0, None).await
 }
 
 /// [`send_req_ctx`] with client-go's `RegionRequestSender.Stats`: every
-/// physical RPC the send makes (retries included) is recorded in `stats`.
+/// physical RPC the send makes (retries included) is recorded in `stats`,
+/// and admitted by `limiter` when there is one.
+#[allow(clippy::too_many_arguments)]
 pub async fn send_req_ctx_with_stats<PdC, Req>(
     pd_client: std::sync::Arc<PdC>,
     keyspace: crate::request::Keyspace,
@@ -1175,6 +1237,7 @@ pub async fn send_req_ctx_with_stats<PdC, Req>(
     timeout: Duration,
     stats: Option<std::sync::Arc<RegionRequestRuntimeStats>>,
     predicted_read_bytes: u64,
+    limiter: Option<std::sync::Arc<dyn RequestAttemptLimiter>>,
 ) -> crate::Result<(Req::Response, Option<crate::store::StoreAddr>)>
 where
     PdC: crate::pd::PdClient,
@@ -1186,7 +1249,7 @@ where
         return injected.map(|response| (response, None));
     }
     let caller = SendReqCaller::of(&*backoffer.lock().await);
-    let plan = send_req_plan(pd_client, keyspace, request, backoffer, caller, timeout, stats, predicted_read_bytes);
+    let plan = send_req_plan(pd_client, keyspace, request, backoffer, caller, timeout, stats, predicted_read_bytes, limiter);
     // This sender owns the plan and backoffer for the lifetime of the call.
     let (responses, address) = Box::pin(plan.execute_once_with_target()).await?;
     Ok((only_response(responses)?, address))
@@ -1195,6 +1258,7 @@ where
 /// [`send_req_ctx_with_stats`] on the caller's goroutine (Part F of the
 /// go-shaped hot path plan): client-go's `SendReqCtx` loop, its sends
 /// synchronous ([`crate::request::plan::RetryableMultiRegion::execute_once_with_target_blocking`]).
+#[allow(clippy::too_many_arguments)]
 pub fn send_req_ctx_with_stats_blocking<PdC, Req>(
     pd_client: std::sync::Arc<PdC>,
     keyspace: crate::request::Keyspace,
@@ -1203,6 +1267,7 @@ pub fn send_req_ctx_with_stats_blocking<PdC, Req>(
     timeout: Duration,
     stats: Option<std::sync::Arc<RegionRequestRuntimeStats>>,
     predicted_read_bytes: u64,
+    limiter: Option<std::sync::Arc<dyn RequestAttemptLimiter>>,
 ) -> crate::Result<(Req::Response, Option<crate::store::StoreAddr>)>
 where
     PdC: crate::pd::PdClient,
@@ -1214,7 +1279,7 @@ where
         return injected.map(|response| (response, None));
     }
     let caller = SendReqCaller::of(&crate::go::block_on(backoffer.lock()));
-    let plan = send_req_plan(pd_client, keyspace, request, backoffer, caller, timeout, stats, predicted_read_bytes);
+    let plan = send_req_plan(pd_client, keyspace, request, backoffer, caller, timeout, stats, predicted_read_bytes, limiter);
     let (responses, address) = plan.execute_once_with_target_blocking()?;
     Ok((only_response(responses)?, address))
 }
@@ -1245,6 +1310,7 @@ fn send_req_plan<PdC, Req>(
     timeout: Duration,
     stats: Option<std::sync::Arc<RegionRequestRuntimeStats>>,
     predicted_read_bytes: u64,
+    limiter: Option<std::sync::Arc<dyn RequestAttemptLimiter>>,
 ) -> crate::request::plan::RetryableMultiRegion<
     crate::request::plan::Dispatch<Req>,
     PdC,
@@ -1266,7 +1332,8 @@ where
     let mut builder = crate::request::PlanBuilder::new(pd_client, keyspace, request)
         .request_timeout(timeout)
         .region_request_runtime_stats(stats)
-        .predicted_read_bytes(predicted_read_bytes);
+        .predicted_read_bytes(predicted_read_bytes)
+        .request_attempt_limiter(limiter);
     // client-go runs the ctx's interceptors around every RPC the sender
     // issues (`interceptor.GetRPCInterceptorFromCtx`).
     if let Some(interceptors) = caller.interceptor {
@@ -1567,6 +1634,125 @@ mod send_req_tests {
         .unwrap();
         assert_eq!(sent.load(AtomicOrdering::SeqCst), 2);
         assert_eq!(seen.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    /// A limiter of one slot that counts what it admits and gets back.
+    #[derive(Default)]
+    struct OneSlot {
+        stores: std::sync::Mutex<Vec<u64>>,
+        released: AtomicUsize,
+        held: std::sync::atomic::AtomicBool,
+        /// Refuses every attempt with this error.
+        refuse: Option<&'static str>,
+        /// Never admits: the wait ends only with the request's context.
+        full: bool,
+    }
+
+    struct Slot(Arc<OneSlot>);
+
+    impl super::AttemptCapacity for Slot {
+        fn release(&self) {
+            assert!(self.0.held.swap(false, AtomicOrdering::SeqCst));
+            self.0.released.fetch_add(1, AtomicOrdering::SeqCst);
+        }
+    }
+
+    impl super::RequestAttemptLimiter for Slot {
+        fn acquire(&self, store_id: u64) -> super::AttemptAdmission<'_> {
+            self.0.stores.lock().unwrap().push(store_id);
+            if let Some(error) = self.0.refuse {
+                return super::AttemptAdmission::Now(Err(Error::StringError(error.to_owned())));
+            }
+            if self.0.full {
+                return super::AttemptAdmission::Wait(Box::pin(std::future::pending()));
+            }
+            assert!(!self.0.held.swap(true, AtomicOrdering::SeqCst), "the last attempt still holds the slot");
+            super::AttemptAdmission::Now(Ok(Some(super::AttemptToken::new(Arc::new(Slot(self.0.clone()))))))
+        }
+    }
+
+    fn limited_send(
+        blocking: bool,
+        pd: Arc<MockPdClient>,
+        cancellation: crate::async_util::Cancellation,
+        limiter: Arc<OneSlot>,
+    ) -> crate::Result<coprocessor::Response> {
+        let backoffer = Arc::new(tokio::sync::Mutex::new(crate::retry::RetryBackoffer::new(cancellation, 1_000)));
+        let timeout = Duration::from_secs(1);
+        let request = request_to_region1(0);
+        let limiter: Option<Arc<dyn super::RequestAttemptLimiter>> = Some(Arc::new(Slot(limiter)));
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let _entered = runtime.enter();
+        if blocking {
+            super::send_req_ctx_with_stats_blocking(pd, Keyspace::Disable, request, backoffer, timeout, None, 0, limiter)
+        } else {
+            runtime.block_on(super::send_req_ctx_with_stats(
+                pd,
+                Keyspace::Disable,
+                request,
+                backoffer,
+                timeout,
+                None,
+                0,
+                limiter,
+            ))
+        }
+        .map(|(response, _)| response)
+    }
+
+    /// client-go `TestRequestAttemptLimiter`: every physical attempt, a retry
+    /// included, takes the slot of the store it goes to and gives it back
+    /// before the next.
+    #[test]
+    fn every_attempt_is_admitted_and_gives_its_slot_back() {
+        for blocking in [false, true] {
+            let (pd, sent) = client(|attempt| {
+                if attempt == 0 {
+                    region_error(errorpb::Error {
+                        server_is_busy: Some(errorpb::ServerIsBusy::default()),
+                        ..Default::default()
+                    })
+                } else {
+                    coprocessor::Response::default()
+                }
+            });
+            let slot = Arc::new(OneSlot::default());
+            limited_send(blocking, pd, Default::default(), slot.clone()).unwrap();
+            assert_eq!(sent.load(AtomicOrdering::SeqCst), 2);
+            let stores = slot.stores.lock().unwrap().clone();
+            assert_eq!(stores.len(), 2, "blocking {blocking}");
+            assert!(stores.iter().all(|store| *store != 0));
+            assert_eq!(slot.released.load(AtomicOrdering::SeqCst), 2);
+        }
+    }
+
+    /// client-go `AsyncLimiterError` and `AsyncLimiterCanceled`: a request
+    /// the limiter refuses, or whose context ends while it waits, sends
+    /// nothing.
+    #[test]
+    fn a_refused_or_cancelled_attempt_sends_nothing() {
+        for blocking in [false, true] {
+            let (pd, sent) = client(|_| coprocessor::Response::default());
+            let slot = Arc::new(OneSlot { refuse: Some("limiter rejected"), ..Default::default() });
+            let error = limited_send(blocking, pd.clone(), Default::default(), slot).unwrap_err();
+            assert!(matches!(&error, Error::StringError(text) if text == "limiter rejected"), "{error:?}");
+
+            let cancellation = crate::async_util::Cancellation::default();
+            let cancel = cancellation.clone();
+            let slot = Arc::new(OneSlot { full: true, ..Default::default() });
+            let waiting = slot.clone();
+            let canceller = std::thread::spawn(move || {
+                while waiting.stores.lock().unwrap().is_empty() {
+                    std::thread::yield_now();
+                }
+                cancel.cancel();
+            });
+            let error = limited_send(blocking, pd, cancellation, slot.clone()).unwrap_err();
+            canceller.join().unwrap();
+            assert!(matches!(error, Error::ContextCanceled), "{error:?}");
+            assert_eq!(sent.load(AtomicOrdering::SeqCst), 0);
+            assert_eq!(slot.released.load(AtomicOrdering::SeqCst), 0);
+        }
     }
 
     /// client-go `getRPCContext` finds no cached region at the request's

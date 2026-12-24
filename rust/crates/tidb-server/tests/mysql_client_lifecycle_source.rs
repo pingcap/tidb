@@ -1566,9 +1566,12 @@ fn assert_prepared_point_read_cursor_protocol(deprecate_eof: bool) {
     // Go `handleStmtExecute`'s `len(data) < 9` gate answers the plain
     // `mysql.ErrMalformPacket` — 1105, not a coded statement error.
     assert_mysql_error(&reader.read_packet().unwrap(), 1105, b"HY000");
+    // That gate comes before the statement is looked up, so its cursor stays.
     write_packet(&mut client, 0, &fetch);
     reader.set_sequence(1);
-    assert_mysql_error(&reader.read_packet().unwrap(), 1326, b"24000");
+    let row = reader.read_packet().unwrap();
+    assert_eq!(i64::from_le_bytes(row[2..10].try_into().unwrap()), 109);
+    assert_eq!(reader.read_packet().unwrap()[0], 0xfe);
 
     assert_eq!(executed_parameters.lock().unwrap().as_slice(), [7, 8, 9]);
     assert_eq!(lifecycle.lock().unwrap().finished, 3);

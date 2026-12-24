@@ -362,6 +362,7 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
             backoffers: BTreeMap::new(),
             exceeds_bound: BTreeMap::new(),
             kv_client_stats: None,
+            limiter_wait: Default::default(),
         };
         Ok(Some(super::CopIterator::new(
             source,
@@ -399,7 +400,71 @@ struct PreparedDispatch {
     backoffer: CopBackoffer,
     req_stats: Arc<tikv_client::RegionRequestRuntimeStats>,
     send_started: std::time::Instant,
+    limiter: Option<Arc<CopRequestAttemptLimiter>>,
 }
+
+/// Go `copIteratorWorker.setRequestAttemptLimiter`'s callback: the query's
+/// limiter of the store an attempt goes to, or else the limiter its requests
+/// share.
+struct CopRequestAttemptLimiter {
+    metadata: Arc<tidb_kv::KvRequestMetadata>,
+    /// Go `worker.finishCh`.
+    finish: tidb_gocontext::Context,
+    /// Go `worker.stats.recordLimiterWait`.
+    wait_stats: tidb_goruntime::sync::Mutex<tidb_kv::LimiterWaitStats>,
+    /// The request, for the failpoints of its attempts.
+    request: Option<tidb_proto::CoprocessorRequest>,
+}
+
+impl CopRequestAttemptLimiter {
+    /// `failpoint.InjectCall("onBeforeSendReqCtx", req)`, once admitted.
+    fn admitted(&self, limiter: Arc<tidb_kv::CoprRequestLimiter>) -> tikv_client::AttemptToken {
+        if let Some(mut request) = self.request.clone() {
+            tidb_failpoint::inject_call(ON_BEFORE_SEND_REQ_CTX, &mut request);
+        }
+        tikv_client::AttemptToken::new(limiter)
+    }
+}
+
+impl tikv_client::RequestAttemptLimiter for CopRequestAttemptLimiter {
+    fn acquire(&self, store_id: u64) -> tikv_client::AttemptAdmission<'_> {
+        use tikv_client::AttemptAdmission::{Now, Wait};
+        if let Some(request) = self.request.clone() {
+            tidb_failpoint::inject_call(ON_BEFORE_ACQUIRE_COPR_REQUEST_LIMITER, &mut (request, store_id));
+        }
+        let limiter = match &self.metadata.query_cop_store_limiter {
+            Some(query) => query.get_store_limiter(store_id),
+            None => self.metadata.copr_request_limiter.clone(),
+        };
+        let Some(limiter) = limiter else {
+            return Now(Ok(None));
+        };
+        // Go `errCoprRequestLimiterFinished`: the iterator closed, and
+        // nothing reads what its task ends with.
+        let finished = || tikv_client::Error::ContextCanceled;
+        if self.finish.err().is_some() {
+            return Now(Err(finished()));
+        }
+        if limiter.try_acquire() {
+            return Now(Ok(Some(self.admitted(limiter))));
+        }
+        Wait(Box::pin(async move {
+            let started = std::time::Instant::now();
+            if limiter.acquire_with_context(std::future::pending(), self.finish.done_async()).await {
+                return Err(finished());
+            }
+            self.wait_stats
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            Ok(Some(self.admitted(limiter)))
+        }))
+    }
+}
+
+const ON_BEFORE_SEND_REQ_CTX: &str = "github.com/pingcap/tidb/pkg/store/copr/onBeforeSendReqCtx";
+const ON_BEFORE_ACQUIRE_COPR_REQUEST_LIMITER: &str =
+    "github.com/pingcap/tidb/pkg/store/copr/onBeforeAcquireCoprRequestLimiter";
 
 struct RequestLockHints {
     resolved: Vec<u64>,
@@ -454,6 +519,9 @@ pub struct NativeCopResponse<S: ?Sized> {
     /// only when a response is collected, so a task's region-error and lock
     /// retries add their RPCs to the stats of the response that answers it.
     kv_client_stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
+    /// Go `copIteratorRuntimeStats.limiterWait`: what this source's sends
+    /// waited for a request limiter.
+    limiter_wait: tidb_kv::LimiterWaitStats,
 }
 
 impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
@@ -603,13 +671,32 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .stamp(&mut context);
-        // Go `handleTaskOnce` without a `RequestAttemptLimiter`:
-        // `failpoint.InjectCall("onBeforeSendReqCtx", req)`.
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/onBeforeSendReqCtx").is_some() {
+        let observed = (tidb_failpoint::eval(ON_BEFORE_SEND_REQ_CTX).is_some()
+            || tidb_failpoint::eval(ON_BEFORE_ACQUIRE_COPR_REQUEST_LIMITER).is_some())
+        .then(|| {
             let mut req = prepared.request().to_proto();
             req.context = Some(context.clone());
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/store/copr/onBeforeSendReqCtx", &mut req);
-        }
+            req
+        });
+        // Go `setRequestAttemptLimiter`: only TiKV's requests are limited.
+        let metadata = &self.shared.metadata;
+        let limited = metadata.store_type == tidb_kv::StoreType::TiKv
+            && (metadata.query_cop_store_limiter.is_some() || metadata.copr_request_limiter.is_some());
+        let limiter = if limited {
+            Some(Arc::new(CopRequestAttemptLimiter {
+                metadata: Arc::clone(metadata),
+                finish: self.shared.call.clone(),
+                wait_stats: Default::default(),
+                request: observed,
+            }))
+        } else {
+            // Go `handleTaskOnce` without a `RequestAttemptLimiter`:
+            // `failpoint.InjectCall("onBeforeSendReqCtx", req)`.
+            if let Some(mut request) = observed {
+                tidb_failpoint::inject_call(ON_BEFORE_SEND_REQ_CTX, &mut request);
+            }
+            None
+        };
         let backoffer = self.backoffer(logical_task_id);
         // Go `handleTaskOnce`: `worker.kvclient.Stats` collects the task's
         // physical RPCs and `costTime` is the send's wall time.
@@ -630,6 +717,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             backoffer,
             req_stats,
             send_started,
+            limiter,
         })
     }
 
@@ -653,7 +741,16 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             backoffer,
             req_stats,
             send_started,
+            limiter,
         } = state;
+        if let Some(mut limiter) = limiter {
+            // The send has ended, so nothing else holds the limiter.
+            let waited = match Arc::get_mut(&mut limiter) {
+                Some(limiter) => *limiter.wait_stats.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner),
+                None => *limiter.wait_stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            };
+            self.limiter_wait.merge(waited);
+        }
         // Go `context.Cause(bo.GetCtx()) == exeerrors.ErrMaxExecTimeExceeded`:
         // a send that ended because the backoffer's `MaxExecutionTime` scope
         // passed its deadline answers the statement timeout.
@@ -756,6 +853,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
                 &self.shared.kv_context,
                 Some(Arc::clone(&state.req_stats)),
                 state.predicted_read_bytes,
+                state.limiter.clone().map(|limiter| limiter as Arc<dyn tikv_client::RequestAttemptLimiter>),
             )
         };
         self.finish_dispatch(state, sent)
@@ -1200,6 +1298,11 @@ impl<S: NativeCopStore + ?Sized> tidb_kv::Response for NativeCopResponse<S> {
         Ok(())
     }
 
+    /// Go `copIteratorRuntimeStats.limiterWait`.
+    fn limiter_wait_stats(&self) -> tidb_kv::LimiterWaitStats {
+        self.limiter_wait
+    }
+
     /// Go `copClient.Send`'s concurrency: the request's, capped by the task
     /// count and by the tasks that are not small, with the extra workers the
     /// small tasks get (`smallTaskConcurrency`).
@@ -1356,6 +1459,7 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopWorkerSource for Native
                     .into_iter()
                     .collect(),
                 kv_client_stats: None,
+                limiter_wait: Default::default(),
             })
             .collect()
     }
@@ -1685,6 +1789,7 @@ mod lock_hint_tests {
             backoffers: BTreeMap::new(),
             exceeds_bound: BTreeMap::new(),
             kv_client_stats: None,
+            limiter_wait: Default::default(),
         }
     }
 
@@ -1829,6 +1934,7 @@ mod pre_charge_hint_tests {
             _kv_context: &tidb_kv::StatementKvContext,
             _stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
             predicted_read_bytes: u64,
+            _limiter: Option<Arc<dyn tikv_client::RequestAttemptLimiter>>,
         ) -> Result<NativeCopSend, tikv_client::Error> {
             let mut hints = self.hints.lock().unwrap();
             hints.push(predicted_read_bytes);
@@ -1971,6 +2077,7 @@ mod pre_charge_hint_tests {
             backoffers: BTreeMap::new(),
             exceeds_bound: BTreeMap::new(),
             kv_client_stats: None,
+            limiter_wait: Default::default(),
         }
     }
 
@@ -2029,5 +2136,98 @@ mod pre_charge_hint_tests {
         assert_eq!(hints_for(4 * 1024 * 1024), [0, 4096]);
         // Row-count paging alone sends no hint.
         assert_eq!(hints_for(0), [0, 0]);
+    }
+}
+
+#[cfg(test)]
+mod request_attempt_limiter_tests {
+    use super::*;
+    use tidb_kv::{new_copr_request_limiter, new_query_cop_store_limiter, CoprRequestLimiter, KvRequestMetadata};
+    use tikv_client::{AttemptAdmission, RequestAttemptLimiter as _};
+
+    fn limiter(
+        shared: Option<&Arc<CoprRequestLimiter>>,
+        query: Option<&Arc<tidb_kv::QueryCopStoreLimiter>>,
+        finish: tidb_gocontext::Context,
+    ) -> CopRequestAttemptLimiter {
+        let mut metadata = KvRequestMetadata::default();
+        metadata.copr_request_limiter = shared.cloned();
+        metadata.query_cop_store_limiter = query.cloned();
+        CopRequestAttemptLimiter {
+            metadata: Arc::new(metadata),
+            finish,
+            wait_stats: Default::default(),
+            request: None,
+        }
+    }
+
+    fn free(limiter: &CoprRequestLimiter) -> bool {
+        let free = limiter.try_acquire();
+        if free {
+            limiter.release();
+        }
+        free
+    }
+
+    /// Go `testSetRequestAttemptLimiter`: the request's own limiter, unless
+    /// the query limits each store.
+    #[test]
+    fn the_query_limiter_goes_before_the_request_limiter() {
+        let shared = new_copr_request_limiter(1).unwrap();
+        let attempts = limiter(Some(&shared), None, tidb_gocontext::Context::background());
+        let AttemptAdmission::Now(Ok(Some(token))) = attempts.acquire(42) else {
+            panic!("the request limiter admits");
+        };
+        assert!(!free(&shared));
+        drop(token);
+        assert!(free(&shared));
+
+        let query = new_query_cop_store_limiter(1).unwrap();
+        let attempts = limiter(Some(&shared), Some(&query), tidb_gocontext::Context::background());
+        let AttemptAdmission::Now(Ok(Some(_token))) = attempts.acquire(42) else {
+            panic!("the query limiter admits");
+        };
+        assert!(!free(&query.get_store_limiter(42).unwrap()));
+        assert!(free(&query.get_store_limiter(43).unwrap()));
+        assert!(free(&shared));
+    }
+
+    /// Go `testRequestAttemptLimiterFinished`: a closed iterator takes no
+    /// capacity, and ends a wait for it.
+    #[tokio::test]
+    async fn a_closed_iterator_takes_no_capacity() {
+        let shared = new_copr_request_limiter(1).unwrap();
+        let (finish, close) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+        let attempts = limiter(Some(&shared), None, finish);
+        assert!(shared.try_acquire());
+        let AttemptAdmission::Wait(waiting) = attempts.acquire(42) else {
+            panic!("the only slot is taken");
+        };
+        close.cancel();
+        assert!(waiting.await.is_err());
+        shared.release();
+        assert!(matches!(attempts.acquire(42), AttemptAdmission::Now(Err(_))));
+        assert!(free(&shared));
+        assert!(attempts.wait_stats.lock().unwrap().is_zero());
+    }
+
+    /// Go `recordLimiterWait`: an attempt that waited for its slot reports it.
+    #[tokio::test]
+    async fn a_wait_for_capacity_is_recorded() {
+        let shared = new_copr_request_limiter(1).unwrap();
+        let attempts = limiter(Some(&shared), None, tidb_gocontext::Context::background());
+        assert!(shared.try_acquire());
+        let AttemptAdmission::Wait(waiting) = attempts.acquire(42) else {
+            panic!("the only slot is taken");
+        };
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            shared.release();
+        };
+        let (token, ()) = tokio::join!(waiting, release);
+        assert!(!free(&shared));
+        drop(token);
+        assert!(free(&shared));
+        assert!(attempts.wait_stats.lock().unwrap().total_ns > 0);
     }
 }

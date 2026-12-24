@@ -18,6 +18,7 @@ pub mod compressedio;
 pub mod error;
 pub mod gopath;
 mod hdfs;
+mod ks3;
 mod local;
 pub mod locking;
 mod memstore;

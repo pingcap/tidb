@@ -6,7 +6,7 @@ use tidb_domain_core::domain::Domain;
 use tidb_dxf::schstatus::{TtlFlag, TtlInfo};
 
 /// Go `strconv.Atoi`: preserve syntax/range errors and Go quoting.
-fn atoi(value: &str) -> Result<isize, String> {
+pub(crate) fn atoi(value: &str) -> Result<isize, String> {
     value.parse::<isize>().map_err(|error| {
         let reason = match error.kind() {
             std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {

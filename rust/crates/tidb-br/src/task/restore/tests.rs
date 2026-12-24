@@ -480,3 +480,14 @@ fn filter_restore_files_skips_materialized_views() {
     assert!(tables[&1].info.as_ref().unwrap().materialized_view_base.is_none());
     assert_eq!(dbs.keys().copied().collect::<Vec<_>>(), [9]);
 }
+
+/// Go `setOperationContextRestoreID`: a registered restore names itself in
+/// the locks it takes.
+#[test]
+fn storage_locks_name_the_restore() {
+    let mut op = crate::operation::Context::new("test");
+    set_operation_context_restore_id(&mut op, 42);
+    assert_eq!(op.hint_fields().iter().map(|f| (f.key.as_str(), f.value.as_str())).collect::<Vec<_>>(), [("restore_id", "42")]);
+    set_operation_context_restore_id(&mut op, 0);
+    assert!(op.hint_fields().is_empty());
+}

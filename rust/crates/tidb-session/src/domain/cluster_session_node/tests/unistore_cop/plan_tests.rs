@@ -241,14 +241,20 @@ fn plan_replayer_dump_writes_gos_archive_and_status() {
         [["SELECT * FROM replayed WHERE a = 1".to_owned(), token, "NULL".to_owned()]]
     );
 
-    rows(&mut session, "PLAN REPLAYER CAPTURE '123' '123'");
+    // Go builds the capture's executor without a schema: the client reads an
+    // OK packet, not a result set.
+    let captured = |session: &mut Session, sql: &str| {
+        let output = session.run(sql).unwrap();
+        assert!(matches!(output, crate::StmtResult::Affected(0)), "{sql}: {output:?}");
+    };
+    captured(&mut session, "PLAN REPLAYER CAPTURE '123' '123'");
     assert_eq!(
         displayed(rows(&mut session, "SELECT sql_digest, plan_digest FROM mysql.plan_replayer_task")),
         [["123", "123"]]
     );
     let again = session.run("PLAN REPLAYER CAPTURE '123' '123'").unwrap_err();
     assert_eq!(again.to_mysql_error().message, "plan replayer capture task already exists");
-    rows(&mut session, "PLAN REPLAYER CAPTURE REMOVE '123' '123'");
+    captured(&mut session, "PLAN REPLAYER CAPTURE REMOVE '123' '123'");
     assert!(rows(&mut session, "SELECT * FROM mysql.plan_replayer_task").is_empty());
     // Go master `buildPlanReplayer` (#72730): both digests reach internal SQL,
     // so only hexadecimal ones (or `*` for the plan) are accepted.
@@ -270,8 +276,8 @@ fn plan_replayer_dump_writes_gos_archive_and_status() {
     }
     let long = "a".repeat(129);
     assert!(session.run(&format!("PLAN REPLAYER CAPTURE '{long}' '*'")).is_err());
-    rows(&mut session, "PLAN REPLAYER CAPTURE 'ABCdef0' '*'");
-    rows(&mut session, "PLAN REPLAYER CAPTURE REMOVE 'ABCdef0' '*'");
+    captured(&mut session, "PLAN REPLAYER CAPTURE 'ABCdef0' '*'");
+    captured(&mut session, "PLAN REPLAYER CAPTURE REMOVE 'ABCdef0' '*'");
     assert!(rows(&mut session, "SELECT * FROM mysql.plan_replayer_task").is_empty());
     tidb_planner_extstore::set_global_ext_storage_for_test(None);
     std::fs::remove_dir_all(&base).unwrap();
@@ -585,7 +591,7 @@ fn plan_replayer_capture_dumps_a_matching_statement_and_gc_expires_files() {
     let sql = "SELECT * FROM captured WHERE a = 1";
     let (_, digest) = tidb_parser::normalize_digest(sql);
     let digest = digest.as_str().to_owned();
-    rows(&mut session, &format!("PLAN REPLAYER CAPTURE '{digest}' '*'"));
+    session.run(&format!("PLAN REPLAYER CAPTURE '{digest}' '*'")).unwrap();
     // Go `registerCaptureTask` reloads the handle's tasks at once.
     let handle = stack.factory.plan_replayer_handle().expect("the handle started");
     assert_eq!(

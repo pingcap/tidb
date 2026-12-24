@@ -452,7 +452,7 @@ impl DomainSessions for Domain {
         if self
             .stats_usage_workers
             .get()
-            .is_some_and(|workers| workers.flush_on_drop)
+            .is_some_and(|workers| workers.flush_on_exit)
             && tidb_config::config_tree::config::get_global_config().enable_collect_execution_info
         {
             session.set_session_index_usage_collector(

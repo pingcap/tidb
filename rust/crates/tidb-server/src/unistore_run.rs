@@ -217,5 +217,7 @@ pub fn run_unistore_cluster_session(
     drop(stats_reloader);
     drop(binding_reloader);
     drop(schema_sync_ack);
+    // Go `closeDomainAndStorage`'s `dom.Close()`.
+    factory.close();
     result
 }

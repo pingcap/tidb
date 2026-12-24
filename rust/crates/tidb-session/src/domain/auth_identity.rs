@@ -267,8 +267,8 @@ impl IdentityLookupPolicy {
 ///
 /// Rows are sorted with the same source ordering before matching: exact and
 /// longer host patterns precede suffix wildcards, and `%` is the least
-/// specific catch-all. DNS reverse lookup is deliberately injected as
-/// `reverse_hosts`; this leaf never performs network I/O.
+/// specific catch-all. The reverse lookup is the caller's; this leaf never
+/// performs network I/O.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IdentityCatalog {
     records: Vec<MatchedIdentity>,
@@ -291,21 +291,24 @@ impl IdentityCatalog {
 
     /// Resolves a requested user/host to its canonical row.
     ///
-    /// `reverse_hosts` must be the already-resolved names for the remote host
-    /// when the caller permits name resolution. Passing an empty slice is the
-    /// source-shaped no-fallback case; no DNS lookup is attempted here.
+    /// `lookup_addr` (Go `net.LookupAddr`) names the remote host. As in Go
+    /// `matchIdentity` it is asked only when the host itself matches no row of
+    /// a user that has some, and the request allows name resolution.
     #[must_use]
     pub fn resolve(
         &self,
         request: &IdentityLookupRequest,
-        reverse_hosts: &[&str],
+        lookup_addr: impl FnOnce(&str) -> Vec<String>,
     ) -> IdentityLookupResult {
         if let Some(identity) = self.find(request.username(), request.remote_host()) {
             return IdentityLookupResult::Matched(identity.clone());
         }
-        if !request.skip_name_resolve() && request.remote_host() != "localhost" {
-            for reverse_host in reverse_hosts {
-                if let Some(identity) = self.find(request.username(), reverse_host) {
+        if !request.skip_name_resolve()
+            && request.remote_host() != "localhost"
+            && self.records.iter().any(|identity| identity.username == request.username())
+        {
+            for name in lookup_addr(request.remote_host()) {
+                if let Some(identity) = self.find(request.username(), &name) {
                     return IdentityLookupResult::Matched(identity.clone());
                 }
             }
@@ -323,7 +326,7 @@ impl IdentityCatalog {
         &self,
         policy: IdentityLookupPolicy,
         request: &IdentityLookupRequest,
-        reverse_hosts: &[&str],
+        lookup_addr: impl FnOnce(&str) -> Vec<String>,
     ) -> IdentityLookupResult {
         if policy.skip_with_grant() {
             return IdentityLookupResult::Bypassed(MatchedIdentity::new(
@@ -331,7 +334,7 @@ impl IdentityCatalog {
                 request.remote_host(),
             ));
         }
-        self.resolve(request, reverse_hosts)
+        self.resolve(request, lookup_addr)
     }
 
     /// Performs Go `ConnectionVerification`'s exact user/host row check.

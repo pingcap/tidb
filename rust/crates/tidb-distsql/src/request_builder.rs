@@ -439,6 +439,15 @@ impl RequestBuilder {
         self
     }
 
+    /// Sets a shared in-flight cop request limiter for this request.
+    pub fn set_copr_request_limiter(
+        &mut self,
+        limiter: Option<std::sync::Arc<tidb_kv::CoprRequestLimiter>>,
+    ) -> &mut Self {
+        self.request.copr_request_limiter = limiter;
+        self
+    }
+
     /// Sets request concurrency directly.
     pub fn set_concurrency(&mut self, concurrency: u64) -> &mut Self {
         self.request.concurrency = concurrency as isize;

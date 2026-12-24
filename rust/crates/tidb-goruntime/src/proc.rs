@@ -1078,6 +1078,69 @@ pub async fn lookup_host(host: &str, port: u16) -> std::io::Result<Vec<std::net:
     Ok(addrs)
 }
 
+/// Go `net.LookupAddr`: the name of an IP address, from the system resolver
+/// on a thread of its own as [`lookup_host`] asks it. A name with a dot ends
+/// in one, as every name that Go's resolver answers (`absDomainName`).
+pub async fn lookup_addr(addr: &str) -> std::io::Result<Vec<String>> {
+    let ip: std::net::IpAddr = addr
+        .parse()
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "unrecognized address"))?;
+    let (send, receive) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new().name("dns-lookup".to_owned()).spawn(move || {
+        let _ = send.send(name_of(ip));
+    })?;
+    let mut name = receive.await.map_err(std::io::Error::other)??;
+    if name.contains('.') && !name.ends_with('.') {
+        name.push('.');
+    }
+    Ok(vec![name])
+}
+
+/// `getnameinfo` with `NI_NAMEREQD`: the name of `ip`, or that it has none.
+fn name_of(ip: std::net::IpAddr) -> std::io::Result<String> {
+    // SAFETY: both address structures are plain data, valid when zeroed.
+    let (mut v4, mut v6): (libc::sockaddr_in, libc::sockaddr_in6) = unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+    let (address, len) = match ip {
+        std::net::IpAddr::V4(ip) => {
+            v4.sin_family = libc::AF_INET as libc::sa_family_t;
+            v4.sin_addr.s_addr = u32::from_ne_bytes(ip.octets());
+            (std::ptr::from_ref(&v4).cast::<libc::sockaddr>(), std::mem::size_of_val(&v4))
+        }
+        std::net::IpAddr::V6(ip) => {
+            v6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            v6.sin6_addr.s6_addr = ip.octets();
+            (std::ptr::from_ref(&v6).cast::<libc::sockaddr>(), std::mem::size_of_val(&v6))
+        }
+    };
+    // `NI_MAXHOST`.
+    let mut name = [0_u8; 1025];
+    // SAFETY: `address` points at `len` bytes of an initialized address that
+    // outlives the call, and `name` is writable for the length given.
+    let failed = unsafe {
+        libc::getnameinfo(
+            address,
+            len as libc::socklen_t,
+            name.as_mut_ptr().cast(),
+            name.len() as libc::socklen_t,
+            std::ptr::null_mut(),
+            0,
+            libc::NI_NAMEREQD,
+        )
+    };
+    match failed {
+        0 => {
+            let end = name.iter().position(|byte| *byte == 0).unwrap_or(name.len());
+            Ok(String::from_utf8_lossy(&name[..end]).into_owned())
+        }
+        libc::EAI_SYSTEM => Err(std::io::Error::last_os_error()),
+        libc::EAI_NONAME => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no such host")),
+        // SAFETY: `gai_strerror` answers a static string for every code.
+        code => Err(std::io::Error::other(
+            unsafe { std::ffi::CStr::from_ptr(libc::gai_strerror(code)) }.to_string_lossy().into_owned(),
+        )),
+    }
+}
+
 /// `resolve`'s answer for `name`, one call at a time per name.
 async fn lookup_name(
     name: &str,
@@ -3590,6 +3653,14 @@ mod tests {
         // A name is resolved, and the port is each caller's own.
         let addrs = block_on(lookup_host("localhost", 4000)).unwrap();
         assert!(!addrs.is_empty() && addrs.iter().all(|addr| addr.port() == 4000 && addr.ip().is_loopback()));
+    }
+
+    #[test]
+    fn an_address_is_looked_up_like_go() {
+        for loopback in ["127.0.0.1", "::1"] {
+            assert_eq!(block_on(lookup_addr(loopback)).unwrap(), ["localhost"]);
+        }
+        assert_eq!(block_on(lookup_addr("localhost")).unwrap_err().to_string(), "unrecognized address");
     }
 
     /// Go `runtime.GOMAXPROCS(n)` as `main` calls it before the server

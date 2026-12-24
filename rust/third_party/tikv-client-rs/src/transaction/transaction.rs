@@ -1329,7 +1329,7 @@ fn send_pessimistic_lock_first_blocking<PdC: PdClient>(
             let shard = TxnShard::PessimisticLock(shard);
             let result = result.map(|response| ResponseWithShard(response, shard.clone()));
             FirstLock::Answered(
-                Box::new(crate::request::plan::FirstAttempt { region_store: store, result, hints: None, started_at }),
+                Box::new(crate::request::plan::FirstAttempt { region_store: store, result, hints: None, started_at, attempt_token: None }),
                 shard,
             )
         }
@@ -1493,7 +1493,7 @@ impl<PdC: PdClient + 'static> DirectGetAttempt<PdC> {
                 result => {
                     return Ok(DirectGet::Resume(Box::new(DirectGetResume {
                         plan,
-                        first: crate::request::plan::FirstAttempt { region_store: store, result, hints: Some(hints), started_at },
+                        first: crate::request::plan::FirstAttempt { region_store: store, result, hints: Some(hints), started_at, attempt_token: None },
                         visibility_validator,
                         snapshot_version,
                     })))

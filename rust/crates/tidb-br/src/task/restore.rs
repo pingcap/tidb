@@ -672,6 +672,13 @@ fn register_task_to_pd(
     Ok(register)
 }
 
+/// Go `setOperationContextRestoreID`: the locks this command takes in a
+/// backup storage name its restore.
+fn set_operation_context_restore_id(operation_context: &mut crate::operation::Context, restore_id: u64) {
+    let value = if restore_id == 0 { String::new() } else { restore_id.to_string() };
+    operation_context.set_hint_field("restore_id", &value);
+}
+
 /// Go `RegisterRestoreIfNeeded`: a registration in the restore registry,
 /// with its heartbeat, unless the cluster predates it.
 fn register_restore_if_needed(
@@ -681,6 +688,7 @@ fn register_restore_if_needed(
     dom: &Arc<dyn Domain>,
 ) -> Result<()> {
     if cfg.restore_id != 0 {
+        set_operation_context_restore_id(&mut cfg.config.operation_context, cfg.restore_id);
         tidb_log::info(
             "restore task already registered, skipping re-registration",
             &[
@@ -714,6 +722,7 @@ fn register_restore_if_needed(
     // A snapshot restore never has a user-specified restored TS.
     let (restore_id, resolved) = registry.resume_or_create_registration(ctx, info, false)?;
     cfg.restore_id = restore_id;
+    set_operation_context_restore_id(&mut cfg.config.operation_context, restore_id);
     if resolved != cfg.restore_ts {
         tidb_log::info(
             "registry resolved a different RestoreTS, updating config",

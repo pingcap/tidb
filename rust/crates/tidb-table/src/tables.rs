@@ -4756,11 +4756,13 @@ impl TableCommon {
         if ctx.enable_mutation_checker() {
             self.check_data_consistency(&*store, &zone, new_physical_id, Some(row), old_row, sh)?;
         }
-        if old_physical_id == new_physical_id {
-            ctx.update_delta_for_table(old_physical_id, 0, 1);
-        } else {
+        if left.is_some() {
+            // Go `updateRecord`: a row that moves is `RemoveRecord` and
+            // `AddRecord`, which count one modification each.
             ctx.update_delta_for_table(old_physical_id, -1, 1);
             ctx.update_delta_for_table(new_physical_id, 1, 1);
+        } else {
+            ctx.update_delta_for_table(old_physical_id, 0, 1);
         }
         Ok(())
     }

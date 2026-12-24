@@ -109,6 +109,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 snapshot_replica_read_adjuster: None,
                 ru_details: None,
                 region_request_runtime_stats: None,
+                request_attempt_limiter: None,
                 interceptor: None,
                 execution_details_trace_handler:
                     crate::trace::current_execution_details_trace_handler(),
@@ -265,6 +266,18 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         stats: Option<Arc<crate::RegionRequestRuntimeStats>>,
     ) -> Self {
         self.plan.env_mut().region_request_runtime_stats = stats;
+        self
+    }
+
+    /// client-go `tikvrpc.Request.RequestAttemptLimiter`: admits every
+    /// physical RPC attempt of this request.
+    pub(crate) fn request_attempt_limiter(
+        mut self,
+        limiter: Option<Arc<dyn crate::RequestAttemptLimiter>>,
+    ) -> Self {
+        if limiter.is_some() {
+            self.plan.env_mut().request_attempt_limiter = limiter;
+        }
         self
     }
 

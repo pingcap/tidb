@@ -697,20 +697,32 @@ set_global! {
         let value = crate::varsutil::tidb_opt_int64(s, 0) as u32;
         tidb_config::config_tree::config::update_global(|c| c.instance.max_connections = value);
     };
-    // Go also switches the DDL / statistics owner (`switchDDL`,
-    // `switchStats`), which the node does where it reads the switch.
-    set_tidb_enable_ddl => |s| {
-        let value = on(s);
-        tidb_config::config_tree::config::update_global(|c| c.instance.tidb_enable_ddl.0 = value);
-    };
-    set_tidb_enable_stats_owner => |s| {
-        let value = on(s);
-        tidb_config::config_tree::config::update_global(|c| c.instance.tidb_enable_stats_owner.0 = value);
-    };
     // Go also replaces the logger with the new file retention.
     set_tidb_log_file_max_days => |s| if let Ok(max_age) = s.parse::<i32>() {
         tidb_config::config_tree::config::update_global(|c| c.log.file.max_days = max_age as _);
     };
+}
+
+/// Go `tidb_enable_ddl`'s `SetGlobal`: a change starts or ends this
+/// instance's campaign for the DDL owner.
+pub(super) fn set_tidb_enable_ddl(_vars: &mut SessionVars, val: &str) -> Result<(), VarError> {
+    let new_val = on(val);
+    if tidb_config::config_tree::config::get_global_config().instance.tidb_enable_ddl.load() != new_val {
+        crate::domain_slots::switch_ddl(new_val)?;
+        tidb_config::config_tree::config::update_global(|c| c.instance.tidb_enable_ddl.0 = new_val);
+    }
+    Ok(())
+}
+
+/// Go `tidb_enable_stats_owner`'s `SetGlobal`, as [`set_tidb_enable_ddl`]
+/// for the statistics owner.
+pub(super) fn set_tidb_enable_stats_owner(_vars: &mut SessionVars, val: &str) -> Result<(), VarError> {
+    let new_val = on(val);
+    if tidb_config::config_tree::config::get_global_config().instance.tidb_enable_stats_owner.load() != new_val {
+        crate::domain_slots::switch_stats(new_val)?;
+        tidb_config::config_tree::config::update_global(|c| c.instance.tidb_enable_stats_owner.0 = new_val);
+    }
+    Ok(())
 }
 
 /// Go `tidb_ddl_reorg_max_write_speed`'s `SetGlobal`.

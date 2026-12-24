@@ -111,8 +111,20 @@ pub fn open_spill_storage(
         .map_err(RunConfiguredNodeError::Spill)
 }
 
+/// Go `initGlobalMemArbitrator`'s `baseDir`: `mem_arbitrator` beside the log
+/// file, else the port's own directory under the temporary one.
+fn memory_arbitrator_dir() -> std::path::PathBuf {
+    const MEM_ARBITRATOR_DIR_NAME: &str = "mem_arbitrator";
+    let config = tidb_config::config_tree::config::get_global_config();
+    match std::path::Path::new(&config.log.file.filename).parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(MEM_ARBITRATOR_DIR_NAME),
+        _ => std::path::Path::new(&config.temp_dir).join(format!("{MEM_ARBITRATOR_DIR_NAME}-{}", config.port)),
+    }
+}
+
 fn open_memory_arbitrator(
     config: &NodeConfig,
+    state_dir: &std::path::Path,
 ) -> Result<Option<Arc<tidb_memory::MemArbitrator>>, RunConfiguredNodeError> {
     let mode = tidb_memory::parse_work_mode_text(&config.memory_arbitrator.mode);
     let limit =
@@ -128,13 +140,12 @@ fn open_memory_arbitrator(
     };
     let (soft_bytes, soft_ratio, soft_mode) =
         tidb_memory::parse_soft_limit_text(&config.memory_arbitrator.soft_limit);
-    let state_dir = config.spill_storage.path.join("mem-arbitrator");
     let arbitrator = tidb_memory::MemArbitrator::new(
         i64::try_from(limit).expect("validated server memory limit fits i64"),
         tidb_memory::DEF_POOL_STATUS_SHARDS,
         tidb_memory::DEF_POOL_QUOTA_SHARDS,
         64 << 10,
-        Box::new(tidb_memory::RuntimeMemStateRecorder::new(&state_dir)),
+        Box::new(tidb_memory::RuntimeMemStateRecorder::new(state_dir)),
     );
     arbitrator.set_soft_limit(soft_bytes, soft_ratio, soft_mode);
     if !arbitrator.auto_run(
@@ -161,10 +172,11 @@ pub struct MemoryArbitratorAuthority {
 impl MemoryArbitratorAuthority {
     /// Opens the arbitrator `config` asks for and registers it for the process.
     pub fn open(config: &NodeConfig) -> Result<Self, RunConfiguredNodeError> {
-        let arbitrator = open_memory_arbitrator(config)?;
+        let state_dir = memory_arbitrator_dir();
+        let arbitrator = open_memory_arbitrator(config, &state_dir)?;
         let registration = arbitrator
             .as_ref()
-            .map(tidb_memory::install_process_arbitrator);
+            .map(|arbitrator| tidb_memory::install_process_arbitrator(arbitrator, &state_dir));
         Ok(Self {
             arbitrator,
             registration,

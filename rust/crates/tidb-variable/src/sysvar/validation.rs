@@ -1393,27 +1393,6 @@ pub(super) fn tidb_read_consistency(
     Ok(validated)
 }
 
-/// go's ddl-owner sync refuses DISABLING the owner
-/// (ErrDDLSetting, 8246) for either scope.
-pub(super) fn tidb_enable_ddl(
-    def: &SysVarDef,
-    validated: Validated,
-    original: &str,
-    scope: u8,
-    lookup: Lookup<'_>,
-) -> Result<Validated, ValidationError> {
-    if original.eq_ignore_ascii_case("OFF") || original == "0" {
-        return Err(ValidationError::SqlError(SqlError::new_f(
-            tidb_errno::errcode::ErrDDLSetting,
-            "Error happened when disabling DDL: can not disable ddl owner when it is the only one tidb instance",
-            &[],
-            &[],
-        )));
-    }
-    Ok(validated)
-}
-
-
 /// Go `tidb_snapshot`: `parseTSFromNumberOrTime` accepts an unsigned TSO
 /// before datetime parsing, and `tidb_read_staleness` must be clear.
 pub(super) fn tidb_snapshot(

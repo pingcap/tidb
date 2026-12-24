@@ -274,6 +274,8 @@ pub(crate) struct DispatchEnv<Req: KvRequest> {
     /// Optional source request-sender statistics shared by every shard and
     /// retry owned by this logical request.
     pub(crate) region_request_runtime_stats: Option<Arc<crate::RegionRequestRuntimeStats>>,
+    /// client-go `tikvrpc.Request.RequestAttemptLimiter`.
+    pub(crate) request_attempt_limiter: Option<Arc<dyn crate::RequestAttemptLimiter>>,
     /// Optional transaction-level decorator for this physical RPC.
     pub(crate) interceptor: Option<RpcInterceptorChain>,
     /// Task-scoped execution-detail trace sink captured before this dispatch
@@ -307,6 +309,7 @@ impl<Req: KvRequest> Clone for DispatchEnv<Req> {
             snapshot_replica_read_adjuster: self.snapshot_replica_read_adjuster.clone(),
             ru_details: self.ru_details.clone(),
             region_request_runtime_stats: self.region_request_runtime_stats.clone(),
+            request_attempt_limiter: self.request_attempt_limiter.clone(),
             interceptor: self.interceptor.clone(),
             execution_details_trace_handler: self.execution_details_trace_handler.clone(),
             client_span_context: self.client_span_context.clone(),
@@ -330,6 +333,7 @@ impl<Req: KvRequest> Default for DispatchEnv<Req> {
             snapshot_replica_read_adjuster: Default::default(),
             ru_details: Default::default(),
             region_request_runtime_stats: Default::default(),
+            request_attempt_limiter: Default::default(),
             interceptor: Default::default(),
             execution_details_trace_handler: Default::default(),
             client_span_context: Default::default(),
@@ -2117,6 +2121,8 @@ pub(crate) struct FirstAttempt<T> {
     pub(crate) result: Result<T>,
     pub(crate) hints: Option<ReadLockHintsInRequest>,
     pub(crate) started_at: Instant,
+    /// The capacity the send took, held while the sender handles its failure.
+    pub(crate) attempt_token: Option<crate::region_request::AttemptToken>,
 }
 
 /// What a shard's direct first send made of it
@@ -2779,17 +2785,27 @@ where
             Some(permits) => Some(crate::go::block_on(permits.acquire()).unwrap()),
             None => None,
         };
-        let started_at = Instant::now();
         let ctx = match backoff.request_cancellation() {
             Some(cancellation) => crate::context::Context::background().with_cancellation(cancellation),
             None => crate::context::Context::background(),
         };
+        let attempt_token = match plan.request_attempt_limiter() {
+            Some(limiter) => {
+                let store_id = region_store.target_peer.as_ref().map_or(0, |peer| peer.store_id);
+                match crate::go::block_on(crate::region_request::acquire_request_attempt_token(limiter, store_id, &ctx)) {
+                    Ok(token) => token,
+                    Err(error) => return ShardFirst::Done(Err(error)),
+                }
+            }
+            None => None,
+        };
+        let started_at = Instant::now();
         let result = plan.execute_attempt_blocking(&ctx);
         drop(permit);
         let mut response = match result {
             Ok(response) if !response.has_region_error() => response,
             result => {
-                return ShardFirst::Answered(FirstAttempt { region_store, result, hints: None, started_at });
+                return ShardFirst::Answered(FirstAttempt { region_store, result, hints: None, started_at, attempt_token });
             }
         };
         if let Some(errors) = response.key_errors() {
@@ -3116,9 +3132,24 @@ where
             Some(permits) => Some(permits.acquire().await.unwrap()),
             None => None,
         };
-        let (rpc_started_at, attempt) = match first.take() {
-            Some(first) => (first.started_at, plan.resume_attempt(first.result, first.hints)),
-            None => (Instant::now(), plan.execute_attempt()),
+        let limiter = if first.is_none() { plan.request_attempt_limiter() } else { None };
+        let limited = match limiter {
+            Some(limiter) => {
+                let store_id = region_store.target_peer.as_ref().map_or(0, |peer| peer.store_id);
+                let ctx = match backoff.request_cancellation() {
+                    Some(cancellation) => crate::context::Context::background().with_cancellation(cancellation),
+                    None => crate::context::Context::background(),
+                };
+                match Box::pin(crate::region_request::acquire_request_attempt_token(limiter, store_id, &ctx)).await {
+                    Ok(token) => token,
+                    Err(error) => return ControlFlow::Break(SendReqOutcome::Done(Err(error))),
+                }
+            }
+            None => None,
+        };
+        let (rpc_started_at, attempt_token, attempt) = match first.take() {
+            Some(first) => (first.started_at, first.attempt_token, plan.resume_attempt(first.result, first.hints)),
+            None => (Instant::now(), limited, plan.execute_attempt()),
         };
         // client-go `s.client.SendRequest(bo.GetCtx(), ...)`.
         let res = match backoff.request_cancellation() {
@@ -3162,6 +3193,10 @@ where
                 return ControlFlow::Break(SendReqOutcome::Done(Err(e)));
             }
         };
+
+        // client-go's `next` gives the capacity back once the attempt is over,
+        // its send error handled; a region error is the next pass's.
+        drop(attempt_token);
 
         if let Some(e) = resp.key_errors() {
             ControlFlow::Break(SendReqOutcome::Done(Ok(vec![Err(

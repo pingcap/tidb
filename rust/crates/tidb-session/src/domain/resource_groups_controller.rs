@@ -82,6 +82,10 @@ pub fn start_resource_groups_controller_over<PdC: tikv_client::PdClient>(
     tidb_executor::table_reader::bind_resource_group_runtime_state(Some(Arc::new(move |name: &str| {
         runtime.get_resource_group_runtime_state(name).map(|state| state.has_limited_burst)
     })));
+    let reporter = Arc::clone(&controller);
+    tidb_executor::table_reader::bind_ru_consumption_reporter(Some(Arc::new(move |name: &str, consumption: &_| {
+        reporter.report_consumption(name, consumption);
+    })));
     Ok(controller)
 }
 
@@ -102,6 +106,7 @@ pub fn stop_resource_groups_controller<PdC: tikv_client::PdClient>(
 ) {
     tikv_client::unset_resource_control_interceptor();
     tidb_executor::table_reader::bind_resource_group_runtime_state(None);
+    tidb_executor::table_reader::bind_ru_consumption_reporter(None);
     // Go `topsql.Close`: `BindRUVersionProvider(nil)`.
     tidb_topsql_stmtstats::bind_ru_version_provider(None);
     // Go cancels the controller's context and logs nothing.

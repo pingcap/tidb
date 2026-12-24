@@ -536,6 +536,8 @@ impl tidb_executor::admin::AdminExec for Session {
         &mut self,
         stmt: &tidb_ast::PlanReplayerStmt,
     ) -> Result<Option<StmtOutput>, DriverError> {
+        // Only a dump answers rows.
+        self.in_no_delay_executor = !matches!(stmt, tidb_ast::PlanReplayerStmt::Dump { .. });
         tidb_executor::plan_replayer::PlanReplayerExec::plan_replayer_stmt(self, stmt)
     }
 

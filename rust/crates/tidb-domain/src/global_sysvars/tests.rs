@@ -1126,7 +1126,10 @@ mod session_vars {
 
         let arbitrator =
             tidb_memory::MemArbitrator::new(1 << 30, 4, 4, 64 << 10, Box::new(NoopRecorder));
-        let _registration = tidb_memory::install_process_arbitrator(&arbitrator);
+        let _registration = tidb_memory::install_process_arbitrator(
+            &arbitrator,
+            &std::env::temp_dir().join(format!("mem-arbitrator-sysvars-{}", std::process::id())),
+        );
         let globals = GlobalSysvars::new();
         // Every cache rebuild runs each GLOBAL variable's SetGlobal hook, as
         // Go's `rebuildSysVarCache` does, so the server limit the arbitrator

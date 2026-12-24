@@ -5044,6 +5044,7 @@ dependencies = [
  "serde",
  "serde_ignored",
  "serde_json",
+ "tempfile",
  "tidb-config-configtypes",
  "tidb-config-deploymode",
  "tidb-config-kerneltype",
@@ -10909,6 +10910,7 @@ name = "tidb-memory"
 version = "0.0.0"
 dependencies = [
  "arc-swap",
+ "chrono",
  "libproc",
  "serde",
  "serde_json",

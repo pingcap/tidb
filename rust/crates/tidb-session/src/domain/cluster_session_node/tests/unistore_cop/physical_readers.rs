@@ -519,3 +519,133 @@ fn test_dml_with_lite_cop_worker_before_split() {
     assert_eq!(q(&mut tk, "select distinct b from t1 where id between 1 and 3 order by b"), [["2"], ["3"], ["4"]]);
     assert_eq!(fallbacks_now(), 0, "a drained first page fell back to the concurrent workers");
 }
+
+/// The coprocessor requests of one session in flight at once, as
+/// `onBeforeSendReqCtx` sees them.
+#[derive(Default)]
+struct InFlightRequests {
+    sent: std::sync::atomic::AtomicUsize,
+    active: std::sync::atomic::AtomicUsize,
+    max_active: std::sync::atomic::AtomicUsize,
+}
+
+impl InFlightRequests {
+    /// Counts the requests of `alias` that `counts` admits, each held for
+    /// `hold`.
+    fn watch(
+        self: &Arc<Self>,
+        alias: &'static str,
+        hold: std::time::Duration,
+        counts: fn(&tidb_proto::CoprocessorRequest) -> bool,
+    ) -> impl Drop {
+        use std::sync::atomic::Ordering::SeqCst;
+        let seen = Arc::clone(self);
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/store/copr/onBeforeSendReqCtx",
+            move |req: &mut dyn std::any::Any| {
+                let req = req.downcast_mut::<tidb_proto::CoprocessorRequest>().expect("a coprocessor request");
+                if req.connection_alias != alias || !counts(req) {
+                    return;
+                }
+                seen.sent.fetch_add(1, SeqCst);
+                let active = seen.active.fetch_add(1, SeqCst) + 1;
+                seen.max_active.fetch_max(active, SeqCst);
+                tidb_goruntime::proc::sleep(hold);
+                seen.active.fetch_sub(1, SeqCst);
+            },
+        )
+    }
+
+    fn sent_and_max_active(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        (self.sent.load(SeqCst), self.max_active.load(SeqCst))
+    }
+}
+
+/// Go `TestPartitionIndexLookUpMergeWithSkewedPartitions`' `isIndexScanReq`.
+fn is_index_scan_request(req: &tidb_proto::CoprocessorRequest) -> bool {
+    use prost::Message;
+    let Ok(dag) = tidb_proto::tipb::DagRequest::decode(req.data.as_ref()) else {
+        return false;
+    };
+    let has = |tp: tidb_proto::tipb::ExecType| dag.executors.iter().any(|executor| executor.tp == Some(tp as i32));
+    has(tidb_proto::tipb::ExecType::TypeIndexScan)
+        && !has(tidb_proto::tipb::ExecType::TypeTableScan)
+        && !has(tidb_proto::tipb::ExecType::TypePartitionTableScan)
+}
+
+/// Go `TestQueryCopStoreLimiterLimitsSameStoreCoprRequests`:
+/// `tidb_query_cop_store_limit` bounds the coprocessor requests one query has
+/// in flight at a store.
+#[test]
+fn query_cop_store_limit_bounds_the_requests_at_one_store() {
+    const ALIAS: &str = "test_query_cop_store_limit";
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 880);
+    let values = (0..100).map(|i| format!("({i}, {i})")).collect::<Vec<_>>().join(",");
+    exec_all(&mut tk, &[
+        "set @@tidb_distsql_scan_concurrency=8",
+        "set @@tidb_enable_paging=off",
+        "create table t_store_limit (id int primary key, v int)",
+        &format!("insert into t_store_limit values {values}"),
+        "split table t_store_limit by (20), (40), (60), (80)",
+        &format!("set @@tidb_session_alias='{ALIAS}'"),
+    ]);
+    // Every region task goes through the iterator's workers.
+    let _lite = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/distsql/TryCopLiteWorker", "return(1)");
+    for (limit, most) in [(1, 1), (2, 2)] {
+        exec_all(&mut tk, &[&format!("set @@tidb_query_cop_store_limit={limit}")]);
+        let requests = Arc::new(InFlightRequests::default());
+        let _hook = requests.watch(ALIAS, std::time::Duration::from_millis(20), |_| true);
+        assert_eq!(q(&mut tk, "select sum(v) from t_store_limit where id >= 0"), [["4950"]]);
+        let (sent, max_active) = requests.sent_and_max_active();
+        assert!(sent >= 5, "{sent} requests");
+        assert!(max_active <= most, "limit {limit}: {max_active} requests at once");
+    }
+    let analyzed = q(&mut tk, "explain analyze select sum(v) from t_store_limit where id >= 0");
+    assert!(!analyzed.is_empty());
+}
+
+/// Go `TestPartitionIndexLookUpMergeWithSkewedPartitions` and dd8253cf5d: an
+/// index lookup over many partitions keeps `2 * tidb_distsql_scan_concurrency`
+/// index requests in flight, whether it merges the partitions by the order-by
+/// columns or reads them in turn.
+#[test]
+fn an_index_lookup_over_many_partitions_bounds_its_index_requests() {
+    const ALIAS: &str = "test_partition_merge_skew";
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 881);
+    let values = (0..1000)
+        .map(|a| format!("({a}, {}, 0)", a % 23))
+        .chain((1..100).flat_map(|p| {
+            (0..100).map(move |i| {
+                let a = 1_000_000 + p * 10_000 + i;
+                format!("({a}, {}, {p})", a % 29)
+            })
+        }))
+        .collect::<Vec<_>>()
+        .join(",");
+    exec_all(&mut tk, &[
+        "set @@tidb_partition_prune_mode='dynamic'",
+        "set @@tidb_distsql_scan_concurrency=2",
+        // The limit under test is the merge's own.
+        "set @@tidb_query_cop_store_limit=0",
+        "set @@tidb_max_chunk_size=64",
+        "create table t_merge_skew(a int, b int, p int, key idx_a(a)) partition by hash(p) partitions 100",
+        &format!("insert into t_merge_skew values {values}"),
+        &format!("set @@tidb_session_alias='{ALIAS}'"),
+    ]);
+    let _lite = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/distsql/TryCopLiteWorker", "return(1)");
+    for (query, rows) in [
+        ("select b from t_merge_skew force index(idx_a) where a >= 0 order by a limit 3000", 3000),
+        ("select b from t_merge_skew force index(idx_a) where a >= 0", 10_900),
+    ] {
+        assert!(plan_lines(&mut tk, query).iter().any(|line| line.contains("IndexLookUp")), "{query}");
+        let requests = Arc::new(InFlightRequests::default());
+        let _hook = requests.watch(ALIAS, std::time::Duration::from_millis(15), is_index_scan_request);
+        assert_eq!(q(&mut tk, query).len(), rows, "{query}");
+        let (sent, max_active) = requests.sent_and_max_active();
+        assert!(sent >= 100, "{query}: {sent} index requests");
+        assert!((1..=5).contains(&max_active), "{query}: {max_active} index requests at once");
+    }
+}

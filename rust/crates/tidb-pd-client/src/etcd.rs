@@ -1964,6 +1964,20 @@ async fn wait_until_cancelled(is_cancelled: &(impl Fn() -> bool + Send + 'static
     }
 }
 
+/// Where a watch resumes after `response` if its stream breaks, as clientv3's
+/// `serveSubstream`. A watcher that is behind gets its events in batches whose
+/// header already carries the store's current revision: only the last event
+/// tells how far this one has read.
+fn resume_revision(next_revision: i64, response: &tidb_proto::etcdserverpb::WatchResponse) -> i64 {
+    let header_revision = response.header.as_ref().map_or(0, |header| header.revision);
+    match response.events.last() {
+        Some(last) => last.kv.as_ref().map_or(0, |kv| kv.mod_revision) + 1,
+        None if response.created && next_revision != 0 => next_revision,
+        None if response.created => header_revision,
+        None => header_revision + 1,
+    }
+}
+
 /// Runs one watch stream to its end.
 async fn watch_one_stream(
     endpoint: &str,
@@ -2019,14 +2033,10 @@ async fn watch_one_stream(
             return WatchEnd::Disconnected;
         };
         let header_revision = response.header.as_ref().map_or(0, |header| header.revision);
-        if response.created {
-            if *next_revision == 0 {
-                *next_revision = header_revision;
-            }
+        let created = response.created;
+        *next_revision = resume_revision(*next_revision, &response);
+        if created {
             continue;
-        }
-        if header_revision != 0 {
-            *next_revision = header_revision + 1;
         }
         let mut events = Vec::with_capacity(response.events.len());
         for event in response.events {
@@ -2034,7 +2044,6 @@ async fn watch_one_stream(
             let (key, value, mod_revision) = event
                 .kv
                 .map_or_else(|| (Vec::new(), Vec::new(), 0), |kv| (kv.key, kv.value, kv.mod_revision));
-            *next_revision = (*next_revision).max(mod_revision + 1);
             stats.events.fetch_add(1, Ordering::AcqRel);
             events.push(EtcdWatchEvent {
                 key,
@@ -2060,6 +2069,28 @@ async fn watch_one_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// clientv3 `serveSubstream`: a watcher that catches up in batches, each
+    /// stamped with the store's revision, resumes after its last event.
+    #[test]
+    fn a_watch_resumes_after_its_last_event() {
+        let response = |created, revision, events: &[i64]| tidb_proto::etcdserverpb::WatchResponse {
+            header: Some(tidb_proto::etcdserverpb::ResponseHeader { revision, ..Default::default() }),
+            created,
+            events: events
+                .iter()
+                .map(|&mod_revision| tidb_proto::mvccpb::Event {
+                    kv: Some(KeyValue { mod_revision, ..Default::default() }),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(resume_revision(0, &response(true, 90, &[])), 90);
+        assert_eq!(resume_revision(5, &response(true, 90, &[])), 5);
+        assert_eq!(resume_revision(5, &response(false, 90, &[5, 17])), 18);
+        assert_eq!(resume_revision(18, &response(false, 90, &[])), 91);
+    }
 
     #[test]
     fn util_etcd_retry_constants_match_go() {

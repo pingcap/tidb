@@ -33,6 +33,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::config::Config;
+use super::marshal::AtomicBool;
 use tidb_config_deploymode::Mode;
 use tidb_hack::go_to_lower;
 
@@ -564,6 +565,7 @@ pub fn prepare_config(
     enforce_cmd_args: impl FnOnce(&mut Config) -> Result<(), String>,
 ) -> Result<(Config, Vec<String>), String> {
     let mut warnings = Vec::new();
+    let mut deprecated_options = Vec::new();
 
     if let Some(path) = conf_path {
         let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
@@ -582,8 +584,11 @@ pub fn prepare_config(
                     .to_string(),
                 );
             }
-            Err(error @ LoadError::InstanceSection { .. }) => {
+            Err(error) if matches!(error, LoadError::InstanceSection { .. }) => {
                 warnings.push(error.to_string());
+                if let LoadError::InstanceSection { deprecated, .. } = error {
+                    deprecated_options = deprecated;
+                }
             }
             Err(error) => return Err(error.to_string()),
         }
@@ -618,8 +623,45 @@ pub fn prepare_config(
     config
         .adjust_starter_config(config.deploy_mode == tidb_config_deploymode::Mode::Starter)
         .map_err(|error| format!("invalid security env vars {error}"))?;
+    config.apply_deprecated_options(&deprecated_options);
 
     Ok((config, warnings))
+}
+
+impl Config {
+    /// Go `setGlobalVars`' first block over `config.DeprecatedOptions`: an
+    /// option that the file names only in its old section still rules, over
+    /// the `[instance]` option that replaced it.
+    fn apply_deprecated_options(&mut self, options: &[InstanceConfigSection]) {
+        let instance = &mut self.instance;
+        for section in options {
+            for old_name in section.name_mappings.keys() {
+                match (section.section_name.as_str(), old_name.as_str()) {
+                    ("", "check-mb4-value-in-utf8") => {
+                        instance.check_mb4_value_in_utf8 = AtomicBool::new(self.check_mb4_value_in_utf8.load());
+                    }
+                    ("", "enable-collect-execution-info") => {
+                        instance.enable_collect_execution_info = AtomicBool::new(self.enable_collect_execution_info);
+                    }
+                    ("", "max-server-connections") => instance.max_connections = self.max_server_connections,
+                    ("", "run-ddl") => instance.tidb_enable_ddl = AtomicBool::new(self.run_ddl),
+                    ("log", "enable-slow-log") => {
+                        instance.enable_slow_log = AtomicBool::new(self.log.enable_slow_log.load());
+                    }
+                    ("log", "slow-threshold") => instance.slow_threshold = self.log.slow_threshold,
+                    ("log", "record-plan-in-slow-log") => {
+                        instance.record_plan_in_slow_log = self.log.record_plan_in_slow_log;
+                    }
+                    ("performance", "force-priority") => {
+                        instance.force_priority.clone_from(&self.performance.force_priority);
+                    }
+                    ("plugin", "load") => instance.plugin_load.clone_from(&self.plugin.load),
+                    ("plugin", "dir") => instance.plugin_dir.clone_from(&self.plugin.dir),
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 /// Delete a dotted path from a JSON object, mirroring Go's walk in
@@ -923,6 +965,37 @@ mod tests {
             }
             other => panic!("expected InstanceSection, got {other:?}"),
         }
+    }
+
+    /// Go `setGlobalVars`: an option that the file has under its old name only
+    /// rules, before the flag of the same setting; one named both ways does
+    /// not.
+    #[test]
+    fn deprecated_options_still_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.toml");
+        let load = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            let flags = |config: &mut Config| {
+                config.instance.tidb_enable_ddl = AtomicBool::new(true);
+                Ok(())
+            };
+            prepare_config(new_config(), Some(&path), false, false, flags).unwrap().0.instance
+        };
+        let instance = load(
+            "check-mb4-value-in-utf8 = false\nenable-collect-execution-info = false\nmax-server-connections = 100\n\
+             run-ddl = false\n[log]\nenable-slow-log = false\nslow-threshold = 123\nrecord-plan-in-slow-log = 0\n\
+             [performance]\nforce-priority = \"LOW_PRIORITY\"\n[plugin]\nload = \"audit-1\"\ndir = \"/plugins\"\n",
+        );
+        assert!(!instance.check_mb4_value_in_utf8.load() && !instance.enable_collect_execution_info.load());
+        assert!(!instance.tidb_enable_ddl.load() && !instance.enable_slow_log.load());
+        assert_eq!((instance.max_connections, instance.slow_threshold, instance.record_plan_in_slow_log), (100, 123, 0));
+        assert_eq!(instance.force_priority, "LOW_PRIORITY");
+        assert_eq!((instance.plugin_load.as_str(), instance.plugin_dir.as_str()), ("audit-1", "/plugins"));
+
+        let both = load("max-server-connections = 100\n[instance]\nmax_connections = 7\n");
+        assert_eq!(both.max_connections, 7);
+        assert!(both.tidb_enable_ddl.load());
     }
 
     // Go TestGetJSONConfig: hidden/removed items are stripped, live ones stay.

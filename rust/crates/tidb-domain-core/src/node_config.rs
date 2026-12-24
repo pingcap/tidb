@@ -381,12 +381,14 @@ impl NodeConfig {
             quota_bytes: global_config.temp_storage_quota,
             encryption: spill_encryption,
         };
-        let cluster_security = build_cluster_security(
-            nonempty(global_config.security.cluster_ssl_ca.clone()),
-            nonempty(global_config.security.cluster_ssl_cert.clone()),
-            nonempty(global_config.security.cluster_ssl_key.clone()),
+        // Go `Security.ClusterSecurity`: every combination is taken, and
+        // `ToTLSConfig` reads what it needs of it.
+        let cluster_security = ClusterSecurity::new(
+            global_config.security.cluster_ssl_ca.clone(),
+            global_config.security.cluster_ssl_cert.clone(),
+            global_config.security.cluster_ssl_key.clone(),
             global_config.security.cluster_verify_cn.clone(),
-        )?;
+        );
         let status_port = u16::try_from(global_config.status.status_port)
             .map_err(|_| invalid("--status", "expected a port number"))?;
         // Empty instance strings mean "leave the system-variable default" in
@@ -490,46 +492,6 @@ fn parse_pd_endpoints(value: String) -> Result<Vec<String>, NodeConfigError> {
     Ok(endpoints)
 }
 
-/// Assembles the cluster transport security from the parsed `[security]`
-/// options, mirroring client-go's `Security.ToTLSConfig`: TLS engages only
-/// when a CA is set, and the client key pair is loaded only when both the
-/// cert and key are present. A cert or key without a CA, or one without the
-/// other, is a misconfiguration the node rejects at startup rather than
-/// silently ignore.
-fn build_cluster_security(
-    ca: Option<String>,
-    cert: Option<String>,
-    key: Option<String>,
-    verify_cn: Vec<String>,
-) -> Result<ClusterSecurity, NodeConfigError> {
-    if ca.is_none() && (cert.is_some() || key.is_some()) {
-        return Err(invalid(
-            "security.cluster-ssl-ca",
-            "cluster TLS material requires cluster-ssl-ca; without a CA the transport stays plaintext",
-        ));
-    }
-    match (&cert, &key) {
-        (Some(_), None) => {
-            return Err(invalid(
-                "security.cluster-ssl-key",
-                "cluster-ssl-cert requires cluster-ssl-key",
-            ))
-        }
-        (None, Some(_)) => {
-            return Err(invalid(
-                "security.cluster-ssl-cert",
-                "cluster-ssl-key requires cluster-ssl-cert",
-            ))
-        }
-        _ => {}
-    }
-    Ok(ClusterSecurity::new(
-        ca.unwrap_or_default(),
-        cert.unwrap_or_default(),
-        key.unwrap_or_default(),
-        verify_cn,
-    ))
-}
 /// An option whose value the node refuses, and why.
 pub fn invalid(option: &str, reason: &str) -> NodeConfigError {
     NodeConfigError::InvalidValue {

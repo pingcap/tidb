@@ -942,7 +942,8 @@ pub(crate) fn explain_analyze_context(ctx: &crate::StmtContext) -> crate::StmtCo
         crate::statement_cop_stats::RuntimeStatsCollSink::new(
             std::sync::Arc::clone(&coll),
             ctx.cop_response_sink(),
-        ),
+        )
+        .with_resource_group_name(ctx.resource_group_name().into()),
     );
     ctx.clone()
         .with_executor_runtime_stats_source(Some(coll))

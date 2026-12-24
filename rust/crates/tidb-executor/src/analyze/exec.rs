@@ -297,13 +297,7 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         statement.scan_concurrency =
             analyze_scan_concurrency(self.session_vars(), statement.auto_analyze, statement.enable_ddl_analyze_exec_opt);
         statement.store_batch_size = self.session_vars().analyze_store_batch_size();
-        // Go `getBuildStatsConcurrency`: the session or global value.
-        statement.build_stats_concurrency = self
-            .session_vars()
-            .system_value(tidb_vardef::tidb_vars::TIDB_BUILD_STATS_CONCURRENCY)
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(tidb_vardef::defaults::DEF_BUILD_STATS_CONCURRENCY as usize);
+        statement.build_stats_concurrency = build_stats_concurrency(self.session_vars(), statement.auto_analyze);
         statement.analyze_partition_concurrency = self
             .session_vars()
             .system_value(tidb_vardef::tidb_vars::TIDB_ANALYZE_PARTITION_CONCURRENCY)
@@ -396,6 +390,21 @@ fn is_tidb_rpc_reachable_for_test(addr: &str) -> bool {
     addrs.into_iter().any(|addr| {
         std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(50)).is_ok()
     })
+}
+
+/// Go `getBuildStatsConcurrency`, after `ExecStmt.Exec` gave a restricted
+/// ANALYZE `tidb_auto_build_stats_concurrency` as its build concurrency.
+#[must_use]
+pub fn build_stats_concurrency(vars: &tidb_variable::SessionVars, in_restricted_sql: bool) -> usize {
+    let name = if in_restricted_sql {
+        tidb_vardef::tidb_vars::TIDB_AUTO_BUILD_STATS_CONCURRENCY
+    } else {
+        tidb_vardef::tidb_vars::TIDB_BUILD_STATS_CONCURRENCY
+    };
+    vars.system_value(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(tidb_vardef::defaults::DEF_BUILD_STATS_CONCURRENCY as usize)
 }
 
 /// Go `ExecStmt.Exec`: a system session's ANALYZE scans with

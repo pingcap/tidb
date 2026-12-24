@@ -233,11 +233,25 @@ fn do_send_backup(
         },
     );
     let size = req.sub_ranges.len() as i64 + 1;
-    limiter.acquire(size);
     let mut cli = client.clone();
     let request = req.clone();
-    let res = runtime.go_block_on(async move { cli.backup(request).await });
-    limiter.release(size);
+    let mut open = Box::pin(async move { cli.backup(request).await });
+    // Go holds the limiter while `client.Backup` sends the request. Opening
+    // a stream here also waits for the response headers, which a store may
+    // send with its first range only: the request is out after one interval.
+    limiter.acquire(size);
+    let mut sending = Some(size);
+    let res = loop {
+        let opened = runtime.go_block_on(async { tokio::time::timeout(Duration::from_millis(200), &mut open).await });
+        if let Some(size) = sending.take() {
+            limiter.release(size);
+        }
+        match opened {
+            Ok(res) => break res,
+            Err(_) if ctx.err().is_some() => return Err(ctx_error(ctx)),
+            Err(_) => {}
+        }
+    };
     let mut stream =
         match tidb_failpoint::eval("github.com/pingcap/tidb/br/pkg/backup/reset-retryable-error")
             .map(|v| v.string())

@@ -750,8 +750,11 @@ fn observe_store_changes_async() {
     cancel.cancel();
 }
 
-/// A TiKV backup service whose `backup` stream never answers.
-struct SilentBackup;
+/// A TiKV backup service whose `backup` stream never answers: with its
+/// headers sent, or without.
+struct SilentBackup {
+    headers: bool,
+}
 
 type Stream<T> = std::pin::Pin<
     Box<
@@ -770,6 +773,9 @@ impl backuppb::backup_server::Backup for SilentBackup {
         &self,
         _: tonic::Request<BackupRequest>,
     ) -> std::result::Result<tonic::Response<Self::backupStream>, tonic::Status> {
+        if !self.headers {
+            std::future::pending::<()>().await;
+        }
         Ok(tonic::Response::new(Box::pin(
             tonic::codegen::tokio_stream::pending(),
         )))
@@ -802,17 +808,24 @@ impl backuppb::backup_server::Backup for SilentBackup {
 }
 
 /// Go `TestTimeoutRecv`'s first case: a store that never answers is
-/// cancelled with the response timeout.
+/// cancelled with the response timeout. A store sends its headers with the
+/// first answer, so it may not have sent them either.
 #[test]
 fn timeout_recv() {
     let rt = runtime();
+    for headers in [true, false] {
+        backup_of_a_silent_store_times_out(&rt, headers);
+    }
+}
+
+fn backup_of_a_silent_store_times_out(rt: &tokio::runtime::Runtime, headers: bool) {
     let addr = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap();
     rt.spawn(
         tonic::transport::Server::builder()
-            .add_service(backuppb::backup_server::BackupServer::new(SilentBackup))
+            .add_service(backuppb::backup_server::BackupServer::new(SilentBackup { headers }))
             .serve(addr),
     );
     tidb_goruntime::proc::sleep(Duration::from_millis(200));
@@ -820,11 +833,12 @@ fn timeout_recv() {
     *super::store::TIMEOUT_ONE_RESPONSE.lock().unwrap() = Duration::from_millis(800);
     let (tx, _rx) = tidb_goruntime::chan::unbounded();
     let start = std::time::Instant::now();
+    let limiter = ResourceConcurrentLimiter::new(100);
     let err = super::store::start_backup(
         &Context::background(),
-        &rt,
+        rt,
         0,
-        &ResourceConcurrentLimiter::new(100),
+        &limiter,
         BackupRequest::default(),
         lazy_client(&format!("http://{addr}")),
         1,

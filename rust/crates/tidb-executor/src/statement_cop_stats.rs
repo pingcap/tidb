@@ -157,6 +157,8 @@ pub struct RuntimeStatsCollSink {
     /// Go `r.ctx.InRestrictedSQL`, which keeps internal reads out of the
     /// coprocessor-cache telemetry.
     in_restricted_sql: bool,
+    /// Go `r.ctx.ResourceGroupName`.
+    resource_group_name: std::sync::Arc<str>,
 }
 
 impl std::fmt::Debug for RuntimeStatsCollSink {
@@ -177,12 +179,20 @@ impl RuntimeStatsCollSink {
             inner,
             streams: tidb_goruntime::sync::Mutex::default(),
             in_restricted_sql: false,
+            resource_group_name: tidb_sessionctx::default_resource_group_name(),
         }
+    }
+
+    /// The sink of a statement in the resource group `name`.
+    #[must_use]
+    pub fn with_resource_group_name(mut self, name: std::sync::Arc<str>) -> Self {
+        self.resource_group_name = name;
+        self
     }
 
     /// The sink of an internal (`InRestrictedSQL`) statement.
     #[must_use]
-    pub const fn with_in_restricted_sql(mut self, in_restricted_sql: bool) -> Self {
+    pub fn with_in_restricted_sql(mut self, in_restricted_sql: bool) -> Self {
         self.in_restricted_sql = in_restricted_sql;
         self
     }
@@ -245,6 +255,13 @@ impl CopResponseSink for RuntimeStatsCollSink {
             || (sample.callee_address.is_empty() && !sample.request_rpc_stats_present)
         {
             return;
+        }
+        if let Some(scan) = &sample.scan_detail {
+            tikv_client::metrics::observe_read_sli(
+                scan.processed_keys as u64,
+                sample.time_detail.kv_read_wall_time.as_secs_f64(),
+                scan.processed_keys_size as f64,
+            );
         }
         // Go `getOrCreateRuntimeStats` and `mergeCopRuntimeStats`.
         {
@@ -348,6 +365,20 @@ impl CopResponseSink for RuntimeStatsCollSink {
                 store_type,
                 plan_ids,
             );
+            // Report MPP cross AZ network traffic bytes to the resource
+            // control manager.
+            let inter_zone_bytes = self.coll.get_stmt_cop_runtime_stats().tiflash_network_stats.map_or(0, |stats| {
+                stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_inter_zone_traffic_bytes()
+            });
+            if inter_zone_bytes > 0 {
+                crate::table_reader::report_ru_consumption(
+                    &self.resource_group_name,
+                    &tidb_proto::resource_manager::Consumption {
+                        read_cross_az_traffic_bytes: inter_zone_bytes,
+                        ..Default::default()
+                    },
+                );
+            }
             return;
         }
         for (index, (summary, plan_id)) in execution_summaries.iter().zip(plan_ids.iter()).enumerate() {
@@ -466,6 +497,51 @@ mod runtime_stats_coll_sink_tests {
              key_skipped_count: 24, block: {}}}"
         );
         assert!(coll.get_cop_stats(7).is_none());
+    }
+
+    /// Go `updateCopRuntimeStats`: TiFlash's cross-zone traffic is charged to
+    /// the statement's resource group, and each response's read reaches the
+    /// read SLI metrics.
+    #[test]
+    fn cross_zone_traffic_and_read_sli_are_reported() {
+        let reported = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&reported);
+        crate::table_reader::bind_ru_consumption_reporter(Some(Arc::new(move |name: &str, consumption: &_| {
+            let consumption: &tidb_proto::resource_manager::Consumption = consumption;
+            if name == "cross-zone" {
+                seen.lock().unwrap().push(consumption.read_cross_az_traffic_bytes);
+            }
+        })));
+        let coll = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
+        let sink = RuntimeStatsCollSink::new(coll, None).with_resource_group_name("cross-zone".into());
+        let metadata = select_with_runtime_stats(
+            SelectInput { store_type: StoreType::TiFlash, ..SelectInput::default() },
+            vec![5],
+            7,
+        );
+        let from_tiflash = |inter_zone| ExecutorExecutionSummary {
+            executor_id: Some("ExchangeSender_5".into()),
+            tiflash_network_summary: Some(tidb_proto::tipb::TiFlashNetWorkSummary {
+                inner_zone_send_bytes: Some(1),
+                inner_zone_receive_bytes: Some(1),
+                inter_zone_send_bytes: Some(inter_zone),
+                inter_zone_receive_bytes: Some(9),
+            }),
+            ..summary(1, 1)
+        };
+        sink.record_cop_response(1, &metadata, &sample(), Duration::ZERO, &[from_tiflash(0)]);
+        assert!(reported.lock().unwrap().is_empty());
+        sink.record_cop_response(1, &metadata, &sample(), Duration::ZERO, &[from_tiflash(300)]);
+        crate::table_reader::bind_ru_consumption_reporter(None);
+        assert_eq!(*reported.lock().unwrap(), [300]);
+
+        let small_reads =
+            || tikv_client::metrics::global_metrics().histogram("TiKVSmallReadDuration").unwrap().get_sample_count();
+        let before = small_reads();
+        let mut read = sample();
+        read.time_detail.kv_read_wall_time = Duration::from_millis(3);
+        sink.record_cop_response(1, &metadata, &read, Duration::ZERO, &[]);
+        assert!(small_reads() > before);
     }
 
     /// Go's `malformed` arm: a summary slice that does not line up with

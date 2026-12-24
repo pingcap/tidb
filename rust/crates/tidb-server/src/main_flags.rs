@@ -166,8 +166,9 @@ impl MainFlags {
                 match inline.as_deref() {
                     // Go `flagBoolean`: the bare spelling IS true.
                     None => Ok(true),
-                    Some("true") | Some("1") => Ok(true),
-                    Some("false") | Some("0") => Ok(false),
+                    // `strconv.ParseBool`'s spellings.
+                    Some("1" | "t" | "T" | "true" | "TRUE" | "True") => Ok(true),
+                    Some("0" | "f" | "F" | "false" | "FALSE" | "False") => Ok(false),
                     Some(other) => Err(FlagParseError(format!(
                         "invalid boolean value \"{other}\" for -{name}"
                     ))),
@@ -277,6 +278,15 @@ impl MainFlags {
     }
 }
 
+/// Go `stringToList`: the names in `[a,b]`, `a b`, `"a","b"` and the like.
+fn string_to_list(repair_string: &str) -> Vec<String> {
+    let names = repair_string
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(repair_string);
+    names.split([',', ' ', '"']).filter(|name| !name.is_empty()).map(str::to_owned).collect()
+}
+
 /// Go `overrideConfig`: every written flag lands on the config; every unwritten
 /// one is invisible. Order and precedence follow the source line for line.
 pub fn override_config(cfg: &mut Config, flags: &MainFlags) -> Result<(), String> {
@@ -334,13 +344,7 @@ pub fn override_config(cfg: &mut Config, flags: &MainFlags) -> Result<(), String
     }
     if let Some(list) = &flags.repair_list {
         if cfg.repair_mode {
-            cfg.repair_table_list = list
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .split(',')
-                .map(|item| item.trim().to_owned())
-                .filter(|item| !item.is_empty())
-                .collect();
+            cfg.repair_table_list = string_to_list(list);
         }
     }
     if let Some(dir) = &flags.temp_dir {
@@ -650,5 +654,22 @@ mod tests {
             MainFlags::parse(&["--auth-file".to_owned(), "/tmp/u.tsv".to_owned()]).unwrap_err(),
             FlagParseError("flag provided but not defined: -auth-file".to_owned())
         );
+    }
+
+    /// Go `fset.Bool` reads its value with `strconv.ParseBool`, and
+    /// `stringToList` splits the repair list.
+    #[test]
+    fn boolean_flags_and_the_repair_list_are_read_as_go_reads_them() {
+        for (spelling, value) in
+            [("1", true), ("t", true), ("T", true), ("TRUE", true), ("True", true), ("0", false), ("f", false), ("F", false), ("FALSE", false), ("False", false)]
+        {
+            assert_eq!(MainFlags::parse(&[format!("-run-ddl={spelling}")]).unwrap().run_ddl, Some(value), "{spelling}");
+        }
+        assert!(MainFlags::parse(&["-run-ddl=yes".to_owned()]).is_err());
+        for list in [r#"["test.t1","test.t2"]"#, "test.t1 test.t2", "test.t1,,test.t2", r#""test.t1", "test.t2""#] {
+            assert_eq!(string_to_list(list), ["test.t1", "test.t2"], "{list}");
+        }
+        assert_eq!(string_to_list("[test.t1"), ["[test.t1"]);
+        assert!(string_to_list("").is_empty() && string_to_list("[]").is_empty() && string_to_list("[").len() == 1);
     }
 }

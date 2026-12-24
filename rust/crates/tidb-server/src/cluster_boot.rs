@@ -302,11 +302,12 @@ pub(crate) fn run_cluster_session_node_with_spill(
             drop(worker);
         }
         // Go `closeDomainAndStorage`'s `dom.Close()`: the DDL stops and its
-        // owner lease is revoked now, whoever still holds the domain.
+        // owner lease is revoked now, whoever still holds the domain, and
+        // the statistics are flushed while timestamp and identity leases
+        // still protect those storage transactions.
         stack.factory.close();
-        // The status callback retains the factory. Its final drop joins
-        // internal workers and flushes statistics while timestamp and
-        // identity leases still protect those storage transactions.
+        // The status callback retains the factory, whose final drop joins
+        // the remaining internal workers.
         drop(_status_server);
         stack.stop_resource_groups();
         for lease in stack.leases.drain(..) {

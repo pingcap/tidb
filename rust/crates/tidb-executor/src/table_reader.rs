@@ -77,6 +77,30 @@ pub fn bind_resource_group_runtime_state(state: Option<ResourceGroupRuntimeState
         .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
 }
 
+/// Go `RUConsumptionReporter.ReportConsumption(resourceGroupName, consumption)`.
+pub type RuConsumptionReporter =
+    std::sync::Arc<dyn Fn(&str, &tidb_proto::resource_manager::Consumption) + Send + Sync>;
+
+static RU_CONSUMPTION_REPORTER: tidb_goruntime::sync::RwLock<Option<RuConsumptionReporter>> =
+    tidb_goruntime::sync::RwLock::new(None);
+
+/// Installs (or, with `None`, removes) the running domain's resource-group
+/// controller as Go `DistSQLContext.RUConsumptionReporter`.
+pub fn bind_ru_consumption_reporter(reporter: Option<RuConsumptionReporter>) {
+    *RU_CONSUMPTION_REPORTER.write().unwrap_or_else(std::sync::PoisonError::into_inner) = reporter;
+}
+
+/// Charges `consumption` to the resource group, when a controller runs.
+pub(crate) fn report_ru_consumption(
+    resource_group_name: &str,
+    consumption: &tidb_proto::resource_manager::Consumption,
+) {
+    let reporter = RU_CONSUMPTION_REPORTER.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    if let Some(reporter) = reporter {
+        reporter(resource_group_name, consumption);
+    }
+}
+
 /// Go `resourceGroupAllowsPagingSizeBytes(dom, resourceGroupName)`: the
 /// domain controller's runtime state when it has the group, otherwise the
 /// latest infoschema group's `GetBurstLimitAdjusted() >= 0`.

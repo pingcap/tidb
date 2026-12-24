@@ -19,6 +19,7 @@ jemalloc = ["tidb-allocator-stats/jemalloc"]
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
 arc-swap = "1.9.2"
+chrono.workspace = true
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-errno = { path = "../tidb-errno" }
 tidb-terror = { path = "../tidb-terror" }

@@ -145,7 +145,8 @@ pub trait PlanReplayerExec: PlanReplayerSession {
                 } else {
                     self.register_capture_task(sql_digest, plan_digest)?;
                 }
-                Ok(Some(StmtOutput::Rows { columns: item_value_columns(), rows: Vec::new() }))
+                // Go builds this executor without a schema.
+                Ok(Some(StmtOutput::Done(true)))
             }
             // Go `PlanReplayerLoadExec.Next`: the load waits on the session
             // (Go's `PlanReplayerLoadVarKey`) for the client's file.

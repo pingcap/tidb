@@ -1692,6 +1692,42 @@ where
     enable_tiflash_poll: AtomicBool,
 }
 
+/// Go `ddl.EnableDDL` and `ddl.DisableDDL` over the DDL's owner manager; a
+/// DDL that is gone switches nothing.
+fn ddl_switch(
+    owner: &Arc<dyn tidb_owner::Manager>,
+    server_info: Arc<tidb_domain_serverinfo::serverinfo_syncer::Syncer>,
+) -> tidb_variable::domain_slots::OwnerSwitch {
+    let owner = Arc::downgrade(owner);
+    Arc::new(move |enable| {
+        let Some(owner) = owner.upgrade() else {
+            return Ok(());
+        };
+        if enable {
+            return owner.campaign_owner(&[]).map_err(tidb_terror::MysqlError::unknown);
+        }
+        if owner.is_owner() {
+            // If there is only one node, we should NOT disable ddl.
+            let servers = server_info.get_all_server_info().map_err(|error| {
+                tidb_ddl_logutil::ddl_logger()
+                    .error("error when GetAllServerInfo", &[tidb_logutil::zap_error(&error)]);
+                tidb_terror::MysqlError::unknown(error)
+            })?;
+            if servers.len() <= 1 {
+                return Err(tidb_terror::MysqlError::from_terror(
+                    &tidb_dbterror::ERR_DDL_SETTING.gen_with_stack_by_args(&[
+                        "disabling".into(),
+                        "can not disable ddl owner when it is the only one tidb instance".into(),
+                    ]),
+                ));
+            }
+        }
+        // disable campaign by interrupting campaignLoop
+        owner.campaign_cancel();
+        Ok(())
+    })
+}
+
 /// Go `ddl.Start`'s owner half.
 fn start_owner(
     owner: &dyn tidb_owner::Manager,
@@ -1927,6 +1963,7 @@ where
                 }}),
             }
         ));
+        tidb_variable::domain_slots::set_ddl_switch(ddl_switch(&owner, server_info));
         let clean_dead_table_lock_loop = match notifier.as_ref() {
             Some(etcd) if tidb_config::config_tree::config::table_lock_enabled() => {
                 let cleaner = dead_table_lock_cleaner(&scheduler, submitter.clone(), Arc::clone(&catalog));

@@ -1976,19 +1976,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         > = runtime_stats_coll.clone().map(|coll| {
             coll as Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>
         });
-        // Go `selectResult.updateCopRuntimeStats` feeds the statement's
-        // `RuntimeStatsColl` with every response it reads.
-        let cop_response_sink: Option<Arc<dyn crate::CopResponseSink>> =
-            match &runtime_stats_coll {
-                Some(coll) => Some(Arc::new(
-                    crate::statement_cop_stats::RuntimeStatsCollSink::new(
-                        Arc::clone(coll),
-                        self.statement_cop_response_sink(),
-                    )
-                    .with_in_restricted_sql(self.session_vars().restricted_sql),
-                )),
-                None => self.statement_cop_response_sink(),
-            };
         self.statement_result_authority_ref()
             .replace(Some(result_authority));
         let privilege_checks = self.statement_privilege_checks();
@@ -2030,6 +2017,20 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         {
             Arc::make_mut(&mut scope).parser_charset_info = Some(Arc::clone(info));
         }
+        // Go `selectResult.updateCopRuntimeStats` feeds the statement's
+        // `RuntimeStatsColl` with every response it reads.
+        let cop_response_sink: Option<Arc<dyn crate::CopResponseSink>> =
+            match &runtime_stats_coll {
+                Some(coll) => Some(Arc::new(
+                    crate::statement_cop_stats::RuntimeStatsCollSink::new(
+                        Arc::clone(coll),
+                        self.statement_cop_response_sink(),
+                    )
+                    .with_in_restricted_sql(self.session_vars().restricted_sql)
+                    .with_resource_group_name(Arc::clone(&scope.resource_group_name)),
+                )),
+                None => self.statement_cop_response_sink(),
+            };
         let session_state = crate::StmtContextSessionState {
             shared: Arc::clone(self.stmt_ctx_shared()),
             mpp_query_info: Arc::clone(self.mpp_query_info_ref()),

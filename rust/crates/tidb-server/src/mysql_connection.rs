@@ -47,7 +47,7 @@ use crate::connection_resultset::{
 };
 use crate::connection_writers::{
     access_denied_message, account_locked_message, prepared_parameter_column,
-    prepared_statement_id, write_affected_rows_ok, write_affected_rows_ok_with_info,
+    write_affected_rows_ok_with_info, write_malformed_packet,
     write_eof_or_ok, write_error, write_ok, write_packet_to, write_payload, write_query_error,
     write_query_error_at, write_unknown_statement, ConnectionPacketOutput, TcpResultSetSink,
     WireFraming,
@@ -232,7 +232,7 @@ const ER_USER_ACCESS_DENIED_BLOCKED_BY_PASSWORD_LOCK: u16 = 3955;
 /// Go's `mysql.ErrMustChangePasswordLogin`: the login errno an account with
 /// an EXPIRED password gets when the server refuses expired logins.
 const ER_MUST_CHANGE_PASSWORD_LOGIN: u16 = 1862;
-const ER_UNKNOWN_ERROR: u16 = 1105;
+pub(crate) const ER_UNKNOWN_ERROR: u16 = 1105;
 const ER_WRONG_ARGUMENTS: u16 = 1210;
 pub(crate) const ER_UNKNOWN_STMT_HANDLER: u16 = 1243;
 pub(crate) const RESULT_BATCH_SIZE: usize = 128;
@@ -1353,7 +1353,8 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     // `@@global.default_authentication_plugin` (`cc.authPlugin`).
     let server_plugin = users.default_authentication_plugin();
     let handshake = InitialHandshake {
-        connection_id: u32::try_from(connection_id).unwrap_or(u32::MAX),
+        // Go `dump.Uint32(data, uint32(cc.connectionID))`.
+        connection_id: connection_id as u32,
         salt: salt.to_vec(),
         capability: server_capabilities,
         collation: DEFAULT_COLLATION_ID,
@@ -1756,8 +1757,15 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     // the account it runs as, which COM_CHANGE_USER replaces and a reset
     // matches again.
     let current_user = std::cell::RefCell::new((response_user.clone(), session_context.identity.clone()));
-    let reset_session = |engine: &mut F::Session| -> Result<(), SqlQueryError> {
-        let database = engine.current_database().to_owned();
+    let connection_attributes: std::collections::BTreeMap<String, String> = response
+        .attrs
+        .iter()
+        .map(|(key, value)| (key.to_string_lossy().into_owned(), value.to_string_lossy().into_owned()))
+        .collect();
+    let reset_session = |engine: &mut F::Session,
+                         prepared: &mut PreparedStatementRegistry,
+                         db: &str|
+     -> Result<(), SqlQueryError> {
         let mut context = session_context.clone();
         {
             // Go closes the session first and goes on, once refused, with one
@@ -1770,15 +1778,20 @@ fn serve_connection_inner<F: QuerySessionFactory>(
             context.identity = identity.clone();
         }
         engine.close_for_reset();
+        *prepared = PreparedStatementRegistry::default();
         let mut replacement = factory.open_session(context)?;
         replacement.set_collation(handshake_collation)?;
         replacement.auth_without_verification();
-        if !database.is_empty() {
-            replacement.select_database(&database)?;
-        }
+        replacement.set_connection_attributes(connection_attributes.clone());
         replacement.attach_client_conn_writer();
+        // The new session is the connection's before its database is
+        // selected: when that is gone, the client still gets a clean one.
         *engine = replacement;
-        Ok(())
+        if db.is_empty() {
+            Ok(())
+        } else {
+            engine.select_database(db)
+        }
     };
 
     // Go `handleChangeUser`: the new account authenticates over the command
@@ -1789,7 +1802,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
                        output: &mut PacketIoWriter<ClientErrorRecordingOutput<ClientStream>>,
                        data: &[u8],
                        events: &mut ConnectionExtensions|
-     -> Result<Option<String>, MysqlConnectionError> {
+     -> Result<Option<(String, String)>, MysqlConnectionError> {
         use tidb_server_internal_util::parse_null_term_string;
         let mut sequence = 1_u8;
         let malformed = |output: &mut PacketIoWriter<ClientErrorRecordingOutput<ClientStream>>| {
@@ -1874,18 +1887,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         // collation and attributes, then the requested database.
         let replacement = factory.open_session(context).and_then(|mut replacement| {
             let setup = replacement.set_collation(handshake_collation).and_then(|()| {
-                replacement.set_connection_attributes(
-                    response
-                        .attrs
-                        .iter()
-                        .map(|(key, value)| {
-                            (
-                                key.to_string_lossy().into_owned(),
-                                value.to_string_lossy().into_owned(),
-                            )
-                        })
-                        .collect(),
-                );
+                replacement.set_connection_attributes(connection_attributes.clone());
                 replacement.set_extensions(events.extensions.clone(), info.clone());
                 replacement.attach_client_conn_writer();
                 if new_db_name.is_empty() {
@@ -1919,7 +1921,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         }
         events.emit(tidb_extension::ConnEventTp::Reset);
         write_ok(output, sequence, &*engine, protocol_41)?;
-        Ok(Some(new_user))
+        Ok(Some((new_user, new_db_name)))
     };
 
     // Authentication is always ordinary MySQL packet I/O. Only after its OK
@@ -1967,6 +1969,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
             addr: peer_addr.remote_addr(),
             collation: handshake_collation,
             user: response_user.clone(),
+            db: response_db_name.clone(),
         },
     })
 }
@@ -2037,19 +2040,23 @@ struct CommandConnection<S: QuerySession> {
 }
 
 /// Go `handleChangeUser` over the connection's command codec: the new
-/// user's name on success (its error packet or OK already written).
+/// user and database on success (its error packet or OK already written).
 type ChangeUser<'a, S> = dyn Fn(
         &mut S,
         &mut PacketIo,
         &mut PacketIoWriter<ClientErrorRecordingOutput<ClientStream>>,
         &[u8],
         &mut ConnectionExtensions,
-    ) -> Result<Option<String>, MysqlConnectionError>
+    ) -> Result<Option<(String, String)>, MysqlConnectionError>
     + 'a;
+
+/// Go `handleResetConnection`: a new session for the same user, on the
+/// database in the last argument (Go's `cc.dbname`).
+type ResetSession<'a, S> = dyn Fn(&mut S, &mut PreparedStatementRegistry, &str) -> Result<(), SqlQueryError> + 'a;
 
 struct CommandContext<'a, S: QuerySession> {
     events: &'a mut ConnectionExtensions,
-    reset_session: &'a dyn Fn(&mut S) -> Result<(), SqlQueryError>,
+    reset_session: &'a ResetSession<'a, S>,
     change_user: &'a ChangeUser<'a, S>,
     connection_id: u64,
     commands: &'a mut ConnectionCommandCounts,
@@ -2068,6 +2075,9 @@ struct ConnInfo {
     collation: u8,
     /// The handshake's user (`cc.user`).
     user: String,
+    /// The database that the handshake, COM_INIT_DB or COM_CHANGE_USER chose
+    /// (`cc.dbname`), which a reset restores; a `USE` statement leaves it.
+    db: String,
 }
 
 /// Go `clientConn.dispatch`'s profiler labels: TopSQL's connection and
@@ -2750,7 +2760,7 @@ struct CommandDispatchState<'a, 'b, S: QuerySession> {
     protocol_41: bool,
     conn_info: &'a mut ConnInfo,
     events: &'a mut ConnectionExtensions,
-    reset_session: &'b dyn Fn(&mut S) -> Result<(), SqlQueryError>,
+    reset_session: &'b ResetSession<'b, S>,
     change_user: &'b ChangeUser<'b, S>,
     connection_alive: &'a ConnectionAliveFn,
     queries: &'a mut u64,
@@ -3191,20 +3201,12 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
 
                     let execute_started = tidb_goruntime::time::Instant::now();
                     commands.stmt_execute_commands += 1;
-                    let statement_id = match prepared_statement_id(&bytes) {
-                        Ok(statement_id) => statement_id,
-                        Err(message) => {
-                            write_error(
-                                output,
-                                1,
-                                ER_UNKNOWN_ERROR,
-                                *b"HY000",
-                                message,
-                                protocol_41,
-                            )?;
-                            return Ok(None);
-                        }
-                    };
+                    // Go: the statement ID, the cursor flag and the iteration count.
+                    if bytes.len() < 9 {
+                        write_malformed_packet(output, protocol_41)?;
+                        return Ok(None);
+                    }
+                    let statement_id = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
                     let Some(statement) = prepared.statements.get_mut(&statement_id) else {
                         write_unknown_statement(output, statement_id, "stmt_execute", protocol_41)?;
                         return Ok(None);
@@ -3845,14 +3847,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                 )?,
                             }
                         }
-                        Err(error) => write_error(
-                            output,
-                            1,
-                            ER_WRONG_ARGUMENTS,
-                            *b"HY000",
-                            error.to_string(),
-                            protocol_41,
-                        )?,
+                        Err(_) => write_malformed_packet(output, protocol_41)?,
                     }
                 }
                 Command::StmtClose(bytes) => {
@@ -3869,17 +3864,9 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                         Ok(statement_id) => match prepared.reset(statement_id, engine) {
                             Ok(cursor) => {
                                 drop(cursor);
-                                // COM_STMT_RESET runs no statement, so like Go's
-                                // `writeOK` here it reports the buffer as it stands.
-                                write_affected_rows_ok(
-                                    output,
-                                    1,
-                                    0,
-                                    0,
-                                    engine.wire_status(),
-                                    engine.warning_count(),
-                                    protocol_41,
-                                )?;
+                                // COM_STMT_RESET runs no statement: Go's
+                                // `writeOK` repeats the last one's answer.
+                                write_ok(output, 1, &*engine, protocol_41)?;
                             }
                             Err(()) => write_unknown_statement(
                                 output,
@@ -3888,16 +3875,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                                 protocol_41,
                             )?,
                         },
-                        Err(error) => {
-                            write_error(
-                                output,
-                                1,
-                                ER_WRONG_ARGUMENTS,
-                                *b"HY000",
-                                error.to_string(),
-                                protocol_41,
-                            )?;
-                        }
+                        Err(_) => write_malformed_packet(output, protocol_41)?,
                     }
                 }
                 Command::StmtFetch(bytes) => {
@@ -3988,6 +3966,9 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                 Command::InitDb(name) => {
                     let name = String::from_utf8_lossy(&name).into_owned();
                     let result = engine.select_database(&name);
+                    if result.is_ok() {
+                        conn_info.db.clone_from(&name);
+                    }
                     let sql = format!("use `{}`", name.replace('`', "``"));
                     let node = Stmt::Session(tidb_ast::NodeBox::new(tidb_ast::SessionStmt::Use(
                         name.clone(),
@@ -4045,11 +4026,10 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                 }
                 // Go answers COM_SHUTDOWN with handleQuery("SHUTDOWN"), which
                 // needs the full server this node does not implement yet.
-                Command::ResetConnection => match reset_session(engine) {
+                Command::ResetConnection => match reset_session(engine, prepared, &conn_info.db) {
                     Ok(()) => {
-                        *prepared = PreparedStatementRegistry::default();
                         let mut info = events.info.connection_info.clone();
-                        info.db = engine.current_database().to_owned();
+                        info.db.clone_from(&conn_info.db);
                         engine.set_extensions(events.extensions.clone(), info);
                         if let Some(info) = engine.extension_connection_event_info() {
                             events.info = info;
@@ -4065,9 +4045,10 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
                     Err(error) => write_query_error(output, &error, protocol_41)?,
                 },
                 Command::ChangeUser(data) => {
-                    if let Some(user) = change_user(engine, reader, output, &data, events)? {
+                    if let Some((user, db)) = change_user(engine, reader, output, &data, events)? {
                         *prepared = PreparedStatementRegistry::default();
                         conn_info.user = user;
+                        conn_info.db = db;
                     }
                 }
                 Command::FieldList(_) | Command::Shutdown => write_error(
@@ -4331,6 +4312,7 @@ mod dispatch_failure_log_tests {
             addr: "127.0.0.1:50000".to_owned(),
             collation: 45,
             user: "root".to_owned(),
+            db: String::new(),
         }
     }
 
@@ -4958,6 +4940,9 @@ fn authenticate<R: AuthPacketReader, O: ConnectionPacketOutput + ?Sized>(
         | tidb_mysql::consts::AuthLDAPSASL
         | tidb_mysql::consts::AuthLDAPSimple => {}
         other if facts.extensions.get_auth_plugin(other).is_some() => {}
+        // Only `readOptionalSSLRequestAndHandshakeResponse` refuses the rest;
+        // `handleChangeUser` goes on, as for a client without plugins.
+        _ if !handshake => {}
         _ => return Err(AuthRefusal::login(ER_UNKNOWN_ERROR, *b"HY000", "Unknown auth plugin")),
     }
     // Go `openSessionAndDoAuth`: `openSession`'s `checkConnectionCount` (a

@@ -86,15 +86,21 @@ impl Changefeed {
 
 #[derive(Deserialize)]
 struct ChangefeedInfoView {
+    #[serde(default, deserialize_with = "null_as_default")]
     state: String,
-    #[serde(rename = "start-ts", default)]
+    #[serde(rename = "start-ts", default, deserialize_with = "null_as_default")]
     start: u64,
 }
 
 #[derive(Deserialize)]
 struct ChangefeedStatusView {
-    #[serde(rename = "checkpoint-ts", default)]
+    #[serde(rename = "checkpoint-ts", default, deserialize_with = "null_as_default")]
     checkpoint: u64,
+}
+
+/// Go's `encoding/json` leaves a field that is null at its zero value.
+fn null_as_default<'de, D: serde::Deserializer<'de>, T: Deserialize<'de> + Default>(deserializer: D) -> Result<T, D::Error> {
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 /// TiCDC changefeeds grouped by `cluster/namespace`.
@@ -342,6 +348,24 @@ mod tests {
     fn sorted(mut values: Vec<String>) -> Vec<String> {
         values.sort();
         values
+    }
+
+    /// Go's JSON reads a missing or null field as its zero value: a changefeed
+    /// without a state is noise, and one without timestamps starts at 0.
+    #[test]
+    fn a_changefeed_without_a_state_is_ignored() {
+        let etcd = FakeEtcd::default();
+        for (name, info) in
+            [("none", r#"{"start-ts":1}"#), ("null", r#"{"state":null}"#), ("null-ts", r#"{"state":"normal","start-ts":null}"#)]
+        {
+            etcd.put_value(&format!("/tidb/cdc/default/default/changefeed/info/{name}"), info);
+            etcd.put_value(&format!("/tidb/cdc/default/default/changefeed/status/{name}"), r#"{"checkpoint-ts":null}"#);
+        }
+        assert_eq!(get_running_changefeeds(&etcd).unwrap().changefeed_names(), ["default/default/null-ts"]);
+        assert_eq!(
+            get_incompatible_changefeeds_with_safe_ts(&etcd, 42).unwrap().changefeed_names(),
+            ["default/default/null-ts"]
+        );
     }
 
     #[test]

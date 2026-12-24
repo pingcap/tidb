@@ -146,13 +146,16 @@ fn admin_plan_has_result_schema(admin: &tidb_ast::AdminStmt) -> bool {
         | AdminStmt::CreateProcedure(_)
         | AdminStmt::DropProcedure(_)
         | AdminStmt::CompactTable(_) => false,
-        // `buildShow`, `buildExplain`, `buildExplainFor`, `buildTrace`,
-        // `buildPlanReplayer` and `buildSplitRegion` all set a schema.
+        // `buildPlanReplayer`'s executor: only a dump has the schema.
+        AdminStmt::PlanReplayer(replayer) => {
+            matches!(replayer.as_ref(), tidb_ast::PlanReplayerStmt::Dump { .. })
+        }
+        // `buildShow`, `buildExplain`, `buildExplainFor`, `buildTrace` and
+        // `buildSplitRegion` all set a schema.
         AdminStmt::Show(_)
         | AdminStmt::Trace(_)
         | AdminStmt::ExplainFor(_)
         | AdminStmt::Explain(_)
-        | AdminStmt::PlanReplayer(_)
         | AdminStmt::SplitRegion(_) => true,
         // `buildCreateBindPlan`/`buildDropBindPlan`/
         // `buildSetBindingStatusPlan` -> `SQLBindPlan`; `buildAnalyze`,

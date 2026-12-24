@@ -25,6 +25,7 @@ pub mod runaway_owner;
 pub mod ttl_owner;
 pub mod mv_service;
 mod telemetry;
+mod tiflash_compute_watch;
 mod masking_policy;
 pub mod schema_lease;
 pub mod sqlsvr;
@@ -852,6 +853,7 @@ pub struct Domain {
     mv_service: std::sync::OnceLock<mv_service::MvServiceState>,
     /// Go `Domain.LoadSigningCertLoop`'s reload thread.
     signing_cert_loop: std::sync::OnceLock<SigningCertLoop>,
+    tiflash_compute_watch: std::sync::OnceLock<tiflash_compute_watch::TiFlashComputeWatch>,
     /// Go `Domain.expensiveQueryHandle`, built over the domain's exit
     /// (`expensivequery.NewExpensiveQueryHandle(do.exit)`).
     expensive_query_handle: Arc<tidb_expensivequery::Handle>,
@@ -1227,6 +1229,7 @@ impl Domain {
             ttl_job_manager: std::sync::OnceLock::new(),
             mv_service: std::sync::OnceLock::new(),
             signing_cert_loop: std::sync::OnceLock::new(),
+            tiflash_compute_watch: std::sync::OnceLock::new(),
             expensive_query_handle: Arc::new(tidb_expensivequery::Handle::new(
                 expensive_query_exited,
             )),
@@ -1333,6 +1336,23 @@ impl Domain {
         if let Some(worker) = telemetry::TelemetryWorker::start(self) {
             let _ = self.telemetry_worker.set(worker);
         }
+    }
+
+    /// Go `Domain.WatchTiFlashComputeNodeChange`: `invalidate` drops the
+    /// store's cached TiFlash compute nodes (Go
+    /// `RegionCache.InvalidateTiFlashComputeStores`).
+    ///
+    /// # Errors
+    ///
+    /// The loop's goroutine cannot start.
+    pub fn watch_tiflash_compute_node_change(
+        &self,
+        etcd: Option<&tidb_pd_client::EtcdClient>,
+        invalidate: Arc<dyn Fn() + Send + Sync>,
+    ) -> std::io::Result<()> {
+        let watch = tiflash_compute_watch::TiFlashComputeWatch::start(etcd, invalidate)?;
+        let _ = self.tiflash_compute_watch.set(watch);
+        Ok(())
     }
 
     /// Go `Domain.LoadSigningCertLoop`: binds the session-token signing
@@ -2150,12 +2170,47 @@ impl Domain {
         self
     }
 
-    /// Starts Go Domain's statistics-owner campaign after the factory has
-    /// reached its stable process lifetime.
+    /// Go `UpdateTableStatsLoop`'s owner half, once the factory has reached
+    /// its stable process lifetime: `tidb_enable_stats_owner` rules this
+    /// domain's owner, which campaigns now if the variable is on.
+    pub fn start_stats_owner(self: &Arc<Self>, stats_lease: crate::node_config::StatsLease) -> Result<(), String> {
+        self.listen_to_stats_owner(stats_lease)?;
+        let domain = Arc::downgrade(self);
+        // Go `enableStatsOwner` / `disableStatsOwner`.
+        tidb_variable::domain_slots::set_stats_owner_switch(Arc::new(move |enable| {
+            let Some(domain) = domain.upgrade() else {
+                return Ok(());
+            };
+            let Some(owner) = &domain.stats_owner else {
+                return Ok(());
+            };
+            if !enable {
+                // disable campaign by interrupting campaignLoop
+                owner.campaign_cancel();
+            } else if !owner.is_owner() {
+                owner.campaign_owner(&[]).map_err(tidb_terror::MysqlError::unknown)?;
+            }
+            Ok(())
+        }));
+        if tidb_config::config_tree::config::get_global_config().instance.tidb_enable_stats_owner.load() {
+            self.campaign_stats_owner(stats_lease)?;
+        }
+        Ok(())
+    }
+
+    /// Campaigns the statistics owner.
     pub fn campaign_stats_owner(
         self: &Arc<Self>,
         stats_lease: crate::node_config::StatsLease,
     ) -> Result<(), String> {
+        self.listen_to_stats_owner(stats_lease)?.campaign_owner(&[])
+    }
+
+    /// Go `do.statsOwner.SetListener(owner.NewListenersWrapper(do.ddlNotifier))`.
+    fn listen_to_stats_owner(
+        self: &Arc<Self>,
+        stats_lease: crate::node_config::StatsLease,
+    ) -> Result<&Arc<dyn tidb_owner::Manager>, String> {
         let owner = self
             .stats_owner
             .as_ref()
@@ -2171,7 +2226,7 @@ impl Domain {
         owner.set_listener(Arc::new(tidb_owner::ListenersWrapper::new(vec![
             notifier as Arc<dyn tidb_owner::Listener>,
         ])));
-        owner.campaign_owner(&[])
+        Ok(owner)
     }
 
     /// The boot catalog's tables this node cannot serve, with their reasons.
@@ -2206,10 +2261,11 @@ impl Domain {
 pub struct StatsUsageWorkers {
     /// Stops the workers.
     pub stop: Arc<UsageWorkerStop>,
-    /// The worker threads, joined on drop.
-    pub threads: Vec<tidb_goruntime::proc::JoinHandle<()>>,
-    /// Whether dropping flushes the pending usage first.
-    pub flush_on_drop: bool,
+    /// The worker threads, joined by [`Self::stop`].
+    pub threads: Mutex<Vec<tidb_goruntime::proc::JoinHandle<()>>>,
+    /// Whether the delta dump runs (a positive lease), which flushes the
+    /// pending deltas as it ends.
+    pub flush_on_exit: bool,
 }
 
 /// Go `Domain.analyzeJobsCleanupWorker`.
@@ -2424,9 +2480,9 @@ impl StatsUsageWorkers {
             Duration::from_secs(30 * 60),
             Domain::gc_index_usage,
         )];
-        let mut flush_on_drop = false;
+        let mut flush_on_exit = false;
         if let crate::node_config::StatsLease::Positive(lease) = lease {
-            flush_on_drop = true;
+            flush_on_exit = true;
             let jitter = || {
                 Duration::from_nanos(tidb_fastrand::uint64_n(
                     Duration::from_secs(60).as_nanos() as u64,
@@ -2454,30 +2510,37 @@ impl StatsUsageWorkers {
         }
         Self {
             stop,
-            threads,
-            flush_on_drop,
+            threads: Mutex::new(threads),
+            flush_on_exit,
         }
     }
 
-    /// Stops and joins every usage worker before Go's shutdown delta flush.
-    pub fn stop_before_shutdown_flush(self) -> bool {
-        let flush = self.flush_on_drop;
-        drop(self);
-        flush
-    }
-}
-
-impl Drop for StatsUsageWorkers {
-    fn drop(&mut self) {
+    /// Stops and joins every usage worker; true when Go's delta worker then
+    /// flushes. A later call has nothing left to stop or flush.
+    pub fn stop(&self) -> bool {
         *self
             .stop
             .stopped
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         self.stop.wake.notify_all();
-        for thread in self.threads.drain(..) {
+        let threads = std::mem::take(
+            &mut *self
+                .threads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let running = !threads.is_empty();
+        for thread in threads {
             let _ = thread.join();
         }
+        running && self.flush_on_exit
+    }
+}
+
+impl Drop for StatsUsageWorkers {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -2487,8 +2550,8 @@ impl Domain {
     /// owns DDL at once), then `close(do.exit)` stops the expensive-query
     /// handle, the statistics owner and auto-analyze stop and
     /// `variable.UnregisterStatistics` runs. Idempotent. `Drop` closes a
-    /// domain no one closed, then releases what only the last owner can:
-    /// the cross-keyspace runtimes and the stats-usage workers' final flush.
+    /// domain no one closed, then releases what only the last owner can: the
+    /// cross-keyspace runtimes.
     pub fn close(&self) {
         if self.closed.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
@@ -2500,6 +2563,9 @@ impl Domain {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take(),
         );
+        if self.stats_usage_workers.get().is_some_and(StatsUsageWorkers::stop) {
+            self.delta_update_ticker_worker_exit_preprocessing();
+        }
         for statistics in self
             .statistics
             .lock()
@@ -2533,23 +2599,43 @@ impl Domain {
     }
 }
 
+impl Domain {
+    /// Go `deltaUpdateTickerWorkerExitPreprocessing`: the pending row-count
+    /// deltas reach `mysql.stats_meta` while the system sessions still run,
+    /// or are given up after ten seconds.
+    fn delta_update_ticker_worker_exit_preprocessing(&self) {
+        // The sessions that write them need the domain, which its last
+        // owner's drop no longer has.
+        let Some(domain) = self.binding_session_factory.upgrade() else {
+            return;
+        };
+        let (done, finished) = std::sync::mpsc::channel();
+        let logger = tidb_logutil::bg_logger();
+        let flush = tidb_worker_stack::sql_worker_thread("stats-delta-flush".to_owned()).spawn(move || {
+            tidb_logutil::bg_logger().info("deltaUpdateTicker is going to exit, start to flush stats", &[]);
+            // Go `Handle.FlushStats`.
+            if let Err(error) = domain.dump_stats_delta_to_kv(true, &[]) {
+                tidb_stats_handle_logutil::stats_logger()
+                    .warn("dump stats delta fail", &[tidb_logutil::zap_error(error)]);
+            }
+            drop(domain);
+            let _ = done.send(());
+        });
+        if let Err(error) = flush {
+            logger.warn("dump stats delta fail", &[tidb_logutil::zap_error(error)]);
+            return;
+        }
+        match finished.recv_timeout(Duration::from_secs(10)) {
+            Ok(()) => logger.info("deltaUpdateTicker exit preprocessing finished", &[]),
+            Err(_) => logger.warn("deltaUpdateTicker exit preprocessing timeout, force exiting", &[]),
+        }
+    }
+}
+
 impl Drop for Domain {
     fn drop(&mut self) {
         self.close();
         drop(self.cross_ks_runtimes.take());
-        let flush_stats = self
-            .stats_usage_workers
-            .take()
-            .is_some_and(StatsUsageWorkers::stop_before_shutdown_flush);
-        if flush_stats {
-            if let Err(error) = self.dump_stats_delta_to_kv(true, &[]) {
-                // Go `Handle.FlushStats`.
-                tidb_stats_handle_logutil::stats_logger().warn(
-                    "dump stats delta fail",
-                    &[tidb_logutil::zap_error(error)],
-                );
-            }
-        }
     }
 }
 

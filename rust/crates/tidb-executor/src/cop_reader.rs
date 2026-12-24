@@ -135,6 +135,11 @@ pub(crate) struct TableRead<D = tidb_proto::tipb::DagRequest> {
     pub intermediate_output_types: Vec<Vec<FieldType>>,
     /// Go `SetTiDBServerID`: the one TiDB a `kv.TiDB` read goes to.
     pub tidb_server_id: Option<u64>,
+    /// Go `SetConcurrency` ahead of `SetDAGRequest`: the read's own
+    /// concurrency in place of the statement's.
+    pub concurrency: Option<u64>,
+    /// Go `SetCoprRequestLimiter`.
+    pub copr_request_limiter: Option<Arc<tidb_kv::CoprRequestLimiter>>,
 }
 
 impl<D> TableRead<D> {
@@ -166,6 +171,8 @@ impl<D> TableRead<D> {
             mem_tracker: None,
             intermediate_output_types: Vec::new(),
             tidb_server_id: None,
+            concurrency: None,
+            copr_request_limiter: None,
         }
     }
 }
@@ -300,7 +307,11 @@ pub(crate) fn open_table_read<'a>(
             // region's response as it completes.
             .set_allow_unordered_response(!read.keep_order)
             .set_desc(read.desc)
-            .set_mem_tracker(memory_tracker.clone());
+            .set_mem_tracker(memory_tracker.clone())
+            .set_copr_request_limiter(read.copr_request_limiter);
+        if let Some(concurrency) = read.concurrency {
+            builder.set_concurrency(concurrency);
+        }
         // Go reads `builder.Request.ReplicaRead`, which an RC-check read has
         // turned to the leader.
         let adjuster = closest_read_adjuster(

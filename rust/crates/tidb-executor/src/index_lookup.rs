@@ -1043,6 +1043,69 @@ impl IndexLookUpExecutor {
     }
 }
 
+/// Go `fetchHandlesRolling`'s window over the ranges of an index read: how
+/// many of their requests are open at once.
+struct RollingRanges {
+    ranges: std::iter::Enumerate<std::vec::IntoIter<Vec<tidb_kv::KeyRange>>>,
+    total: usize,
+    max_in_flight: usize,
+    in_flight: usize,
+}
+
+impl RollingRanges {
+    fn new(ranges: Vec<Vec<tidb_kv::KeyRange>>, distsql_concurrency: u64) -> Self {
+        Self {
+            total: ranges.len(),
+            ranges: ranges.into_iter().enumerate(),
+            // Go `getIndexScanMaxInFlight`.
+            max_in_flight: 2 * distsql_concurrency.max(1) as usize,
+            in_flight: 0,
+        }
+    }
+
+    /// Go `fillNewResults`: opens the next ranges until the window is full.
+    /// A result costs the workers it starts (`getSelectResultInFlightCost`).
+    fn fill<R>(
+        &mut self,
+        worker: &IndexWorker,
+        results: &mut Vec<(R, usize)>,
+        open: impl Fn(tidb_distsql::select_response::SelectResponseIter) -> R,
+    ) -> Result<(), ExecError> {
+        while self.in_flight < self.max_in_flight && !worker.shared.finished.load(Ordering::Acquire) {
+            let Some((idx, kv_range)) = self.ranges.next() else {
+                break;
+            };
+            let result = worker.select_result(idx, kv_range, self.total, None, None)?;
+            let cost = result.cop_info().map_or(1, |info| info.concurrency + info.extra_concurrency).max(1);
+            self.in_flight += cost;
+            results.push((open(result), cost));
+        }
+        Ok(())
+    }
+}
+
+/// Go `getMergeSortSharedCoprRequestLimiter`: what bounds the cop requests in
+/// flight of every partition a merge sort reads.
+fn merge_sort_shared_copr_request_limiter(
+    need_merge: bool,
+    distsql_concurrency: u64,
+) -> Option<Arc<tidb_kv::CoprRequestLimiter>> {
+    if !need_merge {
+        return None;
+    }
+    tidb_kv::new_copr_request_limiter(2 * distsql_concurrency.max(1) as isize)
+}
+
+/// Go `getMergeSortIndexScanConcurrency`: a merge sort's scan of one range
+/// keeps its share of the shared limit, so many ranges start few workers.
+fn merge_sort_index_scan_concurrency(need_merge: bool, kv_ranges: usize, distsql_concurrency: u64) -> Option<u64> {
+    if !need_merge || kv_ranges == 0 {
+        return None;
+    }
+    let base = distsql_concurrency.max(1);
+    Some((4 * base / kv_ranges as u64).max(2).min(base))
+}
+
 /// Go `CalculateBatchSize`.
 fn calculate_batch_size(est_rows: usize, init_batch_size: usize, max_batch_size: usize) -> usize {
     let mut batch_size = init_batch_size.min(max_batch_size);
@@ -1130,55 +1193,94 @@ impl IndexWorker {
             }
             return;
         }
-        // Go `startIndexWorker`: one request a key-range group, all sent
-        // before any handle is read, and merged by the order-by columns when
-        // the read keeps order across groups.
-        let mut results: Vec<Box<dyn Executor>> = Vec::with_capacity(total);
-        for (idx, kv_range) in ranges.into_iter().enumerate() {
-            match self.select_result(idx, kv_range, total) {
-                Ok(result) => {
-                    results.push(Box::new(SelectResultExec::new(self.index_meta(), result)));
-                }
-                Err(error) => return fail(error),
+        let outcome = if self.need_merge {
+            self.fetch_merged_handles(ranges, sender)
+        } else {
+            let mut results = Vec::with_capacity(total);
+            let outcome = self.fetch_handles_rolling(ranges, sender, &mut results);
+            // Go `defer entry.Close()`.
+            for (mut source, _) in results {
+                let _ = source.close();
             }
-        }
-        if self.need_merge {
-            let mut merged = match crate::range_group_merge::SortedSelectResults::new(
-                self.index_meta(),
-                self.by_items.clone(),
-                results,
-                self.shared.ctx.clone(),
-            ) {
-                Ok(merged) => merged,
-                Err(error) => return fail(error),
-            };
-            if let Err(error) = merged.open() {
-                return fail(error);
-            }
-            results = vec![Box::new(merged)];
-        }
-        // Go `fetchHandles`' `prepareHandleFetch`: one chunk from the
-        // session's allocator for every result.
-        let max_chunk_size = self.meta.max_chunk_size();
-        let mut chk = self.meta.new_chunk_with_capacity(&self.index_types, max_chunk_size, max_chunk_size);
-        let handle_offsets = self.handle_offsets();
-        for (idx, source) in results.iter_mut().enumerate() {
-            // Go `tableLookUpTask.partitionTable = prunedPartitions[curResultIdx]`.
-            let partition = self.partition_table_mode.then(|| self.table_ids[idx % self.table_ids.len()]);
-            match self.fetch_handles(source.as_mut(), partition, &mut chk, &handle_offsets, |task, done| sender.dispatch(task, done)) {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(error) => {
-                    fail(error);
-                    break;
-                }
-            }
-        }
-        // Go `defer results.Close()`.
-        for mut source in results {
-            let _ = source.close();
+            outcome
+        };
+        if let Err(error) = outcome {
+            fail(error);
         }
         self.release_pending_handles();
+    }
+
+    /// Go `prepareHandleFetch`: one chunk from the session's allocator for
+    /// every result.
+    fn prepare_handle_fetch(&self) -> (Chunk, Vec<usize>) {
+        let max_chunk_size = self.meta.max_chunk_size();
+        let chk = self.meta.new_chunk_with_capacity(&self.index_types, max_chunk_size, max_chunk_size);
+        (chk, self.handle_offsets())
+    }
+
+    /// Go `fetchHandlesRolling`: the ranges in turn, each read to its end,
+    /// with only so many of their requests open ahead of it. `results` keeps
+    /// what was opened for the caller to close.
+    fn fetch_handles_rolling(
+        &mut self,
+        ranges: Vec<Vec<tidb_kv::KeyRange>>,
+        sender: &LookupTaskSender,
+        results: &mut Vec<(SelectResultExec, usize)>,
+    ) -> Result<(), ExecError> {
+        let (mut chk, handle_offsets) = self.prepare_handle_fetch();
+        let meta = self.index_meta();
+        let open = |result| SelectResultExec::new(meta.clone(), result);
+        let mut rolling = RollingRanges::new(ranges, self.statement.request.dist_sql_concurrency);
+        rolling.fill(self, results, open)?;
+        let mut idx = 0;
+        while idx < results.len() {
+            // Go `tableLookUpTask.partitionTable = prunedPartitions[curResultIdx]`.
+            let partition = self.partition_table_mode.then(|| self.table_ids[idx % self.table_ids.len()]);
+            let (source, cost) = &mut results[idx];
+            if !self.fetch_handles(source, partition, &mut chk, &handle_offsets, |task, done| sender.dispatch(task, done))? {
+                return Ok(());
+            }
+            rolling.in_flight -= *cost;
+            rolling.fill(self, results, open)?;
+            idx += 1;
+        }
+        Ok(())
+    }
+
+    /// Go `startIndexWorker` with `needMerge`: every range's request, open
+    /// together and merged by the order-by columns.
+    fn fetch_merged_handles(
+        &mut self,
+        ranges: Vec<Vec<tidb_kv::KeyRange>>,
+        sender: &LookupTaskSender,
+    ) -> Result<(), ExecError> {
+        let total = ranges.len();
+        let distsql_concurrency = self.statement.request.dist_sql_concurrency;
+        let concurrency = merge_sort_index_scan_concurrency(true, total, distsql_concurrency);
+        let limiter = merge_sort_shared_copr_request_limiter(true, distsql_concurrency);
+        let mut results: Vec<Box<dyn Executor>> = Vec::with_capacity(total);
+        for (idx, kv_range) in ranges.into_iter().enumerate() {
+            // Go: `e.finished` closed the executor.
+            if self.shared.finished.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let result = self.select_result(idx, kv_range, total, concurrency, limiter.clone())?;
+            results.push(Box::new(SelectResultExec::new(self.index_meta(), result)));
+        }
+        let mut merged = crate::range_group_merge::SortedSelectResults::new(
+            self.index_meta(),
+            self.by_items.clone(),
+            results,
+            self.shared.ctx.clone(),
+        )?;
+        merged.open()?;
+        let partition = self.partition_table_mode.then(|| self.table_ids[0]);
+        let (mut chk, handle_offsets) = self.prepare_handle_fetch();
+        let outcome =
+            self.fetch_handles(&mut merged, partition, &mut chk, &handle_offsets, |task, done| sender.dispatch(task, done));
+        // Go `defer results.Close()`.
+        let _ = merged.close();
+        outcome.map(|_| ())
     }
 
     /// The executor shape of one index result's rows.
@@ -1202,6 +1304,8 @@ impl IndexWorker {
         range_idx: usize,
         mut kv_range: Vec<tidb_kv::KeyRange>,
         total_ranges: usize,
+        concurrency: Option<u64>,
+        copr_request_limiter: Option<Arc<tidb_kv::CoprRequestLimiter>>,
     ) -> Result<tidb_distsql::select_response::SelectResponseIter, ExecError> {
         let mut dag = self.dag.clone();
         if let Some(idx) = self.tbl_scan_idx_for_rewrite_partition_id {
@@ -1238,6 +1342,8 @@ impl IndexWorker {
                 cop_plan_ids: self.index_plan_ids.clone(),
                 root_plan_id: self.index_root_plan_id,
                 mem_tracker: Some(Arc::clone(&self.mem_tracker)),
+                concurrency,
+                copr_request_limiter,
                 ..crate::cop_reader::TableRead::new(
                     &self.statement,
                     dag,
@@ -1335,14 +1441,14 @@ impl IndexWorker {
         ranges: Vec<Vec<tidb_kv::KeyRange>>,
         sender: &LookupTaskSender,
     ) -> Result<(), ExecError> {
-        let total = ranges.len();
-        let mut results = Vec::with_capacity(total);
-        for (idx, kv_range) in ranges.into_iter().enumerate() {
-            results.push(self.select_result(idx, kv_range, total)?);
-        }
+        let mut results: Vec<(tidb_distsql::select_response::SelectResponseIter, usize)> = Vec::with_capacity(ranges.len());
+        let mut rolling = RollingRanges::new(ranges, self.statement.request.dist_sql_concurrency);
         let handle_offsets = self.handle_offsets();
-        let mut outcome = Ok(());
-        'results: for (idx, result) in results.iter_mut().enumerate() {
+        let mut outcome = rolling.fill(self, &mut results, |result| result);
+        let mut idx = 0;
+        'results: while outcome.is_ok() && idx < results.len() {
+            let (result, cost) = &mut results[idx];
+            let cost = *cost;
             let partition = self.partition_table_mode.then(|| self.table_ids[idx % self.table_ids.len()]);
             loop {
                 if let Some(limit) = self.pushed_limit {
@@ -1399,8 +1505,11 @@ impl IndexWorker {
                     break;
                 }
             }
+            rolling.in_flight -= cost;
+            outcome = rolling.fill(self, &mut results, |result| result);
+            idx += 1;
         }
-        for mut result in results {
+        for (mut result, _) in results {
             let _ = result.close();
         }
         outcome

@@ -1461,7 +1461,9 @@ impl<PdC: PdClient> KvStore<PdC> {
 
     /// [`Self::send_req_ctx`] recording every physical RPC in `stats`
     /// (client-go `RegionRequestSender.Stats`), with the caller's
-    /// `tikvrpc.Request.PredictedReadBytes` resource-control hint.
+    /// `tikvrpc.Request.PredictedReadBytes` resource-control hint and
+    /// `RequestAttemptLimiter`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_req_ctx_with_stats<Req>(
         &self,
         backoffer: Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>>,
@@ -1470,6 +1472,7 @@ impl<PdC: PdClient> KvStore<PdC> {
         timeout: Duration,
         stats: Option<Arc<crate::RegionRequestRuntimeStats>>,
         predicted_read_bytes: u64,
+        limiter: Option<Arc<dyn crate::RequestAttemptLimiter>>,
     ) -> Result<(Req::Response, Option<crate::store::StoreAddr>)>
     where
         Req: crate::request::KvRequest + crate::request::RegionPinned,
@@ -1484,11 +1487,13 @@ impl<PdC: PdClient> KvStore<PdC> {
             timeout,
             stats,
             predicted_read_bytes,
+            limiter,
         )
         .await
     }
 
     /// [`Self::send_req_ctx_with_stats`] on the caller's goroutine.
+    #[allow(clippy::too_many_arguments)]
     pub fn send_req_ctx_with_stats_blocking<Req>(
         &self,
         backoffer: Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>>,
@@ -1497,6 +1502,7 @@ impl<PdC: PdClient> KvStore<PdC> {
         timeout: Duration,
         stats: Option<Arc<crate::RegionRequestRuntimeStats>>,
         predicted_read_bytes: u64,
+        limiter: Option<Arc<dyn crate::RequestAttemptLimiter>>,
     ) -> Result<(Req::Response, Option<crate::store::StoreAddr>)>
     where
         Req: crate::request::KvRequest + crate::request::RegionPinned,
@@ -1511,6 +1517,7 @@ impl<PdC: PdClient> KvStore<PdC> {
             timeout,
             stats,
             predicted_read_bytes,
+            limiter,
         )
     }
 
@@ -3709,7 +3716,7 @@ mod tests {
             1_000,
         )));
         let result = store
-            .send_req_ctx_with_stats(backoffer, request, &region_id, Duration::from_secs(5), None, 4096)
+            .send_req_ctx_with_stats(backoffer, request, &region_id, Duration::from_secs(5), None, 4096, None)
             .await;
         crate::disable_resource_control();
         crate::unset_resource_control_interceptor();

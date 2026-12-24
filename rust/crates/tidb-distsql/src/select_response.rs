@@ -553,6 +553,13 @@ impl SelectResponseChannel {
 }
 
 impl SelectResponseIter {
+    /// Go `GetSelectResultConcurrency`: the workers the response's iterator
+    /// reads with, `None` for one that is not a coprocessor's.
+    #[must_use]
+    pub fn cop_info(&self) -> Option<tidb_kv::CopInfo> {
+        self.source.cop_info()
+    }
+
     fn recycle_channel(&mut self, channel: SelectResponseChannel) {
         if let Some(reusable_chunk) = self.reusable_chunks.get_mut(channel.channel_index) {
             *reusable_chunk = Some(channel.decoder.into_intermediate_chunk());

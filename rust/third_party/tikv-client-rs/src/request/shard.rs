@@ -86,6 +86,10 @@ macro_rules! impl_inner_shardable {
             self.inner.region_request_runtime_stats()
         }
 
+        fn request_attempt_limiter(&self) -> Option<Arc<dyn $crate::RequestAttemptLimiter>> {
+            self.inner.request_attempt_limiter()
+        }
+
         fn set_region_request_runtime_stats(
             &mut self,
             stats: Option<Arc<$crate::RegionRequestRuntimeStats>>,
@@ -290,6 +294,11 @@ pub trait Shardable {
     }
 
     fn region_request_runtime_stats(&self) -> Option<Arc<crate::RegionRequestRuntimeStats>> {
+        None
+    }
+
+    /// client-go `tikvrpc.Request.RequestAttemptLimiter`.
+    fn request_attempt_limiter(&self) -> Option<Arc<dyn crate::RequestAttemptLimiter>> {
         None
     }
 
@@ -757,6 +766,10 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
         self.env.region_request_runtime_stats.clone()
     }
 
+    fn request_attempt_limiter(&self) -> Option<Arc<dyn crate::RequestAttemptLimiter>> {
+        self.env.request_attempt_limiter.clone()
+    }
+
     fn set_region_request_runtime_stats(
         &mut self,
         stats: Option<Arc<crate::RegionRequestRuntimeStats>>,
@@ -1002,6 +1015,10 @@ impl<P: Plan + Shardable> Shardable for PreserveShard<P> {
         self.inner.region_request_runtime_stats()
     }
 
+    fn request_attempt_limiter(&self) -> Option<Arc<dyn crate::RequestAttemptLimiter>> {
+        self.inner.request_attempt_limiter()
+    }
+
     fn set_region_request_runtime_stats(
         &mut self,
         stats: Option<Arc<crate::RegionRequestRuntimeStats>>,
@@ -1209,6 +1226,10 @@ impl<P: Plan + Shardable, PdC: PdClient> Shardable for CleanupLocks<P, PdC> {
 
     fn region_request_runtime_stats(&self) -> Option<Arc<crate::RegionRequestRuntimeStats>> {
         self.inner.region_request_runtime_stats()
+    }
+
+    fn request_attempt_limiter(&self) -> Option<Arc<dyn crate::RequestAttemptLimiter>> {
+        self.inner.request_attempt_limiter()
     }
 
     fn set_region_request_runtime_stats(
@@ -1505,6 +1526,7 @@ mod test {
             snapshot_replica_read_adjuster: None,
             ru_details: None,
             region_request_runtime_stats: None,
+            request_attempt_limiter: None,
             interceptor: None,
             execution_details_trace_handler: None,
             client_span_context: None,
@@ -1570,6 +1592,7 @@ mod test {
             snapshot_replica_read_adjuster: None,
             ru_details: None,
             region_request_runtime_stats: None,
+            request_attempt_limiter: None,
             interceptor: None,
             execution_details_trace_handler: None,
             client_span_context: None,
@@ -1649,6 +1672,7 @@ mod test {
             snapshot_replica_read_adjuster: None,
             ru_details: None,
             region_request_runtime_stats: None,
+            request_attempt_limiter: None,
             interceptor: None,
             execution_details_trace_handler: None,
             client_span_context: None,
@@ -1724,6 +1748,7 @@ mod test {
             snapshot_replica_read_adjuster: None,
             ru_details: None,
             region_request_runtime_stats: None,
+            request_attempt_limiter: None,
             interceptor: None,
             execution_details_trace_handler: None,
             client_span_context: None,

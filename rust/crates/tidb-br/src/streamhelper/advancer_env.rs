@@ -113,9 +113,9 @@ pub trait Env: TiKVClusterMeta + LogBackupService + StreamMeta + LockResolverEnv
 impl<T: TiKVClusterMeta + LogBackupService + StreamMeta + LockResolverEnv + LogBackupFlushIntervalGetter> Env for T {}
 
 /// The tonic `LogBackup` client over a store connection.
-struct GrpcLogBackupClient {
-    conn: Channel,
-    runtime: Arc<tokio::runtime::Runtime>,
+pub(super) struct GrpcLogBackupClient {
+    pub(super) conn: Channel,
+    pub(super) runtime: Arc<tokio::runtime::Runtime>,
 }
 
 /// A tonic server stream, read by a task on the runtime into a channel;
@@ -151,14 +151,8 @@ impl LogBackupClient for GrpcLogBackupClient {
         ctx: &Context,
         req: logbackup::GetLastFlushTsOfRegionRequest,
     ) -> Result<logbackup::GetLastFlushTsOfRegionResponse> {
-        if let Some(err) = ctx.err() {
-            return Err(Arc::new(err));
-        }
         let mut cli = logbackup::log_backup_client::LogBackupClient::new(self.conn.clone());
-        self.runtime
-            .go_block_on(cli.get_last_flush_ts_of_region(req))
-            .map(tonic::Response::into_inner)
-            .map_err(errors::grpc)
+        crate::utils::rpc::call(&self.runtime, ctx, cli.get_last_flush_ts_of_region(req))
     }
 
     fn subscribe_flush_event(
@@ -166,15 +160,20 @@ impl LogBackupClient for GrpcLogBackupClient {
         ctx: &Context,
         req: logbackup::SubscribeFlushEventRequest,
     ) -> Result<Box<dyn FlushEventStream>> {
+        // Go's `SubscribeFlushEvent` returns once the request is sent. Here
+        // opening a stream waits for the response headers, which a store may
+        // send with its first event only: the task opens it, and a failure is
+        // the stream's first message.
         let mut cli = logbackup::log_backup_client::LogBackupClient::new(self.conn.clone());
-        let stream = self
-            .runtime
-            .go_block_on(cli.subscribe_flush_event(req))
-            .map(tonic::Response::into_inner)
-            .map_err(errors::grpc)?;
         let (tx, rx) = tidb_goruntime::chan::unbounded();
         let task = self.runtime.spawn(async move {
-            let mut stream = stream;
+            let mut stream = match cli.subscribe_flush_event(req).await {
+                Ok(response) => response.into_inner(),
+                Err(status) => {
+                    let _ = tx.send(Err(status));
+                    return;
+                }
+            };
             loop {
                 let msg = stream.message().await;
                 let end = !matches!(msg, Ok(Some(_)));
