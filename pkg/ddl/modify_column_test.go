@@ -729,6 +729,31 @@ func TestModifyColumnRollbackKeepsOriginalNotNull(t *testing.T) {
 		assertNotNullPreserved(t, "c")
 	})
 
+	t.Run("DuplicateNameAfterSettingFlags", func(t *testing.T) {
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t (id int primary key, c int)")
+		id := external.GetModifyColumn(t, tk, "test", "t", "id", false)
+		var steps atomic.Int32
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.Type != model.ActionModifyColumn || job.IsRollingback() || steps.Add(1) != 2 {
+				return
+			}
+			// Simulate a name conflict when the worker resumes after publishing the flags.
+			args, err := model.GetModifyColumnArgs(job)
+			require.NoError(t, err)
+			args.Column.Name = id.Name
+			job.FillArgs(args)
+			_, err = job.Encode(true)
+			require.NoError(t, err)
+		})
+		err := tk.ExecToErr("alter table t modify column c tinyint not null")
+		require.Equal(t, int32(2), steps.Load())
+		require.ErrorContains(t, err, "Duplicate column name")
+		col := external.GetModifyColumn(t, tk, "test", "t", "c", false)
+		require.False(t, mysql.HasPreventNullInsertFlag(col.GetFlag()))
+		require.Nil(t, col.ChangingFieldType)
+	})
+
 	t.Run("NullToNotNull", func(t *testing.T) {
 		tk.MustExec("drop table if exists t")
 		tk.MustExec("create table t (id int primary key, c int)")

@@ -947,10 +947,16 @@ func (w *updateColumnWorker) BackfillData(_ context.Context, handleRange reorgBa
 	return
 }
 
-func validatePosition(tblInfo *model.TableInfo, oldCol *model.ColumnInfo, pos *ast.ColumnPosition) error {
+func checkColumnAfterItself(tblInfo *model.TableInfo, oldCol *model.ColumnInfo, pos *ast.ColumnPosition) error {
 	if pos != nil && pos.RelativeColumn != nil && oldCol.Name.L == pos.RelativeColumn.Name.L {
-		// For cases like `modify column b after b`, it should report this error.
-		return errors.Trace(infoschema.ErrColumnNotExists.GenWithStackByArgs(oldCol.Name, tblInfo.Name))
+		return infoschema.ErrColumnNotExists.GenWithStackByArgs(oldCol.Name, tblInfo.Name)
+	}
+	return nil
+}
+
+func validatePosition(tblInfo *model.TableInfo, oldCol *model.ColumnInfo, pos *ast.ColumnPosition) error {
+	if err := checkColumnAfterItself(tblInfo, oldCol, pos); err != nil {
+		return err
 	}
 	_, err := LocateOffsetToMove(oldCol.Offset, pos, tblInfo)
 	if err != nil {
@@ -1031,17 +1037,19 @@ func checkNewAutoRandomBits(ids meta.AutoIDAccessors, tblInfo *model.TableInfo, 
 	if err != nil {
 		return errors.Trace(err)
 	}
-	return checkAutoRandomOverflow(tblInfo, oldCol, args, current+1)
+	return checkAutoRandomOverflow(tblInfo, oldCol, args, uint64(current)+1)
 }
 
-func checkAutoRandomOverflow(tblInfo *model.TableInfo, oldCol *model.ColumnInfo, args *model.ModifyColumnArgs, currentIncBitsVal int64) error {
+func checkAutoRandomOverflow(tblInfo *model.TableInfo, oldCol *model.ColumnInfo, args *model.ModifyColumnArgs, next uint64) error {
 	newShardBits := args.NewShardBits
 	shardFmt := autoid.NewShardIDFormat(&args.Column.FieldType, newShardBits, tblInfo.AutoRandomRangeBits)
-	// Find the max number of available shard bits by
-	// counting leading zeros in current inc part of auto_random ID.
-	usedBits := uint64(64 - bits.LeadingZeros64(uint64(currentIncBitsVal)))
+	usedBits := uint64(bits.Len64(next))
+	if next == 0 {
+		// Reserving one ID after MaxUint64 wraps to zero but requires 65 bits.
+		usedBits = 65
+	}
 	if usedBits > shardFmt.IncrementalBits {
-		overflowCnt := usedBits - shardFmt.IncrementalBits
+		overflowCnt := min(usedBits-shardFmt.IncrementalBits, newShardBits)
 		errMsg := fmt.Sprintf(autoid.AutoRandomOverflowErrMsg, newShardBits-overflowCnt, newShardBits, oldCol.Name.O)
 		return dbterror.ErrInvalidAutoRandom.GenWithStackByArgs(errMsg)
 	}
@@ -1078,7 +1086,7 @@ func applyNewAutoRandomBits(ids meta.AutoIDAccessors, tblInfo *model.TableInfo, 
 	if err != nil {
 		return errors.Trace(err)
 	}
-	if err := checkAutoRandomOverflow(tblInfo, oldCol, args, next); err != nil {
+	if err := checkAutoRandomOverflow(tblInfo, oldCol, args, uint64(next)); err != nil {
 		return err
 	}
 	tblInfo.AutoRandomBits = args.NewShardBits

@@ -3254,6 +3254,19 @@ func TestAutoRandomAllocatorMigration(t *testing.T) {
 		}
 	}
 
+	t.Run("max-uint64", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set @@tidb_allow_remove_auto_inc = true")
+		tk.MustExec("create table t (id bigint unsigned primary key clustered auto_increment) auto_id_cache=1")
+		t.Cleanup(func() { tk.MustExec("drop table t") })
+		tk.MustExec("insert into t values (18446744073709551615)")
+		before := readIDs(t, tk)
+		require.Equal(t, int64(-1), before.IncrementID)
+		tk.MustGetErrCode("alter table t modify column id bigint unsigned auto_random(5)", errno.ErrInvalidAutoRandom)
+		require.Equal(t, before, readIDs(t, tk))
+	})
+
 	for _, colType := range []string{"bigint", "bigint unsigned"} {
 		t.Run("overflow/"+colType, func(t *testing.T) {
 			tk := testkit.NewTestKit(t, store)
