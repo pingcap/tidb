@@ -1956,11 +1956,8 @@ func TestPointGetWithSelectLock(t *testing.T) {
 	for _, sql := range sqls {
 		tk.MustQuery(sql)
 	}
-}
 
-// TestForUpdateWithColumnarCommonHandlePrefix checks that a single-column
-// columnar index cannot turn a primary key prefix into a point lookup.
-func TestForUpdateWithColumnarCommonHandlePrefix(t *testing.T) {
+	// A columnar index must not turn a common-handle prefix into a point lookup.
 	for _, indexType := range []string{"fulltext", "vector"} {
 		t.Run(indexType, func(t *testing.T) {
 			if indexType == "fulltext" && kerneltype.IsNextGen() {
@@ -1994,6 +1991,10 @@ func TestForUpdateWithColumnarCommonHandlePrefix(t *testing.T) {
 			tk.MustExec("begin")
 			tk.MustQuery("select id from docs where tenant = 1 for update").Sort().Check(testkit.Rows("10", "20"))
 			tk.MustQuery("select id from docs where tenant = 1 and id = 10 for update").Check(testkit.Rows("10"))
+			// ORDER BY bypasses the point-get fast path so the optimizer sees the columnar path first.
+			sql := "select id from docs use index (columnar_idx, primary) where tenant = 1 and id = 10 order by id for update"
+			tk.MustQuery(sql).Check(testkit.Rows("10"))
+			tk.MustQuery("explain format='brief' " + sql).CheckContain("Point_Get")
 			tk.MustQuery("select d.body from refs r left join docs d on d.tenant = 1 and d.id = r.doc_id for update").Check(testkit.Rows("hello"))
 			tk.MustExec("rollback")
 

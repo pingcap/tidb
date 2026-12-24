@@ -821,7 +821,11 @@ func derivePathStatsAndTryHeuristics(ds *logicalop.DataSource) error {
 		}
 		// step: 3
 		// Try some heuristic rules to select access path.
-		// tiFlash path also have table-range-scan (range point like here) to be heuristic treated.
+		// Explicit locking reads defer engine filtering until physical planning.
+		// A TiFlash path must not prune the TiKV point lookup before then.
+		if path.StoreType == kv.TiFlash && ds.IsForUpdateRead && ds.SCtx().GetSessionVars().TxnCtx.IsExplicit {
+			continue
+		}
 		if len(path.Ranges) == 0 {
 			selected = path
 			break
