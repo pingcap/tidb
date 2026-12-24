@@ -1025,10 +1025,12 @@ func BuildIndexMergeTableScan(ds *logicalop.DataSource, tableFilters []expressio
 		ts.StatsInfo().StatsVersion = statistics.PseudoVersion
 	}
 	var currentTopPlan base.PhysicalPlan = ts
+	// remainingFilters can't be pushed to TiKV. The caller evaluates them above the IndexMergeReader.
+	var remainingFilters []expression.Expression
 	if len(tableFilters) > 0 {
-		pushedFilters, remainingFilters := extractFiltersForIndexMerge(util.GetPushDownCtx(ds.SCtx()), tableFilters)
-		pushedFilters1, remainingFilters1 := SplitSelCondsWithVirtualColumn(pushedFilters)
-		pushedFilters = pushedFilters1
+		var pushedFilters, remainingFilters1 []expression.Expression
+		pushedFilters, remainingFilters = extractFiltersForIndexMerge(util.GetPushDownCtx(ds.SCtx()), tableFilters)
+		pushedFilters, remainingFilters1 = SplitSelCondsWithVirtualColumn(pushedFilters)
 		remainingFilters = append(remainingFilters, remainingFilters1...)
 		if len(pushedFilters) != 0 {
 			selectivity, err := cardinality.Selectivity(ds.SCtx(), ds.TableStats.HistColl, pushedFilters, nil)
@@ -1040,13 +1042,10 @@ func BuildIndexMergeTableScan(ds *logicalop.DataSource, tableFilters []expressio
 			sel.SetChildren(ts)
 			currentTopPlan = sel
 		}
-		if len(remainingFilters) > 0 {
-			return currentTopPlan, remainingFilters, false, nil
-		}
 	}
 	// If we don't need to use ordered scan, we don't need do the following codes for adding new columns.
 	if !matchProp {
-		return currentTopPlan, nil, false, nil
+		return currentTopPlan, remainingFilters, false, nil
 	}
 
 	// Add the row handle into the schema.
@@ -1113,7 +1112,7 @@ func BuildIndexMergeTableScan(ds *logicalop.DataSource, tableFilters []expressio
 		ts.SetSchema(tmpSchema)
 		columnAdded = columnAdded || newColAdded
 	}
-	return currentTopPlan, nil, columnAdded, nil
+	return currentTopPlan, remainingFilters, columnAdded, nil
 }
 
 // extractFiltersForIndexMerge returns:
