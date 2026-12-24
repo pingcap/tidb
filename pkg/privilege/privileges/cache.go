@@ -1440,7 +1440,7 @@ func (record *baseRecord) fullyMatch(user, host string) bool {
 //     to mysql.user (for session, *WithUser, dynamic SUPER fallback, DBIsVisible,
 //     and USER_ATTRIBUTES lookups), global_grants, default_roles, FindRole,
 //     USER_PRIVILEGES, and USER_ATTRIBUTES, while leaving exported
-//     MySQLPrivilege.RequestVerification/DBIsVisible and baseRecord.match
+//     MySQLPrivilege.DBIsVisible and baseRecord.match
 //     (mysql.db/tables_priv/columns_priv) unchanged so existing MySQL-style
 //     setups (e.g. shared mysql.db grants on 'app'@'%' with per-IP accounts for
 //     password/TLS overrides) keep working.
@@ -1683,19 +1683,15 @@ func (p *MySQLPrivilege) RequestDynamicVerification(activeRoles []*auth.RoleIden
 	// This may be changed in future, but will require a bootstrap task to assign all dynamic privileges
 	// to users with SUPER, otherwise tasks such as BACKUP and ROLE_ADMIN will start to fail.
 	// The visitInfo system will also need modification to support OR conditions.
-	if withGrant && !p.requestVerification(activeRoles, user, host, "", "", "", mysql.GrantPriv, true) {
+	if withGrant && !p.requestVerification(activeRoles, user, host, "", "", "", mysql.GrantPriv) {
 		return false
 	}
-	return p.requestVerification(activeRoles, user, host, "", "", "", mysql.SuperPriv, true)
+	return p.requestVerification(activeRoles, user, host, "", "", "", mysql.SuperPriv)
 }
 
-// RequestVerification checks whether the user have sufficient privileges to do the operation.
+// requestVerification checks whether the exact account has sufficient privileges to do the operation.
 // `column == "*"` means it matches ANY column in the table.
-func (p *MySQLPrivilege) RequestVerification(activeRoles []*auth.RoleIdentity, user, host, db, table, column string, priv mysql.PrivilegeType) bool {
-	return p.requestVerification(activeRoles, user, host, db, table, column, priv, false)
-}
-
-func (p *MySQLPrivilege) requestVerification(activeRoles []*auth.RoleIdentity, user, host, db, table, column string, priv mysql.PrivilegeType, exactAccount bool) bool {
+func (p *MySQLPrivilege) requestVerification(activeRoles []*auth.RoleIdentity, user, host, db, table, column string, priv mysql.PrivilegeType) bool {
 	if priv == mysql.UsagePriv {
 		return true
 	}
@@ -1705,12 +1701,7 @@ func (p *MySQLPrivilege) requestVerification(activeRoles []*auth.RoleIdentity, u
 
 	var userPriv, dbPriv, tablePriv, columnPriv mysql.PrivilegeType
 	for _, r := range roleList {
-		var userRecord *UserRecord
-		if exactAccount {
-			userRecord = p.matchExactUser(r.Username, r.Hostname)
-		} else {
-			userRecord = p.matchUser(r.Username, r.Hostname)
-		}
+		userRecord := p.matchExactUser(r.Username, r.Hostname)
 		if userRecord != nil {
 			userPriv |= userRecord.Privileges
 		}
@@ -2137,7 +2128,7 @@ func (p *MySQLPrivilege) UserPrivilegesTable(activeRoles []*auth.RoleIdentity, u
 	// Seeing all users requires SELECT ON * FROM mysql.*
 	// The SUPER privilege (or any other dynamic privilege) doesn't help here.
 	// This is verified against MySQL.
-	showOtherUsers := p.requestVerification(activeRoles, user, host, mysql.SystemDB, "", "", mysql.SelectPriv, true)
+	showOtherUsers := p.requestVerification(activeRoles, user, host, mysql.SystemDB, "", "", mysql.SelectPriv)
 	var rows [][]types.Datum
 	p.user.Ascend(func(itm itemUser) bool {
 		for _, u := range itm.data {

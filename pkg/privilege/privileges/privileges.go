@@ -260,7 +260,7 @@ func (p *UserPrivileges) RequestVerification(activeRoles []*auth.RoleIdentity, d
 	}
 
 	mysqlPriv := p.Handle.Get()
-	if !mysqlPriv.requestVerification(activeRoles, p.user, p.host, db, table, column, priv, true) {
+	if !mysqlPriv.requestVerification(activeRoles, p.user, p.host, db, table, column, priv) {
 		return false
 	}
 	return p.authPluginRequestVerification == nil || p.authPluginRequestVerification(p.user, p.host, activeRoles, db, table, column, priv)
@@ -285,7 +285,7 @@ func (p *UserPrivileges) RequestVerificationWithUser(ctx context.Context, db, ta
 	}
 
 	mysqlPriv, u, h, roles := p.resolveUserForVerification(ctx, user)
-	return mysqlPriv.requestVerification(roles, u, h, db, table, column, priv, true)
+	return mysqlPriv.requestVerification(roles, u, h, db, table, column, priv)
 }
 
 func (p *UserPrivileges) authenticateWithPlugin(user *auth.UserIdentity, authentication, salt []byte, sessionVars *variable.SessionVars, authConn conn.AuthConn, authPlugin *extension.AuthPlugin, pwd string) error {

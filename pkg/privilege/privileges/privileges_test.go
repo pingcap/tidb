@@ -2684,7 +2684,7 @@ func TestSQLVariableAccelerateUserCreationUpdate(t *testing.T) {
 	handle := dom.PrivilegeHandle()
 	handle.CheckFullData(t, true)
 	priv := handle.Get()
-	require.False(t, priv.RequestVerification(nil, "bbb", "%", "test", "", "", mysql.SelectPriv))
+	require.False(t, priv.RequestVerificationForTest(nil, "bbb", "%", "test", "", "", mysql.SelectPriv))
 
 	// 2. change the variable and check
 	tk.MustExec("set @@global.tidb_accelerate_user_creation_update = on")
@@ -2697,12 +2697,12 @@ func TestSQLVariableAccelerateUserCreationUpdate(t *testing.T) {
 	priv = handle.Get()
 	// data for bbb is not loaded, because that user is not active
 	// So this is **counterintuitive**, but it's still the expected behavior.
-	require.False(t, priv.RequestVerification(nil, "bbb", "%", "test", "", "", mysql.SelectPriv))
+	require.False(t, priv.RequestVerificationForTest(nil, "bbb", "%", "test", "", "", mysql.SelectPriv))
 	tk1 := testkit.NewTestKit(t, store)
 	// if user bbb login, everything works as expected
 	require.NoError(t, tk1.Session().Auth(&auth.UserIdentity{Username: "bbb", Hostname: "localhost"}, nil, nil, nil))
 	priv = handle.Get()
-	require.True(t, priv.RequestVerification(nil, "bbb", "%", "test", "", "", mysql.SelectPriv))
+	require.True(t, priv.RequestVerificationForTest(nil, "bbb", "%", "test", "", "", mysql.SelectPriv))
 
 	// 3. change the variable and check again
 	tk.MustExec("set @@global.tidb_accelerate_user_creation_update = off")
@@ -2710,7 +2710,7 @@ func TestSQLVariableAccelerateUserCreationUpdate(t *testing.T) {
 	tk.MustExec("drop user aaa")
 	handle.CheckFullData(t, true)
 	priv = handle.Get()
-	require.True(t, priv.RequestVerification(nil, "bbb", "%", "test", "", "", mysql.SelectPriv))
+	require.True(t, priv.RequestVerificationForTest(nil, "bbb", "%", "test", "", "", mysql.SelectPriv))
 }
 
 func TestGrantOptionWithSEMv2(t *testing.T) {
