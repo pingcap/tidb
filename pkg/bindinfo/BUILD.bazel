@@ -16,6 +16,7 @@ go_library(
     importpath = "github.com/pingcap/tidb/pkg/bindinfo",
     visibility = ["//visibility:public"],
     deps = [
+        "//pkg/errno",
         "//pkg/kv",
         "//pkg/meta/model",
         "//pkg/metrics",
@@ -36,7 +37,6 @@ go_library(
         "//pkg/types/parser_driver",
         "//pkg/util",
         "//pkg/util/chunk",
-        "//pkg/util/dbterror/exeerrors",
         "//pkg/util/hack",
         "//pkg/util/hint",
         "//pkg/util/intest",
@@ -69,6 +69,7 @@ go_test(
     shard_count = 50,
     deps = [
         "//pkg/config",
+        "//pkg/infoschema",
         "//pkg/parser",
         "//pkg/parser/ast",
         "//pkg/parser/auth",
@@ -84,6 +85,7 @@ go_test(
         "//pkg/sessionctx/variable",
         "//pkg/testkit",
         "//pkg/testkit/testdata",
+        "//pkg/testkit/testfailpoint",
         "//pkg/testkit/testmain",
         "//pkg/testkit/testsetup",
         "//pkg/types",

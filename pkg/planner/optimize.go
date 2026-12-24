@@ -195,13 +195,7 @@ func Optimize(ctx context.Context, sctx sessionctx.Context, node *resolve.NodeW,
 			}
 
 			// Handle SetVars hints for cached plans.
-			for name, val := range sessVars.StmtCtx.StmtHints.SetVars {
-				oldV, err := sessVars.SetSystemVarWithOldStateAsRet(name, val)
-				if err != nil {
-					sessVars.StmtCtx.AppendWarning(err)
-				}
-				sessVars.StmtCtx.AddSetVarHintRestore(name, oldV)
-			}
+			sessVars.ApplySetVarHints()
 		}
 	}()
 
@@ -227,6 +221,16 @@ func optimizeCache(ctx context.Context, sctx sessionctx.Context, node *resolve.N
 	return optimizeNoCache(ctx, sctx, node, is)
 }
 
+func parseStmtHints(ctx context.Context, vars *variable.SessionVars, is infoschema.InfoSchema, tableHints []*ast.TableOptimizerHint) hint.StmtHints {
+	stmtHints, _, warns := hint.ParseStmtHints(tableHints, setVarHintChecker,
+		hypoIndexChecker(ctx, is), vars.CurrentDB, byte(kv.ReplicaReadFollower))
+	vars.StmtCtx.StmtHints = stmtHints
+	for _, warn := range warns {
+		vars.StmtCtx.AppendWarning(warn)
+	}
+	return stmtHints
+}
+
 func optimizeNoCache(ctx context.Context, sctx sessionctx.Context, node *resolve.NodeW, is infoschema.InfoSchema) (plan base.Plan, slice types.NameSlice, retErr error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -246,25 +250,11 @@ func optimizeNoCache(ctx context.Context, sctx sessionctx.Context, node *resolve
 	if explain, ok := node.Node.(*ast.ExplainStmt); ok && explain.Stmt != nil {
 		wrappedInnerHints = hint.ExtractTableHintsFromStmtNode(explain.Stmt, sessVars.StmtCtx)
 	}
-	originStmtHints, _, warns := hint.ParseStmtHints(tableHints,
-		setVarHintChecker, hypoIndexChecker(ctx, is),
-		sessVars.CurrentDB, byte(kv.ReplicaReadFollower))
-	sessVars.StmtCtx.StmtHints = originStmtHints
-	for _, warn := range warns {
-		sessVars.StmtCtx.AppendWarning(warn)
-	}
-
+	originStmtHints := parseStmtHints(ctx, sessVars, is, tableHints)
 	if sessVars.StmtCtx.StmtHints.IgnorePlanCache {
 		sessVars.StmtCtx.SetSkipPlanCache("ignore_plan_cache hint used in SQL query")
 	}
-
-	for name, val := range sessVars.StmtCtx.StmtHints.SetVars {
-		oldV, err := sessVars.SetSystemVarWithOldStateAsRet(name, val)
-		if err != nil {
-			sessVars.StmtCtx.AppendWarning(err)
-		}
-		sessVars.StmtCtx.AddSetVarHintRestore(name, oldV)
-	}
+	sessVars.ApplySetVarHints()
 
 	// XXX: this should be handled after any bindings are setup.
 	if sessVars.SQLMode.HasStrictMode() && !core.IsReadOnly(node.Node, sessVars) && !sessVars.InMViewMaintenance {
@@ -326,13 +316,7 @@ func optimizeNoCache(ctx context.Context, sctx sessionctx.Context, node *resolve
 				sessVars.StmtCtx.SetSkipPlanCache("ignore_plan_cache hint used in SQL binding")
 			}
 
-			for name, val := range sessVars.StmtCtx.StmtHints.SetVars {
-				oldV, err := sessVars.SetSystemVarWithOldStateAsRet(name, val)
-				if err != nil {
-					sessVars.StmtCtx.AppendWarning(err)
-				}
-				sessVars.StmtCtx.AddSetVarHintRestore(name, oldV)
-			}
+			sessVars.ApplySetVarHints()
 
 			plan, curNames, _, err := optimize(ctx, pctx, node, is)
 			if err != nil {
@@ -1061,17 +1045,30 @@ func queryPlanCost(sctx sessionctx.Context, stmt ast.StmtNode) (float64, error) 
 	return core.GetPlanCost(pp, property.RootTaskType, costusage.NewDefaultPlanCostOption())
 }
 
-func checkBindingPrivileges(sctx sessionctx.Context, stmt ast.StmtNode) error {
+func checkBindingPrivileges(sctx sessionctx.Context, stmt ast.StmtNode) (retErr error) {
 	ctx := context.Background()
 	nodeW := resolve.NewNodeW(stmt)
 	ret := &core.PreprocessorReturn{}
 	// Stored bindings may contain unbound parameters. Only build the logical plan
 	// to collect privileges; do not optimize or execute it.
-	if err := core.Preprocess(ctx, sctx, nodeW, core.InPrepare,
-		core.WithPreprocessorReturn(ret), core.InitTxnContextProvider); err != nil {
+	if err := core.Preprocess(ctx, sctx, nodeW, core.InPrepare, core.WithPreprocessorReturn(ret)); err != nil {
 		return err
 	}
-	hintProcessor := hint.NewQBHintHandler(sctx.GetSessionVars().StmtCtx)
+	// SET_VAR can affect name resolution (e.g. invisible indexes). There is no
+	// executor reset after this build, so keep its overrides local to the check.
+	vars := sctx.GetSessionVars()
+	sc := vars.StmtCtx
+	savedHints, savedRestore := sc.StmtHints, sc.SetVarHintRestore
+	sc.SetVarHintRestore = nil
+	defer func() {
+		if err := vars.RestoreSetVarHints(); err != nil {
+			retErr = err
+		}
+		sc.StmtHints, sc.SetVarHintRestore = savedHints, savedRestore
+	}()
+	parseStmtHints(ctx, vars, ret.InfoSchema, hint.ExtractTableHintsFromStmtNode(stmt, sc))
+	vars.ApplySetVarHints()
+	hintProcessor := hint.NewQBHintHandler(sc)
 	ast.Walk(stmt, hintProcessor)
 	builder, _ := core.NewPlanBuilder(core.PlanBuilderOptNoExecution{}).Init(sctx.GetPlanCtx(), ret.InfoSchema, hintProcessor)
 	// Building also applies SEM and view-definer checks using the caller's manager.
@@ -1080,7 +1077,7 @@ func checkBindingPrivileges(sctx sessionctx.Context, stmt ast.StmtNode) error {
 	}
 	if pm := privilege.GetPrivilegeManager(sctx); pm != nil {
 		visitInfo := core.VisitInfo4PrivCheck(ctx, ret.InfoSchema, stmt, builder.GetVisitInfo())
-		return core.CheckPrivilege(sctx.GetSessionVars().ActiveRoles, pm, visitInfo)
+		return core.CheckPrivilege(vars.ActiveRoles, pm, visitInfo)
 	}
 	return nil
 }
@@ -1158,7 +1155,14 @@ func genBriefPlanWithSCtx(sctx sessionctx.Context, stmt ast.StmtNode) (planDiges
 	}
 	flat := core.FlattenPhysicalPlan(p, false)
 	_, digest := core.NormalizeFlatPlan(flat)
-	sctx.GetSessionVars().StmtCtx.IgnoreExplainIDSuffix = true // ignore operatorID to make the output simpler
+	// Rendering sets EXPLAIN flags on the plan's session. Restore them before
+	// the next candidate is optimized so ANALYZE keeps using executable paths.
+	sc := sctx.GetSessionVars().StmtCtx
+	inExplain, format, ignoreSuffix := sc.InExplainStmt, sc.ExplainFormat, sc.IgnoreExplainIDSuffix
+	defer func() {
+		sc.InExplainStmt, sc.ExplainFormat, sc.IgnoreExplainIDSuffix = inExplain, format, ignoreSuffix
+	}()
+	sc.IgnoreExplainIDSuffix = true // ignore operatorID to make the output simpler
 	plan := core.ExplainFlatPlanInRowFormat(flat, types.ExplainFormatBrief, false, nil)
 	hints := core.GenHintsFromFlatPlan(flat)
 

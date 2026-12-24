@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/util/fixcontrol"
 	"github.com/pingcap/tidb/pkg/sessionctx"
@@ -36,7 +37,7 @@ import (
 
 // PlanGenerator is used to generate new Plan Candidates for this specified query.
 type PlanGenerator interface {
-	Generate(stmtSCtx base.PlanContext, defaultSchema, sql, charset, collation, redactLog string) (plans []*BindingPlanInfo, err error)
+	Generate(stmtSCtx base.PlanContext, defaultSchema, sql, charset, collation, redactLog string, analyze bool) (plans []*BindingPlanInfo, err error)
 }
 
 // planGenerator implements PlanGenerator.
@@ -49,7 +50,7 @@ type planGenerator struct {
 // redactLog is the caller's tidb_redact_log value. Plan text must follow it:
 // pooled sessions otherwise keep the process default, which does not match the
 // session that issued EXPLAIN EXPLORE.
-func (g *planGenerator) Generate(stmtSCtx base.PlanContext, defaultSchema, sql, charset, collation, redactLog string) (plans []*BindingPlanInfo, err error) {
+func (g *planGenerator) Generate(stmtSCtx base.PlanContext, defaultSchema, sql, charset, collation, redactLog string, analyze bool) (plans []*BindingPlanInfo, err error) {
 	// TODO: only support SQL starting with SELECT for now, support other types of SQLs later.
 	// TODO: make this check more strict.
 	sql = strings.TrimSpace(sql)
@@ -64,6 +65,9 @@ func (g *planGenerator) Generate(stmtSCtx base.PlanContext, defaultSchema, sql, 
 		vars.EnableRedactLog = redactLog
 		defer func() { vars.EnableRedactLog = origRedactLog }()
 
+		// EXPLAIN privileges have already been checked. ANALYZE must plan the
+		// SELECT as it will execute, without hypothetical indexes.
+		vars.StmtCtx.InExplainStmt = !analyze
 		genedPlans, err := generatePlanWithSCtx(sctx, defaultSchema, sql, charset, collation)
 		if err != nil {
 			return err
@@ -313,7 +317,25 @@ func generatePlanWithSCtx(sctx sessionctx.Context, defaultSchema, sql, charset, 
 	}
 	indexHintOptions := extractSelectIndexHints(sctx, defaultSchema, stmt)
 	possibleNoDecorrelateQBs := extractNoDecorrelateQBs(stmt)
-	return breadthFirstPlanSearch(sctx, stmt, vars, fixes, possibleLeading2, indexHintOptions, possibleNoDecorrelateQBs)
+	plans, err = breadthFirstPlanSearch(sctx, stmt, vars, fixes, possibleLeading2, indexHintOptions, possibleNoDecorrelateQBs)
+	if err != nil {
+		return nil, err
+	}
+	// Only the first hint comment takes effect. Preserve SET_VAR values verbatim
+	// because RestoreOptimizerHints lowercases even string literals.
+	for _, h := range hint.ExtractTableHintsFromStmtNode(stmt, nil) {
+		if h.HintName.L != "set_var" {
+			continue
+		}
+		var buf strings.Builder
+		if err := h.Restore(format.NewRestoreCtx(format.DefaultRestoreFlags, &buf)); err != nil {
+			return nil, err
+		}
+		for _, plan := range plans {
+			plan.planHints += " " + buf.String()
+		}
+	}
+	return plans, nil
 }
 
 func breadthFirstPlanSearch(sctx sessionctx.Context, stmt ast.StmtNode,

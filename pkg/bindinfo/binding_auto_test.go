@@ -23,13 +23,16 @@ import (
 
 	"github.com/ngaut/pools"
 	"github.com/pingcap/tidb/pkg/bindinfo"
+	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	sem "github.com/pingcap/tidb/pkg/util/sem/compat"
 	semv2 "github.com/pingcap/tidb/pkg/util/sem/v2"
@@ -158,6 +161,11 @@ func TestExplainExplorePrivileges(t *testing.T) {
 	t.Run("Caller", testCheckBindingPrivileges)
 	t.Run("FilteredHistory", testExplainExploreBindings)
 	t.Run("SEM", testExplainExploreSEM)
+	t.Run("AnalyzeHypoIndex", testExplainExploreAnalyzeHypoIndex)
+	t.Run("SetVar", testExplainExploreSetVar)
+	t.Run("InvalidSetVar", testExplainExploreInvalidSetVar)
+	t.Run("MetadataError", testExplainExploreMetadataError)
+	t.Run("StaleRead", testExplainExploreStaleRead)
 }
 
 func testCheckBindingPrivileges(t *testing.T) {
@@ -327,6 +335,112 @@ func testExplainExploreSEM(t *testing.T) {
 		reader.MustQuery(history).Check(testkit.Rows())
 		require.Len(t, admin.MustQuery(history).Rows(), 1)
 	})
+}
+
+func testExplainExploreAnalyzeHypoIndex(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t1 (a int, b int, c int)")
+	tk.MustExec("insert into t1 values (1, 2, 3)")
+	const sql = "select /*+ hypo_index(t1, idx_a, a), use_index(t1, idx_a) */ a from t1 where a=1"
+	rows := tk.MustQuery("explain explore analyze " + sql).Rows()
+	require.NotEmpty(t, rows)
+	for _, row := range rows {
+		require.Equal(t, "1", row[5])
+		require.Contains(t, row[2], "TableFullScan")
+	}
+	// Without execution, hypothetical indexes remain valid for exploration.
+	rows = tk.MustQuery("explain explore " + sql).Rows()
+	require.NotEmpty(t, rows)
+	require.Contains(t, rows[0][2], "IndexRangeScan")
+	require.Equal(t, "0", rows[0][5])
+}
+
+func testExplainExploreSetVar(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int, key i(a) invisible)")
+	const sql = "select /*+ set_var(tidb_opt_use_invisible_indexes=ON), set_var(time_zone='Asia/Shanghai') */ * from t use index(i) where a=1"
+	tk.MustExec("create global binding using " + sql)
+	digest := tk.MustQuery("show global bindings").Rows()[0][9].(string)
+	require.Len(t, tk.MustQuery("explain explore '"+digest+"'").Rows(), 1)
+	rows := tk.MustQuery("explain explore " + sql).Rows()
+	require.Len(t, rows, 2)
+	require.Contains(t, rows[1][1], "tidb_opt_use_invisible_indexes")
+	// Only the first hint comment in the generated SQL is effective.
+	require.Contains(t, strings.SplitN(rows[1][12].(string), "*/", 2)[0], "Asia/Shanghai")
+
+	// Check restoration before another statement can reset the session.
+	pooled := testkit.NewTestKit(t, store)
+	pooled.MustExec("use test")
+	pooled.MustExec("set tidb_opt_use_invisible_indexes=off")
+	check := func(query string) error {
+		t.Helper()
+		stmt, err := parser.New().ParseOneStmt(query, "", "")
+		require.NoError(t, err)
+		err = bindinfo.CheckBindingPrivileges(pooled.Session(), stmt)
+		require.False(t, pooled.Session().GetSessionVars().OptimizerUseInvisibleIndexes)
+		return err
+	}
+	require.NoError(t, check(sql))
+	err := check(sql + " and missing_col=1")
+	require.True(t, plannererrors.ErrUnknownColumn.Equal(err), "got %v", err)
+}
+
+func testExplainExploreInvalidSetVar(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int)")
+	tk.MustExec("create global binding using select /*+ set_var(max_execution_time='oops') */ * from t")
+	digest := tk.MustQuery("show global bindings").Rows()[0][9].(string)
+	pooled := testkit.NewTestKit(t, store)
+	pooled.MustExec("set max_execution_time = 12345")
+	handle := bindinfo.NewBindingHandle(&mockSessionPool{pooled.Session()})
+	plans, err := handle.ExplorePlansForSQL(tk.Session().GetPlanCtx(), digest, false)
+	require.NoError(t, err)
+	require.Len(t, plans, 1)
+	require.EqualValues(t, 12345, pooled.Session().GetSessionVars().MaxExecutionTime)
+	require.Empty(t, pooled.Session().GetSessionVars().StmtCtx.SetVarHintRestore)
+
+	// A failed setter can still change the value, unlike a validation failure.
+	vars := pooled.Session().GetSessionVars()
+	require.NoError(t, vars.SetSystemVar(vardef.TiDBSnapshot, "12345"))
+	stmt, err := parser.New().ParseOneStmt("select /*+ set_var(tidb_snapshot='oops') */ 1", "", "")
+	require.NoError(t, err)
+	require.NoError(t, bindinfo.CheckBindingPrivileges(pooled.Session(), stmt))
+	require.EqualValues(t, 12345, vars.SnapshotTS)
+}
+
+func testExplainExploreMetadataError(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int)")
+	tk.MustExec("create global binding using select * from t where a=?")
+	digest := tk.MustQuery("show global bindings").Rows()[0][9].(string)
+	query := "explain explore '" + digest + "'"
+	require.Len(t, tk.MustQuery(query).Rows(), 1)
+	ok, is := infoschema.IsV2(dom.InfoSchema())
+	require.True(t, ok)
+	is.EvictTable(ast.NewCIStr("test"), ast.NewCIStr("t"))
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/infoschema/mockLoadTableInfoError", "return(true)")
+	require.ErrorContains(t, tk.QueryToErr(query), "mockLoadTableInfoError")
+}
+
+func testExplainExploreStaleRead(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	stmt, err := parser.New().ParseOneStmt("select * from mysql.tidb as of timestamp now(3) where variable_name=?", "", "")
+	require.NoError(t, err)
+	require.NoError(t, bindinfo.CheckBindingPrivileges(tk.Session(), stmt))
+	// No executor resets the session between validation and its next borrower.
+	vars := tk.Session().GetSessionVars()
+	require.False(t, vars.StmtCtx.IsStaleness)
+	require.False(t, vars.TxnCtx.IsStaleness)
+	require.Zero(t, vars.TxnCtx.StaleReadTs)
 }
 
 func TestExplainExploreIndexHintWithAlias(t *testing.T) {
