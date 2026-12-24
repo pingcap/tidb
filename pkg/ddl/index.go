@@ -2658,9 +2658,14 @@ func checkDropIndex(sctx sessionctx.Context, infoCache *infoschema.InfoCache, t 
 		}
 
 		// Check that drop primary index will not cause invisible implicit primary index.
-		if err := checkInvisibleIndexesOnPK(tblInfo, []*model.IndexInfo{indexInfo}, job); err != nil {
-			job.State = model.JobStateCancelled
-			return nil, nil, false, errors.Trace(err)
+		// The primary key that replaces this one may not exist yet while the job can still be
+		// reverted. It does when the drop starts, and the check runs then.
+		replacing := job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible && job.MultiSchemaInfo.AddsPrimaryKey
+		if !replacing {
+			if err := checkInvisibleIndexesOnPK(tblInfo, []*model.IndexInfo{indexInfo}, job); err != nil {
+				job.State = model.JobStateCancelled
+				return nil, nil, false, errors.Trace(err)
+			}
 		}
 
 		// The atomic commit batch applies earlier DROP FOREIGN KEY clauses.

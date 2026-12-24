@@ -1112,6 +1112,22 @@ func TestMultiSchemaChangeReplacePrimaryKey(t *testing.T) {
 		"PRIMARY a", "PRIMARY b", "PRIMARY c", "k_c c"))
 	tk.MustExec("admin check table t")
 
+	// Without the old key, an invisible unique index would be the implicit primary key.
+	for _, sql := range []string{
+		"alter table t drop primary key, add primary key (c)",
+		"alter table t add primary key (c), drop primary key",
+	} {
+		tk.MustExec("drop table t")
+		tk.MustExec("create table t (a int not null, b int not null, c int not null, primary key (a) nonclustered, unique key u (b) invisible)")
+		tk.MustExec("insert into t values (1, 2, 3), (4, 5, 6)")
+		tk.MustGetErrCode("alter table t drop primary key", errno.ErrPKIndexCantBeInvisible)
+		tk.MustGetErrCode("alter table t drop primary key, add index k_c (c)", errno.ErrPKIndexCantBeInvisible)
+		tk.MustExec(sql)
+		tk.MustQuery("select index_name, column_name from information_schema.statistics " +
+			"where table_schema = 'test' and table_name = 't' order by index_name").Check(testkit.Rows("PRIMARY c", "u b"))
+		tk.MustExec("admin check table t")
+	}
+
 	// A clustered primary key is the row handle and cannot be replaced online.
 	tk.MustExec("drop table t")
 	tk.MustExec("create table t (a int, b int, c int, primary key (a, b) clustered)")
