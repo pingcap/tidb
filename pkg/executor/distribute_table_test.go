@@ -424,4 +424,21 @@ func TestCancelDistributionJob(t *testing.T) {
 	cli.jobs = append(cli.jobs, job)
 	_, err = tk.Exec("cancel distribution job 1")
 	require.NoError(t, err)
+
+	// Without SUPER, the user needs the ALTER privilege on the table of the job.
+	job["alias"] = "test.t1."
+	cli.On("GetSchedulerConfig", mock.Anything, schedulerName).Return(nil, nil)
+	tk.MustExec("create table t1(a int)")
+	user := newDistributionUser(t, store, tk)
+	tk.MustExec("grant select on test.t1 to 'dist_user'@'localhost'")
+	for _, sql := range []string{"cancel distribution job 1", "cancel distribution job 2"} {
+		require.EqualError(t, user.ExecToErr(sql),
+			"[planner:1227]Access denied; you need (at least one of) the SUPER or ALTER privilege(s) for this operation")
+	}
+	cli.AssertNumberOfCalls(t, "CancelSchedulerJob", 2)
+	tk.MustExec("grant alter on test.t1 to 'dist_user'@'localhost'")
+	user.MustExec("cancel distribution job 1")
+	tk.MustExec("revoke alter on test.t1 from 'dist_user'@'localhost'")
+	tk.MustExec("grant super on *.* to 'dist_user'@'localhost'")
+	user.MustExec("cancel distribution job 1")
 }

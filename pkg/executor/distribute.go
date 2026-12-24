@@ -28,9 +28,12 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	pdhttp "github.com/tikv/pd/client/http"
 	"go.uber.org/zap"
@@ -263,5 +266,38 @@ func (e *CancelDistributionJobExec) Next(ctx context.Context, _ *chunk.Chunk) er
 		return nil
 	}
 	e.done = true
+	if err := e.checkPrivilege(ctx); err != nil {
+		return err
+	}
 	return infosync.CancelSchedulerJob(ctx, schedulerName, e.jobID)
+}
+
+// checkPrivilege requires SUPER, or the ALTER privilege that DISTRIBUTE TABLE required for the table of the job.
+func (e *CancelDistributionJobExec) checkPrivilege(ctx context.Context) error {
+	pm := privilege.GetPrivilegeManager(e.Ctx())
+	activeRoles := e.Ctx().GetSessionVars().ActiveRoles
+	if pm == nil || pm.RequestVerification(activeRoles, "", "", "", mysql.SuperPriv) {
+		return nil
+	}
+	jobs, err := getDistributionJobs(ctx)
+	if err != nil {
+		return err
+	}
+	keyspaceID, inKeyspace := distributionKeyspaceID(e.Ctx().GetStore())
+	for _, job := range jobs {
+		if jobID, ok := job["job-id"].(float64); !ok || uint64(jobID) != e.jobID {
+			continue
+		}
+		alias, ok := job["alias"].(string)
+		if ok && inKeyspace {
+			alias, ok = trimDistributionAliasKeyspace(alias, keyspaceID)
+		}
+		names := strings.Split(alias, ".")
+		if ok && len(names) == 3 && pm.RequestVerification(activeRoles, names[0], names[1], "", mysql.AlterPriv) {
+			return nil
+		}
+		break
+	}
+	// Return the same error for an unknown job, so that the user cannot find the jobs of other users.
+	return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or ALTER")
 }
