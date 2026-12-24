@@ -1064,6 +1064,87 @@ func TestTableLocksDisable(t *testing.T) {
 	tk.MustQuery("SHOW WARNINGS").Check(testkit.Rows("Warning 1235 UNLOCK TABLES is not supported. To enable this experimental feature, set 'enable-table-lock' in the configuration file."))
 }
 
+// TestUnlockTablesWithoutTableLocks tests that UNLOCK TABLES does not commit the
+// current transaction when the session holds no table locks, which is the MySQL
+// behavior. See https://github.com/pingcap/tidb/issues/74398.
+func TestUnlockTablesWithoutTableLocks(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk2 := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk2.MustExec("use test")
+	tk.MustExec("create table t (a int primary key)")
+
+	defer config.RestoreFunc()()
+	for _, enableTableLock := range []bool{true, false} {
+		config.UpdateGlobal(func(conf *config.Config) {
+			conf.EnableTableLock = enableTableLock
+		})
+		for _, txnMode := range []string{"pessimistic", "optimistic"} {
+			comment := fmt.Sprintf("enable-table-lock=%v, txn mode=%s", enableTableLock, txnMode)
+			tk.MustExec("set @@tidb_txn_mode = '" + txnMode + "'")
+			tk.MustExec("truncate table t")
+
+			// BEGIN; INSERT; UNLOCK TABLES; ROLLBACK should roll back the insert.
+			tk.MustExec("begin")
+			tk.MustExec("insert into t values (1)")
+			tk.MustExec("unlock tables")
+			require.True(t, tk.Session().GetSessionVars().InTxn(), comment)
+			tk2.MustQuery("select * from t").Check(testkit.Rows())
+			tk.MustExec("rollback")
+			tk.MustQuery("select * from t").Check(testkit.Rows())
+
+			// The same with autocommit = 0.
+			tk.MustExec("set @@autocommit = 0")
+			tk.MustExec("insert into t values (2)")
+			tk.MustExec("unlock tables")
+			tk.MustExec("rollback")
+			tk.MustExec("set @@autocommit = 1")
+			tk.MustQuery("select * from t").Check(testkit.Rows())
+
+			// The statement sequence used by `mysqldump --single-transaction`.
+			tk.MustExec("insert into t values (3)")
+			tk.MustExec("set session transaction isolation level repeatable read")
+			tk.MustExec("start transaction with consistent snapshot")
+			tk.MustExec("unlock tables")
+			tk2.MustExec("insert into t values (4)")
+			tk.MustExec("savepoint sp")
+			tk.MustQuery("select * from t").Check(testkit.Rows("3"))
+			tk.MustExec("rollback to savepoint sp")
+			tk.MustQuery("select * from t").Check(testkit.Rows("3"))
+			tk.MustExec("release savepoint sp")
+			tk.MustExec("commit")
+			tk.MustQuery("select * from t").Sort().Check(testkit.Rows("3", "4"))
+
+			// Savepoints created before UNLOCK TABLES survive it.
+			tk.MustExec("begin")
+			tk.MustExec("savepoint sp")
+			tk.MustExec("insert into t values (5)")
+			tk.MustExec("unlock tables")
+			tk.MustExec("rollback to savepoint sp")
+			tk.MustExec("commit")
+			tk.MustQuery("select * from t").Sort().Check(testkit.Rows("3", "4"))
+		}
+	}
+
+	// When tables are locked by LOCK TABLES, UNLOCK TABLES still implicitly
+	// commits the current transaction.
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.EnableTableLock = true
+	})
+	tk.MustExec("truncate table t")
+	tk.MustExec("set @@autocommit = 0")
+	tk.MustExec("lock tables t write")
+	tk.MustExec("insert into t values (1)")
+	tk.MustExec("unlock tables")
+	tk.MustExec("rollback")
+	tk.MustExec("set @@autocommit = 1")
+	tk.MustQuery("select * from t").Check(testkit.Rows("1"))
+	require.False(t, tk.Session().HasLockedTables())
+	tbl := external.GetTableByName(t, tk, "test", "t")
+	require.Nil(t, tbl.Meta().Lock)
+}
+
 func TestAutoRandom(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
