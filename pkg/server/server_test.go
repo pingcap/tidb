@@ -140,21 +140,24 @@ func TestGetConAttrs(t *testing.T) {
 	cc.SetCtx(&TiDBContext{Session: tk.Session(), stmts: make(map[int]*TiDBStatement)})
 	server.registerConn(cc)
 
+	// TestKit assigns connection IDs from a process-wide generator, so do not assume ID 1.
+	connID := tk.Session().GetSessionVars().ConnectionID
+
 	// Get attributes for all clients
 	attrs := server.GetConAttrs(nil)
-	require.Equal(t, attrs[1]["_client_name"], "tidb_test")
+	require.Equal(t, attrs[connID]["_client_name"], "tidb_test")
 
-	// Get attributes for userA@foo.example.com, which should have results for connID 1.
+	// Get attributes for userA@foo.example.com, which should have results for this connection.
 	userA := &auth.UserIdentity{Username: "userA", Hostname: "foo.example.com"}
 	attrs = server.GetConAttrs(userA)
-	require.Equal(t, attrs[1]["_client_name"], "tidb_test")
-	_, hasClientName := attrs[1]
+	require.Equal(t, attrs[connID]["_client_name"], "tidb_test")
+	_, hasClientName := attrs[connID]
 	require.True(t, hasClientName)
 
-	// Get attributes for userB@foo.example.com, which should NOT have results for connID 1.
+	// Get attributes for userB@foo.example.com, which should NOT have results for this connection.
 	userB := &auth.UserIdentity{Username: "userB", Hostname: "foo.example.com"}
 	attrs = server.GetConAttrs(userB)
-	_, hasClientName = attrs[1]
+	_, hasClientName = attrs[connID]
 	require.False(t, hasClientName)
 
 	newConn := func(connID uint64, gwConnID string) *clientConn {
