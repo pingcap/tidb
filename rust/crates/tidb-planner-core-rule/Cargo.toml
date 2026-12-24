@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 hashbrown.workspace = true
+smallvec = { workspace = true }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-expr = { path = "../tidb-expr" }

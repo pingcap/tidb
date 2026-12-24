@@ -12451,6 +12451,7 @@ name = "tidb-planner-core-rule"
 version = "0.0.0"
 dependencies = [
  "hashbrown 0.17.1",
+ "smallvec",
  "tidb-allocator-stats",
  "tidb-ast",
  "tidb-breakpoint",
