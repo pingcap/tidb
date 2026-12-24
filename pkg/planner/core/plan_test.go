@@ -1290,4 +1290,11 @@ func TestUnsupportedStatementDoesNotLeakInternalType(t *testing.T) {
 		require.NotContains(t, err.Error(), "resolve.NodeW")
 		require.NotContains(t, err.Error(), "*ast.")
 	}
+
+	tk.MustExec("set @@tidb_redact_log = ON")
+	redactedSQL := "call nonexistent_procedure_xyz('private-value')"
+	tk.MustGetErrCode(redactedSQL, errno.ErrNotSupportedYet)
+	err := tk.ExecToErr(redactedSQL)
+	require.ErrorContains(t, err, "doesn't yet support")
+	require.NotContains(t, err.Error(), "private-value")
 }

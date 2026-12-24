@@ -787,7 +787,7 @@ func (b *PlanBuilder) Build(ctx context.Context, node *resolve.NodeW) (p base.Pl
 	}
 	// Return a MySQL-compatible diagnostic instead of leaking internal Go types
 	// (such as *resolve.NodeW) for statements the planner does not support.
-	stmt := node.Node.Text()
+	stmt := parser.Normalize(node.Node.Text(), b.ctx.GetSessionVars().EnableRedactLog)
 	if stmt == "" {
 		stmt = "this statement"
 	}
