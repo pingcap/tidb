@@ -95,6 +95,61 @@ func TestExpressionSemanticEqual(t *testing.T) {
 	require.True(t, ExpressionsSemanticEqual(o1, o2))
 }
 
+func TestPredicateCompatibility(t *testing.T) {
+	ctx := mock.NewContext()
+	fn := func(name string, args ...Expression) Expression {
+		expr, err := NewFunctionBase(ctx, name, types.NewFieldType(mysql.TypeUnspecified), args...)
+		require.NoError(t, err)
+		return expr
+	}
+	col := func(id int64, tp byte, flags uint) *Column {
+		ft := types.NewFieldType(tp)
+		ft.AddFlag(flags)
+		return &Column{ID: id, UniqueID: ctx.AllocPlanColumnID(), RetType: ft}
+	}
+
+	a, b := col(1, mysql.TypeLong, 0), col(2, mysql.TypeLong, 0)
+	wideA, wideB := col(1, mysql.TypeLonglong, 0), col(2, mysql.TypeLonglong, 0)
+	unsignedA := col(1, mysql.TypeLonglong, mysql.UnsignedFlag)
+	notNullA := col(1, mysql.TypeLong, mysql.NotNullFlag|mysql.NoDefaultValueFlag)
+	one := newLonglong(1)
+	for _, op := range []string{ast.Plus, ast.Minus, ast.Mul} {
+		before, after := fn(op, a, b), fn(op, wideA, wideB)
+		require.True(t, IsPredicateCompatible(fn(ast.Abs, before), fn(ast.Abs, after)), op)
+		require.False(t, IsPredicateCompatible(before, fn(op, wideA, col(2, mysql.TypeLonglong, mysql.UnsignedFlag))), op)
+		require.False(t, IsPredicateCompatible(before, fn(op, unsignedA, b)), op)
+		require.False(t, IsPredicateCompatible(after, before), op)
+		require.False(t, IsPredicateCompatible(fn(op, notNullA, b), after), op)
+	}
+	for _, op := range []string{ast.EQ, ast.NE, ast.NullEQ, ast.LT, ast.LE, ast.GT, ast.GE} {
+		require.True(t, IsPredicateCompatible(fn(op, a, b), fn(op, wideA, wideB)), op)
+		require.True(t, IsPredicateCompatible(fn(op, notNullA, one), fn(op, a, one)), op)
+	}
+	// A comparison can become nullable without changing its truth value on
+	// existing rows, but this does not allow arbitrary bare-column filters.
+	negated := func(c *Column) Expression {
+		return fn(ast.UnaryNot, fn(ast.LogicOr, fn(ast.GT, c, one), fn(ast.IsNull, b)))
+	}
+	require.True(t, IsPredicateCompatible(negated(notNullA), negated(a)))
+	require.False(t, IsPredicateCompatible(fn(ast.UnaryNot, notNullA), fn(ast.UnaryNot, a)))
+	require.True(t, IsPredicateCompatible(fn(ast.IsNull, a), fn(ast.IsNull, wideA)))
+	require.False(t, IsPredicateCompatible(fn(ast.IsNull, notNullA), fn(ast.IsNull, wideA)))
+	require.False(t, IsPredicateCompatible(fn(ast.Abs, a), fn(ast.Abs, wideA)))
+	require.False(t, IsPredicateCompatible(fn(ast.GT, a, one), fn(ast.GT, wideB, one)))
+	require.False(t, IsPredicateCompatible(fn(ast.GT, a, one), fn(ast.GT, wideA, newLonglong(2))))
+	require.False(t, IsPredicateCompatible(fn(ast.GT, a, one), fn(ast.LT, wideA, one)))
+	require.False(t, IsPredicateCompatible(fn(ast.GT, a, one), fn(ast.GT, col(1, mysql.TypeDouble, 0), one)))
+
+	s := col(1, mysql.TypeVarchar, 0)
+	s.RetType.SetFlen(8)
+	longer := col(1, mysql.TypeVarchar, 0)
+	longer.RetType.SetFlen(16)
+	lit := newString("abc", s.RetType.GetCollate())
+	require.True(t, IsPredicateCompatible(fn(ast.EQ, s, lit), fn(ast.EQ, longer, lit)))
+	require.True(t, IsPredicateCompatible(fn(ast.IsNull, s), fn(ast.IsNull, longer)))
+	require.False(t, IsPredicateCompatible(fn(ast.Length, s), fn(ast.Length, longer)))
+}
+
 func TestScalarFunction(t *testing.T) {
 	ctx := mock.NewContext()
 	a := &Column{

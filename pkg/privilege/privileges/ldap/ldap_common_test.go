@@ -16,19 +16,23 @@ package ldap
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	_ "embed"
+	"errors"
 	"io"
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	ber "github.com/go-asn1-ber/asn1-ber"
 	"github.com/go-ldap/ldap/v3"
 	"github.com/ngaut/pools"
+	"github.com/pingcap/tidb/pkg/privilege/conn"
 	"github.com/stretchr/testify/require"
 )
 
@@ -277,7 +281,13 @@ func TestLDAPStartTLSTimeout(t *testing.T) {
 	var ln net.Listener
 	startListen := make(chan struct{})
 	afterTimeout := make(chan struct{})
-	defer close(afterTimeout)
+	closeAfterTimeout := sync.OnceFunc(func() {
+		close(afterTimeout)
+	})
+	defer closeAfterTimeout()
+	closeListener := sync.OnceFunc(func() {
+		_ = ln.Close()
+	})
 
 	// this test only tests whether the LDAP with LTS enabled will fallback from StartTLS
 	startListenErr := make(chan error, 1)
@@ -295,18 +305,22 @@ func TestLDAPStartTLSTimeout(t *testing.T) {
 		startListen <- struct{}{}
 
 		conn, err := ln.Accept()
-		require.NoError(t, err)
+		if err != nil {
+			return
+		}
 
 		<-afterTimeout
 		require.NoError(t, conn.Close())
 
 		// close the server
-		require.NoError(t, ln.Close())
+		closeListener()
 	}()
 
 	require.NoError(t, <-startListenErr)
 	<-startListen
 	defer func() {
+		closeAfterTimeout()
+		closeListener()
 		serverWg.Wait()
 	}()
 
@@ -326,9 +340,512 @@ func TestLDAPStartTLSTimeout(t *testing.T) {
 
 	now := time.Now()
 	_, err = impl.connectionFactory()
-	afterTimeout <- struct{}{}
 	dur := time.Since(now)
-	require.Greater(t, dur, 2*time.Second)
-	require.Less(t, dur, 3*time.Second)
+	closeAfterTimeout()
+	require.GreaterOrEqual(t, dur, ldapTimeout)
+	require.Less(t, dur, 2*ldapTimeout)
 	require.ErrorContains(t, err, "connection timed out")
+}
+
+type mockAuthConn struct {
+	packets    [][]byte
+	nextPacket int
+	written    [][]byte
+	flushCount int
+}
+
+var _ conn.AuthConn = (*mockAuthConn)(nil)
+
+func (m *mockAuthConn) WriteAuthMoreData(data []byte) error {
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	m.written = append(m.written, cp)
+	return nil
+}
+
+func (m *mockAuthConn) ReadPacket() ([]byte, error) {
+	if m.nextPacket >= len(m.packets) {
+		return nil, errors.New("unexpected ReadPacket call")
+	}
+	pkt := m.packets[m.nextPacket]
+	m.nextPacket++
+	return pkt, nil
+}
+
+func (m *mockAuthConn) Flush(_ context.Context) error {
+	m.flushCount++
+	return nil
+}
+
+type mockBindStep struct {
+	resultCode int64
+	serverCred []byte
+}
+
+type mockLDAPConfig struct {
+	method             string
+	searchAttr         string
+	searchDN           string
+	steps              []mockBindStep
+	whoAmIResultCode   int64
+	whoAmIIncludeValue bool
+	whoAmIAuthzID      string
+}
+
+type mockLDAPServer struct {
+	impl          *ldapSASLAuthImpl
+	factoryCount  atomic.Int32
+	saslBindCount atomic.Int32
+	whoAmICount   atomic.Int32
+	peerErrors    chan error
+}
+
+func newMockLDAPServer(t *testing.T, cfg mockLDAPConfig) *mockLDAPServer {
+	t.Helper()
+	srv := &mockLDAPServer{
+		impl: &ldapSASLAuthImpl{
+			ldapAuthImpl: &ldapAuthImpl{
+				bindRootDN:  "cn=root,dc=example,dc=com",
+				bindRootPWD: "secret",
+				bindBaseDN:  "dc=example,dc=com",
+				searchAttr:  cfg.searchAttr,
+			},
+			saslAuthMethod: cfg.method,
+		},
+		peerErrors: make(chan error, 8),
+	}
+	if srv.impl.searchAttr == "" {
+		srv.impl.searchAttr = "uid"
+	}
+
+	var mu sync.Mutex
+	var clients []*ldap.Conn
+	var peers []net.Conn
+	var wg sync.WaitGroup
+
+	srv.impl.ldapConnectionPool = pools.NewResourcePool(func() (pools.Resource, error) {
+		srv.factoryCount.Add(1)
+		client, peer := net.Pipe()
+		ldapConn := ldap.NewConn(client, false)
+		ldapConn.Start()
+		ldapConn.SetTimeout(ldapTimeout)
+		mu.Lock()
+		clients = append(clients, ldapConn)
+		peers = append(peers, peer)
+		mu.Unlock()
+
+		wg.Go(func() {
+			stepIdx := 0
+			for {
+				request, err := ber.ReadPacket(peer)
+				if err != nil {
+					srv.peerErrors <- err
+					return
+				}
+				if len(request.Children) < 2 {
+					srv.peerErrors <- errors.New("invalid mock LDAP request")
+					return
+				}
+				msgID := request.Children[0]
+				op := request.Children[1]
+
+				switch op.Tag {
+				case ldap.ApplicationBindRequest:
+					resultCode := int64(ldap.LDAPResultSuccess)
+					var serverCred []byte
+					if len(op.Children) >= 3 && op.Children[2].Tag == 3 {
+						srv.saslBindCount.Add(1)
+						if stepIdx < len(cfg.steps) {
+							resultCode = cfg.steps[stepIdx].resultCode
+							serverCred = cfg.steps[stepIdx].serverCred
+						}
+						stepIdx++
+					}
+					resp := ber.NewSequence("LDAP response")
+					resp.AppendChild(msgID)
+					bindResp := ber.Encode(ber.ClassApplication, ber.TypeConstructed, ldap.ApplicationBindResponse, nil, "Bind response")
+					bindResp.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagEnumerated, resultCode, "Result code"))
+					bindResp.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "", "Matched DN"))
+					bindResp.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "", "Diagnostic message"))
+					if serverCred != nil {
+						bindResp.AppendChild(ber.NewString(ber.ClassContext, ber.TypePrimitive, ber.TagObjectDescriptor, string(serverCred), "Server SASL creds"))
+					}
+					resp.AppendChild(bindResp)
+					if _, err = peer.Write(resp.Bytes()); err != nil {
+						srv.peerErrors <- err
+						return
+					}
+				case ldap.ApplicationSearchRequest:
+					entryResp := ber.NewSequence("LDAP response")
+					entryResp.AppendChild(msgID)
+					entry := ber.Encode(ber.ClassApplication, ber.TypeConstructed, ldap.ApplicationSearchResultEntry, nil, "Search entry")
+					entry.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, cfg.searchDN, "Object Name"))
+					entry.AppendChild(ber.NewSequence("Attributes"))
+					entryResp.AppendChild(entry)
+					if _, err = peer.Write(entryResp.Bytes()); err != nil {
+						srv.peerErrors <- err
+						return
+					}
+
+					doneResp := ber.NewSequence("LDAP response")
+					doneResp.AppendChild(msgID)
+					done := ber.Encode(ber.ClassApplication, ber.TypeConstructed, ldap.ApplicationSearchResultDone, nil, "Search done")
+					done.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagEnumerated, ldap.LDAPResultSuccess, "Result code"))
+					done.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "", "Matched DN"))
+					done.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "", "Diagnostic message"))
+					doneResp.AppendChild(done)
+					if _, err = peer.Write(doneResp.Bytes()); err != nil {
+						srv.peerErrors <- err
+						return
+					}
+				case ldap.ApplicationExtendedRequest:
+					srv.whoAmICount.Add(1)
+					resp := ber.NewSequence("LDAP response")
+					resp.AppendChild(msgID)
+					extResp := ber.Encode(ber.ClassApplication, ber.TypeConstructed, ldap.ApplicationExtendedResponse, nil, "Extended response")
+					extResp.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagEnumerated, cfg.whoAmIResultCode, "Result code"))
+					extResp.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "", "Matched DN"))
+					extResp.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "", "Diagnostic message"))
+					if cfg.whoAmIIncludeValue {
+						extResp.AppendChild(ber.NewString(ber.ClassContext, ber.TypePrimitive, 11, cfg.whoAmIAuthzID, "Response value"))
+					}
+					resp.AppendChild(extResp)
+					if _, err = peer.Write(resp.Bytes()); err != nil {
+						srv.peerErrors <- err
+						return
+					}
+				default:
+					srv.peerErrors <- errors.New("unexpected mock LDAP op")
+					return
+				}
+			}
+		})
+		return ldapConn, nil
+	}, 1, 1, 0)
+
+	t.Cleanup(func() {
+		mu.Lock()
+		peerCopy := append([]net.Conn(nil), peers...)
+		clientCopy := append([]*ldap.Conn(nil), clients...)
+		mu.Unlock()
+		for _, peer := range peerCopy {
+			_ = peer.Close()
+		}
+		for _, client := range clientCopy {
+			client.Close()
+		}
+		wg.Wait()
+		srv.impl.ldapConnectionPool.Close()
+	})
+
+	return srv
+}
+
+func assertDiscardedConnection(t *testing.T, srv *mockLDAPServer) {
+	t.Helper()
+	select {
+	case err := <-srv.peerErrors:
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	case <-time.After(time.Second):
+		t.Fatal("LDAP peer did not observe connection closure")
+	}
+	require.EqualValues(t, 1, srv.impl.ldapConnectionPool.Available())
+	before := srv.factoryCount.Load()
+	nextConn, err := srv.impl.ldapConnectionPool.Get()
+	require.NoError(t, err)
+	srv.impl.ldapConnectionPool.Put(nextConn)
+	require.Equal(t, before+1, srv.factoryCount.Load())
+}
+
+func TestLDAPBindSteps(t *testing.T) {
+	twoStep := []mockBindStep{
+		{resultCode: ldap.LDAPResultSaslBindInProgress, serverCred: []byte("challenge-1")},
+		{resultCode: ldap.LDAPResultSuccess, serverCred: []byte("final-token")},
+	}
+
+	t.Run("scram_sha256_match", func(t *testing.T) {
+		srv := newMockLDAPServer(t, mockLDAPConfig{
+			method:             SASLAuthMethodSCRAMSHA256,
+			searchAttr:         "uid",
+			steps:              twoStep,
+			whoAmIIncludeValue: true,
+			whoAmIAuthzID:      "dn:uid=alice,ou=people,dc=example,dc=com",
+		})
+		ac := &mockAuthConn{packets: [][]byte{[]byte("client-final")}}
+
+		err := srv.impl.AuthLDAPSASL("alice", "+ou=people,dc=example,dc=com", []byte("n,,n=alice,r=clientnonce"), ac)
+		require.NoError(t, err)
+		require.Equal(t, [][]byte{[]byte("challenge-1"), []byte("final-token")}, ac.written)
+		require.Equal(t, 2, ac.flushCount)
+		require.Equal(t, int32(2), srv.saslBindCount.Load())
+		require.Equal(t, int32(1), srv.whoAmICount.Load())
+		require.EqualValues(t, 1, srv.impl.ldapConnectionPool.Available())
+		reused, err := srv.impl.ldapConnectionPool.Get()
+		require.NoError(t, err)
+		srv.impl.ldapConnectionPool.Put(reused)
+		require.Equal(t, int32(1), srv.factoryCount.Load())
+	})
+
+	t.Run("scram_sha256_dn_mismatch", func(t *testing.T) {
+		srv := newMockLDAPServer(t, mockLDAPConfig{
+			method:             SASLAuthMethodSCRAMSHA256,
+			searchAttr:         "uid",
+			steps:              twoStep,
+			whoAmIIncludeValue: true,
+			whoAmIAuthzID:      "dn:uid=bob,ou=people,dc=example,dc=com",
+		})
+		ac := &mockAuthConn{packets: [][]byte{[]byte("client-final")}}
+
+		err := srv.impl.AuthLDAPSASL("alice", "+ou=people,dc=example,dc=com", []byte("n,a=bob,n=bob,r=clientnonce"), ac)
+		require.Error(t, err)
+		require.Equal(t, [][]byte{[]byte("challenge-1")}, ac.written)
+		require.Equal(t, int32(1), srv.whoAmICount.Load())
+		assertDiscardedConnection(t, srv)
+	})
+
+	t.Run("bind_step_error_discards_conn", func(t *testing.T) {
+		srv := newMockLDAPServer(t, mockLDAPConfig{
+			method:     SASLAuthMethodSCRAMSHA256,
+			searchAttr: "uid",
+			steps: []mockBindStep{
+				{resultCode: ldap.LDAPResultSaslBindInProgress, serverCred: []byte("challenge-1")},
+				{resultCode: ldap.LDAPResultInvalidCredentials},
+			},
+		})
+		ac := &mockAuthConn{packets: [][]byte{[]byte("client-final")}}
+
+		err := srv.impl.AuthLDAPSASL("alice", "+ou=people,dc=example,dc=com", []byte("n,,n=alice,r=clientnonce"), ac)
+		require.Error(t, err)
+		require.Equal(t, [][]byte{[]byte("challenge-1")}, ac.written)
+		require.Equal(t, int32(0), srv.whoAmICount.Load())
+		assertDiscardedConnection(t, srv)
+	})
+
+	t.Run("read_packet_error_discards_conn", func(t *testing.T) {
+		srv := newMockLDAPServer(t, mockLDAPConfig{
+			method:     SASLAuthMethodGSSAPI,
+			searchAttr: "uid",
+			steps:      twoStep,
+		})
+		ac := &mockAuthConn{}
+
+		err := srv.impl.AuthLDAPSASL("alice", "uid=alice,ou=people,dc=example,dc=com", []byte("gss-step-1"), ac)
+		require.Error(t, err)
+		require.Equal(t, [][]byte{[]byte("challenge-1")}, ac.written)
+		require.Equal(t, int32(0), srv.whoAmICount.Load())
+		assertDiscardedConnection(t, srv)
+	})
+
+	t.Run("gssapi_dn_canonical_match", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			dn      string
+			authzID string
+		}{
+			{
+				name:    "case_and_spacing",
+				dn:      "uid=alice,ou=people,dc=example,dc=com",
+				authzID: "  DN: UID = Alice , OU = People , DC = Example , DC = Com  ",
+			},
+			{
+				name:    "multi_valued_rdn_order",
+				dn:      "cn=alice+uid=alice,dc=example,dc=com",
+				authzID: "dn:uid=alice+cn=alice,dc=example,dc=com",
+			},
+			{
+				name:    "escaped_trailing_space",
+				dn:      `uid=alice,ou=People\ `,
+				authzID: `dn:uid=alice,ou=People\ `,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := newMockLDAPServer(t, mockLDAPConfig{
+					method:             SASLAuthMethodGSSAPI,
+					searchAttr:         "uid",
+					steps:              twoStep,
+					whoAmIIncludeValue: true,
+					whoAmIAuthzID:      tc.authzID,
+				})
+				ac := &mockAuthConn{packets: [][]byte{[]byte("gss-step-2")}}
+
+				err := srv.impl.AuthLDAPSASL("alice", tc.dn, []byte("gss-step-1"), ac)
+				require.NoError(t, err)
+				require.Equal(t, [][]byte{[]byte("challenge-1"), []byte("final-token")}, ac.written)
+				require.Equal(t, int32(1), srv.whoAmICount.Load())
+				require.EqualValues(t, 1, srv.impl.ldapConnectionPool.Available())
+				reused, err := srv.impl.ldapConnectionPool.Get()
+				require.NoError(t, err)
+				srv.impl.ldapConnectionPool.Put(reused)
+				require.Equal(t, int32(1), srv.factoryCount.Load())
+			})
+		}
+	})
+
+	t.Run("gssapi_dn_mismatch", func(t *testing.T) {
+		srv := newMockLDAPServer(t, mockLDAPConfig{
+			method:             SASLAuthMethodGSSAPI,
+			searchAttr:         "uid",
+			steps:              twoStep,
+			whoAmIIncludeValue: true,
+			whoAmIAuthzID:      "dn:uid=bob,ou=people,dc=example,dc=com",
+		})
+		ac := &mockAuthConn{packets: [][]byte{[]byte("gss-step-2")}}
+
+		err := srv.impl.AuthLDAPSASL("alice", "uid=alice,ou=people,dc=example,dc=com", []byte("gss-step-1"), ac)
+		require.Error(t, err)
+		require.Equal(t, [][]byte{[]byte("challenge-1")}, ac.written)
+		require.Equal(t, int32(1), srv.whoAmICount.Load())
+		assertDiscardedConnection(t, srv)
+	})
+
+	t.Run("openldap_cn_auth_match", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			method     string
+			userName   string
+			dn         string
+			clientCred []byte
+			authzID    string
+		}{
+			{
+				name:       "plus_cn_auth_scram",
+				method:     SASLAuthMethodSCRAMSHA256,
+				userName:   "alice",
+				dn:         "+cn=scram-sha-256,cn=auth",
+				clientCred: []byte("n,,n=alice,r=clientnonce"),
+				authzID:    "dn:uid=alice,cn=scram-sha-256,cn=auth",
+			},
+			{
+				name:       "plus_cn_auth_gssapi_realm",
+				method:     SASLAuthMethodGSSAPI,
+				userName:   "alice",
+				dn:         "+cn=example.com,cn=gssapi,cn=auth",
+				clientCred: []byte("gss-step-1"),
+				authzID:    "dn:uid=alice,cn=example.com,cn=gssapi,cn=auth",
+			},
+			{
+				name:       "explicit_cn_auth",
+				method:     SASLAuthMethodGSSAPI,
+				userName:   "alice",
+				dn:         "uid=alice_ldap,cn=example.com,cn=gssapi,cn=auth",
+				clientCred: []byte("gss-step-1"),
+				authzID:    "dn:uid=alice_ldap,cn=example.com,cn=gssapi,cn=auth",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := newMockLDAPServer(t, mockLDAPConfig{
+					method:             tc.method,
+					searchAttr:         "uid",
+					steps:              twoStep,
+					whoAmIIncludeValue: true,
+					whoAmIAuthzID:      tc.authzID,
+				})
+				ac := &mockAuthConn{packets: [][]byte{[]byte("step-2")}}
+
+				err := srv.impl.AuthLDAPSASL(tc.userName, tc.dn, tc.clientCred, ac)
+				require.NoError(t, err)
+				require.Equal(t, [][]byte{[]byte("challenge-1"), []byte("final-token")}, ac.written)
+			})
+		}
+	})
+
+	t.Run("openldap_cn_auth_mismatch", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			dn      string
+			authzID string
+		}{
+			{
+				name:    "cn_auth_against_ou_dn",
+				dn:      "+ou=people,dc=example,dc=com",
+				authzID: "dn:uid=alice,cn=gssapi,cn=auth",
+			},
+			{
+				name:    "wrong_realm",
+				dn:      "+cn=example.com,cn=gssapi,cn=auth",
+				authzID: "dn:uid=alice,cn=other.com,cn=gssapi,cn=auth",
+			},
+			{
+				name:    "wrong_user",
+				dn:      "+cn=gssapi,cn=auth",
+				authzID: "dn:uid=bob,cn=gssapi,cn=auth",
+			},
+			{
+				name:    "wrong_ou_same_uid",
+				dn:      "uid=alice,ou=admins,dc=example,dc=com",
+				authzID: "dn:uid=alice,ou=contractors,dc=example,dc=com",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := newMockLDAPServer(t, mockLDAPConfig{
+					method:             SASLAuthMethodGSSAPI,
+					searchAttr:         "uid",
+					steps:              twoStep,
+					whoAmIIncludeValue: true,
+					whoAmIAuthzID:      tc.authzID,
+				})
+				ac := &mockAuthConn{packets: [][]byte{[]byte("gss-step-2")}}
+
+				err := srv.impl.AuthLDAPSASL("alice", tc.dn, []byte("gss-step-1"), ac)
+				require.Error(t, err)
+				require.Equal(t, [][]byte{[]byte("challenge-1")}, ac.written)
+				assertDiscardedConnection(t, srv)
+			})
+		}
+	})
+
+	t.Run("search_user_dn_match", func(t *testing.T) {
+		srv := newMockLDAPServer(t, mockLDAPConfig{
+			method:             SASLAuthMethodGSSAPI,
+			searchAttr:         "uid",
+			searchDN:           "uid=alice,ou=people,dc=example,dc=com",
+			steps:              twoStep,
+			whoAmIIncludeValue: true,
+			whoAmIAuthzID:      "dn:uid=alice,ou=people,dc=example,dc=com",
+		})
+		ac := &mockAuthConn{packets: [][]byte{[]byte("gss-step-2")}}
+
+		err := srv.impl.AuthLDAPSASL("alice", "", []byte("gss-step-1"), ac)
+		require.NoError(t, err)
+		require.Equal(t, [][]byte{[]byte("challenge-1"), []byte("final-token")}, ac.written)
+		require.Equal(t, int32(1), srv.whoAmICount.Load())
+	})
+
+	t.Run("whoami_empty_and_error", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			resultCode   int64
+			includeValue bool
+			authzID      string
+		}{
+			{name: "no_value"},
+			{name: "blank", includeValue: true, authzID: "   "},
+			{name: "empty_dn", includeValue: true, authzID: "dn:"},
+			{name: "empty_u", includeValue: true, authzID: "u:"},
+			{name: "unsupported_u_prefix", includeValue: true, authzID: `u:CORP\alice`},
+			{name: "unrecognized_prefix", includeValue: true, authzID: "uid=alice,ou=people,dc=example,dc=com"},
+			{name: "ldap_error", resultCode: ldap.LDAPResultUnwillingToPerform},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := newMockLDAPServer(t, mockLDAPConfig{
+					method:             SASLAuthMethodGSSAPI,
+					searchAttr:         "uid",
+					steps:              twoStep,
+					whoAmIResultCode:   tc.resultCode,
+					whoAmIIncludeValue: tc.includeValue,
+					whoAmIAuthzID:      tc.authzID,
+				})
+				ac := &mockAuthConn{packets: [][]byte{[]byte("gss-step-2")}}
+
+				err := srv.impl.AuthLDAPSASL("alice", "uid=alice,ou=people,dc=example,dc=com", []byte("gss-step-1"), ac)
+				require.Error(t, err)
+				require.Equal(t, [][]byte{[]byte("challenge-1")}, ac.written)
+				assertDiscardedConnection(t, srv)
+			})
+		}
+	})
 }

@@ -2629,3 +2629,215 @@ func TestLockKeysInInsertIgnore(t *testing.T) {
 	tk.MustQuery("SELECT * FROM t1").Check(testkit.Rows("1"))
 	tk.MustQuery("SELECT * FROM t2").Check(testkit.Rows("1"))
 }
+
+func TestForeignKeyOnUpdateUnchangedKey(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+	tk.MustExec("set @@foreign_key_checks=1")
+	tk.MustExec("use test")
+
+	// Case 1: Reproducer for issue #74595 - single-column PK with ON UPDATE SET NULL.
+	tk.MustExec("create table fk_sn_p (id int primary key, v int)")
+	tk.MustExec("create table fk_sn_c (id int primary key, pid int, " +
+		"foreign key (pid) references fk_sn_p(id) on update set null)")
+	tk.MustExec("insert into fk_sn_p values (1, 10), (2, 20)")
+	tk.MustExec("insert into fk_sn_c values (100, 1), (200, 2)")
+
+	// Parent key id is assigned its unchanged value (1 -> 1); ON UPDATE SET NULL must not fire.
+	res := tk.MustQuery("explain analyze update fk_sn_p set id = 1, v = 20 where id = 1")
+	explain := getExplainResult(res)
+	require.Contains(t, explain, "Foreign_Key_Cascade")
+	require.Contains(t, explain, "total:0s")
+	require.NotContains(t, explain, "foreign_keys:")
+	tk.MustQuery("select * from fk_sn_p order by id").Check(testkit.Rows("1 20", "2 20"))
+	tk.MustQuery("select * from fk_sn_c order by id").Check(testkit.Rows("100 1", "200 2"))
+
+	// When the parent key actually changes, ON UPDATE SET NULL must still fire.
+	tk.MustExec("update fk_sn_p set id = 10, v = 30 where id = 1")
+	tk.MustQuery("select * from fk_sn_p order by id").Check(testkit.Rows("2 20", "10 30"))
+	tk.MustQuery("select * from fk_sn_c order by id").Check(testkit.Rows("100 <nil>", "200 2"))
+
+	// Case 2: Multi-row UPDATE mixing unchanged and changed parent keys (SET NULL & CASCADE).
+	tk.MustExec("drop table if exists fk_c_sn, fk_c_cas, fk_p")
+	tk.MustExec("create table fk_p (id int primary key, v int)")
+	tk.MustExec("create table fk_c_sn (id int primary key, pid int, " +
+		"foreign key (pid) references fk_p(id) on update set null)")
+	tk.MustExec("create table fk_c_cas (id int primary key, pid int, " +
+		"foreign key (pid) references fk_p(id) on update cascade)")
+	tk.MustExec("insert into fk_p values (1, 10), (2, 20), (3, 30)")
+	tk.MustExec("insert into fk_c_sn values (101, 1), (102, 2), (103, 3)")
+	tk.MustExec("insert into fk_c_cas values (201, 1), (202, 2), (203, 3)")
+
+	tk.MustExec("update fk_p set id = case when id = 2 then 20 else id end, v = v + 100")
+	tk.MustQuery("select * from fk_p order by id").Check(testkit.Rows("1 110", "3 130", "20 120"))
+	tk.MustQuery("select * from fk_c_sn order by id").Check(testkit.Rows("101 1", "102 <nil>", "103 3"))
+	tk.MustQuery("select * from fk_c_cas order by id").Check(testkit.Rows("201 1", "202 20", "203 3"))
+
+	// Case 3: Composite foreign key (both unchanged, partial change, to NULL, from NULL).
+	tk.MustExec("drop table if exists fk_comp_sn, fk_comp_cas, fk_comp_p")
+	tk.MustExec("create table fk_comp_p (id int primary key, a int, b int, v int, unique index idx_ab(a, b))")
+	tk.MustExec("create table fk_comp_sn (id int primary key, a int, b int, " +
+		"foreign key (a, b) references fk_comp_p(a, b) on update set null)")
+	tk.MustExec("create table fk_comp_cas (id int primary key, a int, b int, " +
+		"foreign key (a, b) references fk_comp_p(a, b) on update cascade)")
+	tk.MustExec("insert into fk_comp_p values (1, 1, 2, 10), (2, 3, null, 20)")
+	tk.MustExec("insert into fk_comp_sn values (100, 1, 2), (101, 3, null)")
+	tk.MustExec("insert into fk_comp_cas values (200, 1, 2), (201, 3, null)")
+
+	// Both FK columns unchanged.
+	tk.MustExec("update fk_comp_p set a = 1, b = 2, v = 11 where id = 1")
+	tk.MustQuery("select * from fk_comp_sn order by id").Check(testkit.Rows("100 1 2", "101 3 <nil>"))
+	tk.MustQuery("select * from fk_comp_cas order by id").Check(testkit.Rows("200 1 2", "201 3 <nil>"))
+
+	// Old FK value contains NULL -> no cascade when updated to non-NULL.
+	tk.MustExec("update fk_comp_p set a = 3, b = 4, v = 21 where id = 2")
+	tk.MustQuery("select * from fk_comp_sn order by id").Check(testkit.Rows("100 1 2", "101 3 <nil>"))
+	tk.MustQuery("select * from fk_comp_cas order by id").Check(testkit.Rows("200 1 2", "201 3 <nil>"))
+
+	// One FK column changed -> both SET NULL and CASCADE must fire.
+	tk.MustExec("update fk_comp_p set a = 1, b = 5, v = 12 where id = 1")
+	tk.MustQuery("select * from fk_comp_sn order by id").Check(testkit.Rows("100 <nil> <nil>", "101 3 <nil>"))
+	tk.MustQuery("select * from fk_comp_cas order by id").Check(testkit.Rows("200 1 5", "201 3 <nil>"))
+
+	// One FK column changed to NULL -> CASCADE updates child column to NULL.
+	tk.MustExec("update fk_comp_p set a = 1, b = null, v = 13 where id = 1")
+	tk.MustQuery("select * from fk_comp_cas order by id").Check(testkit.Rows("200 1 <nil>", "201 3 <nil>"))
+
+	// Case 4: INSERT ... ON DUPLICATE KEY UPDATE with unchanged vs changed parent key.
+	tk.MustExec("drop table if exists fk_dup_sn, fk_dup_cas, fk_dup_p")
+	tk.MustExec("create table fk_dup_p (id int primary key, v int)")
+	tk.MustExec("create table fk_dup_sn (id int primary key, pid int, " +
+		"foreign key (pid) references fk_dup_p(id) on update set null)")
+	tk.MustExec("create table fk_dup_cas (id int primary key, pid int, " +
+		"foreign key (pid) references fk_dup_p(id) on update cascade)")
+	tk.MustExec("insert into fk_dup_p values (1, 10)")
+	tk.MustExec("insert into fk_dup_sn values (100, 1)")
+	tk.MustExec("insert into fk_dup_cas values (200, 1)")
+
+	tk.MustExec("insert into fk_dup_p values (1, 99) on duplicate key update id = 1, v = 20")
+	tk.MustQuery("select * from fk_dup_p").Check(testkit.Rows("1 20"))
+	tk.MustQuery("select * from fk_dup_sn").Check(testkit.Rows("100 1"))
+	tk.MustQuery("select * from fk_dup_cas").Check(testkit.Rows("200 1"))
+
+	tk.MustExec("insert into fk_dup_p values (1, 99) on duplicate key update id = 2, v = 30")
+	tk.MustQuery("select * from fk_dup_p").Check(testkit.Rows("2 30"))
+	tk.MustQuery("select * from fk_dup_sn").Check(testkit.Rows("100 <nil>"))
+	tk.MustQuery("select * from fk_dup_cas").Check(testkit.Rows("200 2"))
+
+	// Case 5: Case-insensitive collation (utf8mb4_general_ci) & PAD SPACE (utf8mb4_bin).
+	// Unchanged byte value ('a' -> 'a') must not trigger cascade/set-null even when child holds 'A',
+	// while byte-distinct collation-equal changes ('a' -> 'A', 'a' -> 'a ') must trigger, matching MySQL.
+	tk.MustExec("drop table if exists fk_ci_sn, fk_ci_cas, fk_ci_p")
+	tk.MustExec("create table fk_ci_p (k varchar(10) collate utf8mb4_general_ci primary key, v int)")
+	tk.MustExec("create table fk_ci_sn (id int primary key, pk varchar(10) collate utf8mb4_general_ci, " +
+		"foreign key (pk) references fk_ci_p(k) on update set null)")
+	tk.MustExec("create table fk_ci_cas (id int primary key, pk varchar(10) collate utf8mb4_general_ci, " +
+		"foreign key (pk) references fk_ci_p(k) on update cascade)")
+	tk.MustExec("insert into fk_ci_p values ('a', 1)")
+	tk.MustExec("insert into fk_ci_sn values (1, 'A')")
+	tk.MustExec("insert into fk_ci_cas values (1, 'A')")
+
+	// Byte-identical parent key ('a' -> 'a'): neither SET NULL nor CASCADE fires.
+	tk.MustExec("update fk_ci_p set k = 'a', v = 2 where k = 'a'")
+	tk.MustQuery("select * from fk_ci_p").Check(testkit.Rows("a 2"))
+	tk.MustQuery("select * from fk_ci_sn").Check(testkit.Rows("1 A"))
+	tk.MustQuery("select * from fk_ci_cas").Check(testkit.Rows("1 A"))
+
+	// Reset child cascade row to 'a', then update parent 'a' -> 'A': both must fire.
+	tk.MustExec("update fk_ci_cas set pk = 'a' where id = 1")
+	tk.MustExec("update fk_ci_p set k = 'A', v = 3 where k = 'a'")
+	tk.MustQuery("select * from fk_ci_p").Check(testkit.Rows("A 3"))
+	tk.MustQuery("select * from fk_ci_sn").Check(testkit.Rows("1 <nil>"))
+	tk.MustQuery("select * from fk_ci_cas").Check(testkit.Rows("1 A"))
+
+	// PAD SPACE collation (utf8mb4_bin): 'a' -> 'a' skips, 'a' -> 'a ' triggers.
+	tk.MustExec("drop table if exists fk_bin_sn, fk_bin_cas, fk_bin_p")
+	tk.MustExec("create table fk_bin_p (k varchar(10) collate utf8mb4_bin primary key, v int)")
+	tk.MustExec("create table fk_bin_sn (id int primary key, pk varchar(10) collate utf8mb4_bin, " +
+		"foreign key (pk) references fk_bin_p(k) on update set null)")
+	tk.MustExec("create table fk_bin_cas (id int primary key, pk varchar(10) collate utf8mb4_bin, " +
+		"foreign key (pk) references fk_bin_p(k) on update cascade)")
+	tk.MustExec("insert into fk_bin_p values ('a', 1)")
+	tk.MustExec("insert into fk_bin_sn values (1, 'a')")
+	tk.MustExec("insert into fk_bin_cas values (1, 'a')")
+
+	tk.MustExec("update fk_bin_p set k = 'a', v = 2 where k = 'a'")
+	tk.MustQuery("select id, hex(pk) from fk_bin_sn").Check(testkit.Rows("1 61"))
+	tk.MustQuery("select id, hex(pk) from fk_bin_cas").Check(testkit.Rows("1 61"))
+
+	tk.MustExec("update fk_bin_p set k = 'a ', v = 3 where k = 'a'")
+	tk.MustQuery("select id, hex(pk) from fk_bin_sn").Check(testkit.Rows("1 <nil>"))
+	tk.MustQuery("select id, hex(pk) from fk_bin_cas").Check(testkit.Rows("1 6120"))
+
+	// Case 6: Non-unique parent index - unchanged row must not pollute dedup set for subsequent changed row.
+	tk.MustExec("drop table if exists fk_nu_sn, fk_nu_p")
+	tk.MustExec("create table fk_nu_p (id int primary key, k int, v int, index(k))")
+	tk.MustExec("create table fk_nu_sn (id int primary key, pk int, " +
+		"foreign key (pk) references fk_nu_p(k) on update set null)")
+	tk.MustExec("insert into fk_nu_p values (1, 10, 1), (2, 10, 2)")
+	tk.MustExec("insert into fk_nu_sn values (100, 10)")
+
+	// Both parent rows keep k=10 -> child stays 10.
+	tk.MustExec("update fk_nu_p set k = 10, v = v + 10")
+	tk.MustQuery("select * from fk_nu_sn").Check(testkit.Rows("100 10"))
+
+	// Row 1 keeps k=10 while row 2 changes k=10 -> 20 -> row 2's change must still be processed.
+	tk.MustExec("update fk_nu_p set k = case when id = 1 then 10 else 20 end, v = v + 10")
+	tk.MustQuery("select * from fk_nu_p order by id").Check(testkit.Rows("1 10 21", "2 20 22"))
+	tk.MustQuery("select * from fk_nu_sn").Check(testkit.Rows("100 <nil>"))
+
+	// Case 7: Self-referencing foreign key with ON UPDATE SET NULL.
+	tk.MustExec("drop table if exists fk_self")
+	tk.MustExec("create table fk_self (id int primary key, pid int, v int, index(pid), " +
+		"foreign key (pid) references fk_self(id) on update set null)")
+	tk.MustExec("insert into fk_self values (1, null, 10), (2, 1, 20)")
+
+	tk.MustExec("update fk_self set id = 1, v = 100 where id = 1")
+	tk.MustQuery("select * from fk_self order by id").Check(testkit.Rows("1 <nil> 100", "2 1 20"))
+
+	tk.MustExec("update fk_self set id = 10, v = 200 where id = 1")
+	tk.MustQuery("select * from fk_self order by id").Check(testkit.Rows("2 <nil> 20", "10 <nil> 200"))
+
+	// Case 8: Stored generated column referenced by FK with ON UPDATE SET NULL.
+	tk.MustExec("drop table if exists fk_gen_c, fk_gen_p")
+	tk.MustExec("create table fk_gen_p (id int primary key, a json, " +
+		"b int generated always as (a->'$.id') stored, unique index(b))")
+	tk.MustExec("create table fk_gen_c (id int primary key, pb int, " +
+		"foreign key (pb) references fk_gen_p(b) on update set null)")
+	tk.MustExec(`insert into fk_gen_p (id, a) values (1, '{"id": 1, "x": 10}')`)
+	tk.MustExec("insert into fk_gen_c values (100, 1)")
+
+	// Generated FK column b remains 1 -> child stays 1.
+	tk.MustExec(`update fk_gen_p set a = '{"id": 1, "x": 20}' where id = 1`)
+	tk.MustQuery("select id, b from fk_gen_p").Check(testkit.Rows("1 1"))
+	tk.MustQuery("select * from fk_gen_c").Check(testkit.Rows("100 1"))
+
+	// Generated FK column b changes 1 -> 2 -> child becomes NULL.
+	tk.MustExec(`update fk_gen_p set a = '{"id": 2, "x": 20}' where id = 1`)
+	tk.MustQuery("select id, b from fk_gen_p").Check(testkit.Rows("1 2"))
+	tk.MustQuery("select * from fk_gen_c").Check(testkit.Rows("100 <nil>"))
+
+	// Case 9: Cascading chain (CASCADE -> SET NULL) with unchanged parent key inside a transaction.
+	tk.MustExec("drop table if exists fk_chain_3, fk_chain_2, fk_chain_1")
+	tk.MustExec("create table fk_chain_1 (id int primary key, v int)")
+	tk.MustExec("create table fk_chain_2 (id int primary key, " +
+		"foreign key (id) references fk_chain_1(id) on update cascade)")
+	tk.MustExec("create table fk_chain_3 (id int primary key, pid int, " +
+		"foreign key (pid) references fk_chain_2(id) on update set null)")
+	tk.MustExec("insert into fk_chain_1 values (1, 10)")
+	tk.MustExec("insert into fk_chain_2 values (1)")
+	tk.MustExec("insert into fk_chain_3 values (100, 1)")
+
+	tk.MustExec("begin")
+	res = tk.MustQuery("explain analyze update fk_chain_1 set id = 1, v = 20 where id = 1")
+	explain = getExplainResult(res)
+	require.Contains(t, explain, "Foreign_Key_Cascade")
+	require.Contains(t, explain, "total:0s")
+	require.NotContains(t, explain, "foreign_keys:")
+	tk.MustQuery("select * from fk_chain_1").Check(testkit.Rows("1 20"))
+	tk.MustQuery("select * from fk_chain_2").Check(testkit.Rows("1"))
+	tk.MustQuery("select * from fk_chain_3").Check(testkit.Rows("100 1"))
+	tk.MustExec("commit")
+	tk.MustQuery("select * from fk_chain_3").Check(testkit.Rows("100 1"))
+}

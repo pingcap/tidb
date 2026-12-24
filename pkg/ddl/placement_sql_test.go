@@ -605,6 +605,51 @@ func TestPlacementTiflashCheck(t *testing.T) {
 		" PARTITION `p1` VALUES LESS THAN (1000))"))
 }
 
+func TestCreateTableLikePlacementPolicyIsolation(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create placement policy p1 followers=2")
+	tk.MustExec(`create table src (id int) placement policy=p1 partition by range (id) (
+		partition p0 values less than (100) placement policy=p1,
+		partition p1 values less than (1000)
+	)`)
+
+	srcTbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("src"))
+	require.NoError(t, err)
+	policy, ok := dom.InfoSchema().PolicyByName(ast.NewCIStr("p1"))
+	require.True(t, ok)
+
+	// Construct a source snapshot with sentinel PolicyRefInfo IDs to prove
+	// CREATE TABLE ... LIKE normalization never mutates shared refs in place.
+	srcMeta := srcTbl.Meta().Clone()
+	tableRef := &model.PolicyRefInfo{ID: 99999, Name: ast.NewCIStr("p1")}
+	partRef := &model.PolicyRefInfo{ID: 88888, Name: ast.NewCIStr("p1")}
+	srcMeta.PlacementPolicyRef = tableRef
+	srcMeta.Partition.Definitions[0].PlacementPolicyRef = partRef
+
+	likeMeta, err := ddl.BuildTableInfoWithLike(
+		ast.Ident{Schema: ast.NewCIStr("test"), Name: ast.NewCIStr("dst")},
+		srcMeta,
+		&ast.CreateTableStmt{},
+	)
+	require.NoError(t, err)
+	require.NoError(t, dom.DDLExecutor().CreateTableWithInfo(tk.Session(), ast.NewCIStr("test"), likeMeta, nil))
+
+	// Source PolicyRefInfo structs must remain untouched.
+	require.Equal(t, int64(99999), tableRef.ID)
+	require.Equal(t, int64(88888), partRef.ID)
+
+	dstTbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("dst"))
+	require.NoError(t, err)
+	require.NotNil(t, dstTbl.Meta().PlacementPolicyRef)
+	require.Equal(t, policy.ID, dstTbl.Meta().PlacementPolicyRef.ID)
+	require.NotSame(t, tableRef, dstTbl.Meta().PlacementPolicyRef)
+	require.NotNil(t, dstTbl.Meta().Partition.Definitions[0].PlacementPolicyRef)
+	require.Equal(t, policy.ID, dstTbl.Meta().Partition.Definitions[0].PlacementPolicyRef.ID)
+	require.NotSame(t, partRef, dstTbl.Meta().Partition.Definitions[0].PlacementPolicyRef)
+}
+
 func getClonedTableFromDomain(dbName string, tableName string, dom *domain.Domain) (*model.TableInfo, error) {
 	tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr(dbName), ast.NewCIStr(tableName))
 	if err != nil {

@@ -38,7 +38,8 @@ func (tikvPushDownClient) IsRequestTypeSupported(reqType, subType int64) bool {
 // beneficial TiKV expression replaces all its input columns in the scan output.
 // Candidates that rely on short-circuit evaluation or may return overlapping JSON stay local.
 func (c *CopContextBase) initProjectionPlan(idxCols []*model.IndexColumn) {
-	pushedExprs, virtualToPushed := c.collectPushdownExprs()
+	pc := expression.NewPushDownContext(c.ExprCtx.GetEvalCtx(), tikvPushDownClient{}, false, nil, nil, vardef.DefGroupConcatMaxLen)
+	pushedExprs, virtualToPushed := c.collectPushdownExprs(pc)
 	if len(pushedExprs) != 1 {
 		return
 	}
@@ -60,7 +61,11 @@ func (c *CopContextBase) initProjectionPlan(idxCols []*model.IndexColumn) {
 	for _, expr := range pushedExprs {
 		b.addComputed(expr)
 	}
-	pbExprs, err := expression.ProjectionExpressionsToPBList(b.evalCtx, b.projExprs, tikvPushDownClient{})
+	// TiKV must also support the pass-through columns in the projection.
+	if !expression.CanExprsPushDown(pc, b.projExprs, kv.TiKV) {
+		return
+	}
+	pbExprs, err := expression.ExpressionsToPBList(b.evalCtx, b.projExprs, tikvPushDownClient{})
 	if err != nil {
 		return
 	}
@@ -68,10 +73,7 @@ func (c *CopContextBase) initProjectionPlan(idxCols []*model.IndexColumn) {
 	b.applyTo(c, pbExprs)
 }
 
-func (c *CopContextBase) collectPushdownExprs() ([]expression.Expression, map[int]int) {
-	evalCtx := c.ExprCtx.GetEvalCtx()
-	pc := expression.NewPushDownContext(evalCtx, tikvPushDownClient{}, false, nil, nil, vardef.DefGroupConcatMaxLen)
-
+func (c *CopContextBase) collectPushdownExprs(pc expression.PushDownContext) ([]expression.Expression, map[int]int) {
 	var pushedExprs []expression.Expression
 	virtualToPushed := make(map[int]int)
 	for _, scanOff := range c.VirtualColumnsOutputOffsets {
@@ -80,7 +82,7 @@ func (c *CopContextBase) collectPushdownExprs() ([]expression.Expression, map[in
 			continue
 		}
 		idx := slices.IndexFunc(pushedExprs, func(existing expression.Expression) bool {
-			return existing.Equal(evalCtx, sub)
+			return existing.Equal(pc.EvalCtx(), sub)
 		})
 		if idx < 0 {
 			idx = len(pushedExprs)

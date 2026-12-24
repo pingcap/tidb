@@ -626,7 +626,7 @@ func TestShowCreateUser(t *testing.T) {
 
 	// Compare only the start of the output as the salt changes every time.
 	rows := tk.MustQuery("SHOW CREATE USER 'sha_test'@'%'")
-	require.Equal(t, "CREATE USER `sha_test`@`%` IDENTIFIED WITH 'caching_sha2_password' AS '$A$005$", rows.Rows()[0][0].(string)[:78])
+	require.Equal(t, "CREATE USER `sha_test`@`%` IDENTIFIED WITH 'caching_sha2_password' AS '$A$00A$", rows.Rows()[0][0].(string)[:78])
 	// Creating users with `IDENTIFIED WITH 'auth-socket'`
 	tk.MustExec("CREATE USER 'sock'@'%' IDENTIFIED WITH 'auth_socket'")
 

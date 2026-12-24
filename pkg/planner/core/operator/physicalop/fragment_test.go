@@ -82,15 +82,24 @@ func TestFillLocalCTECountsUsesLocalTaskCounts(t *testing.T) {
 		{Sink: sourceSink0},
 		{Sink: sourceSink1},
 	}
-	err := (&mppTaskGenerator{}).fillLocalCTECounts(frags)
-	require.NoError(t, err)
+	counts := CollectCTECounts(frags)
+	require.Equal(t, CTELocalCount{SinkNum: 1, SourceNum: 2}, counts["tiflash0"][1])
+	require.Equal(t, CTELocalCount{SinkNum: 1, SourceNum: 2}, counts["tiflash1"][1])
 
-	for _, sink := range []*PhysicalCTESink{sink0, sink1} {
-		require.Equal(t, uint32(1), sink.CteSinkNum)
-		require.Equal(t, uint32(2), sink.CteSourceNum)
+	// One branch spans both workers, the other only the first.
+	sink1.SetSelfTasks([]*kv.MPPTask{task("tiflash0"), task("tiflash1")})
+	counts = CollectCTECounts(frags)
+	require.Equal(t, CTELocalCount{SinkNum: 2, SourceNum: 2}, counts["tiflash0"][1])
+	require.Equal(t, CTELocalCount{SinkNum: 1, SourceNum: 2}, counts["tiflash1"][1])
+
+	// The branches overlap on the middle worker only (issue #69646).
+	sink0.SetSelfTasks([]*kv.MPPTask{task("tiflash0"), task("tiflash1")})
+	sink1.SetSelfTasks([]*kv.MPPTask{task("tiflash1"), task("tiflash2")})
+	for _, source := range []*PhysicalExchangeSender{sourceSink0, sourceSink1} {
+		source.SetSelfTasks([]*kv.MPPTask{task("tiflash0"), task("tiflash1"), task("tiflash2")})
 	}
-	for _, source := range []*PhysicalCTESource{source0, source1} {
-		require.Equal(t, uint32(1), source.CteSinkNum)
-		require.Equal(t, uint32(2), source.CteSourceNum)
-	}
+	counts = CollectCTECounts(frags)
+	require.Equal(t, CTELocalCount{SinkNum: 1, SourceNum: 2}, counts["tiflash0"][1])
+	require.Equal(t, CTELocalCount{SinkNum: 2, SourceNum: 2}, counts["tiflash1"][1])
+	require.Equal(t, CTELocalCount{SinkNum: 1, SourceNum: 2}, counts["tiflash2"][1])
 }

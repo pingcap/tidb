@@ -169,9 +169,9 @@ func (m *MockBackendCtx) Close() {
 	BackendCounterForTest.Dec()
 }
 
-// GetDiskUsage returns current disk usage of underlying backend.
-func (bc *MockBackendCtx) GetDiskUsage() uint64 {
-	return 0
+// GetDiskUsage returns backend disk usage and estimated buffered output in bytes.
+func (bc *MockBackendCtx) GetDiskUsage() (diskSize, memSize uint64) {
+	return 0, 0
 }
 
 // MockWriteHook the hook for write in mock engine.

@@ -29,6 +29,7 @@ import (
 	util2 "github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/costusage"
 	"github.com/pingcap/tidb/pkg/planner/util/utilfuncp"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	h "github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/pingcap/tipb/go-tipb"
 )
@@ -144,6 +145,9 @@ func getStreamAggs(lp base.LogicalPlan, prop *property.PhysicalProperty) []base.
 		// aggregation has a special case that it can be pushed down to TiKV which is indicated by the prop.NoCopPushDown
 		if prop.NoCopPushDown {
 			taskTypes = []property.TaskType{property.RootTaskType}
+		}
+		if la.HasDistinct() {
+			la.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptDistinctAggPushDown)
 		}
 		if la.HasDistinct() && la.SCtx().GetSessionVars().AllowDistinctAggPushDown && !la.DistinctArgsMeetsProperty() {
 			// if distinct agg push down is allowed, while the distinct args doesn't meet the required property, continue

@@ -271,6 +271,14 @@ func RepairIndexes(
 		return nil
 	}
 
+	// Mark automatic repairs for TiCDC at execution time, including retries
+	// from checkpoints written by older BR versions. In export mode the ADD
+	// runs separately, so the matching DROP must remain unmarked too.
+	var ddlPrefix string
+	if addIndexSQLStorage == nil {
+		ddlPrefix = "/*br:repair-index*/ "
+	}
+
 	info := dom.InfoSchema()
 	console := glue.GetConsole(g)
 	for i, sql := range sqls {
@@ -358,7 +366,7 @@ func RepairIndexes(
 		}
 		workerpool.ApplyWithIDInErrorGroup(eg, func(id uint64) error {
 			indexSession := indexSessions[id%uint64(len(indexSessions))]
-			if err := indexSession.ExecuteInternal(ectx, alterTableDropForeignKeyFormat, fk.SchemaName, fk.TableName, fk.FKName); err != nil {
+			if err := indexSession.ExecuteInternal(ectx, ddlPrefix+alterTableDropForeignKeyFormat, fk.SchemaName, fk.TableName, fk.FKName); err != nil {
 				return errors.Trace(err)
 			}
 			return nil
@@ -401,7 +409,7 @@ func RepairIndexes(
 
 			// only when first execution or old index id is not dropped
 			if !fromCheckpoint || sql.OldIndexIDFound {
-				if err := indexSession.ExecuteInternal(ectx, alterTableDropIndexSQL, sql.SchemaName.O, sql.TableName.O, sql.IndexName); err != nil {
+				if err := indexSession.ExecuteInternal(ectx, ddlPrefix+alterTableDropIndexSQL, sql.SchemaName.O, sql.TableName.O, sql.IndexName); err != nil {
 					return errors.Trace(err)
 				}
 			}
@@ -415,7 +423,7 @@ func RepairIndexes(
 				}
 			})
 			// create the repaired index when first execution or not found it
-			if err := indexSession.ExecuteInternal(ectx, sql.AddSQL, sql.AddArgs...); err != nil {
+			if err := indexSession.ExecuteInternal(ectx, ddlPrefix+sql.AddSQL, sql.AddArgs...); err != nil {
 				return errors.Trace(err)
 			}
 			w.Increment()
@@ -438,7 +446,7 @@ func RepairIndexes(
 		}
 		workerpool.ApplyWithIDInErrorGroup(eg, func(id uint64) error {
 			indexSession := indexSessions[id%uint64(len(indexSessions))]
-			if err := indexSession.ExecuteInternal(ectx, fk.AddSQL, fk.AddArgs...); err != nil {
+			if err := indexSession.ExecuteInternal(ectx, ddlPrefix+fk.AddSQL, fk.AddArgs...); err != nil {
 				return errors.Trace(err)
 			}
 			return nil

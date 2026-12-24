@@ -548,8 +548,9 @@ func (w *tableScanWorker) scanRecords(task TableScanTask, sender func(IndexRecor
 		execDetails kvutil.ExecDetails
 	)
 
-	// Local ingest may trigger partial import/reset while the scan transaction is
-	// still open, so only the global-sort path can stream results immediately.
+	// Local ingest buffers the whole task so the scan transaction rolls back before
+	// sending chunks to writers. Otherwise, a partial import can stall the writers
+	// and keep the scan transaction open long enough to block TiKV GC.
 	enableStreaming := w.reorgMeta.UseCloudStorage
 	failpoint.InjectCall("checkEnableStreaming", enableStreaming)
 	sendResult := func(idxResult IndexRecordChunk) {

@@ -216,6 +216,11 @@ func ScaleNDV(vars *variable.SessionVars, originalNDV, originalRows, selectedRow
 	skewRatio := vardef.DefOptRiskScaleNDVSkewRatio
 	if vars != nil { // for safety
 		skewRatio = vars.RiskScaleNDVSkewRatio
+		// The two estimates differ whenever the row count changes, in either direction:
+		// MV index scans scale it up.
+		if selectedRows != originalRows {
+			vars.RecordRelevantOptVar(vardef.TiDBOptRiskScaleNDVSkewRatio)
+		}
 	}
 	uniformNDV := estimateUniformNDV(originalNDV, originalRows, selectedRows)
 	skewedNDV := estimateSkewedNDV(originalNDV, originalRows, selectedRows)

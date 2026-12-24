@@ -318,8 +318,7 @@ func onAlterTableStorageClassSettings(storageClass json.RawMessage, tblInfo *mod
 	return nil
 }
 
-// AlterTableEngineAttribute updates the table engine attribute.
-func (e *executor) AlterTableEngineAttribute(ctx sessionctx.Context, ident ast.Ident, engineAttribute string) error {
+func (e *executor) alterTableEngineAttribute(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, ident ast.Ident, engineAttribute string) error {
 	is := e.infoCache.GetLatest()
 	schema, ok := is.SchemaByName(ident.Schema)
 	if !ok {
@@ -354,6 +353,6 @@ func (e *executor) AlterTableEngineAttribute(ctx sessionctx.Context, ident ast.I
 	args := &model.ModifyTableEngineAttributeArgs{
 		EngineAttribute: engineAttribute,
 	}
-	err = e.doDDLJob2(ctx, job, args)
+	err = e.submitOrCollect(bctx, ctx, NewJobWrapperWithArgs(job, args, false))
 	return errors.Trace(err)
 }

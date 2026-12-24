@@ -24,7 +24,6 @@ go_library(
         "//pkg/util/intest",
         "//pkg/util/intset",
         "//pkg/util/logutil",
-        "@com_github_cockroachdb_errors//:errors",
         "@com_github_pingcap_errors//:errors",
         "@org_uber_go_zap//:zap",
     ],

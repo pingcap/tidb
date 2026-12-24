@@ -33,6 +33,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/fixcontrol"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
@@ -506,6 +507,9 @@ func enumerateIndexJoinByOuterIdx(super base.LogicalPlan, prop *property.Physica
 	if buildRows > 0 {
 		count := buildRows
 		avgInnerRowCnt = p.EqualCondOutCnt / count
+	}
+	if enableRatioPrune {
+		p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptIndexJoinMaxScanRowsRatio)
 	}
 	if enableRatioPrune && shouldPruneIndexJoinByScanRatio(
 		p.SCtx().GetSessionVars().IndexJoinMaxScanRowsRatio,
@@ -1552,6 +1556,7 @@ func applyLogicalAggregationHint(lp base.LogicalPlan, physicPlan base.PhysicalPl
 	}
 	if la.HasDistinct() {
 		// TODO: remove after the cost estimation of distinct pushdown is implemented.
+		la.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptDistinctAggPushDown)
 		if la.SCtx().GetSessionVars().AllowDistinctAggPushDown {
 			// when AllowDistinctAggPushDown is true, we will not consider root task type as before.
 			if _, ok := childTasks[0].(*physicalop.CopTask); ok {
@@ -1917,8 +1922,11 @@ func preferMppBCJ(super base.LogicalPlan) bool {
 	if p.JoinType == base.FullOuterJoin {
 		return false
 	}
-	if len(p.EqualConditions) == 0 && !p.IsNAAJ() && p.SCtx().GetSessionVars().AllowCartesianBCJ == 2 {
-		return true
+	if len(p.EqualConditions) == 0 && !p.IsNAAJ() {
+		p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptCartesianBCJ)
+		if p.SCtx().GetSessionVars().AllowCartesianBCJ == 2 {
+			return true
+		}
 	}
 
 	onlyCheckChild1 := p.JoinType == base.LeftOuterJoin || p.JoinType == base.SemiJoin || p.JoinType == base.AntiSemiJoin
@@ -2007,6 +2015,7 @@ func tryToGetMppHashJoin(super base.LogicalPlan, prop *property.PhysicalProperty
 			p.SCtx().GetSessionVars().RaiseWarningWhenMPPEnforced("MPP mode may be blocked because `Cartesian Product` is only supported by broadcast join, check value and documents of variables `tidb_broadcast_join_threshold_size` and `tidb_broadcast_join_threshold_count`.")
 			return nil
 		}
+		p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptCartesianBCJ)
 		if p.SCtx().GetSessionVars().AllowCartesianBCJ == 0 {
 			p.SCtx().GetSessionVars().RaiseWarningWhenMPPEnforced("MPP mode may be blocked because `Cartesian Product` is only supported by broadcast join, check value and documents of variable `tidb_opt_broadcast_cartesian_join`.")
 			return nil
@@ -2064,6 +2073,7 @@ func tryToGetMppHashJoin(super base.LogicalPlan, prop *property.PhysicalProperty
 			preferredBuildIndex = 1
 			// MPPOuterJoinFixedBuildSide default value is false
 			// use MPPOuterJoinFixedBuildSide here as a way to disable using left table as build side
+			p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptMPPOuterJoinFixedBuildSide)
 			if !p.SCtx().GetSessionVars().MPPOuterJoinFixedBuildSide && stats1.Count() > stats0.Count() {
 				preferredBuildIndex = 0
 			}
@@ -2078,6 +2088,7 @@ func tryToGetMppHashJoin(super base.LogicalPlan, prop *property.PhysicalProperty
 		// 1. it is a broadcast join(for broadcast join, it makes sense to use the broadcast side as the build side)
 		// 2. or session variable MPPOuterJoinFixedBuildSide is set to true
 		// 3. or nullAware/cross joins
+		p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptMPPOuterJoinFixedBuildSide)
 		if useBCJ || p.IsNAAJ() || len(p.EqualConditions) == 0 || p.SCtx().GetSessionVars().MPPOuterJoinFixedBuildSide {
 			if !p.SCtx().GetSessionVars().MPPOuterJoinFixedBuildSide {
 				// The hint has higher priority than variable.
@@ -2362,6 +2373,7 @@ func pushLimitOrTopNForcibly(p base.LogicalPlan, pp base.PhysicalPlan) (preferPu
 			// And for PhysicalLimit, it's always better to let it pushdown to tikv.
 			meetThreshold = true
 		} else {
+			lp.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptLimitPushDownThreshold)
 			meetThreshold = lp.Count+lp.Offset <= uint64(lp.SCtx().GetSessionVars().LimitPushDownThreshold)
 		}
 	case *logicalop.LogicalLimit:

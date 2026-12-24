@@ -16,8 +16,10 @@ package ldap
 
 import (
 	"context"
+	"strings"
 
 	"github.com/go-ldap/ldap/v3"
+	"github.com/ngaut/pools"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/privilege/conn"
 )
@@ -29,8 +31,8 @@ type ldapSASLAuthImpl struct {
 }
 
 // AuthLDAPSASL authenticates the user through LDAP SASL
-func (impl *ldapSASLAuthImpl) AuthLDAPSASL(userName string, dn string, clientCred []byte, authConn conn.AuthConn) error {
-	dn, ldapConn, err := func() (string, *ldap.Conn, error) {
+func (impl *ldapSASLAuthImpl) AuthLDAPSASL(userName string, dn string, clientCred []byte, authConn conn.AuthConn) (retErr error) {
+	resolvedDN, expectedDN, saslAuthMethod, pool, ldapConn, err := func() (string, *ldap.DN, string, *pools.ResourcePool, *ldap.Conn, error) {
 		// It's fine to just `RLock` here, even we're fetching resources from the pool, because the resource pool can be
 		// accessed concurrently. The `RLock` here is to protect the configurations.
 		//
@@ -40,60 +42,110 @@ func (impl *ldapSASLAuthImpl) AuthLDAPSASL(userName string, dn string, clientCre
 		impl.RLock()
 		defer impl.RUnlock()
 
-		var err error
+		saslAuthMethod := impl.saslAuthMethod
+		pool := impl.ldapConnectionPool
+
+		var (
+			resolvedDN string
+			err        error
+		)
 		if len(dn) == 0 {
-			dn, err = impl.searchUser(userName)
+			resolvedDN, err = impl.searchUser(userName)
 			if err != nil {
-				return "", nil, err
+				return "", nil, "", nil, nil, err
 			}
 		} else {
-			dn = impl.canonicalizeDN(userName, dn)
+			resolvedDN = impl.canonicalizeDN(userName, dn)
+		}
+
+		expectedDN, err := ldap.ParseDN(resolvedDN)
+		if err != nil || len(expectedDN.RDNs) == 0 {
+			return "", nil, "", nil, nil, errors.New("invalid LDAP DN")
 		}
 
 		ldapConn, err := impl.getConnection()
 		if err != nil {
-			return "", nil, errors.Wrap(err, "create LDAP connection")
+			return "", nil, "", nil, nil, errors.Wrap(err, "create LDAP connection")
 		}
 
-		return dn, ldapConn, nil
+		return resolvedDN, expectedDN, saslAuthMethod, pool, ldapConn, nil
 	}()
 	if err != nil {
 		return err
 	}
 
-	defer impl.putConnection(ldapConn)
-	for {
-		resultCode, serverCred, err := ldapConn.ServerBindStep(clientCred, dn, impl.saslAuthMethod, nil)
-		if err != nil {
+	defer func() {
+		if retErr != nil {
+			ldapConn.Close()
+			pool.Put(nil)
+			return
+		}
+		pool.Put(ldapConn)
+	}()
+
+	writeCred := func(serverCred []byte) error {
+		if err := authConn.WriteAuthMoreData(serverCred); err != nil {
 			return err
 		}
-
-		// The client is still waiting for the last serverCred, so cannot break the loop right now even if the `resultCode`
-		// is 0
-		err = authConn.WriteAuthMoreData(serverCred)
-		if err != nil {
-			return err
-		}
-
 		// In TiDB, all `context.Context` before `dispatch` is all `context.Background()` with some KV used for log, so
 		// it's just fine to use `context.Background()` here.
-		err = authConn.Flush(context.Background())
+		return authConn.Flush(context.Background())
+	}
+
+	cred := clientCred
+	for {
+		resultCode, serverCred, err := ldapConn.ServerBindStep(cred, resolvedDN, saslAuthMethod, nil)
 		if err != nil {
 			return err
 		}
 
-		// `resultCode == 0` means the result is `LDAP_SUCCESS`, the authentication succeeds and we could go further now.
+		// `resultCode == 0` means the result is `LDAP_SUCCESS`, verify the bound identity before sending the final token.
 		if resultCode == 0 {
-			break
+			whoAmIRes, err := ldapConn.WhoAmI(nil)
+			if err != nil {
+				return errors.Wrap(err, "verify LDAP SASL identity")
+			}
+			if err = verifyBoundIdentity(whoAmIRes, expectedDN); err != nil {
+				return err
+			}
+			return writeCred(serverCred)
 		}
 
-		clientCred, err = authConn.ReadPacket()
+		if err = writeCred(serverCred); err != nil {
+			return err
+		}
+
+		cred, err = authConn.ReadPacket()
 		if err != nil {
 			return err
 		}
 	}
+}
 
-	return nil
+func verifyBoundIdentity(res *ldap.WhoAmIResult, expectedDN *ldap.DN) error {
+	if res == nil {
+		return errors.New("empty LDAP SASL identity")
+	}
+	authzID := strings.TrimLeft(res.AuthzID, " \t\r\n")
+	if strings.TrimSpace(authzID) == "" {
+		return errors.New("empty LDAP SASL identity")
+	}
+	// Currently only OpenLDAP dn: authorization IDs are handled; other LDAP server implementations can extend this check as needed.
+	if len(authzID) >= 3 && strings.EqualFold(authzID[:3], "dn:") {
+		rawDN := authzID[3:]
+		if strings.TrimSpace(rawDN) == "" {
+			return errors.New("empty LDAP SASL identity")
+		}
+		boundDN, err := ldap.ParseDN(rawDN)
+		if err != nil || len(boundDN.RDNs) == 0 {
+			return errors.New("invalid LDAP SASL identity")
+		}
+		if !boundDN.EqualFold(expectedDN) {
+			return errors.New("LDAP SASL identity mismatch")
+		}
+		return nil
+	}
+	return errors.New("unsupported LDAP SASL identity format")
 }
 
 // SetSASLAuthMethod sets the authentication method used by SASL

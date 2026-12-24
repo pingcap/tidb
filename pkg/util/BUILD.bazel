@@ -92,7 +92,6 @@ go_test(
         "//pkg/store/mockstore",
         "//pkg/testkit/testsetup",
         "//pkg/types",
-        "//pkg/util/fastrand",
         "//pkg/util/logutil",
         "//pkg/util/memory",
         "@com_github_ngaut_pools//:pools",

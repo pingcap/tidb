@@ -111,6 +111,15 @@ var telemetryAddIndexIngestUsage = metrics.TelemetryAddIndexIngestCnt
 // exported for testing.
 var DefaultAnalyzeCheckInterval = 10 * time.Second
 
+func normalizeIndexColumnLength(col *model.ColumnInfo, length int) int {
+	if length != types.UnspecifiedLength &&
+		types.IsTypeChar(col.FieldType.GetType()) &&
+		length == col.FieldType.GetFlen() {
+		return types.UnspecifiedLength
+	}
+	return length
+}
+
 func buildIndexColumns(ctx *metabuild.Context, columns []*model.ColumnInfo, indexPartSpecifications []*ast.IndexPartSpecification, columnarIndexType model.ColumnarIndexType) ([]*model.IndexColumn, bool, error) {
 	// Build offsets.
 	idxParts := make([]*model.IndexColumn, 0, len(indexPartSpecifications))
@@ -146,12 +155,7 @@ func buildIndexColumns(ctx *metabuild.Context, columns []*model.ColumnInfo, inde
 			}
 			mvIndex = true
 		}
-		indexColLen := ip.Length
-		if indexColLen != types.UnspecifiedLength &&
-			types.IsTypeChar(col.FieldType.GetType()) &&
-			indexColLen == col.FieldType.GetFlen() {
-			indexColLen = types.UnspecifiedLength
-		}
+		indexColLen := normalizeIndexColumnLength(col, ip.Length)
 		indexColumnLength, err := getIndexColumnLength(col, indexColLen, columnarIndexType)
 		if err != nil {
 			return nil, false, err
@@ -188,9 +192,20 @@ func buildIndexColumns(ctx *metabuild.Context, columns []*model.ColumnInfo, inde
 
 // CheckPKOnGeneratedColumn checks the specification of PK is valid.
 func CheckPKOnGeneratedColumn(tblInfo *model.TableInfo, indexPartSpecifications []*ast.IndexPartSpecification) (*model.ColumnInfo, error) {
+	return checkPKColumns(tblInfo, indexPartSpecifications, false)
+}
+
+// An earlier ADD COLUMN sub-job stops at write reorganization until the
+// multi-schema change publishes all of its sub-jobs together.
+func checkPKColumns(tblInfo *model.TableInfo, parts []*ast.IndexPartSpecification, allowAdding bool) (*model.ColumnInfo, error) {
 	var lastCol *model.ColumnInfo
-	for _, colName := range indexPartSpecifications {
-		lastCol = tblInfo.FindPublicColumnByName(colName.Column.Name.L)
+	for _, colName := range parts {
+		lastCol = model.FindColumnInfo(tblInfo.Columns, colName.Column.Name.L)
+		if lastCol != nil && lastCol.State != model.StatePublic {
+			if !allowAdding || lastCol.State != model.StateWriteReorganization || lastCol.ChangeStateInfo != nil || lastCol.Hidden {
+				lastCol = nil
+			}
+		}
 		if lastCol == nil {
 			return nil, dbterror.ErrKeyColumnDoesNotExits.GenWithStackByArgs(colName.Column.Name)
 		}
@@ -249,6 +264,15 @@ func checkIndexColumn(col *model.ColumnInfo, indexColumnLen int, suppressTooLong
 			return dbterror.ErrFunctionalIndexOnJSONOrGeometryFunction
 		}
 		return errors.Trace(dbterror.ErrJSONUsedAsKey.GenWithStackByArgs(col.Name.O))
+	}
+
+	// MySQL turns any index with a geometry column into a spatial index, which TiDB does
+	// not support yet.
+	if col.FieldType.GetType() == mysql.TypeGeometry {
+		if col.Hidden {
+			return dbterror.ErrSpatialFunctionalIndex
+		}
+		return errors.Trace(dbterror.ErrUnsupportedIndexType.GenWithStack("SPATIAL index is not supported"))
 	}
 
 	if col.FieldType.GetType() == mysql.TypeTiDBVectorFloat32 {
@@ -912,7 +936,7 @@ func onRenameIndex(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 	return ver, nil
 }
 
-func validateAlterIndexVisibility(ctx sessionctx.Context, indexName ast.CIStr, invisible bool, tbl *model.TableInfo) (bool, error) {
+func validateAlterIndexVisibility(multi bool, indexName ast.CIStr, invisible bool, tbl *model.TableInfo) (bool, error) {
 	if invisible {
 		if err := checkMaterializedViewGroupKeyIndexConstraints(tbl, indexName, "ALTER INDEX INVISIBLE"); err != nil {
 			return false, errors.Trace(err)
@@ -922,7 +946,7 @@ func validateAlterIndexVisibility(ctx sessionctx.Context, indexName ast.CIStr, i
 	if idx = tbl.FindIndexByName(indexName.L); idx == nil || idx.State != model.StatePublic {
 		return false, errors.Trace(infoschema.ErrKeyNotExists.GenWithStackByArgs(indexName.O, tbl.Name))
 	}
-	if ctx == nil || ctx.GetSessionVars() == nil || ctx.GetSessionVars().StmtCtx.MultiSchemaInfo == nil {
+	if !multi {
 		// Early return.
 		if idx.Invisible == invisible {
 			return true, nil
@@ -1010,28 +1034,19 @@ func checkPrimaryKeyNotNull(jobCtx *jobContext, w *worker, job *model.Job,
 // moves the hidden columns to proper offsets, so that Table.Columns' states meet the assumption of
 // [public, public, ..., public, non-public, non-public, ..., non-public].
 func moveAndUpdateHiddenColumnsToPublic(tblInfo *model.TableInfo, idxInfo *model.IndexInfo) {
-	hiddenColOffset := make(map[int]struct{}, 0)
+	firstNonPublicPos := 0
 	for _, col := range idxInfo.Columns {
-		if tblInfo.Columns[col.Offset].Hidden {
-			hiddenColOffset[col.Offset] = struct{}{}
+		colInfo := tblInfo.Columns[col.Offset]
+		if !colInfo.Hidden || colInfo.State == model.StatePublic {
+			continue
 		}
-	}
-	if len(hiddenColOffset) == 0 {
-		return
-	}
-	// Find the first non-public column.
-	firstNonPublicPos := len(tblInfo.Columns) - 1
-	for i, c := range tblInfo.Columns {
-		if c.State != model.StatePublic {
-			firstNonPublicPos = i
-			break
+		// Moving a hidden column also changes offsets of later key parts.
+		for firstNonPublicPos < col.Offset && tblInfo.Columns[firstNonPublicPos].State == model.StatePublic {
+			firstNonPublicPos++
 		}
-	}
-	for _, col := range idxInfo.Columns {
-		tblInfo.Columns[col.Offset].State = model.StatePublic
-		if _, needMove := hiddenColOffset[col.Offset]; needMove {
-			tblInfo.MoveColumnInfo(col.Offset, firstNonPublicPos)
-		}
+		colInfo.State = model.StatePublic
+		tblInfo.MoveColumnInfo(col.Offset, firstNonPublicPos)
+		firstNonPublicPos++
 	}
 }
 
@@ -1094,7 +1109,8 @@ func checkAndBuildIndexInfo(
 		}
 	}
 	if isPK {
-		if _, err = CheckPKOnGeneratedColumn(tblInfo, args.IndexPartSpecifications); err != nil {
+		_, err = checkPKColumns(tblInfo, args.IndexPartSpecifications, job.MultiSchemaInfo != nil)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -2447,8 +2463,9 @@ func onDropIndex(sctx sessionctx.Context, jobCtx *jobContext, job *model.Job) (v
 			for i, indexID := range indexIDs {
 				addIndexArgs.IndexArgs = append(addIndexArgs.IndexArgs,
 					&model.IndexArg{
-						IndexID: indexID,
-						IfExist: dropArgs.IndexArgs[i].IfExist,
+						IndexID:  indexID,
+						IfExist:  dropArgs.IndexArgs[i].IfExist,
+						IsGlobal: allIndexInfos[i].Global,
 					})
 			}
 			job.FillFinishedArgs(addIndexArgs)
@@ -2566,9 +2583,12 @@ func checkDropIndex(sctx sessionctx.Context, infoCache *infoschema.InfoCache, t 
 			return nil, nil, false, errors.Trace(err)
 		}
 
-		// Double check for drop index needed in foreign key.
-		if err := checkIndexNeededInForeignKeyInOwner(infoCache, job, job.SchemaName, tblInfo, indexInfo); err != nil {
-			return nil, nil, false, errors.Trace(err)
+		// The atomic commit batch applies earlier DROP FOREIGN KEY clauses.
+		// Check the supporting index when its drop starts, skipping cancellation.
+		if job.MultiSchemaInfo == nil || job.IsRollingback() || (!job.MultiSchemaInfo.Revertible && !job.IsCancelling()) {
+			if err := checkIndexNeededInForeignKeyInOwner(infoCache, job, job.SchemaName, tblInfo, indexInfo); err != nil {
+				return nil, nil, false, errors.Trace(err)
+			}
 		}
 		indexInfos = append(indexInfos, indexInfo)
 	}
@@ -2718,7 +2738,7 @@ func checkAlterIndexVisibility(sctx sessionctx.Context, infoCache *infoschema.In
 	}
 	indexName, invisible = args.IndexName, args.Invisible
 
-	skip, err := validateAlterIndexVisibility(nil, indexName, invisible, tblInfo)
+	skip, err := validateAlterIndexVisibility(false, indexName, invisible, tblInfo)
 	if err != nil {
 		job.State = model.JobStateCancelled
 		return nil, indexName, invisible, errors.Trace(err)

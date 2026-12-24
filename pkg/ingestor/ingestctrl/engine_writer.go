@@ -223,7 +223,8 @@ func (w *Writer) flush(ctx context.Context) error {
 		w.writerSize.Store(0)
 		w.batchCount = 0
 		if meta != nil && meta.totalSize > 0 {
-			return w.addSST(ctx, meta)
+			w.engine.pendingFileSize.Add(meta.fileSize)
+			return w.enqueueSST(ctx, meta)
 		}
 	}
 
@@ -290,25 +291,28 @@ func (w *Writer) flushKVs(ctx context.Context) error {
 
 	failpoint.Inject("orphanWriterGoRoutine", func() {
 		_ = common.KillMySelf()
-		// mimic we meet context cancel error when `addSST`
+		// Simulate cancellation while enqueueing the SST.
 		<-ctx.Done()
 		time.Sleep(5 * time.Second)
 		failpoint.Return(errors.Trace(ctx.Err()))
 	})
 
-	err = w.addSST(ctx, meta)
-	if err != nil {
+	// Count the closed SST on disk before clearing the estimate and waiting to enqueue it.
+	w.engine.pendingFileSize.Add(meta.fileSize)
+	batchSize := w.batchSize.Swap(0)
+	if err := w.enqueueSST(ctx, meta); err != nil {
+		// The batch is still available for a retry.
+		w.batchSize.Store(batchSize)
 		return errors.Trace(err)
 	}
 
-	w.batchSize.Store(0)
 	w.batchCount = 0
 	w.kvBuffer.Reset()
 	return nil
 }
 
-func (w *Writer) addSST(ctx context.Context, meta *sstMeta) error {
-	seq, err := w.engine.addSST(ctx, meta)
+func (w *Writer) enqueueSST(ctx context.Context, meta *sstMeta) error {
+	seq, err := w.engine.enqueueSST(ctx, meta)
 	if err != nil {
 		return err
 	}

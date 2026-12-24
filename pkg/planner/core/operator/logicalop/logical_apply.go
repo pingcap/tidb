@@ -103,6 +103,7 @@ func findChildFullSchema(p base.LogicalPlan) *expression.Schema {
 // PruneColumns implements base.LogicalPlan.<2nd> interface.
 func (la *LogicalApply) PruneColumns(parentUsedCols []*expression.Column) (base.LogicalPlan, error) {
 	leftCols, rightCols := la.ExtractUsedCols(parentUsedCols)
+	la.SCtx().GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix45822, "ON")
 	allowEliminateApply := fixcontrol.GetBoolWithDefault(la.SCtx().GetSessionVars().GetOptimizerFixControlMap(), fixcontrol.Fix45822, true)
 	var err error
 	// IMPORTANT: We can only eliminate Apply for scalar correlated subqueries (which have MaxOneRow guarantee).

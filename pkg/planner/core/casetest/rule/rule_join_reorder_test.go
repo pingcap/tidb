@@ -304,6 +304,8 @@ func TestGreedyOutputRowsAlternativeRound(t *testing.T) {
 		alternative := plan("on", small)
 		require.NotContains(t, alternative, "TableFullScan")
 		require.Contains(t, alternative, "table:r, index:idx_principal(principal_id, principal_type)")
+		// A volatile expression blocks the rebuild only for the current statement.
+		require.False(t, roundRuns(t, strings.Replace(small, "select r.id", "select r.id, (select rand())", 1)))
 		require.True(t, roundRuns(t, small))
 		// A LEADING hint that leaves one other input fixes the order, so the round is skipped.
 		require.False(t, roundRuns(t, strings.Replace(small, "select ", "select /*+ leading(r, p) */ ", 1)))

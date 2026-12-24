@@ -287,7 +287,7 @@ func (em *engineManager) openEngine(ctx context.Context, cfg *backend.EngineConf
 	}
 
 	engine.db.Store(db)
-	engine.sstIngester = dbSSTIngester{e: engine}
+	engine.sstIngester = engine.newDBSSTIngester()
 	if err = engine.loadEngineMeta(); err != nil {
 		return errors.Trace(err)
 	}
@@ -333,7 +333,7 @@ func (em *engineManager) closeEngine(
 			logger:             log.Wrap(logutil.Logger(ctx)),
 		}
 		engine.db.Store(db)
-		engine.sstIngester = dbSSTIngester{e: engine}
+		engine.sstIngester = engine.newDBSSTIngester()
 		if err = engine.loadEngineMeta(); err != nil {
 			return errors.Trace(err)
 		}

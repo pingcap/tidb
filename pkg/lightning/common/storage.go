@@ -22,3 +22,12 @@ type StorageSize struct {
 	Capacity  uint64
 	Available uint64
 }
+
+// DiskCapacityThreshold is the maximum fraction of disk capacity used before
+// local sort starts reclaiming space.
+const DiskCapacityThreshold = 0.9
+
+// MinFreeDiskBytes returns the minimum free disk space reserved for local sort.
+func MinFreeDiskBytes(capacity uint64) uint64 {
+	return capacity - uint64(float64(capacity)*DiskCapacityThreshold)
+}

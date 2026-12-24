@@ -369,8 +369,9 @@ func expectedIngestWorkerCnt(concurrency, avgRowSize int, useGlobalSort bool) (r
 		return readerCnt, writerCnt
 	}
 
-	readerRatio := []float64{0.5, 1, 2, 4, 8}
-	rowSize := []uint64{200, 500, 1000, 3000, math.MaxUint64}
+	// Each local ingest reader buffers a whole scan task, so cap the ratio at 2 to limit peak memory.
+	readerRatio := []float64{0.5, 1, 2}
+	rowSize := []uint64{200, 500, math.MaxUint64}
 	for i, s := range rowSize {
 		if uint64(avgRowSize) <= s {
 			readerCnt = max(int(float64(workerCnt)*readerRatio[i]), 1)

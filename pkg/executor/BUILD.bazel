@@ -173,6 +173,7 @@ go_library(
         "//pkg/expression",
         "//pkg/expression/aggregation",
         "//pkg/expression/exprctx",
+        "//pkg/expression/exprstatic",
         "//pkg/expression/sessionexpr",
         "//pkg/extension",
         "//pkg/extworkload",

@@ -119,7 +119,7 @@ go_test(
     ],
     embed = [":common"],
     flaky = True,
-    shard_count = 31,
+    shard_count = 32,
     deps = [
         "//br/pkg/errors",
         "//pkg/autoid_service",

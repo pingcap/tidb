@@ -46,9 +46,9 @@ select * from t;
 drop table if exists t;
 create table t (a int);
 -- error 1054
-alter table t add column b int after a, add column c int after b;
--- error 1054
 alter table t add column c int after b, add column b int;
+alter table t add column b int after a, add column c int after b;
+select * from t;
 drop table if exists t;
 create table t (a int, b int, c int);
 insert into t values (1, 2, 3);

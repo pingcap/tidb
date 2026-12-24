@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"math/rand"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2977,4 +2978,139 @@ func TestFastAdminCheckPropagateSessionVarsToSysSession(t *testing.T) {
 		tk.MustExec("set time_zone = ?", tz)
 		tk.MustExec("admin check index t_partial idx")
 	}
+}
+
+func TestFastAdminCheckMVHashPushdown(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set tidb_enable_fast_table_check = on, tidb_executor_concurrency = 4")
+	oldSize := executor.CheckTableFastBucketSize.Swap(2)
+	defer executor.CheckTableFastBucketSize.Store(oldSize)
+
+	tk.MustExec(`create table t (j json, flag int, id int primary key,
+		index m ((cast(j->'$.tags' as signed array))) where flag = 1)`)
+	tk.MustExec(`insert into t with recursive s as (select 1 n union all select n+1 from s where n<512)
+		select json_object('tags', json_array(n,n,n+1,n+2)), n%3<>0, n from s`)
+	for _, shift := range []int{512, 1024, 2048} {
+		tk.MustExec("insert into t select j, flag, id+? from t", shift)
+	}
+	tk.MustExec("admin check index t m")
+	tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
+	require.NoError(t, err)
+	idx := tbl.Meta().Indices[0].Clone()
+	idx.MVIndex = false
+	op, err := tables.NewIndex(tbl.Meta().ID, tbl.Meta(), idx)
+	require.NoError(t, err)
+	txn, err := store.Begin()
+	require.NoError(t, err)
+	require.NoError(t, op.Delete(mock.NewContext().GetTableCtx(), txn, types.MakeDatums(int64(5)), kv.IntHandle(5)))
+	require.NoError(t, txn.Commit(context.Background()))
+
+	const switcher = "github.com/pingcap/tidb/pkg/expression/PushDownTestSwitcher"
+	var localScans int32
+	for _, mode := range []string{"push", "local", "fallback"} {
+		switch mode {
+		case "local":
+			testfailpoint.Enable(t, switcher, `return("")`)
+		case "fallback":
+			// Allow handle hashing but avoid caching a JSON projection across passes.
+			testfailpoint.Enable(t, switcher, `return("eq,mod,crc32,md5,concat_ws,cast")`)
+		}
+		var scans, filtered [2]atomic.Int32
+		ctx := context.WithValue(context.Background(), "CheckSelectRequestHook", func(req *kv.Request) {
+			var dag tipb.DAGRequest
+			if !assert.NoError(t, dag.Unmarshal(req.Data)) {
+				return
+			}
+			side := 0
+			if dag.Executors[0].IdxScan != nil {
+				side = 1
+			}
+			round := scans[side].Add(1)
+			proj := dag.Executors[len(dag.Executors)-1].Projection.GetExprs()
+			if mode == "local" || (mode == "fallback" && round > 3) {
+				assert.Empty(t, proj)
+				assert.Len(t, dag.Executors, 1)
+				return
+			}
+			if mode == "push" && side == 0 {
+				assert.True(t, slices.ContainsFunc(proj, func(e *tipb.Expr) bool { return e.Sig == tipb.ScalarFuncSig_JsonExtractSig }))
+			}
+			if round == 1 {
+				return
+			}
+			if assert.NotEmpty(t, proj) {
+				assert.Equal(t, tipb.ScalarFuncSig_CRC32, proj[len(proj)-1].Sig)
+				assert.Len(t, dag.OutputOffsets, len(proj))
+			}
+			if round > 2 {
+				conds := dag.Executors[1].Selection.GetConditions()
+				if assert.NotEmpty(t, conds) {
+					eq := conds[len(conds)-1]
+					assert.Equal(t, tipb.ScalarFuncSig_EQInt, eq.Sig)
+					assert.Equal(t, tipb.ScalarFuncSig_ModIntUnsignedUnsigned, eq.Children[0].Sig)
+					assert.Equal(t, tipb.ScalarFuncSig_CRC32, eq.Children[0].Children[0].Sig)
+					_, divisor, err := codec.DecodeUint(eq.Children[0].Children[1].Val)
+					if assert.NoError(t, err) {
+						assert.Equal(t, uint64(1)<<(round-2), divisor)
+					}
+					filtered[side].Add(1)
+					if mode == "fallback" && side == 0 && round == 3 {
+						// Both sides of this pass are already built. Force the next pass to restart locally.
+						testfailpoint.Enable(t, switcher, `return("")`)
+					}
+				}
+			}
+		})
+		_, err = tk.ExecWithContext(ctx, "admin check index t m")
+		require.True(t, consistency.ErrAdminCheckInconsistent.Equal(err), err)
+		require.Contains(t, err.Error(), "handle: 5")
+		require.Equal(t, scans[0].Load(), scans[1].Load())
+		if mode == "push" {
+			require.GreaterOrEqual(t, filtered[0].Load(), int32(2))
+			require.Equal(t, filtered[0].Load(), filtered[1].Load())
+		} else {
+			testfailpoint.Disable(t, switcher)
+			if mode == "local" {
+				localScans = scans[0].Load()
+			} else {
+				require.Equal(t, int32(1), filtered[0].Load())
+				require.Equal(t, int32(1), filtered[1].Load())
+				// Both runs share the initial checksum scan. Fallback adds two pushed bucket passes.
+				require.Equal(t, localScans+2, scans[0].Load())
+			}
+		}
+	}
+
+	tk.MustExec(`create table p (k varchar(16), j json, primary key(k(3)) clustered, index m ((cast(j as signed array))))`)
+	tk.MustExec(`insert into p values ('abcdef','[1,2]')`)
+	tk.MustExec(`create table g (id int primary key, j json, unique index m ((cast(j as unsigned array))) global) partition by hash(id) partitions 2`)
+	tk.MustExec(`insert into g values (1,'[1,2]'),(2,'[3,4]')`)
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/forceAdminCheckBucketed", "return(true)")
+	checkLocalHashing := func(t *testing.T, sql string) {
+		t.Helper()
+		var indexes atomic.Int32
+		ctx := context.WithValue(context.Background(), "CheckSelectRequestHook", func(req *kv.Request) {
+			var dag tipb.DAGRequest
+			if assert.NoError(t, dag.Unmarshal(req.Data)) {
+				assert.Len(t, dag.Executors, 1, "expected a scan without projection")
+				if dag.Executors[0].IdxScan != nil {
+					indexes.Add(1)
+				}
+			}
+		})
+		tk.MustExecWithContext(ctx, sql)
+		// The forced bucket pass must run after the initial checksum scan.
+		require.Equal(t, int32(2), indexes.Load())
+	}
+	for _, name := range []string{"p", "g"} {
+		checkLocalHashing(t, "admin check index "+name+" m")
+	}
+	t.Run("SET column prevents hash pushdown", func(t *testing.T) {
+		tk.MustExec(`create table mv_set (id int primary key, s set('a','b','c'), j json,
+			key idx (s, (cast(j as unsigned array))))`)
+		tk.MustExec(`insert into mv_set values (1, 'a,c', '[1,2]')`)
+		checkLocalHashing(t, "admin check table mv_set")
+	})
 }

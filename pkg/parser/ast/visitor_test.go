@@ -704,7 +704,7 @@ func (n *fixtureNode) AcceptInPlace(v InPlaceVisitor) bool {
 			}
 			return leafAcceptMethods[i].line < leafAcceptMethods[j].line
 		})
-		require.Len(t, leafAcceptMethods, 72)
+		require.Len(t, leafAcceptMethods, 75)
 
 		var fastPaths []string
 		for _, method := range leafAcceptMethods {
@@ -719,10 +719,10 @@ func (n *fixtureNode) AcceptInPlace(v InPlaceVisitor) bool {
 		}, fastPaths)
 	})
 
-	require.Equal(t, 228, acceptCount)
-	require.Equal(t, 228, acceptInPlaceCount)
+	require.Equal(t, 231, acceptCount)
+	require.Equal(t, 231, acceptInPlaceCount)
 	require.Equal(t, 6, legacyHelperCount)
-	require.Equal(t, 234, acceptCount+legacyHelperCount)
+	require.Equal(t, 237, acceptCount+legacyHelperCount)
 	require.Equal(t, 155, functionsWithWritebacks)
 	require.Empty(t, cacheIssues, "replacement-mode cache issues: %s", formatCacheIssues(cacheIssues))
 	require.Empty(t, forbiddenSymbols, "removed in-place replacement symbols remain: %s", strings.Join(forbiddenSymbols, ", "))

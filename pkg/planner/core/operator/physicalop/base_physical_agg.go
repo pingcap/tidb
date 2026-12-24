@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/planner/util"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
 	"github.com/pingcap/tidb/pkg/util/size"
@@ -346,6 +347,10 @@ func (p *BasePhysicalAgg) Scale3StageForDistinctAgg() (bool, expression.Grouping
 
 // canUse3Stage4MultiDistinctAgg returns true if this agg can use 3 stage for multi distinct aggregation
 func (p *BasePhysicalAgg) canUse3Stage4MultiDistinctAgg() (can bool, gss expression.GroupingSets) {
+	if len(p.GroupByItems) == 0 {
+		p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOpt3StageDistinctAgg)
+		p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptEnable3StageMultiDistinctAgg)
+	}
 	if !p.SCtx().GetSessionVars().Enable3StageDistinctAgg || !p.SCtx().GetSessionVars().Enable3StageMultiDistinctAgg || len(p.GroupByItems) > 0 {
 		return false, nil
 	}
@@ -417,6 +422,9 @@ func (p *BasePhysicalAgg) canUse3Stage4MultiDistinctAgg() (can bool, gss express
 // canUse3Stage4SingleDistinctAgg returns true if this agg can use 3 stage for distinct aggregation
 func (p *BasePhysicalAgg) canUse3Stage4SingleDistinctAgg() bool {
 	num := 0
+	if len(p.GroupByItems) == 0 {
+		p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOpt3StageDistinctAgg)
+	}
 	if !p.SCtx().GetSessionVars().Enable3StageDistinctAgg || len(p.GroupByItems) > 0 {
 		return false
 	}

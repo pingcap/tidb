@@ -19,6 +19,7 @@ go_library(
         "//pkg/sessionctx/variable",
         "//pkg/util/intest",
         "//pkg/util/logutil",
+        "//pkg/util/sem/endpoint",
         "@com_github_coreos_go_semver//semver",
         "@org_uber_go_zap//:zap",
     ],

@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/tidb/pkg/ingestor/errdef"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/lightning/common"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
 	utilmock "github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/prometheus/client_golang/prometheus"
@@ -1224,4 +1225,51 @@ func TestOnTaskFinished(t *testing.T) {
 	require.EqualValues(t, map[string]int{
 		metricStateAll: 8, "succeed": 1, "failed": 3, "cancelled": 1, "data-error": 3,
 	}, collectMetricsFn())
+}
+
+func TestDXFTaskConcurrencyLimit(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	taskMgr := mock.NewMockTaskManager(ctrl)
+	mgr := NewManager(context.Background(), &storeWithKS{}, taskMgr, "owner", proto.NodeResourceForTest)
+	expectRuntimeFromNewSession(ctrl, taskMgr, newRuntimeWithStore(t, ctrl, mgr.store))
+	defer mgr.Stop()
+	defer RegisterSchedulerFactory(proto.ImportInto, getSchedulerFactory(proto.ImportInto))
+
+	nodes := make([]proto.ManagedNode, 16)
+	for i := range nodes {
+		nodes[i] = proto.ManagedNode{ID: fmt.Sprintf("node-%d", i), CPUCount: 64}
+	}
+	mgr.nodeMgr.nodes.Store(&nodes)
+	mgr.slotMgr.updateCapacity(64)
+	taskMgr.EXPECT().GetUsedSlotsOnNodes(gomock.Any()).Return(nil, nil).AnyTimes()
+	RegisterSchedulerFactory(proto.ImportInto, func(ctx context.Context, task *proto.Task, _ Param) Scheduler {
+		sch := mock.NewMockScheduler(ctrl)
+		sch.EXPECT().GetTask().Return(task).AnyTimes()
+		sch.EXPECT().Init().Return(nil)
+		sch.EXPECT().ScheduleTask().Do(func() { <-ctx.Done() })
+		sch.EXPECT().Close()
+		return sch
+	})
+	tasks := make([]*proto.TaskBase, 0, 65)
+	for i := 1; i <= 65; i++ {
+		task := &proto.TaskBase{ID: int64(i), Type: proto.ImportInto, State: proto.TaskStatePending, RequiredSlots: 16}
+		tasks = append(tasks, task)
+		if i <= 64 {
+			taskMgr.EXPECT().GetTaskByID(gomock.Any(), task.ID).Return(&proto.Task{TaskBase: *task}, nil)
+		}
+	}
+	require.NoError(t, mgr.startSchedulers(tasks))
+	require.Equal(t, 16, mgr.getSchedulerCount())
+	defer vardef.DXFTaskConcurrencyLimit.Store(vardef.DXFTaskConcurrencyLimit.Swap(64))
+	taskMgr.EXPECT().GetTopUnfinishedTasks(gomock.Any()).Return(tasks, nil)
+	pending, err := mgr.getSchedulableTasks(mgr.ctx)
+	require.NoError(t, err)
+	require.Len(t, pending, 49)
+	require.NoError(t, mgr.startSchedulers(pending))
+	require.Equal(t, 64, mgr.getSchedulerCount())
+	vardef.DXFTaskConcurrencyLimit.Store(0)
+	taskMgr.EXPECT().GetTopNoNeedResourceTasks(gomock.Any()).Return(nil, nil)
+	_, err = mgr.getSchedulableTasks(mgr.ctx)
+	require.NoError(t, err)
+	require.Equal(t, 64, mgr.getSchedulerCount())
 }

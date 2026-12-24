@@ -100,7 +100,6 @@ go_library(
         "//pkg/util/dbterror/exeerrors",
         "//pkg/util/errmsg",
         "//pkg/util/execdetails",
-        "//pkg/util/fastrand",
         "//pkg/util/hack",
         "//pkg/util/intest",
         "//pkg/util/kvcache",
@@ -232,6 +231,7 @@ go_test(
         "//pkg/util/dbterror/exeerrors",
         "//pkg/util/execdetails",
         "//pkg/util/intest",
+        "//pkg/util/logutil",
         "//pkg/util/metricsutil",
         "//pkg/util/plancodec",
         "//pkg/util/replayer",
@@ -266,5 +266,6 @@ go_test(
         "@org_uber_go_goleak//:goleak",
         "@org_uber_go_zap//:zap",
         "@org_uber_go_zap//zapcore",
+        "@org_uber_go_zap//zaptest/observer",
     ],
 )

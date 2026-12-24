@@ -31,6 +31,7 @@ package server
 
 import (
 	"context"
+	cryptorand "crypto/rand"
 	"crypto/tls"
 	stderrors "errors"
 	"fmt"
@@ -80,7 +81,6 @@ import (
 	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/coldpath"
-	"github.com/pingcap/tidb/pkg/util/fastrand"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/kvcache"
 	"github.com/pingcap/tidb/pkg/util/logutil"
@@ -312,9 +312,33 @@ func (s *Server) newConn(conn net.Conn) *clientConn {
 		}
 	}
 	cc.setConn(conn)
-	cc.salt = fastrand.Buf(20)
+	cc.salt = newAuthSalt(authSaltLength)
 	metrics.ConnGauge.WithLabelValues(resourcegroup.DefaultResourceGroupName).Inc()
 	return cc
+}
+
+// authSaltLength is the length of the auth plugin data (scramble) sent in the
+// initial handshake packet.
+const authSaltLength = 20
+
+// newAuthSalt returns size bytes of auth plugin data (the challenge nonce used
+// by mysql_native_password, caching_sha2_password and tidb_sm3_password).
+// The nonce must be unpredictable to prevent replay of a captured auth
+// response, so it is read from crypto/rand. Like MySQL's generate_user_salt,
+// each byte is masked to 7 bits and 0 and '$' are bumped by one so the
+// result is a legal UTF-8 string without NUL or '$'.
+func newAuthSalt(size int) []byte {
+	buf := make([]byte, size)
+	// crypto/rand.Read never returns an error; it crashes the process if the
+	// system random source fails.
+	_, _ = cryptorand.Read(buf)
+	for i := range buf {
+		buf[i] &= 0x7f
+		if buf[i] == 0 || buf[i] == '$' {
+			buf[i]++
+		}
+	}
+	return buf
 }
 
 // NewServer creates a new Server.
@@ -958,19 +982,40 @@ func (cc *clientConn) logConnectionEvent(ctx context.Context, event string) {
 	if !vardef.EnableConnectionEventLog.Load() {
 		return
 	}
+	connType, _ := cc.connTypeAndTLSState()
+	var tlsVersion, cipherSuite string
+	// Read the TLS state even for a Unix socket connection: in Starter mode the
+	// gateway forwards its TLS state over the socket, and Ssl_version and
+	// Ssl_cipher report it as well.
+	if tlsState := cc.getTLSState(); tlsState != nil {
+		tlsVersion = tlsutil.VersionName(tlsState.Version)
+		cipherSuite = tlsutil.CipherSuiteName(tlsState.CipherSuite)
+	}
 	logutil.Logger(ctx).Info("connection event",
 		zap.String("event", event),
 		zap.Stringer("user", cc.getCtx().GetSessionVars().User),
-		zap.String("remoteAddr", cc.bufReadConn.RemoteAddr().String()))
+		zap.String("remoteAddr", cc.bufReadConn.RemoteAddr().String()),
+		zap.String("connectionType", connType),
+		zap.String("tlsVersion", tlsVersion),
+		zap.String("cipherSuite", cipherSuite))
+}
+
+// connTypeAndTLSState returns the connection type, and the TLS state when the
+// connection uses TLS (nil otherwise).
+func (cc *clientConn) connTypeAndTLSState() (string, *tls.ConnectionState) {
+	if cc.isUnixSocket {
+		return variable.ConnTypeUnixSocket, nil
+	}
+	if tlsState := cc.getTLSState(); tlsState != nil {
+		return variable.ConnTypeTLS, tlsState
+	}
+	return variable.ConnTypeSocket, nil
 }
 
 func (cc *clientConn) connectInfo() *variable.ConnectionInfo {
-	connType := variable.ConnTypeSocket
+	connType, tlsState := cc.connTypeAndTLSState()
 	sslVersion := ""
-	if cc.isUnixSocket {
-		connType = variable.ConnTypeUnixSocket
-	} else if tlsState := cc.getTLSState(); tlsState != nil {
-		connType = variable.ConnTypeTLS
+	if tlsState != nil {
 		sslVersionNum := tlsState.Version
 		switch sslVersionNum {
 		case tls.VersionTLS12:

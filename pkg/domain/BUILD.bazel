@@ -115,6 +115,7 @@ go_library(
         "//pkg/util/size",
         "//pkg/util/sqlexec",
         "//pkg/util/sqlkiller",
+        "//pkg/util/stringutil",
         "//pkg/util/syncutil",
         "//pkg/workloadlearning",
         "@com_github_burntsushi_toml//:toml",

@@ -627,7 +627,6 @@ func getServerInfo(id string, serverIDGetter func() uint64, assumedKS string, di
 			ServerIDGetter:       serverIDGetter,
 			DisableRPC:           disableRPC,
 			SchemaReadOnly:       true,
-			GCAffinityGroups:     true,
 			StorageClassInterval: true,
 		},
 		DynamicInfo: DynamicInfo{

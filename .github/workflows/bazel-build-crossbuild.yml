@@ -47,4 +47,4 @@ jobs:
             sed -i '/bazel-cache/d' WORKSPACE
             sed -i '/ats.apps.svc/d' WORKSPACE
           fi
-          make bazel_bin
+          bash .github/actions/tidb_build/retry-go-fetch.sh make bazel_bin

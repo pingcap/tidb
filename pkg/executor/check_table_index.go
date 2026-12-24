@@ -288,6 +288,8 @@ func (e *FastCheckTableExec) Open(ctx context.Context) error {
 	return nil
 }
 
+const fastCheckTableIndexConcurrency = 3
+
 // Next implements the Executor Next interface.
 func (e *FastCheckTableExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 	if e.done || len(e.indexInfos) == 0 {
@@ -307,7 +309,7 @@ func (e *FastCheckTableExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 	wctx := workerpool.NewContext(ctx)
 	op := operator.NewAsyncOperator(wctx,
 		workerpool.NewWorkerPool("checkIndex",
-			poolutil.CheckTable, 3, e.createWorker))
+			poolutil.CheckTable, fastCheckTableIndexConcurrency, e.createWorker))
 	op.SetSource(dc)
 	//nolint: errcheck
 	op.Open()

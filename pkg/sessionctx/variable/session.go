@@ -3136,6 +3136,24 @@ func (s *SessionVars) GetSessionStatesSystemVar(name string) (string, bool, erro
 	return "", false, nil
 }
 
+// SaveSnapshotState returns a function that restores tidb_snapshot and any
+// pending tx_read_ts after a temporary snapshot override.
+func (s *SessionVars) SaveSnapshotState() func() {
+	snapshot, ok := s.systems[vardef.TiDBSnapshot]
+	ts, is := s.SnapshotTS, s.SnapshotInfoschema
+	// Setting a non-empty tidb_snapshot replaces TxnReadTS, leaving the original used flag intact.
+	txnReadTS := s.TxnReadTS
+	return func() {
+		if ok {
+			s.systems[vardef.TiDBSnapshot] = snapshot
+		} else {
+			delete(s.systems, vardef.TiDBSnapshot)
+		}
+		s.SnapshotTS, s.SnapshotInfoschema = ts, is
+		s.TxnReadTS = txnReadTS
+	}
+}
+
 // getSnapshotTSState preserves the effective timestamp, which can differ from
 // the cached string after changing time_zone or setting tx_read_ts.
 func getSnapshotTSState(s *SessionVars) (string, bool, error) {
@@ -3979,6 +3997,7 @@ func (s *SessionVars) HasReadOnlySkippedMDL() bool {
 
 // EnableForceInlineCTE returns the session variable enableForceInlineCTE
 func (s *SessionVars) EnableForceInlineCTE() bool {
+	s.RecordRelevantOptVar(vardef.TiDBOptForceInlineCTE)
 	return s.enableForceInlineCTE
 }
 
@@ -4144,6 +4163,7 @@ func RuntimeFilterModeStringToMode(name string) (RuntimeFilterMode, bool) {
 // GetOptObjective return the session variable "tidb_opt_objective".
 // Please see comments of SessionVars.OptObjective for details.
 func (s *SessionVars) GetOptObjective() string {
+	s.RecordRelevantOptVar(vardef.TiDBOptObjective)
 	return s.OptObjective
 }
 

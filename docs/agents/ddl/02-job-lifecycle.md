@@ -96,18 +96,14 @@ Affinity groups follow two rules:
   `affinity.GetGroupsByPrefix` (older PD ignores the prefix and returns all
   groups), filter locally by keyspace and `AllDroppedTableIDs`, and keep
   `mysql.gc_delete_range` rows pending on transient PD errors so later GC
-  passes retry and delete every retired group. During a rolling upgrade,
-  `transitOneJobStep` falls back to post-commit deletion (scoped strictly to
-  the table and partition IDs retired by that job) only when the server
-  topology shows a serving TiDB server without `gc_affinity_groups`. An
-  unknown topology (a lookup error or no complete eligible server set) keeps
-  the groups for GC so `RECOVER` and `FLASHBACK` retain the groups and their
-  PD balance policies; if an older GC leader consumes `mysql.gc_delete_range`
-  rows first (for example after handover to an older DDL owner, an unknown
-  topology, or a timed-out fallback cleanup), any unused retired groups left
-  behind in PD (as well as active groups missing in PD) are later reconciled by
-  the DDL owner's background affinity reconciler (`pkg/ddl/affinity_reconcile.go`).
-  Groups that this reconciler creates use the default balance policy.
+  passes retry and delete every retired group. Keeping retired groups until GC
+  allows `RECOVER` and `FLASHBACK` within the GC window to retain both the
+  groups and their PD balance policies. During a rolling upgrade, if an older
+  GC leader consumes `mysql.gc_delete_range` rows without deleting retired PD
+  affinity groups, any unused retired groups left behind in PD (as well as
+  active groups missing in PD) are later reconciled by the DDL owner's
+  background affinity reconciler (`pkg/ddl/affinity_reconcile.go`). Groups that
+  this reconciler creates use the default balance policy.
 - When a CREATE TABLE, materialized view shadow creation, batch create,
   TRUNCATE TABLE, TRUNCATE PARTITION, or ALTER TABLE ... AFFINITY job ends
   cancelled, `deleteAffinityGroupsOfCancelledJob` runs before cancellation commits. It

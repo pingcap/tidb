@@ -20,6 +20,7 @@ import (
 
 	"github.com/pingcap/tidb/pkg/planner/util/fixcontrol"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/stretchr/testify/require"
 )
 
@@ -105,11 +106,55 @@ func TestStartState(t *testing.T) {
 		vardef.TiDBOptPreferRangeScan,
 		vardef.TiDBOptEnableNoDecorrelateInSelect,
 		vardef.TiDBOptEnableSemiJoinRewrite,
-		vardef.TiDBOptCartesianJoinOrderThreshold,
 	}
 	fixes := []uint64{fixcontrol.Fix44855, fixcontrol.Fix45132, fixcontrol.Fix52869}
 
 	state, err := getStartState(vars, fixes, 0)
 	require.NoError(t, err)
-	require.Equal(t, state.Encode(), "1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,0.0100,0.0000,0.0000,0.0000,0.8000,true,false,false,0.0000,OFF,1000,OFF")
+	require.Equal(t, state.Encode(), "1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,0.0100,0.0000,0.0000,0.0000,0.8000,true,false,false,OFF,1000,OFF")
+}
+
+func TestExploreVarsRegistry(t *testing.T) {
+	// Every variable that plan generation tunes needs a start value, a setter and an adjuster
+	// that agree on the value type.
+	names := make([]string, 0, len(exploreVars))
+	for name, ev := range exploreVars {
+		require.NotNilf(t, ev.def, name)
+		require.NotNilf(t, ev.get, name)
+		require.NotNilf(t, ev.set, name)
+		require.NotNilf(t, ev.adjust, name)
+		require.IsTypef(t, ev.def, ev.adjust(ev.def), name)
+		names = append(names, name)
+	}
+	_, err := getStartState(names, nil, 0)
+	require.NoError(t, err)
+
+	// Whatever plan generation changes on a pooled session is put back afterwards.
+	vars := variable.NewSessionVars(nil)
+	vars.HashJoinCostFactor = 3
+	restore := restoreExploredSettings(vars)
+	for name, ev := range exploreVars {
+		require.IsTypef(t, ev.def, ev.get(vars), name)
+		ev.set(vars, ev.adjust(ev.adjust(ev.get(vars))))
+	}
+	vars.CostModelVersion = 1
+	vars.OptimizerFixControl = map[uint64]string{fixcontrol.Fix44855: "ON"}
+	restore()
+	fresh := variable.NewSessionVars(nil)
+	for name, ev := range exploreVars {
+		if name == vardef.TiDBOptHashJoinCostFactor {
+			require.Equal(t, 3.0, ev.get(vars))
+			continue
+		}
+		require.Equalf(t, ev.get(fresh), ev.get(vars), name)
+	}
+	require.Equal(t, fresh.CostModelVersion, vars.CostModelVersion)
+	require.Nil(t, vars.OptimizerFixControl)
+
+	// Variables and fix-controls that are recorded but cannot be tuned are dropped.
+	explorable, fixes := explorableVarsAndFixes(
+		[]string{vardef.TiDBOptEnableSkipScan, vardef.TiDBOptHashJoinCostFactor, vardef.TiDBOptAggPushDown, vardef.TiDBOptCartesianJoinOrderThreshold},
+		[]uint64{fixcontrol.Fix45822, fixcontrol.Fix44855})
+	require.Equal(t, []string{vardef.TiDBOptHashJoinCostFactor}, explorable)
+	require.Equal(t, []uint64{fixcontrol.Fix44855}, fixes)
 }
