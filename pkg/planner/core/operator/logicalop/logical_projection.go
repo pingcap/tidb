@@ -25,6 +25,7 @@ import (
 	fd "github.com/pingcap/tidb/pkg/planner/funcdep"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/planner/util"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/intset"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
 )
@@ -619,6 +620,30 @@ func (p *LogicalProjection) getGroupNDVs(childProfile *property.StatsInfo, selfS
 		ndvs = append(ndvs, groupNDV)
 	}
 	return ndvs
+}
+
+// projectHandleColumns maps keys to projection outputs in place and adds
+// missing handle columns without changing the original output schema.
+func (p *LogicalProjection) projectHandleColumns(keys []*expression.Column) []*expression.Column {
+	var extended *expression.Schema
+	for i, key := range keys {
+		idx := slices.IndexFunc(p.Exprs, key.EqualColumn)
+		if idx >= 0 {
+			keys[i] = p.Schema().Columns[idx]
+			continue
+		}
+		// Keep the original output schema for the aggregation above the join.
+		if extended == nil {
+			extended = p.Schema().Clone()
+		}
+		extended.Append(key)
+		p.Exprs = append(p.Exprs, key)
+		p.SetOutputNames(append(p.OutputNames(), types.EmptyName))
+	}
+	if extended != nil {
+		p.SetSchema(extended)
+	}
+	return keys
 }
 
 // AppendExpr adds the expression to the projection.
