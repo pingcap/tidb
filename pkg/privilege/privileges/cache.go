@@ -26,6 +26,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/google/btree"
 	"github.com/pingcap/errors"
@@ -426,11 +428,38 @@ func (p *MySQLPrivilege) findAllUserEffectiveRolesExact(user, host string, activ
 	return p.FindAllRole(grantedActiveRoles)
 }
 
+// foldHostKey returns a canonical key such that foldHostKey(a) == foldHostKey(b)
+// if and only if strings.EqualFold(a, b).
+func foldHostKey(host string) string {
+	ascii := true
+	for i := 0; i < len(host); i++ {
+		if host[i] >= utf8.RuneSelf {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		return strings.ToUpper(host)
+	}
+	var b strings.Builder
+	b.Grow(len(host))
+	for _, r := range host {
+		minR := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f < minR {
+				minR = f
+			}
+		}
+		b.WriteRune(minR)
+	}
+	return b.String()
+}
+
 func (p *MySQLPrivilege) lookupRoleGraphEdges(user, host string) (roleGraphEdgesTable, bool) {
 	if p.roleGraphCI != nil {
 		key := auth.RoleIdentity{
 			Username: user,
-			Hostname: strings.ToLower(host),
+			Hostname: foldHostKey(host),
 		}
 		edgeTable, ok := p.roleGraphCI[key]
 		return edgeTable, ok
@@ -461,7 +490,7 @@ func (p *MySQLPrivilege) FindAllRole(activeRoles []*auth.RoleIdentity) []*auth.R
 	roleVisitKey := func(r *auth.RoleIdentity) auth.RoleIdentity {
 		return auth.RoleIdentity{
 			Username: r.Username,
-			Hostname: strings.ToLower(r.Hostname),
+			Hostname: foldHostKey(r.Hostname),
 		}
 	}
 	for head < len(queue) {
@@ -1387,7 +1416,7 @@ func (p *MySQLPrivilege) decodeRoleEdgesTable(row chunk.Row, fs []*resolve.Resul
 	}
 	toKeyCI := auth.RoleIdentity{
 		Username: toUser,
-		Hostname: strings.ToLower(toHost),
+		Hostname: foldHostKey(toHost),
 	}
 	roleGraphCI, ok := p.roleGraphCI[toKeyCI]
 	if !ok {
@@ -2138,7 +2167,7 @@ func (p *MySQLPrivilege) showGrants(ctx sessionctx.Context, user, host string, r
 		for k := range edgeTable.roleList {
 			dedupKey := auth.RoleIdentity{
 				Username: k.Username,
-				Hostname: strings.ToLower(k.Hostname),
+				Hostname: foldHostKey(k.Hostname),
 			}
 			chosen := k
 			if stored := p.connectionVerificationCaseInsensitive(k.Username, k.Hostname); stored != nil {
@@ -2400,7 +2429,7 @@ func (p *MySQLPrivilege) getAllRoles(user, host string) []*auth.RoleIdentity {
 	for _, r := range edgeTable.roleList {
 		dedupKey := auth.RoleIdentity{
 			Username: r.Username,
-			Hostname: strings.ToLower(r.Hostname),
+			Hostname: foldHostKey(r.Hostname),
 		}
 		if _, exists := seen[dedupKey]; !exists {
 			seen[dedupKey] = struct{}{}

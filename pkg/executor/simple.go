@@ -751,7 +751,7 @@ func (e *SimpleExec) executeRevokeRole(ctx context.Context, s *ast.RevokeRoleStm
 				role.Hostname = "%"
 			}
 			sql.Reset()
-			sqlescape.MustFormatSQL(sql, `DELETE IGNORE FROM %n.%n WHERE FROM_HOST=%? and FROM_USER=%? and TO_HOST=%? and TO_USER=%?`, mysql.SystemDB, mysql.RoleEdgeTable, role.Hostname, role.Username, user.Hostname, user.Username)
+			sqlescape.MustFormatSQL(sql, `DELETE IGNORE FROM %n.%n WHERE FROM_USER=%? and LOWER(FROM_HOST)=LOWER(%?) and TO_USER=%? and LOWER(TO_HOST)=LOWER(%?)`, mysql.SystemDB, mysql.RoleEdgeTable, role.Username, role.Hostname, user.Username, user.Hostname)
 			if _, err := sqlExecutor.ExecuteInternal(internalCtx, sql.String()); err != nil {
 				if _, err := sqlExecutor.ExecuteInternal(internalCtx, "rollback"); err != nil {
 					return errors.Trace(err)
@@ -760,7 +760,7 @@ func (e *SimpleExec) executeRevokeRole(ctx context.Context, s *ast.RevokeRoleStm
 			}
 
 			sql.Reset()
-			sqlescape.MustFormatSQL(sql, `DELETE IGNORE FROM %n.%n WHERE DEFAULT_ROLE_HOST=%? and DEFAULT_ROLE_USER=%? and HOST=%? and USER=%?`, mysql.SystemDB, mysql.DefaultRoleTable, role.Hostname, role.Username, user.Hostname, user.Username)
+			sqlescape.MustFormatSQL(sql, `DELETE IGNORE FROM %n.%n WHERE DEFAULT_ROLE_USER=%? and LOWER(DEFAULT_ROLE_HOST)=LOWER(%?) and USER=%? and LOWER(HOST)=LOWER(%?)`, mysql.SystemDB, mysql.DefaultRoleTable, role.Username, role.Hostname, user.Username, user.Hostname)
 			if _, err := sqlExecutor.ExecuteInternal(internalCtx, sql.String()); err != nil {
 				if _, err := sqlExecutor.ExecuteInternal(internalCtx, "rollback"); err != nil {
 					return errors.Trace(err)
@@ -769,13 +769,10 @@ func (e *SimpleExec) executeRevokeRole(ctx context.Context, s *ast.RevokeRoleStm
 			}
 
 			// delete from activeRoles
-			if curUser == user.Username && curHost == user.Hostname {
-				for i := range activeRoles {
-					if activeRoles[i].Username == role.Username && activeRoles[i].Hostname == role.Hostname {
-						activeRoles = slices.Delete(activeRoles, i, i+1)
-						break
-					}
-				}
+			if curUser == user.Username && strings.EqualFold(curHost, user.Hostname) {
+				activeRoles = slices.DeleteFunc(activeRoles, func(active *auth.RoleIdentity) bool {
+					return active.Username == role.Username && strings.EqualFold(active.Hostname, role.Hostname)
+				})
 			}
 		}
 	}

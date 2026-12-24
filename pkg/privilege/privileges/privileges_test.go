@@ -2892,3 +2892,37 @@ func TestRequestVerificationWithUserAuthIdentity(t *testing.T) {
 	require.True(t, pm.RequestVerificationWithUser(ctx, "db_definer_wild", "t", "", mysql.UpdatePriv, rawClient))
 	require.True(t, pm.RequestDynamicVerificationWithUser(ctx, "SYSTEM_USER", false, rawClient))
 }
+
+func TestRevokeRoleMixedCaseHost(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec(`CREATE USER 'u_rev_ci'@'localhost'`)
+	rootTk.MustExec(`CREATE ROLE 'r_rev_ci'@'localhost'`)
+	rootTk.MustExec(`GRANT 'r_rev_ci'@'localhost' TO 'u_rev_ci'@'localhost'`)
+	rootTk.MustExec(`SET DEFAULT ROLE 'r_rev_ci'@'localhost' TO 'u_rev_ci'@'localhost'`)
+	// Store uppercase host variants in role_edges and default_roles.
+	rootTk.MustExec(`UPDATE mysql.role_edges SET FROM_HOST='LOCALHOST', TO_HOST='LOCALHOST' WHERE FROM_USER='r_rev_ci' AND TO_USER='u_rev_ci'`)
+	rootTk.MustExec(`UPDATE mysql.default_roles SET DEFAULT_ROLE_HOST='LOCALHOST', HOST='LOCALHOST' WHERE DEFAULT_ROLE_USER='r_rev_ci' AND USER='u_rev_ci'`)
+	rootTk.MustExec(`FLUSH PRIVILEGES`)
+	require.NoError(t, rootTk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "%"}, nil, nil, nil))
+
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{
+		Username: "u_rev_ci", Hostname: "localhost",
+		AuthUsername: "u_rev_ci", AuthHostname: "localhost",
+	}, nil, nil, nil))
+	tk.MustExec(`SET ROLE 'r_rev_ci'@'localhost'`)
+
+	// Revoke using lowercase host must remove uppercase host rows in role_edges and default_roles.
+	rootTk.MustExec(`REVOKE 'r_rev_ci'@'localhost' FROM 'u_rev_ci'@'localhost'`)
+	rootTk.MustExec(`FLUSH PRIVILEGES`)
+
+	err := tk.ExecToErr(`SET ROLE 'r_rev_ci'@'localhost'`)
+	require.Error(t, err)
+	require.True(t, terror.ErrorEqual(err, exeerrors.ErrRoleNotGranted), "unexpected error: %v", err)
+	rootTk.MustQuery(`SHOW GRANTS FOR 'u_rev_ci'@'localhost'`).Check(testkit.Rows(
+		"GRANT USAGE ON *.* TO `u_rev_ci`@`localhost`",
+	))
+	rootTk.MustQuery(`SELECT COUNT(*) FROM mysql.role_edges WHERE FROM_USER='r_rev_ci' AND TO_USER='u_rev_ci'`).Check(testkit.Rows("0"))
+	rootTk.MustQuery(`SELECT COUNT(*) FROM mysql.default_roles WHERE DEFAULT_ROLE_USER='r_rev_ci' AND USER='u_rev_ci'`).Check(testkit.Rows("0"))
+}
