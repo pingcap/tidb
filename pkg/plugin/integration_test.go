@@ -505,6 +505,8 @@ func TestAuditLogNormal(t *testing.T) {
 		{
 			sql:      "show table t1 regions",
 			stmtType: "Show",
+			dbs:      "test",
+			tables:   "t1",
 		},
 		{
 			sql:      "SHOW TABLE STATUS LIKE 't1'",

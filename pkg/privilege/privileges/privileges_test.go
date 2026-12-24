@@ -143,7 +143,17 @@ func TestCheckTablePrivilege(t *testing.T) {
 		user := testkit.NewTestKit(t, store)
 		require.NoError(t, user.Session().Auth(&auth.UserIdentity{Username: "region_user", Hostname: "localhost"}, nil, nil, nil))
 
+		shows := []string{
+			"show table test.region_priv regions",
+			"show table test.region_priv index idx regions",
+		}
+		for _, sql := range shows {
+			require.EqualError(t, user.ExecToErr(sql), "[planner:1142]SELECT command denied to user 'region_user'@'localhost' for table 'region_priv'")
+		}
 		root.MustExec("grant select, insert on test.region_priv to 'region_user'@'localhost'")
+		for _, sql := range shows {
+			user.MustQuery(sql)
+		}
 		splits := []string{
 			"split table test.region_priv by (100)",
 			"split table test.region_priv index idx by (100)",
