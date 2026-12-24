@@ -752,7 +752,7 @@ func (e *SimpleExec) executeRevokeRole(ctx context.Context, s *ast.RevokeRoleStm
 				role.Hostname = "%"
 			}
 			sql.Reset()
-			sqlescape.MustFormatSQL(sql, `SELECT FROM_HOST, TO_HOST FROM %n.%n WHERE FROM_USER=%? and TO_USER=%?`, mysql.SystemDB, mysql.RoleEdgeTable, role.Username, user.Username)
+			sqlescape.MustFormatSQL(sql, `SELECT FROM_HOST, TO_HOST FROM %n.%n WHERE FROM_USER=%? and TO_USER=%? FOR UPDATE`, mysql.SystemDB, mysql.RoleEdgeTable, role.Username, user.Username)
 			rs, err := sqlExecutor.ExecuteInternal(internalCtx, sql.String())
 			if err != nil {
 				if _, rbErr := sqlExecutor.ExecuteInternal(internalCtx, "rollback"); rbErr != nil {
@@ -783,7 +783,7 @@ func (e *SimpleExec) executeRevokeRole(ctx context.Context, s *ast.RevokeRoleStm
 			}
 
 			sql.Reset()
-			sqlescape.MustFormatSQL(sql, `SELECT HOST, DEFAULT_ROLE_HOST FROM %n.%n WHERE USER=%? and DEFAULT_ROLE_USER=%?`, mysql.SystemDB, mysql.DefaultRoleTable, user.Username, role.Username)
+			sqlescape.MustFormatSQL(sql, `SELECT HOST, DEFAULT_ROLE_HOST FROM %n.%n WHERE USER=%? and DEFAULT_ROLE_USER=%? FOR UPDATE`, mysql.SystemDB, mysql.DefaultRoleTable, user.Username, role.Username)
 			rs, err = sqlExecutor.ExecuteInternal(internalCtx, sql.String())
 			if err != nil {
 				if _, rbErr := sqlExecutor.ExecuteInternal(internalCtx, "rollback"); rbErr != nil {
@@ -824,16 +824,20 @@ func (e *SimpleExec) executeRevokeRole(ctx context.Context, s *ast.RevokeRoleStm
 	if _, err := sqlExecutor.ExecuteInternal(internalCtx, "commit"); err != nil {
 		return err
 	}
+	userList := userIdentityToUserList(s.Users)
+	notifyErr := domain.GetDomain(e.Ctx()).NotifyUpdatePrivilege(userList)
 	checker := privilege.GetPrivilegeManager(e.Ctx())
 	if checker == nil {
+		if notifyErr != nil {
+			return notifyErr
+		}
 		return errors.New("miss privilege checker")
 	}
 	if ok, roleName := checker.ActiveRoles(ctx, e.Ctx(), activeRoles); !ok {
 		u := e.Ctx().GetSessionVars().User
 		return exeerrors.ErrRoleNotGranted.GenWithStackByArgs(roleName, u.String())
 	}
-	userList := userIdentityToUserList(s.Users)
-	return domain.GetDomain(e.Ctx()).NotifyUpdatePrivilege(userList)
+	return notifyErr
 }
 
 func (e *SimpleExec) executeCommit() {
