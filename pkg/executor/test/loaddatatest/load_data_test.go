@@ -660,15 +660,11 @@ func TestLoadDataEndpointDomains(t *testing.T) {
 				checkSource(t, scheme+"://bucket/data.csv?account-name=invalid_name&sas-token=secret-value", false, exeerrors.ErrLoadDataInvalidURI)
 				checkSource(t, scheme+"://bucket/data.csv?account-name=invalid_name&sas-token=secret-value", true, nil)
 			}
-			for _, endpoint := range []string{
-				"https://s3.us-east-1.amazonaws.com",
-				"https://obs.ap-southeast-1.myhuaweicloud.com", "https://obs.cn-north-1.myhwclouds.com",
-				"https://s3.bj.bcebos.com",
-				"https://tos-s3-ap-southeast-1.bytepluses.com", "https://tos-s3-ap-southeast-1.ibytepluses.com",
-				"https://tos-s3-cn-beijing.bytepluses.com.cn", "https://tos-s3-cn-beijing.ibytepluses.com.cn",
-			} {
-				checkSource(t, source+endpoint, false, nil)
-			}
+			checkSource(t, source+"https://storage.googleapis.com", false, nil)
+			checkSource(t, source+"https://oss-cn-hangzhou.aliyuncs.com", false, nil)
+			checkSource(t, source+"https://s3.us-east-1.amazonaws.com", false, exeerrors.ErrLoadDataInvalidURI)
+			checkSource(t, "gs://bucket/data.csv?endpoint=https://storage.googleapis.com", false, exeerrors.ErrLoadDataInvalidURI)
+			checkSource(t, "oss://bucket/data.csv?endpoint=https://oss-cn-hangzhou.aliyuncs.com", false, exeerrors.ErrLoadDataInvalidURI)
 			checkSource(t, source+custom, false, exeerrors.ErrLoadDataInvalidURI)
 			checkSource(t, source+custom, true, nil)
 			checkSource(t, "/tmp/data%zz.csv?endpoint="+custom, true, nil)
@@ -682,7 +678,7 @@ func TestLoadDataEndpointDomains(t *testing.T) {
 				source + "https://storage.example.org",
 				"gs://bucket/data.csv?EndPoint=https://storage.example.org",
 				"azblob://bucket/data.csv?%65ndpoint=https://storage.example.org",
-				source + "https://s3.amazonaws.com&endpoint=https://storage.example.org",
+				source + "https://storage.googleapis.com&endpoint=https://storage.example.org",
 			} {
 				checkSource(t, path, false, exeerrors.ErrLoadDataInvalidURI)
 			}

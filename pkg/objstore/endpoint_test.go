@@ -170,6 +170,45 @@ func TestKS3RequiresExplicitEndpoint(t *testing.T) {
 	}
 }
 
+func TestExplicitStorageEndpoints(t *testing.T) {
+	const gcs = "https://storage.googleapis.com"
+	const oss = "https://oss-cn-hangzhou.aliyuncs.com"
+	for _, tc := range []struct {
+		uri     string
+		allowed bool
+	}{
+		{"s3://bucket", true},
+		{"s3://bucket?endpoint=", true},
+		{"s3://bucket?endpoint=" + gcs, true},
+		{"s3://bucket?provider=gcs&endpoint=https://bucket.storage.googleapis.com", true},
+		{"s3://bucket?provider=alibaba&endpoint=" + oss, true},
+		{"s3://bucket?endpoint=https://bucket.oss-cn-hangzhou-internal.aliyuncs.com", true},
+		{"s3://bucket?endpoint=https://cn-hangzhou.oss.aliyuncs.com", true},
+		{"s3://bucket?endpoint=https://s3.amazonaws.com", false},
+		{"s3://bucket?endpoint=https://ecs.cn-hangzhou.aliyuncs.com", false},
+		{"s3://bucket?endpoint=https://notoss-cn-hangzhou.aliyuncs.com", false},
+		{"s3://bucket?endpoint=https://oss-cn-hangzhou.other.aliyuncs.com", false},
+		{"s3://bucket?endpoint=https://notstorage.googleapis.com", false},
+		{"s3://bucket?provider=gcs&endpoint=https://example.com", false},
+		{"gs://bucket?endpoint=" + gcs, false},
+		{"gcs://bucket?endpoint=" + gcs, false},
+		{"oss://bucket?endpoint=" + oss, false},
+		{"ks3://bucket?endpoint=" + gcs, false},
+		{"s3://bucket?provider=oss-sdk", true},
+		{"s3://bucket?provider=oss-sdk&endpoint=" + oss, false},
+		{"s3://bucket?provider=gcs&PROVIDER=ks3-sdk&endpoint=" + gcs, false},
+		{"s3://bucket?provider=tos-sdk&endpoint=" + gcs, false},
+	} {
+		t.Run(tc.uri, func(t *testing.T) {
+			storage, err := url.Parse(tc.uri)
+			require.NoError(t, err)
+			allowed, err := isAllowedEndpoint(storage, "")
+			require.NoError(t, err)
+			require.Equal(t, tc.allowed, allowed)
+		})
+	}
+}
+
 func TestAzureAccountName(t *testing.T) {
 	for _, scheme := range []string{"azure", "azblob"} {
 		t.Run(scheme, func(t *testing.T) {
@@ -204,7 +243,7 @@ func TestAzureAccountName(t *testing.T) {
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					storage := &url.URL{Scheme: scheme, Host: "container", Path: "/data.csv", RawQuery: tc.query}
-					allowed, err := isAllowedEndpoint(storage, "*.example.com")
+					allowed, err := isAllowedEndpoint(storage, "account.blob.core.windows.net,*.example.com")
 					require.NoError(t, err)
 					require.Equal(t, tc.allowed, allowed)
 					require.Equal(t, tc.query, storage.RawQuery)

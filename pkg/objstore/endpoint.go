@@ -19,6 +19,7 @@ import (
 	"regexp"
 
 	"github.com/pingcap/tidb/pkg/objstore/endpoint"
+	"github.com/pingcap/tidb/pkg/objstore/s3like"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 )
@@ -35,6 +36,26 @@ func IsAllowedEndpoint(storage *url.URL, vars variable.GlobalVarAccessor) (bool,
 	return isAllowedEndpoint(storage, additional)
 }
 
+// An s3:// URL can select a native SDK instead of the S3 client. Check all
+// provider aliases before the backend parser picks one.
+func usesS3API(scheme string, values url.Values) bool {
+	if scheme != "s3" {
+		return false
+	}
+	for key, providers := range values {
+		if NormalizeQueryParameterKey(key) != "provider" {
+			continue
+		}
+		for _, provider := range providers {
+			switch provider {
+			case s3like.KS3SDKProvider, s3like.OSSProvider, s3like.TOSProvider:
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // isAllowedEndpoint checks every spelling and occurrence of endpoint before the storage
 // parser selects a value. An empty endpoint selects the provider default.
 // For Azure's default endpoint, it also validates supplied account names.
@@ -43,6 +64,7 @@ func isAllowedEndpoint(storage *url.URL, additional string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	s3API := usesS3API(storage.Scheme, values)
 	var hasEndpoint, hasEmptyEndpoint bool
 	for key, endpoints := range values {
 		if NormalizeQueryParameterKey(key) != "endpoint" {
@@ -52,7 +74,7 @@ func isAllowedEndpoint(storage *url.URL, additional string) (bool, error) {
 		for _, raw := range endpoints {
 			if raw == "" {
 				hasEmptyEndpoint = true
-			} else if !endpoint.IsAllowed(raw, additional) {
+			} else if !endpoint.IsAllowed(raw, additional, s3API) {
 				return false, nil
 			}
 		}

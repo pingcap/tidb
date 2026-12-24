@@ -22,19 +22,10 @@ import (
 	"strings"
 )
 
-// Keep the leading dot to require a subdomain and match at a DNS label boundary.
-var cloudSuffixes = []string{
-	".amazonaws.com", ".amazonaws.com.cn",
-	".storage.googleapis.com",
-	".blob.core.windows.net", ".blob.core.chinacloudapi.cn", ".blob.core.usgovcloudapi.net",
-	".ksyuncs.com",
-	".volces.com", ".volces.cn", ".ivolces.com", ".ivolces.cn",
-	".aliyuncs.com",
-	".myqcloud.com", ".tencentcos.cn",
-	".myhuaweicloud.com", ".myhwclouds.com",
-	".bcebos.com",
-	".bytepluses.com", ".bytepluses.com.cn", ".ibytepluses.com", ".ibytepluses.com.cn",
-}
+// S3 clients need explicit endpoints for GCS and OSS. Match the service
+// label at a DNS boundary, including bucket-prefixed hosts. OSS uses
+// oss-<region>.aliyuncs.com and <region>.oss.aliyuncs.com (dual stack).
+var s3CompatibleHost = regexp.MustCompile(`(^|\.)(storage\.googleapis\.com|oss(-[a-z0-9-]+)?\.aliyuncs\.com)$`)
 
 var domainLabel = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
 
@@ -53,7 +44,7 @@ func validHostname(domain string) bool {
 }
 
 // Normalize validates every entry, even when "*" already matches all hosts.
-// An empty list selects just the built-in endpoints.
+// An empty list adds no hosts to the S3 interoperability exceptions.
 func Normalize(value string) (string, bool) {
 	if value == "" {
 		return "", true
@@ -78,10 +69,10 @@ func Normalize(value string) (string, bool) {
 	return strings.Join(patterns, ","), true
 }
 
-// IsAllowed matches the endpoint hostname against the built-ins and normalized
-// additional hosts. "*" matches all valid hosts, including IPs and single-label
-// names. "*.example.com" matches subdomains at any depth, never the apex.
-func IsAllowed(raw, additional string) bool {
+// IsAllowed checks an explicit endpoint against the normalized global setting.
+// Only S3 clients can also use GCS and OSS storage hosts by default.
+// "*" matches all valid hosts. "*.example.com" excludes the apex.
+func IsAllowed(raw, additional string, s3API bool) bool {
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil {
 		return false
@@ -97,13 +88,8 @@ func IsAllowed(raw, additional string) bool {
 			return false
 		}
 		host = strings.ToLower(host)
-		if host == "storage.googleapis.com" {
+		if s3API && s3CompatibleHost.MatchString(host) {
 			return true
-		}
-		for _, suffix := range cloudSuffixes {
-			if strings.HasSuffix(host, suffix) {
-				return true
-			}
 		}
 	}
 	for pattern := range strings.SplitSeq(additional, ",") {
