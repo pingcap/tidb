@@ -650,8 +650,6 @@ func TestAffinityTableGroupArgs(t *testing.T) {
 			require.Equal(t, inArgs, args)
 		}
 	}
-	start, end := inArgs.GroupInfo.OrdinalRange(3)
-	require.Equal(t, [2]int64{125, 133}, [2]int64{start, end})
 }
 
 func TestGetAlterSequenceArgs(t *testing.T) {

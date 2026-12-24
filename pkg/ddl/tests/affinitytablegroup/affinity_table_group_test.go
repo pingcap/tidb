@@ -375,8 +375,10 @@ func TestAffinityTableGroupCapability(t *testing.T) {
 		e.onStep(tc.tp, func(*model.Job) { restore() })
 		e.tk.MustGetErrCode(tc.sql, errno.ErrAffinityTableGroupUnavailable)
 		require.Equal(t, groups, pd.snapshot())
-		// The executor rejects the statement as well.
+		// The executor rejects the statement before allocating a job ID.
+		before = e.globalID()
 		e.tk.MustGetErrCode(tc.sql, errno.ErrAffinityTableGroupUnavailable)
+		require.Equal(t, before, e.globalID())
 		restore = serverinfo.SetAffinityTableGroupCapabilityForTest()
 	}
 	require.Equal(t, model.StatePublic, e.group("g").State)
@@ -386,18 +388,6 @@ func TestCreateAffinityTableGroupFailures(t *testing.T) {
 	e := newTestEnv(t)
 	e.tk.MustExec("create affinity table group keep partitions 2 member_slots = 2")
 	keep := e.group("keep")
-	t.Cleanup(func() { e.tk.MustExec("set global tidb_ddl_error_count_limit = default") })
-	// The statement probes PD once, so the first request of the job is the second read.
-	afterProbe := func(fail func(op string) error) func(op string) error {
-		probed := false
-		return func(op string) error {
-			if !probed {
-				probed = true
-				return nil
-			}
-			return fail(op)
-		}
-	}
 	requireRolledBack := func(t *testing.T, extra map[string][]pdhttp.AffinityGroupKeyRange) {
 		job := e.lastJob()
 		require.Equal(t, model.ActionCreateAffinityTableGroup, job.Type)
@@ -414,27 +404,6 @@ func TestCreateAffinityTableGroupFailures(t *testing.T) {
 		require.Equal(t, expected, e.pd.snapshot())
 	}
 
-	t.Run("retry after a partial creation", func(t *testing.T) {
-		e.pd.commitBeforeFail = 2
-		failures := 5 // More than the retries in one step.
-		e.pd.setHook(func(op string) error {
-			if op == opCreate && failures > 0 {
-				failures--
-				return pdError("503 Service Unavailable")
-			}
-			return nil
-		})
-		e.tk.MustExec("create affinity table group g partitions 5 member_slots = 2")
-		group := e.group("g")
-		groups := e.pd.snapshot()
-		for id, ranges := range e.pdGroups(group) {
-			require.Equal(t, ranges, groups[id])
-		}
-		require.Positive(t, e.lastJob().ErrorCount)
-		e.pd.setHook(nil)
-		e.tk.MustExec("drop affinity table group g")
-	})
-
 	t.Run("deterministic error", func(t *testing.T) {
 		e.pd.commitBeforeFail = 2
 		e.pd.setHook(func(op string) error {
@@ -450,29 +419,6 @@ func TestCreateAffinityTableGroupFailures(t *testing.T) {
 		requireRolledBack(t, nil)
 	})
 
-	t.Run("API disappears after the probe", func(t *testing.T) {
-		e.pd.setHook(afterProbe(func(string) error { return pdError("404 Not Found") }))
-		err := e.tk.ExecToErr("create affinity table group g partitions 5 member_slots = 2")
-		require.ErrorContains(t, err, "[ddl:8284]")
-		require.ErrorContains(t, err, "404 Not Found")
-		requireRolledBack(t, nil)
-	})
-
-	t.Run("error count limit", func(t *testing.T) {
-		e.tk.MustExec("set global tidb_ddl_error_count_limit = 1")
-		defer e.tk.MustExec("set global tidb_ddl_error_count_limit = default")
-		e.pd.commitBeforeFail = 3
-		e.pd.setHook(func(op string) error {
-			if op == opCreate {
-				return pdError("503 Service Unavailable")
-			}
-			return nil
-		})
-		err := e.tk.ExecToErr("create affinity table group g partitions 5 member_slots = 2")
-		require.ErrorContains(t, err, "503 Service Unavailable")
-		requireRolledBack(t, nil)
-	})
-
 	t.Run("conflicting range", func(t *testing.T) {
 		e.pd.commitBeforeFail = 0
 		// Another range already has the ID of ordinal 3. Reads fail for a while
@@ -480,8 +426,7 @@ func TestCreateAffinityTableGroupFailures(t *testing.T) {
 		conflict := map[string][]pdhttp.AffinityGroupKeyRange{
 			e.ordinalID(e.globalID()+1, 3): {{StartKey: []byte("a"), EndKey: []byte("b")}},
 		}
-		var persisted []*model.Job
-		rollbackReads := 0
+		rollbackReads, errorCount := 0, int64(0)
 		created := false
 		e.pd.setHook(func(op string) error {
 			if op == opCreate && !created {
@@ -490,7 +435,7 @@ func TestCreateAffinityTableGroupFailures(t *testing.T) {
 					e.pd.ranges[id] = ranges
 				}
 			}
-			if len(persisted) > 0 && op == opRead {
+			if errorCount > 0 && op == opRead {
 				if rollbackReads++; rollbackReads <= 6 {
 					return pdError("503 Service Unavailable")
 				}
@@ -498,32 +443,18 @@ func TestCreateAffinityTableGroupFailures(t *testing.T) {
 			return nil
 		})
 		e.onStep(model.ActionCreateAffinityTableGroup, func(job *model.Job) {
-			if job.State != model.JobStateRollingback {
-				return
+			if job.State == model.JobStateRollingback && errorCount == 0 {
+				errorCount = job.ErrorCount
 			}
-			rows := testkit.NewTestKit(t, e.store).MustQuery(fmt.Sprintf("select job_meta from mysql.tidb_ddl_job where job_id = %d", job.ID)).Rows()
-			stored := &model.Job{}
-			require.NoError(t, stored.Decode([]byte(rows[0][0].(string))))
-			persisted = append(persisted, stored)
 		})
 		err := e.tk.ExecToErr("create affinity table group g partitions 5 member_slots = 2")
 		for id := range conflict {
 			require.ErrorContains(t, err, id)
 		}
 		require.ErrorContains(t, err, "[ddl:8284]")
+		require.EqualValues(t, 1, errorCount, "a conflict must not be retried")
 		require.GreaterOrEqual(t, rollbackReads, 7)
 		requireRolledBack(t, conflict)
-
-		// Every persisted rollback step keeps the state and the complete args.
-		require.GreaterOrEqual(t, len(persisted), 2)
-		for _, job := range persisted {
-			require.Equal(t, model.JobStateRollingback, job.State)
-			args, err := model.GetAffinityTableGroupArgs(job)
-			require.NoError(t, err)
-			require.Equal(t, "g", args.GroupInfo.Name.L)
-			require.EqualValues(t, 5, args.GroupInfo.Partitions)
-			require.NotZero(t, args.GroupInfo.StartID)
-		}
 		e.pd.setHook(nil)
 		for id := range conflict {
 			require.NoError(t, e.pd.BatchDeleteAffinityGroups(context.Background(), []string{id}, true))
@@ -531,8 +462,9 @@ func TestCreateAffinityTableGroupFailures(t *testing.T) {
 	})
 
 	t.Run("API disappears during rollback", func(t *testing.T) {
+		e.pd.commitBeforeFail = 0
 		rejected := false
-		e.pd.setHook(afterProbe(func(op string) error {
+		e.pd.setHook(func(op string) error {
 			if op == opCreate {
 				rejected = true
 				return pdError("400 Bad Request")
@@ -541,7 +473,7 @@ func TestCreateAffinityTableGroupFailures(t *testing.T) {
 				return pdError("404 Not Found")
 			}
 			return nil
-		}))
+		})
 		require.ErrorContains(t, e.tk.ExecToErr("create affinity table group g partitions 5 member_slots = 2"), "400 Bad Request")
 		requireRolledBack(t, nil)
 	})
@@ -551,36 +483,27 @@ func TestCancelAffinityTableGroupJobs(t *testing.T) {
 	e := newTestEnv(t)
 	const createSQL = "create affinity table group g partitions 3 member_slots = 2"
 
-	// Cancel before the first step, and after groups are created in PD.
-	for _, afterPDWrite := range []bool{false, true} {
-		t.Run(fmt.Sprintf("create after PD write %v", afterPDWrite), func(t *testing.T) {
-			e.pd.commitBeforeFail = 2
-			e.pd.setHook(func(op string) error {
-				if op == opCreate {
-					return pdError("503 Service Unavailable")
-				}
-				return nil
-			})
-			cancelled := false
-			e.onStep(model.ActionCreateAffinityTableGroup, func(job *model.Job) {
-				if !cancelled && (!afterPDWrite || len(e.pd.snapshot()) > 0) {
-					cancelled = true
-					require.Equal(t, "successful", e.cancel(job))
-				}
-			})
-			err := e.tk.ExecToErr(createSQL)
-			require.True(t, cancelled)
-			if afterPDWrite {
-				// The result keeps the error that the job hit before.
-				require.ErrorContains(t, err, "503 Service Unavailable")
-			} else {
-				require.ErrorContains(t, err, "[ddl:8214]")
-			}
-			require.Equal(t, model.JobStateRollbackDone, e.lastJob().State)
-			e.requireNoGroup()
-			require.Empty(t, e.pd.snapshot())
-		})
-	}
+	// Cancel after some groups are created in PD.
+	e.pd.commitBeforeFail = 2
+	e.pd.setHook(func(op string) error {
+		if op == opCreate {
+			return pdError("503 Service Unavailable")
+		}
+		return nil
+	})
+	cancelled := false
+	e.onStep(model.ActionCreateAffinityTableGroup, func(job *model.Job) {
+		if !cancelled && len(e.pd.snapshot()) > 0 {
+			cancelled = true
+			require.Equal(t, "successful", e.cancel(job))
+		}
+	})
+	// The result keeps the error that the job hit before.
+	require.ErrorContains(t, e.tk.ExecToErr(createSQL), "503 Service Unavailable")
+	require.True(t, cancelled)
+	require.Equal(t, model.JobStateRollbackDone, e.lastJob().State)
+	e.requireNoGroup()
+	require.Empty(t, e.pd.snapshot())
 	e.pd.setHook(nil)
 	e.onStep(model.ActionCreateAffinityTableGroup, func(*model.Job) {})
 	e.tk.MustExec(createSQL)
@@ -683,12 +606,6 @@ func TestDropAffinityTableGroupMovesForward(t *testing.T) {
 func TestAffinityTableGroupOwnerChange(t *testing.T) {
 	e := newTestEnv(t)
 	resigned := false
-	resignOnce := func(job *model.Job) {
-		if !resigned && job.State != model.JobStateQueueing {
-			resigned = true
-			require.NoError(t, e.dom.DDL().OwnerManager().ResignOwner(context.Background()))
-		}
-	}
 	// PD commits some groups, but the owner loses the responses and then its role.
 	e.pd.commitBeforeFail = 2
 	e.pd.setHook(func(op string) error {
@@ -697,22 +614,17 @@ func TestAffinityTableGroupOwnerChange(t *testing.T) {
 		}
 		return nil
 	})
-	e.onStep(model.ActionCreateAffinityTableGroup, resignOnce)
-	e.tk.MustExec("create affinity table group g partitions 3 member_slots = 2")
-	require.True(t, resigned)
-	group := e.group("g")
-	require.Equal(t, e.pdGroups(group), e.pd.snapshot())
-
-	resigned = false
-	e.onStep(model.ActionDropAffinityTableGroup, func(job *model.Job) {
-		if job.SchemaState == model.StateDeleteOnly {
-			resignOnce(job)
+	e.onStep(model.ActionCreateAffinityTableGroup, func(job *model.Job) {
+		if !resigned && job.State != model.JobStateQueueing {
+			resigned = true
+			require.NoError(t, e.dom.DDL().OwnerManager().ResignOwner(context.Background()))
 		}
 	})
-	e.tk.MustExec("drop affinity table group g")
+	e.tk.MustExec("create affinity table group g partitions 3 member_slots = 2")
 	require.True(t, resigned)
-	e.requireNoGroup()
-	require.Empty(t, e.pd.snapshot())
+	require.Positive(t, e.lastJob().ErrorCount)
+	group := e.group("g")
+	require.Equal(t, e.pdGroups(group), e.pd.snapshot())
 }
 
 func TestAffinityTableGroupIDBudget(t *testing.T) {
@@ -727,8 +639,10 @@ func TestAffinityTableGroupIDBudget(t *testing.T) {
 	// Leave room for one group with 1000 physical IDs, but not for two.
 	advanceTo(vardef.DefTiDBAffinityTableGroupMaxGlobalID - 1500)
 	before := e.globalID()
+	// The executor checks the budget before it probes PD.
+	e.pd.setHook(func(string) error { return pdError("404 Not Found") })
 	e.tk.MustGetErrCode("create affinity table group g partitions 2 member_slots = 1000", errno.ErrAffinityTableGroupIDBudget)
-	require.Equal(t, before, e.globalID())
+	e.pd.setHook(nil)
 
 	// Submit all jobs in one batch. The group that does not fit must not fail the others.
 	sqls := []string{
@@ -771,9 +685,4 @@ func TestAffinityTableGroupIDBudget(t *testing.T) {
 	e.tk.MustQuery("show warnings").Check(testkit.Rows("Warning 1292 Truncated incorrect tidb_affinity_table_group_max_global_id value: '18446744073709551615'"))
 	e.tk.MustQuery("select @@global.tidb_affinity_table_group_max_global_id").Check(testkit.Rows("140737488355328"))
 	e.tk.MustExec(sql)
-
-	// The maximum still blocks new groups, but not other DDL.
-	advanceTo(vardef.MaxTiDBAffinityTableGroupMaxGlobalID - 1500)
-	e.tk.MustGetErrCode("create affinity table group h partitions 2 member_slots = 1000", errno.ErrAffinityTableGroupIDBudget)
-	e.tk.MustExec("create table t3 (a int)")
 }

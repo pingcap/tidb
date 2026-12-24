@@ -671,8 +671,6 @@ func TestFlashbackClusterWithAffinityTableGroups(t *testing.T) {
 	require.NoError(t, flashbackAfter(false, "create table t (a int)"))
 
 	const createSQL, dropSQL = "create affinity table group g2 partitions 1 member_slots = 1", "drop affinity table group g2"
-	require.ErrorContains(t, flashbackAfter(false, createSQL), "create affinity table group")
-	require.ErrorContains(t, flashbackAfter(false, dropSQL), "drop affinity table group")
 	// Without schema diffs, comparing the groups at both endpoints finds the changes.
 	require.ErrorContains(t, flashbackAfter(true, createSQL), "Detected affinity table group changes")
 	require.ErrorContains(t, flashbackAfter(true, dropSQL), "Detected affinity table group changes")

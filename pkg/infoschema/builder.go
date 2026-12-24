@@ -1472,8 +1472,7 @@ func BuildForTables(parent InfoSchema, schemaVersion int64, ts uint64, tables ..
 		tbl.TableCacheStatusType = model.TableCacheStatusDisable
 		db.Deprecated.Tables = append(db.Deprecated.Tables, tbl)
 	}
-	b := NewBuilder(parent.GetAutoIDRequirement(), 0, nil, NewData(), false).WithCrossKS(true).
-		WithAffinityTableGroups(parent.AllAffinityTableGroups())
+	b := NewBuilder(parent.GetAutoIDRequirement(), 0, nil, NewData(), false).WithCrossKS(true)
 	if err := b.InitWithDBInfos(dbs, parent.AllPlacementPolicies(), nil, nil, schemaVersion); err != nil {
 		return nil, err
 	}

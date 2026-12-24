@@ -276,8 +276,6 @@ func TestAffinityApplyInFlightJobRow(t *testing.T) {
 			{name: "create_schema", tp: model.ActionCreateSchema, schemaIDs: "70", tableIDs: "0"},
 			{name: "create_resource_group", tp: model.ActionCreateResourceGroup, schemaIDs: "0", tableIDs: "0"},
 			{name: "create_placement_policy", tp: model.ActionCreatePlacementPolicy, schemaIDs: "0", tableIDs: "0"},
-			{name: "create_affinity_table_group", tp: model.ActionCreateAffinityTableGroup, schemaIDs: "70", tableIDs: "0"},
-			{name: "drop_affinity_table_group", tp: model.ActionDropAffinityTableGroup, schemaIDs: "70", tableIDs: "0"},
 			{name: "modify_schema_charset", tp: model.ActionModifySchemaCharsetAndCollate, schemaIDs: "70", tableIDs: "0"},
 			{name: "alter_table_partitioning", tp: model.ActionAlterTablePartitioning, schemaIDs: "70", tableIDs: "700", wantTID: 700},
 			{name: "remove_partitioning", tp: model.ActionRemovePartitioning, schemaIDs: "70", tableIDs: "700", wantTID: 700},

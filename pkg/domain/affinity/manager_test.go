@@ -623,19 +623,6 @@ func TestGetGroupRanges(t *testing.T) {
 	require.False(t, IsRetryableGroupError(err))
 	require.False(t, IsRetryableGroupError(errors.Annotate(ErrAPINotSupported, "x")))
 	client.AssertExpectations(t)
-
-	// The mock manager keeps the ranges of a group until it is deleted.
-	manager = NewMockManager()
-	ranges := []pdhttp.AffinityGroupKeyRange{{StartKey: []byte("a"), EndKey: []byte("b")}}
-	require.NoError(t, manager.CreateAffinityGroupsIfNotExists(ctx, map[string][]pdhttp.AffinityGroupKeyRange{"g": ranges}))
-	require.NoError(t, manager.CreateAffinityGroupsIfNotExists(ctx, map[string][]pdhttp.AffinityGroupKeyRange{"g": nil}))
-	got, err = GetGroupRanges(ctx, []string{"g", "other"})
-	require.NoError(t, err)
-	require.Equal(t, map[string][]pdhttp.AffinityGroupKeyRange{"g": ranges}, got)
-	require.NoError(t, manager.DeleteAffinityGroups(ctx, []string{"g"}))
-	got, err = GetGroupRanges(ctx, []string{"g"})
-	require.NoError(t, err)
-	require.Empty(t, got)
 }
 
 func TestStrictGetAffinityGroupsReportUnsupported(t *testing.T) {

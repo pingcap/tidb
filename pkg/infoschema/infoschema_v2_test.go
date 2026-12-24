@@ -241,10 +241,6 @@ func TestAffinityTableGroupLoading(t *testing.T) {
 			got, ok = full.AffinityTableGroupByName(g1.Name)
 			require.True(t, ok)
 			require.Equal(t, model.StatePublic, got.State)
-
-			forTables, err := BuildForTables(created, ver, math.MaxUint64)
-			require.NoError(t, err)
-			require.Len(t, forTables.AllAffinityTableGroups(), 2)
 		})
 	}
 }

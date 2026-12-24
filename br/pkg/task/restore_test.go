@@ -510,12 +510,6 @@ func TestFilterDDLJobByRules(t *testing.T) {
 			Type: model.ActionUnlockTable,
 		},
 		{
-			Type: model.ActionCreateAffinityTableGroup,
-		},
-		{
-			Type: model.ActionDropAffinityTableGroup,
-		},
-		{
 			Type: model.ActionCreateSchema,
 		},
 		{
