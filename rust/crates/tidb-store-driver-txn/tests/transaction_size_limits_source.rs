@@ -66,7 +66,7 @@ fn txn_on<S: PdClient>(
     pd: &Arc<S>,
     runtime: &Arc<tokio::runtime::Runtime>,
     transaction: Transaction<S>,
-) -> TikvTxn<S> {
+) -> Box<TikvTxn<S>> {
     let store = runtime
         .block_on(tikv_client::tikv::KvStore::new_with_pd_client(
             pd.clone(),

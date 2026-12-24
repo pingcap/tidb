@@ -201,7 +201,7 @@ where
             .begin_read_only()
             .map_err(|error| error.to_string())?;
         let result = {
-            let mut snapshot = TransactionMetaSnapshot::new(&mut transaction, self.timeout);
+            let mut snapshot = TransactionMetaSnapshot::new(&mut *transaction, self.timeout);
             let catalog = load_info_schema(&mut snapshot).map_err(|error| error.to_string())?;
             catalog
                 .stored_schemas()

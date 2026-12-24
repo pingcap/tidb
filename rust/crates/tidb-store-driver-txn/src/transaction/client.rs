@@ -178,7 +178,7 @@ impl<S: PdClient> TikvTxn<S> {
         start_ts: u64,
         read_only: bool,
         authority_id: u64,
-    ) -> Result<Self, tidb_kv::Error> {
+    ) -> Result<Box<Self>, tidb_kv::Error> {
         Self::new_opened_with(store, start_ts, read_only, None, authority_id)
     }
 
@@ -284,7 +284,7 @@ impl<S: PdClient> TikvTxn<S> {
         read_only: bool,
         pipelined: Option<tikv_client::PipelinedTxnOptions>,
         authority_id: u64,
-    ) -> Result<Self, tidb_kv::Error> {
+    ) -> Result<Box<Self>, tidb_kv::Error> {
         if start_ts == 0 {
             return Err("a transaction requires a nonzero start timestamp".into());
         }
@@ -295,20 +295,23 @@ impl<S: PdClient> TikvTxn<S> {
 
     /// Go `NewTiKVTxn(txn *tikv.KVTxn)`: TiDB's transaction over a begun
     /// client transaction, with Go `newTiKVTxn`'s `SetKVFilter(TiDBKVFilter{})`.
-    pub fn new_tikv_txn(store: &Arc<TikvStore<S>>, mut transaction: tikv_client::Transaction<S>) -> Self {
+    pub fn new_tikv_txn(store: &Arc<TikvStore<S>>, mut transaction: tikv_client::Transaction<S>) -> Box<Self> {
         let calls = CallSlot::default();
         transaction.add_rpc_interceptor(calls.interceptor());
         transaction.set_kv_filter(crate::session_commit_protocol::default_tidb_kv_filter());
         Self::from_kv_txn(store, transaction, false, 0, calls)
     }
 
+    /// The transaction is two kilobytes and changes hands several times
+    /// between here and its session, so it is boxed as it is made (Go's
+    /// `*tikvTxn`).
     fn from_kv_txn(
         store: &Arc<TikvStore<S>>,
         mut transaction: tikv_client::Transaction<S>,
         read_only: bool,
         authority_id: u64,
         calls: CallSlot,
-    ) -> Self {
+    ) -> Box<Self> {
         let start_ts = transaction.start_timestamp().version();
         let snapshot_stats = Arc::new(tikv_client::SnapshotRuntimeStats::default());
         transaction.set_snapshot_runtime_stats(Some(snapshot_stats.clone()));
@@ -321,7 +324,7 @@ impl<S: PdClient> TikvTxn<S> {
             start_ts,
             snapshot_stats,
         );
-        let mut txn = Self {
+        let mut txn = Box::new(Self {
             snapshot,
             ts_snapshot: None,
             idx_name_cache: None,
@@ -343,7 +346,7 @@ impl<S: PdClient> TikvTxn<S> {
             max_conflict_ts: 0,
             statement_stage: None,
             applied_kv_context: Default::default(),
-        };
+        });
         txn.set_size_limits(tidb_kv::txn_entry_size_limit(), tidb_kv::txn_total_size_limit());
         txn
     }

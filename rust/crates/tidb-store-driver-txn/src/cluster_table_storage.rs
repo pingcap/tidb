@@ -251,7 +251,7 @@ where
 {
     /// The statement's read transaction; a statement setting takes the lock
     /// (Go `SetOption` under `KVSnapshot.mu`). `None` once it has finished.
-    transaction: tidb_goruntime::sync::Mutex<Option<TikvTxn<S>>>,
+    transaction: tidb_goruntime::sync::Mutex<Option<Box<TikvTxn<S>>>>,
     /// The transaction's reads, which the statement's readers share; `None`
     /// once the statement has finished, and every read after that is
     /// refused.
@@ -881,18 +881,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
     ) -> Result<Self, tidb_kv::Error> {
         let options = options.into();
-        let mut transaction = opener.begin_with_oracle(options.low_resolution_tso)?;
-        options.apply(&mut transaction);
-        let start_ts = transaction.start_ts();
-        Ok(Self {
-            opened_at: std::time::Instant::now(),
-            statement_count: std::cell::Cell::new(0),
-            shared: TxnShared::new(SessionTransactionState::Optimistic(Box::new(transaction))),
-            start_ts,
-            pessimistic: false,
-            schema_lease_checker: None,
-            commit_ts_upper_bound_check: None,
-        })
+        Ok(Self::opened(opener.begin_with_oracle(options.low_resolution_tso)?, options, false))
     }
 
     /// [`Self::begin`] at a timestamp already obtained by
@@ -905,7 +894,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         start_ts: u64,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
     ) -> Result<Self, tidb_kv::Error> {
-        Ok(Self::optimistic_opened(opener.begin_at(start_ts)?, start_ts, options))
+        Ok(Self::opened(opener.begin_at(start_ts)?, options.into(), false))
     }
 
     /// [`Self::begin_at`] as Go's pipelined transaction (`txnFuture.wait`
@@ -916,24 +905,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
         pipelined: tikv_client::PipelinedTxnOptions,
     ) -> Result<Self, tidb_kv::Error> {
-        Ok(Self::optimistic_opened(opener.begin_pipelined_at(start_ts, pipelined)?, start_ts, options))
-    }
-
-    fn optimistic_opened(
-        mut transaction: TikvTxn<S>,
-        start_ts: u64,
-        options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
-    ) -> Self {
-        options.into().apply(&mut transaction);
-        Self {
-            opened_at: std::time::Instant::now(),
-            statement_count: std::cell::Cell::new(0),
-            shared: TxnShared::new(SessionTransactionState::Optimistic(Box::new(transaction))),
-            start_ts,
-            pessimistic: false,
-            schema_lease_checker: None,
-            commit_ts_upper_bound_check: None,
-        }
+        Ok(Self::opened(opener.begin_pipelined_at(start_ts, pipelined)?, options.into(), false))
     }
 
     /// [`Self::begin_at`] for an autocommit read's implicit transaction: the
@@ -944,17 +916,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         start_ts: u64,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
     ) -> Result<Self, tidb_kv::Error> {
-        let mut transaction = opener.begin_read_only_at(start_ts)?;
-        options.into().apply(&mut transaction);
-        Ok(Self {
-            opened_at: std::time::Instant::now(),
-            statement_count: std::cell::Cell::new(0),
-            shared: TxnShared::new(SessionTransactionState::Optimistic(Box::new(transaction))),
-            start_ts,
-            pessimistic: false,
-            schema_lease_checker: None,
-            commit_ts_upper_bound_check: None,
-        })
+        Ok(Self::opened(opener.begin_read_only_at(start_ts)?, options.into(), false))
     }
 
     /// [`Self::begin_pessimistic`] at a timestamp already obtained by
@@ -964,20 +926,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         start_ts: u64,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
     ) -> Result<Self, tidb_kv::Error> {
-        let mut transaction = opener.begin_at(start_ts)?;
-        options.into().apply(&mut transaction);
-        transaction.set_pessimistic(true);
-        Ok(Self {
-            opened_at: std::time::Instant::now(),
-            statement_count: std::cell::Cell::new(0),
-            shared: TxnShared::new(SessionTransactionState::Pessimistic {
-                transaction: Box::new(transaction),
-            }),
-            start_ts,
-            pessimistic: true,
-            schema_lease_checker: None,
-            commit_ts_upper_bound_check: None,
-        })
+        Ok(Self::opened(opener.begin_at(start_ts)?, options.into(), true))
     }
 
     /// Opens the pessimistic transaction `BEGIN` holds under Go's default
@@ -989,22 +938,33 @@ impl<S: StoreClient> SessionTransaction<S> {
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
     ) -> Result<Self, tidb_kv::Error> {
         let options = options.into();
-        let mut transaction = opener.begin_with_oracle(options.low_resolution_tso)?;
+        Ok(Self::opened(opener.begin_with_oracle(options.low_resolution_tso)?, options, true))
+    }
+
+    /// The session's transaction over a begun store transaction.
+    fn opened(
+        mut transaction: Box<TikvTxn<S>>,
+        options: crate::session_commit_protocol::SessionTransactionOptions,
+        pessimistic: bool,
+    ) -> Self {
         options.apply(&mut transaction);
-        // Go `onTxnActiveFunc`: `txn.SetOption(kv.Pessimistic, true)`.
-        transaction.set_pessimistic(true);
         let start_ts = transaction.start_ts();
-        Ok(Self {
+        let state = if pessimistic {
+            // Go `onTxnActiveFunc`: `txn.SetOption(kv.Pessimistic, true)`.
+            transaction.set_pessimistic(true);
+            SessionTransactionState::Pessimistic { transaction }
+        } else {
+            SessionTransactionState::Optimistic(transaction)
+        };
+        Self {
             opened_at: std::time::Instant::now(),
             statement_count: std::cell::Cell::new(0),
-            shared: TxnShared::new(SessionTransactionState::Pessimistic {
-                transaction: Box::new(transaction),
-            }),
+            shared: TxnShared::new(state),
             start_ts,
-            pessimistic: true,
+            pessimistic,
             schema_lease_checker: None,
             commit_ts_upper_bound_check: None,
-        })
+        }
     }
 
     /// Whether this transaction locks per statement and commits with

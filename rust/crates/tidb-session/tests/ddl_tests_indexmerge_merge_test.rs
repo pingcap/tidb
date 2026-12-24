@@ -239,7 +239,7 @@ fn test_add_index_merge_version_index_value() {
     let (start, end) = tidb_tablecodec::get_table_index_key_range(tbl_id, idx_id);
     let pairs = tidb_infoschema::cluster_catalog::MetaSnapshot::scan_range(
         &mut tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot::new(
-            &mut transaction,
+            &mut *transaction,
             tidb_ddl::embedded_store::IN_PROCESS_TIMEOUT,
         ),
         &start,

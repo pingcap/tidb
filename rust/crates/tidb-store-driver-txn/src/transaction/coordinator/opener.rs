@@ -162,7 +162,7 @@ where
     }
 
     /// Opens a transaction.
-    pub fn begin(&self) -> Result<TikvTxn<S>, tidb_kv::Error> {
+    pub fn begin(&self) -> Result<Box<TikvTxn<S>>, tidb_kv::Error> {
         self.begin_with_options(None, false, None)
     }
 
@@ -172,7 +172,7 @@ where
     pub fn begin_with_oracle(
         &self,
         low_resolution: bool,
-    ) -> Result<TikvTxn<S>, tidb_kv::Error> {
+    ) -> Result<Box<TikvTxn<S>>, tidb_kv::Error> {
         if !low_resolution {
             return self.begin();
         }
@@ -208,7 +208,7 @@ where
     pub fn begin_at(
         &self,
         start_ts: u64,
-    ) -> Result<TikvTxn<S>, tidb_kv::Error> {
+    ) -> Result<Box<TikvTxn<S>>, tidb_kv::Error> {
         if start_ts == u64::MAX {
             return Err(tidb_kv::Error::from(
                 "refusing to publish at the max-ts read marker: u64::MAX is the latest-committed \
@@ -225,14 +225,14 @@ where
         &self,
         start_ts: u64,
         pipelined: tikv_client::PipelinedTxnOptions,
-    ) -> Result<TikvTxn<S>, tidb_kv::Error> {
+    ) -> Result<Box<TikvTxn<S>>, tidb_kv::Error> {
         self.begin_with_options(Some(start_ts), false, Some(pipelined))
     }
 
     /// Opens a transaction that may only read.
     ///
     /// The native snapshot option enforces read-only access.
-    pub fn begin_read_only(&self) -> Result<TikvTxn<S>, tidb_kv::Error> {
+    pub fn begin_read_only(&self) -> Result<Box<TikvTxn<S>>, tidb_kv::Error> {
         self.begin_with_options(None, true, None)
     }
 
@@ -264,7 +264,7 @@ where
     pub fn begin_read_only_at(
         &self,
         start_ts: u64,
-    ) -> Result<TikvTxn<S>, tidb_kv::Error> {
+    ) -> Result<Box<TikvTxn<S>>, tidb_kv::Error> {
         self.begin_with_options(Some(start_ts), true, None)
     }
 
@@ -311,7 +311,7 @@ where
         start_ts: Option<u64>,
         read_only: bool,
         pipelined: Option<tikv_client::PipelinedTxnOptions>,
-    ) -> Result<TikvTxn<S>, tidb_kv::Error> {
+    ) -> Result<Box<TikvTxn<S>>, tidb_kv::Error> {
         let start_ts = match start_ts {
             Some(start_ts) => start_ts,
             // Go `KVStore.Begin`: `getTimestampWithRetry` on a
@@ -331,7 +331,7 @@ where
         transaction.set_commit_protocol(self.protocol);
         if let Some(resource_group_name) = self.resource_group_name.as_deref() {
             tidb_kv::new_txn::TxnResourceGroup::set_resource_group_name(
-                &mut transaction,
+                &mut *transaction,
                 resource_group_name,
             );
         }
@@ -366,15 +366,13 @@ where
     fn begin(
         &self,
     ) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
-        Ok(Box::new(TikvStorage::begin(self)?))
+        Ok(TikvStorage::begin(self)?)
     }
 
     fn begin_read_only(
         &self,
     ) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
-        Ok(Box::new(TikvStorage::begin_read_only(
-            self,
-        )?))
+        Ok(TikvStorage::begin_read_only(self)?)
     }
 }
 

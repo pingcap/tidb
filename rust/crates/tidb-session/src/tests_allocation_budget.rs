@@ -77,7 +77,7 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("select c1 from t where c2 = 3", &[])],
         cost: [
-            cost(776, 135403, 325, 65088, "Cop 2, TSO 1"),
+            cost(776, 135403, 325, 55568, "Cop 2, TSO 1"),
             cost(800, 138111, 341, 73088, "Cop 2, TSO 1"),
         ],
     },
@@ -189,7 +189,7 @@ const SHAPES: &[Shape] = &[
             ("commit", &[]),
         ],
         cost: [
-            cost(1020, 108071, 888, 56960, "PessimisticLock 3, Prewrite 1, TSO 2"),
+            cost(1020, 108074, 888, 56960, "PessimisticLock 3, Prewrite 1, TSO 2"),
             cost(1057, 109168, 900, 55040, "PessimisticLock 3, Prewrite 1, TSO 2"),
         ],
     },
@@ -233,7 +233,7 @@ const SHAPES: &[Shape] = &[
             ("rollback", &[]),
         ],
         cost: [
-            cost(629, 85797, 418, 35728, "TSO 1"),
+            cost(629, 85797, 418, 32384, "TSO 1"),
             cost(633, 88247, 428, 45424, "TSO 1"),
         ],
     },
