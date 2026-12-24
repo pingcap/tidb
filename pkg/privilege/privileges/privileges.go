@@ -470,9 +470,6 @@ func (p *UserPrivileges) VerifyResetConnectionAccount(ctx context.Context, sctx 
 	if SkipWithGrant {
 		return
 	}
-	if err := p.Handle.ensureActiveUser(ctx, user.AuthUsername); err != nil {
-		return info, err
-	}
 	record := p.Handle.Get().connectionVerification(user.AuthUsername, user.AuthHostname)
 	if record == nil {
 		return info, ErrAccessDenied.FastGenByArgs(user.Username, user.Hostname, "YES")

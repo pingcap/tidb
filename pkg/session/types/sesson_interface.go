@@ -69,18 +69,13 @@ type Session interface {
 	SetCollation(coID int) error
 	SetSessionManager(util.SessionManager)
 	Close()
-	// CloseForReset releases the session while keeping the connection's memory pool.
+	// CloseForReset releases the session after COM_RESET_CONNECTION or COM_CHANGE_USER.
 	CloseForReset()
 	Auth(user *auth.UserIdentity, auth, salt []byte, authConn conn.AuthConn) error
-<<<<<<< HEAD:pkg/session/types/sesson_interface.go
 	AuthWithoutVerification(user *auth.UserIdentity) bool
+	ResetConnection(ctx context.Context, old sessionctx.Context, dbName string) error
 	AuthPluginForUser(user *auth.UserIdentity) (string, error)
 	MatchIdentity(username, remoteHost string) (*auth.UserIdentity, error)
-=======
-	ResetConnection(ctx context.Context, old sessionctx.Context, dbName string) error
-	AuthPluginForUser(ctx context.Context, user *auth.UserIdentity) (string, error)
-	MatchIdentity(ctx context.Context, username, remoteHost string) (*auth.UserIdentity, error)
->>>>>>> 82cc318b3fc (test: stabilize flaky TestChangeUserAndResetSessionResourceGroupCounter (#75314)):pkg/session/sessionapi/session.go
 	// Return the information of the txn current running
 	TxnInfo() *txninfo.TxnInfo
 	// PrepareTxnCtx is exported for test.

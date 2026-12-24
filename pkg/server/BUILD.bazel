@@ -204,14 +204,7 @@ go_test(
         "//pkg/util/chunk",
         "//pkg/util/context",
         "//pkg/util/dbterror/exeerrors",
-<<<<<<< HEAD
-=======
-        "//pkg/util/execdetails",
-        "//pkg/util/intest",
         "//pkg/util/logutil",
-        "//pkg/util/memory",
-        "//pkg/util/metricsutil",
->>>>>>> 82cc318b3fc (test: stabilize flaky TestChangeUserAndResetSessionResourceGroupCounter (#75314))
         "//pkg/util/plancodec",
         "//pkg/util/replayer",
         "//pkg/util/sem",
@@ -235,5 +228,7 @@ go_test(
         "@org_golang_google_grpc//status",
         "@org_uber_go_atomic//:atomic",
         "@org_uber_go_goleak//:goleak",
+        "@org_uber_go_zap//:zap",
+        "@org_uber_go_zap//zaptest/observer",
     ],
 )

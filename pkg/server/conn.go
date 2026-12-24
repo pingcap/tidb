@@ -2733,17 +2733,12 @@ func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 	if oldCtx == nil || oldCtx.GetSessionVars().User == nil {
 		return errors.New("Could not reset connection")
 	}
-<<<<<<< HEAD
 	var tlsStatePtr *tls.ConnectionState
 	if cc.tlsConn != nil {
 		tlsState := cc.tlsConn.ConnectionState()
 		tlsStatePtr = &tlsState
 	}
 	tidbCtx, err := cc.server.driver.OpenCtx(cc.connectionID, cc.capability, cc.collation, cc.dbname, tlsStatePtr, cc.extensions)
-=======
-
-	tidbCtx, err := cc.server.driver.OpenCtx(cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
->>>>>>> 82cc318b3fc (test: stabilize flaky TestChangeUserAndResetSessionResourceGroupCounter (#75314))
 	if err != nil {
 		return err
 	}
@@ -2756,21 +2751,7 @@ func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 	tidbCtx.SetSessionManager(cc.server)
 	cc.SetCtx(tidbCtx)
 	cc.moveResourceGroupCounter(oldResourceGroup)
-<<<<<<< HEAD
-	if !cc.ctx.AuthWithoutVerification(user) {
-		return errors.New("Could not reset connection")
-	}
-	if cc.dbname != "" { // Restore the current DB
-		_, err = cc.useDB(context.Background(), cc.dbname)
-		if err != nil {
-			return err
-		}
-	}
-	cc.ctx.SetSessionManager(cc.server)
-
-=======
 	oldCtx.CloseForReset()
->>>>>>> 82cc318b3fc (test: stabilize flaky TestChangeUserAndResetSessionResourceGroupCounter (#75314))
 	return cc.handleCommonConnectionReset(ctx)
 }
 

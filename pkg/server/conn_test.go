@@ -38,10 +38,12 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/extension"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/resourcegroup"
+	servererr "github.com/pingcap/tidb/pkg/server/err"
 	"github.com/pingcap/tidb/pkg/server/internal"
 	"github.com/pingcap/tidb/pkg/server/internal/handshake"
 	"github.com/pingcap/tidb/pkg/server/internal/parse"
@@ -57,12 +59,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/arena"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
-<<<<<<< HEAD
-=======
 	"github.com/pingcap/tidb/pkg/util/logutil"
-	"github.com/pingcap/tidb/pkg/util/memory"
-	"github.com/pingcap/tidb/pkg/util/metricsutil"
->>>>>>> 82cc318b3fc (test: stabilize flaky TestChangeUserAndResetSessionResourceGroupCounter (#75314))
 	"github.com/pingcap/tidb/pkg/util/plancodec"
 	"github.com/pingcap/tidb/pkg/util/sem"
 	"github.com/pingcap/tidb/pkg/util/sqlkiller"
@@ -70,6 +67,8 @@ import (
 	"github.com/stretchr/testify/require"
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/testutils"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 type Issue33699CheckType struct {
@@ -265,7 +264,7 @@ func TestChangeUserAndResetSessionResourceGroupCounter(t *testing.T) {
 	requireCounter(1, 0)
 
 	for range 2 {
-		require.NoError(t, cc.dispatch(context.Background(), packetio.Command{Type: mysql.ComResetConnection}))
+		require.NoError(t, cc.dispatch(context.Background(), []byte{mysql.ComResetConnection}))
 		require.Equal(t, "rg_test", cc.currentResourceGroupName())
 		requireCounter(1, 0)
 	}
@@ -284,7 +283,7 @@ func TestChangeUserAndResetSessionResourceGroupCounter(t *testing.T) {
 	require.NoError(t, changeUser("u_rg", "test"))
 	tk.MustExec("update mysql.user set user_attributes = json_remove(user_attributes, '$.resource_group') where user = 'u_rg'")
 	tk.MustExec("drop resource group rg_test")
-	require.NoError(t, cc.dispatch(context.Background(), packetio.Command{Type: mysql.ComResetConnection}))
+	require.NoError(t, cc.dispatch(context.Background(), []byte{mysql.ComResetConnection}))
 	require.Equal(t, resourcegroup.DefaultResourceGroupName, cc.currentResourceGroupName())
 	requireCounter(0, 1)
 
@@ -375,34 +374,6 @@ func TestResetConnectionKeepsAuthPluginPrivileges(t *testing.T) {
 	client.MustGetErrCode("USE metrics_schema", mysql.ErrDBaccessDenied)
 }
 
-func TestResetConnectionKeepsMemoryPool(t *testing.T) {
-	memory.SetupGlobalMemArbitratorForTest(t.TempDir())
-	t.Cleanup(memory.CleanupGlobalMemArbitratorForTest)
-	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("CREATE USER 'reset_pool'@'localhost'")
-	conn := newResetTestConn(t, store, "reset_pool")
-	arb := memory.GlobalMemArbitrator()
-	require.NotNil(t, arb)
-	id := conn.ID()
-	_, pool, err := arb.EmplaceRootPool(id)
-	require.NoError(t, err)
-
-	// Check the original entry directly, even if asynchronous cleanup has already removed it.
-	tk.MustExec("ALTER USER 'reset_pool'@'localhost' ACCOUNT LOCK")
-	require.Error(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
-	require.True(t, arb.RestartEntryByContext(pool, nil))
-	arb.ResetRootPoolByID(id, 0, false)
-
-	tk.MustExec("ALTER USER 'reset_pool'@'localhost' ACCOUNT UNLOCK")
-	require.NoError(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
-	require.True(t, arb.RestartEntryByContext(pool, nil))
-	arb.ResetRootPoolByID(id, 0, false)
-
-	conn.Close()
-	require.False(t, arb.RestartEntryByContext(pool, nil))
-}
-
 func TestResetConnectionRejectsLockedAccount(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -431,7 +402,7 @@ func TestResetConnectionChecksAutoLock(t *testing.T) {
 	checkResetFailure := func(cause string) {
 		t.Helper()
 		core, logs := observer.New(zap.WarnLevel)
-		ctx := logutil.WithLogger(context.Background(), zap.New(core))
+		ctx := context.WithValue(context.Background(), logutil.CtxLogKey, zap.New(core))
 		require.EqualError(t, conn.Dispatch(ctx, []byte{mysql.ComResetConnection}), "Could not reset connection")
 		require.Same(t, old, conn.Context())
 		entries := logs.FilterMessage("account verification failed during connection reset").All()
@@ -471,8 +442,8 @@ func TestResetConnectionRestoresPasswordSandbox(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("CREATE USER 'reset_pwd'@'localhost'")
 	tk.MustExec("GRANT SELECT ON test.* TO 'reset_pwd'@'localhost'")
-	originSandbox := vardef.IsSandBoxModeEnabled.Swap(true)
-	t.Cleanup(func() { vardef.IsSandBoxModeEnabled.Store(originSandbox) })
+	originSandbox := variable.IsSandBoxModeEnabled.Swap(true)
+	t.Cleanup(func() { variable.IsSandBoxModeEnabled.Store(originSandbox) })
 
 	conn := newResetTestConn(t, store, "reset_pwd")
 	ctx := context.Background()

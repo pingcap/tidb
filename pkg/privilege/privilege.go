@@ -15,6 +15,7 @@
 package privilege
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/pingcap/tidb/pkg/parser/auth"

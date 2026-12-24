@@ -2743,15 +2743,15 @@ type inCloseSession struct{}
 // Close function does some clean work when session end.
 // Close should release the table locks which hold by the session.
 func (s *session) Close() {
-	s.close(true)
+	s.close()
 }
 
-// CloseForReset leaves the memory pool available to the session using the same connection ID.
+// CloseForReset releases the session after COM_RESET_CONNECTION or COM_CHANGE_USER.
 func (s *session) CloseForReset() {
-	s.close(false)
+	s.close()
 }
 
-func (s *session) close(removeMemPool bool) {
+func (s *session) close() {
 	// TODO: do clean table locks when session exited without execute Close.
 	// TODO: do clean table locks when tidb-server was `kill -9`.
 	if s.HasLockedTables() && config.TableLockEnabled() {
@@ -2788,12 +2788,6 @@ func (s *session) close(removeMemPool bool) {
 	if s.sessionPlanCache != nil {
 		s.sessionPlanCache.Close()
 	}
-<<<<<<< HEAD
-=======
-	if removeMemPool && s.sessionVars.ConnectionID != 0 {
-		memory.RemovePoolFromGlobalMemArbitrator(s.sessionVars.ConnectionID)
-	}
->>>>>>> 82cc318b3fc (test: stabilize flaky TestChangeUserAndResetSessionResourceGroupCounter (#75314))
 	// Detach session trackers during session cleanup.
 	// ANALYZE attaches session MemTracker to GlobalAnalyzeMemoryTracker; without
 	// detachment, closed sessions cannot be garbage collected.
@@ -3319,19 +3313,29 @@ func (s *session) MatchIdentity(username, remoteHost string) (*auth.UserIdentity
 	return nil, fmt.Errorf("could not find matching user in MatchIdentity: %s, %s", username, remoteHost)
 }
 
-<<<<<<< HEAD
 // AuthWithoutVerification is required by the ResetConnection RPC
 func (s *session) AuthWithoutVerification(user *auth.UserIdentity) bool {
 	pm := privilege.GetPrivilegeManager(s)
 	authUser, err := s.MatchIdentity(user.Username, user.Hostname)
-=======
+	if err != nil {
+		return false
+	}
+	if pm.GetAuthWithoutVerification(authUser.Username, authUser.Hostname) {
+		user.AuthUsername = authUser.Username
+		user.AuthHostname = authUser.Hostname
+		s.sessionVars.User = user
+		s.sessionVars.ActiveRoles = pm.GetDefaultRoles(user.AuthUsername, user.AuthHostname)
+		return true
+	}
+	return false
+}
+
 // ResetConnection restores the authenticated account and saved database on a fresh session.
 // Matching the client host again could select a different account without a password check.
 func (s *session) ResetConnection(ctx context.Context, old sessionctx.Context, dbName string) error {
 	user := *old.GetSessionVars().User
 	pm := privilege.GetPrivilegeManager(old)
 	info, err := pm.VerifyResetConnectionAccount(ctx, s, &user)
->>>>>>> 82cc318b3fc (test: stabilize flaky TestChangeUserAndResetSessionResourceGroupCounter (#75314))
 	if err != nil {
 		// A timestamp parse error includes the raw value from mysql.user.
 		var parseErr *time.ParseError
@@ -3342,19 +3346,11 @@ func (s *session) ResetConnection(ctx context.Context, old sessionctx.Context, d
 			zap.String("user", user.AuthUsername), zap.String("host", user.AuthHostname), zap.Error(err))
 		return errors.New("Could not reset connection")
 	}
-<<<<<<< HEAD
-	if pm.GetAuthWithoutVerification(authUser.Username, authUser.Hostname) {
-		user.AuthUsername = authUser.Username
-		user.AuthHostname = authUser.Hostname
-		s.sessionVars.User = user
-		s.sessionVars.ActiveRoles = pm.GetDefaultRoles(user.AuthUsername, user.AuthHostname)
-		return true
-=======
 	// Reuse the authenticated manager so the login plugin checks even the
 	// internal USE. Active roles still reset to the account's current defaults.
 	privilege.BindPrivilegeManager(s, pm)
 	s.sessionVars.User = &user
-	s.sessionVars.ActiveRoles = pm.GetDefaultRoles(ctx, user.AuthUsername, user.AuthHostname)
+	s.sessionVars.ActiveRoles = pm.GetDefaultRoles(user.AuthUsername, user.AuthHostname)
 
 	// Restore the saved database before entering password sandbox mode. The
 	// executor still checks access, and the sandbox blocks subsequent client USE.
@@ -3362,15 +3358,14 @@ func (s *session) ResetConnection(ctx context.Context, old sessionctx.Context, d
 		if _, err := s.ExecuteStmt(ctx, &ast.UseStmt{DBName: dbName}); err != nil {
 			return err
 		}
->>>>>>> 82cc318b3fc (test: stabilize flaky TestChangeUserAndResetSessionResourceGroupCounter (#75314))
 	}
 	if info.InSandBoxMode {
 		s.EnableSandBoxMode()
 	}
 	// USE can rebind a dropped group and move its gauge. Bind only after USE,
 	// leaving the server to move the gauge when it installs this session.
-	if group := info.ResourceGroupName; group != "" && vardef.EnableResourceControl.Load() {
-		if _, ok := s.infoCache.GetLatest().ResourceGroupByName(ast.NewCIStr(group)); ok {
+	if group := info.ResourceGroupName; group != "" && variable.EnableResourceControl.Load() {
+		if _, ok := domain.GetDomain(s).InfoSchema().ResourceGroupByName(pmodel.NewCIStr(group)); ok {
 			s.sessionVars.ResourceGroupName = group
 		}
 	}

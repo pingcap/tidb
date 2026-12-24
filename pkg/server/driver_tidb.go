@@ -376,7 +376,7 @@ func (tc *TiDBContext) closeStatements() {
 	}
 }
 
-// CloseForReset releases statements and session state without closing the connection's memory pool.
+// CloseForReset releases statements and session state for COM_RESET_CONNECTION or COM_CHANGE_USER.
 func (tc *TiDBContext) CloseForReset() {
 	tc.closeStatements()
 	tc.Session.CloseForReset()
