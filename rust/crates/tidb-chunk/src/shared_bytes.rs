@@ -766,7 +766,7 @@ impl SharedBytes {
         })
     }
 
-    #[inline(never)]
+    #[inline(never)] // the long case of a short inlined check
     fn read_locked(&self) -> SharedBytesRead<'_> {
         match &self.backing {
             Backing::Shared(backing) => SharedBytesRead::Shared {
@@ -1076,10 +1076,6 @@ impl SharedBytes {
                 match width {
                     64 => destination[..64].copy_from_slice(&source[..64]),
                     128 => destination[..128].copy_from_slice(&source[..128]),
-                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                    1024 | 2048 | 3072 | 4095..=8193 => {
-                        Self::copy_wide(destination, source);
-                    }
                     _ => destination.copy_from_slice(source),
                 }
                 return;
@@ -1095,49 +1091,6 @@ impl SharedBytes {
             }
         } else {
             Self::grow_and_append(bytes, old_len, source);
-        }
-    }
-
-    /// The host copy of several KiB is sensitive to size and alignment on
-    /// Apple ARM64. Use smaller copies while refilling initialized storage.
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    #[inline(never)]
-    fn copy_wide(destination: &mut [u8], source: &[u8]) {
-        debug_assert_eq!(destination.len(), source.len());
-        match source.len() {
-            ..=3072 if (destination.as_ptr().addr() | source.as_ptr().addr()) % 64 != 0 => {
-                destination.copy_from_slice(source);
-            }
-            1024 => {
-                for (destination, source) in destination
-                    .as_chunks_mut::<64>()
-                    .0
-                    .iter_mut()
-                    .zip(source.as_chunks::<64>().0)
-                {
-                    *destination = *source;
-                }
-            }
-            2048 | 3072 => {
-                let (head, tail) = destination.split_first_chunk_mut::<64>().unwrap();
-                let (source_head, source_tail) = source.split_first_chunk::<64>().unwrap();
-                *head = *source_head;
-                tail.copy_from_slice(source_tail);
-            }
-            width @ ..6144 => {
-                // Avoid a split exactly on a KiB boundary.
-                let split = width / 2 - 1;
-                let (head, tail) = destination.split_at_mut(split);
-                let (source_head, source_tail) = source.split_at(split);
-                head.copy_from_slice(source_head);
-                tail.copy_from_slice(source_tail);
-            }
-            width => {
-                let unit = width / 4 - 1;
-                for (out, input) in destination.chunks_mut(unit).zip(source.chunks(unit)) {
-                    out.copy_from_slice(input);
-                }
-            }
         }
     }
 

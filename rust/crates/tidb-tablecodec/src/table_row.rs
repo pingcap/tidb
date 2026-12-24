@@ -324,7 +324,7 @@ pub fn encode_old_table_row(
     encode_old_table_row_with_values(timezone, row, column_ids)
 }
 
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn encode_old_table_row_with_values(
     timezone: Option<&SessionTimeZone>,
     row: &[impl Borrow<Datum>],

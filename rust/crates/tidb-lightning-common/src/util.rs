@@ -81,7 +81,7 @@ pub fn write_mysql_identifier(out: &mut String, mut identifier: &str) {
     out.push('`');
 }
 
-#[inline(never)]
+#[inline(never)] // the long case of a short inlined check
 fn write_long_escaped_identifier(out: &mut String, identifier: &str) {
     out.reserve(identifier.len() + 2);
     out.push('`');

@@ -187,7 +187,7 @@ fn equal_ends<const N: usize>(left: &[u8], right: &[u8]) -> bool {
     first & last
 }
 
-#[inline(never)]
+#[inline(never)] // the long case of a short inlined check
 fn long_prefix_matches(head: &[u8], prefix: &[u8]) -> bool {
     if prefix.len() <= 256 {
         // Check full groups, then cover any partial group from the end.
@@ -274,7 +274,6 @@ impl fmt::Display for Key {
     }
 }
 
-#[inline(never)]
 fn write_short_key_hex(key: &[u8], formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     let mut hex = [0; 32];
     let len = tidb_goruntime::go_hex::encode(&mut hex, key);

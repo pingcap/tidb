@@ -2405,7 +2405,7 @@ impl LocalSched {
     }
 
     /// Queues the goroutines woken from other threads, oldest first.
-    #[inline(never)]
+    #[inline(never)] // the long case of a short inlined check
     fn drain_wakes(&self) {
         let mut taken = self.shared.wakes.swap(std::ptr::null_mut(), Ordering::Acquire);
         // The stack holds the newest first: reverse it.
@@ -2432,7 +2432,7 @@ impl LocalSched {
         }
     }
 
-    #[inline(never)]
+    #[inline(never)] // the long case of a short inlined check
     fn drain_injected(&self) {
         if !self.shared.injected.swap(false, Ordering::AcqRel) {
             return;
@@ -5030,7 +5030,7 @@ mod tests {
     /// size works.
     #[test]
     fn a_goroutine_recurses_on_its_own_stack() {
-        #[inline(never)]
+        #[inline(never)] // its stack frame is what is measured
         fn depth(n: u32) -> u32 {
             let pad = std::hint::black_box([0_u8; 512]);
             if n == 0 {

@@ -612,7 +612,7 @@ fn check_update_list(
 }
 
 /// Runs a multi-table `DELETE`, returning the number of removed rows.
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 pub(crate) fn run_multi_delete(
     delete: &tidb_ast::DeleteStmt,
     catalog: &mut SessionExtendedInfoSchema,

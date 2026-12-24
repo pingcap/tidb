@@ -397,7 +397,7 @@ impl AlterUserStmt {
     /// Go `AlterUserStmt.SecureText`: the named accounts only, as Go keeps
     /// the `USER()` form's credential outside `Specs`.
     #[must_use]
-    #[inline(never)]
+    #[inline(never)] // seldom run: kept out of its hot caller
     pub fn secure_text(&self) -> String {
         let mut out = String::from("alter user");
         for user in &self.users {

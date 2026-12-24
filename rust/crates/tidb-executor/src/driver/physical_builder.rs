@@ -1088,7 +1088,7 @@ pub(crate) fn correlated_table_range_rebuilder(
     }))
 }
 
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn build_table_sample(
     plan: &PhysicalPlan,
     sample: &PhysicalTableSample,
@@ -1312,7 +1312,7 @@ fn memory_table_rows(
     }
 }
 
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn build_mem_table(
     plan: &PhysicalPlan,
     scan: &PhysicalMemTable,
@@ -1780,7 +1780,7 @@ fn build_stream_agg_from_child_exec(
 /// Go `executorBuilder.buildWindow`: `windows.Build(sctx, v, childExec,
 /// false)` over the window plan, its expressions resolved against the
 /// child's schema (Go `PhysicalWindow.ResolveIndices`).
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn build_window(
     plan: &PhysicalPlan,
     window: &tidb_planner_core_operator_physicalop::PhysicalWindow,
@@ -3469,7 +3469,7 @@ fn build_index_look_up_join(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn build_join(
     plan: &PhysicalPlan,
     join_type: LogicalJoinType,
@@ -3661,7 +3661,7 @@ fn is_ga_for_hash_join_v2(join: &tidb_planner_core_operator_physicalop::Physical
 
 /// Go `buildHashJoinFromChildExecs`: the V1 hash join over children already
 /// built.
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn build_hash_join_from_child_execs(
     plan: &PhysicalPlan,
     join: &tidb_planner_core_operator_physicalop::PhysicalHashJoin,
@@ -3704,7 +3704,7 @@ fn build_hash_join_from_child_execs(
 
 /// Go `buildHashJoinV2`: the children, then
 /// [`build_hash_join_v2_from_child_execs`].
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn build_hash_join_v2(
     plan: &PhysicalPlan,
     join: &tidb_planner_core_operator_physicalop::PhysicalHashJoin,
@@ -4285,7 +4285,7 @@ fn point_get_memo(
 }
 
 /// [`point_get_memo`] of a plan's first execution over `table`.
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn compile_point_get_memo(
     memo: &tidb_planner_core_operator_physicalop::ExecMemo,
     schema: &Schema,
@@ -5490,7 +5490,7 @@ fn build_partial_table_worker(
     })
 }
 
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn build_index_merge_reader(
     plan: &PhysicalPlan,
     reader: &tidb_planner_core_operator_physicalop::PhysicalIndexMergeReader,
@@ -5886,7 +5886,7 @@ fn cluster_table_reader_read(
 /// Go `TableReaderExecutor` for a CLUSTER_* table on the `kv.TiDB` store:
 /// its rows are what the TiDBs answer its coprocessor request with, already
 /// shaped by the plans pushed into it.
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn build_cluster_table_reader(
     plan: &PhysicalPlan,
     read: crate::mem_table_retrieval::MemTableRead,
@@ -6202,7 +6202,7 @@ fn build_cte_table(
 }
 
 /// Go `executorBuilder.buildShuffle`.
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn build_shuffle(
     plan: &PhysicalPlan,
     shuffle: &tidb_planner_core_operator_physicalop::PhysicalShuffle,
@@ -6285,7 +6285,7 @@ fn build_shuffle(
 
 /// Go `executorBuilder.buildShuffleReceiverStub`: recover the exact receiver
 /// installed by buildShuffle, independent of the physical plan's ID.
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 pub(crate) fn build_shuffle_receiver_stub(
     stub: &tidb_planner_core_operator_physicalop::PhysicalShuffleReceiverStub,
 ) -> Result<Box<dyn Executor>, DriverError> {
@@ -6512,7 +6512,7 @@ fn exec_handle_cols(
 /// memory table. This node materializes the same rows the session generated
 /// for the statement and the operators the planner pushed into the reader
 /// run above it as ordinary executors, which is what the cop handler does.
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn build_cluster_table_scan(
     plan: &PhysicalPlan,
     scan: &PhysicalTableScan,

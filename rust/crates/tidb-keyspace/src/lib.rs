@@ -175,7 +175,6 @@ fn strip_username_prefix<'a>(username: &'a str, prefix: &str) -> Option<&'a str>
     username.strip_prefix(prefix)?.strip_prefix('.')
 }
 
-#[inline(never)]
 fn username_prefix_error(prefix: &str, username: &str) -> TerrorError {
     tidb_exeerrors::ERR_USER_NAME_NEED_PREFIX.gen_with_stack_by_args(&[
         FormatArg::from(prefix),

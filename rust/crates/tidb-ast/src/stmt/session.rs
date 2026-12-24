@@ -289,7 +289,7 @@ impl SetPasswordStmt {
     }
 
     /// Returns TiDB's password-redacted audit text.
-    #[inline(never)]
+    #[inline(never)] // seldom run: kept out of its hot caller
     pub fn secure_text(&self) -> String {
         let mut out = String::from("set password");
         if let Some(user) = &self.user {

@@ -1631,7 +1631,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
     /// SQL and binary PREPARE use. Answers the entry's privilege requests,
     /// already checked (Go `GetPlanFromPlanCache`'s `checkPreparedPriv`),
     /// with the execution.
-    #[inline(never)]
+    #[inline(never)] // seldom run: kept out of its hot caller
     fn bind_non_prepared_dml(
         &mut self,
         parameterized: &ParameterizedSelect,

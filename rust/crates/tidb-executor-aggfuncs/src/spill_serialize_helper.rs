@@ -65,7 +65,6 @@ impl SerializeHelper {
     }
 
     // Keep variable-length string writes out of the scalar serializers.
-    #[inline(never)]
     pub(crate) fn append_string_partial<const N: usize>(
         &mut self,
         chunk: &mut Chunk,

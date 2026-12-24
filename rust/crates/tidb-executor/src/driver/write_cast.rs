@@ -102,7 +102,7 @@ pub(crate) fn materialize_generated_for_write_selected(
 
 /// [`materialize_generated_for_write_selected`] of a table with generated
 /// columns to compute; most writes have none.
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn generate_columns(
     table: &tidb_table::tables::TableCommon,
     row: &mut Vec<Datum>,

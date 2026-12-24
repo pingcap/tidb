@@ -15,12 +15,8 @@
 //! Go `pkg/util/misc.go`: the statement-level helpers of the root `util`
 //! package.
 
-use prost::encoding::{encode_varint, encoded_len_varint, WireType};
-use prost::Message;
 use tidb_datatype::DateModes;
-use tidb_goruntime::{go_runtime::GoSharedSlice, GoString};
 use tidb_model::ColumnInfo;
-use tidb_proto::tipb;
 
 /// Go `GetTypeFlagsForInsert` / `ResetUpdateStmtCtx`, in the two bits that
 /// decide whether a zero-in or invalid date PARSES at all.
@@ -263,17 +259,6 @@ pub fn columns_to_proto(
 /// answers alike.
 #[must_use]
 pub fn column_to_proto(c: &tidb_model::ColumnInfo, for_index: bool, is_tiflash_store: bool) -> tidb_proto::tipb::ColumnInfo {
-    let mut fields = column_proto_fields(c, for_index, is_tiflash_store);
-    fields.elems = c.field_type.with_elems_visible(column_elements_to_proto);
-    fields
-}
-
-fn column_is_handle(column: &ColumnInfo, pk_is_handle: bool) -> bool {
-    (pk_is_handle && tidb_mysql::types::has_pri_key_flag(column.field_type.flags() as usize))
-        || column.id == tidb_model::column::EXTRA_HANDLE_ID
-}
-
-fn column_proto_fields(c: &ColumnInfo, for_index: bool, is_tiflash_store: bool) -> tipb::ColumnInfo {
     let field_type = &c.field_type;
     let code = if for_index {
         field_type.array_element_code()
@@ -298,6 +283,7 @@ fn column_proto_fields(c: &ColumnInfo, for_index: bool, is_tiflash_store: bool) 
         column_len: Some(field_type.flen() as i32),
         decimal: Some(field_type.decimal() as i32),
         flag: Some(flag),
+        elems: field_type.with_elems_visible(column_elements_to_proto),
         // gogoproto's non-nullable fields are always sent, zero included.
         pk_handle: Some(false),
         array: Some(false),
@@ -305,362 +291,25 @@ fn column_proto_fields(c: &ColumnInfo, for_index: bool, is_tiflash_store: bool) 
     }
 }
 
-/// A TiPB column descriptor retaining the source ENUM and SET label slice.
-#[derive(Clone, Debug)]
-pub struct ColumnProjection {
-    fields: tipb::ColumnInfo,
-    labels: GoSharedSlice<GoString>,
-}
-
-impl ColumnProjection {
-    /// Separates the generated metadata fields and the shared label slice.
-    pub fn into_parts(self) -> (tipb::ColumnInfo, GoSharedSlice<GoString>) {
-        (self.fields, self.labels)
-    }
-
-    /// Appends the encoded `ColumnInfo`, including its visible labels.
-    pub fn encode(&self, output: &mut Vec<u8>) {
-        self.labels.with_visible(|labels| {
-            let (label_size, packed_size) = column_label_size(labels);
-            output.reserve(self.fields.encoded_len() + label_size);
-            encode_projected_column(&self.fields, labels, packed_size, output);
-        });
-    }
-}
-
-/// Go `ColumnToProto` for a caller that encodes directly to the wire.
-#[must_use]
-#[inline]
-pub fn column_to_proto_shared(c: &ColumnInfo, for_index: bool, is_tiflash_store: bool) -> ColumnProjection {
-    ColumnProjection {
-        fields: column_proto_fields(c, for_index, is_tiflash_store),
-        labels: c.field_type.elems(),
-    }
-}
-
-/// Go `ColumnsToProto` for a caller that encodes directly to the wire.
-#[must_use]
-pub fn columns_to_proto_shared(
-    columns: &[tidb_model::GoShared<ColumnInfo>],
-    pk_is_handle: bool,
-    for_index: bool,
-    is_tiflash_store: bool,
-) -> Vec<ColumnProjection> {
-    columns.iter().map(|column| {
-        let column = column.read();
-        let mut result = column_to_proto_shared(&column, for_index, is_tiflash_store);
-        result.fields.pk_handle = Some(column_is_handle(&column, pk_is_handle));
-        result
-    }).collect()
-}
-
-/// Appends generated `ColumnInfo` metadata with labels from the source slice.
-/// The metadata must have an empty `elems` field.
-pub fn encode_projected_column(
-    fields: &tipb::ColumnInfo,
-    labels: &[GoString],
-    packed_size: Option<usize>,
-    output: &mut Vec<u8>,
-) {
-    debug_assert!(fields.elems.is_empty());
-    if labels.is_empty() {
-        fields.encode_raw(output);
-        return;
-    }
-    let mut prefix = fields.clone();
-    let suffix = tipb::ColumnInfo {
-        default_val: prefix.default_val.take(),
-        pk_handle: prefix.pk_handle.take(),
-        array: prefix.array.take(),
-        ..Default::default()
-    };
-    prefix.encode_raw(output);
-    encode_column_labels(labels, packed_size, output);
-    suffix.encode_raw(output);
+fn column_is_handle(column: &ColumnInfo, pk_is_handle: bool) -> bool {
+    (pk_is_handle && tidb_mysql::types::has_pri_key_flag(column.field_type.flags() as usize))
+        || column.id == tidb_model::column::EXTRA_HANDLE_ID
 }
 
 /// Copies the visible ENUM and SET labels into the strings used by TiPB.
 #[inline]
 pub fn column_elements_to_proto(elements: &[tidb_goruntime::GoString]) -> Vec<String> {
-    if elements.is_empty() {
-        return Vec::new();
-    }
-    let mut labels = Vec::with_capacity(elements.len());
-    visit_column_proto_elements(elements, |label| labels.push(label.to_owned()));
-    labels
-}
-
-/// Visits the UTF-8 labels that TiPB will serialize.
-#[inline]
-pub fn visit_column_proto_elements(
-    elements: &[tidb_goruntime::GoString],
-    mut visit: impl FnMut(&str),
-) {
-    const LABELS_PER_BATCH: usize = 16;
-    const MAX_BATCHED_LABEL_BYTES: usize = 63;
-
-    if elements.len() >= LABELS_PER_BATCH
-        && elements[0].len() <= MAX_BATCHED_LABEL_BYTES
-        && elements[0].known_utf8().is_none()
-        && !elements[0].as_bytes().is_ascii()
-        && elements.iter().all(|label| label.len() <= MAX_BATCHED_LABEL_BYTES)
-    {
-        let mut packed = Vec::with_capacity(LABELS_PER_BATCH * (MAX_BATCHED_LABEL_BYTES + 1));
-        for batch in elements.chunks(LABELS_PER_BATCH) {
-            packed.clear();
-            // An ASCII separator prevents a partial UTF-8 sequence
-            // in one label from consuming continuation bytes in another.
-            for label in batch {
-                packed.extend_from_slice(label.as_bytes());
-                packed.push(0);
-            }
-            if let Ok(mut text) = simdutf8::basic::from_utf8(&packed) {
-                for label in batch {
-                    let (value, remainder) = text.split_at(label.len());
-                    visit(value);
-                    text = &remainder[1..];
-                }
-            } else {
-                for label in batch {
-                    visit(&label.to_utf8_lossy_go());
-                }
-            }
-        }
-        return;
-    }
-    for element in elements {
-        if let Some(text) = element.known_utf8() {
-            visit(text);
-            continue;
-        }
-        match simdutf8::basic::from_utf8(element.as_bytes()) {
-            Ok(text) => visit(text),
-            Err(_) => visit(&element.to_utf8_lossy_go()),
-        }
-    }
-}
-
-/// Estimates the encoded size of the column labels and recognizes groups
-/// eligible for direct writes into the output buffer.
-#[doc(hidden)]
-pub fn column_label_size(labels: &[GoString]) -> (usize, Option<usize>) {
-    let (width_sum, width_bits) = labels.iter().fold((0, 0), |(sum, width_bits), label| {
-        let width = label.len();
-        (sum + width, width_bits | width)
-    });
-    if width_bits < 128 {
-        let length = width_sum + 2 * labels.len();
-        (length, Some(length))
-    } else if width_bits < 16_384 && width_bits.checked_mul(labels.len()) == Some(width_sum) {
-        // Each width is a subset of the accumulated bits. The sum proves
-        // that every width equals that upper bound.
-        let length = width_sum + 3 * labels.len();
-        (length, (width_bits <= MAX_INLINED_LABEL_WIDTH).then_some(length))
-    } else {
-        (labels.iter().map(|label| 1 + encoded_len_varint(label.len() as u64) + label.len()).sum(), None)
-    }
-}
-
-const COLUMN_ELEMENT_TAG: u32 = 7; // ColumnInfo.elems
-// Beyond the inlined word copies, append the payload with one slice copy.
-const MAX_INLINED_LABEL_WIDTH: usize = 256;
-
-/// Appends the repeated `ColumnInfo.elems` fields.
-#[doc(hidden)]
-#[inline]
-pub fn encode_column_labels(
-    labels: &[GoString],
-    packed_size: Option<usize>,
-    output: &mut Vec<u8>,
-) {
-    let packed = packed_size.is_some_and(|length| {
-        match labels.first().map(GoString::len) {
-            Some(width @ 128..=MAX_INLINED_LABEL_WIDTH) => {
-                try_encode_equal_width_labels(labels, width, length, output)
-            }
-            _ => try_encode_short_column_labels(labels, length, output),
-        }
-    });
-    if !packed {
-        visit_column_proto_elements(labels, |label| {
-            encode_column_label(label, output);
-        });
-    }
-}
-
-fn try_encode_equal_width_labels(
-    labels: &[GoString],
-    width: usize,
-    estimated_length: usize,
-    output: &mut Vec<u8>,
-) -> bool {
-    let field_width = width + 3;
-    if labels.len() < 16 || field_width.checked_mul(labels.len()) != Some(estimated_length) {
-        return false;
-    }
-    let start = output.len();
-    output.resize(start + estimated_length, 0);
-    let key = ((COLUMN_ELEMENT_TAG << 3) | WireType::LengthDelimited as u32) as u8;
-    let header = [key, (width as u8) | 0x80, (width >> 7) as u8];
-    for (label, field) in labels.iter().zip(output[start..].chunks_exact_mut(field_width)) {
-        let Some(text) = label.known_utf8().filter(|text| text.len() == width) else {
-            output.truncate(start);
-            return false;
-        };
-        field[..3].copy_from_slice(&header);
-        copy_short_label(&mut field[3..], text.as_bytes());
-    }
-    true
-}
-
-fn try_encode_short_column_labels(
-    labels: &[GoString],
-    estimated_length: usize,
-    output: &mut Vec<u8>,
-) -> bool {
-    if labels.len() < 16 {
-        return false;
-    }
-    let start = output.len();
-    output.resize(start + estimated_length, 0);
-    let mut remaining = &mut output[start..];
-    let key = ((COLUMN_ELEMENT_TAG << 3) | WireType::LengthDelimited as u32) as u8;
-    let mut known_utf8 = true;
-    for label in labels {
-        let bytes = if let Some(text) = label.known_utf8() {
-            text.as_bytes()
-        } else {
-            known_utf8 = false;
-            label.as_bytes()
-        };
-        if bytes.len() >= 128 {
-            output.truncate(start);
-            return false;
-        }
-        // Another slice header can replace a label after the sizing pass.
-        let Some((field, tail)) = remaining.split_at_mut_checked(2 + bytes.len()) else {
-            output.truncate(start);
-            return false;
-        };
-        field[0] = key;
-        field[1] = bytes.len() as u8;
-        copy_short_label(&mut field[2..], bytes);
-        remaining = tail;
-    }
-    let written = estimated_length - remaining.len();
-    output.truncate(start + written);
-    // The key and length bytes are ASCII. They separate the labels, so no
-    // invalid UTF-8 sequences can become valid across two adjacent fields.
-    if known_utf8 || simdutf8::basic::from_utf8(&output[start..]).is_ok() {
-        true
-    } else {
-        output.truncate(start);
-        false
-    }
-}
-
-fn copy_short_label(output: &mut [u8], bytes: &[u8]) {
-    fn copy_ends<const WIDTH: usize>(output: &mut [u8], bytes: &[u8]) {
-        *output.first_chunk_mut::<WIDTH>().expect("label width") =
-            *bytes.first_chunk::<WIDTH>().expect("label width");
-        *output.last_chunk_mut::<WIDTH>().expect("label width") =
-            *bytes.last_chunk::<WIDTH>().expect("label width");
-    }
-
-    match bytes.len() {
-        8..=16 => copy_ends::<8>(output, bytes),
-        17..=32 => copy_ends::<16>(output, bytes),
-        33..=64 => copy_ends::<32>(output, bytes),
-        65..=128 => copy_ends::<64>(output, bytes),
-        129..=MAX_INLINED_LABEL_WIDTH => copy_ends::<128>(output, bytes),
-        _ => output.copy_from_slice(bytes),
-    }
-}
-
-fn encode_column_label(label: &str, output: &mut Vec<u8>) {
-    let key = ((COLUMN_ELEMENT_TAG << 3) | WireType::LengthDelimited as u32) as u8;
-    let length = label.len();
-    if length < 128 {
-        output.extend_from_slice(&[key, length as u8]);
-    } else if length < 16_384 {
-        output.extend_from_slice(&[key, length as u8 | 0x80, (length >> 7) as u8]);
-    } else {
-        output.push(key);
-        encode_varint(length as u64, output);
-    }
-    output.extend_from_slice(label.as_bytes());
+    elements.iter().map(tidb_goruntime::GoString::to_utf8_lossy_go).collect()
 }
 
 #[cfg(test)]
 mod column_to_proto_tests {
-    use prost::Message;
     use tidb_datatype::{set_new_collation_enabled_for_test, FieldType, FieldTypeBuilder, FieldTypeCode};
     use tidb_model::{ColumnInfo, GoShared};
     use tidb_mysql::types::GeneratedColumnFlag;
     use tidb_proto::tipb;
 
-    use super::{
-        column_label_size, column_to_proto, column_to_proto_shared, columns_to_proto,
-        encode_column_label, encode_column_labels, try_encode_short_column_labels,
-    };
-
-    #[test]
-    fn equal_width_column_labels_recheck_sizes_after_sizing() {
-        let text = "界".repeat(43);
-        let mut labels = vec![tidb_goruntime::GoString::from(text.clone()); 16];
-        let (size, packed_size) = column_label_size(&labels);
-        assert_eq!(packed_size, Some(size));
-        let mut output = Vec::new();
-        encode_column_labels(&labels, packed_size, &mut output);
-        let mut expected = Vec::new();
-        for _ in &labels {
-            encode_column_label(&text, &mut expected);
-        }
-        assert_eq!(output, expected);
-
-        labels[15] = "changed length".into();
-        output.clear();
-        encode_column_labels(&labels, packed_size, &mut output);
-        expected.truncate(15 * (text.len() + 3));
-        encode_column_label("changed length", &mut expected);
-        assert_eq!(output, expected);
-    }
-
-    #[test]
-    fn short_column_labels_handle_size_changes_after_sizing() {
-        let labels = vec![tidb_goruntime::GoString::from("界\0"); 16];
-        let mut expected = vec![1, 2, 3];
-        for _ in &labels {
-            encode_column_label("界\0", &mut expected);
-        }
-        let mut output = vec![1, 2, 3];
-        let label_length = expected.len() - output.len();
-        assert!(!try_encode_short_column_labels(&labels, label_length - 1, &mut output));
-        assert_eq!(output, [1, 2, 3]);
-        assert!(try_encode_short_column_labels(&labels, label_length + 1, &mut output));
-        assert_eq!(output, expected);
-    }
-
-    #[test]
-    fn streamed_short_labels_check_unknown_utf8_after_copying_known_text() {
-        let text = tidb_goruntime::GoString::from("界".repeat(8));
-        let mut labels = vec![text.clone(); 16];
-        let mut output = Vec::new();
-        let mut expected = Vec::new();
-        for _ in &labels {
-            encode_column_label(text.known_utf8().unwrap(), &mut expected);
-        }
-        assert!(try_encode_short_column_labels(&labels, expected.len(), &mut output));
-        assert_eq!(output, expected);
-
-        labels[15] = text.slice(1..);
-        let previous = output.len();
-        assert!(!try_encode_short_column_labels(&labels, expected.len() - 1, &mut output));
-        assert_eq!(output.len(), previous);
-        assert_eq!(output, expected);
-    }
-
-
+    use super::{column_to_proto, columns_to_proto};
 
     fn field_type(tp: u8) -> FieldType {
         FieldType::new(FieldTypeCode::from_mysql_type(tp))
@@ -668,24 +317,6 @@ mod column_to_proto_tests {
 
     fn column(field_type: FieldType) -> ColumnInfo {
         ColumnInfo { field_type, ..ColumnInfo::default() }
-    }
-
-    #[test]
-    fn shared_projection_keeps_the_label_slice_and_matches_owned_wire() {
-        let field = FieldType::new(FieldTypeCode::Enum).with_elems([
-            "雪".as_bytes().to_vec(),
-            vec![0xff],
-            b"zero\0byte".to_vec(),
-        ]);
-        let mut source = column(field);
-        let projected = column_to_proto_shared(&source, true, false);
-        source.field_type.set_elem(0, "changed");
-        let expected = column_to_proto(&source, true, false).encode_to_vec();
-        source.field_type.set_elems(vec![tidb_goruntime::GoString::from("replaced")]);
-
-        let mut output = Vec::new();
-        projected.encode(&mut output);
-        assert_eq!(output, expected);
     }
 
     fn pb(tp: i32, collation: i32, column_len: i32, flag: i32) -> tipb::ColumnInfo {

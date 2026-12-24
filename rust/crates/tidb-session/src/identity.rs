@@ -966,7 +966,7 @@ impl Session {
     /// statement's `PlanBuilder` visit infos
     /// ([`tidb_executor::table_privilege::check_plan_privilege`]), and filing
     /// the tables it checked with the statement's observation.
-    #[inline(never)]
+    #[inline(never)] // seldom run: kept out of its hot caller
     pub(crate) fn plan_privilege_check(&self) -> tidb_executor::table_privilege::PlanPrivilegeCheck {
         let account = self.privilege_context().map(|(registry, user, host)| {
             (

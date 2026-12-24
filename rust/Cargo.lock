@@ -17487,8 +17487,6 @@ name = "tidb-util"
 version = "0.0.0"
 dependencies = [
  "nix",
- "prost",
- "simdutf8",
  "tidb-allocator-stats",
  "tidb-cgroup",
  "tidb-copr",

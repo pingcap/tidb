@@ -45,7 +45,7 @@ impl KeyEq for &str {
     }
 }
 
-#[inline(never)]
+#[inline(never)] // the long case of a short inlined check
 fn equal_long_bytes(left: &[u8], right: &[u8]) -> bool {
     // Compare a block at a time so the compiler can vectorize the reduction.
     let (left_blocks, left_tail) = left.as_chunks::<256>();

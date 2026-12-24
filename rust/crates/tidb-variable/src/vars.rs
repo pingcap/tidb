@@ -1537,7 +1537,7 @@ impl SessionVars {
     /// # Errors
     ///
     /// An unknown variable, or the variable's `SetSession` refusal.
-    #[inline(never)]
+    #[inline(never)] // seldom run: kept out of its hot caller
     pub fn set_system_var_with_relaxed_validation(&mut self, name: &str, value: String) -> Result<(), VarError> {
         let Some(def) = get_sys_var(name) else {
             return Err(tidb_terror::MysqlError::from_terror(
@@ -2026,7 +2026,7 @@ impl SessionVars {
 
     /// The session-tier twin of [`GlobalSysvars::refresh_resolved`]: one flat
     /// registry-indexed table of the current `systems` overrides.
-    #[inline(never)]
+    #[inline(never)] // seldom run: kept out of its hot caller
     fn build_session_image(systems: &HashMap<String, String>) -> ResolvedGlobals {
         let mut slots: Vec<Option<Arc<str>>> =
             std::vec::Vec::with_capacity(crate::sysvar::sys_var_count());

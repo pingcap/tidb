@@ -1253,7 +1253,7 @@ fn point_key_part(
     })
 }
 
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn rebuild_point_constants(
     constants: &PointConstantsRebuild,
     plan_id: i32,

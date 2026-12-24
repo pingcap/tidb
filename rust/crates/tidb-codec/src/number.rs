@@ -118,7 +118,7 @@ pub fn decode_uvarint(input: &[u8]) -> Result<(&[u8], u64), CodecError> {
     Ok((remain, value))
 }
 
-#[inline(never)]
+#[inline(never)] // the long case of a short inlined check
 fn decode_long_uvarint(input: &[u8]) -> Result<(&[u8], u64), CodecError> {
     let mut value = 0_u64;
     for (index, byte) in input.iter().copied().take(9).enumerate() {

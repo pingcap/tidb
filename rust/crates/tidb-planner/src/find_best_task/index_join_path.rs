@@ -1336,7 +1336,7 @@ pub(crate) fn index_join_path_rebuild(
 /// Go `mutableIndexJoinRange.Rebuild`: rerun the build in rebuild mode.
 /// `None` is Go's refusal: the path no longer builds, or its ranges are
 /// empty.
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 pub(crate) fn rebuild_index_join_path(
     path: &IndexJoinPathRebuild,
     evaluate: &ExpressionEvaluator<'_>,

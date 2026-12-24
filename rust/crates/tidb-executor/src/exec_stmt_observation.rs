@@ -1597,7 +1597,7 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
     }
 
     /// Go `ExecStmt.finishStatementRU` over this statement's evidence.
-    #[inline(never)]
+    #[inline(never)] // seldom run: kept out of its hot caller
     fn finish_statement_ru(&self, observation: &StatementObservation, succeeded: bool) -> f64 {
         let facts = self.statement_ru_session_facts();
         // Go `newStatementRUCalculationSetup`: restricted work (not a TTL

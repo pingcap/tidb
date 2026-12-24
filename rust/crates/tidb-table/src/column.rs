@@ -658,7 +658,7 @@ fn starts_with_number(text: &str) -> bool {
 /// is only a problem under `NO_ZERO_DATE`, while a zero that a FAILED
 /// conversion produced is always one.
 #[allow(clippy::too_many_arguments)]
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn apply_zero_date(
     converted: tidb_datatype::Time,
     was_invalid: bool,

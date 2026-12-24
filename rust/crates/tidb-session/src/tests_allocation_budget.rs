@@ -528,7 +528,7 @@ fn stack_chain_of_a_statement() {
 }
 
 /// The script's debugger stops here and watches `address`.
-#[inline(never)]
+#[inline(never)] // its stack frame is what is measured
 fn stack_chain_watch(address: usize) {
     std::hint::black_box(address);
 }

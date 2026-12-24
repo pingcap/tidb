@@ -2663,7 +2663,7 @@ impl Session {
 
     /// [`Self::exec_statement_parsed`] over the text of a statement whose
     /// markers take `params`.
-    #[inline(never)]
+    #[inline(never)] // seldom run: kept out of its hot caller
     pub(crate) fn exec_statement_with_params(
         &mut self,
         sql: &str,

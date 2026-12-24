@@ -92,7 +92,7 @@ enum PreparedCursorOpenError {
     Transport(MysqlConnectionError),
 }
 
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn open_prepared_cursor<O: ConnectionPacketOutput + ?Sized>(
     result: &mut QueryResult<'_>,
     output: &mut O,
@@ -332,7 +332,7 @@ impl PreparedStatementRegistry {
 
     /// [`Self::session_states_handler`] of a statement that may be `SHOW` or
     /// `SET SESSION_STATES`.
-    #[inline(never)]
+    #[inline(never)] // seldom run: kept out of its hot caller
     fn migrate_session_states<S: QuerySession>(
         &mut self,
         engine: &mut S,
@@ -2090,7 +2090,7 @@ fn attach_dispatch_labels<S: QuerySession>(
 
 /// Go `getLastStmtInConn.PProfLabel`. A session-less engine (the protocol
 /// tests' fakes) labels nothing.
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn pprof_label<S: QuerySession>(engine: &mut S, payload: &[u8], prepared: &PreparedStatementRegistry) -> String {
     let Some((&command, data)) = payload.split_first() else {
         return String::new();
@@ -2605,7 +2605,7 @@ struct CommandDispatchState<'a, 'b, S: QuerySession> {
 }
 
 impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
-    #[inline(never)]
+    #[inline(never)] // a frame of its own under the command loop
     fn handle_com_query(
         &mut self,
         bytes: Vec<u8>,
@@ -3056,7 +3056,7 @@ impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
         Ok(None)
     }
 
-    #[inline(never)]
+    #[inline(never)] // a frame of its own under the command loop
     fn handle_stmt_execute(
         &mut self,
         bytes: Vec<u8>,

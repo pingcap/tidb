@@ -1170,7 +1170,7 @@ fn generate_index_value_v0<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn generate_index_value_v1<'a>(
     use_new_collation: bool,
     timezone: Option<&SessionTimeZone>,

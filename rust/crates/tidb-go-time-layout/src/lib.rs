@@ -88,7 +88,7 @@ fn next_std_chunk(layout: &str) -> Result<(&str, Option<(Std, &str)>, &str), Str
     Ok((layout, None, ""))
 }
 
-#[inline(never)]
+#[inline(never)] // the long case of a short inlined check
 fn literal_layout_prefix(layout: &[u8]) -> usize {
     // These bytes either begin a supported directive or need a scalar
     // check for an unsupported one. Other bytes are ordinary literals.

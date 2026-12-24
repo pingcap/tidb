@@ -314,7 +314,7 @@ impl PointGetExecutor {
 
     /// Go `Next`'s unique-index half: the handle the entry names, with the
     /// index key it was read under (none for a clustered PRIMARY), or no row.
-    #[inline(never)]
+    #[inline(never)] // seldom run: kept out of its hot caller
     fn handle_from_index(
         &mut self,
         index_id: i64,

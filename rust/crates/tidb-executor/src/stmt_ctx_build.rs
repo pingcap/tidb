@@ -1183,7 +1183,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
 
     /// [`Self::statement_var_snapshot`] after a `SET`: a new copy, cached
     /// for `generation`.
-    #[inline(never)]
+    #[inline(never)] // seldom run: kept out of its hot caller
     fn copy_statement_vars(&self, generation: u64) -> Arc<StatementVarSnapshot> {
         let sql_mode = self.session_vars().sql_mode();
         let executor_concurrency = self.session_vars().executor_concurrency();

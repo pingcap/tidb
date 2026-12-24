@@ -1519,7 +1519,7 @@ impl BinaryResultSetStream {
 /// Go `binaryDate`/`binaryDateTime`/`binaryTimestamp`/`binaryTimestampWithTZ`:
 /// the payload's own length picks how much of the date-time it carries, and
 /// the text produced here is exactly what Go parses into its `Time` datum.
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn render_binary_datetime(payload: &[u8]) -> Result<String, PreparedStatementError> {
     let length = payload.len();
     // Go `types.ZeroDatetimeStr` for an empty payload.

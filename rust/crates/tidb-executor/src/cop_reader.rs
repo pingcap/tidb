@@ -190,18 +190,6 @@ impl PreparedTableReadDag {
     pub(crate) fn len(&self) -> usize {
         self.data.len()
     }
-
-    /// Encodes a plan whose generated fields also describe its request envelope.
-    pub(crate) fn from_encoder(
-        dag: tidb_proto::tipb::DagRequest,
-        encode: impl FnOnce(tidb_proto::tipb::DagRequest) -> Vec<u8>,
-    ) -> Result<Self, String> {
-        scan_result(|| {
-            let envelope = dag_envelope(&dag);
-            let data = encode(dag).into();
-            Ok(Self { data, envelope })
-        })
-    }
 }
 
 pub(crate) enum TableReadDag<'a> {
@@ -505,44 +493,6 @@ pub(crate) fn column_parts_to_proto(
     is_handle: bool,
     origin_default: Option<&Datum>,
 ) -> Option<ScanColumnInfo> {
-    let fields = column_proto_scalars(column_id, field_type, is_handle)?;
-    // Go `util.ColumnToProto`: the origin default fills rows written
-    // before the column existed.
-    let default_val = match origin_default {
-        Some(datum) => Some(tidb_codec::encode_value_as_bytes_in_timezone(&chrono::Utc, datum).ok()?),
-        None => None,
-    };
-    Some(ScanColumnInfo {
-        column_id: fields.column_id,
-        tp: fields.tp,
-        collation: fields.collation,
-        column_len: fields.column_len,
-        decimal: fields.decimal,
-        flag: fields.flag,
-        elems: field_type.elems().into(),
-        pk_handle: fields.pk_handle,
-        default_val,
-        array: fields.array,
-    })
-}
-
-/// Validated metadata shared by both column descriptor encoders.
-pub(crate) struct ColumnProtoScalars {
-    pub(crate) column_id: i64,
-    pub(crate) tp: i32,
-    pub(crate) collation: i32,
-    pub(crate) column_len: i32,
-    pub(crate) decimal: i32,
-    pub(crate) flag: i32,
-    pub(crate) pk_handle: bool,
-    pub(crate) array: bool,
-}
-
-pub(crate) fn column_proto_scalars(
-    column_id: i64,
-    field_type: &FieldType,
-    is_handle: bool,
-) -> Option<ColumnProtoScalars> {
     let code = field_type.code();
     // `FieldTypeCode::Unknown` and `Unspecified` have no stable TiPB
     // interpretation. Every named code below is accepted by Go's
@@ -592,14 +542,22 @@ pub(crate) fn column_proto_scalars(
     } else {
         tidb_datatype::rewrite_new_collation_id_if_needed(tidb_charset::Collation::Binary.id())
     };
-    Some(ColumnProtoScalars {
+    // Go `util.ColumnToProto`: the origin default fills rows written
+    // before the column existed.
+    let default_val = match origin_default {
+        Some(datum) => Some(tidb_codec::encode_value_as_bytes_in_timezone(&chrono::Utc, datum).ok()?),
+        None => None,
+    };
+    Some(ScanColumnInfo {
         column_id,
         tp,
         collation,
         column_len,
         decimal,
         flag,
+        elems: field_type.elems().into(),
         pk_handle: is_handle,
+        default_val,
         array: field_type.is_array(),
     })
 }
