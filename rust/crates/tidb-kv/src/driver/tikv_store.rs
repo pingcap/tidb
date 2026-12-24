@@ -415,10 +415,11 @@ impl TikvStore {
 }
 
 /// Go `config.Security.ClusterSecurity()` as client-rust takes it: the
-/// default store config with the cluster TLS files `security` names.
+/// stored client configuration (Go `tikvcfg.GetGlobalConfig`) with the
+/// cluster TLS files `security` names.
 #[must_use]
 pub fn cluster_security(security: &tidb_pd_client::ClusterSecurity) -> tikv_client::Config {
-    let config = tikv_client::Config::default();
+    let config = tikv_client::Config::clone(&tikv_client::config::get_global_config());
     if security.is_tls_enabled() {
         config.with_security(
             security.ca_path(),

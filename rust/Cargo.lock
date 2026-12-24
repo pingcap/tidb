@@ -5292,6 +5292,7 @@ dependencies = [
  "tidb-naming",
  "tidb-resourcegroup-ruv2",
  "tidb-tikvutil",
+ "tikv-client",
  "toml",
 ]
 

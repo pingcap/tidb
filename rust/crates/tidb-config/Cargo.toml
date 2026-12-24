@@ -27,6 +27,7 @@ tidb-naming = { path = "../tidb-naming" }
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-resourcegroup-ruv2 = { path = "../tidb-resourcegroup-ruv2" }
 tidb-tikvutil = { path = "../tidb-tikvutil" }
+tikv-client.workspace = true
 serde_ignored = "0.1"
 serde_json = { workspace = true }
 toml = "0.8"
