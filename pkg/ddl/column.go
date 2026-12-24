@@ -1054,18 +1054,15 @@ func checkAutoRandomMigration(
 	if err != nil {
 		return false, errors.Trace(err)
 	}
-	if shouldRebaseAutoRandom(currentRand, int64(next), args.Column) {
+	// During validation the table still has the old column and may have no AUTO_RANDOM bits.
+	if mysql.HasUnsignedFlag(args.Column.GetFlag()) {
+		if uint64(currentRand) < next {
+			return true, nil
+		}
+	} else if currentRand < int64(next) {
 		return true, nil
 	}
 	return false, checkAutoRandomOverflow(tblInfo, oldCol, args, uint64(currentRand)+1)
-}
-
-func shouldRebaseAutoRandom(current, next int64, target *model.ColumnInfo) bool {
-	// During validation the table still has the old column and may have no AUTO_RANDOM bits.
-	if mysql.HasUnsignedFlag(target.GetFlag()) {
-		return uint64(current) < uint64(next)
-	}
-	return current < next
 }
 
 func checkAutoRandomOverflow(tblInfo *model.TableInfo, oldCol *model.ColumnInfo, args *model.ModifyColumnArgs, next uint64) error {
