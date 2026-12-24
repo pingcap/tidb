@@ -267,7 +267,9 @@ func (p *UserPrivileges) authenticateWithPlugin(user *auth.UserIdentity, authent
 		return ErrAccessDenied.FastGenByArgs(user.Username, user.Hostname, hasPassword)
 	}
 
-	// If the user is authenticated using extension auth plugin, populate the plugin request verification funcs
+	// The callbacks survive COM_RESET_CONNECTION. Capture only the connection's
+	// TLS state so they don't keep the original session variables alive.
+	tlsState := sessionVars.TLSConnectionState
 	if authPlugin.VerifyPrivilege != nil {
 		p.authPluginRequestVerification = func(user, host string, activeRoles []*auth.RoleIdentity, db, table, column string, priv mysql.PrivilegeType) bool {
 			return authPlugin.VerifyPrivilege(extension.VerifyStaticPrivRequest{
@@ -277,7 +279,7 @@ func (p *UserPrivileges) authenticateWithPlugin(user *auth.UserIdentity, authent
 				Table:       table,
 				Column:      column,
 				StaticPriv:  priv,
-				ConnState:   sessionVars.TLSConnectionState,
+				ConnState:   tlsState,
 				ActiveRoles: activeRoles,
 			})
 		}
@@ -288,7 +290,7 @@ func (p *UserPrivileges) authenticateWithPlugin(user *auth.UserIdentity, authent
 				User:        user,
 				Host:        host,
 				DynamicPriv: privName,
-				ConnState:   sessionVars.TLSConnectionState,
+				ConnState:   tlsState,
 				ActiveRoles: activeRoles,
 				WithGrant:   grantable,
 			})
@@ -442,6 +444,43 @@ func (p *UserPrivileges) GetAuthWithoutVerification(user, host string) (success 
 	return
 }
 
+// VerifyResetConnectionAccount implements the Manager interface.
+func (p *UserPrivileges) VerifyResetConnectionAccount(ctx context.Context, sctx sessionctx.Context, user *auth.UserIdentity) (info privilege.VerificationInfo, err error) {
+	if SkipWithGrant {
+		return
+	}
+	if err := p.Handle.ensureActiveUser(ctx, user.AuthUsername); err != nil {
+		return info, err
+	}
+	record := p.Handle.Get().connectionVerification(user.AuthUsername, user.AuthHostname)
+	if record == nil {
+		return info, ErrAccessDenied.FastGenByArgs(user.Username, user.Hostname, "YES")
+	}
+	info, err = p.checkAccount(user, record, sctx.GetSessionVars(), true)
+	if err != nil || !record.autoLockEnabled() {
+		return info, err
+	}
+
+	// The cache can lag behind failed logins. Read the committed state without
+	// locking the row (the old session may hold it) or changing login counters.
+	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnPrivilege)
+	rows, _, err := sctx.GetRestrictedSQLExecutor().ExecRestrictedSQL(ctx, nil,
+		"SELECT user_attributes FROM mysql.user WHERE User = %? AND Host = %?", record.User, record.Host)
+	if err != nil {
+		return info, err
+	}
+	if len(rows) == 0 || rows[0].IsNull(0) {
+		return info, ErrAccessDenied.FastGenByArgs(user.Username, user.Hostname, "YES")
+	}
+	var pl PasswordLocking
+	if err := pl.ParseJSON(rows[0].GetJSON(0)); err != nil {
+		return info, err
+	}
+	// An expired lock permits reset. Leave the lock and failure count for login to clear.
+	_, err = pl.CheckAutoLock(record.User, record.Host)
+	return info, err
+}
+
 func checkAuthTokenClaims(claims map[string]any, record *UserRecord, tokenLife time.Duration) error {
 	if sub, ok := claims[jwtRepo.SubjectKey]; !ok {
 		return errors.New("lack 'sub'")
@@ -536,23 +575,7 @@ func (p *UserPrivileges) VerifyAccountAutoLockInMemory(user string, host string)
 			zap.String("authUser", user), zap.String("authHost", host))
 		return false, ErrAccessDenied.FastGenByArgs(user, host)
 	}
-
-	if record.AutoAccountLocked {
-		// If it is locked, need to check whether it can be automatically unlocked.
-		lockTime := record.PasswordLockTimeDays
-		if lockTime == -1 {
-			return record.AutoAccountLocked, GenerateAccountAutoLockErr(record.FailedLoginAttempts, user, host, "unlimited", "unlimited")
-		}
-		lastChanged := record.AutoLockedLastChanged
-		d := time.Now().Unix() - lastChanged
-		if d > lockTime*24*60*60 {
-			return record.AutoAccountLocked, nil
-		}
-		lds := strconv.FormatInt(lockTime, 10)
-		rds := strconv.FormatInt(int64(math.Ceil(float64(lockTime)-float64(d)/(24*60*60))), 10)
-		return record.AutoAccountLocked, GenerateAccountAutoLockErr(record.FailedLoginAttempts, user, host, lds, rds)
-	}
-	return record.AutoAccountLocked, nil
+	return record.CheckAutoLock(user, host)
 }
 
 // IsAccountAutoLockEnabled implements the Manager interface.
@@ -566,16 +589,7 @@ func (p *UserPrivileges) IsAccountAutoLockEnabled(user string, host string) bool
 	}
 	mysqlPriv := p.Handle.Get()
 	record := mysqlPriv.matchUser(user, host)
-	if record == nil {
-		return false
-	}
-	// For failed-login tracking and temporary locking to occur, an account's FAILED_LOGIN_ATTEMPTS
-	// and PASSWORD_LOCK_TIME options both must be nonzero.
-	// https://dev.mysql.com/doc/refman/8.0/en/create-user.html
-	if record.FailedLoginAttempts == 0 || record.PasswordLockTimeDays == 0 {
-		return false
-	}
-	return true
+	return record != nil && record.autoLockEnabled()
 }
 
 // BuildSuccessPasswordLockingJSON builds success PasswordLocking JSON string.
@@ -760,20 +774,19 @@ func (p *UserPrivileges) ConnectionVerification(user *auth.UserIdentity, authUse
 		}
 	}
 
-	// Login a locked account is not allowed.
-	locked := record.AccountLocked
-	if locked {
-		logutil.BgLogger().Info(fmt.Sprintf("Access denied for authUser '%s'@'%s'. Account is locked.", authUser, authHost))
+	// A migrated session must remain usable even if the password expired after login.
+	return p.checkAccount(user, record, sessionVars, user.AuthPlugin != mysql.AuthTiDBSessionToken)
+}
+
+func (p *UserPrivileges) checkAccount(user *auth.UserIdentity, record *UserRecord, sessionVars *variable.SessionVars, checkExpiration bool) (info privilege.VerificationInfo, err error) {
+	if record.AccountLocked {
+		logutil.BgLogger().Info(fmt.Sprintf("Access denied for authUser '%s'@'%s'. Account is locked.", record.User, record.Host))
 		return info, errAccountHasBeenLocked.FastGenByArgs(user.Username, user.Hostname)
 	}
-
-	// special handling to existing users or root user initialized with insecure
-	if record.ResourceGroup != "" {
-		info.ResourceGroupName = record.ResourceGroup
-	}
-	// Skip checking password expiration if the session is migrated from another session.
-	// Otherwise, the user cannot log in or execute statements after migration.
-	if user.AuthPlugin != mysql.AuthTiDBSessionToken {
+	// Older accounts and the bootstrap root account may have no group binding.
+	// An empty name keeps the session's default resource group.
+	info.ResourceGroupName = record.ResourceGroup
+	if checkExpiration {
 		info.InSandBoxMode, err = p.CheckPasswordExpired(sessionVars, record)
 	}
 	return
@@ -1154,39 +1167,64 @@ type PasswordLocking struct {
 	FailedLoginAttempts   int64
 }
 
+// MySQL requires both FAILED_LOGIN_ATTEMPTS and PASSWORD_LOCK_TIME to be
+// nonzero for failed-login tracking and temporary account locking.
+// https://dev.mysql.com/doc/refman/8.0/en/create-user.html
+func (pl *PasswordLocking) autoLockEnabled() bool {
+	return pl.FailedLoginAttempts != 0 && pl.PasswordLockTimeDays != 0
+}
+
+// CheckAutoLock reports whether the account is marked as locked and returns
+// an error if the lock is still in effect. Both cached and stored records use it.
+func (pl *PasswordLocking) CheckAutoLock(user, host string) (bool, error) {
+	if !pl.AutoAccountLocked {
+		return false, nil
+	}
+	days := pl.PasswordLockTimeDays
+	if days == -1 {
+		return true, GenerateAccountAutoLockErr(pl.FailedLoginAttempts, user, host, "unlimited", "unlimited")
+	}
+	elapsed := time.Now().Unix() - pl.AutoLockedLastChanged
+	if elapsed > days*24*60*60 {
+		return true, nil
+	}
+	remaining := int64(math.Ceil(float64(days) - float64(elapsed)/(24*60*60)))
+	return true, GenerateAccountAutoLockErr(pl.FailedLoginAttempts, user, host, strconv.FormatInt(days, 10), strconv.FormatInt(remaining, 10))
+}
+
 // ParseJSON parses information about PasswordLocking.
-func (passwordLocking *PasswordLocking) ParseJSON(passwordLockingJSON types.BinaryJSON) error {
+func (pl *PasswordLocking) ParseJSON(passwordLockingJSON types.BinaryJSON) error {
 	var err error
 
-	passwordLocking.FailedLoginAttempts, err =
+	pl.FailedLoginAttempts, err =
 		extractInt64FromJSON(passwordLockingJSON, "$.Password_locking.failed_login_attempts")
 	if err != nil {
 		return err
 	}
-	passwordLocking.FailedLoginAttempts = min(passwordLocking.FailedLoginAttempts, math.MaxInt16)
-	passwordLocking.FailedLoginAttempts = max(passwordLocking.FailedLoginAttempts, 0)
+	pl.FailedLoginAttempts = min(pl.FailedLoginAttempts, math.MaxInt16)
+	pl.FailedLoginAttempts = max(pl.FailedLoginAttempts, 0)
 
-	passwordLocking.PasswordLockTimeDays, err =
+	pl.PasswordLockTimeDays, err =
 		extractInt64FromJSON(passwordLockingJSON, "$.Password_locking.password_lock_time_days")
 	if err != nil {
 		return err
 	}
-	passwordLocking.PasswordLockTimeDays = min(passwordLocking.PasswordLockTimeDays, math.MaxInt16)
-	passwordLocking.PasswordLockTimeDays = max(passwordLocking.PasswordLockTimeDays, -1)
+	pl.PasswordLockTimeDays = min(pl.PasswordLockTimeDays, math.MaxInt16)
+	pl.PasswordLockTimeDays = max(pl.PasswordLockTimeDays, -1)
 
-	passwordLocking.FailedLoginCount, err =
+	pl.FailedLoginCount, err =
 		extractInt64FromJSON(passwordLockingJSON, "$.Password_locking.failed_login_count")
 	if err != nil {
 		return err
 	}
 
-	passwordLocking.AutoLockedLastChanged, err =
+	pl.AutoLockedLastChanged, err =
 		extractTimeUnixFromJSON(passwordLockingJSON, "$.Password_locking.auto_locked_last_changed")
 	if err != nil {
 		return err
 	}
 
-	passwordLocking.AutoAccountLocked, err =
+	pl.AutoAccountLocked, err =
 		extractBoolFromJSON(passwordLockingJSON, "$.Password_locking.auto_account_locked")
 	if err != nil {
 		return err
