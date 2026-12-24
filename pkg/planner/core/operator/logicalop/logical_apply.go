@@ -301,6 +301,19 @@ func (la *LogicalApply) ExtractFD() *fd.FDSet {
 		return la.ExtractFDForOuterJoin(equivs)
 	case base.SemiJoin:
 		return la.ExtractFDForSemiJoin(equivs)
+	case base.LeftOuterSemiJoin, base.AntiLeftOuterSemiJoin:
+		// An outer semi apply appends a boolean match column to the outer schema.
+		// For an uncorrelated apply its value is constant for the whole statement,
+		// so preserve the outer side's functional dependencies (including the
+		// aggregation flag used by ONLY_FULL_GROUP_BY validation) and register the
+		// appended boolean column as constant.
+		if len(la.CorCols) == 0 && len(coreusage.ExtractCorrelatedCols4LogicalPlan(innerPlan)) == 0 {
+			fds := la.ExtractFDForSemiJoin(equivs)
+			cols := la.Schema().Columns
+			fds.AddConstants(intset.NewFastIntSet(int(cols[len(cols)-1].UniqueID)))
+			return fds
+		}
+		return &fd.FDSet{HashCodeToUniqueID: make(map[string]int)}
 	default:
 		return &fd.FDSet{HashCodeToUniqueID: make(map[string]int)}
 	}

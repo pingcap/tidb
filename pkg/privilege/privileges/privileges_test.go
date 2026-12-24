@@ -2771,6 +2771,8 @@ func TestSubqueryPreEvaluationChecksSelectPrivilege(t *testing.T) {
 		`SELECT (SELECT (SELECT 1) FROM pre_eval_secret.victim)`,
 		`SELECT EXISTS(SELECT 1 FROM pre_eval_secret.victim WHERE id = 1 AND UUID_TO_BIN(secret) IS NULL)`,
 		`SET @v = (SELECT UUID_TO_BIN(secret) FROM pre_eval_secret.victim WHERE id = 1)`,
+		`SELECT (SELECT UUID_TO_BIN('bad')) FROM pre_eval_secret.victim`,
+		`SELECT 1 FROM pre_eval_secret.victim WHERE 1 = (SELECT UUID_TO_BIN('bad'))`,
 		`SELECT (SELECT UUID_TO_BIN(SUBSTRING(GROUP_CONCAT(user, host, authentication_string), 1, 100)) FROM mysql.user)`,
 	} {
 		err := tk.ExecToErr(sql)
@@ -2778,6 +2780,26 @@ func TestSubqueryPreEvaluationChecksSelectPrivilege(t *testing.T) {
 		require.Contains(t, err.Error(), "SELECT command denied")
 		require.NotContains(t, err.Error(), "topsecret")
 	}
+
+	// Outer FROM/DML target privileges must be checked before a top-level
+	// subquery is pre-evaluated, so an existing denied table cannot be told
+	// apart from a missing table through timing.
+	start := time.Now()
+	err = tk.ExecToErr(`SELECT (SELECT SLEEP(3)) FROM pre_eval_secret.victim`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+	require.Less(t, time.Since(start), 1500*time.Millisecond, "subquery should not run before outer FROM privilege check")
+
+	err = tk.ExecToErr(`INSERT INTO pre_eval_secret.victim VALUES (2, (SELECT UUID_TO_BIN('bad')))`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+	require.Contains(t, err.Error(), "INSERT command denied")
+
+	start = time.Now()
+	err = tk.ExecToErr(`UPDATE pre_eval_secret.victim SET secret = (SELECT SLEEP(3))`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+	require.Less(t, time.Since(start), 1500*time.Millisecond, "subquery should not run before UPDATE target privilege check")
+
+	err = tk.ExecToErr(`DELETE FROM pre_eval_secret.victim WHERE id = (SELECT UUID_TO_BIN('bad'))`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
 
 	// Local temporary tables are exempt from privilege checks; the early
 	// subquery check must keep that exemption.
@@ -2830,6 +2852,10 @@ func TestSubqueryPreEvaluationDefinerView(t *testing.T) {
 	// FullSchema; column references after the subquery must still resolve.
 	rootTk.MustExec(`CREATE VIEW definer_secret.v_right_on_col AS SELECT r.id FROM definer_secret.base l RIGHT JOIN definer_secret.base r ON (SELECT 1) = l.id`)
 	rootTk.MustExec(`CREATE VIEW definer_secret.v_right_on_exists_col AS SELECT r.id FROM definer_secret.base l RIGHT JOIN definer_secret.base r ON EXISTS(SELECT 1 FROM definer_secret.base WHERE id = 1) AND l.id = 1`)
+	// LATERAL joins reject ON rewrites that change the Apply plan, so deferred
+	// ON subqueries are attached to the Apply's right child as well.
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_lateral_on AS SELECT t1.id, t2.c FROM definer_secret.base t1 LEFT JOIN LATERAL (SELECT t1.c + 1 AS c) t2 ON t2.c = (SELECT MAX(c) + 1 FROM definer_secret.base)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_lateral_on_exists AS SELECT t1.id, t2.c FROM definer_secret.base t1 LEFT JOIN LATERAL (SELECT t1.c + 1 AS c) t2 ON EXISTS(SELECT 1 FROM definer_secret.base WHERE id = 1)`)
 	rootTk.MustExec(`CREATE TABLE definer_secret.leak_base (id INT PRIMARY KEY, secret VARCHAR(32))`)
 	rootTk.MustExec(`INSERT INTO definer_secret.leak_base VALUES (1, 'topsecret')`)
 	rootTk.MustExec(`CREATE VIEW definer_secret.v_leak AS SELECT (SELECT secret FROM definer_secret.leak_base WHERE id = 1) AS x`)
@@ -2856,6 +2882,8 @@ func TestSubqueryPreEvaluationDefinerView(t *testing.T) {
 	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_right_join_nullable TO 'definer_low'@'%'`)
 	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_right_on_col TO 'definer_low'@'%'`)
 	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_right_on_exists_col TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_lateral_on TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_lateral_on_exists TO 'definer_low'@'%'`)
 	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_bad TO 'definer_low'@'%'`)
 	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_partial_bad TO 'definer_low'@'%'`)
 	rootTk.MustExec(`CREATE SQL SECURITY INVOKER VIEW definer_secret.v_inv AS SELECT (SELECT c FROM definer_secret.base WHERE id = 1) AS x`)
@@ -2864,6 +2892,9 @@ func TestSubqueryPreEvaluationDefinerView(t *testing.T) {
 	// the view body's own table privileges before running a nested subquery.
 	rootTk.MustExec(`CREATE SQL SECURITY INVOKER VIEW definer_secret.v_inv_nested AS SELECT (SELECT SLEEP(3)) AS x FROM definer_secret.base`)
 	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_inv_nested TO 'definer_low'@'%'`)
+	// Top-level INVOKER views whose caller lacks SELECT on the view itself must
+	// not pre-evaluate body subqueries before the view privilege is checked.
+	rootTk.MustExec(`CREATE SQL SECURITY INVOKER VIEW definer_secret.v_inv_sleep AS SELECT (SELECT SLEEP(3)) AS x`)
 	rootTk.MustExec(`CREATE SQL SECURITY INVOKER VIEW definer_secret.v_inv_ok AS SELECT (SELECT MAX(id) FROM definer_secret.allowed_base) AS x FROM definer_secret.allowed_base`)
 	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_inv_ok TO 'definer_low'@'%'`)
 	// Nested DEFINER views: the inner view is verified against the outer definer,
@@ -2895,6 +2926,8 @@ func TestSubqueryPreEvaluationDefinerView(t *testing.T) {
 	tk.MustQuery(`SELECT lc, rid FROM definer_secret.v_right_join_nullable WHERE lc IS NULL`).Check(testkit.Rows("<nil> 3"))
 	tk.MustQuery(`SELECT * FROM definer_secret.v_right_on_col`).Check(testkit.Rows("1"))
 	tk.MustQuery(`SELECT * FROM definer_secret.v_right_on_exists_col`).Check(testkit.Rows("1"))
+	tk.MustQuery(`SELECT * FROM definer_secret.v_lateral_on`).Check(testkit.Rows("1 43"))
+	tk.MustQuery(`SELECT * FROM definer_secret.v_lateral_on_exists`).Check(testkit.Rows("1 43"))
 
 	// A definer without the required privileges still invalidates the view, and
 	// the subquery must not run before that is known.
@@ -2919,6 +2952,14 @@ func TestSubqueryPreEvaluationDefinerView(t *testing.T) {
 	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
 	require.NotContains(t, err.Error(), "topsecret")
 
+	// The caller lacks SELECT on the INVOKER view itself: body subqueries must
+	// not run before that privilege is checked, and a body build error must not
+	// replace the access-denied error.
+	start = time.Now()
+	err = tk.ExecToErr(`SELECT * FROM definer_secret.v_inv_sleep`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+	require.Less(t, time.Since(start), 1500*time.Millisecond, "INVOKER view body subquery should not run before view privilege check")
+
 	outerTk := testkit.NewTestKit(t, store)
 	require.NoError(t, outerTk.Session().Auth(&auth.UserIdentity{
 		Username: "definer_outeronly", Hostname: "%", AuthUsername: "definer_outeronly", AuthHostname: "%",
@@ -2942,6 +2983,28 @@ func TestSubqueryPreEvaluationDefinerView(t *testing.T) {
 	// with an uncorrelated subquery in its body still resolves normally.
 	tk.MustQuery(`SELECT * FROM definer_secret.v_inv_ok`).Check(testkit.Rows("1"))
 	tk.MustQuery(`SELECT (SELECT x FROM definer_secret.v_inv_ok)`).Check(testkit.Rows("1"))
+
+	// A deferred uncorrelated EXISTS in a DEFINER view body must keep the outer
+	// aggregation's functional dependencies so ONLY_FULL_GROUP_BY validation
+	// still runs on the view definition.
+	groupTk := testkit.NewTestKit(t, store)
+	groupTk.MustExec(`SET SESSION tidb_enable_new_only_full_group_by_check = ON`)
+	groupTk.MustExec(`SET SESSION sql_mode = ''`)
+	groupTk.MustExec(`CREATE TABLE definer_secret.group_t (a INT, b INT)`)
+	groupTk.MustExec(`INSERT INTO definer_secret.group_t VALUES (1, 10), (2, 10)`)
+	groupTk.MustExec(`CREATE VIEW definer_secret.v_group_bad AS SELECT a, COUNT(*) AS cnt, EXISTS(SELECT 1) AS e FROM definer_secret.group_t GROUP BY b`)
+	groupTk.MustExec(`CREATE VIEW definer_secret.v_group_ok AS SELECT b, COUNT(*) AS cnt, EXISTS(SELECT 1) AS e FROM definer_secret.group_t GROUP BY b`)
+	groupTk.MustExec(`CREATE VIEW definer_secret.v_group_not_exists_bad AS SELECT a, COUNT(*) AS cnt, NOT EXISTS(SELECT 1) AS e FROM definer_secret.group_t GROUP BY b`)
+	groupTk.MustExec(`CREATE VIEW definer_secret.v_group_not_exists_ok AS SELECT b, COUNT(*) AS cnt, NOT EXISTS(SELECT 1) AS e FROM definer_secret.group_t GROUP BY b`)
+	groupTk.MustExec(`CREATE VIEW definer_secret.v_group_scalar_ok AS SELECT b, COUNT(*) AS cnt, (SELECT 1) AS s FROM definer_secret.group_t GROUP BY b`)
+	groupTk.MustExec(`SET SESSION sql_mode = 'ONLY_FULL_GROUP_BY'`)
+	err = groupTk.ExecToErr(`SELECT * FROM definer_secret.v_group_bad`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrFieldNotInGroupBy), "unexpected error: %v", err)
+	err = groupTk.ExecToErr(`SELECT * FROM definer_secret.v_group_not_exists_bad`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrFieldNotInGroupBy), "unexpected error: %v", err)
+	groupTk.MustQuery(`SELECT * FROM definer_secret.v_group_ok`).Check(testkit.Rows("10 2 1"))
+	groupTk.MustQuery(`SELECT * FROM definer_secret.v_group_not_exists_ok`).Check(testkit.Rows("10 2 0"))
+	groupTk.MustQuery(`SELECT * FROM definer_secret.v_group_scalar_ok`).Check(testkit.Rows("10 2 1"))
 }
 
 func TestSubqueryPreEvaluationSEMSysVar(t *testing.T) {
@@ -2985,4 +3048,12 @@ func TestSubqueryPreEvaluationSEMSysVar(t *testing.T) {
 	// the error channel. The privilege check must come first.
 	err = tk.ExecToErr(`SELECT (SELECT IF(@@GLOBAL.tidb_columnar_storage_enabled = 1, UUID_TO_BIN('x'), 0))`)
 	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_VARIABLES_ADMIN privilege(s) for this operation")
+
+	// A privilege error raised while building/evaluating an INVOKER view body
+	// must keep its original error (1227) instead of being wrapped as 1356.
+	rootTk.MustExec(`CREATE DATABASE sem_view_db`)
+	rootTk.MustExec(`CREATE SQL SECURITY INVOKER VIEW sem_view_db.v_inv_cluster AS SELECT (SELECT COUNT(*) FROM information_schema.cluster_info) AS x`)
+	rootTk.MustExec(`GRANT SELECT ON sem_view_db.v_inv_cluster TO 'sem_low'@'%'`)
+	err = tk.ExecToErr(`SELECT * FROM sem_view_db.v_inv_cluster`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrSpecificAccessDenied), "unexpected error: %v", err)
 }

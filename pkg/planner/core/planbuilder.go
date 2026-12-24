@@ -368,15 +368,10 @@ type PlanBuilder struct {
 	// disableSubQueryPreprocessing indicates whether to pre-process uncorrelated sub-queries in rewriting stage.
 	disableSubQueryPreprocessing bool
 
-	// pendingSubqueryPrivDepth and pendingSubqueryPrivMark track the current
-	// privilege-check scope: the outermost enclosing subquery or an expanded
-	// view body with pre-evaluation enabled. Nested pre-evaluation must check
-	// privileges from pendingSubqueryPrivMark so entries collected by the
-	// enclosing subquery or view body (for example its FROM tables) are verified
-	// before the inner subquery runs. Depth defaults to zero, so builders not
-	// created through NewPlanBuilder stay valid without initialization.
-	pendingSubqueryPrivDepth int
-	pendingSubqueryPrivMark  int
+	// rootStmt is the outermost statement accepted by Build. It lets
+	// checkSubQueryPrivilege apply the same statement-specific visitInfo
+	// transformation as the statement-level CheckPrivilege.
+	rootStmt ast.Node
 
 	// noDecorrelate indicates whether decorrelation should be disabled for correlated aggregates in subqueries
 	noDecorrelate bool
@@ -493,34 +488,27 @@ func (b *PlanBuilder) GetVisitInfo() []visitInfo {
 	return b.visitInfo
 }
 
-// checkSubQueryPrivilege checks the privileges collected since mark before a
+// checkSubQueryPrivilege checks the privileges collected so far before a
 // non-correlated subquery is pre-evaluated during plan building. The
 // statement-level CheckPrivilege runs only after the whole plan is built, so
-// without this check a statement that is finally denied could still observe
-// the subquery result through error messages, warnings or timing.
-// Only the delta since mark is checked: earlier entries belong to the outer
-// statement and may still be transformed by VisitInfo4PrivCheck (for example
-// CREATE TEMPORARY TABLE), so checking them here in raw form could wrongly
-// deny a valid statement.
-func (b *PlanBuilder) checkSubQueryPrivilege(ctx context.Context, mark int) error {
+// this check narrows the window where a statement that is finally denied could
+// still observe the subquery result through error messages, warnings or timing.
+//
+// It is not a complete replacement for the statement-level check: it only
+// covers visitInfo entries collected before this point. Privileges discovered
+// later (for example outer clauses built after a FROM-list view expansion) are
+// still unchecked when the subquery runs, so a residual timing/error oracle can
+// remain. Closing that gap requires moving pre-evaluation after the
+// statement-level check.
+// All accumulated entries are checked through VisitInfo4PrivCheck so outer
+// FROM/DML target privileges are verified too and local temporary table
+// exemptions stay identical to the statement-level check.
+func (b *PlanBuilder) checkSubQueryPrivilege(ctx context.Context) error {
 	pm := privilege.GetPrivilegeManager(b.ctx)
 	if pm == nil {
 		return nil
 	}
-	if b.pendingSubqueryPrivDepth > 0 && b.pendingSubqueryPrivMark < mark {
-		// A nested pre-evaluation must also cover the privileges collected while
-		// building the enclosing subquery or view body (e.g. its FROM tables),
-		// which may have been appended before the nested handler took its own mark.
-		mark = b.pendingSubqueryPrivMark
-	}
-	vs := make([]visitInfo, 0, len(b.visitInfo)-mark)
-	for _, v := range b.visitInfo[mark:] {
-		// Match the statement-level check: local temporary tables need no
-		// privilege check outside CREATE.
-		if needCheckTmpTablePriv(ctx, b.is, v) {
-			vs = append(vs, v)
-		}
-	}
+	vs := VisitInfo4PrivCheck(ctx, b.is, b.rootStmt, b.visitInfo)
 	return CheckPrivilege(b.ctx.GetSessionVars().ActiveRoles, pm, vs)
 }
 
@@ -647,6 +635,7 @@ func (b *PlanBuilder) Init(sctx base.PlanContext, is infoschema.InfoSchema, proc
 
 	b.ctx = sctx
 	b.is = is
+	b.rootStmt = nil
 	b.maskingPolicyTables = nil
 	b.tableModeCheckTables = nil
 	b.hintProcessor = processor
@@ -704,6 +693,9 @@ func (b *PlanBuilder) HandleUnusedViewHints() {
 
 // Build builds the ast node to a Plan.
 func (b *PlanBuilder) Build(ctx context.Context, node *resolve.NodeW) (p base.Plan, err error) {
+	if b.buildDepth == 0 {
+		b.rootStmt = node.Node
+	}
 	// Every masking projection of the statement is built when the outermost
 	// call returns: an outer query block substitutes into the expressions of
 	// its derived tables. Their sources must not stay in the plan after that.
@@ -968,14 +960,13 @@ func (b *PlanBuilder) buildSet(ctx context.Context, v *ast.SetStmt) (base.Plan, 
 			mockTablePlan := logicalop.LogicalTableDual{RowCount: 1}.Init(b.ctx, b.getSelectOffset())
 			var err error
 			var possiblePlan base.LogicalPlan
-			privMark := len(b.visitInfo)
 			assign.Expr, possiblePlan, err = b.rewrite(ctx, vars.Value, mockTablePlan, nil, true)
 			if err != nil {
 				return nil, err
 			}
 			// It's possible that the subquery of the SET_VAR is a complex one so we need to get the result by evaluating the plan.
 			if _, ok := possiblePlan.(*logicalop.LogicalTableDual); !ok {
-				if err := b.checkSubQueryPrivilege(ctx, privMark); err != nil {
+				if err := b.checkSubQueryPrivilege(ctx); err != nil {
 					return nil, err
 				}
 				physicalPlan, _, err := DoOptimize(ctx, b.ctx, b.optFlag, possiblePlan)

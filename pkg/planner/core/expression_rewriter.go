@@ -272,10 +272,29 @@ func (b *PlanBuilder) rewriteWithPreprocess(
 // rewriterSchemaAndNames returns the schema and names an expression rewriter
 // over p resolves column references against.
 func rewriterSchemaAndNames(p base.LogicalPlan) (*expression.Schema, types.NameSlice) {
-	if join, ok := p.(*logicalop.LogicalJoin); ok && join.FullSchema != nil {
-		return join.FullSchema, join.FullNames
+	switch x := p.(type) {
+	case *logicalop.LogicalJoin:
+		if x.FullSchema != nil {
+			return x.FullSchema, x.FullNames
+		}
+	case *logicalop.LogicalApply:
+		if x.FullSchema != nil {
+			return x.FullSchema, x.FullNames
+		}
 	}
 	return p.Schema(), p.OutputNames()
+}
+
+// onClauseJoinPlan returns the join whose ON condition is being rewritten when p
+// is a join or a LATERAL apply. Both reject ON rewrites that change the plan.
+func onClauseJoinPlan(p base.LogicalPlan) *logicalop.LogicalJoin {
+	switch x := p.(type) {
+	case *logicalop.LogicalJoin:
+		return x
+	case *logicalop.LogicalApply:
+		return &x.LogicalJoin
+	}
+	return nil
 }
 
 // rewriterNames returns the names an expression rewriter over p resolves column
@@ -683,16 +702,6 @@ func (er *expressionRewriter) constructBinaryOpFunction(l expression.Expression,
 func (er *expressionRewriter) buildSubquery(ctx context.Context, planCtx *exprRewriterPlanCtx, subq *ast.SubqueryExpr, subqueryCtx subQueryCtx) (np base.LogicalPlan, hintFlags uint64, err error) {
 	intest.AssertNotNil(planCtx)
 	b := planCtx.builder
-	// Record the privilege mark of the outermost pending scope (subquery or
-	// expanded view body) so nested pre-evaluations also verify privileges
-	// collected by enclosing scopes (for example their FROM tables) before running.
-	if b.pendingSubqueryPrivDepth == 0 {
-		b.pendingSubqueryPrivMark = len(b.visitInfo)
-	}
-	b.pendingSubqueryPrivDepth++
-	defer func() {
-		b.pendingSubqueryPrivDepth--
-	}()
 	b.maskingOuterPlans = append(b.maskingOuterPlans, planCtx.plan)
 	defer func() { b.maskingOuterPlans = b.maskingOuterPlans[:len(b.maskingOuterPlans)-1] }()
 	// The inner query block is not a value context of the outer statement.
@@ -1456,7 +1465,6 @@ func (er *expressionRewriter) handleExistSubquery(ctx context.Context, planCtx *
 		er.err = errors.Errorf("Unknown exists type %T", v.Sel)
 		return true
 	}
-	privMark := len(b.visitInfo)
 	np, hintFlags, err := er.buildSubquery(ctx, planCtx, subq, handlingExistsSubquery)
 	if err != nil {
 		er.err = err
@@ -1508,7 +1516,7 @@ func (er *expressionRewriter) handleExistSubquery(ctx context.Context, planCtx *
 		// changed plan. Attach it to the join's right child instead, so the ON
 		// condition can reference the resulting boolean column as an expression.
 		if planCtx.curClause == onClause && b.disableSubQueryPreprocessing && !hasCorrelatedCols && !hasCTE {
-			if joinPlan, ok := planCtx.plan.(*logicalop.LogicalJoin); ok {
+			if joinPlan := onClauseJoinPlan(planCtx.plan); joinPlan != nil {
 				boolCol, err := b.attachExistsSubqueryToJoinRight(joinPlan, np, v.Not, semiJoinRewrite, noDecorrelate)
 				if err != nil {
 					er.err = err
@@ -1528,7 +1536,7 @@ func (er *expressionRewriter) handleExistSubquery(ctx context.Context, planCtx *
 		}
 		er.ctxStackAppend(planCtx.plan.Schema().Columns[planCtx.plan.Schema().Len()-1], planCtx.plan.OutputNames()[planCtx.plan.Schema().Len()-1])
 	} else {
-		if err := b.checkSubQueryPrivilege(ctx, privMark); err != nil {
+		if err := b.checkSubQueryPrivilege(ctx); err != nil {
 			er.err = err
 			return true
 		}
@@ -2187,7 +2195,6 @@ func (er *expressionRewriter) handleScalarSubquery(ctx context.Context, planCtx 
 	ci := planCtx.builder.prepareCTECheckForSubQuery()
 	defer resetCTECheckForSubQuery(ci)
 	savedClause := planCtx.builder.curClause
-	privMark := len(planCtx.builder.visitInfo)
 	np, hintFlags, err := er.buildSubquery(ctx, planCtx, v, handlingScalarSubquery)
 	planCtx.builder.curClause = savedClause
 	if err != nil {
@@ -2237,7 +2244,7 @@ func (er *expressionRewriter) handleScalarSubquery(ctx context.Context, planCtx 
 		// See handleExistSubquery: attach an uncorrelated scalar subquery in a JOIN
 		// ON condition to the join's right child when preprocessing is disabled.
 		if planCtx.curClause == onClause && planCtx.builder.disableSubQueryPreprocessing && !hasCorrelatedCols && !hasCTE {
-			if joinPlan, ok := planCtx.plan.(*logicalop.LogicalJoin); ok {
+			if joinPlan := onClauseJoinPlan(planCtx.plan); joinPlan != nil {
 				newCols := planCtx.builder.attachScalarSubqueryToJoinRight(joinPlan, np, noDecorrelate)
 				// See handleExistSubquery: refresh the cached schema and names pair
 				// after the attachment modifies the join's FullSchema.
@@ -2276,7 +2283,7 @@ func (er *expressionRewriter) handleScalarSubquery(ctx context.Context, planCtx 
 		}
 		return true
 	}
-	if err := planCtx.builder.checkSubQueryPrivilege(ctx, privMark); err != nil {
+	if err := planCtx.builder.checkSubQueryPrivilege(ctx); err != nil {
 		er.err = err
 		return true
 	}

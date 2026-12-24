@@ -5908,35 +5908,19 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName ast.CI
 			return nil, err
 		}
 	}
-	if b.pendingSubqueryPrivDepth > 0 && !b.disableSubQueryPreprocessing {
-		// The pending mark indexes the enclosing visit slice. Verify its delta
-		// before swapping in the view-body slice so a nested pre-evaluation in
-		// the view body cannot run before enclosing FROM privileges are checked.
-		// Subquery pre-evaluation is disabled while expanding DEFINER view bodies
-		// (and PlanBuilderOptNoExecution), so no such check is needed there and
-		// the inner view references are verified against the definer later.
-		if err := b.checkSubQueryPrivilege(ctx, len(b.visitInfo)); err != nil {
+	if !b.disableSubQueryPreprocessing {
+		// Verify the enclosing statement's privileges before swapping in the
+		// view-body visit slice, so a nested pre-evaluation in an INVOKER view
+		// body cannot run before outer FROM/DML target or the view's own SELECT
+		// privileges are checked. Subquery pre-evaluation is disabled while
+		// expanding DEFINER view bodies (and PlanBuilderOptNoExecution), so the
+		// inner view references are verified against the definer later.
+		if err := b.checkSubQueryPrivilege(ctx); err != nil {
 			return nil, err
 		}
 	}
 	originalVisitInfo := b.visitInfo
 	b.visitInfo = make([]visitInfo, 0)
-	if !b.disableSubQueryPreprocessing {
-		// Enter a privilege scope for the view body: nested pre-evaluation must
-		// verify the view body's own visits. Push this scope for every view body
-		// where subquery pre-evaluation is enabled, because a view can be expanded
-		// outside any enclosing subquery (for example, a top-level INVOKER view or
-		// during correlated-aggregate resolution), and restore the enclosing scope
-		// when expansion finishes.
-		oldPendingDepth := b.pendingSubqueryPrivDepth
-		oldPendingMark := b.pendingSubqueryPrivMark
-		b.pendingSubqueryPrivDepth = oldPendingDepth + 1
-		b.pendingSubqueryPrivMark = 0
-		defer func() {
-			b.pendingSubqueryPrivDepth = oldPendingDepth
-			b.pendingSubqueryPrivMark = oldPendingMark
-		}()
-	}
 
 	// For the case that views appear in CTE queries,
 	// we need to save the CTEs after the views are established.
@@ -6035,6 +6019,9 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName ast.CI
 			// A subquery denied by the pre-evaluation privilege check reports the
 			// same access-denied error the statement-level check would raise.
 			terror.ErrorNotEqual(err, plannererrors.ErrTableaccessDenied) &&
+			terror.ErrorNotEqual(err, plannererrors.ErrSpecificAccessDenied) &&
+			terror.ErrorNotEqual(err, plannererrors.ErrPrivilegeCheckFail) &&
+			terror.ErrorNotEqual(err, plannererrors.ErrDBaccessDenied) &&
 			terror.ErrorNotEqual(err, plannererrors.ErrNotSupportedYet) {
 			err = plannererrors.ErrViewInvalid.GenWithStackByArgs(dbName.O, tableInfo.Name.O)
 		}
