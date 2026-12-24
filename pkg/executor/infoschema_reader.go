@@ -509,10 +509,11 @@ func (e *memtableRetriever) setDataForStatistics(ctx context.Context, sctx sessi
 	}
 	for i, table := range tables {
 		schema := schemas[i]
-		if checker != nil && !checker.RequestVerification(sctx.GetSessionVars().ActiveRoles, schema.L, table.Name.L, "", mysql.AllPrivMask) {
+		visible, colAllowed := columnGrantVisibility(checker, sctx.GetSessionVars().ActiveRoles, schema.L, table, mysql.AllPrivMask)
+		if !visible {
 			continue
 		}
-		e.setDataForStatisticsInTable(schema, table, ex)
+		e.setDataForStatisticsInTable(schema, table, ex, colAllowed)
 	}
 	return nil
 }
@@ -521,11 +522,12 @@ func (e *memtableRetriever) setDataForStatisticsInTable(
 	schema ast.CIStr,
 	table *model.TableInfo,
 	ex *plannercore.InfoSchemaStatisticsExtractor,
+	colAllowed func(colName string) bool,
 ) {
 	var rows [][]types.Datum
 	if table.PKIsHandle && ex.HasPrimaryKey() {
 		for _, col := range table.Columns {
-			if mysql.HasPriKeyFlag(col.GetFlag()) {
+			if mysql.HasPriKeyFlag(col.GetFlag()) && (colAllowed == nil || colAllowed(col.Name.L)) {
 				record := types.MakeDatums(
 					infoschema.CatalogVal, // TABLE_CATALOG
 					schema.O,              // TABLE_SCHEMA
@@ -564,6 +566,9 @@ func (e *memtableRetriever) setDataForStatisticsInTable(
 			nonUnique = "0"
 		}
 		for i, key := range index.Columns {
+			if colAllowed != nil && !colAllowed(key.Name.L) {
+				continue
+			}
 			col := nameToCol[key.Name.L]
 			nullable := "YES"
 			if mysql.HasNotNullFlag(col.GetFlag()) {
@@ -742,7 +747,7 @@ func (e *memtableRetriever) setDataFromOneTable(
 
 	createOptions := ""
 
-	if checker != nil && !checker.RequestVerification(sctx.GetSessionVars().ActiveRoles, schema.L, table.Name.L, "", mysql.AllPrivMask) {
+	if visible, _ := columnGrantVisibility(checker, sctx.GetSessionVars().ActiveRoles, schema.L, table, mysql.AllPrivMask); !visible {
 		return rows, nil
 	}
 	pkType := "NONCLUSTERED"
@@ -917,7 +922,7 @@ func (e *memtableRetriever) setDataFromTables(ctx context.Context, sctx sessionc
 				if !ex.HasTableSchema(t.DBName.L) {
 					return true
 				}
-				if checker != nil && !checker.RequestVerification(sctx.GetSessionVars().ActiveRoles, t.DBName.L, t.TableName.L, "", mysql.AllPrivMask) {
+				if !tableVisibleByName(ctx, e.is, checker, sctx.GetSessionVars().ActiveRoles, t.DBName.L, t.TableName.L, mysql.AllPrivMask) {
 					return true
 				}
 
@@ -1154,19 +1159,37 @@ func (e *hugeMemTableRetriever) setDataForColumnsWithOneTable(
 ) bool {
 	hasPrivs := false
 	var priv mysql.PrivilegeType
+	// colPrivs is only set when the user has no privilege on the whole table, and holds the privileges
+	// granted on each column.
+	var colPrivs map[string]mysql.PrivilegeType
 	if checker != nil {
+		activeRoles := sctx.GetSessionVars().ActiveRoles
 		for _, p := range mysql.AllColumnPrivs {
-			if checker.RequestVerification(sctx.GetSessionVars().ActiveRoles, schema.L, table.Name.L, "", p) {
+			if checker.RequestVerification(activeRoles, schema.L, table.Name.L, "", p) {
 				hasPrivs = true
 				priv |= p
 			}
 		}
 		if !hasPrivs {
-			return false
+			colPrivs = make(map[string]mysql.PrivilegeType)
+			for _, col := range table.Columns {
+				var colPriv mysql.PrivilegeType
+				for _, p := range mysql.AllColumnPrivs {
+					if checker.RequestVerification(activeRoles, schema.L, table.Name.L, col.Name.L, p) {
+						colPriv |= p
+					}
+				}
+				if colPriv != 0 {
+					colPrivs[col.Name.L] = colPriv
+				}
+			}
+			if len(colPrivs) == 0 {
+				return false
+			}
 		}
 	}
 
-	e.dataForColumnsInTable(ctx, sctx, schema, table, priv)
+	e.dataForColumnsInTable(ctx, sctx, schema, table, priv, colPrivs)
 	return len(e.rows) >= e.batch
 }
 
@@ -1202,6 +1225,7 @@ func (e *hugeMemTableRetriever) dataForColumnsInTable(
 	schema ast.CIStr,
 	tbl *model.TableInfo,
 	priv mysql.PrivilegeType,
+	colPrivs map[string]mysql.PrivilegeType,
 ) {
 	if tbl.IsView() {
 		e.viewMu.Lock()
@@ -1232,6 +1256,13 @@ func (e *hugeMemTableRetriever) dataForColumnsInTable(
 		// Skip non-public columns
 		if col.State != model.StatePublic {
 			continue
+		}
+		colPriv := priv
+		if colPrivs != nil {
+			var ok bool
+			if colPriv, ok = colPrivs[col.Name.L]; !ok {
+				continue
+			}
 		}
 
 		ft := &(col.FieldType)
@@ -1344,7 +1375,7 @@ func (e *hugeMemTableRetriever) dataForColumnsInTable(
 			columnType,           // COLUMN_TYPE
 			columnDesc.Key,       // COLUMN_KEY
 			columnDesc.Extra,     // EXTRA
-			strings.ToLower(privileges.PrivToString(priv, mysql.AllColumnPrivs, mysql.Priv2Str)), // PRIVILEGES
+			strings.ToLower(privileges.PrivToString(colPriv, mysql.AllColumnPrivs, mysql.Priv2Str)), // PRIVILEGES
 			columnDesc.Comment,      // COLUMN_COMMENT
 			col.GeneratedExprString, // GENERATION_EXPRESSION
 			srsID,                   // SRS_ID
@@ -1575,7 +1606,8 @@ func (e *memtableRetriever) setDataFromIndex(
 	rows [][]types.Datum,
 ) ([][]types.Datum, error) {
 	checker := privilege.GetPrivilegeManager(sctx)
-	if checker != nil && !checker.RequestVerification(sctx.GetSessionVars().ActiveRoles, schema.L, tb.Name.L, "", mysql.AllPrivMask) {
+	visible, colAllowed := columnGrantVisibility(checker, sctx.GetSessionVars().ActiveRoles, schema.L, tb, mysql.AllPrivMask)
+	if !visible {
 		return rows, nil
 	}
 
@@ -1587,24 +1619,26 @@ func (e *memtableRetriever) setDataFromIndex(
 				break
 			}
 		}
-		record := types.MakeDatums(
-			schema.O,     // TABLE_SCHEMA
-			tb.Name.O,    // TABLE_NAME
-			0,            // NON_UNIQUE
-			"PRIMARY",    // KEY_NAME
-			1,            // SEQ_IN_INDEX
-			pkCol.Name.O, // COLUMN_NAME
-			nil,          // SUB_PART
-			"",           // INDEX_COMMENT
-			nil,          // Expression
-			0,            // INDEX_ID
-			"YES",        // IS_VISIBLE
-			"YES",        // CLUSTERED
-			0,            // IS_GLOBAL
-			nil,          // PREDICATE
-		)
-		rows = append(rows, record)
-		e.recordMemoryConsume(record)
+		if colAllowed == nil || colAllowed(pkCol.Name.L) {
+			record := types.MakeDatums(
+				schema.O,     // TABLE_SCHEMA
+				tb.Name.O,    // TABLE_NAME
+				0,            // NON_UNIQUE
+				"PRIMARY",    // KEY_NAME
+				1,            // SEQ_IN_INDEX
+				pkCol.Name.O, // COLUMN_NAME
+				nil,          // SUB_PART
+				"",           // INDEX_COMMENT
+				nil,          // Expression
+				0,            // INDEX_ID
+				"YES",        // IS_VISIBLE
+				"YES",        // CLUSTERED
+				0,            // IS_GLOBAL
+				nil,          // PREDICATE
+			)
+			rows = append(rows, record)
+			e.recordMemoryConsume(record)
+		}
 	}
 	for _, idxInfo := range tb.Indices {
 		if idxInfo.State != model.StatePublic {
@@ -1615,6 +1649,9 @@ func (e *memtableRetriever) setDataFromIndex(
 			isClustered = "YES"
 		}
 		for i, col := range idxInfo.Columns {
+			if colAllowed != nil && !colAllowed(col.Name.L) {
+				continue
+			}
 			nonUniq := 1
 			if idxInfo.Unique {
 				nonUniq = 0
@@ -1637,7 +1674,8 @@ func (e *memtableRetriever) setDataFromIndex(
 			}
 
 			var predicate any
-			if idxInfo.ConditionExprString != "" {
+			// The predicate may name columns the user holds no privilege on.
+			if idxInfo.ConditionExprString != "" && colAllowed == nil {
 				predicate = idxInfo.ConditionExprString
 			}
 

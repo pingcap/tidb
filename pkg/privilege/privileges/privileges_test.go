@@ -2738,3 +2738,60 @@ func TestInsertValuesSubqueryChecksSelectPrivilege(t *testing.T) {
 	tk.MustExec(`INSERT INTO insert_subq_atk.exfil VALUES (2, (SELECT secret FROM insert_subq_secret.victim WHERE id = 1))`)
 	rootTk.MustQuery(`SELECT v FROM insert_subq_atk.exfil WHERE id = 2`).Check(testkit.Rows("topsecret"))
 }
+
+func TestTableVisibleWithColumnGrant(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec("create database col_vis_db")
+	// The predicate of the partial index idx_p names column b.
+	rootTk.MustExec("create table col_vis_db.t(a int, b int, index idx_a(a), index idx_b(b), index idx_p(a) where b = 1)")
+	rootTk.MustExec("create user 'col_vis_col'@'%'")
+	rootTk.MustExec("create user 'col_vis_tbl'@'%'")
+	rootTk.MustExec("create user 'col_vis_none'@'%'")
+	rootTk.MustExec("grant select(a) on col_vis_db.t to 'col_vis_col'@'%'")
+	rootTk.MustExec("grant select on col_vis_db.t to 'col_vis_tbl'@'%'")
+
+	cases := []struct {
+		user       string
+		tables     [][]any
+		statistics [][]any
+		columns    [][]any
+	}{
+		{"col_vis_none", testkit.Rows(), testkit.Rows(), testkit.Rows()},
+		// Only the columns the user holds a privilege on, and the indexes on them, are visible.
+		{"col_vis_col", testkit.Rows("t"), testkit.Rows("idx_a a", "idx_p a"), testkit.Rows("a select")},
+		{"col_vis_tbl", testkit.Rows("t"), testkit.Rows("idx_a a", "idx_b b", "idx_p a"), testkit.Rows("a select", "b select")},
+	}
+	for _, c := range cases {
+		tk := testkit.NewTestKit(t, store)
+		require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: c.user, Hostname: "%"}, nil, nil, nil))
+
+		// A user without any privilege in the database cannot even ask for its tables.
+		if len(c.tables) > 0 {
+			tk.MustQuery("show tables from col_vis_db").Check(c.tables)
+			require.Len(t, tk.MustQuery("show full tables from col_vis_db").Rows(), len(c.tables), c.user)
+			require.Len(t, tk.MustQuery("show table status from col_vis_db").Rows(), len(c.tables), c.user)
+		}
+		tk.MustQuery("select table_name from information_schema.tables where table_schema = 'col_vis_db'").Check(c.tables)
+		tk.MustQuery("select index_name, column_name from information_schema.statistics " +
+			"where table_schema = 'col_vis_db' order by index_name").Check(c.statistics)
+		tk.MustQuery("select key_name, column_name from information_schema.tidb_indexes " +
+			"where table_schema = 'col_vis_db' order by key_name").Check(c.statistics)
+		// A user who cannot see column b must not learn about it from the predicate.
+		if c.user == "col_vis_col" {
+			tk.MustQuery("select predicate from information_schema.tidb_indexes " +
+				"where table_schema = 'col_vis_db' and key_name = 'idx_p'").Check(testkit.Rows("<nil>"))
+		}
+		tk.MustQuery("select column_name, privileges from information_schema.columns " +
+			"where table_schema = 'col_vis_db' order by column_name").Check(c.columns)
+	}
+
+	// A global temporary table has its own grants: it does not shadow a persistent table.
+	rootTk.MustExec("create database col_vis_gtmp")
+	rootTk.MustExec("create global temporary table col_vis_gtmp.g(a int) on commit delete rows")
+	rootTk.MustExec("grant select(a) on col_vis_gtmp.g to 'col_vis_col'@'%'")
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "col_vis_col", Hostname: "%"}, nil, nil, nil))
+	tk.MustQuery("show tables from col_vis_gtmp").Check(testkit.Rows("g"))
+	require.Len(t, tk.MustQuery("show table status from col_vis_gtmp").Rows(), 1)
+}
