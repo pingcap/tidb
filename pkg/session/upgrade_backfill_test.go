@@ -554,8 +554,12 @@ func TestUpgradeToVer283BackfillsAnalyzeDefaultOptions(t *testing.T) {
 }
 
 func TestCloudStorageAllowedEndpointsClusterDefaults(t *testing.T) {
+	missingValue := ""
+	if kerneltype.IsClassic() {
+		missingValue = "*"
+	}
 	for _, tc := range []struct{ name, setup, want string }{
-		{"missing", "delete from mysql.global_variables where variable_name='tidb_cloud_storage_allowed_endpoints'", "*"},
+		{"missing", "delete from mysql.global_variables where variable_name='tidb_cloud_storage_allowed_endpoints'", missingValue},
 		{"empty", "set global tidb_cloud_storage_allowed_endpoints = ''", ""},
 		{"configured", "set global tidb_cloud_storage_allowed_endpoints = '*.example.com'", "*.example.com"},
 	} {
@@ -563,17 +567,21 @@ func TestCloudStorageAllowedEndpointsClusterDefaults(t *testing.T) {
 			store, dom := CreateStoreAndBootstrap(t)
 			defer func() { require.NoError(t, store.Close()) }()
 			se := CreateSessionAndSetID(t, store)
-			assertValue := func(expected string) {
+			assertValue := func(expected string, expectRow bool) {
 				t.Helper()
 				res := MustExecToRecodeSet(t, se, "select variable_value, @@global.tidb_cloud_storage_allowed_endpoints from mysql.global_variables where variable_name='tidb_cloud_storage_allowed_endpoints'")
 				defer func() { require.NoError(t, res.Close()) }()
 				chk := res.NewChunk(nil)
 				require.NoError(t, res.Next(context.Background(), chk))
+				if !expectRow {
+					require.Equal(t, 0, chk.NumRows())
+					return
+				}
 				require.Equal(t, 1, chk.NumRows())
 				require.Equal(t, expected, chk.GetRow(0).GetString(0))
 				require.Equal(t, expected, chk.GetRow(0).GetString(1))
 			}
-			assertValue("")
+			assertValue("", true)
 			MustExec(t, se, tc.setup)
 			RevertVersionAndVariables(t, se, version323)
 			txn, err := store.Begin()
@@ -589,7 +597,16 @@ func TestCloudStorageAllowedEndpointsClusterDefaults(t *testing.T) {
 			defer dom.Close()
 			se = CreateSessionAndSetID(t, store)
 			defer se.Close()
-			assertValue(tc.want)
+			expectRow := kerneltype.IsClassic() || tc.name != "missing"
+			assertValue(tc.want, expectRow)
+			if !expectRow {
+				res := MustExecToRecodeSet(t, se, "select @@global.tidb_cloud_storage_allowed_endpoints")
+				defer func() { require.NoError(t, res.Close()) }()
+				chk := res.NewChunk(nil)
+				require.NoError(t, res.Next(context.Background(), chk))
+				require.Equal(t, 1, chk.NumRows())
+				require.Empty(t, chk.GetRow(0).GetString(0))
+			}
 		})
 	}
 }

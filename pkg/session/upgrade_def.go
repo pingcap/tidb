@@ -2434,7 +2434,9 @@ func upgradeToVer323(s sessionapi.Session, _ int64) {
 }
 
 func upgradeToVer324(s sessionapi.Session, _ int64) {
-	// Existing IMPORT INTO and LOAD DATA jobs may use private storage endpoints.
-	// Fresh clusters use only the built-in list until an administrator extends it.
-	initGlobalVariableIfNotExists(s, vardef.TiDBCloudStorageAllowedEndpoints, "*")
+	if kerneltype.IsClassic() {
+		// Existing IMPORT INTO and LOAD DATA jobs may use private storage endpoints.
+		// Fresh clusters use only the built-in list until an administrator extends it.
+		initGlobalVariableIfNotExists(s, vardef.TiDBCloudStorageAllowedEndpoints, "*")
+	}
 }
