@@ -2877,13 +2877,14 @@ func (a *ExecStmt) supportsWriteRunaway(ctx context.Context) bool {
 		}
 	}
 	batch := vardef.EnableBatchDML.Load() && vars.DMLBatchSize > 0
-	switch a.Plan.(type) {
+	switch plan := a.Plan.(type) {
 	case *physicalop.Insert:
 		return !(batch && vars.BatchInsert)
 	case *physicalop.Update:
 		return true
 	case *physicalop.Delete:
-		return !(batch && vars.BatchDelete)
+		// Only DeleteExec's single-table path commits in batches.
+		return plan.IsMultiTable || !(batch && vars.BatchDelete)
 	}
 	return false
 }
