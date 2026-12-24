@@ -2333,6 +2333,42 @@ func TestVirtualExprPushDown(t *testing.T) {
 	require.NotEmpty(t, plan)
 	tk.MustQuery("select g from t_force_idx force index (idx_exp_i) where (i + 1) >= 1 order by g limit 1;").Check(testkit.Rows("2"))
 
+	tk.MustExec("drop table if exists t_bug")
+	tk.MustExec(`create table t_bug (
+		id bigint primary key auto_increment,
+		s varchar(20),
+		g varchar(20) generated always as (lower(s)) virtual,
+		key(g),
+		key idx_exp_lower ((lower(s)))
+	)`)
+	tk.MustExec("insert into t_bug(s) values ('B'),('a')")
+	// Both indexes can supply the order after matching equivalent generated columns.
+	rows = [][]any{
+		{"Projection", "root", "test.t_bug.id, test.t_bug.s, test.t_bug.g"},
+		{"└─IndexLookUp", "root", "limit embedded(offset:0, count:1)"},
+		{"  ├─Limit(Build)", "cop[tikv]", "offset:0, count:1"},
+		{"  │ └─IndexRangeScan", "cop[tikv]", "range:[\"a\",+inf], keep order:true, stats:pseudo"},
+		{"  └─TableRowIDScan(Probe)", "cop[tikv]", "keep order:false, stats:pseudo"},
+	}
+	for _, index := range []string{"idx_exp_lower", "g"} {
+		sql := "select /* issue:67981 */ * from t_bug force index (" + index + ") where lower(s) >= 'a' order by g limit 1"
+		tk.MustQuery("explain format='brief' "+sql).CheckAt([]int{0, 2, 4}, rows)
+		tk.MustQuery(sql).Check(testkit.Rows("2 a a"))
+	}
+
+	// Mixed directions prevent an ordered index scan. TopN on the virtual
+	// column must stay at the root because TiDB evaluates g after the lookup.
+	rows = [][]any{
+		{"Projection", "root", "test.t_bug.id, test.t_bug.s, test.t_bug.g"},
+		{"└─TopN", "root", "test.t_bug.g, test.t_bug.id:desc, offset:0, count:1"},
+		{"  └─IndexLookUp", "root", ""},
+		{"    ├─IndexRangeScan(Build)", "cop[tikv]", "range:[\"a\",+inf], keep order:false, stats:pseudo"},
+		{"    └─TableRowIDScan(Probe)", "cop[tikv]", "keep order:false, stats:pseudo"},
+	}
+	unordered := "select /* issue:67981 */ * from t_bug force index (idx_exp_lower) where lower(s) >= 'a' order by g, id desc limit 1"
+	tk.MustQuery("explain format='brief' "+unordered).CheckAt([]int{0, 2, 4}, rows)
+	tk.MustQuery(unordered).Check(testkit.Rows("2 a a"))
+
 	tk.MustExec("set @@tidb_allow_mpp=1; set @@tidb_enforce_mpp=1")
 	tk.MustExec("set @@tidb_isolation_read_engines = 'tiflash'")
 	is := dom.InfoSchema()
