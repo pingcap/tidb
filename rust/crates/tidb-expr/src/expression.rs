@@ -537,29 +537,29 @@ fn try_fold_nullified_function(
             if take_true { when_true } else { when_false },
         );
     }
-    if name == "truncate"
-        && result_type.eval_type() == tidb_datatype::EvalType::Int
-        && function
-            .args
-            .get(1)
-            .and_then(Expression::static_type)
-            .is_some_and(tidb_datatype::FieldType::is_unsigned)
-    {
-        // Both Go integer TRUNCATE signatures inspect an unsigned scale's
-        // FieldType before evaluating its value. Even a nullable unsigned
-        // scale therefore returns X unchanged instead of propagating NULL.
-        return try_fold_nullified_constant(ctx, inner_column_ids, function.args.first()?);
-    }
-
-    let arguments = function
+    // One NULL argument decides a NULL-preserving function, whatever the
+    // arguments that do not fold are.
+    let arguments: Vec<Option<Constant>> = function
         .args
         .iter()
         .map(|argument| try_fold_nullified_constant(ctx, inner_column_ids, argument))
-        .collect::<Option<Vec<_>>>()?;
+        .collect();
     if NULL_REJECT_NULL_PRESERVING_FUNCTIONS.contains(&name)
-        && arguments.iter().any(|argument| argument.value.is_null())
+        && arguments.iter().flatten().any(|argument| argument.value.is_null())
     {
         return Some(Constant::new(Datum::Null, result_type));
+    }
+    let mut arguments = arguments.into_iter().collect::<Option<Vec<_>>>()?;
+    let is_unsigned = |argument: &Constant| {
+        argument
+            .ret_type
+            .as_ref()
+            .is_some_and(|field_type| field_type.eval_type() == tidb_datatype::EvalType::Int && field_type.is_unsigned())
+    };
+    if name == "truncate" && arguments.iter().all(is_unsigned) {
+        // Go `builtinTruncateUintSig.evalInt`, which folds a constant, returns
+        // X for an unsigned scale before it looks at the scale's NULL.
+        return Some(arguments.swap_remove(0));
     }
     // Go `foldNullifiedFunction`: only what `FoldConstant` folds, so
     // `rand()` and its like prove nothing.

@@ -2146,8 +2146,10 @@ impl Session {
         };
         // The cache entry's requests, Go's `PlanCacheStmt.VisitInfos`, which
         // `checkPreparedPriv` reads on every use.
-        self.execute_cached_prepared_dml(&execution, sql, &requests)
-            .map(|output| Some(PendingExecution::Complete(output)))
+        let output = self.execute_cached_prepared_dml(&execution, sql, &requests)?;
+        // Go `adjustCachedPlan`: `len(bindSQL) > 0`.
+        self.vars.found_in_binding |= self.vars.found_in_plan_cache && binding_sql.is_some();
+        Ok(Some(PendingExecution::Complete(output)))
     }
 
     /// Go `ResetContextOfStmt`'s DML arm (`ResetUpdateStmtCtx`,
@@ -2595,7 +2597,7 @@ impl Session {
 
     /// The current database one statement runs under, shared with the
     /// session (empty while none is selected).
-    fn statement_db(&self) -> std::sync::Arc<str> {
+    pub(crate) fn statement_db(&self) -> std::sync::Arc<str> {
         tidb_executor::stmt_ctx_build::StmtCtxSession::current_db_shared(self).unwrap_or_default()
     }
 
@@ -2780,10 +2782,15 @@ impl Session {
         // performed this match in order to construct its binding-aware cache
         // key, so only an ordinary statement matches here.
         let binding_sql = if prepared.is_none() && matches!(stmt, Stmt::Query(_) | Stmt::Dml(_)) {
-            if let Some((bound, bind_sql)) = self.bind_statement_hints_with_sql(&stmt) {
-                self.apply_set_var_hints(&bound)?;
-                stmt = bound;
-                Some(bind_sql)
+            if let Some(binding) = self.bind_statement_hints_with_sql(&stmt) {
+                if let Some(warning) = binding.replaced_hints_warning() {
+                    self.append_warning(crate::WarningLevel::Warning, 1105, warning);
+                }
+                if let Some(bound) = binding.statement {
+                    self.apply_set_var_hints(&bound)?;
+                    stmt = bound;
+                }
+                Some(binding.bind_sql)
             } else {
                 None
             }
@@ -2957,6 +2964,8 @@ impl Session {
                         });
                         if let Some(Some(record_set)) = result.transpose()? {
                             self.vars.found_in_plan_cache = cache_hit;
+                            // Go `adjustCachedPlan`: `len(bindSQL) > 0`.
+                            self.vars.found_in_binding |= cache_hit && binding_sql.is_some();
                             return finish_select(record_set, ctx);
                         }
                     }

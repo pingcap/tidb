@@ -805,6 +805,32 @@
         );
     }
 
+    /// Go `markAtLeastOneFullStatsLoadForEachTable` looks at a table's first
+    /// analyzed column alone: another column's loaded statistics do not spare
+    /// it the load.
+    #[test]
+    fn a_visited_table_loads_its_first_column_whatever_the_others_hold() {
+        let _guard = STATS_LOAD_TEST_LOCK.lock().unwrap();
+        let (catalog, handle, table_id, first) = analyzed_lite_catalog();
+        let second = catalog.kv_table_by_id(table_id).expect("fixture table").columns()[1].read().id;
+        let usage = tidb_stats::table_statistics::ColumnStatsUsage {
+            visited_logical_table_ids: [table_id].into_iter().collect(),
+            ..Default::default()
+        };
+        for (loaded, requested) in [(second, true), (first, false)] {
+            let statistics = evicted_statistics(10, 0, &[first, second], &[]);
+            statistics.hist_coll.update_columns(|column| {
+                if column.histogram.id == loaded {
+                    column.stats_loaded_status = tidb_stats::StatsLoadedStatus::full_load();
+                }
+            });
+            handle.set_table_statistics(table_id, Arc::new(statistics));
+            let demand = catalog.statistics_demand(&handle, &usage);
+            assert_eq!(demand.keys().any(|item| item.id == first), requested, "loaded {loaded}: {demand:?}");
+            assert!(!demand.keys().any(|item| item.id == second), "loaded {loaded}: {demand:?}");
+        }
+    }
+
     #[test]
     fn pruned_indexes_are_not_requested_for_statistics() {
         let _guard = STATS_LOAD_TEST_LOCK.lock().unwrap();

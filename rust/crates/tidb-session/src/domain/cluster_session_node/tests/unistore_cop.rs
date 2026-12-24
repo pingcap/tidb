@@ -108,6 +108,7 @@ mod repair_table;
 mod schema_in_transaction;
 mod schema_read_only;
 mod storage_class_interval;
+mod plan_answers;
 mod select_answers;
 mod server_answers;
 mod stored_rows;

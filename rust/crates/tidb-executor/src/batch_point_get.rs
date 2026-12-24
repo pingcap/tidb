@@ -185,7 +185,8 @@ impl BatchPointGetExec {
             .lookup_unique_index_keys(&*self.store, &keys)
             .map_err(|error| ExecError::unsupported(format!("unique index batch lookup failed: {error:?}")))?;
         // Go: a global index's entries for partitions the running DDL hides
-        // (`IDsInDDLToIgnore`) name no row.
+        // (`IDsInDDLToIgnore`) name no row; repeatable read still locks their
+        // keys, as those of the other entries that name none.
         let ignored_partition_ids = if crate::point_get::index_is_global(&self.table, index_id) {
             crate::point_get::ids_in_ddl_to_ignore(&self.table)
         } else {
@@ -197,7 +198,7 @@ impl BatchPointGetExec {
         for (key, entry) in keys.into_iter().zip(looked_up) {
             let key = key.map(|(key, _)| key);
             match entry {
-                Some((_, Some(partition))) if ignored_partition_ids.contains(&partition) => {}
+                Some((_, Some(partition))) if ignored_partition_ids.contains(&partition) => missing_index_keys.extend(key),
                 Some((handle, partition)) if match_partition_names(self.partition_names.as_deref(), partition) => {
                     found.push((handle, partition));
                     index_keys.push(key);

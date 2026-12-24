@@ -1154,6 +1154,7 @@ impl DataSource {
     pub fn check_partial_indexes(
         &mut self,
         resolver: &dyn ColumnResolver,
+        evaluate: &tidb_ranger::points::ExpressionEvaluator<'_>,
         use_plan_cache: bool,
         opt_prefix_index_single_scan: bool,
     ) {
@@ -1186,6 +1187,7 @@ impl DataSource {
                 continue;
             };
             if !tidb_planner_core_partidx::check_constraints(
+                evaluate,
                 opt_prefix_index_single_scan,
                 &predicates,
                 &self.pushed_down_conds,

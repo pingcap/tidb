@@ -2206,6 +2206,7 @@ mod load_permissiveness_tests {
         // unopenable.
         let (names, types) = int_column();
         let spec = partition_spec_from_metadata(
+            "t",
             PartitionType::LIST,
             "`a`",
             &[],
@@ -2233,6 +2234,7 @@ mod load_permissiveness_tests {
         // `checkPartitionByRange`'s 1493 is CREATE-only for the same reason.
         let (names, types) = int_column();
         partition_spec_from_metadata(
+            "t",
             PartitionType::RANGE,
             "`a`",
             &[],
@@ -2255,6 +2257,7 @@ mod load_permissiveness_tests {
         // length of the reorg.
         let (names, types) = int_column();
         let spec = partition_spec_from_metadata(
+            "t",
             PartitionType::NONE,
             "",
             &[],

@@ -417,7 +417,7 @@ pub fn check_storage_class_less_than_partition_key(engine_attribute: &str, tb_in
             return Ok(Clone::clone(spec));
         }
         let columns = tb_info.columns.iter_deref().collect::<Vec<_>>();
-        let built = tidb_table::table_from_meta::partition_spec_for(&columns, &partition)?;
+        let built = tidb_table::table_from_meta::partition_spec_for(tb_info.name.original(), &columns, &partition)?;
         spec = Some(built.clone());
         Ok(built)
     };
@@ -522,7 +522,7 @@ mod tests {
         if let Some(partition) = info.partition.clone() {
             let partition = partition.read().clone();
             let columns = info.columns.iter_deref().collect::<Vec<_>>();
-            let spec = tidb_table::table_from_meta::partition_spec_for(&columns, &partition).unwrap();
+            let spec = tidb_table::table_from_meta::partition_spec_for("t", &columns, &partition).unwrap();
             let mut definitions = partition.definitions.snapshot();
             crate::storage_class::rebuild_storage_class_for_partitions(
                 &info.engine_attribute,
@@ -545,7 +545,7 @@ mod tests {
         };
         let partition = partition.read().clone();
         let columns = info.columns.iter_deref().collect::<Vec<_>>();
-        let spec = tidb_table::table_from_meta::partition_spec_for(&columns, &partition).unwrap();
+        let spec = tidb_table::table_from_meta::partition_spec_for("t", &columns, &partition).unwrap();
         f(StorageClassPartitionKey { kind: &spec.kind, expr: &partition.expr })
     }
 

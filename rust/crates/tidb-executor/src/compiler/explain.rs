@@ -135,7 +135,22 @@ pub trait ExplainCompile: super::CompilerSession {
         // normalizing), so `EXPLAIN <query>` shows the plan the binding
         // produces -- which is how TiDB's own `bindinfo` suite checks that a
         // binding took effect at all.
-        let bound = self.bind_statement_hints(target);
+        let mut binding = self.bind_explained_statement(target);
+        let mut notes_binding = None;
+        let bound = binding.as_mut().and_then(|binding| {
+            notes_binding = Some((format!("Using the bindSQL: {}", binding.bind_sql), binding.replaced_hints_warning()));
+            binding.statement.take()
+        });
+        // Go `optimizeNoCache` reports the binding once the statement is
+        // planned with it.
+        let note_binding = |ctx: &crate::StmtContext| {
+            if let Some((note, warning)) = &notes_binding {
+                ctx.append_planner_note(note.clone());
+                if let Some(warning) = warning {
+                    ctx.append_warning_parts(1105, warning);
+                }
+            }
+        };
         if let Some(bound) = bound.as_ref() {
             self.apply_set_var_hints(bound)?;
         }
@@ -219,6 +234,7 @@ pub trait ExplainCompile: super::CompilerSession {
                 if let Some(output) =
                     self.explain_through_non_prepared_cache(target, &ctx, format, true)?
                 {
+                    note_binding(&ctx);
                     self.drain_eval_warnings(&ctx);
                     return Ok(Some(output));
                 }
@@ -309,6 +325,7 @@ pub trait ExplainCompile: super::CompilerSession {
                     )));
                 }
             };
+            note_binding(&ctx);
             self.drain_eval_warnings(&ctx);
             // The analyzed write ran its executor's `Close` (Go `setMessage`)
             // and `AddAffectedRows`; the result set's OK packet reports both.
@@ -319,6 +336,7 @@ pub trait ExplainCompile: super::CompilerSession {
             if let Some(output) =
                 self.explain_through_non_prepared_cache(target, &ctx, format, false)?
             {
+                note_binding(&ctx);
                 self.drain_eval_warnings(&ctx);
                 return Ok(Some(output));
             }
@@ -371,6 +389,7 @@ pub trait ExplainCompile: super::CompilerSession {
         // the same reason the `EXPLAIN ANALYZE` arm above drains it. Nothing
         // is executed on this path, so no evaluation warning can arrive that
         // Go, which also executes nothing, would not have raised.
+        note_binding(&ctx);
         self.drain_eval_warnings(&ctx);
         Ok(Some(StmtOutput::Rows { columns, rows }))
     }

@@ -96,6 +96,8 @@ pub trait OptimizeContext:
     fn get_enable_index_merge(&self) -> bool;
     /// Go `StmtCtx.NoIndexMergeHint`.
     fn no_index_merge_hint(&self) -> bool;
+    /// Go `StmtCtx.StraightJoinOrder`.
+    fn straight_join_order(&self) -> bool;
     /// Go `StmtCtx.InExplainStmt`.
     fn in_explain_stmt(&self) -> bool;
     /// Go `StmtCtx.InExplainAnalyzeStmt`.
@@ -141,6 +143,9 @@ pub trait OptimizeContext:
     fn enable_advanced_join_hint(&self) -> bool;
     /// Go `StatementContext.GetIndexForce()`.
     fn get_index_force(&self) -> bool;
+    /// Go `getPlanCost`'s `StmtCtx.ExplainFormat == ExplainFormatCostTrace`:
+    /// every cost keeps the formula it was computed by.
+    fn traces_plan_cost(&self) -> bool;
     /// Go `SessionVars.EnableSkewDistinctAgg`.
     fn enable_skew_distinct_agg(&self) -> bool;
     /// Go `SessionVars.Enable3StageDistinctAgg`.
@@ -218,7 +223,8 @@ pub struct OptimizeServices<'a> {
 }
 
 /// Go `adjustOptimizationFlags` (`VolcanoOptimize`, run for the statement
-/// and for each CTE part): stable result mode adds `ResultReorder`, an
+/// and for each CTE part): stable result mode adds `ResultReorder`, the
+/// `STRAIGHT_JOIN()` hint drops join reorder for the whole statement, an
 /// `FTS_MATCH_WORD()` under the starter deployment adds the four full-text
 /// index resolvers, the statistics points are on, and `FlagPruneColumnsAgain`
 /// follows.
@@ -226,6 +232,9 @@ pub struct OptimizeServices<'a> {
 pub fn adjust_optimization_flags<C: OptimizeContext>(mut flags: u64, ctx: &C) -> u64 {
     if ctx.stable_result_mode() {
         flags |= flags::STABILIZE_RESULTS;
+    }
+    if ctx.straight_join_order() {
+        flags &= !flags::JOIN_REORDER;
     }
     if ctx.fts_function_is_used() && tidb_config_deploymode::is_starter() {
         flags |= flags::FULL_TEXT_INDEX_RESOLVE_WHERE
@@ -432,6 +441,7 @@ pub fn check_partial_index_paths<C: OptimizeContext>(
 
     struct PartialIndexChecker<'a> {
         resolver: &'a dyn tidb_expr::column_resolver::ColumnResolver,
+        evaluate: &'a tidb_ranger::points::ExpressionEvaluator<'a>,
         use_plan_cache: bool,
         opt_prefix_index_single_scan: bool,
     }
@@ -444,6 +454,7 @@ pub fn check_partial_index_paths<C: OptimizeContext>(
             if let LogicalPlan::DataSource(source) = node {
                 source.check_partial_indexes(
                     self.resolver,
+                    self.evaluate,
                     self.use_plan_cache,
                     self.opt_prefix_index_single_scan,
                 );
@@ -462,6 +473,7 @@ pub fn check_partial_index_paths<C: OptimizeContext>(
     fold_owned(
         &mut PartialIndexChecker {
             resolver: &resolver,
+            evaluate: &tidb_ranger::points::StatementRangerEvaluator(ctx),
             use_plan_cache,
             opt_prefix_index_single_scan: ctx.opt_prefix_index_single_scan(),
         },
@@ -538,7 +550,8 @@ pub fn physical_optimize<C: OptimizeContext>(
     let begin_physical_opt = ctx.take_begin_physical_opt().unwrap_or_else(Instant::now);
     let optimizer_cost_env = ctx.optimizer_cost_env();
     let coster = Ver2Coster::from_env(optimizer_cost_env)
-        .with_scan_penalty_vars(ctx.allow_prefer_range_scan(), ctx.get_index_force());
+        .with_scan_penalty_vars(ctx.allow_prefer_range_scan(), ctx.get_index_force())
+        .with_cost_trace(ctx.traces_plan_cost());
     let evaluate = tidb_ranger::points::StatementRangerEvaluator(ctx);
     let get_mpp_store_count = || ctx.get_mpp_store_count();
     let mut dispatch = DispatchContext::new(
@@ -665,9 +678,14 @@ pub fn physical_optimize<C: OptimizeContext>(
     };
     let mut physical =
         task.plan().cloned().ok_or_else(|| {
-            PlanError::from(tidb_plannererrors::ERR_INTERNAL.gen_with_stack_by_args(&[
-                "Can't find a proper physical plan for this query".into(),
-            ]))
+            let session = &ctx.optimizer_cost_env().session;
+            let message = if session.disaggregated_tiflash && !session.mpp_allowed {
+                "Can't find a proper physical plan for this query: cop and batchCop are not allowed in \
+                 disaggregated tiflash mode, you should turn on tidb_allow_mpp switch"
+            } else {
+                "Can't find a proper physical plan for this query"
+            };
+            PlanError::from(tidb_plannererrors::ERR_INTERNAL.gen_with_stack_by_args(&[message.into()]))
         })?;
     // Go physicalOptimize: "cost, err = getPlanCost(t.Plan(), ...)". Each
     // operator keeps the cost it was first priced with (`PlanCostInit`), while
@@ -967,6 +985,7 @@ impl InitStats<'_> {
         // Go `initStats`: the statement's `UsedStatsInfo` entry for this
         // source's physical table, `PseudoVersion` (0) for a pseudo table.
         if self.record_used_stats {
+            crate::stats::stats_table::count_pseudo_estimation(statistics);
             self.context.record_used_stats_info(
                 source.physical_table_id,
                 self.catalog

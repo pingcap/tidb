@@ -104,6 +104,17 @@ fn stats_table_for_session(
     Some(statistics)
 }
 
+/// Go `GetStatsTable`'s `PseudoEstimation*` counts, for a table the statement
+/// plans from. They are apart from [`get_stats_table`] because the statistics
+/// are also attached once before the rules run, where Go attaches none.
+pub(crate) fn count_pseudo_estimation(statistics: Option<&Table>) {
+    match statistics {
+        Some(table) if !table.hist_coll.pseudo => {}
+        Some(table) if table.is_initialized() => tidb_planner_core_metrics::pseudo_estimation_outdate().inc(),
+        _ => tidb_planner_core_metrics::pseudo_estimation_not_available().inc(),
+    }
+}
+
 /// Go `stats.LoadTableStats`: records the statement's `UsedStatsInfo` entry
 /// for `physical_table_id` from `GetStatsTable` unless planning already did,
 /// and returns that entry.
@@ -115,6 +126,7 @@ pub fn load_table_stats(
     let recorded = ctx.used_stats_info_shared(physical_table_id);
     if recorded.is_none() {
         let statistics = get_stats_table(ctx, catalog, physical_table_id);
+        count_pseudo_estimation(statistics.as_deref());
         // A `None` from `get_stats_table` is Go's `PseudoTable`.
         let (version, realtime_count, modify_count) = statistics.map_or(
             (tidb_stats::PSEUDO_VERSION, tidb_stats::PSEUDO_ROW_COUNT, 0),

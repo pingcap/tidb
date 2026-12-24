@@ -777,6 +777,7 @@ fn test_golden_hash_join() {
                 num_build_keys: keys,
                 num_probe_keys: keys,
                 tidb_concurrency: 1.0,
+                is_full_outer: false,
             },
             (&[], &[]),
             (&factors.tidb_cpu, &factors.tidb_mem, vars.hash_join),
@@ -819,6 +820,7 @@ fn test_golden_hash_join_over_a_derived_table_from_a_live_binary() {
             num_probe_keys: 1,
             // `tidb_executor_concurrency` at its default of 5.
             tidb_concurrency: 5.0,
+            is_full_outer: false,
         },
         (&[], &[]),
         (&factors.tidb_cpu, &factors.tidb_mem, vars.hash_join),
@@ -1309,6 +1311,7 @@ fn test_source_tiflash_and_mpp_branches() {
         num_build_keys: 1,
         num_probe_keys: 1,
         tidb_concurrency: 3.0,
+        is_full_outer: false,
     };
     let mpp = hash_join_cost(
         None,

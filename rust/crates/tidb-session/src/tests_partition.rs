@@ -4033,13 +4033,11 @@ fn an_unsigned_row_handle_is_read_through_ranges_like_go() {
         ),
         (
             "EXPLAIN SELECT * FROM uh WHERE id IN (1, 18446744073709551615)",
-            "handle:[1 18446744073709551615]",
+            // Go's Batch_Point_Get prints `kv.IntHandle`s, which are signed.
+            "handle:[1 -1]",
         ),
     ] {
-        assert!(
-            scan_line(&mut session, sql).contains(expected),
-            "{sql} must print the handle's unsigned reading, not its signed one"
-        );
+        assert!(scan_line(&mut session, sql).contains(expected), "{sql} must print {expected}");
     }
 }
 

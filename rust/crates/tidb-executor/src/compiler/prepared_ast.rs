@@ -326,7 +326,7 @@ pub trait PreparedAstCompile: super::CompilerSession {
         let (snapshot_ts_evaluator, stale_info_schema) =
             self.prepare_stale_read(&statement, &preprocessed)?;
         let parameter_count = crate::parsed_parameter_count(&statement);
-        let privilege_requests = self.collect_table_privileges(&statement, true)?;
+        let privilege_requests = self.collect_prepared_privileges(&statement, false)?;
         let planner_context = self.statement_context_for_stmt(&statement, false);
         // Go `GeneratePlanCacheStmtWithAST`'s build: a PREPARE of what does
         // not plan is refused now, against the schema it resolves in. The

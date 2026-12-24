@@ -3591,7 +3591,7 @@ impl Session {
             .as_ref()
             .map(StatementCompletion::from)
             .map_err(Clone::clone);
-        self.finish_statement_state(&completion);
+        self.finish_statement_state(&completion, false);
         self.chunk_alloc_failed = result.is_err();
         result
     }
@@ -3691,7 +3691,13 @@ impl Session {
         self.stmt_ctx_shared.read_from_table_cache()
     }
 
-    fn finish_statement_state(&mut self, result: &Result<StatementCompletion, DriverError>) {
+    /// `reading_rows`: the statement had returned its record set, and `result`
+    /// is how reading it ended.
+    fn finish_statement_state(
+        &mut self,
+        result: &Result<StatementCompletion, DriverError>,
+        reading_rows: bool,
+    ) {
         // Go `FinishExecuteStmt`: "Clean the stale read flag when statement
         // execution finish", record sets included.
         self.statement_is_staleness = false;
@@ -3742,47 +3748,19 @@ impl Session {
             // so this door is the drain they get.
             self.drain_fold_stash();
             let reported = error.clone().to_mysql_error();
-            // Go's wire behavior is asymmetric per error class (captured on
-            // the oracle with SHOW WARNINGS after each failure): 3140/3143/
-            // 1411 leave the statement warning buffer EMPTY, while 3146/
-            // 1305/1235 and every parse/plan/executor failure show their own
-            // error row there.
+            // Go `TiDBContext.ExecuteStmt` files the error `ExecuteStmt`
+            // returned with `StmtCtx.AppendError`. A record set's `Next`
+            // error comes after that call and is not filed; the context's own
+            // sink here may have filed it, so its row goes.
+            if reading_rows {
+                self.warnings
+                    .retain(|w| !(w.code() == reported.code && w.message() == reported.message));
+            }
             // 1148 is go's `handleLoadData` refusal: it fires BEFORE any
             // statement context reset, so the buffer keeps the PREVIOUS
             // statement's rows and never gains its own row (oracle-captured),
             // whichever classification the error carries.
-            // 3057 (`Incorrect user-level lock name`) is go's
-            // handleSingleGetLock refusal: it errors bare, without its own
-            // warning row (oracle g-err3: get_lock('x') over a missing
-            // timeout).
-            // 1210 (`Incorrect arguments to <function>`) splits by origin: an
-            // EVALUATION raise (PERIOD_ADD over a bad period -- g-fsp) never
-            // lands a warning row, while the window executor's own build-time
-            // refusal does (oracle g-window2: `NTILE(0)` errors 1210 WITH its
-            // error row).
-            // The completion error's own variant decides: a record-set
-            // execution failure that IS the evaluation's fatal error (the
-            // aggregate raised it mid-scan) takes the empty-buffer arm even
-            // though `to_mysql_error` on the DRIVER error carries no
-            // evaluation-origin marker.
-            let eval_fatal = error.equal(&tidb_datatype::types_errors::ERR_JSON_DOCUMENT_NULL_KEY)
-                || (reported.is_from_evaluation()
-                    && matches!(
-                        reported.code,
-                        3140 | 3143 | 1411 | 1690 | 1105 | 1210 | 3158
-                    ));
-            if eval_fatal {
-                // Go's warning buffer stays EMPTY for these: the evaluation
-                // raised the error through `HandleError` at Error level, so
-                // the context never filed a row. The eval-side drain here
-                // did, though (the context's own sink fires before the
-                // level check) — drop the row that duplicates the fatal
-                // error (oracle g-group: `JSON_OBJECTAGG(NULL, 1)` answers
-                // 3158 with an EMPTY SHOW WARNINGS).
-                self.warnings
-                    .retain(|w| !(w.code() == reported.code && w.message() == reported.message));
-            }
-            if reported.code != 1148 && reported.code != 3057 && !eval_fatal {
+            else if reported.code != 1148 {
                 // The inner execution may have already filed this exact
                 // error row (the SET arm's `handleErr` append through the
                 // delegated-account route); go's SHOW WARNINGS carries it

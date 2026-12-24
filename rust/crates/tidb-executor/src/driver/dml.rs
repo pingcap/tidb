@@ -737,7 +737,7 @@ pub(crate) struct PlannedInsert {
     /// Go `actualColLen`.
     actual_col_len: Option<usize>,
     /// Go `SessionVars.MapScalarSubQ`, in this build's registration order.
-    pub(crate) scalar_subqueries: Vec<std::sync::Arc<super::planner_bridge::ScalarSubqueryEvalCtx>>,
+    pub(crate) scalar_subqueries: Vec<std::sync::Arc<super::planner_bridge::ScalarSubqueryPlan>>,
     /// Go `PlanBuilder.GetVisitInfo`, in the order this builder collected it.
     pub(crate) visits: Vec<tidb_planner::plan_builder::visit_info::VisitInfo>,
     /// Go `PlanBuilder.GetTableModeCheckTables` (Go master 53dfbb9d6d): the
@@ -752,7 +752,7 @@ impl PlannedInsert {
         expressions: std::sync::Arc<tidb_planner_core_operator_physicalop::InsertExpressions>,
         physical: &tidb_planner_core_operator_physicalop::PhysicalPlan,
         visits: Vec<tidb_planner::plan_builder::visit_info::VisitInfo>,
-        scalar_subqueries: Vec<std::sync::Arc<super::planner_bridge::ScalarSubqueryEvalCtx>>,
+        scalar_subqueries: Vec<std::sync::Arc<super::planner_bridge::ScalarSubqueryPlan>>,
         table_mode_check_tables: Vec<(String, tidb_model::TableMode)>,
     ) -> Self {
         let actual_col_len = match physical {
@@ -2996,6 +2996,24 @@ pub fn prefetch_point_plan_keys(
 ) -> Result<(PointPlanVal, Option<(Vec<Vec<u8>>, Vec<Vec<u8>>)>), DriverError> {
     // The prefetch's `TryFastPlan` reports its conversion warnings into the
     // context the statement's `ResetContextOfStmt` then replaces.
+    let point = try_point_plan(stmt, catalog, current_db, ctx);
+    let keys = match (&point.plan, point.kind) {
+        (Some(plan), PointPlanKind::Dml) => {
+            Some(super::physical_builder::point_plan_prefetch_keys(plan, catalog, ctx)?)
+        }
+        _ => None,
+    };
+    Ok((point, keys))
+}
+
+/// Go `TryFastPlan` over any statement, ahead of the statement's own
+/// planning: its warnings are dropped, and an error is no plan.
+pub fn try_point_plan(
+    stmt: &tidb_ast::Stmt,
+    catalog: &SessionExtendedInfoSchema,
+    current_db: &str,
+    ctx: &crate::StmtContext,
+) -> PointPlanVal {
     let warning_bookmark = ctx.warning_count();
     let plan_ids = tidb_planner_core_base::PlanIdAllocator::new();
     let (kind, fast) = match stmt {
@@ -3049,14 +3067,7 @@ pub fn prefetch_point_plan_keys(
     };
     ctx.truncate_warnings(warning_bookmark);
     // Go `TryFastPlan` answers no plan rather than an error.
-    let plan = fast.ok().flatten();
-    let keys = match (&plan, kind) {
-        (Some(plan), PointPlanKind::Dml) => {
-            Some(super::physical_builder::point_plan_prefetch_keys(plan, catalog, ctx)?)
-        }
-        _ => None,
-    };
-    Ok((PointPlanVal { kind, plan, plan_ids: plan_ids.current() }, keys))
+    PointPlanVal { kind, plan: fast.ok().flatten(), plan_ids: plan_ids.current() }
 }
 
 

@@ -18,6 +18,7 @@
 //! [`tidb_bindinfo::binding`]; read that module's doc first.
 
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
+use tidb_planner::optimize::SqlBinding;
 use tidb_ast::Stmt;
 use tidb_driver_error::DriverError;
 
@@ -96,25 +97,52 @@ impl Session {
     /// Returns the statement to plan. The caller keeps the original when
     /// nothing matched, so a session with no bindings pays one map-emptiness
     /// test and nothing else.
-    pub(crate) fn bind_statement_hints_with_sql(&mut self, stmt: &Stmt) -> Option<(Stmt, String)> {
-        tidb_planner::optimize::bind_sql_binding(self, stmt)
+    pub(crate) fn bind_statement_hints_with_sql(&mut self, stmt: &Stmt) -> Option<SqlBinding> {
+        tidb_planner::optimize::bind_sql_binding(self, stmt, |session| session.takes_point_plan(stmt))
     }
 
+    /// Whether Go `TryFastPlan` plans `stmt`.
+    fn takes_point_plan(&mut self, stmt: &Stmt) -> bool {
+        let current_db = self.statement_db();
+        let ctx = self.statement_context(matches!(stmt, Stmt::Dml(_)));
+        ctx.isolation_read_contains_tikv()
+            && self
+                .with_catalog_mut(|catalog| {
+                    Ok::<_, DriverError>(tidb_executor::driver::try_point_plan(stmt, catalog, &current_db, &ctx))
+                })
+                .is_ok_and(|point| point.plan.is_some())
+    }
 
-    /// Applies the binding selected for this EXECUTE and returns its exact
-    /// `BindSQL`, which Go includes in the prepared-plan cache key. A miss
-    /// borrows the retained tree and reports no key component: Go executes
-    /// the `PlanCacheStmt`'s own `PreparedAst` in place, so the common
-    /// no-binding EXECUTE must not deep-copy the statement.
+    /// The statement this EXECUTE plans, and the binding selected for it,
+    /// whose exact `BindSQL` Go includes in the prepared-plan cache key. A
+    /// statement no binding rewrites is the retained tree, borrowed: Go
+    /// executes the `PlanCacheStmt`'s own `PreparedAst` in place, so the
+    /// common no-binding EXECUTE must not deep-copy the statement. `params`
+    /// are the EXECUTE's values, read only when a binding matches.
     #[must_use]
     pub fn prepared_statement_with_binding<'a>(
         &mut self,
         stmt: &'a Stmt,
-    ) -> (std::borrow::Cow<'a, Stmt>, Option<String>) {
-        self.bind_statement_hints_with_sql(stmt).map_or_else(
-            || (std::borrow::Cow::Borrowed(stmt), None),
-            |(stmt, sql)| (std::borrow::Cow::Owned(stmt), Some(sql)),
-        )
+        params: impl FnOnce(&mut Self) -> Vec<tidb_datatype::Datum>,
+    ) -> (std::borrow::Cow<'a, Stmt>, Option<SqlBinding>) {
+        let mut binding = tidb_planner::optimize::bind_sql_binding(self, stmt, |session| {
+            let params = params(session);
+            tidb_executor::bind_statement(stmt.clone(), &params).is_ok_and(|bound| session.takes_point_plan(&bound))
+        });
+        let rewritten = binding.as_mut().and_then(|binding| binding.statement.clone());
+        (rewritten.map_or(std::borrow::Cow::Borrowed(stmt), std::borrow::Cow::Owned), binding)
+    }
+
+    /// Records what an EXECUTE did with the binding it matched, once it is
+    /// planned: a cached plan is found under the binding (Go
+    /// `adjustCachedPlan`), and a new one uses the binding unless it is a
+    /// point plan (`optimizeNoCache`).
+    pub(crate) fn note_prepared_binding(&mut self, binding: &SqlBinding) {
+        let cached = self.vars.found_in_plan_cache;
+        self.vars.found_in_binding = cached || binding.statement.is_some();
+        if let Some(warning) = binding.replaced_hints_warning().filter(|_| !cached) {
+            self.append_warning(crate::WarningLevel::Warning, 1105, warning);
+        }
     }
 
     /// Go `checkBindingValidation`'s effect: the hinted statement must plan

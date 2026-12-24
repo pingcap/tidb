@@ -194,7 +194,7 @@ use crate::StmtContext;
 /// `union_scan.go` propagates the mem readers' error unchanged (:132, :288);
 /// the two error types are separate in Rust only because the mem readers form
 /// their own module.
-fn from_mem_reader_error(error: MemReaderError) -> ExecError {
+pub(crate) fn from_mem_reader_error(error: MemReaderError) -> ExecError {
     match error {
         MemReaderError::Eval(inner) => *inner,
         MemReaderError::Iteration(message) => {

@@ -1601,15 +1601,15 @@ impl TableCommon {
         handles: &[TableHandle],
         zone: &SessionTimeZone,
         ctx: &dyn tidb_exprctx::Columns,
-    ) -> Vec<Option<(usize, i64)>> {
+    ) -> Result<Vec<Option<(usize, i64)>>, KvTableError> {
         if self.partition.is_none() {
-            return vec![None; handles.len()];
+            return Ok(vec![None; handles.len()]);
         }
         handles
             .iter()
             .map(|handle| {
                 let mut row = vec![Datum::Null; self.public_columns.len()];
-                self.fill_handle_columns(&mut row, handle, zone).ok()?;
+                self.fill_handle_columns(&mut row, handle, zone)?;
                 self.row_partition_route(&row, ctx)
             })
             .collect()
@@ -1620,16 +1620,23 @@ impl TableCommon {
     /// Go's common-handle batch point get uses `IndexValues`, not the encoded
     /// handle, because a collation sort key may not contain the original SQL
     /// value. Integer-handle callers can still build the row from the handle.
+    ///
+    /// `None` is Go's `ErrNoPartitionForGivenValue`; any other error of the
+    /// partition expression is the statement's.
     pub fn row_partition_route(
         &self,
         row: &[Datum],
         ctx: &dyn tidb_exprctx::Columns,
-    ) -> Option<(usize, i64)> {
-        self.partition.as_ref()?;
-        let (ordinal, id) = self.locate_partition_idx(row, true, ctx).ok()?;
-        self.record_physical_ids()
-            .contains(&id)
-            .then_some((ordinal, id))
+    ) -> Result<Option<(usize, i64)>, KvTableError> {
+        if self.partition.is_none() {
+            return Ok(None);
+        }
+        let (ordinal, id) = match self.locate_partition_idx(row, true, ctx) {
+            Ok(route) => route,
+            Err(crate::partition_routing::RoutingError::NoPartitionForValue(_)) => return Ok(None),
+            Err(error) => return Err(routing_error(error)),
+        };
+        Ok(self.record_physical_ids().contains(&id).then_some((ordinal, id)))
     }
 
     /// Every physical table id a READ of this table has to touch, ascending.
@@ -2333,6 +2340,21 @@ impl TableCommon {
         zone: &tidb_datatype::SessionTimeZone,
         like_default_escape: u8,
     ) -> Result<KvCheckConstraint, KvTableError> {
+        // Go `WithTableInfo("", tblInfo)`.
+        let qualifier = self.meta.read().name.original().to_owned();
+        self.compile_check_constraint_in(name, expression, zone, like_default_escape, qualifier)
+    }
+
+    /// [`Self::compile_check_constraint`] naming the columns
+    /// `qualifier.column`.
+    fn compile_check_constraint_in(
+        &self,
+        name: &str,
+        expression: &tidb_ast::Expr,
+        zone: &tidb_datatype::SessionTimeZone,
+        like_default_escape: u8,
+        qualifier: String,
+    ) -> Result<KvCheckConstraint, KvTableError> {
         let names = self
             .public_columns
             .iter()
@@ -2348,7 +2370,8 @@ impl TableCommon {
             &types,
             zone.clone(),
             like_default_escape,
-        );
+        )
+        .with_qualifier(qualifier);
         let expr =
             tidb_expr::column_resolver::rewrite_expr_resolved(expression, &resolver).map_err(|error| {
                 KvTableError::CheckConstraint {
@@ -2383,46 +2406,41 @@ impl TableCommon {
         ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<(), KvTableError> {
         for constraint in self.check_constraints.iter() {
-            let rebuilt;
-            let expression = if (constraint.zone_sensitive
-                && constraint.build_zone != ctx.time_zone())
+            let compile = |qualifier| {
+                self.compile_check_constraint_in(
+                    &constraint.name,
+                    &constraint.source,
+                    &ctx.time_zone(),
+                    ctx.like_default_escape(),
+                    qualifier,
+                )
+            };
+            let evaluate = |constraint: &KvCheckConstraint| {
+                crate::generated_column::eval_over_dependencies(
+                    &constraint.expr,
+                    &constraint.dependencies,
+                    &*self.public_columns,
+                    row,
+                    ctx,
+                )
+            };
+            let table = || self.meta.read().name.original().to_owned();
+            let value = if (constraint.zone_sensitive && constraint.build_zone != ctx.time_zone())
                 || (constraint.like_default_escape_sensitive
                     && constraint.build_like_default_escape != ctx.like_default_escape())
             {
-                let names = self
-                    .public_columns
-                    .iter()
-                    .map(|column| column.read().name.original().to_owned())
-                    .collect::<Vec<_>>();
-                let types = self
-                    .public_columns
-                    .iter()
-                    .map(|column| column.read().field_type.clone())
-                    .collect::<Vec<_>>();
-                let resolver =
-                    crate::generated_column::TableColumnResolver::with_like_default_escape(
-                        &names,
-                        &types,
-                        ctx.time_zone(),
-                        ctx.like_default_escape(),
-                    );
-                rebuilt = tidb_expr::column_resolver::rewrite_expr_resolved(&constraint.source, &resolver)
-                    .map_err(|error| KvTableError::CheckConstraint {
-                        name: constraint.name.clone(),
-                        detail: format!("{error:?}"),
-                        eval: None,
-                    })?;
-                &rebuilt
+                evaluate(&compile(table())?)
             } else {
-                &constraint.expr
+                evaluate(constraint)
             };
-            let value = crate::generated_column::eval_over_dependencies(
-                expression,
-                &constraint.dependencies,
-                &*self.public_columns,
-                row,
-                ctx,
-            )
+            // Go builds the expression for each row, in the current database,
+            // which an error names. It is built that way only for the error.
+            let value = match (value, ctx.current_database()) {
+                (Err(_), Some(database)) if !database.is_empty() => {
+                    evaluate(&compile(format!("{database}.{}", table()))?)
+                }
+                (value, _) => value,
+            }
             .map_err(|error| KvTableError::CheckConstraint {
                 name: constraint.name.clone(),
                 detail: format!("{error:?}"),

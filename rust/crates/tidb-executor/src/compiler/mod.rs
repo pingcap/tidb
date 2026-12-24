@@ -189,8 +189,17 @@ pub trait CompilerSession: crate::admin::AdminExec + tidb_planner::optimize::Pla
         ctx: crate::StmtContext,
         stmt: &Stmt,
     ) -> Result<crate::StmtContext, DriverError>;
-    /// Session primitive.
-    fn bind_statement_hints(&mut self, stmt: &Stmt) -> Option<Stmt>;
+    /// Go `Optimize`'s binding step over an EXPLAIN's statement: `TryFastPlan`
+    /// plans no EXPLAIN, so a binding applies to a point read too.
+    fn bind_explained_statement(&mut self, stmt: &Stmt) -> Option<tidb_planner::optimize::SqlBinding>;
+    /// The privileges the statement being prepared needs, from the build
+    /// whose warnings PREPARE reports. A text `PREPARE` (`in_prepare_stmt`)
+    /// builds under its own statement context, the protocol's under `stmt`'s.
+    fn collect_prepared_privileges(
+        &mut self,
+        stmt: &Stmt,
+        in_prepare_stmt: bool,
+    ) -> Result<Vec<crate::table_privilege::TablePrivilegeRequest>, DriverError>;
     /// Go `core.TryAddExtraLimit` under the session's `sql_select_limit`.
     fn try_add_extra_limit(&self, stmt: &mut Stmt);
 

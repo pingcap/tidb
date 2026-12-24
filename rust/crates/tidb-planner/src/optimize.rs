@@ -430,6 +430,19 @@ pub struct BuilderParts<'a> {
 }
 
 impl BuilderParts<'_> {
+    /// Leaves the statement the scalar subqueries its plan was built with,
+    /// whose plans its plan texts show (Go keeps them in
+    /// `SessionVars.MapScalarSubQ`).
+    pub fn keep_scalar_subqueries(&self) {
+        self.ctx.set_scalar_subqueries(
+            self.registry
+                .borrow()
+                .iter()
+                .map(|subquery| tidb_stmtctx::StoredPlan::new(std::sync::Arc::clone(subquery)))
+                .collect(),
+        );
+    }
+
     /// Go `NewPlanBuilder().Init(sctx, is, ...)` for a query: a builder over
     /// this catalog with the session's planner variables, handed to `build`.
     /// `query` is the statement the build is for, when there is one, which
@@ -582,20 +595,19 @@ fn evaluate_subquery(
     let output_col_ids = (0..width).map(|_| column_ids.alloc()).collect::<Vec<_>>();
     let plan_id = plan_ids.alloc();
     let register = |physical: PhysicalPlan| {
-        let registered = std::sync::Arc::new(ScalarSubqueryEvalCtx {
+        let plan = std::sync::Arc::new(ScalarSubqueryPlan {
             output_col_ids: output_col_ids.clone(),
             physical,
             plan_id,
+        });
+        parts.registry.borrow_mut().push(std::sync::Arc::clone(&plan));
+        std::sync::Arc::new(ScalarSubqueryEvalCtx {
+            plan,
             catalog: catalog.clone(),
             ctx: ctx.clone(),
             run,
             evaluated: std::sync::OnceLock::new(),
-        });
-        parts
-            .registry
-            .borrow_mut()
-            .push(std::sync::Arc::clone(&registered));
-        registered
+        })
     };
     if !evaluate {
         // Go's non-eval branch registers the child and stops there.
@@ -640,6 +652,27 @@ pub type EvalSubqueryFirstRow =
         &StmtContext,
     ) -> Result<(Vec<tidb_datatype::Datum>, bool), tidb_driver_error::DriverError>;
 
+/// What the plan texts show of a [`ScalarSubqueryEvalCtx`]: the statement
+/// keeps it past planning without the context the subquery ran in.
+pub struct ScalarSubqueryPlan {
+    /// Go `ScalarSubqueryEvalCtx.outputColIDs`.
+    pub output_col_ids: Vec<i64>,
+    /// Go `ScalarSubqueryEvalCtx.scalarSubQuery`, the optimized child.
+    pub physical: PhysicalPlan,
+    /// Go `ScalarSubqueryEvalCtx.ID()`: `Init` allocates it from the plan id
+    /// counter once the child has been optimized, and EXPLAIN prints it.
+    pub plan_id: i32,
+}
+
+impl std::fmt::Debug for ScalarSubqueryPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScalarSubqueryPlan")
+            .field("output_col_ids", &self.output_col_ids)
+            .field("plan_id", &self.plan_id)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One uncorrelated subquery Go registers in the statement context while
 /// `handleScalarSubquery` / `handleExistSubquery` evaluates it.
 ///
@@ -652,13 +685,7 @@ pub type EvalSubqueryFirstRow =
 /// evaluate through it (Go `selfEval`), so it keeps the statement's catalog
 /// and context the way Go's keeps `is` and `ctx`.
 pub struct ScalarSubqueryEvalCtx {
-    /// Go `ScalarSubqueryEvalCtx.outputColIDs`.
-    pub output_col_ids: Vec<i64>,
-    /// Go `ScalarSubqueryEvalCtx.scalarSubQuery`, the optimized child.
-    pub physical: PhysicalPlan,
-    /// Go `ScalarSubqueryEvalCtx.ID()`: `Init` allocates it from the plan id
-    /// counter once the child has been optimized, and EXPLAIN prints it.
-    pub plan_id: i32,
+    plan: std::sync::Arc<ScalarSubqueryPlan>,
     /// Go `ScalarSubqueryEvalCtx.is`.
     catalog: tidb_infoschema::SessionExtendedInfoSchema,
     /// Go `ScalarSubqueryEvalCtx.SCtx()`.
@@ -672,8 +699,7 @@ pub struct ScalarSubqueryEvalCtx {
 impl std::fmt::Debug for ScalarSubqueryEvalCtx {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ScalarSubqueryEvalCtx")
-            .field("output_col_ids", &self.output_col_ids)
-            .field("plan_id", &self.plan_id)
+            .field("plan", &self.plan)
             .finish_non_exhaustive()
     }
 }
@@ -684,14 +710,15 @@ impl tidb_expr::expression::ScalarSubqueryEval for ScalarSubqueryEvalCtx {
         let row = self
             .evaluated
             .get_or_init(|| {
-                let mut physical = self.physical.clone();
+                let mut physical = self.plan.physical.clone();
                 (self.run)(&mut physical, &self.catalog, &self.ctx)
                     .map(|(row, _)| row)
                     .map_err(driver_error_to_eval)
             })
             .as_ref()
             .map_err(Clone::clone)?;
-        self.output_col_ids
+        self.plan
+            .output_col_ids
             .iter()
             .position(|id| *id == col_id)
             .and_then(|index| row.get(index).cloned())
@@ -700,16 +727,16 @@ impl tidb_expr::expression::ScalarSubqueryEval for ScalarSubqueryEvalCtx {
                     tidb_terror::TerrorCode::new(1105),
                     format!(
                         "Could not found the ScalarSubQueryExpr#{col_id} in the ScalarSubquery_{}",
-                        self.plan_id
+                        self.plan.plan_id
                     ),
                 ))
             })
     }
 }
 
-/// The per-statement list of [`ScalarSubqueryEvalCtx`]s, Go's
+/// The per-statement list of [`ScalarSubqueryPlan`]s, Go's
 /// `SessionVars.MapScalarSubQ` narrowed to one statement.
-pub type ScalarSubqueryRegistry = Rc<RefCell<Vec<std::sync::Arc<ScalarSubqueryEvalCtx>>>>;
+pub type ScalarSubqueryRegistry = Rc<RefCell<Vec<std::sync::Arc<ScalarSubqueryPlan>>>>;
 
 /// The subquery hook of a build whose plan is discarded (the privilege
 /// passes): nothing is run, and a placeholder reads NULL.
@@ -1009,12 +1036,15 @@ pub fn optimize_query(
         checked: false,
         round_start: (0, 0, 0),
     };
-    if build == QueryBuild::DmlRead {
-        return rounds
+    let planned = if build == QueryBuild::DmlRead {
+        rounds
             .build_and_optimize(parts.ctx, |flag| flag)
-            .map(|(logical, physical, _)| (logical, physical));
-    }
-    crate::optimize::optimize(parts.ctx, &mut rounds)
+            .map(|(logical, physical, _)| (logical, physical))
+    } else {
+        crate::optimize::optimize(parts.ctx, &mut rounds)
+    }?;
+    parts.keep_scalar_subqueries();
+    Ok(planned)
 }
 
 /// Go `planner.Optimize` for a query statement past binding and the plan
@@ -1174,14 +1204,43 @@ pub trait PlannerBindingContext: BindingMatchContext {
     fn set_found_in_binding(&mut self);
 }
 
-/// Go `Optimize`'s binding step: the statement with its matched binding's
-/// hints and the binding's `BindSQL`, `None` when no binding matched (the
-/// caller keeps the original, so a session with no bindings pays one
-/// map-emptiness test and nothing else).
+/// The binding a statement matched.
+pub struct SqlBinding {
+    /// The statement with the binding's hints; `None` when `Optimize` has a
+    /// point plan for the statement before it looks for a binding, which then
+    /// only keys the plan cache.
+    pub statement: Option<Stmt>,
+    /// Go `Binding.BindSQL`.
+    pub bind_sql: String,
+    /// Go `originStmtHints.QueryHasHints`: the statement wrote hints of its
+    /// own, which the binding's replace.
+    pub replaces_hints: bool,
+}
+
+impl SqlBinding {
+    /// What Go `Optimize` warns of once it planned the statement with this
+    /// binding.
+    #[must_use]
+    pub fn replaced_hints_warning(&self) -> Option<String> {
+        (self.statement.is_some() && self.replaces_hints).then(|| {
+            format!(
+                "The system ignores the hints in the current query and uses the hints \
+                 specified in the bindSQL: {}",
+                self.bind_sql
+            )
+        })
+    }
+}
+
+/// Go `Optimize`'s binding step, `None` when no binding matched (the caller
+/// keeps the original, so a session with no bindings pays one map-emptiness
+/// test and nothing else). `takes_point_plan` is the `TryFastPlan` before it,
+/// asked only about a statement a binding matches.
 pub fn bind_sql_binding<C: PlannerBindingContext + ?Sized>(
     ctx: &mut C,
     stmt: &Stmt,
-) -> Option<(Stmt, String)> {
+    takes_point_plan: impl FnOnce(&mut C) -> bool,
+) -> Option<SqlBinding> {
     if !binding::may_have_sql_binding(stmt) {
         return None;
     }
@@ -1193,24 +1252,17 @@ pub fn bind_sql_binding<C: PlannerBindingContext + ?Sized>(
     let matched = binding::match_sql_binding_core(ctx, stmt);
     ctx.set_binding_match_duration(begin_binding_match.elapsed());
     let (hints, bind_sql) = matched?;
+    if takes_point_plan(ctx) {
+        return Some(SqlBinding { statement: None, bind_sql, replaces_hints: false });
+    }
     let mut bound = stmt.clone();
     binding::bind_hints(&mut bound, &hints);
     for warning in filter_sem_restricted_hints(&mut bound) {
         ctx.append_binding_warning(warning);
     }
     ctx.set_found_in_binding();
-    // Go `optimize`: `originStmtHints.QueryHasHints` -- the statement wrote
-    // hints of its own, which the binding's replace.
-    if !tidb_hint::extract_table_hints_from_stmt_node(stmt)
-        .0
-        .is_empty()
-    {
-        ctx.append_binding_warning(format!(
-            "The system ignores the hints in the current query and uses the hints \
-             specified in the bindSQL: {bind_sql}"
-        ));
-    }
-    Some((bound, bind_sql))
+    let replaces_hints = !tidb_hint::extract_table_hints_from_stmt_node(stmt).0.is_empty();
+    Some(SqlBinding { statement: Some(bound), bind_sql, replaces_hints })
 }
 
 /// Go `hint.RegisterRestrictedHintChecker(semv2.IsRestrictedHint)`
@@ -2005,7 +2057,7 @@ pub fn gen_brief_plan(
     // Go `ExplainFlatPlanInRowFormat(FlattenPhysicalPlan(p, false), brief)`
     // with `IgnoreExplainIDSuffix`: the brief rows in plan order, not build
     // side first.
-    let roots = crate::flat_plan::physical_explain_roots(
+    let mut roots = crate::flat_plan::physical_explain_roots(
         None,
         ctx,
         ctx,
@@ -2016,6 +2068,7 @@ pub fn gen_brief_plan(
         true,
         &scalar_subqueries,
     );
+    crate::flat_plan::ctes_into_plan_order(&physical, &mut roots);
     let mut plan_text: Vec<Vec<String>> = Vec::new();
     for root in roots.into_iter().map(crate::flat_plan::into_plan_order) {
         let mut explain = crate::explain::Explain::new(

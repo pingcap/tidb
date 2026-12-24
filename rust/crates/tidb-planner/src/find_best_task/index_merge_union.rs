@@ -1179,6 +1179,10 @@ pub(super) fn push_index_partial(
         ds.base.base.query_block_offset(),
     );
     base.base.set_stats(Some(merge_scan_stats(ds, scan_rows, ctx)));
+    // Go `is.SetNoncacheableReason(path.NoncacheableReason)`.
+    if let Some(reason) = &path.noncacheable_reason {
+        base.base.set_noncacheable_reason(reason.clone());
+    }
     base.base
         .set_schema(Some(tidb_expr::schema::Schema::new(schema_columns)));
     partial_plans_raw.push(PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalIndexScan {

@@ -1421,7 +1421,7 @@ pub fn build_index_info(
     let partition_offsets = match info.partition.as_ref() {
         Some(partition) => {
             let stored_columns = info.columns.iter_deref().collect::<Vec<_>>();
-            let spec = tidb_table::table_from_meta::partition_spec_for(&stored_columns, &partition.read())
+            let spec = tidb_table::table_from_meta::partition_spec_for(info.name.original(), &stored_columns, &partition.read())
                 .map_err(DdlAdmissionError::from_mysql_error)?;
             let mut partition_offsets = Vec::with_capacity(spec.dependencies.len());
             for dependency in &spec.dependencies {

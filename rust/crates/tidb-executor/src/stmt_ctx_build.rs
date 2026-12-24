@@ -2116,6 +2116,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     )
                     .with_index_merge(index_merge)
                     .with_no_index_merge_hint(self.stmt_hints_ref().no_index_merge_hint)
+                    .with_straight_join_order(self.stmt_hints_ref().straight_join_order)
                     .with_index_lookup_push_down_session(index_lookup_push_down_session)
                     .with_allow_in_subq_to_join_and_agg(allow_in_subq_to_join_and_agg)
                     .with_tiflash_fine_grained_shuffle(

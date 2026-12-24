@@ -459,7 +459,10 @@ impl Session {
         {
             return Ok(());
         }
-        let requests = self.collect_table_privileges_in(stmt, false, in_explain)?;
+        let ctx = self
+            .statement_context_for_stmt(stmt, false)
+            .with_in_explain_stmt(in_explain);
+        let requests = self.collect_table_privileges_in(stmt, &ctx)?;
         self.check_table_privilege_requests(&requests)
     }
 
@@ -488,29 +491,54 @@ impl Session {
         stmt: &tidb_ast::Stmt,
         preparing: bool,
     ) -> Result<Vec<tidb_executor::table_privilege::TablePrivilegeRequest>, DriverError> {
-        self.collect_table_privileges_in(stmt, preparing, false)
+        let ctx = self.statement_context_for_stmt(stmt, false);
+        if preparing {
+            self.collect_table_privileges_in(stmt, &Self::with_unbound_params(ctx, stmt))
+        } else {
+            self.collect_table_privileges_in(stmt, &ctx)
+        }
+    }
+
+    /// Go initializes each PREPARE marker to NULL before building its plan.
+    /// EXECUTE uses the actual bound statement values.
+    fn with_unbound_params(
+        ctx: tidb_sessionctx::StmtContext,
+        stmt: &tidb_ast::Stmt,
+    ) -> tidb_sessionctx::StmtContext {
+        ctx.with_prepared_params(
+            vec![tidb_datatype::Datum::Null; tidb_executor::parsed_parameter_count(stmt)].into(),
+        )
+    }
+
+    /// [`Self::collect_table_privileges`] of a statement being prepared. For
+    /// an INSERT, UPDATE or DELETE this is Go `GeneratePlanCacheStmtWithAST`'s
+    /// only build, whose warnings PREPARE reports. A text `PREPARE` builds
+    /// under its own statement context (`ResetContextOfStmt`'s default arm),
+    /// which ignores truncation.
+    pub(crate) fn collect_prepared_privileges(
+        &mut self,
+        stmt: &tidb_ast::Stmt,
+        in_prepare_stmt: bool,
+    ) -> Result<Vec<tidb_executor::table_privilege::TablePrivilegeRequest>, DriverError> {
+        let mut ctx = Self::with_unbound_params(self.statement_context_for_stmt(stmt, false), stmt);
+        if in_prepare_stmt {
+            ctx = ctx.with_truncate_level(tidb_exprctx::ErrorLevel::Ignore);
+        }
+        let requests = self.collect_table_privileges_in(stmt, &ctx)?;
+        if matches!(stmt, tidb_ast::Stmt::Dml(_)) {
+            self.drain_eval_warnings(&ctx);
+        }
+        Ok(requests)
     }
 
     fn collect_table_privileges_in(
         &self,
         stmt: &tidb_ast::Stmt,
-        preparing: bool,
-        in_explain: bool,
+        ctx: &tidb_sessionctx::StmtContext,
     ) -> Result<Vec<tidb_executor::table_privilege::TablePrivilegeRequest>, DriverError> {
         self.deny_missing_tables_without_privileges(stmt, None)?;
         // Both resolvers plan against the same catalog image the executor will
         // use, under the statement's own context.
-        let mut ctx = self
-            .statement_context_for_stmt(stmt, false)
-            .with_in_explain_stmt(in_explain);
-        if preparing {
-            // Go initializes each PREPARE marker to NULL before building
-            // its plan. EXECUTE uses the actual bound statement values.
-            ctx = ctx.with_prepared_params(
-                vec![tidb_datatype::Datum::Null; tidb_executor::parsed_parameter_count(stmt)]
-                    .into(),
-            );
-        }
         tidb_executor::table_privilege::required_table_privileges(
             stmt,
             &self.vars.current_db,
@@ -520,16 +548,16 @@ impl Session {
                         dml,
                         catalog,
                         &self.vars.current_db,
-                        &ctx,
+                        ctx,
                     )
                 })
             },
             |query| {
                 self.with_planning_catalog(|catalog| {
-                    tidb_executor::driver::query_visit_info(query, catalog, &self.vars.current_db, &ctx)
+                    tidb_executor::driver::query_visit_info(query, catalog, &self.vars.current_db, ctx)
                 })
             },
-            |stmt| self.statement_visit_infos(stmt, &ctx),
+            |stmt| self.statement_visit_infos(stmt, ctx),
         )
     }
 

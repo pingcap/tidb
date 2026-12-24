@@ -142,7 +142,7 @@ pub(super) fn materialize_physical_expression(expression: &mut Expression) {
     }
 }
 
-pub(crate) use tidb_planner::optimize::{BuildVisits, ScalarSubqueryEvalCtx};
+pub(crate) use tidb_planner::optimize::{BuildVisits, ScalarSubqueryPlan};
 
 /// Go `optimizeForTest`'s build and optimize: the logical plan (whose
 /// output names Go's tests read) and the physical plan.

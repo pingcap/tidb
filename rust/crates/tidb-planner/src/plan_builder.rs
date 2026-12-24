@@ -4437,7 +4437,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if !is_for_update_read_in_explicit_txn && !self.can_expand_ast {
             crate::access_path::filter_path_by_isolation_read(
                 &mut paths,
-                &table.table_name(),
+                &visible_table,
                 &data_source.db_name,
                 &self.isolation_read,
                 self.mpp_warning_sink,
@@ -4495,7 +4495,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if !table.partition_definition_ids().is_empty()
             && self.opt_flag & flags::PARTITION_PROCESSOR == 0
         {
-            self.set_extra_phys_tbl_id_cols(&mut child, &mut BTreeMap::new());
+            self.set_extra_phys_tbl_id_cols(&mut child, &|_| false, &mut BTreeMap::new());
         }
         let mut union_scan = tidb_planner_core_operator_logicalop::LogicalUnionScan::new(
             self.base(tidb_planner_core_operator_logicalop::LogicalUnionScan::TYPE),

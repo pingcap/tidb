@@ -422,6 +422,11 @@ fn collect_filters_for_mv_index_mutations(
     (access_filters, mv_col_offset, mutations)
 }
 
+/// Go `path.NoncacheableReason` of the data source's own path over the index.
+pub(super) fn noncacheable_reason(ds: &DataSource, index_id: i64) -> Option<String> {
+    ds.path_by_index_id(index_id).and_then(|path| path.noncacheable_reason.clone())
+}
+
 /// Go `buildPartialPath4MVIndex`: one partial path over the MV index whose
 /// access filters must ALL become access conditions.
 fn build_partial_path_for_mv_index(
@@ -474,6 +479,8 @@ fn build_partial_path_for_mv_index(
         // Go never sets CountAfterIndex on an MV partial path.
         count_after_index: Some(0.0),
         is_single_scan: Some(false),
+        // Go `buildPartialPaths4MVIndexWithPath`.
+        noncacheable_reason: noncacheable_reason(ds, index.read().id),
         ..AccessPath::index_path(index.clone())
     };
     let rows = estimate_partial_index_ranges(ds, &path, ctx)?;

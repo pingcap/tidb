@@ -180,6 +180,7 @@ impl<'s> ClusterServerSession<'s> {
                                 write.render(commit_details.as_ref())
                             })
                             .map(|(columns, rows)| StmtOutput::Rows { columns, rows });
+                        self.session.drain_eval_warnings(write.statement_context());
                         self.session
                             .finish_statement_execution(rendered)
                             .map_err(|error| self.record_statement_failure(sql_query_error(error)))?

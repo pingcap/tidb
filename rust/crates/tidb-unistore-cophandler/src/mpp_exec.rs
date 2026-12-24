@@ -919,10 +919,9 @@ impl<'a> IndexScanExec<'a> {
             }
         }
         let mut row = Vec::with_capacity(self.num_columns);
-        for (offset, value) in values.iter().enumerate() {
-            let Some(field_type) = self.base.field_types.get(offset) else {
-                return Err(other("decoded index entry exceeds its executor schema".to_owned()));
-            };
+        // Go decodes only `i < len(e.fieldTypes)`: an entry may hold more than
+        // the scan asks for, as a handle that the index also has as a column.
+        for (value, field_type) in values.iter().zip(&self.base.field_types) {
             row.push(
                 tidb_tablecodec::decode_column_value(value, field_type, Some(&self.time_zone))
                     .map_err(|error| other(format!("invalid index column: {error:?}")))?,
@@ -1589,7 +1588,7 @@ impl<'a> AggExec<'a> {
                 _ => break,
             };
             for row in &chk {
-                aggregator.update(row).map_err(MppExecError::Other)?;
+                aggregator.update(row)?;
             }
         }
         let mut chk = aggregator.finish();

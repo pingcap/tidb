@@ -4791,21 +4791,21 @@ pub fn get_stream_aggs(
     prefer_agg_type: u32,
     allow_distinct_agg_push_down: bool,
     skip_scan_session: &dyn Fn() -> bool,
-) -> Vec<PhysicalPlan> {
+) -> Option<Vec<PhysicalPlan>> {
     // TODO: support CopTiFlash task type in stream agg
     if prop.is_flash_prop() {
-        return Vec::new();
+        return None;
     }
     let (all, desc) = prop.all_same_order();
     if !all {
-        return Vec::new();
+        return None;
     }
     if agg
         .agg_funcs
         .iter()
         .any(|func| func.mode == tidb_expression_aggregation::AggFunctionMode::Final)
     {
-        return Vec::new();
+        return None;
     }
     // go warns the MPP agg hint over a non-MPP task and ignores the hint
     // (oracle g-hint: MPP_1PHASE_AGG over a Root-task aggregate answers the
@@ -4843,7 +4843,7 @@ pub fn get_stream_aggs(
             .iter()
             .all(|item| matches!(item, tidb_expr::expression::Expression::Constant(_)));
     if !group_less && group_by_cols.len() != agg.group_by_items.len() {
-        return Vec::new();
+        return None;
     }
     let row_count = agg
         .base
@@ -4989,7 +4989,7 @@ pub fn get_stream_aggs(
             }
         }
     }
-    stream_aggs
+    Some(stream_aggs)
 }
 
 /// Go `getSkipScanAggRequirement` (5d9691285f3): whether the aggregates can

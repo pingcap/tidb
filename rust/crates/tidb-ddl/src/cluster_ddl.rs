@@ -225,7 +225,7 @@ fn rewrite_partition_query_string(
         .iter_deref()
         .partition(|column| !column.read().hidden);
     columns.extend(hidden);
-    let spec = tidb_table::table_from_meta::partition_spec_for(&columns, &partition.read())
+    let spec = tidb_table::table_from_meta::partition_spec_for(info.name.original(), &columns, &partition.read())
         .map_err(DdlAdmissionError::from_mysql_error)?;
     let definitions = tidb_ddl_build::table_partition::append_partition_defs(
         &partition.read().definitions.snapshot(),
@@ -5713,7 +5713,7 @@ fn stored_partition_spec(
         ))
     })?;
     let columns = stored.columns.iter_deref().collect::<Vec<_>>();
-    tidb_table::table_from_meta::partition_spec_for(&columns, &partition.read())
+    tidb_table::table_from_meta::partition_spec_for(stored.name.original(), &columns, &partition.read())
         .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error)))
 }
 

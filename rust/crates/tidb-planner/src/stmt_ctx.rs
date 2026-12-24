@@ -217,6 +217,9 @@ impl crate::optimizer::OptimizeContext for StmtContext {
     fn no_index_merge_hint(&self) -> bool {
         StmtContext::no_index_merge_hint(self)
     }
+    fn straight_join_order(&self) -> bool {
+        StmtContext::straight_join_order(self)
+    }
     fn in_explain_stmt(&self) -> bool {
         StmtContext::in_explain_stmt(self)
     }
@@ -282,6 +285,9 @@ impl crate::optimizer::OptimizeContext for StmtContext {
     }
     fn get_index_force(&self) -> bool {
         StmtContext::get_index_force(self)
+    }
+    fn traces_plan_cost(&self) -> bool {
+        self.explain_format() == Some(tidb_sessionctx::explain_format::ExplainFormat::CostTrace)
     }
     fn enable_skew_distinct_agg(&self) -> bool {
         StmtContext::enable_skew_distinct_agg(self)

@@ -75,6 +75,15 @@ fn is_false_constant(expression: &Expression) -> bool {
     matches!(constant.value, Datum::Null | Datum::Int(0) | Datum::UInt(0))
 }
 
+/// Go `EvalBool` over one constant condition, a mutable one by its current
+/// value; `None` is its error.
+fn constant_truth(builder: &dyn FunctionBuilder, condition: &Expression) -> Option<bool> {
+    let ctx = builder.fold_context();
+    let value = condition.eval(ctx, tidb_chunk::row::Row::empty()).ok()?;
+    let truth = crate::coerce::truthy_in(&value, ctx).ok()?;
+    Some(truth == Some(true))
+}
+
 fn equal_column_constant(expression: &Expression) -> Option<(&Column, &Constant)> {
     let Expression::ScalarFunction(function) = expression else {
         return None;
@@ -211,7 +220,15 @@ fn propagate_constant_equalities(
             if visited.get(offset).copied().unwrap_or(false) {
                 continue;
             }
-            if is_false_constant(&conditions[offset]) {
+            // Go: "check if this CNF item is a false constant. If so, we will
+            // set the whole condition to false."
+            if matches!(conditions[offset], Expression::Constant(_)) {
+                visited[offset] = true;
+                match constant_truth(builder, &conditions[offset]) {
+                    Some(true) => continue,
+                    Some(false) => {}
+                    None => return skip_reason,
+                }
                 if maybe_over_optimized_4_plan_cache(use_plan_cache, conditions) {
                     skip_reason =
                         Some("some parameters may be overwritten when constant propagation");
@@ -575,6 +592,7 @@ fn try_replace_column(
     reason = "the large Option<Constant> Err payload is the source shape"
 )]
 fn pick_outer_constants(
+    builder: &dyn FunctionBuilder,
     conditions: &[Expression],
     visited: &mut [bool],
     outer: &Schema,
@@ -585,8 +603,13 @@ fn pick_outer_constants(
         if visited[offset] {
             continue;
         }
-        if is_false_constant(condition) {
-            return Err(None);
+        if let Expression::Constant(constant) = condition {
+            visited[offset] = true;
+            match constant_truth(builder, condition) {
+                Some(true) => continue,
+                Some(false) => return Err(Some(constant.clone())),
+                None => return Ok(()),
+            }
         }
         let Some((column, constant)) = equal_column_constant(condition) else {
             continue;
@@ -623,6 +646,7 @@ fn propagate_outer_constants(
     for _ in 0..MAX_PROPAGATE_COLUMNS {
         let mut fresh = Vec::new();
         if let Err(conflict) = pick_outer_constants(
+            builder,
             filter_conditions,
             &mut filter_visited,
             outer,
@@ -639,6 +663,7 @@ fn propagate_outer_constants(
             return skip_reason;
         }
         if let Err(conflict) = pick_outer_constants(
+            builder,
             join_conditions,
             &mut join_visited,
             outer,
@@ -823,7 +848,7 @@ fn solve(
     }
     if !keep_join_keys {
         let has_work = conditions.iter().any(|c| {
-            is_false_constant(c)
+            matches!(c, Expression::Constant(_))
                 || equal_column_constant(c).is_some()
                 || column_equality(c).is_some()
                 || matches!(

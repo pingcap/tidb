@@ -309,18 +309,15 @@ impl DistAggregator {
         ctx: &dyn Columns,
         zone: &SessionTimeZone,
         row: &[Datum],
-    ) -> Result<(), String> {
+    ) -> Result<(), DistAggregateError> {
         if row.len() != self.row.len() {
-            return Err("aggregate row does not match input schema".to_owned());
+            return Err(DistAggregateError::Other("aggregate row does not match input schema".to_owned()));
         }
         self.row.set_datums(row);
         let keys = self
             .group_by
             .iter()
-            .map(|expr| {
-                expr.eval(ctx, self.row.to_row())
-                    .map_err(|error| DistAggregateError::from(error).to_string())
-            })
+            .map(|expr| expr.eval(ctx, self.row.to_row()))
             .collect::<Result<Vec<_>, _>>()?;
         let (key, err) = tidb_codec::encode_value_in_timezone_with_error(zone, &keys);
         // Go `err = sc.HandleError(err)`: a truncated decimal key follows the
@@ -328,9 +325,8 @@ impl DistAggregator {
         match err {
             Ok(()) => {}
             Err(tidb_codec::CodecError::DecimalTruncated) => ctx
-                .handle_truncate_error(tidb_datatype::types_errors::ERR_TRUNCATED.gen_with_stack_by_args(&[]))
-                .map_err(|error| format!("encode group key failed: {error:?}"))?,
-            Err(error) => return Err(format!("encode group key failed: {error:?}")),
+                .handle_truncate_error(tidb_datatype::types_errors::ERR_TRUNCATED.gen_with_stack_by_args(&[]))?,
+            Err(error) => return Err(DistAggregateError::Other(format!("encode group key failed: {error:?}"))),
         }
         let functions = &self.functions;
         let groups = &mut self.groups;
@@ -339,9 +335,7 @@ impl DistAggregator {
             groups.len() - 1
         });
         for (function, value) in self.functions.iter().zip(self.groups[index].1.iter_mut()) {
-            function
-                .update(value, ctx, self.row.to_row())
-                .map_err(|error| error.to_string())?;
+            function.update(value, ctx, self.row.to_row())?;
         }
         Ok(())
     }
@@ -434,6 +428,8 @@ pub enum DistAggregateError {
     Datum(tidb_datatype::DatumValueError),
     /// Checked numeric accumulation failure.
     Arithmetic(tidb_datatype::DatumArithmeticError),
+    /// A malformed row or group key.
+    Other(String),
 }
 
 impl From<EvalError> for DistAggregateError {
@@ -459,6 +455,7 @@ impl std::fmt::Display for DistAggregateError {
                     .fmt(f)
             }
             Self::Arithmetic(error) => error.fmt(f),
+            Self::Other(message) => f.write_str(message),
         }
     }
 }

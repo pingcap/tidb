@@ -969,6 +969,10 @@ struct StmtCells {
     message: Mutex<String>,
     /// Go `SessionVars.PlannerSelectBlockAsName`, set by the plan builder.
     block_as_names: Mutex<Vec<(String, String)>>,
+    /// Go `SessionVars.MapScalarSubQ`: the plans of the scalar subqueries
+    /// evaluated while this statement was planned, until its process info
+    /// takes them.
+    scalar_subqueries: Mutex<Vec<tidb_stmtctx::StoredPlan>>,
     /// The memory-table rows this statement's scans read and the requests
     /// still waiting for the session to retrieve them: the executor's
     /// `mem_table_retrieval::MemTableRetrieval` (Go `memTableRetriever` is
@@ -1093,6 +1097,7 @@ impl StmtCells {
             extra_warnings: Default::default(),
             message: Default::default(),
             block_as_names: Default::default(),
+            scalar_subqueries: Default::default(),
             mem_table_retrieval: Default::default(),
             show_retrieval: Default::default(),
             cop_batch_warnings: Default::default(),
@@ -1134,6 +1139,7 @@ impl StmtCells {
                 .clear();
         });
         self.block_as_names.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        self.scalar_subqueries.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         reset_in(&mut self.mem_table_retrieval, |lock| {
             let _ = lock.take();
         });
@@ -2911,6 +2917,9 @@ pub struct StmtContextData {
     /// Go `StmtCtx.NoIndexMergeHint`: `NO_INDEX_MERGE()` forbids IndexMerge
     /// paths even when a `USE_INDEX_MERGE` hint names them.
     no_index_merge_hint: bool,
+    /// Go `StmtHints.StraightJoinOrder`: the statement's `STRAIGHT_JOIN()`
+    /// hint, which keeps every join of the statement in its written order.
+    straight_join_order: bool,
     /// Whether the published process info renders `BriefBinaryPlan`. Go
     /// drops the plan detail for a binary-protocol EXECUTE (`executeStmtImpl`,
     /// `pkg/session/session.go`: "for exec-stmt on bin-protocol, ignore the
@@ -3674,6 +3683,13 @@ context_configuration! {
     #[must_use]
     pub fn with_no_index_merge_hint(mut self, hinted: bool) -> Self {
         self.no_index_merge_hint = hinted;
+        self
+    }
+
+    /// Records the statement's `STRAIGHT_JOIN()` hint.
+    #[must_use]
+    pub fn with_straight_join_order(mut self, hinted: bool) -> Self {
+        self.straight_join_order = hinted;
         self
     }
 
@@ -4997,6 +5013,7 @@ statement_context_fields! {
             // Go `vardef.DefTiDBEnableIndexMerge = true`.
             index_merge: true,
             no_index_merge_hint: false,
+            straight_join_order: false,
             publish_brief_binary_plan: true,
             in_execute: false,
             cached_plan_digest: None,
@@ -5144,6 +5161,12 @@ impl StmtContext {
     pub fn with_explain_format(mut self, format: crate::explain_format::ExplainFormat) -> Self {
         self.explain_format = Some(format);
         self
+    }
+
+    /// Go `StmtCtx.ExplainFormat`: `None` outside an EXPLAIN.
+    #[must_use]
+    pub fn explain_format(&self) -> Option<crate::explain_format::ExplainFormat> {
+        self.explain_format
     }
 
     /// Records the hints written in an EXPLAIN's target statement.
@@ -7105,6 +7128,18 @@ impl StmtContext {
         self
     }
 
+    /// Go `SessionVars.RegisterScalarSubQ`, for every scalar subquery the
+    /// statement's plan was built with.
+    pub fn set_scalar_subqueries(&self, plans: Vec<tidb_stmtctx::StoredPlan>) {
+        *self.cells.scalar_subqueries.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = plans;
+    }
+
+    /// Hands over the plans [`Self::set_scalar_subqueries`] left.
+    #[must_use]
+    pub fn take_scalar_subqueries(&self) -> Vec<tidb_stmtctx::StoredPlan> {
+        std::mem::take(&mut self.cells.scalar_subqueries.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
     /// The cached plan's normalized form and digest, when this statement
     /// runs a cached plan.
     #[must_use]
@@ -7213,6 +7248,12 @@ impl StmtContext {
     #[must_use]
     pub fn no_index_merge_hint(&self) -> bool {
         self.no_index_merge_hint
+    }
+
+    /// Go `StmtCtx.StraightJoinOrder`.
+    #[must_use]
+    pub fn straight_join_order(&self) -> bool {
+        self.straight_join_order
     }
 
     /// Go `SessionVars.IsDynamicPartitionPruneEnabled()`, inverted:

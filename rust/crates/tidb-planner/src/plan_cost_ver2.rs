@@ -186,6 +186,27 @@ pub enum NetOwner {
 }
 
 impl Ver2Factors {
+    /// Go `costVer2Factors.tolist`.
+    pub(crate) fn tolist(&self) -> [&CostVer2Factor; 15] {
+        [
+            &self.tidb_temp,
+            &self.tikv_scan,
+            &self.tikv_desc_scan,
+            &self.tiflash_scan,
+            &self.tidb_cpu,
+            &self.tikv_cpu,
+            &self.tiflash_cpu,
+            &self.tidb_to_kv_net,
+            &self.tidb_to_flash_net,
+            &self.tiflash_mpp_net,
+            &self.tidb_mem,
+            &self.tikv_mem,
+            &self.tiflash_mem,
+            &self.tidb_disk,
+            &self.tidb_request,
+        ]
+    }
+
     /// `getTaskCPUFactorVer2`.
     #[must_use]
     pub const fn task_cpu(&self, task_type: TaskType) -> &CostVer2Factor {
@@ -1423,6 +1444,9 @@ pub struct HashJoinInput {
     pub num_probe_keys: usize,
     /// `p.Concurrency`, used by a TiDB hash join.
     pub tidb_concurrency: f64,
+    /// `p.JoinType == base.FullOuterJoin`: the probe tail also scans the
+    /// build rows, to return the unmatched ones.
+    pub is_full_outer: bool,
 }
 
 /// The MPP hash-join concurrency, an empirical value in the source.
@@ -1459,13 +1483,20 @@ pub fn hash_join_cost(
     );
     let probe_filter = filter_cost(option, probe_rows, probe_filters, cpu_factor);
     let probe_hash = hash_probe_cost(option, probe_rows, input.num_probe_keys as f64, cpu_factor);
+    let scan_build_side = if input.is_full_outer {
+        new_cost_ver2(option, cpu_factor, build_rows * cpu_factor.value(), || {
+            format!("scanBuildUnmatched({build_rows}*{cpu_factor})")
+        })
+    } else {
+        new_zero_cost_ver2(trace_cost(option))
+    };
 
     let cost = if matches!(task_type, TaskType::Mpp) {
         sum_cost_ver2(&[
             build_child_cost.clone(),
             probe_child_cost.clone(),
             div_cost_ver2(
-                &sum_cost_ver2(&[build_hash, build_filter, probe_hash, probe_filter]),
+                &sum_cost_ver2(&[build_hash, build_filter, probe_hash, probe_filter, scan_build_side]),
                 MPP_CONCURRENCY,
             ),
         ])
@@ -1480,7 +1511,7 @@ pub fn hash_join_cost(
             build_hash,
             build_filter,
             div_cost_ver2(
-                &sum_cost_ver2(&[probe_filter, probe_hash]),
+                &sum_cost_ver2(&[probe_filter, probe_hash, scan_build_side]),
                 input.tidb_concurrency,
             ),
         ])

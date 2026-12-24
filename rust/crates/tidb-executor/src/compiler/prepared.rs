@@ -312,6 +312,7 @@ pub trait PrepareExec: super::CompilerSession {
                         planner_context,
                     )
                 })?;
+                self.drain_eval_warnings(planner_context);
             }
             // Go `GeneratePlanCacheStmtWithAST` builds this plan with
             // every marker's `Datum.SetNull()` and `InExecute = false`;
@@ -339,6 +340,7 @@ pub trait PrepareExec: super::CompilerSession {
                 }) {
                     return Err(error);
                 }
+                self.drain_eval_warnings(&ctx);
             }
             _ => {}
         }
@@ -492,7 +494,11 @@ pub trait PrepareExec: super::CompilerSession {
         let validated_query = self.prepare_validated_query(&statement)?;
         // Build statement-local planner state before locking the catalog: the
         // context's sequence/key-decode snapshots consult that same catalog.
-        let planner_context = self.statement_context(false);
+        // It is PREPARE's own context (Go `ResetContextOfStmt`'s default
+        // arm), which ignores truncation.
+        let planner_context = self
+            .statement_context(false)
+            .with_truncate_level(tidb_exprctx::ErrorLevel::Ignore);
         // Go `GeneratePlanCacheStmtWithAST` runs `CacheableWithCtx` here, at
         // PREPARE, and stores the verdict on the `PlanCacheStmt`.
         // Go's PREPARE preprocesses against the session's infoschema, LOCAL
@@ -502,8 +508,17 @@ pub trait PrepareExec: super::CompilerSession {
             Some(catalog) => catalog,
             None => self.with_catalog_scope(true, |catalog| Ok(catalog.clone()))?,
         };
-        let (cacheable, select_plan, dml_plan, skip_reason) = {
+        let (cacheable, select_plan, dml_plan) = {
             let cacheable = self.prepared_statement_cacheable(&mut statement, &catalog);
+            // go's plan cache records the refusal as a statement warning at
+            // PREPARE too (oracle m21: PREPARE st3 FROM 'CREATE TABLE ...'
+            // answers (ok) with `skip prepared plan-cache: not a
+            // SELECT/UPDATE/INSERT/DELETE/SET statement`), before the build's
+            // own warnings.
+            if let Err(reason) = &cacheable {
+                let message = format!("skip prepared plan-cache: {reason}");
+                self.append_sql_warning(tidb_context::SqlWarn::with_code(tidb_context::WarningLevel::Warning, 1105, message));
+            }
             self.check_prepare_plan(validated_query.as_ref(), param_count, &catalog, &planner_context)?;
             // Go `GeneratePlanCacheStmtWithAST` keys the entry on the tables
             // the build resolved (`StmtCtx.RelatedTableIDs`), a view's base
@@ -517,14 +532,6 @@ pub trait PrepareExec: super::CompilerSession {
                     Some(tidb_infoschema::CatalogTableKey::new(database, &name))
                 })
                 .collect();
-            // go's plan cache records the refusal as a statement warning at
-            // PREPARE too (oracle m21: PREPARE st3 FROM 'CREATE TABLE ...'
-            // answers (ok) with `skip prepared plan-cache: not a
-            // SELECT/UPDATE/INSERT/DELETE/SET statement`).
-            let skip_reason = cacheable
-                .as_ref()
-                .err()
-                .map(|reason| format!("skip prepared plan-cache: {reason}"));
             let select_plan = if cacheable.is_ok() {
                 crate::build_prepared_select_plan(
                     &statement,
@@ -548,15 +555,8 @@ pub trait PrepareExec: super::CompilerSession {
             } else {
                 None
             };
-            (cacheable, select_plan, dml_plan, skip_reason)
+            (cacheable, select_plan, dml_plan)
         };
-        // go's plan cache records the refusal as a statement warning at
-        // PREPARE too (oracle m21: PREPARE st3 FROM 'CREATE TABLE ...'
-        // answers (ok) with `skip prepared plan-cache: not a
-        // SELECT/UPDATE/INSERT/DELETE/SET statement`).
-        if let Some(reason) = skip_reason {
-            self.append_sql_warning(tidb_context::SqlWarn::with_code(tidb_context::WarningLevel::Warning, 1105, reason));
-        }
         // Only a statement that CARRIES markers is ever restored (that is what
         // binding does), so only that statement needs its column names pinned
         // against the restore. A marker-free statement keeps the text the user
@@ -572,7 +572,7 @@ pub trait PrepareExec: super::CompilerSession {
             Some(bound @ tidb_ast::Stmt::Dml(_)) => bound,
             _ => &statement,
         };
-        let privilege_requests = self.collect_table_privileges(built, true)?;
+        let privilege_requests = self.collect_prepared_privileges(built, true)?;
         // Go `GeneratePlanCacheStmtWithAST` ends with `checkPreparedPriv`:
         // PREPARE itself is refused without the statement's privileges.
         self.check_table_privilege_requests(&privilege_requests)?;

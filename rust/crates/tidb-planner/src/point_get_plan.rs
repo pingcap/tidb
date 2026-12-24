@@ -537,7 +537,7 @@ fn build_fast_point_physical_plan(
     let output = if dml_source {
         fast_dml_point_output(table)
     } else {
-        let Some(output) = fast_point_output(select, &scope) else {
+        let Some(output) = fast_point_output(select, &scope, table) else {
             return Ok(None);
         };
         output
@@ -619,7 +619,9 @@ fn build_fast_point_physical_plan(
                         _ => Err(DriverError::unsupported("invalid partition batch handle")),
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                table.handle_partition_routes(&handles, &scope.zone, ctx)
+                table
+                    .handle_partition_routes(&handles, &scope.zone, ctx)
+                    .map_err(tidb_driver_error::ExecError::from)?
             } else {
                 let offsets = match &batch.index {
                     Some((index_id, _)) => {
@@ -639,7 +641,8 @@ fn build_fast_point_physical_plan(
                         for (offset, value) in offsets.iter().zip(values) {
                             *row.get_mut(*offset)? = value.clone();
                         }
-                        table.row_partition_route(&row, ctx)
+                        // Go `getPartitionIdxs` skips a key on any routing error.
+                        table.row_partition_route(&row, ctx).ok().flatten()
                     })
                     .collect()
             };
@@ -736,9 +739,6 @@ fn build_fast_point_physical_plan(
         }
         return Ok(None);
     };
-    if !point_get_consumes_where(select, table, columns, &scope.zone) {
-        return Ok(None);
-    }
     // Go `tryPointGetPlan` plans partitioned tables too. This fast path
     // keeps the global unique index, whose entry records the row's
     // partition, and an integer handle pin, which the executor routes by the
@@ -910,6 +910,18 @@ impl<'a> LatestPublicIndexes<'a> {
     }
 }
 
+/// The output entry of `_tidb_rowid` (Go `NewExtraHandleColInfo`), which only
+/// a table without another handle has; its offset follows the stored columns.
+fn extra_handle_output(table: &TableCommon) -> Option<(usize, FieldType)> {
+    (table.pk_handle_offset().is_none() && table.common_handle_offsets().is_empty()).then(|| {
+        (
+            table.columns().len(),
+            FieldType::new(tidb_datatype::FieldTypeCode::LongLong)
+                .with_flags(tidb_datatype::FieldTypeFlags::NOT_NULL),
+        )
+    })
+}
+
 fn fast_dml_point_output(table: &TableCommon) -> FastPointOutput {
     let mut offsets = (0..table.columns().len()).collect::<Vec<_>>();
     let mut columns = table
@@ -920,13 +932,9 @@ fn fast_dml_point_output(table: &TableCommon) -> FastPointOutput {
             (column.name.original().to_owned(), column.field_type.clone())
         })
         .collect::<Vec<_>>();
-    if table.pk_handle_offset().is_none() && table.common_handle_offsets().is_empty() {
-        offsets.push(table.columns().len());
-        columns.push((
-            tidb_model::column::EXTRA_HANDLE_NAME.to_owned(),
-            FieldType::new(tidb_datatype::FieldTypeCode::LongLong)
-                .with_flags(tidb_datatype::FieldTypeFlags::NOT_NULL),
-        ));
+    if let Some((offset, field_type)) = extra_handle_output(table) {
+        offsets.push(offset);
+        columns.push((tidb_model::column::EXTRA_HANDLE_NAME.to_owned(), field_type));
     }
     FastPointOutput {
         offsets,
@@ -947,7 +955,11 @@ pub fn point_get_column_path(path: &[tidb_ast::Name]) -> &[tidb_ast::Name] {
 
 /// The output a fast point-get of `select` returns, when its fields are
 /// plain columns of the scope's table.
-pub fn fast_point_output(select: &tidb_ast::SelectStmt, scope: &FromScope) -> Option<FastPointOutput> {
+fn fast_point_output(
+    select: &tidb_ast::SelectStmt,
+    scope: &FromScope,
+    table: &TableCommon,
+) -> Option<FastPointOutput> {
     let resolver = ScopeResolver { scope };
     let fields = select.fields.fields();
     let width = fields.len()
@@ -964,7 +976,22 @@ pub fn fast_point_output(select: &tidb_ast::SelectStmt, scope: &FromScope) -> Op
                 expr: expr @ tidb_ast::Expr::Column(path),
                 alias,
             } => {
-                let (offset, field_type, _) = resolver.resolve(point_get_column_path(path))?;
+                let path = point_get_column_path(path);
+                // Go `findCol` answers `_tidb_rowid` before the stored columns.
+                let row_id = path
+                    .split_last()
+                    .filter(|(name, _)| name.go_lower_eq(tidb_model::column::EXTRA_HANDLE_NAME))
+                    .and_then(|(_, table_name)| {
+                        table_name
+                            .iter()
+                            .all(|name| scope.tables[0].name.go_lower_eq(name))
+                            .then(|| extra_handle_output(table))
+                            .flatten()
+                    });
+                let (offset, field_type) = match row_id {
+                    Some(row_id) => row_id,
+                    None => resolver.resolve(path).map(|(offset, field_type, _)| (offset, field_type))?,
+                };
                 let name = alias.as_deref().map(str::to_owned).unwrap_or_else(|| {
                     default_field_display_name(&select.fields, field_index, expr)
                 });
@@ -1022,71 +1049,6 @@ pub fn fast_point_output(select: &tidb_ast::SelectStmt, scope: &FromScope) -> Op
         columns,
         table_alias: scope.tables.first()?.name.clone(),
     })
-}
-
-fn point_get_consumes_where(
-    select: &tidb_ast::SelectStmt,
-    table: &TableCommon,
-    columns: &[(String, FieldType)],
-    zone: &tidb_datatype::SessionTimeZone,
-) -> bool {
-    point_get_predicate_is_consumed(
-        select.where_clause.as_ref(),
-        table,
-        columns,
-        zone,
-        sole_table_ref(&select.from).map_or(&[][..], |table_ref| table_ref.partitions.as_slice()),
-    )
-}
-
-/// Whether the point-get key consumes the whole `where_clause`.
-pub fn point_get_predicate_is_consumed(
-    where_clause: Option<&tidb_ast::Expr>,
-    table: &TableCommon,
-    columns: &[(String, FieldType)],
-    zone: &tidb_datatype::SessionTimeZone,
-    named_partitions: &[String],
-) -> bool {
-    let Some(where_clause) = where_clause else {
-        return false;
-    };
-    let mut pairs = Vec::new();
-    if !get_name_value_pairs(where_clause, &mut pairs, zone) || pairs.is_empty() {
-        return false;
-    }
-    let key_matches = |offsets: &[usize]| {
-        offsets.len() == pairs.len()
-            && offsets.iter().all(|offset| {
-                columns
-                    .get(*offset)
-                    .is_some_and(|(name, _)| pairs.iter().any(|pair| pair.column.go_lower_eq(name)))
-            })
-    };
-    if table
-        .pk_handle_offset()
-        .is_some_and(|offset| key_matches(std::slice::from_ref(&offset)))
-        || key_matches(table.common_handle_offsets())
-    {
-        return true;
-    }
-    // The extra handle pins a row as completely as an integer primary key
-    // does, so Go's point plan over `_tidb_rowid = c` carries no `Selection`
-    // either -- its recorded plan for `select * from t where _tidb_rowid = 0`
-    // is a bare `Point_Get table:t handle:0`.
-    if table.pk_handle_offset().is_none()
-        && table.common_handle_offsets().is_empty()
-        && (table.partition().is_none() || named_partitions.len() == 1)
-        && pairs.len() == 1
-        && pairs[0]
-            .column
-            .go_lower_eq(tidb_model::column::EXTRA_HANDLE_NAME)
-    {
-        return true;
-    }
-    let matches_unique_index = table
-        .point_get_indexes()
-        .any(|index| index.read().unique && !index.has_prefix() && key_matches(&index.column_offsets));
-    matches_unique_index
 }
 
 /// [`single_table_ref`] WITHOUT its fast-path refusal: the one table a `FROM`
@@ -1265,9 +1227,41 @@ fn batch_key_value(
     }
 }
 
+/// Go's `name != "" && name != tblAlias.L` test: a column qualified by another
+/// name than the table's alias (or its name when it has none) declines the
+/// fast plan, and the ordinary planner reports the unknown column (1054).
+fn names_the_table(table_ref: Option<&tidb_ast::TableRef>, qualifier: Option<&str>) -> bool {
+    let (Some(table_ref), Some(qualifier)) = (table_ref, qualifier) else {
+        return true;
+    };
+    table_ref
+        .alias
+        .as_deref()
+        .or_else(|| table_ref.name.last().map(|part| part.as_str()))
+        .is_some_and(|visible| qualifier.go_lower_eq(visible))
+}
+
+/// The column `path` names, when it belongs to the statement's table.
+fn own_column<'a>(
+    table_ref: Option<&tidb_ast::TableRef>,
+    path: &'a [tidb_ast::Name],
+) -> Option<&'a tidb_ast::Name> {
+    let (name, qualifiers) = path.split_last()?;
+    names_the_table(table_ref, qualifiers.last().map(|part| part.as_str())).then_some(name)
+}
+
+/// Go `HasPrefixIndex()` of the clustered primary key: its handle holds only
+/// the leading part of the value, so a value does not name a handle.
+fn has_prefix_common_handle(table: &TableCommon) -> bool {
+    table
+        .common_handle_prefix_lengths()
+        .iter()
+        .any(|length| *length != tidb_datatype::UNSPECIFIED_LENGTH)
+}
+
 /// Go `tryWhereIn2BatchPointGet`: a batch point-get plan for `select` over
 /// `table`, when its predicate is an IN over a unique key.
-pub fn try_batch_point_get_stmt(
+fn try_batch_point_get_stmt(
     select: &PointPlanStmt<'_>,
     table: &TableCommon,
     columns: &[(String, FieldType)],
@@ -1302,7 +1296,7 @@ pub fn try_batch_point_get_stmt(
             let tidb_ast::Expr::Column(path) = column else {
                 return Ok(None);
             };
-            let Some(name) = path.last() else {
+            let Some(name) = own_column(select.table_ref, path) else {
                 return Ok(None);
             };
             names.push(name);
@@ -1312,7 +1306,7 @@ pub fn try_batch_point_get_stmt(
         // record handle itself, so it can use the same direct lookup source as
         // a unique index without manufacturing a redundant index entry.
         let common_offsets = table.common_handle_offsets().to_vec();
-        if common_offsets.len() == names.len() {
+        if common_offsets.len() == names.len() && !has_prefix_common_handle(table) {
             let mut positions = Vec::with_capacity(common_offsets.len());
             for offset in &common_offsets {
                 let Some((column_name, _)) = columns.get(*offset) else {
@@ -1449,7 +1443,7 @@ pub fn try_batch_point_get_stmt(
     let tidb_ast::Expr::Column(path) = &**expr else {
         return Ok(None);
     };
-    let Some(name) = path.last() else {
+    let Some(name) = own_column(select.table_ref, path) else {
         return Ok(None);
     };
 
@@ -1870,19 +1864,10 @@ pub fn try_point_get(
     let mut pairs = Vec::new();
     let walked = match statement {
         Some(ctx) => {
-            let visible = select.table_ref.map(|table_ref| {
-                table_ref
-                    .alias
-                    .as_deref()
-                    .or_else(|| table_ref.name.last().map(|part| part.as_str()))
-                    .unwrap_or_default()
-            });
             point_equal_pairs_visiting(where_clause, &mut pairs, zone, &[], &mut |pair| {
                 // Go declines a foreign qualifier before converting the pair.
-                if let (Some(visible), Some(qualifier)) = (visible, pair.table.as_deref()) {
-                    if !qualifier.go_lower_eq(visible) {
-                        return false;
-                    }
+                if !names_the_table(select.table_ref, pair.table.as_deref()) {
+                    return false;
                 }
                 // A pair whose column Go does not find stays unconverted
                 // (`types.NewFieldType(mysql.TypeLonglong)`); the handle arm
@@ -1941,22 +1926,12 @@ pub fn try_point_get(
     // survived: TiDB's own recording gives `Point_Get table:t, partition:p0`
     // for `select *,_tidb_rowid from t partition(p0) where _tidb_rowid=1`,
     // and a `TableRangeScan` for both the bare form and `partition(p0,p1)`.
-    // Go `getNameValuePairs`: a column qualified by any name other than the
-    // table's alias (or its name when it has none) declines the fast plan,
-    // and the ordinary planner then reports the unknown column (1054).
-    if let Some(table_ref) = select.table_ref {
-        let visible = table_ref
-            .alias
-            .as_deref()
-            .or_else(|| table_ref.name.last().map(|part| part.as_str()))
-            .unwrap_or_default();
-        if pairs.iter().any(|pair| {
-            pair.table
-                .as_deref()
-                .is_some_and(|qualifier| !qualifier.go_lower_eq(visible))
-        }) {
-            return Ok(None);
-        }
+    // The statement walk above already declined a foreign qualifier.
+    if pairs
+        .iter()
+        .any(|pair| !names_the_table(select.table_ref, pair.table.as_deref()))
+    {
+        return Ok(None);
     }
     let single_named_partition = select.named_partitions.len() == 1;
     if table.pk_handle_offset().is_none()
@@ -2027,15 +2002,10 @@ pub fn try_point_get(
     // A clustered composite primary key is encoded directly as a common
     // handle rather than materialized as a secondary `Index`. When every
     // handle column is pinned, it is the same one-row lookup as an integer
-    // point get; extra equalities remain in the filter above the source.
+    // point get. Like Go `getIndexValues`, a key matches only when it takes
+    // every pair: nothing above the point get would test the others.
     let common_offsets = table.common_handle_offsets().to_vec();
-    // Go `getIndexValues` declines the clustered primary key too when it has
-    // a prefix column: its handle holds only the leading part of the value.
-    let prefix_common_handle = table
-        .common_handle_prefix_lengths()
-        .iter()
-        .any(|length| *length != tidb_datatype::UNSPECIFIED_LENGTH);
-    if !common_offsets.is_empty() && !prefix_common_handle {
+    if common_offsets.len() == pairs.len() && !has_prefix_common_handle(table) {
         let mut values = Vec::with_capacity(common_offsets.len());
         let mut markers = Vec::with_capacity(common_offsets.len());
         let mut types = Vec::with_capacity(common_offsets.len());
@@ -2064,9 +2034,20 @@ pub fn try_point_get(
         }
     }
 
+    // Go `checkTblIndexForPointPlan` leaves a global index alone while its
+    // table's partitions change.
+    let repartitioning = table.read_meta().get_partition_info().is_some_and(|partition| {
+        let partition = partition.read();
+        !partition.adding_definitions.is_empty()
+            || !partition.new_partition_ids.is_empty()
+            || !partition.dropping_definitions.is_empty()
+    });
     // The unique-index path: every column of some unique index is pinned.
     for index in table.point_get_indexes() {
-        if !index.read().unique {
+        if repartitioning && index.read().global {
+            continue;
+        }
+        if !index.read().unique || index.column_offsets.len() != pairs.len() {
             continue;
         }
         // Go `point_get_plan.go` declines an index with `HasPrefixIndex()`:

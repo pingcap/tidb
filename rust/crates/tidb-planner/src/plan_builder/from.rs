@@ -1858,6 +1858,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     pub(super) fn set_extra_phys_tbl_id_cols(
         &mut self,
         plan: &mut LogicalPlan,
+        locked: &dyn Fn(&tidb_planner_core_operator_logicalop::DataSource) -> bool,
         columns: &mut BTreeMap<i64, Column>,
     ) {
         if let LogicalPlan::DataSource(source) = plan {
@@ -1870,7 +1871,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 .rev()
                 .find(|column| column.id == tidb_model::column::EXTRA_PHYS_TBL_ID)
             {
-                columns.insert(source.table_id(), column.clone());
+                if locked(source) {
+                    columns.insert(source.table_id(), column.clone());
+                }
                 return;
             }
             let mut column = Column::new(
@@ -1905,10 +1908,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             names.push(name);
             source.base.base.set_output_names(names);
             std::sync::Arc::make_mut(&mut source.table_columns).push(column.clone());
-            columns.insert(source.table_id(), column);
+            if locked(source) {
+                columns.insert(source.table_id(), column);
+            }
         } else {
             for child in plan.base_mut().children_mut() {
-                self.set_extra_phys_tbl_id_cols(child, columns);
+                self.set_extra_phys_tbl_id_cols(child, locked, columns);
             }
         }
     }
@@ -1942,7 +1947,20 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .map(|(table_id, handles)| (*table_id, handles.clone()))
             .collect();
         let mut physical_columns = BTreeMap::new();
-        self.set_extra_phys_tbl_id_cols(&mut src, &mut physical_columns);
+        // Go keeps the last `DataSource` of a table, which may be a subquery's:
+        // its column is not in the locked rows, and Go then locks a key of the
+        // logical table, which no row has. Only a locked handle's own
+        // `DataSource` gives the column here.
+        let locked_handles: std::collections::BTreeSet<i64> =
+            tbl_id2_handle
+                .values()
+                .flatten()
+                .flat_map(|handle| (0..handle.num_cols()).map(|idx| handle.get_col(idx).unique_id))
+                .collect();
+        let locked = |source: &tidb_planner_core_operator_logicalop::DataSource| {
+            source.handle_cols.iter().any(|column| locked_handles.contains(&column.unique_id))
+        };
+        self.set_extra_phys_tbl_id_cols(&mut src, &locked, &mut physical_columns);
         let mut lock = LogicalLock::new(self.base(LogicalLock::TYPE), lock_info);
         lock.tbl_id2_phys_tbl_id_col = physical_columns;
         lock.tbl_id2_handle = tbl_id2_handle;

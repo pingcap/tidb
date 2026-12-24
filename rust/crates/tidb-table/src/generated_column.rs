@@ -583,6 +583,10 @@ pub struct TableColumnResolver<'a> {
     /// Go `WithTableInfo`'s `sourceTable` name: the only table qualifier a
     /// column reference may carry.
     source_table: Option<String>,
+    /// Go `FieldName.String()`'s part before the column: the table, with its
+    /// database when the names have one. It is written in an error of the
+    /// expression.
+    qualifier: Option<String>,
     /// The columns successfully resolved, in first-seen order, as (offset,
     /// name). This order IS the namespace the built expression indexes: a
     /// `Column` node's `index` is a position in this list, never a position
@@ -612,6 +616,7 @@ impl<'a> TableColumnResolver<'a> {
             like_default_escape: b'\\',
             current_database: None,
             source_table: None,
+            qualifier: None,
             seen: RefCell::new(Vec::new()),
             missing: RefCell::new(None),
             zone_read: Cell::new(false),
@@ -646,6 +651,14 @@ impl<'a> TableColumnResolver<'a> {
     #[must_use]
     pub fn with_source_table(mut self, table: &str) -> Self {
         self.source_table = Some(table.to_owned());
+        self
+    }
+
+    /// The built columns are named `qualifier.column`, as the ones of Go's
+    /// `ColumnInfos2ColumnsAndNames` are.
+    #[must_use]
+    pub fn with_qualifier(mut self, qualifier: String) -> Self {
+        self.qualifier = Some(qualifier);
         self
     }
 
@@ -715,6 +728,13 @@ impl ColumnResolver for TableColumnResolver<'_> {
     fn like_default_escape(&self) -> u8 {
         self.like_default_escape_read.set(true);
         self.like_default_escape
+    }
+
+    fn orig_name(&self, path: &[tidb_ast::Name]) -> Option<tidb_ast::Name> {
+        let qualifier = self.qualifier.as_ref()?;
+        let name = path.last()?;
+        let name = self.names.iter().find(|candidate| candidate.go_lower_eq(name))?;
+        Some(format!("{qualifier}.{name}").into())
     }
 
     /// Go `toColumn`: a column missing from the source table is quoted by

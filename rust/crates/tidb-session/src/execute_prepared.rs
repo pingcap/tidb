@@ -120,12 +120,10 @@ impl Session {
         // Go summarizes an EXECUTE under the digest of the statement text as
         // PREPAREd, not under the marker-aliased text the port runs.
         self.retarget_prepared_statement_observation_with_digest(&prepared.original_sql, &prepared.normalized_sql, &prepared.sql_digest);
-        let (effective_statement, binding_sql) =
-            self.prepared_statement_with_binding(&prepared.statement);
+        let (effective_statement, binding) =
+            self.prepared_statement_with_binding(&prepared.statement, |_| values.clone());
+        let binding_sql = binding.as_ref().map(|binding| binding.bind_sql.as_str());
         let effective_statement = effective_statement.into_owned();
-        // EXECUTE and its bound body share one result lifecycle. Keep the
-        // binding match while the body applies its own hints and metadata.
-        let binding_matched = binding_sql.is_some();
         // go's plan cache re-checks the stored verdict on every EXECUTE and
         // records the refusal as a statement warning (oracle m21: EXECUTE
         // st3 carries the same skip row as its PREPARE). A cacheable plan
@@ -157,7 +155,7 @@ impl Session {
                     plan,
                     &values,
                     &effective_statement,
-                    binding_sql.as_deref(),
+                    binding_sql,
                 ),
                 None => Ok(None),
             };
@@ -173,8 +171,8 @@ impl Session {
                     &prepared.sql,
                     &prepared.privilege_requests,
                 );
-                if binding_matched {
-                    self.vars.found_in_binding = true;
+                if let Some(binding) = &binding {
+                    self.note_prepared_binding(binding);
                 }
                 return result;
             }
@@ -183,7 +181,7 @@ impl Session {
                     plan,
                     &values,
                     &effective_statement,
-                    binding_sql.as_deref(),
+                    binding_sql,
                 ),
                 None => Ok(None),
             };
@@ -199,8 +197,8 @@ impl Session {
                     &prepared.sql,
                     &prepared.privilege_requests,
                 );
-                if binding_matched {
-                    self.vars.found_in_binding = true;
+                if let Some(binding) = &binding {
+                    self.note_prepared_binding(binding);
                 }
                 return result.map(PendingExecution::Complete);
             }
@@ -213,8 +211,8 @@ impl Session {
         // (captured).
         let result =
             self.prepare_bound_execution(&prepared.sql, bound, &prepared.privilege_requests);
-        if binding_matched {
-            self.vars.found_in_binding = true;
+        if let Some(binding) = &binding {
+            self.note_prepared_binding(binding);
         }
         result
     }

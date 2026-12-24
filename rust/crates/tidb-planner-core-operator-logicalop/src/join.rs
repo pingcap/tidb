@@ -1484,11 +1484,45 @@ impl LogicalJoin {
     }
 }
 
-/// Go `expression.PropagateConstant(ctx, nil, conditions...)` under the
-/// rule context.
+/// Go `expression.PropagateConstant(ctx, valid, conditions...)` under the
+/// rule context, with its statement side effect.
 #[must_use]
-pub fn propagate_constant(ctx: &super::plan_context::RuleContext<'_>, conditions: Vec<Expression>) -> Vec<Expression> {
-    let outcome = tidb_expr::constant_propagation::propagate_constant(ctx.builder, ctx.use_plan_cache, conditions, None);
+pub fn propagate_constant(
+    ctx: &super::plan_context::RuleContext<'_>,
+    conditions: Vec<Expression>,
+    valid: Option<&dyn Fn(&Expression) -> bool>,
+) -> Vec<Expression> {
+    let outcome = tidb_expr::constant_propagation::propagate_constant(ctx.builder, ctx.use_plan_cache, conditions, valid);
+    outcome_conditions(ctx, outcome)
+}
+
+/// Go `expression.PropagateConstantForJoin`, with its statement side effect.
+#[must_use]
+pub fn propagate_constant_for_join(
+    ctx: &super::plan_context::RuleContext<'_>,
+    left_schema: &Schema,
+    right_schema: &Schema,
+    conditions: Vec<Expression>,
+    valid: Option<&dyn Fn(&Expression) -> bool>,
+) -> Vec<Expression> {
+    let outcome = tidb_expr::constant_propagation::propagate_constant_for_join(
+        ctx.builder,
+        ctx.use_plan_cache,
+        ctx.always_keep_join_key,
+        left_schema,
+        right_schema,
+        conditions,
+        valid,
+    );
+    outcome_conditions(ctx, outcome)
+}
+
+/// The propagated conditions, once the statement knows whether they hold for
+/// its current parameters only.
+fn outcome_conditions(
+    ctx: &super::plan_context::RuleContext<'_>,
+    outcome: tidb_expr::constant_propagation::PropagationOutcome,
+) -> Vec<Expression> {
     if let (Some(marker), Some(reason)) = (ctx.plan_cache_marker, outcome.skip_plan_cache_reason) {
         marker.set_skip_plan_cache(reason);
     }

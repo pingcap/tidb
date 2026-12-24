@@ -55,7 +55,7 @@ impl<'a> PartitionedTable<'a> {
             .get_partition_info()
             .map(|partition| {
                 let columns = meta.columns.iter_deref().collect::<Vec<_>>();
-                tidb_table::table_from_meta::partition_spec_for(&columns, &partition.read())
+                tidb_table::table_from_meta::partition_spec_for(meta.name.original(), &columns, &partition.read())
             })
             .transpose()?;
         Ok(Self { meta, partition })

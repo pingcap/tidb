@@ -501,7 +501,7 @@ fn table_from_meta_impl(
     // write to the wrong physical table.
     let partition_spec = match &table.partition {
         Some(partition) if partition.read().enable => {
-            Some(loaded_partition_spec(&columns, &partition.read())?)
+            Some(loaded_partition_spec(table.name.original(), &columns, &partition.read())?)
         }
         _ => None,
     };
@@ -952,7 +952,7 @@ fn table_from_meta_impl(
         kv_table.set_partition(spec);
     }
     if let Some(partition) = table.partition.as_ref().filter(|p| p.read().enable) {
-        kv_table.set_partition_reorg(partition_double_write_for(&columns, &partition.read())?);
+        kv_table.set_partition_reorg(partition_double_write_for(table.name.original(), &columns, &partition.read())?);
     }
     // Go `TableFromMeta`: a non-partitioned table whose cache status is not
     // DISABLE is a `cachedTable`.
@@ -970,6 +970,7 @@ fn table_from_meta_impl(
 /// over the other definition set), and each side's index set. `None` when
 /// no such DDL is running.
 fn partition_double_write_for(
+    table_name: &str,
     table_columns: &[GoShared<tidb_model::column::ColumnInfo>],
     partition: &tidb_model::partition::PartitionInfo,
 ) -> Result<Option<crate::tables::PartitionDoubleWrite>, String> {
@@ -998,7 +999,7 @@ fn partition_double_write_for(
             info.expr = partition.ddl_expr.clone();
             info.columns = partition.ddl_columns.clone();
         }
-        loaded_partition_spec(table_columns, &info)
+        loaded_partition_spec(table_name, table_columns, &info)
     };
     let (spec, reorganize, double_write) = if changes_are_public {
         (
@@ -1068,6 +1069,7 @@ fn partition_double_write_for(
 /// from the table being loaded, so the expression binds to the same offsets
 /// the scan decodes.
 pub fn partition_spec_for(
+    table_name: &str,
     table_columns: &[GoShared<tidb_model::column::ColumnInfo>],
     partition: &tidb_model::partition::PartitionInfo,
 ) -> Result<crate::partition_routing::PartitionExpr, tidb_terror::MysqlError> {
@@ -1087,6 +1089,7 @@ pub fn partition_spec_for(
         .map(|column| column.original().to_owned())
         .collect();
     crate::partition_metadata::partition_spec_from_metadata(
+        table_name,
         partition.partition_type,
         &partition.expr,
         &columns,
@@ -1098,10 +1101,11 @@ pub fn partition_spec_for(
 
 /// [`partition_spec_for`] as the loader reports a failure.
 fn loaded_partition_spec(
+    table_name: &str,
     table_columns: &[GoShared<tidb_model::column::ColumnInfo>],
     partition: &tidb_model::partition::PartitionInfo,
 ) -> Result<crate::partition_routing::PartitionExpr, String> {
-    partition_spec_for(table_columns, partition)
+    partition_spec_for(table_name, table_columns, partition)
         .map_err(|error| format!("its partitioning cannot be rebuilt: {error}"))
 }
 

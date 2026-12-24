@@ -183,6 +183,7 @@ pub fn stored_definitions_as_ast(
 /// stored expression or a stored bound no longer resolves against the
 /// table's current columns.
 pub fn partition_spec_from_metadata(
+    table_name: &str,
     kind: PartitionType,
     expr_text: &str,
     columns: &[String],
@@ -275,6 +276,7 @@ pub fn partition_spec_from_metadata(
             // Go keeps the stored `PartitionInfo.Expr` text as it is; restoring
             // the parsed form again would bracket it a second time.
             let (built, dependencies) = build_stored_expression(
+                table_name,
                 &expr,
                 names,
                 types,
@@ -364,6 +366,7 @@ pub fn partition_spec_from_metadata(
 /// whitelist and the no-column rule are `checkPartitionFuncValid`'s, which
 /// only the DDL runs). Returns the evaluable form and the columns it reads.
 fn build_stored_expression(
+    table_name: &str,
     expr: &tidb_ast::Expr,
     names: &[String],
     types: &[FieldType],
@@ -375,7 +378,8 @@ fn build_stored_expression(
         types,
         zone.clone(),
         like_default_escape,
-    );
+    )
+    .with_qualifier(table_name.to_owned());
     let unknown_column = |name: &str| {
         tidb_terror::MysqlError::from_terror(
             &tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[

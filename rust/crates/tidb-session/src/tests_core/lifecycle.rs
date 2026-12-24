@@ -574,7 +574,7 @@ fn mpp_statement_contexts_share_counters_until_completion() {
     assert_eq!(retry.mpp_query_info.query_id(retry.mpp_server_id), id);
     assert_eq!(retry.mpp_query_info.alloc_task_id(), 2);
     assert_eq!(retry.mpp_query_info.alloc_gather_id(), 2);
-    session.finish_statement_state(&Ok(StatementCompletion::Affected(0)));
+    session.finish_statement_state(&Ok(StatementCompletion::Affected(0)), false);
     let next = session.statement_context(false);
     assert_ne!(
         next.mpp_query_info().query_id(0).local_query_id,

@@ -832,8 +832,20 @@ impl RegionAggregator {
         })
     }
 
-    fn update(&mut self, row: &[tidb_datatype::Datum]) -> Result<(), String> {
-        self.inner.update(self.context.as_ref(), &self.context.zone, row)
+    fn update(&mut self, row: &[tidb_datatype::Datum]) -> Result<(), CopExecError> {
+        use tidb_expression_aggregation::DistAggregateError;
+        self.inner
+            .update(self.context.as_ref(), &self.context.zone, row)
+            .map_err(|error| match error {
+                DistAggregateError::Expression(error) => error.into(),
+                DistAggregateError::Arithmetic(tidb_datatype::DatumArithmeticError::Overflow(error)) => {
+                    let error = tidb_datatype::types_errors::ERR_OVERFLOW
+                        .generate(error.to_string())
+                        .to_sql_error();
+                    CopExecError::Sql { code: error.code, message: error.message }
+                }
+                error => CopExecError::Other(error.to_string()),
+            })
     }
 
     fn finish(self) -> Vec<Vec<tidb_datatype::Datum>> {

@@ -691,7 +691,7 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                             valid,
                         )
                     },
-                    |conditions| super::join::propagate_constant(self.ctx, conditions),
+                    |conditions| super::join::propagate_constant(self.ctx, conditions, None),
                 );
                 if let Some(conds) = &split.dual_conditions {
                     if let Some(dual) =
@@ -744,7 +744,7 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                             valid,
                         )
                     },
-                    |conditions| super::join::propagate_constant(self.ctx, conditions),
+                    |conditions| super::join::propagate_constant(self.ctx, conditions, None),
                 );
                 if let Some(conds) = &split.dual_conditions {
                     if let Some(dual) =

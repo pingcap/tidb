@@ -392,21 +392,14 @@ pub fn apply_predicate_simplification_for_join(
     )
 }
 
-/// Go `IsConstFalse(sc, cond)`'s decidable half: a constant that converts to
-/// boolean false.
-fn is_const_false(expr: &Expression) -> bool {
+/// Go `IsConstFalse(sc, cond)`: NULL, or a constant whose `ToBool` under the
+/// statement's context is false.
+fn is_const_false(ctx: &RuleContext<'_>, expr: &Expression) -> bool {
     let Expression::Constant(constant) = expr else {
         return false;
     };
-    if constant.deferred_expr.is_some() || constant.param_marker.is_some() {
-        return false;
-    }
-    match &constant.value {
-        tidb_datatype::Datum::Null => true,
-        tidb_datatype::Datum::Int(v) => *v == 0,
-        tidb_datatype::Datum::UInt(v) => *v == 0,
-        _ => false,
-    }
+    constant.value.is_null()
+        || tidb_expr::truthy_in(&constant.value, ctx.eval_context).is_ok_and(|truth| truth == Some(false))
 }
 
 /// Go `logicalop.Conds2TableDual(p, conds)`
@@ -440,7 +433,7 @@ pub fn conds_to_table_dual(
     if conds.len() != 1 || over_optimized {
         return None;
     }
-    if is_const_false(&conds[0]) {
+    if is_const_false(ctx, &conds[0]) {
         return make_dual();
     }
     None

@@ -25,15 +25,17 @@ use tidb_expr::scalar_function::ScalarFunction;
 
 use tidb_ranger::checker::UNSPECIFIED_LENGTH;
 use tidb_ranger::detacher::extract_access_conditions_for_column;
-use tidb_ranger::ranger::{build_column_range, union_ranges};
+use tidb_ranger::points::ExpressionEvaluator;
+use tidb_ranger::ranger::{build_column_range_in, union_ranges};
 
 /// Go `CheckConstraints`: whether `filters` imply the partial index's stored
 /// predicate.
 ///
-/// `opt_prefix_index_single_scan` is the sole `RangerContext` field read by
-/// the source package. It is the session value of
-/// `tidb_opt_prefix_index_single_scan`.
+/// `evaluate` and `opt_prefix_index_single_scan` are Go's
+/// `sctx.GetRangerCtx()`: the ranges are built with the statement's values, a
+/// prepared parameter's current one included.
 pub fn check_constraints(
+    evaluate: &ExpressionEvaluator<'_>,
     opt_prefix_index_single_scan: bool,
     pre_predicates: &[Expression],
     filters: &[Expression],
@@ -45,7 +47,7 @@ pub fn check_constraints(
     if exact_match(pre_predicates, filters) {
         return true;
     }
-    can_be_implied_from_exprs(opt_prefix_index_single_scan, &pre_predicates[0], filters)
+    can_be_implied_from_exprs(evaluate, opt_prefix_index_single_scan, &pre_predicates[0], filters)
 }
 
 /// Go `exactMatch`: whether every partial-index predicate equals a distinct filter.
@@ -65,6 +67,7 @@ pub fn exact_match(pre_predicates: &[Expression], filters: &[Expression]) -> boo
 }
 
 fn can_be_implied_from_exprs(
+    evaluate: &ExpressionEvaluator<'_>,
     opt_prefix_index_single_scan: bool,
     pre: &Expression,
     filters: &[Expression],
@@ -82,12 +85,12 @@ fn can_be_implied_from_exprs(
         let [Expression::Column(column)] = is_null.get_args() else {
             return false;
         };
-        return impl_is_not_null(opt_prefix_index_single_scan, column, filters);
+        return impl_is_not_null(evaluate, opt_prefix_index_single_scan, column, filters);
     }
     if !is_compare_operator(function.func_name.lowercase()) {
         return false;
     }
-    impl_compare_expr(opt_prefix_index_single_scan, function, filters)
+    impl_compare_expr(evaluate, opt_prefix_index_single_scan, function, filters)
 }
 
 fn is_compare_operator(name: &str) -> bool {
@@ -98,6 +101,7 @@ fn is_compare_operator(name: &str) -> bool {
 }
 
 fn impl_compare_expr(
+    evaluate: &ExpressionEvaluator<'_>,
     opt_prefix_index_single_scan: bool,
     pre: &ScalarFunction,
     filters: &[Expression],
@@ -114,11 +118,12 @@ fn impl_compare_expr(
         return false;
     };
     let pre_expression = Expression::ScalarFunction(pre.clone().into());
-    let Ok(pre_result) = build_column_range(
+    let Ok(pre_result) = build_column_range_in(
         std::slice::from_ref(&pre_expression),
         field_type,
         UNSPECIFIED_LENGTH,
         0,
+        evaluate,
     ) else {
         return false;
     };
@@ -133,7 +138,7 @@ fn impl_compare_expr(
         return false;
     }
     let Ok(filter_result) =
-        build_column_range(&column_conditions, field_type, UNSPECIFIED_LENGTH, 0)
+        build_column_range_in(&column_conditions, field_type, UNSPECIFIED_LENGTH, 0, evaluate)
     else {
         return false;
     };
@@ -153,6 +158,7 @@ fn impl_compare_expr(
 }
 
 fn impl_is_not_null(
+    evaluate: &ExpressionEvaluator<'_>,
     opt_prefix_index_single_scan: bool,
     target_column: &Column,
     filters: &[Expression],
@@ -165,7 +171,7 @@ fn impl_is_not_null(
     let Some(field_type) = target_column.get_static_type() else {
         return false;
     };
-    let Ok(result) = build_column_range(&column_conditions, field_type, UNSPECIFIED_LENGTH, 0)
+    let Ok(result) = build_column_range_in(&column_conditions, field_type, UNSPECIFIED_LENGTH, 0, evaluate)
     else {
         return false;
     };
@@ -223,8 +229,13 @@ fn check_is_null_rejected(target_column: &Column, filter: &ScalarFunction) -> bo
             };
             check_is_null_rejected(target_column, function)
         }),
-        "isnull" => false,
-        "nulleq" => false,
+        // `NOT (col IS NULL)`.
+        "not" => matches!(filter.get_args().first(), Some(Expression::ScalarFunction(inner))
+            if inner.func_name.lowercase() == "isnull"
+                && inner.get_args().first().and_then(as_column).is_some_and(|column| {
+                    Expression::Column(column.clone()).equal(&Expression::Column(target_column.clone()))
+                })),
+        "isnull" | "nulleq" => false,
         name if is_compare_operator(name) => filter
             .get_args()
             .first()

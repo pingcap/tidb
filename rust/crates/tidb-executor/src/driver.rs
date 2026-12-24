@@ -363,7 +363,7 @@ pub(crate) fn optimize_query_stmt_with_scalar_subqueries(
 ) -> Result<
     (
         tidb_planner_core_operator_physicalop::PhysicalPlan,
-        Vec<std::sync::Arc<planner_bridge::ScalarSubqueryEvalCtx>>,
+        Vec<std::sync::Arc<planner_bridge::ScalarSubqueryPlan>>,
     ),
     DriverError,
 > {

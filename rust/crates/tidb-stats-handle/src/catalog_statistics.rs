@@ -170,10 +170,6 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
                 // handle, not `GetStatsTable`'s planner copy: an analyzed
                 // table whose count is zero still asks for a load.
                 let mut has_full = false;
-                statistics.hist_coll.for_each_column(|_, column| {
-                    has_full = column.is_full_load();
-                    has_full
-                });
                 statistics.hist_coll.for_each_index(|_, index| {
                     has_full |= index.is_full_load()
                         && !index.info.as_ref().is_some_and(|info| info.read().mv_index);
@@ -192,6 +188,10 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
                         .is_none_or(|generated| generated.stored)
                         && has_analyzed(&statistics, column.read().id, false)
                 }) {
+                    // Go looks at the first eligible column alone.
+                    if statistics.hist_coll.get_column(column.read().id).is_some_and(|stats| stats.is_full_load()) {
+                        continue;
+                    }
                     columns.insert(
                         tidb_model::TableItemID {
                             table_id: *table_id,

@@ -328,6 +328,7 @@ fn attach_hash_agg_to_mpp(
                     tidb_planner_core_operator_physicalop::final_mode_agg::can_use_3_stage_4_single_distinct_agg(
                         &hash_agg.agg_funcs,
                         &hash_agg.group_by_items,
+                        enable_3_stage_distinct_agg,
                     )
                 }
                 _ => false,

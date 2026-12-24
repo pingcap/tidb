@@ -134,8 +134,10 @@ fn plan_encodings(
     statement_context: &crate::StmtContext,
     physical: &PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
+    scalar_subqueries: &[std::sync::Arc<crate::driver::planner_bridge::ScalarSubqueryPlan>],
 ) -> (String, String) {
-    let full = physical_explain_roots(
+    // Go flattens the plan once, before its executors are built.
+    let mut full = physical_explain_roots(
         None,
         statement_context,
         statement_context,
@@ -144,9 +146,10 @@ fn plan_encodings(
         catalog,
         statement_context.executor_runtime_stats_source().is_some(),
         false,
-        &[],
+        scalar_subqueries,
     );
-    let mut full = full;
+    tidb_planner::flat_plan::drop_shuffle_receivers(&mut full);
+    tidb_planner::flat_plan::ctes_into_plan_order(physical, &mut full);
     mock_plan_row_count(physical, &mut full);
     let mut encoded = String::new();
     for root in &full {
@@ -163,7 +166,7 @@ fn plan_encodings(
             statement_context.get_index_force(),
         )
         .with_explain_cache();
-    let costed = physical_explain_roots(
+    let mut costed = physical_explain_roots(
         Some(&coster),
         statement_context,
         statement_context,
@@ -172,11 +175,11 @@ fn plan_encodings(
         catalog,
         false,
         false,
-        &[],
+        scalar_subqueries,
     );
-    let mut costed = costed;
+    tidb_planner::flat_plan::drop_shuffle_receivers(&mut costed);
     mock_plan_row_count(physical, &mut costed);
-    (encoded_plan, explain_binary_plan(statement_context, costed))
+    (encoded_plan, explain_binary_plan(statement_context, physical, costed))
 }
 
 /// Go `EncodeFlatPlan`'s `mockPlanRowCount`: every operator of the main
@@ -288,22 +291,24 @@ struct StatementPlanRenderer {
     ctx: crate::StmtContext,
     plan: std::sync::Arc<PhysicalPlan>,
     catalog: SessionExtendedInfoSchema,
+    /// The subqueries evaluated while the plan was built.
+    scalar_subqueries: Vec<std::sync::Arc<crate::driver::planner_bridge::ScalarSubqueryPlan>>,
     /// The brief plan without runtime statistics, and with them.
     brief: [std::sync::OnceLock<std::sync::Arc<str>>; 2],
 }
 
 impl tidb_stmtctx::PlanRenderer for StatementPlanRenderer {
     fn encodings(&self) -> Option<(String, String)> {
-        Some(plan_encodings(&self.ctx, &self.plan, &self.catalog))
+        Some(plan_encodings(&self.ctx, &self.plan, &self.catalog, &self.scalar_subqueries))
     }
 
     fn brief(&self, with_runtime_stats: bool) -> std::sync::Arc<str> {
         let render = || {
             if with_runtime_stats {
-                return brief_binary_plan(&self.ctx, &self.plan, &self.catalog).into();
+                return brief_binary_plan(&self.ctx, &self.plan, &self.catalog, &self.scalar_subqueries, false).into();
             }
             let ctx = self.ctx.clone().with_executor_runtime_stats_source(None);
-            brief_binary_plan(&ctx, &self.plan, &self.catalog).into()
+            brief_binary_plan(&ctx, &self.plan, &self.catalog, &self.scalar_subqueries, true).into()
         };
         std::sync::Arc::clone(self.brief[usize::from(with_runtime_stats)].get_or_init(render))
     }
@@ -340,6 +345,11 @@ fn process_plan_info_over(
         ctx: statement_context.for_deferred_rendering(),
         plan: std::sync::Arc::clone(&stored),
         catalog: catalog.clone(),
+        scalar_subqueries: statement_context
+            .take_scalar_subqueries()
+            .iter()
+            .filter_map(crate::StoredPlan::get)
+            .collect(),
         brief: Default::default(),
     });
     let facts = match statement_context.cached_plan_digest() {
@@ -424,7 +434,7 @@ fn process_plan_info_over(
     // a binary EXECUTE does not publish (`currentPlan` nil): only a row with
     // its own plan reads its tables' statistics.
     if with_brief {
-        collect_stats_info(physical, statement_context, catalog, &mut info.stats_info);
+        collect_stats_info(physical, catalog, &mut info.stats_info);
     }
     info
 }
@@ -483,7 +493,7 @@ pub(crate) fn register_ru_runtime_stats(statement_context: &crate::StmtContext, 
 fn explain_ru_rows(
     statement_context: &crate::StmtContext,
     physical: &PhysicalPlan,
-    scalar_subqueries: &[std::sync::Arc<crate::driver::planner_bridge::ScalarSubqueryEvalCtx>],
+    scalar_subqueries: &[std::sync::Arc<crate::driver::planner_bridge::ScalarSubqueryPlan>],
     writes: crate::statement_ru_plan_walk::StatementRuWriteSnapshot,
 ) -> SelectMeta {
     let flat = tidb_planner::flat_plan::flatten_physical_plan(physical, true, scalar_subqueries);
@@ -545,7 +555,7 @@ fn render_physical_plan(
     format: ExplainFormat,
     analyze: bool,
     runtime: bool,
-    scalar_subqueries: &[std::sync::Arc<crate::driver::planner_bridge::ScalarSubqueryEvalCtx>],
+    scalar_subqueries: &[std::sync::Arc<crate::driver::planner_bridge::ScalarSubqueryPlan>],
 ) -> Result<SelectMeta, DriverError> {
     if matches!(format, ExplainFormat::Dot) {
         return Ok(explain_dot_rows(physical));
@@ -588,7 +598,7 @@ fn render_physical_plan(
         } else {
             (
                 vec![("binary plan".to_owned(), field_type)],
-                vec![vec![text(&explain_binary_plan(statement_context, roots))]],
+                vec![vec![text(&explain_binary_plan(statement_context, physical, roots))]],
             )
         });
     }
@@ -608,27 +618,23 @@ fn render_physical_plan(
         ));
     }
     let ignore_explain_id_suffix = matches!(format, ExplainFormat::Brief | ExplainFormat::PlanTree);
+    if analyze && matches!(format, ExplainFormat::TrueCardCost) {
+        tidb_planner::flat_plan::price_by_true_cardinality(statement_context, physical);
+    }
     let coster = (matches!(
         format,
-        ExplainFormat::Verbose | ExplainFormat::CostTrace
+        ExplainFormat::Verbose | ExplainFormat::CostTrace | ExplainFormat::TrueCardCost
     ))
     .then(|| {
-        let coster = Ver2Coster::from_env(statement_context.optimizer_cost_env())
+        Ver2Coster::from_env(statement_context.optimizer_cost_env())
             .with_scan_penalty_vars(
                 statement_context.allow_prefer_range_scan(),
                 statement_context.get_index_force(),
             )
-            .with_explain_cache();
-        if matches!(format, ExplainFormat::CostTrace) {
-            // go prices `ExplainFormatCostTrace` with
-            // `CostFlagTrace` so every operator's `CostVer2` carries
-            // its formula decomposition.
-            let mut option = tidb_planner_costusage::PlanCostOption::new();
-            option.with_cost_flag(tidb_planner_costusage::COST_FLAG_TRACE);
-            coster.with_cost_option(option)
-        } else {
-            coster
-        }
+            // Go encodes the plan (`binaryOpFromFlatOp`'s `getPlanCost`)
+            // before it renders, which traces what planning did not price.
+            .with_cost_trace(matches!(format, ExplainFormat::CostTrace))
+            .with_explain_cache()
     });
     let roots = physical_explain_roots(
         coster.as_ref(),
@@ -727,7 +733,7 @@ fn render_built_plan(
     physical: &PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
     format: ExplainFormat,
-    scalar_subqueries: &[std::sync::Arc<crate::driver::planner_bridge::ScalarSubqueryEvalCtx>],
+    scalar_subqueries: &[std::sync::Arc<crate::driver::planner_bridge::ScalarSubqueryPlan>],
 ) -> Result<SelectMeta, DriverError> {
     // Go `ExecStmt.Exec` over the `Explain` plan: its target's plan digest
     // is published (and runaway-checked) before the executor is built.
@@ -1106,16 +1112,22 @@ pub struct AnalyzedWrite {
     catalog: SessionExtendedInfoSchema,
     format: ExplainFormat,
     /// Go `SessionVars.MapScalarSubQ`: what the write's read evaluated.
-    scalar_subqueries: Vec<std::sync::Arc<crate::driver::planner_bridge::ScalarSubqueryEvalCtx>>,
+    scalar_subqueries: Vec<std::sync::Arc<crate::driver::planner_bridge::ScalarSubqueryPlan>>,
 }
 
 impl AnalyzedWrite {
+    /// The write's statement context, which rendering reports its warnings to.
+    #[must_use]
+    pub fn statement_context(&self) -> &crate::StmtContext {
+        &self.ctx
+    }
+
     /// Go `executeAnalyzeExec`'s `RURuntimeStats` registration, then
     /// `RenderResult`.
     ///
     /// # Errors
     /// A plan that does not render.
-    pub fn render(self, commit_details: Option<&tidb_execdetails::exec_details::CommitDetails>) -> Result<SelectMeta, DriverError> {
+    pub fn render(&self, commit_details: Option<&tidb_execdetails::exec_details::CommitDetails>) -> Result<SelectMeta, DriverError> {
         register_ru_runtime_stats(&self.ctx, i64::from(self.physical.id()));
         if matches!(self.format, ExplainFormat::Ru) {
             // Go `snapshotStatementRUWrites(StmtCtx...CommitDetail)`: the

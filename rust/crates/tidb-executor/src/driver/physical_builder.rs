@@ -1077,8 +1077,9 @@ pub(crate) fn correlated_index_range_rebuilder(
 enum TableRangeHandle {
     /// The primary index's prefix columns and lengths.
     Common(Vec<tidb_expr::column::Column>, Vec<i64>),
-    /// The integer primary key's type.
-    Int(tidb_datatype::FieldType),
+    /// The integer handle's type: the primary key's, or the hidden row id's.
+    /// `None` when the primary key is the handle and its column is missing.
+    Int(Option<tidb_datatype::FieldType>),
 }
 
 /// Go `PhysicalTableScan.ResolveCorrelatedColumns`: a common handle's range
@@ -1103,14 +1104,23 @@ pub(crate) fn correlated_table_range_rebuilder(
             tidb_planner_util::column::index_info_2_prefix_cols(&scan.columns, schema_columns, &pk_idx.read()).into_iter().unzip();
         TableRangeHandle::Common(idx_cols, idx_col_lens)
     } else {
-        TableRangeHandle::Int(table.get_pk_col_info()?.read().field_type.clone())
+        // Go starts from `NewExtraHandleColInfo`: a table without an integer
+        // primary key ranges over its hidden row id.
+        TableRangeHandle::Int(if table.pk_is_handle {
+            table.get_pk_col_info().map(|column| column.read().field_type.clone())
+        } else {
+            Some(tidb_model::ColumnInfo::new_extra_handle_col_info().field_type)
+        })
     };
     let ctx = ctx.clone();
     Some(std::sync::Arc::new(move || {
         let access = substitute_correlated_access(&access_condition, &ctx)?;
         let evaluate = tidb_ranger::points::StatementRangerEvaluator(&ctx);
         let ranges = match &handle {
-            TableRangeHandle::Int(pk_tp) => tidb_ranger::ranger::build_table_range_in(&access, pk_tp, 0, &evaluate)
+            TableRangeHandle::Int(None) => {
+                return Err(tidb_driver_error::ExecError::internal("primary-key handle column is missing"));
+            }
+            TableRangeHandle::Int(Some(pk_tp)) => tidb_ranger::ranger::build_table_range_in(&access, pk_tp, 0, &evaluate)
                 .map_err(|error| tidb_driver_error::ExecError::internal(format!("{error:?}")))?
                 .ranges,
             TableRangeHandle::Common(idx_cols, idx_col_lens) => tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
@@ -4634,7 +4644,7 @@ fn point_prune_partitions(
         for (&offset, value) in offsets.iter().zip(values) {
             row[offset] = value;
         }
-        table.row_partition_route(&row, ctx)
+        table.row_partition_route(&row, ctx).map_err(tidb_driver_error::ExecError::from)?
     } else if table.common_handle_offsets().is_empty() {
         let handles = point_handles(&table, &point.ranges, ctx)?;
         if handles.len() != 1 {
@@ -4642,7 +4652,7 @@ fn point_prune_partitions(
                 "partition point must retain one handle",
             ));
         }
-        table.handle_partition_routes(&handles, &ctx.session_zone(), ctx)[0]
+        table.handle_partition_routes(&handles, &ctx.session_zone(), ctx).map_err(tidb_driver_error::ExecError::from)?[0]
     } else {
         // Go PointGetPlan.PrunePartitions rebuilds original values only when a
         // key column uses a non-binary collation (whose range values are sort
@@ -4686,7 +4696,7 @@ fn point_prune_partitions(
         for (&offset, value) in table.common_handle_offsets().iter().zip(values) {
             row[offset] = value;
         }
-        table.row_partition_route(&row, ctx)
+        table.row_partition_route(&row, ctx).map_err(tidb_driver_error::ExecError::from)?
     };
     // Go: no partition, or one outside the PARTITION clause, is a
     // TableDual with `PartitionIdx` -1.
@@ -7239,7 +7249,7 @@ fn build_mem_table_reader(
         );
         let rows = mem_reader
             .get_mem_rows(&*mem_buf_snap, Some(compare))
-            .map_err(|error| crate::ExecError::internal(format!("{error:?}")))?;
+            .map_err(crate::union_scan::from_mem_reader_error)?;
         Ok(Box::new(crate::mem_reader::DefaultRowsIter::new(rows)) as Box<dyn crate::mem_reader::MemRowsIter>)
     }))
 }
@@ -7388,7 +7398,6 @@ fn build_mem_index_merge_reader(
     let is_intersection = merge.is_intersection_type;
     let ctx = ctx.clone();
     Ok(Box::new(move |_child: &mut dyn Executor, compare: &crate::union_scan::CompareExec| {
-        let internal = |error: crate::mem_reader::MemReaderError| crate::ExecError::internal(format!("{error:?}"));
         let readers = partial_readers
             .iter()
             .map(|(index, desc)| match index {
@@ -7423,7 +7432,7 @@ fn build_mem_index_merge_reader(
             partition_mode,
             keep_order,
         );
-        let handles = merge_reader.get_handles(&*mem_buf_snap).map_err(internal)?;
+        let handles = merge_reader.get_handles(&*mem_buf_snap).map_err(crate::union_scan::from_mem_reader_error)?;
         if handles.is_empty() {
             return Ok(Box::new(crate::mem_reader::DefaultRowsIter::new(Vec::new())) as Box<dyn crate::mem_reader::MemRowsIter>);
         }
@@ -7455,8 +7464,8 @@ fn build_mem_index_merge_reader(
             false,
             false,
         );
-        let mut rows = mem_tbl_reader.get_mem_rows(&*mem_buf_snap, None).map_err(internal)?;
-        merge_reader.sort_rows_if_needed(&mut rows, Some(compare)).map_err(internal)?;
+        let mut rows = mem_tbl_reader.get_mem_rows(&*mem_buf_snap, None).map_err(crate::union_scan::from_mem_reader_error)?;
+        merge_reader.sort_rows_if_needed(&mut rows, Some(compare)).map_err(crate::union_scan::from_mem_reader_error)?;
         Ok(Box::new(crate::mem_reader::DefaultRowsIter::new(rows)) as Box<dyn crate::mem_reader::MemRowsIter>)
     }))
 }
@@ -7507,7 +7516,7 @@ fn build_mem_index_reader(
         );
         let rows = mem_reader
             .get_mem_rows(&*mem_buf_snap, Some(compare))
-            .map_err(|error| crate::ExecError::internal(format!("{error:?}")))?;
+            .map_err(crate::union_scan::from_mem_reader_error)?;
         Ok(Box::new(crate::mem_reader::DefaultRowsIter::new(rows)) as Box<dyn crate::mem_reader::MemRowsIter>)
     }))
 }
@@ -7537,7 +7546,6 @@ fn build_mem_index_lookup_reader(
     let meta = crate::mem_reader::IndexDecodeMeta::new(&table.read(), &index, tidb_datatype::new_collation_enabled());
     let ctx = ctx.clone();
     Ok(Box::new(move |child: &mut dyn Executor, compare: &crate::union_scan::CompareExec| {
-        let internal = |error: crate::mem_reader::MemReaderError| crate::ExecError::internal(format!("{error:?}"));
         let reader = child
             .union_scan_reader()
             .and_then(|reader| reader.downcast_mut::<crate::index_lookup::IndexLookUpExecutor>())
@@ -7564,7 +7572,7 @@ fn build_mem_index_lookup_reader(
         let mut num_handles = 0;
         for (physical_table_id, ranges) in groups {
             idx_reader.set_kv_ranges(ranges.iter().map(|range| (range.start_key.clone(), range.end_key.clone())).collect());
-            let handles = idx_reader.get_mem_rows_handle(&*mem_buf_snap).map_err(internal)?;
+            let handles = idx_reader.get_mem_rows_handle(&*mem_buf_snap).map_err(crate::union_scan::from_mem_reader_error)?;
             if handles.is_empty() {
                 continue;
             }
@@ -7604,7 +7612,7 @@ fn build_mem_index_lookup_reader(
             keep_order,
             compare.need_extra_sorting,
         );
-        let rows = mem_reader.get_mem_rows(&*mem_buf_snap, Some(compare)).map_err(internal)?;
+        let rows = mem_reader.get_mem_rows(&*mem_buf_snap, Some(compare)).map_err(crate::union_scan::from_mem_reader_error)?;
         Ok(Box::new(crate::mem_reader::DefaultRowsIter::new(rows)) as Box<dyn crate::mem_reader::MemRowsIter>)
     }))
 }
@@ -9346,13 +9354,13 @@ use super::*;
         let catalog = tidb_infoschema_perfschema::mock_catalog();
         let coll = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
         let ctx = crate::StmtContext::default().with_executor_runtime_stats_source(Some(coll.clone()));
-        let start = tidb_planner::flat_plan::brief_binary_plan(&ctx, &plan, &catalog);
+        let start = tidb_planner::flat_plan::brief_binary_plan(&ctx, &plan, &catalog, &[], true);
         let info = crate::explain::process_plan_info_with_brief(&ctx, &plan, &catalog, true);
         // An executor runs before the process list reads the plan.
         coll.get_basic_runtime_stats(7, true)
             .unwrap()
             .record(Duration::from_millis(3), 1);
-        let with_stats = tidb_planner::flat_plan::brief_binary_plan(&ctx, &plan, &catalog);
+        let with_stats = tidb_planner::flat_plan::brief_binary_plan(&ctx, &plan, &catalog, &[], false);
         assert_ne!(start, with_stats, "the recorded statistics change an encoding made now");
         assert_eq!(&*info.brief_binary_plan.get(), start.as_str());
     }

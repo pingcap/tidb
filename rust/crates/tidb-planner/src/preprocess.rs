@@ -643,7 +643,12 @@ impl tidb_ast::VisitorRef for Preprocessor<'_> {
                     self.result.readonly_user_vars.remove(&name);
                     self.vars_mutable.insert(name);
                 }
-                tidb_ast::Expr::UserVar(name) if self.stmt_tp == StmtType::Select => {
+                tidb_ast::Expr::UserVar(name)
+                    if matches!(
+                        self.stmt_tp,
+                        StmtType::Select | StmtType::Update | StmtType::Insert | StmtType::Delete
+                    ) =>
+                {
                     let name = go_to_lower(&name);
                     if !self.vars_mutable.contains(&name) {
                         self.result.readonly_user_vars.insert(name);

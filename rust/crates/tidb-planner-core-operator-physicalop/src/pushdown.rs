@@ -34,6 +34,26 @@ pub fn split_scan_filters(
     (pushed, root)
 }
 
+/// Go `indexJoinProbeSideLargeInNotInThreshold`.
+const INDEX_JOIN_PROBE_SIDE_LARGE_IN_NOT_IN_THRESHOLD: usize = 10_000;
+
+/// Go `splitLargeInListFiltersForIndexJoinProbe`: a filter holding a long IN
+/// list stays in TiDB, because an index join would send it with every probe
+/// batch.
+pub fn split_large_in_list_filters_for_index_join_probe(filters: SharedConditions) -> (SharedConditions, Vec<Expression>) {
+    split_off(filters, contains_large_in_list)
+}
+
+/// Go `containsLargeInList`.
+fn contains_large_in_list(filter: &Expression) -> bool {
+    let Expression::ScalarFunction(function) = filter else {
+        return false;
+    };
+    let args = function.get_args();
+    (function.func_name.lowercase() == "in" && args.len() > INDEX_JOIN_PROBE_SIDE_LARGE_IN_NOT_IN_THRESHOLD + 1)
+        || args.iter().any(contains_large_in_list)
+}
+
 /// Go `PushDownExprs`: the filters `store` evaluates, then the rest.
 pub fn split_pushable_filters(
     filters: SharedConditions,

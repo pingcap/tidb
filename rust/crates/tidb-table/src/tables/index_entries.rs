@@ -1652,8 +1652,10 @@ impl TableCommon {
                             *slot = value.clone();
                         }
                     }
+                    // Go `BatchPointGetPlan.getPartitionIdxs` skips a key on
+                    // any routing error.
                     match self.row_partition_route(&row, ctx) {
-                        Some((_, id)) if physical_ids.contains(&id) => id,
+                        Ok(Some((_, id))) if physical_ids.contains(&id) => id,
                         _ => {
                             keys.push(None);
                             routes.push(None);

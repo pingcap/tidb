@@ -2312,11 +2312,13 @@ impl<'s> ClusterServerSession<'s> {
         let snapshot_ts_evaluator = prepared_ast.and_then(crate::PreparedAst::snapshot_ts_evaluator);
         self.session.set_executing_snapshot_ts_evaluator(snapshot_ts_evaluator);
         let retained = statement.template();
-        let (effective_template, binding_sql) = retained.map_or((None, None), |template| {
-            let (effective, binding_sql) =
-                self.session.prepared_statement_with_binding(template);
-            (Some(effective), binding_sql)
+        let (effective_template, binding) = retained.map_or((None, None), |template| {
+            let (effective, binding) = self.session.prepared_statement_with_binding(template, |session| {
+                session.exec_binary_param(Some(template), values).unwrap_or_default()
+            });
+            (Some(effective), binding)
         });
+        let binding_sql = binding.as_ref().map(|binding| binding.bind_sql.as_str());
         let effective = effective_template.as_deref();
         // Go `Compile` of the EXECUTE counts the prepared statement once its
         // `Optimize` planned it: a cached plan when it binds, a rebuilt one
@@ -2513,7 +2515,7 @@ impl<'s> ClusterServerSession<'s> {
                             plan,
                             &params,
                             effective.expect("cacheable prepared SELECT retains a statement"),
-                            binding_sql.as_deref(),
+                            binding_sql,
                         ) {
                             Ok(cached) => cached,
                             // Go `generateNewPlan`'s error is the statement's.
@@ -2555,6 +2557,9 @@ impl<'s> ClusterServerSession<'s> {
                     }
                 })();
                 session.set_binary_prepared_execution(false);
+                if let (Some(binding), Ok(_)) = (&binding, &opened) {
+                    session.note_prepared_binding(binding);
+                }
                 if cached_select_served || session.successful_compiles() != compiles {
                     if let Some(count) = stmt_node_count.take() {
                         count.record();
@@ -2602,7 +2607,7 @@ impl<'s> ClusterServerSession<'s> {
                 let template = effective.expect("cacheable prepared DML retains a statement");
                 let prepared = prepared_ast
                     .expect("direct prepared DML has its retained definition");
-                match session.get_plan_from_plan_cache(plan, &params, template, binding_sql.as_deref()) {
+                match session.get_plan_from_plan_cache(plan, &params, template, binding_sql) {
                     Ok(Some(cached)) => {
                         return session.execute_cached_prepared_dml_for(&cached, prepared).map_err(map_error);
                     }
@@ -2652,6 +2657,9 @@ impl<'s> ClusterServerSession<'s> {
             }
         }
         if attempt.is_ok() {
+            if let Some(binding) = &binding {
+                self.session.note_prepared_binding(binding);
+            }
             self.session.count_executed_statement();
         }
         if observed_write {

@@ -1103,6 +1103,13 @@ fn exhaust_physical_plans(
                 ctx.allow_distinct_agg_push_down,
                 &|| ctx.only_full_group_by && ctx.get_enable_skip_scan(),
             );
+            // Go's nil: a stream aggregation can not serve `prop` at all.
+            if stream_aggs.is_none() && prefer_stream && !prop.is_sort_item_empty() {
+                if let Some(sink) = ctx.mpp_warning_sink {
+                    sink.set_hint_warning("Optimizer Hint STREAM_AGG is inapplicable");
+                }
+            }
+            let stream_aggs = stream_aggs.unwrap_or_default();
             if !stream_aggs.is_empty() && prefer_stream {
                 return Ok((vec![stream_aggs], true));
             }
@@ -2414,12 +2421,18 @@ fn ranges_of_single_partition(
         return ranges;
     };
     let offsets = offsets(table);
+    // `_tidb_rowid` names no column, so every key stays: it says nothing of
+    // its row's partition. (Go routes it as the first column's value and
+    // loses the rows that disagree.)
+    if offsets.is_empty() {
+        return ranges;
+    }
     let mut row = vec![tidb_datatype::Datum::Null; table.columns().len()];
     ranges.retain(|range| {
         for (offset, value) in offsets.iter().zip(&range.low_val) {
             row[*offset] = value.clone();
         }
-        table.row_partition_route(&row, ctx).is_some_and(|(_, id)| id == physical_id)
+        matches!(table.row_partition_route(&row, ctx), Ok(Some((_, id))) if id == physical_id)
     });
     ranges
 }
@@ -3388,6 +3401,18 @@ fn index_join_int_pk_info(
         range_rebuild: None,
         compare_filters: None,
     })
+}
+
+/// Go `splitLargeInListFiltersForIndexJoinProbe` as the index join's probe
+/// scans call it: the filters the scan may push down, then those TiDB keeps.
+fn keep_large_in_lists(
+    prop: &PhysicalProperty,
+    filters: tidb_expr::expression::SharedConditions,
+) -> (tidb_expr::expression::SharedConditions, Vec<tidb_expr::expression::Expression>) {
+    if prop.index_join_prop.is_none() {
+        return (filters, Vec::new());
+    }
+    tidb_planner_core_operator_physicalop::pushdown::split_large_in_list_filters_for_index_join_probe(filters)
 }
 
 /// Go `isPointGetPath`.
@@ -4437,6 +4462,12 @@ fn find_best_task_4_logical_data_source_paths(
                             && range.low_val == range.high_val
                             && range.low_val.iter().all(|value| !value.is_null())
                     })
+                    // Go: a partitioned table cannot turn `_tidb_rowid` into a
+                    // point get unless one partition is named.
+                    && (ds.partition_definition_ids().is_empty()
+                        || ds.pk_is_handle()
+                        || common_handle.is_some()
+                        || ds.partition_names.len() == 1)
                     && (ds.partition_definition_ids().is_empty()
                         || ds.physical_table_id != ds.table_id()
                         || explicit_physical_id.is_some()
@@ -4565,11 +4596,14 @@ fn find_best_task_4_logical_data_source_paths(
                     continue 'paths;
                 }
                 base.base.set_id(ctx.allocator.alloc());
-                let (table_filters, root_task_conds) = tidb_planner_core_operator_physicalop::pushdown::split_scan_filters(
+                let (table_filters, mut root_task_conds) = keep_large_in_lists(prop, table_filters);
+                let (table_filters, refused_filters) = tidb_planner_core_operator_physicalop::pushdown::split_scan_filters(
                     table_filters, tidb_kv::store_type::StoreType::TiKv,
                     &ctx.expr_pushdown_blacklist,
                     &tidb_planner_core_operator_physicalop::enforce::push_down_reporter(ctx.mpp_warning_sink),
                 );
+                let has_refused_filters = !refused_filters.is_empty();
+                root_task_conds.extend(refused_filters);
                 // Go `PhysicalTableScan.IsFullScan`: `len(p.RangeInfo) > 0 ||
                 // p.haveCorCol()` short-circuits to "not full" before the
                 // ranges are even inspected. An index-join inner probe's
@@ -4711,7 +4745,7 @@ fn find_best_task_4_logical_data_source_paths(
                     // from the DataSource's post-filter estimate.
                     selection_base
                         .base
-                        .set_stats(if !root_task_conds.is_empty() {
+                        .set_stats(if has_refused_filters {
                             ctx.pushed_filter_stats(ds, scan.stats_info(), &table_filters)
                         } else if prop.index_join_prop.is_some() {
                             stats
@@ -5764,6 +5798,9 @@ fn find_best_task_4_logical_data_source_paths(
                     skip_scan: false,
                     skip_scan_prefix_column_count: 0,
                 }));
+                let (index_filters, mut large_in_lists) = keep_large_in_lists(prop, index_filters);
+                let (table_filters, large_in_lists_of_table) = keep_large_in_lists(prop, table_filters);
+                large_in_lists.extend(large_in_lists_of_table);
                 let (table_filters, mut virtual_table_filters) =
                     tidb_planner_core_operator_physicalop::pushdown::split_virtual_column_filters(table_filters);
                 // Go `addPushedDownSelection4PhysicalIndexScan` splits only the
@@ -5899,7 +5936,8 @@ fn find_best_task_4_logical_data_source_paths(
                 // index predicates, then the remaining rejected table predicates.
                 virtual_table_filters.append(&mut rejected_index_filters);
                 virtual_table_filters.extend(root_task_conds);
-                root_task_conds = virtual_table_filters;
+                large_in_lists.extend(virtual_table_filters);
+                root_task_conds = large_in_lists;
                 let index_plan = if index_filters.is_empty() && global_partition_filter.is_none() {
                     scan
                 } else {

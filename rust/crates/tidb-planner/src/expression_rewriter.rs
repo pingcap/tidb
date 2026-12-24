@@ -1011,6 +1011,14 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         let mut apply = LogicalApply::new(base, tp);
         apply.cor_cols = extract_cor_columns_by_schema_4_logical_plan(&mut inner, &outer_schema);
         apply.no_decorrelate = mark_no_decorrelate;
+        // Go `ap.LogicalJoin.SetPreferredJoinTypeAndOrder(b.TableHints())`.
+        crate::plan_builder::from::set_preferred_join_type_and_order(
+            &mut apply.join,
+            &self.env.join_hints,
+            (outer.output_names(), outer.query_block_offset()),
+            (inner.output_names(), inner.query_block_offset()),
+            self.env.ctx,
+        );
         let mut plan = LogicalPlan::Apply(Box::new(apply));
         plan.set_children(vec![outer, inner]);
         set_own_schema(&mut plan, schema, names);

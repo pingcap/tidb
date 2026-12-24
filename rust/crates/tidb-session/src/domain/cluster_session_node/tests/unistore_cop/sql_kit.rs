@@ -145,8 +145,9 @@ fn mask_timestamps(text: &str) -> String {
     let mut parts = text.split("ts: ");
     let mut masked = parts.next().unwrap_or_default().to_owned();
     for part in parts {
-        masked.push_str("ts: N");
-        masked.push_str(part.trim_start_matches(|c: char| c.is_ascii_digit()));
+        let rest = part.trim_start_matches(|c: char| c.is_ascii_digit());
+        masked.push_str(if rest.len() < part.len() { "ts: N" } else { "ts: " });
+        masked.push_str(rest);
     }
     masked
 }

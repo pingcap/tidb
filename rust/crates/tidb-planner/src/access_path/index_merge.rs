@@ -350,7 +350,6 @@ fn generate_and_index_merge_for_normal_index(
     for index in enumerated_indexes(ds) {
         if index.read().mv_index
             || index.read().is_columnar_index()
-            || !index.read().condition_expr_string.is_empty()
             || !is_specified_in_index_merge_hints(ds, index.read().name.original())
         {
             continue;

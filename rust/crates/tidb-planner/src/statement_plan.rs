@@ -30,7 +30,7 @@ use tidb_sessionctx::StmtContext;
 
 use crate::catalog_ctx::PlannerCatalogContext as _;
 use crate::optimize::{
-    BuildVisits, BuilderParts, DiscardedSubquery, QueryBuild, ScalarSubqueryEvalCtx,
+    BuildVisits, BuilderParts, DiscardedSubquery, QueryBuild, ScalarSubqueryPlan,
     ScalarSubqueryRegistry, driver_error_to_plan, subquery_output_width,
 };
 use crate::optimizer::{optimize_built_logical, physical_plan_for_logical};
@@ -139,7 +139,7 @@ pub fn planner_physical_query_with_registry(
     (
         LogicalPlan,
         PhysicalPlan,
-        Vec<std::sync::Arc<ScalarSubqueryEvalCtx>>,
+        Vec<std::sync::Arc<ScalarSubqueryPlan>>,
     ),
     tidb_planner_core_base::PlanError,
 > {
@@ -232,7 +232,7 @@ pub fn physical_query_plan_with_scalar_subqueries(
     ctx: &StmtContext,
     visits: BuildVisits<'_>,
 ) -> Result<
-    (PhysicalPlan, Vec<std::sync::Arc<ScalarSubqueryEvalCtx>>),
+    (PhysicalPlan, Vec<std::sync::Arc<ScalarSubqueryPlan>>),
     tidb_planner_core_base::PlanError,
 > {
     let plan_ids = PlanIdAllocator::new();
@@ -262,7 +262,7 @@ pub fn optimize_query_stmt(
     catalog: &SessionExtendedInfoSchema,
     current_database: &str,
     ctx: &StmtContext,
-) -> Result<(PhysicalPlan, Vec<std::sync::Arc<ScalarSubqueryEvalCtx>>), DriverError> {
+) -> Result<(PhysicalPlan, Vec<std::sync::Arc<ScalarSubqueryPlan>>), DriverError> {
     let (plan_ids, column_ids) = (PlanIdAllocator::new(), ColumnIdAllocator::new());
     let registry = ScalarSubqueryRegistry::default();
     let parts = BuilderParts {
@@ -750,7 +750,7 @@ pub fn insert_plan(
     (
         PhysicalPlan,
         Vec<crate::plan_builder::visit_info::VisitInfo>,
-        Vec<std::sync::Arc<ScalarSubqueryEvalCtx>>,
+        Vec<std::sync::Arc<ScalarSubqueryPlan>>,
         Vec<(String, tidb_model::TableMode)>,
     ),
     tidb_planner_core_base::PlanError,
@@ -835,6 +835,7 @@ pub fn insert_plan(
         ))
     })?;
     let (visits, table_mode_check_tables) = visits;
+    parts.keep_scalar_subqueries();
     let registered = registry.borrow().clone();
     Ok((built, visits, registered, table_mode_check_tables))
 }

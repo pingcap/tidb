@@ -310,6 +310,12 @@ impl ExplainOperator {
         self
     }
 
+    /// The operator's cost and, when it was traced, its formula.
+    pub(crate) fn set_cost(&mut self, cost: Option<tidb_planner_costusage::CostVer2>) {
+        self.estimated_cost = cost.as_ref().map(|cost| cost.value());
+        self.cost_formula = cost.as_ref().and_then(|cost| cost.trace()).map(|trace| trace.formula().to_owned());
+    }
+
     /// Replaces the operator's children in display order.
     #[must_use]
     pub fn with_children(mut self, children: impl IntoIterator<Item = Self>) -> Self {
@@ -481,6 +487,7 @@ impl Explain {
                 | ExplainFormat::PlanCache
                 | ExplainFormat::PlanTree
                 | ExplainFormat::CostTrace
+                | ExplainFormat::TrueCardCost
         ) {
             return Err(ExplainError::RendererUnavailable(self.format));
         }
@@ -518,13 +525,13 @@ fn render_operator(
             |estimated_rows| format!("{estimated_rows:.2}"),
         ));
     }
-    if matches!(format, ExplainFormat::Verbose | ExplainFormat::CostTrace) {
+    if matches!(format, ExplainFormat::Verbose | ExplainFormat::CostTrace | ExplainFormat::TrueCardCost) {
         row.push(operator.estimated_cost.map_or_else(
             || "N/A".to_owned(),
             |cost| format!("{cost:.2}"),
         ));
     }
-    if format == ExplainFormat::CostTrace {
+    if matches!(format, ExplainFormat::CostTrace | ExplainFormat::TrueCardCost) {
         // Go `getOperatorInfo`: `costFormula = "N/A"` unless the cost
         // carries a trace (a fast-path Point_Get's `ZeroCostVer2` has none).
         row.push(operator.cost_formula.clone().unwrap_or_else(|| "N/A".to_owned()));

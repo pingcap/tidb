@@ -30,12 +30,6 @@ use crate::plan_cost_ver1::Ver1Factors;
 
 use super::{plan_is_temporary, Ver2Coster};
 
-/// Go `getCardinality` for version 1: the estimate as it is (version 2 alone
-/// turns a non-positive estimate into one row).
-fn card(plan: &PhysicalPlan) -> f64 {
-    plan.stats_count().unwrap_or(0.0)
-}
-
 fn is_semi(join_type: LogicalJoinType) -> bool {
     matches!(
         join_type,
@@ -70,23 +64,32 @@ fn table_net_factor(plan: &PhysicalPlan, f: &Ver1Factors) -> f64 {
     }
 }
 
-/// Go `extractRows`.
-fn extract_rows(plan: &PhysicalPlan) -> f64 {
-    plan.children()
-        .iter()
-        .map(|child| if child.children().is_empty() { card(child) } else { extract_rows(child) })
-        .sum()
-}
-
 impl Ver2Coster {
+    /// Go `getCardinality` for version 1: the estimate as it is (version 2
+    /// alone turns a non-positive estimate into one row).
+    fn card(&self, plan: &PhysicalPlan) -> f64 {
+        match self.actual_rows(plan) {
+            Some(actual) => actual.per_probe,
+            None => plan.stats_count().unwrap_or(0.0),
+        }
+    }
+
+    /// Go `extractRows`.
+    fn extract_rows(&self, plan: &PhysicalPlan) -> f64 {
+        plan.children()
+            .iter()
+            .map(|child| if child.children().is_empty() { self.card(child) } else { self.extract_rows(child) })
+            .sum()
+    }
+
     fn child_ver1(&self, plan: &PhysicalPlan, task_type: TaskType) -> f64 {
         self.price(plan, task_type).value()
     }
 
     /// Go `calcPagingCost`.
     fn calc_paging_cost(&self, index_plan: &PhysicalPlan, mut expect_cnt: u64, f: &Ver1Factors) -> f64 {
-        let index_rows = card(index_plan);
-        let source_rows = extract_rows(index_plan);
+        let index_rows = self.card(index_plan);
+        let source_rows = self.extract_rows(index_plan);
         // with paging, the scanned rows is always less than or equal to source rows.
         if (source_rows as u64) < expect_cnt {
             expect_cnt = source_rows as u64;
@@ -156,6 +159,7 @@ impl Ver2Coster {
     /// Go `GetPlanCostVer1(taskType, option)` dispatched per operator.
     pub(super) fn price_ver1(&self, plan: &PhysicalPlan, task_type: TaskType, f: &Ver1Factors) -> f64 {
         let s = &self.session;
+        let card = |plan: &PhysicalPlan| self.card(plan);
         match plan {
             PhysicalPlan::Selection(sel) => {
                 let cpu_factor = match task_type {
@@ -317,9 +321,14 @@ impl Ver2Coster {
                 let outer = &plan.children()[1 - join.inner_child_idx];
                 let inner = &plan.children()[join.inner_child_idx];
                 let outer_cost = self.child_ver1(outer, task_type);
-                let inner_cost = self.child_ver1(inner, task_type);
+                let mut inner_cost = self.child_ver1(inner, task_type);
                 let mut outer_cnt = card(outer);
-                let inner_cnt = card(inner);
+                let mut inner_cnt = card(inner);
+                if self.actual_rows(plan).is_some() && outer_cnt > 0.0 {
+                    // corresponding to one outer row when calculating IndexJoin costs
+                    inner_cnt /= outer_cnt;
+                    inner_cost /= outer_cnt;
+                }
                 let mut cpu_cost = 0.0;
                 if join.left_conditions.len() + join.right_conditions.len() > 0 {
                     cpu_cost += f.cpu * outer_cnt;
@@ -335,6 +344,9 @@ impl Ver2Coster {
                 let mut num_pairs = outer_cnt * inner_cnt;
                 if is_semi(join.join_type) {
                     num_pairs = if join.other_conditions.is_empty() { 0.0 } else { num_pairs * 0.5 };
+                }
+                if let Some(actual) = self.actual_rows(plan) {
+                    num_pairs = actual.total;
                 }
                 if matches!(plan, PhysicalPlan::IndexHashJoin(_)) {
                     // getCost4PhysicalIndexHashJoin
@@ -393,9 +405,12 @@ impl Ver2Coster {
                 } else {
                     (l_cnt, r_cnt, &join.right_join_keys, right)
                 };
-                let mut num_pairs = self.full_join_row_count(left, right, &join.left_join_keys, &join.right_join_keys);
+                let mut num_pairs = self.full_join_row_count(left, right, &join.left_join_keys, &join.right_join_keys, &[]);
                 if is_semi(join.join_type) {
                     num_pairs = if join.other_conditions.is_empty() { 0.0 } else { num_pairs * 0.5 };
+                }
+                if let Some(actual) = self.actual_rows(plan) {
+                    num_pairs = actual.total;
                 }
                 let mut probe_cost = num_pairs * f.cpu;
                 let mut cpu_cost = 0.0;
@@ -437,9 +452,12 @@ impl Ver2Coster {
                 let mut cpu_cost = build_cnt * f.cpu;
                 let mut memory_cost = build_cnt * f.memory;
                 let mut disk_cost = build_cnt * f.disk * row_size;
-                let mut num_pairs = self.full_join_row_count(left, right, &join.left_join_keys, &join.right_join_keys);
+                let mut num_pairs = self.full_join_row_count(left, right, &join.left_join_keys, &join.right_join_keys, &join.na_equal_conditions);
                 if is_semi(join.join_type) {
                     num_pairs = if join.other_conditions.is_empty() { 0.0 } else { num_pairs * 0.5 };
+                }
+                if let Some(actual) = self.actual_rows(plan) {
+                    num_pairs = actual.total;
                 }
                 let mut probe_cost = num_pairs * f.cpu;
                 let mut probe_disk_cost = num_pairs * f.disk * row_size;
@@ -452,7 +470,9 @@ impl Ver2Coster {
                 let concurrency = join.concurrency as f64;
                 probe_cost /= concurrency;
                 cpu_cost += probe_cost + (concurrency + 1.0) * f.concurrency;
-                if join.use_outer_to_build {
+                // A full outer join always scans the hash table for the
+                // build rows no probe row matched.
+                if join.use_outer_to_build || join.join_type == LogicalJoinType::FullOuter {
                     if spill {
                         cpu_cost += build_cnt * f.cpu;
                     } else {
@@ -591,12 +611,17 @@ impl Ver2Coster {
         right: &PhysicalPlan,
         left_keys: &[tidb_expr::column::Column],
         right_keys: &[tidb_expr::column::Column],
+        na_conditions: &[tidb_expr::expression::SharedScalarFunction],
     ) -> f64 {
         let (Some(left_stats), Some(right_stats)) = (left.stats_info(), right.stats_info()) else {
-            return card(left) * card(right);
+            return self.card(left) * self.card(right);
         };
         let skew = self.session.group_ndv_skew_ratio;
         let estimate = tidb_planner_cardinality::join::join_key_estimate;
+        // Go `GetNAJoinKeys`: the columns of each null-aware condition.
+        let na_keys = |side: usize| -> Vec<tidb_expr::column::Column> {
+            na_conditions.iter().filter_map(|condition| condition.get_args()[side].as_column().cloned()).collect()
+        };
         tidb_planner_cardinality::join::estimate_full_join_row_count(
             &tidb_planner_cardinality::join::FullJoinRowCountInput {
                 left_row_count: left_stats.row_count(),
@@ -604,8 +629,8 @@ impl Ver2Coster {
                 is_cartesian: false,
                 left_join_keys: estimate(left_keys, left_stats, skew),
                 right_join_keys: estimate(right_keys, right_stats, skew),
-                left_non_equi_keys: estimate(&[], left_stats, skew),
-                right_non_equi_keys: estimate(&[], right_stats, skew),
+                left_non_equi_keys: estimate(&na_keys(0), left_stats, skew),
+                right_non_equi_keys: estimate(&na_keys(1), right_stats, skew),
                 join_reorder_threshold: self.session.join_reorder_threshold,
             },
         )
