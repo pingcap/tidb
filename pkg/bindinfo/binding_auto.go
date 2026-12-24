@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/parser"
@@ -143,6 +144,8 @@ func (ba *bindingAuto) runToGetExecInfo(stmtSCtx base.PlanContext, plans []*Bind
 			vars := sctx.GetSessionVars()
 			vars.CurrentDB = plan.Binding.Db
 			vars.UsePlanBaselines = false
+			// Restricted SQL restores the session's previous start time on return.
+			start := time.Now()
 			_, _, err := execRows(sctx, plan.BindSQL)
 			if err != nil {
 				return err
@@ -150,7 +153,7 @@ func (ba *bindingAuto) runToGetExecInfo(stmtSCtx base.PlanContext, plans []*Bind
 
 			// get the execution info from the sctx.
 			plan.ExecTimes = 1
-			plan.AvgLatency = float64(vars.GetTotalCostDuration())
+			plan.AvgLatency = float64(time.Since(start))
 			if vars.StmtCtx.GetExecDetails().ScanDetail != nil {
 				plan.AvgScanRows = float64(vars.StmtCtx.GetExecDetails().ScanDetail.ProcessedKeys)
 			}
@@ -165,6 +168,21 @@ func (ba *bindingAuto) runToGetExecInfo(stmtSCtx base.PlanContext, plans []*Bind
 		}
 	}
 	return nil
+}
+
+// EXPLORE plans directly in fresh sessions, bypassing the SELECT flags normally
+// set by executor.ResetContextOfStmt.
+func setExploreSelectFlags(sctx sessionctx.Context, stmt ast.StmtNode) {
+	switch stmt.(type) {
+	case *ast.SelectStmt, *ast.SetOprStmt:
+		vars := sctx.GetSessionVars()
+		sc := vars.StmtCtx
+		sc.InSelectStmt = true
+		sc.SetTypeFlags(sc.TypeFlags().
+			WithTruncateAsWarning(true).
+			WithIgnoreZeroInDate(true).
+			WithIgnoreInvalidDateErr(vars.SQLMode.HasAllowInvalidDatesMode()))
+	}
 }
 
 // getBindingPlanInfo retrieves the binding plan info for the given SQL or digest.
@@ -190,6 +208,7 @@ func (ba *bindingAuto) getBindingPlanInfo(stmtSCtx base.PlanContext, sqlOrDigest
 			if caller, ok := stmtSCtx.(sessionctx.Context); ok {
 				binding, _, _ = MatchSQLBinding(caller, stmtNode)
 			}
+			setExploreSelectFlags(sctx, stmtNode)
 			return CheckBindingPrivileges(sctx, stmtNode, binding)
 		}); err != nil {
 			return nil, err
@@ -217,6 +236,7 @@ func (ba *bindingAuto) getBindingPlanInfo(stmtSCtx base.PlanContext, sqlOrDigest
 		visible := false
 		if err := WithExploreSession(stmtSCtx, func(sctx sessionctx.Context) error {
 			sctx.GetSessionVars().CurrentDB = binding.Db
+			setExploreSelectFlags(sctx, stmt)
 			err := CheckBindingPrivileges(sctx, stmt, nil)
 			if err == nil {
 				err = prepareHints(sctx, binding)

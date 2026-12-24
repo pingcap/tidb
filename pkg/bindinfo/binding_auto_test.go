@@ -18,8 +18,10 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ngaut/pools"
 	"github.com/pingcap/tidb/pkg/bindinfo"
@@ -96,6 +98,16 @@ func TestExplainExploreBasic(t *testing.T) {
 	}
 
 	tk.MustExec(`create table t (a int, b int, c varchar(10), key(a))`)
+	// A truncation warning must neither hide a binding nor prevent plan generation.
+	const sql = "select * from t where 'x'"
+	tk.MustExec("create global binding using " + sql)
+	digest := tk.MustQuery("show global bindings").Rows()[0][9].(string)
+	t.Run("DigestWithWarning", func(t *testing.T) {
+		require.Len(t, tk.MustQuery("explain explore '"+digest+"'").Rows(), 1)
+	})
+	check("explain explore "+sql, 2)
+	check(`explain explore "select * from t where 'x' union all select * from t"`, 1)
+
 	check(`explain explore select a from t where b=1`, 1)
 	tk.MustExec(`create global binding using select a from t where b=1`)
 	check(`explain explore select a from t where b=1`, 2)
@@ -607,7 +619,10 @@ func TestExplainExploreAnalyze(t *testing.T) {
 	tk.MustExec(`insert into t values (1, 2), (2, 3), (3, 4), (4, 5)`)
 
 	checkExecInfo := func(sql string, hasExecInfo bool) {
+		start := time.Now()
 		rs := tk.MustQuery(sql).Rows()
+		elapsed := time.Since(start)
+		require.NotEmpty(t, rs)
 		for _, row := range rs {
 			latency := row[4].(string)
 			execTimes := row[5].(string)
@@ -617,7 +632,10 @@ func TestExplainExploreAnalyze(t *testing.T) {
 				require.Equalf(t, "0", execTimes, "sql: %s", sql)
 				require.Equalf(t, "0", retRows, "sql: %s", sql)
 			} else {
-				require.NotEqualf(t, "0", latency, "sql: %s", sql)
+				latencyNS, err := strconv.ParseFloat(latency, 64)
+				require.NoError(t, err)
+				require.Positive(t, latencyNS)
+				require.LessOrEqualf(t, latencyNS, float64(elapsed), "sql: %s", sql)
 				require.NotEqualf(t, "0", execTimes, "sql: %s", sql)
 				require.NotEqualf(t, "0", retRows, "sql: %s", sql)
 			}

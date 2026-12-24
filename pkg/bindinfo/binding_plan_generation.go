@@ -70,7 +70,11 @@ func (*planGenerator) Generate(stmtSCtx base.PlanContext, sql string, analyze bo
 
 		for _, genedPlan := range genedPlans {
 			// TODO: construct bindingSQL in a more strict way.
-			bindingSQL := sql[:len(prefix)] + " /*+ " + genedPlan.planHints + " */ " + sql[len(prefix):]
+			bindingSQL := sql
+			// Plans such as TableDual have no hints. An empty hint comment is invalid.
+			if genedPlan.planHints != "" {
+				bindingSQL = sql[:len(prefix)] + " /*+ " + genedPlan.planHints + " */ " + sql[len(prefix):]
+			}
 			binding := &Binding{
 				OriginalSQL: sql,
 				BindSQL:     bindingSQL,
@@ -288,6 +292,7 @@ func generatePlanWithSCtx(sctx sessionctx.Context, defaultSchema, sql, charset, 
 	if err != nil {
 		return nil, err
 	}
+	setExploreSelectFlags(sctx, stmt)
 	// Reset the search settings before validating the generated bindings.
 	defer restoreExploredSettings(sctx.GetSessionVars())()
 	sctx.GetSessionVars().CostModelVersion = 2 // cost factor only works on cost-model v2
