@@ -1272,7 +1272,29 @@ func TestCreateViewIfNotExistsConcurrentWithDDLChecker(t *testing.T) {
 	first.MustQuery("select column_name from information_schema.columns where table_schema = 'test' and table_name = 'v'").Check(testkit.Rows("a"))
 }
 
-func TestCreateViewIfNotExistsConcurrentWithDropViewAndDDLChecker(t *testing.T) {
+func TestCreateViewIfNotExistsConcurrentWithNameRemovalAndDDLChecker(t *testing.T) {
+	const (
+		createView  = "create view v (a) as select 1"
+		createTable = "create table v (a int)"
+	)
+	for _, tc := range []struct {
+		name   string
+		create string
+		remove string
+	}{
+		{"drop view", createView, "drop view v"},
+		{"rename view", createView, "rename table v to v2"},
+		{"drop database", createView, "drop database d"},
+		{"drop table", createTable, "drop table v"},
+		{"alter table rename", createTable, "alter table v rename to v2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testCreateViewIfNotExistsConcurrentWithNameRemoval(t, tc.create, tc.remove)
+		})
+	}
+}
+
+func testCreateViewIfNotExistsConcurrentWithNameRemoval(t *testing.T, create, remove string) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	realDDL, realExecutor := dom.DDL(), dom.DDLExecutor()
 	ignored, release := make(chan struct{}), make(chan struct{})
@@ -1290,16 +1312,17 @@ func TestCreateViewIfNotExistsConcurrentWithDropViewAndDDLChecker(t *testing.T) 
 	dom.SetDDL(realDDL, checker)
 	t.Cleanup(func() { dom.SetDDL(realDDL, realExecutor) })
 
-	creator, dropper := testkit.NewTestKit(t, store), testkit.NewTestKit(t, store)
-	creator.MustExec("use test")
-	dropper.MustExec("use test")
-	creator.MustExec("create view v (a) as select 1")
+	creator, remover := testkit.NewTestKit(t, store), testkit.NewTestKit(t, store)
+	creator.MustExec("create database d")
+	creator.MustExec("use d")
+	remover.MustExec("use d")
+	creator.MustExec(create)
 
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 	var wg sync.WaitGroup
 	defer func() { unblock(); wg.Wait() }()
-	var createErr, dropErr error
+	var createErr, removeErr error
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -1311,22 +1334,22 @@ func TestCreateViewIfNotExistsConcurrentWithDropViewAndDDLChecker(t *testing.T) 
 		t.Fatal("timeout waiting for the real CREATE VIEW to finish")
 	}
 
-	dropDone := make(chan struct{})
+	removeDone := make(chan struct{})
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		defer close(dropDone)
-		dropErr = dropper.ExecToErr("drop view v")
+		defer close(removeDone)
+		removeErr = remover.ExecToErr(remove)
 	}()
-	// Without serialization, the drop can finish before the ignored create reaches
-	// the tracker, which then adds a view that the real schema no longer has.
+	// Without serialization, the removal can finish before the ignored create
+	// reaches the tracker, which then adds a view that the real schema doesn't have.
 	select {
-	case <-dropDone:
+	case <-removeDone:
 	case <-time.After(time.Second):
 	}
 	unblock()
 	wg.Wait()
 	require.NoError(t, createErr)
-	require.NoError(t, dropErr)
-	creator.MustQuery("show tables like 'v'").Check(testkit.Rows())
+	require.NoError(t, removeErr)
+	creator.MustQuery("select table_name from information_schema.tables where table_schema = 'd' and table_name = 'v'").Check(testkit.Rows())
 }

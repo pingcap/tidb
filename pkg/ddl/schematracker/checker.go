@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -60,8 +61,12 @@ func init() {
 
 // Checker is used to check the result of SchemaTracker is same as real DDL.
 type Checker struct {
-	realDDL      ddl.DDL
-	tracker      SchemaTracker
+	realDDL ddl.DDL
+	tracker SchemaTracker
+	// viewMu keeps the real DDL and the tracker update of CREATE VIEW in the same
+	// order as statements that remove a name. Otherwise, a CREATE VIEW IF NOT EXISTS
+	// ignored by the real DDL could add the view to the tracker after a concurrent
+	// removal.
 	viewMu       sync.Mutex
 	mviewLogMu   sync.Mutex
 	closed       atomic.Bool
@@ -233,6 +238,9 @@ func (d *Checker) AlterSchema(sctx sessionctx.Context, stmt *ast.AlterDatabaseSt
 
 // DropSchema implements the DDL interface.
 func (d *Checker) DropSchema(ctx sessionctx.Context, stmt *ast.DropDatabaseStmt) error {
+	d.viewMu.Lock()
+	defer d.viewMu.Unlock()
+
 	err := d.realExecutor.DropSchema(ctx, stmt)
 	if err != nil {
 		return err
@@ -277,8 +285,6 @@ func (d *Checker) CreateTable(ctx sessionctx.Context, stmt *ast.CreateTableStmt)
 
 // CreateView implements the DDL interface.
 func (d *Checker) CreateView(ctx sessionctx.Context, stmt *ast.CreateViewStmt) error {
-	// Keep real DDL and tracker updates in the same order when concurrent
-	// CREATE VIEW and DROP VIEW statements target the same view.
 	d.viewMu.Lock()
 	defer d.viewMu.Unlock()
 
@@ -408,6 +414,9 @@ func (d *Checker) RefreshMaterializedViewCompleteOutOfPlaceCutover(
 
 // DropTable implements the DDL interface.
 func (d *Checker) DropTable(ctx sessionctx.Context, stmt *ast.DropTableStmt) (err error) {
+	d.viewMu.Lock()
+	defer d.viewMu.Unlock()
+
 	err = d.realExecutor.DropTable(ctx, stmt)
 	_ = d.tracker.DropTable(ctx, stmt)
 
@@ -431,7 +440,6 @@ func (*Checker) FlashbackCluster(_ sessionctx.Context, _ uint64) (err error) {
 
 // DropView implements the DDL interface.
 func (d *Checker) DropView(ctx sessionctx.Context, stmt *ast.DropTableStmt) (err error) {
-	// See CreateView.
 	d.viewMu.Lock()
 	defer d.viewMu.Unlock()
 
@@ -482,6 +490,13 @@ func (d *Checker) DropIndex(ctx sessionctx.Context, stmt *ast.DropIndexStmt) err
 
 // AlterTable implements the DDL interface.
 func (d *Checker) AlterTable(ctx context.Context, sctx sessionctx.Context, stmt *ast.AlterTableStmt) error {
+	if slices.ContainsFunc(stmt.Specs, func(spec *ast.AlterTableSpec) bool {
+		return spec.Tp == ast.AlterTableRenameTable
+	}) {
+		d.viewMu.Lock()
+		defer d.viewMu.Unlock()
+	}
+
 	err := d.realExecutor.AlterTable(ctx, sctx, stmt)
 	if err != nil || d.closed.Load() {
 		return err
@@ -507,6 +522,9 @@ func (*Checker) TruncateTable(_ sessionctx.Context, _ ast.Ident) error {
 
 // RenameTable implements the DDL interface.
 func (d *Checker) RenameTable(ctx sessionctx.Context, stmt *ast.RenameTableStmt) error {
+	d.viewMu.Lock()
+	defer d.viewMu.Unlock()
+
 	err := d.realExecutor.RenameTable(ctx, stmt)
 	if err != nil {
 		return err
