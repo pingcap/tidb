@@ -4284,9 +4284,12 @@ func appendVisitInfoForKill(ctx context.Context, visitInfo []visitInfo, sctx bas
 	if sm != nil {
 		if pi, ok := sm.GetProcessInfo(connID); ok {
 			loginUser := sctx.GetSessionVars().User
-			if pi.User != loginUser.Username {
+			// The process info is nil until the connection runs its first command.
+			if pi == nil || pi.User != loginUser.Username {
 				err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or CONNECTION_ADMIN")
 				visitInfo = appendDynamicVisitInfo(visitInfo, []string{"CONNECTION_ADMIN"}, false, err)
+			}
+			if pi != nil && pi.User != loginUser.Username {
 				visitInfo = appendVisitInfoIsRestrictedUser(ctx, visitInfo, sctx, &auth.UserIdentity{Username: pi.User, Hostname: pi.Host}, "RESTRICTED_CONNECTION_ADMIN")
 			}
 		} else if handleutil.GlobalAutoAnalyzeProcessList.Contains(connID) {
@@ -4296,6 +4299,23 @@ func appendVisitInfoForKill(ctx context.Context, visitInfo []visitInfo, sctx bas
 		}
 	}
 	return visitInfo
+}
+
+// CheckRemoteKillPrivilege checks a KILL that a different TiDB sent for a connection of this TiDB.
+// Only this TiDB knows the owner of the connection.
+func CheckRemoteKillPrivilege(ctx context.Context, sctx base.PlanContext, connID uint64) error {
+	user := sctx.GetSessionVars().User
+	pm := privilege.GetPrivilegeManager(sctx)
+	if user == nil || pm == nil {
+		// The sender did the full check, or it is an old version that does not send the user.
+		return nil
+	}
+	visitInfo := appendVisitInfoForKill(ctx, nil, sctx, connID)
+	if len(visitInfo) > 0 && user.AuthUsername == "" && user.AuthHostname == "" {
+		// This TiDB does not know the user, and the privilege manager allows everything without a user.
+		return visitInfo[0].err
+	}
+	return CheckPrivilege(sctx.GetSessionVars().ActiveRoles, pm, visitInfo)
 }
 
 // appendVisitInfoIsRestrictedUser appends additional visitInfo if the user has a

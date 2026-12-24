@@ -3082,6 +3082,9 @@ func (e *SimpleExec) executeKillStmt(ctx context.Context, s *ast.KillStmt) error
 		return nil
 	}
 	if e.IsFromRemote {
+		if err := core.CheckRemoteKillPrivilege(ctx, e.Ctx().GetPlanCtx(), s.ConnectionID); err != nil {
+			return err
+		}
 		logutil.BgLogger().Info("Killing connection in current instance redirected from remote TiDB", zap.Uint64("conn", s.ConnectionID), zap.Bool("query", s.Query),
 			zap.String("sourceAddr", e.Ctx().GetSessionVars().SourceAddr.IP.String()))
 		killBySQLStmt(sm, s.ConnectionID, s.Query, true)
@@ -3106,6 +3109,12 @@ func (e *SimpleExec) executeKillStmt(ctx context.Context, s *ast.KillStmt) error
 
 	if gcid.ServerID != sm.ServerID() {
 		if err := killRemoteConn(ctx, e.Ctx(), &gcid, s.Query); err != nil {
+			// The coprocessor response contains only the text of the remote error.
+			for _, privs := range []string{"SUPER or CONNECTION_ADMIN", "RESTRICTED_CONNECTION_ADMIN"} {
+				if denied := plannererrors.ErrSpecificAccessDenied.FastGenByArgs(privs); strings.Contains(err.Error(), denied.Error()) {
+					return denied
+				}
+			}
 			err1 := errors.NewNoStackError("KILL remote connection failed: " + err.Error())
 			e.Ctx().GetSessionVars().StmtCtx.AppendWarning(err1)
 		}
@@ -3127,6 +3136,16 @@ func killBySQLStmt(sm sessmgr.Manager, connectionID uint64, query bool, fromRemo
 	sessmgr.KillWithNormalCloseMsg(sm, connectionID, query, false, false, normalCloseMsg)
 }
 
+func canKillAllConns(sctx sessionctx.Context) bool {
+	pm := privilege.GetPrivilegeManager(sctx)
+	if pm == nil {
+		return true
+	}
+	activeRoles := sctx.GetSessionVars().ActiveRoles
+	return pm.RequestDynamicVerification(activeRoles, "CONNECTION_ADMIN", false) &&
+		(!sem.IsEnabled() || pm.RequestDynamicVerification(activeRoles, "RESTRICTED_CONNECTION_ADMIN", false))
+}
+
 func killRemoteConn(ctx context.Context, sctx sessionctx.Context, gcid *globalconn.GCID, query bool) error {
 	if gcid.ServerID == 0 {
 		return errors.New("Unexpected ZERO ServerID. Please file a bug to the TiDB Team")
@@ -3146,6 +3165,11 @@ func killRemoteConn(ctx context.Context, sctx sessionctx.Context, gcid *globalco
 	}
 	dagReq.Flags = sc.PushDownFlags()
 	dagReq.Executors = []*tipb.Executor{killExec}
+	// The remote TiDB checks the owner of the connection, but it knows only the default roles of the user.
+	// Do not send a user who can kill all connections, because an active role can give that privilege.
+	if user := sctx.GetSessionVars().User; user != nil && !canKillAllConns(sctx) {
+		dagReq.User = &tipb.UserIdentity{UserName: user.Username, UserHost: user.Hostname}
+	}
 
 	var builder distsql.RequestBuilder
 	kvReq, err := builder.

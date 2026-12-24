@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,18 +35,18 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/server"
+	"github.com/pingcap/tidb/pkg/session/sessionapi"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testutil"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	semv1 "github.com/pingcap/tidb/pkg/util/sem"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 )
 
 func createRPCServer(t *testing.T, dom *domain.Domain) *grpc.Server {
-	t.Cleanup(config.RestoreFunc())
-
 	sm := &testkit.MockSessionManager{}
 	sm.PS = append(sm.PS, &sessmgr.ProcessInfo{
 		ID:      1,
@@ -53,6 +54,11 @@ func createRPCServer(t *testing.T, dom *domain.Domain) *grpc.Server {
 		Host:    "127.0.0.1",
 		Command: mysql.ComQuery,
 	})
+	return createRPCServerWithSessionManager(t, dom, sm)
+}
+
+func createRPCServerWithSessionManager(t *testing.T, dom *domain.Domain, sm sessmgr.Manager) *grpc.Server {
+	t.Cleanup(config.RestoreFunc())
 
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -83,6 +89,77 @@ func createRPCServer(t *testing.T, dom *domain.Domain) *grpc.Server {
 		return false
 	}, 10*time.Second, 100*time.Millisecond, "RPC server failed to start")
 	return srv
+}
+
+// killRecorder records the connections that a KILL reached.
+type killRecorder struct {
+	testkit.MockSessionManager
+	killed atomic.Uint64
+}
+
+func (r *killRecorder) Kill(connID uint64, _, _, _ bool) {
+	r.killed.Store(connID)
+}
+
+func TestKillRemoteConnectionPrivilege(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	root := testkit.NewTestKit(t, store)
+	root.MustExec("create user killer, victim, restricted")
+	root.MustExec("create role kill_role")
+	root.MustExec("grant connection_admin on *.* to kill_role")
+	root.MustExec("grant restricted_user_admin on *.* to restricted")
+
+	killerConn, victimConn, restrictedConn, newConn := dom.NextConnID(), dom.NextConnID(), dom.NextConnID(), dom.NextConnID()
+	remote := &killRecorder{}
+	remote.PS = []*sessmgr.ProcessInfo{
+		{ID: killerConn, User: "killer", Host: "%"},
+		{ID: victimConn, User: "victim", Host: "%"},
+		{ID: restrictedConn, User: "restricted", Host: "%"},
+	}
+	// The connection newConn did not run a command.
+	remote.Conn = map[uint64]sessionapi.Session{newConn: testkit.NewTestKit(t, store).Session()}
+	srv := createRPCServerWithSessionManager(t, dom, remote)
+	t.Cleanup(srv.Stop)
+
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "killer", Hostname: "localhost"}, nil, nil, nil))
+	// With a different server ID, the session sends the KILL to the RPC server.
+	tk.Session().SetSessionManager(&testkit.MockSessionManager{SerID: dom.ServerID() + 1})
+	requireKill := func(connID uint64, deniedPriv string) {
+		t.Helper()
+		remote.killed.Store(0)
+		err := tk.ExecToErr(fmt.Sprintf("kill %d", connID))
+		if deniedPriv == "" {
+			require.NoError(t, err)
+			require.Empty(t, tk.Session().GetSessionVars().StmtCtx.GetWarnings())
+			require.Equal(t, connID, remote.killed.Load())
+			return
+		}
+		require.EqualError(t, err, fmt.Sprintf("[planner:1227]Access denied; you need (at least one of) the %s privilege(s) for this operation", deniedPriv))
+		require.Zero(t, remote.killed.Load())
+	}
+
+	requireKill(killerConn, "")
+	requireKill(victimConn, "SUPER or CONNECTION_ADMIN")
+	requireKill(newConn, "SUPER or CONNECTION_ADMIN")
+
+	// The role is not a default role, so only the local TiDB knows that it is active.
+	root.MustExec("grant kill_role to killer")
+	requireKill(victimConn, "SUPER or CONNECTION_ADMIN")
+	tk.MustExec("set role kill_role")
+	requireKill(victimConn, "")
+	tk.MustExec("set role none")
+
+	root.MustExec("grant connection_admin on *.* to killer")
+	requireKill(victimConn, "")
+	requireKill(newConn, "")
+	requireKill(restrictedConn, "")
+	semv1.Enable()
+	defer semv1.Disable()
+	requireKill(victimConn, "")
+	requireKill(restrictedConn, "RESTRICTED_CONNECTION_ADMIN")
+	root.MustExec("grant restricted_connection_admin on *.* to killer")
+	requireKill(restrictedConn, "")
 }
 
 func TestClusterTableSlowQueryInMemoryOriginalQuery(t *testing.T) {
