@@ -261,19 +261,33 @@ type roleGraphEdgesTable struct {
 
 // Find method is used to find role from table
 func (g roleGraphEdgesTable) Find(user, host string) bool {
+	_, ok := g.find(user, host)
+	return ok
+}
+
+func (g roleGraphEdgesTable) find(user, host string) (*auth.RoleIdentity, bool) {
 	if g.roleList == nil {
-		return false
+		return nil, false
 	}
 	key := auth.RoleIdentity{
 		Username: user,
 		Hostname: host,
 	}
-	_, ok := g.roleList[key]
-	if !ok && key.Hostname == "" {
-		key.Hostname = "%"
-		_, ok = g.roleList[key]
+	if r, ok := g.roleList[key]; ok {
+		return r, true
 	}
-	return ok
+	if key.Hostname == "" {
+		key.Hostname = "%"
+		if r, ok := g.roleList[key]; ok {
+			return r, true
+		}
+	}
+	for k, r := range g.roleList {
+		if k.Username == user && (strings.EqualFold(k.Hostname, host) || (host == "" && k.Hostname == "%")) {
+			return r, true
+		}
+	}
+	return nil, false
 }
 
 type itemUser struct {
@@ -394,8 +408,8 @@ func newMySQLPrivilege() *MySQLPrivilege {
 func (p *MySQLPrivilege) FindAllUserEffectiveRoles(user, host string, activeRoles []*auth.RoleIdentity) []*auth.RoleIdentity {
 	grantedActiveRoles := make([]*auth.RoleIdentity, 0, len(activeRoles))
 	for _, role := range activeRoles {
-		if p.FindRole(user, host, role) {
-			grantedActiveRoles = append(grantedActiveRoles, role)
+		if resolved, ok := p.resolveGrantedRole(user, host, role, true); ok {
+			grantedActiveRoles = append(grantedActiveRoles, resolved)
 		}
 	}
 	return p.FindAllRole(grantedActiveRoles)
@@ -404,8 +418,8 @@ func (p *MySQLPrivilege) FindAllUserEffectiveRoles(user, host string, activeRole
 func (p *MySQLPrivilege) findAllUserEffectiveRolesExact(user, host string, activeRoles []*auth.RoleIdentity) []*auth.RoleIdentity {
 	grantedActiveRoles := make([]*auth.RoleIdentity, 0, len(activeRoles))
 	for _, role := range activeRoles {
-		if p.findRoleExact(user, host, role) {
-			grantedActiveRoles = append(grantedActiveRoles, role)
+		if resolved, ok := p.resolveGrantedRole(user, host, role, false); ok {
+			grantedActiveRoles = append(grantedActiveRoles, resolved)
 		}
 	}
 	return p.FindAllRole(grantedActiveRoles)
@@ -416,17 +430,25 @@ func (p *MySQLPrivilege) FindAllRole(activeRoles []*auth.RoleIdentity) []*auth.R
 	queue, head := make([]*auth.RoleIdentity, 0, len(activeRoles)), 0
 	queue = append(queue, activeRoles...)
 	// Using breadth first search to find all roles grant to this user.
-	visited, ret := make(map[string]bool), make([]*auth.RoleIdentity, 0)
+	visited, ret := make(map[auth.RoleIdentity]bool), make([]*auth.RoleIdentity, 0)
+	roleVisitKey := func(r *auth.RoleIdentity) auth.RoleIdentity {
+		return auth.RoleIdentity{
+			Username: r.Username,
+			Hostname: strings.ToLower(r.Hostname),
+		}
+	}
 	for head < len(queue) {
 		role := queue[head]
-		if _, ok := visited[role.String()]; !ok {
-			visited[role.String()] = true
+		visitKey := roleVisitKey(role)
+		if !visited[visitKey] {
+			visited[visitKey] = true
 			ret = append(ret, role)
-			key := *role
-			if edgeTable, ok := p.roleGraph[key]; ok {
-				for _, v := range edgeTable.roleList {
-					if _, ok := visited[v.String()]; !ok {
-						queue = append(queue, v)
+			for graphKey, edgeTable := range p.roleGraph {
+				if graphKey.Username == role.Username && strings.EqualFold(graphKey.Hostname, role.Hostname) {
+					for _, v := range edgeTable.roleList {
+						if !visited[roleVisitKey(v)] {
+							queue = append(queue, v)
+						}
 					}
 				}
 			}
@@ -436,34 +458,49 @@ func (p *MySQLPrivilege) FindAllRole(activeRoles []*auth.RoleIdentity) []*auth.R
 	return ret
 }
 
-// FindRole is used to detect whether there is edges between users and roles.
-func (p *MySQLPrivilege) FindRole(user string, host string, role *auth.RoleIdentity) bool {
+func (p *MySQLPrivilege) resolveGrantedRole(user, host string, role *auth.RoleIdentity, allowPatternMatch bool) (*auth.RoleIdentity, bool) {
+	if role == nil {
+		return nil, false
+	}
 	rec := p.connectionVerificationCaseInsensitive(user, host)
-	if rec == nil {
+	if rec == nil && allowPatternMatch {
 		rec = p.matchUser(user, host)
 	}
 	r := p.connectionVerificationCaseInsensitive(role.Username, role.Hostname)
-	if rec != nil && r != nil {
-		key := auth.RoleIdentity{
-			Username: rec.User,
-			Hostname: rec.Host,
-		}
-		return p.roleGraph[key].Find(r.User, r.Host)
+	if r == nil && role.Hostname == "" {
+		r = p.connectionVerificationCaseInsensitive(role.Username, "%")
 	}
-	return false
+	if rec == nil || r == nil {
+		return nil, false
+	}
+	key := auth.RoleIdentity{
+		Username: rec.User,
+		Hostname: rec.Host,
+	}
+	if edgeTable, ok := p.roleGraph[key]; ok {
+		if _, found := edgeTable.find(r.User, r.Host); found {
+			return &auth.RoleIdentity{Username: r.User, Hostname: r.Host}, true
+		}
+	}
+	for graphKey, edgeTable := range p.roleGraph {
+		if graphKey.Username == rec.User && strings.EqualFold(graphKey.Hostname, rec.Host) {
+			if _, found := edgeTable.find(r.User, r.Host); found {
+				return &auth.RoleIdentity{Username: r.User, Hostname: r.Host}, true
+			}
+		}
+	}
+	return nil, false
+}
+
+// FindRole is used to detect whether there is edges between users and roles.
+func (p *MySQLPrivilege) FindRole(user string, host string, role *auth.RoleIdentity) bool {
+	_, ok := p.resolveGrantedRole(user, host, role, true)
+	return ok
 }
 
 func (p *MySQLPrivilege) findRoleExact(user string, host string, role *auth.RoleIdentity) bool {
-	rec := p.connectionVerificationCaseInsensitive(user, host)
-	r := p.connectionVerificationCaseInsensitive(role.Username, role.Hostname)
-	if rec != nil && r != nil {
-		key := auth.RoleIdentity{
-			Username: rec.User,
-			Hostname: rec.Host,
-		}
-		return p.roleGraph[key].Find(r.User, r.Host)
-	}
-	return false
+	_, ok := p.resolveGrantedRole(user, host, role, false)
+	return ok
 }
 
 func findRole(ctx context.Context, h *Handle, user string, host string, role *auth.RoleIdentity) bool {
@@ -2065,25 +2102,23 @@ func (p *MySQLPrivilege) showGrants(ctx sessionctx.Context, user, host string, r
 	slices.Sort(gs[sortFromIdx:])
 
 	// Show role grants.
-	graphKey := auth.RoleIdentity{
-		Username: user,
-		Hostname: host,
-	}
-	edgeTable, ok := p.roleGraph[graphKey]
-	g = ""
-	if ok {
-		sortedRes := make([]string, 0, 10)
-		for k := range edgeTable.roleList {
-			tmp := formatAccountName(k.Username, k.Hostname, sqlMode)
-			sortedRes = append(sortedRes, tmp)
-		}
-		slices.Sort(sortedRes)
-		for i, r := range sortedRes {
-			g += r
-			if i != len(sortedRes)-1 {
-				g += ", "
+	roleGrants := make(map[string]struct{})
+	for graphKey, edgeTable := range p.roleGraph {
+		if graphKey.Username == user && strings.EqualFold(graphKey.Hostname, host) {
+			for k := range edgeTable.roleList {
+				tmp := formatAccountName(k.Username, k.Hostname, sqlMode)
+				roleGrants[tmp] = struct{}{}
 			}
 		}
+	}
+	g = ""
+	if len(roleGrants) > 0 {
+		sortedRes := make([]string, 0, len(roleGrants))
+		for roleStr := range roleGrants {
+			sortedRes = append(sortedRes, roleStr)
+		}
+		slices.Sort(sortedRes)
+		g = strings.Join(sortedRes, ", ")
 		s := fmt.Sprintf(`GRANT %s TO %s`, g, account)
 		gs = append(gs, s)
 	}
@@ -2322,15 +2357,20 @@ func (p *MySQLPrivilege) getDefaultRoles(user, host string) []*auth.RoleIdentity
 }
 
 func (p *MySQLPrivilege) getAllRoles(user, host string) []*auth.RoleIdentity {
-	key := auth.RoleIdentity{
-		Username: user,
-		Hostname: host,
-	}
-	edgeTable, ok := p.roleGraph[key]
-	ret := make([]*auth.RoleIdentity, 0, len(edgeTable.roleList))
-	if ok {
-		for _, r := range edgeTable.roleList {
-			ret = append(ret, r)
+	ret := make([]*auth.RoleIdentity, 0)
+	seen := make(map[auth.RoleIdentity]struct{})
+	for graphKey, edgeTable := range p.roleGraph {
+		if graphKey.Username == user && strings.EqualFold(graphKey.Hostname, host) {
+			for _, r := range edgeTable.roleList {
+				dedupKey := auth.RoleIdentity{
+					Username: r.Username,
+					Hostname: strings.ToLower(r.Hostname),
+				}
+				if _, exists := seen[dedupKey]; !exists {
+					seen[dedupKey] = struct{}{}
+					ret = append(ret, r)
+				}
+			}
 		}
 	}
 	return ret

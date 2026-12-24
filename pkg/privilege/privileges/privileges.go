@@ -118,6 +118,13 @@ func NewUserPrivileges(handle *Handle, extension *extension.Extensions) *UserPri
 	}
 }
 
+func resolveUserIdentity(user *auth.UserIdentity) (string, string) {
+	if len(user.AuthUsername) > 0 || len(user.AuthHostname) > 0 {
+		return user.AuthUsername, user.AuthHostname
+	}
+	return user.Username, user.Hostname
+}
+
 // RequestDynamicVerificationWithUser implements the Manager interface.
 func (p *UserPrivileges) RequestDynamicVerificationWithUser(ctx context.Context, privName string, grantable bool, user *auth.UserIdentity) bool {
 	if SkipWithGrant {
@@ -128,10 +135,7 @@ func (p *UserPrivileges) RequestDynamicVerificationWithUser(ctx context.Context,
 		return false
 	}
 
-	u, h := user.Username, user.Hostname
-	if len(user.AuthUsername) > 0 || len(user.AuthHostname) > 0 {
-		u, h = user.AuthUsername, user.AuthHostname
-	}
+	u, h := resolveUserIdentity(user)
 	terror.Log(p.Handle.ensureActiveUser(ctx, u))
 	mysqlPriv := p.Handle.Get()
 	account := mysqlPriv.connectionVerificationCaseInsensitive(u, h)
@@ -246,7 +250,8 @@ func (p *UserPrivileges) RequestVerificationWithUser(ctx context.Context, db, ta
 	if user == nil {
 		return false
 	}
-	if user.Username == "" && user.Hostname == "" {
+	u, h := resolveUserIdentity(user)
+	if u == "" && h == "" {
 		return true
 	}
 
@@ -256,11 +261,11 @@ func (p *UserPrivileges) RequestVerificationWithUser(ctx context.Context, db, ta
 		return true
 	}
 
-	terror.Log(p.Handle.ensureActiveUser(ctx, user.Username))
+	terror.Log(p.Handle.ensureActiveUser(ctx, u))
 	mysqlPriv := p.Handle.Get()
-	account := mysqlPriv.connectionVerificationCaseInsensitive(user.Username, user.Hostname)
-	if account == nil {
-		account = mysqlPriv.matchUser(user.Username, user.Hostname)
+	account := mysqlPriv.connectionVerificationCaseInsensitive(u, h)
+	if account == nil && user.AuthHostname == "" {
+		account = mysqlPriv.matchUser(u, h)
 	}
 	if account == nil {
 		return false
