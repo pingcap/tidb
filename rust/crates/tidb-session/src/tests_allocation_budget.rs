@@ -93,7 +93,7 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("insert into t values (100, 1, 1, 1, 1, 1) on duplicate key update c1 = c1 + 1", &[])],
         cost: [
-            cost(615, 93269, 269, 64496, "BatchGet 1, Prewrite 1, TSO 1"),
+            cost(613, 91477, 269, 64496, "BatchGet 1, Prewrite 1, TSO 1"),
             cost(753, 107682, 308, 64160, "BatchGet 1, PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
@@ -157,7 +157,7 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("update t set c1 = c1 + 1 where id = ?", &[4])],
         cost: [
-            cost(267, 41097, 242, 57440, "Get 1, Prewrite 1, TSO 1"),
+            cost(266, 40201, 242, 57440, "Get 1, Prewrite 1, TSO 1"),
             cost(384, 54348, 275, 55040, "PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
@@ -165,7 +165,7 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("update t set c2 = c2 + 1 where id = ?", &[5])],
         cost: [
-            cost(333, 44628, 252, 57440, "Get 1, Prewrite 1, TSO 1"),
+            cost(332, 43732, 252, 57440, "Get 1, Prewrite 1, TSO 1"),
             cost(459, 58393, 285, 55040, "PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
@@ -174,7 +174,7 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("insert into t values (?, ?, ?, ?, ?, ?)", &[NEXT, NEXT, 1, NEXT, NEXT, NEXT])],
         cost: [
-            cost(259, 38349, 218, 53072, "Prewrite 1, TSO 1"),
+            cost(258, 37453, 218, 53072, "Prewrite 1, TSO 1"),
             cost(388, 52568, 251, 53040, "PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
@@ -189,7 +189,7 @@ const SHAPES: &[Shape] = &[
             ("commit", &[]),
         ],
         cost: [
-            cost(1021, 108976, 888, 56960, "PessimisticLock 3, Prewrite 1, TSO 2"),
+            cost(1020, 108071, 888, 56960, "PessimisticLock 3, Prewrite 1, TSO 2"),
             cost(1057, 109168, 900, 55040, "PessimisticLock 3, Prewrite 1, TSO 2"),
         ],
     },
@@ -213,14 +213,14 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("update t set c2 = c2 + 1 where id = 5", &[])],
         cost: [
-            cost(522, 76327, 251, 59440, "Get 1, Prewrite 1, TSO 1"),
+            cost(521, 75431, 251, 59440, "Get 1, Prewrite 1, TSO 1"),
             cost(650, 90123, 292, 54832, "PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
     Shape {
         steps: &[("delete from t where id = 9", &[]), ("insert into t values (9, 9, 2, 9, 9, 9)", &[])],
         cost: [
-            cost(768, 116983, 444, 56928, "Get 1, Prewrite 2, TSO 2"),
+            cost(766, 115191, 444, 56928, "Get 1, Prewrite 2, TSO 2"),
             cost(1021, 144674, 522, 52496, "PessimisticLock 2, Prewrite 2, TSO 2"),
         ],
     },
