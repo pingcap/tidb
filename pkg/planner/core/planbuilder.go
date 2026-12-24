@@ -4177,6 +4177,8 @@ func (b *PlanBuilder) buildSimple(ctx context.Context, node ast.StmtNode) (base.
 	// TODO: replace this case when ADMIN REPAIR AFFINITY TABLE GROUP is implemented as a synchronous admin command.
 	case *ast.RepairAffinityTableGroupStmt:
 		return nil, plannererrors.ErrNotSupportedYet.GenWithStackByArgs("ADMIN REPAIR AFFINITY TABLE GROUP")
+	case *ast.DropStatsStmt:
+		b.requireInsertAndSelectPriv(raw.Tables)
 	}
 	return p, nil
 }
