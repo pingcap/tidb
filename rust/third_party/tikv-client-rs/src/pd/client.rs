@@ -1852,6 +1852,7 @@ where
         let Some(route) = route else {
             return true;
         };
+        crate::stats::count_region_cache_operation("send_fail", true);
         let Some(store_id) = route.physical_store_id else {
             return true;
         };

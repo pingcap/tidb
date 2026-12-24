@@ -171,7 +171,7 @@ impl CachedRegion {
         if self.invalid_reason == InvalidReason::Ok {
             self.invalid_reason = reason;
             if count {
-                crate::stats::observe_region_cache_invalidate_region();
+                crate::stats::count_region_cache_operation("invalidate_region_from_cache", true);
             }
             self.ttl.store(EXPIRED_TTL, Ordering::Release);
         }
@@ -1807,7 +1807,16 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         store_id: StoreId,
         advance_epoch_for_tombstone: bool,
     ) -> Result<Option<Arc<Store>>> {
-        let store = match self.inner_client.clone().get_store(store_id).await {
+        let started = Instant::now();
+        let loaded = self.inner_client.clone().get_store(store_id).await;
+        // client-go times `initResolve`'s lookups and only counts
+        // `reResolve`'s.
+        if advance_epoch_for_tombstone {
+            crate::stats::count_region_cache_operation("get_store", loaded.is_ok());
+        } else {
+            crate::stats::observe_region_cache_load("get_store", started.elapsed(), loaded.is_ok());
+        }
+        let store = match loaded {
             Ok(store) => store,
             Err(error) if is_store_not_found_error(&error) => None,
             Err(error) => {
@@ -1849,6 +1858,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 && cached.resolve_state() != StoreResolveState::Tombstone;
             if removed {
                 cached.epoch.fetch_add(1, Ordering::AcqRel);
+                crate::stats::count_region_cache_operation("invalidate_store_regions", true);
             }
             cached.set_resolve_state(StoreResolveState::Tombstone);
             cached.health_check_running.store(false, Ordering::Release);
@@ -3947,6 +3957,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 advanced
             });
         if advanced {
+            crate::stats::count_region_cache_operation("invalidate_store_regions", true);
             self.mark_store_need_check(store_id);
         }
         advanced
@@ -5483,6 +5494,32 @@ mod test {
         let added = |a: (u64, u64, u64), b: (u64, u64, u64)| (a.0 - b.0, a.1 - b.1, a.2 - b.2);
         assert_eq!(added(after.0, before.0), (3, 2, 1));
         assert_eq!(added(after.1, before.1), (1, 1, 0));
+    }
+
+    /// client-go times `Store.initResolve`'s lookup, only counts
+    /// `reResolve`'s, and counts a store whose regions it invalidates.
+    #[tokio::test]
+    async fn store_lookups_and_invalidations_are_counted() {
+        let client = Arc::new(MockRetryClient::default());
+        client.stores.lock().await.push(metapb::Store {
+            id: 7,
+            address: "address".into(),
+            ..Default::default()
+        });
+        let cache = RegionCache::new(client.clone());
+        let counts = || {
+            let invalidated = crate::stats::region_cache_loads("invalidate_store_regions").1;
+            (crate::stats::region_cache_loads("get_store"), invalidated)
+        };
+        let ((timed, ok, err), invalidated) = counts();
+        cache.shared_store_by_id(7).await.unwrap();
+        assert_eq!(counts(), ((timed + 1, ok + 1, err), invalidated));
+        client.get_store_responses.lock().await.push_back(Err(Error::StringError("injected".to_owned())));
+        cache.refresh_store_by_id(7).await.unwrap_err();
+        assert_eq!(counts(), ((timed + 1, ok + 1, err + 1), invalidated));
+        client.stores.lock().await[0].state = metapb::StoreState::Tombstone.into();
+        cache.refresh_store_by_id(7).await.unwrap();
+        assert_eq!(counts(), ((timed + 1, ok + 2, err + 1), invalidated + 1));
     }
 
     #[tokio::test]
