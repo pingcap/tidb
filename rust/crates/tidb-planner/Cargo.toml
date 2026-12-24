@@ -20,6 +20,7 @@ hashbrown.workspace = true
 foldhash.workspace = true
 smallvec = { workspace = true }
 tidb-goruntime = { path = "../tidb-goruntime" }
+tidb-intest = { path = "../tidb-intest" }
 tidb-stmtctx = { path = "../tidb-stmtctx" }
 tidb-lock = { path = "../tidb-lock" }
 tidb-privilege = { path = "../tidb-privilege" }

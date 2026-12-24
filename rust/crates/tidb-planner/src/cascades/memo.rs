@@ -428,7 +428,7 @@ impl<'a> Memo<'a> {
     ///
     /// As [`Self::copy_in`].
     pub fn init(&mut self, plan: &'a LogicalPlan) -> Result<GeId, PlanError> {
-        debug_assert!(self.groups.is_empty());
+        tidb_intest::assert(self.groups.is_empty());
         let ge = self.copy_in(None, CopyInPlan::Tree(plan))?;
         self.root_group = self.ge(ge).group;
         Ok(ge)
@@ -461,7 +461,7 @@ impl<'a> Memo<'a> {
                 }
             };
             let current_child_g = current_child_g.expect("a copied-in child has a group");
-            debug_assert!(Some(current_child_g) != target);
+            tidb_intest::assert(Some(current_child_g) != target);
             child_groups.push(current_child_g);
         }
         let group_expr = self.new_group_expression(plan, child_groups);
@@ -690,12 +690,12 @@ impl<'a> Memo<'a> {
 
     fn add_parent_ges(&mut self, g: GroupId, parent: GeId) {
         let inserted = self.group_mut(g).hash_2_parent_group_expr.insert(parent);
-        debug_assert!(inserted);
+        tidb_intest::assert(inserted);
     }
 
     fn remove_parent_ges(&mut self, g: GroupId, parent: GeId) {
         let removed = self.group_mut(g).hash_2_parent_group_expr.remove(&parent);
-        debug_assert!(removed);
+        tidb_intest::assert(removed);
     }
 
     /// Go `Group.mergeTo(target)`.
@@ -706,7 +706,7 @@ impl<'a> Memo<'a> {
             let hash = self.ge(ge).hash64;
             match self.find_equal(self.group(target).hash_2_group_expr.get(&hash), ge) {
                 Some(existed_ge) => {
-                    debug_assert!(existed_ge != ge);
+                    tidb_intest::assert(existed_ge != ge);
                     self.ge_merge_to(ge, existed_ge);
                 }
                 None => {
