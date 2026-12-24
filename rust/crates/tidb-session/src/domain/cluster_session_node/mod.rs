@@ -564,6 +564,10 @@ impl ClusterServerSession<'_> {
         // driver session would otherwise edit when it drops.
         // A cross-keyspace session has no Domain to ask for a DDL executor.
         if self.session.has_locked_tables() && tidb_config::config_tree::config::table_lock_enabled() {
+            let delay = tidb_config::config_tree::config::table_lock_delay_clean();
+            if delay > 0 {
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(delay));
+            }
             let held = self.session.get_all_table_locks();
             let failed = self
                 .node
@@ -1151,6 +1155,10 @@ impl<'s> ClusterServerSession<'s> {
                     .map(|prepared| prepared.statement.clone())
                     .filter(|prepared| classify_transaction_control_stmt(prepared).is_some());
                 if let Some(prepared) = prepared {
+                    // Read-only mode asks about the EXECUTE, not what it runs.
+                    self.session
+                        .validate_statement_read_only_mode(stmt)
+                        .map_err(map_error)?;
                     return self.control_transaction_parsed_inner(sql, &prepared);
                 }
             }
@@ -1170,6 +1178,9 @@ impl<'s> ClusterServerSession<'s> {
             self
                 .session
                 .check_sandbox_mode(sql)
+                .map_err(map_error)?;
+            self.session
+                .validate_statement_read_only_mode(stmt)
                 .map_err(map_error)?;
             self.session.restore_statement_variables();
         }
@@ -1225,6 +1236,10 @@ impl<'s> ClusterServerSession<'s> {
                 if self.node.txn.explicit().is_some() && !self.session.in_transaction() {
                     self.discard_explicit()?;
                 }
+                // Every transaction statement is a `SimpleExec`, without
+                // result columns.
+                self.session.in_no_delay_executor = true;
+                let error = self.lifecycle().abort_txn_of_lazy_uniqueness_check(error);
                 return Err(redact(error));
             }
         };

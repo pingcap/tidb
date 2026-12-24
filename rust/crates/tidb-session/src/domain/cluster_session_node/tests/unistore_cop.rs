@@ -129,6 +129,7 @@ mod table_tables;
 mod tiflash_partition;
 mod transaction_tests;
 mod starter_bootstrap_file;
+mod statement_edges;
 mod statement_locks;
 mod upgrade;
 

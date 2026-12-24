@@ -1406,6 +1406,9 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
     fn configure_session_plan_cache(&self);
     /// Go `tidb_session_plan_cache_size`.
     fn session_plan_cache_capacity(&self) -> usize;
+    /// Go `preprocessor.tableByName`'s refusal: a missing table is denied, not
+    /// reported missing, to an account without a privilege on it.
+    fn deny_missing_tables_without_privileges(&self, stmt: &tidb_ast::Stmt) -> Result<(), DriverError>;
     /// Go `PlanBuilder`'s visit infos of `stmt` (`GeneratePlanCacheStmtWithAST`).
     ///
     /// # Errors

@@ -1159,6 +1159,16 @@ pub enum TableEntry {
 }
 
 impl TableEntry {
+    /// The object's name as created (Go `TableInfo.Name.O`).
+    #[must_use]
+    pub fn stored_name(&self) -> String {
+        match self {
+            TableEntry::Kv(table) => table.name(),
+            TableEntry::View(view) => view.name.clone(),
+            TableEntry::Sequence(sequence) => sequence.name.clone(),
+        }
+    }
+
     /// The table's columns as `(name, type)` in schema order.
     ///
     /// HIDDEN columns are not here. This is the schema every user-facing

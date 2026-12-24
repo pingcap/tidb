@@ -2051,7 +2051,6 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             select_limit: snapshot.select_limit,
             dynamic_privilege: privilege_checks.dynamic,
             schema_read_only_write: privilege_checks.schema_read_only_write,
-            sequence_read_only_check: self.sequence_read_only_check(),
             view_definer_privilege: privilege_checks.view_definer,
             session_privilege: privilege_checks.session,
             mdl_related_table: self.mdl_related_table_recorder(),
@@ -2092,6 +2091,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         };
         let in_multi_statement_txn = !self.is_autocommit() || in_transaction;
         let txn_mode_is_pessimistic = self.statement_txn_mode().is_pessimistic();
+        let statement_is_pessimistic = self.statement_is_pessimistic();
         let context = base
             .configure(|ctx| {
                 if !is_dml {
@@ -2182,10 +2182,10 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     // Go `optimizeDupKeyCheckForNormalInsert` + `getPessimisticLazyCheckMode`
                     // (`pkg/executor/insert.go:331-337,347-350`): normal INSERT uses
                     // `DupKeyCheckLazy` whenever constraint checks are disabled OR the
-                    // statement transaction is pessimistic. The Go auto-commit path still
-                    // opens a pessimistic transaction under the default `tidb_txn_mode`,
-                    // so the Rust context must carry that mode before `Txn()` is opened.
-                    .with_pessimistic_lazy_dup_check(txn_mode_is_pessimistic && from_client)
+                    // statement's transaction is pessimistic, which an autocommit
+                    // statement's is only as `decideTxnMode` says.
+                    .with_pessimistic_lazy_dup_check(statement_is_pessimistic)
+                    .with_select_for_update_refusal(crate::adapter::select_for_update_refusal(self))
                     // Its DDL.
                     .with_enable_mview(vars.enable_mview())
                     .with_ddl_job_context(
@@ -2801,9 +2801,8 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// Go `kv.Storage.GetMinSafeTS` of the session's store, which the
     /// statement's `GetStmtMinSafeTime` reads; `None` without a store.
     fn min_safe_ts_provider(&self) -> Option<tidb_sessionctx::MinSafeTsProvider>;
-    /// Go `sequenceOperator.checkReadOnly`'s latest-schema check for this
-    /// session (bf712cf67f6).
-    fn sequence_read_only_check(&self) -> Option<tidb_sessionctx::SequenceReadOnlyCheck> {
+    /// See [`tidb_sessionctx::StmtSessionHandles::sequence_write_access`].
+    fn sequence_write_access(&self) -> Option<tidb_sessionctx::SequenceWriteAccess> {
         None
     }
     /// The statement's privilege checks, built over one reading of the
@@ -2890,6 +2889,7 @@ pub fn build_statement_session_handles<S: StmtCtxSession>(session: &S) -> tidb_s
         global_sysvars: Some(session.session_vars().global_sysvar_accessor()),
         advisory_locks: session.advisory_locks_ref().clone(),
         related_table_ids: session.related_table_ids_recorder(),
+        sequence_write_access: session.sequence_write_access(),
         rand_session: Some(Arc::clone(session.rand_ref())),
         builtin_function_usage_inc: Some(session.builtin_function_usage_inc_fn()),
         last_insert_id: Arc::clone(session.published_last_insert_id_ref()),

@@ -43,6 +43,8 @@ pub struct InsertTarget {
     pub columns: Vec<(String, FieldType)>,
     /// Whether each of [`Self::columns`] is a generated column.
     pub generated: Vec<bool>,
+    /// The hidden columns' stored names, which no statement may assign.
+    pub hidden: Vec<String>,
     /// For each column the statement lists (all of them when it lists none),
     /// its position in [`Self::columns`].
     pub offsets: Vec<usize>,
@@ -85,7 +87,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .ok_or_else(|| {
                 PlanError::from(
                     tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.fast_gen_by_args(&[
-                        (&target.database).into(),
+                        tidb_hack::go_to_lower(&target.database).into(),
                         (&target.table).into(),
                     ]),
                 )
@@ -198,7 +200,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .ok_or_else(|| {
                 PlanError::from(
                     tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.fast_gen_by_args(&[
-                        (&target.database).into(),
+                        tidb_hack::go_to_lower(&target.database).into(),
                         (&target.table).into(),
                     ]),
                 )
@@ -242,11 +244,16 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut schema = Schema::default();
         schema.columns.reserve_exact(target.columns.len());
         let mut names = Vec::with_capacity(target.columns.len());
-        for (name, field_type) in &target.columns {
+        for (offset, (name, field_type)) in target.columns.iter().enumerate() {
             let id = self.column_ids.alloc();
             let mut column = Column::new(id, field_type.clone());
             column.orig_name = tidb_ast::format_name!("{}.{}.{name}", target.database, target.table);
             schema.columns.push(column);
+            // Go's `TableInfo2SchemaAndNames` has the table's own columns.
+            if Some(offset) == target.extra_handle_offset {
+                names.push(FieldName::default());
+                continue;
+            }
             names.push(FieldName::new(FieldNameMetadata {
                 original_table: IdentifierMetadata::new(target.table.as_str()),
                 original_column: IdentifierMetadata::new(name.as_str()),
@@ -416,7 +423,7 @@ pub fn resolve_insert_target(
             }
             return Err(PlanError::from(
                 tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .fast_gen_by_args(&[database.into(), name.into()]),
+                    .fast_gen_by_args(&[tidb_hack::go_to_lower(database).into(), name.into()]),
             ));
         }
     };
@@ -432,9 +439,15 @@ pub fn resolve_insert_target(
     }
     let mut columns: Vec<(String, FieldType)> = Vec::with_capacity(table.columns.len());
     let mut generated = Vec::with_capacity(table.columns.len());
+    let mut hidden = Vec::new();
     for column in table.columns.iter() {
         let column = column.read();
-        if !column.hidden && column.state == tidb_model::SchemaState::PUBLIC {
+        if column.state != tidb_model::SchemaState::PUBLIC {
+            continue;
+        }
+        if column.hidden {
+            hidden.push(column.name.original().to_owned());
+        } else {
             columns.push((column.name.original().to_owned(), column.field_type.clone()));
             generated.push(column.is_generated());
         }
@@ -480,6 +493,7 @@ pub fn resolve_insert_target(
         table: table.table_name().to_string(),
         columns,
         generated,
+        hidden,
         offsets,
         extra_handle_offset,
     })

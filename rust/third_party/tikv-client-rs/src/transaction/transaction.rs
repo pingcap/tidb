@@ -3240,14 +3240,9 @@ impl<PdC: PdClient> Transaction<PdC> {
                     .async_batch_get_metrics(remote_enable_async_batch_get)
                     .merge(Collect)
                     .plan();
-                    let pairs = plan
-                        .execute()
-                        .await
-                        .map_err(|_| crate::error::StaticError::Unknown)?;
+                    let pairs = plan.execute().await?;
                     if let Some(validator) = snapshot_visibility_validator {
-                        validator
-                            .check_visibility(snapshot_version)
-                            .map_err(|_| crate::error::StaticError::Unknown)?;
+                        validator.check_visibility(snapshot_version)?;
                     }
                     Ok(pairs
                         .into_iter()
@@ -7351,12 +7346,14 @@ impl<PdC: PdClient> Transaction<PdC> {
         }
 
         let deadlock = pessimistic_deadlock(&error);
-        let deadlock_is_retryable = deadlock.as_ref().is_some_and(|deadlock| {
+        // client-go returns an upgrade's error before it looks at the deadlock:
+        // the shared lock stays held, so a retry would meet the same cycle.
+        let deadlock_is_retryable = !is_shared_lock_upgrade && deadlock.as_ref().is_some_and(|deadlock| {
             locks
                 .iter()
                 .any(|(key, _)| farmhash::fingerprint64(key.as_ref()) == deadlock.deadlock_key_hash)
         });
-        if let (Some(context), Some(deadlock)) = (context, deadlock.as_ref()) {
+        if let (Some(context), Some(deadlock)) = (context.filter(|_| !is_shared_lock_upgrade), deadlock.as_ref()) {
             if let Some(on_deadlock) = &context.on_deadlock {
                 on_deadlock(&crate::kv::DeadlockError {
                     deadlock: deadlock.clone(),
@@ -9352,7 +9349,9 @@ impl<PdC: PdClient> Committer<PdC> {
             ));
         }
 
-        let commit_timestamp = crate::go::block_on(self.prepare_txn_file_commit_timestamp())?;
+        // client-go `commitFlushedMutations` checks neither the schema nor the
+        // transaction's lifetime here.
+        let commit_timestamp = crate::go::block_on(self.get_timestamp_for_commit())?;
         if crate::util::eval_failpoint_blocking("pipelinedCommitFail", |_| ()).ok().flatten().is_some() {
             return Err(Error::StringError("pipelined DML commit failed".to_owned()));
         }
@@ -9810,6 +9809,14 @@ impl<PdC: PdClient> Committer<PdC> {
         crate::go::run_sync(move || self.resolve_pipelined_lock_range_blocking(next, exclusive_end, commit_version))
     }
 
+    fn pipelined_resolve_backoff(&self, commit_version: u64) -> TxnFileRetryBackoff {
+        self.txn_file_retry_backoff(if commit_version == 0 {
+            CLEANUP_MAX_BACKOFF
+        } else {
+            COMMIT_SECONDARY_MAX_BACKOFF
+        })
+    }
+
     /// [`Self::resolve_pipelined_lock_range`] on the caller's goroutine.
     pub(crate) fn resolve_pipelined_lock_range_blocking(
         &self,
@@ -9817,12 +9824,7 @@ impl<PdC: PdClient> Committer<PdC> {
         exclusive_end: Vec<u8>,
         commit_version: u64,
     ) -> Result<()> {
-        let max_sleep_ms = if commit_version == 0 {
-            CLEANUP_MAX_BACKOFF
-        } else {
-            COMMIT_SECONDARY_MAX_BACKOFF
-        };
-        let mut retry_backoff = self.txn_file_retry_backoff(max_sleep_ms);
+        let mut retry_backoff = self.pipelined_resolve_backoff(commit_version);
         self.resolve_pipelined_lock_range_with_backoff_blocking(
             next,
             exclusive_end,
@@ -9878,7 +9880,7 @@ impl<PdC: PdClient> Committer<PdC> {
             .execute());
             let response = match response {
                 Ok(response) => response,
-                Err(error) if is_transaction_transport_error(&error) => {
+                Err(error) => {
                     crate::go::block_on(self.rpc
                         .invalidate_region_cache(store.region_with_leader.ver_id()));
                     crate::go::block_on(retry_backoff
@@ -9887,7 +9889,6 @@ impl<PdC: PdClient> Committer<PdC> {
                         )))?;
                     continue;
                 }
-                Err(error) => return Err(error),
             };
             if let Some(region_error) = response.region_error {
                 crate::go::block_on(self.rpc
@@ -9896,6 +9897,9 @@ impl<PdC: PdClient> Committer<PdC> {
                     .backoff_region_miss(format!(
                         "send pipelined resolve lock get region error: {region_error:?}"
                     )))?;
+                // client-go makes a new Backoffer for every pass, so only the
+                // sends of one pass, which its `SendReq` retries, share one.
+                *retry_backoff = self.pipelined_resolve_backoff(commit_version);
                 continue;
             }
             if let Some(error) = response.error {
@@ -9911,6 +9915,7 @@ impl<PdC: PdClient> Committer<PdC> {
                 ));
             }
             next = region_end;
+            *retry_backoff = self.pipelined_resolve_backoff(commit_version);
         }
         Ok(())
     }
@@ -21345,6 +21350,157 @@ mod tests {
             transaction.rollback().await.unwrap();
             assert!(rollback_requests.load(Ordering::SeqCst) > 0);
         }
+    }
+
+    /// client-go `KVTxn.lockKeys` returns an upgrade's error before it looks at
+    /// the deadlock: it is not retryable, and `OnDeadlock` is not called.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deadlock_of_a_shared_lock_upgrade_is_not_retryable() {
+        let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            |request: &dyn Any| {
+                if let Some(request) = request.downcast_ref::<kvrpcpb::PessimisticLockRequest>() {
+                    let upgrades = request.mutations[0].op == kvrpcpb::Op::PessimisticLock as i32
+                        && request.mutations[0].key == b"shared";
+                    let errors = if upgrades {
+                        vec![kvrpcpb::KeyError {
+                            deadlock: Some(kvrpcpb::Deadlock {
+                                lock_ts: 2,
+                                lock_key: b"shared".to_vec(),
+                                deadlock_key_hash: farmhash::fingerprint64(b"shared"),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }]
+                    } else {
+                        Vec::new()
+                    };
+                    return Ok(Box::new(kvrpcpb::PessimisticLockResponse {
+                        errors,
+                        ..Default::default()
+                    }) as Box<dyn Any>);
+                }
+                assert!(request.is::<kvrpcpb::PessimisticRollbackRequest>());
+                Ok(Box::<kvrpcpb::PessimisticRollbackResponse>::default() as Box<dyn Any>)
+            },
+        )));
+        rpc.set_timestamp(Timestamp::from_version(2));
+        let mut transaction = Transaction::new(
+            Timestamp::from_version(1),
+            rpc,
+            TransactionOptions::new_pessimistic().drop_check(CheckLevel::None),
+            Keyspace::Disable,
+        );
+        transaction
+            .lock_keys_with_wait_time(LOCK_NO_WAIT, ["primary".to_owned()])
+            .await
+            .unwrap();
+        transaction
+            .lock_keys_shared_with_wait_time(LOCK_NO_WAIT, ["shared".to_owned()])
+            .await
+            .unwrap();
+        let reported = Arc::new(AtomicUsize::new(0));
+        let reports = Arc::clone(&reported);
+        let mut context = LockContext::new(2, LOCK_NO_WAIT, SystemTime::now());
+        context.allow_shared_lock_upgrade = true;
+        context.on_deadlock = Some(Arc::new(move |_: &crate::kv::DeadlockError| {
+            reports.fetch_add(1, Ordering::SeqCst);
+        }));
+        let error = transaction
+            .lock_keys_with_context(&mut context, ["shared".to_owned()])
+            .await
+            .unwrap_err();
+        let Error::Deadlock(deadlock) = &error else {
+            panic!("{error:?}");
+        };
+        assert!(!deadlock.is_retryable);
+        assert_eq!(reported.load(Ordering::SeqCst), 0);
+        transaction.rollback().await.unwrap();
+    }
+
+    /// client-go `buildPipelinedResolveHandler` makes a Backoffer for every
+    /// pass, and backs off after any send error.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn source_pipelined_resolve_starts_each_pass_with_a_new_backoff() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let captured = Arc::clone(&calls);
+        let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |request| {
+                assert!(request.is::<kvrpcpb::ResolveLockRequest>());
+                let region_error = match captured.fetch_add(1, Ordering::SeqCst) {
+                    0..=2 => Some(Box::new(crate::proto::errorpb::Error {
+                        region_not_found: Some(Default::default()),
+                        ..Default::default()
+                    })),
+                    3 => return Err(Error::StringError("send failed".to_owned())),
+                    _ => None,
+                };
+                Ok(Box::new(kvrpcpb::ResolveLockResponse {
+                    region_error,
+                    ..Default::default()
+                }) as Box<dyn Any>)
+            },
+        )));
+        let committer = source_test_committer(
+            rpc,
+            Some(Key::from(b"a".to_vec())),
+            vec![source_test_mutation("a", kvrpcpb::Op::Put)],
+            TransactionOptions::new_optimistic(),
+            CommitSettings::default(),
+        );
+        let mut retry_backoff = super::TxnFileRetryBackoff::Source(Arc::new(tokio::sync::Mutex::new(
+            super::RetryBackoffer::new(crate::async_util::Cancellation::default(), 1),
+        )));
+        committer
+            .resolve_pipelined_lock_range_with_backoff(b"a".to_vec(), b"z".to_vec(), 9, &mut retry_backoff)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+    }
+
+    /// client-go `commitFlushedMutations` commits without `checkSchemaValid`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn source_pipelined_commit_does_not_check_the_schema() {
+        struct Changed;
+        impl super::SchemaLeaseChecker for Changed {
+            fn check_by_schema_version(
+                &self,
+                _: u64,
+                _: &dyn super::SchemaVersion,
+            ) -> crate::Result<super::RelatedSchemaChange> {
+                Err(Error::StringError("schema changed".to_owned()))
+            }
+        }
+        struct Version;
+        impl super::SchemaVersion for Version {
+            fn schema_meta_version(&self) -> i64 {
+                1
+            }
+        }
+        let rpc = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            |request: &dyn Any| {
+                if request.is::<kvrpcpb::CommitRequest>() {
+                    return Ok(Box::<kvrpcpb::CommitResponse>::default() as Box<dyn Any>);
+                }
+                if request.is::<kvrpcpb::ResolveLockRequest>() {
+                    return Ok(Box::<kvrpcpb::ResolveLockResponse>::default() as Box<dyn Any>);
+                }
+                Ok(Box::<kvrpcpb::BroadcastTxnStatusResponse>::default() as Box<dyn Any>)
+            },
+        )));
+        rpc.set_timestamp(Timestamp::from_version(10));
+        let mut settings = CommitSettings::default();
+        settings.schema_lease_checker = Some(Arc::new(Changed));
+        settings.schema_version = Some(Arc::new(Version));
+        let mut committer = source_test_committer(
+            rpc,
+            Some(Key::from(vec![1])),
+            vec![],
+            TransactionOptions::new_optimistic(),
+            settings,
+        );
+        committer.pipelined_state.range_start = Some(vec![1]);
+        committer.pipelined_state.range_end = Some(vec![2]);
+        crate::go::run_sync(|| committer.execute_pipelined_commit_blocking()).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]

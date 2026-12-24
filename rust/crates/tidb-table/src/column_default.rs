@@ -1114,14 +1114,18 @@ pub fn get_col_default_value_from_nil(
         return Ok(crate::bad_null::get_zero_value(field_type));
     }
     if !ctx.strict() {
-        ctx.append_sql_warn(tidb_context::SqlWarn::of(
+        // Under a strict mode the statement's IGNORE is what tolerates this,
+        // and Go then names a column that lost its default as a NULL one.
+        let cant_be_null = tidb_exprctx::Columns::strict_sql_mode(ctx)
+            && !field_type.has_flag(tidb_datatype::FieldTypeFlags::NO_DEFAULT_VALUE);
+        let error = if cant_be_null {
+            &crate::table_errors::ERR_COLUMN_CANT_NULL
+        } else {
+            &crate::table_errors::ERR_NO_DEFAULT_VALUE
+        };
+        ctx.append_sql_warn(tidb_context::SqlWarn::raised(
             tidb_context::WarningLevel::Warning,
-            &crate::table_errors::ERR_NO_DEFAULT_VALUE,
-            MysqlError::from_terror(
-                &crate::table_errors::ERR_NO_DEFAULT_VALUE
-                    .gen_with_stack_by_args(&[name.into()]),
-            )
-            .message,
+            error.gen_with_stack_by_args(&[name.into()]),
         ));
         return Ok(crate::bad_null::get_zero_value(field_type));
     }

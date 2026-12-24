@@ -566,10 +566,11 @@ fn parse_resource_group_name(parser: &mut Parser) -> PResult<String> {
             parser.bump();
             Ok(parser.decode_string(&token.text))
         }
-        TokenKind::Ident => Ok(parser.bump().text.into_owned()),
-        TokenKind::Keyword if !crate::keyword_token_reserved(&token) => {
+        // Go `ResourceGroupName`: an identifier or DEFAULT.
+        TokenKind::Keyword if parser.is_kw(kw::DEFAULT) || !crate::keyword_token_reserved(&token) => {
             Ok(parser.bump().text.into_owned())
         }
+        TokenKind::Ident => Ok(parser.bump().text.into_owned()),
         _ => Err(parser.err_here("expected ALTER USER resource group name")),
     }
 }

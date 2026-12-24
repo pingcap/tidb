@@ -238,14 +238,15 @@ pub trait PropSessionContext: Send + Sync {
         let _ = key;
         true
     }
-    /// Go `sequenceOperator.checkReadOnly`'s flag check (bf712cf67f6): a
-    /// sequence in a read-only database refuses NEXTVAL and SETVAL.
+    /// Go `sequenceOperator.checkReadOnly` (bf712cf67f6): NEXTVAL and SETVAL
+    /// register the sequence with the open transaction and are refused in a
+    /// database the latest schema has read-only.
     ///
     /// # Errors
     ///
     /// `ErrSchemaInReadOnlyMode`.
-    fn check_sequence_read_only(&self, db: &str) -> Result<(), tidb_terror::TerrorError> {
-        let _ = db;
+    fn check_sequence_read_only(&self, sequence_id: i64, db: &str) -> Result<(), tidb_terror::TerrorError> {
+        let _ = (sequence_id, db);
         Ok(())
     }
 }
@@ -1058,7 +1059,7 @@ impl<C: PropSessionContext + ?Sized + 'static> SessionSequenceOperator<C> {
     /// Go `sequenceOperator.checkReadOnly` (bf712cf67f6): a sequence write
     /// rechecks its database's latest read-only flag.
     fn check_read_only(&self) -> Result<(), ExprOptError> {
-        self.sctx.check_sequence_read_only(&self.db).map_err(sequence_error)?;
+        self.sctx.check_sequence_read_only(self.tbl.get_sequence_id(), &self.db).map_err(sequence_error)?;
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/expression/sessionexpr/afterSequenceReadOnlyCheck", &mut ());
         Ok(())
     }

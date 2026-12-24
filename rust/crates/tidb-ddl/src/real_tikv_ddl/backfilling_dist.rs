@@ -130,6 +130,7 @@ pub(super) fn reorg_for_task(meta: &BackfillTaskMeta, table: tidb_model::TableIn
     );
     AddIndexReorg {
         job_id: meta.job.id,
+        schema_name: meta.job.schema_name.clone(),
         query: meta.job.query.clone(),
         stage: ReorgStageRequest::Init,
         table: Box::new(table),

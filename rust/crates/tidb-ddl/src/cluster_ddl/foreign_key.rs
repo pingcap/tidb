@@ -372,6 +372,7 @@ fn check_request(
         run_error: None,
         reorg: Some(AddIndexReorg {
             job_id: active.job.id,
+            schema_name: active.job.schema_name.clone(),
             query: active.job.query.clone(),
             stage: ReorgStageRequest::CheckForeignKey(Box::new(check)),
             table: Box::new(info.clone_like_go()),

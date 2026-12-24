@@ -723,6 +723,7 @@ impl Session {
         let scan = tidb_planner::preprocess::preprocess(&mut walked, &*self)
             .map_err(tidb_executor::driver::planner_error_to_driver)?;
         self.check_param_marker(&scan)?;
+        self.deny_missing_tables_without_privileges(stmt, None)?;
         // What the build notes is filed by the executor's own compile, which
         // builds the plan again; a DDL job's lowering notes its own.
         let Some((plan, visits, build_ctx)) = self.build_statement_plan(stmt)? else {
@@ -780,6 +781,7 @@ impl Session {
         DriverError,
     > {
         self.validate_ddl_preprocess(stmt)?;
+        self.deny_missing_tables_without_privileges(stmt, None)?;
         self.build_statement_plan(stmt)
     }
 
@@ -836,24 +838,14 @@ impl Session {
     /// walk found (`PreprocessorReturn::table_names`): while each resolves, as
     /// nearly always, no table is missing and the statement is not walked
     /// again.
-    fn deny_missing_tables_without_privileges(
+    pub(crate) fn deny_missing_tables_without_privileges(
         &self,
         stmt: &tidb_ast::Stmt,
         table_names: Option<&[(String, String)]>,
     ) -> Result<(), DriverError> {
-        let Some((_, user, host)) = self.privilege_context() else {
+        if self.privilege_context().is_none() {
             return Ok(());
-        };
-        let command = match stmt {
-            tidb_ast::Stmt::Query(_) => "SELECT",
-            tidb_ast::Stmt::Dml(dml) => match &**dml {
-                tidb_ast::DmlStmt::Insert(_) => "INSERT",
-                tidb_ast::DmlStmt::Update(_) => "UPDATE",
-                tidb_ast::DmlStmt::Delete(_) => "DELETE",
-                _ => return Ok(()),
-            },
-            _ => return Ok(()),
-        };
+        }
         if let Some(names) = table_names {
             let catalog = self.lock_catalog()?;
             let mut ids = self.statement_handles.mdl_name_ids.borrow_mut();
@@ -864,36 +856,14 @@ impl Session {
                 return Ok(());
             }
         }
-        let (user, host) = (user.to_owned(), host.to_owned());
-        let missing: Vec<(String, String)> = {
-            let catalog = self.lock_catalog()?;
-            // Go's preprocessor resolves every `TableName`, an INSERT's
-            // target first.
-            let insert_target = match stmt {
-                tidb_ast::Stmt::Dml(dml) => match &**dml {
-                    tidb_ast::DmlStmt::Insert(insert) => {
-                        tidb_executor::table_privilege::split_path(&insert.table, &self.vars.current_db)
-                    }
-                    _ => None,
-                },
-                _ => None,
-            };
-            insert_target
-                .into_iter()
-                .chain(tidb_executor::table_privilege::read_tables(stmt, &self.vars.current_db))
-                .filter(|(schema, table)| {
-                    catalog.table_in(schema, table).is_none()
-                        && !self.is_local_temporary_table(schema, table)
-                })
-                .collect()
-        };
-        for (schema, table) in missing {
-            if !self.has_any_scoped_privilege(&schema, &table, u64::MAX) {
-                return Err(DriverError::from(
-                    tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(
-                        &[command.into(), user.into(), host.into(), table.into()],
-                    ),
-                ));
+        for (path, verb) in tidb_planner::preprocess::table_names_by_verb(stmt) {
+            // Only the refusal: the statement's own executor reports a table
+            // that is merely missing.
+            if let Err(error) = tidb_planner::preprocess::PreprocessContext::table_by_name(self, &path, verb) {
+                let error = tidb_executor::driver::planner_error_to_driver(error).to_mysql_error();
+                if error.code == tidb_errno::errcode::ErrTableaccessDenied {
+                    return Err(error.into());
+                }
             }
         }
         Ok(())

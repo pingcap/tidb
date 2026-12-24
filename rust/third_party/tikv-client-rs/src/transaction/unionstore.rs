@@ -156,7 +156,7 @@ impl KvIterator for ErrorIterator {
 type ManagedFlushFunction =
     Arc<dyn Fn(u64, Arc<MemDb>, Option<Vec<u8>>) -> ManagedPipelinedFlushOutcome + Send + Sync>;
 type ManagedRemoteBatchGetFunction =
-    Arc<dyn Fn(&[Vec<u8>]) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, StaticError> + Send + Sync>;
+    Arc<dyn Fn(&[Vec<u8>]) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, crate::Error> + Send + Sync>;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ManagedPipelinedFlushMetadata {
@@ -331,7 +331,7 @@ impl MemDb {
 
     pub(crate) fn configure_managed_remote_batch_get<F>(&self, remote_batch_get: F)
     where
-        F: Fn(&[Vec<u8>]) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, StaticError>
+        F: Fn(&[Vec<u8>]) -> crate::Result<BTreeMap<Vec<u8>, Vec<u8>>>
             + Send
             + Sync
             + 'static,
@@ -381,14 +381,15 @@ impl MemDb {
 
     /// Source `MemBuffer.Get`: managed pipelined buffers fall through to the
     /// flushed BufferBatchGet tier after mutable, in-flight, and batch-cache
-    /// lookup. Ordinary MemDBs retain local-only behavior.
-    pub fn get(&self, key: &[u8]) -> Result<Vec<u8>, StaticError> {
+    /// lookup. Ordinary MemDBs retain local-only behavior. A failed remote read
+    /// is the store's own error.
+    pub fn get(&self, key: &[u8]) -> crate::Result<Vec<u8>> {
         match self.get_local(key) {
             Ok(value) => Ok(value),
             Err(StaticError::NotExist) => {
                 let (cached, remote_batch_get) = {
                     let Some(state) = self.pipelined() else {
-                        return Err(StaticError::NotExist);
+                        return Err(StaticError::NotExist.into());
                     };
                     (
                         state.batch_get_cache.get(key).cloned(),
@@ -396,19 +397,19 @@ impl MemDb {
                     )
                 };
                 if let Some(value) = cached {
-                    return value.ok_or(StaticError::NotExist);
+                    return value.ok_or(StaticError::NotExist.into());
                 }
                 remote_batch_get.ok_or(StaticError::Unknown)?(&[key.to_vec()])?
                     .remove(key)
-                    .ok_or(StaticError::NotExist)
+                    .ok_or(StaticError::NotExist.into())
             }
-            Err(error) => Err(error),
+            Err(error) => Err(error.into()),
         }
     }
 
     /// MemBuffer implements `Getter`, but client-go guarantees the local
     /// buffer never supplies a commit timestamp, regardless of read options.
-    pub fn get_entry(&self, key: &[u8], _: &[GetOption]) -> Result<ValueEntry, StaticError> {
+    pub fn get_entry(&self, key: &[u8], _: &[GetOption]) -> crate::Result<ValueEntry> {
         self.get(key).map(|value| ValueEntry::new(value, 0))
     }
 
@@ -438,7 +439,7 @@ impl MemDb {
     pub fn batch_get(
         &self,
         keys: &[Vec<u8>],
-    ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, StaticError> {
+    ) -> crate::Result<BTreeMap<Vec<u8>, Vec<u8>>> {
         if self.len() == 0 && !self.is_managed_pipelined() {
             return Ok(BTreeMap::new());
         }
@@ -460,7 +461,7 @@ impl MemDb {
                     // that cache for subsequent Get calls.
                     remote_keys.push(key.clone());
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             }
         }
         if self.is_managed_pipelined() {
@@ -491,7 +492,7 @@ impl MemDb {
         &self,
         keys: &[Vec<u8>],
         _: &[GetOption],
-    ) -> Result<BTreeMap<Vec<u8>, ValueEntry>, StaticError> {
+    ) -> crate::Result<BTreeMap<Vec<u8>, ValueEntry>> {
         self.batch_get(keys).map(|entries| {
             entries
                 .into_iter()
@@ -1940,7 +1941,7 @@ impl PipelinedMemDb {
     }
 
     pub fn get_local(&mut self, key: &[u8]) -> Result<Vec<u8>, StaticError> {
-        match self.mem.get(key) {
+        match self.mem.get_local(key) {
             Ok(value) => Ok(value),
             Err(StaticError::NotExist) => self
                 .flushing
@@ -2244,7 +2245,7 @@ impl UnionStore {
         &mut self.mem
     }
 
-    pub fn get(&mut self, key: &[u8]) -> Result<Vec<u8>, StaticError> {
+    pub fn get(&mut self, key: &[u8]) -> crate::Result<Vec<u8>> {
         self.get_entry(key, &[]).map(|entry| entry.value)
     }
 
@@ -2252,11 +2253,11 @@ impl UnionStore {
         &mut self,
         key: &[u8],
         options: &[GetOption],
-    ) -> Result<ValueEntry, StaticError> {
+    ) -> crate::Result<ValueEntry> {
         match self.mem.get_entry(key, options) {
-            Ok(entry) if is_tombstone(&entry.value) => Err(StaticError::NotExist),
+            Ok(entry) if is_tombstone(&entry.value) => Err(StaticError::NotExist.into()),
             Ok(entry) => Ok(entry),
-            Err(StaticError::NotExist) => self.snapshot.get_entry(key, options),
+            Err(crate::Error::Static(StaticError::NotExist)) => Ok(self.snapshot.get_entry(key, options)?),
             Err(error) => Err(error),
         }
     }
@@ -2331,6 +2332,14 @@ mod tests {
         fn size_value(&self) -> usize;
     }
 
+    /// The singleton category of an error a local lookup returned.
+    fn static_error(error: crate::Error) -> StaticError {
+        match error {
+            crate::Error::Static(error) => error,
+            error => panic!("not a static error: {error:?}"),
+        }
+    }
+
     impl TestMemBuffer for MemDb {
         fn set_value(&mut self, key: &[u8], value: &[u8]) {
             self.set(key, value).unwrap();
@@ -2339,7 +2348,7 @@ mod tests {
             self.delete(key).unwrap();
         }
         fn get_value(&mut self, key: &[u8]) -> Result<Vec<u8>, StaticError> {
-            self.get(key)
+            self.get(key).map_err(static_error)
         }
         fn iter_all(&self) -> Box<dyn KvIterator> {
             self.iter(None, None)
@@ -2740,7 +2749,8 @@ mod tests {
                 b"present".to_vec(),
                 b"tombstone".to_vec(),
                 b"missing".to_vec()
-            ]),
+            ])
+            .map_err(static_error),
             Ok(BTreeMap::from([
                 (b"present".to_vec(), b"value".to_vec()),
                 (b"tombstone".to_vec(), Vec::new()),
@@ -2752,7 +2762,8 @@ mod tests {
             ValueEntry::new(b"value".to_vec(), 0)
         );
         assert_eq!(
-            db.batch_get_entries(&[b"present".to_vec()], &[GetOption::ReturnCommitTs]),
+            db.batch_get_entries(&[b"present".to_vec()], &[GetOption::ReturnCommitTs])
+                .map_err(static_error),
             Ok(BTreeMap::from([(
                 b"present".to_vec(),
                 ValueEntry::new(b"value".to_vec(), 0)
@@ -2798,7 +2809,7 @@ mod tests {
         assert_eq!(staged[0].0, b"staged");
         assert!(staged[0].1.has_presume_key_not_exists());
         db.revert_to_checkpoint(&checkpoint);
-        assert_eq!(db.get(b"staged"), Err(StaticError::NotExist));
+        assert_eq!(db.get(b"staged").map_err(static_error), Err(StaticError::NotExist));
         db.cleanup(stage);
         assert!(db.stages().is_empty());
 

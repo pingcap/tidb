@@ -258,35 +258,66 @@ pub fn is_write_executor(stmt: &tidb_ast::Stmt) -> bool {
     }
 }
 
-/// Go `ExecStmt.isSelectForUpdate`: a SELECT whose lock the executor builder
-/// keeps (`hasLock`), which `PessimisticLockEligible` allows only inside a
-/// transaction or with autocommit off, and which a `FOR SHARE` the no-op
-/// switch admitted never takes.
-pub fn is_select_for_update(session: &impl crate::stmt_ctx_build::StmtCtxSession, stmt: &tidb_ast::Stmt) -> bool {
-    let tidb_ast::Stmt::Query(query) = stmt else {
-        return false;
-    };
-    let tidb_ast::QueryStmt::Select(select) = query.as_ref() else {
-        return false;
-    };
-    let Some(lock) = &select.lock else {
-        return false;
-    };
-    let takes_lock = match lock.kind {
-        tidb_ast::LockKind::Update => true,
-        tidb_ast::LockKind::Share => {
-            crate::sessionctx::SessionContext::session_vars(session).shared_lock_promotion()
-        }
-    };
-    takes_lock && (!session.is_autocommit() || session.in_transaction())
+/// Why this session may not lock the rows of a SELECT (`ExecStmt.Exec`, then
+/// `handlePessimisticSelectForUpdate`): it reads at a low-resolution TSO, or
+/// at `tidb_snapshot` in a pessimistic transaction. Outside a transaction
+/// with autocommit on no lock is taken (`PessimisticLockEligible`).
+pub fn select_for_update_refusal(session: &(impl crate::stmt_ctx_build::StmtCtxSession + ?Sized)) -> Option<&'static str> {
+    let vars = crate::sessionctx::SessionContext::session_vars(session);
+    let low_resolution = vars.use_low_resolution_tso();
+    if !low_resolution && vars.snapshot_ts() == 0 {
+        return None;
+    }
+    if session.is_autocommit() && !session.in_transaction() {
+        return None;
+    }
+    if low_resolution {
+        return Some("can not execute select for update statement when 'tidb_low_resolution_tso' is set");
+    }
+    session
+        .statement_txn_mode()
+        .is_pessimistic()
+        .then_some("can not execute write statement when 'tidb_snapshot' is set")
 }
 
-/// Go `ExecStmt`'s refusals for a session reading at `tidb_snapshot` or a
-/// low-resolution TSO, once the statement has compiled: a write executor
-/// (`handleNoDelay`, `adapter.go:1152`), and a SELECT whose lock is taken --
-/// under `tidb_snapshot` in a pessimistic transaction only
-/// (`handlePessimisticSelectForUpdate`, `adapter.go:1067`; `Exec`,
-/// `adapter.go:830`).
+/// Refuses a query whose plan locks rows anywhere (Go
+/// `executorBuilder.hasLock`) in a session that may not
+/// ([`select_for_update_refusal`]).
+///
+/// # Errors
+///
+/// Go's refusal.
+pub fn check_select_for_update(
+    plan: &tidb_planner_core_operator_physicalop::PhysicalPlan,
+    ctx: &crate::StmtContext,
+) -> Result<(), crate::DriverError> {
+    match ctx.select_for_update_refusal() {
+        Some(refusal) if has_lock(plan) => Err(crate::DriverError::unsupported(refusal)),
+        _ => Ok(()),
+    }
+}
+
+fn has_lock(plan: &tidb_planner_core_operator_physicalop::PhysicalPlan) -> bool {
+    use tidb_planner_core_operator_physicalop::PhysicalPlan;
+    let mut found = false;
+    plan.walk_preorder(&mut |node| {
+        found = found
+            || match node {
+                PhysicalPlan::Lock(_) => true,
+                PhysicalPlan::PointGet(point) => point.lock || point.select_lock.is_some(),
+                PhysicalPlan::BatchPointGet(batch) => batch.lock || batch.select_lock.is_some(),
+                PhysicalPlan::CTE(cte) => {
+                    has_lock(&cte.seed_plan) || cte.recur_plan.as_deref().is_some_and(has_lock)
+                }
+                _ => false,
+            };
+    });
+    found
+}
+
+/// Go `ExecStmt.handleNoDelayExecutor`'s refusal of a write executor in a
+/// session reading at `tidb_snapshot` or a low-resolution TSO, once the
+/// statement has compiled.
 ///
 /// # Errors
 ///
@@ -296,25 +327,15 @@ pub fn check_no_delay_snapshot_writes(
     stmt: &tidb_ast::Stmt,
 ) -> Result<(), crate::DriverError> {
     let vars = crate::sessionctx::SessionContext::session_vars(session);
-    let writes = is_write_executor(stmt);
-    if vars.snapshot_ts() != 0
-        && (writes || (is_select_for_update(session, stmt) && session.statement_txn_mode().is_pessimistic()))
-    {
-        return Err(crate::DriverError::unsupported(
-            "can not execute write statement when 'tidb_snapshot' is set",
-        ));
-    }
-    if vars.use_low_resolution_tso() {
-        if writes {
-            return Err(crate::DriverError::unsupported(
-                "can not execute write statement when 'tidb_low_resolution_tso' is set",
-            ));
-        }
-        if is_select_for_update(session, stmt) {
-            return Err(crate::DriverError::unsupported(
-                "can not execute select for update statement when 'tidb_low_resolution_tso' is set",
-            ));
-        }
+    let refusal = if vars.snapshot_ts() != 0 {
+        "can not execute write statement when 'tidb_snapshot' is set"
+    } else if vars.use_low_resolution_tso() {
+        "can not execute write statement when 'tidb_low_resolution_tso' is set"
+    } else {
+        return Ok(());
+    };
+    if is_write_executor(stmt) {
+        return Err(crate::DriverError::unsupported(refusal));
     }
     Ok(())
 }

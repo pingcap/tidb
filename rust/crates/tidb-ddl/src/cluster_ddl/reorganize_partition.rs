@@ -1085,6 +1085,7 @@ fn do_partition_reorg_work(
         let (physical_ids, index_ids) = phase_scope(info, phase);
         AddIndexReorg {
             job_id: active.job.id,
+            schema_name: active.job.schema_name.clone(),
             query: active.job.query.clone(),
             stage,
             table: Box::new(info.clone_like_go()),

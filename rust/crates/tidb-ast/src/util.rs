@@ -47,7 +47,10 @@ impl QueryStmt {
 
 impl SelectStmt {
     fn is_read_only(&self) -> bool {
-        self.lock.is_none()
+        // Go lists the clauses that lock; SKIP LOCKED is not one of them.
+        self.lock
+            .as_ref()
+            .is_none_or(|lock| lock.wait == crate::LockWait::SkipLocked)
     }
 }
 
@@ -71,7 +74,6 @@ impl AdminStmt {
             }
             Self::Trace(trace) => trace.statement.is_read_only(check_global_vars),
             Self::Do(_)
-            | Self::ShowBdrRole
             | Self::ShowSlow(_)
             | Self::ShowDdl
             | Self::ShowDdlJobs(_)

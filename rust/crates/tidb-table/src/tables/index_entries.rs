@@ -1866,9 +1866,18 @@ pub fn duplicate_value_text(values: &[Datum]) -> String {
     duplicate_value_text_parts(values.iter())
 }
 
-fn duplicate_value_text_parts(values: impl Iterator<Item = impl Borrow<Datum>>) -> String {
+pub(super) fn duplicate_value_text_parts(values: impl Iterator<Item = impl Borrow<Datum>>) -> String {
     values
-        .map(|value| datum_text(value.borrow()))
+        .map(|value| match value.borrow() {
+            Datum::Bytes(bytes) => super::fmt_non_ascii_printable_char_to_hex(bytes),
+            Datum::Bit(literal) | Datum::BinaryLiteral(literal) => {
+                super::fmt_non_ascii_printable_char_to_hex(literal.as_bytes())
+            }
+            Datum::String(text) if text.collation() == tidb_charset::Collation::Binary => {
+                super::fmt_non_ascii_printable_char_to_hex(text.bytes())
+            }
+            value => datum_text(value),
+        })
         .collect::<Vec<_>>()
         .join("-")
 }

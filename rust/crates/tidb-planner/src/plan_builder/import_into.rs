@@ -125,6 +125,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             table: table.table_name().to_string(),
             columns: Vec::new(),
             generated: Vec::new(),
+            hidden: Vec::new(),
             offsets: Vec::new(),
             extra_handle_offset: None,
         };

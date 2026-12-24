@@ -128,6 +128,19 @@ impl GeneratedColumn {
         {
             return Ok(std::borrow::Cow::Borrowed(&self.expr));
         }
+        self.resolve_in(columns, zone, like_default_escape, None)
+            .map(std::borrow::Cow::Owned)
+    }
+
+    /// The expression rewritten for `zone`, its columns named
+    /// `qualifier.column` when there is a qualifier.
+    fn resolve_in<S: GeneratedColumnSlot>(
+        &self,
+        columns: &[S],
+        zone: &tidb_datatype::SessionTimeZone,
+        like_default_escape: u8,
+        qualifier: Option<String>,
+    ) -> Result<Expression, ()> {
         let names: Vec<String> = columns
             .iter()
             .map(|column| column.column_name())
@@ -145,12 +158,14 @@ impl GeneratedColumn {
         let defaults = |offset: usize, zone: &tidb_datatype::SessionTimeZone| {
             columns[offset].column_default(zone)
         };
-        let resolver = resolver.with_defaults(&defaults);
+        let mut resolver = resolver.with_defaults(&defaults);
+        if let Some(qualifier) = qualifier {
+            resolver = resolver.with_qualifier(qualifier);
+        }
         // The dependency namespace is derived from the EXPRESSION's first-seen
         // order, so re-resolving the same AST reproduces the same one and the
         // rebuilt `Column` indexes stay the ones `dependencies` names.
         tidb_expr::column_resolver::rewrite_expr_resolved(&self.source, &resolver)
-            .map(std::borrow::Cow::Owned)
             .map_err(|_| ())
     }
 }
@@ -225,6 +240,35 @@ pub struct GenerationError {
     pub eval: Option<tidb_exprctx::EvalError>,
 }
 
+/// The error of computing `column` with its operands named
+/// `qualifier.column`, as Go's `TableInfo2SchemaAndNames` names them. A stored
+/// expression has unnamed columns, so it is built and evaluated again, only
+/// once it has failed over `row`.
+pub fn qualify_error<S: GeneratedColumnSlot>(
+    error: GenerationError,
+    columns: &[S],
+    row: &[Datum],
+    ctx: &dyn tidb_exprctx::Columns,
+    qualifier: String,
+) -> GenerationError {
+    let warnings = ctx.warning_count();
+    let named = columns
+        .iter()
+        .find(|column| column.column_name() == error.column)
+        .and_then(GeneratedColumnSlot::generation)
+        .and_then(|generated| {
+            let expr = generated
+                .resolve_in(columns, &ctx.time_zone(), ctx.like_default_escape(), Some(qualifier))
+                .ok()?;
+            eval_over_dependencies(&expr, &generated.dependencies, columns, row, ctx).err()
+        });
+    ctx.truncate_warnings(warnings);
+    match named {
+        Some(eval) => GenerationError { eval: Some(eval), ..error },
+        None => error,
+    }
+}
+
 /// Go FillVirtualColumnValue: cast with the caller's context, then apply
 /// the virtual reader's unsigned clipping and NULL substitution rules.
 pub fn fill_virtual_column_values<S: GeneratedColumnSlot>(
@@ -287,26 +331,27 @@ pub fn materialize_with<S: GeneratedColumnSlot, E: From<GenerationError>>(
     row: &mut [Datum],
     only_virtual: bool,
     ctx: &dyn tidb_exprctx::Columns,
-    convert: impl FnMut(&S, Datum) -> Result<Datum, E>,
+    mut convert: impl FnMut(&S, Datum) -> Result<Datum, E>,
 ) -> Result<(), E> {
     materialize_selected(
         columns,
         row,
         |_, generated| !(only_virtual && generated.stored),
         ctx,
-        convert,
+        |column, value| convert(column, value?),
     )
 }
 
 /// [`materialize_with`] over the generated columns `selected` (offset,
 /// generation) admits, in column order -- Go `updateRecord`'s step 4, which
 /// evaluates only the generated assignments `buildUpdateLists` appended.
+/// `convert` also decides what a failed evaluation means.
 pub fn materialize_selected<S: GeneratedColumnSlot, E: From<GenerationError>>(
     columns: &[S],
     row: &mut [Datum],
     selected: impl Fn(usize, &GeneratedColumn) -> bool,
     ctx: &dyn tidb_exprctx::Columns,
-    mut convert: impl FnMut(&S, Datum) -> Result<Datum, E>,
+    mut convert: impl FnMut(&S, Result<Datum, GenerationError>) -> Result<Datum, E>,
 ) -> Result<(), E> {
     if !columns.iter().any(|c| c.generation().is_some()) {
         return Ok(());
@@ -346,7 +391,7 @@ pub fn materialize_selected<S: GeneratedColumnSlot, E: From<GenerationError>>(
                 column: columns[offset].column_name(),
                 detail: format!("{error:?}"),
                 eval: Some(error),
-            })?;
+            });
         let value = convert(column, value)?;
         row[offset] = value;
     }
@@ -362,7 +407,7 @@ pub fn materialize_planned<S: GeneratedColumnSlot, E: From<GenerationError>>(
     planned: &[Option<Expression>],
     row: &mut [Datum],
     ctx: &dyn tidb_exprctx::Columns,
-    mut convert: impl FnMut(&S, Datum) -> Result<Datum, E>,
+    mut convert: impl FnMut(&S, Result<Datum, GenerationError>) -> Result<Datum, E>,
 ) -> Result<(), E> {
     if !columns.iter().any(|column| column.generation().is_some()) {
         return Ok(());
@@ -387,7 +432,7 @@ pub fn materialize_planned<S: GeneratedColumnSlot, E: From<GenerationError>>(
             column: column.column_name(),
             detail: format!("{error:?}"),
             eval: Some(error),
-        })?;
+        });
         let value = convert(column, value)?;
         row[offset] = value;
     }

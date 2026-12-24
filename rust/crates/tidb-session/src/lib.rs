@@ -538,6 +538,11 @@ pub struct Session {
     context_values: HashMap<String, Box<dyn std::any::Any + Send + Sync>>,
     /// Shared with every executor context built for the current attempt.
     executor_first_run_breakpoint: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the statement's executor has started and answers no columns:
+    /// Go runs it in `ExecStmt.handleNoDelay`, so its failure ends a
+    /// pessimistic transaction with deferred uniqueness checks
+    /// (`handlePessimisticDML`). A statement `Compile` refused never sets it.
+    pub(crate) in_no_delay_executor: bool,
     /// Go `StmtCtx.RunawayChecker` of the running statement, replaced when
     /// each statement starts.
     statement_runaway: Arc<tidb_sessionctx::StatementRunaway>,
@@ -1213,6 +1218,7 @@ impl Session {
             pending_privilege_users: None,
             context_values: HashMap::new(),
             executor_first_run_breakpoint: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            in_no_delay_executor: false,
             statement_runaway: Arc::default(),
             external_executor_breakpoint_scope: false,
             session_memory: tidb_executor::SessionMemory::new(
@@ -1964,6 +1970,18 @@ impl Session {
             .filter(|_| self.snapshot_schema.is_none() && !self.is_staleness_txn())
     }
 
+    /// What [`Session::sequence_write_access`] closes over, by identity.
+    pub(crate) fn sequence_write_access_key(&self) -> [usize; 3] {
+        fn addr<T: ?Sized>(handle: &std::sync::Arc<T>) -> usize {
+            std::sync::Arc::as_ptr(handle) as *const () as usize
+        }
+        [
+            self.latest_info_schema.as_ref().map_or(0, addr),
+            self.statement_txn_activator.as_ref().map_or(0, addr),
+            self.process.as_ref().map_or(0, tidb_sessmgr::ProcessGuard::entry_identity),
+        ]
+    }
+
     pub(crate) fn cluster_schema_version_now(&self) -> i64 {
         self.cluster_schema_version
             .as_ref()
@@ -2462,7 +2480,7 @@ impl Session {
     pub fn refresh_process_status(&self) {
         self.materialize_brief_binary_plan_if_pending();
         if let Some(guard) = &self.process {
-            guard.statement_finished(&self.vars.current_db, self.server_status_2_str_static());
+            guard.statement_finished(&self.vars.current_db, self.server_status_2_str_static(), self.vars.snapshot_ts());
         }
     }
 
@@ -3738,6 +3756,7 @@ impl Session {
                     affected_rows,
                     &self.vars.current_db,
                     self.server_status_2_str_static(),
+                    self.vars.snapshot_ts(),
                 );
             }
         } else if let Some(guard) = &self.process {
@@ -4608,10 +4627,12 @@ pub(crate) struct StatementHandles {
     /// mode and the identities of what it records into.
     pub(crate) mdl_recorder:
         std::cell::RefCell<Option<(MdlStatementLocks, [usize; 6], tidb_variable::MdlRelatedTableRecorder)>>,
+    /// [`Session::sequence_write_access`], with the handles it was built from.
+    pub(crate) sequence_write_access: std::cell::RefCell<Option<([usize; 3], tidb_sessionctx::SequenceWriteAccess)>>,
     /// The statement contexts' shared session handles, with the identities
     /// of the session handles they were built from.
     pub(crate) session_handles:
-        std::cell::RefCell<Option<([usize; 26], std::sync::Arc<tidb_sessionctx::StmtSessionHandles>)>>,
+        std::cell::RefCell<Option<([usize; 29], std::sync::Arc<tidb_sessionctx::StmtSessionHandles>)>>,
     /// The statement chunk pool composed over the session's `chunk_alloc` (Go
     /// `SetAlloc`'s), kept across statements with its hook re-armed, keyed by
     /// the allocator it wraps.
@@ -4768,6 +4789,7 @@ impl Default for StatementHandles {
             column_stats_usage: std::sync::OnceLock::new(),
             tiflash_cluster: std::sync::OnceLock::new(),
             current_db: std::cell::RefCell::new(None),
+            sequence_write_access: std::cell::RefCell::new(None),
             session_handles: std::cell::RefCell::new(None),
             statement_chunk_pool_allocator: std::cell::RefCell::default(),
             mdl_recorder: std::cell::RefCell::new(None),

@@ -1411,6 +1411,12 @@ impl StmtCtxShared {
         }
     }
 
+    /// Go `StatementContext.RedactDiagnostics`.
+    #[must_use]
+    pub fn redact_diagnostics(&self) -> bool {
+        self.redact_diagnostics.load(Ordering::Acquire)
+    }
+
     /// Go `GetPlanFromPlanCache`'s `stmtCtx.SetPlanDigest(stmt.NormalizedPlan,
     /// stmt.PlanDigest)`: the statement runs this cached plan.
     pub fn set_plan_digest(&self, digest: Arc<OnceLock<std::sync::Arc<tidb_stmtctx::process_plan::CachedPlanFacts>>>) {
@@ -1571,10 +1577,6 @@ pub struct StmtContextSessionState {
     /// `privilege.CanWriteReadOnlySchema` (`Some(database)`) for this
     /// session (bf712cf67f6); `None` answers false to both.
     pub schema_read_only_write: Option<SchemaReadOnlyWriteCheck>,
-    /// Go `sequenceOperator.checkReadOnly`'s refusal (bf712cf67f6): the
-    /// latest schema's read-only flag for a sequence's database, unless the
-    /// session may write it.
-    pub sequence_read_only_check: Option<SequenceReadOnlyCheck>,
     /// Go `RequestVerificationWithUser`, which the planner asks for a
     /// `SQL SECURITY DEFINER` view's definer; `None` is a session that
     /// enforces no privileges.
@@ -1672,7 +1674,6 @@ impl Default for StmtContextSessionState {
             select_limit: u64::MAX,
             dynamic_privilege: None,
             schema_read_only_write: None,
-            sequence_read_only_check: None,
             view_definer_privilege: None,
             session_privilege: None,
             mdl_related_table: None,
@@ -1717,6 +1718,13 @@ pub struct StmtSessionHandles {
     /// view and sequence it resolves (`tryLockMDLAndUpdateSchemaIfNecessary`'s
     /// deferred record); `None` records nothing.
     pub related_table_ids: Option<MdlRelatedTableRecorder>,
+    /// Go `sequenceOperator.checkReadOnly`'s session half (bf712cf67f6),
+    /// asked before each sequence write with the sequence, its database and
+    /// whether the session may write a read-only database: registers the
+    /// sequence with the statement's transaction and opens that transaction,
+    /// so a read-only DDL waits for it, and then reads the LATEST schema's
+    /// flag.
+    pub sequence_write_access: Option<SequenceWriteAccess>,
     /// Go `SessionVars.Rng`: the SESSION-scoped generator unseeded `RAND()`
     /// advances, shared across every statement of one session. `None` is a
     /// context with no session behind it (a test, a DEFAULT expression
@@ -1800,6 +1808,7 @@ impl Default for StmtSessionHandles {
             global_sysvars: None,
             advisory_locks: Default::default(),
             related_table_ids: None,
+            sequence_write_access: None,
             rand_session: None,
             builtin_function_usage_inc: None,
             last_insert_id: Arc::default(),
@@ -1829,8 +1838,9 @@ pub type DynamicPrivilegeCheck = Arc<dyn Fn(&str, bool) -> bool + Send + Sync>;
 /// See [`StmtContextSessionState::schema_read_only_write`].
 pub type SchemaReadOnlyWriteCheck = Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>;
 
-/// See [`StmtContextSessionState::sequence_read_only_check`].
-pub type SequenceReadOnlyCheck = Arc<dyn Fn(&str) -> Result<(), tidb_terror::TerrorError> + Send + Sync>;
+/// See [`StmtSessionHandles::sequence_write_access`].
+pub type SequenceWriteAccess =
+    Arc<dyn Fn(i64, &str, &dyn Fn(&str) -> bool) -> Result<(), tidb_terror::TerrorError> + Send + Sync>;
 
 /// Go `kv.Storage` as `sessionexpr` hands it to expressions: the session's
 /// store, a `helper.Storage` over its regions.
@@ -2142,8 +2152,8 @@ impl tidb_sessionexpr::PropSessionContext for StmtContext {
         Ok(Arc::new(StmtSequenceTable { ctx: self.clone(), path }))
     }
 
-    fn check_sequence_read_only(&self, db: &str) -> Result<(), tidb_terror::TerrorError> {
-        StmtContext::check_sequence_read_only(self, db)
+    fn check_sequence_read_only(&self, sequence_id: i64, db: &str) -> Result<(), tidb_terror::TerrorError> {
+        StmtContext::check_sequence_read_only(self, sequence_id, db)
     }
 
     fn has_optional_prop(&self, key: tidb_exprctx::OptionalEvalPropKey) -> bool {
@@ -2734,7 +2744,6 @@ pub struct StmtContextData {
     /// Go `sequenceOperator.checkReadOnly`'s refusal (bf712cf67f6): the
     /// latest schema's read-only flag for a sequence's database, unless the
     /// session may write it.
-    sequence_read_only_check: Option<SequenceReadOnlyCheck>,
     /// Go `RequestVerificationWithUser`, which the planner asks for a
     /// `SQL SECURITY DEFINER` view's definer; `None` is a session that
     /// enforces no privileges.
@@ -2870,6 +2879,8 @@ pub struct StmtContextData {
     /// together they decide whether a normal INSERT can defer duplicate-key
     /// checking to prewrite.
     pessimistic_lazy_dup_check: bool,
+    /// See [`StmtContext::select_for_update_refusal`].
+    select_for_update_refusal: Option<&'static str>,
     /// Go TxnCtx.IsPessimistic for the active or implicit statement transaction.
     pessimistic_transaction: bool,
     /// Go `SessionVars.InTxn()`: an explicit or `autocommit = 0` transaction,
@@ -3904,6 +3915,13 @@ context_configuration! {
     #[must_use]
     pub fn with_pessimistic_lazy_dup_check(mut self, enabled: bool) -> Self {
         self.pessimistic_lazy_dup_check = enabled;
+        self
+    }
+
+    /// Records why this statement may not take a SELECT's row locks.
+    #[must_use]
+    pub fn with_select_for_update_refusal(mut self, refusal: Option<&'static str>) -> Self {
+        self.select_for_update_refusal = refusal;
         self
     }
 
@@ -5001,7 +5019,6 @@ statement_context_fields! {
             select_limit: session.select_limit,
             dynamic_privilege: session.dynamic_privilege,
             schema_read_only_write: session.schema_read_only_write,
-            sequence_read_only_check: session.sequence_read_only_check,
             view_definer_privilege: session.view_definer_privilege,
             session_privilege: session.session_privilege,
             plan_privilege_check: None,
@@ -5029,6 +5046,7 @@ statement_context_fields! {
             weak_consistency: false,
             row_encoding_config: tidb_tblctx::RowEncodingConfig::default(),
             pessimistic_lazy_dup_check: false,
+            select_for_update_refusal: None,
             pessimistic_transaction: false,
             in_transaction: false,
             txn_is_explicit: false,
@@ -5266,6 +5284,15 @@ impl StmtContext {
     #[must_use]
     pub fn enable_tikv_short_circuit_expression(&self) -> bool {
         self.vars.enable_tikv_short_circuit_expression
+    }
+
+    /// The error of a query that would lock rows (Go
+    /// `ExecStmt.isSelectForUpdate`) in a session reading at a
+    /// low-resolution TSO or, in a pessimistic transaction, at
+    /// `tidb_snapshot`. `None` when it may, or when autocommit takes no lock.
+    #[must_use]
+    pub fn select_for_update_refusal(&self) -> Option<&'static str> {
+        self.select_for_update_refusal
     }
 
     /// Go `vardef.IgnoreInlistPlanDigest`.
@@ -6429,15 +6456,17 @@ impl StmtContext {
             .is_some_and(|check| check(database))
     }
 
-    /// The statement's answer to `sequenceOperator.checkReadOnly`'s flag
-    /// check (bf712cf67f6).
+    /// Go `sequenceOperator.checkReadOnly` (bf712cf67f6), over
+    /// [`StmtSessionHandles::sequence_write_access`].
     ///
     /// # Errors
     ///
     /// `ErrSchemaInReadOnlyMode` for a read-only database the session may
     /// not write.
-    pub fn check_sequence_read_only(&self, database: &str) -> Result<(), tidb_terror::TerrorError> {
-        self.sequence_read_only_check.as_ref().map_or(Ok(()), |check| check(database))
+    pub fn check_sequence_read_only(&self, sequence_id: i64, database: &str) -> Result<(), tidb_terror::TerrorError> {
+        self.handles.sequence_write_access.as_ref().map_or(Ok(()), |access| {
+            access(sequence_id, database, &|name| self.can_write_read_only_schema(Some(name)))
+        })
     }
 
     /// The privilege check a view's definer runs its body under.
@@ -6888,7 +6917,7 @@ impl StmtContext {
     /// Go `StatementContext.RedactDiagnostics`.
     #[must_use]
     pub fn redact_diagnostics(&self) -> bool {
-        self.0.shared().redact_diagnostics.load(Ordering::Acquire)
+        self.0.shared().redact_diagnostics()
     }
 
     /// Go `SetRedactDiagnostics` (`masking_diagnostics.go`): the statement

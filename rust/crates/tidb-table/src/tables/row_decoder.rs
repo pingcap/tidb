@@ -720,7 +720,7 @@ impl RowDecoder {
             // already final, so there is nothing left to evaluate.
             return Ok(());
         };
-        crate::generated_column::materialize_with(
+        let evaluated = crate::generated_column::materialize_with(
             evaluation_columns,
             &mut row.values,
             false,
@@ -746,12 +746,36 @@ impl RowDecoder {
                 };
                 cast.map_err(|error| KvTableError::Mysql(error.to_mysql_error()))
             },
-        )?;
+        );
+        if let Err(error) = evaluated {
+            return Err(self.qualify_error(error, evaluation_columns, row));
+        }
         for offset in &self.generated_offsets {
             row.by_id
                 .insert(self.columns[*offset].read().id, row.values[*offset].clone());
         }
         Ok(())
+    }
+
+    fn qualify_error(
+        &self,
+        error: KvTableError,
+        columns: &[crate::column::Column],
+        row: &DecodedRow,
+    ) -> KvTableError {
+        match (error, self.context.qualifier()) {
+            (KvTableError::Generation { column, detail, eval: eval @ Some(_) }, Some(qualifier)) => {
+                crate::generated_column::qualify_error(
+                    crate::generated_column::GenerationError { column, detail, eval },
+                    columns,
+                    &row.values,
+                    self.context.expression(),
+                    qualifier.to_owned(),
+                )
+                .into()
+            }
+            (error, _) => error,
+        }
     }
 
     /// Decodes a record `key`/`value` into its handle and row.

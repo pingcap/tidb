@@ -4999,7 +4999,7 @@ impl IndexBackfiller for KvTableIndexBackfiller {
                 end,
                 batch_size,
             } | AddIndexReorgWork::Ingest { physical_id,start,end,batch_size } => {
-                let decode = RowDecodeContext::for_write(context);
+                let decode = RowDecodeContext::for_write(context).with_qualifier(&reorg.schema_name.to_string(), reorg.table.name.original());
                 // Go `tableScanWorker.scanRecords`: the ingest scan reads the
                 // rows; the ingest workers encode them (`writeChunk`).
                 if ingest {

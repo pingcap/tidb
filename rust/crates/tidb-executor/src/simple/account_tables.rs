@@ -231,6 +231,18 @@ pub trait UserTableExec: AccountSession {
         Ok(!rows.is_empty())
     }
 
+    /// Go `userExistsInternal`: the account's plugin and authentication
+    /// string from its row, locked in the statement's own transaction;
+    /// `None` without a row.
+    fn user_exists_internal(&mut self, user: &str, host: &str) -> Result<Option<(String, String)>, DriverError> {
+        let rows = self.user_table_rows(&format!(
+            "SELECT plugin, authentication_string FROM mysql.user WHERE User={} AND Host={} FOR UPDATE;",
+            sql_str(user),
+            sql_str(&host.to_lowercase())
+        ))?;
+        Ok(rows.first().map(|row| (datum_text(&row[0]), datum_text(&row[1]))))
+    }
+
     /// Go `isRole`: a locked account with an expired password.
     fn is_role_sql(&mut self, user: &str, host: &str) -> Result<bool, DriverError> {
         let rows = self.user_table_rows(&format!(

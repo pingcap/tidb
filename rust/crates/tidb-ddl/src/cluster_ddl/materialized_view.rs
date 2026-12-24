@@ -2978,6 +2978,7 @@ pub(super) fn on_create_materialized_view(
                     run_error: None,
                     reorg: Some(super::add_index::AddIndexReorg {
                         job_id: active.job.id,
+                        schema_name: active.job.schema_name.clone(),
                         query: active.job.query.clone(),
                         stage: super::add_index::ReorgStageRequest::BuildMaterializedView(Box::new(build)),
                         table: Box::new(mview.clone_like_go()),

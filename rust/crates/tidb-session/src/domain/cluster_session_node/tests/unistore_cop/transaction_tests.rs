@@ -3344,9 +3344,10 @@ fn deferred_uniqueness_batch_savepoint_follows_transaction_mode() {
         .node_conn()
         .control_transaction("SAVEPOINT refused")
         .unwrap_err();
-    assert_eq!(error.code, 1105);
-    assert_eq!(error.message, "savepoint is not supported in pessimistic transactions when in-place constraint check is disabled");
-    assert!(session.in_transaction());
+    // As any failed statement of such a transaction, it ends it.
+    assert_eq!(error.code, 8147);
+    assert_eq!(error.message, "transaction aborted because lazy uniqueness check is enabled and an error occurred: savepoint is not supported in pessimistic transactions when in-place constraint check is disabled");
+    assert!(!session.in_transaction());
     session.node_conn().control_transaction("ROLLBACK").unwrap();
 }
 

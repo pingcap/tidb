@@ -766,6 +766,7 @@ fn render_physical_query(
         publish_physical_process_info(ctx, &physical, catalog)?;
         crate::driver::physical_builder::build_for_explain(&physical, catalog, ctx)?;
     }
+    crate::adapter::check_select_for_update(&physical, ctx)?;
     if analyze {
         crate::driver::physical_builder::execute_for_explain(
             &mut physical,

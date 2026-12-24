@@ -97,6 +97,7 @@ fn admin_statements_need_super() {
 fn specific_privileges_are_refused_by_name() {
     let (registry, mut root) = setup();
     root.run("create user plain").unwrap();
+    root.run("create table test.t (c int)").unwrap();
     let mut plain = session_as(&registry, root.shared_catalog(), "plain", "%");
     for (sql, needed) in [
         (

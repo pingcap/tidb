@@ -297,32 +297,37 @@ pub fn preprocess_in_prepare(
 }
 
 /// Go `handleTableName`'s `tableByName` over a statement being prepared: each
-/// table it names has to exist, whichever plan the statement gets. ALTER TABLE
-/// and CREATE INDEX set `inCreateOrDropTable` at PREPARE, and the statements
-/// Go's `Enter` does not descend into resolve nothing.
+/// table it names has to exist, whichever plan the statement gets.
 fn prepared_tables_by_name(stmt: &Stmt, ctx: &dyn PreprocessContext) -> Result<(), PlanError> {
+    table_names_by_verb(stmt).iter().try_for_each(|(path, verb)| ctx.table_by_name(path, verb))
+}
+
+/// The tables Go's preprocessor looks up by name in `stmt`, sequences
+/// included, each with the command a refusal names (`stmtType()`: the kind of
+/// the statement node entered last). ALTER TABLE and CREATE INDEX are not
+/// here: they set `inCreateOrDropTable` at PREPARE and are resolved with
+/// their DDL checks otherwise. Neither are the statements Go's `Enter` does
+/// not descend into.
+#[must_use]
+pub fn table_names_by_verb(stmt: &Stmt) -> Vec<(tidb_ast::NamePath, &'static str)> {
     use tidb_ast::{AdminStmt, DdlStmt, DmlStmt};
     let mut inner = stmt;
     while let Stmt::Admin(admin) = inner {
         inner = match &**admin {
             AdminStmt::Explain(explain) => match explain.statement() {
                 Some(target) => target,
-                None => return Ok(()),
+                None => return Vec::new(),
             },
             AdminStmt::Trace(trace) => &trace.statement,
-            AdminStmt::CreateBinding(_) | AdminStmt::DropBinding(_) => return Ok(()),
+            AdminStmt::CreateBinding(_) | AdminStmt::DropBinding(_) => return Vec::new(),
             _ => break,
         };
     }
     if matches!(inner, Stmt::Ddl(ddl) if matches!(**ddl, DdlStmt::AlterTable(_) | DdlStmt::CreateIndex(_))) {
-        return Ok(());
+        return Vec::new();
     }
-    // Go `stmtType()`, for the account that holds no privilege on the table.
     let verb = match inner {
         Stmt::Dml(dml) => match &**dml {
-            DmlStmt::Insert(_) => "INSERT",
-            DmlStmt::Update(_) => "UPDATE",
-            DmlStmt::Delete(_) => "DELETE",
             DmlStmt::ImportInto(_) => "IMPORT INTO",
             _ => "SELECT",
         },
@@ -339,9 +344,7 @@ fn prepared_tables_by_name(stmt: &Stmt, ctx: &dyn PreprocessContext) -> Result<(
         },
         _ => "SELECT",
     };
-    resolve_ctx_table_names(inner)
-        .iter()
-        .try_for_each(|path| ctx.table_by_name(path, verb))
+    collect_table_names(inner, verb, true)
 }
 
 /// Go `generateNewPlan`'s `preparedMultiDeleteDBKey` and
@@ -473,7 +476,13 @@ impl Preprocessor<'_> {
                         )
                     }) =>
             {
-                self.ctx.table_by_name(&alter.name, "ALTER")
+                self.ctx.table_by_name(&alter.name, "ALTER")?;
+                alter.actions.iter().try_for_each(|action| match action {
+                    AlterTableAction::Partition(tidb_ast::AlterPartitionAction::Exchange { table, .. }) => {
+                        self.ctx.table_by_name(table, "ALTER")
+                    }
+                    _ => Ok(()),
+                })
             }
             // `stmtType()`: CREATE INDEX is TypeCreate; DROP INDEX and
             // TRUNCATE fall to its default, "SELECT".
@@ -705,6 +714,9 @@ impl tidb_ast::VisitorRef for Preprocessor<'_> {
         } else if let Some(expr) = node.downcast_ref::<tidb_ast::Expr>() {
             match expr {
                 tidb_ast::Expr::ParamMarker { .. } => self.result.has_param_marker = true,
+                // Go `*ast.TableNameExpr`: NEXTVAL's sequence is a table name
+                // as any other.
+                tidb_ast::Expr::TableName(path) => self.collect_table_name(path),
                 // Go `*ast.VariableExpr`.
                 tidb_ast::Expr::Assign { name, .. } => {
                     let name = go_to_lower(&name);
@@ -1628,20 +1640,45 @@ fn in_create_or_drop_table(stmt: &Stmt) -> bool {
 /// not exist ([`in_create_or_drop_table`]).
 #[must_use]
 pub fn resolve_ctx_table_names(stmt: &Stmt) -> Vec<tidb_ast::NamePath> {
-    #[derive(Default)]
+    collect_table_names(stmt, "SELECT", false).into_iter().map(|(path, _)| path).collect()
+}
+
+/// The walk of [`resolve_ctx_table_names`] and [`table_names_by_verb`]:
+/// `verb` stands until a nested statement replaces it.
+fn collect_table_names(
+    stmt: &Stmt,
+    verb: &'static str,
+    sequences: bool,
+) -> Vec<(tidb_ast::NamePath, &'static str)> {
     struct Names {
         scope: CteScope,
-        names: Vec<tidb_ast::NamePath>,
+        verb: &'static str,
+        sequences: bool,
+        names: Vec<(tidb_ast::NamePath, &'static str)>,
     }
     impl Visitor for Names {
         fn enter(&mut self, node: &mut dyn Any) -> bool {
             self.scope.enter(node);
+            if node.is::<tidb_ast::SelectStmt>() {
+                self.verb = "SELECT";
+            } else if node.is::<tidb_ast::InsertStmt>() {
+                self.verb = "INSERT";
+            } else if node.is::<tidb_ast::UpdateStmt>() {
+                self.verb = "UPDATE";
+            } else if node.is::<tidb_ast::DeleteStmt>() {
+                self.verb = "DELETE";
+            }
+            let verb = self.verb;
             if let Some(table_ref) = node.downcast_mut::<tidb_ast::TableRef>() {
                 if !self.scope.contains(&table_ref.name) {
-                    self.names.push(table_ref.name.clone());
+                    self.names.push((table_ref.name.clone(), verb));
+                }
+            } else if let Some(tidb_ast::Expr::TableName(sequence)) = node.downcast_mut::<tidb_ast::Expr>() {
+                if self.sequences {
+                    self.names.push((sequence.clone(), verb));
                 }
             } else {
-                statement_table_names(node, &mut |path| self.names.push(path.clone()));
+                statement_table_names(node, &mut |path| self.names.push((path.clone(), verb)));
             }
             false
         }
@@ -1651,7 +1688,7 @@ pub fn resolve_ctx_table_names(stmt: &Stmt) -> Vec<tidb_ast::NamePath> {
             true
         }
     }
-    let mut collector = Names::default();
+    let mut collector = Names { scope: CteScope::default(), verb, sequences, names: Vec::new() };
     if !in_create_or_drop_table(stmt) {
         stmt.clone().accept(&mut collector);
     }

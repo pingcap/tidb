@@ -2479,7 +2479,10 @@ impl TableCommon {
         let (base, max) = self
             .row_id_allocator_in(ctx)
             .alloc_batch_in(
-                &tidb_autoid::AutoIdCall::with_timeout(std::time::Duration::from_secs(30)),
+                &ctx.map_or_else(
+                    || tidb_autoid::AutoIdCall::with_timeout(std::time::Duration::from_secs(30)),
+                    |ctx| ctx.auto_id_call(),
+                ),
                 n,
                 1,
                 1,
@@ -4191,6 +4194,10 @@ impl TableCommon {
         // Go AddRecord receives a row completed by the mutation executor.
         // Re-evaluation here would duplicate warnings and could replace its
         // converted/NULL-substituted generated values before index encoding.
+        //
+        // Go `partitionedTableAddRecord` finds the row's partition first, whose
+        // own `addRecord` checks the constraints.
+        let physical_id = self.record_physical_id(row, ctx)?;
         self.check_row_constraint_with_datum(row, ctx)?;
         self.check_data_for_modify_column(row, stats_ctx)?;
         // Go `AddRecord` writes `WritableCols`: past the public columns, the
@@ -4231,7 +4238,6 @@ impl TableCommon {
             tidb_tblctx::RowEncodingConfig::default,
             tidb_tblctx::MutateContext::row_encoding_config,
         );
-        let physical_id = self.record_physical_id(row, ctx)?;
         let key = Key::from_bytes(encode_row_key_with_handle(
             physical_id,
             &handle.record_handle(),
@@ -4465,6 +4471,9 @@ impl TableCommon {
     ) -> Result<(), KvTableError> {
         let zone = ctx.session_zone();
         // The shared update owner has already completed generated values.
+        // Go `partitionedTableUpdateRecord` finds the new row's partition
+        // before that partition's own update checks the constraints.
+        let new_physical_id = self.record_physical_id(row, ctx)?;
         self.check_row_constraint_with_datum(row, ctx)?;
         self.check_data_for_modify_column(row, Some(ctx))?;
         // Go reads `WritableCols` for an UPDATE: the old and new rows carry
@@ -4550,7 +4559,6 @@ impl TableCommon {
         } else {
             handle.clone()
         };
-        let new_physical_id = self.record_physical_id(row, ctx)?;
         // The retained input row identifies its physical partition even when
         // another partition contains the same hidden row handle.
         let stored_in = match old_row {
@@ -4988,36 +4996,26 @@ fn primary_duplicate_hint(
 }
 
 fn clustered_key_text(table: &TableCommon, row: &[Datum]) -> String {
+    if let Some(offset) = table.pk_handle_offset {
+        return row.get(offset).map(datum_text).unwrap_or_default();
+    }
     // Go reports the values the handle holds, so a prefix key column shows
-    // only its leading part (`TruncateIndexValues`).
-    let offsets = if table.pk_handle_offset.is_some() {
-        table.pk_handle_offset.as_slice()
-    } else {
-        &table.common_handle_offsets
-    };
-    offsets.iter()
-        .enumerate()
-        .map(|(position, offset)| {
-            let Some(value) = row.get(*offset) else {
-                return String::new();
-            };
-            if table.pk_handle_offset.is_none() {
-                if let (Some(length), Some(column)) = (
-                    table.common_handle_prefix_lengths.get(position),
-                    table.public_columns.get(*offset),
-                ) {
-                    let prefix = tidb_tablecodec::datum_with_prefix_len(
-                        value,
-                        *length,
-                        &column.read().field_type,
-                    );
-                    return datum_text(prefix.as_ref());
+    // only its leading part (`TruncateIndexValues`), through the renderer of
+    // every other index (`genIndexKeyStrs`).
+    index_entries::duplicate_value_text_parts(table.common_handle_offsets.iter().enumerate().map(
+        |(position, offset)| {
+            let value = row.get(*offset).unwrap_or(&Datum::Null);
+            match (
+                table.common_handle_prefix_lengths.get(position),
+                table.public_columns.get(*offset),
+            ) {
+                (Some(length), Some(column)) => {
+                    tidb_tablecodec::datum_with_prefix_len(value, *length, &column.read().field_type)
                 }
+                _ => Cow::Borrowed(value),
             }
-            datum_text(value)
-        })
-        .collect::<Vec<_>>()
-        .join("-")
+        },
+    ))
 }
 
 /// A datum as MySQL prints it inside an error message.

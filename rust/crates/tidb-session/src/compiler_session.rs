@@ -261,6 +261,10 @@ impl tidb_planner::optimize::PlanCacheContext for Session {
         Session::session_plan_cache_capacity(self)
     }
 
+    fn deny_missing_tables_without_privileges(&self, stmt: &tidb_ast::Stmt) -> Result<(), DriverError> {
+        Session::deny_missing_tables_without_privileges(self, stmt, None)
+    }
+
     fn collect_table_privileges(&self, stmt: &tidb_ast::Stmt, preparing: bool) -> Result<Vec<tidb_executor::table_privilege::TablePrivilegeRequest>, DriverError> {
         Session::collect_table_privileges(self, stmt, preparing)
     }

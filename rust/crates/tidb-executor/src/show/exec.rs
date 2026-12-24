@@ -462,12 +462,24 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             let Some(entry) = catalog.table_in(&database, &table_name) else {
                 return Err(DriverError::from(
                     tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[(&database).into(), (&table_name).into()]),
+                        .gen_with_stack_by_args(&[tidb_hack::go_to_lower(&database).into(), (&table_name).into()]),
                 ));
             };
+            // Go prints the object's stored name (`TableInfo.Name.O`), not the
+            // name as written.
+            let wrong_object = match entry {
+                crate::TableEntry::View(_) => want_sequence.then_some("SEQUENCE"),
+                crate::TableEntry::Sequence(_) => want_view.then_some("VIEW"),
+                crate::TableEntry::Kv(_) if want_view => Some("VIEW"),
+                crate::TableEntry::Kv(_) => want_sequence.then_some("SEQUENCE"),
+            };
+            if let Some(wanted) = wrong_object {
+                return Err(DriverError::from(
+                    tidb_infoschema::infoschema_errors::ERR_WRONG_OBJECT
+                        .gen_with_stack_by_args(&[(&database).into(), entry.stored_name().into(), wanted.into()]),
+                ));
+            }
             match entry {
-                // Go prints the object's stored name
-                // (`TableInfo.Name.O`), not the name as written.
                 crate::TableEntry::View(view) => Ok((
                     crate::show::create::construct_result_of_show_create_view(view, ansi_quotes),
                     view.name.clone(),
@@ -476,20 +488,10 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                         view.collation_connection.clone(),
                     )),
                 )),
-                _ if want_view => Err(DriverError::from(
-                    tidb_infoschema::infoschema_errors::ERR_WRONG_OBJECT.gen_with_stack_by_args(
-                        &[(&database).into(), (&table_name).into(), "VIEW".into()],
-                    ),
-                )),
                 crate::TableEntry::Sequence(sequence) => Ok((
                     crate::show_create_sequence(sequence),
                     sequence.name.clone(),
                     None,
-                )),
-                _ if want_sequence => Err(DriverError::from(
-                    tidb_infoschema::infoschema_errors::ERR_WRONG_OBJECT.gen_with_stack_by_args(
-                        &[(&database).into(), (&table_name).into(), "SEQUENCE".into()],
-                    ),
                 )),
                 crate::TableEntry::Kv(table) => {
                     let stored = match table.name() {
@@ -549,7 +551,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             let Some(entry) = catalog.persistent_table_in(database, table_name) else {
                 return Err(DriverError::from(
                     tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[(&database).into(), (&table_name).into()]),
+                        .gen_with_stack_by_args(&[tidb_hack::go_to_lower(&database).into(), (&table_name).into()]),
                 ));
             };
             // Go gives every table without an integer primary key a row id
@@ -803,7 +805,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                         return Err(DriverError::from(
                             tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
                                 .gen_with_stack_by_args(&[
-                                    (&database).into(),
+                                    tidb_hack::go_to_lower(&database).into(),
                                     (&table_name).into(),
                                 ]),
                         ));
@@ -817,7 +819,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     };
                     // Go `GetPhysicalTableStats(tb.Meta().ID, ...)`.
                     let statistics = catalog.table_statistics_in(&stats_handle, table.table_id());
-                    Ok(crate::show::index::show_index_rows(&table_name, table, |column_id| {
+                    Ok(crate::show::index::show_index_rows(&table.name(), table, |column_id| {
                         statistics
                             .as_ref()
                             .and_then(|statistics| statistics.hist_coll.get_column(column_id))
@@ -936,7 +938,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             let Some(entry) = catalog.table_in(&database, &table_name) else {
                 return Err(DriverError::from(
                     tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[(&database).into(), (&table_name).into()]),
+                        .gen_with_stack_by_args(&[tidb_hack::go_to_lower(&database).into(), (&table_name).into()]),
                 ));
             };
             if let crate::TableEntry::View(view) = entry {

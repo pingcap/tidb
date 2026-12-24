@@ -329,9 +329,21 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         target: &InsertTarget,
         target_names: &[FieldName],
     ) -> Result<Option<usize>, PlanError> {
-        let offset = super::find_field_name(target_names, &assignment.col).ok_or_else(|| {
-            PlanError::from(tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[assignment.col.join(".").into(), "field list".into()]))
-        })?;
+        let unknown = |name: String| {
+            PlanError::from(tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[name.into(), "field list".into()]))
+        };
+        let written = assignment.col.last().map_or("", |name| name.as_str());
+        let offset = super::find_field_name(target_names, &assignment.col)
+            .ok_or_else(|| {
+                // A hidden column is refused by its stored name.
+                let hidden = target
+                    .hidden
+                    .iter()
+                    .find(|hidden| tidb_mysql::lowercase_equal(hidden, written));
+                unknown(hidden.cloned().unwrap_or_else(|| {
+                    assignment.col.join(".")
+                }))
+            })?;
         if target.generated[offset] {
             let same = match &assignment.value {
                 Expr::Default(None) => true,
@@ -343,7 +355,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             if same {
                 return Ok(None);
             }
-            return Err(PlanError::from(tidb_plannererrors::ERR_BAD_GENERATED_COLUMN.gen_with_stack_by_args(&[(target.columns[offset].0.clone()).into(), (target.table.clone()).into()])));
+            return Err(PlanError::from(tidb_plannererrors::ERR_BAD_GENERATED_COLUMN.gen_with_stack_by_args(&[written.into(), (target.table.clone()).into()])));
         }
         Ok(Some(offset))
     }

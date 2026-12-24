@@ -67,7 +67,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let Some(table) = self.source.try_find_table(db_name, table_name)? else {
             return Err(PlanError::from(
                 tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .fast_gen_by_args(&[db_name.into(), table_name.into()]),
+                    .fast_gen_by_args(&[tidb_hack::go_to_lower(db_name).into(), table_name.into()]),
             ));
         };
         let table = table.clone();

@@ -983,7 +983,7 @@ fn a_missing_table_is_denied_not_reported_to_an_account_without_privileges() {
         ("SELECT * FROM test.t WHERE EXISTS (SELECT 1 FROM test.nosuchtable)", "SELECT"),
         ("WITH c AS (SELECT * FROM test.nosuchtable) SELECT * FROM c", "SELECT"),
         ("INSERT INTO test.nosuchtable VALUES (1)", "INSERT"),
-        ("INSERT INTO test.t SELECT * FROM test.nosuchtable", "INSERT"),
+        ("INSERT INTO test.t SELECT * FROM test.nosuchtable", "SELECT"),
         ("UPDATE test.nosuchtable SET a = 1", "UPDATE"),
         ("DELETE FROM test.nosuchtable", "DELETE"),
     ];

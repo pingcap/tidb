@@ -2091,6 +2091,14 @@ impl Session {
             // not the active transaction or its write buffer.
             return self.run_snapshot_statement_in_transaction(self.vars.snapshot_ts(), stmt);
         }
+        // A query, INSERT, UPDATE or DELETE is asked with its privileges.
+        // Transaction control and the like name no table.
+        if matches!(&stmt, Stmt::Ddl(_) | Stmt::Admin(_))
+            || matches!(&stmt, Stmt::Dml(_) if !compiles_to_dml_plan(&stmt))
+            || matches!(&stmt, Stmt::Session(session) if matches!(session.as_ref(), tidb_ast::SessionStmt::Set(_)))
+        {
+            self.deny_missing_tables_without_privileges(&stmt, None)?;
+        }
         if !mdl_recorded {
             self.record_mdl_related_tables(&stmt, &scan.table_names)?;
         }
@@ -2298,6 +2306,7 @@ impl Session {
             Some(ctx) => ctx,
             None => self.dml_stmt_ctx(&compiled.stmt)?,
         };
+        self.in_no_delay_executor = true;
         let CompiledDml { stmt, current_db, plan, .. } = &mut compiled;
         let Stmt::Dml(dml) = &*stmt else {
             unreachable!("a compiled DML statement")
@@ -2683,6 +2692,11 @@ impl Session {
         // the statement is still side-effect free.
         let compiled = self.compile_stmt(stmt, prepared)?;
         self.statement_preamble(stmt)?;
+        self.in_no_delay_executor = matches!(compiled, Some(tidb_planner::common_plans::Plan::Simple(_)))
+            || matches!(stmt, Stmt::Session(session) if matches!(
+                session.as_ref(),
+                SessionStmt::Prepare { .. } | SessionStmt::Deallocate(_)
+            ));
         let executed = match &compiled {
             Some(plan) => tidb_executor::builder::ExecutorBuild::execute_plan(self, plan, stmt)?,
             None => None,
@@ -3043,6 +3057,7 @@ impl Session {
                         let current_db = self.statement_db();
                         let ctx = self.reset_insert_stmt_ctx(insert, &stmt);
                         let ctx = self.with_plan_privilege_check(ctx, &stmt)?;
+                        self.in_no_delay_executor = true;
                         if insert.source.is_some() {
                             self.write_sli.set_invalid();
                         }
@@ -3098,6 +3113,7 @@ impl Session {
                         let current_db = self.statement_db();
                         let ctx = self.reset_update_stmt_ctx(update, &stmt);
                         let ctx = self.with_plan_privilege_check(ctx, &stmt)?;
+                        self.in_no_delay_executor = true;
                         // The statement's cached plan (a statement without one
                         // compiled above, `compile_dml`), over the bound AST:
                         // the SQL text still carries the markers the binary
@@ -3124,6 +3140,7 @@ impl Session {
                         let current_db = self.statement_db();
                         let ctx = self.reset_delete_stmt_ctx(delete, &stmt);
                         let ctx = self.with_plan_privilege_check(ctx, &stmt)?;
+                        self.in_no_delay_executor = true;
                         // The statement's cached plan (a statement without one
                         // compiled above, `compile_dml`), over the bound AST:
                         // the SQL text still carries the markers the binary
@@ -3176,7 +3193,10 @@ impl Session {
                                 .gen_with_stack("Unsupported type *ast.CallStmt".to_owned()),
                         ))
                     }
-                    DmlStmt::LoadData(load) => self.run_load_data_stmt(load, &stmt),
+                    DmlStmt::LoadData(load) => {
+                        self.in_no_delay_executor = true;
+                        self.run_load_data_stmt(load, &stmt)
+                    }
                     DmlStmt::Batch(batch) => self.handle_non_transactional_dml(batch),
                     other => Err(DriverError::unsupported(format!(
                         "this DML statement kind ({}) is not supported yet",

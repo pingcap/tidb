@@ -265,6 +265,9 @@ struct ProcessEntry {
     /// Go `StmtCtx.MemTracker`: the running statement's tracker.
     stmt_mem_tracker: Option<Arc<Tracker>>,
     cur_txn_start_ts: u64,
+    /// Go `SessionVars.SnapshotTS` as the last statement left it, 0 without
+    /// one.
+    snapshot_ts: u64,
     resource_group_name: String,
     session_alias: String,
     redact_sql: tidb_parser::RedactMode,
@@ -467,6 +470,16 @@ impl ProcessEntry {
         self.cur_txn_start_ts = start_ts;
     }
 
+    /// Go `SetProcessInfo`'s `CurTxnStartTS`: a session on a
+    /// `tidb_snapshot` publishes that timestamp, idle or not, which holds the
+    /// GC safe point below it.
+    fn published_start_ts(&self) -> u64 {
+        match self.snapshot_ts {
+            0 => self.cur_txn_start_ts,
+            snapshot_ts => snapshot_ts,
+        }
+    }
+
     fn finish_transaction(&mut self) {
         if let Some(transaction) = self.transaction.take() {
             self.transaction_history
@@ -660,7 +673,7 @@ impl ProcessRegistry {
                 let ts = entry
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .cur_txn_start_ts;
+                    .published_start_ts();
                 (ts != 0).then_some(ts)
             })
             .collect()
@@ -693,6 +706,7 @@ impl ProcessRegistry {
             disk_tracker: None,
             stmt_mem_tracker: None,
             cur_txn_start_ts: 0,
+            snapshot_ts: 0,
             resource_group_name: "default".to_owned(),
             session_alias: String::new(),
             redact_sql: tidb_parser::RedactMode::Disabled,
@@ -950,7 +964,7 @@ impl ProcessRegistry {
                         .disk_tracker
                         .as_ref()
                         .map_or(0, |tracker| tracker.bytes_consumed()),
-                    cur_txn_start_ts: entry.cur_txn_start_ts,
+                    cur_txn_start_ts: entry.published_start_ts(),
                     resource_group: entry.resource_group_name.clone(),
                     session_alias: entry.session_alias.clone(),
                     affected_rows: (entry.mem_tracker.is_some() || entry.disk_tracker.is_some())
@@ -1190,7 +1204,7 @@ impl ProcessRegistry {
                 mem_tracker: entry.mem_tracker.as_ref().map(Arc::clone),
                 disk_tracker: entry.disk_tracker.as_ref().map(Arc::clone),
                 stmt_mem_tracker: entry.stmt_mem_tracker.as_ref().map(Arc::clone),
-                cur_txn_start_ts: entry.cur_txn_start_ts,
+                cur_txn_start_ts: entry.published_start_ts(),
                 resource_group_name: entry.resource_group_name.clone(),
                 session_alias: entry.session_alias.clone(),
                 affected_rows: entry.affected_rows,
@@ -1510,11 +1524,12 @@ impl ProcessGuard {
     }
 
     /// Direct per-entry variant of [`ProcessRegistry::statement_finished`].
-    pub fn statement_finished(&self, db: &str, state: &str) {
+    pub fn statement_finished(&self, db: &str, state: &str, snapshot_ts: u64) {
         let mut entry = self
             .entry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entry.snapshot_ts = snapshot_ts;
         entry.statement_finished(Some(db), state);
     }
 
@@ -1525,12 +1540,14 @@ impl ProcessGuard {
         affected_rows: u64,
         db: &str,
         state: &str,
+        snapshot_ts: u64,
     ) {
         let mut entry = self
             .entry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         entry.affected_rows = affected_rows;
+        entry.snapshot_ts = snapshot_ts;
         entry.statement_finished(Some(db), state);
     }
 
@@ -1630,6 +1647,12 @@ impl ProcessGuard {
     /// Direct per-entry variant of [`ProcessRegistry::transaction_related_table`].
     pub fn transaction_related_table(&self, table_id: i64) {
         transaction_related_table_of(&self.entry, table_id);
+    }
+
+    /// Which entry this is: the same value is the same entry.
+    #[must_use]
+    pub fn entry_identity(&self) -> usize {
+        Arc::as_ptr(&self.entry) as usize
     }
 
     /// This process's transaction updates for an observer that outlives the

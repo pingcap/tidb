@@ -1377,6 +1377,7 @@ fn check_request(
         &active.job,
         AddIndexReorg {
             job_id: active.job.id,
+            schema_name: active.job.schema_name.clone(),
             query: active.job.query.clone(),
             stage: ReorgStageRequest::Check(ColumnDataCheck {
                 schema: target.schema.clone(),
@@ -3489,6 +3490,7 @@ fn do_reorg_work_for_modify_column(
     let request =
         |active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob, stage: ReorgStageRequest| AddIndexReorg {
             job_id: active.job.id,
+            schema_name: active.job.schema_name.clone(),
             query: active.job.query.clone(),
             stage,
             table: Box::new(target.info.clone_like_go()),

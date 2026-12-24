@@ -208,7 +208,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 )),
                 None => Err(DriverError::from(
                     tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[(&database).into(), (&name).into()]),
+                        .gen_with_stack_by_args(&[tidb_hack::go_to_lower(&database).into(), (&name).into()]),
                 )),
             }
         })?;
@@ -262,7 +262,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                     None => {
                         return Err(DriverError::from(
                             tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                                .gen_with_stack_by_args(&[(&database).into(), (&name).into()]),
+                                .gen_with_stack_by_args(&[tidb_hack::go_to_lower(&database).into(), (&name).into()]),
                         ))
                     }
                 }
@@ -1747,7 +1747,7 @@ pub(crate) fn admin_check_table_mut<'a>(
     let Some(entry) = catalog.table_mut_in(database, name) else {
         return Err(DriverError::from(
             tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[(&database).into(), (&name).into()]),
+                .gen_with_stack_by_args(&[tidb_hack::go_to_lower(&database).into(), (&name).into()]),
         ));
     };
     match entry {
@@ -1788,7 +1788,7 @@ pub(crate) fn admin_index_table_mut<'a>(
         }
         None => Err(DriverError::from(
             tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[(&database).into(), (&name).into()]),
+                .gen_with_stack_by_args(&[tidb_hack::go_to_lower(&database).into(), (&name).into()]),
         )),
     }
 }

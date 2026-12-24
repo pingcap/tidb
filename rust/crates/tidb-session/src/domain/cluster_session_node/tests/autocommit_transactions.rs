@@ -487,6 +487,12 @@ fn txn_retryable_error_matrix_matches_the_reachable_go_allowlist() {
     assert!(!session
         .node_conn()
         .may_retry_autocommit_statement(&unavailable, 0, true));
+    // Go `isTxnRetryableError`'s other three: `kv.ErrTxnRetryable`,
+    // `kv.ErrWriteConflictInTiDB` and `domain.ErrInfoSchemaChanged`.
+    for code in [8022, 8005, 8028] {
+        let retryable = SqlQueryError::new(code, *b"HY000", "retryable");
+        assert!(session.node_conn().may_retry_autocommit_statement(&retryable, 0, true), "{code}");
+    }
     // Go `doCommitWithRetry`: `commitRetryLimit = 0` unless the failed
     // transaction's `TxnCtx.CouldRetry`.
     assert!(!session

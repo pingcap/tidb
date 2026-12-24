@@ -331,6 +331,11 @@ impl ResultSetSource for ClusterRecordSet<'_> {
         if !(session.is_autocommit() && !session.in_transaction()) {
             return TryDetach::NotDetached;
         }
+        // A detached record set leaves the statement that redacts its
+        // diagnostics.
+        if session.stmt_ctx_shared.redact_diagnostics() {
+            return TryDetach::NotDetached;
+        }
         let Some(detached) = self.state.try_detach() else {
             return TryDetach::NotDetached;
         };

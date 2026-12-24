@@ -3344,3 +3344,801 @@ create table tz(a int) partition by range(a) (partition p values less than (1 or
 => ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 80 near "or 0))" 
 alter table ty add partition (partition p1 values in (1 and 2))
 => ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 59 near "and 2))" 
+## lazy_uniqueness_check_and_failed_statements
+create table t(a int primary key, b int not null, unique key(b))
+insert into t values (1,1),(2,2)
+set tidb_constraint_check_in_place_pessimistic=0
+begin pessimistic
+insert into t values (3,3)
+update t set zz=1
+=> ERR 1054 Unknown column 'zz' in 'field list'
+commit
+select * from t
+=> RS 1|1;2|2;3|3
+begin pessimistic
+insert into t values (4,4)
+insert into nope values (1)
+=> ERR 1146 Table 'test.nope' doesn't exist
+insert into t(a) values (1,2,3)
+=> ERR 1136 Column count doesn't match value count at row 1
+delete from t where a=(select a from t)
+=> ERR 1242 Subquery returns more than 1 row
+commit
+select * from t
+=> RS 1|1;2|2;3|3;4|4
+begin pessimistic
+insert into t values (10,10)
+savepoint a
+=> ERR 8147 transaction aborted because lazy uniqueness check is enabled and an error occurred: savepoint is not supported in pessimistic transactions when in-place constraint check is disabled
+select count(*) from t
+=> RS 4
+rollback
+begin pessimistic
+insert into t values (11,11)
+rollback to nosuch
+=> ERR 8147 transaction aborted because lazy uniqueness check is enabled and an error occurred: [executor:1305]SAVEPOINT nosuch does not exist
+select count(*) from t
+=> RS 4
+rollback
+delete from t where a>4
+begin pessimistic
+insert into t values (12,12)
+release savepoint nosuch
+=> ERR 8147 transaction aborted because lazy uniqueness check is enabled and an error occurred: [executor:1305]SAVEPOINT nosuch does not exist
+select count(*) from t
+=> RS 4
+rollback
+delete from t where a>4
+begin pessimistic
+insert into t values (13,13)
+set tidb_mem_quota_query='abc'
+=> ERR 8147 transaction aborted because lazy uniqueness check is enabled and an error occurred: [variable:1232]Incorrect argument type to variable 'tidb_mem_quota_query'
+select count(*) from t
+=> RS 4
+rollback
+delete from t where a>4
+begin pessimistic
+insert into t values (14,14)
+execute nosuch
+=> ERR 8111 Prepared statement not found
+set @a=(select a from t)
+=> ERR 1242 Subquery returns more than 1 row
+select count(*) from t
+=> RS 5
+rollback
+begin pessimistic
+insert into t values (15,15)
+select * from t where a=(select a from t) for update
+=> ERR 1242 Subquery returns more than 1 row
+select nosuch from t for update
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+select count(*) from t
+=> RS 5
+use nosuch
+=> ERR 8147 transaction aborted because lazy uniqueness check is enabled and an error occurred: [schema:1049]Unknown database 'nosuch'
+create table t(a int)
+=> ERR 1050 Table 'test.t' already exists
+select count(*) from t
+=> RS 4
+rollback
+select count(*) from t
+=> RS 4
+## exhausted_auto_increment_under_ignore
+create table t2(a bigint unsigned auto_increment primary key, b int)
+insert into t2 values (18446744073709551614,1)
+insert ignore into t2(b) values (3)
+show warnings
+=> RS Warning|1467|Failed to read auto-increment value from storage engine
+insert ignore into t2(b) select 4
+show warnings
+=> RS Warning|1062|Duplicate entry '0' for key 't2.PRIMARY';Warning|1467|Failed to read auto-increment value from storage engine
+insert into t2(b) values (5)
+=> ERR 1467 Failed to read auto-increment value from storage engine
+select * from t2 order by a
+=> RS 0|3;18446744073709551614|1
+create table t3(a bigint auto_increment primary key, b int)
+insert into t3 values (9223372036854775807,1)
+insert ignore into t3(b) values (3)
+show warnings
+=> RS Warning|1467|Failed to read auto-increment value from storage engine
+insert ignore into t3(b) values (4),(5)
+show warnings
+=> RS Warning|1062|Duplicate entry '0' for key 't3.PRIMARY';Warning|1062|Duplicate entry '0' for key 't3.PRIMARY';Warning|1467|Failed to read auto-increment value from storage engine
+select * from t3 order by a
+=> RS 0|3;9223372036854775807|1
+## last_insert_id_of_rows_that_were_not_added
+create table pp(id int auto_increment, v int, key(id)) partition by range(v) (partition p0 values less than (10))
+insert into pp(v) values (1)
+select last_insert_id()
+=> RS 1
+insert into pp(v) values (20)
+=> ERR 1526 Table has no partition for value 20
+select last_insert_id()
+=> RS 1
+insert ignore into pp(v) values (20),(3)
+select last_insert_id()
+=> RS 4
+insert ignore into pp(v) values (20)
+select last_insert_id()
+=> RS 4
+create table a1(id int auto_increment primary key, u int, unique key(u))
+insert into a1(u) values (1)
+select last_insert_id()
+=> RS 1
+insert into a1(u) values (1)
+=> ERR 1062 Duplicate entry '1' for key 'a1.u'
+select last_insert_id()
+=> RS 2
+insert ignore into a1(u) values (1)
+select last_insert_id()
+=> RS 2
+insert ignore into a1(u) values (1),(5),(6)
+select last_insert_id()
+=> RS 4
+insert into a1(u) values (7),(1)
+=> ERR 1062 Duplicate entry '1' for key 'a1.u'
+select last_insert_id()
+=> RS 7
+insert into a1(u) values (1) on duplicate key update u=8
+select last_insert_id()
+=> RS 7
+replace into a1(u) values (8)
+select last_insert_id()
+=> RS 10
+begin
+insert into a1(u) values (100)
+select last_insert_id()
+=> RS 11
+insert into a1(u) values (100)
+=> ERR 1062 Duplicate entry '100' for key 'a1.u'
+select last_insert_id()
+=> RS 11
+rollback
+begin optimistic
+insert into a1(u) values (101)
+insert into a1(u) values (101)
+=> ERR 1062 Duplicate entry '101' for key 'a1.u'
+select last_insert_id()
+=> RS 13
+rollback
+set tidb_constraint_check_in_place=1
+insert into a1(u) values (8)
+=> ERR 1062 Duplicate entry '8' for key 'a1.u'
+select last_insert_id()
+=> RS 13
+=> NEXTGEN RS 15
+insert into a1(u) select 8
+=> ERR 1062 Duplicate entry '8' for key 'a1.u'
+select last_insert_id()
+=> RS 13
+=> NEXTGEN RS 16
+## last_insert_id_of_rows_that_break_a_check
+set global tidb_enable_check_constraint=1
+create table ck(id int auto_increment primary key, v int, check (v>0))
+insert ignore into ck(v) values (-1)
+select last_insert_id()
+=> RS 0
+insert into ck(v) values (1)
+select last_insert_id()
+=> RS 2
+insert into ck(v) values (-1)
+=> ERR 3819 Check constraint 'ck_chk_1' is violated.
+select last_insert_id()
+=> RS 2
+insert ignore into ck(v) values (-1),(4)
+select last_insert_id()
+=> RS 4
+## stored_names_in_show
+create table AbC(a int primary key, key k(a))
+show index from ABC
+=> RS AbC|0|PRIMARY|1|a|A|0|NULL|NULL||BTREE|||YES|NULL|YES|NO;AbC|1|k|1|a|A|0|NULL|NULL||BTREE|||YES|NULL|NO|NO
+create view VwX as select 1
+show create sequence vwx
+=> ERR 1347 'test.VwX' is not SEQUENCE
+show create sequence abc
+=> ERR 1347 'test.AbC' is not SEQUENCE
+show create view abc
+=> ERR 1347 'test.AbC' is not VIEW
+create sequence SeQ
+show create view seq
+=> ERR 1347 'test.SeQ' is not VIEW
+show create table ABC
+=> RS AbC|CREATE TABLE `AbC` (\n  `a` int NOT NULL,\n  PRIMARY KEY (`a`) /*T![clustered_index] CLUSTERED */,\n  KEY `k` (`a`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+show index from TEST.abc
+=> RS AbC|0|PRIMARY|1|a|A|0|NULL|NULL||BTREE|||YES|NULL|YES|NO;AbC|1|k|1|a|A|0|NULL|NULL||BTREE|||YES|NULL|NO|NO
+show index from NoDB.abc
+=> ERR 1146 Table 'nodb.abc' doesn't exist
+show columns from NoDB.abc
+=> ERR 1146 Table 'nodb.abc' doesn't exist
+desc NoDB.AbC
+=> ERR 1146 Table 'nodb.AbC' doesn't exist
+show create table NoDB.AbC
+=> ERR 1146 Table 'nodb.AbC' doesn't exist
+select * from NoDB.AbC
+=> ERR 1146 Table 'nodb.AbC' doesn't exist
+analyze table NoDB.AbC
+=> ERR 1146 Table 'nodb.AbC' doesn't exist
+show create view NoDB.AbC
+=> ERR 1146 Table 'nodb.AbC' doesn't exist
+show create sequence NoDB.AbC
+=> ERR 1146 Table 'nodb.AbC' doesn't exist
+show index from NoTb
+=> ERR 1146 Table 'test.NoTb' doesn't exist
+show columns from NoTb
+=> ERR 1146 Table 'test.NoTb' doesn't exist
+## resource_group_default
+create user b7rgd_u1 resource group default
+alter user b7rgd_u1 resource group default
+create user b7rgd_u3 resource group `default`
+alter user b7rgd_u1 resource group select
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 41 near "select" 
+## alter_user_reads_the_stored_row
+create user b7aurtsr_u1 identified by 'n1', b7aurtsr_u2 identified by 'x'
+update mysql.user set authentication_string='*AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' where user='b7aurtsr_u1'
+alter user b7aurtsr_u1 identified by 'n2' retain current password
+select json_extract(user_attributes,'$.additional_password') from mysql.user where user='b7aurtsr_u1'
+=> RS "*AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+update mysql.user set authentication_string='' where user='b7aurtsr_u2'
+alter user b7aurtsr_u2 identified by 'n2' retain current password
+=> ERR 3878 Empty password can not be retained as second password for user 'b7aurtsr_u2'@'%'.
+alter user b7aurtsr_u1 comment 'a"b'
+=> ERR 1396 Operation ALTER USER failed for b7aurtsr_u1@%
+alter user b7aurtsr_u1 attribute 'x'
+=> ERR 1396 Operation ALTER USER failed for b7aurtsr_u1@%
+alter user b7aurtsr_u1 comment 'ab'
+alter user b7aurtsr_u1 comment 'a"b', nosuch comment 'c'
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 37 near ", nosuch comment 'c'" 
+select user, user_attributes from mysql.user where user in ('b7aurtsr_u1','b7aurtsr_u2') order by user
+=> RS b7aurtsr_u1|{"additional_password": "*AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "metadata": {"comment": "ab"}};b7aurtsr_u2|{}
+update mysql.user set password_expired='Y' where user in ('b7aurtsr_u1','b7aurtsr_u2')
+flush privileges
+alter user b7aurtsr_u2 identified by 'q', b7aurtsr_u1 account lock
+select user,password_expired,account_locked from mysql.user where user in ('b7aurtsr_u1','b7aurtsr_u2') order by user
+=> RS b7aurtsr_u1|N|Y;b7aurtsr_u2|N|Y
+update mysql.user set plugin='' where user='b7aurtsr_u2'
+flush privileges
+alter user b7aurtsr_u2 identified by 'q'
+select user,plugin from mysql.user where user='b7aurtsr_u2'
+=> RS b7aurtsr_u2|
+## grant_checks_in_order
+create user b7gcio_g1
+grant create, select(a) on nosuch to b7gcio_g1
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+grant nosuch_priv on *.* to nouser
+=> ERR 1410 You are not allowed to create a user with GRANT
+grant nosuch_priv on *.* to b7gcio_g1
+=> ERR 3929 Dynamic privilege 'NOSUCH_PRIV' is not registered with the server.
+create table gt(a int)
+grant select(zz) on gt to nouser
+=> ERR 1410 You are not allowed to create a user with GRANT
+grant select(zz) on gt to b7gcio_g1
+=> ERR 1105 Unknown column: zz
+grant select(a), nosuch_priv on gt to b7gcio_g1
+=> ERR 3619 Illegal privilege level specified for NOSUCH_PRIV
+set sql_mode=''
+grant select on *.* to newu4 identified with 'nosuch_plugin' by 'x'
+select user, plugin from mysql.user where user='newu4'
+=> RS newu4|nosuch_plugin
+grant nosuch_priv on *.* to newu5
+=> ERR 3929 Dynamic privilege 'NOSUCH_PRIV' is not registered with the server.
+select count(*) from mysql.user where user='newu5'
+=> RS 0
+grant select(zz) on gt to newu6
+=> ERR 1105 Unknown column: zz
+select count(*) from mysql.user where user='newu6'
+=> RS 0
+## insert_select_reports_the_raw_conversion_error
+create table s(v varchar(20), n int, d decimal(10,2))
+insert into s values ('12a', 99999, 1.5)
+create table ti(i int, d double, y year, t tinyint, c varchar(2), dt datetime, de decimal(3,2), e enum('a'), b bit(1), j json, ts timestamp)
+insert into ti(i) select v from s
+=> ERR 1292 Truncated incorrect DOUBLE value: '12a'
+insert into ti(d) select v from s
+=> ERR 1292 Truncated incorrect DOUBLE value: '12a'
+insert into ti(y) select v from s
+=> ERR 1292 Truncated incorrect DOUBLE value: '12a'
+insert into ti(t) select n from s
+=> ERR 1690 constant 99999 overflows tinyint
+insert into ti(c) select v from s
+=> ERR 1406 Data Too Long, field len 2, data len 3
+insert into ti(dt) select v from s
+=> ERR 1292 Incorrect datetime value: '12a'
+insert into ti(de) select n from s
+=> ERR 1690 DECIMAL value is out of range in '(3, 2)'
+insert into ti(e) select v from s
+=> ERR 1265 Data truncated for column '%s' at row %d
+insert into ti(b) select n from s
+=> ERR 1406 Data Too Long, field len 1
+insert into ti(j) select v from s
+=> ERR 3140 Invalid JSON text: The document root must not be followed by other values.
+insert into ti(ts) select v from s
+=> ERR 1292 Incorrect timestamp value: '12a'
+insert into ti(i) values ('12a')
+=> ERR 1366 Incorrect int value: '12a' for column 'i' at row 1
+insert into ti(c) values ('12a')
+=> ERR 1406 Data too long for column 'c' at row 1
+insert ignore into ti(i) select v from s
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: '12a'
+insert ignore into ti(c) select v from s
+show warnings
+=> RS Warning|1406|Data Too Long, field len 2, data len 3
+insert ignore into ti(dt) select v from s
+show warnings
+=> RS Warning|1292|Incorrect datetime value: '12a'
+insert ignore into ti(t) select n from s
+show warnings
+=> RS Warning|1690|constant 99999 overflows tinyint
+replace into ti(t) select n from s
+=> ERR 1690 constant 99999 overflows tinyint
+update ti set t=99999
+=> ERR 1264 Out of range value for column 't' at row 1
+set sql_mode=''
+insert into ti(i) select v from s
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: '12a'
+insert into ti(t) select n from s
+show warnings
+=> RS Warning|1690|constant 99999 overflows tinyint
+## check_constraint_after_the_partition
+set global tidb_enable_check_constraint=ON
+create table p1(a int, b int, check(b>0)) partition by range(a)(partition p0 values less than(10))
+insert into p1 values(20,-1)
+=> ERR 1526 Table has no partition for value 20
+insert ignore into p1 values(20,-1)
+show warnings
+=> RS Warning|1526|Table has no partition for value 20
+insert into p1 values(1,1)
+update p1 set a=20,b=-1
+=> ERR 1526 Table has no partition for value 20
+update ignore p1 set a=20,b=-1
+show warnings
+=> RS Warning|1526|Table has no partition for value 20
+insert into p1 partition(p0) values(20,-1)
+=> ERR 1526 Table has no partition for value 20
+update p1 set b=-1
+=> ERR 3819 Check constraint 'p1_chk_1' is violated.
+create table t2(id int primary key,a int,b int,unique key(a),check(b<100))
+insert into t2 values(1,1,1),(2,2,2),(3,3,3)
+update ignore t2 set b=200,a=3 where id=2
+show warnings
+=> RS Warning|3819|Check constraint 't2_chk_1' is violated.
+update t2 set b=200,a=3 where id=2
+=> ERR 3819 Check constraint 't2_chk_1' is violated.
+insert into t2 values(1,9,200)
+=> ERR 3819 Check constraint 't2_chk_1' is violated.
+insert ignore into t2 values(1,9,200)
+show warnings
+=> RS Warning|1062|Duplicate entry '1' for key 't2.PRIMARY'
+insert into t2 values(1,9,200) on duplicate key update b=300
+=> ERR 3819 Check constraint 't2_chk_1' is violated.
+insert into t2 values(9,9,200) on duplicate key update b=300
+=> ERR 3819 Check constraint 't2_chk_1' is violated.
+select * from t2 order by id
+=> RS 1|1|1;2|2|2;3|3|3
+## on_duplicate_key_update_names_as_written
+create table od(a int primary key, XYZ int, g int as (a+1), key ei((a+2)))
+insert into od(a,XYZ) values (1,1)
+insert into od(a,XYZ) values (1,1) on duplicate key update NoSuch=1
+=> ERR 1054 Unknown column 'NoSuch' in 'field list'
+insert into od(a,XYZ) values (1,1) on duplicate key update Test.Od.NoSuch=1
+=> ERR 1054 Unknown column 'Test.Od.NoSuch' in 'field list'
+insert into od(a,XYZ) values (1,1) on duplicate key update G=1
+=> ERR 3105 The value specified for generated column 'G' in table 'od' is not allowed.
+insert into od(a,XYZ) values (1,1) on duplicate key update XYZ=values(NoSu)
+=> ERR 1054 Unknown column 'NoSu' in 'field list'
+insert into od(a,XYZ) values (1,1) on duplicate key update `_v$_ei_0`=3
+=> ERR 1054 Unknown column '_V$_ei_0' in 'field list'
+insert into od(a,XYZ) values (1,1) on duplicate key update `_V$_ei_0`=3
+=> ERR 1054 Unknown column '_V$_ei_0' in 'field list'
+insert into od(a,XYZ) select 1,1 on duplicate key update NoSuch=1
+=> ERR 1054 Unknown column 'NoSuch' in 'field list'
+insert into od(a,XYZ) select 1,1 on duplicate key update G=1
+=> ERR 3105 The value specified for generated column 'G' in table 'od' is not allowed.
+## auto_random_ids_and_errors_of_later_rows
+create table au(a bigint primary key auto_random, b int not null)
+insert into au values (5,1),(null,null)
+=> ERR 8216 Invalid auto random: Explicit insertion on auto_random column is disabled. Try to set @@allow_auto_random_explicit_insert = true.
+insert into au values (null,null),(5,1)
+=> ERR 1048 Column 'b' cannot be null
+insert ignore into au values (5,1),(null,null)
+=> ERR 8216 Invalid auto random: Explicit insertion on auto_random column is disabled. Try to set @@allow_auto_random_explicit_insert = true.
+show warnings
+=> RS Error|8216|Invalid auto random: Explicit insertion on auto_random column is disabled. Try to set @@allow_auto_random_explicit_insert = true.
+insert into au select 5,1
+=> ERR 8216 Invalid auto random: Explicit insertion on auto_random column is disabled. Try to set @@allow_auto_random_explicit_insert = true.
+## generated_column_warnings_of_insert_select
+create table g1(a varchar(10), b varchar(2) as (a) stored)
+create table s1(x varchar(10))
+insert into s1 values ('a'),('abcdef')
+insert ignore into g1(a) select x from s1
+show warnings
+=> RS Warning|1406|Data too long for column 'b' at row 1
+insert into g1(a) select x from s1
+=> ERR 1406 Data too long for column 'b' at row 1
+insert ignore into g1(a) values ('a'),('abcdef')
+show warnings
+=> RS Warning|1406|Data too long for column 'b' at row 2
+insert into g1(a) values ('a'),('abcdef')
+=> ERR 1406 Data too long for column 'b' at row 2
+## on_duplicate_key_update_of_the_row_id
+create table r(a int, unique key(a))
+set tidb_opt_write_row_id=1
+insert into r(_tidb_rowid,a) values (900,5)
+insert into r(_tidb_rowid,a) values (900,5) on duplicate key update _tidb_rowid=777
+=> ERR 1054 Unknown column '_tidb_rowid' in 'field list'
+insert into r(a) values (5) on duplicate key update _tidb_rowid=777
+=> ERR 1054 Unknown column '_tidb_rowid' in 'field list'
+insert into r(_tidb_rowid,a) values (900,5) on duplicate key update a=_tidb_rowid
+=> ERR 1054 Unknown column '_tidb_rowid' in 'field list'
+select _tidb_rowid, a from r
+=> RS 900|5
+## texts_of_dml_errors
+create table z(c varchar(10),k varbinary(4),primary key(k) clustered,unique key(c))
+insert into z values('q',x'ff00'),('r',x'02')
+update z set k=x'ff00' where c='r'
+=> ERR 1062 Duplicate entry '\xFF\x00' for key 'z.PRIMARY'
+insert into z values('r',x'03') on duplicate key update k=x'ff00'
+=> ERR 1062 Duplicate entry '\xFF\x00' for key 'z.PRIMARY'
+insert into z values('s',x'ff00')
+=> ERR 1062 Duplicate entry '\xFF\x00' for key 'z.PRIMARY'
+create table p1(a int,b int)
+alter table p1 add primary key(a) nonclustered
+insert ignore into p1(b) values(1)
+show warnings
+=> RS Warning|1048|Column 'a' cannot be null
+insert into p1(b) values(1)
+=> ERR 1364 Field 'a' doesn't have a default value
+create table z2(id int primary key,v datetime(2) not null, w time(3) not null, x timestamp(6) not null)
+insert ignore into z2(id) values(6)
+show warnings
+=> RS Warning|1364|Field 'v' doesn't have a default value;Warning|1364|Field 'w' doesn't have a default value;Warning|1364|Field 'x' doesn't have a default value
+insert ignore into z2 values(7,null,null,null)
+show warnings
+=> RS Warning|1048|Column 'v' cannot be null;Warning|1048|Column 'w' cannot be null;Warning|1048|Column 'x' cannot be null
+select * from z2
+=> RS 6|0000-00-00 00:00:00.00|00:00:00.000|0000-00-00 00:00:00.000000;7|0000-00-00 00:00:00.00|00:00:00.000|0000-00-00 00:00:00.000000
+create table t(a int primary key, b int)
+create table s(a int, b int)
+insert into t values (1,1),(2,2)
+insert into s values (1,1)
+insert into t select s.a, s.b from s on duplicate key update a=t.a+1
+=> ERR 1062 Duplicate entry '2' for key 't.PRIMARY'
+insert into t select s.a, s.b from s on duplicate key update b=a+1
+=> ERR 1052 Column 'a' in field list is ambiguous
+prepare p from 'update t set a=2 where a=1'
+execute p
+=> ERR 1062 Duplicate entry '2' for key 't.PRIMARY'
+select row_count()
+=> RS 0
+=> NEXTGEN RS 1
+update t set a=2 where a=1
+=> ERR 1062 Duplicate entry '2' for key 't.PRIMARY'
+select row_count()
+=> RS 0
+=> NEXTGEN RS 1
+## expressions_that_overflow_in_writes
+create table o1(a bigint unsigned, b int)
+insert into o1(a) values (cast(1 as unsigned)-5)
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(1 - 5)'
+insert ignore into o1(a) values (cast(1 as unsigned)-5)
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(1 - 5)'
+show warnings
+=> RS Error|1690|BIGINT UNSIGNED value is out of range in '(1 - 5)'
+insert into o1(b) values (2147483647+0),(9223372036854775807+1)
+=> ERR 1690 BIGINT value is out of range in '(9223372036854775807 + 1)'
+insert ignore into o1(b) values (3),(9223372036854775807+1)
+=> ERR 1690 BIGINT value is out of range in '(9223372036854775807 + 1)'
+show warnings
+=> RS Error|1690|BIGINT value is out of range in '(9223372036854775807 + 1)'
+insert into o1 set b=1, a=b-5+cast(0 as unsigned)
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(minus(test.o1.b, 5) + 0)'
+insert into o1 values (1,1)
+update o1 set a=a-5 where a=1
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(test.o1.a - 5)'
+update ignore o1 set a=a-5 where a=1
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(test.o1.a - 5)'
+show warnings
+=> RS Error|1690|BIGINT UNSIGNED value is out of range in '(test.o1.a - 5)'
+insert into o1(a) select cast(1 as unsigned)-5
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(1 - 5)'
+insert ignore into o1(a) select cast(1 as unsigned)-5
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(1 - 5)'
+show warnings
+=> RS Error|1690|BIGINT UNSIGNED value is out of range in '(1 - 5)'
+create table o2(a bigint unsigned primary key, b int, g bigint unsigned as (a-5))
+insert into o2(a,b) values (3,1)
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(test.o2.a - 5)'
+insert ignore into o2(a,b) values (3,1)
+show warnings
+=> RS Warning|1264|Out of range value for column 'g' at row 1
+select a,b from o2
+=> RS 3|1
+insert into o2(a,b) values (8,1)
+update o2 set a=2 where a=8
+=> ERR 1264 Out of range value for column 'g' at row 1
+update ignore o2 set a=2 where a=8
+=> ERR 1264 Out of range value for column 'g' at row 1
+show warnings
+=> RS Error|1264|Out of range value for column 'g' at row 1
+insert into o2(a,b) values (8,2) on duplicate key update a=1
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(test.o2.a - 5)'
+insert into o2(a,b) select 4,1
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(test.o2.a - 5)'
+insert ignore into o2(a,b) select 4,1
+show warnings
+=> RS Warning|1264|Out of range value for column 'g' at row 1
+create table o3(a bigint unsigned primary key, b int, g bigint unsigned as (a-5) stored)
+insert into o3(a,b) values (3,1)
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(test.o3.a - 5)'
+insert ignore into o3(a,b) values (3,1)
+show warnings
+=> RS Warning|1264|Out of range value for column 'g' at row 1
+select * from o3
+=> RS 3|1|NULL
+insert into o3(a,b) values (8,1)
+update o3 set a=2 where a=8
+=> ERR 1264 Out of range value for column 'g' at row 1
+insert into o3(a,b) values (8,2) on duplicate key update a=1
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(test.o3.a - 5)'
+insert ignore into o3(a,b) values (8,2) on duplicate key update a=1
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(test.o3.a - 5)'
+show warnings
+=> RS Error|1690|BIGINT UNSIGNED value is out of range in '(test.o3.a - 5)'
+create table o4(a bigint unsigned, b int)
+insert into o4 values(8,1)
+alter table o4 add index e((a-5))
+update o4 set a=2
+=> ERR 1264 Out of range value for column '_V$_e_0' at row 1
+insert into o4 values(2,1)
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(test.o4.a - 5)'
+insert ignore into o4 values(2,1)
+show warnings
+=> RS Warning|1264|Out of range value for column '_V$_e_0' at row 1
+insert into o1(b) values (1) on duplicate key update a=cast(1 as unsigned)-5
+insert into o3(a,b) values (8,2) on duplicate key update b=cast(1 as unsigned)-5
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(1 - 5)'
+insert ignore into o3(a,b) values (8,2) on duplicate key update b=cast(1 as unsigned)-5
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(1 - 5)'
+show warnings
+=> RS Error|1690|BIGINT UNSIGNED value is out of range in '(1 - 5)'
+## generated_columns_that_warn_or_fail_in_writes
+set sql_mode=default
+create table p1(id int primary key, s varchar(20), g int as (s+0), h varchar(2) as (concat(s,'z')) stored)
+insert ignore into p1(id,s) values (1,'1x'),(2,'2')
+show warnings
+=> RS Warning|1366|Incorrect int value: '1' for column 'g' at row 1;Warning|1406|Data too long for column 'h' at row 1
+insert into p1(id,s) values (3,'3x')
+=> ERR 1292 Truncated incorrect DOUBLE value: '3x'
+insert into p1(id,s) values (4,'')
+show warnings
+=> RS 
+insert ignore into p1(id,s) select 5,'5xx'
+show warnings
+=> RS Warning|1366|Incorrect int value: '5' for column 'g' at row 1;Warning|1406|Data too long for column 'h' at row 1
+update p1 set s='7x' where id=2
+=> ERR 1292 Truncated incorrect DOUBLE value: '7x'
+update ignore p1 set s='7x' where id=2
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: '7x';Warning|1406|Data Too Long, field len 2, data len 3
+select id,s,h from p1
+=> RS 1|1x|1x;2|7x|7x;4||z;5|5xx|5x
+create table p2(a bigint unsigned, b int, g bigint unsigned as (a-5) stored, d int as (10/b) stored, j json as (json_extract(cast(b as char),'$')))
+set sql_mode=''
+insert into p2(a,b) values (3,0)
+show warnings
+=> RS Warning|1264|Out of range value for column 'g' at row 1
+update p2 set a=1
+=> ERR 1264 Out of range value for column 'g' at row 1
+show warnings
+=> RS Error|1264|Out of range value for column 'g' at row 1
+select * from p2
+=> RS 3|0|NULL|NULL|0
+set sql_mode=default
+insert ignore into p2(a,b) values (3,0)
+show warnings
+=> RS Warning|1264|Out of range value for column 'g' at row 1;Warning|1365|Division by 0
+insert into p2(a,b) values (9,0)
+=> ERR 1365 Division by 0
+update p2 set a=9,b=0
+=> ERR 1365 Division by 0
+update p2 set a=9,b=1
+create table p3(a int primary key, s varchar(10), j json as (cast(s as json)), k int as (a+2147483647) stored)
+insert into p3(a,s) values (0,'x')
+=> ERR 3140 Invalid JSON text: The document root must not be followed by other values.
+insert ignore into p3(a,s) values (0,'x')
+=> ERR 3140 Invalid JSON text: The document root must not be followed by other values.
+show warnings
+=> RS Error|3140|Invalid JSON text: The document root must not be followed by other values.
+insert into p3(a,s) values (5,'1')
+=> ERR 1264 Out of range value for column 'k' at row 1
+insert ignore into p3(a,s) values (5,'1')
+show warnings
+=> RS Warning|1264|Out of range value for column 'k' at row 1
+select a,s,k from p3
+=> RS 5|1|2147483647
+insert into p3(a,s) values (0,'1')
+update p3 set s='x' where a=0
+=> ERR 3140 Invalid JSON text: The document root must not be followed by other values.
+update ignore p3 set s='x' where a=0
+=> ERR 3140 Invalid JSON text: The document root must not be followed by other values.
+show warnings
+=> RS Error|3140|Invalid JSON text: The document root must not be followed by other values.
+update p3 set a=6 where a=0
+=> ERR 1264 Out of range value for column 'k' at row 1
+update ignore p3 set a=6 where a=0
+show warnings
+=> RS Warning|1690|constant 2147483653 overflows int
+insert into p3(a,s) values(0,'1') on duplicate key update s='y'
+insert into p3(a,s) values(0,'1') on duplicate key update a=7
+=> ERR 1690 constant 2147483654 overflows int
+insert ignore into p3(a,s) values(0,'1') on duplicate key update a=7
+show warnings
+=> RS Warning|1264|Out of range value for column 'k' at row 1
+create table p5(a int primary key, b time as (concat(a,':99:00')) , c int not null)
+insert into p5(a,c) values (1,1)
+=> ERR 1292 Incorrect time value: '1:99:00' for column 'b' at row 1
+insert ignore into p5(a,c) values (1,1)
+show warnings
+=> RS Warning|1292|Incorrect time value: '1:99:00' for column 'b' at row 1
+replace into p5(a,c) values (1,1)
+=> ERR 1292 Incorrect time value: '1:99:00' for column 'b' at row 1
+## warnings_of_rows_that_are_duplicates
+create table q1(i int, d date, v varchar(2), k int primary key, g int as (k+1))
+insert ignore into q1(k,i) values (1,'1x'+0)
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: '1x'
+insert into q1(k,i) values (1,1) on duplicate key update i='2x'+0
+=> ERR 1292 Truncated incorrect DOUBLE value: '2x'
+insert ignore into q1(k,i) values (1,1) on duplicate key update i='2x'+0
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: '2x'
+insert ignore into q1(k,i) values (1,1) on duplicate key update v=concat(1+'3z','abc')
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: '3z';Warning|1406|Data too long for column 'v' at row 1
+insert ignore into q1(k,i) values (1,1) on duplicate key update d='abc', i='9999999999'
+show warnings
+=> RS Warning|1264|Out of range value for column 'i' at row 1;Warning|1292|Incorrect date value: '0000-00-00' for column 'd' at row 1
+create table q2(k int primary key, s varchar(10), g int as (s+0), h int as (s*2) stored)
+insert ignore into q2(k,s) values (1,'1x'),(1,'2')  on duplicate key update s='4y'
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: '1x';Warning|1366|Incorrect int value: '1' for column 'g' at row 1;Warning|1366|Incorrect int value: '2' for column 'h' at row 1;Warning|1366|Incorrect int value: '4' for column 'g' at row 2;Warning|1366|Incorrect int value: '8' for column 'h' at row 2
+insert into q2(k,s) values (1,'2') on duplicate key update s='5y'
+=> ERR 1292 Truncated incorrect DOUBLE value: '4y'
+show warnings
+=> RS Error|1292|Truncated incorrect DOUBLE value: '4y'
+set sql_mode=''
+insert into q2(k,s) values (1,'2') on duplicate key update s='6y'
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: '4y';Warning|1366|Incorrect int value: '12' for column 'h' at row 1;Warning|1366|Incorrect int value: '6' for column 'g' at row 1
+update q2 set s='7y'
+show warnings
+=> RS Warning|1292|Truncated incorrect DOUBLE value: '6y';Warning|1292|Truncated incorrect DOUBLE value: '7y';Warning|1292|Truncated incorrect DOUBLE value: '7y'
+insert into q2(k,s) select 7,'8y'
+show warnings
+=> RS Warning|1366|Incorrect int value: '16' for column 'h' at row 1;Warning|1366|Incorrect int value: '8' for column 'g' at row 1
+select * from q2
+=> RS 1|7y|7|14;7|8y|8|16
+## binary_values_in_duplicate_entry_errors
+create table b1(a int primary key, k varbinary(4), b bit(16), v varchar(5) charset binary, unique key uk(k), unique key ub(b), unique key uv(v))
+insert into b1 values(1,x'ff00',b'1111111100000001','a'),(2,x'01',b'1','b')
+insert into b1 values(3,x'ff00',b'11','c')
+=> ERR 1062 Duplicate entry '\xFF\x00' for key 'b1.uk'
+insert into b1 values(3,x'ff01',b'1111111100000001','c')
+=> ERR 1062 Duplicate entry '\xFF\x01' for key 'b1.ub'
+insert into b1 values(3,x'ff01',b'11','a')
+=> ERR 1062 Duplicate entry 'a' for key 'b1.uv'
+insert ignore into b1 values(3,x'ff00',b'11','c')
+show warnings
+=> RS Warning|1062|Duplicate entry '\xFF' for key 'b1.uk'
+update b1 set k=x'ff00' where a=2
+=> ERR 1062 Duplicate entry '\xFF\x00' for key 'b1.uk'
+update b1 set b=b'1111111100000001' where a=2
+=> ERR 1062 Duplicate entry '\xFF\x01' for key 'b1.ub'
+update b1 set v='a' where a=2
+=> ERR 1062 Duplicate entry 'a' for key 'b1.uv'
+insert into b1 values(2,x'05',b'111','zz') on duplicate key update k=x'ff00'
+=> ERR 1062 Duplicate entry '\xFF\x00' for key 'b1.uk'
+begin optimistic
+insert into b1 values(3,x'ff00',b'11','c')
+commit
+=> ERR 1062 Duplicate entry '\xFF\x00' for key 'b1.uk'
+rollback
+create table b2(k varbinary(4), b bit(16), v varchar(10))
+insert into b2 values(x'ff00',b'1111111100000001','x'),(x'ff00',b'1111111100000001','x')
+alter table b2 add unique key(k)
+=> ERR 1062 Duplicate entry '\xFF\x00' for key 'b2.k'
+alter table b2 add unique key(b)
+=> ERR 1062 Duplicate entry '\xFF\x01' for key 'b2.b'
+alter table b2 add primary key(k)
+=> ERR 1062 Duplicate entry '\xFF\x00' for key 'b2.PRIMARY'
+create table b3(k varbinary(4), j int, primary key(k(1)) clustered)
+insert into b3 values(x'ff00',1),(x'ff01',2)
+=> ERR 1062 Duplicate entry '\xFF' for key 'b3.PRIMARY'
+insert into b3 values(x'ff00',1),(x'0101',2)
+update b3 set k=x'ff05' where j=2
+=> ERR 1062 Duplicate entry '\xFF' for key 'b3.PRIMARY'
+## columns_named_in_generated_expression_errors
+create table k5(a bigint unsigned, b int)
+insert into k5 values(3,1)
+alter table k5 add index e((a-5))
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(test.k5.a - 5)'
+alter table k5 add column g bigint unsigned as (a-1)
+alter table k5 add index g(g), add index h((b+9223372036854775807))
+=> ERR 1690 BIGINT value is out of range in '(test.k5.b + 9223372036854775807)'
+alter table k5 add column gg bigint unsigned as (a-5) stored
+=> ERR 3106 'Adding generated stored column through ALTER TABLE' is not supported for generated columns.
+show warnings
+=> RS Error|3106|'Adding generated stored column through ALTER TABLE' is not supported for generated columns.
+create table k6(a bigint unsigned, b int, g bigint unsigned as (a-5), s bigint unsigned as (a-6) stored, check (a-7>0))
+insert into k6(a,b) values(6,1)
+insert into k6(a,b) values(3,1)
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(test.k6.a - 5)'
+insert ignore into k6(a,b) values(3,1)
+show warnings
+=> RS Warning|1264|Out of range value for column 'g' at row 1;Warning|1264|Out of range value for column 's' at row 1
+create table k7(a bigint unsigned, b int, key e((a-5)))
+insert into k7(a,b) values(3,1)
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(test.k7.a - 5)'
+insert into k7(a,b) values(7,1)
+update k7 set a=2
+=> ERR 1264 Out of range value for column '_V$_e_0' at row 1
+select a-9 from k7
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(test.k7.a - 9)'
+select * from k7 where a-9>0
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(Column#0 - 9)'
+update k7 set b=a-9
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(test.k7.a - 9)'
+delete from k7 where a-9
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(Column#0 - 9)'
+create table k8(a bigint unsigned) partition by range(a-5) (partition p0 values less than (10))
+insert into k8 values(3)
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(k8.a - 5)'
+## failed_prepared_writes_under_lazy_uniqueness_checks
+set tidb_constraint_check_in_place_pessimistic=off
+create table t (a int primary key, b int unique)
+insert into t values (1, 1), (2, 2)
+prepare i from 'insert into t values (?, ?)'
+prepare u from 'update t set b = ? where a = ?'
+prepare d from 'delete from t where b + ? > rand()'
+prepare o from 'update t set b = b + ? where a = ?'
+set @a = 3, @b = 3, @c = 1, @big = 9223372036854775807
+begin pessimistic
+execute i using @a, @b
+execute i using @a, @b
+=> ERR 8147 transaction aborted because lazy uniqueness check is enabled and an error occurred: [kv:1062]Duplicate entry '3' for key 't.PRIMARY'
+select @@tidb_current_ts > 0
+=> RS 0
+select * from t order by a
+=> RS 1|1;2|2
+begin pessimistic
+execute u using @a, @a
+execute u using @c, @b
+select * from t order by a
+=> RS 1|1;2|2
+begin pessimistic
+execute u using @a, @c
+execute u using @a, @c
+select nosuch from t
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+select @@tidb_current_ts > 0
+=> RS 1
+rollback
+execute i using @c, @c
+=> ERR 1062 Duplicate entry '1' for key 't.b'
+select * from t order by a
+=> RS 1|1;2|2
+begin pessimistic
+execute i using @a, @b
+execute o using @big, @c
+=> ERR 8147 transaction aborted because lazy uniqueness check is enabled and an error occurred: [types:1690]BIGINT value is out of range in '(b + 9223372036854775807)'
+select * from t order by a
+=> RS 1|1;2|2
+begin pessimistic
+execute i using @a, @b
+execute d using @big
+=> ERR 8147 transaction aborted because lazy uniqueness check is enabled and an error occurred: [types:1690]BIGINT value is out of range in '(test.t.b + 9223372036854775807)'
+select @@tidb_current_ts > 0
+=> RS 0
+select * from t order by a
+=> RS 1|1;2|2

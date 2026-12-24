@@ -1171,6 +1171,18 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         auth: Option<&tidb_ast::CreateUserAuth>,
         default_plugin: &str,
     ) -> Result<(String, String), DriverError> {
+        if let Some(tidb_ast::CreateUserAuth::With { plugin, .. }) = auth {
+            super::account_password::require_auth_plugin(plugin)?;
+        }
+        Self::encode_auth_string(auth, default_plugin)
+    }
+
+    /// Go `encodePasswordWithPlugin` and the plugin it encoded for. A plugin
+    /// the server does not have hashes its password the native way.
+    fn encode_auth_string(
+        auth: Option<&tidb_ast::CreateUserAuth>,
+        default_plugin: &str,
+    ) -> Result<(String, String), DriverError> {
         match auth {
             None => Ok((String::new(), default_plugin.to_owned())),
             Some(tidb_ast::CreateUserAuth::By(password)) => Ok((
@@ -1181,12 +1193,6 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                 default_plugin.to_owned(),
             )),
             Some(tidb_ast::CreateUserAuth::With { plugin, credential }) => {
-                if !tidb_privilege::is_create_user_plugin(plugin) {
-                    return Err(DriverError::from(
-                        tidb_exeerrors::ERR_PLUGIN_IS_NOT_LOADED
-                            .gen_with_stack_by_args(&[plugin.clone().into()]),
-                    ));
-                }
                 let credential = match credential {
                     None => tidb_privilege::PluginCredential::None,
                     Some(tidb_ast::CreateUserCredential::By(password)) => {
@@ -1398,6 +1404,9 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         grant: &tidb_ast::GrantStmt,
     ) -> Result<(), DriverError> {
         self.check_grant_table_level(grant)?;
+        if let Some(users) = self.resolve_current_users(&grant.users)? {
+            return self.grant_stmt(&tidb_ast::GrantStmt { users, ..grant.clone() });
+        }
         // Go's GrantExec / RevokeExec never read `ObjectType`: `ON TABLE`,
         // `ON FUNCTION` and `ON PROCEDURE` name the same table-level target.
         let with_grant = if grant.with_grant {
@@ -1429,6 +1438,8 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         // with `default_authentication_plugin`. The accounts to create are
         // collected here and written only after every check has passed.
         let no_auto_create_user = self.session_vars().sql_mode().has_no_auto_create_user_mode();
+        // Go checks every grantee before the privileges it grants them.
+        let missing = self.grantees_missing(&grant.users, no_auto_create_user)?;
         match &grant.level {
             tidb_ast::GrantLevel::Global => {
                 let (static_mask, dynamic) = self.split_global_privs(&grant.privileges, true)?;
@@ -1442,7 +1453,6 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                 // property of the user".
                 let names_static = grant.privileges.iter().any(|privilege| !privilege.dynamic);
                 let mask = static_mask | if names_static { with_grant } else { 0 };
-                let missing = self.grantees_missing(&grant.users, no_auto_create_user)?;
                 self.grant_column_list_outside_table_scope(grant, None)?;
                 tls_policy = load_tls_policy()?;
                 self.create_grantees(&grant.users, &missing)?;
@@ -1466,7 +1476,6 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                 let database = self.resolve_grant_database(database.as_deref())?;
                 let privs = self.resolve_scoped_privs(&grant.privileges, ScopeKind::Database)?;
                 let mask = privs.iter().fold(0u64, |mask, priv_| mask | priv_.bit()) | with_grant;
-                let missing = self.grantees_missing(&grant.users, no_auto_create_user)?;
                 self.grant_column_list_outside_table_scope(grant, Some(&database))?;
                 tls_policy = load_tls_policy()?;
                 self.create_grantees(&grant.users, &missing)?;
@@ -1483,7 +1492,6 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                     table: privs,
                     columns,
                 } = self.resolve_table_scope_privs(&grant.privileges)?;
-                let missing = self.grantees_missing(&grant.users, no_auto_create_user)?;
                 // Go's `checkAndInitColumnPriv` resolves every named column
                 // against the table and reports `Unknown column: <name>`
                 // when it is absent, so a `GRANT` naming a bad column stores
@@ -1537,6 +1545,23 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             }
         }
         Ok(())
+    }
+
+    /// `users` with `CURRENT_USER` replaced by the session's own account (Go
+    /// `sessVars.User.AuthUsername`/`AuthHostname`); `None` when none names it.
+    fn resolve_current_users(
+        &self,
+        users: &[tidb_ast::CreateUserSpec],
+    ) -> Result<Option<Vec<tidb_ast::CreateUserSpec>>, DriverError> {
+        if !users.iter().any(|spec| spec.user.current_user) {
+            return Ok(None);
+        }
+        let (user, host) = self.own_account()?;
+        let mut resolved = users.to_vec();
+        for spec in resolved.iter_mut().filter(|spec| spec.user.current_user) {
+            spec.user = tidb_ast::UserSpec { current_user: false, user: user.clone(), host: host.clone() };
+        }
+        Ok(Some(resolved))
     }
 
     /// Go `GrantExec.Next`'s checks of a table or column level GRANT, which
@@ -1620,8 +1645,8 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             .map_err(DriverError::from)?;
         for &position in missing {
             let spec = &users[position];
-            let (auth_string, plugin) =
-                Self::resolve_auth_string_and_plugin(spec.auth.as_ref(), &default_plugin)?;
+            // Go's GRANT does not check that the plugin exists.
+            let (auth_string, plugin) = Self::encode_auth_string(spec.auth.as_ref(), &default_plugin)?;
             let (user, host) = (spec.user.user.as_str(), spec.user.host.as_str());
             let (user, host) = (user.to_owned(), host.to_owned());
             self.mirror_grant_created_user_row(&user, &host, &auth_string, &plugin)?;
@@ -1645,19 +1670,8 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         // Go `RevokeExec.Next` names the session's own account for
         // `CURRENT_USER` (`sessVars.User.AuthUsername`/`AuthHostname`) before
         // it checks the account exists.
-        if revoke.users.iter().any(|spec| spec.user.current_user) {
-            let mut resolved = revoke.clone();
-            for spec in &mut resolved.users {
-                if spec.user.current_user {
-                    let (user, host) = self.own_account()?;
-                    spec.user = tidb_ast::UserSpec {
-                        current_user: false,
-                        user,
-                        host,
-                    };
-                }
-            }
-            return self.revoke_stmt(&resolved);
+        if let Some(users) = self.resolve_current_users(&revoke.users)? {
+            return self.revoke_stmt(&tidb_ast::RevokeStmt { users, ..revoke.clone() });
         }
         // Go's `checkDynamicPrivilegeUsage` runs before any row is touched
         // and names EVERY dynamic privilege in the statement, comma-joined,
@@ -1896,10 +1910,16 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             return Ok(Vec::new());
         }
         let catalog = self.lock_catalog()?;
+        // Go `getTargetSchemaAndTable`.
         let names = catalog
             .table_in(database, table)
             .map(crate::TableEntry::column_names)
-            .unwrap_or_default();
+            .ok_or_else(|| {
+                DriverError::from(
+                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                        .gen_with_stack_by_args(&[database.into(), table.into()]),
+                )
+            })?;
         columns
             .iter()
             .map(|(column, mask)| {

@@ -455,6 +455,7 @@ impl Session {
         // is neither an error nor a warning.
         let ctx = self.statement_context(false).with_truncate_level(tidb_exprctx::ErrorLevel::Ignore);
         let plan = self.plan_set(set, &ctx)?;
+        self.in_no_delay_executor = true;
         // Go `ResetContextOfStmt`'s `sc.StmtType = "Set"` for this statement.
         self.vars.stmt_type_is_set = true;
         let result = tidb_executor::set::execute_set(self, &ctx, &plan);

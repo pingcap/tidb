@@ -29,7 +29,7 @@ use crate::request::TruncateKeyspace;
 use crate::request::{build_keyspace_name, keyspace_from_pd_meta, Keyspace};
 use crate::request::{plan, Collect};
 use crate::request::{CollectError, CollectSingle, ResponseWithShard};
-use crate::retry::{RetryBackoffer, BO_REGION_MISS};
+use crate::retry::{RetryBackoffer, BO_REGION_MISS, BO_TIKV_RPC};
 use crate::store::{HasRegionError, RegionStore};
 use crate::Backoff;
 use crate::BoundRange;
@@ -1352,6 +1352,20 @@ impl<PdC: PdClient> Client<PdC> {
                     };
                     Ok((Some(r), next_key))
                 }
+                // client-go `RegionRequestSender` backs off and sends again.
+                Err(err) if plan::is_grpc_error(&err) => {
+                    self.rpc
+                        .invalidate_region_cache(store.region_with_leader.ver_id())
+                        .await;
+                    match scan_args
+                        .backoff
+                        .backoff(BO_TIKV_RPC, format!("send raw scan request error: {err}"))
+                        .await
+                    {
+                        Ok(()) => continue,
+                        Err(_) => Err(err),
+                    }
+                }
                 Err(err) => Err(err),
             };
         }
@@ -1499,6 +1513,45 @@ mod tests {
                         })),
                         ..Default::default()
                     }) as Box<dyn Any>)
+                } else {
+                    Ok(Box::new(kvrpcpb::RawScanResponse {
+                        kvs: vec![kvrpcpb::KvPair {
+                            key: b"key".to_vec(),
+                            value: b"value".to_vec(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }) as Box<dyn Any>)
+                }
+            },
+        )));
+        let client = Client {
+            rpc: pd_client,
+            cluster_id: 0,
+            cf: None,
+            backoff: DEFAULT_REGION_BACKOFF,
+            atomic: false,
+            keyspace: Keyspace::Disable,
+            keyspace_name: None,
+        };
+
+        assert_eq!(
+            client.scan(b"key".to_vec()..b"keyz".to_vec(), 1).await?,
+            vec![KvPair(b"key".to_vec().into(), b"value".to_vec())]
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn raw_scan_retries_a_send_failure() -> Result<()> {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let observed_attempts = attempts.clone();
+        let pd_client = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |request: &dyn Any| {
+                assert!(request.is::<kvrpcpb::RawScanRequest>());
+                if observed_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(Error::GrpcAPI(tonic::Status::unavailable("store restarts")))
                 } else {
                     Ok(Box::new(kvrpcpb::RawScanResponse {
                         kvs: vec![kvrpcpb::KvPair {

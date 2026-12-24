@@ -29,6 +29,7 @@
 //! `handleUpdateError`; [`CastShape`] is the [`CastCompletion`] they make.
 
 use super::*;
+use tidb_table::generated_column::GenerationError;
 
 /// The source statement caller that completes generated-column errors.
 #[derive(Clone, Copy)]
@@ -67,7 +68,7 @@ pub(crate) fn materialize_generated_for_write(
     policy: GeneratedWrite,
     planned: Option<&[Option<Expression>]>,
 ) -> Result<(), DriverError> {
-    materialize_generated_for_write_selected(table, row, ctx, policy, planned, None)
+    materialize_generated_for_write_selected(table, row, ctx, policy, planned, None, None)
 }
 
 /// [`materialize_generated_for_write`] limited, for an UPDATE, to Go's
@@ -75,6 +76,8 @@ pub(crate) fn materialize_generated_for_write(
 /// generated columns at `listed`'s stored offsets, from
 /// [`update_generated_offsets`]. A generated column the statement cannot
 /// change keeps its stored value, as Go's `updateRecord` step 4 does.
+/// `database` names the columns in an evaluation error of an expression the
+/// planner did not build.
 pub(crate) fn materialize_generated_for_write_selected(
     table: &tidb_table::tables::TableCommon,
     row: &mut Vec<Datum>,
@@ -82,6 +85,7 @@ pub(crate) fn materialize_generated_for_write_selected(
     policy: GeneratedWrite,
     planned: Option<&[Option<Expression>]>,
     listed: Option<&[usize]>,
+    database: Option<&str>,
 ) -> Result<(), DriverError> {
     let columns = table.columns();
     // A statement row holds the visible columns; generation fills the
@@ -97,7 +101,7 @@ pub(crate) fn materialize_generated_for_write_selected(
     if nothing_to_generate {
         return Ok(());
     }
-    generate_columns(table, row, ctx, policy, planned, listed)
+    generate_columns(table, row, ctx, policy, planned, listed, database)
 }
 
 /// [`materialize_generated_for_write_selected`] of a table with generated
@@ -110,9 +114,34 @@ fn generate_columns(
     policy: GeneratedWrite,
     planned: Option<&[Option<Expression>]>,
     listed: Option<&[usize]>,
+    database: Option<&str>,
 ) -> Result<(), DriverError> {
     let columns = table.columns();
-    let convert = |column: &tidb_table::column::Column, value| {
+    // Go `warnCnt`.
+    let mut completed_warnings = ctx.warning_count();
+    let convert = |column: &tidb_table::column::Column, evaluated: Result<Datum, GenerationError>| {
+        let evaluated = match (evaluated, policy) {
+            (Ok(value), _) => value,
+            // Go `fillRow` completes an array column's error itself.
+            (Err(error), GeneratedWrite::Insert { .. }) if !column.read().field_type.is_array() => {
+                handle_generation_truncate(error, ctx)?;
+                Datum::Null
+            }
+            (Err(error), GeneratedWrite::Update { row_index }) => {
+                return Err(handle_generation_update_error(error, &column.read(), row_index));
+            }
+            (Err(error), _) => return Err(error.into()),
+        };
+        // Go completes the warnings of the evaluation with those of the cast.
+        let source = match policy {
+            GeneratedWrite::Insert { row_index, .. } | GeneratedWrite::OnDuplicate { row_index, .. }
+                if ctx.warning_count() > completed_warnings =>
+            {
+                Some((evaluated.clone(), row_index))
+            }
+            _ => None,
+        };
+        let value = evaluated;
         let mut value = match policy {
             GeneratedWrite::Insert { row_index, .. } => cast_value_for_column(
                 value,
@@ -139,6 +168,18 @@ fn generate_columns(
                 false,
             ),
         }?;
+        if let Some((source, row_index)) = source {
+            let column = column.read();
+            complete_new_warnings(
+                ctx,
+                completed_warnings,
+                &source,
+                &column.field_type,
+                column.name.original(),
+                row_index,
+            );
+        }
+        completed_warnings = ctx.warning_count();
         // fillRow substitutes bad NULL before the next generated expression;
         // updateRecord completes all expressions before its row-wide NULL pass.
         if let GeneratedWrite::Insert { null_level, .. } = policy {
@@ -165,7 +206,9 @@ fn generate_columns(
                 ctx,
                 convert,
             ),
-            None => tidb_table::generated_column::materialize_with(columns, row, false, ctx, convert),
+            None => {
+                tidb_table::generated_column::materialize_selected(columns, row, |_, _| true, ctx, convert)
+            }
         },
     };
     result.map_err(|failure| match failure {
@@ -184,24 +227,132 @@ fn generate_columns(
                         table, offset, row_index, eval,
                     )))
                 }
-                (_, _, eval) => DriverError::from(tidb_table::generated_column::GenerationError {
-                    eval,
-                    ..error
-                }),
+                (_, _, eval) => {
+                    let error = GenerationError { eval, ..error };
+                    DriverError::from(match database {
+                        Some(database) if planned.is_none() && error.eval.is_some() => {
+                            let qualifier = format!("{database}.{}", table.meta().read().name.original());
+                            tidb_table::generated_column::qualify_error(error, columns, row, ctx, qualifier)
+                        }
+                        _ => error,
+                    })
+                }
             }
         }
     })
 }
 
+/// Go `StmtCtx.HandleTruncate` of a generated expression's evaluation error:
+/// a truncation the statement tolerates is ignored or becomes a warning, and
+/// the value is then the NULL `Eval` returned beside the error.
+fn handle_generation_truncate(
+    error: GenerationError,
+    ctx: &crate::StmtContext,
+) -> Result<(), GenerationError> {
+    let Some(eval) = &error.eval else {
+        return Err(error);
+    };
+    let flags = tidb_exprctx::Columns::type_flags(ctx);
+    let reported = DriverError::Exec(crate::ExecError::Eval(eval.clone())).to_mysql_error();
+    let pending = tidb_datatype::TruncationPolicy::new(
+        flags.ignore_truncate_err(),
+        flags.truncate_as_warning(),
+    )
+    .handle(Some(mysql_to_sql_error(&reported)), |warning| {
+        ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
+            tidb_context::WarningLevel::Warning,
+            warning.code,
+            warning.message.clone(),
+            warning.identity,
+        ));
+    });
+    if pending.is_some() {
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Go `handleUpdateError` of a generated assignment's evaluation error.
+fn handle_generation_update_error(
+    error: GenerationError,
+    column: &tidb_model::ColumnInfo,
+    row_index: usize,
+) -> GeneratedWriteFailure {
+    let Some(eval) = &error.eval else {
+        return error.into();
+    };
+    let reported = DriverError::Exec(crate::ExecError::Eval(eval.clone())).to_mysql_error();
+    if !matches!(reported.code, 1690 | 1406) {
+        return error.into();
+    }
+    GeneratedWriteFailure::Driver(DriverError::from(complete_typed_cast(
+        mysql_to_sql_error(&reported),
+        &Datum::Null,
+        &column.field_type,
+        column.name.original(),
+        row_index,
+        CastShape::UpdateAssignment,
+    )))
+}
+
+fn mysql_to_sql_error(error: &MysqlError) -> tidb_mysql::errors::SqlError {
+    tidb_mysql::errors::SqlError {
+        code: error.code,
+        state: tidb_mysql::errors::mysql_state(error.code),
+        message: error.message.clone(),
+        identity: error.identity,
+    }
+}
+
+/// Go's loop over `StmtCtx.TruncateWarnings(warnCnt)`: `completeInsertErr` of
+/// every warning a column's expression and cast raised, naming `source`, the
+/// column and the row. A warning already completed stays as it is.
+pub(super) fn complete_new_warnings(
+    ctx: &crate::StmtContext,
+    start: usize,
+    source: &Datum,
+    field_type: &FieldType,
+    column: &str,
+    row_index: usize,
+) {
+    if ctx.warning_count() <= start {
+        return;
+    }
+    let mut warnings = ctx.split_off_warnings(start);
+    for warning in &mut warnings {
+        let tidb_context::WarnErr::Terror(error) = &warning.err else {
+            continue;
+        };
+        if error.class() != tidb_terror::TerrorClass::Types {
+            continue;
+        }
+        let completed = complete_typed_cast(
+            error.to_sql_error(),
+            source,
+            field_type,
+            column,
+            row_index,
+            CastShape::InsertRow,
+        );
+        *warning = tidb_context::SqlWarn::from_error(
+            warning.warning_level(),
+            completed.code,
+            completed.message,
+            completed.identity,
+        );
+    }
+    ctx.extend_warnings(warnings);
+}
+
 /// [`materialize_generated_for_write`]'s two failure sources, kept apart so
 /// a generation failure can still be completed with its column's index.
 enum GeneratedWriteFailure {
-    Generation(tidb_table::generated_column::GenerationError),
+    Generation(GenerationError),
     Driver(DriverError),
 }
 
-impl From<tidb_table::generated_column::GenerationError> for GeneratedWriteFailure {
-    fn from(error: tidb_table::generated_column::GenerationError) -> Self {
+impl From<GenerationError> for GeneratedWriteFailure {
+    fn from(error: GenerationError) -> Self {
         Self::Generation(error)
     }
 }
@@ -462,7 +613,7 @@ impl CastCompletion for CastShape {
     }
 
     fn completes_dst_transition(&self) -> bool {
-        matches!(self, Self::InsertRow | Self::InsertSelectRow)
+        matches!(self, Self::InsertRow | Self::InsertSelectRow | Self::LoadDataRow)
     }
 }
 

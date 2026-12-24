@@ -118,6 +118,7 @@ impl<'a> UpdateRecords<'a> {
                 generation,
                 None,
                 Some(&listed),
+                Some(database),
             )?;
         }
         let fk_target = self.fk.borrow().has_triggers(database, name);
@@ -177,27 +178,8 @@ impl<'a> UpdateRecords<'a> {
         let result = match entry {
             TableEntry::Kv(kv) => {
                 let handle = id;
-                // The table layer currently relies on statement rollback for
-                // index-write failures. An ignored duplicate must not dirty
-                // that stage or undo earlier successful rows.
-                if ignore {
-                    match crate::with_statement_store_ref(ctx, kv, |table, store| table.row_conflicts(store, new, ctx)) {
-                        Ok(conflicts) => {
-                            let own = kv.locate_partition(old, ctx).map_err(kv_write_error)?;
-                            if let Some(conflict) = conflicts
-                                .into_iter()
-                                .find(|c| c.handle != *handle || c.physical_id != own)
-                            {
-                                return ignored_write_error(
-                                    kv_write_error(conflict.error),
-                                    true,
-                                    ctx,
-                                );
-                            }
-                        }
-                        Err(error) => return ignored_write_error(kv_write_error(error), true, ctx),
-                    }
-                }
+                // The write is staged: a conflict that IGNORE turns into a
+                // warning leaves nothing behind, so no key is probed first.
                 // Every write caller retains the complete writable preimage.
                 crate::with_statement_store_ref(ctx, kv, |table, store| {
                     table.update_row_with_old_context(store, handle, Some(old), new, ctx)

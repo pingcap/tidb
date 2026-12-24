@@ -8351,6 +8351,7 @@ pub(super) fn open_query(
     let output_names = forwarded_output_names_shared(physical);
     let current_db = ctx.current_database_shared().cloned();
     crate::notify_before_executor_first_run(ctx)?;
+    crate::adapter::check_select_for_update(physical, ctx)?;
     super::RecordSet::open(root, columns, ctx.statement_memory())
         .map(|record_set| record_set.with_output_names(output_names, current_db).with_point_get_memo(keep))
 }

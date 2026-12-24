@@ -389,10 +389,9 @@ fn a_begin_resolves_its_transaction_mode_from_the_keyword_then_the_variable() {
 }
 
 /// Go `optimizeDupKeyCheckForNormalInsert` (`pkg/executor/insert.go:331-337`)
-/// sees the implicit pessimistic transaction created for an autocommit DML,
-/// not only an explicit `BEGIN`. The statement context must therefore carry
-/// lazy duplicate checking on a normal user connection before the transaction
-/// exists; changing the mode or constraint variable keeps the same Go matrix.
+/// asks the statement's own transaction, which `decideTxnMode` makes
+/// optimistic for an autocommit DML: `tidb_constraint_check_in_place` holds
+/// there, and is ignored in a pessimistic transaction.
 #[test]
 fn normal_insert_duplicate_mode_matches_go_for_autocommit_and_explicit_modes() {
     let mut session = Session::new();
@@ -400,7 +399,7 @@ fn normal_insert_duplicate_mode_matches_go_for_autocommit_and_explicit_modes() {
 
     let default = session.statement_context(true);
     assert!(!default.constraint_check_in_place());
-    assert!(default.pessimistic_lazy_dup_check());
+    assert!(!default.pessimistic_lazy_dup_check());
 
     session
         .apply_set("SET tidb_txn_mode = 'optimistic'")
