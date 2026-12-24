@@ -949,11 +949,8 @@ mod tests {
         // A string no datetime can be read from; Go's test uses decimals, whose
         // truncation is a warning here.
         let year = |year: u16| {
-            Datum::new_time(tidb_datatype::Time::new(
-                tidb_datatype::CoreTime::from_date(year, 1, 1, 0, 0, 0, 0),
-                tidb_datatype::TimeType::DateTime,
-                0,
-            ))
+            let core = tidb_datatype::CoreTime::from_date(year, 1, 1, 0, 0, 0, 0);
+            Datum::new_time(tidb_datatype::Time::new(core, tidb_datatype::TimeType::DateTime, 0).unwrap())
         };
         let mut items: Vec<SampleItem> = [Datum::new_string_datum("abc"), year(2001), year(2002), year(2003)]
             .into_iter()

@@ -258,10 +258,25 @@ fn keep_cheapest_round(
     Ok(())
 }
 
+/// Go `optimizeNoCache`'s deferred recover: a panic while a statement is
+/// planned is that statement's error, and the connection goes on.
+fn recover_planner_panic<T>(operation: impl FnOnce() -> Result<T, PlanError>) -> Result<T, PlanError> {
+    tidb_driver_error::panic_recovery::recover_panic(operation, |error| {
+        tidb_driver_error::DriverError::from(error).to_mysql_error().into()
+    })
+}
+
 /// Go `optimize`'s logical-plan rounds: the first round, then each enabled
 /// alternative round, the cheapest plan winning. Every alternative round is
 /// off without `tidb_opt_enable_alternative_logical_plans`.
 pub fn optimize(
+    ctx: &StmtContext,
+    rounds: &mut dyn LogicalPlanRounds,
+) -> Result<(LogicalPlan, PhysicalPlan), PlanError> {
+    recover_planner_panic(|| optimize_rounds(ctx, rounds))
+}
+
+fn optimize_rounds(
     ctx: &StmtContext,
     rounds: &mut dyn LogicalPlanRounds,
 ) -> Result<(LogicalPlan, PhysicalPlan), PlanError> {
@@ -480,7 +495,7 @@ impl BuilderParts<'_> {
                 tidb_mysql::to_lowercase(view),
             ));
         }
-        let built = build(&mut builder)?;
+        let built = recover_planner_panic(|| build(&mut builder))?;
         // Go `PlanBuilder.Build`: "An expression that is invalid for its
         // original column, and was not built for the value of a masking
         // policy instead."

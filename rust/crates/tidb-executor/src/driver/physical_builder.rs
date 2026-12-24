@@ -296,7 +296,9 @@ impl DmlExec {
     /// child and writes every row. A driver that opens or closes the child
     /// inside the region -- one that reads its whole source before writing --
     /// has that time recorded by [`Self::open`] / [`Self::close`], not here.
-    pub(crate) fn next<T>(&self, next: impl FnOnce() -> T) -> T {
+    /// As in Go, a panic in it is the statement's error.
+    pub(crate) fn next<T>(&self, next: impl FnOnce() -> Result<T, DriverError>) -> Result<T, DriverError> {
+        let next = || tidb_driver_error::panic_recovery::recover_panic(next, DriverError::from);
         let Some(calls) = &self.calls else {
             return next();
         };
@@ -8778,8 +8780,10 @@ use super::*;
             dml.next(|| {
                 dml.open(|| tidb_goruntime::proc::sleep(pause));
                 dml.close(|| tidb_goruntime::proc::sleep(pause));
-            });
-            dml.next(|| ());
+                Ok(())
+            })
+            .unwrap();
+            dml.next(|| Ok(())).unwrap();
             dml.mem_tracker.consume_checked(100).unwrap();
             let tracker = ctx
                 .statement_memory()

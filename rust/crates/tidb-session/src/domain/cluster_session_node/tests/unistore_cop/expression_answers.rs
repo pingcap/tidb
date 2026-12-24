@@ -47,3 +47,33 @@ go_answers! { "expression_answers_go.txt":
     utf8mb4_hex,
     wrong_clock_values,
 }
+
+/// Go recovers a panic in `optimizeNoCache` and in `exec.Next`, and the
+/// connection goes on. `decodeBinaryPlan` panics in both on a plan without a
+/// main operator (Go's text: `runtime error: invalid memory address or nil
+/// pointer dereference`).
+#[test]
+fn a_panic_is_the_statements_error() {
+    let (stack, _users) = super::cop_backed_stack();
+    let mut tk = session(&stack, 1);
+    exec_all(&mut tk, &["create table z(a varchar(200))", "insert into z values('AA==')", "begin", "insert into z values('x')"]);
+    for sql in [
+        "select tidb_decode_binary_plan('AA==')",
+        "select tidb_decode_binary_plan(a) from z",
+        "explain select tidb_decode_binary_plan('AA==')",
+        "prepare s from \"select tidb_decode_binary_plan('AA==')\"",
+        "set @x = tidb_decode_binary_plan('AA==')",
+        "do tidb_decode_binary_plan('AA==')",
+        "update z set a = tidb_decode_binary_plan(a)",
+        "delete from z where a = tidb_decode_binary_plan(a)",
+        "insert into z values(tidb_decode_binary_plan('AA=='))",
+        "insert into z select tidb_decode_binary_plan(a) from z",
+        "insert into z values('y'), (tidb_decode_binary_plan(concat('AA', '==')))",
+        "replace into z values(tidb_decode_binary_plan('AA=='))",
+        "create view v as select tidb_decode_binary_plan('AA==')",
+    ] {
+        assert_eq!(answer(&mut tk, sql), "ERR 1105 binary plan has no main operator", "{sql}");
+    }
+    exec_all(&mut tk, &["commit"]);
+    assert_eq!(answer(&mut tk, "select * from z order by a"), "AA==;x");
+}
