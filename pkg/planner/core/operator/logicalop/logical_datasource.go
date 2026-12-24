@@ -66,6 +66,9 @@ type DataSource struct {
 	TableAsName *ast.CIStr `hash64-equals:"true"`
 	// IndexMergeHints are the hint for indexmerge.
 	IndexMergeHints []h.HintedIndex
+	// PkFilterHints are the pk_filter hints matching this table. They make the
+	// executor bound a table scan's handle range with secondary index probes.
+	PkFilterHints []h.HintedIndex
 	// Skip Scan hints constrain only ordered Skip Scan requests.
 	SkipScanHint      string      // Lowercase index name, or empty if no SKIP_SCAN hint is bound.
 	NoSkipScan        bool        // NO_SKIP_SCAN(t) disables Skip Scan for all access paths of this data source.

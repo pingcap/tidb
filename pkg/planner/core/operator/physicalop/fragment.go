@@ -37,6 +37,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/util/partitionpruning"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/table"
+	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/ranger"
 	"github.com/pingcap/tidb/pkg/util/size"
@@ -610,6 +611,15 @@ func (e *mppTaskGenerator) constructMPPTasksImpl(ctx context.Context, ts *Physic
 		}
 	} else {
 		req, err = e.constructMPPBuildTaskForNonPartitionTable(ts.Table.ID, ts.Table.IsCommonHandle, splitedRanges)
+		if err == nil && ts.PKRangeBound != nil {
+			req.KeyRanges = ts.PKRangeBound.Intersect(req.KeyRanges)
+			if len(req.KeyRanges) == 0 {
+				// No row can match. Keep the scan in the plan and let it read a
+				// range that holds no record: a record key is longer than the prefix.
+				prefix := kv.Key(tablecodec.GenTableRecordPrefix(ts.Table.ID))
+				req.KeyRanges = []kv.KeyRange{{StartKey: prefix, EndKey: prefix.Next()}}
+			}
+		}
 		e.KVRanges = append(e.KVRanges, req.KeyRanges...)
 	}
 	if err != nil {

@@ -4485,6 +4485,18 @@ func (b *executorBuilder) buildMPPGather(v *physicalop.PhysicalTableReader) exec
 
 	var isSingleDataSource bool
 	tableScans := v.GetTableScans()
+	for _, ts := range tableScans {
+		// A plan from the session plan cache still carries the bound of its last execution.
+		ts.PKRangeBound = nil
+		prober, err := newPKRangeProber(b, ts.PKRangeProbes, ts.Table)
+		if err != nil {
+			b.err = err
+			return nil
+		}
+		if prober != nil {
+			gather.pkRangeProbers = append(gather.pkRangeProbers, mppPKRangeProber{scan: ts, prober: prober})
+		}
+	}
 	if len(tableScans) == 1 {
 		isSingleDataSource = true
 	}
@@ -4594,6 +4606,11 @@ func (b *executorBuilder) buildTableReader(v *physicalop.PhysicalTableReader) ex
 	ret.groupedRanges = ts.GroupedRanges
 	ret.groupByColIdxs = ts.GroupByColIdxs
 	sctx.TableIDs = append(sctx.TableIDs, ts.Table.ID)
+
+	if ret.pkRangeProber, err = newPKRangeProber(b, ts.PKRangeProbes, ts.Table); err != nil {
+		b.err = err
+		return nil
+	}
 
 	if !b.sctx.GetSessionVars().StmtCtx.UseDynamicPartitionPrune() {
 		return ret
@@ -5287,6 +5304,14 @@ func (b *executorBuilder) buildIndexLookUpReader(v *physicalop.PhysicalIndexLook
 
 	ret.ranges = is.Ranges
 	executor_metrics.ExecutorCounterIndexLookUpExecutor.Inc()
+
+	if !v.IndexLookUpPushDown {
+		// With the lookup pushed down, TiKV reads the rows and the handles never get here.
+		if ret.pkRangeProber, err = newPKRangeProber(b, v.PKRangeProbes, ts.Table); err != nil {
+			b.err = err
+			return nil
+		}
+	}
 
 	sctx := b.sctx.GetSessionVars().StmtCtx
 	sctx.IndexNames = append(sctx.IndexNames, is.Table.Name.O+":"+is.Index.Name.O)

@@ -72,6 +72,10 @@ type PhysicalIndexLookUpReader struct {
 
 	// Helper (PROTOTYPE) is set for an ordered scan that stops early and has table filters.
 	Helper *IndexLookUpHelper
+
+	// PKRangeProbes, when set, make the executor skip the table lookup of the
+	// index entries whose handle lies outside the bounds. See PKRangeProbe.
+	PKRangeProbes []*PKRangeProbe
 }
 
 // IndexLookUpHelper (PROTOTYPE) describes a second index of the same table whose access
@@ -272,6 +276,12 @@ func (p *PhysicalIndexLookUpReader) ExplainInfo() string {
 			str.WriteString(", helper start after:")
 			str.WriteString(strconv.FormatFloat(p.Helper.StartAfter, 'f', 2, 64))
 		}
+	}
+	if len(p.PKRangeProbes) > 0 {
+		if str.Len() > 0 {
+			str.WriteString(", ")
+		}
+		str.WriteString(strings.TrimPrefix(explainPKRangeProbes(p.PKRangeProbes), ", "))
 	}
 	return str.String()
 }

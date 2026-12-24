@@ -81,6 +81,12 @@ func collectPlanIDs(plan base.PhysicalPlan, ids []int) []int {
 	return ids
 }
 
+// mppPKRangeProber is the prober of one table scan of an MPP plan.
+type mppPKRangeProber struct {
+	scan   *physicalop.PhysicalTableScan
+	prober *pkRangeProber
+}
+
 // MPPGather dispatch MPP tasks and read data from root tasks.
 type MPPGather struct {
 	exec.BaseExecutor
@@ -103,6 +109,9 @@ type MPPGather struct {
 	dummy    bool
 
 	mppExec *mpp.ExecutorWithRetry
+
+	// pkRangeProbers bound the key ranges of table scans below, see pkRangeProber.
+	pkRangeProbers []mppPKRangeProber
 }
 
 // Open implements the Executor Open interface.
@@ -114,6 +123,14 @@ func (e *MPPGather) Open(ctx context.Context) (err error) {
 		}
 		_, e.kvRanges, _, err = physicalop.GenerateRootMPPTasks(e.Ctx(), e.startTS, 0, e.mppQueryID, sender, e.is)
 		return err
+	}
+	// The key ranges of the scans are built with the MPP tasks, so the bounds
+	// have to be known before.
+	for _, p := range e.pkRangeProbers {
+		if err := p.prober.run(e.Ctx().GetRangerCtx(), e.Ctx().GetDistSQLCtx(), e.ID()); err != nil {
+			return err
+		}
+		p.scan.PKRangeBound = p.prober.bound()
 	}
 	planIDs := collectPlanIDs(e.originalPlan, nil)
 	if e.mppExec, err = mpp.NewExecutorWithRetry(ctx, e.Ctx(), e.memTracker, planIDs, e.originalPlan, e.startTS, e.mppQueryID, e.is); err != nil {

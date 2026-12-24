@@ -204,6 +204,8 @@ type TableReaderExecutor struct {
 	// Used by the temporary table, cached table.
 	dummy bool
 
+	// pkRangeProber, when set, narrows the key ranges to read. See pkRangeProber.
+	pkRangeProber *pkRangeProber
 	// isFTS selects the worker discovery route for this scan.
 	isFTS bool
 }
@@ -291,6 +293,15 @@ func (e *TableReaderExecutor) Open(ctx context.Context) error {
 		groupedRanges = e.groupedRanges
 	} else if len(e.ranges) > 0 {
 		groupedRanges = [][]*ranger.Range{e.ranges}
+	}
+
+	if e.pkRangeProber != nil && !e.dummy {
+		if err := e.pkRangeProber.run(e.rctx, e.dctx, e.ID()); err != nil {
+			return err
+		}
+		if e.pkRangeProber.empty {
+			groupedRanges = nil
+		}
 	}
 
 	var firstPartGroupedRanges, secondPartGroupedRanges [][]*ranger.Range
@@ -607,6 +618,12 @@ func (e *TableReaderExecutor) buildKVReq(ctx context.Context, ranges []*ranger.R
 			return nil, err
 		}
 		reqBuilder = builder.SetPartitionKeyRanges(kvRange)
+	} else if e.pkRangeProber != nil && e.pkRangeProber.lo != nil {
+		keyRanges, err := distsql.TableHandleRangesToKVRanges(e.dctx, []int64{getPhysicalTableID(e.table)}, e.table.Meta().IsCommonHandle, ranges)
+		if err != nil {
+			return nil, err
+		}
+		reqBuilder = builder.SetKeyRanges(e.pkRangeProber.bound().Intersect(keyRanges.FirstPartitionRange()))
 	} else {
 		reqBuilder = builder.SetHandleRanges(e.dctx, getPhysicalTableID(e.table), e.table.Meta() != nil && e.table.Meta().IsCommonHandle, ranges)
 	}

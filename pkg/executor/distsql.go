@@ -608,6 +608,8 @@ type IndexLookUpExecutor struct {
 
 	// helper (PROTOTYPE) is the helper scan state, see index_lookup_helper.go.
 	helper *indexLookUpHelper
+	// pkRangeProber, when set, tells which index entries need no table lookup. See pkRangeProber.
+	pkRangeProber *pkRangeProber
 }
 
 type kvRangesWithPhysicalTblID struct {
@@ -675,6 +677,12 @@ func (e *IndexLookUpExecutor) Open(ctx context.Context) error {
 	// Treat temporary table as dummy table, avoid sending distsql request to TiKV.
 	if e.dummy {
 		return nil
+	}
+
+	if e.pkRangeProber != nil {
+		if err = e.pkRangeProber.run(e.rctx, e.dctx, e.ID()); err != nil {
+			return err
+		}
 	}
 
 	return e.open(ctx)
@@ -1365,7 +1373,8 @@ func (e *IndexLookUpExecutor) Close() error {
 
 // Next implements Exec Next interface.
 func (e *IndexLookUpExecutor) Next(ctx context.Context, req *chunk.Chunk) error {
-	if e.dummy {
+	if e.dummy || (e.pkRangeProber != nil && e.pkRangeProber.empty) {
+		// A temporary table, or no row can match the probed conditions.
 		req.Reset()
 		return nil
 	}
@@ -2034,6 +2043,10 @@ func (w *indexWorker) extractTaskHandles(ctx context.Context, chk *chunk.Chunk, 
 	// table filters, so it is not looked up.
 	helperHandles := w.idxLookup.loadHelperHandles()
 	w.extractScanned, w.extractFiltered = 0, helperHandles != nil
+	pkRangeProber := w.idxLookup.pkRangeProber
+	if w.checkIndexValue != nil {
+		pkRangeProber = nil
+	}
 	if helperHandles != nil {
 		budget, ok := w.idxLookup.helper.filteredBudget(ctx, w.finished)
 		if !ok {
@@ -2069,6 +2082,7 @@ func (w *indexWorker) extractTaskHandles(ctx context.Context, chk *chunk.Chunk, 
 			handles = make([]kv.Handle, 0, chk.NumRows())
 		}
 		skippedBefore := w.helperSkipped
+		pkRangeSkipped := 0
 		for i := range chk.NumRows() {
 			w.scannedKeys++
 			if checkLimit {
@@ -2085,6 +2099,11 @@ func (w *indexWorker) extractTaskHandles(ctx context.Context, chk *chunk.Chunk, 
 				return handles, retChk, err
 			}
 			w.extractScanned++
+			if pkRangeProber != nil && pkRangeProber.outside(h) {
+				pkRangeProber.stats.skipped.Add(1)
+				pkRangeSkipped++
+				continue
+			}
 			if helperHandles != nil {
 				if _, ok := helperHandles.Get(h); !ok {
 					w.helperSkipped++
@@ -2096,7 +2115,7 @@ func (w *indexWorker) extractTaskHandles(ctx context.Context, chk *chunk.Chunk, 
 			pendingHandlesMemUsage += pendingHandleMemUsage
 		}
 		if w.idxLookup.helper != nil {
-			w.idxLookup.helper.observeScan(chk.NumRows(), chk.NumRows()-int(w.helperSkipped-skippedBefore), helperHandles != nil)
+			w.idxLookup.helper.observeScan(chk.NumRows(), chk.NumRows()-int(w.helperSkipped-skippedBefore)-pkRangeSkipped, helperHandles != nil)
 		}
 		if w.checkIndexValue != nil {
 			if retChk == nil {
