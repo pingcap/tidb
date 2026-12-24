@@ -60,10 +60,16 @@ func NewKS3Storage(
 	backend *backuppb.S3,
 	opts *ExternalStorageOptions,
 ) (obj *KS3Storage, errRet error) {
+<<<<<<< HEAD:br/pkg/storage/ks3.go
 	// Backends may also come directly from persisted protobuf configuration.
 	// Reject a context before making requests that would silently omit it.
 	if backend.SseKmsEncryptionContext != "" {
 		return nil, errors.Annotate(berrors.ErrStorageInvalidConfig, "sse-kms-context is not supported by the KS3 driver")
+=======
+	// The KS3 SDK cannot resolve KS3 endpoints from a region alone.
+	if backend.Endpoint == "" {
+		return nil, errors.Annotate(berrors.ErrStorageInvalidConfig, "KS3 endpoint is required")
+>>>>>>> c7dce8a94f0 (executor, session: share an endpoint allowlist for IMPORT INTO and LOAD DATA (#75237)):pkg/objstore/s3store/ks3.go
 	}
 	if _, err := url.Parse(backend.Endpoint); err != nil {
 		// Discard the URL-bearing parser error before entering the SDK.
@@ -77,9 +83,7 @@ func NewKS3Storage(
 	}
 	awsConfig.Region = qs.Region
 
-	if qs.Endpoint != "" {
-		awsConfig.Endpoint = qs.Endpoint
-	}
+	awsConfig.Endpoint = qs.Endpoint
 	if opts.HTTPClient != nil {
 		awsConfig.HTTPClient = opts.HTTPClient
 	}

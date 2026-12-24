@@ -134,7 +134,22 @@ func (e *SetExecutor) setSysVariable(ctx context.Context, name string, v *expres
 		}
 	}
 
+<<<<<<< HEAD
 	if sysVar.IsNoop && !variable.EnableNoopVariables.Load() {
+=======
+	// Check read-only system variables and the cloud storage endpoint allowlist in SEM mode.
+	if semv2.IsEnabled() && (semv2.IsReadOnlyVariable(v.Name) || sysVar.Name == vardef.TiDBCloudStorageAllowedEndpoints) {
+		// Internal sessions (for example the sessions of the TTL job manager)
+		// have no privilege manager bound. They must not be blocked here, and
+		// the missing manager must not be dereferenced.
+		pm := privilege.GetPrivilegeManager(e.Ctx())
+		if pm != nil && !pm.RequestDynamicVerification(sessionVars.ActiveRoles, "RESTRICTED_VARIABLES_ADMIN", false) {
+			return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("RESTRICTED_VARIABLES_ADMIN")
+		}
+	}
+
+	if sysVar.IsNoop && !vardef.EnableNoopVariables.Load() {
+>>>>>>> c7dce8a94f0 (executor, session: share an endpoint allowlist for IMPORT INTO and LOAD DATA (#75237))
 		// The variable is a noop. For compatibility we allow it to still
 		// be changed, but we append a warning since users might be expecting
 		// something that's not going to happen.

@@ -64,6 +64,22 @@ func (s *mockGCSSuite) SetupSuite() {
 	s.Require().NoError(err)
 	s.store = realtikvtest.CreateMockStoreAndSetup(s.T())
 	s.tk = testkit.NewTestKit(s.T(), s.store)
+<<<<<<< HEAD
+=======
+	s.tk.MustExec("set global tidb_cloud_storage_allowed_endpoints = '127.0.0.1'")
+	// when intest, auto analyze is disabled by default, we enable it here.
+	bakRunAutoAnalyze := vardef.RunAutoAnalyze.Load()
+	s.tk.MustExec("set global tidb_enable_auto_analyze=true")
+	s.T().Cleanup(func() {
+		s.tk.MustExec(fmt.Sprintf("set global tidb_enable_auto_analyze=%t", bakRunAutoAnalyze))
+	})
+}
+
+func (s *mockGCSSuite) BeforeTest(_, _ string) {
+	// some test will set session variable, and might not reset it, so we recreate
+	// the testkit on each test.
+	s.tk = testkit.NewTestKit(s.T(), s.store)
+>>>>>>> c7dce8a94f0 (executor, session: share an endpoint allowlist for IMPORT INTO and LOAD DATA (#75237))
 }
 
 func (s *mockGCSSuite) TearDownSuite() {

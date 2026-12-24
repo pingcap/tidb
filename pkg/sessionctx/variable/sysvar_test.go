@@ -85,6 +85,74 @@ func TestSQLModeVar(t *testing.T) {
 	require.Equal(t, sqlMode, vars.SQLMode)
 }
 
+<<<<<<< HEAD
+=======
+func TestCloudStorageAllowedEndpoints(t *testing.T) {
+	vars := NewSessionVars(nil)
+	sv := GetSysVar(vardef.TiDBCloudStorageAllowedEndpoints)
+	require.Equal(t, vardef.ScopeGlobal, sv.Scope)
+	require.Empty(t, sv.Value)
+	_, err := sv.Validate(vars, "*.example.com", vardef.ScopeSession)
+	require.ErrorIs(t, err, errGlobalVariable)
+
+	for _, tc := range []struct{ value, want string }{
+		{"", ""},
+		{"*", "*"},
+		{" DB-TC ", "db-tc"},
+		{"db-tc, *.Svc.Cluster.Local", "db-tc,*.svc.cluster.local"},
+		{"example.com, * ,foo.example", "example.com,*,foo.example"},
+		{"Storage.Example.COM, *.Private.Example,127.0.0.1,::1", "storage.example.com,*.private.example,127.0.0.1,::1"},
+	} {
+		value, err := sv.Validate(vars, tc.value, vardef.ScopeGlobal)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, value)
+	}
+	for _, value := range []string{
+		"**", "*.com", "*.local", "*.db-tc", "*.*.example.com", "*.bad..com", "*.127.0.0.1", "*.example.com:443",
+		"-db", "db-", "db_tc", "123", "db-tc:9000",
+		"*.example.com/path", "example.com,", ",example.com", "*,bad..example",
+		"https://user:secret-value@example.com", "fe80::1%en0",
+	} {
+		_, err := sv.Validate(vars, value, vardef.ScopeGlobal)
+		require.ErrorIs(t, err, ErrWrongValueForVar, value)
+		require.NotContains(t, err.Error(), "secret-value")
+	}
+}
+
+func TestTiDBTraceEventSysVar(t *testing.T) {
+	t.Cleanup(func() {
+		if fr := traceevent.GetFlightRecorder(); fr != nil {
+			fr.Close()
+		}
+	})
+
+	vars := NewSessionVars(nil)
+	sv := GetSysVar(vardef.TiDBTraceEvent)
+
+	if kerneltype.IsClassic() {
+		err := sv.SetGlobal(context.Background(), vars, `{"enabled_categories": ["*"], "dump_trigger": {"type": "sampling", "sampling": 1}}`)
+		require.Error(t, err)
+		return
+	}
+
+	err := sv.SetGlobal(context.Background(), vars, `{"enabled_categories": ["*"], "dump_trigger": {"type": "sampling", "sampling": 1}}`)
+	require.NoError(t, err)
+	var config traceevent.FlightRecorderConfig
+	config.EnabledCategories = []string{"*"}
+	config.DumpTrigger.Type = "sampling"
+	config.DumpTrigger.Sampling = 1
+	require.Equal(t, traceevent.GetFlightRecorder().Config, &config)
+
+	config.DumpTrigger.Sampling = 10
+	config.EnabledCategories = []string{"general"}
+	require.NoError(t, sv.SetGlobal(context.Background(), vars, `{"enabled_categories": ["general"], "dump_trigger": {"type": "sampling", "sampling": 10}}`))
+	require.Equal(t, traceevent.GetFlightRecorder().Config, &config)
+
+	require.NoError(t, sv.SetGlobal(context.Background(), vars, ""))
+	require.Nil(t, traceevent.GetFlightRecorder())
+}
+
+>>>>>>> c7dce8a94f0 (executor, session: share an endpoint allowlist for IMPORT INTO and LOAD DATA (#75237))
 func TestMaxExecutionTime(t *testing.T) {
 	sv := GetSysVar(MaxExecutionTime)
 	vars := NewSessionVars(nil)

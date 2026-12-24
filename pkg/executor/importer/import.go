@@ -797,8 +797,23 @@ func (p *Plan) initOptions(ctx context.Context, seCtx sessionctx.Context, option
 			if err != nil {
 				return exeerrors.ErrInvalidOptionVal.FastGenByArgs(opt.Name)
 			}
+<<<<<<< HEAD
 			// only support s3 and gcs now.
 			if b.GetS3() == nil && b.GetGcs() == nil {
+=======
+			allowed, err := objstore.IsAllowedEndpoint(u, seCtx.GetSessionVars().GlobalVarsAccessor)
+			if err != nil {
+				return exeerrors.ErrInvalidOptionVal.FastGenByArgs(opt.Name)
+			}
+			if !allowed {
+				return exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(opt.Name, "storage endpoint is not allowed by "+vardef.TiDBCloudStorageAllowedEndpoints)
+			}
+			b, err := objstore.ParseBackendFromURL(u, nil)
+			if err != nil {
+				return exeerrors.ErrInvalidOptionVal.FastGenByArgs(opt.Name)
+			}
+			if !isSupportedCloudStorageBackend(b) {
+>>>>>>> c7dce8a94f0 (executor, session: share an endpoint allowlist for IMPORT INTO and LOAD DATA (#75237))
 				return exeerrors.ErrInvalidOptionVal.FastGenByArgs(opt.Name)
 			}
 		}
