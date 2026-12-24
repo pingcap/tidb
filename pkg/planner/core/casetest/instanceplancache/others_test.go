@@ -664,6 +664,21 @@ func TestInstancePlanCacheView(t *testing.T) {
 	tk.MustQuery(`select sql_text, stmt_type, parse_user, parse_values, executions from information_schema.tidb_plan_cache order by sql_text`).Check(
 		testkit.Rows("select a from t where a<=? Select root 1 3",
 			"select a from t where a=? and b=? Select root (1, 2) 3"))
+
+	// A user without the PROCESS privilege sees only their own plans.
+	tk.MustExec(`create user u1`)
+	tk.MustExec(`grant select on test.t to u1`)
+	userTK := testkit.NewTestKit(t, store)
+	require.NoError(t, userTK.Session().Auth(&auth.UserIdentity{Username: "u1", Hostname: "%"}, nil, nil, nil))
+	userTK.MustExec(`use test`)
+	userTK.MustExec(`prepare st from "select b from t where a=?"`)
+	userTK.MustExec(`set @a=1`)
+	userTK.MustExec(`execute st using @a`)
+	userTK.MustQuery(`select sql_text, parse_user from information_schema.tidb_plan_cache`).Check(
+		testkit.Rows("select b from t where a=? u1"))
+	tk.MustQuery(`select count(*) from information_schema.tidb_plan_cache`).Check(testkit.Rows("3"))
+	tk.MustExec(`grant process on *.* to u1`)
+	userTK.MustQuery(`select count(*) from information_schema.tidb_plan_cache`).Check(testkit.Rows("3"))
 }
 
 func TestInstancePlanCacheIssue58395(t *testing.T) {

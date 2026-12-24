@@ -4286,8 +4286,15 @@ func (e *memtableRetriever) setDataFromClusterIndexUsage(ctx context.Context, sc
 func (e *memtableRetriever) setDataFromPlanCache(_ context.Context, sctx sessionctx.Context, cluster bool) (err error) {
 	values := domain.GetDomain(sctx).GetInstancePlanCache().All()
 	rows := make([][]types.Datum, 0, len(values))
+	loginUser := sctx.GetSessionVars().User
+	hasProcessPriv := hasPriv(sctx, mysql.ProcessPriv)
 	for _, v := range values {
 		pcv := v.(*plannercore.PlanCacheValue)
+		// If you have the PROCESS privilege, you can see all plans.
+		// Otherwise, you can see only the plans that you parsed.
+		if !hasProcessPriv && loginUser != nil && pcv.ParseUser != loginUser.AuthUsername {
+			continue
+		}
 
 		row := make([]types.Datum, 0, 16)
 		row = append(row, types.NewStringDatum(pcv.SQLDigest))
