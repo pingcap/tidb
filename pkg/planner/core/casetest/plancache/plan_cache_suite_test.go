@@ -362,6 +362,7 @@ func TestPreparedPlanCachePlanSelectionRegressions(t *testing.T) {
 	runPreparedPlanCacheLeftJoinRangeScan(t, tk)
 	runPreparedPlanCacheInlJoinRangeScan(t, tk)
 	runPreparedPlanCachePointGetSafety(t, tk)
+	runPreparedPlanCacheRoundAndTruncateScale(t, tk)
 
 	t.Run("OnDuplicateUpdateExpressionReuseKey", testPlanCacheKeyIncludesOnDuplicateUpdateExpressionReuse)
 }
@@ -1209,6 +1210,48 @@ func TestPlanCacheSubquerySPMEffective(t *testing.T) {
 		tk.MustExec("execute stmt using " + strings.Join(using, ", "))
 		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("0"))
 	}
+}
+
+func runPreparedPlanCacheRoundAndTruncateScale(t *testing.T, tk *testkit.TestKit) {
+	t.Helper()
+
+	// https://github.com/pingcap/tidb/issues/75357
+	tk.MustExec("drop table if exists t_round")
+	tk.MustExec("create table t_round (i int, d decimal(20, 6), f double)")
+	tk.MustExec("insert into t_round values (1, 3.636363, 3.636363)")
+
+	execute := func(value string, fromCache string, expected ...string) {
+		tk.MustExec("set @p = " + value)
+		tk.MustQuery("execute st using @p").Check(testkit.Rows(expected...))
+		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows(fromCache))
+	}
+
+	// The result scale of a decimal depends on the parameter, so the plan can't be reused.
+	for _, tc := range []struct{ expr, scale0, scale4, scale2 string }{
+		{"round(3.63, ?)", "4", "3.6300", "3.63"},
+		{"truncate(3.63, ?)", "3", "3.6300", "3.63"},
+		{"round(d, ?)", "4", "3.6364", "3.64"},
+		{"truncate(d, ?)", "3", "3.6363", "3.63"},
+		{"round(d, ? + 0)", "4", "3.6364", "3.64"},
+	} {
+		tk.MustExec("prepare st from 'select " + tc.expr + " from t_round'")
+		execute("-1", "0", "0")
+		execute("0", "0", tc.scale0)
+		execute("4", "0", tc.scale4)
+		execute("null", "0", "<nil>")
+		execute("2", "0", tc.scale2)
+	}
+	tk.MustExec("prepare st from 'select i from t_round where round(d, ?) = 3.6364'")
+	execute("0", "0")
+	execute("4", "0", "1")
+
+	// The result scale doesn't depend on the parameter, so the plan can still be reused.
+	tk.MustExec("prepare st from 'select round(f, ?) from t_round'")
+	execute("0", "0", "4")
+	execute("4", "1", "3.6364")
+	tk.MustExec("prepare st from 'select round(d, 2), truncate(d, i) from t_round where i = ?'")
+	execute("1", "0", "3.64 3.6")
+	execute("1", "1", "3.64 3.6")
 }
 
 func runPreparedPlanCachePointGetSafety(t *testing.T, tk *testkit.TestKit) {
