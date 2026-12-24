@@ -78,7 +78,7 @@ impl<S: tikv_client::PdClient> TikvStorage<S> {
     /// for this opener's transactions.
     #[must_use]
     pub fn keyspace_id(&self) -> u32 {
-        tidb_keyspace::KeyspaceCodec::keyspace_id(&self.store)
+        tidb_keyspace::KeyspaceCodec::keyspace_id(self.store.as_ref())
     }
 }
 

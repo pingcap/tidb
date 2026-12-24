@@ -298,7 +298,7 @@ impl<S: PdClient> TikvTxn<S> {
             check_existence: false,
             start_ts,
             _start_ts_guard: tidb_kv::inner_txn::ACTIVE_START_TS
-                .of(tidb_keyspace::KeyspaceCodec::keyspace_id(store))
+                .of(tidb_keyspace::KeyspaceCodec::keyspace_id(store.as_ref()))
                 .hold(start_ts),
             authority_id,
             snapshot_read_options: None,
