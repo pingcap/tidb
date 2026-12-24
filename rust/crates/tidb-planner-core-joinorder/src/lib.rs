@@ -32,7 +32,7 @@ use tidb_expr::expr_util::predicates::is_mutable_effects_expr;
 use tidb_expr::expression::Expression;
 use tidb_expr::scalar_function::ScalarFunction;
 use tidb_expr::schema::{merge_schema, Schema};
-use tidb_expr::simple_expr::extract_columns;
+use tidb_expr::simple_expr::{column_refs, extract_columns};
 
 use tidb_planner_core_operator_logicalop::join::LogicalJoin;
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
@@ -727,7 +727,7 @@ impl ConflictDetector {
     fn calculate_syntactic_eligibility_set(&self, conditions: &[Expression]) -> FastIntSet {
         let mut result = FastIntSet::default();
         for condition in conditions {
-            let columns = extract_columns(condition);
+            let columns = column_refs(condition);
             for node in &self.group_vertexes {
                 let Some(plan) = node.plan.as_ref() else {
                     continue;
@@ -2212,7 +2212,7 @@ pub fn outer_join_side_filters_touch_multiple_leaves(
         .iter()
         .chain(&side_conditions)
         .chain(&equal_conditions)
-        .flat_map(extract_columns)
+        .flat_map(column_refs)
         .map(|column| column.unique_id)
         .collect();
     let mut affected_leaves = 0;
@@ -2484,7 +2484,7 @@ fn add_equality_columns_from_local_conditions(
     conditions: &[Expression],
 ) {
     for condition in conditions {
-        let columns = extract_columns(condition);
+        let columns = column_refs(condition);
         if columns.is_empty() || columns.iter().any(|column| !schema.contains(column)) {
             continue;
         }
@@ -2530,7 +2530,7 @@ fn extract_equality_columns(expression: &Expression, result: &mut BTreeSet<i64>)
 }
 
 fn is_deterministic_const_expression(expression: &Expression) -> bool {
-    extract_columns(expression).is_empty() && !is_mutable_effects_expr(expression)
+    !tidb_expr::simple_expr::has_any_column(expression) && !is_mutable_effects_expr(expression)
 }
 
 #[cfg(test)]

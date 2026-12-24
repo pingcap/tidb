@@ -296,7 +296,7 @@ pub fn selectivity(
                 info.columns
                     .iter_deref()
                     .map(|column| column.read().length)
-                    .collect::<Vec<_>>(),
+                    .collect::<smallvec::SmallVec<[i64; 8]>>(),
             )
         });
         if let Some((_, column_lengths)) = info.as_ref().filter(|(mv_index, _)| *mv_index) {
@@ -339,8 +339,8 @@ pub fn selectivity(
         {
             continue;
         }
-        let declared = info.map_or(index_columns.len(), Vec::len);
-        let mut lengths: Vec<i64> = Vec::with_capacity(index_columns.len());
+        let declared = info.map_or(index_columns.len(), |lengths| lengths.len());
+        let mut lengths = smallvec::SmallVec::<[i64; 8]>::new();
         for position in 0..index_columns.len().min(declared) {
             let mut length = info
                 .and_then(|lengths| lengths.get(position).copied())
@@ -416,7 +416,7 @@ pub fn selectivity(
                 StatsNodeType::Index,
                 index_id,
                 mask,
-                info.map_or(coll.index_columns(index_id).len(), Vec::len),
+                info.map_or(coll.index_columns(index_id).len(), |lengths| lengths.len()),
             )
         });
     }
@@ -436,9 +436,10 @@ pub fn selectivity(
     // `FTSMysqlMatchAgainst` is opaque to the stats engine, so Go estimates
     // it as the ILIKE expression it stands for; a failed substitution keeps
     // the builtin itself.
-    let fts_substitutes: Vec<Option<Expression>> = remained
+    let fts_substitutes: Vec<(usize, Expression)> = remained
         .iter()
-        .map(|expr| match expr {
+        .enumerate()
+        .filter_map(|(offset, expr)| match expr {
             Expression::ScalarFunction(function)
                 if function.func_name.lowercase() == "match_against" =>
             {
@@ -447,6 +448,7 @@ pub fn selectivity(
                     function,
                 )
                 .ok()
+                .map(|substitute| (offset, substitute))
             }
             _ => None,
         })
@@ -476,7 +478,7 @@ pub fn selectivity(
                         continue;
                     }
                     "match_against" => {
-                        match &fts_substitutes[offset] {
+                        match fts_substitutes.iter().find(|(at, _)| *at == offset).map(|(_, substitute)| substitute) {
                             // `AGAINST(NULL)` and an empty search are constant
                             // false to the stats engine.
                             Some(Expression::Constant(constant)) => {
@@ -785,28 +787,19 @@ fn index_column_length(length: i64, column: &Column) -> i64 {
 /// matching the path's `IdxCols` in order, by UniqueID or by virtual
 /// expression, stopping at the first index column none matches.
 fn find_prefix_of_index_by_col(columns: &[&Column], index_columns: &[(Column, i64)]) -> Vec<Column> {
-    let mut prefix = Vec::with_capacity(index_columns.len());
-    for (index_column, _) in index_columns {
-        match columns
-            .iter()
-            .find(|column| column.equal_by_expr_and_id_column(index_column))
-        {
-            Some(column) => prefix.push((*column).clone()),
-            None => break,
-        }
-    }
-    prefix
+    index_columns
+        .iter()
+        .map_while(|(index_column, _)| columns.iter().find(|column| column.equal_by_expr_and_id_column(index_column)))
+        .map(|column| (*column).clone())
+        .collect()
 }
 
 fn find_prefix_of_index(columns: &[&Column], index_column_ids: &[i64]) -> Vec<Column> {
-    let mut prefix = Vec::with_capacity(index_column_ids.len());
-    for id in index_column_ids {
-        match columns.iter().find(|column| column.unique_id == *id) {
-            Some(column) => prefix.push((*column).clone()),
-            None => break,
-        }
-    }
-    prefix
+    index_column_ids
+        .iter()
+        .map_while(|id| columns.iter().find(|column| column.unique_id == *id))
+        .map(|column| (*column).clone())
+        .collect()
 }
 
 /// Go `GetRowCountByIndexRanges(sctx, coll, idxID, ranges, idxCols)`.
@@ -999,8 +992,8 @@ pub fn get_selectivity_by_filter(
     {
         return Ok(None);
     }
-    let columns = tidb_expr::simple_expr::extract_columns(filter);
-    let [column] = columns.as_slice() else {
+    let columns = tidb_expr::simple_expr::column_refs(filter);
+    let &[column] = columns.as_slice() else {
         return Ok(None);
     };
     let Some(field_type) = column.ret_type.as_deref() else {

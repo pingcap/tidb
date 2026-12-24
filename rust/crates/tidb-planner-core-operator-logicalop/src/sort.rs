@@ -43,7 +43,7 @@ use tidb_expression_aggregation::ByItems;
 use tidb_expr::column::Column;
 use tidb_expr::expr_util::predicates::is_runtime_const_expr;
 use tidb_expr::expression::CorrelatedColumn;
-use tidb_expr::simple_expr::{extract_columns, extract_cor_columns};
+use tidb_expr::simple_expr::{column_refs, extract_cor_columns};
 
 use crate::BaseLogicalPlan;
 use tidb_planner_core_base::PossiblePropertiesInfo;
@@ -103,7 +103,7 @@ impl LogicalSort {
     pub fn get_used_cols(&self) -> Vec<Column> {
         let mut used = Vec::new();
         for item in &self.by_items {
-            used.extend(extract_columns(&item.expr));
+            used.extend(column_refs(&item.expr).into_iter().cloned());
         }
         used
     }
@@ -227,7 +227,7 @@ pub fn prune_by_items(old: &[ByItems]) -> (Vec<ByItems>, Vec<Column>) {
         if hash_match {
             continue;
         }
-        let cols = extract_columns(&item.expr);
+        let cols = column_refs(&item.expr);
         if cols.is_empty() {
             if !is_runtime_const_expr(&item.expr) {
                 by_items.push(item.clone());
@@ -237,7 +237,7 @@ pub fn prune_by_items(old: &[ByItems]) -> (Vec<ByItems>, Vec<Column>) {
             .static_type()
             .is_none_or(|ty| ty.code() != FieldTypeCode::Null)
         {
-            parent_used_cols.extend(cols);
+            parent_used_cols.extend(cols.into_iter().cloned());
             by_items.push(item.clone());
         }
     }

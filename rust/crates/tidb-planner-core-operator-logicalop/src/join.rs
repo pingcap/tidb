@@ -49,7 +49,7 @@ use tidb_expr::expr_util::push_not::push_down_not;
 use tidb_expr::expr_util::substitute::{build_not_null_expr, SubstituteOptions};
 use tidb_expr::expression::{is_null_rejected, CorrelatedColumn, Expression};
 use tidb_expr::schema::Schema;
-use tidb_expr::simple_expr::{extract_columns, extract_cor_columns};
+use tidb_expr::simple_expr::{column_refs, extract_columns, extract_cor_columns};
 
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_cascades_base::{new_hash_equaler, Hasher};
@@ -1036,7 +1036,7 @@ impl LogicalJoin {
             return false;
         }
         let same_leaf = || {
-            let columns = extract_columns(condition);
+            let columns = column_refs(condition);
             columns.len() == 1
                 || all_join_leaf
                     .iter()

@@ -102,7 +102,7 @@ pub fn get_usable_sets_by_greedy(nodes: &mut [StatsNode]) -> Vec<&StatsNode> {
             .then_with(|| left.id.cmp(&right.id))
     });
 
-    let mut marked = vec![false; nodes.len()];
+    let mut marked = smallvec::SmallVec::<[bool; 16]>::from_elem(false, nodes.len());
     let mut remaining_mask = i64::MAX;
     let mut selected_indices = Vec::new();
 

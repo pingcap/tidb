@@ -26,7 +26,7 @@ use tidb_expr::expr_util::substitute::{column_substitute_impl, SubstituteOptions
 use tidb_expr::expression::{CorrelatedColumn, Expression};
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{
-    extract_columns, extract_columns_from_expressions, extract_cor_columns,
+    column_refs, extract_columns_from_expressions, extract_cor_columns,
 };
 
 use tidb_planner_cascades_base::{new_hash_equaler, Hasher};
@@ -224,7 +224,7 @@ impl LogicalProjection {
     pub fn get_used_cols(&self) -> Vec<Column> {
         let mut used = Vec::new();
         for expr in &self.exprs {
-            used.extend(extract_columns(expr));
+            used.extend(column_refs(expr).into_iter().cloned());
         }
         used
     }
@@ -445,7 +445,7 @@ impl LogicalProjection {
             // Go indexes `selfSchema.Columns[i]` directly
             // (`logical_projection.go:296`).
             let output = &self_schema.columns[i];
-            let read = extract_columns(expr);
+            let read = column_refs(expr);
             let input_ids = read
                 .iter()
                 .map(|column| column.unique_id)

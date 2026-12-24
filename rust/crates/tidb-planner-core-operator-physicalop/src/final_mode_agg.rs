@@ -645,7 +645,7 @@ fn scale_three_stage_multi_distinct_stats(
         .collect();
     let mut normal_group_ids = Vec::new();
     for item in &partial.group_by_items {
-        for column in tidb_expr::expr_util::extract_columns(item) {
+        for column in tidb_expr::simple_expr::column_refs(item) {
             if column.unique_id != grouping_id_col.unique_id
                 && !grouping_ids.contains(&column.unique_id)
             {

@@ -759,7 +759,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         self.cur_clause = ClauseCode::GroupBy;
         let mut resolved = Vec::with_capacity(group_by.len());
         for item in group_by {
-            let mut expr = Self::clause_scratch(&item.expr);
+            let mut expr = item.expr.clone();
             // Go ValueExpr stores booleans as int64, and parser ByItem
             // converts that value to a position before group resolution.
             if let Expr::Bool(value) = expr {
@@ -896,7 +896,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     ) -> Result<(LogicalPlan, Vec<Expression>), PlanError> {
         let mut rewritten = Vec::with_capacity(items.len());
         for item in items {
-            let mut item = item.clone();
+            let mut item = Self::clause_scratch(item);
             let (lowered_plan, lowered) = self.lower_scalar_subqueries(plan, &mut item)?;
             plan = lowered_plan;
             let expression = if lowered {

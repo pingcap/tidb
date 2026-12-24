@@ -3007,8 +3007,8 @@ fn build_index_join_path_result(
         // it appends it to `IdxCols`.
         Some(index) => {
             let mut full = ds.index_info_2_full_cols(index);
-            let prefix = full.iter().cloned().map_while(std::convert::identity).collect::<Vec<_>>();
-            full.extend(ds.handle_cols_to_append(index, &prefix).into_iter().map(Some));
+            let suffix = ds.handle_cols_to_append(index, &full);
+            full.extend(suffix.into_iter().map(Some));
             full
         }
         None => idx_cols
@@ -7604,14 +7604,14 @@ mod tests {
             }].into(),
             ..tidb_model::IndexInfo::default()
         });
-        let prefix = vec![(declared, -1)];
+        let prefix = vec![Some((declared, -1))];
         let appended = source.handle_cols_to_append(&index, &prefix);
         assert_eq!(
             appended.iter().map(|(column, length)| (column.unique_id, *length)).collect::<Vec<_>>(),
             vec![(2, 3)]
         );
         // The index already holds the handle column: nothing is appended.
-        let overlapping = vec![(source.common_handle_cols[0].clone(), -1)];
+        let overlapping = vec![Some((source.common_handle_cols[0].clone(), -1))];
         assert!(source.handle_cols_to_append(&index, &overlapping).is_empty());
     }
 

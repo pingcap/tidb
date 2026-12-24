@@ -508,6 +508,10 @@ pub fn check_non_uniq_table_alias_in_join(join: &Join, oracle_mode: bool) -> Res
     if oracle_mode {
         return Ok(());
     }
+    // One table cannot repeat another's name.
+    if join.right.is_none() && !matches!(join.left, JoinNode::Join(_)) {
+        return Ok(());
+    }
     let mut aliases = BTreeMap::new();
     check_join_aliases(&join.left, &mut aliases)?;
     match &join.right {

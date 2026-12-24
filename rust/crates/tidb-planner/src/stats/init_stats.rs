@@ -141,11 +141,7 @@ pub fn init_stats(
             continue;
         };
         if has_possible_path && columns.len() == index.read().columns.len() {
-            let declared = source
-                .index_info_2_full_cols(index)
-                .into_iter()
-                .map_while(|column| column)
-                .collect::<Vec<_>>();
+            let declared = source.index_info_2_full_cols(index);
             columns.extend(
                 source
                     .handle_cols_to_append(index, &declared)

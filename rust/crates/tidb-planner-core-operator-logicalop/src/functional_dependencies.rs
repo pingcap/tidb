@@ -16,7 +16,7 @@
 
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
-use tidb_expr::simple_expr::{extract_columns, extract_cor_columns};
+use tidb_expr::simple_expr::{column_refs, extract_cor_columns};
 use tidb_funcdep::FdSet;
 use tidb_intset::FastIntSet;
 
@@ -137,7 +137,7 @@ fn base_dependencies(plan: &LogicalPlan, context: &mut FdExtractionContext) -> F
 fn add_not_null_facts(fds: &mut FdSet, conditions: &[Expression]) {
     let mut not_null = FastIntSet::default();
     for condition in conditions {
-        for column in extract_columns(condition) {
+        for column in column_refs(condition) {
             if tidb_planner_util::null_misc::is_null_rejected(condition, column.unique_id) {
                 not_null.insert(column.unique_id);
             }
@@ -196,14 +196,14 @@ fn expression_columns(expressions: &[Expression]) -> FastIntSet {
     FastIntSet::new(
         expressions
             .iter()
-            .flat_map(extract_columns)
+            .flat_map(column_refs)
             .map(|column| column.unique_id),
     )
 }
 
 fn expression_determinants(expression: &Expression) -> FastIntSet {
     FastIntSet::new(
-        extract_columns(expression)
+        column_refs(expression)
             .into_iter()
             .map(|column| column.unique_id)
             .chain(
@@ -289,7 +289,7 @@ impl LogicalPlan {
                     if let Some(generated) = column.virtual_expr.as_deref() {
                         fds.add_strict_functional_dependency(
                             FastIntSet::new(
-                                extract_columns(generated).iter().map(|base| base.unique_id),
+                                column_refs(generated).iter().map(|base| base.unique_id),
                             ),
                             FastIntSet::new([column.unique_id]),
                         );

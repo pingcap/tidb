@@ -137,7 +137,7 @@ use tidb_expr::expr_util::substitute::SubstituteOptions;
 use tidb_expr::expression::Expression;
 use tidb_expr::find_field_name;
 use tidb_expr::schema::{merge_schema, Schema};
-use tidb_expr::simple_expr::{compose_cnf_condition, compose_dnf_condition, extract_columns};
+use tidb_expr::simple_expr::{column_refs, compose_cnf_condition, compose_dnf_condition};
 use tidb_exprctx::Columns;
 
 use tidb_planner_core_base::LogicalJoinType;
@@ -2272,7 +2272,7 @@ fn mark_in_operand_expr(expr: Expression) -> Expression {
 /// produced by `schema`.
 #[must_use]
 pub fn expr_from_schema(expr: &Expression, schema: &Schema) -> bool {
-    extract_columns(expr).iter().all(|col| schema.contains(col))
+    column_refs(expr).iter().all(|col| schema.contains(col))
 }
 
 /// Go `expression.NewOne()`.

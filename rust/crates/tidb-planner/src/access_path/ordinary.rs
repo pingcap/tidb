@@ -60,7 +60,7 @@ pub(crate) fn fill_index_path(
         .iter()
         .map_while(Clone::clone)
         .collect::<Vec<_>>();
-    let suffix = source.handle_cols_to_append(index, &columns);
+    let suffix = source.handle_cols_to_append(index, &full_columns);
     full_columns.extend(suffix.iter().cloned().map(Some));
     columns.extend(suffix);
     let detached = if conditions.is_empty() || columns.is_empty() {

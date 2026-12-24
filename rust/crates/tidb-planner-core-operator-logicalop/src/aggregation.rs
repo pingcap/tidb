@@ -31,7 +31,7 @@ use tidb_expr::expr_util::substitute::{evaluate_expr_with_null, SubstituteOption
 use tidb_expr::expr_util::RealFunctionBuilder;
 use tidb_expr::expression::{ConstLevel, CorrelatedColumn, Expression};
 use tidb_expr::schema::Schema;
-use tidb_expr::simple_expr::{extract_columns, extract_cor_columns};
+use tidb_expr::simple_expr::{column_refs, extract_cor_columns};
 use tidb_exprctx::NoColumns;
 
 use tidb_planner_cascades_base::{new_hash_equaler, Hasher};
@@ -190,14 +190,14 @@ impl LogicalAggregation {
     pub fn get_used_cols(&self) -> Vec<Column> {
         let mut used = Vec::new();
         for item in &self.group_by_items {
-            used.extend(extract_columns(item));
+            used.extend(column_refs(item).into_iter().cloned());
         }
         for desc in &self.agg_funcs {
             for arg in desc.args() {
-                used.extend(extract_columns(arg));
+                used.extend(column_refs(arg).into_iter().cloned());
             }
             for order in &desc.order_by_items {
-                used.extend(extract_columns(&order.expr));
+                used.extend(column_refs(&order.expr).into_iter().cloned());
             }
         }
         used
@@ -245,7 +245,7 @@ impl LogicalAggregation {
             // Go indexes `la.AggFuncs[idx]` and `Args[0]` unguarded
             // (`logical_aggregation.go:724-725`).
             let func = &self.agg_funcs[idx];
-            if func.name() == AGG_FUNC_FIRST_ROW && extract_columns(&func.args()[0]).len() == 1 {
+            if func.name() == AGG_FUNC_FIRST_ROW && column_refs(&func.args()[0]).len() == 1 {
                 cols.push(column.clone());
             }
         }
@@ -414,7 +414,7 @@ impl LogicalAggregation {
         let mut self_used_cols: Vec<Column> = Vec::new();
         for func in &mut self.agg_funcs {
             for arg in func.args() {
-                self_used_cols.extend(extract_columns(arg));
+                self_used_cols.extend(column_refs(arg).into_iter().cloned());
             }
             let (items, columns) = super::sort::prune_by_items(&func.order_by_items);
             func.order_by_items = items;
@@ -450,15 +450,15 @@ impl LogicalAggregation {
 
         if !self.group_by_items.is_empty() {
             for i in (0..self.group_by_items.len()).rev() {
-                let cols = extract_columns(&self.group_by_items[i]);
-                if cols.is_empty()
+                let cols = column_refs(&self.group_by_items[i]);
+                let unused = cols.is_empty()
                     && !tidb_expr::expr_util::predicates::expr_has_set_var_or_sleep(
                         &self.group_by_items[i],
-                    )
-                {
+                    );
+                // Nothing to add for an item without columns.
+                self_used_cols.extend(cols.into_iter().cloned());
+                if unused {
                     self.group_by_items.remove(i);
-                } else {
-                    self_used_cols.extend(cols);
                 }
             }
             if self.group_by_items.is_empty() {
@@ -544,7 +544,7 @@ impl LogicalAggregation {
     pub fn extract_col_groups(&self) -> Vec<Vec<Column>> {
         let mut gby_cols = Vec::new();
         for item in &self.group_by_items {
-            gby_cols.extend(extract_columns(item));
+            gby_cols.extend(column_refs(item).into_iter().cloned());
         }
         if gby_cols.len() > 1 {
             gby_cols.sort_by_key(|column| column.unique_id);
@@ -631,7 +631,7 @@ impl LogicalAggregation {
         let child = &child_stats[0];
         let mut gby_cols = Vec::new();
         for item in &self.group_by_items {
-            gby_cols.extend(extract_columns(item));
+            gby_cols.extend(column_refs(item).into_iter().cloned());
         }
         let group_ids = gby_cols
             .iter()
@@ -790,7 +790,7 @@ impl AggPredicatePusher<'_> {
         cond: &Expression,
         group_by_columns: &Schema,
     ) -> (Vec<Expression>, Vec<Expression>) {
-        if extract_columns(cond)
+        if column_refs(cond)
             .iter()
             .all(|column| group_by_columns.contains(column))
         {
@@ -806,14 +806,14 @@ impl AggPredicatePusher<'_> {
         cond: &Expression,
         agg_first_row_columns: &Schema,
     ) -> (Vec<Expression>, Vec<Expression>) {
-        let extracted = extract_columns(cond);
+        let extracted = column_refs(cond);
         if extracted.len() != 1 || agg_first_row_columns.columns.is_empty() {
             return (Vec::new(), vec![cond.clone()]);
         }
         // `aggFirstRowColumns` are the output columns of the first row
         // function; the predicate's column must be one of them.
         if agg_first_row_columns
-            .retrieve_column(&extracted[0])
+            .retrieve_column(extracted[0])
             .is_some()
         {
             (vec![self.substituted(cond)], Vec::new())

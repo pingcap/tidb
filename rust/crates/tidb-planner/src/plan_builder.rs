@@ -209,6 +209,7 @@ pub mod window;
 #[cfg(test)]
 mod window_tests;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use tidb_ast::{Expr, JoinNode, Limit, SelectField, SelectStmt, TableRef};
@@ -220,7 +221,7 @@ use tidb_expression_aggregation::ByItems;
 use tidb_expr::column::Column;
 use tidb_expr::constant::Constant;
 
-use tidb_expr::expr_util::normal_form::into_cnf_items;
+use tidb_expr::expr_util::normal_form::into_cnf_items_in;
 use tidb_expr::expression::Expression;
 use crate::expression_rewriter::leave::rewrite_expr_resolved;
 use tidb_expr::column_resolver::ColumnResolver;
@@ -2479,12 +2480,12 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         rewriter
     }
 
-    /// Rule 5 of the marker spec: clause rewriting runs over a clone the
-    /// builder owns, so the caller's AST is never mutated and the build is
-    /// repeatable.
+    /// Rule 5 of the marker spec: clause rewriting never mutates the caller's
+    /// AST, so the build is repeatable. The scratch is that AST until a
+    /// lowering writes to it, which copies it first.
     #[must_use]
-    pub fn clause_scratch(expr: &Expr) -> Expr {
-        expr.clone()
+    pub fn clause_scratch(expr: &Expr) -> Cow<'_, Expr> {
+        Cow::Borrowed(expr)
     }
 
     /// Go `b.rewrite(ctx, expr, p, mapper, asScalar)` for scalar expressions.
@@ -2903,8 +2904,12 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
     fn lower_scalar_subqueries(
         &mut self,
         plan: LogicalPlan,
-        expr: &mut Expr,
+        expr: &mut Cow<'_, Expr>,
     ) -> Result<(LogicalPlan, bool), PlanError> {
+        // An expression without a subquery has nothing to lower.
+        if !window::has_subquery(expr) {
+            return Ok((plan, false));
+        }
         struct Lowerer<'builder, 'plan, S: TableSource, C: Columns> {
             builder: &'builder mut PlanBuilder<'plan, S, C>,
             plan: Option<LogicalPlan>,
@@ -3017,7 +3022,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                 // (`(select c1 from t2 limit 1) = any (select c1 from t1)`).
                 let rewritten_left = match &form {
                     Form::Compare { left, .. } | Form::In { left, .. } => {
-                        let mut left = (**left).clone();
+                        let mut left = Cow::Borrowed(&**left);
                         match self.builder.lower_scalar_subqueries(outer, &mut left) {
                             Ok((lowered, _)) => outer = lowered,
                             Err(error) => {
@@ -3260,7 +3265,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         };
         let value_ctx = lowerer.builder.mask_scalar_subquery_value;
         use tidb_ast::Visitable as _;
-        expr.accept(&mut lowerer);
+        expr.to_mut().accept(&mut lowerer);
         // A failed lowering stops entering expressions it still leaves.
         lowerer.builder.mask_scalar_subquery_value = value_ctx;
         if let Some(error) = lowerer.error {
@@ -3298,7 +3303,11 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         dual.base.base.set_output_names(names);
         let saved_clause = self.cur_clause;
         self.cur_clause = ClauseCode::FieldList;
-        let lowered = self.lower_scalar_subqueries(LogicalPlan::TableDual(Box::new(dual)), expr);
+        let mut scratch = Self::clause_scratch(expr);
+        let lowered = self.lower_scalar_subqueries(LogicalPlan::TableDual(Box::new(dual)), &mut scratch);
+        if let Cow::Owned(rewritten) = scratch {
+            *expr = rewritten;
+        }
         self.cur_clause = saved_clause;
         let (plan, _) = lowered?;
         Ok(matches!(plan, LogicalPlan::TableDual(_)))
@@ -3312,7 +3321,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         let dual = LogicalTableDual::new(self.base(LogicalTableDual::TYPE), 0);
         let saved_clause = self.cur_clause;
         self.cur_clause = ClauseCode::Expression;
-        let mut expr = expr.clone();
+        let mut expr = Self::clause_scratch(expr);
         let rewritten = self
             .lower_scalar_subqueries(LogicalPlan::TableDual(Box::new(dual)), &mut expr)
             .and_then(|(plan, _)| self.rewrite_scalar_with_plan(&expr, &plan, &BTreeMap::new()));
@@ -3439,7 +3448,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         left: &Expr,
         markers: &BTreeMap<MarkerKind, Vec<Column>>,
     ) -> Result<(LogicalPlan, Expression), PlanError> {
-        let mut left = left.clone();
+        let mut left = Self::clause_scratch(left);
         let (outer, lowered) = self.lower_scalar_subqueries(outer, &mut left)?;
         let (schema, names) = snapshot_schema_and_names(&outer);
         let rewritten = if lowered {
@@ -4732,8 +4741,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // `a IN (SELECT ...) AND b = 1` through the scalar rewriter, which
         // deliberately refuses `Expr::InSubquery`.
         let conjuncts = {
-            let mut out = Vec::new();
-            let mut stack = vec![where_clause];
+            let mut out = smallvec::SmallVec::<[&Expr; 8]>::new();
+            let mut stack = smallvec::SmallVec::<[&Expr; 8]>::new();
+            stack.push(where_clause);
             while let Some(expr) = stack.pop() {
                 match expr {
                     Expr::Paren(inner) => stack.push(inner),
@@ -4783,7 +4793,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 markers
             };
             let built = self.rewrite_scalar_with_plan(&scratch, &plan, markers)?;
-            conditions.extend(into_cnf_items(built));
+            into_cnf_items_in(built, &mut conditions);
         }
         // Go folds the constants only after EVERY conjunct is rewritten, so
         // `WHERE 0 AND c = 10` still reports the unknown column.
@@ -5399,7 +5409,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 // auxiliary field) reads the plan's columns through the map;
                 // the others rewrite against `markers` as they are.
                 let mut has_column_marker = false;
-                aggregation::visit_exprs(&mut scratch, &mut |node| {
+                aggregation::walk_exprs(&scratch, &mut |node| {
                     has_column_marker |= PlanMarker::index_of_kind(node, MarkerKind::Column).is_some();
                     has_column_marker
                 });
@@ -6489,7 +6499,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // `:4405` resolveHavingAndOrderBy: HAVING first (it may append
         // auxiliary aggregate fields the ORDER BY half then sees), then
         // `:4414` resolveCorrelatedAggregates.
-        let mut having = select.having.as_ref().map(Self::clause_scratch);
+        let mut having = select.having.clone();
         let having_aggs = match having.as_mut() {
             Some(having) => {
                 self.resolve_having_and_order_by(having, &mut fields, &source_names, &gby_exprs)?

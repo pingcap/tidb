@@ -386,13 +386,7 @@ impl DataSource {
         index: &tidb_model::GoShared<tidb_model::IndexInfo>,
     ) -> Vec<Option<(Column, i64)>> {
         let schema_columns = self.base.base.schema().map_or(&[][..], |schema| &schema.columns[..]);
-        let (full_cols, full_lens) =
-            tidb_planner_util::column::index_info_2_full_cols(&self.columns, schema_columns, &index.read());
-        full_cols
-            .into_iter()
-            .zip(full_lens)
-            .map(|(column, length)| column.map(|column| (column, length)))
-            .collect()
+        tidb_planner_util::column::index_info_2_full_cols(&self.columns, schema_columns, &index.read())
     }
 
     /// The first path over index `id` -- a secondary index's own path, or a
@@ -924,9 +918,9 @@ impl DataSource {
     pub fn handle_cols_to_append(
         &self,
         index: &tidb_model::GoShared<tidb_model::IndexInfo>,
-        declared: &[(Column, i64)],
+        declared: &[Option<(Column, i64)>],
     ) -> Vec<(Column, i64)> {
-        if index.read().unique || index.read().primary || declared.len() != index.read().columns.len() {
+        if index.read().unique || index.read().primary || declared.iter().any(Option::is_none) {
             return Vec::new();
         }
         if self.is_common_handle() {
@@ -953,7 +947,7 @@ impl DataSource {
             // twice in the physical key; appending only the missing ones
             // would misalign the ranges, so nothing is appended.
             if self.common_handle_cols.iter().any(|handle| {
-                declared.iter().any(|(column, _)| column.unique_id == handle.unique_id)
+                declared.iter().flatten().any(|(column, _)| column.unique_id == handle.unique_id)
             }) {
                 return Vec::new();
             }
@@ -973,7 +967,7 @@ impl DataSource {
             return Vec::new();
         };
         if handle.ret_type.as_deref().is_some_and(|ty| ty.is_unsigned())
-            || declared.iter().any(|(column, _)| {
+            || declared.iter().flatten().any(|(column, _)| {
                 column.id == EXTRA_HANDLE_ID || column.unique_id == handle.unique_id
             })
         {
@@ -989,12 +983,9 @@ impl DataSource {
         &self,
         index: &tidb_model::GoShared<tidb_model::IndexInfo>,
     ) -> Vec<(Column, i64)> {
-        let mut columns = self
-            .index_info_2_full_cols(index)
-            .into_iter()
-            .map_while(std::convert::identity)
-            .collect::<Vec<_>>();
-        let suffix = self.handle_cols_to_append(index, &columns);
+        let declared = self.index_info_2_full_cols(index);
+        let suffix = self.handle_cols_to_append(index, &declared);
+        let mut columns = declared.into_iter().map_while(std::convert::identity).collect::<Vec<_>>();
         columns.extend(suffix);
         columns
     }

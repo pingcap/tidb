@@ -364,9 +364,7 @@ pub fn exhaust_physical_plans_4_logical_selection_with_mpp(
         .stats_info()
         .map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, skew_ratio));
     let contains_virtual_column = p.conditions.iter().any(|expr| {
-        tidb_expr::simple_expr::extract_columns(expr)
-            .iter()
-            .any(|column| column.virtual_expr.is_some())
+        tidb_expr::simple_expr::any_column(expr, &|column| column.virtual_expr.is_some())
     });
     let mut child_props = vec![child_prop];
     // we lift the p.CanPushDown(kv.TiFlash) check here, which may depend on the children.
@@ -525,9 +523,7 @@ pub fn exhaust_physical_plans_4_logical_projection_with_mpp(
         .and_then(tidb_planner_core_operator_logicalop::LogicalPlan::schema)
         .map_or(0, Schema::len);
     let contains_virtual_column = p.exprs.iter().any(|expr| {
-        tidb_expr::simple_expr::extract_columns(expr)
-            .iter()
-            .any(|column| column.virtual_expr.is_some())
+        tidb_expr::simple_expr::any_column(expr, &|column| column.virtual_expr.is_some())
     });
     // lift the recursive check of canPushToCop(tikv)
     if child_prop.task_tp != TaskType::CopSingleRead
@@ -4393,7 +4389,7 @@ fn admit_index_join_prop_for_agg(
         .collect();
     let schema = la.base.base.schema();
     std::sync::Arc::make_mut(&mut child).other_conditions.retain(|cond| {
-        tidb_expr::simple_expr::extract_columns(cond).iter().all(|col| {
+        tidb_expr::simple_expr::column_refs(cond).iter().all(|col| {
             // columns from the outer side.
             !schema.is_some_and(|schema| schema.contains(col)) || group_by_cols.contains(&col.unique_id)
         })

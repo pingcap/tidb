@@ -39,57 +39,17 @@ fn index_col_2_col(col_infos: &[GoShared<ColumnInfo>], cols: &[Column], col: &In
     None
 }
 
-/// Go `indexInfo2ColsFlags`.
-#[derive(Clone, Copy)]
-struct IndexInfo2ColsFlags {
-    extract_prefix_cols: bool,
-    extract_full_cols: bool,
-}
-
-/// Go `indexInfo2ColsImpl`.
-#[allow(clippy::type_complexity)]
-fn index_info_2_cols_impl(
-    col_infos: &[GoShared<ColumnInfo>],
-    cols: &[Column],
-    index: &IndexInfo,
-    flags: IndexInfo2ColsFlags,
-) -> (Vec<Column>, Vec<i64>, Vec<Option<Column>>, Vec<i64>) {
-    let mut prefix_cols = Vec::new();
-    let mut prefix_lens = Vec::new();
-    let mut full_cols = Vec::new();
-    let mut full_lens = Vec::new();
-    let mut prefix_complete = false;
-
-    for c in index.columns.iter_deref() {
-        let c = c.read();
-        let Some(col) = index_col_2_col(col_infos, cols, &c) else {
-            prefix_complete = true;
-            if !flags.extract_full_cols {
-                return (prefix_cols, prefix_lens, full_cols, full_lens);
-            }
-            full_cols.push(None);
-            full_lens.push(UNSPECIFIED_LENGTH);
-            continue;
-        };
-
-        // We use `types.UnspecifiedLength` to specifically indicate that a column does not
-        // have a prefix length (see the `hasPrefix` function in util/ranger, for example).
-        // In other words, `length` is only used for indexed columns with a prefix length
-        // (as long as it is less than the full length).
-        let mut length = c.length;
-        if length != UNSPECIFIED_LENGTH && Some(length) == col.ret_type.as_deref().map(|ty| ty.flen()) {
-            length = UNSPECIFIED_LENGTH;
-        }
-        if flags.extract_prefix_cols && !prefix_complete {
-            prefix_cols.push(col.clone());
-            prefix_lens.push(length);
-        }
-        if flags.extract_full_cols {
-            full_cols.push(Some(col));
-            full_lens.push(length);
-        }
-    }
-    (prefix_cols, prefix_lens, full_cols, full_lens)
+/// One index column resolved by [`index_col_2_col`], with its length.
+///
+/// `types.UnspecifiedLength` says that a column does not have a prefix
+/// length (see the `hasPrefix` function in util/ranger, for example): a
+/// length is only given for a column with a prefix length shorter than its
+/// full length.
+fn index_col_with_length(col_infos: &[GoShared<ColumnInfo>], cols: &[Column], col: &IndexColumn) -> Option<(Column, i64)> {
+    let column = index_col_2_col(col_infos, cols, col)?;
+    let full = Some(col.length) == column.ret_type.as_deref().map(|ty| ty.flen());
+    let length = if full { UNSPECIFIED_LENGTH } else { col.length };
+    Some((column, length))
 }
 
 /// Go `IndexInfo2PrefixCols`: the index's leading columns that `cols`
@@ -99,36 +59,19 @@ pub fn index_info_2_prefix_cols(
     col_infos: &[GoShared<ColumnInfo>],
     cols: &[Column],
     index: &IndexInfo,
-) -> (Vec<Column>, Vec<i64>) {
-    let flags = IndexInfo2ColsFlags { extract_prefix_cols: true, extract_full_cols: false };
-    let (prefix_cols, prefix_lens, _, _) = index_info_2_cols_impl(col_infos, cols, index, flags);
-    (prefix_cols, prefix_lens)
+) -> Vec<(Column, i64)> {
+    index.columns.iter_deref().map_while(|col| index_col_with_length(col_infos, cols, &col.read())).collect()
 }
 
-/// Go `IndexInfo2FullCols`: every index column, `None` where `cols` does
-/// not hold it, with their lengths.
+/// Go `IndexInfo2FullCols`: every index column with its length, `None`
+/// where `cols` does not hold it.
 #[must_use]
 pub fn index_info_2_full_cols(
     col_infos: &[GoShared<ColumnInfo>],
     cols: &[Column],
     index: &IndexInfo,
-) -> (Vec<Option<Column>>, Vec<i64>) {
-    let flags = IndexInfo2ColsFlags { extract_prefix_cols: false, extract_full_cols: true };
-    let (_, _, full_cols, full_lens) = index_info_2_cols_impl(col_infos, cols, index, flags);
-    (full_cols, full_lens)
-}
-
-/// Go `IndexInfo2Cols`: [`index_info_2_prefix_cols`] and
-/// [`index_info_2_full_cols`] together.
-#[must_use]
-#[allow(clippy::type_complexity)]
-pub fn index_info_2_cols(
-    col_infos: &[GoShared<ColumnInfo>],
-    cols: &[Column],
-    index: &IndexInfo,
-) -> (Vec<Column>, Vec<i64>, Vec<Option<Column>>, Vec<i64>) {
-    let flags = IndexInfo2ColsFlags { extract_prefix_cols: true, extract_full_cols: true };
-    index_info_2_cols_impl(col_infos, cols, index, flags)
+) -> Vec<Option<(Column, i64)>> {
+    index.columns.iter_deref().map(|col| index_col_with_length(col_infos, cols, &col.read())).collect()
 }
 
 #[cfg(test)]
@@ -139,7 +82,7 @@ mod tests {
     use tidb_expr::expression::Expression;
     use tidb_model::GoSharedPointerSlice;
 
-    /// Go `TestIndexInfo2Cols`.
+    /// Go `TestIndexInfo2Cols`; Go `IndexInfo2Cols` answers both lists at once.
     #[test]
     fn test_index_info_2_cols() {
         let column = |id: i64| {
@@ -153,43 +96,33 @@ mod tests {
         let index_col = |name: &str| GoShared::new(IndexColumn { name: CiString::new(name), ..Default::default() });
         let index_info = IndexInfo { columns: GoSharedPointerSlice::from_handles(vec![Some(index_col("0")), Some(index_col("1")), Some(index_col("2"))]), ..Default::default() };
 
-        let (res_cols, lengths) = index_info_2_prefix_cols(&[col_info0.clone()], &[col0.clone()], &index_info);
+        let res_cols = index_info_2_prefix_cols(&[col_info0.clone()], &[col0.clone()], &index_info);
         assert_eq!(res_cols.len(), 1);
-        assert_eq!(lengths.len(), 1);
-        assert!(res_cols[0].equal_column(&Expression::Column(col0.clone())));
+        assert!(res_cols[0].0.equal_column(&Expression::Column(col0.clone())));
 
-        let (res_cols, lengths) = index_info_2_prefix_cols(&[col_info1.clone()], &[col1.clone()], &index_info);
+        let res_cols = index_info_2_prefix_cols(&[col_info1.clone()], &[col1.clone()], &index_info);
         assert_eq!(res_cols.len(), 0);
-        assert_eq!(lengths.len(), 0);
 
-        let (res_cols, lengths) =
+        let res_cols =
             index_info_2_prefix_cols(&[col_info0.clone(), col_info1], &[col0.clone(), col1.clone()], &index_info);
         assert_eq!(res_cols.len(), 2);
-        assert_eq!(lengths.len(), 2);
-        assert!(res_cols[0].equal_column(&Expression::Column(col0.clone())));
-        assert!(res_cols[1].equal_column(&Expression::Column(col1.clone())));
+        assert!(res_cols[0].0.equal_column(&Expression::Column(col0.clone())));
+        assert!(res_cols[1].0.equal_column(&Expression::Column(col1.clone())));
 
         // If col1 has been pruned, the prefix columns should just be [col0]
         let cols = [col0.clone(), col2.clone()];
         let col_infos = [col_info0, col_info2];
-        let (prefix_cols, prefix_lens, full_cols, full_lens) = index_info_2_cols(&col_infos, &cols, &index_info);
-        let (res_cols, lengths) = index_info_2_prefix_cols(&col_infos, &cols, &index_info);
-        let ids = |cols: &[Column]| cols.iter().map(|col| col.unique_id).collect::<Vec<_>>();
-        let full_ids = |cols: &[Option<Column>]| cols.iter().map(|col| col.as_ref().map(|col| col.unique_id)).collect::<Vec<_>>();
-        assert_eq!(ids(&res_cols), ids(&prefix_cols));
-        assert_eq!(lengths, prefix_lens);
+        let res_cols = index_info_2_prefix_cols(&col_infos, &cols, &index_info);
         assert_eq!(res_cols.len(), 1);
-        assert_eq!(lengths.len(), 1);
-        assert!(res_cols[0].equal_column(&Expression::Column(col0.clone())));
+        assert!(res_cols[0].0.equal_column(&Expression::Column(col0.clone())));
 
         // If col1 has been pruned, the full columns should be [col0, nil, col2]
-        let (res_cols, lengths) = index_info_2_full_cols(&col_infos, &cols, &index_info);
-        assert_eq!(full_ids(&res_cols), full_ids(&full_cols));
-        assert_eq!(lengths, full_lens);
+        let res_cols = index_info_2_full_cols(&col_infos, &cols, &index_info);
         assert_eq!(res_cols.len(), 3);
-        assert_eq!(lengths.len(), 3);
-        assert!(res_cols[0].as_ref().unwrap().equal_column(&Expression::Column(col0.clone())));
+        assert!(res_cols[0].as_ref().unwrap().0.equal_column(&Expression::Column(col0.clone())));
         assert!(res_cols[1].is_none());
-        assert!(res_cols[2].as_ref().unwrap().equal_column(&Expression::Column(col2.clone())));
+        // The index columns' length 0 is a prefix length shorter than the column's.
+        assert!(res_cols.iter().flatten().all(|(_, length)| *length == 0));
+        assert!(res_cols[2].as_ref().unwrap().0.equal_column(&Expression::Column(col2.clone())));
     }
 }

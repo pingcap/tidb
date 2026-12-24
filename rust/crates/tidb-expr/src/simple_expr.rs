@@ -739,6 +739,13 @@ pub fn columns_of(exprs: &[Expression]) -> ColumnRefs<'_> {
     result
 }
 
+/// [`extract_columns`] borrowed: the same columns in the same order, for a
+/// caller that only reads them.
+#[must_use]
+pub fn column_refs(expr: &Expression) -> ColumnRefs<'_> {
+    columns_of(std::slice::from_ref(expr))
+}
+
 /// Go `ExtractColumns` (`util.go:127`): every distinct `*Column` under
 /// `expr`, deduplicated by `UniqueID` and sorted by it.
 ///

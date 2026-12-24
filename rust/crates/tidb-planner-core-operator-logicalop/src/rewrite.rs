@@ -38,7 +38,7 @@ use tidb_expr::expr_util::predicates::is_mutable_effects_expr;
 use tidb_expr::expr_util::substitute::{SubstituteOptions, column_substitute};
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
-use tidb_expr::simple_expr::{compose_cnf_condition, extract_columns};
+use tidb_expr::simple_expr::{compose_cnf_condition, column_refs};
 
 use tidb_planner_cardinality::join::{
     FullJoinRowCountInput, estimate_full_join_row_count,
@@ -1652,7 +1652,7 @@ impl PushDownTopN<'_> {
         // cannot enter that child and just re-attaches above.
         let by_item_cols_fit_child = child_schema.as_ref().is_some_and(|schema| {
             topn.by_items.iter().all(|item| {
-                extract_columns(&item.expr)
+                column_refs(&item.expr)
                     .iter()
                     .all(|col| schema.contains(col))
             })
@@ -1882,7 +1882,7 @@ impl OwnedRewrite for PushDownTopN<'_> {
                 // (`logical_projection.go:207`).
                 let child_schema = op.base.children()[0].schema();
                 let blocked_by_projection = substituted_items.iter().any(|expr| {
-                    extract_columns(expr).iter().any(|col| {
+                    column_refs(expr).iter().any(|col| {
                         col.id == 0
                             && own_schema.contains(col)
                             && !child_schema.is_some_and(|schema| schema.contains(col))

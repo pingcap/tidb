@@ -1060,7 +1060,7 @@ pub(crate) fn correlated_table_range_rebuilder(
         let pk_idx = tidb_table::tables::scan_from_infos::find_primary_index(&table)?;
         let schema_columns = scan.base.base.schema().map_or(&[][..], |schema| &schema.columns[..]);
         let (idx_cols, idx_col_lens) =
-            tidb_planner_util::column::index_info_2_prefix_cols(&scan.columns, schema_columns, &pk_idx.read());
+            tidb_planner_util::column::index_info_2_prefix_cols(&scan.columns, schema_columns, &pk_idx.read()).into_iter().unzip();
         TableRangeHandle::Common(idx_cols, idx_col_lens)
     } else {
         TableRangeHandle::Int(table.get_pk_col_info()?.read().field_type.clone())

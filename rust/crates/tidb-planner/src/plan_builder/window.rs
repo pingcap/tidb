@@ -1636,7 +1636,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         operand: &Expr,
         markers: &BTreeMap<MarkerKind, Vec<Column>>,
     ) -> Result<(LogicalPlan, Expression), PlanError> {
-        let mut expr = operand.clone();
+        let mut expr = Self::clause_scratch(operand);
         let (plan, lowered) = self.lower_scalar_subqueries(plan, &mut expr)?;
         let (schema, names) = snapshot_schema_and_names(&plan);
         let built = if lowered {
@@ -2055,7 +2055,7 @@ fn param_marker_in_prepare(args: &[Expr]) -> bool {
 
 /// Whether `expr` holds a subquery anywhere, which only a rewrite with a plan
 /// (Go `planCtx`) can build.
-fn has_subquery(expr: &Expr) -> bool {
+pub(super) fn has_subquery(expr: &Expr) -> bool {
     struct Finder(bool);
     impl tidb_ast::VisitorRef for Finder {
         fn enter(&mut self, node: &dyn std::any::Any) -> bool {

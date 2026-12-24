@@ -43,7 +43,7 @@ pub fn virtual_column_base_column(col: &Column) -> Option<Column> {
     if col.is_hidden || !cast_matches_column_value(col) {
         return None;
     }
-    let cols = tidb_expr::simple_expr::extract_columns(virtual_expr);
+    let cols = tidb_expr::simple_expr::column_refs(virtual_expr);
     let [base] = cols.as_slice() else {
         return None;
     };
@@ -54,7 +54,7 @@ pub fn virtual_column_base_column(col: &Column) -> Option<Column> {
     if pads_trailing_spaces(base_type) && !keeps_trailing_space_equivalence(col, base) {
         return None;
     }
-    Some(base.clone())
+    Some((*base).clone())
 }
 
 /// Go `padsTrailingSpaces`: `tp` is a string type with a PAD SPACE
