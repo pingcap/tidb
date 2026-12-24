@@ -2867,6 +2867,7 @@ func TestSubqueryPreEvaluationDefinerView(t *testing.T) {
 	rootTk.MustExec(`CREATE USER 'definer_noview'@'%'`)
 	// The definer has no SELECT on the base table, so the body is invalid.
 	rootTk.MustExec(`CREATE DEFINER='definer_low'@'%' VIEW definer_secret.v_bad AS SELECT (SELECT c FROM definer_secret.base WHERE id = 1) AS x`)
+	rootTk.MustExec(`CREATE DEFINER='definer_low'@'%' VIEW definer_secret.v_bad_noview AS SELECT (SELECT c FROM definer_secret.base WHERE id = 1) AS x`)
 	// The definer can read the subquery table but not the FROM table; the body is
 	// invalid as a whole, so the subquery must not run before that is known.
 	rootTk.MustExec(`GRANT SELECT ON definer_secret.allowed_base TO 'definer_low'@'%'`)
@@ -2948,6 +2949,10 @@ func TestSubqueryPreEvaluationDefinerView(t *testing.T) {
 	require.NoError(t, noviewTk.Session().Auth(&auth.UserIdentity{
 		Username: "definer_noview", Hostname: "%", AuthUsername: "definer_noview", AuthHostname: "%",
 	}, nil, nil, nil))
+	// An invalid DEFINER view keeps reporting ErrViewInvalid even when the caller
+	// lacks SELECT on the view itself (existing MySQL-compatible semantics).
+	err = noviewTk.ExecToErr(`SELECT * FROM definer_secret.v_bad_noview`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrViewInvalid), "unexpected error: %v", err)
 	err = noviewTk.ExecToErr(`SELECT UUID_TO_BIN(x) FROM definer_secret.v_leak`)
 	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
 	require.NotContains(t, err.Error(), "topsecret")

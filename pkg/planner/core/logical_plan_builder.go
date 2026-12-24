@@ -5908,13 +5908,14 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName ast.CI
 			return nil, err
 		}
 	}
-	if !b.disableSubQueryPreprocessing {
+	if !b.disableSubQueryPreprocessing && tableInfo.View.Security != ast.SecurityDefiner {
 		// Verify the enclosing statement's privileges before swapping in the
 		// view-body visit slice, so a nested pre-evaluation in an INVOKER view
 		// body cannot run before outer FROM/DML target or the view's own SELECT
-		// privileges are checked. Subquery pre-evaluation is disabled while
-		// expanding DEFINER view bodies (and PlanBuilderOptNoExecution), so the
-		// inner view references are verified against the definer later.
+		// privileges are checked. DEFINER view bodies disable subquery
+		// pre-evaluation below and verify their references against the definer,
+		// so they keep the existing invalid-view error semantics and must not
+		// run this caller-side pre-check.
 		if err := b.checkSubQueryPrivilege(ctx); err != nil {
 			return nil, err
 		}
