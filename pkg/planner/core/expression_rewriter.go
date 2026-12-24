@@ -652,8 +652,30 @@ func (er *expressionRewriter) Enter(inNode ast.Node) bool {
 			er.ctxStackAppend(er.schema.Columns[index], er.names[index])
 			return true
 		})
+<<<<<<< HEAD
 	case *ast.FuncCallExpr:
 		er.asScalar = true
+=======
+	case *ast.VariableExpr:
+		er.asScalar = true
+		er.enterMaskingStateWrite(v, 1)
+		// A rebuild can repeat a user variable assignment or read the value it left behind.
+		if er.planCtx != nil && !v.IsSystem {
+			er.planCtx.builder.ctx.GetSessionVars().StmtCtx.SkipAlternativeLogicalPlans = true
+		}
+	case *ast.FuncCallExpr:
+		er.asScalar = true
+		er.enterMaskingStateWrite(v, 1)
+		// A scalar subquery can call NEXTVAL() during planning. Rebuilding for
+		// a different predicate would advance the sequence again.
+		if er.planCtx != nil {
+			vars := er.planCtx.builder.ctx.GetSessionVars()
+			if vars.EnableAlternativeLogicalPlans && !vars.StmtCtx.SkipAlternativeLogicalPlans &&
+				!expression.IsFunctionSafeToReuse(v.FnName.L) {
+				vars.StmtCtx.SkipAlternativeLogicalPlans = true
+			}
+		}
+>>>>>>> 8c2eb8b4f88 (planner: skip alternative logical plans for non-repeatable expressions (#75131))
 		if _, ok := expression.DisableFoldFunctions[v.FnName.L]; ok {
 			er.disableFoldCounter++
 		}
@@ -3352,7 +3374,10 @@ func (er *expressionRewriter) evalFieldDefaultValue(field *types.FieldName, tblI
 			RetType: types.NewFieldType(col.GetType()),
 		}
 	default:
-		// for other columns, just use what it is
+		// GetColDefaultValue can evaluate NEXTVAL() through a rewriter without a plan context.
+		if er.planCtx != nil && col.DefaultIsExpr {
+			er.planCtx.builder.ctx.GetSessionVars().StmtCtx.SkipAlternativeLogicalPlans = true
+		}
 		d, err := table.GetColDefaultValue(er.sctx, col)
 		if err != nil {
 			er.err = err
