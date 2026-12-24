@@ -1918,7 +1918,11 @@ func (b *PlanBuilder) buildAdmin(ctx context.Context, as *ast.AdminStmt) (base.P
 	case ast.AdminReloadStatistics:
 		return &Simple{Statement: as, ResolveCtx: b.resolveCtx}, nil
 	case ast.AdminFlushPlanCache:
-		return &Simple{Statement: as, ResolveCtx: b.resolveCtx}, nil
+		ret = &Simple{Statement: as, ResolveCtx: b.resolveCtx}
+		if as.StatementScope == ast.StatementScopeSession {
+			// The statement changes only the session of the user.
+			return ret, nil
+		}
 	case ast.AdminSetBDRRole, ast.AdminUnsetBDRRole:
 		ret = &Simple{Statement: as, ResolveCtx: b.resolveCtx}
 	case ast.AdminShowBDRRole:

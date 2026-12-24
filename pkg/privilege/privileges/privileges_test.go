@@ -1352,10 +1352,13 @@ func TestAdminCommand(t *testing.T) {
 		"ADMIN RELOAD CLUSTER BINDINGS",
 		"ADMIN RELOAD EXPR_PUSHDOWN_BLACKLIST",
 		"ADMIN RELOAD OPT_RULE_BLACKLIST",
+		"ADMIN FLUSH INSTANCE PLAN_CACHE",
 	}
 	for _, sql := range superOnly {
 		require.True(t, terror.ErrorEqual(tk.ExecToErr(sql), plannererrors.ErrPrivilegeCheckFail), sql)
 	}
+	// It changes only the session of the user.
+	tk.MustExec("ADMIN FLUSH SESSION PLAN_CACHE")
 
 	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
 	tk.MustExec("ADMIN SHOW DDL JOBS")
