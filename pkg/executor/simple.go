@@ -532,7 +532,7 @@ func (e *SimpleExec) setRoleAllExcept(ctx context.Context, s *ast.SetRoleStmt) e
 	}
 	banned := func(r *auth.RoleIdentity) bool {
 		for _, ban := range s.RoleList {
-			if ban.Hostname == r.Hostname && ban.Username == r.Username {
+			if strings.EqualFold(ban.Hostname, r.Hostname) && ban.Username == r.Username {
 				return false
 			}
 		}
@@ -731,10 +731,11 @@ func (e *SimpleExec) executeRevokeRole(ctx context.Context, s *ast.RevokeRoleStm
 	sql := new(strings.Builder)
 	// when an active role of current user is revoked,
 	// it should be removed from activeRoles
-	activeRoles, curUser, curHost := e.Ctx().GetSessionVars().ActiveRoles, "", ""
+	activeRoles, curUser, curHost := slices.Clone(e.Ctx().GetSessionVars().ActiveRoles), "", ""
 	if user := e.Ctx().GetSessionVars().User; user != nil {
 		curUser, curHost = user.AuthUsername, user.AuthHostname
 	}
+	maxChunkSize := restrictedCtx.GetSessionVars().MaxChunkSize
 	for _, user := range s.Users {
 		exists, err := userExistsWithRetryVariants(ctx, e.Ctx(), &user.Username, user.Hostname)
 		if err != nil {
@@ -751,21 +752,65 @@ func (e *SimpleExec) executeRevokeRole(ctx context.Context, s *ast.RevokeRoleStm
 				role.Hostname = "%"
 			}
 			sql.Reset()
-			sqlescape.MustFormatSQL(sql, `DELETE IGNORE FROM %n.%n WHERE FROM_USER=%? and LOWER(FROM_HOST)=LOWER(%?) and TO_USER=%? and LOWER(TO_HOST)=LOWER(%?)`, mysql.SystemDB, mysql.RoleEdgeTable, role.Username, role.Hostname, user.Username, user.Hostname)
-			if _, err := sqlExecutor.ExecuteInternal(internalCtx, sql.String()); err != nil {
-				if _, err := sqlExecutor.ExecuteInternal(internalCtx, "rollback"); err != nil {
-					return errors.Trace(err)
+			sqlescape.MustFormatSQL(sql, `SELECT FROM_HOST, TO_HOST FROM %n.%n WHERE FROM_USER=%? and TO_USER=%?`, mysql.SystemDB, mysql.RoleEdgeTable, role.Username, user.Username)
+			rs, err := sqlExecutor.ExecuteInternal(internalCtx, sql.String())
+			if err != nil {
+				if _, rbErr := sqlExecutor.ExecuteInternal(internalCtx, "rollback"); rbErr != nil {
+					return errors.Trace(rbErr)
 				}
 				return exeerrors.ErrCannotUser.GenWithStackByArgs("REVOKE ROLE", role.String())
 			}
-
-			sql.Reset()
-			sqlescape.MustFormatSQL(sql, `DELETE IGNORE FROM %n.%n WHERE DEFAULT_ROLE_USER=%? and LOWER(DEFAULT_ROLE_HOST)=LOWER(%?) and USER=%? and LOWER(HOST)=LOWER(%?)`, mysql.SystemDB, mysql.DefaultRoleTable, role.Username, role.Hostname, user.Username, user.Hostname)
-			if _, err := sqlExecutor.ExecuteInternal(internalCtx, sql.String()); err != nil {
-				if _, err := sqlExecutor.ExecuteInternal(internalCtx, "rollback"); err != nil {
-					return errors.Trace(err)
+			rows, err := sqlexec.DrainRecordSetAndClose(internalCtx, rs, maxChunkSize)
+			if err != nil {
+				if _, rbErr := sqlExecutor.ExecuteInternal(internalCtx, "rollback"); rbErr != nil {
+					return errors.Trace(rbErr)
 				}
 				return exeerrors.ErrCannotUser.GenWithStackByArgs("REVOKE ROLE", role.String())
+			}
+			for _, row := range rows {
+				fromHost, toHost := row.GetString(0), row.GetString(1)
+				if !strings.EqualFold(fromHost, role.Hostname) || !strings.EqualFold(toHost, user.Hostname) {
+					continue
+				}
+				sql.Reset()
+				sqlescape.MustFormatSQL(sql, `DELETE IGNORE FROM %n.%n WHERE FROM_HOST=%? and FROM_USER=%? and TO_HOST=%? and TO_USER=%?`, mysql.SystemDB, mysql.RoleEdgeTable, fromHost, role.Username, toHost, user.Username)
+				if _, err := sqlExecutor.ExecuteInternal(internalCtx, sql.String()); err != nil {
+					if _, rbErr := sqlExecutor.ExecuteInternal(internalCtx, "rollback"); rbErr != nil {
+						return errors.Trace(rbErr)
+					}
+					return exeerrors.ErrCannotUser.GenWithStackByArgs("REVOKE ROLE", role.String())
+				}
+			}
+
+			sql.Reset()
+			sqlescape.MustFormatSQL(sql, `SELECT HOST, DEFAULT_ROLE_HOST FROM %n.%n WHERE USER=%? and DEFAULT_ROLE_USER=%?`, mysql.SystemDB, mysql.DefaultRoleTable, user.Username, role.Username)
+			rs, err = sqlExecutor.ExecuteInternal(internalCtx, sql.String())
+			if err != nil {
+				if _, rbErr := sqlExecutor.ExecuteInternal(internalCtx, "rollback"); rbErr != nil {
+					return errors.Trace(rbErr)
+				}
+				return exeerrors.ErrCannotUser.GenWithStackByArgs("REVOKE ROLE", role.String())
+			}
+			rows, err = sqlexec.DrainRecordSetAndClose(internalCtx, rs, maxChunkSize)
+			if err != nil {
+				if _, rbErr := sqlExecutor.ExecuteInternal(internalCtx, "rollback"); rbErr != nil {
+					return errors.Trace(rbErr)
+				}
+				return exeerrors.ErrCannotUser.GenWithStackByArgs("REVOKE ROLE", role.String())
+			}
+			for _, row := range rows {
+				defHost, defRoleHost := row.GetString(0), row.GetString(1)
+				if !strings.EqualFold(defHost, user.Hostname) || !strings.EqualFold(defRoleHost, role.Hostname) {
+					continue
+				}
+				sql.Reset()
+				sqlescape.MustFormatSQL(sql, `DELETE IGNORE FROM %n.%n WHERE DEFAULT_ROLE_HOST=%? and DEFAULT_ROLE_USER=%? and HOST=%? and USER=%?`, mysql.SystemDB, mysql.DefaultRoleTable, defRoleHost, role.Username, defHost, user.Username)
+				if _, err := sqlExecutor.ExecuteInternal(internalCtx, sql.String()); err != nil {
+					if _, rbErr := sqlExecutor.ExecuteInternal(internalCtx, "rollback"); rbErr != nil {
+						return errors.Trace(rbErr)
+					}
+					return exeerrors.ErrCannotUser.GenWithStackByArgs("REVOKE ROLE", role.String())
+				}
 			}
 
 			// delete from activeRoles

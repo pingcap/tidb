@@ -2421,21 +2421,33 @@ func (p *MySQLPrivilege) getDefaultRoles(user, host string) []*auth.RoleIdentity
 
 func (p *MySQLPrivilege) getAllRoles(user, host string) []*auth.RoleIdentity {
 	edgeTable, ok := p.lookupRoleGraphEdges(user, host)
-	if !ok {
+	if !ok || len(edgeTable.roleList) == 0 {
 		return make([]*auth.RoleIdentity, 0)
 	}
-	ret := make([]*auth.RoleIdentity, 0, len(edgeTable.roleList))
-	seen := make(map[auth.RoleIdentity]struct{}, len(edgeTable.roleList))
+	roleByKey := make(map[auth.RoleIdentity]*auth.RoleIdentity, len(edgeTable.roleList))
 	for _, r := range edgeTable.roleList {
 		dedupKey := auth.RoleIdentity{
 			Username: r.Username,
 			Hostname: foldHostKey(r.Hostname),
 		}
-		if _, exists := seen[dedupKey]; !exists {
-			seen[dedupKey] = struct{}{}
-			ret = append(ret, r)
+		chosen := r
+		if stored := p.connectionVerificationCaseInsensitive(r.Username, r.Hostname); stored != nil {
+			chosen = &auth.RoleIdentity{Username: stored.User, Hostname: stored.Host}
+		}
+		if prev, exists := roleByKey[dedupKey]; !exists || chosen.Hostname < prev.Hostname {
+			roleByKey[dedupKey] = chosen
 		}
 	}
+	ret := make([]*auth.RoleIdentity, 0, len(roleByKey))
+	for _, r := range roleByKey {
+		ret = append(ret, r)
+	}
+	slices.SortFunc(ret, func(a, b *auth.RoleIdentity) int {
+		if c := cmp.Compare(a.Username, b.Username); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Hostname, b.Hostname)
+	})
 	return ret
 }
 
