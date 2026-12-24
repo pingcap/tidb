@@ -1558,6 +1558,9 @@ func testSecurityEnhancedModeSysVars(t *testing.T, semVer string) {
 	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_VARIABLES_ADMIN privilege(s) for this operation")
 	_, err = tk.Exec("SET GLOBAL tidb_cloud_storage_allowed_endpoints = '*'")
 	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_VARIABLES_ADMIN privilege(s) for this operation")
+	tk.MustQuery(`SHOW GLOBAL VARIABLES LIKE 'tidb_cloud_storage_allowed_endpoints'`).Check(testkit.Rows())
+	_, err = tk.Exec("SELECT @@global.tidb_cloud_storage_allowed_endpoints")
+	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_VARIABLES_ADMIN privilege(s) for this operation")
 
 	_, err = tk.Exec("SELECT @@global.tidb_force_priority")
 	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_VARIABLES_ADMIN privilege(s) for this operation")
