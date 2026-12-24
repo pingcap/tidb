@@ -963,6 +963,18 @@ impl<T: Send + 'static> GoSet<T> {
         }
     }
 
+    /// Adds the result of a member the caller ran itself: it joins in
+    /// completion order with the goroutines'.
+    pub(crate) fn finish(&mut self, value: T) {
+        match self {
+            GoSet::Tokio(set) => drop(set.spawn(std::future::ready(value))),
+            GoSet::Go(group) => {
+                group.shared.lock().done.push_back(Some(value));
+                group.pending += 1;
+            }
+        }
+    }
+
     /// The next goroutine's result; an error when one panicked.
     pub(crate) async fn join_next(&mut self) -> Option<Result<T>> {
         match self {

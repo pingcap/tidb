@@ -411,9 +411,10 @@ struct CancellationInner {
 }
 
 impl CancellationInner {
-    fn cancel(&self) {
+    /// Whether this call is the one that cancelled it.
+    fn cancel(&self) -> bool {
         if self.cancelled.swap(true, Ordering::SeqCst) {
-            return;
+            return false;
         }
         self.notify.notify_waiters();
         for child in self.children.take_all() {
@@ -421,6 +422,7 @@ impl CancellationInner {
                 child.cancel();
             }
         }
+        true
     }
 }
 
@@ -489,9 +491,13 @@ impl Cancellation {
     /// Cancels current and future waits. [`Self::background`] has no cancel
     /// (Go's has no `CancelFunc`): nothing happens.
     pub fn cancel(&self) {
-        if let Some(inner) = &self.inner {
-            inner.cancel();
-        }
+        self.cancel_first();
+    }
+
+    /// [`Self::cancel`], and whether this call is the one that cancelled the
+    /// scope: among concurrent failures, the one the others were stopped by.
+    pub(crate) fn cancel_first(&self) -> bool {
+        self.inner.as_ref().is_some_and(|inner| inner.cancel())
     }
 
     /// Returns whether the scope ended: cancelled, or past its deadline.

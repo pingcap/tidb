@@ -11,8 +11,6 @@ use std::time::Duration;
 use prometheus::Histogram;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
-#[cfg(test)]
-use tokio::time::Sleep;
 
 use crate::async_util::Cancellation;
 use crate::{Error, Result};
