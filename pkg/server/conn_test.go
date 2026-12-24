@@ -3510,40 +3510,127 @@ func TestCloseConn(t *testing.T) {
 }
 
 func TestConnAddMetrics(t *testing.T) {
+	// Test env setup
 	store := testkit.CreateMockStore(t)
-	re := require.New(t)
 	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table query_total_test (id int primary key)")
+
+	srv, err := NewServer(serverutil.NewTestConfig(), NewTiDBDriver(store))
+	require.NoError(t, err)
+	defer srv.Close()
+
+	var response bytes.Buffer
 	cc := &clientConn{
+		server:     srv,
 		alloc:      arena.NewAllocator(1024),
 		chunkAlloc: chunk.NewAllocator(),
-		pkt:        packetio.NewForTest(bufio.NewWriter(bytes.NewBuffer(nil))),
+		pkt:        packetio.NewForTest(bufio.NewWriter(&response)),
 	}
-	tk.MustExec("use test")
-	cc.SetCtx(&TiDBContext{Session: tk.Session(), stmts: make(map[int]*TiDBStatement)})
+	tc := &TiDBContext{Session: tk.Session(), stmts: make(map[int]*TiDBStatement)}
+	cc.SetCtx(tc)
+	vars := tk.Session().GetSessionVars()
+	tc.SetClientCapability(vars.ClientCapability | mysql.ClientMultiStatements)
+	ctx := context.Background()
+	metricGroup := resourcegroup.DefaultResourceGroupName
 
-	// default
-	cc.addQueryMetrics(mysql.ComQuery, time.Now(), nil)
-	counter := metrics.QueryTotalCounter
-	v := promtestutils.ToFloat64(counter.WithLabelValues("Query", "OK", "default"))
-	require.Equal(t, 1.0, v)
+	// checkOutcome dispatches a command and checks its result and counter changes.
+	checkOutcome := func(command packetio.Command, cmdLabel, result, sqlType string) {
+		t.Helper()
+		total := metrics.QueryTotalCounter.WithLabelValues(cmdLabel, result, metricGroup)
+		typed := metrics.QueryBySQLTypeTotalCounter.WithLabelValues(cmdLabel, result, metricGroup, sqlType)
+		totalBefore, typedBefore := promtestutils.ToFloat64(total), promtestutils.ToFloat64(typed)
+		defaultTotal := metrics.QueryTotalCounter.WithLabelValues(cmdLabel, result, resourcegroup.DefaultResourceGroupName)
+		defaultTyped := metrics.QueryBySQLTypeTotalCounter.WithLabelValues(cmdLabel, result, resourcegroup.DefaultResourceGroupName, sqlType)
+		defaultTotalBefore, defaultTypedBefore := promtestutils.ToFloat64(defaultTotal), promtestutils.ToFloat64(defaultTyped)
+		start := time.Now()
+		err := cc.dispatch(ctx, command)
+		if result == "Error" {
+			require.Error(t, err)
+		} else {
+			require.NoError(t, err)
+		}
+		cc.addQueryMetrics(command.Type, start, err)
+		require.Equal(t, totalBefore+1, promtestutils.ToFloat64(total), "%s/%s/%s", cmdLabel, result, metricGroup)
+		require.Equal(t, typedBefore+1, promtestutils.ToFloat64(typed), "%s/%s/%s/%s", cmdLabel, result, metricGroup, sqlType)
+		if metricGroup != resourcegroup.DefaultResourceGroupName {
+			require.Equal(t, defaultTotalBefore, promtestutils.ToFloat64(defaultTotal), "%s/%s/default", cmdLabel, result)
+			require.Equal(t, defaultTypedBefore, promtestutils.ToFloat64(defaultTyped), "%s/%s/default/%s", cmdLabel, result, sqlType)
+		}
+	}
 
-	// rg1
-	cc.getCtx().GetSessionVars().ResourceGroupName = "test_rg1"
-	cc.addQueryMetrics(mysql.ComQuery, time.Now(), nil)
-	re.Equal(promtestutils.ToFloat64(counter.WithLabelValues("Query", "OK", "default")), 1.0)
-	re.Equal(promtestutils.ToFloat64(counter.WithLabelValues("Query", "OK", "test_rg1")), 1.0)
-	/// inc the counter again
-	cc.addQueryMetrics(mysql.ComQuery, time.Now(), nil)
-	re.Equal(promtestutils.ToFloat64(counter.WithLabelValues("Query", "OK", "test_rg1")), 2.0)
+	// checkQuery checks the result and counters for a text SQL command.
+	checkQuery := func(sql, result, sqlType string) {
+		t.Helper()
+		checkOutcome(packetio.Command{Type: mysql.ComQuery, Data: []byte(sql)}, "Query", result, sqlType)
+	}
 
-	// rg2
-	cc.getCtx().GetSessionVars().ResourceGroupName = "test_rg2"
-	// error
-	cc.addQueryMetrics(mysql.ComQuery, time.Now(), errors.New("unknown error"))
-	re.Equal(promtestutils.ToFloat64(counter.WithLabelValues("Query", "Error", "test_rg2")), 1.0)
-	// ok
-	cc.addQueryMetrics(mysql.ComStmtExecute, time.Now(), nil)
-	re.Equal(promtestutils.ToFloat64(counter.WithLabelValues("StmtExecute", "OK", "test_rg2")), 1.0)
+	prepareBinary := func(sql string) packetio.Command {
+		t.Helper()
+		response.Reset()
+		checkOutcome(packetio.Command{Type: mysql.ComStmtPrepare, Data: []byte(sql)}, "StmtPrepare", "OK", "Other")
+		// The prepare response contains the statement ID after the packet header and status byte.
+		const statementIDOffset = 5
+		require.GreaterOrEqual(t, response.Len(), statementIDOffset+4)
+		stmtID := binary.LittleEndian.Uint32(response.Bytes()[statementIDOffset:])
+		stmt := tc.GetStatement(int(stmtID))
+		require.NotNil(t, stmt)
+		t.Cleanup(func() { require.NoError(t, stmt.Close()) })
+
+		payload := make([]byte, 9)
+		binary.LittleEndian.PutUint32(payload, stmtID)
+		payload[5] = 1 // Iteration count.
+		return packetio.Command{Type: mysql.ComStmtExecute, Data: payload}
+	}
+
+	const setOperation = "select 1 union all select 2"
+	// Check default resource group counters
+	require.Equal(t, resourcegroup.DefaultResourceGroupName, vars.ResourceGroupName)
+	checkQuery("select id from query_total_test", "OK", "Select")
+	checkQuery(setOperation, "OK", "Select")
+	checkQuery("select 1 intersect select 1", "OK", "Select")
+	checkQuery("select 1 except select 2", "OK", "Select")
+	checkQuery("select missing_col from query_total_test", "Error", "Select")
+	checkQuery("select from", "Error", "Other")
+	checkQuery("select 1; insert into query_total_test values (1)", "OK", "Other")
+	checkQuery("insert into query_total_test values (3)", "OK", "Insert")
+
+	// Check that an empty resource group uses the same counters as the default group.
+	vars.ResourceGroupName = ""
+	checkQuery("select 1", "OK", "Select")
+	checkQuery("select from", "Error", "Other")
+	// An uncached command still uses the empty resource group label.
+	metricGroup = ""
+	checkOutcome(packetio.Command{Type: mysql.ComEnd}, fmt.Sprint(mysql.ComEnd), "Error", "Other")
+	vars.ResourceGroupName = resourcegroup.DefaultResourceGroupName
+	metricGroup = resourcegroup.DefaultResourceGroupName
+
+	// Check counters not in cache
+	checkOutcome(packetio.Command{Type: mysql.ComCreateDB}, fmt.Sprint(mysql.ComCreateDB), "Error", "Other")
+	checkOutcome(packetio.Command{Type: mysql.ComEnd}, fmt.Sprint(mysql.ComEnd), "Error", "Other")
+
+	// Check that prepare/execute statements are counted correctly
+	execute := prepareBinary("insert into query_total_test values (2)")
+	checkOutcome(execute, "StmtExecute", "OK", "Insert")
+	checkOutcome(execute, "StmtExecute", "Error", "Insert")
+	checkOutcome(packetio.Command{Type: mysql.ComStmtExecute, Data: make([]byte, 9)}, "StmtExecute", "Error", "Other")
+	checkOutcome(prepareBinary(setOperation), "StmtExecute", "OK", "Select")
+
+	// Check non-default resource groups
+	tk.MustExec("create resource group query_total_test RU_PER_SEC = UNLIMITED")
+	tk.MustExec("set resource group query_total_test")
+	metricGroup = "query_total_test"
+	tk.MustExec("prepare query_total_read from 'select id from query_total_test'")
+	checkQuery("execute query_total_read", "OK", "Select")
+	tk.MustExec(fmt.Sprintf("prepare query_total_set_operation from '%s'", setOperation))
+	checkQuery("execute query_total_set_operation", "OK", "Select")
+	checkQuery("execute missing_statement", "Error", "Other")
+	// The earlier execution inserted this key, so it still fails in the named group.
+	checkOutcome(execute, "StmtExecute", "Error", "Insert")
+
+	count, err := promtestutils.GatherAndCount(prometheus.DefaultGatherer, "tidb_server_query_by_sql_type_total")
+	require.NoError(t, err)
+	require.Positive(t, count)
 }
 
 func TestConnIACacheMetrics(t *testing.T) {

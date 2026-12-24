@@ -182,6 +182,7 @@ type clientConn struct {
 	alloc        arena.Allocator         // an memory allocator for reducing memory allocation.
 	chunkAlloc   chunk.Allocator
 	lastCommand  packetio.Command // latest command, currently used for logging errors.
+	querySQLType string           // SQL type of the current command, if known.
 	// ShowProcess() and mysql.ComChangeUser both visit this field, ShowProcess() read information through
 	// the TiDBContext and mysql.ComChangeUser re-create it, so a lock is required here.
 	ctx struct {
@@ -1420,25 +1421,34 @@ func (cc *clientConn) addQueryMetrics(cmd byte, startTime time.Time, err error) 
 
 	vars := cc.getCtx().GetSessionVars()
 	resourceGroupName := vars.ResourceGroupName
-	var counter prometheus.Counter
+	result := "OK"
+	if err != nil {
+		result = "Error"
+	}
+	querySQLType := server_metrics.QuerySQLType(cc.querySQLType)
+	var counter, sqlTypeCounter prometheus.Counter
 	if len(resourceGroupName) == 0 || resourceGroupName == resourcegroup.DefaultResourceGroupName {
 		if err != nil && int(cmd) < len(server_metrics.QueryTotalCountErr) {
 			counter = server_metrics.QueryTotalCountErr[cmd]
 		} else if err == nil && int(cmd) < len(server_metrics.QueryTotalCountOk) {
 			counter = server_metrics.QueryTotalCountOk[cmd]
 		}
-	}
-
-	if counter != nil {
-		counter.Inc()
-	} else {
-		label := server_metrics.CmdToString(cmd)
-		if err != nil {
-			metrics.QueryTotalCounter.WithLabelValues(label, "Error", resourceGroupName).Inc()
-		} else {
-			metrics.QueryTotalCounter.WithLabelValues(label, "OK", resourceGroupName).Inc()
+		if counter != nil {
+			resourceGroupName = resourcegroup.DefaultResourceGroupName
+			sqlTypeCounter = server_metrics.CachedQueryTotalCountBySQLType(cmd, result, querySQLType)
 		}
 	}
+	if counter == nil || sqlTypeCounter == nil {
+		command := server_metrics.CmdToString(cmd)
+		if counter == nil {
+			counter = metrics.QueryTotalCounter.WithLabelValues(command, result, resourceGroupName)
+		}
+		if sqlTypeCounter == nil {
+			sqlTypeCounter = metrics.QueryBySQLTypeTotalCounter.WithLabelValues(command, result, resourceGroupName, querySQLType)
+		}
+	}
+	counter.Inc()
+	sqlTypeCounter.Inc()
 
 	cost := time.Since(startTime)
 	sessionVar := cc.ctx.GetSessionVars()
@@ -1478,6 +1488,9 @@ func (cc *clientConn) addQueryMetrics(cmd byte, startTime time.Time, err error) 
 // It also gets a token from server which is used to limit the concurrently handling clients.
 // The most frequently used command is ComQuery.
 func (cc *clientConn) dispatch(ctx context.Context, command packetio.Command) error {
+	// clear SQL type set by the previous call
+	cc.querySQLType = ""
+
 	defer func() {
 		// reset killed for each request
 		cc.ctx.GetSessionVars().SQLKiller.Reset()
@@ -1918,6 +1931,14 @@ func (cc *clientConn) handleQuery(ctx context.Context, sql string) (err error) {
 
 	if len(stmts) == 0 {
 		return cc.writeOK(ctx)
+	}
+	if len(stmts) == 1 {
+		if execute, ok := stmts[0].(*ast.ExecuteStmt); ok {
+			prepared, _ := sessVars.GetPreparedStmtByName(execute.Name)
+			cc.querySQLType = preparedQuerySQLType(prepared)
+		} else {
+			cc.querySQLType = queryMetricSQLType(stmts[0], ast.GetStmtLabel(stmts[0]))
+		}
 	}
 
 	warns := sc.GetWarnings()
