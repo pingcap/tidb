@@ -1503,13 +1503,9 @@ func (e *InsertValues) batchCheckAndInsert(
 		}
 		var onInsert kv.RowVersions
 		if r.handleKey != nil {
-			entry, versions, err := tables.ProbeInputRow(ctx, txn, r.t, r.handleKey.newKey)
+			var entry kv.ValueEntry
+			entry, onInsert, err = tables.ProbeInputRow(ctx, txn, r.t, r.handleKey.newKey, replace || lockDuplicates)
 			if err == nil {
-				if versions != nil && (replace || lockDuplicates) {
-					if err := versions.Observe(r.handleKey.newKey, entry.CommitTS); err != nil {
-						return err
-					}
-				}
 				if !replace {
 					sc.AppendWarning(r.handleKey.dupErr)
 					if lockDuplicates {
@@ -1533,8 +1529,6 @@ func (e *InsertValues) batchCheckAndInsert(
 				}
 			} else if !kv.IsErrNotFound(err) {
 				return err
-			} else {
-				onInsert = versions
 			}
 		}
 

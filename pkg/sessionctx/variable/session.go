@@ -527,12 +527,19 @@ func (tc *TransactionContext) AddSavepoint(name string, memdbCheckpoint *tikv.Me
 	tc.Savepoints = append(tc.Savepoints, record)
 }
 
+func (tc *TransactionContext) removeSavepoints(start, end int) {
+	tc.Savepoints = slices.Delete(tc.Savepoints, start, end)
+	if len(tc.Savepoints) == 0 && tc.RowVersions != nil {
+		tc.RowVersions.ReleaseSavepoints()
+	}
+}
+
 // DeleteSavepoint deletes the savepoint, return false indicate the savepoint name doesn't exists.
 func (tc *TransactionContext) DeleteSavepoint(name string) bool {
 	name = strings.ToLower(name)
 	for i, sp := range tc.Savepoints {
 		if sp.Name == name {
-			tc.Savepoints = slices.Delete(tc.Savepoints, i, i+1)
+			tc.removeSavepoints(i, i+1)
 			return true
 		}
 	}
@@ -544,7 +551,7 @@ func (tc *TransactionContext) ReleaseSavepoint(name string) bool {
 	name = strings.ToLower(name)
 	for i, sp := range tc.Savepoints {
 		if sp.Name == name {
-			tc.Savepoints = slices.Delete(tc.Savepoints, i, len(tc.Savepoints))
+			tc.removeSavepoints(i, len(tc.Savepoints))
 			return true
 		}
 	}

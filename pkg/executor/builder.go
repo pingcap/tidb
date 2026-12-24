@@ -6370,7 +6370,7 @@ func (b *executorBuilder) buildBatchPointGet(plan *physicalop.BatchPointGetPlan)
 		b.err = err
 		return nil
 	}
-	e.recordVersion = pointVersionRecorder(b.sctx, plan.TblInfo, e.lock, b.inputs)
+	e.recordVersion = pointVersionRecorder(&e.BaseExecutor, plan.TblInfo, e.lock, b.inputs)
 	if e.recordVersion == nil && plan.TblInfo.TableCacheStatusType == model.TableCacheStatusEnable {
 		if err := validateCachedTableSchema(plan.Schema()); err != nil {
 			b.err = err

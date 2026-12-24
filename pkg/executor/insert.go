@@ -215,11 +215,11 @@ func (e *InsertExec) updateDupRow(
 	txn kv.Transaction,
 	row toBeCheckedRow,
 	handle kv.Handle,
-	_ []*expression.Assignment,
+	raw []byte,
 	dupKeyCheck table.DupKeyCheckMode,
 	autoColIdx int,
 ) error {
-	oldRow, err := e.getOldRow(ctx, txn, row.t, handle, nil)
+	oldRow, err := e.getOldRow(ctx, txn, row.t, handle, raw)
 	if err != nil {
 		return err
 	}
@@ -279,14 +279,18 @@ func (e *InsertExec) batchUpdateDupRows(ctx context.Context, newRows [][]types.D
 	}
 
 	for i, r := range toBeCheckedRows {
+		var onInsert kv.RowVersions
 		if r.handleKey != nil {
-			handle, err := tablecodec.DecodeRowKey(r.handleKey.newKey)
-			if err != nil {
-				return err
-			}
-
-			err = e.updateDupRow(ctx, i, txn, r, handle, e.OnDuplicate, updateDupKeyCheck, autoColIdx)
+			var entry kv.ValueEntry
+			entry, onInsert, err = tables.ProbeInputRow(ctx, txn, r.t, r.handleKey.newKey, true)
 			if err == nil {
+				handle, err := tablecodec.DecodeRowKey(r.handleKey.newKey)
+				if err != nil {
+					return err
+				}
+				if err := e.updateDupRow(ctx, i, txn, r, handle, entry.Value, updateDupKeyCheck, autoColIdx); err != nil {
+					return err
+				}
 				continue
 			}
 			if !kv.IsErrNotFound(err) {
@@ -302,7 +306,7 @@ func (e *InsertExec) batchUpdateDupRows(ctx context.Context, newRows [][]types.D
 			if handle == nil {
 				continue
 			}
-			err = e.updateDupRow(ctx, i, txn, r, handle, e.OnDuplicate, updateDupKeyCheck, autoColIdx)
+			err = e.updateDupRow(ctx, i, txn, r, handle, nil, updateDupKeyCheck, autoColIdx)
 			if err != nil {
 				if kv.IsErrNotFound(err) {
 					// Data index inconsistent? A unique key provide the handle information, but the
@@ -319,13 +323,20 @@ func (e *InsertExec) batchUpdateDupRows(ctx context.Context, newRows [][]types.D
 			break
 		}
 
-		// If row was checked with no duplicate keys,
-		// we should do insert the row,
-		// and key-values should be filled back to dupOldRowValues for the further row check,
-		// due to there may be duplicate keys inside the insert statement.
 		if newRows[i] != nil {
-			err := e.addRecord(ctx, newRows[i], addRecordDupKeyCheck)
-			if err != nil {
+			if err := e.addRecord(ctx, newRows[i], addRecordDupKeyCheck); err != nil {
+				return err
+			}
+		} else if onInsert != nil {
+			// A unique-key conflict can move the old row to the proposed handle.
+			if _, err := txn.GetMemBuffer().GetLocal(ctx, r.handleKey.newKey); kv.IsErrNotFound(err) {
+				continue
+			} else if err != nil {
+				return err
+			}
+		}
+		if onInsert != nil {
+			if err := onInsert.Observe(r.handleKey.newKey, 0); err != nil {
 				return err
 			}
 		}

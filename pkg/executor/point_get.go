@@ -95,7 +95,7 @@ func (b *executorBuilder) buildPointGet(p *physicalop.PointGetPlan) exec.Executo
 	e.SetInitCap(1)
 	e.SetMaxChunkSize(1)
 	e.Init(p)
-	e.recordVersion = pointVersionRecorder(b.sctx, p.TblInfo, e.lock, b.inputs)
+	e.recordVersion = pointVersionRecorder(&e.BaseExecutor, p.TblInfo, e.lock, b.inputs)
 
 	snapshotTS, err := b.getSnapshotTS()
 	if err != nil {
@@ -199,7 +199,7 @@ func (e *PointGetExecutor) Recreated(p *physicalop.PointGetPlan, ctx sessionctx.
 	e.indexUsageReporter = buildIndexUsageReporter(ctx, p, false)
 
 	e.Init(p)
-	e.recordVersion = pointVersionRecorder(ctx, p.TblInfo, e.lock, nil)
+	e.recordVersion = pointVersionRecorder(&e.BaseExecutor, p.TblInfo, e.lock, nil)
 	InitSnapshotWithSessCtx(e.snapshot, ctx, nil)
 }
 
@@ -753,15 +753,20 @@ func (e *PointGetExecutor) getValueFromLockCtx(ctx context.Context,
 }
 
 // Locking point reads consume the row directly. A DML parent can still filter it.
-func pointVersionRecorder(ctx sessionctx.Context, t *model.TableInfo, lock bool, inputs *inputVersions) func([]byte, uint64) error {
+func pointVersionRecorder(e *exec.BaseExecutor, t *model.TableInfo, lock bool, inputs *inputVersions) func([]byte, uint64) error {
 	if !kv.EnableExpectedRowVersion || t.TempTableType != model.TempTableNone {
 		return nil
 	}
 	if lock {
-		return ctx.GetSessionVars().ObserveRowVersion
+		return e.Ctx().GetSessionVars().ObserveRowVersion
 	}
 	if inputs != nil {
-		return inputs.stage
+		// A self-join can read the same table through a non-target alias.
+		for _, h := range inputs.targets[t.ID] {
+			if e.Schema().Contains(h.GetCol(0)) {
+				return inputs.stage
+			}
+		}
 	}
 	return nil
 }

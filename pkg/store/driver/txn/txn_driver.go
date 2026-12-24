@@ -113,6 +113,10 @@ func (txn *tikvTxn) LockKeysFunc(ctx context.Context, lockCtx *kv.LockCtx, fn fu
 		for _, key := range keysInput {
 			if tablecodec.IsRecordKey(key) {
 				if err := v.TakeReadVersion(key); err != nil {
+					// Complete the caller's lock bookkeeping even before entering client-go.
+					if fn != nil {
+						fn()
+					}
 					return err
 				}
 			}

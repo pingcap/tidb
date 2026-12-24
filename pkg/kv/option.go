@@ -136,6 +136,7 @@ type RowVersions interface {
 	FinishStatement(commit bool, participates func([]byte) bool)
 	Savepoint() int
 	Restore(int)
+	ReleaseSavepoints()
 }
 
 // TxnSizeLimits is the argument type for `SizeLimits` option

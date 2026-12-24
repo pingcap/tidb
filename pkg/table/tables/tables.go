@@ -737,18 +737,18 @@ func checkTempTableSize(tmpTable tblctx.TemporaryTableHandler, sizeLimit int64) 
 
 // GetInputRow records the snapshot version used by a duplicate-key check.
 func GetInputRow(ctx context.Context, txn kv.Transaction, t table.Table, key kv.Key) (kv.ValueEntry, error) {
-	entry, versions, err := ProbeInputRow(ctx, txn, t, key)
-	if versions != nil {
-		if recordErr := versions.Observe(key, entry.CommitTS); recordErr != nil {
+	entry, missing, err := ProbeInputRow(ctx, txn, t, key, true)
+	if missing != nil {
+		if recordErr := missing.Observe(key, 0); recordErr != nil {
 			return kv.ValueEntry{}, recordErr
 		}
 	}
 	return entry, err
 }
 
-// ProbeInputRow returns a tracker only for a snapshot hit or miss. INSERT IGNORE
-// decides whether to record the version after checking all unique keys.
-func ProbeInputRow(ctx context.Context, txn kv.Transaction, t table.Table, key kv.Key) (kv.ValueEntry, kv.RowVersions, error) {
+// ProbeInputRow records a snapshot hit if the caller uses the existing row.
+// Only a snapshot miss returns a tracker, for use if the proposed key is written.
+func ProbeInputRow(ctx context.Context, txn kv.Transaction, t table.Table, key kv.Key, observeHit bool) (kv.ValueEntry, kv.RowVersions, error) {
 	var versions any
 	if kv.EnableExpectedRowVersion && t.Meta().TempTableType == model.TempTableNone {
 		versions = txn.GetOption(kv.ExpectedRowVersions)
@@ -766,8 +766,11 @@ func ProbeInputRow(ctx context.Context, txn kv.Transaction, t table.Table, key k
 		return entry, nil, err
 	}
 	entry, err = txn.GetSnapshot().Get(ctx, key, kv.WithReturnCommitTS())
-	if (err == nil && entry.CommitTS != 0) || kv.IsErrNotFound(err) {
+	if kv.IsErrNotFound(err) {
 		return entry, versions.(kv.RowVersions), err
+	}
+	if err == nil && observeHit && entry.CommitTS != 0 {
+		err = versions.(kv.RowVersions).Observe(key, entry.CommitTS)
 	}
 	return entry, nil, err
 }
