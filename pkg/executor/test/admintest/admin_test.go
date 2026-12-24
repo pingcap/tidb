@@ -2978,6 +2978,20 @@ func TestFastAdminCheckPropagateSessionVarsToSysSession(t *testing.T) {
 		tk.MustExec("set time_zone = ?", tz)
 		tk.MustExec("admin check index t_partial idx")
 	}
+
+	// The check must not change whether the caller can use invisible indexes.
+	tk.MustExec("create table t_invisible (a int, key idx(a) invisible)")
+	tk.MustExec("insert into t_invisible values (1)")
+	query := "select a from t_invisible force index(idx) where a = 1"
+	tk.MustExec("set tidb_opt_use_invisible_indexes = on")
+	tk.MustQuery(query).Check(testkit.Rows("1"))
+	tk.MustExec("admin check table t_invisible")
+	tk.MustQuery("select @@tidb_opt_use_invisible_indexes").Check(testkit.Rows("1"))
+	tk.MustQuery(query).Check(testkit.Rows("1"))
+	tk.MustExec("set tidb_opt_use_invisible_indexes = off")
+	tk.MustGetErrCode(query, mysql.ErrKeyDoesNotExist)
+	tk.MustExec("admin check table t_invisible")
+	tk.MustGetErrCode(query, mysql.ErrKeyDoesNotExist)
 }
 
 func TestFastAdminCheckMVHashPushdown(t *testing.T) {
