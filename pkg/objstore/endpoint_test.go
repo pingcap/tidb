@@ -204,7 +204,7 @@ func TestAzureAccountName(t *testing.T) {
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					storage := &url.URL{Scheme: scheme, Host: "container", Path: "/data.csv", RawQuery: tc.query}
-					allowed, err := allowedCloudStorageEndpoint(storage, "*.example.com")
+					allowed, err := isAllowedEndpoint(storage, "*.example.com")
 					require.NoError(t, err)
 					require.Equal(t, tc.allowed, allowed)
 					require.Equal(t, tc.query, storage.RawQuery)
@@ -214,7 +214,7 @@ func TestAzureAccountName(t *testing.T) {
 	}
 	t.Run("other providers", func(t *testing.T) {
 		storage := &url.URL{Scheme: "s3", Host: "bucket", RawQuery: "account-name=invalid_name"}
-		allowed, err := allowedCloudStorageEndpoint(storage, "")
+		allowed, err := isAllowedEndpoint(storage, "")
 		require.NoError(t, err)
 		require.True(t, allowed)
 	})

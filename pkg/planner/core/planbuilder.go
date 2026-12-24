@@ -4935,7 +4935,7 @@ func (b *PlanBuilder) parseImportSource(path string) (*url.URL, error) {
 		return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(importdef.ImportIntoDataSource, "invalid storage URL")
 	}
 	if !objstore.IsLocal(u) {
-		allowed, err := objstore.IsAllowedCloudStorageEndpoint(u, b.ctx.GetSessionVars().GlobalVarsAccessor)
+		allowed, err := objstore.IsAllowedEndpoint(u, b.ctx.GetSessionVars().GlobalVarsAccessor)
 		if err != nil {
 			return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(importdef.ImportIntoDataSource, "invalid storage URL query")
 		}

@@ -910,7 +910,7 @@ func (p *Plan) initOptions(ctx context.Context, seCtx sessionctx.Context, option
 			if err != nil {
 				return exeerrors.ErrInvalidOptionVal.FastGenByArgs(opt.Name)
 			}
-			allowed, err := objstore.IsAllowedCloudStorageEndpoint(u, seCtx.GetSessionVars().GlobalVarsAccessor)
+			allowed, err := objstore.IsAllowedEndpoint(u, seCtx.GetSessionVars().GlobalVarsAccessor)
 			if err != nil {
 				return exeerrors.ErrInvalidOptionVal.FastGenByArgs(opt.Name)
 			}

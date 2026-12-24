@@ -78,10 +78,10 @@ func Normalize(value string) (string, bool) {
 	return strings.Join(patterns, ","), true
 }
 
-// Allowed matches the endpoint hostname against the built-ins and normalized
+// IsAllowed matches the endpoint hostname against the built-ins and normalized
 // additional hosts. "*" matches all valid hosts, including IPs and single-label
 // names. "*.example.com" matches subdomains at any depth, never the apex.
-func Allowed(raw, additional string) bool {
+func IsAllowed(raw, additional string) bool {
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil {
 		return false

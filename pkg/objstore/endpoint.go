@@ -25,20 +25,20 @@ import (
 
 var azureAccountName = regexp.MustCompile(`^[a-z0-9]{3,24}$`)
 
-// IsAllowedCloudStorageEndpoint uses the current global setting of the calling
+// IsAllowedEndpoint uses the current global setting of the calling
 // session's keyspace, including for sessions opened before SET GLOBAL.
-func IsAllowedCloudStorageEndpoint(storage *url.URL, vars variable.GlobalVarAccessor) (bool, error) {
+func IsAllowedEndpoint(storage *url.URL, vars variable.GlobalVarAccessor) (bool, error) {
 	additional, err := vars.GetGlobalSysVar(vardef.TiDBCloudStorageAllowedEndpoints)
 	if err != nil {
 		return false, err
 	}
-	return allowedCloudStorageEndpoint(storage, additional)
+	return isAllowedEndpoint(storage, additional)
 }
 
-// allowedCloudStorageEndpoint checks every spelling and occurrence of endpoint before the storage
+// isAllowedEndpoint checks every spelling and occurrence of endpoint before the storage
 // parser selects a value. An empty endpoint selects the provider default.
 // For Azure's default endpoint, it also validates supplied account names.
-func allowedCloudStorageEndpoint(storage *url.URL, additional string) (bool, error) {
+func isAllowedEndpoint(storage *url.URL, additional string) (bool, error) {
 	values, err := ParseQuery(storage)
 	if err != nil {
 		return false, err
@@ -52,7 +52,7 @@ func allowedCloudStorageEndpoint(storage *url.URL, additional string) (bool, err
 		for _, raw := range endpoints {
 			if raw == "" {
 				hasEmptyEndpoint = true
-			} else if !endpoint.Allowed(raw, additional) {
+			} else if !endpoint.IsAllowed(raw, additional) {
 				return false, nil
 			}
 		}
