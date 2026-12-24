@@ -99,6 +99,10 @@ type IndexLookUpJoin struct {
 
 	// OuterKeyBounds (PROTOTYPE) tell which outer rows need no lookup, see OuterKeyBound.
 	OuterKeyBounds []*OuterKeyBound
+	// OuterKeyBoundEmptyEndsJoin (PROTOTYPE) is set for a join that returns only
+	// matched rows: when a bound shows that no inner row can match, the join
+	// ends without reading the outer side.
+	OuterKeyBoundEmptyEndsJoin bool
 	// HelperExec (PROTOTYPE) produces the whole inner side on its own. It runs in the
 	// background while the inner workers look the inner side up per outer batch; when it
 	// finishes, helper is set and the inner workers answer from it instead.
@@ -1004,6 +1008,16 @@ func newList(e exec.Executor) *chunk.List {
 // buildTask builds a lookUpJoinTask and read Outer rows.
 // When err is not nil, task must not be nil to send the error to the main thread via task.
 func (ow *outerWorker) buildTask(ctx context.Context) (*lookUpJoinTask, error) {
+	if ow.lookup.OuterKeyBoundEmptyEndsJoin {
+		for _, b := range ow.lookup.OuterKeyBounds {
+			if err := b.evaluate(); err != nil {
+				return &lookUpJoinTask{doneCh: make(chan error, 1)}, err
+			}
+			if b.empty {
+				return nil, nil
+			}
+		}
+	}
 	requiredRows := 0
 	reservedRows := 0
 	if ow.lookup.AdaptiveLimitController != nil {

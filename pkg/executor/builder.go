@@ -4149,6 +4149,7 @@ func (b *executorBuilder) buildIndexLookUpJoin(v *physicalop.PhysicalIndexJoin) 
 		b.err = err
 		return nil
 	}
+	e.OuterKeyBoundEmptyEndsJoin = v.JoinType == base.InnerJoin || v.JoinType == base.SemiJoin
 	colsFromChildren := v.Schema().Columns
 	if v.JoinType == base.LeftOuterSemiJoin || v.JoinType == base.AntiLeftOuterSemiJoin {
 		colsFromChildren = colsFromChildren[:len(colsFromChildren)-1]

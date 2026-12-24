@@ -112,6 +112,7 @@ func attachPKRangeProbesToTableReader(sctx base.PlanContext, reader *physicalop.
 			if sel, ok := parent.(*physicalop.PhysicalSelection); ok {
 				conds = append(conds, sel.Conditions...)
 			}
+			conds = append(conds, ts.PKProbeConds...)
 			probes := buildPKRangeProbes(sctx, ts, conds, pkRangeProbeScanRows(ts))
 			// Conditions the scan's own range already applies can't narrow it.
 			ts.PKRangeProbes = slices.DeleteFunc(probes, func(p *physicalop.PKRangeProbe) bool {
@@ -154,6 +155,7 @@ func attachPKRangeProbesToIndexLookUp(sctx base.PlanContext, reader *physicalop.
 			conds = append(conds, sel.Conditions...)
 		}
 	}
+	conds = append(conds, ts.PKProbeConds...)
 	scanRows := is.StatsInfo().RowCount
 	if ts.TblColHists != nil && reader.PushedLimit == nil {
 		// A LIMIT above lowers the estimate of the index scan, which can still
@@ -402,6 +404,9 @@ func attachJoinKeyProbes(sctx base.PlanContext, join *physicalop.PhysicalIndexJo
 	default:
 		// A union scan among others: the transaction's own writes aren't in the index.
 		return
+	}
+	if ts != nil {
+		conds = append(conds, ts.PKProbeConds...)
 	}
 	hinted := ts != nil && ts.PKFilterHinted
 	if !hinted && !sctx.GetSessionVars().AllowGeneratePKFilter {
