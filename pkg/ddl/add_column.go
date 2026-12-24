@@ -562,8 +562,12 @@ func columnDefToCol(ctx *metabuild.Context, offset int, colDef *ast.ColumnDef, o
 					return nil, nil, errors.Trace(err)
 				}
 			case ast.ColumnOptionGenerated:
+				normalizedExpr, err := normalizeGeneratedColumnWeekMode(ctx.GetExprCtx().GetEvalCtx(), v.Expr)
+				if err != nil {
+					return nil, nil, errors.Trace(err)
+				}
 				sb.Reset()
-				err = v.Expr.Restore(restoreCtx)
+				err = normalizedExpr.Restore(restoreCtx)
 				if err != nil {
 					return nil, nil, errors.Trace(err)
 				}
