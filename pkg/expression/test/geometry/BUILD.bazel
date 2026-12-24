@@ -1,0 +1,31 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_test")
+
+go_test(
+    name = "geometry_test",
+    timeout = "short",
+    srcs = [
+        "distance_test.go",
+        "geometry_test.go",
+        "main_test.go",
+        "measurement_test.go",
+        "point_test.go",
+    ],
+    flaky = True,
+    shard_count = 35,
+    deps = [
+        "//pkg/config",
+        "//pkg/errno",
+        "//pkg/parser/mysql",
+        "//pkg/parser/terror",
+        "//pkg/session",
+        "//pkg/testkit",
+        "//pkg/testkit/testmain",
+        "//pkg/testkit/testsetup",
+        "//pkg/types",
+        "//pkg/util/geocodec",
+        "@com_github_pingcap_errors//:errors",
+        "@com_github_stretchr_testify//require",
+        "@com_github_tikv_client_go_v2//tikv",
+        "@org_uber_go_goleak//:goleak",
+    ],
+)

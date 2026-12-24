@@ -629,7 +629,7 @@ func (b *baseFunctionClass) verifyArgsByCount(l int) error {
 // VerifyArgsWrapper verifies a function by its name and the count of the arguments.
 // Note that this function assumes that the function is supported.
 func VerifyArgsWrapper(name string, l int) error {
-	f, ok := funcs[name]
+	f, ok := lookupFunctionClass(name)
 	if !ok {
 		return nil
 	}
@@ -1036,15 +1036,59 @@ var funcs = map[string]functionClass{
 	ast.SetVal:  &setValFunctionClass{baseFunctionClass{ast.SetVal, 2, 2}},
 }
 
+// geometryFuncs exist only while types.GeometryEnabled is set, and take GEOMETRY arguments in
+// the stored format. Each must also be in IllegalFunctions4GeneratedColumns.
+var geometryFuncs = map[string]functionClass{
+	ast.StGeomFromText:     &stGeomFromTextFunctionClass{baseFunctionClass{ast.StGeomFromText, 1, 3}},
+	ast.StGeometryFromText: &stGeomFromTextFunctionClass{baseFunctionClass{ast.StGeometryFromText, 1, 3}},
+	ast.StGeomFromWKB:      &stGeomFromWKBFunctionClass{baseFunctionClass{ast.StGeomFromWKB, 1, 3}},
+	ast.StGeometryFromWKB:  &stGeomFromWKBFunctionClass{baseFunctionClass{ast.StGeometryFromWKB, 1, 3}},
+	ast.StGeomFromEWKB:     &stGeomFromEWKBFunctionClass{baseFunctionClass{ast.StGeomFromEWKB, 1, 1}},
+	ast.StGeomFromEWKT:     &stGeomFromEWKTFunctionClass{baseFunctionClass{ast.StGeomFromEWKT, 1, 1}},
+	ast.StAsText:           &stAsTextFunctionClass{baseFunctionClass{ast.StAsText, 1, 2}},
+	ast.StAsWKT:            &stAsTextFunctionClass{baseFunctionClass{ast.StAsWKT, 1, 2}},
+	ast.StAsBinary:         &stAsBinaryFunctionClass{baseFunctionClass{ast.StAsBinary, 1, 2}},
+	ast.StAsWKB:            &stAsBinaryFunctionClass{baseFunctionClass{ast.StAsWKB, 1, 2}},
+	ast.StAsEWKB:           &stAsEWKBFunctionClass{baseFunctionClass{ast.StAsEWKB, 1, 1}},
+	ast.StAsEWKT:           &stAsEWKTFunctionClass{baseFunctionClass{ast.StAsEWKT, 1, 1}},
+	ast.GeomPoint:          &pointFunctionClass{baseFunctionClass{ast.GeomPoint, 2, 2}},
+	ast.StSRID:             &stSRIDFunctionClass{baseFunctionClass{ast.StSRID, 1, 2}},
+	ast.StX:                &stPointCoordinateFunctionClass{baseFunctionClass{ast.StX, 1, 2}},
+	ast.StY:                &stPointCoordinateFunctionClass{baseFunctionClass{ast.StY, 1, 2}},
+	ast.StLatitude:         &stPointCoordinateFunctionClass{baseFunctionClass{ast.StLatitude, 1, 2}},
+	ast.StLongitude:        &stPointCoordinateFunctionClass{baseFunctionClass{ast.StLongitude, 1, 2}},
+	ast.StMakePoint:        &stPointConstructorFunctionClass{baseFunctionClass{ast.StMakePoint, 2, 4}},
+	ast.StPoint:            &stPointConstructorFunctionClass{baseFunctionClass{ast.StPoint, 2, 3}},
+	ast.StSetSRID:          &stSRIDFunctionClass{baseFunctionClass{ast.StSetSRID, 2, 2}},
+	ast.StZ:                &stPointOrdinateFunctionClass{baseFunctionClass{ast.StZ, 1, 1}},
+	ast.StM:                &stPointOrdinateFunctionClass{baseFunctionClass{ast.StM, 1, 1}},
+	ast.StHasZ:             &stDimensionsFunctionClass{baseFunctionClass{ast.StHasZ, 1, 1}},
+	ast.StHasM:             &stDimensionsFunctionClass{baseFunctionClass{ast.StHasM, 1, 1}},
+	ast.StCoordDim:         &stDimensionsFunctionClass{baseFunctionClass{ast.StCoordDim, 1, 1}},
+	ast.StDistance:         &stDistanceFunctionClass{baseFunctionClass{ast.StDistance, 2, 2}},
+	ast.StDistanceSphere:   &stDistanceSphereFunctionClass{baseFunctionClass{ast.StDistanceSphere, 2, 3}},
+	ast.StLength:           &stLengthFunctionClass{baseFunctionClass{ast.StLength, 1, 1}},
+}
+
+// TODO(#72188): once geometry is enabled, move geometryFuncs into funcs, look up funcs directly
+// again, and keep only the names of geometryFuncs, for WrapGeometryArgs.
+func lookupFunctionClass(name string) (functionClass, bool) {
+	fc, ok := funcs[name]
+	if !ok && types.GeometryEnabled {
+		fc, ok = geometryFuncs[name]
+	}
+	return fc, ok
+}
+
 // IsFunctionSupported check if given function name is a builtin sql function.
 func IsFunctionSupported(name string) bool {
-	_, ok := funcs[name]
+	_, ok := lookupFunctionClass(name)
 	return ok
 }
 
 // GetDisplayName translate a function name to its display name
 func GetDisplayName(name string) string {
-	if funClass, ok := funcs[name]; ok {
+	if funClass, ok := lookupFunctionClass(name); ok {
 		if funClass, ok := funClass.(functionClassWithName); ok {
 			return funClass.getDisplayName()
 		}
@@ -1075,6 +1119,11 @@ func GetBuiltinList() []string {
 			continue
 		}
 		res = append(res, funcName)
+	}
+	if types.GeometryEnabled {
+		for funcName := range geometryFuncs {
+			res = append(res, funcName)
+		}
 	}
 
 	extensionFuncs.Range(func(key, _ any) bool {

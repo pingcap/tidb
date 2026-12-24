@@ -2427,8 +2427,8 @@ func (b *PlanBuilder) getMustAnalyzedColumns(tbl *resolve.TableNameW, cols *calc
 				// for an index in state WriteReorg, we can only analyze it under variable EnableDDLAnalyze is on.
 				indexStateAnalyzable := idx.State == model.StatePublic ||
 					(idx.State == model.StateWriteReorganization && b.ctx.GetSessionVars().EnableDDLAnalyzeExecOpt)
-				// for mv index and ci index fail it first, then analyze those analyzable indexes.
-				if idx.MVIndex || idx.IsColumnarIndex() || !indexStateAnalyzable {
+				// for mv index, ci index and indexes depending on geometry columns fail it first, then analyze those analyzable indexes.
+				if idx.MVIndex || idx.IsColumnarIndex() || !indexStateAnalyzable || handleutil.IndexDependsOnGeometry(idx, tblInfo) {
 					continue
 				}
 				for _, idxCol := range idx.Columns {
@@ -2686,7 +2686,8 @@ func getModifiedIndexesInfoForAnalyze(
 			specialGlobalIdxsInfo = append(specialGlobalIdxsInfo, originIdx)
 			continue
 		}
-		if originIdx.MVIndex {
+		// The samples hold no geometry values, so these are analyzed from their own entries.
+		if originIdx.MVIndex || handleutil.IndexDependsOnGeometry(originIdx, tblInfo) {
 			independentIdxsInfo = append(independentIdxsInfo, originIdx)
 			continue
 		}
@@ -2708,6 +2709,17 @@ func getModifiedIndexesInfoForAnalyze(
 		idxsInfo = append(idxsInfo, idx)
 	}
 	return idxsInfo, independentIdxsInfo, specialGlobalIdxsInfo
+}
+
+// filterGeometryColumns ignores tidb_analyze_skip_column_types: statistics over geometry
+// bytes do not help estimation.
+func filterGeometryColumns(origin []*model.ColumnInfo, tblInfo *model.TableInfo) (result []*model.ColumnInfo) {
+	for _, colInfo := range origin {
+		if !handleutil.ColumnDependsOnGeometry(colInfo, tblInfo) {
+			result = append(result, colInfo)
+		}
+	}
+	return result
 }
 
 // filterSkipColumnTypes filters out columns whose types are in the skipTypes list.
@@ -2917,6 +2929,9 @@ func (b *PlanBuilder) buildAnalyzeFullSamplingTask(
 			if colsInfo, ok := colsInfoMap[physicalID]; ok {
 				execColsInfo = colsInfo
 			}
+			// First, so filterSkipColumnTypes keeps stored columns computed from geometry; and not
+			// in skipColsInfo, whose virtual columns the executor computes from the columns read.
+			execColsInfo = filterGeometryColumns(execColsInfo, tbl.TableInfo)
 			var skipColsInfo []*model.ColumnInfo
 			execColsInfo, skipColsInfo = b.filterSkipColumnTypes(execColsInfo, tbl, &mustAnalyzedCols)
 			allColumns := len(tbl.TableInfo.Columns) == len(execColsInfo)

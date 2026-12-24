@@ -47,6 +47,8 @@ func TestError(t *testing.T) {
 		ErrInvalidWeekModeFormat,
 		ErrWrongValue,
 		ErrSRSNotFound,
+		ErrCantCreateGeometryObject,
+		ErrWrongSRIDForColumn,
 	}
 
 	for _, err := range kvErrs {
