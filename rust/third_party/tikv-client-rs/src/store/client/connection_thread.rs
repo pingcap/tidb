@@ -363,6 +363,8 @@ async fn dial(
 
 #[cfg(test)]
 mod tests {
+    mod store_switch;
+
     use super::*;
     use std::cell::RefCell;
     use std::future::{poll_fn, Future};
@@ -375,7 +377,7 @@ mod tests {
     }
 
     /// A thread with its own reactor, as an embedder's worker has.
-    pub(super) fn with_reactor<T>(f: impl FnOnce(&tokio::runtime::Runtime) -> T) -> T {
+    fn with_reactor<T>(f: impl FnOnce(&tokio::runtime::Runtime) -> T) -> T {
         set_local_reactor(|| LOCAL.with(|local| local.borrow().clone()));
         let runtime = Builder::new_current_thread().enable_all().build().unwrap();
         LOCAL.with(|local| *local.borrow_mut() = Some(runtime.handle().clone()));
@@ -747,6 +749,3 @@ mod tests {
         shared.block_on(server.stop()).unwrap();
     }
 }
-
-#[cfg(test)]
-mod store_switch;
