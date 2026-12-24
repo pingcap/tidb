@@ -2976,9 +2976,10 @@ func (a *ExecStmt) prepareRunaway(ctx context.Context, rm *runaway.Manager) (con
 	if ru == nil {
 		ru = util.NewRUDetails()
 	}
-	// Binary prepared execution already shares the same counter.
+	// Text retries report each attempt separately. Binary prepared execution
+	// already shares the same counter and needs no offset.
 	if prior.ru != nil && prior.ru != ru {
-		ru.Merge(prior.ru)
+		checker.SetPriorWriteRU(prior.ru)
 	}
 	w := checker.NewWriteChecker(ctx, ru, func() {
 		// The background monitor runs in a separate goroutine, so it cannot

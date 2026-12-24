@@ -1764,7 +1764,7 @@ func TestTiFlashFallback(t *testing.T) {
 	require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/store/mockstore/unistore/BatchCopRpcErrtiflash0", "return(\"tiflash0\")"))
 	testFallbackWork(t, tk, cc, "select count(*) from t")
 	if kerneltype.IsClassic() {
-		t.Run("write processed keys", func(t *testing.T) {
+		t.Run("write accounting", func(t *testing.T) {
 			tk := testkit.NewTestKit(t, store)
 			tk.MustExec("use test")
 			tk.MustExec("set sql_mode='', tidb_allow_fallback_to_tikv='tiflash', tidb_allow_batch_cop=1, tidb_allow_mpp=0, tidb_allow_tiflash_cop=on")
@@ -1787,6 +1787,7 @@ func TestTiFlashFallback(t *testing.T) {
 			require.NoError(t, err)
 			require.ErrorContains(t, conn.executePlanCacheStmt(t.Context(), stmt, nil, false), "ProcessedKeys = 110(100)")
 			tk.MustQuery("select * from dst").Check(testkit.Rows())
+			testWriteFallbackRUReporting(t, tk, conn)
 		})
 	}
 	require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/store/mockstore/unistore/BatchCopRpcErrtiflash0"))

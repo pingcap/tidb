@@ -533,6 +533,20 @@ func TestWriteRunawayCommitAdmission(t *testing.T) {
 		}
 		require.Equal(t, 60.0, w.RUDetails.WRU())
 	}
+	t.Run("prior write RU survives transaction replay", func(t *testing.T) {
+		w := makeChecker(rmpb.RunawayAction_Kill)
+		w.manager.ResourceGroupCtl, _ = newCountingGroupController(t)
+		w.SetPriorWriteRU(util.NewRUDetailsWith(20, 9, time.Second))
+		require.NoError(t, w.CheckThresholds(nil, 0, nil)) // 29 prior + 70 current
+		w.Finish()
+
+		replay := w.NewWriteChecker(t.Context(), w.RUDetails, nil, "")
+		defer replay.Finish()
+		replay.RUDetails.Update(&rmpb.Consumption{RRU: 1}, 0)
+		err := replay.CheckThresholds(nil, 0, nil)
+		require.ErrorContains(t, err, util.NewRUDetailsWith(31, 69, time.Second).String())
+		require.Equal(t, util.NewRUDetailsWith(11, 60, 0).String(), replay.RUDetails.String())
+	})
 	t.Run("cop deadline during write execution", func(t *testing.T) {
 		w := makeChecker(rmpb.RunawayAction_Kill)
 		w.deadline = time.Now().Add(5 * time.Second)

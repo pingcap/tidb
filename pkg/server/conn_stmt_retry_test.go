@@ -242,6 +242,7 @@ func TestRunawayTiFlashFallback(t *testing.T) {
 			tk.MustExec("set tidb_allow_fallback_to_tikv='tiflash'")
 			se := &stmtAttemptSession{Session: tk.Session(), vars: tk.Session().GetSessionVars()}
 			attempts := 0
+			var retryRU *clientutil.RUDetails
 			se.executeStmt = func(ctx context.Context, stmt ast.StmtNode) (sqlexec.RecordSet, error) {
 				attempts++
 				ru, ok := ctx.Value(clientutil.RUDetailsCtxKey).(*clientutil.RUDetails)
@@ -253,6 +254,7 @@ func TestRunawayTiFlashFallback(t *testing.T) {
 					return nil, storeerr.ErrTiFlashServerTimeout
 				}
 				ru.Merge(clientutil.NewRUDetailsWith(50, 0, 0))
+				retryRU = ru
 				return tk.Session().ExecuteStmt(ctx, stmt)
 			}
 			cc := &clientConn{
@@ -278,6 +280,12 @@ func TestRunawayTiFlashFallback(t *testing.T) {
 			require.Equal(t, 2, attempts)
 			require.True(t, exeerrors.ErrResourceGroupQueryRunawayInterrupted.Equal(err), "%v", err)
 			require.ErrorContains(t, err, "estimated commit WRU")
+			// Only binary execution shares the reported RU across attempts.
+			if protocol == "prepared" {
+				require.GreaterOrEqual(t, retryRU.RRU(), 80.0)
+			} else {
+				require.Less(t, retryRU.RRU(), 80.0)
+			}
 			tk.MustQuery("select count(*) from dst_" + protocol).Check(testkit.Rows("0"))
 
 			if protocol == "text" {
@@ -288,6 +296,35 @@ func TestRunawayTiFlashFallback(t *testing.T) {
 			}
 		})
 	}
+}
+
+func testWriteFallbackRUReporting(t *testing.T, tk *testkit.TestKit, cc *clientConn) {
+	tk.MustExec("set @old_summary = @@global.tidb_enable_stmt_summary, @old_internal = @@global.tidb_stmt_summary_internal_query")
+	tk.MustExec("set global tidb_enable_stmt_summary=on, global tidb_stmt_summary_internal_query=on")
+	defer tk.MustExec("set global tidb_enable_stmt_summary=@old_summary, global tidb_stmt_summary_internal_query=@old_internal")
+	tk.MustExec("create table retry_ru_dst(v int)")
+	tk.MustExec("create resource group retry_ru_rg ru_per_sec=10000 query_limit=(ru=100 action=kill)")
+	tk.MustExec("set resource group retry_ru_rg")
+
+	se := &stmtAttemptSession{Session: tk.Session(), vars: tk.Session().GetSessionVars()}
+	attempts := 0
+	se.executeStmt = func(ctx context.Context, stmt ast.StmtNode) (sqlexec.RecordSet, error) {
+		attempts++
+		if attempts == 1 {
+			// Make the failed plan's cost distinguishable from the small TiKV scan and commit.
+			ru, ok := ctx.Value(clientutil.RUDetailsCtxKey).(*clientutil.RUDetails)
+			require.True(t, ok)
+			ru.Merge(clientutil.NewRUDetailsWith(40, 30, 0))
+		}
+		return tk.Session().ExecuteStmt(ctx, stmt)
+	}
+	cc.SetCtx(&TiDBContext{Session: se, stmts: make(map[int]*TiDBStatement)})
+	require.NoError(t, cc.handleQuery(t.Context(), "insert into retry_ru_dst select /*+ read_from_storage(tiflash[t]) */ sum(a) from t"))
+	require.Equal(t, 2, attempts)
+	tk.MustQuery("select * from retry_ru_dst").Check(testkit.Rows("1225"))
+	tk.MustQuery("select sum_errors, avg_request_unit_read >= 40, avg_request_unit_write >= 30 " +
+		"from information_schema.statements_summary where stmt_type='Insert' and digest_text like '%retry_ru_dst%' " +
+		"order by sum_errors desc").Check(testkit.Rows("1 1 1", "0 0 0"))
 }
 
 func TestRunawayReadRetry(t *testing.T) {

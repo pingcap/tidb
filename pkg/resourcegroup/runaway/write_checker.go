@@ -46,6 +46,14 @@ type WriteChecker struct {
 	cause      string
 }
 
+// SetPriorWriteRU snapshots the failed attempt for admission before publishing
+// the checker. Statement summaries and TopRU already recorded that attempt.
+func (r *Checker) SetPriorWriteRU(ru *util.RUDetails) {
+	if r.ruThreshold > 0 {
+		r.priorWriteRU = ru.Clone()
+	}
+}
+
 // NewWriteChecker binds a matched statement to its own cancellation callback.
 // BeforeExecutor must have completed before publishing the checker to KV workers.
 func (r *Checker) NewWriteChecker(ctx context.Context, ru *util.RUDetails, cancel func(), watchGroup string) *WriteChecker {
@@ -114,7 +122,7 @@ func (w *WriteChecker) observe(remaining float64) {
 	now := time.Now()
 	cause := w.exceedsThresholds(now, w.RUDetails, w.ProcessedKeys())
 	if cause == "" && remaining > 0 && w.ruThreshold > 0 {
-		actual := w.RUDetails.RRU() + w.RUDetails.WRU()
+		actual := w.totalRU(w.RUDetails)
 		if actual+remaining >= float64(w.ruThreshold) {
 			cause = fmt.Sprintf("Projected RU = %.2f actual + %.2f estimated commit WRU (limit %d)", actual, remaining, w.ruThreshold)
 		}

@@ -54,6 +54,9 @@ type Checker struct {
 	deadline               time.Time
 	ruThreshold            int64
 	processedKeysThreshold int64
+	// The checker survives transaction replay, so the failed server attempt
+	// contributes to the write budget exactly once across all replays.
+	priorWriteRU *util.RUDetails
 	// From the group runaway settings, which will be applied when a query lacks a specified watch rule.
 	settings *rmpb.RunawaySettings
 
@@ -461,6 +464,14 @@ func (t exceedCause) String() string {
 	}
 }
 
+func (r *Checker) totalRU(ru *util.RUDetails) float64 {
+	total := ru.RRU() + ru.WRU()
+	if r.priorWriteRU != nil {
+		total += r.priorWriteRU.RRU() + r.priorWriteRU.WRU()
+	}
+	return total
+}
+
 func (r *Checker) exceedsThresholds(now time.Time, ru *util.RUDetails, processedKeys int64) string {
 	until := r.deadline.Sub(now)
 	if !r.deadline.IsZero() && until <= 0 {
@@ -471,7 +482,12 @@ func (r *Checker) exceedsThresholds(now time.Time, ru *util.RUDetails, processed
 		}.String()
 	}
 
-	if ru != nil && r.ruThreshold != 0 && (int64(ru.WRU()+ru.RRU()) >= r.ruThreshold) {
+	if ru != nil && r.ruThreshold != 0 && int64(r.totalRU(ru)) >= r.ruThreshold {
+		// Only build combined details for the diagnostic, after crossing the limit.
+		if r.priorWriteRU != nil {
+			ru = ru.Clone()
+			ru.Merge(r.priorWriteRU)
+		}
 		return exceedCause{
 			cause:          exceedCauseRU,
 			actualValue:    ru.String(),
