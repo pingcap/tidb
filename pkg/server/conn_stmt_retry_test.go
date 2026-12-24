@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -37,8 +38,10 @@ import (
 	"github.com/pingcap/tidb/pkg/util/arena"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	contextutil "github.com/pingcap/tidb/pkg/util/context"
+	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/stretchr/testify/require"
+	clientutil "github.com/tikv/client-go/v2/util"
 )
 
 type stmtAttemptSession struct {
@@ -216,6 +219,69 @@ func TestRunStmtWithRetryRestoresState(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestRunawayTiFlashFallback(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip("commit RU estimation requires RU v1")
+	}
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create resource group fallback_rg ru_per_sec=10000 query_limit=(ru=100 action=kill)")
+	tk.MustExec("create table src(id int primary key)")
+	tk.MustExec("insert into src values (1)")
+	for _, protocol := range []string{"text", "prepared"} {
+		t.Run(protocol, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("set sql_mode=''")
+			tk.MustExec("create table dst_" + protocol + " (v blob)")
+			tk.MustExec("set resource group fallback_rg")
+			tk.MustExec("set tidb_allow_fallback_to_tikv='tiflash'")
+			se := &stmtAttemptSession{Session: tk.Session(), vars: tk.Session().GetSessionVars()}
+			attempts := 0
+			se.executeStmt = func(ctx context.Context, stmt ast.StmtNode) (sqlexec.RecordSet, error) {
+				attempts++
+				ru, ok := ctx.Value(clientutil.RUDetailsCtxKey).(*clientutil.RUDetails)
+				require.True(t, ok)
+				// Only the cumulative 30 + 50 read RU plus the estimated commit
+				// cost of the 28 KB row crosses the 100 RU limit.
+				if attempts == 1 {
+					ru.Merge(clientutil.NewRUDetailsWith(30, 0, 0))
+					return nil, storeerr.ErrTiFlashServerTimeout
+				}
+				ru.Merge(clientutil.NewRUDetailsWith(50, 0, 0))
+				return tk.Session().ExecuteStmt(ctx, stmt)
+			}
+			cc := &clientConn{
+				alloc:      arena.NewAllocator(1024),
+				chunkAlloc: chunk.NewAllocator(),
+				pkt:        packetio.NewForTest(bufio.NewWriter(bytes.NewBuffer(nil))),
+			}
+			cc.SetCtx(&TiDBContext{Session: se, stmts: make(map[int]*TiDBStatement)})
+			sql := "insert into dst_" + protocol + " select repeat('x', 28000) from src"
+			var err error
+			if protocol == "prepared" {
+				stmt, _, _, prepareErr := cc.ctx.Prepare(sql)
+				require.NoError(t, prepareErr)
+				err = cc.executePlanCacheStmt(t.Context(), stmt, nil, false)
+			} else {
+				err = cc.handleQuery(t.Context(), sql)
+			}
+			require.Equal(t, 2, attempts)
+			require.True(t, exeerrors.ErrResourceGroupQueryRunawayInterrupted.Equal(err), "%v", err)
+			require.ErrorContains(t, err, "estimated commit WRU")
+			tk.MustQuery("select count(*) from dst_" + protocol).Check(testkit.Rows("0"))
+
+			if protocol == "text" {
+				// Two statements in one COM_QUERY must each have a fresh RU budget.
+				cc.ctx.SetClientCapability(se.vars.ClientCapability | mysql.ClientMultiStatements)
+				require.NoError(t, cc.handleQuery(t.Context(), sql+"; "+sql))
+				tk.MustQuery("select count(*) from dst_text").Check(testkit.Rows("2"))
+			}
+		})
 	}
 }
 
