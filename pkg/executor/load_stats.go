@@ -22,9 +22,12 @@ import (
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/statistics/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 )
 
 var _ exec.Executor = &LoadStatsExec{}
@@ -87,10 +90,31 @@ func (e *LoadStatsInfo) Update(data []byte) error {
 	if jsonTbl.TableName == "" && jsonTbl.Version == 0 {
 		return nil
 	}
+	if err := e.checkPrivilege(jsonTbl.DatabaseName, jsonTbl.TableName); err != nil {
+		return err
+	}
 	do := domain.GetDomain(e.Ctx)
 	h := do.StatsHandle()
 	if h == nil {
 		return errors.New("Load Stats: handle is nil")
 	}
 	return h.Storage().LoadStatsFromJSON(context.Background(), e.Ctx.GetInfoSchema().(infoschema.InfoSchema), jsonTbl, 0)
+}
+
+// checkPrivilege requires the INSERT and SELECT privileges on the table, the same as ANALYZE TABLE.
+// The planner cannot do this check, because only the file contains the table name.
+func (e *LoadStatsInfo) checkPrivilege(dbName, tableName string) error {
+	pm := privilege.GetPrivilegeManager(e.Ctx)
+	user := e.Ctx.GetSessionVars().User
+	if pm == nil || user == nil {
+		return nil
+	}
+	activeRoles := e.Ctx.GetSessionVars().ActiveRoles
+	if !pm.RequestVerification(activeRoles, dbName, tableName, "", mysql.InsertPriv) {
+		return plannererrors.ErrTableaccessDenied.GenWithStackByArgs("INSERT", user.AuthUsername, user.AuthHostname, tableName)
+	}
+	if !pm.RequestVerification(activeRoles, dbName, tableName, "", mysql.SelectPriv) {
+		return plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user.AuthUsername, user.AuthHostname, tableName)
+	}
+	return nil
 }
