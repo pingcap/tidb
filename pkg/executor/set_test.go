@@ -33,6 +33,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
+	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/testkit"
@@ -1079,7 +1080,7 @@ func TestValidateSetVar(t *testing.T) {
 		const name = "executor_test_instance_var"
 		var value string
 		variable.RegisterSysVar(&variable.SysVar{
-			Name: name, Scope: vardef.ScopeInstance, Type: vardef.TypeStr,
+			Name: name, Scope: variable.ScopeInstance, Type: variable.TypeStr,
 			SetGlobal: func(_ context.Context, _ *variable.SessionVars, val string) error {
 				value = val
 				return nil

@@ -2657,14 +2657,6 @@ func TestMaskingPolicyExplainForConnection(t *testing.T) {
 	if israce.RaceEnabled {
 		return
 	}
-<<<<<<< HEAD
-=======
-	// This stress test checks plan redaction, not execution statistics. Live
-	// runtime statistics traverse tracker maps that the target session mutates.
-	root.MustExec("set @@tidb_enable_collect_execution_info=0")
-	target.MustQuery(plain).Check(testkit.Rows("1"))
-	require.Nil(t, target.Session().ShowProcess().RuntimeStatsColl)
->>>>>>> e033ce5590c (test: stabilize flaky TestSetVar and TestValidateSetVar (#75258))
 	var wg sync.WaitGroup
 	stop := make(chan struct{})
 	wg.Add(1)
