@@ -323,17 +323,34 @@ func DecodeFTSQueryClause(expr tipb.Expr) (QueryClause, error) {
 	return clause, nil
 }
 
-// FTSQueryPBMatchesScoringExpr reports whether candidate is the sole scoring
-// expression in root. Logical-AND nodes are traversed recursively so nested
-// CNF branches can contain the scoring expression. Non-matching sibling
-// branches are marked as filters, and the result is true only for exactly one
-// match.
+// FTSQueryPBMatchesScoringExpr marks the other conjuncts as filters only if
+// candidate is the unique scoring expression. A failed probe leaves root
+// unchanged so a later consumer can still bind to the same query.
 func FTSQueryPBMatchesScoringExpr(root *tipb.Expr, candidate tipb.Expr) bool {
-	matchCount, ok := matchFTSQueryPBAndMarkFilters(root, &candidate)
-	return ok && matchCount == 1
+	var filters []*tipb.Expr
+	count, ok := collectFTSQueryFilters(root, &candidate, &filters)
+	if !ok || count != 1 {
+		return false
+	}
+	// Encoding can fail on a malformed leaf. Prepare every update before
+	// changing any of the protobufs shared by projection and TopN.
+	values := make([][]byte, len(filters))
+	for i, filter := range filters {
+		val, err := encodeFTSFilter(filter)
+		if err != nil {
+			return false
+		}
+		values[i] = val
+	}
+	for i, filter := range filters {
+		filter.Val = values[i]
+	}
+	return true
 }
 
-func matchFTSQueryPBAndMarkFilters(root, candidate *tipb.Expr) (int, bool) {
+// Only AND allows a scoring expression to be selected independently of its
+// siblings. An OR or NOT subtree must match as a whole.
+func collectFTSQueryFilters(root, candidate *tipb.Expr, filters *[]*tipb.Expr) (int, bool) {
 	if root == nil {
 		return 0, false
 	}
@@ -345,47 +362,37 @@ func matchFTSQueryPBAndMarkFilters(root, candidate *tipb.Expr) (int, bool) {
 	}
 	count := 0
 	for _, child := range root.Children {
-		childCount, ok := matchFTSQueryPBAndMarkFilters(child, candidate)
+		childCount, ok := collectFTSQueryFilters(child, candidate, filters)
 		if !ok {
 			return 0, false
 		}
-		if childCount == 0 && !setFTSQueryPBScoreMode(child, FtsScoreModeFilter) {
-			return 0, false
+		if childCount == 0 {
+			*filters = append(*filters, child)
 		}
 		count += childCount
 	}
 	return count, true
 }
 
-func setFTSQueryPBScoreMode(expr *tipb.Expr, scoreMode string) bool {
-	if expr == nil {
-		return false
-	}
+func encodeFTSFilter(expr *tipb.Expr) ([]byte, error) {
 	if expr.Sig == tipb.ScalarFuncSig_FTSMatchWord {
 		clause, err := DecodeFTSQueryClause(*expr)
 		if err != nil {
-			return false
+			return nil, err
 		}
-		clause.ScoreMode = normalizeFTSScoreMode(scoreMode)
-		encoded, err := json.Marshal(&clause)
-		if err != nil {
-			return false
+		if clause.ScoreMode == FtsScoreModeFilter {
+			return expr.Val, nil
 		}
-		expr.Val = encoded
-		return true
+		clause.ScoreMode = FtsScoreModeFilter
+		return json.Marshal(&clause)
 	}
-	encoded, err := json.Marshal(struct {
+	return json.Marshal(struct {
 		Version   uint   `json:"version"`
 		ScoreMode string `json:"score_mode"`
 	}{
 		Version:   FTSQueryClauseVersion,
-		ScoreMode: normalizeFTSScoreMode(scoreMode),
+		ScoreMode: FtsScoreModeFilter,
 	})
-	if err != nil {
-		return false
-	}
-	expr.Val = encoded
-	return true
 }
 
 func ftsQueryPBEqual(left, right *tipb.Expr) bool {

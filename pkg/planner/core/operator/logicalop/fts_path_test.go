@@ -161,7 +161,8 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 	resolveFTS := func(ds *DataSource) error {
 		allConds := append([]expression.Expression(nil), ds.AllConds...)
 		pushedConds := append([]expression.Expression(nil), ds.PushedDownConds...)
-		err := ds.resolveFTSWherePredicate()
+		ds.resolveFTSWherePredicate()
+		err := ds.FTSResolveError()
 		requireExpressionSliceIdentity(t, allConds, ds.AllConds)
 		requireExpressionSliceIdentity(t, pushedConds, ds.PushedDownConds)
 		return err
@@ -371,6 +372,162 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.Len(t, ds.Schema().Columns, 4)
 	})
 
+	t.Run("repeated pushdown drops stale filters without changing the scoring source", func(t *testing.T) {
+		ds, index, _, _ := newMultiColumnFTSDataSource("", "NGRAM")
+		ctx := ds.SCtx().GetExprCtx()
+		body := ds.Schema().Columns[1]
+		anchor := newFTSExpr(ds, "foo")
+		like := expression.NewFunctionInternal(ctx, ast.Like, types.NewFieldType(mysql.TypeTiny),
+			body, expression.NewStrConst("%abcd%"), expression.NewInt64Const('\\'))
+		exact := expression.NewFunctionInternal(ctx, ast.EQ, types.NewFieldType(mysql.TypeTiny), body, expression.NewStrConst("abcd"))
+		ds.AllConds = []expression.Expression{anchor, exact, like}
+		ds.PushedDownConds = ds.AllConds
+		require.NoError(t, resolveFTS(ds))
+		score := ds.Schema().Columns[3]
+		require.True(t, ds.BindFTSScore(anchor))
+		require.True(t, ds.BindFTSScore(anchor.Clone()))
+		require.False(t, ds.BindFTSScore(newFTSExpr(ds, "bar")))
+
+		// A failed refresh must preserve the target for the next rebuild.
+		previous := ds.FTSQueryInfo()
+		ds.PushedDownConds = []expression.Expression{exact}
+		require.ErrorContains(t, resolveFTS(ds), "direct top-level conjunct")
+		require.Same(t, previous, ds.FTSQueryInfo())
+
+		// Dropping the LIKE must also drop its generated prefilter from the protobuf.
+		// A fresh path on a correlated alternative retains the query and exact
+		// predicates but does not carry the previous table filters.
+		ds.PossibleAccessPaths[0].TableFilters = nil
+		ds.AllConds = []expression.Expression{anchor.Clone(), exact.Clone()}
+		ds.PushedDownConds = ds.AllConds
+		require.NoError(t, resolveFTS(ds))
+		require.Empty(t, ds.PossibleAccessPaths[0].TableFilters)
+		require.Equal(t, tipb.ScalarFuncSig_FTSMatchWord, ds.FTSQueryInfo().MatchExpr[0].Children[0].Sig)
+		require.Equal(t, tipb.ScalarFuncSig_FTSMatchWord, ds.FTSQueryInfo().MatchExpr[0].Children[1].Sig)
+
+		// A newly pushed predicate cannot be consumed by the old exact lookup.
+		replacement := expression.NewFunctionInternal(ctx, ast.EQ, types.NewFieldType(mysql.TypeTiny), body, expression.NewStrConst("other"))
+		ds.AllConds = []expression.Expression{anchor, replacement}
+		ds.PushedDownConds = ds.AllConds
+		require.NoError(t, resolveFTS(ds))
+		requireExpressionSliceIdentity(t, []expression.Expression{replacement}, ds.PossibleAccessPaths[0].TableFilters)
+		require.Len(t, ds.PossibleAccessPaths[0].AccessConds, 1)
+		require.Equal(t, "foo", decodeQueryClause(t, ds.FTSQueryInfo()).Query)
+		require.Equal(t, index.ID, ds.FTSQueryInfo().IndexId)
+		require.Equal(t, tipb.FTSQueryType_FTSQueryTypeWithScore, ds.FTSQueryInfo().QueryType)
+		require.Len(t, ds.Schema().Columns, 4)
+		require.Same(t, score, ds.Schema().Columns[3])
+	})
+
+	t.Run("exact lookup with a SQL recheck survives repeated pushdown", func(t *testing.T) {
+		ds, _, _, _ := newMultiColumnFTSDataSource("", "NGRAM")
+		ctx := ds.SCtx().GetExprCtx()
+		body := ds.Schema().Columns[1]
+		negated := expression.NewFunctionInternal(ctx, ast.UnaryNot, types.NewFieldType(mysql.TypeTiny), newFTSExpr(ds, "foo"))
+		eq := expression.NewFunctionInternal(ctx, ast.EQ, types.NewFieldType(mysql.TypeTiny), body, expression.NewStrConst("abcd"))
+		// The equality supplies the only positive index lookup. Its distinct
+		// instances in the two SQL lists prevent removing the SQL check.
+		ds.AllConds = []expression.Expression{negated, eq.Clone()}
+		ds.PushedDownConds = []expression.Expression{negated, eq}
+		require.NoError(t, resolveFTS(ds))
+		path := ds.PossibleAccessPaths[0]
+		requireExpressionSliceIdentity(t, []expression.Expression{negated}, path.AccessConds)
+		requireExpressionSliceIdentity(t, []expression.Expression{eq}, path.TableFilters)
+		query := path.FTSQueryInfo
+		require.Len(t, query.MatchExpr[0].Children, 2)
+
+		// A fresh path keeps the request but loses its table filters. Adding
+		// an unrelated residual must not turn this into a pure-negative query.
+		path = path.Clone()
+		path.TableFilters = nil
+		ds.PossibleAccessPaths = []*util.AccessPath{path}
+		extra := expression.NewFunctionInternal(ctx, ast.GT, types.NewFieldType(mysql.TypeTiny), body, expression.NewStrConst("a"))
+		ds.PushedDownConds = []expression.Expression{negated.Clone(), eq.Clone(), extra}
+		ds.AllConds = util.CloneExprs(ds.PushedDownConds)
+		require.NoError(t, resolveFTS(ds))
+		require.Equal(t, query, path.FTSQueryInfo)
+		requireExpressionSliceIdentity(t, ds.PushedDownConds[:1], path.AccessConds)
+		requireExpressionSliceIdentity(t, ds.PushedDownConds[1:], path.TableFilters)
+
+		ds.AllConds = []expression.Expression{negated, extra}
+		ds.PushedDownConds = ds.AllConds
+		require.ErrorContains(t, resolveFTS(ds), "pure-negative")
+		require.Equal(t, query, path.FTSQueryInfo, "failed binding must not replace the request")
+
+		// Retrying the last successful input must recover its recheck decision.
+		ds.PushedDownConds = []expression.Expression{negated, eq, extra}
+		ds.AllConds = util.CloneExprs(ds.PushedDownConds)
+		require.NoError(t, resolveFTS(ds))
+		require.Equal(t, query, path.FTSQueryInfo)
+		requireExpressionSliceIdentity(t, ds.PushedDownConds[1:], path.TableFilters)
+	})
+
+	t.Run("exact lookup ownership is checked per filter", func(t *testing.T) {
+		ds, _, _, _ := newMultiColumnFTSDataSource("", "NGRAM")
+		ctx := ds.SCtx().GetExprCtx()
+		search := newFTSExpr(ds, "foo")
+		eq := expression.NewFunctionInternal(ctx, ast.EQ, types.NewFieldType(mysql.TypeTiny),
+			ds.Schema().Columns[1], expression.NewStrConst("abcd"))
+		prefix := expression.NewFunctionInternal(ctx, ast.Like, types.NewFieldType(mysql.TypeTiny),
+			ds.Schema().Columns[2], expression.NewStrConst("/a/b/%"), expression.NewInt64Const('\\'))
+		ds.AllConds = []expression.Expression{search, eq.Clone(), prefix}
+		ds.PushedDownConds = []expression.Expression{search, eq, prefix}
+		require.NoError(t, resolveFTS(ds))
+		path := ds.PossibleAccessPaths[0]
+		requireExpressionSliceIdentity(t, []expression.Expression{search, prefix}, path.AccessConds)
+		requireExpressionSliceIdentity(t, []expression.Expression{eq}, path.TableFilters)
+	})
+
+	t.Run("exact lookup with equivalent duplicates keeps a stable recheck", func(t *testing.T) {
+		ds, _, _, _ := newMultiColumnFTSDataSource("", "NGRAM")
+		ctx := ds.SCtx().GetExprCtx()
+		search := newFTSExpr(ds, "foo")
+		eq := expression.NewFunctionInternal(ctx, ast.EQ, types.NewFieldType(mysql.TypeTiny),
+			ds.Schema().Columns[1], expression.NewStrConst("abcd"))
+		// Only the first occurrence has the same identity in both lists.
+		// After a clone the two lookups cannot be distinguished.
+		ds.AllConds = []expression.Expression{search, eq, eq.Clone()}
+		ds.PushedDownConds = []expression.Expression{search, eq, eq.Clone()}
+		require.NoError(t, resolveFTS(ds))
+		path := ds.PossibleAccessPaths[0]
+		requireExpressionSliceIdentity(t, ds.PushedDownConds[:1], path.AccessConds)
+		requireExpressionSliceIdentity(t, ds.PushedDownConds[1:], path.TableFilters)
+
+		ds.PushedDownConds = util.CloneExprs(ds.PushedDownConds)
+		require.NoError(t, resolveFTS(ds))
+		requireExpressionSliceIdentity(t, ds.PushedDownConds[1:], path.TableFilters)
+		ds.PushedDownConds = ds.PushedDownConds[:2]
+		ds.AllConds = ds.AllConds[:2]
+		require.NoError(t, resolveFTS(ds))
+		requireExpressionSliceIdentity(t, ds.PushedDownConds[1:], path.TableFilters)
+	})
+
+	t.Run("repeated pushdown rejects a duplicate search in AllConds", func(t *testing.T) {
+		ds, _, _ := newDataSource()
+		require.NoError(t, resolveFTS(ds))
+		ds.AllConds = append(ds.AllConds, ds.AllConds[0].Clone())
+		require.ErrorContains(t, resolveFTS(ds), "owned by one data source")
+	})
+
+	t.Run("repeated pushdown rechecks comparison collation", func(t *testing.T) {
+		ds, _, _, _ := newMultiColumnFTSDataSource("", "NGRAM")
+		ctx := ds.SCtx().GetExprCtx()
+		anchor := newFTSExpr(ds, "foo")
+		eq := expression.NewFunctionInternal(ctx, ast.EQ, types.NewFieldType(mysql.TypeTiny),
+			ds.Schema().Columns[1], expression.NewStrConst("abcd")).(*expression.ScalarFunction)
+		ds.AllConds = []expression.Expression{anchor, eq}
+		ds.PushedDownConds = ds.AllConds
+		require.NoError(t, resolveFTS(ds))
+		require.Len(t, ds.PossibleAccessPaths[0].AccessConds, 2)
+		ci := eq.Clone().(*expression.ScalarFunction)
+		ci.SetCharsetAndCollation("utf8mb4", "utf8mb4_general_ci")
+		ds.AllConds = []expression.Expression{anchor, ci}
+		ds.PushedDownConds = ds.AllConds
+		require.NoError(t, resolveFTS(ds))
+		requireExpressionSliceIdentity(t, []expression.Expression{ci}, ds.PossibleAccessPaths[0].TableFilters)
+		require.Equal(t, "foo", decodeQueryClause(t, ds.FTSQueryInfo()).Query)
+	})
+
 	t.Run("common handle keeps inverted access identity", func(t *testing.T) {
 		ds, path, column := newDataSource()
 		fulltext := path.Index
@@ -439,6 +596,58 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.Len(t, ds.Columns, 1)
 		require.Len(t, ds.Schema().Columns, 1)
 		require.Equal(t, planColumnID, ds.SCtx().GetSessionVars().PlanColumnID.Load())
+	})
+
+	t.Run("lossy prefilters cannot make a negative search positive", func(t *testing.T) {
+		for _, pattern := range []string{"%ab%", "%abcd%"} {
+			ds, _, _, _ := newMultiColumnFTSDataSource("", "NGRAM")
+			ctx := ds.SCtx().GetExprCtx()
+			negated := expression.NewFunctionInternal(ctx, ast.UnaryNot, types.NewFieldType(mysql.TypeTiny), newFTSExpr(ds, "foo"))
+			like := expression.NewFunctionInternal(ctx, ast.Like, types.NewFieldType(mysql.TypeTiny),
+				ds.Schema().Columns[1], expression.NewStrConst(pattern), expression.NewInt64Const('\\'))
+			ds.AllConds = []expression.Expression{negated, like}
+			ds.PushedDownConds = ds.AllConds
+			require.ErrorContains(t, resolveFTS(ds), "pure-negative", pattern)
+			require.Nil(t, ds.FTSQueryInfo())
+		}
+	})
+
+	t.Run("a prefilter cannot displace a valid positive lookup", func(t *testing.T) {
+		ds, exactIndex, _, _ := newMultiColumnFTSDataSource("", "NGRAM")
+		fields := exactIndex.FullTextInfo.IndexFields
+		exactIndex.Columns = exactIndex.Columns[:2]
+		ngramIndex := exactIndex.Clone()
+		ngramIndex.ID++
+		ngramIndex.Name = ast.NewCIStr("ft_ngram")
+		ngramIndex.FullTextInfo = &ast.FullTextIndexInfo{IndexFields: []ast.FullTextIndexFieldInfo{fields[0], fields[2]}}
+		exactIndex.FullTextInfo = &ast.FullTextIndexInfo{IndexFields: fields[:2]}
+		ds.TableInfo.Indices = []*model.IndexInfo{ngramIndex, exactIndex}
+		ds.PossibleAccessPaths = append(ds.PossibleAccessPaths, newPath(ngramIndex))
+		ctx := ds.SCtx().GetExprCtx()
+		body := ds.Schema().Columns[1]
+		negated := expression.NewFunctionInternal(ctx, ast.UnaryNot, types.NewFieldType(mysql.TypeTiny), newFTSExpr(ds, "foo"))
+		eq := expression.NewFunctionInternal(ctx, ast.EQ, types.NewFieldType(mysql.TypeTiny), body, expression.NewStrConst("abcd"))
+		like := expression.NewFunctionInternal(ctx, ast.Like, types.NewFieldType(mysql.TypeTiny),
+			body, expression.NewStrConst("%abcd%"), expression.NewInt64Const('\\'))
+		ds.AllConds = []expression.Expression{negated, eq, like}
+		ds.PushedDownConds = ds.AllConds
+		require.NoError(t, resolveFTS(ds))
+		require.Equal(t, exactIndex.ID, ds.FTSQueryInfo().IndexId)
+		requireExpressionSliceIdentity(t, []expression.Expression{like}, ds.PossibleAccessPaths[0].TableFilters)
+	})
+
+	t.Run("score columns belong to the bound source", func(t *testing.T) {
+		ds, path, _ := newDataSource()
+		require.NoError(t, resolveFTS(ds))
+		_, ok := ds.encodeFTSScore(ds.AllConds[0].Clone(), path.Index)
+		require.True(t, ok)
+		// Two aliases of the same table share column IDs but have distinct plan columns.
+		other := ds.Schema().Columns[0].Clone().(*expression.Column)
+		other.UniqueID++
+		foreignMatch := expression.NewFunctionInternal(ds.SCtx().GetExprCtx(), ast.FTSMatchWord,
+			types.NewFieldType(mysql.TypeDouble), expression.NewStrConst("hello"), other, mustFTSParserArg(t))
+		_, ok = ds.encodeFTSScore(foreignMatch, path.Index)
+		require.False(t, ok)
 	})
 
 	t.Run("multi-column index uses the bound column analyzer", func(t *testing.T) {
@@ -738,7 +947,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.Equal(t, titleInfo.ID, clauses["foo"].Fields[0].ColID)
 		require.Equal(t, bodyInfo.ID, clauses["document-id"].Fields[0].ColID)
 
-		anchorPB, ok := ds.BindFTSScoringExpression(anchor, indexInfo)
+		anchorPB, ok := ds.encodeFTSScore(anchor, indexInfo)
 		require.True(t, ok)
 		require.True(t, expression.FTSQueryPBMatchesScoringExpr(&ds.FTSQueryInfo().MatchExpr[0], anchorPB))
 		var filterMetadata struct {
@@ -754,7 +963,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 			newMatch("different", titleColumn, ""),
 			newMatch("bar", bodyColumn, "NGRAM"),
 		)
-		mismatchPB, ok := ds.BindFTSScoringExpression(mismatchedAnchor, indexInfo)
+		mismatchPB, ok := ds.encodeFTSScore(mismatchedAnchor, indexInfo)
 		require.True(t, ok)
 		require.False(t, expression.FTSQueryPBMatchesScoringExpr(&ds.FTSQueryInfo().MatchExpr[0], mismatchPB))
 	})
@@ -832,9 +1041,9 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		selected, err := selectFTSIndex(ds, collectFTSConditionIndexes(ds.PushedDownConds))
 		require.NoError(t, err)
 		require.NotNil(t, selected)
-		require.Equal(t, 1, selected.removableCondIndexes.Len())
-		require.Equal(t, 2, selected.coveredCondIndexes.Len())
-		require.Equal(t, 1, selected.additionalCoveredConditionCount())
+		require.Len(t, selected.conditions, 2)
+		require.Equal(t, ftsSearch, selected.conditions[0].kind)
+		require.Equal(t, ftsPrefilter, selected.conditions[1].kind)
 
 		require.NoError(t, resolveFTS(ds))
 		requireExpressionSliceIdentity(t, []expression.Expression{residual}, ds.PossibleAccessPaths[0].TableFilters)
@@ -844,20 +1053,40 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.Len(t, root.Children, 2)
 		prefilter, err := expression.DecodeFTSQueryClause(*root.Children[1])
 		require.NoError(t, err)
-		require.Len(t, ds.PossibleAccessPaths[0].AccessConds, 2)
-		require.Same(t, anchor, ds.PossibleAccessPaths[0].AccessConds[0])
-		require.True(t, expression.ContainsFullTextSearchFn(ds.PossibleAccessPaths[0].AccessConds[1]))
-		require.False(t, residual.Equal(ds.SCtx().GetExprCtx().GetEvalCtx(), ds.PossibleAccessPaths[0].AccessConds[1]))
+		requireExpressionSliceIdentity(t, []expression.Expression{anchor}, ds.PossibleAccessPaths[0].AccessConds)
 		require.Equal(t, "abcd", prefilter.Query)
 		require.Equal(t, bodyInfo.ID, prefilter.Fields[0].ColID)
 		require.Equal(t, string(ast.FullTextParserTypeNgramV1), prefilter.Fields[0].IndexField)
 
-		anchorPB, ok := ds.BindFTSScoringExpression(anchor, ds.TableInfo.Indices[0])
+		anchorPB, ok := ds.encodeFTSScore(anchor, ds.TableInfo.Indices[0])
 		require.True(t, ok)
 		require.True(t, expression.FTSQueryPBMatchesScoringExpr(&root, anchorPB))
 		prefilter, err = expression.DecodeFTSQueryClause(*root.Children[1])
 		require.NoError(t, err)
 		require.Equal(t, expression.FtsScoreModeFilter, prefilter.ScoreMode)
+	})
+
+	t.Run("repeated pushdown cannot claim a generated filter as an explicit match", func(t *testing.T) {
+		ds, _, _, _ := newMultiColumnFTSDataSource("", "NGRAM")
+		ctx := ds.SCtx().GetExprCtx()
+		body := ds.Schema().Columns[1]
+		like := expression.NewFunctionInternal(ctx, ast.Like, types.NewFieldType(mysql.TypeTiny),
+			body, expression.NewStrConst("%abcd%"), expression.NewInt64Const('\\'))
+		ds.AllConds = []expression.Expression{like, newFTSExpr(ds, "foo")}
+		ds.PushedDownConds = ds.AllConds
+		require.NoError(t, resolveFTS(ds))
+		path := ds.PossibleAccessPaths[0].Clone()
+		ds.PossibleAccessPaths = []*util.AccessPath{path}
+		ds.AllConds = util.CloneExprs(ds.AllConds)
+		ds.PushedDownConds = ds.AllConds
+		require.NoError(t, resolveFTS(ds))
+		requireExpressionSliceIdentity(t, []expression.Expression{ds.AllConds[0]}, path.TableFilters)
+		// The same field and literal also occur in the index's generated LIKE prefilter.
+		extra := expression.NewFunctionInternal(ctx, ast.FTSMatchWord, types.NewFieldType(mysql.TypeDouble),
+			expression.NewStrConst("abcd"), body, mustFTSParserArg(t))
+		ds.AllConds = append(ds.AllConds, extra)
+		ds.PushedDownConds = ds.AllConds
+		require.ErrorContains(t, resolveFTS(ds), "owned by one data source")
 	})
 
 	t.Run("pushes every char ngram candidate as an AND subtree", func(t *testing.T) {
@@ -894,7 +1123,7 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 			require.Equal(t, expression.FtsScoreModeFilter, clause.ScoreMode)
 		}
 
-		anchorPB, ok := ds.BindFTSScoringExpression(anchor, ds.TableInfo.Indices[0])
+		anchorPB, ok := ds.encodeFTSScore(anchor, ds.TableInfo.Indices[0])
 		require.True(t, ok)
 		require.True(t, expression.FTSQueryPBMatchesScoringExpr(&root, anchorPB))
 		anchorClause, err := expression.DecodeFTSQueryClause(*root.Children[0])
@@ -1028,10 +1257,10 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, selected)
 		require.Same(t, indexB, selected.index)
-		require.Equal(t, 2, selected.removableCondIndexes.Len())
-		require.Equal(t, 2, selected.coveredCondIndexes.Len())
-		require.Equal(t, 1, selected.additionalCoveredConditionCount())
-		requiredClause := selected.bindings[selected.requiredRebuilt[0].(*expression.ScalarFunction)]
+		require.Len(t, selected.conditions, 2)
+		require.Equal(t, ftsSearch, selected.conditions[0].kind)
+		require.Equal(t, ftsExactFilter, selected.conditions[1].kind)
+		requiredClause := selected.bindings[selected.conditions[0].indexExpr.(*expression.ScalarFunction)]
 		require.NotNil(t, requiredClause)
 		require.Equal(t, string(ast.FullTextParserTypeMultilingualV1), requiredClause.Fields[0].IndexField)
 
@@ -1056,10 +1285,11 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.NotNil(t, selected)
 		require.Same(t, indexA, selected.index)
 		require.Same(t, pathA, selected.path)
-		require.Equal(t, 2, selected.matchedCondIndexes.Len())
-		require.True(t, selected.matchedCondIndexes.Has(0))
-		require.True(t, selected.matchedCondIndexes.Has(1))
-		require.Equal(t, 2, selected.coveredCondIndexes.Len())
+		require.Len(t, selected.conditions, 2)
+		for i, cond := range selected.conditions {
+			require.Equal(t, ftsSearch, cond.kind)
+			require.Same(t, ds.PushedDownConds[i], cond.original)
+		}
 		require.Equal(t, paths, ds.PossibleAccessPaths)
 	})
 
@@ -1186,8 +1416,8 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		invalid.AllConds = []expression.Expression{invalidPredicate}
 		invalid.PushedDownConds = []expression.Expression{invalidPredicate}
 
-		require.NoError(t, legal.resolveFTSWherePredicate())
-		require.ErrorContains(t, invalid.resolveFTSWherePredicate(), "matching current TiFlash full-text index path")
+		require.NoError(t, resolveFTS(legal))
+		require.ErrorContains(t, resolveFTS(invalid), "matching current TiFlash full-text index path")
 		require.NotNil(t, legal.FTSQueryInfo())
 		require.Nil(t, invalid.FTSQueryInfo())
 		require.True(t, expression.ContainsFullTextSearchFn(invalid.AllConds[0]))
@@ -1199,8 +1429,8 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		conflicting, conflictingPath, _ := newDataSource()
 		conflicting.IndexMergeHints = []h.HintedIndex{{}}
 
-		require.NoError(t, legal.resolveFTSWherePredicate())
-		require.ErrorContains(t, conflicting.resolveFTSWherePredicate(), "INDEX_MERGE")
+		require.NoError(t, resolveFTS(legal))
+		require.ErrorContains(t, resolveFTS(conflicting), "INDEX_MERGE")
 		require.NotNil(t, legal.FTSQueryInfo())
 		require.Nil(t, conflicting.FTSQueryInfo())
 		require.Equal(t, []*util.AccessPath{conflictingPath}, conflicting.PossibleAccessPaths)
@@ -1841,15 +2071,15 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 			require.False(t, ok, pattern)
 			require.Nil(t, rebuilt)
 
-			rebuilt, ok = bindings.buildColumnarFTSPrefilter(ctx, input, table, index)
-			require.True(t, ok, pattern)
+			rebuilt, kind := bindings.rebuildFTSFilter(ctx, input, table, index)
+			require.Equal(t, ftsPrefilter, kind, pattern)
 			requireBoundParser(t, rebuilt, ast.FullTextParserTypeNgramV1)
 			require.Equal(t, testCase.query, boundClause(rebuilt).Query)
 		}
 		for _, pattern := range []string{"%ab%", "%ab_%", "%%%", `%abc\`} {
 			input := newScalar(ast.Like, textColumn, expression.NewStrConst(pattern), expression.NewInt64Const('\\'))
-			rebuilt, ok := bindings.buildColumnarFTSPrefilter(ctx, input, table, index)
-			require.False(t, ok, pattern)
+			rebuilt, kind := bindings.rebuildFTSFilter(ctx, input, table, index)
+			require.Equal(t, ftsResidual, kind, pattern)
 			require.Nil(t, rebuilt)
 		}
 	})
@@ -1858,15 +2088,17 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		input := newScalar(
 			ast.Like, textColumn, expression.NewStrConst("%abcd%_wxyz%abcd%"), expression.NewInt64Const('\\'),
 		)
-		rebuilt, ok := bindings.buildColumnarFTSPrefilter(ctx, input, table, index)
-		require.True(t, ok)
+		rebuilt, kind := bindings.rebuildFTSFilter(ctx, input, table, index)
+		require.Equal(t, ftsPrefilter, kind)
 		root := rebuilt.(*expression.ScalarFunction)
 		require.Equal(t, ast.LogicAnd, root.FuncName.L)
 
 		queries := make([]any, 0, 2)
 		var collectQueries func(expression.Expression)
 		collectQueries = func(expr expression.Expression) {
-			expr = unwrapFTSPredicate(expr)
+			if wrapper, ok := expr.(*expression.ScalarFunction); ok && wrapper.FuncName.L == ast.IsTruthWithNull {
+				expr = wrapper.GetArgs()[0]
+			}
 			if info := boundClause(expr); info != nil {
 				requireBoundParser(t, expr, ast.FullTextParserTypeNgramV1)
 				queries = append(queries, info.Query)
@@ -1892,24 +2124,24 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 			ast.Like, textColumn, expression.NewStrConst("%alpha-beta%_xy%gamma%alpha%"), expression.NewInt64Const('\\'),
 		)
 
-		rebuilt, ok := bindings.buildColumnarFTSPrefilter(ctx, input, table, index)
-		require.True(t, ok)
+		rebuilt, kind := bindings.rebuildFTSFilter(ctx, input, table, index)
+		require.Equal(t, ftsPrefilter, kind)
 		requireBoundParser(t, rebuilt, ast.FullTextParserTypeNgramV1)
 		require.Equal(t, "alpha beta gamma", boundClause(rebuilt).Query)
 	})
 
 	t.Run("ngram ILIKE requires lower case indexing", func(t *testing.T) {
 		input := newScalar(ast.Ilike, textColumn, expression.NewStrConst("AbCd%"), expression.NewInt64Const('\\'))
-		rebuilt, ok := bindings.buildColumnarFTSPrefilter(ctx, input, table, index)
-		require.False(t, ok)
+		rebuilt, kind := bindings.rebuildFTSFilter(ctx, input, table, index)
+		require.Equal(t, ftsResidual, kind)
 		require.Nil(t, rebuilt)
 
 		index.FullTextInfo.IndexFields[2].IndexFieldOption.Ngram.LowerCase = true
 		t.Cleanup(func() {
 			index.FullTextInfo.IndexFields[2].IndexFieldOption.Ngram.LowerCase = false
 		})
-		rebuilt, ok = bindings.buildColumnarFTSPrefilter(ctx, input, table, index)
-		require.True(t, ok)
+		rebuilt, kind = bindings.rebuildFTSFilter(ctx, input, table, index)
+		require.Equal(t, ftsPrefilter, kind)
 		requireBoundParser(t, rebuilt, ast.FullTextParserTypeNgramV1)
 		require.Equal(t, "abcd", boundClause(rebuilt).Query)
 	})
@@ -1918,16 +2150,16 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		input := newScalar(ast.Like, textColumn, expression.NewStrConst("abcd"), expression.NewInt64Const('\\'))
 		input.SetCharsetAndCollation("utf8mb4", "utf8mb4_0900_ai_ci")
 
-		rebuilt, ok := bindings.buildColumnarFTSPrefilter(ctx, input, table, index)
-		require.False(t, ok)
+		rebuilt, kind := bindings.rebuildFTSFilter(ctx, input, table, index)
+		require.Equal(t, ftsResidual, kind)
 		require.Nil(t, rebuilt)
 
 		index.FullTextInfo.IndexFields[2].IndexFieldOption.Ngram.LowerCase = true
 		t.Cleanup(func() {
 			index.FullTextInfo.IndexFields[2].IndexFieldOption.Ngram.LowerCase = false
 		})
-		rebuilt, ok = bindings.buildColumnarFTSPrefilter(ctx, input, table, index)
-		require.True(t, ok)
+		rebuilt, kind = bindings.rebuildFTSFilter(ctx, input, table, index)
+		require.Equal(t, ftsPrefilter, kind)
 		requireBoundParser(t, rebuilt, ast.FullTextParserTypeNgramV1)
 	})
 
@@ -1939,22 +2171,22 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		input := newScalar(ast.Like, textColumn, expression.NewStrConst("AbCd"), expression.NewInt64Const('\\'))
 		input.SetCharsetAndCollation("utf8mb4", "utf8mb4_bin")
 
-		rebuilt, ok := bindings.buildColumnarFTSPrefilter(ctx, input, table, index)
-		require.True(t, ok)
+		rebuilt, kind := bindings.rebuildFTSFilter(ctx, input, table, index)
+		require.Equal(t, ftsPrefilter, kind)
 		requireBoundParser(t, rebuilt, ast.FullTextParserTypeNgramV1)
 		require.Equal(t, "AbCd", boundClause(rebuilt).Query)
 	})
 
 	t.Run("path prefix with a partial component becomes a parent prefilter", func(t *testing.T) {
 		input := newScalar(ast.Like, pathColumn, expression.NewStrConst("root>child%"), expression.NewInt64Const('\\'))
-		rebuilt, ok := bindings.buildColumnarFTSPrefilter(ctx, input, table, index)
-		require.True(t, ok)
+		rebuilt, kind := bindings.rebuildFTSFilter(ctx, input, table, index)
+		require.Equal(t, ftsPrefilter, kind)
 		requireBoundParser(t, rebuilt, ast.FullTextParserTypePathHierarchyV1)
 		require.Equal(t, "root>", boundClause(rebuilt).Query)
 
 		input.SetCharsetAndCollation("utf8mb4", "utf8mb4_0900_ai_ci")
-		rebuilt, ok = bindings.buildColumnarFTSPrefilter(ctx, input, table, index)
-		require.False(t, ok)
+		rebuilt, kind = bindings.rebuildFTSFilter(ctx, input, table, index)
+		require.Equal(t, ftsResidual, kind)
 		require.Nil(t, rebuilt)
 	})
 
@@ -1978,22 +2210,33 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		path := newScalar(ast.Like, pathColumn, expression.NewStrConst("root>child%"), expression.NewInt64Const('\\'))
 		unsupported := newScalar(ast.GT, uncoveredColumn, expression.NewStrConst("hello"))
 
-		rebuilt, ok := bindings.buildColumnarFTSPrefilter(ctx, newScalar(ast.LogicAnd, ngram, unsupported), table, index)
-		require.True(t, ok)
+		rebuilt, kind := bindings.rebuildFTSFilter(ctx, newScalar(ast.LogicAnd, ngram, unsupported), table, index)
+		require.Equal(t, ftsPrefilter, kind)
 		require.Equal(t, "abcd", boundClause(rebuilt).Query)
 
-		rebuilt, ok = bindings.buildColumnarFTSPrefilter(ctx, newScalar(ast.LogicOr, ngram, path), table, index)
-		require.True(t, ok)
+		rebuilt, kind = bindings.rebuildFTSFilter(ctx, newScalar(ast.LogicOr, ngram, path), table, index)
+		require.Equal(t, ftsPrefilter, kind)
 		root := rebuilt.(*expression.ScalarFunction)
 		require.Equal(t, ast.LogicOr, root.FuncName.L)
 		require.Len(t, root.GetArgs(), 2)
 
-		rebuilt, ok = bindings.buildColumnarFTSPrefilter(ctx, newScalar(ast.LogicOr, ngram, unsupported), table, index)
-		require.False(t, ok)
+		rebuilt, kind = bindings.rebuildFTSFilter(ctx, newScalar(ast.LogicOr, ngram, unsupported), table, index)
+		require.Equal(t, ftsResidual, kind)
 		require.Nil(t, rebuilt)
 
-		rebuilt, ok = bindings.buildColumnarFTSPrefilter(ctx, newScalar(ast.UnaryNot, ngram), table, index)
-		require.False(t, ok)
+		rebuilt, kind = bindings.rebuildFTSFilter(ctx, newScalar(ast.UnaryNot, ngram), table, index)
+		require.Equal(t, ftsResidual, kind)
+		require.Nil(t, rebuilt)
+
+		// Even if the surviving branch is exact, dropping an AND child makes
+		// the whole subtree lossy. An enclosing NOT may not use its complement.
+		exact := newScalar(ast.EQ, exactColumn, expression.NewStrConst("hello"))
+		partial := newScalar(ast.LogicAnd, exact, unsupported)
+		rebuilt, kind = bindings.rebuildFTSFilter(ctx, partial, table, index)
+		require.Equal(t, ftsPrefilter, kind)
+		require.Equal(t, "hello", boundClause(rebuilt).Query)
+		rebuilt, kind = bindings.rebuildFTSFilter(ctx, newScalar(ast.UnaryNot, partial), table, index)
+		require.Equal(t, ftsResidual, kind)
 		require.Nil(t, rebuilt)
 	})
 
@@ -2007,8 +2250,8 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		rebuilt, ok := bindings.rebuildCoveredPredicate(ctx, input, table, index)
 		require.False(t, ok)
 		require.Nil(t, rebuilt)
-		rebuilt, ok = bindings.buildColumnarFTSPrefilter(ctx, input, table, index)
-		require.False(t, ok)
+		rebuilt, kind := bindings.rebuildFTSFilter(ctx, input, table, index)
+		require.Equal(t, ftsResidual, kind)
 		require.Nil(t, rebuilt)
 	})
 
@@ -2017,7 +2260,7 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		singleAnalyzerColumn := exactColumn.Clone().(*expression.Column)
 		for _, parser := range []string{"", "EXACT"} {
 			input := newFTSMatchWord([]string{parser}, query, singleAnalyzerColumn)
-			rebuilt, ok, err := bindings.checkExprCoveredByColumnarFTSAndRebuild(ctx, input, table, index)
+			rebuilt, ok, err := bindings.rebuildFTSPredicate(ctx, input, table, index, false)
 			require.False(t, ok)
 			require.Nil(t, rebuilt)
 			require.ErrorContains(t, err, "does not support fields using the EXACT parser")
@@ -2037,7 +2280,7 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 
 	t.Run("direct match word rejects enum exact fields", func(t *testing.T) {
 		input := newFTSMatchWord(nil, expression.NewStrConst("medium"), enumColumn)
-		rebuilt, ok, err := bindings.checkExprCoveredByColumnarFTSAndRebuild(ctx, input, table, index)
+		rebuilt, ok, err := bindings.rebuildFTSPredicate(ctx, input, table, index, false)
 		require.False(t, ok)
 		require.Nil(t, rebuilt)
 		require.ErrorContains(t, err, "FTS_MATCH_WORD does not support fields using the EXACT parser")
