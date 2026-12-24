@@ -1217,3 +1217,156 @@ func TestStaleReadTxnWithAutocommitOff(t *testing.T) {
 	require.False(t, sessVars.InTxn(), "DDL should implicitly end the stale-read txn")
 	tk.MustExec("drop table t2")
 }
+
+func TestExplicitBeginDoesNotReuseStaleStartTS(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk1 := testkit.NewTestKit(t, store)
+	tk2 := testkit.NewTestKit(t, store)
+	tk1.MustExec("use test")
+	tk2.MustExec("use test")
+
+	modes := []struct {
+		name      string
+		txnMode   string
+		isolation string
+	}{
+		{name: "optimistic", txnMode: "optimistic", isolation: "REPEATABLE-READ"},
+		{name: "pessimistic_rr", txnMode: "pessimistic", isolation: "REPEATABLE-READ"},
+		{name: "pessimistic_rc", txnMode: "pessimistic", isolation: "READ-COMMITTED"},
+	}
+
+	for _, m := range modes {
+		t.Run("Autocommit0FailedSubqueryThenBegin_"+m.name, func(t *testing.T) {
+			tk1.MustExec("set @@autocommit = 1")
+			tk1.MustExec("drop table if exists t_stale_ts")
+			tk1.MustExec("create table t_stale_ts (id int primary key, v int)")
+			tk1.MustExec("insert into t_stale_ts values (1, 10), (2, 20)")
+
+			tk1.MustExec(fmt.Sprintf("set @@tidb_txn_mode = '%s'", m.txnMode))
+			tk1.MustExec(fmt.Sprintf("set session transaction_isolation = '%s'", m.isolation))
+			tk1.MustExec("set @@autocommit = 0")
+			defer tk1.MustExec("set @@autocommit = 1")
+
+			// Statement activates implicit txn and fails before TxnCtx.History is initialized.
+			tk1.MustGetErrCode("select (select v from t_stale_ts) from t_stale_ts where id = 1", errno.ErrSubqueryNo1Row)
+			sessVars := tk1.Session().GetSessionVars()
+			txn, err := tk1.Session().Txn(false)
+			require.NoError(t, err)
+			require.True(t, txn.Valid())
+			require.True(t, sessVars.InTxn())
+			require.Nil(t, sessVars.TxnCtx.History)
+			staleStartTS := sessVars.TxnCtx.StartTS
+			require.Greater(t, staleStartTS, uint64(0))
+
+			// Another session updates and commits before tk1 executes explicit BEGIN.
+			tk2.MustExec("update t_stale_ts set v = 999 where id = 1")
+
+			// Explicit BEGIN must acquire a fresh StartTS and see the committed update.
+			tk1.MustExec("begin")
+			newStartTS := sessVars.TxnCtx.StartTS
+			require.Greater(t, newStartTS, staleStartTS)
+			tk1.MustQuery("select * from t_stale_ts where id = 1").Check(testkit.Rows("1 999"))
+			tk1.MustExec("rollback")
+		})
+
+		t.Run("Autocommit0FailedDMLThenBegin_"+m.name, func(t *testing.T) {
+			tk1.MustExec("set @@autocommit = 1")
+			tk1.MustExec("drop table if exists t_stale_dml")
+			tk1.MustExec("create table t_stale_dml (id int primary key, v varchar(4))")
+			tk1.MustExec("insert into t_stale_dml values (1, 'old')")
+
+			tk1.MustExec(fmt.Sprintf("set @@tidb_txn_mode = '%s'", m.txnMode))
+			tk1.MustExec(fmt.Sprintf("set session transaction_isolation = '%s'", m.isolation))
+			tk1.MustExec("set @@autocommit = 0")
+			defer tk1.MustExec("set @@autocommit = 1")
+
+			// Failed UPDATE activates implicit txn during execution but leaves History == nil.
+			tk1.MustGetErrCode("update t_stale_dml set v = 'too_long' where id = 1", errno.ErrDataTooLong)
+			sessVars := tk1.Session().GetSessionVars()
+			txn, err := tk1.Session().Txn(false)
+			require.NoError(t, err)
+			require.True(t, txn.Valid())
+			require.True(t, sessVars.InTxn())
+			require.Nil(t, sessVars.TxnCtx.History)
+			staleStartTS := sessVars.TxnCtx.StartTS
+			require.Greater(t, staleStartTS, uint64(0))
+
+			tk2.MustExec("update t_stale_dml set v = 'new' where id = 1")
+
+			tk1.MustExec("begin")
+			require.Greater(t, sessVars.TxnCtx.StartTS, staleStartTS)
+			tk1.MustQuery("select * from t_stale_dml where id = 1").Check(testkit.Rows("1 new"))
+			tk1.MustExec("rollback")
+		})
+	}
+
+	t.Run("ConsecutiveExplicitBegin", func(t *testing.T) {
+		tk1.MustExec("set @@autocommit = 1")
+		tk1.MustExec("set @@tidb_txn_mode = 'pessimistic'")
+		tk1.MustExec("set session transaction_isolation = 'REPEATABLE-READ'")
+		tk1.MustExec("drop table if exists t_consec_begin")
+		tk1.MustExec("create table t_consec_begin (id int primary key, v int)")
+		tk1.MustExec("insert into t_consec_begin values (1, 10)")
+
+		tk1.MustExec("begin")
+		firstStartTS := tk1.Session().GetSessionVars().TxnCtx.StartTS
+		require.Greater(t, firstStartTS, uint64(0))
+
+		tk2.MustExec("update t_consec_begin set v = 555 where id = 1")
+
+		tk1.MustExec("begin")
+		secondStartTS := tk1.Session().GetSessionVars().TxnCtx.StartTS
+		require.Greater(t, secondStartTS, firstStartTS)
+		tk1.MustQuery("select * from t_consec_begin where id = 1").Check(testkit.Rows("1 555"))
+		tk1.MustExec("rollback")
+	})
+
+	t.Run("Autocommit0WarmupOnlyCompileErrorThenBegin", func(t *testing.T) {
+		tk1.MustExec("set @@autocommit = 1")
+		tk1.MustExec("set @@tidb_txn_mode = 'pessimistic'")
+		tk1.MustExec("set session transaction_isolation = 'REPEATABLE-READ'")
+		tk1.MustExec("drop table if exists t_warmup_err")
+		tk1.MustExec("create table t_warmup_err (id int primary key, v int)")
+		tk1.MustExec("insert into t_warmup_err values (1, 10)")
+
+		tk1.MustExec("set @@autocommit = 0")
+		defer tk1.MustExec("set @@autocommit = 1")
+
+		// Compile error happens before ActivateTxn; pending txn future must be cleaned up.
+		tk1.MustGetErrCode("select nonexistent_col from t_warmup_err", errno.ErrBadField)
+		sessVars := tk1.Session().GetSessionVars()
+		require.False(t, sessVars.InTxn())
+		require.Nil(t, tk1.Session().GetPreparedTxnFuture())
+		txn, err := tk1.Session().Txn(false)
+		require.NoError(t, err)
+		require.False(t, txn.Valid())
+
+		tk2.MustExec("update t_warmup_err set v = 777 where id = 1")
+
+		tk1.MustExec("begin")
+		tk1.MustQuery("select * from t_warmup_err where id = 1").Check(testkit.Rows("1 777"))
+		tk1.MustExec("rollback")
+	})
+
+	t.Run("ExplicitBeginCommitsPreviousTxnWritesAfterFailedStmt", func(t *testing.T) {
+		tk1.MustExec("set @@autocommit = 1")
+		tk1.MustExec("set @@tidb_txn_mode = 'pessimistic'")
+		tk1.MustExec("set session transaction_isolation = 'REPEATABLE-READ'")
+		tk1.MustExec("drop table if exists t_commit_prev")
+		tk1.MustExec("create table t_commit_prev (id int primary key, v int)")
+		tk1.MustExec("insert into t_commit_prev values (1, 10), (2, 20)")
+
+		tk1.MustExec("set @@autocommit = 0")
+		defer tk1.MustExec("set @@autocommit = 1")
+
+		tk1.MustExec("insert into t_commit_prev values (3, 30)")
+		tk1.MustGetErrCode("select (select v from t_commit_prev) from t_commit_prev where id = 1", errno.ErrSubqueryNo1Row)
+		prevStartTS := tk1.Session().GetSessionVars().TxnCtx.StartTS
+
+		tk1.MustExec("begin")
+		require.Greater(t, tk1.Session().GetSessionVars().TxnCtx.StartTS, prevStartTS)
+		// Explicit BEGIN must implicitly commit the previous transaction's write.
+		tk2.MustQuery("select * from t_commit_prev where id = 3").Check(testkit.Rows("3 30"))
+		tk1.MustExec("rollback")
+	})
+}
