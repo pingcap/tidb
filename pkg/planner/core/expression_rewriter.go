@@ -1260,7 +1260,27 @@ func (er *expressionRewriter) handleOtherComparableSubq(planCtx *exprRewriterPla
 	if useMin {
 		funcName = ast.AggFuncMin
 	}
-	funcMaxOrMin, err := aggregation.NewAggFuncDesc(planCtx.builder.ctx.GetExprCtx(), funcName, []expression.Expression{rexpr}, false)
+	aggArg := rexpr
+	// MAX/MIN order ENUM and SET values by their strings, but a comparison with a
+	// numeric operand uses their numeric values. Cast the argument to the comparison
+	// type so the aggregated value is the extreme one under the same ordering.
+	if rTp := rexpr.GetType(er.sctx.GetEvalCtx()).GetType(); rTp == mysql.TypeEnum || rTp == mysql.TypeSet {
+		exprCtx := planCtx.builder.ctx.GetExprCtx()
+		switch expression.GetAccurateCmpType(er.sctx.GetEvalCtx(), lexpr, rexpr) {
+		case types.ETInt:
+			// WrapWithCastAsInt only marks an ENUM column instead of adding a cast,
+			// which MAX/MIN ignore, so build the cast explicitly.
+			tp := types.NewFieldType(mysql.TypeLonglong)
+			types.SetBinChsClnFlag(tp)
+			tp.AddFlag(mysql.UnsignedFlag)
+			aggArg = expression.BuildCastFunction(exprCtx, rexpr, tp)
+		case types.ETReal:
+			aggArg = expression.WrapWithCastAsReal(exprCtx, rexpr)
+		case types.ETDecimal:
+			aggArg = expression.WrapWithCastAsDecimal(exprCtx, rexpr)
+		}
+	}
+	funcMaxOrMin, err := aggregation.NewAggFuncDesc(planCtx.builder.ctx.GetExprCtx(), funcName, []expression.Expression{aggArg}, false)
 	if err != nil {
 		er.err = err
 		return
