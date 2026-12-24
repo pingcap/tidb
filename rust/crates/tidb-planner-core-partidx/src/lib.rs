@@ -113,7 +113,7 @@ fn impl_compare_expr(
     let Some(field_type) = column.get_static_type() else {
         return false;
     };
-    let pre_expression = Expression::ScalarFunction(pre.clone());
+    let pre_expression = Expression::ScalarFunction(pre.clone().into());
     let Ok(pre_result) = build_column_range(
         std::slice::from_ref(&pre_expression),
         field_type,

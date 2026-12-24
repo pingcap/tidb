@@ -92,7 +92,7 @@ pub trait ExecutorBuild: BuildSession {
     /// # Errors
     ///
     /// The executor's error.
-    #[inline(never)]
+    #[inline(never)] // seldom run: kept out of its hot caller
     fn execute_plan(
         &mut self,
         plan: &Plan,

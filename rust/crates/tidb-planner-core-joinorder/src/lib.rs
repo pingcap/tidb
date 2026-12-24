@@ -32,7 +32,7 @@ use tidb_expr::expr_util::predicates::is_mutable_effects_expr;
 use tidb_expr::expression::Expression;
 use tidb_expr::scalar_function::ScalarFunction;
 use tidb_expr::schema::{merge_schema, Schema};
-use tidb_expr::simple_expr::extract_columns;
+use tidb_expr::simple_expr::{column_refs, extract_columns};
 
 use tidb_planner_core_operator_logicalop::join::LogicalJoin;
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
@@ -61,7 +61,7 @@ struct ConflictRule {
 struct Edge {
     index: u64,
     join_type: tidb_planner_core_base::LogicalJoinType,
-    equal_conditions: Vec<ScalarFunction>,
+    equal_conditions: Vec<tidb_expr::expression::SharedScalarFunction>,
     non_equal_conditions: Vec<Expression>,
     total_eligibility_set: FastIntSet,
     rules: Vec<ConflictRule>,
@@ -623,7 +623,7 @@ impl ConflictDetector {
             .equal_conditions
             .iter()
             .cloned()
-            .map(Expression::ScalarFunction)
+            .map(Expression::from)
             .collect();
         conditions.extend(non_equal_conditions.iter().cloned());
         let mut edge = self.make_edge(
@@ -727,7 +727,7 @@ impl ConflictDetector {
     fn calculate_syntactic_eligibility_set(&self, conditions: &[Expression]) -> FastIntSet {
         let mut result = FastIntSet::default();
         for condition in conditions {
-            let columns = extract_columns(condition);
+            let columns = column_refs(condition);
             for node in &self.group_vertexes {
                 let Some(plan) = node.plan.as_ref() else {
                     continue;
@@ -928,8 +928,8 @@ fn align_equal_conditions(
     context: &RuleContext<'_>,
     mut left: LogicalPlan,
     mut right: LogicalPlan,
-    conditions: &[ScalarFunction],
-) -> Result<(LogicalPlan, LogicalPlan, Vec<ScalarFunction>), PlanError> {
+    conditions: &[tidb_expr::expression::SharedScalarFunction],
+) -> Result<(LogicalPlan, LogicalPlan, Vec<tidb_expr::expression::SharedScalarFunction>), PlanError> {
     let mut aligned = Vec::with_capacity(conditions.len());
     for condition in conditions {
         let [first, second] = condition.get_args() else {
@@ -1110,7 +1110,7 @@ fn make_inner_join(
                 edge.equal_conditions
                     .iter()
                     .cloned()
-                    .map(Expression::ScalarFunction)
+                    .map(Expression::from)
                     .chain(edge.non_equal_conditions.iter().cloned())
             })
             .collect();
@@ -1279,8 +1279,7 @@ fn align_not_null_with_schema(expression: Expression, schema: &Schema) -> Expres
             Expression::CorrelatedColumn(column)
         }
         Expression::ScalarFunction(mut function) => {
-            function.args = function
-                .args
+            function.args = std::mem::take(&mut function.args)
                 .into_iter()
                 .map(|argument| align_not_null_with_schema(argument, schema))
                 .collect();
@@ -2092,9 +2091,9 @@ fn set_hint_warning(context: &RuleContext<'_>, message: &str) {
 /// Go `SubstituteColsInEqEdges`.
 #[must_use]
 pub fn substitute_cols_in_eq_edges(
-    edges: &[ScalarFunction],
+    edges: &[tidb_expr::expression::SharedScalarFunction],
     column_expressions: &BTreeMap<i64, Expression>,
-) -> Vec<ScalarFunction> {
+) -> Vec<tidb_expr::expression::SharedScalarFunction> {
     edges
         .iter()
         .map(|edge| {
@@ -2139,8 +2138,7 @@ pub fn substitute_cols_in_expr(
             .map(|replacement| substitute_cols_in_expr(replacement, column_expressions))
             .unwrap_or(Expression::Column(column)),
         Expression::ScalarFunction(mut function) => {
-            function.args = function
-                .args
+            function.args = std::mem::take(&mut function.args)
                 .into_iter()
                 .map(|argument| substitute_cols_in_expr(argument, column_expressions))
                 .collect();
@@ -2201,7 +2199,7 @@ pub fn outer_join_side_filters_touch_multiple_leaves(
         .equal_conditions
         .iter()
         .cloned()
-        .map(Expression::ScalarFunction)
+        .map(Expression::from)
         .collect();
 
     if !outer_column_expressions.is_empty() {
@@ -2214,7 +2212,7 @@ pub fn outer_join_side_filters_touch_multiple_leaves(
         .iter()
         .chain(&side_conditions)
         .chain(&equal_conditions)
-        .flat_map(extract_columns)
+        .flat_map(column_refs)
         .map(|column| column.unique_id)
         .collect();
     let mut affected_leaves = 0;
@@ -2486,7 +2484,7 @@ fn add_equality_columns_from_local_conditions(
     conditions: &[Expression],
 ) {
     for condition in conditions {
-        let columns = extract_columns(condition);
+        let columns = column_refs(condition);
         if columns.is_empty() || columns.iter().any(|column| !schema.contains(column)) {
             continue;
         }
@@ -2532,7 +2530,7 @@ fn extract_equality_columns(expression: &Expression, result: &mut BTreeSet<i64>)
 }
 
 fn is_deterministic_const_expression(expression: &Expression) -> bool {
-    extract_columns(expression).is_empty() && !is_mutable_effects_expr(expression)
+    !tidb_expr::simple_expr::has_any_column(expression) && !is_mutable_effects_expr(expression)
 }
 
 #[cfg(test)]
@@ -2575,7 +2573,7 @@ mod tests {
         fn apply_table_index_hints(
             &self,
             _table: &tidb_infoschema::table_source::SourceTable,
-            _public_paths: &[tidb_planner_util::path::AccessPath],
+            _public_paths: &[tidb_planner_util::path::SharedAccessPath],
             _hints: &[tidb_ast::IndexHint],
             _comment_hints: &[tidb_planner_core_operator_logicalop::data_source::DataSourceIndexHint],
             _remove_global_indexes: bool,
@@ -2584,13 +2582,13 @@ mod tests {
             _tikv_in_isolation_read: bool,
             _isolation_read_engines_value: &str,
             _warnings: &mut dyn FnMut(u16, String),
-        ) -> Result<Vec<tidb_planner_util::path::AccessPath>, tidb_planner_core_base::PlanError> {
+        ) -> Result<Vec<tidb_planner_util::path::SharedAccessPath>, tidb_planner_core_base::PlanError> {
             unreachable!("join-order tests prune no partitions")
         }
 
         fn filter_path_by_isolation_read(
             &self,
-            _paths: &mut Vec<tidb_planner_util::path::AccessPath>,
+            _paths: &mut Vec<tidb_planner_util::path::SharedAccessPath>,
             _table_name: &str,
             _db_name: &str,
             _isolation_read_engines_value: &str,

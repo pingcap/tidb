@@ -36,7 +36,7 @@ pub(crate) fn generate_or_index_merge(
     ds: &DataSource,
     ctx: &AccessPathDerivationContext<'_>,
     use_plan_cache: bool,
-) -> Result<Vec<AccessPath>, PlanError> {
+) -> Result<Vec<tidb_planner_util::path::SharedAccessPath>, PlanError> {
     let filters = &ds.all_conds;
     let candidate_access_paths = ds.possible_paths_or_all();
     let mut paths = Vec::new();
@@ -62,7 +62,7 @@ pub(crate) fn generate_or_index_merge(
             unfinished_index_merge_path,
             use_plan_cache,
         )? {
-            paths.push(index_merge_path);
+            paths.push(index_merge_path.into());
         }
     }
     Ok(paths)
@@ -319,7 +319,7 @@ fn build_into_access_path(
         return Ok(None);
     }
     // 1. Use the collected usable filters to build partial paths for each alternative of each OR branch.
-    let mut all_alternative_paths: Vec<Vec<Vec<AccessPath>>> =
+    let mut all_alternative_paths: Vec<Vec<Vec<tidb_planner_util::path::SharedAccessPath>>> =
         Vec::with_capacity(index_merge_path.or_branches.len());
     for or_branch in &index_merge_path.or_branches {
         let mut alternatives_for_or_branch = Vec::new();
@@ -353,7 +353,7 @@ fn build_into_access_path(
                 else {
                     continue;
                 };
-                (vec![path], need_selection)
+                (vec![path.into()], need_selection)
             };
             need_selection = need_selection || unfinished_path.need_keep_filter;
             if need_selection {

@@ -402,7 +402,7 @@ fn required_columns(
                 join.equal_conditions
                     .iter()
                     .cloned()
-                    .map(Expression::ScalarFunction),
+                    .map(Expression::from),
             ));
             columns.extend(columns_from(join.left_conditions.clone()));
             columns.extend(columns_from(join.right_conditions.clone()));
@@ -411,7 +411,7 @@ fn required_columns(
                 join.na_eq_conditions
                     .iter()
                     .cloned()
-                    .map(Expression::ScalarFunction),
+                    .map(Expression::from),
             ));
             columns
         }

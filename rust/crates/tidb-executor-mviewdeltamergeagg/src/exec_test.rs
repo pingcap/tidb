@@ -122,7 +122,7 @@ fn agg_desc(name: &str, args: Vec<Expression>) -> AggFuncDesc {
         }).into_inner(),
     };
     AggFuncDesc {
-        base: BaseFuncDesc { name: name.into(), args, ret_type },
+        base: BaseFuncDesc { name: name.into(), args: args.into(), ret_type },
         mode: AggFunctionMode::Complete,
         has_distinct: false,
         order_by_items: Vec::new(),

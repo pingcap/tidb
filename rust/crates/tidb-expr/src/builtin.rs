@@ -796,7 +796,7 @@ pub(crate) fn new_base_builtin_func_with_tp(
         ctx.connection_charset_info(),
     )?;
     for (arg, arg_tp) in args.iter_mut().zip(arg_tps) {
-        let given = std::mem::replace(arg, Expression::Constant(Constant::new_null()));
+        let given = std::mem::replace(arg, Expression::Constant(Constant::default()));
         *arg = match arg_tp {
             EvalType::Int => wrap_with_cast_as_int(ctx, given, None)?,
             EvalType::Real => wrap_with_cast_as_real(ctx, given)?,
@@ -851,7 +851,7 @@ pub(crate) fn new_base_builtin_func_with_field_types(
         ctx.connection_charset_info(),
     )?;
     for (arg, arg_tp) in args.iter_mut().zip(arg_tps) {
-        let given = std::mem::replace(arg, Expression::Constant(Constant::new_null()));
+        let given = std::mem::replace(arg, Expression::Constant(Constant::default()));
         *arg = match arg_tp.eval_type() {
             EvalType::Int => wrap_with_cast_as_int(ctx, given, Some(arg_tp))?,
             EvalType::Real => wrap_with_cast_as_real(ctx, given)?,

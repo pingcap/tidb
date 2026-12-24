@@ -55,7 +55,7 @@ pub struct Constant {
     pub param_marker: Option<ParamMarker>,
 
     /// Lazily-filled `HashCode` cache (Go `hashcode`).
-    hashcode: Vec<u8>,
+    hashcode: Box<[u8]>,
 
     /// Go `SubqueryRefID`: the id of the original subquery column, for display.
     pub subquery_ref_id: i64,
@@ -67,7 +67,7 @@ pub struct Constant {
 impl Constant {
     /// Go `cap(c.hashcode)`, for `MemoryUsage`.
     pub(crate) fn hashcode_capacity(&self) -> usize {
-        self.hashcode.capacity()
+        self.hashcode.len()
     }
 
     /// Builds a plain literal constant with the given value and type.
@@ -90,7 +90,7 @@ impl Constant {
     /// datum.
     pub fn replace_cached_value(&mut self, value: Datum) {
         self.value = value;
-        self.hashcode.clear();
+        self.hashcode = Box::default();
     }
 
     /// Go `NewOne`: the unsigned `TINYINT(1)` constant used by boolean
@@ -397,17 +397,10 @@ impl Constant {
     /// - a parameter hashes as `[parameterFlag, EncodeInt(order)]`;
     /// - a plain literal hashes as `[constantFlag, HashCode(Value)]`.
     pub fn hash_code(&mut self) -> &[u8] {
-        if !self.hashcode.is_empty() {
-            return &self.hashcode;
-        }
-        if let Some(deferred) = &mut self.deferred_expr {
-            self.hashcode = deferred.hash_code().to_vec();
-        } else if let Some(param) = self.param_marker {
-            self.hashcode.push(PARAMETER_FLAG);
-            encode_int(&mut self.hashcode, param.order);
-        } else {
-            self.hashcode.push(CONSTANT_FLAG);
-            self.hashcode.extend_from_slice(&hash_code(&self.value));
+        if self.hashcode.is_empty() {
+            let mut code = Vec::new();
+            self.write_hash_code(&mut code);
+            self.hashcode = code.into();
         }
         &self.hashcode
     }

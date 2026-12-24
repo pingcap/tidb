@@ -19,45 +19,21 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex};
-use std::task::{Wake, Waker};
 
 use tidb_kv::rpc::{
-    go_max_procs, query_worker_runtime, wait_with_call};
+    go_max_procs, wait_with_call};
 
 use tidb_kv::Response;
 use tidb_kv::QueryResponseError;
 use tidb_kv::QueryResultSubset;
 
-/// The boxed future [`CopTaskSource::next_async`] returns.
-pub type CopNextFuture<'a> = std::pin::Pin<
-    Box<
-        dyn std::future::Future<Output = Result<Option<QueryResultSubset>, QueryResponseError>>
-            + Send
-            + 'a,
-    >,
->;
-
-/// The task source a [`CopIterator`] drives: Go `copIterator`'s tasks and the
-/// worker that sends them, as one response stream.
 pub trait CopTaskSource: tidb_kv::Response {
-    /// The next response, blocking on the network when none is buffered.
-    fn try_next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError>;
-    /// Non-blocking check for an already-buffered response (e.g. batched child
-    /// responses or EOF after draining) so async workers avoid boxing and
-    /// polling a future when no network I/O is needed.
+    /// The next response if one is already there (a batched child's, or the
+    /// end after draining): `next` without a wait on the network.
     fn try_next_ready(
         &mut self,
     ) -> Option<Result<Option<QueryResultSubset>, QueryResponseError>> {
         None
-    }
-    /// The next response as a future, for the async workers.
-    fn next_async(&mut self) -> CopNextFuture<'_> {
-        Box::pin(std::future::ready(self.try_next()))
-    }
-    /// Whether `set_waker` is used by this source (async-native sources return
-    /// `false` so workers skip allocating a `TaskWake` per task).
-    fn needs_waker(&self) -> bool {
-        true
     }
     /// Go `len(copIterator.tasks)`.
     fn task_count(&self) -> usize;
@@ -71,13 +47,11 @@ pub trait CopTaskSource: tidb_kv::Response {
     /// Switches the source to the task worker (Go `copIteratorWorker`)
     /// instead of the inline lite worker.
     fn use_task_worker(&mut self);
-    /// The waker an async worker parks on until a response arrives.
-    fn set_waker(&mut self, waker: Waker);
     /// Go `copIterator.memTracker` (the request's `MemTracker`).
     fn mem_tracker(&self) -> Option<Arc<tidb_memory::Tracker>> {
         None
     }
-    /// What `checkRespOOM` charged for the responses `try_next` returned
+    /// What `checkRespOOM` charged for the responses `next` returned
     /// since the last call, which the consumer releases as it takes them.
     fn take_response_charge(&mut self) -> i64 {
         0
@@ -475,12 +449,6 @@ enum Event {
     Finished,
 }
 
-/// Go's scheduler keeps an idle P briefly runnable before parking it. A
-/// coprocessor continuation can complete in that interval; polling here keeps
-/// the response on the query worker instead of paying a cross-runtime wakeup.
-/// The bound is deliberately small so a slow RPC still parks promptly.
-const CONTINUATION_SPIN_ROUNDS: u32 = 2048;
-
 struct Task<R> {
     source: Option<R>,
     rows: VecDeque<Row>,
@@ -511,7 +479,6 @@ struct WorkerGroup<R> {
     ready: tokio::sync::Notify,
     available: [tokio::sync::Notify; 2],
     spaces: Vec<tokio::sync::Notify>,
-    worker_wakes: Vec<Arc<tokio::sync::Notify>>,
     joined: Condvar,
     call: tidb_gocontext::Context,
     cancel_scope: Arc<tidb_kv::CancelHandle>,
@@ -522,17 +489,6 @@ struct WorkerGroup<R> {
     action_on_exceed: Option<Arc<RateLimitAction>>,
     /// Go `copIteratorWorker.memTracker` (the request's).
     mem_tracker: Option<Arc<tidb_memory::Tracker>>,
-}
-
-struct TaskWake(Arc<tokio::sync::Notify>);
-
-impl Wake for TaskWake {
-    fn wake(self: Arc<Self>) {
-        self.0.notify_one();
-    }
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.notify_one();
-    }
 }
 
 struct WorkerExit<R> {
@@ -611,7 +567,7 @@ impl<R: CopTaskSource + Send + 'static> WorkerGroup<R> {
         }
     }
 
-    async fn next_task(&self, lane: usize) -> Option<(usize, R)> {
+    fn next_task(&self, lane: usize) -> Option<(usize, R)> {
         loop {
             // notify_waiters does not retain a permit: subscribe before
             // observing the send window, just like a channel receive.
@@ -638,11 +594,11 @@ impl<R: CopTaskSource + Send + 'static> WorkerGroup<R> {
             if exhausted {
                 return None;
             }
-            available.await;
+            tidb_goruntime::proc::block_on(available);
         }
     }
 
-    async fn wait_unordered_drain(&self, index: usize) -> bool {
+    fn wait_unordered_drain(&self, index: usize) -> bool {
         loop {
             let notified = self.spaces[index].notified();
             tokio::pin!(notified);
@@ -656,14 +612,12 @@ impl<R: CopTaskSource + Send + 'static> WorkerGroup<R> {
                     return true;
                 }
             }
-            notified.await;
+            tidb_goruntime::proc::block_on(notified);
         }
     }
 
-    async fn send_row(&self, index: usize, row: Row) -> bool {
-        if !self.ordered {
-            return self.send_unordered(index, row).await;
-        }
+    /// Go `sendToRespCh` on an ordered task's own buffered channel.
+    fn send_ordered(&self, index: usize, row: Row) -> bool {
         let mut row = Some(row);
         loop {
             let space = self.spaces[index].notified();
@@ -693,105 +647,56 @@ impl<R: CopTaskSource + Send + 'static> WorkerGroup<R> {
             }
             // The task builder owns Go's paging/non-paging channel size.
             // This worker holds one additional response while sending.
-            space.await;
+            tidb_goruntime::proc::block_on(space);
         }
     }
 
-    async fn send_unordered(&self, index: usize, row: Row) -> bool {
-        if !self.wait_unordered_drain(index).await {
-            if row.1 != 0 {
-                self.release_response(row.1);
-            }
-            return false;
-        }
+    /// Go's unbuffered `!KeepOrder` `it.respCh <- resp` for a task with more
+    /// pages: publishes the responses one RPC brought (a store batch) under
+    /// one lock, then waits for the consumer to drain them before the task's
+    /// next RPC. A task's last responses go with [`Self::finish_task_and_next`].
+    fn send_unordered(&self, index: usize, rows: &mut Vec<Row>) -> bool {
         let wake_reader = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if self.closed.load(Ordering::Acquire) {
                 drop(state);
-                if row.1 != 0 {
-                    self.release_response(row.1);
-                }
+                self.release_rows(rows);
                 return false;
             }
             let was_empty = state.ready.is_empty();
-            state.tasks[index].in_flight += 1;
-            state.ready.push_back((index, Event::Row(row)));
+            state.tasks[index].in_flight = rows.len();
+            state.ready.extend(rows.drain(..).map(|row| (index, Event::Row(row))));
             was_empty
         };
         if wake_reader {
             self.ready.notify_one();
         }
-        // Match Go's unbuffered `!KeepOrder` `it.respCh <- resp`: wait until
-        // the consumer drains this RPC's response before fetching the next page.
-        self.wait_unordered_drain(index).await
+        self.wait_unordered_drain(index)
     }
 
-    async fn send_unordered_batch(&self, index: usize, rows: &mut Vec<Row>) -> bool {
-        if rows.is_empty() {
-            return !self.closed.load(Ordering::Acquire);
+    /// The charges of responses no consumer will take.
+    fn release_rows(&self, rows: &mut Vec<Row>) {
+        let charge: i64 = rows.drain(..).map(|(_, charge)| charge).sum();
+        if charge != 0 {
+            self.release_response(charge);
         }
-        if !self.wait_unordered_drain(index).await {
-            let total: i64 = rows.drain(..).map(|(_, charge)| charge).sum();
-            if total != 0 {
-                self.release_response(total);
-            }
-            return false;
-        }
-        let wake_reader = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if self.closed.load(Ordering::Acquire) {
-                drop(state);
-                let total: i64 = rows.drain(..).map(|(_, charge)| charge).sum();
-                if total != 0 {
-                    self.release_response(total);
-                }
-                return false;
-            }
-            let was_empty = state.ready.is_empty();
-            state.tasks[index].in_flight += rows.len();
-            for item in rows.drain(..) {
-                state.ready.push_back((index, Event::Row(item)));
-            }
-            was_empty
-        };
-        if wake_reader {
-            self.ready.notify_one();
-        }
-        // Publish all already-received store-batched responses of this single
-        // RPC under one lock, then wait for the consumer to drain the batch
-        // before issuing the next paging RPC.
-        self.wait_unordered_drain(index).await
     }
 
-    async fn send_unordered_finished(&self, index: usize) {
-        if !self.wait_unordered_drain(index).await {
-            return;
-        }
-        let wake_reader = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if self.closed.load(Ordering::Acquire) {
-                return;
-            }
-            let was_empty = state.ready.is_empty();
-            state.tasks[index].in_flight += 1;
-            state.ready.push_back((index, Event::Finished));
-            was_empty
-        };
-        if wake_reader {
-            self.ready.notify_one();
-        }
-        let _ = self.wait_unordered_drain(index).await;
-    }
-
-    /// Publishes task completion, merges limiter wait stats, and either claims
-    /// the next ready task in `lane` or marks this worker exited — all under
-    /// one `state` lock — so `live_workers` reaches zero before the reader
-    /// wakes on the final task and `close()` avoids a `Condvar::wait` hop.
+    /// Publishes an unordered task's `last` responses and its completion,
+    /// merges limiter wait stats, and either claims the next ready task in
+    /// `lane` or marks this worker exited — all under one `state` lock — so
+    /// the reader wakes once for them, and `live_workers` reaches zero before
+    /// it wakes on the final task and `close()` avoids a `Condvar::wait` hop.
+    ///
+    /// The worker does not wait for the reader to take them: no page of the
+    /// task follows, and Go's bound on tasks sent ahead of the reader, the
+    /// send tokens, is the window [`Self::retire_task`] advances.
     fn finish_task_and_next(
         &self,
         index: usize,
         lane: usize,
         limiter_wait: tidb_kv::LimiterWaitStats,
+        last: &mut Vec<Row>,
         exit: &mut WorkerExit<R>,
     ) -> TaskFinishAction<R> {
         let mut wake_reader = false;
@@ -804,6 +709,10 @@ impl<R: CopTaskSource + Send + 'static> WorkerGroup<R> {
             if !closed && self.ordered {
                 state.tasks[index].finished = true;
                 wake_reader = index == state.current;
+            } else if !closed {
+                wake_reader = state.ready.is_empty();
+                state.ready.extend(last.drain(..).map(|row| (index, Event::Row(row))));
+                state.ready.push_back((index, Event::Finished));
             }
             let should_exit = if closed {
                 true
@@ -839,6 +748,8 @@ impl<R: CopTaskSource + Send + 'static> WorkerGroup<R> {
                 TaskFinishAction::Wait
             }
         };
+        // A closed reader takes nothing.
+        self.release_rows(last);
         if run_failpoint_after_unlock {
             WorkerExit::consume_exit_failpoint(self);
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -907,8 +818,10 @@ impl<R: CopTaskSource + Send + 'static> WorkerGroup<R> {
             };
             match event {
                 Event::Row((row, charge)) => {
-                    state.tasks[index].in_flight = state.tasks[index].in_flight.saturating_sub(1);
-                    let drained = state.tasks[index].in_flight == 0;
+                    // Its worker waits for the last of a page's responses.
+                    let in_flight = &mut state.tasks[index].in_flight;
+                    let drained = *in_flight == 1;
+                    *in_flight = in_flight.saturating_sub(1);
                     drop(state);
                     self.release_response(charge);
                     if drained {
@@ -917,14 +830,8 @@ impl<R: CopTaskSource + Send + 'static> WorkerGroup<R> {
                     return Some(row.map(Some));
                 }
                 Event::Finished => {
-                    state.tasks[index].in_flight = state.tasks[index].in_flight.saturating_sub(1);
-                    let drained = state.tasks[index].in_flight == 0;
                     self.retire_task(&mut state);
                     self.admit_tasks(&mut state);
-                    drop(state);
-                    if drained {
-                        self.spaces[index].notify_one();
-                    }
                 }
             }
         }
@@ -937,9 +844,6 @@ impl<R: CopTaskSource + Send + 'static> WorkerGroup<R> {
         self.cancel_scope.cancel();
         for available in &self.available {
             available.notify_waiters();
-        }
-        for wake in &self.worker_wakes {
-            wake.notify_one();
         }
         for space in &self.spaces {
             space.notify_one();
@@ -981,157 +885,51 @@ impl<R: CopTaskSource + Send + 'static> WorkerGroup<R> {
     }
 }
 
-fn spin_pending<R: CopTaskSource>(
-    source: &mut R,
-) -> Result<Option<QueryResultSubset>, QueryResponseError> {
-    let mut result = Err(QueryResponseError::Pending);
-    for spin in 0..CONTINUATION_SPIN_ROUNDS {
-        result = recover(|| source.try_next());
-        if !matches!(result, Err(QueryResponseError::Pending)) {
-            break;
-        }
-        if spin % 64 == 63 {
-            std::thread::yield_now();
-        } else {
-            std::hint::spin_loop();
-        }
-    }
-    result
-}
-
-struct CatchUnwindFuture<'a>(CopNextFuture<'a>);
-
-impl std::future::Future for CatchUnwindFuture<'_> {
-    type Output = Result<Option<QueryResultSubset>, QueryResponseError>;
-
-    fn poll(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.0.as_mut().poll(cx)
-        })) {
-            Ok(poll) => poll,
-            Err(panic) => {
-                let message = panic
-                    .downcast_ref::<String>()
-                    .map(String::as_str)
-                    .or_else(|| panic.downcast_ref::<&str>().copied())
-                    .unwrap_or("non-string panic payload");
-                std::task::Poll::Ready(Err(QueryResponseError::Source(message.to_owned())))
-            }
-        }
-    }
-}
-
-async fn run_worker<R: CopWorkerSource + Send + 'static>(
-    mut exit: WorkerExit<R>,
-    wake: Arc<tokio::sync::Notify>,
-    lane: usize,
-) {
+/// Go `copIteratorWorker.run`, on a goroutine of its own.
+fn run_worker<R: CopWorkerSource + Send + 'static>(mut exit: WorkerExit<R>, lane: usize) {
     let group = Arc::clone(&exit.group);
-    let mut current = group.next_task(lane).await;
+    let mut current = group.next_task(lane);
     let mut ready_batch: Vec<Row> = Vec::new();
     while let Some((index, mut source)) = current {
         source.start_worker();
-        let needs_waker = source.needs_waker();
-        if needs_waker {
-            source.set_waker(Waker::from(Arc::new(TaskWake(Arc::clone(&wake)))));
-        }
-        loop {
-            if group.closed.load(Ordering::Acquire) {
-                break;
-            }
-            let ready = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                source.try_next_ready()
-            })) {
-                Ok(ready) => ready,
-                Err(panic) => {
-                    let message = panic
-                        .downcast_ref::<String>()
-                        .map(String::as_str)
-                        .or_else(|| panic.downcast_ref::<&str>().copied())
-                        .unwrap_or("non-string panic payload");
-                    Some(Err(QueryResponseError::Source(message.to_owned())))
-                }
-            };
-            let next = match ready {
-                Some(result) => result,
-                None => {
-                    let completed = needs_waker.then(|| wake.notified());
-                    match CatchUnwindFuture(source.next_async()).await {
-                        Err(QueryResponseError::Pending) => match spin_pending(&mut source) {
-                            Err(QueryResponseError::Pending) => {
-                                if let Some(completed) = completed {
-                                    completed.await;
-                                }
-                                continue;
-                            }
-                            other => other,
-                        },
-                        other => other,
+        while !group.closed.load(Ordering::Acquire) {
+            match recover(|| source.next()) {
+                Ok(Some(row)) if !group.ordered => {
+                    // The responses the same RPC already brought (a store
+                    // batch) go out under one lock and one wakeup.
+                    ready_batch.push((Ok(row), source.take_response_charge()));
+                    let mut task_done = false;
+                    while ready_batch.len() < 8 && !task_done {
+                        let mut ready = true;
+                        let more = recover(|| source.try_next_ready().unwrap_or_else(|| {
+                            ready = false;
+                            Ok(None)
+                        }));
+                        if !ready {
+                            break;
+                        }
+                        task_done = !matches!(more, Ok(Some(_)));
+                        if let Some(more) = more.transpose() {
+                            ready_batch.push((more, source.take_response_charge()));
+                        }
+                    }
+                    if task_done || !group.send_unordered(index, &mut ready_batch) {
+                        break;
                     }
                 }
-            };
-            match next {
-                Err(QueryResponseError::Pending) => continue,
-
                 Ok(Some(row)) => {
-                    if !group.ordered {
-                        // Drain any remaining already-buffered sub-responses
-                        // (e.g., store-batched responses from the same RPC)
-                        // so they publish under a single mutex lock & wakeup.
-                        ready_batch.clear();
-                        ready_batch.push((Ok(row), source.take_response_charge()));
-                        let mut task_done = false;
-                        while ready_batch.len() < 8 {
-                            let more = match std::panic::catch_unwind(
-                                std::panic::AssertUnwindSafe(|| source.try_next_ready()),
-                            ) {
-                                Ok(more) => more,
-                                Err(panic) => {
-                                    let message = panic
-                                        .downcast_ref::<String>()
-                                        .map(String::as_str)
-                                        .or_else(|| panic.downcast_ref::<&str>().copied())
-                                        .unwrap_or("non-string panic payload");
-                                    Some(Err(QueryResponseError::Source(message.to_owned())))
-                                }
-                            };
-                            match more {
-                                Some(Ok(Some(extra))) => {
-                                    ready_batch.push((Ok(extra), source.take_response_charge()));
-                                }
-                                Some(Ok(None)) => {
-                                    task_done = true;
-                                    break;
-                                }
-                                Some(Err(QueryResponseError::Pending)) | None => break,
-                                Some(Err(error)) => {
-                                    ready_batch.push((Err(error), source.take_response_charge()));
-                                    task_done = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if ready_batch.len() == 1 {
-                            let only = ready_batch.pop().unwrap();
-                            if !group.send_unordered(index, only).await {
-                                break;
-                            }
-                        } else if !group.send_unordered_batch(index, &mut ready_batch).await {
-                            break;
-                        }
-                        if task_done {
-                            break;
-                        }
-                    } else if !group.send_row(index, (Ok(row), source.take_response_charge())).await {
+                    if !group.send_ordered(index, (Ok(row), source.take_response_charge())) {
                         break;
                     }
                 }
                 Ok(None) => break,
                 Err(error) => {
-                    group.send_row(index, (Err(error), source.take_response_charge())).await;
+                    let row = (Err(error), source.take_response_charge());
+                    if group.ordered {
+                        group.send_ordered(index, row);
+                    } else {
+                        ready_batch.push(row);
+                    }
                     break;
                 }
             }
@@ -1140,18 +938,11 @@ async fn run_worker<R: CopWorkerSource + Send + 'static>(
         // It does not cancel the shared query or another worker's task.
         let limiter_wait = source.limiter_wait_stats();
         drop(source);
-        if !group.ordered && !group.closed.load(Ordering::Acquire) {
-            group.send_unordered_finished(index).await;
-        }
-        match group.finish_task_and_next(index, lane, limiter_wait, &mut exit) {
-            TaskFinishAction::Next(next_index, next_source) => {
-                current = Some((next_index, next_source));
-            }
-            TaskFinishAction::Wait => {
-                current = group.next_task(lane).await;
-            }
+        current = match group.finish_task_and_next(index, lane, limiter_wait, &mut ready_batch, &mut exit) {
+            TaskFinishAction::Next(next_index, next_source) => Some((next_index, next_source)),
+            TaskFinishAction::Wait => group.next_task(lane),
             TaskFinishAction::Exit => return,
-        }
+        };
     }
 }
 
@@ -1211,32 +1002,9 @@ fn send_rate_capacity(keep_order: bool, request_source: &tidb_kv::RequestSource,
     }
 }
 
-/// A coprocessor worker goroutine's stack: its future lives on the heap;
-/// reserved address space, committed as touched.
+/// A coprocessor worker goroutine's stack: reserved address space, committed
+/// as touched.
 const COP_WORKER_STACK_BYTES: usize = 1024 * 1024;
-
-/// Starts one `copIteratorWorker`. Go's are goroutines: from a goroutine one
-/// starts beside it (`proc::go`), entered into the query runtime as a task
-/// of it would be, so its RPCs take the statement worker's transport and its
-/// hand-offs with the consumer stay on that thread; elsewhere it is a task of
-/// the query runtime.
-fn spawn_cop_worker<F>(runtime: &tokio::runtime::Runtime, worker: F, inherit_labels: bool)
-where
-    F: std::future::Future<Output = ()> + Send + 'static,
-{
-    if tidb_goruntime::proc::is_goroutine() {
-        let handle = runtime.handle().clone();
-        let worker = tidb_cpuprofile::labels::inherit_future(worker);
-        drop(
-            tidb_goruntime::proc::go(COP_WORKER_STACK_BYTES, move || tidb_goruntime::proc::block_on_in(&handle, worker))
-                .expect("start a coprocessor worker goroutine"),
-        );
-    } else if inherit_labels {
-        drop(runtime.spawn(tidb_cpuprofile::labels::inherit_future(worker)));
-    } else {
-        drop(runtime.spawn(worker));
-    }
-}
 
 pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
     source: R,
@@ -1252,10 +1020,6 @@ pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
     let mem_tracker = source.mem_tracker();
     let use_row_hints = source.use_row_hints() && !lite_fallback;
     let tasks = source.into_tasks();
-    // Go `copIteratorWorker`s are goroutines over every P; these workers run
-    // on the core-sized query runtime, not the transport loop.
-    let runtime = query_worker_runtime()
-        .expect("runtime was initialized before installing the worker factory");
     let small_count = if use_row_hints {
         tasks
             .iter()
@@ -1309,9 +1073,6 @@ pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
         }),
         ready: tokio::sync::Notify::new(),
         available: std::array::from_fn(|_| tokio::sync::Notify::new()),
-        worker_wakes: (0..workers)
-            .map(|_| Arc::new(tokio::sync::Notify::new()))
-            .collect(),
         joined: Condvar::new(),
         call,
         cancel_scope,
@@ -1321,17 +1082,12 @@ pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
         action_on_exceed,
         mem_tracker: mem_tracker.clone(),
     });
-    let inherited_labels = tidb_cpuprofile::labels::goroutine_labels();
-    for (index, wake) in group.worker_wakes.iter().enumerate() {
-        // Go's `copIteratorWorker` goroutines inherit the statement's
-        // profiler labels; when none are active, spawn `run_worker` directly
-        // without an extra `Box::pin` + `PollFn` wrapper.
-        let worker = run_worker(
-            WorkerExit::new(Arc::clone(&group)),
-            Arc::clone(wake),
-            usize::from(index >= normal_workers),
-        );
-        spawn_cop_worker(runtime, worker, inherited_labels.is_some());
+    for index in 0..workers {
+        let exit = WorkerExit::new(Arc::clone(&group));
+        let lane = usize::from(index >= normal_workers);
+        // The worker carries the statement's profiler labels, as Go's does.
+        let worker = tidb_cpuprofile::labels::inherit(move || run_worker(exit, lane));
+        tidb_goruntime::proc::go_detached(COP_WORKER_STACK_BYTES, worker).expect("start a coprocessor worker goroutine");
     }
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/ticase-4171").is_some_and(|val| val.bool()) {
         if let Some(tracker) = &mem_tracker {
@@ -1342,8 +1098,7 @@ pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
     Box::new(ConcurrentResponse { group })
 }
 
-/// Only synchronous RPC/recovery work hands its scheduler worker back. The
-/// ordinary async completion path neither parks a thread nor creates a job.
+/// A wait on other threads: a tokio worker is handed back meanwhile.
 pub(super) fn blocking<T>(work: impl FnOnce() -> T) -> T {
     // A goroutine's worker is a current-thread runtime whatever runtime the
     // goroutine has entered: no worker to hand back.
@@ -1385,54 +1140,6 @@ fn recover(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-
-    struct PendingSource {
-        polls: u32,
-        ready_after: u32,
-    }
-
-    impl tidb_kv::Response for PendingSource {
-        fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
-            self.try_next()
-        }
-
-        fn close(&mut self) -> Result<(), QueryResponseError> {
-            Ok(())
-        }
-    }
-
-
-    impl CopTaskSource for PendingSource {
-        fn try_next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
-            self.polls += 1;
-            if self.polls > self.ready_after {
-                Ok(Some(QueryResultSubset::default()))
-            } else {
-                Err(QueryResponseError::Pending)
-            }
-        }
-
-        fn task_count(&self) -> usize {
-            1
-        }
-
-        fn has_remaining_work(&self) -> bool {
-            true
-        }
-
-        fn call(&self) -> tidb_gocontext::Context {
-            tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(1)).0
-        }
-
-        fn cancel_scope(&self) -> Arc<tidb_kv::CancelHandle> {
-            Arc::new(tidb_kv::CancelHandle::default())
-        }
-
-        fn use_task_worker(&mut self) {}
-
-        fn set_waker(&mut self, _waker: Waker) {}
-    }
 
     /// A fallback that counts its actions.
     #[derive(Default)]
@@ -1460,6 +1167,154 @@ mod tests {
         fn is_finished(&self) -> bool {
             self.base.is_finished()
         }
+    }
+
+    /// What the workers of [`PagedTasks`] did, and what their reader took.
+    #[derive(Default)]
+    struct Progress {
+        pulled: std::sync::atomic::AtomicUsize,
+        taken: std::sync::atomic::AtomicUsize,
+        most_ahead: std::sync::atomic::AtomicUsize,
+        finished: std::sync::atomic::AtomicUsize,
+    }
+
+    /// Tasks of so many pages each, over no store.
+    struct PagedTasks {
+        pages: Vec<usize>,
+        concurrency: usize,
+        progress: Arc<Progress>,
+        task: crate::region_task::RegionTaskEnvelope,
+        source: tidb_kv::RequestSource,
+        worker: bool,
+    }
+
+    impl PagedTasks {
+        fn start(pages: &[usize], concurrency: usize) -> (Box<dyn tidb_kv::Response + Send>, Arc<Progress>) {
+            let progress = Arc::new(Progress::default());
+            let tasks = Self {
+                pages: pages.to_vec(),
+                concurrency,
+                progress: Arc::clone(&progress),
+                task: Default::default(),
+                source: Default::default(),
+                worker: false,
+            };
+            (start_concurrent(tasks, false, None), progress)
+        }
+    }
+
+    impl Drop for PagedTasks {
+        fn drop(&mut self) {
+            if self.worker {
+                self.progress.finished.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    impl tidb_kv::Response for PagedTasks {
+        fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
+            if self.pages[0] == 0 {
+                return Ok(None);
+            }
+            self.pages[0] -= 1;
+            let pulled = self.progress.pulled.fetch_add(1, Ordering::SeqCst) + 1;
+            let ahead = pulled - self.progress.taken.load(Ordering::SeqCst).min(pulled);
+            self.progress.most_ahead.fetch_max(ahead, Ordering::SeqCst);
+            Ok(Some(QueryResultSubset::default()))
+        }
+        fn close(&mut self) -> Result<(), QueryResponseError> {
+            Ok(())
+        }
+    }
+
+    impl CopTaskSource for PagedTasks {
+        fn try_next_ready(&mut self) -> Option<Result<Option<QueryResultSubset>, QueryResponseError>> {
+            (self.pages[0] == 0).then_some(Ok(None))
+        }
+        fn task_count(&self) -> usize {
+            self.pages.len()
+        }
+        fn has_remaining_work(&self) -> bool {
+            self.pages.iter().any(|pages| *pages != 0)
+        }
+        fn call(&self) -> tidb_gocontext::Context {
+            tidb_gocontext::Context::background()
+        }
+        fn cancel_scope(&self) -> Arc<tidb_kv::CancelHandle> {
+            Arc::default()
+        }
+        fn use_task_worker(&mut self) {}
+    }
+
+    impl CopWorkerSource for PagedTasks {
+        fn keep_order(&self) -> bool {
+            false
+        }
+        fn request_source(&self) -> &tidb_kv::RequestSource {
+            &self.source
+        }
+        fn concurrency(&self) -> usize {
+            self.concurrency
+        }
+        fn into_tasks(self) -> Vec<Self> {
+            self.pages
+                .iter()
+                .map(|pages| Self {
+                    pages: vec![*pages],
+                    concurrency: self.concurrency,
+                    progress: Arc::clone(&self.progress),
+                    task: self.task.clone(),
+                    source: self.source.clone(),
+                    worker: false,
+                })
+                .collect()
+        }
+        fn task(&self) -> &crate::region_task::RegionTaskEnvelope {
+            &self.task
+        }
+        fn use_row_hints(&self) -> bool {
+            false
+        }
+        fn start_worker(&mut self) {
+            self.worker = true;
+        }
+    }
+
+    fn wait_for(count: &std::sync::atomic::AtomicUsize, want: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while count.load(Ordering::SeqCst) != want {
+            assert!(std::time::Instant::now() < deadline, "{} of {want}", count.load(Ordering::SeqCst));
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn drain(mut response: Box<dyn tidb_kv::Response + Send>, progress: &Progress) -> usize {
+        while response.next().unwrap().is_some() {
+            progress.taken.fetch_add(1, Ordering::SeqCst);
+        }
+        progress.taken.load(Ordering::SeqCst)
+    }
+
+    /// A worker leaves a task's last response to the reader and is done with
+    /// the task; the send tokens still bound the tasks ahead of the reader.
+    #[test]
+    fn a_worker_does_not_wait_for_the_reader_of_a_last_response() {
+        let (response, progress) = PagedTasks::start(&[1; 6], 2);
+        // Nothing reads yet.
+        wait_for(&progress.finished, 2);
+        assert_eq!(drain(response, &progress), 6);
+        assert_eq!(progress.finished.load(Ordering::SeqCst), 6);
+        assert!(progress.most_ahead.load(Ordering::SeqCst) <= 2);
+    }
+
+    /// Go's unbuffered `respCh`: a task's next page is not requested before
+    /// the reader took the last one.
+    #[test]
+    fn a_page_waits_for_the_reader_of_the_one_before() {
+        let (response, progress) = PagedTasks::start(&[5], 1);
+        assert_eq!(drain(response, &progress), 5);
+        assert_eq!(progress.finished.load(Ordering::SeqCst), 1);
+        assert!(progress.most_ahead.load(Ordering::SeqCst) <= 2, "one taken but not yet counted, one new");
     }
 
     /// Go `rateLimitAction`: each exceeded round marks one token for
@@ -1507,50 +1362,5 @@ mod tests {
         assert!(!action.destroy_token_if_needed());
         action.action(&tracker);
         assert_eq!(fallback.acted.load(Ordering::SeqCst), 2, "a disabled action falls back");
-    }
-
-    /// Go's `copIteratorWorker` goroutines: one a goroutine starts is a
-    /// goroutine (on its caller's worker unless an idle worker took it), not
-    /// a task on a query runtime thread.
-    #[test]
-    fn a_goroutines_cop_worker_is_a_goroutine() {
-        let runtime = Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap());
-        let query = Arc::clone(&runtime);
-        let worker = tidb_goruntime::proc::spawn(256 * 1024, move || {
-            let (sent, received) = tidb_goruntime::chan::bounded(1);
-            spawn_cop_worker(
-                &query,
-                async move { sent.send((tidb_goruntime::proc::is_goroutine(), std::thread::current().name().map(str::to_owned))).unwrap() },
-                false,
-            );
-            received.recv().unwrap()
-        })
-        .unwrap()
-        .join()
-        .unwrap();
-        assert!(worker.0, "the cop worker ran off a goroutine, on {:?}", worker.1);
-    }
-
-    #[test]
-    fn continuation_spin_consumes_a_ready_page_without_waiting() {
-        let mut source = PendingSource {
-            polls: 0,
-            ready_after: 4,
-        };
-        assert!(matches!(
-            spin_pending(&mut source),
-            Ok(Some(QueryResultSubset { .. }))
-        ));
-        assert_eq!(source.polls, 5);
-    }
-
-    #[test]
-    fn continuation_spin_has_a_bounded_pending_budget() {
-        let mut source = PendingSource {
-            polls: 0,
-            ready_after: CONTINUATION_SPIN_ROUNDS + 1,
-        };
-        assert_eq!(spin_pending(&mut source), Err(QueryResponseError::Pending));
-        assert_eq!(source.polls, CONTINUATION_SPIN_ROUNDS);
     }
 }

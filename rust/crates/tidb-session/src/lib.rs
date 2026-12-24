@@ -477,11 +477,11 @@ pub struct Session {
     /// Go `StmtCtx.useChunkAlloc`: set by the reuse hook `SetAlloc` wraps the
     /// statement's allocator in, the first time an executor draws from it
     /// while it can still reuse columns.
-    use_chunk_alloc: std::sync::Arc<tidb_hack::go_plain::GoPlain<bool>>,
+    use_chunk_alloc: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Go `SessionVars.IsAllocValid()` for the running statement: set when
     /// the statement begins (`SetAlloc` under `tidb_enable_reuse_chunk`),
     /// cleared by its planning (`disableReuseChunkIfNeeded`).
-    chunk_pool_valid: std::sync::Arc<tidb_hack::go_plain::GoPlain<bool>>,
+    chunk_pool_valid: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The running statement's chunk pool (Go `SessionVars.chunkPool`, the
     /// hooked allocator `GetChunkAllocator` returns while it is valid).
     statement_chunk_pool:
@@ -1066,7 +1066,7 @@ pub struct Session {
     /// The channel `StmtContext::report_planned_apply` writes: whether the
     /// statement now running planned an Apply. Read by the prepared plan
     /// cache (Go's `PhysicalApply` refusal) and cleared per statement.
-    planned_apply: Arc<tidb_hack::go_plain::GoPlain<bool>>,
+    planned_apply: Arc<std::sync::atomic::AtomicBool>,
     /// The [`tidb_sessionctx::StmtCtxShared`] of the statement now running
     /// (Go `vars.StmtCtx`'s mutable part).
     pub(crate) stmt_ctx_shared: Arc<tidb_sessionctx::StmtCtxShared>,
@@ -1407,7 +1407,7 @@ impl Session {
     }
 
     fn reset_mpp_query_info(&mut self) {
-        if let Some(info) = tidb_hack::shared::unique_mut(&mut self.mpp_query_info) {
+        if let Some(info) = Arc::get_mut(&mut self.mpp_query_info) {
             info.reset();
         } else {
             // A retained, closed record set must not share the next query's state.
@@ -2673,7 +2673,7 @@ impl Session {
 
     /// [`Self::exec_statement_parsed`] over the text of a statement whose
     /// markers take `params`.
-    #[inline(never)]
+    #[inline(never)] // seldom run: kept out of its hot caller
     pub(crate) fn exec_statement_with_params(
         &mut self,
         sql: &str,
@@ -2725,7 +2725,7 @@ impl Session {
         if let Some(columns) = session_states::prepared_columns(&statement) {
             return Ok(crate::domain::pipeline_session::select_fields(&columns));
         }
-        let parameters = tidb_executor::bound_parameter_values(&mut statement)?;
+        let parameters = tidb_executor::bound_parameter_values(&statement)?;
         // Go's expression rewriter validates and resolves variables during
         // planning, including PREPARE's metadata-only path.
         self.bind_variables(&mut statement)?;
@@ -3283,8 +3283,8 @@ impl Session {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if let Some((valid, allocator)) = pool {
-            if valid.get() && allocator.check_reuse_alloc_size() {
-                self.use_chunk_alloc.set(true);
+            if valid.load(std::sync::atomic::Ordering::Relaxed) && allocator.check_reuse_alloc_size() {
+                self.use_chunk_alloc.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
@@ -3302,7 +3302,7 @@ impl Session {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let (valid, allocator) = pool?;
-        if !valid.get() {
+        if !valid.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
         // Go `SessionVars.InitChunkSize` and `MaxChunkSize`.
@@ -3317,7 +3317,7 @@ impl Session {
             return;
         }
         // Go `conn.handleQuery`'s `SetAlloc(cc.chunkAlloc)` for this statement.
-        self.chunk_pool_valid.set(self.vars.enable_reuse_chunk());
+        self.chunk_pool_valid.store(self.vars.enable_reuse_chunk(), std::sync::atomic::Ordering::Relaxed);
         // Go `clientConn.dispatch`'s tail for the previous statement:
         // `ClearAlloc(&cc.chunkAlloc, err != nil)` (a failed statement's
         // allocator is replaced) then `cc.chunkAlloc.Reset()`, which hands
@@ -3344,7 +3344,7 @@ impl Session {
         // Go `ResetContextOfStmt`'s new `StmtCtx`, once per statement (an
         // EXECUTE's included) and before `Compile`. Reuse in place when the
         // preceding statement's `StmtContext` has already dropped.
-        if let Some(shared) = tidb_hack::shared::unique_mut(&mut self.stmt_ctx_shared) {
+        if let Some(shared) = Arc::get_mut(&mut self.stmt_ctx_shared) {
             shared.reset_in_place();
         } else {
             self.stmt_ctx_shared = Arc::default();
@@ -3377,7 +3377,7 @@ impl Session {
         self.vars.prev_found_in_plan_cache = std::mem::take(&mut self.vars.found_in_plan_cache);
         // Go `ExchangeChunkStatus`, at the same `ResetContextOfStmt` boundary.
         self.vars.pre_use_chunk_alloc =
-            self.use_chunk_alloc.replace(false);
+            self.use_chunk_alloc.swap(false, std::sync::atomic::Ordering::Relaxed);
         self.reset_chunk_allocator();
         // Go promotes `FoundInBinding` at the same boundary, which is why
         // `select @@last_plan_from_binding` reports the statement BEFORE it
@@ -4591,9 +4591,6 @@ pub(crate) struct StatementHandles {
     /// enter the compile funnel ([`Session::stage_cached_dml_preprocess`]);
     /// taken there or cleared.
     pub(crate) staged_preprocess: Option<StagedPreprocess>,
-    /// A cached DML plan's statement tree, which the funnel hands back for
-    /// the plan's next execution to rebind ([`ReturnedStatement`]).
-    pub(crate) returned_statement: ReturnedStatement,
     /// The last statement's per-statement state, which the next statement
     /// resets in place where nothing else holds it.
     pub(crate) spent_observation: Option<SpentObservation>,
@@ -4699,7 +4696,6 @@ impl Default for StatementHandles {
             statement_chunk_pool_allocator: std::cell::RefCell::default(),
             mdl_recorder: std::cell::RefCell::new(None),
             staged_preprocess: None,
-            returned_statement: ReturnedStatement::Off,
             spent_observation: None,
             restricted_sql_issuer_refreshed: std::cell::Cell::new(None),
         }
@@ -4735,18 +4731,6 @@ impl StatementHandles {
 pub(crate) struct SpentObservation {
     pub(crate) phases: std::sync::Arc<tidb_goruntime::sync::Mutex<tidb_executor::exec_stmt_observation::StatementPhases>>,
     pub(crate) cop_stats: std::sync::Arc<tidb_executor::statement_cop_stats::StatementCopStats>,
-}
-
-/// The statement tree of a cached DML execution, which Go keeps on its
-/// `PlanCacheStmt` and rebinds for every execution: the execution asks for
-/// it back ([`Self::Wanted`]), and the funnel, which reads the tree without
-/// changing it, hands it back ([`Self::Returned`]) where it finishes the
-/// statement. A path that does not finish there drops it, and the next
-/// execution copies the kept tree instead.
-pub(crate) enum ReturnedStatement {
-    Off,
-    Wanted,
-    Returned(tidb_ast::Stmt),
 }
 
 /// A statement's preprocessing done before the compile funnel, which takes

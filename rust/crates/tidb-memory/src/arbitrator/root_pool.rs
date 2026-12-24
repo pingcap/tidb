@@ -167,7 +167,7 @@ impl MemArbitrator {
     }
 
     /// Go `ResetRootPoolByID`.
-    #[inline(never)]
+    #[inline(never)] // seldom run: kept out of its hot caller
     pub fn reset_root_pool_by_id(&self, uid: u64, max_mem_consumed: i64, tune: bool) {
         let Some(entry) = self.get_root_pool_entry(uid) else {
             return;

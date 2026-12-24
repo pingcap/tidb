@@ -74,7 +74,7 @@ fn begin(
 fn driver(
     pd: &Arc<MockPdClient>,
     runtime: &Arc<tokio::runtime::Runtime>,
-) -> TikvTxn<MockPdClient> {
+) -> Box<TikvTxn<MockPdClient>> {
     txn_on(pd, runtime, begin(pd, runtime))
 }
 
@@ -83,7 +83,7 @@ fn txn_on(
     pd: &Arc<MockPdClient>,
     runtime: &Arc<tokio::runtime::Runtime>,
     transaction: Transaction<MockPdClient>,
-) -> TikvTxn<MockPdClient> {
+) -> Box<TikvTxn<MockPdClient>> {
     let store = runtime
         .block_on(tikv_client::tikv::KvStore::new_with_pd_client(
             pd.clone(),
@@ -91,7 +91,7 @@ fn txn_on(
             tikv_client::Config::default(),
         ))
         .expect("a store over the mock PD");
-    TikvTxn::new_tikv_txn(&tidb_kv::driver::tikv_store::TikvStore::new(runtime.clone(), store), transaction)
+    TikvTxn::new_tikv_txn(&std::sync::Arc::new(tidb_kv::driver::tikv_store::TikvStore::new(runtime.clone(), store)), transaction)
 }
 
 

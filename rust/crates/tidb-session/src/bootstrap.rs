@@ -167,7 +167,7 @@ impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
         let version = {
             let mut snapshot =
                 tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot::new(
-                    &mut transaction,
+                    &mut *transaction,
                     self.timeout,
                 );
             crate::mysql_bootstrap::get_ddl_table_version(&mut snapshot)

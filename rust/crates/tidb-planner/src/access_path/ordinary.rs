@@ -60,7 +60,7 @@ pub(crate) fn fill_index_path(
         .iter()
         .map_while(Clone::clone)
         .collect::<Vec<_>>();
-    let suffix = source.handle_cols_to_append(index, &columns);
+    let suffix = source.handle_cols_to_append(index, &full_columns);
     full_columns.extend(suffix.iter().cloned().map(Some));
     columns.extend(suffix);
     let detached = if conditions.is_empty() || columns.is_empty() {
@@ -95,13 +95,13 @@ pub(crate) fn fill_index_path(
     path.full_idx_cols = Some(full_columns);
     path.idx_cols = columns;
     path.ranges = detached.ranges.into();
-    path.access_conds = detached.access_conds;
+    path.access_conds = detached.access_conds.into();
     path.eq_cond_count = detached.eq_cond_count;
     path.eq_or_in_cond_count = detached.eq_or_in_count;
     path.is_dnf_cond = detached.is_dnf_cond;
     path.min_access_conds_for_dnf_cond = detached.min_access_conds_for_dnf_cond;
-    path.index_filters = Vec::new();
-    path.table_filters = detached.remained_conds;
+    path.index_filters = Default::default();
+    path.table_filters = detached.remained_conds.into();
     path.count_after_index = None;
     path.correlated_access_count = 0;
     path.const_col_ids = Vec::new();
@@ -149,9 +149,9 @@ pub(crate) fn fill_index_paths(
         if source.all_possible_access_paths[position].is_table_path() {
             continue;
         }
-        let mut path = source.all_possible_access_paths[position].clone();
-        fill_index_path(source, &mut path, &source.pushed_down_conds, context)?;
-        source.all_possible_access_paths[position] = path;
+        source.derive_access_path(position, |source, path| {
+            fill_index_path(source, path, &source.pushed_down_conds, context)
+        })?;
     }
     Ok(())
 }
@@ -176,37 +176,33 @@ pub(crate) fn split_index_filter_conditions(
                 )
             });
     path.index_filters.extend(index_filters);
-    path.table_filters = table_filters;
+    path.table_filters = table_filters.into();
 }
 
 /// Go `deriveIndexPathStats` / `deriveCommonHandleTablePathStats`: when every
 /// access condition is an equality or IN, `SplitCorColAccessCondFromFilters`
 /// extends the access prefix with `index_col = correlated_col` filters (and
 /// at most one closing correlated range) whose ranges the executor rebuilds
-/// for every outer row. Returns how many conditions moved, and the ids of
-/// the full-length columns their equalities pin (Go `markConstCol`).
+/// for every outer row. Returns the conditions that move, the `remained` ones
+/// left when any does, and the ids of the full-length columns the equalities
+/// pin (Go `markConstCol`).
 fn split_correlated_access(
-    access_conds: &mut Vec<Expression>,
-    remained_conds: &mut Vec<Expression>,
+    access_count: usize,
+    remained: &[Expression],
     eq_or_in_count: usize,
     columns: &[(Column, i64)],
-) -> (usize, Vec<i64>) {
-    if columns.is_empty() || eq_or_in_count != access_conds.len() {
-        return (0, Vec::new());
+) -> (Vec<Expression>, Vec<Expression>, Vec<i64>) {
+    if columns.is_empty() || eq_or_in_count != access_count {
+        return Default::default();
     }
     let (cols, lengths): (Vec<_>, Vec<_>) = columns.iter().cloned().unzip();
-    let (accesses, remained, const_cols) = tidb_planner_core_operator_logicalop::data_source_paths::split_correlated_access_conditions(
-        remained_conds,
+    let (moved, remained, const_cols) = tidb_planner_core_operator_logicalop::data_source_paths::split_correlated_access_conditions(
+        remained,
         &cols,
         &lengths,
         eq_or_in_count,
     );
-    let moved = accesses.len();
-    if moved > 0 {
-        access_conds.extend(accesses);
-        *remained_conds = remained;
-    }
-    (moved, const_cols.into_iter().map(|i| columns[i].0.unique_id).collect())
+    (moved, remained, const_cols.into_iter().map(|i| columns[i].0.unique_id).collect())
 }
 
 /// Go's CountAfterAccess for an access prefix extended by correlated
@@ -240,31 +236,34 @@ pub(crate) fn correlated_access_count_after_access(
     count
 }
 
-/// Go `fillIndexPath` and `deriveIndexPathStats` over the index path at
-/// `position` of `AllPossibleAccessPaths`, filling it in place.
+/// Go `deriveIndexPathStats` over an index path `fill_index_paths` filled.
 pub(crate) fn derive_index_path_stats(
-    source: &mut DataSource,
-    position: usize,
+    source: &DataSource,
+    path: &mut AccessPath,
     context: &AccessPathDerivationContext<'_>,
     prefix_single_scan: bool,
 ) -> Result<(), PlanError> {
-    let index = source.all_possible_access_paths[position]
+    let index = path
         .index_info()
         .cloned()
         .expect("an index path reads its index");
     let index = &index;
     // Go `deriveStats4DataSource` filled every index path before
     // `deriveStatsByFilter` (`fill_index_paths`).
-    let mut path = source.all_possible_access_paths[position].clone();
     // Go `deriveIndexPathStats`: with every access condition an equality or
     // IN, `SplitCorColAccessCondFromFilters` extends the access prefix.
-    (path.correlated_access_count, path.const_col_ids) = split_correlated_access(
-        &mut path.access_conds,
-        &mut path.table_filters,
+    let (moved, remained, const_col_ids) = split_correlated_access(
+        path.access_conds.len(),
+        &path.table_filters,
         path.eq_or_in_cond_count,
         &path.idx_cols,
     );
-    split_index_filter_conditions(source, index, &mut path, prefix_single_scan);
+    (path.correlated_access_count, path.const_col_ids) = (moved.len(), const_col_ids);
+    if !moved.is_empty() {
+        path.access_conds.extend(moved);
+        path.table_filters = remained.into();
+    }
+    split_index_filter_conditions(source, index, path, prefix_single_scan);
     let idx_cols = &path.idx_cols;
     // Go `detachCondAndBuildRangeForPath`: the path's `CountAfterAccess`
     // and its bounds come from the index's statistics over the ranges
@@ -315,7 +314,7 @@ pub(crate) fn derive_index_path_stats(
                 (source.base.base.stats_info(), source.table_stats.as_ref())
             {
                 if estimate.est + tidb_planner_core_cost::TOLERANCE_FACTOR < filtered.row_count()
-                    && super::index_merge::path_ranges_include_appended_handle(&path)
+                    && super::index_merge::path_ranges_include_appended_handle(path)
                 {
                     // Go `adjustCountAfterAccess`: "the handle predicates were
                     // credited with deliberately damped exponential backoff, so
@@ -358,13 +357,12 @@ pub(crate) fn derive_index_path_stats(
     });
     path.row_estimate = estimate;
     path.count_after_index = count_after_index;
-    source.all_possible_access_paths[position] = path;
     Ok(())
 }
 
 /// Go `GetPKIsHandleCol` (or the `_tidb_rowid` handle) and the type the
 /// integer ranger converts handle ranges to.
-pub(crate) fn table_path_handle(source: &DataSource) -> (Option<Column>, tidb_datatype::FieldType) {
+pub(crate) fn table_path_handle(source: &DataSource) -> (Option<&Column>, tidb_datatype::SharedFieldType) {
     let handle_column = source
         .base
         .base
@@ -375,13 +373,11 @@ pub(crate) fn table_path_handle(source: &DataSource) -> (Option<Column>, tidb_da
                 .handle_cols
                 .first()
                 .filter(|column| column.id == tidb_model::column::EXTRA_HANDLE_ID)
-        })
-        .cloned();
+        });
     let handle_type = handle_column
-        .as_ref()
         .and_then(|column| column.ret_type.clone())
         .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)));
-    (handle_column, handle_type.into_inner())
+    (handle_column, handle_type)
 }
 
 /// Derive a table alternative from its own conditions without applying the
@@ -435,13 +431,17 @@ pub(crate) fn detach_table_path(
                 .detach_index_range(conditions, &columns, &lengths)
                 .map_err(map_error)?;
             if correlated_access {
-                (correlated_access_count, const_col_ids) =
-                    split_correlated_access(
-                        &mut detached.access_conds,
-                        &mut detached.remained_conds,
-                        detached.eq_or_in_count,
-                        &common_columns,
-                    );
+                let (moved, remained, pinned) = split_correlated_access(
+                    detached.access_conds.len(),
+                    &detached.remained_conds,
+                    detached.eq_or_in_count,
+                    &common_columns,
+                );
+                (correlated_access_count, const_col_ids) = (moved.len(), pinned);
+                if !moved.is_empty() {
+                    detached.access_conds.extend(moved);
+                    detached.remained_conds = remained;
+                }
             }
             detached
         }
@@ -508,12 +508,12 @@ pub(crate) fn detach_table_path(
     };
     path.idx_cols = common_columns;
     path.ranges = detached.ranges.into();
-    path.access_conds = detached.access_conds;
+    path.access_conds = detached.access_conds.into();
     path.eq_cond_count = detached.eq_cond_count;
     path.eq_or_in_cond_count = detached.eq_or_in_count;
     path.is_dnf_cond = detached.is_dnf_cond;
     path.min_access_conds_for_dnf_cond = detached.min_access_conds_for_dnf_cond;
-    path.table_filters = detached.remained_conds;
+    path.table_filters = detached.remained_conds.into();
     path.correlated_access_count = correlated_access_count;
     path.const_col_ids = const_col_ids;
     path.row_estimate = None;

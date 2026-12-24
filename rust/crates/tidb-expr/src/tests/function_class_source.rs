@@ -244,7 +244,7 @@ fn pb_code_is_the_signature_of_the_built_function() {
         f,
     );
     assert_eq!(
-        pb_code(&Expression::ScalarFunction(node)).as_str_name(),
+        pb_code(&Expression::ScalarFunction(node.into())).as_str_name(),
         "MinusInt"
     );
 }

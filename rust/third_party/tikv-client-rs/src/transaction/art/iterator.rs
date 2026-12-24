@@ -214,6 +214,32 @@ impl ArtIterator {
     pub(crate) fn close(self) {}
 }
 
+/// Visits every key in order, flags-only ones with no value (Go
+/// `IterWithFlags`), reading key and value where the tree holds them.
+pub(crate) fn for_each_with_flags<E>(
+    tree: &ArtTree,
+    mut visit: impl FnMut(&[u8], KeyFlags, Option<&[u8]>) -> Result<(), E>,
+) -> Result<(), E> {
+    let (valid, mut inner, _) = init(tree, &[], &[], false);
+    if !valid {
+        return Ok(());
+    }
+    let a = &tree.allocator;
+    loop {
+        let node = inner.next(a).addr;
+        if node.is_null() {
+            return Ok(());
+        }
+        let data = a.node_data(node);
+        let vlog_addr = leaf::vlog_addr(data);
+        if vlog_addr.is_null() && leaf::is_deleted(data) {
+            continue;
+        }
+        let value = (!vlog_addr.is_null()).then(|| a.vlog_allocator.value(vlog_addr));
+        visit(leaf::key(data), KeyFlags::from_bits(leaf::key_flags(data)), value)?;
+    }
+}
+
 /// Go `Iterator.init`: whether the iterator is valid, its positioned inner
 /// iterator, and its end address.
 fn init(

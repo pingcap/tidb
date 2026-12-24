@@ -137,7 +137,10 @@ fn assert_point_chunks(
         std::sync::Arc::new(table.clone()),
         std::sync::Arc::from(storage.clone_box()),
         rows.iter().map(|(handle, _, _)| handle.clone()).collect(),
-        (0..table.columns().len()).map(tidb_executor::access_path::HandleOutputColumn::Stored).collect(),
+        std::sync::Arc::new(tidb_executor::point_get::PointOutput::new(
+            &table,
+            (0..table.columns().len()).map(tidb_executor::access_path::HandleOutputColumn::Stored).collect(),
+        )),
         query_context(zone),
     );
     for _ in 0..2 {

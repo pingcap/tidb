@@ -32,28 +32,34 @@ pub const PAD_SPACE: &str = "PAD SPACE";
 /// Trailing spaces are significant.
 pub const PAD_NONE: &str = "NO PAD";
 
-/// Immutable charset/collation spelling. Go's built-in names point at static
-/// string data; other names retain shared backing across metadata clones.
-/// This is storage only: aliases, case and unknown spellings stay unchanged.
+/// Immutable charset/collation spelling. A built-in name is its enum value;
+/// any other spelling is kept as written and shared across metadata clones.
 #[derive(Clone)]
 pub struct CharsetName(NameBacking);
 
 #[derive(Clone)]
 enum NameBacking {
-    Static(&'static str),
-    Shared(std::sync::Arc<str>),
-}
-
-impl CharsetName {
-    /// Retains a name whose source already has a static lifetime.
-    pub const fn from_static(name: &'static str) -> Self {
-        Self(NameBacking::Static(name))
-    }
+    Charset(Charset),
+    Collation(Collation),
+    Shared(std::sync::Arc<Box<str>>),
+    Empty,
 }
 
 impl Default for CharsetName {
     fn default() -> Self {
-        Self::from_static("")
+        Self(NameBacking::Empty)
+    }
+}
+
+impl From<Charset> for CharsetName {
+    fn from(charset: Charset) -> Self {
+        Self(NameBacking::Charset(charset))
+    }
+}
+
+impl From<Collation> for CharsetName {
+    fn from(collation: Collation) -> Self {
+        Self(NameBacking::Collation(collation))
     }
 }
 
@@ -62,13 +68,13 @@ impl From<&str> for CharsetName {
         if name.is_empty() {
             return Self::default();
         }
-        let canonical = Charset::from_name(name)
-            .map(Charset::name)
-            .or_else(|| Collation::from_name(name).map(Collation::name));
-        match canonical {
-            Some(canonical) if canonical == name => Self::from_static(canonical),
-            _ => Self(NameBacking::Shared(name.into())),
+        if let Some(charset) = Charset::from_name(name).filter(|charset| charset.name() == name) {
+            return charset.into();
         }
+        if let Some(collation) = Collation::from_name(name).filter(|collation| collation.name() == name) {
+            return collation.into();
+        }
+        Self(NameBacking::Shared(std::sync::Arc::new(name.into())))
     }
 }
 
@@ -83,8 +89,10 @@ impl std::ops::Deref for CharsetName {
 
     fn deref(&self) -> &str {
         match &self.0 {
-            NameBacking::Static(name) => name,
+            NameBacking::Charset(charset) => charset.name(),
+            NameBacking::Collation(collation) => collation.name(),
             NameBacking::Shared(name) => name,
+            NameBacking::Empty => "",
         }
     }
 }

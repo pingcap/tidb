@@ -130,7 +130,8 @@ pub trait PdClient: Send + Sync + 'static {
     where
         K: AsRef<Key> + Into<K2>,
     {
-        let mut groups = Vec::new();
+        // Most requests stay in one region.
+        let mut groups = Vec::with_capacity(1);
         let mut keys = keys.peekable();
         while let Some(key) = keys.next() {
             let region = match self.region_for_key_blocking(key.as_ref()) {
@@ -2045,8 +2046,14 @@ where
         self.pd.clone().get_timestamp().await
     }
 
-    async fn get_timestamp_async(self: Arc<Self>) -> Result<Timestamp> {
-        self.pd.clone().get_timestamp_async().await
+    // Written out: forwarding needs no future of its own.
+    fn get_timestamp_async<'async_trait>(
+        self: Arc<Self>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Timestamp>> + Send + 'async_trait>>
+    where
+        Self: 'async_trait,
+    {
+        Arc::clone(&self.pd).get_timestamp_async()
     }
 
     async fn cluster_id(&self) -> u64 {

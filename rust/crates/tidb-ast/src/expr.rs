@@ -214,7 +214,7 @@ impl ParamValue {
     pub fn downcast_mut<T: std::any::Any>(&mut self) -> Option<&mut T> {
         // Two loads, not `Arc::get_mut`'s compare-and-swap: every execute
         // binds its markers here.
-        tidb_hack::shared::unique_mut(&mut self.0)?.as_any_mut().downcast_mut()
+        std::sync::Arc::get_mut(&mut self.0)?.as_any_mut().downcast_mut()
     }
 }
 
@@ -252,10 +252,11 @@ pub type ParamCell = std::sync::Arc<tidb_hack::go_plain::GoPlain<ParamState>>;
 ///
 /// A parsed marker keeps it in its node. A tree that every execution binds
 /// again shares each marker's state with its marker table
-/// ([`Self::share`]), which then sets it with no walk. A clone takes the
-/// state's current value into a node of its own: a copy never shares a
-/// cell with the tree it was copied from, so two copies bound by two
-/// executions (or two sessions) each keep their own values.
+/// ([`Self::share`]), which then sets it with no walk. A clone of the
+/// statement is the same nodes ([`crate::NodeBox`]) and reads what the table
+/// sets, as in Go; a copy of the nodes, made to write to them or to collect
+/// a table of their own, takes the state's current value and never shares
+/// the cell.
 pub enum ParamSlot {
     /// The state, in the node.
     Owned(ParamState),
@@ -1132,6 +1133,27 @@ pub fn expression_deep_equal(a: &Expr, b: &Expr) -> bool {
 }
 
 impl Expr {
+    /// Go's `*driver.ValueExpr` and `*driver.ParamMarkerExpr`: the node is a
+    /// value, with nothing beneath it to rewrite.
+    pub const fn is_literal_or_marker(&self) -> bool {
+        matches!(
+            self,
+            Self::Int(_)
+                | Self::Float(_)
+                | Self::Bool(_)
+                | Self::Null
+                | Self::Value(_)
+                | Self::ParamMarker { .. }
+                | Self::String(_)
+                | Self::RawString(_)
+                | Self::Decimal(_)
+                | Self::Hex(_)
+                | Self::Bit(_)
+                | Self::CharsetBinary { .. }
+                | Self::CharsetString { .. }
+        )
+    }
+
     /// Returns the source byte offset retained for ordinary function calls.
     pub const fn origin_text_position(&self) -> usize {
         match self {
@@ -1263,12 +1285,12 @@ fn restore_charset_name(out: &mut String, charset: &str, context: &RestoreContex
 }
 
 pub(crate) fn restore_keyword(out: &mut String, keyword: &str, context: &RestoreContext) {
+    let start = out.len();
+    out.push_str(keyword);
     if context.flags().has_keyword_uppercase() {
-        out.push_str(&keyword.to_ascii_uppercase());
+        out[start..].make_ascii_uppercase();
     } else if context.flags().has_keyword_lowercase() {
-        out.push_str(&identifier_to_lower(keyword));
-    } else {
-        out.push_str(keyword);
+        out[start..].make_ascii_lowercase();
     }
 }
 

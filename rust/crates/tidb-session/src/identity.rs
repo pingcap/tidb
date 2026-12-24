@@ -417,12 +417,14 @@ impl Session {
     /// Entries are checked in the order the builder appended them, and the
     /// FIRST failure is reported -- with the statement's own
     /// `ErrTableaccessDenied` (1142) where Go attached one, and with the
-    /// generic `ErrPrivilegeCheckFail` (8121) where it did not.
+    /// generic `ErrPrivilegeCheckFail` (8121) where it did not. `table_names`
+    /// is what the statement's preprocessing found, when it ran.
     pub fn require_statement_table_privileges(
         &self,
         stmt: &tidb_ast::Stmt,
+        table_names: Option<&[(String, String)]>,
     ) -> Result<(), DriverError> {
-        self.require_table_privileges(stmt, false)
+        self.require_table_privileges(stmt, table_names, false)
     }
 
     /// [`Self::require_statement_table_privileges`] for the statement inside
@@ -433,12 +435,13 @@ impl Session {
         &self,
         stmt: &tidb_ast::Stmt,
     ) -> Result<(), DriverError> {
-        self.require_table_privileges(stmt, true)
+        self.require_table_privileges(stmt, None, true)
     }
 
     fn require_table_privileges(
         &self,
         stmt: &tidb_ast::Stmt,
+        table_names: Option<&[(String, String)]>,
         in_explain: bool,
     ) -> Result<(), DriverError> {
         // Go `CheckPrivilege` reads the visit infos of the statement
@@ -448,7 +451,7 @@ impl Session {
             // of the `PlanBuilder` that builds the statement, which the
             // executor's build checks
             // (`tidb_executor::table_privilege::check_plan_privilege`).
-            return self.deny_missing_tables_without_privileges(stmt);
+            return self.deny_missing_tables_without_privileges(stmt, table_names);
         }
         if self.privilege_context().is_none()
             && self.statement_observation.is_none()
@@ -494,7 +497,7 @@ impl Session {
         preparing: bool,
         in_explain: bool,
     ) -> Result<Vec<tidb_executor::table_privilege::TablePrivilegeRequest>, DriverError> {
-        self.deny_missing_tables_without_privileges(stmt)?;
+        self.deny_missing_tables_without_privileges(stmt, None)?;
         // Both resolvers plan against the same catalog image the executor will
         // use, under the statement's own context.
         let mut ctx = self
@@ -800,10 +803,14 @@ impl Session {
     /// reported as missing to an account that would have no privilege on it
     /// even if it did -- that account is denied (`ErrTableaccessDenied`, 1142),
     /// so existence cannot be probed. Run for every statement the preprocessor
-    /// resolves tables of, before planning.
+    /// resolves tables of, before planning. `table_names` is every name that
+    /// walk found (`PreprocessorReturn::table_names`): while each resolves, as
+    /// nearly always, no table is missing and the statement is not walked
+    /// again.
     fn deny_missing_tables_without_privileges(
         &self,
         stmt: &tidb_ast::Stmt,
+        table_names: Option<&[(String, String)]>,
     ) -> Result<(), DriverError> {
         let Some((_, user, host)) = self.privilege_context() else {
             return Ok(());
@@ -818,6 +825,16 @@ impl Session {
             },
             _ => return Ok(()),
         };
+        if let Some(names) = table_names {
+            let catalog = self.lock_catalog()?;
+            let mut ids = self.statement_handles.mdl_name_ids.borrow_mut();
+            if names.iter().all(|(schema, table)| {
+                let schema = if schema.is_empty() { &self.vars.current_db } else { schema };
+                ids.resolve(&catalog, schema, table).is_some()
+            }) {
+                return Ok(());
+            }
+        }
         let (user, host) = (user.to_owned(), host.to_owned());
         let missing: Vec<(String, String)> = {
             let catalog = self.lock_catalog()?;
@@ -966,7 +983,7 @@ impl Session {
     /// statement's `PlanBuilder` visit infos
     /// ([`tidb_executor::table_privilege::check_plan_privilege`]), and filing
     /// the tables it checked with the statement's observation.
-    #[inline(never)]
+    #[inline(never)] // seldom run: kept out of its hot caller
     pub(crate) fn plan_privilege_check(&self) -> tidb_executor::table_privilege::PlanPrivilegeCheck {
         let account = self.privilege_context().map(|(registry, user, host)| {
             (

@@ -273,10 +273,10 @@ pub fn extract_column_set(exprs: &[Expression]) -> BTreeSet<i64> {
 
 /// Go `extractColumnsAndCorColumns` (`util.go:391`): appends columns AND the
 /// `Column` embedded inside each correlated column.
-fn extract_columns_and_cor_columns_into(result: &mut Vec<Column>, expr: &Expression) {
+fn extract_columns_and_cor_columns_into<'a>(result: &mut crate::simple_expr::ColumnRefs<'a>, expr: &'a Expression) {
     match expr {
-        Expression::Column(column) => result.push(column.clone()),
-        Expression::CorrelatedColumn(cor) => result.push(cor.column.clone()),
+        Expression::Column(column) => result.push(column),
+        Expression::CorrelatedColumn(cor) => result.push(&cor.column),
         Expression::ScalarFunction(function) => {
             for arg in function.get_args() {
                 extract_columns_and_cor_columns_into(result, arg);
@@ -286,13 +286,13 @@ fn extract_columns_and_cor_columns_into(result: &mut Vec<Column>, expr: &Express
     }
 }
 
-/// Go `ExtractColumnsAndCorColumnsFromExpressions` (`util.go:499`): appends
-/// into `result`, no deduplication, walk order.
+/// Go `ExtractColumnsAndCorColumnsFromExpressions` (`util.go:499`): no
+/// deduplication, walk order. Borrowed: the callers read the columns' IDs.
 #[must_use]
 pub fn extract_columns_and_cor_columns_from_expressions(
-    mut result: Vec<Column>,
     list: &[Expression],
-) -> Vec<Column> {
+) -> crate::simple_expr::ColumnRefs<'_> {
+    let mut result = crate::simple_expr::ColumnRefs::new();
     for expr in list {
         extract_columns_and_cor_columns_into(&mut result, expr);
     }

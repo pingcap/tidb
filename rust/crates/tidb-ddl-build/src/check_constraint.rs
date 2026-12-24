@@ -164,6 +164,12 @@ pub fn build_constraint_infos(
             continue;
         };
         if !used_names.insert(name.go_to_lower()) {
+            // Go CreateCheckConstraint reports constrName.L for ALTER,
+            // while CREATE TABLE reports the spelling in the statement.
+            let name = match mode {
+                CheckConstraintBuildMode::Alter => name.go_to_lower(),
+                CheckConstraintBuildMode::Create => name.to_owned(),
+            };
             return Err(CheckConstraintError::new(
                 &tidb_dbterror::ERR_CHECK_CONSTRAINT_DUP_NAME,
                 format!("Duplicate check constraint name '{name}'."),
@@ -470,4 +476,35 @@ fn is_disallowed_function(name: &str) -> bool {
             | "uuid_short"
             | "sleep"
     )
+}
+
+#[test]
+fn duplicate_check_name_matches_create_and_alter_errors() {
+    let check = CheckConstraintInput {
+        definition: CheckConstraintDefinition {
+            name: Some("CAFE".to_owned()),
+            expression: Expr::Bool(true),
+            enforced: true,
+        },
+        in_column: None,
+    };
+    for (mode, expected) in [
+        (CheckConstraintBuildMode::Alter, "cafe"),
+        (CheckConstraintBuildMode::Create, "CAFE"),
+    ] {
+        let error = build_constraint_infos(
+            &CiString::new("t"),
+            &[],
+            ["cafe".to_owned()],
+            &[],
+            std::slice::from_ref(&check),
+            &mut 0,
+            SchemaState::PUBLIC,
+            mode,
+            &tidb_metabuild::Context::new([]),
+        )
+        .unwrap_err();
+        assert_eq!(error.proto, &*tidb_dbterror::ERR_CHECK_CONSTRAINT_DUP_NAME);
+        assert_eq!(error.message, format!("Duplicate check constraint name '{expected}'."));
+    }
 }

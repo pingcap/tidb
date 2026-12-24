@@ -184,7 +184,7 @@ pub fn write_connection_result_set_to_sink<S: ResultSetSource, W: ResultSetSink>
 
 /// Streams one prepared signed-`BIGINT` result using MySQL binary rows and
 /// preserves the ordinary connection-owned finish/close lifecycle.
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 pub fn write_connection_binary_result_set_to_sink<S: ResultSetSource, W: ResultSetSink>(
     source: &mut S,
     sink: &mut W,

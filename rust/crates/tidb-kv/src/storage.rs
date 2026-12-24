@@ -789,7 +789,7 @@ impl TableStorage for MemTableStorage {
     fn set(&self, key: Key, value: Vec<u8>) -> Result<(), StorageError> {
         let mut st = self.state.write();
         if let Some(staging) = &st.staging {
-            staging.writes.note(staging.table_id, key.as_bytes());
+            staging.writes.note_key(staging.table_id, key.as_bytes());
         }
         let previous = Getter::get(&mut st.inner, &key, GetOptions::default())
             .ok()
@@ -809,7 +809,7 @@ impl TableStorage for MemTableStorage {
     fn delete(&self, key: Key) -> Result<(), StorageError> {
         let mut st = self.state.write();
         if let Some(staging) = &st.staging {
-            staging.writes.note(staging.table_id, key.as_bytes());
+            staging.writes.note_key(staging.table_id, key.as_bytes());
         }
         let previous = Getter::get(&mut st.inner, &key, GetOptions::default())
             .ok()

@@ -452,12 +452,12 @@ impl Expr {
                 }
                 value.restore_into_with_context(out, context);
             }
-            Expr::Null => out.push_str("NULL"),
+            Expr::Null => restore_keyword(out, "NULL", context),
             Expr::Value(value) => out.push_str(&value.restored),
-            Expr::Bool(true) => out.push_str("TRUE"),
-            Expr::Bool(false) => out.push_str("FALSE"),
+            Expr::Bool(true) => restore_keyword(out, "TRUE", context),
+            Expr::Bool(false) => restore_keyword(out, "FALSE", context),
             Expr::Default(column) => {
-                out.push_str("DEFAULT");
+                restore_keyword(out, "DEFAULT", context);
                 if let Some(path) = column {
                     out.push('(');
                     restore_path_with_context(path, out, context);
@@ -471,9 +471,9 @@ impl Expr {
             Expr::SysVar { scope, name } => {
                 out.push_str("@@");
                 match scope {
-                    Some(SysVarScope::Global) => out.push_str("GLOBAL."),
-                    Some(SysVarScope::Session) => out.push_str("SESSION."),
-                    Some(SysVarScope::Instance) => out.push_str("INSTANCE."),
+                    Some(SysVarScope::Global) => restore_keyword(out, "GLOBAL.", context),
+                    Some(SysVarScope::Session) => restore_keyword(out, "SESSION.", context),
+                    Some(SysVarScope::Instance) => restore_keyword(out, "INSTANCE.", context),
                     None => {}
                 }
                 out.push_str(&back_quote(name));
@@ -485,7 +485,7 @@ impl Expr {
                 value.restore_into_with_context(out, context);
             }
             Expr::Unary(op, e) => {
-                out.push_str(op.restore());
+                restore_keyword(out, op.restore(), context);
                 e.restore_into_with_context(out, &context.restore_expr_with_unary_op_parent());
             }
             Expr::Binary(op, l, r) => {
@@ -504,10 +504,10 @@ impl Expr {
                 );
                 if context.flags().has_spaces_around_binary_operation() {
                     out.push(' ');
-                    out.push_str(op.restore().trim());
+                    restore_keyword(out, op.restore().trim(), context);
                     out.push(' ');
                 } else {
-                    out.push_str(op.restore());
+                    restore_keyword(out, op.restore(), context);
                 }
                 restore_binary_operand(
                     out,
@@ -556,7 +556,7 @@ impl Expr {
                         out,
                         &context.restore_expr_with_binary_op_parent(RestoreParentOp::MemberOf, RestoreParentSide::Left),
                     );
-                    out.push_str(" MEMBER OF (");
+                    restore_keyword(out, " MEMBER OF (", context);
                     args[1].restore_into_with_context(
                         out,
                         &context.restore_expr_with_binary_op_parent(RestoreParentOp::MemberOf, RestoreParentSide::Right),
@@ -613,7 +613,7 @@ impl Expr {
                 }
                 out.push('(');
                 if *distinct {
-                    out.push_str("DISTINCT ");
+                    restore_keyword(out, "DISTINCT ", context);
                 }
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
@@ -636,7 +636,7 @@ impl Expr {
                 ));
                 out.push('(');
                 if *distinct {
-                    out.push_str("DISTINCT ");
+                    restore_keyword(out, "DISTINCT ", context);
                 }
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
@@ -645,7 +645,7 @@ impl Expr {
                     a.restore_into_with_context(out, context);
                 }
                 if !order_by.is_empty() {
-                    out.push_str(" ORDER BY ");
+                    restore_keyword(out, " ORDER BY ", context);
                     for (i, item) in order_by.iter().enumerate() {
                         if i > 0 {
                             out.push(',');
@@ -653,7 +653,7 @@ impl Expr {
                         item.restore_into(out);
                     }
                 }
-                out.push_str(" SEPARATOR '");
+                restore_keyword(out, " SEPARATOR '", context);
                 out.push_str(&escape_string_literal(separator));
                 out.push_str("')");
             }
@@ -673,18 +673,18 @@ impl Expr {
                     if i > 0 {
                         out.push_str(", ");
                     } else if *distinct {
-                        out.push_str("DISTINCT ");
+                        restore_keyword(out, "DISTINCT ", context);
                     }
                     a.restore_into_with_context(out, context);
                 }
                 out.push(')');
                 if *from_last {
-                    out.push_str(" FROM LAST");
+                    restore_keyword(out, " FROM LAST", context);
                 }
                 if *ignore_nulls {
-                    out.push_str(" IGNORE NULLS");
+                    restore_keyword(out, " IGNORE NULLS", context);
                 }
-                out.push_str(" OVER ");
+                restore_keyword(out, " OVER ", context);
                 match over {
                     // A bare name has NO enclosing parentheses at all —
                     // confirmed via `godump restore` this restores
@@ -699,34 +699,34 @@ impl Expr {
                 }
             }
             Expr::Interval { value, unit } => {
-                out.push_str("INTERVAL ");
+                restore_keyword(out, "INTERVAL ", context);
                 value.restore_into_with_context(out, context);
                 out.push(' ');
-                out.push_str(unit);
+                restore_keyword(out, unit, context);
             }
             Expr::Extract { unit, value } => {
-                out.push_str("EXTRACT(");
-                out.push_str(unit);
-                out.push_str(" FROM ");
+                restore_keyword(out, "EXTRACT(", context);
+                restore_keyword(out, unit, context);
+                restore_keyword(out, " FROM ", context);
                 value.restore_into_with_context(out, context);
                 out.push(')');
             }
             Expr::Position { substr, str } => {
-                out.push_str("POSITION(");
+                restore_keyword(out, "POSITION(", context);
                 substr.restore_into_with_context(out, context);
-                out.push_str(" IN ");
+                restore_keyword(out, " IN ", context);
                 str.restore_into_with_context(out, context);
                 out.push(')');
             }
             Expr::WeightString { expr, as_type } => {
-                out.push_str("WEIGHT_STRING(");
+                restore_keyword(out, "WEIGHT_STRING(", context);
                 expr.restore_into_with_context(out, context);
                 if let Some((ty, len)) = as_type {
-                    out.push_str(" AS ");
-                    out.push_str(match ty {
+                    restore_keyword(out, " AS ", context);
+                    restore_keyword(out, match ty {
                         WeightStringType::Char => "CHAR",
                         WeightStringType::Binary => "BINARY",
-                    });
+                    }, context);
                     out.push('(');
                     out.push_str(&len.to_string());
                     out.push(')');
@@ -738,13 +738,13 @@ impl Expr {
                 remstr,
                 direction,
             } => {
-                out.push_str("TRIM(");
+                restore_keyword(out, "TRIM(", context);
                 if let Some(d) = direction {
-                    out.push_str(match d {
+                    restore_keyword(out, match d {
                         TrimDirection::Both => "BOTH ",
                         TrimDirection::Leading => "LEADING ",
                         TrimDirection::Trailing => "TRAILING ",
-                    });
+                    }, context);
                 }
                 if let Some(r) = remstr {
                     // An explicit `NULL` remstr is OMITTED from restore —
@@ -755,7 +755,7 @@ impl Expr {
                         r.restore_into_with_context(out, context);
                         out.push(' ');
                     }
-                    out.push_str("FROM ");
+                    restore_keyword(out, "FROM ", context);
                 }
                 expr.restore_into_with_context(out, context);
                 out.push(')');
@@ -765,8 +765,8 @@ impl Expr {
                 interval,
                 expr,
             } => {
-                out.push_str("TIMESTAMPADD(");
-                out.push_str(unit);
+                restore_keyword(out, "TIMESTAMPADD(", context);
+                restore_keyword(out, unit, context);
                 out.push_str(", ");
                 interval.restore_into_with_context(out, context);
                 out.push_str(", ");
@@ -774,8 +774,8 @@ impl Expr {
                 out.push(')');
             }
             Expr::TimestampDiff { unit, expr1, expr2 } => {
-                out.push_str("TIMESTAMPDIFF(");
-                out.push_str(unit);
+                restore_keyword(out, "TIMESTAMPDIFF(", context);
+                restore_keyword(out, unit, context);
                 out.push_str(", ");
                 expr1.restore_into_with_context(out, context);
                 out.push_str(", ");
@@ -783,12 +783,12 @@ impl Expr {
                 out.push(')');
             }
             Expr::GetFormat { selector, expr } => {
-                out.push_str("GET_FORMAT(");
-                out.push_str(match selector {
+                restore_keyword(out, "GET_FORMAT(", context);
+                restore_keyword(out, match selector {
                     GetFormatSelector::Date => "DATE",
                     GetFormatSelector::Time => "TIME",
                     GetFormatSelector::Datetime => "DATETIME",
-                });
+                }, context);
                 out.push_str(", ");
                 expr.restore_into_with_context(out, context);
                 out.push(')');
@@ -798,7 +798,7 @@ impl Expr {
                     out,
                     &context.restore_expr_with_binary_op_parent(RestoreParentOp::In, RestoreParentSide::Left),
                 );
-                out.push_str(if *not { " NOT IN (" } else { " IN (" });
+                restore_keyword(out, if *not { " NOT IN (" } else { " IN (" }, context);
                 for (i, e) in list.iter().enumerate() {
                     if i > 0 {
                         out.push(',');
@@ -834,12 +834,12 @@ impl Expr {
                     out,
                     &context.restore_expr_with_binary_op_parent(RestoreParentOp::Like, RestoreParentSide::Left),
                 );
-                out.push_str(match (*not, *ilike) {
+                restore_keyword(out, match (*not, *ilike) {
                     (true, true) => " NOT ILIKE ",
                     (true, false) => " NOT LIKE ",
                     (false, true) => " ILIKE ",
                     (false, false) => " LIKE ",
-                });
+                }, context);
                 pattern.restore_into_with_context(
                     out,
                     &context.restore_expr_with_binary_op_parent(RestoreParentOp::Like, RestoreParentSide::Right),
@@ -847,7 +847,7 @@ impl Expr {
                 // Go restores an explicit `ESCAPE '\'` as if it were
                 // omitted -- see this variant's own doc.
                 if let Some(esc) = escape.filter(|esc| *esc != b'\\') {
-                    out.push_str(" ESCAPE '");
+                    restore_keyword(out, " ESCAPE '", context);
                     if esc != 0 {
                         out.push_str(&escape_string_literal(&(esc as char).to_string()));
                     }
@@ -859,7 +859,7 @@ impl Expr {
                     out,
                     &context.restore_expr_with_binary_op_parent(RestoreParentOp::Regexp, RestoreParentSide::Left),
                 );
-                out.push_str(if *not { " NOT REGEXP " } else { " REGEXP " });
+                restore_keyword(out, if *not { " NOT REGEXP " } else { " REGEXP " }, context);
                 pattern.restore_into_with_context(
                     out,
                     &context.restore_expr_with_binary_op_parent(RestoreParentOp::Regexp, RestoreParentSide::Right),
@@ -870,16 +870,16 @@ impl Expr {
                     out,
                     &context.restore_expr_with_binary_op_parent(is_parent_op(*target), RestoreParentSide::Left),
                 );
-                out.push_str(" IS ");
+                restore_keyword(out, " IS ", context);
                 if *not {
-                    out.push_str("NOT ");
+                    restore_keyword(out, "NOT ", context);
                 }
-                out.push_str(match target {
+                restore_keyword(out, match target {
                     IsTarget::Null => "NULL",
                     IsTarget::True => "TRUE",
                     IsTarget::False => "FALSE",
                     IsTarget::Unknown => "UNKNOWN",
-                });
+                }, context);
             }
             Expr::Subquery(s) => {
                 out.push('(');
@@ -888,9 +888,9 @@ impl Expr {
             }
             Expr::Exists { subquery, not } => {
                 if *not {
-                    out.push_str("NOT ");
+                    restore_keyword(out, "NOT ", context);
                 }
-                out.push_str("EXISTS (");
+                restore_keyword(out, "EXISTS (", context);
                 subquery.restore_into_with_context(out, &context.restore_with_reset_parent_context());
                 out.push(')');
             }
@@ -903,7 +903,7 @@ impl Expr {
                     out,
                     &context.restore_expr_with_binary_op_parent(RestoreParentOp::In, RestoreParentSide::Left),
                 );
-                out.push_str(if *not { " NOT IN (" } else { " IN (" });
+                restore_keyword(out, if *not { " NOT IN (" } else { " IN (" }, context);
                 subquery.restore_into_with_context(out, &context.restore_with_reset_parent_context());
                 out.push(')');
             }
@@ -917,8 +917,8 @@ impl Expr {
                     out,
                     &context.restore_expr_with_binary_op_parent(RestoreParentOp::Binary(*op), RestoreParentSide::Left),
                 );
-                out.push_str(op.restore());
-                out.push_str(if *all { "ALL (" } else { "ANY (" });
+                restore_keyword(out, op.restore(), context);
+                restore_keyword(out, if *all { "ALL (" } else { "ANY (" }, context);
                 subquery.restore_into_with_context(out, &context.restore_with_reset_parent_context());
                 out.push(')');
             }
@@ -950,38 +950,22 @@ impl Expr {
                     // generated-column restore) prints the CAST keywords lower
                     // case; every other caller keeps the default upper case.
                     let lowercase = context.flags().has_keyword_lowercase();
-                    if lowercase {
-                        out.push_str("cast(");
-                    } else {
-                        out.push_str("CAST(");
-                    }
+                    restore_keyword(out, "CAST(", context);
                     cast.expr.restore_into_with_context(out, context);
-                    if lowercase {
-                        out.push_str(" as ");
-                    } else {
-                        out.push_str(" AS ");
-                    }
+                    restore_keyword(out, " AS ", context);
                     super::cast::restore_cast_type_kw(&cast.cast_type, cast.array, lowercase, out);
                     out.push(')');
                 }
                 CastStyle::Convert => {
                     let lowercase = context.flags().has_keyword_lowercase();
-                    if lowercase {
-                        out.push_str("convert(");
-                    } else {
-                        out.push_str("CONVERT(");
-                    }
+                    restore_keyword(out, "CONVERT(", context);
                     cast.expr.restore_into_with_context(out, context);
-                    if lowercase {
-                        out.push_str(", ");
-                    } else {
-                        out.push_str(", ");
-                    }
+                    out.push_str(", ");
                     super::cast::restore_cast_type_kw(&cast.cast_type, cast.array, lowercase, out);
                     out.push(')');
                 }
                 CastStyle::BinaryOperator => {
-                    out.push_str("BINARY ");
+                    restore_keyword(out, "BINARY ", context);
                     cast.expr
                         .restore_into_with_context(out, &context.restore_expr_with_unary_op_parent());
                 }
@@ -989,9 +973,9 @@ impl Expr {
                 CastStyle::TimeLiteral => restore_typed_literal("TIME", &cast.expr, out),
                 CastStyle::TimestampLiteral => restore_typed_literal("TIMESTAMP", &cast.expr, out),
                 CastStyle::JsonSumCrc32 => {
-                    out.push_str("JSON_SUM_CRC32(");
+                    restore_keyword(out, "JSON_SUM_CRC32(", context);
                     cast.expr.restore_into_with_context(out, context);
-                    out.push_str(" AS ");
+                    restore_keyword(out, " AS ", context);
                     restore_cast_type(&cast.cast_type, cast.array, out);
                     out.push(')');
                 }
@@ -1019,14 +1003,14 @@ impl Expr {
                 against,
                 modifier,
             } => {
-                out.push_str("MATCH (");
+                restore_keyword(out, "MATCH (", context);
                 for (i, path) in columns.iter().enumerate() {
                     if i > 0 {
                         out.push(',');
                     }
                     restore_path_with_context(path, out, context);
                 }
-                out.push_str(") AGAINST (");
+                restore_keyword(out, ") AGAINST (", context);
                 against.restore_into_with_context(out, context);
                 match modifier {
                     MatchModifier::None => {}
@@ -1040,7 +1024,7 @@ impl Expr {
                     out,
                     &context.restore_expr_with_binary_op_parent(RestoreParentOp::MemberOf, RestoreParentSide::Left),
                 );
-                out.push_str(" MEMBER OF (");
+                restore_keyword(out, " MEMBER OF (", context);
                 array.restore_into_with_context(
                     out,
                     &context.restore_expr_with_binary_op_parent(RestoreParentOp::MemberOf, RestoreParentSide::Right),

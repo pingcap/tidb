@@ -29,7 +29,6 @@
 pub(crate) mod sampling;
 mod virtual_samples;
 
-pub use sampling::encode_columns_request;
 
 use std::collections::{BTreeMap, HashSet};
 

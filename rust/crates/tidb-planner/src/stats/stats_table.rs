@@ -111,8 +111,9 @@ pub fn load_table_stats(
     ctx: &tidb_sessionctx::StmtContext,
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
     physical_table_id: i64,
-) -> Option<tidb_stmtctx::used_stats::UsedStatsInfoForTable> {
-    if ctx.used_stats_info(physical_table_id).is_none() {
+) -> Option<tidb_stmtctx::used_stats::SharedUsedStatsInfo> {
+    let recorded = ctx.used_stats_info_shared(physical_table_id);
+    if recorded.is_none() {
         let statistics = get_stats_table(ctx, catalog, physical_table_id);
         // A `None` from `get_stats_table` is Go's `PseudoTable`.
         let (version, realtime_count, modify_count) = statistics.map_or(
@@ -137,8 +138,9 @@ pub fn load_table_stats(
             realtime_count,
             modify_count,
         );
+        return ctx.used_stats_info_shared(physical_table_id);
     }
-    ctx.used_stats_info(physical_table_id)
+    recorded
 }
 
 /// The table's realtime row count: `stats_meta.count` when analyzed, Go's

@@ -474,10 +474,11 @@ impl<'sql> Parser<'sql> {
             } else {
                 self.expect_kw(kw::VALUES)?;
             }
-            rows.push(self.parse_value_row()?);
+            rows.push(self.parse_value_row(0)?);
             while self.is_op(",") {
                 self.advance();
-                rows.push(self.parse_value_row()?);
+                let width = rows.last().map_or(0, Vec::len);
+                rows.push(self.parse_value_row(width)?);
             }
         }
         let (row_alias, column_aliases) =
@@ -592,15 +593,13 @@ impl<'sql> Parser<'sql> {
         Ok((cols, vals))
     }
 
-    fn parse_value_row(&mut self) -> PResult<Vec<Expr>> {
+    fn parse_value_row(&mut self, width: usize) -> PResult<Vec<Expr>> {
         self.expect_op("(")?;
         let mut row = Vec::new();
         if !self.is_op(")") {
-            // Most INSERT rows are narrow. Reserve exactly the first slot so
-            // a one-value row does not pay Vec's default four-Expr growth;
-            // Expr is intentionally a rich AST enum, so that slack dominates
-            // the source allocation regression's 1,001-row workload.
-            row.reserve_exact(1);
+            // The rows of a list have one width: the first row grows from one
+            // slot, as most are narrow, and the later ones are sized by it.
+            row.reserve_exact(width.max(1));
             row.push(self.parse_insert_value()?);
             while self.is_op(",") {
                 self.advance();

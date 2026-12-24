@@ -17,21 +17,45 @@
 //! [`tidb_expr::infer_pushdown`]'s): `physicalop.SplitSelCondsWithVirtualColumn`
 //! and `extractFiltersForIndexMerge`.
 
-use tidb_expr::expression::Expression;
-use tidb_expr::infer_pushdown::{can_exprs_push_down_reporting, push_down_exprs_reporting};
+use tidb_expr::expression::{Expression, SharedConditions};
+use tidb_expr::infer_pushdown::can_exprs_push_down_reporting;
 
 /// Go SplitSelCondsWithVirtualColumn followed by PushDownExprs for scan filters.
 /// The second list remains on the root task until reader conversion.
 pub fn split_scan_filters(
-    filters: Vec<Expression>,
+    filters: SharedConditions,
     store: tidb_kv::store_type::StoreType,
     blacklist: &tidb_expr::infer_pushdown::ExprPushDownBlacklist,
     report: &dyn Fn(String),
-) -> (Vec<Expression>, Vec<Expression>) {
+) -> (SharedConditions, Vec<Expression>) {
     let (ordinary, mut root) = split_virtual_column_filters(filters);
-    let (pushed, rejected) = push_down_exprs_reporting(ordinary, store, blacklist, report);
+    let (pushed, rejected) = split_pushable_filters(ordinary, store, blacklist, report);
     root.extend(rejected);
     (pushed, root)
+}
+
+/// Go `PushDownExprs`: the filters `store` evaluates, then the rest.
+pub fn split_pushable_filters(
+    filters: SharedConditions,
+    store: tidb_kv::store_type::StoreType,
+    blacklist: &tidb_expr::infer_pushdown::ExprPushDownBlacklist,
+    report: &dyn Fn(String),
+) -> (SharedConditions, Vec<Expression>) {
+    split_off(filters, |filter| {
+        !can_exprs_push_down_reporting(std::slice::from_ref(filter), store, blacklist, report)
+    })
+}
+
+/// Moves the filters `leaves` picks into the second list; when none leaves,
+/// the first is still the list every other holder shares. `leaves` is asked
+/// once per filter, in order: it reports what it refuses.
+fn split_off(filters: SharedConditions, leaves: impl Fn(&Expression) -> bool) -> (SharedConditions, Vec<Expression>) {
+    let picked: smallvec::SmallVec<[bool; 16]> = filters.iter().map(leaves).collect();
+    if !picked.contains(&true) {
+        return (filters, Vec::new());
+    }
+    let side = |want: bool| filters.iter().zip(&picked).filter(move |(_, left)| **left == want).map(|(filter, _)| filter.clone());
+    (side(false).collect(), side(true).collect())
 }
 
 /// Go `extractFiltersForIndexMerge`: a filter TiKV can evaluate is pushed,
@@ -71,18 +95,16 @@ pub fn split_index_merge_table_filters(
     report: &dyn Fn(String),
 ) -> (Vec<Expression>, Vec<Expression>) {
     let (pushed, mut remaining) = extract_filters_for_index_merge(filters, blacklist, report);
-    let (pushed, virtual_remaining) = split_virtual_column_filters(pushed);
+    let (pushed, virtual_remaining) = split_virtual_column_filters(pushed.into());
     remaining.extend(virtual_remaining);
-    (pushed, remaining)
+    (pushed.into(), remaining)
 }
 
 /// Go SplitSelCondsWithVirtualColumn, kept separate for index/table phase order.
-pub fn split_virtual_column_filters(
-    filters: Vec<Expression>,
-) -> (Vec<Expression>, Vec<Expression>) {
-    filters.into_iter().partition(|condition| {
-        !tidb_expr::simple_expr::extract_columns(condition)
-            .iter()
-            .any(|column| column.virtual_expr.is_some())
-    })
+pub fn split_virtual_column_filters(filters: SharedConditions) -> (SharedConditions, Vec<Expression>) {
+    split_off(filters, has_virtual_column)
+}
+
+fn has_virtual_column(condition: &Expression) -> bool {
+    tidb_expr::simple_expr::any_column(condition, &|column| column.virtual_expr.is_some())
 }

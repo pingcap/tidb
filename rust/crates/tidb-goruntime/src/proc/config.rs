@@ -35,6 +35,10 @@ pub(super) struct Tunables {
     /// How often a worker that is running goroutines polls its own sockets.
     /// `TIDB_GOROUTINE_NET_SLICE_US`.
     pub(super) net_slice_ns: u64,
+    /// From how many goroutines left waiting behind each pick, on average
+    /// (in thousandths), the workers count as saturated; they stop at half
+    /// of it. `TIDB_GOROUTINE_SATURATED_FROM`.
+    pub(super) saturated_from: u64,
 }
 
 impl Tunables {
@@ -47,6 +51,7 @@ impl Tunables {
             io_steal_after_ns: micros("TIDB_GOROUTINE_IO_STEAL_US", super::IO_STEAL_AFTER_NS),
             thief_poll_after_ns: micros("TIDB_GOROUTINE_THIEF_POLL_US", super::THIEF_POLL_AFTER_NS),
             net_slice_ns: micros("TIDB_GOROUTINE_NET_SLICE_US", super::RUN_SLICE_NS),
+            saturated_from: number("TIDB_GOROUTINE_SATURATED_FROM").unwrap_or(super::SATURATED_FROM),
         }
     }
 }

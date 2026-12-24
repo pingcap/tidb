@@ -2457,7 +2457,7 @@ mod schema_sync_tests {
         tidb_session::bootstrap_publish::publish_bootstrap(&opener, timeout).unwrap();
         tidb_vardef::set_enable_mdl(false);
         let mut tx = opener.begin().unwrap();
-        let mut snapshot = TransactionMetaSnapshot::new(&mut tx, timeout);
+        let mut snapshot = TransactionMetaSnapshot::new(&mut *tx, timeout);
         let catalog = tidb_infoschema::cluster_catalog::load_info_schema(&mut snapshot).unwrap();
         let before = catalog.schema_meta_version();
         let mut job = Job::default();
@@ -2587,7 +2587,7 @@ mod schema_sync_tests {
         let start = {
             let mut tx = opener.begin().unwrap();
             let raw = tidb_infoschema::cluster_catalog::MetaSnapshot::get(
-                &mut TransactionMetaSnapshot::new(&mut tx, timeout),
+                &mut TransactionMetaSnapshot::new(&mut *tx, timeout),
                 &key::schema_version_kv_key(),
             )
                 .unwrap()
@@ -3264,7 +3264,7 @@ mod schema_sync_tests {
             use tidb_infoschema::cluster_catalog::MetaSnapshot;
             use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
             let mut tx = opener.begin().unwrap();
-            let raw = TransactionMetaSnapshot::new(&mut tx, timeout)
+            let raw = TransactionMetaSnapshot::new(&mut *tx, timeout)
                 .get(&tidb_meta::key::schema_version_kv_key())
                 .unwrap()
                 .unwrap();
@@ -3467,7 +3467,7 @@ mod schema_sync_tests {
             use tidb_infoschema::cluster_catalog::MetaSnapshot;
             use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
             let mut tx = opener.begin().unwrap();
-            let mut snapshot = TransactionMetaSnapshot::new(&mut tx, timeout);
+            let mut snapshot = TransactionMetaSnapshot::new(&mut *tx, timeout);
             let raw = snapshot.get(&tidb_meta::key::schema_version_kv_key()).unwrap().unwrap();
             let raw = String::from_utf8(raw).unwrap().parse::<i64>().unwrap();
             for version in before_panic_version + 1..=raw {

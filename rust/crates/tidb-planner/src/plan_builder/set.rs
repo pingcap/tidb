@@ -113,8 +113,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut value = match value {
             // Go: `cn.Name.Table.L == ""` converts to a string value with
             // the session's connection charset and collation.
-            Expr::Column(path) if path.len() == 1 => Expr::String(path[0].to_string()),
-            other => other.clone(),
+            Expr::Column(path) if path.len() == 1 => std::borrow::Cow::Owned(Expr::String(path[0].to_string())),
+            other => Self::clause_scratch(other),
         };
         // The mocked plan needs one output row for the complex cases. Go's
         // `Init` gives it an empty schema, which an EXISTS or IN lowered

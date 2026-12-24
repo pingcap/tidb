@@ -12,23 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Shared native scheduling with connection-scoped task lifetimes.
+//! How TiDB's callers wait for a storage call.
 
 use std::future::Future;
-use std::sync::{Arc, OnceLock};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::Poll;
 
-use tokio::runtime::{Handle, Runtime};
-
-/// Tokio context for APIs that start background clients. The caller
-/// polls RPCs in place and the shared netpoller drives TiKV connections.
-/// It is the goroutine runtime's one background runtime, the same one
-/// [`crate::driver::tikv_store::store_runtime`] returns: no second pool.
-pub fn execution_runtime() -> Result<&'static Runtime, String> {
-    static RUNTIME: OnceLock<Result<Arc<Runtime>, String>> = OnceLock::new();
-    RUNTIME.get_or_init(|| tidb_goruntime::proc::background_runtime().map_err(|err| err.to_string()))
-        .as_deref().map_err(Clone::clone)
-}
+use tokio::runtime::Handle;
 
 /// Parallelism captured for cop task admission.
 /// Go stores `runtime.GOMAXPROCS(0)` in `copr.Store.numcpu` at store creation;
@@ -38,73 +27,26 @@ pub fn go_max_procs() -> usize {
     tidb_goruntime::proc::gomaxprocs()
 }
 
-/// Goroutine callers run coprocessor workers on the Go scheduler. Other
-/// callers use the same background runtime as the rest of the client.
-pub fn query_worker_runtime() -> Result<&'static Runtime, String> {
-    execution_runtime()
-}
-
-struct ThreadWake(std::thread::Thread);
-
-impl Wake for ThreadWake {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.unpark();
-    }
-}
-
-/// Waits for a native future under the caller's `ctx`: Go's
+/// Waits for `future` under the caller's `ctx`: Go's
 /// `select { case r := <-done: ...; case <-ctx.Done(): return ctx.Err() }`.
-/// A blocking caller returns its Tokio worker before parking; the context's
-/// own timer ends it at its deadline.
+/// A goroutine suspends; a tokio worker is handed back before its thread
+/// parks. The context's own timer ends the wait at its deadline.
 pub fn wait_with_call<F: Future>(
     future: F,
     ctx: &tidb_gocontext::Context,
 ) -> Result<F::Output, tidb_gocontext::CtxError> {
-    thread_local! {
-        static WAKE: Waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
-    }
-    if tidb_goruntime::proc::is_goroutine() {
-        let mut future = std::pin::pin!(future);
-        let mut done = std::pin::pin!(ctx.done_async());
-        let wait = std::future::poll_fn(|cx| {
-            if done.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Err(ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled)));
-            }
-            future.as_mut().poll(cx).map(|result| match ctx.err() {
-                Some(error) => Err(error),
-                None => Ok(result),
-            })
-        });
-        return match crate::driver::tikv_store::process_io_runtime() {
-            Ok(io) => tidb_goruntime::proc::block_on_in(io.handle(), wait),
-            Err(_) => tidb_goruntime::proc::block_on(wait),
-        };
-    }
-    blocking(|| {
-        let mut future = std::pin::pin!(future);
-        let mut done = std::pin::pin!(ctx.done_async());
-        WAKE.with(|waker| {
-            let mut cx = Context::from_waker(waker);
-            loop {
-                if done.as_mut().poll(&mut cx).is_ready() {
-                    return Err(ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled));
-                }
-                if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
-                    return match ctx.err() {
-                        Some(error) => Err(error),
-                        None => Ok(result),
-                    };
-                }
-                // unpark retains a permit if publication or cancellation
-                // raced the poll; a spurious wakeup polls both again.
-                std::thread::park();
-            }
+    let mut future = std::pin::pin!(future);
+    let mut done = std::pin::pin!(ctx.done_async());
+    let wait = std::future::poll_fn(|cx| {
+        if done.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled)));
+        }
+        future.as_mut().poll(cx).map(|result| match ctx.err() {
+            Some(error) => Err(error),
+            None => Ok(result),
         })
-    })
+    });
+    blocking(|| tidb_goruntime::proc::block_on(wait))
 }
 
 fn blocking<T>(work: impl FnOnce() -> T) -> T {

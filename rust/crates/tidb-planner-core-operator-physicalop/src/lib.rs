@@ -118,12 +118,12 @@ pub struct BasePhysicalPlan {
 /// plans and the process list share subtrees as Go's pointers do.
 ///
 /// [`DerefMut`]: std::ops::DerefMut
-pub struct PlanBox<T>(std::sync::Arc<T>);
+pub struct PlanBox<T>(tidb_hack::shared::Shared<T>);
 
 impl<T> PlanBox<T> {
     /// Holds `op` unshared.
     pub fn new(op: T) -> Self {
-        Self(std::sync::Arc::new(op))
+        Self(tidb_hack::shared::Shared::new(op))
     }
 
     /// The operator by value: moved out when unshared, copied otherwise.
@@ -131,18 +131,18 @@ impl<T> PlanBox<T> {
     where
         T: Clone,
     {
-        std::sync::Arc::unwrap_or_clone(this.0)
+        this.0.into_inner()
     }
 
     /// Whether `a` and `b` are the same operator.
     pub fn ptr_eq(a: &Self, b: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&a.0, &b.0)
+        a.0.ptr_eq(&b.0)
     }
 }
 
 impl<T> Clone for PlanBox<T> {
     fn clone(&self) -> Self {
-        Self(std::sync::Arc::clone(&self.0))
+        Self(self.0.clone())
     }
 }
 
@@ -156,7 +156,7 @@ impl<T> std::ops::Deref for PlanBox<T> {
 
 impl<T: Clone> std::ops::DerefMut for PlanBox<T> {
     fn deref_mut(&mut self) -> &mut T {
-        tidb_hack::shared::make_mut(&mut self.0)
+        &mut self.0
     }
 }
 
@@ -205,7 +205,7 @@ impl BasePhysicalPlan {
     #[must_use]
     pub fn new(
         allocator: &PlanIdAllocator,
-        tp: impl Into<String>,
+        tp: impl Into<tidb_ast::Name>,
         query_block_offset: i32,
     ) -> Self {
         Self {
@@ -216,7 +216,7 @@ impl BasePhysicalPlan {
 
     /// A base with a caller-chosen plan id; see [`BasePlan::with_id`].
     #[must_use]
-    pub fn with_id(id: i32, tp: impl Into<String>, query_block_offset: i32) -> Self {
+    pub fn with_id(id: i32, tp: impl Into<tidb_ast::Name>, query_block_offset: i32) -> Self {
         Self {
             base: BasePlan::with_id(id, tp, query_block_offset),
             ..Self::default()
@@ -307,7 +307,7 @@ pub struct PhysicalSelection {
     /// The shared physical base.
     pub base: BasePhysicalPlan,
     /// Go `Conditions`: the CNF conjuncts this filter applies.
-    pub conditions: Vec<tidb_expr::expression::Expression>,
+    pub conditions: tidb_expr::expression::SharedConditions,
     /// Go `FromDataSource`: "whether this Selection is from a DataSource",
     /// read only by the cost model for compatibility (Go names issue
     /// #36243 for its planned removal).
@@ -364,9 +364,7 @@ pub fn exhaust_physical_plans_4_logical_selection_with_mpp(
         .stats_info()
         .map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, skew_ratio));
     let contains_virtual_column = p.conditions.iter().any(|expr| {
-        tidb_expr::simple_expr::extract_columns(expr)
-            .iter()
-            .any(|column| column.virtual_expr.is_some())
+        tidb_expr::simple_expr::any_column(expr, &|column| column.virtual_expr.is_some())
     });
     let mut child_props = vec![child_prop];
     // we lift the p.CanPushDown(kv.TiFlash) check here, which may depend on the children.
@@ -399,7 +397,7 @@ pub fn exhaust_physical_plans_4_logical_selection_with_mpp(
             base.set_children_req_props(vec![Some(child_prop)]);
             PhysicalPlan::Selection(crate::PlanBox::new(PhysicalSelection {
                 base,
-                conditions: p.conditions.clone(),
+                conditions: p.conditions.clone().into(),
                 from_data_source: false,
             }))
         })
@@ -427,7 +425,7 @@ pub fn exhaust_physical_plans_4_logical_union_scan(
     base.set_children_req_props(vec![Some(child_prop)]);
     vec![PhysicalPlan::UnionScan(crate::PlanBox::new(PhysicalUnionScan {
         base,
-        conditions: p.conditions.clone(),
+        conditions: p.conditions.clone().into(),
         handle_cols: p.handle_cols.clone(),
     }))]
 }
@@ -525,9 +523,7 @@ pub fn exhaust_physical_plans_4_logical_projection_with_mpp(
         .and_then(tidb_planner_core_operator_logicalop::LogicalPlan::schema)
         .map_or(0, Schema::len);
     let contains_virtual_column = p.exprs.iter().any(|expr| {
-        tidb_expr::simple_expr::extract_columns(expr)
-            .iter()
-            .any(|column| column.virtual_expr.is_some())
+        tidb_expr::simple_expr::any_column(expr, &|column| column.virtual_expr.is_some())
     });
     // lift the recursive check of canPushToCop(tikv)
     if child_prop.task_tp != TaskType::CopSingleRead
@@ -601,9 +597,9 @@ pub struct PhysicalHashJoin {
     /// Go `PhysicalHashJoin.EqualConditions`, retained as expressions in
     /// addition to the derived hash keys because Apply evaluates them against
     /// the merged child schema.
-    pub equal_conditions: Vec<tidb_expr::scalar_function::ScalarFunction>,
+    pub equal_conditions: Vec<tidb_expr::expression::SharedScalarFunction>,
     /// Go `PhysicalHashJoin.NAEqualConditions`.
-    pub na_equal_conditions: Vec<tidb_expr::scalar_function::ScalarFunction>,
+    pub na_equal_conditions: Vec<tidb_expr::expression::SharedScalarFunction>,
     /// Go `BasePhysicalJoin.LeftConditions`.
     pub left_conditions: Vec<tidb_expr::expression::Expression>,
     /// Go `BasePhysicalJoin.RightConditions`.
@@ -1014,7 +1010,7 @@ pub struct PhysicalIndexJoin {
     pub inner_hash_keys: Vec<tidb_expr::column::Column>,
     /// Go's static-enumeration `EqualConditions`; consumed and cleared by
     /// `completePhysicalIndexJoin` after the inner task returns feedback.
-    pub equal_conditions: Vec<tidb_expr::scalar_function::ScalarFunction>,
+    pub equal_conditions: Vec<tidb_expr::expression::SharedScalarFunction>,
     /// The current mutable ranges owned by the index join.
     pub ranges: tidb_ranger::types::Ranges,
     /// Go `PhysicalIndexJoin.KeyOff2IdxOff`.
@@ -1159,7 +1155,7 @@ fn sort_base(
         sort.base.base.query_block_offset(),
     );
     base.base.set_stats(stats);
-    base.base.set_schema(sort.base.schema_or_child_schema().cloned());
+    base.base.set_schema_shared(sort.base.schema_or_child_schema().cloned());
     base.set_children_req_props(vec![Some(child_prop)]);
     base
 }
@@ -1405,7 +1401,7 @@ pub fn exhaust_physical_plans_4_logical_limit(
             p.base.base.query_block_offset(),
         );
         base.base.set_stats_shared(p.base.base.stats_shared().cloned());
-        base.base.set_schema(p.base.schema_or_child_schema().cloned());
+        base.base.set_schema_shared(p.base.schema_or_child_schema().cloned());
         base.set_children_req_props(vec![Some(result_prop.clone())]);
         ret.push(PhysicalPlan::Limit(crate::PlanBox::new(PhysicalLimit {
             base,
@@ -1518,14 +1514,14 @@ pub struct PhysicalTableScan {
     /// partition read, whose `ToPB` names the partition.
     pub is_partition: bool,
     /// Go `TableAsName`: the query-visible alias, when one was written.
-    pub table_as_name: Option<String>,
+    pub table_as_name: Option<tidb_ast::Name>,
     /// Dynamic partition access selected for the reader above this scan.
     pub dynamic_partition_access: Option<tidb_planner_core_access::DynamicPartitionAccessObject>,
     /// Go `TblCols`: all original table columns used by scan costing.
     pub tbl_cols: std::sync::Arc<Vec<Column>>,
     /// Go `TblColHists`: the data source's statistics of every table
     /// column, which `GetScanRowSize` prices the scan's rows by.
-    pub tbl_col_hists: Option<std::sync::Arc<tidb_planner_property::stats_info::HistColl>>,
+    pub tbl_col_hists: Option<std::sync::Arc<tidb_planner_property::stats_info::TableColHists>>,
     /// Go `StoreType`: which engine serves this scan. `CopTask.GetStoreType`
     /// reads it at the leaf.
     pub store_type: tidb_kv::store_type::StoreType,
@@ -1557,7 +1553,7 @@ pub struct PhysicalTableScan {
     /// Go `AccessCondition`: the conditions the ranges were built from,
     /// re-detached on a plan-cache hit (`buildRangeForTableScan`) and over
     /// each outer row when correlated (`ResolveCorrelatedColumns`).
-    pub access_condition: Vec<Expression>,
+    pub access_condition: tidb_expr::expression::SharedConditions,
     /// Go `RangeInfo`: an index join's probe scan's ranges, decided by the
     /// outer row (`indexJoinPathRangeInfo` / `indexJoinIntPKRangeInfo`).
     pub range_info: String,
@@ -1574,7 +1570,7 @@ pub struct PhysicalTableScan {
     pub plan_part_info: Option<std::sync::Arc<PhysPlanPartInfo>>,
     /// Go `FilterCondition`: the conditions evaluated at the scan, which Go
     /// also hands to the pushed-down Selection.
-    pub filter_condition: Vec<Expression>,
+    pub filter_condition: tidb_expr::expression::SharedConditions,
     /// Go `LateMaterializationFilterCondition`: the filter conditions a
     /// TiFlash scan evaluates while it reads (late materialization).
     pub late_materialization_filter_condition: Vec<Expression>,
@@ -1586,10 +1582,10 @@ pub struct PhysicalTableScan {
     /// physical table, kept by pointer (a cached plan's copy shares it).
     pub used_stats_info: Option<tidb_stmtctx::used_stats::SharedUsedStatsInfo>,
     /// Go `DBName`.
-    pub db_name: String,
+    pub db_name: tidb_ast::Name,
     /// Go `Table.Name.O`: the scan's own table spelling, which a cluster
     /// (TiDB-store) scan prints as its access object.
-    pub table_name: String,
+    pub table_name: tidb_ast::Name,
     /// Go `HandleCols`: the data source's handle columns (an index merge's
     /// table scan always has them, `setIndexMergeTableScanHandleCols`).
     /// `None` when the table has no usable handle (pruned away, or a cluster
@@ -1612,7 +1608,7 @@ pub struct PhysicalUnionScan {
     /// The shared physical base; the reader is the sole child.
     pub base: BasePhysicalPlan,
     /// Go `Conditions`.
-    pub conditions: Vec<Expression>,
+    pub conditions: tidb_expr::expression::SharedConditions,
     /// Go `HandleCols`' columns.
     pub handle_cols: Vec<Column>,
 }
@@ -1653,7 +1649,7 @@ pub struct PhysicalMemTable {
     /// The shared physical base.
     pub base: BasePhysicalPlan,
     /// Go `DBName.O`.
-    pub db_name: String,
+    pub db_name: tidb_ast::Name,
     /// Go `Table`.
     pub table: tidb_model::GoShared<tidb_model::TableInfo>,
     /// Go `Columns`, after logical memory-table column pruning.
@@ -1860,7 +1856,7 @@ pub fn find_best_task_4_logical_table_dual(
     // the same empty schema, and projection elimination derefs the child's
     // schema, so the physical copy materialises the empty default.
     base.base
-        .set_schema(Some(p.base.base.schema().cloned().unwrap_or_default()));
+        .set_schema_shared(Some(p.base.base.schema_shared().cloned().unwrap_or_default()));
     base.base
         .set_output_names_shared(p.base.base.output_names_shared().cloned());
     let dual = PhysicalPlan::TableDual(crate::PlanBox::new(PhysicalTableDual {
@@ -2157,7 +2153,7 @@ pub fn find_best_task_4_logical_cte(
             partition_tp = tidb_planner_property::MppPartitionType::Any;
             partition_cols = Vec::new();
         }
-        Task::Mpp(crate::task::MppTask::new_with_hash_cols(physical, partition_tp, partition_cols, Vec::new()))
+        Task::Mpp(Box::new(crate::task::MppTask::new_with_hash_cols(physical, partition_tp, partition_cols, Vec::new())))
     } else {
         let mut root = RootTask::default();
         root.set_plan(physical);
@@ -3014,7 +3010,7 @@ pub struct PhysicalIndexScan {
     pub need_common_handle: bool,
     /// Go `TblColHists`: the data source's statistics of every table
     /// column, which `GetScanRowSize` prices the scan's rows by.
-    pub tbl_col_hists: Option<std::sync::Arc<tidb_planner_property::stats_info::HistColl>>,
+    pub tbl_col_hists: Option<std::sync::Arc<tidb_planner_property::stats_info::TableColHists>>,
     /// The shared physical base.
     pub base: BasePhysicalPlan,
     /// Go `PhysicalTableID`: the partition read, or the table.
@@ -3023,7 +3019,7 @@ pub struct PhysicalIndexScan {
     /// partition read, whose `ToPB` names the partition.
     pub is_partition: bool,
     /// Go `TableAsName`: the query-visible alias, when one was written.
-    pub table_as_name: Option<String>,
+    pub table_as_name: Option<tidb_ast::Name>,
     /// Dynamic partition access selected for the reader above this scan.
     pub dynamic_partition_access: Option<tidb_planner_core_access::DynamicPartitionAccessObject>,
     /// Go's physical index-scan schema used by scan costing: all index
@@ -3054,7 +3050,7 @@ pub struct PhysicalIndexScan {
     /// Go `AccessCondition`: the conditions the ranges were built from,
     /// re-detached on a plan-cache hit (`buildRangeForIndexScan`) and over
     /// each outer row when correlated (`rebuildIndexRanges`).
-    pub access_condition: Vec<tidb_expr::expression::Expression>,
+    pub access_condition: tidb_expr::expression::SharedConditions,
     /// Go `RangeInfo`: an index join's probe scan's ranges, decided by the
     /// outer row (`indexJoinPathRangeInfo`).
     pub range_info: String,
@@ -3069,7 +3065,7 @@ pub struct PhysicalIndexScan {
     /// Schema-validated fields consumed by TiKV protobuf lowering.
     pub tikv_pushdown: Option<tidb_planner_core_operator_logicalop::tikv_scan_spec::ValidatedIndexPushdown>,
     /// Go `DBName`.
-    pub db_name: String,
+    pub db_name: tidb_ast::Name,
     /// Go `Prop`.
     pub prop: Option<Box<PhysicalProperty>>,
     /// Go `PkIsHandleCol`: the integer primary key that is the row handle.
@@ -3557,6 +3553,8 @@ pub struct BatchPointGetPlan {
     /// Go `MaskingExprs`: the masking expressions of the output columns, which
     /// the executor evaluates over each row it reads.
     pub masking_exprs: Option<Vec<tidb_expr::expression::Expression>>,
+    /// [`PointGetPlan::exec_memo`].
+    pub exec_memo: SharedExecMemo,
 }
 
 /// Go `physicalop.PhysicalIndexMergeReader`. Each partial access path owns a
@@ -4047,7 +4045,7 @@ pub fn get_phys_limits(
             topn.base.base.query_block_offset(),
         );
         base.base.set_stats_shared(topn.base.base.stats_shared().cloned());
-        base.base.set_schema(topn.base.schema_or_child_schema().cloned());
+        base.base.set_schema_shared(topn.base.schema_or_child_schema().cloned());
         base.set_children_req_props(vec![Some(result_prop.clone())]);
         ret.push(PhysicalPlan::Limit(crate::PlanBox::new(PhysicalLimit {
             base,
@@ -4177,7 +4175,7 @@ pub fn get_phys_top_n(
                 topn.base.base.query_block_offset(),
             );
             base.base.set_stats_shared(topn.base.base.stats_shared().cloned());
-            base.base.set_schema(topn.base.schema_or_child_schema().cloned());
+            base.base.set_schema_shared(topn.base.schema_or_child_schema().cloned());
             base.set_children_req_props(vec![Some(result_prop)]);
             ret.push(PhysicalPlan::TopN(crate::PlanBox::new(PhysicalTopN {
                 base,
@@ -4206,7 +4204,7 @@ pub fn get_phys_top_n(
             topn.base.base.query_block_offset(),
         );
         base.base.set_stats_shared(topn.base.base.stats_shared().cloned());
-        base.base.set_schema(topn.base.schema_or_child_schema().cloned());
+        base.base.set_schema_shared(topn.base.schema_or_child_schema().cloned());
         base.set_children_req_props(vec![Some(result_prop.clone())]);
         ret.push(PhysicalPlan::TopN(crate::PlanBox::new(PhysicalTopN {
             base,
@@ -4229,7 +4227,7 @@ pub fn get_phys_top_n(
                     topn.base.base.query_block_offset(),
                 );
                 base.base.set_stats_shared(topn.base.base.stats_shared().cloned());
-                base.base.set_schema(topn.base.schema_or_child_schema().cloned());
+                base.base.set_schema_shared(topn.base.schema_or_child_schema().cloned());
                 base.set_children_req_props(vec![Some(advisory_prop)]);
                 ret.push(PhysicalPlan::TopN(crate::PlanBox::new(PhysicalTopN {
                     base,
@@ -4260,7 +4258,7 @@ pub fn get_phys_top_n(
                     cte_producer_status: prop.cte_producer_status,
                     ..PhysicalProperty::default()
                 };
-                result_prop.vector_prop.search_info = Some(vs);
+                result_prop.vector_prop.search_info = Some(Box::new(vs));
                 result_prop.vector_prop.top_k = (topn.count + topn.offset) as u32;
                 let mut base = BasePhysicalPlan::new(
                     allocator,
@@ -4268,7 +4266,7 @@ pub fn get_phys_top_n(
                     topn.base.base.query_block_offset(),
                 );
                 base.base.set_stats_shared(topn.base.base.stats_shared().cloned());
-                base.base.set_schema(topn.base.schema_or_child_schema().cloned());
+                base.base.set_schema_shared(topn.base.schema_or_child_schema().cloned());
                 base.set_children_req_props(vec![Some(result_prop)]);
                 ret.push(PhysicalPlan::TopN(crate::PlanBox::new(PhysicalTopN {
                     base,
@@ -4334,9 +4332,9 @@ pub struct PhysicalHashAgg {
     /// The shared physical base.
     pub base: BasePhysicalPlan,
     /// Go `AggFuncs`.
-    pub agg_funcs: Vec<tidb_expression_aggregation::AggFuncDesc>,
+    pub agg_funcs: tidb_hack::shared::SharedList<tidb_expression_aggregation::AggFuncDesc>,
     /// Go `GroupByItems`.
-    pub group_by_items: Vec<tidb_expr::expression::Expression>,
+    pub group_by_items: tidb_hack::shared::SharedList<tidb_expr::expression::Expression>,
     /// Go `BasePhysicalAgg.MppRunMode`.
     pub mpp_run_mode: AggMppRunMode,
     /// Go `BasePhysicalAgg.MppPartitionCols`.
@@ -4354,8 +4352,8 @@ impl Default for PhysicalHashAgg {
     fn default() -> Self {
         Self {
             base: BasePhysicalPlan::default(),
-            agg_funcs: Vec::new(),
-            group_by_items: Vec::new(),
+            agg_funcs: Default::default(),
+            group_by_items: Default::default(),
             mpp_run_mode: AggMppRunMode::default(),
             mpp_partition_cols: Vec::new(),
             enable_3_stage_distinct_agg: true,
@@ -4378,7 +4376,7 @@ impl Default for PhysicalHashAgg {
 fn admit_index_join_prop_for_agg(
     prop: &PhysicalProperty,
     la: &tidb_planner_core_operator_logicalop::LogicalAggregation,
-) -> Option<tidb_planner_property::IndexJoinRuntimeProp> {
+) -> Option<std::sync::Arc<tidb_planner_property::IndexJoinRuntimeProp>> {
     let mut child = prop.index_join_prop.clone()?;
     if child.other_conditions.is_empty() {
         return Some(child);
@@ -4392,8 +4390,8 @@ fn admit_index_join_prop_for_agg(
         })
         .collect();
     let schema = la.base.base.schema();
-    child.other_conditions.retain(|cond| {
-        tidb_expr::simple_expr::extract_columns(cond).iter().all(|col| {
+    std::sync::Arc::make_mut(&mut child).other_conditions.retain(|cond| {
+        tidb_expr::simple_expr::column_refs(cond).iter().all(|col| {
             // columns from the outer side.
             !schema.is_some_and(|schema| schema.contains(col)) || group_by_cols.contains(&col.unique_id)
         })
@@ -4766,9 +4764,9 @@ pub struct PhysicalStreamAgg {
     /// The shared physical base.
     pub base: BasePhysicalPlan,
     /// Go `AggFuncs`.
-    pub agg_funcs: Vec<tidb_expression_aggregation::AggFuncDesc>,
+    pub agg_funcs: tidb_hack::shared::SharedList<tidb_expression_aggregation::AggFuncDesc>,
     /// Go `GroupByItems`.
-    pub group_by_items: Vec<tidb_expr::expression::Expression>,
+    pub group_by_items: tidb_hack::shared::SharedList<tidb_expr::expression::Expression>,
 }
 
 /// Go `getStreamAggs` (`physical_stream_agg.go:89`): stream aggregates ride
@@ -4934,7 +4932,7 @@ pub fn get_stream_aggs(
             if let Some(mut req) = skip_req {
                 if prop.is_prefix(&req) {
                     req.skip_scan_info =
-                        Some(tidb_planner_property::SkipScanInfo { target_col: skip_target.clone() });
+                        Some(Box::new(tidb_planner_property::SkipScanInfo { target_col: skip_target.clone() }));
                     stream_aggs.push(make_stream_agg(req));
                 }
             }
@@ -5735,8 +5733,8 @@ impl PhysicalPlan {
     #[must_use]
     pub fn get_tbl_stats(&self) -> Option<&tidb_planner_property::stats_info::HistColl> {
         match self {
-            Self::TableScan(x) => x.tbl_col_hists.as_deref(),
-            Self::IndexScan(x) => x.tbl_col_hists.as_deref(),
+            Self::TableScan(x) => x.tbl_col_hists.as_deref().map(tidb_planner_property::stats_info::TableColHists::get),
+            Self::IndexScan(x) => x.tbl_col_hists.as_deref().map(tidb_planner_property::stats_info::TableColHists::get),
             _ => self.children().first()?.get_tbl_stats(),
         }
     }
@@ -6509,6 +6507,7 @@ impl PhysicalPlan {
                 lock: op.lock,
                 select_lock: op.select_lock,
                 masking_exprs: op.masking_exprs.clone(),
+                exec_memo: op.exec_memo.clone(),
             })),
             Self::IndexMergeReader(op) => Self::IndexMergeReader(own(|| PhysicalIndexMergeReader {
                 base: base_of(&op.base),
@@ -6602,11 +6601,6 @@ impl PhysicalPlan {
         }
     }
 
-    /// Copy-on-write access to a shared plan: `plan` itself when nothing else
-    /// holds it, else a [`Self::deep_clone`] (no recursion) put in its place.
-    /// A cached plan is rebuilt in place for each execution while the process
-    /// list keeps the previous execution's tree only if someone still reads
-    /// it (Go shares the plan pointer).
     /// How many plan trees [`Self::deep_clone`] has copied in this process
     /// (a statement path that shares its plan copies none).
     #[must_use]
@@ -6614,12 +6608,16 @@ impl PhysicalPlan {
         DEEP_CLONES.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The plan behind `plan`, deep-cloned first when it is shared.
+    /// Copy-on-write access to a shared plan: `plan` itself when nothing else
+    /// holds it, else a [`Self::deep_clone`] (no recursion) put in its place.
+    /// A cached plan is rebuilt in place for each execution while the process
+    /// list keeps the previous execution's tree only if someone still reads
+    /// it (Go shares the plan pointer).
     pub fn make_unique(plan: &mut std::sync::Arc<Self>) -> &mut Self {
-        if tidb_hack::shared::unique_mut(plan).is_none() {
+        if std::sync::Arc::get_mut(plan).is_none() {
             *plan = std::sync::Arc::new(plan.deep_clone());
         }
-        tidb_hack::shared::unique_mut(plan).expect("a fresh copy is unique")
+        std::sync::Arc::get_mut(plan).expect("a fresh copy is unique")
     }
 
     /// A deep copy of this subtree, built without recursion; see
@@ -6781,7 +6779,7 @@ fn visit_physical_correlated_columns_mut(
     }
 
     fn scalar_functions(
-        values: &mut [tidb_expr::scalar_function::ScalarFunction],
+        values: &mut [tidb_expr::expression::SharedScalarFunction],
         visitor: &mut impl FnMut(&mut CorrelatedColumn),
     ) {
         for function in values {

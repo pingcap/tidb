@@ -70,7 +70,7 @@ fn test_index_prune_with_shared_clustered_prefix() {
     let _prune = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/planner/core/rule/InjectCheckForIndexPrune",
         move |paths| {
-            let paths = paths.downcast_mut::<Vec<tidb_planner_util::path::AccessPath>>().expect("the kept paths");
+            let paths = paths.downcast_mut::<Vec<tidb_planner_util::path::SharedAccessPath>>().expect("the kept paths");
             let mut names = Vec::new();
             let mut relevant = false;
             for path in paths.iter() {

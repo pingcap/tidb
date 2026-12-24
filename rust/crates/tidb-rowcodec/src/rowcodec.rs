@@ -585,98 +585,6 @@ pub fn decode_row_to_datums(
     columns: &[ColumnInfo],
     options: &DecodeRowOptions<'_>,
 ) -> Result<DecodedRow, RowPackageError> {
-    decode_row_to_datums_impl(row_data, columns, options, None, None)
-}
-
-/// Decodes projected datums, retaining payloads when sharing the owned row
-/// saves individual copies. Borrowed handle parts can replace the options handle.
-pub fn decode_row_to_datums_with_refs(
-    row_data: Cow<'_, [u8]>,
-    columns: &[ColumnInfo],
-    options: &DecodeRowOptions<'_>,
-    common_handle_parts: Option<&[&[u8]]>,
-) -> Result<DecodedRow, RowPackageError> {
-    let row_data = match (row_data, columns) {
-        (Cow::Owned(bytes), [column])
-            if column.field_type.code().is_string()
-                && !column.field_type.code().is_type_unspecified()
-                && !column.virtual_generated
-                && Some(column.id) != options.commit_ts_column_id
-                && Some(column.id) != options.row_checksum_column_id =>
-        {
-            return decode_owned_projected_string(bytes, column, options, common_handle_parts);
-        }
-        (bytes, _) => bytes,
-    };
-    // A small row with several projected strings can share one allocation.
-    // Keep the backing bounded and leave strings that fit in a datum inline.
-    match row_data {
-        Cow::Owned(bytes)
-            if bytes.len() >= MIN_SHARED_ROW_VALUE_BYTES
-                || (bytes.capacity() <= MIN_SHARED_ROW_VALUE_BYTES
-                    && bytes.len()
-                        > columns.len() * (StringDatum::INLINE_CAPACITY + 3) + ROW_HEADER_LEN
-                    && columns.len() >= 3
-                    && columns
-                        .iter()
-                        .filter(|column| column.field_type.code().is_string())
-                        .nth(2)
-                        .is_some()) =>
-        {
-            let backing = Arc::new(bytes);
-            decode_row_to_datums_impl(
-                &backing, columns, options, common_handle_parts, Some(&backing),
-            )
-        }
-        bytes => decode_row_to_datums_impl(&bytes, columns, options, common_handle_parts, None),
-    }
-}
-
-fn decode_owned_projected_string(
-    mut row_data: Vec<u8>,
-    column: &ColumnInfo,
-    options: &DecodeRowOptions<'_>,
-    common_handle_parts: Option<&[&[u8]]>,
-) -> Result<DecodedRow, RowPackageError> {
-    let (decoder, _) = RowDecoder::parse(&row_data)?;
-    let checksum = decoder.layout().checksum();
-    let datum = match decoder.column(column.id)? {
-        RawRowValue::NotNull { bytes, .. } => {
-            let collation = column.field_type.collation();
-            let len = bytes.len();
-            Datum::String(if len >= MIN_SHARED_ROW_VALUE_BYTES {
-                let start = bytes.as_ptr().addr() - row_data.as_ptr().addr();
-                let owner = Arc::new(row_data);
-                StringDatum::from_shared_subslice(&owner, &owner[start..start + len], collation)
-            } else if len > StringDatum::INLINE_CAPACITY
-                && row_data.capacity() <= (8 * len).min(4096)
-            {
-                // Reuse a bounded, exclusive buffer for the only output.
-                let start = bytes.as_ptr().addr() - row_data.as_ptr().addr();
-                row_data.copy_within(start..start + len, 0);
-                row_data.truncate(len);
-                StringDatum::new(row_data, collation)
-            } else {
-                StringDatum::from_slice(bytes, collation)
-            })
-        }
-        RawRowValue::Null => Datum::Null,
-        RawRowValue::Missing => missing_datum(0, column, options, common_handle_parts)?,
-    };
-    Ok(DecodedRow {
-        values: vec![datum],
-        checksum: checksum.map(|checksum| checksum.checksum()),
-        checksum_version: checksum.map_or(0, |checksum| checksum.version()),
-    })
-}
-
-fn decode_row_to_datums_impl(
-    row_data: &[u8],
-    columns: &[ColumnInfo],
-    options: &DecodeRowOptions<'_>,
-    common_handle_parts: Option<&[&[u8]]>,
-    backing: Option<&Arc<Vec<u8>>>,
-) -> Result<DecodedRow, RowPackageError> {
     let (decoder, _) = RowDecoder::parse(row_data)?;
     let layout = decoder.layout();
     let mut values = Vec::with_capacity(columns.len());
@@ -695,17 +603,11 @@ fn decode_row_to_datums_impl(
         }
         match decoder.column(column.id)? {
             RawRowValue::NotNull { bytes, .. } => {
-                values.push(decode_column_with_backing(
-                    bytes,
-                    &column.field_type,
-                    options.timezone,
-                    DecodeTarget::Chunk,
-                    backing,
-                )?);
+                values.push(decode_column_datum(bytes, &column.field_type, options.timezone, DecodeTarget::Chunk)?);
             }
             RawRowValue::Null => values.push(Datum::Null),
             RawRowValue::Missing => {
-                values.push(missing_datum(index, column, options, common_handle_parts)?);
+                values.push(missing_datum(index, column, options)?);
             }
         }
     }
@@ -720,15 +622,10 @@ fn missing_datum(
     index: usize,
     column: &ColumnInfo,
     options: &DecodeRowOptions<'_>,
-    common_handle_parts: Option<&[&[u8]]>,
 ) -> Result<Datum, RowPackageError> {
-    if let Some(value) = decode_handle_column(
-        column,
-        options.handle_column_ids,
-        options.handle,
-        common_handle_parts,
-        options.timezone,
-    )? {
+    if let Some(value) =
+        decode_handle_column(column, options.handle_column_ids, options.handle, options.timezone)?
+    {
         Ok(value)
     } else if let Some(default_datum) = options.default_datum {
         default_datum(index).map_err(RowPackageError::DefaultValue)
@@ -915,12 +812,8 @@ fn decode_handle_column(
     column: &ColumnInfo,
     handle_column_ids: &[i64],
     handle: Option<&Handle>,
-    common_handle_parts: Option<&[&[u8]]>,
     timezone: Option<&SessionTimeZone>,
 ) -> Result<Option<Datum>, RowPackageError> {
-    if let Some(parts) = common_handle_parts {
-        return decode_common_handle_column(column, handle_column_ids, parts, timezone);
-    }
     let Some(handle) = handle else {
         return Ok(None);
     };
@@ -1003,6 +896,15 @@ fn decode_column_with_backing(
         }
     }
     decode_column_datum(bytes, field_type, timezone, target)
+}
+
+/// The value Go `ChunkDecoder.decodeColToChunk` appends for a present column.
+pub fn decode_chunk_datum(
+    bytes: &[u8],
+    field_type: &FieldType,
+    timezone: Option<&SessionTimeZone>,
+) -> Result<Datum, RowPackageError> {
+    decode_column_datum(bytes, field_type, timezone, DecodeTarget::Chunk)
 }
 
 fn decode_column_datum(
@@ -1381,51 +1283,5 @@ pub fn remove_keyspace_prefix(
         key
     } else {
         &key[KEYSPACE_PREFIX_LEN..]
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn owned_string_projection_reuses_bounded_storage_and_keeps_checksum() {
-        let column = ColumnInfo {
-            id: 256,
-            is_pk_handle: false,
-            virtual_generated: false,
-            field_type: FieldType::new(FieldTypeCode::Varchar).with_collation_name("binary"),
-        };
-        let value = Datum::new_collation_string_datum(vec![0xf0; 128], column.field_type.collation());
-        let mut encoded = Vec::new();
-        encode_row_with_checksum(
-            None,
-            &[1, column.id],
-            &[Datum::Int(7), value],
-            &RowChecksumPolicy::RawHandle(Handle::Int(1)),
-            &mut encoded,
-        )
-        .unwrap();
-
-        let columns = [column];
-        let options = DecodeRowOptions::default();
-        let expected = decode_row_to_datums(&encoded, &columns, &options).unwrap();
-        assert_eq!(expected.checksum_version, 2);
-        assert!(expected.checksum.is_some());
-        for oversized in [false, true] {
-            let mut input = encoded.clone();
-            if oversized {
-                input.reserve_exact(4096);
-            }
-            let address = input.as_ptr().addr();
-            let decoded =
-                decode_row_to_datums_with_refs(Cow::Owned(input), &columns, &options, None)
-                    .unwrap();
-            assert_eq!(decoded, expected);
-            assert_eq!(
-                decoded.values[0].as_raw_bytes().unwrap().as_ptr().addr() == address,
-                !oversized
-            );
-        }
     }
 }

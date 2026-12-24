@@ -117,7 +117,7 @@ impl Ver2Coster {
         };
         match plan {
             PhysicalPlan::TableScan(x) => {
-                let hist = x.tbl_col_hists.as_deref();
+                let hist = x.tbl_col_hists.as_deref().map(tidb_stats::table::TableColHists::get);
                 let pseudo = hist.is_none_or(|hist| hist.pseudo());
                 let count = hist.map_or(0, |hist| hist.realtime_count());
                 if x.store_type == StoreType::TiKv {
@@ -134,7 +134,7 @@ impl Ver2Coster {
                 get_table_avg_row_size(&cols, pseudo, count, store, x.handle_cols.is_some(), chunk_rpc)
             }
             PhysicalPlan::IndexScan(x) => {
-                let hist = x.tbl_col_hists.as_deref();
+                let hist = x.tbl_col_hists.as_deref().map(tidb_stats::table::TableColHists::get);
                 let pseudo = hist.is_none_or(|hist| hist.pseudo());
                 let count = hist.map_or(0, |hist| hist.realtime_count());
                 let schema_cols = plan.schema().map(|s| s.columns.as_slice()).unwrap_or_default();

@@ -28,8 +28,10 @@ pub struct QueryResultSubset {
     /// Raw protobuf response bytes, shared with the transport buffer they
     /// arrived in. Decoding belongs to the select consumer.
     pub data: prost::bytes::Bytes,
-    /// Runtime data returned by the same response pull, when present.
-    pub runtime: Option<ResponseRuntimeStats>,
+    /// Runtime data returned by the same response pull, when present (Go
+    /// `copResponse.detail`, a pointer there too: a response is handed on
+    /// from the worker to the decoder many times).
+    pub runtime: Option<Box<ResponseRuntimeStats>>,
 }
 
 /// Error returned while pulling an already-created response owner.

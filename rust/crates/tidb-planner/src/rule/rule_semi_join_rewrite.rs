@@ -158,7 +158,7 @@ fn rewrite_join(context: &RuleContext<'_>, mut join: tidb_planner_core_operator_
         &join
             .equal_conditions
             .into_iter()
-            .map(Expression::ScalarFunction)
+            .map(Expression::from)
             .collect::<Vec<_>>(),
         &left_schema,
         &aggregation_schema,
@@ -275,7 +275,7 @@ mod tests {
             join_type,
         );
         join.prefer_join_type = prefer_join_type;
-        join.equal_conditions = vec![equal(1, 2)];
+        join.equal_conditions = vec![equal(1, 2).into()];
         join.base.set_children(vec![left, right]);
         join.base.base.set_schema(Some(schema(&[1])));
         LogicalPlan::Join(Box::new(join))

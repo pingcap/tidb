@@ -52,7 +52,7 @@ pub fn build_union_index_merge_task(
 /// path is ordered outright).
 fn partial_matches_order(
     ds: &DataSource,
-    partial: &[AccessPath],
+    partial: &[tidb_planner_util::path::SharedAccessPath],
     items: &[tidb_planner_property::SortItem],
 ) -> Option<Vec<usize>> {
     let first = items.first()?;
@@ -308,7 +308,7 @@ pub(super) fn converge_union_index_merge_path<'a>(
         &partials,
         &ctx.access_path_derivation_context(),
     );
-    let index_id = |partial: &[AccessPath]| partial[0].index_info().map_or(-1, |index| index.read().id);
+    let index_id = |partial: &[tidb_planner_util::path::SharedAccessPath]| partial[0].index_info().map_or(-1, |index| index.read().id);
     if ds.index_merge_hints.is_empty()
         && partials.first().is_some_and(|first| {
             partials
@@ -424,7 +424,7 @@ pub(super) fn converge_finished_index_merge_path<'a>(
     } else {
         &prop.sort_items
     };
-    let partials: Vec<&[AccessPath]> =
+    let partials: Vec<&[tidb_planner_util::path::SharedAccessPath]> =
         path.partial_index_paths.iter().map(std::slice::from_ref).collect();
     let matched = if sort_items.is_empty() || !all_same_order(sort_items) {
         None
@@ -458,7 +458,7 @@ pub(super) fn converge_finished_index_merge_path<'a>(
         advisory,
         desc: sort_items.first().is_some_and(|item| item.desc),
         total_rows: path.count_after_access().unwrap_or(0.0),
-        table_filters: path.table_filters.clone(),
+        table_filters: path.table_filters.to_vec(),
         expected_cnt: prop.expected_cnt,
         partial_expected_cnt: partial_scan_expected_cnt(prop, &path.table_filters),
         by_items: sort_by_items(ds, &prop.sort_items),
@@ -470,13 +470,13 @@ pub(super) fn converge_finished_index_merge_path<'a>(
 
 impl<'a> ConvergedUnionPath<'a> {
     /// The converged partial accesses, in OR-list order.
-    pub(super) fn partials(&self) -> &[&'a [AccessPath]] {
+    pub(super) fn partials(&self) -> &[&'a [tidb_planner_util::path::SharedAccessPath]] {
         &self.partials
     }
 }
 
 pub(super) struct ConvergedUnionPath<'a> {
-    partials: Vec<&'a [AccessPath]>,
+    partials: Vec<&'a [tidb_planner_util::path::SharedAccessPath]>,
     partial_matches: Vec<tidb_planner_property::PhysicalPropMatchResult>,
     /// Go `GroupByColIdxs` of each partial path, empty when it is ordered
     /// outright or unordered.
@@ -675,7 +675,7 @@ pub(super) fn build_converged_union_index_merge_task(
                     is_temporary: ds.is_temporary(),
                     prop: None,
                     plan_part_info: None,
-                    filter_condition: Vec::new(),
+                    filter_condition: Default::default(),
                     late_materialization_filter_condition: Vec::new(),
                     late_materialization_selectivity: 0.0,
                     used_columnar_indexes: Vec::new(),
@@ -735,7 +735,7 @@ pub(super) fn build_converged_union_index_merge_task(
                 partial_plans_raw.push(PhysicalPlan::Selection(
                     tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                         base,
-                        conditions: filters,
+                        conditions: filters.into(),
                         from_data_source: true,
                     }),
                 ));
@@ -790,7 +790,7 @@ pub(super) fn build_converged_union_index_merge_task(
         // can only be evaluated at root.
         let mut root_task_conds = partial_remaining;
         root_task_conds.extend(table_filters.iter().cloned());
-        return Ok(Task::Cop(tidb_planner_core_operator_physicalop::task::CopTask {
+        return Ok(Task::Cop(Box::new(tidb_planner_core_operator_physicalop::task::CopTask {
             phys_plan_part_info: Some(tidb_planner_core_operator_physicalop::PhysPlanPartInfo::from_data_source(ds)),
             table_plan: None,
             idx_merge_part_plans: partial_plans_raw,
@@ -807,7 +807,7 @@ pub(super) fn build_converged_union_index_merge_task(
             index_plan_finished: true,
             common_handle_cols: ds.common_handle_cols.clone(),
             ..Default::default()
-        }));
+        })));
     }
     let table_plan = Some({
         let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
@@ -847,7 +847,7 @@ pub(super) fn build_converged_union_index_merge_task(
                 keep_order: false,
                 desc: false,
                 ranges: tidb_ranger::types::Ranges::new().into(),
-                access_condition: Vec::new(),
+                access_condition: Default::default(),
                 table_scan_penalty: ds.table_scan_penalty_input(),
                 tikv_pushdown: None,
                 db_name: ds.db_name.clone(),
@@ -856,7 +856,7 @@ pub(super) fn build_converged_union_index_merge_task(
                 is_temporary: ds.is_temporary(),
                 prop: None,
                 plan_part_info: None,
-                filter_condition: Vec::new(),
+                filter_condition: Default::default(),
                 late_materialization_filter_condition: Vec::new(),
                 late_materialization_selectivity: 0.0,
                 used_columnar_indexes: Vec::new(),
@@ -910,13 +910,13 @@ pub(super) fn build_converged_union_index_merge_task(
         table_plan = Some(Box::new(PhysicalPlan::Selection(
             tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
                 base,
-                conditions: pushed_filters,
+                conditions: pushed_filters.into(),
                 from_data_source: true,
             }),
         )));
     }
 
-    Ok(Task::Cop(tidb_planner_core_operator_physicalop::task::CopTask {
+    Ok(Task::Cop(Box::new(tidb_planner_core_operator_physicalop::task::CopTask {
         phys_plan_part_info: Some(tidb_planner_core_operator_physicalop::PhysPlanPartInfo::from_data_source(ds)),
         table_plan,
         idx_merge_part_plans: partial_plans_raw,
@@ -937,7 +937,7 @@ pub(super) fn build_converged_union_index_merge_task(
         index_plan_finished,
         common_handle_cols: ds.common_handle_cols.clone(),
         ..Default::default()
-    }))
+    })))
 }
 
 /// Go `canBuildSingleMVIndexOnlyIndexMerge`: a union index merge over one
@@ -947,7 +947,7 @@ pub(super) fn build_converged_union_index_merge_task(
 fn can_build_single_mv_index_only_index_merge(
     ds: &DataSource,
     access_mv_index: bool,
-    partials: &[&[AccessPath]],
+    partials: &[&[tidb_planner_util::path::SharedAccessPath]],
     table_filters: &[Expression],
     ctx: &DispatchContext<'_>,
 ) -> bool {
@@ -1265,7 +1265,7 @@ fn push_index_partial(
         base.set_children(vec![scan]);
         partial_plans_raw.push(PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
             base,
-            conditions: pushed,
+            conditions: pushed.into(),
             from_data_source: true,
         })));
     }
@@ -1523,13 +1523,13 @@ mod tests {
                 "or",
                 ty.clone(),
                 vec![eq(1), eq(2)],
-            ).unwrap()],
+            ).unwrap()].into(),
             ..Default::default()
         };
         // Go's `AllConds` contains every pushed condition.
         let ds = DataSource {
             all_conds: ds.pushed_down_conds.clone(),
-            all_possible_access_paths: vec![tidb_planner_util::path::AccessPath::index_path(ds.table_indices()[0].clone())],
+            all_possible_access_paths: vec![tidb_planner_util::path::AccessPath::index_path(ds.table_indices()[0].clone()).into()],
             ..ds
         };
         let allocator = tidb_planner_core_base::PlanIdAllocator::new();
@@ -1569,7 +1569,7 @@ mod tests {
         { let mut indexes = choices.table_indices().to_vec(); indexes.push(shorter); choices.set_table_indices(indexes); }
         choices
             .all_possible_access_paths
-            .push(tidb_planner_util::path::AccessPath::index_path(choices.table_indices()[1].clone()));
+            .push(tidb_planner_util::path::AccessPath::index_path(choices.table_indices()[1].clone()).into());
         let alternatives = generate_or_index_merge(&choices, &derivation, false)
             .unwrap()
             .into_iter()
@@ -1609,7 +1609,7 @@ mod tests {
             only_b.pushed_down_conds = vec![tidb_expr::new_function_base(
                 &tidb_exprctx::NoColumns,
                 "or", ty.clone(), vec![eq_b(1), eq_b(2)],
-            ).unwrap()];
+            ).unwrap()].into();
             only_b.all_conds = only_b.pushed_down_conds.clone();
             only_b
         };
@@ -1634,7 +1634,7 @@ mod tests {
             })); multiple_or.set_table_indices(indexes); }
             multiple_or
                 .all_possible_access_paths
-                .push(tidb_planner_util::path::AccessPath::index_path(multiple_or.table_indices().last().unwrap().clone()));
+                .push(tidb_planner_util::path::AccessPath::index_path(multiple_or.table_indices().last().unwrap().clone()).into());
         }
         multiple_or.pushed_down_conds.push(tidb_expr::new_function_base(
             &tidb_exprctx::NoColumns,
@@ -1672,10 +1672,8 @@ mod tests {
         assert!(
             derived_source
                 .possible_paths()
-                .is_some_and(|paths| paths
-                    .iter()
-                    .all(|path| !path.partial_alternative_index_paths.is_empty())
-                    && !paths.is_empty()),
+                .is_some_and(|mut paths| paths.len() > 0
+                    && paths.all(|path| !path.partial_alternative_index_paths.is_empty())),
             "logical derivation must retain hinted merge alternatives even with cached row statistics"
         );
         assert_eq!(
@@ -1730,7 +1728,7 @@ mod tests {
         assert_eq!(prepared.merges.len(), 1);
         assert_eq!(allocator.current(), before_convergence,
             "merge convergence must finish before physical allocation");
-        let retained = derived_source.possible_paths().unwrap();
+        let retained = derived_source.possible_paths_or_all();
         let retained_union = retained[0];
         assert!(!retained_union.partial_alternative_index_paths.is_empty());
         for property in [
@@ -1777,7 +1775,7 @@ mod tests {
             .base
             .base
             .set_stats(Some(tidb_planner_property::stats_info::StatsInfo::new(2.0, [])));
-        ordinary_source.pushed_down_conds = vec![eq(1)];
+        ordinary_source.pushed_down_conds = vec![eq(1)].into();
         ordinary_source.all_conds = ordinary_source.pushed_down_conds.clone();
         ordinary_source.index_merge_hints.clear();
         for path in &mut ordinary_source.all_possible_access_paths {
@@ -1839,7 +1837,7 @@ mod tests {
         );
         let mut table_source = choices.clone();
         table_source.table_stats = Some(tidb_planner_property::stats_info::StatsInfo::new(1000.0, []));
-        table_source.pushed_down_conds = vec![eq(1)];
+        table_source.pushed_down_conds = vec![eq(1)].into();
         table_source.all_conds = table_source.pushed_down_conds.clone();
         table_source.index_merge_hints.clear();
         let detached = tidb_model::GoShared::new(table_source.table_indices()[0].read().clone_like_go());
@@ -1848,7 +1846,7 @@ mod tests {
         table_source.set_table_indices(indexes);
         table_source.table_indices()[0].write().primary = true;
         table_source.table_indices()[0].write().unique = true;
-        table_source.all_possible_access_paths = vec![tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, true, Some(table_source.table_indices()[0].clone()))];
+        table_source.all_possible_access_paths = vec![tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, true, Some(table_source.table_indices()[0].clone())).into()];
         let mut table = tidb_planner_core_operator_logicalop::LogicalPlan::DataSource(Box::new(table_source));
         table
             .recursive_derive_stats_with_context(&[], &rule_context)

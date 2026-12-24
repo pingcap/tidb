@@ -366,7 +366,7 @@ fn test_arithmetic_overflow_error_message_with_column_name() {
         "mul",
         int_ft(),
         vec![
-            Expression::ScalarFunction(add),
+            Expression::ScalarFunction(add.into()),
             const_typed(Datum::Int(i64::MAX), int_ft()),
         ],
     ).unwrap().into_scalar_function().unwrap();
@@ -2349,7 +2349,7 @@ fn json_numeric_batch_scalar_and_vector_casts_share_warnings_and_nulls() {
         let field = FieldType::new(C::Json);
         let mut col = Column::new(1, field.clone());
         col.index = 0;
-        let expression = Expression::ScalarFunction(crate::builtin_cast::cast_function_for_test(Expression::Column(col), target));
+        let expression = Expression::ScalarFunction(crate::builtin_cast::cast_function_for_test(Expression::Column(col), target).into());
         let mut input = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[field], 2);
         input.append_datum(0, &Datum::Json(BinaryJSON::parse("\"3.5tail\"").unwrap()));
         input.append_null(0);

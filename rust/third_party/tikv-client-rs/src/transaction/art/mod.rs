@@ -298,6 +298,15 @@ impl Art {
         self.iterator(lower, upper, false, true)
     }
 
+    /// [`Self::iter_with_flags`] under one read of the tree, lending each key
+    /// and value in place. `visit` must not write to the tree.
+    pub(crate) fn for_each_with_flags<E>(
+        &self,
+        visit: impl FnMut(&[u8], KeyFlags, Option<&[u8]>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        iterator::for_each_with_flags(&self.read(), visit)
+    }
+
     /// Go `ART.IterReverseWithFlags`.
     pub(crate) fn iter_reverse_with_flags(&self, upper: Option<&[u8]>) -> ArtIterator {
         self.iterator(None, upper, true, true)

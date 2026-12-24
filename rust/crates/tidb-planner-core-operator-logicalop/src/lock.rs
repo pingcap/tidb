@@ -153,8 +153,7 @@ impl LogicalLock {
     /// An unsupported lock type widens nothing; see
     /// [`is_supported_select_lock_type`].
     #[must_use]
-    pub fn prune_columns_local(&self, parent_used_cols: &[Column]) -> Vec<Column> {
-        let mut used = parent_used_cols.to_vec();
+    pub fn prune_columns_local(&self, mut used: Vec<Column>) -> Vec<Column> {
         if !is_supported_select_lock_type(self.lock.lock_type) {
             return used;
         }

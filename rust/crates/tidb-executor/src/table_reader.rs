@@ -344,7 +344,7 @@ pub(crate) struct TableReaderForHandles<'a> {
     /// Go `getPhysicalPlanIDs(e.tblPlans)`.
     pub plan_ids: Arc<[isize]>,
     /// Go `tableRequest`.
-    pub dag: tipb::DagRequest,
+    pub dag: &'a crate::cop_reader::PreparedTableReadDag,
     /// Go `getPhysicalTableID(table)`.
     pub physical_table_id: i64,
     pub is_common_handle: bool,
@@ -399,7 +399,7 @@ impl TableReaderExecutor {
             kv_ranges: None,
             paging: false,
             mem_tracker: None,
-            dag_size: prost::Message::encoded_len(&e.dag),
+            dag_size: e.dag.len(),
             plan_memo: Arc::default(),
             dummy: false,
             meta: e.meta,
@@ -407,7 +407,7 @@ impl TableReaderExecutor {
         let statement = crate::remote_scan::pushdown_statement_context(&reader.ctx);
         let result = reader.select_result(
             &statement,
-            KvReq { dag: e.dag.into(), key_ranges: kv_ranges, key_range_hints: hints, partition_id_and_ranges: Vec::new() },
+            KvReq { dag: TableReadDag::Prepared(e.dag), key_ranges: kv_ranges, key_range_hints: hints, partition_id_and_ranges: Vec::new() },
             true,
         )?;
         reader.results.push(ReaderResult::One(result));
@@ -799,6 +799,13 @@ impl TableReaderExecutor {
         let tidb_server_id = match self.tidb_store.as_ref().and_then(|tidb| tidb.ddl_owner_server_id.as_ref()) {
             Some(owner) => Some(owner().map_err(|error| ExecError::Internal(error.into()))?),
             None => None,
+        };
+        // Only buildKVReq combines partitions. Ordered partition merges
+        // and TiFlash send a separate scan or a partition-table request.
+        let dag = if self.store_type == tidb_kv::store_type::StoreType::TiKv && self.by_items.is_empty() {
+            dag.for_table_partitions(self.partitions.as_ref().map_or(1, Vec::len), statement.request.dist_sql_concurrency)
+        } else {
+            dag
         };
         // Keep hints aligned with their ranges when building the envelope.
         let key_ranges = Arc::new(

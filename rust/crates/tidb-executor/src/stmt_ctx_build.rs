@@ -395,7 +395,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 if env.session.mem_quota != mem_quota
                     || env.session.enable_tmp_storage_on_oom != tmp_storage_on_oom
                 {
-                    let updated = tidb_hack::shared::make_mut(env);
+                    let updated = Arc::make_mut(env);
                     updated.session.mem_quota = mem_quota;
                     updated.session.enable_tmp_storage_on_oom = tmp_storage_on_oom;
                 }
@@ -1146,7 +1146,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         self.read_domain_latest_index_schema(&mut |schema| latest = schema.cloned());
         let mut schema = latest?;
         for (_, _, table) in self.local_temporary_tables_ref() {
-            tidb_hack::shared::make_mut(&mut schema).table_indexes.insert(
+            Arc::make_mut(&mut schema).table_indexes.insert(
                 table.table_id(),
                 table.read_meta().indices.iter_deref().collect(),
             );
@@ -1190,7 +1190,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
 
     /// [`Self::statement_var_snapshot`] after a `SET`: a new copy, cached
     /// for `generation`.
-    #[inline(never)]
+    #[inline(never)] // seldom run: kept out of its hot caller
     fn copy_statement_vars(&self, generation: u64) -> Arc<StatementVarSnapshot> {
         let sql_mode = self.session_vars().sql_mode();
         let executor_concurrency = self.session_vars().executor_concurrency();
@@ -2420,7 +2420,7 @@ impl ResultMaterializationAuthority {
 
 /// A statement's reusable chunk pool and whether it is still valid.
 pub type StatementChunkPool = (
-    std::sync::Arc<tidb_hack::go_plain::GoPlain<bool>>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
     std::sync::Arc<dyn tidb_chunk::alloc::Allocator>,
 );
 
@@ -2459,7 +2459,7 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     }
     /// Go `SessionVars.chunkPool`'s validity for the running statement, set
     /// at the statement's `SetAlloc` and cleared by its planning.
-    fn chunk_pool_valid(&self) -> Option<std::sync::Arc<tidb_hack::go_plain::GoPlain<bool>>> {
+    fn chunk_pool_valid(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
         None
     }
     /// Where the session keeps the running statement's chunk pool, which
@@ -2558,9 +2558,9 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// Go `SessionVars` / `StmtCtx` state `phase_durations`, mutably.
     fn phase_durations_mut(&mut self) -> &mut tidb_variable::phase_durations::SessionPhaseDurations;
     /// Go `SessionVars` / `StmtCtx` state `planned_apply`, read.
-    fn planned_apply_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<bool>>;
+    fn planned_apply_ref(&self) -> &Arc<std::sync::atomic::AtomicBool>;
     /// Go `SessionVars` / `StmtCtx` state `planned_apply`, mutably.
-    fn planned_apply_mut(&mut self) -> &mut Arc<tidb_hack::go_plain::GoPlain<bool>>;
+    fn planned_apply_mut(&mut self) -> &mut Arc<std::sync::atomic::AtomicBool>;
     /// The current statement's [`tidb_sessionctx::StmtCtxShared`] (Go's
     /// `vars.StmtCtx`), which `ResetContextOfStmt` replaces.
     fn stmt_ctx_shared(&self) -> &Arc<tidb_sessionctx::StmtCtxShared>;

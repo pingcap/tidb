@@ -22,6 +22,10 @@ use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 
 
+/// Go `*util.AccessPath`, as its lists hold it: pruning and derivation hand
+/// the same path on, and a writer gets its own copy of one still shared.
+pub type SharedAccessPath = tidb_hack::shared::Shared<AccessPath>;
+
 /// Go `util.AccessPath`: one candidate way of reading a `DataSource`, born
 /// at enumeration (`getPossibleAccessPaths`) with its store, index and handle
 /// kind, and grown in place by plan building and statistics derivation.
@@ -59,7 +63,7 @@ pub struct AccessPath {
     /// Go `Ranges`, set by `fillIndexPath` or `deriveTablePathStats`.
     pub ranges: tidb_ranger::types::SharedRanges,
     /// Go `AccessConds`.
-    pub access_conds: Vec<Expression>,
+    pub access_conds: tidb_expr::expression::SharedConditions,
     /// Go `EqCondCount`.
     pub eq_cond_count: usize,
     /// Go `EqOrInCondCount`.
@@ -69,7 +73,7 @@ pub struct AccessPath {
     /// Go `MinAccessCondsForDNFCond`.
     pub min_access_conds_for_dnf_cond: i64,
     /// Go `IndexFilters`: filters evaluated before the table lookup.
-    pub index_filters: Vec<Expression>,
+    pub index_filters: tidb_expr::expression::SharedConditions,
     /// Go `CountAfterIndex`; None until `fillIndexPath`'s caller estimates it
     /// (Go leaves 0 on a path it never filled).
     pub count_after_index: Option<f64>,
@@ -100,19 +104,19 @@ pub struct AccessPath {
     /// this path still needs the source OR filter above the merge.
     pub keep_index_merge_or_source_filter: bool,    /// Go `PartialIndexPaths`: a finished index merge's partial paths -- the
     /// hinted normal intersection and the multi-valued index paths.
-    pub partial_index_paths: Vec<AccessPath>,
+    pub partial_index_paths: Vec<SharedAccessPath>,
     /// Go `PartialAlternativeIndexPaths`: a union index merge's OR branches,
     /// their alternatives, each a list of partial paths -- one table or
     /// index path, or one path per value over a multi-valued index. They
     /// converge only when physical properties are known.
-    pub partial_alternative_index_paths: Vec<Vec<Vec<AccessPath>>>,
+    pub partial_alternative_index_paths: Vec<Vec<Vec<SharedAccessPath>>>,
     /// Go `IndexMergeORSourceFilter`: the OR condition a union merge was
     /// built from.
     pub index_merge_or_source_filter: Option<Expression>,
     /// Go `TableFilters`: a table path's residual, an index path's filters
     /// that need the table row or a full prefix-index value, or an index
     /// merge's filters above the partial paths.
-    pub table_filters: Vec<Expression>,
+    pub table_filters: tidb_expr::expression::SharedConditions,
     /// Go `NotNullPredicate` (15c040c615d): an explicit query filter the
     /// index's `WHERE col IS NOT NULL` also guarantees.
     pub not_null_predicate: Option<Expression>,

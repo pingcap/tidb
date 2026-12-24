@@ -39,7 +39,7 @@ use crate::{
 
 /// The `SELECT <exprs>` whose execution is Go `buildDo`'s Projection over a
 /// one-row TableDual.
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn do_projection_query(exprs: &[tidb_ast::Expr]) -> Stmt {
     let mut fields = tidb_ast::SelectFieldList::default();
     for expr in exprs {
@@ -76,7 +76,7 @@ fn do_projection_query(exprs: &[tidb_ast::Expr]) -> Stmt {
             limit: None,
             lock: None,
             into_outfile: None,
-            query_block_offset: 0,
+            query_block_offset: tidb_ast::QueryBlockOffset::default(),
             as_view_schema: false,
         }),
     )))
@@ -348,7 +348,7 @@ pub(crate) fn update_schema_if_necessary(
 
 /// Go `hasNewColumnID`: a public column of `new` under an ID `old` has no
 /// public column for.
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn has_new_column_id(old: &tidb_model::TableInfo, new: &tidb_model::TableInfo) -> bool {
     if std::ptr::eq(old, new) || old.update_ts == new.update_ts {
         return false;
@@ -737,7 +737,7 @@ impl Session {
         mut stmt: Stmt,
         privilege_requests: &[tidb_executor::table_privilege::TablePrivilegeRequest],
     ) -> Result<PendingExecution, DriverError> {
-        let parameters = tidb_executor::bound_parameter_values(&mut stmt)?;
+        let parameters = tidb_executor::bound_parameter_values(&stmt)?;
         self.begin_prepared_statement_boundary(&stmt, parameters);
         if let Some(reason) = self.pending_plan_cache_refusal.take() {
             self.warn_skip_prepared_plan_cache(reason);
@@ -1039,17 +1039,13 @@ impl Session {
                 // than a copy it would replace.
                 let mut kept = None;
                 let compiled = match staged {
-                    Some((walked, scan, recycle)) if !tidb_sem_v2::is_enabled() => {
+                    Some((walked, scan, bound)) if !tidb_sem_v2::is_enabled() => {
                         self.statement_handles.staged_preprocess = Some(crate::StagedPreprocess::Walked(scan));
-                        // The funnel compiles this tree itself and can hand
-                        // it back.
-                        if recycle.is_some() {
-                            self.statement_handles.returned_statement = crate::ReturnedStatement::Wanted;
-                            kept = recycle;
-                        }
+                        kept = bound;
                         walked
                     }
-                    Some((walked, scan, _)) => {
+                    Some((walked, scan, bound)) => {
+                        kept = bound;
                         self.statement_handles.staged_preprocess = Some(crate::StagedPreprocess::Replace(walked, scan));
                         statement.clone()
                     }
@@ -1063,12 +1059,8 @@ impl Session {
                 );
                 // Staged for this execution only, taken or not.
                 self.statement_handles.staged_preprocess = None;
-                if let crate::ReturnedStatement::Returned(tree) =
-                    std::mem::replace(&mut self.statement_handles.returned_statement, crate::ReturnedStatement::Off)
-                {
-                    if let Some((kept, params)) = kept {
-                        kept.put_back(tree, params);
-                    }
+                if let Some((entry, tree)) = kept {
+                    entry.put_back(tree);
                 }
                 let output = output?;
                 if let (StmtOutput::Affected(count), tidb_ast::Stmt::Dml(dml)) =
@@ -1120,19 +1112,15 @@ impl Session {
         let generation = self.vars.generation();
         if let Some(kept) = slot.get::<CachedDmlPreprocess>() {
             if kept.generation == generation && kept.current_db == self.vars.current_db {
-                let (mut walked, params) = kept.tree();
-                let bound = match &params {
-                    Some(params) => params.bind(parameters),
-                    None => tidb_planner::plan_cache::bind_prepared_statement_in_place(&mut walked, parameters),
-                };
-                if bound.is_ok() {
+                let (tree, params) = kept.tree();
+                if params.bind(parameters).is_ok() {
                     let scan = tidb_planner::preprocess::PreprocessorReturn {
                         table_names: tidb_planner::preprocess::TableNames::Shared(std::sync::Arc::clone(&kept.table_names)),
                         has_as_of: kept.has_as_of,
                         ignore_calc_found_rows: kept.ignore_calc_found_rows,
                         ..Default::default()
                     };
-                    return Some((walked, scan, kept.recyclable.then_some((kept, params))));
+                    return Some((tree.clone(), scan, Some((kept, (tree, params)))));
                 }
                 return None;
             }
@@ -1156,11 +1144,12 @@ impl Session {
                     table_names: scan.table_names.share(),
                     has_as_of: scan.has_as_of,
                     ignore_calc_found_rows: scan.ignore_calc_found_rows,
-                    recyclable: !crate::variables::binds_system_variables(&mut rebound),
                     spare: std::sync::Mutex::new(None),
                 });
                 slot.set(std::sync::Arc::clone(&entry));
-                kept = entry.recyclable.then_some((entry, None));
+                let tree = entry.tree();
+                walked = tree.0.clone();
+                kept = Some((entry, tree));
             }
         }
         Some((walked, scan, kept))
@@ -1519,7 +1508,7 @@ impl Session {
             .map(|(_, catalog)| catalog);
         let read = provider(ts, self.current_resource_group(), schema)?;
         self.statement_snapshot = Some((ts, read));
-        match self.execute_parsed_statement_inner("", statement, None, None, None) {
+        match self.execute_parsed_statement_inner("", statement, None, None, None, None) {
             Ok(PendingExecution::Query(mut query)) => {
                 query.transaction_end = QueryTransactionEnd::SnapshotRead;
                 Ok(PendingExecution::Query(query))
@@ -1542,7 +1531,7 @@ impl Session {
         is_staleness: bool,
     ) -> Result<PendingExecution, DriverError> {
         self.open_stale_transaction(ts, is_staleness)?;
-        match self.execute_parsed_statement_inner("", stripped, None, None, None) {
+        match self.execute_parsed_statement_inner("", stripped, None, None, None, None) {
             Ok(PendingExecution::Query(mut query)) => {
                 query.transaction_end = if self.is_autocommit() || self.vars.snapshot_ts() != 0 {
                     QueryTransactionEnd::StaleRead
@@ -1558,7 +1547,7 @@ impl Session {
         }
     }
 
-    #[inline(never)]
+    #[inline(never)] // seldom run: kept out of its hot caller
     fn execute_parsed_statement(
         &mut self,
         sql: &str,
@@ -1814,7 +1803,7 @@ impl Session {
         // The pessimistic lock step and its retry are the store session's
         // statement loop (Go `handlePessimisticDML`, `StatementLifecycle`).
         let execution =
-            self.execute_parsed_statement_inner(sql, stmt, prepared, select_plan, dml_plan);
+            self.execute_parsed_statement_inner(sql, stmt, Some(&scan.table_names), prepared, select_plan, dml_plan);
         let execution = execution?;
         // Go runs a statement without a result set through
         // `handleNoDelayExecutor`, whose `TryNewCacheChunk` draws from the
@@ -2233,10 +2222,12 @@ impl Session {
     /// Go `Compiler.Compile`, `runStmt` and `ExecStmt.buildExecutor` for the
     /// statement: their `assertTxnManagerInCompile`, `...InRunStmt` and
     /// `...AfterBuildExecutor` checks around the planning and execution below.
+    /// `table_names` is what the statement's preprocessing found, when it ran.
     fn execute_parsed_statement_inner(
         &mut self,
         sql: &str,
         stmt: Stmt,
+        table_names: Option<&[(String, String)]>,
         prepared: Option<&[tidb_executor::table_privilege::TablePrivilegeRequest]>,
         select_plan: Option<RetainedSelectPlan<'_>>,
         dml_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
@@ -2254,7 +2245,7 @@ impl Session {
             self.record_assert("assertTxnManagerInRunStmt");
             check_run_stmt = true;
         });
-        let execution = self.plan_and_execute_parsed_statement(sql, stmt, prepared, select_plan, dml_plan);
+        let execution = self.plan_and_execute_parsed_statement(sql, stmt, table_names, prepared, select_plan, dml_plan);
         if execution.is_ok() && (check_compile || check_run_stmt) {
             self.assert_txn_manager_info_schema(None);
         }
@@ -2417,6 +2408,7 @@ impl Session {
         &mut self,
         sql: &str,
         mut stmt: Stmt,
+        table_names: Option<&[(String, String)]>,
         prepared: Option<&[tidb_executor::table_privilege::TablePrivilegeRequest]>,
         mut select_plan: Option<RetainedSelectPlan<'_>>,
         dml_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
@@ -2425,13 +2417,6 @@ impl Session {
         // truncates back to (Go `StatementContext.ResetForRetry`), the parser's
         // warnings before it staying.
         let warnings_start = self.warnings.len();
-        // A cached DML execution's tree, which reaches the DML arm below
-        // unchanged and goes back to its plan from there.
-        let recycle = dml_plan.is_some()
-            && matches!(
-                std::mem::replace(&mut self.statement_handles.returned_statement, crate::ReturnedStatement::Off),
-                crate::ReturnedStatement::Wanted
-            );
         self.set_statement_arbitration_key(sql);
         // Go `ResetContextOfStmt`: every statement's `StmtCtx.ResourceGroupName`
         // starts as the session's group (a RESOURCE_GROUP hint replaces it
@@ -2514,17 +2499,13 @@ impl Session {
         // after binding selection.  Activating the original tree first can
         // leak its group (and warning) when a binding supplies another hint.
         self.activate_statement_resource_group(&stmt);
-        // A recycled tree was kept because it reads no `@@var`
-        // (`CachedDmlPreprocess::recyclable`): there is nothing to bind.
-        if !recycle {
-            self.bind_variables(&mut stmt)?;
-        }
+        self.bind_variables(&mut stmt)?;
         self.try_add_extra_limit(&mut stmt);
         // Only an allocating INSERT sets it; every other statement reports 0.
         self.vars.statement_insert_id = 0;
         // The Apply channel describes THIS statement's plan.
         self.planned_apply
-            .set(false);
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         // Go's statement context starts without `ReadFromTableCache` and
         // without `WaitLockLeaseTime`.
         self.stmt_ctx_shared.set_read_from_table_cache(false);
@@ -2567,13 +2548,13 @@ impl Session {
             if let (Some(requests), true) = (prepared, dml_plan.is_some()) {
                 self.check_table_privilege_requests(requests)?;
             }
-            self.require_statement_table_privileges(&stmt)?;
+            self.require_statement_table_privileges(&stmt, table_names)?;
         } else if privileges_checked {
             // `compile_stmt` already ran Go's `CheckPrivilege` for it.
         } else if let Some(requests) = prepared {
             self.check_table_privilege_requests(requests)?;
         } else {
-            self.require_statement_table_privileges(&stmt)?;
+            self.require_statement_table_privileges(&stmt, table_names)?;
         }
         // Go `Compiler.Compile` and then `ExecStmt.Exec` for an INSERT /
         // UPDATE / DELETE that brought no cached plan: the compiled statement
@@ -2867,9 +2848,6 @@ impl Session {
                 variant_name(&**session)
             ))),
         };
-        if recycle {
-            self.statement_handles.returned_statement = crate::ReturnedStatement::Returned(stmt);
-        }
         output.map(PendingExecution::Complete)
     }
 }
@@ -3360,21 +3338,17 @@ struct CachedDmlPreprocess {
     table_names: std::sync::Arc<[(String, String)]>,
     has_as_of: bool,
     ignore_calc_found_rows: bool,
-    /// Whether the funnel leaves the walked tree as it is handed it, so an
-    /// execution's bound tree can serve the next execution: it rewrites only
-    /// `@@var` reads ([`crate::variables::binds_system_variables`]).
-    recyclable: bool,
-    /// The tree the last execution handed back, rebound by the next one
-    /// instead of a copy of [`Self::walked`] (Go rebinds its one
-    /// `PlanCacheStmt.PreparedAst` in place), with its markers (Go
-    /// `PlanCacheStmt.Params`), which the rebind sets without a walk.
-    spare: std::sync::Mutex<Option<(Stmt, tidb_planner::plan_cache::PlanCacheParams)>>,
+    /// The bound tree of the last execution, which the next one binds again
+    /// (Go `PlanCacheStmt.PreparedAst` and its `Params`). An execution keeps
+    /// it out of here while it runs, so no other execution binds it then.
+    spare: std::sync::Mutex<Option<BoundDmlTree>>,
 }
 
-/// A cached DML execution's tree goes back to its entry
-/// ([`CachedDmlPreprocess::put_back`]) with its markers, when the bind
-/// collected them.
-type KeptDmlTree = (std::sync::Arc<CachedDmlPreprocess>, Option<tidb_planner::plan_cache::PlanCacheParams>);
+/// A cached DML plan's statement with its markers.
+type BoundDmlTree = (Stmt, tidb_planner::plan_cache::PlanCacheParams);
+
+/// The tree an execution bound, for [`CachedDmlPreprocess::put_back`].
+type KeptDmlTree = (std::sync::Arc<CachedDmlPreprocess>, BoundDmlTree);
 
 #[cfg(test)]
 thread_local! {
@@ -3386,31 +3360,25 @@ thread_local! {
 }
 
 impl CachedDmlPreprocess {
-    /// The tree an execution rebinds: the spare one, or a copy of the walked
-    /// one; with its markers when the tree is kept for the next execution
-    /// (a copy bound once is bound by a walk).
-    fn tree(&self) -> (Stmt, Option<tidb_planner::plan_cache::PlanCacheParams>) {
-        let recyclable = self.recyclable;
+    /// The tree an execution binds: the spare one, or a copy of the walked
+    /// one.
+    fn tree(&self) -> BoundDmlTree {
+        let spare = self.spare.try_lock().ok().and_then(|mut spare| spare.take());
         #[cfg(test)]
-        let recyclable = recyclable && REBIND_DML_TREES.with(std::cell::Cell::get);
-        let spare = recyclable.then(|| self.spare.try_lock().ok()?.take()).flatten();
+        let spare = spare.filter(|_| REBIND_DML_TREES.with(std::cell::Cell::get));
         #[cfg(test)]
         REBOUND_DML_TREES.with(|count| count.set(count.get() + u64::from(spare.is_some())));
-        match spare {
-            Some((tree, params)) => (tree, Some(params)),
-            None => {
-                let mut tree = self.walked.clone();
-                let params = recyclable.then(|| tidb_planner::plan_cache::PlanCacheParams::collect(&mut tree));
-                (tree, params)
-            }
-        }
+        spare.unwrap_or_else(|| {
+            let mut tree = self.walked.clone();
+            let params = tidb_planner::plan_cache::PlanCacheParams::collect(&mut tree);
+            (tree, params)
+        })
     }
 
-    /// Keeps an execution's tree, and its markers, for the next one.
-    fn put_back(&self, mut tree: Stmt, params: Option<tidb_planner::plan_cache::PlanCacheParams>) {
+    /// Keeps an execution's tree for the next one.
+    fn put_back(&self, tree: BoundDmlTree) {
         if let Ok(mut spare) = self.spare.try_lock() {
-            let params = params.unwrap_or_else(|| tidb_planner::plan_cache::PlanCacheParams::collect(&mut tree));
-            *spare = Some((tree, params));
+            *spare = Some(tree);
         }
     }
 }

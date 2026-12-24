@@ -780,7 +780,7 @@ fn test_dynamic_partition_pruning_retains_global_index_paths() {
     assert_eq!(flags & flags::PARTITION_PROCESSOR, 0);
     assert!(source
         .all_possible_access_paths
-        .contains(&tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone())));
+        .contains(&tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into()));
 
     let mut builder = harness.builder();
     let (plan, flags) = builder
@@ -795,7 +795,7 @@ fn test_dynamic_partition_pruning_retains_global_index_paths() {
     assert_ne!(flags & flags::PARTITION_PROCESSOR, 0);
     assert!(!source
         .all_possible_access_paths
-        .contains(&tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone())));
+        .contains(&tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into()));
 }
 
 #[test]
@@ -837,7 +837,7 @@ fn test_table_index_hints_filter_ordinary_planner_paths() {
     };
     assert_eq!(
         source.all_possible_access_paths,
-        vec![tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone())]
+        vec![tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into()]
     );
     assert!(source.all_possible_access_paths[0].forced);
 
@@ -853,7 +853,7 @@ fn test_table_index_hints_filter_ordinary_planner_paths() {
     };
     assert_eq!(
         source.all_possible_access_paths,
-        vec![tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone())]
+        vec![tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into()]
     );
     assert!(source.all_possible_access_paths[0].forced);
 
@@ -1073,7 +1073,7 @@ fn test_index_hints_respect_tikv_isolation_like_go() {
         source
             .expect("the SELECT contains a DataSource")
             .all_possible_access_paths,
-        vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiFlash, false, None)]
+        vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiFlash, false, None).into()]
     );
 
     let error = build("SELECT a FROM t USE INDEX (idx_b)")
@@ -1095,7 +1095,7 @@ fn test_index_hints_respect_tikv_isolation_like_go() {
         source
             .expect("the SELECT contains a DataSource")
             .all_possible_access_paths,
-        vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiFlash, false, None)]
+        vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiFlash, false, None).into()]
     );
     assert_eq!(
         *warnings
@@ -1689,8 +1689,8 @@ fn a_built_data_source_enumerates_its_access_paths() {
     assert_eq!(
         data_source.all_possible_access_paths,
         vec![
-            AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None),
-            tidb_planner_util::path::AccessPath::index_path(data_source.table_indices()[0].clone()),
+            AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+            tidb_planner_util::path::AccessPath::index_path(data_source.table_indices()[0].clone()).into(),
         ]
     );
     // Nothing is derived at build time; statistics derivation fills the paths.
@@ -1756,30 +1756,30 @@ fn empty_isolation_read_engines_keeps_the_config_default() {
 
     // A real value applies.
     builder.set_isolation_read_engines("tikv");
-    assert_eq!(builder.isolation_read_engines_value, "tikv");
-    assert!(builder.tikv_in_isolation_read);
-    assert!(!builder.tiflash_in_isolation_read);
+    assert_eq!(builder.isolation_read.value, "tikv");
+    assert!(builder.isolation_read.tikv);
+    assert!(!builder.isolation_read.tiflash);
 
     // An empty value is "unset": nothing changes — the previous setting
     // survives and no blank can blank every access path into
     // "No access path ... 'tidb_isolation_read_engines' = ''".
     builder.set_isolation_read_engines("");
     assert_eq!(
-        builder.isolation_read_engines_value, "tikv",
+        builder.isolation_read.value, "tikv",
         "empty must leave the last real setting untouched"
     );
-    assert!(builder.tikv_in_isolation_read);
-    assert!(!builder.tiflash_in_isolation_read);
+    assert!(builder.isolation_read.tikv);
+    assert!(!builder.isolation_read.tiflash);
 
     // From a fresh builder the empty value likewise keeps the config default
     // triple, which is what the driver tests' bare StmtContext relies on.
     let harness = Harness::new();
     let mut fresh = harness.builder();
     fresh.set_isolation_read_engines("");
-    assert_eq!(fresh.isolation_read_engines_value, "tikv,tiflash,tidb");
-    assert!(fresh.tikv_in_isolation_read);
-    assert!(fresh.tiflash_in_isolation_read);
-    assert!(fresh.tidb_in_isolation_read);
+    assert_eq!(fresh.isolation_read.value, "tikv,tiflash,tidb");
+    assert!(fresh.isolation_read.tikv);
+    assert!(fresh.isolation_read.tiflash);
+    assert!(fresh.isolation_read.tidb);
 }
 
 /// Go testkit `zzprobe/e05.TestImportIntoPlanFields`, compiled through

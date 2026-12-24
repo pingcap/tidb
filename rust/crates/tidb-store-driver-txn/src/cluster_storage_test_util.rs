@@ -292,10 +292,10 @@ impl tidb_kv::Client for UnistoreCoprocessor {
         }
         Box::new(UnistoreCopResponse(Some(tidb_kv::QueryResultSubset {
             data: response.data.into(),
-            runtime: Some(tidb_kv::ResponseRuntimeStats {
+            runtime: Some(Box::new(tidb_kv::ResponseRuntimeStats {
                 scan_detail: Some(scan),
                 ..tidb_kv::ResponseRuntimeStats::default()
-            }),
+            })),
         })))
     }
 

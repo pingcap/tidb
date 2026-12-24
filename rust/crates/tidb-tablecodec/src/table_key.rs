@@ -40,6 +40,9 @@ const PREFIX_LEN: usize = 1 + ID_LEN + 2;
 const MIN_COMMON_HANDLE_LEN: usize = 9;
 /// Encoded byte length of a table record key with an integer handle.
 pub const RECORD_ROW_KEY_LEN: usize = PREFIX_LEN + ID_LEN;
+/// What [`append_index_key_prefix`] writes: the table's index prefix and the
+/// index ID.
+pub const INDEX_KEY_PREFIX_LEN: usize = PREFIX_LEN + ID_LEN;
 /// Encoded byte length of `t{table_id}`, used as the table split key.
 pub const TABLE_SPLIT_KEY_LEN: usize = 1 + ID_LEN;
 const HASH_DATA_FLAG: u64 = b'h' as u64;
@@ -392,6 +395,12 @@ pub fn encode_record_key(record_prefix: &[u8], handle: &RecordHandle) -> Vec<u8>
         }
         _ => record_prefix,
     };
+    if let RecordHandle::Int(value) = handle {
+        let mut key = Vec::with_capacity(record_prefix.len() + ID_LEN);
+        key.extend_from_slice(record_prefix);
+        encode_int(&mut key, *value);
+        return key;
+    }
     let encoded = encode_handle(handle);
     let mut key = Vec::with_capacity(record_prefix.len() + encoded.len());
     key.extend_from_slice(record_prefix);
@@ -412,7 +421,8 @@ pub fn encode_index_seek_key(table_id: i64, index_id: i64, encoded_values: &[u8]
     key
 }
 
-pub(crate) fn append_index_key_prefix(key: &mut Vec<u8>, table_id: i64, index_id: i64) {
+/// The prefix [`encode_index_seek_key`] puts before the encoded values.
+pub fn append_index_key_prefix(key: &mut Vec<u8>, table_id: i64, index_id: i64) {
     append_table_index_prefix(key, table_id);
     key.extend_from_slice(&encode_int_to_cmp_uint(index_id).to_be_bytes());
 }

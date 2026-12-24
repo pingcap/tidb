@@ -446,7 +446,7 @@ impl FunctionClass for CastAsVectorFloat32FunctionClass {
 #[cfg(test)]
 pub(crate) fn cast_function_for_test(arg: Expression, tp: FieldType) -> ScalarFunction {
     match build_cast_function(&crate::builtin::UnfoldedBuildContext, arg, tp) {
-        Ok(Expression::ScalarFunction(function)) => function,
+        Ok(Expression::ScalarFunction(function)) => function.into_inner(),
         other => panic!("a cast builds its function: {other:?}"),
     }
 }
@@ -502,7 +502,7 @@ pub fn build_cast_function_with_check(
         }
     };
     let is_json = f.tp.eval_type() == EvalType::Json;
-    let mut res = Expression::ScalarFunction(ScalarFunction::from_cast_func(f, in_union));
+    let mut res = Expression::ScalarFunction(ScalarFunction::from_cast_func(f, in_union).into());
     // We do not fold CAST if the eval type of this scalar function is
     // ETJson since we may reset the flag of the field type of CastAsJson
     // later which would affect the evaluation of it.
@@ -567,5 +567,5 @@ pub fn try_push_cast_into_control_function_for_hybrid_type(
         return expr;
     };
     let ret_type = f.get_ret_tp();
-    Expression::ScalarFunction(crate::new_function::scalar_function_of(name, ret_type, f))
+    Expression::ScalarFunction(crate::new_function::scalar_function_of(name, ret_type, f).into())
 }

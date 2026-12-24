@@ -401,7 +401,7 @@ mod tests {
         AggFuncDesc {
             base: BaseFuncDesc {
                 name: AGG_FUNC_MAX.into(),
-                args: vec![Expression::Column(column)],
+                args: vec![Expression::Column(column)].into(),
                 ret_type: FieldType::new(FieldTypeCode::Long),
             },
             mode: AggFunctionMode::Complete,
@@ -466,7 +466,7 @@ mod tests {
             ..DataSource::default()
         };
         let index = AccessPath::index_path(source.table_indices()[0].clone());
-        source.all_possible_access_paths = vec![index.clone()];
+        source.all_possible_access_paths = vec![index.clone().into()];
         let condition =
             tidb_expr::new_function_base(
                 &tidb_exprctx::NoColumns,
@@ -510,7 +510,7 @@ mod tests {
         assert!(!tracker.use_cache());
         assert_eq!(tracker.plan_cache_unqualified(), "in-list is too long");
         assert_eq!(warnings.warning_count(), 2);
-        source.all_possible_access_paths = vec![table.clone(), index.clone()];
+        source.all_possible_access_paths = vec![table.clone().into(), index.clone().into()];
         assert!(
             !check_column_can_use_index(
                 &test_context(&allocator),
@@ -520,7 +520,7 @@ mod tests {
             ),
             "Go returns false immediately for residual predicates on the matching integer handle"
         );
-        source.all_possible_access_paths = vec![index, table];
+        source.all_possible_access_paths = vec![index.into(), table.into()];
         assert!(check_column_can_use_index(
             &test_context(&allocator),
             &LogicalPlan::DataSource(Box::new(source)),

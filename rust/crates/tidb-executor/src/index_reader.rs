@@ -193,7 +193,7 @@ impl IndexReaderExecutor {
         let table = is
             .physical_kv_table_by_id(scan.physical_table_id)
             .ok_or_else(|| ExecError::Internal("the index reader's table is absent from the catalog".into()))?;
-        let table_info = table.read_meta().clone();
+        let table_info = table.read_meta();
         let global = table_info
             .indices
             .iter_deref()

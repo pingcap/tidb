@@ -366,8 +366,8 @@ fn join_info(
     left_keys: &[tidb_expr::column::Column],
     right_keys: &[tidb_expr::column::Column],
     is_null_eq: &[bool],
-    equal_conditions: &[tidb_expr::scalar_function::ScalarFunction],
-    na_equal_conditions: &[tidb_expr::scalar_function::ScalarFunction],
+    equal_conditions: &[tidb_expr::expression::SharedScalarFunction],
+    na_equal_conditions: &[tidb_expr::expression::SharedScalarFunction],
     left_conditions: &[tidb_expr::expression::Expression],
     right_conditions: &[tidb_expr::expression::Expression],
     other_conditions: &[tidb_expr::expression::Expression],
@@ -680,7 +680,15 @@ fn scan_ranges_text(ranges: &tidb_ranger::types::Ranges, redact: &str) -> String
 /// `keep order:<bool>` followed by `, desc` only when the scan walks
 /// backwards (`physical_table_scan.go:512`, `physical_index_scan.go:296`).
 fn scan_keep_order_text(keep_order: bool, desc: bool, skip_scan: bool, skip_scan_prefix_column_count: usize) -> String {
-    let mut text = format!("keep order:{keep_order}");
+    let mut text = String::new();
+    push_scan_keep_order(&mut text, keep_order, desc, skip_scan, skip_scan_prefix_column_count);
+    text
+}
+
+/// Appends [`scan_keep_order_text`].
+fn push_scan_keep_order(text: &mut String, keep_order: bool, desc: bool, skip_scan: bool, skip_scan_prefix_column_count: usize) {
+    text.push_str("keep order:");
+    text.push_str(if keep_order { "true" } else { "false" });
     if desc {
         text.push_str(", desc");
     }
@@ -688,7 +696,6 @@ fn scan_keep_order_text(keep_order: bool, desc: bool, skip_scan: bool, skip_scan
     if skip_scan {
         text.push_str(&format!(", skip scan:true, prefix column count:{skip_scan_prefix_column_count}"));
     }
-    text
 }
 
 fn table_name(catalog: &SessionExtendedInfoSchema, table_id: i64, alias: Option<&str>) -> String {
@@ -974,13 +981,13 @@ fn physical_access(
             if scan.store_type == tidb_kv::store_type::StoreType::TiDb =>
         {
             Some(AccessObject::Scan(ScanAccessObject {
-                database: scan.db_name.clone(),
+                database: scan.db_name.to_string(),
                 table: scan
                     .table_as_name
                     .as_deref()
                     .filter(|alias| !alias.is_empty())
                     .unwrap_or(&scan.table_name)
-                    .to_owned(),
+                    .to_string(),
                 ..ScanAccessObject::default()
             }))
         }
@@ -997,7 +1004,7 @@ fn physical_access(
         // is empty (gorun-master).
         PhysicalPlan::TableSample(_) => None,
         PhysicalPlan::MemTable(scan) => Some(AccessObject::Scan(ScanAccessObject {
-            database: scan.db_name.clone(),
+            database: scan.db_name.to_string(),
             table: scan.table.read().name.original().to_owned(),
             ..ScanAccessObject::default()
         })),
@@ -3242,16 +3249,17 @@ fn physical_normalized_info(
     // correlated one, and `range:[?,?]` for any static range list.
     let scan_ranges = |decided_by_join: bool, has_ranges: bool| {
         if decided_by_join {
-            String::new()
+            std::borrow::Cow::Borrowed("")
         } else if let Some(conditions) = correlated_access_conditions(plan) {
             format!(
                 "range: decided by {}, ",
                 tidb_expr::expr_util::sorted_explain_normalized_expression_list(conditions)
             )
+            .into()
         } else if has_ranges {
-            "range:[?,?], ".to_owned()
+            "range:[?,?], ".into()
         } else {
-            String::new()
+            "".into()
         }
     };
     match plan {
@@ -3303,19 +3311,21 @@ fn physical_normalized_info(
             let columnar_indexes = explain_columnar_indexes(eval_ctx, scan, true)
                 .map(|indexes| format!(", {indexes}"))
                 .unwrap_or_default();
-            format!(
-                "{}, {ranges}{pushed_down_filter}{}{columnar_indexes}",
-                access(plan),
-                scan_keep_order_text(scan.keep_order, scan.desc, scan.skip_scan, scan.skip_scan_prefix_column_count)
-            )
+            let mut text = access(plan);
+            text.push_str(", ");
+            text.push_str(&ranges);
+            text.push_str(&pushed_down_filter);
+            push_scan_keep_order(&mut text, scan.keep_order, scan.desc, scan.skip_scan, scan.skip_scan_prefix_column_count);
+            text.push_str(&columnar_indexes);
+            text
         }
         PhysicalPlan::IndexScan(scan) => {
             let ranges = scan_ranges(!scan.range_info.is_empty(), !scan.ranges.is_empty());
-            format!(
-                "{}, {ranges}{}",
-                access(plan),
-                scan_keep_order_text(scan.keep_order, scan.desc, scan.skip_scan, scan.skip_scan_prefix_column_count)
-            )
+            let mut text = access(plan);
+            text.push_str(", ");
+            text.push_str(&ranges);
+            push_scan_keep_order(&mut text, scan.keep_order, scan.desc, scan.skip_scan, scan.skip_scan_prefix_column_count);
+            text
         }
         PhysicalPlan::PointGet(point) => {
             let common_handle = catalog
@@ -3465,7 +3475,7 @@ pub fn normalize_flat_plan(
     let mut walk = Walk {
         statement_context,
         catalog,
-        output: String::new(),
+        output: String::with_capacity(256),
     };
     walk.node(select_plan, true, 2, 0, false);
     if walk.output.is_empty() {
@@ -3853,7 +3863,7 @@ mod tests {
                 )
                 .unwrap()
                 .into_scalar_function()
-                .unwrap(),
+                .unwrap().into(),
             )
         };
         let mut merge = tidb_planner_core_operator_physicalop::PhysicalMergeJoin::default();
@@ -3976,7 +3986,7 @@ mod tests {
         parameter.param_marker = Some(tidb_expr::constant::ParamMarker { order: 0 });
         let plan =
             PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
-                conditions: vec![tidb_expr::expression::Expression::Constant(parameter)],
+                conditions: vec![tidb_expr::expression::Expression::Constant(parameter)].into(),
                 ..Default::default()
             }));
         assert!(

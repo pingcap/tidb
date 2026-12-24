@@ -427,7 +427,7 @@ fn build_group_concat(ctx: &dyn Columns, agg_func_desc: &AggFuncDesc, ordinal: u
     let sep = c.value.sql_bytes().expect("Error happened when buildGroupConcat");
     let base = BaseGroupConcat4String {
         base: BaseAggFunc {
-            args: args[..args.len() - 1].to_vec(),
+            args: args[..args.len() - 1].to_vec().into(),
             ordinal,
             ret_tp: agg_func_desc.base.ret_type.clone(),
         },
@@ -533,7 +533,7 @@ pub fn build_window_functions(ctx: &dyn Columns, window_func_desc: &AggFuncDesc,
     use crate::func_rank::{build_row_comparer, Rank};
     let base = || base_agg_func(window_func_desc, ordinal);
     // Go's `baseAggFunc{ordinal: ordinal}` of the ranking functions.
-    let ordinal_only = || BaseAggFunc { args: Vec::new(), ordinal, ret_tp: window_func_desc.base.ret_type.clone() };
+    let ordinal_only = || BaseAggFunc { args: Vec::new().into(), ordinal, ret_tp: window_func_desc.base.ret_type.clone() };
     match window_func_desc.base.name.as_str() {
         "rank" => Some(Box::new(Rank { base: ordinal_only(), is_dense: false, row_comparer: build_row_comparer(order_by_cols) })),
         "dense_rank" => Some(Box::new(Rank { base: ordinal_only(), is_dense: true, row_comparer: build_row_comparer(order_by_cols) })),

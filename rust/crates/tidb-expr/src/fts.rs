@@ -842,7 +842,7 @@ mod tests {
         function
             .set_fts_mysql_match_against_modifier(modifier)
             .expect("the node is the MATCH ... AGAINST signature");
-        function
+        function.into_inner()
     }
 
     fn func_name_of(expr: &Expression) -> String {
@@ -984,7 +984,7 @@ mod tests {
         ] {
             let function = fts_match_against("mysql", 1, modifier);
             let signature = function.pb_code();
-            let expr = Expression::ScalarFunction(function.clone());
+            let expr = Expression::ScalarFunction(function.clone().into());
             assert_eq!(
                 scalar_function_can_be_pushed(
                     &expr,

@@ -304,7 +304,7 @@ impl TableCommon {
     /// dependency's new value; a delete-only changing column's old slot is
     /// the cast of the dependency's old value, which its index entries were
     /// filed under.
-    #[inline(never)]
+    #[inline(never)] // seldom run: kept out of its hot caller
     pub(crate) fn update_write_rows(
         &self,
         store: &dyn TableStorage,

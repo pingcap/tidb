@@ -312,7 +312,7 @@ fn can_exprs_in_join_pushdown(op: &LogicalJoin, ctx: &DispatchContext<'_>) -> bo
         .iter()
         .chain(&op.na_eq_conditions)
         .cloned()
-        .map(Expression::ScalarFunction)
+        .map(Expression::from)
         .collect();
     let report = tidb_planner_core_operator_physicalop::enforce::push_down_reporter(ctx.mpp_warning_sink);
     let pushable = |conditions: &[Expression]| {

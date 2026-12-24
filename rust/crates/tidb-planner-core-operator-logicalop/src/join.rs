@@ -48,9 +48,8 @@ use tidb_expr::expr_util::predicates::is_mutable_effects_expr;
 use tidb_expr::expr_util::push_not::push_down_not;
 use tidb_expr::expr_util::substitute::{build_not_null_expr, SubstituteOptions};
 use tidb_expr::expression::{is_null_rejected, CorrelatedColumn, Expression};
-use tidb_expr::scalar_function::ScalarFunction;
 use tidb_expr::schema::Schema;
-use tidb_expr::simple_expr::{extract_columns, extract_cor_columns};
+use tidb_expr::simple_expr::{column_refs, extract_columns, extract_cor_columns};
 
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_cascades_base::{new_hash_equaler, Hasher};
@@ -88,10 +87,10 @@ pub struct LogicalJoin {
     /// Go `EqualConditions`: `col = col` across the two children, which is
     /// what a hash or merge join keys on. Kept as [`ScalarFunction`] exactly
     /// as Go does, so a join key never has to be re-proved.
-    pub equal_conditions: Vec<ScalarFunction>,
+    pub equal_conditions: Vec<tidb_expr::expression::SharedScalarFunction>,
     /// Go `NAEQConditions`: null-aware equal conditions, for null-aware semi
     /// joins.
-    pub na_eq_conditions: Vec<ScalarFunction>,
+    pub na_eq_conditions: Vec<tidb_expr::expression::SharedScalarFunction>,
     /// Go `LeftConditions`: conditions over the left child alone.
     pub left_conditions: Vec<Expression>,
     /// Go `RightConditions`.
@@ -174,7 +173,7 @@ pub struct JoinPredicatePushDown {
 }
 
 /// Go `expression.ScalarFuncs2Exprs(funcs)`.
-fn scalar_funcs_to_exprs(funcs: &[ScalarFunction]) -> Vec<Expression> {
+fn scalar_funcs_to_exprs(funcs: &[tidb_expr::expression::SharedScalarFunction]) -> Vec<Expression> {
     funcs
         .iter()
         .cloned()
@@ -203,7 +202,7 @@ fn remove_dup_exprs(exprs: Vec<Expression>) -> Vec<Expression> {
 #[derive(Clone, Debug, Default)]
 pub struct OnConditionSplit {
     /// Go `eqCond`.
-    pub equal: Vec<ScalarFunction>,
+    pub equal: Vec<tidb_expr::expression::SharedScalarFunction>,
     /// Go `leftCond`.
     pub left: Vec<Expression>,
     /// Go `rightCond`.
@@ -291,7 +290,7 @@ impl LogicalJoin {
         let mut cor_cols = Vec::new();
         for function in &self.equal_conditions {
             cor_cols.extend(extract_cor_columns(&Expression::ScalarFunction(
-                function.clone(),
+                function.clone().into(),
             )));
         }
         for bucket in [
@@ -1037,7 +1036,7 @@ impl LogicalJoin {
             return false;
         }
         let same_leaf = || {
-            let columns = extract_columns(condition);
+            let columns = column_refs(condition);
             columns.len() == 1
                 || all_join_leaf
                     .iter()
@@ -1065,7 +1064,7 @@ impl LogicalJoin {
         let mut used = parent_used_cols.to_vec();
         for function in self.equal_conditions.iter().chain(&self.na_eq_conditions) {
             used.extend(extract_columns(&Expression::ScalarFunction(
-                function.clone(),
+                function.clone().into(),
             )));
         }
         for bucket in [
@@ -1318,8 +1317,7 @@ impl LogicalJoin {
         for bucket in [&self.equal_conditions, &self.na_eq_conditions] {
             hasher.hash_int(bucket.len() as i64);
             for function in bucket {
-                let mut expr = Expression::ScalarFunction(function.clone());
-                hasher.hash_bytes(expr.hash_code());
+                hasher.hash_bytes(function.hash_code());
             }
         }
         for bucket in [
@@ -1436,7 +1434,7 @@ fn prepend<T>(existing: &mut Vec<T>, mut incoming: Vec<T>) {
     *existing = incoming;
 }
 
-fn scalar_lists_equal(left: &[ScalarFunction], right: &[ScalarFunction]) -> bool {
+fn scalar_lists_equal(left: &[tidb_expr::expression::SharedScalarFunction], right: &[tidb_expr::expression::SharedScalarFunction]) -> bool {
     left.len() == right.len()
         && left.iter().zip(right).all(|(a, b)| {
             schema_producer::expressions_equal(

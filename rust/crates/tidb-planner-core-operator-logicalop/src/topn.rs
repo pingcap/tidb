@@ -108,10 +108,9 @@ impl LogicalTopN {
     /// slots after child pruning", so the schema is dropped and re-derived
     /// before the inline projection, which is fed the SNAPSHOT of the parent's
     /// set rather than the set the `ByItems` widened.
-    pub fn prune_columns_local(&mut self, parent_used_cols: &[Column]) -> Vec<Column> {
-        let (kept, from_items) = prune_by_items(&self.by_items);
+    pub fn prune_columns_local(&mut self, mut used: Vec<Column>) -> Vec<Column> {
+        let (kept, from_items) = prune_by_items(std::mem::take(&mut self.by_items));
         self.by_items = kept;
-        let mut used = parent_used_cols.to_vec();
         used.extend(from_items);
         used
     }

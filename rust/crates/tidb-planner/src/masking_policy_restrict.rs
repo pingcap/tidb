@@ -16,7 +16,7 @@
 //! `RESTRICT ON` operations (INSERT ... SELECT, UPDATE and DELETE sources)
 //! refuse a write that copies a column the session reads masked.
 
-use std::collections::HashSet;
+use hashbrown::HashSet;
 
 use tidb_ast::MaskingPolicyRestrictOps;
 use tidb_expr::column::Column;
@@ -241,7 +241,7 @@ pub(crate) fn record_masking_policy_reads(
 ///
 /// A binding the plan depends on changed (Go `ErrSchemaChanged`), or the
 /// session may not run a restricted operation over the column.
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 pub fn check_cached_masking_policy_access(
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
     ctx: &tidb_sessionctx::StmtContext,

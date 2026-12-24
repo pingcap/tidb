@@ -984,9 +984,6 @@ fn parse_partition_less_than_value(
         parser.bump();
         return Ok(PartitionValue::MaxValue);
     }
-    if parser.is_kw(kw::DEFAULT) {
-        return Err(parser.err_here("DEFAULT is not valid in VALUES LESS THAN"));
-    }
     let expr = parser.parse_expr(prec::NONE)?;
     if validate_partition_expr && !is_valid_partition_expr(&expr) {
         Err(parser.err_here("invalid expression in VALUES LESS THAN"))

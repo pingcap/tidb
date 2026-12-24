@@ -246,7 +246,7 @@ fn resolve_tables<S: StoreClient>(
 ) -> Result<ResolvedClusterLoadStats, ClusterLoadStatsCommitError> {
     let mut transaction = opener.begin_read_only().map_err(other)?;
     let tables = {
-        let mut snapshot = TransactionMetaSnapshot::new(&mut transaction, timeout);
+        let mut snapshot = TransactionMetaSnapshot::new(&mut *transaction, timeout);
         let catalog = load_info_schema(&mut snapshot).map_err(other)?;
         resolve_cluster_load_stats(&catalog, json).map_err(other)?
     };

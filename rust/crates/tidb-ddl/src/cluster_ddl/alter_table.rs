@@ -1710,7 +1710,7 @@ fn revertible_point_with_table(
     }
     active.job.mark_non_revertible();
     if with_check {
-        check_table_info_valid(info)?;
+        check_table_info_or_cancel(active, info)?;
     }
     let schema_id = active.job.schema_id;
     let write = update_version_and_table_info(txn, active, schema_id, info, false, start_ts)?;
@@ -2583,7 +2583,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
             }
             if info.table_cache_status_type == from {
                 info.table_cache_status_type = tidb_model::TableCacheStatusType::SWITCHING;
-                check_table_info_valid(&info)?;
+                check_table_info_or_cancel(active, &info)?;
                 let write =
                     update_version_and_table_info(txn, active, schema_id, &info, true, start_ts)?;
                 return Ok(action_step(write));
@@ -2608,7 +2608,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
         action => unreachable!("{action} is not a one-step ALTER TABLE job"),
     }
     if with_check {
-        check_table_info_valid(&info)?;
+        check_table_info_or_cancel(active, &info)?;
     }
     let mut write = update_version_and_table_info(txn, active, schema_id, &info, true, start_ts)?;
     write.mutations.extend(counter_writes);

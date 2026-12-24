@@ -400,8 +400,9 @@ pub struct ScalarFunction {
     /// Go `Function`: the builtin signature a function class's `getFunction`
     /// or `getSignatureByPB` returned. Every node has one.
     pb_builtin: PbBuiltin,
-    /// Lazily-filled `HashCode` cache (Go `hashcode`).
-    hashcode: Vec<u8>,
+    /// Lazily-filled `HashCode` cache (Go `hashcode`), which every holder of
+    /// the function reads and fills.
+    hashcode: std::sync::OnceLock<Vec<u8>>,
     /// The fields of the Go signature struct `getFunction` built.
     sig: crate::builtin::SigFields,
     /// Go embedded collation state (via the `Function`'s `collationInfo`).
@@ -636,7 +637,7 @@ fn math_overflow_error(
 impl ScalarFunction {
     /// Go `cap(sf.hashcode)`, for `MemoryUsage`.
     pub(crate) fn hashcode_capacity(&self) -> usize {
-        self.hashcode.capacity()
+        self.hashcode.get().map_or(0, Vec::capacity)
     }
 
     /// Go `builtinInternalFromBinarySig.cannotConvertStringAsWarning`.
@@ -718,7 +719,7 @@ impl ScalarFunction {
             ret_type: Some(tidb_datatype::SharedFieldType::new(ret_type)),
             args,
             pb_builtin,
-            hashcode: Vec::new(),
+            hashcode: std::sync::OnceLock::new(),
             sig,
             collation,
             extra,
@@ -816,7 +817,7 @@ impl ScalarFunction {
     /// argument-derived cache must be discarded before the rebound tree is
     /// used by ranger or executor code.
     pub fn invalidate_cached_arguments(&mut self) {
-        self.hashcode.clear();
+        self.hashcode = std::sync::OnceLock::new();
         if let Some(extra) = self.extra.get_mut() {
             extra.invalidate_cached_arguments();
         }
@@ -893,57 +894,19 @@ impl ScalarFunction {
     /// `[scalarFunctionFlag, EncodeCompactBytes(FuncName.L), arg.HashCode()...]`,
     /// plus, for `cast`, a trailing byte for the target `EvalType`, or, for
     /// `grouping`, the mode, mark count, each mark's size, and sorted keys.
-    pub fn hash_code(&mut self) -> &[u8] {
-        if !self.hashcode.is_empty() {
-            return &self.hashcode;
-        }
-        self.hashcode.push(SCALAR_FUNCTION_FLAG);
-        encode_compact_bytes(&mut self.hashcode, self.func_name.lowercase().as_bytes());
-        for arg in &mut self.args {
-            self.hashcode.extend_from_slice(arg.hash_code());
-        }
-        let name = self.func_name.lowercase();
-        if name == "values" {
-            let offset = self
-                .values_offset()
-                .map_or(-1, |offset| i64::try_from(offset).unwrap_or(i64::MAX));
-            encode_int(&mut self.hashcode, offset);
-        }
-        // Cast is special: its result type is effectively an argument.
-        if name == "cast" {
-            if let Some(rt) = &self.ret_type {
-                self.hashcode.push(rt.eval_type() as u8);
-            }
-        }
-        if name == "grouping" {
-            let metadata = self
-                .extra.get().and_then(|e| e.grouping_metadata.as_ref())
-                .expect("grouping metadata is not initialized");
-            encode_int(&mut self.hashcode, metadata.mode() as u8 as i64);
-            encode_int(
-                &mut self.hashcode,
-                i64::try_from(metadata.grouping_marks().len()).expect("grouping mark count fits"),
-            );
-            for mark in metadata.grouping_marks() {
-                encode_int(
-                    &mut self.hashcode,
-                    i64::try_from(mark.len()).expect("grouping mark size fits"),
-                );
-                for key in mark {
-                    // Go casts the uint64 key to int64 before EncodeInt;
-                    // preserve the same two's-complement bit pattern.
-                    encode_int(&mut self.hashcode, *key as i64);
-                }
-            }
-        }
-        &self.hashcode
+    pub fn hash_code(&self) -> &[u8] {
+        self.hashcode.get_or_init(|| {
+            let mut code = Vec::new();
+            self.write_hash_code(&mut code);
+            code
+        })
     }
 
     /// Writes the exact same bytes as [`Self::hash_code`] into `out` without
     /// requiring `&mut self` or cloning the expression tree.
     pub fn write_hash_code(&self, out: &mut Vec<u8>) {
-        if !self.hashcode.is_empty() {
-            out.extend_from_slice(&self.hashcode);
+        if let Some(code) = self.hashcode.get() {
+            out.extend_from_slice(code);
             return;
         }
         out.push(SCALAR_FUNCTION_FLAG);
@@ -1150,7 +1113,7 @@ impl ScalarFunction {
     /// after the function is mutated in-place (e.g. rewriting args) to avoid keeping stale hash
     /// keys.
     pub fn clean_hash_code(&mut self) {
-        self.hashcode.clear();
+        self.hashcode = std::sync::OnceLock::new();
     }
 
     /// Go `ConstLevel`.
@@ -3479,7 +3442,7 @@ mod tests {
     fn hash_code_is_flag_name_and_arg_codes() {
         let mut c1 = Column::new(1, ft());
         let mut c2 = Column::new(2, ft());
-        let mut sf = plus(vec![
+        let sf = plus(vec![
             Expression::Column(Column::new(1, ft())),
             Expression::Column(Column::new(2, ft())),
         ]);
@@ -3495,7 +3458,7 @@ mod tests {
 
     #[test]
     fn cast_hash_code_includes_eval_type_byte() {
-        let mut sf = crate::builtin_cast::cast_function_for_test(Expression::Column(Column::new(1, ft())), FieldType::new(FieldTypeCode::Long));
+        let sf = crate::builtin_cast::cast_function_for_test(Expression::Column(Column::new(1, ft())), FieldType::new(FieldTypeCode::Long));
         let hc = sf.hash_code().to_vec();
         // Ends with the target EvalType byte (Long -> Int == 0).
         assert_eq!(*hc.last().unwrap(), tidb_datatype::EvalType::Int as u8);
@@ -3681,8 +3644,8 @@ use tidb_charset::Collation;
     #[test]
     fn different_functions_hash_differently() {
         let column = || Expression::Column(Column::new(1, ft()));
-        let mut a = plus(vec![column(), column()]);
-        let mut b = crate::new_function::new_function_base(
+        let a = plus(vec![column(), column()]);
+        let b = crate::new_function::new_function_base(
             &crate::NoColumns,
             "minus",
             ft(),
@@ -3809,7 +3772,7 @@ use tidb_charset::Collation;
             &crate::NoColumns,
             "ge",
             ft(),
-            vec![probe_col(), Expression::ScalarFunction(inner)],
+            vec![probe_col(), Expression::ScalarFunction(inner.into())],
         ).unwrap().into_scalar_function().unwrap();
 
         let mut above = Chunk::new_chunk_with_capacity(&[ft(), ft()], 1);

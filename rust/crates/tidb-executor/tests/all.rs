@@ -38,6 +38,7 @@ mod explain_exec_source;
 mod analyze_commit_size_source;
 
 mod analyze_panic_error_source;
+mod apply_hash_agg_source;
 mod brie_source;
 mod cluster_config_source;
 mod cluster_peer_source;

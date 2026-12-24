@@ -27,7 +27,7 @@ pub(super) struct Frames {
 }
 
 impl Frames {
-    #[inline(never)]
+    #[inline(never)] // its stack frame is what is measured
     pub(super) fn capture() -> Option<Self> {
         // Include an extra slot for this wrapper's own frame.
         let mut raw = [ptr::null_mut::<c_void>(); DEPTH + 1];
@@ -83,7 +83,7 @@ impl Frames {
 mod tests {
     use super::*;
 
-    #[inline(never)]
+    #[inline(never)] // its stack frame is what is measured
     fn nested_capture(depth: usize) -> Frames {
         if depth == 0 {
             return Frames::capture().unwrap();

@@ -73,7 +73,7 @@ struct Shared {
     /// Go `getPhysicalPlanIDs(e.tblPlans)`.
     table_plan_ids: Arc<[isize]>,
     /// Go `e.table`'s metadata.
-    table_info: tidb_model::TableInfo,
+    table_info: tidb_model::GoShared<tidb_model::TableInfo>,
     /// Go `primaryKeyIndex`, as the key codec reads it.
     primary_key_index: Option<tidb_tablecodec::IndexInfo>,
     /// The table as the key codec reads it.
@@ -109,7 +109,7 @@ struct Shared {
     /// Go `e.stats` (`initRuntimeStats`), when the statement collects them.
     stats: Option<crate::index_lookup_stats::IndexLookUpStatsHandle>,
     /// Go `index`.
-    index: tidb_model::IndexInfo,
+    index: tidb_model::GoShared<tidb_model::IndexInfo>,
     /// Go `checkIndexValue`: an `ADMIN CHECK` lookup compares each index row
     /// with its table row instead of returning rows.
     check_index_value: Option<CheckIndexValue>,
@@ -194,7 +194,7 @@ struct LookupTaskSender {
     results: Sender<TaskDone>,
     workers: Arc<LookupWorkerPool>,
     shared: Arc<Shared>,
-    table_request: Arc<tidb_proto::tipb::DagRequest>,
+    table_request: Arc<crate::cop_reader::PreparedTableReadDag>,
 }
 
 impl LookupTaskSender {
@@ -374,9 +374,8 @@ impl IndexLookUpExecutor {
         let internal = |message: &'static str| ExecError::Internal(message.into());
         // Go `v.IndexPlans`, `v.IndexPlansUnNatureOrders` and `v.TablePlans`.
         let (index_plans, index_plans_un_nature_orders) = v.index_plans();
-        let index_plans: Vec<PhysicalPlan> = index_plans.into_iter().cloned().collect();
         let table_plans = v.table_plans();
-        let Some(PhysicalPlan::IndexScan(scan)) = index_plans.first() else {
+        let Some(PhysicalPlan::IndexScan(scan)) = index_plans.first().copied() else {
             return Err(internal("the lookup's index plans start with no index scan"));
         };
         let Some(PhysicalPlan::TableScan(ts)) = table_plans.first().copied() else {
@@ -387,12 +386,8 @@ impl IndexLookUpExecutor {
         let table = is
             .physical_kv_table_by_id(scan.physical_table_id)
             .ok_or_else(|| internal("the index lookup's table is absent from the catalog"))?;
-        let mut table_info = table.read_meta().clone();
-        let stored_index = table_info
-            .indices
-            .iter_deref()
-            .find(|index| index.read().id == scan.index_id)
-            .map(|index| index.read().clone());
+        let mut table_meta = table.meta();
+        let stored_index = table_meta.read().indices.iter_deref().find(|index| index.read().id == scan.index_id);
         let (table, index) = match stored_index {
             Some(index) => (table, index),
             // Go builds over the plan's own `ts.Table` and `is.Index`: under
@@ -403,11 +398,12 @@ impl IndexLookUpExecutor {
                     .hypo_indexes()
                     .ok_or_else(|| internal("the index lookup's index is absent from its table"))?;
                 let database = is.physical_kv_table_database_by_id(scan.physical_table_id).unwrap_or_default();
-                let (hypo_info, indexes) = hypo.table_info_for(&database, &table_info);
+                let (hypo_info, indexes) = hypo.table_info_for(&database, &table_meta.read());
                 let index = indexes
                     .into_iter()
                     .find(|index| index.id == scan.index_id)
                     .ok_or_else(|| internal("the index lookup's index is absent from its table"))?;
+                let index = tidb_model::GoShared::new(index);
                 let table = match hypo_info {
                     Some(info) => {
                         let common = tidb_table::table_from_meta::table_from_meta(
@@ -415,7 +411,7 @@ impl IndexLookUpExecutor {
                             &tidb_table::table_from_meta::AutoIdSource::Unavailable,
                         )
                         .map_err(|error| ExecError::Internal(error.into()))?;
-                        table_info = info;
+                        table_meta = tidb_model::GoShared::new(info);
                         std::sync::Arc::new(common)
                     }
                     None => table,
@@ -423,6 +419,8 @@ impl IndexLookUpExecutor {
                 (table, index)
             }
         };
+        let table_info = table_meta.read();
+        let index_info = index.read();
         // Go: a temporary table's lookup is a dummy; its rows are the union
         // scan's.
         let dummy = table_info.temp_table_type != tidb_model::TempTableType::NONE;
@@ -459,7 +457,7 @@ impl IndexLookUpExecutor {
             && table_info.get_partition_info().is_some()
         {
             let pids = crate::index_reader::get_partition_ids_after_pruning(is, &table_info, v.plan_part_info.as_deref(), ctx)?;
-            if index.global {
+            if index_info.global {
                 partition_id_map = pids.into_iter().collect();
             } else if pids.is_empty() {
                 return Ok(None);
@@ -474,7 +472,7 @@ impl IndexLookUpExecutor {
         // Go `buildIndexScanOutputOffsets`: the order-by columns, the handle,
         // and the physical table id when the scan needs it.
         let need_extra_output_col = table_info.get_partition_info().is_some()
-            && (index.global || (!scan.by_items.is_empty() && !ctx.static_partition_prune()));
+            && (index_info.global || (!scan.by_items.is_empty() && !ctx.static_partition_prune()));
         let handle_len = if v.common_handle_cols.is_empty() { 1 } else { v.common_handle_cols.len() };
         let mut index_output_offsets = Vec::new();
         let mut index_types: Vec<FieldType> = Vec::new();
@@ -499,7 +497,7 @@ impl IndexLookUpExecutor {
         }
         // Go `len(columns)+i`: the handle columns after the index columns,
         // where `InitSchema` appends them, then the physical table id.
-        let index_columns = index.columns.len();
+        let index_columns = index_info.columns.len();
         index_output_offsets.extend((0..handle_len).map(|i| (index_columns + i) as u32));
         if need_extra_output_col {
             index_output_offsets.push((index_columns + handle_len) as u32);
@@ -513,8 +511,8 @@ impl IndexLookUpExecutor {
         }
         // Go `needPartitionHandle`.
         let keep_order = scan.keep_order;
-        let partition_handle_from_index = index.global || (partition_table_mode && keep_order);
-        let partition_handle_from_table = (index.global || partition_table_mode) && keep_order;
+        let partition_handle_from_index = index_info.global || (partition_table_mode && keep_order);
+        let partition_handle_from_table = (index_info.global || partition_table_mode) && keep_order;
         if partition_handle_from_index {
             index_types.push(FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
         }
@@ -533,7 +531,7 @@ impl IndexLookUpExecutor {
             index: index.clone(),
             check_index_value: None,
             codec_table_info,
-            table_info,
+            table_info: table_meta.clone(),
             primary_key_index,
             handle_cols,
             handle_idx,
@@ -579,9 +577,9 @@ impl IndexLookUpExecutor {
             shared: Arc::new(shared),
             index_plans_un_nature_orders,
             index_look_up_push_down: v.index_look_up_push_down,
-            index_plans: index_plans.clone(),
+            index_plans: index_plans.into_iter().cloned().collect(),
             index_plan_ids,
-            index_id: index.id,
+            index_id: index_info.id,
             table_ids,
             partition_table_mode,
             partition_id_map,
@@ -613,8 +611,8 @@ impl IndexLookUpExecutor {
     }
 
     /// Go `e.index`.
-    pub(crate) fn index(&self) -> &tidb_model::IndexInfo {
-        &self.shared.index
+    pub(crate) fn index(&self) -> tidb_hack::go_plain::GoRef<'_, tidb_model::IndexInfo> {
+        self.shared.index.read()
     }
 
     /// Go `buildIndexLookUpChecker`: the lookup an `ADMIN CHECK` runs --
@@ -635,12 +633,12 @@ impl IndexLookUpExecutor {
         let shared = Arc::get_mut(&mut self.shared).expect("the checker is built before the lookup runs");
         let is_common_handle = !(shared.handle_cols.len() == 1
             && shared.handle_cols[0].id == tidb_model::column::EXTRA_HANDLE_ID)
-            && shared.table_info.is_common_handle;
-        let mut full_col_len = shared.index.columns.len() + v.common_handle_cols.len();
+            && shared.table_info.read().is_common_handle;
+        let mut full_col_len = shared.index.read().columns.len() + v.common_handle_cols.len();
         if !is_common_handle {
             full_col_len += 1;
         }
-        if shared.index.global {
+        if shared.index.read().global {
             full_col_len += 1;
         }
         self.index_output_offsets = (0..full_col_len).map(|i| i as u32).collect();
@@ -652,20 +650,21 @@ impl IndexLookUpExecutor {
         if !is_common_handle {
             tps.push(FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
         }
-        if shared.index.global {
+        if shared.index.read().global {
             tps.push(FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
         }
         // Go `getRetTpsForIndexReader` answers `idxColTps`.
         self.index_types.clone_from(&tps);
         // Go `needPartitionHandle(getHandleFromTable)`: "execute `admin check
         // [table|index]` with global index".
-        shared.partition_handle_from_table |= shared.index.global;
+        shared.partition_handle_from_table |= shared.index.read().global;
         // Go `table.FindColumns(e.table.Cols(), colNames, true)`.
         let mut idx_tbl_cols = Vec::with_capacity(is.idx_cols.len());
         for col in is.columns.iter().take(is.idx_cols.len()) {
             let name = col.read().name.lowercase().to_owned();
             let found = shared
                 .table_info
+                .read()
                 .columns
                 .iter_deref()
                 .find(|table_col| table_col.read().name.lowercase() == name);
@@ -901,7 +900,8 @@ impl IndexLookUpExecutor {
             results: result_tx,
             workers: Arc::clone(&workers),
             shared: Arc::clone(&self.shared),
-            table_request: Arc::new(table_request),
+            // Encoded once: every table task sends the same bytes.
+            table_request: Arc::new(crate::cop_reader::PreparedTableReadDag::new(&table_request).map_err(ExecError::internal)?),
         };
         // Go `startIndexWorker`: the index worker's tracker, which its
         // requests charge (`SetMemTracker(tracker)`).
@@ -1672,7 +1672,7 @@ fn get_handle(
 ) -> Result<Handle, ExecError> {
     let is_common_handle = !(shared.handle_cols.len() == 1
         && shared.handle_cols[0].id == tidb_model::column::EXTRA_HANDLE_ID)
-        && shared.table_info.is_common_handle;
+        && shared.table_info.read().is_common_handle;
     let mut handle = if is_common_handle {
         let mut datums: Vec<Datum> = Vec::with_capacity(handle_idx.len());
         for (i, &idx) in handle_idx.iter().enumerate() {
@@ -1683,7 +1683,7 @@ fn get_handle(
             // Go: a version-0 common handle's index entry stores a string
             // column under the binary collation.
             if tidb_datatype::new_collation_enabled()
-                && shared.table_info.common_handle_version == 0
+                && shared.table_info.read().common_handle_version == 0
                 && rtp.eval_type() == tidb_datatype::EvalType::String
                 && !tidb_mysql::types::has_binary_flag(rtp.flags() as usize)
                 && tp == GetHandleType::FromIndex
@@ -1722,7 +1722,7 @@ fn get_handle(
 /// read keeps order.
 fn execute_table_task(
     shared: &Shared,
-    table_request: &tidb_proto::tipb::DagRequest,
+    table_request: &crate::cop_reader::PreparedTableReadDag,
     task: LookupTask,
 ) -> Result<TaskRows, ExecError> {
     let LookupTask { id, mut handles, handles_cap, partition, idx_rows, done: _ } = task;
@@ -1761,9 +1761,9 @@ fn execute_table_task(
             client: Arc::clone(&shared.client),
             table_plan: shared.table_plans.last().ok_or_else(|| ExecError::Internal("the lookup has no table plans".into()))?,
             plan_ids: shared.table_plan_ids.clone(),
-            dag: table_request.clone(),
+            dag: table_request,
             physical_table_id,
-            is_common_handle: shared.table_info.is_common_handle,
+            is_common_handle: shared.table_info.read().is_common_handle,
             columns: shared.columns.clone(),
             start_ts: shared.start_ts,
             net_data_size: shared.avg_row_size * handles.len() as f64,
@@ -1916,7 +1916,7 @@ fn compare_data(
             for (i, val) in vals.iter_mut().enumerate() {
                 tidb_tablecodec::cut_datum_by_prefix_len(
                     val,
-                    shared.index.columns.get(i).map_or(tidb_datatype::UNSPECIFIED_LENGTH, |c| c.read().length),
+                    shared.index.read().columns.get(i).map_or(tidb_datatype::UNSPECIFIED_LENGTH, |c| c.read().length),
                     &check.idx_tbl_cols[i].read().field_type,
                 );
             }
@@ -1926,7 +1926,7 @@ fn compare_data(
                 let mut idx_val = idx_row.map_or(Datum::Null, |row| row.get_datum(i, &check.idx_col_tps[i]));
                 tidb_tablecodec::cut_datum_by_prefix_len(
                     &mut idx_val,
-                    shared.index.columns.get(i).map_or(tidb_datatype::UNSPECIFIED_LENGTH, |c| c.read().length),
+                    shared.index.read().columns.get(i).map_or(tidb_datatype::UNSPECIFIED_LENGTH, |c| c.read().length),
                     &col.field_type,
                 );
                 let cmp_mv_index = col.field_type.is_array() && matches!(val, Datum::Json(_));
@@ -1983,15 +1983,15 @@ fn with_reporter(
         ))
     };
     let table = check.and_then(|_| {
-        tidb_table::table_from_meta::table_from_meta(&shared.table_info, &tidb_table::table_from_meta::AutoIdSource::Unavailable).ok()
+        tidb_table::table_from_meta::table_from_meta(&shared.table_info.read(), &tidb_table::table_from_meta::AutoIdSource::Unavailable).ok()
     });
     let zone = shared.ctx.session_zone();
     let index_encode = |idx_row: &tidb_logutil_consistency::RecordData| {
         let table = table.as_ref()?;
-        let values = idx_row.values[..shared.index.columns.len().min(idx_row.values.len())].to_vec();
+        let values = idx_row.values[..shared.index.read().columns.len().min(idx_row.values.len())].to_vec();
         table
             .gen_index_key(
-                shared.index.id,
+                shared.index.read().id,
                 values,
                 Some(&crate::admin_check::table_handle_of(&idx_row.handle)),
                 physical_table_id,
@@ -2005,8 +2005,8 @@ fn with_reporter(
     run(&tidb_logutil_consistency::Reporter {
         handle_encode: &handle_encode,
         index_encode,
-        tbl: &shared.table_info,
-        idx: &shared.index,
+        tbl: &shared.table_info.read(),
+        idx: &shared.index.read(),
         enable_redact_log: shared.ctx.enable_redact_log().to_owned(),
         storage: Some(shared.ctx.region_store().clone()),
     })

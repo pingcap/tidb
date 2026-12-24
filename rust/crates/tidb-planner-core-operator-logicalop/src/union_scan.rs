@@ -31,7 +31,7 @@
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
-use tidb_expr::simple_expr::{extract_columns, extract_columns_from_expressions};
+use tidb_expr::simple_expr::{any_column, extract_columns_from_expressions};
 
 use crate::BaseLogicalPlan;
 use tidb_planner_core_base::PossiblePropertiesInfo;
@@ -182,7 +182,5 @@ impl LogicalUnionScan {
 /// GENERATED column, i.e. carries a `VirtualExpr`.
 #[must_use]
 pub fn contains_virtual_column(expr: &Expression) -> bool {
-    extract_columns(expr)
-        .iter()
-        .any(|col| col.virtual_expr.is_some())
+    any_column(expr, &|column| column.virtual_expr.is_some())
 }

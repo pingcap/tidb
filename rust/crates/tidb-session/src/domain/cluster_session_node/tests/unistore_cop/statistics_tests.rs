@@ -3019,6 +3019,114 @@ fn a_write_root_carries_its_commit_stats_like_go() {
     assert_eq!(plan[5], format!("time:D, open:D, close:D, loops:1, {commit}"));
 }
 
+/// Go `doLockKeys` / `tryLockKeys` merge each `LockKeys` call's details into
+/// the statement (`StmtCtx.MergeLockKeysExecDetails`), whether or not it
+/// locked, and `FinishExecuteStmt` registers them on the plan's root. A
+/// foreign-key check's shared lock is told apart
+/// (`MergeSharedLockKeysExecDetails`).
+#[test]
+fn a_statement_root_carries_its_lock_keys_details_like_go() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(1149)).unwrap();
+    for sql in [
+        "USE test",
+        "create table t (id int primary key, b int)",
+        "insert into t values (1,0),(2,0)",
+        "create table child (id int primary key, pid int, foreign key (pid) references t(id))",
+        "set innodb_lock_wait_timeout = 1",
+    ] {
+        session.node_conn().execute_write(sql).unwrap();
+    }
+    let id = displayed(rows(&mut session, "select connection_id()"))[0][0].clone();
+    let mut target = stack.factory.open_session(session_context(1150)).unwrap();
+    let mut root = || {
+        let info = mask_durations(&displayed(rows(&mut target, &format!("explain for connection {id}")))[0][5]);
+        // The region id is this store's own.
+        let mut parts = info.split("region_id: ");
+        let head = parts.next().unwrap_or_default().to_owned();
+        parts.fold(head, |out, part| out + "region_id: R" + part.trim_start_matches(|c: char| c.is_ascii_digit()))
+    };
+
+    // `RuntimeStatsWithCommit.String` of Go master, durations masked.
+    let locked = "lock_keys: {time:D, region:1, keys:1, slowest_rpc: {total: D, region_id: R, store: store1, }, \
+                  lock_rpc:D, rpc_count:1}";
+
+    session.node_conn().control_transaction("BEGIN PESSIMISTIC").unwrap();
+    rows(&mut session, "update t set b=1 where id=1");
+    let info = root();
+    assert!(info.ends_with(&format!(", {locked}")), "{info}");
+    // The next statement starts with none of the last one's details.
+    rows(&mut session, "select * from t where id=2");
+    let info = root();
+    assert!(!info.contains("lock_keys"), "{info}");
+    session.node_conn().control_transaction("ROLLBACK").unwrap();
+
+    // NextGen refuses the switch.
+    if !tidb_config_kerneltype::is_next_gen() {
+        rows(&mut session, "set tidb_foreign_key_check_in_shared_lock = on");
+        // Fair locking takes no shared lock.
+        rows(&mut session, "set tidb_pessimistic_txn_fair_locking = off");
+        session.node_conn().control_transaction("BEGIN PESSIMISTIC").unwrap();
+        rows(&mut session, "insert into child values (1, 2)");
+        let info = root();
+        assert!(info.ends_with(&format!(", {locked}, shared_{locked}")), "{info}");
+        session.node_conn().control_transaction("ROLLBACK").unwrap();
+    }
+
+    // A lock wait that timed out is in the failed statement's details.
+    let mut holder = stack.factory.open_session(session_context(1151)).unwrap();
+    rows(&mut holder, "USE test");
+    holder.node_conn().control_transaction("BEGIN PESSIMISTIC").unwrap();
+    rows(&mut holder, "update t set b=2 where id=1");
+    session.node_conn().control_transaction("BEGIN PESSIMISTIC").unwrap();
+    let error = session.node_conn().execute_write("update t set b=3 where id=1").unwrap_err();
+    assert_eq!(error.code, 1205, "{}", error.message);
+    let info = root();
+    assert!(
+        info.ends_with(", lock_keys: {time:D, region:1, keys:1, resolve_lock:D, lock_rpc:D, rpc_count:1}"),
+        "{info}"
+    );
+    session.node_conn().control_transaction("ROLLBACK").unwrap();
+    holder.node_conn().control_transaction("ROLLBACK").unwrap();
+}
+
+/// Go `ExecDetails.String` in the slow log: `LockKeys_time` is the time the
+/// statement's locks took, for a lock wait that timed out too.
+#[test]
+fn the_slow_log_reports_lock_keys_time_like_go() {
+    use crate::tests_slow_log::{entry_for, install_loggers, log_dir, read, seconds};
+    let dir = log_dir("lock-keys-time");
+    let (slow, _) = install_loggers(&dir);
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(1152)).unwrap();
+    let mut holder = stack.factory.open_session(session_context(1153)).unwrap();
+    rows(&mut holder, "USE test");
+    for sql in [
+        "USE test",
+        "create table t (id int primary key, b int)",
+        "insert into t values (1,0),(2,0)",
+        "set innodb_lock_wait_timeout = 1",
+        "set tidb_slow_log_threshold = 0",
+    ] {
+        rows(&mut session, sql);
+    }
+    holder.node_conn().control_transaction("BEGIN PESSIMISTIC").unwrap();
+    rows(&mut holder, "update t set b=2 where id=1");
+    session.node_conn().control_transaction("BEGIN PESSIMISTIC").unwrap();
+    rows(&mut session, "update t set b=1 where id=2");
+    let error = session.node_conn().execute_write("update t set b=3 where id=1").unwrap_err();
+    assert_eq!(error.code, 1205, "{}", error.message);
+    session.node_conn().control_transaction("ROLLBACK").unwrap();
+    holder.node_conn().control_transaction("ROLLBACK").unwrap();
+
+    let log = read(&slow);
+    let locked = seconds(&entry_for(&log, "update t set b=1 where id=2"), "LockKeys_time");
+    assert!(locked > 0.0, "{log}");
+    let waited = seconds(&entry_for(&log, "update t set b=3 where id=1"), "LockKeys_time");
+    assert!(waited >= 1.0, "{waited}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The statement summary's plan and binary plan are rendered after the
 /// statement ran (Go `getEncodedPlan`'s `EncodeFlatPlan` and `getBinaryPlan`'s
 /// `BinaryPlanStrFromFlatPlan(flat, false)`), so each operator carries its

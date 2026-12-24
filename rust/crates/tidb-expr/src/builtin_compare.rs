@@ -2056,7 +2056,7 @@ pub(crate) fn refine_comparison(expr: &mut Expression, ctx: &dyn Columns) -> Res
         &name,
         FieldType::new(FieldTypeCode::Unspecified),
         f,
-    );
+    ).into();
     Ok(())
 }
 

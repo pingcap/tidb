@@ -874,12 +874,12 @@ fn consumed_responses_only_record_present_runtime_samples_losslessly() {
             }
             .encode_to_vec()
             .into(),
-            ResponseRuntimeStats {
+            Box::new(ResponseRuntimeStats {
                 callee_address: String::new(),
                 request_rpc_stats_present: false,
                 backoff_sleep_ns: vec![("Ignored".to_owned(), 20)],
-            ..ResponseRuntimeStats::default()
-        },
+                ..ResponseRuntimeStats::default()
+            }),
         )
         .unwrap();
     source
@@ -890,12 +890,12 @@ fn consumed_responses_only_record_present_runtime_samples_losslessly() {
             }
             .encode_to_vec()
             .into(),
-            ResponseRuntimeStats {
+            Box::new(ResponseRuntimeStats {
                 callee_address: String::new(),
                 request_rpc_stats_present: true,
                 backoff_sleep_ns: vec![("RegionMiss".to_owned(), 10)],
-            ..ResponseRuntimeStats::default()
-        },
+                ..ResponseRuntimeStats::default()
+            }),
         )
         .unwrap();
     source
@@ -906,12 +906,12 @@ fn consumed_responses_only_record_present_runtime_samples_losslessly() {
             }
             .encode_to_vec()
             .into(),
-            ResponseRuntimeStats {
+            Box::new(ResponseRuntimeStats {
                 callee_address: "callee".to_owned(),
                 request_rpc_stats_present: false,
                 backoff_sleep_ns: Vec::new(),
-            ..ResponseRuntimeStats::default()
-        },
+                ..ResponseRuntimeStats::default()
+            }),
         )
         .unwrap();
     source.finish().unwrap();

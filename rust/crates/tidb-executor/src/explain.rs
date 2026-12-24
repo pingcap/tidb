@@ -275,33 +275,11 @@ pub fn process_plan_info_with_brief(
     )
 }
 
-/// [`process_plan_info_with_brief`] over the tree the process info keeps.
-/// A statement's plan renderings over one context, rendered when a reader
-/// asks: the encodings (Go `LazyInfo`) and the brief binary plan. Over the
-/// statement's own context (its runtime statistics included) it serves the
-/// summary, the slow log and the brief plan's re-encoding when the statement
-/// ends (Go `SetProcessInfo(..., ComSleep, ...)`); over a context without
-/// runtime statistics, the brief plan the process list shows while the
-/// statement runs.
-/// A renderer's copy of the catalog: its own when it renders alone (a binary
-/// EXECUTE, which publishes no brief plan), else shared with the brief
-/// plan's renderer.
-enum CatalogCopy {
-    Own(SessionExtendedInfoSchema),
-    Shared(std::sync::Arc<SessionExtendedInfoSchema>),
-}
-
-impl std::ops::Deref for CatalogCopy {
-    type Target = SessionExtendedInfoSchema;
-
-    fn deref(&self) -> &SessionExtendedInfoSchema {
-        match self {
-            Self::Own(catalog) => catalog,
-            Self::Shared(catalog) => catalog,
-        }
-    }
-}
-
+/// A statement's plan renderings, rendered when a reader asks: the encodings
+/// (Go `LazyInfo`) for the summary and the slow log, the brief binary plan
+/// the process list shows while the statement runs (what Go encodes before
+/// any executor ran), and its re-encoding with runtime statistics when the
+/// statement ends (Go `SetProcessInfo(..., ComSleep, ...)`).
 struct StatementPlanRenderer {
     /// The statement's context, without its process-plan cell and its
     /// handles into the session's observation: the process row keeps a
@@ -309,10 +287,9 @@ struct StatementPlanRenderer {
     /// that observation in place.
     ctx: crate::StmtContext,
     plan: std::sync::Arc<PhysicalPlan>,
-    /// The statement's catalog: one copy, shared when the statement has two
-    /// renderers.
-    catalog: CatalogCopy,
-    brief: std::sync::OnceLock<std::sync::Arc<str>>,
+    catalog: SessionExtendedInfoSchema,
+    /// The brief plan without runtime statistics, and with them.
+    brief: [std::sync::OnceLock<std::sync::Arc<str>>; 2],
 }
 
 impl tidb_stmtctx::PlanRenderer for StatementPlanRenderer {
@@ -320,12 +297,19 @@ impl tidb_stmtctx::PlanRenderer for StatementPlanRenderer {
         Some(plan_encodings(&self.ctx, &self.plan, &self.catalog))
     }
 
-    fn brief(&self, _: bool) -> std::sync::Arc<str> {
-        std::sync::Arc::clone(self.brief.get_or_init(|| brief_binary_plan(&self.ctx, &self.plan, &self.catalog).into()))
+    fn brief(&self, with_runtime_stats: bool) -> std::sync::Arc<str> {
+        let render = || {
+            if with_runtime_stats {
+                return brief_binary_plan(&self.ctx, &self.plan, &self.catalog).into();
+            }
+            let ctx = self.ctx.clone().with_executor_runtime_stats_source(None);
+            brief_binary_plan(&ctx, &self.plan, &self.catalog).into()
+        };
+        std::sync::Arc::clone(self.brief[usize::from(with_runtime_stats)].get_or_init(render))
     }
 
-    fn brief_rendered(&self, _: bool) -> Option<std::sync::Arc<str>> {
-        self.brief.get().cloned()
+    fn brief_rendered(&self, with_runtime_stats: bool) -> Option<std::sync::Arc<str>> {
+        self.brief[usize::from(with_runtime_stats)].get().cloned()
     }
 
     /// The summary reads the hints while the statement publishes, and the
@@ -341,6 +325,7 @@ impl tidb_stmtctx::PlanRenderer for StatementPlanRenderer {
     }
 }
 
+/// [`process_plan_info_with_brief`] over the tree the process info keeps.
 fn process_plan_info_over(
     statement_context: &crate::StmtContext,
     stored: std::sync::Arc<PhysicalPlan>,
@@ -351,16 +336,11 @@ fn process_plan_info_over(
     // The summary and the slow log render the encodings when they sample or
     // write the plan (Go `LazyInfo`), after the statement ran; the process
     // list renders the brief plan when read. One renderer serves them all.
-    let with_brief_plan = with_brief && !statement_context.reads_masked_column();
-    let shared_catalog = with_brief_plan.then(|| std::sync::Arc::new(catalog.clone()));
     let renderer: std::sync::Arc<dyn tidb_stmtctx::PlanRenderer> = std::sync::Arc::new(StatementPlanRenderer {
         ctx: statement_context.for_deferred_rendering(),
         plan: std::sync::Arc::clone(&stored),
-        catalog: match &shared_catalog {
-            Some(shared) => CatalogCopy::Shared(std::sync::Arc::clone(shared)),
-            None => CatalogCopy::Own(catalog.clone()),
-        },
-        brief: std::sync::OnceLock::new(),
+        catalog: catalog.clone(),
+        brief: Default::default(),
     });
     let facts = match statement_context.cached_plan_digest() {
         Some(cached) => cached
@@ -385,20 +365,9 @@ fn process_plan_info_over(
         // plan always has a root, so the encoding is never empty.
         // Go `GetBriefBinaryPlan`: none for a statement that reads a masked
         // column, whose plan holds original values.
-        // Its own renderer over a context without runtime statistics: the
-        // process list keeps this text until the next statement publishes,
-        // and a renderer over the statement's own (pooled) context would keep
-        // the session from reusing that context.
-        brief_binary_plan: if let Some(shared_catalog) = shared_catalog {
+        brief_binary_plan: if with_brief && !statement_context.reads_masked_column() {
             tidb_stmtctx::process_plan::BriefPlan::pending(tidb_stmtctx::BriefPlanSource::new(
-                std::sync::Arc::new(StatementPlanRenderer {
-                    ctx: statement_context
-                        .for_deferred_rendering()
-                        .with_executor_runtime_stats_source(None),
-                    plan: std::sync::Arc::clone(&stored),
-                    catalog: CatalogCopy::Shared(shared_catalog),
-                    brief: std::sync::OnceLock::new(),
-                }),
+                std::sync::Arc::clone(&renderer),
                 false,
             ))
         } else {

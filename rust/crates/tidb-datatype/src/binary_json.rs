@@ -361,7 +361,6 @@ impl CheckedChildRun {
         }))
     }
 
-    #[inline(never)]
     fn validate(&self, parent: JSONContainer<'_>) -> Result<ValidatedLayout, BinaryJSONError> {
         let first = self.offset;
         let last = first + (self.count - 1) * self.size;
@@ -721,7 +720,6 @@ impl PackedWideStringLengths {
     }
 
     #[cfg(target_arch = "aarch64")]
-    #[inline(never)]
     fn validate_mixed_width<const FOUR_FIRST: bool>(
         &self,
         encoded: &[u8],
@@ -997,7 +995,6 @@ fn after_mixed_pair_batches(text: &[u8]) -> &[u8] {
 }
 
 #[cfg(target_arch = "aarch64")]
-#[inline(never)]
 fn after_shifted_mixed_pair_batches(text: &[u8]) -> &[u8] {
     use zerocopy::FromBytes;
 
@@ -2228,7 +2225,7 @@ fn is_valid_child_json_text(text: &[u8]) -> bool {
     }
 }
 
-#[inline(never)]
+#[inline(never)] // the long case of a short inlined check
 fn is_valid_short_json_unicode(text: &[u8]) -> bool {
     if let Some((&[lead, first, second], tail)) = text.split_first_chunk::<3>() {
         if three_byte_mismatch(lead, first, second) == 0 {
@@ -2238,7 +2235,7 @@ fn is_valid_short_json_unicode(text: &[u8]) -> bool {
     is_valid_other_short_json_unicode(text)
 }
 
-#[inline(never)]
+#[inline(never)] // the long case of a short inlined check
 fn is_valid_other_short_json_unicode(text: &[u8]) -> bool {
     let continuation = |byte: u8| byte & 0xc0 == 0x80;
     // Validate a complete leading character before checking the remaining

@@ -1243,7 +1243,10 @@ pub fn filter_sem_restricted_hints(stmt: &mut Stmt) -> Vec<String> {
     let mut filter = Filter {
         warnings: Vec::new(),
     };
-    tidb_ast::Visitable::accept(stmt, &mut filter);
+    // Without the policy no hint is restricted and the tree stays as it is.
+    if tidb_sem_v2::is_enabled() {
+        tidb_ast::Visitable::accept(stmt, &mut filter);
+    }
     filter.warnings
 }
 
@@ -1628,7 +1631,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
     /// SQL and binary PREPARE use. Answers the entry's privilege requests,
     /// already checked (Go `GetPlanFromPlanCache`'s `checkPreparedPriv`),
     /// with the execution.
-    #[inline(never)]
+    #[inline(never)] // seldom run: kept out of its hot caller
     fn bind_non_prepared_dml(
         &mut self,
         parameterized: &ParameterizedSelect,

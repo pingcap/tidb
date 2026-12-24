@@ -80,6 +80,8 @@ fn cast_target_types_follow_go_parser_y_cast_rules() {
     // parser.y `"YEAR"`: TypeYear + binary — not LongLong.
     let year = cast_target(&tidb_ast::CastType::Year).unwrap();
     assert_eq!(year.code(), FieldTypeCode::Year);
+    assert_eq!(year.source_string(), "year(-1) BINARY");
+    assert_eq!((year.flen(), year.decimal()), (UNSPECIFIED_LENGTH, UNSPECIFIED_LENGTH));
     assert_eq!(
         (year.charset_name(), year.collation_name()),
         ("binary", "binary")

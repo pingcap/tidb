@@ -42,7 +42,7 @@ impl tidb_planner_core_operator_logicalop::plan_context::AccessPathResolver for 
     fn apply_table_index_hints(
         &self,
         _table: &tidb_infoschema::table_source::SourceTable,
-        _public_paths: &[tidb_planner_util::path::AccessPath],
+        _public_paths: &[tidb_planner_util::path::SharedAccessPath],
         _hints: &[tidb_ast::IndexHint],
         _comment_hints: &[tidb_planner_core_operator_logicalop::data_source::DataSourceIndexHint],
         _remove_global_indexes: bool,
@@ -51,13 +51,13 @@ impl tidb_planner_core_operator_logicalop::plan_context::AccessPathResolver for 
         _tikv_in_isolation_read: bool,
         _isolation_read_engines_value: &str,
         _warnings: &mut dyn FnMut(u16, String),
-    ) -> Result<Vec<tidb_planner_util::path::AccessPath>, PlanError> {
+    ) -> Result<Vec<tidb_planner_util::path::SharedAccessPath>, PlanError> {
         unreachable!("core's access-path hint resolution: a planner test")
     }
 
     fn filter_path_by_isolation_read(
         &self,
-        _paths: &mut Vec<tidb_planner_util::path::AccessPath>,
+        _paths: &mut Vec<tidb_planner_util::path::SharedAccessPath>,
         _table_name: &str,
         _db_name: &str,
         _isolation_read_engines_value: &str,

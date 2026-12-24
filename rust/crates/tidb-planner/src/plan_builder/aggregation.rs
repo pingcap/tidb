@@ -759,7 +759,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         self.cur_clause = ClauseCode::GroupBy;
         let mut resolved = Vec::with_capacity(group_by.len());
         for item in group_by {
-            let mut expr = Self::clause_scratch(&item.expr);
+            let mut expr = item.expr.clone();
             // Go ValueExpr stores booleans as int64, and parser ByItem
             // converts that value to a position before group resolution.
             if let Expr::Bool(value) = expr {
@@ -896,7 +896,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     ) -> Result<(LogicalPlan, Vec<Expression>), PlanError> {
         let mut rewritten = Vec::with_capacity(items.len());
         for item in items {
-            let mut item = item.clone();
+            let mut item = Self::clause_scratch(item);
             let (lowered_plan, lowered) = self.lower_scalar_subqueries(plan, &mut item)?;
             plan = lowered_plan;
             let expression = if lowered {
@@ -1341,7 +1341,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 
         for (agg_index, agg) in agg_funcs.iter().enumerate() {
             let (name, args, distinct, order_by, separator) = decompose_aggregate(agg)?;
-            let mut built_args = Vec::with_capacity(args.len() + usize::from(separator.is_some()));
+            let mut built_args = tidb_hack::shared::ListItems::with_capacity(args.len() + usize::from(separator.is_some()));
             // Go: "curClause is left over from an earlier clause here. An
             // aggregate only used by HAVING or ORDER BY takes the arguments as
             // that clause does; the output of any other aggregate is a result
@@ -1446,7 +1446,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             let descriptor = AggFuncDesc::new(
                 self.ctx,
                 agg_names::FIRST_ROW,
-                vec![Expression::Column(column.clone())],
+                [Expression::Column(column.clone())],
                 false,
             )
             .map_err(|error| PlanError::internal(format!("{error}")))?;
@@ -1471,7 +1471,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 let descriptor = AggFuncDesc::new(
                     self.ctx,
                     agg_names::FIRST_ROW,
-                    vec![Expression::Column(column.clone())],
+                    [Expression::Column(column.clone())],
                     false,
                 )
                 .map_err(|error| PlanError::internal(format!("{error}")))?;
@@ -1564,7 +1564,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             let descriptor = AggFuncDesc::new(
                 self.ctx,
                 agg_names::FIRST_ROW,
-                vec![Expression::Column(column.clone())],
+                [Expression::Column(column.clone())],
                 false,
             )
             .map_err(|error| PlanError::internal(format!("{error}")))?;

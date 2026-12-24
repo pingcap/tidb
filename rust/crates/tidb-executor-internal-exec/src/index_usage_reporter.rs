@@ -22,7 +22,7 @@ use tidb_expr::schema::Schema;
 use tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource;
 use tidb_stats_handle_usage_indexusage::{new_sample, StmtIndexUsageCollector};
 
-use tidb_stmtctx::used_stats::UsedStatsInfoForTable;
+use tidb_stmtctx::used_stats::SharedUsedStatsInfo;
 use crate::Executor;
 use tidb_driver_error::ExecError;
 use tidb_table::tables::TableCommon;
@@ -50,7 +50,7 @@ impl<'a> IndexUsageReporter<'a> {
     pub fn report_cop_index_usage_for_table(
         &self,
         table: &TableCommon,
-        stats: Option<&UsedStatsInfoForTable>,
+        stats: Option<&SharedUsedStatsInfo>,
         index_id: i64,
         plan_id: i64,
     ) {
@@ -63,7 +63,7 @@ impl<'a> IndexUsageReporter<'a> {
         &self,
         logical_table_id: i64,
         index_id: i64,
-        stats: Option<&UsedStatsInfoForTable>,
+        stats: Option<&SharedUsedStatsInfo>,
         plan_id: i64,
     ) {
         let Some(collector) = self.collector else {
@@ -90,7 +90,7 @@ impl<'a> IndexUsageReporter<'a> {
     pub fn report_point_get_index_usage_for_handle(
         &self,
         table: &TableCommon,
-        stats: Option<&UsedStatsInfoForTable>,
+        stats: Option<&SharedUsedStatsInfo>,
         kv_requests: u64,
         rows: u64,
     ) {
@@ -104,7 +104,7 @@ impl<'a> IndexUsageReporter<'a> {
     pub fn report_point_for_table(
         &self,
         table: &TableCommon,
-        stats: Option<&UsedStatsInfoForTable>,
+        stats: Option<&SharedUsedStatsInfo>,
         index_id: i64,
         kv_requests: u64,
         rows: u64,
@@ -117,7 +117,7 @@ impl<'a> IndexUsageReporter<'a> {
     pub fn report_point_get_index_usage(
         &self,
         logical_table_id: i64,
-        stats: Option<&UsedStatsInfoForTable>,
+        stats: Option<&SharedUsedStatsInfo>,
         index_id: i64,
         kv_requests: u64,
         rows: u64,
@@ -136,8 +136,8 @@ impl<'a> IndexUsageReporter<'a> {
 
 /// Go `getTableRowCount`: the statement's `UsedStatsInfo` entry, unless its
 /// statistics were pseudo (`Version == PseudoVersion`).
-fn real_table_row_count(stats: Option<&UsedStatsInfoForTable>) -> Option<u64> {
-    let stats = stats?;
+fn real_table_row_count(stats: Option<&SharedUsedStatsInfo>) -> Option<u64> {
+    let stats = stats?.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if stats.version == 0 {
         return None;
     }
@@ -198,7 +198,7 @@ pub struct PointIndexUsageExec {
     /// The statement's store the point read went through (Go's snapshot);
     /// `None` while the executor is kept between executions.
     store: Option<std::sync::Arc<dyn tidb_kv::storage::TableStorage>>,
-    stats: Option<UsedStatsInfoForTable>,
+    stats: Option<SharedUsedStatsInfo>,
     collector: Option<Arc<StmtIndexUsageCollector>>,
     index_id: Option<i64>,
     command: PointCommand,
@@ -217,7 +217,7 @@ impl PointIndexUsageExec {
         child: Box<dyn Executor>,
         table: std::sync::Arc<TableCommon>,
         store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
-        stats: Option<UsedStatsInfoForTable>,
+        stats: Option<SharedUsedStatsInfo>,
         collector: Option<Arc<StmtIndexUsageCollector>>,
         index_id: Option<i64>,
         command: PointCommand,
@@ -372,7 +372,7 @@ impl Executor for PointIndexUsageExec {
 pub struct CopIndexUsageExec {
     child: Box<dyn Executor>,
     logical_table_id: i64,
-    stats: Option<UsedStatsInfoForTable>,
+    stats: Option<SharedUsedStatsInfo>,
     collector: Option<Arc<StmtIndexUsageCollector>>,
     runtime_stats: Option<Arc<dyn ExecutorRuntimeStatsSource>>,
     index_id: Option<i64>,
@@ -385,7 +385,7 @@ impl CopIndexUsageExec {
     pub fn new(
         child: Box<dyn Executor>,
         logical_table_id: i64,
-        stats: Option<UsedStatsInfoForTable>,
+        stats: Option<SharedUsedStatsInfo>,
         collector: Option<Arc<StmtIndexUsageCollector>>,
         runtime_stats: Option<Arc<dyn ExecutorRuntimeStatsSource>>,
         index_id: Option<i64>,
@@ -549,13 +549,13 @@ mod tests {
         (global, session, statement)
     }
 
-    fn stats_with_count(realtime_count: i64, pseudo: bool) -> UsedStatsInfoForTable {
-        UsedStatsInfoForTable {
+    fn stats_with_count(realtime_count: i64, pseudo: bool) -> SharedUsedStatsInfo {
+        Arc::new(tidb_goruntime::sync::Mutex::new(tidb_stmtctx::used_stats::UsedStatsInfoForTable {
             realtime_count,
             // Go `PseudoVersion` is zero.
             version: if pseudo { 0 } else { 1 },
-            ..UsedStatsInfoForTable::default()
-        }
+            ..Default::default()
+        }))
     }
 
     #[test]

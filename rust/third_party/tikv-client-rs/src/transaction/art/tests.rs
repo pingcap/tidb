@@ -70,6 +70,51 @@ use crate::error::TransactionTooLargeError;
     }
 
     #[test]
+    fn a_walk_in_place_visits_what_the_iterator_with_flags_does() {
+        let tree = Art::new();
+        let walk = |tree: &Art| {
+            let mut seen = Vec::new();
+            let walked: Result<(), std::convert::Infallible> = tree.for_each_with_flags(|key, flags, value| {
+                seen.push((key.to_vec(), flags, value.map(<[u8]>::to_vec)));
+                Ok(())
+            });
+            let Ok(()) = walked;
+            seen
+        };
+        let iterate = |tree: &Art| {
+            let mut seen = Vec::new();
+            let mut iterator = tree.iter_with_flags(None, None);
+            while iterator.valid() {
+                let (key, flags) = (iterator.key().to_vec(), iterator.flags());
+                seen.push((key, flags, iterator.value().map(<[u8]>::to_vec)));
+                iterator.next().unwrap();
+            }
+            seen
+        };
+        assert!(walk(&tree).is_empty());
+        for n in 0..600u32 {
+            // Keys that end inside one another, wide nodes, and long values.
+            let key = &n.to_be_bytes()[(n % 3) as usize..];
+            tree.set(key, Some(&vec![n as u8; (n % 200) as usize + 1]), &[]).unwrap();
+        }
+        tree.set(b"locked", None, &[FlagsOp::SetKeyLocked]).unwrap();
+        tree.set(b"deleted", Some(b""), &[]).unwrap();
+        let stage = tree.staging();
+        tree.set(b"rolled back", Some(b"v"), &[]).unwrap();
+        tree.cleanup(stage);
+        let seen = walk(&tree);
+        assert_eq!(seen, iterate(&tree));
+        assert!(seen.iter().any(|(key, _, value)| key == b"locked" && value.is_none()));
+        assert!(seen.iter().any(|(key, _, value)| key == b"deleted" && value.as_deref() == Some(b"")));
+        assert!(!seen.iter().any(|(key, ..)| key == b"rolled back"));
+
+        // The visitor's error ends the walk.
+        let mut visits = 0;
+        assert_eq!(tree.for_each_with_flags(|_, _, _| { visits += 1; Err("stop") }), Err("stop"));
+        assert_eq!(visits, 1);
+    }
+
+    #[test]
     fn cleanup_of_a_write_over_flags_alone_keeps_only_persistent_flags() {
         let tree = Art::new();
         let stage = tree.staging();

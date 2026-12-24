@@ -383,7 +383,6 @@ impl MaxMin {
     }
 
     // Keep integer cells on a short path through the spill serializer.
-    #[inline(never)]
     fn serialize_integer_partial(
         &self,
         partial_result: &mut PartialResult,

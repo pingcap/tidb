@@ -1079,13 +1079,12 @@ impl RetryClient<Cluster> {
         discovery.update_member_for_test().await
     }
 
-    async fn tso_slot(&self) -> super::cluster::TsoSlot {
+    async fn tso_slot(&self) -> &super::cluster::TsoSlot {
         if let Some(slot) = self.tso_slot.get() {
-            return slot.clone();
+            return slot;
         }
         let slot = self.cluster.read().await.0.tso_slot();
-        let _ = self.tso_slot.set(slot.clone());
-        slot
+        self.tso_slot.get_or_init(|| slot)
     }
 
     pub async fn cluster_id(&self) -> u64 {
@@ -1598,14 +1597,12 @@ impl RetryClientTrait for RetryClient<Cluster> {
     /// The TSO client recovers its own streams; this path never reconnects PD.
     async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp> {
         let started = Instant::now();
-        let stats = pd_stats("get_timestamp");
         let slot = self.tso_slot().await;
         let request = super::tso_retry::get_ts_with_retry(
             &self.cancellation,
             super::tso_retry::MAX_TSO_RETRY_TIMES,
             || {
-                let slot = slot.clone();
-                super::tso::get_ts_async(move || slot.read().unwrap().clone())
+                super::tso::get_ts_async(|| slot.read().unwrap().clone())
             },
         );
         let result = tokio::select! {
@@ -1614,7 +1611,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
             result = request => result,
         };
         crate::util::record_pd_wait_time(started);
-        stats.done(result)
+        result
     }
 
     /// pd-client `client.GetTSAsync(ctx).Wait()`: the first dispatch, then
@@ -1622,11 +1619,9 @@ impl RetryClientTrait for RetryClient<Cluster> {
     /// TSO stream.
     async fn get_timestamp_async(self: Arc<Self>) -> Result<Timestamp> {
         let started = Instant::now();
-        let stats = pd_stats("get_timestamp");
         let slot = self.tso_slot().await;
         let request = async {
-            let first_slot = slot.clone();
-            let first = super::tso::get_ts_async(move || first_slot.read().unwrap().clone()).await;
+            let first = super::tso::get_ts_async(|| slot.read().unwrap().clone()).await;
             match first {
                 Err(error) if super::tso_retry::is_tso_leader_or_stream_error(&error) => {
                     super::tso_retry::retry_async_tso(&self.cancellation, error, |on_dispatch| {
@@ -1643,7 +1638,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
             result = request => result,
         };
         crate::util::record_pd_wait_time(started);
-        stats.done(result)
+        result
     }
 
     async fn get_min_timestamp(self: Arc<Self>) -> Result<Timestamp> {

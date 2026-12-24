@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::any::Any;
-use std::collections::HashSet;
+use hashbrown::HashSet;
 
 use tidb_ast::{
     DmlStmt, Expr, Hint, HintKind, HintTable, IndexHint, IndexHintKind, IndexHintScope,

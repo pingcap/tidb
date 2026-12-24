@@ -1048,7 +1048,7 @@ impl SelectResponseIter {
     }
 
     /// Go `selectResult.fetchResp` after the receive.
-    #[inline(never)]
+    #[inline(never)] // seldom run: kept out of its hot caller
     fn install_encoded_response(
         &mut self,
         bytes: prost::bytes::Bytes,

@@ -79,11 +79,32 @@ pub enum Expression {
     /// A column bound to an outer query's value (Go `*CorrelatedColumn`).
     CorrelatedColumn(CorrelatedColumn),
     /// A built-in function applied to arguments (Go `*ScalarFunction`).
-    ScalarFunction(ScalarFunction),
+    ScalarFunction(SharedScalarFunction),
     /// Plain EXPLAIN's unevaluated subquery output (Go
     /// `*core.ScalarSubQueryExpr`).
     ScalarSubQuery(Box<ScalarSubQueryExpr>),
 }
+
+/// Go `*ScalarFunction`: a clone copies the pointer, and a writer gets its own
+/// copy of a function that another expression holds too.
+pub type SharedScalarFunction = tidb_hack::shared::Shared<ScalarFunction>;
+
+impl From<ScalarFunction> for Expression {
+    fn from(function: ScalarFunction) -> Self {
+        Self::ScalarFunction(function.into())
+    }
+}
+
+impl From<SharedScalarFunction> for Expression {
+    fn from(function: SharedScalarFunction) -> Self {
+        Self::ScalarFunction(function)
+    }
+}
+
+/// A CNF condition list as the planner hands it on: Go passes the same slice
+/// from the data source to its access paths, scans and Selections, so a clone
+/// copies a pointer and a writer gets its own copy on its first write.
+pub type SharedConditions = tidb_hack::shared::SharedList<Expression>;
 
 /// Go `ExpressionsSemanticEqual`: compare expression trees using their
 /// canonicalized hash bytes, so commutative operators and equivalent directed
@@ -629,7 +650,7 @@ impl Expression {
     #[must_use]
     pub fn into_scalar_function(self) -> Option<ScalarFunction> {
         match self {
-            Expression::ScalarFunction(function) => Some(function),
+            Expression::ScalarFunction(function) => Some(function.into_inner()),
             _ => None,
         }
     }
@@ -672,15 +693,9 @@ impl Expression {
     #[must_use]
     pub fn canonical_hash_code(&self) -> Vec<u8> {
         match self {
-            Expression::Column(column) => {
-                let mut column = column.clone();
-                column.hash_code().to_vec()
-            }
+            Expression::Column(column) => column.hash_code_bytes(),
             Expression::Constant(constant) => constant.canonical_hash_code(),
-            Expression::CorrelatedColumn(column) => {
-                let mut column = column.clone();
-                column.hash_code().to_vec()
-            }
+            Expression::CorrelatedColumn(column) => column.column.hash_code_bytes(),
             Expression::ScalarFunction(function) => function.canonical_hash_code(),
             // Go `ScalarSubQueryExpr.CanonicalHashCode` is its `HashCode`.
             Expression::ScalarSubQuery(subquery) => {
@@ -733,7 +748,7 @@ impl Expression {
                 column.decorrelate(schema)
             }
             Expression::ScalarFunction(function) => {
-                Expression::ScalarFunction(function.decorrelate(schema))
+                Expression::ScalarFunction(function.decorrelate(schema).into())
             }
             Expression::ScalarSubQuery(subquery) => Expression::ScalarSubQuery(subquery.clone()),
         }

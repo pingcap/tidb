@@ -154,13 +154,10 @@ impl SessionVars {
         } else {
             self.get_system("tidb_enable_noop_functions")
         };
-        match value
-            .unwrap_or_else(|_| "OFF".to_owned())
-            .to_ascii_uppercase()
-            .as_str()
-        {
-            "ON" | "1" => NoopFuncsMode::On,
-            "WARN" => NoopFuncsMode::Warn,
+        match value.as_deref() {
+            Ok("1") => NoopFuncsMode::On,
+            Ok(value) if value.eq_ignore_ascii_case("ON") => NoopFuncsMode::On,
+            Ok(value) if value.eq_ignore_ascii_case("WARN") => NoopFuncsMode::Warn,
             _ => NoopFuncsMode::Off,
         }
     }

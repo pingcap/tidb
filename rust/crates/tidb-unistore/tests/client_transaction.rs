@@ -34,7 +34,7 @@ use tikv_client::TimestampExt;
 /// Go `mockstore`'s `tikv.NewTestTiKVStore` over unistore: client-rust's
 /// store over unistore's PD and RPC clients, which reach one handler.
 struct Store {
-    tikv_store: TikvStore<StorePdClient>,
+    tikv_store: Arc<TikvStore<StorePdClient>>,
     runtime: Arc<tokio::runtime::Runtime>,
     regions: Arc<tidb_unistore_tikv::region_manager::MockRegionManager>,
 }
@@ -53,12 +53,12 @@ impl Store {
                 .unwrap();
         Self {
             runtime: Arc::clone(tikv_store.runtime()),
-            tikv_store,
+            tikv_store: Arc::new(tikv_store),
             regions,
         }
     }
     /// Go `store.Begin()`: a transaction at a fresh oracle timestamp.
-    fn begin(&self, pessimistic: bool) -> tidb_store_driver_txn::transaction::client::TikvTxn<StorePdClient> {
+    fn begin(&self, pessimistic: bool) -> Box<tidb_store_driver_txn::transaction::client::TikvTxn<StorePdClient>> {
         let options = if pessimistic {
             tikv_client::TransactionOptions::new_pessimistic()
         } else {
@@ -70,7 +70,7 @@ impl Store {
             .unwrap();
         tidb_store_driver_txn::transaction::client::TikvTxn::new_tikv_txn(&self.tikv_store, transaction)
     }
-    fn facade(&self) -> tidb_store_driver_txn::transaction::client::TikvTxn<StorePdClient> {
+    fn facade(&self) -> Box<tidb_store_driver_txn::transaction::client::TikvTxn<StorePdClient>> {
         tidb_store_driver_txn::transaction::client::TikvTxn::new_opened(
             &self.tikv_store,
             self.timestamp(),
@@ -653,7 +653,7 @@ fn update_for_update_ts(
     timestamp
 }
 
-fn pessimistic(store: &Store) -> tidb_store_driver_txn::transaction::client::TikvTxn<StorePdClient> {
+fn pessimistic(store: &Store) -> Box<tidb_store_driver_txn::transaction::client::TikvTxn<StorePdClient>> {
     let mut transaction = store.facade();
     transaction.set_pessimistic(true);
     transaction

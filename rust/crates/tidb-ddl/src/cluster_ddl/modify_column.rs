@@ -1792,7 +1792,7 @@ fn rollback_modify_column_job_with_reorg(
         }
         remove_changing_col_and_idxs(&mut target.info, changing_id);
     }
-    check_table_info_valid(&target.info)?;
+    check_table_info_or_cancel(active, &target.info)?;
     let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
     active.job.finish_table_job(
         JobState::ROLLBACK_DONE,
@@ -1834,7 +1834,7 @@ fn rollback_modify_column_job_with_index_reorg(
     args.index_ids
         .extend(ingest_temp_index_ids(&active.job, &changing));
     remove_old_indexes(&mut target.info, &changing);
-    check_table_info_valid(&target.info)?;
+    check_table_info_or_cancel(active, &target.info)?;
     let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
     active.job.finish_table_job(
         JobState::ROLLBACK_DONE,
@@ -2266,7 +2266,7 @@ fn revertible_point(
     }
     active.job.mark_non_revertible();
     let database_id = active.job.schema_id;
-    check_table_info_valid(&target.info)?;
+    check_table_info_or_cancel(active, &target.info)?;
     let write = update_version_and_table_info(txn, active, database_id, &target.info, false, start_ts)?;
     Ok(Some(with_args(active, args, action_step(write))))
 }
@@ -2296,7 +2296,7 @@ fn mark_modifying(
             old.changing_field_type = Some(GoShared::new(new.field_type.clone()));
         }
     }
-    check_table_info_valid(&target.info)?;
+    check_table_info_or_cancel(active, &target.info)?;
     let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
     Ok(with_args(active, args, action_step(write)))
 }
@@ -2407,7 +2407,7 @@ fn precheck_for_varchar_to_char(
                 old.changing_field_type = None;
             }
             let database_id = active.job.schema_id;
-            check_table_info_valid(&target.info)?;
+            check_table_info_or_cancel(active, &target.info)?;
             let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
             args.modify_column_type = modify_type::REORG;
             Ok(with_args(active, args, action_step(write)))
@@ -2940,7 +2940,7 @@ fn do_modify_column_index_reorg(
                 active.job.state = JobState::ROLLINGBACK;
                 return Err(error);
             }
-            check_table_info_valid(&target.info)?;
+            check_table_info_or_cancel(active, &target.info)?;
             let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
             active.job.schema_state = SchemaState::DELETE_ONLY;
             args.changing_idxs = changing_indexes
@@ -3223,7 +3223,7 @@ fn do_modify_column_type_with_data(
                     return Err(DdlPlanError::plain_refusal(error.to_string()));
                 }
             }
-            check_table_info_valid(&target.info)?;
+            check_table_info_or_cancel(active, &target.info)?;
             let write = update_version_and_table_info(txn, active, database_id, &target.info, true, start_ts)?;
             active.job.schema_state = SchemaState::DELETE_ONLY;
             args.changing_column = Some(GoShared::new(changing.read().clone_like_go()));

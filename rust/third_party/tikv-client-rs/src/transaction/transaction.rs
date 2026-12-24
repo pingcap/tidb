@@ -1263,14 +1263,23 @@ enum FirstLock {
     /// TiKV locked the key: nothing for the retry layers to do.
     Clean(kvrpcpb::PessimisticLockResponse, PessimisticLockShard),
     /// Sent, and answered with something the retry layers handle (a region
-    /// or key error, a transport error).
+    /// or key error, a transport error). Boxed: rare, and several times the
+    /// size of the clean answer beside it.
     Answered(
-        crate::request::plan::FirstAttempt<ResponseWithShard<TxnResponse, TxnShard>>,
+        Box<crate::request::plan::FirstAttempt<ResponseWithShard<TxnResponse, TxnShard>>>,
         TxnShard,
     ),
     /// Not sent (no route); the request plan takes it from the start.
     NotSent,
 }
+
+/// The plan of a first send the retry layers go on from, its answer and the
+/// shard it was sent with.
+type AnsweredFirstLock<PdC> = (
+    PlanBuilder<PdC, Dispatch<TxnRequest>, NoTarget>,
+    Box<crate::request::plan::FirstAttempt<ResponseWithShard<TxnResponse, TxnShard>>>,
+    TxnShard,
+);
 
 /// [`send_pessimistic_lock_first`] on the caller's goroutine: the region's
 /// store from the cache, one synchronous attempt
@@ -1320,7 +1329,7 @@ fn send_pessimistic_lock_first_blocking<PdC: PdClient>(
             let shard = TxnShard::PessimisticLock(shard);
             let result = result.map(|response| ResponseWithShard(response, shard.clone()));
             FirstLock::Answered(
-                crate::request::plan::FirstAttempt { region_store: store, result, hints: None, started_at },
+                Box::new(crate::request::plan::FirstAttempt { region_store: store, result, hints: None, started_at }),
                 shard,
             )
         }
@@ -3069,8 +3078,8 @@ impl<PdC: PdClient> Transaction<PdC> {
                         memdb.size() as u64,
                         memdb.size() as u64,
                         start_instant,
-                    )
-                    .with_pipelined_commit_detail();
+                    );
+                    committer.use_pipelined_commit_detail();
                     let heartbeat_committer = committer.clone();
                     let heartbeat_cancellation = pipelined_cancellation.clone();
                     let heartbeat_started = pipelined_heartbeat_started.clone();
@@ -5520,9 +5529,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     }
 
     /// client-go `newTwoPhaseCommitter` + `initKeysAndMutations`' result, in
-    /// a frame of its own: each builder step moves the 1.4 KB committer by
-    /// value, and inline those moves were nine slots of `commit_txn`'s poll
-    /// frame, on the stack under the whole commit.
+    /// a frame of its own, off the stack under the whole commit.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn new_committer(
@@ -5539,7 +5546,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         write_keys: usize,
         local_latch_time: Duration,
     ) -> Committer<PdC> {
-        let committer = Committer::new(
+        let mut committer = Committer::new(
             primary_key,
             mutations,
             self.timestamp.clone(),
@@ -5557,20 +5564,27 @@ impl<PdC: PdClient> Transaction<PdC> {
             write_size,
             buffer_size,
             self.start_instant,
-        )
-        .with_commit_mutation_flags(
-            mutation_flags,
-            has_any_constraint_check,
-            extra_presume_key_not_exists_keys,
-        )
-        .with_for_update_ts_constraints(self.for_update_ts_constraints.clone())
-        .with_stashed_assertion(stashed_assertion)
-        .with_auto_heartbeat_starter(auto_heartbeat_starter);
+        );
+        // Set in place: a builder step would move the whole committer.
+        committer.mutation_flags = Some(mutation_flags);
+        committer.has_constraint_check_keys = has_any_constraint_check;
+        committer.presume_key_not_exists_keys = Some(extra_presume_key_not_exists_keys);
+        committer.for_update_ts_constraints.clone_from(&self.for_update_ts_constraints);
+        committer.stashed_assertion = stashed_assertion;
+        committer.auto_heartbeat_starter = auto_heartbeat_starter;
         if self.is_pipelined() {
-            committer.with_pipelined_commit_detail()
+            committer.use_pipelined_commit_detail();
         } else {
-            committer.with_commit_detail(write_keys, write_size as usize, local_latch_time)
+            // client-go `twoPhaseCommitter.initKeysAndMutations`'
+            // `CommitDetails`: the transaction's write keys and size.
+            committer.detail = Arc::new(Mutex::new(crate::util::CommitDetails {
+                write_keys,
+                write_size: write_size as usize,
+                local_latch_time,
+                ..Default::default()
+            }));
         }
+        committer
     }
 
     fn spawn_pessimistic_initialization_rollback(&self, mutations: Vec<kvrpcpb::Mutation>) {
@@ -6537,8 +6551,35 @@ impl<PdC: PdClient> Transaction<PdC> {
         } else {
             None
         };
-        crate::go::block_on(Box::pin(self.pessimistic_lock_retry_passes(
+        self.pessimistic_lock_retry_passes_blocking(
             std::mem::take(request),
+            answered,
+            timing,
+            decorated_requests,
+            resource_group_tag,
+            resource_group_tagger,
+            source_retry_owner,
+        )
+    }
+
+    /// [`Self::pessimistic_lock_retry_passes`] on the caller's goroutine, in
+    /// a frame of its own: inlined, its future was most of the frame under
+    /// which every lock's first send runs.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn pessimistic_lock_retry_passes_blocking(
+        &self,
+        request: kvrpcpb::PessimisticLockRequest,
+        answered: Option<AnsweredFirstLock<PdC>>,
+        timing: PessimisticLockDispatchTiming,
+        decorated_requests: Option<Arc<Mutex<BTreeMap<Vec<Vec<u8>>, kvrpcpb::PessimisticLockRequest>>>>,
+        resource_group_tag: Vec<u8>,
+        resource_group_tagger: Option<crate::kv::ResourceGroupTagger>,
+        source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
+    ) -> Result<PessimisticLockOutput> {
+        crate::go::block_on(Box::pin(self.pessimistic_lock_retry_passes(
+            request,
             answered,
             timing,
             decorated_requests,
@@ -6598,15 +6639,11 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// from the first send's `answered` plan and answer when there is one,
     /// else from `request`, until an answer that is not a
     /// `PessimisticLockRetry`.
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments)]
     async fn pessimistic_lock_retry_passes(
         &self,
         mut request: kvrpcpb::PessimisticLockRequest,
-        mut answered: Option<(
-            PlanBuilder<PdC, Dispatch<TxnRequest>, NoTarget>,
-            crate::request::plan::FirstAttempt<ResponseWithShard<TxnResponse, TxnShard>>,
-            TxnShard,
-        )>,
+        mut answered: Option<AnsweredFirstLock<PdC>>,
         timing: PessimisticLockDispatchTiming,
         decorated_requests: Option<Arc<Mutex<BTreeMap<Vec<Vec<u8>>, kvrpcpb::PessimisticLockRequest>>>>,
         resource_group_tag: Vec<u8>,
@@ -6650,7 +6687,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             // shard it was sent with.
             let first = first.map(|(first, shard)| {
                 plan.plan_mut().shard = Some(shard);
-                first
+                *first
             });
             let result = if let Some(owner) = source_retry_owner.as_ref() {
                 let plan = plan.retry_multi_region_preserve_results_with_source_retry_owner(
@@ -8889,54 +8926,14 @@ impl<PdC: PdClient> Committer<PdC> {
         self
     }
 
-    fn with_commit_mutation_flags(
-        mut self,
-        flags: Vec<u8>,
-        has_constraint_check_keys: bool,
-        extra_presume_key_not_exists_keys: BTreeSet<Vec<u8>>,
-    ) -> Self {
-        self.mutation_flags = Some(flags);
-        self.has_constraint_check_keys = has_constraint_check_keys;
-        self.presume_key_not_exists_keys = Some(extra_presume_key_not_exists_keys);
-        self
-    }
-
-    fn with_for_update_ts_constraints(mut self, constraints: BTreeMap<Vec<u8>, u64>) -> Self {
-        self.for_update_ts_constraints = constraints;
-        self
-    }
-
-    fn with_stashed_assertion(mut self, assertion: Option<kvrpcpb::AssertionFailed>) -> Self {
-        self.stashed_assertion = assertion;
-        self
-    }
-
-    fn with_auto_heartbeat_starter(mut self, starter: Option<AutoHeartbeatStarter>) -> Self {
-        self.auto_heartbeat_starter = starter;
-        self
-    }
-
-    /// client-go `twoPhaseCommitter.initKeysAndMutations`' `CommitDetails`:
-    /// the transaction's write keys and size.
     /// A pipelined transaction's one committer detail (client-go keeps the
     /// `InitPipelinedMemDB` detail; `Commit` skips `initKeysAndMutations`).
-    fn with_pipelined_commit_detail(mut self) -> Self {
+    fn use_pipelined_commit_detail(&mut self) {
         self.detail = Arc::clone(
             self.pipelined_state
                 .commit_detail
                 .get_or_insert_with(Default::default),
         );
-        self
-    }
-
-    fn with_commit_detail(mut self, write_keys: usize, write_size: usize, local_latch_time: Duration) -> Self {
-        self.detail = Arc::new(Mutex::new(crate::util::CommitDetails {
-            write_keys,
-            write_size,
-            local_latch_time,
-            ..Default::default()
-        }));
-        self
     }
 
     #[inline(never)]
@@ -11720,31 +11717,36 @@ impl<PdC: PdClient> Committer<PdC> {
     /// reach `TxnCommitBatchSize`.
     async fn primary_commit_batch(&self, primary_key: &Key) -> Result<Vec<Key>> {
         let region = self.rpc.region_for_key(primary_key).await?;
-        let mut keys: Vec<Key> = self
+        let mut keys: Vec<&Key> = self
             .mutations
             .iter()
-            .map(|mutation| Key::from(mutation.key.clone()))
+            .map(|mutation| <&Key>::from(&mutation.key))
             .filter(|key| region.contains(key))
             .collect();
-        keys.sort();
+        keys.sort_unstable();
         let limit = if crate::util::eval_failpoint_async("twoPCRequestBatchSizeLimit", crate::util::FailpointValue).await.ok().flatten().is_some() { 1 }
             else { crate::kv::TXN_COMMIT_BATCH_SIZE.load(atomic::Ordering::Relaxed) };
-        let mut batch = Vec::new();
+        let mut start = 0;
         let mut size = 0_u64;
         let mut holds_primary = false;
-        for key in keys {
+        let mut end = 0;
+        for &key in &keys {
             if size >= limit {
                 if holds_primary {
                     break;
                 }
-                batch.clear();
+                start = end;
                 size = 0;
             }
-            size += <&[u8]>::from(&key).len() as u64;
-            holds_primary |= &key == primary_key;
-            batch.push(key);
+            size += <&[u8]>::from(key).len() as u64;
+            holds_primary |= key == primary_key;
+            end += 1;
         }
-        Ok(if holds_primary { batch } else { vec![primary_key.clone()] })
+        Ok(if holds_primary {
+            keys[start..end].iter().map(|&key| key.clone()).collect()
+        } else {
+            vec![primary_key.clone()]
+        })
     }
 
     /// Prepares and commits the primary key, returning the commit version.

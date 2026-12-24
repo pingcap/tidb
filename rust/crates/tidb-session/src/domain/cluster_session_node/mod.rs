@@ -582,7 +582,8 @@ impl ClusterServerSession<'_> {
         // through the DDL (`UnlockTables`), logging a failure. The release
         // runs through the cluster job, never the in-process catalog the
         // driver session would otherwise edit when it drops.
-        if tidb_config::config_tree::config::table_lock_enabled() {
+        // A cross-keyspace session has no Domain to ask for a DDL executor.
+        if self.session.has_locked_tables() && tidb_config::config_tree::config::table_lock_enabled() {
             let held = self.session.get_all_table_locks();
             let failed = self
                 .node
@@ -674,8 +675,6 @@ struct NodeCommitHooks {
 
 /// The node's half of a session's [`NodeCommitHooks`].
 pub(crate) struct NodeCommitShared {
-    /// Go `domain.BindingHandle()`, read at commit.
-    pub(crate) bindings: tidb_domain_core::domain::BindingHandleSlot,
     pub(crate) schema_validator: Option<Arc<SchemaValidator>>,
     /// The node's MDL record and this connection's key in it, where the
     /// tables the transaction skipped MDL on are kept (fd418040e3b).
@@ -758,24 +757,6 @@ impl CommitHooks for NodeCommitHooks {
             .pin_slot
             .get_or_init(|| self.shared.schema_pins.connection(self.shared.connection_id))
             .skipped_mdl_tables()
-    }
-
-    fn binding_records_changed(&self, buffer: &MutationBuffer) -> bool {
-        self.shared.bindings
-            .get()
-            .is_some_and(|bindings| bindings.has_changes(buffer))
-    }
-
-    fn refresh_committed_bindings(&self, changed: bool) {
-        if changed {
-            if let Some(bindings) = self.shared.bindings.get() {
-                if let Err(error) = bindings.reload(false) {
-                    // The commit succeeded. Retain the last image and let the
-                    // lease worker retry; never replay a committed statement.
-                    eprintln!("committed binding cache reload failed: {error}");
-                }
-            }
-        }
     }
 
     /// Go `doCommitWithRetry`'s `tryReplaceWriteConflictError`

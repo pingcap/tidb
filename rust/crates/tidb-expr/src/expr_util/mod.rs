@@ -167,7 +167,7 @@ pub use predicates::{
     remove_mutable_const,
 };
 pub use push_not::{
-    eliminate_no_precision_loss_cast, no_precision_loss_cast_compatible, push_down_not,
+    eliminate_no_precision_loss_cast, eliminate_no_precision_loss_casts, no_precision_loss_cast_compatible, push_down_not,
 };
 pub use substitute::{
     build_not_null_expr, column_substitute, column_substitute_all, column_substitute_impl,

@@ -341,6 +341,8 @@ where
     let mut shards = Vec::new();
     for group in pd_client.group_keys_by_region_blocking::<K, K>(keys.into_iter()) {
         match group {
+            // Most requests stay in one region: its shards are the answer.
+            Ok((keys, region)) if shards.is_empty() => shards = expand(keys, region),
             Ok((keys, region)) => shards.extend(expand(keys, region)),
             Err(error) => shards.push(Err(error)),
         }

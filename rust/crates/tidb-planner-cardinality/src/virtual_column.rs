@@ -17,7 +17,7 @@
 //! estimated from the statistics of the one stored column its generation
 //! expression reads.
 
-use std::collections::{HashMap, HashSet};
+use hashbrown::{HashMap, HashSet};
 
 use tidb_datatype::{Datum, EvalType, FieldTypeCode, FieldTypeFlags};
 use tidb_expr::column::Column;
@@ -43,7 +43,7 @@ pub fn virtual_column_base_column(col: &Column) -> Option<Column> {
     if col.is_hidden || !cast_matches_column_value(col) {
         return None;
     }
-    let cols = tidb_expr::simple_expr::extract_columns(virtual_expr);
+    let cols = tidb_expr::simple_expr::column_refs(virtual_expr);
     let [base] = cols.as_slice() else {
         return None;
     };
@@ -54,7 +54,7 @@ pub fn virtual_column_base_column(col: &Column) -> Option<Column> {
     if pads_trailing_spaces(base_type) && !keeps_trailing_space_equivalence(col, base) {
         return None;
     }
-    Some(base.clone())
+    Some((*base).clone())
 }
 
 /// Go `padsTrailingSpaces`: `tp` is a string type with a PAD SPACE
@@ -269,7 +269,7 @@ pub(crate) fn virtual_column_stats_nodes(
     // collation.
     let pads_base = base.ret_type.as_deref().is_some_and(pads_trailing_spaces);
     for (i, expr) in exprs.iter().enumerate() {
-        let cols = tidb_expr::simple_expr::extract_columns(expr);
+        let cols = tidb_expr::simple_expr::columns_of(std::slice::from_ref(expr));
         // With TopN estimation of string matches disabled, they keep the
         // configured default selectivity.
         let mut usable = !cols.is_empty()
@@ -278,7 +278,7 @@ pub(crate) fn virtual_column_stats_nodes(
             && (!pads_base || ignores_trailing_spaces(expr));
         let mut on_virtual = false;
         let mut vcol_idx: Option<usize> = None;
-        for c in &cols {
+        for &c in &cols {
             if c.unique_id == base.unique_id {
                 continue;
             }

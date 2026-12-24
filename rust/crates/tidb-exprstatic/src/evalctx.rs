@@ -941,7 +941,7 @@ mod tests {
     fn warn_texts(warnings: &[SqlWarn]) -> Vec<(String, String)> {
         warnings
             .iter()
-            .map(|w| (w.level.clone(), w.err.to_string()))
+            .map(|w| (w.level.to_string(), w.err.to_string()))
             .collect()
     }
 

@@ -21,6 +21,7 @@ tidb-mysql = { path = "../tidb-mysql" }
 foldhash.workspace = true
 memchr = "2"
 hashbrown.workspace = true
+smallvec.workspace = true
 
 [[bench]]
 name = "hack"

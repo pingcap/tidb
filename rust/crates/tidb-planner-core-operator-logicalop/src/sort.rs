@@ -43,7 +43,7 @@ use tidb_expression_aggregation::ByItems;
 use tidb_expr::column::Column;
 use tidb_expr::expr_util::predicates::is_runtime_const_expr;
 use tidb_expr::expression::CorrelatedColumn;
-use tidb_expr::simple_expr::{extract_columns, extract_cor_columns};
+use tidb_expr::simple_expr::{column_refs, extract_cor_columns};
 
 use crate::BaseLogicalPlan;
 use tidb_planner_core_base::PossiblePropertiesInfo;
@@ -103,7 +103,7 @@ impl LogicalSort {
     pub fn get_used_cols(&self) -> Vec<Column> {
         let mut used = Vec::new();
         for item in &self.by_items {
-            used.extend(extract_columns(&item.expr));
+            used.extend(column_refs(&item.expr).into_iter().cloned());
         }
         used
     }
@@ -114,10 +114,9 @@ impl LogicalSort {
     ///
     /// The recursion into `children[0]` belongs to the enum-level driver; see
     /// [`crate::LogicalPlan::prune_columns`].
-    pub fn prune_columns_local(&mut self, parent_used_cols: &[Column]) -> Vec<Column> {
-        let (kept, from_items) = prune_by_items(&self.by_items);
+    pub fn prune_columns_local(&mut self, mut used: Vec<Column>) -> Vec<Column> {
+        let (kept, from_items) = prune_by_items(std::mem::take(&mut self.by_items));
         self.by_items = kept;
-        let mut used = parent_used_cols.to_vec();
         used.extend(from_items);
         used
     }
@@ -215,31 +214,29 @@ pub fn get_possible_property_from_by_items(items: &[ByItems]) -> Vec<Column> {
 /// item with no static type is KEPT, which is the direction that cannot silently
 /// drop an ordering.
 #[must_use]
-pub fn prune_by_items(old: &[ByItems]) -> (Vec<ByItems>, Vec<Column>) {
-    let mut by_items = Vec::with_capacity(old.len());
+pub fn prune_by_items(mut by_items: Vec<ByItems>) -> (Vec<ByItems>, Vec<Column>) {
     let mut parent_used_cols = Vec::new();
     let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
-    for item in old {
-        let hash = item.expr.clone().hash_code().to_vec();
+    // A single item has no duplicate.
+    let may_repeat = by_items.len() > 1;
+    by_items.retain_mut(|item| {
         // Go records the hash BEFORE testing, so the first occurrence survives
         // and every later one is pruned.
-        let hash_match = !seen.insert(hash);
-        if hash_match {
-            continue;
+        if may_repeat && !seen.insert(item.expr.hash_code().to_vec()) {
+            return false;
         }
-        let cols = extract_columns(&item.expr);
+        let cols = column_refs(&item.expr);
         if cols.is_empty() {
-            if !is_runtime_const_expr(&item.expr) {
-                by_items.push(item.clone());
-            }
-        } else if item
+            return !is_runtime_const_expr(&item.expr);
+        }
+        let kept = item
             .expr
             .static_type()
-            .is_none_or(|ty| ty.code() != FieldTypeCode::Null)
-        {
-            parent_used_cols.extend(cols);
-            by_items.push(item.clone());
+            .is_none_or(|ty| ty.code() != FieldTypeCode::Null);
+        if kept {
+            parent_used_cols.extend(cols.into_iter().cloned());
         }
-    }
+        kept
+    });
     (by_items, parent_used_cols)
 }

@@ -312,7 +312,7 @@ fn make_cloud_operator(config: &MeteringConfig) -> Result<opendal::Operator, Str
     let map_error =
         |error: opendal::Error| format!("object storage configuration: {}", error.kind());
     // Constructors initialize native HTTP clients while this runtime is entered.
-    let _runtime = RUNTIME.enter();
+    let _runtime = tidb_goruntime::proc::enter(RUNTIME.handle());
     let operator = match config.tp.as_str() {
         "s3" => {
             let mut builder = opendal::services::S3::default().bucket(&config.bucket);

@@ -63,34 +63,30 @@ pub fn split_cnf_items(on_expr: &Expression) -> Vec<Expression> {
     split_normal_form_items(on_expr, "and")
 }
 
-/// Go `SplitCNFItems` when the caller transfers ownership of its expression.
-///
-/// Go hands out expression interfaces without cloning their trees. A Rust
-/// builder can likewise move freshly built conjuncts into their next owner.
-fn into_normal_form_items(on_expr: Expression, func_name: &str) -> Vec<Expression> {
-    // Fast path: non-matching top-level node needs no scratch stack.
-    match &on_expr {
-        Expression::ScalarFunction(function) if function.func_name.lowercase() == func_name => {}
-        _ => return vec![on_expr],
-    }
-    let mut pending = vec![on_expr];
-    let mut items = Vec::with_capacity(2);
-    while let Some(on_expr) = pending.pop() {
-        match on_expr {
-            Expression::ScalarFunction(function) if function.func_name.lowercase() == func_name => {
-                // The stack visits children in Go's left-to-right order.
-                pending.extend(function.args.into_iter().rev());
-            }
-            leaf => items.push(leaf),
-        }
-    }
+/// Go `SplitCNFItems`, taking the expression: a builder moves freshly built
+/// conjuncts into their next owner.
+#[must_use]
+pub fn into_cnf_items(on_expr: Expression) -> Vec<Expression> {
+    let mut items = Vec::new();
+    into_cnf_items_in(on_expr, &mut items);
     items
 }
 
-/// Go `SplitCNFItems`, taking the expression.
-#[must_use]
-pub fn into_cnf_items(on_expr: Expression) -> Vec<Expression> {
-    into_normal_form_items(on_expr, "and")
+/// [`into_cnf_items`] appended to `items`, in Go's left-to-right order.
+pub fn into_cnf_items_in(on_expr: Expression, items: &mut Vec<Expression>) {
+    // An explicit stack, allocated by the first `AND`: the depth of a chain
+    // is the statement's.
+    let mut pending = Vec::new();
+    let mut next = Some(on_expr);
+    while let Some(on_expr) = next {
+        match on_expr {
+            Expression::ScalarFunction(function) if function.func_name.lowercase() == "and" => {
+                pending.extend(function.into_inner().args.into_iter().rev());
+            }
+            leaf => items.push(leaf),
+        }
+        next = pending.pop();
+    }
 }
 
 /// Go `SplitDNFItems` (`expression.go:945`): the disjuncts of `on_expr`.
@@ -207,7 +203,7 @@ fn hash_code_of(expr: &Expression) -> Vec<u8> {
 /// `(a AND b) OR (a AND c)` yields `([a], b OR c)`. When a disjunct consists
 /// only of lifted conjuncts the whole DNF is implied by them, so the remainder
 /// is `None` and the caller deletes the original condition.
-fn extract_filters_from_dnf(dnf_func: &ScalarFunction) -> (Vec<Expression>, Option<Expression>) {
+fn extract_filters_from_dnf(dnf_func: &crate::expression::SharedScalarFunction) -> (Vec<Expression>, Option<Expression>) {
     let dnf_items = flatten_dnf_conditions(dnf_func);
     let mut code_map: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
     let mut hashcode_to_expr: BTreeMap<Vec<u8>, Expression> = BTreeMap::new();

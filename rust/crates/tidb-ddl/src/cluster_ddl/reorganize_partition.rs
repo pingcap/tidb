@@ -728,7 +728,7 @@ pub(super) fn on_reorganize_partition(
             }
             active.job.schema_state = SchemaState::DELETE_ONLY;
             partition.write().ddl_state = SchemaState::DELETE_ONLY;
-            check_table_info_valid(&info)?;
+            check_table_info_or_cancel(active, &info)?;
             let mut write = reorg_table_step(txn, active, database_id, &info, start_ts)?;
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/reorgPartRollback1").is_some_and(|val| val.bool()) {
                 return rollback_reorganize_partition_with_err(

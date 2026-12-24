@@ -16,20 +16,31 @@
 //! used by `CollectPredicateColumnsPoint`.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use hashbrown::HashSet;
 
-use tidb_planner_util::path::AccessPath;
+use tidb_planner_util::path::SharedAccessPath;
 
 use tidb_planner_core_operator_logicalop::data_source::DataSource;
 
 const DEFAULT_MAX_INDEXES: usize = 10;
 
+/// A few distinct column IDs: a query filters and orders by few columns and
+/// an index has few, so membership is a scan.
+type ColumnIds = smallvec::SmallVec<[i64; 8]>;
+
+/// Go's `map[int64]struct{}` insert.
+fn insert_id(ids: &mut ColumnIds, id: i64) {
+    if !ids.contains(&id) {
+        ids.push(id);
+    }
+}
+
 #[derive(Clone)]
 struct IndexWithScore {
-    path: AccessPath,
+    path: SharedAccessPath,
     interesting_count: usize,
-    consecutive_column_ids: Vec<i64>,
-    covered_column_ids: Vec<i64>,
+    consecutive_column_ids: ColumnIds,
+    covered_column_ids: ColumnIds,
     covers_non_discounted: bool,
     is_single_scan: bool,
     columns: usize,
@@ -49,7 +60,7 @@ impl IndexWithScore {
         !self.covers_non_discounted && !self.is_single_scan
     }
 
-    fn covered_key(&self) -> Vec<i64> {
+    fn covered_key(&self) -> ColumnIds {
         let mut key = self.covered_column_ids.clone();
         key.sort_unstable();
         key
@@ -58,9 +69,9 @@ impl IndexWithScore {
 
 /// Equality/IN-bound leading clustered-key columns are redundant access only
 /// when they are the index's entire coverage. They still contribute to scores.
-fn discounted_handle_prefix(source: &DataSource, interesting: &HashSet<i64>) -> HashSet<i64> {
+fn discounted_handle_prefix(source: &DataSource, interesting: &[i64]) -> ColumnIds {
     use tidb_expr::expression::Expression;
-    let mut bound = HashSet::new();
+    let mut bound = ColumnIds::new();
     for cond in &source.pushed_down_conds {
         let Expression::ScalarFunction(sf) = cond else {
             continue;
@@ -68,19 +79,19 @@ fn discounted_handle_prefix(source: &DataSource, interesting: &HashSet<i64>) -> 
         match (sf.func_name.lowercase(), sf.args.as_slice()) {
             ("eq" | "nulleq", [Expression::Column(col), Expression::Constant(_)])
             | ("eq" | "nulleq", [Expression::Constant(_), Expression::Column(col)]) => {
-                bound.insert(col.id);
+                insert_id(&mut bound, col.id);
             }
             ("in", [Expression::Column(col), rest @ ..])
                 if rest
                     .iter()
                     .all(|arg| matches!(arg, Expression::Constant(_))) =>
             {
-                bound.insert(col.id);
+                insert_id(&mut bound, col.id);
             }
             _ => {}
         }
     }
-    let mut key = Vec::new();
+    let mut key = ColumnIds::new();
     if source.pk_is_handle() {
         if let Some(col) = source.table_columns.iter().find(|col| {
             col.ret_type
@@ -91,12 +102,12 @@ fn discounted_handle_prefix(source: &DataSource, interesting: &HashSet<i64>) -> 
         }
     } else if source.is_common_handle() {
         let Some(primary) = source.table_indices().into_iter().find(|index| index.read().primary) else {
-            return HashSet::new();
+            return ColumnIds::new();
         };
         for col in primary.read().columns.iter_deref() {
             let col = col.read();
             let Some(meta) = source.table_columns.get(col.offset as usize) else {
-                return HashSet::new();
+                return ColumnIds::new();
             };
             if col.length > 0 {
                 break;
@@ -111,17 +122,17 @@ fn discounted_handle_prefix(source: &DataSource, interesting: &HashSet<i64>) -> 
 
 fn score_index_path(
     source: &DataSource,
-    path: &AccessPath,
-    interesting_ids: &HashSet<i64>,
-    discounted: &HashSet<i64>,
+    path: &SharedAccessPath,
+    interesting_ids: &[i64],
+    discounted: &[i64],
 ) -> Option<IndexWithScore> {
     let metadata = path.index_info()?;
     let declared = path.full_idx_cols.as_ref();
     let mut score = IndexWithScore {
         path: path.clone(),
         interesting_count: 0,
-        consecutive_column_ids: Vec::new(),
-        covered_column_ids: Vec::new(),
+        consecutive_column_ids: ColumnIds::new(),
+        covered_column_ids: ColumnIds::new(),
         covers_non_discounted: false,
         is_single_scan: path
             .is_single_scan
@@ -155,19 +166,12 @@ fn score_index_path(
             .flatten()
             .map(|(col, _)| col.id)
             .find(|id| interesting_ids.contains(id) && !discounted.contains(id));
-        let mut ids = declared
+        let appended = source.handle_cols_to_append(metadata, declared);
+        let ids = declared
             .iter()
             .map(|col| col.as_ref().map_or(-1, |(col, _)| col.id))
-            .collect::<Vec<_>>();
-        if let Some(columns) = declared.iter().cloned().collect::<Option<Vec<_>>>() {
-            ids.extend(
-                source
-                    .handle_cols_to_append(metadata, &columns)
-                    .iter()
-                    .map(|(col, _)| col.id),
-            );
-        }
-        for (position, id) in ids.into_iter().enumerate() {
+            .chain(appended.iter().map(|(col, _)| col.id));
+        for (position, id) in ids.enumerate() {
             if id < 0 || !interesting_ids.contains(&id) {
                 continue;
             }
@@ -221,10 +225,10 @@ fn select_indexes(
     preferred: Vec<IndexWithScore>,
     maximum: usize,
     only_zero: bool,
-) -> Vec<AccessPath> {
+) -> Vec<tidb_planner_util::path::SharedAccessPath> {
     let mut result = Vec::new();
     let mut seen = HashSet::new();
-    let mut coverage = std::collections::HashMap::<Vec<i64>, Vec<Vec<i64>>>::new();
+    let mut coverage = std::collections::HashMap::<ColumnIds, Vec<ColumnIds>>::new();
     for candidate in preferred {
         if candidate.droppable() {
             continue;
@@ -275,21 +279,20 @@ fn select_indexes(
 #[must_use]
 pub fn prune_indexes_by_where_and_order(
     source: &DataSource,
-    paths: &[AccessPath],
+    paths: &[tidb_planner_util::path::SharedAccessPath],
     threshold: i32,
     prefer_index_merge_by_fix_control: bool,
-) -> Vec<AccessPath> {
+) -> Vec<tidb_planner_util::path::SharedAccessPath> {
     if paths.len() <= 1 || threshold < 0 {
         return paths.to_vec();
     }
 
     let total_path_count = paths.len();
     let only_prune_zero_score = threshold == 0 || threshold as usize > total_path_count;
-    let interesting_ids = source
-        .interesting_columns
-        .iter()
-        .map(|column| column.id)
-        .collect::<HashSet<_>>();
+    let mut interesting_ids = ColumnIds::new();
+    for column in &source.interesting_columns {
+        insert_id(&mut interesting_ids, column.id);
+    }
     let discounted = discounted_handle_prefix(source, &interesting_ids);
     let mut table_paths = Vec::new();
     let mut multi_value_paths = Vec::new();
@@ -445,6 +448,7 @@ mod tests {
     use tidb_expr::column::Column;
 
     use super::*;
+    use tidb_planner_util::path::AccessPath;
 
     fn column(id: i64) -> Column {
         let mut column = Column::new(id, FieldType::new(FieldTypeCode::LongLong));
@@ -493,9 +497,9 @@ mod tests {
             ..DataSource::default()
         };
         source.all_possible_access_paths = vec![
-            AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None),
-            tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()),
-            tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()),
+            AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+            tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into(),
+            tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()).into(),
         ];
         source
     }
@@ -508,8 +512,8 @@ mod tests {
         assert_eq!(
             source.all_possible_access_paths,
             vec![
-                AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None),
-                tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()),
+                AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+                tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into(),
             ]
         );
     }
@@ -542,9 +546,9 @@ mod tests {
         assert_eq!(
             prune_indexes_by_where_and_order(&source, &source.all_possible_access_paths, 1, false),
             vec![
-                AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None),
-                tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()),
-                tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()),
+                AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+                tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()).into(),
+                tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into(),
             ]
         );
     }
@@ -562,8 +566,8 @@ mod tests {
         assert_eq!(
             prune_indexes_by_where_and_order(&source, &source.all_possible_access_paths, 0, false),
             vec![
-                AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None),
-                tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()),
+                AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+                tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()).into(),
             ]
         );
     }
@@ -584,6 +588,7 @@ mod tests {
             .collect());
         source.all_possible_access_paths = std::iter::once(AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None))
         .chain(source.table_indices().iter().map(|index| tidb_planner_util::path::AccessPath::index_path(index.clone())))
+        .map(Into::into)
         .collect();
 
         let pruned = prune_indexes_by_where_and_order(&source, &source.all_possible_access_paths, 1, false);
@@ -592,8 +597,8 @@ mod tests {
             pruned[1..],
             source.table_indices()[..10]
                 .iter()
-                .map(|index| tidb_planner_util::path::AccessPath::index_path(index.clone()))
-                .collect::<Vec<_>>()
+                .map(|index| tidb_planner_util::path::AccessPath::index_path(index.clone()).into())
+                .collect::<Vec<tidb_planner_util::path::SharedAccessPath>>()
         );
     }
     #[test]
@@ -615,7 +620,7 @@ mod tests {
             prune_indexes_by_where_and_order(&source, &source.all_possible_access_paths, 1, false),
             vec![
                 source.all_possible_access_paths[0].clone(),
-                tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone())
+                tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into()
             ]
         );
     }
@@ -670,18 +675,18 @@ mod tests {
                     FieldType::new(FieldTypeCode::LongLong),
                 )),
             ],
-        ).unwrap()];
-        let interesting = HashSet::from([1, 3]);
+        ).unwrap()].into();
+        let interesting = [1, 3];
         let discounted = discounted_handle_prefix(&source, &interesting);
-        assert_eq!(discounted, HashSet::from([3]));
+        assert_eq!(discounted.as_slice(), [3]);
         let a = score_index_path(
             &source,
-            source.path_by_index_id(source.table_indices()[0].read().id).unwrap(),
+            &source.path_by_index_id(source.table_indices()[0].read().id).unwrap().clone().into(),
             &interesting,
             &discounted,
         )
         .unwrap();
-        assert_eq!(a.consecutive_column_ids, vec![1, 3]);
+        assert_eq!(a.consecutive_column_ids.as_slice(), [1, 3]);
         assert_eq!(
             a.score(2),
             50,
@@ -690,12 +695,12 @@ mod tests {
         assert!(!a.droppable());
         let b = score_index_path(
             &source,
-            source.path_by_index_id(source.table_indices()[1].read().id).unwrap(),
+            &source.path_by_index_id(source.table_indices()[1].read().id).unwrap().clone().into(),
             &interesting,
             &discounted,
         )
         .unwrap();
-        assert_eq!(b.covered_column_ids, vec![3]);
+        assert_eq!(b.covered_column_ids.as_slice(), [3]);
         assert!(b.droppable(), "table path serves handle-only access");
         source
             .path_by_index_id_mut(11)
@@ -705,7 +710,7 @@ mod tests {
             .unwrap()[0] = None;
         let missing = score_index_path(
             &source,
-            source.path_by_index_id(source.table_indices()[0].read().id).unwrap(),
+            &source.path_by_index_id(source.table_indices()[0].read().id).unwrap().clone().into(),
             &interesting,
             &discounted,
         )
@@ -723,7 +728,7 @@ mod tests {
         assert_eq!(
             score_index_path(
                 &source,
-                source.path_by_index_id(source.table_indices()[0].read().id).unwrap(),
+                &source.path_by_index_id(source.table_indices()[0].read().id).unwrap().clone().into(),
                 &interesting,
                 &discounted
             )

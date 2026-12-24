@@ -747,7 +747,7 @@ fn row_number_window(allocator: &PlanIdAllocator, name: &str, child: LogicalPlan
         vec![WindowFuncDesc {
             base: BaseFuncDesc {
                 name: name.into(),
-                args: Vec::new(),
+                args: Vec::new().into(),
                 ret_type: int_type(),
             },
         }],
@@ -806,7 +806,7 @@ fn a_row_number_upper_bound_derives_a_topn_under_the_window() {
 fn only_an_enumerated_tiflash_path_refuses_the_derivation() {
     let allocator = PlanIdAllocator::default();
     let ctx = test_context(&allocator);
-    let plan = |paths: Vec<tidb_planner_util::path::AccessPath>| {
+    let plan = |paths: Vec<tidb_planner_util::path::SharedAccessPath>| {
         let mut source = data_source(&allocator, &[1]);
         let LogicalPlan::DataSource(ds) = &mut source else {
             unreachable!()
@@ -825,13 +825,13 @@ fn only_an_enumerated_tiflash_path_refuses_the_derivation() {
     };
     let table = tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None);
 
-    let replica_only = derive_top_n(&ctx, plan(vec![table.clone()]));
+    let replica_only = derive_top_n(&ctx, plan(vec![table.clone().into()]));
     assert_eq!(kind(&replica_only.children()[0].children()[0]), "TopN");
     replica_only.dismantle();
 
     let tiflash_path = derive_top_n(
         &ctx,
-        plan(vec![table, tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiFlash, false, None)]),
+        plan(vec![table.into(), tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiFlash, false, None).into()]),
     );
     assert_eq!(kind(&tiflash_path.children()[0].children()[0]), "DataSource");
     tiflash_path.dismantle();
@@ -982,7 +982,7 @@ fn a_max_min_aggregation_without_a_child_panics_like_gos_direct_index() {
     let max = tidb_expression_aggregation::AggFuncDesc {
         base: BaseFuncDesc {
             name: AGG_FUNC_MAX.into(),
-            args: vec![Expression::Column(column(1))],
+            args: vec![Expression::Column(column(1))].into(),
             ret_type: int_type(),
         },
         mode: tidb_expression_aggregation::AggFunctionMode::Complete,
@@ -1072,7 +1072,7 @@ fn a_selection_over_a_childless_outer_join_panics_when_converting_like_go() {
         "eq",
         int_type(),
         vec![Expression::Column(column(1)), Expression::Column(column(2))],
-    ).unwrap().into_scalar_function().unwrap()];
+    ).unwrap().into_scalar_function().unwrap().into()];
     let plan = selection(&allocator, vec![is_null_const(1)], LogicalPlan::Join(Box::new(join)));
 
     // Go `canConvertAntiJoin` indexes `p.Children()[outerChildIdx]`.
@@ -1155,7 +1155,7 @@ fn distinct_count_column(id: i64) -> tidb_expression_aggregation::AggFuncDesc {
     tidb_expression_aggregation::AggFuncDesc {
         base: tidb_expression_aggregation::BaseFuncDesc {
             name: "count".into(),
-            args: vec![Expression::Column(column(id))],
+            args: vec![Expression::Column(column(id))].into(),
             ret_type: int_type(),
         },
         mode: tidb_expression_aggregation::AggFunctionMode::Complete,
@@ -1192,7 +1192,7 @@ fn a_childless_grouped_aggregation_panics_at_the_covered_check_like_go() {
         vec![tidb_expression_aggregation::AggFuncDesc {
             base: tidb_expression_aggregation::BaseFuncDesc {
                 name: "count".into(),
-                args: vec![Expression::Column(column(1))],
+                args: vec![Expression::Column(column(1))].into(),
                 ret_type: int_type(),
             },
             mode: tidb_expression_aggregation::AggFunctionMode::Complete,

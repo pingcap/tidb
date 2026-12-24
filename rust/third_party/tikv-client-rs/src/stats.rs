@@ -609,10 +609,9 @@ pub fn tikv_stats_with_start(
     )
 }
 
-/// Timing of one logical PD command. Metadata commands observe total duration
-/// on every exit; TSO wait completion selects its success or failure observer.
+/// Timing of one logical PD metadata command, whose total duration is observed
+/// on every exit. A TSO request records its own (`TsFuture::wait`).
 pub struct PdRequestStats {
-    observe_on_drop: bool,
     start: Instant,
     duration: Option<Histogram>,
     failed_duration: Option<Histogram>,
@@ -620,11 +619,6 @@ pub struct PdRequestStats {
 
 impl PdRequestStats {
     pub fn done<R>(&self, result: Result<R>) -> Result<R> {
-        if result.is_ok() && !self.observe_on_drop {
-            if let Some(observer) = &self.duration {
-                observer.observe(self.start.elapsed().as_secs_f64());
-            }
-        }
         if result.is_err() {
             if let Some(observer) = &self.failed_duration {
                 observer.observe(self.start.elapsed().as_secs_f64());
@@ -636,10 +630,8 @@ impl PdRequestStats {
 
 impl Drop for PdRequestStats {
     fn drop(&mut self) {
-        if self.observe_on_drop {
-            if let Some(observer) = &self.duration {
-                observer.observe(self.start.elapsed().as_secs_f64());
-            }
+        if let Some(observer) = &self.duration {
+            observer.observe(self.start.elapsed().as_secs_f64());
         }
     }
 }
@@ -682,10 +674,6 @@ pub fn pd_stats(cmd: &'static str) -> PdRequestStats {
             Some(metrics.cmd_duration_load_keyspace.clone()),
             Some(metrics.cmd_failed_duration_load_keyspace.clone()),
         ),
-        "get_timestamp" => (
-            Some(metrics.cmd_duration_tso.clone()),
-            Some(metrics.cmd_failed_duration_tso.clone()),
-        ),
         "update_gc_safepoint" => (
             Some(metrics.cmd_duration_update_gc_safe_point.clone()),
             Some(metrics.cmd_failed_duration_update_gc_safe_point.clone()),
@@ -707,9 +695,6 @@ pub fn pd_stats(cmd: &'static str) -> PdRequestStats {
         _ => (None, None),
     };
     PdRequestStats {
-        // Go TSO Request.waitCtx selects success/failure separately; metadata
-        // commands defer their total duration even on errors.
-        observe_on_drop: cmd != "get_timestamp",
         start: Instant::now(),
         duration,
         failed_duration,

@@ -576,9 +576,9 @@ impl FieldType {
             flen,
             decimal,
             collation,
-            charset_name: CharsetName::from_static(collation.charset().name()),
+            charset_name: CharsetName::from(collation.charset()),
             named_charset: Some(collation.charset()),
-            collation_name: CharsetName::from_static(collation.name()),
+            collation_name: CharsetName::from(collation),
             elems: GoSharedSlice::default(),
             elems_is_binary_literal: GoSharedSlice::default(),
             array: false,
@@ -797,9 +797,9 @@ impl FieldType {
     /// Replaces the field's registered collation.
     pub fn with_collation(mut self, collation: Collation) -> Self {
         self.collation = collation;
-        self.charset_name = CharsetName::from_static(collation.charset().name());
+        self.charset_name = CharsetName::from(collation.charset());
         self.named_charset = Some(collation.charset());
-        self.collation_name = CharsetName::from_static(collation.name());
+        self.collation_name = CharsetName::from(collation);
         self
     }
 
@@ -1141,9 +1141,9 @@ impl FieldType {
     /// writes the canonical source spellings as well as the cache.
     pub fn set_collation(&mut self, collation: Collation) {
         self.collation = collation;
-        self.charset_name = CharsetName::from_static(collation.charset().name());
+        self.charset_name = CharsetName::from(collation.charset());
         self.named_charset = Some(collation.charset());
-        self.collation_name = CharsetName::from_static(collation.name());
+        self.collation_name = CharsetName::from(collation);
     }
 
     /// Mirrors `FieldType.UpdateFlenAndDecimalUnderLimit`.

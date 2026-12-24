@@ -839,8 +839,8 @@ pub(crate) struct FinalTableReader {
     /// Go `keepOrder`'s `handleCols` over the reader's schema and its
     /// `_tidb_tid` column, which put each task's rows back in `indexOrder`.
     pub keep_order: Option<(tidb_planner_util::handle_cols::HandleCols, Option<usize>)>,
-    /// Go `tableRequest`, built on `Open`.
-    pub table_request: Option<tidb_proto::tipb::DagRequest>,
+    /// Go `tableRequest`, built on `Open` and encoded once for every task.
+    pub table_request: Option<crate::cop_reader::PreparedTableReadDag>,
 }
 
 impl IndexMergeReaderExecutor {
@@ -2340,7 +2340,8 @@ impl FinalTableReader {
         )
             .map_err(crate::builder_utils::plan_exec_error)?;
         table_request.output_offsets = (0..output_len as u32).collect();
-        self.table_request = Some(table_request);
+        self.table_request =
+            Some(crate::cop_reader::PreparedTableReadDag::new(&table_request).map_err(ExecError::internal)?);
         Ok(())
     }
 
@@ -2370,7 +2371,7 @@ impl FinalTableReader {
             .collect::<Result<Vec<_>, ExecError>>()?;
         let table_request = self
             .table_request
-            .clone()
+            .as_ref()
             .ok_or_else(|| ExecError::internal("the index merge reader read before Open"))?;
         crate::table_reader::TableReaderExecutor::build_table_reader_from_handles(
             crate::table_reader::TableReaderForHandles {
@@ -2482,7 +2483,7 @@ pub(crate) struct PartialIndexWorker {
     pub memory_label: i64,
     /// What `Close` reports the index usage of.
     pub table: TableCommon,
-    pub stats: Option<tidb_stmtctx::used_stats::UsedStatsInfoForTable>,
+    pub stats: Option<tidb_stmtctx::used_stats::SharedUsedStatsInfo>,
     pub index_id: i64,
     pub batch_size: usize,
     pub memory: Option<MergeReaderMemory>,
@@ -2733,7 +2734,7 @@ pub(crate) struct PartialTableWorker {
     /// What `Close` reports the clustered index's usage of
     /// (`ReportCopIndexUsageForHandle`), with the readers' cop counts.
     pub table: TableCommon,
-    pub stats: Option<tidb_stmtctx::used_stats::UsedStatsInfoForTable>,
+    pub stats: Option<tidb_stmtctx::used_stats::SharedUsedStatsInfo>,
     pub reported: bool,
 }
 

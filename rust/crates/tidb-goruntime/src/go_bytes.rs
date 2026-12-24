@@ -52,7 +52,7 @@ fn ends_equal<const N: usize>(left: &[u8], right: &[u8]) -> bool {
         && left.last_chunk::<N>() == right.last_chunk::<N>()
 }
 
-#[inline(never)]
+#[inline(never)] // the long case of a short inlined check
 fn equal_blocks(a: &[u8], b: &[u8]) -> bool {
     // Compare whole blocks so the reduction can be vectorized.
     let (left, tail) = a.as_chunks::<256>();

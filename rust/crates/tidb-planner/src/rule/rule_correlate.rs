@@ -276,8 +276,8 @@ fn lift_data_source_conds(ctx: &RuleContext<'_>, mut p: LogicalPlan) -> LogicalP
     if ds.all_conds.is_empty() {
         return p;
     }
-    let conditions = std::mem::take(&mut ds.all_conds);
-    ds.pushed_down_conds = Vec::new();
+    let conditions = std::mem::take(&mut ds.all_conds).into();
+    ds.pushed_down_conds = Default::default();
     let mut sel = LogicalSelection::new(
         BaseLogicalPlan::new(
             ctx.allocator,
@@ -306,7 +306,7 @@ fn reset_stats_for_correlated_ds(p: &mut LogicalPlan) -> bool {
             ds.all_possible_access_paths = ds
                 .all_possible_access_paths
                 .iter()
-                .map(fresh_access_path)
+                .map(|path| fresh_access_path(path).into())
                 .collect();
             ds.possible_access_paths = None;
         }

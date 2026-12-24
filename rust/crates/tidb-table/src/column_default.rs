@@ -651,7 +651,7 @@ fn func_call_default(
         }
         _ => Err(MysqlError::from_terror(
             &tidb_dbterror::ERR_DEF_VAL_GENERATED_NAMED_FUNCTION_IS_NOT_ALLOWED
-                .gen_with_stack_by_args(&[column.into(), lower.into()]),
+                .gen_with_stack_by_args(&[column.into(), name.into()]),
         )),
     }
 }

@@ -634,7 +634,7 @@ fn a_prepared_write_resets_the_previous_statements_phases_in_place() {
     for _ in 0..2 {
         session.execute_prepared_stmt(&prepared, &[tidb_param::PreparedValue::SignedLongLong(1)]).unwrap();
         let spent = session.statement_handles.spent_observation.as_mut().unwrap();
-        assert!(tidb_hack::shared::unique_mut(&mut spent.phases).is_some());
+        assert!(std::sync::Arc::get_mut(&mut spent.phases).is_some());
     }
     session.run("COMMIT").unwrap();
 }

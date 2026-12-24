@@ -43,6 +43,20 @@ use tikv_client::{
 
 use tidb_unistore_tikv::mock_pd::{GcState, GcStatesError, MockPd};
 
+#[cfg(any(test, feature = "test-util"))]
+thread_local! {
+    static TIMESTAMPS_SERVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many timestamps the mock PDs served the calling thread, for tests
+/// that count a statement's round trips: the node's background work asks for
+/// its own on other threads.
+#[cfg(any(test, feature = "test-util"))]
+#[must_use]
+pub fn timestamps_served() -> u64 {
+    TIMESTAMPS_SERVED.get()
+}
+
 /// PD's `constants.MaxKeyspaceID`.
 pub const MAX_KEYSPACE_ID: u32 = 0x00FF_FFFF;
 
@@ -283,6 +297,8 @@ impl RetryClientTrait for PdClient {
 
     /// Go `GetTS`.
     async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp> {
+        #[cfg(any(test, feature = "test-util"))]
+        TIMESTAMPS_SERVED.set(TIMESTAMPS_SERVED.get() + 1);
         let (physical, logical) = self.mock_pd.get_ts();
         Ok(Timestamp {
             physical,

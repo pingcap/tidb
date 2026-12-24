@@ -87,7 +87,7 @@ fn prepare_rewrite(
         return None;
     }
 
-    let mut bottom_group_by = aggregation.group_by_items.clone();
+    let mut bottom_group_by = aggregation.group_by_items.to_vec();
     bottom_group_by.extend(distinct_columns);
 
     let top_schema = aggregation.base.base.schema().cloned()?;
@@ -161,7 +161,7 @@ fn prepare_rewrite(
             top_functions.push(sum);
         } else {
             let mut top_function = function.clone();
-            top_function.base.args = vec![Expression::Column(aggregate_column)];
+            top_function.base.args = vec![Expression::Column(aggregate_column)].into();
             top_functions.push(top_function);
         }
     }
@@ -242,7 +242,7 @@ fn commit_rewrite(
             query_block_offset,
         ),
         prepared.top_functions,
-        aggregation.group_by_items,
+        aggregation.group_by_items.into(),
     );
     top.prefer_agg_to_cop = aggregation.prefer_agg_to_cop;
     top.base

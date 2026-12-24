@@ -72,7 +72,7 @@ fn empty_select() -> SelectStmt {
         limit: None,
         lock: None,
         into_outfile: None,
-        query_block_offset: 0,
+        query_block_offset: tidb_ast::QueryBlockOffset::default(),
         as_view_schema: false,
     }
 }
@@ -412,6 +412,20 @@ fn generated_column_restore_uses_lowercase_keywords() {
         expr.restore_with_flags(flags),
         "case when `a` not between 1 and 2 then `v` collate utf8mb4_bin else 0 end"
     );
+}
+
+/// Go `ValueExpr.Restore` writes these literals as keywords. Generated
+/// expressions use lowercase, including the index expression in error 3761.
+#[test]
+fn literal_keywords_follow_restore_flags() {
+    for (expr, upper, lower) in [
+        (Expr::Null, "NULL", "null"),
+        (Expr::Bool(true), "TRUE", "true"),
+        (Expr::Bool(false), "FALSE", "false"),
+    ] {
+        assert_eq!(expr.restore(), upper);
+        assert_eq!(expr.restore_with_flags(RestoreFlags::KEYWORD_LOWERCASE), lower);
+    }
 }
 
 /// `pkg/parser/ast/expressions_test.go::TestCaseExpr`.

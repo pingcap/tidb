@@ -231,8 +231,14 @@ where
         self.inner.clone().get_timestamp().await
     }
 
-    async fn get_timestamp_async(self: Arc<Self>) -> Result<Timestamp> {
-        self.inner.clone().get_timestamp_async().await
+    // Written out: forwarding needs no future of its own.
+    fn get_timestamp_async<'async_trait>(
+        self: Arc<Self>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Timestamp>> + Send + 'async_trait>>
+    where
+        Self: 'async_trait,
+    {
+        Arc::clone(&self.inner).get_timestamp_async()
     }
 
     async fn get_min_timestamp(self: Arc<Self>) -> Result<Timestamp> {

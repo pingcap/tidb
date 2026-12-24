@@ -716,6 +716,36 @@ pub fn has_any_column(expr: &Expression) -> bool {
     }
 }
 
+/// Whether `pred` holds for a [`Column`] under `expr`: a question about the
+/// columns, without collecting them.
+#[must_use]
+pub fn any_column(expr: &Expression, pred: &dyn Fn(&Column) -> bool) -> bool {
+    match expr {
+        Expression::Column(column) => pred(column),
+        Expression::ScalarFunction(function) => function.get_args().iter().any(|arg| any_column(arg, pred)),
+        _ => false,
+    }
+}
+
+/// [`extract_columns_from_expressions`] borrowed: the same columns in the
+/// same order, for a caller that only reads them.
+#[must_use]
+pub fn columns_of(exprs: &[Expression]) -> ColumnRefs<'_> {
+    let mut result = ColumnRefs::new();
+    for expr in exprs {
+        extract_columns_into(&mut result, expr, None);
+    }
+    distinct_by_unique_id(&mut result);
+    result
+}
+
+/// [`extract_columns`] borrowed: the same columns in the same order, for a
+/// caller that only reads them.
+#[must_use]
+pub fn column_refs(expr: &Expression) -> ColumnRefs<'_> {
+    columns_of(std::slice::from_ref(expr))
+}
+
 /// Go `ExtractColumns` (`util.go:127`): every distinct `*Column` under
 /// `expr`, deduplicated by `UniqueID` and sorted by it.
 ///
@@ -726,26 +756,33 @@ pub fn has_any_column(expr: &Expression) -> bool {
 pub fn extract_columns(expr: &Expression) -> Vec<Column> {
     let mut result = ColumnRefs::new();
     extract_columns_into(&mut result, expr, None);
-    distinct_by_unique_id(result)
+    clone_distinct(result)
 }
 
 /// The columns a walk found, borrowed; inline for an expression's few.
-type ColumnRefs<'a> = smallvec::SmallVec<[&'a Column; 8]>;
+pub type ColumnRefs<'a> = smallvec::SmallVec<[&'a Column; 8]>;
 
 /// Go's `map[UniqueID]*Column` then sort by `UniqueID`: one column per
 /// unique ID -- the last one found, as the map's overwrite keeps -- in ID
-/// order, cloned once into an exactly sized result.
-fn distinct_by_unique_id(mut found: ColumnRefs<'_>) -> Vec<Column> {
+/// order.
+fn distinct_by_unique_id(found: &mut ColumnRefs<'_>) {
     // Stable: equal IDs stay in walk order, so the last of a run is the
     // last found.
     found.sort_by_key(|column| column.unique_id);
-    let mut result = Vec::with_capacity(found.len());
-    for (index, column) in found.iter().enumerate() {
-        if found.get(index + 1).is_some_and(|next| next.unique_id == column.unique_id) {
-            continue;
+    found.dedup_by(|next, kept| {
+        let same = next.unique_id == kept.unique_id;
+        if same {
+            *kept = *next;
         }
-        result.push((*column).clone());
-    }
+        same
+    });
+}
+
+/// [`distinct_by_unique_id`], cloned once into an exactly sized result.
+fn clone_distinct(mut found: ColumnRefs<'_>) -> Vec<Column> {
+    distinct_by_unique_id(&mut found);
+    let mut result = Vec::with_capacity(found.len());
+    result.extend(found.into_iter().cloned());
     result
 }
 
@@ -764,7 +801,7 @@ pub fn extract_columns_from_expressions(
     for expr in exprs {
         extract_columns_into(&mut result, expr, filter);
     }
-    distinct_by_unique_id(result)
+    clone_distinct(result)
 }
 
 /// Go `ExtractCorColumns` (`util.go:140`): the correlated columns under
@@ -1012,7 +1049,7 @@ mod tests {
         // crate is still the Go-`Column`-only spelling (a `ScalarFunction`
         // always answers false), so structural identity is pinned through the
         // hash code, which IS defined over function name plus argument codes.
-        let (Expression::ScalarFunction(mut left), Expression::ScalarFunction(mut right)) =
+        let (Expression::ScalarFunction(left), Expression::ScalarFunction(right)) =
             (expr.clone(), expr2.clone())
         else {
             panic!("`(1+a)*(3+b)` builds a scalar function")

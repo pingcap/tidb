@@ -494,7 +494,7 @@ impl StringSet {
         !self.is_empty() && self.find_bytes(value.as_bytes()).is_some()
     }
 
-    #[inline(never)]
+    #[inline(never)] // the long case of a short inlined check
     fn find_bytes(&self, bytes: &[u8]) -> Option<&GoString> {
         if self.key_filter & string_filter_bit(bytes) == 0 {
             return None;

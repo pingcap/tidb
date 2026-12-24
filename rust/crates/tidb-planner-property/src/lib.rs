@@ -494,7 +494,7 @@ pub fn interpret_vector_search_expr(expr: &tidb_expr::expression::Expression) ->
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VectorProperty {
     /// Vector-search requirement, when present.
-    pub search_info: Option<VSInfo>,
+    pub search_info: Option<Box<VSInfo>>,
     /// Requested TopK count. Go does not include this in property hashing.
     pub top_k: u32,
 }
@@ -679,13 +679,13 @@ pub struct PhysicalProperty {
     pub advisory_sort_items: Vec<SortItem>,
     /// Go `IndexJoinProp`; present only while planning an index join's inner
     /// child and the pass-through operators admitted by Go.
-    pub index_join_prop: Option<IndexJoinRuntimeProp>,
+    pub index_join_prop: Option<std::sync::Arc<IndexJoinRuntimeProp>>,
     /// Prefix-index partial-order request.
     pub partial_order_info: Option<PartialOrderInfo>,
     /// Go `SkipScanInfo`: the request for an ordered, predicate-free TiKV
     /// skip scan; its consumer builds a separate property without it for
     /// the fallback. Not an essential field: callers copy it explicitly.
-    pub skip_scan_info: Option<SkipScanInfo>,
+    pub skip_scan_info: Option<Box<SkipScanInfo>>,
 }
 
 impl Default for PhysicalProperty {
@@ -1392,7 +1392,7 @@ mod skip_scan_info_tests {
             ..PhysicalProperty::default()
         };
         let mut strict = normal.clone_essential_fields();
-        strict.skip_scan_info = Some(SkipScanInfo { target_col: None });
+        strict.skip_scan_info = Some(Box::new(SkipScanInfo { target_col: None }));
         let ordinary_clone = strict.clone_essential_fields();
         assert!(ordinary_clone.skip_scan_info.is_none());
         assert_eq!(normal.hash_code(), ordinary_clone.hash_code());
@@ -1402,14 +1402,14 @@ mod skip_scan_info_tests {
         assert_ne!(strict.hash_code(), other_group.hash_code());
         let mut two_column_prefix = strict.clone();
         two_column_prefix.sort_items = vec![SortItem::new(column(1), false), SortItem::new(column(2), false)];
-        two_column_prefix.skip_scan_info = Some(SkipScanInfo { target_col: Some(column(3)) });
+        two_column_prefix.skip_scan_info = Some(Box::new(SkipScanInfo { target_col: Some(column(3)) }));
         let mut reversed_prefix = two_column_prefix.clone();
         reversed_prefix.sort_items.reverse();
         assert_ne!(two_column_prefix.hash_code(), reversed_prefix.hash_code());
         let mut with_target = strict.clone();
-        with_target.skip_scan_info = Some(SkipScanInfo { target_col: Some(column(2)) });
+        with_target.skip_scan_info = Some(Box::new(SkipScanInfo { target_col: Some(column(2)) }));
         let mut other_target = strict.clone();
-        other_target.skip_scan_info = Some(SkipScanInfo { target_col: Some(column(3)) });
+        other_target.skip_scan_info = Some(Box::new(SkipScanInfo { target_col: Some(column(3)) }));
         assert_ne!(strict.hash_code(), with_target.hash_code());
         assert_ne!(with_target.hash_code(), other_target.hash_code());
         let mut descending_target = with_target.clone();

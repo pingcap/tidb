@@ -51,19 +51,22 @@ use tidb_planner_cascades_base::{new_hash_equaler, Hasher, NIL_FLAG, NOT_NIL_FLA
 /// [`get_used_list`] builds a set of UniqueIDs.
 const USED_LIST_SET_THRESHOLD: usize = 32;
 
+/// [`get_used_list`]'s flags, in place for an ordinary table's columns.
+pub type UsedList = smallvec::SmallVec<[bool; 32]>;
+
 /// One flag per column of `schema`: whether `used_cols` references it. The
 /// second pass is Go's generated-column rule — when a used column is virtual,
 /// every other column with an EQUAL virtual expression and an equal result
 /// type is used too, because they are the same generated value.
 #[must_use]
-pub fn get_used_list(used_cols: &[Column], schema: &Schema) -> Vec<bool> {
+pub fn get_used_list(used_cols: &[Column], schema: &Schema) -> UsedList {
     // Membership is decided by UniqueID only, so a set of UniqueIDs gives
     // the same answer as Schema.Contains, without scanning usedCols for every
     // schema column (93855ad9651). Below the threshold the linear scan avoids
     // building and probing a set.
-    let used_ids: Option<std::collections::HashSet<i64>> = (used_cols.len() >= USED_LIST_SET_THRESHOLD)
+    let used_ids: Option<hashbrown::HashSet<i64>> = (used_cols.len() >= USED_LIST_SET_THRESHOLD)
         .then(|| used_cols.iter().map(|col| col.unique_id).collect());
-    let mut used = vec![false; schema.len()];
+    let mut used: UsedList = smallvec::smallvec![false; schema.len()];
     for i in 0..schema.columns.len() {
         if used[i] {
             continue;

@@ -863,12 +863,12 @@ fn plan_schema(plan: &PhysicalPlan) -> Result<Arc<Schema>, DriverError> {
         .ok_or_else(|| DriverError::unsupported("a physical operator has no schema"))
 }
 
-fn unary_schema(plan: &PhysicalPlan, child: &dyn Executor) -> Schema {
+fn unary_schema(plan: &PhysicalPlan, child: &dyn Executor) -> Arc<Schema> {
     plan.base()
         .base
-        .schema()
+        .schema_shared()
         .cloned()
-        .unwrap_or_else(|| child.schema().clone())
+        .unwrap_or_else(|| Arc::new(child.schema().clone()))
 }
 
 /// Go `retrieveColumnIdxsUsedByChild`: returns the child-column projection
@@ -1060,7 +1060,7 @@ pub(crate) fn correlated_table_range_rebuilder(
         let pk_idx = tidb_table::tables::scan_from_infos::find_primary_index(&table)?;
         let schema_columns = scan.base.base.schema().map_or(&[][..], |schema| &schema.columns[..]);
         let (idx_cols, idx_col_lens) =
-            tidb_planner_util::column::index_info_2_prefix_cols(&scan.columns, schema_columns, &pk_idx.read());
+            tidb_planner_util::column::index_info_2_prefix_cols(&scan.columns, schema_columns, &pk_idx.read()).into_iter().unzip();
         TableRangeHandle::Common(idx_cols, idx_col_lens)
     } else {
         TableRangeHandle::Int(table.get_pk_col_info()?.read().field_type.clone())
@@ -1088,7 +1088,7 @@ pub(crate) fn correlated_table_range_rebuilder(
     }))
 }
 
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn build_table_sample(
     plan: &PhysicalPlan,
     sample: &PhysicalTableSample,
@@ -1312,7 +1312,7 @@ fn memory_table_rows(
     }
 }
 
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn build_mem_table(
     plan: &PhysicalPlan,
     scan: &PhysicalMemTable,
@@ -1584,9 +1584,9 @@ fn resolved_descriptors(descriptors: &[AggFuncDesc], child_schema: &Schema) -> R
                 Expression::Column(column) if column.id == 0 && column.orig_name.is_empty()
             );
         resolved.base.args = if count_star_synthetic {
-            vec![Expression::Constant(tidb_expr::constant::Constant::new_one())]
+            vec![Expression::Constant(tidb_expr::constant::Constant::new_one())].into()
         } else {
-            resolve_expressions(&descriptor.base.args, child_schema)?
+            resolve_expressions(&descriptor.base.args, child_schema)?.into()
         };
         for item in &mut resolved.order_by_items {
             item.expr = resolve_expression(item.expr.clone(), child_schema)?;
@@ -1617,8 +1617,8 @@ fn build_hash_agg_from_child_exec(
     if output_schema.len() != descriptors.len() {
         return Ok(None);
     }
-    let child_schema = child.schema().clone();
-    let group_by = resolve_expressions(group_by, &child_schema)?;
+    let child_schema = child.schema();
+    let group_by = resolve_expressions(group_by, child_schema)?;
     let mut is_unparallel_exec = descriptors.iter().any(|descriptor| !descriptor.order_by_items.is_empty());
     let has_distinct = descriptors.iter().any(|descriptor| descriptor.has_distinct);
     let (partial_concurrency, final_concurrency) = ctx.hashagg_concurrency();
@@ -1626,7 +1626,7 @@ fn build_hash_agg_from_child_exec(
     if final_concurrency == 0 || partial_concurrency == 0 || (final_concurrency == 1 && partial_concurrency == 1) {
         is_unparallel_exec = true;
     }
-    let Some(resolved) = resolved_descriptors(descriptors, &child_schema)? else {
+    let Some(resolved) = resolved_descriptors(descriptors, child_schema)? else {
         return Ok(None);
     };
     let mut partial_agg_funcs = Vec::with_capacity(resolved.len());
@@ -1744,9 +1744,9 @@ fn build_stream_agg_from_child_exec(
     if output_schema.len() != descriptors.len() {
         return Ok(None);
     }
-    let child_schema = child.schema().clone();
-    let group_by = resolve_expressions(group_by, &child_schema)?;
-    let Some(agg_funcs) = go_agg_funcs(descriptors, &child_schema, ctx)? else {
+    let child_schema = child.schema();
+    let group_by = resolve_expressions(group_by, child_schema)?;
+    let Some(agg_funcs) = go_agg_funcs(descriptors, child_schema, ctx)? else {
         return Ok(None);
     };
     let executor_meta = meta(ctx, plan, output_schema);
@@ -1789,7 +1789,7 @@ fn build_stream_agg_from_child_exec(
 /// Go `executorBuilder.buildWindow`: `windows.Build(sctx, v, childExec,
 /// false)` over the window plan, its expressions resolved against the
 /// child's schema (Go `PhysicalWindow.ResolveIndices`).
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn build_window(
     plan: &PhysicalPlan,
     window: &tidb_planner_core_operator_physicalop::PhysicalWindow,
@@ -1798,10 +1798,10 @@ fn build_window(
     state: &mut BuildState,
 ) -> Result<Box<dyn Executor>, DriverError> {
     let child = build_with_state(only_child(plan)?, catalog, ctx, state)?;
-    let child_schema = child.schema().clone();
+    let child_schema = child.schema();
     let output_schema = plan_schema(plan)?;
     let resolve_column = |column: &tidb_expr::column::Column| {
-        match resolve_expression(Expression::Column(column.clone()), &child_schema)? {
+        match resolve_expression(Expression::Column(column.clone()), child_schema)? {
             Expression::Column(column) => Ok(column),
             _ => Err(DriverError::unsupported("a window ORDER BY item is not a column")),
         }
@@ -1809,7 +1809,7 @@ fn build_window(
     let partition_by = window
         .partition_by
         .iter()
-        .map(|item| resolve_expression(Expression::Column(item.col.clone()), &child_schema))
+        .map(|item| resolve_expression(Expression::Column(item.col.clone()), child_schema))
         .collect::<Result<Vec<_>, _>>()?;
     let order_by = window
         .order_by
@@ -1821,7 +1821,7 @@ fn build_window(
         .iter()
         .map(|descriptor| {
             let mut descriptor = descriptor.clone();
-            descriptor.base.args = resolve_expressions(&descriptor.base.args, &child_schema)?;
+            descriptor.base.args = resolve_expressions(&descriptor.base.args, child_schema)?.into();
             Ok(descriptor)
         })
         .collect::<Result<Vec<_>, DriverError>>()?;
@@ -1830,7 +1830,7 @@ fn build_window(
         .clone()
         .map(|mut frame| {
             for bound in frame.start.iter_mut().chain(frame.end.iter_mut()) {
-                bound.calc_funcs = resolve_expressions(&bound.calc_funcs, &child_schema)?;
+                bound.calc_funcs = resolve_expressions(&bound.calc_funcs, child_schema)?;
             }
             Ok::<_, DriverError>(frame)
         })
@@ -2491,7 +2491,7 @@ struct DataReaderBuilder {
     /// the index usage under.
     logical_table_id: i64,
     usage_index_id: Option<i64>,
-    stats: Option<tidb_stmtctx::used_stats::UsedStatsInfoForTable>,
+    stats: Option<tidb_stmtctx::used_stats::SharedUsedStatsInfo>,
     /// Where each task's executors record their basic stats.
     runtime_stats: Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
 }
@@ -2554,7 +2554,7 @@ impl DataReaderBuilder {
             .map(|(off, key)| (*off, key.id))
             .collect();
         key_col_ids.sort_unstable();
-        let table_info = table.read_meta().clone();
+        let table_info = table.read_meta();
         let global_index = usage_index_id.is_some_and(|index_id| {
             table_info.indices.iter_deref().any(|index| index.read().id == index_id && index.read().global)
         });
@@ -2806,7 +2806,7 @@ impl DataReaderBuilder {
                 if let Some(table) = &self.partitioned {
                     // Go `buildPartitionedTableReaderKVRangesForIndexJoin`
                     // over the condition-pruned partitions.
-                    let table_info = table.read_meta().clone();
+                    let table_info = table.read_meta();
                     let used = crate::index_reader::get_partition_ids_after_pruning(
                         &self.is,
                         &table_info,
@@ -2891,7 +2891,7 @@ impl DataReaderBuilder {
         plan_part_info: Option<&tidb_planner_core_operator_physicalop::PhysPlanPartInfo>,
         probes: &tidb_executor_join::index_lookup::IndexJoinProbes,
     ) -> Result<(Vec<i64>, bool, Vec<Option<i64>>), crate::ExecError> {
-        let table_info = table.read_meta().clone();
+        let table_info = table.read_meta();
         let cond_prune_result =
             crate::index_reader::get_partition_ids_after_pruning(&self.is, &table_info, plan_part_info, &self.ctx)?;
         if probes.keys.is_empty() {
@@ -3478,7 +3478,7 @@ fn build_index_look_up_join(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn build_join(
     plan: &PhysicalPlan,
     join_type: LogicalJoinType,
@@ -3670,7 +3670,7 @@ fn is_ga_for_hash_join_v2(join: &tidb_planner_core_operator_physicalop::Physical
 
 /// Go `buildHashJoinFromChildExecs`: the V1 hash join over children already
 /// built.
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn build_hash_join_from_child_execs(
     plan: &PhysicalPlan,
     join: &tidb_planner_core_operator_physicalop::PhysicalHashJoin,
@@ -3713,7 +3713,7 @@ fn build_hash_join_from_child_execs(
 
 /// Go `buildHashJoinV2`: the children, then
 /// [`build_hash_join_v2_from_child_execs`].
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn build_hash_join_v2(
     plan: &PhysicalPlan,
     join: &tidb_planner_core_operator_physicalop::PhysicalHashJoin,
@@ -3992,7 +3992,7 @@ fn build_apply(
         .iter()
         .chain(&apply.hash_join.na_equal_conditions)
         .cloned()
-        .map(Expression::ScalarFunction)
+        .map(Expression::from)
         .map(|condition| resolve_expression(condition, &condition_schema))
         .collect::<Result<Vec<_>, _>>()?;
     conditions.extend(resolve_expressions(
@@ -4294,13 +4294,13 @@ fn point_get_memo(
 }
 
 /// [`point_get_memo`] of a plan's first execution over `table`.
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn compile_point_get_memo(
     memo: &tidb_planner_core_operator_physicalop::ExecMemo,
     schema: &Schema,
     table: &Arc<crate::TableCommon>,
 ) -> Result<Arc<PointGetMemo>, DriverError> {
-    let output = Arc::new(crate::point_get::PointOutput::compile(table, table_output_columns(schema, table)?));
+    let output = Arc::new(crate::point_get::PointOutput::new(table, table_output_columns(schema, table)?));
     let kept = Arc::new(PointGetMemo {
         table: Arc::clone(table),
         output,
@@ -5157,7 +5157,7 @@ fn build_batch_point_get(
     if table.cache_status() == tidb_model::TableCacheStatusType::ENABLE {
         validate_cached_table_schema(&schema)?;
     }
-    let output_columns = table_output_columns(&schema, &table)?;
+    let output = point_output(&batch.exec_memo, &schema, &table)?;
     // Go buildBatchPointGet sizes both capacities to the retained access keys.
     let capacity = batch.ranges.len();
     let executor_meta =
@@ -5181,7 +5181,7 @@ fn build_batch_point_get(
                 point_store(&table, ctx),
                 index_id,
                 index_values,
-                output_columns,
+                output,
                 RowDecodeContext::for_query(ctx),
             )
             .with_partition_names(allowed)
@@ -5232,7 +5232,7 @@ fn build_batch_point_get(
             std::sync::Arc::clone(&table),
             point_store(&table, ctx),
             handles,
-            output_columns,
+            output,
             RowDecodeContext::for_query(ctx),
         )
         .with_partition_ids(partition_ids)
@@ -5499,7 +5499,7 @@ fn build_partial_table_worker(
     })
 }
 
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn build_index_merge_reader(
     plan: &PhysicalPlan,
     reader: &tidb_planner_core_operator_physicalop::PhysicalIndexMergeReader,
@@ -5547,7 +5547,7 @@ fn build_index_merge_reader(
     let client = crate::statement_store(ctx)
         .client()
         .ok_or_else(|| DriverError::unsupported("the store has no coprocessor client"))?;
-    let table_info = table.read_meta().clone();
+    let table_info = table.read_meta();
     // Go `v.HandleCols`.
     let handle_cols = reader
         .handle_cols
@@ -5659,7 +5659,7 @@ fn build_index_merge_reader(
     }
     // Go `buildFinalTableReader`.
     if let PhysicalPlan::TableScan(ts) = table_scan {
-        let table_info = table.read_meta().clone();
+        let table_info = table.read_meta();
         let keep_order = if reader.keep_order {
             // Go `v.HandleCols`, resolved over the reader's schema.
             let handle_cols = reader
@@ -5815,7 +5815,7 @@ fn mem_table_read_of(
     let (db_name, table_name, columns, column_ids, extractor, query_time_range, is_cluster_scan) =
         match plan {
             PhysicalPlan::MemTable(scan) => (
-                &scan.db_name,
+                scan.db_name.to_string(),
                 scan.table.read().name.original().to_owned(),
                 scan.columns
                     .iter()
@@ -5834,8 +5834,8 @@ fn mem_table_read_of(
                         .is_none() =>
             {
                 (
-                    &scan.db_name,
-                    scan.table_name.clone(),
+                    scan.db_name.to_string(),
+                    scan.table_name.to_string(),
                     Vec::new(),
                     plan.schema()
                         .map(|schema| schema.columns.iter().map(|column| column.id).collect())
@@ -5849,8 +5849,8 @@ fn mem_table_read_of(
         };
     Some(crate::mem_table_retrieval::MemTableRead {
         plan_id: plan.id(),
-        db_name: db_name.clone(),
-        table_name: table_name.clone(),
+        db_name,
+        table_name,
         columns,
         column_ids,
         extractor,
@@ -5879,8 +5879,8 @@ fn cluster_table_reader_read(
     }
     Ok(Some(crate::mem_table_retrieval::MemTableRead {
         plan_id: plan.id(),
-        db_name: scan.db_name.clone(),
-        table_name: scan.table_name.clone(),
+        db_name: scan.db_name.to_string(),
+        table_name: scan.table_name.to_string(),
         columns: Vec::new(),
         column_ids: Vec::new(),
         extractor: None,
@@ -5895,7 +5895,7 @@ fn cluster_table_reader_read(
 /// Go `TableReaderExecutor` for a CLUSTER_* table on the `kv.TiDB` store:
 /// its rows are what the TiDBs answer its coprocessor request with, already
 /// shaped by the plans pushed into it.
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn build_cluster_table_reader(
     plan: &PhysicalPlan,
     read: crate::mem_table_retrieval::MemTableRead,
@@ -6211,7 +6211,7 @@ fn build_cte_table(
 }
 
 /// Go `executorBuilder.buildShuffle`.
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn build_shuffle(
     plan: &PhysicalPlan,
     shuffle: &tidb_planner_core_operator_physicalop::PhysicalShuffle,
@@ -6294,7 +6294,7 @@ fn build_shuffle(
 
 /// Go `executorBuilder.buildShuffleReceiverStub`: recover the exact receiver
 /// installed by buildShuffle, independent of the physical plan's ID.
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 pub(crate) fn build_shuffle_receiver_stub(
     stub: &tidb_planner_core_operator_physicalop::PhysicalShuffleReceiverStub,
 ) -> Result<Box<dyn Executor>, DriverError> {
@@ -6521,7 +6521,7 @@ fn exec_handle_cols(
 /// memory table. This node materializes the same rows the session generated
 /// for the statement and the operators the planner pushed into the reader
 /// run above it as ordinary executors, which is what the cop handler does.
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn build_cluster_table_scan(
     plan: &PhysicalPlan,
     scan: &PhysicalTableScan,
@@ -6897,7 +6897,7 @@ fn build_with_state(
             let max_chunk_size = ctx.executor_chunk_sizes().1;
             let init_cap = limit.count.min(max_chunk_size as u64) as usize;
             let executor = LimitExec::new(
-                ExecutorMeta::new(
+                ExecutorMeta::new_shared(
                     schema,
                     i64::from(plan.base().base.id()),
                     init_cap,
@@ -7189,7 +7189,7 @@ fn build_with_state(
 /// needs it.
 fn build_mem_table_reader(
     mem_buf_snap: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>,
-    table: tidb_model::TableInfo,
+    table: tidb_model::GoShared<tidb_model::TableInfo>,
     conditions: Vec<tidb_expr::expression::Expression>,
     schema: &Schema,
     ctx: &crate::StmtContext,
@@ -7210,7 +7210,7 @@ fn build_mem_table_reader(
         } else {
             return Err(crate::ExecError::internal("unexpected union scan children"));
         };
-        let decoder = crate::mem_reader::MemTableDecoder::new(&table, columns, ctx.session_zone());
+        let decoder = crate::mem_reader::MemTableDecoder::new(&table.read(), columns, ctx.session_zone());
         let kv_ranges = kv_ranges
             .iter()
             .map(|range| (range.start_key.clone(), range.end_key.clone()))
@@ -7318,7 +7318,8 @@ fn build_mem_index_merge_reader(
     keep_order: bool,
 ) -> Result<crate::union_scan::BuildAddedRows, DriverError> {
     let conditions = resolve_expressions(&conditions, schema)?;
-    let table_info = table.read_meta().clone();
+    let table_meta = table.meta();
+    let table_info = table.read_meta();
     let columns = merge
         .table_plan
         .as_deref()
@@ -7392,7 +7393,7 @@ fn build_mem_index_merge_reader(
                     false,
                 ))),
                 None => crate::mem_reader::MemReader::Table(Box::new(crate::mem_reader::MemTableReader::new(
-                    crate::mem_reader::MemTableDecoder::new(&table_info, &columns, ctx.session_zone()),
+                    crate::mem_reader::MemTableDecoder::new(&table_meta.read(), &columns, ctx.session_zone()),
                     Vec::new(),
                     conditions.clone(),
                     ctx.clone(),
@@ -7433,7 +7434,7 @@ fn build_mem_index_merge_reader(
             tidb_distsql::table_handles_to_kv_ranges(if partition_mode { 0 } else { physical_table_id }, &handles);
         // Go's memTableReader here keeps no order; the merge sorts.
         let mut mem_tbl_reader = crate::mem_reader::MemTableReader::new(
-            crate::mem_reader::MemTableDecoder::new(&table_info, &columns, ctx.session_zone()),
+            crate::mem_reader::MemTableDecoder::new(&table_meta.read(), &columns, ctx.session_zone()),
             tbl_kv_ranges.into_iter().map(|range| (range.start_key, range.end_key)).collect(),
             conditions.clone(),
             ctx.clone(),
@@ -7452,7 +7453,7 @@ fn build_mem_index_merge_reader(
 /// reads, over its `kvRanges`, each decoded to its `outputColumns`.
 fn build_mem_index_reader(
     mem_buf_snap: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>,
-    table: tidb_model::TableInfo,
+    table: &tidb_model::TableInfo,
     index_id: i64,
     conditions: Vec<tidb_expr::expression::Expression>,
     schema: &Schema,
@@ -7466,7 +7467,7 @@ fn build_mem_index_reader(
         .find(|index| index.read().id == index_id)
         .map(|index| index.read().clone())
         .ok_or_else(|| DriverError::unsupported("a union scan's index is absent from its table"))?;
-    let meta = crate::mem_reader::IndexDecodeMeta::new(&table, &index, tidb_datatype::new_collation_enabled());
+    let meta = crate::mem_reader::IndexDecodeMeta::new(table, &index, tidb_datatype::new_collation_enabled());
     // Go `us.physTblIDIdx`: the last `_tidb_tid` column.
     let phys_tbl_id_idx =
         schema.columns.iter().rposition(|column| column.id == tidb_model::column::EXTRA_PHYS_TBL_ID);
@@ -7505,7 +7506,7 @@ fn build_mem_index_reader(
 /// its `columns`.
 fn build_mem_index_lookup_reader(
     mem_buf_snap: Arc<tidb_kv::mem_buffer::MemBufferSnapshot>,
-    table: tidb_model::TableInfo,
+    table: tidb_model::GoShared<tidb_model::TableInfo>,
     index_id: i64,
     conditions: Vec<tidb_expr::expression::Expression>,
     schema: &Schema,
@@ -7514,12 +7515,13 @@ fn build_mem_index_lookup_reader(
 ) -> Result<crate::union_scan::BuildAddedRows, DriverError> {
     let conditions = resolve_expressions(&conditions, schema)?;
     let index = table
+        .read()
         .indices
         .iter_deref()
         .find(|index| index.read().id == index_id)
         .map(|index| index.read().clone())
         .ok_or_else(|| DriverError::unsupported("a union scan's index is absent from its table"))?;
-    let meta = crate::mem_reader::IndexDecodeMeta::new(&table, &index, tidb_datatype::new_collation_enabled());
+    let meta = crate::mem_reader::IndexDecodeMeta::new(&table.read(), &index, tidb_datatype::new_collation_enabled());
     let ctx = ctx.clone();
     Ok(Box::new(move |child: &mut dyn Executor, compare: &crate::union_scan::CompareExec| {
         let internal = |error: crate::mem_reader::MemReaderError| crate::ExecError::internal(format!("{error:?}"));
@@ -7579,7 +7581,7 @@ fn build_mem_index_lookup_reader(
         }
         // Go reverses the ranges for a descending read; `MemTableReader::new`
         // does that.
-        let decoder = crate::mem_reader::MemTableDecoder::new(&table, columns, ctx.session_zone());
+        let decoder = crate::mem_reader::MemTableDecoder::new(&table.read(), columns, ctx.session_zone());
         let mut mem_reader = crate::mem_reader::MemTableReader::new(
             decoder,
             tbl_kv_ranges,
@@ -8015,7 +8017,7 @@ fn build_union_scan_from_reader(
         )?,
         PhysicalPlan::IndexLookUpReader(_) => build_mem_index_lookup_reader(
             Arc::clone(&mem_snapshot),
-            table.read_meta().clone(),
+            table.meta(),
             reader.index_id.ok_or_else(|| DriverError::unsupported("an index lookup's union scan has no index"))?,
             union_scan_conditions,
             &schema,
@@ -8024,7 +8026,7 @@ fn build_union_scan_from_reader(
         )?,
         PhysicalPlan::IndexReader(_) => build_mem_index_reader(
             Arc::clone(&mem_snapshot),
-            table.read_meta().clone(),
+            &table.read_meta(),
             reader.index_id.ok_or_else(|| DriverError::unsupported("an index reader's union scan has no index"))?,
             union_scan_conditions,
             &schema,
@@ -8033,7 +8035,7 @@ fn build_union_scan_from_reader(
         )?,
         _ => build_mem_table_reader(
             Arc::clone(&mem_snapshot),
-            table.read_meta().clone(),
+            table.meta(),
             union_scan_conditions,
             &schema,
             ctx,
@@ -8166,39 +8168,34 @@ fn result_columns(
     schema: &Schema,
     output_names: &[tidb_datatype::FieldName],
 ) -> super::record_set::ResultColumns {
-    let expression_names = select
-        .fields
-        .fields()
-        .iter()
-        .enumerate()
-        .filter_map(|(index, field)| match field {
-            tidb_ast::SelectField::Expr { expr, alias } => {
-                Some(alias.as_deref().map(str::to_owned).unwrap_or_else(|| {
-                    super::default_field_display_name(&select.fields, index, expr)
-                }))
-            }
+    let fields = select.fields.fields();
+    // Without a wildcard each expression names its own column. A wildcard's
+    // name is not in the AST: it belongs to the relation the `*` expands to.
+    // Go reads it from the logical plan's `OutputNames` captured before
+    // optimization (`planner/optimize.go:525`), because projection
+    // elimination can leave the physical root without the naming projection.
+    let expressions = fields.iter().filter(|field| matches!(field, tidb_ast::SelectField::Expr { .. })).count();
+    let mut expression_names = (expressions == schema.len()).then(|| {
+        fields.iter().enumerate().filter_map(|(index, field)| match field {
+            tidb_ast::SelectField::Expr { expr, alias } => Some(match alias {
+                Some(alias) => alias.to_string(),
+                None => super::default_field_display_name(&select.fields, index, expr),
+            }),
             tidb_ast::SelectField::Wildcard(_) => None,
         })
-        .collect::<Vec<_>>();
+    });
     schema
         .columns
         .iter()
         .enumerate()
         .map(|(index, column)| {
-            let name = if expression_names.len() == schema.len() {
-                expression_names[index].clone()
-            } else {
-                // A wildcard's name is not in the AST: it belongs to the
-                // relation the `*` expands to. Go reads it from the logical
-                // plan's `OutputNames` captured before optimization
-                // (`planner/optimize.go:525`), because projection elimination
-                // can leave the physical root without the naming projection.
+            let name = expression_names.as_mut().and_then(Iterator::next).unwrap_or_else(|| {
                 output_names
                     .get(index)
                     .map(|field| field.names.column.original.to_string())
                     .filter(|name| !name.is_empty())
                     .unwrap_or_else(|| schema_column_name(column, index))
-            };
+            });
             let field_type = column
                 .ret_type
                 .as_deref()

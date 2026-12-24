@@ -345,6 +345,35 @@ fn an_index_read_and_a_table_scan_agree_over_unsigned_keys() {
     );
 }
 
+/// The generated partition column from integrationtest/globalindex/misc.
+#[test]
+fn global_index_point_update_moves_the_record_between_partitions() {
+    let (stack, _users) =
+        cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    let mut session = stack.factory.open_session(session_context(142)).unwrap();
+    rows(&mut session, "USE test");
+    rows(
+        &mut session,
+        "CREATE TABLE t (a VARCHAR(10), b VARCHAR(1) AS (SUBSTR(a,1,1)) VIRTUAL, UNIQUE INDEX (a) GLOBAL) \
+         PARTITION BY LIST COLUMNS(b) (PARTITION p0 VALUES IN ('a','c'), PARTITION p1 VALUES IN ('b','d'))",
+    );
+    rows(&mut session, "INSERT INTO t (a) VALUES ('aaa'),('abc'),('acd')");
+    // Without partition statistics the optimizer can choose a scan.
+    rows(&mut session, "ANALYZE TABLE t");
+    assert_eq!(displayed(rows(&mut session, "SELECT * FROM t WHERE a='abc'")), [["abc", "a"]]);
+    // A pessimistic writer requests the physical ID for the row lock.
+    rows(&mut session, "BEGIN PESSIMISTIC");
+    let plan = displayed(rows(&mut session, "EXPLAIN UPDATE t SET a='bbb' WHERE a='aaa'"));
+    assert!(plan.iter().any(|row| row[0].contains("Point_Get")), "{plan:?}");
+    rows(&mut session, "UPDATE t SET a='bbb' WHERE a='aaa'");
+    rows(&mut session, "COMMIT");
+    rows(&mut session, "ADMIN CHECK TABLE t");
+    assert_eq!(displayed(rows(&mut session, "SELECT a FROM t PARTITION (p0) ORDER BY a")), [["abc"], ["acd"]]);
+    assert_eq!(displayed(rows(&mut session, "SELECT a FROM t PARTITION (p1)")), [["bbb"]]);
+    assert_eq!(displayed(rows(&mut session, "SELECT * FROM t WHERE a='bbb'")), [["bbb", "b"]]);
+    assert!(rows(&mut session, "SELECT * FROM t WHERE a='aaa'").is_empty());
+}
+
 /// Pinned `globalstats.TestGlobalIndexStatistics`: all three ANALYZE forms
 /// populate a partitioned table's global unique-index statistics and the
 /// optimizer uses the global index across every partition.

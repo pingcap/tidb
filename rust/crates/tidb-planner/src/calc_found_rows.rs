@@ -68,6 +68,7 @@ fn cant_use_option_here() -> PlanError {
 /// Go `newFoundRowsPreprocessor`'s two answers: the SELECT where the
 /// modifier is allowed (by address, as Go compares nodes), and why that
 /// placement has no native count plan.
+#[derive(Default)]
 pub(crate) struct FoundRowsPlacement {
     /// Go `allowedSelect`.
     pub(crate) allowed_select: Option<*const SelectStmt>,

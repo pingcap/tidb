@@ -39,7 +39,7 @@ const GO_EMPTY_PARTITION_INFO_SIZE: i64 = 96;
 pub struct PhysPlanPartInfo {
     /// Go `PruningConds`: kept for a partitioned table, the only reader
     /// (the executor's partition pruning).
-    pub pruning_conds: Vec<Expression>,
+    pub pruning_conds: tidb_expr::expression::SharedConditions,
     /// `MemoryUsage` of Go's `PruningConds`, which the plan cache charges for
     /// every table, partitioned or not.
     pub pruning_conds_memory: i64,
@@ -65,7 +65,7 @@ impl PhysPlanPartInfo {
             .as_ref()
             .is_some_and(|info| info.read().get_partition_info().is_some());
         Arc::new(Self {
-            pruning_conds: if partitioned { ds.all_conds.clone() } else { Vec::new() },
+            pruning_conds: if partitioned { ds.all_conds.clone() } else { Default::default() },
             pruning_conds_memory: ds.all_conds.iter().map(Expression::memory_usage).sum(),
             partition_names: ds
                 .partition_names
@@ -191,7 +191,7 @@ mod tests {
             column
         };
         ds.table_columns = Arc::new(vec![column(1), column(2), column(tidb_model::column::EXTRA_HANDLE_ID)]);
-        ds.db_name = "Test".to_owned();
+        ds.db_name = "Test".to_owned().into();
 
         let ci_str = |original: &str, lower: &str| 32 + (original.len() + lower.len()) as i64;
         let (database, table) = (ci_str("Test", "test"), ci_str("T1", "t1"));

@@ -74,7 +74,7 @@ struct BrStorage {
 }
 
 /// Go `GetSnapshot(kv.NewVersion(ts))`: a read-only transaction at `ts`.
-struct BrSnapshot(Option<TikvTxn<tikv_client::PdRpcClient>>);
+struct BrSnapshot(Option<Box<TikvTxn<tikv_client::PdRpcClient>>>);
 
 impl BrSnapshot {
     fn txn(&mut self) -> &mut TikvTxn<tikv_client::PdRpcClient> {

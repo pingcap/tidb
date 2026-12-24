@@ -226,3 +226,18 @@ fn test_table_partition_comment_payload() {
         [tidb_ast::TableOption::Comment(comment)] if comment == "check"
     ));
 }
+
+#[test]
+fn range_bound_default_reports_the_following_token() {
+    for sql in [
+        "create table t (a int) partition by range (a) (partition p0 values less than (default))",
+        "create table t (a int) partition by range columns (a) (partition p0 values less than (default  ))",
+        "alter table t add partition (partition p0 values less than (default))",
+    ] {
+        let error = parse(sql).unwrap_err();
+        assert_eq!(&sql[error.near_offset..], "))", "{sql}");
+        assert_eq!(error.offset, sql.len() - 1, "{sql}");
+    }
+    // Go parses DEFAULT(column) as an expression. DDL checks its suitability.
+    parse("alter table t add partition (partition p0 values less than (default(a)))").unwrap();
+}

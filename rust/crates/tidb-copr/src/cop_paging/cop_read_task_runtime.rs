@@ -103,6 +103,8 @@ struct InFlightCopReadTask {
     prepared: Arc<PreparedCopReadTask>,
     lookup: Option<CoprCacheLookup>,
     logical_task_index: usize,
+    // Keep the boxes from the wire until the parent publishes its stats.
+    merged_details: Box<[Box<tidb_proto::kvrpcpb::ExecDetailsV2>]>,
 }
 
 struct LogicalCopReadTask {
@@ -138,7 +140,7 @@ fn collect_cop_runtime_stats_from_parts(
     exec_details: Option<&tidb_proto::kvrpcpb::ExecDetails>,
     is_cache_hit: bool,
     callee_address: &str,
-) -> tidb_kv::ResponseRuntimeStats {
+) -> Box<tidb_kv::ResponseRuntimeStats> {
     let mut scan = tikv_client::util::ScanDetail::default();
     let mut time = tikv_client::util::TimeDetail::default();
     let mut read_pool_task_details = None;
@@ -162,7 +164,7 @@ fn collect_cop_runtime_stats_from_parts(
             scan.total_keys = write.total;
         }
     }
-    tidb_kv::ResponseRuntimeStats {
+    Box::new(tidb_kv::ResponseRuntimeStats {
         callee_address: callee_address.to_owned(),
         scan_detail: Some(scan),
         time_detail: time,
@@ -171,7 +173,7 @@ fn collect_cop_runtime_stats_from_parts(
         // a hit the cache restores (an unrestorable one fails the task).
         copr_cache_hit: is_cache_hit,
         ..tidb_kv::ResponseRuntimeStats::default()
-    }
+    })
 }
 
 impl CopReadTaskResponse {
@@ -268,7 +270,7 @@ impl CopReadTaskResponse {
     /// deprecated `ExecDetails` contributes its time detail and the write
     /// column family's scan counts.
     #[must_use]
-    pub fn collect_cop_runtime_stats(&self, callee_address: &str) -> tidb_kv::ResponseRuntimeStats {
+    pub fn collect_cop_runtime_stats(&self, callee_address: &str) -> Box<tidb_kv::ResponseRuntimeStats> {
         collect_cop_runtime_stats_from_parts(
             self.response.exec_details_v2.as_deref(),
             self.response.exec_details.as_ref(),
@@ -656,10 +658,13 @@ impl CopReadTaskRuntime {
         attempt_id: u64,
     ) -> Result<Arc<PreparedCopReadTask>, CopReadTaskError> {
         if let Some(index) = self.deferred.remove(&attempt_id) {
-            let task = &self.tasks[index].task;
+            let task = &mut self.tasks[index].task;
             let ranges = task.ranges.clone();
             let paging_size = task.paging_size;
-            self.prepare_attempt_with_id(index, ranges, paging_size, attempt_id)?;
+            // The first attempt takes the batched children with it: once
+            // answered, the parent no longer carries them.
+            let batched = std::mem::take(&mut task.batch_task_list);
+            self.prepare_attempt_with_id(index, ranges, paging_size, attempt_id, batched)?;
         }
         self.prepared_attempt_shared(attempt_id)
             .ok_or(CopReadTaskError::UnmatchedResponse)
@@ -853,11 +858,31 @@ impl CopReadTaskRuntime {
         attempt_id: u64,
         response: impl Into<CopReadTaskResponse>,
         process_time_nanos: Option<i64>,
-        runtime: Option<tidb_kv::ResponseRuntimeStats>,
+        mut runtime: Option<Box<tidb_kv::ResponseRuntimeStats>>,
         now: Duration,
     ) -> Result<CopReadAcceptedResponse, CopReadTaskError> {
         let (prepared, lookup, logical_task_index) = {
             let in_flight = self.require_in_flight(attempt_id)?;
+            // A merged child has no result of its own. Report its work on
+            // the parent sample, without counting another RPC or backoff.
+            if let Some(stats) = &mut runtime {
+                for details in &in_flight.merged_details {
+                    stats
+                        .scan_detail
+                        .get_or_insert_with(Default::default)
+                        .merge_from_pb(details.scan_detail_v2.as_ref());
+                    stats.time_detail.merge_from_pb(
+                        details.time_detail_v2.as_ref(),
+                        details.time_detail.as_ref(),
+                    );
+                    if let Some(pool) = details.read_pool_task_details.as_ref() {
+                        stats
+                            .read_pool_task_details
+                            .get_or_insert_with(Default::default)
+                            .merge_from_pb(Some(pool));
+                    }
+                }
+            }
             (
                 in_flight.prepared.clone(),
                 in_flight.lookup.clone(),
@@ -1238,34 +1263,39 @@ impl CopReadTaskRuntime {
         if prepared.task.batch_task_list.is_empty() {
             return Ok(Vec::new());
         }
-        let mut pending: BTreeMap<u64, RegionTaskEnvelope> = prepared
-            .task
-            .batch_task_list
-            .iter()
-            .map(|task| (task.task_id, task.clone()))
-            .collect();
+        // In task-id order, as they were batched.
+        let mut pending: Vec<&RegionTaskEnvelope> = prepared.task.batch_task_list.iter().collect();
         self.tasks[logical_task_index].task.batch_task_list.clear();
         let batched = pending.len();
         let mut remains = Vec::new();
-        let mut answered = Vec::new();
+        let mut answered = Vec::with_capacity(batched);
+        let mut merged_details = Vec::new();
         for batch in batch_responses {
-            let task = pending.remove(&batch.task_id).ok_or_else(|| {
-                CopReadTaskError::OtherError(format!("task id {} not found", batch.task_id))
-            })?;
+            let task = pending
+                .iter()
+                .position(|task| task.task_id == batch.task_id)
+                .map(|index| pending.remove(index))
+                .ok_or_else(|| CopReadTaskError::OtherError(format!("task id {} not found", batch.task_id)))?;
+            // Go handleBatchCopResponse consumes a merge acknowledgement
+            // by task ID. Its samples are already in the parent's data.
+            if batch.data_merged_into_response {
+                merged_details.extend(batch.exec_details_v2);
+                continue;
+            }
             let region_error = batch.region_error.or_else(|| {
                 tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/batchCopRegionError")
                     .map(|_| Box::default())
             });
             if let Some(region_error) = &region_error {
                 remains.push(BatchedRemain {
-                    task,
+                    task: task.clone(),
                     cause: BatchedRemainCause::RegionError(format!("{region_error:?}")),
                 });
                 continue;
             }
             if let Some(lock) = batch.locked {
                 remains.push(BatchedRemain {
-                    task,
+                    task: task.clone(),
                     cause: BatchedRemainCause::Locked(lock),
                 });
                 continue;
@@ -1295,8 +1325,14 @@ impl CopReadTaskRuntime {
             );
             answered.push((batch.data, batch.exec_details_v2, runtime));
         }
-        remains.extend(pending.into_values().map(|task| BatchedRemain {
-            task,
+        if !merged_details.is_empty() {
+            self.in_flight
+                .get_mut(&attempt_id)
+                .ok_or(CopReadTaskError::UnmatchedResponse)?
+                .merged_details = merged_details.into_boxed_slice();
+        }
+        remains.extend(pending.into_iter().map(|task| BatchedRemain {
+            task: task.clone(),
             cause: BatchedRemainCause::Unanswered,
         }));
         // Go `handleBatchCopResponse`'s deferred count: every batched task
@@ -1429,7 +1465,8 @@ impl CopReadTaskRuntime {
     ) -> Result<u64, CopReadTaskError> {
         let attempt_id = self.next_attempt_id;
         self.next_attempt_id = self.next_attempt_id.saturating_add(1);
-        self.prepare_attempt_with_id(logical_task_index, ranges, paging_size, attempt_id)
+        let batched = self.tasks[logical_task_index].task.batch_task_list.clone();
+        self.prepare_attempt_with_id(logical_task_index, ranges, paging_size, attempt_id, batched)
     }
 
     fn prepare_attempt_with_id(
@@ -1438,8 +1475,10 @@ impl CopReadTaskRuntime {
         ranges: KeyRanges,
         paging_size: u64,
         attempt_id: u64,
+        batched: Vec<RegionTaskEnvelope>,
     ) -> Result<u64, CopReadTaskError> {
-        let mut task = self.tasks[logical_task_index].task.clone();
+        let mut task = self.tasks[logical_task_index].task.without_batched();
+        task.batch_task_list = batched;
         task.ranges = ranges.clone();
         task.paging_size = paging_size;
         let page_index = allocate_paging_task_index(
@@ -1498,6 +1537,7 @@ impl CopReadTaskRuntime {
                 prepared,
                 lookup,
                 logical_task_index,
+                merged_details: Box::default(),
             },
         );
         Ok(attempt_id)
@@ -1608,8 +1648,8 @@ fn validate_topology(topology: &[RegionTaskTopology]) -> Result<(), CopReadTaskE
         if !region.end_key.is_empty() && region.start_key >= region.end_key {
             return Err(CopReadTaskError::InvalidTopology);
         }
-        if previous_start.is_some_and(|start| start >= region.start_key.as_slice())
-            || previous_end.is_some_and(|end| end.is_empty() || end > region.start_key.as_slice())
+        if previous_start.is_some_and(|start| start >= &*region.start_key)
+            || previous_end.is_some_and(|end| end.is_empty() || end > &*region.start_key)
         {
             return Err(CopReadTaskError::InvalidTopology);
         }
@@ -1630,9 +1670,9 @@ fn bucket_keys_are_current(region: &RegionTaskTopology) -> bool {
         return false;
     }
     region.bucket_keys.iter().enumerate().all(|(index, key)| {
-        key.as_slice() > region.start_key.as_slice()
-            && (region.end_key.is_empty() || key.as_slice() < region.end_key.as_slice())
-            && (index == 0 || region.bucket_keys[index - 1].as_slice() < key.as_slice())
+        **key > *region.start_key
+            && (region.end_key.is_empty() || **key < *region.end_key)
+            && (index == 0 || region.bucket_keys[index - 1] < *key)
     })
 }
 
@@ -1647,8 +1687,8 @@ mod tests {
         let topology: Vec<_> = (0..64)
             .map(|i| RegionTaskTopology {
                 region_id: i + 1,
-                start_key: key(i),
-                end_key: key(i + 1),
+                start_key: key(i).into(),
+                end_key: key(i + 1).into(),
                 ..Default::default()
             })
             .collect();
@@ -1711,6 +1751,131 @@ mod tests {
     }
 
     #[test]
+    fn merged_analyze_children_publish_only_the_parent_and_unmerged_results() {
+        use super::*;
+        use crate::region_task::{RegionTaskEpoch, RegionTaskPeer};
+        use tidb_proto::coprocessor::StoreBatchTaskResponse;
+        use tidb_proto::kvrpcpb::{ExecDetailsV2, ScanDetailV2};
+
+        let key = |i: u64| format!("{i:08}").into_bytes();
+        let topology: Vec<_> = (0..4)
+            .map(|i| RegionTaskTopology {
+                region_id: i + 1,
+                region_epoch: Some(RegionTaskEpoch::default()),
+                peer: Some(RegionTaskPeer {
+                    id: i + 1,
+                    store_id: 1,
+                    ..Default::default()
+                }),
+                start_key: key(i).into(),
+                end_key: key(i + 1).into(),
+                store_batch_eligible: true,
+                ..Default::default()
+            })
+            .collect();
+        let mut metadata = KvRequestMetadata::default();
+        metadata.request_type = RequestType::Analyze;
+        metadata.paging.enabled = false;
+        metadata.store_type = StoreType::TiKv;
+        metadata.data = Some(vec![42; 16].into());
+        metadata.start_ts = 100;
+        metadata.store_batch_size = 3;
+        metadata.allow_batch_task_data_merge = true;
+        metadata.keep_order = false;
+        metadata.allow_unordered_response = true;
+        let examined = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        metadata.max_keys_read_counter = Some(examined.clone());
+        metadata.key_ranges = Some(
+            PartitionedKeyRanges::new_non_partitioned(vec![KeyRange {
+                start_key: key(0).into(),
+                end_key: key(4).into(),
+            }])
+            .into(),
+        );
+        for owned in [false, true] {
+            let mut runtime = CopReadTaskRuntime::prepare(
+                &metadata,
+                &topology,
+                None,
+                ReadEngineGeneration::Classic,
+                0,
+            )
+            .unwrap();
+            let parent = &runtime.prepared[0];
+            let attempt = parent.attempt_id;
+            let id = parent.logical_task_id;
+            let children = &parent.task.batch_task_list;
+            assert_eq!(children.len(), 3);
+            let mut response = CoprocessorResponse {
+                data: b"parent".to_vec().into(),
+                batch_responses: vec![
+                    StoreBatchTaskResponse {
+                        task_id: children[0].task_id,
+                        data_merged_into_response: true,
+                        exec_details_v2: Some(Box::new(ExecDetailsV2 {
+                            scan_detail_v2: Some(ScanDetailV2 {
+                                processed_versions: 7,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    },
+                    StoreBatchTaskResponse {
+                        task_id: children[1].task_id,
+                        data: b"child".to_vec().into(),
+                        ..Default::default()
+                    },
+                    // An empty payload alone does not imply a merge.
+                    StoreBatchTaskResponse {
+                        task_id: children[2].task_id,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            };
+            let remains = if owned {
+                runtime.accept_batch_responses_owned(attempt, &mut response, "store")
+            } else {
+                runtime.accept_batch_responses(attempt, &response, "store")
+            }
+            .unwrap();
+            assert!(remains.is_empty());
+            let counts = runtime.store_batch_counts();
+            assert_eq!(counts.batched.load(Ordering::Relaxed), 3);
+            assert_eq!(counts.fallback.load(Ordering::Relaxed), 0);
+            runtime
+                .accept_response_with_runtime(
+                    attempt,
+                    response,
+                    None,
+                    Some(Default::default()),
+                    Duration::ZERO,
+                )
+                .unwrap();
+            let mut results = Vec::new();
+            let mut keys = 0;
+            loop {
+                let (event, _) = runtime.next_response(id).unwrap();
+                match event {
+                    ResponseChannelEvent::ResultWithRuntime {
+                        result,
+                        runtime_stats,
+                    } => {
+                        results.push(result.to_vec());
+                        keys += runtime_stats.scan_detail.unwrap_or_default().processed_keys;
+                    }
+                    ResponseChannelEvent::Closed => break,
+                    _ => panic!("expected only response data and execution details"),
+                }
+            }
+            assert_eq!(results, [b"parent".to_vec(), b"child".to_vec(), vec![]]);
+            assert_eq!(keys, 7);
+            assert_eq!(examined.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
     fn region_attempts_share_immutable_dag_bytes() {
         use super::*;
         use prost::Message;
@@ -1718,8 +1883,8 @@ mod tests {
         let topology: Vec<_> = (0..64)
             .map(|i| RegionTaskTopology {
                 region_id: i + 1,
-                start_key: key(i),
-                end_key: key(i + 1),
+                start_key: key(i).into(),
+                end_key: key(i + 1).into(),
                 ..Default::default()
             })
             .collect();
@@ -1781,8 +1946,8 @@ mod tests {
             let topology: Vec<_> = (0..count)
                 .map(|i| RegionTaskTopology {
                     region_id: i + 1,
-                    start_key: key(i),
-                    end_key: key(i + 1),
+                    start_key: key(i).into(),
+                    end_key: key(i + 1).into(),
                     ..Default::default()
                 })
                 .collect();

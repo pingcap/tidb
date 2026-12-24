@@ -27,8 +27,6 @@ tidb-kv = { path = "../tidb-kv" }
 tidb-metrics = { path = "../tidb-metrics" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 nix = { workspace = true, features = ["net"] }
-prost.workspace = true
-simdutf8 = { version = "0.1.5", features = ["aarch64_neon"] }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }

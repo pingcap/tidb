@@ -234,6 +234,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut schema = table_schema.clone();
         let mut names = table_names.clone();
         if let Some((select_schema, output)) = select {
+            let schema = std::sync::Arc::make_mut(&mut schema);
+            let names = std::sync::Arc::make_mut(&mut names);
             let selected = &select_schema.columns;
             let filled = output.actual_col_len.unwrap_or(selected.len());
             for (position, column) in selected.iter().enumerate().skip(filled) {

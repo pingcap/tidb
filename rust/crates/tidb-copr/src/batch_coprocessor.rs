@@ -465,7 +465,7 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
         }
         let resp = QueryResultSubset {
             data: response.data,
-            runtime: Some(runtime),
+            runtime: Some(Box::new(runtime)),
         };
         // Go `sendToRespCh`: a closed iterator takes no more.
         self.resp_chan

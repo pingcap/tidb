@@ -174,7 +174,7 @@ pub fn new(opt: &ClientOption) -> Result<Box<dyn Client>, ClientError> {
         .build()
         .map_err(|error| annotate(error.to_string()))?;
     let stub = {
-        let _guard = runtime.enter();
+        let _guard = tidb_goruntime::proc::enter(runtime.handle());
         ExternalWorkloadControllerClient::new(endpoint.connect_lazy())
     };
     Ok(Box::new(GrpcClient { opt: opt.clone(), runtime, stub }))

@@ -654,11 +654,10 @@ fn rebuild_table_scan(
             }
             scan.ranges = tidb_ranger::points::full_range().into();
         } else {
-            let result = tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
+            let result = tidb_ranger::detacher::rebuild_range_for_index(
                 &scan.access_condition,
                 &pk_cols,
                 &pk_cols_len,
-                0,
                 &|expr: &Expression| context.evaluate(expr),
                 context.ranger_options,
             )
@@ -749,11 +748,10 @@ fn rebuild_index_scan(
         ));
     }
     bind_conditions(&mut scan.access_condition, context)?;
-    let result = tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
+    let result = tidb_ranger::detacher::rebuild_range_for_index(
         &scan.access_condition,
         &scan.idx_cols,
         &scan.idx_col_lens,
-        0,
         &|expr: &Expression| context.evaluate(expr),
         context.ranger_options,
     )
@@ -828,11 +826,10 @@ fn rebuild_point_ranges(
                 // Go `buildRangesForPointGet` (`plan_cache_rebuild.go:263`):
                 // a point get carrying access conditions is one the optimizer
                 // built, and its ranges come from the detacher, nothing else.
-                let result = tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
+                let result = tidb_ranger::detacher::rebuild_range_for_index(
                     &rebuild.access_conditions,
                     &rebuild.common_handle_columns,
                     &rebuild.common_handle_lengths,
-                    0,
                     &|expr: &Expression| context.evaluate(expr),
                     context.ranger_options,
                 )
@@ -887,11 +884,10 @@ fn rebuild_point_ranges(
             bind_conditions(&mut rebuild.access_conditions, context)?;
             // Go `buildRangesForPointGet` (`plan_cache_rebuild.go:265`):
             // `DetachCondAndBuildRangeForIndex` on the access conditions.
-            let result = tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
+            let result = tidb_ranger::detacher::rebuild_range_for_index(
                 &rebuild.access_conditions,
                 &rebuild.index_columns,
                 &rebuild.index_column_lengths,
-                0,
                 &|expr: &Expression| context.evaluate(expr),
                 context.ranger_options,
             )
@@ -1257,7 +1253,7 @@ fn point_key_part(
     })
 }
 
-#[inline(never)]
+#[inline(never)] // seldom run: kept out of its hot caller
 fn rebuild_point_constants(
     constants: &PointConstantsRebuild,
     plan_id: i32,

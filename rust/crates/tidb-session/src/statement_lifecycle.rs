@@ -273,21 +273,7 @@ impl StatementLifecycle<'_> {
             .write()
             .clean();
         self.publish_buffer_metrics();
-        // Go charges the statement's lock activity to the dashboard families
-        // once per statement (`adapter.go:580-593`): keys locked and the
-        // pessimistic retry count, only when a lock actually happened.
-        if let Some(observation) =
-            tidb_store_driver_txn::cluster_table_storage::take_last_pessimistic_lock_observation()
-        {
-            self.session
-                .finish_statement_fair_locking(&observation, outcome.is_ok());
-            if observation.lock_keys > 0 {
-                tidb_metrics::session::STATEMENT_LOCK_KEYS_COUNT.observe(observation.lock_keys as f64);
-            }
-            if observation.retries > 0 {
-                tidb_metrics::session::STATEMENT_PESSIMISTIC_RETRY_COUNT.observe(observation.retries as f64);
-            }
-        }
+        self.session.finish_statement_lock_details(outcome.is_ok());
         if outcome.is_err()
             && (is_dml || shape == StatementReadShape::LockingRead)
             && self

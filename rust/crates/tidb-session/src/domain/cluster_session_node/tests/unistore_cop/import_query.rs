@@ -400,7 +400,20 @@ fn new_query_step_executor(
         None,
         None,
     );
-    step.init(&ctx).unwrap();
+    // The test importer also needs a local scratch directory. The default
+    // /tmp/tidb may belong to another user, independently of global sort.
+    {
+        use tidb_config::config_tree::config::update_global;
+        struct RestoreTempDir(String);
+        impl Drop for RestoreTempDir {
+            fn drop(&mut self) {
+                update_global(|cfg| cfg.temp_dir = std::mem::take(&mut self.0));
+            }
+        }
+        let mut restore = RestoreTempDir(sort_dir.path().to_str().unwrap().to_owned());
+        update_global(|cfg| std::mem::swap(&mut cfg.temp_dir, &mut restore.0));
+        step.init(&ctx).unwrap();
+    }
     let sort_store = tidb_executor_importer::get_sort_store(&ctx, sort_dir.path().to_str().unwrap()).unwrap();
     (step, sort_store, sort_dir)
 }

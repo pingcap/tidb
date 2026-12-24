@@ -119,7 +119,7 @@ impl AggFuncDesc {
     pub fn new(
         ctx: &impl Columns,
         name: &str,
-        args: Vec<Expression>,
+        args: impl Into<tidb_hack::shared::SharedList<Expression>>,
         has_distinct: bool,
     ) -> Result<Self, AggDescError> {
         Ok(AggFuncDesc {
@@ -247,13 +247,13 @@ impl AggFuncDesc {
                 final_desc.base.args = vec![
                     intermediate(ordinal[0], FieldType::new(FieldTypeCode::LongLong)),
                     intermediate(ordinal[1], self.base.ret_type.clone()),
-                ];
+                ].into();
             }
             names::APPROX_COUNT_DISTINCT => {
                 final_desc.base.args = vec![intermediate(
                     ordinal[0],
                     FieldType::new(FieldTypeCode::String),
-                )];
+                )].into();
             }
             names::COUNT => {
                 final_desc.base.args = if self.has_distinct {
@@ -262,7 +262,7 @@ impl AggFuncDesc {
                     // `a.Args` is what selects the correct final agg func.
                     self.base.args.clone()
                 } else {
-                    vec![intermediate(ordinal[0], self.base.ret_type.clone())]
+                    vec![intermediate(ordinal[0], self.base.ret_type.clone())].into()
                 };
             }
             _ => {
@@ -285,7 +285,7 @@ impl AggFuncDesc {
                         args.push(separator.clone());
                     }
                 }
-                final_desc.base.args = args;
+                final_desc.base.args = args.into();
             }
         }
         (partial, final_desc)

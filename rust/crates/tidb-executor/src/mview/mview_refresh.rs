@@ -299,6 +299,9 @@ fn refresh_hist_missing_table() -> DriverError {
     plain("refresh materialized view: required system table mysql.tidb_mview_refresh_hist does not exist")
 }
 
+#[cfg(test)]
+mod history_time_tests;
+
 /// Go master `histTime`: a time in the history session's zone, to the
 /// microsecond.
 pub fn hist_time(at: chrono::DateTime<chrono::Local>) -> String {
@@ -307,7 +310,10 @@ pub fn hist_time(at: chrono::DateTime<chrono::Local>) -> String {
 
 /// Go master `formatDurationSecondsBetween`.
 pub fn format_duration_seconds_between(start: chrono::DateTime<chrono::Local>, end: chrono::DateTime<chrono::Local>) -> String {
-    let micros = (end - start).num_microseconds().unwrap_or_default().max(0);
+    // Go passes histTime(start) and histTime(end) to the history writer.
+    // Truncate each timestamp before subtracting, as TIMESTAMPDIFF does
+    // on the two stored values.
+    let micros = (end.timestamp_micros() - start.timestamp_micros()).max(0);
     format!("{}.{:06}", micros / 1_000_000, micros % 1_000_000)
 }
 

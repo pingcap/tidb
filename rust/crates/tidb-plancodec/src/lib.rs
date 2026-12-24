@@ -252,13 +252,13 @@ pub fn encode_task_type(is_root: bool, store_type: u8) -> String {
 }
 
 /// Encodes task ownership for normalized plans, omitting TiKV's default engine.
-pub fn encode_task_type_for_normalize(is_root: bool, store_type: u8) -> String {
+pub fn encode_task_type_for_normalize(is_root: bool, store_type: u8) -> std::borrow::Cow<'static, str> {
     if is_root {
-        "0".to_owned()
+        "0".into()
     } else if store_type == 0 {
-        "1".to_owned()
+        "1".into()
     } else {
-        format!("1_{store_type}")
+        format!("1_{store_type}").into()
     }
 }
 

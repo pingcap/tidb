@@ -149,7 +149,7 @@ fn empty_select() -> crate::SelectStmt {
         limit: None,
         lock: None,
         into_outfile: None,
-        query_block_offset: 0,
+        query_block_offset: crate::QueryBlockOffset::default(),
         as_view_schema: false,
     }
 }

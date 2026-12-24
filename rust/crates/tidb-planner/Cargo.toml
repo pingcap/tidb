@@ -16,6 +16,7 @@ test-util = []
 workspace = true
 
 [dependencies]
+hashbrown.workspace = true
 foldhash.workspace = true
 smallvec = { workspace = true }
 tidb-goruntime = { path = "../tidb-goruntime" }

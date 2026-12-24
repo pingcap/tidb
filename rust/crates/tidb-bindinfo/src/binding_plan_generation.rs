@@ -723,7 +723,7 @@ fn extract_no_decorrelate_qbs(stmt: &Stmt) -> Vec<String> {
         fn enter(&mut self, node: &mut dyn Any) -> bool {
             if let Some(select) = node.downcast_mut::<SelectStmt>() {
                 self.0 += 1;
-                select.query_block_offset = self.0;
+                select.query_block_offset = self.0.into();
             }
             false
         }
@@ -757,7 +757,7 @@ fn extract_no_decorrelate_qbs(stmt: &Stmt) -> Vec<String> {
     }
     let mut extractor = SubqueryOffsets(std::collections::BTreeSet::new());
     select.accept(&mut extractor);
-    let top_offset = select.query_block_offset;
+    let top_offset = select.query_block_offset.get();
     let mut qb_names: Vec<String> = extractor
         .0
         .into_iter()
@@ -772,8 +772,8 @@ fn extract_no_decorrelate_qbs(stmt: &Stmt) -> Vec<String> {
 fn collect_subquery_offsets(query: &QueryStmt, offsets: &mut std::collections::BTreeSet<i32>) {
     match query {
         QueryStmt::Select(select) => {
-            if select.query_block_offset > 0 {
-                offsets.insert(select.query_block_offset);
+            if select.query_block_offset.get() > 0 {
+                offsets.insert(select.query_block_offset.get());
             }
         }
         QueryStmt::SetOpr(set_opr) => {
@@ -787,8 +787,8 @@ fn collect_subquery_offsets(query: &QueryStmt, offsets: &mut std::collections::B
 fn collect_term_offsets(body: &SetOprTermBody, offsets: &mut std::collections::BTreeSet<i32>) {
     match body {
         SetOprTermBody::Select(select) => {
-            if select.query_block_offset > 0 {
-                offsets.insert(select.query_block_offset);
+            if select.query_block_offset.get() > 0 {
+                offsets.insert(select.query_block_offset.get());
             }
         }
         SetOprTermBody::Nested(set_opr) => {

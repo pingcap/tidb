@@ -5292,6 +5292,7 @@ dependencies = [
  "tidb-naming",
  "tidb-resourcegroup-ruv2",
  "tidb-tikvutil",
+ "tikv-client",
  "toml",
 ]
 
@@ -9430,6 +9431,7 @@ dependencies = [
  "tidb-expression-aggregation",
  "tidb-failpoint",
  "tidb-goruntime",
+ "tidb-hack",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -10051,6 +10053,7 @@ dependencies = [
  "foldhash 0.2.0",
  "hashbrown 0.17.1",
  "memchr",
+ "smallvec",
  "tidb-dev-unify",
  "tidb-jemalloc",
  "tidb-mysql",
@@ -10060,6 +10063,7 @@ dependencies = [
 name = "tidb-hint"
 version = "0.0.0"
 dependencies = [
+ "hashbrown 0.17.1",
  "tidb-allocator-stats",
  "tidb-ast",
  "tidb-cgroup",
@@ -11969,6 +11973,7 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "foldhash 0.2.0",
+ "hashbrown 0.17.1",
  "prost",
  "regex",
  "serde",
@@ -12108,6 +12113,7 @@ dependencies = [
 name = "tidb-planner-cardinality"
 version = "0.0.0"
 dependencies = [
+ "hashbrown 0.17.1",
  "smallvec",
  "tidb-allocator-stats",
  "tidb-ast",
@@ -12179,6 +12185,7 @@ name = "tidb-planner-core-base"
 version = "0.0.0"
 dependencies = [
  "tidb-allocator-stats",
+ "tidb-ast",
  "tidb-cgroup",
  "tidb-copr",
  "tidb-datatype",
@@ -12345,6 +12352,7 @@ name = "tidb-planner-core-operator-logicalop"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "hashbrown 0.17.1",
  "smallvec",
  "tidb-allocator-stats",
  "tidb-ast",
@@ -12409,6 +12417,7 @@ name = "tidb-planner-core-operator-physicalop"
 version = "0.0.0"
 dependencies = [
  "prost",
+ "smallvec",
  "tidb-allocator-stats",
  "tidb-ast",
  "tidb-cgroup",
@@ -12503,6 +12512,8 @@ dependencies = [
 name = "tidb-planner-core-rule"
 version = "0.0.0"
 dependencies = [
+ "hashbrown 0.17.1",
+ "smallvec",
  "tidb-allocator-stats",
  "tidb-ast",
  "tidb-breakpoint",
@@ -12917,6 +12928,7 @@ dependencies = [
  "tidb-exprctx",
  "tidb-failpoint",
  "tidb-goruntime",
+ "tidb-hack",
  "tidb-hint",
  "tidb-intest",
  "tidb-jemalloc",
@@ -14935,6 +14947,7 @@ name = "tidb-stats-handle"
 version = "0.0.0"
 dependencies = [
  "foldhash 0.2.0",
+ "hashbrown 0.17.1",
  "tidb-allocator-stats",
  "tidb-breakpoint",
  "tidb-build-tags",
@@ -17539,8 +17552,6 @@ name = "tidb-util"
 version = "0.0.0"
 dependencies = [
  "nix",
- "prost",
- "simdutf8",
  "tidb-allocator-stats",
  "tidb-cgroup",
  "tidb-copr",

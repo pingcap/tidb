@@ -313,6 +313,12 @@ pub fn fold_range_bound(
     unsigned: bool,
     ctx: &tidb_metabuild::Context,
 ) -> Result<i64, MysqlError> {
+    // Go checkPartitionValuesIsInt rejects DEFAULT(column) before EvalSimpleAst.
+    if matches!(expr, Expr::Default(Some(_))) {
+        return Err(tidb_terror::MysqlError::from_terror(
+            &tidb_dbterror::ERR_PARTITION_CONST_DOMAIN.gen_with_stack_by_args(&[]),
+        ));
+    }
     match tidb_table::partition_fold::fold_range_bound(expr, partition, ctx)? {
         tidb_table::partition_fold::FoldedRangeBound::Signed(value) if unsigned && value < 0 => {
             Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_PARTITION_CONST_DOMAIN.gen_with_stack_by_args(&[])))
@@ -352,6 +358,18 @@ pub fn check_range_partition_value(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn range_bound_rejects_named_default_before_evaluation() {
+        let mut column = tidb_ast::NamePath::new();
+        column.push("a");
+        let expr = Expr::Default(Some(column));
+        let ctx = tidb_metabuild::Context::new([]);
+        for unsigned in [false, true] {
+            let error = fold_range_bound(&expr, "p0", unsigned, &ctx).unwrap_err();
+            assert_eq!(error.code, 1563);
+        }
+    }
 
     /// The captured `SHOW CREATE TABLE` tail, character for character.
     #[test]

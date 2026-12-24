@@ -1170,7 +1170,7 @@ where
 pub async fn send_req_ctx_with_stats<PdC, Req>(
     pd_client: std::sync::Arc<PdC>,
     keyspace: crate::request::Keyspace,
-    mut request: Req,
+    request: Req,
     backoffer: std::sync::Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>>,
     timeout: Duration,
     stats: Option<std::sync::Arc<RegionRequestRuntimeStats>>,
@@ -1185,47 +1185,11 @@ where
     if let Some(injected) = failpoint_send_req_result(crate::store::Request::label(&request)) {
         return injected.map(|response| (response, None));
     }
-    let (cancellation, caller_interceptor) = {
-        let backoffer = backoffer.lock().await;
-        (
-            backoffer.cancellation().clone(),
-            backoffer.rpc_interceptor().cloned(),
-        )
-    };
-    if crate::store::Request::max_execution_duration_ms(&request) == 0 {
-        crate::store::Request::set_max_execution_duration_ms(
-            &mut request,
-            u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-        );
-    }
-    // client-go runs the ctx's interceptors around every RPC the sender
-    // issues (`interceptor.GetRPCInterceptorFromCtx`).
-    // client-go `tikvrpc.Request.PredictedReadBytes`: the caller's read-size
-    // hint, which resource control pre-charges (`MakeRequestInfo`).
-    let mut builder = crate::request::PlanBuilder::new(pd_client, keyspace, request)
-        .request_timeout(timeout)
-        .region_request_runtime_stats(stats)
-        .predicted_read_bytes(predicted_read_bytes);
-    if let Some(interceptors) = caller_interceptor {
-        builder = builder.rpc_interceptor(interceptors);
-    }
-    let plan = builder
-        .retry_region_request(crate::request::plan::SenderBackoffer::new(
-            backoffer,
-            cancellation,
-        ))
-        .plan();
+    let caller = SendReqCaller::of(&*backoffer.lock().await);
+    let plan = send_req_plan(pd_client, keyspace, request, backoffer, caller, timeout, stats, predicted_read_bytes);
     // This sender owns the plan and backoffer for the lifetime of the call.
-    let (mut responses, address) = Box::pin(plan.execute_once_with_target()).await?;
-    let response = match (responses.pop(), responses.is_empty()) {
-        (Some(response), true) => response?,
-        _ => {
-            return Err(Error::StringError(
-                "a region request answered other than once".to_owned(),
-            ))
-        }
-    };
-    Ok((response, address))
+    let (responses, address) = Box::pin(plan.execute_once_with_target()).await?;
+    Ok((only_response(responses)?, address))
 }
 
 /// [`send_req_ctx_with_stats`] on the caller's goroutine (Part F of the
@@ -1234,7 +1198,7 @@ where
 pub fn send_req_ctx_with_stats_blocking<PdC, Req>(
     pd_client: std::sync::Arc<PdC>,
     keyspace: crate::request::Keyspace,
-    mut request: Req,
+    request: Req,
     backoffer: std::sync::Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>>,
     timeout: Duration,
     stats: Option<std::sync::Arc<RegionRequestRuntimeStats>>,
@@ -1249,42 +1213,76 @@ where
     if let Some(injected) = failpoint_send_req_result(crate::store::Request::label(&request)) {
         return injected.map(|response| (response, None));
     }
-    let (cancellation, caller_interceptor) = {
-        let backoffer = crate::go::block_on(backoffer.lock());
-        (
-            backoffer.cancellation().clone(),
-            backoffer.rpc_interceptor().cloned(),
-        )
-    };
+    let caller = SendReqCaller::of(&crate::go::block_on(backoffer.lock()));
+    let plan = send_req_plan(pd_client, keyspace, request, backoffer, caller, timeout, stats, predicted_read_bytes);
+    let (responses, address) = plan.execute_once_with_target_blocking()?;
+    Ok((only_response(responses)?, address))
+}
+
+/// What a request takes from its caller's `bo.GetCtx()`.
+struct SendReqCaller {
+    cancellation: crate::async_util::Cancellation,
+    interceptor: Option<crate::interceptor::RpcInterceptorChain>,
+}
+
+impl SendReqCaller {
+    fn of(backoffer: &crate::retry::RetryBackoffer) -> Self {
+        Self {
+            cancellation: backoffer.cancellation().clone(),
+            interceptor: backoffer.rpc_interceptor().cloned(),
+        }
+    }
+}
+
+/// The sender's plan for one region request.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn send_req_plan<PdC, Req>(
+    pd_client: std::sync::Arc<PdC>,
+    keyspace: crate::request::Keyspace,
+    mut request: Req,
+    backoffer: std::sync::Arc<tokio::sync::Mutex<crate::retry::RetryBackoffer>>,
+    caller: SendReqCaller,
+    timeout: Duration,
+    stats: Option<std::sync::Arc<RegionRequestRuntimeStats>>,
+    predicted_read_bytes: u64,
+) -> crate::request::plan::RetryableMultiRegion<
+    crate::request::plan::Dispatch<Req>,
+    PdC,
+    crate::request::plan::SenderBackoffer,
+>
+where
+    PdC: crate::pd::PdClient,
+    Req: crate::request::KvRequest + crate::request::Shardable<Shard = ()>,
+    Req::Response: crate::store::HasRegionError,
+{
     if crate::store::Request::max_execution_duration_ms(&request) == 0 {
         crate::store::Request::set_max_execution_duration_ms(
             &mut request,
             u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
         );
     }
+    // client-go `tikvrpc.Request.PredictedReadBytes`: the caller's read-size
+    // hint, which resource control pre-charges (`MakeRequestInfo`).
     let mut builder = crate::request::PlanBuilder::new(pd_client, keyspace, request)
         .request_timeout(timeout)
         .region_request_runtime_stats(stats)
         .predicted_read_bytes(predicted_read_bytes);
-    if let Some(interceptors) = caller_interceptor {
+    // client-go runs the ctx's interceptors around every RPC the sender
+    // issues (`interceptor.GetRPCInterceptorFromCtx`).
+    if let Some(interceptors) = caller.interceptor {
         builder = builder.rpc_interceptor(interceptors);
     }
-    let plan = builder
-        .retry_region_request(crate::request::plan::SenderBackoffer::new(
-            backoffer,
-            cancellation,
-        ))
-        .plan();
-    let (mut responses, address) = plan.execute_once_with_target_blocking()?;
-    let response = match (responses.pop(), responses.is_empty()) {
-        (Some(response), true) => response?,
-        _ => {
-            return Err(Error::StringError(
-                "a region request answered other than once".to_owned(),
-            ))
-        }
-    };
-    Ok((response, address))
+    builder
+        .retry_region_request(crate::request::plan::SenderBackoffer::new(backoffer, caller.cancellation))
+        .plan()
+}
+
+/// A region request goes to one region, so it has one answer.
+fn only_response<T>(mut responses: Vec<crate::Result<T>>) -> crate::Result<T> {
+    match (responses.pop(), responses.is_empty()) {
+        (Some(response), true) => response,
+        _ => Err(Error::StringError("a region request answered other than once".to_owned())),
+    }
 }
 
 /// client-go `failpointSendReqResult`, failpoint `tikvStoreSendReqResult`,

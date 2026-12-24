@@ -21,12 +21,12 @@
 //! as NDV is sufficient.
 
 use tidb_planner_property::stats_info::HistCollExt as _;
-use std::collections::{HashMap, HashSet};
+use hashbrown::{HashMap, HashSet};
 
 use tidb_expr::column::Column;
 use tidb_expr::expr_util::extract_columns_and_cor_columns_from_expressions;
 use tidb_expr::expression::Expression;
-use tidb_expr::simple_expr::extract_columns;
+use tidb_expr::simple_expr::column_refs;
 use tidb_model::TableItemID;
 
 use tidb_planner_core_operator_logicalop::LogicalPlan;
@@ -95,27 +95,27 @@ impl LogicalOptRule for CollectPredicateColumnsPoint {
 /// under `tidb_stats_load_sync_wait` they are requested
 /// ([`request_load_stats`]); without it every needed item is queued for the
 /// async loader as it is (only `SendLoadRequests` drops the items the cache
-/// already holds).
+/// already holds). `demand` is the statement's
+/// [`statistics_demand`](tidb_stats_handle::catalog_statistics::CatalogStatistics::statistics_demand).
 ///
 /// # Errors
 /// [`request_load_stats`]'s.
 pub fn load_needed_items(
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
     ctx: &tidb_sessionctx::StmtContext,
-    usage: &ColumnStatsUsage,
+    demand: &HashMap<TableItemID, bool>,
 ) -> Result<(), PlanError> {
-    use tidb_stats_handle::catalog_statistics::CatalogStatistics as _;
     use tidb_stats_handle::stmt_ctx::StatsStmtCtx as _;
     let sync_wait = ctx.stats_load_wait_ms();
     if sync_wait > 0 {
-        return request_load_stats(catalog, ctx, usage, sync_wait);
+        return request_load_stats(catalog, ctx, demand, sync_wait);
     }
     // The domain's demand, which its asynchronous loader drains.
     let Some(loads) = ctx.stats_handle().sync_load_service() else {
         return Ok(());
     };
-    for (item, full_load) in catalog.statistics_demand(ctx.stats_handle(), usage) {
-        loads.queue_async_load(item, full_load);
+    for (item, full_load) in demand {
+        loads.queue_async_load(*item, *full_load);
     }
     Ok(())
 }
@@ -130,7 +130,7 @@ pub fn load_needed_items(
 pub fn request_load_stats(
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
     ctx: &tidb_sessionctx::StmtContext,
-    usage: &ColumnStatsUsage,
+    demand: &HashMap<TableItemID, bool>,
     sync_wait: u64,
 ) -> Result<(), PlanError> {
     use tidb_stats_handle::catalog_statistics::CatalogStatistics as _;
@@ -143,7 +143,7 @@ pub fn request_load_stats(
     let timeout = std::time::Duration::from_millis(sync_wait);
     // Go `statsSyncLoad.SendLoadRequests`: `removeHistLoadedColumns`, then
     // one singleflight request per remaining item.
-    let remained_items = catalog.statistics_load_items(ctx.stats_handle(), usage, true);
+    let remained_items = catalog.statistics_load_items(ctx.stats_handle(), demand);
     if remained_items.is_empty() {
         return Ok(());
     }
@@ -303,29 +303,29 @@ impl InterestingColumnPruner {
             LogicalPlan::Join(join) => {
                 for condition in &join.equal_conditions {
                     down.join_columns
-                        .extend(condition.args.iter().flat_map(extract_columns));
+                        .extend(condition.args.iter().flat_map(column_refs).cloned());
                 }
                 for condition in &join.other_conditions {
-                    down.join_columns.extend(extract_columns(condition));
+                    down.join_columns.extend(column_refs(condition).into_iter().cloned());
                 }
             }
             LogicalPlan::Apply(apply) => {
                 for condition in &apply.join.equal_conditions {
                     down.join_columns
-                        .extend(condition.args.iter().flat_map(extract_columns));
+                        .extend(condition.args.iter().flat_map(column_refs).cloned());
                 }
                 for condition in &apply.join.other_conditions {
-                    down.join_columns.extend(extract_columns(condition));
+                    down.join_columns.extend(column_refs(condition).into_iter().cloned());
                 }
             }
             LogicalPlan::Sort(sort) => {
                 for item in &sort.by_items {
-                    down.ordering_columns.extend(extract_columns(&item.expr));
+                    down.ordering_columns.extend(column_refs(&item.expr).into_iter().cloned());
                 }
             }
             LogicalPlan::TopN(topn) => {
                 for item in &topn.by_items {
-                    down.ordering_columns.extend(extract_columns(&item.expr));
+                    down.ordering_columns.extend(column_refs(&item.expr).into_iter().cloned());
                 }
             }
             LogicalPlan::Window(window) => down
@@ -333,7 +333,7 @@ impl InterestingColumnPruner {
                 .extend(window.order_by.iter().map(|item| item.col.clone())),
             LogicalPlan::Aggregation(aggregation) => {
                 for item in &aggregation.group_by_items {
-                    down.ordering_columns.extend(extract_columns(item));
+                    down.ordering_columns.extend(column_refs(item).into_iter().cloned());
                 }
                 for function in &aggregation.agg_funcs {
                     if matches!(
@@ -341,7 +341,7 @@ impl InterestingColumnPruner {
                         tidb_planner_core_operator_logicalop::aggregation::AGG_FUNC_MIN | tidb_planner_core_operator_logicalop::aggregation::AGG_FUNC_MAX
                     ) {
                         for argument in function.args() {
-                            down.ordering_columns.extend(extract_columns(argument));
+                            down.ordering_columns.extend(column_refs(argument).into_iter().cloned());
                         }
                     }
                 }
@@ -376,11 +376,11 @@ impl InterestingColumnPruner {
         let mut seen = HashSet::new();
         let mut interesting = Vec::new();
         for condition in source.pushed_down_conds.iter().chain(&source.all_conds) {
-            let columns = extract_columns(condition);
+            let columns = column_refs(condition);
             if columns.iter().all(|column| schema.contains(column)) {
                 for column in columns {
                     if seen.insert(column.unique_id) {
-                        interesting.push(column);
+                        interesting.push(column.clone());
                     }
                 }
             }
@@ -487,13 +487,17 @@ impl OwnedRewrite for InterestingColumnPruner {
     }
 }
 
+/// The base-table columns that one expression column takes its statistics
+/// from: one for a stored column, so they are kept inline and searched.
+type StatsColumns = smallvec::SmallVec<[(TableItemID, bool); 1]>;
+
 #[derive(Default)]
 struct Collector {
     result: ColumnStatsUsage,
     /// Expression `Column.UniqueID` -> base-table columns contributing stats;
     /// the value is true when the table column is there only as the base
     /// column of a virtual generated column (Go `colMap`, e55756b2312).
-    column_map: HashMap<i64, HashMap<TableItemID, bool>>,
+    column_map: HashMap<i64, StatsColumns>,
     /// Go `directCols`: the predicate columns there on their own account.
     direct_columns: HashSet<TableItemID>,
 }
@@ -521,23 +525,24 @@ impl Collector {
     }
 
     fn add_expressions(&mut self, expressions: &[Expression], full_load: bool) {
-        for column in extract_columns_and_cor_columns_from_expressions(Vec::new(), expressions) {
-            self.add_column(&column, full_load);
+        for column in extract_columns_and_cor_columns_from_expressions(expressions) {
+            self.add_column(column, full_load);
         }
     }
 
-    fn update_column(&mut self, output: &Column, related: impl IntoIterator<Item = Column>) {
-        let mut items: Vec<(TableItemID, bool)> = Vec::new();
+    fn update_column<'a>(&mut self, output: &Column, related: impl IntoIterator<Item = &'a Column>) {
+        let mut items = StatsColumns::new();
         for column in related {
             if let Some(mapped) = self.column_map.get(&column.unique_id) {
-                items.extend(mapped.iter().map(|(item, base_only)| (*item, *base_only)));
+                items.extend(mapped.iter().copied());
             }
         }
         let output = self.column_map.entry(output.unique_id).or_default();
         for (item, base_only) in items {
-            // A column there on its own account stays so.
-            if output.get(&item).is_none_or(|previous| *previous) {
-                output.insert(item, base_only);
+            match output.iter_mut().find(|(known, _)| *known == item) {
+                // A column there on its own account stays so.
+                Some((_, previous)) => *previous &= base_only,
+                None => output.push((item, base_only)),
             }
         }
     }
@@ -545,7 +550,7 @@ impl Collector {
     fn update_column_from_expressions(&mut self, output: &Column, expressions: &[Expression]) {
         self.update_column(
             output,
-            extract_columns_and_cor_columns_from_expressions(Vec::new(), expressions),
+            extract_columns_and_cor_columns_from_expressions(expressions),
         );
     }
 
@@ -568,7 +573,8 @@ impl Collector {
                 if column.id <= 0 {
                     continue;
                 }
-                let mut items = HashMap::from([(
+                let mut items = StatsColumns::new();
+                items.push((
                     TableItemID {
                         table_id: source.table_id(),
                         id: column.id,
@@ -576,14 +582,14 @@ impl Collector {
                         is_sync_load_failed: false,
                     },
                     false,
-                )]);
+                ));
                 // A virtual generated column has no statistics of its own.
                 // Conditions on one that reads a single stored column are
                 // estimated from that column's statistics, so load them too.
                 if let Some(base) = tidb_planner_cardinality::virtual_column::virtual_column_base_column(column)
                     .filter(|base| base.id > 0)
                 {
-                    items.insert(
+                    items.push((
                         TableItemID {
                             table_id: source.table_id(),
                             id: base.id,
@@ -591,7 +597,7 @@ impl Collector {
                             is_sync_load_failed: false,
                         },
                         true,
-                    );
+                    ));
                 }
                 self.column_map.insert(column.unique_id, items);
             }
@@ -600,16 +606,12 @@ impl Collector {
     }
 
     fn collect_join(&mut self, join: &tidb_planner_core_operator_logicalop::join::LogicalJoin) {
-        let mut expressions = join
-            .equal_conditions
-            .iter()
-            .cloned()
-            .map(Expression::ScalarFunction)
-            .collect::<Vec<_>>();
-        expressions.extend(join.left_conditions.iter().cloned());
-        expressions.extend(join.right_conditions.iter().cloned());
-        expressions.extend(join.other_conditions.iter().cloned());
-        self.add_expressions(&expressions, false);
+        for condition in &join.equal_conditions {
+            self.add_expressions(condition.get_args(), false);
+        }
+        for conditions in [&join.left_conditions, &join.right_conditions, &join.other_conditions] {
+            self.add_expressions(conditions, false);
+        }
     }
 
     fn collect_union(&mut self, plan: &LogicalPlan) {
@@ -621,7 +623,7 @@ impl Collector {
                 output,
                 plan.children()
                     .iter()
-                    .filter_map(|child| child.schema()?.columns.get(position).cloned()),
+                    .filter_map(|child| child.schema()?.columns.get(position)),
             );
         }
     }
@@ -721,12 +723,9 @@ impl Collector {
                             .columns
                             .get(position)
                             .into_iter()
-                            .cloned()
                             .chain(
                                 recursive_schema
-                                    .and_then(|schema| schema.columns.get(position))
-                                    .into_iter()
-                                    .cloned(),
+                                    .and_then(|schema| schema.columns.get(position)),
                             );
                         self.update_column(output, related);
                     }
@@ -740,7 +739,7 @@ impl Collector {
             LogicalPlan::CTETable(table) => {
                 if let (Some(schema), Some(seed_schema)) = (plan.schema(), &table.seed_schema) {
                     for (output, seed) in schema.columns.iter().zip(&seed_schema.columns) {
-                        self.update_column(output, std::iter::once(seed.clone()));
+                        self.update_column(output, std::iter::once(seed));
                     }
                 }
             }
@@ -876,7 +875,7 @@ mod tests {
             table_id,
             format!("t{table_id}"),
         );
-        source.db_name = "test".to_owned();
+        source.db_name = "test".to_owned().into();
         source.columns = columns
             .iter()
             .map(|(id, _)| tidb_model::GoShared::new({
@@ -930,7 +929,7 @@ mod tests {
         let LogicalPlan::DataSource(source) = &mut child else {
             unreachable!()
         };
-        source.pushed_down_conds = vec![Expression::ScalarFunction(eq(1, 1))];
+        source.pushed_down_conds = vec![Expression::ScalarFunction(eq(1, 1).into())].into();
 
         let mut projection = LogicalPlan::Projection(Box::new(LogicalProjection {
             base: base(2, LogicalProjection::TYPE, &[10]),
@@ -940,7 +939,7 @@ mod tests {
         projection.set_children(vec![child]);
         let mut selection = LogicalPlan::Selection(Box::new(LogicalSelection::new(
             base(3, LogicalSelection::TYPE, &[10]),
-            vec![Expression::ScalarFunction(eq(10, 10))],
+            vec![Expression::ScalarFunction(eq(10, 10).into())],
         )));
         selection.set_children(vec![projection]);
 
@@ -957,7 +956,7 @@ mod tests {
         let right = source(2, 8, &[(21, 2)]);
         let mut join = LogicalPlan::Join(Box::new(LogicalJoin {
             base: base(3, LogicalJoin::TYPE, &[1, 2]),
-            equal_conditions: vec![eq(1, 2)],
+            equal_conditions: vec![eq(1, 2).into()],
             ..LogicalJoin::default()
         }));
         join.set_children(vec![left, right]);
@@ -974,7 +973,7 @@ mod tests {
         let right = source(2, 8, &[(21, 3), (22, 4)]);
         let mut join = LogicalPlan::Join(Box::new(LogicalJoin {
             base: base(3, LogicalJoin::TYPE, &[1, 2, 3, 4]),
-            equal_conditions: vec![eq(1, 3), eq(2, 4)],
+            equal_conditions: vec![eq(1, 3).into(), eq(2, 4).into()],
             ..LogicalJoin::default()
         }));
         join.set_children(vec![left, right]);
@@ -1015,8 +1014,8 @@ mod tests {
         let LogicalPlan::DataSource(source) = &mut plan else {
             unreachable!()
         };
-        source.db_name = "mysql".to_owned();
-        source.pushed_down_conds = vec![Expression::ScalarFunction(eq(1, 1))];
+        source.db_name = "mysql".to_owned().into();
+        source.pushed_down_conds = vec![Expression::ScalarFunction(eq(1, 1).into())].into();
 
         let (_, usage) = collect_column_stats_usage(plan, -1);
         assert!(usage.predicate_columns.is_empty());
@@ -1030,11 +1029,11 @@ mod tests {
         let LogicalPlan::DataSource(system_source) = &mut system else {
             unreachable!()
         };
-        system_source.db_name = "mysql".to_owned();
+        system_source.db_name = "mysql".to_owned().into();
         let ordinary = source(2, 8, &[(21, 3), (22, 4)]);
         let mut join = LogicalPlan::Join(Box::new(LogicalJoin {
             base: base(3, LogicalJoin::TYPE, &[1, 2, 3, 4]),
-            equal_conditions: vec![eq(1, 3), eq(2, 4)],
+            equal_conditions: vec![eq(1, 3).into(), eq(2, 4).into()],
             ..LogicalJoin::default()
         }));
         join.set_children(vec![system, ordinary]);
@@ -1060,7 +1059,7 @@ mod tests {
         let mut schema = source.base.base.schema().expect("schema").clone();
         schema.columns.swap(0, 1);
         source.base.base.set_schema(Some(schema));
-        source.pushed_down_conds = vec![Expression::ScalarFunction(eq(2, 2))];
+        source.pushed_down_conds = vec![Expression::ScalarFunction(eq(2, 2).into())].into();
 
         let (_, usage) = collect_column_stats_usage(plan, -1);
         assert_eq!(usage.predicate_columns.get(&item(7, 12)), Some(&true));
@@ -1163,16 +1162,16 @@ mod tests {
             }),
         ]);
         source.all_possible_access_paths = vec![
-            AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None),
-            tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()),
-            tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()),
+            AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+            tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into(),
+            tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()).into(),
         ];
         source.pushed_down_conds = vec![tidb_expr::new_function_base(
             &tidb_exprctx::NoColumns,
             "eq",
             FieldType::new(FieldTypeCode::Tiny),
             vec![Expression::Column(first.clone()), Expression::Column(first)],
-        ).unwrap()];
+        ).unwrap()].into();
 
         let (returned, changed) = CollectPredicateColumnsPoint
             .optimize(&context, plan)

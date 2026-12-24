@@ -45,25 +45,27 @@ use super::types::{Range, Ranges};
 /// Go `validInterval`: encode both ends the way [`Range::encode`] does and
 /// keep the interval only when `low < high`.
 fn valid_interval(low: &Point, high: &Point) -> Result<bool, PointBuilderError> {
-    // Fast path for same-kind integer bounds: `encode_key` maps `Int(v)` to
-    // `[INT_FLAG, (v as u64 ^ (1 << 63)).to_be_bytes()]` and `UInt(v)` to
-    // `[UINT_FLAG, v.to_be_bytes()]`, and `prefix_next` increments the 9-byte
-    // big-endian value by 1, matching unsigned 128-bit ordering without heap
-    // allocation or codec work.
-    match (&low.value, &high.value) {
-        (Datum::Int(a), Datum::Int(b)) => {
-            let l = u128::from((*a as u64) ^ (1u64 << 63)) + u128::from(low.excl);
-            let r = u128::from((*b as u64) ^ (1u64 << 63)) + u128::from(!high.excl);
-            return Ok(l < r);
-        }
-        (Datum::UInt(a), Datum::UInt(b)) => {
-            let l = u128::from(*a) + u128::from(low.excl);
-            let r = u128::from(*b) + u128::from(!high.excl);
-            return Ok(l < r);
-        }
-        _ => {}
+    if let (Some(l), Some(r)) = (fixed_size_key(low, low.excl), fixed_size_key(high, !high.excl)) {
+        return Ok(l < r);
     }
     valid_interval_encoded(low, high)
+}
+
+/// The key of a bound whose encoding has a fixed size, as the number its nine
+/// bytes spell (a one-byte key is padded with zeros), after `PrefixNext` when
+/// asked. No one-byte key, nor its successor, starts a nine-byte one, so the
+/// numbers order as the keys do; no flag byte is `0xff`, so none overflows.
+fn fixed_size_key(point: &Point, prefix_next: bool) -> Option<u128> {
+    use tidb_codec::{BYTES_FLAG, INT_FLAG, MAX_FLAG, NIL_FLAG, UINT_FLAG};
+    let (flag, number, last_byte) = match &point.value {
+        Datum::Null => (NIL_FLAG, 0, 1 << 64),
+        Datum::MinNotNull => (BYTES_FLAG, 0, 1 << 64),
+        Datum::MaxValue => (MAX_FLAG, 0, 1 << 64),
+        Datum::Int(value) => (INT_FLAG, (*value as u64) ^ (1 << 63), 1),
+        Datum::UInt(value) => (UINT_FLAG, *value, 1),
+        _ => return None,
+    };
+    Some((u128::from(flag) << 64 | u128::from(number)) + if prefix_next { last_byte } else { 0 })
 }
 
 fn valid_interval_encoded(low: &Point, high: &Point) -> Result<bool, PointBuilderError> {
@@ -84,13 +86,13 @@ fn valid_interval_encoded(low: &Point, high: &Point) -> Result<bool, PointBuilde
 /// table-range sentinel substitutions, drop null-ended pairs when asked,
 /// and compact the surviving pairs to the front.
 fn convert_points_in_place(
-    mut range_points: Vec<Point>,
+    mut range_points: super::points::Points,
     new_tp: &FieldType,
     skip_null: bool,
     table_range: bool,
     evaluator: &ExpressionEvaluator<'_>,
     skip_plan_cache_reason: &mut Option<String>,
-) -> Result<Vec<Point>, PointBuilderError> {
+) -> Result<super::points::Points, PointBuilderError> {
     let (min_value, max_value) = if new_tp.is_unsigned() {
         (Datum::UInt(0), Datum::UInt(u64::MAX))
     } else {
@@ -192,7 +194,7 @@ impl RangeFallback {
 /// Go `points2Ranges`: one column's points into ranges. The second return
 /// says the memory fallback fired and the FULL range came back instead.
 pub fn points_2_ranges(
-    range_points: Vec<Point>,
+    range_points: super::points::Points,
     new_tp: &FieldType,
     range_max_size: i64,
     evaluator: &ExpressionEvaluator<'_>,
@@ -270,7 +272,7 @@ pub fn points_2_ranges(
 /// Go `points2TableRanges`: nulls drop, sentinels become the concrete int
 /// bounds a table's kv range needs.
 pub fn points_2_table_ranges(
-    range_points: Vec<Point>,
+    range_points: super::points::Points,
     new_tp: &FieldType,
     range_max_size: i64,
     evaluator: &ExpressionEvaluator<'_>,
@@ -550,7 +552,7 @@ fn append_points_to_index_range(origin: &Range, range_points: &[Point], ft: &Fie
 /// non-point ranges pass through unchanged.
 pub fn append_points_2_ranges(
     origin: Ranges,
-    range_points: Vec<Point>,
+    range_points: super::points::Points,
     new_tp: &FieldType,
     range_max_size: i64,
     regard_null_as_point: bool,
@@ -1414,53 +1416,24 @@ mod valid_interval_fast_path_tests {
     use super::*;
 
     #[test]
-    fn valid_interval_int_and_uint_match_key_encoding() {
-        let int_vals = [i64::MIN, i64::MIN + 1, -2, -1, 0, 1, 2, i64::MAX - 1, i64::MAX];
-        for &a in &int_vals {
-            for &b in &int_vals {
-                for low_excl in [false, true] {
-                    for high_excl in [false, true] {
-                        let low = Point {
-                            value: Datum::Int(a),
-                            excl: low_excl,
-                            start: true,
-                        };
-                        let high = Point {
-                            value: Datum::Int(b),
-                            excl: high_excl,
-                            start: false,
-                        };
-                        assert_eq!(
-                            valid_interval(&low, &high).unwrap(),
-                            valid_interval_encoded(&low, &high).unwrap(),
-                            "Int({a})..Int({b}) excl=({low_excl},{high_excl})"
-                        );
-                    }
-                }
-            }
-        }
-
-        let uint_vals = [0u64, 1, 2, i64::MAX as u64, (i64::MAX as u64) + 1, u64::MAX - 1, u64::MAX];
-        for &a in &uint_vals {
-            for &b in &uint_vals {
-                for low_excl in [false, true] {
-                    for high_excl in [false, true] {
-                        let low = Point {
-                            value: Datum::UInt(a),
-                            excl: low_excl,
-                            start: true,
-                        };
-                        let high = Point {
-                            value: Datum::UInt(b),
-                            excl: high_excl,
-                            start: false,
-                        };
-                        assert_eq!(
-                            valid_interval(&low, &high).unwrap(),
-                            valid_interval_encoded(&low, &high).unwrap(),
-                            "UInt({a})..UInt({b}) excl=({low_excl},{high_excl})"
-                        );
-                    }
+    fn valid_interval_of_fixed_size_bounds_matches_key_encoding() {
+        let ints = [i64::MIN, i64::MIN + 1, -2, -1, 0, 1, 2, i64::MAX - 1, i64::MAX];
+        let uints = [0u64, 1, 2, i64::MAX as u64, (i64::MAX as u64) + 1, u64::MAX - 1, u64::MAX];
+        let values: Vec<Datum> = [Datum::Null, Datum::MinNotNull, Datum::MaxValue]
+            .into_iter()
+            .chain(ints.map(Datum::Int))
+            .chain(uints.map(Datum::UInt))
+            .collect();
+        for low in &values {
+            for high in &values {
+                for (low_excl, high_excl) in [(false, false), (false, true), (true, false), (true, true)] {
+                    let low = Point { value: low.clone(), excl: low_excl, start: true };
+                    let high = Point { value: high.clone(), excl: high_excl, start: false };
+                    assert_eq!(
+                        valid_interval(&low, &high).unwrap(),
+                        valid_interval_encoded(&low, &high).unwrap(),
+                        "{low:?}..{high:?}"
+                    );
                 }
             }
         }

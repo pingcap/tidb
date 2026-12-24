@@ -1302,7 +1302,7 @@ fn strict_scalar_decimal_precision_probes_preserve_runtime_evaluation() {
                     &context,
                     op,
                     integer.clone(),
-                    vec![Expression::ScalarFunction(left), Expression::Column(right)],
+                    vec![Expression::ScalarFunction(left.into()), Expression::Column(right)],
                 )
                 .unwrap();
                 let Expression::ScalarFunction(function) = &expr else {
@@ -1423,7 +1423,7 @@ fn json_cast_arithmetic_batches_preserve_go_operand_passes() {
                     let cast = |index| {
                         let mut column = crate::column::Column::new(index + 1, string.clone());
                         column.index = index;
-                        Expression::ScalarFunction(crate::builtin_cast::cast_function_for_test(Expression::Column(column), FieldType::new(C::Json).with_added_flags(FieldTypeFlags::PARSE_TO_JSON)))
+                        Expression::ScalarFunction(crate::builtin_cast::cast_function_for_test(Expression::Column(column), FieldType::new(C::Json).with_added_flags(FieldTypeFlags::PARSE_TO_JSON)).into())
                     };
                     let expression = crate::new_function::new_function_base(
                         &context,
@@ -1545,7 +1545,7 @@ fn json_cast_arithmetic_batches_preserve_go_operand_passes() {
                     if parse {
                         json.add_flags(FieldTypeFlags::PARSE_TO_JSON);
                     }
-                    let cast = Expression::ScalarFunction(crate::builtin_cast::cast_function_for_test(Expression::Column(column), json));
+                    let cast = Expression::ScalarFunction(crate::builtin_cast::cast_function_for_test(Expression::Column(column), json).into());
                     let right = Expression::Constant(crate::constant::Constant::new(
                         Datum::Int(2),
                         FieldType::new(C::LongLong),
@@ -1715,7 +1715,7 @@ use tidb_charset::Collation;
                         crate::builtin_cast::cast_function_for_test(
                             Expression::Column(column),
                             FieldType::new(C::Json),
-                        ),
+                        ).into(),
                     );
                     if !parse_document {
                         crate::expr_util::disable_parse_json_flag_4_expr(&mut expression);
@@ -1772,7 +1772,7 @@ use tidb_charset::Collation;
     let vector = FieldType::new(C::VectorFloat32);
     let mut column = crate::column::Column::new(1, vector.clone());
     column.index = 0;
-    let expression = Expression::ScalarFunction(crate::builtin_cast::cast_function_for_test(Expression::Column(column), FieldType::new(C::Json)));
+    let expression = Expression::ScalarFunction(crate::builtin_cast::cast_function_for_test(Expression::Column(column), FieldType::new(C::Json)).into());
     let mut input = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[vector], 1);
     input.append_null(0);
     let result = expression.eval(&crate::NoColumns, input.get_row(0));

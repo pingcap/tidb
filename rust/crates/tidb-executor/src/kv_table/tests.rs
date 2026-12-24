@@ -1189,10 +1189,8 @@ fn a_short_common_handle_indexes_under_the_key_the_delete_path_computes() {
     );
 }
 
-/// [`StagedWrites`]'s own behavior must not change when its per-key
-/// storage moves from a heap `Vec<u8>` to an inline [`StagedKey`]:
-/// `note`/`has_dirty_content`/`contains` still answer exactly as they did
-/// before, for a key that fits inline and one that spills to the heap.
+/// The planner's question (which tables) and a write-through store's (which
+/// keys) are answered apart: a row write marks its table only.
 #[test]
 fn staged_writes_answers_the_same_regardless_of_key_width() {
     let staged = StagedWrites::default();
@@ -1202,8 +1200,12 @@ fn staged_writes_answers_the_same_regardless_of_key_width() {
     assert!(!staged.has_dirty_content(1));
     assert!(!staged.contains(1, &short_key));
 
-    staged.note(1, &short_key);
-    staged.note(1, &long_key);
+    staged.note_key(1, &short_key);
+    staged.note_key(1, &long_key);
+    assert!(!staged.has_dirty_content(1));
+    staged.note_table(1);
+    staged.note_table(1);
+    assert_eq!(staged.dirty_table_ids().as_slice(), [1]);
 
     assert!(staged.has_dirty_content(1));
     assert!(

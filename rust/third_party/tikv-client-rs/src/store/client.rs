@@ -2176,13 +2176,7 @@ impl KvRpcClient {
                 return collapsed.await;
             }
         }
-        let (homed, timeout) =
-            match connection_thread::resolve_connection_read(self, request, patch, timeout, forwarded_host) {
-                connection_thread::HomedDispatch::Hit(client, timeout) => (Some(client), Some(timeout)),
-                connection_thread::HomedDispatch::Dial(send) => return send.await,
-                connection_thread::HomedDispatch::Bypass => (None, timeout),
-            };
-        homed
+        connection_thread::homed_pool(self, request)
             .as_deref()
             .unwrap_or(self)
             .dispatch_uncollapsed(request, patch, timeout, forwarded_host)
@@ -2479,15 +2473,10 @@ impl KvRpcClient {
         {
             return self.send_request_bridged(ctx, request, patch, timeout, forwarded_host);
         }
-        match connection_thread::resolve_connection_read(self, request, patch, timeout, forwarded_host) {
-            connection_thread::HomedDispatch::Hit(client, timeout) => {
-                client.send_batch_blocking(ctx, request, patch, Some(timeout), forwarded_host)
-            }
-            connection_thread::HomedDispatch::Dial(send) => wait_for(ctx, send),
-            connection_thread::HomedDispatch::Bypass => {
-                self.send_batch_blocking(ctx, request, patch, timeout, forwarded_host)
-            }
-        }
+        connection_thread::homed_pool(self, request)
+            .as_deref()
+            .unwrap_or(self)
+            .send_batch_blocking(ctx, request, patch, timeout, forwarded_host)
     }
 
     /// [`Self::send_request_blocking`]'s batch hot path.

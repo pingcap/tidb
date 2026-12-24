@@ -87,7 +87,7 @@ fn lt_column_vs_real_const(value: f64) -> ScalarFunction {
 ///   float64 bits of +1.0 (`math.Float64bits(1.0) ^ 1<<63`).
 #[test]
 fn test_scalar_function() {
-    let mut sf = lt_column_vs_real_const(1.0);
+    let sf = lt_column_vs_real_const(1.0);
     assert!(!sf.is_correlated());
     assert_eq!(sf.const_level(), ConstLevel::NONE);
 
@@ -101,7 +101,7 @@ fn test_scalar_function() {
     // `sf.Decorrelate(nil).Equal(ctx, sf)`'s clone-is-equal half, expressed at
     // this crate's structural equality: an independent clone stays equal.
     let cloned = sf.clone();
-    assert!(Expression::ScalarFunction(cloned.clone()).equal(&Expression::ScalarFunction(sf)));
+    assert!(Expression::ScalarFunction(cloned.clone().into()).equal(&Expression::ScalarFunction(sf.into())));
     assert_eq!(cloned.func_name.lowercase(), "lt");
     assert_eq!(
         cloned.get_static_type().unwrap().code(),
@@ -126,7 +126,7 @@ fn test_scalar_function_equal_after_clean_hash_code() {
     let mut one = lt_column_vs_real_const(1.0);
 
     assert!(
-        !Expression::ScalarFunction(zero.clone()).equal(&Expression::ScalarFunction(one.clone()))
+        !Expression::ScalarFunction(zero.clone().into()).equal(&Expression::ScalarFunction(one.clone().into()))
     );
 
     // Compute the codes (both caches are now filled), then clear them.
@@ -137,7 +137,7 @@ fn test_scalar_function_equal_after_clean_hash_code() {
     one.clean_hash_code();
 
     assert!(
-        !Expression::ScalarFunction(zero.clone()).equal(&Expression::ScalarFunction(one.clone()))
+        !Expression::ScalarFunction(zero.clone().into()).equal(&Expression::ScalarFunction(one.clone().into()))
     );
     // Recomputation after cleaning reproduces the pre-clean bytes.
     assert_eq!(zero.hash_code(), zero_cached.as_slice());
@@ -247,10 +247,10 @@ fn test_column_substitute_grouping_cleans_hash_code() {
         let Expression::ScalarFunction(function) = expression else {
             panic!("grouping construction must return a scalar function")
         };
-        function
+        function.into_inner()
     }
 
-    let mut original = grouping(1);
+    let original = grouping(1);
     let original_hash = original.hash_code().to_vec();
     let original_canonical = original.canonical_hash_code();
 
@@ -258,7 +258,7 @@ fn test_column_substitute_grouping_cleans_hash_code() {
     let options = SubstituteOptions::new(&builder);
     let schema = Schema::new(vec![Column::new(1, longlong_type())]);
     let outcome = column_substitute_impl(
-        &Expression::ScalarFunction(original.clone()),
+        &Expression::ScalarFunction(original.clone().into()),
         &schema,
         &[Expression::Column({
             let mut column = Column::new(2, longlong_type());
@@ -269,11 +269,11 @@ fn test_column_substitute_grouping_cleans_hash_code() {
         &options,
     );
     assert!(outcome.substituted);
-    let Expression::ScalarFunction(mut changed) = outcome.expr else {
+    let Expression::ScalarFunction(changed) = outcome.expr else {
         panic!("grouping substitution must return a scalar function")
     };
 
-    let mut expected = grouping(2);
+    let expected = grouping(2);
     assert_eq!(changed.grouping_metadata(), expected.grouping_metadata());
     assert_ne!(original_hash, changed.hash_code());
     assert_eq!(changed.hash_code(), expected.hash_code());

@@ -23,7 +23,9 @@
 //! versions exact while leaving cache lookup, retries, endpoint selection,
 //! and RPC dispatch to the separate TiKV transport owner.
 
-use std::borrow::Borrow;
+mod partition;
+
+use std::borrow::{Borrow, Cow};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -75,7 +77,7 @@ pub struct RegionTaskPeer {
 /// normalized to these bounds before task construction, matching the region
 /// cache boundary used by Go.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RegionTaskTopology {
+pub struct RegionTaskTopology<'a> {
     /// Region identifier.
     pub region_id: u64,
     /// Optional region epoch from the region cache.
@@ -84,12 +86,12 @@ pub struct RegionTaskTopology {
     /// this region while ordinary region splitting remains available.
     pub peer: Option<RegionTaskPeer>,
     /// Inclusive region boundary. Empty means the beginning of keyspace.
-    pub start_key: Vec<u8>,
+    pub start_key: Cow<'a, [u8]>,
     /// Exclusive region boundary. Empty means the end of keyspace.
-    pub end_key: Vec<u8>,
+    pub end_key: Cow<'a, [u8]>,
     /// Raw bucket split keys. Keys outside the region are ignored; region
     /// start/end are inserted by normalization.
-    pub bucket_keys: Vec<Vec<u8>>,
+    pub bucket_keys: Vec<Cow<'a, [u8]>>,
     /// Bucket metadata version copied to every task built for this region.
     pub buckets_version: u64,
     /// Whether the selected peer is the region leader and may participate in
@@ -98,14 +100,14 @@ pub struct RegionTaskTopology {
     pub store_batch_eligible: bool,
 }
 
-impl Default for RegionTaskTopology {
+impl Default for RegionTaskTopology<'_> {
     fn default() -> Self {
         Self {
             region_id: 0,
             region_epoch: None,
             peer: None,
-            start_key: Vec::new(),
-            end_key: Vec::new(),
+            start_key: Cow::Borrowed(&[]),
+            end_key: Cow::Borrowed(&[]),
             bucket_keys: Vec::new(),
             buckets_version: 0,
             store_batch_eligible: true,
@@ -186,6 +188,27 @@ impl Default for RegionTaskEnvelope {
 }
 
 impl RegionTaskEnvelope {
+    /// The task alone, without the children batched behind it.
+    pub(crate) fn without_batched(&self) -> Self {
+        Self {
+            region_id: self.region_id,
+            region_epoch: self.region_epoch,
+            peer: self.peer,
+            ranges: self.ranges.clone(),
+            task_id: self.task_id,
+            versioned_ranges: self.versioned_ranges.clone(),
+            buckets_version: self.buckets_version,
+            paging: self.paging,
+            paging_size: self.paging_size,
+            row_count_hint: self.row_count_hint,
+            response_channel_capacity: self.response_channel_capacity,
+            store_busy_threshold_ms: self.store_busy_threshold_ms,
+            tikv_client_read_timeout_ms: self.tikv_client_read_timeout_ms,
+            batch_task_list: Vec::new(),
+            store_batch_eligible: self.store_batch_eligible,
+        }
+    }
+
     /// Encodes the exact `StoreBatchTask` protobuf field numbers.
     #[must_use]
     pub fn encode_to_vec(&self) -> Vec<u8> {
@@ -347,7 +370,7 @@ fn build_sorted_region_tasks(
         }
     });
     for region in topology {
-        let bounds = [region.start_key.as_slice(), region.end_key.as_slice()];
+        let bounds = [&*region.start_key, &*region.end_key];
         let bucket_keys;
         let boundaries = if region.bucket_keys.is_empty() {
             &bounds[..]
@@ -363,7 +386,7 @@ fn build_sorted_region_tasks(
             }
             // If this is a paging request, the paging size starts at
             // minPagingSize and grows every task.
-            let mut paging_size = if metadata.paging.enabled { metadata.paging.min_size } else { 0 };
+            let mut paging_size = 0;
             let response_channel_capacity = if metadata.keep_order {
                 if metadata.paging.enabled || metadata.paging.size_bytes > 0 {
                     18
@@ -375,8 +398,19 @@ fn build_sorted_region_tasks(
             };
             let r_len = fragments.len();
             let mut i = 0;
+            let mut partition_end = 0;
             while i < r_len {
-                let next_i = (i + ranges_per_task_limit).min(r_len);
+                if i == partition_end {
+                    partition_end = if metadata.request_type == tidb_kv::RequestType::Dag && hints.is_none() {
+                        partition::record_group_end(&fragments, i, r_len)
+                    } else {
+                        r_len
+                    };
+                    if metadata.paging.enabled {
+                        paging_size = metadata.paging.min_size;
+                    }
+                }
+                let next_i = (i + ranges_per_task_limit).min(partition_end);
                 let row_count_hint = hints.map_or(-1, |hints| {
                     row_count_hint(
                         fragments.ref_at(i).start_key.as_bytes(),
@@ -451,13 +485,13 @@ fn topology_is_valid(topology: &[RegionTaskTopology]) -> bool {
         if !region.end_key.is_empty() && region.start_key >= region.end_key {
             return false;
         }
-        if previous_start.is_some_and(|start| start >= region.start_key.as_slice()) {
+        if previous_start.is_some_and(|start| start >= &*region.start_key) {
             return false;
         }
         // Region snapshots may omit unrelated keyspace. Reject overlap, but do
         // not require global contiguity; requested-range coverage is checked
         // after intersections are built.
-        if previous_end.is_some_and(|end| end.is_empty() || end > region.start_key.as_slice()) {
+        if previous_end.is_some_and(|end| end.is_empty() || end > &*region.start_key) {
             return false;
         }
         previous_start = Some(&region.start_key);
@@ -466,16 +500,16 @@ fn topology_is_valid(topology: &[RegionTaskTopology]) -> bool {
     true
 }
 
-fn normalized_bucket_keys(region: &RegionTaskTopology) -> Vec<&[u8]> {
-    let start = region.start_key.as_slice();
-    let end = region.end_key.as_slice();
+fn normalized_bucket_keys<'r>(region: &'r RegionTaskTopology<'_>) -> Vec<&'r [u8]> {
+    let start = &*region.start_key;
+    let end = &*region.end_key;
     let mut keys = Vec::with_capacity(region.bucket_keys.len() + 2);
     keys.push(start);
     keys.extend(
         region
             .bucket_keys
             .iter()
-            .map(Vec::as_slice)
+            .map(|key| &**key)
             .filter(|key| *key > start && (end.is_empty() || *key < end)),
     );
     keys[1..].sort_unstable();
@@ -716,7 +750,7 @@ mod tests {
         ]));
         metadata.key_ranges = Some(input.clone());
         let topology = [RegionTaskTopology {
-            bucket_keys: vec![b"b".to_vec(), b"m".to_vec()],
+            bucket_keys: vec![b"b".into(), b"m".into()],
             ..Default::default()
         }];
         let tasks = build_region_tasks(&metadata, &topology).unwrap();
@@ -740,14 +774,12 @@ mod tests {
             vec![
                 RegionTaskTopology {
                     region_id: 1,
-                    start_key: Vec::new(),
-                    end_key: key(split),
+                    end_key: key(split).into(),
                     ..RegionTaskTopology::default()
                 },
                 RegionTaskTopology {
                     region_id: 2,
-                    start_key: key(split),
-                    end_key: Vec::new(),
+                    start_key: key(split).into(),
                     ..RegionTaskTopology::default()
                 },
             ]

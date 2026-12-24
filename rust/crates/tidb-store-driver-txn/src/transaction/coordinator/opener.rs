@@ -36,7 +36,7 @@ use super::{CommitProtocol, TikvTxn};
 /// resolver, oracle, PD client and txn safe point every transaction it opens
 /// shares.
 pub struct TikvStorage<S: tikv_client::PdClient = PdRpcClient> {
-    store: TikvStore<S>,
+    store: Arc<TikvStore<S>>,
     timeout: Duration,
     protocol: CommitProtocol,
     /// Resource group every transaction and direct MaxTS snapshot opened
@@ -51,7 +51,7 @@ pub struct TikvStorage<S: tikv_client::PdClient = PdRpcClient> {
 impl<S: tikv_client::PdClient> Clone for TikvStorage<S> {
     fn clone(&self) -> Self {
         Self {
-            store: self.store.clone(),
+            store: Arc::clone(&self.store),
             timeout: self.timeout,
             protocol: self.protocol,
             resource_group_name: self.resource_group_name.clone(),
@@ -113,7 +113,8 @@ where
         // Go `store/driver/txn` imports `tablecodec`, whose `init` has run
         // before any transaction of this store tags a request.
         tidb_tablecodec::init();
-        let cop_store: Arc<dyn tidb_copr::cop_store::NativeCopStore> = Arc::new(store.clone());
+        let store = Arc::new(store);
+        let cop_store: Arc<dyn tidb_copr::cop_store::NativeCopStore> = Arc::clone(&store) as _;
         Ok(Self {
             store,
             timeout,
@@ -169,7 +170,7 @@ where
     }
 
     /// Opens a transaction.
-    pub fn begin(&self) -> Result<TikvTxn<S>, tidb_kv::Error> {
+    pub fn begin(&self) -> Result<Box<TikvTxn<S>>, tidb_kv::Error> {
         self.begin_with_options(None, false, None)
     }
 
@@ -179,7 +180,7 @@ where
     pub fn begin_with_oracle(
         &self,
         low_resolution: bool,
-    ) -> Result<TikvTxn<S>, tidb_kv::Error> {
+    ) -> Result<Box<TikvTxn<S>>, tidb_kv::Error> {
         if !low_resolution {
             return self.begin();
         }
@@ -215,7 +216,7 @@ where
     pub fn begin_at(
         &self,
         start_ts: u64,
-    ) -> Result<TikvTxn<S>, tidb_kv::Error> {
+    ) -> Result<Box<TikvTxn<S>>, tidb_kv::Error> {
         if start_ts == u64::MAX {
             return Err(tidb_kv::Error::from(
                 "refusing to publish at the max-ts read marker: u64::MAX is the latest-committed \
@@ -232,14 +233,14 @@ where
         &self,
         start_ts: u64,
         pipelined: tikv_client::PipelinedTxnOptions,
-    ) -> Result<TikvTxn<S>, tidb_kv::Error> {
+    ) -> Result<Box<TikvTxn<S>>, tidb_kv::Error> {
         self.begin_with_options(Some(start_ts), false, Some(pipelined))
     }
 
     /// Opens a transaction that may only read.
     ///
     /// The native snapshot option enforces read-only access.
-    pub fn begin_read_only(&self) -> Result<TikvTxn<S>, tidb_kv::Error> {
+    pub fn begin_read_only(&self) -> Result<Box<TikvTxn<S>>, tidb_kv::Error> {
         self.begin_with_options(None, true, None)
     }
 
@@ -271,7 +272,7 @@ where
     pub fn begin_read_only_at(
         &self,
         start_ts: u64,
-    ) -> Result<TikvTxn<S>, tidb_kv::Error> {
+    ) -> Result<Box<TikvTxn<S>>, tidb_kv::Error> {
         self.begin_with_options(Some(start_ts), true, None)
     }
 
@@ -321,7 +322,7 @@ where
         start_ts: Option<u64>,
         read_only: bool,
         pipelined: Option<tikv_client::PipelinedTxnOptions>,
-    ) -> Result<TikvTxn<S>, tidb_kv::Error> {
+    ) -> Result<Box<TikvTxn<S>>, tidb_kv::Error> {
         let start_ts = match start_ts {
             Some(start_ts) => start_ts,
             // Go `KVStore.Begin`: `getTimestampWithRetry` on a
@@ -341,7 +342,7 @@ where
         transaction.set_commit_protocol(self.protocol);
         if let Some(resource_group_name) = self.resource_group_name.as_deref() {
             tidb_kv::new_txn::TxnResourceGroup::set_resource_group_name(
-                &mut transaction,
+                &mut *transaction,
                 resource_group_name,
             );
         }
@@ -359,7 +360,7 @@ where
         encoded_key: &[u8],
         start_ts: u64,
     ) -> Result<tikv_client::proto::kvrpcpb::MvccGetByKeyResponse, String> {
-        tidb_kv::tikv_region_store::TikvRegionStore::new(self.store.clone(), Vec::new())
+        tidb_kv::tikv_region_store::TikvRegionStore::new(TikvStore::clone(&self.store), Vec::new())
             .mvcc_get_by_key_with_ts(encoded_key, start_ts)
     }
 }
@@ -376,15 +377,13 @@ where
     fn begin(
         &self,
     ) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
-        Ok(Box::new(TikvStorage::begin(self)?))
+        Ok(TikvStorage::begin(self)?)
     }
 
     fn begin_read_only(
         &self,
     ) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
-        Ok(Box::new(TikvStorage::begin_read_only(
-            self,
-        )?))
+        Ok(TikvStorage::begin_read_only(self)?)
     }
 }
 

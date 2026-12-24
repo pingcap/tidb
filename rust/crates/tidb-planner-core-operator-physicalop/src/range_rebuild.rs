@@ -30,7 +30,7 @@ pub struct TableRangeRebuild {
     /// Go `PhysicalTableScan.AccessCondition`.
     pub access_conditions: Vec<Expression>,
     /// Integer-handle type.  `None` selects the common-handle index columns.
-    pub handle_type: Option<FieldType>,
+    pub handle_type: Option<tidb_datatype::SharedFieldType>,
     /// Go primary-index columns for a common handle.
     pub common_handle_columns: Vec<Column>,
     /// Prefix lengths aligned with [`Self::common_handle_columns`].
@@ -44,7 +44,7 @@ impl TableRangeRebuild {
     #[must_use]
     pub fn int_handle(
         access_conditions: Vec<Expression>,
-        handle_type: FieldType,
+        handle_type: tidb_datatype::SharedFieldType,
         unsigned_int_handle: bool,
     ) -> Self {
         Self {

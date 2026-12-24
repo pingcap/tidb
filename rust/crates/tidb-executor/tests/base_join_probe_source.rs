@@ -299,7 +299,7 @@ fn set_chunk_for_probe_zeroes_headers_for_filtered_and_null_key_rows() {
                     int_fields(1)[0].clone(),
                 )),
             ],
-        ).unwrap().into_scalar_function().unwrap(),
+        ).unwrap().into_scalar_function().unwrap().into(),
     );
     let filter =
         tidb_executor_join::base_join_probe::JoinFilter::new(tidb_exprctx::NoColumns, vec![predicate], true);
@@ -329,7 +329,7 @@ fn set_chunk_for_probe_zeroes_headers_for_filtered_and_null_key_rows() {
                 "getparam",
                 int_fields(1)[0].clone(),
                 vec![tidb_expr::expression::Expression::Constant(parameter)],
-            ).unwrap().into_scalar_function().unwrap(),
+            ).unwrap().into_scalar_function().unwrap().into(),
         )],
         true,
     );

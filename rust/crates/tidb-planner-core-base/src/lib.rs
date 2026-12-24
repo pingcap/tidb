@@ -156,8 +156,9 @@ impl ColumnIdAllocator {
 pub struct BasePlan {
     /// Go `id`.
     id: i32,
-    /// Go `tp`: the plan-codec operator name, e.g. `"Selection"`.
-    tp: String,
+    /// Go `tp`: the plan-codec operator name, e.g. `"Selection"`,
+    /// stored inline: every candidate plan is built and copied with it.
+    tp: tidb_ast::Name,
     /// Go `qbBlock`: the query-block offset a hint is resolved against.
     query_block_offset: i32,
     /// Go `stats`, `plan-cache-clone:"shallow"`.
@@ -192,7 +193,7 @@ impl BasePlan {
     #[must_use]
     pub fn new(
         allocator: &PlanIdAllocator,
-        tp: impl Into<String>,
+        tp: impl Into<tidb_ast::Name>,
         query_block_offset: i32,
     ) -> Self {
         Self {
@@ -208,7 +209,7 @@ impl BasePlan {
     /// Tests and re-materialised plans need a fixed id; production callers
     /// should use [`Self::new`] so ids stay statement-unique.
     #[must_use]
-    pub fn with_id(id: i32, tp: impl Into<String>, query_block_offset: i32) -> Self {
+    pub fn with_id(id: i32, tp: impl Into<tidb_ast::Name>, query_block_offset: i32) -> Self {
         Self {
             id,
             tp: tp.into(),
@@ -236,7 +237,7 @@ impl BasePlan {
     }
 
     /// Go `Plan.SetTP(tp)`.
-    pub fn set_tp(&mut self, tp: impl Into<String>) {
+    pub fn set_tp(&mut self, tp: impl Into<tidb_ast::Name>) {
         self.tp = tp.into();
     }
 
@@ -247,7 +248,7 @@ impl BasePlan {
     #[must_use]
     pub fn explain_id(&self, ignore_suffix: bool) -> String {
         if ignore_suffix {
-            self.tp.clone()
+            self.tp.to_string()
         } else {
             // `{tp}_{id}` without the formatting machinery: every DAG built
             // for a cop read names each of its executors this way.
@@ -422,7 +423,7 @@ impl BasePlan {
 
     /// Go `Plan.ReAlloc4Cascades(tp)`: new type, new id, dropped stats; the
     /// context and query block stay.
-    pub fn realloc_for_cascades(&mut self, allocator: &PlanIdAllocator, tp: impl Into<String>) {
+    pub fn realloc_for_cascades(&mut self, allocator: &PlanIdAllocator, tp: impl Into<tidb_ast::Name>) {
         self.tp = tp.into();
         self.id = allocator.alloc();
         self.stats = None;

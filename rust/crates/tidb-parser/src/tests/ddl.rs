@@ -661,3 +661,16 @@ fn a_view_body_parses_as_a_statement_level_query() {
     }
     assert!(parse("create view v as (select a from t) for update").is_err());
 }
+
+#[test]
+fn grammar_error_counts_the_newline_as_column_one() {
+    // The ALTER TABLE in integrationtest/ddl/db_partition and a one-line control.
+    for (separator, line, column) in [(" ", 1, 69), ("\n", 2, 40)] {
+        let sql = format!("alter table t add partition ({separator}partition pDef values in ((10, default)))");
+        let error = parse(&sql).expect_err("DEFAULT cannot appear inside the row");
+        assert_eq!(
+            error.compatibility_message(&sql),
+            format!("line {line} column {column} near \")))\" ")
+        );
+    }
+}

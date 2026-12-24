@@ -57,6 +57,12 @@ impl Key {
         self.0.capacity()
     }
 
+    /// Makes this key `bytes`, in the storage it already holds.
+    pub fn assign(&mut self, bytes: &[u8]) {
+        self.0.clear();
+        self.0.extend_from_slice(bytes);
+    }
+
     /// Consumes the key and returns its owned bytes.
     pub fn into_bytes(self) -> Vec<u8> {
         self.0
@@ -114,6 +120,20 @@ impl Key {
         self.next()
     }
 
+    /// [`Self::prefix_next`] of `bytes[from..]`, in place: what precedes it
+    /// stays, as a bound encoded behind its key prefix needs.
+    pub fn advance_suffix(bytes: &mut Vec<u8>, from: usize) {
+        for byte in bytes[from..].iter_mut().rev() {
+            *byte = byte.wrapping_add(1);
+            if *byte != 0 {
+                return;
+            }
+        }
+        // Every byte carried: the key itself with a zero byte.
+        bytes[from..].fill(u8::MAX);
+        bytes.push(0);
+    }
+
     fn prefix_next_long_carry(&self) -> Self {
         let (_, words) = self.0.as_rchunks::<8>();
         let carry_words = words
@@ -167,7 +187,7 @@ fn equal_ends<const N: usize>(left: &[u8], right: &[u8]) -> bool {
     first & last
 }
 
-#[inline(never)]
+#[inline(never)] // the long case of a short inlined check
 fn long_prefix_matches(head: &[u8], prefix: &[u8]) -> bool {
     if prefix.len() <= 256 {
         // Check full groups, then cover any partial group from the end.
@@ -254,7 +274,6 @@ impl fmt::Display for Key {
     }
 }
 
-#[inline(never)]
 fn write_short_key_hex(key: &[u8], formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     let mut hex = [0; 32];
     let len = tidb_goruntime::go_hex::encode(&mut hex, key);
@@ -440,6 +459,17 @@ mod tests {
             [255, 0]
         );
         assert_eq!(Key::from_bytes(Vec::new()).prefix_next().as_bytes(), [0]);
+    }
+
+    #[test]
+    fn a_suffix_advances_in_place_as_its_prefix_next() {
+        for suffix in [&[][..], &[1], &[0, 255], &[123, 123, 255, 255], &[255], &[255; 9], &[7, 255, 255, 255, 255, 255, 255, 255, 255]] {
+            for prefix in [&[][..], b"t\xff"] {
+                let mut key = [prefix, suffix].concat();
+                Key::advance_suffix(&mut key, prefix.len());
+                assert_eq!(key, [prefix, Key::from_bytes(suffix).prefix_next().as_bytes()].concat(), "{suffix:?}");
+            }
+        }
     }
 
     #[test]

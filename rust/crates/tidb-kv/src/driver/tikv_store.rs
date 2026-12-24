@@ -229,12 +229,9 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
             // The client's synchronous scopes (Go's ctx values) live on the
             // goroutine that carries the call, not on the worker's thread.
             tidb_goruntime::goroutine_local! {
-                static CLIENT_SCOPES: std::cell::RefCell<Option<Box<dyn std::any::Any>>> =
-                    std::cell::RefCell::new(None);
+                static CLIENT_SCOPES: tikv_client::go::ScopeCells = tikv_client::go::ScopeCells::default();
             }
-            tikv_client::go::set_goroutine_local_slot(tikv_client::go::GoroutineLocalSlot {
-                with: |f| CLIENT_SCOPES.with(|slot| f(&mut slot.borrow_mut())),
-            });
+            tikv_client::go::set_goroutine_scopes(|| CLIENT_SCOPES.with(std::ptr::from_ref));
             tidb_grpc_transport::install();
             // Batch requests from the same SQL worker together. The pool
             // is local to the caller, while all sockets share one poller.
@@ -486,10 +483,11 @@ impl TikvStore {
 }
 
 /// Go `config.Security.ClusterSecurity()` as client-rust takes it: the
-/// default store config with the cluster TLS files `security` names.
+/// stored client configuration (Go `tikvcfg.GetGlobalConfig`) with the
+/// cluster TLS files `security` names.
 #[must_use]
 pub fn cluster_security(security: &tidb_pd_client::ClusterSecurity) -> tikv_client::Config {
-    let config = tikv_client::Config::default();
+    let config = tikv_client::Config::clone(&tikv_client::config::get_global_config());
     if security.is_tls_enabled() {
         config.with_security(
             security.ca_path(),
@@ -819,10 +817,11 @@ impl<PdC: PdClient> TikvStore<PdC> {
         let option = tikv_client::oracle::OracleOption {
             txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.into(),
         };
-        let _runtime = self.io.handle().enter();
         StoreTimestampFuture {
             io: self.io.clone(),
-            future: self.store.get_oracle().get_low_resolution_timestamp_async(&option),
+            future: tikv_client::transaction::in_runtime_unless_goroutine(self.runtime(), || {
+                self.store.get_oracle().get_low_resolution_timestamp_async(&option)
+            }),
         }
     }
 
@@ -843,12 +842,13 @@ impl<PdC: PdClient> TikvStore<PdC> {
         let option = tikv_client::oracle::OracleOption {
             txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.into(),
         };
-        // The request is handed to the TSO dispatcher here; a retry's timer
-        // belongs to the store runtime.
-        let _runtime = self.io.handle().enter();
+        // The request is handed to the TSO dispatcher here, whose locks may
+        // park a goroutine: it holds no runtime guard.
         StoreTimestampFuture {
             io: self.io.clone(),
-            future: self.store.get_oracle().get_timestamp_async(&option),
+            future: tikv_client::transaction::in_runtime_unless_goroutine(self.runtime(), || {
+                self.store.get_oracle().get_timestamp_async(&option)
+            }),
         }
     }
 

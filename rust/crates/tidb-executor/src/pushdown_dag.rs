@@ -189,7 +189,7 @@ mod tests {
         let mut constant = tidb_expr::constant::Constant::new(Datum::Int(1), FieldType::new(FieldTypeCode::LongLong));
         constant.param_marker = param_marker;
         PhysicalPlan::Selection(PlanBox::new(PhysicalSelection {
-            conditions: vec![Expression::Constant(constant)],
+            conditions: vec![Expression::Constant(constant)].into(),
             ..Default::default()
         }))
     }

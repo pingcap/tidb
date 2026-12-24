@@ -209,6 +209,7 @@ pub mod window;
 #[cfg(test)]
 mod window_tests;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use tidb_ast::{Expr, JoinNode, Limit, SelectField, SelectStmt, TableRef};
@@ -220,7 +221,7 @@ use tidb_expression_aggregation::ByItems;
 use tidb_expr::column::Column;
 use tidb_expr::constant::Constant;
 
-use tidb_expr::expr_util::normal_form::into_cnf_items;
+use tidb_expr::expr_util::normal_form::into_cnf_items_in;
 use tidb_expr::expression::Expression;
 use crate::expression_rewriter::leave::rewrite_expr_resolved;
 use tidb_expr::column_resolver::ColumnResolver;
@@ -731,8 +732,6 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// Go `SessionVars.RaiseWarningWhenMPPEnforced`'s sink. `None` raises
     /// nothing, as a builder without a session.
     pub mpp_warning_sink: Option<&'a dyn tidb_planner_core_operator_physicalop::enforce::MppWarningSink>,
-    /// Go `StmtCtx.TiFlashEngineRemovedDueToStrictSQLMode`.
-    pub tiflash_engine_removed_due_to_strict_sql_mode: bool,
     /// Go `evalFieldDefaultValue`, installed by the executor. `None` keeps a
     /// query's `DEFAULT(column)` unsupported, as Go's is without a plan.
     pub default_evaluator: Option<DefaultEvaluator<'a>>,
@@ -771,7 +770,7 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     pub building_result_set_node: bool,
     /// Go `maskingPolicyTables`: whether a table read by the statement has a
     /// masking policy, by table ID.
-    pub(crate) masking_policy_tables: std::collections::HashMap<i64, bool>,
+    pub(crate) masking_policy_tables: hashbrown::HashMap<i64, bool>,
     /// Go `maskingSources`: the sources recorded for the result expressions
     /// of the statement being built. The functions hold weak references to
     /// it, so dropping it with the builder is Go's `Release`.
@@ -781,7 +780,7 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     pub(crate) preserve_masking_dependencies: std::cell::Cell<bool>,
     /// Go `maskingSourcePlans`: the masking projections built, whose source
     /// plan (their child) RESTRICT ON checks walk through.
-    pub(crate) masking_source_plans: std::collections::HashSet<i32>,
+    pub(crate) masking_source_plans: hashbrown::HashSet<i32>,
     /// The values the rewrites of the query block being built keep in
     /// observable state (Go `checkMaskingStateWrite`), checked against the
     /// block's plan when it is complete
@@ -958,14 +957,8 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// Go `SessionVars.BuildParserConfig()`, which `BuildDataSourceFromView`
     /// sets on the parser of a stored view body.
     pub parser_config: tidb_parser::ParserConfig,
-    /// Whether `SessionVars.IsolationReadEngines` contains TiKV.
-    pub tikv_in_isolation_read: bool,
-    /// Whether `SessionVars.IsolationReadEngines` contains TiFlash.
-    pub tiflash_in_isolation_read: bool,
-    /// Whether `SessionVars.IsolationReadEngines` contains TiDB.
-    pub tidb_in_isolation_read: bool,
-    /// Canonical session-variable value used by isolation-read diagnostics.
-    pub isolation_read_engines_value: String,
+    /// Go `SessionVars.GetIsolationReadEngines()`.
+    pub isolation_read: crate::access_path::IsolationRead,
     /// Session/transaction facts used by Go's index-lookup-pushdown gates.
     pub index_lookup_push_down_session: tidb_sessionctx::IndexLookupPushDownSession,
     /// Go `b.ctx.GetSessionVars().EnableSkewDistinctAgg`
@@ -979,7 +972,10 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     pub skip_cte_consumer_counts: bool,
     /// Go `buildInsert`'s one `TableInfo2SchemaAndNames` of the target, which
     /// `mockTablePlan`, `Insert.tableSchema` and `Schema4OnDuplicate` share.
-    pub(crate) insert_target_schema: std::cell::OnceCell<(Schema, Vec<FieldName>)>,
+    pub(crate) insert_target_schema: std::cell::OnceCell<(std::sync::Arc<Schema>, std::sync::Arc<Vec<FieldName>>)>,
+    /// Go `buildInsert`'s `mockTablePlan`: `build_insert` draws it, the VALUES
+    /// lists are rewritten over it.
+    pub(crate) mock_table_plan: Option<LogicalPlan>,
     /// Go `b.ctx.GetSessionVars().EnableMPPSharedCTEExecution`
     /// (`tryToBuildSequence`, `:4625`). Go's variable defaults to OFF, so a
     /// `LogicalSequence` is not built unless a caller asks for one.
@@ -1130,8 +1126,8 @@ pub struct PlanScopeResolver<'a> {
     /// The session-selected charset/collation for coercible string literals.
     /// Go's expression rewriter reads this from `BuildContext.GetCharsetInfo`;
     /// it must not fall back to the server default after `SET NAMES`.
-    connection_charset: String,
-    connection_collation: String,
+    connection_charset: tidb_ast::Name,
+    connection_collation: tidb_ast::Name,
     /// The session-selected implicit escape byte for LIKE expressions.
     ///
     /// Go's expression rewriter reads this from the statement context while
@@ -1262,8 +1258,8 @@ impl<'a> PlanScopeResolver<'a> {
             outer_schemas: &[],
             outer_names: &[],
             time_zone,
-            connection_charset: connection_charset.to_owned(),
-            connection_collation: connection_collation.to_owned(),
+            connection_charset: connection_charset.into(),
+            connection_collation: connection_collation.into(),
             like_default_escape: b'\\',
             no_unsigned_subtraction: false,
             div_precision_increment: 4,
@@ -1306,8 +1302,8 @@ impl<'a> PlanScopeResolver<'a> {
             outer_schemas,
             outer_names,
             time_zone,
-            connection_charset: connection_charset.to_owned(),
-            connection_collation: connection_collation.to_owned(),
+            connection_charset: connection_charset.into(),
+            connection_collation: connection_collation.into(),
             like_default_escape: b'\\',
             no_unsigned_subtraction: false,
             div_precision_increment: 4,
@@ -1372,8 +1368,8 @@ impl<'a> PlanScopeResolver<'a> {
     }
 
     fn with_connection_charset_info_inner(mut self, info: (&str, &str)) -> Self {
-        self.connection_charset = info.0.to_owned();
-        self.connection_collation = info.1.to_owned();
+        self.connection_charset = info.0.into();
+        self.connection_collation = info.1.into();
         self
     }
 
@@ -1985,7 +1981,6 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             resolve_names_only: false,
             session_ctx: None,
             mpp_warning_sink: None,
-            tiflash_engine_removed_due_to_strict_sql_mode: false,
             default_evaluator: None,
             insert_default_evaluator: None,
             values_scope: None,
@@ -1996,12 +1991,12 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             building_cte: false,
             building_set_opr_operands: 0,
             building_result_set_node: false,
-            masking_policy_tables: std::collections::HashMap::new(),
+            masking_policy_tables: hashbrown::HashMap::new(),
             masking_sources: None,
             preserve_masking_dependencies: std::cell::Cell::new(false),
             mask_scalar_subquery_value: 0,
             scalar_subquery_clause: None,
-            masking_source_plans: std::collections::HashSet::new(),
+            masking_source_plans: hashbrown::HashSet::new(),
             pending_state_writes: std::cell::RefCell::new(Vec::new()),
             masking_outer_plans: Vec::new(),
             compared_subquery: false,
@@ -2059,15 +2054,13 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             explain_non_evaled_sub_query: false,
             view_depth: 0,
             parser_config: tidb_parser::ParserConfig::default(),
-            tikv_in_isolation_read: true,
-            tiflash_in_isolation_read: true,
-            tidb_in_isolation_read: true,
-            isolation_read_engines_value: "tikv,tiflash,tidb".to_owned(),
+            isolation_read: crate::access_path::IsolationRead::default(),
             index_lookup_push_down_session: Default::default(),
             enable_skew_distinct_agg: false,
             enable_force_inline_cte: false,
             skip_cte_consumer_counts: false,
             insert_target_schema: std::cell::OnceCell::new(),
+            mock_table_plan: None,
             enable_mpp_shared_cte_execution: false,
         }
     }
@@ -2093,16 +2086,10 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         if engines.is_empty() {
             return;
         }
-        self.isolation_read_engines_value = engines.to_owned();
-        self.tikv_in_isolation_read = engines
-            .split(',')
-            .any(|engine| engine.trim().eq_ignore_ascii_case("tikv"));
-        self.tiflash_in_isolation_read = engines
-            .split(',')
-            .any(|engine| engine.trim().eq_ignore_ascii_case("tiflash"));
-        self.tidb_in_isolation_read = engines
-            .split(',')
-            .any(|engine| engine.trim().eq_ignore_ascii_case("tidb"));
+        self.isolation_read = crate::access_path::IsolationRead::new(
+            engines,
+            self.isolation_read.tiflash_engine_removed_due_to_strict_sql_mode,
+        );
     }
 
     /// Installs Go's `EvalSubqueryFirstRow` function variable, which the
@@ -2138,9 +2125,9 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
     /// Go `Optimize`'s removal of TiFlash from the isolation read engines
     /// for a statement that is not read-only under a strict `sql_mode`.
     pub fn set_tiflash_engine_removed_due_to_strict_sql_mode(&mut self, removed: bool) {
-        self.tiflash_engine_removed_due_to_strict_sql_mode = removed;
+        self.isolation_read.tiflash_engine_removed_due_to_strict_sql_mode = removed;
         if removed {
-            self.tiflash_in_isolation_read = false;
+            self.isolation_read.tiflash = false;
         }
     }
 
@@ -2293,16 +2280,12 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
     /// (the select list before FROM). The query root then builds from the
     /// stamped copy, as Go builds from the stamped AST; `None` when an
     /// enclosing build already owns the hints.
-    fn begin_hint_build(
-        &mut self,
-        query: impl FnOnce() -> tidb_ast::QueryStmt,
-    ) -> Option<tidb_ast::QueryStmt> {
+    /// Whether this build is the statement's root, which walks its hints.
+    fn begin_hint_build(&mut self, query: &impl tidb_ast::Visitable) -> bool {
         if self.qb_hint_handler.is_some() {
-            return None;
+            return false;
         }
-        // The one copy the stamping needs, made only when it runs.
-        let mut query = query();
-        let mut handler = tidb_hint::QBHintHandler::build_query(&mut query);
+        let mut handler = tidb_hint::QBHintHandler::read(query);
         for warning in handler.take_warnings() {
             self.ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
             tidb_context::WarningLevel::Warning,
@@ -2313,7 +2296,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         }
         self.qb_hint_state = Some(handler.new_build_state());
         self.qb_hint_handler = Some(handler);
-        Some(query)
+        true
     }
 
     fn end_hint_build(&mut self) {
@@ -2497,12 +2480,12 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         rewriter
     }
 
-    /// Rule 5 of the marker spec: clause rewriting runs over a clone the
-    /// builder owns, so the caller's AST is never mutated and the build is
-    /// repeatable.
+    /// Rule 5 of the marker spec: clause rewriting never mutates the caller's
+    /// AST, so the build is repeatable. The scratch is that AST until a
+    /// lowering writes to it, which copies it first.
     #[must_use]
-    pub fn clause_scratch(expr: &Expr) -> Expr {
-        expr.clone()
+    pub fn clause_scratch(expr: &Expr) -> Cow<'_, Expr> {
+        Cow::Borrowed(expr)
     }
 
     /// Go `b.rewrite(ctx, expr, p, mapper, asScalar)` for scalar expressions.
@@ -2774,7 +2757,9 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         if non_evaled {
             return self.non_evaled_subquery(&schema, kind, negated, evaluated);
         }
-        if evaluated.column_ids.len() != schema.len() {
+        // EXISTS only consumes has_row. Optimization can prune the child’s
+        // output columns before the evaluator allocates their IDs.
+        if kind == SubqueryKind::Scalar && evaluated.column_ids.len() != schema.len() {
             return Err(PlanError::internal(
                 "uncorrelated subquery allocated the wrong number of output columns",
             ));
@@ -2919,8 +2904,12 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
     fn lower_scalar_subqueries(
         &mut self,
         plan: LogicalPlan,
-        expr: &mut Expr,
+        expr: &mut Cow<'_, Expr>,
     ) -> Result<(LogicalPlan, bool), PlanError> {
+        // An expression without a subquery has nothing to lower.
+        if !window::has_subquery(expr) {
+            return Ok((plan, false));
+        }
         struct Lowerer<'builder, 'plan, S: TableSource, C: Columns> {
             builder: &'builder mut PlanBuilder<'plan, S, C>,
             plan: Option<LogicalPlan>,
@@ -3033,7 +3022,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                 // (`(select c1 from t2 limit 1) = any (select c1 from t1)`).
                 let rewritten_left = match &form {
                     Form::Compare { left, .. } | Form::In { left, .. } => {
-                        let mut left = (**left).clone();
+                        let mut left = Cow::Borrowed(&**left);
                         match self.builder.lower_scalar_subqueries(outer, &mut left) {
                             Ok((lowered, _)) => outer = lowered,
                             Err(error) => {
@@ -3216,7 +3205,8 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                                 .iter()
                                 .all(|arg| matches!(arg, Expression::Column(_))) =>
                     {
-                        row.args
+                        row.into_inner()
+                            .args
                             .into_iter()
                             .filter_map(|arg| match arg {
                                 Expression::Column(column) => Some(column),
@@ -3275,7 +3265,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         };
         let value_ctx = lowerer.builder.mask_scalar_subquery_value;
         use tidb_ast::Visitable as _;
-        expr.accept(&mut lowerer);
+        expr.to_mut().accept(&mut lowerer);
         // A failed lowering stops entering expressions it still leaves.
         lowerer.builder.mask_scalar_subquery_value = value_ctx;
         if let Some(error) = lowerer.error {
@@ -3313,7 +3303,11 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         dual.base.base.set_output_names(names);
         let saved_clause = self.cur_clause;
         self.cur_clause = ClauseCode::FieldList;
-        let lowered = self.lower_scalar_subqueries(LogicalPlan::TableDual(Box::new(dual)), expr);
+        let mut scratch = Self::clause_scratch(expr);
+        let lowered = self.lower_scalar_subqueries(LogicalPlan::TableDual(Box::new(dual)), &mut scratch);
+        if let Cow::Owned(rewritten) = scratch {
+            *expr = rewritten;
+        }
         self.cur_clause = saved_clause;
         let (plan, _) = lowered?;
         Ok(matches!(plan, LogicalPlan::TableDual(_)))
@@ -3327,7 +3321,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         let dual = LogicalTableDual::new(self.base(LogicalTableDual::TYPE), 0);
         let saved_clause = self.cur_clause;
         self.cur_clause = ClauseCode::Expression;
-        let mut expr = expr.clone();
+        let mut expr = Self::clause_scratch(expr);
         let rewritten = self
             .lower_scalar_subqueries(LogicalPlan::TableDual(Box::new(dual)), &mut expr)
             .and_then(|(plan, _)| self.rewrite_scalar_with_plan(&expr, &plan, &BTreeMap::new()));
@@ -3454,7 +3448,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         left: &Expr,
         markers: &BTreeMap<MarkerKind, Vec<Column>>,
     ) -> Result<(LogicalPlan, Expression), PlanError> {
-        let mut left = left.clone();
+        let mut left = Self::clause_scratch(left);
         let (outer, lowered) = self.lower_scalar_subqueries(outer, &mut left)?;
         let (schema, names) = snapshot_schema_and_names(&outer);
         let rewritten = if lowered {
@@ -4310,8 +4304,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             base: self.base(DataSource::TYPE),
             table_info: table.table_info.clone(),
             table: table.table.clone(),
-            table_as_name: as_name.as_deref().map(str::to_owned),
-            db_name,
+            table_as_name: as_name.as_deref().map(tidb_ast::Name::from),
+            db_name: db_name.into(),
             physical_table_id: table.physical_table_id,
             sample_info,
             partition_def_idx: table.partition_def_idx,
@@ -4391,8 +4385,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             table.is_partitioned() && self.partition_processor_enabled,
             data_source.force_no_index_lookup_push_down,
             self.index_lookup_push_down_session,
-            self.tikv_in_isolation_read,
-            &self.isolation_read_engines_value,
+            self.isolation_read.tikv,
+            &self.isolation_read.value,
             &mut |code, message| ctx.append_warning(code, &message),
         )?;
         // Go `buildDataSource`: an index merge hint naming an index the
@@ -4433,17 +4427,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let is_for_update_read_in_explicit_txn = self.is_for_update_read && self.ctx.txn_is_explicit();
         // "Skip storage engine check for CreateView."
         if !is_for_update_read_in_explicit_txn && !self.can_expand_ast {
-            let isolation_read = crate::access_path::IsolationRead {
-                tikv: self.tikv_in_isolation_read,
-                tiflash: self.tiflash_in_isolation_read,
-                value: self.isolation_read_engines_value.clone(),
-                tiflash_engine_removed_due_to_strict_sql_mode: self.tiflash_engine_removed_due_to_strict_sql_mode,
-            };
             crate::access_path::filter_path_by_isolation_read(
                 &mut paths,
                 &table.table_name(),
                 &data_source.db_name,
-                &isolation_read,
+                &self.isolation_read,
                 self.mpp_warning_sink,
             )?;
         }
@@ -4452,7 +4440,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // missing one too."
         if self.ctx.enable_alternative_logical_plans()
             && (is_for_update_read_in_explicit_txn
-                || !paths.iter().any(tidb_planner_util::path::AccessPath::is_tiflash_path))
+                || !paths.iter().any(|path| path.is_tiflash_path()))
         {
             if let Some(signals) = self.ctx.alternative_logical_plan_signals() {
                 signals.missing_tiflash_path.store(true, std::sync::atomic::Ordering::Release);
@@ -4530,8 +4518,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .clone()
             .unwrap_or_else(|| data_source.table_name());
         let table = tidb_hint::HintedTable {
-            database_name: data_source.db_name.clone(),
-            table_name: visible_table.to_owned(),
+            database_name: data_source.db_name.to_string(),
+            table_name: visible_table.to_string(),
             select_offset: data_source.base.base.query_block_offset(),
             ..tidb_hint::HintedTable::default()
         };
@@ -4595,13 +4583,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 
     fn isolation_read_engines_display(&self) -> String {
         let mut engines = Vec::new();
-        if self.tikv_in_isolation_read {
+        if self.isolation_read.tikv {
             engines.push("0:{}");
         }
-        if self.tiflash_in_isolation_read {
+        if self.isolation_read.tiflash {
             engines.push("1:{}");
         }
-        if self.tidb_in_isolation_read {
+        if self.isolation_read.tidb {
             engines.push("2:{}");
         }
         format!("map[{}]", engines.join(" "))
@@ -4753,8 +4741,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // `a IN (SELECT ...) AND b = 1` through the scalar rewriter, which
         // deliberately refuses `Expr::InSubquery`.
         let conjuncts = {
-            let mut out = Vec::new();
-            let mut stack = vec![where_clause];
+            let mut out = smallvec::SmallVec::<[&Expr; 8]>::new();
+            let mut stack = smallvec::SmallVec::<[&Expr; 8]>::new();
+            stack.push(where_clause);
             while let Some(expr) = stack.pop() {
                 match expr {
                     Expr::Paren(inner) => stack.push(inner),
@@ -4804,7 +4793,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 markers
             };
             let built = self.rewrite_scalar_with_plan(&scratch, &plan, markers)?;
-            conditions.extend(into_cnf_items(built));
+            into_cnf_items_in(built, &mut conditions);
         }
         // Go folds the constants only after EVERY conjunct is rewritten, so
         // `WHERE 0 AND c = 10` still reports the unknown column.
@@ -5420,7 +5409,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 // auxiliary field) reads the plan's columns through the map;
                 // the others rewrite against `markers` as they are.
                 let mut has_column_marker = false;
-                aggregation::visit_exprs(&mut scratch, &mut |node| {
+                aggregation::walk_exprs(&scratch, &mut |node| {
                     has_column_marker |= PlanMarker::index_of_kind(node, MarkerKind::Column).is_some();
                     has_column_marker
                 });
@@ -6089,8 +6078,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     ) -> Result<T, PlanError> {
         let owns_hint_build = self.qb_hint_handler.is_none();
         if owns_hint_build {
-            let mut source = select.clone();
-            let mut handler = tidb_hint::QBHintHandler::build_dml_source(&mut source);
+            let mut handler = tidb_hint::QBHintHandler::read_dml_source(select);
             for warning in handler.take_warnings() {
                 self.ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
             tidb_context::WarningLevel::Warning,
@@ -6328,18 +6316,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// Any clause's error, or an unported clause (`INTO OUTFILE`) or
     /// unported shape inside one, each naming its Go symbol.
     pub fn build_select(&mut self, select: &SelectStmt) -> Result<(LogicalPlan, u64), PlanError> {
-        let stamped = self.begin_hint_build(|| tidb_ast::QueryStmt::Select(Box::new(select.clone())));
-        let owns_hint_build = stamped.is_some();
-        let select = match &stamped {
-            Some(tidb_ast::QueryStmt::Select(stamped)) => stamped.as_ref(),
-            _ => select,
-        };
+        let owns_hint_build = self.begin_hint_build(select);
         // Go `b.pushSelectOffset(sel.QueryBlockOffset)`. A SELECT no walk
         // numbered (an UPDATE/DELETE source under its own handler) takes
         // the next offset in build order.
-        let offset = if select.query_block_offset > 0 {
-            self.next_qb_offset = self.next_qb_offset.max(select.query_block_offset);
-            select.query_block_offset
+        let numbered = select.query_block_offset.get();
+        let offset = if numbered > 0 {
+            self.next_qb_offset = self.next_qb_offset.max(numbered);
+            numbered
         } else {
             self.next_qb_offset += 1;
             self.next_qb_offset
@@ -6515,7 +6499,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // `:4405` resolveHavingAndOrderBy: HAVING first (it may append
         // auxiliary aggregate fields the ORDER BY half then sees), then
         // `:4414` resolveCorrelatedAggregates.
-        let mut having = select.having.as_ref().map(Self::clause_scratch);
+        let mut having = select.having.clone();
         let having_aggs = match having.as_mut() {
             Some(having) => {
                 self.resolve_having_and_order_by(having, &mut fields, &source_names, &gby_exprs)?

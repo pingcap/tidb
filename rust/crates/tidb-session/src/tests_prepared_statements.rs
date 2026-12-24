@@ -1086,18 +1086,18 @@ fn a_cached_point_get_compiles_its_row_projection_once() {
     assert!(err.is_none());
     let (_, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(1)]);
     assert!(err.is_none());
-    let compiled = tidb_table::tables::point_row_projections();
+    let compiled = tidb_table::tables::chunk_decoders_built();
     for (key, expected) in [(2, "20 b"), (3, "30 c"), (1, "10 a")] {
         let (rows, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(key)]);
         assert!(err.is_none());
         rows.check([expected]);
     }
-    assert_eq!(tidb_table::tables::point_row_projections() - compiled, 0, "projections by cached point gets");
+    assert_eq!(tidb_table::tables::chunk_decoders_built() - compiled, 0, "projections by cached point gets");
     tk.must_exec("alter table t modify c varchar(40)");
     let (rows, err) = tk.execute_prepared_stmt(id, &[SignedLongLong(2)]);
     assert!(err.is_none());
     rows.check(["20 b"]);
-    assert!(tidb_table::tables::point_row_projections() > compiled, "a changed table compiles a new one");
+    assert!(tidb_table::tables::chunk_decoders_built() > compiled, "a changed table compiles a new one");
     drop(rows);
 }
 

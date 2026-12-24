@@ -80,7 +80,7 @@ mod tests {
     use super::*;
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    #[inline(never)]
+    #[inline(never)] // its stack frame is what is measured
     fn known_stack_capture_caller() -> StackTrace {
         std::hint::black_box(StackTrace::capture())
     }

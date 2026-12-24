@@ -36,9 +36,9 @@ use tidb_expr::constant::Constant;
 use tidb_expr::expr_util::normal_form::{expr_from_schema, split_cnf_items};
 use tidb_expr::expr_util::predicates::is_mutable_effects_expr;
 use tidb_expr::expr_util::substitute::{SubstituteOptions, column_substitute};
-use tidb_expr::expression::{Expression, ScalarFunction};
+use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
-use tidb_expr::simple_expr::{compose_cnf_condition, extract_columns};
+use tidb_expr::simple_expr::{compose_cnf_condition, column_refs};
 
 use tidb_planner_cardinality::join::{
     FullJoinRowCountInput, estimate_full_join_row_count,
@@ -257,7 +257,7 @@ fn build_join_equality(
     ctx: &RuleContext<'_>,
     left: Column,
     right: Column,
-) -> Result<ScalarFunction, PlanError> {
+) -> Result<tidb_expr::expression::SharedScalarFunction, PlanError> {
     let expression = ctx
         .builder
         .new_function(
@@ -482,7 +482,7 @@ fn adjust_key_form(
         }
         if keep_as_other {
             join.other_conditions
-                .push(Expression::ScalarFunction(equality));
+                .push(Expression::ScalarFunction(equality.into()));
         } else if is_na {
             join.na_eq_conditions.push(equality);
         } else {
@@ -1213,11 +1213,11 @@ impl PruneColumns<'_, '_> {
             // Go `LogicalSort.PruneColumns` (`logical_sort.go:66`).
             LogicalPlan::Sort(op) => {
                 self.stash.push(PendingColumns::Nothing);
-                Descend::Children(crate::fold::Downs::from_iter([op.prune_columns_local(&parent_used_cols)]))
+                Descend::Children(crate::fold::Downs::from_iter([op.prune_columns_local(parent_used_cols)]))
             }
             // Go `LogicalTopN.PruneColumns` (`logical_top_n.go:79`).
             LogicalPlan::TopN(op) => {
-                let child_used = op.prune_columns_local(&parent_used_cols);
+                let child_used = op.prune_columns_local(parent_used_cols.clone());
                 self.stash
                     .push(PendingColumns::RebuildWithOwnColumns(parent_used_cols));
                 Descend::Children(crate::fold::Downs::from_iter([child_used]))
@@ -1264,7 +1264,7 @@ impl PruneColumns<'_, '_> {
             // Go `LogicalLock.PruneColumns` (`logical_lock.go:76`).
             LogicalPlan::Lock(op) => {
                 self.stash.push(PendingColumns::Nothing);
-                Descend::Children(crate::fold::Downs::from_iter([op.prune_columns_local(&parent_used_cols)]))
+                Descend::Children(crate::fold::Downs::from_iter([op.prune_columns_local(parent_used_cols)]))
             }
             // Go `LogicalUnionAll.PruneColumns` (`logical_union_all.go:59`).
             LogicalPlan::UnionAll(_) | LogicalPlan::PartitionUnionAll(_) => {
@@ -1306,10 +1306,10 @@ impl PruneColumns<'_, '_> {
             // catalogue-owning batch's.
             LogicalPlan::DataSource(op) => {
                 op.prune_columns_local(&parent_used_cols, std::sync::Arc::make_mut(own_schema));
-                
-                if let LogicalPlan::DataSource(op) = &mut *node {
-                    op.refresh_single_scan_of_index_paths(self.ctx.opt_prefix_index_single_scan);
-                }
+                // The refresh reads the pruned schema, whose positions are
+                // those of the pruned column list.
+                op.base.base.set_schema_shared(Some(own_schema.clone()));
+                op.refresh_single_scan_of_index_paths(self.ctx.opt_prefix_index_single_scan);
                 Descend::Stop(())
             }
             // Go `LogicalCTE.PruneColumns` (`logical_cte.go:132`), whose whole
@@ -1381,6 +1381,7 @@ impl OwnedRewrite for PruneColumns<'_, '_> {
                 | LogicalPlan::PartitionUnionAll(_)
                 | LogicalPlan::MemTable(_)
                 | LogicalPlan::TableDual(_)
+                | LogicalPlan::DataSource(_)
         );
         let (mut own_schema, original) = if takes {
             (node.base_mut().base.take_schema_shared().unwrap_or_default(), None)
@@ -1652,7 +1653,7 @@ impl PushDownTopN<'_> {
         // cannot enter that child and just re-attaches above.
         let by_item_cols_fit_child = child_schema.as_ref().is_some_and(|schema| {
             topn.by_items.iter().all(|item| {
-                extract_columns(&item.expr)
+                column_refs(&item.expr)
                     .iter()
                     .all(|col| schema.contains(col))
             })
@@ -1882,7 +1883,7 @@ impl OwnedRewrite for PushDownTopN<'_> {
                 // (`logical_projection.go:207`).
                 let child_schema = op.base.children()[0].schema();
                 let blocked_by_projection = substituted_items.iter().any(|expr| {
-                    extract_columns(expr).iter().any(|col| {
+                    column_refs(expr).iter().any(|col| {
                         col.id == 0
                             && own_schema.contains(col)
                             && !child_schema.is_some_and(|schema| schema.contains(col))

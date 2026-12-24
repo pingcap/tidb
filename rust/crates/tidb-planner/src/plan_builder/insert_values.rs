@@ -205,8 +205,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 )
             })?
             .clone();
-        let (schema, names) = self.table_info_2_schema_and_names(target);
+        let mut mock_table_plan = self.mock_table_plan.take().or_else(|| Some(self.new_mock_table_plan(target)));
         let mut values = InsertValues::default();
+        values.lists.reserve_exact(insert.rows.len());
         let mut previous_width = target.offsets.len();
         for (index, row) in insert.rows.iter().enumerate() {
             // The first list answers to the column list, every later one to
@@ -229,7 +230,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 // `CheckPrivilege` never sees it.
                 let visits = self.visit_info.len();
                 let expression =
-                    self.get_insert_col_expr(target, &table, offset, value, &schema, &names);
+                    self.get_insert_col_expr(target, &table, offset, value, &mut mock_table_plan);
                 self.visit_info.truncate(visits);
                 list.push(expression?);
             }
@@ -240,14 +241,15 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 
     /// Go `TableInfo2SchemaAndNames`, as `mockTablePlan` carries it: drawn
     /// once per INSERT, every later use sharing it.
-    pub(super) fn table_info_2_schema_and_names(&self, target: &InsertTarget) -> (Schema, Vec<FieldName>) {
+    pub(super) fn table_info_2_schema_and_names(&self, target: &InsertTarget) -> (std::sync::Arc<Schema>, std::sync::Arc<Vec<FieldName>>) {
         self.insert_target_schema
             .get_or_init(|| self.new_insert_target_schema(target))
             .clone()
     }
 
-    fn new_insert_target_schema(&self, target: &InsertTarget) -> (Schema, Vec<FieldName>) {
+    fn new_insert_target_schema(&self, target: &InsertTarget) -> (std::sync::Arc<Schema>, std::sync::Arc<Vec<FieldName>>) {
         let mut schema = Schema::default();
+        schema.columns.reserve_exact(target.columns.len());
         let mut names = Vec::with_capacity(target.columns.len());
         for (name, field_type) in &target.columns {
             let id = self.column_ids.alloc();
@@ -262,7 +264,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 column: IdentifierMetadata::new(name.as_str()),
             }));
         }
-        (schema, names)
+        (std::sync::Arc::new(schema), std::sync::Arc::new(names))
     }
 
     /// Go `getInsertColExpr`.
@@ -272,8 +274,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         table: &tidb_infoschema::table_source::SourceTable,
         offset: usize,
         value: &Expr,
-        schema: &Schema,
-        names: &[FieldName],
+        mock_table_plan: &mut Option<LogicalPlan>,
     ) -> Result<Option<Expression>, PlanError> {
         let (column_name, _) = &target.columns[offset];
         let generated = target.generated[offset];
@@ -287,7 +288,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     let found = table
                         .columns
                         .iter()
-                        .find(|column| go_to_lower(column.read().name.original()) == go_to_lower(written))
+                        .find(|column| tidb_mysql::lowercase_equal(column.read().name.original(), written))
                         .ok_or_else(|| {
                             PlanError::from(
                                 tidb_plannererrors::ERR_UNKNOWN_COLUMN
@@ -298,7 +299,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                             )
                         })?;
                     // `DEFAULT(generated column)` only for the same column.
-                    let same = go_to_lower(found.read().name.original()) == go_to_lower(column_name);
+                    let same = tidb_mysql::lowercase_equal(found.read().name.original(), column_name);
                     if !same && (generated || found.read().is_generated()) {
                         return Err(PlanError::from(
                             tidb_plannererrors::ERR_BAD_GENERATED_COLUMN
@@ -322,10 +323,16 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 })?;
                 evaluator(&target.database, &target.table, &reference).map_err(PlanError::eval)?
             }
+            // Go's `*driver.ValueExpr` and `*driver.ParamMarkerExpr` arms: a
+            // constant, with no plan to rewrite it over.
+            value if value.is_literal_or_marker() => {
+                crate::expression_rewriter::leave::rewrite_leaf(value, &tidb_expr::column_resolver::ContextResolver(self.ctx))
+                    .map_err(PlanError::from)?
+            }
             _ => {
                 let saved_clause = self.cur_clause;
                 self.cur_clause = ClauseCode::FieldList;
-                let result = self.rewrite_insert_value(value, schema, names);
+                let result = self.rewrite_insert_value(value, mock_table_plan);
                 self.cur_clause = saved_clause;
                 result?
             }
@@ -349,31 +356,43 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     fn rewrite_insert_value(
         &mut self,
         value: &Expr,
-        schema: &Schema,
-        names: &[FieldName],
+        mock_table_plan: &mut Option<LogicalPlan>,
     ) -> Result<Expression, PlanError> {
-        let mut dual = LogicalTableDual::new(self.base(LogicalTableDual::TYPE), 0);
-        let (dual_schema, dual_names) = if matches!(value, Expr::Subquery(_)) {
-            (Schema::default(), Vec::new())
+        let own_scope = matches!(value, Expr::Subquery(_));
+        let plan = if own_scope {
+            let mut dual = LogicalTableDual::new(self.base(LogicalTableDual::TYPE), 0);
+            dual.base.base.set_schema(Some(Schema::default()));
+            LogicalPlan::TableDual(Box::new(dual))
         } else {
-            (schema.clone(), names.to_vec())
+            mock_table_plan
+                .take()
+                .ok_or_else(|| PlanError::internal("an INSERT value is rewritten over the target's mock plan"))?
         };
-        dual.base.base.set_schema(Some(dual_schema));
-        dual.base.base.set_output_names(dual_names);
         let mut scratch = Self::clause_scratch(value);
-        let (plan, _) = self.lower_scalar_subqueries(LogicalPlan::TableDual(Box::new(dual)), &mut scratch)?;
+        let (plan, _) = self.lower_scalar_subqueries(plan, &mut scratch)?;
         if !matches!(plan, LogicalPlan::TableDual(_)) {
             return Err(PlanError::internal(
                 "Insert's SET operation or VALUES_LIST doesn't support complex subqueries now",
             ));
         }
-        let (plan_schema, plan_names) = super::snapshot_schema_and_names(&plan);
         let mut markers = BTreeMap::new();
-        markers.insert(MarkerKind::Column, plan_schema.columns.clone());
-        let rewritten = self.rewrite_scalar(&scratch, &plan_schema, &plan_names, &markers)?;
+        markers.insert(MarkerKind::Column, plan.schema().map_or_else(Vec::new, |schema| schema.columns.clone()));
+        let rewritten = self.rewrite_scalar_with_plan(&scratch, &plan, &markers)?;
         self.check_masking_state_writes(&plan, None)?;
-        super::check_not_multi_column_row(&rewritten)?;
+        if !own_scope {
+            *mock_table_plan = Some(plan);
+        }
         Ok(rewritten)
+    }
+
+    /// Go `buildInsert`'s `mockTablePlan`, which every value of the statement
+    /// is rewritten over.
+    pub(super) fn new_mock_table_plan(&self, target: &InsertTarget) -> LogicalPlan {
+        let (schema, names) = self.table_info_2_schema_and_names(target);
+        let mut dual = LogicalTableDual::new(self.base(LogicalTableDual::TYPE), 0);
+        dual.base.base.set_schema_shared(Some(schema));
+        dual.base.base.set_output_names_shared(Some(names));
+        LogicalPlan::TableDual(Box::new(dual))
     }
 }
 
@@ -404,40 +423,24 @@ pub fn resolve_insert_target(
         let op = if insert.replace { "REPLACE" } else { "INSERT" };
         crate::util::check_mview_updatable(&crate::util::MViewSessionVars::of(sv), &info.read(), name, op)?;
     }
-    let mut columns: Vec<(String, FieldType)> = Vec::new();
-    let mut generated = Vec::new();
-    for column in table
-        .columns
-        .iter()
-        .filter(|column| {
-            let column = column.read();
-            !column.hidden && column.state == tidb_model::SchemaState::PUBLIC
-        })
-    {
-        columns.push((column.read().name.original().to_owned(), column.read().field_type.clone()));
-        generated.push(column.read().is_generated());
+    let mut columns: Vec<(String, FieldType)> = Vec::with_capacity(table.columns.len());
+    let mut generated = Vec::with_capacity(table.columns.len());
+    for column in table.columns.iter() {
+        let column = column.read();
+        if !column.hidden && column.state == tidb_model::SchemaState::PUBLIC {
+            columns.push((column.name.original().to_owned(), column.field_type.clone()));
+            generated.push(column.is_generated());
+        }
     }
-    let named: Vec<String> = if insert.set_syntax {
-        insert
-            .set_columns
-            .iter()
-            .map(|path| path.last().map(|name| name.to_string()).unwrap_or_default())
-            .collect()
-    } else {
-        insert
-            .columns
-            .iter()
-            .map(|path| path.last().map(|name| name.to_string()).unwrap_or_default())
-            .collect()
-    };
+    let written = if insert.set_syntax { &insert.set_columns } else { &insert.columns };
+    let named = || written.iter().map(|path| path.last().map_or("", |name| name.as_ref()));
     let names_a_column = insert.set_syntax || insert.columns_specified;
     let heap = !table.pk_is_handle() && !table.is_common_handle();
     let extra_handle_offset = (names_a_column
         && heap
         && !table.is_memory_table
-        && named
-            .iter()
-            .any(|name| go_to_lower(name) == tidb_model::column::EXTRA_HANDLE_NAME))
+        && named()
+            .any(|name| tidb_mysql::lowercase_equal(name, &tidb_model::column::EXTRA_HANDLE_NAME)))
     .then(|| {
         columns.push((
             tidb_model::column::EXTRA_HANDLE_NAME.to_owned(),
@@ -447,17 +450,16 @@ pub fn resolve_insert_target(
         columns.len() - 1
     });
     let offsets = if names_a_column {
-        named
-            .iter()
+        named()
             .map(|name| {
                 columns
                     .iter()
-                    .position(|(candidate, _)| go_to_lower(candidate) == go_to_lower(name))
+                    .position(|(candidate, _)| tidb_mysql::lowercase_equal(candidate, name))
                     .ok_or_else(|| {
                         PlanError::from(
                             tidb_plannererrors::ERR_UNKNOWN_COLUMN
                                 .gen_with_stack_by_args(&[
-                                    tidb_hack::go_to_lower(&name).into(),
+                                    go_to_lower(name).into(),
                                     "field list".into(),
                                 ]),
                         )

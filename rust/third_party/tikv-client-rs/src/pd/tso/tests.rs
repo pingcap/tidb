@@ -1090,6 +1090,20 @@ async fn source_pd_concurrency_replacement_during_metadata_request() {
     .expect("replacement must still retire the previous TSO stream");
 }
 
+/// pd-client `Request.waitCtx` observes `handle_cmds{type="tso"}` once per
+/// timestamp, whichever entry point asked for it.
+#[tokio::test]
+async fn a_timestamp_request_is_recorded_once() {
+    let server = Server::start(Reply::Timestamp).await;
+    let client = metadata_client(&server).await;
+    let recorded = &crate::pd::metrics::global_metrics().cmd_duration_tso;
+    let before = recorded.get_sample_count();
+    client.clone().get_timestamp().await.unwrap();
+    assert_eq!(recorded.get_sample_count() - before, 1);
+    client.clone().get_timestamp_async().await.unwrap();
+    assert_eq!(recorded.get_sample_count() - before, 2);
+}
+
 #[tokio::test]
 async fn source_pd_concurrency_discovery_does_not_block_requests() {
     let server = Server::start(Reply::Timestamp).await;

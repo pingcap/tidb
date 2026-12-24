@@ -13,9 +13,9 @@
 // limitations under the License.
 
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use hashbrown::{HashMap, HashSet};
 
-use tidb_ast::{Hint, HintKind, HintTable, QueryStmt, Stmt, Visitable as _, Visitor};
+use tidb_ast::{Hint, HintKind, HintTable, Stmt, Visitable, Visitor};
 
 use crate::{restore_table_optimizer_hint, HintWarning};
 
@@ -93,10 +93,11 @@ impl QBHintHandler {
         handler
     }
 
-    /// Builds handler metadata for a query-statement root.
-    pub fn build_query(query: &mut QueryStmt) -> Self {
+    /// Builds handler metadata for `node` where it is: its query blocks are
+    /// numbered, and the hints left to each block stay with the handler.
+    pub fn read(node: &impl Visitable) -> Self {
         let mut handler = Self::new();
-        query.accept(&mut handler);
+        node.accept_ref(&mut handler);
         handler
     }
 
@@ -105,20 +106,20 @@ impl QBHintHandler {
     /// for those statements (`checkQueryBlockHints(node.TableHints, 0)`), so
     /// the hints belong to block 0 and only the queries nested in the
     /// source are numbered.
-    pub fn build_dml_source(source: &mut tidb_ast::SelectStmt) -> Self {
+    pub fn read_dml_source(source: &tidb_ast::SelectStmt) -> Self {
         let mut handler = Self::new();
         handler.check_query_block_hints(&source.hints, 0);
-        if let Some(from) = source.from.as_mut() {
-            from.accept(&mut handler);
+        if let Some(from) = &source.from {
+            from.accept_ref(&mut handler);
         }
-        if let Some(where_clause) = source.where_clause.as_mut() {
-            where_clause.accept(&mut handler);
+        if let Some(where_clause) = &source.where_clause {
+            where_clause.accept_ref(&mut handler);
         }
-        for item in &mut source.order_by {
-            item.accept(&mut handler);
+        for item in &source.order_by {
+            item.accept_ref(&mut handler);
         }
-        if let Some(limit) = source.limit.as_mut() {
-            limit.accept(&mut handler);
+        if let Some(limit) = &source.limit {
+            limit.accept_ref(&mut handler);
         }
         handler
     }
@@ -509,21 +510,21 @@ impl QBHintHandler {
     }
 }
 
-impl Visitor for QBHintHandler {
-    fn enter(&mut self, node: &mut dyn Any) -> bool {
-        if let Some(update) = node.downcast_mut::<tidb_ast::UpdateStmt>() {
+impl QBHintHandler {
+    fn enter_node(&mut self, node: &dyn Any) -> bool {
+        if let Some(update) = node.downcast_ref::<tidb_ast::UpdateStmt>() {
             self.check_query_block_hints(&update.hints, 0);
-        } else if let Some(delete) = node.downcast_mut::<tidb_ast::DeleteStmt>() {
+        } else if let Some(delete) = node.downcast_ref::<tidb_ast::DeleteStmt>() {
             self.check_query_block_hints(&delete.hints, 0);
-        } else if let Some(select) = node.downcast_mut::<tidb_ast::SelectStmt>() {
+        } else if let Some(select) = node.downcast_ref::<tidb_ast::SelectStmt>() {
             self.select_stmt_offset += 1;
-            select.query_block_offset = self.select_stmt_offset;
-            self.handle_view_hints(&mut select.hints, self.select_stmt_offset);
-            self.check_query_block_hints(&select.hints, self.select_stmt_offset);
-            self.left_hints
-                .insert(self.select_stmt_offset, select.hints.clone());
+            select.query_block_offset.set(self.select_stmt_offset);
+            let mut left = select.hints.clone();
+            self.handle_view_hints(&mut left, self.select_stmt_offset);
+            self.check_query_block_hints(&left, self.select_stmt_offset);
+            self.left_hints.insert(self.select_stmt_offset, left);
             self.offset_stack.push(self.select_stmt_offset);
-        } else if let Some(table) = node.downcast_mut::<tidb_ast::TableRef>() {
+        } else if let Some(table) = node.downcast_ref::<tidb_ast::TableRef>() {
             let (db_name, name) = match table.name.as_slice() {
                 [db, name] => (Some(db.as_str()), name.as_str()),
                 [.., name] => (None, name.as_str()),
@@ -534,13 +535,12 @@ impl Visitor for QBHintHandler {
                 None => self.record_block_table(db_name, name),
             }
         } else if let Some(tidb_ast::JoinNode::Derived { alias, .. }) =
-            node.downcast_mut::<tidb_ast::JoinNode>()
+            node.downcast_ref::<tidb_ast::JoinNode>()
         {
             // A derived table is in the current database for hint matching,
             // like `ExtractTableAlias`; one without an alias names nothing.
             if let Some(alias) = alias.as_deref().filter(|alias| !alias.is_empty()) {
-                let alias = alias.to_owned();
-                self.record_block_table(None, &alias);
+                self.record_block_table(None, alias);
             }
         } else if node.is::<tidb_ast::ExplainStmt>() || node.is::<tidb_ast::CreateBindingStmt>() {
             return true;
@@ -548,11 +548,36 @@ impl Visitor for QBHintHandler {
         false
     }
 
-    fn leave(&mut self, node: &mut dyn Any) -> bool {
+    fn leave_node(&mut self, node: &dyn Any) -> bool {
         if node.is::<tidb_ast::SelectStmt>() {
             self.offset_stack.pop();
         }
         true
+    }
+}
+
+/// Go's walk, which leaves each SELECT the hints that are its own.
+impl Visitor for QBHintHandler {
+    fn enter(&mut self, node: &mut dyn Any) -> bool {
+        let skip_children = self.enter_node(node);
+        if let Some(select) = node.downcast_mut::<tidb_ast::SelectStmt>() {
+            select.hints.clone_from(&self.left_hints[&self.select_stmt_offset]);
+        }
+        skip_children
+    }
+
+    fn leave(&mut self, node: &mut dyn Any) -> bool {
+        self.leave_node(node)
+    }
+}
+
+impl tidb_ast::VisitorRef for QBHintHandler {
+    fn enter(&mut self, node: &dyn Any) -> bool {
+        self.enter_node(node)
+    }
+
+    fn leave(&mut self, node: &dyn Any) -> bool {
+        self.leave_node(node)
     }
 }
 

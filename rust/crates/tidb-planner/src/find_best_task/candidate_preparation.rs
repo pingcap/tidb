@@ -20,11 +20,15 @@ use tidb_planner_util::path::AccessPath;
 use tidb_planner_core_operator_logicalop::{data_source::index_path_is_single_scan, DataSource};
 use tidb_planner_property::{PhysicalProperty, TaskType};
 
+/// The paths a data source costs, in place: few tables have more than a
+/// handful of indexes.
+pub(super) type CostedPaths<'a> = smallvec::SmallVec<[&'a AccessPath; 8]>;
+
 pub(super) struct PreparedOrdinaryPaths<'a> {
-    pub paths: Vec<&'a AccessPath>,
+    pub paths: CostedPaths<'a>,
     /// Per path, in `paths` order: Go `skylinePruning`'s preferRange inputs,
     /// `(is a preferred range scan, is kept regardless)`.
-    pub range_flags: Vec<(bool, bool)>,
+    pub range_flags: smallvec::SmallVec<[(bool, bool); 8]>,
     pub idx_missing_stats: bool,
     /// Go `skylinePruning`'s early answer: a path whose ranges are empty is
     /// the only candidate, whatever came before it.
@@ -48,7 +52,8 @@ pub(super) fn prepare_ordinary_paths<'a>(
         return None;
     }
     ds.possible_access_paths.as_ref()?;
-    let mut candidates = Vec::new();
+    let mut skyline = Vec::with_capacity(paths.len());
+    let mut idx_missing_stats = false;
     for &path in paths {
         if path.store_type != tidb_kv::store_type::StoreType::TiFlash && prop.is_flash_prop() {
             continue;
@@ -57,8 +62,8 @@ pub(super) fn prepare_ordinary_paths<'a>(
         // return a TableDual".
         if path.ranges.is_empty() {
             return Some(PreparedOrdinaryPaths {
-                paths: vec![path],
-                range_flags: vec![(false, false)],
+                paths: smallvec::smallvec![path],
+                range_flags: smallvec::smallvec![(false, false)],
                 idx_missing_stats: false,
                 empty_range: true,
             });
@@ -70,11 +75,9 @@ pub(super) fn prepare_ordinary_paths<'a>(
                 }
                 let table = ds.tikv_table_path()?;
                 let columns = tidb_planner_util::column_length::Col2Len::from_pairs(
-                    table.access_conds.iter().flat_map(|condition| {
-                        tidb_expr::simple_expr::extract_columns(condition)
-                            .into_iter()
-                            .map(|column| (column.unique_id, -1))
-                    }),
+                    tidb_expr::simple_expr::columns_of(&table.access_conds)
+                        .into_iter()
+                        .map(|column| (column.unique_id, -1)),
                 );
                 table.row_estimate.map(|estimate| CandidateMetrics {
                     access_columns: columns,
@@ -151,16 +154,9 @@ pub(super) fn prepare_ordinary_paths<'a>(
             None => None,
         };
         let flags = range_scan_flags(ds, path, prop, ctx, metrics.as_ref());
-        candidates.push((path, metrics, flags));
-    }
-    // Go `skylinePruning` reads `GetAllowPreferRangeScan`.
-    crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_PREFER_RANGE_SCAN);
-    let mut skyline = Vec::new();
-    let mut idx_missing_stats = false;
-    for candidate in candidates {
         let (_, missing, _) = super::candidate::insert_skyline_candidate(
             &mut skyline,
-            candidate,
+            (path, metrics, flags),
             |candidate| candidate.1.as_ref(),
             table_pseudo,
             prop.expected_cnt,
@@ -170,6 +166,8 @@ pub(super) fn prepare_ordinary_paths<'a>(
         );
         idx_missing_stats |= missing;
     }
+    // Go `skylinePruning` reads `GetAllowPreferRangeScan`.
+    crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_PREFER_RANGE_SCAN);
     Some(PreparedOrdinaryPaths {
         range_flags: skyline.iter().map(|candidate| candidate.2).collect(),
         paths: skyline.into_iter().map(|candidate| candidate.0).collect(),
@@ -276,7 +274,7 @@ pub(super) fn prepare_access_paths<'a>(
             .is_some_and(|paths| paths.empty_range)
     {
         if let Some(paths) = ds.possible_paths() {
-            for (position, path) in paths.into_iter().enumerate() {
+            for (position, path) in paths.enumerate() {
                 if !path.partial_alternative_index_paths.is_empty() {
                     if let Some(path) =
                         super::index_merge_union::converge_union_index_merge_path(

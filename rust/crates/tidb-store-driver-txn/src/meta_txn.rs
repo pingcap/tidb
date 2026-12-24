@@ -50,7 +50,7 @@ use crate::transaction::{TikvStorage, TikvTxn, StoreClient};
 use tidb_kv::{NewTxnError, NewTxnStorage, NewTxnTransaction, OptionKey, TxnOptionValue};
 
 
-type LiveTransaction<S> = TikvTxn<S>;
+type LiveTransaction<S> = Box<TikvTxn<S>>;
 
 /// Why an attempt failed, carrying Go's retry classification.
 #[derive(Clone, Debug, Eq, PartialEq)]

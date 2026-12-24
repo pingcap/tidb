@@ -26,7 +26,7 @@ use tidb_expr::expr_util::substitute::{column_substitute_impl, SubstituteOptions
 use tidb_expr::expression::{CorrelatedColumn, Expression};
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{
-    extract_columns, extract_columns_from_expressions, extract_cor_columns,
+    column_refs, extract_columns_from_expressions, extract_cor_columns,
 };
 
 use tidb_planner_cascades_base::{new_hash_equaler, Hasher};
@@ -194,7 +194,7 @@ impl LogicalProjection {
                     return None;
                 };
                 new_prop.skip_scan_info =
-                    Some(tidb_planner_property::SkipScanInfo { target_col: Some(column.clone()) });
+                    Some(Box::new(tidb_planner_property::SkipScanInfo { target_col: Some(column.clone()) }));
             }
         }
         Some(new_prop)
@@ -224,7 +224,7 @@ impl LogicalProjection {
     pub fn get_used_cols(&self) -> Vec<Column> {
         let mut used = Vec::new();
         for expr in &self.exprs {
-            used.extend(extract_columns(expr));
+            used.extend(column_refs(expr).into_iter().cloned());
         }
         used
     }
@@ -445,7 +445,7 @@ impl LogicalProjection {
             // Go indexes `selfSchema.Columns[i]` directly
             // (`logical_projection.go:296`).
             let output = &self_schema.columns[i];
-            let read = extract_columns(expr);
+            let read = column_refs(expr);
             let input_ids = read
                 .iter()
                 .map(|column| column.unique_id)
@@ -625,7 +625,7 @@ mod skip_scan_tests {
         PhysicalProperty {
             task_tp: TaskType::CopSingleRead,
             sort_items: sort,
-            skip_scan_info: Some(SkipScanInfo { target_col: target.map(column) }),
+            skip_scan_info: Some(Box::new(SkipScanInfo { target_col: target.map(column) })),
             ..PhysicalProperty::default()
         }
     }
@@ -646,7 +646,7 @@ mod skip_scan_tests {
 
         let child = projection.try_to_get_child_prop(&skip_prop(vec![SortItem::new(column(1), false)], None)).unwrap();
         assert_eq!(child.sort_items, [SortItem::new(column(2), false)]);
-        assert_eq!(child.skip_scan_info, Some(SkipScanInfo { target_col: None }));
+        assert_eq!(child.skip_scan_info, Some(Box::new(SkipScanInfo { target_col: None })));
 
         let mapped = projection.try_to_get_child_prop(&skip_prop(vec![SortItem::new(column(1), true)], Some(2))).unwrap();
         assert_eq!(mapped.sort_items, [SortItem::new(column(2), true)]);

@@ -788,9 +788,9 @@ impl tidb_domain_core::cluster_transactions::OpenClusterTransaction for StepTran
         let Some((owner, memdb)) = &self.binding else {
             return;
         };
-        buffer.bind_native(*owner, |local| {
+        buffer.bind_native(*owner, |stages| {
             let native = memdb.upgrade()?;
-            tidb_store_driver_txn::cluster_storage::init_stmt_buf(&native, local);
+            tidb_store_driver_txn::cluster_storage::init_stmt_buf(&native, stages);
             Some(memdb.clone())
         });
     }

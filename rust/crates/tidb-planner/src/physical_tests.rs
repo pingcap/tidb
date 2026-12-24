@@ -170,7 +170,7 @@ fn cached_plan_rebuilds_normal_and_reader_scan_trees_without_mutating_template()
     scan.access_condition = vec![
         parameter_condition("ge", handle.clone(), 0),
         parameter_condition("le", handle, 1),
-    ];
+    ].into();
     let table_reader = PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableReader {
         base: BasePhysicalPlan::with_id(2, "TableReader", 0),
         table_plan: Some(Box::new(table_scan)),
@@ -197,7 +197,7 @@ fn cached_plan_rebuilds_normal_and_reader_scan_trees_without_mutating_template()
     let PhysicalPlan::IndexScan(scan) = &mut index_scan else {
         unreachable!();
     };
-    scan.access_condition = vec![parameter_condition("eq", index_column.clone(), 2)];
+    scan.access_condition = vec![parameter_condition("eq", index_column.clone(), 2)].into();
     scan.idx_cols = vec![index_column];
     scan.idx_col_lens = vec![tidb_datatype::UNSPECIFIED_LENGTH];
     let index_reader = PhysicalPlan::IndexLookUpReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalIndexLookUpReader {
@@ -364,7 +364,7 @@ fn cached_plan_rebuilds_the_same_tree_for_consecutive_parameter_sets() {
     };
     scan.ranges = vec![point_range(0)].into();
     with_int_handle_table(scan, 1);
-    scan.access_condition = vec![parameter_condition("eq", handle, 0)];
+    scan.access_condition = vec![parameter_condition("eq", handle, 0)].into();
 
     cached
         .rebuild_plan_for_cache_in_place(&CachedPlanRebuildContext::new(&[Datum::Int(3)]))
@@ -402,7 +402,7 @@ fn cached_plan_rebuilds_point_batch_index_merge_and_dml_owned_trees() {
         ranges: vec![point_range(0)].into(),
         range_rebuild: Some(PointRangeRebuild::Table(TableRangeRebuild::int_handle(
             vec![parameter_condition("eq", handle, 0)],
-            int_type.clone(),
+            tidb_datatype::SharedFieldType::new(int_type.clone()),
             false,
         ))),
         select_lock: None,
@@ -412,6 +412,7 @@ fn cached_plan_rebuilds_point_batch_index_merge_and_dml_owned_trees() {
     let index_column = Column::new(2, int_type);
     let batch = PhysicalPlan::BatchPointGet(tidb_planner_core_operator_physicalop::PlanBox::new(BatchPointGetPlan {
         masking_exprs: None,
+        exec_memo: Default::default(),
         base: BasePhysicalPlan::with_id(12, "BatchPointGet", 0),
         table_id: 1,
         index_id: Some(2),
@@ -614,7 +615,7 @@ fn cached_point_plan_rebuilds_a_collated_string_key_as_its_sort_key() {
         access_cols: None,
         ranges: vec![template_range],
         range_rebuild: Some(PointRangeRebuild::Index(IndexRangeRebuild::new(
-            vec![Expression::ScalarFunction(eq)],
+            vec![Expression::ScalarFunction(eq.into())],
             vec![column],
             vec![tidb_datatype::UNSPECIFIED_LENGTH],
         ))),
@@ -684,6 +685,7 @@ fn cached_batch_point_plan_rebuilds_dnf_equalities_as_unioned_points() {
     };
     let batch = PhysicalPlan::BatchPointGet(tidb_planner_core_operator_physicalop::PlanBox::new(BatchPointGetPlan {
         masking_exprs: None,
+        exec_memo: Default::default(),
         base: BasePhysicalPlan::with_id(33, "BatchPointGet", 0),
         table_id: 1,
         index_id: Some(5),
@@ -1565,13 +1567,13 @@ fn root_leaf_tasks_reject_an_index_join_runtime_property() {
 
     let allocator = PlanIdAllocator::new();
     let prop = PhysicalProperty {
-        index_join_prop: Some(IndexJoinRuntimeProp {
+        index_join_prop: Some(std::sync::Arc::new(IndexJoinRuntimeProp {
             other_conditions: Vec::new(),
             outer_join_keys: Vec::new(),
             inner_join_keys: Vec::new(),
             avg_inner_row_count: 1.0,
             table_range_scan: true,
-        }),
+        })),
         ..PhysicalProperty::default()
     };
 
@@ -2103,7 +2105,7 @@ fn physical_correlated_rebind_reaches_readers_and_shares_one_outer_cell() {
     selection.conditions = vec![
         Expression::CorrelatedColumn(CorrelatedColumn::new(outer_column.clone())),
         Expression::CorrelatedColumn(CorrelatedColumn::new(outer_column.clone())),
-    ];
+    ].into();
     let mut inner = PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PlanBox::new(PhysicalTableReader {
         base: BasePhysicalPlan::with_id(1203, "TableReader", 0),
         table_plan: Some(Box::new(inner_selection)),
@@ -2505,7 +2507,7 @@ fn apply_window_arguments_and_frame_bounds_rebind_to_worker_owned_cells() {
         window_func_descs: vec![tidb_expression_aggregation::WindowFuncDesc {
             base: tidb_expression_aggregation::BaseFuncDesc {
                 name: "sum".into(),
-                args: vec![expression.clone()],
+                args: vec![expression.clone()].into(),
                 ret_type: column.ret_type.clone().unwrap().into_inner(),
             },
         }],
@@ -2561,7 +2563,7 @@ fn cop_read_size_uses_output_columns_scan_histograms_and_output_cardinality() {
     let PhysicalPlan::TableScan(ts) = &mut table else {
         unreachable!();
     };
-    ts.tbl_col_hists = Some(tidb_planner_property::stats_info::loaded_hist_coll_for_test(
+    let hists = tidb_planner_property::stats_info::loaded_hist_coll_for_test(
         false,
         100,
         0,
@@ -2570,7 +2572,8 @@ fn cop_read_size_uses_output_columns_scan_histograms_and_output_cardinality() {
             (2, column(FieldTypeCode::VarString, 1600, false)),
         ],
         [],
-    ));
+    );
+    ts.tbl_col_hists = Some(std::sync::Arc::new(std::sync::Arc::unwrap_or_clone(hists).into()));
     table.set_stats(Some(StatsInfo::new(100.0, [])));
     let mut filtered = selection(2, table);
     filtered

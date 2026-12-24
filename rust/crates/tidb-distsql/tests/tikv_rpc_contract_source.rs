@@ -79,7 +79,7 @@ fn metadata() -> KvRequestMetadata {
     metadata
 }
 
-fn topology() -> RegionTaskTopology {
+fn topology() -> RegionTaskTopology<'static> {
     RegionTaskTopology {
         region_id: 8,
         region_epoch: Some(RegionTaskEpoch {
@@ -92,8 +92,8 @@ fn topology() -> RegionTaskTopology {
             role: 1,
             is_witness: false,
         }),
-        start_key: b"a".to_vec(),
-        end_key: b"z".to_vec(),
+        start_key: b"a".into(),
+        end_key: b"z".into(),
         buckets_version: 13,
         ..RegionTaskTopology::default()
     }

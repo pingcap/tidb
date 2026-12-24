@@ -336,6 +336,14 @@ struct PercentileSamples<T> {
 }
 
 impl<T: CanGetFloat64> PercentileSamples<T> {
+    fn push(&mut self, value: T) {
+        if self.values.capacity() == 0 {
+            // A scan's tasks usually number more than the 4 a vector starts at.
+            self.values.reserve(16);
+        }
+        self.values.push(value);
+    }
+
     #[expect(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
@@ -425,7 +433,7 @@ impl<T: CanGetFloat64 + Clone + Default> Percentile<T> {
         }
         match &mut samples.dt {
             None => {
-                samples.values.push(value);
+                samples.push(value);
                 if samples.values.len() >= MAX_DETAILS_NUMS_FOR_ONE_QUERY {
                     let mut dt = TDigest::default();
                     for v in &samples.values {
@@ -547,7 +555,7 @@ impl Percentile<DurationWithAddr> {
         }
         match &mut samples.dt {
             None => {
-                samples.values.push(DurationWithAddr {
+                samples.push(DurationWithAddr {
                     d,
                     addr: String::new(),
                 });
@@ -1938,9 +1946,9 @@ pub struct RuntimeStatsWithCommit {
     /// Go `RuntimeStatsWithCommit.Commit`.
     pub commit: Option<CommitDetails>,
     /// Go `RuntimeStatsWithCommit.LockKeys`.
-    pub lock_keys: Option<LockKeysDetails>,
+    pub lock_keys: Option<Arc<LockKeysDetails>>,
     /// Go `RuntimeStatsWithCommit.SharedLockKeys`.
-    pub shared_lock_keys: Option<LockKeysDetails>,
+    pub shared_lock_keys: Option<Arc<LockKeysDetails>>,
     /// Go `RuntimeStatsWithCommit.TxnCnt`.
     pub txn_cnt: i64,
 }
@@ -2157,11 +2165,11 @@ impl RuntimeStats for RuntimeStatsWithCommit {
             }
             buf.push('}');
         }
-        Self::format_lock_keys_details(&mut buf, "lock_keys", self.lock_keys.as_ref());
+        Self::format_lock_keys_details(&mut buf, "lock_keys", self.lock_keys.as_deref());
         Self::format_lock_keys_details(
             &mut buf,
             "shared_lock_keys",
-            self.shared_lock_keys.as_ref(),
+            self.shared_lock_keys.as_deref(),
         );
         buf
     }
@@ -2177,14 +2185,16 @@ impl RuntimeStats for RuntimeStatsWithCommit {
                 .merge(src);
         }
         if let Some(src) = &tmp.lock_keys {
-            self.lock_keys
-                .get_or_insert_with(LockKeysDetails::default)
-                .merge(src);
+            match &mut self.lock_keys {
+                Some(existing) => Arc::make_mut(existing).merge(src),
+                None => self.lock_keys = Some(Arc::clone(src)),
+            }
         }
         if let Some(src) = &tmp.shared_lock_keys {
-            self.shared_lock_keys
-                .get_or_insert_with(LockKeysDetails::default)
-                .merge(src);
+            match &mut self.shared_lock_keys {
+                Some(existing) => Arc::make_mut(existing).merge(src),
+                None => self.shared_lock_keys = Some(Arc::clone(src)),
+            }
         }
     }
 
@@ -2604,8 +2614,9 @@ mod tests {
             },
             ..LockKeysDetails::default()
         };
+        let lock_detail = Arc::new(lock_detail);
         let mut stats = RuntimeStatsWithCommit {
-            lock_keys: Some(lock_detail.clone()),
+            lock_keys: Some(Arc::clone(&lock_detail)),
             ..RuntimeStatsWithCommit::default()
         };
         let expect = "lock_keys: {time:1s, region:2, keys:10, resolve_lock:2s, backoff: {time: 3s, type: [backoff4 backoff5]}, \
@@ -2635,12 +2646,12 @@ mod tests {
 
         // Test Merge with SharedLockKeys.
         let stats2 = RuntimeStatsWithCommit {
-            shared_lock_keys: Some(LockKeysDetails {
+            shared_lock_keys: Some(Arc::new(LockKeysDetails {
                 total_time: StdDuration::from_secs(1),
                 region_num: 3,
                 lock_keys: 5,
                 ..LockKeysDetails::default()
-            }),
+            })),
             ..RuntimeStatsWithCommit::default()
         };
         stats.merge(&stats2);

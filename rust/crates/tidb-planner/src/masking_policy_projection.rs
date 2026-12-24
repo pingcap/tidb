@@ -155,7 +155,7 @@ fn plan_id(plan: &LogicalPlan) -> i32 {
 }
 
 fn schema_of(plan: &LogicalPlan) -> Schema {
-    plan.schema_or_empty()
+    plan.schema_or_empty().clone()
 }
 
 /// Go `p.Schema()` as a mutable schema: an operator without its own schema
@@ -208,7 +208,7 @@ pub(crate) fn masking_scalar_join_inputs(plan: &LogicalPlan, idx: usize) -> Opti
         .iter()
         .chain(&join.na_eq_conditions)
         .cloned()
-        .map(Expression::ScalarFunction)
+        .map(Expression::from)
         .collect();
     inputs.extend(join.left_conditions.iter().cloned());
     inputs.extend(join.right_conditions.iter().cloned());

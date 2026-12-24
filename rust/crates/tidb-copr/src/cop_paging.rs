@@ -219,7 +219,7 @@ pub struct CopPagingState {
     batched_children: Vec<(
         prost::bytes::Bytes,
         Option<Box<tidb_proto::kvrpcpb::ExecDetailsV2>>,
-        Option<tidb_kv::ResponseRuntimeStats>,
+        Option<Box<tidb_kv::ResponseRuntimeStats>>,
     )>,
     /// Go `copIterator.memTracker` (the request's `MemTracker`).
     mem_tracker: Option<Arc<tidb_memory::Tracker>>,
@@ -357,7 +357,7 @@ impl CopPagingState {
     pub fn accept_response_with_runtime(
         &mut self,
         response: &CoprocessorResponse,
-        runtime: Option<tidb_kv::ResponseRuntimeStats>,
+        runtime: Option<Box<tidb_kv::ResponseRuntimeStats>>,
         now: Duration,
     ) -> Result<CopPagingOutcome, CopPagingError> {
         let data = response.data.clone();
@@ -370,7 +370,7 @@ impl CopPagingState {
     pub fn accept_response_with_runtime_owned(
         &mut self,
         mut response: CoprocessorResponse,
-        runtime: Option<tidb_kv::ResponseRuntimeStats>,
+        runtime: Option<Box<tidb_kv::ResponseRuntimeStats>>,
         now: Duration,
     ) -> Result<CopPagingOutcome, CopPagingError> {
         if self.complete {
@@ -390,7 +390,7 @@ impl CopPagingState {
         &mut self,
         response: &CoprocessorResponse,
         data: prost::bytes::Bytes,
-        runtime: Option<tidb_kv::ResponseRuntimeStats>,
+        runtime: Option<Box<tidb_kv::ResponseRuntimeStats>>,
         now: Duration,
     ) -> Result<CopPagingOutcome, CopPagingError> {
         if self.complete {
@@ -411,7 +411,7 @@ impl CopPagingState {
         &mut self,
         response: &CoprocessorResponse,
         data: prost::bytes::Bytes,
-        runtime: Option<tidb_kv::ResponseRuntimeStats>,
+        runtime: Option<Box<tidb_kv::ResponseRuntimeStats>>,
         now: Duration,
     ) -> Result<CopPagingOutcome, CopPagingError> {
         match runtime {
@@ -456,7 +456,7 @@ impl CopPagingState {
         &mut self,
         data: prost::bytes::Bytes,
         exec_details_v2: Option<Box<tidb_proto::kvrpcpb::ExecDetailsV2>>,
-        runtime: Option<tidb_kv::ResponseRuntimeStats>,
+        runtime: Option<Box<tidb_kv::ResponseRuntimeStats>>,
     ) {
         self.batched_children.push((data, exec_details_v2, runtime));
     }
@@ -466,7 +466,7 @@ impl CopPagingState {
         &mut self,
         data: prost::bytes::Bytes,
         exec_details_v2: Option<Box<tidb_proto::kvrpcpb::ExecDetailsV2>>,
-        runtime: Option<tidb_kv::ResponseRuntimeStats>,
+        runtime: Option<Box<tidb_kv::ResponseRuntimeStats>>,
     ) -> Result<(), CopPagingError> {
         if self.queued_responses >= self.response_capacity {
             return Err(CopPagingError::Backpressure {
@@ -608,7 +608,7 @@ impl BatchBucketVersionUpdate {
     }
 
     /// Applies the returned version and raw keys to the matching topology entry.
-    pub fn apply(&self, topology: &mut [RegionTaskTopology]) -> bool {
+    pub fn apply<'a>(&'a self, topology: &mut [RegionTaskTopology<'a>]) -> bool {
         let Some(region) = topology
             .iter_mut()
             .find(|region| region.region_id == self.region_id)
@@ -616,7 +616,7 @@ impl BatchBucketVersionUpdate {
             return false;
         };
         region.buckets_version = self.latest_version;
-        region.bucket_keys.clone_from(&self.keys);
+        region.bucket_keys = self.keys.iter().map(|key| key.into()).collect();
         true
     }
 }
@@ -685,7 +685,7 @@ mod tests {
             ..CoprocessorResponse::default()
         };
         paging
-            .accept_response_with_runtime(&response, Some(tidb_kv::ResponseRuntimeStats::default()), Duration::ZERO)
+            .accept_response_with_runtime(&response, Some(Box::default()), Duration::ZERO)
             .unwrap();
         // The task's start key (4), `sizeofExecDetails` and the protobuf.
         let mem_size = 4 + 160 + prost::Message::encoded_len(&response) as i64;

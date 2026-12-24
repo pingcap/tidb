@@ -973,8 +973,25 @@ fn a_missing_table_is_denied_not_reported_to_an_account_without_privileges() {
             "SELECT command denied to user 'nobody'@'%' for table 'nosuchtable'".to_owned()
         )
     );
-    boot.run("GRANT SELECT ON test.* TO 'nobody'@'%'").unwrap();
+    // Wherever the statement names it, beside a table that exists too.
+    let elsewhere = [
+        ("SELECT * FROM test.t, test.nosuchtable", "SELECT"),
+        ("SELECT * FROM test.t WHERE EXISTS (SELECT 1 FROM test.nosuchtable)", "SELECT"),
+        ("WITH c AS (SELECT * FROM test.nosuchtable) SELECT * FROM c", "SELECT"),
+        ("INSERT INTO test.nosuchtable VALUES (1)", "INSERT"),
+        ("INSERT INTO test.t SELECT * FROM test.nosuchtable", "INSERT"),
+        ("UPDATE test.nosuchtable SET a = 1", "UPDATE"),
+        ("DELETE FROM test.nosuchtable", "DELETE"),
+    ];
+    for (sql, verb) in elsewhere {
+        let message = format!("{verb} command denied to user 'nobody'@'%' for table 'nosuchtable'");
+        assert_eq!(denied(&mut nobody, sql), (1142, message), "{sql}");
+    }
+    boot.run("GRANT SELECT, INSERT, UPDATE, DELETE ON test.* TO 'nobody'@'%'").unwrap();
     assert_eq!(denied(&mut nobody, "SELECT * FROM test.nosuchtable").0, 1146);
+    for (sql, _) in elsewhere {
+        assert_eq!(denied(&mut nobody, sql).0, 1146, "{sql}");
+    }
 }
 
 /// Writes read their sources through the same plan-time visit info: an

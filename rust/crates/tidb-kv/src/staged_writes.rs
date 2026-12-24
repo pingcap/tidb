@@ -12,54 +12,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `txn.GetMemBuffer()` narrowed to the record keys row writes stage.
+//! What a transaction wrote, for the readers that ask beside its store.
 
 /// The tables a transaction staged writes under: a statement asks for them
 /// on every plan-cache lookup, and they are few (no heap for up to four).
 pub type DirtyTableIds = smallvec::SmallVec<[i64; 4]>;
 
-/// One staged record key, stored inline rather than as a fresh heap
-/// allocation.
-///
-/// Go answers `HasDirtyContent`/`GetLocal` straight from the transaction's
-/// own write buffer -- the SAME tree its real mutation already updated, at
-/// no extra cost. [`StagedWrites`] is a deliberately separate side index (see
-/// its own item doc), so unlike Go it does pay a second write per staged
-/// key; keeping that key inline instead of a heap `Vec<u8>` keeps the second
-/// cost close to zero for a plain record key's usual width. An
-/// integer-handle record key is `t{id}_r{handle}`: 11 bytes of prefix plus an
-/// 8-byte memcomparable handle, 19 bytes total, well under this inline
-/// capacity; a longer common-handle or index-entry key spills to the heap
-/// like an ordinary `Vec` would, so correctness never depends on the size.
+/// One staged record key; a plain integer-handle record key (19 bytes) stays
+/// off the heap.
 pub type StagedKey = smallvec::SmallVec<[u8; 32]>;
 
-/// Go `txn.GetMemBuffer()`: the ONE membuffer a transaction owns, narrowed to
-/// the record keys row writes stage, keyed by the logical table id they
-/// belong to.
+/// What a transaction wrote, beside its store: the tables, which the planner
+/// asks for (Go `session.HasDirtyContent`), and the keys written to a store
+/// that writes through and so has no membuffer to ask (see
+/// [`crate::storage::TableStorage::attach_txn_staging`]).
 ///
-/// This does NOT live on `TableCommon`. Go's `HasDirtyContent`/`memBufSnap.Get`
-/// answer per table by seeking ONE transaction-scoped structure, never by
-/// storing a flag on the table itself -- a fresh transaction gets a fresh,
-/// EMPTY membuffer and the old one is simply dropped, so there is nothing to
-/// walk or reset at a transaction boundary, ever, regardless of how many
-/// tables the catalog holds. Embedding the equivalent state on `TableCommon`
-/// instead (an earlier shape of this type) forced exactly that walk: every
-/// autocommit statement and `BEGIN` had to visit every kv table in the whole
-/// catalog to reset a mark a committed table might still be carrying from
-/// its previous writer. See `StmtContext::staged_writes` for how one shared
-/// handle reaches every write and read site for the CURRENT transaction (or,
-/// in autocommit, the current statement) without threading a new parameter
-/// through the whole executor.
+/// It belongs to the transaction (in autocommit, the statement), not to a
+/// table: a fresh transaction starts with an empty one, as Go's starts with
+/// an empty membuffer, and no table has a mark to reset.
 #[derive(Debug, Default)]
-pub struct StagedWrites(
-    tidb_goruntime::sync::Mutex<
-        std::collections::HashMap<
-            i64,
-            std::collections::HashSet<StagedKey, foldhash::quality::RandomState>,
-            foldhash::quality::RandomState,
-        >,
-    >,
-);
+pub struct StagedWrites(tidb_goruntime::sync::Mutex<Staged>);
+
+#[derive(Debug, Default)]
+struct Staged {
+    tables: DirtyTableIds,
+    keys: std::collections::HashSet<(i64, StagedKey), foldhash::quality::RandomState>,
+}
 
 /// The transaction's [`StagedWrites`] attached to one table's store for one
 /// write, Go's membuffer for a backend that writes through (see
@@ -77,57 +55,41 @@ pub struct TxnStaging {
 }
 
 impl StagedWrites {
-    /// Records that `table_id` staged a row write under `key` -- Go
-    /// `membuf.Set(key)`.
-    pub fn note(&self, table_id: i64, key: &[u8]) {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(table_id)
-            .or_default()
-            .insert(StagedKey::from_slice(key));
+    fn staged(&self) -> tidb_goruntime::sync::MutexGuard<'_, Staged> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Every table id this transaction has staged anything under, in order.
+    /// Records that the transaction wrote a row of `table_id`.
+    pub fn note_table(&self, table_id: i64) {
+        let mut staged = self.staged();
+        if !staged.tables.contains(&table_id) {
+            staged.tables.push(table_id);
+        }
+    }
+
+    /// Records that a store without a membuffer wrote `key` of `table_id`
+    /// (Go `membuf.Set(key)`).
+    pub fn note_key(&self, table_id: i64, key: &[u8]) {
+        self.staged().keys.insert((table_id, StagedKey::from_slice(key)));
+    }
+
+    /// Every table id this transaction has staged a row under.
     #[must_use]
     pub fn dirty_table_ids(&self) -> DirtyTableIds {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .keys()
-            .copied()
-            .collect()
+        self.staged().tables.clone()
     }
 
     /// Go `session.HasDirtyContent(tid)`: has this transaction staged
-    /// anything under `table_id`.
+    /// a row under `table_id`.
     #[must_use]
     pub fn has_dirty_content(&self, table_id: i64) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(&table_id)
+        self.staged().tables.contains(&table_id)
     }
 
-    /// Go `memBufSnap.Get(checkKey)`: does `table_id`'s staged set hold
-    /// exactly `key`.
+    /// Go `memBufSnap.Get(checkKey)`: did a store without a membuffer write
+    /// exactly `key` of `table_id`.
     #[must_use]
     pub fn contains(&self, table_id: i64, key: &[u8]) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&table_id)
-            .is_some_and(|keys| keys.contains(key))
-    }
-
-    /// The keys `table_id` staged -- Go's membuffer walked for one table --
-    /// or `None` when the transaction never wrote it.
-    #[must_use]
-    pub fn keys_of(&self, table_id: i64) -> Option<Vec<Vec<u8>>> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&table_id)
-            .map(|keys| keys.iter().map(|key| key.to_vec()).collect())
+        self.staged().keys.contains(&(table_id, StagedKey::from_slice(key)))
     }
 }

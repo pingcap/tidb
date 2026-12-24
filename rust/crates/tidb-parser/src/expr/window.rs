@@ -93,6 +93,9 @@ impl<'sql> Parser<'sql> {
         // Go's argument loop accepts a redundant `ALL` before EVERY argument,
         // not just the first (`JSON_OBJECTAGG(c1, ALL c2)` parses).
         let mut args = vec![self.parse_expr(prec::NONE)?];
+        // Go parseAggregateFuncCall saves the first comma for arity
+        // errors, but still parses the remaining expressions first.
+        let first_separator = (self.peek().offset, self.peek().end_offset);
         if single_plain_argument && self.is_op(",") {
             return Err(self.err_here(""));
         }
@@ -115,7 +118,11 @@ impl<'sql> Parser<'sql> {
                 _ => false,
             };
             if !multi_arg_allowed {
-                return Err(self.err_here("this aggregate does not accept multiple arguments"));
+                let mut error = self.err_here("this aggregate does not accept multiple arguments");
+                if name != "JSON_OBJECTAGG" {
+                    (error.near_offset, error.offset) = first_separator;
+                }
+                return Err(error);
             }
         }
         if name == "JSON_OBJECTAGG" && args.len() != 2 {

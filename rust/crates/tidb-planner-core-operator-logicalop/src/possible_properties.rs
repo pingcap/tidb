@@ -144,7 +144,7 @@ impl OwnedRewrite for Prepare {
                 | LogicalPlan::TopN(_)
                 | LogicalPlan::Limit(_)
         ) {
-            let parent_schema = node.schema().cloned();
+            let parent_schema = node.schema_shared().cloned();
             for child in node.base_mut().children_mut() {
                 if let LogicalPlan::DataSource(source) = child {
                     source.partial_index_parent_schema.clone_from(&parent_schema);

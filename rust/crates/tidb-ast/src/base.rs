@@ -25,6 +25,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::OnceLock;
 
 use tidb_charset::{Encoding, TransformOp};
+use tidb_hack::shared::Shared;
 use tidb_parser_util::append_unescaped_char;
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -43,17 +44,15 @@ pub struct NodeText {
     offset: usize,
 }
 
-/// Heap-owned AST payload carrying the source metadata embedded by Go's
-/// private `node` base type.
-///
-/// Statement families were already boxed to keep the root enum small. Keeping
-/// metadata at that existing ownership boundary preserves stable movement and
-/// pattern matching without a side table or a second wrapper around `Stmt`.
+/// Go's AST node pointer, with the source metadata Go's private `node` base
+/// type embeds. A clone is the same node: the connection, the statement's
+/// observation, the compile and the planner hold one parsed tree. The first
+/// write through a node another holder has copies it.
 #[derive(Clone)]
 pub struct NodeBox<T> {
     // The source metadata shares the payload's allocation, so a `NodeBox` is
     // one pointer wide wherever it is embedded (`Stmt`, subquery `Expr`s).
-    inner: Box<NodeInner<T>>,
+    inner: Shared<NodeInner<T>>,
 }
 
 #[derive(Clone)]
@@ -75,7 +74,7 @@ impl<T> NodeBox<T> {
     /// Boxes `value` with empty source metadata.
     pub fn new(value: T) -> Self {
         Self {
-            inner: Box::new(NodeInner {
+            inner: Shared::new(NodeInner {
                 value,
                 text: NodeText::default(),
             }),
@@ -87,6 +86,23 @@ impl<T> NodeBox<T> {
         &self.inner.text
     }
 
+    /// Returns the node text decoded to UTF-8.
+    pub fn text(&self) -> &[u8] {
+        self.inner.text.text()
+    }
+
+    /// Returns the node's exact original source bytes.
+    pub fn original_text(&self) -> &[u8] {
+        self.inner.text.original_text()
+    }
+
+    /// Returns the byte offset in the original SQL input.
+    pub fn origin_text_position(&self) -> usize {
+        self.inner.text.origin_text_position()
+    }
+}
+
+impl<T: Clone> NodeBox<T> {
     /// Returns mutable payload source metadata.
     pub fn node_text_mut(&mut self) -> &mut NodeText {
         &mut self.inner.text
@@ -102,29 +118,14 @@ impl<T> NodeBox<T> {
         self.inner.text.set_no_backslash_escapes(value);
     }
 
-    /// Returns the node text decoded to UTF-8.
-    pub fn text(&self) -> &[u8] {
-        self.inner.text.text()
-    }
-
-    /// Returns the node's exact original source bytes.
-    pub fn original_text(&self) -> &[u8] {
-        self.inner.text.original_text()
-    }
-
     /// Sets the byte offset in the original SQL input.
     pub fn set_origin_text_position(&mut self, offset: usize) {
         self.inner.text.set_origin_text_position(offset);
     }
 
-    /// Returns the byte offset in the original SQL input.
-    pub fn origin_text_position(&self) -> usize {
-        self.inner.text.origin_text_position()
-    }
-
     /// Consumes the wrapper and returns its payload.
     pub fn into_inner(self) -> T {
-        self.inner.value
+        self.inner.into_inner().value
     }
 }
 
@@ -133,13 +134,13 @@ impl<T> NodeBox<T> {
 // which clears origin positions before comparing trees.
 impl<T: PartialEq> PartialEq for NodeBox<T> {
     fn eq(&self, other: &Self) -> bool {
-        self.inner.value == other.inner.value
+        self.inner.ptr_eq(&other.inner) || self.inner.value == other.inner.value
     }
 }
 
 impl<T: Eq> Eq for NodeBox<T> {}
 
-impl<T: crate::Visitable> crate::Visitable for NodeBox<T> {
+impl<T: crate::Visitable + Clone> crate::Visitable for NodeBox<T> {
     fn accept<V: crate::Visitor>(&mut self, visitor: &mut V) -> bool {
         self.inner.value.accept(visitor)
     }
@@ -155,7 +156,7 @@ impl<T> AsRef<T> for NodeBox<T> {
     }
 }
 
-impl<T> AsMut<T> for NodeBox<T> {
+impl<T: Clone> AsMut<T> for NodeBox<T> {
     fn as_mut(&mut self) -> &mut T {
         &mut self.inner.value
     }
@@ -169,7 +170,7 @@ impl<T> Deref for NodeBox<T> {
     }
 }
 
-impl<T> DerefMut for NodeBox<T> {
+impl<T: Clone> DerefMut for NodeBox<T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.inner.value
     }

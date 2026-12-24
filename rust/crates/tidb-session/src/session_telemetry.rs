@@ -111,15 +111,31 @@ impl Session {
     }
 
 
-    /// Go `ExecStmt`'s fair-locking accounting of a finished statement:
-    /// `FinishExecuteStmt`'s statement counters, and -- for a statement that
-    /// succeeded inside a transaction still open -- `Exec`'s `TxnCtx` flags.
-    pub(crate) fn finish_statement_fair_locking(
-        &mut self,
-        observation: &tidb_store_driver_txn::cluster_table_storage::PessimisticLockObservation,
-        succeeded: bool,
-    ) {
-        let (used, effective) = fair_locking_of(observation);
+    /// What Go charges a finished statement's lock details to: `Exec`'s
+    /// deferred lock histograms, `FinishExecuteStmt`'s fair-locking statement
+    /// counters, and -- for a statement that succeeded inside a transaction
+    /// still open -- `Exec`'s `TxnCtx` flags.
+    pub(crate) fn finish_statement_lock_details(&mut self, succeeded: bool) {
+        let context = &self.statement_kv_context;
+        let fair = context.with_lock_details(|details| {
+            if let Some(exclusive) = &details.exclusive {
+                if exclusive.lock_keys > 0 {
+                    tidb_metrics::session::STATEMENT_LOCK_KEYS_COUNT.observe(f64::from(exclusive.lock_keys));
+                }
+                if context.pessimistic_lock_started() && !exclusive.total_time.is_zero() {
+                    tidb_metrics::client_go_metrics::observe_pessimistic_lock_keys_duration(
+                        exclusive.total_time.as_secs_f64(),
+                    );
+                }
+            }
+            if let Some(shared) = details.shared.as_ref().filter(|shared| shared.lock_keys > 0) {
+                tidb_metrics::session::STATEMENT_SHARED_LOCK_KEYS_COUNT.observe(f64::from(shared.lock_keys));
+            }
+            fair_locking_of(details)
+        });
+        let Some((used, effective)) = fair else {
+            return;
+        };
         if used {
             tidb_metrics::session::FAIR_LOCKING_STMT_USED.inc();
             if effective {
@@ -138,9 +154,8 @@ impl Session {
     pub(crate) fn finish_txn_fair_locking(&mut self, autocommit_statement: bool) {
         let (mut used, mut effective) = std::mem::take(&mut self.txn_fair_locking);
         if autocommit_statement {
-            let (statement_used, statement_effective) = fair_locking_of(
-                &tidb_store_driver_txn::cluster_table_storage::peek_last_pessimistic_lock_observation(),
-            );
+            let (statement_used, statement_effective) =
+                self.statement_kv_context.with_lock_details(fair_locking_of).unwrap_or_default();
             used |= statement_used;
             effective |= statement_used && statement_effective;
         }
@@ -373,10 +388,11 @@ fn count_executed_statement_of(info: &tidb_hack::go_plain::GoPlain<TelemetryInfo
 /// Go `adapter.go`'s reading of `LockKeysDetail`: fair locking was used when
 /// keys were locked or derived aggressively, and took effect when a key was
 /// locked despite a conflict or derived from the previous retry.
-fn fair_locking_of(
-    observation: &tidb_store_driver_txn::cluster_table_storage::PessimisticLockObservation,
-) -> (bool, bool) {
-    let used = observation.aggressive_lock_new_count > 0 || observation.aggressive_lock_derived_count > 0;
-    let effective = observation.locked_with_conflict_count > 0 || observation.aggressive_lock_derived_count > 0;
+fn fair_locking_of(details: &tidb_kv::StatementLockDetails) -> (bool, bool) {
+    let Some(details) = &details.exclusive else {
+        return (false, false);
+    };
+    let used = details.aggressive_lock_new_count > 0 || details.aggressive_lock_derived_count > 0;
+    let effective = details.locked_with_conflict_count > 0 || details.aggressive_lock_derived_count > 0;
     (used, used && effective)
 }

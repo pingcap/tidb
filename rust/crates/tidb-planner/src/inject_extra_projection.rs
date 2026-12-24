@@ -714,8 +714,8 @@ mod tests {
         )]);
         PhysicalPlan::HashAgg(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalHashAgg {
             base,
-            agg_funcs,
-            group_by_items,
+            agg_funcs: agg_funcs.into(),
+            group_by_items: group_by_items.into(),
             ..Default::default()
         }))
     }
@@ -724,7 +724,7 @@ mod tests {
         AggFuncDesc {
             base: tidb_expression_aggregation::BaseFuncDesc {
                 name: "sum".into(),
-                args: vec![arg],
+                args: vec![arg].into(),
                 ret_type: FieldType::new(FieldTypeCode::LongLong),
             },
             mode: AggFunctionMode::Complete,
@@ -888,7 +888,7 @@ mod tests {
         let child = dual(&plan_ids, vec![column(1)]);
         let mut base = BasePhysicalPlan::new(&plan_ids, "NominalSort", 1);
         base.base
-            .set_schema(Some(child.schema().cloned().unwrap_or_default()));
+            .set_schema_shared(Some(child.schema_shared().cloned().unwrap_or_default()));
         base.set_children(vec![child]);
         base.set_children_req_props(vec![Some(
             tidb_planner_property::PhysicalProperty::default(),
@@ -911,7 +911,7 @@ mod tests {
         let child = dual(&plan_ids, vec![column(1)]);
         let mut base = BasePhysicalPlan::new(&plan_ids, "NominalSort", 1);
         base.base
-            .set_schema(Some(child.schema().cloned().unwrap_or_default()));
+            .set_schema_shared(Some(child.schema_shared().cloned().unwrap_or_default()));
         base.set_children(vec![child]);
         base.set_children_req_props(vec![Some(
             tidb_planner_property::PhysicalProperty::default(),
@@ -934,7 +934,7 @@ mod tests {
         let child = dual(&plan_ids, vec![column(1)]);
         let mut base = BasePhysicalPlan::new(&plan_ids, "Union", 1);
         base.base
-            .set_schema(Some(child.schema().cloned().unwrap_or_default()));
+            .set_schema_shared(Some(child.schema_shared().cloned().unwrap_or_default()));
         base.set_children(vec![child.clone(), child]);
         let plan = PhysicalPlan::UnionAll(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalUnionAll { base, mpp: false }));
 
@@ -956,8 +956,8 @@ mod tests {
         )]);
         let plan = PhysicalPlan::StreamAgg(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalStreamAgg {
             base,
-            agg_funcs: vec![sum(plus(1, 1))],
-            group_by_items: Vec::new(),
+            agg_funcs: vec![sum(plus(1, 1))].into(),
+            group_by_items: Vec::new().into(),
         }));
 
         let injected = inject(&ctx, plan);

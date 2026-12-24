@@ -647,7 +647,7 @@ impl DecorrelateSolver {
                     .map_err(|error| PlanError::internal(error.to_string()))?;
                 new_funcs.push(descriptor);
             }
-            aggregation.agg_funcs = new_funcs;
+            aggregation.agg_funcs = new_funcs.into();
             let aggregation_output = merge_schema(
                 Some(&Schema::new(outer_columns_for_schema)),
                 Some(&aggregation_schema),
@@ -753,12 +753,12 @@ impl DecorrelateSolver {
             having_conds.extend(
                 std::mem::take(&mut join.equal_conditions)
                     .into_iter()
-                    .map(Expression::ScalarFunction),
+                    .map(Expression::from),
             );
             having_conds.extend(
                 std::mem::take(&mut join.na_eq_conditions)
                     .into_iter()
-                    .map(Expression::ScalarFunction),
+                    .map(Expression::from),
             );
             having_conds.append(&mut join.left_conditions);
             having_conds.append(&mut join.right_conditions);

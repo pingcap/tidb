@@ -589,6 +589,15 @@ impl MemDb {
         Box::new(ArtBufferIterator(self.art.iter_with_flags(lower, upper)))
     }
 
+    /// Visits every entry of [`Self::iter_with_flags`] in place: a flags-only
+    /// key has no value. `visit` must not write to this MemDB.
+    pub fn for_each_with_flags<E>(
+        &self,
+        visit: impl FnMut(&[u8], KeyFlags, Option<&[u8]>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.art.for_each_with_flags(visit)
+    }
+
     pub fn iter_reverse_with_flags(&self, upper: Option<&[u8]>) -> Box<dyn KvIterator> {
         Box::new(ArtBufferIterator(self.art.iter_reverse_with_flags(upper)))
     }

@@ -548,7 +548,7 @@ scheduling applies to every KV wait.
   (e2 rerun in the same chain: 31.1k / 34.1k), read_write 35.3k / 37.6k ->
   36.3k / 43.6k (Go 39.4k / 45.7k).
 - [x] D9 guards for what the allocation budgets cannot see (2026-12-18):
-  `statements_stay_within_their_stack_budgets` (tidb-session; stack per
+  `statements_stay_within_their_budgets` (tidb-session; stack per
   statement shape by painting, `tidb_goruntime::proc::stack_used_by`:
   point select 49.8 KB, index read 146.5 KB, autocommit update 179.6 KB, a
   sysbench-style write transaction 265.5 KB), `rust/scripts/stack-chain.sh`
@@ -667,18 +667,10 @@ scheduling applies to every KV wait.
   Go, write_only QPS at 16 / 64 / 256 threads: 12.2k / 34.3k / 48.0k
   against 12.1k / 35.9k / 47.5k (level on 6% less CPU, -4.5%, +1% at equal
   CPU per statement and equal p95).
-- [ ] D16 priority for receive loops (2026-12-19, in build g9, not yet
-  measured). `proc::set_priority` is the scheduler's whole interface, for
-  a goroutine or a transport task: a `High` transport task reads what
-  goroutines wait for, runs ahead of its worker's goroutines and is never
-  held for a batching wait. gRPC's HTTP/2 connection task, client-go's
-  `batchRecvLoop` and PD's `tsoStream.recvLoop` set it (the client through
-  its one `Spawner::set_priority` hook); senders stay `Normal` so requests
-  still share a batch. The worker loop's tunables are one private struct;
-  `TIDB_GOROUTINE_RECEIVERS_FIRST=0` and `TIDB_GOROUTINE_BATCHING_BACKLOG`
-  exist to measure this and the batching threshold in one build and go
-  once measured, as does the server's `TIDB_GOROUTINE_TXN_PRIORITY`
-  experiment (a connection inside a transaction in the High class).
+- [x] D16 priority for receive loops: dropped, with its switches. The run
+  queues' classes stay for one user, a session goroutine (internal SQL low,
+  a user statement at its resource group's `PRIORITY`): see
+  `differences-from-go.md` for the tail latency without them.
 - [x] E0 measurement base (2026-12-18).
   Allocations per transaction under sysbench at 64 threads (jemalloc
   `nrequests` with the `stats` feature in a measurement-only build, minus

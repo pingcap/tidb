@@ -887,7 +887,6 @@ fn wire_vector_payload(bytes: &[u8]) -> Result<&[[u8; 4]], VectorError> {
         .ok_or_else(|| vector_size_error(bytes.len(), Some((dimensions as usize + 1) * 4)))
 }
 
-#[inline(never)]
 fn compare_wire_vector_blocks(left: &[[u8; 4]], right: &[[u8; 4]]) -> Ordering {
     let dimensions = left.len().cmp(&right.len());
     let common = left.len().min(right.len());

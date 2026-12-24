@@ -229,7 +229,7 @@
         };
 
         let context = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle)).with_stats_load_policy(100, true, 0);
-        load_needed_items(&catalog, &context, &usage)
+        load_needed_items(&catalog, &context, &catalog.statistics_demand(context.stats_handle(), &usage))
             .expect("start synchronous load");
         sync_wait_stats_load(&context)
             .expect("finish synchronous load");
@@ -434,7 +434,7 @@
         };
         let context = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle)).with_stats_load_policy(0, true, 0);
 
-        load_needed_items(&catalog, &context, &usage)
+        load_needed_items(&catalog, &context, &catalog.statistics_demand(context.stats_handle(), &usage))
             .expect("start asynchronous load");
         assert_eq!(catalog.clean_needed_statistics_items(&handle), 1);
         catalog
@@ -566,7 +566,7 @@
         };
         let context = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle)).with_stats_load_policy(0, true, 0);
 
-        load_needed_items(&catalog, &context, &usage)
+        load_needed_items(&catalog, &context, &catalog.statistics_demand(context.stats_handle(), &usage))
             .expect("start asynchronous load");
         assert!(catalog.load_needed_histograms(&handle).is_err());
         assert!(!needed(&handle)
@@ -735,7 +735,7 @@
             predicate_columns: [(column, true)].into_iter().collect(),
             ..Default::default()
         };
-        let items = catalog.statistics_load_items(&handle, &predicate, true);
+        let items = catalog.statistics_load_items(&handle, &catalog.statistics_demand(&handle, &predicate));
         assert!(
             items
                 .iter()
@@ -747,7 +747,7 @@
             visited_logical_table_ids: [table_id].into_iter().collect(),
             ..Default::default()
         };
-        let items = catalog.statistics_load_items(&handle, &visited, true);
+        let items = catalog.statistics_load_items(&handle, &catalog.statistics_demand(&handle, &visited));
         assert!(
             items
                 .iter()
@@ -857,13 +857,13 @@
         };
         let usage = tidb_stats::table_statistics::ColumnStatsUsage {
             predicate_columns: [(column, true)].into_iter().collect(),
-            kept_index_ids: [(table_id, std::collections::HashSet::new())]
+            kept_index_ids: [(table_id, Default::default())]
                 .into_iter()
                 .collect(),
             ..Default::default()
         };
 
-        let items = catalog.statistics_load_items(&handle, &usage, true);
+        let items = catalog.statistics_load_items(&handle, &catalog.statistics_demand(&handle, &usage));
         assert!(items.iter().any(|item| item.table_item_id == column));
         assert!(!items.iter().any(|item| item.table_item_id.is_index));
     }
@@ -947,7 +947,7 @@
             ..Default::default()
         };
 
-        let items = catalog.statistics_load_items(&handle, &usage, true);
+        let items = catalog.statistics_load_items(&handle, &catalog.statistics_demand(&handle, &usage));
         assert!(items.iter().any(|item| item.table_item_id == requested));
         assert!(items.iter().any(|item| {
             item.table_item_id.table_id == table_id
@@ -1262,7 +1262,7 @@
             let expected = expected
                 .iter()
                 .map(|(table, column, full)| (column_item(&catalog, table, column), *full))
-                .collect::<std::collections::HashMap<_, _>>();
+                .collect();
             assert_eq!(usage.predicate_columns, expected, "{sql}");
         }
 
@@ -1273,7 +1273,7 @@
         let expected = [("pt1", "b"), ("pt1", "ptn")]
             .into_iter()
             .map(|(table, column)| (column_item(&catalog, table, column), true))
-            .collect::<std::collections::HashMap<_, _>>();
+            .collect();
 
         let dynamic = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle));
         let (_, dynamic_usage) =

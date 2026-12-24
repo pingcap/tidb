@@ -205,7 +205,8 @@ pub struct OptimizeServices<'a> {
     /// `SyncWaitStatsLoadPoint`) and `DataSource.InitStats`.
     pub statistics_load: &'a dyn StatisticsLoadRequester,
     /// The statistics initialization `DoOptimize` runs before the rule
-    /// list, with used-item recording suspended for its walk.
+    /// list when a rule needs it that early, with used-item recording
+    /// suspended for its walk.
     pub initialize_statistics:
         &'a dyn Fn(LogicalPlan) -> Result<LogicalPlan, (LogicalPlan, PlanError)>,
     /// Go `recordUsedItemStatsStatus`.
@@ -326,11 +327,20 @@ pub fn optimize_logical<C: OptimizeContext>(
             &tidb_planner_core_rule::rule_predicate_simplification::RulePredicateSimplifier,
         access_path_resolver: &crate::access_path::CoreAccessPathResolver,
     };
-    // Go DataSource.InitStats is available to logical rules themselves;
-    // join reorder derives candidate statistics while logical optimization
-    // is still running. Attach real-or-pseudo base statistics before entering
-    // that rule list, rather than delaying them until physical optimization.
-    let mut plan = (services.initialize_statistics)(plan).map_err(|(_, error)| error)?;
+    // Go `DataSource.initStats` runs when a source's statistics are first
+    // derived. `SyncWaitStatsLoadPoint` initializes every source for the
+    // derivations after it, and only the order-aware join reorder derives
+    // statistics before it: that rule, or a disabled wait point, needs the
+    // base statistics attached ahead of the rule list.
+    let mut plan = plan;
+    if flags & flags::ORDER_AWARE_JOIN_REORDER != 0
+        || crate::rule::is_logical_rule_disabled(
+            &rule_context.disabled_rules,
+            crate::rule::RuleId::SyncWaitStatsLoadPoint,
+        )
+    {
+        plan = (services.initialize_statistics)(plan).map_err(|(_, error)| error)?;
+    }
     // Go `core.RecheckCTE(logic)` (`optimize.go:553`): fill
     // `IsOuterMostCTE` on every CTE class before ANY optimization runs --
     // `LogicalCTE.PredicatePushDown` refuses to record predicates for a
@@ -399,11 +409,10 @@ pub fn prepare_possible_properties_for<C: OptimizeContext>(
     ctx: &C,
     plan: LogicalPlan,
 ) -> LogicalPlan {
-    let tiflash_in_isolation_read = crate::access_path::IsolationRead::new(
+    let tiflash_in_isolation_read = crate::access_path::IsolationRead::reads_tiflash(
         ctx.isolation_read_engines(),
         ctx.tiflash_engine_removed_due_to_strict_sql_mode(),
-    )
-    .tiflash;
+    );
     prepare_possible_properties(
         plan,
         tiflash_in_isolation_read,
@@ -488,11 +497,12 @@ fn attach_dynamic_partition_access(
             };
             source.dynamic_partition_access =
                 Some(tidb_planner_core_access::DynamicPartitionAccessObject {
-                    database: source.db_name.clone(),
+                    database: source.db_name.to_string(),
                     table: source
                         .table_as_name
                         .clone()
-                        .unwrap_or_else(|| source.table_name()),
+                        .unwrap_or_else(|| source.table_name())
+                        .to_string(),
                     all_partitions,
                     partitions,
                     error: String::new(),
@@ -552,11 +562,10 @@ pub fn physical_optimize<C: OptimizeContext>(
     .with_enable_late_materialization(optimizer_cost_env.session.enable_late_materialization)
     .with_mpp_join_inputs(
         optimizer_cost_env.session.mpp_join,
-        crate::access_path::IsolationRead::new(
+        crate::access_path::IsolationRead::reads_tiflash(
             ctx.isolation_read_engines(),
             ctx.tiflash_engine_removed_due_to_strict_sql_mode(),
-        )
-        .tiflash,
+        ),
         ctx.tiflash_engine_removed_due_to_strict_sql_mode(),
         optimizer_cost_env.session.enable_chunk_rpc,
     )
@@ -733,7 +742,7 @@ pub fn physical_optimize<C: OptimizeContext>(
 }
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use hashbrown::HashSet;
 use std::sync::Arc;
 use tidb_expr::expr_util::normal_form::extract_filters_from_dn_fs;
 use tidb_expr::simple_expr::compose_dnf_condition;
@@ -753,7 +762,7 @@ struct InitStats<'a> {
     /// `CollectPredicateColumnsPoint` has seen the plan: the columns and
     /// indexes whose payloads the synchronous load makes available. `None`
     /// before that point.
-    demanded: Option<&'a std::collections::HashMap<tidb_model::TableItemID, bool>>,
+    demanded: Option<&'a hashbrown::HashMap<tidb_model::TableItemID, bool>>,
     context: &'a StmtContext,
     /// Whether this walk records the statement's used statistics (Go
     /// `initStats`' `RecordUsedInfo` and `recordUsedItemStatsStatus`). Go
@@ -933,10 +942,7 @@ impl InitStats<'_> {
         // SIGNED) = 1` on an INT key -- a UNION branch's widening cast --
         // builds a point range.
         let builder = tidb_expr::expr_util::RealFunctionBuilder::new(self.context);
-        for condition in &mut source.pushed_down_conds {
-            *condition =
-                tidb_expr::expr_util::eliminate_no_precision_loss_cast(condition, &builder);
-        }
+        tidb_expr::expr_util::eliminate_no_precision_loss_casts(&mut source.pushed_down_conds, &builder);
         // Go `initStats` calls `GetStatsTable(..., ds.PhysicalTableID)`: a
         // static-pruning child owns one physical partition's statistics,
         // while an ordinary/dynamic source keeps the logical table ID here.
@@ -991,7 +997,7 @@ impl InitStats<'_> {
             source,
             &table_info.read(),
             statistic_table.as_ref(),
-            cached_pseudo.as_deref(),
+            cached_pseudo.as_ref(),
             row_count,
             predicate_loaded,
         );
@@ -1335,7 +1341,7 @@ pub fn optimize_built_logical(
         /// The statement's accumulated statistics demand; see
         /// [`InitStats::demanded`]. A CTE body optimized on its own adds its
         /// own demand.
-        demanded: RefCell<Option<std::collections::HashMap<tidb_model::TableItemID, bool>>>,
+        demanded: RefCell<Option<hashbrown::HashMap<tidb_model::TableItemID, bool>>>,
         /// See [`InitStats::record_used_stats`].
         record_used_stats: std::cell::Cell<bool>,
         /// Whether the planner's own statistics derivation records the items
@@ -1395,18 +1401,14 @@ pub fn optimize_built_logical(
                     )
                 },
             );
-            self.demanded
-                .borrow_mut()
-                .get_or_insert_with(Default::default)
-                .extend(
-                    self.catalog
-                        .statistics_demand(self.context.stats_handle(), usage),
-                );
-            tidb_planner_core_rule::rule_collect_plan_stats::load_needed_items(
-                self.catalog,
-                self.context,
-                usage,
-            )
+            let demand = self.catalog.statistics_demand(self.context.stats_handle(), usage);
+            tidb_planner_core_rule::rule_collect_plan_stats::load_needed_items(self.catalog, self.context, &demand)?;
+            let mut demanded = self.demanded.borrow_mut();
+            match demanded.as_mut() {
+                Some(demanded) => demanded.extend(demand),
+                None => *demanded = Some(demand),
+            }
+            Ok(())
         }
 
         fn wait(&self) -> Result<(), tidb_planner_core_base::PlanError> {
@@ -1512,7 +1514,7 @@ mod predicate_column_tests {
             is_index: false,
             is_sync_load_failed: false,
         };
-        let demanded = std::collections::HashMap::from([(item(1), true), (item(2), false)]);
+        let demanded = hashbrown::HashMap::from([(item(1), true), (item(2), false)]);
         let catalog = tidb_infoschema_perfschema::mock_catalog();
         let context = tidb_sessionctx::StmtContext::default();
         let initializer = InitStats {
@@ -1604,7 +1606,7 @@ mod statistics_initialization_tests {
         let mut source = DataSource::new(Default::default(), 7, "t");
         // Go `ds.TableInfo`.
         source.table_info = Some(table_info);
-        source.db_name = "test".to_owned();
+        source.db_name = "test".to_owned().into();
         source.physical_table_id = 7;
         let index = |id: i64| {
             tidb_model::GoShared::new(tidb_model::IndexInfo {
@@ -1618,7 +1620,7 @@ mod statistics_initialization_tests {
                 row_estimate: Some(tidb_stats::RowEstimate::new(900.0, 800.0, 1000.0)),
                 is_single_scan: Some(true),
                 ..tidb_planner_util::path::AccessPath::index_path(index(99))
-            });
+            }.into());
         source
             .all_possible_access_paths
             .push(tidb_planner_util::path::AccessPath {
@@ -1629,7 +1631,7 @@ mod statistics_initialization_tests {
                 row_estimate: Some(tidb_stats::RowEstimate::new(900.0, 800.0, 1000.0)),
                 is_single_scan: Some(true),
                 ..tidb_planner_util::path::AccessPath::index_path(index(77))
-            });
+            }.into());
         source.possible_access_paths = Some(Vec::new());
 
         let mut initializer = InitStats {
@@ -1722,7 +1724,7 @@ mod statistics_initialization_tests {
         let mut source = DataSource::new(Default::default(), 7, "t");
         // Go `ds.TableInfo`.
         source.table_info = Some(table_info.clone());
-        source.db_name = "test".to_owned();
+        source.db_name = "test".to_owned().into();
         source.columns = vec![tidb_model::GoShared::new({
             let info = tidb_model::ColumnInfo {
                 id: 1,
@@ -1961,7 +1963,7 @@ mod statistics_initialization_tests {
         let mut source = DataSource::new(Default::default(), 7, "t");
         // Go `ds.TableInfo`.
         source.table_info = Some(table_info.clone());
-        source.db_name = "test".to_owned();
+        source.db_name = "test".to_owned().into();
         source.columns = vec![tidb_model::GoShared::new({
             let info = tidb_model::ColumnInfo {
                 id: 1,
@@ -1993,7 +1995,7 @@ mod statistics_initialization_tests {
         })]);
         source.all_possible_access_paths = vec![tidb_planner_util::path::AccessPath::index_path(
             source.table_indices()[0].clone(),
-        )];
+        ).into()];
         let mut parameter = Constant::new(Datum::Int(1), field_type);
         parameter.param_marker = Some(ParamMarker { order: 0 });
         let comparison = tidb_expr::new_function_base(
@@ -2023,7 +2025,7 @@ mod statistics_initialization_tests {
             .unwrap(),
         ];
         for condition in conditions {
-            source.pushed_down_conds = vec![condition];
+            source.pushed_down_conds = vec![condition].into();
             for bound in [false, true] {
                 let context = if bound {
                     tidb_sessionctx::StmtContext::default()

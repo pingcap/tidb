@@ -43,7 +43,7 @@ pub enum ResponseChannelEvent<T> {
         /// Owned result payload.
         result: T,
         /// Runtime sample from that exact response subset.
-        runtime_stats: ResponseRuntimeStats,
+        runtime_stats: Box<ResponseRuntimeStats>,
     },
     /// A warning attached to the response that produced the result.
     Warning(Warning),
@@ -233,7 +233,7 @@ impl<T> ResponseChannel<T> {
     pub fn push_result_with_runtime(
         &mut self,
         result: T,
-        runtime_stats: ResponseRuntimeStats,
+        runtime_stats: Box<ResponseRuntimeStats>,
     ) -> Result<(), ResponseChannelError> {
         self.ensure_open("append result with runtime stats")?;
         self.events

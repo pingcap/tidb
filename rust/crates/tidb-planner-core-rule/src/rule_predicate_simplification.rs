@@ -23,7 +23,7 @@ use tidb_expr::expr_util::normal_form::{split_cnf_items, split_dnf_items};
 use tidb_expr::expr_util::predicates::{
     is_mutable_effects_expr, maybe_over_optimized_4_plan_cache,
 };
-use tidb_expr::expr_util::push_not::push_down_not;
+use tidb_expr::expr_util::push_not::push_down_nots;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{compose_cnf_condition, compose_dnf_condition};
@@ -571,10 +571,7 @@ pub fn apply_predicate_simplification(
     if predicates.is_empty() {
         return predicates;
     }
-    let mut predicates = predicates
-        .iter()
-        .map(|predicate| push_down_not(predicate, ctx.builder))
-        .collect::<Vec<_>>();
+    let mut predicates = push_down_nots(predicates, ctx.builder);
     if propagate_constant {
         let outcome = tidb_expr::constant_propagation::propagate_constant(
             ctx.builder,
@@ -622,10 +619,7 @@ pub fn apply_predicate_simplification_for_join(
     if predicates.is_empty() {
         return predicates;
     }
-    let mut predicates = predicates
-        .iter()
-        .map(|predicate| push_down_not(predicate, ctx.builder))
-        .collect::<Vec<_>>();
+    let mut predicates = push_down_nots(predicates, ctx.builder);
     if propagate_constant {
         let outcome = tidb_expr::constant_propagation::propagate_constant_for_join(
             ctx.builder,
@@ -732,14 +726,18 @@ pub fn predicate_simplification(ctx: &RuleContext<'_>, mut plan: LogicalPlan) ->
     );
     if let LogicalPlan::DataSource(source) = &mut plan {
         source.possible_access_paths = None;
-        source.pushed_down_conds = apply_predicate_simplification(
-            ctx,
-            std::mem::take(&mut source.pushed_down_conds),
-            true,
-            None,
-        );
-        source.all_conds =
-            apply_predicate_simplification(ctx, std::mem::take(&mut source.all_conds), true, None);
+        // The same list when the storage takes every condition.
+        let all_pushed = source.pushed_down_conds.ptr_eq(&source.all_conds);
+        if all_pushed {
+            source.all_conds = Default::default();
+        }
+        source.pushed_down_conds =
+            apply_predicate_simplification(ctx, std::mem::take(&mut source.pushed_down_conds).into(), true, None).into();
+        source.all_conds = if all_pushed {
+            source.pushed_down_conds.clone()
+        } else {
+            apply_predicate_simplification(ctx, std::mem::take(&mut source.all_conds).into(), true, None).into()
+        };
     }
     plan
 }

@@ -104,6 +104,17 @@ fn test_manager() {
     assert!(pins.blocks(i64::MAX, &[table.read().id]));
     rows(&mut session, "commit");
     assert!(!pins.blocks(i64::MAX, &[table.read().id]));
+    // Closing a target session with table locks enabled must not look up
+    // a Domain for an empty set of locks.
+    use tidb_config::config_tree::config::{table_lock_enabled, update_global};
+    assert!(!session.has_locked_tables());
+    let previous = table_lock_enabled();
+    update_global(|config| config.enable_table_lock = true);
+    let closed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(session)));
+    update_global(|config| config.enable_table_lock = previous);
+    if let Err(payload) = closed {
+        std::panic::resume_unwind(payload);
+    }
     let pool = crate::domain::cluster_session_node::new_cross_ks_session_pool(
         "other-keyspace".into(),
         resources.clone(),

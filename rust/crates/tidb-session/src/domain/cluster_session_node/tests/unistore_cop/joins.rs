@@ -28,6 +28,24 @@ fn sorted(tk: &mut Session, sql: &str) -> Vec<String> {
     out
 }
 
+/// The NATURAL RIGHT JOIN from integrationtest/planner/core/expression_rewriter.
+#[test]
+fn evaluated_exists_only_needs_the_presence_of_a_row() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = session(&stack, 750);
+    exec_all(&mut tk, &[
+        "CREATE TABLE t0(c0 TEXT(328))",
+        "CREATE VIEW v0(c0) AS SELECT 'c' FROM t0",
+        "INSERT INTO t0 VALUES (-12)",
+    ]);
+    let inner = "SELECT v0.c0 AS c0 FROM v0 NATURAL RIGHT JOIN t0 WHERE (1 != ((v0.c0) REGEXP (-7)))";
+    for (op, expected) in [("EXISTS", "0"), ("NOT EXISTS", "1")] {
+        let sql = format!("SELECT COUNT(v0.c0) AS c0 FROM v0 WHERE {op} ({inner})");
+        assert_eq!(q(&mut tk, &sql), [[expected]]);
+    }
+    assert_eq!(q(&mut tk, "SELECT COUNT(*) FROM v0 WHERE EXISTS (SELECT c0 FROM t0)"), [["1"]]);
+}
+
 #[test]
 fn joins() {
     let (stack, _users) = cop_backed_stack();

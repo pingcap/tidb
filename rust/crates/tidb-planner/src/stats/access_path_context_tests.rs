@@ -90,7 +90,7 @@ fn logical_range_derivation_uses_current_statement_parameters() {
             coll.pseudo = true;
             std::sync::Arc::new(coll)
         })),
-        pushed_down_conds: vec![bound("ge", 0), bound("le", 1)],
+        pushed_down_conds: vec![bound("ge", 0), bound("le", 1)].into(),
         ..Default::default()
     };
     source.base.base.set_schema(Some(Schema::new(vec![column])));
@@ -214,8 +214,8 @@ fn analyzed_derivation_evaluates_parameters_like_literal_predicates() {
             predicates(mode).into_iter().zip(predicates(0)).enumerate()
         {
             assert_eq!(
-                estimate(parameterized),
-                estimate(literal),
+                estimate(parameterized.into()),
+                estimate(literal.into()),
                 "analyzed predicate mode {mode}, case {case}"
             );
         }
@@ -233,11 +233,11 @@ fn analyzed_derivation_evaluates_parameters_like_literal_predicates() {
             Expression::Constant(missing),
         ],
     );
-    let valid_selectivity = estimate(vec![valid.clone()]) / 100.0;
+    let valid_selectivity = estimate(vec![valid.clone()].into()) / 100.0;
     let floor = 1.0 / 100.0;
     let dnf_selectivity = valid_selectivity + floor - valid_selectivity * floor;
     assert_eq!(
-        estimate(vec![valid.clone(), scalar("or", vec![valid, invalid])]),
+        estimate(vec![valid.clone(), scalar("or", vec![valid, invalid])].into()),
         100.0 * valid_selectivity * dnf_selectivity
     );
 }

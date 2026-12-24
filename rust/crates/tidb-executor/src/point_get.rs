@@ -60,7 +60,7 @@ pub(crate) fn match_partition_names(allowed: Option<&[i64]>, partition: Option<i
 /// Go `DecodeRowValToChunk` + `fillRowChecksum` for one row: the physical
 /// plan's output columns of `row`, the row `handle` names on `physical_id`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn append_point_row(
+fn append_point_row(
     table: &TableCommon,
     output_columns: &[HandleOutputColumn],
     physical_id: Option<i64>,
@@ -314,12 +314,12 @@ impl PointGetExecutor {
 
     /// Go `Next`'s unique-index half: the handle the entry names, with the
     /// index key it was read under (none for a clustered PRIMARY), or no row.
-    #[inline(never)]
+    #[inline(never)] // seldom run: kept out of its hot caller
     fn handle_from_index(
         &mut self,
         index_id: i64,
         index_values: &[Datum],
-    ) -> Result<Option<(TableHandle, Option<Vec<u8>>)>, ExecError> {
+    ) -> Result<Option<(TableHandle, Option<Vec<u8>>, Option<i64>)>, ExecError> {
         let zone = self.decode_context.as_ref().ok_or_else(released)?.zone().clone();
         if is_common_handle_read(&self.table, index_id) {
             // Go `EncodeUniqueIndexValuesForKey`: a NULL value names no row.
@@ -330,7 +330,7 @@ impl PointGetExecutor {
                 .table
                 .common_handle_from_values(index_values, &zone)
                 .map_err(|error| ExecError::unsupported(format!("common primary key encoding failed: {error:?}")))?;
-            return Ok(Some((handle, None)));
+            return Ok(Some((handle, None, None)));
         }
         // Go `EncodeUniqueIndexKey`.
         let idx_keys = match self.table.encode_unique_index_key(index_id, index_values, &zone) {
@@ -388,9 +388,10 @@ impl PointGetExecutor {
         Ok(found
             .filter(|(_, partition)| {
                 match_partition_names(self.partition_names.as_deref(), *partition)
+                    && match_partition_names(self.table.read_partitions(), *partition)
                     && !partition.is_some_and(|pid| ignored.contains(&pid))
             })
-            .map(|(handle, _)| (handle, idx_key)))
+            .map(|(handle, partition)| (handle, idx_key, partition)))
     }
 
     /// Go `ReportLookupInconsistent(ctx, 1, 0, []Handle{e.handle},
@@ -435,8 +436,7 @@ impl PointGetExecutor {
         if std::mem::replace(&mut self.done, true) {
             return Ok(());
         }
-        let mut idx_key = None;
-        let handle = match self.idx.clone() {
+        let (handle, idx_key, partition) = match self.idx.clone() {
             None => {
                 // Go: a handle read of a partition the running DDL hides
                 // (`IDsInDDLToIgnore`) finds no row.
@@ -449,28 +449,32 @@ impl PointGetExecutor {
                     }
                     std::sync::Arc::make_mut(&mut self.table).restrict_read_to_partitions(&kept);
                 }
-                self.handle.clone().ok_or_else(|| ExecError::unsupported("a point get lost its retained handle"))?
+                let handle = self.handle.clone()
+                    .ok_or_else(|| ExecError::unsupported("a point get lost its retained handle"))?;
+                (handle, None, None)
             }
             Some((index_id, index_values)) => match self.handle_from_index(index_id, &index_values)? {
-                Some((handle, key)) => {
-                    idx_key = key;
-                    handle
-                }
+                Some(found) => found,
                 None => return Ok(()),
             },
         };
         // Go `getAndLock`: "Lock the key before get in RR isolation, then get
         // will get the value from the cache"; read committed locks the key
         // only if it exists (`lockKeyIfExists`).
-        let record_keys = self.table.record_lock_keys(std::slice::from_ref(&handle), None);
+        // Go uses the partition encoded in a global index entry for both
+        // the lock and the read. Keep this route local to this execution.
+        let physical_ids = partition.as_ref().map(std::slice::from_ref);
+        let record_keys = self.table.record_lock_keys(std::slice::from_ref(&handle), physical_ids);
         if let (Some(lock), Some(keys)) = (self.lock.clone(), record_keys.as_ref()) {
             lock.lock(self.store.as_deref().ok_or_else(released)?, keys, lock.read_committed)?;
         }
-        let value = self
-            .table
-            .stored_record(self.store.as_deref().ok_or_else(released)?, &handle)
-            .map_err(ExecError::from)?
-            .map(|(_, bytes)| bytes);
+        let store = self.store.as_deref().ok_or_else(released)?;
+        let value = match partition {
+            Some(id) => self.table.stored_record_in_partition(store, id, &handle),
+            None => self.table.stored_record(store, &handle),
+        }
+        .map_err(ExecError::from)?
+        .map(|(_, bytes)| bytes);
         let Some(value) = value else {
             // Go: a unique index entry that is not a clustered PRIMARY named
             // a row the table does not hold.
@@ -486,17 +490,8 @@ impl PointGetExecutor {
             return Ok(());
         };
         self.table.note_keys_read(1).map_err(ExecError::from)?;
-        if let Some(projection) = &self.output.projection {
-            if projection.try_append_v2_row(&value, req).map_err(ExecError::from)? {
-                self.produced.set(self.produced.get() + 1);
-                return Ok(());
-            }
-        }
         let decode_context = self.decode_context.as_ref().ok_or_else(released)?;
-        let row = tidb_table::tables::PointRowDecoder::new(&self.table)
-            .decode(&self.table, &handle, &value, decode_context)
-            .map_err(ExecError::from)?;
-        append_point_row(&self.table, &self.output.columns, None, decode_context, req, &handle, &row, &value)?;
+        self.output.append_row(&mut None, &self.table, partition, decode_context, req, &handle, &value)?;
         self.produced.set(self.produced.get() + 1);
         Ok(())
     }
@@ -601,26 +596,52 @@ impl Executor for PointGetExecutor {
 impl tidb_executor_internal_exec::table_access::TableAccess for PointGetExecutor {}
 
 
-/// What a point-get executor reads its row through, derived from the plan
-/// and the table alone: the output columns and their compiled projection.
-/// A cached plan keeps it (Go keeps the plan's `PointGetExecutor`), so its
-/// executions share one.
-pub(crate) struct PointOutput {
-    pub(crate) columns: Box<[HandleOutputColumn]>,
-    pub(crate) projection: Option<tidb_table::tables::PreparedPointGetRowDecoder>,
+/// What a point or batch point executor reads its rows through, derived from
+/// the plan and the table alone: the output columns and Go's
+/// `BatchPointGetExec.rowDecoder`. A cached plan keeps it, so its executions
+/// share one.
+pub struct PointOutput {
+    columns: Box<[HandleOutputColumn]>,
+    decoder: Option<tidb_table::tables::ChunkDecoder>,
 }
 
 impl PointOutput {
-    /// Compiles the projection of `columns` over `table`.
-    pub(crate) fn compile(table: &TableCommon, columns: Vec<HandleOutputColumn>) -> Self {
-        let projection = columns
+    /// The output of `columns` over `table`.
+    #[must_use]
+    pub fn new(table: &TableCommon, columns: Vec<HandleOutputColumn>) -> Self {
+        let decoder = columns
             .iter()
             .map(|output| match output {
-                HandleOutputColumn::Stored(offset) => Some(*offset),
-                _ => None,
+                HandleOutputColumn::Stored(offset) => Some(Some(*offset)),
+                HandleOutputColumn::ExtraHandle => Some(None),
+                HandleOutputColumn::PhysicalTableId | HandleOutputColumn::RowChecksum => None,
             })
-            .collect::<Option<Vec<_>>>()
-            .and_then(|offsets| table.point_row_projection(&offsets));
-        Self { columns: columns.into(), projection }
+            .collect::<Option<Box<[_]>>>()
+            .and_then(|outputs| table.chunk_decoder(outputs));
+        Self { columns: columns.into(), decoder }
+    }
+
+    /// Go `DecodeRowValToChunk`: appends the row `handle` names, stored as
+    /// `value`. A row the chunk decoder cannot write (the old format, a
+    /// virtual or an extra column) is decoded to datums by `datums` first.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn append_row(
+        &self,
+        datums: &mut Option<tidb_table::tables::PointRowDecoder>,
+        table: &TableCommon,
+        physical_id: Option<i64>,
+        context: &tidb_table::tables::RowDecodeContext,
+        req: &mut Chunk,
+        handle: &TableHandle,
+        value: &[u8],
+    ) -> Result<(), ExecError> {
+        if let Some(decoder) = self.decoder.as_ref().filter(|_| tidb_rowcodec::is_new_format(value)) {
+            return decoder.decode_to_chunk(table, value, handle, context, req).map_err(ExecError::from);
+        }
+        let row = datums
+            .get_or_insert_with(|| tidb_table::tables::PointRowDecoder::new(table))
+            .decode(table, handle, value, context)
+            .map_err(ExecError::from)?;
+        append_point_row(table, &self.columns, physical_id, context, req, handle, &row, value)
     }
 }

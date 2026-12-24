@@ -464,7 +464,7 @@ fn aggregation_elimination_requires_the_complete_strong_unique_key() {
     let count = tidb_expression_aggregation::AggFuncDesc {
         base: tidb_expression_aggregation::BaseFuncDesc {
             name: AGG_FUNC_COUNT.into(),
-            args: vec![col_expr(3)],
+            args: vec![col_expr(3)].into(),
             ret_type: int_type(),
         },
         mode: tidb_expression_aggregation::AggFunctionMode::Complete,
@@ -494,7 +494,7 @@ fn aggregation_elimination_requires_the_complete_strong_unique_key() {
     let count = tidb_expression_aggregation::AggFuncDesc {
         base: tidb_expression_aggregation::BaseFuncDesc {
             name: AGG_FUNC_COUNT.into(),
-            args: vec![col_expr(3)],
+            args: vec![col_expr(3)].into(),
             ret_type: int_type(),
         },
         mode: tidb_expression_aggregation::AggFunctionMode::Complete,
@@ -1179,7 +1179,7 @@ fn predicate_push_down_keeps_an_aggregate_filter_above_a_non_group_by_column() {
     let desc = |name: &str, arg: i64| tidb_expression_aggregation::AggFuncDesc {
         base: tidb_expression_aggregation::BaseFuncDesc {
             name: name.into(),
-            args: vec![col_expr(arg)],
+            args: vec![col_expr(arg)].into(),
             ret_type: int_type(),
         },
         mode: tidb_expression_aggregation::AggFunctionMode::Complete,
@@ -1226,7 +1226,7 @@ fn grouped_count_over_source(allocator: &PlanIdAllocator) -> LogicalPlan {
     let desc = |name: &str, arg: i64| tidb_expression_aggregation::AggFuncDesc {
         base: tidb_expression_aggregation::BaseFuncDesc {
             name: name.into(),
-            args: vec![col_expr(arg)],
+            args: vec![col_expr(arg)].into(),
             ret_type: int_type(),
         },
         mode: tidb_expression_aggregation::AggFunctionMode::Complete,
@@ -1357,7 +1357,7 @@ fn partition_processor_puts_union_scan_inside_each_partition_branch() {
     // `PARTITION (p0, p2)`: the pruner keeps the named definitions.
     source_ref.partition_names = vec!["p0".to_owned(), "p2".to_owned()];
     // Go always enumerates the table path the per-partition hint rerun keeps.
-    source_ref.public_enumerated_paths = vec![tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None)];
+    source_ref.public_enumerated_paths = vec![tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()];
 
     let conditions = vec![eq_const(2, 7)];
     let handles = vec![column(1)];
@@ -1426,9 +1426,9 @@ fn partition_processor_normalizes_both_condition_lists_and_folds_false() {
     hash_partitioned_source(source_ref, &["p0", "p1"]);
     source_ref.partition_names = vec!["p1".to_owned()];
     // Go always enumerates the table path the per-partition hint rerun keeps.
-    source_ref.public_enumerated_paths = vec![tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None)];
-    source_ref.all_conds = vec![not_ne_const(2, 7)];
-    source_ref.pushed_down_conds = vec![not_ne_const(2, 7)];
+    source_ref.public_enumerated_paths = vec![tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()];
+    source_ref.all_conds = vec![not_ne_const(2, 7)].into();
+    source_ref.pushed_down_conds = vec![not_ne_const(2, 7)].into();
 
     let (plan, _) = PartitionProcessor
         .optimize(&ctx, source)
@@ -1453,8 +1453,8 @@ fn partition_processor_normalizes_both_condition_lists_and_folds_false() {
         unreachable!("the helper builds a DataSource");
     };
     source_ref.set_partition_definition_ids(vec![101, 102]);
-    source_ref.all_conds = vec![const_false()];
-    source_ref.pushed_down_conds = vec![const_false()];
+    source_ref.all_conds = vec![const_false()].into();
+    source_ref.pushed_down_conds = vec![const_false()].into();
     let (plan, _) = PartitionProcessor
         .optimize(&ctx, source)
         .expect("constant false fold");
@@ -1544,7 +1544,7 @@ fn column_pruning_projects_condition_only_columns_below_a_partition_union() {
     let child = || {
         let mut source = data_source(&allocator, &[1, 2, 3]);
         if let LogicalPlan::DataSource(data_source) = &mut source {
-            data_source.all_conds = vec![eq_const(2, 7)];
+            data_source.all_conds = vec![eq_const(2, 7)].into();
         } else {
             unreachable!("the helper builds a DataSource");
         }
@@ -1603,7 +1603,7 @@ fn column_pruning_repairs_an_aggregate_that_lost_every_function() {
     let count_desc = tidb_expression_aggregation::AggFuncDesc {
         base: tidb_expression_aggregation::BaseFuncDesc {
             name: AGG_FUNC_COUNT.into(),
-            args: vec![col_expr(2)],
+            args: vec![col_expr(2)].into(),
             ret_type: int_type(),
         },
         mode: tidb_expression_aggregation::AggFunctionMode::Complete,
@@ -1809,7 +1809,7 @@ fn topn_push_down_leaves_a_join_alone() {
 /// `col(left) = col(right)` as the ScalarFunction shape `EqualConditions` keeps.
 fn eq_scalar(left: i64, right: i64) -> ScalarFunction {
     match eq_cols(left, right) {
-        Expression::ScalarFunction(sf) => sf,
+        Expression::ScalarFunction(sf) => sf.into_inner(),
         _ => unreachable!("eq_cols builds a scalar function"),
     }
 }
@@ -1841,7 +1841,7 @@ fn topn_push_down_enters_a_left_join_whose_inner_side_is_unique() {
         LogicalPlan::Join(op) => op,
         _ => unreachable!(),
     };
-    join_ref.equal_conditions.push(eq_scalar(1, 2));
+    join_ref.equal_conditions.push(eq_scalar(1, 2).into());
     let mut topn = LogicalPlan::Limit(Box::new(LogicalLimit::new(
         base(&allocator, "Limit", Some(schema_of(&[1, 2]))),
         0,
@@ -1899,7 +1899,7 @@ fn topn_push_down_keeps_the_limit_above_a_left_join_with_a_wide_inner_side() {
         LogicalPlan::Join(op) => op,
         _ => unreachable!(),
     };
-    join_ref.equal_conditions.push(eq_scalar(1, 2));
+    join_ref.equal_conditions.push(eq_scalar(1, 2).into());
     let mut limit = LogicalPlan::Limit(Box::new(LogicalLimit::new(
         base(&allocator, "Limit", Some(schema_of(&[1, 2]))),
         3,
@@ -2095,10 +2095,10 @@ mod partition_index_hints {
             ..DataSource::default()
         }; fixture.set_table_name("t".to_owned()); fixture };
         source.public_enumerated_paths = vec![
-            AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None),
-            tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()),
-            tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()),
-            tidb_planner_util::path::AccessPath::index_path(source.table_indices()[2].clone()),
+            AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+            tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into(),
+            tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()).into(),
+            tidb_planner_util::path::AccessPath::index_path(source.table_indices()[2].clone()).into(),
         ];
 
         // `PARTITION(P1)` applies to the partition written `P1` only.
@@ -2109,8 +2109,8 @@ mod partition_index_hints {
         assert_eq!(
             source.all_possible_access_paths,
             vec![
-                tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()),
-                tidb_planner_util::path::AccessPath::index_path(source.table_indices()[2].clone())
+                tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into(),
+                tidb_planner_util::path::AccessPath::index_path(source.table_indices()[2].clone()).into()
             ]
         );
         assert_eq!(
@@ -2139,14 +2139,14 @@ mod partition_index_hints {
             ..DataSource::default()
         }; fixture.set_table_name("t".to_owned()); fixture };
         source.public_enumerated_paths = vec![
-            AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None),
-            tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()),
+            AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+            tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into(),
         ];
 
         tidb_planner_core_rule::rule_partition_processor::resolve_index_hints_for_partition(&crate::rule::rule_tests::test_context(&tidb_planner_core_base::PlanIdAllocator::new()), &mut source, "p0").expect("paths resolve");
         assert_eq!(
             source.all_possible_access_paths,
-            vec![tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone())]
+            vec![tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into()]
         );
         assert_eq!(
             source.all_possible_access_paths.iter().filter(|path| path.forced).filter_map(|path| path.index_info()).map(|index| index.read().id).collect::<Vec<_>>(),

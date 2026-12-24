@@ -49,6 +49,10 @@ pub struct Point {
     pub start: bool,
 }
 
+/// Go `[]*point`. One interval, which is what most conditions build, stays
+/// in place.
+pub type Points = smallvec::SmallVec<[Point; 2]>;
+
 impl Point {
     /// Go `point.String`.
     #[must_use]
@@ -121,8 +125,8 @@ fn range_point_equal_value_cmp(a: &Point, b: &Point) -> std::cmp::Ordering {
 
 /// Go `getFullRange`: `[null, +inf]` as points.
 #[must_use]
-pub fn get_full_range() -> Vec<Point> {
-    vec![
+pub fn get_full_range() -> Points {
+    smallvec::smallvec![
         Point {
             start: true,
             ..Point::default()
@@ -136,8 +140,8 @@ pub fn get_full_range() -> Vec<Point> {
 
 /// Go `getNotNullFullRange`: `[-inf, +inf]` as points.
 #[must_use]
-pub fn get_not_null_full_range() -> Vec<Point> {
-    vec![
+pub fn get_not_null_full_range() -> Points {
+    smallvec::smallvec![
         Point {
             value: Datum::MinNotNull,
             start: true,
@@ -330,10 +334,10 @@ fn merge_points(
     b: &[Point],
     union: bool,
     collator: Collation,
-) -> Result<Vec<Point>, tidb_datatype::DatumValueError> {
+) -> Result<Points, tidb_datatype::DatumValueError> {
     let required_in_range_count = if union { 1 } else { 2 };
     let mut in_range_count = 0usize;
-    let mut result = Vec::with_capacity(if union { a.len() + b.len() } else { a.len().min(b.len()) });
+    let mut result = Points::with_capacity(if union { a.len() + b.len() } else { a.len().min(b.len()) });
     let (mut i, mut j) = (0usize, 0usize);
     let mut step = |val: &Point| {
         if val.start {
@@ -373,7 +377,7 @@ pub fn intersection(
     a: &[Point],
     b: &[Point],
     collator: Collation,
-) -> Result<Vec<Point>, tidb_datatype::DatumValueError> {
+) -> Result<Points, tidb_datatype::DatumValueError> {
     merge_points(a, b, false, collator)
 }
 
@@ -382,7 +386,7 @@ pub fn union(
     a: &[Point],
     b: &[Point],
     collator: Collation,
-) -> Result<Vec<Point>, tidb_datatype::DatumValueError> {
+) -> Result<Points, tidb_datatype::DatumValueError> {
     merge_points(a, b, true, collator)
 }
 
@@ -607,7 +611,7 @@ impl<'a> Builder<'a> {
         new_tp: &FieldType,
         prefix_len: i64,
         convert_to_sort_key: bool,
-    ) -> Vec<Point> {
+    ) -> Points {
         match expr {
             Expression::Column(_) => Self::build_from_column(),
             Expression::ScalarFunction(scalar) => {
@@ -620,31 +624,31 @@ impl<'a> Builder<'a> {
 
     /// Go `buildFromConstant`: NULL is an empty range, falsy is empty,
     /// truthy is full.
-    fn build_from_constant(&mut self, constant: &Expression) -> Vec<Point> {
+    fn build_from_constant(&mut self, constant: &Expression) -> Points {
         let dt = match self.eval_expression.eval(constant) {
             Ok(value) => value,
             Err(error) => {
                 self.err = Some(PointBuilderError::Eval(error));
-                return Vec::new();
+                return Points::new();
             }
         };
         if matches!(dt, Datum::Null) {
-            return Vec::new();
+            return Points::new();
         }
         match dt.to_bool() {
             Err(error) => {
                 self.err = Some(error.into());
-                Vec::new()
+                Points::new()
             }
-            Ok(converted) if converted.value == 0 => Vec::new(),
+            Ok(converted) if converted.value == 0 => Points::new(),
             Ok(_) => get_full_range(),
         }
     }
 
     /// Go `buildFromColumn`: "column" is "column is true" —
     /// `[-inf, 0) (0, +inf]`.
-    fn build_from_column() -> Vec<Point> {
-        vec![
+    fn build_from_column() -> Points {
+        smallvec::smallvec![
             Point {
                 value: Datum::MinNotNull,
                 start: true,
@@ -761,7 +765,7 @@ impl<'a> Builder<'a> {
         new_tp: &FieldType,
         prefix_len: i64,
         convert_to_sort_key: bool,
-    ) -> Vec<Point> {
+    ) -> Points {
         let (column, constant, mut op): (_, _, &str) =
             if let Expression::Column(col) = &scalar.args[0] {
                 let constant = &scalar.args[1];
@@ -778,18 +782,18 @@ impl<'a> Builder<'a> {
                 };
                 (col, constant, op)
             } else {
-                return Vec::new();
+                return Points::new();
             };
         let Some(ft) = column.ret_type.as_deref() else {
-            return Vec::new();
+            return Points::new();
         };
         // Go evaluates either non-column operand using the current statement
         // context and an empty row, including scalar functions of parameters.
         let Ok(mut value) = self.eval_expression.eval(constant) else {
-            return Vec::new();
+            return Points::new();
         };
         if op != OP_NULL_EQ && matches!(value, Datum::Null) {
-            return Vec::new();
+            return Points::new();
         }
         if Self::refine_value_and_op(ft, &mut value, &mut op, self.eval_expression).is_err() {
             if op == OP_NE {
@@ -797,16 +801,16 @@ impl<'a> Builder<'a> {
                 return get_not_null_full_range();
             }
             // col = an impossible value.
-            return Vec::new();
+            return Points::new();
         }
 
         let (value, op, valid) = handle_unsigned_col(ft, value, op);
         if !valid {
-            return Vec::new();
+            return Points::new();
         }
         let (value, op, valid) = handle_bound_col(ft, value, op);
         if !valid {
-            return Vec::new();
+            return Points::new();
         }
 
         if ft.code() == FieldTypeCode::Enum && ft.eval_type() == EvalType::String {
@@ -814,14 +818,14 @@ impl<'a> Builder<'a> {
         }
 
         let mut res = match op {
-            OP_NULL_EQ if matches!(value, Datum::Null) => vec![
+            OP_NULL_EQ if matches!(value, Datum::Null) => smallvec::smallvec![
                 Point {
                     start: true,
                     ..Point::default()
                 },
                 Point::default(),
             ],
-            OP_NULL_EQ | OP_EQ => vec![
+            OP_NULL_EQ | OP_EQ => smallvec::smallvec![
                 Point {
                     value: value.clone(),
                     start: true,
@@ -832,7 +836,7 @@ impl<'a> Builder<'a> {
                     ..Point::default()
                 },
             ],
-            OP_NE => vec![
+            OP_NE => smallvec::smallvec![
                 Point {
                     value: Datum::MinNotNull,
                     start: true,
@@ -853,7 +857,7 @@ impl<'a> Builder<'a> {
                     ..Point::default()
                 },
             ],
-            OP_LT => vec![
+            OP_LT => smallvec::smallvec![
                 Point {
                     value: Datum::MinNotNull,
                     start: true,
@@ -865,7 +869,7 @@ impl<'a> Builder<'a> {
                     ..Point::default()
                 },
             ],
-            OP_LE => vec![
+            OP_LE => smallvec::smallvec![
                 Point {
                     value: Datum::MinNotNull,
                     start: true,
@@ -876,7 +880,7 @@ impl<'a> Builder<'a> {
                     ..Point::default()
                 },
             ],
-            OP_GT => vec![
+            OP_GT => smallvec::smallvec![
                 Point {
                     value,
                     start: true,
@@ -887,7 +891,7 @@ impl<'a> Builder<'a> {
                     ..Point::default()
                 },
             ],
-            OP_GE => vec![
+            OP_GE => smallvec::smallvec![
                 Point {
                     value,
                     start: true,
@@ -898,7 +902,7 @@ impl<'a> Builder<'a> {
                     ..Point::default()
                 },
             ],
-            _ => return Vec::new(),
+            _ => return Points::new(),
         };
         cut_prefix_for_points(&mut res, prefix_len, ft);
         if convert_to_sort_key {
@@ -913,11 +917,11 @@ impl<'a> Builder<'a> {
     }
 
     /// Go `buildFromIsTrue`.
-    fn build_from_is_true(is_not: bool, keep_null: bool) -> Vec<Point> {
+    fn build_from_is_true(is_not: bool, keep_null: bool) -> Points {
         if is_not {
             if keep_null {
                 // Range is {[0, 0]}.
-                return vec![
+                return smallvec::smallvec![
                     Point {
                         value: Datum::Int(0),
                         start: true,
@@ -930,7 +934,7 @@ impl<'a> Builder<'a> {
                 ];
             }
             // NOT TRUE is {[null, null], [0, 0]}.
-            return vec![
+            return smallvec::smallvec![
                 Point {
                     start: true,
                     ..Point::default()
@@ -952,10 +956,10 @@ impl<'a> Builder<'a> {
     }
 
     /// Go `buildFromIsFalse`.
-    fn build_from_is_false(is_not: bool) -> Vec<Point> {
+    fn build_from_is_false(is_not: bool) -> Points {
         if is_not {
             // NOT FALSE is {[null, 0), (0, +inf]}.
-            return vec![
+            return smallvec::smallvec![
                 Point {
                     start: true,
                     ..Point::default()
@@ -977,7 +981,7 @@ impl<'a> Builder<'a> {
             ];
         }
         // FALSE is {[0, 0]}.
-        vec![
+        smallvec::smallvec![
             Point {
                 value: Datum::Int(0),
                 start: true,
@@ -997,12 +1001,12 @@ impl<'a> Builder<'a> {
         new_tp: &FieldType,
         prefix_len: i64,
         convert_to_sort_key: bool,
-    ) -> (Vec<Point>, bool) {
+    ) -> (Points, bool) {
         let mut has_null = false;
         let Some(ft) = scalar.args[0].static_type().cloned() else {
             return (get_full_range(), has_null);
         };
-        let mut range_points: Vec<Point> = Vec::with_capacity((scalar.args.len() - 1) * 2);
+        let mut range_points = Points::with_capacity((scalar.args.len() - 1) * 2);
         for e in &scalar.args[1..] {
             let Expression::Constant(_) = e else {
                 self.err = Some(PointBuilderError::Unsupported(format!(
@@ -1138,7 +1142,7 @@ impl<'a> Builder<'a> {
         new_tp: &FieldType,
         prefix_len: i64,
         convert_to_sort_key: bool,
-    ) -> Vec<Point> {
+    ) -> Points {
         let (_, collation) = scalar.collation.charset_and_collation();
         let Some(tp_of_pattern) = scalar.args[0].static_type().cloned() else {
             return get_full_range();
@@ -1170,7 +1174,7 @@ impl<'a> Builder<'a> {
                     tp_of_pattern.collation(),
                 ))
             };
-            let mut res = vec![
+            let mut res = smallvec::smallvec![
                 Point {
                     value: empty(),
                     start: true,
@@ -1246,7 +1250,7 @@ impl<'a> Builder<'a> {
                 low_value,
                 tp_of_pattern.collation(),
             ));
-            let mut res = vec![
+            let mut res = smallvec::smallvec![
                 Point {
                     value: val.clone(),
                     start: true,
@@ -1330,7 +1334,7 @@ impl<'a> Builder<'a> {
                 end_point.value = Datum::MaxValue;
             }
         }
-        vec![start_point, end_point]
+        smallvec::smallvec![start_point, end_point]
     }
 
     /// Go `buildFromNot`.
@@ -1340,7 +1344,7 @@ impl<'a> Builder<'a> {
         new_tp: &FieldType,
         prefix_len: i64,
         convert_to_sort_key: bool,
-    ) -> Vec<Point> {
+    ) -> Points {
         match scalar.func_name.lowercase() {
             "istrue" => Self::build_from_is_true(true, false),
             "istrue_with_null" => Self::build_from_is_true(true, true),
@@ -1352,7 +1356,7 @@ impl<'a> Builder<'a> {
                 let (mut range_points, has_null) =
                     self.build_from_in(scalar, new_tp, super::checker::UNSPECIFIED_LENGTH, false);
                 if has_null {
-                    return Vec::new();
+                    return Points::new();
                 }
                 let Some(ft) = scalar.args[0].static_type().cloned() else {
                     return get_full_range();
@@ -1388,7 +1392,7 @@ impl<'a> Builder<'a> {
                         range_points.drain(..non_negative_pos.min(range_points.len()));
                     }
                 }
-                let mut ret: Vec<Point> = Vec::with_capacity(2 + range_points.len());
+                let mut ret = Points::with_capacity(2 + range_points.len());
                 let mut previous_value = Datum::Null;
                 let mut i = 0;
                 while i < range_points.len() {
@@ -1446,7 +1450,7 @@ impl<'a> Builder<'a> {
         new_tp: &FieldType,
         prefix_len: i64,
         convert_to_sort_key: bool,
-    ) -> Vec<Point> {
+    ) -> Points {
         match scalar.func_name.lowercase() {
             "ge" | "gt" | "lt" | "le" | "eq" | "ne" | "nulleq" => {
                 self.build_from_bin_op(scalar, new_tp, prefix_len, convert_to_sort_key)
@@ -1463,7 +1467,7 @@ impl<'a> Builder<'a> {
                     Ok(points) => points,
                     Err(error) => {
                         self.err = Some(error.into());
-                        Vec::new()
+                        Points::new()
                     }
                 }
             }
@@ -1479,7 +1483,7 @@ impl<'a> Builder<'a> {
                     Ok(points) => points,
                     Err(error) => {
                         self.err = Some(error.into());
-                        Vec::new()
+                        Points::new()
                     }
                 }
             }
@@ -1493,7 +1497,7 @@ impl<'a> Builder<'a> {
             "like" => {
                 self.new_build_from_pattern_like(scalar, new_tp, prefix_len, convert_to_sort_key)
             }
-            "isnull" => vec![
+            "isnull" => smallvec::smallvec![
                 Point {
                     start: true,
                     ..Point::default()
@@ -1504,10 +1508,10 @@ impl<'a> Builder<'a> {
                 if let Expression::ScalarFunction(inner) = &scalar.args[0] {
                     self.build_from_not(inner, new_tp, prefix_len, convert_to_sort_key)
                 } else {
-                    Vec::new()
+                    Points::new()
                 }
             }
-            _ => Vec::new(),
+            _ => Points::new(),
         }
     }
 }
@@ -1515,9 +1519,9 @@ impl<'a> Builder<'a> {
 /// Go `handleEnumFromBinOp`: walk EVERY member (plus the empty zero enum)
 /// and keep the members satisfying the comparison — enum ranges are point
 /// sets.
-fn handle_enum_from_bin_op(ft: &FieldType, val: &Datum, op: &str) -> Vec<Point> {
+fn handle_enum_from_bin_op(ft: &FieldType, val: &Datum, op: &str) -> Points {
     ft.with_elems_visible(|elems| {
-        let mut res: Vec<Point> = Vec::with_capacity((elems.len() + 1) * 2);
+        let mut res = Points::with_capacity((elems.len() + 1) * 2);
         if op == OP_NULL_EQ && matches!(val, Datum::Null) {
             res.push(Point {
                 start: true,
@@ -2026,14 +2030,14 @@ mod tests {
         ).unwrap()
     }
 
-    fn build_points(expr: &Expression) -> Vec<Point> {
+    fn build_points(expr: &Expression) -> Points {
         let mut builder = Builder::default();
         let points = build_on_long(expr, &mut builder);
         assert!(builder.err.is_none(), "{:?}", builder.err);
         points
     }
 
-    fn build_on_long(expr: &Expression, builder: &mut Builder) -> Vec<Point> {
+    fn build_on_long(expr: &Expression, builder: &mut Builder) -> Points {
         builder.build(
             expr,
             &FieldType::new(FieldTypeCode::LongLong),
@@ -2328,7 +2332,7 @@ mod tests {
             .set_charset_and_collation("utf8mb4", "utf8mb4_bin");
         let mut builder = Builder::default();
         let points = builder.build(
-            &Expression::ScalarFunction(like),
+            &Expression::ScalarFunction(like.into()),
             &str_ft,
             super::super::checker::UNSPECIFIED_LENGTH,
             true,
@@ -2407,7 +2411,7 @@ mod tests {
         function
             .collation
             .set_charset_and_collation("utf8mb4", "utf8mb4_bin");
-        Expression::ScalarFunction(function)
+        Expression::ScalarFunction(function.into())
     }
 
     /// Constants and bare columns: truthy/falsy/NULL constants, and the

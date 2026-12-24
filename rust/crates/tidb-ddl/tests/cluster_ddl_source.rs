@@ -3637,12 +3637,24 @@ fn cluster_create_default_admission_uses_the_captured_date_modes() {
 
 #[test]
 fn cluster_create_preserves_coded_default_errors() {
+    for name in ["UUID_V4", "UUID_V7", "AbS", "abs"] {
+        let args = if name.eq_ignore_ascii_case("abs") { "1" } else { "" };
+        let sql = format!("CREATE TABLE u6.t (a INT DEFAULT ({name}({args})))");
+        let error = refusal_of(&statement(&sql));
+        assert_eq!((error.code, error.state), (3770, "HY000"), "{sql}");
+        assert_eq!(
+            error.message,
+            format!("Default value expression of column 'a' contains a disallowed function: `{name}`."),
+            "{sql}"
+        );
+    }
+
     for (sql, code, state, message) in [
         (
             "CREATE TABLE u6.t (a INT DEFAULT (ABS(1)))",
             3770,
             "HY000",
-            "Default value expression of column 'a' contains a disallowed function: `abs`.",
+            "Default value expression of column 'a' contains a disallowed function: `ABS`.",
         ),
         (
             "CREATE TABLE u6.t (ts TIMESTAMP(3) DEFAULT CURRENT_TIMESTAMP)",
@@ -5159,6 +5171,84 @@ fn modify_column_moves_the_column_and_refuses_a_self_anchor() {
         "{error:?}"
     );
     assert!(error.to_string().contains("Unknown column 'b'"), "{error}");
+}
+
+#[test]
+fn invisible_implicit_primary_key_cancels_in_one_worker_step() {
+    use tidb_model::{AlterIndexVisibilityArgs, GoField, HistoryInfo};
+
+    let mut store = bootstrapped();
+    let create = plan(&mut store, "CREATE TABLE u6.t (a INT NOT NULL, UNIQUE (a))", 100);
+    apply(&mut store, &create);
+    let mut job = Job::default();
+    job.id = 900;
+    job.schema_id = 112;
+    job.schema_name = "u6".into();
+    job.table_id = create.created_id.unwrap();
+    job.table_name = "t".into();
+    job.version = JobVersion::V2;
+    job.type_ = ActionType::ACTION_ALTER_INDEX_VISIBILITY;
+    job.binlog_info = Some(GoShared::new(HistoryInfo::default()));
+    job.fill_args(Some(GoShared::new(AlterIndexVisibilityArgs {
+        index_name: GoField::new(tidb_ast::CiString::new("a")),
+        invisible: GoField::new(true),
+    })));
+    let table_id = job.table_id.to_string();
+    insert_job_row(&mut store, &mut job, false, "112", &table_id, false);
+
+    let step = plan_worker_step(&mut store, job.id, 200).unwrap();
+    assert!(step.terminal, "invalid metadata must cancel without retry");
+    assert_eq!(step.write.schema_version, 0);
+    apply(&mut store, &step.write);
+    assert!(stored_job(&mut store, job.id).is_none());
+    let history = stored_history(&mut store).into_iter().find(|row| row.id == job.id).unwrap();
+    assert_eq!(history.state, JobState::CANCELLED);
+    let error = history.error.as_ref().unwrap().read();
+    assert_eq!(error.code().value(), 3522);
+    assert_eq!(error.message(), "A primary key index cannot be invisible");
+}
+
+/// Go `updateVersionAndTableInfoWithCheck` cancels the job of every action,
+/// not only the one-step ones: a DROP COLUMN on a table whose stored metadata
+/// fails the check ends in its first step.
+#[test]
+fn drop_column_on_invalid_table_metadata_cancels_in_one_worker_step() {
+    use tidb_model::{HistoryInfo, TableColumnArgs};
+
+    let mut store = bootstrapped();
+    let create = plan(&mut store, "CREATE TABLE u6.t (a INT NOT NULL, b INT, UNIQUE (a))", 100);
+    let table_id = create.created_id.unwrap();
+    apply(&mut store, &create);
+    // An invisible implicit primary key, which no statement can store.
+    let table_key = key::table_kv_key(112, table_id);
+    let stored = String::from_utf8(stored_value(&create, &table_key).to_vec()).unwrap();
+    let invalid = stored.replace(r#""is_invisible":false"#, r#""is_invisible":true"#);
+    assert_ne!(stored, invalid);
+    store.pairs.insert(table_key.to_vec(), invalid.into_bytes());
+
+    let mut job = Job::default();
+    job.id = 900;
+    job.schema_id = 112;
+    job.schema_name = "u6".into();
+    job.table_id = table_id;
+    job.table_name = "t".into();
+    job.version = JobVersion::V2;
+    job.type_ = ActionType::ACTION_DROP_COLUMN;
+    job.binlog_info = Some(GoShared::new(HistoryInfo::default()));
+    let mut column = tidb_model::ColumnInfo::default();
+    column.name = tidb_ast::CiString::new("b").into();
+    job.fill_args(Some(GoShared::new(TableColumnArgs {
+        col: Some(GoShared::new(column)),
+        ..TableColumnArgs::default()
+    })));
+    insert_job_row(&mut store, &mut job, false, "112", &table_id.to_string(), false);
+
+    let step = plan_worker_step(&mut store, job.id, 200).unwrap();
+    assert!(step.terminal, "invalid metadata must cancel without retry");
+    apply(&mut store, &step.write);
+    let history = stored_history(&mut store).into_iter().find(|row| row.id == job.id).unwrap();
+    assert_eq!(history.state, JobState::CANCELLED);
+    assert_eq!(history.error.as_ref().unwrap().read().code().value(), 3522);
 }
 
 /// Go `onAlterIndexVisibility` (`ddl/index.go:720`): `ALTER TABLE ...

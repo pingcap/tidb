@@ -68,8 +68,8 @@
 //! 4. The index is an index into the SCHEMA of the operator the producing pass
 //!    built — identical to Go, whose map values are `len(schema.Columns)` at
 //!    insertion.
-//! 5. Substitution happens on a clone the builder OWNS
-//!    ([`PlanBuilder::clause_scratch`](super::PlanBuilder::clause_scratch)).
+//! 5. Substitution happens on a copy the builder OWNS, made by the first
+//!    write ([`PlanBuilder::clause_scratch`](super::PlanBuilder::clause_scratch)).
 //!    The caller's AST is never mutated, which is what lets the builder run
 //!    twice over the same statement (Go relies on `resetForReuse`).
 //! 6. Decoding is total: [`PlanMarker::decode`] returns `None` for anything

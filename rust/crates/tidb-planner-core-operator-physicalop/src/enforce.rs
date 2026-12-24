@@ -45,14 +45,14 @@ impl MppTask {
         required: &PhysicalProperty,
         allocator: &PlanIdAllocator,
         session: Option<&dyn MppWarningSink>,
-    ) -> Result<MppTask, PlanError> {
+    ) -> Result<Box<MppTask>, PlanError> {
         if !tidb_planner_property::need_enforce_exchanger(
             self.partition_type(),
             self.hash_cols(),
             required,
             None,
         ) {
-            return Ok(self.copy());
+            return Ok(Box::new(self.copy()));
         }
         self.enforce_exchanger_impl(required, allocator, session)
     }
@@ -66,7 +66,7 @@ impl MppTask {
         required: &PhysicalProperty,
         allocator: &PlanIdAllocator,
         session: Option<&dyn MppWarningSink>,
-    ) -> Result<MppTask, PlanError> {
+    ) -> Result<Box<MppTask>, PlanError> {
         // A hash exchange over a string key is refused while new collations
         // are on, unless `tidb_hash_exchange_with_new_collation` allows it.
         if let Some(session) = session {
@@ -84,7 +84,7 @@ impl MppTask {
                 session.raise_mpp_warning(
                     "MPP mode may be blocked because when `new_collation_enabled` is true, HashJoin or HashAgg with string key is not supported now.",
                 );
-                return Ok(MppTask::default());
+                return Ok(Box::new(MppTask::default()));
             }
         }
         let child = self
@@ -137,7 +137,7 @@ impl MppTask {
         enforced.root_task_conds = self.root_task_conds.clone();
         enforced.stats_context = self.stats_context.clone();
         enforced.warnings.copy_of(&self.warnings);
-        Ok(enforced)
+        Ok(Box::new(enforced))
     }
 }
 
@@ -295,7 +295,7 @@ impl MppWarningSink for tidb_sessionctx::StmtContext {
         self.append_warning_parts(1105, message);
     }
 
-    fn append_planner_note(&self, message: &str) {
+    fn append_planner_note(&self, message: String) {
         tidb_sessionctx::StmtContext::append_planner_note(self, message);
     }
 
@@ -407,7 +407,7 @@ mod tests {
             }
             fn set_hint_warning(&self, _message: &str) {}
             fn append_warning(&self, _message: &str) {}
-            fn append_planner_note(&self, _message: &str) {}
+            fn append_planner_note(&self, _message: String) {}
             fn new_collation_enabled(&self) -> bool {
                 true
             }
@@ -493,7 +493,7 @@ pub trait MppWarningSink: PushDownWarningSink {
 
     /// A planner note: Go `AppendNote` under `EXPLAIN FORMAT='verbose'`
     /// (`InVerboseExplain`), `AppendExtraNote` otherwise.
-    fn append_planner_note(&self, message: &str);
+    fn append_planner_note(&self, message: String);
 
     /// Go `collate.NewCollationEnabled()`.
     fn new_collation_enabled(&self) -> bool;

@@ -103,7 +103,7 @@ pub enum PossibleAccessPath {
     /// The `AllPossibleAccessPaths` entry at this position.
     Shared(usize),
     /// An index-merge path `generateIndexMergePath` added.
-    IndexMerge(tidb_planner_util::path::AccessPath),
+    IndexMerge(tidb_planner_util::path::SharedAccessPath),
 }
 
 /// Go `logicalop.FTSPushDown`: the full-text search a scan of this table
@@ -196,9 +196,9 @@ pub struct DataSource {
     /// (`PartitionedTable.PartitionExpr`) the partition processor prunes by.
     pub table: Option<std::sync::Arc<tidb_table::tables::TableCommon>>,
     /// Go `TableAsName`: the `AS` alias, when the query gave one.
-    pub table_as_name: Option<String>,
+    pub table_as_name: Option<tidb_ast::Name>,
     /// Go `DBName`.
-    pub db_name: String,
+    pub db_name: tidb_ast::Name,
     /// Go `PhysicalTableID`: the partition's id, or the table's.
     pub physical_table_id: i64,
     /// Go `SampleInfo`.
@@ -220,18 +220,18 @@ pub struct DataSource {
     /// Go `FtsPushDown`.
     pub fts_push_down: Option<FtsPushDown>,
     /// Go `PushedDownConds`: the conditions the storage layer will evaluate.
-    pub pushed_down_conds: Vec<Expression>,
+    pub pushed_down_conds: tidb_expr::expression::SharedConditions,
     /// Go `AllConds`: every condition on this table, pushed down or not.
-    pub all_conds: Vec<Expression>,
+    pub all_conds: tidb_expr::expression::SharedConditions,
     /// Go `AllPossibleAccessPaths`: `getPossibleAccessPaths`' answer, grown
     /// in place by plan building and statistics derivation. Go's
     /// `PossibleAccessPaths` equals it until derivation prunes it by the
     /// heuristics and adds the index-merge paths
     /// ([`Self::possible_access_paths`]).
-    pub all_possible_access_paths: Vec<tidb_planner_util::path::AccessPath>,
+    pub all_possible_access_paths: Vec<tidb_planner_util::path::SharedAccessPath>,
     /// The unfiltered public paths from which static partition children rerun
     /// Go `getPossibleAccessPaths` after partition-scoped hint selection.
-    pub public_enumerated_paths: Vec<tidb_planner_util::path::AccessPath>,
+    pub public_enumerated_paths: Vec<tidb_planner_util::path::SharedAccessPath>,
     /// Go `AstIndexHints`: table-syntax hints, which apply to every child.
     pub ast_index_hints: Vec<tidb_ast::IndexHint>,
     /// Go `IndexHints`: comment-style hints matched to this DataSource.
@@ -271,7 +271,7 @@ pub struct DataSource {
     /// Go `PartialIndexParentSchema` (15c040c615d): set after logical
     /// pruning for the direct consumers that resolve their inputs by column
     /// ID (Projection, Aggregation, Join, TopN, Limit).
-    pub partial_index_parent_schema: Option<Schema>,
+    pub partial_index_parent_schema: Option<std::sync::Arc<Schema>>,
     /// Go `AccessPathMinSelectivity`.
     pub access_path_min_selectivity: f64,
     /// Go `AskedColumnGroup`.
@@ -288,7 +288,7 @@ pub struct DataSource {
     pub table_stats: Option<StatsInfo>,
     /// Go `TblColHists` (`StatisticTable.ID2UniqueID(TblCols)`): every
     /// table column's statistics, which the scans price their rows by.
-    pub tbl_col_hists: Option<std::sync::Arc<tidb_stats::HistColl>>,
+    pub tbl_col_hists: Option<std::sync::Arc<tidb_stats::table::TableColHists>>,
     /// Go `PossibleAccessPaths` after statistics derivation: the paths
     /// `derivePathStatsAndTryHeuristics` kept plus the index-merge paths
     /// `generateIndexMergePath` adds, which
@@ -386,13 +386,7 @@ impl DataSource {
         index: &tidb_model::GoShared<tidb_model::IndexInfo>,
     ) -> Vec<Option<(Column, i64)>> {
         let schema_columns = self.base.base.schema().map_or(&[][..], |schema| &schema.columns[..]);
-        let (full_cols, full_lens) =
-            tidb_planner_util::column::index_info_2_full_cols(&self.columns, schema_columns, &index.read());
-        full_cols
-            .into_iter()
-            .zip(full_lens)
-            .map(|(column, length)| column.map(|column| (column, length)))
-            .collect()
+        tidb_planner_util::column::index_info_2_full_cols(&self.columns, schema_columns, &index.read())
     }
 
     /// The first path over index `id` -- a secondary index's own path, or a
@@ -403,6 +397,7 @@ impl DataSource {
         self.all_possible_access_paths
             .iter()
             .find(|path| path.index.as_ref().is_some_and(|index| index.read().id == id))
+            .map(|path| &**path)
     }
 
     /// Go `TableInfo.GetPartitionInfo().Definitions[i].ID`.
@@ -467,10 +462,10 @@ impl DataSource {
 
     /// The source table's Go `TableInfo.Name.O`.
     #[must_use]
-    pub fn table_name(&self) -> String {
+    pub fn table_name(&self) -> tidb_ast::Name {
         self.table_info
             .as_ref()
-            .map_or_else(String::new, |info| info.read().name.original().to_owned())
+            .map_or_else(tidb_ast::Name::default, |info| info.read().name.original().into())
     }
 
     /// Sets `TableInfo.ID` on a copy.
@@ -606,30 +601,19 @@ impl DataSource {
     /// an ordinary one is the very `AllPossibleAccessPaths` entry, as Go's
     /// two lists share pointers. None until derived.
     #[must_use]
-    pub fn possible_paths(&self) -> Option<Vec<&tidb_planner_util::path::AccessPath>> {
+    pub fn possible_paths(&self) -> Option<impl ExactSizeIterator<Item = &tidb_planner_util::path::AccessPath> + Clone> {
         let paths = self.possible_access_paths.as_ref()?;
-        Some(
-            paths
-                .iter()
-                .map(|path| match path {
-                    PossibleAccessPath::Shared(position) => &self.all_possible_access_paths[*position],
-                    PossibleAccessPath::IndexMerge(path) => path,
-                })
-                .collect(),
-        )
+        Some(paths.iter().map(|path| match path {
+            PossibleAccessPath::Shared(position) => &*self.all_possible_access_paths[*position],
+            PossibleAccessPath::IndexMerge(path) => &**path,
+        }))
     }
 
     /// [`Self::possible_paths_or_all`] without collecting it.
     pub fn possible_paths_or_all_iter(&self) -> impl Iterator<Item = &tidb_planner_util::path::AccessPath> {
-        let derived = self.possible_access_paths.as_deref();
-        derived
-            .into_iter()
-            .flatten()
-            .map(|path| match path {
-                PossibleAccessPath::Shared(position) => &self.all_possible_access_paths[*position],
-                PossibleAccessPath::IndexMerge(path) => path,
-            })
-            .chain(derived.is_none().then(|| self.all_possible_access_paths.iter()).into_iter().flatten())
+        let derived = self.possible_paths();
+        let all = derived.is_none().then(|| self.all_possible_access_paths.iter().map(|path| &**path));
+        derived.into_iter().flatten().chain(all.into_iter().flatten())
     }
 
     /// Go `PossibleAccessPaths` at any stage: the derived list once
@@ -638,8 +622,7 @@ impl DataSource {
     /// it.
     #[must_use]
     pub fn possible_paths_or_all(&self) -> Vec<&tidb_planner_util::path::AccessPath> {
-        self.possible_paths()
-            .unwrap_or_else(|| self.all_possible_access_paths.iter().collect())
+        self.possible_paths_or_all_iter().collect()
     }
 
     /// Go `ds.TableInfo.Indices`.
@@ -726,7 +709,7 @@ impl DataSource {
     /// The TiKV table path (Go `IsTiKVTablePath`).
     #[must_use]
     pub fn tikv_table_path(&self) -> Option<&tidb_planner_util::path::AccessPath> {
-        self.all_possible_access_paths.iter().find(|path| path.is_tikv_table_path())
+        self.all_possible_access_paths.iter().map(|path| &**path).find(|path| path.is_tikv_table_path())
     }
 
     /// [`Self::path_by_index_id`], for updating the path in place.
@@ -737,6 +720,21 @@ impl DataSource {
         self.all_possible_access_paths
             .iter_mut()
             .find(|path| path.index.as_ref().is_some_and(|index| index.read().id == id))
+            .map(|path| &mut **path)
+    }
+
+    /// Fills the path at `position` in place from the source's other fields,
+    /// as Go's derivation writes through its `*AccessPath`. `fill` sees the
+    /// source without its paths.
+    pub fn derive_access_path<E>(
+        &mut self,
+        position: usize,
+        fill: impl FnOnce(&Self, &mut tidb_planner_util::path::AccessPath) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut paths = std::mem::take(&mut self.all_possible_access_paths);
+        let filled = fill(self, &mut paths[position]);
+        self.all_possible_access_paths = paths;
+        filled
     }
 
     /// Go plan building initializes full declared keys before pruning and
@@ -920,9 +918,9 @@ impl DataSource {
     pub fn handle_cols_to_append(
         &self,
         index: &tidb_model::GoShared<tidb_model::IndexInfo>,
-        declared: &[(Column, i64)],
+        declared: &[Option<(Column, i64)>],
     ) -> Vec<(Column, i64)> {
-        if index.read().unique || index.read().primary || declared.len() != index.read().columns.len() {
+        if index.read().unique || index.read().primary || declared.iter().any(Option::is_none) {
             return Vec::new();
         }
         if self.is_common_handle() {
@@ -949,7 +947,7 @@ impl DataSource {
             // twice in the physical key; appending only the missing ones
             // would misalign the ranges, so nothing is appended.
             if self.common_handle_cols.iter().any(|handle| {
-                declared.iter().any(|(column, _)| column.unique_id == handle.unique_id)
+                declared.iter().flatten().any(|(column, _)| column.unique_id == handle.unique_id)
             }) {
                 return Vec::new();
             }
@@ -969,7 +967,7 @@ impl DataSource {
             return Vec::new();
         };
         if handle.ret_type.as_deref().is_some_and(|ty| ty.is_unsigned())
-            || declared.iter().any(|(column, _)| {
+            || declared.iter().flatten().any(|(column, _)| {
                 column.id == EXTRA_HANDLE_ID || column.unique_id == handle.unique_id
             })
         {
@@ -985,12 +983,9 @@ impl DataSource {
         &self,
         index: &tidb_model::GoShared<tidb_model::IndexInfo>,
     ) -> Vec<(Column, i64)> {
-        let mut columns = self
-            .index_info_2_full_cols(index)
-            .into_iter()
-            .map_while(std::convert::identity)
-            .collect::<Vec<_>>();
-        let suffix = self.handle_cols_to_append(index, &columns);
+        let declared = self.index_info_2_full_cols(index);
+        let suffix = self.handle_cols_to_append(index, &declared);
+        let mut columns = declared.into_iter().map_while(std::convert::identity).collect::<Vec<_>>();
         columns.extend(suffix);
         columns
     }
@@ -1113,12 +1108,12 @@ impl DataSource {
             // d_year filter showed full-table numbers when they were lost).
             return Vec::new();
         }
-        self.all_conds = predicates;
+        self.all_conds = predicates.into();
         // Go (15c040c615d): "TableSample does not evaluate DataSource
         // filters. Keep them above the sample."
         if self.sample_info.is_some() {
-            self.pushed_down_conds = Vec::new();
-            return self.all_conds.clone();
+            self.pushed_down_conds = Default::default();
+            return self.all_conds.to_vec();
         }
         // Go's `PushDownExprs` reports each refused scalar function through
         // the session's `PushDownContext`: the statement's warnings under
@@ -1128,16 +1123,25 @@ impl DataSource {
                 warnings.append_warning(1105, &message);
             }
         };
-        let (pushable, not_pushable): (Vec<_>, Vec<_>) =
-            self.all_conds.iter().cloned().partition(|predicate| {
-                tidb_expr::infer_pushdown::can_exprs_push_down_reporting(
+        let refused: Vec<bool> = self
+            .all_conds
+            .iter()
+            .map(|predicate| {
+                !tidb_expr::infer_pushdown::can_exprs_push_down_reporting(
                     std::slice::from_ref(predicate),
                     tidb_kv::store_type::StoreType::Unspecified,
                     blacklist,
                     &report,
                 )
-            });
-        self.pushed_down_conds = pushable;
+            })
+            .collect();
+        if !refused.contains(&true) {
+            self.pushed_down_conds = self.all_conds.clone();
+            return Vec::new();
+        }
+        let side = |want: bool| self.all_conds.iter().zip(&refused).filter(move |(_, refused)| **refused == want).map(|(predicate, _)| predicate.clone());
+        let not_pushable = side(true).collect();
+        self.pushed_down_conds = side(false).collect();
         not_pushable
     }
 
@@ -1149,6 +1153,12 @@ impl DataSource {
         use_plan_cache: bool,
         opt_prefix_index_single_scan: bool,
     ) {
+        let conditional = |path: &tidb_planner_util::path::SharedAccessPath| {
+            path.index_info().is_some_and(|index| !index.read().condition_expr_string.is_empty())
+        };
+        if !self.all_possible_access_paths.iter().any(conditional) {
+            return;
+        }
         let Some(schema) = self.base.base.schema().cloned() else {
             return;
         };
@@ -1640,7 +1650,7 @@ pub fn is_shard_column(column: &Column) -> bool {
 /// its CNF list, an EQ or IN item alone, and any other item kept; an error
 /// in any item keeps the whole condition.
 fn add_expr_prefix4_dnf_cond(
-    condition: &tidb_expr::scalar_function::ScalarFunction,
+    condition: &tidb_expr::expression::SharedScalarFunction,
     idx_cols: &[Column],
     regard_null_as_point: bool,
 ) -> Vec<Expression> {

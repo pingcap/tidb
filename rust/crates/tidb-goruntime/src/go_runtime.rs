@@ -406,7 +406,7 @@ impl<T> GoSharedSlice<T> {
             .backing
             .as_mut()
             .expect("write requires allocated capacity");
-        if let Some(lock) = tidb_hack::shared::unique_mut(backing) {
+        if let Some(lock) = Arc::get_mut(backing) {
             let slots = lock
                 .get_mut()
                 ;

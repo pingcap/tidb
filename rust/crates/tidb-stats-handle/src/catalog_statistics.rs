@@ -18,7 +18,7 @@
 //! `GetPhysicalTableStats` through the image's schema facts. Go's handle
 //! takes the `InfoSchema`; here the image is the infoschema's `SessionExtendedInfoSchema`.
 
-use std::collections::HashMap;
+use hashbrown::HashMap;
 use std::sync::Arc;
 
 use tidb_hack::GoCaseCompare;
@@ -38,12 +38,12 @@ pub trait CatalogStatistics {
         handle: &StatsHandle,
         usage: &tidb_stats::table_statistics::ColumnStatsUsage,
     ) -> HashMap<tidb_model::TableItemID, bool>;
-    /// The load requests a statement's `usage` makes.
+    /// The load requests a statement's demand ([`Self::statistics_demand`])
+    /// makes: the items the cache does not hold.
     fn statistics_load_items(
         &self,
         handle: &StatsHandle,
-        usage: &tidb_stats::table_statistics::ColumnStatsUsage,
-        _determinate: bool,
+        demand: &HashMap<tidb_model::TableItemID, bool>,
     ) -> Vec<tidb_model::StatsLoadItem>;
     /// Table `table_id`'s statistics.
     fn table_statistics_in(
@@ -214,7 +214,7 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
         // of a virtual generated column needs neither its indexes' nor its
         // depending virtual columns' statistics.
         let indexed_columns =
-            columns.keys().filter(|item| !usage.base_only_columns.contains(item)).copied().collect::<Vec<_>>();
+            columns.keys().filter(|item| !usage.base_only_columns.contains(*item)).copied().collect::<Vec<_>>();
         let mut index_source_columns = indexed_columns.clone();
         for column in &indexed_columns {
             let Some(table) = self.kv_table_by_id(column.table_id) else {
@@ -311,13 +311,11 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
     fn statistics_load_items(
         &self,
         handle: &StatsHandle,
-        usage: &tidb_stats::table_statistics::ColumnStatsUsage,
-        _determinate: bool,
+        demand: &HashMap<tidb_model::TableItemID, bool>,
     ) -> Vec<tidb_model::StatsLoadItem> {
-        let mut items = self.statistics_demand(handle, usage);
         // Go's stats handle drops requests already satisfied by the shared
         // cache before queueing workers.
-        items.retain(|item, full_load| {
+        let needed = |item: &tidb_model::TableItemID, full_load: bool| {
             let Some(statistics) = handle.table_statistics(item.table_id, || self.statistics_schema(item.table_id)) else {
                 return false;
             };
@@ -325,14 +323,14 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
             if item.is_index {
                 return statistics.index_load_needed(item.id).1;
             }
-            statistics.column_load_needed(item.id, *full_load).1
-        });
-
-        let mut result = items
-            .into_iter()
+            statistics.column_load_needed(item.id, full_load).1
+        };
+        let mut result = demand
+            .iter()
+            .filter(|(item, full_load)| needed(item, **full_load))
             .map(|(table_item_id, full_load)| tidb_model::StatsLoadItem {
-                table_item_id,
-                full_load,
+                table_item_id: *table_item_id,
+                full_load: *full_load,
             })
             .collect::<Vec<_>>();
         result.sort_by_key(|item| {

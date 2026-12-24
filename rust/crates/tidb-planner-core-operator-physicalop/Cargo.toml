@@ -36,6 +36,7 @@ tidb-plancodec = { path = "../tidb-plancodec" }
 tidb-size = { path = "../tidb-size" }
 tidb-ranger = { path = "../tidb-ranger" }
 tidb-hack = { path = "../tidb-hack" }
+smallvec = { workspace = true }
 tidb-ast = { path = "../tidb-ast" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-expr = { path = "../tidb-expr" }

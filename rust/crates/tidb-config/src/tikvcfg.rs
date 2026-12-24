@@ -492,9 +492,153 @@ pub fn async_batch_get_enabled() -> bool {
     CURRENT_CONFIG.load().enable_async_batch_get
 }
 
-/// Go client config `StoreGlobalConfig`.
+/// Go client config `StoreGlobalConfig`: the client reads what is stored.
 pub fn store_global_config(config: Config) {
+    tikv_client::config::store_global_config(client_config(&config));
     CURRENT_CONFIG.store(config);
+}
+
+/// `config` as the client names it. Every field is taken apart here, so a
+/// new setting cannot be left out; what TiDB has no setting for keeps the
+/// client's default.
+fn client_config(config: &Config) -> tikv_client::Config {
+    use std::time::Duration;
+    use tikv_client::config as client;
+
+    let nanos = |value: i64| Duration::from_nanos(u64::try_from(value).unwrap_or(0));
+    let Config {
+        committer_concurrency,
+        max_txn_ttl,
+        tikv_client: TiKVClient {
+            grpc_connection_count,
+            grpc_keep_alive_time,
+            grpc_keep_alive_timeout,
+            grpc_compression_type,
+            grpc_shared_buffer_pool,
+            grpc_initial_window_size,
+            grpc_initial_conn_window_size,
+            commit_timeout,
+            async_commit: AsyncCommit { keys_limit, total_key_size_limit, safe_window, allowed_clock_drift },
+            batch_policy,
+            max_batch_size,
+            overload_threshold,
+            max_batch_wait_time,
+            batch_wait_size,
+            enable_chunk_rpc,
+            region_cache_ttl,
+            store_limit,
+            store_liveness_timeout,
+            copr_cache: CoprocessorCache {
+                capacity_mb,
+                admission_max_ranges,
+                admission_max_result_mb,
+                admission_min_process_ms,
+            },
+            copr_req_timeout,
+            ttl_refreshed_txn_size,
+            resolve_lock_lite_threshold,
+            max_concurrency_request_limit,
+            enable_replica_selector_v2,
+            ru_v2: RuV2TiKVConfig {
+                ru_scale,
+                tikv_kv_engine_cache_miss,
+                resource_manager_write_cnt_tikv,
+                executor_inputs,
+                tikv_coprocessor_executor_iterations,
+                tikv_coprocessor_response_bytes,
+                tikv_raftstore_store_write_trigger_wb,
+                tikv_storage_processed_keys_batch_get,
+                tikv_storage_processed_keys_get,
+            },
+        },
+        security: Security { cluster_ssl_ca, cluster_ssl_cert, cluster_ssl_key, cluster_verify_cn },
+        pd_client: PdClient { pd_server_timeout },
+        pessimistic_txn: PessimisticTxn { max_retry_count },
+        txn_local_latches: TxnLocalLatches { enabled, capacity },
+        stores_refresh_interval,
+        open_tracing_enable,
+        path,
+        enable_forwarding,
+        txn_scope,
+        enable_async_commit,
+        enable_1pc,
+        regions_refresh_interval,
+        enable_preload,
+        enable_async_batch_get,
+        zone_label,
+    } = config;
+    let mut client_config = tikv_client::Config::default();
+    client_config.committer_concurrency = usize::try_from(*committer_concurrency).unwrap_or(0);
+    client_config.max_txn_ttl = *max_txn_ttl;
+    client_config.tikv_client = client::TiKvClient {
+        grpc_connection_count: u64::from(*grpc_connection_count),
+        grpc_keep_alive_time: u64::from(*grpc_keep_alive_time),
+        grpc_keep_alive_timeout: *grpc_keep_alive_timeout,
+        grpc_compression_type: grpc_compression_type.clone(),
+        grpc_shared_buffer_pool: *grpc_shared_buffer_pool,
+        grpc_initial_window_size: *grpc_initial_window_size,
+        grpc_initial_conn_window_size: *grpc_initial_conn_window_size,
+        commit_timeout: commit_timeout.clone(),
+        async_commit: client::AsyncCommit {
+            keys_limit: u64::from(*keys_limit),
+            total_key_size_limit: *total_key_size_limit,
+            safe_window: nanos(*safe_window),
+            allowed_clock_drift: nanos(*allowed_clock_drift),
+        },
+        batch_policy: batch_policy.clone(),
+        max_batch_size: u64::from(*max_batch_size),
+        overload_threshold: u64::from(*overload_threshold),
+        max_batch_wait_time: nanos(*max_batch_wait_time),
+        batch_wait_size: u64::from(*batch_wait_size),
+        enable_chunk_rpc: *enable_chunk_rpc,
+        region_cache_ttl: u64::from(*region_cache_ttl),
+        store_limit: *store_limit,
+        store_liveness_timeout: store_liveness_timeout.clone(),
+        copr_cache: client::CoprocessorCache {
+            capacity_mb: *capacity_mb,
+            admission_max_ranges: *admission_max_ranges,
+            admission_max_result_mb: *admission_max_result_mb,
+            admission_min_process_ms: *admission_min_process_ms,
+        },
+        copr_req_timeout: nanos(*copr_req_timeout),
+        ttl_refreshed_txn_size: *ttl_refreshed_txn_size,
+        resolve_lock_lite_threshold: *resolve_lock_lite_threshold,
+        max_concurrency_request_limit: *max_concurrency_request_limit,
+        enable_replica_selector_v2: *enable_replica_selector_v2,
+        ruv2: client::Ruv2TiKvConfig {
+            ru_scale: *ru_scale,
+            tikv_kv_engine_cache_miss: *tikv_kv_engine_cache_miss,
+            resource_manager_write_cnt_tikv: *resource_manager_write_cnt_tikv,
+            executor_inputs: *executor_inputs,
+            tikv_coprocessor_executor_iterations: *tikv_coprocessor_executor_iterations,
+            tikv_coprocessor_response_bytes: *tikv_coprocessor_response_bytes,
+            tikv_raftstore_store_write_trigger_wb: *tikv_raftstore_store_write_trigger_wb,
+            tikv_storage_processed_keys_batch_get: *tikv_storage_processed_keys_batch_get,
+            tikv_storage_processed_keys_get: *tikv_storage_processed_keys_get,
+        },
+        ..client::TiKvClient::default()
+    };
+    client_config.security = client::Security::new(
+        cluster_ssl_ca.as_str(),
+        cluster_ssl_cert.as_str(),
+        cluster_ssl_key.as_str(),
+        cluster_verify_cn.clone(),
+    );
+    client_config.pd_client = client::PdClient { pd_server_timeout: u64::from(*pd_server_timeout) };
+    client_config.pessimistic_txn = client::PessimisticTxn { max_retry_count: *max_retry_count as u64 };
+    client_config.txn_local_latches = client::TxnLocalLatches { enabled: *enabled, capacity: *capacity as usize };
+    client_config.stores_refresh_interval = *stores_refresh_interval;
+    client_config.open_tracing_enable = *open_tracing_enable;
+    client_config.path.clone_from(path);
+    client_config.enable_forwarding = *enable_forwarding;
+    client_config.txn_scope.clone_from(txn_scope);
+    client_config.enable_async_commit = *enable_async_commit;
+    client_config.enable_1pc = *enable_1pc;
+    client_config.regions_refresh_interval = *regions_refresh_interval;
+    client_config.enable_preload = *enable_preload;
+    client_config.enable_async_batch_get = *enable_async_batch_get;
+    client_config.zone_label.clone_from(zone_label);
+    client_config
 }
 
 /// Go client config `GetTxnScopeFromConfig` (without its test failpoint).
@@ -675,5 +819,25 @@ mod tls_tikv_config_tests {
         assert_eq!(with_global_config(|c| c.tikv_client.max_batch_size), expected);
         assert_eq!(get_global_config().tikv_client.max_batch_size, expected);
         store_global_config(orig);
+    }
+
+    /// Go has one `tikvcfg.Config`: the defaults TiDB names are the client's,
+    /// and what TiDB stores is what the client reads.
+    #[test]
+    fn a_stored_configuration_is_the_one_the_client_reads() {
+        assert_eq!(client_config(&Config::default()), tikv_client::Config::default());
+        let mut config = Config::default();
+        config.max_txn_ttl = 7_000;
+        config.zone_label = "z1".to_owned();
+        config.tikv_client.grpc_connection_count = 9;
+        config.tikv_client.max_batch_wait_time = 1_500;
+        config.tikv_client.async_commit.keys_limit = 11;
+        store_global_config(config);
+        let read = tikv_client::config::get_global_config();
+        store_global_config(Config::default());
+        assert_eq!((read.max_txn_ttl, read.zone_label.as_str()), (7_000, "z1"));
+        assert_eq!(read.tikv_client.grpc_connection_count, 9);
+        assert_eq!(read.tikv_client.max_batch_wait_time, std::time::Duration::from_nanos(1_500));
+        assert_eq!(read.tikv_client.async_commit.keys_limit, 11);
     }
 }

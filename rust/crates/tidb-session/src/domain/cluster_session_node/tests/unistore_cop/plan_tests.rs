@@ -59,6 +59,7 @@ fn global_binding_reload_decodes_timestamps_in_its_session_timezone() {
     rows(&mut session, "SET GLOBAL time_zone = '+08:00'");
     rows(&mut session, "SET SESSION time_zone = '+00:00'");
     rows(&mut session, "INSERT INTO mysql.bind_info (original_sql, bind_sql, default_db, status, create_time, update_time, charset, collation, source, sql_digest) VALUES ('select ?','SELECT 1','test','enabled','2026-09-07 00:00:00.123456','2026-09-07 01:00:00.654321','utf8mb4','utf8mb4_bin','manual','binding_timezone_probe')");
+    rows(&mut session, "ADMIN RELOAD BINDINGS");
     let bindings = displayed(rows(&mut session, "SHOW GLOBAL BINDINGS"));
     let binding = bindings
         .iter()
@@ -86,6 +87,7 @@ fn global_bindings_do_not_depend_on_unrelated_staged_writes() {
     // A committed storage row, as if a peer had created the global binding.
     // The matcher must not infer its existence from the reader's write buffer.
     rows(&mut writer, "INSERT INTO mysql.bind_info (original_sql, bind_sql, default_db, status, create_time, update_time, charset, collation, source, sql_digest) VALUES ('select v from test.binding_visibility where v = ?', 'SELECT v FROM test.binding_visibility USE INDEX () WHERE v = 20', 'test', 'enabled', '2026-09-07 00:00:00', '2026-09-07 00:00:00', 'utf8mb4', 'utf8mb4_bin', 'manual', 'binding_visibility_probe')");
+    rows(&mut writer, "ADMIN RELOAD BINDINGS");
     let mut reader = stack
         .factory
         .open_session(session_context(118))
@@ -173,6 +175,7 @@ fn global_bindings_do_not_depend_on_unrelated_staged_writes() {
             .node_conn()
             .control_transaction("COMMIT")
             .expect("commit writer");
+        rows(&mut writer, "ADMIN RELOAD BINDINGS");
         for _ in 0..3 {
             assert_binding(&mut reader, expected, status);
         }

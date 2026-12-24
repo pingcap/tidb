@@ -44,7 +44,7 @@ Commit `b8679e6fe6` already removed the eager SQL-text copies (one lazily render
 
 Milestone 0 (baseline). Record the current allocation counts and add a byte count. `tidb_jemalloc::thread_allocations()` (`rust/crates/tidb-jemalloc/src/lib.rs`, feature `count-allocations`) counts allocations only; add `thread_allocated_bytes()` beside it. Bytes allocated is a proxy: copies into an existing buffer stay invisible, so Milestone 3 also lists the remaining per-statement `clone`/`to_owned` calls by reading the publish path. Run, from `rust/`:
 
-    cargo nextest run --cargo-profile gate -p tidb-session --lib -E 'test(statements_stay_within_their_allocation_budgets)' --no-capture
+    cargo nextest run --cargo-profile gate -p tidb-session --lib -E 'test(statements_stay_within_their_budgets)' --no-capture
 
 and record each statement's count in `Surprises & Discoveries`. Then extend `tests_allocation_budget.rs` to also report bytes allocated per statement (the counting allocator in `tidb-jemalloc` with the `count-allocations` feature records sizes), with a budget per case. Acceptance: the test passes and prints counts and bytes for all five statements.
 

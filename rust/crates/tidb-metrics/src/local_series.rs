@@ -104,7 +104,7 @@ struct Series {
 impl Series {
     /// The child of `labels` in the vector at `vec`, made by `make` on its
     /// first use. One function for every vector type.
-    #[inline(never)]
+    #[inline(never)] // seldom run: kept out of its hot caller
     fn resolve(&mut self, vec: usize, labels: &[&str], make: &dyn Fn() -> Box<dyn Any>) -> &dyn Any {
         let key = key_of(vec, labels);
         let mut at = self.by_key.get(&key).copied();

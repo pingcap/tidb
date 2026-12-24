@@ -204,6 +204,36 @@ fn json_valid_go_vectors() {
     assert_eq!(call("JSON_VALID", &[Datum::Null]), Datum::Null);
 }
 
+#[test]
+fn json_schema_numeric_errors_keep_go_keyword_context() {
+    for (schema, expected) in [
+        (
+            r#"{"properties":{"a":{"exclusiveMinimum":true}}}"#,
+            "error unmarshaling properties from json: error unmarshaling exclusiveMinimum from json: \
+             json: cannot unmarshal bool into Go value of type jsonschema.ExclusiveMinimum",
+        ),
+        (
+            r#"{"maximum":"1"}"#,
+            "error unmarshaling maximum from json: json: cannot unmarshal string into Go value of type jsonschema.Maximum",
+        ),
+        (
+            r#"{"allOf":[{"minimum":[]}]}"#,
+            "error unmarshaling allOf from json: error unmarshaling minimum from json: \
+             json: cannot unmarshal array into Go value of type jsonschema.Minimum",
+        ),
+    ] {
+        let error = call_result("JSON_SCHEMA_VALID", &[s(schema), s("{}")]).unwrap_err();
+        let crate::EvalError::Json(crate::JsonError::InvalidJsonType {
+            argument: 1,
+            function: "json_schema_valid",
+            required,
+        }) = error else {
+            panic!("expected a schema type error for {schema}");
+        };
+        assert_eq!(required, expected, "{schema}");
+    }
+}
+
 /// Complete source table from `TestJSONSchemaValid` in
 /// `pkg/expression/builtin_json_test.go`.  The schema is a draft-2019-09
 /// document because qri-io/jsonschema v0.2.1 loads that draft by default.

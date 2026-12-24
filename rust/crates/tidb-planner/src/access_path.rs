@@ -27,6 +27,13 @@ pub(crate) mod indexmerge_unfinished_path;
 pub(crate) mod mv_index;
 pub(crate) mod ordinary;
 
+/// `isolation-read.engines` when the session names none.
+const DEFAULT_ENGINES: &str = "tikv,tiflash,tidb";
+
+fn has_engine(value: &str, name: &str) -> bool {
+    value.split(',').any(|engine| engine.trim().eq_ignore_ascii_case(name))
+}
+
 /// Go `SessionVars.GetIsolationReadEngines()` with the statement state
 /// `FilterPathByIsolationRead` reports.
 #[derive(Clone, Debug)]
@@ -35,8 +42,10 @@ pub struct IsolationRead {
     pub tikv: bool,
     /// TiFlash is among the engines.
     pub tiflash: bool,
+    /// TiDB is among the engines.
+    pub tidb: bool,
     /// The `tidb_isolation_read_engines` value.
-    pub value: String,
+    pub value: std::borrow::Cow<'static, str>,
     /// Go `StmtCtx.TiFlashEngineRemovedDueToStrictSQLMode`.
     pub tiflash_engine_removed_due_to_strict_sql_mode: bool,
 }
@@ -52,14 +61,22 @@ impl IsolationRead {
     /// the variable's validation never lets a session blank.
     #[must_use]
     pub fn new(value: &str, tiflash_engine_removed_due_to_strict_sql_mode: bool) -> Self {
-        let value = if value.is_empty() { "tikv,tiflash,tidb" } else { value };
-        let has = |name: &str| value.split(',').any(|engine| engine.trim().eq_ignore_ascii_case(name));
+        let value: std::borrow::Cow<'static, str> =
+            if value.is_empty() { DEFAULT_ENGINES.into() } else { value.to_owned().into() };
         Self {
-            tikv: has("tikv"),
-            tiflash: has("tiflash") && !tiflash_engine_removed_due_to_strict_sql_mode,
-            value: value.to_owned(),
+            tikv: has_engine(&value, "tikv"),
+            tidb: has_engine(&value, "tidb"),
+            tiflash: Self::reads_tiflash(&value, tiflash_engine_removed_due_to_strict_sql_mode),
+            value,
             tiflash_engine_removed_due_to_strict_sql_mode,
         }
+    }
+
+    /// [`Self::tiflash`] of `value` alone.
+    #[must_use]
+    pub fn reads_tiflash(value: &str, removed_due_to_strict_sql_mode: bool) -> bool {
+        let value = if value.is_empty() { DEFAULT_ENGINES } else { value };
+        !removed_due_to_strict_sql_mode && has_engine(value, "tiflash")
     }
 
     /// Whether the engines admit `path`'s store.
@@ -273,7 +290,7 @@ pub(crate) fn generate_index_merge_path(
                 source,
                 context,
                 use_plan_cache,
-            )?);
+            )?.map(Into::into));
             // Go `generateOtherIndexMerge`'s `needConsiderIndexMerge`: without
             // index-merge hints, the merges just built are kept only when every
             // condition can be pushed down and, with fix control 52869 OFF, no
@@ -340,7 +357,7 @@ pub(crate) fn generate_index_merge_path(
             &source.all_conds,
             use_plan_cache,
             regular_path_count + merges.len(),
-        )?;
+        )?.map(tidb_planner_util::path::SharedAccessPath::from);
         if source.all_conds.len() > source.pushed_down_conds.len() {
             index_merge_max_count = merges
                 .iter()
@@ -442,7 +459,7 @@ pub fn get_possible_access_paths(
     is_for_update_read: bool,
     hypo_indexes: &[tidb_model::GoShared<tidb_model::IndexInfo>],
     hypo_tiflash_replica: bool,
-) -> Result<Vec<AccessPath>, tidb_planner_core_base::PlanError> {
+) -> Result<Vec<tidb_planner_util::path::SharedAccessPath>, tidb_planner_core_base::PlanError> {
     // Go splits ONLY on `tblInfo.IsCommonHandle` (`planbuilder.go:1521`):
     // a table with no explicit handle column is still an int-handle path,
     // through the implicit `_tidb_rowid`. `handle_is_int()` would misread
@@ -456,14 +473,14 @@ pub fn get_possible_access_paths(
     } else {
         tidb_kv::store_type::StoreType::TiKv
     };
-    paths.push(AccessPath::table_path(store_type, is_common_handle, primary_index.clone()));
+    paths.push(AccessPath::table_path(store_type, is_common_handle, primary_index.clone()).into());
     if table.has_tiflash_replica() || hypo_tiflash_replica {
         // Go `genTiFlashPath`.
         paths.push(AccessPath::table_path(
             tidb_kv::store_type::StoreType::TiFlash,
             is_common_handle,
             primary_index.clone(),
-        ));
+        ).into());
     }
     let mut check_latest_schema =
         (is_for_update_read || !repeatable_read) && connection_id.is_some_and(|id| id > 0);
@@ -511,12 +528,12 @@ pub fn get_possible_access_paths(
                 primary_index.clone(),
             );
             path.index = Some(index.clone());
-            paths.push(path);
+            paths.push(path.into());
             continue;
         }
-        paths.push(tidb_planner_util::path::AccessPath::index_path(index.clone()));
+        paths.push(tidb_planner_util::path::AccessPath::index_path(index.clone()).into());
     }
-    paths.extend(hypo_indexes.iter().map(|index| tidb_planner_util::path::AccessPath::index_path(index.clone())));
+    paths.extend(hypo_indexes.iter().map(|index| tidb_planner_util::path::AccessPath::index_path(index.clone()).into()));
     Ok(paths)
 }
 
@@ -530,7 +547,7 @@ impl tidb_planner_core_operator_logicalop::plan_context::AccessPathResolver for 
     fn apply_table_index_hints(
         &self,
         table: &tidb_infoschema::table_source::SourceTable,
-        public_paths: &[AccessPath],
+        public_paths: &[tidb_planner_util::path::SharedAccessPath],
         hints: &[tidb_ast::IndexHint],
         comment_hints: &[tidb_planner_core_operator_logicalop::data_source::DataSourceIndexHint],
         remove_global_indexes: bool,
@@ -539,7 +556,7 @@ impl tidb_planner_core_operator_logicalop::plan_context::AccessPathResolver for 
         tikv_in_isolation_read: bool,
         isolation_read_engines_value: &str,
         warnings: &mut dyn FnMut(u16, String),
-    ) -> Result<Vec<AccessPath>, tidb_planner_core_base::PlanError> {
+    ) -> Result<Vec<tidb_planner_util::path::SharedAccessPath>, tidb_planner_core_base::PlanError> {
         apply_table_index_hints(
             table,
             public_paths,
@@ -556,7 +573,7 @@ impl tidb_planner_core_operator_logicalop::plan_context::AccessPathResolver for 
 
     fn filter_path_by_isolation_read(
         &self,
-        paths: &mut Vec<AccessPath>,
+        paths: &mut Vec<tidb_planner_util::path::SharedAccessPath>,
         table_name: &str,
         db_name: &str,
         isolation_read_engines_value: &str,
@@ -575,7 +592,7 @@ impl tidb_planner_core_operator_logicalop::plan_context::AccessPathResolver for 
 /// Go `getPathByIndexName`: the position of the path `name` names -- the
 /// TiKV table path for PRIMARY of a clustered table, an exact index name, or
 /// the only index whose name `name` prefixes.
-fn path_by_index_name(paths: &[AccessPath], name: &str, has_clustered_index: bool) -> Option<usize> {
+fn path_by_index_name(paths: &[tidb_planner_util::path::SharedAccessPath], name: &str, has_clustered_index: bool) -> Option<usize> {
     let mut prefix_path = None;
     let mut prefix_matches = 0;
     for (position, path) in paths.iter().enumerate() {
@@ -606,7 +623,7 @@ fn path_by_index_name(paths: &[AccessPath], name: &str, has_clustered_index: boo
 /// go to `warnings` as (code, message), in Go's order.
 pub fn apply_table_index_hints(
     table: &tidb_infoschema::table_source::SourceTable,
-    public_paths: &[AccessPath],
+    public_paths: &[tidb_planner_util::path::SharedAccessPath],
     hints: &[tidb_ast::IndexHint],
     comment_hints: &[tidb_planner_core_operator_logicalop::data_source::DataSourceIndexHint],
     remove_global_indexes: bool,
@@ -615,7 +632,7 @@ pub fn apply_table_index_hints(
     tikv_in_isolation_read: bool,
     isolation_read_engines_value: &str,
     warnings: &mut dyn FnMut(u16, String),
-) -> Result<Vec<AccessPath>, tidb_planner_core_base::PlanError> {
+) -> Result<Vec<tidb_planner_util::path::SharedAccessPath>, tidb_planner_core_base::PlanError> {
     use tidb_ast::{IndexHintKind, IndexHintScope};
 
     // Go hands out pointers into `publicPaths`: a hint's flags land on the
@@ -721,7 +738,7 @@ pub fn apply_table_index_hints(
         }
         if indexes.is_empty() && kind != IndexHintKind::Ignore {
             // Go `getTablePath`: the first table path.
-            if let Some(position) = public_paths.iter().position(AccessPath::is_table_path) {
+            if let Some(position) = public_paths.iter().position(|path| path.is_table_path()) {
                 has_use_or_force = true;
                 public_paths[position].forced = true;
                 available.push(position);
@@ -945,7 +962,7 @@ mod enumeration_tests {
     fn get_possible_access_paths(
         table: &SourceTable,
         optimizer_use_invisible_indexes: bool,
-    ) -> Vec<AccessPath> {
+    ) -> Vec<tidb_planner_util::path::SharedAccessPath> {
         enumerate_possible_access_paths(
             table,
             optimizer_use_invisible_indexes,
@@ -966,7 +983,7 @@ mod enumeration_tests {
         let paths = get_possible_access_paths(&table(vec![index("i1")]), false);
         assert_eq!(
             paths[0],
-            AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None)
+            AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()
         );
         assert_eq!(paths.len(), 2);
     }
@@ -1040,8 +1057,8 @@ mod enumeration_tests {
         assert_eq!(
             paths,
             vec![
-                AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None),
-                tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()),
+                AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+                tidb_planner_util::path::AccessPath::index_path(source.table_indices()[1].clone()).into(),
             ]
         );
     }
@@ -1077,10 +1094,10 @@ mod enumeration_tests {
         assert_eq!(
             paths,
             vec![
-                AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None),
-                AccessPath::table_path(tidb_kv::store_type::StoreType::TiFlash, false, None),
-                tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()),
-                tidb_planner_util::path::AccessPath::index_path(hypo),
+                AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into(),
+                AccessPath::table_path(tidb_kv::store_type::StoreType::TiFlash, false, None).into(),
+                tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into(),
+                tidb_planner_util::path::AccessPath::index_path(hypo).into(),
             ]
         );
         assert_eq!(source.table_indices().len(), 1);

@@ -418,8 +418,10 @@ impl MemBufferBackend for TikvMemBufferBackend<'_> {
         let Some(index) = handle.index() else {
             return;
         };
+        let mut current = Key::from_bytes(Vec::new());
         self.memdb.inspect_stage(index, |key, flags, value| {
-            inspect(&Key::from(key.to_vec()), to_driver_flags(flags), value);
+            current.assign(key);
+            inspect(&current, to_driver_flags(flags), value);
         });
     }
 

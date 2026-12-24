@@ -147,7 +147,7 @@ fn expression_new_function(
         .masking_sources()
         .map(|_| tidb_expr::substitute_source::clone_constants(&args));
     let mut call =
-        class_scalar_function(class, name, args, resolver).map(Expression::ScalarFunction)?;
+        class_scalar_function(class, name, args, resolver).map(Expression::from)?;
     resolver.fold_constant(&mut call, resolver.fold_mode());
     if let (Some(sources), Some(source)) = (resolver.masking_sources(), source) {
         // Folding may return an argument, which keeps its own source.
@@ -176,7 +176,7 @@ fn set_masking_source(
         source,
         std::sync::Arc::new(move |builder: &dyn tidb_expr::expr_util::FunctionBuilder, args| {
             let resolver = tidb_expr::column_resolver::ContextResolver(builder.fold_context());
-            let mut call = class_scalar_function(class, &name, args, &resolver).map(Expression::ScalarFunction)?;
+            let mut call = class_scalar_function(class, &name, args, &resolver).map(Expression::from)?;
             resolver.fold_constant(&mut call, resolver.fold_mode());
             Ok(call)
         }),
@@ -764,7 +764,7 @@ fn match_against_to_builtin(
     let mut function = class_scalar_function(class, name, args, resolver)?;
     function.set_fts_mysql_match_against_modifier(modifier)?;
     builtin_function_usage_inc(&function, resolver);
-    Ok(Expression::ScalarFunction(function))
+    Ok(Expression::ScalarFunction(function.into()))
 }
 
 fn binary_expression(
@@ -1138,7 +1138,7 @@ fn rewrite_json_sum_crc32(
     )?;
     let mut node = Expression::ScalarFunction(ScalarFunction::new_json_sum_crc32(
         f, ret_type, array_type,
-    ));
+    ).into());
     // `jsonSumFunction.SetCoercibility(CoercibilityNumeric)` and
     // `SetRepertoire(ASCII)`.
     tidb_expr::collation_derive::apply_derived_collation(
@@ -1179,7 +1179,7 @@ fn prepare_in_string_hash_sets(expr: &mut Expression) {
 /// planner walks an arbitrarily nested expression. Anything that shrinks
 /// these frames therefore moves this tier toward Go rather than merely
 /// tuning it.
-fn rewrite_leaf(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expression, EvalError> {
+pub(crate) fn rewrite_leaf(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expression, EvalError> {
     match expr {
         Expr::Paren(inner) => rewrite_expr_resolved(inner, resolver),
         Expr::Binary(op, lhs, rhs) => {
@@ -1217,19 +1217,7 @@ fn rewrite_leaf(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expressio
             let built = binary_expression(*op, left, right, resolver)?;
             Ok(built)
         }
-        Expr::Int(_)
-        | Expr::Float(_)
-        | Expr::Bool(_)
-        | Expr::Null
-        | Expr::Value(_)
-        | Expr::ParamMarker { .. }
-        | Expr::String(_)
-        | Expr::RawString(_)
-        | Expr::Decimal(_)
-        | Expr::Hex(_)
-        | Expr::Bit(_)
-        | Expr::CharsetBinary { .. }
-        | Expr::CharsetString { .. } => {
+        _ if expr.is_literal_or_marker() => {
             // Go `expressionRewriter.Leave`'s `*driver.ValueExpr` arm and
             // `toParamMarker`: `initConstantRepertoire` on the built constant.
             let mut literal = rewrite_leaf_literal(expr, resolver)?;
@@ -2012,7 +2000,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
                             offset,
                             ret_tp,
                         )
-                        .map(Expression::ScalarFunction);
+                        .map(Expression::from);
                     }
                 }
             }
@@ -2042,7 +2030,7 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
                     .set_grouping_metadata(grouping_mode, grouping_marks)
                     .map_err(|_| EvalError::Unsupported("invalid planner grouping metadata"))?;
                 builtin_function_usage_inc(&function, resolver);
-                return Ok(Expression::ScalarFunction(function));
+                return Ok(Expression::ScalarFunction(function.into()));
             }
             // Go resolves every FuncCallExpr through its function class
             // before a physical operator can suppress row evaluation (for
@@ -3414,7 +3402,7 @@ mod builtin_type_tests {
             let Expression::ScalarFunction(function) = rewrite_with(sql_expr, &TableResolver) else {
                 panic!("expected a scalar function for {sql_expr}")
             };
-            let ret_type = function.ret_type.expect("a builtin call has a result type");
+            let ret_type = function.ret_type.clone().expect("a builtin call has a result type");
             assert_eq!(ret_type.code(), FieldTypeCode::LongLong, "{sql_expr}");
             assert_eq!(ret_type.flags(), flag, "{sql_expr} flag");
             assert_eq!(ret_type.flen(), flen, "{sql_expr} flen");
@@ -3473,7 +3461,7 @@ mod builtin_type_tests {
 
     fn ret_type(sql_expr: &str) -> FieldType {
         match rewrite(sql_expr) {
-            Expression::ScalarFunction(f) => (f.ret_type.expect("a builtin call has a result type")).into_inner(),
+            Expression::ScalarFunction(f) => f.into_inner().ret_type.expect("a builtin call has a result type").into_inner(),
             other => panic!("expected a scalar function for {sql_expr}, got {other:?}"),
         }
     }

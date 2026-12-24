@@ -252,14 +252,14 @@ impl HintContext<'_> {
     fn scan_names(&self, scan: &PhysicalPlan) -> Option<ScanNames> {
         match scan {
             PhysicalPlan::TableScan(scan) => Some(ScanNames {
-                db: scan.db_name.clone(),
+                db: scan.db_name.to_string(),
                 table: self.table_display_name(scan.physical_table_id, scan.table_as_name.as_deref())?,
                 keep_order: scan.keep_order,
                 index_name: None,
                 table_id: scan.physical_table_id,
             }),
             PhysicalPlan::IndexScan(scan) => Some(ScanNames {
-                db: scan.db_name.clone(),
+                db: scan.db_name.to_string(),
                 table: self.table_display_name(scan.physical_table_id, scan.table_as_name.as_deref())?,
                 keep_order: scan.keep_order,
                 index_name: Some(scan.index_name.clone()),

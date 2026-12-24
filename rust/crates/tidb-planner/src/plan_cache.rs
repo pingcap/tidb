@@ -83,9 +83,8 @@ pub fn bind_statement(mut stmt: Stmt, values: &[Datum]) -> Result<Stmt, DriverEr
 /// bind would, without binding (a prepared statement computes it once).
 #[must_use]
 pub fn statement_marker_orders(stmt: &Stmt) -> Vec<usize> {
-    let mut stmt = stmt.clone();
     let mut orders = Vec::new();
-    walk_markers(&mut stmt, &mut |expr| {
+    read_markers(stmt, &mut |expr| {
         if let tidb_ast::Expr::ParamMarker { order, .. } = expr {
             orders.push(*order);
         }
@@ -149,10 +148,10 @@ pub fn bind_prepared_statement(stmt: &Stmt, values: &[Datum]) -> Result<Stmt, Dr
 /// Recover the current parameters at the owned, marker-bearing AST entry.
 /// Cached executions carry this snapshot directly and do not walk the AST.
 pub fn bound_parameter_values(
-    stmt: &mut Stmt,
+    stmt: &Stmt,
 ) -> Result<Option<std::sync::Arc<[Datum]>>, DriverError> {
     let mut values = Vec::new();
-    walk_markers(stmt, &mut |expr| {
+    read_markers(stmt, &mut |expr| {
         let tidb_ast::Expr::ParamMarker { order, state, .. } = expr else {
             unreachable!()
         };
@@ -249,9 +248,10 @@ fn set_marker_value(state: &mut tidb_ast::ParamState, parameter: &Datum) {
 /// without walking the statement.
 ///
 /// The table is collected once from the tree that every execution binds
-/// again ([`Self::collect`]) and shares each marker's state with it. A copy
-/// of that tree owns its markers' states (a clone never shares them), so a
-/// holder that copies a tree collects a table from its own copy.
+/// again ([`Self::collect`]) and shares each marker's state with it. The
+/// holder of the table keeps that tree and never writes to it: a write
+/// through a tree another holder has copies the nodes, and the copy's
+/// markers are not the table's.
 #[derive(Debug, Default)]
 pub struct PlanCacheParams(Vec<(usize, tidb_ast::ParamCell)>);
 
@@ -310,20 +310,16 @@ impl PlanCacheParams {
 /// The number of `?` markers a statement carries, which `COM_STMT_PREPARE`
 /// reports to the client.
 pub fn parameter_count(sql: &str, sql_mode: tidb_lexer::SqlMode) -> Result<usize, DriverError> {
-    let mut stmt = tidb_parser::parse_with_sql_mode(sql, sql_mode)
-        .map_err(|e| DriverError::from(tidb_util::misc::syntax_error(format!("{e:?}"))))?;
-    let mut counted = 0usize;
-    // Counting binds nothing: every marker reports itself and stays put.
-    count_statement_markers(&mut stmt, &mut counted);
-    Ok(counted)
+    tidb_parser::parse_with_sql_mode(sql, sql_mode)
+        .map(|stmt| parsed_parameter_count(&stmt))
+        .map_err(|e| DriverError::from(tidb_util::misc::syntax_error(format!("{e:?}"))))
 }
 
 /// Counts markers on an already parsed statement without changing its tree.
 #[must_use]
 pub fn parsed_parameter_count(stmt: &Stmt) -> usize {
-    let mut stmt = stmt.clone();
     let mut counted = 0usize;
-    count_statement_markers(&mut stmt, &mut counted);
+    read_markers(stmt, &mut |_| counted += 1);
     counted
 }
 
@@ -368,6 +364,31 @@ fn walk_markers<T: tidb_ast::Visitable>(node: &mut T, visit: &mut dyn FnMut(&mut
     tidb_ast::Visitable::accept(node, &mut MarkerVisitor { visit });
 }
 
+/// [`walk_markers`] over a statement that stays as it is.
+fn read_markers(stmt: &Stmt, visit: &mut dyn FnMut(&tidb_ast::Expr)) {
+    #[cfg(any(test, feature = "test-util"))]
+    MARKER_WALKS.with(|walks| walks.set(walks.get() + 1));
+    struct MarkerReader<'a> {
+        visit: &'a mut dyn FnMut(&tidb_ast::Expr),
+    }
+
+    impl tidb_ast::VisitorRef for MarkerReader<'_> {
+        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
+            let Some(expr @ tidb_ast::Expr::ParamMarker { .. }) = node.downcast_ref() else {
+                return false;
+            };
+            (self.visit)(expr);
+            true
+        }
+
+        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
+            true
+        }
+    }
+
+    tidb_ast::Visitable::accept_ref(stmt, &mut MarkerReader { visit });
+}
+
 /// Replaces each marker with its value, in the parser's own left-to-right
 /// marker order.
 fn bind_statement_markers<N: tidb_ast::Visitable>(
@@ -400,11 +421,6 @@ fn bind_statement_markers<N: tidb_ast::Visitable>(
         Some(error) => Err(error),
         None => Ok(()),
     }
-}
-
-/// Counts the markers without changing them.
-fn count_statement_markers(stmt: &mut Stmt, counted: &mut usize) {
-    walk_markers(stmt, &mut |_| *counted += 1);
 }
 
 #[cfg(test)]
@@ -456,37 +472,41 @@ mod tests {
         }
     }
 
-    /// Go `PlanCacheStmt.Params` points at one statement's markers. A copy
-    /// of a statement owns its markers' values: two copies with tables of
-    /// their own keep the values each was bound with, a copy taken after a
-    /// bind keeps that bind's values when the original is bound again, and
-    /// a table binds with no walk, failing as a walk's bind does.
+    /// Go `PlanCacheStmt.Params` points at one statement's markers. A
+    /// statement that collects its own table owns its markers' values: two
+    /// with tables of their own keep the values each was bound with. A
+    /// plain clone is the same statement and reads what the table binds,
+    /// until a write makes it a copy. A table binds with no walk, failing as
+    /// a walk's bind does.
     #[test]
     fn copies_of_a_bound_statement_keep_their_own_values() {
-        let values_of = |stmt: &mut tidb_ast::Stmt| super::bound_parameter_values(stmt).unwrap().unwrap().to_vec();
+        let values_of = |stmt: &tidb_ast::Stmt| super::bound_parameter_values(stmt).unwrap().unwrap().to_vec();
         let ints = |values: [i64; 4]| values.map(Datum::Int).to_vec();
         let mut first =
             tidb_parser::parse("SELECT c FROM t WHERE id = ? AND k IN (?, (SELECT ? FROM u)) LIMIT ?").unwrap();
         let first_params = super::PlanCacheParams::collect(&mut first);
         let mut second = first.clone();
         let second_params = super::PlanCacheParams::collect(&mut second);
-        let walks = super::marker_walks();
         first_params.bind(&ints([1, 2, 3, 4])).unwrap();
         second_params.bind(&ints([5, 6, 7, 8])).unwrap();
+        let same = first.clone();
         let mut copy = first.clone();
+        super::bind_prepared_statement_in_place(&mut copy, &ints([1, 2, 3, 4])).unwrap();
+        let walks = super::marker_walks();
         first_params.bind(&ints([9, 10, 11, 12])).unwrap();
         assert_eq!(super::marker_walks(), walks, "a table binds without walking its statement");
-        assert_eq!(values_of(&mut first), ints([9, 10, 11, 12]));
-        assert_eq!(values_of(&mut second), ints([5, 6, 7, 8]));
-        assert_eq!(values_of(&mut copy), ints([1, 2, 3, 4]));
+        assert_eq!(same, first);
+        assert_eq!(values_of(&first), ints([9, 10, 11, 12]));
+        assert_eq!(values_of(&second), ints([5, 6, 7, 8]));
+        assert_eq!(values_of(&copy), ints([1, 2, 3, 4]));
         let mut rebound = first.clone();
         super::bind_prepared_statement_in_place(&mut rebound, &ints([1, 2, 3, 4])).unwrap();
         assert_eq!(copy, rebound, "markers compare by value");
         assert_ne!(copy, first);
         let copy_params = super::PlanCacheParams::collect(&mut copy);
         copy_params.bind(&ints([13, 14, 15, 16])).unwrap();
-        assert_eq!(values_of(&mut copy), ints([13, 14, 15, 16]));
-        assert_eq!(values_of(&mut first), ints([9, 10, 11, 12]));
+        assert_eq!(values_of(&copy), ints([13, 14, 15, 16]));
+        assert_eq!(values_of(&first), ints([9, 10, 11, 12]));
         for values in [ints([1, 2, 3, 4])[..2].to_vec(), [ints([1, 2, 3, 4]), vec![Datum::Int(5)]].concat()] {
             let walked = super::bind_prepared_statement_in_place(&mut first.clone(), &values).map_err(|error| format!("{error:?}"));
             assert!(walked.is_err(), "{values:?}");

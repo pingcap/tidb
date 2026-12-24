@@ -17,6 +17,8 @@
 //! current while the node serves (`syncer.go`), and the `mysql.tidb_mdl_info`
 //! read the syncer does after every reload (`refreshMDLCheckTableInfo`).
 
+#![recursion_limit = "256"]
+
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
