@@ -276,7 +276,8 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 	if job.IsRollingback() {
 		switch args.ModifyColumnType {
 		case model.ModifyTypeRenameOnly:
-			job.State = model.JobStateRollbackDone
+			job.FinishTableJob(model.JobStateRollbackDone, model.StateNone, ver, tblInfo)
+			job.FillFinishedArgs(&model.ModifyColumnArgs{})
 			return ver, nil
 		case model.ModifyTypePrecheck, model.ModifyTypeNoReorg, model.ModifyTypeNoReorgWithCheck:
 			// For those column-type-change jobs which don't need reorg, or checking.

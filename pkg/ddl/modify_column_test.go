@@ -2324,6 +2324,40 @@ func TestModifyColumnCheckQuotedIdentifiers(t *testing.T) {
 	})
 }
 
+func TestRenameColumnRollbackFinishedArgs(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(a int)")
+	defer model.SetJobVerInUse(model.GetJobVerInUse())
+
+	for _, version := range []model.JobVersion{model.JobVersion1, model.JobVersion2} {
+		t.Run(version.String(), func(t *testing.T) {
+			model.SetJobVerInUse(version)
+			var jobID atomic.Int64
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+				if job.Type == model.ActionModifyColumn {
+					jobID.Store(job.ID)
+					job.State = model.JobStateRollingback
+					job.Error = dbterror.ErrCancelledDDLJob
+				}
+			})
+			tk.MustGetErrCode("alter table t rename column a to b", int(dbterror.ErrCancelledDDLJob.Code()))
+			finished, err := ddl.GetHistoryJobByID(tk.Session(), jobID.Load())
+			require.NoError(t, err)
+			require.NotNil(t, finished)
+			require.Equal(t, version, finished.Version)
+			require.Equal(t, model.JobStateRollbackDone, finished.State)
+			args, err := model.GetFinishedModifyColumnArgs(finished)
+			require.NoError(t, err)
+			require.Equal(t, &model.ModifyColumnArgs{}, args)
+			require.Equal(t, model.StateNone, finished.SchemaState)
+			require.Zero(t, finished.BinlogInfo.SchemaVersion)
+			require.NotNil(t, finished.BinlogInfo.TableInfo)
+		})
+	}
+}
+
 func TestRenameColumnAfterConcurrentDDL(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	for _, tc := range []struct {
