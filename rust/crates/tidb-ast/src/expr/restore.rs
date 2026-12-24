@@ -747,14 +747,8 @@ impl Expr {
                     }, context);
                 }
                 if let Some(r) = remstr {
-                    // An explicit `NULL` remstr is OMITTED from restore —
-                    // a real, narrow quirk (checked by VALUE, not by
-                    // whether the source wrote anything at all) — see
-                    // this variant's own doc.
-                    if !matches!(r.as_ref(), Expr::Null) {
-                        r.restore_into_with_context(out, context);
-                        out.push(' ');
-                    }
+                    r.restore_into_with_context(out, context);
+                    out.push(' ');
                     restore_keyword(out, "FROM ", context);
                 }
                 expr.restore_into_with_context(out, context);

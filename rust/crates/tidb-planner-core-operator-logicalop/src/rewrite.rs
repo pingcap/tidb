@@ -838,6 +838,7 @@ impl OwnedRewrite for PredicatePushDown<'_, '_> {
                 let predicates = apply_predicate_simplification(self.ctx, predicates, true, None);
                 // Go adds the `tidb_shard()` prefix for shard indexes here.
                 let predicates = op.add_prefix_4_shard_indexes(
+                    self.ctx.eval_context,
                     predicates,
                     self.ctx.estimator_options.regard_null_as_point,
                 );

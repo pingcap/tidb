@@ -49,6 +49,7 @@
 //! `tidb_ast::Expr`-typed port under `tidb-executor` moves TO: retargeting it
 //! onto the expression tree moves it toward Go, not away from it.
 
+use tidb_exprctx::Columns;
 use tidb_expr::expression::{is_null_rejected as prove_null_rejected, Expression};
 
 /// Whether `predicate` rejects every row in which the column with unique id
@@ -57,8 +58,8 @@ use tidb_expr::expression::{is_null_rejected as prove_null_rejected, Expression}
 /// This is the single-column shape: a UNIQUE-key promotion asks about one
 /// nullable key member at a time (Go `FDSet.MakeNotNull` fed from
 /// `ExtractNotNullFromConds`).
-pub fn is_null_rejected(predicate: &Expression, column_id: i64) -> bool {
-    prove_null_rejected(&[column_id], predicate)
+pub fn is_null_rejected(ctx: &dyn Columns, predicate: &Expression, column_id: i64) -> bool {
+    prove_null_rejected(ctx, &[column_id], predicate)
 }
 
 /// Whether `predicate` rejects a row after EVERY column in `nullified` becomes
@@ -70,8 +71,8 @@ pub fn is_null_rejected(predicate: &Expression, column_id: i64) -> bool {
 /// multi-column child is one synthetic column -- the two are not equivalent,
 /// because a predicate may reject the pair while rejecting neither member
 /// alone.
-pub fn is_null_rejected_by(predicate: &Expression, nullified: &[i64]) -> bool {
-    prove_null_rejected(nullified, predicate)
+pub fn is_null_rejected_by(ctx: &dyn Columns, predicate: &Expression, nullified: &[i64]) -> bool {
+    prove_null_rejected(ctx, nullified, predicate)
 }
 
 /// Go `util.ResetNotNullFlag(schema, start, end)`
@@ -131,7 +132,7 @@ mod tests {
 
     /// Does the predicate prove `a` NOT NULL?
     fn rejects(predicate: &Expression) -> bool {
-        is_null_rejected(predicate, A)
+        is_null_rejected(&tidb_exprctx::NoColumns, predicate, A)
     }
 
     /// The recording's own boundary, from
@@ -215,15 +216,15 @@ mod tests {
     #[test]
     fn rejects_over_a_whole_nullified_schema() {
         let schema = [A, B];
-        assert!(is_null_rejected_by(
+        assert!(is_null_rejected_by(&tidb_exprctx::NoColumns, 
             &call("gt", vec![column(B), int(3)]),
             &schema
         ));
-        assert!(!is_null_rejected_by(
+        assert!(!is_null_rejected_by(&tidb_exprctx::NoColumns, 
             &call("gt", vec![column(B), int(3)]),
             &[A]
         ));
-        assert!(!is_null_rejected_by(
+        assert!(!is_null_rejected_by(&tidb_exprctx::NoColumns, 
             &call("isnull", vec![column(B)]),
             &schema
         ));

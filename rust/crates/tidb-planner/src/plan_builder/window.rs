@@ -864,16 +864,16 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         fields: &mut Vec<ProjectionField>,
         names: &[FieldName],
     ) -> Result<(), PlanError> {
-        let mut position = 0;
-        while position < fields.len() {
+        // Go ranges over the select list as it was: the auxiliary fields this
+        // appends are not walked. A window function inside an aggregate is
+        // one of those, and stays to be refused.
+        for position in 0..fields.len() {
             if !has_window_flag(&fields[position].expr) {
-                position += 1;
                 continue;
             }
             let mut expr = fields[position].expr.clone();
             self.resolve_window_expr_columns(&mut expr, fields, names, None, false)?;
             fields[position].expr = expr;
-            position += 1;
         }
         // `:3069` `for _, spec := range sel.WindowSpecs`: a named spec is
         // resolved whether or not any function uses it.
@@ -980,7 +980,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             let Expr::Column(path) = node else {
                 return false;
             };
-            if super::find_field_name(names, path).is_some() {
+            if let Some(resolved) = super::find_field_name(names, path) {
                 // Go master maps an already-projected column in place without
                 // appending a select field. Rebind to the existing field when
                 // one carries this column: appending a duplicate leaked an
@@ -989,11 +989,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 // carries yet (wildcard expansion edges) is appended.
                 for (existing_index, field) in fields.iter().enumerate() {
                     if let Expr::Column(existing) = &field.expr {
-                        // Compare the bare column name: a spec may qualify the
-                        // column differently from the select list, but name
-                        // resolution in one query block makes the reference
-                        // unambiguous.
-                        if existing.last() == path.last() {
+                        // The two may qualify the column differently, so
+                        // compare what the names resolve to.
+                        if super::find_field_name(names, existing) == Some(resolved) {
                             marker::substitute(
                                 node,
                                 PlanMarker::new(MarkerKind::Column, existing_index),

@@ -7326,11 +7326,12 @@ fn build_mem_index_merge_reader(
     let conditions = resolve_expressions(&conditions, schema)?;
     let table_meta = table.meta();
     let table_info = table.read_meta();
-    let columns = merge
+    // Under static pruning the reader's table is one partition.
+    let (columns, physical_table_id) = merge
         .table_plan
         .as_deref()
         .and_then(embedded_table_scan)
-        .map(|scan| scan.columns.clone())
+        .map(|scan| (scan.columns.clone(), scan.physical_table_id))
         .ok_or_else(|| DriverError::unsupported("an index merge's table plan has no table scan"))?;
     // Go `partitionTableMode`, `prunedPartitions` and a global index's
     // `partitionIDMap`.
@@ -7378,7 +7379,6 @@ fn build_mem_index_merge_reader(
             })
             .collect();
     let is_intersection = merge.is_intersection_type;
-    let physical_table_id = table.table_id();
     let ctx = ctx.clone();
     Ok(Box::new(move |_child: &mut dyn Executor, compare: &crate::union_scan::CompareExec| {
         let internal = |error: crate::mem_reader::MemReaderError| crate::ExecError::internal(format!("{error:?}"));

@@ -1234,7 +1234,7 @@ fn exhaust_physical_plans(
             // the table, which is costly for wide tables. ... compute them
             // lazily, at most once per call."
             let constant_cols = std::cell::OnceCell::new();
-            let get_constant_cols = || constant_cols.get_or_init(|| plan.extract_fd().constant_cols()).clone();
+            let get_constant_cols = || constant_cols.get_or_init(|| plan.extract_fd(ctx.expression_evaluator.expr_ctx()).constant_cols()).clone();
             let all_join_candidates = crate::find_best_task::exhaust_join(
                 &reduced,
                 prop,
@@ -2390,6 +2390,13 @@ impl OrderMatch {
     pub(super) fn matched(&self) -> bool {
         self.result.matched()
     }
+
+    /// Go `convertToBatchPointGet`: "we don't try to satisfy the sort
+    /// property with an extra merge sort", which more than one point needs.
+    fn allows_point_get(&self, points: usize) -> bool {
+        points == 1
+            || self.result != tidb_planner_property::PhysicalPropMatchResult::MatchedNeedMergeSort
+    }
 }
 
 /// Go `matchProperty`'s sort-item walk over `idxCols` (Cases 1-4) and the
@@ -2514,9 +2521,13 @@ pub(super) fn property_range_groups(
 /// one group. Go collects a map's values, so its group order is
 /// unspecified; the first-appearance order used here is one valid order.
 ///
+/// The grouping holds only where those columns have one value in each range.
+/// New parameters can break that: `c = ? OR c = ?` has two point ranges for
+/// (1, 3) and one range [1,2] for (1, 2).
+///
 /// # Errors
-/// A range narrower than its group columns (Go's index panics), or a value
-/// that does not encode.
+/// A range that is not a point on a group column, with which a cached plan is
+/// abandoned and the statement planned again; or a value that does not encode.
 pub fn group_ranges_by_cols(
     ranges: &[tidb_ranger::types::Range],
     group_by_col_idxs: &[usize],
@@ -2526,8 +2537,10 @@ pub fn group_ranges_by_cols(
     for range in ranges {
         let datums = group_by_col_idxs
             .iter()
-            .map(|index| {
-                range.low_val.get(*index).cloned().ok_or_else(|| "a grouped range is narrower than its group columns".to_owned())
+            .map(|&index| {
+                range_col_is_point(range, index)
+                    .then(|| range.low_val[index].clone())
+                    .ok_or_else(|| format!("unexpected range {} when grouping by index column {index}", range.to_display_string()))
             })
             .collect::<Result<Vec<_>, _>>()?;
         // We just use it to group the values, so any time zone is ok.
@@ -2539,6 +2552,16 @@ pub fn group_ranges_by_cols(
         groups[position].push(range.clone());
     }
     Ok(groups)
+}
+
+/// Go `rangeColIsPoint`: whether the range restricts index column `index` to
+/// one value.
+fn range_col_is_point(range: &tidb_ranger::types::Range, index: usize) -> bool {
+    let (Some(low), Some(high)) = (range.low_val.get(index), range.high_val.get(index)) else {
+        return false;
+    };
+    let collation = range.collators.get(index).copied().unwrap_or(tidb_charset::Collation::Binary);
+    matches!(low.compare(high, collation), Ok(std::cmp::Ordering::Equal))
 }
 
 /// The ranges Case 3 may group. A correlated access condition's ranges are
@@ -4365,6 +4388,7 @@ fn find_best_task_4_logical_data_source_paths(
                 });
                 let convertable_schema = is_point_get_convertable_schema(ds, ranges.len() == 1);
                 if prop.index_join_prop.is_none()
+                    && order_match.allows_point_get(ranges.len())
                     && ctx.enable_point_get_conversion
                     && convertable_schema
                     // Go: a point get cannot read the commit timestamp.
@@ -5261,6 +5285,7 @@ fn find_best_task_4_logical_data_source_paths(
                 if prop.index_join_prop.is_none()
                     && ctx.enable_point_get_conversion
                     && is_point_get_convertable_schema(ds, ranges.len() == 1)
+                    && order_match.allows_point_get(ranges.len())
                     // Go `convertToPointGet`: a partitioned table converts
                     // one range (the executor routes the key to its
                     // partition, a global index carries it), and a batch

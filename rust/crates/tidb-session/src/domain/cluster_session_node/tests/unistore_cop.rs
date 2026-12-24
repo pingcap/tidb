@@ -106,6 +106,7 @@ mod repair_table;
 mod schema_in_transaction;
 mod schema_read_only;
 mod storage_class_interval;
+mod select_answers;
 mod stored_rows;
 mod ttl_scan_planner_contracts;
 mod select_clauses;

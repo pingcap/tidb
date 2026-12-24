@@ -1049,7 +1049,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// # Errors
     ///
     /// `ErrWindowInvalidWindowFuncUse` for a window call written in HAVING,
-    /// and `ErrUnknownColumn` for a name no scope resolves.
+    /// `ErrWindowInvalidWindowFuncAliasUse` for the alias of a select field
+    /// that contains one, and `ErrUnknownColumn` for a name no scope resolves.
     pub fn resolve_having_and_order_by(
         &mut self,
         having: &mut Expr,
@@ -1165,6 +1166,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // `resolveFieldsFirst`: HAVING resolves the select list first.
             match resolve_from_select_fields(&path, &fields[..old_len], false) {
                 Ok(Some(index)) => {
+                    if has_window_flag(&fields[index].expr) {
+                        error = Some(PlanError::from(
+                            tidb_plannererrors::ERR_WINDOW_INVALID_WINDOW_FUNC_ALIAS_USE
+                                .gen_with_stack_by_args(&[path.last().map_or("", |name| name.as_ref()).into()]),
+                        ));
+                        return true;
+                    }
                     marker::substitute(node, PlanMarker::new(MarkerKind::Column, index));
                     return true;
                 }

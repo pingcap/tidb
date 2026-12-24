@@ -1,0 +1,489 @@
+## a_filter_above_a_scalar_aggregate
+create table t(c0 int, c1 varchar(10))
+insert into t values(1,'x'),(2,'y')
+create table e(a int)
+select * from (select count(*) c from t) d where uuid()=''
+=> RS 
+select * from (select max(c0) m from t) d where rand()>2
+=> RS 
+select * from (select max(c0) m from t) d where sleep(0)
+=> RS 
+insert into e select 7 from (select max(c0) m from t) d where inet_aton('')
+select * from e
+=> RS 
+select * from (select c1, max(c0) m from t group by c1) d where rand()>2
+=> RS 
+select count(*) c from t having rand()>2
+=> RS 
+## batch_point_get_order
+create table t(id int primary key,a int,b int,c int,unique key iab(a,b))
+insert into t values(1,1,10,0),(2,1,20,0),(3,2,5,0),(4,2,15,0),(5,3,1,0),(6,3,12,0)
+select a,b from t where (a,b) in ((1,10),(2,5),(3,1)) order by b limit 1
+=> RS 3|1
+select a,b from t where (a,b) in ((1,10),(2,5),(3,1)) order by b desc limit 1
+=> RS 1|10
+select a,b from t where a in (1,2) and b in (10,5) order by b limit 1
+=> RS 2|5
+select a,b,c from t where (a,b) in ((1,10),(2,5),(3,1)) order by b
+=> RS 3|1|0;2|5|0;1|10|0
+select a,b from t where (a,b) in ((1,10),(2,5),(3,1)) order by a desc limit 1
+=> RS 3|1
+create table c(a int,b int,primary key(a,b) clustered)
+insert into c select a,b from t
+select a,b from c where (a,b) in ((1,10),(2,5),(3,1)) order by b limit 1
+=> RS 3|1
+select a,b from c where (a,b) in ((1,10),(2,5),(3,1)) order by b desc
+=> RS 1|10;2|5;3|1
+select a,b from c where a in (1,2) and b in (10,5) order by b limit 1
+=> RS 2|5
+## cached_merge_sort_ranges
+create table t(id int primary key,a int,b int,c int,key iab(a,b))
+insert into t values(1,1,30,0),(2,1,40,0),(3,2,25,0),(4,2,35,0),(5,3,21,0),(6,3,32,0)
+prepare s from 'select b from t where a = ? or a = ? order by b limit 2'
+set @a=1,@b=3
+execute s using @a,@b
+=> RS 21;30
+execute s using @a,@b
+=> RS 21;30
+set @b=2
+execute s using @a,@b
+=> RS 25;30
+select @@last_plan_from_cache
+=> RS 0
+set @b=1
+execute s using @a,@b
+=> RS 30;40
+create table c(id int,a int,b int,primary key(a,b) clustered)
+insert into c values(1,1,30),(2,1,40),(3,2,25),(4,2,35),(5,3,21),(6,3,32)
+prepare s2 from 'select b,a from c where a = ? or a = ? order by b limit 2'
+set @a=1,@b=3
+execute s2 using @a,@b
+=> RS 21|3;30|1
+execute s2 using @a,@b
+=> RS 21|3;30|1
+set @b=2
+execute s2 using @a,@b
+=> RS 25|2;30|1
+select x.id,(select group_concat(b) from (select b from t where t.a in (x.a,x.a+1) order by b limit 2) y) from t x order by 1
+=> RS 1|25,30;2|25,30;3|21,25;4|21,25;5|21,32;6|21,32
+## cached_multi_valued_index
+create table gc(a int, c json, key mv((cast(c->'$[*]' as signed array))))
+insert into gc values(1,'[1,2]'),(2,'[2,3]'),(3,'[]')
+prepare s from 'select a from gc where ? member of (c->''$[*]'') order by a'
+set @a=1
+execute s using @a
+=> RS 1
+execute s using @a
+=> RS 1
+set @a=3
+execute s using @a
+=> RS 2
+select @@last_plan_from_cache
+=> RS 1
+prepare s2 from 'select /*+ use_index_merge(gc) */ a from gc where ? member of (c->''$[*]'') and a>? order by a'
+set @a=1,@b=0
+execute s2 using @a,@b
+=> RS 1
+set @a=2
+execute s2 using @a,@b
+=> RS 1;2
+prepare s3 from 'select /*+ use_index_merge(gc) */ a from gc where json_overlaps(c->''$[*]'',?) order by a'
+set @a='[1]'
+execute s3 using @a
+=> RS 1
+set @a='[3]'
+execute s3 using @a
+=> RS 2
+select @@last_plan_from_cache
+=> RS 0
+prepare s4 from 'select /*+ use_index_merge(gc) */ a from gc where json_contains(c->''$[*]'',?) order by a'
+set @a='[1]'
+execute s4 using @a
+=> RS 1
+set @a='[3]'
+execute s4 using @a
+=> RS 2
+## cached_shard_index
+create table s1 (id int primary key, a int, b int, unique key uk((tidb_shard(a)), a))
+insert into s1 values (1,1,1),(2,2,2),(3,3,3),(4,100,4),(5,200,5)
+prepare st from 'select * from s1 where a in (?,?) order by id'
+set @a=100,@b=200,@c=1,@d=3
+execute st using @a,@b
+=> RS 4|100|4;5|200|5
+execute st using @c,@d
+=> RS 1|1|1;3|3|3
+select @@last_plan_from_cache
+=> RS 0
+prepare s3 from 'select * from s1 where a in (?,3) order by id'
+execute s3 using @a
+=> RS 3|3|3;4|100|4
+execute s3 using @c
+=> RS 1|1|1;3|3|3
+prepare up from 'update s1 set b=b+100 where a in (?,?)'
+execute up using @a,@b
+execute up using @c,@d
+select * from s1 order by id
+=> RS 1|1|101;2|2|2;3|3|103;4|100|104;5|200|105
+create table t1(id int)
+insert into t1 values(1),(2),(3),(4),(5)
+prepare j from 'select t1.id from t1 join s1 s on t1.id=s.id where s.a in (?,?) order by 1'
+execute j using @a,@b
+=> RS 4;5
+execute j using @c,@d
+=> RS 1;3
+set tidb_enable_non_prepared_plan_cache=1
+select id from s1 where a in (1,3) order by id
+=> RS 1;3
+select id from s1 where a in (100,200) order by id
+=> RS 4;5
+prepare de from 'delete from s1 where a in (?,?)'
+execute de using @a,@b
+execute de using @c,@d
+select id from s1 order by id
+=> RS 2
+## equal_constants_are_cast
+create table t(a int, c decimal(10,2), tm time, bi bigint unsigned, d date, key(c))
+insert into t values(1,1,'10:00:00',1,'2020-02-29')
+select a from t where c=1 and length(c)=4
+=> RS 1
+select a from t where c=1 and concat(c,'')='1.00'
+=> RS 1
+select a from t where tm='100000' and length(tm)=8
+=> RS 1
+select a from t where bi=1 and bi-2 > 0
+=> ERR 1690 BIGINT UNSIGNED value is out of range in '(1 - 2)'
+select a from t where d='2020-02-29' and d >= 20200301
+=> RS 
+select a from t where d='2020-02-29' and d in (20200229)
+=> RS 1
+select x.a from t x join t y on concat(x.c,'')='1.00' and y.a=1 where x.c=1
+=> RS 1
+select x.a,y.a from t x left join t y on x.c=y.c and length(y.c)=4 where x.c=1
+=> RS 1|1
+select a from t where c=1.001 and length(c)=4
+=> RS 
+select a from t where bi='1' and concat(bi,'x')='1x'
+=> RS 1
+## equal_constants_by_collation
+create table t(a int, ch char(5), g varchar(5) collate utf8mb4_general_ci, n int)
+insert into t values(1,'a','A',1)
+select a from t where ch='a ' and ch='a'
+=> RS 1
+select a from t where g='a' and g='A'
+=> RS 1
+select a from t where g='a' and g='b'
+=> RS 
+select a from t where n=1 and n='1'
+=> RS 1
+select a from t where n=1 and n=1.0
+=> RS 1
+select x.a,y.a from t x left join t y on x.a=y.a and y.ch='a ' and y.ch='a'
+=> RS 1|1
+select x.a,y.a from t x left join t y on x.a=y.a and y.g='a' and y.g='A'
+=> RS 1|1
+## group_concat_order_by_enum
+create table g(id int, e enum('b','a','1','A'), st set('z','y','x'))
+insert into g values(1,'b','z'),(2,'a','y'),(3,'1','z,y'),(4,'A','x')
+select group_concat(e order by e) from g
+=> RS b,a,1,A
+select group_concat(e order by e desc) from g
+=> RS A,1,a,b
+select group_concat(distinct e order by e) from g
+=> RS b,a,1,A
+select group_concat(st order by st separator '|') from g
+=> RS z|y|z,y|x
+select group_concat(st order by st desc separator '|') from g
+=> RS x|z,y|y|z
+select group_concat(id order by e,st) from g
+=> RS 1,2,3,4
+select group_concat(id order by st desc) from g
+=> RS 4,3,2,1
+set group_concat_max_len=4
+select group_concat(id order by e) from g
+=> RS 1,2,
+## grouping_calls_differ
+create table t(a int,b int)
+insert into t values(1,2)
+select distinct grouping(a) ga, grouping(b) gb from t group by a,b with rollup order by ga,gb
+=> RS 0|0;0|1;1|1
+select distinct grouping(b) gb, grouping(a) ga from t group by a,b with rollup order by ga,gb
+=> RS 0|0;1|0;1|1
+select ga,gb,count(*) from (select grouping(a) ga, grouping(b) gb from t group by a,b with rollup) x group by ga,gb order by 1,2
+=> RS 0|0|1;0|1|1;1|1|1
+select grouping(a) ga, grouping(b) gb from t group by a,b with rollup intersect select 0,1
+=> RS 0|1
+select grouping(a,b), grouping(b,a) from t group by a,b with rollup order by 1,2
+=> RS 0|0;1|2;3|3
+prepare p from 'select distinct grouping(a) ga, grouping(b) gb from t group by a,b with rollup order by ga,gb'
+execute p
+=> RS 0|0;0|1;1|1
+execute p
+=> RS 0|0;0|1;1|1
+## in_subquery_matches_once
+create table h(id int, s date)
+insert into h values(1,'2020-01-01')
+create table k(id int, s varchar(20))
+insert into k values(1,'2020-01-01'),(1,'20200101'),(1,'2020-1-1')
+select * from h where (id,s) in (select id,s from k)
+=> RS 1|2020-01-01
+create table o(a int, b int, s varchar(10))
+create table i(a int, b int, c varchar(10))
+insert into o values(1,1,'x'),(2,2,'y')
+insert into i values(0,1,'x'),(0,1,'X'),(0,1,'x')
+select count(*) from o where (a,0) in (select b,a from i)
+=> RS 1
+select count(*) from o where (a,'0') in (select b,a from i)
+=> RS 1
+select a from o where (a, s collate utf8mb4_general_ci) in (select b,c from i)
+=> RS 1
+create table d2(a int, b int)
+insert into d2 select a,5 from o where (a,'0') in (select b,a from i)
+select * from d2
+=> RS 1|5
+select count(*) from o where a in (select b from i)
+=> RS 1
+select count(*) from o where (a,s) in (select b,c from i)
+=> RS 1
+select count(*) from o where a in (select b+0.0 from i)
+=> RS 1
+## index_merge_of_one_partition
+create table t(a int,b int,c int,d int,key gb(b) global,key gc(c) global) partition by hash(a) partitions 4
+insert into t values(1,1,1,0),(2,1,1,0),(3,1,1,0),(4,1,1,0),(7,1,1,0),(8,1,1,0),(5,1,2,0),(9,1,1,0)
+select /*+ use_index_merge(t,gb,gc) */ count(*) from t partition(p1) where b=1 and c=1
+=> RS 2
+select /*+ use_index_merge(t,gb,gc) */ a from t partition(p1) where b=1 and c=1 order by a
+=> RS 1;9
+select /*+ use_index_merge(t,gb,gc) */ count(*) from t partition(p1) where b=1 or c=1
+=> RS 3
+update /*+ use_index_merge(t,gb,gc) */ t partition(p1) set d=d+100 where b=1 and c=1
+begin
+insert into t values(13,1,1,0),(14,1,1,0)
+select /*+ use_index_merge(t,gb,gc) */ a from t partition(p1) where b=1 and c=1 order by a
+=> RS 1;9;13
+rollback
+delete /*+ use_index_merge(t,gb,gc) */ from t partition(p1) where b=1 and c=1
+select a,d from t order by a
+=> RS 2|0;3|0;4|0;5|0;7|0;8|0
+## index_merge_virtual_column
+create table v(id int primary key,x int,y int,c int,d int,e bigint as (c+100) virtual,key(c),key(d))
+insert into v(id,x,y,c,d) values(1,11,21,31,41),(2,12,22,32,42),(3,13,23,33,43)
+select /*+ use_index_merge(v) */ y,e from v where c=31 or d=42 order by 1
+=> RS 21|131;22|132
+select /*+ use_index_merge(v) */ max(e) from v where c=31 or d=42
+=> RS 132
+select /*+ use_index_merge(v) */ e+0 from v where c=31 or d=42 order by 1
+=> RS 131;132
+select /*+ use_index_merge(v) */ e,count(*) from v where c=31 or d=42 group by e order by 1
+=> RS 131|1;132|1
+begin
+insert into v(id,x,y,c,d) values(9,19,29,31,2)
+select /*+ use_index_merge(v) */ y,e from v where c=31 or d=42 order by 1
+=> RS 21|131;22|132;29|131
+select /*+ use_index_merge(v) */ id from v where (c=31 or d=42) and e=131 order by 1
+=> RS 1;9
+rollback
+## json_join_keys
+create table e(x json,k int)
+insert into e values('9007199254740993',5),('9007199254740992',6),('9007199254740992.0',7),('0',8),('-0.0',9),('1',10),(null,11),('"a"',12),('[1,2]',13),('{"a":1}',14)
+select k from e where x not in (select x from e where k=5) order by k
+=> RS 6;7;8;9;10;12;13;14
+select k from e where x not in (select x from e where k=8) order by k
+=> RS 5;6;7;9;10;12;13;14
+select a.k,b.k from e a join e b on a.x<=>b.x order by 1,2
+=> RS 5|5;6|6;6|7;7|6;7|7;8|8;9|9;10|10;11|11;12|12;13|13;14|14
+select a.k,b.k from e a join e b on a.x=b.x order by 1,2
+=> RS 5|5;6|6;6|7;7|6;7|7;8|8;9|9;10|10;12|12;13|13;14|14
+select a.k,b.k from e a left join e b on a.x=b.x and b.k<8 order by 1,2
+=> RS 5|5;6|6;6|7;7|6;7|7;8|NULL;9|NULL;10|NULL;11|NULL;12|NULL;13|NULL;14|NULL
+select a.k from e a where a.x in (select x from e) order by 1
+=> RS 5;6;7;8;9;10;12;13;14
+select a.k from e a where not exists (select 1 from e b where a.x=b.x and b.k<8) order by 1
+=> RS 8;9;10;11;12;13;14
+select count(*) from (select x from e where k<8 intersect select x from e where k<8) t
+=> RS 2
+select count(*) from (select x from e except select x from e where k=5) t
+=> RS 8
+set tidb_hash_join_version='legacy'
+select a.k from e a where a.x in (select x from e) order by 1
+=> RS 5;6;7;8;9;10;12;13;14
+select a.k,b.k from e a join e b on a.x=b.x order by 1,2
+=> RS 5|5;6|6;6|7;7|6;7|7;8|8;9|9;10|10;12|12;13|13;14|14
+select a.k,b.k from e a left join e b on a.x=b.x and b.k<8 order by 1,2
+=> RS 5|5;6|6;6|7;7|6;7|7;8|NULL;9|NULL;10|NULL;11|NULL;12|NULL;13|NULL;14|NULL
+select a.k from e a where not exists (select 1 from e b where a.x=b.x and b.k<8) order by 1
+=> RS 8;9;10;11;12;13;14
+select k from e where x not in (select x from e where k=5) order by k
+=> RS 6;7;8;9;10;12;13;14
+## lateral_aggregates_keep_outer_rows
+create table t1(a int primary key, b int, c int)
+create table t2(a int, b int, d int, key(a))
+insert into t1 values(1,1,1),(2,2,2),(3,null,3),(4,4,null)
+insert into t2 values(1,1,10),(2,5,20),(5,2,50),(1,3,11)
+select * from t1, lateral (select max(d) m from t2 where t2.a=t1.a) x order by 1
+=> RS 1|1|1|11;2|2|2|20;3|NULL|3|NULL;4|4|NULL|NULL
+select * from t1 join lateral (select sum(d) m from t2 where t2.a=t1.a and t2.b>1) x order by 1
+=> RS 1|1|1|11;2|2|2|20;3|NULL|3|NULL;4|4|NULL|NULL
+select * from t1, lateral (select count(*) m from t2 where t2.a=t1.a) x order by 1
+=> RS 1|1|1|2;2|2|2|1;3|NULL|3|0;4|4|NULL|0
+select * from t1, lateral (select max(d) m from t2 where t2.a=t1.a) x where x.m is null order by 1
+=> RS 3|NULL|3|NULL;4|4|NULL|NULL
+select * from t1, lateral (select max(d) m from t2 where t2.a=t1.a) x, lateral (select min(d) n from t2 where t2.b=t1.b) y order by 1
+=> RS 1|1|1|11|10;2|2|2|20|50;3|NULL|3|NULL|NULL;4|4|NULL|NULL|NULL
+select * from t1 join lateral (select max(d) m from t2 where t2.a=t1.a) x on true order by 1
+=> RS 1|1|1|11;2|2|2|20;3|NULL|3|NULL;4|4|NULL|NULL
+update t1 join lateral (select max(d) m from t2 where t2.a=t1.a) x set t1.c=x.m
+select * from t1 order by 1
+=> RS 1|1|11;2|2|20;3|NULL|NULL;4|4|NULL
+## like_keeps_its_column
+create table t(a int, s varchar(10) collate utf8mb4_general_ci, b varchar(10) collate utf8mb4_0900_bin)
+insert into t values(1,'b','b'),(2,'B ','b '),(3,'b ','B'),(4,'bb','bb')
+select x.a,y.a from t x join t y on x.s=y.s where y.s like '_' order by 1,2
+=> RS 1|1;2|1;3|1
+select x.a,y.a from t x join t y on x.s=y.s where y.s not like '_' order by 1,2
+=> RS 1|2;1|3;2|2;2|3;3|2;3|3;4|4
+select x.a,y.a from t x join t y on x.s=y.s where y.s ilike '_' order by 1,2
+=> RS 1|1;2|1;3|1
+select x.a,y.a from t x left join t y on x.s=y.s and x.s like '_' order by 1,2
+=> RS 1|1;1|2;1|3;2|NULL;3|NULL;4|NULL
+select a from t x where exists(select 1 from t y where x.s=y.s and y.s like '_') order by 1
+=> RS 1;2;3
+select x.a,y.a from t x join t y on x.b=y.b where y.b like '_' order by 1,2
+=> RS 1|1;3|3
+select a from t where s='b' and s like '_' order by 1
+=> RS 1
+## outer_join_filter_uses_the_session
+create table n1 (id int primary key, a int)
+create table n2 (id int primary key, a int, b int, s varchar(20), d datetime)
+insert into n1 values (1,1),(2,2),(3,3)
+insert into n2 values (1,1,5,'x','2020-01-01')
+select n1.id,n2.id from n1 left join n2 on n1.a=n2.a where coalesce(n2.s, database()) = 'test' order by 1
+=> RS 2|NULL;3|NULL
+set time_zone='+08:00'
+select n1.id,n2.id from n1 left join n2 on n1.a=n2.a where hour(from_unixtime(ifnull(n2.b, 0))) = 8 order by 1
+=> RS 1|1;2|NULL;3|NULL
+set @@timestamp=100
+select n1.id,n2.id from n1 left join n2 on n1.a=n2.a where unix_timestamp(coalesce(n2.d, now())) = 100 order by 1
+=> RS 2|NULL;3|NULL
+## static_partition_index_merge
+create table q(id int primary key,a int,b int,key(a),key(b)) partition by hash(id) partitions 3
+insert into q values(1,1,1),(2,2,2),(3,3,3),(4,4,4),(5,5,5)
+set tidb_partition_prune_mode='static'
+begin
+insert into q values(6,6,6),(7,7,7)
+update q set a=9 where id=2
+select /*+ use_index_merge(q) */ * from q where a=6 or b=2 order by id
+=> RS 2|9|2;6|6|6
+select /*+ use_index_merge(q) */ * from q where a=6 and b=6 order by id
+=> RS 6|6|6
+update /*+ use_index_merge(q) */ q set b=100 where a=6 or b=2
+select * from q order by id
+=> RS 1|1|1;2|9|100;3|3|3;4|4|4;5|5|5;6|6|100;7|7|7
+commit
+select * from q order by id
+=> RS 1|1|1;2|9|100;3|3|3;4|4|4;5|5|5;6|6|100;7|7|7
+## trim_of_null
+create table t(s varchar(20))
+insert into t values(' x ')
+create view v1 as select concat('[',trim(leading null from s),']') as x from t
+select x from v1
+=> RS NULL
+create view v2 as select concat('[',trim(null from s),']') as x from t
+select x from v2
+=> RS NULL
+create view v3 as select concat('[',trim(both from s),']') as x from t
+select x from v3
+=> RS [x]
+create view v4 as select concat('[',trim(trailing ' ' from s),']') as x, concat('[',trim(s),']') y from t
+select * from v4
+=> RS [ x]|[x]
+select view_definition from information_schema.views where table_schema='test' order by table_name
+=> RS SELECT CONCAT(_UTF8MB4'[', TRIM(LEADING NULL FROM `s`), _UTF8MB4']') AS `x` FROM `test`.`t`;SELECT CONCAT(_UTF8MB4'[', TRIM(NULL FROM `s`), _UTF8MB4']') AS `x` FROM `test`.`t`;SELECT CONCAT(_UTF8MB4'[', TRIM(BOTH _UTF8MB4' ' FROM `s`), _UTF8MB4']') AS `x` FROM `test`.`t`;SELECT CONCAT(_UTF8MB4'[', TRIM(TRAILING _UTF8MB4' ' FROM `s`), _UTF8MB4']') AS `x`,CONCAT(_UTF8MB4'[', TRIM(`s`), _UTF8MB4']') AS `y` FROM `test`.`t`
+create table gt(s varchar(20), g varchar(20) as (trim(leading null from s)))
+insert into gt(s) values(' y ')
+select * from gt
+=> RS  y |NULL
+## vector_join_keys
+create table v(x vector(2),k int)
+insert into v values('[0,1]',1),('[-0,1]',2),('[1,1]',3)
+select k from v where x not in (select x from v where k=1) order by k
+=> RS 2;3
+select a.k,b.k from v a join v b on a.x<=>b.x order by 1,2
+=> RS 1|1;2|2;3|3
+set tidb_hash_join_version='legacy'
+select a.k,b.k from v a join v b on a.x=b.x order by 1,2
+=> RS 1|1;2|2;3|3
+select a.k from v a where a.x in (select x from v) order by 1
+=> RS 1;2;3
+## window_alias_in_having
+create table t(a int, b int)
+insert into t values(1,2),(2,3)
+select a, sum(b) over () r from t having r>1 order by a
+=> ERR 3594 You cannot use the alias 'r' of an expression containing a window function in this context.'
+select a, sum(b) over () r from t having a>1 order by a
+=> RS 2|3
+select a, sum(b) over () a from t having a>1 order by a
+=> ERR 3594 You cannot use the alias 'a' of an expression containing a window function in this context.'
+select a, 1+sum(b) over () r from t having r>1
+=> ERR 3594 You cannot use the alias 'r' of an expression containing a window function in this context.'
+select b, sum(b) over () r from t group by b having r>1
+=> ERR 3594 You cannot use the alias 'r' of an expression containing a window function in this context.'
+select a, sum(b) over () r from t having t.b>1 order by a
+=> ERR 1054 Unknown column 't.b' in 'having clause'
+select a, sum(b) over () r from t having max(r)>1
+=> ERR 8123 In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column 'a'; this is incompatible with sql_mode=only_full_group_by
+select a, sum(b) over () r from t order by r
+=> RS 1|5;2|5
+select a, sum(b) over () b from t having b>1 order by a
+=> ERR 3594 You cannot use the alias 'b' of an expression containing a window function in this context.'
+select a, sum(b) over () b from t group by a,b having b>1 order by a
+=> RS 1|5;2|5
+select a, sum(b) over () b from t group by a,b having t.b>1 order by a
+=> RS 1|5;2|5
+select a, sum(b) over () r from t having exists(select 1 from t t2 where t2.a=r)
+=> RS 
+## window_columns_of_two_tables
+create table t(a int,b int)
+create table s(a int,b int,x int)
+insert into t values(1,1),(2,2),(3,2)
+insert into s values(1,5,1),(2,6,2),(3,7,1)
+select t.b, sum(s.b) over () r from t join s on t.a=s.a order by 1,2
+=> RS 1|18;2|18;2|18
+select t.b, row_number() over (partition by s.b order by s.x) r from t join s on t.a=s.a order by 1,2
+=> RS 1|1;2|1;2|1
+select t.a, rank() over (order by s.b) r from t join s on t.a=s.a order by 1,2
+=> RS 1|1;2|2;3|3
+select t.b, lag(s.b) over (order by t.a) r from t join s on t.a=s.a order by 1,2
+=> RS 1|NULL;2|5;2|6
+select t.b, sum(s.b) over w r from t join s on t.a=s.a window w as (order by s.x) order by 1,2
+=> RS 1|12;2|12;2|18
+select t.*, sum(s.b) over (order by t.a) r from t join s on t.a=s.a order by 1,2
+=> RS 1|1|5;2|2|11;3|2|18
+select t.a, rank() over (order by t.b,s.b) r from t join s on t.a=s.a order by 1,2
+=> RS 1|1;2|2;3|3
+select t.a, count(*) over (partition by t.b,s.b) r from t join s on t.a=s.a order by 1,2
+=> RS 1|1;2|1;3|1
+select t.b as b, sum(s.b) over (order by b) r from t join s on t.a=s.a order by 1,2
+=> ERR 1054 Unknown column 'b' in 'window order by'
+select t.b, sum(s.b) over (partition by t.b) r from t join s on t.a=s.a having r>5 order by 1,2
+=> ERR 3594 You cannot use the alias 'r' of an expression containing a window function in this context.'
+## year_against_a_date
+create table yr(id int primary key, c year, key k(c))
+insert into yr values (0,1901),(1,0),(2,2000),(3,2024),(4,2155),(5,null)
+select id from yr where c < date'2020-01-01' order by id
+=> RS 0;1;2;3;4
+select id from yr where c <= date'2020-01-01' order by id
+=> RS 0;1;2;3;4
+select id from yr where c > date'2020-01-01' order by id
+=> RS 
+select id from yr where c >= timestamp'2020-01-01 00:00:00' order by id
+=> RS 
+select id from yr where c < timestamp'2020-01-01 10:00:00' order by id
+=> RS 0;1;2;3;4
+select id from yr where c = date'2020-01-01' order by id
+=> RS 
+select id from yr where date'2020-01-01' > c order by id
+=> RS 0;1;2;3;4
+select id from yr where c < 2020.5 order by id
+=> RS 0;1;2
+select id from yr where c < '2020-01-01' order by id
+=> RS 0;1;2

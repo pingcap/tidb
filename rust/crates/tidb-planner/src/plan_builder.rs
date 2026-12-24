@@ -2468,6 +2468,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             outer_names: self.outer_names.clone(),
             // Go `inUpdateStmt || inDeleteStmt`.
             in_dml_stmt: self.in_update_or_delete_stmt,
+            building_cte: self.building_cte,
         }
     }
 
@@ -3469,10 +3470,15 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             let (inner, hint_flags) =
                 self.build_expression_subquery(&outer, subquery, SubQueryCtx::In)?;
             let inner = self.mask_subquery_result(inner, &outer)?;
-            let mut rewriter = self.expression_rewriter();
-            rewriter.ctx_stack_append(left.clone(), FieldName::default());
-            let plan = rewriter
-                .handle_in_subquery(outer, &left, inner, not, false, hint_flags, true)?;
+            let plan = {
+                let mut rewriter = self.expression_rewriter();
+                rewriter.ctx_stack_append(left.clone(), FieldName::default());
+                rewriter.handle_in_subquery(outer, &left, inner, not, false, hint_flags, true)?
+            };
+            if matches!(plan, LogicalPlan::Join(_)) {
+                // The join reads a DISTINCT.
+                self.mark_cte_recursive_forbidden_operator();
+            }
             return Ok((plan, true));
         }
         match expression {
@@ -5556,7 +5562,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // "delay the only-full-group-by-check in create view statement to
         // later query."
         if !self.is_create_view && self.new_only_full_group_by_check && self.only_full_group_by {
-            projection_group_check::check(&mut projection, fields, order_by_range)?;
+            projection_group_check::check(self.ctx, &mut projection, fields, order_by_range)?;
         }
         Ok((LogicalPlan::Projection(Box::new(projection)), exprs))
     }
@@ -5676,7 +5682,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .set_schema(Some(Schema::new(projection_columns)));
         projection.base.base.set_output_names(projection_names);
         if !self.is_create_view && self.new_only_full_group_by_check && self.only_full_group_by {
-            projection_group_check::check(&mut projection, fields, None)?;
+            projection_group_check::check(self.ctx, &mut projection, fields, None)?;
         }
         Ok(LogicalPlan::Projection(Box::new(projection)))
     }

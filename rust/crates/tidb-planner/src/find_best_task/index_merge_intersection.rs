@@ -16,7 +16,7 @@
 //! ordinary-index intersection and the multi-valued index paths.
 
 use crate::find_best_task::dispatch::DispatchContext;
-use crate::find_best_task::index_merge_union::merge_scan_stats;
+use crate::find_best_task::index_merge_union::{merge_scan_stats, push_index_partial};
 use tidb_planner_core_operator_logicalop::DataSource;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_planner_core_base::PlanError;
@@ -31,97 +31,29 @@ pub(super) fn build_prepared_index_merge_task(
     path: &tidb_planner_util::path::AccessPath,
     ctx: &DispatchContext<'_>,
 ) -> Result<Task, PlanError> {
-    let partials = &path.partial_index_paths;
-    let mut partial_plans_raw = Vec::with_capacity(partials.len());
+    let mut partial_plans_raw = Vec::with_capacity(path.partial_index_paths.len());
     // Go `globalRemainingFilters`: each partial's unpushable conditions, in
     // partial order, ahead of the table lookup's own.
     let mut partial_remaining = Vec::new();
     let output_rows = path.count_after_access().unwrap_or(0.0);
-    for partial in partials {
-        let source_index = partial.index_info().expect("an index merge partial reads an index");
+    for partial in &path.partial_index_paths {
+        let index = partial.index_info().expect("an index merge partial reads an index");
         let rows = partial
             .count_after_access()
             .unwrap_or(partial.ranges.len() as f64);
-        let schema_columns =
-            crate::find_best_task::index_merge_union::partial_index_schema(ds, partial, ctx)?;
-        let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
-            ctx.allocator,
-            "IndexRangeScan",
-            ds.base.base.query_block_offset(),
-        );
-        base.base.set_stats(Some(merge_scan_stats(ds, rows, ctx)));
-        base.base
-            .set_schema(Some(tidb_expr::schema::Schema::new(schema_columns.clone())));
-        if let Some(reason) = &path.noncacheable_reason {
-            base.base.set_noncacheable_reason(reason);
-        }
-        let mut partial_plan = PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
-        // Go `UsedStatsInfo = GetUsedStatsInfo(false).GetUsedInfo(id)`.
-        used_stats_info: ctx.used_stats_recorder.and_then(|recorder| recorder.used_info(ds.physical_table_id)),
-        range_info: String::new(),
-        table: ds.table_info.clone(),
-        index: Some(source_index.clone()),
-        columns: crate::find_best_task::index_merge_union::data_source_column_infos(ds),
-        need_common_handle: ds.is_common_handle(),
-            by_items: Vec::new(),
-            group_by_col_idxs: Vec::new(),
-            grouped_ranges: Vec::new(),
-            base,
-            physical_table_id: ds.physical_table_id,
-            is_partition: ds.partition_def_idx.is_some(),
-            tbl_col_hists: ds.tbl_col_hists.clone(),
-            table_as_name: ds.table_as_name.clone(),
-            dynamic_partition_access: ds.dynamic_partition_access.clone(),
-            cost_columns: schema_columns,
-            data_source_schema: ds.base.base.schema().cloned().map(Box::new),
-            index_id: source_index.read().id,
-            index_name: source_index.read().name.original().to_owned(),
-            keep_order: false,
-            desc: false,
-            ranges: partial.ranges.clone(),
-            access_condition: partial.access_conds.clone(),
-            idx_cols: partial.idx_cols.iter().map(|(column, _)| column.clone()).collect(),
-            idx_col_lens: partial.idx_cols.iter().map(|(_, length)| *length).collect(),
-            covering_ranges: Vec::new(),
-            tikv_pushdown: None,
-            db_name: ds.db_name.clone(),
-            is_temporary: ds.is_temporary(),
-            prop: Some(Box::new(tidb_planner_property::PhysicalProperty::default())),
-            pk_is_handle_col: ds.pk_is_handle().then(|| ds.handle_cols.first().cloned()).flatten(),
-            skip_scan: false,
-            skip_scan_prefix_column_count: 0,
-        }));
-        if !partial.index_filters.is_empty() {
-            // Go `ConvertToPartialIndexScan`: only what TiKV can evaluate
-            // stays on the partial; the Selection is kept even if empty.
-            let (pushed, rest) = tidb_planner_core_operator_physicalop::pushdown::extract_filters_for_index_merge(
-                partial.index_filters.to_vec(),
-                &ctx.expr_pushdown_blacklist,
-                &tidb_planner_core_operator_physicalop::enforce::push_down_reporter(ctx.mpp_warning_sink),
-            );
-            partial_remaining.extend(rest);
-            let mut selection = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
-                ctx.allocator,
-                "Selection",
-                ds.base.base.query_block_offset(),
-            );
-            selection.base.set_schema_shared(partial_plan.schema_shared().cloned());
-            selection
-                .base
-                .set_stats(Some(tidb_planner_property::stats_info::StatsInfo::new(
-                    partial
-                        .count_after_index
-                        .unwrap_or(rows * tidb_planner_core_cost::SELECTION_FACTOR),
-                    [],
-                )));
-            selection.set_children(vec![partial_plan]);
-            partial_plan = PhysicalPlan::Selection(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalSelection {
-                base: selection,
-                conditions: pushed.into(),
-                from_data_source: true,
-            }));
-        }
-        partial_plans_raw.push(partial_plan);
+        partial_remaining.extend(push_index_partial(
+            ds,
+            ctx,
+            index,
+            partial,
+            rows,
+            rows,
+            false,
+            false,
+            &[],
+            &[],
+            &mut partial_plans_raw,
+        )?);
     }
 
     let schema = ds.base.base.schema().cloned().unwrap_or_default();

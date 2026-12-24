@@ -308,7 +308,7 @@ pub(crate) fn generate_normal_index_partial_path_4_and(
     ctx: &AccessPathDerivationContext<'_>,
     used_access: &mut std::collections::HashMap<Vec<u8>, Expression>,
 ) -> Vec<tidb_planner_util::path::SharedAccessPath> {
-    generate_and_index_merge_for_normal_index(ds, ctx, false, used_access)
+    generate_and_index_merge_for_normal_index(ds, ctx, used_access)
         .map(|path| path.partial_index_paths)
         .unwrap_or_default()
 }
@@ -320,12 +320,10 @@ pub(crate) fn generate_normal_index_partial_path_4_and(
 pub(crate) fn generate_and_index_merge_4_normal_index(
     ds: &DataSource,
     ctx: &AccessPathDerivationContext<'_>,
-    use_plan_cache: bool,
 ) -> Result<Option<AccessPath>, PlanError> {
     Ok(generate_and_index_merge_for_normal_index(
         ds,
         ctx,
-        use_plan_cache,
         &mut std::collections::HashMap::new(),
     ))
 }
@@ -333,7 +331,6 @@ pub(crate) fn generate_and_index_merge_4_normal_index(
 fn generate_and_index_merge_for_normal_index(
     ds: &DataSource,
     ctx: &AccessPathDerivationContext<'_>,
-    use_plan_cache: bool,
     used_access: &mut std::collections::HashMap<Vec<u8>, Expression>,
 ) -> Option<AccessPath> {
     use std::collections::HashSet;
@@ -413,7 +410,7 @@ fn generate_and_index_merge_for_normal_index(
     }
     final_filters.retain(|condition| covered.insert(condition.hash_code_bytes()));
     if tidb_expr::expr_util::predicates::maybe_over_optimized_4_plan_cache(
-        use_plan_cache,
+        ctx.plan_cache_marker.is_some(),
         &partial_filters,
     ) {
         final_filters.extend(partial_filters.iter().cloned());

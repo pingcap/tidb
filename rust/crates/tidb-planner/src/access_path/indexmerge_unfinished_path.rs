@@ -35,7 +35,6 @@ use super::AccessPathDerivationContext;
 pub(crate) fn generate_or_index_merge(
     ds: &DataSource,
     ctx: &AccessPathDerivationContext<'_>,
-    use_plan_cache: bool,
 ) -> Result<Vec<tidb_planner_util::path::SharedAccessPath>, PlanError> {
     let filters = &ds.all_conds;
     let candidate_access_paths = ds.possible_paths_or_all();
@@ -60,7 +59,6 @@ pub(crate) fn generate_or_index_merge(
             k,
             &candidate_access_paths,
             unfinished_index_merge_path,
-            use_plan_cache,
         )? {
             paths.push(index_merge_path.into());
         }
@@ -241,7 +239,6 @@ fn handle_top_level_and_list<'a>(
     or_list_idx_in_all_conds: usize,
     candidate_access_paths: &[&'a AccessPath],
     mut unfinished_index_merge_path: Option<UnfinishedAccessPath<'a>>,
-    use_plan_cache: bool,
 ) -> Result<Option<AccessPath>, PlanError> {
     for (i, cnf_item) in all_conds.iter().enumerate() {
         // Skip the (... OR ... OR ...) in the list.
@@ -266,7 +263,6 @@ fn handle_top_level_and_list<'a>(
         &unfinished_index_merge_path,
         all_conds,
         or_list_idx_in_all_conds,
-        use_plan_cache,
     )
 }
 
@@ -313,7 +309,6 @@ fn build_into_access_path(
     index_merge_path: &UnfinishedAccessPath<'_>,
     all_conds: &[Expression],
     or_list_idx_in_all_conds: usize,
-    use_plan_cache: bool,
 ) -> Result<Option<AccessPath>, PlanError> {
     if index_merge_path.or_branches.is_empty() {
         return Ok(None);
@@ -335,7 +330,6 @@ fn build_into_access_path(
                     ctx,
                     index,
                     &unfinished_path.usable_filters,
-                    use_plan_cache,
                 )?
                 else {
                     continue;

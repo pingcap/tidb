@@ -617,6 +617,9 @@ impl DecorrelateSolver {
                 }
             }
             apply.base_mut().base.set_schema(Some(apply_schema.clone()));
+            // A scalar aggregate answers one row for an outer row without a
+            // match, so that row survives below the grouped aggregate too.
+            apply.join.join_type = LogicalJoinType::LeftOuter;
             for func in &aggregation.agg_funcs.clone() {
                 let mut args = Vec::with_capacity(func.args().len());
                 for arg in func.args() {

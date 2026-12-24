@@ -337,19 +337,31 @@ pub fn is_eq_cond_from_in(expr: &Expression) -> bool {
 /// This is Go `pkg/planner/util.IsNullRejected`. It tracks both "cannot be
 /// true" and the stronger "must be NULL" fact, because SQL three-valued
 /// logic needs both for `NOT`, `AND`, and `OR`. Before symbolic reasoning it
-/// also tries Go's nullify-then-fold bridge for constant subtrees.
+/// also tries Go's nullify-then-fold bridge for constant subtrees, which
+/// evaluates under `ctx` (Go `GetNullRejectCheckExprCtx`: the session's time
+/// zone, clock and database) and publishes no warning. Go ignores truncation
+/// there; a statement that refuses it proves nothing here, which only keeps
+/// the outer join.
 #[must_use]
-pub fn is_null_rejected(inner_column_ids: &[i64], predicate: &Expression) -> bool {
-    prove_null_rejected(inner_column_ids, predicate, true).non_true
+pub fn is_null_rejected(
+    ctx: &dyn tidb_exprctx::context::Columns,
+    inner_column_ids: &[i64],
+    predicate: &Expression,
+) -> bool {
+    let warnings = ctx.warning_count();
+    let proof = prove_null_rejected(ctx, inner_column_ids, predicate, true);
+    ctx.truncate_warnings(warnings);
+    proof.non_true
 }
 
 fn prove_null_rejected(
+    ctx: &dyn tidb_exprctx::context::Columns,
     inner_column_ids: &[i64],
     expression: &Expression,
     allow_nullified_fold: bool,
 ) -> NullRejectProof {
     if allow_nullified_fold {
-        if let Some(constant) = try_fold_nullified_constant(inner_column_ids, expression) {
+        if let Some(constant) = try_fold_nullified_constant(ctx, inner_column_ids, expression) {
             return proof_from_constant(&constant);
         }
     }
@@ -364,13 +376,13 @@ fn prove_null_rejected(
         Expression::Constant(constant) => {
             if constant.param_marker.is_none() {
                 if let Some(deferred) = constant.deferred_expr.as_deref() {
-                    return prove_null_rejected(inner_column_ids, deferred, false);
+                    return prove_null_rejected(ctx, inner_column_ids, deferred, false);
                 }
             }
             proof_from_constant(constant)
         }
         Expression::ScalarFunction(function) => {
-            prove_null_rejected_function(inner_column_ids, function, allow_nullified_fold)
+            prove_null_rejected_function(ctx, inner_column_ids, function, allow_nullified_fold)
         }
         Expression::Column(_) | Expression::CorrelatedColumn(_) | Expression::ScalarSubQuery(_) => {
             NullRejectProof::default()
@@ -379,13 +391,14 @@ fn prove_null_rejected(
 }
 
 fn prove_null_rejected_function(
+    ctx: &dyn tidb_exprctx::context::Columns,
     inner_column_ids: &[i64],
     function: &ScalarFunction,
     allow_nullified_fold: bool,
 ) -> NullRejectProof {
     let name = function.func_name.lowercase();
     let prove = |argument: &Expression| {
-        prove_null_rejected(inner_column_ids, argument, allow_nullified_fold)
+        prove_null_rejected(ctx, inner_column_ids, argument, allow_nullified_fold)
     };
     match (name, function.args.as_slice()) {
         ("and", [left, right]) => {
@@ -473,6 +486,7 @@ fn prove_null_rejected_function(
 }
 
 fn try_fold_nullified_constant(
+    ctx: &dyn tidb_exprctx::context::Columns,
     inner_column_ids: &[i64],
     expression: &Expression,
 ) -> Option<Constant> {
@@ -486,7 +500,7 @@ fn try_fold_nullified_constant(
             Some(constant.clone())
         }
         Expression::ScalarFunction(function) => {
-            try_fold_nullified_function(inner_column_ids, function)
+            try_fold_nullified_function(ctx, inner_column_ids, function)
         }
         Expression::Column(_)
         | Expression::Constant(_)
@@ -496,6 +510,7 @@ fn try_fold_nullified_constant(
 }
 
 fn try_fold_nullified_function(
+    ctx: &dyn tidb_exprctx::context::Columns,
     inner_column_ids: &[i64],
     function: &ScalarFunction,
 ) -> Option<Constant> {
@@ -503,7 +518,7 @@ fn try_fold_nullified_function(
     let result_type = function.get_static_type()?.clone();
     if matches!(name, "coalesce" | "ifnull") {
         for argument in &function.args {
-            let constant = try_fold_nullified_constant(inner_column_ids, argument)?;
+            let constant = try_fold_nullified_constant(ctx, inner_column_ids, argument)?;
             if !constant.value.is_null() {
                 return Some(constant);
             }
@@ -514,9 +529,10 @@ fn try_fold_nullified_function(
         let [condition, when_true, when_false] = function.args.as_slice() else {
             return None;
         };
-        let condition = try_fold_nullified_constant(inner_column_ids, condition)?;
+        let condition = try_fold_nullified_constant(ctx, inner_column_ids, condition)?;
         let take_true = crate::truthy_of(&condition.value).ok()? == Some(true);
         return try_fold_nullified_constant(
+            ctx,
             inner_column_ids,
             if take_true { when_true } else { when_false },
         );
@@ -532,28 +548,37 @@ fn try_fold_nullified_function(
         // Both Go integer TRUNCATE signatures inspect an unsigned scale's
         // FieldType before evaluating its value. Even a nullable unsigned
         // scale therefore returns X unchanged instead of propagating NULL.
-        return try_fold_nullified_constant(inner_column_ids, function.args.first()?);
+        return try_fold_nullified_constant(ctx, inner_column_ids, function.args.first()?);
     }
 
     let arguments = function
         .args
         .iter()
-        .map(|argument| try_fold_nullified_constant(inner_column_ids, argument))
+        .map(|argument| try_fold_nullified_constant(ctx, inner_column_ids, argument))
         .collect::<Option<Vec<_>>>()?;
     if NULL_REJECT_NULL_PRESERVING_FUNCTIONS.contains(&name)
         && arguments.iter().any(|argument| argument.value.is_null())
     {
         return Some(Constant::new(Datum::Null, result_type));
     }
-    let folded = crate::new_function(
-        &crate::NoColumns,
+    // Go `foldNullifiedFunction`: only what `FoldConstant` folds, so
+    // `rand()` and its like prove nothing.
+    let mut folded = crate::new_function(
+        ctx,
         name,
-        result_type.clone(),
+        result_type,
         arguments.into_iter().map(Expression::Constant).collect(),
     )
     .ok()?;
-    let value = crate::eval_expression_once(&folded, &crate::NoColumns).ok()?;
-    Some(Constant::new(value, result_type))
+    crate::fold_constant_in_mode(&mut folded, ctx, crate::ConstantFoldMode::Normal);
+    match folded {
+        Expression::Constant(constant)
+            if constant.param_marker.is_none() && constant.deferred_expr.is_none() =>
+        {
+            Some(constant)
+        }
+        _ => None,
+    }
 }
 
 fn proof_from_constant(constant: &Constant) -> NullRejectProof {
@@ -793,7 +818,11 @@ impl Expression {
                     (None, None) => {}
                     _ => return false,
                 }
-                sf.args.len() == fun.args.len()
+                // Go `BuiltinGroupingImplSig.equal`: `grouping(a)` and
+                // `grouping(b)` share their argument (the gid column) and
+                // differ in their marks.
+                sf.grouping_metadata().ok() == fun.grouping_metadata().ok()
+                    && sf.args.len() == fun.args.len()
                     && sf
                         .args
                         .iter()
@@ -1512,7 +1541,7 @@ mod tests {
 
         for (name, expression, expected) in cases {
             assert_eq!(
-                is_null_rejected(&inner_schema, &expression),
+                is_null_rejected(&crate::NoColumns, &inner_schema, &expression),
                 expected,
                 "{name}"
             );

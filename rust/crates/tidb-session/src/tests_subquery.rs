@@ -1657,12 +1657,12 @@ fn a_correlated_row_subquery_compares_as_a_row() {
 }
 
 /// Go `handleInSubquery`'s collation guard (`collate.CompatibleCollate`, see
-/// `TestCollateSubQuery`; dfb1cb4001a's form): the IN-to-join rewrite adds a
-/// DISTINCT that groups by the inner key's collation, so incompatible
-/// operand collations keep the semi join (gorun-master captures). A row IN
-/// compares against the connection collation, which `utf8mb4_bin` matches.
+/// `TestCollateSubQuery`; 8a50dc0273's form): a DISTINCT over the inner side
+/// groups by the inner key's collation, so with incompatible operand
+/// collations the join comes first and the outer row handle is grouped above
+/// it (gorun-master captures).
 #[test]
-fn in_subquery_with_incompatible_collations_stays_a_semi_join() {
+fn in_subquery_with_incompatible_collations_dedups_by_the_outer_handle() {
     let mut session = Session::new();
     session.run("CREATE TABLE t (a varchar(10) COLLATE utf8mb4_bin)").unwrap();
     session.run("CREATE TABLE s (b varchar(10) COLLATE utf8mb4_general_ci)").unwrap();
@@ -1670,18 +1670,17 @@ fn in_subquery_with_incompatible_collations_stays_a_semi_join() {
     let joins = |session: &mut Session, sql: &str| -> Vec<String> {
         row_text(session.run(&format!("EXPLAIN FORMAT='brief' {sql}")))
             .into_iter()
-            .filter(|row| row[0].contains("Join"))
+            .filter(|row| row[0].contains("Join") || row[0].starts_with("HashAgg"))
             .map(|row| row[4].clone())
             .collect()
     };
+    let above = "group by:test.t._tidb_rowid, funcs:firstrow(test.t.a)->test.t.a";
     let plan = joins(&mut session, "SELECT * FROM t WHERE a IN (SELECT b FROM s)");
-    assert_eq!(plan, ["semi join, left side:TableReader, equal:[eq(test.t.a, test.s.b)]"], "{plan:?}");
+    assert_eq!(plan, [above, "inner join, equal:[eq(test.t.a, test.s.b)]"], "{plan:?}");
     let plan = joins(&mut session, "SELECT * FROM t WHERE (a, a) IN (SELECT b, b FROM s2)");
     assert_eq!(plan, ["inner join, equal:[eq(test.t.a, test.s2.b)]"], "{plan:?}");
-    // The row form checks against the connection collation, not the inner
-    // column's: a general_ci inner column still takes the inner join.
     let plan = joins(&mut session, "SELECT * FROM t WHERE (a, a) IN (SELECT b, b FROM s)");
-    assert_eq!(plan, ["inner join, equal:[eq(test.t.a, test.s.b)]"], "{plan:?}");
+    assert_eq!(plan, [above, "inner join, equal:[eq(test.t.a, test.s.b)]"], "{plan:?}");
 }
 
 /// Go `TestNullAwareLeftOuterSemiJoin` (e510c50c933): a scalar `IN

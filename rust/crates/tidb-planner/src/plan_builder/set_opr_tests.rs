@@ -236,11 +236,11 @@ fn test_union_all_is_a_bare_union_all_with_one_projection_per_branch() {
 #[test]
 fn extract_fd_source_union_all_common_equivalence() {
     let plain = build("SELECT a, b FROM t UNION ALL SELECT a, b FROM t");
-    assert!(plain.extract_fd().equivalence_cols().is_empty());
+    assert!(plain.extract_fd(&tidb_exprctx::NoColumns).equivalence_cols().is_empty());
 
     let selected = build("SELECT a, b FROM t WHERE a = b UNION ALL SELECT a, b FROM t WHERE a = b");
     let schema = selected.schema().expect("union schema");
-    let fd = selected.extract_fd();
+    let fd = selected.extract_fd(&tidb_exprctx::NoColumns);
     assert!(fd
         .closure_of_equivalence(&FastIntSet::new([schema.columns[0].unique_id]))
         .has(schema.columns[1].unique_id));
