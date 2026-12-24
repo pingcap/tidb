@@ -863,12 +863,12 @@ fn plan_schema(plan: &PhysicalPlan) -> Result<Arc<Schema>, DriverError> {
         .ok_or_else(|| DriverError::unsupported("a physical operator has no schema"))
 }
 
-fn unary_schema(plan: &PhysicalPlan, child: &dyn Executor) -> Schema {
+fn unary_schema(plan: &PhysicalPlan, child: &dyn Executor) -> Arc<Schema> {
     plan.base()
         .base
-        .schema()
+        .schema_shared()
         .cloned()
-        .unwrap_or_else(|| child.schema().clone())
+        .unwrap_or_else(|| Arc::new(child.schema().clone()))
 }
 
 /// Go `retrieveColumnIdxsUsedByChild`: returns the child-column projection
@@ -1612,8 +1612,8 @@ fn build_hash_agg_from_child_exec(
     if output_schema.len() != descriptors.len() {
         return Ok(None);
     }
-    let child_schema = child.schema().clone();
-    let group_by = resolve_expressions(group_by, &child_schema)?;
+    let child_schema = child.schema();
+    let group_by = resolve_expressions(group_by, child_schema)?;
     let mut is_unparallel_exec = descriptors.iter().any(|descriptor| !descriptor.order_by_items.is_empty());
     let has_distinct = descriptors.iter().any(|descriptor| descriptor.has_distinct);
     let (partial_concurrency, final_concurrency) = ctx.hashagg_concurrency();
@@ -1621,7 +1621,7 @@ fn build_hash_agg_from_child_exec(
     if final_concurrency == 0 || partial_concurrency == 0 || (final_concurrency == 1 && partial_concurrency == 1) {
         is_unparallel_exec = true;
     }
-    let Some(resolved) = resolved_descriptors(descriptors, &child_schema)? else {
+    let Some(resolved) = resolved_descriptors(descriptors, child_schema)? else {
         return Ok(None);
     };
     let mut partial_agg_funcs = Vec::with_capacity(resolved.len());
@@ -1735,9 +1735,9 @@ fn build_stream_agg_from_child_exec(
     if output_schema.len() != descriptors.len() {
         return Ok(None);
     }
-    let child_schema = child.schema().clone();
-    let group_by = resolve_expressions(group_by, &child_schema)?;
-    let Some(agg_funcs) = go_agg_funcs(descriptors, &child_schema, ctx)? else {
+    let child_schema = child.schema();
+    let group_by = resolve_expressions(group_by, child_schema)?;
+    let Some(agg_funcs) = go_agg_funcs(descriptors, child_schema, ctx)? else {
         return Ok(None);
     };
     let executor_meta = meta(ctx, plan, output_schema);
@@ -1789,10 +1789,10 @@ fn build_window(
     state: &mut BuildState,
 ) -> Result<Box<dyn Executor>, DriverError> {
     let child = build_with_state(only_child(plan)?, catalog, ctx, state)?;
-    let child_schema = child.schema().clone();
+    let child_schema = child.schema();
     let output_schema = plan_schema(plan)?;
     let resolve_column = |column: &tidb_expr::column::Column| {
-        match resolve_expression(Expression::Column(column.clone()), &child_schema)? {
+        match resolve_expression(Expression::Column(column.clone()), child_schema)? {
             Expression::Column(column) => Ok(column),
             _ => Err(DriverError::unsupported("a window ORDER BY item is not a column")),
         }
@@ -1800,7 +1800,7 @@ fn build_window(
     let partition_by = window
         .partition_by
         .iter()
-        .map(|item| resolve_expression(Expression::Column(item.col.clone()), &child_schema))
+        .map(|item| resolve_expression(Expression::Column(item.col.clone()), child_schema))
         .collect::<Result<Vec<_>, _>>()?;
     let order_by = window
         .order_by
@@ -1812,7 +1812,7 @@ fn build_window(
         .iter()
         .map(|descriptor| {
             let mut descriptor = descriptor.clone();
-            descriptor.base.args = resolve_expressions(&descriptor.base.args, &child_schema)?.into();
+            descriptor.base.args = resolve_expressions(&descriptor.base.args, child_schema)?.into();
             Ok(descriptor)
         })
         .collect::<Result<Vec<_>, DriverError>>()?;
@@ -1821,7 +1821,7 @@ fn build_window(
         .clone()
         .map(|mut frame| {
             for bound in frame.start.iter_mut().chain(frame.end.iter_mut()) {
-                bound.calc_funcs = resolve_expressions(&bound.calc_funcs, &child_schema)?;
+                bound.calc_funcs = resolve_expressions(&bound.calc_funcs, child_schema)?;
             }
             Ok::<_, DriverError>(frame)
         })
@@ -6888,7 +6888,7 @@ fn build_with_state(
             let max_chunk_size = ctx.executor_chunk_sizes().1;
             let init_cap = limit.count.min(max_chunk_size as u64) as usize;
             let executor = LimitExec::new(
-                ExecutorMeta::new(
+                ExecutorMeta::new_shared(
                     schema,
                     i64::from(plan.base().base.id()),
                     init_cap,

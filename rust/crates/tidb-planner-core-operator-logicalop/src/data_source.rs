@@ -271,7 +271,7 @@ pub struct DataSource {
     /// Go `PartialIndexParentSchema` (15c040c615d): set after logical
     /// pruning for the direct consumers that resolve their inputs by column
     /// ID (Projection, Aggregation, Join, TopN, Limit).
-    pub partial_index_parent_schema: Option<Schema>,
+    pub partial_index_parent_schema: Option<std::sync::Arc<Schema>>,
     /// Go `AccessPathMinSelectivity`.
     pub access_path_min_selectivity: f64,
     /// Go `AskedColumnGroup`.
@@ -1153,6 +1153,12 @@ impl DataSource {
         use_plan_cache: bool,
         opt_prefix_index_single_scan: bool,
     ) {
+        let conditional = |path: &tidb_planner_util::path::SharedAccessPath| {
+            path.index_info().is_some_and(|index| !index.read().condition_expr_string.is_empty())
+        };
+        if !self.all_possible_access_paths.iter().any(conditional) {
+            return;
+        }
         let Some(schema) = self.base.base.schema().cloned() else {
             return;
         };

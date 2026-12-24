@@ -669,10 +669,9 @@ impl LogicalPlan {
     /// that empty schema here; callers that must distinguish an
     /// unmaterialized leaf still use [`Self::schema`].
     #[must_use]
-    pub fn schema_or_empty(&self) -> Schema {
-        self.schema()
-            .cloned()
-            .unwrap_or_else(|| Schema::new(Vec::new()))
+    pub fn schema_or_empty(&self) -> &Schema {
+        static EMPTY: std::sync::LazyLock<Schema> = std::sync::LazyLock::new(Schema::default);
+        self.schema().unwrap_or(&EMPTY)
     }
 
     /// Go `BaseLogicalPlan.OutputNames()` (`base_logical_plan.go:107`), which

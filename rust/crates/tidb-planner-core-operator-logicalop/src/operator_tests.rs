@@ -1495,7 +1495,7 @@ fn prune_by_items_drops_duplicates_and_constants() {
         by(one(), false),
         by(col_expr(2), false),
     ];
-    let (kept, used) = prune_by_items(&items);
+    let (kept, used) = prune_by_items(items);
     assert_eq!(kept.len(), 2);
     assert_eq!(kept[0].expr.as_column().unwrap().unique_id, 1);
     assert!(!kept[0].desc);

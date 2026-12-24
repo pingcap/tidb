@@ -416,7 +416,7 @@ impl LogicalAggregation {
             for arg in func.args() {
                 self_used_cols.extend(column_refs(arg).into_iter().cloned());
             }
-            let (items, columns) = super::sort::prune_by_items(&func.order_by_items);
+            let (items, columns) = super::sort::prune_by_items(std::mem::take(&mut func.order_by_items));
             func.order_by_items = items;
             self_used_cols.extend(columns);
         }

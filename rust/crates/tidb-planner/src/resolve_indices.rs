@@ -133,6 +133,12 @@ fn bind_virtual_columns(columns: &mut [Column], schema: &Schema) -> Result<(), P
     Ok(())
 }
 
+/// Whether a schema has generated columns for [`bind_virtual_columns`]; one
+/// without them stays shared.
+fn has_virtual_columns(schema: &Schema) -> bool {
+    schema.columns.iter().any(|column| column.virtual_expr.is_some())
+}
+
 // Go's inline projection is an ordered subsequence, not ColumnIndex: duplicate
 // UniqueIDs must select distinct occurrences in the input row.
 fn bind_inline_projection(base: &mut BasePhysicalPlan) -> Result<(), PlanError> {
@@ -526,15 +532,16 @@ impl ResolveIndicesItself for PhysicalPlan {
                 }
             }
             Self::TableReader(op) => {
-                let mut schema = op
+                let output = op
                     .base
                     .base
                     .schema()
-                    .cloned()
                     .ok_or_else(|| PlanError::internal("TableReader has no output schema"))?;
-                let binding_schema = schema.clone();
-                bind_virtual_columns(&mut schema.columns, &binding_schema)?;
-                op.base.base.set_schema(Some(schema));
+                if has_virtual_columns(output) {
+                    let mut schema = output.clone();
+                    bind_virtual_columns(&mut schema.columns, output)?;
+                    op.base.base.set_schema(Some(schema));
+                }
                 if let Some(plan) = &mut op.table_plan {
                     plan.resolve_indices()?;
                 }
@@ -559,14 +566,16 @@ impl ResolveIndicesItself for PhysicalPlan {
                     let input = op.base.base.schema().ok_or_else(|| {
                         PlanError::internal("IndexLookUpReader has no output schema")
                     })?;
-                    let mut schema = plan.schema().cloned().ok_or_else(|| {
+                    let mut schema = plan.schema_shared().cloned().ok_or_else(|| {
                         PlanError::internal("IndexLookUpReader table plan has no schema")
                     })?;
-                    bind_virtual_columns(&mut schema.columns, input)?;
+                    if has_virtual_columns(&schema) {
+                        bind_virtual_columns(&mut std::sync::Arc::make_mut(&mut schema).columns, input)?;
+                        plan.base_mut().base.set_schema_shared(Some(schema.clone()));
+                    }
                     // Go's reader schema is its table plan's schema object,
                     // so the binding holds for both.
-                    op.base.base.set_schema(Some(schema.clone()));
-                    plan.base_mut().base.set_schema(Some(schema));
+                    op.base.base.set_schema_shared(Some(schema));
                     plan.resolve_indices()?;
                 }
                 if let Some(plan) = &mut op.index_plan {
@@ -578,7 +587,7 @@ impl ResolveIndicesItself for PhysicalPlan {
                     })?;
                     bind_column(column, schema)?;
                 }
-                let scan_schema = op.table_plans().first().and_then(|plan| plan.schema()).cloned();
+                let scan_schema = op.table_plans().first().and_then(|plan| plan.schema_shared()).cloned();
                 for column in &mut op.common_handle_cols {
                     let schema = scan_schema.as_ref().ok_or_else(|| {
                         PlanError::internal("IndexLookUpReader table scan has no schema")
@@ -586,24 +595,30 @@ impl ResolveIndicesItself for PhysicalPlan {
                     bind_column(column, schema)?;
                 }
             }
-            Self::TableScan(op) => {
-                let mut schema = op
+            Self::TableScan(op) => { let op = &mut **op;
+                let unresolved = op
                     .base
                     .base
                     .schema()
-                    .cloned()
-                    .ok_or_else(|| PlanError::internal("TableScan has no schema"))?;
-                for (index, column) in schema.columns.iter_mut().enumerate() {
-                    column.index = index as i64;
+                    .ok_or_else(|| PlanError::internal("TableScan has no schema"))?
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .any(|(index, column)| column.index != index as i64);
+                if unresolved {
+                    let schema = op.base.base.schema_mut().expect("checked above");
+                    for (index, column) in schema.columns.iter_mut().enumerate() {
+                        column.index = index as i64;
+                    }
                 }
+                let schema = op.base.base.schema().expect("checked above");
                 for expr in &mut op.late_materialization_filter_condition {
-                    if let Err(error) = bind(expr, &schema) {
-                        if !bind_virtual(expr, &schema) {
+                    if let Err(error) = bind(expr, schema) {
+                        if !bind_virtual(expr, schema) {
                             return Err(error);
                         }
                     }
                 }
-                op.base.base.set_schema(Some(schema));
             }
             Self::Window(op) => { let op = &mut **op;
                 let input = child_schema(&op.base, 0)?.clone();
@@ -651,21 +666,13 @@ impl ResolveIndicesItself for PhysicalPlan {
                     let schema = plan.schema().ok_or_else(|| {
                         PlanError::internal("IndexMergeReader table plan has no schema")
                     })?;
-                    if schema
-                        .columns
-                        .iter()
-                        .any(|column| column.virtual_expr.is_some())
-                    {
+                    if has_virtual_columns(schema) {
                         let mut schema = schema.clone();
                         bind_virtual_columns(&mut schema.columns, input)?;
                         plan.base_mut().base.set_schema(Some(schema));
                     }
                     plan.resolve_indices()?;
-                } else if input
-                    .columns
-                    .iter()
-                    .any(|column| column.virtual_expr.is_some())
-                {
+                } else if has_virtual_columns(input) {
                     let mut schema = input.clone();
                     bind_virtual_columns(&mut schema.columns, input)?;
                     op.base.base.set_schema(Some(schema));

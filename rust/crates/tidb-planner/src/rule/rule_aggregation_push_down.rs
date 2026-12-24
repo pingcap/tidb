@@ -576,7 +576,7 @@ fn try_agg_push_down_for_union(
     for child in children {
         new_children.push(push_agg_cross_union(ctx, &pushed, &union_schema, child)?);
     }
-    let schema = Schema::new(new_children[0].schema_or_empty().columns);
+    let schema = Schema::new(new_children[0].schema_or_empty().columns.clone());
     union.base.base.set_schema(Some(schema));
     union.base.set_children(new_children);
     Ok((union, true))

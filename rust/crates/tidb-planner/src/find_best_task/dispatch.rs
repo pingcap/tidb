@@ -259,6 +259,9 @@ pub struct DispatchContext<'a> {
     task_map: HashMap<Box<[u8]>, Task>,
     /// The reused buffer a task-map key is encoded into for the lookup.
     task_key: Vec<u8>,
+    /// Go `buildPhysPlanPartInfo(ds)` by data source object: every property
+    /// asked of one data source shares the value.
+    part_infos: Vec<(usize, std::sync::Arc<tidb_planner_core_operator_physicalop::PhysPlanPartInfo>)>,
     /// Go AccessPath.ForcePartialOrder survives the partial candidate search.
     /// DataSource object identity keeps separate table occurrences independent.
     pub(super) forced_partial_order_paths: HashSet<(usize, i64)>,
@@ -273,6 +276,20 @@ pub struct DispatchContext<'a> {
 }
 
 impl<'a> DispatchContext<'a> {
+    /// Go `buildPhysPlanPartInfo(ds)`, built once per search.
+    pub(super) fn phys_plan_part_info(
+        &mut self,
+        ds: &tidb_planner_core_operator_logicalop::DataSource,
+    ) -> std::sync::Arc<tidb_planner_core_operator_physicalop::PhysPlanPartInfo> {
+        let identity = std::ptr::from_ref(ds) as usize;
+        if let Some((_, info)) = self.part_infos.iter().find(|(source, _)| *source == identity) {
+            return info.clone();
+        }
+        let info = tidb_planner_core_operator_physicalop::PhysPlanPartInfo::from_data_source(ds);
+        self.part_infos.push((identity, info.clone()));
+        info
+    }
+
     /// A fresh search context.
     #[must_use]
     pub fn new(
@@ -353,6 +370,7 @@ impl<'a> DispatchContext<'a> {
             explore_enforced_plan: true,
             task_map: HashMap::new(),
             task_key: Vec::with_capacity(64),
+            part_infos: Vec::new(),
             forced_partial_order_paths: HashSet::new(),
             hint_reset_aggregations: std::cell::RefCell::new(HashSet::new()),
             column_ids: None,
@@ -4075,7 +4093,7 @@ fn find_best_task_4_logical_data_source_paths(
     });
     // Go `buildPhysPlanPartInfo(ds)`: one value shared by the cop task, its
     // table scan and the reader above (Go shares the pointer).
-    let phys_plan_part_info = tidb_planner_core_operator_physicalop::PhysPlanPartInfo::from_data_source(ds);
+    let phys_plan_part_info = ctx.phys_plan_part_info(ds);
     'paths: for (path_position, path) in ordinary_paths.iter().enumerate() {
         // Go `skylinePruning`: an MPP (flash) property takes TiFlash paths only.
         if prop.is_flash_prop() && !path.is_tiflash_path() {

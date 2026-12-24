@@ -155,7 +155,7 @@ fn plan_id(plan: &LogicalPlan) -> i32 {
 }
 
 fn schema_of(plan: &LogicalPlan) -> Schema {
-    plan.schema_or_empty()
+    plan.schema_or_empty().clone()
 }
 
 /// Go `p.Schema()` as a mutable schema: an operator without its own schema
