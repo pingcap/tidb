@@ -5471,6 +5471,15 @@ func (b *PlanBuilder) requireInsertAndSelectPriv(tables []*ast.TableName) {
 	}
 }
 
+// requireAlterPriv requires ALTER privilege for the table.
+func (b *PlanBuilder) requireAlterPriv(tbl *ast.TableName) {
+	var err error
+	if user := b.ctx.GetSessionVars().User; user != nil {
+		err = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("ALTER", user.AuthUsername, user.AuthHostname, tbl.Name.L)
+	}
+	b.visitInfo = appendVisitInfo(b.visitInfo, mysql.AlterPriv, tbl.Schema.L, tbl.Name.L, "", err)
+}
+
 var ruleList = []string{"leader-scatter", "peer-scatter", "learner-scatter"}
 var engineList = []string{"tikv", "tiflash"}
 
@@ -6937,13 +6946,7 @@ func (b *PlanBuilder) buildTraffic(pc *ast.TrafficStmt) base.Plan {
 
 // buildCompactTable builds a plan for the "ALTER TABLE [NAME] COMPACT ..." statement.
 func (b *PlanBuilder) buildCompactTable(node *ast.CompactTableStmt) (base.Plan, error) {
-	var authErr error
-	if b.ctx.GetSessionVars().User != nil {
-		authErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs("ALTER", b.ctx.GetSessionVars().User.AuthUsername,
-			b.ctx.GetSessionVars().User.AuthHostname, node.Table.Name.L)
-	}
-	b.visitInfo = appendVisitInfo(b.visitInfo, mysql.AlterPriv, node.Table.Schema.L,
-		node.Table.Name.L, "", authErr)
+	b.requireAlterPriv(node.Table)
 
 	tnW := b.resolveCtx.GetTableName(node.Table)
 	tblInfo := tnW.TableInfo
