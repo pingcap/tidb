@@ -2299,9 +2299,9 @@ fn plan_rollback_add_index(
         SchemaState::DELETE_REORGANIZATION => {
             let mut index_ids = Vec::new();
             for index in &indexes {
-                let removed = index.read().clone_like_go();
-                index_ids.push(removed.id);
-                remove_index_and_hidden_columns(&mut info, &removed);
+                let index_id = index.read().id;
+                index_ids.push(index_id);
+                remove_index_and_hidden_columns(&mut info, index_id);
             }
             let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
             let finished = GoShared::new(tidb_model::ModifyIndexArgs {
@@ -2342,57 +2342,43 @@ fn plan_rollback_add_index(
 }
 
 /// Go `DropIndexColumnFlag`, `RemoveDependentHiddenColumns` and
-/// `removeIndexInfo`. A hidden column another index still uses (a copy of the
-/// index a partition reorganization made) stays.
-pub(super) fn remove_index_and_hidden_columns(info: &mut TableInfo, index: &IndexInfo) {
-    drop_index_column_flag(info, index);
-    let hidden: Vec<String> = index
+/// `removeIndexInfo` for the table's index `index_id`. A hidden column another
+/// index still uses (a copy of the index a partition reorganization made)
+/// stays.
+pub(super) fn remove_index_and_hidden_columns(info: &mut TableInfo, index_id: i64) {
+    let Some(index) = info.indices.iter_deref().find(|index| index.read().id == index_id) else {
+        return;
+    };
+    drop_index_column_flag(info, &index.read());
+    let mut hidden: Vec<i64> = index
+        .read()
         .columns
         .iter_deref()
-        .filter_map(|part| {
-            let offset = part.read().offset;
-            info.columns.get(offset as usize).and_then(|column| {
-                let column = column.read();
-                (column.hidden && !is_column_used_by_other_index(info, index.id, offset))
-                    .then(|| column.name.lowercase().to_owned())
-            })
+        .map(|part| part.read().offset)
+        .filter(|offset| {
+            info.columns.get(*offset as usize).is_some_and(|column| column.read().hidden)
+                && !is_column_used_by_other_index(info, index_id, *offset)
         })
         .collect();
-    let kept_indexes: Vec<IndexInfo> = info
+    hidden.sort_unstable();
+    for offset in hidden.into_iter().rev() {
+        remove_column(info, offset as usize);
+    }
+    let kept: Vec<_> = info
         .indices
-        .iter_deref()
-        .filter(|existing| existing.read().id != index.id)
-        .map(|existing| existing.read().clone_like_go())
+        .handles()
+        .into_iter()
+        .filter(|existing| existing.as_ref().is_none_or(|existing| existing.read().id != index_id))
         .collect();
-    info.indices = kept_indexes.into();
-    if hidden.is_empty() {
-        return;
-    }
-    let kept_columns: Vec<tidb_model::ColumnInfo> = info
-        .columns
-        .iter_deref()
-        .filter(|column| !hidden.contains(&column.read().name.lowercase().to_owned()))
-        .map(|column| column.read().clone_like_go())
-        .collect();
-    let mut kept_columns = kept_columns;
-    for (offset, column) in kept_columns.iter_mut().enumerate() {
-        column.offset = offset as i64;
-    }
-    info.columns = kept_columns.into();
-    // Index parts address columns by offset.
-    let names: Vec<String> = info
-        .columns
-        .iter_deref()
-        .map(|column| column.read().name.lowercase().to_owned())
-        .collect();
-    for existing in info.indices.iter_deref() {
-        for part in existing.read().columns.iter_deref() {
-            let mut part = part.write();
-            if let Some(offset) = names.iter().position(|name| *name == part.name.lowercase()) {
-                part.offset = offset as i64;
-            }
-        }
-    }
+    info.indices = tidb_model::GoSharedPointerSlice::from_handles(kept);
+}
+
+/// Removes the column at `offset`: `MoveColumnInfo` to the end, which keeps
+/// every offset that names a column behind it right, then the cut.
+pub(super) fn remove_column(info: &mut TableInfo, offset: usize) {
+    let last = info.columns.len() - 1;
+    info.move_column_info(offset as isize, last as isize);
+    info.columns.delete_go(last, last + 1);
 }
 
 /// Go `isColumnUsedByOtherIndex`: whether an index other than `index_id`

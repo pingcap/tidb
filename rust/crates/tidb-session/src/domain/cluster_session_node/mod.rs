@@ -2136,12 +2136,16 @@ impl<'s> ClusterServerSession<'s> {
         }
     }
 
-    /// Finishes the parked `LOAD DATA LOCAL` with the file `data` the client sent.
-    pub fn finish_local_infile(&mut self, data: &[u8]) -> Result<(), SqlQueryError> {
+    /// Finishes the parked statement over the client's file, which it reads
+    /// through `file`.
+    pub fn finish_local_infile(
+        &mut self,
+        file: std::sync::Arc<dyn tidb_executor::load_data::LoadDataReaderBuilder>,
+    ) -> Result<(), SqlQueryError> {
         let parked = self.node.parked_local_infile.take().ok_or_else(|| {
             SqlQueryError::unknown("statement did not request a client-local file")
         })?;
-        self.node.ok_packet = self.execute_local_infile_parsed(&parked.sql, &parked.stmt, data)?;
+        self.node.ok_packet = self.execute_local_infile_parsed(&parked.sql, &parked.stmt, &parked.path, &file)?;
         Ok(())
     }
 
@@ -2828,19 +2832,23 @@ impl<'s> ClusterServerSession<'s> {
         &mut self,
         sql: &str,
         stmt: &Stmt,
-        data: &[u8],
+        path: &str,
+        file: &std::sync::Arc<dyn tidb_executor::load_data::LoadDataReaderBuilder>,
     ) -> Result<WriteOutcome, SqlQueryError> {
         self.session.clear_statement_message();
         if matches!(stmt, Stmt::Dml(dml) if matches!(dml.as_ref(), tidb_ast::DmlStmt::LoadData(_)))
         {
-            // The load is an ordinary write over the client's bytes.
-            self.session.set_local_infile_data(data.to_vec());
+            // The load is an ordinary write over the client's file.
+            self.session.set_load_data_reader_builder(std::sync::Arc::downgrade(file));
             let outcome = self.observe_routed_write(sql, stmt, |node| {
                 node.execute_ordinary_write_parsed(sql, stmt)
             });
             self.session.clear_local_infile();
             return outcome;
         }
+        // Go `getDataFromPath`.
+        let data = &tidb_executor::load_data::get_data_from_path(&**file, path)
+            .map_err(|error| SqlQueryError::unknown(error.to_string()))?[..];
         if plan_replayer_dump_file(stmt).is_some() {
             tidb_executor::plan_replayer::PlanReplayerExec::handle_plan_replayer_dump(&mut *self.session, data).map_err(map_error)?;
             return Ok(WriteOutcome::default());

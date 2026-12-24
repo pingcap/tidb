@@ -693,6 +693,7 @@ impl Session {
         // the funnel's compile phase takes over (`take_precompiled_preprocess`).
         let mut walked = stmt.clone();
         let scan = tidb_planner::preprocess::preprocess(&mut walked, &*self)
+            .and_then(|scan| scan.check_param_marker().map(|()| scan))
             .map_err(tidb_executor::driver::planner_error_to_driver)?;
         // What the build notes is filed by the executor's own compile, which
         // builds the plan again; a DDL job's lowering notes its own.
@@ -901,6 +902,10 @@ impl Session {
     /// implicit commits.
     pub fn validate_ddl_preprocess(&mut self, stmt: &tidb_ast::Stmt) -> Result<(), DriverError> {
         let mut scan = self.ddl_preprocess(stmt)?;
+        if !tidb_planner::preprocess::PreprocessContext::in_prepare(self) {
+            scan.check_param_marker()
+                .map_err(tidb_executor::driver::planner_error_to_driver)?;
+        }
         self.record_preprocess_effects(&mut scan);
         Ok(())
     }

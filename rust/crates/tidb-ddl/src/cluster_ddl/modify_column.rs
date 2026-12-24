@@ -1869,15 +1869,13 @@ fn remove_changing_col_and_idxs(info: &mut TableInfo, changing_id: i64) {
         })
         .collect();
     info.indices = tidb_model::GoSharedPointerSlice::from_handles(kept_indexes);
-    let kept_columns: Vec<_> = (0..info.columns.len())
-        .filter_map(|position| {
-            let handle = info.columns.get(position)?;
-            let keep = handle.read().id != changing_id;
-            keep.then_some(Some(handle))
-        })
-        .collect();
-    info.columns = tidb_model::GoSharedPointerSlice::from_handles(kept_columns);
-    renumber_offsets(info);
+    let changing = info
+        .columns
+        .iter_deref()
+        .position(|column| column.read().id == changing_id);
+    if let Some(offset) = changing {
+        add_index::remove_column(info, offset);
+    }
 }
 
 /// Go `removeOldIndexes`.
@@ -1891,29 +1889,6 @@ fn remove_old_indexes(info: &mut TableInfo, removed: &[GoShared<IndexInfo>]) {
         })
         .collect();
     info.indices = tidb_model::GoSharedPointerSlice::from_handles(kept);
-}
-
-/// Every column's offset its position, and every key part's offset its
-/// column's (Go's slices carry offsets with the columns).
-fn renumber_offsets(info: &mut TableInfo) {
-    let names: Vec<String> = info
-        .columns
-        .iter_deref()
-        .enumerate()
-        .map(|(offset, column)| {
-            let mut column = column.write();
-            column.offset = offset as i64;
-            column.name.lowercase().to_owned()
-        })
-        .collect();
-    for index in info.indices.iter_deref() {
-        for part in index.read().columns.iter_deref() {
-            let mut part = part.write();
-            if let Some(offset) = names.iter().position(|name| *name == part.name.lowercase()) {
-                part.offset = offset as i64;
-            }
-        }
-    }
 }
 
 /// Go `adjustTableInfoAfterModifyColumn`: the new column takes the old
@@ -1954,7 +1929,7 @@ fn adjust_table_info_after_modify_column(
         })
         .collect();
     info.columns = tidb_model::GoSharedPointerSlice::from_handles(handles);
-    move_column_info(info, offset, destination);
+    info.move_column_info(offset as isize, destination as isize);
     // Go `updateNewIdxColsNameOffset` over every index.
     let changed = new_handle.read().clone_like_go();
     for index in info.indices.iter_deref() {
@@ -2735,12 +2710,12 @@ fn move_changing_column_to_dest(
 ) -> Result<(), DdlPlanError> {
     let old_offset = usize::try_from(old.read().offset).unwrap_or(0);
     let changing_offset = usize::try_from(changing.read().offset).unwrap_or(0);
-    move_column_info(info, old_offset, changing_offset);
+    info.move_column_info(old_offset as isize, changing_offset as isize);
     let changing_offset = usize::try_from(changing.read().offset).unwrap_or(0);
-    move_column_info(info, changing_offset, old_offset);
+    info.move_column_info(changing_offset as isize, old_offset as isize);
     let current = usize::try_from(changing.read().offset).unwrap_or(0);
     let destination = locate_offset_to_move(current, position, info)?;
-    move_column_info(info, current, destination);
+    info.move_column_info(current as isize, destination as isize);
     Ok(())
 }
 
@@ -2772,7 +2747,7 @@ fn move_old_column_to_back(info: &mut TableInfo, old: &GoShared<tidb_model::Colu
         }
     }
     let offset = usize::try_from(old.read().offset).unwrap_or(0);
-    move_column_info(info, offset, destination);
+    info.move_column_info(offset as isize, destination as isize);
 }
 
 /// Go `indexContainsOtherReorg`.
@@ -2846,9 +2821,7 @@ fn remove_old_objects(
     old_indexes: &[GoShared<IndexInfo>],
 ) -> Vec<i64> {
     let offset = usize::try_from(old.read().offset).unwrap_or(0);
-    let last = info.columns.len() - 1;
-    move_column_info(info, offset, last);
-    info.columns.delete_go(last, last + 1);
+    add_index::remove_column(info, offset);
     let removed: Vec<i64> = old_indexes.iter().map(|index| index.read().id).collect();
     if !old_indexes.is_empty() {
         remove_old_indexes(info, old_indexes);

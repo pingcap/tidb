@@ -558,7 +558,16 @@ impl CsvParser {
         source: Vec<u8>,
         charset_convertor: Option<CharsetConvertor>,
     ) -> Result<Self, CsvError> {
-        Self::new(config, Box::new(std::io::Cursor::new(source)), READ_BLOCK_SIZE, false, charset_convertor)
+        Self::from_reader(config, Box::new(std::io::Cursor::new(source)), charset_convertor)
+    }
+
+    /// [`Self::new`] as LOAD DATA builds it: no header, Go's block size.
+    pub fn from_reader(
+        config: &CsvConfig,
+        reader: Box<dyn ReadSeek>,
+        charset_convertor: Option<CharsetConvertor>,
+    ) -> Result<Self, CsvError> {
+        Self::new(config, reader, READ_BLOCK_SIZE, false, charset_convertor)
     }
 
     /// Go `blockParser.SetPos`.

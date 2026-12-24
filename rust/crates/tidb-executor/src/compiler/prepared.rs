@@ -466,6 +466,13 @@ pub trait PrepareExec: super::CompilerSession {
             ));
         }
         let mut statement = statements.remove(0);
+        // Go `GeneratePlanCacheStmtWithAST`: DDL statements can not accept
+        // parameters.
+        if matches!(statement, Stmt::Ddl(_)) && crate::parsed_parameter_count(&statement) > 0 {
+            return Err(DriverError::from(
+                tidb_plannererrors::ERR_PREPARE_DDL.gen_with_stack_by_args(&[]),
+            ));
+        }
         // Go `GeneratePlanCacheStmtWithAST`'s own switch, before any planning.
         if is_unpreparable(&statement) {
             return Err(DriverError::from(

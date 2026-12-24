@@ -2694,7 +2694,7 @@ fn expression_default_origin(
     let rewritten = tidb_expr::column_resolver::rewrite_expr(&expression)
         .map_err(|error| failed(format!("{error:?}")))?;
     let value = tidb_expr::eval_expression_once(&rewritten, context.get_expr_ctx().get_eval_ctx())
-        .map_err(|error| failed(format!("{error:?}")))?;
+        .map_err(|error| DdlAdmissionError::from_mysql_error(error.to_mysql_error()))?;
     if value.is_null() {
         return Ok(String::new());
     }

@@ -298,7 +298,7 @@ fn plan_replayer_dump_of_a_client_file_runs_gos_file_dump() {
         let stmt = session.parse_at_statement_boundary(sql).unwrap();
         assert!(session.node_conn().execute_stmt(sql, &stmt).unwrap().is_none(), "{sql} answers no rows");
         assert_eq!(session.local_infile_request().as_deref(), Some("a.txt"));
-        session.node_conn().finish_local_infile(data)
+        session.node_conn().finish_local_infile(std::sync::Arc::new((data).to_vec()))
     };
 
     run_with_file(&mut session, "plan replayer dump explain 'a.txt'", b"select * from t1;").unwrap();
@@ -378,7 +378,7 @@ fn plan_replayer_load_restores_a_dump_like_go() {
         let stmt = session.parse_at_statement_boundary(sql).unwrap();
         assert!(session.node_conn().execute_stmt(sql, &stmt).unwrap().is_none(), "{sql} answers no rows");
         assert_eq!(session.local_infile_request().as_deref(), Some("r.zip"));
-        session.node_conn().finish_local_infile(data)
+        session.node_conn().finish_local_infile(std::sync::Arc::new((data).to_vec()))
     };
     // An empty file loads nothing.
     run_with_file(&mut session, "plan replayer load 'r.zip'", b"").unwrap();

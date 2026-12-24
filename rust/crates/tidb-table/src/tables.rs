@@ -764,7 +764,7 @@ impl PointRowDecoder {
             let default_datum = |index: usize| {
                 table.public_columns[index]
                     .origin_default_value(context.type_flags(), context.zone())
-                    .map_err(|error| error.to_string())
+                    .map_err(KvTableError::into_mysql_error)
             };
             return tidb_rowcodec::decode_row_to_datums(
                 entry,
@@ -778,7 +778,7 @@ impl PointRowDecoder {
                 },
             )
             .map(|row| row.values)
-            .map_err(|error| KvTableError::Decode(format!("{error:?}")));
+            .map_err(KvTableError::from_row_package);
         }
         if self.general.is_none() {
             self.general = Some(RowDecoder::for_table_read(

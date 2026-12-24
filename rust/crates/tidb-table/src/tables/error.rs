@@ -68,6 +68,14 @@ impl From<StorageError> for KvTableError {
 }
 
 impl KvTableError {
+    /// A row-codec failure: the error of a column's default is its own.
+    pub(crate) fn from_row_package(error: tidb_rowcodec::RowPackageError) -> Self {
+        match error {
+            tidb_rowcodec::RowPackageError::DefaultValue(error) => KvTableError::Mysql(error),
+            error => KvTableError::Decode(format!("{error:?}")),
+        }
+    }
+
     /// The error a row write raises, as Go's table layer raises it: the
     /// `kv.ErrKeyExists`, `table.ErrNoPartitionForGivenValue`,
     /// `table.ErrCheckConstraintViolated`, ... terrors the statement reports.

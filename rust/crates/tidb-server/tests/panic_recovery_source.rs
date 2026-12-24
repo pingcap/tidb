@@ -87,7 +87,11 @@ impl QuerySession for PanickingSession {
         Some("fixture.data".into())
     }
 
-    fn finish_local_infile(&mut self, data: &[u8]) -> Result<(), SqlQueryError> {
+    fn finish_local_infile(
+        &mut self,
+        file: std::sync::Arc<dyn tidb_executor::load_data::LoadDataReaderBuilder>,
+    ) -> Result<(), SqlQueryError> {
+        let data = tidb_executor::load_data::get_data_from_path(&*file, "fixture.data").expect("the client's file");
         assert_eq!(data, b"fixture contents");
         panic!("injected command panic")
     }

@@ -84,7 +84,7 @@ impl CheckIndexRangeExec {
                 &self.cols,
                 self.table.name.original(),
             )
-            .map_err(|error| ExecError::Internal(error.into()))?;
+            .map_err(ExecError::Mysql)?;
         }
         // Go `distsql.SetEncodeType`.
         let (encode_type, chunk_memory_layout) = crate::dag_request::encode_type_pb(tidb_distsql::EncodeType::Chunk);

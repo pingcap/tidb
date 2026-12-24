@@ -113,8 +113,20 @@ impl ShutdownHandle {
             );
             tidb_goruntime::proc::sleep(wait_time);
         }
-        self.requested.store(true, Ordering::Release);
+        self.requested.store(true, Ordering::SeqCst);
         self.waker.wake();
+    }
+
+    /// Go `!Server.health.Load()`: the shutdown started, and the server may
+    /// still accept connections while it waits.
+    pub(crate) fn has_started(&self) -> bool {
+        self.started.load(Ordering::Acquire)
+    }
+
+    /// Go `Server.enterShutdownMode`.
+    fn enter_shutdown_mode(&self) {
+        self.started.store(true, Ordering::SeqCst);
+        self.requested.store(true, Ordering::SeqCst);
     }
 
     /// Whether shutdown has been requested.
@@ -488,16 +500,42 @@ struct ActiveSocket {
     key: u64,
     stream: ClientSocket,
     cancellation: ConnectionCancellation,
+    idle: Arc<AtomicBool>,
 }
 
+/// One connection in [`ActiveSockets`], held by the connection itself.
 pub(crate) struct ActiveSocketRegistration {
     key: u64,
     sockets: Arc<ActiveSockets>,
+    /// Go `connStatusReading` outside a transaction: the connection waits for
+    /// a command and holds no work a drain must wait for.
+    idle: Arc<AtomicBool>,
+    shutdown: ShutdownHandle,
 }
 
 impl ActiveSocketRegistration {
-    fn new(key: u64, sockets: Arc<ActiveSockets>) -> Self {
-        Self { key, sockets }
+    /// The connection is about to wait for a command (Go
+    /// `CompareAndSwapStatus(connStatusDispatching, connStatusReading)`).
+    pub(crate) fn begin_reading(&self, in_txn: bool) {
+        self.idle.store(!in_txn, Ordering::Release);
+    }
+
+    /// The connection has a command to run (Go
+    /// `CompareAndSwapStatus(connStatusReading, connStatusDispatching)`).
+    /// Must come before [`Self::in_shutdown_mode`]: a drain that took this
+    /// connection for idle has entered shutdown mode by then.
+    pub(crate) fn begin_dispatch(&self) {
+        self.idle.store(false, Ordering::SeqCst);
+    }
+
+    /// Go `server.inShutdownMode.Load()`.
+    pub(crate) fn in_shutdown_mode(&self) -> bool {
+        self.shutdown.requested.load(Ordering::SeqCst)
+    }
+
+    /// Go `!server.health.Load()`.
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutdown.has_started()
     }
 }
 
@@ -512,12 +550,23 @@ impl ActiveSockets {
         self.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn register(&self, key: u64, stream: ClientSocket, cancellation: ConnectionCancellation) {
+    fn register(
+        self: &Arc<Self>,
+        key: u64,
+        stream: ClientSocket,
+        cancellation: ConnectionCancellation,
+        shutdown: ShutdownHandle,
+    ) -> ActiveSocketRegistration {
+        // Go registers a connection once its handshake succeeded; until its
+        // first command one still in it holds no drain up.
+        let idle = Arc::new(AtomicBool::new(true));
         self.lock_streams().push(ActiveSocket {
             key,
             stream,
             cancellation,
+            idle: Arc::clone(&idle),
         });
+        ActiveSocketRegistration { key, sockets: Arc::clone(self), idle, shutdown }
     }
 
     fn remove(&self, key: u64) {
@@ -526,6 +575,11 @@ impl ActiveSockets {
 
     fn len(&self) -> usize {
         self.lock_streams().len()
+    }
+
+    /// The connections with a running command or an open transaction.
+    fn busy(&self) -> usize {
+        self.lock_streams().iter().filter(|socket| !socket.idle.load(Ordering::SeqCst)).count()
     }
 
     fn shutdown_all(&self) -> usize {
@@ -915,13 +969,12 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
                 .and_then(|value| value.checked_add(1))
                 .expect("accepted connection count fits u64");
             let cancellation = ConnectionCancellation::default();
-            active_sockets.register(
+            let registration = active_sockets.register(
                 connection_key,
                 stream.try_clone().map_err(SqlNodeError::Listener)?,
                 cancellation.clone(),
+                self.shutdown.clone(),
             );
-            let registration =
-                ActiveSocketRegistration::new(connection_key, Arc::clone(&active_sockets));
             // Go `go s.onConn(clientConn)`: every connection on its own
             // goroutine, on a connection worker.
             {
@@ -965,7 +1018,15 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
         } else {
             self.shutdown_grace()
         };
-        let drain_result = drain_workers(workers, &active_sockets, drain_client_wait);
+        // A bounded run ([`Self::serve_connections`]) serves its connections
+        // to their end; every other end of the loop is Go's shutdown.
+        let clients = if accept_result.is_ok() && !self.shutdown.is_shutdown_requested() {
+            DrainClients::All
+        } else {
+            self.shutdown.enter_shutdown_mode();
+            DrainClients::Busy
+        };
+        let drain_result = drain_workers(workers, &active_sockets, clients, drain_client_wait);
         combine_node_results(accept_result, drain_result)
     }
 }
@@ -1253,19 +1314,36 @@ fn join_worker_failures(workers: Vec<WorkerHandle>) -> Vec<SqlNodeError> {
     }
 }
 
+/// Which connections a drain waits for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DrainClients {
+    /// Those with a running command or an open transaction, as Go's shutdown.
+    Busy,
+    /// Every one, until its client leaves.
+    All,
+}
+
+/// Go `cleanup`'s `cancelClientWait`.
+const CANCEL_CLIENT_WAIT: Duration = Duration::from_secs(1);
+
+/// Go `Server.DrainClients`: waits up to `grace` for the connections with
+/// work in progress, then kills every connection and gives them
+/// [`CANCEL_CLIENT_WAIT`] to quit.
 fn drain_workers(
-    workers: Vec<WorkerHandle>,
+    mut workers: Vec<WorkerHandle>,
     active_sockets: &ActiveSockets,
+    clients: DrainClients,
     grace: Duration,
 ) -> Result<(), SqlNodeError> {
-    // Go `Server.DrainClients`' log lines mark the same phases.
     let logger = tidb_logutil::bg_logger();
     logger.info("start drain clients", &[]);
-    let mut failures = Vec::new();
-    active_sockets.cancel_queries();
     let deadline = Instant::now() + grace;
     loop {
-        match active_sockets.len() {
+        let waiting = match clients {
+            DrainClients::Busy => active_sockets.busy(),
+            DrainClients::All => active_sockets.len(),
+        };
+        match waiting {
             0 => {
                 logger.info("all sessions quit in drain wait time", &[]);
                 break;
@@ -1288,7 +1366,17 @@ fn drain_workers(
     if active_sockets.len() != 0 {
         active_sockets.shutdown_all();
     }
-    failures.extend(join_worker_failures(workers));
+    let deadline = Instant::now() + CANCEL_CLIENT_WAIT;
+    while workers.iter().any(|worker| !worker.join.is_finished()) && Instant::now() < deadline {
+        tidb_goruntime::proc::sleep(ACCEPT_POLL_INTERVAL);
+    }
+    // A statement that sees no kill does not hold up the exit.
+    let running = workers.len();
+    workers.retain(|worker| worker.join.is_finished());
+    if workers.len() != running {
+        logger.warn("some sessions do not quit in cancel wait time", &[]);
+    }
+    let failures = join_worker_failures(workers);
     if failures.is_empty() {
         Ok(())
     } else {
@@ -1713,13 +1801,12 @@ mod tests {
         let sockets = Arc::new(ActiveSockets::default());
         let cancellation = ConnectionCancellation::default();
         let connection_key = 11;
-        sockets
-            .register(
-                connection_key,
-                server.try_clone().unwrap().into(),
-                cancellation.clone(),
-            );
-        let registration = ActiveSocketRegistration::new(connection_key, Arc::clone(&sockets));
+        let registration = sockets.register(
+            connection_key,
+            server.try_clone().unwrap().into(),
+            cancellation.clone(),
+            ShutdownHandle::default(),
+        );
         let (terminal_tx, terminal_rx) = mpsc::unbounded();
         let worker = tidb_goruntime::proc::spawn(1 << 20, move || {
             let _terminal = WorkerTerminalGuard::new(2, terminal_tx.into());
@@ -1882,13 +1969,12 @@ mod tests {
         let sockets = Arc::new(ActiveSockets::default());
         let cancellation = ConnectionCancellation::default();
         let connection_key = 17;
-        sockets
-            .register(
-                connection_key,
-                server.try_clone().unwrap().into(),
-                cancellation.clone(),
-            );
-        let registration = ActiveSocketRegistration::new(connection_key, Arc::clone(&sockets));
+        let registration = sockets.register(
+            connection_key,
+            server.try_clone().unwrap().into(),
+            cancellation.clone(),
+            ShutdownHandle::default(),
+        );
         let (sender, receiver) = mpsc::unbounded();
         sender
             .send(ConnectionWork {

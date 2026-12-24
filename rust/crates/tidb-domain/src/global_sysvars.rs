@@ -189,7 +189,7 @@ fn low_resolution_tso_update_interval(value: &str) -> std::time::Duration {
 
 // Go Domain converts fractional milliseconds to integer nanoseconds.
 fn tso_batch_wait(value: &str) -> std::time::Duration {
-    let milliseconds = value.parse::<f64>().expect("validated TSO wait is numeric");
+    let milliseconds = tidb_variable::varsutil::parse_float(value).expect("validated TSO wait is numeric");
     std::time::Duration::from_nanos((milliseconds * 1_000_000.0) as u64)
 }
 
@@ -220,7 +220,7 @@ fn install_pd_client_dynamic_option(policy: Arc<RwLock<Option<Arc<dyn PdRegionPo
         let on = tidb_vardef::option_values::tidb_opt_on(value);
         match name {
             TIDB_TSO_CLIENT_BATCH_MAX_WAIT_TIME => {
-                let millis = value.parse::<f64>().map_err(|error| VarError::unknown(error.to_string()))?;
+                let millis = tidb_variable::varsutil::parse_float(value).map_err(VarError::unknown)?;
                 pd.set_tso_batch_wait(tso_batch_wait(value));
                 tidb_vardef::MAX_TSO_BATCH_WAIT_INTERVAL.store(millis.to_bits(), SeqCst);
             }
@@ -890,8 +890,7 @@ impl GlobalSysvars {
             inst_pc.eq_ignore_ascii_case("on") || inst_pc == "1";
         let monitor = effective("tidb_enable_prepared_plan_cache_memory_monitor");
         let prepared_plan_cache_memory_monitor = monitor.eq_ignore_ascii_case("on") || monitor == "1";
-        let prepared_plan_cache_memory_guard_ratio = effective("tidb_prepared_plan_cache_memory_guard_ratio")
-            .parse::<f64>()
+        let prepared_plan_cache_memory_guard_ratio = tidb_variable::varsutil::parse_float(&effective("tidb_prepared_plan_cache_memory_guard_ratio"))
             .unwrap_or(tidb_vardef::defaults::DEF_TIDB_PREP_PLAN_CACHE_MEMORY_GUARD_RATIO);
         let noop_vars = effective(tidb_vardef::tidb_vars::TIDB_ENABLE_NOOP_VARIABLES);
         let enable_noop_variables =

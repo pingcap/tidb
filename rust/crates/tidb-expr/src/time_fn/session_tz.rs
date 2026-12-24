@@ -556,8 +556,11 @@ fn unix_result(micros: i64, fsp: usize) -> Datum {
         return Datum::Int(micros / 1_000_000);
     }
     let secs = micros / 1_000_000;
-    let frac = (micros % 1_000_000) / 10_i64.pow(6 - fsp as u32);
-    Datum::Decimal(Decimal::from_literal(&format!("{secs}.{frac:0fsp$}")))
+    // A scale past the sixth digit, which a DECIMAL widened for a DOUBLE
+    // context asks for, only pads zeros.
+    let digits = fsp.min(6);
+    let frac = (micros % 1_000_000) / 10_i64.pow(6 - digits as u32);
+    Datum::Decimal(Decimal::from_literal(&format!("{secs}.{frac:0digits$}{:0<1$}", "", fsp - digits)))
 }
 
 /// `TIDB_PARSE_TSO(tso)`: the physical half as a full-precision native

@@ -981,14 +981,12 @@ fn uca_0900_weight(codepoint: u32) -> (u64, u64) {
     let Ok(index) = usize::try_from(codepoint) else {
         return (0xFFFD, 0);
     };
-    if index > 183_969 {
+    // Go `len(MapTable4)`.
+    if index >= 183_969 {
         return (
             u64::from(codepoint >> 15) + 0xFBC0 + (u64::from((codepoint & 0x7FFF) | 0x8000) << 16),
             0,
         );
-    }
-    if index == 183_969 {
-        panic!("source UCA 9.0 table index is out of range");
     }
     let offset = index * 8;
     let first = u64::from_le_bytes(

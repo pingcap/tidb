@@ -1431,11 +1431,6 @@ impl AsyncResolveData {
     ) -> std::result::Result<(), CheckSecondariesError> {
         // Check locks to see if any have been committed or rolled back.
         if locks.len() < expected {
-            log::info!(
-                "commit ts" = commit_ts,
-                "start ts" = start_ts;
-                "addKeys: lock has been committed or rolled back"
-            );
             // A lock is missing - the transaction must either have been rolled back or committed.
             if !self.missing_lock {
                 // commitTS == 0 => lock has been rolled back.
@@ -1466,7 +1461,6 @@ impl AsyncResolveData {
                     "unexpected timestamp, expected: {}, found: {}",
                     start_ts, lock_info.lock_version
                 );
-                log::error!(error:% = error; "addLocks error");
                 return Err(Error::StringError(error).into());
             }
             if !lock_info.use_async_commit {
@@ -1504,13 +1498,29 @@ fn check_secondaries<'a, PdC: PdClient>(
         stats::increment_lock_resolver_action("query_check_secondary_locks");
         let request = new_check_secondary_locks_request(cur_keys.clone(), txn_id);
         match send_req(ctx, &pd_client, keyspace, keyspace_name, request, store, backoff).await? {
-            Some(response) => shared.lock().unwrap().add_keys(
-                response.locks,
-                cur_keys.len(),
-                txn_id,
-                response.commit_ts,
-                keyspace,
-            ),
+            Some(response) => {
+                // The logger may park this goroutine, so it runs outside
+                // the lock the other regions' workers block their threads on.
+                let lock_missing = response.locks.len() < cur_keys.len();
+                if lock_missing {
+                    log::info!(
+                        "commit ts" = response.commit_ts,
+                        "start ts" = txn_id;
+                        "addKeys: lock has been committed or rolled back"
+                    );
+                }
+                let added = shared.lock().unwrap().add_keys(
+                    response.locks,
+                    cur_keys.len(),
+                    txn_id,
+                    response.commit_ts,
+                    keyspace,
+                );
+                if let (false, Err(CheckSecondariesError::Other(error))) = (lock_missing, &added) {
+                    log::error!(error:% = error; "addLocks error");
+                }
+                added
+            }
             // If regions have changed, then we might need to regroup the keys. Since this should be rare and for the sake
             // of simplicity, we will resolve regions sequentially.
             None => {
@@ -5954,6 +5964,41 @@ mod ownership_regressions {
             attempts.load(Ordering::SeqCst),
             owner.lock().await.total_sleep_ms()
         );
+    }
+
+    /// A log call may park the goroutine that makes it, and the other
+    /// regions' workers wait for this lock on their threads.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_missing_secondary_lock_is_logged_outside_the_shared_lock() {
+        let pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(|_| {
+            Ok(Box::<kvrpcpb::CheckSecondaryLocksResponse>::default() as Box<dyn Any>)
+        })));
+        let store = pd.clone().store_for_key(&vec![1].into()).await.unwrap();
+        let shared = Arc::new(StdMutex::new(AsyncResolveData::default()));
+        let unlocked = Arc::new(StdMutex::new(Vec::new()));
+        let (lock, seen) = (shared.clone(), unlocked.clone());
+        crate::logutil::test_capture::observe(move |line| {
+            if line.contains("addKeys: lock has been committed or rolled back") {
+                seen.lock().unwrap().push(lock.try_lock().is_ok());
+            }
+        });
+        let result = check_secondaries(
+            &ResolveLocksContext::default(),
+            pd,
+            Keyspace::Disable,
+            None,
+            10,
+            vec![vec![1]],
+            store,
+            &shared,
+            &mut OPTIMISTIC_BACKOFF.clone(),
+        )
+        .await;
+        crate::logutil::test_capture::observe(|_| {});
+        assert!(result.is_ok());
+        assert!(shared.lock().unwrap().missing_lock);
+        assert_eq!(*unlocked.lock().unwrap(), [true]);
     }
 
     #[tokio::test]

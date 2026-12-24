@@ -376,12 +376,12 @@ impl crate::column::Column {
         &self,
         flags: ConversionFlags,
         zone: &SessionTimeZone,
-    ) -> Result<Datum, tidb_datatype::DatumValueError> {
-        let Some(value) = self.origin_default.clone() else {
+    ) -> Result<Datum, super::KvTableError> {
+        let Some(value) = &self.origin_default else {
             return Ok(Datum::Null);
         };
-        crate::column_default::materialize_stored_literal(
-            &value,
+        let converted = crate::column_default::materialize_stored_literal(
+            value,
             &self.read().field_type,
             self.read().version,
             &tidb_datatype::ConversionContext::new(
@@ -390,11 +390,17 @@ impl crate::column::Column {
                 &tidb_context::IGNORE_CONVERSION_WARNINGS,
             ),
             zone,
-        )
-        .and_then(|converted| match converted.error {
-            None => Ok(converted.value),
-            Some(error) => Err(tidb_datatype::DatumValueError::Comparison(error.message().to_owned())),
-        })
+        );
+        match converted {
+            Ok(converted) if converted.error.is_none() => Ok(converted.value),
+            _ if crate::origin_default::is_time_column(&self.read()) => {
+                Err(super::KvTableError::Mysql(crate::origin_default::get_default_failed(&self.read())))
+            }
+            Ok(converted) => Err(super::KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
+                &converted.error.expect("matched above"),
+            ))),
+            Err(error) => Err(super::KvTableError::Mysql(error.to_string().into())),
+        }
     }
 
     /// The column as Go's infoschema holds it once the DDL that built it

@@ -653,12 +653,11 @@ fn a_clustered_composite_primary_remains_the_table_path() {
     assert_eq!(create.matches("PRIMARY KEY").count(), 1, "{create}");
 }
 
-/// A default whose value is not a literal -- `CURRENT_TIMESTAMP`, whose
-/// instant belongs to each INSERT and not to the moment the catalog was
-/// loaded -- refuses the table by name. Carrying it as the frozen load
-/// instant, or dropping it, would both write rows TiDB does not.
+/// A stored default that its column cannot hold does not hide the table. As in
+/// Go, the value is converted when a statement needs it, so only that
+/// statement fails.
 #[test]
-fn a_cluster_column_whose_default_is_not_a_literal_refuses_the_table() {
+fn a_cluster_column_whose_default_does_not_fit_fails_only_the_statement_that_needs_it() {
     let catalog = default_catalog();
     let column = catalog.stored_schemas()[0].tables()[0]
         .columns
@@ -668,14 +667,16 @@ fn a_cluster_column_whose_default_is_not_a_literal_refuses_the_table() {
     column.default_value = ColumnDefaultValue::string_bytes(b"CURRENT_TIMESTAMP".to_vec()).into();
     column.origin_default_value = GoAny::nil();
     drop(column);
-    let (_, skipped, _node) = node_session(catalog);
-    assert_eq!(skipped.len(), 1);
-    assert_eq!(skipped[0].name, "app.d");
-    assert!(
-        skipped[0].reason.starts_with("its column v has a default"),
-        "{}",
-        skipped[0].reason
-    );
+    let (mut session, skipped, _node) = node_session(catalog);
+    assert!(skipped.is_empty(), "{skipped:?}");
+    let error = session
+        .run("INSERT INTO d (id) VALUES (1)")
+        .expect_err("the default is not a BIGINT");
+    assert!(error.to_string().contains("CURRENT_TIMESTAMP"), "{error}");
+    session
+        .run("INSERT INTO d (id, v) VALUES (2, 3)")
+        .expect("a given value needs no default");
+    assert_eq!(text_rows(session.run("SELECT v FROM d")), ["Int(3)"]);
 }
 
 fn text_rows(result: Result<StmtResult, tidb_driver_error::DriverError>) -> Vec<String> {

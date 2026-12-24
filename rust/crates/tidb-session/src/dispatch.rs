@@ -2029,6 +2029,10 @@ impl Session {
                 .map_err(tidb_executor::driver::planner_error_to_driver)?,
         };
         drop(region);
+        if prepared.is_none() {
+            scan.check_param_marker()
+                .map_err(tidb_executor::driver::planner_error_to_driver)?;
+        }
         // Go's walk writes `StmtCtx` as it goes: `IgnoreCalcFoundRows` and
         // the noop warnings, after the reset above.
         self.record_preprocess_effects(&mut scan);

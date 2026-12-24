@@ -235,7 +235,7 @@ pub(super) fn on_drop_column(
     let move_to_back = |info: &mut TableInfo| {
         let offset = usize::try_from(column.read().offset).unwrap_or(0);
         let last = info.columns.len() - 1;
-        move_column_info(info, offset, last);
+        info.move_column_info(offset as isize, last as isize);
     };
     let mut finished = false;
     match original_state {

@@ -176,7 +176,7 @@ fn check_record_and_index_in(
                 // NULL value is regarded as its default value.
                 row[offset] = column
                     .origin_default_value(context.type_flags(), context.zone())
-                    .map_err(|error| AdminCheckError::Decode(error.to_string()))?;
+                    .map_err(decode)?;
             }
             match table
                 .index_exist_for_check(store, index, &row, &handle, physical_id, context.zone())

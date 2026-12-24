@@ -1707,55 +1707,6 @@ fn locate_offset_to_move(
     }
 }
 
-/// Go `TableInfo.MoveColumnInfo` (`meta/model/table.go:434`): moves one
-/// column within the ordered list, renumbering every offset it passed and
-/// re-pointing every INDEX column that addressed one of them.
-///
-/// The stored rows are untouched -- a row's values are keyed by column id,
-/// not by position -- so this is purely a reordering of the descriptor
-/// every reader resolves names through.
-fn move_column_info(info: &mut TableInfo, from: usize, to: usize) {
-    if from == to {
-        return;
-    }
-    // Go builds `updatedOffsets` while shifting, then re-points the index
-    // columns through it; the same map, built the same way.
-    let mut updated: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
-    let handles: Vec<_> = (0..info.columns.len())
-        .map(|position| info.columns.get(position))
-        .collect();
-    let source = handles[from].clone();
-    let mut reordered = handles;
-    if from < to {
-        for index in from..to {
-            reordered[index] = reordered[index + 1].clone();
-            updated.insert((index + 1) as i64, index as i64);
-        }
-    } else {
-        for index in (to + 1..=from).rev() {
-            reordered[index] = reordered[index - 1].clone();
-            updated.insert((index - 1) as i64, index as i64);
-        }
-    }
-    reordered[to] = source;
-    for (position, handle) in reordered.iter().enumerate() {
-        if let Some(handle) = handle {
-            handle.write().offset = position as i64;
-        }
-    }
-    info.columns = tidb_model::GoSharedPointerSlice::from_handles(reordered);
-    updated.insert(from as i64, to as i64);
-    for index in info.indices.iter_deref() {
-        let index = index.read();
-        for column in index.columns.iter_deref() {
-            let mut column = column.write();
-            if let Some(moved) = updated.get(&column.offset) {
-                column.offset = *moved;
-            }
-        }
-    }
-}
-
 /// A column / foreign-key / exchange-partition check's refusal, which crosses
 /// the reorg boundary as the wire triple (`LockSqlError`) and so has lost the
 /// Go identity it was raised with. The checks raise a closed set of Go errors;

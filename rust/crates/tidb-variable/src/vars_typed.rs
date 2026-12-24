@@ -146,7 +146,7 @@ pub(crate) fn registry_default_str_match_selectivity() -> f64 {
 }
 
 fn parse_default_str_match_selectivity(value: &str) -> f64 {
-    value.parse::<f64>().unwrap_or(0.0)
+    crate::varsutil::parse_float(value).unwrap_or(0.0)
 }
 
 pub(crate) fn registry_enable_pseudo_for_outdated_stats() -> bool {
@@ -354,7 +354,7 @@ pub(crate) fn registry_opt_ordering_idx_sel_ratio() -> f64 {
 }
 
 fn parse_opt_ordering_idx_sel_ratio(value: &str) -> f64 {
-    value.parse::<f64>().unwrap_or(0.01)
+    crate::varsutil::parse_float(value).unwrap_or(0.01)
 }
 
 pub(crate) fn registry_index_join_max_scan_rows_ratio() -> f64 {
@@ -362,7 +362,7 @@ pub(crate) fn registry_index_join_max_scan_rows_ratio() -> f64 {
 }
 
 fn parse_index_join_max_scan_rows_ratio(value: &str) -> f64 {
-    value.parse::<f64>().unwrap_or(0.0)
+    crate::varsutil::parse_float(value).unwrap_or(0.0)
 }
 
 pub(crate) fn registry_opt_ordering_idx_sel_thresh() -> f64 {
@@ -370,7 +370,7 @@ pub(crate) fn registry_opt_ordering_idx_sel_thresh() -> f64 {
 }
 
 fn parse_opt_ordering_idx_sel_thresh(value: &str) -> f64 {
-    value.parse::<f64>().unwrap_or(tidb_vardef::defaults::DEF_TIDB_OPT_ORDERING_IDX_SEL_THRESH)
+    crate::varsutil::parse_float(value).unwrap_or(tidb_vardef::defaults::DEF_TIDB_OPT_ORDERING_IDX_SEL_THRESH)
 }
 
 pub(crate) fn registry_allow_projection_push_down() -> bool {
@@ -784,7 +784,7 @@ fn parse_pipelined_dml_resource_policy(value: &str) -> Option<crate::session_var
             "resolve_concurrency" => new_config.pipelined_resolve_lock_concurrency = concurrency(text)?,
             "write_throttle_ratio" => {
                 new_config.pipelined_write_throttle_ratio =
-                    text.parse::<f64>().ok().filter(|ratio| (0.0..1.0).contains(ratio))?;
+                    crate::varsutil::parse_float(text).ok().filter(|ratio| (0.0..1.0).contains(ratio))?;
             }
             _ => return None,
         }

@@ -262,7 +262,7 @@ fn register_mv_service_sysvar_hooks(globals: &tidb_domain::global_sysvars::Globa
     globals.register_set_global_hook(
         v::TIDB_MVIEW_TASK_REFRESH_RATIO,
         hook(|service, value| {
-            service.set_refresh_task_concurrency_ratio(value.parse::<f64>().map_err(|err| err.to_string())?);
+            service.set_refresh_task_concurrency_ratio(tidb_variable::varsutil::parse_float(value)?);
             Ok(())
         }),
     );
@@ -270,7 +270,7 @@ fn register_mv_service_sysvar_hooks(globals: &tidb_domain::global_sysvars::Globa
         v::TIDB_MVIEW_TASK_THRESHOLD_CPU,
         hook(|service, value| {
             let mut cfg = service.get_task_backpressure_config();
-            cfg.cpu_threshold = value.parse::<f64>().map_err(|err| err.to_string())?;
+            cfg.cpu_threshold = tidb_variable::varsutil::parse_float(value)?;
             let _ = service.set_task_backpressure_config(cfg);
             Ok(())
         }),
@@ -279,7 +279,7 @@ fn register_mv_service_sysvar_hooks(globals: &tidb_domain::global_sysvars::Globa
         v::TIDB_MVIEW_TASK_THRESHOLD_MEMORY,
         hook(|service, value| {
             let mut cfg = service.get_task_backpressure_config();
-            cfg.mem_threshold = value.parse::<f64>().map_err(|err| err.to_string())?;
+            cfg.mem_threshold = tidb_variable::varsutil::parse_float(value)?;
             let _ = service.set_task_backpressure_config(cfg);
             Ok(())
         }),

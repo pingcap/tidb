@@ -4799,3 +4799,270 @@ fn a_binary_execute_meets_the_staleness_check_as_its_execute() {
     drop(client);
     worker.join().unwrap();
 }
+
+/// A server's accept loop over a mock store, for tests of its shutdown.
+struct ServedNode {
+    address: std::net::SocketAddr,
+    shutdown: tidb_server::ShutdownHandle,
+    server: std::thread::JoinHandle<()>,
+}
+
+fn serve_node(grace: std::time::Duration) -> ServedNode {
+    let store = users();
+    let domain = node_over(&store);
+    let mut config = tidb_server::parse_node_config([
+        "tidb-server", "--store", "tikv", "--path", "127.0.0.1:2379", "-P", "0", "--socket", "",
+    ])
+    .unwrap();
+    config.max_connections = 8;
+    let node = tidb_server::ConcurrentSqlNode::bind(&config, Arc::clone(domain.factory()), Arc::new(store))
+        .unwrap()
+        .with_shutdown_grace(grace);
+    let address = node.local_addr().unwrap();
+    let shutdown = node.shutdown_handle();
+    let server = std::thread::spawn(move || {
+        node.run().unwrap();
+        drop(domain);
+    });
+    ServedNode { address, shutdown, server }
+}
+
+fn client_of(address: std::net::SocketAddr) -> (TcpStream, PacketReader<TcpStream>) {
+    client_with_capabilities(address, 0)
+}
+
+fn client_with_capabilities(
+    address: std::net::SocketAddr,
+    capabilities: u32,
+) -> (TcpStream, PacketReader<TcpStream>) {
+    let mut client = TcpStream::connect(address).unwrap();
+    let mut reader = PacketReader::new(client.try_clone().unwrap());
+    authenticate_with_capabilities(&mut client, &mut reader, capabilities);
+    (client, reader)
+}
+
+fn send_query(client: &mut TcpStream, sql: &str) {
+    let mut command = vec![COM_QUERY];
+    command.extend_from_slice(sql.as_bytes());
+    write_packet(client, 0, &command);
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Go `Server.DrainClients` and `clientConn.Run`'s shutdown checks: a running
+/// statement and an open transaction finish, and an idle connection does not
+/// hold the server up.
+#[test]
+fn shutdown_lets_statements_and_transactions_finish() {
+    let grace = std::time::Duration::from_secs(60);
+    let node = serve_node(grace);
+    let (mut idle, mut idle_reader) = client_of(node.address);
+    let (mut statement, mut statement_reader) = client_of(node.address);
+    let (mut transaction, mut transaction_reader) = client_of(node.address);
+    run_write(&mut idle, &mut idle_reader, "create table sd (id int primary key)");
+    assert!(run_transaction_control(&mut transaction, &mut transaction_reader, "begin"));
+    run_write(&mut transaction, &mut transaction_reader, "insert into sd values (1)");
+    send_query(&mut statement, "insert into sd select 2 from (select sleep(1)) t");
+    wait_until("the statement runs", || {
+        run_query(&mut idle, &mut idle_reader, "select count(*) from information_schema.processlist where info like 'insert into sd select 2%'")
+            == [["1"]]
+    });
+
+    let started = std::time::Instant::now();
+    let shutdown = node.shutdown.clone();
+    shutdown.shutdown();
+
+    // The statement that was running answers, then its connection closes.
+    statement_reader.set_sequence(1);
+    let packet = statement_reader.read_packet().unwrap();
+    assert_eq!((packet[0], packet[1]), (0, 1), "one row was inserted: {packet:?}");
+    statement_reader.set_sequence(0);
+    assert!(statement_reader.read_packet().is_err(), "closed between statements");
+
+    // The open transaction runs to its end.
+    assert_eq!(run_write(&mut transaction, &mut transaction_reader, "insert into sd values (3)"), 1);
+    write_packet(&mut transaction, 0, &[COM_PING]);
+    transaction_reader.set_sequence(1);
+    assert_error_packet(&transaction_reader.read_packet().unwrap(), 1053, b"08S01");
+    assert_eq!(
+        run_query(&mut transaction, &mut transaction_reader, "select id from sd order by id"),
+        [["1"], ["3"]]
+    );
+    assert!(!run_transaction_control(&mut transaction, &mut transaction_reader, "commit"));
+    transaction_reader.set_sequence(0);
+    assert!(transaction_reader.read_packet().is_err(), "closed after the transaction");
+
+    // The idle connection is closed once the others are done.
+    idle_reader.set_sequence(0);
+    assert!(idle_reader.read_packet().is_err(), "an idle connection is closed");
+    node.server.join().unwrap();
+    assert!(started.elapsed() < grace / 2, "an idle connection held the shutdown up");
+}
+
+/// Go `clientConn.Run`: a command that arrives on an idle connection during
+/// the shutdown is not run.
+#[test]
+fn shutdown_runs_no_new_statement_on_an_idle_connection() {
+    let node = serve_node(std::time::Duration::from_secs(60));
+    let (mut idle, mut idle_reader) = client_of(node.address);
+    let (mut transaction, mut transaction_reader) = client_of(node.address);
+    run_transaction_control(&mut transaction, &mut transaction_reader, "begin");
+    node.shutdown.shutdown();
+    send_query(&mut idle, "select 1");
+    idle_reader.set_sequence(1);
+    assert!(idle_reader.read_packet().is_err(), "the connection closes instead");
+    run_transaction_control(&mut transaction, &mut transaction_reader, "rollback");
+    node.server.join().unwrap();
+}
+
+/// Go `handleDispatchError`: an error raised after rows were sent is an ERR
+/// packet behind them, and the connection lives on, for both protocols.
+#[test]
+fn an_error_after_rows_keeps_the_connection() {
+    let node = serve_node(std::time::Duration::from_secs(5));
+    let (mut client, mut reader) = client_of(node.address);
+    run_write(&mut client, &mut reader, "create table big (id int primary key, c varchar(200))");
+    for start in (0..3000).step_by(200) {
+        let rows: Vec<String> = (start..start + 200)
+            .map(|id| format!("({id}, '{}')", if id == 2900 { "bad" } else { "{\"a\":1}" }))
+            .collect();
+        run_write(&mut client, &mut reader, &format!("insert into big values {}", rows.join(",")));
+    }
+    let sql = "select id, json_length(c) from big order by id";
+    let (statement_id, _, _) = prepare_statement(&mut client, &mut reader, sql);
+    assert!(run_transaction_control(&mut client, &mut reader, "begin"));
+    run_write(&mut client, &mut reader, "insert into big values (9000, '1')");
+    let mut execute = vec![COM_STMT_EXECUTE];
+    execute.extend_from_slice(&statement_id.to_le_bytes());
+    execute.push(0);
+    execute.extend_from_slice(&1u32.to_le_bytes());
+    for command in [[&[COM_QUERY], sql.as_bytes()].concat(), execute] {
+        write_packet(&mut client, 0, &command);
+        reader.set_sequence(1);
+        let columns = reader.read_packet().unwrap();
+        assert_eq!(columns, [2]);
+        for _ in 0..2 {
+            reader.read_packet().unwrap();
+        }
+        let mut rows = 0;
+        let error = loop {
+            let packet = reader.read_packet().expect("an ERR packet ends the rows");
+            if packet[0] == 0xff {
+                break packet;
+            }
+            rows += 1;
+        };
+        assert_error_packet(&error, 3140, b"22032");
+        assert!(rows > 0, "rows were sent before the error");
+        // The session and its transaction are still there.
+        assert_eq!(
+            run_query(&mut client, &mut reader, "select count(*) from big where id = 9000"),
+            [["1"]]
+        );
+    }
+    run_transaction_control(&mut client, &mut reader, "rollback");
+    node.shutdown.shutdown();
+    node.server.join().unwrap();
+}
+
+/// Go `MyDecimal.FromString` over a DECIMAL parameter (`ExecBinaryParam`).
+#[test]
+fn a_decimal_parameter_need_not_be_canonical() {
+    const NEW_DECIMAL: u8 = 246;
+    let node = serve_node(std::time::Duration::from_secs(5));
+    let (mut client, mut reader) = client_of(node.address);
+    let (statement_id, _, _) = prepare_statement(&mut client, &mut reader, "select ?");
+    let execute = |client: &mut TcpStream, statement_id: u32, text: &[u8]| {
+        let mut command = vec![COM_STMT_EXECUTE];
+        command.extend_from_slice(&statement_id.to_le_bytes());
+        command.push(0);
+        command.extend_from_slice(&1u32.to_le_bytes());
+        command.extend_from_slice(&[0, 1, NEW_DECIMAL, 0, u8::try_from(text.len()).unwrap()]);
+        command.extend_from_slice(text);
+        write_packet(client, 0, &command);
+    };
+    for (text, want) in [(&b" 12"[..], &b"12"[..]), (b"1.5x", b"1.5"), (b"1e3", b"1000"), (b"-0.25", b"-0.25")] {
+        execute(&mut client, statement_id, text);
+        reader.set_sequence(1);
+        assert_eq!(reader.read_packet().unwrap(), [1], "{text:?}");
+        reader.read_packet().unwrap();
+        let row = reader.read_packet().unwrap();
+        assert_eq!(&row[3..], want, "{text:?}: {row:?}");
+        assert_eq!(reader.read_packet().unwrap()[0], 0xfe);
+    }
+    // Text that is no decimal: a SELECT warns, a strict INSERT fails.
+    execute(&mut client, statement_id, b"abc");
+    reader.set_sequence(1);
+    assert_eq!(reader.read_packet().unwrap(), [1]);
+    reader.read_packet().unwrap();
+    assert_eq!(&reader.read_packet().unwrap()[3..], b"0");
+    assert_eq!(reader.read_packet().unwrap()[0], 0xfe);
+    let warnings = run_query(&mut client, &mut reader, "show warnings");
+    assert_eq!(warnings[0][1], "1292", "{warnings:?}");
+    run_write(&mut client, &mut reader, "create table dp (d decimal(20,4))");
+    let (insert, _, _) = prepare_statement(&mut client, &mut reader, "insert into dp values (?)");
+    for (text, code) in [(&b"abc"[..], 1292), (b"", 1292), (&[b'9'; 90][..], 1690)] {
+        execute(&mut client, insert, text);
+        reader.set_sequence(1);
+        let packet = reader.read_packet().unwrap();
+        assert_eq!(packet[0], 0xff, "{text:?}: {packet:?}");
+        assert_eq!(u16::from_le_bytes([packet[1], packet[2]]), code, "{text:?}: {packet:?}");
+    }
+    assert_eq!(run_query(&mut client, &mut reader, "select count(*) from dp"), [["0"]]);
+    assert_eq!(run_query(&mut client, &mut reader, "select 1"), [["1"]]);
+    node.shutdown.shutdown();
+    node.server.join().unwrap();
+}
+
+/// Go `preprocessLoadDataLocal`: the statement reads the file while the
+/// client sends it, and a statement that fails leaves the connection in step.
+#[test]
+fn load_data_local_reads_the_file_from_the_connection() {
+    const CLIENT_LOCAL_FILES: u32 = 1 << 7;
+    let node = serve_node(std::time::Duration::from_secs(5));
+    let (mut client, mut reader) = client_with_capabilities(node.address, CLIENT_LOCAL_FILES);
+    run_write(&mut client, &mut reader, "create table ld (id int primary key, v varchar(10))");
+    let load = |client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, sql: &str, packets: &[Vec<u8>]| {
+        send_query(client, sql);
+        reader.set_sequence(1);
+        let request = reader.read_packet().unwrap();
+        assert_eq!(request, b"\xfbld.csv", "{sql}");
+        let mut sequence = 2;
+        for packet in packets.iter().chain([&Vec::new()]) {
+            write_packet(client, sequence, packet);
+            sequence = sequence.wrapping_add(1);
+        }
+        reader.set_sequence(sequence);
+        reader.read_packet().unwrap()
+    };
+    let sql = "load data local infile 'ld.csv' into table ld fields terminated by ','";
+    // A row may be cut anywhere by the packets.
+    let file: Vec<u8> = (0..5000).flat_map(|id| format!("{id},v{id}\n").into_bytes()).collect();
+    let packets: Vec<Vec<u8>> = file.chunks(777).map(<[u8]>::to_vec).collect();
+    let ok = load(&mut client, &mut reader, sql, &packets);
+    assert_eq!(ok[0], 0, "{ok:?}");
+    assert_eq!(
+        run_query(&mut client, &mut reader, "select count(*), sum(id), max(length(v)) from ld"),
+        [["5000", "12497500", "5"]]
+    );
+    // Every row is a duplicate, which a LOCAL load skips.
+    let ok = load(&mut client, &mut reader, sql, &packets);
+    assert_eq!(ok[0], 0, "{ok:?}");
+    // The statement fails before the server asks for the file.
+    send_query(&mut client, "load data local infile 'ld.csv' into table ld (id, nosuch)");
+    reader.set_sequence(1);
+    let error = reader.read_packet().unwrap();
+    assert_eq!((error[0], u16::from_le_bytes([error[1], error[2]])), (0xff, 1054), "{error:?}");
+    assert_eq!(run_query(&mut client, &mut reader, "select count(*) from ld"), [["5000"]]);
+    // A file with nothing in it.
+    let ok = load(&mut client, &mut reader, sql, &[]);
+    assert_eq!(ok[0], 0, "{ok:?}");
+    node.shutdown.shutdown();
+    node.server.join().unwrap();
+}

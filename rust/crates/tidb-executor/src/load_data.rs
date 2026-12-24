@@ -24,6 +24,7 @@
 //! ([`crate::driver::check_and_insert_one_batch`]), in Go's batches of 1000, inside
 //! the statement's own transaction.
 
+use std::io::Read;
 
 use tidb_ast::{ColumnOrUserVar, LoadDataOnDuplicate, LoadDataStmt};
 use tidb_datatype::Datum;
@@ -341,42 +342,86 @@ fn compression_of(path: &str) -> Compression {
     }
 }
 
+/// Go `LoadDataReaderBuilder`: asks the client for its file and reads it from
+/// the connection as the client sends it.
+pub trait LoadDataReaderBuilder: Send + Sync {
+    /// Go `LoadDataReaderBuilder.Build`. A statement that runs again asks for
+    /// the file again.
+    ///
+    /// # Errors
+    ///
+    /// The connection could not send the request.
+    fn build(&self, filepath: &str) -> std::io::Result<Box<dyn std::io::Read + Send>>;
+}
+
+/// A client file already in memory.
+impl LoadDataReaderBuilder for Vec<u8> {
+    fn build(&self, _filepath: &str) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        Ok(Box::new(std::io::Cursor::new(self.clone())))
+    }
+}
+
+/// Go `clientConn.getDataFromPath`: the whole file.
+///
+/// # Errors
+///
+/// The connection's own failure.
+pub fn get_data_from_path(builder: &dyn LoadDataReaderBuilder, path: &str) -> std::io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    builder.build(path)?.read_to_end(&mut data)?;
+    Ok(data)
+}
+
+/// Go `SimpleSeekerOnReadCloser`: answers its position, and seeks nowhere.
+struct SimpleSeekerOnRead<R> {
+    reader: R,
+    pos: u64,
+}
+
+impl<R: Read> Read for SimpleSeekerOnRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.reader.read(buf)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R> std::io::Seek for SimpleSeekerOnRead<R> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        if pos == std::io::SeekFrom::Current(0) {
+            return Ok(self.pos);
+        }
+        Err(std::io::Error::other(format!("unsupported seek on SimpleSeekerOnReadCloser: {pos:?}")))
+    }
+}
+
 /// Go `LoadLocal`'s reader: `ToStorageCompressType` and the decompressing
-/// reader over the client's bytes.
-fn decompress(path: &str, data: &[u8]) -> Result<Vec<u8>, DriverError> {
-    use std::io::Read;
-    let compression = compression_of(path);
-    let read_error = |error: std::io::Error| {
-        if error.kind() == std::io::ErrorKind::UnexpectedEof {
-            plain_error("unexpected EOF")
-        } else {
-            plain_error(error.to_string())
-        }
-    };
-    match compression {
-        Compression::None => Ok(data.to_vec()),
-        Compression::Gz => {
-            let mut out = Vec::new();
-            flate2::read::MultiGzDecoder::new(data)
-                .read_to_end(&mut out)
-                .map_err(read_error)?;
-            Ok(out)
-        }
+/// reader over the client's file.
+fn decompress_reader(
+    path: &str,
+    file: Box<dyn Read + Send>,
+) -> Result<Box<dyn tidb_lightning_mydump::ReadSeek>, DriverError> {
+    // Go's gzip reader reads the header when it is made, so a file that is
+    // not compressed fails before the first row.
+    fn opened<R: Read + Send + 'static>(reader: R) -> Result<Box<dyn tidb_lightning_mydump::ReadSeek>, DriverError> {
+        let mut reader = std::io::BufReader::new(reader);
+        std::io::BufRead::fill_buf(&mut reader).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                plain_error("unexpected EOF")
+            } else {
+                plain_error(error.to_string())
+            }
+        })?;
+        Ok(Box::new(SimpleSeekerOnRead { reader, pos: 0 }))
+    }
+    match compression_of(path) {
+        Compression::None => Ok(Box::new(SimpleSeekerOnRead { reader: file, pos: 0 })),
+        Compression::Gz => opened(flate2::read::MultiGzDecoder::new(file)),
         Compression::Zstd => {
-            let mut out = Vec::new();
-            zstd::stream::read::Decoder::new(data)
-                .and_then(|mut decoder| decoder.read_to_end(&mut out))
-                .map_err(read_error)?;
-            Ok(out)
+            opened(zstd::stream::read::Decoder::new(file).map_err(|error| plain_error(error.to_string()))?)
         }
-        Compression::Snappy => {
-            let mut out = Vec::new();
-            snap::read::FrameDecoder::new(data)
-                .read_to_end(&mut out)
-                .map_err(read_error)?;
-            Ok(out)
-        }
-        Compression::Lz4 | Compression::Xz | Compression::Lzo => Err(plain_error(format!(
+        Compression::Snappy => opened(snap::read::FrameDecoder::new(file)),
+        compression @ (Compression::Lz4 | Compression::Xz | Compression::Lzo) => Err(plain_error(format!(
             "compression {} doesn't have related storage compressType",
             compression as u8
         ))),
@@ -389,19 +434,23 @@ fn read_failure(error: &CsvError) -> DriverError {
         )))
 }
 
-/// Go `LoadDataExec.Next` for a client file: decodes `data`, encodes every
+/// Go `LoadDataExec.Open` and `Next` for a client file: decodes it, encodes every
 /// row and writes it through the INSERT executor, then sets Go's
 /// `Records: ...  Deleted: ...  Skipped: ...  Warnings: ...` message.
 /// Answers the affected rows and the first allocated id.
 pub fn run_load_data(
     prepared: &PreparedLoadData,
-    data: &[u8],
+    builder: &dyn LoadDataReaderBuilder,
     catalog: &mut SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
     env: &LoadDataEnv,
 ) -> Result<(u64, Option<u64>), DriverError> {
     let _ = current_db;
+    // Go `LoadDataExec.Open`.
+    let file = builder
+        .build(&prepared.path)
+        .map_err(|error| plain_error(error.to_string()))?;
     // Go `createInsertValues`.
     if prepared
         .insert_columns
@@ -458,14 +507,14 @@ pub fn run_load_data(
     }
 
     // Go `GetParser` / `newLoadDataParser`.
-    let source = decompress(&prepared.path, data)?;
+    let source = decompress_reader(&prepared.path, file)?;
     let convertor = match &prepared.charset {
         Some(charset) => {
             Some(CharsetConvertor::new(charset, "\u{FFFD}").map_err(wrong_format_config)?)
         }
         None => None,
     };
-    let mut parser = CsvParser::from_bytes(&prepared.csv, source, convertor)
+    let mut parser = CsvParser::from_reader(&prepared.csv, source, convertor)
         .map_err(|error| wrong_format_config(error.to_string()))?;
     // Go `HandleSkipNRows`.
     for _ in 0..prepared.ignore_lines {

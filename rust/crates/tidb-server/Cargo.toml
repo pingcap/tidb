@@ -142,7 +142,6 @@ tidb-failpoint = { path = "../tidb-failpoint" }
 prometheus = { version = "0.14", default-features = false }
 tikv-jemallocator = { version = "0.7", optional = true }
 tikv-jemalloc-sys = { version = "0.7", optional = true }
-ctrlc.workspace = true
 signal-hook.workspace = true
 openssl = "0.10.81"
 rcgen.workspace = true

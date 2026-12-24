@@ -220,8 +220,7 @@ impl TableCommon {
                 )?
             } else {
                 column
-                    .origin_default_value(flags, zone)
-                    .map_err(|error| KvTableError::Decode(error.to_string()))?
+                    .origin_default_value(flags, zone)?
             };
         }
         Ok(Some(write_row))
@@ -290,8 +289,7 @@ impl TableCommon {
                             zone,
                         ),
                         None => column
-                            .origin_default_value(flags, zone)
-                            .map_err(|error| KvTableError::Decode(error.to_string())),
+                            .origin_default_value(flags, zone),
                     },
                 };
                 value.map(|value| (offset, value))

@@ -2225,7 +2225,7 @@ impl SessionVars {
         self.systems
             .get("timestamp")
             .filter(|value| !value.is_empty() && value.as_str() != "0")
-            .and_then(|value| value.parse::<f64>().ok())
+            .and_then(|value| crate::varsutil::parse_float(value).ok())
     }
 
     /// Go `GetSessionStatesSystemVar`: the value a session-state migration
@@ -3028,7 +3028,7 @@ impl SessionVars {
 
     /// Go `max_allowed_packet`'s `SetSession`.
     pub(crate) fn set_session_max_allowed_packet(&mut self, value: &str) -> Result<(), VarError> {
-        self.max_allowed_packet = value.parse::<u64>().expect("max_allowed_packet validation stores unsigned decimal bytes");
+        self.max_allowed_packet = crate::varsutil::parse_uint(value).map_err(VarError::unknown)?;
         Ok(())
     }
 
@@ -3083,9 +3083,7 @@ impl SessionVars {
 
     /// Go `group_concat_max_len`'s `SetSession`.
     pub(crate) fn set_session_group_concat_max_len(&mut self, value: &str) -> Result<(), VarError> {
-        self.group_concat_max_len = value
-            .parse::<u64>()
-            .expect("group_concat_max_len validation stores an unsigned decimal");
+        self.group_concat_max_len = crate::varsutil::parse_uint(value).map_err(VarError::unknown)?;
         Ok(())
     }
 
@@ -3150,7 +3148,7 @@ impl SessionVars {
 
     /// Go `tidb_max_keys_read`'s `SetSession`.
     pub(crate) fn set_session_tidb_max_keys_read(&mut self, value: &str) -> Result<(), VarError> {
-        self.max_keys_read = value.parse::<u64>().expect("tidb_max_keys_read validation stores unsigned decimal keys");
+        self.max_keys_read = crate::varsutil::tidb_opt_uint64(value, 0);
         Ok(())
     }
 
@@ -3199,7 +3197,7 @@ impl SessionVars {
 
     /// Go `max_execution_time`'s `SetSession`.
     pub(crate) fn set_session_max_execution_time(&mut self, value: &str) -> Result<(), VarError> {
-        self.max_execution_time = value.parse::<u64>().expect("max_execution_time validation stores unsigned decimal milliseconds");
+        self.max_execution_time = crate::varsutil::tidb_opt_positive_int32(value, 0) as u64;
         Ok(())
     }
 
@@ -3211,13 +3209,13 @@ impl SessionVars {
 
     /// Go `sql_select_limit`'s `SetSession`.
     pub(crate) fn set_session_sql_select_limit(&mut self, value: &str) -> Result<(), VarError> {
-        self.select_limit = value.parse::<u64>().expect("sql_select_limit validation stores unsigned decimal rows");
+        self.select_limit = crate::varsutil::parse_uint(value).map_err(VarError::unknown)?;
         Ok(())
     }
 
     /// Go `tidb_opt_selectivity_factor`'s `SetSession`.
     pub(crate) fn set_session_tidb_opt_selectivity_factor(&mut self, value: &str) -> Result<(), VarError> {
-        self.selectivity_factor = value.parse::<f64>().expect("selectivity factor validation stores a decimal fraction");
+        self.selectivity_factor = crate::varsutil::tidb_opt_float64(value, tidb_vardef::defaults::DEF_OPT_SELECTIVITY_FACTOR);
         Ok(())
     }
 
@@ -3280,25 +3278,25 @@ impl SessionVars {
 
     /// Go `tidb_query_cop_store_limit`'s `SetSession`.
     pub(crate) fn set_session_tidb_query_cop_store_limit(&mut self, value: &str) -> Result<(), VarError> {
-        self.query_cop_store_limit = value.parse::<i64>().expect("query cop store limit validation stores an integer");
+        self.query_cop_store_limit = crate::varsutil::tidb_opt_int64(value, tidb_vardef::defaults::DEF_TIDB_QUERY_COP_STORE_LIMIT);
         Ok(())
     }
 
     /// Go `tidb_max_bytes_before_tiflash_external_join`'s `SetSession`.
     pub(crate) fn set_session_tidb_max_bytes_before_tiflash_external_join(&mut self, value: &str) -> Result<(), VarError> {
-        self.ti_flash_max_bytes_before_ext_join = value.parse::<i64>().expect("TiFlash external join threshold validation stores signed bytes");
+        self.ti_flash_max_bytes_before_ext_join = crate::varsutil::tidb_opt_int64(value, tidb_vardef::defaults::DEF_TIFLASH_MAX_BYTES_BEFORE_EXTERNAL_JOIN);
         Ok(())
     }
 
     /// Go `tidb_max_bytes_before_tiflash_external_group_by`'s `SetSession`.
     pub(crate) fn set_session_tidb_max_bytes_before_tiflash_external_group_by(&mut self, value: &str) -> Result<(), VarError> {
-        self.ti_flash_max_bytes_before_ext_agg = value.parse::<i64>().expect("TiFlash external group-by threshold validation stores signed bytes");
+        self.ti_flash_max_bytes_before_ext_agg = crate::varsutil::tidb_opt_int64(value, tidb_vardef::defaults::DEF_TIFLASH_MAX_BYTES_BEFORE_EXTERNAL_GROUP_BY);
         Ok(())
     }
 
     /// Go `tidb_max_bytes_before_tiflash_external_sort`'s `SetSession`.
     pub(crate) fn set_session_tidb_max_bytes_before_tiflash_external_sort(&mut self, value: &str) -> Result<(), VarError> {
-        self.ti_flash_max_bytes_before_ext_sort = value.parse::<i64>().expect("TiFlash external sort threshold validation stores signed bytes");
+        self.ti_flash_max_bytes_before_ext_sort = crate::varsutil::tidb_opt_int64(value, tidb_vardef::defaults::DEF_TIFLASH_MAX_BYTES_BEFORE_EXTERNAL_SORT);
         Ok(())
     }
 
@@ -3372,13 +3370,13 @@ impl SessionVars {
     }
 
     pub(crate) fn set_session_tiflash_mem_quota_query_per_node(&mut self, value: &str) -> Result<(), VarError> {
-        self.ti_flash_mem_quota_query_per_node = value.parse::<i64>().expect("TiFlash per-node quota validation stores signed bytes");
+        self.ti_flash_mem_quota_query_per_node = crate::varsutil::tidb_opt_int64(value, tidb_vardef::defaults::DEF_TIFLASH_MEM_QUOTA_QUERY_PER_NODE);
         Ok(())
     }
 
     /// Go `tiflash_query_spill_ratio`'s `SetSession`.
     pub(crate) fn set_session_tiflash_query_spill_ratio(&mut self, value: &str) -> Result<(), VarError> {
-        self.ti_flash_query_spill_ratio = value.parse::<f64>().expect("TiFlash spill ratio validation stores a decimal fraction");
+        self.ti_flash_query_spill_ratio = crate::varsutil::tidb_opt_float64(value, tidb_vardef::defaults::DEF_TIFLASH_QUERY_SPILL_RATIO);
         Ok(())
     }
 
@@ -3396,7 +3394,7 @@ impl SessionVars {
 
     /// Go `tidb_analyze_store_batch_size`'s `SetSession`.
     pub(crate) fn set_session_tidb_analyze_store_batch_size(&mut self, value: &str) -> Result<(), VarError> {
-        self.analyze_store_batch_size = value.parse::<i64>().expect("analyze store batch size validation stores an integer");
+        self.analyze_store_batch_size = crate::varsutil::tidb_opt_int64(value, tidb_vardef::defaults::DEF_TIDB_ANALYZE_STORE_BATCH_SIZE);
         Ok(())
     }
 }

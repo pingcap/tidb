@@ -1145,6 +1145,26 @@ impl TxnManager {
         result
     }
 
+    /// Takes the written cached tables' write leases and stages the local
+    /// temporary tables' rows into the session data.
+    #[allow(clippy::type_complexity)]
+    fn prepare_commit(
+        &self,
+        session: &mut Session,
+    ) -> Result<
+        (
+            Option<CachedTableRenewLease>,
+            Option<(tidb_variable::temporary_table_data::SessionData, tidb_kv::storage::StagingHandle)>,
+        ),
+        SqlQueryError,
+    > {
+        let renew = session.start_cached_table_renew_lease()?;
+        let temporary = session
+            .stage_temporary_data_commit(&self.buffer)
+            .map_err(|error| SqlQueryError::unknown(format!("{error:?}")))?;
+        Ok((renew, temporary))
+    }
+
     fn commit_once(
         &mut self,
         session: &mut Session,
@@ -1163,6 +1183,18 @@ impl TxnManager {
                     .into(),
             );
         }
+        // What can refuse the commit before it starts runs while the manager
+        // still owns the transaction, so a refusal rolls it back whole.
+        let (renew, temporary) = match self.explicit() {
+            None => (None, None),
+            Some(_) => match self.prepare_commit(session) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    let _ = self.rollback_explicit(session);
+                    return Err(error);
+                }
+            },
+        };
         session.current_tso().clear();
         // Read before the transaction's pin releases the connection's
         // related-table record, where the skipped tables live.
@@ -1196,13 +1228,9 @@ impl TxnManager {
         if let Some(start_ts) = start_ts {
             session.record_started_txn_info(start_ts);
         }
-        let renew = session.start_cached_table_renew_lease()?;
         if let Some(renew) = &renew {
             transaction.set_commit_ts_upper_bound_check(renew.commit_ts_check());
         }
-        let temporary = session
-            .stage_temporary_data_commit(&self.buffer)
-            .map_err(|error| SqlQueryError::unknown(format!("{error:?}")))?;
         // Go `LazyTxn.Commit`: the commit and its deferred cleanup may
         // release MemDB memory after the session tracker has been killed;
         // Rollback's dummy hook protects that terminal phase too.

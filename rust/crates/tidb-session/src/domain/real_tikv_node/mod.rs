@@ -315,7 +315,7 @@ pub enum RunConfiguredNodeError {
     /// Spill storage could not be leased or admitted before listener startup.
     Spill(tidb_spill_storage::SpillStorageOpenError),
     /// The process SIGINT/SIGTERM handler could not be installed.
-    Signal(ctrlc::Error),
+    Signal(std::io::Error),
     /// Production query-authority construction failed.
     Engine(SqlQueryError),
     /// Listener or connection runtime failed (the server's `SqlNodeError`).

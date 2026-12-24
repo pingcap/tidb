@@ -595,7 +595,7 @@ get_global! {
 
 set_global! {
     // Go: `strconv.ParseFloat`, stored when it parses.
-    set_tidb_prepared_plan_cache_memory_guard_ratio => |s| if let Ok(v) = s.parse::<f64>() {
+    set_tidb_prepared_plan_cache_memory_guard_ratio => |s| if let Ok(v) = crate::varsutil::parse_float(s) {
         tidb_vardef::PREPARED_PLAN_CACHE_MEMORY_GUARD_RATIO.store(v.to_bits(), SeqCst);
     };
     set_tidb_analyze_column_options => |s| {

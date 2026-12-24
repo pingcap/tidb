@@ -92,7 +92,7 @@ use tidb_session::domain::resultset_source;
 pub mod resultset_writer;
 pub(crate) use tidb_session::domain::secure_transport;
 pub mod server_metrics;
-mod shutdown_signal;
+pub mod shutdown_signal;
 pub mod signal_exit;
 pub(crate) use tidb_session::domain::session_api;
 mod cluster_boot;

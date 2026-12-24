@@ -40,14 +40,15 @@ use crate::domain::resultset_source::{ResultSetSource, StatementStatus};
 ///
 /// A DATE, DATETIME, TIMESTAMP or TIME parameter is parsed from its rendered
 /// text under `context`, whose flags say whether a value that is no date
-/// fails the statement or warns.
+/// fails the statement or warns. So does a DECIMAL's text that is no decimal.
+/// Other parameters do not call `context`.
 ///
 /// # Errors
 ///
-/// The refused time value.
-pub fn exec_binary_param(
+/// The refused time value or decimal.
+pub fn exec_binary_param<'c>(
     values: &[tidb_param::PreparedValue],
-    context: &dyn tidb_exprctx::Columns,
+    context: &dyn Fn() -> &'c dyn tidb_exprctx::Columns,
 ) -> Result<Vec<tidb_datatype::Datum>, tidb_terror::TerrorError> {
     values
         .iter()
@@ -69,27 +70,19 @@ pub fn exec_binary_param(
             }
             tidb_param::PreparedValue::Double(value) => tidb_datatype::Datum::Real(*value),
             tidb_param::PreparedValue::Decimal(digits) => {
-                match std::str::from_utf8(digits) {
-                    Ok(text) => {
-                        tidb_datatype::Datum::Decimal(tidb_datatype::Decimal::from_literal(text))
-                    }
-                    // Go's own FromString reports truncation and keeps
-                    // what it read; digits that are not even text cannot
-                    // be a number at all.
-                    Err(_) => tidb_datatype::Datum::Null,
-                }
+                parse_decimal_param(digits, context)?
             }
             tidb_param::PreparedValue::Null => tidb_datatype::Datum::Null,
             // "even the type of parameter is TypeTimestamp, the return type
             // should also be Datetime".
             tidb_param::PreparedValue::Date(text) => {
-                parse_time_param(context, text, FieldTypeCode::Date, 0)?
+                parse_time_param(context(), text, FieldTypeCode::Date, 0)?
             }
             tidb_param::PreparedValue::Datetime(text) => {
-                parse_time_param(context, text, FieldTypeCode::Datetime, i64::from(tidb_datatype::get_fsp(text)))?
+                parse_time_param(context(), text, FieldTypeCode::Datetime, i64::from(tidb_datatype::get_fsp(text)))?
             }
             tidb_param::PreparedValue::Duration { text, fsp } => {
-                parse_time_param(context, text, FieldTypeCode::Duration, i64::from(*fsp))?
+                parse_time_param(context(), text, FieldTypeCode::Duration, i64::from(*fsp))?
             }
         }))
         .collect()
@@ -118,6 +111,42 @@ fn parse_time_param(
     match conversion.handle_truncate(converted.error) {
         Some(error) => Err(error),
         None => Ok(converted.value),
+    }
+}
+
+/// `ExecBinaryParam`'s `MyDecimal.FromString` with its `HandleTruncate`. Text
+/// that is a decimal reads no context. The digits before trailing garbage are
+/// the value: Go passes over `ErrTruncated` itself, which still warns when the
+/// statement takes truncation as a warning.
+fn parse_decimal_param<'c>(
+    digits: &[u8],
+    context: &dyn Fn() -> &'c dyn tidb_exprctx::Columns,
+) -> Result<Datum, tidb_terror::TerrorError> {
+    use tidb_datatype::{types_errors, DecimalParseError};
+    let text = String::from_utf8_lossy(digits);
+    let (value, error) = tidb_datatype::Decimal::parse_mysql(&text);
+    let Some(error) = error else {
+        return Ok(Datum::Decimal(value));
+    };
+    let error = match error {
+        DecimalParseError::Truncated => types_errors::ERR_TRUNCATED.clone(),
+        DecimalParseError::Overflow => types_errors::ERR_OVERFLOW.clone(),
+        DecimalParseError::BadNumber => types_errors::ERR_BAD_NUMBER.clone(),
+        DecimalParseError::TruncatedWrongValue => {
+            types_errors::ERR_TRUNCATED_WRONG_VAL.fast_gen_by_args(&["DECIMAL".into(), text.as_ref().into()])
+        }
+    };
+    let context = context();
+    let warnings = tidb_expr::constant::ConversionWarnings(context);
+    let zone = context.time_zone();
+    let conversion = tidb_datatype::ConversionContext::new(
+        context.type_flags(),
+        tidb_datatype::ConversionLocation::from_time_zone(&zone),
+        &warnings,
+    );
+    match conversion.handle_truncate(Some(error)) {
+        Some(error) if !types_errors::ERR_TRUNCATED.equal(Some(&error)) => Err(error),
+        _ => Ok(Datum::Decimal(value)),
     }
 }
 
@@ -370,7 +399,7 @@ mod tests {
     #[test]
     fn a_binary_protocol_string_parameter_binds_the_same_datum_kind_as_a_text_literal() {
         let bound =
-            exec_binary_param(&[tidb_param::PreparedValue::String(b"BARBARBAR".to_vec())], &tidb_exprctx::NoColumns).unwrap();
+            exec_binary_param(&[tidb_param::PreparedValue::String(b"BARBARBAR".to_vec())], &|| &tidb_exprctx::NoColumns).unwrap();
         assert_eq!(bound.len(), 1);
         assert!(
             matches!(bound[0], Datum::String(_)),
@@ -384,7 +413,7 @@ mod tests {
         );
 
         // The BLOB family stays a bytes datum, as Go's `NewBytesDatum` arm is.
-        let blob = exec_binary_param(&[tidb_param::PreparedValue::Bytes(b"raw".to_vec())], &tidb_exprctx::NoColumns).unwrap();
+        let blob = exec_binary_param(&[tidb_param::PreparedValue::Bytes(b"raw".to_vec())], &|| &tidb_exprctx::NoColumns).unwrap();
         assert_eq!(blob[0], Datum::new_bytes_datum(b"raw".to_vec()));
     }
 }

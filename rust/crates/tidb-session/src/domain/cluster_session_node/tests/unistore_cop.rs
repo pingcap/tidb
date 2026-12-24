@@ -107,6 +107,7 @@ mod schema_in_transaction;
 mod schema_read_only;
 mod storage_class_interval;
 mod select_answers;
+mod server_answers;
 mod stored_rows;
 mod ttl_scan_planner_contracts;
 mod select_clauses;
@@ -4695,7 +4696,7 @@ fn test_load_data_local_pessimistic_retry_desync() {
     let outcome = (|| {
         assert!(session.node_conn().execute_stmt(sql, &stmt)?.is_none(), "{sql} answers no rows");
         assert!(session.local_infile_request().is_some(), "the load asks for the client's file");
-        session.node_conn().finish_local_infile(b"1,one\n")
+        session.node_conn().finish_local_infile(std::sync::Arc::new((b"1,one\n").to_vec()))
     })();
     let error = outcome.expect_err("the deadlock stands");
     assert_eq!(error.code, 1213, "{}", error.message);
@@ -4723,7 +4724,7 @@ fn test_issue62673() {
         let outcome = (|| {
             assert!(session.node_conn().execute_stmt(sql, &stmt)?.is_none(), "{sql} answers no rows");
             assert!(session.local_infile_request().is_some(), "the load asks for the client's file");
-            session.node_conn().finish_local_infile(&data)
+            session.node_conn().finish_local_infile(std::sync::Arc::new(data.clone()))
         })();
         let error = outcome.expect_err("the commit work fails");
         assert_eq!((error.code, error.message.as_str()), (1105, message));
@@ -4789,7 +4790,7 @@ fn run_load_data_cases(cases: &[(&str, &str, &[u8], &str, &str)], connection_id:
                 let outcome = (|| {
                     assert!(session.node_conn().execute_stmt(sql, &stmt)?.is_none(), "{sql} answers no rows");
                     if session.local_infile_request().is_some() {
-                        session.node_conn().finish_local_infile(data)?;
+                        session.node_conn().finish_local_infile(std::sync::Arc::new((data).to_vec()))?;
                     }
                     Ok(tidb_executor::ddl_exec::WriteOutcome {
                         affected_rows: session.affected_rows(),
@@ -7314,7 +7315,7 @@ fn test_load_data_missing_defaults() {
         let stmt = session.parse_at_statement_boundary(&sql).unwrap();
         assert!(session.node_conn().execute_stmt(&sql, &stmt).unwrap().is_none(), "{sql}");
         assert!(session.local_infile_request().is_some(), "{sql} asks for the client's file");
-        session.node_conn().finish_local_infile(data).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        session.node_conn().finish_local_infile(std::sync::Arc::new((data).to_vec())).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
     };
     for sql in [
         "CREATE DATABASE IF NOT EXISTS test",

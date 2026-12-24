@@ -390,7 +390,7 @@ pub(super) fn on_add_column(
         // Go `LocateOffsetToMove` then `MoveColumnInfo`.
         let offset = usize::try_from(column.read().offset).unwrap_or(0);
         let destination = locate_offset_to_move(offset, &position, &info)?;
-        move_column_info(&mut info, offset, destination);
+        info.move_column_info(offset as isize, destination as isize);
     }
     column.write().state = next;
     if next == SchemaState::PUBLIC {

@@ -32,6 +32,7 @@ use tidb_datatype::{
     BinaryLiteral, BinaryLiteralWidth, CoreTime, Datum, FieldType, FieldTypeCode, MySqlDuration,
     SessionTimeZone, StringDatum, Time, TimeType, TruncationPolicy, VectorFloat32,
 };
+use tidb_terror::MysqlError;
 
 use crate::decode_raw_int;
 use crate::decode_raw_uint;
@@ -198,7 +199,7 @@ pub struct DecodeRowOptions<'a> {
     /// Row handle, when this scan has one.
     pub handle: Option<&'a Handle>,
     /// Go `ChunkDecoder.defDatum`, invoked only for a missing column.
-    pub default_datum: Option<&'a (dyn Fn(usize) -> Result<Datum, String> + 'a)>,
+    pub default_datum: Option<&'a (dyn Fn(usize) -> Result<Datum, MysqlError> + 'a)>,
     /// Optional pseudo-column receiving the commit timestamp.
     pub commit_ts_column_id: Option<i64>,
     /// Optional pseudo-column reserved for a row checksum.
@@ -241,7 +242,7 @@ pub enum RowPackageError {
         cause: String,
     },
     /// Error returned by Go's default datum/bytes callback.
-    DefaultValue(String),
+    DefaultValue(MysqlError),
     /// A persisted scalar is malformed.
     InvalidValue(&'static str),
     /// A lower-level row framing error.
@@ -284,7 +285,7 @@ impl fmt::Display for RowPackageError {
                 formatter,
                 "encode datum({datum}) as {field_type} for checksum: {cause}"
             ),
-            Self::DefaultValue(error) => formatter.write_str(error),
+            Self::DefaultValue(error) => formatter.write_str(&error.message),
             Self::InvalidValue(kind) => write!(formatter, "invalid persisted {kind} value"),
             Self::Decode(error) => error.fmt(formatter),
             Self::Codec(error) => error.fmt(formatter),
@@ -709,7 +710,7 @@ pub fn decode_row_to_old_bytes(
     handle_column_ids: &[i64],
     handle: Option<&Handle>,
     cache_bytes: &[u8],
-    default_bytes: Option<&dyn Fn(usize) -> Result<Vec<u8>, String>>,
+    default_bytes: Option<&dyn Fn(usize) -> Result<Vec<u8>, MysqlError>>,
 ) -> Result<Vec<Vec<u8>>, RowPackageError> {
     let (decoder, _) = RowDecoder::parse(row_data)?;
     let mut values = vec![Vec::new(); output_offsets.len()];

@@ -946,7 +946,7 @@ pub(super) fn on_reorganize_partition(
                 .map(|index| index.read().clone_like_go())
                 .collect::<Vec<_>>();
             for index in &dropped_indexes {
-                super::add_index::remove_index_and_hidden_columns(&mut info, index);
+                super::add_index::remove_index_and_hidden_columns(&mut info, index.id);
                 if index.global {
                     old_global_indexes.push(tidb_model::TableIDIndexID {
                         table_id: info.id,

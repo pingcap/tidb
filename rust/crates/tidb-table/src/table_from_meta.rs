@@ -655,7 +655,7 @@ fn table_from_meta_impl(
             // is always a settled value.
             Some(crate::column_default::ColumnDefault::Value(
                 crate::origin_default::literal_default(column, table.name.original())
-                    .map_err(|error| format!("its column {name} has a default {error}"))?,
+                    .unwrap_or_else(|_| crate::origin_default::stored_default(&column.get_default_value())),
             ))
         };
         let origin_default_value = column.get_origin_default_value();
@@ -663,9 +663,8 @@ fn table_from_meta_impl(
             None
         } else {
             Some(
-                crate::origin_default::origin_default(column, table.name.original()).map_err(
-                    |error| format!("its column {name} has an original default {error}"),
-                )?,
+                crate::origin_default::origin_default(column, table.name.original())
+                    .unwrap_or_else(|_| crate::origin_default::stored_default(&origin_default_value)),
             )
         };
         let generated = if column.is_generated() {

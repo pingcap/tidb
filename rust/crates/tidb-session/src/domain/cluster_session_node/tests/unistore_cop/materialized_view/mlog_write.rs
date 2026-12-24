@@ -56,7 +56,8 @@ fn load_data_local(tk: &mut Session, data: &str, sql: &str) {
     let stmt = tk.parse(sql).unwrap();
     // The connection accepts the LOCAL load, then runs it over the bytes.
     tk.node_conn().accept_local_infile_parsed(sql, &stmt).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
-    if let Err(error) = tk.node_conn().execute_local_infile_parsed(sql, &stmt, data.as_bytes()) {
+    let file: std::sync::Arc<dyn tidb_executor::load_data::LoadDataReaderBuilder> = std::sync::Arc::new(data.as_bytes().to_vec());
+    if let Err(error) = tk.node_conn().execute_local_infile_parsed(sql, &stmt, "mlog.csv", &file) {
         panic!("{sql}: {error:?}");
     }
 }

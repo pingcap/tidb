@@ -300,6 +300,13 @@ pub trait PreparedAstCompile: super::CompilerSession {
         sql: &str,
         mut statement: Stmt,
     ) -> Result<PreparedAst, DriverError> {
+        // Go `GeneratePlanCacheStmtWithAST`: DDL statements can not accept
+        // parameters.
+        if matches!(statement, Stmt::Ddl(_)) && crate::parsed_parameter_count(&statement) > 0 {
+            return Err(DriverError::from(
+                tidb_plannererrors::ERR_PREPARE_DDL.gen_with_stack_by_args(&[]),
+            ));
+        }
         // Go `GeneratePlanCacheStmtWithAST` preprocesses the node first
         // (`handleTableName` pins every unqualified name to the current
         // database), then collects the `VisitInfos` from it -- so the retained

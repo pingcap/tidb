@@ -135,7 +135,7 @@ impl ReplaySession for UnistoreSession {
                                 "client file `{path}`: {error}"
                             )))
                         })?;
-                QuerySession::finish_local_infile(&mut self.session, &data)
+                QuerySession::finish_local_infile(&mut self.session, Arc::new(data))
                     .map_err(driver_error)?;
             }
             return Ok(StmtOutput::Affected(QuerySession::affected_rows(

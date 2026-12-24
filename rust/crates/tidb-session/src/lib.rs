@@ -705,9 +705,9 @@ pub struct Session {
     /// write under `EXPLAIN ANALYZE` -- which the result set's terminal OK
     /// packet carries. A write's own OK packet takes its count directly.
     statement_affected_rows: u64,
-    /// The client file a `LOAD DATA LOCAL` statement was answered with (Go's
-    /// `LoadDataReaderBuilder`), taken by the statement that runs next.
-    local_infile_data: Option<Vec<u8>>,
+    /// Go `ctx.Value(LoadDataReaderBuilderKey)`: what a `LOAD DATA LOCAL`
+    /// reads the client's file through.
+    load_data_reader_builder: Option<std::sync::Weak<dyn tidb_executor::load_data::LoadDataReaderBuilder>>,
     /// Go `ctx.Value(PlanReplayerDumpVarKey)`: a `PLAN REPLAYER DUMP` of a
     /// client file, waiting for the connection to read it.
     plan_replayer_dump_info: Option<tidb_executor::plan_replayer::PlanReplayerDumpInfo>,
@@ -1263,7 +1263,7 @@ impl Session {
             autocommit_pessimistic_statement: false,
             statement_message: String::new(),
             statement_affected_rows: 0,
-            local_infile_data: None,
+            load_data_reader_builder: None,
             plan_replayer_dump_info: None,
             plan_replayer_load_info: None,
             local_infile_accepted: false,
@@ -2595,7 +2595,7 @@ impl Session {
             .system_value_at(INDEX.get())
             .expect("wait_timeout is a registered session variable")
             .parse::<u64>()
-            .expect("wait_timeout validation stores unsigned decimal seconds");
+            .unwrap_or(tidb_vardef::defaults::DEF_WAIT_TIMEOUT as u64);
         Duration::from_secs(seconds)
     }
 
@@ -3420,23 +3420,23 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// A time value the statement refuses.
+    /// A time value or a decimal the statement refuses.
     pub(crate) fn exec_binary_param(
         &mut self,
         stmt: Option<&Stmt>,
         values: &[tidb_param::PreparedValue],
     ) -> Result<Vec<Datum>, DriverError> {
-        use tidb_param::PreparedValue::{Date, Datetime, Duration};
-        // Only a time value reads the context.
-        if !values.iter().any(|value| matches!(value, Date(_) | Datetime(_) | Duration { .. })) {
-            return Ok(crate::domain::pipeline_session::exec_binary_param(values, &tidb_exprctx::NoColumns)?);
+        // Most parameters read no context, so it is built for the first that does.
+        let ctx = std::cell::OnceCell::new();
+        let params = crate::domain::pipeline_session::exec_binary_param(values, &|| {
+            ctx.get_or_init(|| match stmt {
+                Some(stmt) => tidb_planner::optimize::PlanCacheContext::prepared_miss_statement_context(self, stmt),
+                None => self.statement_context(false),
+            })
+        });
+        if let Some(ctx) = ctx.into_inner() {
+            self.drain_eval_warnings(&ctx);
         }
-        let ctx = match stmt {
-            Some(stmt) => tidb_planner::optimize::PlanCacheContext::prepared_miss_statement_context(self, stmt),
-            None => self.statement_context(false),
-        };
-        let params = crate::domain::pipeline_session::exec_binary_param(values, &ctx);
-        self.drain_eval_warnings(&ctx);
         Ok(params?)
     }
 

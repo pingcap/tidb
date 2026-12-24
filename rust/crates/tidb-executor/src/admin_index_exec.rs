@@ -309,7 +309,7 @@ impl RecoverIndexExec {
             &self.columns,
             tbl_info.name.original(),
         )
-        .map_err(|error| ExecError::Internal(error.into()))?;
+        .map_err(ExecError::Mysql)?;
         let scan = tipb::Executor {
             tbl_scan: Some(tbl_scan),
             ..crate::dag_request::go_executor(tipb::ExecType::TypeTableScan)
@@ -672,7 +672,7 @@ impl CleanupIndexExec {
             &self.columns,
             tbl_info.name.original(),
         )
-        .map_err(|error| ExecError::Internal(error.into()))?;
+        .map_err(ExecError::Mysql)?;
         let scan = tipb::Executor {
             idx_scan: Some(idx_scan),
             ..crate::dag_request::go_executor(tipb::ExecType::TypeIndexScan)

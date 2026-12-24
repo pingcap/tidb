@@ -266,7 +266,7 @@ pub(crate) fn run_cluster_session_node_with_spill(
             RunConfiguredNodeError::Node(Box::new(error))
         })?;
         let shutdown = node.shutdown_handle();
-        ctrlc::set_handler(move || shutdown.shutdown()).map_err(|error| {
+        crate::shutdown_signal::install(move || shutdown.shutdown()).map_err(|error| {
             tidb_session::domain::real_tikv_node::emit_connections_startup_failure(&error);
             RunConfiguredNodeError::Signal(error)
         })?;
@@ -507,6 +507,7 @@ mod status_tests {
         let server = start_cluster_status(&config, tracker, schema, test_settings(), None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None)
             .unwrap()
             .expect("cluster startup must bind the advertised status service like Go");
+        crate::standby_node::SERVER_HEALTH.store(true, std::sync::atomic::Ordering::Release);
         for path in ["/status", "/metrics", "/settings", "/config", "/schema"] {
             let mut stream = std::net::TcpStream::connect(server.local_addr()).unwrap();
             stream

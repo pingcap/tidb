@@ -54,7 +54,17 @@ impl<'sql> Parser<'sql> {
             // inside is a FULL expression: `DEFAULT (1 + 2)` parses (and the
             // DDL folds it), while a column operand in parentheses parses and
             // is left to the default-expression resolver.
+            let start = self.pos;
             let expression = self.parse_prefix(prec::NONE)?;
+            // Go's `DefaultValueExpr` has no parameter marker of its own,
+            // parenthesized or not; one may be a function's argument.
+            if matches!(unwrap_parens(&expression), Expr::ParamMarker { .. }) {
+                self.pos = start;
+                while self.is_op("(") {
+                    self.advance();
+                }
+                return Err(self.err_here("invalid default value"));
+            }
             // `parseColumnOptions` rejects a bare identifier directly
             // following DEFAULT; the check runs before the parentheses are
             // unwrapped, so `DEFAULT (a)` is not reclassified here.
@@ -106,6 +116,13 @@ impl<'sql> Parser<'sql> {
             origin_position: 0,
         })
     }
+}
+
+fn unwrap_parens(mut expression: &Expr) -> &Expr {
+    while let Expr::Paren(inner) = expression {
+        expression = inner;
+    }
+    expression
 }
 
 /// Canonicalizes the AST payload Go leaves in a `ColumnOptionDefaultValue`.

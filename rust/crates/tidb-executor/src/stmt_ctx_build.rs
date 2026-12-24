@@ -290,7 +290,7 @@ fn tiflash_fine_grained_shuffle_session_live(
     let spill_ratio = vars
         .system_value_at(SPILL_RATIO.get())
         .ok()
-        .and_then(|value| value.trim().parse::<f64>().ok())
+        .and_then(|value| tidb_variable::varsutil::parse_float(&value).ok())
         .unwrap_or(tidb_vardef::defaults::DEF_TIFLASH_QUERY_SPILL_RATIO);
     let version = vars
         .system_value_at(HASH_JOIN_VER.get())
@@ -406,7 +406,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             self.session_vars()
                 .system_value(name)
                 .ok()
-                .and_then(|value| value.parse::<f64>().ok())
+                .and_then(|value| tidb_variable::varsutil::parse_float(&value).ok())
                 .unwrap_or(default)
         };
         let enabled = |name: &str, default: bool| {
@@ -455,7 +455,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .session_vars()
                     .system_value(tidb_vardef::tidb_vars::TIDB_DEFAULT_STR_MATCH_SELECTIVITY)
                     .ok()
-                    .and_then(|value| value.parse::<f64>().ok())
+                    .and_then(|value| tidb_variable::varsutil::parse_float(&value).ok())
                     .unwrap_or(
                         tidb_vardef::defaults::DEF_TIDB_DEFAULT_STR_MATCH_SELECTIVITY as f64,
                     ),
@@ -886,8 +886,16 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or(0)
         };
+        // Go `ResetContextOfStmt` for CREATE TABLE and ALTER TABLE: a value
+        // that does not fit fails the statement under a strict SQL mode.
+        let truncate = if self.session_vars().sql_mode().has_strict_mode() {
+            tidb_exprctx::ErrorLevel::Error
+        } else {
+            tidb_exprctx::ErrorLevel::Warn
+        };
         let context = self
             .statement_context(false)
+            .with_truncate_level(truncate)
             .with_ddl_enable_row_level_checksum(self.session_vars().enable_row_level_checksum)
             .with_clustered_index_def_mode(self.clustered_index_mode())
             .with_shard_row_id_defaults(

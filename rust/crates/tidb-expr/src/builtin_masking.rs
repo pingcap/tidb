@@ -24,7 +24,7 @@ use crate::scalar_function::{Kernel, ScalarFunction};
 use crate::wrap_cast::type_of;
 use crate::{Columns, EvalError};
 use tidb_datatype::{
-    CoreTime, Datum, EvalType, FieldType, FieldTypeCode, FieldTypeFlags, MySqlDuration, Time, TimeType,
+    CoreTime, Datum, EvalType, FieldType, FieldTypeCode, FieldTypeFlags, MySqlDuration, MysqlEnum, MysqlSet, Time, TimeType,
 };
 
 /// Go `errIncorrectArgs.GenWithStackByArgs(name)`.
@@ -54,11 +54,19 @@ fn string_arg(value: &Datum) -> Result<Option<Vec<u8>>, EvalError> {
     Ok(crate::arg_eval_type::eval_string_bytes(value)?.map(<[u8]>::to_vec))
 }
 
+/// The masked text in the form the result type stores. An ENUM or SET keeps
+/// its type, and the text is no longer one of its members, so Go's
+/// `executeToString` appends it with the value 0.
 fn string_datum(function: &ScalarFunction, bytes: Vec<u8>) -> Datum {
-    if is_binary_str(&ret_type(function)) {
-        Datum::new_bytes_datum(bytes)
-    } else {
-        Datum::new_string_datum(String::from_utf8(bytes).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
+    let tp = ret_type(function);
+    if is_binary_str(&tp) {
+        return Datum::new_bytes_datum(bytes);
+    }
+    let text = String::from_utf8(bytes).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+    match tp.code() {
+        FieldTypeCode::Enum => Datum::Enum(MysqlEnum::new(text, 0), tp.collation()),
+        FieldTypeCode::Set => Datum::Set(MysqlSet::new(text, 0), tp.collation()),
+        _ => Datum::new_string_datum(text),
     }
 }
 

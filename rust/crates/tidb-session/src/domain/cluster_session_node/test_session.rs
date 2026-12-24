@@ -266,7 +266,7 @@ impl<'s> ClusterServerSession<'s> {
             .map(|parked| parked.path.clone());
         if let Some(path) = parked {
             let data = self.session.read_client_local_file(&path)?;
-            self.finish_local_infile(&data).map_err(driver_error_of)?;
+            self.finish_local_infile(std::sync::Arc::new(data.clone())).map_err(driver_error_of)?;
         }
         // The outputs the session's own DDL arms give: CREATE TABLE reports
         // whether it created the table (an IF NOT EXISTS that found it leaves

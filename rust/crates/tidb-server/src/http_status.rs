@@ -1120,7 +1120,12 @@ fn route_response_with_context(
         return response;
     }
     let route = path.split_once('?').map_or(path, |(route, _)| route);
-    let (code, content_type, body) = if route == "/status" {
+    let (code, content_type, body) = if route == "/status"
+        && !crate::standby_node::SERVER_HEALTH.load(std::sync::atomic::Ordering::Acquire)
+    {
+        // Go `handleStatus`: a server that is shutting down is not healthy.
+        (500, "application/json", String::new())
+    } else if route == "/status" {
         let percentage = tidb_stats_handle_initstats::INIT_STATS_PERCENTAGE.load();
         let percentage = if percentage.is_nan() {
             percentage
@@ -1646,6 +1651,11 @@ mod tests {
             "{metrics}"
         );
 
+        // Go `handleStatus`: 500 while the server is not healthy.
+        crate::standby_node::SERVER_HEALTH.store(false, std::sync::atomic::Ordering::Release);
+        let status = fetch("/status");
+        assert!(status.starts_with("HTTP/1.1 500 Internal Server Error"), "{status}");
+        crate::standby_node::SERVER_HEALTH.store(true, std::sync::atomic::Ordering::Release);
         let status = fetch("/status");
         assert!(status.starts_with("HTTP/1.1 200 OK"), "{status}");
         assert!(
