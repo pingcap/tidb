@@ -57,24 +57,15 @@ import (
 	"github.com/pingcap/tidb/pkg/util/arena"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
-<<<<<<< HEAD
-=======
 	"github.com/pingcap/tidb/pkg/util/logutil"
-	"github.com/pingcap/tidb/pkg/util/metricsutil"
->>>>>>> fba6dd2aa69 (server: add connection type, TLS version and cipher suite to connection event logs (#75326))
 	"github.com/pingcap/tidb/pkg/util/plancodec"
 	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	promtestutils "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/testutils"
-<<<<<<< HEAD
-=======
-	"github.com/tikv/client-go/v2/tikvrpc"
-	tikvutil "github.com/tikv/client-go/v2/util"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
->>>>>>> fba6dd2aa69 (server: add connection type, TLS version and cipher suite to connection event logs (#75326))
 )
 
 type Issue33699CheckType struct {
@@ -830,9 +821,9 @@ func TestConnectionEventLogFields(t *testing.T) {
 	se, err := session.CreateSession4Test(store)
 	require.NoError(t, err)
 	// Enable the log after bootstrap, which loads the global variable's default value.
-	originalEnableConnectionEventLog := vardef.EnableConnectionEventLog.Swap(true)
+	originalEnableConnectionEventLog := variable.EnableConnectionEventLog.Swap(true)
 	t.Cleanup(func() {
-		vardef.EnableConnectionEventLog.Store(originalEnableConnectionEventLog)
+		variable.EnableConnectionEventLog.Store(originalEnableConnectionEventLog)
 	})
 	se.GetSessionVars().User = &auth.UserIdentity{Username: "root", Hostname: "localhost"}
 	tc := &TiDBContext{
@@ -845,38 +836,51 @@ func TestConnectionEventLogFields(t *testing.T) {
 		require.NoError(t, peerConn.Close())
 	})
 
+	tempDir := t.TempDir()
+	certPath := filepath.Join(tempDir, "cert.pem")
+	keyPath := filepath.Join(tempDir, "key.pem")
+	require.NoError(t, util.CreateCertificates(certPath, keyPath, 2048, x509.RSA, x509.UnknownSignatureAlgorithm))
+	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	require.NoError(t, err)
+	// crypto/tls doesn't allow choosing the TLS 1.3 cipher suite.
+	tls13CipherSuites := []string{"TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"}
+
 	for _, tt := range []struct {
 		name         string
 		isUnixSocket bool
-		tlsState     *tls.ConnectionState
-		connType     string
-		tlsVersion   string
-		cipherSuite  string
+		// tlsVersion is the TLS version of the handshake, 0 means no TLS.
+		tlsVersion uint16
+		// cipherSuite is the cipher suite of a TLS 1.2 handshake.
+		cipherSuite      uint16
+		connType         string
+		wantTLSVersion   string
+		wantCipherSuites []string
 	}{
-		{name: "tcp", connType: variable.ConnTypeSocket},
-		{name: "unix socket", isUnixSocket: true, connType: variable.ConnTypeUnixSocket},
+		{name: "tcp", connType: variable.ConnTypeSocket, wantCipherSuites: []string{""}},
+		{name: "unix socket", isUnixSocket: true, connType: variable.ConnTypeUnixSocket, wantCipherSuites: []string{""}},
 		{
-			// In Starter mode the gateway forwards its TLS state over a Unix socket.
-			name:         "unix socket with forwarded tls",
-			isUnixSocket: true,
-			tlsState:     &tls.ConnectionState{Version: tls.VersionTLS13, CipherSuite: tls.TLS_AES_256_GCM_SHA384},
-			connType:     variable.ConnTypeUnixSocket,
-			tlsVersion:   "TLSv1.3",
-			cipherSuite:  "TLS_AES_256_GCM_SHA384",
+			// A client can use TLS over a Unix socket.
+			name:             "unix socket with tls",
+			isUnixSocket:     true,
+			tlsVersion:       tls.VersionTLS13,
+			connType:         variable.ConnTypeUnixSocket,
+			wantTLSVersion:   "TLSv1.3",
+			wantCipherSuites: tls13CipherSuites,
 		},
 		{
-			name:        "tls 1.3",
-			tlsState:    &tls.ConnectionState{Version: tls.VersionTLS13, CipherSuite: tls.TLS_AES_128_GCM_SHA256},
-			connType:    variable.ConnTypeTLS,
-			tlsVersion:  "TLSv1.3",
-			cipherSuite: "TLS_AES_128_GCM_SHA256",
+			name:             "tls 1.3",
+			tlsVersion:       tls.VersionTLS13,
+			connType:         variable.ConnTypeTLS,
+			wantTLSVersion:   "TLSv1.3",
+			wantCipherSuites: tls13CipherSuites,
 		},
 		{
-			name:        "tls 1.2",
-			tlsState:    &tls.ConnectionState{Version: tls.VersionTLS12, CipherSuite: tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384},
-			connType:    variable.ConnTypeTLS,
-			tlsVersion:  "TLSv1.2",
-			cipherSuite: "ECDHE-RSA-AES256-GCM-SHA384",
+			name:             "tls 1.2",
+			tlsVersion:       tls.VersionTLS12,
+			cipherSuite:      tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+			connType:         variable.ConnTypeTLS,
+			wantTLSVersion:   "TLSv1.2",
+			wantCipherSuites: []string{"ECDHE-RSA-AES256-GCM-SHA384"},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -884,11 +888,13 @@ func TestConnectionEventLogFields(t *testing.T) {
 				connectionID: 1,
 				bufReadConn:  serverutil.NewBufferedReadConn(conn),
 				isUnixSocket: tt.isUnixSocket,
-				tlsConnState: tt.tlsState,
+			}
+			if tt.tlsVersion != 0 {
+				cc.tlsConn = newTLSConnForTest(t, cert, tt.tlsVersion, tt.cipherSuite)
 			}
 			cc.SetCtx(tc)
 			core, recorded := observer.New(zap.InfoLevel)
-			cc.logConnectionEvent(logutil.WithLogger(context.Background(), zap.New(core)), "login_success")
+			cc.logConnectionEvent(context.WithValue(context.Background(), logutil.CtxLogKey, zap.New(core)), "login_success")
 
 			entries := recorded.FilterMessage("connection event").All()
 			require.Len(t, entries, 1)
@@ -896,10 +902,42 @@ func TestConnectionEventLogFields(t *testing.T) {
 			require.Equal(t, "login_success", fields["event"])
 			require.Equal(t, "root@localhost", fields["user"])
 			require.Equal(t, tt.connType, fields["connectionType"])
-			require.Equal(t, tt.tlsVersion, fields["tlsVersion"])
-			require.Equal(t, tt.cipherSuite, fields["cipherSuite"])
+			require.Equal(t, tt.wantTLSVersion, fields["tlsVersion"])
+			require.Contains(t, tt.wantCipherSuites, fields["cipherSuite"])
 		})
 	}
+}
+
+// newTLSConnForTest returns the server side of a TLS connection that has
+// finished the handshake with the given version, and with the given cipher
+// suite if it isn't 0.
+func newTLSConnForTest(t *testing.T, cert tls.Certificate, version, cipherSuite uint16) *tls.Conn {
+	serverSide, clientSide := net.Pipe()
+	t.Cleanup(func() {
+		require.NoError(t, serverSide.Close())
+		require.NoError(t, clientSide.Close())
+	})
+	serverConfig := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   version,
+		MaxVersion:   version,
+	}
+	if cipherSuite != 0 {
+		serverConfig.CipherSuites = []uint16{cipherSuite}
+	}
+	server := tls.Server(serverSide, serverConfig)
+	client := tls.Client(clientSide, &tls.Config{
+		InsecureSkipVerify: true,
+		MinVersion:         version,
+		MaxVersion:         version,
+	})
+	clientErr := make(chan error, 1)
+	go func() {
+		clientErr <- client.Handshake()
+	}()
+	require.NoError(t, server.Handshake())
+	require.NoError(t, <-clientErr)
+	return server
 }
 
 func TestGetSessionVarsWaitTimeout(t *testing.T) {

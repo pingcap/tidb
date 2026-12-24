@@ -793,12 +793,11 @@ func (cc *clientConn) logConnectionEvent(ctx context.Context, event string) {
 	}
 	connType, _ := cc.connTypeAndTLSState()
 	var tlsVersion, cipherSuite string
-	// Read the TLS state even for a Unix socket connection: in Starter mode the
-	// gateway forwards its TLS state over the socket, and Ssl_version and
-	// Ssl_cipher report it as well.
+	// Read the TLS state even for a Unix socket connection: a client can use TLS
+	// over the socket, and Ssl_version and Ssl_cipher report it as well.
 	if tlsState := cc.getTLSState(); tlsState != nil {
-		tlsVersion = tlsutil.VersionName(tlsState.Version)
-		cipherSuite = tlsutil.CipherSuiteName(tlsState.CipherSuite)
+		tlsVersion = tlsVersionName(tlsState.Version)
+		cipherSuite = util.TLSCipher2String(tlsState.CipherSuite)
 	}
 	logutil.Logger(ctx).Info("connection event",
 		zap.String("event", event),
@@ -821,19 +820,32 @@ func (cc *clientConn) connTypeAndTLSState() (string, *tls.ConnectionState) {
 	return variable.ConnTypeSocket, nil
 }
 
+// getTLSState returns the TLS state of the connection, or nil if it doesn't use TLS.
+func (cc *clientConn) getTLSState() *tls.ConnectionState {
+	if cc.tlsConn == nil {
+		return nil
+	}
+	tlsState := cc.tlsConn.ConnectionState()
+	return &tlsState
+}
+
+// tlsVersionName is like `tls.VersionName()` from crypto/tls, but uses the
+// MySQL/OpenSSL names for the versions that TiDB supports.
+func tlsVersionName(version uint16) string {
+	switch version {
+	case tls.VersionTLS12:
+		return "TLSv1.2"
+	case tls.VersionTLS13:
+		return "TLSv1.3"
+	}
+	return tls.VersionName(version)
+}
+
 func (cc *clientConn) connectInfo() *variable.ConnectionInfo {
 	connType, tlsState := cc.connTypeAndTLSState()
 	sslVersion := ""
-<<<<<<< HEAD
-	if cc.isUnixSocket {
-		connType = variable.ConnTypeUnixSocket
-	} else if cc.tlsConn != nil {
-		connType = variable.ConnTypeTLS
-		sslVersionNum := cc.tlsConn.ConnectionState().Version
-=======
 	if tlsState != nil {
 		sslVersionNum := tlsState.Version
->>>>>>> fba6dd2aa69 (server: add connection type, TLS version and cipher suite to connection event logs (#75326))
 		switch sslVersionNum {
 		case tls.VersionTLS12:
 			sslVersion = "TLSv1.2"
