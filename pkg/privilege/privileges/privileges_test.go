@@ -2597,6 +2597,15 @@ func TestSelectColumnPrivilegeInSubqueryAndCTE(t *testing.T) {
 	userTk.MustExec("SELECT count(*) FROM test.t1;")
 	userTk.MustExec("SELECT (SELECT count(*) FROM test.t1);")
 
+	// Building t_gc must not require SELECT on b just because c depends on it.
+	tk.MustExec("CREATE TABLE test.t_gc (a INT, b INT, c INT AS (b + 1) VIRTUAL)")
+	tk.MustExec("INSERT INTO test.t_gc (a, b) VALUES (1, 2)")
+	tk.MustExec("GRANT SELECT(a) ON test.t_gc TO 'testuser'@'localhost'")
+	userTk.MustQuery("SELECT COUNT(*) FROM t1 GROUP BY (SELECT a FROM t_gc LIMIT 1)").Check(testkit.Rows("1"))
+	userTk.MustGetErrCode("SELECT COUNT(*) FROM t1 GROUP BY (SELECT b FROM t_gc LIMIT 1)", errno.ErrColumnaccessDenied)
+	userTk.MustGetErrCode("SELECT COUNT(*) FROM t1 GROUP BY (SELECT c FROM t_gc LIMIT 1)", errno.ErrColumnaccessDenied)
+	userTk.MustGetErrCode("SELECT COUNT(*) FROM t1 GROUP BY (SELECT a FROM t_gc LIMIT 1), t1.b", errno.ErrColumnaccessDenied)
+
 	// The ON condition of a LATERAL join is checked like that of other joins.
 	userTk.MustGetErrCode("SELECT t1.a FROM t1 JOIN LATERAL (SELECT t1.a) AS d ON t1.b = 2", errno.ErrColumnaccessDenied)
 	userTk.MustQuery("SELECT t1.a FROM t1 JOIN LATERAL (SELECT t1.a AS c) AS d ON d.c = 1").Check(testkit.Rows("1"))
