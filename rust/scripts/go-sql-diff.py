@@ -78,13 +78,21 @@ def normal_go(answer):
 def run_go(statements):
     """Go's answers. The session prints one RS:/OK/ERR line per statement."""
     done = subprocess.run(
-        [str(GORUN)], input="\n".join(s for s, _ in statements) + "\n", capture_output=True, text=True,
-        timeout=600, cwd=tempfile.gettempdir(), env=dict(os.environ, GORUN_ERRTEXT="1"),
+        [str(GORUN)], input="\n".join(s for s, _ in statements) + "\n", capture_output=True, text=True, errors="replace",
+        timeout=90, cwd=tempfile.gettempdir(), env=dict(os.environ, GORUN_ERRTEXT="1"),
     )
     answers = [normal_go(l) for l in done.stdout.splitlines() if l.startswith(("RS:", "OK", "ERR"))]
     if len(answers) != len(statements):
         raise RuntimeError(f"gorun answered {len(answers)} of {len(statements)} statements:\n{done.stderr[-2000:]}")
     return answers
+
+
+def try_go(path, statements):
+    """run_go, or None for a file the Go session cannot run to its end."""
+    try:
+        return run_go(statements)
+    except (RuntimeError, subprocess.TimeoutExpired) as e:
+        print(f"{path.name}: skipped, Go did not finish it: {str(e)[:300]}", flush=True)
 
 
 class Rust:
@@ -212,7 +220,8 @@ def main():
             print(f"go-sql-diff: recorded {sum(map(len, sql.values()))} answers of {len(files)} files in {time.time() - started:.0f}s")
             return
         if command == "diff":
-            go = pool.map(lambda f: run_go(sql[f]), files)
+            go = list(pool.map(lambda f: try_go(f, sql[f]), files))
+            files, go = [f for f, g in zip(files, go) if g], [g for g in go if g]
         else:
             go = [f.with_suffix(".go").read_text(encoding="utf-8").split("\n")[1:-1] for f in files]
             for f, answers in zip(files, go):

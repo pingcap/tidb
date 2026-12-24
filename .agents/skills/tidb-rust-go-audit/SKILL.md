@@ -33,6 +33,7 @@ Try to refute a finding before you report it: the check may live in a caller, an
 ```bash
 python3 -I rust/scripts/go-sql-diff.py diff probe.sql     # Go and Rust, now
 python3 -I rust/scripts/go-sql-diff.py check              # Rust against Go's stored answers
+python3 -I rust/scripts/go-commit-sql.py $G OUT           # test SQL of Go commits nobody recorded as ported; diff OUT/*.sql
 ```
 
 - Probe families in bulk: functions x types x edge values, over literals and over table columns.
