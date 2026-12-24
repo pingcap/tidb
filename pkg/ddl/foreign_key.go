@@ -17,6 +17,7 @@ package ddl
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/pingcap/errors"
@@ -81,7 +82,17 @@ func (w *worker) onCreateForeignKey(jobCtx *jobContext, job *model.Job) (ver int
 		}
 		job.SchemaState = model.StateWriteReorganization
 	case model.StateWriteReorganization:
-		tblInfo.ForeignKeys[len(tblInfo.ForeignKeys)-1].State = model.StatePublic
+		if job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible {
+			job.MarkNonRevertible()
+			return ver, nil
+		}
+		// Other foreign keys may have been staged since this one was added.
+		fk := model.FindFKInfoByName(tblInfo.ForeignKeys, fkInfo.Name.L)
+		if fk == nil {
+			job.State = model.JobStateCancelled
+			return ver, infoschema.ErrForeignKeyNotExists.GenWithStackByArgs(fkInfo.Name)
+		}
+		fk.State = model.StatePublic
 		ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, true)
 		if err != nil {
 			return ver, errors.Trace(err)
@@ -111,16 +122,14 @@ func onDropForeignKey(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 }
 
 func dropForeignKey(jobCtx *jobContext, job *model.Job, tblInfo *model.TableInfo, fkName ast.CIStr) (ver int64, err error) {
-	var fkInfo *model.FKInfo
-	for _, fk := range tblInfo.ForeignKeys {
-		if fk.Name.L == fkName.L {
-			fkInfo = fk
-			break
-		}
-	}
+	fkInfo := model.FindFKInfoByName(tblInfo.ForeignKeys, fkName.L)
 	if fkInfo == nil {
 		job.State = model.JobStateCancelled
 		return ver, infoschema.ErrForeignKeyNotExists.GenWithStackByArgs(fkName)
+	}
+	if job.MultiSchemaInfo != nil && !job.IsRollingback() && job.MultiSchemaInfo.Revertible {
+		job.MarkNonRevertible()
+		return ver, nil
 	}
 	nfks := tblInfo.ForeignKeys[:0]
 	for _, fk := range tblInfo.ForeignKeys {
@@ -181,6 +190,63 @@ func checkTableForeignKeysValid(sctx sessionctx.Context, is infoschema.InfoSchem
 		}
 	}
 	return nil
+}
+
+func checkRecoverTableForeignKeys(is infoschema.InfoSchema, schema string, recoverInfo *model.RecoverTableInfo, snapshotMeta meta.Reader) error {
+	tbInfo := recoverInfo.TableInfo
+	for _, fk := range tbInfo.ForeignKeys {
+		if fk.Version < model.FKVersion1 {
+			continue
+		}
+		// A legacy submitter may already have renamed the table in the job.
+		// Only the original metadata can distinguish a rewritten self-reference
+		// from an external reference to the new name.
+		if recoverInfo.OldSchemaName == "" || recoverInfo.OldTableName == "" || recoverInfo.SnapshotTS == 0 {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+				"recover/flashback table without original table metadata")
+		}
+		if recoverInfo.OldTableName == tbInfo.Name.L {
+			break
+		}
+		originalTable, err := snapshotMeta.GetTable(recoverInfo.SchemaID, tbInfo.ID)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if originalTable == nil {
+			return infoschema.ErrTableNotExists.GenWithStackByArgs(recoverInfo.OldSchemaName, recoverInfo.OldTableName)
+		}
+		if originalTable.Name.L != recoverInfo.OldTableName {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+				"recover/flashback table with mismatched original table metadata")
+		}
+		for _, originalFK := range originalTable.ForeignKeys {
+			if originalFK.Version >= model.FKVersion1 &&
+				(originalFK.RefSchema.L != recoverInfo.OldSchemaName || originalFK.RefTable.L != originalTable.Name.L) {
+				return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+					"recover/flashback table with foreign keys")
+			}
+		}
+		break
+	}
+	// A standalone recovery cannot prove that an external FK endpoint still
+	// identifies the same table or that rows on both sides still match.
+	for _, fk := range tbInfo.ForeignKeys {
+		if fk.Version >= model.FKVersion1 &&
+			(fk.RefSchema.L != schema || fk.RefTable.L != tbInfo.Name.L) {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+				"recover/flashback table with foreign keys")
+		}
+	}
+	if len(is.GetTableReferredForeignKeys(schema, tbInfo.Name.L)) > 0 {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+			"recover/flashback table referenced by foreign keys")
+	}
+	return nil
+}
+
+func isPermanentRecoverTableForeignKeyError(err error) bool {
+	return dbterror.ErrGeneralUnsupportedDDL.Equal(err) ||
+		infoschema.ErrTableNotExists.Equal(err) || meta.ErrDBNotExists.Equal(err)
 }
 
 func checkTableForeignKeyValid(is infoschema.InfoSchema, schema string, tbInfo *model.TableInfo, fk *model.FKInfo, fkCheck bool) error {
@@ -405,7 +471,10 @@ func checkDropTableHasForeignKeyReferredInOwner(infoCache *infoschema.InfoCache,
 	if !vardef.EnableForeignKey.Load() {
 		return nil
 	}
-	objectIdents, fkCheck := args.Identifiers, args.FKCheck
+	// DROP TABLE jobs commit independently. Only a self-reference is safe to
+	// ignore; another table named in the statement may survive a later job.
+	objectIdents := []ast.Ident{{Schema: ast.NewCIStr(job.SchemaName), Name: ast.NewCIStr(job.TableName)}}
+	fkCheck := args.FKCheck
 	referredFK, err := checkTableHasForeignKeyReferredInOwner(infoCache, job.SchemaName, job.TableName, objectIdents, fkCheck)
 	if err != nil {
 		return err
@@ -440,7 +509,7 @@ func checkTableHasForeignKeyReferredInOwner(infoCache *infoschema.InfoCache, sch
 	return referredFK, nil
 }
 
-func checkIndexNeededInForeignKey(is infoschema.InfoSchema, dbName string, tbInfo *model.TableInfo, idxInfo *model.IndexInfo) error {
+func checkIndexNeededInForeignKey(is infoschema.InfoSchema, dbName string, tbInfo *model.TableInfo, idxInfo *model.IndexInfo, planner *multiSchemaPlanner) error {
 	referredFKs := is.GetTableReferredForeignKeys(dbName, tbInfo.Name.L)
 	if len(tbInfo.ForeignKeys) == 0 && len(referredFKs) == 0 {
 		return nil
@@ -479,7 +548,12 @@ func checkIndexNeededInForeignKey(is infoschema.InfoSchema, dbName string, tbInf
 		}
 	}
 	for _, referredFK := range referredFKs {
-		err := checkFn(referredFK.Cols)
+		cols := referredFK.Cols
+		if planner != nil {
+			cols = slices.Clone(cols)
+			planner.projectForeignKeyColumns(cols)
+		}
+		err := checkFn(cols)
 		if err != nil {
 			return err
 		}
@@ -492,7 +566,7 @@ func checkIndexNeededInForeignKeyInOwner(infoCache *infoschema.InfoCache, job *m
 		return nil
 	}
 	is := infoCache.GetLatest()
-	err := checkIndexNeededInForeignKey(is, dbName, tbInfo, idxInfo)
+	err := checkIndexNeededInForeignKey(is, dbName, tbInfo, idxInfo, nil)
 	if err != nil {
 		job.State = model.JobStateCancelled
 		return err
@@ -686,38 +760,31 @@ func checkForeignKeyConstrain(
 	}()
 
 	var buf strings.Builder
-	buf.WriteString("select 1 from %n.%n where ")
-	paramsList := make([]any, 0, 4+len(fkInfo.Cols)*2)
+	buf.WriteString("select 1 from %n.%n as c where ")
+	paramsList := make([]any, 0, 4+len(fkInfo.Cols)*3)
 	paramsList = append(paramsList, schema, table)
 	for i, col := range fkInfo.Cols {
 		if i == 0 {
-			buf.WriteString("%n is not null")
+			buf.WriteString("c.%n is not null")
 			paramsList = append(paramsList, col.L)
 		} else {
-			buf.WriteString(" and %n is not null")
+			buf.WriteString(" and c.%n is not null")
 			paramsList = append(paramsList, col.L)
 		}
 	}
-	buf.WriteString(" and (")
-	for i, col := range fkInfo.Cols {
-		if i == 0 {
-			buf.WriteString("%n")
-		} else {
-			buf.WriteString(",%n")
-		}
-		paramsList = append(paramsList, col.L)
-	}
-	buf.WriteString(") not in (select ")
-	for i, col := range fkInfo.RefCols {
-		if i == 0 {
-			buf.WriteString("%n")
-		} else {
-			buf.WriteString(",%n")
-		}
-		paramsList = append(paramsList, col.L)
-	}
-	buf.WriteString(" from %n.%n ) limit 1")
+	// Use a correlated NOT EXISTS anti-join instead of NOT IN. If the referenced
+	// key contains NULL, NOT IN can evaluate to UNKNOWN for an orphan child row,
+	// so the child row would not be reported as a constraint violation.
+	buf.WriteString(" and not exists (select 1 from %n.%n as r where ")
 	paramsList = append(paramsList, fkInfo.RefSchema.L, fkInfo.RefTable.L)
+	for i, refCol := range fkInfo.RefCols {
+		if i > 0 {
+			buf.WriteString(" and ")
+		}
+		buf.WriteString("r.%n = c.%n")
+		paramsList = append(paramsList, refCol.L, fkInfo.Cols[i].L)
+	}
+	buf.WriteString(") limit 1")
 	rows, _, err := sctx.GetRestrictedSQLExecutor().ExecRestrictedSQL(
 		ctx,
 		[]sqlexec.OptionFuncAlias{sqlexec.ExecOptionUseCurSession},

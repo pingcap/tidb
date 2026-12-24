@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -30,9 +31,12 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/oracle"
 )
 
 func TestAlterMaterializedViewRefreshDisableScheduleIgnoresAlertDeleteFailure(t *testing.T) {
@@ -110,14 +114,16 @@ func TestAlterMaterializedViewRefreshUpdatesNextUnixSecondsWithAlterPrivilegeOnl
 }
 
 func TestMaterializedViewBaseModifyColumnMultiSchemaInvolvingSchemaInfo(t *testing.T) {
-	store := testkit.CreateMockStore(t)
+	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := newMViewTestKit(t, store)
 	tk.MustExec("use test")
 
-	tk.MustExec("create table t_multi_schema (a int not null, b int not null)")
+	tk.MustExec("create table t_multi_schema (a int not null, b int not null, c int not null)")
 	tk.MustExec("create materialized view log on t_multi_schema (a, b)")
 	tk.MustExec("create materialized view mv_multi_schema (a, b, cnt) as select a, b, count(1) from t_multi_schema group by a, b")
-	tk.MustExec("alter table t_multi_schema modify column a bigint not null, modify column b bigint not null")
+	// Only the first sub-job updates mv_a. The last one updates just the base table.
+	tk.MustExec("create materialized view mv_a (a, cnt) as select a, count(1) from t_multi_schema group by a")
+	tk.MustExec("alter table t_multi_schema modify column a bigint not null, modify column b bigint not null, modify column c bigint not null")
 
 	var historyJob *model.Job
 	require.NoError(t, kv.RunInNewTxn(context.Background(), store, false, func(ctx context.Context, txn kv.Transaction) error {
@@ -135,6 +141,16 @@ func TestMaterializedViewBaseModifyColumnMultiSchemaInvolvingSchemaInfo(t *testi
 		return nil
 	}))
 	require.NotNil(t, historyJob)
+	require.Equal(t, historyJob.TableID, historyJob.BinlogInfo.TableInfo.ID)
+	names := make([]string, 0, len(historyJob.BinlogInfo.MultipleTableInfos))
+	for _, info := range historyJob.BinlogInfo.MultipleTableInfos {
+		names = append(names, info.Name.L)
+		current, ok := dom.InfoSchema().TableInfoByID(info.ID)
+		require.True(t, ok)
+		require.Equal(t, current.Columns, info.Columns, info.Name.L)
+	}
+	require.ElementsMatch(t, []string{"t_multi_schema", "$mlog$t_multi_schema", "mv_multi_schema", "mv_a"}, names)
+	tk.MustQuery(fmt.Sprintf("select distinct table_name from information_schema.ddl_jobs where job_id = %d", historyJob.ID)).Check(testkit.Rows("t_multi_schema"))
 	involving := make(map[string]struct{}, len(historyJob.GetInvolvingSchemaInfo()))
 	for _, info := range historyJob.GetInvolvingSchemaInfo() {
 		involving[info.Database+"\x00"+info.Table] = struct{}{}
@@ -143,6 +159,7 @@ func TestMaterializedViewBaseModifyColumnMultiSchemaInvolvingSchemaInfo(t *testi
 		"test\x00t_multi_schema":       {},
 		"test\x00$mlog$t_multi_schema": {},
 		"test\x00mv_multi_schema":      {},
+		"test\x00mv_a":                 {},
 	}, involving)
 
 	showCreate := tk.MustQuery("show create table t_multi_schema").Rows()[0][1].(string)
@@ -171,17 +188,62 @@ func TestMaterializedViewDDLProtectsMinMaxSupportingBaseTableIndexes(t *testing.
 	err := tk.ExecToErr("drop index idx_ab on t_drop_idx")
 	require.ErrorContains(t, err, "required by materialized view mv_drop_idx")
 	require.ErrorContains(t, err, "MIN/MAX fast refresh")
+	err = tk.ExecToErr("alter table t_drop_idx drop index idx_ab")
+	require.ErrorContains(t, err, "required by materialized view mv_drop_idx")
+	require.ErrorContains(t, err, "MIN/MAX fast refresh")
 
 	createMinMaxMV("t_invisible_idx", "mv_invisible_idx", ", index idx_ab(a, b)")
 	err = tk.ExecToErr("alter table t_invisible_idx alter index idx_ab invisible")
 	require.ErrorContains(t, err, "required by materialized view mv_invisible_idx")
+	require.ErrorContains(t, err, "MIN/MAX fast refresh")
+
+	tk.MustExec("create table t_create_invisible_idx (a int not null, b int not null, c int not null, index idx_ab(a, b))")
+	tk.MustExec("create materialized view log on t_create_invisible_idx (a, b, c)")
+	tk.MustExec("alter table t_create_invisible_idx alter index idx_ab invisible")
+	err = tk.ExecToErr("create materialized view mv_create_invisible_idx (a, b, minc, cnt) refresh fast next now() as select a, b, min(c), count(1) from t_create_invisible_idx group by a, b")
+	require.ErrorContains(t, err, "requires base table index whose leading columns cover all GROUP BY columns")
+
+	tk.MustExec("create table t_drop_pk (a int not null primary key nonclustered, c int not null)")
+	tk.MustExec("create materialized view log on t_drop_pk (a, c)")
+	tk.MustExec("create materialized view mv_drop_pk (a, minc, cnt) refresh fast next now() as select a, min(c), count(1) from t_drop_pk group by a")
+	err = tk.ExecToErr("alter table t_drop_pk drop primary key")
+	require.ErrorContains(t, err, "required by materialized view mv_drop_pk")
+	require.ErrorContains(t, err, "MIN/MAX fast refresh")
+
+	createMinMaxMV("t_alt_idx", "mv_alt_idx", ", index idx_ab(a, b), index idx_ba(b, a)")
+	tk.MustExec("drop index idx_ab on t_alt_idx")
+	tk.MustExec("insert into t_alt_idx values (1, 2, 10), (1, 2, 5)")
+	tk.MustExec("refresh materialized view mv_alt_idx fast")
+	tk.MustQuery("select a, b, minc, cnt from mv_alt_idx").Check(testkit.Rows("1 2 5 2"))
+
+	createMinMaxMVWithWhere := func(baseTable, mvName string) {
+		tk.MustExec(fmt.Sprintf("create table %s (a int not null, b int not null, c int not null, index idx_ab(a, b), index idx_ba(b, a))", baseTable))
+		tk.MustExec(fmt.Sprintf("create materialized view log on %s (a, b, c)", baseTable))
+		tk.MustExec(fmt.Sprintf("create materialized view %s (a, b, minc, cnt) refresh fast next now() as select a, b, min(c), count(1) from %s where c > 0 group by a, b", mvName, baseTable))
+	}
+
+	createMinMaxMVWithWhere("t_where_drop_idx", "mv_where_drop_idx")
+	tk.MustExec("drop index idx_ab on t_where_drop_idx")
+	err = tk.ExecToErr("drop index idx_ba on t_where_drop_idx")
+	require.ErrorContains(t, err, "required by materialized view mv_where_drop_idx")
+	require.ErrorContains(t, err, "MIN/MAX fast refresh")
+
+	createMinMaxMVWithWhere("t_where_invisible_idx", "mv_where_invisible_idx")
+	tk.MustExec("alter table t_where_invisible_idx alter index idx_ab invisible")
+	err = tk.ExecToErr("alter table t_where_invisible_idx alter index idx_ba invisible")
+	require.ErrorContains(t, err, "required by materialized view mv_where_invisible_idx")
+	require.ErrorContains(t, err, "MIN/MAX fast refresh")
 
 	createMinMaxMV("t_multi_schema_replace_idx", "mv_multi_schema_replace_idx", ", index idx_ab(a, b)")
 	tk.MustExec("alter table t_multi_schema_replace_idx drop index idx_ab, add index idx_ba(b, a)")
+	tk.MustExec("insert into t_multi_schema_replace_idx values (1, 2, 10), (1, 2, 5)")
+	tk.MustExec("refresh materialized view mv_multi_schema_replace_idx fast")
+	tk.MustQuery("select a, b, minc, cnt from mv_multi_schema_replace_idx").Check(testkit.Rows("1 2 5 2"))
 
 	createMinMaxMV("t_multi_schema_bad_idx", "mv_multi_schema_bad_idx", ", index idx_ab(a, b)")
 	err = tk.ExecToErr("alter table t_multi_schema_bad_idx drop index idx_ab, add index idx_c(c)")
 	require.ErrorContains(t, err, "required by materialized view mv_multi_schema_bad_idx")
+	require.ErrorContains(t, err, "MIN/MAX fast refresh")
 }
 
 func TestMaterializedViewDDLProtectsMinMaxSupportingBaseTableIndexesAgainstConcurrentDrop(t *testing.T) {
@@ -254,6 +316,10 @@ func TestMaterializedViewDDLProtectsMinMaxSupportingBaseTableIndexesAgainstConcu
 	require.NoError(t, err1)
 	require.ErrorContains(t, err2, "required by materialized view mv_concurrent_drop_idx")
 	require.ErrorContains(t, err2, "MIN/MAX fast refresh")
+
+	tk.MustExec("insert into t_concurrent_drop_idx values (1, 2, 10), (1, 2, 5)")
+	tk.MustExec("refresh materialized view mv_concurrent_drop_idx fast")
+	tk.MustQuery("select a, b, minc, cnt from mv_concurrent_drop_idx").Check(testkit.Rows("1 2 5 2"))
 }
 
 func TestAlterMaterializedViewRefreshDisableScheduleUpdatesAlert(t *testing.T) {
@@ -325,11 +391,11 @@ func TestAlterMaterializedViewRefreshScheduleUTC(t *testing.T) {
 	require.Empty(t, info.RefreshNext)
 
 	tk.MustExec("set sql_mode = 'PIPES_AS_CONCAT'")
-	tk.MustExec("alter materialized view mv refresh next cast('2030-01-02 10:00:00' as datetime)")
+	tk.MustExec("alter materialized view mv refresh next cast(date_add('2030-01-01', interval (1 || 2) day) as datetime)")
 	_, info = getMView()
 	require.Equal(t, initialSQLMode, info.DefinitionSQLMode)
 	require.Equal(t, tk.Session().GetSessionVars().SQLMode, info.RefreshScheduleSQLMode)
-	tk.MustQuery("select NEXT_REFRESH_UNIX_SECONDS = 1893578400 from mysql.tidb_mview_refresh_info where MVIEW_ID = " + strconv.FormatInt(mvTable.ID, 10)).Check(testkit.Rows("1"))
+	tk.MustQuery("select NEXT_REFRESH_UNIX_SECONDS = TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', '2030-01-13 00:00:00') from mysql.tidb_mview_refresh_info where MVIEW_ID = " + strconv.FormatInt(mvTable.ID, 10)).Check(testkit.Rows("1"))
 
 	tk.MustExec("set time_zone = 'America/Los_Angeles'")
 	tk.MustExec("alter materialized view mv refresh next cast('2021-03-14 02:30:00' as datetime)")
@@ -345,17 +411,665 @@ func TestAlterTableWithMaterializedViewDependencies(t *testing.T) {
 	tk.MustExec("create materialized view log on t (a, b)")
 	tk.MustExec("create materialized view mv (a, cnt) as select a, count(1) from t group by a")
 	tk.MustExec("create materialized view mv_where (a, cnt) as select a, count(1) from t where b > 0 group by a")
+	tk.MustExec("create materialized view mv_out_alias (k, cnt) as select a as k, count(1) from t group by a")
+	tk.MustExec("create materialized view mv_sum (a, s, cnt) as select a, sum(b), count(1) from t group by a")
 
 	tk.MustExec("alter table t modify column a bigint not null")
-	showCreate := tk.MustQuery("show create table `$mlog$t`").Rows()[0][1].(string)
+	jobs := tk.MustQuery("admin show ddl jobs where JOB_TYPE='modify column'").Rows()
+	require.NotEmpty(t, jobs)
+	require.Equal(t, "t", jobs[0][2])
+	jobID, err := strconv.ParseInt(fmt.Sprint(jobs[0][0]), 10, 64)
+	require.NoError(t, err)
+	historyJob, err := ddl.GetHistoryJobByID(tk.Session(), jobID)
+	require.NoError(t, err)
+	involving := make(map[string]struct{})
+	for _, info := range historyJob.GetInvolvingSchemaInfo() {
+		involving[info.Database+"\x00"+info.Table] = struct{}{}
+	}
+	require.Equal(t, map[string]struct{}{
+		"test\x00t":            {},
+		"test\x00$mlog$t":      {},
+		"test\x00mv":           {},
+		"test\x00mv_where":     {},
+		"test\x00mv_out_alias": {},
+		"test\x00mv_sum":       {},
+	}, involving)
+
+	showCreate := tk.MustQuery("show create table t").Rows()[0][1].(string)
+	require.Contains(t, showCreate, "`a` bigint")
+	showCreate = tk.MustQuery("show create table `$mlog$t`").Rows()[0][1].(string)
 	require.Contains(t, showCreate, "`a` bigint")
 	showCreate = tk.MustQuery("show create table mv").Rows()[0][1].(string)
 	require.Contains(t, showCreate, "`a` bigint")
+	showCreate = tk.MustQuery("show create table mv_where").Rows()[0][1].(string)
+	require.Contains(t, showCreate, "`a` bigint")
+	showCreate = tk.MustQuery("show create table mv_out_alias").Rows()[0][1].(string)
+	require.Contains(t, showCreate, "`k` bigint")
+	showCreate = tk.MustQuery("show create table mv_sum").Rows()[0][1].(string)
+	require.Contains(t, showCreate, "`a` bigint")
+	tk.MustQuery("select a, cnt from mv order by a").Check(testkit.Rows("1 1", "2 1"))
+	tk.MustQuery("select a, cnt from mv_where order by a").Check(testkit.Rows("1 1"))
+	tk.MustQuery("select k, cnt from mv_out_alias order by k").Check(testkit.Rows("1 1", "2 1"))
+	tk.MustQuery("select a, s, cnt from mv_sum order by a").Check(testkit.Rows("1 10 1", "2 -1 1"))
 
-	err := tk.ExecToErr("alter table t modify column b bigint not null")
-	require.ErrorContains(t, err, "does not support modifying columns used in WHERE clause")
+	err = tk.ExecToErr("alter table t modify column b bigint not null")
+	require.ErrorContains(t, err, "materialized view result columns")
 	err = tk.ExecToErr("alter table t change column a a2 bigint")
 	require.ErrorContains(t, err, "does not support renaming")
 	err = tk.ExecToErr("alter table t modify column b smallint")
 	require.ErrorContains(t, err, "only supports no-reorg compatible type changes")
+	tk.MustExec("drop materialized view mv_sum")
+	tk.MustExec("alter table t modify column b bigint not null")
+
+	tk.MustExec("create table t_change_ok (a int not null, b int not null)")
+	tk.MustExec("insert into t_change_ok values (1, 10), (2, 20)")
+	tk.MustExec("create materialized view log on t_change_ok (a, b)")
+	tk.MustExec("create materialized view mv_change_ok (a, cnt) as select a, count(1) from t_change_ok group by a")
+	tk.MustExec("alter table t_change_ok change column a a bigint not null")
+	for _, tableName := range []string{"t_change_ok", "$mlog$t_change_ok", "mv_change_ok"} {
+		showCreate := tk.MustQuery(fmt.Sprintf("show create table `%s`", tableName)).Rows()[0][1].(string)
+		require.Contains(t, showCreate, "`a` bigint", tableName)
+	}
+	tk.MustQuery("select a, cnt from mv_change_ok order by a").Check(testkit.Rows("1 1", "2 1"))
+
+	tk.MustExec("create table t_blob (k int not null, v varbinary(12), logged varbinary(12), untracked varbinary(12))")
+	tk.MustExec("create materialized view log on t_blob (k, v, logged)")
+	tk.MustExec("create materialized view mv_blob (k, n, cnt) as select k, count(v), count(1) from t_blob group by k")
+	err = tk.ExecToErr("alter table t_blob modify column v blob")
+	require.ErrorContains(t, err, "does not support BLOB column v")
+	err = tk.ExecToErr("alter table t_blob change column logged logged blob")
+	require.ErrorContains(t, err, "does not support BLOB column logged")
+	tk.MustExec("alter table t_blob modify column untracked blob")
+	jobID, err = strconv.ParseInt(fmt.Sprint(tk.MustQuery("admin show ddl jobs 1").Rows()[0][0]), 10, 64)
+	require.NoError(t, err)
+	historyJob, err = ddl.GetHistoryJobByID(tk.Session(), jobID)
+	require.NoError(t, err)
+	require.Nil(t, historyJob.BinlogInfo.MultipleTableInfos)
+}
+
+func TestMaterializedViewDDLProtectsGroupKeyIndex(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		notNull   string
+		composite bool
+		clustered string
+		indexName string
+		isPrimary bool
+	}{
+		{name: "nullable", clustered: "off", indexName: "g1"},
+		{name: "nullable_composite", composite: true, clustered: "on", indexName: "g1"},
+		{name: "primary_nonclustered", notNull: "not null", clustered: "off", indexName: "PRIMARY", isPrimary: true},
+		{name: "primary_int_handle", notNull: "not null", clustered: "on", indexName: "PRIMARY", isPrimary: true},
+		{name: "primary_common_handle", notNull: "not null", composite: true, clustered: "on", indexName: "PRIMARY", isPrimary: true},
+	} {
+		t.Run("frontend/"+tc.name, func(t *testing.T) {
+			store, dom := testkit.CreateMockStoreAndDomain(t)
+			tk := newMViewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("set tidb_enable_clustered_index=" + tc.clustered)
+			tk.MustExec(fmt.Sprintf("create table t (a int %s, b int not null)", tc.notNull))
+			tk.MustExec("insert into t values (1, 10), (1, 20), (2, 30)")
+			if tc.notNull == "" {
+				tk.MustExec("insert into t values (null, 40)")
+			}
+			tk.MustExec("create materialized view log on t (a, b)")
+			groupBy, columns, orderBy := "a", "g1, cnt", "g1"
+			if tc.composite {
+				groupBy, columns, orderBy = "a, b", "g1, g2, cnt", "g1, g2"
+			}
+			tk.MustExec(fmt.Sprintf("create materialized view mv (%s) as select %s, count(*) from t group by %s", columns, groupBy, groupBy))
+			tk.MustExec("create index idx_user on mv (g1)")
+			mv, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv"))
+			require.NoError(t, err)
+			index := mv.Meta().FindIndexByName(strings.ToLower(tc.indexName))
+			if mv.Meta().PKIsHandle {
+				require.True(t, tc.isPrimary)
+			} else {
+				require.NotNil(t, index)
+				require.True(t, index.Unique)
+				require.Equal(t, tc.isPrimary, index.Primary)
+				require.False(t, index.Invisible)
+			}
+			original := mv.Meta().Clone()
+			rows := tk.MustQuery("select * from mv order by " + orderBy).Rows()
+			caseChangedName := strings.ToUpper(tc.indexName)
+			if caseChangedName == tc.indexName {
+				caseChangedName = strings.ToLower(tc.indexName)
+			}
+			for _, sql := range []string{
+				"drop index `%s` on mv",
+				"drop index if exists `%s` on mv",
+				"alter table mv drop index `%s`",
+				"alter table mv drop index if exists `%s`",
+				"alter table mv rename index `%s` to renamed_group_key",
+				"alter table mv rename key `%s` to renamed_group_key",
+				"alter table mv rename index `%s` to `" + caseChangedName + "`",
+				"alter table mv add index idx_added (cnt), drop index `%s`",
+				"alter table mv rename index idx_user to idx_renamed, drop index `%s`",
+				"alter table mv rename index `%s` to renamed_group_key, add index idx_added (cnt)",
+				"alter table mv alter index `%s` invisible",
+				"alter table mv add index idx_added (cnt), alter index `%s` invisible",
+				"alter table mv rename index idx_user to idx_renamed, alter index `%s` invisible",
+				"alter table mv alter index `%s` invisible, add index idx_added (cnt)",
+			} {
+				err := tk.ExecToErr(fmt.Sprintf(sql, tc.indexName))
+				require.ErrorContains(t, err, "on automatically created index "+tc.indexName+" of materialized view mv", sql)
+				current, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv"))
+				require.NoError(t, err)
+				require.Equal(t, original, current.Meta().Clone(), sql)
+			}
+			if tc.isPrimary {
+				for _, sql := range []string{
+					"alter table mv drop primary key",
+					"alter table mv add index idx_added (cnt), drop primary key",
+				} {
+					require.ErrorContains(t, tk.ExecToErr(sql), "on automatically created index PRIMARY of materialized view mv", sql)
+				}
+			}
+			if !mv.Meta().PKIsHandle {
+				tk.MustExec(fmt.Sprintf("alter table mv alter index `%s` visible", tc.indexName))
+			}
+			tk.MustExec("alter table mv alter index idx_user invisible")
+			mv, err = dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv"))
+			require.NoError(t, err)
+			require.True(t, mv.Meta().FindIndexByName("idx_user").Invisible)
+			tk.MustExec("alter table mv alter index idx_user visible")
+			mv, err = dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv"))
+			require.NoError(t, err)
+			require.False(t, mv.Meta().FindIndexByName("idx_user").Invisible)
+			tk.MustExec("alter table mv rename index idx_user to idx_renamed")
+			tk.MustExec("alter table mv drop index idx_renamed")
+			tk.MustExec("create index idx_user on mv (cnt)")
+			tk.MustExec("drop index idx_user on mv")
+			tk.MustExec("drop index if exists missing_index on mv")
+			tk.MustExec("create unique index idx_base on t (b)")
+			tk.MustExec("alter table t rename index idx_base to idx_base_renamed")
+			tk.MustExec("drop index idx_base_renamed on t")
+			require.Equal(t, rows, tk.MustQuery("select * from mv order by "+orderBy).Rows())
+			tk.MustExec("insert into t values (1, 10)")
+			tk.MustExec("refresh materialized view mv fast")
+			tk.MustQuery("select * from mv order by " + orderBy).Check(tk.MustQuery(fmt.Sprintf("select %s, count(*) from t group by %s order by %s", groupBy, groupBy, groupBy)).Rows())
+		})
+	}
+
+	for _, primary := range []bool{false, true} {
+		for _, operation := range []string{"drop", "rename", "invisible"} {
+			t.Run(fmt.Sprintf("owner/primary=%t/operation=%s", primary, operation), func(t *testing.T) {
+				store, dom := testkit.CreateMockStoreAndDomain(t)
+				tk := newMViewTestKit(t, store)
+				tk.MustExec("use test")
+				tk.MustExec("set tidb_enable_clustered_index=off")
+				notNull, indexName := "", "g1"
+				action := model.ActionDropIndex
+				if primary {
+					notNull, indexName, action = "not null", "PRIMARY", model.ActionDropPrimaryKey
+				}
+				tk.MustExec("create table t (a int " + notNull + ")")
+				tk.MustExec("create materialized view log on t (a)")
+				tk.MustExec("create materialized view mv (g1, cnt) as select a, count(*) from t group by a")
+				mv, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv"))
+				require.NoError(t, err)
+				original := mv.Meta().Clone()
+				schema, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("test"))
+				require.True(t, ok)
+				indexArgs := []*model.IndexArg{{IndexName: ast.NewCIStr(indexName), IfExist: true}}
+				if operation == "rename" {
+					action = model.ActionRenameIndex
+					indexArgs = append(indexArgs, &model.IndexArg{IndexName: ast.NewCIStr("renamed_group_key")})
+				}
+				var args model.JobArgs = &model.ModifyIndexArgs{IndexArgs: indexArgs, OpType: model.OpDropIndex}
+				if operation == "invisible" {
+					action = model.ActionAlterIndexVisibility
+					args = &model.AlterIndexVisibilityArgs{IndexName: ast.NewCIStr(indexName), Invisible: true}
+				}
+				job := &model.Job{
+					Version:     model.GetJobVerInUse(),
+					SchemaID:    schema.ID,
+					SchemaName:  schema.Name.L,
+					TableID:     mv.Meta().ID,
+					TableName:   mv.Meta().Name.L,
+					Type:        action,
+					SchemaState: model.StatePublic,
+					BinlogInfo:  &model.HistoryInfo{},
+				}
+				// Submit directly so the owner must enforce the constraint without the frontend checks.
+				err = dom.DDLExecutor().(ddl.ExecutorForTest).DoDDLJobWrapper(tk.Session(), ddl.NewJobWrapperWithArgs(job, args, false))
+				require.ErrorContains(t, err, "on automatically created index "+indexName+" of materialized view mv")
+				historyJob, err := ddl.GetHistoryJobByID(tk.Session(), job.ID)
+				require.NoError(t, err)
+				require.NotNil(t, historyJob)
+				require.Equal(t, model.JobStateCancelled, historyJob.State)
+				current, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv"))
+				require.NoError(t, err)
+				require.Equal(t, original, current.Meta().Clone())
+			})
+		}
+	}
+}
+
+func TestMaterializedViewBaseCompatibleTypeChange(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_schema (id int primary key, k int not null, v int not null, f int not null, index idx_k(k))")
+	tk.MustExec("create materialized view log on t_schema (k, v, f)")
+	tk.MustExec("insert into t_schema values (1, 1, 10, 1), (2, 1, 20, 0), (3, 2, 30, 1)")
+	tk.MustExec("create materialized view mv_schema_count (k, cnt_v, cnt) as select k, count(v), count(1) from t_schema where f > 0 group by k")
+	tk.MustExec("create materialized view mv_schema_minmax (k, min_v, max_v, cnt) as select k, min(v), max(v), count(1) from t_schema group by k")
+	tk.MustExec("create index idx_min_v on mv_schema_minmax(min_v)")
+
+	tk.MustExec("set sql_mode = 'STRICT_ALL_TABLES,NO_UNSIGNED_SUBTRACTION'")
+	tk.MustExec("set time_zone = '+08:00'")
+	tk.MustExec("set div_precision_increment = 9")
+	vars := tk.Session().GetSessionVars()
+	oldSQLMode, oldTimeZone := vars.SQLMode, vars.TimeZone
+	tk.MustExec("alter table t_schema modify column v bigint not null, modify column f bigint not null")
+	require.Equal(t, oldSQLMode, vars.SQLMode)
+	require.Equal(t, oldTimeZone, vars.TimeZone)
+	require.Equal(t, 9, vars.DivPrecisionIncrement)
+	showCreate := tk.MustQuery("show create table `$mlog$t_schema`").Rows()[0][1].(string)
+	require.Contains(t, showCreate, "`v` bigint")
+	require.Contains(t, showCreate, "`f` bigint")
+	showCreate = tk.MustQuery("show create table mv_schema_minmax").Rows()[0][1].(string)
+	require.Contains(t, showCreate, "`min_v` bigint")
+	require.Contains(t, showCreate, "`max_v` bigint")
+	mv, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv_schema_minmax"))
+	require.NoError(t, err)
+	require.True(t, mysql.HasPriKeyFlag(mv.Meta().Columns[0].GetFlag()))
+	minFlags := mv.Meta().Columns[1].GetFlag()
+	require.True(t, mysql.HasMultipleKeyFlag(minFlags))
+	require.False(t, mysql.HasNoDefaultValueFlag(minFlags))
+	tk.MustQuery("select * from mv_schema_count order by k").Check(testkit.Rows("1 1 1", "2 1 1"))
+	tk.MustQuery("select * from mv_schema_minmax order by k").Check(testkit.Rows("1 10 20 2", "2 30 30 1"))
+
+	tk.MustExec("update t_schema set v = 2147483648 where id = 1")
+	tk.MustExec("update t_schema set f = 2147483648 where id = 2")
+	tk.MustExec("delete from t_schema where id = 3")
+	tk.MustExec("insert into t_schema values (4, 1, 40, 1)")
+	for _, mode := range []string{"fast", "complete in place"} {
+		tk.MustExec("refresh materialized view mv_schema_count " + mode)
+		tk.MustExec("refresh materialized view mv_schema_minmax " + mode)
+		tk.MustQuery("select * from mv_schema_count").Check(testkit.Rows("1 3 3"))
+		tk.MustQuery("select * from mv_schema_minmax").Check(testkit.Rows("1 20 2147483648 3"))
+	}
+
+	tk.MustExec("create materialized view mv_schema_sum (k, s, cnt_v, cnt) as select k, sum(v), count(v), count(1) from t_schema group by k")
+	tk.MustExec("alter table t_schema modify column v bigint")
+	tk.MustExec("insert into t_schema values (5, 2, null, 1)")
+	tk.MustExec("refresh materialized view mv_schema_count fast")
+	tk.MustExec("refresh materialized view mv_schema_minmax fast")
+	tk.MustExec("refresh materialized view mv_schema_sum fast")
+	tk.MustQuery("select * from mv_schema_count order by k").Check(testkit.Rows("1 3 3", "2 0 1"))
+	tk.MustQuery("select * from mv_schema_minmax order by k").Check(testkit.Rows("1 20 2147483648 3", "2 <nil> <nil> 1"))
+	tk.MustQuery("select * from mv_schema_sum order by k").Check(testkit.Rows("1 2147483708 3 3", "2 <nil> 0 1"))
+
+	tk.MustExec("create table t_schema_text (k int not null, v varchar(10) not null, index idx_k(k))")
+	tk.MustExec("create materialized view log on t_schema_text (k, v)")
+	tk.MustExec("insert into t_schema_text values (1, 'a'), (1, 'b')")
+	tk.MustExec("create materialized view mv_schema_text (k, min_v, cnt) as select k, min(v), count(1) from t_schema_text where v > 'a' group by k")
+	tk.MustExec("alter table t_schema_text modify column v varchar(40) not null")
+	tk.MustQuery("select * from mv_schema_text").Check(testkit.Rows("1 b 1"))
+	tk.MustExec("insert into t_schema_text values (1, 'bbbbbbbbbbbbbbbbbbbb')")
+	tk.MustExec("delete from t_schema_text where v = 'b'")
+	tk.MustExec("refresh materialized view mv_schema_text fast")
+	tk.MustQuery("select * from mv_schema_text").Check(testkit.Rows("1 bbbbbbbbbbbbbbbbbbbb 1"))
+}
+
+func TestMaterializedViewModifyColumnTextAggregate(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_text (k int not null, f int not null, txt text, index(k)) charset=utf8mb4")
+	tk.MustExec("create materialized view log on t_text (k, f, txt)")
+	tk.MustExec("create materialized view mv_text (k, lo, hi, cnt) as select k, min(txt), max(txt), count(1) from t_text where f > 0 group by k")
+	const aggregateTypes = "select column_name, column_type from information_schema.columns where table_schema='test' and table_name='mv_text' and column_name in ('lo', 'hi') order by ordinal_position"
+	before := tk.MustQuery(aggregateTypes).Rows()
+	require.Len(t, before, 2)
+	tk.MustExec("alter table t_text modify column f bigint not null")
+	tk.MustQuery(aggregateTypes).Check(before)
+	tk.MustExec("alter table t_text modify column k bigint not null")
+	tk.MustQuery(aggregateTypes).Check(before)
+	tk.MustQuery("select data_type from information_schema.columns where table_schema='test' and table_name='mv_text' and column_name='k'").Check(testkit.Rows("bigint"))
+}
+
+func TestMaterializedViewModifyColumnFilterOnly(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_filter (k int not null default 1, f int not null)")
+	tk.MustExec("create materialized view log on t_filter (k, f)")
+	tk.MustExec("create materialized view mv_filter (k, cnt) as select k, count(1) from t_filter where f > 0 group by k")
+	tk.MustExec("create materialized view log on mv_filter (k, cnt)")
+	tk.MustExec("create materialized view mv_child (k, cnt) as select k, count(1) from mv_filter where cnt > 0 group by k")
+
+	ctx := context.Background()
+	tableInfo := func(name string) *model.TableInfo {
+		t.Helper()
+		tbl, err := dom.InfoSchema().TableByName(ctx, ast.NewCIStr("test"), ast.NewCIStr(name))
+		require.NoError(t, err)
+		return tbl.Meta()
+	}
+	tk.MustExec("alter table t_filter modify column f bigint not null")
+	cols := tableInfo("mv_filter").Columns
+	require.True(t, mysql.HasNoDefaultValueFlag(cols[0].GetFlag()))
+	require.True(t, mysql.HasNoDefaultValueFlag(cols[1].GetFlag()))
+	// Only the base table and its log should be published for a filter-only change.
+	mlogID := tableInfo("$mlog$t_filter").ID
+	jobID, err := strconv.ParseInt(fmt.Sprint(tk.MustQuery("admin show ddl jobs 1").Rows()[0][0]), 10, 64)
+	require.NoError(t, err)
+	job, err := ddl.GetHistoryJobByID(tk.Session(), jobID)
+	require.NoError(t, err)
+	require.Equal(t, job.TableID, job.BinlogInfo.TableInfo.ID)
+	require.Len(t, job.BinlogInfo.MultipleTableInfos, 2)
+	require.Equal(t, mlogID, job.BinlogInfo.MultipleTableInfos[0].ID)
+	require.Equal(t, job.BinlogInfo.TableInfo, job.BinlogInfo.MultipleTableInfos[1])
+	require.NoError(t, kv.RunInNewTxn(ctx, store, false, func(_ context.Context, txn kv.Transaction) error {
+		diff, err := meta.NewMutator(txn).GetSchemaDiff(job.BinlogInfo.SchemaVersion)
+		require.NoError(t, err)
+		require.NotNil(t, diff)
+		require.Equal(t, model.ActionModifyColumn, diff.Type)
+		require.Len(t, diff.AffectedOpts, 1)
+		require.Equal(t, mlogID, diff.AffectedOpts[0].TableID)
+		return nil
+	}))
+}
+
+func TestMaterializedViewSchemaInferenceIsolation(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := newMViewTestKit(t, store)
+	other := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_schema_private (k int not null, v int not null, index idx_k(k))")
+	tk.MustExec("insert into t_schema_private values (1, 10)")
+	tk.MustExec("begin pessimistic")
+	defer tk.MustExec("rollback")
+	tk.MustQuery("select * from t_schema_private").Check(testkit.Rows("1 10"))
+	ctx := context.Background()
+	is := sessiontxn.GetTxnManager(tk.Session()).GetTxnInfoSchema()
+	base, err := is.TableByName(ctx, ast.NewCIStr("test"), ast.NewCIStr("t_schema_private"))
+	require.NoError(t, err)
+	candidate := base.Meta().Clone()
+	candidate.Columns[1].FieldType.SetType(mysql.TypeLonglong)
+	candidate.Columns[1].FieldType.SetFlen(20)
+
+	stmt, err := tk.Session().GetRestrictedSQLExecutor().ParseWithParams(ctx,
+		"select k, min(v), count(v), count(1) from test.t_schema_private group by k")
+	require.NoError(t, err)
+	fieldTypes, err := ddl.InferMaterializedViewSchema(ctx, tk.Session(), is, stmt.(*ast.SelectStmt), candidate)
+	require.NoError(t, err)
+	require.Len(t, fieldTypes, 4)
+	require.Equal(t, mysql.TypeLong, fieldTypes[0].GetType())
+	for _, ft := range fieldTypes[1:] {
+		require.Equal(t, mysql.TypeLonglong, ft.GetType())
+	}
+	// Inference must not change even the caller's transaction overlay, nor
+	// publish candidate metadata to the domain or another session.
+	require.Equal(t, mysql.TypeLong, base.Meta().Columns[1].GetType())
+	current, err := is.TableByName(ctx, ast.NewCIStr("test"), ast.NewCIStr("t_schema_private"))
+	require.NoError(t, err)
+	require.Equal(t, mysql.TypeLong, current.Meta().Columns[1].GetType())
+	current, err = dom.InfoSchema().TableByName(ctx, ast.NewCIStr("test"), ast.NewCIStr("t_schema_private"))
+	require.NoError(t, err)
+	require.Equal(t, mysql.TypeLong, current.Meta().Columns[1].GetType())
+	other.MustQuery("select data_type from information_schema.columns where table_schema = 'test' and table_name = 't_schema_private' and column_name = 'v'").Check(testkit.Rows("int"))
+	other.MustQuery("select * from test.t_schema_private").Check(testkit.Rows("1 10"))
+}
+
+func TestMaterializedViewSchemaInferenceWithReadStaleness(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	beforeCreate, err := store.CurrentVersion(kv.GlobalTxnScope)
+	require.NoError(t, err)
+	tk.MustExec("create table t_stale (k int not null, v int not null, index(k))")
+	tk.MustExec("create materialized view log on t_stale (k, v)")
+	tk.MustExec("create materialized view mv_stale (k, lo, cnt) as select k, min(v), count(1) from t_stale group by k")
+
+	fixedNow := oracle.GetTimeFromTS(beforeCreate.Ver).Add(30 * time.Second)
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/expression/injectNow", fmt.Sprintf("return(%d)", fixedNow.Unix()))
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/expression/injectSafeTS", fmt.Sprintf("return(%d)", beforeCreate.Ver))
+	tk.MustExec("set tidb_read_staleness = -60")
+	tk.MustExec("alter table t_stale modify column v bigint not null")
+	require.Equal(t, -60*time.Second, tk.Session().GetSessionVars().ReadStaleness)
+	tk.MustGetErrCode("select * from t_stale", mysql.ErrNoSuchTable)
+	tk.MustExec("set tidb_read_staleness = 0")
+	tk.MustQuery("select table_name, column_name, data_type from information_schema.columns where table_schema = 'test' and table_name in ('t_stale', '$mlog$t_stale', 'mv_stale') and column_name in ('v', 'lo') order by table_name").
+		Check(testkit.Rows("$mlog$t_stale v bigint", "mv_stale lo bigint", "t_stale v bigint"))
+}
+
+func TestMaterializedViewSchemaInferenceWithIsolationReadEngines(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (k int not null, v int not null, index(k))")
+	tk.MustExec("create materialized view log on t (k, v)")
+	tk.MustExec("create materialized view mv (k, lo, cnt) as select k, min(v), count(1) from t group by k")
+
+	// The table has no TiFlash replica. Only schema inference can ignore the read restrictions.
+	tk.MustExec("set tidb_isolation_read_engines = 'tiflash'")
+	tk.MustExec("set tidb_mview_maintain_isolation_read_engines = 'tiflash'")
+	tk.MustExec("alter table t modify column v bigint not null")
+	require.ErrorContains(t, tk.ExecToErr("select * from t"), "No access path")
+	tk.MustQuery("select table_name, column_name, data_type from information_schema.columns where table_schema = 'test' and table_name in ('t', '$mlog$t', 'mv') and column_name in ('v', 'lo') order by table_name").
+		Check(testkit.Rows("$mlog$t v bigint", "mv lo bigint", "t v bigint"))
+}
+
+func TestMaterializedViewCompositeIndexWideningRollback(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_idx (k int not null, a varchar(100) not null, b varchar(100) not null, index(k)) charset=utf8mb4")
+	tk.MustExec("create materialized view log on t_idx (k, a, b)")
+	tk.MustExec("create materialized view mv_idx (k, mn, mx, cnt) as select k, min(a), max(b), count(1) from t_idx group by k")
+	tk.MustExec("create index idx_pair on mv_idx(mn, mx)")
+
+	const columnsSQL = "select table_name, column_name, character_maximum_length from information_schema.columns where table_schema = 'test' and table_name in ('t_idx', '$mlog$t_idx', 'mv_idx') and column_name in ('a', 'b', 'mn', 'mx') order by table_name, ordinal_position"
+	tk.MustGetErrCode("alter table t_idx modify column a varchar(500) not null, modify column b varchar(500) not null", mysql.ErrTooLongKey)
+	tk.MustQuery(columnsSQL).Check(testkit.Rows(
+		"$mlog$t_idx a 100", "$mlog$t_idx b 100", "mv_idx mn 100", "mv_idx mx 100", "t_idx a 100", "t_idx b 100",
+	))
+	tk.MustExec("alter table t_idx modify column a varchar(500) not null")
+	tk.MustQuery(columnsSQL).Check(testkit.Rows(
+		"$mlog$t_idx a 500", "$mlog$t_idx b 100", "mv_idx mn 500", "mv_idx mx 100", "t_idx a 500", "t_idx b 100",
+	))
+}
+
+func TestMaterializedViewModifyColumnExpressions(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (k int not null, f int, v datetime(0) not null)")
+	tk.MustExec("create materialized view log on t (k, f, v)")
+	tk.MustExec("insert into t values (1, 1, '2026-01-01 00:00:00')")
+	const query = "select k, count(1) from t where (f >= +1 or not (-1 < f)) and length(v) = 19 group by k"
+	tk.MustExec("create materialized view mv (k, cnt) as " + query)
+	// The unsupported expression on v must not prevent widening f.
+	tk.MustExec("alter table t modify column f bigint")
+	tk.MustExec("alter table t modify column v datetime(0) not null default '2026-01-01 00:00:00'")
+	// Increasing the fractional precision would make LENGTH(v) return 26 for the existing row.
+	err := tk.ExecToErr("alter table t modify column v datetime(6) not null default '2026-01-01 00:00:00'")
+	require.ErrorContains(t, err, "materialized view expression")
+	tk.MustQuery("select length(v) from t").Check(testkit.Rows("19"))
+	tk.MustExec("insert into t (k, f) values (1, -2147483649), (1, 0)")
+	tk.MustExec("refresh materialized view mv fast")
+	tk.MustQuery(query).Check(testkit.Rows("1 2"))
+	tk.MustQuery("select * from mv").Check(testkit.Rows("1 2"))
+
+	tk.MustExec("create table t_pred (k int not null, i int not null, s varchar(8) not null, a int, b varchar(8))")
+	tk.MustExec("create materialized view log on t_pred (k, i, s, a, b)")
+	tk.MustExec("insert into t_pred values (1, 1, 'x', null, 'y')")
+	const predQuery = "select k, count(1) from t_pred where i > 0 and s = 'x' and a is null and b is not null group by k"
+	tk.MustExec("create materialized view mv_pred (k, cnt) as " + predQuery)
+	tk.MustExec("alter table t_pred modify column i int null, modify column s varchar(8) null")
+	tk.MustExec("alter table t_pred modify column a bigint, modify column b varchar(16)")
+	tk.MustExec(`insert into t_pred values (1, null, 'x', null, 'y'), (1, 1, null, null, 'y'),
+		(1, 1, 'x', 2147483648, 'y'), (1, 1, 'x', null, null), (1, 1, 'x', null, 'longer than 8')`)
+	tk.MustExec("refresh materialized view mv_pred fast")
+	tk.MustQuery(predQuery).Check(testkit.Rows("1 2"))
+	tk.MustQuery("select * from mv_pred").Check(testkit.Rows("1 2"))
+
+	tk.MustExec("create table t_add (k int not null, a int, b int)")
+	tk.MustExec("create materialized view log on t_add (k, a, b)")
+	tk.MustExec("insert into t_add values (1, 1, 2), (1, null, 1)")
+	const addQuery = "select k, count(1) from t_add as t where abs(t.a + b) > 1 and a + b + 1 > b group by k"
+	tk.MustExec("create materialized view mv_add (k, cnt) as " + addQuery)
+	// Replay both an old log entry and a value outside the old column range.
+	tk.MustExec("update t_add set a = -2 where a = 1")
+	tk.MustExec("alter table t_add modify column a bigint")
+	tk.MustExec("insert into t_add values (1, 2147483648, 1), (1, 0, 0), (1, 1, 1)")
+	tk.MustExec("refresh materialized view mv_add fast")
+	tk.MustQuery(addQuery).Check(testkit.Rows("1 2"))
+	tk.MustQuery("select * from mv_add").Check(testkit.Rows("1 2"))
+
+	tk.MustExec(`create table t_gen (
+		v int, ts datetime(6), g int as (v + 1) virtual,
+		d datetime(0) as (ts) virtual, s datetime(0) as (ts) stored,
+		unused int as (v) virtual)`)
+	tk.MustExec("create materialized view log on t_gen (g, d, s, unused)")
+	tk.MustExec("insert into t_gen (v, ts) values (0, '2026-01-01 00:00:00.123456')")
+	const genQuery = "select d, s, count(1) from t_gen where g = 1 group by d, s"
+	tk.MustExec("create materialized view mv_gen (d, s, cnt) as " + genQuery)
+	tk.MustExec("alter table t_gen modify column g int as (v + 1) virtual comment 'same expression'")
+	tk.MustExec("alter table t_gen modify column unused int as (v + 2) virtual")
+	// Widening the stored group key only pads the existing value with zeros.
+	tk.MustExec("alter table t_gen modify column s datetime(6) as (ts) stored")
+	for _, alter := range []string{
+		"modify column g int as (v + 2) virtual",
+		"change column g g bigint as (v + 1) virtual",
+		// Recomputing the group key at higher precision would expose the fractional seconds.
+		"modify column d datetime(6) as (ts) virtual",
+	} {
+		t.Run(alter, func(t *testing.T) {
+			err := tk.ExecToErr("alter table t_gen " + alter)
+			require.ErrorContains(t, err, "materialized view expression")
+		})
+	}
+	tk.MustExec("refresh materialized view mv_gen fast")
+	expected := testkit.RowsWithSep("|", "2026-01-01 00:00:00|2026-01-01 00:00:00.000000|1")
+	tk.MustQuery(genQuery).Check(expected)
+	tk.MustQuery("select * from mv_gen").Check(expected)
+}
+
+func TestMaterializedViewModifyColumnConcurrentGeneratedDependency(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (v datetime(0))")
+	tk.MustExec("insert into t values ('2026-01-01 00:00:00')")
+
+	other := newMViewTestKit(t, store)
+	other.MustExec("use test")
+	const query = "select g, count(1) from t group by g"
+	// Add the dependency after MODIFY has checked the original table definition.
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeSubmitModifyColumnJob", func() {
+		other.MustExec("alter table t add column g int as (length(v)) virtual")
+		other.MustExec("create materialized view log on t (g)")
+		other.MustExec("create materialized view mv (g, cnt) as " + query)
+	})
+	// Widening v would change g from 19 to 26 without updating the MV.
+	tk.MustGetErrCode("alter table t modify column v datetime(6)", mysql.ErrUnsupportedOnGeneratedColumn)
+	tk.MustQuery(query).Check(testkit.Rows("19 1"))
+	tk.MustQuery("select * from mv").Check(testkit.Rows("19 1"))
+}
+
+func TestMaterializedViewBaseTypeChangeRejected(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		column     string
+		columns    string
+		selectSQL  string
+		alter      string
+		extraIndex bool
+		wantErr    string
+	}{
+		{
+			name: "mixed_references", column: "int not null", columns: "v, cnt",
+			selectSQL: "select v, count(1) from t_reject where abs(v) > 0 or v = 0 group by v",
+			alter:     "v bigint not null", wantErr: "materialized view expression",
+		},
+		{
+			name: "implicit_cast", column: "int", columns: "k, cnt",
+			selectSQL: "select k, count(1) from t_reject where v > '0' group by k",
+			alter:     "v bigint", wantErr: "materialized view expression",
+		},
+		{
+			name: "signed_string", column: "varchar(10)", columns: "k, cnt",
+			selectSQL: "select k, count(1) from t_reject where v > -'1' group by k",
+			alter:     "v varchar(20)", wantErr: "materialized view expression",
+		},
+		{
+			name: "implicit_cast_relaxation", column: "int not null", columns: "k, cnt",
+			selectSQL: "select k, count(1) from t_reject where v > '0' group by k",
+			alter:     "v int", wantErr: "materialized view expression",
+		},
+		{
+			name: "is_null_relaxation", column: "int not null", columns: "k, cnt",
+			selectSQL: "select k, count(1) from t_reject where v is null group by k",
+			alter:     "v int", wantErr: "materialized view expression",
+		},
+		{
+			name: "is_not_null_widen_and_relax", column: "varchar(8) not null", columns: "k, cnt",
+			selectSQL: "select k, count(1) from t_reject where v = 'x' and v is not null group by k",
+			alter:     "v varchar(16)", wantErr: "materialized view expression",
+		},
+		{
+			name: "scalar_relaxation", column: "int not null", columns: "k, cnt",
+			selectSQL: "select k, count(1) from t_reject where v > 0 and abs(v) > 0 group by k",
+			alter:     "v int", wantErr: "materialized view expression",
+		},
+		{
+			name: "filtered_group_key", column: "int not null", columns: "v, cnt",
+			selectSQL: "select v, count(1) from t_reject where v > 0 group by v",
+			alter:     "v int", wantErr: "nullability of group keys",
+		},
+		{
+			name: "sum_precision", column: "int not null", columns: "k, s, cnt",
+			selectSQL: "select k, sum(v), count(1) from t_reject group by k",
+			alter:     "v bigint not null", wantErr: "materialized view result columns",
+		},
+		{
+			name: "nullable_sum", column: "int not null", columns: "k, s, cnt",
+			selectSQL: "select k, sum(v), count(1) from t_reject group by k",
+			alter:     "v int", wantErr: "requires matching COUNT(v)",
+		},
+		{
+			name: "predicate_collation", column: "varchar(10) character set utf8mb4 collate utf8mb4_general_ci", columns: "k, cnt",
+			selectSQL: "select k, count(1) from t_reject where v = 'a' group by k",
+			alter:     "v varchar(10) character set utf8mb4 collate utf8mb4_bin", wantErr: "charset/collation of referenced columns",
+		},
+		{
+			name: "mv_index_length", column: "varchar(100) character set utf8mb4 collate utf8mb4_bin", columns: "k, min_v, cnt",
+			selectSQL: "select k, min(v), count(1) from t_reject group by k",
+			alter:     "v varchar(1000) character set utf8mb4 collate utf8mb4_bin", extraIndex: true, wantErr: "Specified key was too long",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			tk := newMViewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table t_reject (k int not null, v " + tc.column + ", index idx_k(k))")
+			tk.MustExec("create materialized view log on t_reject (k, v)")
+			tk.MustExec("create materialized view mv_reject (" + tc.columns + ") as " + tc.selectSQL)
+			if tc.extraIndex {
+				tk.MustExec("create index idx_min on mv_reject(min_v)")
+			}
+			before := make(map[string]string)
+			for _, table := range []string{"t_reject", "`$mlog$t_reject`", "mv_reject"} {
+				before[table] = tk.MustQuery("show create table " + table).Rows()[0][1].(string)
+			}
+			tk.MustExec("set sql_mode = 'STRICT_ALL_TABLES,NO_UNSIGNED_SUBTRACTION'")
+			tk.MustExec("set time_zone = '+08:00'")
+			tk.MustExec("set div_precision_increment = 9")
+			vars := tk.Session().GetSessionVars()
+			oldSQLMode, oldTimeZone := vars.SQLMode, vars.TimeZone
+			err := tk.ExecToErr("alter table t_reject modify column " + tc.alter)
+			require.ErrorContains(t, err, tc.wantErr)
+			require.Equal(t, oldSQLMode, vars.SQLMode)
+			require.Equal(t, oldTimeZone, vars.TimeZone)
+			require.Equal(t, 9, vars.DivPrecisionIncrement)
+			for table, ddlSQL := range before {
+				require.Equal(t, ddlSQL, tk.MustQuery("show create table " + table).Rows()[0][1].(string))
+			}
+		})
+	}
 }

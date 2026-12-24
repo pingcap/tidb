@@ -168,7 +168,7 @@ func (options *S3BackendOptions) Apply(s3 *backuppb.S3) error {
 	if options.Endpoint != "" {
 		u, err := url.Parse(options.Endpoint)
 		if err != nil {
-			return errors.Trace(err)
+			return errors.Annotate(berrors.ErrStorageInvalidConfig, "invalid S3 endpoint URL")
 		}
 		if u.Scheme == "" {
 			return errors.Errorf("scheme not found in endpoint")
@@ -271,12 +271,12 @@ func (options *S3BackendOptions) SetForcePathStyle(rawURL string) {
 	// In some cases, we need to set ForcePathStyle to false.
 	// Refer to: https://rclone.org/s3/#s3-force-path-style
 	if options.Provider == "alibaba" || options.Provider == "netease" || options.Provider == "tencent" ||
-		options.UseAccelerateEndpoint || useVirtualHostStyleForAWSS3(options, rawURL) {
+		options.UseAccelerateEndpoint || useVirtualHostStyleByDefault(options, rawURL) {
 		options.ForcePathStyle = false
 	}
 }
 
-func useVirtualHostStyleForAWSS3(opts *S3BackendOptions, rawURL string) bool {
+func useVirtualHostStyleByDefault(opts *S3BackendOptions, rawURL string) bool {
 	// If user has explicitly specified ForcePathStyle, use the specified value
 	if rawURL == "" ||
 		strings.Contains(rawURL, "force-path-style") ||
@@ -284,7 +284,7 @@ func useVirtualHostStyleForAWSS3(opts *S3BackendOptions, rawURL string) bool {
 		return false
 	}
 
-	return opts.Provider == "aws" || strings.Contains(opts.Endpoint, domainAWS) || opts.RoleARN != ""
+	return opts.Provider == "aws" || opts.Provider == "volcengine" || strings.Contains(opts.Endpoint, domainAWS) || opts.RoleARN != ""
 }
 
 // DefineS3Flags defines the command line flags for S3BackendOptions.
@@ -443,17 +443,12 @@ func (rs *Storage) DeleteFile(ctx context.Context, file string) error {
 	return rs.s3Cli.DeleteObject(ctx, file)
 }
 
-// s3DeleteObjectsLimit is the upper limit of objects in a delete request.
-// See https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html.
-// OSS shares the same limit, see https://www.alibabacloud.com/help/en/oss/developer-reference/deletemultipleobjects
-const s3DeleteObjectsLimit = 1000
-
 // DeleteFiles delete the files in batch in s3 storage.
 func (rs *Storage) DeleteFiles(ctx context.Context, files []string) error {
 	for len(files) > 0 {
 		batch := files
-		if len(batch) > s3DeleteObjectsLimit {
-			batch = batch[:s3DeleteObjectsLimit]
+		if len(batch) > storeapi.S3DeleteObjectsLimit {
+			batch = batch[:storeapi.S3DeleteObjectsLimit]
 		}
 		err := rs.s3Cli.DeleteObjects(ctx, batch)
 		if err != nil {
@@ -606,11 +601,17 @@ func (rs *Storage) open(
 	ctx context.Context,
 	path string,
 	startOffset, endOffset int64,
-) (io.ReadCloser, RangeInfo, error) {
+) (_ io.ReadCloser, _ RangeInfo, retErr error) {
 	result, err := rs.s3Cli.GetObject(ctx, path, startOffset, endOffset)
 	if err != nil {
 		return nil, RangeInfo{}, errors.Trace(err)
 	}
+	defer func() {
+		// The caller takes ownership of the body only after validation succeeds.
+		if retErr != nil && result.Body != nil {
+			_ = result.Body.Close()
+		}
+	}()
 
 	var r RangeInfo
 	// Those requests without a `Range` will have no `ContentRange` in the response,

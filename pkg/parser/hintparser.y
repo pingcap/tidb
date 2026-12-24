@@ -303,6 +303,16 @@ TableOptimizerHintOpt:
 		h.HintName = ast.NewCIStr($1)
 		$$ = h
 	}
+|	"NO_SKIP_SCAN" '(' HintIndexList ')'
+	{
+		h := $3
+		h.HintName = ast.NewCIStr($1)
+		$$ = h
+	}
+|	"NO_SKIP_SCAN" '(' ')'
+	{
+		$$ = &ast.TableOptimizerHint{HintName: ast.NewCIStr($1)}
+	}
 |	SubqueryOptimizerHintName '(' QueryBlockOpt SubqueryStrategiesOpt ')'
 	{
 		parser.warnUnsupportedHint($1)
@@ -741,8 +751,6 @@ UnsupportedIndexLevelOptimizerHintName:
 |	"NO_MRR"
 |	"NO_ICP"
 |	"NO_RANGE_OPTIMIZATION"
-|	"SKIP_SCAN"
-|	"NO_SKIP_SCAN"
 
 SupportedIndexLevelOptimizerHintName:
 	"USE_INDEX"
@@ -754,6 +762,7 @@ SupportedIndexLevelOptimizerHintName:
 |	"INDEX_LOOKUP_PUSHDOWN"
 |	"NO_INDEX_LOOKUP_PUSHDOWN"
 |	"TIFLASH_LM_FILTER"
+|	"SKIP_SCAN"
 
 SubqueryOptimizerHintName:
 	"SEMIJOIN"

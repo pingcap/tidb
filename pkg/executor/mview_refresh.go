@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -26,6 +27,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/errctx"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/infoschema"
@@ -37,29 +39,30 @@ import (
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	plannercorebase "github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
+	mvmerge "github.com/pingcap/tidb/pkg/planner/mview"
 	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/sessiontxn/staleread"
 	storeerr "github.com/pingcap/tidb/pkg/store/driver/error"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
+	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	plannererrors "github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/mviewutil"
 	"github.com/pingcap/tidb/pkg/util/sqlescape"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/tikv/client-go/v2/oracle"
 	"go.uber.org/zap"
 )
 
-var errMVRefreshAdvisoryLockConflict = errors.NewNoStackError("materialized view refresh advisory lock conflict")
-
 const (
 	mvRefreshAdvisoryLockTimeoutSec = int64(1)
-	mvRefreshShadowTablePrefix      = "__mv_shadow_"
 	mvRefreshImportIntoStoreName    = "TiKV"
 )
 
@@ -230,6 +233,7 @@ WHERE REFRESH_JOB_ID = %?
 type mvRefreshStmtResult struct {
 	affectedRows uint64
 	message      string
+	warnings     []stmtctx.SQLWarn
 }
 
 func newMVRefreshStmtResultFromWriteCounts(insertRows, updateRows, deleteRows int64) mvRefreshStmtResult {
@@ -248,14 +252,24 @@ func formatMVRefreshWriteResultMessage(insertRows, updateRows, deleteRows int64)
 	)
 }
 
-func captureMVRefreshStmtResult(sessVars *variable.SessionVars) mvRefreshStmtResult {
+func captureMVRefreshStmtResult(sessVars *variable.SessionVars, mode ast.RefreshMaterializedViewMode) mvRefreshStmtResult {
 	if sessVars == nil || sessVars.StmtCtx == nil {
 		return mvRefreshStmtResult{}
 	}
-	return mvRefreshStmtResult{
+	result := mvRefreshStmtResult{
 		affectedRows: sessVars.StmtCtx.AffectedRows(),
 		message:      sessVars.StmtCtx.GetMessage(),
 	}
+	// Keep expression warnings across bookkeeping statements, without exposing
+	// optimizer hints from the internally generated refresh plan.
+	if mode == ast.RefreshMaterializedViewModeFast || mode == ast.RefreshMaterializedViewModeCompleteDeltaApply {
+		for _, warn := range sessVars.StmtCtx.GetWarnings() {
+			if group, ok := errctx.GroupForError(warn.Err); ok && (group == errctx.ErrGroupTruncate || group == errctx.ErrGroupDividedByZero) {
+				result.warnings = append(result.warnings, warn)
+			}
+		}
+	}
+	return result
 }
 
 func applyMVRefreshStmtResult(stmtCtx *stmtctx.StatementContext, result mvRefreshStmtResult) {
@@ -264,6 +278,9 @@ func applyMVRefreshStmtResult(stmtCtx *stmtctx.StatementContext, result mvRefres
 	}
 	stmtCtx.SetAffectedRows(result.affectedRows)
 	stmtCtx.SetMessage(result.message)
+	if len(result.warnings) > 0 {
+		stmtCtx.AppendWarnings(result.warnings)
+	}
 }
 
 // Next implements the Executor Next interface.
@@ -396,6 +413,11 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 	if err != nil {
 		return err
 	}
+	if refreshMode != ast.RefreshMaterializedViewModeCompleteOutOfPlace {
+		if err := activateSchemaReadOnlyWrite(e.Ctx(), tblInfo); err != nil {
+			return err
+		}
+	}
 	if err := checkRefreshMaterializedViewBaseTableSelect(e.Ctx(), domain.GetDomain(e.Ctx()).InfoSchema(), tblInfo.MaterializedView); err != nil {
 		return err
 	}
@@ -426,11 +448,20 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 		)
 	}()
 
+	if !vardef.IsMDLEnabled() {
+		return errors.New("REFRESH MATERIALIZED VIEW requires tidb_enable_metadata_lock to be ON")
+	}
 	refreshSctx, err := e.GetSysSession()
 	if err != nil {
 		return err
 	}
 	defer e.ReleaseSysSession(releaseCtx, refreshSctx)
+	if privilege.CanWriteReadOnlySchema(e.Ctx(), schemaName.L) {
+		defer privilege.WithInternalSchemaReadOnlyBypass(refreshSctx, schemaName.L)()
+	}
+	if e.stepObserver != nil {
+		defer setMVRefreshObserveRedaction(refreshSctx, e.Ctx().GetSessionVars().EnableRedactLog)()
+	}
 	if collectorAware, ok := refreshSctx.(interface{ AttachStatsCollectorForInternalSession() func() }); ok {
 		// REFRESH MATERIALIZED VIEW runs real maintenance reads/writes against user tables, so
 		// reuse the full session collectors here, including index usage collection when enabled.
@@ -451,12 +482,13 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 		refreshExecutionVars.IsolationReadEngines,
 	)
 
-	restoreSessVars, err := initRefreshMaterializedViewSession(sessVars, tblInfo.MaterializedView)
+	restoreSessVars, err := ddl.InitMViewSession(sessVars, tblInfo.MaterializedView,
+		schemaName.O, e.Ctx().GetSessionVars().StmtCtx.ResourceGroupName)
 	if err != nil {
 		return err
 	}
 	defer restoreSessVars()
-	failpoint.InjectCall("refreshMaterializedViewAfterInitSession", sessVars.SQLMode, sessVars.Location().String())
+	failpoint.InjectCall("refreshMaterializedViewAfterInitSession", sessVars.SQLMode, sessVars.Location().String(), refreshSctx)
 
 	mviewID = tblInfo.ID
 	advisoryLockName, err := acquireMVRefreshAdvisoryLock(refreshSctx, schemaName, tblInfo)
@@ -488,6 +520,22 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 		}
 		err = errors.Annotate(err, invariantErr.Error())
 	}()
+	if refreshMode == ast.RefreshMaterializedViewModeCompleteOutOfPlace {
+		// A resumed MLog DDL can hold the DDL scheduling claim while waiting
+		// for this lock. Reject its intermediate schema before submitting any
+		// shadow/cutover DDL, which would otherwise form a circular wait.
+		if err := checkMVRefreshOutOfPlaceMLogSchema(kctx, e.Ctx(), schemaName, tblInfo); err != nil {
+			return err
+		}
+	}
+	// CREATE publishes input logs with ready state. Missing registration is metadata corruption.
+	registeredLogs, err := mviewutil.ReadRefreshSourceIDs(kctx, sqlExec, mviewID)
+	if err != nil {
+		return err
+	}
+	if len(registeredLogs) == 0 {
+		return errors.Errorf("refresh materialized view: input log records are missing for %s.%s", schemaName.O, tblInfo.Name.O)
+	}
 	failpoint.InjectCall("refreshMaterializedViewAfterAcquireAdvisoryLock")
 	failpoint.Inject("mockRefreshMaterializedViewErrorBeforeInsertHist", func(val failpoint.Value) {
 		if msg, ok := val.(string); ok {
@@ -624,7 +672,7 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 		if err != nil {
 			return finalizeFailure(err)
 		}
-		refreshStmtResult := captureMVRefreshStmtResult(sessVars)
+		refreshStmtResult := captureMVRefreshStmtResult(sessVars, refreshMode)
 		observeMVRefreshScheduleDuration(refreshScheduleDuration)
 		finalizeSuccess(buildReadTSO)
 		applyMVRefreshStmtResult(e.Ctx().GetSessionVars().StmtCtx, refreshStmtResult)
@@ -669,6 +717,9 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 
 	failpoint.InjectCall("refreshMaterializedViewAfterBegin")
 	failpoint.Inject("pauseRefreshMaterializedViewAfterBegin", func() {})
+	if !sessVars.TxnCtx.EnableMDL {
+		return errors.New("REFRESH MATERIALIZED VIEW requires tidb_enable_metadata_lock to be ON")
+	}
 
 	mviewID = tblInfo.ID
 	var lockedRefreshInfo refreshInfoSnapshot
@@ -697,6 +748,25 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 	histSQLExec := histSctx.GetSQLExecutor()
 	histLoc := histSctx.GetSessionVars().Location()
 
+	// Re-read the registration under the refresh-info row lock, in this transaction.
+	registeredLogs, err = mviewutil.ReadRefreshSourceIDs(kctx, sqlExec, mviewID)
+	if err != nil {
+		return err
+	}
+	if len(registeredLogs) == 0 {
+		return errors.New("refresh materialized view: input log records are missing")
+	}
+	if refreshMode == ast.RefreshMaterializedViewModeFast {
+		is := domain.GetDomain(e.Ctx()).InfoSchema()
+		currentSources, err := mviewutil.ResolveRefreshSources(kctx, is, mviewID)
+		if err != nil {
+			return err
+		}
+		if err := checkMVRefreshLogBaseline(is, mviewID, currentSources, registeredLogs); err != nil {
+			return err
+		}
+	}
+
 	boundedFastRefresh := refreshMode == ast.RefreshMaterializedViewModeFast &&
 		targetRefreshReadTSO > 0 &&
 		targetRefreshReadTSO > lockedRefreshInfo.lastSuccessReadTSO
@@ -709,7 +779,7 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 		// In theory, a concurrently-started purge should still be safe because purge computes safePurgeTSO
 		// from persisted LAST_SUCCESS_READ_TSO, which does not advance until this refresh commits.
 		is := e.Ctx().GetLatestInfoSchema().(infoschema.InfoSchema)
-		mlogIntegrity, err := checkFastRefreshMLogIntegrity(kctx, histSQLExec, is, schemaName, tblInfo, lockedRefreshInfo.lastSuccessReadTSO)
+		mlogIntegrity, err := checkFastRefreshMLogIntegrity(kctx, histSQLExec, is, tblInfo, lockedRefreshInfo.lastSuccessReadTSO)
 		if err != nil {
 			return err
 		}
@@ -855,6 +925,12 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 		}
 	}
 
+	if refreshMode == ast.RefreshMaterializedViewModeCompleteInPlace {
+		if err := checkMVRefreshCompleteInPlaceTarget(kctx, refreshSctx, schemaName, tblInfo); err != nil {
+			return finalizeFailure(err)
+		}
+	}
+
 	if err := executeRefreshMaterializedViewDataChanges(
 		kctx,
 		sqlExec,
@@ -867,6 +943,7 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 			lastSuccessfulRefreshReadTSO: lastSuccessfulRefreshReadTSO,
 			targetRefreshReadTSO:         targetRefreshReadTSO,
 			mlogRetainedLowerTSO:         mlogRetainedLowerTSO,
+			registeredMLogIDs:            registeredLogs,
 		},
 		stepSet,
 		e.stepObserver,
@@ -875,17 +952,32 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 	); err != nil {
 		return finalizeFailure(err)
 	}
+	// Capture the successful attempt before bookkeeping SQL can advance the read timestamp.
+	var actualRefreshReadTSO uint64
+	var confirmedSources []model.MViewRefreshSource
+	if refreshMode == ast.RefreshMaterializedViewModeCompleteDeltaApply {
+		refreshPlan := sessVars.StmtCtx.GetPlan().(*plannercore.MViewCompleteDeltaApply)
+		actualRefreshReadTSO, confirmedSources = refreshPlan.RefreshReadTSO, refreshPlan.RefreshSources
+	} else {
+		actualRefreshReadTSO, err = getRefreshReadTSOForSuccess(sessVars)
+		if err != nil {
+			return finalizeFailure(err)
+		}
+	}
+	refreshStmtResult := captureMVRefreshStmtResult(sessVars, refreshMode)
+	failpoint.InjectCall("mvRefreshInputCaptured", refreshSctx, actualRefreshReadTSO)
+	failpoint.InjectCall("refreshMaterializedViewAfterDataChanges")
 	failpoint.Inject("mockRefreshMaterializedViewErrorAfterDataChanges", func(val failpoint.Value) {
 		if msg, ok := val.(string); ok {
 			failpoint.Return(finalizeFailure(errors.New(msg)))
 		}
 		failpoint.Return(finalizeFailure(errors.New("mock refresh materialized view error after data changes")))
 	})
-	refreshStmtResult := captureMVRefreshStmtResult(sessVars)
-
-	actualRefreshReadTSO, err := getRefreshReadTSOForSuccess(sessVars)
-	if err != nil {
-		return finalizeFailure(err)
+	if refreshMode == ast.RefreshMaterializedViewModeCompleteInPlace {
+		confirmedSources, err = resolveMVCompleteRefreshSources(kctx, refreshSctx, mviewID, actualRefreshReadTSO)
+		if err != nil {
+			return finalizeFailure(err)
+		}
 	}
 	refreshReadTSO := actualRefreshReadTSO
 	if boundedFastRefresh {
@@ -920,6 +1012,18 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedView(kctx contex
 
 	lastSuccessRefreshEndUnixSeconds := time.Now().Unix()
 	if err := observeMVRefreshStep(e.stepObserver, stepSet.persistRefreshInfo, func() error {
+		if refreshMode != ast.RefreshMaterializedViewModeFast {
+			confirmedLogs := mviewutil.RefreshSourceLogIDs(confirmedSources)
+			if !slices.Equal(registeredLogs, confirmedLogs) {
+				if err := mviewutil.ReplaceRefreshSourceIDs(kctx, sqlExec, mviewID, confirmedLogs); err != nil {
+					return err
+				}
+			}
+		}
+		failpoint.InjectCall("refreshMaterializedViewAfterReplaceSourceInfo", actualRefreshReadTSO)
+		failpoint.Inject("mockRefreshMaterializedViewAfterReplaceSourceInfoError", func() {
+			failpoint.Return(errors.New("mock refresh error after replacing source info"))
+		})
 		return persistRefreshSuccess(
 			kctx,
 			sqlExec,
@@ -1009,6 +1113,12 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedViewCompleteOutO
 		return 0, err
 	}
 	defer e.ReleaseSysSession(releaseCtx, buildSctx)
+	if privilege.CanWriteReadOnlySchema(e.Ctx(), schemaName.L) {
+		defer privilege.WithInternalSchemaReadOnlyBypass(buildSctx, schemaName.L)()
+	}
+	if e.stepObserver != nil {
+		defer setMVRefreshObserveRedaction(buildSctx, e.Ctx().GetSessionVars().EnableRedactLog)()
+	}
 
 	buildSessVars := buildSctx.GetSessionVars()
 	restoreBuildExecutionVars, err := applyRefreshExecutionSessionVars(buildSessVars, targetExecutionVars, isInternalSQL)
@@ -1042,11 +1152,13 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedViewCompleteOutO
 		buildSessVars.MViewMaintainImportDiskQuota,
 	)
 
-	restoreBuildSessVars, err := initRefreshMaterializedViewSession(buildSessVars, tblInfo.MaterializedView)
+	restoreBuildSessVars, err := ddl.InitMViewSession(buildSessVars, tblInfo.MaterializedView,
+		schemaName.O, e.Ctx().GetSessionVars().StmtCtx.ResourceGroupName)
 	if err != nil {
 		return 0, err
 	}
 	defer restoreBuildSessVars()
+	failpoint.InjectCall("refreshMaterializedViewAfterInitSession", buildSessVars.SQLMode, buildSessVars.Location().String(), buildSctx)
 
 	origInMViewMaintenance := buildSessVars.InMViewMaintenance
 	buildSessVars.InMViewMaintenance = true
@@ -1167,16 +1279,10 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedViewCompleteOutO
 		}
 		failpoint.Return(uint64(0), errors.New("mock refresh materialized view out-of-place build error after load shadow"))
 	})
-	failpoint.Inject("mockRefreshMaterializedViewOutOfPlaceBuildReadTSO", func(val failpoint.Value) {
-		s, ok := val.(string)
-		if !ok {
-			return
-		}
-		overrideTSO, parseErr := strconv.ParseUint(s, 10, 64)
-		if parseErr == nil && overrideTSO > 0 {
-			buildReadTSO = overrideTSO
-		}
-	})
+	confirmedSources, err := resolveMVCompleteRefreshSources(kctx, buildSctx, tblInfo.ID, buildReadTSO)
+	if err != nil {
+		return 0, err
+	}
 	failpoint.InjectCall("refreshMaterializedViewOutOfPlaceAfterBuildDataLoad", buildReadTSO)
 	failpoint.Inject("pauseRefreshMaterializedViewOutOfPlaceAfterBuildDataLoad", func() {})
 	var shadowTableID int64
@@ -1215,7 +1321,7 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedViewCompleteOutO
 			return err
 		}
 		ddlExecutor, ok := domain.GetDomain(e.Ctx()).DDLExecutor().(interface {
-			RefreshMaterializedViewCompleteOutOfPlaceCutover(sessionctx.Context, int64, ast.CIStr, ast.CIStr, int64, int64, uint64, *uint64, uint64, bool, *int64, bool) error
+			RefreshMaterializedViewCompleteOutOfPlaceCutover(sessionctx.Context, int64, ast.CIStr, ast.CIStr, int64, int64, uint64, []model.MViewRefreshSource, *uint64, uint64, bool, *int64, bool) error
 		})
 		if !ok {
 			return errors.New("materialized view complete out-of-place refresh is not supported")
@@ -1228,6 +1334,7 @@ func (e *RefreshMaterializedViewExec) executeRefreshMaterializedViewCompleteOutO
 			tblInfo.ID,
 			shadowTableID,
 			buildReadTSO,
+			confirmedSources,
 			&expectedOldMViewRevision,
 			expectedLastSuccessReadTSO,
 			expectedLastSuccessReadTSONull,
@@ -1399,7 +1506,7 @@ func applyRefreshExecutionSessionVars(
 }
 
 func buildMVRefreshShadowTableName(mviewID int64) string {
-	return fmt.Sprintf("%s%d_%d", mvRefreshShadowTablePrefix, mviewID, time.Now().UnixNano())
+	return fmt.Sprintf("%s%d_%d", mviewutil.ShadowTablePrefix, mviewID, time.Now().UnixNano())
 }
 
 func buildMVRefreshOutOfPlaceShadowTableInfo(
@@ -1502,55 +1609,6 @@ func getMVRefreshOutOfPlaceShadowTableID(
 	return shadowTableID, nil
 }
 
-func initRefreshMaterializedViewSession(
-	sessVars *variable.SessionVars,
-	mviewInfo *model.MaterializedViewInfo,
-) (func(), error) {
-	if mviewInfo == nil {
-		return nil, errors.New("refresh materialized view: invalid materialized view metadata")
-	}
-	timezone := mviewInfo.DefinitionTimeZone.Clone()
-	loc, err := timezone.GetLocation()
-	if err != nil {
-		return nil, errors.Annotate(err, "refresh materialized view: invalid definition timezone")
-	}
-
-	origEnableMView := sessVars.EnableMView
-	if err := sessVars.SetSystemVar(vardef.TiDBMViewEnable, "on"); err != nil {
-		return nil, errors.Annotate(err, "refresh materialized view: failed to enable materialized view support")
-	}
-	origSQLMode := sessVars.SQLMode
-	origDivPrecisionIncrement := sessVars.DivPrecisionIncrement
-	origTimeZone := sessVars.TimeZone
-	origMViewMaintenance := sessVars.InMViewMaintenance
-	origStmtCtxTimeZone := sessVars.StmtCtx.TimeZone()
-	origTypeFlags := sessVars.StmtCtx.TypeFlags()
-	origErrLevels := sessVars.StmtCtx.ErrLevels()
-
-	sessVars.SQLMode = mviewInfo.DefinitionSQLMode
-	sessVars.DivPrecisionIncrement = mviewInfo.DefinitionDivPrecisionIncrement
-	sessVars.InMViewMaintenance = true
-	sessVars.SetStatusFlag(mysql.ServerStatusNoBackslashEscaped, sessVars.SQLMode.HasNoBackslashEscapesMode())
-	sessVars.TimeZone = loc
-	sessVars.StmtCtx.SetTimeZone(loc)
-	sessVars.StmtCtx.SetTypeFlags(expression.MaterializedScheduleTypeFlagsWithSQLMode(sessVars.SQLMode))
-	sessVars.StmtCtx.SetErrLevels(expression.MaterializedScheduleErrLevelsWithSQLMode(sessVars.SQLMode))
-
-	return func() {
-		if err := sessVars.SetSystemVar(vardef.TiDBMViewEnable, variable.BoolToOnOff(origEnableMView)); err != nil {
-			logutil.BgLogger().Warn("refresh materialized view: failed to restore materialized view enablement", zap.Error(err))
-		}
-		sessVars.SQLMode = origSQLMode
-		sessVars.DivPrecisionIncrement = origDivPrecisionIncrement
-		sessVars.InMViewMaintenance = origMViewMaintenance
-		sessVars.SetStatusFlag(mysql.ServerStatusNoBackslashEscaped, origSQLMode.HasNoBackslashEscapesMode())
-		sessVars.TimeZone = origTimeZone
-		sessVars.StmtCtx.SetTimeZone(origStmtCtxTimeZone)
-		sessVars.StmtCtx.SetTypeFlags(origTypeFlags)
-		sessVars.StmtCtx.SetErrLevels(origErrLevels)
-	}, nil
-}
-
 func validateRefreshMaterializedViewStmt(s *ast.RefreshMaterializedViewStmt, isInternalSQL bool) (ast.RefreshMaterializedViewMode, string, error) {
 	if s == nil || s.ViewName == nil {
 		return 0, "", errors.New("refresh materialized view: missing view name")
@@ -1648,36 +1706,12 @@ func (e *RefreshMaterializedViewExec) resolveRefreshMaterializedViewTarget(
 	return schemaName, tblInfo, nil
 }
 
-func resolveRefreshMaterializedViewLogInfo(
-	is infoschema.InfoSchema,
-	schemaName ast.CIStr,
-	tblInfo *model.TableInfo,
-) (int64, error) {
-	if tblInfo == nil || tblInfo.MaterializedView == nil {
-		return 0, errors.New("refresh materialized view: target is not a materialized view")
+func resolveRefreshMaterializedViewLogInfo(is infoschema.InfoSchema, tblInfo *model.TableInfo) (int64, error) {
+	fastSource, err := mvmerge.ResolveFastRefreshSource(is, tblInfo)
+	if err != nil {
+		return 0, errors.Annotate(err, "refresh materialized view fast")
 	}
-	if len(tblInfo.MaterializedView.BaseTableIDs) != 1 {
-		return 0, errors.New("refresh materialized view: fast refresh requires exactly one base table")
-	}
-
-	baseTableID := tblInfo.MaterializedView.BaseTableIDs[0]
-	baseTable, ok := is.TableByID(context.Background(), baseTableID)
-	if !ok {
-		return 0, errors.Errorf("refresh materialized view: cannot resolve base table %d for materialized view %s.%s", baseTableID, schemaName.O, tblInfo.Name.O)
-	}
-	baseTableInfo := baseTable.Meta()
-	if baseTableInfo.MaterializedViewBase == nil {
-		return 0, errors.Errorf("refresh materialized view: base table %d is missing materialized view base metadata", baseTableID)
-	}
-	mlogID := baseTableInfo.MaterializedViewBase.MLogID
-	if mlogID == 0 {
-		return 0, errors.Errorf(
-			"refresh materialized view: materialized view log does not exist for base table %s.%s",
-			schemaName.O,
-			baseTableInfo.Name.O,
-		)
-	}
-	return mlogID, nil
+	return fastSource.MLogTableID, nil
 }
 
 func checkRefreshMaterializedViewReady(schemaName ast.CIStr, tblInfo *model.TableInfo) error {
@@ -1787,32 +1821,69 @@ func lockRefreshInfoRow(
 	return decodeRefreshInfoSnapshot(lockRows[0], 1, 2), nil
 }
 
-func buildMVRefreshAdvisoryLockName(schemaID int64, mviewID int64) string {
-	return fmt.Sprintf("mv_refresh_%d_%d", schemaID, mviewID)
-}
-
 func acquireMVRefreshAdvisoryLock(
 	refreshSctx sessionctx.Context,
 	schemaName ast.CIStr,
 	tblInfo *model.TableInfo,
 ) (string, error) {
-	lockName := buildMVRefreshAdvisoryLockName(tblInfo.DBID, tblInfo.ID)
+	lockName := mviewutil.RefreshAdvisoryLockName(tblInfo.DBID, tblInfo.ID)
 	if err := refreshSctx.GetAdvisoryLock(lockName, mvRefreshAdvisoryLockTimeoutSec); err != nil {
-		if isMVRefreshAdvisoryLockConflict(err) {
-			return lockName, errors.Annotatef(
-				errMVRefreshAdvisoryLockConflict,
-				"another refresh is running for materialized view %s.%s, please retry later",
+		if storeerr.ErrLockWaitTimeout.Equal(err) {
+			return lockName, exeerrors.ErrMVAdvisoryLockConflict.FastGenByArgs(fmt.Sprintf(
+				"another refresh or materialized view log creation is running for materialized view %s.%s, please retry later",
 				schemaName.O,
 				tblInfo.Name.O,
-			)
+			))
 		}
 		return lockName, errors.Trace(err)
 	}
 	return lockName, nil
 }
 
-func isMVRefreshAdvisoryLockConflict(err error) bool {
-	return err != nil && storeerr.ErrLockWaitTimeout.Equal(err)
+func checkMVRefreshOutOfPlaceMLogSchema(
+	ctx context.Context,
+	sctx sessionctx.Context,
+	schemaName ast.CIStr,
+	mviewInfo *model.TableInfo,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// MLog DDL and refresh share the advisory lock. Read committed metadata
+	// under that lock so a lagging InfoSchema cannot hide intermediate columns
+	// before refresh submits DDL behind the existing MLog job.
+	ver, err := sctx.GetStore().CurrentVersion(kv.GlobalTxnScope)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	m := domain.GetDomain(sctx).GetSnapshotMeta(ver.Ver)
+	tables, err := m.GetTables(ctx, mviewInfo.DBID, []int64{mviewInfo.ID})
+	if err != nil {
+		return errors.Trace(err)
+	}
+	currentMV := tables[0]
+	if currentMV == nil {
+		return infoschema.ErrTableNotExists.GenWithStackByArgs(schemaName, mviewInfo.Name)
+	}
+	if currentMV.MaterializedViewBase == nil || currentMV.MaterializedViewBase.MLogID == 0 {
+		return nil
+	}
+	tables, err = m.GetTables(ctx, mviewInfo.DBID, []int64{currentMV.MaterializedViewBase.MLogID})
+	if err != nil {
+		return errors.Trace(err)
+	}
+	mlog := tables[0]
+	if mlog == nil {
+		return infoschema.ErrTableNotExists.GenWithStackByArgs(schemaName, model.MaterializedViewLogTableName(mviewInfo.Name))
+	}
+	for _, col := range mlog.Columns {
+		if col.State != model.StatePublic {
+			return exeerrors.ErrMVAdvisoryLockConflict.FastGenByArgs(fmt.Sprintf(
+				"cannot refresh materialized view %s.%s complete OUT OF PLACE: materialized view log schema change is in progress, please retry later",
+				schemaName.O, mviewInfo.Name.O))
+		}
+	}
+	return nil
 }
 
 func releaseMVRefreshAdvisoryLockFully(refreshSctx sessionctx.Context, lockName string) int {
@@ -1937,11 +2008,10 @@ func checkFastRefreshMLogIntegrity(
 	kctx context.Context,
 	sqlExec sqlexec.SQLExecutor,
 	is infoschema.InfoSchema,
-	schemaName ast.CIStr,
 	tblInfo *model.TableInfo,
 	lastSuccessfulRefreshReadTSO uint64,
 ) (fastRefreshMLogIntegrity, error) {
-	mlogID, err := resolveRefreshMaterializedViewLogInfo(is, schemaName, tblInfo)
+	mlogID, err := resolveRefreshMaterializedViewLogInfo(is, tblInfo)
 	if err != nil {
 		return fastRefreshMLogIntegrity{}, err
 	}
@@ -1980,6 +2050,7 @@ type refreshImplementOptions struct {
 	lastSuccessfulRefreshReadTSO uint64
 	targetRefreshReadTSO         uint64
 	mlogRetainedLowerTSO         uint64
+	registeredMLogIDs            []int64
 }
 
 func executeRefreshMaterializedViewDataChanges(
@@ -2047,6 +2118,36 @@ func executeRefreshMaterializedViewDataChanges(
 	default:
 		return errors.New("refresh materialized view: unknown mode")
 	}
+}
+
+func checkMVRefreshCompleteInPlaceTarget(
+	kctx context.Context,
+	refreshSctx sessionctx.Context,
+	schemaName ast.CIStr,
+	tblInfo *model.TableInfo,
+) error {
+	// BEGIN alone does not pin the target table. This zero-row read acquires MDL
+	// so the check and subsequent writes use the same table metadata version.
+	selectSQL := sqlescape.MustEscapeSQL("SELECT 1 FROM %n.%n LIMIT 0", schemaName.O, tblInfo.Name.O)
+	if _, err := sqlexec.ExecSQL(kctx, refreshSctx.GetSQLExecutor(), selectSQL); err != nil {
+		return errors.Trace(err)
+	}
+	is := sessiontxn.GetTxnManager(refreshSctx).GetTxnInfoSchema()
+	currentTbl, err := is.TableByName(kctx, schemaName, tblInfo.Name)
+	if err != nil {
+		return err
+	}
+	if currentTbl.Meta().ID != tblInfo.ID {
+		return infoschema.ErrTableNotExists.GenWithStackByArgs(schemaName.O, tblInfo.Name.O)
+	}
+	if baseInfo := currentTbl.Meta().MaterializedViewBase; baseInfo != nil && baseInfo.MLogID != 0 {
+		return errors.Errorf(
+			"refresh materialized view complete IN PLACE is not supported for materialized view %s.%s with a materialized view log",
+			schemaName.O,
+			tblInfo.Name.O,
+		)
+	}
+	return nil
 }
 
 func executeRefreshMaterializedViewCompleteInPlace(
@@ -2154,6 +2255,7 @@ func executeRefreshMaterializedViewImplement(
 		LastSuccessfulRefreshReadTSO: implementOpts.lastSuccessfulRefreshReadTSO,
 		TargetRefreshReadTSO:         implementOpts.targetRefreshReadTSO,
 		MLogRetainedLowerTSO:         implementOpts.mlogRetainedLowerTSO,
+		RegisteredMLogIDs:            implementOpts.registeredMLogIDs,
 	}
 
 	if internalExec, ok := sqlExec.(interface {

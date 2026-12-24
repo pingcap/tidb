@@ -63,11 +63,13 @@ var (
 	_ StmtNode = &CompactTableStmt{}
 	_ StmtNode = &PurgeMaterializedViewLogStmt{}
 	_ StmtNode = &CancelMaterializedViewJobStmt{}
+	_ StmtNode = &CompareMaterializedViewStmt{}
 	_ StmtNode = &RefreshMaterializedViewStmt{}
 	_ StmtNode = &RefreshMaterializedViewImplementStmt{}
 	_ StmtNode = &SetResourceGroupStmt{}
 	_ StmtNode = &TrafficStmt{}
 	_ StmtNode = &RecommendIndexStmt{}
+	_ StmtNode = &RepairAffinityTableGroupStmt{}
 
 	_ Node = &PrivElem{}
 	_ Node = &VariableAssignment{}
@@ -746,6 +748,8 @@ type RefreshMaterializedViewImplementStmt struct {
 	LastSuccessfulRefreshReadTSO uint64
 	TargetRefreshReadTSO         uint64
 	MLogRetainedLowerTSO         uint64
+	// RegisteredMLogIDs is the FAST baseline read under the refresh-info row lock.
+	RegisteredMLogIDs []int64
 }
 
 // Restore implements Node interface.
@@ -4251,7 +4255,9 @@ const RedactedValue = "xxxxxx"
 // is not necessarily a storage URL; it may also be an endpoint or a local path.
 const InvalidURLPlaceholder = "(invalid URL)"
 
-// RedactURL removes userinfo, and in supported storage URLs redacts sensitive query parameters and removes fragments.
+// RedactURL removes userinfo, and in supported storage URLs keeps only known query options,
+// redacts sensitive values, and removes fragments.
+// Queries for other schemes are removed entirely.
 // Plain local paths are unchanged; an invalid URL is replaced by InvalidURLPlaceholder.
 func RedactURL(str string) string {
 	// FIXME: this solution is not scalable, and duplicates some logic from BR.
@@ -4263,36 +4269,62 @@ func RedactURL(str string) string {
 		return InvalidURLPlaceholder
 	}
 	u.User = nil
+	u.Fragment = ""
+	u.RawFragment = ""
 	scheme := u.Scheme
 	failpoint.Inject("forceRedactURL", func() {
 		scheme = "s3"
 	})
 
-	var redactKeys map[string]struct{}
+	// The allowlist maps known options to whether their values must be redacted.
+	// Unknown keys may be new secrets, misspellings, or parts of split secret values.
+	var queryKeys map[string]bool
 	switch strings.ToLower(scheme) {
-	case "s3", "ks3", "oss":
-		redactKeys = map[string]struct{}{
-			"access-key":        {},
-			"secret-access-key": {},
-			"session-token":     {},
-			"sse-kms-context":   {},
+	case "s3", "ks3", "oss", "tos":
+		queryKeys = map[string]bool{
+			// Endpoints can embed userinfo or signed query credentials.
+			"endpoint":                true,
+			"region":                  false,
+			"storage-class":           false,
+			"sse":                     false,
+			"sse-kms-key-id":          false,
+			"acl":                     false,
+			"provider":                false,
+			"force-path-style":        false,
+			"use-accelerate-endpoint": false,
+			"role-arn":                false,
+			"external-id":             false,
+			"profile":                 false,
+			"object-lock-enabled":     false,
+			"access-key":              true,
+			"secret-access-key":       true,
+			"session-token":           true,
+			"sse-kms-context":         true,
+		}
+	case "gs", "gcs":
+		u.ForceQuery = false
+		queryKeys = map[string]bool{
+			"endpoint":         true,
+			"storage-class":    false,
+			"predefined-acl":   false,
+			"credentials-file": true,
 		}
 	case "azure", "azblob":
-		redactKeys = map[string]struct{}{
-			"account-key":    {},
-			"encryption-key": {},
-			"sas-token":      {},
+		queryKeys = map[string]bool{
+			"account-name":     false,
+			"access-tier":      false,
+			"encryption-scope": false,
+			"account-key":      true,
+			"encryption-key":   true,
+			"sas-token":        true,
 			// Azure endpoints can contain SAS tokens used directly by the storage
 			// client, so masking only the separate sas-token parameter is insufficient.
-			"endpoint": {},
+			"endpoint": true,
 		}
 	}
 
-	if len(redactKeys) > 0 {
-		// An unescaped '#' in a secret query value starts a fragment.
-		u.Fragment = ""
-		u.RawFragment = ""
-		// URL.Query skips undecodable pairs, which may hide a split context.
+	if len(queryKeys) > 0 {
+		// URL.Query skips undecodable pairs, which may hide a split secret.
 		values, err := url.ParseQuery(u.RawQuery)
 		if err != nil {
 			u.RawQuery = ""
@@ -4302,9 +4334,12 @@ func RedactURL(str string) string {
 			// see below on why we normalize key
 			// https://github.com/pingcap/tidb/blob/a7c0d95f16ea2582bb569278c3f829403e6c3a7e/br/pkg/storage/parse.go#L163
 			normalizedKey := strings.ToLower(strings.ReplaceAll(k, "_", "-"))
-			if _, ok := redactKeys[normalizedKey]; ok {
-				// An unescaped '&' in a raw JSON context splits it, and the rest
-				// becomes a parameter that cannot be identified as secret.
+			if redact, ok := queryKeys[normalizedKey]; !ok {
+				values.Del(k)
+			} else if redact {
+				// An unescaped '&' can split the JSON context into an allowlisted
+				// non-secret key (e.g. region), exposing the rest of the context.
+				// Drop the whole query if any context value is invalid JSON.
 				if normalizedKey == "sse-kms-context" && slices.ContainsFunc(vs, func(v string) bool {
 					return !json.Valid([]byte(v))
 				}) {
@@ -4316,6 +4351,9 @@ func RedactURL(str string) string {
 		}
 		// In go1.25.5, url.Values.Encode() will sort the keys.
 		u.RawQuery = values.Encode()
+	} else {
+		u.RawQuery = ""
+		u.ForceQuery = false
 	}
 	return u.String()
 }
@@ -4379,6 +4417,35 @@ func (n *CancelDistributionJobStmt) Restore(ctx *format.RestoreCtx) error {
 	ctx.WriteKeyWord("CANCEL DISTRIBUTION JOB ")
 	ctx.WritePlainf("%d", n.JobID)
 	return nil
+}
+
+// RepairAffinityTableGroupStmt is a synchronous admin statement to repair the PD affinity groups
+// of an affinity table group without running a persisted DDL job.
+type RepairAffinityTableGroupStmt struct {
+	stmtNode
+
+	GroupName CIStr
+	Force     bool
+}
+
+// Restore implements Node interface.
+func (n *RepairAffinityTableGroupStmt) Restore(ctx *format.RestoreCtx) error {
+	ctx.WriteKeyWord("ADMIN REPAIR AFFINITY TABLE GROUP ")
+	ctx.WriteName(n.GroupName.O)
+	if n.Force {
+		ctx.WriteKeyWord(" FORCE")
+	}
+	return nil
+}
+
+// Accept implements Node Accept interface.
+func (n *RepairAffinityTableGroupStmt) Accept(v Visitor) (Node, bool) {
+	newNode, skipChildren := v.Enter(n)
+	if skipChildren {
+		return v.Leave(newNode)
+	}
+	n = newNode.(*RepairAffinityTableGroupStmt)
+	return v.Leave(n)
 }
 
 // Ident is the table identifier composed of schema name and table name.
@@ -4625,11 +4692,25 @@ func (n *TableOptimizerHint) Restore(ctx *format.RestoreCtx) error {
 			}
 			ctx.WriteName(index.String())
 		}
-	case "use_index", "ignore_index", "use_index_merge", "force_index", "order_index", "no_order_index", "index_lookup_pushdown", "no_index_lookup_pushdown":
+	case "use_index", "ignore_index", "use_index_merge", "force_index", "order_index", "no_order_index",
+		"index_lookup_pushdown", "no_index_lookup_pushdown", "skip_scan":
 		n.Tables[0].Restore(ctx)
 		ctx.WritePlain(" ")
 		for i, index := range n.Indexes {
 			if i != 0 {
+				ctx.WritePlain(", ")
+			}
+			ctx.WriteName(index.String())
+		}
+	case "no_skip_scan":
+		if len(n.Tables) == 0 {
+			break
+		}
+		n.Tables[0].Restore(ctx)
+		for i, index := range n.Indexes {
+			if i == 0 {
+				ctx.WritePlain(" ")
+			} else {
 				ctx.WritePlain(", ")
 			}
 			ctx.WriteName(index.String())
@@ -5061,6 +5142,66 @@ func (n *QueryWatchTextOption) Accept(v Visitor) (Node, bool) {
 			return n, false
 		}
 		n.PatternExpr = node.(ExprNode)
+	}
+	return v.Leave(n)
+}
+
+// CompareMaterializedViewStmt is a statement to compare a materialized view with its source query snapshot.
+type CompareMaterializedViewStmt struct {
+	stmtNode
+	ViewName    *TableName
+	AsOf        *AsOfClause
+	OutputTable *TableName
+}
+
+// Restore implements Node interface.
+func (n *CompareMaterializedViewStmt) Restore(ctx *format.RestoreCtx) error {
+	ctx.WriteKeyWord("COMPARE MATERIALIZED VIEW ")
+	if err := n.ViewName.Restore(ctx); err != nil {
+		return errors.Annotate(err, "An error occurred while restore CompareMaterializedViewStmt.ViewName")
+	}
+	if n.AsOf != nil {
+		ctx.WritePlain(" ")
+		if err := n.AsOf.Restore(ctx); err != nil {
+			return errors.Annotate(err, "An error occurred while restore CompareMaterializedViewStmt.AsOf")
+		}
+	}
+	if n.OutputTable != nil {
+		ctx.WriteKeyWord(" OUTPUT INTO TABLE ")
+		if err := n.OutputTable.Restore(ctx); err != nil {
+			return errors.Annotate(err, "An error occurred while restore CompareMaterializedViewStmt.OutputTable")
+		}
+	}
+	return nil
+}
+
+// Accept implements Node Accept interface.
+func (n *CompareMaterializedViewStmt) Accept(v Visitor) (Node, bool) {
+	newNode, skipChildren := v.Enter(n)
+	if skipChildren {
+		return v.Leave(newNode)
+	}
+	n = newNode.(*CompareMaterializedViewStmt)
+	if n.ViewName != nil {
+		node, ok := n.ViewName.Accept(v)
+		if !ok {
+			return n, false
+		}
+		n.ViewName = node.(*TableName)
+	}
+	if n.AsOf != nil {
+		node, ok := n.AsOf.Accept(v)
+		if !ok {
+			return n, false
+		}
+		n.AsOf = node.(*AsOfClause)
+	}
+	if n.OutputTable != nil {
+		node, ok := n.OutputTable.Accept(v)
+		if !ok {
+			return n, false
+		}
+		n.OutputTable = node.(*TableName)
 	}
 	return v.Leave(n)
 }

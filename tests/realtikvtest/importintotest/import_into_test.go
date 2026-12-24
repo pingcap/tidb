@@ -44,6 +44,7 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor"
 	"github.com/pingcap/tidb/pkg/dxf/importinto"
+	"github.com/pingcap/tidb/pkg/dxf/importinto/taskkey"
 	"github.com/pingcap/tidb/pkg/executor/importer"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/ingestor/ingestctrl"
@@ -106,7 +107,6 @@ func (s *mockGCSSuite) TestImportIntoPrivilegePositiveCase() {
 	s.tk.MustQuery(sql)
 	s.tk.MustQuery("select * from t").Check(testkit.Rows("1 test1 11", "2 test2 22"))
 	if kerneltype.IsClassic() {
-		// works even SEM enabled
 		sem.Enable()
 		s.T().Cleanup(func() {
 			sem.Disable()
@@ -114,7 +114,11 @@ func (s *mockGCSSuite) TestImportIntoPrivilegePositiveCase() {
 		s.NoError(s.tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
 		s.tk.MustExec("truncate table t")
 		s.NoError(s.tk.Session().Auth(&auth.UserIdentity{Username: "test_import_into", Hostname: "localhost"}, nil, nil, nil))
-		s.tk.MustQuery(sql)
+		s.ErrorIs(s.tk.ExecToErr(sql), plannererrors.ErrNotSupportedWithSem)
+		// Route the default GCS client to this test's emulator without allowing
+		// an explicit loopback endpoint under SEM.
+		s.T().Setenv("STORAGE_EMULATOR_HOST", s.server.URL())
+		s.tk.MustQuery("import into t FROM 'gs://privilege-test/db.tbl.*.csv'")
 		s.tk.MustQuery("select * from t").Check(testkit.Rows("1 test1 11", "2 test2 22"))
 
 		sem.Disable()
@@ -919,7 +923,7 @@ func (s *mockGCSSuite) TestColumnsAndUserVars() {
 func (s *mockGCSSuite) checkTaskMetaRedacted(jobID int64) {
 	taskManager, err := storage.GetTaskManager()
 	s.NoError(err)
-	taskKey := importinto.TaskKey(jobID)
+	taskKey := taskkey.ForJob(jobID)
 	ctx := context.Background()
 	ctx = util.WithInternalSourceType(ctx, "taskManager")
 	task, err2 := taskManager.GetTaskByKeyWithHistory(ctx, taskKey)
@@ -1453,7 +1457,7 @@ func (s *mockGCSSuite) TestImportIntoWithMockDataSize() {
 	defer setAmplifyFactorFn(1)
 	s.tk.MustExec("create table t (a int, b int);")
 	checkResourceParamFn := func(jobID int64, thread, maxNode int) {
-		taskKey := importinto.TaskKey(jobID)
+		taskKey := taskkey.ForJob(jobID)
 		taskRows := s.tk.MustQuery(`
 			with global_tasks as (
 				select id, max_node_count from mysql.tidb_global_task where task_key = ?

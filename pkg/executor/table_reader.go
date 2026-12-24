@@ -206,6 +206,8 @@ type TableReaderExecutor struct {
 
 	// pkRangeProber, when set, narrows the key ranges to read. See pkRangeProber.
 	pkRangeProber *pkRangeProber
+	// isFTS selects the worker discovery route for this scan.
+	isFTS bool
 }
 
 // Table implements the dataSourceExecutor interface.
@@ -275,7 +277,7 @@ func (e *TableReaderExecutor) Open(ctx context.Context) error {
 		}
 		// Rebuild groupedRanges if it was originally set
 		if len(e.groupByColIdxs) != 0 {
-			e.groupedRanges, err = plannercore.GroupRangesByCols(e.ranges, e.groupByColIdxs)
+			e.groupedRanges, err = plannercore.GroupRangesByCols(e.ranges, e.groupByColIdxs, nil)
 			if err != nil {
 				return err
 			}
@@ -354,10 +356,20 @@ func (e *TableReaderExecutor) Open(ctx context.Context) error {
 		e.resultHandler.open(nil, firstResult)
 		return nil
 	}
+	// Each call to buildRespForGroupedRanges replaces e.kvRanges. Preserve the first part so
+	// UnionScan can read transaction-local rows from both sides of the unsigned handle boundary.
+	firstKVRanges := e.kvRanges
 	var secondResult distsql.SelectResult
 	secondResult, err = e.buildRespForGroupedRanges(ctx, secondPartGroupedRanges)
 	if err != nil {
 		return err
+	}
+	// The split follows scan order, but UnionScan reverses the ranges for descending scans.
+	// Keep the two parts in ascending handle order before passing them to UnionScan.
+	if e.desc {
+		e.kvRanges = append(e.kvRanges, firstKVRanges...)
+	} else {
+		e.kvRanges = append(firstKVRanges, e.kvRanges...)
 	}
 	e.resultHandler.open(firstResult, secondResult)
 	return nil
@@ -414,6 +426,13 @@ func (e *TableReaderExecutor) Close() error {
 		err = e.resultHandler.Close()
 	}
 	e.kvRanges = e.kvRanges[:0]
+	if e.corColInAccess {
+		// ResolveCorrelatedColumns stores rebuilt bounds in the scan as well
+		// as the reader. Drop all aliases after the results have closed.
+		e.ranges = nil
+		e.groupedRanges = nil
+		e.plans[0].(*physicalop.PhysicalTableScan).Ranges = nil
+	}
 	if e.dummy {
 		return nil
 	}
@@ -550,6 +569,7 @@ func (e *TableReaderExecutor) buildKVReqSeparately(ctx context.Context, ranges [
 			SetStoreType(e.storeType).
 			SetPaging(e.paging).
 			SetAllowBatchCop(e.batchCop).
+			SetRequiresFTS(e.isFTS).
 			SetClosestReplicaReadAdjuster(newClosestReadAdjuster(e.dctx, &reqBuilder.Request, e.netDataSize)).
 			SetConnIDAndConnAlias(e.dctx.ConnectionID, e.dctx.SessionAlias).
 			Build()
@@ -591,6 +611,7 @@ func (e *TableReaderExecutor) buildKVReqForPartitionTableScan(ctx context.Contex
 		SetStoreType(e.storeType).
 		SetPaging(e.paging).
 		SetAllowBatchCop(e.batchCop).
+		SetRequiresFTS(e.isFTS).
 		SetClosestReplicaReadAdjuster(newClosestReadAdjuster(e.dctx, &reqBuilder.Request, e.netDataSize)).
 		SetConnIDAndConnAlias(e.dctx.ConnectionID, e.dctx.SessionAlias).
 		Build()
@@ -641,6 +662,7 @@ func (e *TableReaderExecutor) buildKVReq(ctx context.Context, ranges []*ranger.R
 		SetMemTracker(e.memTracker).
 		SetStoreType(e.storeType).
 		SetAllowBatchCop(e.batchCop).
+		SetRequiresFTS(e.isFTS).
 		SetClosestReplicaReadAdjuster(newClosestReadAdjuster(e.dctx, &reqBuilder.Request, e.netDataSize)).
 		SetPaging(e.paging).
 		SetConnIDAndConnAlias(e.dctx.ConnectionID, e.dctx.SessionAlias)

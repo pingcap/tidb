@@ -44,23 +44,29 @@ const (
 	FeatureIDAutoPreSplit = "auto_presplit"
 	// FeatureIDAffinity is the `Affinity` feature.
 	FeatureIDAffinity = "affinity"
+	// FeatureIDAffinityPolicy gates ALTER TABLE statements that set a balance policy.
+	FeatureIDAffinityPolicy = "affinity_policy"
 	// FeatureIDSplitRegion is the `region split` feature.
 	FeatureIDSplitRegion = "region_split"
+	// FeatureIDAffinityTableGroup is the `affinity table group` feature.
+	FeatureIDAffinityTableGroup = "affinity_table_group"
 )
 
 var featureIDs = map[string]struct{}{
-	FeatureIDAutoRandom:     {},
-	FeatureIDAutoIDCache:    {},
-	FeatureIDAutoRandomBase: {},
-	FeatureIDClusteredIndex: {},
-	FeatureIDForceAutoInc:   {},
-	FeatureIDPlacement:      {},
-	FeatureIDTTL:            {},
-	FeatureIDGlobalIndex:    {},
-	FeatureIDPreSplit:       {},
-	FeatureIDAutoPreSplit:   {},
-	FeatureIDAffinity:       {},
-	FeatureIDSplitRegion:    {},
+	FeatureIDAutoRandom:         {},
+	FeatureIDAutoIDCache:        {},
+	FeatureIDAutoRandomBase:     {},
+	FeatureIDClusteredIndex:     {},
+	FeatureIDForceAutoInc:       {},
+	FeatureIDPlacement:          {},
+	FeatureIDTTL:                {},
+	FeatureIDGlobalIndex:        {},
+	FeatureIDPreSplit:           {},
+	FeatureIDAutoPreSplit:       {},
+	FeatureIDAffinity:           {},
+	FeatureIDAffinityPolicy:     {},
+	FeatureIDSplitRegion:        {},
+	FeatureIDAffinityTableGroup: {},
 }
 
 // CanParseFeature is used to check if a feature can be parsed.

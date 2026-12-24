@@ -16,6 +16,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -26,6 +27,7 @@ import (
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/lightning/importdef"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -87,6 +89,8 @@ type MViewDeltaMerge struct {
 	GroupKeyMVOffsets           []int
 	CountStarMVOffset           int
 	AggInfos                    []mview.AggInfo
+	// RegisteredMLogIDs is the immutable input-log baseline captured before execution.
+	RegisteredMLogIDs []int64 `plan-cache-clone:"shallow"`
 	// MLogEmpty means the optimizer proved that the mlog input produces no rows.
 	// MIN/MAX recomputation is unreachable, so its lookup template can be omitted.
 	MLogEmpty bool
@@ -118,7 +122,8 @@ func (p *MViewDeltaMerge) MemoryUsage() (sum int64) {
 		return
 	}
 
-	sum = p.SimpleSchemaProducer.MemoryUsage() + size.SizeOfInterface*4 + size.SizeOfInt64*3 + size.SizeOfPointer + size.SizeOfInt*4 + size.SizeOfSlice*5 + size.SizeOfBool
+	sum = p.SimpleSchemaProducer.MemoryUsage() + size.SizeOfInterface*4 + size.SizeOfInt64*3 + size.SizeOfPointer + size.SizeOfInt*4 + size.SizeOfSlice*6 + size.SizeOfBool
+	sum += int64(cap(p.RegisteredMLogIDs)) * size.SizeOfInt64
 	sum += int64(cap(p.GroupKeyMVOffsets)) * size.SizeOfInt
 	sum += int64(cap(p.AggInfos)) * size.SizeOfInterface
 	sum += int64(cap(p.FullUpdateKeyOff2IdxOff)) * size.SizeOfInt
@@ -181,6 +186,8 @@ func formatMViewDeltaMergeAggKind(kind mview.AggKind) string {
 		return "count"
 	case mview.AggSum:
 		return "sum"
+	case mview.AggAvg:
+		return "avg"
 	case mview.AggMin:
 		return "min"
 	case mview.AggMax:
@@ -202,6 +209,9 @@ type MViewCompleteDeltaApply struct {
 	CurrentHandleCols        util.HandleCols
 	CurrentRowInputColIDs    []int
 	RecomputedRowInputColIDs []int
+	// Executor construction overwrites these computation inputs on every retry.
+	RefreshReadTSO uint64
+	RefreshSources []model.MViewRefreshSource `plan-cache-clone:"shallow"`
 }
 
 // ExplainInfo returns the row-diff layout used by the complete delta-apply operator.
@@ -225,7 +235,8 @@ func (p *MViewCompleteDeltaApply) MemoryUsage() (sum int64) {
 		return
 	}
 
-	sum = p.SimpleSchemaProducer.MemoryUsage() + size.SizeOfInterface*2 + size.SizeOfInt64 + size.SizeOfInt*3 + size.SizeOfSlice*3
+	sum = p.SimpleSchemaProducer.MemoryUsage() + size.SizeOfInterface*2 + size.SizeOfInt64 + size.SizeOfUint64 + size.SizeOfInt*3 + size.SizeOfSlice*4
+	sum += int64(cap(p.RefreshSources)) * size.SizeOfInt64 * 2
 	sum += int64(cap(p.GroupKeyMVOffsets)) * size.SizeOfInt
 	sum += int64(cap(p.CurrentRowInputColIDs)) * size.SizeOfInt
 	sum += int64(cap(p.RecomputedRowInputColIDs)) * size.SizeOfInt
@@ -591,14 +602,13 @@ type AnalyzeInfo struct {
 	PartitionName string
 	TableID       statistics.AnalyzeTableID
 	StatsVersion  int
-	V2Options     *V2AnalyzeOptions
 }
 
 // V2AnalyzeOptions is used to hold analyze options information.
 type V2AnalyzeOptions struct {
 	PhyTableID  int64
 	RawOpts     map[ast.AnalyzeOptionType]uint64
-	FilledOpts  map[ast.AnalyzeOptionType]uint64
+	FilledOpts  statistics.AnalyzeOptions
 	ResetOpts   map[ast.AnalyzeOptionType]struct{}
 	ColChoice   ast.ColumnChoice
 	ColumnList  []*model.ColumnInfo
@@ -627,9 +637,10 @@ type AnalyzeIndexTask struct {
 type Analyze struct {
 	physicalop.SimpleSchemaProducer
 
-	ColTasks []AnalyzeColumnsTask
-	IdxTasks []AnalyzeIndexTask
-	Opts     map[ast.AnalyzeOptionType]uint64
+	ColTasks            []AnalyzeColumnsTask
+	IdxTasks            []AnalyzeIndexTask
+	Opts                statistics.AnalyzeOptions
+	SampledNDVThreshold int64
 	// OptionsMap is used to store the options for each partition.
 	OptionsMap map[int64]V2AnalyzeOptions
 }
@@ -704,12 +715,11 @@ type UnlockStats struct {
 // PlanReplayer represents a plan replayer plan.
 type PlanReplayer struct {
 	physicalop.SimpleSchemaProducer
-	ExecStmt          ast.StmtNode
-	StmtList          []string // For PLAN REPLAYER DUMP EXPLAIN ( "sql1", "sql2", ... )
-	Analyze           bool
-	Load              bool
-	File              string
-	HistoricalStatsTS uint64
+	ExecStmt ast.StmtNode
+	StmtList []string // For PLAN REPLAYER DUMP EXPLAIN ( "sql1", "sql2", ... )
+	Analyze  bool
+	Load     bool
+	File     string
 
 	Capture    bool
 	Remove     bool
@@ -796,51 +806,7 @@ type SelectInto struct {
 
 	TargetPlan base.Plan
 	IntoOpt    *ast.SelectIntoOption
-	LineFieldsInfo
-}
-
-// LineFieldsInfo used in load-data/select-into/index-advise stmt.
-type LineFieldsInfo struct {
-	FieldsTerminatedBy string
-	FieldsEnclosedBy   string // length always <= 1, see parser.y
-	FieldsEscapedBy    string // length always <= 1, see parser.y
-	FieldsOptEnclosed  bool
-	LinesStartingBy    string
-	LinesTerminatedBy  string
-}
-
-// NewLineFieldsInfo new LineFieldsInfo from FIELDS/LINES info.
-func NewLineFieldsInfo(fieldsInfo *ast.FieldsClause, linesInfo *ast.LinesClause) LineFieldsInfo {
-	e := LineFieldsInfo{
-		FieldsTerminatedBy: "\t",
-		FieldsEnclosedBy:   "",
-		FieldsEscapedBy:    "\\",
-		FieldsOptEnclosed:  false,
-		LinesStartingBy:    "",
-		LinesTerminatedBy:  "\n",
-	}
-
-	if fieldsInfo != nil {
-		if fieldsInfo.Terminated != nil {
-			e.FieldsTerminatedBy = *fieldsInfo.Terminated
-		}
-		if fieldsInfo.Enclosed != nil {
-			e.FieldsEnclosedBy = *fieldsInfo.Enclosed
-		}
-		if fieldsInfo.Escaped != nil {
-			e.FieldsEscapedBy = *fieldsInfo.Escaped
-		}
-		e.FieldsOptEnclosed = fieldsInfo.OptEnclosed
-	}
-	if linesInfo != nil {
-		if linesInfo.Starting != nil {
-			e.LinesStartingBy = *linesInfo.Starting
-		}
-		if linesInfo.Terminated != nil {
-			e.LinesTerminatedBy = *linesInfo.Terminated
-		}
-	}
-	return e
+	importdef.LineFieldsInfo
 }
 
 // ExplainInfoForEncode store explain info for JSON encode
@@ -933,14 +899,21 @@ func JSONToString(j []*ExplainInfoForEncode) (string, error) {
 type Explain struct {
 	physicalop.SimpleSchemaProducer
 
-	TargetPlan       base.Plan
-	Format           string
-	Analyze          bool
-	Explore          bool   // EXPLAIN EXPLORE statement
-	SQLDigest        string // "EXPLAIN EXPLORE <sql_digest>"
-	ReplayerFile     string // "EXPLAIN EXPLORE REPLAYER <replayer_file_path>"
-	ExecStmt         ast.StmtNode
-	RuntimeStatsColl *execdetails.RuntimeStatsColl
+	TargetPlan base.Plan
+	Format     string
+	Analyze    bool
+	Explore    bool // EXPLAIN EXPLORE statement
+	// relevantOptVars and relevantOptFixes are the optimizer variables and fix controls that the
+	// optimizer consulted for the statement, sorted. Only recorded for "EXPLAIN FORMAT='vars'".
+	relevantOptVars  []string
+	relevantOptFixes []uint64
+	// relevantOptFixDefaults maps each relevant fix control to the default(s) it was read with.
+	relevantOptFixDefaults  map[uint64]string
+	relevantOptVarsRecorded bool
+	SQLDigest               string // "EXPLAIN EXPLORE <sql_digest>"
+	ReplayerFile            string // "EXPLAIN EXPLORE REPLAYER <replayer_file_path>"
+	ExecStmt                ast.StmtNode
+	RuntimeStatsColl        *execdetails.RuntimeStatsColl
 
 	Rows            [][]string
 	BriefBinaryPlan string
@@ -974,6 +947,9 @@ func GetBriefBinaryPlan(p base.Plan) string {
 	// Get plan context and statement context
 	planCtx := plan.SCtx()
 	if planCtx == nil {
+		return ""
+	}
+	if planCtx.GetSessionVars().StmtCtx.ReadsMaskedColumn {
 		return ""
 	}
 	flat := FlattenPhysicalPlan(plan, true)
@@ -1041,6 +1017,8 @@ func (e *Explain) prepareSchema() error {
 		fieldNames = []string{"binary plan"}
 	case format == types.ExplainFormatTiDBJSON:
 		fieldNames = []string{"TiDB_JSON"}
+	case format == types.ExplainFormatVars:
+		fieldNames = []string{"type", "name", "value", "default"}
 	case format == types.ExplainFormatRU:
 		// TODO: Populate RU-specific columns after per-operator RU attribution is available.
 		fieldNames = []string{"id", "task", "actRows", "selfRU", "cumRU", "cumRU%", "detail"}
@@ -1118,6 +1096,39 @@ func (e *Explain) renderResultForExplore() error {
 	return nil
 }
 
+// renderResultForVars lists the optimizer variables and fix controls that are relevant to the
+// statement, with their current and default values. A fix control has no registered default: the
+// default is the one the optimizer applied where it read the fix, and a fix that is read with
+// different defaults in different places lists all of them. A fix control that is not set in
+// tidb_opt_fix_control runs at its default, so its value is the same as its default.
+func (e *Explain) renderResultForVars() error {
+	if !e.relevantOptVarsRecorded {
+		return errors.Errorf("'explain format=%v' is not supported for this statement", types.ExplainFormatVars)
+	}
+	vars := e.SCtx().GetSessionVars()
+	for _, name := range e.relevantOptVars {
+		val, err := vars.GetSessionOrGlobalSystemVar(context.Background(), name)
+		if err != nil {
+			return err
+		}
+		var def string
+		if sv := variable.GetSysVar(name); sv != nil {
+			def = sv.Value
+		}
+		e.Rows = append(e.Rows, []string{"variable", name, val, def})
+	}
+	fixControls := vars.GetOptimizerFixControlMap()
+	for _, fixID := range e.relevantOptFixes {
+		def := e.relevantOptFixDefaults[fixID]
+		val, ok := fixControls[fixID]
+		if !ok {
+			val = def
+		}
+		e.Rows = append(e.Rows, []string{"fix_control", strconv.FormatUint(fixID, 10), val, def})
+	}
+	return nil
+}
+
 func (e *Explain) shouldDecodeBriefBinaryPlan() bool {
 	if e.BriefBinaryPlan == "" {
 		return false
@@ -1135,6 +1146,10 @@ func (e *Explain) shouldDecodeBriefBinaryPlan() bool {
 func (e *Explain) RenderResult() error {
 	if e.Explore {
 		return e.renderResultForExplore()
+	}
+
+	if e.Format == types.ExplainFormatVars {
+		return e.renderResultForVars()
 	}
 
 	if e.TargetPlan == nil {
@@ -1927,6 +1942,13 @@ func IsPointGetWithPKOrUniqueKeyByAutoCommit(vars *variable.SessionVars, p base.
 
 	// check plan
 	if proj, ok := p.(*physicalop.PhysicalProjection); ok {
+		for _, expr := range proj.Exprs {
+			if hasSequenceWrite(expr) {
+				// Sequence mutations use an independent metadata transaction.
+				// Keep a real session start TS so database read-only can drain it.
+				return false
+			}
+		}
 		p = proj.Children()[0]
 	}
 
@@ -1968,6 +1990,22 @@ func IsPointGetWithPKOrUniqueKeyByAutoCommit(vars *variable.SessionVars, p base.
 	}
 }
 
+func hasSequenceWrite(expr expression.Expression) bool {
+	function, ok := expr.(*expression.ScalarFunction)
+	if !ok {
+		return false
+	}
+	if function.FuncName.L == ast.NextVal || function.FuncName.L == ast.SetVal {
+		return true
+	}
+	for _, arg := range function.GetArgs() {
+		if hasSequenceWrite(arg) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsAutoCommitTxn checks if session is in autocommit mode and not InTxn
 // used for fast plan like point get
 func IsAutoCommitTxn(vars *variable.SessionVars) bool {
@@ -1977,4 +2015,34 @@ func IsAutoCommitTxn(vars *variable.SessionVars) bool {
 // AdminShowBDRRole represents a show bdr role plan.
 type AdminShowBDRRole struct {
 	physicalop.SimpleSchemaProducer
+}
+
+// CompareMaterializedView represents a "COMPARE MATERIALIZED VIEW ..." plan.
+type CompareMaterializedView struct {
+	physicalop.SimpleSchemaProducer
+
+	Statement *ast.CompareMaterializedViewStmt
+}
+
+// GetExplainRowsForPlan renders a row-format snapshot in the plan owner session.
+func GetExplainRowsForPlan(plan base.Plan) (rows [][]string) {
+	explain := &Explain{
+		TargetPlan: plan,
+		Format:     types.ExplainFormatROW,
+		Analyze:    false,
+	}
+	if plan != nil {
+		explain.SetSCtx(plan.SCtx())
+		if sctx := plan.SCtx(); sctx != nil {
+			stmtCtx := sctx.GetSessionVars().StmtCtx
+			inExplain, format := stmtCtx.InExplainStmt, stmtCtx.ExplainFormat
+			defer func() {
+				stmtCtx.InExplainStmt, stmtCtx.ExplainFormat = inExplain, format
+			}()
+		}
+	}
+	if err := explain.RenderResult(); err != nil {
+		return rows
+	}
+	return explain.Rows
 }

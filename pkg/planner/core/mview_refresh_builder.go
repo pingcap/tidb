@@ -47,6 +47,20 @@ func (b *PlanBuilder) buildRefreshMaterializedView(_ context.Context, stmt *ast.
 	if dbName == "" {
 		return nil, plannererrors.ErrNoDB
 	}
+	if stmt.Type == ast.RefreshMaterializedViewTypeComplete &&
+		stmt.CompleteType == ast.RefreshMaterializedViewCompleteTypeOutOfPlace {
+		schemaCIStr := ast.NewCIStr(dbName)
+		if b.is != nil {
+			if tblInfo, err := b.is.TableInfoByName(schemaCIStr, stmt.ViewName.Name); err == nil && tblInfo != nil {
+				b.tableModeCheckTables = append(b.tableModeCheckTables, tblInfo)
+			}
+		}
+		if latestIS := b.ctx.GetLatestISWithoutSessExt(); latestIS != nil && latestIS.SchemaMetaVersion() > 0 {
+			if tblInfo, err := latestIS.TableInfoByName(schemaCIStr, stmt.ViewName.Name); err == nil && tblInfo != nil {
+				b.tableModeCheckTables = append(b.tableModeCheckTables, tblInfo)
+			}
+		}
+	}
 	var authErr error
 	if user := b.ctx.GetSessionVars().User; user != nil {
 		authErr = plannererrors.ErrTableaccessDenied.GenWithStackByArgs(
@@ -125,8 +139,11 @@ func (b *PlanBuilder) buildRefreshMaterializedViewImplement(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	if txn == nil || !txn.Valid() || txn.StartTS() == 0 {
+	if txn == nil || !txn.Valid() {
 		return nil, errors.New("RefreshMaterializedViewImplementStmt: invalid transaction")
+	}
+	if txn.StartTS() == 0 {
+		return nil, errors.New("RefreshMaterializedViewImplementStmt: invalid transaction start tso")
 	}
 	sctx, ok := b.ctx.(sessionctx.Context)
 	if !ok {
@@ -221,8 +238,15 @@ func (b *PlanBuilder) buildRefreshMaterializedViewImplement(ctx context.Context,
 			fullSnapshot   *DataReaderSnapshot
 		)
 		if res.FullUpdateLookupTemplateSelect != nil && !mlogEmpty {
-			if res.FullUpdateLookupColumnCount <= 0 || len(res.FullUpdateLookupMVOffsets) != res.FullUpdateLookupColumnCount {
-				return nil, errors.New("mview full-update lookup template: invalid output column metadata")
+			if res.FullUpdateLookupColumnCount <= 0 {
+				return nil, errors.New("mview full-update lookup template: invalid output column count")
+			}
+			if len(res.FullUpdateLookupMVOffsets) != res.FullUpdateLookupColumnCount {
+				return nil, errors.Errorf(
+					"mview full-update lookup template: invalid mv-offset mapping length: got %d, expected %d",
+					len(res.FullUpdateLookupMVOffsets),
+					res.FullUpdateLookupColumnCount,
+				)
 			}
 			lookupIS := b.is
 			if stmt.TargetRefreshReadTSO > 0 {
@@ -268,6 +292,7 @@ func (b *PlanBuilder) buildRefreshMaterializedViewImplement(ctx context.Context,
 			fullInner, fullInnerCount, fullRanges, fullKeyMap, fullKeyResult, fullOutput = tmpl.InnerSource, tmpl.InnerColumnCount, tmpl.IndexRanges, tmpl.KeyOff2IdxOff, tmpl.KeyResultColIdxes, tmpl.OutputMVOffsets
 		}
 		plan := &MViewDeltaMerge{
+			RegisteredMLogIDs:     stmt.RegisteredMLogIDs,
 			Source:                source,
 			MLogEmpty:             mlogEmpty,
 			FullUpdateInnerSource: fullInner, FullUpdateInnerColumnCount: fullInnerCount,

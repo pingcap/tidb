@@ -15,8 +15,11 @@
 package expression
 
 import (
+	"encoding/json"
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/config/deploymode"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/cascades/base"
@@ -90,6 +93,61 @@ func TestExpressionSemanticEqual(t *testing.T) {
 	o1 := newFunctionWithMockCtx(ast.LogicOr, m1, p1)
 	o2 := newFunctionWithMockCtx(ast.LogicOr, p2, m2)
 	require.True(t, ExpressionsSemanticEqual(o1, o2))
+}
+
+func TestPredicateCompatibility(t *testing.T) {
+	ctx := mock.NewContext()
+	fn := func(name string, args ...Expression) Expression {
+		expr, err := NewFunctionBase(ctx, name, types.NewFieldType(mysql.TypeUnspecified), args...)
+		require.NoError(t, err)
+		return expr
+	}
+	col := func(id int64, tp byte, flags uint) *Column {
+		ft := types.NewFieldType(tp)
+		ft.AddFlag(flags)
+		return &Column{ID: id, UniqueID: ctx.AllocPlanColumnID(), RetType: ft}
+	}
+
+	a, b := col(1, mysql.TypeLong, 0), col(2, mysql.TypeLong, 0)
+	wideA, wideB := col(1, mysql.TypeLonglong, 0), col(2, mysql.TypeLonglong, 0)
+	unsignedA := col(1, mysql.TypeLonglong, mysql.UnsignedFlag)
+	notNullA := col(1, mysql.TypeLong, mysql.NotNullFlag|mysql.NoDefaultValueFlag)
+	one := newLonglong(1)
+	for _, op := range []string{ast.Plus, ast.Minus, ast.Mul} {
+		before, after := fn(op, a, b), fn(op, wideA, wideB)
+		require.True(t, IsPredicateCompatible(fn(ast.Abs, before), fn(ast.Abs, after)), op)
+		require.False(t, IsPredicateCompatible(before, fn(op, wideA, col(2, mysql.TypeLonglong, mysql.UnsignedFlag))), op)
+		require.False(t, IsPredicateCompatible(before, fn(op, unsignedA, b)), op)
+		require.False(t, IsPredicateCompatible(after, before), op)
+		require.False(t, IsPredicateCompatible(fn(op, notNullA, b), after), op)
+	}
+	for _, op := range []string{ast.EQ, ast.NE, ast.NullEQ, ast.LT, ast.LE, ast.GT, ast.GE} {
+		require.True(t, IsPredicateCompatible(fn(op, a, b), fn(op, wideA, wideB)), op)
+		require.True(t, IsPredicateCompatible(fn(op, notNullA, one), fn(op, a, one)), op)
+	}
+	// A comparison can become nullable without changing its truth value on
+	// existing rows, but this does not allow arbitrary bare-column filters.
+	negated := func(c *Column) Expression {
+		return fn(ast.UnaryNot, fn(ast.LogicOr, fn(ast.GT, c, one), fn(ast.IsNull, b)))
+	}
+	require.True(t, IsPredicateCompatible(negated(notNullA), negated(a)))
+	require.False(t, IsPredicateCompatible(fn(ast.UnaryNot, notNullA), fn(ast.UnaryNot, a)))
+	require.True(t, IsPredicateCompatible(fn(ast.IsNull, a), fn(ast.IsNull, wideA)))
+	require.False(t, IsPredicateCompatible(fn(ast.IsNull, notNullA), fn(ast.IsNull, wideA)))
+	require.False(t, IsPredicateCompatible(fn(ast.Abs, a), fn(ast.Abs, wideA)))
+	require.False(t, IsPredicateCompatible(fn(ast.GT, a, one), fn(ast.GT, wideB, one)))
+	require.False(t, IsPredicateCompatible(fn(ast.GT, a, one), fn(ast.GT, wideA, newLonglong(2))))
+	require.False(t, IsPredicateCompatible(fn(ast.GT, a, one), fn(ast.LT, wideA, one)))
+	require.False(t, IsPredicateCompatible(fn(ast.GT, a, one), fn(ast.GT, col(1, mysql.TypeDouble, 0), one)))
+
+	s := col(1, mysql.TypeVarchar, 0)
+	s.RetType.SetFlen(8)
+	longer := col(1, mysql.TypeVarchar, 0)
+	longer.RetType.SetFlen(16)
+	lit := newString("abc", s.RetType.GetCollate())
+	require.True(t, IsPredicateCompatible(fn(ast.EQ, s, lit), fn(ast.EQ, longer, lit)))
+	require.True(t, IsPredicateCompatible(fn(ast.IsNull, s), fn(ast.IsNull, longer)))
+	require.False(t, IsPredicateCompatible(fn(ast.Length, s), fn(ast.Length, longer)))
 }
 
 func TestScalarFunction(t *testing.T) {
@@ -176,6 +234,130 @@ func TestColumnSubstituteGroupingCleansHashCode(t *testing.T) {
 	require.False(t, ExpressionsSemanticEqual(origSF, got))
 }
 
+func TestFTSMatchWordParserArgument(t *testing.T) {
+	setupStarterFTSTest(t)
+	ctx := mock.NewContext()
+	column := &Column{ID: 11, UniqueID: 21, RetType: types.NewFieldType(mysql.TypeVarchar)}
+	newMatchWord := func(col *Column, parserName string) *ScalarFunction {
+		t.Helper()
+		parserArg, err := NewFTSParserArg([]string{parserName})
+		require.NoError(t, err)
+		require.Equal(t, ASCII, parserArg.Repertoire())
+		require.Equal(t, mysql.DefaultCharset, parserArg.RetType.GetCharset())
+		require.Equal(t, CoercibilityCoercible, parserArg.Coercibility())
+		fn, err := NewFunction(ctx, ast.FTSMatchWord, types.NewFieldType(mysql.TypeDouble), NewStrConst("hello"), col, parserArg)
+		require.NoError(t, err)
+		return fn.(*ScalarFunction)
+	}
+
+	t.Run("legacy two-argument call uses the default parser", func(t *testing.T) {
+		legacy, err := NewFunction(ctx, ast.FTSMatchWord, types.NewFieldType(mysql.TypeDouble), NewStrConst("hello"), column)
+		require.NoError(t, err)
+		parserArg, err := NewFTSParserArg([]string{""})
+		require.NoError(t, err)
+		withDefault, err := NewFunction(ctx, ast.FTSMatchWord, types.NewFieldType(mysql.TypeDouble), NewStrConst("hello"), column, parserArg)
+		require.NoError(t, err)
+		require.True(t, withDefault.Equals(legacy))
+		require.NoError(t, VerifyArgsWrapper(ast.FTSMatchWord, 2))
+		require.Error(t, VerifyArgsWrapper(ast.FTSMatchWord, 1))
+	})
+
+	standard := newMatchWord(column, "STANDARD")
+	ngram := newMatchWord(column, "NGRAM")
+	require.False(t, standard.Equal(ctx, ngram))
+	require.False(t, standard.Equals(ngram))
+	require.NotEqual(t, standard.HashCode(), ngram.HashCode())
+	require.NotEqual(t, standard.CanonicalHashCode(), ngram.CanonicalHashCode())
+	hash64 := func(sf *ScalarFunction) uint64 {
+		h := base.NewHashEqualer()
+		sf.Hash64(h)
+		return h.Sum64()
+	}
+	require.NotEqual(t, hash64(standard), hash64(ngram))
+	for _, equivalent := range []*ScalarFunction{standard.Clone().(*ScalarFunction), newMatchWord(column, "STANDARD_V1")} {
+		require.True(t, standard.Equal(ctx, equivalent))
+		require.True(t, standard.Equals(equivalent))
+		require.Equal(t, standard.HashCode(), equivalent.HashCode())
+		require.Equal(t, standard.CanonicalHashCode(), equivalent.CanonicalHashCode())
+		require.Equal(t, hash64(standard), hash64(equivalent))
+	}
+
+	rebuilt, err := EvaluateExprWithNull(ctx, NewSchema(), standard, false)
+	require.NoError(t, err)
+	require.True(t, standard.Equals(rebuilt))
+	for _, charset := range []string{"gbk", "latin1"} {
+		t.Run(charset, func(t *testing.T) {
+			col := column.Clone().(*Column)
+			col.RetType = types.NewFieldTypeWithCollation(mysql.TypeVarchar, charset+"_bin", 10)
+			original := newMatchWord(col, "STANDARD")
+			replacement := col.Clone().(*Column)
+			replacement.UniqueID++
+			substituted := ColumnSubstitute(ctx, original, NewSchema(col), []Expression{replacement})
+			info := InterpretFullTextSearchExpr(substituted)
+			require.NotNil(t, info)
+			require.Equal(t, replacement.UniqueID, info.Columns[0].UniqueID)
+			require.Equal(t, "STANDARD_V1", info.Clause.Fields[0].IndexField)
+		})
+	}
+
+	for _, names := range [][]string{nil, {"", ""}} {
+		arg, err := NewFTSParserArg(names)
+		require.NoError(t, err)
+		require.Empty(t, arg.Value.GetString())
+	}
+	for _, invalid := range []string{"STANDARD", "unknown", "STANDARD_V1,", ","} {
+		_, err := NewFunction(ctx, ast.FTSMatchWord, standard.RetType, NewStrConst("hello"), column, NewStrConst(invalid))
+		require.Error(t, err)
+	}
+	_, err = NewFTSParserArg([]string{"not a parser"})
+	require.Error(t, err)
+
+	// Each nested FTS leaf consumes its own selectors. The wire children
+	// retain the query and column, and Val carries the bound analyzers.
+	root := NewFunctionInternal(ctx, ast.LogicAnd, types.NewFieldType(mysql.TypeTiny), standard, ngram)
+	clauses := map[*ScalarFunction]*QueryClause{
+		standard: InterpretFullTextSearchExpr(standard).Clause,
+		ngram:    InterpretFullTextSearchExpr(ngram).Clause,
+	}
+	wire, err := FTSQueryExpressionToPB(ctx, &mock.Client{}, root, clauses)
+	require.NoError(t, err)
+	require.Len(t, wire.Children, 2)
+	for i, name := range []string{"STANDARD_V1", "NGRAM_V1"} {
+		leaf := wire.Children[i]
+		require.Equal(t, tipb.ScalarFuncSig_FTSMatchWord, leaf.Sig)
+		require.Len(t, leaf.Children, 2)
+		clause, err := DecodeFTSQueryClause(*leaf)
+		require.NoError(t, err)
+		require.Equal(t, name, clause.Fields[0].IndexField)
+	}
+}
+
+func TestMatchFTSQueryPBAndMarkFiltersAcceptsMatchWordRoot(t *testing.T) {
+	newMatch := func(query string) *tipb.Expr {
+		clause, err := json.Marshal(QueryClause{
+			Version:   FTSQueryClauseVersion,
+			ScoreMode: FtsScoreModeInherit,
+			Query:     query,
+			Fields:    []QueryField{{ColID: 1, IndexField: "STANDARD_V1"}},
+		})
+		require.NoError(t, err)
+		return &tipb.Expr{
+			Tp:  tipb.ExprType_ScalarFunc,
+			Sig: tipb.ScalarFuncSig_FTSMatchWord,
+			Val: clause,
+		}
+	}
+
+	root := newMatch("foo")
+	matchCount, ok := matchFTSQueryPBAndMarkFilters(root, newMatch("foo"))
+	require.True(t, ok)
+	require.Equal(t, 1, matchCount)
+
+	matchCount, ok = matchFTSQueryPBAndMarkFilters(root, newMatch("bar"))
+	require.True(t, ok)
+	require.Zero(t, matchCount)
+}
+
 func TestIssue23309(t *testing.T) {
 	a := &Column{
 		UniqueID: 1,
@@ -257,4 +439,100 @@ func TestForbidUnixTimestampPushdown(t *testing.T) {
 		Function: bt,
 	}
 	require.False(t, scalarExprSupportedByTiKV(ctx, sf))
+}
+
+func setupStarterFTSTest(t *testing.T) {
+	t.Helper()
+
+	if !kerneltype.IsNextGen() {
+		t.Skip("starter deploy mode is nextgen-only")
+	}
+	originalMode := deploymode.Get()
+	require.NoError(t, deploymode.Set(deploymode.Starter))
+	t.Cleanup(func() {
+		require.NoError(t, deploymode.Set(originalMode))
+	})
+}
+
+func TestScalarFunctionCloneWithArgs(t *testing.T) {
+	a := &Column{
+		UniqueID: 1,
+		RetType:  types.NewFieldType(mysql.TypeDouble),
+	}
+	b := &Column{
+		UniqueID: 2,
+		RetType:  types.NewFieldType(mysql.TypeDouble),
+	}
+
+	sf := newFunctionWithMockCtx(ast.Plus, a, b).(*ScalarFunction)
+	sf.HashCode()
+	sf.CanonicalHashCode()
+
+	deepCloned := sf.Clone().(*ScalarFunction)
+	require.NotSame(t, sf.GetArgs()[0], deepCloned.GetArgs()[0])
+	require.NotSame(t, sf.GetArgs()[1], deepCloned.GetArgs()[1])
+	require.Equal(t, sf.HashCode(), deepCloned.HashCode())
+	require.Equal(t, sf.CanonicalHashCode(), deepCloned.CanonicalHashCode())
+
+	cloneArg0 := a.Clone()
+	cloneArg1 := b.Clone()
+	cloneArgs := []Expression{cloneArg0, cloneArg1}
+	cloned := sf.CloneWithArgs(cloneArgs).(*ScalarFunction)
+
+	cloneArgs[0] = b
+	require.Same(t, cloneArg0, cloned.GetArgs()[0])
+	require.Same(t, cloneArg1, cloned.GetArgs()[1])
+	require.Same(t, a, sf.GetArgs()[0])
+	require.Same(t, b, sf.GetArgs()[1])
+	require.Equal(t, sf.HashCode(), cloned.HashCode())
+	require.Equal(t, sf.CanonicalHashCode(), cloned.CanonicalHashCode())
+
+	differentArg := b.Clone()
+	different := sf.CloneWithArgs([]Expression{differentArg, b.Clone()}).(*ScalarFunction)
+	require.NotEqual(t, sf.HashCode(), different.HashCode())
+
+	t.Run("explicit charset", func(t *testing.T) {
+		ctx := createContext(t)
+		tp := types.NewFieldType(mysql.TypeVarString)
+		tp.SetCharset("utf8mb4")
+		tp.SetCollate("utf8mb4_bin")
+		cast, err := BuildCastFunctionWithCheck(ctx, a, tp, false, true)
+		require.NoError(t, err)
+		original := cast.(*ScalarFunction)
+		require.True(t, original.IsExplicitCharset())
+		require.True(t, original.CloneWithArgs(original.GetArgs()).IsExplicitCharset())
+	})
+
+	t.Run("IN with equivalent arguments", func(t *testing.T) {
+		ctx := createContext(t)
+		col := &Column{UniqueID: 1, RetType: types.NewFieldType(mysql.TypeLonglong)}
+		in, err := NewFunctionBase(ctx, ast.In, types.NewFieldType(mysql.TypeLonglong), NewOne(), col, NewOne())
+		require.NoError(t, err)
+		original := in.(*ScalarFunction)
+		resolved := col.Clone().(*Column)
+		resolved.Index = 1
+		args := original.GetArgs()
+		cloned := original.CloneWithArgs([]Expression{args[0], resolved, args[2].Clone()})
+		sig := cloned.(*ScalarFunction).Function.(*builtinInIntSig)
+		require.NotEmpty(t, sig.hashSet)
+		require.Equal(t, []int{1}, sig.nonConstArgsIdx)
+	})
+
+	t.Run("IN list metadata", func(t *testing.T) {
+		ctx := createContext(t)
+		for _, tp := range []byte{mysql.TypeLonglong, mysql.TypeDouble, mysql.TypeNewDecimal,
+			mysql.TypeVarchar, mysql.TypeDatetime, mysql.TypeDuration} {
+			col := &Column{UniqueID: 1, RetType: types.NewFieldType(tp)}
+			if tp == mysql.TypeVarchar {
+				col.RetType.SetCharset("utf8mb4")
+				col.RetType.SetCollate("utf8mb4_bin")
+			}
+			in, err := NewFunctionBase(ctx, ast.In, types.NewFieldType(mysql.TypeLonglong), col, col.Clone())
+			require.NoError(t, err)
+			original := in.(*ScalarFunction)
+			require.True(t, original.HasLeafOnlyInList(), "type %d", tp)
+			cloned := original.CloneWithArgs(original.GetArgs()).(*ScalarFunction)
+			require.True(t, cloned.HasLeafOnlyInList(), "type %d", tp)
+		}
+	})
 }

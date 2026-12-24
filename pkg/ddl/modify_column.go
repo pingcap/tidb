@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/pingcap/errors"
@@ -39,7 +40,6 @@ import (
 	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
-	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	parser_types "github.com/pingcap/tidb/pkg/parser/types"
@@ -49,20 +49,16 @@ import (
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util"
-	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/filter"
 	"github.com/pingcap/tidb/pkg/util/generatedexpr"
 	"github.com/pingcap/tidb/pkg/util/intest"
+	"github.com/pingcap/tidb/pkg/util/sqlescape"
 	"go.uber.org/zap"
 )
 
 func hasModifyFlag(col *model.ColumnInfo) bool {
 	return col.ChangingFieldType != nil || mysql.HasPreventNullInsertFlag(col.GetFlag())
-}
-
-func isNullToNotNullChange(oldCol, newCol *model.ColumnInfo) bool {
-	return !mysql.HasNotNullFlag(oldCol.GetFlag()) && mysql.HasNotNullFlag(newCol.GetFlag())
 }
 
 func isColumnCommentOnlyChange(oldCol, newCol *model.ColumnInfo) bool {
@@ -82,78 +78,6 @@ func clearModifyColumnTempFlags(col *model.ColumnInfo) {
 	}
 	col.DelFlag(mysql.PreventNullInsertFlag)
 	col.ChangingFieldType = nil
-}
-
-func isIntegerChange(from, to *model.ColumnInfo) bool {
-	return mysql.IsIntegerType(from.GetType()) && mysql.IsIntegerType(to.GetType())
-}
-
-func isCharChange(from, to *model.ColumnInfo) bool {
-	return types.IsTypeChar(from.GetType()) && types.IsTypeChar(to.GetType())
-}
-
-// getModifyColumnType gets the modify column type.
-//  1. ModifyTypeNoReorg: The range of new type is a superset of the old type
-//  2. ModifyTypeNoReorgWithCheck: The range of new type is a subset of the old type, but we are running in strict SQL mode.
-//     And there is no index on this column.
-//     The difference between ModifyTypeNoReorgWithCheck and ModifyTypeNoReorg is that we need some additional checks.
-//  3. ModifyTypeIndexReorg: The range of new type is a subset of the old type, and there are indexes on this column.
-//  4. ModifyTypeReorg: other
-//
-// We need to ensure it's compatible with job submitted from older version of TiDB.
-func getModifyColumnType(
-	args *model.ModifyColumnArgs,
-	tblInfo *model.TableInfo,
-	oldCol *model.ColumnInfo,
-	sqlMode mysql.SQLMode) byte {
-	newCol := args.Column
-	if noReorgDataStrict(tblInfo, oldCol, args.Column) {
-		// It's not NULL->NOTNULL change
-		if !isNullToNotNullChange(oldCol, newCol) {
-			return model.ModifyTypeNoReorg
-		}
-		return model.ModifyTypeNoReorgWithCheck
-	}
-
-	// For backward compatibility
-	if args.ModifyColumnType == mysql.TypeNull {
-		return model.ModifyTypeReorg
-	}
-
-	// FIXME(joechenrh): handle partition and TiFlash replica case
-	if tblInfo.Partition != nil || (tblInfo.TiFlashReplica != nil && tblInfo.TiFlashReplica.Count > 0) {
-		return model.ModifyTypeReorg
-	}
-
-	failpoint.Inject("disableLossyDDLOptimization", func(val failpoint.Value) {
-		if v, ok := val.(bool); ok && v {
-			failpoint.Return(model.ModifyTypeReorg)
-		}
-	})
-
-	// FIXME(joechenrh): remove this when stats correctness is resolved.
-	// Since stats may store bytes encoded by codec.EncodeKey, we should disable the optimization
-	// if the same data produces different encoded bytes for the old and new types.
-	if (isIntegerChange(oldCol, args.Column) &&
-		mysql.HasUnsignedFlag(oldCol.GetFlag()) != mysql.HasUnsignedFlag(args.Column.GetFlag())) ||
-		(isCharChange(oldCol, args.Column) &&
-			!collate.CompatibleCollate(oldCol.GetCollate(), args.Column.GetCollate())) {
-		return model.ModifyTypeReorg
-	}
-
-	if !sqlMode.HasStrictMode() {
-		return model.ModifyTypeReorg
-	}
-
-	if needRowReorg(oldCol, args.Column) {
-		return model.ModifyTypeReorg
-	}
-
-	relatedIndexes := getRelatedIndexIDs(tblInfo, oldCol.ID, false)
-	if len(relatedIndexes) == 0 || !needIndexReorg(oldCol, args.Column) {
-		return model.ModifyTypeNoReorgWithCheck
-	}
-	return model.ModifyTypeIndexReorg
 }
 
 func getChangingCol(
@@ -263,48 +187,79 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		return ver, errors.Trace(err)
 	}
 
+	// The column found by name may not be the one checked when the job was submitted.
+	if job.SchemaState == model.StateNone && !job.IsRollingback() {
+		if err := checkGeometryModify(oldCol, args.Column); err != nil {
+			job.State = model.JobStateCancelled
+			return ver, errors.Trace(err)
+		}
+	}
+
 	// Check index prefix length for the first time
 	if job.SchemaState == model.StateNone {
 		columns := getReplacedColumns(tblInfo, oldCol, args.Column)
+		typeChanged := !oldCol.FieldType.Equal(&args.Column.FieldType)
 		allIdxs := buildRelatedIndexInfos(tblInfo, oldCol.ID)
 		for _, idx := range allIdxs {
-			if err := checkIndexInModifiableColumns(columns, idx); err != nil {
+			if err := checkIndexInModifiableColumns(columns, idx, typeChanged); err != nil {
 				job.State = model.JobStateCancelled
 				return ver, errors.Trace(err)
 			}
 		}
 	}
 
-	// For first time running this job, or the job from older version,
-	// we need to fill the ModifyColumnType.
-	if args.ModifyColumnType == model.ModifyTypeNone ||
-		args.ModifyColumnType == mysql.TypeNull {
-		// Check the modify types again, as the type may be changed by other no-reorg modify-column jobs.
-		// For example, there are two DDLs submitted in parallel:
-		//      CREATE TABLE t (c VARCHAR(255) charset utf8);
-		// 		ALTER TABLE t MODIFY COLUMN c VARCHAR(255) charset utf8mb4;
-		// 		ALTER TABLE t MODIFY COLUMN c VARCHAR(100) charset utf8;
-		// Previously, the second DDL will be submitted successfully (VARCHAR(255) utf8 -> VARCHAR(100) utf8 is OK)
-		// but fail during execution, since the columnID has changed. However, as we now may reuse the old column,
-		// we must check the type again here as utf8mb4->utf8 is an invalid change.
-		if err = checkModifyTypes(oldCol, args.Column, isColumnWithIndex(oldCol.Name.L, tblInfo.Indices)); err != nil {
-			job.State = model.JobStateCancelled
+	// A masking policy may have been created on the column after this job was
+	// submitted, so the submission-time check alone cannot protect its shape.
+	// Jobs on the same table run serially: checking once before the first step
+	// is enough.
+	if job.SchemaState == model.StateNone && !job.IsRollingback() &&
+		isMaskedColumnTypeOrCharsetChanged(oldCol, args.Column) {
+		policy, err := w.getMaskingPolicyByTableColumnFromSysTable(jobCtx.stepCtx, tblInfo.ID, oldCol.ID)
+		if err != nil {
 			return ver, errors.Trace(err)
 		}
+		if policy != nil {
+			job.State = model.JobStateCancelled
+			return ver, errors.Trace(dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("masked column type/length/precision/charset/collation change is forbidden"))
+		}
+	}
 
-		args.ModifyColumnType = getModifyColumnType(args, tblInfo, oldCol, job.SQLMode)
+	// For first time running this job, or the job from older version,
+	// validate and resolve ModifyColumnType from current metadata.
+	resolvedModifyType := false
+	if args.ModifyColumnType == model.ModifyTypeNone ||
+		args.ModifyColumnType == model.ModifyColumnType(mysql.TypeNull) {
+		var modifyType model.ModifyColumnType
+		if args.ChangingColumn != nil {
+			// Legacy jobs that already created a changing column/indexes on an
+			// older binary must stay on the full-reorg state machine for both
+			// resume and rollback cleanup.
+			modifyType = model.ModifyTypeReorg
+		} else {
+			// Check the modify types again, as the type may be changed by other no-reorg modify-column jobs.
+			// For example, there are two DDLs submitted in parallel:
+			//      CREATE TABLE t (c VARCHAR(255) charset utf8);
+			// 		ALTER TABLE t MODIFY COLUMN c VARCHAR(255) charset utf8mb4;
+			// 		ALTER TABLE t MODIFY COLUMN c VARCHAR(100) charset utf8;
+			// Previously, the second DDL will be submitted successfully (VARCHAR(255) utf8 -> VARCHAR(100) utf8 is OK)
+			// but fail during execution, since the columnID has changed. However, as we now may reuse the old column,
+			// we must check the type again here as utf8mb4->utf8 is an invalid change.
+			var resolveErr error
+			modifyType, resolveErr = resolveModifyColumnType(tblInfo, oldCol, args.Column, args.ModifyColumnType, job.SQLMode)
+			if resolveErr != nil {
+				job.State = model.JobStateCancelled
+				return ver, errors.Trace(resolveErr)
+			}
+		}
+
+		args.ModifyColumnType = modifyType
+		resolvedModifyType = true
 		logutil.DDLLogger().Info("get type for modify column",
 			zap.String("query", job.Query),
 			zap.String("oldColumnName", args.OldColumnName.L),
 			zap.Int64("oldColumnID", oldCol.ID),
 			zap.String("type", model.ModifyTypeToString(args.ModifyColumnType)),
 		)
-		if oldCol.GetType() == mysql.TypeVarchar && args.Column.GetType() == mysql.TypeString &&
-			(args.ModifyColumnType == model.ModifyTypeNoReorgWithCheck ||
-				args.ModifyColumnType == model.ModifyTypeIndexReorg) {
-			logutil.DDLLogger().Info("meet varchar to char modify column, change type to precheck")
-			args.ModifyColumnType = model.ModifyTypePrecheck
-		}
 	}
 
 	if job.IsRollingback() {
@@ -321,6 +276,33 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		}
 	}
 
+	// A generated column or functional index may have been added since submission.
+	// Reorg paths check this dependency in isGeneratedRelatedColumn below.
+	switch args.ModifyColumnType {
+	case model.ModifyTypePrecheck, model.ModifyTypeNoReorg, model.ModifyTypeNoReorgWithCheck:
+		if ok, _, hidden := hasDependentByGeneratedColumn(tblInfo, oldCol.Name); ok {
+			if hasModifyFlag(oldCol) {
+				job.State = model.JobStateRollingback
+			} else {
+				job.State = model.JobStateCancelled
+			}
+			err := generatedColumnDependencyError(oldCol.Name, hidden)
+			if oldCol.Name.L == args.Column.Name.L {
+				return ver, dbterror.ErrUnsupportedOnGeneratedColumn.GenWithStackByArgs(err.Error())
+			}
+			return ver, err
+		}
+	}
+
+	// Reject invalid positions before migrating the allocator used by the
+	// unchanged AUTO_INCREMENT table.
+	if args.NewShardBits != 0 {
+		if err = validatePosition(tblInfo, oldCol, args.Position); err != nil {
+			job.State = model.JobStateCancelled
+			return ver, errors.Trace(err)
+		}
+	}
+
 	// Do some checks for all modify column types.
 	err = checkAndApplyAutoRandomBits(jobCtx, dbInfo, tblInfo, oldCol, args.Column, args.NewShardBits)
 	if err != nil {
@@ -328,9 +310,22 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		return ver, errors.Trace(err)
 	}
 
-	if err = checkModifyTypes(oldCol, args.Column, isColumnWithIndex(oldCol.Name.L, tblInfo.Indices)); err != nil {
-		job.State = model.JobStateCancelled
-		return ver, errors.Trace(err)
+	noReorg := args.ModifyColumnType == model.ModifyTypeNoReorg ||
+		args.ModifyColumnType == model.ModifyTypeNoReorgWithCheck
+	if !resolvedModifyType {
+		change, err := analyzeModifyColumn(tblInfo, oldCol, args.Column)
+		if err == nil && noReorg && !canResumeWithoutReorg(oldCol, args.ModifyColumnType, change) {
+			err = dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs(
+				"the saved plan cannot safely reuse existing rows, please retry the DDL")
+		}
+		if err != nil {
+			if noReorg && hasModifyFlag(oldCol) {
+				job.State = model.JobStateRollingback
+			} else {
+				job.State = model.JobStateCancelled
+			}
+			return ver, errors.Trace(err)
+		}
 	}
 
 	if err = checkColumnReferencedByPartialCondition(tblInfo, args.Column.Name); err != nil {
@@ -341,6 +336,18 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 	if args.ChangingColumn == nil {
 		if err := checkColumnAlreadyExists(tblInfo, args); err != nil {
 			job.State = model.JobStateCancelled
+			return ver, errors.Trace(err)
+		}
+	}
+
+	if tblInfo.MaterializedViewBase != nil && job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible && noReorg {
+		// Reject unsupported descendant changes before this sub-job's last reversible
+		// point. Applying the change rechecks dependencies, which can grow outside
+		// the submitted involving set between job steps.
+		if _, err := buildMaterializedViewRelatedTableInfoForModifyColumn(
+			jobCtx.stepCtx, w.sess.Context, jobCtx.infoCache.GetLatest(), jobCtx.metaMut, "MODIFY COLUMN", tblInfo, oldCol, args.Column,
+		); err != nil {
+			job.State = model.JobStateRollingback
 			return ver, errors.Trace(err)
 		}
 	}
@@ -543,7 +550,9 @@ func (w *worker) finishModifyColumnWithoutReorg(
 	if err != nil {
 		return ver, errors.Trace(err)
 	}
-	mvRelatedInfos, err := buildMaterializedViewRelatedTableInfoForModifyColumn(jobCtx, tblInfo, oldCol, newCol)
+	mvRelatedInfos, err := buildMaterializedViewRelatedTableInfoForModifyColumn(
+		jobCtx.stepCtx, w.sess.Context, jobCtx.infoCache.GetLatest(), jobCtx.metaMut, "MODIFY COLUMN", tblInfo, oldCol, newCol,
+	)
 	if err != nil {
 		job.State = model.JobStateRollingback
 		return ver, errors.Trace(err)
@@ -556,78 +565,190 @@ func (w *worker) finishModifyColumnWithoutReorg(
 		return ver, errors.Trace(err)
 	}
 
-	job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
+	finishTableJobWithMViewChanges(job, model.StatePublic, ver, tblInfo, mvRelatedInfos)
 	// For those column-type-change type which doesn't need reorg data, we should also mock the job args for delete range.
 	job.FillFinishedArgs(&model.ModifyColumnArgs{})
 	return ver, nil
 }
 
+// MODIFY COLUMN sub-jobs share the parent's BinlogInfo. Keep the latest version
+// of each changed MV or log, including tables changed only by an earlier sub-job.
+func finishTableJobWithMViewChanges(
+	job *model.Job, state model.SchemaState, ver int64, base *model.TableInfo, changed []schemaIDAndTableInfo,
+) {
+	infos := job.BinlogInfo.MultipleTableInfos
+	if len(infos) == 0 && len(changed) == 0 {
+		job.FinishTableJob(model.JobStateDone, state, ver, base)
+		return
+	}
+
+	// FinishMultipleTableJob uses the last entry as the primary TableInfo.
+	// Refresh it even when a later sub-job changes only the base table.
+	if n := len(infos); n == 0 {
+		infos = make([]*model.TableInfo, 0, len(changed)+1)
+	} else if infos[n-1].ID == job.TableID {
+		infos = infos[:n-1]
+	}
+	if len(changed) > 0 {
+		positions := make(map[int64]int, len(infos))
+		for i, info := range infos {
+			positions[info.ID] = i
+		}
+		for _, info := range changed {
+			if i, ok := positions[info.tblInfo.ID]; ok {
+				infos[i] = info.tblInfo
+			} else {
+				infos = append(infos, info.tblInfo)
+			}
+		}
+	}
+	job.FinishMultipleTableJob(model.JobStateDone, state, ver, append(infos, base))
+}
+
+type mvColumnChange struct {
+	oldCol *model.ColumnInfo
+	newCol *model.ColumnInfo
+}
+
+func (change *mvColumnChange) sameTypeIgnoring(flags uint) bool {
+	oldType, newType := change.oldCol.FieldType, change.newCol.FieldType
+	oldType.DelFlag(flags)
+	newType.DelFlag(flags)
+	return oldType.Equals(&newType)
+}
+
+func (change *mvColumnChange) nullabilityChanged() bool {
+	return mysql.HasNotNullFlag(change.oldCol.GetFlag()) != mysql.HasNotNullFlag(change.newCol.GetFlag())
+}
+
 func buildMaterializedViewRelatedTableInfoForModifyColumn(
-	jobCtx *jobContext,
+	ctx context.Context,
+	sctx sessionctx.Context,
+	is infoschema.InfoSchema,
+	metaMut *meta.Mutator,
+	op string,
 	baseTblInfo *model.TableInfo,
 	oldCol *model.ColumnInfo,
 	newCol *model.ColumnInfo,
 ) ([]schemaIDAndTableInfo, error) {
-	baseInfo := baseTblInfo.MaterializedViewBase
-	if baseInfo == nil || isColumnCommentOnlyChange(oldCol, newCol) {
+	if baseTblInfo.MaterializedViewBase == nil || isColumnCommentOnlyChange(oldCol, newCol) {
 		return nil, nil
 	}
 
-	is := jobCtx.infoCache.GetLatest()
 	var relatedInfos []schemaIDAndTableInfo
-	if baseInfo.MLogID != 0 {
-		mlogInfoFromIS, ok := is.TableInfoByID(baseInfo.MLogID)
+	// Keep one pending TableInfo per table so all column changes are persisted together.
+	relatedIndexes := make(map[int64]int)
+	loadTable := func(tableID int64, description string) (schemaIDAndTableInfo, error) {
+		if index, ok := relatedIndexes[tableID]; ok {
+			return relatedInfos[index], nil
+		}
+		infoFromIS, ok := is.TableInfoByID(tableID)
 		if !ok {
-			return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("modify column: materialized view log table not found")
+			return schemaIDAndTableInfo{}, dbterror.ErrInvalidDDLJob.GenWithStack("modify column: %s table not found", description)
 		}
-		mlogDB, ok := infoschema.SchemaByTable(is, mlogInfoFromIS)
+		db, ok := infoschema.SchemaByTable(is, infoFromIS)
 		if !ok {
-			return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("modify column: materialized view log schema not found")
+			return schemaIDAndTableInfo{}, dbterror.ErrInvalidDDLJob.GenWithStack("modify column: %s schema not found", description)
 		}
-		mlogTableInfo, err := getTableInfo(jobCtx.metaMut, baseInfo.MLogID, mlogDB.ID)
-		if err != nil {
-			return nil, errors.Trace(err)
-		}
-		if err := validateMaterializedViewLogInfoForModifyColumn(baseTblInfo, mlogTableInfo); err != nil {
-			return nil, err
-		}
-		mlogCol, tracked, err := trackedMaterializedViewLogColumnForModifyColumn(mlogTableInfo, oldCol.Name.L)
-		if err != nil {
-			return nil, err
-		}
-		if tracked {
-			newFieldType, err := validateMaterializedViewLogColumnTypeForModifyColumn("MODIFY COLUMN", mlogTableInfo, mlogCol, newCol)
+		var info *model.TableInfo
+		if metaMut == nil {
+			// Preflight must not mutate shared InfoSchema metadata.
+			info = infoFromIS.Clone()
+		} else {
+			var err error
+			info, err = getTableInfo(metaMut, tableID, db.ID)
 			if err != nil {
-				return nil, err
+				return schemaIDAndTableInfo{}, errors.Trace(err)
 			}
-			mlogCol.FieldType = newFieldType
-			relatedInfos = append(relatedInfos, schemaIDAndTableInfo{schemaID: mlogDB.ID, tblInfo: mlogTableInfo})
+		}
+		return schemaIDAndTableInfo{schemaID: db.ID, tblInfo: info}, nil
+	}
+	addChangedTable := func(info schemaIDAndTableInfo) {
+		if _, ok := relatedIndexes[info.tblInfo.ID]; !ok {
+			relatedIndexes[info.tblInfo.ID] = len(relatedInfos)
+			relatedInfos = append(relatedInfos, info)
 		}
 	}
 
-	for _, mviewID := range baseInfo.MViewIDs {
-		mviewInfoFromIS, ok := is.TableInfoByID(mviewID)
-		if !ok {
-			return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("modify column: dependent materialized view table not found")
+	var visit func(*model.TableInfo, []mvColumnChange) error
+	visit = func(base *model.TableInfo, changes []mvColumnChange) error {
+		baseInfo := base.MaterializedViewBase
+		if baseInfo == nil {
+			return nil
 		}
-		mviewDB, ok := infoschema.SchemaByTable(is, mviewInfoFromIS)
-		if !ok {
-			return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("modify column: dependent materialized view schema not found")
+		var mlogColumns []ast.CIStr
+		if baseInfo.MLogID != 0 {
+			mlogInfo, err := loadTable(baseInfo.MLogID, "materialized view log")
+			if err != nil {
+				return err
+			}
+			if err := validateMaterializedViewLogInfoForModifyColumn(base, mlogInfo.tblInfo); err != nil {
+				return err
+			}
+			mlogColumns = mlogInfo.tblInfo.MaterializedViewLog.Columns
+			for _, change := range changes {
+				oldCol, newCol := change.oldCol, change.newCol
+				mlogCol, tracked, err := trackedMaterializedViewLogColumnForModifyColumn(mlogInfo.tblInfo, oldCol.Name.L)
+				if err != nil {
+					return err
+				}
+				if !tracked {
+					continue
+				}
+				if err := checkMaterializedViewLogColumnSupportedForOp(op+" on base table with materialized view log", newCol); err != nil {
+					return err
+				}
+				if isNullToNotNullChange(oldCol, newCol) {
+					return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("%s on base table with materialized view log does not support changing tracked columns from NULL to NOT NULL", op)
+				}
+				newFieldType, err := validateMaterializedViewLogColumnTypeForModifyColumn(op, mlogInfo.tblInfo, mlogCol, newCol)
+				if err != nil {
+					return err
+				}
+				if !mlogCol.FieldType.Equals(&newFieldType) {
+					mlogCol.FieldType = newFieldType
+					addChangedTable(mlogInfo)
+				}
+			}
+		} else if len(baseInfo.MViewIDs) != 0 {
+			return dbterror.ErrInvalidDDLJob.GenWithStackByArgs("modify column: base table has no materialized view log")
 		}
-		mviewTableInfo, err := getTableInfo(jobCtx.metaMut, mviewID, mviewDB.ID)
-		if err != nil {
-			return nil, errors.Trace(err)
+
+		if len(baseInfo.MViewIDs) == 0 {
+			return nil
 		}
-		usage, err := validateDependentMaterializedViewModifyColumn("MODIFY COLUMN", baseTblInfo, mviewTableInfo, oldCol, newCol)
-		if err != nil {
-			return nil, errors.Trace(err)
+		changesByName := make(map[string]*mvColumnChange, len(changes))
+		for i := range changes {
+			changesByName[changes[i].oldCol.Name.L] = &changes[i]
 		}
-		for _, off := range usage.directOutputOffsets {
-			mviewTableInfo.Columns[off].FieldType = fieldTypeForMVRelatedColumn(mviewTableInfo.Columns[off], newCol)
+		for _, mviewID := range baseInfo.MViewIDs {
+			mviewInfo, err := loadTable(mviewID, "dependent materialized view")
+			if err != nil {
+				return err
+			}
+			outputChanges, err := updateDependentMaterializedViewColumns(ctx, sctx, is, op, base, mlogColumns, mviewInfo.tblInfo, changesByName)
+			if err != nil {
+				return errors.Trace(err)
+			}
+			if len(outputChanges) == 0 {
+				continue
+			}
+			addChangedTable(mviewInfo)
+			if err := visit(mviewInfo.tblInfo, outputChanges); err != nil {
+				return err
+			}
 		}
-		if len(usage.directOutputOffsets) > 0 {
-			relatedInfos = append(relatedInfos, schemaIDAndTableInfo{schemaID: mviewDB.ID, tblInfo: mviewTableInfo})
+		return nil
+	}
+	candidate := baseTblInfo.Clone()
+	for _, col := range candidate.Columns {
+		if col.ID == oldCol.ID {
+			col.FieldType = newCol.FieldType
+			break
 		}
+	}
+	if err := visit(candidate, []mvColumnChange{{oldCol: oldCol, newCol: newCol}}); err != nil {
+		return nil, err
 	}
 	return relatedInfos, nil
 }
@@ -661,7 +782,7 @@ func validateMaterializedViewLogColumnTypeForModifyColumn(
 	newFieldType := fieldTypeForMVRelatedColumn(mlogCol, newCol)
 	mlogNewCol := mlogCol.Clone()
 	mlogNewCol.FieldType = newFieldType
-	if !noReorgDataStrict(mlogTableInfo, mlogCol, mlogNewCol) {
+	if !isMetaOnlyChange(mlogTableInfo, mlogCol, mlogNewCol) {
 		return newFieldType, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
 			fmt.Sprintf("%s on base table with materialized view log only supports no-reorg compatible type changes", op),
 		)
@@ -669,80 +790,132 @@ func validateMaterializedViewLogColumnTypeForModifyColumn(
 	return newFieldType, nil
 }
 
-func validateDependentMaterializedViewModifyColumn(
+func updateDependentMaterializedViewColumns(
+	ctx context.Context,
+	sctx sessionctx.Context,
+	is infoschema.InfoSchema,
 	op string,
-	baseTblInfo *model.TableInfo,
-	mviewTableInfo *model.TableInfo,
-	oldCol *model.ColumnInfo,
-	newCol *model.ColumnInfo,
-) (*mvColumnUsage, error) {
-	if mviewTableInfo == nil || mviewTableInfo.MaterializedView == nil || len(mviewTableInfo.MaterializedView.SQLContent) == 0 {
+	base *model.TableInfo,
+	mlogColumns []ast.CIStr,
+	mview *model.TableInfo,
+	changes map[string]*mvColumnChange,
+) ([]mvColumnChange, error) {
+	if mview == nil || mview.MaterializedView == nil || len(mview.MaterializedView.SQLContent) == 0 {
 		return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("modify column: invalid materialized view metadata")
 	}
-	if len(mviewTableInfo.MaterializedView.BaseTableIDs) != 1 || mviewTableInfo.MaterializedView.BaseTableIDs[0] != baseTblInfo.ID {
+	if len(mview.MaterializedView.BaseTableIDs) != 1 || mview.MaterializedView.BaseTableIDs[0] != base.ID {
 		return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("modify column: dependent materialized view base table mismatch")
 	}
-	mviewSelect, err := parseSelectFromSQL(mviewTableInfo.MaterializedView.SQLContent)
+	sel, err := parseSelectFromSQL(mview.MaterializedView.SQLContent, mview.MaterializedView.DefinitionSQLMode)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
-	usage, err := analyzeMVColumnUsage(mviewSelect, oldCol.Name.L)
+	checker := mvExprChangeChecker{changes: changes, op: op, viewName: mview.Name.O}
+	if err := checker.checkSelect(sel); err != nil {
+		return nil, err
+	}
+	if !checker.affected {
+		return nil, nil
+	}
+
+	db, ok := infoschema.SchemaByTable(is, base)
+	if !ok {
+		return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("modify column: base table schema not found")
+	}
+	restore, err := initMViewDefinitionSession(sctx, mview.MaterializedView, db.Name.L)
 	if err != nil {
-		return nil, errors.Trace(err)
+		return nil, err
 	}
-	if usage.unsupportedReason != "" {
-		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
-			fmt.Sprintf("%s on base table with materialized view dependencies does not support modifying columns used in %s", op, usage.unsupportedReason),
-		)
+	defer restore()
+	baseName := &ast.TableName{Schema: db.Name, Name: base.Name}
+	if err := checker.checkPredicate(sctx, baseName, base, sel); err != nil {
+		return nil, err
 	}
-	if len(usage.directOutputOffsets) == 0 {
-		if usage.isGroupKey {
-			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
-				fmt.Sprintf("%s on base table with materialized view dependencies does not support modifying columns used only as group keys", op),
-			)
-		}
-		return usage, nil
+	if _, err := validateCreateMaterializedViewQuery(sctx, baseName, base, mlogColumns, sel); err != nil {
+		return nil, errors.Annotatef(err, "%s makes materialized view %s invalid", op, mview.Name.O)
 	}
-	if mviewSelect.Fields == nil || len(mviewTableInfo.Columns) != len(mviewSelect.Fields.Fields) {
+	if InferMaterializedViewSchema == nil {
+		return nil, errors.New("materialized view schema inference is not initialized")
+	}
+	resultTypes, err := InferMaterializedViewSchema(ctx, sctx, is, sel, base)
+	if err != nil {
+		return nil, err
+	}
+	if len(resultTypes) != len(mview.Columns) {
 		return nil, dbterror.ErrInvalidDDLJob.GenWithStackByArgs("modify column: materialized view output schema mismatch")
 	}
-	if usage.isGroupKey && (oldCol.FieldType.GetCharset() != newCol.FieldType.GetCharset() ||
-		oldCol.FieldType.GetCollate() != newCol.FieldType.GetCollate() ||
-		mysql.HasNotNullFlag(oldCol.GetFlag()) != mysql.HasNotNullFlag(newCol.GetFlag())) {
-		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
-			fmt.Sprintf("%s on base table with materialized view dependencies does not support changing charset/collation/nullability of group keys", op),
-		)
+	buildCtx := NewMetaBuildContextWithSctx(sctx)
+	outputChanges := make([]mvColumnChange, 0, len(resultTypes))
+	for offset, fieldType := range resultTypes {
+		oldCol := mview.Columns[offset]
+		// Apply the same column rules as CREATE MATERIALIZED VIEW, including
+		// TEXT length adjustment and defaults, but keep the MV's current indexes.
+		def := materializedViewOutputColumnDef(oldCol.Name, fieldType)
+		col, _, err := buildColumnAndConstraint(buildCtx, offset, def, nil, mview.Charset, mview.Collate)
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
+		newType := col.FieldType
+		newType.AddFlag(oldCol.GetFlag() & mviewColumnKeyFlags)
+		if oldCol.FieldType.Equals(&newType) {
+			continue
+		}
+		newCol := oldCol.Clone()
+		newCol.FieldType = newType
+		mview.Columns[offset] = newCol
+		outputChanges = append(outputChanges, mvColumnChange{oldCol: oldCol, newCol: newCol})
 	}
-	for _, off := range usage.directOutputOffsets {
-		mviewOldCol := mviewTableInfo.Columns[off]
-		mviewNewCol := mviewOldCol.Clone()
-		mviewNewCol.FieldType = fieldTypeForMVRelatedColumn(mviewOldCol, newCol)
-		if !noReorgDataStrict(mviewTableInfo, mviewOldCol, mviewNewCol) {
-			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
-				fmt.Sprintf("%s on base table with materialized view dependencies only supports no-reorg compatible type changes for direct output columns", op),
-			)
+	for _, change := range outputChanges {
+		if !isMetaOnlyChange(mview, change.oldCol, change.newCol) || isNullToNotNullChange(change.oldCol, change.newCol) {
+			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("%s on base table with materialized view dependencies only supports no-reorg compatible type changes for materialized view result columns", op)
+		}
+		if err := checkColumnWithIndexConstraint(mview, change.oldCol, change.newCol); err != nil {
+			return nil, err
 		}
 	}
-	return usage, nil
+	return outputChanges, nil
 }
 
-type mvColumnUsage struct {
-	directOutputOffsets []int
-	isGroupKey          bool
-	unsupportedReason   string
+func initMViewDefinitionSession(sctx sessionctx.Context, info *model.MaterializedViewInfo, dbName string) (func(), error) {
+	timezone := info.DefinitionTimeZone.Clone()
+	loc, err := timezone.GetLocation()
+	if err != nil {
+		return nil, errors.Annotate(err, "modify column: invalid materialized view definition timezone")
+	}
+	vars := sctx.GetSessionVars() //nolint:forbidigo // The definition environment is saved and restored below.
+	oldSQLMode, oldDivPrecisionIncrement := vars.SQLMode, vars.DivPrecisionIncrement
+	oldTimeZone, oldDB := vars.TimeZone, vars.CurrentDB
+	oldTypeFlags, oldErrLevels, oldStmtTimeZone := vars.StmtCtx.TypeFlags(), vars.StmtCtx.ErrLevels(), vars.StmtCtx.TimeZone()
+	vars.SQLMode = info.DefinitionSQLMode
+	vars.DivPrecisionIncrement = info.DefinitionDivPrecisionIncrement
+	vars.TimeZone, vars.CurrentDB = loc, dbName
+	vars.StmtCtx.SetTypeFlags(reorgTypeFlagsWithSQLMode(vars.SQLMode))
+	vars.StmtCtx.SetErrLevels(reorgErrLevelsWithSQLMode(vars.SQLMode))
+	vars.StmtCtx.SetTimeZone(loc)
+	return func() {
+		vars.SQLMode, vars.DivPrecisionIncrement = oldSQLMode, oldDivPrecisionIncrement
+		vars.TimeZone, vars.CurrentDB = oldTimeZone, oldDB
+		vars.StmtCtx.SetTypeFlags(oldTypeFlags)
+		vars.StmtCtx.SetErrLevels(oldErrLevels)
+		if oldStmtTimeZone != nil {
+			vars.StmtCtx.SetTimeZone(oldStmtTimeZone)
+		} else {
+			vars.StmtCtx.SetTimeZone(vars.Location())
+		}
+	}, nil
 }
 
 func fieldTypeForMVRelatedColumn(oldRelatedCol *model.ColumnInfo, baseNewCol *model.ColumnInfo) parser_types.FieldType {
 	newFieldType := baseNewCol.FieldType
-	keyFlags := oldRelatedCol.FieldType.GetFlag() & (mysql.PriKeyFlag | mysql.UniqueKeyFlag | mysql.MultipleKeyFlag)
-	newFieldType.DelFlag(mysql.PriKeyFlag | mysql.UniqueKeyFlag | mysql.MultipleKeyFlag |
-		mysql.AutoIncrementFlag | mysql.OnUpdateNowFlag | mysql.PreventNullInsertFlag | mysql.GeneratedColumnFlag)
-	newFieldType.AddFlag(keyFlags)
+	newFieldType.DelFlag(mviewSourceColumnFlags)
+	newFieldType.AddFlag(oldRelatedCol.GetFlag() & mviewColumnKeyFlags)
 	return newFieldType
 }
 
-func parseSelectFromSQL(sql string) (*ast.SelectStmt, error) {
-	stmts, _, err := parser.New().ParseSQL(sql)
+func parseSelectFromSQL(sql string, sqlMode mysql.SQLMode) (*ast.SelectStmt, error) {
+	p := parser.New()
+	p.SetSQLMode(sqlMode)
+	stmts, _, err := p.ParseSQL(sql)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -756,114 +929,140 @@ func parseSelectFromSQL(sql string) (*ast.SelectStmt, error) {
 	return sel, nil
 }
 
-func analyzeMVColumnUsage(sel *ast.SelectStmt, colNameL string) (*mvColumnUsage, error) {
-	usage := &mvColumnUsage{}
-	if sel == nil || sel.Fields == nil {
-		return usage, nil
-	}
-	directOutputSet := make(map[int]struct{})
-	aliasToOffset := make(map[string]int)
-	for i, f := range sel.Fields.Fields {
-		if f == nil {
-			continue
-		}
-		if f.AsName.L != "" {
-			if _, ok := aliasToOffset[f.AsName.L]; !ok {
-				aliasToOffset[f.AsName.L] = i
+// Record dependencies before expression rewriting can fold them away.
+// Only affected WHERE clauses need scalar compatibility checks.
+type mvExprChangeChecker struct {
+	changes      map[string]*mvColumnChange
+	op           string
+	viewName     string
+	affected     bool
+	whereColumns []string
+}
+
+func (c *mvExprChangeChecker) checkSelect(sel *ast.SelectStmt) error {
+	// Direct SELECT columns are group keys even when GROUP BY uses an alias or ordinal.
+	for _, field := range sel.Fields.Fields {
+		if agg, ok := field.Expr.(*ast.AggregateFuncExpr); ok {
+			for _, arg := range agg.Args {
+				if err := c.checkValue(arg, false); err != nil {
+					return err
+				}
 			}
-		}
-		if f.WildCard != nil {
-			usage.unsupportedReason = "SELECT *"
-			return usage, nil
-		}
-		if f.Expr == nil {
 			continue
 		}
-		if colExpr, ok := f.Expr.(*ast.ColumnNameExpr); ok && colExpr.Name != nil && colExpr.Name.Name.L == colNameL {
-			usage.directOutputOffsets = append(usage.directOutputOffsets, i)
-			directOutputSet[i] = struct{}{}
-			continue
-		}
-		if exprContainsColumnRef(f.Expr, colNameL) {
-			usage.unsupportedReason = "non-direct SELECT expressions"
-			return usage, nil
-		}
-	}
-	if sel.Where != nil && exprContainsColumnRef(sel.Where, colNameL) {
-		usage.unsupportedReason = "WHERE clause"
-		return usage, nil
-	}
-	if sel.Having != nil && sel.Having.Expr != nil && exprContainsColumnRef(sel.Having.Expr, colNameL) {
-		usage.unsupportedReason = "HAVING clause"
-		return usage, nil
-	}
-	if sel.OrderBy != nil {
-		for _, item := range sel.OrderBy.Items {
-			if item != nil && item.Expr != nil && exprContainsColumnRef(item.Expr, colNameL) {
-				usage.unsupportedReason = "ORDER BY clause"
-				return usage, nil
-			}
+		if err := c.checkValue(field.Expr, true); err != nil {
+			return err
 		}
 	}
 	if sel.GroupBy != nil {
 		for _, item := range sel.GroupBy.Items {
-			if item == nil || item.Expr == nil {
-				continue
-			}
-			if expr, ok := item.Expr.(*ast.PositionExpr); ok && expr.N > 0 {
-				if _, ok := directOutputSet[expr.N-1]; ok {
-					usage.isGroupKey = true
-					continue
-				}
-			}
-			if colExpr, ok := item.Expr.(*ast.ColumnNameExpr); ok && colExpr.Name != nil && colExpr.Name.Name.L == colNameL {
-				usage.isGroupKey = true
-				continue
-			}
-			if colExpr, ok := item.Expr.(*ast.ColumnNameExpr); ok && colExpr.Name != nil && colExpr.Name.Schema.L == "" && colExpr.Name.Table.L == "" {
-				if off, ok := aliasToOffset[colExpr.Name.Name.L]; ok {
-					if _, ok := directOutputSet[off]; ok {
-						usage.isGroupKey = true
-						continue
-					}
-				}
-			}
-			if exprContainsColumnRef(item.Expr, colNameL) {
-				usage.unsupportedReason = "GROUP BY expressions"
-				return usage, nil
+			if err := c.checkValue(item.Expr, true); err != nil {
+				return err
 			}
 		}
 	}
-	return usage, nil
-}
-
-type columnNameExprFinder struct {
-	colNameL string
-	found    bool
-}
-
-func (v *columnNameExprFinder) Enter(n ast.Node) (ast.Node, bool) {
-	if v.found {
-		return n, true
+	if sel.Where != nil {
+		for _, name := range collectColumnNamesInExpr(sel.Where) {
+			change, err := c.checkColumn(name, false)
+			if err != nil {
+				return err
+			}
+			if change != nil && !slices.Contains(c.whereColumns, change.oldCol.Name.O) {
+				c.whereColumns = append(c.whereColumns, change.oldCol.Name.O)
+			}
+		}
 	}
-	if expr, ok := n.(*ast.ColumnNameExpr); ok && expr.Name != nil && expr.Name.Name.L == v.colNameL {
-		v.found = true
-		return n, true
-	}
-	return n, false
+	return nil
 }
 
-func (v *columnNameExprFinder) Leave(n ast.Node) (ast.Node, bool) {
-	return n, !v.found
+// CREATE permits only direct group keys and column or constant aggregate
+// inputs. Fail closed if a more complex input depends on a changed column.
+func (c *mvExprChangeChecker) checkValue(expr ast.ExprNode, groupKey bool) error {
+	switch e := unwrapParentheses(expr).(type) {
+	case nil, ast.ValueExpr:
+		return nil
+	case *ast.ColumnNameExpr:
+		_, err := c.checkColumn(e.Name, groupKey)
+		return err
+	}
+	for _, name := range collectColumnNamesInExpr(expr) {
+		change, err := c.checkColumn(name, false)
+		if err != nil {
+			return err
+		}
+		if change != nil {
+			return c.unsupportedChange(change.oldCol.Name.O)
+		}
+	}
+	return nil
 }
 
-func exprContainsColumnRef(expr ast.ExprNode, colNameL string) bool {
-	if expr == nil {
-		return false
+// checkColumn records the dependency and returns a change only if scalar
+// expressions using the column need to be checked.
+func (c *mvExprChangeChecker) checkColumn(name *ast.ColumnName, groupKey bool) (*mvColumnChange, error) {
+	change := c.changes[name.Name.L]
+	if change == nil {
+		return nil, nil
 	}
-	finder := &columnNameExprFinder{colNameL: colNameL}
-	_, _ = expr.Accept(finder)
-	return finder.found
+	c.affected = true
+	oldCol, newCol := change.oldCol, change.newCol
+	comparisonChanged := oldCol.GetCharset() != newCol.GetCharset() || oldCol.GetCollate() != newCol.GetCollate()
+	if groupKey && (comparisonChanged || change.nullabilityChanged()) {
+		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("%s on base table with materialized view dependencies does not support changing charset/collation/nullability of group keys", c.op)
+	}
+	if comparisonChanged {
+		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("%s on base table with materialized view dependencies does not support changing charset/collation of referenced columns", c.op)
+	}
+	// MV definitions cannot reference DEFAULT(column), so changing a default
+	// does not affect expressions evaluated on existing rows.
+	sameType := change.sameTypeIgnoring(mysql.NoDefaultValueFlag)
+	// A virtual column is recomputed on read. Even with the same expression,
+	// widening its type can expose values that were truncated in the MV.
+	if (oldCol.IsVirtualGenerated() || newCol.IsVirtualGenerated()) &&
+		(!sameType || oldCol.GeneratedExprString != newCol.GeneratedExprString) {
+		return nil, c.unsupportedChange(change.oldCol.Name.O)
+	}
+	if sameType {
+		return nil, nil
+	}
+	return change, nil
+}
+
+func (c *mvExprChangeChecker) checkPredicate(
+	sctx sessionctx.Context, baseName *ast.TableName, base *model.TableInfo, sel *ast.SelectStmt,
+) error {
+	if len(c.whereColumns) == 0 {
+		return nil
+	}
+	_, alias, err := extractSingleTableNameAndAliasFromSelect(sel)
+	if err != nil {
+		return err
+	}
+	// The candidate may itself be a modified parent MV. Restore all old
+	// column types together rather than looking up a published table.
+	before := base.Clone()
+	for _, col := range before.Columns {
+		if change := c.changes[col.Name.L]; change != nil {
+			col.FieldType = change.oldCol.FieldType
+		}
+	}
+	// Preserve dependencies such as IS NULL on a previously NOT NULL column.
+	oldExpr, err := buildMViewSingleTableExpr(sctx, baseName, alias, before, sel.Where, expression.WithDisableConstantFolding())
+	if err != nil {
+		return err
+	}
+	newExpr, err := buildMViewSingleTableExpr(sctx, baseName, alias, base, sel.Where, expression.WithDisableConstantFolding())
+	if err != nil {
+		return err
+	}
+	if !expression.IsPredicateCompatible(oldExpr, newExpr) {
+		return c.unsupportedChange(strings.Join(c.whereColumns, ", "))
+	}
+	return nil
+}
+
+func (c *mvExprChangeChecker) unsupportedChange(column string) error {
+	return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("%s on column %s may change the result of a materialized view expression in %s", c.op, column, c.viewName)
 }
 
 // doModifyColumnNoCheck updates the column information and reorders all columns. It does not support modifying column data.
@@ -909,7 +1108,7 @@ func (w *worker) precheckForVarcharToChar(
 		if isNullToNotNullChange(oldCol, newCol) {
 			oldCol.AddFlag(mysql.PreventNullInsertFlag)
 		}
-		if !noReorgDataStrict(tblInfo, oldCol, newCol) {
+		if !isMetaOnlyChange(tblInfo, oldCol, newCol) {
 			oldCol.ChangingFieldType = &newCol.FieldType
 		}
 		return updateVersionAndTableInfoWithCheck(jobCtx, job, tblInfo, true)
@@ -924,7 +1123,7 @@ func (w *worker) precheckForVarcharToChar(
 	// If existing data is in range, we continue running without row reorg.
 	// The flag is retained, so string with trailing spaces still can't be inserted.
 	if err == nil {
-		args.ModifyColumnType = getModifyColumnType(args, tblInfo, oldCol, job.SQLMode)
+		args.ModifyColumnType = resolveModifyColumnTypeAfterPrecheck(tblInfo, oldCol, newCol, args.ModifyColumnType, job.SQLMode)
 		logutil.DDLLogger().Info("precheck done, change modify type",
 			zap.String("query", job.Query),
 			zap.String("oldColumnName", args.OldColumnName.L),
@@ -976,7 +1175,7 @@ func (w *worker) doModifyColumnWithCheck(
 		if isNullToNotNullChange(oldCol, newCol) {
 			oldCol.AddFlag(mysql.PreventNullInsertFlag)
 		}
-		if !noReorgDataStrict(tblInfo, oldCol, newCol) {
+		if !isMetaOnlyChange(tblInfo, oldCol, newCol) {
 			oldCol.ChangingFieldType = &newCol.FieldType
 		}
 		return updateVersionAndTableInfoWithCheck(jobCtx, job, tblInfo, true)
@@ -986,7 +1185,7 @@ func (w *worker) doModifyColumnWithCheck(
 		jobCtx.stepCtx, w,
 		dbInfo.Name, tblInfo.Name,
 		oldCol, newCol,
-		!noReorgDataStrict(tblInfo, oldCol, newCol),
+		!isMetaOnlyChange(tblInfo, oldCol, newCol),
 	)
 	if err != nil {
 		// If checked is true, it means we have done the check and found invalid data.
@@ -1008,11 +1207,54 @@ func (w *worker) doModifyColumnWithCheck(
 	return w.finishModifyColumnWithoutReorg(jobCtx, job, tblInfo, newCol, oldCol, pos)
 }
 
+// preserveOriginDefaultValue retains oldCol's origin default value when
+// MODIFY COLUMN reuses existing row storage without rewriting rows.
+func preserveOriginDefaultValue(newCol, oldCol *model.ColumnInfo) error {
+	newCol.OriginDefaultValue = oldCol.OriginDefaultValue
+	newCol.OriginDefaultValueBit = oldCol.OriginDefaultValueBit
+	newCol.Version = oldCol.Version
+	if newCol.GetOriginDefaultValue() == nil || oldCol.FieldType.Equals(&newCol.FieldType) {
+		return nil
+	}
+	ctx := exprctx.CtxWithHandleTruncateErrLevel(newReorgExprCtx(), errctx.LevelError)
+	if isStringStorageType(oldCol.GetType()) && isStringStorageType(newCol.GetType()) {
+		// Older versions could leave an oversized origin default after narrowing.
+		// Decode it as SELECT would, then enforce the target length strictly.
+		readCtx := exprctx.CtxWithHandleTruncateErrLevel(ctx, errctx.LevelWarn)
+		value, err := table.GetColOriginDefaultValue(readCtx, oldCol)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		converted, err := table.CastColumnValue(ctx, value, newCol, false, false)
+		if err == nil {
+			newCol.OriginDefaultValue = converted.GetString()
+			return nil
+		}
+	} else if _, err := table.GetColOriginDefaultValue(ctx, newCol); err == nil {
+		return nil
+	}
+	// A narrowed type can exclude an unused origin default. Data validation
+	// already checked every row that still depends on it.
+	newCol.OriginDefaultValue = nil
+	newCol.OriginDefaultValueBit = nil
+	return nil
+}
+
 func adjustTableInfoAfterModifyColumn(
 	tblInfo *model.TableInfo, newCol, oldCol *model.ColumnInfo, pos *ast.ColumnPosition) error {
 	// We need the latest column's offset and state. This information can be obtained from the store.
 	newCol.Offset = oldCol.Offset
 	newCol.State = oldCol.State
+	// An earlier subjob may have published or dropped an index since submission.
+	keyFlags := mysql.PriKeyFlag | mysql.UniqueKeyFlag | mysql.MultipleKeyFlag
+	if mysql.HasPriKeyFlag(oldCol.GetFlag()) {
+		// A concurrent ADD PRIMARY KEY may have made the column NOT NULL.
+		keyFlags |= mysql.NotNullFlag
+	}
+	newCol.SetFlag(newCol.GetFlag()&^keyFlags | oldCol.GetFlag()&keyFlags)
+	if err := preserveOriginDefaultValue(newCol, oldCol); err != nil {
+		return err
+	}
 	if pos != nil && pos.RelativeColumn != nil && oldCol.Name.L == pos.RelativeColumn.Name.L {
 		// For cases like `modify column b after b`, it should report this error.
 		return errors.Trace(infoschema.ErrColumnNotExists.GenWithStackByArgs(oldCol.Name, tblInfo.Name))
@@ -1092,39 +1334,6 @@ func adjustForeignKeyChildTableInfoAfterModifyColumn(infoCache *infoschema.InfoC
 	return infoList, nil
 }
 
-func needIndexReorg(oldCol, changingCol *model.ColumnInfo) bool {
-	if isIntegerChange(oldCol, changingCol) {
-		return mysql.HasUnsignedFlag(oldCol.GetFlag()) != mysql.HasUnsignedFlag(changingCol.GetFlag())
-	}
-
-	intest.Assert(isCharChange(oldCol, changingCol))
-
-	// Check index key part, ref tablecodec.GenIndexKey
-	if !collate.CompatibleCollate(oldCol.GetCollate(), changingCol.GetCollate()) {
-		return true
-	}
-
-	// Check index value part, ref tablecodec.GenIndexValuePortal
-	// TODO(joechenrh): It's better to check each index here, because not all indexes need
-	// reorg even if the below condition is true.
-	return types.NeedRestoredData(&oldCol.FieldType) != types.NeedRestoredData(&changingCol.FieldType)
-}
-
-func needRowReorg(oldCol, changingCol *model.ColumnInfo) bool {
-	// Integer changes can skip reorg
-	if isIntegerChange(oldCol, changingCol) {
-		return false
-	}
-
-	// Other changes except char changes need row reorg.
-	if !isCharChange(oldCol, changingCol) {
-		return true
-	}
-
-	// We have checked charset before, only need to check binary string, which needs padding.
-	return types.IsBinaryStr(&oldCol.FieldType) || types.IsBinaryStr(&changingCol.FieldType)
-}
-
 // checkModifyColumnData checks the values of the old column data
 func checkModifyColumnData(
 	ctx context.Context,
@@ -1176,16 +1385,20 @@ func buildCheckSQLFromModifyColumn(
 
 	var conditions []string
 	template := "SELECT %s FROM %s WHERE %s LIMIT 1"
-	checkColName := fmt.Sprintf("`%s`", oldCol.Name.O)
-	tableName := fmt.Sprintf("`%s`.`%s`", dbName.O, tblName.O)
+	checkColName := sqlescape.MustEscapeSQL("%n", oldCol.Name.O)
+	tableName := sqlescape.MustEscapeSQL("%n.%n", dbName.O, tblName.O)
 
 	if checkValueRange {
 		if mysql.IsIntegerType(oldTp) && mysql.IsIntegerType(changingTp) {
 			// Integer conversion
 			conditions = append(conditions, buildCheckRangeForIntegerTypes(oldCol, changingCol))
 		} else {
-			conditions = append(conditions, fmt.Sprintf("LENGTH(%s) > %d", checkColName, changingCol.FieldType.GetFlen()))
-			if oldTp == mysql.TypeVarchar && changingTp == mysql.TypeString {
+			lengthFunc := "CHAR_LENGTH"
+			if stringLengthInBytes(changingCol) {
+				lengthFunc = "LENGTH"
+			}
+			conditions = append(conditions, fmt.Sprintf("%s(%s) > %d", lengthFunc, checkColName, changingCol.GetFlen()))
+			if needsTrailingSpaceCheck(oldCol, changingCol) {
 				conditions = append(conditions, fmt.Sprintf("%s LIKE '%% '", checkColName))
 			}
 		}
@@ -1193,7 +1406,7 @@ func buildCheckSQLFromModifyColumn(
 
 	if isNullToNotNullChange(oldCol, changingCol) {
 		if !(oldTp != mysql.TypeTimestamp && changingTp == mysql.TypeTimestamp) {
-			conditions = append(conditions, fmt.Sprintf("`%s` IS NULL", oldCol.Name.O))
+			conditions = append(conditions, fmt.Sprintf("%s IS NULL", checkColName))
 		}
 	}
 
@@ -1209,7 +1422,7 @@ func buildCheckRangeForIntegerTypes(oldCol, changingCol *model.ColumnInfo) strin
 	changingTp := changingCol.GetType()
 	changingUnsigned := mysql.HasUnsignedFlag(changingCol.GetFlag())
 
-	columnName := fmt.Sprintf("`%s`", oldCol.Name.O)
+	columnName := sqlescape.MustEscapeSQL("%n", oldCol.Name.O)
 
 	if changingUnsigned {
 		upperBound := types.IntegerUnsignedUpperBound(changingTp)
@@ -1340,6 +1553,30 @@ func (w *worker) doModifyColumnTypeWithData(
 		}
 		switch job.ReorgMeta.AnalyzeState {
 		case model.AnalyzeStateNone:
+			if job.ReorgMeta.Stage == model.ReorgStageNone {
+				// Jobs created before staged reorg can reach this state without a stage.
+				stage := model.ReorgStageModifyColumnUpdateColumn
+				if job.SnapshotVer != 0 && len(changingIdxs) == 1 {
+					sctx, err := w.sessPool.Get()
+					if err != nil {
+						return ver, errors.Trace(err)
+					}
+					element, _, _, _, err := newReorgHandler(sess.NewSession(sctx)).GetDDLReorgHandle(job)
+					w.sessPool.Put(sctx)
+					if err != nil && !meta.ErrDDLReorgElementNotExist.Equal(err) {
+						return ver, errors.Trace(err)
+					}
+					// The current index worker builds all changing indexes together, so
+					// only a single index can resume from a legacy index checkpoint.
+					if err == nil && element != nil && bytes.Equal(element.TypeKey, meta.IndexElementKey) && element.ID == changingIdxs[0].ID {
+						stage = model.ReorgStageModifyColumnRecreateIndex
+					}
+				}
+				// Legacy indexes require transactional backfill, even when a
+				// multi-schema parent enabled fast reorg before backfill started.
+				job.ReorgMeta.ReorgTp = model.ReorgTypeTxn
+				job.ReorgMeta.Stage = stage
+			}
 			switch job.ReorgMeta.Stage {
 			case model.ReorgStageModifyColumnUpdateColumn:
 				var done bool
@@ -1389,6 +1626,9 @@ func (w *worker) doModifyColumnTypeWithData(
 			// because we will allocate new indexID for previous temp index.
 			reorderChangingIdx(oldIdxInfos, changingIdxInfos)
 
+			if err := w.syncMaskingPolicyForModifiedColumn(jobCtx, tblInfo, oldCol, targetCol); err != nil {
+				return ver, err
+			}
 			updateObjectState(oldCol, oldIdxInfos, model.StateWriteOnly)
 			updateObjectState(changingCol, changingIdxInfos, model.StatePublic)
 			markOldObjectRemoving(oldCol, changingCol, oldIdxInfos, changingIdxInfos, colName)
@@ -1416,9 +1656,6 @@ func (w *worker) doModifyColumnTypeWithData(
 		case model.StateDeleteOnly:
 			removedIdxIDs := removeOldObjects(tblInfo, oldCol, oldIdxInfos)
 			removedIdxIDs = append(removedIdxIDs, getIngestTempIndexIDs(job, changingIdxs)...)
-			if err := w.syncMaskingPolicyForModifiedColumn(jobCtx, tblInfo, oldCol, targetCol); err != nil {
-				return ver, errors.Trace(err)
-			}
 			analyzed := job.ReorgMeta.AnalyzeState == model.AnalyzeStateDone
 			modifyColumnEvent := notifier.NewModifyColumnEvent(tblInfo, []*model.ColumnInfo{changingCol}, analyzed)
 			err = asyncNotifyEvent(jobCtx, modifyColumnEvent, job, noSubJob, w.sess)
@@ -1595,7 +1832,11 @@ func (w *worker) doModifyColumnIndexReorg(
 			oldTp := oldCol.FieldType
 			oldName := oldCol.Name
 			oldID := oldCol.ID
-			tblInfo.Columns[oldCol.Offset] = args.Column.Clone()
+			newCol := args.Column.Clone()
+			if err := preserveOriginDefaultValue(newCol, oldCol); err != nil {
+				return ver, err
+			}
+			tblInfo.Columns[oldCol.Offset] = newCol
 			tblInfo.Columns[oldCol.Offset].ChangingFieldType = &oldTp
 			tblInfo.Columns[oldCol.Offset].Offset = oldCol.Offset
 			tblInfo.Columns[oldCol.Offset].ID = oldID
@@ -1733,6 +1974,13 @@ func isRetryableModifyColumnReorgJobError(err error, jobErrCnt int64) bool {
 	return isRetryableError(err, false)
 }
 
+func generatedColumnDependencyError(colName ast.CIStr, hidden bool) error {
+	if hidden {
+		return dbterror.ErrDependentByFunctionalIndex.GenWithStackByArgs(colName.O)
+	}
+	return dbterror.ErrDependentByGeneratedColumn.GenWithStackByArgs(colName.O)
+}
+
 func checkModifyColumnWithGeneratedColumnsConstraint(allCols []*table.Column, oldColName ast.CIStr) error {
 	for _, col := range allCols {
 		if col.GeneratedExpr == nil {
@@ -1741,10 +1989,7 @@ func checkModifyColumnWithGeneratedColumnsConstraint(allCols []*table.Column, ol
 		dependedColNames := FindColumnNamesInExpr(col.GeneratedExpr.Internal())
 		for _, name := range dependedColNames {
 			if name.Name.L == oldColName.L {
-				if col.Hidden {
-					return dbterror.ErrDependentByFunctionalIndex.GenWithStackByArgs(oldColName.O)
-				}
-				return dbterror.ErrDependentByGeneratedColumn.GenWithStackByArgs(oldColName.O)
+				return generatedColumnDependencyError(oldColName, col.Hidden)
 			}
 		}
 	}
@@ -2242,15 +2487,31 @@ func GetModifiableColumnJob(
 		// TODO: If user explicitly set NULL, we should throw error ErrPrimaryCantHaveNull.
 	}
 
-	if err = ProcessModifyColumnOptions(sctx, newCol, specNewColumn.Options); err != nil {
+	if err = processModifyColumnOptions(sctx, newCol, specNewColumn.Options, col.GeneratedExprString); err != nil {
 		return nil, errors.Trace(err)
+	}
+	if err = checkGeometryColumn(newCol.ColumnInfo); err != nil {
+		return nil, errors.Trace(err)
+	}
+	if err = checkGeometryModify(col.ColumnInfo, newCol.ColumnInfo); err != nil {
+		return nil, errors.Trace(err)
+	}
+	if is != nil {
+		_, masked, err := is.MaskingPolicyByTableColumn(context.Background(), t.Meta().ID, col.ID)
+		if err != nil {
+			return nil, err
+		}
+		if masked && isMaskedColumnTypeOrCharsetChanged(col.ColumnInfo, newCol.ColumnInfo) {
+			return nil, errors.Trace(dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("masked column type/length/precision/charset/collation change is forbidden"))
+		}
 	}
 
-	if err = checkModifyTypes(col.ColumnInfo, newCol.ColumnInfo, isColumnWithIndex(col.Name.L, t.Meta().Indices)); err != nil {
+	change, err := analyzeModifyColumn(t.Meta(), col.ColumnInfo, newCol.ColumnInfo)
+	if err != nil {
 		return nil, errors.Trace(err)
 	}
-	mayNeedChangeColData := !noReorgDataStrict(t.Meta(), col.ColumnInfo, newCol.ColumnInfo)
-	if err := validateMaterializedViewBaseModifyColumn(ctx, is, t, col.ColumnInfo, newCol.ColumnInfo, spec, mayNeedChangeColData); err != nil {
+	mayNeedChangeColData := change != model.ModifyTypeNoReorg
+	if err := validateMaterializedViewBaseModifyColumn(ctx, sctx, is, t, col.ColumnInfo, newCol.ColumnInfo, spec, mayNeedChangeColData); err != nil {
 		return nil, errors.Trace(err)
 	}
 	if mayNeedChangeColData {
@@ -2335,6 +2596,8 @@ func GetModifiableColumnJob(
 		return nil, dbterror.ErrBDRRestrictedDDL.FastGenByArgs(bdrRole)
 	}
 
+	// Earlier DDLs can change the source type before this job runs. Reserve
+	// reorg scheduling and settings; execution selects the actual conversion.
 	job := &model.Job{
 		Version:        model.GetJobVerInUse(),
 		SchemaID:       schema.ID,
@@ -2343,7 +2606,7 @@ func GetModifiableColumnJob(
 		TableName:      t.Meta().Name.L,
 		Type:           model.ActionModifyColumn,
 		BinlogInfo:     &model.HistoryInfo{},
-		NeedReorg:      mayNeedChangeColData,
+		NeedReorg:      true,
 		CDCWriteSource: sctx.GetSessionVars().CDCWriteSource,
 		SQLMode:        sctx.GetSessionVars().SQLMode,
 		SessionVars:    make(map[string]string),
@@ -2370,46 +2633,60 @@ func buildInvolvingSchemaInfoForMaterializedViewBaseModifyColumn(
 	schema *model.DBInfo,
 	baseTblInfo *model.TableInfo,
 ) []model.InvolvingSchemaInfo {
-	if is == nil || baseTblInfo == nil || schema == nil || baseTblInfo.MaterializedViewBase == nil {
+	if is == nil || baseTblInfo == nil || schema == nil {
 		return nil
 	}
 	baseInfo := baseTblInfo.MaterializedViewBase
-	if baseInfo.MLogID == 0 && len(baseInfo.MViewIDs) == 0 {
+	if baseInfo == nil || (baseInfo.MLogID == 0 && len(baseInfo.MViewIDs) == 0) {
 		return nil
 	}
+
 	involving := make([]model.InvolvingSchemaInfo, 0, 2+len(baseInfo.MViewIDs))
 	seen := make(map[string]struct{}, 2+len(baseInfo.MViewIDs))
-	addTable := func(dbName, tableName string) {
+	addTable := func(dbName, tableName string) bool {
 		if dbName == "" || tableName == "" {
-			return
+			return false
 		}
 		key := dbName + "\x00" + tableName
 		if _, ok := seen[key]; ok {
-			return
+			return false
 		}
 		seen[key] = struct{}{}
 		involving = append(involving, model.InvolvingSchemaInfo{Database: dbName, Table: tableName})
+		return true
 	}
-	addTable(schema.Name.L, baseTblInfo.Name.L)
-	if baseInfo.MLogID != 0 {
-		if mlogMeta, ok := is.TableInfoByID(baseInfo.MLogID); ok {
-			if mlogDB, ok := infoschema.SchemaByTable(is, mlogMeta); ok {
-				addTable(mlogDB.Name.L, mlogMeta.Name.L)
+
+	var addDependencies func(string, *model.TableInfo)
+	addDependencies = func(dbName string, info *model.TableInfo) {
+		if !addTable(dbName, info.Name.L) || info.MaterializedViewBase == nil {
+			return
+		}
+		baseInfo := info.MaterializedViewBase
+		if baseInfo.MLogID != 0 {
+			if mlogMeta, ok := is.TableInfoByID(baseInfo.MLogID); ok {
+				if mlogDB, ok := infoschema.SchemaByTable(is, mlogMeta); ok {
+					addTable(mlogDB.Name.L, mlogMeta.Name.L)
+				}
+			}
+		}
+		for _, mviewID := range baseInfo.MViewIDs {
+			mviewMeta, ok := is.TableInfoByID(mviewID)
+			if !ok {
+				continue
+			}
+			mviewDB, ok := infoschema.SchemaByTable(is, mviewMeta)
+			if ok {
+				addDependencies(mviewDB.Name.L, mviewMeta)
 			}
 		}
 	}
-	for _, mviewID := range baseInfo.MViewIDs {
-		if mviewMeta, ok := is.TableInfoByID(mviewID); ok {
-			if mviewDB, ok := infoschema.SchemaByTable(is, mviewMeta); ok {
-				addTable(mviewDB.Name.L, mviewMeta.Name.L)
-			}
-		}
-	}
+	addDependencies(schema.Name.L, baseTblInfo)
 	return involving
 }
 
 func validateMaterializedViewBaseModifyColumn(
 	ctx context.Context,
+	sctx sessionctx.Context,
 	is infoschema.InfoSchema,
 	baseTbl table.Table,
 	oldCol *model.ColumnInfo,
@@ -2433,7 +2710,6 @@ func validateMaterializedViewBaseModifyColumn(
 		op = "CHANGE COLUMN"
 	}
 	var mlogTableInfo *model.TableInfo
-	var mlogCol *model.ColumnInfo
 	tracked := false
 	if hasMLog {
 		mlogTable, ok := is.TableByID(ctx, baseInfo.MLogID)
@@ -2445,7 +2721,7 @@ func validateMaterializedViewBaseModifyColumn(
 			return err
 		}
 		var err error
-		mlogCol, tracked, err = trackedMaterializedViewLogColumnForModifyColumn(mlogTableInfo, oldCol.Name.L)
+		_, tracked, err = trackedMaterializedViewLogColumnForModifyColumn(mlogTableInfo, oldCol.Name.L)
 		if err != nil {
 			return err
 		}
@@ -2474,113 +2750,8 @@ func validateMaterializedViewBaseModifyColumn(
 		}
 		return nil
 	}
-	if tracked {
-		if _, err := validateMaterializedViewLogColumnTypeForModifyColumn(op, mlogTableInfo, mlogCol, newCol); err != nil {
-			return err
-		}
-	}
-	for _, mviewID := range baseInfo.MViewIDs {
-		mviewTable, ok := is.TableByID(ctx, mviewID)
-		if !ok {
-			return dbterror.ErrInvalidDDLJob.GenWithStackByArgs("modify column: dependent materialized view table not found")
-		}
-		if _, err := validateDependentMaterializedViewModifyColumn(op, baseTbl.Meta(), mviewTable.Meta(), oldCol, newCol); err != nil {
-			return errors.Trace(err)
-		}
-	}
-	return nil
-}
-
-// noReorgDataStrict is a strong check to decide whether we need to change the column data.
-// If it returns true, it means we don't need the reorg no matter what the data is.
-func noReorgDataStrict(tblInfo *model.TableInfo, oldCol, newCol *model.ColumnInfo) bool {
-	toUnsigned := mysql.HasUnsignedFlag(newCol.GetFlag())
-	originUnsigned := mysql.HasUnsignedFlag(oldCol.GetFlag())
-	needTruncationOrToggleSign := func() bool {
-		return (newCol.GetFlen() > 0 && (newCol.GetFlen() < oldCol.GetFlen() || newCol.GetDecimal() < oldCol.GetDecimal())) ||
-			(toUnsigned != originUnsigned)
-	}
-	// Ignore the potential max display length represented by integer's flen, use default flen instead.
-	defaultOldColFlen, _ := mysql.GetDefaultFieldLengthAndDecimal(oldCol.GetType())
-	defaultNewColFlen, _ := mysql.GetDefaultFieldLengthAndDecimal(newCol.GetType())
-	needTruncationOrToggleSignForInteger := func() bool {
-		return (defaultNewColFlen > 0 && defaultNewColFlen < defaultOldColFlen) || (toUnsigned != originUnsigned)
-	}
-
-	// Deal with the same type.
-	if oldCol.GetType() == newCol.GetType() {
-		switch oldCol.GetType() {
-		case mysql.TypeNewDecimal:
-			// Since type decimal will encode the precision, frac, negative(signed) and wordBuf into storage together, there is no short
-			// cut to eliminate data reorg change for column type change between decimal.
-			return oldCol.GetFlen() == newCol.GetFlen() && oldCol.GetDecimal() == newCol.GetDecimal() && toUnsigned == originUnsigned
-		case mysql.TypeEnum, mysql.TypeSet:
-			return !IsElemsChangedToModifyColumn(oldCol.GetElems(), newCol.GetElems())
-		case mysql.TypeTiny, mysql.TypeShort, mysql.TypeInt24, mysql.TypeLong, mysql.TypeLonglong:
-			return toUnsigned == originUnsigned
-		case mysql.TypeString:
-			// Due to the behavior of padding \x00 at binary type, always change column data when binary length changed
-			if types.IsBinaryStr(&oldCol.FieldType) {
-				return newCol.GetFlen() == oldCol.GetFlen()
-			}
-		case mysql.TypeTiDBVectorFloat32:
-			return !(newCol.GetFlen() != types.UnspecifiedLength && oldCol.GetFlen() != newCol.GetFlen())
-		}
-
-		return !needTruncationOrToggleSign()
-	}
-
-	oldTp := oldCol.GetType()
-	newTp := newCol.GetType()
-	// VARCHAR->CHAR, may need reorg.
-	if types.IsTypeVarchar(oldTp) && newTp == mysql.TypeString {
-		return false
-	}
-	// CHAR->VARCHAR
-	if oldTp == mysql.TypeString && types.IsTypeVarchar(newTp) {
-		// If there are related index, the index may need reorg.
-		relatedIndexes := getRelatedIndexIDs(tblInfo, oldCol.ID, false)
-		if len(relatedIndexes) > 0 {
-			return false
-		}
-	}
-
-	// Deal with the different type.
-	switch oldCol.GetType() {
-	case mysql.TypeVarchar, mysql.TypeString, mysql.TypeVarString, mysql.TypeBlob, mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob:
-		switch newCol.GetType() {
-		case mysql.TypeVarchar, mysql.TypeString, mysql.TypeVarString, mysql.TypeBlob, mysql.TypeTinyBlob, mysql.TypeMediumBlob, mysql.TypeLongBlob:
-			return !needTruncationOrToggleSign()
-		}
-	case mysql.TypeTiny, mysql.TypeShort, mysql.TypeInt24, mysql.TypeLong, mysql.TypeLonglong:
-		switch newCol.GetType() {
-		case mysql.TypeTiny, mysql.TypeShort, mysql.TypeInt24, mysql.TypeLong, mysql.TypeLonglong:
-			return !needTruncationOrToggleSignForInteger()
-		}
-		// conversion between float and double needs reorganization, see issue #31372
-	}
-
-	return false
-}
-
-// ConvertBetweenCharAndVarchar check whether column converted between char and varchar
-// TODO: it is used for plugins. so change plugin's using and remove it.
-func ConvertBetweenCharAndVarchar(oldCol, newCol byte) bool {
-	return types.ConvertBetweenCharAndVarchar(oldCol, newCol)
-}
-
-// IsElemsChangedToModifyColumn check elems changed
-func IsElemsChangedToModifyColumn(oldElems, newElems []string) bool {
-	if len(newElems) < len(oldElems) {
-		return true
-	}
-	for index, oldElem := range oldElems {
-		newElem := newElems[index]
-		if oldElem != newElem {
-			return true
-		}
-	}
-	return false
+	_, err := buildMaterializedViewRelatedTableInfoForModifyColumn(ctx, sctx, is, nil, op, baseTbl.Meta(), oldCol, newCol)
+	return err
 }
 
 // ProcessColumnCharsetAndCollation process column charset and collation
@@ -2651,7 +2822,8 @@ func checkColumnWithIndexConstraint(tbInfo *model.TableInfo, originalCol, newCol
 		if !modified {
 			return
 		}
-		err = checkIndexInModifiableColumns(columns, indexInfo)
+		typeChanged := !originalCol.FieldType.Equal(&newCol.FieldType)
+		err = checkIndexInModifiableColumns(columns, indexInfo, typeChanged)
 		if err != nil {
 			return
 		}
@@ -2684,7 +2856,7 @@ func checkColumnWithIndexConstraint(tbInfo *model.TableInfo, originalCol, newCol
 	return nil
 }
 
-func checkIndexInModifiableColumns(columns []*model.ColumnInfo, idxInfo *model.IndexInfo) error {
+func checkIndexInModifiableColumns(columns []*model.ColumnInfo, idxInfo *model.IndexInfo, typeChanged bool) error {
 	indexType := idxInfo.GetColumnarIndexType()
 	for _, ic := range idxInfo.Columns {
 		col := model.FindColumnInfo(columns, ic.Name.L)
@@ -2692,6 +2864,13 @@ func checkIndexInModifiableColumns(columns []*model.ColumnInfo, idxInfo *model.I
 			return dbterror.ErrKeyColumnDoesNotExits.GenWithStack("column does not exist: %s", ic.Name)
 		}
 
+		if indexType == model.ColumnarIndexTypeFulltext && typeChanged {
+			for _, field := range idxInfo.FullTextInfo.IndexFieldsForColumn(col.ID) {
+				if err := checkFullTextParserColumnType(col, field.IndexFieldOption.AnalyzerType); err != nil {
+					return err
+				}
+			}
+		}
 		if indexType != model.ColumnarIndexTypeNA {
 			continue
 		}
@@ -2709,45 +2888,45 @@ func checkIndexInModifiableColumns(columns []*model.ColumnInfo, idxInfo *model.I
 	return nil
 }
 
-// checkModifyTypes checks if the 'origin' type can be modified to 'to' type no matter directly change
-// or change by reorg. It returns error if the two types are incompatible and correlated change are not
-// supported. However, even the two types can be change, if the "origin" type contains primary key, error will be returned.
-func checkModifyTypes(from, to *model.ColumnInfo, needRewriteCollationData bool) error {
-	fromFt := &from.FieldType
-	toFt := &to.FieldType
-	canReorg, err := types.CheckModifyTypeCompatible(fromFt, toFt)
-	if err != nil {
-		if !canReorg {
-			return errors.Trace(dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs(err.Error()))
-		}
-		if mysql.HasPriKeyFlag(fromFt.GetFlag()) {
-			msg := "this column has primary key flag"
-			return dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs(msg)
-		}
+// checkGeometryModify allows MODIFY and CHANGE COLUMN on a geometry column, or to one,
+// only if the type, subtype and SRID attribute stay, so stored values are never rewritten.
+func checkGeometryModify(from, to *model.ColumnInfo) error {
+	if from.GetType() != mysql.TypeGeometry && to.GetType() != mysql.TypeGeometry {
+		return nil
 	}
-
-	err = checkModifyCharsetAndCollation(toFt.GetCharset(), toFt.GetCollate(), fromFt.GetCharset(), fromFt.GetCollate(), needRewriteCollationData)
-
-	if err != nil {
-		if toFt.GetCharset() == charset.CharsetGBK || fromFt.GetCharset() == charset.CharsetGBK {
-			return errors.Trace(err)
-		}
-		if strings.Contains(err.Error(), "Unsupported modifying collation") {
-			colErrMsg := "Unsupported modifying collation of column '%s' from '%s' to '%s' when index is defined on it."
-			err = dbterror.ErrUnsupportedModifyCollation.GenWithStack(colErrMsg, from.Name.L, from.GetCollate(), to.GetCollate())
-		}
-
-		// column type change can handle the charset change between these two types in the process of the reorg.
-		if dbterror.ErrUnsupportedModifyCharset.Equal(err) && canReorg {
-			return nil
-		}
+	if from.GetType() != to.GetType() {
+		return dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("can't convert a column to or from a geometry type")
 	}
-	return errors.Trace(err)
+	if from.FieldType.GetGeometryType() != to.FieldType.GetGeometryType() ||
+		from.HasSRID != to.HasSRID || from.SRID != to.SRID {
+		return dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("a geometry column can only change its name, comment, position, nullability and default")
+	}
+	return nil
 }
 
-// ProcessModifyColumnOptions process column options.
-// Export for tiflow.
+func isMaskedColumnTypeOrCharsetChanged(oldCol, newCol *model.ColumnInfo) bool {
+	if oldCol == nil || newCol == nil {
+		return false
+	}
+	if oldCol.GetType() != newCol.GetType() {
+		return true
+	}
+	if oldCol.GetFlen() != newCol.GetFlen() {
+		return true
+	}
+	// The owner may read mixed-case names from stored metadata.
+	return oldCol.GetDecimal() != newCol.GetDecimal() ||
+		!strings.EqualFold(oldCol.GetCharset(), newCol.GetCharset()) ||
+		!strings.EqualFold(oldCol.GetCollate(), newCol.GetCollate())
+}
+
+// ProcessModifyColumnOptions processes column options.
+// Exported for tiflow.
 func ProcessModifyColumnOptions(ctx sessionctx.Context, col *table.Column, options []*ast.ColumnOption) error {
+	return processModifyColumnOptions(ctx, col, options, "")
+}
+
+func processModifyColumnOptions(ctx sessionctx.Context, col *table.Column, options []*ast.ColumnOption, originalExpr string) error {
 	var sb strings.Builder
 	restoreFlags := format.RestoreStringSingleQuotes | format.RestoreKeyWordLowercase | format.RestoreNameBackQuotes |
 		format.RestoreSpacesAroundBinaryOperation | format.RestoreWithoutSchemaName | format.RestoreWithoutTableName
@@ -2790,17 +2969,31 @@ func ProcessModifyColumnOptions(ctx sessionctx.Context, col *table.Column, optio
 			col.AddFlag(mysql.OnUpdateNowFlag)
 			setOnUpdateNow = true
 		case ast.ColumnOptionGenerated:
+			normalizedExpr := opt.Expr
 			sb.Reset()
-			err = opt.Expr.Restore(restoreCtx)
+			err = normalizedExpr.Restore(restoreCtx)
 			if err != nil {
 				return errors.Trace(err)
+			}
+			// An unchanged legacy definition must retain its omitted WEEK modes.
+			// Capturing the current session's mode could change existing row/index
+			// values and make the stored/indexed expression-change checks reject it.
+			if sb.String() != originalExpr {
+				normalizedExpr, err = normalizeGeneratedColumnWeekMode(ctx.GetExprCtx().GetEvalCtx(), opt.Expr)
+				if err != nil {
+					return errors.Trace(err)
+				}
+				sb.Reset()
+				if err = normalizedExpr.Restore(restoreCtx); err != nil {
+					return errors.Trace(err)
+				}
 			}
 			col.GeneratedExprString = sb.String()
 			col.GeneratedStored = opt.Stored
 			col.Dependences = make(map[string]struct{})
 			// Only used by checkModifyGeneratedColumn, there is no need to set a ctor for it.
-			col.GeneratedExpr = table.NewClonableExprNode(nil, opt.Expr)
-			for _, colName := range FindColumnNamesInExpr(opt.Expr) {
+			col.GeneratedExpr = table.NewClonableExprNode(nil, normalizedExpr)
+			for _, colName := range FindColumnNamesInExpr(normalizedExpr) {
 				col.Dependences[colName.Name.L] = struct{}{}
 			}
 		case ast.ColumnOptionCollate:
@@ -2811,6 +3004,13 @@ func ProcessModifyColumnOptions(ctx sessionctx.Context, col *table.Column, optio
 			return errors.Trace(dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("can't modify with full text"))
 		case ast.ColumnOptionCheck:
 			return errors.Trace(dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("can't modify with check"))
+		case ast.ColumnOptionSRID:
+			if col.GetType() != mysql.TypeGeometry {
+				return errors.Trace(dbterror.ErrWrongUsage.GenWithStackByArgs("SRID", "non-geometry column"))
+			}
+			// The last SRID wins, as in MySQL.
+			col.HasSRID = true
+			col.SRID = opt.SRID
 		// Ignore ColumnOptionAutoRandom. It will be handled later.
 		case ast.ColumnOptionAutoRandom:
 		default:

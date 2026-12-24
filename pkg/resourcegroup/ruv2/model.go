@@ -20,11 +20,20 @@ import (
 	"math"
 )
 
+// ExprUnits counts heavy function occurrences multiplied by the modeled input rows.
+type ExprUnits struct {
+	ExprLike   float64
+	ExprJSON   float64
+	ExprRegexp float64
+	ExprHash   float64
+}
+
 // StmtUnits contains the raw work measured for one RU v3 calculation.
 type StmtUnits struct {
+	ExprUnits
 	// WriteStatement is one for a write DML, including one affecting no rows.
 	WriteStatement float64
-	// OperatorNum counts final plan occurrences, including pushed operators.
+	// OperatorNum counts chargeable plan occurrences, including pushed operators.
 	OperatorNum float64
 	// WriteKeys and WriteBytes describe committed TiKV payload. Explicit
 	// transactions contribute these only on COMMIT, not on each DML.
@@ -49,9 +58,10 @@ type StmtUnits struct {
 	// contributions retain their producer's size definition: distinct keys,
 	// build rows, or aggregation map entries, summed without normalization.
 	HashStateRows float64
-	// JoinOutputRows counts candidate pairs processed by root joins before other
-	// conditions, excluding null-extension rows and pairs skipped by short circuit.
-	// MPP joins retain TiFlash-reported output rows until candidate counts are available.
+	// JoinOutputRows counts candidate pairs processed by root and MPP joins before
+	// other conditions, excluding null-extension rows and pairs skipped by short
+	// circuit. Root joins use executor runtime stats; MPP joins use TiFlash's
+	// joined_rows counter. Missing evidence contributes zero.
 	JoinOutputRows float64
 }
 
@@ -133,6 +143,10 @@ func (units StmtUnits) Valid() bool {
 	return units.CrossAZNetBytes <= units.NetBytes && validValues(
 		units.CrossAZNetBytes,
 		units.CPUWork,
+		units.ExprLike,
+		units.ExprJSON,
+		units.ExprRegexp,
+		units.ExprHash,
 		units.ScanBytes,
 		units.NetBytes,
 		units.FrontendCompileBytes,
@@ -198,6 +212,10 @@ func validValues(values ...float64) bool {
 // Add returns the field-by-field sum of units and other. Validation is
 // intentionally left to Valid or Calculate.
 func (units StmtUnits) Add(other StmtUnits) StmtUnits {
+	units.ExprLike += other.ExprLike
+	units.ExprJSON += other.ExprJSON
+	units.ExprRegexp += other.ExprRegexp
+	units.ExprHash += other.ExprHash
 	units.CPUWork += other.CPUWork
 	units.ScanBytes += other.ScanBytes
 	units.NetBytes += other.NetBytes
@@ -215,6 +233,10 @@ func (units StmtUnits) Add(other StmtUnits) StmtUnits {
 // Sub subtracts other from units field by field. Validation is intentionally
 // left to Valid or Calculate.
 func (units StmtUnits) Sub(other StmtUnits) StmtUnits {
+	units.ExprLike -= other.ExprLike
+	units.ExprJSON -= other.ExprJSON
+	units.ExprRegexp -= other.ExprRegexp
+	units.ExprHash -= other.ExprHash
 	units.CPUWork -= other.CPUWork
 	units.ScanBytes -= other.ScanBytes
 	units.NetBytes -= other.NetBytes
