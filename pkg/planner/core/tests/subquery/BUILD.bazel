@@ -8,6 +8,10 @@ go_test(
         "subquery_test.go",
     ],
     flaky = True,
+<<<<<<< HEAD
+=======
+    shard_count = 3,
+>>>>>>> 94809c2662e (planner: preserve outer row multiplicity when rewriting semi joins (#74928))
     deps = [
         "//pkg/testkit",
         "//pkg/testkit/testsetup",
