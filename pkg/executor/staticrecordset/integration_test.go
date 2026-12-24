@@ -60,6 +60,19 @@ func TestStaticRecordSet(t *testing.T) {
 	require.Equal(t, int64(2), chk.GetRow(1).GetInt64(0))
 	require.Equal(t, int64(3), chk.GetRow(2).GetInt64(0))
 
+	fr, ok := srs.(interface{ FoundRows() (uint64, bool) })
+	require.True(t, ok)
+	_, available := fr.FoundRows()
+	require.False(t, available)
+
+	err = srs.Next(context.Background(), chk)
+	require.NoError(t, err)
+	require.Zero(t, chk.NumRows())
+
+	foundRows, available := fr.FoundRows()
+	require.True(t, available)
+	require.Equal(t, uint64(3), foundRows)
+
 	require.NoError(t, srs.Close())
 }
 
@@ -101,6 +114,19 @@ func TestStaticRecordSetWithTxn(t *testing.T) {
 	require.Equal(t, int64(2), chk.GetRow(1).GetInt64(0))
 	require.Equal(t, int64(3), chk.GetRow(2).GetInt64(0))
 
+	fr, ok := srs.(interface{ FoundRows() (uint64, bool) })
+	require.True(t, ok)
+	_, available := fr.FoundRows()
+	require.False(t, available)
+
+	err = srs.Next(context.Background(), chk)
+	require.NoError(t, err)
+	require.Zero(t, chk.NumRows())
+
+	foundRows, available := fr.FoundRows()
+	require.True(t, available)
+	require.Equal(t, uint64(3), foundRows)
+
 	require.NoError(t, srs.Close())
 }
 
@@ -138,6 +164,10 @@ func TestStaticRecordSetExceedGCTime(t *testing.T) {
 	chk := srs.NewChunk(nil)
 	err = srs.Next(context.Background(), chk)
 	require.Error(t, err)
+	fr, ok := srs.(interface{ FoundRows() (uint64, bool) })
+	require.True(t, ok)
+	_, available := fr.FoundRows()
+	require.False(t, available)
 	require.NoError(t, srs.Close())
 }
 
