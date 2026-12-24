@@ -172,16 +172,26 @@ them a queue pop sends one lock request per skipped row (see
   still has no primary. A request without `skip_locked` and without a primary is
   rejected. This replaces the search for a primary with single-key requests.
 
-A request without a primary must not be sent a second time when the outcome of the
-first is unknown (an RPC error after the request may have reached TiKV): the first
-attempt may have locked a key that the second one finds first in a different order
-(a key skipped before can be free now), and the transaction would then hold locks
-that point at two primaries. Before sending again, client-go rolls back the keys of
-the request and waits for the rollback. Region errors are not affected, because the
-request was not executed. A first attempt that TiKV executes late, after the
-rollback, can leave a lock the client does not know about; it refers to itself as
-the primary and is removed by other transactions when its TTL expires. This rule is
-not covered by the prototype and is to be verified in the TiKV and client-go PRs.
+A request with a limit or without a primary must not be sent a second time when the
+outcome of the first is unknown (an RPC error after the request may have reached
+TiKV), because a key skipped by the first attempt can be free at the second:
+
+- With a limit, the second attempt can reach the limit before it comes to a key that
+  the first attempt locked. That key is reported as `LockResultNotAttempted`, so the
+  transaction holds a lock the client does not know about. This also applies to a
+  transaction that has a primary.
+- Without a primary, the second attempt can lock a different first key, and the
+  transaction would then hold locks that point at two primaries.
+
+Before sending again, client-go rolls back the keys of the request and waits for the
+rollback. A request without a limit and with a primary can be sent again as it is:
+the second attempt reports the keys locked by the first as locked (Semantics 3).
+Region errors are not affected, because the request was not executed. A first attempt
+that TiKV executes late, after the rollback, can still leave a lock the client does
+not know about. If the request had no primary, the lock refers to itself as the
+primary and is removed by other transactions when its TTL expires. If it had one,
+the lock stays until the transaction ends. This rule is not covered by the prototype
+and is to be verified in the TiKV and client-go PRs.
 
 Two contract details implementations must uphold:
 
@@ -570,10 +580,12 @@ implement the rule for sending a request without a primary a second time.
 - A `WriteConflict` on one key retries the whole statement (Semantics 2). With
   short hold times it is the main cost left: in the benchmark, 64 workers with a
   hold time of 10 ms retry 1.3 times per transaction.
-- RPC-retry idempotency: a re-sent skip-locked request does not skip a key that the
-  lost first attempt locked. The lock belongs to the same transaction, so the retry
-  reports the key as locked (Semantics 3), and the client acts on the retry's
-  response only.
+- RPC-retry idempotency: a re-sent skip-locked request without a limit does not skip
+  a key that the lost first attempt locked. The lock belongs to the same transaction,
+  so the retry reports the key as locked (Semantics 3), and the client acts on the
+  retry's response only. With a limit this does not hold, because a key after the
+  limit is not checked for locks; such a request is rolled back before it is sent
+  again (see Protocol).
 - The per-key `Skipped` variant adds match arms in TiKV; Rust exhaustiveness covers
   the audit.
 
@@ -610,10 +622,11 @@ implement the rule for sending a request without a primary a second time.
 - Whether TiKV's in-memory pessimistic lock optimization needs a separate audit for
   skipped keys (no lock is written, so presumably not).
 - Exact minimum TiKV version constant (set when the TiKV PR lands in a release).
-- How client-go sends a request without a primary a second time (see Protocol). The
-  rule there is not prototyped. The alternative is that TiKV, before it locks
-  anything, looks for a lock of the same transaction on the keys of the request and
-  uses its primary.
+- How client-go sends a request with a limit or without a primary a second time (see
+  Protocol). The rule there is not prototyped. The alternative is that TiKV, before
+  it locks anything, looks for locks of the same transaction on the keys of the
+  request, counts them towards the limit and uses their primary. It costs one read
+  of the lock CF for each key of the request, including the keys after the limit.
 - `skip_locked` together with `is_shared_lock_upgrade` (added to the request for
   `SELECT ... FOR SHARE` after this document was written): a skip-locked statement
   on a row the transaction holds in shared mode. Not defined yet.
