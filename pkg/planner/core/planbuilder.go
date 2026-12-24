@@ -6495,7 +6495,14 @@ func (b *PlanBuilder) buildSelectInto(ctx context.Context, sel *ast.SelectStmt) 
 		return nil, err
 	}
 	nodeW := resolve.NewNodeWWithCtx(sel, b.resolveCtx)
-	targetPlan, _, err := OptimizeAstNodeNoCache(ctx, sctx, nodeW, b.is)
+	var targetPlan base.Plan
+	if b.disableSubQueryPreprocessing {
+		// Keep the SELECT privileges on this builder. A nested optimization
+		// would use a fresh builder that can evaluate subqueries.
+		targetPlan, err = b.Build(ctx, nodeW)
+	} else {
+		targetPlan, _, err = OptimizeAstNodeNoCache(ctx, sctx, nodeW, b.is)
+	}
 	if err != nil {
 		return nil, err
 	}

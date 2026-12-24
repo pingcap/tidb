@@ -148,7 +148,18 @@ func TestExplainExplorePrivileges(t *testing.T) {
 	denied("select t.a from test.t join test.t2 using (a)")
 	// A scalar subquery with two rows would error if run during the check.
 	denied("select (select a from test.t2) from test.t")
+	outfile := t.TempDir() + "/result"
+	into := fmt.Sprintf(" into outfile %q", outfile)
+	denied("select (select a from test.t2)" + into)
 	for _, prefix := range []string{"explain explore ", "explain explore analyze "} {
+		// The role grants SELECT on t, but not FILE. Checking the latter
+		// must not evaluate the subquery or change the caller's session.
+		tk.MustExec("set @evaluated = 0")
+		err := tk.QueryToErr(prefix + "select (select @evaluated := 1) from test.t" + into)
+		require.Truef(t, plannererrors.ErrSpecificAccessDenied.Equal(err), "%s: %v", prefix, err)
+		tk.MustQuery("select @evaluated").Check(testkit.Rows("0"))
+		require.NoFileExists(t, outfile)
+
 		require.NotEmpty(t, tk.MustQuery(prefix+query).Rows())
 		require.NotEmpty(t, tk.MustQuery(prefix+"'"+digest+"'").Rows())
 	}
