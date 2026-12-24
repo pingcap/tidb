@@ -1114,6 +1114,13 @@ impl<S: PdClient> TikvTxn<S> {
             lock_ctx.init_check_existence(keys.len());
         }
         let result = self.lock_keys(lock_ctx, keys);
+        // Go `doLockKeys` / `tryLockKeys`: the call's `lockKeyStats` merge
+        // into the statement's exec details whether or not it locked.
+        if let Some(details) = lock_ctx.stats.take() {
+            if let Some(cell) = &self.snapshot.read_state().kv_context {
+                cell.merge_lock_details(details, lock_ctx.in_share_mode);
+            }
+        }
         self.max_conflict_ts = self.max_conflict_ts.max(lock_ctx.max_locked_with_conflict_ts);
         result?;
         let values = if lock_ctx.return_values {
@@ -1124,7 +1131,6 @@ impl<S: PdClient> TikvTxn<S> {
         Ok(tidb_kv::transaction::AcquiredLocks {
             for_update_ts: lock_ctx.for_update_ts,
             values,
-            lock_keys_detail: lock_ctx.stats.take(),
         })
     }
     /// Go `tikvTxn.LockKeys`: client-go's `LockKeys` under `lock_ctx`, its

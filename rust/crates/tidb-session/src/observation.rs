@@ -352,7 +352,12 @@ impl Session {
         // The previous statement's per-statement state, reset in place where
         // nothing else holds it any more.
         self.release_statement_hooks_phases();
-        let mut spent = self.statement_handles.spent_observation.take();
+        let (mut spent_cop_stats, mut phases) = self
+            .statement_handles
+            .spent_observation
+            .take()
+            .map(|spent| (spent.cop_stats, spent.phases))
+            .unwrap_or_default();
         self.statement_observation = Some(StatementObservation {
             source,
             secure_text: None,
@@ -365,10 +370,17 @@ impl Session {
             original_table_hints: Vec::new(),
             binding: Default::default(),
             kv_exec_counter: Default::default(),
-            cop_stats: reset_or_new(
-                spent.as_mut().map(|spent| &mut spent.cop_stats),
-                tidb_executor::statement_cop_stats::StatementCopStats::with_ru_details(Arc::clone(&ru_details)),
-            ),
+            cop_stats: {
+                match tidb_hack::shared::unique_mut(&mut spent_cop_stats) {
+                    Some(slot) => slot.reset(Arc::clone(&ru_details)),
+                    None => {
+                        spent_cop_stats = Arc::new(tidb_executor::statement_cop_stats::StatementCopStats::with_ru_details(
+                            Arc::clone(&ru_details),
+                        ));
+                    }
+                }
+                spent_cop_stats
+            },
             ru_details,
             exec_details,
             ruv2_metrics,
@@ -376,7 +388,6 @@ impl Session {
             crucial: false,
             select_kind_select: false,
             phases: {
-                let mut phases = spent.map(|spent| spent.phases).unwrap_or_default();
                 match tidb_hack::shared::unique_mut(&mut phases) {
                     Some(slot) => slot.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).reset(parse),
                     None => {
@@ -502,7 +513,7 @@ impl Session {
         let caller_context = tikv_client::trace::current_trace_context();
         // Every field is the statement's own, assigned in place: a handle
         // the previous statement already published is kept, not recounted.
-        self.statement_kv_context.reset_lock_wait_start();
+        self.statement_kv_context.reset_lock_state();
         self.statement_kv_context.update(|context| {
             let tidb_kv::StatementKvContext {
                 caller_context: context_caller,
@@ -969,6 +980,9 @@ impl Session {
             .take()
         {
             observation.cop_stats.merge_commit_details(commit_details);
+        }
+        if let Some(details) = self.statement_kv_context.take_lock_details() {
+            observation.cop_stats.merge_lock_details(details);
         }
         observation.cop_stats.with_exec_details(|details| match details {
             Some(details) => {
@@ -1769,21 +1783,6 @@ fn keep_or_set<T: ?Sized>(slot: &mut Option<Arc<T>>, value: Option<&Arc<T>>) {
     match (slot.as_ref(), value) {
         (Some(current), Some(value)) if Arc::ptr_eq(current, value) => {}
         _ => *slot = value.map(Arc::clone),
-    }
-}
-
-/// `value` in the previous statement's allocation when nothing else holds it
-/// (Go resets its cached `StmtCtx`), else in a new one.
-fn reset_or_new<T>(previous: Option<&mut Arc<T>>, value: T) -> Arc<T> {
-    match previous {
-        Some(previous) => match tidb_hack::shared::unique_mut(previous) {
-            Some(slot) => {
-                *slot = value;
-                Arc::clone(previous)
-            }
-            None => Arc::new(value),
-        },
-        None => Arc::new(value),
     }
 }
 

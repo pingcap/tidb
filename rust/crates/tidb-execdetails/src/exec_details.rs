@@ -55,7 +55,6 @@ pub struct KvExecDetails {
     pub unpacked_bytes_received_mpp_cross_zone: i64,
 }
 
-#[cfg(test)]
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -182,9 +181,9 @@ pub struct ExecDetails {
     /// Go `ExecDetails.CommitDetail` (`*util.CommitDetails`).
     pub commit_detail: Option<CommitDetails>,
     /// Go `ExecDetails.LockKeysDetail` (`*util.LockKeysDetails`).
-    pub lock_keys_detail: Option<LockKeysDetails>,
+    pub lock_keys_detail: Option<Arc<LockKeysDetails>>,
     /// Go `ExecDetails.SharedLockKeysDetail` (`*util.LockKeysDetails`).
-    pub shared_lock_keys_detail: Option<LockKeysDetails>,
+    pub shared_lock_keys_detail: Option<Arc<LockKeysDetails>>,
     /// Go `ExecDetails.ReadPoolTaskDetails` (`*util.PoolTaskDetails`).
     pub read_pool_task_details: Option<tikv_client::util::PoolTaskDetails>,
     /// Go `ExecDetails.CopTime`.
@@ -340,7 +339,22 @@ struct SyncExecDetailsInner {
 /// Go `SyncExecDetails`: mutex-protected statement execution details.
 #[derive(Debug, Default)]
 pub struct SyncExecDetails {
-    inner: Mutex<Option<Box<SyncExecDetailsInner>>>,
+    inner: Mutex<StatementDetails>,
+}
+
+/// The running statement's details, and the record the previous statement
+/// left for the next one that has any (Go resets the `StmtCtx`'s in place).
+#[derive(Debug, Default)]
+struct StatementDetails {
+    current: Option<Box<SyncExecDetailsInner>>,
+    spare: Option<Box<SyncExecDetailsInner>>,
+}
+
+impl StatementDetails {
+    fn current_mut(&mut self) -> &mut SyncExecDetailsInner {
+        let spare = &mut self.spare;
+        self.current.get_or_insert_with(|| spare.take().unwrap_or_default())
+    }
 }
 
 impl SyncExecDetails {
@@ -350,7 +364,7 @@ impl SyncExecDetails {
             return;
         };
         let mut guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
-        let inner = guard.get_or_insert_with(|| Box::new(SyncExecDetailsInner::default()));
+        let inner = guard.current_mut();
         match &mut inner.exec_details.commit_detail {
             Some(existing) => existing.merge(commit_details),
             None => inner.exec_details.commit_detail = Some(commit_details.clone()),
@@ -361,7 +375,7 @@ impl SyncExecDetails {
     /// first is kept as it is, as Go keeps its pointer, not copied.
     pub fn merge_owned_commit_details(&self, commit_details: CommitDetails) {
         let mut guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
-        let inner = guard.get_or_insert_with(|| Box::new(SyncExecDetailsInner::default()));
+        let inner = guard.current_mut();
         match &mut inner.exec_details.commit_detail {
             Some(existing) => existing.merge(&commit_details),
             None => inner.exec_details.commit_detail = Some(commit_details),
@@ -374,7 +388,7 @@ impl SyncExecDetails {
             return;
         };
         let mut guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
-        let inner = guard.get_or_insert_with(|| Box::new(SyncExecDetailsInner::default()));
+        let inner = guard.current_mut();
         inner.exec_details.cop_time = inner.exec_details.cop_time.saturating_add(cop_time);
         inner.exec_details.cop_exec_details.backoff_time = inner
             .exec_details
@@ -413,7 +427,7 @@ impl SyncExecDetails {
             return;
         };
         let mut guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
-        let inner = guard.get_or_insert_with(|| Box::new(SyncExecDetailsInner::default()));
+        let inner = guard.current_mut();
         merge_read_pool_task_details(&mut inner.exec_details.read_pool_task_details, Some(details));
     }
 
@@ -431,7 +445,7 @@ impl SyncExecDetails {
         cop_time: Duration,
     ) {
         let mut guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
-        let inner = guard.get_or_insert_with(|| Box::new(SyncExecDetailsInner::default()));
+        let inner = guard.current_mut();
         inner.exec_details.cop_time = inner.exec_details.cop_time.saturating_add(cop_time);
         inner.exec_details.cop_exec_details.backoff_time = inner
             .exec_details
@@ -461,34 +475,38 @@ impl SyncExecDetails {
     }
 
     /// Go `MergeLockKeysExecDetails`.
-    pub fn merge_lock_keys_exec_details(&self, lock_keys: Option<&LockKeysDetails>) {
+    pub fn merge_lock_keys_exec_details(&self, lock_keys: Option<LockKeysDetails>) {
         let Some(lock_keys) = lock_keys else {
             return;
         };
         let mut guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
-        let inner = guard.get_or_insert_with(|| Box::new(SyncExecDetailsInner::default()));
+        let inner = guard.current_mut();
         match &mut inner.exec_details.lock_keys_detail {
-            Some(existing) => existing.merge(lock_keys),
-            None => inner.exec_details.lock_keys_detail = Some(lock_keys.clone()),
+            Some(existing) => Arc::make_mut(existing).merge(&lock_keys),
+            None => inner.exec_details.lock_keys_detail = Some(Arc::new(lock_keys)),
         }
     }
 
     /// Go `MergeSharedLockKeysExecDetails`.
-    pub fn merge_shared_lock_keys_exec_details(&self, lock_keys: Option<&LockKeysDetails>) {
+    pub fn merge_shared_lock_keys_exec_details(&self, lock_keys: Option<LockKeysDetails>) {
         let Some(lock_keys) = lock_keys else {
             return;
         };
         let mut guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
-        let inner = guard.get_or_insert_with(|| Box::new(SyncExecDetailsInner::default()));
+        let inner = guard.current_mut();
         match &mut inner.exec_details.shared_lock_keys_detail {
-            Some(existing) => existing.merge(lock_keys),
-            None => inner.exec_details.shared_lock_keys_detail = Some(lock_keys.clone()),
+            Some(existing) => Arc::make_mut(existing).merge(&lock_keys),
+            None => inner.exec_details.shared_lock_keys_detail = Some(Arc::new(lock_keys)),
         }
     }
 
     /// Go `Reset`.
-    pub fn reset(&self) {
-        *self.inner.lock().expect("SyncExecDetails mutex poisoned") = None;
+    pub fn reset(&mut self) {
+        let details = self.inner.get_mut().expect("SyncExecDetails mutex poisoned");
+        if let Some(mut current) = details.current.take() {
+            *current = SyncExecDetailsInner::default();
+            details.spare = Some(current);
+        }
     }
 
     /// Go `GetExecDetails` as an ownership-safe snapshot.
@@ -497,6 +515,7 @@ impl SyncExecDetails {
         self.inner
             .lock()
             .expect("SyncExecDetails mutex poisoned")
+            .current
             .as_deref()
             .map_or_else(ExecDetails::default, |inner| inner.exec_details.clone())
     }
@@ -504,7 +523,7 @@ impl SyncExecDetails {
     /// Borrows `ExecDetails` under the lock without cloning its maps.
     pub fn with_exec_details<R>(&self, f: impl FnOnce(Option<&ExecDetails>) -> R) -> R {
         let guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
-        f(guard.as_deref().map(|inner| &inner.exec_details))
+        f(guard.current.as_deref().map(|inner| &inner.exec_details))
     }
 
     /// Borrows `ExecDetails` and computes `CopTasksSummary` under one lock
@@ -514,7 +533,7 @@ impl SyncExecDetails {
         f: impl FnOnce(Option<&ExecDetails>, Option<CopTasksSummary>) -> R,
     ) -> R {
         let guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
-        let Some(inner) = guard.as_deref() else {
+        let Some(inner) = guard.current.as_deref() else {
             return f(None, None);
         };
         let summary = if inner.details_summary.num_cop_tasks == 0 {
@@ -539,7 +558,7 @@ impl SyncExecDetails {
     #[must_use]
     pub fn cop_tasks_details(&self) -> Option<CopTasksDetails> {
         let mut guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
-        let inner = guard.as_deref_mut()?;
+        let inner = guard.current.as_deref_mut()?;
         let n = inner.details_summary.num_cop_tasks;
         if n == 0 {
             return None;
@@ -606,7 +625,7 @@ impl SyncExecDetails {
     #[must_use]
     pub fn cop_tasks_summary(&self) -> Option<CopTasksSummary> {
         let guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
-        let inner = guard.as_deref()?;
+        let inner = guard.current.as_deref()?;
         if inner.details_summary.num_cop_tasks == 0 {
             return None;
         }
@@ -1263,7 +1282,7 @@ mod tests {
         let detail = ExecDetails {
             cop_time: Duration::from_secs(1) + Duration::from_millis(3),
             request_count: 1,
-            lock_keys_detail: Some(LockKeysDetails {
+            lock_keys_detail: Some(Arc::new(LockKeysDetails {
                 total_time: Duration::from_secs(1),
                 region_num: 2,
                 lock_keys: 10,
@@ -1286,7 +1305,7 @@ mod tests {
                     resolve_lock_time_ns: 2_000_000_000,
                 },
                 ..LockKeysDetails::default()
-            }),
+            })),
             commit_detail: Some(CommitDetails {
                 get_commit_ts_time: Duration::from_secs(1),
                 get_latest_ts_time: Duration::from_secs(1),

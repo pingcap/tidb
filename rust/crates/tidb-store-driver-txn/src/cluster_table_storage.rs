@@ -58,7 +58,6 @@
 use std::fmt;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
-use std::time::Instant;
 
 use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use crate::cluster_storage::{MutationBuffer, TableInfoCache};
@@ -203,9 +202,6 @@ fn acquire_statement_locks<S: StoreClient>(
     let result = transaction.lock_keys_in_statement(lock_ctx, keys, call);
     match result {
         Ok(acquired) => {
-            if let Some(detail) = &acquired.lock_keys_detail {
-                accumulate_lock_keys_detail(detail);
-            }
             // Go `PointGetExecutor.lockKeyBase` / `BatchPointGetExec`:
             // `IterateValuesNotLocked` -> `TxnCtx.SetPessimisticLockCache`.
             for (key, value) in acquired.values {
@@ -719,8 +715,8 @@ fn arm_fair_locking<S: StoreClient>(state: &mut SessionTransactionState<S>, fair
 
 /// Go `KVTxn.LockKeys` in a pessimistic transaction, as every statement lock
 /// takes it: fair locking armed, the locks acquired at the for-update
-/// timestamp, the lock duration observed, and the transaction ended when the
-/// failure is the transaction's. `None` when the transaction is not
+/// timestamp, and the transaction ended when the failure is the
+/// transaction's. `None` when the transaction is not
 /// pessimistic; the caller decides what that means.
 #[allow(clippy::too_many_arguments)]
 fn lock_pessimistic<S: StoreClient>(
@@ -738,19 +734,9 @@ fn lock_pessimistic<S: StoreClient>(
     // Go's `LockKeys` runs on the statement's ctx, which carries no deadline
     // of its own: each lock RPC is bounded by the client's request timeout.
     let call = tidb_gocontext::Context::background();
-    let lock_started = Instant::now();
     let outcome = acquire_statement_locks(transaction, lock_cache, lock_ctx, keys, duplicate_hints, &call);
     if matches!(outcome, LockKeysOutcome::TransactionError(_)) {
         let _ = finish_session_transaction(state);
-    } else {
-        // Go `LockKeysDetail.TotalTime` feeds the client-go
-        // `pessimistic_lock_keys_duration` histogram (`adapter.go:588`),
-        // charged per lock acquisition through the client's own registry.
-        let lock_elapsed = lock_started.elapsed();
-        accumulate_lock_observation(keys.len() as u64, lock_elapsed);
-        tidb_metrics::client_go_metrics::observe_pessimistic_lock_keys_duration(
-            lock_elapsed.as_secs_f64(),
-        );
     }
     Some(outcome)
 }
@@ -1345,93 +1331,6 @@ impl<S: StoreClient> SessionTransaction<S> {
     }
 }
 
-
-/// Shared Go pessimistic statement rebuild loop used by both the concrete
-/// TiKV transaction and the server's testable transaction authority.
-/// One pessimistic statement's lock observation, Go `LockKeysDetail`'s
-/// dashboard counterpart: how many keys the statement locked, how many
-/// pessimistic-statement retries it spent, and how long the lock acquisition
-/// waited. Go charges these to `StatementLockKeysCount`,
-/// `StatementPessimisticRetryCount`, and the client-go
-/// `pessimistic_lock_keys_duration` histogram (`adapter.go:580-588`).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct PessimisticLockObservation {
-    /// Go `LockKeysDetail.LockKeys`.
-    pub lock_keys: u64,
-    /// Go `a.retryCount`.
-    pub retries: usize,
-    /// Go `LockKeysDetail.TotalTime`.
-    pub lock_elapsed: std::time::Duration,
-    /// Go `LockKeysDetail.AggressiveLockNewCount`.
-    pub aggressive_lock_new_count: usize,
-    /// Go `LockKeysDetail.AggressiveLockDerivedCount`.
-    pub aggressive_lock_derived_count: usize,
-    /// Go `LockKeysDetail.LockedWithConflictCount`.
-    pub locked_with_conflict_count: usize,
-}
-
-thread_local! {
-    /// The lock activity of the statement CURRENTLY RUNNING on this worker,
-    /// accumulated across every lock RPC the statement makes and drained at
-    /// the statement boundary. The generic lock loop knows the numbers; the
-    /// dashboard families live one crate up, so the server's statement seam
-    /// reads them here.
-    static LAST_LOCK_OBSERVATION: std::cell::Cell<PessimisticLockObservation> =
-        std::cell::Cell::new(PessimisticLockObservation {
-            lock_keys: 0,
-            retries: 0,
-            lock_elapsed: std::time::Duration::ZERO,
-            aggressive_lock_new_count: 0,
-            aggressive_lock_derived_count: 0,
-            locked_with_conflict_count: 0,
-        });
-}
-
-/// Reads (and clears) the accumulated lock observation for this worker.
-#[must_use]
-pub fn take_last_pessimistic_lock_observation() -> Option<PessimisticLockObservation> {
-    LAST_LOCK_OBSERVATION.with(|slot| {
-        let observation = slot.replace(PessimisticLockObservation::default());
-        (observation.lock_keys > 0 || observation.retries > 0).then_some(observation)
-    })
-}
-
-/// The running statement's accumulated lock observation, left in place.
-#[must_use]
-pub fn peek_last_pessimistic_lock_observation() -> PessimisticLockObservation {
-    LAST_LOCK_OBSERVATION.with(std::cell::Cell::get)
-}
-
-/// Go `execDetails.LockKeysDetail.Merge(lockKeysDetail)`: the fair-locking
-/// half of one `LockKeys` call's details.
-fn accumulate_lock_keys_detail(detail: &tikv_client::util::LockKeysDetails) {
-    LAST_LOCK_OBSERVATION.with(|slot| {
-        let mut observation = slot.get();
-        observation.aggressive_lock_new_count += detail.aggressive_lock_new_count;
-        observation.aggressive_lock_derived_count += detail.aggressive_lock_derived_count;
-        observation.locked_with_conflict_count += detail.locked_with_conflict_count;
-        slot.set(observation);
-    });
-}
-
-fn accumulate_lock_observation(keys: u64, elapsed: std::time::Duration) {
-    LAST_LOCK_OBSERVATION.with(|slot| {
-        let mut observation = slot.get();
-        observation.lock_keys += keys;
-        observation.lock_elapsed += elapsed;
-        slot.set(observation);
-    });
-}
-
-/// Records the statement's pessimistic retry count for the session's
-/// `StatementPessimisticRetryCount` observation.
-pub fn record_lock_retries(retries: usize) {
-    LAST_LOCK_OBSERVATION.with(|slot| {
-        let mut observation = slot.get();
-        observation.retries = retries;
-        slot.set(observation);
-    });
-}
 
 fn finish_session_transaction<S: StoreClient>(
     state: &mut SessionTransactionState<S>,

@@ -23,7 +23,7 @@
 //! Copyright note: metric names, help strings, and label schemas are
 //! transcribed from the Apache-2.0-licensed pingcap/tidb source tree.
 
-use prometheus::{Counter, CounterVec, HistogramOpts, HistogramVec, Opts};
+use prometheus::{Counter, CounterVec, Histogram, HistogramOpts, HistogramVec, Opts};
 use std::sync::LazyLock;
 
 
@@ -286,14 +286,13 @@ pub static STATEMENT_PESSIMISTIC_RETRY_COUNT: LazyLock<tikv_client::metrics::Sha
 });
 
 /// Go `StatementSharedLockKeysCount` (`pkg/metrics`).
-pub static STATEMENT_SHARED_LOCK_KEYS_COUNT: LazyLock<HistogramVec> = LazyLock::new(|| {
-    register(HistogramVec::new(
+pub static STATEMENT_SHARED_LOCK_KEYS_COUNT: LazyLock<Histogram> = LazyLock::new(|| {
+    register(Histogram::with_opts(
         HistogramOpts::new(
             "tidb_session_statement_shared_lock_keys_count",
             "Keys locking for a single statement",
         )
         .buckets(prometheus::exponential_buckets(1.0, 2.0, 21).expect("valid buckets")),
-        &["type"],
     ))
 });
 

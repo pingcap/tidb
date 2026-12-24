@@ -60,7 +60,4 @@ pub struct AcquiredLocks {
     /// `get` then reads from that cache instead of storage). Empty unless
     /// the `LockCtx` asked for them (`InitReturnValues`). A key maps to `None` when TiKV reports it absent.
     pub values: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-    /// client-go `LockCtx.Stats` of the call, which Go hands the statement
-    /// through `util.LockKeysDetailCtxKey`.
-    pub lock_keys_detail: Option<tikv_client::util::LockKeysDetails>,
 }

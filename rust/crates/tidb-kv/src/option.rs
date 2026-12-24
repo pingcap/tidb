@@ -517,11 +517,25 @@ pub struct StatementKvContextCell(std::sync::Arc<StatementKvShared>);
 /// which its session goroutine writes, and Go's
 /// `StatementContext.lockWaitStartTime` (`atomic.Int64`, Unix nanos, 0
 /// unset), which a statement's concurrent lockers (a UNION's children) read
-/// and set, so it is atomic as in Go.
+/// and set, so it is atomic as in Go. The same lockers merge their
+/// `LockKeys` details; `has_lock_details` keeps a statement that locked
+/// nothing off the mutex.
 #[derive(Default)]
 struct StatementKvShared {
     context: tidb_hack::go_plain::GoPlain<StatementKvContext>,
     lock_wait_start: std::sync::atomic::AtomicI64,
+    has_lock_details: std::sync::atomic::AtomicBool,
+    lock_details: tidb_goruntime::sync::Mutex<StatementLockDetails>,
+}
+
+/// What the statement's `LockKeys` calls spent: the lock half of Go's
+/// `StmtCtx.mu.execDetails`.
+#[derive(Clone, Debug, Default)]
+pub struct StatementLockDetails {
+    /// Go `ExecDetails.LockKeysDetail`.
+    pub exclusive: Option<tikv_client::util::LockKeysDetails>,
+    /// Go `ExecDetails.SharedLockKeysDetail`.
+    pub shared: Option<tikv_client::util::LockKeysDetails>,
 }
 
 impl StatementKvContextCell {
@@ -567,9 +581,52 @@ impl StatementKvContextCell {
         std::time::UNIX_EPOCH + std::time::Duration::from_nanos(start.unsigned_abs())
     }
 
-    /// Go's statement reset of `lockWaitStartTime`.
-    pub fn reset_lock_wait_start(&self) {
+    /// Go `StatementContext.PessimisticLockStarted`.
+    #[must_use]
+    pub fn pessimistic_lock_started(&self) -> bool {
+        self.0.lock_wait_start.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
+    /// Go's statement reset of `lockWaitStartTime` and of the lock details.
+    pub fn reset_lock_state(&self) {
         self.0.lock_wait_start.store(0, std::sync::atomic::Ordering::SeqCst);
+        drop(self.take_lock_details());
+    }
+
+    /// Go `StmtCtx.MergeLockKeysExecDetails`, or with `shared`
+    /// `MergeSharedLockKeysExecDetails`, of one `LockKeys` call's details.
+    pub fn merge_lock_details(&self, details: tikv_client::util::LockKeysDetails, shared: bool) {
+        let mut merged = self.lock_details();
+        let slot = if shared { &mut merged.shared } else { &mut merged.exclusive };
+        match slot {
+            Some(existing) => existing.merge(&details),
+            None => *slot = Some(details),
+        }
+        self.0.has_lock_details.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Reads the statement's lock details; `None` when it locked nothing.
+    pub fn with_lock_details<R>(&self, f: impl FnOnce(&StatementLockDetails) -> R) -> Option<R> {
+        self.has_lock_details().then(|| f(&self.lock_details()))
+    }
+
+    /// Takes the statement's lock details; `None` when it locked nothing.
+    #[must_use]
+    pub fn take_lock_details(&self) -> Option<StatementLockDetails> {
+        if !self.has_lock_details() {
+            return None;
+        }
+        let mut details = self.lock_details();
+        self.0.has_lock_details.store(false, std::sync::atomic::Ordering::Release);
+        Some(std::mem::take(&mut *details))
+    }
+
+    fn has_lock_details(&self) -> bool {
+        self.0.has_lock_details.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn lock_details(&self) -> tidb_goruntime::sync::MutexGuard<'_, StatementLockDetails> {
+        self.0.lock_details.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 

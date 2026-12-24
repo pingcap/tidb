@@ -48,6 +48,12 @@ impl StatementCopStats {
         }
     }
 
+    /// Starts the next statement's details in this statement's storage.
+    pub fn reset(&mut self, ru_details: std::sync::Arc<tikv_client::RuDetails>) {
+        self.exec_details.reset();
+        self.ru_details = Some(ru_details);
+    }
+
     /// Go `StatementContext.GetExecDetails`.
     #[must_use]
     pub fn exec_details(&self) -> ExecDetails {
@@ -72,6 +78,13 @@ impl StatementCopStats {
     /// runs after the commit.
     pub fn merge_commit_details(&self, commit_details: tidb_execdetails::exec_details::CommitDetails) {
         self.exec_details.merge_owned_commit_details(commit_details);
+    }
+
+    /// Go `StmtCtx.MergeLockKeysExecDetails` and
+    /// `MergeSharedLockKeysExecDetails` of what the statement's locks spent.
+    pub fn merge_lock_details(&self, details: tidb_kv::StatementLockDetails) {
+        self.exec_details.merge_lock_keys_exec_details(details.exclusive);
+        self.exec_details.merge_shared_lock_keys_exec_details(details.shared);
     }
 
     /// Go `StmtCtx.CopTasksDetails`: `None` when no cop task reported.

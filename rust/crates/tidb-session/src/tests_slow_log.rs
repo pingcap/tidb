@@ -33,7 +33,7 @@ fn one(session: &mut Session, sql: &str) -> String {
 }
 
 /// A fresh directory holding this test's log files.
-fn log_dir(test: &str) -> std::path::PathBuf {
+pub(crate) fn log_dir(test: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "tidb-session-slow-log-{test}-{}",
         std::process::id()
@@ -44,7 +44,7 @@ fn log_dir(test: &str) -> std::path::PathBuf {
 }
 
 /// Go `logutil.InitLogger` with dedicated slow and general log files.
-fn install_loggers(dir: &std::path::Path) -> (String, String) {
+pub(crate) fn install_loggers(dir: &std::path::Path) -> (String, String) {
     let slow = dir.join("tidb-slow.log").to_string_lossy().into_owned();
     let general = dir.join("tidb-general.log").to_string_lossy().into_owned();
     let file = tidb_logutil::FileLogConfig {
@@ -64,7 +64,7 @@ fn install_loggers(dir: &std::path::Path) -> (String, String) {
     (slow, general)
 }
 
-fn read(path: &str) -> String {
+pub(crate) fn read(path: &str) -> String {
     let _ = tidb_logutil::sync();
     std::fs::read_to_string(path).unwrap_or_default()
 }
@@ -358,7 +358,7 @@ fn last_query_info_follows_statements_and_failures() {
 }
 
 /// The last slow-log entry whose statement line is `sql;`.
-fn entry_for(log: &str, sql: &str) -> String {
+pub(crate) fn entry_for(log: &str, sql: &str) -> String {
     let statement = format!("\n{sql};\n");
     let end = log
         .rfind(&statement)
@@ -383,7 +383,7 @@ fn field<'a>(entry: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
-fn seconds(entry: &str, key: &str) -> f64 {
+pub(crate) fn seconds(entry: &str, key: &str) -> f64 {
     field(entry, key)
         .unwrap_or_else(|| panic!("{key} in {entry}"))
         .parse()
