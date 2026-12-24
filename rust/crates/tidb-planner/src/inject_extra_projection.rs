@@ -888,7 +888,7 @@ mod tests {
         let child = dual(&plan_ids, vec![column(1)]);
         let mut base = BasePhysicalPlan::new(&plan_ids, "NominalSort", 1);
         base.base
-            .set_schema(Some(child.schema().cloned().unwrap_or_default()));
+            .set_schema_shared(Some(child.schema_shared().cloned().unwrap_or_default()));
         base.set_children(vec![child]);
         base.set_children_req_props(vec![Some(
             tidb_planner_property::PhysicalProperty::default(),
@@ -911,7 +911,7 @@ mod tests {
         let child = dual(&plan_ids, vec![column(1)]);
         let mut base = BasePhysicalPlan::new(&plan_ids, "NominalSort", 1);
         base.base
-            .set_schema(Some(child.schema().cloned().unwrap_or_default()));
+            .set_schema_shared(Some(child.schema_shared().cloned().unwrap_or_default()));
         base.set_children(vec![child]);
         base.set_children_req_props(vec![Some(
             tidb_planner_property::PhysicalProperty::default(),
@@ -934,7 +934,7 @@ mod tests {
         let child = dual(&plan_ids, vec![column(1)]);
         let mut base = BasePhysicalPlan::new(&plan_ids, "Union", 1);
         base.base
-            .set_schema(Some(child.schema().cloned().unwrap_or_default()));
+            .set_schema_shared(Some(child.schema_shared().cloned().unwrap_or_default()));
         base.set_children(vec![child.clone(), child]);
         let plan = PhysicalPlan::UnionAll(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::PhysicalUnionAll { base, mpp: false }));
 

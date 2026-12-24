@@ -59,6 +59,10 @@ pub struct AggInfo {
     pub schema: Schema,
 }
 
+/// Go `firstRowFuncMap`: each partial `firstrow`'s position with the
+/// position of the final one it merges into.
+pub type FirstRowFuncMap = smallvec::SmallVec<[(usize, usize); 4]>;
+
 /// The split's product: both halves plus the firstrow pairing Go returns as
 /// `firstRowFuncMap` (partial-index -> final-index here, pointer map there).
 #[derive(Debug)]
@@ -68,7 +72,7 @@ pub struct FinalModeSplit {
     /// The half kept at the root.
     pub final_agg: AggInfo,
     /// Which partial `firstrow` merges into which final `firstrow`.
-    pub first_row_func_map: HashMap<usize, usize>,
+    pub first_row_func_map: FirstRowFuncMap,
 }
 
 /// The three physical aggregation stages Go builds for a scalar single
@@ -902,7 +906,7 @@ pub fn remove_unnecessary_first_row(
     partial_agg_funcs: Vec<AggFuncDesc>,
     partial_gby_items: &[Expression],
     partial_schema: &mut Schema,
-    first_row_func_map: &HashMap<usize, usize>,
+    first_row_func_map: &[(usize, usize)],
 ) -> Vec<AggFuncDesc> {
     let mut partial_cursor = 0;
     let mut new_agg_funcs = Vec::with_capacity(partial_agg_funcs.len());
@@ -924,7 +928,7 @@ pub fn remove_unnecessary_first_row(
                 }
                 if gby_expr.equal(&agg_func.base.args[0]) {
                     can_optimize = true;
-                    if let Some(final_index) = first_row_func_map.get(&partial_index) {
+                    if let Some((_, final_index)) = first_row_func_map.iter().find(|(partial, _)| *partial == partial_index) {
                         final_agg_funcs[*final_index].base.args[0] = final_gby_items[j].clone();
                     }
                     break;
@@ -1085,8 +1089,7 @@ pub fn build_final_mode_aggregation_of(
     partial_is_cop: bool,
     is_mpp_task: bool,
 ) -> Option<FinalModeSplit> {
-    let mut first_row_func_map: HashMap<usize, usize> =
-        HashMap::with_capacity(original.agg_funcs.len());
+    let mut first_row_func_map = FirstRowFuncMap::new();
     let mut partial = AggInfo {
         agg_funcs: Vec::with_capacity(original.agg_funcs.len()),
         group_by_items: original.group_by_items.to_vec(),
@@ -1121,7 +1124,7 @@ pub fn build_final_mode_aggregation_of(
     for (i, agg_func) in original.agg_funcs.iter().enumerate() {
         // Go builds `finalAggFunc` field by field; the base fields land at
         // the end of the loop body exactly as Go's trailing assignments do.
-        let mut final_name = agg_func.name().to_owned();
+        let mut final_name = agg_func.base.name.clone();
         let mut final_mode = AggFunctionMode::Complete;
         let mut final_has_distinct = false;
         let mut final_order_by_items = agg_func.order_by_items.clone();
@@ -1200,7 +1203,7 @@ pub fn build_final_mode_aggregation_of(
             if need_count(&final_name) {
                 if is_mpp_task && final_name == names::COUNT {
                     // For MPP the final count() merges by sum().
-                    final_name = names::SUM.to_owned();
+                    final_name = names::SUM.into();
                 } else {
                     partial
                         .schema
@@ -1286,7 +1289,7 @@ pub fn build_final_mode_aggregation_of(
                 // Other descriptors just split into two identical halves.
                 let partial_func_desc = agg_func.clone();
                 if agg_func.name() == names::FIRST_ROW {
-                    first_row_func_map.insert(partial.agg_funcs.len(), i);
+                    first_row_func_map.push((partial.agg_funcs.len(), i));
                 }
                 partial.agg_funcs.push(partial_func_desc);
             }
@@ -1306,7 +1309,7 @@ pub fn build_final_mode_aggregation_of(
 
         final_agg.agg_funcs.push(AggFuncDesc {
             base: tidb_expression_aggregation::BaseFuncDesc {
-                name: final_name.into(),
+                name: final_name,
                 args: args.into(),
                 ret_type: agg_func.base.ret_type.clone(),
             },

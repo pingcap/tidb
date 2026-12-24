@@ -208,9 +208,9 @@ impl BaseLogicalPlan {
     /// an operator built without its own schema (a Limit or TopN a push-down
     /// rule creates) reports its only child's.
     #[must_use]
-    pub fn schema_or_child_schema(&self) -> Option<&Schema> {
-        self.base.schema().or_else(|| match self.children.as_slice() {
-            [child] => child.schema(),
+    pub fn schema_or_child_schema(&self) -> Option<&std::sync::Arc<Schema>> {
+        self.base.schema_shared().or_else(|| match self.children.as_slice() {
+            [child] => child.schema_shared(),
             _ => None,
         })
     }

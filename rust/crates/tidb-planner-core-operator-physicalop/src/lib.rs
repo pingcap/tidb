@@ -1155,7 +1155,7 @@ fn sort_base(
         sort.base.base.query_block_offset(),
     );
     base.base.set_stats(stats);
-    base.base.set_schema(sort.base.schema_or_child_schema().cloned());
+    base.base.set_schema_shared(sort.base.schema_or_child_schema().cloned());
     base.set_children_req_props(vec![Some(child_prop)]);
     base
 }
@@ -1401,7 +1401,7 @@ pub fn exhaust_physical_plans_4_logical_limit(
             p.base.base.query_block_offset(),
         );
         base.base.set_stats_shared(p.base.base.stats_shared().cloned());
-        base.base.set_schema(p.base.schema_or_child_schema().cloned());
+        base.base.set_schema_shared(p.base.schema_or_child_schema().cloned());
         base.set_children_req_props(vec![Some(result_prop.clone())]);
         ret.push(PhysicalPlan::Limit(crate::PlanBox::new(PhysicalLimit {
             base,
@@ -1856,7 +1856,7 @@ pub fn find_best_task_4_logical_table_dual(
     // the same empty schema, and projection elimination derefs the child's
     // schema, so the physical copy materialises the empty default.
     base.base
-        .set_schema(Some(p.base.base.schema().cloned().unwrap_or_default()));
+        .set_schema_shared(Some(p.base.base.schema_shared().cloned().unwrap_or_default()));
     base.base
         .set_output_names_shared(p.base.base.output_names_shared().cloned());
     let dual = PhysicalPlan::TableDual(crate::PlanBox::new(PhysicalTableDual {
@@ -4043,7 +4043,7 @@ pub fn get_phys_limits(
             topn.base.base.query_block_offset(),
         );
         base.base.set_stats_shared(topn.base.base.stats_shared().cloned());
-        base.base.set_schema(topn.base.schema_or_child_schema().cloned());
+        base.base.set_schema_shared(topn.base.schema_or_child_schema().cloned());
         base.set_children_req_props(vec![Some(result_prop.clone())]);
         ret.push(PhysicalPlan::Limit(crate::PlanBox::new(PhysicalLimit {
             base,
@@ -4173,7 +4173,7 @@ pub fn get_phys_top_n(
                 topn.base.base.query_block_offset(),
             );
             base.base.set_stats_shared(topn.base.base.stats_shared().cloned());
-            base.base.set_schema(topn.base.schema_or_child_schema().cloned());
+            base.base.set_schema_shared(topn.base.schema_or_child_schema().cloned());
             base.set_children_req_props(vec![Some(result_prop)]);
             ret.push(PhysicalPlan::TopN(crate::PlanBox::new(PhysicalTopN {
                 base,
@@ -4202,7 +4202,7 @@ pub fn get_phys_top_n(
             topn.base.base.query_block_offset(),
         );
         base.base.set_stats_shared(topn.base.base.stats_shared().cloned());
-        base.base.set_schema(topn.base.schema_or_child_schema().cloned());
+        base.base.set_schema_shared(topn.base.schema_or_child_schema().cloned());
         base.set_children_req_props(vec![Some(result_prop.clone())]);
         ret.push(PhysicalPlan::TopN(crate::PlanBox::new(PhysicalTopN {
             base,
@@ -4225,7 +4225,7 @@ pub fn get_phys_top_n(
                     topn.base.base.query_block_offset(),
                 );
                 base.base.set_stats_shared(topn.base.base.stats_shared().cloned());
-                base.base.set_schema(topn.base.schema_or_child_schema().cloned());
+                base.base.set_schema_shared(topn.base.schema_or_child_schema().cloned());
                 base.set_children_req_props(vec![Some(advisory_prop)]);
                 ret.push(PhysicalPlan::TopN(crate::PlanBox::new(PhysicalTopN {
                     base,
@@ -4264,7 +4264,7 @@ pub fn get_phys_top_n(
                     topn.base.base.query_block_offset(),
                 );
                 base.base.set_stats_shared(topn.base.base.stats_shared().cloned());
-                base.base.set_schema(topn.base.schema_or_child_schema().cloned());
+                base.base.set_schema_shared(topn.base.schema_or_child_schema().cloned());
                 base.set_children_req_props(vec![Some(result_prop)]);
                 ret.push(PhysicalPlan::TopN(crate::PlanBox::new(PhysicalTopN {
                     base,
