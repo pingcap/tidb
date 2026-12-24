@@ -11680,31 +11680,36 @@ impl<PdC: PdClient> Committer<PdC> {
     /// reach `TxnCommitBatchSize`.
     async fn primary_commit_batch(&self, primary_key: &Key) -> Result<Vec<Key>> {
         let region = self.rpc.region_for_key(primary_key).await?;
-        let mut keys: Vec<Key> = self
+        let mut keys: Vec<&Key> = self
             .mutations
             .iter()
-            .map(|mutation| Key::from(mutation.key.clone()))
+            .map(|mutation| <&Key>::from(&mutation.key))
             .filter(|key| region.contains(key))
             .collect();
-        keys.sort();
+        keys.sort_unstable();
         let limit = if crate::util::eval_failpoint_async("twoPCRequestBatchSizeLimit", crate::util::FailpointValue).await.ok().flatten().is_some() { 1 }
             else { crate::kv::TXN_COMMIT_BATCH_SIZE.load(atomic::Ordering::Relaxed) };
-        let mut batch = Vec::new();
+        let mut start = 0;
         let mut size = 0_u64;
         let mut holds_primary = false;
-        for key in keys {
+        let mut end = 0;
+        for &key in &keys {
             if size >= limit {
                 if holds_primary {
                     break;
                 }
-                batch.clear();
+                start = end;
                 size = 0;
             }
-            size += <&[u8]>::from(&key).len() as u64;
-            holds_primary |= &key == primary_key;
-            batch.push(key);
+            size += <&[u8]>::from(key).len() as u64;
+            holds_primary |= key == primary_key;
+            end += 1;
         }
-        Ok(if holds_primary { batch } else { vec![primary_key.clone()] })
+        Ok(if holds_primary {
+            keys[start..end].iter().map(|&key| key.clone()).collect()
+        } else {
+            vec![primary_key.clone()]
+        })
     }
 
     /// Prepares and commits the primary key, returning the commit version.

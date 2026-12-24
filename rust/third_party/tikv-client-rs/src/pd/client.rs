@@ -130,7 +130,8 @@ pub trait PdClient: Send + Sync + 'static {
     where
         K: AsRef<Key> + Into<K2>,
     {
-        let mut groups = Vec::new();
+        // Most requests stay in one region.
+        let mut groups = Vec::with_capacity(1);
         let mut keys = keys.peekable();
         while let Some(key) = keys.next() {
             let region = match self.region_for_key_blocking(key.as_ref()) {
