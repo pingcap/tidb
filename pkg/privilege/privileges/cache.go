@@ -223,6 +223,8 @@ type dbRecord struct {
 
 	dbPatChars []byte
 	dbPatTypes []byte
+	dbExact    string
+	exactMatch bool
 }
 
 type tablesPrivRecord struct {
@@ -392,6 +394,9 @@ func newMySQLPrivilege() *MySQLPrivilege {
 // FindAllUserEffectiveRoles is used to find all effective roles grant to this user.
 // This method will filter out the roles that are not granted to the user but are still in activeRoles
 func (p *MySQLPrivilege) FindAllUserEffectiveRoles(user, host string, activeRoles []*auth.RoleIdentity) []*auth.RoleIdentity {
+	if len(activeRoles) == 0 {
+		return nil
+	}
 	grantedActiveRoles := make([]*auth.RoleIdentity, 0, len(activeRoles))
 	for _, role := range activeRoles {
 		if p.FindRole(user, host, role) {
@@ -403,6 +408,9 @@ func (p *MySQLPrivilege) FindAllUserEffectiveRoles(user, host string, activeRole
 
 // FindAllRole is used to find all roles grant to this user.
 func (p *MySQLPrivilege) FindAllRole(activeRoles []*auth.RoleIdentity) []*auth.RoleIdentity {
+	if len(activeRoles) == 0 {
+		return nil
+	}
 	queue, head := make([]*auth.RoleIdentity, 0, len(activeRoles)), 0
 	queue = append(queue, activeRoles...)
 	// Using breadth first search to find all roles grant to this user.
@@ -1211,6 +1219,10 @@ func (p *MySQLPrivilege) decodeDBTableRow(userList map[string]struct{}) func(chu
 			case f.ColumnAsName.L == "db":
 				value.DB = strings.Clone(row.GetString(i))
 				value.dbPatChars, value.dbPatTypes = stringutil.CompilePatternBinary(strings.ToUpper(value.DB), '\\')
+				if stringutil.IsExactMatch(value.dbPatTypes) && isASCII(string(value.dbPatChars)) {
+					value.exactMatch = true
+					value.dbExact = string(value.dbPatChars)
+				}
 			case f.Column.GetType() == mysql.TypeEnum:
 				if row.GetEnum(i).String() != "Y" {
 					continue
@@ -1416,9 +1428,32 @@ func (record *baseRecord) fullyMatch(user, host string) bool {
 	return record.User == user && record.Host == host
 }
 
+func isASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
 func (record *dbRecord) match(user, host, db string) bool {
-	return record.baseRecord.match(user, host) &&
-		patternMatch(strings.ToUpper(db), record.dbPatChars, record.dbPatTypes)
+	if !record.baseRecord.match(user, host) {
+		return false
+	}
+	if isASCII(db) {
+		if record.exactMatch {
+			return strings.EqualFold(record.dbExact, db)
+		}
+		return stringutil.DoMatchByIndex(len(record.dbPatChars), len(db), record.dbPatTypes, func(strIdx, patIdx int) bool {
+			c := db[strIdx]
+			if c >= 'a' && c <= 'z' {
+				c -= 'a' - 'A'
+			}
+			return c == record.dbPatChars[patIdx]
+		})
+	}
+	return patternMatch(strings.ToUpper(db), record.dbPatChars, record.dbPatTypes)
 }
 
 func (record *tablesPrivRecord) match(user, host, db, table string) bool {
@@ -1590,29 +1625,39 @@ func (p *MySQLPrivilege) MatchColumns(user, host, db, table, column string) *col
 	return nil
 }
 
+func (p *MySQLPrivilege) hasDynamicPrivilege(user, host, privName string, withGrant bool) bool {
+	item, exists := p.dynamicPriv.Get(itemDynamicPriv{username: user})
+	if !exists {
+		return false
+	}
+	for i := range item.data {
+		record := &item.data[i]
+		if record.match(user, host) {
+			if withGrant && !record.GrantOption {
+				continue
+			}
+			if record.PrivilegeName == privName {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // HasExplicitlyGrantedDynamicPrivilege checks if a user has a DYNAMIC privilege
 // without accepting SUPER privilege as a fallback.
 func (p *MySQLPrivilege) HasExplicitlyGrantedDynamicPrivilege(activeRoles []*auth.RoleIdentity, user, host, privName string, withGrant bool) bool {
 	privName = strings.ToUpper(privName)
+	if len(activeRoles) == 0 {
+		return p.hasDynamicPrivilege(user, host, privName, withGrant)
+	}
 	roleList := p.FindAllUserEffectiveRoles(user, host, activeRoles)
 	roleList = append(roleList, &auth.RoleIdentity{Username: user, Hostname: host})
 	// Loop through each of the roles and return on first match
 	// If grantable is required, ensure the record has the GrantOption set.
 	for _, r := range roleList {
-		u := r.Username
-		h := r.Hostname
-		item, exists := p.dynamicPriv.Get(itemDynamicPriv{username: u})
-		if exists {
-			for _, record := range item.data {
-				if record.match(u, h) {
-					if withGrant && !record.GrantOption {
-						continue
-					}
-					if record.PrivilegeName == privName {
-						return true
-					}
-				}
-			}
+		if p.hasDynamicPrivilege(r.Username, r.Hostname, privName, withGrant) {
+			return true
 		}
 	}
 	return false
@@ -1645,6 +1690,22 @@ func (p *MySQLPrivilege) RequestDynamicVerification(activeRoles []*auth.RoleIden
 func (p *MySQLPrivilege) RequestVerification(activeRoles []*auth.RoleIdentity, user, host, db, table, column string, priv mysql.PrivilegeType) bool {
 	if priv == mysql.UsagePriv {
 		return true
+	}
+
+	if len(activeRoles) == 0 {
+		if userRecord := p.matchUser(user, host); userRecord != nil && userRecord.Privileges&priv > 0 {
+			return true
+		}
+		if dbRecord := p.matchDB(user, host, db); dbRecord != nil && dbRecord.Privileges&priv > 0 {
+			return true
+		}
+		if tableRecord := p.matchTables(user, host, db, table); tableRecord != nil && tableRecord.TablePriv&priv > 0 {
+			return true
+		}
+		if columnRecord := p.MatchColumns(user, host, db, table, column); columnRecord != nil && columnRecord.ColumnPriv&priv > 0 {
+			return true
+		}
+		return priv == 0
 	}
 
 	roleList := p.FindAllUserEffectiveRoles(user, host, activeRoles)

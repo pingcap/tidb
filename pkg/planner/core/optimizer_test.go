@@ -39,6 +39,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/util/coretestsdk"
 	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/store/copr"
+	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/pingcap/tipb/go-tipb"
@@ -737,4 +738,42 @@ func TestInternalSQLScanUserTableCollectsPredicateColumns(t *testing.T) {
 	require.NotZero(t, flags&rule.FlagSyncWaitStatsLoadPoint)
 	_, err = logicalOptimize(ctx, flags, lp)
 	require.NoError(t, err)
+}
+
+func TestVisitInfo4PrivCheckNoTempTableFastPath(t *testing.T) {
+	ctx := context.Background()
+	db := &model.DBInfo{ID: 1, Name: ast.NewCIStr("test"), State: model.StatePublic}
+	db.Deprecated.Tables = []*model.TableInfo{{
+		ID: 42, DBID: db.ID, Name: ast.NewCIStr("t1"), State: model.StatePublic,
+	}}
+	b := infoschema.NewBuilder(nil, 64<<20, nil, infoschema.NewData(), true)
+	require.NoError(t, b.InitWithDBInfos([]*model.DBInfo{db}, nil, nil, nil, 1))
+	baseIS := b.Build(1)
+
+	vs := []visitInfo{
+		{privilege: mysql.SelectPriv, db: "test", table: "t1"},
+		{privilege: mysql.SelectPriv, db: "test", table: "tmp"},
+	}
+
+	// Without temporary tables, VisitInfo4PrivCheck returns vs directly with zero allocations.
+	for _, node := range []ast.Node{&ast.SelectStmt{}, &ast.DropTableStmt{}} {
+		got := VisitInfo4PrivCheck(ctx, baseIS, node, vs)
+		require.Same(t, &vs[0], &got[0])
+		require.Equal(t, 0.0, testing.AllocsPerRun(50, func() {
+			_ = VisitInfo4PrivCheck(ctx, baseIS, node, vs)
+		}))
+	}
+
+	// With a local temporary table present, it must still be filtered out.
+	tempIS := &infoschema.SessionExtendedInfoSchema{
+		InfoSchema:           baseIS,
+		LocalTemporaryTables: infoschema.NewSessionTables(),
+	}
+	require.NoError(t, tempIS.LocalTemporaryTables.AddTable(db, table.MockTableFromMeta(&model.TableInfo{
+		ID: 99, DBID: db.ID, Name: ast.NewCIStr("tmp"), State: model.StatePublic, TempTableType: model.TempTableLocal,
+	})))
+	for _, node := range []ast.Node{&ast.SelectStmt{}, &ast.DropTableStmt{}} {
+		got := VisitInfo4PrivCheck(ctx, tempIS, node, vs)
+		require.Equal(t, vs[:1], got)
+	}
 }
