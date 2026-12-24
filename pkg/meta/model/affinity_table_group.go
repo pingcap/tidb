@@ -37,6 +37,12 @@ const (
 // partition with ordinal i of the member in slot s has the physical ID
 // StartID + i*MemberSlots + s, so partitions with the same ordinal are adjacent
 // in the key space and are covered by one PD affinity group.
+//
+// Creating a member table takes one slot of the group, and so does each TRUNCATE
+// of a member or its partitions. Slots are never returned, even if the job fails
+// or the table is dropped. When they run out, existing members still work, but
+// new members and TRUNCATE need a new group. ID, Partitions, MemberSlots and
+// StartID never change, because physical IDs and row routing depend on them.
 type AffinityTableGroupInfo struct {
 	ID          int64       `json:"id"`
 	Name        ast.CIStr   `json:"name"`
