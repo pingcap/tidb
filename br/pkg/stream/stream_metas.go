@@ -50,6 +50,8 @@ const (
 	lockPrefix        = "v1/LOCK"
 	appendLockPrefix  = "v1/APPEND_LOCK"
 
+	migrationMetadataDownloadBatchSize = 128
+
 	SupportedMigVersion = pb.MigrationVersion_M2
 )
 
@@ -490,6 +492,8 @@ type MigrationExt struct {
 	s                storage.ExternalStorage
 	prefix           string
 	operationContext operation.Context
+	// IngestedSSTConcurrency limits metadata reads during migration. Zero uses the default.
+	IngestedSSTConcurrency uint
 	// The hooks used for tracking the execution.
 	// See the `Hooks` type for more details.
 	Hooks Hooks
@@ -772,12 +776,8 @@ func (m MigrationExt) Load(ctx context.Context, opts ...LoadOptions) (Migrations
 }
 
 func (m MigrationExt) DryRun(f func(MigrationExt)) []storage.Effect {
-	batchSelf := MigrationExt{
-		s:                storage.Batch(m.s),
-		prefix:           m.prefix,
-		operationContext: m.operationContext,
-		Hooks:            m.Hooks,
-	}
+	batchSelf := m
+	batchSelf.s = storage.Batch(m.s)
 	f(batchSelf)
 	return batchSelf.s.(*storage.Batched).ReadOnlyEffects()
 }
@@ -1050,6 +1050,8 @@ func (m MigrationExt) migrateTo(ctx context.Context, mig *pb.Migration, opts ...
 	result := MigratedTo{
 		NewBase: NewMigration(),
 	}
+	// A BASE-only retry skips log truncation but must preserve the existing cutoff.
+	result.NewBase.TruncatedTo = mig.TruncatedTo
 	m.processCompactions(ctx, mig, &result)
 	m.processDestroyPrefixes(ctx, mig, &result)
 	m.processExtFullBackup(ctx, mig, &result)
@@ -1264,10 +1266,9 @@ func (m MigrationExt) tryRemovePrefix(ctx context.Context, pfx string, out *Migr
 
 // processTruncatedTo tries to remove outdated compaction, filling the not-yet removed compactions to the new migration.
 func (m MigrationExt) processTruncatedTo(ctx context.Context, mig *pb.Migration, result *MigratedTo) {
-	result.NewBase.TruncatedTo = mig.TruncatedTo
 	m.Hooks.StartLoadingMetaForTruncating()
 	mdSet := new(StreamMetadataSet)
-	mdSet.MetadataDownloadBatchSize = 128
+	mdSet.MetadataDownloadBatchSize = migrationMetadataDownloadBatchSize
 	shiftTS, err := mdSet.LoadUntilAndCalculateShiftTS(ctx, m.s, mig.TruncatedTo)
 	if err != nil {
 		result.Warnings = append(result.Warnings, errors.Annotatef(err, "failed to open meta storage"))
@@ -1300,34 +1301,23 @@ func (m MigrationExt) processCompactions(ctx context.Context, mig *pb.Migration,
 }
 
 func (m MigrationExt) processExtFullBackup(ctx context.Context, mig *pb.Migration, result *MigratedTo) {
-	groups := LoadIngestedSSTs(ctx, m.s, mig.IngestedSstPaths)
-	processGroup := func(outErr error, e IngestedSSTsGroup) (copyToNewMig bool, err error) {
-		if outErr != nil {
-			return true, outErr
-		}
-
-		if !e.GroupFinished() {
-			return true, nil
-		}
-
-		if e.GroupTS() >= mig.TruncatedTo {
-			return true, nil
-		}
-
-		for _, b := range e {
-			m.tryRemovePrefix(ctx, b.FilesPrefixHint, result)
-		}
-		return false, nil
-	}
-	for err, item := range iter.AsSeq(ctx, groups) {
-		copyToNewMig, err := processGroup(err, item)
+	groups := LoadIngestedSSTs(ctx, m.s, mig.IngestedSstPaths, m.IngestedSSTConcurrency)
+	for err, group := range iter.AsSeq(ctx, groups) {
 		if err != nil {
+			// LoadIngestedSSTs fails before emitting any group. Preserve every path
+			// for a retry and stop consuming the terminal error from iter.Fail.
 			result.Warn(err)
+			result.NewBase.IngestedSstPaths = mig.IngestedSstPaths
+			return
 		}
-		if copyToNewMig {
-			for _, exb := range item {
-				result.NewBase.IngestedSstPaths = append(result.NewBase.IngestedSstPaths, exb.path)
+		if !group.GroupFinished() || group.GroupTS() >= mig.TruncatedTo {
+			for _, backup := range group {
+				result.NewBase.IngestedSstPaths = append(result.NewBase.IngestedSstPaths, backup.path)
 			}
+			continue
+		}
+		for _, backup := range group {
+			m.tryRemovePrefix(ctx, backup.FilesPrefixHint, result)
 		}
 	}
 }
@@ -1361,18 +1351,40 @@ func LoadIngestedSSTs(
 	ctx context.Context,
 	s storage.ExternalStorage,
 	paths []string,
+	concurrency uint,
 ) iter.TryNextor[IngestedSSTsGroup] {
-	fullBackupDirIter := iter.FromSlice(paths)
-	backups := iter.TryMap(fullBackupDirIter, func(name string) (PathedIngestedSSTs, error) {
-		// name is the absolute path in external storage.
-		bkup, err := readIngestedSSTs(ctx, name, s)
-		failpoint.InjectCall("load-ingested-ssts-err", &err)
+	if concurrency == 0 {
+		concurrency = migrationMetadataDownloadBatchSize
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	reads := iter.Transform(iter.Enumerate(iter.FromSlice(paths)),
+		func(ctx context.Context, indexedPath iter.Indexed[string]) (iter.Indexed[PathedIngestedSSTs], error) {
+			name := indexedPath.Item
+			backup, err := readIngestedSSTs(ctx, name, s)
+			failpoint.InjectCall("load-ingested-ssts-err", &err)
+			if err != nil {
+				return iter.Indexed[PathedIngestedSSTs]{}, errors.Annotatef(err, "failed to read backup at %s", name)
+			}
+			return iter.Indexed[PathedIngestedSSTs]{
+				Index: indexedPath.Index,
+				Item:  PathedIngestedSSTs{IngestedSSTs: backup, path: name},
+			}, nil
+		},
+		iter.WithConcurrency(concurrency),
+	)
+	// This branch's Transform preserves input order. Keep the explicit reordering so
+	// groupExtraBackups still receives path order if #68315 is backported and
+	// Transform starts yielding results in completion order.
+	backups := make([]PathedIngestedSSTs, len(paths))
+	for err, backup := range iter.AsSeq(ctx, reads) {
 		if err != nil {
-			return PathedIngestedSSTs{}, errors.Annotatef(err, "failed to read backup at %s", name)
+			return iter.Fail[IngestedSSTsGroup](err)
 		}
-		return PathedIngestedSSTs{IngestedSSTs: bkup, path: name}, nil
-	})
-	extBackups, err := groupExtraBackups(ctx, backups)
+		backups[backup.Index] = backup.Item
+	}
+	extBackups, err := groupExtraBackups(ctx, iter.FromSlice(backups))
 	if err != nil {
 		return iter.Fail[IngestedSSTsGroup](err)
 	}

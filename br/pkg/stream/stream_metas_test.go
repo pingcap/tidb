@@ -32,6 +32,7 @@ import (
 	"go.uber.org/multierr"
 	"go.uber.org/zap"
 	"golang.org/x/exp/maps"
+	"testing/synctest"
 )
 
 func requireMigrationsEqual(t *testing.T, miga, migb *backuppb.Migration) {
@@ -3050,6 +3051,110 @@ func TestCreator(t *testing.T) {
 	mig := NewMigration()
 	require.Contains(t, mig.Creator, "br")
 	require.Equal(t, mig.Version, SupportedMigVersion)
+}
+
+type ingestedSSTReadHook struct {
+	storage.ExternalStorage
+	beforeRead func(context.Context, string) error
+}
+
+func (s ingestedSSTReadHook) ReadFile(ctx context.Context, name string) ([]byte, error) {
+	if err := s.beforeRead(ctx, name); err != nil {
+		return nil, err
+	}
+	return s.ExternalStorage.ReadFile(ctx, name)
+}
+
+func TestIngestedSSTReadOrder(t *testing.T) {
+	s := tmp(t)
+	id := makeID()
+	paths := []string{
+		pef(t, extFullBkup(id, prefix("first")), 1, s),
+		pef(t, extFullBkup(id, prefix("middle")), 2, s),
+		pef(t, extFullBkup(id, prefix("last"), finished(), asIfTS(10)), 3, s),
+	}
+	synctest.Test(t, func(t *testing.T) {
+		// Hold both slots, then let the later segments overtake the first.
+		started := make(chan string, len(paths))
+		first, rest := make(chan struct{}), make(chan struct{})
+		est := MigrationExtension(ingestedSSTReadHook{s, func(_ context.Context, name string) error {
+			started <- name
+			if name == paths[0] {
+				<-first
+			} else {
+				<-rest
+			}
+			return nil
+		}})
+		est.IngestedSSTConcurrency = 2
+		result := MigratedTo{NewBase: NewMigration()}
+		go est.processExtFullBackup(t.Context(), mig(mExtFullBackup(paths...), mTruncatedTo(10)), &result)
+		synctest.Wait()
+		require.Len(t, started, 2)
+		close(rest)
+		synctest.Wait()
+		close(first)
+		synctest.Wait()
+		require.Empty(t, result.Warnings)
+		require.Equal(t, paths, result.NewBase.IngestedSstPaths)
+	})
+}
+
+func TestCancelIngestedSSTReads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s := ingestedSSTReadHook{beforeRead: func(ctx context.Context, _ string) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}}
+		done := make(chan error, 1)
+		go func() {
+			groups := LoadIngestedSSTs(ctx, s, []string{"a", "b", "c"}, 2)
+			done <- groups.TryNext(ctx).Err
+		}()
+		synctest.Wait()
+		cancel()
+		require.ErrorContains(t, <-done, context.Canceled.Error())
+	})
+}
+
+func TestTruncateRetriesIngestedSSTRead(t *testing.T) {
+	ctx := t.Context()
+	s := tmp(t)
+	old := pef(t, extFullBkup(prefix("old"), makeID(), asIfTS(9), finished()), 1, s)
+	keep := pef(t, extFullBkup(prefix("keep"), makeID(), asIfTS(10), finished()), 2, s)
+	require.NoError(t, s.WriteFile(ctx, "old/data.sst", []byte("data")))
+	require.NoError(t, s.WriteFile(ctx, "keep/data.sst", []byte("data")))
+	pmig(s, 1, mig(mExtFullBackup(old, keep), mTruncatedTo(10)))
+
+	// Both objects are valid. Only the first truncate sees a storage outage.
+	unavailable := ingestedSSTReadHook{s, func(_ context.Context, name string) error {
+		if name == keep {
+			return errors.New("temporary storage failure")
+		}
+		return nil
+	}}
+	result, err := MigrationExtension(unavailable).MergeAndMigrateTo(ctx, math.MaxInt, MMOptSkipLockingInTest())
+	require.NoError(t, err)
+	require.Len(t, result.Warnings, 1)
+	require.ErrorContains(t, result.Warnings[0], "temporary storage failure")
+	require.FileExists(t, path.Join(s.Base(), "old/data.sst"))
+
+	// Retry from the persisted BASE after the original migration was removed.
+	est := MigrationExtension(s)
+	loaded, err := est.Load(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []string{old, keep}, loaded.Base.IngestedSstPaths)
+	result, err = est.MergeAndMigrateTo(ctx, math.MaxInt, MMOptSkipLockingInTest())
+	require.NoError(t, err)
+	require.Empty(t, result.Warnings)
+	loaded, err = est.Load(ctx)
+	require.NoError(t, err)
+	require.Equal(t, uint64(10), loaded.Base.TruncatedTo)
+	require.Equal(t, []string{keep}, loaded.Base.IngestedSstPaths)
+	require.NoFileExists(t, path.Join(s.Base(), "old/data.sst"))
+	require.FileExists(t, path.Join(s.Base(), "keep/data.sst"))
 }
 
 func TestGroupedExtFullBackup(t *testing.T) {
