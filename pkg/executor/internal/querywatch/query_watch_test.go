@@ -292,6 +292,29 @@ func TestAutocommitWriteRunaway(t *testing.T) {
 			tk.MustQuery("select count(*) from dst").Check(testkit.Rows("120"))
 		})
 
+		t.Run("processed keys during optimization", func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table scalar_src (id int primary key)")
+			tk.MustExec("create table scalar_dst (v int)")
+			tk.MustExec("insert into scalar_src with recursive s(n) as (select 1 union all select n+1 from s where n < 120) select n from s")
+			tk.MustExec("create resource group scalar_rg ru_per_sec=10000 query_limit=(processed_keys=100 action=kill)")
+			tk.MustExec("set resource group scalar_rg")
+			tk.MustExec("set @saved_collect = @@tidb_enable_collect_execution_info")
+			defer tk.MustExec("set @@tidb_enable_collect_execution_info = @saved_collect")
+			for _, mode := range []string{"on", "off"} {
+				tk.MustExec("set @@tidb_enable_collect_execution_info = " + mode)
+				tk.MustGetErrCode("insert into scalar_dst values ((select sum(id) from scalar_src))", mysql.ErrResourceGroupQueryRunawayInterrupted)
+				// Combine 60 keys from optimization and 60 from execution.
+				tk.MustGetErrCode("insert into scalar_dst select (select sum(id) from scalar_src where id <= 60) from scalar_src where id > 60", mysql.ErrResourceGroupQueryRunawayInterrupted)
+				tk.MustQuery("select * from scalar_dst").Check(testkit.Rows())
+				// A scan of 60 keys is below the limit and must only be counted once.
+				tk.MustExec("insert into scalar_dst values ((select sum(id) from scalar_src where id <= 60))")
+				tk.MustQuery("select * from scalar_dst").Check(testkit.Rows("1830"))
+				tk.MustExec("truncate table scalar_dst")
+			}
+		})
+
 		t.Run("multi-table delete with batch delete enabled", func(t *testing.T) {
 			tk := testkit.NewTestKit(t, store)
 			tk.MustExec("use test")

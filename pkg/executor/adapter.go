@@ -89,6 +89,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/oracle"
+	"github.com/tikv/client-go/v2/tikvrpc"
 	tikvtrace "github.com/tikv/client-go/v2/trace"
 	"github.com/tikv/client-go/v2/util"
 	rmclient "github.com/tikv/pd/client/resource_group/controller"
@@ -2864,6 +2865,24 @@ func sendPlanReplayerDumpTask(key replayer.PlanReplayerTaskKey, sctx sessionctx.
 	domain.GetDomain(sctx).GetPlanReplayerHandle().SendTask(dumpTask)
 }
 
+// subqueryKeyCounter collects Cop scan deltas while the optimizer evaluates
+// scalar subqueries. The final plan and its runaway policy aren't available yet.
+// StmtCtx.KeysRead would also charge cache hits that scanned no keys.
+type subqueryKeyCounter struct {
+	keys atomic.Int64
+}
+
+func (c *subqueryKeyCounter) CheckThresholds(_ *util.RUDetails, keys int64, err error) error {
+	c.keys.Add(keys)
+	return err
+}
+
+func (*subqueryKeyCounter) BeforeExecutor() (string, error)         { return "", nil }
+func (*subqueryKeyCounter) BeforeCopRequest(*tikvrpc.Request) error { return nil }
+func (*subqueryKeyCounter) CheckAction() rmpb.RunawayAction         { return rmpb.RunawayAction_NoneAction }
+func (*subqueryKeyCounter) CheckRuleKillAction() (string, bool)     { return "", false }
+func (*subqueryKeyCounter) ResetTotalProcessedKeys()                {}
+
 // supportsWriteRunaway limits the pre-commit runaway check to a single buffered autocommit DML statement.
 func (a *ExecStmt) supportsWriteRunaway(ctx context.Context) bool {
 	vars := a.Ctx.GetSessionVars()
@@ -2939,7 +2958,14 @@ func (a *ExecStmt) prepareRunaway(ctx context.Context, rm *runaway.Manager) (con
 		// interrupt SLEEP(), which polls SQLKiller.
 		vars.SQLKiller.SendKillSignal(sqlkiller.RunawayQueryExceeded)
 	}, switchGroup)
+	// Replacing the counter transfers planning work once, even on a retry.
+	pending, _ := sc.RunawayChecker.(*subqueryKeyCounter)
 	a.writeRunaway, sc.RunawayChecker = w, w
+	if pending != nil {
+		if err := w.CheckThresholds(nil, pending.keys.Load(), nil); err != nil {
+			return ctx, err
+		}
+	}
 	if txn, e := a.Ctx.Txn(false); e == nil && txn.Valid() {
 		w.InstallResourceOptions(txn)
 	}
