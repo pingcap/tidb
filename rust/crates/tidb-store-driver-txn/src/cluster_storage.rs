@@ -1307,6 +1307,10 @@ impl ClusterSnapshot for SwappableSnapshot {
         self.with_bound(|snapshot| snapshot.clear_snapshot_runtime_stats());
     }
 
+    fn set_not_fill_cache(&self, not_fill_cache: bool) {
+        self.with_bound(|snapshot| snapshot.set_not_fill_cache(not_fill_cache));
+    }
+
     fn set_check_ts_in_write_stmt(&self, check_ts: bool) {
         self.with_bound(|snapshot| snapshot.set_check_ts_in_write_stmt(check_ts));
     }

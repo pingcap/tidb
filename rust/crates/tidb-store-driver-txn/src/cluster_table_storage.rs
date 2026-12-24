@@ -1608,6 +1608,20 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         settings.read_options.rc_check_ts |= check_ts;
     }
 
+    fn set_not_fill_cache(&self, not_fill_cache: bool) {
+        let mut state = self
+            .shared.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &mut *state {
+            SessionTransactionState::Optimistic(transaction)
+            | SessionTransactionState::Pessimistic { transaction, .. } => {
+                transaction.set_not_fill_cache(not_fill_cache);
+            }
+            SessionTransactionState::Finished => {}
+        }
+    }
+
     fn set_statement_kv_context(&self, context: &tidb_kv::StatementKvContextCell) {
         let mut state = self
             .shared.state

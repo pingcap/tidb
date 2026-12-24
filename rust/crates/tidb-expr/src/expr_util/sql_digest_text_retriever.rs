@@ -120,7 +120,7 @@ impl SqlDigestTextRetriever {
         let mut digests: Vec<String> = self
             .sql_digests_map
             .iter()
-            .filter(|(_, text)| text.is_empty())
+            .filter(|(digest, text)| !digest.is_empty() && text.is_empty())
             .map(|(digest, _)| digest.clone())
             .collect();
         digests.sort();
@@ -129,7 +129,7 @@ impl SqlDigestTextRetriever {
 
     /// Go `hasUnresolvedDigests`.
     fn has_unresolved_digests(&self) -> bool {
-        self.sql_digests_map.values().any(String::is_empty)
+        self.sql_digests_map.iter().any(|(digest, text)| !digest.is_empty() && text.is_empty())
     }
 
     /// Go `retrieveDigests`: one query of the chosen table for the digests
@@ -325,6 +325,31 @@ mod tests {
         r.sql_digests_map = requested;
         r.retrieve_global(&tables).unwrap();
         assert_eq!(r.sql_digests_map, expected_global);
+    }
+
+    /// Go `TestSQLDigestTextRetriever/empty digests do not trigger lookups`.
+    #[test]
+    fn test_sql_digest_text_retriever_empty_digests_do_not_trigger_lookups() {
+        for global in [false, true] {
+            for unresolved in [false, true] {
+                let tables = SummaryTables { local: map(&[("digest1", "text1")]), ..SummaryTables::default() };
+                let mut r = SqlDigestTextRetriever::new();
+                r.sql_digests_map = map(&[("", ""), ("known", "known SQL")]);
+                let mut want = r.sql_digests_map.clone();
+                if unresolved {
+                    r.sql_digests_map.insert("digest1".to_owned(), String::new());
+                    want.insert("digest1".to_owned(), "text1".to_owned());
+                }
+                if global { r.retrieve_global(&tables) } else { r.retrieve_local(&tables) }.unwrap();
+                assert_eq!(r.sql_digests_map, want);
+                let queries = tables.queries.lock().unwrap();
+                if unresolved {
+                    assert_eq!(*queries, [(false, false, digests(&["digest1"]))]);
+                } else {
+                    assert!(queries.is_empty(), "{queries:?}");
+                }
+            }
+        }
     }
 
     /// Go `TestSQLDigestTextRetriever/current summary hit skips history`.

@@ -7524,3 +7524,63 @@ fn reorg_partition_backfills_only_a_primary_key_with_index_entries() {
         );
     }
 }
+
+/// Go `TestReorgDistSQLCtxNotFillCache`'s setting on the wire: an ingest
+/// ADD INDEX scans the table without filling TiKV's block cache, and an
+/// ordinary read still fills it.
+#[test]
+fn an_ingest_index_scan_does_not_fill_the_block_cache() {
+    // Go's NextGen kernel builds indexes on DXF, without the mock backend.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(82)).expect("session opens");
+    rows(&mut session, "use test");
+    rows(&mut session, "set global tidb_enable_dist_task = 0");
+    rows(&mut session, "create table nfc (a int primary key, b int)");
+    rows(&mut session, "insert into nfc values (1, 1), (2, 2), (3, 3)");
+    let table_id: i64 = displayed(rows(
+        &mut session,
+        "select tidb_table_id from information_schema.tables where table_schema='test' and table_name='nfc'",
+    ))[0][0]
+        .parse()
+        .unwrap();
+    let _backend = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/ingest/mockNewBackendContext",
+        |arg| {
+            let arg = arg.downcast_mut::<tidb_ddl_ingest::backend_mgr::MockNewBackendContext>().unwrap();
+            let store = arg
+                .store
+                .downcast_ref::<tidb_kv::driver::tikv_store::TikvStore<tidb_unistore::mock::StorePdClient>>()
+                .unwrap()
+                .clone();
+            let opener = tidb_store_driver_txn::transaction::TikvStorage::from_capabilities(
+                store,
+                std::time::Duration::from_secs(30),
+            )
+            .unwrap();
+            arg.backend = Some(Arc::new(tidb_ddl_ingest::mock::MockBackendCtx::new(
+                Arc::new(opener),
+                arg.checkpoint.clone(),
+            )));
+        },
+    );
+    let previous = tidb_ddl_ingest::env::LIT_INITIALIZED.swap(true, std::sync::atomic::Ordering::SeqCst);
+    let records = tidb_tablecodec::table_key::gen_table_record_prefix(table_id);
+    let scans: Arc<tidb_goruntime::sync::Mutex<Vec<bool>>> = Arc::default();
+    let recorded = Arc::clone(&scans);
+    stack.rpc.set_send_hook(Some(Arc::new(move |request| {
+        if let Some(scan) = request.as_any().downcast_ref::<tikv_client::proto::kvrpcpb::ScanRequest>() {
+            if scan.start_key.starts_with(records.as_ref()) {
+                recorded.lock().unwrap().push(scan.context.as_ref().is_some_and(|context| context.not_fill_cache));
+            }
+        }
+    })));
+    rows(&mut session, "alter table nfc add index idx(b)");
+    stack.rpc.set_send_hook(None);
+    tidb_ddl_ingest::env::LIT_INITIALIZED.store(previous, std::sync::atomic::Ordering::SeqCst);
+    let scans = scans.lock().unwrap().clone();
+    assert!(scans.contains(&true), "{scans:?}");
+    rows(&mut session, "admin check table nfc");
+}

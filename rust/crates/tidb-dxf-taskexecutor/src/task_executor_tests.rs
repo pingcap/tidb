@@ -1082,9 +1082,18 @@ fn test_detect_and_handle_param_modify() {
     let with_step_exec = || {
         let env = new_task_executor_run_env0();
         env.task_executor.set_step_exec(env.step_executor.clone());
-        env.slot_mgr().alloc(&env.task_executor.get_task_base());
+        let task = env.task_executor.get_task();
+        let resource = NODE_RESOURCE_FOR_TEST.get_step_resource(&task.base);
+        tidb_dxf_execute::set_framework_info(env.step_executor.as_ref(), &task, Arc::new(resource), None, None);
+        env.slot_mgr().alloc(&task.base);
         assert_eq!(env.slot_mgr().available_slots(), 6);
         env
+    };
+    // The step executor holds the resource of the task's current slots.
+    let assert_resource = |env: &TaskExecutorRunEnv| {
+        let want = NODE_RESOURCE_FOR_TEST.get_step_resource(&env.task_executor.get_task_base());
+        let got = env.step_executor.get_resource();
+        assert_eq!((got.cpu.capacity(), got.mem.capacity()), (want.cpu.capacity(), want.mem.capacity()));
     };
     let alloc_another = |env: &TaskExecutorRunEnv| {
         env.slot_mgr().alloc(&TaskBase {
@@ -1118,6 +1127,7 @@ fn test_detect_and_handle_param_modify() {
         env.task_executor.detect_and_handle_param_modify(&Context::background()).unwrap();
         assert_same_task(&old_task, &env.task_executor.get_task());
         assert_eq!(env.slot_mgr().available_slots(), 6);
+        assert_resource(&env);
         env.finish();
     }
 
@@ -1129,6 +1139,7 @@ fn test_detect_and_handle_param_modify() {
         env.task_executor.detect_and_handle_param_modify(&Context::background()).unwrap();
         assert_same_task(&latest_task, &env.task_executor.get_task());
         assert_eq!(env.slot_mgr().available_slots(), 12);
+        assert_resource(&env);
         env.finish();
     }
 
@@ -1141,6 +1152,7 @@ fn test_detect_and_handle_param_modify() {
         env.task_executor.detect_and_handle_param_modify(&Context::background()).unwrap();
         assert_same_task(&old_task, &env.task_executor.get_task());
         assert_eq!(env.slot_mgr().available_slots(), 2);
+        assert_resource(&env);
         env.finish();
     }
 
@@ -1154,6 +1166,7 @@ fn test_detect_and_handle_param_modify() {
         env.task_executor.detect_and_handle_param_modify(&Context::background()).unwrap();
         assert_same_task(&old_task, &env.task_executor.get_task());
         assert_eq!(env.slot_mgr().available_slots(), 2);
+        assert_resource(&env);
         env.finish();
     }
 
@@ -1166,6 +1179,7 @@ fn test_detect_and_handle_param_modify() {
         env.task_executor.detect_and_handle_param_modify(&Context::background()).unwrap();
         assert_same_task(&latest_task, &env.task_executor.get_task());
         assert_eq!(env.slot_mgr().available_slots(), 0);
+        assert_resource(&env);
         env.finish();
     }
 
@@ -1205,6 +1219,7 @@ fn test_detect_and_handle_param_modify() {
         assert!(err.to_string().contains("failed to apply task param modification"), "{err}");
         assert_same_task(&old_task, &env.task_executor.get_task());
         assert_eq!(env.slot_mgr().available_slots(), 2);
+        assert_resource(&env);
         env.finish();
     }
 
@@ -1224,6 +1239,7 @@ fn test_detect_and_handle_param_modify() {
         old_task.base.required_slots = latest_task.base.required_slots;
         assert_same_task(&old_task, &env.task_executor.get_task());
         assert_eq!(env.slot_mgr().available_slots(), 0);
+        assert_resource(&env);
         env.finish();
     }
 
@@ -1242,6 +1258,7 @@ fn test_detect_and_handle_param_modify() {
         old_task.meta = latest_task.meta.clone();
         assert_same_task(&old_task, &env.task_executor.get_task());
         assert_eq!(env.slot_mgr().available_slots(), 2);
+        assert_resource(&env);
         env.finish();
     }
 
@@ -1255,6 +1272,7 @@ fn test_detect_and_handle_param_modify() {
         env.task_executor.detect_and_handle_param_modify(&Context::background()).unwrap();
         assert_same_task(&latest_task, &env.task_executor.get_task());
         assert_eq!(env.slot_mgr().available_slots(), 0);
+        assert_resource(&env);
         env.finish();
     }
 }

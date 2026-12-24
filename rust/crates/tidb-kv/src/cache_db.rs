@@ -109,8 +109,8 @@ pub struct CacheDb {
 
 /// Cache between a transaction buffer and persistent storage.
 pub trait MemManager {
-    /// Gets from the table cache first and populates it from the snapshot on a
-    /// miss.
+    /// Gets from the table cache first; on a miss reads the snapshot and tries
+    /// to cache the value.
     fn union_get<S>(
         &self,
         table_id: i64,
@@ -131,7 +131,8 @@ impl CacheDb {
         Self::default()
     }
 
-    /// Gets from a table cache first, otherwise reads and caches the snapshot.
+    /// Gets from a table cache first, otherwise reads the snapshot and tries to
+    /// cache the value.
     pub fn union_get<S>(
         &self,
         table_id: i64,
@@ -155,12 +156,15 @@ impl CacheDb {
             .get(key, GetOptions::default())
             .map_err(CacheDbError::Snapshot)?
             .value;
-        self.tables
+        // Cache admission is best-effort and must not fail a successful
+        // snapshot read.
+        let _ = self
+            .tables
             .write()
             .expect("cache lock poisoned")
             .entry(table_id)
             .or_default()
-            .set::<S::Error>(key.clone(), value.clone())?;
+            .set::<S::Error>(key.clone(), value.clone());
         Ok(value)
     }
 

@@ -321,3 +321,86 @@ fn idle_watcher_exits_only_an_idle_node() {
     }
     set_tidb_exit(previous);
 }
+
+/// Go `TestActivateAbort`: only the cancellation or timeout that ended the
+/// standby terminates the server.
+#[test]
+fn test_activate_abort() {
+    let _guard = reset_standby_test_state();
+    let previous = set_tidb_exit(record_exit);
+    // (name, the activation's result when it completed, whether the request
+    // times out instead of being closed)
+    let cases = [
+        ("during activation", None, false),
+        ("after successful activation", Some(None), false),
+        ("after failed activation", Some(Some("listener failed".to_owned())), false),
+        ("timeout during activation", None, true),
+    ];
+    for (name, completed, timeout) in cases {
+        EXITS.lock().unwrap().clear();
+        {
+            let mut shared = shared();
+            shared.state = STANDBY_STATE;
+            shared.activate_request = ActivateRequest::default();
+            shared.activation_timeout = usize::from(timeout);
+        }
+        let controller = LoadKeyspaceController::new(None);
+        if let Some(result) = &completed {
+            assert!(controller.end_standby(result.clone()), "{name}");
+        }
+        for i in 0..3 {
+            let client_closed = &|| !timeout;
+            let body = br#"{"keyspace_name":"ks"}"#;
+            let resp = controller
+                .serve(None, &Request { path: "/tidb-pool/activate", query: &[], body, client_closed })
+                .unwrap();
+            if timeout && i == 0 {
+                assert_eq!(408, resp.status, "{name}");
+            }
+            if !timeout {
+                // Go's select may take either ready case: another request's
+                // cancellation, after the activation completed.
+                controller.end_standby_and_exit("client closed connection");
+            }
+        }
+        let want: &[ExitSignal] = if completed.is_some() { &[] } else { &[ExitSignal::Term] };
+        assert_eq!(*EXITS.lock().unwrap(), want, "{name}");
+        let ended = completed.unwrap_or_else(|| {
+            Some(if timeout { "timeout waiting for activation" } else { "client closed connection" }.to_owned())
+        });
+        assert_eq!(*controller.server_start.done.lock().unwrap(), Some(ended), "{name}");
+    }
+    set_tidb_exit(previous);
+}
+
+struct AutoIdOwner;
+
+impl StandbyServer for AutoIdOwner {
+    fn health(&self) -> bool {
+        true
+    }
+    fn is_auto_id_owner(&self) -> bool {
+        true
+    }
+    fn set_force_shutdown(&self) {
+        panic!("the owner of the auto ID service does not exit");
+    }
+    fn set_need_request_mgr_free(&self) {}
+    fn get_normal_closed_conn(&self, _: &str, _: &str) -> String {
+        String::new()
+    }
+}
+
+/// Go's `skip_auto_id_owner` case: 304, which carries no body.
+#[test]
+fn exit_of_the_auto_id_owner_answers_304_without_a_body() {
+    let _guard = reset_standby_test_state();
+    if !tidb_config_deploymode::is_starter() {
+        return;
+    }
+    let controller = LoadKeyspaceController::new(None);
+    let resp = controller
+        .serve(Some(&AutoIdOwner), &request("/tidb-pool/exit", &query(&[("skip_auto_id_owner", "true")]), b""))
+        .unwrap();
+    assert_eq!((304, resp.body.len()), (resp.status, 0));
+}

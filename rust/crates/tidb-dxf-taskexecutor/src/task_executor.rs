@@ -22,7 +22,7 @@ use tidb_goruntime::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use tidb_dxf::{
-    step_2_str, NodeResource, Subtask, SubtaskBase, SubtaskState, Task, TaskBase, SUBTASK_STATE_CANCELED, SUBTASK_STATE_FAILED,
+    step_2_str, NodeResource, StepResource, Subtask, SubtaskBase, SubtaskState, Task, TaskBase, SUBTASK_STATE_CANCELED, SUBTASK_STATE_FAILED,
     SUBTASK_STATE_PENDING, SUBTASK_STATE_RUNNING, TASK_STATE_MODIFYING, TASK_STATE_RUNNING,
 };
 use tidb_dxf_execute::StepExecutor;
@@ -819,7 +819,7 @@ impl BaseTaskExecutor {
 
             // Go triggers a GC here, as garbage may not be recycled in time
             // after the memory usage is reduced; Rust frees eagerly.
-            self.required_slots_modify_applied(latest_task.base.required_slots);
+            self.required_slots_modify_applied(latest_task.base.required_slots, step_exec.as_ref(), new_resource);
         } else if latest_task.base.required_slots > old_task.base.required_slots {
             if !self.param.slot_mgr.exchange(&latest_task.base) {
                 logger.info(
@@ -844,12 +844,13 @@ impl BaseTaskExecutor {
                 return;
             }
 
-            self.required_slots_modify_applied(latest_task.base.required_slots);
+            self.required_slots_modify_applied(latest_task.base.required_slots, step_exec.as_ref(), new_resource);
         }
     }
 
     /// Go `requiredSlotsModifyApplied`.
-    fn required_slots_modify_applied(&self, new_slots: isize) {
+    fn required_slots_modify_applied(&self, new_slots: isize, step_exec: &dyn StepExecutor, new_resource: StepResource) {
+        tidb_dxf_execute::StepExecFrameworkInfo::set_resource(step_exec, Arc::new(new_resource));
         let mut clone = self.get_task().as_ref().clone();
         self.logger.info(
             "task required slots modification applied",

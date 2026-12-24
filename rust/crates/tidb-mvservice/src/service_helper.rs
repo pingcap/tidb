@@ -1226,7 +1226,10 @@ impl MVTaskHandler for ServiceHelper {
     }
 
     fn load_all_tidb_mv_refresh(&self, _: &Context, pool: &dyn SessionPool) -> Result<HashMap<i64, Arc<MViewTask>>, MvsError> {
-        const SQL: &str = "SELECT NEXT_REFRESH_UNIX_SECONDS, MVIEW_ID, LAST_SUCCESS_READ_TSO FROM mysql.tidb_mview_refresh_info WHERE NEXT_REFRESH_UNIX_SECONDS IS NOT NULL";
+        const SQL: &str = "SELECT i.NEXT_REFRESH_UNIX_SECONDS, i.MVIEW_ID, i.LAST_SUCCESS_READ_TSO, a.ALERT_LEVEL, a.LAST_SUCCESS_SNAPSHOT_TIME
+FROM mysql.tidb_mview_refresh_info AS i
+LEFT JOIN mysql.tidb_mview_refresh_alert AS a ON a.MVIEW_ID = i.MVIEW_ID
+WHERE i.NEXT_REFRESH_UNIX_SECONDS IS NOT NULL";
         with_session(pool, |sctx| {
             let rows = exec_rc(sctx, SQL, &[])?;
             let mut new_pending = HashMap::with_capacity(rows.len());
@@ -1241,6 +1244,13 @@ impl MVTaskHandler for ServiceHelper {
                 if let Some(tso) = row.get(2).and_then(datum_u64).filter(|tso| *tso > 0) {
                     state.last_success_read_tso = tso;
                     state.last_success_time = mvs_unix_milli(extract_physical(tso));
+                }
+                if let Some(Datum::String(level)) = row.get(3) {
+                    state.persisted_alert_level = String::from_utf8_lossy(level.bytes()).into_owned();
+                }
+                if let (Some(Datum::Time(snapshot)), false) = (row.get(4), state.last_success_time.is_zero()) {
+                    state.persisted_alert_snapshot_matches = snapshot.core_time()
+                        == tidb_datatype::core_time_from_datetime(state.last_success_time.naive_local().and_utc());
                 }
                 match resolve_mv_identity_by_id(sctx, mview_id) {
                     Ok(Some((schema_name, mview_name, warning, overdue))) => {

@@ -555,6 +555,15 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         } else {
             self.shared.timeout
         };
+        // TiKV runs a serial store batch as one unit under the top task's
+        // deadline, which the client derives from this timeout: each task of
+        // the RPC keeps the budget a standalone request gets.
+        let batched = task.batch_task_list.len();
+        let timeout = if self.shared.metadata.execute_batch_tasks_serially && batched > 0 {
+            timeout.saturating_mul(u32::try_from(batched + 1).unwrap_or(u32::MAX))
+        } else {
+            timeout
+        };
         let epoch = task
             .region_epoch
             .ok_or_else(|| "prepared task has no region epoch".to_owned())?;
@@ -1894,9 +1903,24 @@ mod pre_charge_hint_tests {
             }])
             .into(),
         );
+        let mut worker = worker_for(&store, &metadata, &topology);
+        let logical_task_id = worker.logical_order[0];
+        for _ in 0..2 {
+            let attempt_id = worker.active_attempts[&logical_task_id];
+            worker.dispatch(logical_task_id, attempt_id).unwrap();
+        }
+        let hints = store.hints.lock().unwrap().clone();
+        hints
+    }
+
+    fn worker_for(
+        store: &Arc<PagingStore>,
+        metadata: &KvRequestMetadata,
+        topology: &[RegionTaskTopology],
+    ) -> NativeCopResponse<PagingStore> {
         let runtime = CopReadTaskRuntime::prepare_for_transport(
-            &metadata,
-            &topology,
+            metadata,
+            topology,
             None,
             super::super::ReadEngineGeneration::Classic,
             0,
@@ -1911,7 +1935,7 @@ mod pre_charge_hint_tests {
         let cancellation = Arc::new(CancelHandle::default());
         let call = cancellation.context();
         let shared = Arc::new(NativeCopShared {
-            store: Arc::clone(&store),
+            store: Arc::clone(store),
             cluster_id: 0,
             trace: None,
             trace_parent: None,
@@ -1923,11 +1947,11 @@ mod pre_charge_hint_tests {
             variables: None,
             timeout: Duration::from_secs(60),
             metadata: runtime.request_metadata_arc(),
-            keep_order: true,
+            keep_order: metadata.keep_order,
             snapshot_locks: Arc::default(),
             build_task_elapsed: Duration::ZERO,
         });
-        let mut worker = NativeCopResponse {
+        NativeCopResponse {
             shared,
             runtime,
             response_charge: 0,
@@ -1938,14 +1962,56 @@ mod pre_charge_hint_tests {
             backoffers: BTreeMap::new(),
             exceeds_bound: BTreeMap::new(),
             kv_client_stats: None,
-        };
-        let logical_task_id = worker.logical_order[0];
-        for _ in 0..2 {
-            let attempt_id = worker.active_attempts[&logical_task_id];
-            worker.dispatch(logical_task_id, attempt_id).unwrap();
         }
-        let hints = store.hints.lock().unwrap().clone();
-        hints
+    }
+
+    /// Go `testStoreBatchCopRPCTimeout`: four regions on one store build one
+    /// primary task carrying three batched children.
+    #[test]
+    fn a_serial_store_batch_gets_every_tasks_rpc_timeout() {
+        let topology: Vec<_> = (1..=4_u8)
+            .map(|i| RegionTaskTopology {
+                region_id: u64::from(i),
+                region_epoch: Some(RegionTaskEpoch::default()),
+                peer: Some(RegionTaskPeer { id: u64::from(i), store_id: 1, ..Default::default() }),
+                start_key: vec![i].into(),
+                end_key: vec![i + 1].into(),
+                store_batch_eligible: true,
+                ..Default::default()
+            })
+            .collect();
+        let timeout_for = |serial: bool, read_timeout_ms: u64| {
+            let store = Arc::new(PagingStore::default());
+            let mut metadata = KvRequestMetadata::default();
+            metadata.request_type = RequestType::Analyze;
+            metadata.paging.enabled = false;
+            metadata.store_type = StoreType::TiKv;
+            metadata.data = Some(vec![42; 16].into());
+            metadata.start_ts = 100;
+            metadata.store_batch_size = 3;
+            metadata.allow_batch_task_data_merge = true;
+            metadata.allow_unordered_response = true;
+            metadata.execute_batch_tasks_serially = serial;
+            metadata.tikv_client_read_timeout_ms = read_timeout_ms;
+            metadata.key_ranges = Some(
+                PartitionedKeyRanges::new_non_partitioned(vec![KeyRange {
+                    start_key: vec![1].into(),
+                    end_key: vec![5].into(),
+                }])
+                .into(),
+            );
+            let mut worker = worker_for(&store, &metadata, &topology);
+            assert_eq!(worker.logical_order.len(), 1);
+            let logical_task_id = worker.logical_order[0];
+            let attempt_id = worker.active_attempts[&logical_task_id];
+            let prepared = worker.prepare_dispatch(logical_task_id, attempt_id).unwrap();
+            prepared.rpc_timeout
+        };
+        // TiKV runs a serial store batch under the top task's deadline.
+        assert_eq!(timeout_for(true, 0), Duration::from_secs(240));
+        assert_eq!(timeout_for(true, 500), Duration::from_secs(2));
+        // Concurrently executed children each get their own deadline.
+        assert_eq!(timeout_for(false, 0), Duration::from_secs(60));
     }
 
     #[test]

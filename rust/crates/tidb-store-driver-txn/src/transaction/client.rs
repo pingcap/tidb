@@ -566,6 +566,10 @@ impl<S: PdClient> TikvTxn<S> {
             .inner_mut()
             .set_variables(std::sync::Arc::new(variables));
     }
+    /// Go `KVSnapshot.SetNotFillCache` (`kv.NotFillCache`).
+    pub fn set_not_fill_cache(&mut self, not_fill_cache: bool) {
+        self.kv_txn.inner_mut().set_not_fill_cache(not_fill_cache);
+    }
     /// Go `KVTxn.SetCausalConsistency`.
     pub fn set_causal_consistency(&mut self, causal: bool) {
         self.kv_txn

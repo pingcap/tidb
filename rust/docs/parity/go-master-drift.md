@@ -70,7 +70,9 @@ Unenrolled-topic replay against Go master 727915525b9 (2026-12-06; the 73 clean 
 - f1303ccc41 (`tidb_enable_on_duplicate_expression_reuse`, reuse of ON DUPLICATE KEY UPDATE expressions): unported; the variable is unknown (1193).
 - ab790f6bd3 (the random auto-analyze scheduler is removed): `tidb_enable_auto_analyze_priority_queue` still keeps a stored value, where Go master's setter only warns.
 - 8024cc8885b (ANALYZE no longer builds the CM sketch): `tidb-stats-handle-globalstats` still loads, merges and saves it.
-- d15feb7794 (`sortSampleItems` returns the first compare error): unported.
+- e6234880eb (`br/pkg/restore`: invalidate the region cache after a restore's split): unported; it only saves retries.
+- 852e1f1029 (Starter metrics carry a `keyspace_id` label): unported.
+- Go defect kept: `getSnapIter` (`pkg/executor/mem_reader.go`) reads a cached table's rows only when the session has no temporary-table data, so a session with a non-empty local temporary table reads a loaded cached table as empty. Rust answers the same (`temporary_table_snapshot` in `physical_builder.rs`); follow Go when it is fixed there.
 - 51bb5e8ece / d2ee89f32e (statement RU formulas `[ru-v2] ru_formula`, the units of nested expressions): unported.
 
 ## Candidates (unverified)

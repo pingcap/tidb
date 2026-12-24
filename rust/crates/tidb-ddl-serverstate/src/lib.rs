@@ -249,6 +249,12 @@ pub struct WatchResponse {
 #[derive(Clone, Debug)]
 pub struct WatchChannel(Arc<Mutex<Receiver<WatchResponse>>>);
 
+impl From<Receiver<WatchResponse>> for WatchChannel {
+    fn from(receiver: Receiver<WatchResponse>) -> Self {
+        Self(Arc::new(Mutex::new(receiver)))
+    }
+}
+
 impl WatchChannel {
     /// Blocks for the next watch response.
     pub fn recv(&self) -> Result<WatchResponse, RecvError> {

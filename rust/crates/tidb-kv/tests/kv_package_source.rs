@@ -1195,6 +1195,36 @@ fn cache_db_preserves_empty_values_and_table_deletion() {
     assert_eq!(snapshot.reads, 2);
 }
 
+/// Go `TestCacheDBUnionGet`: "oversized value" and "snapshot errors".
+#[test]
+fn cache_db_admission_failures_do_not_fail_the_read() {
+    struct Snapshot {
+        reads: usize,
+        answer: Result<Vec<u8>, ()>,
+    }
+
+    impl Getter for Snapshot {
+        type Error = MockError;
+
+        fn get(&mut self, _: &Key, _: GetOptions) -> Result<ValueEntry, Self::Error> {
+            self.reads += 1;
+            self.answer.clone().map(|value| ValueEntry::new(value, 0)).map_err(|()| MockError::Ordinary)
+        }
+    }
+
+    let cache = CacheDb::new();
+    let key = Key::from_bytes(b"key".as_slice());
+    // Values rejected by the cache must still be readable on every miss.
+    let value = vec![b'v'; 200 * 1024];
+    let mut snapshot = Snapshot { reads: 0, answer: Ok(value.clone()) };
+    for reads in 1..=2 {
+        assert_eq!(cache.union_get(1, &mut snapshot, &key).expect("oversized"), value);
+        assert_eq!(snapshot.reads, reads);
+    }
+    snapshot.answer = Err(());
+    assert!(matches!(cache.union_get(1, &mut snapshot, &key), Err(tidb_kv::CacheDbError::Snapshot(_))));
+}
+
 #[test]
 fn variables_and_unistore_preserve_source_defaults() {
     let killed = Arc::new(std::sync::atomic::AtomicU32::new(7));

@@ -923,15 +923,13 @@ fn compare_sample_values(left: &Datum, right: &Datum) -> Result<std::cmp::Orderi
 }
 
 fn sort_builder_samples<S: Borrow<SampleItem>>(samples: &mut [S]) -> Result<(), DatumValueError> {
+    // Go `sortSampleItems` keeps the first compare error.
     let mut error = None;
     go_stable_sort_by(samples, |left, right| {
         match compare_sample_values(&left.borrow().value, &right.borrow().value) {
-            Ok(ordering) => {
-                error = None;
-                ordering
-            }
+            Ok(ordering) => ordering,
             Err(found) => {
-                error = Some(found);
+                error.get_or_insert(found);
                 std::cmp::Ordering::Less
             }
         }
@@ -941,7 +939,29 @@ fn sort_builder_samples<S: Borrow<SampleItem>>(samples: &mut [S]) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
-    use super::{prune_topn_item, TopNWithRange};
+    use super::{prune_topn_item, sort_builder_samples, SampleItem, TopNWithRange};
+    use tidb_datatype::Datum;
+
+    /// Go `SubTestSortSampleItems`: the first compare fails and the later
+    /// ones succeed; the error is not lost.
+    #[test]
+    fn sort_samples_keeps_the_first_compare_error() {
+        // A string no datetime can be read from; Go's test uses decimals, whose
+        // truncation is a warning here.
+        let year = |year: u16| {
+            Datum::new_time(tidb_datatype::Time::new(
+                tidb_datatype::CoreTime::from_date(year, 1, 1, 0, 0, 0, 0),
+                tidb_datatype::TimeType::DateTime,
+                0,
+            ))
+        };
+        let mut items: Vec<SampleItem> = [Datum::new_string_datum("abc"), year(2001), year(2002), year(2003)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, value)| SampleItem { encoded: Vec::new(), value, ordinal: i as isize })
+            .collect();
+        assert!(sort_builder_samples(&mut items).is_err());
+    }
 
     fn topn(count: u64, value: u8) -> TopNWithRange<'static> {
         TopNWithRange {

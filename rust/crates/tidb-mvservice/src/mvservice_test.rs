@@ -739,7 +739,7 @@ fn rebuild_owners_for_test(svc: &MVService, self_id: &str, mapping: HashMap<Vec<
 }
 
 /// Go `setRefreshAlertCleanupOwnerForTest`.
-fn set_refresh_alert_cleanup_owner_for_test(svc: &MVService, owner_hash: u32) {
+pub(crate) fn set_refresh_alert_cleanup_owner_for_test(svc: &MVService, owner_hash: u32) {
     set_service_hash_overrides_for_test(svc, &[(MV_REFRESH_ALERT_CLEANUP_OWNER_KEY.as_bytes().to_vec(), owner_hash)]);
 }
 
@@ -753,7 +753,7 @@ pub(crate) fn set_task_owners_for_test(svc: &MVService, task_hashes: &[(i64, u32
 }
 
 /// Go `setThreeNodeRefreshAlertOwnersForTest`.
-fn set_three_node_refresh_alert_owners_for_test(svc: &MVService, self_id: &str) {
+pub(crate) fn set_three_node_refresh_alert_owners_for_test(svc: &MVService, self_id: &str) {
     let mapping = HashMap::from([
         (b"nodeA#0".to_vec(), 10),
         (b"nodeB#0".to_vec(), 20),
@@ -968,6 +968,32 @@ fn test_mv_service_maybe_log_refresh_alert_tasks_syncs_alert_states() {
     svc.maybe_log_refresh_alert_tasks(&now);
     assert_eq!(1, helper.sync_refresh_alert_calls.load(SeqCst));
     assert_eq!(2, helper.cleanup_stale_refresh_alert_calls.load(SeqCst));
+
+    // Another checker may persist the next alert level before this checker
+    // scans it. An unchanged snapshot with an already-correct persisted level
+    // needs no write.
+    set_fetch_views(&helper, &[&warn_task]);
+    warn_task.state.lock().unwrap().persisted_alert_level = MV_REFRESH_ALERT_LEVEL_OVERDUE.to_owned();
+    let now = now.add(90 * SECOND);
+    let scan = || {
+        svc.next_refresh_alert_scan_millis.store(0, SeqCst);
+        svc.maybe_log_refresh_alert_tasks(&now);
+        helper.sync_refresh_alert_calls.load(SeqCst)
+    };
+    assert_eq!(1, scan());
+    assert_eq!(0, svc.metrics.alert_warning_count.load(SeqCst));
+    assert_eq!(1, svc.metrics.alert_overdue_count.load(SeqCst));
+
+    // A failed write must not acknowledge a missing persisted alert.
+    warn_task.state.lock().unwrap().persisted_alert_level.clear();
+    helper.knobs.lock().unwrap().sync_refresh_alert_err = Some(MvsError::Other("mock alert sync failure".to_owned()));
+    assert_eq!(2, scan());
+    assert!(warn_task.state.lock().unwrap().persisted_alert_level.is_empty());
+
+    helper.knobs.lock().unwrap().sync_refresh_alert_err = None;
+    assert_eq!(3, scan());
+    assert_eq!(MV_REFRESH_ALERT_LEVEL_OVERDUE, warn_task.state.lock().unwrap().persisted_alert_level);
+    assert_eq!(3, scan());
     svc.close_task_executors();
 }
 
@@ -1034,10 +1060,28 @@ fn test_mv_service_maybe_log_refresh_alert_tasks_resyncs_when_last_success_read_
         let mut state = task.state.lock().unwrap();
         state.last_success_read_tso = 22345;
         state.last_success_time = now.add(-35 * SECOND);
+        state.persisted_alert_snapshot_matches = false;
     }
-    svc.next_refresh_alert_scan_millis.store(0, SeqCst);
-    svc.maybe_log_refresh_alert_tasks(&now);
-    assert_eq!(2, helper.sync_refresh_alert_calls.load(SeqCst));
+    helper.knobs.lock().unwrap().sync_refresh_alert_err = Some(MvsError::Other("mock alert sync failure".to_owned()));
+    let scan = || {
+        svc.next_refresh_alert_scan_millis.store(0, SeqCst);
+        svc.maybe_log_refresh_alert_tasks(&now);
+        helper.sync_refresh_alert_calls.load(SeqCst)
+    };
+    assert_eq!(2, scan());
+    assert_eq!(12345, task.state.lock().unwrap().last_synced_alert_read_tso);
+    assert!(!task.state.lock().unwrap().persisted_alert_snapshot_matches);
+
+    helper.knobs.lock().unwrap().sync_refresh_alert_err = None;
+    assert_eq!(3, scan());
+    assert_eq!(22345, task.state.lock().unwrap().last_synced_alert_read_tso);
+    assert!(task.state.lock().unwrap().persisted_alert_snapshot_matches);
+    let (_, synced) = last_refresh_alert_sync(&helper);
+    assert_eq!(synced.len(), 1);
+    assert_eq!(MV_REFRESH_ALERT_LEVEL_WARNING, synced[0].alert_level);
+    assert_eq!(22345, synced[0].last_success_read_tso);
+    assert_eq!(now.add(-35 * SECOND), synced[0].last_success_time);
+    assert_eq!(3, scan());
     svc.close_task_executors();
 }
 
@@ -1081,7 +1125,6 @@ fn test_mv_service_build_mv_refresh_tasks_does_not_delete_alerts_on_temporary_me
         last_success_read_tso: 12345,
         last_success_time: now.add(-40 * SECOND),
         alert_warning_sec: 30,
-        last_synced_alert_level: MV_REFRESH_ALERT_LEVEL_WARNING.to_owned(),
         last_synced_alert_read_tso: 12345,
         alert_state_initialized: true,
         ..MViewTaskState::default()
@@ -1104,7 +1147,9 @@ fn test_mv_service_build_mv_refresh_tasks_does_not_delete_alerts_on_temporary_me
     let preserved = svc.mview_refresh_alert_mu.lock().unwrap().get(&602).cloned().expect("preserved");
     let preserved = preserved.state.lock().unwrap();
     assert!(preserved.alert_state_initialized);
-    assert_eq!(MV_REFRESH_ALERT_LEVEL_WARNING, preserved.last_synced_alert_level);
+    assert_eq!("test", preserved.schema_name);
+    assert_eq!("mv", preserved.mview_name);
+    assert_eq!(30, preserved.alert_warning_sec);
     assert_eq!(12345, preserved.last_synced_alert_read_tso);
     drop(preserved);
     svc.close_task_executors();
