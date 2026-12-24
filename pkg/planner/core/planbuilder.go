@@ -4180,6 +4180,23 @@ func (b *PlanBuilder) buildSimple(ctx context.Context, node ast.StmtNode) (base.
 	}
 	return p, nil
 }
+func isMemDBRestrictedRevokePriv(dbLowerName string, priv mysql.PrivilegeType) bool {
+	if !metadef.IsMemDB(dbLowerName) {
+		return false
+	}
+	if dbLowerName == metadef.InformationSchemaName.L {
+		return priv != mysql.UsagePriv
+	}
+	switch priv {
+	case mysql.CreatePriv, mysql.AlterPriv, mysql.DropPriv, mysql.IndexPriv, mysql.CreateViewPriv,
+		mysql.InsertPriv, mysql.UpdatePriv, mysql.DeletePriv, mysql.ReferencesPriv, mysql.ExecutePriv,
+		mysql.ShowViewPriv, mysql.LockTablesPriv, mysql.CreateTMPTablePriv, mysql.TriggerPriv,
+		mysql.EventPriv, mysql.CreateRoutinePriv, mysql.AlterRoutinePriv, mysql.OperateViewPriv:
+		return true
+	}
+	return false
+}
+
 func collectVisitInfoFromRevokeStmt(ctx context.Context, sctx base.PlanContext, vi []visitInfo, stmt *ast.RevokeStmt) ([]visitInfo, error) {
 	// To use REVOKE, you must have the GRANT OPTION privilege,
 	// and you must have the privileges that you are granting.
@@ -4193,17 +4210,55 @@ func collectVisitInfoFromRevokeStmt(ctx context.Context, sctx base.PlanContext, 
 		}
 		dbName = strings.ToLower(sctx.GetSessionVars().CurrentDB)
 	}
+	dbLowerName := strings.ToLower(dbName)
+	requireGlobalGrantPriv := dbLowerName == metadef.InformationSchemaName.L
+	requireRestrictedTablesAdmin := false
+	restrictedPrivAdminAdded := false
+	appendRestrictedPrivAdmin := func() {
+		if restrictedPrivAdminAdded {
+			return
+		}
+		restrictedPrivAdminAdded = true
+		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("RESTRICTED_PRIV_ADMIN")
+		vi = appendDynamicVisitInfo(vi, []string{"RESTRICTED_PRIV_ADMIN"}, false, err)
+	}
+	appendRevokePrivVisitInfo := func(priv mysql.PrivilegeType) {
+		if semv2.IsEnabled() && semv2.IsRestrictedPrivilege(strings.ToUpper(priv.String())) {
+			// In `semv2`, non-dynamic privileges can be restricted unless the user has `RESTRICTED_PRIV_ADMIN`.
+			// Checking here covers both explicit privileges and privileges expanded from `REVOKE ALL`.
+			appendRestrictedPrivAdmin()
+		}
+		checkDB, checkTable := dbName, tableName
+		if isMemDBRestrictedRevokePriv(dbLowerName, priv) {
+			// Memory schemas block granting or exercising these privileges (and
+			// INFORMATION_SCHEMA blocks GrantPriv while implicitly allowing SELECT).
+			// Verify global privileges instead so authorized administrators can
+			// still revoke pre-existing grants stored in mysql.db/tables_priv.
+			checkDB, checkTable = "", ""
+			requireGlobalGrantPriv = true
+			if sem.IsEnabled() {
+				if sem.IsInvisibleTable(dbLowerName, strings.ToLower(tableName)) {
+					requireRestrictedTablesAdmin = true
+				}
+				switch priv {
+				case mysql.CreatePriv, mysql.AlterPriv, mysql.DropPriv, mysql.IndexPriv, mysql.CreateViewPriv,
+					mysql.InsertPriv, mysql.UpdatePriv, mysql.DeletePriv:
+					requireRestrictedTablesAdmin = true
+				}
+			}
+		}
+		vi = appendVisitInfo(vi, priv, checkDB, checkTable, "", nil)
+	}
 	var nonDynamicPrivilege bool
 	var allPrivs []mysql.PrivilegeType
 	for _, item := range stmt.Privs {
 		if semv2.IsEnabled() {
 			if (len(item.Name) > 0 && semv2.IsRestrictedPrivilege(strings.ToUpper(item.Name))) ||
-				(len(item.Name) == 0 && semv2.IsRestrictedPrivilege(strings.ToUpper(item.Priv.String()))) {
+				(len(item.Name) == 0 && item.Priv == mysql.AllPriv && semv2.IsRestrictedPrivilege(strings.ToUpper(item.Priv.String()))) {
 				// In `semv2`, we'll support to limit non-dynamic privileges unless the user has the `RESTRICTED_PRIV_ADMIN` privilege.
 				// For example, `File` privilege might be restricted.
 				// It's also controlled by the `GRANT OPTION`, so the user will also need the `GRANT OPTION` for this privilege.
-				err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("RESTRICTED_PRIV_ADMIN")
-				vi = appendDynamicVisitInfo(vi, []string{"RESTRICTED_PRIV_ADMIN"}, false, err)
+				appendRestrictedPrivAdmin()
 			}
 		}
 		if item.Priv == mysql.ExtendedPriv {
@@ -4222,11 +4277,11 @@ func collectVisitInfoFromRevokeStmt(ctx context.Context, sctx base.PlanContext, 
 			}
 			break
 		}
-		vi = appendVisitInfo(vi, item.Priv, dbName, tableName, "", nil)
+		appendRevokePrivVisitInfo(item.Priv)
 	}
 
 	for _, priv := range allPrivs {
-		vi = appendVisitInfo(vi, priv, dbName, tableName, "", nil)
+		appendRevokePrivVisitInfo(priv)
 	}
 	for _, u := range stmt.Users {
 		// For SEM, make sure the users are not restricted
@@ -4235,7 +4290,18 @@ func collectVisitInfoFromRevokeStmt(ctx context.Context, sctx base.PlanContext, 
 	if nonDynamicPrivilege {
 		// Dynamic privileges use their own GRANT OPTION. If there were any non-dynamic privilege requests,
 		// we need to attach the "GLOBAL" version of the GRANT OPTION.
-		vi = appendVisitInfo(vi, mysql.GrantPriv, dbName, tableName, "", nil)
+		grantDB, grantTable := dbName, tableName
+		if requireGlobalGrantPriv {
+			grantDB, grantTable = "", ""
+			if sem.IsEnabled() && sem.IsInvisibleTable(dbLowerName, strings.ToLower(tableName)) {
+				requireRestrictedTablesAdmin = true
+			}
+		}
+		vi = appendVisitInfo(vi, mysql.GrantPriv, grantDB, grantTable, "", nil)
+	}
+	if requireRestrictedTablesAdmin {
+		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("RESTRICTED_TABLES_ADMIN")
+		vi = appendDynamicVisitInfo(vi, []string{"RESTRICTED_TABLES_ADMIN"}, false, err)
 	}
 	return vi, nil
 }
@@ -4324,7 +4390,7 @@ func collectVisitInfoFromGrantStmt(sctx base.PlanContext, vi []visitInfo, stmt *
 }
 
 func genAuthErrForGrantStmt(sctx base.PlanContext, dbName string) error {
-	if !strings.EqualFold(dbName, metadef.PerformanceSchemaName.L) {
+	if !strings.EqualFold(dbName, metadef.PerformanceSchemaName.L) && !strings.EqualFold(dbName, metadef.InformationSchemaName.L) {
 		return nil
 	}
 	user := sctx.GetSessionVars().User

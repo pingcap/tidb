@@ -199,11 +199,12 @@ func (p *UserPrivileges) RequestVerification(activeRoles []*auth.RoleIdentity, d
 		switch priv {
 		case mysql.CreatePriv, mysql.AlterPriv, mysql.DropPriv, mysql.IndexPriv, mysql.CreateViewPriv,
 			mysql.InsertPriv, mysql.UpdatePriv, mysql.DeletePriv, mysql.ReferencesPriv, mysql.ExecutePriv,
-			mysql.ShowViewPriv, mysql.LockTablesPriv:
+			mysql.ShowViewPriv, mysql.LockTablesPriv, mysql.CreateTMPTablePriv, mysql.TriggerPriv,
+			mysql.EventPriv, mysql.CreateRoutinePriv, mysql.AlterRoutinePriv, mysql.OperateViewPriv:
 			return false
 		}
 		if dbLowerName == metadef.InformationSchemaName.L {
-			return true
+			return priv == 0 || priv == mysql.UsagePriv || priv&mysql.SelectPriv != 0
 		} else if dbLowerName == metadef.MetricSchemaName.L {
 			// PROCESS is the same with SELECT for metrics_schema.
 			if priv == mysql.SelectPriv && infoschema.IsMetricTable(table) {
@@ -242,7 +243,7 @@ func (p *UserPrivileges) RequestVerificationWithUser(ctx context.Context, db, ta
 	// Skip check for INFORMATION_SCHEMA database.
 	// See https://dev.mysql.com/doc/refman/5.7/en/information-schema.html
 	if strings.EqualFold(db, metadef.InformationSchemaName.O) {
-		return true
+		return priv == 0 || priv == mysql.UsagePriv || priv&mysql.SelectPriv != 0
 	}
 
 	terror.Log(p.Handle.ensureActiveUser(ctx, user.Username))

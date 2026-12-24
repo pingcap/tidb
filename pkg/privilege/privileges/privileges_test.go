@@ -2738,3 +2738,197 @@ func TestInsertValuesSubqueryChecksSelectPrivilege(t *testing.T) {
 	tk.MustExec(`INSERT INTO insert_subq_atk.exfil VALUES (2, (SELECT secret FROM insert_subq_secret.victim WHERE id = 1))`)
 	rootTk.MustQuery(`SELECT v FROM insert_subq_atk.exfil WHERE id = 2`).Check(testkit.Rows("topsecret"))
 }
+
+func TestWildcardDBGrantNoGlobalFallback(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+
+	rootTk.MustExec("CREATE USER 'u_wild'@'%'")
+	rootTk.MustExec("GRANT ALL ON `%`.* TO 'u_wild'@'%' WITH GRANT OPTION")
+
+	wildTk := testkit.NewTestKit(t, store)
+	require.NoError(t, wildTk.Session().Auth(&auth.UserIdentity{
+		Username: "u_wild", Hostname: "%", AuthUsername: "u_wild", AuthHostname: "%",
+	}, nil, nil, nil))
+
+	pm := privilege.GetPrivilegeManager(wildTk.Session())
+	require.False(t, pm.RequestVerification(nil, "", "", "", mysql.SelectPriv))
+	require.False(t, pm.RequestVerification(nil, "", "", "", mysql.GrantPriv))
+	require.False(t, pm.RequestVerification(nil, "", "", "", mysql.CreateUserPriv))
+	require.False(t, pm.RequestVerification(nil, "", "", "", mysql.ReloadPriv))
+
+	// Global statements must not accept wildcard DB grants.
+	err := wildTk.ExecToErr("FLUSH PRIVILEGES")
+	require.Error(t, err)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrSpecificAccessDenied))
+
+	err = wildTk.ExecToErr("GRANT SELECT ON *.* TO 'u_wild'@'%'")
+	require.Error(t, err)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrPrivilegeCheckFail))
+
+	err = wildTk.ExecToErr("GRANT USAGE ON *.* TO 'u_wild'@'%'")
+	require.Error(t, err)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrPrivilegeCheckFail))
+
+	err = wildTk.ExecToErr("REVOKE SELECT ON *.* FROM 'u_wild'@'%'")
+	require.Error(t, err)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrPrivilegeCheckFail))
+}
+
+func TestMemSchemaPrivRestrictionsAndRevoke(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	require.NoError(t, rootTk.Session().Auth(&auth.UserIdentity{
+		Username: "root", Hostname: "localhost", AuthUsername: "root", AuthHostname: "localhost",
+	}, nil, nil, nil))
+
+	rootTk.MustExec("CREATE USER 'u_target'@'%', 'u_zero'@'%', 'u_wild'@'%', 'u_ps_delegated'@'%', 'u_global_admin'@'%'")
+	rootTk.MustExec("GRANT ALL ON `%`.* TO 'u_wild'@'%' WITH GRANT OPTION")
+	rootTk.MustExec("GRANT SELECT ON performance_schema.* TO 'u_ps_delegated'@'%' WITH GRANT OPTION")
+	rootTk.MustExec("GRANT SELECT, CREATE TEMPORARY TABLES ON *.* TO 'u_global_admin'@'%' WITH GRANT OPTION")
+
+	// Seed pre-existing grants on INFORMATION_SCHEMA and PERFORMANCE_SCHEMA in mysql.db.
+	rootTk.MustExec(`INSERT INTO mysql.db (Host, DB, User, Select_priv, Create_tmp_table_priv, Trigger_priv, Event_priv, Create_routine_priv, Alter_routine_priv, Operate_view_priv)
+		VALUES ('%', 'INFORMATION_SCHEMA', 'u_target', 'Y', 'Y', 'N', 'N', 'N', 'N', 'N')`)
+	rootTk.MustExec(`INSERT INTO mysql.db (Host, DB, User, Select_priv, Create_tmp_table_priv, Trigger_priv, Event_priv, Create_routine_priv, Alter_routine_priv, Operate_view_priv)
+		VALUES ('%', 'PERFORMANCE_SCHEMA', 'u_target', 'Y', 'Y', 'Y', 'Y', 'Y', 'Y', 'Y')`)
+	rootTk.MustExec("FLUSH PRIVILEGES")
+
+	// Even root cannot GRANT on INFORMATION_SCHEMA or GRANT restricted privileges on PERFORMANCE_SCHEMA,
+	// nor exercise CREATE TEMPORARY TABLE on either memory schema.
+	for _, stmt := range []string{
+		"GRANT SELECT ON information_schema.* TO 'u_zero'@'%'",
+		"GRANT CREATE TEMPORARY TABLES ON information_schema.* TO 'u_zero'@'%'",
+		"GRANT CREATE TEMPORARY TABLES ON performance_schema.* TO 'u_zero'@'%'",
+		"GRANT TRIGGER ON performance_schema.* TO 'u_zero'@'%'",
+		"GRANT EVENT ON performance_schema.* TO 'u_zero'@'%'",
+		"GRANT CREATE ROUTINE ON performance_schema.* TO 'u_zero'@'%'",
+		"GRANT ALTER ROUTINE ON performance_schema.* TO 'u_zero'@'%'",
+		"GRANT OPERATE VIEW ON performance_schema.* TO 'u_zero'@'%'",
+	} {
+		err := rootTk.ExecToErr(stmt)
+		require.Error(t, err, stmt)
+		require.True(t, terror.ErrorEqual(err, plannererrors.ErrDBaccessDenied), "%s: %v", stmt, err)
+	}
+	err := rootTk.ExecToErr("CREATE TEMPORARY TABLE performance_schema.t_tmp(a int)")
+	require.Error(t, err)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrDBaccessDenied) || terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "err: %v", err)
+	err = rootTk.ExecToErr("CREATE TEMPORARY TABLE information_schema.t_tmp(a int)")
+	require.Error(t, err)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrDBaccessDenied) || terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "err: %v", err)
+
+	// Verify RequestVerificationWithUser restricts INFORMATION_SCHEMA to SELECT/USAGE.
+	rootPM := privilege.GetPrivilegeManager(rootTk.Session())
+	rootIdentity := &auth.UserIdentity{Username: "root", Hostname: "localhost"}
+	require.True(t, rootPM.RequestVerificationWithUser(context.Background(), "information_schema", "", "", mysql.SelectPriv, rootIdentity))
+	require.True(t, rootPM.RequestVerificationWithUser(context.Background(), "information_schema", "", "", mysql.UsagePriv, rootIdentity))
+	require.False(t, rootPM.RequestVerificationWithUser(context.Background(), "information_schema", "", "", mysql.GrantPriv, rootIdentity))
+	require.False(t, rootPM.RequestVerificationWithUser(context.Background(), "information_schema", "", "", mysql.CreateTMPTablePriv, rootIdentity))
+	require.False(t, rootPM.RequestVerificationWithUser(context.Background(), "information_schema", "", "", mysql.InsertPriv, rootIdentity))
+
+	// Unprivileged user cannot GRANT or REVOKE on INFORMATION_SCHEMA or PERFORMANCE_SCHEMA.
+	zeroTk := testkit.NewTestKit(t, store)
+	require.NoError(t, zeroTk.Session().Auth(&auth.UserIdentity{
+		Username: "u_zero", Hostname: "%", AuthUsername: "u_zero", AuthHostname: "%",
+	}, nil, nil, nil))
+	for _, stmt := range []string{
+		"GRANT SELECT ON information_schema.* TO 'u_target'@'%'",
+		"GRANT CREATE TEMPORARY TABLES ON performance_schema.* TO 'u_target'@'%'",
+		"REVOKE SELECT ON information_schema.* FROM 'u_target'@'%'",
+		"REVOKE CREATE TEMPORARY TABLES ON performance_schema.* FROM 'u_target'@'%'",
+		"REVOKE SELECT ON performance_schema.* FROM 'u_target'@'%'",
+	} {
+		err := zeroTk.ExecToErr(stmt)
+		require.Error(t, err, stmt)
+	}
+
+	// Wildcard DB holder cannot revoke restricted memory-schema grants either.
+	wildTk := testkit.NewTestKit(t, store)
+	require.NoError(t, wildTk.Session().Auth(&auth.UserIdentity{
+		Username: "u_wild", Hostname: "%", AuthUsername: "u_wild", AuthHostname: "%",
+	}, nil, nil, nil))
+	for _, stmt := range []string{
+		"REVOKE SELECT ON information_schema.* FROM 'u_target'@'%'",
+		"REVOKE CREATE TEMPORARY TABLES ON performance_schema.* FROM 'u_target'@'%'",
+	} {
+		err := wildTk.ExecToErr(stmt)
+		require.Error(t, err, stmt)
+		require.True(t, terror.ErrorEqual(err, plannererrors.ErrPrivilegeCheckFail), "%s: %v", stmt, err)
+	}
+
+	// A user with delegated SELECT WITH GRANT OPTION on performance_schema.* can still
+	// revoke SELECT on performance_schema.*, but cannot revoke restricted privileges
+	// on performance_schema.* or anything on information_schema.*.
+	psDelegatedTk := testkit.NewTestKit(t, store)
+	require.NoError(t, psDelegatedTk.Session().Auth(&auth.UserIdentity{
+		Username: "u_ps_delegated", Hostname: "%", AuthUsername: "u_ps_delegated", AuthHostname: "%",
+	}, nil, nil, nil))
+	err = psDelegatedTk.ExecToErr("REVOKE SELECT ON information_schema.* FROM 'u_target'@'%'")
+	require.Error(t, err)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrPrivilegeCheckFail))
+	err = psDelegatedTk.ExecToErr("REVOKE CREATE TEMPORARY TABLES ON performance_schema.* FROM 'u_target'@'%'")
+	require.Error(t, err)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrPrivilegeCheckFail))
+	psDelegatedTk.MustExec("REVOKE SELECT ON performance_schema.* FROM 'u_target'@'%'")
+	rootTk.MustQuery("SELECT Select_priv, Create_tmp_table_priv FROM mysql.db WHERE User='u_target' AND Host='%' AND DB='PERFORMANCE_SCHEMA'").
+		Check(testkit.Rows("N Y"))
+
+	// An administrator with global privileges + GRANT OPTION can revoke pre-existing
+	// SELECT on information_schema.* and CREATE TEMPORARY TABLES on performance_schema.*.
+	globalAdminTk := testkit.NewTestKit(t, store)
+	require.NoError(t, globalAdminTk.Session().Auth(&auth.UserIdentity{
+		Username: "u_global_admin", Hostname: "%", AuthUsername: "u_global_admin", AuthHostname: "%",
+	}, nil, nil, nil))
+	globalAdminTk.MustExec("REVOKE SELECT ON information_schema.* FROM 'u_target'@'%'")
+	globalAdminTk.MustExec("REVOKE CREATE TEMPORARY TABLES ON performance_schema.* FROM 'u_target'@'%'")
+	rootTk.MustQuery("SELECT Select_priv, Create_tmp_table_priv FROM mysql.db WHERE User='u_target' AND Host='%' AND DB='INFORMATION_SCHEMA'").
+		Check(testkit.Rows("N Y"))
+	rootTk.MustQuery("SELECT Create_tmp_table_priv, Trigger_priv FROM mysql.db WHERE User='u_target' AND Host='%' AND DB='PERFORMANCE_SCHEMA'").
+		Check(testkit.Rows("N Y"))
+
+	// root can clean up all remaining pre-existing grants on both memory schemas.
+	rootTk.MustExec("REVOKE CREATE TEMPORARY TABLES ON information_schema.* FROM 'u_target'@'%'")
+	rootTk.MustExec("REVOKE TRIGGER, EVENT, CREATE ROUTINE, ALTER ROUTINE, OPERATE VIEW ON performance_schema.* FROM 'u_target'@'%'")
+	rootTk.MustQuery("SELECT DB FROM mysql.db WHERE User='u_target' AND Host='%'").Check(testkit.Rows())
+}
+
+func TestMemSchemaRevokeAllSEMv2RestrictedPriv(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+
+	rootTk.MustExec("CREATE USER 'u_sem_target'@'%', 'u_sem_no_rpa'@'%', 'u_sem_with_rpa'@'%'")
+	rootTk.MustExec("GRANT ALL ON *.* TO 'u_sem_no_rpa'@'%' WITH GRANT OPTION")
+	rootTk.MustExec("GRANT RESTRICTED_TABLES_ADMIN ON *.* TO 'u_sem_no_rpa'@'%'")
+	rootTk.MustExec("GRANT ALL ON *.* TO 'u_sem_with_rpa'@'%' WITH GRANT OPTION")
+	rootTk.MustExec("GRANT RESTRICTED_TABLES_ADMIN, RESTRICTED_PRIV_ADMIN ON *.* TO 'u_sem_with_rpa'@'%'")
+
+	// Seed pre-existing grants on PERFORMANCE_SCHEMA in mysql.db.
+	rootTk.MustExec(`INSERT INTO mysql.db (Host, DB, User, Select_priv, Create_tmp_table_priv)
+		VALUES ('%', 'PERFORMANCE_SCHEMA', 'u_sem_target', 'Y', 'Y')`)
+	rootTk.MustExec("FLUSH PRIVILEGES")
+
+	defer sem.SwitchToSEMForTest(t, sem.V2)()
+	semv2.AddRestrictedPrivilegesForTest("SELECT")
+	defer semv2.RemoveRestrictedPrivilegesForTest("SELECT")
+
+	// Without RESTRICTED_PRIV_ADMIN, REVOKE ALL on performance_schema.* must be denied
+	// when SEMv2 restricts SELECT (expanded from ALL).
+	noRPATk := testkit.NewTestKit(t, store)
+	require.NoError(t, noRPATk.Session().Auth(&auth.UserIdentity{
+		Username: "u_sem_no_rpa", Hostname: "%", AuthUsername: "u_sem_no_rpa", AuthHostname: "%",
+	}, nil, nil, nil))
+	err := noRPATk.ExecToErr("REVOKE ALL ON performance_schema.* FROM 'u_sem_target'@'%'")
+	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_PRIV_ADMIN privilege(s) for this operation")
+	err = noRPATk.ExecToErr("REVOKE SELECT ON performance_schema.* FROM 'u_sem_target'@'%'")
+	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the RESTRICTED_PRIV_ADMIN privilege(s) for this operation")
+	rootTk.MustQuery("SELECT Select_priv, Create_tmp_table_priv FROM mysql.db WHERE User='u_sem_target' AND Host='%' AND DB='PERFORMANCE_SCHEMA'").
+		Check(testkit.Rows("Y Y"))
+
+	// With RESTRICTED_PRIV_ADMIN, the global-scope path allows REVOKE ALL to clean up the grant.
+	withRPATk := testkit.NewTestKit(t, store)
+	require.NoError(t, withRPATk.Session().Auth(&auth.UserIdentity{
+		Username: "u_sem_with_rpa", Hostname: "%", AuthUsername: "u_sem_with_rpa", AuthHostname: "%",
+	}, nil, nil, nil))
+	withRPATk.MustExec("REVOKE ALL ON performance_schema.* FROM 'u_sem_target'@'%'")
+	rootTk.MustQuery("SELECT DB FROM mysql.db WHERE User='u_sem_target' AND Host='%'").Check(testkit.Rows())
+}

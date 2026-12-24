@@ -1660,6 +1660,9 @@ func (p *MySQLPrivilege) RequestVerification(activeRoles []*auth.RoleIdentity, u
 	if userPriv&priv > 0 {
 		return true
 	}
+	if db == "" && table == "" && column == "" {
+		return priv == 0
+	}
 
 	for _, r := range roleList {
 		dbRecord := p.matchDB(r.Username, r.Hostname, db)
