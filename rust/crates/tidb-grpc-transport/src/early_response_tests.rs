@@ -14,14 +14,15 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use http_body::{Body as _, Frame};
 use hyper::{HeaderMap, Request, Response};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, watch};
 use tonic::{body::Body, Code, Status};
 
 use super::super::{Dialer, Slot};
@@ -47,6 +48,7 @@ type Asked = (h2::RecvStream, h2::server::SendResponse<Bytes>);
 /// A call that has sent its first message and is not polled since.
 struct Begun {
     slot: &'static Slot,
+    ended: Arc<AtomicBool>,
     call: Call,
     messages: mpsc::UnboundedSender<Result<Frame<Bytes>, Status>>,
     asked: Asked,
@@ -86,8 +88,10 @@ async fn begin() -> Begun {
         }
     });
     let connection = connection.await.unwrap();
+    let ended = connection.ended.clone();
+    let (_, dialed) = watch::channel(Some(Ok(connection)));
     let slot: &'static Slot =
-        Box::leak(Box::new(Slot { dialer, connection: Mutex::new(Some(connection)) }));
+        Box::leak(Box::new(Slot { dialer: Arc::new(dialer), dial: Mutex::new(Some(dialed)) }));
     let (messages, frames) = mpsc::unbounded_channel();
     messages.send(message("first")).unwrap();
     let mut call: Call = Box::pin(slot.send(request(Body::new(Frames(frames)))));
@@ -100,7 +104,7 @@ async fn begin() -> Begun {
         result = &mut call => panic!("not answered yet: {result:?}"),
         asked = first => asked,
     };
-    Begun { slot, call, messages, asked, server }
+    Begun { slot, ended, call, messages, asked, server }
 }
 
 /// Another call on the connection: the client has read all that the server
@@ -190,8 +194,7 @@ async fn a_lost_connection_is_unavailable() {
     begun.server.abort();
     let _ = begun.server.await;
     drop(begun.asked);
-    let ended = begun.slot.connection.lock().await.as_ref().unwrap().ended.clone();
-    while !ended.load(Ordering::Acquire) {
+    while !begun.ended.load(Ordering::Acquire) {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     begun.messages.send(message("second")).unwrap();
