@@ -1279,13 +1279,9 @@ func (e *executor) alterMaterializedViewLogPurge(ctx sessionctx.Context, schemaI
 	// below therefore do not roll back the completed DDL job; lock contention becomes
 	// a warning.
 	kctx := kv.WithInternalSourceType(e.ctx, kv.InternalTxnDDL)
-	ddlSess := sess.NewSession(ctx)
-	nextPurgeUnixSeconds, shouldUpdateNextPurgeUnixSeconds, err := deriveMaterializedScheduleNextUnixSecondsForDDL(kctx, ddlSess, schemaName.O, mlogName.O, purgeStartWith, purgeNext, sessionVars.SQLMode, logAlterMaterializedViewLogPurgeNextUnixSecondsUpdateNull)
+	nextPurgeUnixSeconds, err := deriveAndLogMaterializedSchedule(kctx, ctx, schemaName.O, mlogName.O, purgeStartWith, purgeNext, sessionVars.SQLMode, logAlterMaterializedViewLogPurgeNextUnixSecondsUpdateNull)
 	if err != nil {
 		return err
-	}
-	if !shouldUpdateNextPurgeUnixSeconds {
-		return nil
 	}
 	return errors.Trace(e.updateMaterializedViewLogPurgeInfoNextUnixSeconds(ctx, mlogID, nextPurgeUnixSeconds))
 }
@@ -1326,13 +1322,9 @@ func (e *executor) alterMaterializedViewRefresh(ctx sessionctx.Context, schemaID
 	// below therefore do not roll back the completed DDL job; lock contention becomes
 	// a warning.
 	kctx := kv.WithInternalSourceType(e.ctx, kv.InternalTxnDDL)
-	ddlSess := sess.NewSession(ctx)
-	nextRefreshUnixSeconds, shouldUpdateNextRefreshUnixSeconds, err := deriveMaterializedScheduleNextUnixSecondsForDDL(kctx, ddlSess, schemaName.O, viewName.O, refreshStartWith, refreshNext, sessionVars.SQLMode, logAlterMaterializedViewRefreshNextUnixSecondsUpdateNull)
+	nextRefreshUnixSeconds, err := deriveAndLogMaterializedSchedule(kctx, ctx, schemaName.O, viewName.O, refreshStartWith, refreshNext, sessionVars.SQLMode, logAlterMaterializedViewRefreshNextUnixSecondsUpdateNull)
 	if err != nil {
 		return err
-	}
-	if !shouldUpdateNextRefreshUnixSeconds {
-		return nil
 	}
 	updated, err := e.updateMaterializedViewRefreshInfoNextUnixSeconds(ctx, mviewID, nextRefreshUnixSeconds)
 	if err != nil {
