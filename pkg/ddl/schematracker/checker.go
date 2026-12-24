@@ -62,6 +62,7 @@ func init() {
 type Checker struct {
 	realDDL      ddl.DDL
 	tracker      SchemaTracker
+	createViewMu sync.Mutex
 	mviewLogMu   sync.Mutex
 	closed       atomic.Bool
 	realExecutor ddl.Executor
@@ -276,6 +277,11 @@ func (d *Checker) CreateTable(ctx sessionctx.Context, stmt *ast.CreateTableStmt)
 
 // CreateView implements the DDL interface.
 func (d *Checker) CreateView(ctx sessionctx.Context, stmt *ast.CreateViewStmt) error {
+	// Keep real DDL and tracker updates in the same order when concurrent
+	// CREATE VIEW statements specify different definitions for the same view.
+	d.createViewMu.Lock()
+	defer d.createViewMu.Unlock()
+
 	err := d.realExecutor.CreateView(ctx, stmt)
 	if err != nil {
 		return err

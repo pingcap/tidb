@@ -1197,3 +1197,77 @@ func TestCreateMaterializedViewLogIfNotExistsConcurrentWithDDLChecker(t *testing
 	second.MustQuery("show warnings").Check(testkit.Rows("Note 1050 Table 'test.$mlog$t' already exists"))
 	first.MustQuery("select column_name from information_schema.columns where table_schema = 'test' and table_name = '$mlog$t' order by ordinal_position").Check(testkit.Rows("a", model.MaterializedViewLogDMLTypeColumnName, model.MaterializedViewLogOldNewColumnName))
 }
+
+type createViewExecutor struct {
+	ddl.Executor
+	afterCreate func(*ast.CreateViewStmt)
+}
+
+func (e *createViewExecutor) CreateView(ctx sessionctx.Context, stmt *ast.CreateViewStmt) error {
+	err := e.Executor.CreateView(ctx, stmt)
+	if err == nil {
+		e.afterCreate(stmt)
+	}
+	return err
+}
+
+func TestCreateViewIfNotExistsConcurrentWithDDLChecker(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	realDDL, realExecutor := dom.DDL(), dom.DDLExecutor()
+	created, release := make(chan struct{}), make(chan struct{})
+	executor := &createViewExecutor{
+		Executor: realExecutor,
+		afterCreate: func(stmt *ast.CreateViewStmt) {
+			if stmt.Cols[0].L == "a" {
+				close(created)
+				<-release
+			}
+		},
+	}
+	checker := schematracker.NewChecker(realDDL, executor, dom.InfoCache())
+	checker.CreateTestDB(nil)
+	dom.SetDDL(realDDL, checker)
+	t.Cleanup(func() { dom.SetDDL(realDDL, realExecutor) })
+
+	first, second := testkit.NewTestKit(t, store), testkit.NewTestKit(t, store)
+	first.MustExec("use test")
+	second.MustExec("use test")
+
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	var wg sync.WaitGroup
+	defer func() { unblock(); wg.Wait() }()
+	var firstErr, secondErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		firstErr = first.ExecToErr("create view if not exists v (a) as select 1")
+	}()
+	select {
+	case <-created:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timeout waiting for the first real DDL to finish")
+	}
+
+	secondDone := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(secondDone)
+		secondErr = second.ExecToErr("create view if not exists v (b) as select 2")
+	}()
+	// Without serialization, the second call can populate the tracker with column b
+	// while the real view contains column a. A serialized call waits for the first
+	// call to finish updating and checking the tracker.
+	select {
+	case <-secondDone:
+	case <-time.After(time.Second):
+	}
+	unblock()
+	wg.Wait()
+	require.NoError(t, firstErr)
+	require.NoError(t, secondErr)
+	first.MustQuery("show warnings").Check(testkit.Rows())
+	second.MustQuery("show warnings").Check(testkit.Rows("Note 1050 Table 'test.v' already exists"))
+	first.MustQuery("select column_name from information_schema.columns where table_schema = 'test' and table_name = 'v'").Check(testkit.Rows("a"))
+}
