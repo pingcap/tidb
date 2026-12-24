@@ -315,12 +315,11 @@ func newBindingFromStorage(row chunk.Row) *Binding {
 	}
 }
 
-// getBindingPlanDigest does the best efforts to fill binding's plan_digest.
-func getBindingPlanDigest(sctx sessionctx.Context, schema, bindingSQL string) (planDigest string) {
+// getBindingPlanDigest fills a missing digest for a concrete binding.
+func getBindingPlanDigest(sctx sessionctx.Context, schema, bindingSQL string) (planDigest string, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			bindingLogger().Error("panic when filling plan digest for binding",
-				zap.String("binding_sql", bindingSQL), zap.Reflect("panic", r))
+			err = util.GetRecoverError(r)
 		}
 	}()
 
@@ -338,12 +337,10 @@ func getBindingPlanDigest(sctx sessionctx.Context, schema, bindingSQL string) (p
 	p.SetParserConfig(vars.BuildParserConfig())
 
 	charset, collation := vars.GetCharsetInfo()
-	if stmt, err := p.ParseOneStmt(bindingSQL, charset, collation); err == nil {
-		if !hasParam(stmt) {
-			// if there is '?' from `create binding using select a from t where a=?`,
-			// the final plan digest might be incorrect.
-			planDigest, _ = CalculatePlanDigest(sctx, stmt)
-		}
+	stmt, err := p.ParseOneStmt(bindingSQL, charset, collation)
+	if err != nil || hasParam(stmt) {
+		// Unbound parameters can produce an incorrect digest.
+		return "", err
 	}
-	return
+	return CalculatePlanDigest(sctx, stmt)
 }

@@ -3198,30 +3198,6 @@ func (s *SessionVars) SetSystemVar(name string, val string) error {
 
 // SetSystemVarWithOldStateAsRet is wrapper of SetSystemVar. Return the old value for later use.
 func (s *SessionVars) SetSystemVarWithOldStateAsRet(name string, val string) (string, error) {
-	return s.setSystemVarWithOldState(name, val, false)
-}
-
-// ApplySetVarHints applies the current statement's SET_VAR hints, reporting invalid values as warnings.
-func (s *SessionVars) ApplySetVarHints() {
-	for name, val := range s.StmtCtx.SetVars {
-		if _, err := s.setSystemVarWithOldState(name, val, true); err != nil {
-			s.StmtCtx.AppendWarning(err)
-		}
-	}
-}
-
-// RestoreSetVarHints restores statement overrides when planning without an executor reset.
-func (s *SessionVars) RestoreSetVarHints() error {
-	for name, value := range s.StmtCtx.SetVarHintRestore {
-		if err := s.SetSystemVar(name, value); err != nil {
-			return err
-		}
-	}
-	s.StmtCtx.SetVarHintRestore = nil
-	return nil
-}
-
-func (s *SessionVars) setSystemVarWithOldState(name, val string, isHint bool) (string, error) {
 	sv := GetSysVar(name)
 	if sv == nil {
 		return "", ErrUnknownSystemVar.GenWithStackByArgs(name)
@@ -3248,11 +3224,6 @@ func (s *SessionVars) setSystemVarWithOldState(name, val string, isHint bool) (s
 		}
 	}
 
-	// Validation failures leave the variable untouched. A setter hook, however,
-	// may change session state even if it returns an error.
-	if isHint {
-		s.StmtCtx.AddSetVarHintRestore(name, oldV)
-	}
 	return oldV, sv.SetSessionFromHook(s, val)
 }
 

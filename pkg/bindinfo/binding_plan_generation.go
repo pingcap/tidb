@@ -31,26 +31,20 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
-	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/hint"
 )
 
 // PlanGenerator is used to generate new Plan Candidates for this specified query.
 type PlanGenerator interface {
-	Generate(stmtSCtx base.PlanContext, defaultSchema, sql, charset, collation, redactLog string, analyze bool) (plans []*BindingPlanInfo, err error)
+	Generate(stmtSCtx base.PlanContext, sql string, analyze bool) (plans []*BindingPlanInfo, err error)
 }
 
 // planGenerator implements PlanGenerator.
 // It generates new plans via adjusting the optimizer variables and fixes.
-type planGenerator struct {
-	sPool util.DestroyableSessionPool
-}
+type planGenerator struct{}
 
 // Generate generates new plans for the given SQL statement.
-// redactLog is the caller's tidb_redact_log value. Plan text must follow it:
-// pooled sessions otherwise keep the process default, which does not match the
-// session that issued EXPLAIN EXPLORE.
-func (g *planGenerator) Generate(stmtSCtx base.PlanContext, defaultSchema, sql, charset, collation, redactLog string, analyze bool) (plans []*BindingPlanInfo, err error) {
+func (*planGenerator) Generate(stmtSCtx base.PlanContext, sql string, analyze bool) (plans []*BindingPlanInfo, err error) {
 	// TODO: only support SQL starting with SELECT for now, support other types of SQLs later.
 	// TODO: make this check more strict.
 	sql = strings.TrimSpace(sql)
@@ -59,11 +53,11 @@ func (g *planGenerator) Generate(stmtSCtx base.PlanContext, defaultSchema, sql, 
 		return nil, nil // not a SELECT statement
 	}
 
-	err = callWithExploreSCtx(g.sPool, stmtSCtx, func(sctx sessionctx.Context) error {
+	// Reuse one disposable session across all states of this search.
+	err = WithExploreSession(stmtSCtx, func(sctx sessionctx.Context) error {
 		vars := sctx.GetSessionVars()
-		origRedactLog := vars.EnableRedactLog
-		vars.EnableRedactLog = redactLog
-		defer func() { vars.EnableRedactLog = origRedactLog }()
+		defaultSchema := vars.CurrentDB
+		charset, collation := stmtSCtx.GetSessionVars().GetCharsetInfo()
 
 		// EXPLAIN privileges have already been checked. ANALYZE must plan the
 		// SELECT as it will execute, without hypothetical indexes.
@@ -294,9 +288,7 @@ func generatePlanWithSCtx(sctx sessionctx.Context, defaultSchema, sql, charset, 
 	if err != nil {
 		return nil, err
 	}
-	sctx.GetSessionVars().CurrentDB = defaultSchema
-	// The session comes from a pool: put back everything plan generation changes on it, so the
-	// next user of the session does not inherit the explored values.
+	// Reset the search settings before validating the generated bindings.
 	defer restoreExploredSettings(sctx.GetSessionVars())()
 	sctx.GetSessionVars().CostModelVersion = 2 // cost factor only works on cost-model v2
 	vars, fixes, err := RecordRelevantOptVarsAndFixes(sctx, stmt)

@@ -412,7 +412,7 @@ func prepareHints(sctx sessionctx.Context, binding *Binding) (rerr error) {
 	if err != nil {
 		return err
 	}
-	if sctx != nil && !isCrossDB && !hasParam(stmt) {
+	if !isCrossDB && !hasParam(stmt) {
 		// TODO: how to check cross-db binding and bindings with parameters?
 		if err = checkBindingValidation(sctx, binding.BindSQL); err != nil {
 			return err

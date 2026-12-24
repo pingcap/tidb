@@ -195,7 +195,13 @@ func Optimize(ctx context.Context, sctx sessionctx.Context, node *resolve.NodeW,
 			}
 
 			// Handle SetVars hints for cached plans.
-			sessVars.ApplySetVarHints()
+			for name, val := range sessVars.StmtCtx.StmtHints.SetVars {
+				oldV, err := sessVars.SetSystemVarWithOldStateAsRet(name, val)
+				if err != nil {
+					sessVars.StmtCtx.AppendWarning(err)
+				}
+				sessVars.StmtCtx.AddSetVarHintRestore(name, oldV)
+			}
 		}
 	}()
 
@@ -221,16 +227,6 @@ func optimizeCache(ctx context.Context, sctx sessionctx.Context, node *resolve.N
 	return optimizeNoCache(ctx, sctx, node, is)
 }
 
-func parseStmtHints(ctx context.Context, vars *variable.SessionVars, is infoschema.InfoSchema, tableHints []*ast.TableOptimizerHint) hint.StmtHints {
-	stmtHints, _, warns := hint.ParseStmtHints(tableHints, setVarHintChecker,
-		hypoIndexChecker(ctx, is), vars.CurrentDB, byte(kv.ReplicaReadFollower))
-	vars.StmtCtx.StmtHints = stmtHints
-	for _, warn := range warns {
-		vars.StmtCtx.AppendWarning(warn)
-	}
-	return stmtHints
-}
-
 func optimizeNoCache(ctx context.Context, sctx sessionctx.Context, node *resolve.NodeW, is infoschema.InfoSchema) (plan base.Plan, slice types.NameSlice, retErr error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -250,11 +246,25 @@ func optimizeNoCache(ctx context.Context, sctx sessionctx.Context, node *resolve
 	if explain, ok := node.Node.(*ast.ExplainStmt); ok && explain.Stmt != nil {
 		wrappedInnerHints = hint.ExtractTableHintsFromStmtNode(explain.Stmt, sessVars.StmtCtx)
 	}
-	originStmtHints := parseStmtHints(ctx, sessVars, is, tableHints)
+	originStmtHints, _, warns := hint.ParseStmtHints(tableHints,
+		setVarHintChecker, hypoIndexChecker(ctx, is),
+		sessVars.CurrentDB, byte(kv.ReplicaReadFollower))
+	sessVars.StmtCtx.StmtHints = originStmtHints
+	for _, warn := range warns {
+		sessVars.StmtCtx.AppendWarning(warn)
+	}
+
 	if sessVars.StmtCtx.StmtHints.IgnorePlanCache {
 		sessVars.StmtCtx.SetSkipPlanCache("ignore_plan_cache hint used in SQL query")
 	}
-	sessVars.ApplySetVarHints()
+
+	for name, val := range sessVars.StmtCtx.StmtHints.SetVars {
+		oldV, err := sessVars.SetSystemVarWithOldStateAsRet(name, val)
+		if err != nil {
+			sessVars.StmtCtx.AppendWarning(err)
+		}
+		sessVars.StmtCtx.AddSetVarHintRestore(name, oldV)
+	}
 
 	// XXX: this should be handled after any bindings are setup.
 	if sessVars.SQLMode.HasStrictMode() && !core.IsReadOnly(node.Node, sessVars) && !sessVars.InMViewMaintenance {
@@ -316,7 +326,13 @@ func optimizeNoCache(ctx context.Context, sctx sessionctx.Context, node *resolve
 				sessVars.StmtCtx.SetSkipPlanCache("ignore_plan_cache hint used in SQL binding")
 			}
 
-			sessVars.ApplySetVarHints()
+			for name, val := range sessVars.StmtCtx.StmtHints.SetVars {
+				oldV, err := sessVars.SetSystemVarWithOldStateAsRet(name, val)
+				if err != nil {
+					sessVars.StmtCtx.AppendWarning(err)
+				}
+				sessVars.StmtCtx.AddSetVarHintRestore(name, oldV)
+			}
 
 			plan, curNames, _, err := optimize(ctx, pctx, node, is)
 			if err != nil {
@@ -1045,29 +1061,37 @@ func queryPlanCost(sctx sessionctx.Context, stmt ast.StmtNode) (float64, error) 
 	return core.GetPlanCost(pp, property.RootTaskType, costusage.NewDefaultPlanCostOption())
 }
 
-func checkBindingPrivileges(sctx sessionctx.Context, stmt ast.StmtNode) (retErr error) {
+func checkBindingPrivileges(sctx sessionctx.Context, stmt ast.StmtNode, binding *bindinfo.Binding) error {
 	ctx := context.Background()
 	nodeW := resolve.NewNodeW(stmt)
 	ret := &core.PreprocessorReturn{}
+	vars := sctx.GetSessionVars()
+	sc := vars.StmtCtx
+	sc.InExplainStmt = true // Require SHOW VIEW, including for nested views.
 	// Stored bindings may contain unbound parameters. Only build the logical plan
 	// to collect privileges; do not optimize or execute it.
 	if err := core.Preprocess(ctx, sctx, nodeW, core.InPrepare, core.WithPreprocessorReturn(ret)); err != nil {
 		return err
 	}
-	// SET_VAR can affect name resolution (e.g. invisible indexes). There is no
-	// executor reset after this build, so keep its overrides local to the check.
-	vars := sctx.GetSessionVars()
-	sc := vars.StmtCtx
-	savedHints, savedRestore := sc.StmtHints, sc.SetVarHintRestore
-	sc.SetVarHintRestore = nil
-	defer func() {
-		if err := vars.RestoreSetVarHints(); err != nil {
-			retErr = err
+	applyHints := func(hints []*ast.TableOptimizerHint) {
+		stmtHints, _, warns := hint.ParseStmtHints(hints, setVarHintChecker,
+			hypoIndexChecker(ctx, ret.InfoSchema), vars.CurrentDB, byte(kv.ReplicaReadFollower))
+		sc.StmtHints = stmtHints
+		for _, warn := range warns {
+			sc.AppendWarning(warn)
 		}
-		sc.StmtHints, sc.SetVarHintRestore = savedHints, savedRestore
-	}()
-	parseStmtHints(ctx, vars, ret.InfoSchema, hint.ExtractTableHintsFromStmtNode(stmt, sc))
-	vars.ApplySetVarHints()
+		for name, value := range stmtHints.SetVars {
+			if err := vars.SetSystemVar(name, value); err != nil {
+				sc.AppendWarning(err)
+			}
+		}
+	}
+	applyHints(hint.ExtractTableHintsFromStmtNode(stmt, sc))
+	// A binding's SET_VAR can make an invisible index usable. Apply its settings
+	// last, but keep the caller's explicit index names and privilege requirements.
+	if binding != nil && binding.IsBindingEnabled() && binding.Hint != nil {
+		applyHints(binding.Hint.GetStmtHints())
+	}
 	hintProcessor := hint.NewQBHintHandler(sc)
 	ast.Walk(stmt, hintProcessor)
 	builder, _ := core.NewPlanBuilder(core.PlanBuilderOptNoExecution{}).Init(sctx.GetPlanCtx(), ret.InfoSchema, hintProcessor)

@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/privilege"
+	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
@@ -163,9 +164,10 @@ func TestExplainExplorePrivileges(t *testing.T) {
 	t.Run("SEM", testExplainExploreSEM)
 	t.Run("AnalyzeHypoIndex", testExplainExploreAnalyzeHypoIndex)
 	t.Run("SetVar", testExplainExploreSetVar)
+	t.Run("BoundUpdate", testExplainExploreBoundUpdate)
 	t.Run("InvalidSetVar", testExplainExploreInvalidSetVar)
 	t.Run("MetadataError", testExplainExploreMetadataError)
-	t.Run("StaleRead", testExplainExploreStaleRead)
+	t.Run("SessionIsolation", testExplainExploreSessionIsolation)
 }
 
 func testCheckBindingPrivileges(t *testing.T) {
@@ -213,7 +215,7 @@ func testCheckBindingPrivileges(t *testing.T) {
 			plans, err := handle.ExplorePlansForSQL(ctx, digest, analyze)
 			require.NoError(t, err)
 			require.Empty(t, plans)
-			require.Equal(t, 2, pool.gets) // Metadata and privilege check only, no stats lookup.
+			require.Equal(t, 1, pool.gets) // Only the binding metadata read should use the pool.
 			checkRestored()
 		}
 		reader.MustExec("set role all")
@@ -224,17 +226,19 @@ func testCheckBindingPrivileges(t *testing.T) {
 		require.Zero(t, plans[0].ExecTimes)
 		checkRestored()
 	}
-	// Check generated plans before a subsequent statement can reset the pooled session.
+	// Planning and executing user SQL must leave the metadata session alone.
 	pooled.MustExec("set sql_mode = ''")
+	pool.gets = 0
 	plans, err := handle.ExplorePlansForSQL(ctx, "select /*+ set_var(sql_mode='ONLY_FULL_GROUP_BY') */ * from t", true)
 	require.NoError(t, err)
 	require.NotEmpty(t, plans)
+	require.Equal(t, 1, pool.gets)
 	require.False(t, vars.SQLMode.HasOnlyFullGroupBy())
 	require.Empty(t, vars.StmtCtx.SetVarHintRestore)
 	checkRestored()
 
-	// Pool failures during validation and stats retrieval must reach the caller.
-	for _, failAt := range []int{2, 3} {
+	// Pool failures during metadata and stats retrieval must reach the caller.
+	for _, failAt := range []int{1, 2} {
 		pool.gets, pool.failAt = 0, failAt
 		_, err := handle.ExplorePlansForSQL(ctx, digest, false)
 		require.ErrorIs(t, err, context.Canceled)
@@ -270,6 +274,7 @@ func testExplainExploreBindings(t *testing.T) {
 	for _, sql := range []string{
 		"select * from test.other where a=?",
 		"select * from test.t use index (dropped) where a=1",
+		"select * from test.t group by 1, 2",
 		"select /*+ non_exist_hint() */ * from test.t",
 		"select * from *.t",
 		"select * from",
@@ -372,21 +377,40 @@ func testExplainExploreSetVar(t *testing.T) {
 	// Only the first hint comment in the generated SQL is effective.
 	require.Contains(t, strings.SplitN(rows[1][12].(string), "*/", 2)[0], "Asia/Shanghai")
 
-	// Check restoration before another statement can reset the session.
-	pooled := testkit.NewTestKit(t, store)
-	pooled.MustExec("use test")
-	pooled.MustExec("set tidb_opt_use_invisible_indexes=off")
-	check := func(query string) error {
-		t.Helper()
-		stmt, err := parser.New().ParseOneStmt(query, "", "")
-		require.NoError(t, err)
-		err = bindinfo.CheckBindingPrivileges(pooled.Session(), stmt)
-		require.False(t, pooled.Session().GetSessionVars().OptimizerUseInvisibleIndexes)
-		return err
-	}
-	require.NoError(t, check(sql))
-	err := check(sql + " and missing_col=1")
+	err := tk.QueryToErr("explain explore " + sql + " and missing_col=1")
 	require.True(t, plannererrors.ErrUnknownColumn.Equal(err), "got %v", err)
+	require.False(t, tk.Session().GetSessionVars().OptimizerUseInvisibleIndexes)
+}
+
+func testExplainExploreBoundUpdate(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(a int, b int, key i(a) invisible)")
+	tk.MustExec("set tidb_opt_use_invisible_indexes=off")
+	const target = " t use index(i) set b=1 where a=1"
+	const explore = "explain explore 'update" + target + "'"
+	require.True(t, plannererrors.ErrKeyDoesNotExist.Equal(tk.QueryToErr(explore)))
+	tk.MustExec("create global binding using update /*+ set_var(tidb_opt_use_invisible_indexes=ON) */" + target)
+	for _, sql := range []string{"update" + target, "update /*+ set_var(tidb_opt_use_invisible_indexes=OFF) */" + target} {
+		tk.MustExec(sql)
+		tk.MustQuery("select @@last_plan_from_binding").Check(testkit.Rows("1"))
+		rows := tk.MustQuery("explain explore '" + sql + "'").Rows()
+		require.Len(t, rows, 1)
+		require.Contains(t, rows[0][1], "tidb_opt_use_invisible_indexes")
+		tk.MustQuery("select @@tidb_opt_use_invisible_indexes").Check(testkit.Rows("0"))
+	}
+	err := tk.QueryToErr("explain explore 'update t use index(missing) set b=1 where a=1'")
+	require.True(t, plannererrors.ErrKeyDoesNotExist.Equal(err), "got %v", err)
+
+	tk.MustExec("create user 'reader'@'%'")
+	tk.MustExec("grant select on test.t to 'reader'@'%'")
+	reader := testkit.NewTestKit(t, store)
+	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "reader", Hostname: "%"}, nil, nil, nil))
+	reader.MustExec("use test")
+	err = reader.QueryToErr(explore)
+	require.True(t, plannererrors.ErrPrivilegeCheckFail.Equal(err), "got %v", err)
+	require.ErrorContains(t, err, mysql.UpdatePriv.String())
 }
 
 func testExplainExploreInvalidSetVar(t *testing.T) {
@@ -404,14 +428,6 @@ func testExplainExploreInvalidSetVar(t *testing.T) {
 	require.Len(t, plans, 1)
 	require.EqualValues(t, 12345, pooled.Session().GetSessionVars().MaxExecutionTime)
 	require.Empty(t, pooled.Session().GetSessionVars().StmtCtx.SetVarHintRestore)
-
-	// A failed setter can still change the value, unlike a validation failure.
-	vars := pooled.Session().GetSessionVars()
-	require.NoError(t, vars.SetSystemVar(vardef.TiDBSnapshot, "12345"))
-	stmt, err := parser.New().ParseOneStmt("select /*+ set_var(tidb_snapshot='oops') */ 1", "", "")
-	require.NoError(t, err)
-	require.NoError(t, bindinfo.CheckBindingPrivileges(pooled.Session(), stmt))
-	require.EqualValues(t, 12345, vars.SnapshotTS)
 }
 
 func testExplainExploreMetadataError(t *testing.T) {
@@ -427,20 +443,38 @@ func testExplainExploreMetadataError(t *testing.T) {
 	require.True(t, ok)
 	is.EvictTable(ast.NewCIStr("test"), ast.NewCIStr("t"))
 	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/infoschema/mockLoadTableInfoError", "return(true)")
-	require.ErrorContains(t, tk.QueryToErr(query), "mockLoadTableInfoError")
+	// History is best effort, but direct SQL must return the same metadata error.
+	tk.MustQuery(query).Check(testkit.Rows())
+	require.ErrorContains(t, tk.QueryToErr("explain explore 'select * from t where a=1'"), "mockLoadTableInfoError")
 }
 
-func testExplainExploreStaleRead(t *testing.T) {
-	store := testkit.CreateMockStore(t)
+func testExplainExploreSessionIsolation(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
-	stmt, err := parser.New().ParseOneStmt("select * from mysql.tidb as of timestamp now(3) where variable_name=?", "", "")
-	require.NoError(t, err)
-	require.NoError(t, bindinfo.CheckBindingPrivileges(tk.Session(), stmt))
-	// No executor resets the session between validation and its next borrower.
-	vars := tk.Session().GetSessionVars()
-	require.False(t, vars.StmtCtx.IsStaleness)
-	require.False(t, vars.TxnCtx.IsStaleness)
-	require.Zero(t, vars.TxnCtx.StaleReadTs)
+	manager := dom.InfoSyncer().GetSessionManager()
+	var previous sessionctx.Context = tk.Session()
+	for _, want := range []error{context.Canceled, nil} {
+		err := bindinfo.WithExploreSession(tk.Session().GetPlanCtx(), func(work sessionctx.Context) error {
+			require.True(t, manager.ContainsInternalSession(work))
+			require.NotSame(t, previous, work)
+			previous = work
+			vars := work.GetSessionVars()
+			require.Zero(t, vars.SnapshotTS)
+			stmt, err := parser.New().ParseOneStmt("select * from mysql.tidb as of timestamp now(3) where variable_name=?", "", "")
+			require.NoError(t, err)
+			require.NoError(t, bindinfo.CheckBindingPrivileges(work, stmt, nil))
+			require.False(t, vars.StmtCtx.IsStaleness)
+			require.False(t, vars.TxnCtx.IsStaleness)
+			require.Zero(t, vars.TxnCtx.StaleReadTs)
+			// Deliberately leave state behind on both success and failure.
+			require.NoError(t, vars.SetSystemVar(vardef.TiDBSnapshot, "12345"))
+			return want
+		})
+		require.ErrorIs(t, err, want)
+		require.NotNil(t, previous)
+		require.False(t, manager.ContainsInternalSession(previous))
+	}
+	require.Zero(t, tk.Session().GetSessionVars().SnapshotTS)
 }
 
 func TestExplainExploreIndexHintWithAlias(t *testing.T) {
