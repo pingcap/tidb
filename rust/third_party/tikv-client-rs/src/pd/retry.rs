@@ -1079,13 +1079,12 @@ impl RetryClient<Cluster> {
         discovery.update_member_for_test().await
     }
 
-    async fn tso_slot(&self) -> super::cluster::TsoSlot {
+    async fn tso_slot(&self) -> &super::cluster::TsoSlot {
         if let Some(slot) = self.tso_slot.get() {
-            return slot.clone();
+            return slot;
         }
         let slot = self.cluster.read().await.0.tso_slot();
-        let _ = self.tso_slot.set(slot.clone());
-        slot
+        self.tso_slot.get_or_init(|| slot)
     }
 
     pub async fn cluster_id(&self) -> u64 {
@@ -1603,8 +1602,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
             &self.cancellation,
             super::tso_retry::MAX_TSO_RETRY_TIMES,
             || {
-                let slot = slot.clone();
-                super::tso::get_ts_async(move || slot.read().unwrap().clone())
+                super::tso::get_ts_async(|| slot.read().unwrap().clone())
             },
         );
         let result = tokio::select! {
@@ -1623,8 +1621,7 @@ impl RetryClientTrait for RetryClient<Cluster> {
         let started = Instant::now();
         let slot = self.tso_slot().await;
         let request = async {
-            let first_slot = slot.clone();
-            let first = super::tso::get_ts_async(move || first_slot.read().unwrap().clone()).await;
+            let first = super::tso::get_ts_async(|| slot.read().unwrap().clone()).await;
             match first {
                 Err(error) if super::tso_retry::is_tso_leader_or_stream_error(&error) => {
                     super::tso_retry::retry_async_tso(&self.cancellation, error, |on_dispatch| {

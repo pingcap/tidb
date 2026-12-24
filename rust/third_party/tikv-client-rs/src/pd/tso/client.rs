@@ -269,8 +269,9 @@ where
 {
     const DISPATCH_RETRY_COUNT: usize = 2;
     const DISPATCH_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
-    if let Some(client) = current() {
-        if let Some(timestamp) = super::local::get_timestamp(&client).await {
+    let mut first = current();
+    if let Some(client) = &first {
+        if let Some(timestamp) = super::local::get_timestamp(client).await {
             return Ok(timestamp);
         }
     }
@@ -285,7 +286,7 @@ where
                 crate::go::transport::sleep(DISPATCH_RETRY_DELAY).await;
             }
             // The client may be created or switched meanwhile.
-            let Some(client) = current() else {
+            let Some(client) = first.take().or_else(&mut current) else {
                 last = None;
                 continue;
             };

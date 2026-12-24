@@ -66,8 +66,8 @@ pub trait PdTimestampSource: Send + Sync + 'static {
 
     /// pd-client `GetTSAsync(ctx).Wait()`, which reissues a request only
     /// after a leader change or a closed TSO stream.
-    async fn get_timestamp_async(&self) -> OracleResult<(i64, i64)> {
-        self.get_timestamp().await
+    fn get_timestamp_async(self: Arc<Self>) -> TimestampRequest {
+        TimestampRequest::Source(Box::pin(async move { self.get_timestamp().await }))
     }
 
     async fn get_min_timestamp(&self) -> OracleResult<(i64, i64)>;
@@ -75,6 +75,31 @@ pub trait PdTimestampSource: Send + Sync + 'static {
     async fn set_external_timestamp(&self, timestamp: u64) -> OracleResult<()>;
 
     async fn get_external_timestamp(&self) -> OracleResult<u64>;
+}
+
+/// A timestamp request a [`PdTimestampSource`] has made: the PD client's own
+/// future as it is, or a source's.
+pub enum TimestampRequest {
+    Client(BoxFuture<'static, crate::Result<crate::proto::pdpb::Timestamp>>),
+    Source(BoxFuture<'static, OracleResult<(i64, i64)>>),
+}
+
+impl std::future::Future for TimestampRequest {
+    type Output = OracleResult<(i64, i64)>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        match self.get_mut() {
+            Self::Client(request) => request.poll_unpin(cx).map(|result| {
+                result
+                    .map(|timestamp| (timestamp.physical, timestamp.logical))
+                    .map_err(|error| Box::new(error) as OracleError)
+            }),
+            Self::Source(request) => request.poll_unpin(cx),
+        }
+    }
 }
 
 /// Adapts client-rust's region-routing PD client to the concrete oracle's
@@ -102,14 +127,8 @@ impl<P: crate::pd::PdClient> PdTimestampSource for PdClientTimestampSource<P> {
         Ok((timestamp.physical, timestamp.logical))
     }
 
-    async fn get_timestamp_async(&self) -> OracleResult<(i64, i64)> {
-        let timestamp = self
-            .client
-            .clone()
-            .get_timestamp_async()
-            .await
-            .map_err(|error| Box::new(error) as OracleError)?;
-        Ok((timestamp.physical, timestamp.logical))
+    fn get_timestamp_async(self: Arc<Self>) -> TimestampRequest {
+        TimestampRequest::Client(Arc::clone(&self.client).get_timestamp_async())
     }
 
     async fn get_min_timestamp(&self) -> OracleResult<(i64, i64)> {
@@ -180,10 +199,40 @@ struct LastTimestamp {
     arrival: SystemTime,
 }
 
+/// client-go `lastTSO` behind `lastTSPointer`'s compare-and-swap: a scope's
+/// highest timestamp and when it arrived, zero until it has one. The arrival
+/// is written before the timestamp and read after it, so a reader never
+/// pairs a timestamp with an arrival earlier than its own.
+#[derive(Debug, Default)]
+struct LastTimestampCell {
+    timestamp: AtomicU64,
+    /// Nanoseconds since the Unix epoch.
+    arrival: AtomicU64,
+}
+
+impl LastTimestampCell {
+    fn advance(&self, timestamp: u64, arrival: SystemTime) {
+        let arrival = arrival.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        self.arrival.fetch_max(u64::try_from(arrival).unwrap_or(u64::MAX), Ordering::AcqRel);
+        self.timestamp.fetch_max(timestamp, Ordering::AcqRel);
+    }
+
+    fn get(&self) -> Option<LastTimestamp> {
+        let timestamp = self.timestamp.load(Ordering::Acquire);
+        (timestamp != 0).then(|| LastTimestamp {
+            timestamp,
+            arrival: std::time::UNIX_EPOCH + Duration::from_nanos(self.arrival.load(Ordering::Acquire)),
+        })
+    }
+}
+
 struct PdOracleState {
     source: Arc<dyn PdTimestampSource>,
-    last_timestamps: RwLock<HashMap<String, LastTimestamp>>,
-    global_last_ts: AtomicU64,
+    /// The global scope's last timestamp, which nearly every request reads
+    /// and advances.
+    global_last: LastTimestampCell,
+    /// The other scopes'.
+    scoped_last: RwLock<HashMap<String, LastTimestampCell>>,
     configured_update_interval: Mutex<Duration>,
     adaptive_update_interval: Mutex<Duration>,
     adaptive_state: Mutex<AdaptiveState>,
@@ -241,8 +290,8 @@ impl PdOracle {
         let oracle = Self {
             state: Arc::new(PdOracleState {
                 source,
-                last_timestamps: RwLock::new(HashMap::new()),
-                global_last_ts: AtomicU64::new(0),
+                global_last: LastTimestampCell::default(),
+                scoped_last: RwLock::new(HashMap::new()),
                 configured_update_interval: Mutex::new(options.update_interval),
                 adaptive_update_interval: Mutex::new(options.update_interval),
                 adaptive_state: Mutex::new(AdaptiveState::default()),
@@ -276,28 +325,19 @@ impl PdOracle {
         } else {
             scope
         };
-        if scope == super::GLOBAL_TXN_SCOPE {
-            self.state
-                .global_last_ts
-                .fetch_max(timestamp, Ordering::Release);
-        }
-        let current = LastTimestamp {
-            timestamp,
-            arrival: SystemTime::now(),
+        let advance = |last: &LastTimestampCell| {
+            // Behind another request's: nothing to record.
+            if last.timestamp.load(Ordering::Acquire) < timestamp {
+                last.advance(timestamp, SystemTime::now());
+            }
         };
-        let mut timestamps = self.state.last_timestamps.write().unwrap();
-        match timestamps.get_mut(scope) {
-            Some(last) if current.timestamp <= last.timestamp => {}
-            Some(last) => {
-                *last = LastTimestamp {
-                    timestamp: current.timestamp,
-                    arrival: last.arrival.max(current.arrival),
-                };
-            }
-            None => {
-                timestamps.insert(scope.to_owned(), current);
-            }
+        if scope == super::GLOBAL_TXN_SCOPE {
+            return advance(&self.state.global_last);
         }
+        if let Some(last) = self.state.scoped_last.read().unwrap().get(scope) {
+            return advance(last);
+        }
+        advance(self.state.scoped_last.write().unwrap().entry(scope.to_owned()).or_default());
     }
 
     fn last_timestamp(&self, scope: &str) -> Option<LastTimestamp> {
@@ -306,12 +346,10 @@ impl PdOracle {
         } else {
             scope
         };
-        self.state
-            .last_timestamps
-            .read()
-            .unwrap()
-            .get(scope)
-            .copied()
+        if scope == super::GLOBAL_TXN_SCOPE {
+            return self.state.global_last.get();
+        }
+        self.state.scoped_last.read().unwrap().get(scope)?.get()
     }
 
     async fn fetch_timestamp(&self) -> OracleResult<u64> {
@@ -461,14 +499,9 @@ impl PdOracle {
     }
 
     async fn refresh_timestamps(&self, tick_time: SystemTime) {
-        let scopes: Vec<String> = self
-            .state
-            .last_timestamps
-            .read()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect();
+        let global = self.state.global_last.get().map(|_| super::GLOBAL_TXN_SCOPE.to_owned());
+        let scopes: Vec<String> =
+            global.into_iter().chain(self.state.scoped_last.read().unwrap().keys().cloned()).collect();
         for scope in scopes {
             if let Ok(timestamp) = self.fetch_timestamp().await {
                 self.set_last_timestamp(timestamp, &scope);
@@ -597,21 +630,28 @@ struct TimestampFutureAlreadyWaited;
 /// client-go `tsFuture`: the PD client's `GetTSAsync` future, already
 /// handed to the TSO dispatcher, and the oracle whose last timestamp its
 /// `Wait` records. Dropping it abandons the request.
-struct PdFuture(Mutex<Option<BoxFuture<'static, OracleResult<u64>>>>);
+struct PdFuture {
+    oracle: PdOracle,
+    scope: std::borrow::Cow<'static, str>,
+    request: Mutex<Option<TimestampRequest>>,
+}
 
 #[async_trait]
 impl TimestampFuture for PdFuture {
     async fn wait(&self) -> OracleResult<u64> {
         let started = Instant::now();
         let request = self
-            .0
+            .request
             .lock()
             .unwrap()
             .take()
             .ok_or_else(|| Box::new(TimestampFutureAlreadyWaited) as OracleError)?;
         let result = request.await;
         crate::stats::observe_tso_future_wait(started.elapsed());
-        result
+        let (physical, logical) = result?;
+        let timestamp = super::compose_ts(physical, logical);
+        self.oracle.set_last_timestamp(timestamp, &self.scope);
+        Ok(timestamp)
     }
 }
 
@@ -690,7 +730,7 @@ impl ReadTimestampValidator for PdOracle {
         }
         let scope = Self::scope(option);
         if !is_stale_read && scope == super::GLOBAL_TXN_SCOPE {
-            let global_last = self.state.global_last_ts.load(Ordering::Acquire);
+            let global_last = self.state.global_last.timestamp.load(Ordering::Acquire);
             if global_last > 0 && read_timestamp <= global_last {
                 return Some(Ok(()));
             }
@@ -721,22 +761,19 @@ impl Oracle for PdOracle {
     /// client-go `pdOracle.GetTimestampAsync`: the PD client's `GetTSAsync`,
     /// whose `Wait` records the last timestamp of the scope.
     fn get_timestamp_async(&self, option: &OracleOption) -> Box<dyn TimestampFuture> {
-        let oracle = self.clone();
-        let option = option.clone();
-        let mut request: BoxFuture<'static, OracleResult<u64>> = Box::pin(async move {
-            let (physical, logical) = oracle.state.source.get_timestamp_async().await?;
-            let timestamp = super::compose_ts(physical, logical);
-            oracle.set_last_timestamp(timestamp, Self::scope(&option));
-            Ok(timestamp)
-        });
+        let mut request = Arc::clone(&self.state.source).get_timestamp_async();
         // Go `GetTSAsync` hands the request to the TSO dispatcher before it
         // returns, on the caller's goroutine: the first poll does that here.
         // `wait` polls it again with its own waker, which replaces this one.
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         if let std::task::Poll::Ready(result) = request.poll_unpin(&mut cx) {
-            request = Box::pin(std::future::ready(result));
+            request = TimestampRequest::Source(Box::pin(std::future::ready(result)));
         }
-        Box::new(PdFuture(Mutex::new(Some(request))))
+        Box::new(PdFuture {
+            oracle: self.clone(),
+            scope: option.txn_scope.clone(),
+            request: Mutex::new(Some(request)),
+        })
     }
 
     async fn get_low_resolution_timestamp(&self, option: &OracleOption) -> OracleResult<u64> {
@@ -1323,8 +1360,8 @@ mod tests {
         PdOracle {
             state: Arc::new(PdOracleState {
                 source,
-                last_timestamps: RwLock::new(HashMap::new()),
-                global_last_ts: AtomicU64::new(0),
+                global_last: LastTimestampCell::default(),
+                scoped_last: RwLock::new(HashMap::new()),
                 configured_update_interval: Mutex::new(Duration::ZERO),
                 adaptive_update_interval: Mutex::new(Duration::ZERO),
                 adaptive_state: Mutex::new(AdaptiveState {
@@ -1349,13 +1386,12 @@ mod tests {
         } else {
             scope
         };
-        oracle.state.last_timestamps.write().unwrap().insert(
-            scope.to_owned(),
-            LastTimestamp {
-                timestamp,
-                arrival: get_time_from_ts(timestamp),
-            },
-        );
+        let mut scoped = oracle.state.scoped_last.write().unwrap();
+        let last = match scope {
+            super::super::GLOBAL_TXN_SCOPE => &oracle.state.global_last,
+            scope => &*scoped.entry(scope.to_owned()).or_default(),
+        };
+        last.advance(timestamp, get_time_from_ts(timestamp));
     }
 
     async fn wait_for_low_resolution_change(oracle: &PdOracle, check_frequency: Duration) {
@@ -2908,6 +2944,21 @@ mod tests {
         oracle.close();
         ENABLE_TS_VALIDATION.store(false, Ordering::Release);
     }
+    #[test]
+    fn a_scope_keeps_its_highest_timestamp_and_latest_arrival() {
+        let last = LastTimestampCell::default();
+        assert!(last.get().is_none());
+        let at = |ms| UNIX_EPOCH + Duration::from_millis(ms);
+        last.advance(20, at(2_000));
+        // An earlier request's answer, recorded late.
+        last.advance(10, at(1_000));
+        let kept = last.get().unwrap();
+        assert_eq!((kept.timestamp, kept.arrival), (20, at(2_000)));
+        last.advance(30, at(3_000));
+        let kept = last.get().unwrap();
+        assert_eq!((kept.timestamp, kept.arrival), (30, at(3_000)));
+    }
+
     #[tokio::test]
     #[serial]
     async fn global_last_ts_validates_non_stale_global_reads_lock_free() {
@@ -2916,7 +2967,7 @@ mod tests {
         let oracle = new_unseeded_pd_oracle_for_test(Arc::clone(&source));
         // Only the atomic watermark is set: the map is empty, so the locked
         // path would ask PD for a timestamp.
-        oracle.state.global_last_ts.store(500, Ordering::Release);
+        oracle.state.global_last.timestamp.store(500, Ordering::Release);
         let opt = OracleOption {
             txn_scope: super::super::GLOBAL_TXN_SCOPE.into(),
         };

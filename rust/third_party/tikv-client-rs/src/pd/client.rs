@@ -2022,8 +2022,14 @@ where
         self.pd.clone().get_timestamp().await
     }
 
-    async fn get_timestamp_async(self: Arc<Self>) -> Result<Timestamp> {
-        self.pd.clone().get_timestamp_async().await
+    // Written out: forwarding needs no future of its own.
+    fn get_timestamp_async<'async_trait>(
+        self: Arc<Self>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Timestamp>> + Send + 'async_trait>>
+    where
+        Self: 'async_trait,
+    {
+        Arc::clone(&self.pd).get_timestamp_async()
     }
 
     async fn cluster_id(&self) -> u64 {
