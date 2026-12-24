@@ -713,7 +713,7 @@ func (e *PointGetExecutor) lockKeyBase(ctx context.Context,
 		lockCtx.IterateValuesNotLocked(func(k, v []byte) {
 			seVars.TxnCtx.SetPessimisticLockCache(k, v)
 		})
-		if len(e.handleVal) > 0 {
+		if !lockOnlyIfExists && len(e.handleVal) > 0 {
 			seVars.TxnCtx.SetPessimisticLockCache(e.idxKey, e.handleVal)
 		}
 		if lockOnlyIfExists {
@@ -727,6 +727,18 @@ func (e *PointGetExecutor) lockKeyBase(ctx context.Context,
 func (e *PointGetExecutor) getValueFromLockCtx(ctx context.Context,
 	lockCtx *kv.LockCtx,
 	key []byte) ([]byte, error) {
+	if e.txn != nil && e.txn.Valid() && !e.txn.IsReadOnly() {
+		memVal, err := kv.GetValue(ctx, e.txn.GetMemBuffer(), key)
+		if err == nil {
+			if len(memVal) == 0 {
+				return nil, nil
+			}
+			return memVal, nil
+		}
+		if !kv.IsErrNotFound(err) {
+			return nil, err
+		}
+	}
 	if val, ok := lockCtx.Values[string(key)]; ok {
 		if val.Exists {
 			return val.Value, nil

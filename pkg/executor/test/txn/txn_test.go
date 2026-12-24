@@ -26,8 +26,12 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/errno"
+	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/testkit/external"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/stretchr/testify/require"
 )
 
@@ -799,4 +803,183 @@ func TestInnodbLockWaitTimeout(t *testing.T) {
 		require.Less(t, time.Since(start), time.Second*2)
 		tk.MustExec("commit")
 	}
+}
+
+func TestPointGetWithLazyUniquenessCheck(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk1 := testkit.NewTestKit(t, store)
+	tk2 := testkit.NewTestKit(t, store)
+	tk1.MustExec("use test")
+	tk2.MustExec("use test")
+	require.Greater(t, tk1.Session().GetSessionVars().ConnectionID, uint64(0))
+
+	tk1.MustExec("drop table if exists t_lazy_rc")
+	tk1.MustExec("create table t_lazy_rc (id int primary key, u int unique, v int)")
+
+	assertExplainPointGet := func(tk *testkit.TestKit, sql string) {
+		t.Helper()
+		rows := tk.MustQuery("explain " + sql).Rows()
+		var buf strings.Builder
+		for _, row := range rows {
+			fmt.Fprintf(&buf, "%v\n", row)
+		}
+		require.Contains(t, buf.String(), "Point_Get", buf.String())
+	}
+
+	encodeUK := func(tk *testkit.TestKit, val int64) []byte {
+		t.Helper()
+		tbl := external.GetTableByName(t, tk, "test", "t_lazy_rc")
+		ukID := tbl.Meta().Indices[0].ID
+		encoded, err := codec.EncodeKey(tk.Session().GetSessionVars().StmtCtx.TimeZone(), nil, types.NewIntDatum(val))
+		require.NoError(t, err)
+		return tablecodec.EncodeIndexSeekKey(tbl.Meta().ID, ukID, encoded)
+	}
+
+	t.Run("PrimaryKeyRYOW", func(t *testing.T) {
+		tk1.MustExec("set session transaction_isolation = 'READ-COMMITTED'")
+		tk1.MustExec("set session tidb_constraint_check_in_place_pessimistic = off")
+
+		tk1.MustExec("begin pessimistic")
+		tk1.MustExec("insert into t_lazy_rc values (1, 100, 10)")
+
+		assertExplainPointGet(tk1, "select * from t_lazy_rc where id = 1 for update")
+		assertExplainPointGet(tk1, "update t_lazy_rc set v = 99 where id = 1")
+		assertExplainPointGet(tk1, "delete from t_lazy_rc where id = 1")
+
+		tk1.MustQuery("select * from t_lazy_rc where id = 1 for update").Check(testkit.Rows("1 100 10"))
+		tk1.MustExec("update t_lazy_rc set v = 99 where id = 1")
+		require.Equal(t, uint64(1), tk1.Session().AffectedRows())
+		tk1.MustQuery("select * from t_lazy_rc where id = 1 for update").Check(testkit.Rows("1 100 99"))
+		tk1.MustExec("delete from t_lazy_rc where id = 1")
+		require.Equal(t, uint64(1), tk1.Session().AffectedRows())
+		tk1.MustQuery("select * from t_lazy_rc where id = 1 for update").Check(testkit.Rows())
+		tk1.MustExec("commit")
+		tk1.MustQuery("select * from t_lazy_rc where id = 1").Check(testkit.Rows())
+	})
+
+	t.Run("UniqueKeyRYOWAndNoUnlockedCacheBackfill", func(t *testing.T) {
+		tk1.MustExec("set session transaction_isolation = 'READ-COMMITTED'")
+		tk1.MustExec("set session tidb_constraint_check_in_place_pessimistic = off")
+
+		tk1.MustExec("begin pessimistic")
+		tk1.MustExec("insert into t_lazy_rc values (2, 200, 20)")
+
+		assertExplainPointGet(tk1, "select * from t_lazy_rc where u = 200 for update")
+		assertExplainPointGet(tk1, "update t_lazy_rc set v = 88 where u = 200")
+		assertExplainPointGet(tk1, "delete from t_lazy_rc where u = 200")
+
+		tk1.MustQuery("select * from t_lazy_rc where u = 200 for update").Check(testkit.Rows("2 200 20"))
+
+		// Under RC with LockOnlyIfExists, a UK resolved only from MemBuffer is not locked in TiKV
+		// and must not be backfilled with its handle value into pessimisticLockCache.
+		idxKey := encodeUK(tk1, 200)
+		cachedVal, ok := tk1.Session().GetSessionVars().TxnCtx.GetKeyInPessimisticLockCache(idxKey)
+		require.True(t, !ok || len(cachedVal) == 0, "unlocked UK resolved from MemBuffer must not backfill handleVal into lock cache")
+
+		tk1.MustExec("update t_lazy_rc set v = 88 where u = 200")
+		require.Equal(t, uint64(1), tk1.Session().AffectedRows())
+		tk1.MustQuery("select * from t_lazy_rc where u = 200 for update").Check(testkit.Rows("2 200 88"))
+		tk1.MustExec("delete from t_lazy_rc where u = 200")
+		require.Equal(t, uint64(1), tk1.Session().AffectedRows())
+		tk1.MustQuery("select * from t_lazy_rc where u = 200 for update").Check(testkit.Rows())
+		tk1.MustExec("commit")
+		tk1.MustQuery("select * from t_lazy_rc where u = 200").Check(testkit.Rows())
+	})
+
+	t.Run("UpdateUniqueKeyOldInvisibleNewVisible", func(t *testing.T) {
+		tk1.MustExec("set session transaction_isolation = 'READ-COMMITTED'")
+		tk1.MustExec("set session tidb_constraint_check_in_place_pessimistic = off")
+
+		tk1.MustExec("begin pessimistic")
+		tk1.MustExec("insert into t_lazy_rc values (3, 300, 30)")
+		tk1.MustExec("update t_lazy_rc set u = 301 where id = 3")
+		require.Equal(t, uint64(1), tk1.Session().AffectedRows())
+		tk1.MustQuery("select * from t_lazy_rc where u = 300 for update").Check(testkit.Rows())
+		tk1.MustQuery("select * from t_lazy_rc where u = 301 for update").Check(testkit.Rows("3 301 30"))
+		tk1.MustExec("commit")
+		tk1.MustQuery("select * from t_lazy_rc where id = 3").Check(testkit.Rows("3 301 30"))
+	})
+
+	t.Run("DeleteCommittedRowTombstone", func(t *testing.T) {
+		tk1.MustExec("set session transaction_isolation = 'READ-COMMITTED'")
+		tk1.MustExec("set session tidb_constraint_check_in_place_pessimistic = on")
+		tk1.MustExec("insert into t_lazy_rc values (4, 400, 40)")
+
+		tk1.MustExec("set session tidb_constraint_check_in_place_pessimistic = off")
+		tk1.MustExec("begin pessimistic")
+		tk1.MustExec("delete from t_lazy_rc where id = 4")
+		require.Equal(t, uint64(1), tk1.Session().AffectedRows())
+		tk1.MustQuery("select * from t_lazy_rc where id = 4 for update").Check(testkit.Rows())
+		tk1.MustQuery("select * from t_lazy_rc where u = 400 for update").Check(testkit.Rows())
+		tk1.MustExec("commit")
+		tk1.MustQuery("select * from t_lazy_rc where id = 4").Check(testkit.Rows())
+	})
+
+	t.Run("ConcurrentConflictPreserved", func(t *testing.T) {
+		tk1.MustExec("set session transaction_isolation = 'READ-COMMITTED'")
+		tk1.MustExec("set session tidb_constraint_check_in_place_pessimistic = off")
+		tk2.MustExec("set session transaction_isolation = 'READ-COMMITTED'")
+
+		// Case 1: PK conflict committed before PointGet FOR UPDATE.
+		tk1.MustExec("begin pessimistic")
+		tk1.MustExec("insert into t_lazy_rc values (5, 500, 50)")
+		tk2.MustExec("insert into t_lazy_rc values (5, 501, 51)")
+		_, err := tk1.Exec("select * from t_lazy_rc where id = 5 for update")
+		if err == nil {
+			err = tk1.ExecToErr("commit")
+		} else {
+			tk1.MustExec("rollback")
+		}
+		require.Error(t, err)
+		tk2.MustQuery("select * from t_lazy_rc where id = 5").Check(testkit.Rows("5 501 51"))
+
+		// Case 2: UK conflict committed before PointGet FOR UPDATE.
+		tk1.MustExec("begin pessimistic")
+		tk1.MustExec("insert into t_lazy_rc values (6, 600, 60)")
+		tk2.MustExec("insert into t_lazy_rc values (7, 600, 70)")
+		_, err = tk1.Exec("select * from t_lazy_rc where u = 600 for update")
+		if err == nil {
+			err = tk1.ExecToErr("commit")
+		} else {
+			tk1.MustExec("rollback")
+		}
+		require.Error(t, err)
+		tk2.MustQuery("select * from t_lazy_rc where u = 600").Check(testkit.Rows("7 600 70"))
+
+		// Case 3: PK conflict committed after PointGet FOR UPDATE (NeedConstraintCheckInPrewrite preserved).
+		tk1.MustExec("begin pessimistic")
+		tk1.MustExec("insert into t_lazy_rc values (8, 800, 80)")
+		tk1.MustQuery("select * from t_lazy_rc where id = 8 for update").Check(testkit.Rows("8 800 80"))
+		tk2.MustExec("insert into t_lazy_rc values (8, 801, 81)")
+		err = tk1.ExecToErr("commit")
+		require.Error(t, err)
+		tk2.MustQuery("select * from t_lazy_rc where id = 8").Check(testkit.Rows("8 801 81"))
+	})
+
+	t.Run("ControlsRCInPlaceOnAndRRLazy", func(t *testing.T) {
+		// RC with in-place constraint check ON: SAVEPOINT works normally.
+		tk1.MustExec("set session transaction_isolation = 'READ-COMMITTED'")
+		tk1.MustExec("set session tidb_constraint_check_in_place_pessimistic = on")
+		tk1.MustExec("begin pessimistic")
+		tk1.MustExec("savepoint sp1")
+		tk1.MustExec("insert into t_lazy_rc values (9, 900, 90)")
+		tk1.MustExec("rollback to sp1")
+		tk1.MustQuery("select * from t_lazy_rc where id = 9 for update").Check(testkit.Rows())
+		tk1.MustQuery("select * from t_lazy_rc where u = 900 for update").Check(testkit.Rows())
+		tk1.MustExec("commit")
+
+		// RR with lazy uniqueness checking enabled.
+		tk1.MustExec("set session transaction_isolation = 'REPEATABLE-READ'")
+		tk1.MustExec("set session tidb_constraint_check_in_place_pessimistic = off")
+		tk1.MustExec("begin pessimistic")
+		tk1.MustExec("insert into t_lazy_rc values (10, 1000, 100)")
+		tk1.MustQuery("select * from t_lazy_rc where id = 10 for update").Check(testkit.Rows("10 1000 100"))
+		tk1.MustQuery("select * from t_lazy_rc where u = 1000 for update").Check(testkit.Rows("10 1000 100"))
+		tk1.MustExec("update t_lazy_rc set v = 101 where id = 10")
+		require.Equal(t, uint64(1), tk1.Session().AffectedRows())
+		tk1.MustExec("delete from t_lazy_rc where u = 1000")
+		require.Equal(t, uint64(1), tk1.Session().AffectedRows())
+		tk1.MustExec("commit")
+		tk1.MustQuery("select * from t_lazy_rc where id = 10").Check(testkit.Rows())
+	})
 }
