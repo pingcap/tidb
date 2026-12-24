@@ -23,7 +23,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/ddl/notifier"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/domain/serverinfo"
@@ -1505,11 +1504,7 @@ func loadMVSchedule(ctx context.Context, sctx sessionctx.Context, row chunk.Row,
 			return mvsUnix(locked.GetInt64(0), 0), nil
 		}
 		start, next, mode := schedule()
-		// A concurrent ALTER may have removed NEXT while we acquired the lock.
-		if next == "" {
-			return time.Time{}, nil
-		}
-		nextAt, _, err := ddl.DeriveMaterializedScheduleUnixSecondsFromStartAndNext(ctx, sctx, start, next, mode)
+		nextAt, err := deriveMissingMVSchedule(ctx, sctx, start, next, mode)
 		if err != nil || nextAt == nil {
 			return time.Time{}, err
 		}
@@ -1520,6 +1515,29 @@ func loadMVSchedule(ctx context.Context, sctx sessionctx.Context, row chunk.Row,
 		logutil.BgLogger().Warn("repair missing materialized view schedule failed", zap.Int64("object_id", id), zap.Error(err))
 	}
 	return nextTime
+}
+
+func deriveMissingMVSchedule(ctx context.Context, sctx sessionctx.Context, start, next string, mode mysql.SQLMode) (*int64, error) {
+	nextAt, _, err := expression.DeriveMaterializedScheduleNextTime(ctx, sctx, next, mode)
+	if err != nil || nextAt == nil {
+		return nil, err
+	}
+	// Match ALTER's START WITH precedence, including its ten-second grace period.
+	if start != "" {
+		now := mvsNow()
+		startAt, _, err := expression.DeriveMaterializedScheduleNextTime(ctx, sctx, start, mode)
+		if err != nil || startAt == nil {
+			return nil, err
+		}
+		startTime, err := startAt.GoTime(time.UTC)
+		if err != nil {
+			return nil, err
+		}
+		if !startTime.Before(now.Add(10 * time.Second)) {
+			nextAt = startAt
+		}
+	}
+	return expression.MaterializedScheduleTimeToUnixSeconds(nextAt)
 }
 
 // LoadAllTiDBMVLogPurge loads all scheduled MV log purge tasks from metadata.
