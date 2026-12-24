@@ -46,7 +46,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
                 let flag = std::sync::Arc::clone(&self.use_chunk_alloc);
                 let pool = std::sync::Arc::new(tidb_chunk::alloc::new_reuse_hook_allocator(
                     tidb_chunk::alloc::new_sync_allocator(self.chunk_alloc.clone()),
-                    move || flag.set(true),
+                    move || flag.store(true, std::sync::atomic::Ordering::Relaxed),
                 ));
                 *kept = Some((identity, std::sync::Arc::clone(&pool)));
                 pool
@@ -55,7 +55,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Some(pool)
     }
 
-    fn chunk_pool_valid(&self) -> Option<std::sync::Arc<tidb_hack::go_plain::GoPlain<bool>>> {
+    fn chunk_pool_valid(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
         Some(std::sync::Arc::clone(&self.chunk_pool_valid))
     }
 
@@ -199,11 +199,11 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &mut self.phase_durations
     }
 
-    fn planned_apply_ref(&self) -> &Arc<tidb_hack::go_plain::GoPlain<bool>> {
+    fn planned_apply_ref(&self) -> &Arc<std::sync::atomic::AtomicBool> {
         &self.planned_apply
     }
 
-    fn planned_apply_mut(&mut self) -> &mut Arc<tidb_hack::go_plain::GoPlain<bool>> {
+    fn planned_apply_mut(&mut self) -> &mut Arc<std::sync::atomic::AtomicBool> {
         &mut self.planned_apply
     }
 

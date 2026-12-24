@@ -1541,21 +1541,42 @@ struct ClusterTableStorageShared {
 
 /// A table's storage over the session transaction: reads through its
 /// snapshot and staged writes, writes into its MemBuffer.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ClusterTableStorage {
     shared: Arc<ClusterTableStorageShared>,
     /// Whether THIS table handle was truncated (see [`Self::check_usable`]).
     ///
-    /// Deliberately a plain `bool` and not shared: the buffer and the snapshot
+    /// Deliberately not shared: the buffer and the snapshot
     /// belong to the SESSION and every table of it stages into them, but a
     /// TRUNCATE names ONE table. Sharing the flag made one `TRUNCATE TABLE t`
     /// refuse every subsequent statement on every other table of the
     /// connection, which Go never does -- it swaps the truncated table for a
     /// fresh one with a new id and the session carries on.
-    truncated: tidb_hack::go_plain::GoPlain<bool>,
+    truncated: std::sync::atomic::AtomicBool,
+}
+
+impl Clone for ClusterTableStorage {
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+            truncated: self.is_truncated().into(),
+        }
+    }
 }
 
 impl ClusterTableStorage {
+    /// The same table handle over other storage.
+    fn over(&self, shared: ClusterTableStorageShared) -> Self {
+        Self {
+            shared: Arc::new(shared),
+            truncated: self.is_truncated().into(),
+        }
+    }
+
+    fn is_truncated(&self) -> bool {
+        self.truncated.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Binds one session buffer to one statement snapshot.
     #[must_use]
     pub fn new(buffer: MutationBuffer, snapshot: Arc<dyn ClusterSnapshot>) -> Self {
@@ -1568,7 +1589,7 @@ impl ClusterTableStorage {
                 kv_storage: None,
                 read_view_slot: None,
             }),
-            truncated: tidb_hack::go_plain::GoPlain::new(false),
+            truncated: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1587,10 +1608,7 @@ impl ClusterTableStorage {
         let mut next = (*self.shared).clone();
         next.buffer = MutationBuffer::new();
         next.snapshot = Arc::new(CommittedOnlySnapshot(Arc::clone(&self.shared.snapshot)));
-        Self {
-            shared: Arc::new(next),
-            truncated: tidb_hack::go_plain::GoPlain::new(self.truncated.get()),
-        }
+        self.over(next)
     }
 
     /// Go `e.snapshot = cacheTableSnapshot{e.snapshot, cacheTable}`: this view
@@ -1602,10 +1620,7 @@ impl ClusterTableStorage {
             snapshot: CommittedOnlySnapshot(Arc::clone(&self.shared.snapshot)),
             cache,
         });
-        Self {
-            shared: Arc::new(next),
-            truncated: tidb_hack::go_plain::GoPlain::new(self.truncated.get()),
-        }
+        self.over(next)
     }
 
     /// Gives this session's tables the node's TiFlash MPP client (Go
@@ -1644,7 +1659,7 @@ impl ClusterTableStorage {
     }
 
     fn check_usable(&self) -> Result<(), StorageError> {
-        if self.truncated.get() {
+        if self.is_truncated() {
             return Err(StorageError::Backend(
                 "TRUNCATE is not a cluster storage operation; this table handle is no longer usable"
                     .to_owned(),
@@ -1993,7 +2008,7 @@ impl TableStorage for ClusterTableStorage {
     /// A truncated handle has no coprocessor: its reads fall to `iter`,
     /// which refuses the handle.
     fn client(&self) -> Option<Arc<dyn tidb_kv::Client>> {
-        self.shared.client.clone().filter(|_| !self.truncated.get())
+        self.shared.client.clone().filter(|_| !self.is_truncated())
     }
 
     fn mpp_client(&self) -> Option<Arc<dyn tidb_kv::MppClient>> {
@@ -2005,7 +2020,7 @@ impl TableStorage for ClusterTableStorage {
     }
 
     fn clear(&self) {
-        self.truncated.set(true);
+        self.truncated.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn clone_box(&self) -> Box<dyn TableStorage> {
@@ -2019,10 +2034,7 @@ impl TableStorage for ClusterTableStorage {
         next.buffer = MutationBuffer::new();
         next.snapshot = Arc::new(slot) as Arc<dyn ClusterSnapshot>;
         next.read_view_slot = None;
-        Some(Box::new(Self {
-            shared: Arc::new(next),
-            truncated: tidb_hack::go_plain::GoPlain::new(self.truncated.get()),
-        }))
+        Some(Box::new(self.over(next)))
     }
 
     fn statement_read_view(&self) -> Option<Box<dyn TableStorage>> {
@@ -2033,10 +2045,7 @@ impl TableStorage for ClusterTableStorage {
         let mut next = (*self.shared).clone();
         next.snapshot = Arc::clone(slot) as Arc<dyn ClusterSnapshot>;
         next.read_view_slot = None;
-        Some(Box::new(Self {
-            shared: Arc::new(next),
-            truncated: tidb_hack::go_plain::GoPlain::new(self.truncated.get()),
-        }))
+        Some(Box::new(self.over(next)))
     }
 }
 

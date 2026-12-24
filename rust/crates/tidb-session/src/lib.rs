@@ -477,11 +477,11 @@ pub struct Session {
     /// Go `StmtCtx.useChunkAlloc`: set by the reuse hook `SetAlloc` wraps the
     /// statement's allocator in, the first time an executor draws from it
     /// while it can still reuse columns.
-    use_chunk_alloc: std::sync::Arc<tidb_hack::go_plain::GoPlain<bool>>,
+    use_chunk_alloc: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Go `SessionVars.IsAllocValid()` for the running statement: set when
     /// the statement begins (`SetAlloc` under `tidb_enable_reuse_chunk`),
     /// cleared by its planning (`disableReuseChunkIfNeeded`).
-    chunk_pool_valid: std::sync::Arc<tidb_hack::go_plain::GoPlain<bool>>,
+    chunk_pool_valid: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The running statement's chunk pool (Go `SessionVars.chunkPool`, the
     /// hooked allocator `GetChunkAllocator` returns while it is valid).
     statement_chunk_pool:
@@ -1066,7 +1066,7 @@ pub struct Session {
     /// The channel `StmtContext::report_planned_apply` writes: whether the
     /// statement now running planned an Apply. Read by the prepared plan
     /// cache (Go's `PhysicalApply` refusal) and cleared per statement.
-    planned_apply: Arc<tidb_hack::go_plain::GoPlain<bool>>,
+    planned_apply: Arc<std::sync::atomic::AtomicBool>,
     /// The [`tidb_sessionctx::StmtCtxShared`] of the statement now running
     /// (Go `vars.StmtCtx`'s mutable part).
     pub(crate) stmt_ctx_shared: Arc<tidb_sessionctx::StmtCtxShared>,
@@ -3273,8 +3273,8 @@ impl Session {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if let Some((valid, allocator)) = pool {
-            if valid.get() && allocator.check_reuse_alloc_size() {
-                self.use_chunk_alloc.set(true);
+            if valid.load(std::sync::atomic::Ordering::Relaxed) && allocator.check_reuse_alloc_size() {
+                self.use_chunk_alloc.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
@@ -3292,7 +3292,7 @@ impl Session {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let (valid, allocator) = pool?;
-        if !valid.get() {
+        if !valid.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
         // Go `SessionVars.InitChunkSize` and `MaxChunkSize`.
@@ -3307,7 +3307,7 @@ impl Session {
             return;
         }
         // Go `conn.handleQuery`'s `SetAlloc(cc.chunkAlloc)` for this statement.
-        self.chunk_pool_valid.set(self.vars.enable_reuse_chunk());
+        self.chunk_pool_valid.store(self.vars.enable_reuse_chunk(), std::sync::atomic::Ordering::Relaxed);
         // Go `clientConn.dispatch`'s tail for the previous statement:
         // `ClearAlloc(&cc.chunkAlloc, err != nil)` (a failed statement's
         // allocator is replaced) then `cc.chunkAlloc.Reset()`, which hands
@@ -3367,7 +3367,7 @@ impl Session {
         self.vars.prev_found_in_plan_cache = std::mem::take(&mut self.vars.found_in_plan_cache);
         // Go `ExchangeChunkStatus`, at the same `ResetContextOfStmt` boundary.
         self.vars.pre_use_chunk_alloc =
-            self.use_chunk_alloc.replace(false);
+            self.use_chunk_alloc.swap(false, std::sync::atomic::Ordering::Relaxed);
         self.reset_chunk_allocator();
         // Go promotes `FoundInBinding` at the same boundary, which is why
         // `select @@last_plan_from_binding` reports the statement BEFORE it

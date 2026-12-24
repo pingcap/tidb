@@ -2599,7 +2599,7 @@ impl Session {
         self.vars.statement_insert_id = 0;
         // The Apply channel describes THIS statement's plan.
         self.planned_apply
-            .set(false);
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         // Go's statement context starts without `ReadFromTableCache` and
         // without `WaitLockLeaseTime`.
         self.stmt_ctx_shared.set_read_from_table_cache(false);
