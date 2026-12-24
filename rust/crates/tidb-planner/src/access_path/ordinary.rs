@@ -183,30 +183,26 @@ pub(crate) fn split_index_filter_conditions(
 /// access condition is an equality or IN, `SplitCorColAccessCondFromFilters`
 /// extends the access prefix with `index_col = correlated_col` filters (and
 /// at most one closing correlated range) whose ranges the executor rebuilds
-/// for every outer row. Returns how many conditions moved, and the ids of
-/// the full-length columns their equalities pin (Go `markConstCol`).
+/// for every outer row. Returns the conditions that move, the `remained` ones
+/// left when any does, and the ids of the full-length columns the equalities
+/// pin (Go `markConstCol`).
 fn split_correlated_access(
-    access_conds: &mut Vec<Expression>,
-    remained_conds: &mut Vec<Expression>,
+    access_count: usize,
+    remained: &[Expression],
     eq_or_in_count: usize,
     columns: &[(Column, i64)],
-) -> (usize, Vec<i64>) {
-    if columns.is_empty() || eq_or_in_count != access_conds.len() {
-        return (0, Vec::new());
+) -> (Vec<Expression>, Vec<Expression>, Vec<i64>) {
+    if columns.is_empty() || eq_or_in_count != access_count {
+        return Default::default();
     }
     let (cols, lengths): (Vec<_>, Vec<_>) = columns.iter().cloned().unzip();
-    let (accesses, remained, const_cols) = tidb_planner_core_operator_logicalop::data_source_paths::split_correlated_access_conditions(
-        remained_conds,
+    let (moved, remained, const_cols) = tidb_planner_core_operator_logicalop::data_source_paths::split_correlated_access_conditions(
+        remained,
         &cols,
         &lengths,
         eq_or_in_count,
     );
-    let moved = accesses.len();
-    if moved > 0 {
-        access_conds.extend(accesses);
-        *remained_conds = remained;
-    }
-    (moved, const_cols.into_iter().map(|i| columns[i].0.unique_id).collect())
+    (moved, remained, const_cols.into_iter().map(|i| columns[i].0.unique_id).collect())
 }
 
 /// Go's CountAfterAccess for an access prefix extended by correlated
@@ -256,12 +252,17 @@ pub(crate) fn derive_index_path_stats(
     // `deriveStatsByFilter` (`fill_index_paths`).
     // Go `deriveIndexPathStats`: with every access condition an equality or
     // IN, `SplitCorColAccessCondFromFilters` extends the access prefix.
-    (path.correlated_access_count, path.const_col_ids) = split_correlated_access(
-        &mut path.access_conds,
-        &mut path.table_filters,
+    let (moved, remained, const_col_ids) = split_correlated_access(
+        path.access_conds.len(),
+        &path.table_filters,
         path.eq_or_in_cond_count,
         &path.idx_cols,
     );
+    (path.correlated_access_count, path.const_col_ids) = (moved.len(), const_col_ids);
+    if !moved.is_empty() {
+        path.access_conds.extend(moved);
+        path.table_filters = remained.into();
+    }
     split_index_filter_conditions(source, index, path, prefix_single_scan);
     let idx_cols = &path.idx_cols;
     // Go `detachCondAndBuildRangeForPath`: the path's `CountAfterAccess`
@@ -430,13 +431,17 @@ pub(crate) fn detach_table_path(
                 .detach_index_range(conditions, &columns, &lengths)
                 .map_err(map_error)?;
             if correlated_access {
-                (correlated_access_count, const_col_ids) =
-                    split_correlated_access(
-                        &mut detached.access_conds,
-                        &mut detached.remained_conds,
-                        detached.eq_or_in_count,
-                        &common_columns,
-                    );
+                let (moved, remained, pinned) = split_correlated_access(
+                    detached.access_conds.len(),
+                    &detached.remained_conds,
+                    detached.eq_or_in_count,
+                    &common_columns,
+                );
+                (correlated_access_count, const_col_ids) = (moved.len(), pinned);
+                if !moved.is_empty() {
+                    detached.access_conds.extend(moved);
+                    detached.remained_conds = remained;
+                }
             }
             detached
         }

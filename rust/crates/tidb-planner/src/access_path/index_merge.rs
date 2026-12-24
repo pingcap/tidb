@@ -384,7 +384,7 @@ fn generate_and_index_merge_for_normal_index(
         // A prefix recheck can occur in access conditions AND table filters;
         // it must never be marked covered merely by the access condition.
         let mut not_covered = path.table_filters.clone();
-        path.index_filters.retain(|condition| {
+        path.index_filters.items_mut().retain(|condition| {
             let pushable =
                 ctx.can_exprs_push_down_tikv(std::slice::from_ref(condition));
             if !pushable {

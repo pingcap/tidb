@@ -169,7 +169,7 @@ impl BaseFuncDesc {
     pub fn new(
         ctx: &impl Columns,
         name: &str,
-        args: Vec<Expression>,
+        args: impl Into<tidb_hack::shared::SharedList<Expression>>,
     ) -> Result<Self, AggDescError> {
         let mut desc = BaseFuncDesc {
             name: lowercase_name(name),

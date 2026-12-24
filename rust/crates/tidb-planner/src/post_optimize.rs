@@ -145,7 +145,7 @@ pub fn merge_continuous_selections(plan: &mut PhysicalPlan) {
             let PhysicalPlan::Selection(mut child) = children.remove(0) else {
                 unreachable!("the first child was just matched as a Selection");
             };
-            selection.conditions.append(&mut child.conditions);
+            selection.conditions.extend(std::mem::take(&mut child.conditions));
             children.splice(0..0, child.base.take_children());
             selection.base.set_children(children);
         }

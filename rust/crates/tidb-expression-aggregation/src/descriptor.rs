@@ -119,7 +119,7 @@ impl AggFuncDesc {
     pub fn new(
         ctx: &impl Columns,
         name: &str,
-        args: Vec<Expression>,
+        args: impl Into<tidb_hack::shared::SharedList<Expression>>,
         has_distinct: bool,
     ) -> Result<Self, AggDescError> {
         Ok(AggFuncDesc {

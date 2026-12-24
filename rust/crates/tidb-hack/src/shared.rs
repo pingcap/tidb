@@ -130,9 +130,13 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Shared<T> {
     }
 }
 
+/// The items of a [`SharedList`]: one lies in the list's own allocation.
+pub type ListItems<T> = smallvec::SmallVec<[T; 1]>;
+
 /// [`Shared`] for a list: an empty list holds no allocation, so the many
-/// plan fields that are usually empty cost nothing to build, clone or drop.
-pub struct SharedList<T>(Option<Arc<Vec<T>>>);
+/// plan fields that are usually empty cost nothing to build, clone or drop,
+/// and a list of one item holds one.
+pub struct SharedList<T>(Option<Arc<ListItems<T>>>);
 
 impl<T> SharedList<T> {
     /// The empty list.
@@ -144,6 +148,12 @@ impl<T> SharedList<T> {
     /// Empties this holder's list; the others keep theirs.
     pub fn clear(&mut self) {
         self.0 = None;
+    }
+
+    /// The list's items.
+    #[must_use]
+    pub fn as_slice(&self) -> &[T] {
+        self
     }
 
     /// Whether both handles hold the same list.
@@ -158,10 +168,21 @@ impl<T> SharedList<T> {
 }
 
 impl<T: Clone> SharedList<T> {
+    /// The list for a change of its length, copied first when another holder
+    /// shares it.
+    pub fn items_mut(&mut self) -> &mut ListItems<T> {
+        make_mut(self.0.get_or_insert_default())
+    }
+
+    /// Appends `item`.
+    pub fn push(&mut self, item: T) {
+        self.items_mut().push(item);
+    }
+
     /// Takes the list out, copying it only when another holder shares it.
     #[must_use]
     pub fn into_inner(self) -> Vec<T> {
-        self.0.map_or_else(Vec::new, Arc::unwrap_or_clone)
+        self.0.map_or_else(Vec::new, |list| Arc::unwrap_or_clone(list).into_vec())
     }
 }
 
@@ -178,25 +199,38 @@ impl<T> Clone for SharedList<T> {
 }
 
 impl<T> Deref for SharedList<T> {
-    type Target = Vec<T>;
+    type Target = [T];
 
-    fn deref(&self) -> &Vec<T> {
-        match &self.0 {
-            Some(list) => list,
-            None => const { &Vec::new() },
-        }
+    fn deref(&self) -> &[T] {
+        self.0.as_deref().map_or(&[], ListItems::as_slice)
     }
 }
 
 impl<T: Clone> DerefMut for SharedList<T> {
-    fn deref_mut(&mut self) -> &mut Vec<T> {
-        make_mut(self.0.get_or_insert_default())
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.0.as_mut().map_or(&mut [], |list| make_mut(list).as_mut_slice())
     }
 }
 
 impl<T> From<Vec<T>> for SharedList<T> {
-    fn from(list: Vec<T>) -> Self {
+    fn from(mut list: Vec<T>) -> Self {
+        match list.len() {
+            0 => Self(None),
+            1 => Self(list.pop().map(|item| Arc::new(ListItems::from_buf([item])))),
+            _ => Self(Some(Arc::new(list.into()))),
+        }
+    }
+}
+
+impl<T> From<ListItems<T>> for SharedList<T> {
+    fn from(list: ListItems<T>) -> Self {
         Self((!list.is_empty()).then(|| Arc::new(list)))
+    }
+}
+
+impl<T, const N: usize> From<[T; N]> for SharedList<T> {
+    fn from(list: [T; N]) -> Self {
+        Self::from_iter(list)
     }
 }
 
@@ -208,7 +242,7 @@ impl<T: Clone> From<SharedList<T>> for Vec<T> {
 
 impl<T> FromIterator<T> for SharedList<T> {
     fn from_iter<I: IntoIterator<Item = T>>(values: I) -> Self {
-        Vec::from_iter(values).into()
+        ListItems::from_iter(values).into()
     }
 }
 
@@ -233,10 +267,10 @@ impl<'a, T: Clone> IntoIterator for &'a mut SharedList<T> {
 
 impl<T: Clone> IntoIterator for SharedList<T> {
     type Item = T;
-    type IntoIter = std::vec::IntoIter<T>;
+    type IntoIter = smallvec::IntoIter<[T; 1]>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.into_inner().into_iter()
+        self.0.map_or_else(ListItems::new, Arc::unwrap_or_clone).into_iter()
     }
 }
 
@@ -246,9 +280,15 @@ impl<T: PartialEq> PartialEq for SharedList<T> {
     }
 }
 
+impl<T: Clone> Extend<T> for SharedList<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
+        self.items_mut().extend(items);
+    }
+}
+
 impl<T: PartialEq> PartialEq<Vec<T>> for SharedList<T> {
     fn eq(&self, other: &Vec<T>) -> bool {
-        **self == *other
+        **self == **other
     }
 }
 

@@ -9992,6 +9992,7 @@ dependencies = [
  "foldhash 0.2.0",
  "hashbrown 0.17.1",
  "memchr",
+ "smallvec",
  "tidb-dev-unify",
  "tidb-jemalloc",
  "tidb-mysql",

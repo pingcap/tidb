@@ -1129,7 +1129,7 @@ pub fn build_final_mode_aggregation_of(
         let mut final_has_distinct = false;
         let mut final_order_by_items = agg_func.order_by_items.clone();
         let mut final_grouping_id = 0;
-        let mut args: Vec<Expression> = Vec::with_capacity(agg_func.base.args.len());
+        let mut args = tidb_hack::shared::ListItems::<Expression>::with_capacity(agg_func.base.args.len());
         if agg_func.has_distinct {
             // eg: SELECT COUNT(DISTINCT a), SUM(b) FROM t GROUP BY c —
             // the cop half groups by (c, a) and the root keeps the distinct

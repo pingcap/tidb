@@ -405,7 +405,7 @@ impl LogicalAggregation {
             }
             if !used[i] && !tidb_expr::expr_util::predicates::exprs_has_side_effects(func.args()) {
                 self_schema.columns.remove(i);
-                self.agg_funcs.remove(i);
+                self.agg_funcs.items_mut().remove(i);
             } else if func.name() != AGG_FUNC_FIRST_ROW {
                 all_remain_first_row = false;
             }
@@ -458,7 +458,7 @@ impl LogicalAggregation {
                 // Nothing to add for an item without columns.
                 self_used_cols.extend(cols.into_iter().cloned());
                 if unused {
-                    self.group_by_items.remove(i);
+                    self.group_by_items.items_mut().remove(i);
                 }
             }
             if self.group_by_items.is_empty() {
