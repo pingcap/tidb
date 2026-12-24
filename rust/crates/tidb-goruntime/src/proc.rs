@@ -71,7 +71,7 @@ struct Running {
     /// Test builds: the goroutine's lock count, swapped in while it runs.
     #[cfg(feature = "lock-count")]
     lock_count: Cell<u64>,
-    /// Its scheduler entry ([`set_priority`]); set once the entry exists.
+    /// Its scheduler entry ([`defer_remote_wakes`]); set once the entry exists.
     g: Cell<*const G>,
     /// [`yield_now`] asked to run again after the others (Go `Gosched`).
     yielded: Cell<bool>,
@@ -1337,7 +1337,6 @@ struct Unstarted {
     job: Box<dyn FnOnce() + Send>,
     stack_bytes: usize,
     spawned_at: &'static Location<'static>,
-    priority: u8,
     /// [`nanotime`] as it was queued.
     queued_at: u64,
 }
@@ -1596,7 +1595,7 @@ fn run_worker(shared: Arc<Shared>) {
     });
     SCHED.with(|sched| {
         let _ = sched.set(LocalSched {
-            queues: UnsafeCell::new(std::array::from_fn(|_| VecDeque::new())),
+            queue: UnsafeCell::new(VecDeque::new()),
             runnext: UnsafeCell::new(None),
             short: UnsafeCell::new(VecDeque::new()),
             short_streak: Cell::new(0),
@@ -1636,23 +1635,8 @@ const G_RUNNING_WOKEN: u8 = 3;
 /// Returned.
 const G_DONE: u8 = 4;
 
-/// Scheduling classes: a worker runs the highest class with a runnable
-/// goroutine (every [`STARVATION_PICK`]th pick scans from the lowest, so no
-/// class starves). Go's scheduler has none; this orders the port's own
-/// work (user statements above internal background work) and is not
-/// visible in SQL.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Priority {
-    /// Latency-critical work.
-    High = 0,
-    /// Ordinary work (every goroutine starts here, or at its spawner's).
-    Normal = 1,
-    /// Background work that yields to the others.
-    Low = 2,
-}
-
-const CLASSES: usize = 3;
-/// Every this many picks, a worker scans the classes from the lowest.
+/// Every this many picks, a worker takes the run queue's oldest goroutine
+/// before the short lane and `runnext`, so those cannot starve it.
 const STARVATION_PICK: u32 = 16;
 /// Poll periodically under saturation even when there is no idle worker:
 /// Go's sysmon backstop, which polls the network when nothing has for
@@ -1820,8 +1804,6 @@ struct G {
     notified: AtomicBool,
     /// The next entry while on a worker's `wakes` stack.
     next_wake: AtomicPtr<G>,
-    /// The scheduling class ([`Priority`]); written on the owning thread.
-    priority: AtomicU8,
     /// A wake from another thread does not wake the parked worker
     /// ([`defer_remote_wakes`]).
     deferred: AtomicBool,
@@ -1853,13 +1835,12 @@ unsafe impl Sync for G {}
 
 impl G {
     /// A new goroutine entry, queued, for the calling worker.
-    fn new(task: Task, priority: u8, sched: &LocalSched) -> Arc<Self> {
+    fn new(task: Task, sched: &LocalSched) -> Arc<Self> {
         if let Some(mut g) = sched.spare.take() {
             // A future can retain a waker past completion. Never reuse
             // its target while that waker or a remote wake still exists.
             if let Some(entry) = Arc::get_mut(&mut g) {
                 *entry.state.get_mut() = G_QUEUED;
-                *entry.priority.get_mut() = priority;
                 *entry.deferred.get_mut() = false;
                 *entry.run_avg_ns.get_mut() = 0;
                 *entry.woken_at.get_mut() = 0;
@@ -1874,7 +1855,6 @@ impl G {
             state: UnsafeCell::new(G_QUEUED),
             notified: AtomicBool::new(false),
             next_wake: AtomicPtr::new(std::ptr::null_mut()),
-            priority: AtomicU8::new(priority),
             deferred: AtomicBool::new(false),
             run_avg_ns: AtomicU32::new(0),
             woken_at: AtomicU64::new(0),
@@ -2080,15 +2060,14 @@ impl Shared {
     }
 }
 
-/// A worker's run queues (Go `p.runq`, one per [`Priority`] class, and
-/// `p.runnext`). Owner-only.
+/// A worker's run queue (Go `p.runq` and `p.runnext`). Owner-only.
 struct LocalSched {
-    queues: UnsafeCell<[VecDeque<Arc<G>>; CLASSES]>,
+    queue: UnsafeCell<VecDeque<Arc<G>>>,
     /// Go `runnext`: the goroutine the running one woke runs next (a
     /// channel hand-off stays on a hot cache and skips the queue).
     runnext: UnsafeCell<Option<Arc<G>>>,
     /// Short goroutines ([`SHORT_RUN_NS`]) an answer woke, ahead of the
-    /// ordinary class ([`Self::push_woken`]).
+    /// run queue ([`Self::push_woken`]).
     short: UnsafeCell<VecDeque<Arc<G>>>,
     /// Short-lane picks in a row ([`SHORT_BUDGET`]).
     short_streak: Cell<u32>,
@@ -2130,35 +2109,32 @@ fn local_sched() -> *const LocalSched {
 
 impl LocalSched {
     #[allow(clippy::mut_from_ref)]
-    fn queues(&self) -> &mut [VecDeque<Arc<G>>; CLASSES] {
+    fn queue(&self) -> &mut VecDeque<Arc<G>> {
         // SAFETY: owner-only, and no caller holds the reference across a
-        // call that could reach `queues` again (pushes and picks are leaves).
-        unsafe { &mut *self.queues.get() }
+        // call that could reach `queue` again (pushes and picks are leaves).
+        unsafe { &mut *self.queue.get() }
     }
 
     fn push(&self, g: Arc<G>) {
-        let class = usize::from(g.priority.load(Ordering::Relaxed)).min(CLASSES - 1);
-        self.queues()[class].push_back(g);
+        self.queue().push_back(g);
     }
 
     #[allow(clippy::mut_from_ref)]
     fn short(&self) -> &mut VecDeque<Arc<G>> {
-        // SAFETY: owner-only, a leaf access like `queues`.
+        // SAFETY: owner-only, a leaf access like `queue`.
         unsafe { &mut *self.short.get() }
     }
 
     /// A goroutine woken by another thread, by this worker's transport or by
-    /// a timer (an answer it waited for), not by a goroutine. A short one of
-    /// the ordinary class ([`SHORT_RUN_NS`]) joins the short lane: under
+    /// a timer (an answer it waited for), not by a goroutine. A short one
+    /// ([`SHORT_RUN_NS`]) joins the short lane: under
     /// load its wake would otherwise wait behind every runnable statement on
     /// the worker (0.5 ms at the median, 2 ms at p90, at 256 sysbench
     /// threads) for a run of a few microseconds, and a request crosses
     /// several such hand-offs. Shortest first: the long ones lose a
     /// few microseconds each.
     fn push_woken(&self, g: Arc<G>) {
-        if g.priority.load(Ordering::Relaxed) == Priority::Normal as u8
-            && g.run_avg_ns.load(Ordering::Relaxed) < SHORT_RUN_NS
-        {
+        if g.run_avg_ns.load(Ordering::Relaxed) < SHORT_RUN_NS {
             self.short().push_back(g);
         } else {
             self.push(g);
@@ -2202,7 +2178,7 @@ impl LocalSched {
     /// The goroutines runnable on this worker.
     fn runnable(&self) -> usize {
         // SAFETY: owner-only; leaf reads.
-        self.queues().iter().map(VecDeque::len).sum::<usize>()
+        self.queue().len()
             + self.short().len()
             + usize::from(unsafe { (*self.runnext.get()).is_some() })
     }
@@ -2221,44 +2197,27 @@ impl LocalSched {
         self.shared.picks_waiting.fetch_add(u64::from(waiting), Ordering::Relaxed);
     }
 
-    /// Go `runqget`: `runnext` unless a higher class waits, else the highest
-    /// class; every [`STARVATION_PICK`]th pick scans from the lowest class
-    /// first and passes over `runnext`, so neither starves the rest.
+    /// Go `runqget`: `runnext`, then the short lane (a budget at a time),
+    /// then the run queue; every [`STARVATION_PICK`]th pick takes them in
+    /// the opposite order, so none starves another.
     fn pick(&self) -> Option<Arc<G>> {
         let picks = self.picks.get().wrapping_add(1);
         self.picks.set(picks);
         // SAFETY: owner-only; a leaf access.
         let runnext = unsafe { &mut *self.runnext.get() };
-        let queues = self.queues();
-        let short = self.short();
-        let normal = Priority::Normal as usize;
+        let (queue, short) = (self.queue(), self.short());
         if picks % STARVATION_PICK == 0 {
-            // From the lowest class; the short lane counts as ordinary.
-            return queues[normal + 1..]
-                .iter_mut()
-                .rev()
-                .find_map(VecDeque::pop_front)
-                .or_else(|| queues[normal].pop_front())
-                .or_else(|| short.pop_front())
-                .or_else(|| queues[..normal].iter_mut().rev().find_map(VecDeque::pop_front))
-                .or_else(|| runnext.take());
+            return queue.pop_front().or_else(|| short.pop_front()).or_else(|| runnext.take());
         }
-        if let Some(next) = runnext.as_ref() {
-            let class = usize::from(next.priority.load(Ordering::Relaxed)).min(CLASSES - 1);
-            if queues[..class].iter().all(VecDeque::is_empty) {
-                return runnext.take();
-            }
+        if runnext.is_some() {
+            return runnext.take();
         }
-        if let Some(g) = queues[..normal].iter_mut().find_map(VecDeque::pop_front) {
-            return Some(g);
-        }
-        // The short lane before the ordinary class, a budget at a time.
-        if !short.is_empty() && (self.short_streak.get() < SHORT_BUDGET || queues[normal].is_empty()) {
+        if !short.is_empty() && (self.short_streak.get() < SHORT_BUDGET || queue.is_empty()) {
             self.short_streak.set(self.short_streak.get() + 1);
             return short.pop_front();
         }
         self.short_streak.set(0);
-        queues[normal..].iter_mut().find_map(VecDeque::pop_front).or_else(|| short.pop_front()).or_else(|| runnext.take())
+        queue.pop_front()
     }
 
     /// Go `newproc`'s order for the goroutines this worker's goroutines
@@ -2289,9 +2248,9 @@ impl LocalSched {
         if let Some(previous) = unsafe { (*self.runnext.get()).take() } {
             self.push(previous);
         }
-        for (index, Unstarted { job, stack_bytes, spawned_at, priority, .. }) in started.drain(..).enumerate() {
+        for (index, Unstarted { job, stack_bytes, spawned_at, .. }) in started.drain(..).enumerate() {
             let g = match task(job, stack_bytes, spawned_at) {
-                Ok(task) => G::new(task, priority, self),
+                Ok(task) => G::new(task, self),
                 Err(error) => {
                     eprintln!("goroutine stack: {error}");
                     continue;
@@ -2318,11 +2277,11 @@ impl LocalSched {
                 .filter(|victim| !Arc::ptr_eq(victim, &self.shared))
                 .find_map(|victim| victim.take_unstarted(Some(now)))
         });
-        let Some(Unstarted { job, stack_bytes, spawned_at, priority, .. }) = unstarted else {
+        let Some(Unstarted { job, stack_bytes, spawned_at, .. }) = unstarted else {
             return false;
         };
         match task(job, stack_bytes, spawned_at) {
-            Ok(task) => self.push(G::new(task, priority, self)),
+            Ok(task) => self.push(G::new(task, self)),
             Err(error) => eprintln!("goroutine stack: {error}"),
         }
         true
@@ -2453,7 +2412,7 @@ impl LocalSched {
                     }
                 }
                 Inject::Spawn(job, stack_bytes, spawned_at) => match task(job, stack_bytes, spawned_at) {
-                    Ok(task) => self.push(G::new(task, Priority::Normal as u8, self)),
+                    Ok(task) => self.push(G::new(task, self)),
                     Err(error) => eprintln!("goroutine stack: {error}"),
                 },
             }
@@ -2788,7 +2747,7 @@ pub(crate) fn can_spin() -> bool {
             // SAFETY: owner-only and a leaf read; the caller is the running
             // goroutine on this worker.
             let idle_queues = unsafe {
-                (*sched.queues.get()).iter().all(VecDeque::is_empty)
+                (*sched.queue.get()).is_empty()
                     && (*sched.short.get()).is_empty()
                     && (*sched.runnext.get()).is_none()
             };
@@ -2836,26 +2795,6 @@ pub(crate) fn park_current() {
     suspend_running(running());
 }
 
-/// The running goroutine's class; `Normal` off a goroutine.
-#[must_use]
-pub fn priority() -> Priority {
-    let running = running();
-    if running.is_null() {
-        return Priority::Normal;
-    }
-    // SAFETY: the running goroutine's state and entry outlive this call.
-    let g = unsafe { (*running).g.get() };
-    if g.is_null() {
-        return Priority::Normal;
-    }
-    // SAFETY: as above.
-    match unsafe { &*g }.priority.load(Ordering::Relaxed) {
-        0 => Priority::High,
-        1 => Priority::Normal,
-        _ => Priority::Low,
-    }
-}
-
 /// Tests hold sysmon's wake of deferred entries to see that nothing else
 /// wakes the worker.
 #[cfg(test)]
@@ -2885,21 +2824,6 @@ pub fn defer_remote_wakes() {
     if !g.is_null() {
         // SAFETY: as above.
         unsafe { &*g }.deferred.store(true, Ordering::Relaxed);
-    }
-}
-
-/// Sets the running goroutine's class (from its next wake on); goroutines
-/// it starts with [`spawn_local`] inherit it. A no-op off a goroutine.
-pub fn set_priority(priority: Priority) {
-    let running = running();
-    if running.is_null() {
-        return;
-    }
-    // SAFETY: the running goroutine's state and entry outlive this call.
-    let g = unsafe { (*running).g.get() };
-    if !g.is_null() {
-        // SAFETY: as above.
-        unsafe { &*g }.priority.store(priority as u8, Ordering::Relaxed);
     }
 }
 
@@ -3464,11 +3388,10 @@ where
     let (job, handle) = with_result(f);
     let job = Box::new(job);
     let spawned_at = Location::caller();
-    let priority = priority() as u8;
     WORKER.with(|worker| {
         let shared = &worker.get().expect("a goroutine runs on a worker").shared;
         let mut runq = shared.runq.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        runq.push_back(Unstarted { job, stack_bytes, spawned_at, priority, queued_at: nanotime() });
+        runq.push_back(Unstarted { job, stack_bytes, spawned_at, queued_at: nanotime() });
         shared.runq_len.store(runq.len(), Ordering::Release);
     });
     Ok(handle)
@@ -3490,11 +3413,10 @@ where
         let _ = catch_unwind(AssertUnwindSafe(f));
     });
     let spawned_at = Location::caller();
-    let priority = priority() as u8;
     WORKER.with(|worker| {
         let shared = &worker.get().expect("a goroutine runs on a worker").shared;
         let mut runq = shared.runq.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        runq.push_back(Unstarted { job, stack_bytes, spawned_at, priority, queued_at: nanotime() });
+        runq.push_back(Unstarted { job, stack_bytes, spawned_at, queued_at: nanotime() });
         shared.runq_len.store(runq.len(), Ordering::Release);
     });
     Ok(())
@@ -3522,7 +3444,7 @@ where
     let task = task(job, stack_bytes, Location::caller())?;
     SCHED.with(|sched| {
         let sched = sched.get().expect("a goroutine runs on a worker");
-        sched.push(G::new(task, priority() as u8, sched));
+        sched.push(G::new(task, sched));
     });
     Ok(handle)
 }
@@ -3541,7 +3463,7 @@ where
     let task = task(job, stack_bytes, Location::caller())?;
     SCHED.with(|sched| {
         let sched = sched.get().expect("a goroutine runs on a worker");
-        sched.push(G::new(task, priority() as u8, sched));
+        sched.push(G::new(task, sched));
     });
     Ok(())
 }
@@ -3996,15 +3918,12 @@ mod tests {
     fn a_reused_scheduler_entry_starts_with_fresh_state() {
         spawn(STACK, || {
             spawn_local(STACK, || {
-                set_priority(Priority::Low);
                 defer_remote_wakes();
             })
             .unwrap()
             .join()
             .unwrap();
-            let inherited = priority();
             spawn_local(STACK, move || {
-                assert_eq!(priority(), inherited);
                 // SAFETY: the entry belongs to this running goroutine.
                 let g = unsafe { &*(*running()).g.get() };
                 assert!(!g.deferred.load(Ordering::Relaxed));
@@ -4367,39 +4286,6 @@ mod tests {
             std::hint::black_box(running());
         }
         println!("running() thread-local read: {:.2} ns", started.elapsed().as_nanos() as f64 / f64::from(rounds));
-    }
-
-    /// A worker runs its highest runnable class first: a High goroutine
-    /// queued after Low ones runs before them, and the Low ones still run.
-    #[test]
-    fn a_worker_runs_higher_priority_goroutines_first() {
-        let order = spawn(STACK, || {
-            // Every STARVATION_PICK-th pick scans from the lowest class on
-            // purpose; the worker's pick count is whatever earlier goroutines
-            // left (idle spinning makes it timing-dependent), so it is set
-            // here to keep this test's picks clear of that scan.
-            SCHED.with(|sched| sched.get().expect("a worker's scheduler").picks.set(1));
-            let order = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-            set_priority(Priority::Low);
-            let mut children = Vec::new();
-            for name in ["low-1", "low-2"] {
-                let order = std::rc::Rc::clone(&order);
-                children.push(spawn_local(STACK, move || order.borrow_mut().push(name)).unwrap());
-            }
-            set_priority(Priority::High);
-            let high = std::rc::Rc::clone(&order);
-            children.push(spawn_local(STACK, move || high.borrow_mut().push("high")).unwrap());
-            set_priority(Priority::Normal);
-            for child in children {
-                child.join().unwrap();
-            }
-            let order = order.borrow().clone();
-            order
-        })
-        .unwrap()
-        .join()
-        .unwrap();
-        assert_eq!(order, ["high", "low-1", "low-2"]);
     }
 
     /// Go `sysmon`'s check, here a detector: a goroutine that blocks its

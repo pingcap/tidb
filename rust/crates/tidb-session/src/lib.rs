@@ -4495,10 +4495,10 @@ pub(crate) struct StatementHandles {
     /// The table IDs the session's statements named for MDL, valid while
     /// the catalog image they were resolved in is unchanged.
     pub(crate) mdl_name_ids: std::cell::RefCell<MdlNameIds>,
-    /// The resource group and goroutine priority the statement last
-    /// published (`publish_statement_resource_group`): its second
-    /// publication, after its hints, is skipped when neither changed.
-    published_resource_group: std::cell::RefCell<(String, tidb_goruntime::proc::Priority)>,
+    /// The resource group the statement last published
+    /// (`publish_statement_resource_group`): its second publication, after
+    /// its hints, is skipped when the group did not change.
+    published_resource_group: std::cell::RefCell<String>,
     /// Go `SetOptionsOnTxnActive`'s values read off the session variables,
     /// kept for the variable-table generation (and restricted flag) they
     /// were read at.
@@ -4540,9 +4540,6 @@ pub(crate) struct StatementHandles {
     deferred_plans: tidb_stmtctx::process_plan::EvictedPlans,
     /// The statement taggers last published to the KV context, before and
     /// after planning: the next statement with the same digest reuses one.
-    /// [`Session::statement_goroutine_priority`]'s answer for a schema
-    /// version and resource group.
-    pub(crate) goroutine_priority: std::cell::RefCell<Option<(i64, String, tidb_goruntime::proc::Priority)>>,
     /// The last few statements' taggers, by plan kind: a transaction's
     /// statements alternate digests, so one slot would miss every time.
     pub(crate) statement_taggers: std::cell::RefCell<
@@ -4648,7 +4645,7 @@ impl Default for StatementHandles {
         Self {
             recent_digests: Default::default(),
             mdl_name_ids: Default::default(),
-            published_resource_group: std::cell::RefCell::new((String::new(), tidb_goruntime::proc::Priority::Normal)),
+            published_resource_group: Default::default(),
             txn_options_from_vars: Default::default(),
             pipelined_dml_decision: Default::default(),
             kv_kill_signal: Default::default(),
@@ -4661,7 +4658,6 @@ impl Default for StatementHandles {
                 ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id);
             }),
             deferred_plans: Default::default(),
-            goroutine_priority: Default::default(),
             statement_taggers: Default::default(),
             statement_hooks: Default::default(),
             builtin_function_usage_inc: std::sync::OnceLock::new(),
