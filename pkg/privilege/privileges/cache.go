@@ -223,6 +223,8 @@ type dbRecord struct {
 
 	dbPatChars []byte
 	dbPatTypes []byte
+	dbExact    string
+	exactMatch bool
 }
 
 type tablesPrivRecord struct {
@@ -1217,6 +1219,10 @@ func (p *MySQLPrivilege) decodeDBTableRow(userList map[string]struct{}) func(chu
 			case f.ColumnAsName.L == "db":
 				value.DB = strings.Clone(row.GetString(i))
 				value.dbPatChars, value.dbPatTypes = stringutil.CompilePatternBinary(strings.ToUpper(value.DB), '\\')
+				if stringutil.IsExactMatch(value.dbPatTypes) && isASCII(string(value.dbPatChars)) {
+					value.exactMatch = true
+					value.dbExact = string(value.dbPatChars)
+				}
 			case f.Column.GetType() == mysql.TypeEnum:
 				if row.GetEnum(i).String() != "Y" {
 					continue
@@ -1422,27 +1428,30 @@ func (record *baseRecord) fullyMatch(user, host string) bool {
 	return record.User == user && record.Host == host
 }
 
+func isASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
 func (record *dbRecord) match(user, host, db string) bool {
 	if !record.baseRecord.match(user, host) {
 		return false
 	}
-	if len(db) <= 64 {
-		var buf [64]byte
-		ascii := true
-		for i := range len(db) {
-			c := db[i]
-			if c >= 0x80 {
-				ascii = false
-				break
-			}
+	if isASCII(db) {
+		if record.exactMatch {
+			return strings.EqualFold(record.dbExact, db)
+		}
+		return stringutil.DoMatchByIndex(len(record.dbPatChars), len(db), record.dbPatTypes, func(strIdx, patIdx int) bool {
+			c := db[strIdx]
 			if c >= 'a' && c <= 'z' {
 				c -= 'a' - 'A'
 			}
-			buf[i] = c
-		}
-		if ascii {
-			return patternMatch(string(hack.String(buf[:len(db)])), record.dbPatChars, record.dbPatTypes)
-		}
+			return c == record.dbPatChars[patIdx]
+		})
 	}
 	return patternMatch(strings.ToUpper(db), record.dbPatChars, record.dbPatTypes)
 }
