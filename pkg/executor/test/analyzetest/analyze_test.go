@@ -41,6 +41,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/statistics"
+	statsanalyze "github.com/pingcap/tidb/pkg/statistics/handle/analyze"
 	statstestutil "github.com/pingcap/tidb/pkg/statistics/handle/ddl/testutil"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/analyzehelper"
@@ -593,7 +594,12 @@ func TestSmallTableAnalyzeV2(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 
 	tk := testkit.NewTestKit(t, store)
-	require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/executor/calcSampleRateByStorageCount", "return(1)"))
+	const pdHelper = "github.com/pingcap/tidb/pkg/executor/internal/pdhelper/"
+	testfailpoint.Enable(t, pdHelper+"calcSampleRateByStorageCount", "return(true)")
+	counts := make(map[string]int64)
+	testfailpoint.EnableCall(t, pdHelper+"afterCountTableRows", func(partition string, count int64) {
+		counts[partition] = count
+	})
 	tk.MustExec("use test")
 	tk.MustExec("set @@session.tidb_analyze_version = 2")
 	tk.MustExec("create table small_table_inject_pd(a int)")
@@ -612,6 +618,7 @@ create table small_table_inject_pd_with_partition(
 	tk.MustExec("insert into small_table_inject_pd_with_partition values(1), (6), (11)")
 	analyzehelper.TriggerPredicateColumnsCollection(t, tk, store, "small_table_inject_pd_with_partition", "a")
 	tk.MustExec("analyze table small_table_inject_pd_with_partition")
+	require.Equal(t, map[string]int64{"": 5, "p0": 1, "p1": 1, "p2": 1}, counts)
 	tk.MustQuery("show warnings").Check(testkit.Rows(
 		"Note 1105 Analyze use auto adjusted sample rate 1.000000 for table test.small_table_inject_pd_with_partition's partition p0, reason to use this rate is \"use min(1, 110000/10000) as the sample-rate=1\"",
 		"Note 1105 Analyze use auto adjusted sample rate 1.000000 for table test.small_table_inject_pd_with_partition's partition p1, reason to use this rate is \"use min(1, 110000/10000) as the sample-rate=1\"",
@@ -631,7 +638,6 @@ create table small_table_inject_pd_with_partition(
 		{"p2", "0", "1"},
 	}
 	tk.MustQuery("show stats_meta where db_name = 'test' and table_name = 'small_table_inject_pd_with_partition'").Sort().CheckAt([]int{2, 4, 5}, rows)
-	require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/executor/calcSampleRateByStorageCount"))
 }
 
 func TestAnalyzeColumnsAfterAnalyzeAll(t *testing.T) {
@@ -2365,8 +2371,15 @@ partition by range (a) (
 	tk.MustExec(fmt.Sprintf(
 		"update mysql.stats_histograms set stats_ver = 1 where table_id = %d", p1ID,
 	))
+	// Only the last partition has v1 stats. Check storage before refreshing the cache.
+	ids := []int64{tblInfo.ID, p0ID, p1ID}
+	storageHandle := statsanalyze.NewHandleWithoutCache(h.Pool(), h.Pool(), h)
+	matches, err := storageHandle.AnalyzeVersionMatches(ids, statistics.Version2)
+	require.NoError(t, err)
+	require.False(t, matches)
+
 	h.ClearForTest()
-	require.NoError(t, h.Cache().Update(context.Background(), dom.InfoSchema(), p1ID, p0ID, tblInfo.ID))
+	require.NoError(t, h.Cache().Update(context.Background(), dom.InfoSchema(), ids...))
 	require.Equal(t, statistics.Version1, h.GetPhysicalTableStats(p1ID, tblInfo).StatsVer)
 	require.Equal(t, statistics.Version2, h.GetPhysicalTableStats(p0ID, tblInfo).StatsVer)
 
@@ -2385,6 +2398,14 @@ partition by range (a) (
 		"select count(*) from mysql.stats_histograms where table_id = %d and is_index = 0 and stats_ver = 2",
 		p1ID,
 	)).Check(testkit.Rows("4"))
+	matches, err = storageHandle.AnalyzeVersionMatches(ids, statistics.Version2)
+	require.NoError(t, err)
+	require.True(t, matches)
+
+	// Let BEGIN succeed, then fail the stats_meta read.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/statistics/handle/util/ExecRowsTimeout", "1*off->1*return()")
+	_, err = storageHandle.AnalyzeVersionMatches(ids, statistics.Version2)
+	require.ErrorContains(t, err, "inject timeout error")
 }
 
 func TestAnalyzeNDVRate(t *testing.T) {

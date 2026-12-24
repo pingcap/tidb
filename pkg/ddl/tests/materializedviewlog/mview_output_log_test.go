@@ -222,29 +222,36 @@ func TestAlterMaterializedViewLogAddColumnRefreshLockLifetime(t *testing.T) {
 				tk.MustExec("create table t_alter_mlog_lock (a int not null, b int not null)")
 				tk.MustExec("create materialized view log on t_alter_mlog_lock (a, b)")
 				tk.MustExec("create materialized view mv_alter_mlog_lock (a, s, cnt) refresh fast as select a, sum(b), count(1) from t_alter_mlog_lock group by a")
+
+				isAddColumnJob := func(job *model.Job) bool {
+					return job.TableName == "$mlog$mv_alter_mlog_lock" &&
+						(job.Type == model.ActionAddColumn || job.Type == model.ActionMultiSchemaChange)
+				}
+				// Register before CREATE to exercise the same-named job on every run.
+				// Its final schema sync callback can run after CREATE returns.
+				if rollback {
+					cancelTK := newMViewTestKit(t, store)
+					var cancelled atomic.Bool
+					testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+						if !isAddColumnJob(job) || !job.IsRunning() || !cancelled.CompareAndSwap(false, true) {
+							return
+						}
+						errs, err := ddl.CancelJobs(context.Background(), cancelTK.Session(), []int64{job.ID})
+						if err != nil || len(errs) != 1 || errs[0] != nil {
+							t.Errorf("failed to cancel %s job %d: err=%v, job errors=%v", job.Type, job.ID, err, errs)
+						}
+					})
+				}
 				tk.MustExec("create materialized view log on mv_alter_mlog_lock (a)")
 				mv, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv_alter_mlog_lock"))
 				require.NoError(t, err)
 				lockName := fmt.Sprintf("mv_refresh_%d_%d", mv.Meta().DBID, mv.Meta().ID)
 
-				if rollback {
-					cancelTK := newMViewTestKit(t, store)
-					var cancelled atomic.Bool
-					testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
-						if job.TableName != "$mlog$mv_alter_mlog_lock" || !cancelled.CompareAndSwap(false, true) {
-							return
-						}
-						errs, err := ddl.CancelJobs(context.Background(), cancelTK.Session(), []int64{job.ID})
-						require.NoError(t, err)
-						require.Len(t, errs, 1)
-						require.NoError(t, errs[0])
-					})
-				}
 				paused := make(chan struct{})
 				resume := make(chan struct{})
 				var signalled atomic.Bool
 				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced", func(job *model.Job, _ int64) {
-					if job.TableName == "$mlog$mv_alter_mlog_lock" &&
+					if isAddColumnJob(job) &&
 						(job.IsDone() || job.IsRollbackDone()) && signalled.CompareAndSwap(false, true) {
 						close(paused)
 						<-resume
