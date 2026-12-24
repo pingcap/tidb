@@ -1389,6 +1389,12 @@ func TestAdminCommand(t *testing.T) {
 	}
 	// It changes only the session of the user.
 	tk.MustExec("ADMIN FLUSH SESSION PLAN_CACHE")
+	planReplayerStmts := []string{
+		"PLAN REPLAYER LOAD 'plan_replayer.zip'",
+	}
+	for _, sql := range planReplayerStmts {
+		require.EqualError(t, tk.ExecToErr(sql), "[planner:1227]Access denied; you need (at least one of) the SUPER privilege(s) for this operation", sql)
+	}
 
 	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
 	tk.MustExec("ADMIN SHOW DDL JOBS")
@@ -1399,6 +1405,9 @@ func TestAdminCommand(t *testing.T) {
 		}
 		// Some statements fail here for other reasons, for example the plugin does not exist.
 		require.False(t, terror.ErrorEqual(tk.ExecToErr(sql), plannererrors.ErrPrivilegeCheckFail), sql)
+	}
+	for _, sql := range planReplayerStmts {
+		tk.MustExec(sql)
 	}
 }
 
