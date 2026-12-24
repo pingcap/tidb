@@ -412,6 +412,7 @@ fn cached_plan_rebuilds_point_batch_index_merge_and_dml_owned_trees() {
     let index_column = Column::new(2, int_type);
     let batch = PhysicalPlan::BatchPointGet(tidb_planner_core_operator_physicalop::PlanBox::new(BatchPointGetPlan {
         masking_exprs: None,
+        exec_memo: Default::default(),
         base: BasePhysicalPlan::with_id(12, "BatchPointGet", 0),
         table_id: 1,
         index_id: Some(2),
@@ -684,6 +685,7 @@ fn cached_batch_point_plan_rebuilds_dnf_equalities_as_unioned_points() {
     };
     let batch = PhysicalPlan::BatchPointGet(tidb_planner_core_operator_physicalop::PlanBox::new(BatchPointGetPlan {
         masking_exprs: None,
+        exec_memo: Default::default(),
         base: BasePhysicalPlan::with_id(33, "BatchPointGet", 0),
         table_id: 1,
         index_id: Some(5),

@@ -3553,6 +3553,8 @@ pub struct BatchPointGetPlan {
     /// Go `MaskingExprs`: the masking expressions of the output columns, which
     /// the executor evaluates over each row it reads.
     pub masking_exprs: Option<Vec<tidb_expr::expression::Expression>>,
+    /// [`PointGetPlan::exec_memo`].
+    pub exec_memo: SharedExecMemo,
 }
 
 /// Go `physicalop.PhysicalIndexMergeReader`. Each partial access path owns a
@@ -6505,6 +6507,7 @@ impl PhysicalPlan {
                 lock: op.lock,
                 select_lock: op.select_lock,
                 masking_exprs: op.masking_exprs.clone(),
+                exec_memo: op.exec_memo.clone(),
             })),
             Self::IndexMergeReader(op) => Self::IndexMergeReader(own(|| PhysicalIndexMergeReader {
                 base: base_of(&op.base),

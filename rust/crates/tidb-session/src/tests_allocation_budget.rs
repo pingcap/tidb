@@ -61,7 +61,7 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("select c1 from t where id = 3", &[])],
         cost: [
-            cost(188, 19920, 116, 44368, "Get 1"),
+            cost(186, 19400, 116, 44208, "Get 1"),
             cost(193, 19892, 120, 42544, "Get 1"),
         ],
     },
@@ -69,7 +69,7 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("select * from w where id = 1", &[])],
         cost: [
-            cost(705, 167655, 116, 44368, "Get 1"),
+            cost(694, 146783, 116, 44208, "Get 1"),
             cost(710, 167640, 120, 42544, "Get 1"),
         ],
     },
@@ -77,7 +77,7 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("select c1 from t where c2 = 3", &[])],
         cost: [
-            cost(686, 120092, 325, 55456, "Cop 2, TSO 1"),
+            cost(686, 120079, 325, 55456, "Cop 2, TSO 1"),
             cost(714, 122689, 343, 56416, "Cop 2, TSO 1"),
         ],
     },
@@ -85,7 +85,7 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("select count(*) from t where c2 between 1 and 4", &[])],
         cost: [
-            cost(1162, 220145, 363, 108112, "Cop 1, TSO 1"),
+            cost(1162, 220144, 363, 108112, "Cop 1, TSO 1"),
             cost(1211, 223991, 377, 101664, "Cop 1, TSO 1"),
         ],
     },
@@ -93,7 +93,7 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("insert into t values (100, 1, 1, 1, 1, 1) on duplicate key update c1 = c1 + 1", &[])],
         cost: [
-            cost(591, 83762, 268, 65808, "BatchGet 1, Prewrite 1, TSO 1"),
+            cost(590, 83740, 268, 65808, "BatchGet 1, Prewrite 1, TSO 1"),
             cost(737, 99127, 315, 63200, "BatchGet 1, PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
@@ -101,7 +101,7 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("select c1 from t where id = ?", &[3])],
         cost: [
-            cost(98, 9486, 116, 43584, "Get 1"),
+            cost(98, 9486, 116, 43424, "Get 1"),
             cost(103, 9551, 120, 41680, "Get 1"),
         ],
     },
@@ -111,14 +111,14 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("select c1 from t where id between ? and ?", &[3, 12])],
         cost: [
-            cost(542, 122901, 184, 105232, "Cop 1, TSO 1"),
+            cost(542, 122899, 184, 105232, "Cop 1, TSO 1"),
             cost(571, 126290, 196, 98800, "Cop 1, TSO 1"),
         ],
     },
     Shape {
         steps: &[("select sum(c2) from t where id between ? and ?", &[3, 12])],
         cost: [
-            cost(477, 119123, 202, 107344, "Cop 1, TSO 1"),
+            cost(477, 119121, 202, 107344, "Cop 1, TSO 1"),
             cost(514, 122604, 216, 100816, "Cop 1, TSO 1"),
         ],
     },
@@ -140,7 +140,7 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("select id, c1, c2, c3 from t use index(k2) where c2 in (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", &[1, 2, 3, 4, 5, 6, 0, 1, 2, 3])],
         cost: [
-            cost(221, 48875, 182, 50176, "Cop 2, TSO 1"),
+            cost(221, 48889, 182, 50176, "Cop 2, TSO 1"),
             cost(241, 51488, 198, 49872, "Cop 2, TSO 1"),
         ],
     },
@@ -157,7 +157,7 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("update t set c1 = c1 + 1 where id = ?", &[4])],
         cost: [
-            cost(251, 35004, 242, 57088, "Get 1, Prewrite 1, TSO 1"),
+            cost(250, 34539, 242, 56928, "Get 1, Prewrite 1, TSO 1"),
             cost(377, 49306, 283, 51520, "PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
@@ -165,7 +165,7 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("update t set c2 = c2 + 1 where id = ?", &[5])],
         cost: [
-            cost(314, 38450, 252, 57088, "Get 1, Prewrite 1, TSO 1"),
+            cost(312, 37956, 252, 56928, "Get 1, Prewrite 1, TSO 1"),
             cost(452, 53331, 293, 51520, "PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
@@ -174,7 +174,7 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("insert into t values (?, ?, ?, ?, ?, ?)", &[NEXT, NEXT, 1, NEXT, NEXT, NEXT])],
         cost: [
-            cost(241, 32213, 216, 54800, "Prewrite 1, TSO 1"),
+            cost(240, 32199, 216, 54800, "Prewrite 1, TSO 1"),
             cost(381, 47541, 257, 50672, "PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
@@ -189,7 +189,7 @@ const SHAPES: &[Shape] = &[
             ("commit", &[]),
         ],
         cost: [
-            cost(1003, 103882, 908, 56560, "PessimisticLock 3, Prewrite 1, TSO 2"),
+            cost(1000, 102603, 908, 56400, "PessimisticLock 3, Prewrite 1, TSO 2"),
             cost(1055, 104627, 922, 52976, "PessimisticLock 3, Prewrite 1, TSO 2"),
         ],
     },
@@ -213,14 +213,14 @@ const SHAPES: &[Shape] = &[
     Shape {
         steps: &[("update t set c2 = c2 + 1 where id = 5", &[])],
         cost: [
-            cost(494, 67838, 251, 59088, "Get 1, Prewrite 1, TSO 1"),
+            cost(490, 65262, 251, 58928, "Get 1, Prewrite 1, TSO 1"),
             cost(635, 82769, 300, 54464, "PessimisticLock 1, Prewrite 1, TSO 1"),
         ],
     },
     Shape {
         steps: &[("delete from t where id = 9", &[]), ("insert into t values (9, 9, 2, 9, 9, 9)", &[])],
         cost: [
-            cost(722, 100280, 441, 57696, "Get 1, Prewrite 2, TSO 2"),
+            cost(718, 97696, 441, 57696, "Get 1, Prewrite 2, TSO 2"),
             cost(997, 130142, 535, 54368, "PessimisticLock 2, Prewrite 2, TSO 2"),
         ],
     },

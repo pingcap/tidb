@@ -679,6 +679,7 @@ fn build_fast_point_physical_plan(
         return Ok(Some(tidb_planner_core_operator_physicalop::PhysicalPlan::BatchPointGet(
             tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::BatchPointGetPlan {
                 masking_exprs: None,
+                exec_memo: Default::default(),
                 base,
                 table_id: table.table_id(),
                 index_id: batch.index.as_ref().map(|(id, _)| *id),

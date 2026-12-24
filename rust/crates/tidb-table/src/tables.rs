@@ -77,8 +77,7 @@ use table_meta::NonPublicIndex;
 use tidb_kv::storage::{StorageError, StorageIterator, TableStorage};
 use tidb_autoid::AutoIdAllocator;
 use row_decoder::fill_handle_columns;
-pub use row_decoder::{PreparedPointGetRowDecoder, fill_row_checksum};
-pub use table_meta::PreparedPointGetDecodeContext;
+pub use row_decoder::{ChunkDecoder, fill_row_checksum};
 use std::{borrow::Cow, collections::HashSet, sync::{Arc, LazyLock, OnceLock}};
 use smallvec::SmallVec;
 pub use table_meta::NOT_NULL_FLAG;
@@ -499,6 +498,8 @@ struct TableDerived {
     /// [`PointRowDecoder`] (Go's `NewRowDecoder` inputs, read from the
     /// columns once per table rather than once per read).
     point_v2: OnceLock<Arc<(Vec<tidb_rowcodec::ColumnInfo>, Vec<i64>)>>,
+    /// Every column as [`ChunkDecoder`] reads it.
+    chunk_decoder_columns: OnceLock<Arc<[row_decoder::ChunkDecoderColumn]>>,
 }
 
 /// A table whose rows live as TiKV-format bytes in a sorted key/value map.
@@ -4302,21 +4303,20 @@ impl TableCommon {
         self.read_row(store, handle, context)
     }
 
-    /// Compiles the projection used to write an ordinary point row directly to a chunk.
-    pub fn point_row_projection(&self, offsets: &[usize]) -> Option<PreparedPointGetRowDecoder> {
+    /// Go `NewRowDecoder`: the decoder that writes a stored row's `outputs`
+    /// (column offsets, or `None` for `_tidb_rowid`) into a chunk; `None`
+    /// when one is a virtual column, whose value needs the row.
+    pub fn chunk_decoder(&self, outputs: Box<[Option<usize>]>) -> Option<ChunkDecoder> {
         #[cfg(any(test, feature = "test-util"))]
-        POINT_ROW_PROJECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if self.has_nonpublic_columns() || self.columns().iter().any(|column| column.generated.is_some()) {
+        CHUNK_DECODERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let virtual_column = |offset: &usize| {
+            self.columns().get(*offset).is_some_and(|column| column.generated.as_ref().is_some_and(|generated| !generated.stored))
+        };
+        if outputs.iter().flatten().any(virtual_column) {
             return None;
         }
-        let projection = PreparedPointGetRowDecoder::new_with_handle_prefixes(
-            self.columns(),
-            self.pk_handle_offset,
-            &self.common_handle_offsets,
-            &self.common_handle_prefix_lengths,
-            offsets,
-        ).ok()?;
-        projection.can_append_projected_row().then_some(projection)
+        let columns = self.derived.chunk_decoder_columns.get_or_init(|| row_decoder::ChunkDecoderColumn::of_table(self));
+        Some(ChunkDecoder::new(Arc::clone(columns), outputs))
     }
 
     /// The row stored under `handle`, decoded, or `None` when absent.
@@ -4484,19 +4484,13 @@ impl TableCommon {
         let new_physical_id = self.record_physical_id(row, ctx)?;
         // The retained input row identifies its physical partition even when
         // another partition contains the same hidden row handle.
-        let old_key = if let Some(old) = old_row {
-            Some(Key::from_bytes(encode_row_key_with_handle(
-                self.record_physical_id(old, ctx)?,
-                &handle.record_handle(),
-            )))
-        } else {
-            self.stored_record_key(store, handle)?
+        let stored_in = match old_row {
+            Some(old) => Some(self.record_physical_id(old, ctx)?),
+            None => self
+                .stored_record_key(store, handle)?
+                .map(|key| tidb_tablecodec::table_key::decode_table_id(key.as_bytes())),
         };
-        if !clustered
-            && old_key
-                .as_ref()
-                .is_some_and(|key| tidb_tablecodec::table_key::decode_table_id(key.as_bytes()) != new_physical_id)
-        {
+        if !clustered && stored_in.is_some_and(|id| id != new_physical_id) {
             // Go partitionedTableUpdateRecord removes then AddRecords a heap
             // row crossing partitions, allocating a fresh hidden row ID.
             new_handle = self.handle_of_row(row, &zone, 0, Some(ctx))?;
@@ -4504,9 +4498,7 @@ impl TableCommon {
         // Go `partitionedTableUpdateRecord`'s reorganization half is decided
         // before the row's own write: a heap row whose reorganized copy
         // diverged moves to a fresh handle in both partitions.
-        let old_physical_for_reorg = old_key.as_ref().map_or(self.table_id, |key| {
-            tidb_tablecodec::table_key::decode_table_id(key.as_bytes())
-        });
+        let old_physical_id = stored_in.unwrap_or(self.table_id);
         let reorg_plan = if self.partition_reorg.is_some() {
             let owned_old;
             let old_for_reorg = match old_row {
@@ -4520,7 +4512,7 @@ impl TableCommon {
                 Some(old) => {
                     let old: Vec<Datum> = old.to_vec();
                     self.plan_reorg_update(store, 
-                        old_physical_for_reorg,
+                        old_physical_id,
                         new_physical_id,
                         handle,
                         &new_handle,
@@ -4540,7 +4532,9 @@ impl TableCommon {
         {
             new_handle = moved.clone();
         }
-        let destination_key = Key::from_bytes(encode_row_key_with_handle(
+        // The row keeps its key: same handle, same partition.
+        let in_place = stored_in == Some(new_physical_id) && new_handle == *handle;
+        let key = Key::from_bytes(encode_row_key_with_handle(
             new_physical_id,
             &new_handle.record_handle(),
         ));
@@ -4549,16 +4543,13 @@ impl TableCommon {
         // Go optimizeDupKeyCheckForUpdate keeps optimistic UPDATE and IGNORE
         // eager; pessimistic writes use the selected lock/prewrite boundary.
         let lazy_dup_check = pessimistic && !ctx.ignore_err();
-        let set_presume = if old_key.as_ref() != Some(&destination_key) {
-            self.check_insert_key_with_hint(store, &destination_key, lazy_dup_check, || {
+        let set_presume = if !in_place {
+            self.check_insert_key_with_hint(store, &key, lazy_dup_check, || {
                 primary_duplicate_hint(self, row, &new_handle)
             })?
         } else {
             false
         };
-        let old_physical_id = old_key.as_ref().map_or(self.table_id, |key| {
-            tidb_tablecodec::table_key::decode_table_id(key.as_bytes())
-        });
         // Go removes the old index entries and writes the new ones. They point
         // AT the handle, so a moved row needs them rewritten even when the
         // indexed values did not change.
@@ -4639,10 +4630,9 @@ impl TableCommon {
         // when the update changes a partitioning column -- into a different
         // partition. Both are the same move, because both change the record
         // KEY, so the old key is removed whenever the new one differs from it
-        // and there is no "did the partition change" branch. It is the
-        // destination key encoded above.
-        let key = destination_key;
-        let record_assertion = if old_key.as_ref().is_some_and(|old_key| *old_key != key)
+        // and there is no "did the partition change" branch.
+        let left = stored_in.filter(|_| !in_place);
+        let record_assertion = if left.is_some()
             // Go `updateRecordForceAssertNotExist`: "Assert the key doesn't
             // exist while it actually exists", on a client connection.
             || (tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/updateRecordForceAssertNotExist").is_some()
@@ -4652,7 +4642,8 @@ impl TableCommon {
         } else {
             tidb_kv::AssertionOp::AssertExist
         };
-        if let Some(old_key) = old_key.filter(|old_key| *old_key != key) {
+        if let Some(left) = left {
+            let old_key = Key::from_bytes(encode_row_key_with_handle(left, &handle.record_handle()));
             store
                 .delete_with_assertion(old_key, tidb_kv::AssertionOp::AssertExist)
                 .map_err(KvTableError::from)?;
@@ -5101,13 +5092,13 @@ fn remove_record_assertion(ctx: &dyn tidb_exprctx::Columns) -> tidb_kv::Assertio
 
 
 #[cfg(any(test, feature = "test-util"))]
-static POINT_ROW_PROJECTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CHUNK_DECODERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// How many point-row projections this process compiled (a cached point-get
-/// plan compiles its projection once per table schema). A test hook:
+/// How many chunk decoders this process built (a cached point plan builds
+/// its decoder once per table schema). A test hook:
 /// production builds keep no count.
 #[cfg(any(test, feature = "test-util"))]
 #[must_use]
-pub fn point_row_projections() -> u64 {
-    POINT_ROW_PROJECTIONS.load(std::sync::atomic::Ordering::Relaxed)
+pub fn chunk_decoders_built() -> u64 {
+    CHUNK_DECODERS.load(std::sync::atomic::Ordering::Relaxed)
 }

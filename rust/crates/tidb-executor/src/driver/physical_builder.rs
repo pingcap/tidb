@@ -4291,7 +4291,7 @@ fn compile_point_get_memo(
     schema: &Schema,
     table: &Arc<crate::TableCommon>,
 ) -> Result<Arc<PointGetMemo>, DriverError> {
-    let output = Arc::new(crate::point_get::PointOutput::compile(table, table_output_columns(schema, table)?));
+    let output = Arc::new(crate::point_get::PointOutput::new(table, table_output_columns(schema, table)?));
     let kept = Arc::new(PointGetMemo {
         table: Arc::clone(table),
         output,
@@ -5148,7 +5148,7 @@ fn build_batch_point_get(
     if table.cache_status() == tidb_model::TableCacheStatusType::ENABLE {
         validate_cached_table_schema(&schema)?;
     }
-    let output_columns = table_output_columns(&schema, &table)?;
+    let output = point_output(&batch.exec_memo, &schema, &table)?;
     // Go buildBatchPointGet sizes both capacities to the retained access keys.
     let capacity = batch.ranges.len();
     let executor_meta =
@@ -5172,7 +5172,7 @@ fn build_batch_point_get(
                 point_store(&table, ctx),
                 index_id,
                 index_values,
-                output_columns,
+                output,
                 RowDecodeContext::for_query(ctx),
             )
             .with_partition_names(allowed)
@@ -5223,7 +5223,7 @@ fn build_batch_point_get(
             std::sync::Arc::clone(&table),
             point_store(&table, ctx),
             handles,
-            output_columns,
+            output,
             RowDecodeContext::for_query(ctx),
         )
         .with_partition_ids(partition_ids)

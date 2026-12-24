@@ -24,8 +24,8 @@ use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_expr::schema::Schema;
 use tidb_table::tables::{TableCommon, TableHandle};
 
-use crate::access_path::{HandleOutputColumn, PointLock};
-use crate::point_get::{append_point_row, is_common_handle_read, match_partition_names};
+use crate::access_path::PointLock;
+use crate::point_get::{is_common_handle_read, match_partition_names, PointOutput};
 
 /// Go `BatchPointGetExec`.
 pub struct BatchPointGetExec {
@@ -47,12 +47,13 @@ pub struct BatchPointGetExec {
     lock: Option<PointLock>,
     /// Go `!StmtCtx.WeakConsistency`: the reporter a missing row answers.
     consistency_report: Option<crate::admin_check::ReportContext>,
-    /// The plan's output columns.
-    output_columns: Vec<HandleOutputColumn>,
+    /// The plan's output columns with Go's `rowDecoder`.
+    output: std::sync::Arc<PointOutput>,
     decode_context: tidb_table::tables::RowDecodeContext,
     /// Go `values`: the rows read by `initialize`, aligned with `handles`.
     values: Option<tidb_table::tables::PointReadValues>,
-    decoder: Option<tidb_table::tables::PointRowDecoder>,
+    /// Decodes the rows `output` cannot write straight into the chunk.
+    datums: Option<tidb_table::tables::PointRowDecoder>,
     /// Go `index`: the next handle `Next` emits.
     index: usize,
     initialized: bool,
@@ -69,10 +70,10 @@ impl BatchPointGetExec {
         table: std::sync::Arc<TableCommon>,
         store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
         handles: Vec<TableHandle>,
-        output_columns: Vec<HandleOutputColumn>,
+        output: std::sync::Arc<PointOutput>,
         decode_context: tidb_table::tables::RowDecodeContext,
     ) -> Self {
-        Self::new(meta, table, store, handles, None, output_columns, decode_context)
+        Self::new(meta, table, store, handles, None, output, decode_context)
     }
 
     /// Go `buildBatchPointGet` over a unique-index plan.
@@ -83,10 +84,10 @@ impl BatchPointGetExec {
         store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
         index_id: i64,
         index_values: Vec<Vec<Datum>>,
-        output_columns: Vec<HandleOutputColumn>,
+        output: std::sync::Arc<PointOutput>,
         decode_context: tidb_table::tables::RowDecodeContext,
     ) -> Self {
-        Self::new(meta, table, store, Vec::new(), Some((index_id, index_values)), output_columns, decode_context)
+        Self::new(meta, table, store, Vec::new(), Some((index_id, index_values)), output, decode_context)
     }
 
     fn new(
@@ -95,7 +96,7 @@ impl BatchPointGetExec {
         store: std::sync::Arc<dyn tidb_kv::storage::TableStorage>,
         handles: Vec<TableHandle>,
         idx: Option<(i64, Vec<Vec<Datum>>)>,
-        output_columns: Vec<HandleOutputColumn>,
+        output: std::sync::Arc<PointOutput>,
         decode_context: tidb_table::tables::RowDecodeContext,
     ) -> Self {
         Self {
@@ -108,10 +109,10 @@ impl BatchPointGetExec {
             partition_names: None,
             lock: None,
             consistency_report: None,
-            output_columns,
+            output,
             decode_context,
             values: None,
-            decoder: None,
+            datums: None,
             index: 0,
             initialized: false,
             produced: tidb_executor_internal_exec::RowCount::default(),
@@ -318,7 +319,6 @@ impl BatchPointGetExec {
             lock.lock(&*self.store, &keys, false)?;
         }
         self.values = Some(rows);
-        self.decoder = Some(tidb_table::tables::PointRowDecoder::new(&self.table));
         Ok(())
     }
 
@@ -362,7 +362,7 @@ impl Executor for BatchPointGetExec {
         self.index = 0;
         self.produced.set(0);
         self.values = None;
-        self.decoder = None;
+        self.datums = None;
         self.initialized = false;
         if self.idx.is_some() {
             self.handles.clear();
@@ -383,14 +383,8 @@ impl Executor for BatchPointGetExec {
             let value = self.values.as_ref().and_then(|values| values.get(index));
             if let Some(value) = value {
                 let handle = &self.handles[index];
-                let row = self
-                    .decoder
-                    .as_mut()
-                    .expect("initialized batch point reader")
-                    .decode(&self.table, handle, value, &self.decode_context)
-                    .map_err(ExecError::from)?;
                 let physical_id = self.partition_ids.as_ref().and_then(|ids| ids.get(index)).copied();
-                append_point_row(&self.table, &self.output_columns, physical_id, &self.decode_context, req, handle, &row, value)?;
+                self.output.append_row(&mut self.datums, &self.table, physical_id, &self.decode_context, req, handle, value)?;
                 self.produced.set(self.produced.get() + 1);
             }
             // Go advances only after successfully decoding the current value.
@@ -406,7 +400,7 @@ impl Executor for BatchPointGetExec {
 
     fn close(&mut self) -> Result<(), ExecError> {
         self.values = None;
-        self.decoder = None;
+        self.datums = None;
         self.initialized = true;
         self.index = self.handles.len();
         Ok(())

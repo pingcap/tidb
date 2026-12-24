@@ -4456,6 +4456,7 @@ fn find_best_task_4_logical_data_source_paths(
                     } else {
                         PhysicalPlan::BatchPointGet(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::BatchPointGetPlan {
                             masking_exprs: None,
+                            exec_memo: Default::default(),
                             base: point_base,
                             table_id: explicit_physical_id.unwrap_or(ds.physical_table_id),
                             index_id: None,
@@ -5349,6 +5350,7 @@ fn find_best_task_4_logical_data_source_paths(
                     } else {
                         PhysicalPlan::BatchPointGet(tidb_planner_core_operator_physicalop::PlanBox::new(tidb_planner_core_operator_physicalop::BatchPointGetPlan {
                             masking_exprs: None,
+                            exec_memo: Default::default(),
                             base: point_base,
                             table_id: ds.physical_table_id,
                             index_id: Some(source_index.read().id),
