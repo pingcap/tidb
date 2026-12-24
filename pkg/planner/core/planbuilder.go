@@ -5484,6 +5484,8 @@ var ruleList = []string{"leader-scatter", "peer-scatter", "learner-scatter"}
 var engineList = []string{"tikv", "tiflash"}
 
 func (b *PlanBuilder) buildDistributeTable(node *ast.DistributeTableStmt) (base.Plan, error) {
+	b.requireAlterPriv(node.Table)
+
 	tnW := b.resolveCtx.GetTableName(node.Table)
 	tblInfo := tnW.TableInfo
 	if !slices.Contains(ruleList, node.Rule) {

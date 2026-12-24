@@ -29,7 +29,9 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/keyspace"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
@@ -85,6 +87,14 @@ func (cli *MockDistributePDCli) CreateSchedulerWithInput(ctx context.Context, na
 func (cli *MockDistributePDCli) GetRegionDistributionByKeyRange(ctx context.Context, keyRange *pdhttp.KeyRange, engine string) (*pdhttp.RegionDistributions, error) {
 	args := cli.Called(ctx, keyRange, engine)
 	return args.Get(0).(*pdhttp.RegionDistributions), args.Error(1)
+}
+
+// newDistributionUser returns a session of the new user dist_user, which has no privileges.
+func newDistributionUser(t *testing.T, store kv.Storage, root *testkit.TestKit) *testkit.TestKit {
+	root.MustExec("create user 'dist_user'@'localhost'")
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "dist_user", Hostname: "localhost"}, nil, nil, nil))
+	return tk
 }
 
 func TestShowDistributionJobs(t *testing.T) {
@@ -201,7 +211,13 @@ func TestDistributeTable(t *testing.T) {
 	   );`)
 	mockGetSchedulerConfig("balance-range-scheduler")
 	mockCreateSchedulerWithInput(table, config, nil)
-	tk.MustQuery(fmt.Sprintf("distribute table %s rule='leader-scatter' engine='tikv'", table)).Check(testkit.Rows("1"))
+	user := newDistributionUser(t, store, tk)
+	tk.MustExec("grant select, insert on test.t1 to 'dist_user'@'localhost'")
+	require.EqualError(t, user.ExecToErr("distribute table test.t1 rule='leader-scatter' engine='tikv'"),
+		"[planner:1142]ALTER command denied to user 'dist_user'@'localhost' for table 't1'")
+	require.Empty(t, cli.jobs)
+	tk.MustExec("grant alter on test.t1 to 'dist_user'@'localhost'")
+	user.MustQuery("distribute table test.t1 rule='leader-scatter' engine='tikv'").Check(testkit.Rows("1"))
 	// test for multi partitions
 	partition = "partition(p1,p2)"
 	config["alias"] = aliasPrefix + strings.Join([]string{database, table, partition}, ".")
