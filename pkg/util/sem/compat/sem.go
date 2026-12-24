@@ -16,12 +16,10 @@
 package compat
 
 import (
-	"net/url"
 	"strings"
 
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/sem"
-	"github.com/pingcap/tidb/pkg/util/sem/endpoint"
 	semv2 "github.com/pingcap/tidb/pkg/util/sem/v2"
 )
 
@@ -30,14 +28,6 @@ func IsEnabled() bool {
 	intest.Assert(!(sem.IsEnabled() && semv2.IsEnabled()), "SEM v1 and v2 cannot be enabled at the same time")
 
 	return sem.IsEnabled() || semv2.IsEnabled()
-}
-
-// IsAllowedCloudStorageEndpoint checks a statement-supplied storage URI under SEM.
-func IsAllowedCloudStorageEndpoint(storage *url.URL) (bool, error) {
-	if sem.IsEnabled() {
-		return endpoint.Allowed(storage, nil)
-	}
-	return semv2.IsAllowedCloudStorageEndpoint(storage)
 }
 
 // IsInvisibleSchema is a compatibility wrapper for SEM v1 and v2.

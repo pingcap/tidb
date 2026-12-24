@@ -4965,7 +4965,31 @@ func (b *PlanBuilder) buildSelectPlanOfInsert(ctx context.Context, insert *ast.I
 	return nil
 }
 
+func (b *PlanBuilder) parseImportSource(path string) (*url.URL, error) {
+	u, err := objstore.ParseRawURL(path)
+	if err != nil {
+		return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(importdef.ImportIntoDataSource, "invalid storage URL")
+	}
+	if !objstore.IsLocal(u) {
+		allowed, err := objstore.IsAllowedEndpoint(u, b.ctx.GetSessionVars().GlobalVarsAccessor)
+		if err != nil {
+			return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(importdef.ImportIntoDataSource, "invalid storage URL query")
+		}
+		if !allowed {
+			return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(importdef.ImportIntoDataSource, "storage endpoint is not allowed by "+vardef.TiDBCloudStorageAllowedEndpoints)
+		}
+	}
+	return u, nil
+}
+
 func (b *PlanBuilder) buildLoadData(ctx context.Context, ld *ast.LoadDataStmt) (base.Plan, error) {
+	// LOCAL paths name client files and must not be interpreted as storage URLs.
+	if ld.FileLocRef == ast.FileLocServerOrRemote {
+		if _, err := b.parseImportSource(ld.Path); err != nil {
+			return nil, err
+		}
+	}
+
 	mockTablePlan := logicalop.LogicalTableDual{}.Init(b.ctx, b.getSelectOffset())
 	var (
 		err     error
@@ -5169,23 +5193,14 @@ func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStm
 	)
 
 	if ld.Select == nil {
-		u, err := objstore.ParseRawURL(ld.Path)
+		u, err := b.parseImportSource(ld.Path)
 		if err != nil {
-			return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(importdef.ImportIntoDataSource, "invalid storage URL")
+			return nil, err
 		}
 		importFromServer = objstore.IsLocal(u)
 		if semv1.IsEnabled() {
 			if importFromServer {
 				return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("IMPORT INTO from server disk")
-			}
-		}
-		if !importFromServer {
-			allowed, err := sem.IsAllowedCloudStorageEndpoint(u)
-			if err != nil {
-				return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(importdef.ImportIntoDataSource, "invalid storage URL query")
-			}
-			if !allowed {
-				return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("IMPORT INTO with a storage endpoint outside the allowed domains")
 			}
 		}
 		// A NextGen cluster might be shared by multiple tenants that use the

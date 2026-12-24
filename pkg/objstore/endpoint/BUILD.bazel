@@ -3,7 +3,6 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library")
 go_library(
     name = "endpoint",
     srcs = ["endpoint.go"],
-    importpath = "github.com/pingcap/tidb/pkg/util/sem/endpoint",
+    importpath = "github.com/pingcap/tidb/pkg/objstore/endpoint",
     visibility = ["//visibility:public"],
-    deps = ["//pkg/objstore"],
 )
