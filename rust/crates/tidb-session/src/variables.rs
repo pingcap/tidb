@@ -301,8 +301,12 @@ impl Session {
         self.rebind_dropped_resource_group();
         self.resolve_statement_resource_group(stmt);
         // The statement published the session's group when it began; with no
-        // hint or rebinding since, that publication stands.
-        let unchanged = *self.statement_handles.published_resource_group.borrow() == self.active_resource_group;
+        // hint or rebinding since, that publication stands (unless something
+        // run on this goroutine meanwhile changed its priority).
+        let unchanged = {
+            let published = self.statement_handles.published_resource_group.borrow();
+            published.0 == self.active_resource_group && published.1 == tidb_goruntime::proc::priority()
+        };
         if !unchanged {
             self.publish_statement_resource_group();
         }
@@ -314,7 +318,52 @@ impl Session {
         if let Some(guard) = &self.process {
             guard.statement_resource_group(&self.active_resource_group);
         }
-        self.statement_handles.published_resource_group.borrow_mut().clone_from(&self.active_resource_group);
+        let priority = self.statement_goroutine_priority();
+        tidb_goruntime::proc::set_priority(priority);
+        let mut published = self.statement_handles.published_resource_group.borrow_mut();
+        published.0.clone_from(&self.active_resource_group);
+        published.1 = priority;
+    }
+
+    /// The scheduling class of the session's goroutine for this statement
+    /// (tidb_goruntime::proc::Priority; Go has no goroutine priorities, and
+    /// TiKV orders a group's requests by the same setting): internal SQL
+    /// yields to user statements, and a user statement runs at its resource
+    /// group's `PRIORITY` (Go `LowPriorityValue` 1, `MediumPriorityValue`
+    /// 8, `HighPriorityValue` 16).
+    pub(crate) fn statement_goroutine_priority(&self) -> tidb_goruntime::proc::Priority {
+        use tidb_goruntime::proc::Priority;
+        if self.vars.restricted_sql {
+            return Priority::Low;
+        }
+        let group = if self.active_resource_group.is_empty() {
+            tidb_model::DEFAULT_RESOURCE_GROUP_NAME
+        } else {
+            self.active_resource_group.as_str()
+        };
+        // The group's `PRIORITY` changes only with the schema: every
+        // statement asks, so the answer is kept per (schema version, group).
+        let Ok(catalog) = self.lock_catalog() else {
+            return Priority::Normal;
+        };
+        let version = catalog.schema_meta_version();
+        let mut memo = self.statement_handles.goroutine_priority.borrow_mut();
+        if let Some((kept_version, kept_group, priority)) = memo.as_ref() {
+            if *kept_version == version && kept_group == group {
+                return *priority;
+            }
+        }
+        let priority = match catalog
+            .resource_group(group)
+            .and_then(|info| info.settings.as_ref())
+            .map(|settings| settings.priority)
+        {
+            Some(1) => Priority::Low,
+            Some(16) => Priority::High,
+            _ => Priority::Normal,
+        };
+        *memo = Some((version, group.to_owned(), priority));
+        priority
     }
 
     fn resolve_statement_resource_group(&mut self, stmt: &Stmt) {

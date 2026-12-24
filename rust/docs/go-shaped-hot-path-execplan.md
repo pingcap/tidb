@@ -667,10 +667,10 @@ scheduling applies to every KV wait.
   Go, write_only QPS at 16 / 64 / 256 threads: 12.2k / 34.3k / 48.0k
   against 12.1k / 35.9k / 47.5k (level on 6% less CPU, -4.5%, +1% at equal
   CPU per statement and equal p95).
-- [x] D16 priority for receive loops: dropped. The receivers' class and its
-  switches went earlier; the run queues' classes went on 2026-12-24 with
-  their one user, a session goroutine at its resource group's `PRIORITY`.
-  Go's scheduler has no classes and no gain was measured.
+- [x] D16 priority for receive loops: dropped, with its switches. The run
+  queues' classes stay for one user, a session goroutine (internal SQL low,
+  a user statement at its resource group's `PRIORITY`): see
+  `differences-from-go.md` for the tail latency without them.
 - [x] E0 measurement base (2026-12-18).
   Allocations per transaction under sysbench at 64 threads (jemalloc
   `nrequests` with the `stats` feature in a measurement-only build, minus
