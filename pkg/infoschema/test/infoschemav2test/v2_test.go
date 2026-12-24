@@ -564,6 +564,11 @@ func TestGetAndResetRecentInfoSchemaTS(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
 
+	// TestKit may disable the schema cache, but only InfoSchema V2 tracks recent access.
+	defer tk.MustExec("set @@global.tidb_schema_cache_size = ?", variable.SchemaCacheSizeOriginText.Load())
+	tk.MustExec("set @@global.tidb_schema_cache_size = default")
+	require.NoError(t, dom.Reload())
+
 	// For mocktikv, safe point is not initialized, we manually insert it for snapshot to use.
 	timeSafe := time.Now().Add(-48 * 60 * 60 * time.Second).Format("20060102-15:04:05 -0700 MST")
 	safePointSQL := `INSERT HIGH_PRIORITY INTO mysql.tidb VALUES ('tikv_gc_safe_point', '%[1]s', '')
