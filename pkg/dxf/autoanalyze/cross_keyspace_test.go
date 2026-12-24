@@ -16,6 +16,7 @@ package autoanalyze_test
 
 import (
 	"context"
+	"net"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -25,10 +26,12 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
+	"github.com/pingcap/tidb/pkg/domain/serverinfo"
 	"github.com/pingcap/tidb/pkg/dxf/autoanalyze"
 	"github.com/pingcap/tidb/pkg/keyspace"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/server"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
@@ -278,13 +281,28 @@ func TestAnalyzeUserTableOnServiceNode(t *testing.T) {
 	}, 10*time.Second, 50*time.Millisecond)
 	userTK.MustExec("create table sn (a int primary key, b int, index ib(b))")
 	userTK.MustExec("insert into sn values (1, 1), (2, 2), (3, 3)")
-	// The dispatcher flushes the stats deltas before it submits a task, and run does not.
+	// The user TiDB still holds the stats delta of these rows. Register its RPC server, so that the
+	// service node can reach it.
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	rpcServer := server.NewRPCServer(config.GetGlobalConfig(), userDom, &testkit.MockSessionManager{})
+	go func() { _ = rpcServer.Serve(lis) }()
+	t.Cleanup(rpcServer.Stop)
+	userInfo := &serverinfo.ServerInfo{StaticInfo: serverinfo.StaticInfo{
+		ID:             "user-tidb",
+		IP:             "127.0.0.1",
+		StatusPort:     uint(lis.Addr().(*net.TCPAddr).Port),
+		ServerIDGetter: func() uint64 { return 1 },
+	}}
+	infoBuf, err := userInfo.Marshal()
+	require.NoError(t, err)
+	_, err = etcdClis[userKS].Put(ctx, serverinfo.ServerInformationPath+"/"+userInfo.ID, string(infoBuf))
+	require.NoError(t, err)
 	snID, snRef := tableRef("sn")
-	require.NoError(t, autoanalyze.FlushStatsDelta(userTK.Session(), &snRef))
 	require.NoError(t, run(snRef, "analyze table %n.%n", "test", "sn"))
-	// A delta that was not flushed before the statement would add its rows again.
+	// The statement does not flush the delta, so TiDB adds its rows again.
 	require.NoError(t, userDom.StatsHandle().Usage().DumpStatsDeltaToKV(true))
-	userTK.MustQuery("select count, modify_count from mysql.stats_meta where table_id = ?", snID).Check(testkit.Rows("3 0"))
+	userTK.MustQuery("select count, modify_count from mysql.stats_meta where table_id = ?", snID).Check(testkit.Rows("6 3"))
 	var written atomic.Bool
 	writeErr := make(chan error, 1)
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/analyzeBeforeSendToSaveResults", func() {
