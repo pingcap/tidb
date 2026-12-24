@@ -15,6 +15,7 @@
 package sem
 
 import (
+	"net/url"
 	"strings"
 	"sync/atomic"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/sem/endpoint"
 	"go.uber.org/zap"
 )
 
@@ -88,6 +90,15 @@ func IsInvisibleStatusVar(varName string) bool {
 	return sem.isInvisibleStatusVar(varName)
 }
 
+// IsAllowedCloudStorageEndpoint applies the cloud defaults plus configured domains.
+func IsAllowedCloudStorageEndpoint(storage *url.URL) (bool, error) {
+	sem := globalSem.Load()
+	if sem == nil {
+		return true, nil
+	}
+	return endpoint.Allowed(storage, sem.cloudStorageDomains)
+}
+
 // IsRestrictedSQL checks if a SQL statement is restricted under SEM rules.
 func IsRestrictedSQL(stmt ast.StmtNode) bool {
 	sem := globalSem.Load()
@@ -151,7 +162,8 @@ type semImpl struct {
 	restrictedStatusVariables map[string]struct{}
 	restrictedSQL             func(ast.StmtNode) bool
 	// restrictedHints is the set of lower-case hint names to strip.
-	restrictedHints map[string]struct{}
+	restrictedHints     map[string]struct{}
+	cloudStorageDomains []string
 }
 
 type restrictedVariableAttr struct {
@@ -313,6 +325,10 @@ func buildSEMFromConfig(cfg *Config) *semImpl {
 	for _, priv := range cfg.RestrictedPrivileges {
 		priv = strings.ToUpper(priv)
 		sem.restrictedPrivileges[priv] = struct{}{}
+	}
+
+	for _, pattern := range cfg.CloudStorageDomains {
+		sem.cloudStorageDomains = append(sem.cloudStorageDomains, strings.ToLower(pattern))
 	}
 
 	for _, h := range cfg.RestrictedHints {

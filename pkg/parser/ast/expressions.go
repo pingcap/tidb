@@ -1026,7 +1026,8 @@ func (n *PatternLikeOrIlikeExpr) Restore(ctx *format.RestoreCtx) error {
 		return errors.Annotate(err, "An error occurred while restore PatternLikeOrIlikeExpr.Pattern")
 	}
 
-	if n.EscapeExplicit && n.Escape != '\\' {
+	// Under NO_BACKSLASH_ESCAPES an implicit escape can differ from an explicit backslash.
+	if n.EscapeExplicit && (n.Escape != '\\' || ctx.Flags.HasRestoreForExpressionKey()) {
 		ctx.WriteKeyWord(" ESCAPE ")
 		if n.Escape == 0 {
 			// ESCAPE '' means no escape character
