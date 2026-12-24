@@ -1037,7 +1037,8 @@ func checkNewAutoRandomBits(ids meta.AutoIDAccessors, tblInfo *model.TableInfo, 
 	if err != nil {
 		return errors.Trace(err)
 	}
-	if err := checkAutoRandomOverflow(tblInfo, oldCol, args, uint64(current)+1); err != nil {
+	next := uint64(current) + 1
+	if err := checkAutoRandomOverflow(tblInfo, oldCol, args, next); err != nil {
 		return err
 	}
 	if mysql.HasAutoIncrementFlag(oldCol.GetFlag()) {
@@ -1045,11 +1046,19 @@ func checkNewAutoRandomBits(ids meta.AutoIDAccessors, tblInfo *model.TableInfo, 
 		if err != nil {
 			return errors.Trace(err)
 		}
-		if currentRand != 0 {
+		if !shouldRebaseAutoRandom(currentRand, int64(next), args.Column) {
 			return checkAutoRandomOverflow(tblInfo, oldCol, args, uint64(currentRand)+1)
 		}
 	}
 	return nil
+}
+
+func shouldRebaseAutoRandom(current, next int64, target *model.ColumnInfo) bool {
+	// During validation the table still has the old column and may have no AUTO_RANDOM bits.
+	if mysql.HasUnsignedFlag(target.GetFlag()) {
+		return uint64(current) < uint64(next)
+	}
+	return current < next
 }
 
 func checkAutoRandomOverflow(tblInfo *model.TableInfo, oldCol *model.ColumnInfo, args *model.ModifyColumnArgs, next uint64) error {
@@ -1115,8 +1124,7 @@ func applyNewAutoRandomBits(ids meta.AutoIDAccessors, tblInfo *model.TableInfo, 
 	if err != nil {
 		return errors.Trace(err)
 	}
-	unsigned := tblInfo.IsAutoRandomBitColUnsigned()
-	if (unsigned && uint64(current) < uint64(next)) || (!unsigned && current < next) {
+	if shouldRebaseAutoRandom(current, next, args.Column) {
 		return errors.Trace(dst.Put(next))
 	}
 	// The first allocation will advance the retained RandomID.

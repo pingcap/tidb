@@ -3119,13 +3119,18 @@ func TestAutoRandomAllocatorMigration(t *testing.T) {
 			tk.MustExec("create table t (id bigint primary key clustered auto_increment, v int) auto_id_cache=2")
 			t.Cleanup(func() { tk.MustExec("drop table t") })
 			tk.MustExec("insert into t(v) values (1),(1)")
-			if scenario == "stale-random-id" {
+			if scenario == "stale-random-id" || scenario == "publish" {
+				randomID := int64(1 << 60)
+				if scenario == "publish" {
+					// A negative signed RandomID is replaced before the first allocation.
+					randomID = -2
+				}
 				tbl := external.GetTableByName(t, tk, "test", "t")
 				db, ok := domain.GetDomain(tk.Session()).InfoSchema().SchemaByName(ast.NewCIStr("test"))
 				require.True(t, ok)
 				require.NoError(t, kv.RunInNewTxn(context.Background(), store, false, func(_ context.Context, txn kv.Transaction) error {
 					ids := meta.NewMutator(txn).GetAutoIDAccessors(db.ID, tbl.Meta().ID)
-					return ids.RandomID().Put(1 << 60)
+					return ids.RandomID().Put(randomID)
 				}))
 			}
 			before := readIDs(t, tk)
