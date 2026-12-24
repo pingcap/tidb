@@ -98,7 +98,7 @@ impl Session {
                 Expr::UserVar(name) => self.using_param_value(name),
                 _ => unreachable!("the parser admits only @variables in USING"),
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
         // Go checks a `LIMIT` parameter's KIND, not just its value, so a
         // string that happens to read as a number is refused as firmly as a
         // negative integer is.

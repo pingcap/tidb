@@ -344,11 +344,33 @@ fn decompress(
 ) -> Result<Vec<u8>, PacketError> {
     match algorithm {
         CompressionAlgorithm::Zlib => read_zlib_payload(payload, uncompressed_len),
-        CompressionAlgorithm::Zstd => {
-            zstd::stream::decode_all(Cursor::new(payload)).map_err(PacketError::from)
-        }
+        CompressionAlgorithm::Zstd => read_zstd_payload(payload, uncompressed_len),
         CompressionAlgorithm::None => Err(PacketError::CompressionAlgorithmRequired),
     }
+}
+
+/// Go `readZstdPayload`: decodes no more than the header's length and checks
+/// that the payload is that long. The window is bounded by the largest
+/// payload (16 MiB), as `sharedZstdDecoder`'s memory is.
+fn read_zstd_payload(payload: &[u8], uncompressed_len: usize) -> Result<Vec<u8>, PacketError> {
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(payload)?;
+    decoder.window_log_max(24)?;
+    let mut decoded = Vec::with_capacity(uncompressed_len);
+    decoder.take(uncompressed_len as u64 + 1).read_to_end(&mut decoded)?;
+    if decoded.len() > uncompressed_len {
+        return Err(std::io::Error::other(format!(
+            "zstd payload is larger than the header says {uncompressed_len}"
+        ))
+        .into());
+    }
+    if decoded.len() != uncompressed_len {
+        return Err(std::io::Error::other(format!(
+            "zstd payload is {} bytes, the header says {uncompressed_len}",
+            decoded.len()
+        ))
+        .into());
+    }
+    Ok(decoded)
 }
 
 /// Go `readZlibPayload`: reads the header's length and checks that the

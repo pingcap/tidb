@@ -2292,7 +2292,9 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
             let class = tidb_expr::builtin::funcs("convert").expect("convert is registered");
             // Go `funcCallToExpression`: every argument is one column.
             ensure_single_column(&args.iter().collect::<Vec<_>>())?;
-            class_function(class, "convert_using", args, resolver)
+            // Go names the function `convert`, which a masking projection
+            // needs to build it again.
+            class_function(class, "convert", args, resolver)
         }
         // Go `weightStringFunctionClass`: the `AS CHAR(n)`/`AS BINARY(n)`
         // clause is not syntax sugar over a cast -- it becomes the second and

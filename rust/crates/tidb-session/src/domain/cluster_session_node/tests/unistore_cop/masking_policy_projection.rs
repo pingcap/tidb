@@ -2675,3 +2675,38 @@ fn masking_policy_mdl_table_id_replacement() {
     check_show_policies(&mut root, &mut reader, "mdl_kept");
     run(&mut reader, "rollback");
 }
+
+/// Go `SessionExtendedInfoSchema.HasMaskingPolicies` counts the policies of
+/// the schemas that replaced tables came from: a transaction that began when
+/// the server had no policy masks a table another session truncated and gave
+/// the first one.
+#[test]
+fn masking_policy_first_policy_after_begin() {
+    let (stack, users) = cop_backed_stack();
+    let mut root = stack.factory.open_session(session_context(2131)).unwrap();
+    rows(&mut root, "CREATE DATABASE IF NOT EXISTS test");
+    rows(&mut root, "USE test");
+    run(&mut root, "create user first_reader identified by 'pw'");
+    run(&mut root, "grant select, insert, update, delete, create, drop on test.* to first_reader");
+    let mut next_id = 2160;
+    for read in [
+        "select c from first_t where id+0=1",
+        "select c from first_t where id=1",
+        "select c from first_t where id in (1,2)",
+        "select c from first_t where id=1 for update",
+    ] {
+        run(&mut root, "drop table if exists first_t");
+        run(&mut root, "create table first_t(id int primary key, c varchar(20))");
+        run(&mut root, "insert into first_t values (1,'public')");
+        next_id += 1;
+        let mut reader = login(&stack, &users, "first_reader", next_id);
+        run(&mut reader, "set @@session.transaction_isolation = 'READ-COMMITTED'");
+        assert_eq!(text(&mut reader, read), ["public"]);
+        run(&mut reader, "begin pessimistic");
+        run(&mut root, "truncate table first_t");
+        run(&mut root, "create masking policy p on first_t(c) as mask_full(c)");
+        run(&mut root, "insert into first_t values (1,'secret')");
+        assert_eq!(text(&mut reader, read), ["XXXXXX"], "{read}");
+        run(&mut reader, "rollback");
+    }
+}

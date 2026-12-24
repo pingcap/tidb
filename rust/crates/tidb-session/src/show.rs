@@ -355,8 +355,22 @@ impl tidb_executor::index_advisor::RecommendIndexExec for Session {
         self.warnings = warnings;
     }
 
-    fn run_internal_write(&mut self, sql: &str) -> Result<Option<u64>, DriverError> {
-        Session::run_internal_write(self, sql)
+    fn execute_internal(&mut self, sql: &str) -> Result<Vec<Vec<tidb_datatype::Datum>>, DriverError> {
+        let context = tikv_client::util::with_internal_source_type(
+            &tikv_client::trace::TraceContext::new(),
+            tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
+        );
+        self.execute_internal_sql(&context, sql)
+            .map(|(rows, _)| rows)
+            .map_err(tidb_driver_error::sql_exec_driver_error)
+    }
+
+    fn costed_plan_context(
+        &self,
+        ctx: tidb_sessionctx::StmtContext,
+        stmt: &tidb_ast::Stmt,
+    ) -> Result<tidb_sessionctx::StmtContext, DriverError> {
+        Session::with_plan_privilege_check(self, ctx, stmt)
     }
 }
 

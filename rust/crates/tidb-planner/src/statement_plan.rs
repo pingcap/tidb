@@ -576,6 +576,8 @@ pub fn build_create_view(
         registry: &registry,
         session_ctx: None,
     };
+    // Go reports no warning the build of the body raises.
+    let _own_fold_warnings = tidb_context::fold_warnings::OwnFoldWarnings::new();
     let body = (*create.query).clone();
     parts.build(Some(&body), None, |builder| {
         let plan = builder.build_create_view(view_schema, create)?;
@@ -612,6 +614,8 @@ pub fn try_fill_view_column_type(
         registry: &registry,
         session_ctx: None,
     };
+    // Go builds the view on a system session, whose warnings stay there.
+    let _own_fold_warnings = tidb_context::fold_warnings::OwnFoldWarnings::new();
     parts.build(None, None, |builder| {
         // Go `PlanBuilderOptNoExecution`: building the view's body never runs
         // an executor, so an uncorrelated scalar subquery becomes an Apply

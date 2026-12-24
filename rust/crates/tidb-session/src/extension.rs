@@ -239,7 +239,9 @@ impl Session {
             (normalized, Some(digest))
         };
         let params = if let Some((_, values)) = binary {
-            crate::domain::pipeline_session::prepared_parameters(values)
+            // Go parses them again with `IgnoreWarn` and drops the error.
+            let ctx = tidb_executor::stmt_ctx_build::ResetContextOfStmt::statement_context(self, false);
+            crate::domain::pipeline_session::exec_binary_param(values, &ctx).unwrap_or_default()
         } else {
             facts
                 .as_ref()

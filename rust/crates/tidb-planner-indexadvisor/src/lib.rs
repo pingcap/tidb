@@ -72,15 +72,12 @@ pub trait Optimizer {
     fn query_plan_cost(&mut self, sql: &str, hypo_indexes: &[Index]) -> Result<f64>;
 }
 
-/// Go `sessionctx.Context` as the advisor uses it: its internal SQL (`exec`)
-/// and the statement's warnings.
+/// Go `sessionctx.Context` as the advisor uses it: its internal SQL and the
+/// statement's warnings.
 pub trait AdvisorSession {
-    /// Go `exec` of the `mysql.tidb_kernel_options` read.
-    fn option_rows(&mut self, sql: &str) -> Result<Vec<Vec<Datum>>>;
-    /// Go `exec` of the `statements_summary_history` read.
-    fn stmt_summary_rows(&mut self, sql: &str) -> Result<Vec<Vec<Datum>>>;
-    /// Go `exec` of a write.
-    fn exec_write(&mut self, sql: &str) -> Result<()>;
+    /// Go `SQLExecutor.ExecuteInternal`, drained: the statement runs with the
+    /// privileges of the session's user.
+    fn execute_internal(&mut self, sql: &str) -> Result<Vec<Vec<Datum>>>;
     /// `SessionVars.CurrentDB`.
     fn current_db(&self) -> String;
     /// `StmtCtx.AppendWarning`.
@@ -88,6 +85,14 @@ pub trait AdvisorSession {
 }
 
 type QuerySet = KeySet<Query>;
+
+/// Go `exec`: `template` with `args` in its place holders, whose failure names
+/// the template.
+fn exec(sctx: &mut impl AdvisorSession, template: &str, args: &[&str]) -> Result<Vec<Vec<Datum>>> {
+    let sql = escape(template, args)?;
+    sctx.execute_internal(&sql)
+        .map_err(|error| advisor_error(format!("execute {template} failed: {}", error.error_string())))
+}
 
 /// Go `ExecuteInternal`'s argument binding (`sqlescape.EscapeSQL`).
 fn escape(sql: &str, args: &[&str]) -> Result<String> {
@@ -107,7 +112,7 @@ pub fn get_options(sctx: &mut impl AdvisorSession) -> Result<BTreeMap<String, St
         "SELECT name, value FROM mysql.tidb_kernel_options WHERE module = '{OPT_MODULE}' AND name in ({})",
         names.join(",")
     );
-    let rows = sctx.option_rows(&sql)?;
+    let rows = exec(sctx, &sql, &[])?;
     let mut values = BTreeMap::new();
     for row in rows {
         let name = row.first().and_then(tidb_datatype::datum_text::sysvar_datum_text).unwrap_or_default();
@@ -126,12 +131,13 @@ pub fn get_options(sctx: &mut impl AdvisorSession) -> Result<BTreeMap<String, St
 pub fn set_option(sctx: &mut impl AdvisorSession, name: &str, value: &tidb_ast::Expr) -> Result<()> {
     let value = options::option_val(name, value)?;
     let description = options::description(name);
-    let sql = escape(
+    exec(
+        sctx,
         "INSERT INTO mysql.tidb_kernel_options VALUES (%?, %?, %?, now(), 'valid', %?) \
          ON DUPLICATE KEY UPDATE value = %?, updated_at=now(), description = %?",
         &[OPT_MODULE, name, &value, description, &value, description],
-    )?;
-    sctx.exec_write(&sql)
+    )
+    .map(|_| ())
 }
 
 /// Go `AdviseIndexes`: the entry point for the index advisor.
@@ -218,7 +224,8 @@ fn save_recommendations(sctx: &mut impl AdvisorSession, results: &[Recommendatio
             go_json_string(&result.reason),
             result.index_size
         );
-        let Ok(sql) = escape(
+        let _ = exec(
+            sctx,
             "insert into mysql.index_advisor_results (\
              created_at, updated_at, schema_name, table_name, index_name, \
              index_columns, index_details, top_impacted_queries, workload_impact, extra) values \
@@ -237,10 +244,7 @@ fn save_recommendations(sctx: &mut impl AdvisorSession, results: &[Recommendatio
                 &queries,
                 &workload,
             ],
-        ) else {
-            continue;
-        };
-        let _ = sctx.exec_write(&sql);
+        );
     }
 }
 
@@ -263,7 +267,7 @@ fn load_query_set_from_stmt_summary(
          LIMIT {}",
         option.max_num_query
     );
-    let rows = sctx.stmt_summary_rows(&sql)?;
+    let rows = exec(sctx, &sql, &[])?;
     let mut query_set = QuerySet::new();
     for row in rows {
         let schema_name = row.first().and_then(tidb_datatype::datum_text::sysvar_datum_text).unwrap_or_default();

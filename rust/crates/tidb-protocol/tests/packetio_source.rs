@@ -502,6 +502,43 @@ fn compressed_reader_rejects_a_broken_zlib_payload() {
     assert_eq!(read_all_compressed(packet(payload.len(), &compressed), CompressionAlgorithm::Zlib, payload.len()), payload);
 }
 
+/// Go `TestCompressedReaderRejectsABrokenPacket`'s zstd cases:
+/// `readZstdPayload` decodes no more than the header's length and refuses a
+/// payload of another length.
+#[test]
+fn compressed_reader_rejects_a_broken_zstd_payload() {
+    let payload = b"abc".repeat(1000);
+    let compressed = zstd::stream::encode_all(&payload[..], 3).unwrap();
+    let packet = |uncompressed_len: usize, body: &[u8]| {
+        let mut bytes = CompressedHeader { compressed_len: body.len(), sequence: 0, uncompressed_len }
+            .encode()
+            .unwrap()
+            .to_vec();
+        bytes.extend_from_slice(body);
+        bytes
+    };
+    let read = |bytes: Vec<u8>| {
+        let mut reader = CompressedReader::new(Cursor::new(bytes), CompressionAlgorithm::Zstd).unwrap();
+        reader.read_bytes(&mut [0; 4]).unwrap_err().to_string()
+    };
+    assert_eq!(read(packet(16, &compressed)), "packet I/O failed: zstd payload is larger than the header says 16");
+    assert_eq!(read(packet(4000, &compressed)), "packet I/O failed: zstd payload is 3000 bytes, the header says 4000");
+    // A few kilobytes that decode to 256 MiB stop at the header's length.
+    let bomb = {
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+        let zeros = vec![0; 1 << 20];
+        for _ in 0..256 {
+            encoder.write_all(&zeros).unwrap();
+        }
+        encoder.finish().unwrap()
+    };
+    assert!(bomb.len() < 64 << 10, "{}", bomb.len());
+    let start = std::time::Instant::now();
+    assert_eq!(read(packet(1 << 20, &bomb)), "packet I/O failed: zstd payload is larger than the header says 1048576");
+    eprintln!("the bomb was refused in {:?}", start.elapsed());
+    assert_eq!(read_all_compressed(packet(payload.len(), &compressed), CompressionAlgorithm::Zstd, payload.len()), payload);
+}
+
 #[test]
 fn test_compressed_writer_long_zlib_and_zstd() {
     for (algorithm, payload, expected_len) in [

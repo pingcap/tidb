@@ -67,9 +67,16 @@ pub fn bind_parameters(
 /// parameter-marker nodes for each execute.  Keeping this seam separate from
 /// [`bind_parameters`] lets the wire front end reuse that parse without
 /// changing the ordinary text-query path.
+///
+/// SQL text has no literal for some values (a DATETIME, a TIME, a JSON): a
+/// statement given one keeps its markers and carries every value on them.
 pub fn bind_statement(mut stmt: Stmt, values: &[Datum]) -> Result<Stmt, DriverError> {
     let mut bound = 0usize;
-    bind_statement_markers(&mut stmt, values, &mut bound)?;
+    if values.iter().all(has_literal) {
+        bind_statement_markers(&mut stmt, values, &mut bound)?;
+    } else {
+        install_statement_marker_values(&mut stmt, values, &mut bound)?;
+    }
     if bound != values.len() {
         return Err(DriverError::from(
             tidb_plannererrors::ERR_WRONG_PARAM_COUNT.gen_with_stack_by_args(&[]),
@@ -104,11 +111,7 @@ pub fn check_bind(orders: &[usize], values: &[Datum]) -> Result<(), DriverError>
     let mut bound = 0usize;
     for &order in orders {
         match values.get(order) {
-            // The literal itself is not needed: only whether one exists.
-            Some(value) => match datum_literal_check(value) {
-                Ok(()) => bound += 1,
-                Err(error) => failure = Some(error),
-            },
+            Some(_) => bound += 1,
             None => {
                 failure = Some(DriverError::from(
                     tidb_plannererrors::ERR_WRONG_PARAM_COUNT.gen_with_stack_by_args(&[]),
@@ -439,7 +442,7 @@ mod literal_check_tests {
             Datum::Duration(Default::default()),
         ];
         for value in &values {
-            assert_eq!(datum_literal_check(value).is_ok(), datum_to_literal(value).is_ok(), "{value:?}");
+            assert_eq!(has_literal(value), datum_to_literal(value).is_ok(), "{value:?}");
         }
     }
 }
@@ -749,7 +752,8 @@ impl CachedPlan {
         };
         let rebuilt = PhysicalPlan::make_unique(&mut self.physical).rebuild_plan_for_cache_in_place(
             &crate::plan_cache_rebuild::CachedPlanRebuildContext::new(values)
-                .with_deferred_evaluator(&evaluator),
+                .with_deferred_evaluator(&evaluator)
+                .with_statement(statement.as_ref().ok_or(&needs_statement)),
         );
         if needs_statement.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(crate::plan_cache_rebuild::CachedPlanBindFailure::NeedsStatement);
@@ -883,9 +887,10 @@ fn hex_digits(bytes: &[u8]) -> tidb_ast::Name {
     digits.finish()
 }
 
-/// [`datum_to_literal`]'s outcome without building the literal.
-fn datum_literal_check(value: &Datum) -> Result<(), DriverError> {
-    match value {
+/// Whether [`datum_to_literal`] can write `value`.
+fn has_literal(value: &Datum) -> bool {
+    matches!(
+        value,
         Datum::Null
         | Datum::Int(_)
         | Datum::UInt(_)
@@ -894,11 +899,8 @@ fn datum_literal_check(value: &Datum) -> Result<(), DriverError> {
         | Datum::String(_)
         | Datum::Bytes(_)
         | Datum::BinaryLiteral(_)
-        | Datum::Bit(_) => Ok(()),
-        _ => Err(DriverError::unsupported(
-            "this subquery result kind is not supported yet",
-        )),
-    }
+        | Datum::Bit(_)
+    )
 }
 
 fn datum_to_literal(value: &Datum) -> Result<tidb_ast::Expr, DriverError> {

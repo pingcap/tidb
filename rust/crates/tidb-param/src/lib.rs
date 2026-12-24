@@ -71,8 +71,17 @@ pub enum PreparedValue {
     Decimal(Vec<u8>),
     /// A parameter the execute packet marked NULL in its bitmap.
     Null,
-    /// A temporal parameter, rendered the way Go renders it before parsing:
-    /// `binaryDate`/`binaryDateTime`/`binaryTimestamp` produce the date-time
-    /// text and `binaryDuration` the day/time span text.
-    Temporal(String),
+    /// A `DATE` parameter, rendered as Go's `binaryDate` and its longer
+    /// forms render it before `ExecBinaryParam` parses the text.
+    Date(String),
+    /// A `DATETIME` or `TIMESTAMP` parameter, rendered likewise.
+    Datetime(String),
+    /// A `TIME` parameter, rendered by Go's `binaryDuration`.
+    Duration {
+        /// The day/time span text.
+        text: String,
+        /// The precision it is parsed with: `MaxFsp` for the form that
+        /// carries microseconds, else 0.
+        fsp: u8,
+    },
 }

@@ -1086,8 +1086,10 @@ where
         for _ in 0..batch {
             // Go polls the shared spill flag every ten output rows. If the
             // flag came from another executor, preserve already-emitted rows
-            // and switch the rest of this request to the on-disk run.
-            if self.heap.idx() % 10 == 0 && self.need_spill.load(SeqCst) {
+            // and switch the rest of this request to the on-disk run. Its
+            // `executeRankTopN` does not poll: the heap may hold ties past
+            // the limit, which a run would return.
+            if self.rank_prefix.is_none() && self.heap.idx() % 10 == 0 && self.need_spill.load(SeqCst) {
                 self.spill_remaining_heap()?;
                 self.merged = self.offset;
                 return self.next_merged(req);
@@ -2602,6 +2604,36 @@ mod spill_tests {
         assert_eq!(output, (8..64).collect::<Vec<_>>());
         exec.close().unwrap();
         assert!(spill_files_in(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Go's `executeRankTopN` emits from memory and never looks at the spill
+    /// flag: the heap also holds the rows past the limit that tie with it, so
+    /// writing it out would return them.
+    #[test]
+    fn rank_topn_emits_only_its_limit_when_a_spill_is_requested() {
+        let dir = scratch_temp_dir("topn-rank-output-trigger");
+        // Rows 24..64 share the prefix of the limit's last row.
+        let rows = (0..64).map(|i| vec![Some(i.min(24)), Some(i)]).collect::<Vec<_>>();
+        let memory = StatementMemory::new(1 << 30, OomAction::Cancel, 42)
+            .with_spill_storage(test_storage(&dir));
+        let mut exec = topn(&rows, &[(0, false)], 0, 30, memory).with_rank_prefix(0, -1, FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
+        exec.set_spill_chunk_size_for_test(8);
+        exec.open().unwrap();
+        let mut output = Vec::new();
+        let mut req = exec.new_chunk();
+        loop {
+            req.set_required_rows(5, exec.max_chunk_size());
+            exec.next(&mut req).unwrap();
+            if req.num_rows() == 0 {
+                break;
+            }
+            output.extend((0..req.num_rows()).map(|row| req.get_row(row).get_int64(0)));
+            exec.need_spill.store(true, SeqCst);
+        }
+        assert_eq!(output, (0..30).map(|i: i64| i.min(24)).collect::<Vec<_>>());
+        assert_eq!(exec.num_spilled_runs(), 0);
+        exec.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

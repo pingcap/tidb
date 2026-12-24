@@ -2146,6 +2146,8 @@ impl<'s> ClusterServerSession<'s> {
 
     /// Go `QueryCtx.Prepare` for any statement the binary protocol prepares.
     pub fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, SqlQueryError> {
+        // Go's PREPARE reports no warning its plan raises; EXECUTE does.
+        let _own_fold_warnings = tidb_context::fold_warnings::OwnFoldWarnings::new();
         // Transaction control carries no markers and answers with no columns,
         // so there is nothing to probe -- and probing it would RUN it, which
         // for `ROLLBACK` means publishing the buffer this connection is about
@@ -2312,7 +2314,6 @@ impl<'s> ClusterServerSession<'s> {
         }
         // Bind and classify against the catalog and transaction that this
         // execution will use, not the state preceding the statement refresh.
-        let params = crate::domain::pipeline_session::prepared_parameters(values);
         let sql = statement.sql();
         let prepared_ast = statement.prepared_ast();
         let snapshot_ts_evaluator = prepared_ast.and_then(crate::PreparedAst::snapshot_ts_evaluator);
@@ -2402,6 +2403,16 @@ impl<'s> ClusterServerSession<'s> {
                 .update_prepared_tables_for_plan_cache(template, kept)
                 .map_err(map_error)?;
         }
+        // Go `ExecuteStmt`'s `ExecBinaryParam`, under the statement context
+        // reset above. Its error is the statement's, reported inside the
+        // statement lifecycle that opens below.
+        let (params, mut generate_new_plan_error) = match self.session.exec_binary_param(effective, values) {
+            Ok(params) => (params, None),
+            Err(error) => (
+                Vec::new(),
+                Some(tidb_executor::compiler::GenerateNewPlanError { error, warnings: Vec::new() }),
+            ),
+        };
         // A stale read plans afresh, as every other stale read here does
         // (`prepared_plan_cache_environment`).
         let cache_allowed = snapshot_ts_evaluator.is_none()
@@ -2413,9 +2424,8 @@ impl<'s> ClusterServerSession<'s> {
         // TryFastPlan this shape; the point plan it returns is what later
         // cache hits rebuild. Do not substitute the generic SELECT tree for
         // that point plan merely because both descriptors were retained.
-        // Go `generateNewPlan`'s error is the statement's; it is reported
-        // inside the statement lifecycle that opens below.
-        let mut generate_new_plan_error = None;
+        // Go `generateNewPlan`'s error is the statement's; it too is
+        // reported inside that lifecycle.
         // Go `ExecuteStmt` binds the transaction context (`PrepareTxnCtx`)
         // before `Compile` consults the plan cache, so a miss planned there
         // -- an uncorrelated subquery evaluated during optimization included
@@ -2441,7 +2451,7 @@ impl<'s> ClusterServerSession<'s> {
         let checked_unbound = fast_select
             && matches!(effective_template, Some(std::borrow::Cow::Borrowed(_)))
             && prepared_ast.is_some();
-        if checked_unbound {
+        if checked_unbound && generate_new_plan_error.is_none() {
             if let Some(prepared) = prepared_ast {
                 if let Err(error) = tidb_executor::check_bind(prepared.marker_orders(), &params) {
                     generate_new_plan_error = Some(tidb_executor::compiler::GenerateNewPlanError {
@@ -2451,7 +2461,7 @@ impl<'s> ClusterServerSession<'s> {
                 }
             }
         }
-        let bound_template = if (direct && !fast_select) || checked_unbound {
+        let bound_template = if (direct && !fast_select) || checked_unbound || generate_new_plan_error.is_some() {
             None
         } else {
             // A statement whose values do not bind fails inside the
@@ -3529,7 +3539,7 @@ fn with_exec_option_of<H, T>(
     let original_observation = if option.use_cur_session { session.statement_observation.take() } else { None };
     // The enclosing statement's pending fold warnings stay its own: Go runs
     // the restricted statement under a statement context of its own.
-    let outer_fold_warnings = tidb_context::fold_warnings::take_fold_warnings();
+    let _own_fold_warnings = tidb_context::fold_warnings::OwnFoldWarnings::new();
     let prev_stats_ver = previous(session, TIDB_ANALYZE_VERSION);
     let prev_analyze_snapshot = previous(session, TIDB_ENABLE_ANALYZE_SNAPSHOT);
     let prev_prune_mode = previous(session, TIDB_PARTITION_PRUNE_MODE);
@@ -3591,7 +3601,6 @@ fn with_exec_option_of<H, T>(
         session.last_ruv2_metrics = original_ruv2;
         session.statement_observation = original_observation;
     }
-    tidb_context::fold_warnings::restore_fold_warnings(outer_fold_warnings);
     result
 }
 

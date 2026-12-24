@@ -5942,11 +5942,13 @@ impl PhysicalPlan {
             Self::IndexJoin(op) => {
                 expressions(&mut result, &op.left_conditions);
                 expressions(&mut result, &op.right_conditions);
+                expressions(&mut result, &op.other_conditions);
             }
             Self::IndexHashJoin(hash) => {
                 let op = &hash.physical_index_join;
                 expressions(&mut result, &op.left_conditions);
                 expressions(&mut result, &op.right_conditions);
+                expressions(&mut result, &op.other_conditions);
             }
             Self::Sort(op) => expressions(&mut result, op.by_items.iter().map(|item| &item.expr)),
             Self::Apply(op) => {
@@ -5955,7 +5957,10 @@ impl PhysicalPlan {
                     result.retain(|column| !outer_schema.contains(&column.column));
                 }
             }
-            Self::TableScan(op) => expressions(&mut result, &op.access_condition),
+            Self::TableScan(op) => {
+                expressions(&mut result, &op.access_condition);
+                expressions(&mut result, &op.late_materialization_filter_condition);
+            }
             Self::IndexScan(op) => expressions(&mut result, &op.access_condition),
             Self::TableReader(op) => {
                 if let Some(plan) = op.table_plan.as_deref() {
@@ -6684,6 +6689,17 @@ impl PhysicalPlan {
     }
 }
 
+/// The plans below `plan`. A shuffle's source counts as one: Go
+/// `buildShuffle` puts the receiver in its place only while it builds the
+/// executors, where [`shuffle::install_receivers`] has already done so.
+fn children_and_shuffle_source(plan: &PhysicalPlan) -> impl Iterator<Item = &PhysicalPlan> {
+    let source = match plan {
+        PhysicalPlan::ShuffleReceiver(receiver) => Some(receiver.data_source.as_ref()),
+        _ => None,
+    };
+    plan.children().iter().chain(source)
+}
+
 /// Go `coreusage.ExtractCorrelatedCols4PhysicalPlan`: collect the current
 /// operator's correlated expressions and then every ordinary child. Reader
 /// operators recurse into their pushed-down plan fields in their own
@@ -6691,7 +6707,7 @@ impl PhysicalPlan {
 #[must_use]
 pub fn extract_correlated_cols_4_physical_plan(plan: &PhysicalPlan) -> Vec<CorrelatedColumn> {
     let mut result = plan.extract_correlated_cols();
-    for child in plan.children() {
+    for child in children_and_shuffle_source(plan) {
         result.extend(extract_correlated_cols_4_physical_plan(child));
     }
     result
@@ -6710,7 +6726,7 @@ fn extract_outer_apply_correlated_cols_helper(
 ) -> (Vec<CorrelatedColumn>, Vec<Schema>) {
     let mut all_cor_cols = plan.extract_correlated_cols();
     let mut all_outer_schemas = Vec::new();
-    let mut children: Vec<&PhysicalPlan> = plan.children().iter().collect();
+    let mut children: Vec<&PhysicalPlan> = children_and_shuffle_source(plan).collect();
     match plan {
         PhysicalPlan::Apply(apply) => {
             let outer = if apply.hash_join.inner_child_idx == 0 {
@@ -6831,11 +6847,13 @@ fn visit_physical_correlated_columns_mut(
         PhysicalPlan::IndexJoin(op) => {
             expressions(&mut op.left_conditions, visitor);
             expressions(&mut op.right_conditions, visitor);
+            expressions(&mut op.other_conditions, visitor);
         }
         PhysicalPlan::IndexHashJoin(hash) => {
             let op = &mut hash.physical_index_join;
             expressions(&mut op.left_conditions, visitor);
             expressions(&mut op.right_conditions, visitor);
+            expressions(&mut op.other_conditions, visitor);
         }
         PhysicalPlan::Sort(op) => {
             for item in &mut op.by_items {
@@ -6848,7 +6866,10 @@ fn visit_physical_correlated_columns_mut(
                 visitor(column);
             }
         }
-        PhysicalPlan::TableScan(op) => expressions(&mut op.access_condition, visitor),
+        PhysicalPlan::TableScan(op) => {
+            expressions(&mut op.access_condition, visitor);
+            expressions(&mut op.late_materialization_filter_condition, visitor);
+        }
         PhysicalPlan::IndexScan(op) => expressions(&mut op.access_condition, visitor),
         PhysicalPlan::TableReader(op) => {
             if let Some(plan) = op.table_plan.as_deref_mut() {
@@ -6906,7 +6927,7 @@ fn visit_physical_correlated_columns_mut(
                 visit_physical_correlated_columns_mut(recursive, visitor);
             }
         }
-
+        PhysicalPlan::ShuffleReceiver(op) => visit_physical_correlated_columns_mut(&mut op.data_source, visitor),
         _ => {}
     }
     for child in plan.base_mut().children_mut() {

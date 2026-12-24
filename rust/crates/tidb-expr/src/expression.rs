@@ -820,6 +820,20 @@ impl Expression {
         Ok(self.apply_enum_set_as_int(value))
     }
 
+    /// The value a function reads of this argument (Go's typed `Eval*`
+    /// methods, not the generic `Eval`): see [`Constant::eval_arg`].
+    #[inline]
+    pub(crate) fn eval_arg(
+        &self,
+        ctx: &dyn tidb_exprctx::context::Columns,
+        row: tidb_chunk::row::Row<'_>,
+    ) -> Result<tidb_datatype::Datum, tidb_exprctx::context::EvalError> {
+        match self {
+            Expression::Constant(constant) => constant.eval_arg(ctx, row).map(|value| self.apply_enum_set_as_int(value)),
+            _ => self.eval(ctx, row),
+        }
+    }
+
     /// Go `Expression.EvalString` of an ENUM or SET: its name, which
     /// `EnumSetAsIntFlag` does not change. `builtinCastStringAsStringSig`
     /// reads a hybrid argument this way.

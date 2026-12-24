@@ -3331,6 +3331,9 @@ impl Session {
             return Ok(());
         }
         self.mdl_tables_recorded_by_plan_cache = false;
+        // The new `StmtCtx` below starts with no warnings: any the stash
+        // still holds belong to an earlier statement, maybe another session's.
+        drop(tidb_context::fold_warnings::take_fold_warnings());
         // Go `ResetContextOfStmt`'s new `StmtCtx`, once per statement (an
         // EXECUTE's included) and before `Compile`. Reuse in place when the
         // preceding statement's `StmtContext` has already dropped.
@@ -3390,6 +3393,32 @@ impl Session {
             self.context_of_stmt_reset = true;
             self.statement_boundary_open = true;
         }
+    }
+
+    /// Go `ExecuteStmt`'s `ExecBinaryParam` under the statement context of
+    /// `stmt`, the prepared statement being executed: the datums its binary
+    /// parameters bind, their warnings joining the statement's.
+    ///
+    /// # Errors
+    ///
+    /// A time value the statement refuses.
+    pub(crate) fn exec_binary_param(
+        &mut self,
+        stmt: Option<&Stmt>,
+        values: &[tidb_param::PreparedValue],
+    ) -> Result<Vec<Datum>, DriverError> {
+        use tidb_param::PreparedValue::{Date, Datetime, Duration};
+        // Only a time value reads the context.
+        if !values.iter().any(|value| matches!(value, Date(_) | Datetime(_) | Duration { .. })) {
+            return Ok(crate::domain::pipeline_session::exec_binary_param(values, &tidb_exprctx::NoColumns)?);
+        }
+        let ctx = match stmt {
+            Some(stmt) => tidb_planner::optimize::PlanCacheContext::prepared_miss_statement_context(self, stmt),
+            None => self.statement_context(false),
+        };
+        let params = crate::domain::pipeline_session::exec_binary_param(values, &ctx);
+        self.drain_eval_warnings(&ctx);
+        Ok(params?)
     }
 
     /// The end of the statement [`Self::reset_context_of_prepared_stmt`]

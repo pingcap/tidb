@@ -1905,7 +1905,7 @@ fn find_in_set(
         let lookup = function
             .extra.get_or_init().find_in_set_cache
             .get_or_init_cache(ctx.context_id(), || {
-                let list = function.args[1].eval(ctx, tidb_chunk::row::Row::empty())?;
+                let list = function.args[1].eval_arg(ctx, tidb_chunk::row::Row::empty())?;
                 crate::builtin_ext::build_find_in_set_lookup(&list, collation)
             })?;
         for row in 0..input.num_rows() {

@@ -228,6 +228,9 @@ pub type DeferredExpressionEvaluator<'a> =
 pub struct CachedPlanRebuildContext<'a> {
     parameters: &'a [Datum],
     deferred_evaluator: Option<&'a DeferredExpressionEvaluator<'a>>,
+    /// The executing statement, or where a rebuild without one reports that
+    /// it needs it.
+    statement: Option<Result<&'a StmtContext, &'a std::sync::atomic::AtomicBool>>,
     /// The executing statement's Go `RangerContext` switches.
     ranger_options: tidb_ranger::detacher::RangerOptions,
     /// The first reason the ranger passed to Go's `SetSkipPlanCache` while
@@ -243,6 +246,7 @@ impl<'a> CachedPlanRebuildContext<'a> {
         Self {
             parameters,
             deferred_evaluator: None,
+            statement: None,
             ranger_options: tidb_ranger::detacher::RangerOptions {
                 regard_null_as_point: true,
                 opt_prefix_index_single_scan: true,
@@ -261,6 +265,40 @@ impl<'a> CachedPlanRebuildContext<'a> {
     ) -> Self {
         self.deferred_evaluator = Some(evaluator);
         self
+    }
+
+    /// Installs the executing statement, whose type context point keys are
+    /// converted under, or the flag that asks for it.
+    #[must_use]
+    pub const fn with_statement(
+        mut self,
+        statement: Result<&'a StmtContext, &'a std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.statement = Some(statement);
+        self
+    }
+
+    /// Go `convertConstant2Datum` over one parameter: the key value it makes
+    /// for `field_type`, under the statement's type context.
+    fn convert_constant_to_datum(
+        &self,
+        field_type: &tidb_parser_types::field_type::FieldType,
+        parameter: &Datum,
+    ) -> Result<Datum, PlanCacheRebuildError> {
+        use crate::point_get_value::{convert_constant_to_datum, convert_constant_without_statement, ConvertConstantError};
+        let converted = match self.statement {
+            Some(Ok(statement)) => convert_constant_to_datum(statement, field_type, parameter),
+            waiting => convert_constant_without_statement(field_type, parameter).unwrap_or_else(|| {
+                if let Some(Err(needs_statement)) = waiting {
+                    needs_statement.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(ConvertConstantError::Changed)
+            }),
+        };
+        converted.map_err(|error| match error {
+            ConvertConstantError::Conversion(error) => PlanCacheRebuildError::Conversion(error.to_string()),
+            ConvertConstantError::Changed => PlanCacheRebuildError::ConstantChanged,
+        })
     }
 
     fn evaluate(&self, expression: &Expression) -> Result<Datum, tidb_exprctx::EvalError> {
@@ -310,6 +348,9 @@ pub enum PlanCacheRebuildError {
         /// The invariant the retained metadata violated.
         detail: &'static str,
     },
+    /// Go `convertConstant2Datum`: the statement's type context refuses a
+    /// parameter as a value of the key column.
+    Conversion(String),
     /// Go `convertConstant2Datum`: a parameter no longer equals itself once
     /// moved into the key column's domain.
     ConstantChanged,
@@ -348,6 +389,7 @@ impl fmt::Display for PlanCacheRebuildError {
             Self::RangeBuild(error) => write!(formatter, "range build failed: {error}"),
             Self::SkipPlanCache(reason) => write!(formatter, "{reason}"),
             Self::SkippedThenFailed { error, .. } => write!(formatter, "{error}"),
+            Self::Conversion(error) => formatter.write_str(error),
             Self::ConstantChanged => formatter.write_str(
                 "Convert constant to datum is failed, because the constant has changed after the covert",
             ),
@@ -1245,8 +1287,7 @@ fn point_key_part(
         .parameters
         .get(order)
         .ok_or(PlanCacheRebuildError::MissingParameter(order as i64))?;
-    let value = crate::point_get_value::point_get_value(field_type, parameter)
-        .ok_or(PlanCacheRebuildError::ConstantChanged)?;
+    let value = context.convert_constant_to_datum(field_type, parameter)?;
     Ok(match (constants.handle_batch, value) {
         (true, Datum::UInt(handle)) if row_len == 1 => Datum::Int(handle as i64),
         (_, value) => value,

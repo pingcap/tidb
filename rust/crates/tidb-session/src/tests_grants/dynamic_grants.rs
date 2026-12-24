@@ -388,3 +388,35 @@ fn revoke_from_a_restricted_user_checks_restricted_user_admin_before_grant_optio
         "Access denied; you need (at least one of) the RESTRICTED_USER_ADMIN privilege(s) for this operation",
     );
 }
+
+/// Go `executeAlterUser`: under SEM a caller without RESTRICTED_USER_ADMIN
+/// may not alter an account that holds it, SUPER or not.
+#[test]
+fn alter_user_protects_a_restricted_user_admin_under_sem() {
+    if !isolated_sem_case("alter_user_protects_a_restricted_user_admin_under_sem") {
+        return;
+    }
+    let privileges = tidb_privilege::PrivilegeRegistry::default();
+    let mut boot = bootstrap_session(&privileges);
+    for sql in [
+        "CREATE USER super_admin",
+        "CREATE USER protected",
+        "GRANT ALL ON *.* TO super_admin WITH GRANT OPTION",
+        "GRANT RESTRICTED_USER_ADMIN ON *.* TO protected",
+    ] {
+        boot.run(sql).unwrap();
+    }
+    let mut admin = authenticated_session(&privileges, "super_admin", "%");
+    let sql = "ALTER USER protected IDENTIFIED BY 'taken'";
+    tidb_sem::enable();
+    let refused = admin.run(sql);
+    boot.run("GRANT RESTRICTED_USER_ADMIN ON *.* TO super_admin").unwrap();
+    let allowed = admin.run(sql);
+    tidb_sem::disable();
+    assert_err(
+        refused,
+        1227,
+        "Access denied; you need (at least one of) the RESTRICTED_USER_ADMIN privilege(s) for this operation",
+    );
+    allowed.unwrap();
+}

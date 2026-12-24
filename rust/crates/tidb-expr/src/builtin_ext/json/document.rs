@@ -122,7 +122,7 @@ pub(crate) fn json_extract_row(
     let source = if let Some(cell) = packed_document(arg, row) {
         DocumentSource::Packed(cell)
     } else {
-        value = arg.eval(ctx, row)?;
+        value = arg.eval_arg(ctx, row)?;
         let Some(document) = document_value(&value, arg.static_type())? else {
             return Ok(None);
         };
@@ -152,7 +152,7 @@ pub(crate) fn json_extract_row(
             let parsed_path = if let Some(value) = literal {
                 document_path(value)?
             } else {
-                document_path(&path.eval(ctx, row)?)?
+                document_path(&path.eval_arg(ctx, row)?)?
             };
             let Some(path) = parsed_path else {
                 return Ok(None);
@@ -285,7 +285,7 @@ pub(crate) fn json_contains_path_row(
     let source = if let Some(cell) = packed_document(arg, row) {
         DocumentSource::Packed(cell)
     } else {
-        value = arg.eval(ctx, row)?;
+        value = arg.eval_arg(ctx, row)?;
         let Some(document) = document_value(&value, arg.static_type())? else {
             return Ok(None);
         };
@@ -297,7 +297,7 @@ pub(crate) fn json_contains_path_row(
     let one = match string(mode) {
         Some(Some(mode)) => Some(contains_path_mode(mode)?),
         Some(None) => None,
-        None => contains_path_mode_value(&mode.eval(ctx, row)?)?,
+        None => contains_path_mode_value(&mode.eval_arg(ctx, row)?)?,
     };
     let Some(one) = one else {
         return Ok(None);
@@ -314,7 +314,7 @@ pub(crate) fn json_contains_path_row(
             }
             Some(Some(path)) => Some(parse_json_path(&String::from_utf8_lossy(path))?),
             Some(None) => None,
-            None => document_path(&path.eval(ctx, row)?)?,
+            None => document_path(&path.eval_arg(ctx, row)?)?,
         };
         let Some(path) = path else {
             return Ok(None);
@@ -394,7 +394,7 @@ fn json_metadata_row<T>(
     let source = if let Some(bytes) = packed_document(arg, row) {
         DocumentSource::Packed(bytes)
     } else {
-        value = arg.eval(ctx, row)?;
+        value = arg.eval_arg(ctx, row)?;
         let Some(document) = document_value(&value, arg.static_type())? else {
             return Ok(None);
         };
@@ -405,14 +405,14 @@ fn json_metadata_row<T>(
     };
     if matches!(path, Expression::Constant(constant) if constant.literal_value().is_some()) {
         let paths = cache.get_or_init_cache(ctx.context_id(), || {
-            exact_document_path(&path.eval(ctx, row)?).map(|path| path.map(|path| vec![path]))
+            exact_document_path(&path.eval_arg(ctx, row)?).map(|path| path.map(|path| vec![path]))
         })?;
         let Some(path) = paths.as_ref().as_ref().and_then(|paths| paths.first()) else {
             return Ok(None);
         };
         return read(source, Some(path)).map_err(binary_json_error);
     }
-    let Some(path) = exact_document_path(&path.eval(ctx, row)?)? else {
+    let Some(path) = exact_document_path(&path.eval_arg(ctx, row)?)? else {
         return Ok(None);
     };
     read(source, Some(&path)).map_err(binary_json_error)

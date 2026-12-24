@@ -1750,14 +1750,24 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     }
     events.emit(tidb_extension::ConnEventTp::HandshakeAccepted);
     log_connection_event(&engine, connection_id, &peer_addr.remote_addr(), "login_success");
-    // Go `SessionVars.User`: the account the connection runs as, which
-    // COM_CHANGE_USER replaces and a reset keeps.
-    let current_identity = std::cell::RefCell::new(session_context.identity.clone());
+    // Go `SessionVars.User`: the user name the connection logged in with and
+    // the account it runs as, which COM_CHANGE_USER replaces and a reset
+    // matches again.
+    let current_user = std::cell::RefCell::new((response_user.clone(), session_context.identity.clone()));
     let reset_session = |engine: &mut F::Session| -> Result<(), SqlQueryError> {
         let database = engine.current_database().to_owned();
-        engine.close_for_reset();
         let mut context = session_context.clone();
-        context.identity = current_identity.borrow().clone();
+        {
+            // Go closes the session first and goes on, once refused, with one
+            // that has no user, which no privilege check stops. The session
+            // stays as it is here.
+            let (user, identity) = &mut *current_user.borrow_mut();
+            *identity = users
+                .match_again(identity, user, &session_context.peer_addr.host())
+                .ok_or_else(|| SqlQueryError::unknown("Could not reset connection"))?;
+            context.identity = identity.clone();
+        }
+        engine.close_for_reset();
         let mut replacement = factory.open_session(context)?;
         replacement.set_collation(handshake_collation)?;
         replacement.auth_without_verification();
@@ -1898,7 +1908,7 @@ fn serve_connection_inner<F: QuerySessionFactory>(
         };
         engine.close_for_reset();
         *engine = replacement;
-        *current_identity.borrow_mut() = identity;
+        *current_user.borrow_mut() = (new_user.clone(), identity);
         *cc_auth_plugin.borrow_mut() = auth_plugin;
         events.info.connection_info = info;
         // Go `handleCommonConnectionReset`.

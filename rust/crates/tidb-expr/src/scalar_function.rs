@@ -1399,21 +1399,21 @@ impl ScalarFunction {
         if self.args.len() != 3 {
             return Err(EvalError::Unsupported("LIKE arity"));
         }
-        let value = self.args[0].eval(ctx, row)?;
+        let value = self.args[0].eval_arg(ctx, row)?;
         if value.is_null() {
             return Ok(Datum::Null);
         }
         let text = value
             .sql_bytes()
             .map_err(|_| EvalError::Unsupported("invalid LIKE operand scalar domain"))?;
-        let pattern = self.args[1].eval(ctx, row)?;
+        let pattern = self.args[1].eval_arg(ctx, row)?;
         if pattern.is_null() {
             return Ok(Datum::Null);
         }
         let pattern = pattern
             .sql_bytes()
             .map_err(|_| EvalError::Unsupported("invalid LIKE pattern scalar domain"))?;
-        let raw_escape = self.args[2].eval(ctx, row)?;
+        let raw_escape = self.args[2].eval_arg(ctx, row)?;
         let int_escape =
             crate::cast::cast_arg_as_int(&raw_escape, self.args[2].static_type(), ctx)?;
         let Some(escape) = crate::arg_eval_type::eval_int(&int_escape)? else {
@@ -1478,11 +1478,11 @@ impl ScalarFunction {
             self.args[0].static_type(),
             self.args[1].static_type(),
         );
-        let mut date = self.args[0].eval(ctx, row)?;
+        let mut date = self.args[0].eval_arg(ctx, row)?;
         if date.is_null() {
             return Ok(Datum::Null);
         }
-        let mut amount = self.args[1].eval(ctx, row)?;
+        let mut amount = self.args[1].eval_arg(ctx, row)?;
         if amount.is_null() {
             return Ok(Datum::Null);
         }
@@ -1701,7 +1701,7 @@ impl ScalarFunction {
             return Err(EvalError::WrongParameterCount("regexp_like"));
         }
         let string_arg = |index: usize| -> Result<Option<String>, EvalError> {
-            let value = self.args[index].eval(ctx, row)?;
+            let value = self.args[index].eval_arg(ctx, row)?;
             let value =
                 crate::cast::cast_arg_as_string(&value, self.args[index].static_type(), ctx)?;
             if value.is_null() {

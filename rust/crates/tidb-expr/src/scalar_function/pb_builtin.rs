@@ -281,7 +281,7 @@ fn rand_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Resul
     let values = function
         .args
         .iter()
-        .map(|arg| arg.eval(ctx, row))
+        .map(|arg| arg.eval_arg(ctx, row))
         .collect::<Result<Vec<_>, _>>()?;
     crate::math_fn::eval_rand_values(&values, ctx, Some(std::ptr::from_ref(function) as usize), false)
 }
@@ -311,7 +311,7 @@ fn truncate_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Column
 
 /// Go `builtinUnaryNotJSONSig`.
 fn unary_not_json_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
-    let value = function.args[0].eval(ctx, row)?;
+    let value = function.args[0].eval_arg(ctx, row)?;
     crate::ops::eval_unary(
         tidb_ast::UnaryOp::Not,
         value,
@@ -468,7 +468,7 @@ fn str_to_date_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Col
 fn convert_tz_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
     let mut values = Vec::with_capacity(function.args.len());
     for argument in &function.args {
-        match argument.eval(ctx, row) {
+        match argument.eval_arg(ctx, row) {
             Ok(Datum::Null) | Err(_) => return Ok(Datum::Null),
             Ok(value) => values.push(value),
         }
@@ -494,7 +494,7 @@ fn interval_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> R
         .iter()
         .map(|argument| argument.static_type().cloned())
         .collect::<Vec<_>>();
-    crate::builtin_ext::interval_lazy(&arg_types, |index| function.args[index].eval(ctx, row), ctx)
+    crate::builtin_ext::interval_lazy(&arg_types, |index| function.args[index].eval_arg(ctx, row), ctx)
 }
 
 /// Go `builtinAesEncryptSig.evalString` / `builtinAesDecryptSig.evalString`.
@@ -505,7 +505,7 @@ fn aes_row(
     name: &'static str,
 ) -> Result<Datum, EvalError> {
     let mode = function.aes_mode().ok_or(EvalError::Unsupported("not an AES signature"))?;
-    crate::builtin_ext::crypto::aes(name, mode, function.args.len(), |index| function.args[index].eval(ctx, row), ctx)
+    crate::builtin_ext::crypto::aes(name, mode, function.args.len(), |index| function.args[index].eval_arg(ctx, row), ctx)
 }
 
 /// Go `builtinAesEncryptIVSig.evalString` / `builtinAesDecryptIVSig.evalString`.
@@ -516,7 +516,7 @@ fn aes_iv_row(
     name: &'static str,
 ) -> Result<Datum, EvalError> {
     let mode = function.aes_mode().ok_or(EvalError::Unsupported("not an AES signature"))?;
-    crate::builtin_ext::crypto::aes_iv(name, mode, |index| function.args[index].eval(ctx, row))
+    crate::builtin_ext::crypto::aes_iv(name, mode, |index| function.args[index].eval_arg(ctx, row))
 }
 
 /// Go `builtinLastInsertIDSig.evalInt`: the session's previous last insert
@@ -593,8 +593,8 @@ fn trim_spaces_row(
         }
     }
     match direction {
-        Leading => crate::builtin_ext::string2::ltrim(&arg.eval(ctx, row)?),
-        Trailing => crate::builtin_ext::string2::rtrim(&arg.eval(ctx, row)?),
+        Leading => crate::builtin_ext::string2::ltrim(&arg.eval_arg(ctx, row)?),
+        Trailing => crate::builtin_ext::string2::rtrim(&arg.eval_arg(ctx, row)?),
         Both => trim_row(function, ctx, row),
     }
 }
@@ -657,19 +657,19 @@ fn trim_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Resul
     let value = if borrowed.is_some() || retained.is_some() {
         None
     } else {
-        let value = arg.eval(ctx, row)?;
+        let value = arg.eval_arg(ctx, row)?;
         if value.is_null() {
             return Ok(Datum::Null);
         }
         Some(value)
     };
-    let remstr = function.args.get(1).map(|arg| arg.eval(ctx, row)).transpose()?;
+    let remstr = function.args.get(1).map(|arg| arg.eval_arg(ctx, row)).transpose()?;
     if remstr.as_ref().is_some_and(Datum::is_null) {
         return Ok(Datum::Null);
     }
     let direction = match function.args.get(2) {
         Some(argument) => {
-            let direction = argument.eval(ctx, row)?;
+            let direction = argument.eval_arg(ctx, row)?;
             if direction.is_null() {
                 return Ok(Datum::Null);
             }
@@ -729,11 +729,11 @@ fn trim_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Resul
 
 /// Go `builtinConvertSig.evalString`.
 fn convert_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
-    let value = function.args[0].eval(ctx, row)?;
+    let value = function.args[0].eval_arg(ctx, row)?;
     if value.is_null() {
         return Ok(Datum::Null);
     }
-    let target = function.args[1].eval(ctx, row)?;
+    let target = function.args[1].eval_arg(ctx, row)?;
     let target = crate::coerce::coerce_str_bytes(&target)?.unwrap_or_default();
     let target = String::from_utf8_lossy(&target).into_owned();
     let arg_type = function.args[0]
@@ -1852,13 +1852,13 @@ impl PbBuiltin {
                             return Ok(result);
                         }
                     }
-                    let pos = pos.eval(ctx, row)?;
+                    let pos = pos.eval_arg(ctx, row)?;
                     if pos.is_null() {
                         return Ok(StringSlice::Null);
                     }
                     let length = length
                         .first()
-                        .map(|length| length.eval(ctx, row))
+                        .map(|length| length.eval_arg(ctx, row))
                         .transpose()?;
                     let Some((pos, length)) =
                         crate::string_fn::substring_arguments(&pos, length.as_ref(), ctx)?
@@ -1883,7 +1883,7 @@ impl PbBuiltin {
                     return Ok(None);
                 };
                 with_slice_argument(arg, row, string_return_collation(function), |bytes, _| {
-                    let count = count.eval(ctx, row)?;
+                    let count = count.eval_arg(ctx, row)?;
                     if count.is_null() {
                         return Ok(StringSlice::Null);
                     }
@@ -1909,7 +1909,7 @@ impl PbBuiltin {
                     let length = if let Some(index) = slice_int_column(length, row) {
                         row.get_nullable_int64(index)
                     } else {
-                        let length = length.eval(ctx, row)?;
+                        let length = length.eval_arg(ctx, row)?;
                         (!length.is_null()).then(|| crate::cast::to_i64_signed(&length))
                     };
                     let Some(length) = length else {
@@ -2094,7 +2094,7 @@ impl PbBuiltin {
                 let [arg] = args.as_slice() else {
                     return Err(EvalError::Unsupported("protobuf unary builtin arity"));
                 };
-                let value = arg.eval(ctx, row)?;
+                let value = arg.eval_arg(ctx, row)?;
                 crate::ops::eval_unary(op, value, crate::ops::Operand::Expr(arg), ctx)
             }
             Kernel::Compare(op, domain) => {
@@ -2215,7 +2215,7 @@ impl PbBuiltin {
                             value @ (Datum::Null | Datum::String(_) | Datum::Bytes(_)
                             | Datum::Int(_) | Datum::UInt(_)),
                         ) => Cow::Borrowed(value),
-                        _ => Cow::Owned(arg.eval(ctx, row)?),
+                        _ => Cow::Owned(arg.eval_arg(ctx, row)?),
                     };
                     if value.is_null() {
                         return Ok(Datum::Null);
@@ -2233,7 +2233,7 @@ impl PbBuiltin {
                 }
                 let mut values = Vec::with_capacity(args.len());
                 for arg in args {
-                    let value = arg.eval(ctx, row)?;
+                    let value = arg.eval_arg(ctx, row)?;
                     // The root tier's evaluators read a NULL argument
                     // themselves: Go `builtinConcatWSSig` skips a NULL member
                     // and `builtinWeekWithModeSig` reads a NULL mode as 0.

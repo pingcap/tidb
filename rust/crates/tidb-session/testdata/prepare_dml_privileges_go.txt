@@ -58,8 +58,8 @@ u_ins | text | insert into t values (?,?,?) on duplicate key update a=? => ERR [
 u_ins | binary | insert into t values (?,?,?) on duplicate key update a=? => ERR [planner:1142]UPDATE command denied to user 'u_ins'@'%' for table 't'
 u_ins | text | insert into t select id,a,a from s where id=? => ERR [planner:1142]SELECT command denied to user 'u_ins'@'%' for table 's'
 u_ins | binary | insert into t select id,a,a from s where id=? => ERR [planner:1142]SELECT command denied to user 'u_ins'@'%' for table 's'
-u_ins | text | insert into t values ((select a from s where id=1),?,?) => OK
-u_ins | binary | insert into t values ((select a from s where id=1),?,?) => OK
+u_ins | text | insert into t values ((select a from s where id=1),?,?) => ERR [planner:1142]SELECT command denied to user 'u_ins'@'%' for table 's'
+u_ins | binary | insert into t values ((select a from s where id=1),?,?) => ERR [planner:1142]SELECT command denied to user 'u_ins'@'%' for table 's'
 u_ins | text | insert into t values (?,?,?) on duplicate key update a=(select a from s where id=1) => ERR [planner:1142]UPDATE command denied to user 'u_ins'@'%' for table 't'
 u_ins | binary | insert into t values (?,?,?) on duplicate key update a=(select a from s where id=1) => ERR [planner:1142]UPDATE command denied to user 'u_ins'@'%' for table 't'
 u_ins | text | update t set a=? where id=? => ERR [planner:1142]SELECT command denied to user 'u_ins'@'%' for table 't'
@@ -202,8 +202,8 @@ u_t | text | insert into t values (?,?,?) on duplicate key update a=? => OK
 u_t | binary | insert into t values (?,?,?) on duplicate key update a=? => OK
 u_t | text | insert into t select id,a,a from s where id=? => ERR [planner:1142]SELECT command denied to user 'u_t'@'%' for table 's'
 u_t | binary | insert into t select id,a,a from s where id=? => ERR [planner:1142]SELECT command denied to user 'u_t'@'%' for table 's'
-u_t | text | insert into t values ((select a from s where id=1),?,?) => OK
-u_t | binary | insert into t values ((select a from s where id=1),?,?) => OK
+u_t | text | insert into t values ((select a from s where id=1),?,?) => ERR [planner:1142]SELECT command denied to user 'u_t'@'%' for table 's'
+u_t | binary | insert into t values ((select a from s where id=1),?,?) => ERR [planner:1142]SELECT command denied to user 'u_t'@'%' for table 's'
 u_t | text | insert into t values (?,?,?) on duplicate key update a=(select a from s where id=1) => ERR [planner:1142]SELECT command denied to user 'u_t'@'%' for table 's'
 u_t | binary | insert into t values (?,?,?) on duplicate key update a=(select a from s where id=1) => ERR [planner:1142]SELECT command denied to user 'u_t'@'%' for table 's'
 u_t | text | update t set a=? where id=? => OK

@@ -565,22 +565,39 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         host: &str,
         privileges: (bool, bool),
     ) -> Result<(), DriverError> {
-        if self.privilege_checks_bypassed()
-            || self.privilege_registry().is_none()
-            || self.current_identity().is_none()
-        {
-            return Ok(());
-        }
-        if privileges.0 || privileges.1 {
-            return Ok(());
-        }
-        if self.target_has_dynamic_privilege(user, host, "SYSTEM_USER") {
+        if self.enforces_account_privileges()
+            && !(privileges.0 || privileges.1)
+            && self.target_has_dynamic_privilege(user, host, "SYSTEM_USER") {
             return Err(DriverError::from(
                 tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
                     .gen_with_stack_by_args(&["SYSTEM_USER or SUPER".into()]),
             ));
         }
         Ok(())
+    }
+
+    /// Go `executeAlterUser`'s extension of that guard under SEM: SUPER does
+    /// not stand in for `RESTRICTED_USER_ADMIN`, so an account that holds it
+    /// is altered only by a caller that holds it too. `DROP USER` checks this
+    /// with the statement's visits.
+    fn require_restricted_user_admin_over(&self, user: &str, host: &str, held: bool) -> Result<(), DriverError> {
+        if self.enforces_account_privileges()
+            && !held
+            && tidb_sem_compat::is_enabled()
+            && self.target_has_dynamic_privilege(user, host, "RESTRICTED_USER_ADMIN")
+        {
+            return Err(DriverError::from(
+                tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
+                    .gen_with_stack_by_args(&["RESTRICTED_USER_ADMIN".into()]),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether this session's account statements are checked: it logged in,
+    /// against accounts, without the skip-grant bypass.
+    fn enforces_account_privileges(&self) -> bool {
+        !self.privilege_checks_bypassed() && self.privilege_registry().is_some() && self.current_identity().is_some()
     }
 
     /// Whether `(user, host)` is the account this session authenticated as --

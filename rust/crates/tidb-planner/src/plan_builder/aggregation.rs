@@ -614,7 +614,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         return true;
                     }
                 }
-                if reads_only_the_current_block(node, outer.1, scopes) {
+                if belongs_to_the_current_block(node, outer.1, scopes, &self.outer_names) {
                     let replaced = marker::substitute(
                         node,
                         PlanMarker::new(MarkerKind::CorrelatedAgg, slot_base + lifted.len()),
@@ -686,22 +686,24 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 }
 
 /// Go `extractCorrelatedAggFuncs`' test at every level up to the current
-/// block: the aggregate's ARGUMENTS read at least one column, and each
-/// resolves -- by SQL's innermost-first rule over `scopes` -- in the current
-/// block's `outer_names` rather than in any nested level. A nested aggregate
-/// (lifted to a marker or not) reads nothing: Go rewrites it as the NULL its
-/// -1 `aggMapper` slot stands for.
-fn reads_only_the_current_block(
+/// block: the aggregate belongs to the innermost block that owns a column its
+/// ARGUMENTS read, by SQL's innermost-first rule. That is the current one
+/// when a column resolves in its `current_names`, none in a nested level of
+/// `scopes`, and any other in the blocks around it (`outer_names`). A nested
+/// aggregate (lifted to a marker or not) reads nothing: Go rewrites it as the
+/// NULL its -1 `aggMapper` slot stands for.
+fn belongs_to_the_current_block(
     aggregate: &Expr,
-    outer_names: &[FieldName],
+    current_names: &[FieldName],
     scopes: &[(std::sync::Arc<Schema>, std::sync::Arc<Vec<FieldName>>)],
+    outer_names: &[std::sync::Arc<Vec<FieldName>>],
 ) -> bool {
     let args: &[Expr] = match aggregate {
         Expr::Aggregate { args, .. } | Expr::GroupConcat { args, .. } => args,
         _ => return false,
     };
-    let mut reads_outer = false;
-    let mut reads_only_outer = true;
+    let mut reads_current = false;
+    let mut reads_no_nested = true;
     for arg in args {
         walk_exprs(arg, &mut |inner| {
             if is_aggregate_call(inner) || PlanMarker::from_expr(inner).is_some() {
@@ -715,16 +717,16 @@ fn reads_only_the_current_block(
                 .rev()
                 .any(|(_, names)| find_field_name(names, path).is_some())
             {
-                reads_only_outer = false;
-            } else if find_field_name(outer_names, path).is_some() {
-                reads_outer = true;
-            } else {
-                reads_only_outer = false;
+                reads_no_nested = false;
+            } else if find_field_name(current_names, path).is_some() {
+                reads_current = true;
+            } else if !outer_names.iter().any(|names| find_field_name(names, path).is_some()) {
+                reads_no_nested = false;
             }
             true
         });
     }
-    reads_outer && reads_only_outer
+    reads_current && reads_no_nested
 }
 
 // ***** GROUP BY resolution *****

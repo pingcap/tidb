@@ -1646,14 +1646,13 @@ pub fn check_ddl_grammar(stmt: &Stmt, strict: bool) -> Result<(), MysqlError> {
             }
             Ok(())
         }
-        // Go checks the first pair only (`checkRenameTableGrammar`).
-        DdlStmt::RenameTable(rename) => match rename.pairs.first() {
-            Some((from, to)) => {
+        DdlStmt::RenameTable(rename) => {
+            for (from, to) in &rename.pairs {
                 check_table_name(path_name(from))?;
-                check_table_name(path_name(to))
+                check_table_name(path_name(to))?;
             }
-            None => Ok(()),
-        },
+            Ok(())
+        }
         DdlStmt::CreateIndex(create) => {
             check_table_name(path_name(&create.table))?;
             if create.name.is_empty() {

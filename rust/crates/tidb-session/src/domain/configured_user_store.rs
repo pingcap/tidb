@@ -437,6 +437,19 @@ impl ConfiguredUserStore {
         Some((identity.username().to_owned(), identity.host().to_owned()))
     }
 
+    /// Go `session.AuthWithoutVerification`: the identity a reset connection
+    /// runs as, the account its login matches now, `None` when none does.
+    #[must_use]
+    pub fn match_again(
+        &self,
+        current: &AuthenticatedIdentity,
+        username: &str,
+        remote_host: &str,
+    ) -> Option<AuthenticatedIdentity> {
+        let (user, host) = self.match_identity_account(username, remote_host)?;
+        Some(AuthenticatedIdentity { identity: MatchedIdentity::new(&user, &host), ..current.clone() })
+    }
+
     /// Go `MatchIdentity` + `AuthPluginForUser` (`GetAuthPluginForConnection`),
     /// which `checkAuthPlugin` (`server/conn.go:939`) reads before any auth
     /// exchange: `None` when no account matches the user and host -- Go

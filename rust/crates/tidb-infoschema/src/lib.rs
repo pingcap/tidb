@@ -1963,7 +1963,14 @@ impl SessionExtendedInfoSchema {
         Ok(merged)
     }
 
-    /// Go `infoSchema.HasMaskingPolicies`.
+    /// The policy caches a lookup may reach: this schema's, then those of the
+    /// schemas that replaced tables were taken from.
+    fn masking_policy_caches(&self) -> impl Iterator<Item = &masking_policy::MaskingPolicyCache> {
+        std::iter::once(&*self.schema.masking_policies)
+            .chain(self.mdl_policy_schemas.iter().map(|(_, _, source)| &**source))
+    }
+
+    /// Go `SessionExtendedInfoSchema.HasMaskingPolicies`.
     ///
     /// # Errors
     ///
@@ -1972,18 +1979,23 @@ impl SessionExtendedInfoSchema {
         &self,
         ctx: &tidb_gocontext::Context,
     ) -> Result<bool, tidb_terror::MysqlError> {
-        self.schema.masking_policies.has_masking_policies(ctx)
+        for cache in self.masking_policy_caches() {
+            if cache.has_masking_policies(ctx)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Go `MaskingPoliciesLoaded`: whether lookups can avoid internal SQL.
     pub fn masking_policies_loaded(&self) -> bool {
-        self.schema.masking_policies.masking_policies_loaded()
+        self.masking_policy_caches().all(masking_policy::MaskingPolicyCache::masking_policies_loaded)
     }
 
-    /// Go `MaskingPoliciesLoaded` and then `!HasMaskingPolicies`, under one
-    /// lock.
+    /// Go `MaskingPoliciesLoaded` and then `!HasMaskingPolicies`, each cache
+    /// under one lock.
     pub fn masking_policies_loaded_without_policies(&self) -> bool {
-        self.schema.masking_policies.loaded_without_policies()
+        self.masking_policy_caches().all(masking_policy::MaskingPolicyCache::loaded_without_policies)
     }
 
     /// Go `PreloadMaskingPolicies`.

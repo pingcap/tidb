@@ -2480,7 +2480,9 @@ impl Session {
                 SessionStmt::Prepare { name, source } => {
                     // Go `PrepareExec.Next` does not install its inner plan's visits
                     // in the outer PREPARE statement context.
+                    let own_fold_warnings = tidb_context::fold_warnings::OwnFoldWarnings::new();
                     let result = self.prepare_statement(name, source);
+                    drop(own_fold_warnings);
                     self.observe_statement_tables(std::iter::empty());
                     result?;
                     return Ok(ControlFlow::Break(PendingExecution::Complete(StmtOutput::Affected(0))));

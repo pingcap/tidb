@@ -694,6 +694,11 @@ pub struct SourceView {
     pub definer_host: String,
     /// Go `TableInfo.View.Security == ast.SecurityDefiner`.
     pub security_definer: bool,
+    /// The view's schema and its own metadata, as the preprocessor resolves
+    /// its name to them.
+    pub db_info: Option<tidb_model::GoShared<tidb_model::DBInfo>>,
+    /// See [`Self::db_info`].
+    pub table_info: Option<tidb_model::GoShared<tidb_model::TableInfo>>,
 }
 
 #[cfg(test)]

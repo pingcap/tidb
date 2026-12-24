@@ -374,6 +374,14 @@ pub fn refine_integer_in_arguments(
             }
             skip_plan_cache_for_comparison(ctx, constant, "INT");
             crate::expr_util::remove_mutable_const(std::slice::from_mut(candidate), ctx)?;
+        } else if constant.param_marker.is_some()
+            && constant.get_type(ctx).is_ok_and(|field| field.eval_type() != EvalType::Int)
+        {
+            // An earlier parameter turned the plan cache off. The refined
+            // constant holds the value converted to an integer, so it stops
+            // being read through the marker, whose value is not one. (Go keeps
+            // the marker, and casts it by the parameter's own type.)
+            crate::expr_util::remove_mutable_const(std::slice::from_mut(candidate), ctx)?;
         }
         let Expression::Constant(constant) = candidate else {
             unreachable!()

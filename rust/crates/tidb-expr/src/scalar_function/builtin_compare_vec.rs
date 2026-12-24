@@ -297,7 +297,7 @@ fn interval(
                 if j == 0 {
                     Ok(first.clone())
                 } else {
-                    function.args[j].eval(ctx, input.get_row(i))
+                    function.args[j].eval_arg(ctx, input.get_row(i))
                 }
             },
             ctx,

@@ -65,7 +65,7 @@ impl JsonSchemaCache {
         let [schema_arg, document_arg] = args else {
             return Err(EvalError::WrongParameterCount("json_schema_valid"));
         };
-        let schema_value = schema_arg.eval(ctx, row)?;
+        let schema_value = schema_arg.eval_arg(ctx, row)?;
         if schema_value.is_null() {
             return Ok(Datum::Null);
         }
@@ -86,14 +86,14 @@ impl JsonSchemaCache {
             let Some(schema) = schema.as_ref().as_ref() else {
                 return Ok(Datum::Null);
             };
-            return validate_json_schema(schema, &document_arg.eval(ctx, row)?);
+            return validate_json_schema(schema, &document_arg.eval_arg(ctx, row)?);
         }
 
         let schema = prepare_json_schema(&schema_value)?;
         let Some(schema) = schema.as_ref() else {
             return Ok(Datum::Null);
         };
-        validate_json_schema(schema, &document_arg.eval(ctx, row)?)
+        validate_json_schema(schema, &document_arg.eval_arg(ctx, row)?)
     }
 }
 

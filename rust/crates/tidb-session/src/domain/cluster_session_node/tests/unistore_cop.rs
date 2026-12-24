@@ -99,6 +99,8 @@ mod point_get;
 mod pointget;
 mod predicate_pushdown;
 mod prepared_params;
+mod prepared_values;
+mod query_results;
 mod primary_keys;
 mod repair_table;
 mod schema_read_only;

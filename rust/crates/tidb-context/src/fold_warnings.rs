@@ -96,12 +96,36 @@ pub fn take_fold_warnings() -> Vec<crate::SqlWarn> {
     taken
 }
 
-/// Replaces this thread's stash with `saved`, which [`take_fold_warnings`]
-/// set aside: a statement nested in another one (restricted SQL run while
-/// the outer statement plans) has a statement context of its own in Go, so
-/// it must neither drain the outer statement's fold warnings nor leave its
-/// own for the outer statement to report.
-pub fn restore_fold_warnings(saved: Vec<crate::SqlWarn>) {
+/// A stash of its own for work inside a statement that has a statement
+/// context of its own in Go, or whose warnings Go does not report: restricted
+/// SQL run while the outer statement plans, a PREPARE's plan, a view's body
+/// built for its columns. The outer statement's warnings are set aside while
+/// this value lives; dropping it discards what the inner work left and puts
+/// them back.
+#[must_use]
+pub struct OwnFoldWarnings(Vec<crate::SqlWarn>);
+
+impl OwnFoldWarnings {
+    /// Sets the outer statement's warnings aside.
+    pub fn new() -> Self {
+        Self(take_fold_warnings())
+    }
+}
+
+impl Default for OwnFoldWarnings {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for OwnFoldWarnings {
+    fn drop(&mut self) {
+        restore_fold_warnings(std::mem::take(&mut self.0));
+    }
+}
+
+/// Replaces this thread's stash with `saved`.
+fn restore_fold_warnings(saved: Vec<crate::SqlWarn>) {
     if saved.is_empty() && none_pending() {
         return;
     }

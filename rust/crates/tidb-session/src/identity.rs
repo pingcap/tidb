@@ -879,12 +879,10 @@ impl Session {
         plan: impl FnOnce(&tidb_infoschema::SessionExtendedInfoSchema) -> Result<T, DriverError>,
     ) -> Result<T, DriverError> {
         let overlay = |catalog: &tidb_infoschema::SessionExtendedInfoSchema| {
-            if self.local_temporary_tables.is_empty() {
-                return plan(catalog);
+            match self.with_local_temporary_tables(catalog) {
+                Some(extended) => plan(&extended),
+                None => plan(catalog),
             }
-            let mut catalog = catalog.clone();
-            catalog.attach_local_temporary_table_info_schema(self.local_temporary_tables.clone());
-            plan(&catalog)
         };
         self.with_txn_catalog(overlay)?
     }

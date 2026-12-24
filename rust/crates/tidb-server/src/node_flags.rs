@@ -402,6 +402,14 @@ mod tests {
         assert_eq!(secured.cluster_security.cert_path(), "/tls/cert.pem");
         assert!(secured.cluster_security.verify_cn().is_empty());
 
+        // Go `Security.ClusterSecurity` carries `cluster-verify-cn`, which
+        // the status port checks client certificates against.
+        let verified = parse(
+            "cluster-ssl-ca = \"/tls/ca.pem\"\ncluster-ssl-cert = \"/tls/cert.pem\"\ncluster-ssl-key = \"/tls/key.pem\"\ncluster-verify-cn = [\"tidb\", \"prometheus\"]\n",
+        )
+        .unwrap();
+        assert_eq!(verified.cluster_security.verify_cn(), ["tidb", "prometheus"]);
+
         // `-cluster-verify-cn` is no flag Go defines.
         let error = parse_node_config(["tidb-server", "--cluster-verify-cn", "tidb,tikv"]).unwrap_err();
         assert!(error.to_string().contains("flag provided but not defined: -cluster-verify-cn"), "{error}");

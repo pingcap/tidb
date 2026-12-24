@@ -524,10 +524,14 @@ fn prepared_value_from_binary_param(
         TYPE_DOUBLE => PreparedValue::Double(f64::from_bits(u64::from_le_bytes(
             parameter.val[..8].try_into().expect("double width"),
         ))),
-        TYPE_DATE | TYPE_DATETIME | TYPE_TIMESTAMP => {
-            PreparedValue::Temporal(render_binary_datetime(&parameter.val)?)
+        TYPE_DATE => PreparedValue::Date(render_binary_datetime(&parameter.val)?),
+        TYPE_DATETIME | TYPE_TIMESTAMP => {
+            PreparedValue::Datetime(render_binary_datetime(&parameter.val)?)
         }
-        TYPE_DURATION => PreparedValue::Temporal(render_binary_duration(&parameter.val)?),
+        TYPE_DURATION => PreparedValue::Duration {
+            text: render_binary_duration(&parameter.val)?,
+            fsp: if parameter.val.len() == 12 { 6 } else { 0 },
+        },
         TYPE_NEW_DECIMAL => PreparedValue::Decimal(parameter.val.into_owned()),
         TYPE_BLOB | TYPE_TINY_BLOB | TYPE_MEDIUM_BLOB | TYPE_LONG_BLOB => {
             PreparedValue::Bytes(parameter.val.into_owned())

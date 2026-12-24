@@ -1035,25 +1035,21 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         | tidb_ast::AlterTableAction::Partition(
                             tidb_ast::AlterPartitionAction::Exchange { table: other, .. },
                         ) => {
-                            let (_, new_table, _) = self.qualified(other);
-                            self.visit_info.push(visit(
-                                tidb_mysql::DropPriv,
-                                &database,
-                                &table,
-                                table_denied("DROP", &table),
-                            ));
-                            self.visit_info.push(visit(
-                                tidb_mysql::CreatePriv,
-                                &database,
-                                &new_table,
-                                table_denied("CREATE", &new_table),
-                            ));
-                            self.visit_info.push(visit(
-                                tidb_mysql::InsertPriv,
-                                &database,
-                                &new_table,
-                                table_denied("INSERT", &new_table),
-                            ));
+                            let (new_db, new_table, _) = self.qualified(other);
+                            let mut need = |privilege, command, db: &str, table: &str| {
+                                self.visit_info.push(visit(privilege, db, table, table_denied(command, table)));
+                            };
+                            need(tidb_mysql::DropPriv, "DROP", &database, &table);
+                            need(tidb_mysql::CreatePriv, "CREATE", &new_db, &new_table);
+                            need(tidb_mysql::InsertPriv, "INSERT", &new_db, &new_table);
+                            // EXCHANGE PARTITION swaps the data of both tables,
+                            // so it needs all four privileges on both.
+                            if matches!(action, tidb_ast::AlterTableAction::Partition(_)) {
+                                need(tidb_mysql::InsertPriv, "INSERT", &database, &table);
+                                need(tidb_mysql::CreatePriv, "CREATE", &database, &table);
+                                need(tidb_mysql::AlterPriv, "ALTER", &new_db, &new_table);
+                                need(tidb_mysql::DropPriv, "DROP", &new_db, &new_table);
+                            }
                         }
                         tidb_ast::AlterTableAction::Partition(
                             tidb_ast::AlterPartitionAction::Drop { .. }
@@ -1316,7 +1312,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 ));
             }
             DdlStmt::RenameTable(rename) => {
-                if let Some((old, new)) = rename.pairs.first() {
+                for (old, new) in &rename.pairs {
                     let (old_db, old_table, _) = self.qualified(old);
                     let (new_db, new_table, _) = self.qualified(new);
                     self.visit_info.push(visit(

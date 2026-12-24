@@ -197,13 +197,15 @@ impl PointMasking {
 }
 
 /// Go `applyMaskingExprs`: evaluates the masking expressions for each row in
-/// the chunk and replaces the original column values with masked values.
+/// the chunk and replaces the original column values with masked values. A
+/// locking read's schema goes on with the handle columns its lock needs,
+/// which stay as they are.
 pub(crate) fn apply_masking_exprs(
     masking: &PointMasking,
     schema: &Schema,
     req: &mut Chunk,
 ) -> Result<(), ExecError> {
-    if masking.exprs.len() != schema.columns.len() {
+    if masking.exprs.len() > schema.columns.len() {
         return Err(ExecError::internal(format!(
             "masking expr count mismatch: got {}, schema has {} columns",
             masking.exprs.len(),
@@ -221,6 +223,9 @@ pub(crate) fn apply_masking_exprs(
         for (col_idx, expr) in masking.exprs.iter().enumerate() {
             let result = expr.eval(&masking.ctx, row)?;
             masked.append_datum(col_idx, &result);
+        }
+        for (col_idx, field_type) in field_types.iter().enumerate().skip(masking.exprs.len()) {
+            masked.append_datum(col_idx, &row.get_datum(col_idx, field_type));
         }
     }
     req.swap_columns(&mut masked);

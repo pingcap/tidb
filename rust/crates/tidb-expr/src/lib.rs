@@ -122,6 +122,7 @@ pub mod schema;
 pub mod simple_expr;
 mod string_fn;
 pub use string_fn::quote_str;
+pub use scalar_function::class_kernels::user_var_value;
 mod string_packet;
 mod string_signature;
 mod time_fn;
