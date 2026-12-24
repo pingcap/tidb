@@ -795,6 +795,15 @@ func FillVirtualColumnValue(virtualRetTypes []*types.FieldType, virtualColumnInd
 	evalCtx := ectx.GetEvalCtx()
 	tc := evalCtx.TypeCtx()
 	for i, idx := range virtualColumnIndex {
+		col := colInfos[idx]
+		if canVecEvalVirtualColumn(evalCtx, expCols[idx].VirtualExpr, col) {
+			if err := expression.EvalOneVec(evalCtx, expCols[idx].VirtualExpr, req, virCols, i); err != nil {
+				return err
+			}
+			req.SetCol(idx, virCols.Column(i))
+			continue
+		}
+		replaceNull := mysql.HasNotNullFlag(col.GetFlag()) || mysql.HasPreventNullInsertFlag(col.GetFlag())
 		for row := iter.Begin(); row != iter.End(); row = iter.Next() {
 			datum, err := expCols[idx].EvalVirtualColumn(evalCtx, row)
 			if err != nil {
@@ -826,12 +835,32 @@ func FillVirtualColumnValue(virtualRetTypes []*types.FieldType, virtualColumnInd
 			}
 
 			// Handle the bad null error.
-			if (mysql.HasNotNullFlag(colInfos[idx].GetFlag()) || mysql.HasPreventNullInsertFlag(colInfos[idx].GetFlag())) && castDatum.IsNull() {
-				castDatum = GetZeroValue(colInfos[idx])
+			if replaceNull && castDatum.IsNull() {
+				castDatum = GetZeroValue(col)
 			}
 			virCols.AppendDatum(i, &castDatum)
 		}
 		req.SetCol(idx, virCols.Column(i))
 	}
 	return nil
+}
+
+// canVecEvalVirtualColumn reports whether EvalOneVec can populate col without
+// per-row conversion, unsigned clipping, or NULL substitution.
+func canVecEvalVirtualColumn(evalCtx expression.EvalContext, expr expression.Expression, col *model.ColumnInfo) bool {
+	if !expr.Vectorized() || mysql.HasNotNullFlag(col.GetFlag()) || mysql.HasPreventNullInsertFlag(col.GetFlag()) {
+		return false
+	}
+	colTp, exprTp := &col.FieldType, expr.GetType(evalCtx)
+	if colTp.GetType() != exprTp.GetType() {
+		return false
+	}
+	switch colTp.GetType() {
+	case mysql.TypeJSON:
+		return true
+	case mysql.TypeLonglong:
+		return mysql.HasUnsignedFlag(colTp.GetFlag()) == mysql.HasUnsignedFlag(exprTp.GetFlag())
+	default:
+		return false
+	}
 }

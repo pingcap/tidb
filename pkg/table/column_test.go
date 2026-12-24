@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
@@ -605,4 +606,111 @@ func TestCastValueStrict(t *testing.T) {
 	v, err = CastColumnValueWithStrictMode(input, ft)
 	require.NoError(t, err)
 	require.Equal(t, "a", v.GetString())
+}
+
+func BenchmarkMVArray(b *testing.B) {
+	ctx := exprstatic.NewExprContext()
+	ec := ctx.GetEvalCtx()
+	src := types.NewFieldType(mysql.TypeJSON)
+	for _, tc := range []struct {
+		name  string
+		tp    byte
+		input string
+	}{
+		{"int", mysql.TypeLonglong, "[1001,1002,1001,1003,1004,1002]"},
+		{"string", mysql.TypeVarchar, `["alpha","beta","alpha","gamma","delta","beta"]`},
+	} {
+		dst := types.NewFieldType(tc.tp)
+		dst.SetFlen(16)
+		dst.SetArray(true)
+		cast := expression.BuildCastFunction(ctx, &expression.Column{Index: 0, RetType: src}, dst)
+		cols := []*expression.Column{nil, {Index: 1, RetType: dst, VirtualExpr: cast}}
+		infos := []*model.ColumnInfo{nil, {FieldType: *dst}}
+		input := chunk.NewChunkWithCapacity([]*types.FieldType{src, dst}, 1024)
+		j, err := types.ParseBinaryJSONFromString(tc.input)
+		require.NoError(b, err)
+		for range 1024 {
+			input.AppendJSON(0, j)
+			input.AppendNull(1)
+		}
+		for _, mode := range []string{"scalar", "vector", "fill"} {
+			b.Run(tc.name+"/"+mode, func(b *testing.B) {
+				out := chunk.NewColumn(dst, 1024)
+				for b.Loop() {
+					switch {
+					case mode == "fill":
+						err = FillVirtualColumnValue([]*types.FieldType{dst}, []int{1}, cols, infos, ctx, input)
+					case mode == "vector" && cast.Vectorized():
+						err = cast.VecEvalJSON(ec, input, out)
+					default:
+						out.ReserveJSON(input.NumRows())
+						for i := range input.NumRows() {
+							v, _, e := cast.EvalJSON(ec, input.GetRow(i))
+							if e != nil {
+								b.Fatal(e)
+							}
+							out.AppendJSON(v)
+						}
+					}
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestFillVirtualColumnJSON(t *testing.T) {
+	ctx := exprstatic.NewExprContext()
+	src := types.NewFieldType(mysql.TypeJSON)
+	dst := types.NewFieldType(mysql.TypeLonglong)
+	dst.SetArray(true)
+	expr := expression.BuildCastFunction(ctx, &expression.Column{Index: 0, RetType: src}, dst)
+	cols := []*expression.Column{nil, {Index: 1, RetType: dst, VirtualExpr: expr}}
+	infos := []*model.ColumnInfo{nil, {FieldType: *dst}}
+	for _, flag := range []uint{0, mysql.NotNullFlag, mysql.PreventNullInsertFlag} {
+		infos[1].SetFlag(flag)
+		require.Equal(t, flag == 0, canVecEvalVirtualColumn(ctx.GetEvalCtx(), expr, infos[1]))
+		input := chunk.NewChunkWithCapacity([]*types.FieldType{src, dst}, 2)
+		input.AppendJSON(0, types.CreateBinaryJSON(int64(42)))
+		input.AppendNull(0)
+		input.AppendNull(1)
+		input.AppendNull(1)
+		require.NoError(t, FillVirtualColumnValue([]*types.FieldType{dst}, []int{1}, cols, infos, ctx, input))
+		require.Equal(t, types.CreateBinaryJSON([]any{int64(42)}), input.Column(1).GetJSON(0))
+		require.Equal(t, flag == 0, input.Column(1).IsNull(1))
+		if flag != 0 {
+			require.Equal(t, types.CreateBinaryJSON(nil), input.Column(1).GetJSON(1))
+		}
+	}
+
+	checkNumeric := func(src, dst *types.FieldType, value, want any, vectorized bool) {
+		t.Helper()
+		expr := &expression.Column{Index: 0, RetType: src}
+		cols := []*expression.Column{nil, {Index: 1, RetType: dst, VirtualExpr: expr}}
+		infos := []*model.ColumnInfo{nil, {FieldType: *dst}}
+		require.Equal(t, vectorized, canVecEvalVirtualColumn(ctx.GetEvalCtx(), expr, infos[1]))
+		input := chunk.NewChunkWithCapacity([]*types.FieldType{src, dst}, 2)
+		datum := types.NewDatum(value)
+		input.AppendDatum(0, &datum)
+		input.AppendNull(0)
+		input.AppendNull(1)
+		input.AppendNull(1)
+		require.NoError(t, FillVirtualColumnValue([]*types.FieldType{dst}, []int{1}, cols, infos, ctx, input))
+		got := input.GetRow(0).GetDatum(1, dst)
+		require.Equal(t, want, got.GetValue())
+		require.True(t, input.Column(1).IsNull(1))
+	}
+
+	signed := types.NewFieldType(mysql.TypeLonglong)
+	unsigned := signed.Clone()
+	unsigned.AddFlag(mysql.UnsignedFlag)
+	checkNumeric(signed, signed, int64(-42), int64(-42), true)
+	checkNumeric(unsigned, unsigned, uint64(math.MaxUint64), uint64(math.MaxUint64), true)
+	checkNumeric(signed, unsigned, int64(42), uint64(42), false)
+	checkNumeric(unsigned, signed, uint64(42), int64(42), false)
+
+	double := types.NewFieldType(mysql.TypeDouble)
+	checkNumeric(double, double, -12.375, -12.375, false)
 }

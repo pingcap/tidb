@@ -239,12 +239,15 @@ func TestIndexKVGenerator(t *testing.T) {
 		{"empty", "create table t (a json, unique index i((cast(a as signed array))))", types.MakeDatums(types.CreateBinaryJSON([]any{})), nil},
 		{"null", "create table t (a json, unique index i((cast(a as signed array))))", types.MakeDatums(nil), [][]types.Datum{types.MakeDatums(nil)}},
 		{"composite", "create table t (a json, b int, unique index i(b, (cast(a as signed array))))", types.MakeDatums(3, types.CreateBinaryJSON([]any{int64(7), int64(8), int64(7)})), [][]types.Datum{types.MakeDatums(3, 7), types.MakeDatums(3, 8)}},
+		{"cleanup scalar", "create table t (a json, unique index i((cast(a as signed array))))", types.MakeDatums(7), [][]types.Datum{types.MakeDatums(7)}},
+		{"composite prefix null", "create table t (a json, b varchar(8), unique index i(b(2), (cast(a as signed array))))", types.MakeDatums("abcd", nil), [][]types.Datum{types.MakeDatums("abcd", nil)}},
 		{"composite prefix", "create table t (a json, b varchar(8), unique index i(b(2), (cast(a as signed array))))", types.MakeDatums("abcd", types.CreateBinaryJSON([]any{int64(7), int64(8)})), [][]types.Datum{types.MakeDatums("abcd", 7), types.MakeDatums("abcd", 8)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tblInfo := buildTableInfo(t, tc.sql)
 			idx, err := tables.NewIndex(tblInfo.ID, tblInfo, tblInfo.Indices[0])
 			require.NoError(t, err)
+			original := append([]types.Datum(nil), tc.values...)
 			iter := idx.GenIndexKVIter(sc.ErrCtx(), sc.TimeZone(), tc.values, kv.IntHandle(1), nil)
 			var retained [][]types.Datum
 			for _, want := range tc.want {
@@ -264,6 +267,7 @@ func TestIndexKVGenerator(t *testing.T) {
 				require.Equal(t, wantValue, value)
 			}
 			require.False(t, iter.Valid())
+			require.Equal(t, original, tc.values)
 			require.Equal(t, tc.want, retained) // Advancing does not reuse entry slices.
 		})
 	}
@@ -957,5 +961,74 @@ func TestGlobalUniqueIndexDeleteGuardPartitionID(t *testing.T) {
 			require.True(t, kv.IsErrNotFound(err))
 			require.NoError(t, verifyTxn.Rollback())
 		})
+	}
+}
+
+func BenchmarkMVIndex(b *testing.B) {
+	sc := mock.NewContext().GetSessionVars().StmtCtx
+	for _, tc := range []struct{ name, tp, input string }{
+		{"int", "signed", "[1001,1002,1001,1003,1004,1002]"},
+		{"string", "char(16)", `["alpha","beta","alpha","gamma","delta","beta"]`},
+	} {
+		tbl := buildTableInfo(b, "create table t (a json, index i((cast(a as "+tc.tp+" array))))")
+		idx, err := tables.NewIndex(tbl.ID, tbl, tbl.Indices[0])
+		require.NoError(b, err)
+		j, err := types.ParseBinaryJSONFromString(tc.input)
+		require.NoError(b, err)
+		vals := types.MakeDatums(j)
+		b.Run(tc.name+"/expand", func(b *testing.B) {
+			for b.Loop() {
+				if len(tables.GetIndexedValueForTest(idx, vals)) != 4 {
+					b.Fatal("wrong count")
+				}
+			}
+		})
+		b.Run(tc.name+"/iter", func(b *testing.B) {
+			var key, val []byte
+			for b.Loop() {
+				it := idx.GenIndexKVIter(sc.ErrCtx(), sc.TimeZone(), vals, kv.IntHandle(1), nil)
+				for it.Valid() {
+					key, val, _, err = it.Next(key[:0], val[:0])
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestIndexMVExpansion(t *testing.T) {
+	tbl := buildTableInfo(t, "create table t (a json, index i((cast(a as signed array))))")
+	idx, err := tables.NewIndex(tbl.ID, tbl, tbl.Indices[0])
+	require.NoError(t, err)
+	for _, value := range []any{
+		int64(-2), uint64(3), 1.5, "text", types.ZeroDate, types.ZeroDatetime, types.ZeroTimestamp,
+		types.Duration{}, types.Opaque{}, nil, true, false, []any{}, map[string]any{},
+	} {
+		j := types.CreateBinaryJSON([]any{value})
+		rows := tables.GetIndexedValueForTest(idx, types.MakeDatums(j))
+		require.Equal(t, [][]types.Datum{{types.NewDatum(j.ArrayGetElem(0).GetValue())}}, rows)
+	}
+	sc := mock.NewContext().GetSessionVars().StmtCtx
+	for _, n := range []int{0, 1, 3, 12} {
+		var input []any
+		var want [][]types.Datum
+		for i := range n {
+			input = append(input, int64(i%3))
+			if i < 3 {
+				want = append(want, types.MakeDatums(i))
+			}
+		}
+		vals := types.MakeDatums(types.CreateBinaryJSON(input))
+		require.Equal(t, want, tables.GetIndexedValueForTest(idx, vals))
+		it := idx.GenIndexKVIter(sc.ErrCtx(), sc.TimeZone(), vals, kv.IntHandle(1), nil)
+		for _, row := range want {
+			require.True(t, it.Valid())
+			require.Equal(t, row, it.PeekIndexedValues())
+			_, _, _, err := it.Next(nil, nil)
+			require.NoError(t, err)
+		}
+		require.False(t, it.Valid())
 	}
 }

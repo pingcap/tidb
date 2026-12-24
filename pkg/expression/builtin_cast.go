@@ -37,6 +37,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tipb/go-tipb"
 )
@@ -639,16 +640,17 @@ func (c *castAsArrayFunctionClass) getFunction(ctx BuildContext, args []Expressi
 	if err != nil {
 		return nil, err
 	}
-	sig = &castJSONAsArrayFunctionSig{bf}
+	sig = &castJSONAsArrayFunctionSig{baseBuiltinFunc: bf, elemTp: arrayType}
 	return sig, nil
 }
 
 type castJSONAsArrayFunctionSig struct {
+	elemTp *types.FieldType
 	baseBuiltinFunc
 }
 
 func (b *castJSONAsArrayFunctionSig) Clone() builtinFunc {
-	newSig := &castJSONAsArrayFunctionSig{}
+	newSig := &castJSONAsArrayFunctionSig{elemTp: b.elemTp}
 	newSig.cloneFrom(&b.baseBuiltinFunc)
 	return newSig
 }
@@ -668,32 +670,66 @@ func (b *castJSONAsArrayFunctionSig) evalJSON(ctx EvalContext, row chunk.Row) (r
 		return res, isNull, err
 	}
 
-	if val.TypeCode == types.JSONTypeCodeObject {
-		return types.BinaryJSON{}, false, ErrNotSupportedYet.GenWithStackByArgs("CAST-ing JSON OBJECT type to array")
-	}
+	var ab types.BinaryJSONArrayBuilder
+	res, err = b.castArray(val, &ab)
+	return res, false, err
+}
 
-	arrayVals := make([]any, 0, 8)
-	ft := b.tp.ArrayType()
-	f := convertJSON2Tp(ft.EvalType())
-	if f == nil {
-		return types.BinaryJSON{}, false, ErrNotSupportedYet.GenWithStackByArgs(fmt.Sprintf("CAS-ing data to array of %s", ft.String()))
+func (b *castJSONAsArrayFunctionSig) vectorized() bool { return true }
+
+func (b *castJSONAsArrayFunctionSig) vecEvalJSON(ctx EvalContext, input *chunk.Chunk, result *chunk.Column) error {
+	buf, err := b.bufAllocator.get()
+	if err != nil {
+		return err
 	}
-	if val.TypeCode != types.JSONTypeCodeArray {
-		item, err := f(fakeSctx, val, ft)
+	defer b.bufAllocator.put(buf)
+	if err = b.args[0].VecEvalJSON(ctx, input, buf); err != nil {
+		return err
+	}
+	result.ReserveJSON(input.NumRows())
+	var ab types.BinaryJSONArrayBuilder
+	for i := range input.NumRows() {
+		if buf.IsNull(i) {
+			result.AppendNull()
+			continue
+		}
+		v, err := b.castArray(buf.GetJSON(i), &ab)
 		if err != nil {
-			return types.BinaryJSON{}, false, err
+			return err
 		}
-		arrayVals = append(arrayVals, item)
-	} else {
-		for i := range val.GetElemCount() {
-			item, err := f(fakeSctx, val.ArrayGetElem(i), ft)
-			if err != nil {
-				return types.BinaryJSON{}, false, err
-			}
-			arrayVals = append(arrayVals, item)
+		result.AppendJSON(v)
+	}
+	return nil
+}
+
+func (b *castJSONAsArrayFunctionSig) castArray(val types.BinaryJSON, ab *types.BinaryJSONArrayBuilder) (types.BinaryJSON, error) {
+	if val.TypeCode == types.JSONTypeCodeObject {
+		return types.BinaryJSON{}, ErrNotSupportedYet.GenWithStackByArgs("CAST-ing JSON OBJECT type to array")
+	}
+	ft := b.elemTp
+	convert := jsonElementConverter(ft.EvalType())
+	if convert == nil {
+		return types.BinaryJSON{}, ErrNotSupportedYet.GenWithStackByArgs(fmt.Sprintf("CAS-ing data to array of %s", ft.String()))
+	}
+	n := 1
+	if val.TypeCode == types.JSONTypeCodeArray {
+		n = val.GetElemCount()
+	}
+	ab.Reset(n)
+	for i := range n {
+		item := val
+		if val.TypeCode == types.JSONTypeCodeArray {
+			item = val.ArrayGetElem(i)
+		}
+		d, err := convert(fakeSctx, item, ft)
+		if err != nil {
+			return types.BinaryJSON{}, err
+		}
+		if err := ab.AppendDatum(d); err != nil {
+			return types.BinaryJSON{}, err
 		}
 	}
-	return types.CreateBinaryJSON(arrayVals), false, nil
+	return ab.Build(), nil
 }
 
 // ConvertJSON2Tp converts JSON to the specified type.
@@ -706,37 +742,54 @@ func ConvertJSON2Tp(v types.BinaryJSON, targetType *types.FieldType) (any, error
 }
 
 func convertJSON2Tp(evalType types.EvalType) func(*stmtctx.StatementContext, types.BinaryJSON, *types.FieldType) (any, error) {
+	convert := jsonElementConverter(evalType)
+	if convert == nil {
+		return nil
+	}
+	return func(sc *stmtctx.StatementContext, item types.BinaryJSON, tp *types.FieldType) (any, error) {
+		d, err := convert(sc, item, tp)
+		if d.Kind() == types.KindString {
+			return strings.Clone(d.GetString()), err
+		}
+		return d.GetValue(), err
+	}
+}
+
+func jsonElementConverter(evalType types.EvalType) func(*stmtctx.StatementContext, types.BinaryJSON, *types.FieldType) (types.Datum, error) {
 	switch evalType {
 	case types.ETString:
-		return func(sc *stmtctx.StatementContext, item types.BinaryJSON, tp *types.FieldType) (any, error) {
+		return func(sc *stmtctx.StatementContext, item types.BinaryJSON, tp *types.FieldType) (types.Datum, error) {
 			if item.TypeCode != types.JSONTypeCodeString {
-				return nil, ErrInvalidJSONForFuncIndex
+				return types.Datum{}, ErrInvalidJSONForFuncIndex
 			}
-			return types.ProduceStrWithSpecifiedTp(string(item.GetString()), tp, sc.TypeCtx(), false)
+			// The builder copies the borrowed string before advancing.
+			v, err := types.ProduceStrWithSpecifiedTp(string(hack.String(item.GetString())), tp, sc.TypeCtx(), false)
+			return types.NewStringDatum(v), err
 		}
 	case types.ETInt:
-		return func(sc *stmtctx.StatementContext, item types.BinaryJSON, tp *types.FieldType) (any, error) {
+		return func(sc *stmtctx.StatementContext, item types.BinaryJSON, tp *types.FieldType) (types.Datum, error) {
 			if item.TypeCode != types.JSONTypeCodeInt64 && item.TypeCode != types.JSONTypeCodeUint64 {
-				return nil, ErrInvalidJSONForFuncIndex
+				return types.Datum{}, ErrInvalidJSONForFuncIndex
 			}
 			jsonToInt, err := types.ConvertJSONToInt(sc.TypeCtx(), item, mysql.HasUnsignedFlag(tp.GetFlag()), tp.GetType())
 			err = sc.HandleError(err)
 			if mysql.HasUnsignedFlag(tp.GetFlag()) {
-				return uint64(jsonToInt), err
+				return types.NewUintDatum(uint64(jsonToInt)), err
 			}
-			return jsonToInt, err
+			return types.NewIntDatum(jsonToInt), err
 		}
 	case types.ETReal:
-		return func(sc *stmtctx.StatementContext, item types.BinaryJSON, _ *types.FieldType) (any, error) {
+		return func(sc *stmtctx.StatementContext, item types.BinaryJSON, _ *types.FieldType) (types.Datum, error) {
 			if item.TypeCode != types.JSONTypeCodeFloat64 && item.TypeCode != types.JSONTypeCodeInt64 && item.TypeCode != types.JSONTypeCodeUint64 {
-				return nil, ErrInvalidJSONForFuncIndex
+				return types.Datum{}, ErrInvalidJSONForFuncIndex
 			}
-			return types.ConvertJSONToFloat(sc.TypeCtx(), item)
+			v, err := types.ConvertJSONToFloat(sc.TypeCtx(), item)
+			return types.NewFloat64Datum(v), err
 		}
 	case types.ETDatetime:
-		return func(_ *stmtctx.StatementContext, item types.BinaryJSON, tp *types.FieldType) (any, error) {
+		return func(_ *stmtctx.StatementContext, item types.BinaryJSON, tp *types.FieldType) (types.Datum, error) {
 			if (tp.GetType() == mysql.TypeDatetime && item.TypeCode != types.JSONTypeCodeDatetime) || (tp.GetType() == mysql.TypeDate && item.TypeCode != types.JSONTypeCodeDate) {
-				return nil, ErrInvalidJSONForFuncIndex
+				return types.Datum{}, ErrInvalidJSONForFuncIndex
 			}
 			res := item.GetTimeWithFsp(tp.GetDecimal())
 			res.SetType(tp.GetType())
@@ -744,14 +797,14 @@ func convertJSON2Tp(evalType types.EvalType) func(*stmtctx.StatementContext, typ
 				// Truncate hh:mm:ss part if the type is Date.
 				res.SetCoreTime(types.FromDate(res.Year(), res.Month(), res.Day(), 0, 0, 0, 0))
 			}
-			return res, nil
+			return types.NewTimeDatum(res), nil
 		}
 	case types.ETDuration:
-		return func(_ *stmtctx.StatementContext, item types.BinaryJSON, _ *types.FieldType) (any, error) {
+		return func(_ *stmtctx.StatementContext, item types.BinaryJSON, _ *types.FieldType) (types.Datum, error) {
 			if item.TypeCode != types.JSONTypeCodeDuration {
-				return nil, ErrInvalidJSONForFuncIndex
+				return types.Datum{}, ErrInvalidJSONForFuncIndex
 			}
-			return item.GetDuration(), nil
+			return types.NewDurationDatum(item.GetDuration()), nil
 		}
 	default:
 		return nil

@@ -14,4 +14,14 @@
 
 package tables
 
+import (
+	"github.com/pingcap/tidb/pkg/table"
+	"github.com/pingcap/tidb/pkg/types"
+)
+
 var SetAssertionForTest = setAssertion
+
+// GetIndexedValueForTest exposes the expansion used by index mutations.
+func GetIndexedValueForTest(idx table.Index, values []types.Datum) [][]types.Datum {
+	return idx.(*index).getIndexedValue(values)
+}
