@@ -1286,15 +1286,22 @@ func TestUnsupportedStatementDoesNotLeakInternalType(t *testing.T) {
 	} {
 		tk.MustGetErrCode(sql, errno.ErrNotSupportedYet)
 		err := tk.ExecToErr(sql)
-		require.ErrorContains(t, err, "doesn't yet support")
+		require.ErrorContains(t, err, "doesn't yet support 'this statement'")
 		require.NotContains(t, err.Error(), "resolve.NodeW")
 		require.NotContains(t, err.Error(), "*ast.")
 	}
 
-	tk.MustExec("set @@tidb_redact_log = ON")
-	redactedSQL := "call nonexistent_procedure_xyz('private-value')"
-	tk.MustGetErrCode(redactedSQL, errno.ErrNotSupportedYet)
-	err := tk.ExecToErr(redactedSQL)
-	require.ErrorContains(t, err, "doesn't yet support")
-	require.NotContains(t, err.Error(), "private-value")
+	// The diagnostic must not include SQL text, even with redaction enabled and
+	// a non-default SQL mode that can confuse a default-mode SQL scanner.
+	tk.MustExec("set @@tidb_redact_log = ON, @@sql_mode = 'NO_BACKSLASH_ESCAPES'")
+	for _, sql := range []string{
+		"call nonexistent_procedure_xyz('private-value')",
+		`call nonexistent_procedure_xyz('\','privatevalue')`,
+	} {
+		tk.MustGetErrCode(sql, errno.ErrNotSupportedYet)
+		err := tk.ExecToErr(sql)
+		require.ErrorContains(t, err, "doesn't yet support 'this statement'")
+		require.NotContains(t, err.Error(), "private-value")
+		require.NotContains(t, err.Error(), "privatevalue")
+	}
 }
