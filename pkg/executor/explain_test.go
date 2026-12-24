@@ -687,4 +687,31 @@ func TestExplainViewPrivilegeAndViewDepth(t *testing.T) {
 		tkUser.MustQuery("EXPLAIN SELECT * FROM test.v_sib1 JOIN test.v_sib2")
 		require.Equal(t, int32(0), tkUser.Session().GetSessionVars().StmtCtx.ViewDepth)
 	})
+
+	t.Run("join with nested view reports missing SELECT on sibling view", func(t *testing.T) {
+		rootTK.MustExec("CREATE USER 'u_join'@'%'")
+		rootTK.MustExec("GRANT SHOW VIEW ON test.v_sib1 TO 'u_join'@'%'")
+		rootTK.MustExec("GRANT SELECT, SHOW VIEW ON test.v_outer TO 'u_join'@'%'")
+		rootTK.MustExec("GRANT SHOW VIEW ON test.v_inner TO 'u_join'@'%'")
+
+		tkUser := testkit.NewTestKit(t, store)
+		require.NoError(t, tkUser.Session().Auth(&auth.UserIdentity{Username: "u_join", Hostname: "%"}, nil, nil, nil))
+		tkUser.MustExec("USE test")
+
+		// Plain EXPLAIN must report missing SELECT on v_sib1 (1142) regardless of join order.
+		err := tkUser.ExecToErr("EXPLAIN SELECT * FROM test.v_sib1 JOIN test.v_outer")
+		require.EqualError(t, err, "[planner:1142]SELECT command denied to user 'u_join'@'%' for table 'v_sib1'")
+		err = tkUser.ExecToErr("EXPLAIN SELECT * FROM test.v_outer JOIN test.v_sib1")
+		require.EqualError(t, err, "[planner:1142]SELECT command denied to user 'u_join'@'%' for table 'v_sib1'")
+
+		// EXPLAIN ANALYZE preserves ErrViewNoExplain (1345) for both join orders.
+		err = tkUser.ExecToErr("EXPLAIN ANALYZE SELECT * FROM test.v_sib1 JOIN test.v_outer")
+		require.True(t, terror.ErrorEqual(err, plannererrors.ErrViewNoExplain), "unexpected error: %v", err)
+		err = tkUser.ExecToErr("EXPLAIN ANALYZE SELECT * FROM test.v_outer JOIN test.v_sib1")
+		require.True(t, terror.ErrorEqual(err, plannererrors.ErrViewNoExplain), "unexpected error: %v", err)
+
+		// A CTE shadowing a view name must not trigger a false SELECT denial on the view.
+		err = tkUser.ExecToErr("EXPLAIN WITH v_sib1 AS (SELECT 1 AS a) SELECT * FROM v_sib1 JOIN test.v_outer")
+		require.True(t, terror.ErrorEqual(err, plannererrors.ErrViewNoExplain), "unexpected error: %v", err)
+	})
 }
