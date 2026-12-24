@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/errors"
 	_ "github.com/pingcap/tidb/pkg/autoid_service"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl/schematracker"
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/domain"
@@ -3101,6 +3102,54 @@ func TestAutoRandomAllocatorMigration(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, txn.Rollback())
 		return ids
+	}
+	scenarios := []string{"rollback", "cancel", "publish"}
+	if kerneltype.IsClassic() {
+		scenarios = append(scenarios, "publish-v1")
+	}
+	for _, scenario := range scenarios {
+		t.Run(scenario, func(t *testing.T) {
+			if scenario == "publish-v1" {
+				size := vardef.SchemaCacheSize.Swap(0)
+				t.Cleanup(func() { vardef.SchemaCacheSize.Store(size) })
+			}
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("set @@tidb_allow_remove_auto_inc = true")
+			tk.MustExec("create table t (id bigint primary key clustered auto_increment, v int) auto_id_cache=2")
+			t.Cleanup(func() { tk.MustExec("drop table t") })
+			tk.MustExec("insert into t(v) values (1),(1)")
+			before := readIDs(t, tk)
+			const alter = "alter table t modify column id bigint auto_random(5)"
+			switch scenario {
+			case "publish", "publish-v1":
+				v2, _ := infoschema.IsV2(domain.GetDomain(tk.Session()).InfoSchema())
+				require.Equal(t, scenario == "publish", v2)
+				tk.MustExec(alter + ", add column c int")
+				require.Equal(t, before.RowID+1, readIDs(t, tk).RandomID)
+				tk.MustExec("insert into t(v,c) values (2,3)")
+				tk.MustQuery("select c from t where v=2").Check(testkit.Rows("3"))
+				return
+			case "rollback":
+				tk.MustGetErrCode(alter+", add unique index uv(v)", errno.ErrDupEntry)
+			case "cancel":
+				var fired atomic.Bool
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", func(job *model.Job) {
+					if job.Type == model.ActionModifyColumn && job.IsDone() {
+						fired.Store(true)
+						job.State = model.JobStateCancelled
+					}
+				})
+				tk.MustGetErrCode("alter table t change column id id bigint auto_random(5)", errno.ErrCancelledDDLJob)
+				require.True(t, fired.Load())
+			}
+			info := external.GetTableByName(t, tk, "test", "t").Meta()
+			require.Zero(t, info.AutoRandomBits)
+			require.True(t, mysql.HasAutoIncrementFlag(info.Columns[0].GetFlag()))
+			require.Equal(t, before, readIDs(t, tk))
+			tk.MustExec("insert into t(v) values (2),(3),(4)")
+			tk.MustQuery("select count(*), min(id)>2 from t where v>1").Check(testkit.Rows("3 1"))
+		})
 	}
 	const highID = 1 << 20
 	for _, cache := range []int{1, 10} {

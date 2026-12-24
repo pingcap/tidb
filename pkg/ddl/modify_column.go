@@ -294,20 +294,20 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		}
 	}
 
-	// Reject invalid positions before migrating the allocator used by the
-	// unchanged AUTO_INCREMENT table.
 	if args.NewShardBits != 0 {
 		if err = validatePosition(tblInfo, oldCol, args.Position); err != nil {
 			job.State = model.JobStateCancelled
 			return ver, errors.Trace(err)
 		}
-	}
-
-	// Do some checks for all modify column types.
-	err = checkAndApplyAutoRandomBits(jobCtx, dbInfo, tblInfo, oldCol, args.Column, args.NewShardBits)
-	if err != nil {
-		job.State = model.JobStateCancelled
-		return ver, errors.Trace(err)
+		ids := jobCtx.metaMut.GetAutoIDAccessors(job.SchemaID, tblInfo.ID)
+		if err = checkNewAutoRandomBits(ids, tblInfo, oldCol, args); err != nil {
+			if hasModifyFlag(oldCol) {
+				job.State = model.JobStateRollingback
+			} else {
+				job.State = model.JobStateCancelled
+			}
+			return ver, errors.Trace(err)
+		}
 	}
 
 	noReorg := args.ModifyColumnType == model.ModifyTypeNoReorg ||
@@ -356,9 +356,9 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 	case model.ModifyTypePrecheck:
 		return w.precheckForVarcharToChar(jobCtx, job, args, dbInfo, tblInfo, oldCol)
 	case model.ModifyTypeNoReorgWithCheck:
-		return w.doModifyColumnWithCheck(jobCtx, job, dbInfo, tblInfo, args.Column, oldCol, args.Position)
+		return w.doModifyColumnWithCheck(jobCtx, job, dbInfo, tblInfo, oldCol, args)
 	case model.ModifyTypeNoReorg:
-		return w.doModifyColumnNoCheck(jobCtx, job, tblInfo, args.Column, oldCol, args.Position)
+		return w.doModifyColumnNoCheck(jobCtx, job, tblInfo, oldCol, args)
 	}
 
 	// Checks for ModifyTypeReorg and ModifyTypeIndexReorg.
@@ -534,10 +534,11 @@ func (w *worker) finishModifyColumnWithoutReorg(
 	jobCtx *jobContext,
 	job *model.Job,
 	tblInfo *model.TableInfo,
-	newCol, oldCol *model.ColumnInfo,
-	pos *ast.ColumnPosition,
+	oldCol *model.ColumnInfo,
+	args *model.ModifyColumnArgs,
 ) (ver int64, _ error) {
-	if err := adjustTableInfoAfterModifyColumn(tblInfo, newCol, oldCol, pos); err != nil {
+	newCol := args.Column
+	if err := adjustTableInfoAfterModifyColumn(tblInfo, newCol, oldCol, args.Position); err != nil {
 		job.State = model.JobStateRollingback
 		return ver, errors.Trace(err)
 	}
@@ -556,6 +557,13 @@ func (w *worker) finishModifyColumnWithoutReorg(
 	if err != nil {
 		job.State = model.JobStateRollingback
 		return ver, errors.Trace(err)
+	}
+	if args.NewShardBits != 0 {
+		ids := jobCtx.metaMut.GetAutoIDAccessors(job.SchemaID, tblInfo.ID)
+		if err := applyNewAutoRandomBits(ids, tblInfo, oldCol, args); err != nil {
+			job.State = model.JobStateRollingback
+			return ver, errors.Trace(err)
+		}
 	}
 	multiInfos := append(childTableInfos, mvRelatedInfos...)
 	ver, err = updateVersionAndTableInfoWithCheck(jobCtx, job, tblInfo, true, multiInfos...)
@@ -1070,9 +1078,10 @@ func (w *worker) doModifyColumnNoCheck(
 	jobCtx *jobContext,
 	job *model.Job,
 	tblInfo *model.TableInfo,
-	newCol, oldCol *model.ColumnInfo,
-	pos *ast.ColumnPosition,
+	oldCol *model.ColumnInfo,
+	args *model.ModifyColumnArgs,
 ) (ver int64, _ error) {
+	newCol := args.Column
 	if oldCol.ID != newCol.ID {
 		job.State = model.JobStateRollingback
 		return ver, dbterror.ErrColumnInChange.GenWithStackByArgs(oldCol.Name, newCol.ID)
@@ -1084,7 +1093,7 @@ func (w *worker) doModifyColumnNoCheck(
 		return updateVersionAndTableInfoWithCheck(jobCtx, job, tblInfo, false)
 	}
 
-	return w.finishModifyColumnWithoutReorg(jobCtx, job, tblInfo, newCol, oldCol, pos)
+	return w.finishModifyColumnWithoutReorg(jobCtx, job, tblInfo, oldCol, args)
 }
 
 // precheckForVarcharToChar updates the column information and reorders all columns with data check.
@@ -1160,9 +1169,10 @@ func (w *worker) doModifyColumnWithCheck(
 	job *model.Job,
 	dbInfo *model.DBInfo,
 	tblInfo *model.TableInfo,
-	newCol, oldCol *model.ColumnInfo,
-	pos *ast.ColumnPosition,
+	oldCol *model.ColumnInfo,
+	args *model.ModifyColumnArgs,
 ) (ver int64, _ error) {
+	newCol := args.Column
 	if oldCol.ID != newCol.ID {
 		job.State = model.JobStateRollingback
 		return ver, dbterror.ErrColumnInChange.GenWithStackByArgs(oldCol.Name, newCol.ID)
@@ -1204,7 +1214,7 @@ func (w *worker) doModifyColumnWithCheck(
 		return updateVersionAndTableInfoWithCheck(jobCtx, job, tblInfo, false)
 	}
 
-	return w.finishModifyColumnWithoutReorg(jobCtx, job, tblInfo, newCol, oldCol, pos)
+	return w.finishModifyColumnWithoutReorg(jobCtx, job, tblInfo, oldCol, args)
 }
 
 // preserveOriginDefaultValue retains oldCol's origin default value when
